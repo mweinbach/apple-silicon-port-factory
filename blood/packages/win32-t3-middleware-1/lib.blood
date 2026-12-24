@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Owned `Middleware1State` (with idempotent `.destroy()` and
+// `.destroy_with_host()`), fail-closed `pub service Middleware1Host` (default
+// `Middleware1Host.Unavailable`), dense `u32` handle allocator (zero top-byte
+// tags), lazy 16-byte-aligned `PROT_RW` `win32_rt_base.GuestHeap`, and
+// unaligned-safe `port_guest_mem` (`align 1`) readers and writers for
+// `win32_t3_middleware_1`.
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// Public ABI helpers
+// ---------------------------------------------------------------------------
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_t3_middleware_1`).
+pub fn data_exports(_st: Middleware1State) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`Middleware1Host`)
+// ---------------------------------------------------------------------------
+
+/// Result of `Middleware1Host.icu_bidi_set_para`.
+@derive(Eq, Show)
+pub struct IcuBidiSetParaResult {
+    pub status: i32
+    pub resolved_levels: Option<Vec<u8>>
+}
+
+/// Result of `Middleware1Host.icu_brk_rule_status_vec`.
+@derive(Eq, Show)
+pub struct IcuRuleStatusVecResult {
+    pub status: i32
+    pub count: i32
+    pub values: Vec<i32>
+}
+
+/// Optional host hooks connecting `win32_t3_middleware_1` to `port-runner`:
+/// - Guest memory accessibility probes (`is_accessible`).
+/// - Re-entrant Win64 guest callbacks (`call_guest8`, used by FCI callbacks,
+///   `mspatcha` progress callbacks, and `cohtml_icuuc` custom memory hooks).
+/// - Virtual-filesystem file I/O (`read_file`, `write_file`, `delete_file`,
+///   `expand_env`) and `kernel32` file-handle I/O (`read_handle`,
+///   `truncate_handle`, `write_handle`) for `msdelta`, `mspatcha`, and `cabinet`.
+/// - `VirtualAlloc` delegation (`virtual_alloc`) for `ApplyPatchToFileByBuffers`
+///   when the caller requests a callee-allocated output buffer.
+/// - Anchored, symlink-safe directory output & verified cleanup for
+///   `cabinet!Extract` / `DeleteExtractedFiles` (`cab_dir_open_check`,
+///   `cab_extract_write`, `cab_extract_delete`).
+/// - Optional process-heap delegation for `FILELIST` nodes (`cab_heap_alloc`,
+///   `cab_heap_free`, `cab_heap_size`; falls back to `Middleware1State`'s own
+///   `GuestHeap` when `.None`).
+/// - Cryptographic digest delegation (`hash_bytes`, backed by CommonCrypto in
+///   `win32_bcrypt` — never `std.crypto`) for `msdelta!GetDeltaSignature*`.
+/// - Optional native `libicucore` delegation (`icu_*`, zero `dlopen` here).
+///   When unavailable, `ubidi_openSized_69` returns `U_UNSUPPORTED_ERROR` and
+///   `BreakIterator` uses the pure-Blood UTF-16 fallback (matching Rust).
+/// - Optional `pxfoundation_x64` user allocator delegation (`px_alloc`,
+///   `px_dealloc`; falls back to 16-byte-aligned `GuestHeap` when `.None`).
+///
+/// The default `Middleware1Host.Unavailable` layer is strictly fail-closed: it
+/// never touches the host filesystem, never runs `dlopen`, never invokes guest
+/// callbacks, and never fabricates hashes or native ICU handles.
+pub service Middleware1Host default Middleware1Host.Unavailable {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+
+    /// Invoke a Win64 guest function pointer with up to 8 integer/pointer args.
+    /// Returns `.None` when guest callbacks are unavailable.
+    fn call_guest8(
+        va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    fn read_file(win_path: str) -> Result<Vec<u8>, u32>
+    fn write_file(win_path: str, data: [u8]) -> Result<(), u32>
+    fn delete_file(win_path: str) -> Result<(), u32>
+    fn expand_env(text: str) -> Option<str>
+
+    fn read_handle(handle: u64) -> Result<Vec<u8>, u32>
+    fn truncate_handle(handle: u64) -> Result<(), u32>
+    fn write_handle(handle: u64, data: [u8], filetime: Option<u64>) -> Result<(), u32>
+
+    /// Allocate `size` RW bytes via `VirtualAlloc` (`0` on failure/unavailable).
+    fn virtual_alloc(size: u64) -> u64
+
+    /// Anchor and validate a destination Windows directory for `cabinet!Extract`.
+    fn cab_dir_open_check(win_dir: str) -> Result<u64, u32>
+    /// Atomically stage and commit one validated member under `dir_token`,
+    /// returning a non-zero identity token for `DeleteExtractedFiles`.
+    fn cab_extract_write(dir_token: u64, rel_path: str, data: [u8], cab_paths: [str]) -> Result<u64, u32>
+    /// Verify `identity` against the live file and unlink it.
+    fn cab_extract_delete(win_dir: str, rel_path: str, identity: u64) -> Result<(), u32>
+
+    /// Optional process-heap delegation for `cabinet!Extract` `FILELIST` nodes.
+    fn cab_heap_alloc(size: u64) -> Option<u64>
+    fn cab_heap_free(ptr: u64) -> bool
+    fn cab_heap_size(ptr: u64) -> Option<u64>
+
+    /// Compute `CALG_MD5` (16 B), `CALG_SHA1` (20 B), or `CALG_SHA_256` (32 B).
+    fn hash_bytes(alg_id: u32, data: [u8]) -> Option<Vec<u8>>
+
+    /// Optional `pxfoundation` `PxAllocatorCallback` delegation.
+    fn px_alloc(size: u64, type_name: str, filename: str, line: i32) -> Option<u64>
+    fn px_dealloc(ptr: u64) -> bool
+
+    /// Optional native ICU (`libicucore`) hooks for `cohtml_icuuc.dll`.
+    fn icu_default_locale() -> Option<str>
+    fn icu_bidi_open_sized(max_length: i32, max_run_count: i32) -> Result<u64, i32>
+    fn icu_bidi_close(handle: u64)
+    fn icu_bidi_set_para(
+        handle: u64,
+        text_u16: [u16],
+        para_level: u8,
+        embedding_levels: Option<Vec<u8>>,
+    ) -> IcuBidiSetParaResult
+    fn icu_bidi_get_direction(handle: u64) -> i32
+    fn icu_bidi_get_base_direction(text_u16: [u16]) -> Option<i32>
+    fn icu_bidi_count_runs(handle: u64) -> Result<i32, i32>
+    fn icu_bidi_get_visual_run(handle: u64, run_index: i32) -> Option<(i32, i32, i32)>
+    fn icu_brk_open(kind: i32, locale: str) -> Result<u64, i32>
+    fn icu_brk_close(handle: u64)
+    fn icu_brk_clone(handle: u64) -> Option<u64>
+    fn icu_brk_set_text(handle: u64, text_u16: [u16]) -> i32
+    fn icu_brk_op(handle: u64, op: u32, arg: i32) -> Option<i32>
+    fn icu_brk_rule_status_vec(handle: u64, capacity: i32) -> Option<IcuRuleStatusVecResult>
+}
+
+/// Default strictly fail-closed `Middleware1Host` layer.
+pub layer Middleware1Host.Unavailable: Middleware1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn call_guest8(
+        _va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn read_file(_win_path: str) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn write_file(_win_path: str, _data: [u8]) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn delete_file(_win_path: str) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn read_handle(_handle: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn truncate_handle(_handle: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn write_handle(_handle: u64, _data: [u8], _filetime: Option<u64>) -> Result<(), u32> {
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn virtual_alloc(_size: u64) -> u64 { 0u64 }
+    fn cab_dir_open_check(_win_dir: str) -> Result<u64, u32> { .Err(ERROR_PATH_NOT_FOUND) }
+    fn cab_extract_write(_dir_token: u64, _rel_path: str, _data: [u8], _cab_paths: [str]) -> Result<u64, u32> {
+        .Err(ERROR_ACCESS_DENIED)
+    }
+    fn cab_extract_delete(_win_dir: str, _rel_path: str, _identity: u64) -> Result<(), u32> {
+        .Err(ERROR_ACCESS_DENIED)
+    }
+    fn cab_heap_alloc(_size: u64) -> Option<u64> { .None }
+    fn cab_heap_free(_ptr: u64) -> bool { false }
+    fn cab_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn hash_bytes(_alg_id: u32, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn px_alloc(_size: u64, _type_name: str, _filename: str, _line: i32) -> Option<u64> { .None }
+    fn px_dealloc(_ptr: u64) -> bool { false }
+    fn icu_default_locale() -> Option<str> { .None }
+    fn icu_bidi_open_sized(_max_length: i32, _max_run_count: i32) -> Result<u64, i32> {
+        .Err(U_UNSUPPORTED_ERROR)
+    }
+    fn icu_bidi_close(_handle: u64) {}
+    fn icu_bidi_set_para(
+        _handle: u64,
+        _text_u16: [u16],
+        _para_level: u8,
+        _embedding_levels: Option<Vec<u8>>,
+    ) -> IcuBidiSetParaResult {
+        IcuBidiSetParaResult { status: U_UNSUPPORTED_ERROR, resolved_levels: .None }
+    }
+    fn icu_bidi_get_direction(_handle: u64) -> i32 { UBIDI_LTR }
+    fn icu_bidi_get_base_direction(_text_u16: [u16]) -> Option<i32> { .None }
+    fn icu_bidi_count_runs(_handle: u64) -> Result<i32, i32> { .Err(U_INVALID_STATE_ERROR) }
+    fn icu_bidi_get_visual_run(_handle: u64, _run_index: i32) -> Option<(i32, i32, i32)> { .None }
+    fn icu_brk_open(_kind: i32, _locale: str) -> Result<u64, i32> { .Err(U_UNSUPPORTED_ERROR) }
+    fn icu_brk_close(_handle: u64) {}
+    fn icu_brk_clone(_handle: u64) -> Option<u64> { .None }
+    fn icu_brk_set_text(_handle: u64, _text_u16: [u16]) -> i32 { U_UNSUPPORTED_ERROR }
+    fn icu_brk_op(_handle: u64, _op: u32, _arg: i32) -> Option<i32> { .None }
+    fn icu_brk_rule_status_vec(_handle: u64, _capacity: i32) -> Option<IcuRuleStatusVecResult> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`Middleware1State`)
+// ---------------------------------------------------------------------------
+
+/// Caller-owned runtime state for `win32_t3_middleware_1`.
+///
+/// Claims zero new TLS or process-global slots (Win32 `LastError` reuses
+/// `win32_rt_base.tls_set_last_error` in slot `3`). All guest-visible buffers
+/// and synthetic C++ vtables live inside a lazily created 16-byte-aligned
+/// `PROT_RW` `win32_rt_base.GuestHeap` and are unmapped on `.destroy()`.
+pub struct Middleware1State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv next_handle_id: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv interned_strs: Map<str, u64>
+    priv teardown_errors: u32
+    pub zlib_streams: Map<u64, ZlibStreamEntry>
+    pub delta_allocs: Set<u64>
+    pub compressors: Map<u64, CompressObj>
+    pub decompressors: Map<u64, CompressObj>
+    pub fci_contexts: Map<u64, FciContext>
+    pub cab_extract_nodes: Map<u64, CabOwnedNode>
+    pub cab_extract_seed: u64
+    pub cohtml: CohtmlState
+    pub physx: PhysxState
+}
+
+/// Construct a fresh `Middleware1State` (lazy guest-heap allocation).
+pub fn Middleware1State.new() -> Middleware1State {
+    Middleware1State {
+        destroyed: false
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        next_handle_id: FIRST_HANDLE_ID
+        heap: .None
+        interned_strs: Map.new()
+        teardown_errors: 0u32
+        zlib_streams: Map.new()
+        delta_allocs: Set.new()
+        compressors: Map.new()
+        decompressors: Map.new()
+        fci_contexts: Map.new()
+        cab_extract_nodes: Map.new()
+        cab_extract_seed: 0u64
+        cohtml: CohtmlState.new()
+        physx: PhysxState.new()
+    }
+}
+
+/// Top-level convenience constructor forwarding to `Middleware1State.new()`.
+pub fn new() -> Middleware1State {
+    Middleware1State.new()
+}
+
+/// Configure a non-default synthetic dispatch base/stride (must be called
+/// before any vtable-bearing object is allocated).
+pub fn Middleware1State.set_dispatch_range(
+    mut st: Middleware1State,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base, span).is_none() { fail .AddressOverflow }
+    st.dispatch_base = base
+    st.dispatch_stride = stride
+}
+
+/// Return `true` iff `.destroy()` has already been called on `st`.
+pub fn Middleware1State.is_destroyed(st: Middleware1State) -> bool {
+    st.destroyed
+}
+
+/// Return the count of `GuestHeap` teardown errors encountered on `st`.
+pub fn Middleware1State.teardown_error_count(st: Middleware1State) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the number of live guest-heap blocks currently owned by `st`.
+pub fn Middleware1State.live_heap_blocks(mut st: Middleware1State) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+/// Idempotently close any host-backed native ICU handles via `Middleware1Host`
+/// and then call `.destroy()`.
+pub fn Middleware1State.destroy_with_host(
+    mut st: Middleware1State,
+) needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if st.destroyed { return }
+    cohtml_close_all_native(mut st.cohtml)
+    st.destroy()
+}
+
+/// Idempotently release all open `port_zlib` streams, per-DLL handle maps, and
+/// the lazily created `PROT_RW` `GuestHeap`.
+pub fn Middleware1State.destroy(
+    mut st: Middleware1State,
+) needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let zkeys = st.zlib_streams.keys_view()
+    let to_close: Vec<u64> = Vec.with_capacity(zkeys.len())
+    for k in zkeys {
+        to_close.push(k)
+    }
+    for k in to_close {
+        if st.zlib_streams.remove(k) is .Some(entry) {
+            zlib_close_raw(entry)
+        }
+    }
+    st.zlib_streams = Map.new()
+    st.delta_allocs = Set.new()
+    st.compressors = Map.new()
+    st.decompressors = Map.new()
+    st.fci_contexts = Map.new()
+    st.cab_extract_nodes = Map.new()
+    st.cohtml = CohtmlState.new()
+    st.physx = PhysxState.new()
+    st.interned_strs = Map.new()
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+    }
+}
+
+/// Allocate the next unique dense `u32` opaque handle ID widened to `u64`
+/// (top byte `0x00`), or `0` if `st` is destroyed or exhausted.
+pub fn alloc_handle(mut st: Middleware1State) -> u64 {
+    if st.destroyed || st.next_handle_id >= MAX_HANDLE_ID {
+        return 0u64
+    }
+    let id = st.next_handle_id
+    st.next_handle_id = id + 1u32
+    id.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// LastError & lazy 16-byte-aligned `PROT_RW` `GuestHeap`
+// ---------------------------------------------------------------------------
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Allocate `size` zero-initialized, 16-byte-aligned bytes from `st`'s lazy `GuestHeap`.
+pub fn heap_alloc(mut st: Middleware1State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let eff_size = if size == 0u64 { 1u64 } else { size }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(h) => move h
+        .None => {
+            let ps = port_guest_mem.page_size()
+            let init_sz = if ps < 4096u64 { 4096u64 } else { ps }
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, init_sz, 0u64)) else {
+                return 0u64
+            }
+            move h
+        }
+    }
+    let va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, eff_size)) {
+        .Ok(ptr) => ptr
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move heap)
+    va
+}
+
+/// Free a block previously returned by `heap_alloc`.
+pub fn heap_free(mut st: Middleware1State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    if (try heap.free(va)) is .Err(_) {
+        st.teardown_errors += 1u32
+    }
+    st.heap = .Some(move heap)
+}
+
+/// Query the size of a live block previously returned by `heap_alloc`.
+pub fn heap_size(mut st: Middleware1State, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return .None }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return .None }
+    let res = (try heap.size(va)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+/// Intern a NUL-terminated UTF-8/ASCII C string inside `st`'s lazy `GuestHeap`.
+pub fn intern_guest_cstr(mut st: Middleware1State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.interned_strs.get_cloned_str(text) is .Some(va) {
+        return va
+    }
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add_u64(raw.len(), 1u64) else { return 0u64 }
+    let va = heap_alloc(mut st, need)
+    if va == 0u64 { return 0u64 }
+    if raw.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = (try port_guest_mem.wr_u8(va + raw.len(), 0u8)).is_ok()
+    st.interned_strs.insert(text.clone(), va)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len - 1u64).is_some()
+}
+
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { Middleware1Host } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    Middleware1Host.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_i16(addr: u64) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u16(addr) {
+        .Some(v) => .Some(if v >= 0x8000u16 { (v.to_i32() - 0x10000).to_i16() } else { v.to_i16() })
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if len == 0u64 { return .Some([]) }
+    if len > MAX_GUEST_BUF_BYTES || !guest_ok(addr, len, false) { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_rd_bytes_raw(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if len > MAX_GUEST_BUF_BYTES || !guest_span_ok(addr, len) { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if src.len() == 0u64 { return true }
+    if !guest_ok(addr, src.len(), true) { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+pub fn guest_wr_bytes_raw(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !guest_span_ok(addr, src.len()) { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+pub fn guest_rd_cstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_GUEST_STR_UNITS)).ok()
+}
+
+pub fn guest_rd_wstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, MAX_GUEST_STR_UNITS)).ok()
+}

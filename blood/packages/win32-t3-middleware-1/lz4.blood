@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/lz4.rs.
+// Native `lz4.dll` block decompressor and literal-only LZ4-compliant encoder
+// (`LZ4_versionNumber`, `LZ4_compressBound`, `LZ4_compress_default`,
+// `LZ4_decompress_safe`).
+
+namespace win32_t3_middleware_1
+
+/// `LZ4_versionNumber`: reports LZ4 1.9.4 (`10904`).
+pub fn lz4_version_number() -> i32 {
+    10904
+}
+
+/// `LZ4_compressBound`: maximum compressed size for `input_size` bytes.
+@overflow(wrap)
+pub fn lz4_compress_bound(input_size: i32) -> i32 {
+    if input_size < 0 { return 0 }
+    input_size + (input_size / 255) + 16
+}
+
+/// `LZ4_compress_default`: emits a valid uncompressed LZ4 literal-only block
+/// readable by any compliant LZ4 block decoder (matching `lz4.rs`).
+pub fn lz4_compress_default(
+    src_va: u64,
+    dst_va: u64,
+    src_size: i32,
+    dst_capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if src_va == 0u64 || dst_va == 0u64 || src_size <= 0 || dst_capacity <= 0 {
+        return 0
+    }
+    let len = src_size.to_u64()
+    let cap = dst_capacity.to_u64()
+    let extra_len_bytes: u64 = if len >= 15u64 { ((len - 15u64) / 255u64) + 1u64 } else { 0u64 }
+    let .Some(hdr_len) = checked_add_u64(1u64, extra_len_bytes) else { return 0 }
+    let .Some(needed) = checked_add_u64(hdr_len, len) else { return 0 }
+    if needed > cap || needed > std.i32.MAX.to_u64() {
+        return 0
+    }
+    let .Some(src) = guest_rd_bytes(src_va, len) else { return 0 }
+    if !guest_ok(dst_va, needed, true) { return 0 }
+    let out = std.bytes.Bytes.with_capacity(needed)
+    if len < 15u64 {
+        out.push_byte((len.to_u8()) << 4u8)
+    } else {
+        out.push_byte(0xF0u8)
+        let rem = len - 15u64
+        while rem >= 255u64 {
+            out.push_byte(255u8)
+            rem -= 255u64
+        }
+        out.push_byte(rem.to_u8())
+    }
+    out.push_bytes(src.view_of())
+    if !guest_wr_bytes(dst_va, out.view_of()) {
+        return 0
+    }
+    needed.to_i32()
+}
+
+/// `LZ4_decompress_safe`: full bounded LZ4 block decoder (including overlapping
+/// match copies). Returns decoded byte count on success or `-1` on error.
+pub fn lz4_decompress_safe(
+    src_va: u64,
+    dst_va: u64,
+    compressed_size: i32,
+    dst_capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if src_va == 0u64 || dst_va == 0u64 || compressed_size < 0 || dst_capacity < 0 {
+        return -1
+    }
+    if compressed_size == 0 {
+        return 0
+    }
+    let src_len = compressed_size.to_u64()
+    let dst_cap = dst_capacity.to_u64()
+    let .Some(src) = guest_rd_bytes(src_va, src_len) else { return -1 }
+    if dst_cap > MAX_GUEST_BUF_BYTES || (dst_cap > 0u64 && !guest_ok(dst_va, dst_cap, true)) {
+        return -1
+    }
+    let .Some(decoded) = decode_lz4_block(src.view_of(), dst_cap) else { return -1 }
+    if decoded.len() > std.i32.MAX.to_u64() { return -1 }
+    if !guest_wr_bytes(dst_va, decoded.view_of()) {
+        return -1
+    }
+    decoded.len().to_i32()
+}
+
+pub fn decode_lz4_block(src: [u8], dst_cap: u64) -> Option<Vec<u8>> {
+    let init_cap = min_u64(dst_cap, max_u64(src.len(), 64u64))
+    let dst: Vec<u8> = Vec.with_capacity(init_cap)
+    let sp: u64 = 0u64
+    let slen = src.len()
+    while sp < slen {
+        let token = src[sp]
+        sp += 1u64
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            loop {
+                if sp >= slen { return .None }
+                let b = src[sp]
+                sp += 1u64
+                let .Some(nl) = checked_add_u64(lit_len, b.to_u64()) else { return .None }
+                lit_len = nl
+                if b != 255u8 { break }
+            }
+        }
+        let .Some(sp_end) = checked_add_u64(sp, lit_len) else { return .None }
+        let .Some(dp_end) = checked_add_u64(dst.len(), lit_len) else { return .None }
+        if sp_end > slen || dp_end > dst_cap {
+            return .None
+        }
+        for i in 0u64..lit_len {
+            dst.push(src[sp + i])
+        }
+        sp = sp_end
+        if sp == slen {
+            break
+        }
+        let .Some(off_end) = checked_add_u64(sp, 2u64) else { return .None }
+        if off_end > slen {
+            return .None
+        }
+        let offset = src[sp].to_u64() | (src[sp + 1u64].to_u64() << 8u64)
+        sp = off_end
+        if offset == 0u64 || offset > dst.len() {
+            return .None
+        }
+        let match_nib = (token & 0x0Fu8).to_u64()
+        let match_len = match_nib + 4u64
+        if match_nib == 15u64 {
+            loop {
+                if sp >= slen { return .None }
+                let b = src[sp]
+                sp += 1u64
+                let .Some(nm) = checked_add_u64(match_len, b.to_u64()) else { return .None }
+                match_len = nm
+                if b != 255u8 { break }
+            }
+        }
+        let .Some(m_end) = checked_add_u64(dst.len(), match_len) else { return .None }
+        if m_end > dst_cap {
+            return .None
+        }
+        for _ in 0u64..match_len {
+            let b = dst[dst.len() - offset]
+            dst.push(b)
+        }
+    }
+    .Some(move dst)
+}

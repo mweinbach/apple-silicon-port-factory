@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs.
+// Closed-form sphere-vs-triangle sweep, convex-vs-triangle sweep, analytic
+// sweeps, and complete sweep dispatch across all 7 PhysX 3.4.2 geometry types.
+
+namespace win32_t3_middleware_1
+
+priv fn px_hit_flags_dnp() -> u16 {
+    PX_HIT_DISTANCE | PX_HIT_NORMAL | PX_HIT_POSITION
+}
+
+priv fn px_hit_flags_dn() -> u16 {
+    PX_HIT_DISTANCE | PX_HIT_NORMAL
+}
+
+/// Closed-form analytical sweep of sphere `(center, r_eff)` along `unit_dir`
+/// up to `max_dist` against world triangle `tri`.
+priv fn px_sweep_sphere_vs_triangle(
+    unit_dir: [f32; 3],
+    max_dist: f32,
+    center: [f32; 3],
+    r_eff: f32,
+    tri: PxTri,
+    hit_flags: u16,
+    double_sided: bool,
+) -> Option<PxSweepHitData> {
+    let ng = px_v3_cross(px_v3_sub(tri.v1, tri.v0), px_v3_sub(tri.v2, tri.v0))
+    let ng_len = px_v3_len(ng)
+    if ng_len <= 1.0e-12f32 { return .None }
+    let tri_n = px_v3_scale(ng, 1.0f32 / ng_len)
+    let dn = px_v3_dot(unit_dir, tri_n)
+    if !double_sided && dn >= 0.0f32 { return .None }
+
+    let is_mtd = (hit_flags & PX_HIT_MTD) != 0u16
+    let assume_no_overlap = (hit_flags & PX_HIT_ASSUME_NO_INITIAL_OVERLAP) != 0u16
+
+    if is_mtd || !assume_no_overlap {
+        let (cp, _) = px_closest_point_on_triangle(tri.v0, tri.v1, tri.v2, center)
+        let delta = px_v3_sub(center, cp)
+        let d2 = px_v3_len_sq(delta)
+        if d2 <= r_eff * r_eff {
+            if is_mtd {
+                let n = if d2 > 1.0e-12f32 {
+                    px_v3_scale(delta, 1.0f32 / std.f32.sqrt(d2))
+                } else if dn <= 0.0f32 {
+                    tri_n
+                } else {
+                    px_v3_neg(tri_n)
+                }
+                let depth = if d2 > 1.0e-12f32 {
+                    f32_max(r_eff - std.f32.sqrt(d2), 0.0f32)
+                } else {
+                    f32_max(r_eff, 0.0f32)
+                }
+                return .Some(PxSweepHitData {
+                    dist: -depth
+                    normal: n
+                    pos: cp
+                    flags: px_hit_flags_dnp()
+                })
+            }
+            return .Some(PxSweepHitData {
+                dist: 0.0f32
+                normal: px_v3_neg(unit_dir)
+                pos: px_v3_zero()
+                flags: px_hit_flags_dn()
+            })
+        }
+    }
+
+    if max_dist <= 0.0f32 { return .None }
+
+    let best_t = max_dist
+    let best_hit: Option<PxSweepHitData> = .None
+
+    if dn < -1.0e-7f32 {
+        let off = px_v3_scale(tri_n, r_eff)
+        if px_ray_triangle(
+            center,
+            unit_dir,
+            best_t,
+            px_v3_add(tri.v0, off),
+            px_v3_add(tri.v1, off),
+            px_v3_add(tri.v2, off),
+            true,
+        ) is .Some(rh) {
+            let pos = px_v3_sub(px_v3_add(center, px_v3_scale(unit_dir, rh.t)), off)
+            best_t = rh.t
+            best_hit = .Some(PxSweepHitData { dist: rh.t, normal: tri_n, pos, flags: px_hit_flags_dnp() })
+        }
+    } else if double_sided && dn > 1.0e-7f32 {
+        let neg_n = px_v3_neg(tri_n)
+        let off = px_v3_scale(neg_n, r_eff)
+        if px_ray_triangle(
+            center,
+            unit_dir,
+            best_t,
+            px_v3_add(tri.v0, off),
+            px_v3_add(tri.v1, off),
+            px_v3_add(tri.v2, off),
+            true,
+        ) is .Some(rh) {
+            let pos = px_v3_sub(px_v3_add(center, px_v3_scale(unit_dir, rh.t)), off)
+            best_t = rh.t
+            best_hit = .Some(PxSweepHitData { dist: rh.t, normal: neg_n, pos, flags: px_hit_flags_dnp() })
+        }
+    }
+
+    let ea: [[f32; 3]; 3] = [tri.v0, tri.v1, tri.v2]
+    let eb: [[f32; 3]; 3] = [tri.v1, tri.v2, tri.v0]
+    for i in 0u64..3u64 {
+        if px_ray_capsule(center, unit_dir, best_t, ea[i], eb[i], r_eff) is .Some(t) {
+            if t < best_t || best_hit.is_none() {
+                let hit_c = px_v3_add(center, px_v3_scale(unit_dir, t))
+                let (_, _, edge_pt) = px_dist_point_segment_sq(ea[i], eb[i], hit_c)
+                let n = px_v3_norm_or(px_v3_sub(hit_c, edge_pt), px_v3_neg(unit_dir))
+                best_t = t
+                best_hit = .Some(PxSweepHitData { dist: t, normal: n, pos: edge_pt, flags: px_hit_flags_dnp() })
+            }
+        }
+    }
+
+    best_hit
+}
+
+/// Sweep any bounded convex primitive `g0` at `p0` against world triangle `tri`.
+priv fn px_sweep_convex_vs_triangle(
+    unit_dir: [f32; 3],
+    max_dist: f32,
+    g0: PxConvexGeom,
+    p0: PxTransform,
+    tri: PxTri,
+    hit_flags: u16,
+    inflation: f32,
+    double_sided: bool,
+) -> Option<PxSweepHitData> needs { port_guest_mem.GuestMemSys } {
+    let infl = f32_max(inflation, 0.0f32)
+    if g0 is .Sphere { radius } {
+        return px_sweep_sphere_vs_triangle(unit_dir, max_dist, p0.p, radius + infl, tri, hit_flags, double_sided)
+    }
+
+    let ng = px_v3_cross(px_v3_sub(tri.v1, tri.v0), px_v3_sub(tri.v2, tri.v0))
+    let ng_len = px_v3_len(ng)
+    if ng_len <= 1.0e-12f32 { return .None }
+    let tri_n = px_v3_scale(ng, 1.0f32 / ng_len)
+    if !double_sided && px_v3_dot(unit_dir, tri_n) >= 0.0f32 { return .None }
+
+    let is_mtd = (hit_flags & PX_HIT_MTD) != 0u16
+    let assume_no_overlap = (hit_flags & PX_HIT_ASSUME_NO_INITIAL_OVERLAP) != 0u16
+    let shape_a = px_support_from_convex(g0, p0, infl)
+    let shape_b = px_support_from_triangle(tri)
+
+    if is_mtd || !assume_no_overlap {
+        let initial_pen = if infl == 0.0f32 {
+            px_penetration_convex_vs_triangle(g0, p0, tri)
+        } else {
+            px_gjk_epa_penetration(shape_a, shape_b)
+        }
+        if initial_pen is .Some((mtd_dir, depth)) {
+            if is_mtd {
+                let pos = px_support_point(shape_b, mtd_dir)
+                return .Some(PxSweepHitData {
+                    dist: -depth
+                    normal: mtd_dir
+                    pos
+                    flags: px_hit_flags_dnp()
+                })
+            }
+            return .Some(PxSweepHitData {
+                dist: 0.0f32
+                normal: px_v3_neg(unit_dir)
+                pos: px_v3_zero()
+                flags: px_hit_flags_dn()
+            })
+        }
+    }
+
+    if max_dist <= 0.0f32 { return .None }
+
+    let .Some((dist, raw_normal, pos)) = px_gjk_raycast_convex(shape_a, shape_b, unit_dir, max_dist) else {
+        return .None
+    }
+    let normal = if px_v3_dot(raw_normal, unit_dir) > 0.0f32 {
+        px_v3_neg(raw_normal)
+    } else {
+        raw_normal
+    }
+    .Some(PxSweepHitData { dist, normal, pos, flags: px_hit_flags_dnp() })
+}
+
+/// Sweep analytic `g0` along `unit_dir` up to `max_dist` against `g1`.
+priv fn px_sweep_analytic(
+    unit_dir: [f32; 3],
+    max_dist: f32,
+    g0: PxAnalyticGeom,
+    p0: PxTransform,
+    g1: PxAnalyticGeom,
+    p1: PxTransform,
+    hit_flags: u16,
+    inflation: f32,
+) -> Option<PxSweepHitData> needs { port_guest_mem.GuestMemSys } {
+    let infl = f32_max(inflation, 0.0f32)
+    if g0 is .Plane { return .None }
+    let is_mtd = (hit_flags & PX_HIT_MTD) != 0u16
+    let assume_no_overlap = (hit_flags & PX_HIT_ASSUME_NO_INITIAL_OVERLAP) != 0u16
+
+    let g0_infl: PxAnalyticGeom = match g0 {
+        .Sphere { radius } => .Sphere { radius: radius + infl }
+        .Capsule { radius, half_height } => .Capsule { radius: radius + infl, half_height }
+        .BoxGeom { half_extents } => .BoxGeom {
+            half_extents: [half_extents[0] + infl, half_extents[1] + infl, half_extents[2] + infl]
+        }
+        .Plane => .Plane
+    }
+
+    if g1 is .Plane {
+        let pl = px_world_plane_from_pose(p1)
+        let extreme_pt = px_v3_zero()
+        let extreme_dist = 0.0f32
+        match g0 {
+            .Sphere { radius } => {
+                let pt = px_v3_sub(p0.p, px_v3_scale(pl.n, radius + infl))
+                extreme_pt = pt
+                extreme_dist = px_world_plane_distance(pl, pt)
+            }
+            .Capsule { radius, half_height } => {
+                let (c0, c1) = px_capsule_segment(p0, half_height)
+                let end = if px_world_plane_distance(pl, c0) <= px_world_plane_distance(pl, c1) {
+                    c0
+                } else {
+                    c1
+                }
+                let pt = px_v3_sub(end, px_v3_scale(pl.n, radius + infl))
+                extreme_pt = pt
+                extreme_dist = px_world_plane_distance(pl, pt)
+            }
+            .BoxGeom { half_extents } => {
+                let corners = px_obb_corners(p0, half_extents)
+                let best = corners[0]
+                let best_d = px_world_plane_distance(pl, best)
+                for i in 1u64..8u64 {
+                    let c = corners[i]
+                    let d = px_world_plane_distance(pl, c)
+                    if d < best_d {
+                        best_d = d
+                        best = c
+                    }
+                }
+                let pt = px_v3_sub(best, px_v3_scale(pl.n, infl))
+                extreme_pt = pt
+                extreme_dist = px_world_plane_distance(pl, pt)
+            }
+            .Plane => return .None
+        }
+
+        if extreme_dist <= 0.0f32 {
+            if is_mtd {
+                let pos = px_v3_sub(extreme_pt, px_v3_scale(pl.n, extreme_dist))
+                return .Some(PxSweepHitData { dist: extreme_dist, normal: pl.n, pos, flags: px_hit_flags_dnp() })
+            }
+            if !assume_no_overlap {
+                return .Some(PxSweepHitData {
+                    dist: 0.0f32
+                    normal: px_v3_neg(unit_dir)
+                    pos: px_v3_zero()
+                    flags: px_hit_flags_dn()
+                })
+            }
+        }
+
+        let dn = px_v3_dot(unit_dir, pl.n)
+        if dn >= -1.0e-7f32 { return .None }
+        let t = -extreme_dist / dn
+        if t < 0.0f32 || t > max_dist { return .None }
+        let pos = px_v3_add(extreme_pt, px_v3_scale(unit_dir, t))
+        return .Some(PxSweepHitData { dist: t, normal: pl.n, pos, flags: px_hit_flags_dnp() })
+    }
+
+    if is_mtd || !assume_no_overlap {
+        if px_compute_penetration_analytic(g0_infl, p0, g1, p1) is .Some((mtd_dir, depth)) {
+            if is_mtd {
+                let .Some(shape_b) = px_support_from_analytic(g1, p1, 0.0f32) else { return .None }
+                let pos = px_support_point(shape_b, mtd_dir)
+                return .Some(PxSweepHitData {
+                    dist: -depth
+                    normal: mtd_dir
+                    pos
+                    flags: px_hit_flags_dnp()
+                })
+            }
+            return .Some(PxSweepHitData {
+                dist: 0.0f32
+                normal: px_v3_neg(unit_dir)
+                pos: px_v3_zero()
+                flags: px_hit_flags_dn()
+            })
+        }
+    }
+
+    if max_dist <= 0.0f32 { return .None }
+
+    match g0 {
+        .Sphere { radius: r0 } => match g1 {
+            .Sphere { radius: r1 } => {
+                let .Some((t, hit_c)) = px_ray_sphere(p0.p, unit_dir, max_dist, p1.p, r0 + r1 + infl) else {
+                    return .None
+                }
+                let n = px_v3_norm_or(px_v3_sub(hit_c, p1.p), px_v3_neg(unit_dir))
+                let pos = px_v3_add(p1.p, px_v3_scale(n, r1))
+                return .Some(PxSweepHitData { dist: t, normal: n, pos, flags: px_hit_flags_dnp() })
+            }
+            .Capsule { radius: r1, half_height } => {
+                let (c0, c1) = px_capsule_segment(p1, half_height)
+                let .Some(t) = px_ray_capsule(p0.p, unit_dir, max_dist, c0, c1, r0 + r1 + infl) else {
+                    return .None
+                }
+                let hit_c = px_v3_add(p0.p, px_v3_scale(unit_dir, t))
+                let (_, _, seg_pt) = px_dist_point_segment_sq(c0, c1, hit_c)
+                let n = px_v3_norm_or(px_v3_sub(hit_c, seg_pt), px_v3_neg(unit_dir))
+                let pos = px_v3_add(seg_pt, px_v3_scale(n, r1))
+                return .Some(PxSweepHitData { dist: t, normal: n, pos, flags: px_hit_flags_dnp() })
+            }
+            _ => {}
+        }
+        .Capsule { radius: r0, half_height } => match g1 {
+            .Sphere { radius: r1 } => {
+                let (c0, c1) = px_capsule_segment(p0, half_height)
+                let neg_d = px_v3_neg(unit_dir)
+                let .Some(t) = px_ray_capsule(p1.p, neg_d, max_dist, c0, c1, r0 + r1 + infl) else {
+                    return .None
+                }
+                let rel_sphere = px_v3_add(p1.p, px_v3_scale(neg_d, t))
+                let (_, _, seg_pt) = px_dist_point_segment_sq(c0, c1, rel_sphere)
+                let n = px_v3_norm_or(px_v3_sub(seg_pt, rel_sphere), neg_d)
+                let pos = px_v3_add(p1.p, px_v3_scale(n, r1))
+                return .Some(PxSweepHitData { dist: t, normal: n, pos, flags: px_hit_flags_dnp() })
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+
+    let .Some(shape_a) = px_support_from_analytic(g0, p0, infl) else { return .None }
+    let .Some(shape_b) = px_support_from_analytic(g1, p1, 0.0f32) else { return .None }
+    let .Some((dist, normal, pos)) = px_gjk_raycast_convex(shape_a, shape_b, unit_dir, max_dist) else {
+        return .None
+    }
+    .Some(PxSweepHitData { dist, normal, pos, flags: px_hit_flags_dnp() })
+}
+
+priv fn px_sweep_consider_tri(
+    unit_dir: [f32; 3],
+    c0: PxConvexGeom,
+    p0: PxTransform,
+    swept_b: PxBounds3,
+    face_index: u32,
+    tri: PxTri,
+    hit_flags: u16,
+    infl: f32,
+    double_sided: bool,
+    any_hit: bool,
+    mut best_dist: f32,
+    mut has_best: bool,
+    mut best: PxGeomSweepHit,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !px_bounds_overlaps(swept_b, px_bounds_from_triangle(tri)) { return false }
+    let query_max = if best_dist > 0.0f32 { best_dist } else { 0.0f32 }
+    if px_sweep_convex_vs_triangle(unit_dir, query_max, c0, p0, tri, hit_flags, infl, double_sided) is .Some(h) {
+        if !has_best || h.dist < best.dist {
+            best_dist = f32_max(h.dist, 0.0f32)
+            has_best = true
+            best = PxGeomSweepHit {
+                dist: h.dist
+                normal: h.normal
+                pos: h.pos
+                flags: h.flags
+                face_index
+            }
+            if any_hit { return true }
+        }
+    }
+    false
+}
+
+priv fn px_empty_geom_sweep_hit() -> PxGeomSweepHit {
+    PxGeomSweepHit {
+        dist: 0.0f32
+        normal: px_v3_zero()
+        pos: px_v3_zero()
+        flags: 0u16
+        face_index: PX_EOL
+    }
+}
+
+/// Complete sweep test across all 7 PhysX 3.4 geometry types.
+priv fn px_sweep_geom(
+    unit_dir: [f32; 3],
+    max_dist: f32,
+    g0: PxGeom,
+    p0: PxTransform,
+    g1: PxGeom,
+    p1: PxTransform,
+    hit_flags: u16,
+    inflation: f32,
+) -> Option<PxGeomSweepHit> needs { port_guest_mem.GuestMemSys } {
+    if px_geom_as_analytic(g0) is .Some(a0) && px_geom_as_analytic(g1) is .Some(a1) {
+        let .Some(h) = px_sweep_analytic(unit_dir, max_dist, a0, p0, a1, p1, hit_flags, inflation) else {
+            return .None
+        }
+        return .Some(PxGeomSweepHit {
+            dist: h.dist
+            normal: h.normal
+            pos: h.pos
+            flags: h.flags
+            face_index: PX_EOL
+        })
+    }
+
+    let .Some(c0) = px_geom_as_convex(g0) else { return .None }
+    let infl = f32_max(inflation, 0.0f32)
+    let is_mtd = (hit_flags & PX_HIT_MTD) != 0u16
+    let assume_no_overlap = (hit_flags & PX_HIT_ASSUME_NO_INITIAL_OVERLAP) != 0u16
+
+    match g1 {
+        .Plane => {
+            let .ConvexMesh { cv, scale } = c0 else { return .None }
+            let pl = px_world_plane_from_pose(p1)
+            let best_v = px_convex_world_vertex(cv, 0u64, scale, p0)
+            let best_d = px_world_plane_distance(pl, best_v)
+            for i in 1u64..cv.nb_verts {
+                let v = px_convex_world_vertex(cv, i, scale, p0)
+                let d = px_world_plane_distance(pl, v)
+                if d < best_d {
+                    best_d = d
+                    best_v = v
+                }
+            }
+            let extreme_pt = px_v3_sub(best_v, px_v3_scale(pl.n, infl))
+            let extreme_dist = px_world_plane_distance(pl, extreme_pt)
+            if extreme_dist <= 0.0f32 {
+                if is_mtd {
+                    let pos = px_v3_sub(extreme_pt, px_v3_scale(pl.n, extreme_dist))
+                    return .Some(PxGeomSweepHit {
+                        dist: extreme_dist
+                        normal: pl.n
+                        pos
+                        flags: px_hit_flags_dnp()
+                        face_index: PX_EOL
+                    })
+                }
+                if !assume_no_overlap {
+                    return .Some(PxGeomSweepHit {
+                        dist: 0.0f32
+                        normal: px_v3_neg(unit_dir)
+                        pos: px_v3_zero()
+                        flags: px_hit_flags_dn()
+                        face_index: PX_EOL
+                    })
+                }
+            }
+            let dn = px_v3_dot(unit_dir, pl.n)
+            if dn >= -1.0e-7f32 { return .None }
+            let t = -extreme_dist / dn
+            if t < 0.0f32 || t > max_dist { return .None }
+            let pos = px_v3_add(extreme_pt, px_v3_scale(unit_dir, t))
+            .Some(PxGeomSweepHit {
+                dist: t
+                normal: pl.n
+                pos
+                flags: px_hit_flags_dnp()
+                face_index: PX_EOL
+            })
+        }
+        .Sphere { .. } | .Capsule { .. } | .BoxGeom { .. } | .ConvexMesh { .. } => {
+            let .Some(c1) = px_geom_as_convex(g1) else { return .None }
+            let shape_a = px_support_from_convex(c0, p0, infl)
+            let shape_b = px_support_from_convex(c1, p1, 0.0f32)
+
+            if is_mtd || !assume_no_overlap {
+                let pen = if infl == 0.0f32 {
+                    px_compute_penetration_geom(g0, p0, g1, p1)
+                } else {
+                    px_gjk_epa_penetration(shape_a, shape_b)
+                }
+                if pen is .Some((mtd_dir, depth)) {
+                    if is_mtd {
+                        let pos = px_support_point(shape_b, mtd_dir)
+                        return .Some(PxGeomSweepHit {
+                            dist: -depth
+                            normal: mtd_dir
+                            pos
+                            flags: px_hit_flags_dnp()
+                            face_index: PX_EOL
+                        })
+                    }
+                    return .Some(PxGeomSweepHit {
+                        dist: 0.0f32
+                        normal: px_v3_neg(unit_dir)
+                        pos: px_v3_zero()
+                        flags: px_hit_flags_dn()
+                        face_index: PX_EOL
+                    })
+                }
+            }
+
+            if max_dist <= 0.0f32 { return .None }
+            let .Some((dist, normal, pos)) = px_gjk_raycast_convex(shape_a, shape_b, unit_dir, max_dist) else {
+                return .None
+            }
+            .Some(PxGeomSweepHit {
+                dist
+                normal
+                pos
+                flags: px_hit_flags_dnp()
+                face_index: PX_EOL
+            })
+        }
+        .TriangleMesh { tm, scale, mesh_flags } => {
+            if !px_trimesh_has_mesh(tm) { return .None }
+            let double_sided = (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0u16
+                || (mesh_flags & PX_MESH_GEOM_DOUBLE_SIDED) != 0u8
+            let any_hit = (hit_flags & PX_HIT_MESH_ANY) != 0u16
+
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, infl) else { return .None }
+            let swept_b = b0
+            let end_disp = px_v3_scale(unit_dir, max_dist)
+            px_bounds_include(mut swept_b, px_v3_add(b0.minimum, end_disp))
+            px_bounds_include(mut swept_b, px_v3_add(b0.maximum, end_disp))
+
+            if px_trimesh_world_bounds(tm, scale, p1, false) is .Some(b1) {
+                if !px_bounds_overlaps(swept_b, b1) { return .None }
+            }
+
+            let best_dist = max_dist
+            let has_best = false
+            let best = px_empty_geom_sweep_hit()
+            for tri_idx in 0u64..tm.nb_tris {
+                let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, p1) else { continue }
+                if px_sweep_consider_tri(
+                    unit_dir, c0, p0, swept_b, tri_idx.to_u32(), wt.tri,
+                    hit_flags, infl, double_sided, any_hit,
+                    mut best_dist, mut has_best, mut best,
+                ) {
+                    break
+                }
+            }
+            if has_best { .Some(best) } else { .None }
+        }
+        .HeightField { hf, height_scale, row_scale, column_scale, flags } => {
+            if !px_hf_has_samples(hf) { return .None }
+            let double_sided = (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0u16
+                || (flags & PX_MESH_GEOM_DOUBLE_SIDED) != 0u8
+            let any_hit = (hit_flags & PX_HIT_MESH_ANY) != 0u16
+
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, infl) else { return .None }
+            let swept_b = b0
+            let end_disp = px_v3_scale(unit_dir, max_dist)
+            px_bounds_include(mut swept_b, px_v3_add(b0.minimum, end_disp))
+            px_bounds_include(mut swept_b, px_v3_add(b0.maximum, end_disp))
+
+            let .Some(rng) = px_hf_cell_range_for_world_bounds(hf, swept_b, row_scale, column_scale, p1) else {
+                return .None
+            }
+
+            let best_dist = max_dist
+            let has_best = false
+            let best = px_empty_geom_sweep_hit()
+            let done = false
+            for r in rng.r_lo..=rng.r_hi {
+                for c in rng.c_lo..=rng.c_hi {
+                    let ct = px_hf_cell_triangles(hf, r, c, height_scale, row_scale, column_scale, p1)
+                    if ct.t0 is .Some(it0) {
+                        if px_sweep_consider_tri(
+                            unit_dir, c0, p0, swept_b, it0.face_index, it0.tri,
+                            hit_flags, infl, double_sided, any_hit,
+                            mut best_dist, mut has_best, mut best,
+                        ) {
+                            done = true
+                            break
+                        }
+                    }
+                    if ct.t1 is .Some(it1) {
+                        if px_sweep_consider_tri(
+                            unit_dir, c0, p0, swept_b, it1.face_index, it1.tri,
+                            hit_flags, infl, double_sided, any_hit,
+                            mut best_dist, mut has_best, mut best,
+                        ) {
+                            done = true
+                            break
+                        }
+                    }
+                }
+                if done { break }
+            }
+            if has_best { .Some(best) } else { .None }
+        }
+    }
+}

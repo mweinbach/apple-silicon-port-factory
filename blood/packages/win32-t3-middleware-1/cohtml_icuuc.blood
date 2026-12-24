@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/cohtml_icuuc.rs (lines 1..2712).
+// Builtin `cohtml_icuuc.dll` core state, lazy guest-visible vtable/singleton
+// backing, unaligned UTF-8/UTF-16 guest readers, dense handle tables (zero
+// top-byte handle tags), `u_setMemoryFunctions_69`, `udata_setCommonData_69`,
+// `icu_69::Locale`, and `icu_69::UnicodeString`.
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// Shared ICU 69 constants & guest layout geometry
+// ---------------------------------------------------------------------------
+
+pub const COHTML_UBRK_DONE: i32 = -1
+priv const COHTML_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const COHTML_MAX_U16: u64 = 32u64 * 1024u64 * 1024u64
+priv const COHTML_MAX_U16_I32: i32 = 33_554_432
+
+/// Guest `IcuBreakIterator` layout:
+/// - `+0x00`: `vtbl: u64` (24-slot MSVC x64 `BreakIterator` vtable)
+/// - `+0x08`: `handle_id: u64` (dense `u32` ID widened to `u64`)
+/// - `+0x10`: embedded 32-byte `CharIterShim`
+///   - `+0x00`: `vtbl: u64` (4-slot `CharacterIterator` shim vtable)
+///   - `+0x08`: `text_length: i32`
+///   - `+0x0C`: `pos: i32`
+///   - `+0x10`: `begin: i32`
+///   - `+0x14`: `end: i32`
+///   - `+0x18`: `text: u64` (`EMPTY_U16` or NUL-terminated guest UTF-16 buffer)
+priv const COHTML_BREAK_OBJ_SIZE: u64 = 48u64
+priv const COHTML_CHAR_ITER_OFFSET: u64 = 16u64
+priv const COHTML_CHAR_ITER_SIZE: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Custom allocator callbacks & state table entry types
+// ---------------------------------------------------------------------------
+
+/// Guest callbacks registered via `u_setMemoryFunctions_69`.
+@derive(Copy, Default, Eq, Show)
+pub struct CohtmlCustomMem {
+    pub context: u64 = 0u64
+    pub alloc_fn: u64 = 0u64
+    pub realloc_fn: u64 = 0u64
+    pub free_fn: u64 = 0u64
+}
+
+/// Normalized `icu_69::Locale` fields (stripped of embedded NUL bytes).
+pub struct CohtmlLocaleData {
+    pub language: str
+    pub country: str
+    pub variant: str
+    pub canonical: str
+}
+
+/// `icu_69::Locale` table entry (`owner_addr == 0` for static singletons).
+pub struct CohtmlLocaleEntry {
+    pub owner_addr: u64
+    pub data: CohtmlLocaleData
+}
+
+/// `icu_69::UnicodeString` table entry (`owner_addr == 0` for static singletons).
+pub struct CohtmlUstrEntry {
+    pub owner_addr: u64
+    pub units: Vec<u16>
+}
+
+/// `icu_69::BreakIterator` instance backed by optional host ICU or pure-Blood fallback.
+pub struct CohtmlBreakEntry {
+    pub kind: i32
+    pub locale: CohtmlLocaleData
+    pub text_buf: Vec<u16>
+    pub guest_text_va: u64
+    pub raw: u64
+    pub fallback_breaks: Vec<i32>
+    pub fallback_cursor: u64
+    pub has_guest_alloc: bool
+    pub guest_alloc_mf: CohtmlCustomMem
+    pub guest_alloc_ptr: u64
+}
+
+/// `UBiDi` instance backed by host `Middleware1Host.icu_bidi_*` operations.
+pub struct CohtmlBidiEntry {
+    pub raw: u64
+    pub max_length: i32
+    pub closed: bool
+    pub backing_is_custom: bool
+    pub backing_mf: CohtmlCustomMem
+    pub backing_ptr: u64
+    pub has_custom_mem: bool
+    pub custom_mem: CohtmlCustomMem
+    pub guest_buf_ptr: u64
+    pub guest_buf_cap: u64
+}
+
+/// Caller-owned `cohtml_icuuc.dll` state embedded in `Middleware1State`.
+pub struct CohtmlState {
+    pub vtbl_base: u64
+    pub vtbl_stride: u64
+    pub brk_vtbl_va: u64
+    pub char_iter_vtbl_va: u64
+    pub brk_class_id_va: u64
+    pub char_iter_class_id_va: u64
+    pub empty_u16_va: u64
+    pub singleton_default_va: u64
+    pub singleton_us_va: u64
+    pub singleton_root_va: u64
+    pub empty_ustr_slot_va: u64
+    pub default_locale: Option<CohtmlLocaleData>
+    pub heap_in_use: bool
+    pub has_custom_mem: bool
+    pub custom_mem: CohtmlCustomMem
+    pub locales: Map<u64, CohtmlLocaleEntry>
+    pub locale_by_addr: Map<u64, u64>
+    pub ustrs: Map<u64, CohtmlUstrEntry>
+    pub ustr_by_addr: Map<u64, u64>
+    pub breaks: Map<u64, CohtmlBreakEntry>
+    pub brk_by_addr: Map<u64, u64>
+    pub bidis: Map<u64, CohtmlBidiEntry>
+    pub bidi_by_addr: Map<u64, u64>
+}
+
+/// Construct an empty `CohtmlState` (all guest-heap storage is allocated lazily).
+pub fn CohtmlState.new() -> CohtmlState {
+    CohtmlState {
+        vtbl_base: 0u64
+        vtbl_stride: 0u64
+        brk_vtbl_va: 0u64
+        char_iter_vtbl_va: 0u64
+        brk_class_id_va: 0u64
+        char_iter_class_id_va: 0u64
+        empty_u16_va: 0u64
+        singleton_default_va: 0u64
+        singleton_us_va: 0u64
+        singleton_root_va: 0u64
+        empty_ustr_slot_va: 0u64
+        default_locale: .None
+        heap_in_use: false
+        has_custom_mem: false
+        custom_mem: CohtmlCustomMem.default()
+        locales: Map.new()
+        locale_by_addr: Map.new()
+        ustrs: Map.new()
+        ustr_by_addr: Map.new()
+        breaks: Map.new()
+        brk_by_addr: Map.new()
+        bidis: Map.new()
+        bidi_by_addr: Map.new()
+    }
+}
+
+/// Idempotently close all live host-backed native ICU handles in `c`.
+pub fn cohtml_close_all_native(mut c: CohtmlState) needs { Middleware1Host } {
+    let brk_keys = cohtml_copy_u64_keys(c.breaks.keys_view())
+    for k in brk_keys {
+        let .Some(entry) = c.breaks.remove(k) else { continue }
+        if entry.raw != 0u64 {
+            Middleware1Host.icu_brk_close(entry.raw)
+            entry.raw = 0u64
+            entry.text_buf = []
+            entry.fallback_breaks = [0]
+            entry.fallback_cursor = 0u64
+        }
+        c.breaks.insert(k, move entry)
+    }
+    let bidi_keys = cohtml_copy_u64_keys(c.bidis.keys_view())
+    for k in bidi_keys {
+        let .Some(entry) = c.bidis.remove(k) else { continue }
+        if entry.raw != 0u64 {
+            Middleware1Host.icu_bidi_close(entry.raw)
+            entry.raw = 0u64
+        }
+        entry.closed = true
+        c.bidis.insert(k, move entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy guest-visible vtables, class IDs, and `EMPTY_U16`
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_ensure_statics(mut st: Middleware1State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    let need_fill_vtbl = st.cohtml.vtbl_base != st.dispatch_base
+        || st.cohtml.vtbl_stride != st.dispatch_stride
+    if st.cohtml.brk_vtbl_va == 0u64 {
+        let va = heap_alloc(mut st, VT_BREAK_COUNT * 8u64)
+        if va != 0u64 {
+            st.cohtml.brk_vtbl_va = va
+            need_fill_vtbl = true
+        }
+    }
+    if st.cohtml.char_iter_vtbl_va == 0u64 {
+        let va = heap_alloc(mut st, VT_CHAR_ITER_COUNT * 8u64)
+        if va != 0u64 {
+            st.cohtml.char_iter_vtbl_va = va
+            need_fill_vtbl = true
+        }
+    }
+    if need_fill_vtbl && st.cohtml.brk_vtbl_va != 0u64 && st.cohtml.char_iter_vtbl_va != 0u64 {
+        let bbase = st.dispatch_base
+        let bstride = st.dispatch_stride
+        let bvt = st.cohtml.brk_vtbl_va
+        for i in 0u64..VT_BREAK_COUNT {
+            let slot_va = vtable_slot_va_at(bbase, bstride, VT_BREAK_BASE + i)
+            let _ = guest_wr_u64(bvt + i * 8u64, slot_va)
+        }
+        let cvt = st.cohtml.char_iter_vtbl_va
+        for i in 0u64..VT_CHAR_ITER_COUNT {
+            let slot_va = vtable_slot_va_at(bbase, bstride, VT_CHAR_ITER_BASE + i)
+            let _ = guest_wr_u64(cvt + i * 8u64, slot_va)
+        }
+        st.cohtml.vtbl_base = bbase
+        st.cohtml.vtbl_stride = bstride
+    }
+    if st.cohtml.brk_class_id_va == 0u64 {
+        st.cohtml.brk_class_id_va = heap_alloc(mut st, 1u64)
+    }
+    if st.cohtml.char_iter_class_id_va == 0u64 {
+        st.cohtml.char_iter_class_id_va = heap_alloc(mut st, 1u64)
+    }
+    if st.cohtml.empty_u16_va == 0u64 {
+        st.cohtml.empty_u16_va = heap_alloc(mut st, 2u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared scalar, Unicode predicate, slice, and error-code helpers
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_rd_err(err_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_i32(err_ptr) ?? U_ZERO_ERROR
+}
+
+priv fn cohtml_wr_err(err_ptr: u64, code: i32) needs { port_guest_mem.GuestMemSys } {
+    if err_ptr != 0u64 {
+        let _ = guest_wr_i32(err_ptr, code)
+    }
+}
+
+priv fn cohtml_i32_to_u64(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn cohtml_in_range(cp: u32, lo: u32, hi: u32) -> bool {
+    cp >= lo && cp <= hi
+}
+
+priv fn cohtml_cp_is_whitespace(cp: u32) -> bool {
+    let .Some(ch) = std.text.Char.check(cp) else { return false }
+    std.text.is_whitespace(ch)
+}
+
+priv fn cohtml_cp_is_alphabetic(cp: u32) -> bool {
+    let .Some(ch) = std.text.Char.check(cp) else { return false }
+    std.text.is_alphabetic(ch)
+}
+
+priv fn cohtml_cp_is_alphanumeric(cp: u32) -> bool {
+    let .Some(ch) = std.text.Char.check(cp) else { return false }
+    std.text.is_alphanumeric(ch)
+}
+
+priv fn cohtml_copy_u64_keys(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for k in src {
+        out.push(k)
+    }
+    out
+}
+
+priv fn cohtml_clone_i32_slice(src: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn cohtml_u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Custom ICU memory callback helpers & `u_setMemoryFunctions_69`
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_acquire_custom_mem(mut st: Middleware1State) -> Option<CohtmlCustomMem> {
+    st.cohtml.heap_in_use = true
+    if st.cohtml.has_custom_mem {
+        .Some(st.cohtml.custom_mem)
+    } else {
+        .None
+    }
+}
+
+priv fn cohtml_custom_alloc(mf: CohtmlCustomMem, size: u64) -> u64 needs { Middleware1Host } {
+    Middleware1Host.call_guest8(
+        mf.alloc_fn, mf.context, size, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) ?? 0u64
+}
+
+priv fn cohtml_custom_realloc(
+    mf: CohtmlCustomMem,
+    mem: u64,
+    size: u64,
+) -> u64 needs { Middleware1Host } {
+    Middleware1Host.call_guest8(
+        mf.realloc_fn, mf.context, mem, size, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) ?? 0u64
+}
+
+priv fn cohtml_custom_free(mf: CohtmlCustomMem, mem: u64) needs { Middleware1Host } {
+    if mem != 0u64 {
+        let _ = Middleware1Host.call_guest8(
+            mf.free_fn, mf.context, mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+    }
+}
+
+/// `udata_setCommonData_69`.
+pub fn cohtml_udata_set_common_data(err_ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) <= 0 {
+        cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+    }
+}
+
+/// `u_setMemoryFunctions_69`.
+pub fn cohtml_u_set_memory_functions(
+    mut st: Middleware1State,
+    ctx: u64,
+    a_fn: u64,
+    r_fn: u64,
+    f_fn: u64,
+    status_ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if status_ptr == 0u64 || cohtml_rd_err(status_ptr) > 0 {
+        return
+    }
+    if a_fn == 0u64 || r_fn == 0u64 || f_fn == 0u64 {
+        cohtml_wr_err(status_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if st.cohtml.heap_in_use {
+        cohtml_wr_err(status_ptr, U_INVALID_STATE_ERROR)
+        return
+    }
+    st.cohtml.has_custom_mem = true
+    st.cohtml.custom_mem = CohtmlCustomMem {
+        context: ctx
+        alloc_fn: a_fn
+        realloc_fn: r_fn
+        free_fn: f_fn
+    }
+    cohtml_wr_err(status_ptr, U_ZERO_ERROR)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned guest string & UTF-16 buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_rd_cstr_bytes(ptr: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < COHTML_MAX_BYTES {
+        let .Some(addr) = checked_add_u64(ptr, i) else { break }
+        let .Some(b) = guest_rd_u8(addr) else { break }
+        if b == 0u8 { break }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn cohtml_rd_cstr_string(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = cohtml_rd_cstr_bytes(ptr) else { return .None }
+    let rv = raw.view_of()
+    .Some(std.text.from_utf8_lossy(rv))
+}
+
+priv fn cohtml_rd_bytes_counted(ptr: u64, len: i32) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || len == 0 { return [] }
+    if len < 0 {
+        let .Some(b) = cohtml_rd_cstr_bytes(ptr) else { return [] }
+        return b
+    }
+    let n = min_u64(len.to_u64(), COHTML_MAX_BYTES)
+    let .Some(b) = guest_rd_bytes_raw(ptr, n) else { return [] }
+    b
+}
+
+priv fn cohtml_rd_utf8_to_u16(ptr: u64, len: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let bytes = cohtml_rd_bytes_counted(ptr, len)
+    if bytes.is_empty() { return [] }
+    let bv = bytes.view_of()
+    let text = std.text.from_utf8_lossy(bv)
+    win32_rt_base.utf8_to_utf16_units(text)
+}
+
+priv fn cohtml_rd_latin1_to_u16(ptr: u64, len: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let bytes = cohtml_rd_bytes_counted(ptr, len)
+    if bytes.is_empty() { return [] }
+    let n = bytes.len()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(bytes[i].to_u16())
+    }
+    out
+}
+
+priv fn cohtml_rd_u16(ptr: u64, len: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || len == 0 { return [] }
+    if len < 0 {
+        let out: Vec<u16> = []
+        let i: u64 = 0u64
+        while i < COHTML_MAX_U16 {
+            let .Some(off) = checked_mul_u64(i, 2u64) else { break }
+            let .Some(addr) = checked_add_u64(ptr, off) else { break }
+            let .Some(cu) = guest_rd_u16(addr) else { break }
+            if cu == 0u16 { break }
+            out.push(cu)
+            i += 1u64
+        }
+        return out
+    }
+    let n = min_u64(len.to_u64(), COHTML_MAX_U16)
+    let .Some(raw) = guest_rd_bytes_raw(ptr, n * 2u64) else { return [] }
+    let rv = raw.view_of()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(std.bytes.load_u16_le(rv, i * 2u64))
+    }
+    out
+}
+
+priv fn cohtml_alloc_guest_u16_buf(
+    mut st: Middleware1State,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    if n == 0u64 { return 0u64 }
+    let .Some(payload) = checked_mul_u64(n, 2u64) else { return 0u64 }
+    let .Some(total) = checked_add_u64(payload, 2u64) else { return 0u64 }
+    let va = heap_alloc(mut st, total)
+    if va == 0u64 { return 0u64 }
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..n {
+        bytes.push_u16_le(units[i])
+    }
+    bytes.push_u16_le(0u16)
+    let bv = bytes.view_of()
+    if !guest_wr_bytes_raw(va, bv) {
+        heap_free(mut st, va)
+        return 0u64
+    }
+    va
+}
+
+// ---------------------------------------------------------------------------
+// `icu_69::Locale` normalization, handle table, and exports
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_clone_locale_data(d: CohtmlLocaleData) -> CohtmlLocaleData {
+    CohtmlLocaleData {
+        language: d.language.clone()
+        country: d.country.clone()
+        variant: d.variant.clone()
+        canonical: d.canonical.clone()
+    }
+}
+
+priv fn cohtml_strip_nul(s: str) -> str {
+    let n = s.len()
+    let has_nul = for i in 0u64..n {
+        if s.byte(i) == 0u8 { break true }
+    } else {
+        false
+    }
+    if !has_nul { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    let ov = out.view_of()
+    std.text.from_utf8_lossy(ov)
+}
+
+priv fn cohtml_is_all_ascii_alpha(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if !std.text.is_ascii_alpha(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cohtml_titlecase_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if i == 0u64 {
+            out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+        } else {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+    }
+    let ov = out.view_of()
+    std.text.from_utf8_lossy(ov)
+}
+
+priv fn cohtml_str_slice_bytes(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let end = min_u64(to, n)
+    if from >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    for i in from..end {
+        out.push_byte(s.byte(i))
+    }
+    let ov = out.view_of()
+    std.text.from_utf8_lossy(ov)
+}
+
+priv fn cohtml_trim_start_at(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && s.byte(i) == '@' {
+        i += 1u64
+    }
+    if i == 0u64 { return s.clone() }
+    cohtml_str_slice_bytes(s, i, n)
+}
+
+priv fn cohtml_split_once_at(s: str) -> (str, str) {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == '@' {
+            return (cohtml_str_slice_bytes(s, 0u64, i), cohtml_str_slice_bytes(s, i + 1u64, n))
+        }
+    }
+    (s.clone(), "")
+}
+
+priv fn cohtml_join_from(parts: Vec<str>, start: u64, sep: str) -> str {
+    let n = parts.len()
+    if start >= n { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in start..n {
+        if i > start {
+            out.push_str(sep)
+        }
+        out.push_str(parts[i])
+    }
+    let ov = out.view_of()
+    std.text.from_utf8_lossy(ov)
+}
+
+priv fn cohtml_locale_parse(
+    raw_lang: str,
+    country: Option<str>,
+    variant: Option<str>,
+    keywords: Option<str>,
+) -> CohtmlLocaleData {
+    let raw_country = match country {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+    let raw_variant = match variant {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+    let raw_kw_trimmed = match keywords {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+    let raw_keywords = cohtml_trim_start_at(raw_kw_trimmed)
+    let lang_trimmed = raw_lang.trim()
+    if lang_trimmed.is_empty()
+        && raw_country.is_empty()
+        && raw_variant.is_empty()
+        && raw_keywords.is_empty()
+    {
+        return CohtmlLocaleData { language: "", country: "", variant: "", canonical: "" }
+    }
+
+    let split_pair = cohtml_split_once_at(lang_trimmed)
+    let base_from_lang = split_pair.0.clone()
+    let eff_keywords = if !raw_keywords.is_empty() {
+        raw_keywords
+    } else {
+        split_pair.1.clone()
+    }
+
+    let lang_str = ""
+    let script_str = ""
+    let country_str = ""
+    let variant_str = ""
+
+    if raw_country.is_empty() && raw_variant.is_empty() {
+        if std.text.eq_ignore_ascii_case(base_from_lang, "C")
+            || std.text.eq_ignore_ascii_case(base_from_lang, "POSIX")
+        {
+            lang_str = "en"
+            country_str = "US"
+            variant_str = "POSIX"
+        } else {
+            let normalized = std.text.replace(base_from_lang, "-", "_")
+            let parts = normalized.split("_")
+            let pcount = parts.len()
+            lang_str = if pcount > 0u64 { ascii_to_lower(parts[0u64]) } else { "" }
+            let p1 = if pcount > 1u64 { parts[1u64].clone() } else { "" }
+            if p1.len() == 4u64 && cohtml_is_all_ascii_alpha(p1) {
+                script_str = cohtml_titlecase_ascii(p1)
+                country_str = if pcount > 2u64 { ascii_to_upper(parts[2u64]) } else { "" }
+                variant_str = if pcount > 3u64 {
+                    ascii_to_upper(cohtml_join_from(parts, 3u64, "_"))
+                } else {
+                    ""
+                }
+            } else {
+                country_str = ascii_to_upper(p1)
+                variant_str = if pcount > 2u64 {
+                    ascii_to_upper(cohtml_join_from(parts, 2u64, "_"))
+                } else {
+                    ""
+                }
+            }
+        }
+    } else {
+        lang_str = ascii_to_lower(std.text.replace(base_from_lang, "-", "_"))
+        country_str = ascii_to_upper(raw_country)
+        variant_str = ascii_to_upper(raw_variant)
+    }
+
+    let canon = std.bytes.Bytes.new()
+    canon.push_str(lang_str)
+    if !script_str.is_empty() {
+        if !canon.is_empty() {
+            canon.push_byte('_')
+        }
+        canon.push_str(script_str)
+    }
+    if !country_str.is_empty() {
+        if !canon.is_empty() {
+            canon.push_byte('_')
+        }
+        canon.push_str(country_str)
+        if !variant_str.is_empty() {
+            canon.push_byte('_')
+            canon.push_str(variant_str)
+        }
+    } else if !variant_str.is_empty() {
+        if !canon.is_empty() {
+            canon.push_str("__")
+        }
+        canon.push_str(variant_str)
+    }
+    if !eff_keywords.is_empty() {
+        canon.push_byte('@')
+        canon.push_str(eff_keywords)
+    }
+    let cv = canon.view_of()
+    let canonical_str = std.text.from_utf8_lossy(cv)
+
+    CohtmlLocaleData {
+        language: cohtml_strip_nul(lang_str)
+        country: cohtml_strip_nul(country_str)
+        variant: cohtml_strip_nul(variant_str)
+        canonical: cohtml_strip_nul(canonical_str)
+    }
+}
+
+priv fn cohtml_locale_from_parts(
+    language: Option<str>,
+    country: Option<str>,
+    variant: Option<str>,
+    keywords: Option<str>,
+) -> CohtmlLocaleData needs { Middleware1Host } {
+    match language {
+        .Some(s) => cohtml_locale_parse(s, country, variant, keywords)
+        .None => cohtml_locale_default_fresh()
+    }
+}
+
+priv fn cohtml_locale_default_fresh() -> CohtmlLocaleData needs { Middleware1Host } {
+    if Middleware1Host.icu_default_locale() is .Some(s) {
+        if !s.is_empty() {
+            return cohtml_locale_parse(s, .None, .None, .None)
+        }
+    }
+    cohtml_locale_parse("en", .Some("US"), .None, .None)
+}
+
+priv fn cohtml_locale_default_cached(mut st: Middleware1State) -> CohtmlLocaleData needs { Middleware1Host } {
+    let .Some(d) = std.mem.replace(mut st.cohtml.default_locale, .None) else {
+        let fresh = cohtml_locale_default_fresh()
+        let copy = cohtml_clone_locale_data(fresh)
+        st.cohtml.default_locale = .Some(move fresh)
+        return copy
+    }
+    let copy = cohtml_clone_locale_data(d)
+    st.cohtml.default_locale = .Some(move d)
+    copy
+}
+
+priv fn cohtml_store_locale(
+    mut st: Middleware1State,
+    this: u64,
+    move data: CohtmlLocaleData,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return 0u64 }
+    if st.cohtml.locale_by_addr.remove(this) is .Some(old_h) {
+        let _ = st.cohtml.locales.remove(old_h)
+    }
+    let handle = alloc_handle(mut st)
+    if handle == 0u64 {
+        let _ = guest_wr_u64(this, 0u64)
+        return this
+    }
+    st.cohtml.locales.insert(handle, CohtmlLocaleEntry { owner_addr: this, data: move data })
+    st.cohtml.locale_by_addr.insert(this, handle)
+    let _ = guest_wr_u64(this, handle)
+    this
+}
+
+priv fn cohtml_lookup_locale_opt(
+    st: Middleware1State,
+    raw: u64,
+    addr: u64,
+) -> Option<CohtmlLocaleData> {
+    if raw != 0u64 {
+        if st.cohtml.locales.get_view(raw) is .Some(entry) {
+            return .Some(cohtml_clone_locale_data(entry.data))
+        }
+    }
+    if addr != 0u64 {
+        if st.cohtml.locale_by_addr.lookup(addr) is .Some(h) {
+            if st.cohtml.locales.get_view(h) is .Some(entry) {
+                return .Some(cohtml_clone_locale_data(entry.data))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cohtml_lookup_locale(
+    mut st: Middleware1State,
+    locale_ptr: u64,
+) -> CohtmlLocaleData needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if locale_ptr == 0u64 {
+        return cohtml_locale_default_cached(mut st)
+    }
+    let raw = guest_rd_u64(locale_ptr) ?? 0u64
+    let .Some(data) = cohtml_lookup_locale_opt(st, raw, locale_ptr) else {
+        return cohtml_locale_default_cached(mut st)
+    }
+    data
+}
+
+priv fn cohtml_alloc_static_locale_slot(
+    mut st: Middleware1State,
+    move data: CohtmlLocaleData,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slot_va = heap_alloc(mut st, 8u64)
+    if slot_va == 0u64 { return 0u64 }
+    let handle = alloc_handle(mut st)
+    if handle == 0u64 {
+        heap_free(mut st, slot_va)
+        return 0u64
+    }
+    st.cohtml.locales.insert(handle, CohtmlLocaleEntry { owner_addr: 0u64, data: move data })
+    let _ = guest_wr_u64(slot_va, handle)
+    slot_va
+}
+
+/// `icu_69::Locale::Locale()`.
+pub fn cohtml_locale_ctor_default(
+    mut st: Middleware1State,
+    this: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let data = cohtml_locale_default_fresh()
+    cohtml_store_locale(mut st, this, move data)
+}
+
+/// `icu_69::Locale::Locale(const char*, const char*, const char*, const char*)`.
+pub fn cohtml_locale_ctor(
+    mut st: Middleware1State,
+    this: u64,
+    lang: u64,
+    country: u64,
+    variant: u64,
+    kw: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let lang_s = cohtml_rd_cstr_string(lang)
+    let country_s = cohtml_rd_cstr_string(country)
+    let variant_s = cohtml_rd_cstr_string(variant)
+    let kw_s = cohtml_rd_cstr_string(kw)
+    let data = cohtml_locale_from_parts(lang_s, country_s, variant_s, kw_s)
+    cohtml_store_locale(mut st, this, move data)
+}
+
+/// `icu_69::Locale::Locale(const Locale&)`.
+pub fn cohtml_locale_ctor_copy(
+    mut st: Middleware1State,
+    this: u64,
+    other: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let src = cohtml_lookup_locale(mut st, other)
+    cohtml_store_locale(mut st, this, move src)
+}
+
+/// `icu_69::Locale::~Locale()`.
+pub fn cohtml_locale_dtor(
+    mut st: Middleware1State,
+    this: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return }
+    let raw = guest_rd_u64(this) ?? 0u64
+    if raw != 0u64 {
+        if st.cohtml.locales.remove(raw) is .Some(entry) {
+            let owner = entry.owner_addr
+            if owner != 0u64 {
+                if st.cohtml.locale_by_addr.lookup(owner) is .Some(cur_h) {
+                    if cur_h == raw {
+                        let _ = st.cohtml.locale_by_addr.remove(owner)
+                    }
+                }
+            }
+        }
+    }
+    if st.cohtml.locale_by_addr.remove(this) is .Some(h) {
+        let _ = st.cohtml.locales.remove(h)
+    }
+    let _ = guest_wr_u64(this, 0u64)
+}
+
+/// `icu_69::Locale::{getName,getLanguage,getCountry,getVariant}` (`0..=3`).
+pub fn cohtml_locale_get_field(
+    mut st: Middleware1State,
+    this: u64,
+    field: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let data = cohtml_lookup_locale(mut st, this)
+    match field {
+        0u32 => intern_guest_cstr(mut st, data.canonical)
+        1u32 => intern_guest_cstr(mut st, data.language)
+        2u32 => intern_guest_cstr(mut st, data.country)
+        3u32 => intern_guest_cstr(mut st, data.variant)
+        _ => intern_guest_cstr(mut st, "")
+    }
+}
+
+/// `icu_69::Locale::{getDefault,getUS,getRoot}` (`0=default, 1=en_US, 2=root`).
+pub fn cohtml_locale_get_singleton(
+    mut st: Middleware1State,
+    which: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if which == 1u32 {
+        if st.cohtml.singleton_us_va == 0u64 {
+            let data = cohtml_locale_parse("en", .Some("US"), .None, .None)
+            st.cohtml.singleton_us_va = cohtml_alloc_static_locale_slot(mut st, move data)
+        }
+        return st.cohtml.singleton_us_va
+    }
+    if which == 2u32 {
+        if st.cohtml.singleton_root_va == 0u64 {
+            let data = cohtml_locale_parse("", .None, .None, .None)
+            st.cohtml.singleton_root_va = cohtml_alloc_static_locale_slot(mut st, move data)
+        }
+        return st.cohtml.singleton_root_va
+    }
+    if st.cohtml.singleton_default_va == 0u64 {
+        let data = cohtml_locale_default_fresh()
+        st.cohtml.singleton_default_va = cohtml_alloc_static_locale_slot(mut st, move data)
+    }
+    st.cohtml.singleton_default_va
+}
+
+// ---------------------------------------------------------------------------
+// `icu_69::UnicodeString` handle table and exports
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_store_ustr(
+    mut st: Middleware1State,
+    this: u64,
+    move units: Vec<u16>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return 0u64 }
+    if st.cohtml.ustr_by_addr.remove(this) is .Some(old_h) {
+        let _ = st.cohtml.ustrs.remove(old_h)
+    }
+    let handle = alloc_handle(mut st)
+    if handle == 0u64 {
+        let _ = guest_wr_u64(this, 0u64)
+        return this
+    }
+    st.cohtml.ustrs.insert(handle, CohtmlUstrEntry { owner_addr: this, units: move units })
+    st.cohtml.ustr_by_addr.insert(this, handle)
+    let _ = guest_wr_u64(this, handle)
+    this
+}
+
+priv fn cohtml_lookup_ustr_len(st: Middleware1State, raw: u64, addr: u64) -> u64 {
+    if raw != 0u64 {
+        if st.cohtml.ustrs.get_view(raw) is .Some(entry) {
+            return entry.units.len()
+        }
+    }
+    if addr != 0u64 {
+        if st.cohtml.ustr_by_addr.lookup(addr) is .Some(h) {
+            if st.cohtml.ustrs.get_view(h) is .Some(entry) {
+                return entry.units.len()
+            }
+        }
+    }
+    0u64
+}
+
+priv fn cohtml_lookup_ustr_cloned(
+    st: Middleware1State,
+    ustr_ptr: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    if ustr_ptr == 0u64 { return [] }
+    let raw = guest_rd_u64(ustr_ptr) ?? 0u64
+    if raw != 0u64 {
+        if st.cohtml.ustrs.get_view(raw) is .Some(entry) {
+            return clone_u16_slice(entry.units.view_of())
+        }
+    }
+    if st.cohtml.ustr_by_addr.lookup(ustr_ptr) is .Some(h) {
+        if st.cohtml.ustrs.get_view(h) is .Some(entry) {
+            return clone_u16_slice(entry.units.view_of())
+        }
+    }
+    []
+}
+
+priv fn cohtml_static_empty_ustr_slot(
+    mut st: Middleware1State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.cohtml.empty_ustr_slot_va != 0u64 {
+        return st.cohtml.empty_ustr_slot_va
+    }
+    let slot_va = heap_alloc(mut st, 8u64)
+    if slot_va == 0u64 { return 0u64 }
+    let handle = alloc_handle(mut st)
+    if handle == 0u64 {
+        heap_free(mut st, slot_va)
+        return 0u64
+    }
+    st.cohtml.ustrs.insert(handle, CohtmlUstrEntry { owner_addr: 0u64, units: [] })
+    let _ = guest_wr_u64(slot_va, handle)
+    st.cohtml.empty_ustr_slot_va = slot_va
+    slot_va
+}
+
+/// `icu_69::UnicodeString::UnicodeString()`.
+pub fn cohtml_ustr_ctor_empty(
+    mut st: Middleware1State,
+    this: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let empty: Vec<u16> = []
+    cohtml_store_ustr(mut st, this, move empty)
+}
+
+/// `icu_69::UnicodeString::UnicodeString(const char*[, int32_t])`.
+pub fn cohtml_ustr_ctor_utf8(
+    mut st: Middleware1State,
+    this: u64,
+    data: u64,
+    len: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u16s = cohtml_rd_utf8_to_u16(data, len)
+    cohtml_store_ustr(mut st, this, move u16s)
+}
+
+/// `icu_69::UnicodeString::UnicodeString(const char*, int32_t, const char*)`.
+pub fn cohtml_ustr_ctor_codepage(
+    mut st: Middleware1State,
+    this: u64,
+    data: u64,
+    len: i32,
+    cp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cp_str = cohtml_rd_cstr_string(cp) ?? ""
+    let is_latin1 = std.text.eq_ignore_ascii_case(cp_str, "ISO-8859-1")
+        || std.text.eq_ignore_ascii_case(cp_str, "ISO8859-1")
+        || std.text.eq_ignore_ascii_case(cp_str, "latin1")
+    let u16s = if is_latin1 {
+        cohtml_rd_latin1_to_u16(data, len)
+    } else {
+        cohtml_rd_utf8_to_u16(data, len)
+    }
+    cohtml_store_ustr(mut st, this, move u16s)
+}
+
+/// `icu_69::UnicodeString` UTF-16 constructors (`len < 0` for NUL-terminated).
+pub fn cohtml_ustr_ctor_u16_len(
+    mut st: Middleware1State,
+    this: u64,
+    text: u64,
+    len: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u16s = cohtml_rd_u16(text, len)
+    cohtml_store_ustr(mut st, this, move u16s)
+}
+
+/// `icu_69::UnicodeString::UnicodeString(const UnicodeString&)`.
+pub fn cohtml_ustr_ctor_copy(
+    mut st: Middleware1State,
+    this: u64,
+    other: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u16s = cohtml_lookup_ustr_cloned(st, other)
+    cohtml_store_ustr(mut st, this, move u16s)
+}
+
+/// `icu_69::UnicodeString::~UnicodeString()`.
+pub fn cohtml_ustr_dtor(
+    mut st: Middleware1State,
+    this: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return }
+    let raw = guest_rd_u64(this) ?? 0u64
+    if raw != 0u64 {
+        if st.cohtml.ustrs.remove(raw) is .Some(entry) {
+            let owner = entry.owner_addr
+            if owner != 0u64 {
+                if st.cohtml.ustr_by_addr.lookup(owner) is .Some(cur_h) {
+                    if cur_h == raw {
+                        let _ = st.cohtml.ustr_by_addr.remove(owner)
+                    }
+                }
+            }
+        }
+    }
+    if st.cohtml.ustr_by_addr.remove(this) is .Some(h) {
+        let _ = st.cohtml.ustrs.remove(h)
+    }
+    let _ = guest_wr_u64(this, 0u64)
+}
+
+/// `icu_69::UnicodeString::length() const`.
+pub fn cohtml_ustr_length(
+    st: Middleware1State,
+    this: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return 0 }
+    let raw = guest_rd_u64(this) ?? 0u64
+    let len = cohtml_lookup_ustr_len(st, raw, this)
+    min_u64(len, std.i32.MAX.to_u64()).to_i32()
+}
+
+/// `icu_69::UnicodeString::fromUTF8(StringPiece)` (MSVC x64 hidden sret in `out`).
+pub fn cohtml_ustr_from_utf8(
+    mut st: Middleware1State,
+    out: u64,
+    string_piece: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u16s: Vec<u16> = if string_piece == 0u64 {
+        []
+    } else {
+        let data_ptr = guest_rd_u64(string_piece) ?? 0u64
+        let data_len = match checked_add_u64(string_piece, 8u64) {
+            .Some(len_va) => guest_rd_i32(len_va) ?? 0
+            .None => 0
+        }
+        if data_len <= 0 {
+            []
+        } else {
+            cohtml_rd_utf8_to_u16(data_ptr, data_len)
+        }
+    }
+    cohtml_store_ustr(mut st, out, move u16s)
+}

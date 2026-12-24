@@ -1,0 +1,1033 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs and
+// crates/win32-rt/src/misc/pxfoundation_x64.rs.
+// Public `PxTransformFromSegment`, `PxGeometryQuery`, and `PxMeshQuery` entry
+// points (10 exports) for `physx3common_x64.dll`.
+
+namespace win32_t3_middleware_1
+
+@derive(Copy)
+priv struct PxTriRayHit {
+    face_index: u32
+    t: f32
+    u: f32
+    v: f32
+    normal: [f32; 3]
+    order: u64
+}
+
+@derive(Copy)
+priv struct PxHfPtBest {
+    sq: f32
+    cp: [f32; 3]
+    tested: bool
+}
+
+// ---------------------------------------------------------------------------
+// Hit writers & shared triangle-query helpers
+// ---------------------------------------------------------------------------
+
+/// Writes one `PxRaycastHit` into `dst`, preserving `actor` (`+0x00`) and `shape` (`+0x08`).
+priv fn px_write_raycast_hit(
+    dst: u64,
+    face_index: u32,
+    out_flags: u16,
+    position: [f32; 3],
+    normal: [f32; 3],
+    distance: f32,
+    u: f32,
+    v: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(dst, PX_RAYCAST_HIT_SIZE) { return }
+    let _ = guest_wr_u32(dst + 0x10u64, face_index)
+    let _ = guest_wr_u16(dst + 0x18u64, out_flags)
+    let _ = px_wr_vec3(dst + 0x1Cu64, position)
+    let _ = px_wr_vec3(dst + 0x28u64, normal)
+    let _ = guest_wr_f32(dst + 0x34u64, distance)
+    let _ = guest_wr_f32(dst + 0x38u64, u)
+    let _ = guest_wr_f32(dst + 0x3Cu64, v)
+}
+
+/// Writes one `PxSweepHit` into `dst`, preserving `actor` (`+0x00`), `shape` (`+0x08`), and tail pads.
+priv fn px_write_sweep_hit(
+    dst: u64,
+    face_index: u32,
+    out_flags: u16,
+    position: [f32; 3],
+    normal: [f32; 3],
+    distance: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(dst, PX_SWEEP_HIT_SIZE) { return }
+    let _ = guest_wr_u32(dst + 0x10u64, face_index)
+    let _ = guest_wr_u16(dst + 0x18u64, out_flags)
+    let _ = px_wr_vec3(dst + 0x1Cu64, position)
+    let _ = px_wr_vec3(dst + 0x28u64, normal)
+    let _ = guest_wr_f32(dst + 0x34u64, distance)
+}
+
+priv fn px_emit_triangle_ray_hits(
+    origin: [f32; 3],
+    unit_dir: [f32; 3],
+    hit_flags: u16,
+    max_hits: u32,
+    ray_hits: u64,
+    mut hits: Vec<PxTriRayHit>,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if hits.is_empty() { return 0u32 }
+    let multiple = (hit_flags & PX_HIT_MESH_MULTIPLE) != 0u16 && max_hits > 1u32
+    if hits.len() > 1u64 {
+        hits.sort_by { a, b =>
+            let ka = px_f32_sort_key(a.t)
+            let kb = px_f32_sort_key(b.t)
+            if ka < kb {
+                .Less
+            } else if ka > kb {
+                .Greater
+            } else if a.order < b.order {
+                .Less
+            } else if a.order > b.order {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    let count = if multiple {
+        min_u64(hits.len(), max_hits.to_u64())
+    } else {
+        1u64
+    }
+    let want_pos = (hit_flags & PX_HIT_POSITION) != 0u16
+    let want_norm = (hit_flags & PX_HIT_NORMAL) != 0u16
+    let want_uv = (hit_flags & PX_HIT_UV) != 0u16
+    let out_flags = PX_HIT_DISTANCE | PX_HIT_FACE_INDEX
+    if want_pos { out_flags |= PX_HIT_POSITION }
+    if want_norm { out_flags |= PX_HIT_NORMAL }
+    if want_uv { out_flags |= PX_HIT_UV }
+
+    for i in 0u64..count {
+        let h = hits[i]
+        let pos = if want_pos { px_v3_add(origin, px_v3_scale(unit_dir, h.t)) } else { px_v3_zero() }
+        let norm = if want_norm { h.normal } else { px_v3_zero() }
+        let u = if want_uv { h.u } else { 0.0f32 }
+        let v = if want_uv { h.v } else { 0.0f32 }
+        if px_addr_indexed(ray_hits, i, PX_RAYCAST_HIT_SIZE) is .Some(dst) {
+            px_write_raycast_hit(dst, h.face_index, out_flags, pos, norm, h.t, u, v)
+        }
+    }
+    count.to_u32()
+}
+
+priv fn px_hf_test_pt_cell(
+    hf: PxHeightFieldView,
+    r: u64,
+    c: u64,
+    height_scale: f32,
+    row_scale: f32,
+    column_scale: f32,
+    pose: PxTransform,
+    pt: [f32; 3],
+    mut best: PxHfPtBest,
+) needs { port_guest_mem.GuestMemSys } {
+    let ct = px_hf_cell_triangles(hf, r, c, height_scale, row_scale, column_scale, pose)
+    if ct.t0 is .Some(it0) {
+        let (cp, _) = px_closest_point_on_triangle(it0.tri.v0, it0.tri.v1, it0.tri.v2, pt)
+        let d2 = px_v3_len_sq(px_v3_sub(pt, cp))
+        best.tested = true
+        if d2 < best.sq {
+            best.sq = d2
+            best.cp = cp
+        }
+    }
+    if ct.t1 is .Some(it1) {
+        let (cp, _) = px_closest_point_on_triangle(it1.tri.v0, it1.tri.v1, it1.tri.v2, pt)
+        let d2 = px_v3_len_sq(px_v3_sub(pt, cp))
+        best.tested = true
+        if d2 < best.sq {
+            best.sq = d2
+            best.cp = cp
+        }
+    }
+}
+
+priv fn px_ray_record_tri(
+    origin: [f32; 3],
+    unit_dir: [f32; 3],
+    max_dist: f32,
+    face_index: u32,
+    tri: PxTri,
+    double_sided: bool,
+    multiple: bool,
+    any_hit: bool,
+    mut best_t: f32,
+    mut next_order: u64,
+    mut hits: Vec<PxTriRayHit>,
+) -> bool {
+    let limit = if multiple { max_dist } else { best_t }
+    if px_ray_triangle(origin, unit_dir, limit, tri.v0, tri.v1, tri.v2, double_sided) is .Some(rh) {
+        let h = PxTriRayHit {
+            face_index
+            t: rh.t
+            u: rh.u
+            v: rh.v
+            normal: rh.normal
+            order: next_order
+        }
+        next_order += 1u64
+        if multiple {
+            hits.push(h)
+        } else {
+            best_t = rh.t
+            hits.clear()
+            hits.push(h)
+            if any_hit { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public exports
+// ---------------------------------------------------------------------------
+
+/// `physx::PxTransformFromSegment`.
+pub fn physx_transform_from_segment(
+    sret: u64,
+    p0: u64,
+    p1: u64,
+    half_height: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let a = if p0 == 0u64 { px_v3_zero() } else { px_rd_vec3(p0) ?? px_v3_zero() }
+    let b = if p1 == 0u64 { px_v3_zero() } else { px_rd_vec3(p1) ?? px_v3_zero() }
+    let axis = px_v3_sub(b, a)
+    let height = px_v3_len(axis)
+    if half_height != 0u64 {
+        let _ = guest_wr_f32(half_height, height * 0.5f32)
+    }
+    if sret != 0u64 {
+        let mid: [f32; 3] = [
+            (a[0] + b[0]) * 0.5f32,
+            (a[1] + b[1]) * 0.5f32,
+            (a[2] + b[2]) * 0.5f32,
+        ]
+        let q: [f32; 4] = if height < 1.0e-6f32 {
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        } else {
+            let inv = 1.0f32 / height
+            px_shortest_rotation_quat(
+                [1.0f32, 0.0f32, 0.0f32],
+                [axis[0] * inv, axis[1] * inv, axis[2] * inv],
+            )
+        }
+        let _ = px_wr_pose(sret, PxTransform { q, p: mid })
+    }
+    sret
+}
+
+/// `physx::PxGeometryQuery::getWorldBounds`.
+pub fn physx_geom_get_world_bounds(
+    sret: u64,
+    geom: u64,
+    pose_ptr: u64,
+    inflation: f32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if sret == 0u64 { return sret }
+    let pose = px_rd_pose(pose_ptr)
+    let infl = if f32_is_finite(inflation) && inflation > 0.0f32 { inflation } else { 1.0f32 }
+    let bounds = match px_read_geometry(geom) {
+        .Some(g) => match g {
+            .Sphere { radius } => {
+                let e = radius * infl
+                PxBounds3 {
+                    minimum: [pose.p[0] - e, pose.p[1] - e, pose.p[2] - e]
+                    maximum: [pose.p[0] + e, pose.p[1] + e, pose.p[2] + e]
+                }
+            }
+            .Plane => {
+                let big = px_max_bounds_extents()
+                let min_pt: [f32; 3] = [-big, -big, -big]
+                let max_pt: [f32; 3] = [big, big, big]
+                let pl = px_world_plane_from_pose(pose)
+                let ax: [f32; 3] = [
+                    std.f32.abs(pl.n[0]),
+                    std.f32.abs(pl.n[1]),
+                    std.f32.abs(pl.n[2]),
+                ]
+                let eps = 1.0e-6f32
+                let one_m = 1.0f32 - eps
+                for i in 0u64..3u64 {
+                    let i1 = (i + 1u64) % 3u64
+                    let i2 = (i + 2u64) % 3u64
+                    if ax[i] > one_m && ax[i1] < eps && ax[i2] < eps {
+                        if pl.n[i] > 0.0f32 {
+                            max_pt[i] = -pl.d
+                        } else {
+                            min_pt[i] = pl.d
+                        }
+                        break
+                    }
+                }
+                px_bounds_scale_inflation(PxBounds3 { minimum: min_pt, maximum: max_pt }, infl)
+            }
+            .Capsule { radius, half_height } => {
+                let d = px_quat_basis(pose.q)[0]
+                let ext = px_v3_zero()
+                for i in 0u64..3u64 {
+                    ext[i] = (std.f32.abs(d[i]) * half_height + radius) * infl
+                }
+                PxBounds3 { minimum: px_v3_sub(pose.p, ext), maximum: px_v3_add(pose.p, ext) }
+            }
+            .BoxGeom { half_extents: he } => {
+                let b = px_quat_basis(pose.q)
+                let ext = px_v3_zero()
+                for i in 0u64..3u64 {
+                    ext[i] = (std.f32.abs(b[0][i] * he[0])
+                        + std.f32.abs(b[1][i] * he[1])
+                        + std.f32.abs(b[2][i] * he[2]))
+                        * infl
+                }
+                PxBounds3 { minimum: px_v3_sub(pose.p, ext), maximum: px_v3_add(pose.p, ext) }
+            }
+            .ConvexMesh { cv, scale } => match px_convex_world_bounds(cv, scale, pose) {
+                .Some(b) => px_bounds_scale_inflation(b, infl)
+                .None => px_bounds_empty()
+            }
+            .TriangleMesh { tm, scale, mesh_flags } => {
+                let tight = (mesh_flags & PX_MESH_GEOM_TIGHT_BOUNDS) != 0u8
+                match px_trimesh_world_bounds(tm, scale, pose, tight) {
+                    .Some(b) => px_bounds_scale_inflation(b, infl)
+                    .None => px_bounds_empty()
+                }
+            }
+            .HeightField { hf, height_scale, row_scale, column_scale, .. } => {
+                match px_hf_world_bounds(hf, height_scale, row_scale, column_scale, pose) {
+                    .Some(b) => px_bounds_scale_inflation(b, infl)
+                    .None => px_bounds_empty()
+                }
+            }
+        }
+        .None => px_bounds_empty()
+    }
+    let _ = px_wr_bounds(sret, bounds)
+    sret
+}
+
+/// `physx::PxGeometryQuery::pointDistance` (returns squared distance, `0.0` inside, `-1.0` invalid).
+pub fn physx_geom_point_distance(
+    point: u64,
+    geom: u64,
+    pose_ptr: u64,
+    closest_point: u64,
+) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if point == 0u64 { return -1.0f32 }
+    let .Some(pt) = px_rd_vec3(point) else { return -1.0f32 }
+    let pose = px_rd_pose(pose_ptr)
+    let .Some(g) = px_read_geometry(geom) else { return -1.0f32 }
+    match g {
+        .Sphere { radius } => {
+            let delta = px_v3_sub(pt, pose.p)
+            let d = px_v3_len(delta)
+            if d <= radius { return 0.0f32 }
+            if closest_point != 0u64 {
+                let cp = px_v3_add(pose.p, px_v3_scale(delta, radius / d))
+                let _ = px_wr_vec3(closest_point, cp)
+            }
+            (d - radius) * (d - radius)
+        }
+        .Capsule { radius, half_height } => {
+            let (p0, p1) = px_capsule_segment(pose, half_height)
+            let (sq_dist, _, seg_cp) = px_dist_point_segment_sq(p0, p1, pt)
+            if sq_dist <= radius * radius { return 0.0f32 }
+            let d = std.f32.sqrt(sq_dist)
+            if closest_point != 0u64 {
+                let dir = px_v3_norm_or(px_v3_sub(pt, seg_cp), [1.0f32, 0.0f32, 0.0f32])
+                let _ = px_wr_vec3(closest_point, px_v3_add(seg_cp, px_v3_scale(dir, radius)))
+            }
+            (d - radius) * (d - radius)
+        }
+        .BoxGeom { half_extents } => {
+            let (sq_dist, local_cp) = px_dist_point_obb_sq(pt, pose, half_extents)
+            if closest_point != 0u64 && sq_dist != 0.0f32 {
+                let _ = px_wr_vec3(closest_point, px_pose_transform(pose, local_cp))
+            }
+            sq_dist
+        }
+        .Plane => {
+            let pl = px_world_plane_from_pose(pose)
+            let d = px_world_plane_distance(pl, pt)
+            if d <= 0.0f32 { return 0.0f32 }
+            if closest_point != 0u64 {
+                let _ = px_wr_vec3(closest_point, px_v3_sub(pt, px_v3_scale(pl.n, d)))
+            }
+            d * d
+        }
+        .ConvexMesh { cv, scale } => {
+            let .Some((sq_dist, cp)) = px_point_distance_convex_mesh(pt, cv, scale, pose) else {
+                return -1.0f32
+            }
+            if sq_dist == 0.0f32 { return 0.0f32 }
+            if closest_point != 0u64 {
+                let _ = px_wr_vec3(closest_point, cp)
+            }
+            sq_dist
+        }
+        .TriangleMesh { tm, scale, .. } => {
+            if !px_trimesh_has_mesh(tm) { return -1.0f32 }
+            let best_sq = f32_max_val()
+            let best_cp = pt
+            let tested = false
+            for tri_idx in 0u64..tm.nb_tris {
+                let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, pose) else { continue }
+                let (cp, _) = px_closest_point_on_triangle(wt.tri.v0, wt.tri.v1, wt.tri.v2, pt)
+                let d2 = px_v3_len_sq(px_v3_sub(pt, cp))
+                tested = true
+                if d2 < best_sq {
+                    best_sq = d2
+                    best_cp = cp
+                    if best_sq == 0.0f32 { break }
+                }
+            }
+            if !tested { return -1.0f32 }
+            if closest_point != 0u64 {
+                let _ = px_wr_vec3(closest_point, best_cp)
+            }
+            best_sq
+        }
+        .HeightField { hf, height_scale, row_scale, column_scale, .. } => {
+            if !px_hf_has_samples(hf)
+                || !f32_is_finite(row_scale)
+                || !f32_is_finite(column_scale)
+                || !f32_is_finite(height_scale)
+                || std.f32.abs(row_scale) < 1.0e-12f32
+                || std.f32.abs(column_scale) < 1.0e-12f32
+            {
+                return -1.0f32
+            }
+            let pt_loc = px_pose_transform_inv(pose, pt)
+            let max_r = hf.rows - 2u64
+            let max_c = hf.cols - 2u64
+            let max_r_i = max_r.cast_signed()
+            let max_c_i = max_c.cast_signed()
+            let r_seed = px_clamp_i64(std.f32.floor(pt_loc[0] / row_scale).to_i64(), 0i64, max_r_i).cast_unsigned()
+            let c_seed = px_clamp_i64(std.f32.floor(pt_loc[2] / column_scale).to_i64(), 0i64, max_c_i).cast_unsigned()
+
+            let best = PxHfPtBest { sq: f32_max_val(), cp: pt, tested: false }
+            px_hf_test_pt_cell(hf, r_seed, c_seed, height_scale, row_scale, column_scale, pose, pt, mut best)
+
+            let r_lo: u64 = 0u64
+            let r_hi: u64 = max_r
+            let c_lo: u64 = 0u64
+            let c_hi: u64 = max_c
+            if f32_is_finite(best.sq) {
+                let dist = std.f32.sqrt(best.sq)
+                let r_rad = px_sat_add_i64(std.f32.ceil(dist / std.f32.abs(row_scale)).to_i64(), 1i64)
+                let c_rad = px_sat_add_i64(std.f32.ceil(dist / std.f32.abs(column_scale)).to_i64(), 1i64)
+                let rs = r_seed.cast_signed()
+                let cs = c_seed.cast_signed()
+                r_lo = px_max_i64(px_sat_sub_i64(rs, r_rad), 0i64).cast_unsigned()
+                r_hi = px_min_i64(px_sat_add_i64(rs, r_rad), max_r_i).cast_unsigned()
+                c_lo = px_max_i64(px_sat_sub_i64(cs, c_rad), 0i64).cast_unsigned()
+                c_hi = px_min_i64(px_sat_add_i64(cs, c_rad), max_c_i).cast_unsigned()
+            }
+
+            for r in r_lo..=r_hi {
+                let x0 = r.to_f32() * row_scale
+                let x1 = (r + 1u64).to_f32() * row_scale
+                let x_lo = f32_min(x0, x1)
+                let x_hi = f32_max(x0, x1)
+                let dx = if pt_loc[0] < x_lo {
+                    x_lo - pt_loc[0]
+                } else if pt_loc[0] > x_hi {
+                    pt_loc[0] - x_hi
+                } else {
+                    0.0f32
+                }
+                let dx2 = dx * dx
+                if dx2 >= best.sq { continue }
+                for c in c_lo..=c_hi {
+                    if r == r_seed && c == c_seed { continue }
+                    let z0 = c.to_f32() * column_scale
+                    let z1 = (c + 1u64).to_f32() * column_scale
+                    let z_lo = f32_min(z0, z1)
+                    let z_hi = f32_max(z0, z1)
+                    let dz = if pt_loc[2] < z_lo {
+                        z_lo - pt_loc[2]
+                    } else if pt_loc[2] > z_hi {
+                        pt_loc[2] - z_hi
+                    } else {
+                        0.0f32
+                    }
+                    if dx2 + dz * dz >= best.sq { continue }
+                    px_hf_test_pt_cell(hf, r, c, height_scale, row_scale, column_scale, pose, pt, mut best)
+                }
+            }
+
+            if !best.tested { return -1.0f32 }
+            if closest_point != 0u64 {
+                let _ = px_wr_vec3(closest_point, best.cp)
+            }
+            best.sq
+        }
+    }
+}
+
+/// `physx::PxGeometryQuery::computePenetration`.
+pub fn physx_geom_compute_penetration(
+    dir_ptr: u64,
+    depth_ptr: u64,
+    geom0: u64,
+    pose0: u64,
+    geom1: u64,
+    pose1: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(g0) = px_read_geometry(geom0) else { return 0u8 }
+    let .Some(g1) = px_read_geometry(geom1) else { return 0u8 }
+    let p0 = px_rd_pose(pose0)
+    let p1 = px_rd_pose(pose1)
+    let .Some((dir, dep)) = px_compute_penetration_geom(g0, p0, g1, p1) else { return 0u8 }
+    if dir_ptr != 0u64 {
+        let _ = px_wr_vec3(dir_ptr, dir)
+    }
+    if depth_ptr != 0u64 {
+        let _ = guest_wr_f32(depth_ptr, dep)
+    }
+    1u8
+}
+
+/// `physx::PxGeometryQuery::overlap`.
+pub fn physx_geom_overlap(
+    geom0: u64,
+    pose0: u64,
+    geom1: u64,
+    pose1: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(g0) = px_read_geometry(geom0) else { return 0u8 }
+    let .Some(g1) = px_read_geometry(geom1) else { return 0u8 }
+    let p0 = px_rd_pose(pose0)
+    let p1 = px_rd_pose(pose1)
+    if px_overlap_geom(g0, p0, g1, p1) { 1u8 } else { 0u8 }
+}
+
+/// `physx::PxGeometryQuery::raycast`.
+pub fn physx_geom_raycast(
+    origin_ptr: u64,
+    unit_dir_ptr: u64,
+    geom: u64,
+    pose_ptr: u64,
+    max_dist: f32,
+    hit_flags: u16,
+    max_hits: u32,
+    ray_hits: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if origin_ptr == 0u64
+        || unit_dir_ptr == 0u64
+        || ray_hits == 0u64
+        || max_hits == 0u32
+        || !f32_is_finite(max_dist)
+        || max_dist < 0.0f32
+    {
+        return 0u32
+    }
+    let .Some(origin) = px_rd_vec3(origin_ptr) else { return 0u32 }
+    let .Some(unit_dir) = px_rd_vec3(unit_dir_ptr) else { return 0u32 }
+    let pose = px_rd_pose(pose_ptr)
+    let .Some(g) = px_read_geometry(geom) else { return 0u32 }
+
+    match g {
+        .Sphere { radius } => {
+            let .Some((t, hit_pos)) = px_ray_sphere(origin, unit_dir, max_dist, pose.p, radius) else {
+                return 0u32
+            }
+            let flags = PX_HIT_DISTANCE | PX_HIT_POSITION
+            let n = if (hit_flags & PX_HIT_NORMAL) != 0u16 {
+                flags |= PX_HIT_NORMAL
+                if t == 0.0f32 {
+                    px_v3_neg(unit_dir)
+                } else {
+                    px_v3_norm_or(px_v3_sub(hit_pos, pose.p), px_v3_neg(unit_dir))
+                }
+            } else {
+                px_v3_zero()
+            }
+            px_write_raycast_hit(ray_hits, PX_EOL, flags, hit_pos, n, t, 0.0f32, 0.0f32)
+            1u32
+        }
+        .Plane => {
+            let pl = px_world_plane_from_pose(pose)
+            let dn = px_v3_dot(unit_dir, pl.n)
+            if dn >= -1.0e-7f32 { return 0u32 }
+            let t = -px_world_plane_distance(pl, origin) / dn
+            if t < 0.0f32 || t > max_dist { return 0u32 }
+            let hit_pos = px_v3_add(origin, px_v3_scale(unit_dir, t))
+            px_write_raycast_hit(ray_hits, PX_EOL, px_hit_flags_dnp(), hit_pos, pl.n, t, 0.0f32, 0.0f32)
+            1u32
+        }
+        .Capsule { radius, half_height } => {
+            let (p0, p1) = px_capsule_segment(pose, half_height)
+            let .Some(t) = px_ray_capsule(origin, unit_dir, max_dist, p0, p1, radius) else {
+                return 0u32
+            }
+            let hit_pos = px_v3_add(origin, px_v3_scale(unit_dir, t))
+            let flags = PX_HIT_DISTANCE | PX_HIT_POSITION
+            let n = if (hit_flags & PX_HIT_NORMAL) != 0u16 {
+                flags |= PX_HIT_NORMAL
+                if t == 0.0f32 {
+                    px_v3_neg(unit_dir)
+                } else {
+                    let (_, _, seg_cp) = px_dist_point_segment_sq(p0, p1, hit_pos)
+                    px_v3_norm_or(px_v3_sub(hit_pos, seg_cp), px_v3_neg(unit_dir))
+                }
+            } else {
+                px_v3_zero()
+            }
+            px_write_raycast_hit(ray_hits, PX_EOL, flags, hit_pos, n, t, 0.0f32, 0.0f32)
+            1u32
+        }
+        .BoxGeom { half_extents: he } => {
+            let local_orig = px_pose_transform_inv(pose, origin)
+            let local_dir = px_quat_rotate_inv(pose.q, unit_dir)
+            let .Some((t, local_impact, axis)) = px_ray_aabb(px_v3_neg(he), he, local_orig, local_dir) else {
+                return 0u32
+            }
+            if t > max_dist { return 0u32 }
+            let flags = PX_HIT_DISTANCE
+            let hit_pos = if (hit_flags & PX_HIT_POSITION) != 0u16 {
+                flags |= PX_HIT_POSITION
+                if t == 0.0f32 { origin } else { px_pose_transform(pose, local_impact) }
+            } else {
+                px_v3_zero()
+            }
+            let n = if (hit_flags & PX_HIT_NORMAL) != 0u16 {
+                flags |= PX_HIT_NORMAL
+                if t == 0.0f32 {
+                    px_v3_neg(unit_dir)
+                } else {
+                    let ln = px_v3_zero()
+                    ln[axis] = if local_impact[axis] > 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    px_quat_rotate(pose.q, ln)
+                }
+            } else {
+                px_v3_zero()
+            }
+            px_write_raycast_hit(ray_hits, PX_EOL, flags, hit_pos, n, t, 0.0f32, 0.0f32)
+            1u32
+        }
+        .ConvexMesh { cv, scale } => {
+            if !px_convex_has_hull(cv) || cv.nb_polys == 0u64 || cv.polygons == 0u64 {
+                return 0u32
+            }
+            let t_near = 0.0f32
+            let t_far = max_dist
+            let hit_face: Option<u32> = .None
+            let hit_normal = px_v3_neg(unit_dir)
+            let any_plane = false
+
+            for i in 0u64..cv.nb_polys {
+                let poly = px_convex_polygon(cv, i)
+                let .Some(pl) = px_scale_transform_plane_to_world(scale, pose, poly.plane) else {
+                    continue
+                }
+                any_plane = true
+                let num = px_world_plane_distance(pl, origin)
+                let den = px_v3_dot(pl.n, unit_dir)
+                if std.f32.abs(den) <= 1.0e-9f32 {
+                    if num > 1.0e-6f32 { return 0u32 }
+                } else {
+                    let t = -num / den
+                    if den < 0.0f32 {
+                        if t > t_near {
+                            t_near = t
+                            hit_face = .Some(i.to_u32())
+                            hit_normal = pl.n
+                        }
+                    } else if t < t_far {
+                        t_far = t
+                    }
+                    if t_near > t_far + 1.0e-6f32 { return 0u32 }
+                }
+            }
+            if !any_plane || t_near > max_dist || t_far < 0.0f32 || t_near > t_far + 1.0e-6f32 {
+                return 0u32
+            }
+            let t = 0.0f32
+            let face_idx = PX_EOL
+            let n = px_v3_neg(unit_dir)
+            if hit_face is .Some(fi) {
+                t = f32_clamp(t_near, 0.0f32, max_dist)
+                face_idx = fi
+                n = hit_normal
+            }
+            let out_flags = PX_HIT_DISTANCE
+            let hit_pos = if (hit_flags & PX_HIT_POSITION) != 0u16 {
+                out_flags |= PX_HIT_POSITION
+                if t == 0.0f32 { origin } else { px_v3_add(origin, px_v3_scale(unit_dir, t)) }
+            } else {
+                px_v3_zero()
+            }
+            let out_n = if (hit_flags & PX_HIT_NORMAL) != 0u16 {
+                out_flags |= PX_HIT_NORMAL
+                n
+            } else {
+                px_v3_zero()
+            }
+            if face_idx != PX_EOL { out_flags |= PX_HIT_FACE_INDEX }
+            px_write_raycast_hit(ray_hits, face_idx, out_flags, hit_pos, out_n, t, 0.0f32, 0.0f32)
+            1u32
+        }
+        .TriangleMesh { tm, scale, mesh_flags } => {
+            if !px_trimesh_has_mesh(tm) { return 0u32 }
+            if px_trimesh_world_bounds(tm, scale, pose, false) is .Some(wb) {
+                if px_ray_aabb_slab(wb.minimum, wb.maximum, origin, unit_dir, max_dist).is_none() {
+                    return 0u32
+                }
+            }
+            let double_sided = (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0u16
+                || (mesh_flags & PX_MESH_GEOM_DOUBLE_SIDED) != 0u8
+            let multiple = (hit_flags & PX_HIT_MESH_MULTIPLE) != 0u16 && max_hits > 1u32
+            let any_hit = (hit_flags & PX_HIT_MESH_ANY) != 0u16
+
+            let best_t = max_dist
+            let next_order: u64 = 0u64
+            let hits: Vec<PxTriRayHit> = []
+            for tri_idx in 0u64..tm.nb_tris {
+                let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, pose) else { continue }
+                if px_ray_record_tri(
+                    origin, unit_dir, max_dist, tri_idx.to_u32(), wt.tri,
+                    double_sided, multiple, any_hit, mut best_t, mut next_order, mut hits,
+                ) {
+                    break
+                }
+            }
+            px_emit_triangle_ray_hits(origin, unit_dir, hit_flags, max_hits, ray_hits, mut hits)
+        }
+        .HeightField { hf, height_scale, row_scale, column_scale, flags } => {
+            if !px_hf_has_samples(hf)
+                || !f32_is_finite(row_scale)
+                || !f32_is_finite(column_scale)
+                || !f32_is_finite(height_scale)
+                || std.f32.abs(row_scale) < 1.0e-12f32
+                || std.f32.abs(column_scale) < 1.0e-12f32
+            {
+                return 0u32
+            }
+            let .Some(lb) = px_hf_local_bounds(hf, height_scale, row_scale, column_scale, false) else {
+                return 0u32
+            }
+            let loc_orig = px_pose_transform_inv(pose, origin)
+            let loc_dir = px_quat_rotate_inv(pose.q, unit_dir)
+            let .Some((t_enter, t_exit)) = px_ray_aabb_slab(lb.minimum, lb.maximum, loc_orig, loc_dir, max_dist) else {
+                return 0u32
+            }
+
+            let p_start = px_v3_add(loc_orig, px_v3_scale(loc_dir, t_enter))
+            let p_end = px_v3_add(loc_orig, px_v3_scale(loc_dir, t_exit))
+            let max_r = (hf.rows - 2u64).cast_signed()
+            let max_c = (hf.cols - 2u64).cast_signed()
+
+            let rf0 = p_start[0] / row_scale
+            let rf1 = p_end[0] / row_scale
+            let r_lo_i64 = px_max_i64(px_sat_sub_i64(std.f32.floor(f32_min(rf0, rf1)).to_i64(), 1i64), 0i64)
+            let r_hi_i64 = px_min_i64(px_sat_add_i64(std.f32.floor(f32_max(rf0, rf1)).to_i64(), 1i64), max_r)
+            if r_lo_i64 > r_hi_i64 { return 0u32 }
+            let r_lo = r_lo_i64.cast_unsigned()
+            let r_hi = r_hi_i64.cast_unsigned()
+
+            let double_sided = (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0u16
+                || (flags & PX_MESH_GEOM_DOUBLE_SIDED) != 0u8
+            let multiple = (hit_flags & PX_HIT_MESH_MULTIPLE) != 0u16 && max_hits > 1u32
+            let any_hit = (hit_flags & PX_HIT_MESH_ANY) != 0u16
+
+            let best_t = max_dist
+            let next_order: u64 = 0u64
+            let hits: Vec<PxTriRayHit> = []
+            let done = false
+            for r in r_lo..=r_hi {
+                let x0 = r.to_f32() * row_scale
+                let x1 = (r + 1u64).to_f32() * row_scale
+                let x_min = f32_min(x0, x1) - 1.0e-4f32
+                let x_max = f32_max(x0, x1) + 1.0e-4f32
+
+                let tr0 = t_enter
+                let tr1 = t_exit
+                if std.f32.abs(loc_dir[0]) < 1.0e-12f32 {
+                    if loc_orig[0] < x_min || loc_orig[0] > x_max { continue }
+                } else {
+                    let inv = 1.0f32 / loc_dir[0]
+                    let ta = (x_min - loc_orig[0]) * inv
+                    let tb = (x_max - loc_orig[0]) * inv
+                    if ta > tb {
+                        let tmp = ta
+                        ta = tb
+                        tb = tmp
+                    }
+                    let lo = f32_max(ta, t_enter)
+                    let hi = f32_min(tb, t_exit)
+                    if lo > hi + 1.0e-5f32 { continue }
+                    tr0 = lo
+                    tr1 = hi
+                }
+
+                let z0 = loc_orig[2] + loc_dir[2] * tr0
+                let z1 = loc_orig[2] + loc_dir[2] * tr1
+                let cf0 = z0 / column_scale
+                let cf1 = z1 / column_scale
+                let c_lo_i64 = px_max_i64(px_sat_sub_i64(std.f32.floor(f32_min(cf0, cf1)).to_i64(), 1i64), 0i64)
+                let c_hi_i64 = px_min_i64(px_sat_add_i64(std.f32.floor(f32_max(cf0, cf1)).to_i64(), 1i64), max_c)
+                if c_lo_i64 > c_hi_i64 { continue }
+                let c_lo = c_lo_i64.cast_unsigned()
+                let c_hi = c_hi_i64.cast_unsigned()
+
+                for c in c_lo..=c_hi {
+                    let ct = px_hf_cell_triangles(hf, r, c, height_scale, row_scale, column_scale, pose)
+                    if ct.t0 is .Some(it0) {
+                        if px_ray_record_tri(
+                            origin, unit_dir, max_dist, it0.face_index, it0.tri,
+                            double_sided, multiple, any_hit, mut best_t, mut next_order, mut hits,
+                        ) {
+                            done = true
+                            break
+                        }
+                    }
+                    if ct.t1 is .Some(it1) {
+                        if px_ray_record_tri(
+                            origin, unit_dir, max_dist, it1.face_index, it1.tri,
+                            double_sided, multiple, any_hit, mut best_t, mut next_order, mut hits,
+                        ) {
+                            done = true
+                            break
+                        }
+                    }
+                }
+                if done { break }
+            }
+            px_emit_triangle_ray_hits(origin, unit_dir, hit_flags, max_hits, ray_hits, mut hits)
+        }
+    }
+}
+
+/// `physx::PxGeometryQuery::sweep`.
+pub fn physx_geom_sweep(
+    unit_dir_ptr: u64,
+    max_dist: f32,
+    geom0: u64,
+    pose0: u64,
+    geom1: u64,
+    pose1: u64,
+    sweep_hit: u64,
+    hit_flags: u16,
+    inflation: f32,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if unit_dir_ptr == 0u64 || sweep_hit == 0u64 || !f32_is_finite(max_dist) || max_dist < 0.0f32 {
+        return 0u8
+    }
+    let .Some(g0) = px_read_geometry(geom0) else { return 0u8 }
+    let .Some(g1) = px_read_geometry(geom1) else { return 0u8 }
+    let .Some(unit_dir) = px_rd_vec3(unit_dir_ptr) else { return 0u8 }
+    let clamped_dist = f32_min(max_dist, 1.0e8f32)
+    let p0 = px_rd_pose(pose0)
+    let p1 = px_rd_pose(pose1)
+
+    let .Some(h) = px_sweep_geom(unit_dir, clamped_dist, g0, p0, g1, p1, hit_flags, inflation) else {
+        return 0u8
+    }
+    let out_flags = h.flags | (if h.face_index != PX_EOL { PX_HIT_FACE_INDEX } else { 0u16 })
+    px_write_sweep_hit(sweep_hit, h.face_index, out_flags, h.pos, h.normal, h.dist)
+    1u8
+}
+
+/// `physx::PxMeshQuery::findOverlapTriangleMesh`.
+pub fn physx_mesh_find_overlap_triangle_mesh(
+    geom0: u64,
+    pose0: u64,
+    geom1: u64,
+    pose1: u64,
+    results: u64,
+    max_results: u32,
+    start_index: u32,
+    overflow: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if overflow != 0u64 {
+        let _ = guest_wr_u8(overflow, 0u8)
+    }
+    let .Some(raw0) = px_read_geometry(geom0) else { return 0u32 }
+    let .Some(g0) = px_geom_as_convex(raw0) else { return 0u32 }
+    let .Some(raw1) = px_read_geometry(geom1) else { return 0u32 }
+    let .TriangleMesh { tm, scale, .. } = raw1 else { return 0u32 }
+    if !px_trimesh_has_mesh(tm) { return 0u32 }
+
+    let p0 = px_rd_pose(pose0)
+    let p1 = px_rd_pose(pose1)
+    let .Some(b0) = px_convex_geom_world_bounds(g0, p0, 0.0f32) else { return 0u32 }
+    if px_trimesh_world_bounds(tm, scale, p1, false) is .Some(b1) {
+        if !px_bounds_overlaps(b0, b1) { return 0u32 }
+    }
+
+    let matched: u32 = 0u32
+    let written: u32 = 0u32
+    for tri_idx in 0u64..tm.nb_tris {
+        let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, p1) else { continue }
+        if !px_bounds_overlaps(b0, px_bounds_from_triangle(wt.tri)) { continue }
+        if px_overlap_convex_vs_triangle(g0, p0, wt.tri) {
+            if matched >= start_index {
+                if written < max_results && results != 0u64 {
+                    if px_addr_indexed(results, written.to_u64(), 4u64) is .Some(dst) {
+                        let _ = guest_wr_u32(dst, tri_idx.to_u32())
+                    }
+                    written += 1u32
+                } else {
+                    if overflow != 0u64 {
+                        let _ = guest_wr_u8(overflow, 1u8)
+                    }
+                    break
+                }
+            }
+            matched += 1u32
+        }
+    }
+    written
+}
+
+/// `physx::PxMeshQuery::getTriangle`.
+pub fn physx_mesh_get_triangle(
+    tri_geom: u64,
+    transform: u64,
+    tri_index: u32,
+    triangle: u64,
+    vertex_indices: u64,
+    adjacency_indices: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let wrote = false
+    if px_read_geometry(tri_geom) is .Some(raw) {
+        if raw is .TriangleMesh { tm, scale, .. } {
+            let pose = px_rd_pose(transform)
+            if px_trimesh_world_triangle(tm, tri_index.to_u64(), scale, pose) is .Some(wt) {
+                if triangle != 0u64 {
+                    let _ = px_wr_tri(triangle, wt.tri)
+                }
+                if vertex_indices != 0u64 {
+                    let _ = px_wr_u32x3(vertex_indices, wt.idx)
+                }
+                if adjacency_indices != 0u64 {
+                    let adj = px_trimesh_adjacency(tm, tri_index.to_u64(), wt.idx, px_scale_has_neg_det(scale))
+                    let _ = px_wr_u32x3(adjacency_indices, adj)
+                }
+                wrote = true
+            }
+        }
+    }
+    if !wrote {
+        if triangle != 0u64 {
+            let z = px_v3_zero()
+            let _ = px_wr_tri(triangle, PxTri { v0: z, v1: z, v2: z })
+        }
+        if vertex_indices != 0u64 {
+            let _ = px_wr_u32x3(vertex_indices, [0u32, 0u32, 0u32])
+        }
+        if adjacency_indices != 0u64 {
+            let _ = px_wr_u32x3(adjacency_indices, [PX_EOL, PX_EOL, PX_EOL])
+        }
+    }
+}
+
+priv fn px_mesh_sweep_test_one(
+    idx: u32,
+    triangles: u64,
+    unit_dir: [f32; 3],
+    c0: PxConvexGeom,
+    p0: PxTransform,
+    swept_b: PxBounds3,
+    hit_flags: u16,
+    infl: f32,
+    is_double_sided: bool,
+    any_hit: bool,
+    mut best_dist: f32,
+    mut has_best: bool,
+    mut best: PxGeomSweepHit,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(ta) = px_addr_indexed(triangles, idx.to_u64(), 36u64) else { return false }
+    let .Some(tri) = px_rd_tri(ta) else { return false }
+    px_sweep_consider_tri(
+        unit_dir, c0, p0, swept_b, idx, tri,
+        hit_flags, infl, is_double_sided, any_hit,
+        mut best_dist, mut has_best, mut best,
+    )
+}
+
+/// `physx::PxMeshQuery::sweep`.
+pub fn physx_mesh_sweep(
+    unit_dir_ptr: u64,
+    distance: f32,
+    geom: u64,
+    pose_ptr: u64,
+    tri_count: u32,
+    triangles: u64,
+    sweep_hit: u64,
+    hit_flags: u16,
+    cached_index: u64,
+    inflation: f32,
+    double_sided: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if unit_dir_ptr == 0u64
+        || triangles == 0u64
+        || sweep_hit == 0u64
+        || tri_count == 0u32
+        || !f32_is_finite(distance)
+        || distance < 0.0f32
+    {
+        return 0u8
+    }
+    let clamped_dist = f32_min(distance, 1.0e8f32)
+    let .Some(raw_g) = px_read_geometry(geom) else { return 0u8 }
+    let .Some(c0) = px_geom_as_convex(raw_g) else { return 0u8 }
+    let .Some(unit_dir) = px_rd_vec3(unit_dir_ptr) else { return 0u8 }
+    let p0 = px_rd_pose(pose_ptr)
+    let infl = if f32_is_finite(inflation) { f32_max(inflation, 0.0f32) } else { 0.0f32 }
+    let is_double_sided = double_sided != 0u8 || (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0u16
+    let any_hit = (hit_flags & PX_HIT_MESH_ANY) != 0u16
+
+    let .Some(b0) = px_convex_geom_world_bounds(c0, p0, infl) else { return 0u8 }
+    let swept_b = b0
+    let end_disp = px_v3_scale(unit_dir, clamped_dist)
+    px_bounds_include(mut swept_b, px_v3_add(b0.minimum, end_disp))
+    px_bounds_include(mut swept_b, px_v3_add(b0.maximum, end_disp))
+
+    let best_dist = clamped_dist
+    let has_best = false
+    let best = px_empty_geom_sweep_hit()
+    let stop_early = false
+    let has_cached = false
+    let cached_val: u32 = 0u32
+
+    if cached_index != 0u64 {
+        if guest_rd_u32(cached_index) is .Some(ci) {
+            if ci < tri_count {
+                has_cached = true
+                cached_val = ci
+                if px_mesh_sweep_test_one(
+                    ci, triangles, unit_dir, c0, p0, swept_b,
+                    hit_flags, infl, is_double_sided, any_hit,
+                    mut best_dist, mut has_best, mut best,
+                ) {
+                    stop_early = true
+                }
+            }
+        }
+    }
+
+    if !stop_early {
+        for idx in 0u32..tri_count {
+            if has_cached && idx == cached_val { continue }
+            if px_mesh_sweep_test_one(
+                idx, triangles, unit_dir, c0, p0, swept_b,
+                hit_flags, infl, is_double_sided, any_hit,
+                mut best_dist, mut has_best, mut best,
+            ) {
+                break
+            }
+        }
+    }
+
+    if !has_best { return 0u8 }
+    px_write_sweep_hit(sweep_hit, best.face_index, best.flags | PX_HIT_FACE_INDEX, best.pos, best.normal, best.dist)
+    1u8
+}

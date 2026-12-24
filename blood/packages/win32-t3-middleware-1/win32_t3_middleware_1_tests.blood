@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_t3_middleware_1` (Wave W5 slot 0x9E):
+// registration invariants, zero overlap with `win32-cabinet`, fixed ordinals,
+// preservation/upgrade semantics, unaligned guest access, LZ4, zlib1/v8_zlib,
+// msdelta, mspatcha (PA19 + LZXD + CRC32 + signatures), cabinet (version,
+// Compression API, Extract, DeleteExtractedFiles, FCI), cohtml_icuuc,
+// physx3common_x64, fail-closed `Middleware1Host.Unavailable`, and idempotent
+// `.destroy()` / `.destroy_with_host()`.
+
+namespace win32_t3_middleware_1
+
+priv fn t_alloc(mut st: Middleware1State, sz: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    heap_alloc(mut st, sz)
+}
+
+priv fn t_write_cstr(mut st: Middleware1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let va = heap_alloc(mut st, raw.len() + 1u64)
+    if raw.len() > 0u64 { let _ = guest_wr_bytes_raw(va, raw.view_of()) }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+    va
+}
+
+priv fn t_write_wstr(mut st: Middleware1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let va = heap_alloc(mut st, (units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(va + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(va + units.len() * 2u64, 0u16)
+    va
+}
+
+priv fn t_write_stack(mut st: Middleware1State, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rsp = heap_alloc(mut st, 0x20u64 + args.len() * 8u64 + 16u64)
+    for i in 0u64..args.len() {
+        let _ = guest_wr_u64(rsp + 0x20u64 + i * 8u64, args[i])
+    }
+    rsp
+}
+
+priv fn t_call(
+    mut st: Middleware1State,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+    let .Some(r) = dispatch_by_name(mut st, name, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_call_host(
+    mut st: Middleware1State,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, name, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, registration, zero overlap, ordinals, and preserve/upgrade
+// ---------------------------------------------------------------------------
+
+test "slot 0x9E constants, NEW_BUILTIN_DLL_NAMES, and zero cabinet overlap" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_9E00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_9F00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 116u64
+    assert ORDINAL_COUNT == 14u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert EXPORT_DISPATCH_END < VTABLE_BASE
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+    assert NEW_BUILTIN_DLL_NAMES[0u64] == "cohtml_icuuc.dll"
+    assert NEW_BUILTIN_DLL_NAMES[6u64] == "zlib1.dll"
+
+    // 6 exports already registered by win32-cabinet must NOT be in EXPORT_NAMES.
+    let skipped_cab: [str; 6] = [
+        "FDICreate", "FDIIsCabinet", "FDICopy", "FDITruncateCabinet", "FDIDestroy", "FCICreate",
+    ]
+    for s in skipped_cab {
+        assert export_id_by_name(s).is_none()
+    }
+    // Every export name is globally unique and within 0..116.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else { assert false; return }
+        assert seen.insert(nm.clone())
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let .Some(va) = export_va_by_id(i.to_u32()) else { assert false; return }
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+    }
+    assert export_name_by_id(116u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+}
+
+test "register_exports preserves concrete FnPtr/DataPtr and upgrades WineStub/Forward" {
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-populate concrete FnPtr, DataPtr, WineStub, and Forward.
+    reg.register_export("lz4.dll", .Name("LZ4_versionNumber"), .FnPtr(0x1111_0000u64))
+    reg.register_export("zlib1.dll", .Name("zlibVersion"), .DataPtr(0x2222_0000u64))
+    reg.register_export("cabinet.dll", .Name("GetDllVersion"), .WineStub {
+        module: "cabinet.dll", key: .Name("GetDllVersion"), syscall: false,
+    })
+    reg.register_export("cabinet.dll", .Ordinal(1u16), .Forward {
+        dll: "other.dll", key: .Name("OldGetDllVersion"),
+    })
+    reg.register_export("other.dll", .Name("OldGetDllVersion"), .FnPtr(0x3333_0000u64))
+
+    let stats = register_exports_with_stats(mut reg)
+    // 116 named + 14 ordinal = 130 total; 2 concrete skipped -> 128 inserted, 2 upgraded.
+    assert stats.skipped == 2u64
+    assert stats.named_inserted == 114u64
+    assert stats.ordinal_inserted == 14u64
+    assert stats.upgraded == 2u64
+
+    let .Ok(r_fn) = (try reg.resolve_detailed("lz4.dll", .Name("LZ4_versionNumber"))) else { assert false; return }
+    assert r_fn.target == .FnPtr(0x1111_0000u64)
+    let .Ok(r_dp) = (try reg.resolve_detailed("zlib1.dll", .Name("zlibVersion"))) else { assert false; return }
+    assert r_dp.target == .DataPtr(0x2222_0000u64)
+    let .Some(gdv_id) = export_id_by_name("GetDllVersion") else { assert false; return }
+    let .Some(gdv_va) = export_va_by_id(gdv_id) else { assert false; return }
+    let .Ok(r_up) = (try reg.resolve_detailed("cabinet.dll", .Name("GetDllVersion"))) else { assert false; return }
+    assert r_up.target == .FnPtr(gdv_va)
+    let .Ok(r_ord) = (try reg.resolve_detailed("cabinet.dll", .Ordinal(1u16))) else { assert false; return }
+    assert r_ord.target == .FnPtr(gdv_va)
+
+    // Invalid ranges rejected atomically.
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+
+    // Verify all 14 cabinet ordinals resolve to the same VA as their named export.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg2) == 130u64
+    for i in 0u64..CABINET_EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else { assert false; return }
+        let .Some(ord) = ordinal_for_id(i.to_u32()) else { assert false; return }
+        let .Ok(rn) = (try reg2.resolve_detailed("cabinet.dll", .Name(nm))) else { assert false; return }
+        let .Ok(ro) = (try reg2.resolve_detailed("cabinet.dll", .Ordinal(ord))) else { assert false; return }
+        assert rn.target == ro.target
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. lz4.dll (4 exports)
+// ---------------------------------------------------------------------------
+
+test "lz4 compress, decompress, overlapping match, and error paths" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        assert data_exports(st).len() == 0u64
+        assert t_call(mut st, "LZ4_versionNumber", Win64Args.default()).rax == 10904u64
+        let payload = "Hello LZ4 native block roundtrip payload across 50B!"
+        let plen = payload.len()
+        let bound = t_call(mut st, "LZ4_compressBound", Win64Args.from_regs(plen, 0, 0, 0, 0)).rax
+        assert bound == (plen + plen / 255u64 + 16u64)
+
+        // Use unaligned (+1) source and (+3) destination buffers.
+        let src_va = t_alloc(mut st, plen + 16u64) + 1u64
+        let dst_va = t_alloc(mut st, bound + 16u64) + 3u64
+        let out_va = t_alloc(mut st, plen + 16u64) + 5u64
+        let _ = guest_wr_bytes_raw(src_va, std.bytes.of_str(payload).view_of())
+
+        let clen = t_call(mut st, "LZ4_compress_default", Win64Args.from_regs(src_va, dst_va, plen, bound, 0)).rax
+        assert clen > plen
+        let dlen = t_call(mut st, "LZ4_decompress_safe", Win64Args.from_regs(dst_va, out_va, clen, plen, 0)).rax
+        assert dlen == plen
+        let .Some(got) = guest_rd_bytes_raw(out_va, plen) else { assert false; return }
+        assert got == std.bytes.of_str(payload)
+
+        // Hand-crafted LZ4 block with overlapping RLE match: "A" * 10 (lit=1 'A', off=1, match=9 -> nib=5).
+        let rle: [u8; 4] = [0x15u8, 'A', 1u8, 0u8]
+        let rle_va = t_alloc(mut st, 16u64)
+        let _ = guest_wr_bytes_raw(rle_va, rle)
+        let rle_out = t_alloc(mut st, 16u64)
+        assert t_call(mut st, "LZ4_decompress_safe", Win64Args.from_regs(rle_va, rle_out, 4u64, 16u64, 0)).rax == 10u64
+        for i in 0u64..10u64 {
+            assert guest_rd_u8(rle_out + i) == .Some('A')
+        }
+
+        // Truncated 1-byte match offset (len=3) returns -1; len=2 is a valid 1-literal end sequence.
+        assert t_call(mut st, "LZ4_decompress_safe", Win64Args.from_regs(0u64, rle_out, 4u64, 16u64, 0)).rax == 0xFFFF_FFFFu64
+        assert t_call(mut st, "LZ4_decompress_safe", Win64Args.from_regs(rle_va, rle_out, 2u64, 16u64, 0)).rax == 1u64
+        assert t_call(mut st, "LZ4_decompress_safe", Win64Args.from_regs(rle_va, rle_out, 3u64, 16u64, 0)).rax == 0xFFFF_FFFFu64
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. zlib1.dll (5 exports) & v8_zlib.dll (9 exports)
+// ---------------------------------------------------------------------------
+
+test "zlib1 and v8_zlib deflate/inflate streaming, gzip header, and adler32" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        let ver_va = t_call(mut st, "zlibVersion", Win64Args.default()).rax
+        assert ver_va != 0u64
+        let .Some(ver_s) = guest_rd_cstr_opt(ver_va) else { assert false; return }
+        assert ver_s.starts_with("1.")
+
+        let text = "Sample repeatable payload! Sample repeatable payload! Sample repeatable payload!"
+        let tbytes = std.bytes.of_str(text)
+        let tlen = tbytes.len()
+        let in_va = t_alloc(mut st, tlen + 16u64) + 1u64
+        let _ = guest_wr_bytes_raw(in_va, tbytes.view_of())
+
+        let a0 = t_call(mut st, "Cr_z_adler32", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).rax
+        assert a0 == 1u64
+        let a1 = t_call(mut st, "Cr_z_adler32", Win64Args.from_regs(1u64, in_va, tlen, 0u64, 0u64)).rax
+        assert a1 == port_zlib.adler32(tbytes.view_of()).to_u64()
+
+        let bound = t_call(mut st, "Cr_z_compressBound", Win64Args.from_regs(tlen, 0, 0, 0, 0)).rax
+        assert bound > tlen
+        let comp_va = t_alloc(mut st, bound + 128u64) + 1u64
+        let out_va = t_alloc(mut st, tlen + 16u64) + 1u64
+        let dstrm = t_alloc(mut st, 0x60u64) + 3u64 // intentionally unaligned
+        let istrm = t_alloc(mut st, 0x60u64) + 5u64
+        let ver_arg = t_write_cstr(mut st, "1.2.12")
+
+        // Gzip framing (15 + 16 = 31) with Cr_z_deflateSetHeader.
+        let rsp_d = t_write_stack(mut st, [8u64, 0u64, ver_arg, 0x58u64])
+        assert t_call(mut st, "Cr_z_deflateInit2_", Win64Args.from_regs(dstrm, 6u64, 8u64, 31u64, rsp_d)).rax == 0u64
+        let gzh = t_alloc(mut st, 0x50u64)
+        let _ = guest_wr_i32(gzh, 1)
+        let _ = guest_wr_u32(gzh + 4u64, 123456u32)
+        let _ = guest_wr_i32(gzh + 12u64, 3)
+        let _ = guest_wr_u64(gzh + 32u64, t_write_cstr(mut st, "demo.bin"))
+        let _ = guest_wr_u64(gzh + 48u64, t_write_cstr(mut st, "note"))
+        assert t_call(mut st, "Cr_z_deflateSetHeader", Win64Args.from_regs(dstrm, gzh, 0, 0, 0)).rax == 0u64
+
+        let _ = guest_wr_u64(dstrm, in_va)
+        let _ = guest_wr_u32(dstrm + 8u64, tlen.to_u32())
+        let _ = guest_wr_u64(dstrm + 16u64, comp_va)
+        let _ = guest_wr_u32(dstrm + 24u64, (bound + 64u64).to_u32())
+        assert t_call(mut st, "Cr_z_deflate", Win64Args.from_regs(dstrm, 4u64, 0, 0, 0)).rax == 1u64
+        let clen = (guest_rd_u32(dstrm + 28u64) ?? 0u32).to_u64()
+        assert clen > 10u64
+        assert t_call(mut st, "Cr_z_deflateEnd", Win64Args.from_regs(dstrm, 0, 0, 0, 0)).rax == 0u64
+
+        // Inflate via zlib1.dll inflateInit2_(47 auto) / inflate / inflateEnd.
+        assert t_call(mut st, "inflateInit2_", Win64Args.from_regs(istrm, 47u64, ver_arg, 0x58u64, 0)).rax == 0u64
+        let _ = guest_wr_u64(istrm, comp_va)
+        let _ = guest_wr_u32(istrm + 8u64, clen.to_u32())
+        let _ = guest_wr_u64(istrm + 16u64, out_va)
+        let _ = guest_wr_u32(istrm + 24u64, tlen.to_u32())
+        assert t_call(mut st, "inflate", Win64Args.from_regs(istrm, 4u64, 0, 0, 0)).rax == 1u64
+        assert (guest_rd_u32(istrm + 28u64) ?? 0u32).to_u64() == tlen
+        assert t_call(mut st, "inflateEnd", Win64Args.from_regs(istrm, 0, 0, 0, 0)).rax == 0u64
+        assert guest_rd_bytes_raw(out_va, tlen) == .Some(tbytes)
+
+        // Bad stream size -> Z_VERSION_ERROR (-6).
+        assert t_call(mut st, "inflateInit_", Win64Args.from_regs(istrm, ver_arg, 0x70u64, 0, 0)).rax == (-6i32).cast_unsigned().to_u64()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. mspatcha.dll (16 exports) & msdelta.dll (15 exports)
+// ---------------------------------------------------------------------------
+
+priv fn t_push_uvli(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let lo = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(lo | 0x80u8)
+            break
+        }
+        out.push_byte(lo)
+    }
+}
+
+priv fn t_push_svli(mut out: std.bytes.Bytes, v_in: i64) {
+    let neg = v_in < 0i64
+    let v = if neg { (-v_in).to_u64() } else { v_in.to_u64() }
+    let first = (v & 0x3Fu64).to_u8() | (if neg { 0x40u8 } else { 0u8 })
+    v = v >> 6u64
+    if v == 0u64 {
+        out.push_byte(first | 0x80u8)
+        return
+    }
+    out.push_byte(first)
+    t_push_uvli(mut out, v)
+}
+
+@overflow(wrap)
+priv fn t_append_pa19_crc(mut out: std.bytes.Bytes) {
+    let s = crc32_ieee_update(0u32, out.view_of()) ^ 0xFFFF_FFFFu32
+    // Append `s = !crc` (4 LE bytes): each byte zeros the low byte before shifting,
+    // driving internal state to 0 so `crc32_ieee_update(0, data || s_le) == 0xFFFFFFFF`.
+    let rem = s
+    for _ in 0u32..4u32 {
+        out.push_byte((rem & 0xFFu32).to_u8())
+        rem = rem >> 8u32
+    }
+}
+
+priv fn t_build_identity_pa19(old: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(PA19_FILE_MAGIC)
+    out.push_u32_le(PATCH_OPTION_NO_REBASE | PATCH_OPTION_NO_TIMESTAMP)
+    out.push_u32_le(1_700_000_000u32) // posix ts
+    t_push_uvli(mut out, old.len())   // patched_size
+    let crc = crc32_ieee_update(0u32, old)
+    out.push_u32_le(crc)              // patched_crc32
+    out.push_byte(1u8)                // input_count
+    t_push_svli(mut out, 0i64)        // delta = 0
+    out.push_u32_le(crc)              // old crc32
+    out.push_byte(0u8)                // ignore_count
+    out.push_byte(0u8)                // retain_count
+    t_push_uvli(mut out, 0u64)        // unknown_count
+    t_push_uvli(mut out, 0u64)        // stream_size = 0 (identity copy)
+    t_append_pa19_crc(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "mspatcha CRC32 signatures, normalization, and PA19 + msdelta PA19/fail-closed" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        let data = std.bytes.of_str("123456789")
+        let d_va = t_alloc(mut st, 16u64)
+        let _ = guest_wr_bytes_raw(d_va, data.view_of())
+        let sig_va = t_alloc(mut st, 32u64)
+        // Standard IEEE CRC32("123456789") == 0xcbf43926
+        let rsp_sig = t_write_stack(mut st, [0u64, 0u64, 0u64, 0u64, 16u64, sig_va])
+        assert t_call(mut st, "GetFilePatchSignatureByBuffer", Win64Args.from_regs(d_va, 9u64, 0, 0, rsp_sig)).rax == 1u64
+        assert guest_rd_cstr_opt(sig_va) == .Some("cbf43926")
+
+        // NormalizeFileForPatchSignature zeros ignored range [1..3).
+        let ig_va = t_alloc(mut st, 8u64)
+        let _ = guest_wr_u32(ig_va, 1u32)
+        let _ = guest_wr_u32(ig_va + 4u64, 2u32)
+        let rsp_norm = t_write_stack(mut st, [0u64, 0u64, 1u64, ig_va, 0u64, 0u64])
+        assert t_call(mut st, "NormalizeFileForPatchSignature", Win64Args.from_regs(d_va, 9u64, 0, 0, rsp_norm)).rax == 1u64
+        assert guest_rd_u8(d_va + 1u64) == .Some(0u8)
+        assert guest_rd_u8(d_va + 2u64) == .Some(0u8)
+        assert t_call(mut st, "NormalizeFileForPatchSignature", Win64Args.from_regs(d_va, 9u64, 0, 0, rsp_norm)).rax == 0u64
+
+        // Identity PA19 roundtrip through mspatcha and msdelta (with ALLOW_PA19).
+        let old = std.bytes.of_str("PA19 identity payload!")
+        let patch = t_build_identity_pa19(old.view_of())
+        let p_va = t_alloc(mut st, patch.len())
+        let o_va = t_alloc(mut st, old.len())
+        let out_buf = t_alloc(mut st, old.len())
+        let out_ptr_va = t_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(out_ptr_va, out_buf)
+        let out_sz_va = t_alloc(mut st, 4u64)
+        let _ = guest_wr_bytes_raw(p_va, patch.view_of())
+        let _ = guest_wr_bytes_raw(o_va, old.view_of())
+
+        let rsp_t = t_write_stack(mut st, [out_sz_va, 0u64])
+        assert t_call(mut st, "TestApplyPatchToFileByBuffers", Win64Args.from_regs(p_va, patch.len(), o_va, old.len(), rsp_t)).rax == 1u64
+        assert guest_rd_u32(out_sz_va) == .Some(old.len().to_u32())
+
+        let rsp_a = t_write_stack(mut st, [out_ptr_va, old.len(), out_sz_va, 0u64, 0u64, 0u64, 0u64])
+        assert t_call(mut st, "ApplyPatchToFileByBuffers", Win64Args.from_regs(p_va, patch.len(), o_va, old.len(), rsp_a)).rax == 1u64
+        assert guest_rd_bytes_raw(out_buf, old.len()) == .Some(clone_u8_slice(old.view_of()))
+
+        // msdelta ApplyDeltaB with PA19 (rejected without ALLOW_PA19, accepted with ALLOW_PA19) + DeltaFree.
+        let src_in = t_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(src_in, o_va)
+        let _ = guest_wr_u64(src_in + 8u64, old.len())
+        let del_in = t_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(del_in, p_va)
+        let _ = guest_wr_u64(del_in + 8u64, patch.len())
+        let del_out = t_alloc(mut st, 16u64)
+        assert t_call(mut st, "ApplyDeltaB", Win64Args.from_regs(0u64, src_in, del_in, del_out, 0)).rax == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert t_call(mut st, "ApplyDeltaB", Win64Args.from_regs(1u64, src_in, del_in, del_out, 0)).rax == 1u64
+        let alloc_va = guest_rd_u64(del_out) ?? 0u64
+        assert alloc_va != 0u64
+        assert guest_rd_u64(del_out + 8u64) == .Some(old.len())
+        assert t_call(mut st, "DeltaFree", Win64Args.from_regs(alloc_va, 0, 0, 0, 0)).rax == 1u64
+        assert t_call(mut st, "DeltaFree", Win64Args.from_regs(alloc_va, 0, 0, 0, 0)).rax == 0u64
+
+        // GetDeltaSignatureB fails closed with ERROR_NOT_SUPPORTED under Unavailable.
+        let hash_va = t_alloc(mut st, 36u64)
+        assert t_call(mut st, "GetDeltaSignatureB", Win64Args.from_regs(1u64, CALG_SHA_256.to_u64(), src_in, hash_va, 0)).rax == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // PA30 fails honestly with ERROR_NOT_SUPPORTED.
+        let pa30_va = t_write_cstr(mut st, "PA30")
+        let pa30_in = t_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(pa30_in, pa30_va)
+        let _ = guest_wr_u64(pa30_in + 8u64, 4u64)
+        let hdr_va = t_alloc(mut st, 80u64)
+        assert t_call(mut st, "GetDeltaInfoB", Win64Args.from_regs(pa30_in, hdr_va, 0, 0, 0)).rax == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // DeltaNormalizeProvidedB: RAW succeeds, non-RAW returns ERROR_NOT_SUPPORTED.
+        let rsp_dn = t_write_stack(mut st, [old.len()])
+        assert t_call(mut st, "DeltaNormalizeProvidedB", Win64Args.from_regs(1u64, 0, 0, o_va, rsp_dn)).rax == 1u64
+        assert t_call(mut st, "DeltaNormalizeProvidedB", Win64Args.from_regs(8u64, 0, 0, o_va, rsp_dn)).rax == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. cabinet.dll (14 exports)
+// ---------------------------------------------------------------------------
+
+test "cabinet version, MSZIP compression API, and Extract/DeleteExtractedFiles fail-closed" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        let v_va = t_call(mut st, "GetDllVersion", Win64Args.default()).rax
+        assert guest_rd_cstr_opt(v_va) == .Some("10.0.19041.1")
+
+        let info_va = t_alloc(mut st, 20u64)
+        let _ = guest_wr_u32(info_va, 20u32)
+        let _ = t_call(mut st, "DllGetVersion", Win64Args.from_regs(info_va, 0, 0, 0, 0))
+        assert guest_rd_u32(info_va + 12u64) == .Some(10u32 << 16u32)
+        assert guest_rd_u32(info_va + 16u64) == .Some((19041u32 << 16u32) | 1u32)
+
+        // CreateCompressor / Compress / Decompress / Close* (framed & raw MSZIP).
+        let hc_va = t_alloc(mut st, 8u64)
+        let hd_va = t_alloc(mut st, 8u64)
+        assert t_call(mut st, "CreateCompressor", Win64Args.from_regs(COMPRESS_ALGORITHM_MSZIP.to_u64(), 0, hc_va, 0, 0)).rax == 1u64
+        assert t_call(mut st, "CreateDecompressor", Win64Args.from_regs(COMPRESS_ALGORITHM_MSZIP.to_u64(), 0, hd_va, 0, 0)).rax == 1u64
+        let hc = guest_rd_u64(hc_va) ?? 0u64
+        let hd = guest_rd_u64(hd_va) ?? 0u64
+
+        let msg = std.bytes.of_str("MSZIP cabinet compression test payload repeated! MSZIP cabinet compression test payload repeated!")
+        let src_va = t_alloc(mut st, msg.len())
+        let _ = guest_wr_bytes_raw(src_va, msg.view_of())
+        let csz_va = t_alloc(mut st, 8u64)
+        let rsp_q = t_write_stack(mut st, [0u64, csz_va])
+        assert t_call(mut st, "Compress", Win64Args.from_regs(hc, src_va, msg.len(), 0u64, rsp_q)).rax == 0u64
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let csz = guest_rd_u64(csz_va) ?? 0u64
+        assert csz > 8u64
+        let cbuf_va = t_alloc(mut st, csz)
+        let rsp_c = t_write_stack(mut st, [csz, csz_va])
+        assert t_call(mut st, "Compress", Win64Args.from_regs(hc, src_va, msg.len(), cbuf_va, rsp_c)).rax == 1u64
+
+        let dbuf_va = t_alloc(mut st, msg.len())
+        let dsz_va = t_alloc(mut st, 8u64)
+        let rsp_d = t_write_stack(mut st, [msg.len(), dsz_va])
+        assert t_call(mut st, "Decompress", Win64Args.from_regs(hd, cbuf_va, csz, dbuf_va, rsp_d)).rax == 1u64
+        assert guest_rd_u64(dsz_va) == .Some(msg.len())
+        assert guest_rd_bytes_raw(dbuf_va, msg.len()) == .Some(msg)
+
+        assert t_call(mut st, "CloseCompressor", Win64Args.from_regs(hc, 0, 0, 0, 0)).rax == 1u64
+        assert t_call(mut st, "CloseDecompressor", Win64Args.from_regs(hd, 0, 0, 0, 0)).rax == 1u64
+        // Unsupported algorithm fails with ERROR_NOT_SUPPORTED.
+        assert t_call(mut st, "CreateCompressor", Win64Args.from_regs(5u64, 0, hc_va, 0, 0)).rax == 0u64
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // FCI exports fail cleanly on invalid handle.
+        assert t_call(mut st, "FCIDestroy", Win64Args.from_regs(0xDEADu64, 0, 0, 0, 0)).rax == 0u64
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert t_call(mut st, "FCIFlushFolder", Win64Args.from_regs(0xDEADu64, 0, 0, 0, 0)).rax == 0u64
+        assert t_call(mut st, "FCIFlushCabinet", Win64Args.from_regs(0xDEADu64, 0, 0, 0, 0)).rax == 0u64
+        assert t_call(mut st, "FCIAddFile", Win64Args.from_regs(0xDEADu64, 0, 0, 0, 0)).rax == 0u64
+
+        // Extract null args -> E_INVALIDARG; DeleteExtractedFiles null -> ERROR_INVALID_PARAMETER.
+        assert t_call(mut st, "Extract", Win64Args.from_regs(0u64, 0u64, 0, 0, 0)).rax == E_INVALIDARG_U32.to_u64()
+        let _ = t_call(mut st, "DeleteExtractedFiles", Win64Args.from_regs(0u64, 0, 0, 0, 0))
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        st.destroy()
+    }
+}
+
+priv fn t_build_simple_cab(name: str, data: [u8]) -> Vec<u8> {
+    let nraw = std.bytes.of_str(name)
+    let coff_files: u64 = 36u64 + 8u64
+    let data_off: u64 = coff_files + 16u64 + nraw.len() + 1u64
+    let total: u64 = data_off + 8u64 + data.len()
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_str("MSCF")
+    b.push_u32_le(0u32)
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(coff_files.to_u32())
+    b.push_u32_le(0u32)
+    b.push_byte(3u8)
+    b.push_byte(1u8)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    // CFFOLDER
+    b.push_u32_le(data_off.to_u32())
+    b.push_u16_le(1u16)
+    b.push_u16_le(TCOMP_TYPE_NONE)
+    // CFFILE
+    b.push_u32_le(data.len().to_u32())
+    b.push_u32_le(0u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_bytes(nraw.view_of())
+    b.push_byte(0u8)
+    // CFDATA
+    let meta = std.bytes.Bytes.with_capacity(4u64)
+    meta.push_u16_le(data.len().to_u16())
+    meta.push_u16_le(data.len().to_u16())
+    let csum = cab_checksum(meta.view_of(), cab_checksum(data, 0u32))
+    b.push_u32_le(csum)
+    b.push_bytes(meta.view_of())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv layer MockCabHost: Middleware1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { guest_span_ok(addr, len) }
+    fn call_guest8(_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> { .None }
+    fn read_file(win_path: str) -> Result<Vec<u8>, u32> {
+        if win_path == "C:\\ok.cab" {
+            return .Ok(t_build_simple_cab("hello.txt", std.bytes.of_str("cab-data").view_of()))
+        }
+        if win_path == "C:\\bad.cab" {
+            return .Ok(t_build_simple_cab("..\\evil.txt", std.bytes.of_str("nope").view_of()))
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn write_file(_win_path: str, _data: [u8]) -> Result<(), u32> { .Ok(()) }
+    fn delete_file(_win_path: str) -> Result<(), u32> { .Ok(()) }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn read_handle(_handle: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn truncate_handle(_handle: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn write_handle(_handle: u64, _data: [u8], _filetime: Option<u64>) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn virtual_alloc(_size: u64) -> u64 { 0u64 }
+    fn cab_dir_open_check(_win_dir: str) -> Result<u64, u32> { .Ok(77u64) }
+    fn cab_extract_write(_tok: u64, _rel: str, _data: [u8], _cabs: [str]) -> Result<u64, u32> { .Ok(999u64) }
+    fn cab_extract_delete(_dir: str, _rel: str, id: u64) -> Result<(), u32> {
+        if id == 999u64 { .Ok(()) } else { .Err(ERROR_ACCESS_DENIED) }
+    }
+    fn cab_heap_alloc(_size: u64) -> Option<u64> { .None }
+    fn cab_heap_free(_ptr: u64) -> bool { false }
+    fn cab_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn hash_bytes(alg_id: u32, _data: [u8]) -> Option<Vec<u8>> {
+        if alg_id == CALG_MD5 { return .Some(Vec.filled(16u64, 0xABu8)) }
+        .None
+    }
+    fn px_alloc(_size: u64, _t: str, _f: str, _l: i32) -> Option<u64> { .None }
+    fn px_dealloc(_ptr: u64) -> bool { false }
+    fn icu_default_locale() -> Option<str> { .Some("fr_FR") }
+    fn icu_bidi_open_sized(_ml: i32, _mr: i32) -> Result<u64, i32> { .Err(U_UNSUPPORTED_ERROR) }
+    fn icu_bidi_close(_h: u64) {}
+    fn icu_bidi_set_para(_h: u64, _t: [u16], _p: u8, _e: Option<Vec<u8>>) -> IcuBidiSetParaResult {
+        IcuBidiSetParaResult { status: U_UNSUPPORTED_ERROR, resolved_levels: .None }
+    }
+    fn icu_bidi_get_direction(_h: u64) -> i32 { UBIDI_LTR }
+    fn icu_bidi_get_base_direction(_t: [u16]) -> Option<i32> { .None }
+    fn icu_bidi_count_runs(_h: u64) -> Result<i32, i32> { .Err(U_INVALID_STATE_ERROR) }
+    fn icu_bidi_get_visual_run(_h: u64, _i: i32) -> Option<(i32, i32, i32)> { .None }
+    fn icu_brk_open(_k: i32, _l: str) -> Result<u64, i32> { .Err(U_UNSUPPORTED_ERROR) }
+    fn icu_brk_close(_h: u64) {}
+    fn icu_brk_clone(_h: u64) -> Option<u64> { .None }
+    fn icu_brk_set_text(_h: u64, _t: [u16]) -> i32 { U_UNSUPPORTED_ERROR }
+    fn icu_brk_op(_h: u64, _op: u32, _arg: i32) -> Option<i32> { .None }
+    fn icu_brk_rule_status_vec(_h: u64, _cap: i32) -> Option<IcuRuleStatusVecResult> { .None }
+}
+
+test "cabinet Extract fills FILELIST, rejects traversal, and DeleteExtractedFiles cleans up" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib, MockCabHost } {
+        let st = new()
+        let sess = t_alloc(mut st, 824u64)
+        let _ = guest_wr_i32(sess + 28u64, EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES)
+        let _ = guest_wr_bytes_raw(sess + 32u64, std.bytes.of_str("C:\\out").view_of())
+        let cab_ok = t_write_cstr(mut st, "C:\\ok.cab")
+        assert t_call_host(mut st, "Extract", Win64Args.from_regs(sess, cab_ok, 0, 0, 0)).rax == S_OK_U32.to_u64()
+        assert guest_rd_i32(sess + 24u64) == .Some(1)
+        assert (guest_rd_u64(sess + 16u64) ?? 0u64) != 0u64
+
+        set_last_error(42u32)
+        let _ = t_call_host(mut st, "DeleteExtractedFiles", Win64Args.from_regs(sess, 0, 0, 0, 0))
+        assert get_last_error() == 42u32
+        assert guest_rd_u64(sess + 16u64) == .Some(0u64)
+
+        // Traversal member rejected before extraction.
+        let cab_bad = t_write_cstr(mut st, "C:\\bad.cab")
+        assert t_call_host(mut st, "Extract", Win64Args.from_regs(sess, cab_bad, 0, 0, 0)).rax == E_FAIL_U32.to_u64()
+
+        // Host hash_bytes delegation works for msdelta GetDeltaSignatureB (MD5).
+        let hash_va = t_alloc(mut st, 36u64)
+        assert t_call_host(mut st, "GetDeltaSignatureB", Win64Args.from_regs(1u64, CALG_MD5.to_u64(), 0u64, hash_va, 0)).rax == 1u64
+        assert guest_rd_u32(hash_va) == .Some(16u32)
+        assert guest_rd_u8(hash_va + 4u64) == .Some(0xABu8)
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. cohtml_icuuc.dll (41 exports + BreakIterator vtable)
+// ---------------------------------------------------------------------------
+
+test "cohtml_icuuc Locale, UnicodeString, BreakIterator fallback, and UBiDi" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        let loc = t_alloc(mut st, 64u64)
+        let lang = t_write_cstr(mut st, "en")
+        let ctry = t_write_cstr(mut st, "US")
+        let rsp_loc = t_write_stack(mut st, [0u64])
+        assert t_call(mut st, "??0Locale@icu_69@@QEAA@PEBD000@Z", Win64Args.from_regs(loc, lang, ctry, 0, rsp_loc)).rax == loc
+        assert guest_rd_cstr_opt(t_call(mut st, "?getLanguage@Locale@icu_69@@QEBAPEBDXZ", Win64Args.from_regs(loc, 0, 0, 0, 0)).rax) == .Some("en")
+        assert guest_rd_cstr_opt(t_call(mut st, "?getCountry@Locale@icu_69@@QEBAPEBDXZ", Win64Args.from_regs(loc, 0, 0, 0, 0)).rax) == .Some("US")
+
+        let us = t_alloc(mut st, 64u64)
+        let utf8 = t_write_cstr(mut st, "hi world")
+        assert t_call(mut st, "??0UnicodeString@icu_69@@QEAA@PEBD@Z", Win64Args.from_regs(us, utf8, 0, 0, 0)).rax == us
+        assert t_call(mut st, "?length@UnicodeString@icu_69@@QEBAHXZ", Win64Args.from_regs(us, 0, 0, 0, 0)).rax == 8u64
+
+        // Create word BreakIterator and call vtable slots setText (7), first (9), next (13), dtor (0).
+        let err_va = t_alloc(mut st, 4u64)
+        let brk = t_call(
+            mut st,
+            "?createWordInstance@BreakIterator@icu_69@@SAPEAV12@AEBVLocale@2@AEAW4UErrorCode@@@Z",
+            Win64Args.from_regs(loc, err_va, 0, 0, 0),
+        ).rax
+        assert brk != 0u64
+        assert guest_rd_i32(err_va) == .Some(U_ZERO_ERROR)
+        let vtbl = guest_rd_u64(brk) ?? 0u64
+        assert vtbl != 0u64
+        let fn_set = guest_rd_u64(vtbl + 7u64 * 8u64) ?? 0u64
+        let fn_first = guest_rd_u64(vtbl + 9u64 * 8u64) ?? 0u64
+        let fn_next = guest_rd_u64(vtbl + 13u64 * 8u64) ?? 0u64
+        let fn_dtor = guest_rd_u64(vtbl) ?? 0u64
+        assert is_vtable_va(fn_set)
+        let _ = dispatch_va(mut st, fn_set, Win64Args.from_regs(brk, us, 0, 0, 0))
+        let .Some(r0) = dispatch_va(mut st, fn_first, Win64Args.from_regs(brk, 0, 0, 0, 0)) else { assert false; return }
+        assert r0.rax == 0u64
+        let .Some(r1) = dispatch_va(mut st, fn_next, Win64Args.from_regs(brk, 0, 0, 0, 0)) else { assert false; return }
+        assert r1.rax > 0u64
+        let _ = dispatch_va(mut st, fn_dtor, Win64Args.from_regs(brk, 1u64, 0, 0, 0))
+
+        // ubidi_openSized_69 fails closed with U_UNSUPPORTED_ERROR under Unavailable.
+        let _ = guest_wr_i32(err_va, 0)
+        assert t_call(mut st, "ubidi_openSized_69", Win64Args.from_regs(16u64, 8u64, err_va, 0, 0)).rax == 0u64
+        assert guest_rd_i32(err_va) == .Some(U_UNSUPPORTED_ERROR)
+
+        // ubidi_getBaseDirection_69 fallback classifies ASCII as LTR and Hebrew Alef (0x05D0) as RTL.
+        let w_ltr = t_write_wstr(mut st, "abc")
+        assert t_call(mut st, "ubidi_getBaseDirection_69", Win64Args.from_regs(w_ltr, 3u64, 0, 0, 0)).rax == UBIDI_LTR.to_u64()
+        let w_rtl = t_alloc(mut st, 4u64)
+        let _ = guest_wr_u16(w_rtl, 0x05D0u16)
+        assert t_call(mut st, "ubidi_getBaseDirection_69", Win64Args.from_regs(w_rtl, 1u64, 0, 0, 0)).rax == UBIDI_RTL.to_u64()
+
+        let _ = t_call(mut st, "??1UnicodeString@icu_69@@UEAA@XZ", Win64Args.from_regs(us, 0, 0, 0, 0))
+        let _ = t_call(mut st, "??1Locale@icu_69@@UEAA@XZ", Win64Args.from_regs(loc, 0, 0, 0, 0))
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. physx3common_x64.dll (12 exports + PxCollection vtable + XMM0 f32 return)
+// ---------------------------------------------------------------------------
+
+test "physx3common PxCollection, getWorldBounds, pointDistance, overlap, and raycast" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        let col = t_call(mut st, r"?PxCreateCollection@@YAPEAVPxCollection@physx@@XZ", Win64Args.default()).rax
+        assert col != 0u64
+        let vtbl = guest_rd_u64(col) ?? 0u64
+        assert vtbl != 0u64
+        let fn_add = guest_rd_u64(vtbl + 1u64 * 8u64) ?? 0u64
+        let fn_cnt = guest_rd_u64(vtbl + 7u64 * 8u64) ?? 0u64
+        let fn_find = guest_rd_u64(vtbl + 10u64 * 8u64) ?? 0u64
+        let fn_rel = guest_rd_u64(vtbl + 14u64 * 8u64) ?? 0u64
+        let _ = dispatch_va(mut st, fn_add, Win64Args.from_regs(col, 0xCAFE_0000u64, 77u64, 0, 0))
+        let .Some(rc) = dispatch_va(mut st, fn_cnt, Win64Args.from_regs(col, 0, 0, 0, 0)) else { assert false; return }
+        assert rc.rax == 1u64
+        let .Some(rf) = dispatch_va(mut st, fn_find, Win64Args.from_regs(col, 77u64, 0, 0, 0)) else { assert false; return }
+        assert rf.rax == 0xCAFE_0000u64
+        let _ = dispatch_va(mut st, fn_rel, Win64Args.from_regs(col, 0, 0, 0, 0))
+
+        // PxSphereGeometry: type = 0 (i32) at 0, radius = 2.0 (f32) at 4.
+        let sph = t_alloc(mut st, 16u64)
+        let _ = guest_wr_i32(sph, 0)
+        let _ = guest_wr_f32(sph + 4u64, 2.0f32)
+        // Identity PxTransform at (1, 0, 0): q=(0,0,0,1), p=(1,0,0).
+        let pose0 = t_alloc(mut st, 32u64)
+        let _ = guest_wr_f32(pose0 + 12u64, 1.0f32)
+        let _ = guest_wr_f32(pose0 + 16u64, 1.0f32)
+
+        // getWorldBounds(sret, sph, pose0, inflation=1.0)
+        let bounds = t_alloc(mut st, 24u64)
+        let a_wb = Win64Args.from_host_call_f32(bounds, sph, pose0, 0, 0, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let r_wb = t_call(mut st, r"?getWorldBounds@PxGeometryQuery@physx@@SA?AVPxBounds3@2@AEBVPxGeometry@2@AEBVPxTransform@2@M@Z", a_wb)
+        assert r_wb.rax == bounds
+        assert std.f32.abs((guest_rd_f32(bounds) ?? 0.0f32) - (-1.0f32)) < 1e-4f32
+        assert std.f32.abs((guest_rd_f32(bounds + 12u64) ?? 0.0f32) - 3.0f32) < 1e-4f32
+
+        // pointDistance from (6, 0, 0) to sphere at (1, 0, 0) r=2 -> squared dist = (5-2)^2 = 9.0 (in XMM0!).
+        let pt = t_alloc(mut st, 12u64)
+        let _ = guest_wr_f32(pt, 6.0f32)
+        let r_pd = t_call(mut st, r"?pointDistance@PxGeometryQuery@physx@@SAMAEBVPxVec3@2@AEBVPxGeometry@2@AEBVPxTransform@2@PEAV32@@Z", Win64Args.from_regs(pt, sph, pose0, 0, 0))
+        assert r_pd.returns_xmm0
+        let dist_sq = std.f32.from_bits(low_u32(r_pd.xmm0))
+        assert std.f32.abs(dist_sq - 9.0f32) < 1e-4f32
+
+        // overlap: two r=2 spheres at x=1 and x=4 (dist=3 < 4) -> 1; at x=10 -> 0.
+        let pose1 = t_alloc(mut st, 32u64)
+        let _ = guest_wr_f32(pose1 + 12u64, 1.0f32)
+        let _ = guest_wr_f32(pose1 + 16u64, 4.0f32)
+        assert t_call(mut st, r"?overlap@PxGeometryQuery@physx@@SA_NAEBVPxGeometry@2@AEBVPxTransform@2@01@Z", Win64Args.from_regs(sph, pose0, sph, pose1, 0)).rax == 1u64
+        let _ = guest_wr_f32(pose1 + 16u64, 10.0f32)
+        assert t_call(mut st, r"?overlap@PxGeometryQuery@physx@@SA_NAEBVPxGeometry@2@AEBVPxTransform@2@01@Z", Win64Args.from_regs(sph, pose0, sph, pose1, 0)).rax == 0u64
+
+        // raycast from (-5, 0, 0) along (+1, 0, 0) against sphere at (1,0,0) r=2 -> 1 hit at dist 4.0.
+        let orig = t_alloc(mut st, 12u64)
+        let _ = guest_wr_f32(orig, -5.0f32)
+        let dir = t_alloc(mut st, 12u64)
+        let _ = guest_wr_f32(dir, 1.0f32)
+        let hit = t_alloc(mut st, 96u64)
+        let rsp_rc = t_write_stack(mut st, [std.f32.to_bits(100.0f32).to_u64(), 0xFFFFu64, 1u64, hit])
+        let r_rc = t_call(mut st, r"?raycast@PxGeometryQuery@physx@@SAIAEBVPxVec3@2@0AEBVPxGeometry@2@AEBVPxTransform@2@MV?$PxFlags@W4Enum@PxHitFlag@physx@@G@2@IPEIAUPxRaycastHit@2@@Z", Win64Args.from_regs(orig, dir, sph, pose0, rsp_rc))
+        assert r_rc.rax == 1u64
+
+        // computePenetration on overlapping spheres (x=1, x=4, r=2 -> depth ~1.0).
+        let _ = guest_wr_f32(pose1 + 16u64, 4.0f32)
+        let pen_dir = t_alloc(mut st, 12u64)
+        let pen_depth = t_alloc(mut st, 4u64)
+        let rsp_pen = t_write_stack(mut st, [sph, pose1])
+        assert t_call(mut st, r"?computePenetration@PxGeometryQuery@physx@@SA_NAEAVPxVec3@2@AEAMAEBVPxGeometry@2@AEBVPxTransform@2@23@Z", Win64Args.from_regs(pen_dir, pen_depth, sph, pose0, rsp_pen)).rax == 1u64
+        assert std.f32.abs((guest_rd_f32(pen_depth) ?? 0.0f32) - 1.0f32) < 1e-3f32
+
+        // PxTransformFromSegment along +X from (0,0,0) to (4,0,0) -> p=(2,0,0), half_height=2.
+        let seg0 = t_alloc(mut st, 12u64)
+        let seg1 = t_alloc(mut st, 12u64)
+        let _ = guest_wr_f32(seg1, 4.0f32)
+        let hh = t_alloc(mut st, 4u64)
+        let xform = t_alloc(mut st, 32u64)
+        assert t_call(mut st, r"?PxTransformFromSegment@physx@@YA?AVPxTransform@1@AEBVPxVec3@1@0PEAM@Z", Win64Args.from_regs(xform, seg0, seg1, hh, 0)).rax == xform
+        assert std.f32.abs((guest_rd_f32(hh) ?? 0.0f32) - 2.0f32) < 1e-4f32
+        assert std.f32.abs((guest_rd_f32(xform + 16u64) ?? 0.0f32) - 2.0f32) < 1e-4f32
+
+        // sweep sphere at x=-5 along +X against sphere at x=1 -> hits.
+        let _ = guest_wr_f32(pose1 + 16u64, -5.0f32)
+        let sw_hit = t_alloc(mut st, 96u64)
+        let rsp_sw = t_write_stack(mut st, [sph, pose0, sw_hit, 0xFFFFu64, 0u64])
+        let a_sw = Win64Args.from_host_call_f32(dir, 0, sph, pose1, rsp_sw, 0.0f32, 20.0f32, 0.0f32, 0.0f32)
+        assert t_call(mut st, r"?sweep@PxGeometryQuery@physx@@SA_NAEBVPxVec3@2@MAEBVPxGeometry@2@AEBVPxTransform@2@12AEAUPxSweepHit@2@V?$PxFlags@W4Enum@PxHitFlag@physx@@G@2@M@Z", a_sw).rax == 1u64
+
+        // dispatch_context / dispatch_frame and post-destroy return false / .None.
+        let .Some(pd_id) = export_id_by_name(r"?pointDistance@PxGeometryQuery@physx@@SAMAEBVPxVec3@2@AEBVPxGeometry@2@AEBVPxTransform@2@PEAV32@@Z") else { assert false; return }
+        let .Some(pd_va) = export_va_by_id(pd_id) else { assert false; return }
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0] = pt
+        frame.gpr[1] = sph
+        frame.gpr[2] = pose0
+        assert dispatch_frame(mut st, pd_va, 0u64, mut frame)
+        assert std.f32.abs(std.f32.from_bits(low_u32(frame.xmm[0])) - 9.0f32) < 1e-4f32
+
+        st.destroy()
+        assert dispatch_va(mut st, pd_va, Win64Args.default()).is_none()
+        assert !dispatch_frame(mut st, pd_va, 0u64, mut frame)
+    }
+}
+
+test "cabinet raw MSZIP, cohtml singletons/fromUTF8/memfuncs, and msdelta/mspatcha extra entry points" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let st = new()
+        // Raw MSZIP roundtrip.
+        let hc_va = t_alloc(mut st, 8u64)
+        let hd_va = t_alloc(mut st, 8u64)
+        let raw_alg = (COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW).to_u64()
+        assert t_call(mut st, "CreateCompressor", Win64Args.from_regs(raw_alg, 0, hc_va, 0, 0)).rax == 1u64
+        assert t_call(mut st, "CreateDecompressor", Win64Args.from_regs(raw_alg, 0, hd_va, 0, 0)).rax == 1u64
+        let hc = guest_rd_u64(hc_va) ?? 0u64
+        let hd = guest_rd_u64(hd_va) ?? 0u64
+        let data = std.bytes.of_str("raw mszip payload")
+        let s_va = t_alloc(mut st, data.len())
+        let _ = guest_wr_bytes_raw(s_va, data.view_of())
+        let c_va = t_alloc(mut st, 256u64)
+        let csz_va = t_alloc(mut st, 8u64)
+        let rsp_c = t_write_stack(mut st, [256u64, csz_va])
+        assert t_call(mut st, "Compress", Win64Args.from_regs(hc, s_va, data.len(), c_va, rsp_c)).rax == 1u64
+        assert guest_rd_u8(c_va) == .Some('C')
+        assert guest_rd_u8(c_va + 1u64) == .Some('K')
+        let csz = guest_rd_u64(csz_va) ?? 0u64
+        let d_va = t_alloc(mut st, 64u64)
+        let dsz_va = t_alloc(mut st, 8u64)
+        let rsp_d = t_write_stack(mut st, [64u64, dsz_va])
+        assert t_call(mut st, "Decompress", Win64Args.from_regs(hd, c_va, csz, d_va, rsp_d)).rax == 1u64
+        assert guest_rd_bytes_raw(d_va, data.len()) == .Some(data)
+        let _ = t_call(mut st, "CloseCompressor", Win64Args.from_regs(hc, 0, 0, 0, 0))
+        let _ = t_call(mut st, "CloseDecompressor", Win64Args.from_regs(hd, 0, 0, 0, 0))
+
+        // cohtml singletons, fromUTF8, udata_setCommonData_69, u_setMemoryFunctions_69.
+        let loc_us = t_call(mut st, "?getUS@Locale@icu_69@@SAAEBV12@XZ", Win64Args.default()).rax
+        assert loc_us != 0u64
+        assert guest_rd_cstr_opt(t_call(mut st, "?getName@Locale@icu_69@@QEBAPEBDXZ", Win64Args.from_regs(loc_us, 0, 0, 0, 0)).rax) == .Some("en_US")
+        let loc_root = t_call(mut st, "?getRoot@Locale@icu_69@@SAAEBV12@XZ", Win64Args.default()).rax
+        assert guest_rd_cstr_opt(t_call(mut st, "?getName@Locale@icu_69@@QEBAPEBDXZ", Win64Args.from_regs(loc_root, 0, 0, 0, 0)).rax) == .Some("")
+        let sp = t_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(sp, t_write_cstr(mut st, "utf8!"))
+        let _ = guest_wr_i32(sp + 8u64, 5)
+        let us = t_alloc(mut st, 64u64)
+        assert t_call(mut st, "?fromUTF8@UnicodeString@icu_69@@SA?AV12@VStringPiece@2@@Z", Win64Args.from_regs(us, sp, 0, 0, 0)).rax == us
+        assert t_call(mut st, "?length@UnicodeString@icu_69@@QEBAHXZ", Win64Args.from_regs(us, 0, 0, 0, 0)).rax == 5u64
+        let err_va = t_alloc(mut st, 4u64)
+        let _ = t_call(mut st, "udata_setCommonData_69", Win64Args.from_regs(0, err_va, 0, 0, 0))
+        assert guest_rd_i32(err_va) == .Some(U_ZERO_ERROR)
+        let rsp_mf = t_write_stack(mut st, [err_va])
+        let _ = t_call(mut st, "u_setMemoryFunctions_69", Win64Args.from_regs(0, 0, 0, 0, rsp_mf))
+        assert guest_rd_i32(err_va) == .Some(U_ILLEGAL_ARGUMENT_ERROR)
+
+        // CreateDeltaB zeros DELTA_OUTPUT and returns ERROR_NOT_SUPPORTED.
+        let del_out = t_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(del_out, 0x1234u64)
+        let rsp_cd = t_write_stack(mut st, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, del_out])
+        assert t_call(mut st, "CreateDeltaB", Win64Args.from_regs(1u64, 0, 0, 0, rsp_cd)).rax == 0u64
+        assert guest_rd_u64(del_out) == .Some(0u64)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // px_create_collection alias returns non-null handle.
+        let col = t_call(mut st, "px_create_collection", Win64Args.default()).rax
+        assert col != 0u64
+        st.destroy()
+    }
+}

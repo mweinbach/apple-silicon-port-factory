@@ -1,0 +1,1012 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/cohtml_icuuc.rs (lines 1..2712).
+// Builtin `cohtml_icuuc.dll` `icu_69::BreakIterator` (all 24 MSVC x64 vtable
+// slots), embedded `CharacterIterator` shim (4 vtable slots), host ICU
+// delegation via `Middleware1Host.icu_brk_*`, and pure-Blood UTF-16 fallback
+// boundary computation when native ICU is unavailable.
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// Guest `IcuBreakIterator` / `CharIterShim` synchronization
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_sync_char_iter_va(
+    this_va: u64,
+    text_len: i32,
+    pos: i32,
+    guest_text_va: u64,
+    empty_u16_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let ci_va = this_va + COHTML_CHAR_ITER_OFFSET
+    let eff_len = if guest_text_va != 0u64 { text_len } else { 0 }
+    let eff_ptr = if guest_text_va != 0u64 { guest_text_va } else { empty_u16_va }
+    let eff_pos = if eff_len == 0 && text_len > 0 { 0 } else { pos }
+    let _ = guest_wr_i32(ci_va + 8u64, eff_len)
+    let _ = guest_wr_i32(ci_va + 12u64, eff_pos)
+    let _ = guest_wr_i32(ci_va + 16u64, 0)
+    let _ = guest_wr_i32(ci_va + 20u64, eff_len)
+    let _ = guest_wr_u64(ci_va + 24u64, eff_ptr)
+}
+
+priv fn cohtml_init_brk_guest_obj(
+    st: Middleware1State,
+    obj_va: u64,
+    handle_id: u64,
+    text_len: i32,
+    pos: i32,
+    guest_text_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(obj_va, st.cohtml.brk_vtbl_va)
+    let _ = guest_wr_u64(obj_va + 8u64, handle_id)
+    let _ = guest_wr_u64(obj_va + COHTML_CHAR_ITER_OFFSET, st.cohtml.char_iter_vtbl_va)
+    cohtml_sync_char_iter_va(obj_va, text_len, pos, guest_text_va, st.cohtml.empty_u16_va)
+}
+
+// ---------------------------------------------------------------------------
+// Entry-level iterator operations (native host ICU or pure-Blood fallback)
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_brk_current_of_entry(entry: CohtmlBreakEntry) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_CURRENT, 0) is .Some(pos) {
+            return pos
+        }
+    }
+    if entry.fallback_cursor < entry.fallback_breaks.len() {
+        entry.fallback_breaks[entry.fallback_cursor]
+    } else {
+        0
+    }
+}
+
+priv fn cohtml_brk_entry_first(mut entry: CohtmlBreakEntry) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_FIRST, 0) is .Some(pos) {
+            return pos
+        }
+    }
+    entry.fallback_cursor = 0u64
+    0
+}
+
+priv fn cohtml_brk_entry_last(mut entry: CohtmlBreakEntry) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_LAST, 0) is .Some(pos) {
+            return pos
+        }
+    }
+    let last_idx = sat_sub_u64(entry.fallback_breaks.len(), 1u64)
+    entry.fallback_cursor = last_idx
+    if last_idx < entry.fallback_breaks.len() {
+        entry.fallback_breaks[last_idx]
+    } else {
+        0
+    }
+}
+
+priv fn cohtml_brk_entry_next(mut entry: CohtmlBreakEntry) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_NEXT, 0) is .Some(pos) {
+            return pos
+        }
+    }
+    if entry.fallback_cursor + 1u64 < entry.fallback_breaks.len() {
+        entry.fallback_cursor += 1u64
+        entry.fallback_breaks[entry.fallback_cursor]
+    } else {
+        COHTML_UBRK_DONE
+    }
+}
+
+priv fn cohtml_brk_entry_previous(mut entry: CohtmlBreakEntry) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_PREVIOUS, 0) is .Some(pos) {
+            return pos
+        }
+    }
+    if entry.fallback_cursor > 0u64 {
+        entry.fallback_cursor -= 1u64
+        entry.fallback_breaks[entry.fallback_cursor]
+    } else {
+        COHTML_UBRK_DONE
+    }
+}
+
+priv fn cohtml_brk_entry_following(
+    mut entry: CohtmlBreakEntry,
+    offset: i32,
+) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_FOLLOWING, offset) is .Some(pos) {
+            return pos
+        }
+    }
+    let n = entry.fallback_breaks.len()
+    for idx in 0u64..n {
+        let val = entry.fallback_breaks[idx]
+        if val > offset {
+            entry.fallback_cursor = idx
+            return val
+        }
+    }
+    entry.fallback_cursor = sat_sub_u64(n, 1u64)
+    COHTML_UBRK_DONE
+}
+
+priv fn cohtml_brk_entry_preceding(
+    mut entry: CohtmlBreakEntry,
+    offset: i32,
+) -> i32 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_PRECEDING, offset) is .Some(pos) {
+            return pos
+        }
+    }
+    let idx = entry.fallback_breaks.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let val = entry.fallback_breaks[idx]
+        if val < offset {
+            entry.fallback_cursor = idx
+            return val
+        }
+    }
+    entry.fallback_cursor = 0u64
+    COHTML_UBRK_DONE
+}
+
+priv fn cohtml_brk_entry_is_boundary(
+    mut entry: CohtmlBreakEntry,
+    offset: i32,
+) -> u64 needs { Middleware1Host } {
+    if entry.raw != 0u64 {
+        if Middleware1Host.icu_brk_op(entry.raw, ICU_BRK_OP_IS_BOUNDARY, offset) is .Some(res) {
+            return if res != 0 { 1u64 } else { 0u64 }
+        }
+    }
+    if offset < 0 {
+        entry.fallback_cursor = 0u64
+        return 0u64
+    }
+    let n = entry.fallback_breaks.len()
+    for idx in 0u64..n {
+        let val = entry.fallback_breaks[idx]
+        if val >= offset {
+            entry.fallback_cursor = idx
+            return if val == offset { 1u64 } else { 0u64 }
+        }
+    }
+    entry.fallback_cursor = sat_sub_u64(n, 1u64)
+    0u64
+}
+
+priv fn cohtml_brk_rule_status_of_raw(raw: u64) -> i32 needs { Middleware1Host } {
+    if raw != 0u64 {
+        if Middleware1Host.icu_brk_op(raw, ICU_BRK_OP_RULE_STATUS, 0) is .Some(st_val) {
+            return st_val
+        }
+    }
+    0
+}
+
+priv fn cohtml_brk_set_text_u16(
+    mut st: Middleware1State,
+    this_va: u64,
+    move buf: Vec<u16>,
+) needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return }
+    let .Some(entry) = st.cohtml.breaks.remove(hid) else { return }
+    let alloc_bv = buf.view_of()
+    let new_guest_va = cohtml_alloc_guest_u16_buf(mut st, alloc_bv)
+    let old_guest_va = entry.guest_text_va
+    let text_len = min_u64(buf.len(), std.i32.MAX.to_u64()).to_i32()
+    if entry.raw != 0u64 {
+        let bv = buf.view_of()
+        let _ = Middleware1Host.icu_brk_set_text(entry.raw, bv)
+        entry.text_buf = move buf
+        entry.fallback_breaks.clear()
+        entry.fallback_breaks.push(0)
+        entry.fallback_cursor = 0u64
+    } else {
+        let bv = buf.view_of()
+        let fb = cohtml_compute_fallback_breaks(bv, entry.kind)
+        entry.text_buf = move buf
+        entry.fallback_breaks = move fb
+        entry.fallback_cursor = 0u64
+    }
+    entry.guest_text_va = new_guest_va
+    let empty_va = st.cohtml.empty_u16_va
+    cohtml_sync_char_iter_va(this_va, text_len, 0, new_guest_va, empty_va)
+    st.cohtml.breaks.insert(hid, move entry)
+    heap_free(mut st, old_guest_va)
+}
+
+// ---------------------------------------------------------------------------
+// Factory export & 24 MSVC x64 `BreakIterator` vtable slots
+// ---------------------------------------------------------------------------
+
+/// `icu_69::BreakIterator::create{Character,Word,Line,Sentence}Instance` (`0..=3`).
+pub fn cohtml_brk_create(
+    mut st: Middleware1State,
+    kind: i32,
+    locale_ptr: u64,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    cohtml_ensure_statics(mut st)
+    if err_ptr != 0u64 {
+        if cohtml_rd_err(err_ptr) > 0 {
+            return 0u64
+        }
+        cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+    }
+    let locale = cohtml_lookup_locale(mut st, locale_ptr)
+    let has_ga = false
+    let ga_mf = CohtmlCustomMem.default()
+    let ga_ptr: u64 = 0u64
+    if cohtml_acquire_custom_mem(mut st) is .Some(mf) {
+        let ptr = cohtml_custom_alloc(mf, COHTML_BREAK_OBJ_SIZE)
+        if ptr == 0u64 {
+            cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        has_ga = true
+        ga_mf = mf
+        ga_ptr = ptr
+    }
+    let raw: u64 = match Middleware1Host.icu_brk_open(kind, locale.canonical) {
+        .Ok(h) => {
+            if h != 0u64 {
+                let empty_u16: Vec<u16> = []
+                let ev = empty_u16.view_of()
+                let _ = Middleware1Host.icu_brk_set_text(h, ev)
+                h
+            } else {
+                0u64
+            }
+        }
+        .Err(_) => 0u64
+    }
+    let obj_va = heap_alloc(mut st, COHTML_BREAK_OBJ_SIZE)
+    let handle_id = if obj_va != 0u64 { alloc_handle(mut st) } else { 0u64 }
+    if obj_va == 0u64 || handle_id == 0u64 || st.cohtml.brk_vtbl_va == 0u64 {
+        if raw != 0u64 {
+            Middleware1Host.icu_brk_close(raw)
+        }
+        heap_free(mut st, obj_va)
+        if has_ga {
+            cohtml_custom_free(ga_mf, ga_ptr)
+        }
+        cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    cohtml_init_brk_guest_obj(st, obj_va, handle_id, 0, 0, 0u64)
+    st.cohtml.breaks.insert(handle_id, CohtmlBreakEntry {
+        kind
+        locale: move locale
+        text_buf: []
+        guest_text_va: 0u64
+        raw
+        fallback_breaks: [0]
+        fallback_cursor: 0u64
+        has_guest_alloc: has_ga
+        guest_alloc_mf: ga_mf
+        guest_alloc_ptr: ga_ptr
+    })
+    st.cohtml.brk_by_addr.insert(obj_va, handle_id)
+    obj_va
+}
+
+// Slot 0 (+0x00): ~BreakIterator() [scalar deleting destructor]
+priv fn cohtml_brk_scalar_deleting_dtor(
+    mut st: Middleware1State,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 { return 0u64 }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return this_va }
+    let .Some(entry) = st.cohtml.breaks.remove(hid) else { return this_va }
+    if entry.raw != 0u64 {
+        Middleware1Host.icu_brk_close(entry.raw)
+        entry.raw = 0u64
+    }
+    let old_text_va = entry.guest_text_va
+    let has_ga = entry.has_guest_alloc
+    let ga_mf = entry.guest_alloc_mf
+    let ga_ptr = entry.guest_alloc_ptr
+    entry.text_buf = []
+    entry.guest_text_va = 0u64
+    entry.fallback_breaks = [0]
+    entry.fallback_cursor = 0u64
+    entry.has_guest_alloc = false
+    entry.guest_alloc_ptr = 0u64
+    if (flags & 1u32) != 0u32 {
+        let _ = st.cohtml.brk_by_addr.remove(this_va)
+        heap_free(mut st, old_text_va)
+        heap_free(mut st, this_va)
+    } else {
+        cohtml_sync_char_iter_va(this_va, 0, 0, 0u64, st.cohtml.empty_u16_va)
+        st.cohtml.breaks.insert(hid, move entry)
+        heap_free(mut st, old_text_va)
+    }
+    if has_ga {
+        cohtml_custom_free(ga_mf, ga_ptr)
+    }
+    this_va
+}
+
+// Slot 2 (+0x10): operator==(const BreakIterator&) const
+priv fn cohtml_brk_equals(
+    st: Middleware1State,
+    this_va: u64,
+    other_va: u64,
+) -> u64 needs { Middleware1Host } {
+    if this_va == other_va { return 1u64 }
+    if this_va == 0u64 || other_va == 0u64 { return 0u64 }
+    let .Some(ha) = st.cohtml.brk_by_addr.lookup(this_va) else { return 0u64 }
+    let .Some(hb) = st.cohtml.brk_by_addr.lookup(other_va) else { return 0u64 }
+    let .Some(a) = st.cohtml.breaks.get_view(ha) else { return 0u64 }
+    let .Some(b) = st.cohtml.breaks.get_view(hb) else { return 0u64 }
+    if a.kind != b.kind { return 0u64 }
+    if a.locale.canonical != b.locale.canonical { return 0u64 }
+    if !cohtml_u16_eq(a.text_buf.view_of(), b.text_buf.view_of()) { return 0u64 }
+    if cohtml_brk_current_of_entry(a) == cohtml_brk_current_of_entry(b) { 1u64 } else { 0u64 }
+}
+
+// Slot 3 (+0x18): clone() const
+priv fn cohtml_brk_clone(
+    mut st: Middleware1State,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 { return 0u64 }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return 0u64 }
+    let .Some(src) = st.cohtml.breaks.remove(hid) else { return 0u64 }
+    let kind = src.kind
+    let src_raw = src.raw
+    let locale = cohtml_clone_locale_data(src.locale)
+    let sv = src.text_buf.view_of()
+    let text_buf = clone_u16_slice(sv)
+    let cur_pos = cohtml_brk_current_of_entry(src)
+    let fv = src.fallback_breaks.view_of()
+    let src_fb = cohtml_clone_fallback_if_needed(fv, src_raw)
+    let src_cursor = src.fallback_cursor
+    st.cohtml.breaks.insert(hid, move src)
+
+    let has_ga = false
+    let ga_mf = CohtmlCustomMem.default()
+    let ga_ptr: u64 = 0u64
+    if cohtml_acquire_custom_mem(mut st) is .Some(mf) {
+        let ptr = cohtml_custom_alloc(mf, COHTML_BREAK_OBJ_SIZE)
+        if ptr == 0u64 { return 0u64 }
+        has_ga = true
+        ga_mf = mf
+        ga_ptr = ptr
+    }
+
+    let cloned_raw: u64 = 0u64
+    if src_raw != 0u64 {
+        let direct = Middleware1Host.icu_brk_clone(src_raw) ?? 0u64
+        if direct != 0u64 {
+            cloned_raw = direct
+        } else {
+            let reopened = match Middleware1Host.icu_brk_open(kind, locale.canonical) {
+                .Ok(h) => h
+                .Err(_) => 0u64
+            }
+            if reopened != 0u64 {
+                let tv = text_buf.view_of()
+                let _ = Middleware1Host.icu_brk_set_text(reopened, tv)
+                let native_pos = Middleware1Host.icu_brk_op(src_raw, ICU_BRK_OP_CURRENT, 0) ?? 0
+                if native_pos > 0 {
+                    let _ = Middleware1Host.icu_brk_op(reopened, ICU_BRK_OP_IS_BOUNDARY, native_pos)
+                }
+                cloned_raw = reopened
+            }
+        }
+    }
+
+    let fb: Vec<i32> = [0]
+    let fb_cursor: u64 = 0u64
+    if cloned_raw == 0u64 {
+        if src_raw != 0u64 {
+            let tv = text_buf.view_of()
+            let built = cohtml_compute_fallback_breaks(tv, kind)
+            let bn = built.len()
+            fb_cursor = for i in 0u64..bn {
+                if built[i] >= cur_pos { break i }
+            } else {
+                sat_sub_u64(bn, 1u64)
+            }
+            fb = move built
+        } else {
+            fb = move src_fb
+            fb_cursor = src_cursor
+        }
+    }
+
+    let alloc_tv = text_buf.view_of()
+    let guest_text_va = cohtml_alloc_guest_u16_buf(mut st, alloc_tv)
+    let obj_va = heap_alloc(mut st, COHTML_BREAK_OBJ_SIZE)
+    let new_hid = if obj_va != 0u64 { alloc_handle(mut st) } else { 0u64 }
+    if obj_va == 0u64 || new_hid == 0u64 || st.cohtml.brk_vtbl_va == 0u64 {
+        if cloned_raw != 0u64 {
+            Middleware1Host.icu_brk_close(cloned_raw)
+        }
+        heap_free(mut st, guest_text_va)
+        heap_free(mut st, obj_va)
+        if has_ga {
+            cohtml_custom_free(ga_mf, ga_ptr)
+        }
+        return 0u64
+    }
+    let text_len = min_u64(text_buf.len(), std.i32.MAX.to_u64()).to_i32()
+    cohtml_init_brk_guest_obj(st, obj_va, new_hid, text_len, cur_pos, guest_text_va)
+    st.cohtml.breaks.insert(new_hid, CohtmlBreakEntry {
+        kind
+        locale: move locale
+        text_buf: move text_buf
+        guest_text_va
+        raw: cloned_raw
+        fallback_breaks: move fb
+        fallback_cursor: fb_cursor
+        has_guest_alloc: has_ga
+        guest_alloc_mf: ga_mf
+        guest_alloc_ptr: ga_ptr
+    })
+    st.cohtml.brk_by_addr.insert(obj_va, new_hid)
+    obj_va
+}
+
+priv fn cohtml_clone_fallback_if_needed(src: [i32], src_raw: u64) -> Vec<i32> {
+    if src_raw != 0u64 { return [0] }
+    cohtml_clone_i32_slice(src)
+}
+
+// Slot 4 (+0x20): getText() const
+priv fn cohtml_brk_get_text(
+    st: Middleware1State,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 { return 0u64 }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return 0u64 }
+    let .Some(entry) = st.cohtml.breaks.get_view(hid) else { return 0u64 }
+    let pos = cohtml_brk_current_of_entry(entry)
+    let text_len = min_u64(entry.text_buf.len(), std.i32.MAX.to_u64()).to_i32()
+    cohtml_sync_char_iter_va(this_va, text_len, pos, entry.guest_text_va, st.cohtml.empty_u16_va)
+    this_va + COHTML_CHAR_ITER_OFFSET
+}
+
+// Slot 5 (+0x28): getUText(UText* fillIn, UErrorCode& status) const
+priv fn cohtml_brk_get_utext(err_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) <= 0 {
+        cohtml_wr_err(err_ptr, U_UNSUPPORTED_ERROR)
+    }
+    0u64
+}
+
+// Slot 6 (+0x30): setText(UText* text, UErrorCode& status)
+priv fn cohtml_brk_set_text_utext(
+    mut st: Middleware1State,
+    this_va: u64,
+    text_va: u64,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 || !st.cohtml.brk_by_addr.contains(this_va) { return 0u64 }
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) > 0 { return 0u64 }
+    if text_va == 0u64 {
+        let empty: Vec<u16> = []
+        cohtml_brk_set_text_u16(mut st, this_va, move empty)
+        cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+        return 0u64
+    }
+    cohtml_wr_err(err_ptr, U_UNSUPPORTED_ERROR)
+    0u64
+}
+
+// Slot 7 (+0x38): setText(const UnicodeString& text)
+priv fn cohtml_brk_set_text(
+    mut st: Middleware1State,
+    this_va: u64,
+    ustr_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 || !st.cohtml.brk_by_addr.contains(this_va) { return 0u64 }
+    let buf = cohtml_lookup_ustr_cloned(st, ustr_va)
+    cohtml_brk_set_text_u16(mut st, this_va, move buf)
+    0u64
+}
+
+// Slot 8 (+0x40): adoptText(CharacterIterator* it)
+priv fn cohtml_brk_adopt_text(
+    mut st: Middleware1State,
+    this_va: u64,
+    char_iter: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 || !st.cohtml.brk_by_addr.contains(this_va) { return 0u64 }
+    if char_iter == 0u64 || !guest_span_ok(char_iter, COHTML_CHAR_ITER_SIZE) {
+        let empty: Vec<u16> = []
+        cohtml_brk_set_text_u16(mut st, this_va, move empty)
+        return 0u64
+    }
+    let ci_vtbl = guest_rd_u64(char_iter) ?? 0u64
+    let ci_text_len = guest_rd_i32(char_iter + 8u64) ?? 0
+    let ci_begin = guest_rd_i32(char_iter + 16u64) ?? 0
+    let ci_end = guest_rd_i32(char_iter + 20u64) ?? 0
+    let ci_text = guest_rd_u64(char_iter + 24u64) ?? 0u64
+    let buf: Vec<u16> = if ci_begin >= 0 && ci_end >= ci_begin && ci_end <= ci_text_len && ci_text != 0u64 {
+        let span = ci_end - ci_begin
+        if span <= COHTML_MAX_U16_I32 {
+            let start_opt: Option<u64> = match checked_mul_u64(ci_begin.to_u64(), 2u64) {
+                .Some(off) => checked_add_u64(ci_text, off)
+                .None => .None
+            }
+            match start_opt {
+                .Some(start_va) => cohtml_rd_u16(start_va, span)
+                .None => []
+            }
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    cohtml_brk_set_text_u16(mut st, this_va, move buf)
+
+    let self_ci = this_va + COHTML_CHAR_ITER_OFFSET
+    if char_iter != self_ci && ci_vtbl != st.cohtml.char_iter_vtbl_va && ci_vtbl != 0u64 {
+        let dtor = guest_rd_u64(ci_vtbl) ?? 0u64
+        if dtor != 0u64 {
+            let _ = Middleware1Host.call_guest8(
+                dtor, char_iter, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            )
+        }
+    }
+    0u64
+}
+
+// Slot 12 (+0x60): next(int32_t n)
+priv fn cohtml_brk_next_n(
+    mut st: Middleware1State,
+    this_va: u64,
+    n: i32,
+) -> u64 needs { Middleware1Host } {
+    if this_va == 0u64 { return cohtml_i32_to_u64(COHTML_UBRK_DONE) }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else {
+        return cohtml_i32_to_u64(COHTML_UBRK_DONE)
+    }
+    let .Some(entry) = st.cohtml.breaks.remove(hid) else {
+        return cohtml_i32_to_u64(COHTML_UBRK_DONE)
+    }
+    let res = cohtml_brk_current_of_entry(entry)
+    if n > 0 {
+        let steps = n.to_u64()
+        let i: u64 = 0u64
+        while i < steps {
+            res = cohtml_brk_entry_next(mut entry)
+            if res == COHTML_UBRK_DONE { break }
+            i += 1u64
+        }
+    } else if n < 0 {
+        let steps = std.i32.unsigned_abs(n).to_u64()
+        let i: u64 = 0u64
+        while i < steps {
+            res = cohtml_brk_entry_previous(mut entry)
+            if res == COHTML_UBRK_DONE { break }
+            i += 1u64
+        }
+    }
+    st.cohtml.breaks.insert(hid, move entry)
+    cohtml_i32_to_u64(res)
+}
+
+// Slot 19 (+0x98): getRuleStatusVec(int32_t*, int32_t, UErrorCode&)
+priv fn cohtml_brk_get_rule_status_vec(
+    st: Middleware1State,
+    this_va: u64,
+    fill_in: u64,
+    capacity: i32,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 { return 0u64 }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return 0u64 }
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) > 0 { return 0u64 }
+    let raw = match st.cohtml.breaks.get_view(hid) {
+        .Some(entry) => entry.raw
+        .None => return 0u64
+    }
+    let cap = if capacity > 0 { capacity.to_u64() } else { 0u64 }
+    if raw != 0u64 {
+        if Middleware1Host.icu_brk_rule_status_vec(raw, capacity) is .Some(res) {
+            if fill_in != 0u64 && cap > 0u64 && res.count > 0 {
+                let to_copy = min_u64(min_u64(res.count.to_u64(), cap), res.values.len())
+                for i in 0u64..to_copy {
+                    if checked_add_u64(fill_in, i * 4u64) is .Some(dst) {
+                        let _ = guest_wr_i32(dst, res.values[i])
+                    }
+                }
+            }
+            cohtml_wr_err(err_ptr, if res.status > 0 { res.status } else { U_ZERO_ERROR })
+            return cohtml_i32_to_u64(res.count)
+        }
+    }
+    let status_val = cohtml_brk_rule_status_of_raw(raw)
+    if capacity < 1 || fill_in == 0u64 {
+        cohtml_wr_err(err_ptr, U_BUFFER_OVERFLOW_ERROR)
+        return cohtml_i32_to_u64(1)
+    }
+    let _ = guest_wr_i32(fill_in, status_val)
+    cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+    cohtml_i32_to_u64(1)
+}
+
+// Slot 20 (+0xA0): createBufferClone(void*, int32_t&, UErrorCode&)
+priv fn cohtml_brk_create_buffer_clone(
+    mut st: Middleware1State,
+    this_va: u64,
+    stack_buf: u64,
+    buf_size_ptr: u64,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if this_va == 0u64 || !st.cohtml.brk_by_addr.contains(this_va) { return 0u64 }
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) > 0 { return 0u64 }
+    if buf_size_ptr != 0u64 {
+        if guest_rd_i32(buf_size_ptr) is .Some(bs) {
+            if bs == 0 {
+                let _ = guest_wr_i32(buf_size_ptr, COHTML_BREAK_OBJ_SIZE.to_i32())
+                return 0u64
+            }
+        }
+    }
+    let cloned = cohtml_brk_clone(mut st, this_va)
+    if err_ptr != 0u64 {
+        let code = if cloned == 0u64 {
+            U_MEMORY_ALLOCATION_ERROR
+        } else if stack_buf != 0u64 {
+            U_SAFECLONE_ALLOCATED_WARNING
+        } else {
+            U_ZERO_ERROR
+        }
+        cohtml_wr_err(err_ptr, code)
+    }
+    cloned
+}
+
+// Slot 21 (+0xA8): refreshInputText(UText*, UErrorCode&)
+priv fn cohtml_brk_refresh_input_text(
+    this_va: u64,
+    input_va: u64,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if err_ptr != 0u64 && cohtml_rd_err(err_ptr) <= 0 {
+        cohtml_wr_err(err_ptr, if input_va == 0u64 { U_ZERO_ERROR } else { U_UNSUPPORTED_ERROR })
+    }
+    this_va
+}
+
+@overflow(wrap)
+priv fn cohtml_fnv1a_32(seed: u32, text: str) -> u32 {
+    let h: u32 = seed
+    let n = text.len()
+    for i in 0u64..n {
+        h ^= text.byte(i).to_u32()
+        h *= 16777619u32
+    }
+    h
+}
+
+// Slot 22 (+0xB0): RuleBasedBreakIterator::hashCode() const
+priv fn cohtml_brk_hash_code(st: Middleware1State, this_va: u64) -> u64 {
+    if this_va == 0u64 { return 0u64 }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else { return 0u64 }
+    let .Some(entry) = st.cohtml.breaks.get_view(hid) else { return 0u64 }
+    let seed = 2166136261u32 ^ entry.kind.cast_unsigned()
+    cohtml_i32_to_u64(cohtml_fnv1a_32(seed, entry.locale.canonical).cast_signed())
+}
+
+priv fn cohtml_brk_run_step(
+    mut st: Middleware1State,
+    this_va: u64,
+    op: u32,
+    arg: i32,
+    missing_ret: i32,
+) -> u64 needs { Middleware1Host } {
+    if this_va == 0u64 { return cohtml_i32_to_u64(missing_ret) }
+    let .Some(hid) = st.cohtml.brk_by_addr.lookup(this_va) else {
+        return cohtml_i32_to_u64(missing_ret)
+    }
+    let .Some(entry) = st.cohtml.breaks.remove(hid) else {
+        return cohtml_i32_to_u64(missing_ret)
+    }
+    let out = match op {
+        ICU_BRK_OP_FIRST => cohtml_i32_to_u64(cohtml_brk_entry_first(mut entry))
+        ICU_BRK_OP_LAST => cohtml_i32_to_u64(cohtml_brk_entry_last(mut entry))
+        ICU_BRK_OP_PREVIOUS => cohtml_i32_to_u64(cohtml_brk_entry_previous(mut entry))
+        ICU_BRK_OP_NEXT => cohtml_i32_to_u64(cohtml_brk_entry_next(mut entry))
+        ICU_BRK_OP_FOLLOWING => cohtml_i32_to_u64(cohtml_brk_entry_following(mut entry, arg))
+        ICU_BRK_OP_PRECEDING => cohtml_i32_to_u64(cohtml_brk_entry_preceding(mut entry, arg))
+        ICU_BRK_OP_IS_BOUNDARY => cohtml_brk_entry_is_boundary(mut entry, arg)
+        _ => cohtml_i32_to_u64(missing_ret)
+    }
+    st.cohtml.breaks.insert(hid, move entry)
+    out
+}
+
+/// Dispatch synthetic MSVC x64 `icu_69::BreakIterator` vtable slots `0..24`.
+pub fn cohtml_dispatch_brk_vslot(
+    mut st: Middleware1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    match slot {
+        0u64 => cohtml_brk_scalar_deleting_dtor(mut st, a.rcx, a.u32_arg(1u64))
+        1u64 => {
+            cohtml_ensure_statics(mut st)
+            st.cohtml.brk_class_id_va
+        }
+        2u64 => cohtml_brk_equals(st, a.rcx, a.rdx)
+        3u64 => cohtml_brk_clone(mut st, a.rcx)
+        4u64 => cohtml_brk_get_text(st, a.rcx)
+        5u64 => cohtml_brk_get_utext(a.r8)
+        6u64 => cohtml_brk_set_text_utext(mut st, a.rcx, a.rdx, a.r8)
+        7u64 => cohtml_brk_set_text(mut st, a.rcx, a.rdx)
+        8u64 => cohtml_brk_adopt_text(mut st, a.rcx, a.rdx)
+        9u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_FIRST, 0, 0)
+        10u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_LAST, 0, 0)
+        11u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_PREVIOUS, 0, COHTML_UBRK_DONE)
+        12u64 => cohtml_brk_next_n(mut st, a.rcx, a.i32_arg(1u64))
+        13u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_NEXT, 0, COHTML_UBRK_DONE)
+        14u64 => {
+            if a.rcx == 0u64 { return 0u64 }
+            let .Some(hid) = st.cohtml.brk_by_addr.lookup(a.rcx) else { return 0u64 }
+            let .Some(entry) = st.cohtml.breaks.get_view(hid) else { return 0u64 }
+            cohtml_i32_to_u64(cohtml_brk_current_of_entry(entry))
+        }
+        15u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_FOLLOWING, a.i32_arg(1u64), COHTML_UBRK_DONE)
+        16u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_PRECEDING, a.i32_arg(1u64), COHTML_UBRK_DONE)
+        17u64 => cohtml_brk_run_step(mut st, a.rcx, ICU_BRK_OP_IS_BOUNDARY, a.i32_arg(1u64), 0)
+        18u64 => {
+            if a.rcx == 0u64 { return 0u64 }
+            let .Some(hid) = st.cohtml.brk_by_addr.lookup(a.rcx) else { return 0u64 }
+            let .Some(entry) = st.cohtml.breaks.get_view(hid) else { return 0u64 }
+            cohtml_i32_to_u64(cohtml_brk_rule_status_of_raw(entry.raw))
+        }
+        19u64 => cohtml_brk_get_rule_status_vec(st, a.rcx, a.rdx, a.i32_arg(2u64), a.r9)
+        20u64 => cohtml_brk_create_buffer_clone(mut st, a.rcx, a.rdx, a.r8, a.r9)
+        21u64 => cohtml_brk_refresh_input_text(a.rcx, a.rdx, a.r8)
+        22u64 => cohtml_brk_hash_code(st, a.rcx)
+        23u64 => cohtml_static_empty_ustr_slot(mut st)
+        _ => 0u64
+    }
+}
+
+/// Dispatch synthetic MSVC x64 `CharacterIterator` shim vtable slots `0..4`.
+pub fn cohtml_dispatch_char_iter_vslot(
+    mut st: Middleware1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => a.rcx
+        1u64 => {
+            cohtml_ensure_statics(mut st)
+            st.cohtml.char_iter_class_id_va
+        }
+        2u64 => 0u64
+        3u64 => 0u64
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood UTF-16 fallback break computation
+// ---------------------------------------------------------------------------
+
+priv fn cohtml_is_combining_or_extend(cp: u32) -> bool {
+    cohtml_in_range(cp, 0x0300u32, 0x036Fu32)
+        || cohtml_in_range(cp, 0x1AB0u32, 0x1AFFu32)
+        || cohtml_in_range(cp, 0x1DC0u32, 0x1DFFu32)
+        || cohtml_in_range(cp, 0x20D0u32, 0x20FFu32)
+        || cohtml_in_range(cp, 0xFE00u32, 0xFE0Fu32)
+        || cohtml_in_range(cp, 0xFE20u32, 0xFE2Fu32)
+        || cohtml_in_range(cp, 0x1F3FBu32, 0x1F3FFu32)
+}
+
+priv fn cohtml_is_cjk_ideograph(cp: u32) -> bool {
+    cohtml_in_range(cp, 0x3040u32, 0x309Fu32)
+        || cohtml_in_range(cp, 0x30A0u32, 0x30FFu32)
+        || cohtml_in_range(cp, 0x3400u32, 0x4DBFu32)
+        || cohtml_in_range(cp, 0x4E00u32, 0x9FFFu32)
+        || cohtml_in_range(cp, 0xF900u32, 0xFAFFu32)
+        || cohtml_in_range(cp, 0x20000u32, 0x2A6DFu32)
+}
+
+priv fn cohtml_is_line_closing_punct(cp: u32) -> bool {
+    cp == 0x3002u32
+        || cp == 0x3001u32
+        || cp == 0xFF0Cu32
+        || cp == 0xFF0Eu32
+        || cp == 0x300Du32
+        || cp == 0x300Fu32
+        || cp == 0x0029u32
+        || cp == 0x005Du32
+        || cp == 0x002Eu32
+        || cp == 0x002Cu32
+        || cp == 0x0021u32
+        || cp == 0x003Fu32
+}
+
+priv fn cohtml_is_sentence_term(cp: u32) -> bool {
+    cp == 0x002Eu32
+        || cp == 0x0021u32
+        || cp == 0x003Fu32
+        || cp == 0x3002u32
+        || cp == 0xFF01u32
+        || cp == 0xFF1Fu32
+        || cp == 0x000Au32
+}
+
+priv fn cohtml_is_sentence_trailer(cp: u32) -> bool {
+    cp == 0x002Eu32
+        || cp == 0x0021u32
+        || cp == 0x003Fu32
+        || cp == 0x0022u32
+        || cp == 0x0027u32
+        || cp == 0x0029u32
+}
+
+priv fn cohtml_word_class(cp: u32) -> u8 {
+    if cohtml_cp_is_alphanumeric(cp) || cp == 0x005Fu32 {
+        1u8
+    } else if cohtml_cp_is_whitespace(cp) {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn cohtml_compute_char_breaks(cps: [u32], lens: [i32], mut out: Vec<i32>) {
+    let count = cps.len()
+    let u16_pos: i32 = 0
+    let i: u64 = 0u64
+    while i < count {
+        let ch = cps[i]
+        u16_pos += lens[i]
+        i += 1u64
+        if ch == 0x000Du32 && i < count && cps[i] == 0x000Au32 {
+            u16_pos += lens[i]
+            i += 1u64
+        } else {
+            while i < count {
+                let next_ch = cps[i]
+                if next_ch == 0x200Du32 {
+                    u16_pos += lens[i]
+                    i += 1u64
+                    if i < count {
+                        u16_pos += lens[i]
+                        i += 1u64
+                    }
+                } else if cohtml_is_combining_or_extend(next_ch) {
+                    u16_pos += lens[i]
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        out.push(u16_pos)
+    }
+}
+
+priv fn cohtml_compute_word_breaks(cps: [u32], lens: [i32], mut out: Vec<i32>) {
+    let count = cps.len()
+    let u16_pos: i32 = 0
+    let prev: u8 = 0u8
+    for i in 0u64..count {
+        let cls = cohtml_word_class(cps[i])
+        if prev != 0u8 && (prev != cls || cls == 3u8) {
+            out.push(u16_pos)
+        }
+        u16_pos += lens[i]
+        prev = cls
+    }
+    if out[out.len() - 1u64] != u16_pos {
+        out.push(u16_pos)
+    }
+}
+
+priv fn cohtml_compute_line_breaks(cps: [u32], lens: [i32], mut out: Vec<i32>) {
+    let count = cps.len()
+    let u16_pos: i32 = 0
+    let prev_ws = false
+    let prev_cjk = false
+    for i in 0u64..count {
+        let ch = cps[i]
+        let ws = cohtml_cp_is_whitespace(ch) || ch == 0x002Du32
+        let cjk = cohtml_is_cjk_ideograph(ch)
+        if !cohtml_is_line_closing_punct(ch)
+            && ((prev_ws && !ws) || (prev_cjk && cjk))
+            && u16_pos > 0
+        {
+            out.push(u16_pos)
+        }
+        u16_pos += lens[i]
+        if ch == 0x000Au32 {
+            out.push(u16_pos)
+            prev_ws = false
+            prev_cjk = false
+        } else {
+            prev_ws = ws
+            prev_cjk = cjk
+        }
+    }
+    if out[out.len() - 1u64] != u16_pos {
+        out.push(u16_pos)
+    }
+}
+
+priv fn cohtml_compute_sentence_breaks(cps: [u32], lens: [i32], mut out: Vec<i32>) {
+    let count = cps.len()
+    let u16_pos: i32 = 0
+    let after_term = false
+    for i in 0u64..count {
+        let ch = cps[i]
+        if after_term && !cohtml_cp_is_whitespace(ch) && !cohtml_is_sentence_trailer(ch) {
+            out.push(u16_pos)
+            after_term = false
+        }
+        u16_pos += lens[i]
+        if cohtml_is_sentence_term(ch) {
+            after_term = true
+        }
+    }
+    if out[out.len() - 1u64] != u16_pos {
+        out.push(u16_pos)
+    }
+}
+
+priv fn cohtml_compute_fallback_breaks(text: [u16], kind: i32) -> Vec<i32> {
+    let out: Vec<i32> = [0]
+    let n = text.len()
+    if n == 0u64 { return out }
+    let cps: Vec<u32> = Vec.with_capacity(n)
+    let lens: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = text[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let lo = text[i + 1u64]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let hi_part = (u.to_u32() - 0xD800u32) << 10u32
+                    let lo_part = lo.to_u32() - 0xDC00u32
+                    cps.push(0x1_0000u32 + (hi_part | lo_part))
+                    lens.push(2)
+                    i += 2u64
+                    continue
+                }
+            }
+            cps.push(0xFFFDu32)
+            lens.push(1)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            cps.push(0xFFFDu32)
+            lens.push(1)
+            i += 1u64
+        } else {
+            cps.push(u.to_u32())
+            lens.push(1)
+            i += 1u64
+        }
+    }
+    let cp_v = cps.view_of()
+    let len_v = lens.view_of()
+    if kind == 1 {
+        cohtml_compute_word_breaks(cp_v, len_v, mut out)
+    } else if kind == 2 {
+        cohtml_compute_line_breaks(cp_v, len_v, mut out)
+    } else if kind == 3 {
+        cohtml_compute_sentence_breaks(cp_v, len_v, mut out)
+    } else {
+        cohtml_compute_char_breaks(cp_v, len_v, mut out)
+    }
+    out
+}

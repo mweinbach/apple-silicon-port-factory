@@ -1,0 +1,1208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cabinet.rs,
+// crates/win32-rt/src/misc/cabinet/extract.rs, and
+// crates/win32-rt/src/misc/cabinet/cleanup.rs.
+// Derived from Wine 11.23 / 12.0-rc2 dlls/cabinet/ (fdi.c, cabinet_main.c)
+// and dlls/advpack/files.c (LGPL-2.1-or-later).
+// Copyright 2000-2002 Stuart Caie, 2002 Patrik Stridvall, 2003 Greg Turner,
+// 2006 James Hawkins.
+// Implements the 10 non-FCI companion `cabinet.dll` exports extending
+// `win32_cabinet` (0 overlap): `GetDllVersion` (1), `DllGetVersion` (2),
+// `Extract` (3), `DeleteExtractedFiles` (4), `CreateCompressor` (30),
+// `Compress` (33), `CloseCompressor` (35), `CreateDecompressor` (40),
+// `Decompress` (43), and `CloseDecompressor` (45).
+
+namespace win32_t3_middleware_1
+
+pub const CB_MAX_CHUNK: u64 = 32_768u64
+pub const CB_MAX_FILENAME: u64 = 256u64
+pub const CB_MAX_CABINET_NAME: u64 = 256u64
+pub const CB_MAX_CAB_PATH: u64 = 256u64
+pub const CB_MAX_DISK_NAME: u64 = 256u64
+priv const CAB_INPUTMAX: u64 = CB_MAX_CHUNK + 6144u64
+
+pub const TCOMP_MASK_TYPE: u16 = 0x000Fu16
+pub const TCOMP_TYPE_NONE: u16 = 0x0000u16
+pub const TCOMP_TYPE_MSZIP: u16 = 0x0001u16
+
+pub const CFHEAD_PREV_CABINET: u16 = 0x0001u16
+pub const CFHEAD_NEXT_CABINET: u16 = 0x0002u16
+pub const CFHEAD_RESERVE_PRESENT: u16 = 0x0004u16
+
+priv const CFFILE_CONTINUED_FROM_PREV: u16 = 0xFFFDu16
+priv const CFFILE_CONTINUED_TO_NEXT: u16 = 0xFFFEu16
+priv const CFFILE_CONTINUED_PREV_AND_NEXT: u16 = 0xFFFFu16
+pub const CFFILE_A_EXEC: u16 = 0x0040u16
+
+pub const CFHEAD_SIZEOF: u64 = 36u64
+pub const CFHEADEXT_SIZEOF: u64 = 4u64
+pub const CFFOLD_SIZEOF: u64 = 8u64
+pub const CFFILE_SIZEOF: u64 = 16u64
+pub const CFDATA_SIZEOF: u64 = 8u64
+
+pub const FDIERROR_NONE: i32 = 0
+pub const FDIERROR_CABINET_NOT_FOUND: i32 = 1
+pub const FDIERROR_NOT_A_CABINET: i32 = 2
+pub const FDIERROR_UNKNOWN_CABINET_VERSION: i32 = 3
+pub const FDIERROR_CORRUPT_CABINET: i32 = 4
+pub const FDIERROR_ALLOC_FAIL: i32 = 5
+pub const FDIERROR_BAD_COMPR_TYPE: i32 = 6
+pub const FDIERROR_TARGET_FILE: i32 = 8
+pub const FDIERROR_WRONG_CABINET: i32 = 10
+
+pub const EXTRACT_FILLFILELIST: i32 = 0x0000_0001
+pub const EXTRACT_EXTRACTFILES: i32 = 0x0000_0002
+
+pub const COMPRESS_ALGORITHM_MSZIP: u32 = 2u32
+pub const COMPRESS_RAW: u32 = 1u32 << 29u32
+
+// Win64 ABI sizes & offsets
+priv const CAB_DLL_VER_INFO_SIZE: u32 = 20u32
+priv const CAB_VER_MS: u32 = 10u32 << 16u32
+priv const CAB_VER_LS: u32 = (19041u32 << 16u32) | 1u32
+
+priv const FILELIST_SIZE: u64 = 24u64
+priv const OWNED_NODE_SIZE: u64 = 48u64 // FILELIST(24) + len(8) + pair(8) + published(8)
+priv const SESS_OFF_FILESIZE: u64 = 0u64
+priv const SESS_OFF_ERROR: u64 = 4u64
+priv const SESS_OFF_FILELIST: u64 = 16u64
+priv const SESS_OFF_FILECOUNT: u64 = 24u64
+priv const SESS_OFF_OPERATION: u64 = 28u64
+priv const SESS_OFF_DEST: u64 = 32u64
+priv const SESS_OFF_CURFILE: u64 = 292u64
+priv const SESS_OFF_FILTERLIST: u64 = 816u64
+priv const SESSION_SIZE: u64 = 824u64
+
+/// Tracked Windows Compression API compressor/decompressor object.
+@derive(Copy, Eq, Show)
+pub struct CompressObj {
+    pub algorithm: u32
+    pub raw: bool
+}
+
+/// Metadata tracking an owned `FILELIST` node allocated by `Extract`.
+@derive(Copy, Eq, Show)
+pub struct CabOwnedNode {
+    pub name_va: u64
+    pub name_len: u64
+    pub pair: u64
+    pub published_id: u64
+    pub from_host_heap: bool
+}
+
+// ---------------------------------------------------------------------------
+// CAB checksum & MSZIP (`'C','K'` + raw DEFLATE via `port_zlib`)
+// ---------------------------------------------------------------------------
+
+/// Microsoft CAB `CFDATA` checksum: 32-bit LE XOR over 4-byte chunks, then BE
+/// XOR for any remaining 1..=3 tail bytes.
+pub fn cab_checksum(data: [u8], init_csum: u32) -> u32 {
+    let csum = init_csum
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w = data[i].to_u32()
+            | (data[i + 1u64].to_u32() << 8u32)
+            | (data[i + 2u64].to_u32() << 16u32)
+            | (data[i + 3u64].to_u32() << 24u32)
+        csum = csum ^ w
+        i += 4u64
+    }
+    let rem = n - i
+    let tail: u32 = match rem {
+        3u64 => (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        2u64 => (data[i].to_u32() << 8u32) | data[i + 1u64].to_u32()
+        1u64 => data[i].to_u32()
+        _ => 0u32
+    }
+    csum ^ tail
+}
+
+/// Decompress one MSZIP `CFDATA` payload (`'C','K'` + raw DEFLATE), optionally
+/// seeding the 32 KiB sliding history dictionary from `prev_history`.
+pub fn mszip_decompress_block(
+    compressed: [u8],
+    expected_uncomp: u64,
+    prev_history: [u8],
+) -> Result<Vec<u8>, i32> needs { port_zlib.Zlib } {
+    if expected_uncomp > CB_MAX_CHUNK || compressed.len() < 2u64 {
+        return .Err(FDIERROR_CORRUPT_CABINET)
+    }
+    if compressed[0u64] != 'C' || compressed[1u64] != 'K' {
+        return .Err(FDIERROR_CORRUPT_CABINET)
+    }
+    if expected_uncomp == 0u64 {
+        return .Ok([])
+    }
+    let rc: i32 = 0
+    let raw = port_zlib.Zlib.inflate_new(port_zlib.WINDOW_BITS_RAW, mut rc)
+    if raw == 0u64 || rc != Z_OK {
+        if raw != 0u64 { let _ = port_zlib.Zlib.inflate_free(raw) }
+        return .Err(FDIERROR_ALLOC_FAIL)
+    }
+    if prev_history.len() > 0u64 {
+        let dstart = sat_sub_u64(prev_history.len(), CB_MAX_CHUNK)
+        let dict = prev_history[dstart..prev_history.len()]
+        let drc = port_zlib.Zlib.inflate_set_dict(raw, dict, dict.len().to_u32())
+        if drc != Z_OK {
+            let _ = port_zlib.Zlib.inflate_free(raw)
+            return .Err(FDIERROR_CORRUPT_CABINET)
+        }
+    }
+    let payload = compressed[2u64..compressed.len()]
+    let dummy: [u8; 1] = [0u8]
+    let out: Vec<u8> = Vec.filled(expected_uncomp, 0u8)
+    let consumed: u32 = 0u32
+    let written: u32 = 0u32
+    let adler: u32 = 0u32
+    let irc = if payload.len() == 0u64 {
+        port_zlib.Zlib.inflate_step(
+            raw, dummy, 0u32, mut consumed, mut out.view_of_mut(), expected_uncomp.to_u32(), mut written,
+            Z_FINISH, mut adler,
+        )
+    } else {
+        port_zlib.Zlib.inflate_step(
+            raw, payload, payload.len().to_u32(), mut consumed, mut out.view_of_mut(), expected_uncomp.to_u32(), mut written,
+            Z_FINISH, mut adler,
+        )
+    }
+    let _ = port_zlib.Zlib.inflate_free(raw)
+    if (irc == Z_STREAM_END || irc == Z_OK) && written.to_u64() == expected_uncomp {
+        .Ok(move out)
+    } else {
+        .Err(FDIERROR_CORRUPT_CABINET)
+    }
+}
+
+/// Compress one block (`<= 32 KiB`) into MSZIP format (`'C','K'` + raw DEFLATE).
+pub fn mszip_compress_block(uncompressed: [u8]) -> Option<Vec<u8>> needs { port_zlib.Zlib } {
+    if uncompressed.len() > CB_MAX_CHUNK { return .None }
+    let rc: i32 = 0
+    let raw = port_zlib.Zlib.deflate_new(-1, port_zlib.WINDOW_BITS_RAW, 8, Z_DEFAULT_STRATEGY, mut rc)
+    if raw == 0u64 || rc != Z_OK {
+        if raw != 0u64 { let _ = port_zlib.Zlib.deflate_free(raw) }
+        return .None
+    }
+    let cap = uncompressed.len() + 128u64
+    let body: Vec<u8> = Vec.filled(cap, 0u8)
+    let dummy: [u8; 1] = [0u8]
+    let consumed: u32 = 0u32
+    let written: u32 = 0u32
+    let adler: u32 = 0u32
+    let drc = if uncompressed.len() == 0u64 {
+        port_zlib.Zlib.deflate_step(
+            raw, dummy, 0u32, mut consumed, mut body.view_of_mut(), cap.to_u32(), mut written,
+            Z_FINISH, mut adler,
+        )
+    } else {
+        port_zlib.Zlib.deflate_step(
+            raw, uncompressed, uncompressed.len().to_u32(), mut consumed, mut body.view_of_mut(), cap.to_u32(), mut written,
+            Z_FINISH, mut adler,
+        )
+    }
+    let _ = port_zlib.Zlib.deflate_free(raw)
+    if drc != Z_STREAM_END { return .None }
+    let w = written.to_u64()
+    let out = std.bytes.Bytes.with_capacity(2u64 + w)
+    out.push_byte('C')
+    out.push_byte('K')
+    if w > 0u64 { out.push_bytes(body.view_of()[0u64..w]) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// GetDllVersion (CABINET.1) & DllGetVersion (CABINET.2)
+// ---------------------------------------------------------------------------
+
+pub fn cab_get_dll_version(mut st: Middleware1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    intern_guest_cstr(mut st, "10.0.19041.1")
+}
+
+pub fn cab_dll_get_version(info_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return }
+    let .Some(cb) = guest_rd_u32(info_va) else { return }
+    if cb < CAB_DLL_VER_INFO_SIZE { return }
+    let _ = guest_wr_u32(info_va + 12u64, CAB_VER_MS)
+    let _ = guest_wr_u32(info_va + 16u64, CAB_VER_LS)
+}
+
+// ---------------------------------------------------------------------------
+// Windows Compression API (CABINET.30/33/35/40/43/45)
+// ---------------------------------------------------------------------------
+
+priv fn mszip_compress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib.Zlib } {
+    if raw {
+        if input.len() > CB_MAX_CHUNK { return .Err(ERROR_INVALID_PARAMETER) }
+        return match mszip_compress_block(input) {
+            .Some(c) => .Ok(move c)
+            .None => .Err(ERROR_GEN_FAILURE)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MSZP")
+    out.push_u32_le(low_u32(input.len()))
+    let off: u64 = 0u64
+    while off < input.len() {
+        let take = min_u64(CB_MAX_CHUNK, input.len() - off)
+        let .Some(comp) = mszip_compress_block(input[off..off + take]) else {
+            return .Err(ERROR_GEN_FAILURE)
+        }
+        out.push_u16_le(comp.len().to_u16())
+        out.push_u16_le(take.to_u16())
+        out.push_bytes(comp.view_of())
+        off += take
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn mszip_decompress_stream(input: [u8], raw: bool) -> Result<Vec<u8>, u32> needs { port_zlib.Zlib } {
+    if raw {
+        if input.len() < 2u64 || input[0u64] != 'C' || input[1u64] != 'K' {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let rc: i32 = 0
+        let z = port_zlib.Zlib.inflate_new(port_zlib.WINDOW_BITS_RAW, mut rc)
+        if z == 0u64 || rc != Z_OK {
+            if z != 0u64 { let _ = port_zlib.Zlib.inflate_free(z) }
+            return .Err(ERROR_OUTOFMEMORY)
+        }
+        let payload = input[2u64..input.len()]
+        let dummy: [u8; 1] = [0u8]
+        let out: Vec<u8> = Vec.filled(CB_MAX_CHUNK, 0u8)
+        let consumed: u32 = 0u32
+        let written: u32 = 0u32
+        let adler: u32 = 0u32
+        let irc = if payload.len() == 0u64 {
+            port_zlib.Zlib.inflate_step(
+                z, dummy, 0u32, mut consumed, mut out.view_of_mut(), CB_MAX_CHUNK.to_u32(), mut written,
+                Z_FINISH, mut adler,
+            )
+        } else {
+            port_zlib.Zlib.inflate_step(
+                z, payload, payload.len().to_u32(), mut consumed, mut out.view_of_mut(), CB_MAX_CHUNK.to_u32(), mut written,
+                Z_FINISH, mut adler,
+            )
+        }
+        let _ = port_zlib.Zlib.inflate_free(z)
+        if irc != Z_STREAM_END && irc != Z_OK { return .Err(ERROR_INVALID_DATA) }
+        return .Ok(clone_u8_slice(out.view_of()[0u64..written.to_u64()]))
+    }
+    if input.len() < 8u64 || input[0u64] != 'M' || input[1u64] != 'S' || input[2u64] != 'Z' || input[3u64] != 'P' {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let expected = std.bytes.load_u32_le(input, 4u64).to_u64()
+    let out = std.bytes.Bytes.with_capacity(min_u64(expected, 1u64 << 20u64))
+    let pos: u64 = 8u64
+    let prev: Vec<u8> = []
+    while pos < input.len() {
+        if pos + 4u64 > input.len() { return .Err(ERROR_INVALID_DATA) }
+        let clen = std.bytes.load_u16_le(input, pos).to_u64()
+        let ulen = std.bytes.load_u16_le(input, pos + 2u64).to_u64()
+        pos += 4u64
+        if pos + clen > input.len() { return .Err(ERROR_INVALID_DATA) }
+        let dec = match mszip_decompress_block(input[pos..pos + clen], ulen, prev.view_of()) {
+            .Ok(d) => move d
+            .Err(_) => return .Err(ERROR_INVALID_DATA)
+        }
+        if sat_add_u64(out.len(), dec.len()) > expected { return .Err(ERROR_INVALID_DATA) }
+        out.push_bytes(dec.view_of())
+        prev = move dec
+        pos += clen
+    }
+    if out.len() != expected { return .Err(ERROR_INVALID_DATA) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn cab_create_compressor(
+    mut st: Middleware1State,
+    algorithm: u32,
+    _alloc_routines: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let raw = (algorithm & COMPRESS_RAW) != 0u32
+    let algo = algorithm & (COMPRESS_RAW ^ 0xFFFF_FFFFu32)
+    if algo != COMPRESS_ALGORITHM_MSZIP {
+        let _ = guest_wr_u64(out_handle_va, 0u64)
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let id = alloc_handle(mut st)
+    if id == 0u64 {
+        let _ = guest_wr_u64(out_handle_va, 0u64)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return WIN32_FALSE
+    }
+    st.compressors.insert(id, CompressObj { algorithm: algo, raw })
+    let _ = guest_wr_u64(out_handle_va, id)
+    WIN32_TRUE
+}
+
+pub fn cab_compress(
+    st: Middleware1State,
+    handle: u64,
+    src_va: u64,
+    src_size: u64,
+    dst_va: u64,
+    dst_size: u64,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if out_size_va == 0u64 || (src_size > 0u64 && src_va == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(obj) = st.compressors.lookup(handle) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let src: Vec<u8> = if src_size == 0u64 {
+        []
+    } else {
+        let .Some(b) = guest_rd_bytes(src_va, src_size) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move b
+    }
+    let comp = match mszip_compress_stream(src.view_of(), obj.raw) {
+        .Ok(c) => move c
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let _ = guest_wr_u64(out_size_va, comp.len())
+    if dst_va == 0u64 || dst_size < comp.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if comp.len() > 0u64 && !guest_wr_bytes(dst_va, comp.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn cab_close_compressor(mut st: Middleware1State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.compressors.remove(handle).is_some() {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        WIN32_FALSE
+    }
+}
+
+pub fn cab_create_decompressor(
+    mut st: Middleware1State,
+    algorithm: u32,
+    _alloc_routines: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_handle_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let raw = (algorithm & COMPRESS_RAW) != 0u32
+    let algo = algorithm & (COMPRESS_RAW ^ 0xFFFF_FFFFu32)
+    if algo != COMPRESS_ALGORITHM_MSZIP {
+        let _ = guest_wr_u64(out_handle_va, 0u64)
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let id = alloc_handle(mut st)
+    if id == 0u64 {
+        let _ = guest_wr_u64(out_handle_va, 0u64)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return WIN32_FALSE
+    }
+    st.decompressors.insert(id, CompressObj { algorithm: algo, raw })
+    let _ = guest_wr_u64(out_handle_va, id)
+    WIN32_TRUE
+}
+
+pub fn cab_decompress(
+    st: Middleware1State,
+    handle: u64,
+    src_va: u64,
+    src_size: u64,
+    dst_va: u64,
+    dst_size: u64,
+    out_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if out_size_va == 0u64 || src_va == 0u64 || src_size == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(obj) = st.decompressors.lookup(handle) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(src) = guest_rd_bytes(src_va, src_size) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let dec = match mszip_decompress_stream(src.view_of(), obj.raw) {
+        .Ok(d) => move d
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let _ = guest_wr_u64(out_size_va, dec.len())
+    if dst_va == 0u64 || dst_size < dec.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if dec.len() > 0u64 && !guest_wr_bytes(dst_va, dec.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn cab_close_decompressor(mut st: Middleware1State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.decompressors.remove(handle).is_some() {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Extract` (CABINET.3) & `DeleteExtractedFiles` (CABINET.4)
+// ---------------------------------------------------------------------------
+
+pub fn cab_write_erf(perf_va: u64, oper: i32, err_type: i32, f_error: i32) needs { port_guest_mem.GuestMemSys } {
+    if perf_va == 0u64 || !guest_span_ok(perf_va, 12u64) { return }
+    let _ = guest_wr_i32(perf_va, oper)
+    let _ = guest_wr_i32(perf_va + 4u64, err_type)
+    let _ = guest_wr_i32(perf_va + 8u64, f_error)
+}
+
+@overflow(wrap)
+priv fn cab_pair_mac(mut st: Middleware1State, node: u64, name: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.cab_extract_seed == 0u64 {
+        let r = port_guest_mem.random_u64()
+        st.cab_extract_seed = if r == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { r }
+    }
+    let h = st.cab_extract_seed ^ (node * 0xBF58_476D_1CE4_E5B9u64)
+    h = (h ^ (h >> 30u64)) ^ (name * 0x94D0_49BB_1331_11EBu64)
+    h = (h ^ (h >> 27u64)) ^ (len * 0xD6E8_FEB8_6659_FD93u64)
+    (h ^ (h >> 31u64)) | 1u64
+}
+
+priv fn cab_is_dos_device(upper: str) -> bool {
+    match upper {
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "COM\u{00B9}" | "COM\u{00B2}" | "COM\u{00B3}"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        | "LPT\u{00B9}" | "LPT\u{00B2}" | "LPT\u{00B3}" => true
+        _ => false
+    }
+}
+
+priv fn cab_valid_member_bytes(bytes: [u8]) -> bool needs { Middleware1Host } {
+    let .Ok(name) = (try std.text.from_utf8_slice(bytes)) else { return false }
+    if name.len() >= CB_MAX_FILENAME || name.len() == 0u64 { return false }
+    if name.contains("%") {
+        if Middleware1Host.expand_env(name) is .Some(exp) && exp != name {
+            return false
+        }
+    }
+    let n = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i == n || bytes[i] == '/' || bytes[i] == '\\' {
+            if i == start { return false }
+            let last = bytes[i - 1u64]
+            if last == '.' || last == ' ' { return false }
+            let dot_pos = i
+            for k in start..i {
+                let b = bytes[k]
+                if b < 32u8 || b == '<' || b == '>' || b == ':' || b == '"' || b == '|' || b == '?' || b == '*' {
+                    return false
+                }
+                if b == '.' && dot_pos == i { dot_pos = k }
+            }
+            let base_end = dot_pos
+            while base_end > start && bytes[base_end - 1u64] == ' ' {
+                base_end -= 1u64
+            }
+            let .Ok(base_s) = (try std.text.from_utf8_slice(bytes[start..base_end])) else { return false }
+            if cab_is_dos_device(ascii_to_upper(base_s)) { return false }
+            if i == n { break }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_guest_filelist(
+    head_in: u64,
+    writable: bool,
+) -> Result<Map<str, u64>, u32> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let seen: Set<u64> = Set.new()
+    let files: Map<str, u64> = Map.new()
+    let head = head_in
+    while head != 0u64 {
+        if !seen.insert(head) { return .Err(ERROR_INVALID_DATA) }
+        if !guest_ok(head, FILELIST_SIZE, false) { return .Err(ERROR_NOACCESS) }
+        let name_va = guest_rd_u64(head) ?? 0u64
+        let next_va = guest_rd_u64(head + 8u64) ?? 0u64
+        let do_extract = guest_rd_i32(head + 16u64) ?? 0
+        if writable && do_extract != 0 && !guest_ok(head + 16u64, 4u64, true) {
+            return .Err(ERROR_NOACCESS)
+        }
+        if name_va == 0u64 { return .Err(ERROR_NOACCESS) }
+        let raw: Vec<u8> = []
+        let found_nul = for k in 0u64..CB_MAX_FILENAME {
+            let .Some(addr) = checked_add_u64(name_va, k) else { return .Err(ERROR_NOACCESS) }
+            if !guest_ok(addr, 1u64, false) { return .Err(ERROR_NOACCESS) }
+            let .Some(b) = guest_rd_u8(addr) else { return .Err(ERROR_NOACCESS) }
+            if b == 0u8 { break true }
+            raw.push(b)
+        } else {
+            false
+        }
+        if !found_nul { return .Err(ERROR_INVALID_NAME) }
+        let .Ok(s) = (try std.text.from_utf8(raw)) else { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+        let key = ascii_to_lower(s)
+        if !files.contains(key) {
+            files.insert(move key, head)
+        }
+        head = next_va
+    }
+    .Ok(move files)
+}
+
+priv fn read_fixed_cstr(addr: u64, cap: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let raw: Vec<u8> = []
+    let found = for i in 0u64..cap {
+        let b = guest_rd_u8(addr + i) ?? 0u8
+        if b == 0u8 { break true }
+        raw.push(b)
+    } else {
+        false
+    }
+    if !found { return .Err(ERROR_INVALID_NAME) }
+    match (try std.text.from_utf8(raw)) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(ERROR_NO_UNICODE_TRANSLATION)
+    }
+}
+
+priv fn cab_alloc_owned_node(
+    mut st: Middleware1State,
+    name: str,
+    next_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let raw = std.bytes.of_str(name)
+    let len = raw.len()
+    if len >= CB_MAX_FILENAME { return .Err(ERROR_INVALID_NAME) }
+    let text_sz = len + 1u64 + 8u64
+    let (node_va, from_host) = match Middleware1Host.cab_heap_alloc(OWNED_NODE_SIZE) {
+        .Some(va) => (va, true)
+        .None => (heap_alloc(mut st, OWNED_NODE_SIZE), false)
+    }
+    if node_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let name_va = if from_host {
+        Middleware1Host.cab_heap_alloc(text_sz) ?? 0u64
+    } else {
+        heap_alloc(mut st, text_sz)
+    }
+    if name_va == 0u64 {
+        if from_host { let _ = Middleware1Host.cab_heap_free(node_va) } else { heap_free(mut st, node_va) }
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let pair = cab_pair_mac(mut st, node_va, name_va, len)
+    if len > 0u64 { let _ = guest_wr_bytes_raw(name_va, raw.view_of()) }
+    let _ = guest_wr_u8(name_va + len, 0u8)
+    let _ = guest_wr_u64(name_va + len + 1u64, pair)
+    let _ = guest_wr_u64(node_va, name_va)
+    let _ = guest_wr_u64(node_va + 8u64, next_va)
+    let _ = guest_wr_i32(node_va + 16u64, WIN32_TRUE)
+    let _ = guest_wr_u32(node_va + 20u64, 0u32)
+    let _ = guest_wr_u64(node_va + 24u64, len)
+    let _ = guest_wr_u64(node_va + 32u64, pair)
+    let _ = guest_wr_u64(node_va + 40u64, 0u64)
+    st.cab_extract_nodes.insert(node_va, CabOwnedNode {
+        name_va, name_len: len, pair, published_id: 0u64, from_host_heap: from_host,
+    })
+    .Ok(node_va)
+}
+
+priv fn cab_verify_owned_node(
+    mut st: Middleware1State,
+    node_va: u64,
+) -> Option<(CabOwnedNode, u64)> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(rec) = st.cab_extract_nodes.lookup(node_va) else { return .None }
+    if !guest_ok(node_va, OWNED_NODE_SIZE, false) || !guest_ok(node_va, OWNED_NODE_SIZE, true) {
+        return .None
+    }
+    let expected_sz_ok = if rec.from_host_heap {
+        Middleware1Host.cab_heap_size(node_va) == .Some(OWNED_NODE_SIZE)
+    } else {
+        heap_size(mut st, node_va) == .Some(OWNED_NODE_SIZE)
+    }
+    if !expected_sz_ok { return .None }
+    let g_name = guest_rd_u64(node_va) ?? 0u64
+    let g_next = guest_rd_u64(node_va + 8u64) ?? 0u64
+    let g_len = guest_rd_u64(node_va + 24u64) ?? 0u64
+    let g_pair = guest_rd_u64(node_va + 32u64) ?? 0u64
+    if g_name != rec.name_va || g_len != rec.name_len || g_pair != rec.pair || g_len >= CB_MAX_FILENAME {
+        return .None
+    }
+    let text_sz = g_len + 1u64 + 8u64
+    if !guest_ok(g_name, text_sz, false) || !guest_ok(g_name, text_sz, true) { return .None }
+    let t_sz_ok = if rec.from_host_heap {
+        Middleware1Host.cab_heap_size(g_name) == .Some(text_sz)
+    } else {
+        heap_size(mut st, g_name) == .Some(text_sz)
+    }
+    if !t_sz_ok { return .None }
+    if (guest_rd_u64(g_name + g_len + 1u64) ?? 0u64) != rec.pair { return .None }
+    .Some((rec, g_next))
+}
+
+/// `DeleteExtractedFiles` (CABINET.4).
+pub fn cab_delete_extracted_files(
+    mut st: Middleware1State,
+    session_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let saved = get_last_error()
+    if session_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return
+    }
+    if !guest_ok(session_va, SESSION_SIZE, false) || !guest_ok(session_va + SESS_OFF_FILELIST, 8u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return
+    }
+    let head = guest_rd_u64(session_va + SESS_OFF_FILELIST) ?? 0u64
+    if head == 0u64 {
+        set_last_error(saved)
+        return
+    }
+    let seen: Set<u64> = Set.new()
+    let entries: Vec<(u64, CabOwnedNode)> = []
+    let cur = head
+    while cur != 0u64 {
+        if !seen.insert(cur) {
+            set_last_error(ERROR_INVALID_DATA)
+            return
+        }
+        let .Some(verified) = cab_verify_owned_node(mut st, cur) else {
+            set_last_error(ERROR_INVALID_DATA)
+            return
+        }
+        entries.push((cur, verified.0))
+        cur = verified.1
+    }
+    let dir_res = read_fixed_cstr(session_va + SESS_OFF_DEST, 260u64)
+    let _ = guest_wr_u64(session_va + SESS_OFF_FILELIST, 0u64)
+    let failure: Option<u32> = .None
+    for i in 0u64..entries.len() {
+        let node_va = entries[i].0
+        let rec = entries[i].1
+        if rec.published_id != 0u64 {
+            let err_opt: Option<u32> = match dir_res {
+                .Err(e) => .Some(e)
+                .Ok(dir) => {
+                    if dir.is_empty() {
+                        .Some(ERROR_PATH_NOT_FOUND)
+                    } else {
+                        match guest_rd_bytes_raw(rec.name_va, rec.name_len + 1u64) {
+                            .None => .Some(ERROR_INVALID_NAME)
+                            .Some(name_bytes) => {
+                                if name_bytes[rec.name_len] != 0u8
+                                    || !cab_valid_member_bytes(name_bytes.view_of()[0u64..rec.name_len])
+                                {
+                                    .Some(ERROR_INVALID_NAME)
+                                } else {
+                                    match (try std.text.from_utf8_slice(name_bytes.view_of()[0u64..rec.name_len])) {
+                                        .Ok(rel) => match Middleware1Host.cab_extract_delete(dir, rel.replace("/", "\\"), rec.published_id) {
+                                            .Ok(_) => .None
+                                            .Err(e) => .Some(e)
+                                        }
+                                        .Err(_) => .Some(ERROR_INVALID_NAME)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if failure.is_none() && err_opt is .Some(e) {
+                failure = .Some(e)
+            }
+        }
+        let _ = st.cab_extract_nodes.remove(node_va)
+        if rec.from_host_heap {
+            let _ = Middleware1Host.cab_heap_free(rec.name_va)
+            let _ = Middleware1Host.cab_heap_free(node_va)
+        } else {
+            heap_free(mut st, rec.name_va)
+            heap_free(mut st, node_va)
+        }
+    }
+    set_last_error(failure ?? saved)
+}
+
+@derive(Copy, Eq)
+priv struct MemCabFolder {
+    coff_start: u32
+    c_cfdata: u16
+    comp_type: u16
+}
+
+priv struct MemCabFile {
+    cb_file: u32
+    uoff_folder_start: u32
+    i_folder: u16
+    name: str
+}
+
+priv struct MemCab {
+    bytes: Vec<u8>
+    set_id: u16
+    i_cabinet: u16
+    block_resv: u64
+    next_cab: Option<str>
+    folders: Vec<MemCabFolder>
+    files: Vec<MemCabFile>
+}
+
+priv fn read_mem_cstr(buf: [u8], mut pos: u64, limit: u64) -> Option<str> {
+    if pos >= limit || limit > buf.len() { return .None }
+    let start = pos
+    let max_end = min_u64(limit, sat_add_u64(pos, 4096u64))
+    while pos < max_end {
+        if buf[pos] == 0u8 {
+            let end = pos
+            pos += 1u64
+            return (try std.text.from_utf8_slice(buf[start..end])).ok()
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn parse_mem_cab(move bytes: Vec<u8>) -> Result<MemCab, i32> {
+    if bytes.len() < CFHEAD_SIZEOF { return .Err(FDIERROR_NOT_A_CABINET) }
+    if bytes[0u64] != 'M' || bytes[1u64] != 'S' || bytes[2u64] != 'C' || bytes[3u64] != 'F' {
+        return .Err(FDIERROR_NOT_A_CABINET)
+    }
+    let cb_cabinet = std.bytes.load_u32_le(bytes.view_of(), 8u64).to_u64()
+    let coff_files = std.bytes.load_u32_le(bytes.view_of(), 16u64).to_u64()
+    let ver_minor = bytes[24u64]
+    let ver_major = bytes[25u64]
+    let c_folders = std.bytes.load_u16_le(bytes.view_of(), 26u64).to_u64()
+    let c_files = std.bytes.load_u16_le(bytes.view_of(), 28u64).to_u64()
+    let flags = std.bytes.load_u16_le(bytes.view_of(), 30u64)
+    let set_id = std.bytes.load_u16_le(bytes.view_of(), 32u64)
+    let i_cabinet = std.bytes.load_u16_le(bytes.view_of(), 34u64)
+    if ver_major > 1u8 || (ver_major == 1u8 && ver_minor > 3u8) {
+        return .Err(FDIERROR_UNKNOWN_CABINET_VERSION)
+    }
+    if cb_cabinet > bytes.len() || cb_cabinet < CFHEAD_SIZEOF {
+        return .Err(FDIERROR_CORRUPT_CABINET)
+    }
+    let pos: u64 = CFHEAD_SIZEOF
+    let folder_resv: u64 = 0u64
+    let block_resv: u64 = 0u64
+    if (flags & CFHEAD_RESERVE_PRESENT) != 0u16 {
+        if pos + CFHEADEXT_SIZEOF > cb_cabinet { return .Err(FDIERROR_CORRUPT_CABINET) }
+        let hdr_resv = std.bytes.load_u16_le(bytes.view_of(), pos).to_u64()
+        folder_resv = bytes[pos + 2u64].to_u64()
+        block_resv = bytes[pos + 3u64].to_u64()
+        pos = sat_add_u64(pos + CFHEADEXT_SIZEOF, hdr_resv)
+        if pos > cb_cabinet { return .Err(FDIERROR_CORRUPT_CABINET) }
+    }
+    if (flags & CFHEAD_PREV_CABINET) != 0u16 {
+        if read_mem_cstr(bytes.view_of(), mut pos, cb_cabinet).is_none() { return .Err(FDIERROR_CORRUPT_CABINET) }
+        if read_mem_cstr(bytes.view_of(), mut pos, cb_cabinet).is_none() { return .Err(FDIERROR_CORRUPT_CABINET) }
+    }
+    let next_cab: Option<str> = if (flags & CFHEAD_NEXT_CABINET) != 0u16 {
+        let .Some(nc) = read_mem_cstr(bytes.view_of(), mut pos, cb_cabinet) else {
+            return .Err(FDIERROR_CORRUPT_CABINET)
+        }
+        if read_mem_cstr(bytes.view_of(), mut pos, cb_cabinet).is_none() { return .Err(FDIERROR_CORRUPT_CABINET) }
+        .Some(move nc)
+    } else {
+        .None
+    }
+    let folders: Vec<MemCabFolder> = Vec.with_capacity(c_folders)
+    for _ in 0u64..c_folders {
+        if pos + CFFOLD_SIZEOF + folder_resv > cb_cabinet { return .Err(FDIERROR_CORRUPT_CABINET) }
+        folders.push(MemCabFolder {
+            coff_start: std.bytes.load_u32_le(bytes.view_of(), pos)
+            c_cfdata: std.bytes.load_u16_le(bytes.view_of(), pos + 4u64)
+            comp_type: std.bytes.load_u16_le(bytes.view_of(), pos + 6u64)
+        })
+        pos += CFFOLD_SIZEOF + folder_resv
+    }
+    let fpos = if coff_files > 0u64 { coff_files } else { pos }
+    let files: Vec<MemCabFile> = Vec.with_capacity(c_files)
+    for _ in 0u64..c_files {
+        if fpos + CFFILE_SIZEOF > cb_cabinet { return .Err(FDIERROR_CORRUPT_CABINET) }
+        let cb_file = std.bytes.load_u32_le(bytes.view_of(), fpos)
+        let uoff = std.bytes.load_u32_le(bytes.view_of(), fpos + 4u64)
+        let i_folder = std.bytes.load_u16_le(bytes.view_of(), fpos + 8u64)
+        fpos += CFFILE_SIZEOF
+        let .Some(name) = read_mem_cstr(bytes.view_of(), mut fpos, cb_cabinet) else {
+            return .Err(FDIERROR_CORRUPT_CABINET)
+        }
+        files.push(MemCabFile { cb_file, uoff_folder_start: uoff, i_folder, name: move name })
+    }
+    .Ok(MemCab { bytes: move bytes, set_id, i_cabinet, block_resv, next_cab, folders: move folders, files: move files })
+}
+
+priv fn split_cab_dir_file(cab: str) -> (str, str) {
+    let n = cab.len()
+    let last_sep: Option<u64> = .None
+    for i in 0u64..n {
+        let b = cab.byte(i)
+        if b == '\\' || b == '/' { last_sep = .Some(i) }
+    }
+    match last_sep {
+        .Some(pos) => (cab[0u64..pos + 1u64].clone(), cab[pos + 1u64..n].clone())
+        .None => ("", cab.clone())
+    }
+}
+
+priv fn join_cab_sibling(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    let last = dir.byte(dir.len() - 1u64)
+    if last == '\\' || last == '/' { "$dir$name" } else { "$dir\\$name" }
+}
+
+priv fn decompress_folder_range(
+    mut cabs: Vec<MemCab>,
+    cab_dir: str,
+    mut cab_paths: Vec<str>,
+    fol_idx: u64,
+    need_end: u64,
+) -> Result<Vec<u8>, i32> needs { port_zlib.Zlib, Middleware1Host } {
+    if fol_idx >= cabs[0u64].folders.len() { return .Err(FDIERROR_CORRUPT_CABINET) }
+    let comp_kind = cabs[0u64].folders[fol_idx].comp_type & TCOMP_MASK_TYPE
+    let out = std.bytes.Bytes.new()
+    let prev_hist: Vec<u8> = []
+    let active_cab: u64 = 0u64
+    let pos = cabs[0u64].folders[fol_idx].coff_start.to_u64()
+    while out.len() < need_end {
+        let compressed = std.bytes.Bytes.new()
+        let uncomp_len: u64 = 0u64
+        while uncomp_len == 0u64 {
+            let bresv = cabs[active_cab].block_resv
+            let blen = cabs[active_cab].bytes.len()
+            if pos + CFDATA_SIZEOF + bresv > blen { return .Err(FDIERROR_CORRUPT_CABINET) }
+            let buf = cabs[active_cab].bytes.view_of()
+            let stored_csum = std.bytes.load_u32_le(buf, pos)
+            let cb_data = std.bytes.load_u16_le(buf, pos + 4u64).to_u64()
+            let cb_uncomp = std.bytes.load_u16_le(buf, pos + 6u64).to_u64()
+            let data_start = pos + CFDATA_SIZEOF + bresv
+            if compressed.len() + cb_data > CAB_INPUTMAX || data_start + cb_data > blen {
+                return .Err(FDIERROR_CORRUPT_CABINET)
+            }
+            let payload = buf[data_start..data_start + cb_data]
+            if stored_csum != 0u32 {
+                let dc = cab_checksum(payload, 0u32)
+                let tc = cab_checksum(buf[pos + 4u64..data_start], dc)
+                if tc != stored_csum { return .Err(FDIERROR_CORRUPT_CABINET) }
+            }
+            if cb_data > 0u64 { compressed.push_bytes(payload) }
+            pos = data_start + cb_data
+            uncomp_len = cb_uncomp
+            if uncomp_len == 0u64 {
+                if active_cab + 1u64 >= cabs.len() {
+                    let prev_set = cabs[active_cab].set_id
+                    let prev_icab = cabs[active_cab].i_cabinet
+                    let next_name = match cabs[active_cab].next_cab.clone() {
+                        .Some(n) => move n
+                        .None => return .Err(FDIERROR_CORRUPT_CABINET)
+                    }
+                    let nraw = std.bytes.of_str(next_name)
+                    if cab_dir.len() >= CB_MAX_CAB_PATH
+                        || !cab_valid_member_bytes(nraw.view_of())
+                        || next_name.contains("/")
+                        || next_name.contains("\\")
+                    {
+                        return .Err(FDIERROR_CORRUPT_CABINET)
+                    }
+                    let next_path = join_cab_sibling(cab_dir, next_name)
+                    let next_bytes = match Middleware1Host.read_file(next_path) {
+                        .Ok(b) => move b
+                        .Err(_) => return .Err(FDIERROR_CABINET_NOT_FOUND)
+                    }
+                    let next_cab = match parse_mem_cab(move next_bytes) {
+                        .Ok(c) => move c
+                        .Err(_) => return .Err(FDIERROR_NOT_A_CABINET)
+                    }
+                    if next_cab.set_id != prev_set || next_cab.i_cabinet != wrap_add_u16(prev_icab, 1u16) {
+                        return .Err(FDIERROR_WRONG_CABINET)
+                    }
+                    if next_cab.folders.len() == 0u64 { return .Err(FDIERROR_CORRUPT_CABINET) }
+                    cab_paths.push(move next_path)
+                    cabs.push(move next_cab)
+                }
+                active_cab += 1u64
+                if cabs[active_cab].folders.len() == 0u64 { return .Err(FDIERROR_CORRUPT_CABINET) }
+                pos = cabs[active_cab].folders[0u64].coff_start.to_u64()
+            }
+        }
+        let cbytes = std.bytes.Bytes.into_vec(move compressed)
+        let dec = match comp_kind {
+            TCOMP_TYPE_NONE => {
+                if cbytes.len() != uncomp_len { return .Err(FDIERROR_CORRUPT_CABINET) }
+                move cbytes
+            }
+            TCOMP_TYPE_MSZIP => {
+                let d = match mszip_decompress_block(cbytes.view_of(), uncomp_len, prev_hist.view_of()) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                prev_hist = clone_u8_slice(d.view_of())
+                move d
+            }
+            _ => return .Err(FDIERROR_BAD_COMPR_TYPE)
+        }
+        out.push_bytes(dec.view_of())
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn trim_trailing_seps(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\\' || b == '/' { end -= 1u64 } else { break }
+    }
+    s[0u64..end].clone()
+}
+
+/// `Extract` (CABINET.3).
+pub fn cab_extract(
+    mut st: Middleware1State,
+    dest_va: u64,
+    cab_name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if dest_va == 0u64 || cab_name_va == 0u64 { return E_INVALIDARG_U32 }
+    let .Some(cab_path) = guest_rd_cstr_opt(cab_name_va) else { return E_INVALIDARG_U32 }
+    let perf_va = dest_va + SESS_OFF_ERROR
+    cab_write_erf(perf_va, 0, 0, 0)
+    let _ = guest_wr_i32(dest_va + SESS_OFF_FILESIZE, 0)
+
+    let op = guest_rd_i32(dest_va + SESS_OFF_OPERATION) ?? 0
+    let filter_va = guest_rd_u64(dest_va + SESS_OFF_FILTERLIST) ?? 0u64
+    let filter_opt: Option<Map<str, u64>> = if (op & EXTRACT_EXTRACTFILES) == 0 && filter_va != 0u64 {
+        match read_guest_filelist(filter_va, false) {
+            .Ok(m) => .Some(move m)
+            .Err(e) => {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+        }
+    } else {
+        .None
+    }
+    let display = match read_fixed_cstr(dest_va + SESS_OFF_DEST, 260u64) {
+        .Ok(s) => move s
+        .Err(e) => {
+            cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+            return E_FAIL_U32
+        }
+    }
+    let want_extract = (op & EXTRACT_EXTRACTFILES) != 0 || filter_opt.is_some()
+    let dir_token: Option<u64> = if want_extract {
+        if display.is_empty() {
+            cab_write_erf(perf_va, FDIERROR_TARGET_FILE, ERROR_PATH_NOT_FOUND.cast_signed(), WIN32_TRUE)
+            return E_FAIL_U32
+        }
+        match Middleware1Host.cab_dir_open_check(display) {
+            .Ok(tok) => .Some(tok)
+            .Err(e) => {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+        }
+    } else {
+        .None
+    }
+    let existing_files: Map<str, u64> = if want_extract && (op & EXTRACT_FILLFILELIST) == 0 {
+        let head = guest_rd_u64(dest_va + SESS_OFF_FILELIST) ?? 0u64
+        match read_guest_filelist(head, true) {
+            .Ok(m) => move m
+            .Err(e) => {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+        }
+    } else {
+        Map.new()
+    }
+
+    let cab_bytes = match Middleware1Host.read_file(cab_path) {
+        .Ok(b) => move b
+        .Err(e) => {
+            cab_write_erf(perf_va, FDIERROR_CABINET_NOT_FOUND, 0, WIN32_TRUE)
+            let code = if e != 0u32 { e } else { ERROR_FILE_NOT_FOUND }
+            set_last_error(code)
+            return 0x8007_0000u32 | (code & 0xFFFFu32)
+        }
+    }
+    let cab = match parse_mem_cab(move cab_bytes) {
+        .Ok(c) => move c
+        .Err(e) => {
+            cab_write_erf(perf_va, e, 0, WIN32_TRUE)
+            return E_FAIL_U32
+        }
+    }
+
+    // Validate all member names and requested folder plans before creating any output.
+    for i in 0u64..cab.files.len() {
+        let nm = cab.files[i].name.clone()
+        let nraw = std.bytes.of_str(nm)
+        if !cab_valid_member_bytes(nraw.view_of()) {
+            cab_write_erf(perf_va, FDIERROR_CORRUPT_CABINET, ERROR_INVALID_NAME.cast_signed(), WIN32_TRUE)
+            return E_FAIL_U32
+        }
+        let ifol = cab.files[i].i_folder
+        if want_extract && ifol != CFFILE_CONTINUED_FROM_PREV && ifol != CFFILE_CONTINUED_PREV_AND_NEXT {
+            let key = ascii_to_lower(nm)
+            let in_filter = match filter_opt {
+                .Some(fm) => fm.contains(key)
+                .None => true
+            }
+            if !in_filter { continue }
+            let fnode = existing_files.lookup(key) ?? 0u64
+            if fnode != 0u64 && (guest_rd_i32(fnode + 16u64) ?? 0) == 0 { continue }
+            let fidx = if ifol == CFFILE_CONTINUED_TO_NEXT {
+                if cab.folders.len() == 0u64 {
+                    cab_write_erf(perf_va, FDIERROR_CORRUPT_CABINET, ERROR_INVALID_DATA.cast_signed(), WIN32_TRUE)
+                    return E_FAIL_U32
+                }
+                cab.folders.len() - 1u64
+            } else {
+                ifol.to_u64()
+            }
+            if fidx >= cab.folders.len() {
+                cab_write_erf(perf_va, FDIERROR_CORRUPT_CABINET, ERROR_INVALID_DATA.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+            let ck = cab.folders[fidx].comp_type & TCOMP_MASK_TYPE
+            if ck != TCOMP_TYPE_NONE && ck != TCOMP_TYPE_MSZIP {
+                cab_write_erf(perf_va, FDIERROR_BAD_COMPR_TYPE, ERROR_NOT_SUPPORTED.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+            if cab.files[i].uoff_folder_start.to_u64() + cab.files[i].cb_file.to_u64() > std.u32.MAX.to_u64() {
+                cab_write_erf(perf_va, FDIERROR_CORRUPT_CABINET, ERROR_INVALID_DATA.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+        }
+    }
+
+    let split = split_cab_dir_file(cab_path)
+    let cab_dir = split.0
+    let cab_paths: Vec<str> = [cab_path]
+    let dest_trimmed = trim_trailing_seps(display)
+    let file_count = cab.files.len()
+    let cabs: Vec<MemCab> = [move cab]
+    let cached_folder: Option<u64> = .None
+    let cached_data: Vec<u8> = []
+
+    for i in 0u64..file_count {
+        let ifol = cabs[0u64].files[i].i_folder
+        if ifol == CFFILE_CONTINUED_FROM_PREV || ifol == CFFILE_CONTINUED_PREV_AND_NEXT {
+            continue
+        }
+        let rel_name = cabs[0u64].files[i].name.clone()
+        let cb_file = cabs[0u64].files[i].cb_file
+        let uoff = cabs[0u64].files[i].uoff_folder_start.to_u64()
+        let prev_sz = guest_rd_i32(dest_va + SESS_OFF_FILESIZE) ?? 0
+        let _ = guest_wr_i32(dest_va + SESS_OFF_FILESIZE, wrap_add_i32(prev_sz, cb_file.cast_signed()))
+
+        let key = ascii_to_lower(rel_name)
+        let node = existing_files.lookup(key) ?? 0u64
+        if (op & EXTRACT_FILLFILELIST) != 0 {
+            let full_win = "$dest_trimmed\\$rel_name"
+            let fraw = std.bytes.of_str(full_win)
+            if fraw.len() >= 260u64 {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, ERROR_INVALID_NAME.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+            let cur_cnt = guest_rd_i32(dest_va + SESS_OFF_FILECOUNT) ?? 0
+            if cur_cnt == std.i32.MAX {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, ERROR_INVALID_DATA.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+            let head = guest_rd_u64(dest_va + SESS_OFF_FILELIST) ?? 0u64
+            let new_node = match cab_alloc_owned_node(mut st, rel_name, head) {
+                .Ok(n) => n
+                .Err(e) => {
+                    cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+                    return E_FAIL_U32
+                }
+            }
+            let _ = guest_wr_u64(dest_va + SESS_OFF_FILELIST, new_node)
+            let _ = guest_wr_i32(dest_va + SESS_OFF_FILECOUNT, cur_cnt + 1)
+            let _ = guest_zero(dest_va + SESS_OFF_CURFILE, 260u64)
+            let _ = guest_wr_bytes_raw(dest_va + SESS_OFF_CURFILE, fraw.view_of())
+            node = new_node
+        }
+        let .Some(tok) = dir_token else { continue }
+        let in_filter = match filter_opt {
+            .Some(fm) => fm.contains(key)
+            .None => true
+        }
+        if !in_filter { continue }
+        if node != 0u64 && (guest_rd_i32(node + 16u64) ?? 0) == 0 { continue }
+
+        let fidx = if ifol == CFFILE_CONTINUED_TO_NEXT { cabs[0u64].folders.len() - 1u64 } else { ifol.to_u64() }
+        let need_end = uoff + cb_file.to_u64()
+        if cached_folder != .Some(fidx) || cached_data.len() < need_end {
+            match decompress_folder_range(mut cabs, cab_dir, mut cab_paths, fidx, need_end) {
+                .Ok(d) => {
+                    cached_data = move d
+                    cached_folder = .Some(fidx)
+                }
+                .Err(e) => {
+                    cab_write_erf(perf_va, e, 0, WIN32_TRUE)
+                    return E_FAIL_U32
+                }
+            }
+        }
+        if node != 0u64 {
+            let _ = guest_wr_i32(node + 16u64, WIN32_FALSE)
+        }
+        let pub_id = match Middleware1Host.cab_extract_write(
+            tok, rel_name.replace("/", "\\"), cached_data.view_of()[uoff..need_end], cab_paths.view_of(),
+        ) {
+            .Ok(id) => id
+            .Err(e) => {
+                cab_write_erf(perf_va, FDIERROR_TARGET_FILE, e.cast_signed(), WIN32_TRUE)
+                return E_FAIL_U32
+            }
+        }
+        if node != 0u64 && pub_id != 0u64 {
+            if st.cab_extract_nodes.remove(node) is .Some(rec) {
+                let updated = CabOwnedNode {
+                    name_va: rec.name_va
+                    name_len: rec.name_len
+                    pair: rec.pair
+                    published_id: pub_id
+                    from_host_heap: rec.from_host_heap
+                }
+                st.cab_extract_nodes.insert(node, updated)
+                let _ = guest_wr_u64(node + 40u64, pub_id)
+            }
+        }
+    }
+    S_OK_U32
+}

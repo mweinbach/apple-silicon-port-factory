@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mspatcha.rs (LZXD decompressor and
+// IEEE 802.3 CRC32; derived from Wine 11.23 dlls/mspatcha/lzxd_dec.c,
+// LGPL-2.1-or-later).
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// PatchAPI constants shared with `mspatcha.blood`
+// ---------------------------------------------------------------------------
+
+pub const PA19_FILE_MAGIC: u32 = 0x3931_4150u32 // "PA19"
+
+pub const PATCH_OPTION_USE_LZX_A: u32 = 0x0000_0001u32
+pub const PATCH_OPTION_USE_LZX_B: u32 = 0x0000_0002u32
+pub const PATCH_OPTION_USE_LZX_LARGE: u32 = 0x0000_0004u32
+pub const PATCH_OPTION_NO_BINDFIX: u32 = 0x0001_0000u32
+pub const PATCH_OPTION_NO_LOCKFIX: u32 = 0x0002_0000u32
+pub const PATCH_OPTION_NO_REBASE: u32 = 0x0004_0000u32
+pub const PATCH_OPTION_FAIL_IF_SAME_FILE: u32 = 0x0008_0000u32
+pub const PATCH_OPTION_FAIL_IF_BIGGER: u32 = 0x0010_0000u32
+pub const PATCH_OPTION_NO_CHECKSUM: u32 = 0x0020_0000u32
+pub const PATCH_OPTION_NO_RESTIMEFIX: u32 = 0x0040_0000u32
+pub const PATCH_OPTION_NO_TIMESTAMP: u32 = 0x0080_0000u32
+pub const PATCH_OPTION_EXTRA_FLAGS: u32 = 0x8000_0000u32
+
+pub const PATCH_OPTION_SUPPORTED_FLAGS: u32 = 0x80FF_0007u32
+
+pub const APPLY_OPTION_FAIL_IF_EXACT: u32 = 0x0000_0001u32
+pub const APPLY_OPTION_FAIL_IF_CLOSE: u32 = 0x0000_0002u32
+pub const APPLY_OPTION_TEST_ONLY: u32 = 0x0000_0004u32
+
+pub const ERROR_PATCH_DECODE_FAILURE: u32 = 0xC00E_4101u32
+pub const ERROR_PATCH_CORRUPT: u32 = 0xC00E_4102u32
+pub const ERROR_PATCH_WRONG_FILE: u32 = 0xC00E_4104u32
+pub const ERROR_PATCH_NOT_NECESSARY: u32 = 0xC00E_4105u32
+pub const ERROR_PATCH_NOT_AVAILABLE: u32 = 0xC00E_4106u32
+
+pub const LZXD_MAX_NORMAL_WINDOW: u64 = 8u64 * 1024u64 * 1024u64
+pub const LZXD_MAX_LARGE_WINDOW: u64 = 32u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// IEEE 802.3 CRC32 (matches Windows `RtlComputeCrc32`)
+// ---------------------------------------------------------------------------
+
+pub fn crc32_ieee_update(crc: u32, data: [u8]) -> u32 {
+    let c = crc ^ 0xFFFF_FFFFu32
+    let n = data.len()
+    for i in 0u64..n {
+        c = c ^ data[i].to_u32()
+        for _ in 0u32..8u32 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB8_8320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+pub fn crc32_ieee_update_zeros(crc: u32, len: u64) -> u32 {
+    let c = crc ^ 0xFFFF_FFFFu32
+    let rem = len
+    while rem > 0u64 {
+        for _ in 0u32..8u32 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB8_8320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+        rem -= 1u64
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+// ---------------------------------------------------------------------------
+// LZXD Decompressor (Wine 11.23 `dlls/mspatcha/lzxd_dec.c`)
+// ---------------------------------------------------------------------------
+
+priv const MAX_CODE_LEN: u64 = 16u64
+priv const MAX_ALIGN_CODE_LEN: u64 = 7u64
+priv const PRE_LEN_BITS: u32 = 4u32
+priv const MAX_PRE_CODE_LEN: u64 = 15u64
+priv const MAIN_TABLE_SIZE: u64 = 65_536u64
+priv const ALIGN_TABLE_SIZE: u64 = 128u64
+priv const HUFF_ERROR: u16 = 0xFFFFu16
+priv const REP_COUNT: u64 = 3u64
+priv const MAX_POS_SLOTS: u64 = 290u64
+priv const ALIGN_CODE_COUNT: u64 = 8u64
+priv const PRE_LEN_CODE_COUNT: u64 = 20u64
+priv const MAX_MAIN_CODES: u64 = 256u64 + 8u64 * MAX_POS_SLOTS
+priv const LEN_CODE_COUNT: u64 = 249u64
+priv const MAX_CHUNK_UNCOMP: u64 = 0x8000u64
+priv const E8_TRANSFORM_LIMIT: u64 = 1u64 << 30u64
+priv const E8_TRANSFORM_DEAD_ZONE: u64 = 10u64
+
+@derive(Copy, Eq)
+priv struct LongMatch {
+    code_len: u32
+    extra_bits: u32
+    base: u64
+}
+
+priv fn long_match_entry(idx: u64) -> LongMatch {
+    match idx {
+        0u64 | 1u64 | 2u64 | 3u64 => LongMatch { code_len: 1u32, extra_bits: 8u32, base: 0x101u64 }
+        4u64 | 5u64 => LongMatch { code_len: 2u32, extra_bits: 10u32, base: 0x201u64 }
+        6u64 => LongMatch { code_len: 3u32, extra_bits: 12u32, base: 0x601u64 }
+        _ => LongMatch { code_len: 3u32, extra_bits: 15u32, base: 0x101u64 }
+    }
+}
+
+priv struct LzxdDec {
+    stream: Vec<u8>
+    src_pos: u64
+    chunk_end: u64
+    uncomp_chunk_end: u64
+    bits: u32
+    bit_pos: u32
+    tail_bits: u32
+    reps: [u64; 3]
+    dist_slot_count: u64
+    align_lengths: [u8; 8]
+    main_lengths: Vec<u8>
+    len_lengths: Vec<u8>
+    align_table: Vec<u16>
+    main_table: Vec<u16>
+    len_table: Vec<u16>
+}
+
+priv fn LzxdDec.new(move stream: Vec<u8>, predef_size: u64, output_size: u64, large_window: bool) -> LzxdDec {
+    let max_window = if large_window { LZXD_MAX_LARGE_WINDOW } else { LZXD_MAX_NORMAL_WINDOW }
+    let window: u64 = 1u64 << 17u64
+    let aligned_pre = sat_add_u64(predef_size, 0x7FFFu64) & 0xFFFF_FFFF_FFFF_8000u64
+    let total = sat_add_u64(aligned_pre, output_size)
+    let dist_slot_count: u64 = 34u64
+    while window < total && window < (1u64 << 19u64) {
+        dist_slot_count += 2u64
+        window = window << 1u64
+    }
+    let delta: u64 = 4u64
+    while window < total && window < max_window {
+        dist_slot_count += delta
+        delta = delta << 1u64
+        window = window << 1u64
+    }
+    if dist_slot_count > MAX_POS_SLOTS {
+        dist_slot_count = MAX_POS_SLOTS
+    }
+    LzxdDec {
+        stream: move stream
+        src_pos: 0u64
+        chunk_end: 0u64
+        uncomp_chunk_end: 0u64
+        bits: 0u32
+        bit_pos: 0u32
+        tail_bits: 0u32
+        reps: [1u64, 1u64, 1u64]
+        dist_slot_count
+        align_lengths: [0u8; 8]
+        main_lengths: Vec.filled(MAX_MAIN_CODES, 0u8)
+        len_lengths: Vec.filled(LEN_CODE_COUNT, 0u8)
+        align_table: Vec.filled(ALIGN_TABLE_SIZE, HUFF_ERROR)
+        main_table: Vec.filled(MAIN_TABLE_SIZE, HUFF_ERROR)
+        len_table: Vec.filled(MAIN_TABLE_SIZE, HUFF_ERROR)
+    }
+}
+
+priv fn LzxdDec.read_u16_le(mut d: LzxdDec) -> u16 {
+    let lo = d.stream[d.src_pos].to_u16()
+    let hi = d.stream[d.src_pos + 1u64].to_u16()
+    d.src_pos += 2u64
+    lo | (hi << 8u16)
+}
+
+priv fn LzxdDec.init_chunk(mut d: LzxdDec, index: u64, buf_limit: u64) -> bool {
+    if d.src_pos + 2u64 > d.stream.len() { return false }
+    if d.bit_pos < d.tail_bits { return false }
+    let chunk_size = d.read_u16_le().to_u64()
+    let .Some(end) = checked_add_u64(d.src_pos, chunk_size) else { return false }
+    if end > d.stream.len() { return false }
+    d.chunk_end = end
+    d.bit_pos = 0u32
+    d.tail_bits = 0u32
+    d.uncomp_chunk_end = min_u64(buf_limit, sat_add_u64(index, MAX_CHUNK_UNCOMP))
+    true
+}
+
+@overflow(wrap)
+priv fn LzxdDec.prime_bits(mut d: LzxdDec) {
+    while d.bit_pos < 17u32 {
+        if d.src_pos + 2u64 <= d.chunk_end {
+            let w = d.read_u16_le().to_u32()
+            d.bits = (d.bits << 16u32) | w
+        } else {
+            d.bits = (d.bits << 16u32) | 0xFFFFu32
+            d.tail_bits += 16u32
+        }
+        d.bit_pos += 16u32
+    }
+}
+
+@overflow(wrap)
+priv fn LzxdDec.read_bits(mut d: LzxdDec, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    if d.bit_pos < n {
+        d.bit_pos = 0u32
+        return 0u32
+    }
+    d.bit_pos -= n
+    let mask = if n >= 32u32 { 0xFFFF_FFFFu32 } else { (1u32 << n) - 1u32 }
+    let val = (d.bits >> d.bit_pos) & mask
+    d.prime_bits()
+    val
+}
+
+@overflow(wrap)
+priv fn LzxdDec.peek_bits(d: LzxdDec, n: u32) -> u32 {
+    if d.bit_pos < n { return 0u32 }
+    let mask = (1u32 << n) - 1u32
+    (d.bits >> (d.bit_pos - n)) & mask
+}
+
+priv fn LzxdDec.advance_bits(mut d: LzxdDec, len: u32) {
+    if d.bit_pos < len {
+        d.bit_pos = 0u32
+    } else {
+        d.bit_pos -= len
+    }
+    d.prime_bits()
+}
+
+priv fn LzxdDec.align_16_or_maybe_advance(mut d: LzxdDec) {
+    d.bit_pos = d.bit_pos & 0x30u32
+    if d.bit_pos == 0x20u32 && (d.bits >> 16u32) == 0u32 {
+        d.bit_pos = 0x10u32
+    }
+}
+
+@overflow(wrap)
+priv fn LzxdDec.read_u32_aligned(mut d: LzxdDec) -> u32 {
+    let u: u32 = 0u32
+    let n: u32 = 0u32
+    while d.bit_pos >= 16u32 && n < 32u32 {
+        d.bit_pos -= 16u32
+        u = u | (((d.bits >> d.bit_pos) & 0xFFFFu32) << n)
+        n += 16u32
+    }
+    while n < 32u32 && d.src_pos + 2u64 <= d.chunk_end {
+        u = u | (d.read_u16_le().to_u32() << n)
+        n += 16u32
+    }
+    u
+}
+
+priv fn LzxdDec.prime_next_chunk(mut d: LzxdDec, index: u64, buf_limit: u64) -> bool {
+    if d.src_pos < d.chunk_end { return false }
+    if !d.init_chunk(index, buf_limit) { return false }
+    d.prime_bits()
+    true
+}
+
+priv fn make_huffman_codes(mut codes: [u32], lengths: [u8], count: u64) -> bool {
+    let len_count: [u32; 17] = [0u32; 17]
+    let next_code: [u32; 17] = [0u32; 17]
+    for i in 0u64..count {
+        let l = lengths[i].to_u64()
+        if l > MAX_CODE_LEN { return false }
+        len_count[l] += 1u32
+    }
+    len_count[0u64] = 0u32
+    let code: u32 = 0u32
+    for i in 1u64..=MAX_CODE_LEN {
+        code = (code + len_count[i - 1u64]) << 1u32
+        next_code[i] = code
+    }
+    for i in 0u64..count {
+        let len = lengths[i].to_u64()
+        if len > 0u64 {
+            let limit: u32 = 1u32 << len.to_u32()
+            if next_code[len] >= limit { return false }
+            codes[i] = next_code[len]
+            next_code[len] += 1u32
+        }
+    }
+    true
+}
+
+priv fn make_decode_table(mut table: [u16], codes: [u32], lengths: [u8], count: u64, max_len: u64) {
+    let table_size: u64 = 1u64 << max_len
+    for i in 0u64..table_size {
+        table[i] = HUFF_ERROR
+    }
+    for sym in 0u64..count {
+        let l = lengths[sym].to_u64()
+        if l > 0u64 && l <= max_len {
+            let diff = max_len - l
+            let start = codes[sym].to_u64() << diff
+            let end = start + (1u64 << diff)
+            if end <= table_size {
+                let sv = sym.to_u16()
+                for k in start..end {
+                    table[k] = sv
+                }
+            }
+        }
+    }
+}
+
+priv fn LzxdDec.decode_lengths(mut d: LzxdDec, target_main: bool, start: u64, end: u64) -> bool {
+    let pre_lens: [u8; 20] = [0u8; 20]
+    let codes: [u32; 20] = [0u32; 20]
+    for i in 0u64..PRE_LEN_CODE_COUNT {
+        pre_lens[i] = d.read_bits(PRE_LEN_BITS).to_u8()
+    }
+    if !make_huffman_codes(mut codes, pre_lens, PRE_LEN_CODE_COUNT) { return false }
+    make_decode_table(mut d.main_table.view_of_mut(), codes, pre_lens, PRE_LEN_CODE_COUNT, MAX_PRE_CODE_LEN)
+
+    let index = start
+    let repeats: u64 = 1u64
+    while index < end {
+        let bits = d.peek_bits(MAX_PRE_CODE_LEN.to_u32()).to_u64()
+        let sym = d.main_table[bits]
+        if sym == HUFF_ERROR { return false }
+        let sym_len = pre_lens[sym.to_u64()].to_u32()
+        if sym_len == 0u32 { return false }
+        d.advance_bits(sym_len)
+        if sym < 17u16 {
+            let prev = if target_main { d.main_lengths[index] } else { d.len_lengths[index] }
+            let val = ((prev.to_u16() + 17u16 - sym) % 17u16).to_u8()
+            while repeats > 0u64 && index < end {
+                if target_main {
+                    d.main_lengths[index] = val
+                } else {
+                    d.len_lengths[index] = val
+                }
+                index += 1u64
+                repeats -= 1u64
+            }
+            repeats = 1u64
+        } else if sym < 19u16 {
+            let extra = (sym - 13u16).to_u32()
+            let zeros = sat_sub_u64(d.read_bits(extra).to_u64() + (1u64 << extra.to_u64()), 12u64)
+            while zeros > 0u64 && index < end {
+                if target_main {
+                    d.main_lengths[index] = 0u8
+                } else {
+                    d.len_lengths[index] = 0u8
+                }
+                index += 1u64
+                zeros -= 1u64
+            }
+        } else {
+            repeats = 4u64 + d.read_bits(1u32).to_u64()
+        }
+    }
+    true
+}
+
+priv fn dist_slot_base_and_bits(dist_slot: u64) -> (u64, u32) {
+    if dist_slot < 38u64 {
+        let fb = (dist_slot >> 1u64) - 1u64
+        ((2u64 + (dist_slot & 1u64)) << fb, fb.to_u32())
+    } else {
+        ((1u64 << 19u64) + (1u64 << 17u64) * (dist_slot - 38u64), 17u32)
+    }
+}
+
+priv fn LzxdDec.decode_dist_verbatim(mut d: LzxdDec, dist_slot: u64) -> u64 {
+    let pair = dist_slot_base_and_bits(dist_slot)
+    pair.0 + d.read_bits(pair.1).to_u64()
+}
+
+priv fn LzxdDec.decode_dist_aligned(mut d: LzxdDec, dist_slot: u64) -> Option<u64> {
+    let pair = dist_slot_base_and_bits(dist_slot)
+    let dist = pair.0
+    let footer_bits = pair.1
+    if footer_bits >= 3u32 {
+        footer_bits -= 3u32
+        if footer_bits > 0u32 {
+            dist += d.read_bits(footer_bits).to_u64() << 3u64
+        }
+        let bits = d.peek_bits(MAX_ALIGN_CODE_LEN.to_u32()).to_u64()
+        let sym = d.align_table[bits]
+        if sym == HUFF_ERROR { return .None }
+        let sl = d.align_lengths[sym.to_u64()].to_u32()
+        if sl == 0u32 { return .None }
+        d.advance_bits(sl)
+        dist += sym.to_u64()
+    } else {
+        dist += d.read_bits(footer_bits).to_u64()
+    }
+    .Some(dist)
+}
+
+priv fn LzxdDec.copy_uncompressed(mut d: LzxdDec, mut base: [u8], mut index: u64, block_size: u64) -> bool {
+    let buf_limit = base.len()
+    let .Some(end) = checked_add_u64(index, block_size) else { return false }
+    if end > buf_limit { return false }
+    let realign = d.src_pos & 1u64
+    let idx = index
+    while d.src_pos < d.stream.len() {
+        let to_copy = min_u64(
+            end - idx,
+            min_u64(sat_sub_u64(d.uncomp_chunk_end, idx), d.stream.len() - d.src_pos),
+        )
+        for i in 0u64..to_copy {
+            base[idx + i] = d.stream[d.src_pos + i]
+        }
+        idx += to_copy
+        d.src_pos += to_copy
+        if idx == end {
+            d.src_pos = min_u64(d.src_pos + ((d.src_pos & 1u64) ^ realign), d.stream.len())
+            d.prime_bits()
+            break
+        }
+        if !d.init_chunk(idx, buf_limit) { return false }
+    }
+    if idx != end { return false }
+    index = idx
+    true
+}
+
+priv fn LzxdDec.decode_block(mut d: LzxdDec, mut base: [u8], mut index: u64) -> bool {
+    let buf_limit = base.len()
+    if index >= d.uncomp_chunk_end {
+        if !d.prime_next_chunk(index, buf_limit) { return false }
+    }
+    let block_type = d.read_bits(3u32)
+    if block_type == 0u32 || block_type > 3u32 { return false }
+    let b0 = d.read_bits(8u32)
+    let b1 = d.read_bits(8u32)
+    let b2 = d.read_bits(8u32)
+    let block_size = ((b0 << 16u32) | (b1 << 8u32) | b2).to_u64()
+
+    if block_type == 3u32 {
+        d.align_16_or_maybe_advance()
+        for i in 0u64..REP_COUNT {
+            let v = d.read_u32_aligned().to_u64()
+            if v == 0u64 { return false }
+            d.reps[i] = v
+        }
+        return d.copy_uncompressed(mut base, mut index, block_size)
+    }
+
+    if block_type == 2u32 {
+        for i in 0u64..ALIGN_CODE_COUNT {
+            d.align_lengths[i] = d.read_bits(3u32).to_u8()
+        }
+    }
+
+    let main_code_count = 256u64 + 8u64 * d.dist_slot_count
+    if !d.decode_lengths(true, 0u64, 256u64) { return false }
+    if !d.decode_lengths(true, 256u64, main_code_count) { return false }
+    if !d.decode_lengths(false, 0u64, LEN_CODE_COUNT) { return false }
+
+    let codes: Vec<u32> = Vec.filled(MAX_MAIN_CODES, 0u32)
+    if block_type == 2u32 {
+        if !make_huffman_codes(mut codes.view_of_mut(), d.align_lengths, ALIGN_CODE_COUNT) { return false }
+        make_decode_table(mut d.align_table.view_of_mut(), codes.view_of(), d.align_lengths, ALIGN_CODE_COUNT, MAX_ALIGN_CODE_LEN)
+    }
+    if !make_huffman_codes(mut codes.view_of_mut(), d.main_lengths.view_of(), main_code_count) { return false }
+    make_decode_table(mut d.main_table.view_of_mut(), codes.view_of(), d.main_lengths.view_of(), main_code_count, MAX_CODE_LEN)
+
+    if !make_huffman_codes(mut codes.view_of_mut(), d.len_lengths.view_of(), LEN_CODE_COUNT) { return false }
+    make_decode_table(mut d.len_table.view_of_mut(), codes.view_of(), d.len_lengths.view_of(), LEN_CODE_COUNT, MAX_CODE_LEN)
+
+    let block_limit = min_u64(buf_limit, sat_add_u64(index, block_size))
+    let idx = index
+    while idx < block_limit {
+        if idx >= d.uncomp_chunk_end {
+            if !d.prime_next_chunk(idx, buf_limit) { return false }
+        }
+        let bits = d.peek_bits(MAX_CODE_LEN.to_u32()).to_u64()
+        let sym = d.main_table[bits]
+        if sym == HUFF_ERROR { return false }
+        let sym_len = d.main_lengths[sym.to_u64()].to_u32()
+        if sym_len == 0u32 { return false }
+        d.advance_bits(sym_len)
+        if sym < 256u16 {
+            base[idx] = sym.to_u8()
+            idx += 1u64
+        } else {
+            let ms = (sym - 256u16).to_u64()
+            let length = (ms & 7u64) + 2u64
+            let dist_slot = ms >> 3u64
+            if length == 9u64 {
+                let lbits = d.peek_bits(MAX_CODE_LEN.to_u32()).to_u64()
+                let lsym = d.len_table[lbits]
+                if lsym == HUFF_ERROR { return false }
+                let lsl = d.len_lengths[lsym.to_u64()].to_u32()
+                if lsl == 0u32 { return false }
+                d.advance_bits(lsl)
+                length += lsym.to_u64()
+            }
+            let dist = if dist_slot > 3u64 {
+                if block_type == 2u32 {
+                    let .Some(da) = d.decode_dist_aligned(dist_slot) else { return false }
+                    da
+                } else {
+                    d.decode_dist_verbatim(dist_slot)
+                }
+            } else {
+                dist_slot
+            }
+            if length == 257u64 {
+                let lmbits = d.peek_bits(3u32).to_u64()
+                let lm = long_match_entry(lmbits)
+                d.advance_bits(lm.code_len)
+                length = lm.base + d.read_bits(lm.extra_bits).to_u64()
+            }
+            if dist < 3u64 {
+                let rep = dist
+                dist = d.reps[rep]
+                d.reps[rep] = d.reps[0u64]
+            } else {
+                dist -= REP_COUNT - 1u64
+                d.reps[2u64] = d.reps[1u64]
+                d.reps[1u64] = d.reps[0u64]
+            }
+            d.reps[0u64] = dist
+            if dist == 0u64 { return false }
+
+            while dist > idx && length > 0u64 && idx < block_limit {
+                base[idx] = 0u8
+                idx += 1u64
+                length -= 1u64
+            }
+            let end = min_u64(sat_add_u64(idx, length), block_limit)
+            while idx < end {
+                base[idx] = base[idx - dist]
+                idx += 1u64
+            }
+        }
+    }
+    if d.bit_pos < d.tail_bits { return false }
+    index = idx
+    true
+}
+
+@overflow(wrap)
+priv fn reverse_e8_transform(mut buf: [u8], e8_file_size: i64) {
+    let limit = min_u64(buf.len(), E8_TRANSFORM_LIMIT)
+    let i: u64 = 0u64
+    while i < limit {
+        let end = sat_sub_u64(min_u64(sat_add_u64(i, MAX_CHUNK_UNCOMP), limit), E8_TRANSFORM_DEAD_ZONE)
+        let next = sat_add_u64(i, MAX_CHUNK_UNCOMP)
+        while i < end {
+            if buf[i] == 0xE8u8 {
+                let raw_u32 = buf[i + 1u64].to_u32()
+                    | (buf[i + 2u64].to_u32() << 8u32)
+                    | (buf[i + 3u64].to_u32() << 16u32)
+                    | (buf[i + 4u64].to_u32() << 24u32)
+                let raw = raw_u32.cast_signed().to_i64()
+                let pos = i.to_i64()
+                if raw >= -pos && raw < e8_file_size {
+                    let delta = if raw >= 0i64 { raw - pos } else { raw + e8_file_size }
+                    let du = delta.to_i32().cast_unsigned()
+                    buf[i + 1u64] = (du & 0xFFu32).to_u8()
+                    buf[i + 2u64] = ((du >> 8u32) & 0xFFu32).to_u8()
+                    buf[i + 3u64] = ((du >> 16u32) & 0xFFu32).to_u8()
+                    buf[i + 4u64] = ((du >> 24u32) & 0xFFu32).to_u8()
+                }
+                i += 4u64
+            }
+            i += 1u64
+        }
+        i = next
+    }
+}
+
+priv fn invoke_patch_progress(progress_fn: u64, progress_ctx: u64, current: u32, max: u32) -> bool needs { Middleware1Host } {
+    if progress_fn == 0u64 { return true }
+    let .Some(rv) = Middleware1Host.call_guest8(
+        progress_fn, progress_ctx, current.to_u64(), max.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) else {
+        return false
+    }
+    rv != 0u64
+}
+
+/// Decode one LZXD stream from `src` into `dst[predef_size..predef_size + output_size]`.
+pub fn decode_lzxd_stream(
+    src: [u8],
+    mut dst: [u8],
+    predef_size: u64,
+    output_size: u64,
+    large_window: bool,
+    progress_fn: u64,
+    progress_ctx: u64,
+) -> u32 needs { Middleware1Host } {
+    if src.len() == 0u64 {
+        return if output_size == 0u64 { ERROR_SUCCESS } else { ERROR_PATCH_CORRUPT }
+    }
+    if !invoke_patch_progress(progress_fn, progress_ctx, 0u32, low_u32(output_size)) {
+        return ERROR_CANCELLED
+    }
+    let dec = LzxdDec.new(clone_u8_slice(src), predef_size, output_size, large_window)
+    let buf_size = predef_size + output_size
+    if !dec.init_chunk(predef_size, buf_size) {
+        return ERROR_PATCH_DECODE_FAILURE
+    }
+    dec.prime_bits()
+    let e8 = dec.read_bits(1u32)
+    let e8_file_size: i64 = if e8 != 0u32 {
+        let hi = dec.read_bits(16u32)
+        let lo = dec.read_bits(16u32)
+        ((hi << 16u32) | lo).cast_signed().to_i64()
+    } else {
+        0i64
+    }
+    let index = predef_size
+    while dec.src_pos < dec.stream.len() && index < buf_size {
+        if !dec.decode_block(mut dst[0u64..buf_size], mut index) {
+            return ERROR_PATCH_DECODE_FAILURE
+        }
+        if !invoke_patch_progress(progress_fn, progress_ctx, low_u32(index - predef_size), low_u32(output_size)) {
+            return ERROR_CANCELLED
+        }
+    }
+    if e8 != 0u32 && output_size > 0u64 {
+        reverse_e8_transform(mut dst[predef_size..buf_size], e8_file_size)
+    }
+    ERROR_SUCCESS
+}

@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/cohtml_icuuc.rs (lines 1..2712) and
+// crates/win32-rt/src/misc/dwrite/analysis.rs (`classify_bidi`).
+// Builtin `cohtml_icuuc.dll` `UBiDi` exports backed by `Middleware1Host.icu_bidi_*`
+// and pure-Blood fallback base-direction classification.
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// Unicode BiDi classification (ported from `dwrite/analysis.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CohtmlBidiClass {
+    L
+    R
+    AL
+    EN
+    ES
+    ET
+    AN
+    CS
+    NSM
+    BN
+    WS
+    ON
+}
+
+priv fn cohtml_is_strong_ltr(cp: u32) -> bool {
+    if cp == 0x200Eu32 {
+        return true
+    }
+    if cohtml_in_range(cp, 0x0590u32, 0x08FFu32)
+        || cohtml_in_range(cp, 0xFB1Du32, 0xFEFCu32)
+        || cohtml_in_range(cp, 0x10800u32, 0x10FFFu32)
+        || cohtml_in_range(cp, 0x1E800u32, 0x1EFFFu32)
+    {
+        return false
+    }
+    cohtml_cp_is_alphabetic(cp)
+}
+
+priv fn cohtml_is_bidi_nsm(cp: u32) -> bool {
+    cohtml_in_range(cp, 0x0300u32, 0x036Fu32)
+        || cohtml_in_range(cp, 0x0483u32, 0x0489u32)
+        || cohtml_in_range(cp, 0x0591u32, 0x05BDu32)
+        || cp == 0x05BFu32
+        || cohtml_in_range(cp, 0x05C1u32, 0x05C2u32)
+        || cohtml_in_range(cp, 0x05C4u32, 0x05C5u32)
+        || cp == 0x05C7u32
+        || cohtml_in_range(cp, 0x0610u32, 0x061Au32)
+        || cohtml_in_range(cp, 0x064Bu32, 0x065Fu32)
+        || cp == 0x0670u32
+        || cohtml_in_range(cp, 0x06D6u32, 0x06DCu32)
+        || cohtml_in_range(cp, 0x06DFu32, 0x06E4u32)
+        || cohtml_in_range(cp, 0x06E7u32, 0x06E8u32)
+        || cohtml_in_range(cp, 0x06EAu32, 0x06EDu32)
+        || cp == 0x0711u32
+        || cohtml_in_range(cp, 0x0730u32, 0x074Au32)
+        || cohtml_in_range(cp, 0x07A6u32, 0x07B0u32)
+        || cohtml_in_range(cp, 0x07EBu32, 0x07F3u32)
+        || cp == 0x07FDu32
+        || cohtml_in_range(cp, 0x0816u32, 0x0819u32)
+        || cohtml_in_range(cp, 0x081Bu32, 0x0823u32)
+        || cohtml_in_range(cp, 0x0825u32, 0x0827u32)
+        || cohtml_in_range(cp, 0x0829u32, 0x082Du32)
+        || cohtml_in_range(cp, 0x0859u32, 0x085Bu32)
+        || cohtml_in_range(cp, 0x0898u32, 0x089Fu32)
+        || cohtml_in_range(cp, 0x08CAu32, 0x08E1u32)
+        || cohtml_in_range(cp, 0x08E3u32, 0x08FFu32)
+        || cohtml_in_range(cp, 0x1AB0u32, 0x1AFFu32)
+        || cohtml_in_range(cp, 0x1DC0u32, 0x1DFFu32)
+        || cohtml_in_range(cp, 0x20D0u32, 0x20FFu32)
+        || cp == 0xFB1Eu32
+        || cohtml_in_range(cp, 0xFE00u32, 0xFE0Fu32)
+        || cohtml_in_range(cp, 0xFE20u32, 0xFE2Fu32)
+}
+
+priv fn cohtml_classify_bidi(cp: u32) -> CohtmlBidiClass {
+    // European digits (ASCII + superscripts + Extended Arabic-Indic digits)
+    if cohtml_in_range(cp, 0x0030u32, 0x0039u32)
+        || cohtml_in_range(cp, 0x00B2u32, 0x00B3u32)
+        || cp == 0x00B9u32
+        || cohtml_in_range(cp, 0x06F0u32, 0x06F9u32)
+    {
+        return .EN
+    }
+    // Arabic-Indic digits, separators, and Arabic number format signs
+    if cohtml_in_range(cp, 0x0600u32, 0x0605u32)
+        || cohtml_in_range(cp, 0x0660u32, 0x0669u32)
+        || cohtml_in_range(cp, 0x066Bu32, 0x066Cu32)
+        || cp == 0x06DDu32
+        || cohtml_in_range(cp, 0x0890u32, 0x0891u32)
+        || cp == 0x08E2u32
+    {
+        return .AN
+    }
+    // European separators
+    if cp == 0x002Bu32
+        || cp == 0x002Du32
+        || cp == 0xFB29u32
+        || cohtml_in_range(cp, 0xFE62u32, 0xFE63u32)
+    {
+        return .ES
+    }
+    // European terminators
+    if cohtml_in_range(cp, 0x0023u32, 0x0025u32)
+        || cohtml_in_range(cp, 0x00A2u32, 0x00A5u32)
+        || cohtml_in_range(cp, 0x00B0u32, 0x00B1u32)
+        || cohtml_in_range(cp, 0x0609u32, 0x060Au32)
+        || cp == 0x066Au32
+        || cp == 0x20ACu32
+        || cp == 0xFE5Fu32
+        || cohtml_in_range(cp, 0xFE69u32, 0xFE6Au32)
+    {
+        return .ET
+    }
+    // Common separators
+    if cp == 0x002Cu32
+        || cohtml_in_range(cp, 0x002Eu32, 0x002Fu32)
+        || cp == 0x003Au32
+        || cp == 0x00A0u32
+        || cp == 0x060Cu32
+        || cp == 0xFE50u32
+        || cp == 0xFE52u32
+        || cp == 0xFE55u32
+    {
+        return .CS
+    }
+    // Nonspacing combining marks
+    if cohtml_is_bidi_nsm(cp) {
+        return .NSM
+    }
+    // Boundary neutrals (including U+FEFF BOM)
+    if cp <= 0x0008u32
+        || cohtml_in_range(cp, 0x000Eu32, 0x001Bu32)
+        || cohtml_in_range(cp, 0x007Fu32, 0x0084u32)
+        || cohtml_in_range(cp, 0x0086u32, 0x009Fu32)
+        || cohtml_in_range(cp, 0x200Bu32, 0x200Du32)
+        || cp == 0xFEFFu32
+    {
+        return .BN
+    }
+    // Whitespace
+    if cp == 0x0009u32
+        || cp == 0x000Cu32
+        || cp == 0x0020u32
+        || cp == 0x1680u32
+        || cohtml_in_range(cp, 0x2000u32, 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+    {
+        return .WS
+    }
+    // Neutral symbols/punctuation inside RTL script blocks
+    if cohtml_in_range(cp, 0x0606u32, 0x0607u32)
+        || cohtml_in_range(cp, 0x060Eu32, 0x060Fu32)
+        || cp == 0x06DEu32
+        || cp == 0x06E9u32
+        || cohtml_in_range(cp, 0x07F6u32, 0x07F9u32)
+        || cohtml_in_range(cp, 0xFD3Eu32, 0xFD4Fu32)
+        || cp == 0xFDCFu32
+        || cohtml_in_range(cp, 0xFDFDu32, 0xFDFFu32)
+    {
+        return .ON
+    }
+    // Arabic letters (AL)
+    if cohtml_in_range(cp, 0x0600u32, 0x06FFu32)
+        || cohtml_in_range(cp, 0x0750u32, 0x077Fu32)
+        || cohtml_in_range(cp, 0x0870u32, 0x08FFu32)
+        || cohtml_in_range(cp, 0xFB50u32, 0xFDFFu32)
+        || cohtml_in_range(cp, 0xFE70u32, 0xFEFCu32)
+        || cohtml_in_range(cp, 0x1EE00u32, 0x1EEFFu32)
+    {
+        return .AL
+    }
+    // Strong RTL (Hebrew, Syriac, Thaana, NKo, RLM, SMP RTL scripts)
+    if cohtml_in_range(cp, 0x0590u32, 0x05FFu32)
+        || cohtml_in_range(cp, 0x0700u32, 0x074Fu32)
+        || cohtml_in_range(cp, 0x0780u32, 0x086Fu32)
+        || cp == 0x200Fu32
+        || cohtml_in_range(cp, 0xFB1Du32, 0xFB4Fu32)
+        || cohtml_in_range(cp, 0x10800u32, 0x10FFFu32)
+        || cohtml_in_range(cp, 0x1E800u32, 0x1EDFFu32)
+        || cohtml_in_range(cp, 0x1EF00u32, 0x1EFFFu32)
+    {
+        return .R
+    }
+    if cohtml_is_strong_ltr(cp) {
+        return .L
+    }
+    .ON
+}
+
+priv fn cohtml_fallback_base_direction(units: [u16]) -> i32 {
+    let n = units.len()
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i]
+        let cp: u32 = 0u32
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let lo = units[i + 1u64]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let hi_part = (u.to_u32() - 0xD800u32) << 10u32
+                    let lo_part = lo.to_u32() - 0xDC00u32
+                    cp = 0x1_0000u32 + (hi_part | lo_part)
+                    i += 2u64
+                } else {
+                    i += 1u64
+                    continue
+                }
+            } else {
+                break
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            i += 1u64
+            continue
+        } else {
+            cp = u.to_u32()
+            i += 1u64
+        }
+        match cohtml_classify_bidi(cp) {
+            .L => return UBIDI_LTR
+            .R | .AL => return UBIDI_RTL
+            _ => {}
+        }
+    }
+    UBIDI_NEUTRAL
+}
+
+// ---------------------------------------------------------------------------
+// Exported `UBiDi` entry points (`ubidi_*_69`)
+// ---------------------------------------------------------------------------
+
+/// `ubidi_openSized_69`.
+pub fn cohtml_ubidi_open_sized(
+    mut st: Middleware1State,
+    max_len: i32,
+    max_runs: i32,
+    err_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if err_ptr == 0u64 || cohtml_rd_err(err_ptr) > 0 {
+        return 0u64
+    }
+    if max_len < 0 || max_runs < 0 {
+        cohtml_wr_err(err_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let raw = match Middleware1Host.icu_bidi_open_sized(max_len, max_runs) {
+        .Ok(h) => {
+            if h == 0u64 {
+                cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+                return 0u64
+            }
+            h
+        }
+        .Err(code) => {
+            cohtml_wr_err(err_ptr, if code > 0 { code } else { U_UNSUPPORTED_ERROR })
+            return 0u64
+        }
+    }
+
+    let custom_opt = cohtml_acquire_custom_mem(mut st)
+    let has_custom = false
+    let custom_mf = CohtmlCustomMem.default()
+    let handle_addr: u64 = 0u64
+    let backing_is_custom = false
+    if custom_opt is .Some(mf) {
+        let len_bytes = sat_mul_u64(max_len.to_u64(), 2u64)
+        let run_bytes = sat_mul_u64(max_runs.to_u64(), 8u64)
+        let initial_bytes = min_u64(sat_add_u64(sat_add_u64(16u64, len_bytes), run_bytes), COHTML_MAX_BYTES)
+        let ptr = cohtml_custom_alloc(mf, initial_bytes)
+        if ptr == 0u64 {
+            Middleware1Host.icu_bidi_close(raw)
+            cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        has_custom = true
+        custom_mf = mf
+        handle_addr = ptr
+        backing_is_custom = true
+    } else {
+        let ptr = heap_alloc(mut st, 1u64)
+        if ptr == 0u64 {
+            Middleware1Host.icu_bidi_close(raw)
+            cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        handle_addr = ptr
+    }
+
+    // Defend against a buggy custom allocator returning an already-live handle address.
+    if st.cohtml.bidi_by_addr.contains(handle_addr) {
+        Middleware1Host.icu_bidi_close(raw)
+        if !backing_is_custom {
+            heap_free(mut st, handle_addr)
+        }
+        cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+
+    let handle_id = alloc_handle(mut st)
+    if handle_id == 0u64 {
+        Middleware1Host.icu_bidi_close(raw)
+        if backing_is_custom {
+            cohtml_custom_free(custom_mf, handle_addr)
+        } else {
+            heap_free(mut st, handle_addr)
+        }
+        cohtml_wr_err(err_ptr, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+
+    st.cohtml.bidis.insert(handle_id, CohtmlBidiEntry {
+        raw
+        max_length: max_len
+        closed: false
+        backing_is_custom
+        backing_mf: custom_mf
+        backing_ptr: handle_addr
+        has_custom_mem: has_custom
+        custom_mem: custom_mf
+        guest_buf_ptr: 0u64
+        guest_buf_cap: 0u64
+    })
+    st.cohtml.bidi_by_addr.insert(handle_addr, handle_id)
+    cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+    handle_addr
+}
+
+/// `ubidi_close_69`.
+pub fn cohtml_ubidi_close(
+    mut st: Middleware1State,
+    p_bidi: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if p_bidi == 0u64 { return }
+    let .Some(hid) = st.cohtml.bidi_by_addr.remove(p_bidi) else { return }
+    let .Some(entry) = st.cohtml.bidis.remove(hid) else { return }
+    let raw = entry.raw
+    let guest_buf_ptr = entry.guest_buf_ptr
+    let has_custom = entry.has_custom_mem
+    let custom_mf = entry.custom_mem
+    let backing_is_custom = entry.backing_is_custom
+    let backing_mf = entry.backing_mf
+    let backing_ptr = entry.backing_ptr
+    if raw != 0u64 {
+        Middleware1Host.icu_bidi_close(raw)
+    }
+    if guest_buf_ptr != 0u64 && has_custom {
+        cohtml_custom_free(custom_mf, guest_buf_ptr)
+    }
+    if backing_ptr != 0u64 {
+        if backing_is_custom {
+            cohtml_custom_free(backing_mf, backing_ptr)
+        } else {
+            heap_free(mut st, backing_ptr)
+        }
+    }
+}
+
+/// `ubidi_setPara_69`.
+pub fn cohtml_ubidi_set_para(
+    mut st: Middleware1State,
+    p_bidi: u64,
+    text: u64,
+    len: i32,
+    para_level: u8,
+    emb_levels: u64,
+    err_ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if err_ptr == 0u64 || cohtml_rd_err(err_ptr) > 0 {
+        return
+    }
+    if p_bidi == 0u64 {
+        cohtml_wr_err(err_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let .Some(hid) = st.cohtml.bidi_by_addr.lookup(p_bidi) else {
+        cohtml_wr_err(err_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if text == 0u64 || len < -1 {
+        cohtml_wr_err(err_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let text_buf = cohtml_rd_u16(text, len)
+    let actual_len = min_u64(text_buf.len(), std.i32.MAX.to_u64()).to_i32()
+    let emb_buf: Option<Vec<u8>> = if emb_levels != 0u64 && actual_len > 0 {
+        let n = actual_len.to_u64()
+        let v = guest_rd_bytes_raw(emb_levels, n) ?? Vec.filled(n, 0u8)
+        .Some(move v)
+    } else {
+        .None
+    }
+
+    let .Some(entry) = st.cohtml.bidis.remove(hid) else {
+        cohtml_wr_err(err_ptr, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let out_status = U_UNSUPPORTED_ERROR
+    if entry.closed {
+        out_status = U_INVALID_STATE_ERROR
+    } else {
+        let text_bytes = sat_mul_u64(text_buf.len(), 2u64)
+        let alloc_ok = true
+        if entry.max_length == 0 && text_bytes > entry.guest_buf_cap && entry.has_custom_mem {
+            let new_ptr = if entry.guest_buf_ptr == 0u64 {
+                cohtml_custom_alloc(entry.custom_mem, text_bytes)
+            } else {
+                cohtml_custom_realloc(entry.custom_mem, entry.guest_buf_ptr, text_bytes)
+            }
+            if new_ptr == 0u64 {
+                out_status = U_MEMORY_ALLOCATION_ERROR
+                alloc_ok = false
+            } else {
+                entry.guest_buf_ptr = new_ptr
+                entry.guest_buf_cap = text_bytes
+            }
+        }
+        if alloc_ok && entry.raw != 0u64 {
+            let tv = text_buf.view_of()
+            let res = Middleware1Host.icu_bidi_set_para(entry.raw, tv, para_level, emb_buf)
+            if res.status <= 0 && emb_levels != 0u64 {
+                if res.resolved_levels is .Some(resolved) {
+                    let n = min_u64(resolved.len(), actual_len.to_u64())
+                    if n > 0u64 {
+                        let rv = resolved.view_of()
+                        let _ = guest_wr_bytes_raw(emb_levels, rv[0u64..n])
+                    }
+                }
+            }
+            out_status = res.status
+        }
+    }
+    st.cohtml.bidis.insert(hid, move entry)
+    cohtml_wr_err(err_ptr, out_status)
+}
+
+/// `ubidi_getDirection_69`.
+pub fn cohtml_ubidi_get_direction(
+    st: Middleware1State,
+    p_bidi: u64,
+) -> i32 needs { Middleware1Host } {
+    if p_bidi == 0u64 { return UBIDI_LTR }
+    let .Some(hid) = st.cohtml.bidi_by_addr.lookup(p_bidi) else { return UBIDI_LTR }
+    let .Some(entry) = st.cohtml.bidis.get_view(hid) else { return UBIDI_LTR }
+    if entry.closed || entry.raw == 0u64 { return UBIDI_LTR }
+    Middleware1Host.icu_bidi_get_direction(entry.raw)
+}
+
+/// `ubidi_getBaseDirection_69`.
+pub fn cohtml_ubidi_get_base_direction(
+    text: u64,
+    len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if text == 0u64 || len == 0 || len < -1 {
+        return UBIDI_NEUTRAL
+    }
+    let buf = cohtml_rd_u16(text, len)
+    if buf.is_empty() {
+        return UBIDI_NEUTRAL
+    }
+    let bv = buf.view_of()
+    if Middleware1Host.icu_bidi_get_base_direction(bv) is .Some(dir) {
+        return dir
+    }
+    cohtml_fallback_base_direction(bv)
+}
+
+/// `ubidi_countRuns_69`.
+pub fn cohtml_ubidi_count_runs(
+    st: Middleware1State,
+    p_bidi: u64,
+    err_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if err_ptr == 0u64 || cohtml_rd_err(err_ptr) > 0 {
+        return -1
+    }
+    if p_bidi == 0u64 {
+        cohtml_wr_err(err_ptr, U_INVALID_STATE_ERROR)
+        return -1
+    }
+    let .Some(hid) = st.cohtml.bidi_by_addr.lookup(p_bidi) else {
+        cohtml_wr_err(err_ptr, U_INVALID_STATE_ERROR)
+        return -1
+    }
+    let raw = match st.cohtml.bidis.get_view(hid) {
+        .Some(entry) => {
+            if entry.closed || entry.raw == 0u64 {
+                cohtml_wr_err(err_ptr, U_INVALID_STATE_ERROR)
+                return -1
+            }
+            entry.raw
+        }
+        .None => {
+            cohtml_wr_err(err_ptr, U_INVALID_STATE_ERROR)
+            return -1
+        }
+    }
+    match Middleware1Host.icu_bidi_count_runs(raw) {
+        .Ok(count) => {
+            cohtml_wr_err(err_ptr, U_ZERO_ERROR)
+            count
+        }
+        .Err(code) => {
+            cohtml_wr_err(err_ptr, code)
+            -1
+        }
+    }
+}
+
+/// `ubidi_getVisualRun_69`.
+pub fn cohtml_ubidi_get_visual_run(
+    st: Middleware1State,
+    p_bidi: u64,
+    run_index: i32,
+    log_start_ptr: u64,
+    len_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if p_bidi == 0u64 || run_index < 0 {
+        return UBIDI_LTR
+    }
+    let .Some(hid) = st.cohtml.bidi_by_addr.lookup(p_bidi) else { return UBIDI_LTR }
+    let raw = match st.cohtml.bidis.get_view(hid) {
+        .Some(entry) => {
+            if entry.closed || entry.raw == 0u64 { return UBIDI_LTR }
+            entry.raw
+        }
+        .None => return UBIDI_LTR
+    }
+    let .Ok(count) = Middleware1Host.icu_bidi_count_runs(raw) else { return UBIDI_LTR }
+    if run_index >= count {
+        return UBIDI_LTR
+    }
+    let .Some(triple) = Middleware1Host.icu_bidi_get_visual_run(raw, run_index) else {
+        return UBIDI_LTR
+    }
+    if log_start_ptr != 0u64 {
+        let _ = guest_wr_i32(log_start_ptr, triple.1)
+    }
+    if len_ptr != 0u64 {
+        let _ = guest_wr_i32(len_ptr, triple.2)
+    }
+    triple.0
+}

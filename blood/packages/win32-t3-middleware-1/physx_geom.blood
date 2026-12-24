@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs.
+// Analytic distance, raycast, overlap, and minimum translation distance (MTD)
+// primitives for Sphere, Plane, Capsule, Box, AABB, and Triangle.
+
+namespace win32_t3_middleware_1
+
+@derive(Copy)
+pub struct PxRayTriHit {
+    pub t: f32
+    pub u: f32
+    pub v: f32
+    pub normal: [f32; 3]
+}
+
+@derive(Copy)
+priv struct PxSatBest {
+    depth: f32
+    axis: [f32; 3]
+}
+
+// ---------------------------------------------------------------------------
+// Capsule / OBB helpers & exact analytical distances
+// ---------------------------------------------------------------------------
+
+priv fn px_capsule_segment(pose: PxTransform, half_height: f32) -> ([f32; 3], [f32; 3]) {
+    let axis = px_v3_scale(px_quat_basis(pose.q)[0], half_height)
+    (px_v3_add(pose.p, axis), px_v3_sub(pose.p, axis))
+}
+
+priv fn px_obb_projected_radius(axes: [[f32; 3]; 3], he: [f32; 3], dir: [f32; 3]) -> f32 {
+    std.f32.abs(px_v3_dot(axes[0], dir)) * he[0]
+        + std.f32.abs(px_v3_dot(axes[1], dir)) * he[1]
+        + std.f32.abs(px_v3_dot(axes[2], dir)) * he[2]
+}
+
+priv fn px_obb_corners(pose: PxTransform, he: [f32; 3]) -> [[f32; 3]; 8] {
+    let b = px_quat_basis(pose.q)
+    let ax = px_v3_scale(b[0], he[0])
+    let ay = px_v3_scale(b[1], he[1])
+    let az = px_v3_scale(b[2], he[2])
+    let z = px_v3_zero()
+    let pts: [[f32; 3]; 8] = [z, z, z, z, z, z, z, z]
+    let signs: [f32; 2] = [-1.0f32, 1.0f32]
+    let i: u64 = 0u64
+    for sx in signs {
+        for sy in signs {
+            for sz in signs {
+                pts[i] = px_v3_add(
+                    pose.p,
+                    px_v3_add(
+                        px_v3_add(px_v3_scale(ax, sx), px_v3_scale(ay, sy)),
+                        px_v3_scale(az, sz),
+                    ),
+                )
+                i += 1u64
+            }
+        }
+    }
+    pts
+}
+
+/// Squared distance from `point` to segment `[p0, p1]`, parameter `t in [0, 1]`, and closest point.
+priv fn px_dist_point_segment_sq(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    point: [f32; 3],
+) -> (f32, f32, [f32; 3]) {
+    let dir = px_v3_sub(p1, p0)
+    let diff = px_v3_sub(point, p0)
+    let sqr_len = px_v3_len_sq(dir)
+    let t = if sqr_len <= 1.0e-12f32 {
+        0.0f32
+    } else {
+        f32_clamp(px_v3_dot(diff, dir) / sqr_len, 0.0f32, 1.0f32)
+    }
+    let closest = px_v3_add(p0, px_v3_scale(dir, t))
+    (px_v3_len_sq(px_v3_sub(point, closest)), t, closest)
+}
+
+/// Squared distance from `point` to OBB `(pose, he)`, plus closest point in box-local space.
+priv fn px_dist_point_obb_sq(
+    point: [f32; 3],
+    pose: PxTransform,
+    he: [f32; 3],
+) -> (f32, [f32; 3]) {
+    let local = px_pose_transform_inv(pose, point)
+    let clamped = local
+    let sq = 0.0f32
+    for i in 0u64..3u64 {
+        if clamped[i] < -he[i] {
+            let d = clamped[i] + he[i]
+            sq = sq + d * d
+            clamped[i] = -he[i]
+        } else if clamped[i] > he[i] {
+            let d = clamped[i] - he[i]
+            sq = sq + d * d
+            clamped[i] = he[i]
+        }
+    }
+    (sq, clamped)
+}
+
+/// Exact analytical squared distance and closest points between `[p1, q1]` and `[p2, q2]`.
+priv fn px_dist_segment_segment_sq(
+    p1: [f32; 3],
+    q1: [f32; 3],
+    p2: [f32; 3],
+    q2: [f32; 3],
+) -> (f32, [f32; 3], [f32; 3]) {
+    let d1 = px_v3_sub(q1, p1)
+    let d2 = px_v3_sub(q2, p2)
+    let r = px_v3_sub(p1, p2)
+    let a = px_v3_dot(d1, d1)
+    let e = px_v3_dot(d2, d2)
+    let f = px_v3_dot(d2, r)
+
+    let s = 0.0f32
+    let t = 0.0f32
+    if a <= 1.0e-12f32 && e <= 1.0e-12f32 {
+        s = 0.0f32
+        t = 0.0f32
+    } else if a <= 1.0e-12f32 {
+        s = 0.0f32
+        t = f32_clamp(f / e, 0.0f32, 1.0f32)
+    } else {
+        let c = px_v3_dot(d1, r)
+        if e <= 1.0e-12f32 {
+            s = f32_clamp(-c / a, 0.0f32, 1.0f32)
+            t = 0.0f32
+        } else {
+            let b = px_v3_dot(d1, d2)
+            let denom = a * e - b * b
+            s = if std.f32.abs(denom) > 1.0e-12f32 {
+                f32_clamp((b * f - c * e) / denom, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            t = (b * s + f) / e
+            if t < 0.0f32 {
+                t = 0.0f32
+                s = f32_clamp(-c / a, 0.0f32, 1.0f32)
+            } else if t > 1.0f32 {
+                t = 1.0f32
+                s = f32_clamp((b - c) / a, 0.0f32, 1.0f32)
+            }
+        }
+    }
+
+    let c1 = px_v3_add(p1, px_v3_scale(d1, s))
+    let c2 = px_v3_add(p2, px_v3_scale(d2, t))
+    (px_v3_len_sq(px_v3_sub(c1, c2)), c1, c2)
+}
+
+priv fn px_eval_seg_obb_at(
+    a: [f32; 3],
+    d: [f32; 3],
+    he: [f32; 3],
+    t: f32,
+) -> (f32, [f32; 3], [f32; 3]) {
+    let p = px_v3_add(a, px_v3_scale(d, t))
+    let clamped = p
+    let sq = 0.0f32
+    for k in 0u64..3u64 {
+        if clamped[k] < -he[k] {
+            let diff = clamped[k] + he[k]
+            sq = sq + diff * diff
+            clamped[k] = -he[k]
+        } else if clamped[k] > he[k] {
+            let diff = clamped[k] - he[k]
+            sq = sq + diff * diff
+            clamped[k] = he[k]
+        }
+    }
+    (sq, p, clamped)
+}
+
+/// Exact analytical squared distance between world segment `[p0, p1]` and OBB `(pose, he)`.
+priv fn px_dist_segment_obb_sq(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    pose: PxTransform,
+    he: [f32; 3],
+) -> (f32, [f32; 3], [f32; 3]) {
+    let a = px_pose_transform_inv(pose, p0)
+    let b = px_pose_transform_inv(pose, p1)
+    let d = px_v3_sub(b, a)
+
+    let cuts: [f32; 8] = [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let n: u64 = 2u64
+    for k in 0u64..3u64 {
+        if std.f32.abs(d[k]) > 1.0e-12f32 {
+            let bounds: [f32; 2] = [-he[k], he[k]]
+            for bound in bounds {
+                let t = (bound - a[k]) / d[k]
+                if t > 0.0f32 && t < 1.0f32 && n < 8u64 {
+                    cuts[n] = t
+                    n += 1u64
+                }
+            }
+        }
+    }
+    // Insertion sort `cuts[0..n]` by IEEE-754 `total_cmp`.
+    for i in 1u64..n {
+        let key = cuts[i]
+        let j = i
+        while j > 0u64 && px_f32_total_lt(key, cuts[j - 1u64]) {
+            cuts[j] = cuts[j - 1u64]
+            j -= 1u64
+        }
+        cuts[j] = key
+    }
+
+    let (best_sq, best_seg_l, best_box_l) = px_eval_seg_obb_at(a, d, he, 0.0f32)
+    for i in 0u64..(n - 1u64) {
+        let t0 = cuts[i]
+        let t1 = cuts[i + 1u64]
+        if t1 - t0 <= 1.0e-12f32 { continue }
+        let tm = 0.5f32 * (t0 + t1)
+        let pm = px_v3_add(a, px_v3_scale(d, tm))
+        let qa = 0.0f32
+        let qb = 0.0f32
+        for k in 0u64..3u64 {
+            let ck = if pm[k] < -he[k] {
+                -he[k]
+            } else if pm[k] > he[k] {
+                he[k]
+            } else {
+                continue
+            }
+            qa = qa + d[k] * d[k]
+            qb = qb + (a[k] - ck) * d[k]
+        }
+        let mid_t = if qa > 1.0e-12f32 {
+            f32_clamp(-qb / qa, t0, t1)
+        } else {
+            tm
+        }
+        let cands: [f32; 3] = [t0, mid_t, t1]
+        for t in cands {
+            let (sq, sp, bp) = px_eval_seg_obb_at(a, d, he, t)
+            if sq < best_sq {
+                best_sq = sq
+                best_seg_l = sp
+                best_box_l = bp
+            }
+        }
+    }
+
+    (best_sq, px_pose_transform(pose, best_seg_l), px_pose_transform(pose, best_box_l))
+}
+
+// ---------------------------------------------------------------------------
+// Analytic raycast helpers (matching `GuRaycastTests.cpp`)
+// ---------------------------------------------------------------------------
+
+priv fn px_ray_sphere(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    center: [f32; 3],
+    radius: f32,
+) -> Option<(f32, [f32; 3])> {
+    let offset = px_v3_sub(center, origin)
+    let off2 = px_v3_len_sq(offset)
+    let r2 = radius * radius
+    if off2 <= r2 {
+        return .Some((0.0f32, origin))
+    }
+    let ray_dist = px_v3_dot(dir, offset)
+    if ray_dist <= 0.0f32 || (ray_dist - max_dist) > radius {
+        return .None
+    }
+    let disc = r2 - (off2 - ray_dist * ray_dist)
+    if disc < 0.0f32 {
+        return .None
+    }
+    let t = f32_max(ray_dist - std.f32.sqrt(disc), 0.0f32)
+    if t > max_dist {
+        return .None
+    }
+    .Some((t, px_v3_add(origin, px_v3_scale(dir, t))))
+}
+
+/// Matches PhysX `Gu::rayAABBIntersect2`. Returns `Some((t, local_impact, axis))`.
+priv fn px_ray_aabb(
+    min_b: [f32; 3],
+    max_b: [f32; 3],
+    origin: [f32; 3],
+    dir: [f32; 3],
+) -> Option<(f32, [f32; 3], u64)> {
+    let eps = 1.0e-5f32
+    let inside = true
+    let max_t: [f32; 3] = [-1.0f32, -1.0f32, -1.0f32]
+    let coord: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    for i in 0u64..3u64 {
+        if origin[i] < min_b[i] {
+            coord[i] = min_b[i]
+            inside = false
+            if dir[i] != 0.0f32 {
+                max_t[i] = (min_b[i] - origin[i]) / dir[i]
+            }
+        } else if origin[i] > max_b[i] {
+            coord[i] = max_b[i]
+            inside = false
+            if dir[i] != 0.0f32 {
+                max_t[i] = (max_b[i] - origin[i]) / dir[i]
+            }
+        }
+    }
+
+    if inside {
+        return .Some((0.0f32, origin, 0u64))
+    }
+
+    let which: u64 = 0u64
+    if max_t[1] > max_t[which] { which = 1u64 }
+    if max_t[2] > max_t[which] { which = 2u64 }
+    let t = max_t[which]
+    if t < 0.0f32 {
+        return .None
+    }
+
+    for i in 0u64..3u64 {
+        if i != which {
+            coord[i] = origin[i] + t * dir[i]
+            if coord[i] < min_b[i] - eps || coord[i] > max_b[i] + eps {
+                return .None
+            }
+        }
+    }
+    .Some((t, coord, which))
+}
+
+/// Ray vs finite capsule `(p0, p1, radius)`. Returns smallest `t in [0, max_dist]`.
+priv fn px_ray_capsule(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    radius: f32,
+) -> Option<f32> {
+    let (start_d2, _, _) = px_dist_point_segment_sq(p0, p1, origin)
+    if start_d2 <= radius * radius {
+        return .Some(0.0f32)
+    }
+
+    let axis = px_v3_sub(p1, p0)
+    let axis_len = px_v3_len(axis)
+    if axis_len <= 1.0e-6f32 {
+        if px_ray_sphere(origin, dir, max_dist, p0, radius) is .Some((t, _)) {
+            return .Some(t)
+        }
+        return .None
+    }
+    let w = px_v3_scale(axis, 1.0f32 / axis_len)
+
+    let u: [f32; 3] = if std.f32.abs(w[0]) >= std.f32.abs(w[1]) {
+        let inv = 1.0f32 / std.f32.sqrt(w[0] * w[0] + w[2] * w[2])
+        [-w[2] * inv, 0.0f32, w[0] * inv]
+    } else {
+        let inv = 1.0f32 / std.f32.sqrt(w[1] * w[1] + w[2] * w[2])
+        [0.0f32, w[2] * inv, -w[1] * inv]
+    }
+    let v = px_v3_norm_or(px_v3_cross(w, u), [0.0f32, 1.0f32, 0.0f32])
+
+    let d: [f32; 3] = [px_v3_dot(u, dir), px_v3_dot(v, dir), px_v3_dot(w, dir)]
+    let diff = px_v3_sub(origin, p0)
+    let p: [f32; 3] = [px_v3_dot(u, diff), px_v3_dot(v, diff), px_v3_dot(w, diff)]
+    let r2 = radius * radius
+
+    let has_best = false
+    let best_t = 0.0f32
+
+    let qa = d[0] * d[0] + d[1] * d[1]
+    let qb = p[0] * d[0] + p[1] * d[1]
+    let qc = p[0] * p[0] + p[1] * p[1] - r2
+    if qa > 1.0e-12f32 {
+        let disc = qb * qb - qa * qc
+        if disc >= 0.0f32 {
+            let root = std.f32.sqrt(disc)
+            let inv_a = 1.0f32 / qa
+            let roots: [f32; 2] = [(-qb - root) * inv_a, (-qb + root) * inv_a]
+            for t in roots {
+                let z = p[2] + t * d[2]
+                if z >= -1.0e-4f32 && z <= axis_len + 1.0e-4f32 {
+                    if t >= 0.0f32 && t <= max_dist && (!has_best || t < best_t) {
+                        has_best = true
+                        best_t = t
+                    }
+                }
+            }
+        }
+    }
+
+    if px_ray_sphere(origin, dir, max_dist, p0, radius) is .Some((t, _)) {
+        if t >= 0.0f32 && t <= max_dist && (!has_best || t < best_t) {
+            has_best = true
+            best_t = t
+        }
+    }
+    if px_ray_sphere(origin, dir, max_dist, p1, radius) is .Some((t, _)) {
+        if t >= 0.0f32 && t <= max_dist && (!has_best || t < best_t) {
+            has_best = true
+            best_t = t
+        }
+    }
+
+    if has_best { .Some(best_t) } else { .None }
+}
+
+/// Slab-clipped ray interval `[t_enter, t_exit]` against AABB within `[0, max_dist]`.
+priv fn px_ray_aabb_slab(
+    min_b: [f32; 3],
+    max_b: [f32; 3],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> Option<(f32, f32)> {
+    let tmin = 0.0f32
+    let tmax = max_dist
+    for i in 0u64..3u64 {
+        if std.f32.abs(dir[i]) < 1.0e-12f32 {
+            if origin[i] < min_b[i] - 1.0e-5f32 || origin[i] > max_b[i] + 1.0e-5f32 {
+                return .None
+            }
+        } else {
+            let inv = 1.0f32 / dir[i]
+            let t0 = (min_b[i] - origin[i]) * inv
+            let t1 = (max_b[i] - origin[i]) * inv
+            if t0 > t1 {
+                let tmp = t0
+                t0 = t1
+                t1 = tmp
+            }
+            tmin = f32_max(tmin, t0)
+            tmax = f32_min(tmax, t1)
+            if tmin > tmax + 1.0e-5f32 {
+                return .None
+            }
+        }
+    }
+    .Some((f32_max(tmin, 0.0f32), f32_min(tmax, max_dist)))
+}
+
+/// Exact Moller-Trumbore ray-triangle intersection.
+priv fn px_ray_triangle(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    double_sided: bool,
+) -> Option<PxRayTriHit> {
+    let e1 = px_v3_sub(v1, v0)
+    let e2 = px_v3_sub(v2, v0)
+    let pvec = px_v3_cross(dir, e2)
+    let det = px_v3_dot(e1, pvec)
+    if double_sided {
+        if std.f32.abs(det) <= 1.0e-9f32 { return .None }
+    } else if det <= 1.0e-9f32 {
+        return .None
+    }
+    let inv_det = 1.0f32 / det
+    let tvec = px_v3_sub(origin, v0)
+    let u = px_v3_dot(tvec, pvec) * inv_det
+    if u < -1.0e-6f32 || u > 1.0f32 + 1.0e-6f32 {
+        return .None
+    }
+    let qvec = px_v3_cross(tvec, e1)
+    let v = px_v3_dot(dir, qvec) * inv_det
+    if v < -1.0e-6f32 || u + v > 1.0f32 + 1.0e-6f32 {
+        return .None
+    }
+    let t = px_v3_dot(e2, qvec) * inv_det
+    if t < 0.0f32 || t > max_dist {
+        return .None
+    }
+    let uc = f32_clamp(u, 0.0f32, 1.0f32)
+    let vc = f32_clamp(v, 0.0f32, 1.0f32 - uc)
+    let n = px_v3_norm_or(px_v3_cross(e1, e2), px_v3_neg(dir))
+    if det < 0.0f32 {
+        n = px_v3_neg(n)
+    }
+    .Some(PxRayTriHit { t, u: uc, v: vc, normal: n })
+}
+
+// ---------------------------------------------------------------------------
+// Analytic overlap & MTD helpers (matching `GuOverlapTests.cpp` & `GuMTD.cpp`)
+// ---------------------------------------------------------------------------
+
+priv fn px_project_obb(
+    axes: [[f32; 3]; 3],
+    center: [f32; 3],
+    he: [f32; 3],
+    axis: [f32; 3],
+) -> (f32, f32) {
+    let c = px_v3_dot(center, axis)
+    let r = px_obb_projected_radius(axes, he, axis)
+    (c - r, c + r)
+}
+
+priv fn px_overlap_obb_obb(
+    pose0: PxTransform,
+    e0: [f32; 3],
+    pose1: PxTransform,
+    e1: [f32; 3],
+) -> bool {
+    let r0 = px_quat_basis(pose0.q)
+    let r1 = px_quat_basis(pose1.q)
+    let v = px_v3_sub(pose1.p, pose0.p)
+    let t_vec: [f32; 3] = [px_v3_dot(v, r0[0]), px_v3_dot(v, r0[1]), px_v3_dot(v, r0[2])]
+
+    let z = px_v3_zero()
+    let rm: [[f32; 3]; 3] = [z, z, z]
+    let fr: [[f32; 3]; 3] = [z, z, z]
+    for i in 0u64..3u64 {
+        for k in 0u64..3u64 {
+            let rv = px_v3_dot(r0[i], r1[k])
+            rm[i][k] = rv
+            fr[i][k] = 1.0e-6f32 + std.f32.abs(rv)
+        }
+    }
+
+    for i in 0u64..3u64 {
+        let ra = e0[i]
+        let rb = e1[0] * fr[i][0] + e1[1] * fr[i][1] + e1[2] * fr[i][2]
+        if std.f32.abs(t_vec[i]) > ra + rb { return false }
+    }
+    for k in 0u64..3u64 {
+        let ra = e0[0] * fr[0][k] + e0[1] * fr[1][k] + e0[2] * fr[2][k]
+        let rb = e1[k]
+        let t = std.f32.abs(t_vec[0] * rm[0][k] + t_vec[1] * rm[1][k] + t_vec[2] * rm[2][k])
+        if t > ra + rb { return false }
+    }
+
+    for i in 0u64..3u64 {
+        let i1 = (i + 1u64) % 3u64
+        let i2 = (i + 2u64) % 3u64
+        for k in 0u64..3u64 {
+            let k1 = (k + 1u64) % 3u64
+            let k2 = (k + 2u64) % 3u64
+            let ra = e0[i1] * fr[i2][k] + e0[i2] * fr[i1][k]
+            let rb = e1[k1] * fr[i][k2] + e1[k2] * fr[i][k1]
+            let t = std.f32.abs(t_vec[i2] * rm[i1][k] - t_vec[i1] * rm[i2][k])
+            if t > ra + rb { return false }
+        }
+    }
+    true
+}
+
+priv fn px_overlap_analytic(
+    g0: PxAnalyticGeom,
+    p0: PxTransform,
+    g1: PxAnalyticGeom,
+    p1: PxTransform,
+) -> bool {
+    if px_analytic_type_ord(g0) > px_analytic_type_ord(g1) {
+        return px_overlap_analytic(g1, p1, g0, p0)
+    }
+    match g0 {
+        .Sphere { radius: r0 } => match g1 {
+            .Sphere { radius: r1 } => {
+                let r = r0 + r1
+                px_v3_len_sq(px_v3_sub(p1.p, p0.p)) <= r * r
+            }
+            .Plane => px_world_plane_distance(px_world_plane_from_pose(p1), p0.p) <= r0
+            .Capsule { radius: r1, half_height } => {
+                let (c0, c1) = px_capsule_segment(p1, half_height)
+                let (d2, _, _) = px_dist_point_segment_sq(c0, c1, p0.p)
+                let r = r0 + r1
+                d2 <= r * r
+            }
+            .BoxGeom { half_extents } => {
+                let (d2, _) = px_dist_point_obb_sq(p0.p, p1, half_extents)
+                d2 <= r0 * r0
+            }
+        }
+        .Plane => match g1 {
+            .Plane => false
+            .Capsule { radius, half_height } => {
+                let pl = px_world_plane_from_pose(p0)
+                let (c0, c1) = px_capsule_segment(p1, half_height)
+                px_world_plane_distance(pl, c0) <= radius || px_world_plane_distance(pl, c1) <= radius
+            }
+            .BoxGeom { half_extents } => {
+                let pl = px_world_plane_from_pose(p0)
+                let axes = px_quat_basis(p1.q)
+                px_world_plane_distance(pl, p1.p) <= px_obb_projected_radius(axes, half_extents, pl.n)
+            }
+            _ => false
+        }
+        .Capsule { radius: r0, half_height: h0 } => match g1 {
+            .Capsule { radius: r1, half_height: h1 } => {
+                let (a0, a1) = px_capsule_segment(p0, h0)
+                let (b0, b1) = px_capsule_segment(p1, h1)
+                let (d2, _, _) = px_dist_segment_segment_sq(a0, a1, b0, b1)
+                let r = r0 + r1
+                d2 <= r * r
+            }
+            .BoxGeom { half_extents } => {
+                let (a0, a1) = px_capsule_segment(p0, h0)
+                let (d2, _, _) = px_dist_segment_obb_sq(a0, a1, p1, half_extents)
+                d2 <= r0 * r0
+            }
+            _ => false
+        }
+        .BoxGeom { half_extents: e0 } => match g1 {
+            .BoxGeom { half_extents: e1 } => px_overlap_obb_obb(p0, e0, p1, e1)
+            _ => false
+        }
+    }
+}
+
+priv fn px_sat_test_cap_obb(
+    c0: [f32; 3],
+    c1: [f32; 3],
+    radius: f32,
+    axes: [[f32; 3]; 3],
+    box_p: [f32; 3],
+    he: [f32; 3],
+    axis: [f32; 3],
+    mut best: PxSatBest,
+) -> bool {
+    let min0 = px_v3_dot(c0, axis)
+    let max0 = px_v3_dot(c1, axis)
+    if min0 > max0 {
+        let tmp = min0
+        min0 = max0
+        max0 = tmp
+    }
+    min0 = min0 - radius
+    max0 = max0 + radius
+    let (min1, max1) = px_project_obb(axes, box_p, he, axis)
+    if max0 < min1 || max1 < min0 {
+        return false
+    }
+    let depth = f32_min(max0 - min1, max1 - min0)
+    if depth < best.depth {
+        best.depth = depth
+        best.axis = axis
+    }
+    true
+}
+
+priv fn px_sat_test_obb_obb(
+    axes0: [[f32; 3]; 3],
+    p0: [f32; 3],
+    e0: [f32; 3],
+    axes1: [[f32; 3]; 3],
+    p1: [f32; 3],
+    e1: [f32; 3],
+    axis: [f32; 3],
+    mut best: PxSatBest,
+) -> bool {
+    let (min0, max0) = px_project_obb(axes0, p0, e0, axis)
+    let (min1, max1) = px_project_obb(axes1, p1, e1, axis)
+    if max0 < min1 || max1 < min0 {
+        return false
+    }
+    let depth = f32_min(max0 - min1, max1 - min0)
+    if depth < best.depth {
+        best.depth = depth
+        best.axis = axis
+    }
+    true
+}
+
+/// Computes `(mtd_direction, depth)` pushing `g0` out of `g1` (matches `GuMTD.cpp`).
+priv fn px_compute_penetration_analytic(
+    g0: PxAnalyticGeom,
+    p0: PxTransform,
+    g1: PxAnalyticGeom,
+    p1: PxTransform,
+) -> Option<([f32; 3], f32)> {
+    if px_analytic_type_ord(g0) > px_analytic_type_ord(g1) {
+        let .Some((dir, depth)) = px_compute_penetration_analytic(g1, p1, g0, p0) else {
+            return .None
+        }
+        return .Some((px_v3_neg(dir), depth))
+    }
+    match g0 {
+        .Sphere { radius: r0 } => match g1 {
+            .Sphere { radius: r1 } => {
+                let delta = px_v3_sub(p0.p, p1.p)
+                let d2 = px_v3_len_sq(delta)
+                let rsum = r0 + r1
+                if d2 > rsum * rsum { return .None }
+                let d = std.f32.sqrt(d2)
+                let dir = px_v3_norm_or(delta, [1.0f32, 0.0f32, 0.0f32])
+                .Some((dir, f32_max(rsum - d, 0.0f32)))
+            }
+            .Plane => {
+                let pl = px_world_plane_from_pose(p1)
+                let d = px_world_plane_distance(pl, p0.p)
+                if d > r0 { return .None }
+                .Some((pl.n, f32_max(r0 - d, 0.0f32)))
+            }
+            .Capsule { radius: r1, half_height } => {
+                let (c0, c1) = px_capsule_segment(p1, half_height)
+                let (d2, _, closest) = px_dist_point_segment_sq(c0, c1, p0.p)
+                let rsum = r0 + r1
+                if d2 > rsum * rsum { return .None }
+                let normal = px_v3_sub(p0.p, closest)
+                let d = std.f32.sqrt(d2)
+                let dir = px_v3_norm_or(normal, [1.0f32, 0.0f32, 0.0f32])
+                .Some((dir, f32_max(rsum - d, 0.0f32)))
+            }
+            .BoxGeom { half_extents: he } => {
+                let delta = px_v3_sub(p0.p, p1.p)
+                let local = px_quat_rotate_inv(p1.q, delta)
+                let clamped = local
+                let outside = false
+                for i in 0u64..3u64 {
+                    if clamped[i] < -he[i] {
+                        outside = true
+                        clamped[i] = -he[i]
+                    } else if clamped[i] > he[i] {
+                        outside = true
+                        clamped[i] = he[i]
+                    }
+                }
+                if outside {
+                    let pt_rel = px_quat_rotate(p1.q, clamped)
+                    let normal = px_v3_sub(delta, pt_rel)
+                    let d2 = px_v3_len_sq(normal)
+                    if d2 > r0 * r0 { return .None }
+                    let d = std.f32.sqrt(d2)
+                    let dir = px_v3_norm_or(normal, [1.0f32, 0.0f32, 0.0f32])
+                    .Some((dir, f32_max(r0 - d, 0.0f32)))
+                } else {
+                    let best_ax: u64 = 0u64
+                    let best_dist = he[0] - std.f32.abs(local[0])
+                    for i in 1u64..3u64 {
+                        let dist = he[i] - std.f32.abs(local[i])
+                        if dist < best_dist {
+                            best_dist = dist
+                            best_ax = i
+                        }
+                    }
+                    let loc_norm = px_v3_zero()
+                    loc_norm[best_ax] = if local[best_ax] >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    let dir = px_quat_rotate(p1.q, loc_norm)
+                    .Some((dir, f32_max(best_dist + r0, 0.0f32)))
+                }
+            }
+        }
+        .Plane => match g1 {
+            .Plane => .None
+            .Capsule { radius, half_height } => {
+                let pl = px_world_plane_from_pose(p0)
+                let (c0, c1) = px_capsule_segment(p1, half_height)
+                let dmin = f32_min(px_world_plane_distance(pl, c0), px_world_plane_distance(pl, c1)) - radius
+                if dmin > 0.0f32 { return .None }
+                .Some((px_v3_neg(pl.n), f32_max(-dmin, 0.0f32)))
+            }
+            .BoxGeom { half_extents } => {
+                let pl = px_world_plane_from_pose(p0)
+                let axes = px_quat_basis(p1.q)
+                let dmin = px_world_plane_distance(pl, p1.p) - px_obb_projected_radius(axes, half_extents, pl.n)
+                if dmin > 0.0f32 { return .None }
+                .Some((px_v3_neg(pl.n), f32_max(-dmin, 0.0f32)))
+            }
+            _ => .None
+        }
+        .Capsule { radius: r0, half_height: h0 } => match g1 {
+            .Capsule { radius: r1, half_height: h1 } => {
+                let (a0, a1) = px_capsule_segment(p0, h0)
+                let (b0, b1) = px_capsule_segment(p1, h1)
+                let (d2, ca, cb) = px_dist_segment_segment_sq(a0, a1, b0, b1)
+                let rsum = r0 + r1
+                if d2 > rsum * rsum { return .None }
+                let d = std.f32.sqrt(d2)
+                let dir = px_v3_norm_or(px_v3_sub(ca, cb), [1.0f32, 0.0f32, 0.0f32])
+                .Some((dir, f32_max(rsum - d, 0.0f32)))
+            }
+            .BoxGeom { half_extents: he } => {
+                let (c0, c1) = px_capsule_segment(p0, h0)
+                let (d2, on_seg, on_box) = px_dist_segment_obb_sq(c0, c1, p1, he)
+                if d2 > r0 * r0 { return .None }
+                if d2 > 1.0e-12f32 {
+                    let d = std.f32.sqrt(d2)
+                    let dir = px_v3_norm_or(px_v3_sub(on_seg, on_box), [1.0f32, 0.0f32, 0.0f32])
+                    return .Some((dir, f32_max(r0 - d, 0.0f32)))
+                }
+                let axes = px_quat_basis(p1.q)
+                let cap_axis = px_v3_norm_or(px_v3_sub(c1, c0), axes[0])
+                let best = PxSatBest { depth: f32_max_val(), axis: axes[0] }
+                for i in 0u64..3u64 {
+                    if !px_sat_test_cap_obb(c0, c1, r0, axes, p1.p, he, axes[i], mut best) {
+                        return .None
+                    }
+                }
+                for i in 0u64..3u64 {
+                    let cross = px_v3_cross(cap_axis, axes[i])
+                    let cl2 = px_v3_len_sq(cross)
+                    if cl2 > 1.0e-10f32 {
+                        let ax = px_v3_scale(cross, 1.0f32 / std.f32.sqrt(cl2))
+                        if !px_sat_test_cap_obb(c0, c1, r0, axes, p1.p, he, ax, mut best) {
+                            return .None
+                        }
+                    }
+                }
+                let out_axis = if px_v3_dot(best.axis, px_v3_sub(p0.p, p1.p)) < 0.0f32 {
+                    px_v3_neg(best.axis)
+                } else {
+                    best.axis
+                }
+                .Some((out_axis, f32_max(best.depth, 0.0f32)))
+            }
+            _ => .None
+        }
+        .BoxGeom { half_extents: e0 } => match g1 {
+            .BoxGeom { half_extents: e1 } => {
+                let axes0 = px_quat_basis(p0.q)
+                let axes1 = px_quat_basis(p1.q)
+                let best = PxSatBest { depth: f32_max_val(), axis: axes0[0] }
+                for i in 0u64..3u64 {
+                    if !px_sat_test_obb_obb(axes0, p0.p, e0, axes1, p1.p, e1, axes0[i], mut best) {
+                        return .None
+                    }
+                }
+                for i in 0u64..3u64 {
+                    if !px_sat_test_obb_obb(axes0, p0.p, e0, axes1, p1.p, e1, axes1[i], mut best) {
+                        return .None
+                    }
+                }
+                for i in 0u64..3u64 {
+                    for k in 0u64..3u64 {
+                        let cross = px_v3_cross(axes0[i], axes1[k])
+                        let cl2 = px_v3_len_sq(cross)
+                        if cl2 > 1.0e-10f32 {
+                            let ax = px_v3_scale(cross, 1.0f32 / std.f32.sqrt(cl2))
+                            if !px_sat_test_obb_obb(axes0, p0.p, e0, axes1, p1.p, e1, ax, mut best) {
+                                return .None
+                            }
+                        }
+                    }
+                }
+                let out_axis = if px_v3_dot(best.axis, px_v3_sub(p0.p, p1.p)) < 0.0f32 {
+                    px_v3_neg(best.axis)
+                } else {
+                    best.axis
+                }
+                .Some((out_axis, f32_max(best.depth, 0.0f32)))
+            }
+            _ => .None
+        }
+    }
+}

@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cabinet.rs (FCI engine, lines 1725-2462;
+// derived from Wine 11.23 / 12.0-rc2 dlls/cabinet/fci.c, LGPL-2.1-or-later).
+// Implements the 4 missing `cabinet.dll` FCI exports (`FCIAddFile` ord 11,
+// `FCIFlushFolder` ord 12, `FCIFlushCabinet` ord 13, `FCIDestroy` ord 14) plus
+// an unregistered helper `cab_fci_create` (`FCICreate` ord 10 is already
+// registered by `win32-cabinet`, so this package intentionally skips registering
+// it to keep 0 overlap).
+
+namespace win32_t3_middleware_1
+
+pub const FCIERR_NONE: i32 = 0
+pub const FCIERR_OPEN_SRC: i32 = 1
+pub const FCIERR_READ_SRC: i32 = 2
+pub const FCIERR_ALLOC_FAIL: i32 = 3
+pub const FCIERR_BAD_COMPR_TYPE: i32 = 5
+pub const FCIERR_CAB_FILE: i32 = 6
+pub const FCIERR_USER_ABORT: i32 = 7
+pub const FCIERR_MCI_FAIL: i32 = 8
+
+pub const FCI_STATUS_FILE: u64 = 0u64
+pub const FCI_STATUS_FOLDER: u64 = 1u64
+pub const FCI_STATUS_CABINET: u64 = 2u64
+
+priv const MSVC_O_RDWR_CREAT_TRUNC_BIN: u64 = 0x8302u64
+priv const MSVC_S_IREAD_IWRITE: u64 = 0x0180u64
+priv const FCI_SEEK_SET: u64 = 0u64
+
+// Win64 `CCAB` struct offsets (804 bytes)
+priv const CCAB_SIZE: u64 = 804u64
+priv const CCAB_OFF_FOLDER_THRESH: u64 = 4u64
+priv const CCAB_OFF_RESV_HDR: u64 = 8u64
+priv const CCAB_OFF_RESV_FOL: u64 = 12u64
+priv const CCAB_OFF_RESV_DAT: u64 = 16u64
+priv const CCAB_OFF_ICAB: u64 = 20u64
+priv const CCAB_OFF_SETID: u64 = 32u64
+priv const CCAB_OFF_SZDISK: u64 = 34u64
+priv const CCAB_OFF_SZCAB: u64 = 290u64
+priv const CCAB_OFF_SZCABPATH: u64 = 546u64
+
+pub struct FciDataBlock {
+    pub compressed: Vec<u8>
+    pub uncompressed_len: u16
+}
+
+pub struct FciFileEntry {
+    pub name: str
+    pub size: u32
+    pub offset_in_folder: u32
+    pub folder_idx: u16
+    pub date: u16
+    pub time: u16
+    pub attribs: u16
+}
+
+pub struct FciCompletedFolder {
+    pub comp_type: u16
+    pub files: Vec<FciFileEntry>
+    pub blocks: Vec<FciDataBlock>
+}
+
+pub struct FciContext {
+    pub perf: u64
+    pub fileplaced: u64
+    pub free_fn: u64
+    pub open_fn: u64
+    pub read_fn: u64
+    pub write_fn: u64
+    pub close_fn: u64
+    pub seek_fn: u64
+    pub delete_fn: u64
+    pub gettemp_fn: u64
+    pub ccab_raw: Vec<u8>
+    pub pccab: u64
+    pub pv: u64
+    pub comp_type: u16
+    pub uncomp_buf: Vec<u8>
+    pub folder_uncomp_bytes: u32
+    pub folder_comp_bytes: u32
+    pub pending_blocks: Vec<FciDataBlock>
+    pub pending_files: Vec<FciFileEntry>
+    pub completed_folders: Vec<FciCompletedFolder>
+    pub prev_cab: Option<str>
+    pub prev_disk: Option<str>
+}
+
+priv fn ccab_str(raw: [u8], off: u64, cap: u64) -> str {
+    let end: u64 = 0u64
+    while end < cap && off + end < raw.len() {
+        if raw[off + end] == 0u8 { break }
+        end += 1u64
+    }
+    std.text.from_utf8_lossy(raw[off..off + end])
+}
+
+priv fn fci_set_error(perf: u64, oper: i32, err_type: i32) needs { port_guest_mem.GuestMemSys } {
+    cab_write_erf(perf, oper, err_type, WIN32_TRUE)
+    if err_type != 0 {
+        set_last_error(err_type.cast_unsigned())
+    }
+}
+
+priv fn fci_call_status(ctx: FciContext, status_fn: u64, ty: u64, cb1: u32, cb2: u32) -> i32 needs { Middleware1Host } {
+    if status_fn == 0u64 { return 0 }
+    let .Some(rv) = Middleware1Host.call_guest8(
+        status_fn, ty, cb1.to_u64(), cb2.to_u64(), ctx.pv, 0u64, 0u64, 0u64, 0u64,
+    ) else {
+        return -1
+    }
+    low_u32(rv).cast_signed()
+}
+
+priv fn fci_call_file_placed(
+    mut st: Middleware1State,
+    ctx: FciContext,
+    name: str,
+    size: u32,
+) needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if ctx.fileplaced == 0u64 { return }
+    let nraw = std.bytes.of_str(name)
+    let buf_va = heap_alloc(mut st, CCAB_SIZE + nraw.len() + 1u64)
+    if buf_va == 0u64 { return }
+    let _ = guest_wr_bytes_raw(buf_va, ctx.ccab_raw.view_of())
+    let name_va = buf_va + CCAB_SIZE
+    if nraw.len() > 0u64 { let _ = guest_wr_bytes_raw(name_va, nraw.view_of()) }
+    let _ = guest_wr_u8(name_va + nraw.len(), 0u8)
+    let _ = Middleware1Host.call_guest8(
+        ctx.fileplaced, buf_va, name_va, size.to_u64(), 0u64, ctx.pv, 0u64, 0u64, 0u64,
+    )
+    heap_free(mut st, buf_va)
+}
+
+priv fn fci_flush_uncomp_chunk(
+    mut ctx: FciContext,
+    status_fn: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if ctx.uncomp_buf.len() == 0u64 { return true }
+    let uncomp_len = ctx.uncomp_buf.len().to_u16()
+    let raw = std.mem.replace(mut ctx.uncomp_buf, [])
+    let compressed = match ctx.comp_type & TCOMP_MASK_TYPE {
+        TCOMP_TYPE_NONE => move raw
+        TCOMP_TYPE_MSZIP => {
+            let .Some(c) = mszip_compress_block(raw.view_of()) else {
+                fci_set_error(ctx.perf, FCIERR_MCI_FAIL, 0)
+                return false
+            }
+            move c
+        }
+        _ => {
+            fci_set_error(ctx.perf, FCIERR_BAD_COMPR_TYPE, 0)
+            return false
+        }
+    }
+    let comp_len = compressed.len().to_u32()
+    ctx.folder_comp_bytes = wrap_add_u32(ctx.folder_comp_bytes, comp_len)
+    ctx.pending_blocks.push(FciDataBlock { compressed: move compressed, uncompressed_len: uncomp_len })
+    if fci_call_status(ctx, status_fn, FCI_STATUS_FILE, comp_len, uncomp_len.to_u32()) == -1 {
+        fci_set_error(ctx.perf, FCIERR_USER_ABORT, 0)
+        return false
+    }
+    true
+}
+
+priv fn fci_flush_folder_impl(
+    mut st: Middleware1State,
+    mut ctx: FciContext,
+    status_fn: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if ctx.pending_files.len() == 0u64 && ctx.uncomp_buf.len() == 0u64 && ctx.pending_blocks.len() == 0u64 {
+        return true
+    }
+    if !fci_flush_uncomp_chunk(mut ctx, status_fn) { return false }
+    let folder_idx = ctx.completed_folders.len().to_u16()
+    let files = std.mem.replace(mut ctx.pending_files, [])
+    let blocks = std.mem.replace(mut ctx.pending_blocks, [])
+    for f in mut files {
+        f.folder_idx = folder_idx
+        fci_call_file_placed(mut st, ctx, f.name, f.size)
+    }
+    let total_comp: u32 = 0u32
+    for i in 0u64..blocks.len() {
+        total_comp = wrap_add_u32(total_comp, blocks[i].compressed.len().to_u32())
+    }
+    if fci_call_status(ctx, status_fn, FCI_STATUS_FOLDER, total_comp, total_comp) == -1 {
+        fci_set_error(ctx.perf, FCIERR_USER_ABORT, 0)
+        return false
+    }
+    ctx.completed_folders.push(FciCompletedFolder { comp_type: ctx.comp_type, files: move files, blocks: move blocks })
+    ctx.folder_uncomp_bytes = 0u32
+    ctx.folder_comp_bytes = 0u32
+    true
+}
+
+priv fn fci_write_cabinet(
+    mut st: Middleware1State,
+    mut ctx: FciContext,
+    f_get_next_cab: bool,
+    gnc_fn: u64,
+    status_fn: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    if !fci_flush_folder_impl(mut st, mut ctx, status_fn) { return false }
+    let next_cab_info: Option<(str, str)> = .None
+    if f_get_next_cab && gnc_fn != 0u64 && ctx.pccab != 0u64 {
+        let icab = guest_rd_i32(ctx.pccab + CCAB_OFF_ICAB) ?? 0
+        let _ = guest_wr_i32(ctx.pccab + CCAB_OFF_ICAB, wrap_add_i32(icab, 1))
+        let est: u32 = 0u32
+        for fi in 0u64..ctx.completed_folders.len() {
+            for bi in 0u64..ctx.completed_folders[fi].blocks.len() {
+                est = wrap_add_u32(est, ctx.completed_folders[fi].blocks[bi].compressed.len().to_u32() + 8u32)
+            }
+        }
+        let ok_rv = Middleware1Host.call_guest8(
+            gnc_fn, ctx.pccab, est.to_u64(), ctx.pv, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ) ?? 0u64
+        if low_u32(ok_rv) == 0u32 {
+            fci_set_error(ctx.perf, FCIERR_NONE, ERROR_FUNCTION_FAILED.cast_signed())
+            return false
+        }
+        if guest_rd_bytes_raw(ctx.pccab, CCAB_SIZE) is .Some(upd) {
+            next_cab_info = .Some((
+                ccab_str(upd.view_of(), CCAB_OFF_SZCAB, CB_MAX_CABINET_NAME),
+                ccab_str(upd.view_of(), CCAB_OFF_SZDISK, CB_MAX_DISK_NAME),
+            ))
+        }
+    }
+
+    let raw = ctx.ccab_raw.view_of()
+    let resv_hdr = std.bytes.load_u32_le(raw, CCAB_OFF_RESV_HDR).to_u64()
+    let resv_fol = std.bytes.load_u32_le(raw, CCAB_OFF_RESV_FOL).to_u64()
+    let resv_dat = std.bytes.load_u32_le(raw, CCAB_OFF_RESV_DAT).to_u64()
+    let set_id = std.bytes.load_u16_le(raw, CCAB_OFF_SETID)
+    let i_cab = std.bytes.load_u32_le(raw, CCAB_OFF_ICAB).to_u16()
+    let has_resv = resv_hdr > 0u64 || resv_fol > 0u64 || resv_dat > 0u64
+
+    let flags: u16 = 0u16
+    if ctx.prev_cab.is_some() { flags = flags | CFHEAD_PREV_CABINET }
+    if next_cab_info.is_some() { flags = flags | CFHEAD_NEXT_CABINET }
+    if has_resv { flags = flags | CFHEAD_RESERVE_PRESENT }
+
+    let header_ext = std.bytes.Bytes.new()
+    if has_resv {
+        header_ext.push_u16_le(resv_hdr.to_u16())
+        header_ext.push_byte(resv_fol.to_u8())
+        header_ext.push_byte(resv_dat.to_u8())
+        for _ in 0u64..resv_hdr { header_ext.push_byte(0u8) }
+    }
+    if ctx.prev_cab is .Some(pc) {
+        if ctx.prev_disk is .Some(pd) {
+            header_ext.push_str(pc)
+            header_ext.push_byte(0u8)
+            header_ext.push_str(pd)
+            header_ext.push_byte(0u8)
+        }
+    }
+    if next_cab_info is .Some(ni) {
+        header_ext.push_str(ni.0)
+        header_ext.push_byte(0u8)
+        header_ext.push_str(ni.1)
+        header_ext.push_byte(0u8)
+    }
+
+    let c_folders = ctx.completed_folders.len()
+    let coff_files = CFHEAD_SIZEOF + header_ext.len() + c_folders * (CFFOLD_SIZEOF + resv_fol)
+    let c_files: u64 = 0u64
+    let files_size: u64 = 0u64
+    for fi in 0u64..c_folders {
+        c_files += ctx.completed_folders[fi].files.len()
+        for j in 0u64..ctx.completed_folders[fi].files.len() {
+            files_size += CFFILE_SIZEOF + ctx.completed_folders[fi].files[j].name.len() + 1u64
+        }
+    }
+    let cur_data_off = coff_files + files_size
+    let folder_offsets: Vec<u64> = Vec.with_capacity(c_folders)
+    for fi in 0u64..c_folders {
+        folder_offsets.push(cur_data_off)
+        for bi in 0u64..ctx.completed_folders[fi].blocks.len() {
+            cur_data_off += CFDATA_SIZEOF + resv_dat + ctx.completed_folders[fi].blocks[bi].compressed.len()
+        }
+    }
+    let total_size = cur_data_off
+
+    let cab = std.bytes.Bytes.with_capacity(total_size)
+    cab.push_str("!CAB")
+    cab.push_u32_le(0u32)
+    cab.push_u32_le(low_u32(total_size))
+    cab.push_u32_le(0u32)
+    cab.push_u32_le(low_u32(coff_files))
+    cab.push_u32_le(0u32)
+    cab.push_byte(3u8)
+    cab.push_byte(1u8)
+    cab.push_u16_le(c_folders.to_u16())
+    cab.push_u16_le(c_files.to_u16())
+    cab.push_u16_le(flags)
+    cab.push_u16_le(set_id)
+    cab.push_u16_le(i_cab)
+    cab.push_bytes(header_ext.view_of())
+
+    for fi in 0u64..c_folders {
+        cab.push_u32_le(low_u32(folder_offsets[fi]))
+        cab.push_u16_le(ctx.completed_folders[fi].blocks.len().to_u16())
+        cab.push_u16_le(ctx.completed_folders[fi].comp_type)
+        for _ in 0u64..resv_fol { cab.push_byte(0u8) }
+    }
+    for fi in 0u64..c_folders {
+        for f in ctx.completed_folders[fi].files.view_of() {
+            cab.push_u32_le(f.size)
+            cab.push_u32_le(f.offset_in_folder)
+            cab.push_u16_le(f.folder_idx)
+            cab.push_u16_le(f.date)
+            cab.push_u16_le(f.time)
+            cab.push_u16_le(f.attribs)
+            cab.push_str(f.name)
+            cab.push_byte(0u8)
+        }
+    }
+    for fi in 0u64..c_folders {
+        for blk in ctx.completed_folders[fi].blocks.view_of() {
+            let meta = std.bytes.Bytes.with_capacity(4u64 + resv_dat)
+            meta.push_u16_le(blk.compressed.len().to_u16())
+            meta.push_u16_le(blk.uncompressed_len)
+            for _ in 0u64..resv_dat { meta.push_byte(0u8) }
+            let csum = cab_checksum(meta.view_of(), cab_checksum(blk.compressed.view_of(), 0u32))
+            cab.push_u32_le(csum)
+            cab.push_bytes(meta.view_of())
+            cab.push_bytes(blk.compressed.view_of())
+        }
+    }
+
+    let cab_dir = ccab_str(ctx.ccab_raw.view_of(), CCAB_OFF_SZCABPATH, CB_MAX_CAB_PATH)
+    let cab_file = ccab_str(ctx.ccab_raw.view_of(), CCAB_OFF_SZCAB, CB_MAX_CABINET_NAME)
+    let out_path = "$cab_dir$cab_file"
+    let praw = std.bytes.of_str(out_path)
+    // Layout in scratch: [err:4][magic:4][path_z:praw.len()+1][cab:cab.len()]
+    let scratch_sz = 8u64 + praw.len() + 1u64 + max_u64(cab.len(), 1u64)
+    let sc = heap_alloc(mut st, scratch_sz)
+    if sc == 0u64 {
+        fci_set_error(ctx.perf, FCIERR_ALLOC_FAIL, ERROR_NOT_ENOUGH_MEMORY.cast_signed())
+        return false
+    }
+    let err_va = sc
+    let magic_va = sc + 4u64
+    let path_va = sc + 8u64
+    let data_va = path_va + praw.len() + 1u64
+    let _ = guest_wr_bytes_raw(magic_va, ['M', 'S', 'C', 'F'])
+    if praw.len() > 0u64 { let _ = guest_wr_bytes_raw(path_va, praw.view_of()) }
+    let _ = guest_wr_u8(path_va + praw.len(), 0u8)
+    let _ = guest_wr_bytes_raw(data_va, cab.view_of())
+
+    let hf_opt = Middleware1Host.call_guest8(
+        ctx.open_fn, path_va, MSVC_O_RDWR_CREAT_TRUNC_BIN, MSVC_S_IREAD_IWRITE, err_va, ctx.pv, 0u64, 0u64, 0u64,
+    )
+    let hf = hf_opt ?? INVALID_HANDLE_VA
+    if hf == INVALID_HANDLE_VA {
+        let e = guest_rd_i32(err_va) ?? 0
+        heap_free(mut st, sc)
+        fci_set_error(ctx.perf, FCIERR_CAB_FILE, e)
+        return false
+    }
+    let wr_rv = Middleware1Host.call_guest8(
+        ctx.write_fn, hf, data_va, cab.len(), err_va, ctx.pv, 0u64, 0u64, 0u64,
+    ) ?? 0u64
+    let wrote_ok = low_u32(wr_rv).to_u64() == cab.len()
+    let finalized = if wrote_ok {
+        let sk_rv = Middleware1Host.call_guest8(
+            ctx.seek_fn, hf, 0u64, FCI_SEEK_SET, err_va, ctx.pv, 0u64, 0u64, 0u64,
+        ) ?? 0xFFFF_FFFFu64
+        if low_u32(sk_rv) == 0u32 {
+            let mw = Middleware1Host.call_guest8(
+                ctx.write_fn, hf, magic_va, 4u64, err_va, ctx.pv, 0u64, 0u64, 0u64,
+            ) ?? 0u64
+            low_u32(mw) == 4u32
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let _ = Middleware1Host.call_guest8(ctx.close_fn, hf, err_va, ctx.pv, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if !finalized {
+        let e = guest_rd_i32(err_va) ?? 0
+        let _ = Middleware1Host.call_guest8(ctx.delete_fn, path_va, err_va, ctx.pv, 0u64, 0u64, 0u64, 0u64, 0u64)
+        heap_free(mut st, sc)
+        fci_set_error(ctx.perf, FCIERR_CAB_FILE, e)
+        return false
+    }
+    heap_free(mut st, sc)
+    ctx.completed_folders = []
+    let _ = fci_call_status(ctx, status_fn, FCI_STATUS_CABINET, low_u32(total_size), low_u32(total_size))
+    if next_cab_info.is_some() && ctx.pccab != 0u64 {
+        ctx.prev_cab = .Some(move cab_file)
+        ctx.prev_disk = .Some(ccab_str(ctx.ccab_raw.view_of(), CCAB_OFF_SZDISK, CB_MAX_DISK_NAME))
+        if guest_rd_bytes_raw(ctx.pccab, CCAB_SIZE) is .Some(upd) {
+            ctx.ccab_raw = move upd
+        }
+    }
+    true
+}
+
+/// Unregistered `FCICreate` helper (not bound by `register_exports` so `0`
+/// overlap with `win32-cabinet`'s `FCICreate` slot).
+pub fn cab_fci_create(
+    mut st: Middleware1State,
+    perf: u64, fileplaced: u64, alloc_fn: u64, free_fn: u64,
+    open_fn: u64, read_fn: u64, write_fn: u64, close_fn: u64,
+    seek_fn: u64, delete_fn: u64, gettemp_fn: u64, pccab: u64, pv: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if perf == 0u64 {
+        set_last_error(ERROR_BAD_ARGUMENTS)
+        return 0u64
+    }
+    if alloc_fn == 0u64 || free_fn == 0u64 || open_fn == 0u64 || read_fn == 0u64
+        || write_fn == 0u64 || close_fn == 0u64 || seek_fn == 0u64 || delete_fn == 0u64
+        || gettemp_fn == 0u64 || pccab == 0u64
+    {
+        fci_set_error(perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        return 0u64
+    }
+    let token = Middleware1Host.call_guest8(alloc_fn, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    if token == 0u64 {
+        fci_set_error(perf, FCIERR_ALLOC_FAIL, ERROR_NOT_ENOUGH_MEMORY.cast_signed())
+        return 0u64
+    }
+    let .Some(ccab_raw) = guest_rd_bytes_raw(pccab, CCAB_SIZE) else {
+        fci_set_error(perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        return 0u64
+    }
+    st.fci_contexts.insert(token, FciContext {
+        perf, fileplaced, free_fn, open_fn, read_fn, write_fn, close_fn, seek_fn, delete_fn, gettemp_fn,
+        ccab_raw: move ccab_raw, pccab, pv, comp_type: TCOMP_TYPE_NONE,
+        uncomp_buf: [], folder_uncomp_bytes: 0u32, folder_comp_bytes: 0u32,
+        pending_blocks: [], pending_files: [], completed_folders: [],
+        prev_cab: .None, prev_disk: .None,
+    })
+    token
+}
+
+priv fn take_fci(mut st: Middleware1State, hfci: u64) -> Option<FciContext> needs { port_guest_mem.GuestMemSys } {
+    if hfci == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let ctx = st.fci_contexts.remove(hfci)
+    if ctx.is_none() { set_last_error(ERROR_INVALID_HANDLE) }
+    ctx
+}
+
+/// `FCIAddFile` (CABINET.11).
+pub fn cab_fci_add_file(
+    mut st: Middleware1State,
+    hfci: u64, src_file_va: u64, file_name_va: u64, f_execute: i32,
+    gnc_fn: u64, status_fn: u64, goi_fn: u64, type_compress: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    let .Some(ctx) = take_fci(mut st, hfci) else { return WIN32_FALSE }
+    if src_file_va == 0u64 || file_name_va == 0u64 || gnc_fn == 0u64 || status_fn == 0u64 || goi_fn == 0u64 {
+        fci_set_error(ctx.perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let dest_name = guest_rd_cstr_opt(file_name_va) ?? ""
+    if dest_name.len() >= CB_MAX_FILENAME {
+        fci_set_error(ctx.perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let comp_kind = type_compress & TCOMP_MASK_TYPE
+    if comp_kind != TCOMP_TYPE_NONE && comp_kind != TCOMP_TYPE_MSZIP {
+        fci_set_error(ctx.perf, FCIERR_BAD_COMPR_TYPE, 0)
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    if comp_kind != ctx.comp_type {
+        if ctx.pending_files.len() > 0u64 && !fci_flush_folder_impl(mut st, mut ctx, status_fn) {
+            st.fci_contexts.insert(hfci, move ctx)
+            return WIN32_FALSE
+        }
+        ctx.comp_type = comp_kind
+    }
+    // Scratch: [date:2][time:2][attribs:2][pad:2][err:4][pad:4][read_buf:CB_MAX_CHUNK]
+    let sc = heap_alloc(mut st, 16u64 + CB_MAX_CHUNK)
+    if sc == 0u64 {
+        fci_set_error(ctx.perf, FCIERR_ALLOC_FAIL, ERROR_NOT_ENOUGH_MEMORY.cast_signed())
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let date_va = sc
+    let time_va = sc + 2u64
+    let attr_va = sc + 4u64
+    let err_va = sc + 8u64
+    let rbuf_va = sc + 16u64
+    let src_hf = Middleware1Host.call_guest8(
+        goi_fn, src_file_va, date_va, time_va, attr_va, err_va, ctx.pv, 0u64, 0u64,
+    ) ?? INVALID_HANDLE_VA
+    if src_hf == INVALID_HANDLE_VA {
+        let e = guest_rd_i32(err_va) ?? 0
+        heap_free(mut st, sc)
+        fci_set_error(ctx.perf, FCIERR_OPEN_SRC, e)
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let date = guest_rd_u16(date_va) ?? 0u16
+    let time = guest_rd_u16(time_va) ?? 0u16
+    let attribs = guest_rd_u16(attr_va) ?? 0u16
+    if f_execute != 0 { attribs = attribs | CFFILE_A_EXEC }
+
+    let offset_in_folder = ctx.folder_uncomp_bytes
+    let file_size: u32 = 0u32
+    let ok = true
+    loop {
+        let space = CB_MAX_CHUNK - ctx.uncomp_buf.len()
+        let n_rv = Middleware1Host.call_guest8(
+            ctx.read_fn, src_hf, rbuf_va, space, err_va, ctx.pv, 0u64, 0u64, 0u64,
+        ) ?? 0xFFFF_FFFFu64
+        let n = low_u32(n_rv)
+        if n == 0u32 { break }
+        if n == 0xFFFF_FFFFu32 || n.to_u64() > space {
+            let e = guest_rd_i32(err_va) ?? 0
+            fci_set_error(ctx.perf, FCIERR_READ_SRC, e)
+            ok = false
+            break
+        }
+        let .Some(chunk) = guest_rd_bytes_raw(rbuf_va, n.to_u64()) else {
+            fci_set_error(ctx.perf, FCIERR_READ_SRC, 0)
+            ok = false
+            break
+        }
+        for i in 0u64..chunk.len() { ctx.uncomp_buf.push(chunk[i]) }
+        file_size = wrap_add_u32(file_size, n)
+        ctx.folder_uncomp_bytes = wrap_add_u32(ctx.folder_uncomp_bytes, n)
+        if ctx.uncomp_buf.len() == CB_MAX_CHUNK && !fci_flush_uncomp_chunk(mut ctx, status_fn) {
+            ok = false
+            break
+        }
+    }
+    let _ = Middleware1Host.call_guest8(ctx.close_fn, src_hf, err_va, ctx.pv, 0u64, 0u64, 0u64, 0u64, 0u64)
+    heap_free(mut st, sc)
+    if ok {
+        ctx.pending_files.push(FciFileEntry {
+            name: move dest_name, size: file_size, offset_in_folder,
+            folder_idx: ctx.completed_folders.len().to_u16(), date, time, attribs,
+        })
+        let thresh = std.bytes.load_u32_le(ctx.ccab_raw.view_of(), CCAB_OFF_FOLDER_THRESH)
+        if thresh > 0u32 && ctx.folder_comp_bytes >= thresh {
+            ok = fci_flush_folder_impl(mut st, mut ctx, status_fn)
+        }
+    }
+    st.fci_contexts.insert(hfci, move ctx)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `FCIFlushFolder` (CABINET.12).
+pub fn cab_fci_flush_folder(
+    mut st: Middleware1State,
+    hfci: u64, gnc_fn: u64, status_fn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    let .Some(ctx) = take_fci(mut st, hfci) else { return WIN32_FALSE }
+    if gnc_fn == 0u64 || status_fn == 0u64 {
+        fci_set_error(ctx.perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let ok = fci_flush_folder_impl(mut st, mut ctx, status_fn)
+    st.fci_contexts.insert(hfci, move ctx)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `FCIFlushCabinet` (CABINET.13).
+pub fn cab_fci_flush_cabinet(
+    mut st: Middleware1State,
+    hfci: u64, f_get_next_cab: i32, gnc_fn: u64, status_fn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, Middleware1Host } {
+    let .Some(ctx) = take_fci(mut st, hfci) else { return WIN32_FALSE }
+    if gnc_fn == 0u64 || status_fn == 0u64 {
+        fci_set_error(ctx.perf, FCIERR_NONE, ERROR_BAD_ARGUMENTS.cast_signed())
+        st.fci_contexts.insert(hfci, move ctx)
+        return WIN32_FALSE
+    }
+    let ok = fci_write_cabinet(mut st, mut ctx, f_get_next_cab != 0, gnc_fn, status_fn)
+    st.fci_contexts.insert(hfci, move ctx)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `FCIDestroy` (CABINET.14).
+pub fn cab_fci_destroy(
+    mut st: Middleware1State,
+    hfci: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(ctx) = take_fci(mut st, hfci) else { return WIN32_FALSE }
+    let _ = Middleware1Host.call_guest8(ctx.free_fn, hfci, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    WIN32_TRUE
+}

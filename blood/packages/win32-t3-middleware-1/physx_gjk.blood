@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs.
+// Unified convex support mapping, closest-point-on-triangle, GJK simplex
+// reduction, GJK raycast, GJK intersection, Expanding Polytope Algorithm (EPA),
+// segment/OBB-vs-triangle distance/SAT, and convex-mesh point distance.
+
+namespace win32_t3_middleware_1
+
+@derive(Copy)
+priv struct PxEpaFace {
+    i0: u64
+    i1: u64
+    i2: u64
+    normal: [f32; 3]
+    dist: f32
+}
+
+@derive(Copy)
+priv struct PxEdge {
+    u: u64
+    v: u64
+}
+
+@derive(Copy)
+priv struct PxObbTriBest {
+    depth: f32
+    local_dir: [f32; 3]
+}
+
+pub struct PxSimplex {
+    pub verts: [PxSimplexVert; 4]
+    pub len: u64
+}
+
+// ---------------------------------------------------------------------------
+// Unified convex support mapping
+// ---------------------------------------------------------------------------
+
+priv fn px_support_from_analytic(
+    g: PxAnalyticGeom,
+    pose: PxTransform,
+    inflation: f32,
+) -> Option<PxSupportShape> {
+    let geom: PxSupportGeom = match g {
+        .Sphere { radius } => .Sphere { radius }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .BoxGeom { half_extents } => .BoxGeom { half_extents }
+        .Plane => return .None
+    }
+    .Some(PxSupportShape { geom, pose, inflation })
+}
+
+priv fn px_support_from_convex(
+    g: PxConvexGeom,
+    pose: PxTransform,
+    inflation: f32,
+) -> PxSupportShape {
+    let geom: PxSupportGeom = match g {
+        .Sphere { radius } => .Sphere { radius }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .BoxGeom { half_extents } => .BoxGeom { half_extents }
+        .ConvexMesh { cv, scale } => .ConvexMesh { cv, scale }
+    }
+    PxSupportShape { geom, pose, inflation }
+}
+
+priv fn px_support_from_triangle(tri: PxTri) -> PxSupportShape {
+    PxSupportShape {
+        geom: .Triangle { tri }
+        pose: PxTransform {
+            q: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            p: [0.0f32, 0.0f32, 0.0f32]
+        }
+        inflation: 0.0f32
+    }
+}
+
+priv fn px_support_center(shape: PxSupportShape) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    match shape.geom {
+        .Sphere { .. } | .Capsule { .. } | .BoxGeom { .. } => shape.pose.p
+        .ConvexMesh { cv, scale } => px_convex_world_center(cv, scale, shape.pose)
+        .Triangle { tri } => [
+            (tri.v0[0] + tri.v1[0] + tri.v2[0]) / 3.0f32,
+            (tri.v0[1] + tri.v1[1] + tri.v2[1]) / 3.0f32,
+            (tri.v0[2] + tri.v1[2] + tri.v2[2]) / 3.0f32,
+        ]
+    }
+}
+
+priv fn px_support_point(
+    shape: PxSupportShape,
+    dir: [f32; 3],
+) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    let udir = px_v3_norm_or(dir, [1.0f32, 0.0f32, 0.0f32])
+    match shape.geom {
+        .Sphere { radius } => px_v3_add(shape.pose.p, px_v3_scale(udir, radius + shape.inflation))
+        .Capsule { radius, half_height } => {
+            let (p0, p1) = px_capsule_segment(shape.pose, half_height)
+            let end = if px_v3_dot(p0, dir) >= px_v3_dot(p1, dir) { p0 } else { p1 }
+            px_v3_add(end, px_v3_scale(udir, radius + shape.inflation))
+        }
+        .BoxGeom { half_extents: he } => {
+            let axes = px_quat_basis(shape.pose.q)
+            let sx = if px_v3_dot(axes[0], dir) >= 0.0f32 { he[0] } else { -he[0] }
+            let sy = if px_v3_dot(axes[1], dir) >= 0.0f32 { he[1] } else { -he[1] }
+            let sz = if px_v3_dot(axes[2], dir) >= 0.0f32 { he[2] } else { -he[2] }
+            let corner = px_v3_add(
+                shape.pose.p,
+                px_v3_add(
+                    px_v3_add(px_v3_scale(axes[0], sx), px_v3_scale(axes[1], sy)),
+                    px_v3_scale(axes[2], sz),
+                ),
+            )
+            if shape.inflation > 0.0f32 {
+                px_v3_add(corner, px_v3_scale(udir, shape.inflation))
+            } else {
+                corner
+            }
+        }
+        .ConvexMesh { cv, scale } => {
+            let v = px_convex_support(cv, scale, shape.pose, dir)
+            if shape.inflation > 0.0f32 {
+                px_v3_add(v, px_v3_scale(udir, shape.inflation))
+            } else {
+                v
+            }
+        }
+        .Triangle { tri } => {
+            let d0 = px_v3_dot(tri.v0, dir)
+            let d1 = px_v3_dot(tri.v1, dir)
+            let d2 = px_v3_dot(tri.v2, dir)
+            let v = if d0 >= d1 && d0 >= d2 {
+                tri.v0
+            } else if d1 >= d2 {
+                tri.v1
+            } else {
+                tri.v2
+            }
+            if shape.inflation > 0.0f32 {
+                px_v3_add(v, px_v3_scale(udir, shape.inflation))
+            } else {
+                v
+            }
+        }
+    }
+}
+
+priv fn px_support_diff(
+    shape_a: PxSupportShape,
+    shape_b: PxSupportShape,
+    dir: [f32; 3],
+) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    px_v3_sub(px_support_point(shape_b, dir), px_support_point(shape_a, px_v3_neg(dir)))
+}
+
+// ---------------------------------------------------------------------------
+// Triangle closest point & GJK simplex reduction
+// ---------------------------------------------------------------------------
+
+/// Closest point on triangle `(a, b, c)` to point `p` with barycentric weights.
+priv fn px_closest_point_on_triangle(
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    p: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let ab = px_v3_sub(b, a)
+    let ac = px_v3_sub(c, a)
+    let ap = px_v3_sub(p, a)
+    let d1 = px_v3_dot(ab, ap)
+    let d2 = px_v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32])
+    }
+    let bp = px_v3_sub(p, b)
+    let d3 = px_v3_dot(ab, bp)
+    let d4 = px_v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, [0.0f32, 1.0f32, 0.0f32])
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / (d1 - d3)
+        return (px_v3_add(a, px_v3_scale(ab, v)), [1.0f32 - v, v, 0.0f32])
+    }
+    let cp = px_v3_sub(p, c)
+    let d5 = px_v3_dot(ab, cp)
+    let d6 = px_v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, [0.0f32, 0.0f32, 1.0f32])
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / (d2 - d6)
+        return (px_v3_add(a, px_v3_scale(ac, w)), [1.0f32 - w, 0.0f32, w])
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (px_v3_add(b, px_v3_scale(px_v3_sub(c, b), w)), [0.0f32, 1.0f32 - w, w])
+    }
+    let sum = va + vb + vc
+    if sum <= 1.0e-20f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32])
+    }
+    let denom = 1.0f32 / sum
+    let v = vb * denom
+    let w = vc * denom
+    let u = 1.0f32 - v - w
+    (px_v3_add(a, px_v3_add(px_v3_scale(ab, v), px_v3_scale(ac, w))), [u, v, w])
+}
+
+/// Reduce `verts[0..len]` to minimal sub-simplex closest to `x`.
+priv fn px_reduce_simplex(
+    mut verts: [PxSimplexVert; 4],
+    mut len: u64,
+    x: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    match len {
+        1u64 => (verts[0].c, verts[0].b)
+        2u64 => {
+            let (_, t, closest) = px_dist_point_segment_sq(verts[0].c, verts[1].c, x)
+            let b = px_v3_add(px_v3_scale(verts[0].b, 1.0f32 - t), px_v3_scale(verts[1].b, t))
+            if t <= 0.0f32 {
+                len = 1u64
+            } else if t >= 1.0f32 {
+                verts[0] = verts[1]
+                len = 1u64
+            }
+            (closest, b)
+        }
+        3u64 => {
+            let (closest, w) = px_closest_point_on_triangle(verts[0].c, verts[1].c, verts[2].c, x)
+            let b = px_v3_add(
+                px_v3_add(px_v3_scale(verts[0].b, w[0]), px_v3_scale(verts[1].b, w[1])),
+                px_v3_scale(verts[2].b, w[2]),
+            )
+            let v0 = verts[0]
+            let out: [PxSimplexVert; 4] = [v0, v0, v0, v0]
+            let n: u64 = 0u64
+            for i in 0u64..3u64 {
+                if w[i] > 0.0f32 {
+                    out[n] = verts[i]
+                    n += 1u64
+                }
+            }
+            if n > 0u64 {
+                for i in 0u64..n {
+                    verts[i] = out[i]
+                }
+                len = n
+            }
+            (closest, b)
+        }
+        4u64 => {
+            let faces: [[u64; 3]; 4] = [
+                [0u64, 1u64, 2u64],
+                [0u64, 3u64, 1u64],
+                [0u64, 2u64, 3u64],
+                [1u64, 3u64, 2u64],
+            ]
+            let inside = true
+            let best_d2 = f32_max_val()
+            let best_c = verts[0].c
+            let best_b = verts[0].b
+            let best_face: [u64; 3] = [0u64, 0u64, 0u64]
+            let best_w: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+
+            for fi in 0u64..4u64 {
+                let f = faces[fi]
+                let opp = 6u64 - f[0] - f[1] - f[2]
+                let a = verts[f[0]].c
+                let b = verts[f[1]].c
+                let c = verts[f[2]].c
+                let d = verts[opp].c
+                let n = px_v3_cross(px_v3_sub(b, a), px_v3_sub(c, a))
+                let sign_d = px_v3_dot(px_v3_sub(d, a), n)
+                let sign_x = px_v3_dot(px_v3_sub(x, a), n)
+                if std.f32.abs(sign_d) <= 1.0e-10f32 || sign_d * sign_x < 0.0f32 {
+                    inside = false
+                }
+                let (cp, w) = px_closest_point_on_triangle(a, b, c, x)
+                let d2 = px_v3_len_sq(px_v3_sub(x, cp))
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_c = cp
+                    best_b = px_v3_add(
+                        px_v3_add(
+                            px_v3_scale(verts[f[0]].b, w[0]),
+                            px_v3_scale(verts[f[1]].b, w[1]),
+                        ),
+                        px_v3_scale(verts[f[2]].b, w[2]),
+                    )
+                    best_face = f
+                    best_w = w
+                }
+            }
+            if inside {
+                return (x, best_b)
+            }
+            let v0 = verts[0]
+            let out: [PxSimplexVert; 4] = [v0, v0, v0, v0]
+            let n: u64 = 0u64
+            for i in 0u64..3u64 {
+                if best_w[i] > 0.0f32 {
+                    out[n] = verts[best_face[i]]
+                    n += 1u64
+                }
+            }
+            if n > 0u64 {
+                for i in 0u64..n {
+                    verts[i] = out[i]
+                }
+                len = n
+            }
+            (best_c, best_b)
+        }
+        _ => (px_v3_zero(), px_v3_zero())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GJK raycast, intersection, EPA, and triangle/OBB helpers
+// ---------------------------------------------------------------------------
+
+/// GJK Raycast (sweeps `shape_a` along `unit_dir` up to `max_dist` against `shape_b`).
+/// Returns `Some((distance, normal_out_of_b, point_on_b))` on hit.
+priv fn px_gjk_raycast_convex(
+    shape_a: PxSupportShape,
+    shape_b: PxSupportShape,
+    unit_dir: [f32; 3],
+    max_dist: f32,
+) -> Option<(f32, [f32; 3], [f32; 3])> needs { port_guest_mem.GuestMemSys } {
+    let t = 0.0f32
+    let x = px_v3_zero()
+    let normal = px_v3_neg(unit_dir)
+
+    let center_a = px_support_center(shape_a)
+    let center_b = px_support_center(shape_b)
+    let v = px_v3_sub(center_a, center_b)
+    if px_v3_len_sq(v) < 1.0e-12f32 {
+        v = px_v3_neg(unit_dir)
+    }
+
+    let init_sv = PxSimplexVert { c: px_v3_zero(), b: center_b }
+    let verts: [PxSimplexVert; 4] = [init_sv, init_sv, init_sv, init_sv]
+    let len: u64 = 0u64
+    let last_b = center_b
+
+    for _iter in 0u64..96u64 {
+        let v_len2 = px_v3_len_sq(v)
+        if v_len2 <= 1.0e-8f32 { break }
+        let b_sup = px_support_point(shape_b, v)
+        let a_sup = px_support_point(shape_a, px_v3_neg(v))
+        let p = px_v3_sub(b_sup, a_sup)
+        let w = px_v3_sub(x, p)
+        let v_dot_w = px_v3_dot(v, w)
+
+        if v_dot_w > 1.0e-7f32 {
+            let v_dot_d = px_v3_dot(v, unit_dir)
+            if v_dot_d >= 0.0f32 { return .None }
+            let delta_t = -v_dot_w / v_dot_d
+            t = t + delta_t
+            if t > max_dist { return .None }
+            x = px_v3_scale(unit_dir, t)
+            normal = v
+            verts[0] = PxSimplexVert { c: p, b: b_sup }
+            len = 1u64
+            last_b = b_sup
+            v = px_v3_sub(x, p)
+            continue
+        }
+
+        if v_len2 - v_dot_w <= 1.0e-6f32 * f32_max(v_len2, 1.0f32) {
+            if v_len2 > 1.0e-5f32 { return .None }
+            break
+        }
+
+        if len < 4u64 {
+            verts[len] = PxSimplexVert { c: p, b: b_sup }
+            len += 1u64
+        }
+        let (closest_c, closest_b) = px_reduce_simplex(mut verts, mut len, x)
+        last_b = closest_b
+        v = px_v3_sub(x, closest_c)
+    }
+
+    if px_v3_len_sq(v) > 1.0e-4f32 {
+        return .None
+    }
+
+    let dist = f32_clamp(t, 0.0f32, max_dist)
+    let n = px_v3_norm_or(normal, px_v3_neg(unit_dir))
+    .Some((dist, n, last_b))
+}
+
+/// Exact analytical squared distance + closest points between `[p0, p1]` and `tri`.
+priv fn px_dist_segment_triangle_sq(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    tri: PxTri,
+) -> (f32, [f32; 3], [f32; 3]) {
+    let seg_dir = px_v3_sub(p1, p0)
+    let seg_len = px_v3_len(seg_dir)
+    if seg_len > 1.0e-8f32 {
+        let udir = px_v3_scale(seg_dir, 1.0f32 / seg_len)
+        if px_ray_triangle(p0, udir, seg_len, tri.v0, tri.v1, tri.v2, true) is .Some(rh) {
+            let hit = px_v3_add(p0, px_v3_scale(udir, rh.t))
+            return (0.0f32, hit, hit)
+        }
+    }
+
+    let (cp0, _) = px_closest_point_on_triangle(tri.v0, tri.v1, tri.v2, p0)
+    let best_sq = px_v3_len_sq(px_v3_sub(p0, cp0))
+    let best_seg = p0
+    let best_tri = cp0
+
+    let (cp1, _) = px_closest_point_on_triangle(tri.v0, tri.v1, tri.v2, p1)
+    let d1 = px_v3_len_sq(px_v3_sub(p1, cp1))
+    if d1 < best_sq {
+        best_sq = d1
+        best_seg = p1
+        best_tri = cp1
+    }
+
+    let ea: [[f32; 3]; 3] = [tri.v0, tri.v1, tri.v2]
+    let eb: [[f32; 3]; 3] = [tri.v1, tri.v2, tri.v0]
+    for i in 0u64..3u64 {
+        let (d2, cs, ct) = px_dist_segment_segment_sq(p0, p1, ea[i], eb[i])
+        if d2 < best_sq {
+            best_sq = d2
+            best_seg = cs
+            best_tri = ct
+        }
+    }
+    (best_sq, best_seg, best_tri)
+}
+
+priv fn px_sat_test_obb_tri(
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    he: [f32; 3],
+    axis: [f32; 3],
+    mut best: PxObbTriBest,
+) -> bool {
+    let p0 = px_v3_dot(v0, axis)
+    let p1 = px_v3_dot(v1, axis)
+    let p2 = px_v3_dot(v2, axis)
+    let t_min = f32_min(f32_min(p0, p1), p2)
+    let t_max = f32_max(f32_max(p0, p1), p2)
+    let r = he[0] * std.f32.abs(axis[0]) + he[1] * std.f32.abs(axis[1]) + he[2] * std.f32.abs(axis[2])
+    let b_min = -r
+    let b_max = r
+    let push_pos = t_max - b_min
+    let push_neg = b_max - t_min
+    if push_pos < 0.0f32 || push_neg < 0.0f32 {
+        return false
+    }
+    let depth = if push_pos <= push_neg { push_pos } else { push_neg }
+    let dir = if push_pos <= push_neg { axis } else { px_v3_neg(axis) }
+    if depth < best.depth {
+        best.depth = depth
+        best.local_dir = dir
+    }
+    true
+}
+
+/// Exact 13-axis SAT penetration pushing OBB `(pose, he)` out of world triangle `tri`.
+priv fn px_penetration_obb_triangle(
+    pose: PxTransform,
+    he: [f32; 3],
+    tri: PxTri,
+) -> Option<([f32; 3], f32)> {
+    let v0 = px_pose_transform_inv(pose, tri.v0)
+    let v1 = px_pose_transform_inv(pose, tri.v1)
+    let v2 = px_pose_transform_inv(pose, tri.v2)
+
+    let best = PxObbTriBest {
+        depth: f32_max_val()
+        local_dir: [0.0f32, 1.0f32, 0.0f32]
+    }
+    let box_axes: [[f32; 3]; 3] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    for i in 0u64..3u64 {
+        if !px_sat_test_obb_tri(v0, v1, v2, he, box_axes[i], mut best) {
+            return .None
+        }
+    }
+
+    let edges: [[f32; 3]; 3] = [px_v3_sub(v1, v0), px_v3_sub(v2, v1), px_v3_sub(v0, v2)]
+    let tn = px_v3_cross(edges[0], px_v3_sub(v2, v0))
+    let tn_l2 = px_v3_len_sq(tn)
+    if tn_l2 > 1.0e-12f32 {
+        let ax = px_v3_scale(tn, 1.0f32 / std.f32.sqrt(tn_l2))
+        if !px_sat_test_obb_tri(v0, v1, v2, he, ax, mut best) {
+            return .None
+        }
+    }
+
+    for i in 0u64..3u64 {
+        for k in 0u64..3u64 {
+            let c = px_v3_cross(box_axes[i], edges[k])
+            let cl2 = px_v3_len_sq(c)
+            if cl2 > 1.0e-10f32 {
+                let ax = px_v3_scale(c, 1.0f32 / std.f32.sqrt(cl2))
+                if !px_sat_test_obb_tri(v0, v1, v2, he, ax, mut best) {
+                    return .None
+                }
+            }
+        }
+    }
+
+    .Some((px_quat_rotate(pose.q, best.local_dir), f32_max(best.depth, 0.0f32)))
+}
+
+priv fn px_overlap_obb_triangle(pose: PxTransform, he: [f32; 3], tri: PxTri) -> bool {
+    px_penetration_obb_triangle(pose, he, tri).is_some()
+}
+
+/// GJK intersection test on Minkowski difference `C = shape_b - shape_a`.
+priv fn px_gjk_intersect(
+    shape_a: PxSupportShape,
+    shape_b: PxSupportShape,
+) -> Option<PxSimplex> needs { port_guest_mem.GuestMemSys } {
+    let center_a = px_support_center(shape_a)
+    let center_b = px_support_center(shape_b)
+    let dir = px_v3_sub(center_b, center_a)
+    if px_v3_len_sq(dir) < 1.0e-12f32 {
+        dir = [1.0f32, 0.0f32, 0.0f32]
+    }
+
+    let b0 = px_support_point(shape_b, dir)
+    let a0 = px_support_point(shape_a, px_v3_neg(dir))
+    let p0 = px_v3_sub(b0, a0)
+    let sv0 = PxSimplexVert { c: p0, b: b0 }
+    if px_v3_len_sq(p0) <= 1.0e-10f32 {
+        return .Some(PxSimplex { verts: [sv0, sv0, sv0, sv0], len: 1u64 })
+    }
+
+    let verts: [PxSimplexVert; 4] = [sv0, sv0, sv0, sv0]
+    let len: u64 = 1u64
+    let v = p0
+
+    for _iter in 0u64..64u64 {
+        let v_len2 = px_v3_len_sq(v)
+        if v_len2 <= 1.0e-10f32 {
+            return .Some(PxSimplex { verts, len })
+        }
+        let search = px_v3_neg(v)
+        let b_sup = px_support_point(shape_b, search)
+        let a_sup = px_support_point(shape_a, v)
+        let p = px_v3_sub(b_sup, a_sup)
+
+        if px_v3_dot(p, search) < -1.0e-6f32 {
+            return .None
+        }
+        if v_len2 - px_v3_dot(v, p) <= 1.0e-6f32 * f32_max(v_len2, 1.0f32) {
+            if v_len2 <= 1.0e-8f32 {
+                return .Some(PxSimplex { verts, len })
+            }
+            return .None
+        }
+
+        if len < 4u64 {
+            verts[len] = PxSimplexVert { c: p, b: b_sup }
+            len += 1u64
+        }
+        let (closest, _) = px_reduce_simplex(mut verts, mut len, px_v3_zero())
+        v = closest
+        if len == 4u64 && px_v3_len_sq(v) <= 1.0e-10f32 {
+            return .Some(PxSimplex { verts, len })
+        }
+    }
+
+    if px_v3_len_sq(v) <= 1.0e-6f32 {
+        .Some(PxSimplex { verts, len })
+    } else {
+        .None
+    }
+}
+
+priv fn px_epa_make_face(pts: Vec<[f32; 3]>, a: u64, b: u64, c: u64) -> Option<PxEpaFace> {
+    let raw = px_v3_cross(px_v3_sub(pts[b], pts[a]), px_v3_sub(pts[c], pts[a]))
+    let l2 = px_v3_len_sq(raw)
+    if l2 <= 1.0e-14f32 { return .None }
+    let n = px_v3_scale(raw, 1.0f32 / std.f32.sqrt(l2))
+    let d = px_v3_dot(n, pts[a])
+    .Some(PxEpaFace { i0: a, i1: b, i2: c, normal: n, dist: d })
+}
+
+priv fn px_edges_contains(edges: Vec<PxEdge>, u: u64, v: u64) -> bool {
+    for i in 0u64..edges.len() {
+        if edges[i].u == u && edges[i].v == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn px_epa_min_face(faces: Vec<PxEpaFace>) -> Option<PxEpaFace> {
+    if faces.is_empty() { return .None }
+    let best = faces[0]
+    for i in 1u64..faces.len() {
+        let f = faces[i]
+        if px_f32_total_lt(f.dist, best.dist) {
+            best = f
+        }
+    }
+    .Some(best)
+}
+
+/// Expanding Polytope Algorithm (EPA) on `C = shape_b - shape_a`.
+/// Returns `Some((mtd_dir, depth))` pushing `shape_a` out of `shape_b`.
+priv fn px_gjk_epa_penetration(
+    shape_a: PxSupportShape,
+    shape_b: PxSupportShape,
+) -> Option<([f32; 3], f32)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(simplex) = px_gjk_intersect(shape_a, shape_b) else { return .None }
+
+    let pts: Vec<[f32; 3]> = Vec.with_capacity(64u64)
+    for si in 0u64..simplex.len {
+        let c = simplex.verts[si].c
+        let distinct = for pi in 0u64..pts.len() {
+            if px_v3_len_sq(px_v3_sub(pts[pi], c)) <= 1.0e-10f32 {
+                break false
+            }
+        } else {
+            true
+        }
+        if distinct {
+            pts.push(c)
+        }
+    }
+
+    let cardinals: [[f32; 3]; 6] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+    ]
+    let signs: [f32; 2] = [1.0f32, -1.0f32]
+
+    if pts.is_empty() {
+        pts.push(px_support_diff(shape_a, shape_b, [1.0f32, 0.0f32, 0.0f32]))
+    }
+    if pts.len() == 1u64 {
+        for ci in 0u64..6u64 {
+            let p = px_support_diff(shape_a, shape_b, cardinals[ci])
+            if px_v3_len_sq(px_v3_sub(p, pts[0])) > 1.0e-8f32 {
+                pts.push(p)
+                break
+            }
+        }
+    }
+    if pts.len() == 2u64 {
+        let e = px_v3_sub(pts[1], pts[0])
+        for ci in 0u64..6u64 {
+            let perp = px_v3_cross(e, cardinals[ci])
+            if px_v3_len_sq(perp) <= 1.0e-10f32 { continue }
+            for sign in signs {
+                let p = px_support_diff(shape_a, shape_b, px_v3_scale(perp, sign))
+                let area2 = px_v3_len_sq(px_v3_cross(e, px_v3_sub(p, pts[0])))
+                if area2 > 1.0e-8f32 {
+                    pts.push(p)
+                    break
+                }
+            }
+            if pts.len() == 3u64 { break }
+        }
+    }
+    if pts.len() == 3u64 {
+        let n = px_v3_cross(px_v3_sub(pts[1], pts[0]), px_v3_sub(pts[2], pts[0]))
+        if px_v3_len_sq(n) > 1.0e-12f32 {
+            for sign in signs {
+                let p = px_support_diff(shape_a, shape_b, px_v3_scale(n, sign))
+                let vol = std.f32.abs(px_v3_dot(px_v3_sub(p, pts[0]), n))
+                if vol > 1.0e-7f32 {
+                    pts.push(p)
+                    break
+                }
+            }
+        }
+    }
+
+    if pts.len() < 4u64 {
+        let fallback = px_v3_norm_or(
+            px_v3_sub(px_support_center(shape_a), px_support_center(shape_b)),
+            [0.0f32, 1.0f32, 0.0f32],
+        )
+        return .Some((fallback, 0.0f32))
+    }
+
+    let tet_faces: [[u64; 4]; 4] = [
+        [0u64, 1u64, 2u64, 3u64],
+        [0u64, 3u64, 1u64, 2u64],
+        [0u64, 2u64, 3u64, 1u64],
+        [1u64, 3u64, 2u64, 0u64],
+    ]
+    let faces: Vec<PxEpaFace> = Vec.with_capacity(64u64)
+    for ti in 0u64..4u64 {
+        let tf = tet_faces[ti]
+        let a = tf[0]
+        let b = tf[1]
+        let c = tf[2]
+        let opp = tf[3]
+        let n = px_v3_cross(px_v3_sub(pts[b], pts[a]), px_v3_sub(pts[c], pts[a]))
+        let flip = px_v3_dot(n, px_v3_sub(pts[opp], pts[a])) > 0.0f32
+        let ib = if flip { c } else { b }
+        let ic = if flip { b } else { c }
+        if px_epa_make_face(pts, a, ib, ic) is .Some(f) {
+            faces.push(f)
+        }
+    }
+    if faces.is_empty() {
+        let fallback = px_v3_norm_or(
+            px_v3_sub(px_support_center(shape_a), px_support_center(shape_b)),
+            [0.0f32, 1.0f32, 0.0f32],
+        )
+        return .Some((fallback, 0.0f32))
+    }
+
+    for _iter in 0u64..64u64 {
+        let .Some(best_face) = px_epa_min_face(faces) else { return .None }
+        let p = px_support_diff(shape_a, shape_b, best_face.normal)
+        let d_p = px_v3_dot(p, best_face.normal)
+        if d_p - best_face.dist <= 1.0e-4f32 || pts.len() >= 128u64 {
+            return .Some((best_face.normal, f32_max(best_face.dist, 0.0f32)))
+        }
+
+        let visible_edges: Vec<PxEdge> = []
+        let keep: Vec<PxEpaFace> = Vec.with_capacity(faces.len())
+        let removed_any = false
+        for fi in 0u64..faces.len() {
+            let f = faces[fi]
+            if px_v3_dot(f.normal, px_v3_sub(p, pts[f.i0])) > 1.0e-6f32 {
+                removed_any = true
+                visible_edges.push(PxEdge { u: f.i0, v: f.i1 })
+                visible_edges.push(PxEdge { u: f.i1, v: f.i2 })
+                visible_edges.push(PxEdge { u: f.i2, v: f.i0 })
+            } else {
+                keep.push(f)
+            }
+        }
+        if !removed_any {
+            return .Some((best_face.normal, f32_max(best_face.dist, 0.0f32)))
+        }
+
+        let p_idx = pts.len()
+        pts.push(p)
+        let added: u64 = 0u64
+        for ei in 0u64..visible_edges.len() {
+            let edge = visible_edges[ei]
+            if !px_edges_contains(visible_edges, edge.v, edge.u) {
+                if px_epa_make_face(pts, edge.u, edge.v, p_idx) is .Some(nf) {
+                    keep.push(nf)
+                    added += 1u64
+                }
+            }
+        }
+        if added == 0u64 || keep.is_empty() {
+            return .Some((best_face.normal, f32_max(best_face.dist, 0.0f32)))
+        }
+        faces = keep
+    }
+
+    let .Some(final_face) = px_epa_min_face(faces) else { return .None }
+    .Some((final_face.normal, f32_max(final_face.dist, 0.0f32)))
+}
+
+/// Exact GJK squared distance and closest point from `pt` to a convex hull.
+priv fn px_gjk_point_convex_sq(
+    pt: [f32; 3],
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> (f32, [f32; 3]) needs { port_guest_mem.GuestMemSys } {
+    let first = px_convex_world_vertex(cv, 0u64, scale, pose)
+    let sv0 = PxSimplexVert { c: first, b: first }
+    let verts: [PxSimplexVert; 4] = [sv0, sv0, sv0, sv0]
+    let len: u64 = 1u64
+    let closest = first
+    let v = px_v3_sub(closest, pt)
+
+    for _iter in 0u64..64u64 {
+        let v_len2 = px_v3_len_sq(v)
+        if v_len2 <= 1.0e-12f32 {
+            return (0.0f32, pt)
+        }
+        let s = px_convex_support(cv, scale, pose, px_v3_neg(v))
+        let w = px_v3_sub(s, pt)
+        if v_len2 - px_v3_dot(v, w) <= 1.0e-6f32 * f32_max(v_len2, 1.0f32) {
+            return (v_len2, closest)
+        }
+        if len < 4u64 {
+            verts[len] = PxSimplexVert { c: s, b: s }
+            len += 1u64
+        }
+        let (new_c, _) = px_reduce_simplex(mut verts, mut len, pt)
+        closest = new_c
+        v = px_v3_sub(closest, pt)
+        if len == 4u64 && px_v3_len_sq(v) <= 1.0e-12f32 {
+            return (0.0f32, pt)
+        }
+    }
+    (px_v3_len_sq(v), closest)
+}
+
+/// Exact squared distance and closest point from `pt` to a cooked `ConvexMesh`.
+priv fn px_point_distance_convex_mesh(
+    pt: [f32; 3],
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> Option<(f32, [f32; 3])> needs { port_guest_mem.GuestMemSys } {
+    if !px_convex_has_hull(cv) { return .None }
+    if cv.nb_polys > 0u64 && cv.polygons != 0u64 {
+        let all_inside = true
+        let any_plane = false
+        for i in 0u64..cv.nb_polys {
+            let poly = px_convex_polygon(cv, i)
+            if px_scale_transform_plane_to_world(scale, pose, poly.plane) is .Some(pl) {
+                any_plane = true
+                if px_world_plane_distance(pl, pt) > 1.0e-6f32 {
+                    all_inside = false
+                    break
+                }
+            }
+        }
+        if any_plane && all_inside {
+            return .Some((0.0f32, pt))
+        }
+
+        if cv.index_buf != 0u64 {
+            let best_sq = f32_max_val()
+            let best_cp = pt
+            let tested_any = false
+            for i in 0u64..cv.nb_polys {
+                let poly = px_convex_polygon(cv, i)
+                let count = poly.nb_verts.to_u64()
+                if count < 3u64 { continue }
+                let .Some(i0) = px_convex_poly_vert_index(cv, poly.index_base, 0u64) else {
+                    continue
+                }
+                let v0 = px_convex_world_vertex(cv, i0, scale, pose)
+                for k in 1u64..(count - 1u64) {
+                    let .Some(ik) = px_convex_poly_vert_index(cv, poly.index_base, k) else {
+                        continue
+                    }
+                    let .Some(ik1) = px_convex_poly_vert_index(cv, poly.index_base, k + 1u64) else {
+                        continue
+                    }
+                    let vk = px_convex_world_vertex(cv, ik, scale, pose)
+                    let vk1 = px_convex_world_vertex(cv, ik1, scale, pose)
+                    let (cp, _) = px_closest_point_on_triangle(v0, vk, vk1, pt)
+                    let d2 = px_v3_len_sq(px_v3_sub(pt, cp))
+                    tested_any = true
+                    if d2 < best_sq {
+                        best_sq = d2
+                        best_cp = cp
+                    }
+                }
+            }
+            if tested_any {
+                return .Some((best_sq, best_cp))
+            }
+        }
+    }
+
+    .Some(px_gjk_point_convex_sq(pt, cv, scale, pose))
+}

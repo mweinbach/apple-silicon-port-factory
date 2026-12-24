@@ -1,0 +1,871 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mspatcha.rs (PA19 container parser,
+// applier, and all 16 PatchAPI exports; derived from Wine 11.23
+// dlls/mspatcha/pa19.c and mspatcha_main.c, LGPL-2.1-or-later).
+
+namespace win32_t3_middleware_1
+
+@derive(Copy, Default, Eq)
+priv struct PatchIgnoreRange {
+    offset_old: u32
+    length: u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct PatchRetainRange {
+    offset_old: u32
+    length: u32
+    offset_new: u32
+}
+
+priv struct Pa19InputFile {
+    input_size: u64
+    crc32: u32
+    ignore_ranges: Vec<PatchIgnoreRange>
+    retain_ranges: Vec<PatchRetainRange>
+    stream_start: u64
+    stream_size: u64
+}
+
+priv struct Pa19Header {
+    flags: u32
+    timestamp: u32
+    patched_size: u64
+    patched_crc32: u32
+    files: Vec<Pa19InputFile>
+}
+
+pub struct Pa19ApplyResult {
+    pub data: Vec<u8>
+    pub filetime: Option<u64>
+    pub target_size: u64
+}
+
+priv fn pa_read_u8(buf: [u8], mut pos: u64) -> Result<u8, u32> {
+    if pos >= buf.len() { return .Err(ERROR_PATCH_CORRUPT) }
+    let b = buf[pos]
+    pos += 1u64
+    .Ok(b)
+}
+
+priv fn pa_read_u32(buf: [u8], mut pos: u64) -> Result<u32, u32> {
+    if pos + 4u64 > buf.len() { return .Err(ERROR_PATCH_CORRUPT) }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn pa_read_uvli(buf: [u8], mut pos: u64) -> Result<u64, u32> {
+    if pos >= buf.len() { return .Err(ERROR_PATCH_CORRUPT) }
+    let avail = min_u64(buf.len() - pos, 9u64)
+    let n = (buf[pos] & 0x7Fu8).to_u64()
+    let i: u64 = 1u64
+    while i < avail && buf[pos + i - 1u64] < 0x80u8 {
+        let shift = 7u64 * i
+        if shift < 64u64 {
+            n = sat_add_u64(n, (buf[pos + i] & 0x7Fu8).to_u64() << shift)
+        }
+        i += 1u64
+    }
+    if buf[pos + i - 1u64] < 0x80u8 { return .Err(ERROR_PATCH_CORRUPT) }
+    pos += i
+    .Ok(n)
+}
+
+@overflow(wrap)
+priv fn pa_read_svli(buf: [u8], mut pos: u64) -> Result<i64, u32> {
+    if pos >= buf.len() { return .Err(ERROR_PATCH_CORRUPT) }
+    let avail = min_u64(buf.len() - pos, 9u64)
+    let first = buf[pos]
+    let n = (first & 0x3Fu8).to_i64()
+    let i: u64 = 1u64
+    while i < avail && buf[pos + i - 1u64] < 0x80u8 {
+        let shift = 7u64 * i - 1u64
+        if shift < 63u64 {
+            n += (buf[pos + i] & 0x7Fu8).to_i64() << shift.to_i64()
+        }
+        i += 1u64
+    }
+    if buf[pos + i - 1u64] < 0x80u8 { return .Err(ERROR_PATCH_CORRUPT) }
+    if (first & 0x40u8) != 0u8 { n = -n }
+    pos += i
+    .Ok(n)
+}
+
+priv fn sort_ignore_ranges(mut xs: Vec<PatchIgnoreRange>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].offset_old > key.offset_old {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_retain_ranges(mut xs: Vec<PatchRetainRange>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].offset_old > key.offset_old {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_u64_spans(mut xs: Vec<(u64, u64)>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].0 > key.0 {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn parse_pa19_header(buf: [u8]) -> Result<Pa19Header, u32> {
+    let pos: u64 = 0u64
+    let magic = match pa_read_u32(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if magic != PA19_FILE_MAGIC { return .Err(ERROR_PATCH_CORRUPT) }
+    let flags = match pa_read_u32(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if (flags & PATCH_OPTION_SUPPORTED_FLAGS) != flags { return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED) }
+    if (flags & PATCH_OPTION_EXTRA_FLAGS) != 0u32 {
+        if pa_read_u32(buf, mut pos) is .Err(e) { return .Err(e) }
+    }
+    let timestamp = if (flags & PATCH_OPTION_NO_TIMESTAMP) != 0u32 {
+        match pa_read_u32(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        0u32
+    }
+    if (flags & PATCH_OPTION_NO_REBASE) == 0u32 {
+        if pa_read_uvli(buf, mut pos) is .Err(e) { return .Err(e) }
+    }
+    let patched_size = match pa_read_uvli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let patched_crc32 = match pa_read_u32(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let input_count = match pa_read_u8(buf, mut pos) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if input_count == 0u64 { return .Err(ERROR_PATCH_CORRUPT) }
+
+    let files: Vec<Pa19InputFile> = Vec.with_capacity(input_count)
+    for fileno in 0u64..input_count {
+        let delta = match pa_read_svli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if patched_size > std.i64.MAX.to_u64() { return .Err(ERROR_PATCH_CORRUPT) }
+        let ps_i64 = patched_size.to_i64()
+        if delta > 0i64 && ps_i64 > std.i64.MAX - delta { return .Err(ERROR_PATCH_CORRUPT) }
+        if delta < 0i64 && ps_i64 < std.i64.MIN - delta { return .Err(ERROR_PATCH_CORRUPT) }
+        let input_i64 = ps_i64 + delta
+        if input_i64 < 0i64 { return .Err(ERROR_PATCH_CORRUPT) }
+        let input_size = input_i64.to_u64()
+        let crc32 = match pa_read_u32(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+        let ig_count = match pa_read_u8(buf, mut pos) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let ignore_ranges: Vec<PatchIgnoreRange> = Vec.with_capacity(ig_count)
+        for i in 0u64..ig_count {
+            let off = match pa_read_svli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let len = match pa_read_uvli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if i != 0u64 {
+                let prev = ignore_ranges[i - 1u64]
+                off += prev.offset_old.to_i64() + prev.length.to_i64()
+            }
+            if off < 0i64 || off.to_u64() > input_size || sat_add_u64(off.to_u64(), len) > input_size {
+                return .Err(ERROR_PATCH_CORRUPT)
+            }
+            ignore_ranges.push(PatchIgnoreRange {
+                offset_old: low_u32(off.to_u64()),
+                length: low_u32(len),
+            })
+        }
+
+        let ret_count = match pa_read_u8(buf, mut pos) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let retain_ranges: Vec<PatchRetainRange> = Vec.with_capacity(ret_count)
+        for i in 0u64..ret_count {
+            let off_old = match pa_read_svli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if i != 0u64 {
+                let prev = retain_ranges[i - 1u64]
+                off_old += prev.offset_old.to_i64() + prev.length.to_i64()
+            }
+            let diff_new = match pa_read_svli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let off_new = off_old + diff_new
+            let len = match pa_read_uvli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if off_old < 0i64
+                || off_new < 0i64
+                || sat_add_u64(off_old.to_u64(), len) > input_size
+                || sat_add_u64(off_new.to_u64(), len) > patched_size
+            {
+                return .Err(ERROR_PATCH_CORRUPT)
+            }
+            let rr = PatchRetainRange {
+                offset_old: low_u32(off_old.to_u64()),
+                length: low_u32(len),
+                offset_new: low_u32(off_new.to_u64()),
+            }
+            if fileno != 0u64 {
+                if i >= files[0u64].retain_ranges.len() { return .Err(ERROR_PATCH_CORRUPT) }
+                let first_rr = files[0u64].retain_ranges[i]
+                if first_rr.offset_new != rr.offset_new || first_rr.length != rr.length {
+                    return .Err(ERROR_PATCH_CORRUPT)
+                }
+            }
+            retain_ranges.push(rr)
+        }
+
+        let unknown_count = match pa_read_uvli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if unknown_count != 0u64 { return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED) }
+        let stream_size = match pa_read_uvli(buf, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        files.push(Pa19InputFile {
+            input_size
+            crc32
+            ignore_ranges: move ignore_ranges
+            retain_ranges: move retain_ranges
+            stream_start: 0u64
+            stream_size
+        })
+    }
+
+    for f in mut files {
+        sort_ignore_ranges(mut f.ignore_ranges)
+        sort_retain_ranges(mut f.retain_ranges)
+        f.stream_start = pos
+        pos = sat_add_u64(pos, f.stream_size)
+    }
+
+    let end_with_crc = min_u64(sat_add_u64(pos, 4u64), buf.len())
+    let check_crc = crc32_ieee_update(0u32, buf[0u64..end_with_crc]) ^ 0xFFFF_FFFFu32
+    if check_crc != 0u32 { return .Err(ERROR_PATCH_CORRUPT) }
+
+    .Ok(Pa19Header {
+        flags
+        timestamp
+        patched_size
+        patched_crc32
+        files: move files
+    })
+}
+
+priv fn crc32_with_zeroed_ranges(data: [u8], move spans: Vec<(u64, u64)>) -> u32 {
+    sort_u64_spans(mut spans)
+    let crc: u32 = 0u32
+    let idx: u64 = 0u64
+    let dlen = data.len()
+    for i in 0u64..spans.len() {
+        let s = spans[i].0
+        let e = spans[i].1
+        let start = min_u64(max_u64(s, idx), dlen)
+        let end = min_u64(max_u64(e, start), dlen)
+        if start > idx {
+            crc = crc32_ieee_update(crc, data[idx..start])
+        }
+        if end > start {
+            crc = crc32_ieee_update_zeros(crc, end - start)
+        }
+        idx = end
+    }
+    if idx < dlen {
+        crc = crc32_ieee_update(crc, data[idx..dlen])
+    }
+    crc
+}
+
+priv fn find_matching_old_index(ph: Pa19Header, old_data: [u8]) -> Option<u64> {
+    for i in 0u64..ph.files.len() {
+        if ph.files[i].input_size != old_data.len() { continue }
+        let spans: Vec<(u64, u64)> = []
+        if ph.files[i].stream_size != 0u64 {
+            for j in 0u64..ph.files[i].ignore_ranges.len() {
+                let ig = ph.files[i].ignore_ranges[j]
+                let s = ig.offset_old.to_u64()
+                spans.push((s, sat_add_u64(s, ig.length.to_u64())))
+            }
+        }
+        for j in 0u64..ph.files[i].retain_ranges.len() {
+            let rt = ph.files[i].retain_ranges[j]
+            let s = rt.offset_old.to_u64()
+            spans.push((s, sat_add_u64(s, rt.length.to_u64())))
+        }
+        if crc32_with_zeroed_ranges(old_data, move spans) == ph.files[i].crc32 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn posix_time_to_filetime_u64(ts: u32) -> u64 {
+    let sec_to_unix: u64 = 11_644_473_600u64
+    let ticks_per_sec: u64 = 10_000_000u64
+    sat_mul_u64(ts.to_u64() + sec_to_unix, ticks_per_sec)
+}
+
+/// Apply (or test) a PA19 patch buffer against `old_bytes`. Also called by `msdelta`.
+pub fn apply_pa19_buffers(
+    patch_bytes: [u8],
+    old_bytes: [u8],
+    apply_flags: u32,
+    progress_fn: u64,
+    progress_ctx: u64,
+    test_header_only: bool,
+) -> Result<Pa19ApplyResult, u32> needs { Middleware1Host } {
+    let ph = match parse_pa19_header(patch_bytes) { .Ok(h) => move h, .Err(e) => return .Err(e) }
+    let .Some(fi_idx) = find_matching_old_index(ph, old_bytes) else {
+        return .Err(ERROR_PATCH_WRONG_FILE)
+    }
+    let stream_start = ph.files[fi_idx].stream_start
+    let stream_size = ph.files[fi_idx].stream_size
+    let input_size = ph.files[fi_idx].input_size
+    if stream_size == 0u64 && (apply_flags & APPLY_OPTION_FAIL_IF_EXACT) != 0u32 {
+        return .Err(ERROR_PATCH_NOT_NECESSARY)
+    }
+    let large = (ph.flags & PATCH_OPTION_USE_LZX_LARGE) != 0u32
+    let max_win = if large { LZXD_MAX_LARGE_WINDOW } else { LZXD_MAX_NORMAL_WINDOW }
+    if stream_size != 0u64 && input_size > max_win {
+        return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED)
+    }
+    let filetime: Option<u64> = if (ph.flags & PATCH_OPTION_NO_TIMESTAMP) != 0u32 {
+        .Some(posix_time_to_filetime_u64(ph.timestamp))
+    } else {
+        .None
+    }
+    if test_header_only {
+        return .Ok(Pa19ApplyResult { data: [], filetime, target_size: ph.patched_size })
+    }
+    let .Some(stream_end) = checked_add_u64(stream_start, stream_size) else {
+        return .Err(ERROR_PATCH_NOT_AVAILABLE)
+    }
+    if stream_end > patch_bytes.len() {
+        return .Err(ERROR_PATCH_NOT_AVAILABLE)
+    }
+    let .Some(total_buf) = checked_add_u64(old_bytes.len(), ph.patched_size) else {
+        return .Err(ERROR_OUTOFMEMORY)
+    }
+    if total_buf > MAX_GUEST_BUF_BYTES { return .Err(ERROR_OUTOFMEMORY) }
+    let decode_buf: Vec<u8> = Vec.filled(total_buf, 0u8)
+    for i in 0u64..old_bytes.len() {
+        decode_buf[i] = old_bytes[i]
+    }
+    for j in 0u64..ph.files[fi_idx].ignore_ranges.len() {
+        let ig = ph.files[fi_idx].ignore_ranges[j]
+        let s = ig.offset_old.to_u64()
+        let e = s + ig.length.to_u64()
+        for k in s..e { decode_buf[k] = 0u8 }
+    }
+    for j in 0u64..ph.files[fi_idx].retain_ranges.len() {
+        let rt = ph.files[fi_idx].retain_ranges[j]
+        let s = rt.offset_old.to_u64()
+        let e = s + rt.length.to_u64()
+        for k in s..e { decode_buf[k] = 0u8 }
+    }
+
+    if stream_size != 0u64 {
+        let err = decode_lzxd_stream(
+            patch_bytes[stream_start..stream_end],
+            mut decode_buf.view_of_mut(),
+            old_bytes.len(),
+            ph.patched_size,
+            large,
+            progress_fn,
+            progress_ctx,
+        )
+        if err != ERROR_SUCCESS { return .Err(err) }
+    } else if input_size == ph.patched_size {
+        for i in 0u64..ph.patched_size {
+            decode_buf[old_bytes.len() + i] = decode_buf[i]
+        }
+    } else {
+        return .Err(ERROR_PATCH_CORRUPT)
+    }
+
+    let target_spans: Vec<(u64, u64)> = []
+    for j in 0u64..ph.files[fi_idx].retain_ranges.len() {
+        let rt = ph.files[fi_idx].retain_ranges[j]
+        let os = rt.offset_old.to_u64()
+        let ns = rt.offset_new.to_u64()
+        let len = rt.length.to_u64()
+        for k in 0u64..len {
+            decode_buf[old_bytes.len() + ns + k] = old_bytes[os + k]
+        }
+        target_spans.push((ns, ns + len))
+    }
+
+    let new_start = old_bytes.len()
+    let new_end = new_start + ph.patched_size
+    if crc32_with_zeroed_ranges(decode_buf.view_of()[new_start..new_end], move target_spans) != ph.patched_crc32 {
+        return .Err(ERROR_PATCH_CORRUPT)
+    }
+
+    if (apply_flags & APPLY_OPTION_FAIL_IF_EXACT) != 0u32 && input_size == ph.patched_size {
+        let same = for i in 0u64..ph.patched_size {
+            if decode_buf[i] != decode_buf[new_start + i] { break false }
+        } else {
+            true
+        }
+        if same { return .Err(ERROR_PATCH_NOT_NECESSARY) }
+    }
+
+    let out: Vec<u8> = if (apply_flags & APPLY_OPTION_TEST_ONLY) != 0u32 {
+        []
+    } else {
+        clone_u8_slice(decode_buf.view_of()[new_start..new_end])
+    }
+    .Ok(Pa19ApplyResult { data: move out, filetime, target_size: ph.patched_size })
+}
+
+// ---------------------------------------------------------------------------
+// Exported PatchAPI Functions (all 16)
+// ---------------------------------------------------------------------------
+
+pub fn mspatcha_apply_by_buffers(
+    patch_va: u64,
+    patch_size: u32,
+    old_va: u64,
+    old_size: u32,
+    new_buf_ptr_va: u64,
+    new_buf_size: u32,
+    new_size_out_va: u64,
+    new_time_out_va: u64,
+    apply_flags: u32,
+    progress_fn: u64,
+    progress_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let test_only = (apply_flags & APPLY_OPTION_TEST_ONLY) != 0u32
+    if new_buf_ptr_va == 0u64 && !test_only {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if patch_va == 0u64 || patch_size == 0u32 {
+        set_last_error(ERROR_PATCH_CORRUPT)
+        return WIN32_FALSE
+    }
+    let .Some(patch_bytes) = guest_rd_bytes(patch_va, patch_size.to_u64()) else {
+        set_last_error(ERROR_PATCH_CORRUPT)
+        return WIN32_FALSE
+    }
+    let old_bytes: Vec<u8> = if old_va != 0u64 && old_size > 0u32 {
+        let .Some(v) = guest_rd_bytes(old_va, old_size.to_u64()) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move v
+    } else {
+        []
+    }
+    let caller_buf: u64 = if new_buf_ptr_va != 0u64 {
+        guest_rd_u64(new_buf_ptr_va) ?? 0u64
+    } else {
+        0u64
+    }
+    let res = match apply_pa19_buffers(
+        patch_bytes.view_of(), old_bytes.view_of(), apply_flags, progress_fn, progress_ctx, false,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if new_size_out_va != 0u64 {
+        let _ = guest_wr_u32(new_size_out_va, low_u32(res.target_size))
+    }
+    if new_time_out_va != 0u64 {
+        let ft = res.filetime ?? 0u64
+        let _ = guest_wr_u32(new_time_out_va, low_u32(ft))
+        let _ = guest_wr_u32(new_time_out_va + 4u64, low_u32(ft >> 32u64))
+    }
+    if !test_only {
+        if caller_buf != 0u64 {
+            if new_buf_size.to_u64() < res.data.len() {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+                return WIN32_FALSE
+            }
+            if res.data.len() > 0u64 && !guest_wr_bytes(caller_buf, res.data.view_of()) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+        } else {
+            let alloc_sz = max_u64(res.data.len(), 1u64)
+            let dst = Middleware1Host.virtual_alloc(alloc_sz)
+            if dst == 0u64 {
+                set_last_error(ERROR_OUTOFMEMORY)
+                return WIN32_FALSE
+            }
+            if res.data.len() > 0u64 && !guest_wr_bytes_raw(dst, res.data.view_of()) {
+                set_last_error(ERROR_OUTOFMEMORY)
+                return WIN32_FALSE
+            }
+            let _ = guest_wr_u64(new_buf_ptr_va, dst)
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub fn mspatcha_test_by_buffers(
+    patch_va: u64,
+    patch_size: u32,
+    old_va: u64,
+    old_size: u32,
+    new_size_out_va: u64,
+    apply_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if patch_va == 0u64 || patch_size == 0u32 {
+        set_last_error(ERROR_PATCH_CORRUPT)
+        return WIN32_FALSE
+    }
+    let .Some(patch_bytes) = guest_rd_bytes(patch_va, patch_size.to_u64()) else {
+        set_last_error(ERROR_PATCH_CORRUPT)
+        return WIN32_FALSE
+    }
+    let old_bytes: Vec<u8> = if old_va != 0u64 && old_size > 0u32 {
+        let .Some(v) = guest_rd_bytes(old_va, old_size.to_u64()) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move v
+    } else {
+        []
+    }
+    match apply_pa19_buffers(patch_bytes.view_of(), old_bytes.view_of(), apply_flags, 0u64, 0u64, true) {
+        .Ok(r) => {
+            if new_size_out_va != 0u64 {
+                let _ = guest_wr_u32(new_size_out_va, low_u32(r.target_size))
+            }
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+pub fn mspatcha_apply_by_handles(
+    patch_h: u64,
+    old_h: u64,
+    new_h: u64,
+    apply_flags: u32,
+    progress_fn: u64,
+    progress_ctx: u64,
+    test_header_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let eff_new = if test_header_only || (apply_flags & APPLY_OPTION_TEST_ONLY) != 0u32 {
+        INVALID_HANDLE_VA
+    } else {
+        if Middleware1Host.truncate_handle(new_h) is .Err(e) {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+        new_h
+    }
+    if patch_h == 0u64 || patch_h == INVALID_HANDLE_VA {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let patch_bytes = match Middleware1Host.read_handle(patch_h) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let old_bytes: Vec<u8> = if old_h != 0u64 && old_h != INVALID_HANDLE_VA {
+        match Middleware1Host.read_handle(old_h) {
+            .Ok(b) => move b
+            .Err(e) => {
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        []
+    }
+    let res = match apply_pa19_buffers(
+        patch_bytes.view_of(), old_bytes.view_of(), apply_flags, progress_fn, progress_ctx, test_header_only,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if eff_new != INVALID_HANDLE_VA && eff_new != 0u64 {
+        if Middleware1Host.write_handle(eff_new, res.data.view_of(), res.filetime) is .Err(e) {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn apply_to_file_paths(
+    patch_opt: Option<str>,
+    old_opt: Option<str>,
+    new_opt: Option<str>,
+    apply_flags: u32,
+    progress_fn: u64,
+    progress_ctx: u64,
+    test_header_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(patch_path) = patch_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let patch_bytes = match Middleware1Host.read_file(patch_path) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let old_bytes: Vec<u8> = match old_opt {
+        .Some(op) => match Middleware1Host.read_file(op) {
+            .Ok(b) => move b
+            .Err(e) => {
+                set_last_error(e)
+                return WIN32_FALSE
+            }
+        }
+        .None => []
+    }
+    let need_new = !test_header_only && (apply_flags & APPLY_OPTION_TEST_ONLY) == 0u32
+    let new_path: Option<str> = if need_new {
+        let .Some(np) = new_opt else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        .Some(np.clone())
+    } else {
+        .None
+    }
+    let res = match apply_pa19_buffers(
+        patch_bytes.view_of(), old_bytes.view_of(), apply_flags, progress_fn, progress_ctx, test_header_only,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if new_path is .Some(np) {
+        if Middleware1Host.write_file(np, res.data.view_of()) is .Err(e) {
+            let _ = Middleware1Host.delete_file(np)
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub fn mspatcha_apply_to_file_ex_a(
+    patch_va: u64, old_va: u64, new_va: u64, apply_flags: u32,
+    progress_fn: u64, progress_ctx: u64, test_header_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    apply_to_file_paths(
+        guest_rd_cstr_opt(patch_va), guest_rd_cstr_opt(old_va), guest_rd_cstr_opt(new_va),
+        apply_flags, progress_fn, progress_ctx, test_header_only,
+    )
+}
+
+pub fn mspatcha_apply_to_file_ex_w(
+    patch_va: u64, old_va: u64, new_va: u64, apply_flags: u32,
+    progress_fn: u64, progress_ctx: u64, test_header_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    apply_to_file_paths(
+        guest_rd_wstr_opt(patch_va), guest_rd_wstr_opt(old_va), guest_rd_wstr_opt(new_va),
+        apply_flags, progress_fn, progress_ctx, test_header_only,
+    )
+}
+
+priv fn collect_guest_zero_spans(
+    ignore_count: u32, ignore_va: u64, retain_count: u32, retain_va: u64,
+) -> Vec<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let spans: Vec<(u64, u64)> = []
+    if ignore_va != 0u64 {
+        let cnt = min_u64(ignore_count.to_u64(), 65_536u64)
+        for i in 0u64..cnt {
+            let .Some(base) = checked_add_u64(ignore_va, i * 8u64) else { break }
+            let .Some(off) = guest_rd_u32(base) else { break }
+            let .Some(len) = guest_rd_u32(base + 4u64) else { break }
+            spans.push((off.to_u64(), sat_add_u64(off.to_u64(), len.to_u64())))
+        }
+    }
+    if retain_va != 0u64 {
+        let cnt = min_u64(retain_count.to_u64(), 65_536u64)
+        for i in 0u64..cnt {
+            let .Some(base) = checked_add_u64(retain_va, i * 12u64) else { break }
+            let .Some(off) = guest_rd_u32(base) else { break }
+            let .Some(len) = guest_rd_u32(base + 4u64) else { break }
+            spans.push((off.to_u64(), sat_add_u64(off.to_u64(), len.to_u64())))
+        }
+    }
+    spans
+}
+
+pub fn mspatcha_normalize_file(
+    file_buf_va: u64,
+    file_size: u32,
+    ignore_count: u32,
+    ignore_va: u64,
+    retain_count: u32,
+    retain_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if file_buf_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let total = file_size.to_u64()
+    if total > 0u64 && !guest_ok(file_buf_va, total, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let spans = collect_guest_zero_spans(ignore_count, ignore_va, retain_count, retain_va)
+    let modified = false
+    for i in 0u64..spans.len() {
+        let start = min_u64(spans[i].0, total)
+        let end = min_u64(spans[i].1, total)
+        for idx in start..end {
+            let b = guest_rd_u8(file_buf_va + idx) ?? 0u8
+            if b != 0u8 {
+                let _ = guest_wr_u8(file_buf_va + idx, 0u8)
+                modified = true
+            }
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    if modified { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn write_sig_ascii(data: [u8], move spans: Vec<(u64, u64)>, sig_buf_size: u32, sig_buf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if sig_buf_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sig_buf_size < 9u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let crc = crc32_with_zeroed_ranges(data, move spans)
+    let hex = format_hex_u32_8(crc)
+    let raw = std.bytes.of_str(hex)
+    raw.push(0u8)
+    let _ = guest_wr_bytes_raw(sig_buf_va, raw.view_of())
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub fn mspatcha_get_sig_by_buffer(
+    file_va: u64, file_size: u32,
+    ignore_count: u32, ignore_va: u64, retain_count: u32, retain_va: u64,
+    sig_buf_size: u32, sig_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if sig_buf_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sig_buf_size < 9u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let data: Vec<u8> = if file_va != 0u64 && file_size > 0u32 {
+        let .Some(v) = guest_rd_bytes(file_va, file_size.to_u64()) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        move v
+    } else {
+        []
+    }
+    let spans = collect_guest_zero_spans(ignore_count, ignore_va, retain_count, retain_va)
+    write_sig_ascii(data.view_of(), move spans, sig_buf_size, sig_buf_va)
+}
+
+pub fn mspatcha_get_sig_by_handle(
+    handle: u64,
+    ignore_count: u32, ignore_va: u64, retain_count: u32, retain_va: u64,
+    sig_buf_size: u32, sig_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VA {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let data = match Middleware1Host.read_handle(handle) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let spans = collect_guest_zero_spans(ignore_count, ignore_va, retain_count, retain_va)
+    write_sig_ascii(data.view_of(), move spans, sig_buf_size, sig_buf_va)
+}
+
+pub fn mspatcha_get_sig_a(
+    filename_va: u64,
+    ignore_count: u32, ignore_va: u64, retain_count: u32, retain_va: u64,
+    sig_buf_size: u32, sig_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(name) = guest_rd_cstr_opt(filename_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let data = match Middleware1Host.read_file(name) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let spans = collect_guest_zero_spans(ignore_count, ignore_va, retain_count, retain_va)
+    write_sig_ascii(data.view_of(), move spans, sig_buf_size, sig_buf_va)
+}
+
+pub fn mspatcha_get_sig_w(
+    filename_va: u64,
+    ignore_count: u32, ignore_va: u64, retain_count: u32, retain_va: u64,
+    sig_buf_size: u32, sig_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(name) = guest_rd_wstr_opt(filename_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sig_buf_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sig_buf_size < 18u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let data = match Middleware1Host.read_file(name) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(if e == 0u32 { ERROR_FILE_NOT_FOUND } else { e })
+            return WIN32_FALSE
+        }
+    }
+    let spans = collect_guest_zero_spans(ignore_count, ignore_va, retain_count, retain_va)
+    let crc = crc32_with_zeroed_ranges(data.view_of(), move spans)
+    let hex = format_hex_u32_8(crc)
+    for i in 0u64..8u64 {
+        let _ = guest_wr_u16(sig_buf_va + i * 2u64, hex.byte(i).to_u16())
+    }
+    let _ = guest_wr_u16(sig_buf_va + 16u64, 0u16)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}

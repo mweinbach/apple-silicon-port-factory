@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs.
+// Cooked PhysX 3.4.2 geometry readers (`Gu::ConvexMesh`, `Gu::TriangleMesh`,
+// `Gu::HeightField`) and `px_read_geometry` across all 7 geometry types.
+
+namespace win32_t3_middleware_1
+
+@derive(Copy)
+pub struct PxHullPolygon {
+    pub plane: [f32; 4]
+    pub index_base: u16
+    pub nb_verts: u8
+}
+
+@derive(Copy)
+pub struct PxWorldTriWithIdx {
+    pub tri: PxTri
+    pub idx: [u32; 3]
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounds helpers
+// ---------------------------------------------------------------------------
+
+priv fn px_valid_center_extents(c: [f32; 3], e: [f32; 3]) -> bool {
+    f32_is_finite(c[0])
+        && f32_is_finite(c[1])
+        && f32_is_finite(c[2])
+        && f32_is_finite(e[0])
+        && f32_is_finite(e[1])
+        && f32_is_finite(e[2])
+        && e[0] >= 0.0f32
+        && e[1] >= 0.0f32
+        && e[2] >= 0.0f32
+        && (e[0] > 0.0f32 || e[1] > 0.0f32 || e[2] > 0.0f32)
+}
+
+priv fn px_scaled_local_bounds_to_world(
+    center: [f32; 3],
+    extents: [f32; 3],
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> PxBounds3 {
+    let b = px_bounds_empty()
+    let signs: [f32; 2] = [-1.0f32, 1.0f32]
+    for sx in signs {
+        for sy in signs {
+            for sz in signs {
+                let corner: [f32; 3] = [
+                    center[0] + sx * extents[0],
+                    center[1] + sy * extents[1],
+                    center[2] + sz * extents[2],
+                ]
+                px_bounds_include(mut b, px_scale_to_world(scale, pose, corner))
+            }
+        }
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// `Gu::ConvexMesh` (`0xA8` bytes)
+// ---------------------------------------------------------------------------
+
+priv fn px_convex_from_raw(mesh: u64) -> Option<PxConvexMeshView> needs { port_guest_mem.GuestMemSys } {
+    if mesh == 0u64 { return .None }
+    let .Some(a_center) = checked_add_u64(mesh, 0x20u64) else { return .None }
+    let .Some(a_extents) = checked_add_u64(mesh, 0x2Cu64) else { return .None }
+    let .Some(a_edges) = checked_add_u64(mesh, 0x44u64) else { return .None }
+    let .Some(a_verts) = checked_add_u64(mesh, 0x46u64) else { return .None }
+    let .Some(a_polys) = checked_add_u64(mesh, 0x47u64) else { return .None }
+    let .Some(a_hull) = checked_add_u64(mesh, 0x48u64) else { return .None }
+    let .Some(a_adj) = checked_add_u64(mesh, 0x68u64) else { return .None }
+
+    let .Some(local_center) = px_rd_vec3(a_center) else { return .None }
+    let .Some(local_extents) = px_rd_vec3(a_extents) else { return .None }
+    let .Some(nb_edges) = guest_rd_i16(a_edges) else { return .None }
+    let .Some(nb_verts_u8) = guest_rd_u8(a_verts) else { return .None }
+    let .Some(nb_polys_u8) = guest_rd_u8(a_polys) else { return .None }
+    let .Some(hull_data) = guest_rd_u64(a_hull) else { return .None }
+    let .Some(nb_adj_raw) = guest_rd_u32(a_adj) else { return .None }
+
+    let nb_verts = nb_verts_u8.to_u64()
+    let nb_polys = nb_polys_u8.to_u64()
+    let nb_adj = (nb_adj_raw & 0x7FFF_FFFFu32).to_u64()
+
+    let vertices: u64 = 0u64
+    let polygons: u64 = 0u64
+    let index_buf: u64 = 0u64
+    let index_buf_len: u64 = 0u64
+
+    if hull_data != 0u64 && nb_verts > 0u64 {
+        let poly_bytes = nb_polys * 20u64
+        vertices = checked_add_u64(hull_data, poly_bytes) ?? 0u64
+        if nb_polys > 0u64 {
+            polygons = hull_data
+        }
+        let edges_abs = (nb_edges.to_u16() & 0x7FFFu16).to_u64()
+        let off = nb_verts * 15u64 + (edges_abs + nb_polys * 10u64) * 2u64
+        if nb_edges < 0i16 {
+            off += edges_abs * 4u64
+        }
+        if nb_polys > 0u64 && nb_adj > 0u64 {
+            if checked_add_u64(hull_data, off) is .Some(ib) {
+                index_buf = ib
+                index_buf_len = nb_adj
+            }
+        }
+    }
+
+    .Some(PxConvexMeshView {
+        vertices
+        nb_verts
+        polygons
+        nb_polys
+        index_buf
+        index_buf_len
+        local_center
+        local_extents
+    })
+}
+
+priv fn px_convex_has_hull(cv: PxConvexMeshView) -> bool {
+    cv.vertices != 0u64 && cv.nb_verts > 0u64
+}
+
+priv fn px_convex_has_local_bounds(cv: PxConvexMeshView) -> bool {
+    px_valid_center_extents(cv.local_center, cv.local_extents)
+}
+
+priv fn px_convex_vertex(cv: PxConvexMeshView, idx: u64) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = px_addr_indexed(cv.vertices, idx, 12u64) else { return px_v3_zero() }
+    px_rd_vec3(addr) ?? px_v3_zero()
+}
+
+priv fn px_convex_world_vertex(
+    cv: PxConvexMeshView,
+    idx: u64,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    px_scale_to_world(scale, pose, px_convex_vertex(cv, idx))
+}
+
+priv fn px_convex_polygon(
+    cv: PxConvexMeshView,
+    idx: u64,
+) -> PxHullPolygon needs { port_guest_mem.GuestMemSys } {
+    let empty = PxHullPolygon {
+        plane: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        index_base: 0u16
+        nb_verts: 0u8
+    }
+    let .Some(p) = px_addr_indexed(cv.polygons, idx, 20u64) else { return empty }
+    let .Some(plane) = px_rd_vec4(p) else { return empty }
+    let .Some(a_base) = checked_add_u64(p, 0x10u64) else { return empty }
+    let .Some(a_cnt) = checked_add_u64(p, 0x12u64) else { return empty }
+    let index_base = guest_rd_u16(a_base) ?? 0u16
+    let nb_verts = guest_rd_u8(a_cnt) ?? 0u8
+    PxHullPolygon { plane, index_base, nb_verts }
+}
+
+priv fn px_convex_poly_vert_index(
+    cv: PxConvexMeshView,
+    base: u16,
+    k: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(off) = checked_add_u64(base.to_u64(), k) else { return .None }
+    if cv.index_buf == 0u64 || off >= cv.index_buf_len { return .None }
+    let .Some(addr) = checked_add_u64(cv.index_buf, off) else { return .None }
+    let .Some(idx_u8) = guest_rd_u8(addr) else { return .None }
+    let idx = idx_u8.to_u64()
+    if idx < cv.nb_verts { .Some(idx) } else { .None }
+}
+
+priv fn px_convex_world_center(
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    if px_convex_has_local_bounds(cv) {
+        return px_scale_to_world(scale, pose, cv.local_center)
+    }
+    if px_convex_has_hull(cv) {
+        let sum = px_v3_zero()
+        for i in 0u64..cv.nb_verts {
+            sum = px_v3_add(sum, px_convex_world_vertex(cv, i, scale, pose))
+        }
+        return px_v3_scale(sum, 1.0f32 / cv.nb_verts.to_f32())
+    }
+    pose.p
+}
+
+priv fn px_convex_support(
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+    dir: [f32; 3],
+) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    if !px_convex_has_hull(cv) { return pose.p }
+    let best = px_convex_world_vertex(cv, 0u64, scale, pose)
+    let best_d = px_v3_dot(best, dir)
+    for i in 1u64..cv.nb_verts {
+        let v = px_convex_world_vertex(cv, i, scale, pose)
+        let d = px_v3_dot(v, dir)
+        if d > best_d {
+            best_d = d
+            best = v
+        }
+    }
+    best
+}
+
+priv fn px_convex_world_bounds(
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> Option<PxBounds3> needs { port_guest_mem.GuestMemSys } {
+    if px_convex_has_hull(cv) {
+        let b = px_bounds_from_point(px_convex_world_vertex(cv, 0u64, scale, pose))
+        for i in 1u64..cv.nb_verts {
+            px_bounds_include(mut b, px_convex_world_vertex(cv, i, scale, pose))
+        }
+        return .Some(b)
+    }
+    if px_convex_has_local_bounds(cv) {
+        return .Some(px_scaled_local_bounds_to_world(cv.local_center, cv.local_extents, scale, pose))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `Gu::BV4TriangleMesh` / `Gu::RTreeTriangleMesh`
+// ---------------------------------------------------------------------------
+
+priv fn px_trimesh_from_raw(mesh: u64) -> Option<PxTriangleMeshView> needs { port_guest_mem.GuestMemSys } {
+    if mesh == 0u64 { return .None }
+    let .Some(a_nv) = checked_add_u64(mesh, 0x20u64) else { return .None }
+    let .Some(a_nt) = checked_add_u64(mesh, 0x24u64) else { return .None }
+    let .Some(a_verts) = checked_add_u64(mesh, 0x28u64) else { return .None }
+    let .Some(a_tris) = checked_add_u64(mesh, 0x30u64) else { return .None }
+    let .Some(a_center) = checked_add_u64(mesh, 0x38u64) else { return .None }
+    let .Some(a_extents) = checked_add_u64(mesh, 0x44u64) else { return .None }
+    let .Some(a_flags) = checked_add_u64(mesh, 0x5Cu64) else { return .None }
+    let .Some(a_adj) = checked_add_u64(mesh, 0x70u64) else { return .None }
+
+    let .Some(nb_verts) = guest_rd_u32(a_nv) else { return .None }
+    let .Some(nb_tris) = guest_rd_u32(a_nt) else { return .None }
+    let .Some(vertices) = guest_rd_u64(a_verts) else { return .None }
+    let .Some(triangles) = guest_rd_u64(a_tris) else { return .None }
+    let .Some(local_center) = px_rd_vec3(a_center) else { return .None }
+    let .Some(local_extents) = px_rd_vec3(a_extents) else { return .None }
+    let .Some(flags) = guest_rd_u8(a_flags) else { return .None }
+    let .Some(adjacencies) = guest_rd_u64(a_adj) else { return .None }
+
+    .Some(PxTriangleMeshView {
+        vertices
+        nb_verts: nb_verts.to_u64()
+        triangles
+        nb_tris: nb_tris.to_u64()
+        is_16bit: (flags & PX_TRIMESH_16_BIT_INDICES) != 0u8
+        adjacencies
+        local_center
+        local_extents
+    })
+}
+
+priv fn px_trimesh_has_mesh(tm: PxTriangleMeshView) -> bool {
+    tm.vertices != 0u64 && tm.triangles != 0u64 && tm.nb_verts > 0u64 && tm.nb_tris > 0u64
+}
+
+priv fn px_trimesh_has_local_bounds(tm: PxTriangleMeshView) -> bool {
+    px_valid_center_extents(tm.local_center, tm.local_extents)
+}
+
+priv fn px_trimesh_raw_tri_indices(
+    tm: PxTriangleMeshView,
+    tri_idx: u64,
+) -> Option<[u32; 3]> needs { port_guest_mem.GuestMemSys } {
+    if tri_idx >= tm.nb_tris || tm.triangles == 0u64 { return .None }
+    let idx: [u32; 3] = if tm.is_16bit {
+        let .Some(p) = px_addr_indexed(tm.triangles, tri_idx, 6u64) else { return .None }
+        let .Some(p1) = checked_add_u64(p, 2u64) else { return .None }
+        let .Some(p2) = checked_add_u64(p, 4u64) else { return .None }
+        let .Some(a) = guest_rd_u16(p) else { return .None }
+        let .Some(b) = guest_rd_u16(p1) else { return .None }
+        let .Some(c) = guest_rd_u16(p2) else { return .None }
+        [a.to_u32(), b.to_u32(), c.to_u32()]
+    } else {
+        let .Some(p) = px_addr_indexed(tm.triangles, tri_idx, 12u64) else { return .None }
+        let .Some(v) = px_rd_u32x3(p) else { return .None }
+        v
+    }
+    if idx[0].to_u64() < tm.nb_verts && idx[1].to_u64() < tm.nb_verts && idx[2].to_u64() < tm.nb_verts {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+priv fn px_trimesh_world_triangle(
+    tm: PxTriangleMeshView,
+    tri_idx: u64,
+    scale: PxMeshScale,
+    pose: PxTransform,
+) -> Option<PxWorldTriWithIdx> needs { port_guest_mem.GuestMemSys } {
+    if !px_trimesh_has_mesh(tm) { return .None }
+    let .Some(idx0) = px_trimesh_raw_tri_indices(tm, tri_idx) else { return .None }
+    let .Some(p0) = px_addr_indexed(tm.vertices, idx0[0].to_u64(), 12u64) else { return .None }
+    let .Some(p1) = px_addr_indexed(tm.vertices, idx0[1].to_u64(), 12u64) else { return .None }
+    let .Some(p2) = px_addr_indexed(tm.vertices, idx0[2].to_u64(), 12u64) else { return .None }
+    let .Some(lv0) = px_rd_vec3(p0) else { return .None }
+    let .Some(lv1) = px_rd_vec3(p1) else { return .None }
+    let .Some(lv2) = px_rd_vec3(p2) else { return .None }
+    let v0 = px_scale_to_world(scale, pose, lv0)
+    let v1 = px_scale_to_world(scale, pose, lv1)
+    let v2 = px_scale_to_world(scale, pose, lv2)
+    if px_scale_has_neg_det(scale) {
+        .Some(PxWorldTriWithIdx {
+            tri: PxTri { v0, v1: v2, v2: v1 }
+            idx: [idx0[0], idx0[2], idx0[1]]
+        })
+    } else {
+        .Some(PxWorldTriWithIdx {
+            tri: PxTri { v0, v1, v2 }
+            idx: idx0
+        })
+    }
+}
+
+priv fn px_trimesh_world_bounds(
+    tm: PxTriangleMeshView,
+    scale: PxMeshScale,
+    pose: PxTransform,
+    tight: bool,
+) -> Option<PxBounds3> needs { port_guest_mem.GuestMemSys } {
+    if tm.vertices != 0u64 && tm.nb_verts > 0u64 && (tight || !px_trimesh_has_local_bounds(tm)) {
+        let .Some(lv0) = px_rd_vec3(tm.vertices) else { return .None }
+        let b = px_bounds_from_point(px_scale_to_world(scale, pose, lv0))
+        for i in 1u64..tm.nb_verts {
+            let .Some(pi) = px_addr_indexed(tm.vertices, i, 12u64) else { break }
+            if px_rd_vec3(pi) is .Some(lvi) {
+                px_bounds_include(mut b, px_scale_to_world(scale, pose, lvi))
+            }
+        }
+        return .Some(b)
+    }
+    if px_trimesh_has_local_bounds(tm) {
+        return .Some(px_scaled_local_bounds_to_world(tm.local_center, tm.local_extents, scale, pose))
+    }
+    .None
+}
+
+priv fn px_trimesh_adjacency(
+    tm: PxTriangleMeshView,
+    tri_idx: u64,
+    out_indices: [u32; 3],
+    flip: bool,
+) -> [u32; 3] needs { port_guest_mem.GuestMemSys } {
+    if tm.adjacencies != 0u64 && tri_idx < tm.nb_tris {
+        if px_addr_indexed(tm.adjacencies, tri_idx, 12u64) is .Some(p) {
+            if px_rd_u32x3(p) is .Some(adj0) {
+                if flip {
+                    return [adj0[2], adj0[1], adj0[0]]
+                }
+                return adj0
+            }
+        }
+    }
+    let ea: [u32; 3] = [out_indices[0], out_indices[1], out_indices[2]]
+    let eb: [u32; 3] = [out_indices[1], out_indices[2], out_indices[0]]
+    let adj: [u32; 3] = [PX_EOL, PX_EOL, PX_EOL]
+    let found: u64 = 0u64
+    for other in 0u64..tm.nb_tris {
+        if other == tri_idx { continue }
+        let .Some(oi) = px_trimesh_raw_tri_indices(tm, other) else { continue }
+        let o0 = oi[0]
+        let o1 = oi[1]
+        let o2 = oi[2]
+        for k in 0u64..3u64 {
+            if adj[k] != PX_EOL { continue }
+            let a = ea[k]
+            let b = eb[k]
+            if (o0 == a || o1 == a || o2 == a) && (o0 == b || o1 == b || o2 == b) {
+                adj[k] = other.to_u32()
+                found += 1u64
+            }
+        }
+        if found == 3u64 { break }
+    }
+    adj
+}
+
+// ---------------------------------------------------------------------------
+// `Gu::HeightField` (`0x88` bytes)
+// ---------------------------------------------------------------------------
+
+priv fn px_hf_from_raw(hf: u64) -> Option<PxHeightFieldView> needs { port_guest_mem.GuestMemSys } {
+    if hf == 0u64 { return .None }
+    let .Some(a_center) = checked_add_u64(hf, 0x20u64) else { return .None }
+    let .Some(a_extents) = checked_add_u64(hf, 0x2Cu64) else { return .None }
+    let .Some(a_rows) = checked_add_u64(hf, 0x38u64) else { return .None }
+    let .Some(a_cols) = checked_add_u64(hf, 0x3Cu64) else { return .None }
+    let .Some(a_samples) = checked_add_u64(hf, 0x50u64) else { return .None }
+    let .Some(a_thick) = checked_add_u64(hf, 0x58u64) else { return .None }
+
+    let .Some(local_center) = px_rd_vec3(a_center) else { return .None }
+    let .Some(local_extents) = px_rd_vec3(a_extents) else { return .None }
+    let .Some(rows_u32) = guest_rd_u32(a_rows) else { return .None }
+    let .Some(cols_u32) = guest_rd_u32(a_cols) else { return .None }
+    let .Some(samples) = guest_rd_u64(a_samples) else { return .None }
+    let .Some(thickness) = guest_rd_f32(a_thick) else { return .None }
+
+    let rows = rows_u32.to_u64()
+    let cols = cols_u32.to_u64()
+    let .Some(total) = checked_mul_u64(rows, cols) else { return .None }
+    let .Some(sample_bytes) = checked_mul_u64(total, 4u64) else { return .None }
+    if sample_bytes > std.i64.MAX.cast_unsigned() || total > (std.u32.MAX / 2u32).to_u64() {
+        return .None
+    }
+    .Some(PxHeightFieldView {
+        rows
+        cols
+        samples
+        thickness
+        local_center
+        local_extents
+    })
+}
+
+priv fn px_hf_has_samples(hf: PxHeightFieldView) -> bool {
+    hf.samples != 0u64 && hf.rows >= 2u64 && hf.cols >= 2u64
+}
+
+priv fn px_hf_has_local_bounds(hf: PxHeightFieldView) -> bool {
+    px_valid_center_extents(hf.local_center, hf.local_extents)
+}
+
+priv fn px_hf_height_min_max(
+    hf: PxHeightFieldView,
+    height_scale: f32,
+) -> Option<(f32, f32)> needs { port_guest_mem.GuestMemSys } {
+    if !px_hf_has_samples(hf) || !f32_is_finite(height_scale) { return .None }
+    let .Some(total) = checked_mul_u64(hf.rows, hf.cols) else { return .None }
+    let min_h: i32 = 32767
+    let max_h: i32 = -32768
+    for i in 0u64..total {
+        let .Some(sa) = px_addr_indexed(hf.samples, i, 4u64) else { return .None }
+        let h = (guest_rd_i16(sa) ?? 0i16).to_i32()
+        if h < min_h { min_h = h }
+        if h > max_h { max_h = h }
+    }
+    let y0 = min_h.to_f32() * height_scale
+    let y1 = max_h.to_f32() * height_scale
+    .Some((f32_min(y0, y1), f32_max(y0, y1)))
+}
+
+priv fn px_hf_local_bounds(
+    hf: PxHeightFieldView,
+    height_scale: f32,
+    row_scale: f32,
+    col_scale: f32,
+    include_thickness: bool,
+) -> Option<PxBounds3> needs { port_guest_mem.GuestMemSys } {
+    if !f32_is_finite(height_scale) || !f32_is_finite(row_scale) || !f32_is_finite(col_scale) {
+        return .None
+    }
+    let min_pt = px_v3_zero()
+    let max_pt = px_v3_zero()
+    if px_hf_has_samples(hf) {
+        let .Some((min_y, max_y)) = px_hf_height_min_max(hf, height_scale) else { return .None }
+        let x1 = (hf.rows - 1u64).to_f32() * row_scale
+        let z1 = (hf.cols - 1u64).to_f32() * col_scale
+        min_pt = [f32_min(0.0f32, x1), min_y, f32_min(0.0f32, z1)]
+        max_pt = [f32_max(0.0f32, x1), max_y, f32_max(0.0f32, z1)]
+    } else if px_hf_has_local_bounds(hf) {
+        let x0 = (hf.local_center[0] - hf.local_extents[0]) * row_scale
+        let x1 = (hf.local_center[0] + hf.local_extents[0]) * row_scale
+        let y0 = (hf.local_center[1] - hf.local_extents[1]) * height_scale
+        let y1 = (hf.local_center[1] + hf.local_extents[1]) * height_scale
+        let z0 = (hf.local_center[2] - hf.local_extents[2]) * col_scale
+        let z1 = (hf.local_center[2] + hf.local_extents[2]) * col_scale
+        min_pt = [f32_min(x0, x1), f32_min(y0, y1), f32_min(z0, z1)]
+        max_pt = [f32_max(x0, x1), f32_max(y0, y1), f32_max(z0, z1)]
+    } else {
+        return .None
+    }
+    if include_thickness && f32_is_finite(hf.thickness) {
+        if hf.thickness < 0.0f32 {
+            min_pt[1] = min_pt[1] + hf.thickness
+        } else if hf.thickness > 0.0f32 {
+            max_pt[1] = max_pt[1] + hf.thickness
+        }
+    }
+    .Some(PxBounds3 { minimum: min_pt, maximum: max_pt })
+}
+
+priv fn px_hf_world_bounds(
+    hf: PxHeightFieldView,
+    height_scale: f32,
+    row_scale: f32,
+    col_scale: f32,
+    pose: PxTransform,
+) -> Option<PxBounds3> needs { port_guest_mem.GuestMemSys } {
+    let .Some(lb) = px_hf_local_bounds(hf, height_scale, row_scale, col_scale, true) else {
+        return .None
+    }
+    let wb = px_bounds_empty()
+    let xs: [f32; 2] = [lb.minimum[0], lb.maximum[0]]
+    let ys: [f32; 2] = [lb.minimum[1], lb.maximum[1]]
+    let zs: [f32; 2] = [lb.minimum[2], lb.maximum[2]]
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                px_bounds_include(mut wb, px_pose_transform(pose, [x, y, z]))
+            }
+        }
+    }
+    .Some(wb)
+}
+
+priv fn px_hf_cell_triangles(
+    hf: PxHeightFieldView,
+    r: u64,
+    c: u64,
+    height_scale: f32,
+    row_scale: f32,
+    col_scale: f32,
+    pose: PxTransform,
+) -> PxCellTris needs { port_guest_mem.GuestMemSys } {
+    let empty = PxCellTris { t0: .None, t1: .None }
+    let cell = r * hf.cols + c
+    let .Some(a00) = px_addr_indexed(hf.samples, cell, 4u64) else { return empty }
+    let .Some(s00) = px_rd_hf_sample(a00) else { return empty }
+    let hole0 = (s00.material_index0 & 0x7Fu8) == PX_HEIGHTFIELD_HOLE
+    let hole1 = (s00.material_index1 & 0x7Fu8) == PX_HEIGHTFIELD_HOLE
+    if hole0 && hole1 { return empty }
+
+    let .Some(a01) = px_addr_indexed(hf.samples, cell + 1u64, 4u64) else { return empty }
+    let .Some(a10) = px_addr_indexed(hf.samples, cell + hf.cols, 4u64) else { return empty }
+    let .Some(a11) = px_addr_indexed(hf.samples, cell + hf.cols + 1u64, 4u64) else { return empty }
+    let .Some(s01) = px_rd_hf_sample(a01) else { return empty }
+    let .Some(s10) = px_rd_hf_sample(a10) else { return empty }
+    let .Some(s11) = px_rd_hf_sample(a11) else { return empty }
+
+    let x0 = r.to_f32() * row_scale
+    let x1 = (r + 1u64).to_f32() * row_scale
+    let z0 = c.to_f32() * col_scale
+    let z1 = (c + 1u64).to_f32() * col_scale
+
+    let v00 = px_pose_transform(pose, [x0, s00.height.to_i32().to_f32() * height_scale, z0])
+    let v01 = px_pose_transform(pose, [x0, s01.height.to_i32().to_f32() * height_scale, z1])
+    let v10 = px_pose_transform(pose, [x1, s10.height.to_i32().to_f32() * height_scale, z0])
+    let v11 = px_pose_transform(pose, [x1, s11.height.to_i32().to_f32() * height_scale, z1])
+
+    let tess = (s00.material_index0 & 0x80u8) != 0u8
+    let flip = (row_scale * col_scale) < 0.0f32
+
+    let t0: Option<PxIndexedTri> = if hole0 {
+        .None
+    } else {
+        let base_t = if tess {
+            PxTri { v0: v00, v1: v11, v2: v10 }
+        } else {
+            PxTri { v0: v00, v1: v01, v2: v10 }
+        }
+        let tri = if flip {
+            PxTri { v0: base_t.v0, v1: base_t.v2, v2: base_t.v1 }
+        } else {
+            base_t
+        }
+        .Some(PxIndexedTri { face_index: (cell * 2u64).to_u32(), tri })
+    }
+
+    let t1: Option<PxIndexedTri> = if hole1 {
+        .None
+    } else {
+        let base_t = if tess {
+            PxTri { v0: v00, v1: v01, v2: v11 }
+        } else {
+            PxTri { v0: v01, v1: v11, v2: v10 }
+        }
+        let tri = if flip {
+            PxTri { v0: base_t.v0, v1: base_t.v2, v2: base_t.v1 }
+        } else {
+            base_t
+        }
+        .Some(PxIndexedTri { face_index: (cell * 2u64 + 1u64).to_u32(), tri })
+    }
+
+    PxCellTris { t0, t1 }
+}
+
+priv fn px_hf_cell_range_for_world_bounds(
+    hf: PxHeightFieldView,
+    world_b: PxBounds3,
+    row_scale: f32,
+    col_scale: f32,
+    pose: PxTransform,
+) -> Option<PxCellRange> {
+    if !px_hf_has_samples(hf)
+        || !f32_is_finite(row_scale)
+        || !f32_is_finite(col_scale)
+        || std.f32.abs(row_scale) < 1.0e-12f32
+        || std.f32.abs(col_scale) < 1.0e-12f32
+        || px_bounds_is_empty(world_b)
+    {
+        return .None
+    }
+    let lb = px_bounds_empty()
+    let xs: [f32; 2] = [world_b.minimum[0], world_b.maximum[0]]
+    let ys: [f32; 2] = [world_b.minimum[1], world_b.maximum[1]]
+    let zs: [f32; 2] = [world_b.minimum[2], world_b.maximum[2]]
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                px_bounds_include(mut lb, px_pose_transform_inv(pose, [x, y, z]))
+            }
+        }
+    }
+    let rf0 = lb.minimum[0] / row_scale
+    let rf1 = lb.maximum[0] / row_scale
+    let cf0 = lb.minimum[2] / col_scale
+    let cf1 = lb.maximum[2] / col_scale
+
+    let max_r = (hf.rows - 2u64).cast_signed()
+    let max_c = (hf.cols - 2u64).cast_signed()
+    let r_lo = px_max_i64(std.f32.floor(f32_min(rf0, rf1)).to_i64(), 0i64)
+    let r_hi = px_min_i64(std.f32.floor(f32_max(rf0, rf1)).to_i64(), max_r)
+    let c_lo = px_max_i64(std.f32.floor(f32_min(cf0, cf1)).to_i64(), 0i64)
+    let c_hi = px_min_i64(std.f32.floor(f32_max(cf0, cf1)).to_i64(), max_c)
+    if r_lo > r_hi || c_lo > c_hi { return .None }
+    .Some(PxCellRange {
+        r_lo: r_lo.cast_unsigned()
+        r_hi: r_hi.cast_unsigned()
+        c_lo: c_lo.cast_unsigned()
+        c_hi: c_hi.cast_unsigned()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unified `PxGeometry` reader
+// ---------------------------------------------------------------------------
+
+priv fn px_read_geometry(geom: u64) -> Option<PxGeom> needs { port_guest_mem.GuestMemSys } {
+    if geom == 0u64 { return .None }
+    let .Some(gtype) = guest_rd_i32(geom) else { return .None }
+    match gtype {
+        PX_GEOM_SPHERE => {
+            let .Some(a_r) = checked_add_u64(geom, 4u64) else { return .None }
+            let .Some(radius) = guest_rd_f32(a_r) else { return .None }
+            .Some(.Sphere { radius })
+        }
+        PX_GEOM_PLANE => .Some(.Plane)
+        PX_GEOM_CAPSULE => {
+            let .Some(a_r) = checked_add_u64(geom, 4u64) else { return .None }
+            let .Some(a_hh) = checked_add_u64(geom, 8u64) else { return .None }
+            let .Some(radius) = guest_rd_f32(a_r) else { return .None }
+            let .Some(half_height) = guest_rd_f32(a_hh) else { return .None }
+            .Some(.Capsule { radius, half_height })
+        }
+        PX_GEOM_BOX => {
+            let .Some(a_he) = checked_add_u64(geom, 4u64) else { return .None }
+            let .Some(half_extents) = px_rd_vec3(a_he) else { return .None }
+            .Some(.BoxGeom { half_extents })
+        }
+        PX_GEOM_CONVEX_MESH => {
+            let .Some(a_scale) = checked_add_u64(geom, 4u64) else { return .None }
+            let .Some(a_mesh) = checked_add_u64(geom, 0x20u64) else { return .None }
+            let .Some(scale) = px_rd_mesh_scale(a_scale) else { return .None }
+            let .Some(mesh_ptr) = guest_rd_u64(a_mesh) else { return .None }
+            let .Some(cv) = px_convex_from_raw(mesh_ptr) else { return .None }
+            .Some(.ConvexMesh { cv, scale })
+        }
+        PX_GEOM_TRIANGLE_MESH => {
+            let .Some(a_scale) = checked_add_u64(geom, 4u64) else { return .None }
+            let .Some(a_flags) = checked_add_u64(geom, 0x20u64) else { return .None }
+            let .Some(a_mesh) = checked_add_u64(geom, 0x28u64) else { return .None }
+            let .Some(scale) = px_rd_mesh_scale(a_scale) else { return .None }
+            let .Some(mesh_flags) = guest_rd_u8(a_flags) else { return .None }
+            let .Some(mesh_ptr) = guest_rd_u64(a_mesh) else { return .None }
+            let .Some(tm) = px_trimesh_from_raw(mesh_ptr) else { return .None }
+            .Some(.TriangleMesh { tm, scale, mesh_flags })
+        }
+        PX_GEOM_HEIGHTFIELD => {
+            let .Some(a_hf) = checked_add_u64(geom, 0x08u64) else { return .None }
+            let .Some(a_hs) = checked_add_u64(geom, 0x10u64) else { return .None }
+            let .Some(a_rs) = checked_add_u64(geom, 0x14u64) else { return .None }
+            let .Some(a_cs) = checked_add_u64(geom, 0x18u64) else { return .None }
+            let .Some(a_fl) = checked_add_u64(geom, 0x1Cu64) else { return .None }
+            let .Some(hf_ptr) = guest_rd_u64(a_hf) else { return .None }
+            let .Some(height_scale) = guest_rd_f32(a_hs) else { return .None }
+            let .Some(row_scale) = guest_rd_f32(a_rs) else { return .None }
+            let .Some(column_scale) = guest_rd_f32(a_cs) else { return .None }
+            let .Some(flags) = guest_rd_u8(a_fl) else { return .None }
+            let .Some(hf) = px_hf_from_raw(hf_ptr) else { return .None }
+            .Some(.HeightField { hf, height_scale, row_scale, column_scale, flags })
+        }
+        _ => .None
+    }
+}

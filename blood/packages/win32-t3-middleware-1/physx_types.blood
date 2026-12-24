@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs and
+// crates/win32-rt/src/misc/pxfoundation_x64.rs.
+// PhysX 3.4.2 ABI constants, owned `PhysxState`, value-type geometry/view
+// structs and enums, unaligned-safe guest-memory readers/writers, and 3D
+// vector/quaternion/transform/bounds/scale math helpers.
+
+namespace win32_t3_middleware_1
+
+// ---------------------------------------------------------------------------
+// PhysX 3.4.2 ABI constants
+// ---------------------------------------------------------------------------
+
+pub const PX_EOL: u32 = 0xFFFF_FFFFu32
+
+pub const PX_GEOM_SPHERE: i32 = 0
+pub const PX_GEOM_PLANE: i32 = 1
+pub const PX_GEOM_CAPSULE: i32 = 2
+pub const PX_GEOM_BOX: i32 = 3
+pub const PX_GEOM_CONVEX_MESH: i32 = 4
+pub const PX_GEOM_TRIANGLE_MESH: i32 = 5
+pub const PX_GEOM_HEIGHTFIELD: i32 = 6
+
+pub const PX_HIT_POSITION: u16 = 0x0001u16
+pub const PX_HIT_NORMAL: u16 = 0x0002u16
+pub const PX_HIT_DISTANCE: u16 = 0x0004u16
+pub const PX_HIT_UV: u16 = 0x0008u16
+pub const PX_HIT_ASSUME_NO_INITIAL_OVERLAP: u16 = 0x0010u16
+pub const PX_HIT_MESH_MULTIPLE: u16 = 0x0020u16
+pub const PX_HIT_MESH_ANY: u16 = 0x0040u16
+pub const PX_HIT_MESH_BOTH_SIDES: u16 = 0x0080u16
+pub const PX_HIT_PRECISE_SWEEP: u16 = 0x0100u16
+pub const PX_HIT_MTD: u16 = 0x0200u16
+pub const PX_HIT_FACE_INDEX: u16 = 0x0400u16
+
+pub const PX_MESH_GEOM_TIGHT_BOUNDS: u8 = 0x01u8
+pub const PX_MESH_GEOM_DOUBLE_SIDED: u8 = 0x02u8
+
+pub const PX_TRIMESH_16_BIT_INDICES: u8 = 0x02u8
+pub const PX_TRIMESH_ADJACENCY_INFO: u8 = 0x04u8
+
+pub const PX_HEIGHTFIELD_HOLE: u8 = 0x7Fu8
+
+pub const PX_RAYCAST_HIT_SIZE: u64 = 0x40u64
+pub const PX_SWEEP_HIT_SIZE: u64 = 0x40u64
+
+/// `f32::MAX * 0.25` (exact IEEE-754 bit pattern `0x7E7F_FFFF`).
+pub fn px_max_bounds_extents() -> f32 {
+    std.f32.from_bits(0x7E7F_FFFFu32)
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`PhysxState`)
+// ---------------------------------------------------------------------------
+
+/// Owned `physx3common_x64.dll` state embedded in `Middleware1State`.
+///
+/// Tracks the lazily allocated 16-slot `Cm::Collection` synthetic vtable and
+/// every fallback guest-heap block allocated when `Middleware1Host.px_alloc`
+/// returns `.None`.
+pub struct PhysxState {
+    pub collection_vtbl: u64
+    pub allocs: Set<u64>
+}
+
+/// Construct a fresh, empty `PhysxState`.
+pub fn PhysxState.new() -> PhysxState {
+    PhysxState {
+        collection_vtbl: 0u64
+        allocs: Set.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value-type PhysX 3.4 ABI & internal geometry structs / enums
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct PxBounds3 {
+    pub minimum: [f32; 3]
+    pub maximum: [f32; 3]
+}
+
+@derive(Copy)
+pub struct PxTransform {
+    pub q: [f32; 4]
+    pub p: [f32; 3]
+}
+
+@derive(Copy)
+pub struct PxMeshScale {
+    pub scale: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+@derive(Copy)
+pub struct PxWorldPlane {
+    pub n: [f32; 3]
+    pub d: f32
+}
+
+@derive(Copy)
+pub struct PxHeightFieldSample {
+    pub height: i16
+    pub material_index0: u8
+    pub material_index1: u8
+}
+
+@derive(Copy)
+pub struct PxTri {
+    pub v0: [f32; 3]
+    pub v1: [f32; 3]
+    pub v2: [f32; 3]
+}
+
+@derive(Copy)
+pub struct PxIndexedTri {
+    pub face_index: u32
+    pub tri: PxTri
+}
+
+pub struct PxCellTris {
+    pub t0: Option<PxIndexedTri>
+    pub t1: Option<PxIndexedTri>
+}
+
+@derive(Copy)
+pub struct PxCellRange {
+    pub r_lo: u64
+    pub r_hi: u64
+    pub c_lo: u64
+    pub c_hi: u64
+}
+
+pub struct PxConvexMeshView {
+    pub vertices: u64
+    pub nb_verts: u64
+    pub polygons: u64
+    pub nb_polys: u64
+    pub index_buf: u64
+    pub index_buf_len: u64
+    pub local_center: [f32; 3]
+    pub local_extents: [f32; 3]
+}
+
+pub struct PxTriangleMeshView {
+    pub vertices: u64
+    pub nb_verts: u64
+    pub triangles: u64
+    pub nb_tris: u64
+    pub is_16bit: bool
+    pub adjacencies: u64
+    pub local_center: [f32; 3]
+    pub local_extents: [f32; 3]
+}
+
+@derive(Copy)
+pub struct PxHeightFieldView {
+    pub rows: u64
+    pub cols: u64
+    pub samples: u64
+    pub thickness: f32
+    pub local_center: [f32; 3]
+    pub local_extents: [f32; 3]
+}
+
+@derive(Copy)
+pub enum PxAnalyticGeom {
+    Sphere { radius: f32 }
+    Plane
+    Capsule { radius: f32, half_height: f32 }
+    BoxGeom { half_extents: [f32; 3] }
+}
+
+/// Bounded convex primitive usable as a sweep/overlap query shape.
+pub enum PxConvexGeom {
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    BoxGeom { half_extents: [f32; 3] }
+    ConvexMesh { cv: PxConvexMeshView, scale: PxMeshScale }
+}
+
+pub enum PxGeom {
+    Sphere { radius: f32 }
+    Plane
+    Capsule { radius: f32, half_height: f32 }
+    BoxGeom { half_extents: [f32; 3] }
+    ConvexMesh { cv: PxConvexMeshView, scale: PxMeshScale }
+    TriangleMesh { tm: PxTriangleMeshView, scale: PxMeshScale, mesh_flags: u8 }
+    HeightField { hf: PxHeightFieldView, height_scale: f32, row_scale: f32, column_scale: f32, flags: u8 }
+}
+
+pub enum PxSupportGeom {
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    BoxGeom { half_extents: [f32; 3] }
+    ConvexMesh { cv: PxConvexMeshView, scale: PxMeshScale }
+    Triangle { tri: PxTri }
+}
+
+pub struct PxSupportShape {
+    pub geom: PxSupportGeom
+    pub pose: PxTransform
+    pub inflation: f32
+}
+
+@derive(Copy)
+pub struct PxSimplexVert {
+    pub c: [f32; 3]
+    pub b: [f32; 3]
+}
+
+@derive(Copy)
+pub struct PxSweepHitData {
+    pub dist: f32
+    pub normal: [f32; 3]
+    pub pos: [f32; 3]
+    pub flags: u16
+}
+
+@derive(Copy)
+pub struct PxGeomSweepHit {
+    pub dist: f32
+    pub normal: [f32; 3]
+    pub pos: [f32; 3]
+    pub flags: u16
+    pub face_index: u32
+}
+
+// ---------------------------------------------------------------------------
+// Scalar / ordering helpers
+// ---------------------------------------------------------------------------
+
+priv fn px_sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return std.i64.MAX
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return std.i64.MIN
+    }
+    a + b
+}
+
+priv fn px_sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        return std.i64.MAX
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        return std.i64.MIN
+    }
+    a - b
+}
+
+priv fn px_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn px_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn px_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    px_min_i64(px_max_i64(x, lo), hi)
+}
+
+/// Order-preserving IEEE-754 `f32::total_cmp` key.
+priv fn px_f32_sort_key(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x)
+    let key = if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0x7FFF_FFFFu32
+    } else {
+        bits
+    }
+    key.cast_signed()
+}
+
+priv fn px_f32_total_lt(a: f32, b: f32) -> bool {
+    px_f32_sort_key(a) < px_f32_sort_key(b)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn px_addr_add(base: u64, off: u64) -> Option<u64> {
+    if base == 0u64 { return .None }
+    checked_add_u64(base, off)
+}
+
+priv fn px_addr_indexed(base: u64, idx: u64, stride: u64) -> Option<u64> {
+    if base == 0u64 { return .None }
+    let .Some(off) = checked_mul_u64(idx, stride) else { return .None }
+    checked_add_u64(base, off)
+}
+
+priv fn px_rd_vec3(addr: u64) -> Option<[f32; 3]> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return .None }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return .None }
+    let .Some(x) = guest_rd_f32(addr) else { return .None }
+    let .Some(y) = guest_rd_f32(a1) else { return .None }
+    let .Some(z) = guest_rd_f32(a2) else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn px_wr_vec3(addr: u64, v: [f32; 3]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return false }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return false }
+    guest_wr_f32(addr, v[0]) && guest_wr_f32(a1, v[1]) && guest_wr_f32(a2, v[2])
+}
+
+priv fn px_rd_vec4(addr: u64) -> Option<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return .None }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return .None }
+    let .Some(a3) = checked_add_u64(addr, 12u64) else { return .None }
+    let .Some(x) = guest_rd_f32(addr) else { return .None }
+    let .Some(y) = guest_rd_f32(a1) else { return .None }
+    let .Some(z) = guest_rd_f32(a2) else { return .None }
+    let .Some(w) = guest_rd_f32(a3) else { return .None }
+    .Some([x, y, z, w])
+}
+
+priv fn px_wr_vec4(addr: u64, v: [f32; 4]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return false }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return false }
+    let .Some(a3) = checked_add_u64(addr, 12u64) else { return false }
+    guest_wr_f32(addr, v[0]) && guest_wr_f32(a1, v[1]) && guest_wr_f32(a2, v[2]) && guest_wr_f32(a3, v[3])
+}
+
+priv fn px_rd_u32x3(addr: u64) -> Option<[u32; 3]> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return .None }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return .None }
+    let .Some(x) = guest_rd_u32(addr) else { return .None }
+    let .Some(y) = guest_rd_u32(a1) else { return .None }
+    let .Some(z) = guest_rd_u32(a2) else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn px_wr_u32x3(addr: u64, v: [u32; 3]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(a1) = checked_add_u64(addr, 4u64) else { return false }
+    let .Some(a2) = checked_add_u64(addr, 8u64) else { return false }
+    guest_wr_u32(addr, v[0]) && guest_wr_u32(a1, v[1]) && guest_wr_u32(a2, v[2])
+}
+
+priv fn px_rd_pose(pose: u64) -> PxTransform needs { port_guest_mem.GuestMemSys } {
+    let ident = PxTransform {
+        q: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        p: [0.0f32, 0.0f32, 0.0f32]
+    }
+    if pose == 0u64 { return ident }
+    let .Some(q) = px_rd_vec4(pose) else { return ident }
+    let .Some(p_addr) = checked_add_u64(pose, 0x10u64) else { return ident }
+    let .Some(p) = px_rd_vec3(p_addr) else { return ident }
+    PxTransform { q, p }
+}
+
+priv fn px_wr_pose(addr: u64, t: PxTransform) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(p_addr) = checked_add_u64(addr, 0x10u64) else { return false }
+    px_wr_vec4(addr, t.q) && px_wr_vec3(p_addr, t.p)
+}
+
+priv fn px_wr_bounds(addr: u64, b: PxBounds3) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(max_addr) = checked_add_u64(addr, 0x0Cu64) else { return false }
+    px_wr_vec3(addr, b.minimum) && px_wr_vec3(max_addr, b.maximum)
+}
+
+priv fn px_rd_mesh_scale(addr: u64) -> Option<PxMeshScale> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(scale) = px_rd_vec3(addr) else { return .None }
+    let .Some(r_addr) = checked_add_u64(addr, 0x0Cu64) else { return .None }
+    let .Some(rotation) = px_rd_vec4(r_addr) else { return .None }
+    .Some(PxMeshScale { scale, rotation })
+}
+
+priv fn px_rd_hf_sample(addr: u64) -> Option<PxHeightFieldSample> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(a2) = checked_add_u64(addr, 2u64) else { return .None }
+    let .Some(a3) = checked_add_u64(addr, 3u64) else { return .None }
+    let .Some(height) = guest_rd_i16(addr) else { return .None }
+    let .Some(material_index0) = guest_rd_u8(a2) else { return .None }
+    let .Some(material_index1) = guest_rd_u8(a3) else { return .None }
+    .Some(PxHeightFieldSample { height, material_index0, material_index1 })
+}
+
+priv fn px_rd_tri(addr: u64) -> Option<PxTri> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(a1) = checked_add_u64(addr, 12u64) else { return .None }
+    let .Some(a2) = checked_add_u64(addr, 24u64) else { return .None }
+    let .Some(v0) = px_rd_vec3(addr) else { return .None }
+    let .Some(v1) = px_rd_vec3(a1) else { return .None }
+    let .Some(v2) = px_rd_vec3(a2) else { return .None }
+    .Some(PxTri { v0, v1, v2 })
+}
+
+priv fn px_wr_tri(addr: u64, t: PxTri) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let .Some(a1) = checked_add_u64(addr, 12u64) else { return false }
+    let .Some(a2) = checked_add_u64(addr, 24u64) else { return false }
+    px_wr_vec3(addr, t.v0) && px_wr_vec3(a1, t.v1) && px_wr_vec3(a2, t.v2)
+}
+
+// ---------------------------------------------------------------------------
+// 3D vector, quaternion, and rigid transform math helpers
+// ---------------------------------------------------------------------------
+
+priv fn px_v3_zero() -> [f32; 3] {
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn px_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn px_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn px_v3_neg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+priv fn px_v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn px_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn px_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn px_v3_len_sq(a: [f32; 3]) -> f32 {
+    px_v3_dot(a, a)
+}
+
+priv fn px_v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(px_v3_len_sq(a))
+}
+
+priv fn px_v3_norm_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = px_v3_len_sq(a)
+    if l2 > 1.0e-12f32 {
+        px_v3_scale(a, 1.0f32 / std.f32.sqrt(l2))
+    } else {
+        fallback
+    }
+}
+
+priv fn px_quat_basis(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let x2 = x + x
+    let y2 = y + y
+    let z2 = z + z
+    let xx = x2 * x
+    let yy = y2 * y
+    let zz = z2 * z
+    let xy = x2 * y
+    let xz = x2 * z
+    let xw = x2 * w
+    let yz = y2 * z
+    let yw = y2 * w
+    let zw = z2 * w
+    [
+        [1.0f32 - yy - zz, xy + zw, xz - yw],
+        [xy - zw, 1.0f32 - xx - zz, yz + xw],
+        [xz + yw, yz - xw, 1.0f32 - xx - yy],
+    ]
+}
+
+priv fn px_quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let b = px_quat_basis(q)
+    [
+        b[0][0] * v[0] + b[1][0] * v[1] + b[2][0] * v[2],
+        b[0][1] * v[0] + b[1][1] * v[1] + b[2][1] * v[2],
+        b[0][2] * v[0] + b[1][2] * v[1] + b[2][2] * v[2],
+    ]
+}
+
+priv fn px_quat_rotate_inv(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let b = px_quat_basis(q)
+    [px_v3_dot(b[0], v), px_v3_dot(b[1], v), px_v3_dot(b[2], v)]
+}
+
+priv fn px_pose_transform(pose: PxTransform, local: [f32; 3]) -> [f32; 3] {
+    px_v3_add(px_quat_rotate(pose.q, local), pose.p)
+}
+
+priv fn px_pose_transform_inv(pose: PxTransform, world: [f32; 3]) -> [f32; 3] {
+    px_quat_rotate_inv(pose.q, px_v3_sub(world, pose.p))
+}
+
+/// Shortest-arc quaternion rotating unit vector `v0` onto `v1`
+/// (ported from `pxfoundation_x64.rs::shortest_rotation_quat`).
+priv fn px_shortest_rotation_quat(v0: [f32; 3], v1: [f32; 3]) -> [f32; 4] {
+    let d = v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2]
+    let cross: [f32; 3] = [
+        v0[1] * v1[2] - v0[2] * v1[1],
+        v0[2] * v1[0] - v0[0] * v1[2],
+        v0[0] * v1[1] - v0[1] * v1[0],
+    ]
+    if d > -1.0f32 {
+        let s = std.f32.sqrt((1.0f32 + d) * 2.0f32)
+        if s > 1.0e-6f32 {
+            let r = 1.0f32 / s
+            return [cross[0] * r, cross[1] * r, cross[2] * r, 0.5f32 * s]
+        }
+    }
+    if std.f32.abs(v0[0]) < std.f32.abs(v0[1]) {
+        let len = f32_max(std.f32.sqrt(v0[1] * v0[1] + v0[2] * v0[2]), 1.0e-6f32)
+        [0.0f32, -v0[2] / len, v0[1] / len, 0.0f32]
+    } else {
+        let len = f32_max(std.f32.sqrt(v0[0] * v0[0] + v0[2] * v0[2]), 1.0e-6f32)
+        [v0[2] / len, 0.0f32, -v0[0] / len, 0.0f32]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WorldPlane, PxBounds3, PxMeshScale, and geometry classifiers
+// ---------------------------------------------------------------------------
+
+priv fn px_world_plane_from_pose(pose: PxTransform) -> PxWorldPlane {
+    let n = px_v3_norm_or(px_quat_basis(pose.q)[0], [1.0f32, 0.0f32, 0.0f32])
+    PxWorldPlane {
+        n
+        d: -px_v3_dot(pose.p, n)
+    }
+}
+
+priv fn px_world_plane_distance(pl: PxWorldPlane, pt: [f32; 3]) -> f32 {
+    px_v3_dot(pt, pl.n) + pl.d
+}
+
+priv fn px_bounds_empty() -> PxBounds3 {
+    let big = px_max_bounds_extents()
+    PxBounds3 {
+        minimum: [big, big, big]
+        maximum: [-big, -big, -big]
+    }
+}
+
+priv fn px_bounds_from_point(p: [f32; 3]) -> PxBounds3 {
+    PxBounds3 { minimum: p, maximum: p }
+}
+
+priv fn px_bounds_include(mut b: PxBounds3, p: [f32; 3]) {
+    for i in 0u64..3u64 {
+        if p[i] < b.minimum[i] {
+            b.minimum[i] = p[i]
+        }
+        if p[i] > b.maximum[i] {
+            b.maximum[i] = p[i]
+        }
+    }
+}
+
+priv fn px_bounds_is_empty(b: PxBounds3) -> bool {
+    b.minimum[0] > b.maximum[0]
+        || b.minimum[1] > b.maximum[1]
+        || b.minimum[2] > b.maximum[2]
+}
+
+priv fn px_bounds_overlaps(a: PxBounds3, b: PxBounds3) -> bool {
+    a.minimum[0] <= b.maximum[0]
+        && a.maximum[0] >= b.minimum[0]
+        && a.minimum[1] <= b.maximum[1]
+        && a.maximum[1] >= b.minimum[1]
+        && a.minimum[2] <= b.maximum[2]
+        && a.maximum[2] >= b.minimum[2]
+}
+
+priv fn px_bounds_expand(b: PxBounds3, margin: f32) -> PxBounds3 {
+    PxBounds3 {
+        minimum: [b.minimum[0] - margin, b.minimum[1] - margin, b.minimum[2] - margin]
+        maximum: [b.maximum[0] + margin, b.maximum[1] + margin, b.maximum[2] + margin]
+    }
+}
+
+priv fn px_bounds_scale_inflation(b: PxBounds3, infl: f32) -> PxBounds3 {
+    if px_bounds_is_empty(b) || std.f32.abs(infl - 1.0f32) <= 1.0e-6f32 {
+        return b
+    }
+    let min_pt = b.minimum
+    let max_pt = b.maximum
+    for i in 0u64..3u64 {
+        let c = (max_pt[i] + min_pt[i]) * 0.5f32
+        let e = (max_pt[i] - min_pt[i]) * 0.5f32 * infl
+        min_pt[i] = c - e
+        max_pt[i] = c + e
+    }
+    PxBounds3 { minimum: min_pt, maximum: max_pt }
+}
+
+priv fn px_bounds_from_triangle(tri: PxTri) -> PxBounds3 {
+    let b = px_bounds_from_point(tri.v0)
+    px_bounds_include(mut b, tri.v1)
+    px_bounds_include(mut b, tri.v2)
+    b
+}
+
+priv fn px_scale_sanitized_rot(ms: PxMeshScale) -> [f32; 4] {
+    let q = ms.rotation
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if l2 > 1.0e-6f32 && f32_is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn px_scale_has_neg_det(ms: PxMeshScale) -> bool {
+    (ms.scale[0] * ms.scale[1] * ms.scale[2]) < 0.0f32
+}
+
+priv fn px_scale_transform(ms: PxMeshScale, v: [f32; 3]) -> [f32; 3] {
+    let q = px_scale_sanitized_rot(ms)
+    let r = px_quat_rotate_inv(q, v)
+    px_quat_rotate(q, [r[0] * ms.scale[0], r[1] * ms.scale[1], r[2] * ms.scale[2]])
+}
+
+priv fn px_scale_to_world(ms: PxMeshScale, pose: PxTransform, local: [f32; 3]) -> [f32; 3] {
+    px_pose_transform(pose, px_scale_transform(ms, local))
+}
+
+priv fn px_scale_transform_plane_to_world(
+    ms: PxMeshScale,
+    pose: PxTransform,
+    plane: [f32; 4],
+) -> Option<PxWorldPlane> {
+    let sx = ms.scale[0]
+    let sy = ms.scale[1]
+    let sz = ms.scale[2]
+    if !f32_is_finite(sx)
+        || !f32_is_finite(sy)
+        || !f32_is_finite(sz)
+        || std.f32.abs(sx) < 1.0e-12f32
+        || std.f32.abs(sy) < 1.0e-12f32
+        || std.f32.abs(sz) < 1.0e-12f32
+    {
+        return .None
+    }
+    let q = px_scale_sanitized_rot(ms)
+    let n_loc: [f32; 3] = [plane[0], plane[1], plane[2]]
+    let r = px_quat_rotate_inv(q, n_loc)
+    let n_scaled = px_quat_rotate(q, [r[0] / sx, r[1] / sy, r[2] / sz])
+    let n_world_raw = px_quat_rotate(pose.q, n_scaled)
+    let len = px_v3_len(n_world_raw)
+    if len <= 1.0e-12f32 || !f32_is_finite(len) {
+        return .None
+    }
+    let inv_len = 1.0f32 / len
+    let n = px_v3_scale(n_world_raw, inv_len)
+    let d = (plane[3] - px_v3_dot(n_world_raw, pose.p)) * inv_len
+    .Some(PxWorldPlane { n, d })
+}
+
+priv fn px_analytic_type_ord(g: PxAnalyticGeom) -> i32 {
+    match g {
+        .Sphere { .. } => PX_GEOM_SPHERE
+        .Plane => PX_GEOM_PLANE
+        .Capsule { .. } => PX_GEOM_CAPSULE
+        .BoxGeom { .. } => PX_GEOM_BOX
+    }
+}
+
+priv fn px_geom_type_ord(g: PxGeom) -> i32 {
+    match g {
+        .Sphere { .. } => PX_GEOM_SPHERE
+        .Plane => PX_GEOM_PLANE
+        .Capsule { .. } => PX_GEOM_CAPSULE
+        .BoxGeom { .. } => PX_GEOM_BOX
+        .ConvexMesh { .. } => PX_GEOM_CONVEX_MESH
+        .TriangleMesh { .. } => PX_GEOM_TRIANGLE_MESH
+        .HeightField { .. } => PX_GEOM_HEIGHTFIELD
+    }
+}
+
+priv fn px_geom_as_analytic(g: PxGeom) -> Option<PxAnalyticGeom> {
+    match g {
+        .Sphere { radius } => .Some(.Sphere { radius })
+        .Plane => .Some(.Plane)
+        .Capsule { radius, half_height } => .Some(.Capsule { radius, half_height })
+        .BoxGeom { half_extents } => .Some(.BoxGeom { half_extents })
+        _ => .None
+    }
+}
+
+priv fn px_geom_as_convex(g: PxGeom) -> Option<PxConvexGeom> {
+    match g {
+        .Sphere { radius } => .Some(.Sphere { radius })
+        .Capsule { radius, half_height } => .Some(.Capsule { radius, half_height })
+        .BoxGeom { half_extents } => .Some(.BoxGeom { half_extents })
+        .ConvexMesh { cv, scale } if cv.vertices != 0u64 && cv.nb_verts > 0u64 => {
+            .Some(.ConvexMesh { cv, scale })
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/physx3common_x64.rs.
+// Convex world bounds, convex-vs-triangle overlap/penetration, iterative
+// Gauss-Seidel triangle-set MTD, and complete overlap/penetration dispatch
+// across all 7 PhysX 3.4.2 geometry types.
+
+namespace win32_t3_middleware_1
+
+/// World-space AABB for any bounded convex query primitive (with additive `margin`).
+priv fn px_convex_geom_world_bounds(
+    g: PxConvexGeom,
+    pose: PxTransform,
+    margin: f32,
+) -> Option<PxBounds3> needs { port_guest_mem.GuestMemSys } {
+    let m = f32_max(margin, 0.0f32)
+    match g {
+        .Sphere { radius } => {
+            let e = radius + m
+            .Some(PxBounds3 {
+                minimum: [pose.p[0] - e, pose.p[1] - e, pose.p[2] - e]
+                maximum: [pose.p[0] + e, pose.p[1] + e, pose.p[2] + e]
+            })
+        }
+        .Capsule { radius, half_height } => {
+            let d = px_quat_basis(pose.q)[0]
+            let ext = px_v3_zero()
+            for i in 0u64..3u64 {
+                ext[i] = std.f32.abs(d[i]) * half_height + radius + m
+            }
+            .Some(PxBounds3 {
+                minimum: px_v3_sub(pose.p, ext)
+                maximum: px_v3_add(pose.p, ext)
+            })
+        }
+        .BoxGeom { half_extents: he } => {
+            let axes = px_quat_basis(pose.q)
+            let ext = px_v3_zero()
+            for i in 0u64..3u64 {
+                ext[i] = std.f32.abs(axes[0][i] * he[0])
+                    + std.f32.abs(axes[1][i] * he[1])
+                    + std.f32.abs(axes[2][i] * he[2])
+                    + m
+            }
+            .Some(PxBounds3 {
+                minimum: px_v3_sub(pose.p, ext)
+                maximum: px_v3_add(pose.p, ext)
+            })
+        }
+        .ConvexMesh { cv, scale } => {
+            let .Some(b) = px_convex_world_bounds(cv, scale, pose) else { return .None }
+            .Some(px_bounds_expand(b, m))
+        }
+    }
+}
+
+/// Exact overlap test between a bounded convex primitive and a world-space triangle.
+priv fn px_overlap_convex_vs_triangle(
+    g0: PxConvexGeom,
+    p0: PxTransform,
+    tri: PxTri,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    match g0 {
+        .Sphere { radius } => {
+            let (cp, _) = px_closest_point_on_triangle(tri.v0, tri.v1, tri.v2, p0.p)
+            px_v3_len_sq(px_v3_sub(p0.p, cp)) <= radius * radius
+        }
+        .Capsule { radius, half_height } => {
+            let (c0, c1) = px_capsule_segment(p0, half_height)
+            let (d2, _, _) = px_dist_segment_triangle_sq(c0, c1, tri)
+            d2 <= radius * radius
+        }
+        .BoxGeom { half_extents } => px_overlap_obb_triangle(p0, half_extents, tri)
+        .ConvexMesh { .. } => {
+            let sa = px_support_from_convex(g0, p0, 0.0f32)
+            let sb = px_support_from_triangle(tri)
+            px_gjk_intersect(sa, sb).is_some()
+        }
+    }
+}
+
+/// Exact MTD `(dir, depth)` pushing `g0` at `p0` out of world triangle `tri`.
+priv fn px_penetration_convex_vs_triangle(
+    g0: PxConvexGeom,
+    p0: PxTransform,
+    tri: PxTri,
+) -> Option<([f32; 3], f32)> needs { port_guest_mem.GuestMemSys } {
+    match g0 {
+        .Sphere { radius } => {
+            let (cp, _) = px_closest_point_on_triangle(tri.v0, tri.v1, tri.v2, p0.p)
+            let delta = px_v3_sub(p0.p, cp)
+            let d2 = px_v3_len_sq(delta)
+            if d2 > radius * radius { return .None }
+            if d2 > 1.0e-12f32 {
+                let d = std.f32.sqrt(d2)
+                .Some((px_v3_scale(delta, 1.0f32 / d), f32_max(radius - d, 0.0f32)))
+            } else {
+                let tn = px_v3_norm_or(
+                    px_v3_cross(px_v3_sub(tri.v1, tri.v0), px_v3_sub(tri.v2, tri.v0)),
+                    [0.0f32, 1.0f32, 0.0f32],
+                )
+                .Some((tn, f32_max(radius, 0.0f32)))
+            }
+        }
+        .Capsule { radius, half_height } => {
+            let (c0, c1) = px_capsule_segment(p0, half_height)
+            let (d2, seg_pt, tri_pt) = px_dist_segment_triangle_sq(c0, c1, tri)
+            if d2 > radius * radius { return .None }
+            if d2 > 1.0e-12f32 {
+                let d = std.f32.sqrt(d2)
+                let dir = px_v3_norm_or(px_v3_sub(seg_pt, tri_pt), [0.0f32, 1.0f32, 0.0f32])
+                .Some((dir, f32_max(radius - d, 0.0f32)))
+            } else {
+                let sa = px_support_from_convex(g0, p0, 0.0f32)
+                let sb = px_support_from_triangle(tri)
+                px_gjk_epa_penetration(sa, sb)
+            }
+        }
+        .BoxGeom { half_extents } => px_penetration_obb_triangle(p0, half_extents, tri)
+        .ConvexMesh { .. } => {
+            let sa = px_support_from_convex(g0, p0, 0.0f32)
+            let sb = px_support_from_triangle(tri)
+            px_gjk_epa_penetration(sa, sb)
+        }
+    }
+}
+
+/// Iterative greedy max-depth Gauss-Seidel MTD over candidate triangles (matches `GuMTD.cpp`).
+priv fn px_compute_penetration_vs_triangles(
+    g0: PxConvexGeom,
+    p0: PxTransform,
+    tris: Vec<PxTri>,
+) -> Option<([f32; 3], f32)> needs { port_guest_mem.GuestMemSys } {
+    if tris.is_empty() { return .None }
+    let cur_p0 = p0
+    let accum = px_v3_zero()
+    let any_overlap = false
+    let last_dir: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+
+    for _iter in 0u64..8u64 {
+        let deepest_depth = -1.0f32
+        let deepest_dir: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+        for ti in 0u64..tris.len() {
+            if px_penetration_convex_vs_triangle(g0, cur_p0, tris[ti]) is .Some((dir, depth)) {
+                any_overlap = true
+                if depth > deepest_depth {
+                    deepest_depth = depth
+                    deepest_dir = dir
+                }
+            }
+        }
+        if deepest_depth < 0.0f32 { break }
+        last_dir = deepest_dir
+        if deepest_depth <= 1.0e-6f32 { break }
+        let step = px_v3_scale(deepest_dir, deepest_depth)
+        cur_p0.p = px_v3_add(cur_p0.p, step)
+        accum = px_v3_add(accum, step)
+    }
+
+    if !any_overlap { return .None }
+    let total_depth = px_v3_len(accum)
+    if total_depth > 1.0e-6f32 {
+        .Some((px_v3_scale(accum, 1.0f32 / total_depth), total_depth))
+    } else {
+        .Some((px_v3_norm_or(last_dir, [0.0f32, 1.0f32, 0.0f32]), 0.0f32))
+    }
+}
+
+/// Sphere vs ConvexMesh penetration (polygon-plane interior + face/GJK exterior).
+priv fn px_penetration_sphere_vs_convex(
+    radius: f32,
+    sphere_pose: PxTransform,
+    cv: PxConvexMeshView,
+    scale: PxMeshScale,
+    convex_pose: PxTransform,
+) -> Option<([f32; 3], f32)> needs { port_guest_mem.GuestMemSys } {
+    if !px_convex_has_hull(cv) { return .None }
+    if cv.nb_polys > 0u64 && cv.polygons != 0u64 {
+        let max_d = -f32_max_val()
+        let best_n: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+        let any_plane = false
+        for i in 0u64..cv.nb_polys {
+            let poly = px_convex_polygon(cv, i)
+            if px_scale_transform_plane_to_world(scale, convex_pose, poly.plane) is .Some(pl) {
+                any_plane = true
+                let d = px_world_plane_distance(pl, sphere_pose.p)
+                if d > max_d {
+                    max_d = d
+                    best_n = pl.n
+                }
+            }
+        }
+        if any_plane && max_d <= 0.0f32 {
+            return .Some((best_n, f32_max(radius - max_d, 0.0f32)))
+        }
+        let .Some((d2, cp)) = px_point_distance_convex_mesh(sphere_pose.p, cv, scale, convex_pose) else {
+            return .None
+        }
+        if d2 > radius * radius { return .None }
+        let d = std.f32.sqrt(d2)
+        let dir = px_v3_norm_or(px_v3_sub(sphere_pose.p, cp), best_n)
+        return .Some((dir, f32_max(radius - d, 0.0f32)))
+    }
+    let sa = px_support_from_convex(.Sphere { radius }, sphere_pose, 0.0f32)
+    let sb = px_support_from_convex(.ConvexMesh { cv: cv.clone(), scale }, convex_pose, 0.0f32)
+    px_gjk_epa_penetration(sa, sb)
+}
+
+/// Complete overlap test across all 7 PhysX 3.4 geometry types.
+priv fn px_overlap_geom(
+    g0: PxGeom,
+    p0: PxTransform,
+    g1: PxGeom,
+    p1: PxTransform,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if px_geom_as_analytic(g0) is .Some(a0) && px_geom_as_analytic(g1) is .Some(a1) {
+        return px_overlap_analytic(a0, p0, a1, p1)
+    }
+    if px_geom_type_ord(g0) > px_geom_type_ord(g1) {
+        return px_overlap_geom(g1, p1, g0, p0)
+    }
+    match g1 {
+        .ConvexMesh { cv, scale } => match g0 {
+            .Plane => {
+                if !px_convex_has_hull(cv) { return false }
+                let pl = px_world_plane_from_pose(p0)
+                for i in 0u64..cv.nb_verts {
+                    if px_world_plane_distance(pl, px_convex_world_vertex(cv, i, scale, p1)) <= 0.0f32 {
+                        return true
+                    }
+                }
+                false
+            }
+            .Sphere { radius } => {
+                let .Some((d2, _)) = px_point_distance_convex_mesh(p0.p, cv, scale, p1) else {
+                    return false
+                }
+                d2 <= radius * radius
+            }
+            _ => {
+                let .Some(c0) = px_geom_as_convex(g0) else { return false }
+                if !px_convex_has_hull(cv) { return false }
+                if px_convex_geom_world_bounds(c0, p0, 0.0f32) is .Some(b0)
+                    && px_convex_world_bounds(cv, scale, p1) is .Some(b1)
+                {
+                    if !px_bounds_overlaps(b0, b1) { return false }
+                }
+                let sa = px_support_from_convex(c0, p0, 0.0f32)
+                let sb = px_support_from_convex(.ConvexMesh { cv, scale }, p1, 0.0f32)
+                px_gjk_intersect(sa, sb).is_some()
+            }
+        }
+        .TriangleMesh { tm, scale, .. } => {
+            let .Some(c0) = px_geom_as_convex(g0) else { return false }
+            if !px_trimesh_has_mesh(tm) { return false }
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, 0.0f32) else { return false }
+            if px_trimesh_world_bounds(tm, scale, p1, false) is .Some(b1) {
+                if !px_bounds_overlaps(b0, b1) { return false }
+            }
+            for tri_idx in 0u64..tm.nb_tris {
+                let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, p1) else { continue }
+                if !px_bounds_overlaps(b0, px_bounds_from_triangle(wt.tri)) { continue }
+                if px_overlap_convex_vs_triangle(c0, p0, wt.tri) {
+                    return true
+                }
+            }
+            false
+        }
+        .HeightField { hf, height_scale, row_scale, column_scale, .. } => {
+            let .Some(c0) = px_geom_as_convex(g0) else { return false }
+            if !px_hf_has_samples(hf) { return false }
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, 0.0f32) else { return false }
+            let .Some(rng) = px_hf_cell_range_for_world_bounds(hf, b0, row_scale, column_scale, p1) else {
+                return false
+            }
+            for r in rng.r_lo..=rng.r_hi {
+                for c in rng.c_lo..=rng.c_hi {
+                    let ct = px_hf_cell_triangles(hf, r, c, height_scale, row_scale, column_scale, p1)
+                    if ct.t0 is .Some(it0) {
+                        if px_bounds_overlaps(b0, px_bounds_from_triangle(it0.tri))
+                            && px_overlap_convex_vs_triangle(c0, p0, it0.tri)
+                        {
+                            return true
+                        }
+                    }
+                    if ct.t1 is .Some(it1) {
+                        if px_bounds_overlaps(b0, px_bounds_from_triangle(it1.tri))
+                            && px_overlap_convex_vs_triangle(c0, p0, it1.tri)
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Complete penetration (MTD) test across all 7 PhysX 3.4 geometry types.
+/// Returns `Some((dir, depth))` pushing `g0` out of `g1`.
+priv fn px_compute_penetration_geom(
+    g0: PxGeom,
+    p0: PxTransform,
+    g1: PxGeom,
+    p1: PxTransform,
+) -> Option<([f32; 3], f32)> needs { port_guest_mem.GuestMemSys } {
+    if px_geom_as_analytic(g0) is .Some(a0) && px_geom_as_analytic(g1) is .Some(a1) {
+        return px_compute_penetration_analytic(a0, p0, a1, p1)
+    }
+    if px_geom_type_ord(g0) > px_geom_type_ord(g1) {
+        let .Some((dir, depth)) = px_compute_penetration_geom(g1, p1, g0, p0) else {
+            return .None
+        }
+        return .Some((px_v3_neg(dir), depth))
+    }
+    match g1 {
+        .ConvexMesh { cv, scale } => match g0 {
+            .Plane => {
+                if !px_convex_has_hull(cv) { return .None }
+                let pl = px_world_plane_from_pose(p0)
+                let min_d = f32_max_val()
+                for i in 0u64..cv.nb_verts {
+                    let d = px_world_plane_distance(pl, px_convex_world_vertex(cv, i, scale, p1))
+                    if d < min_d { min_d = d }
+                }
+                if min_d > 0.0f32 { return .None }
+                .Some((px_v3_neg(pl.n), f32_max(-min_d, 0.0f32)))
+            }
+            .Sphere { radius } => px_penetration_sphere_vs_convex(radius, p0, cv, scale, p1)
+            _ => {
+                let .Some(c0) = px_geom_as_convex(g0) else { return .None }
+                if !px_convex_has_hull(cv) { return .None }
+                if px_convex_geom_world_bounds(c0, p0, 0.0f32) is .Some(b0)
+                    && px_convex_world_bounds(cv, scale, p1) is .Some(b1)
+                {
+                    if !px_bounds_overlaps(b0, b1) { return .None }
+                }
+                let sa = px_support_from_convex(c0, p0, 0.0f32)
+                let sb = px_support_from_convex(.ConvexMesh { cv, scale }, p1, 0.0f32)
+                px_gjk_epa_penetration(sa, sb)
+            }
+        }
+        .TriangleMesh { tm, scale, .. } => {
+            let .Some(c0) = px_geom_as_convex(g0) else { return .None }
+            if !px_trimesh_has_mesh(tm) { return .None }
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, 0.0f32) else { return .None }
+            if px_trimesh_world_bounds(tm, scale, p1, false) is .Some(b1) {
+                if !px_bounds_overlaps(b0, b1) { return .None }
+            }
+            let candidates: Vec<PxTri> = []
+            for tri_idx in 0u64..tm.nb_tris {
+                let .Some(wt) = px_trimesh_world_triangle(tm, tri_idx, scale, p1) else { continue }
+                if px_bounds_overlaps(b0, px_bounds_from_triangle(wt.tri)) {
+                    candidates.push(wt.tri)
+                }
+            }
+            px_compute_penetration_vs_triangles(c0, p0, candidates)
+        }
+        .HeightField { hf, height_scale, row_scale, column_scale, .. } => {
+            let .Some(c0) = px_geom_as_convex(g0) else { return .None }
+            if !px_hf_has_samples(hf) { return .None }
+            let .Some(b0) = px_convex_geom_world_bounds(c0, p0, 0.0f32) else { return .None }
+            let .Some(rng) = px_hf_cell_range_for_world_bounds(hf, b0, row_scale, column_scale, p1) else {
+                return .None
+            }
+            let candidates: Vec<PxTri> = []
+            for r in rng.r_lo..=rng.r_hi {
+                for c in rng.c_lo..=rng.c_hi {
+                    let ct = px_hf_cell_triangles(hf, r, c, height_scale, row_scale, column_scale, p1)
+                    if ct.t0 is .Some(it0) {
+                        if px_bounds_overlaps(b0, px_bounds_from_triangle(it0.tri)) {
+                            candidates.push(it0.tri)
+                        }
+                    }
+                    if ct.t1 is .Some(it1) {
+                        if px_bounds_overlaps(b0, px_bounds_from_triangle(it1.tri)) {
+                            candidates.push(it1.tri)
+                        }
+                    }
+                }
+            }
+            px_compute_penetration_vs_triangles(c0, p0, candidates)
+        }
+        _ => .None
+    }
+}

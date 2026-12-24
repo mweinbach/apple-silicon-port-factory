@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msdelta.rs (derived from Wine 11.23
+// dlls/msdelta/ and include/msdelta.h, LGPL-2.1-or-later).
+// Implements all 15 `msdelta.dll` exports: `CreateDelta{A,B,W}`,
+// `ApplyDelta{A,B,ProvidedB,W}`, `GetDeltaInfo{A,B,W}`,
+// `GetDeltaSignature{A,B,W}`, `DeltaFree`, and `DeltaNormalizeProvidedB`.
+// Real `PA19` delta application delegates to `mspatcha.blood` when
+// `DELTA_APPLY_FLAG_ALLOW_PA19` is set. Digests (`CALG_MD5`, `CALG_SHA1`,
+// `CALG_SHA_256`) delegate to `Middleware1Host.hash_bytes` (zero `std.crypto`,
+// failing closed with `ERROR_NOT_SUPPORTED` when unavailable). Proprietary
+// `PA30` creation, header inspection, and decompression fail honestly with
+// `ERROR_NOT_SUPPORTED`.
+
+namespace win32_t3_middleware_1
+
+pub const DELTA_MAX_HASH_SIZE: u64 = 32u64
+pub const DELTA_FILE_TYPE_RAW: i64 = 0x0000_0001i64
+pub const DELTA_APPLY_FLAG_ALLOW_PA19: i64 = 0x0000_0001i64
+pub const DELTA_FLAG_IGNORE_FILE_SIZE_LIMIT: i64 = 0x0002_0000i64
+priv const DELTA_FILE_SIZE_LIMIT: u64 = 32u64 * 1024u64 * 1024u64
+
+// Win64 ABI sizes & offsets (`DELTA_INPUT` = 24, `DELTA_OUTPUT` = 16, `DELTA_HASH` = 36)
+priv const DELTA_INPUT_SIZE: u64 = 24u64
+priv const DELTA_OUTPUT_SIZE: u64 = 16u64
+priv const DELTA_HASH_SIZE: u64 = 36u64
+
+priv fn is_pa30(data: [u8]) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == 'P'
+        && data[1u64] == 'A'
+        && data[2u64] == '3'
+        && data[3u64] == '0'
+}
+
+priv fn is_pa19(data: [u8]) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == 'P'
+        && data[1u64] == 'A'
+        && data[2u64] == '1'
+        && data[3u64] == '9'
+}
+
+priv fn read_delta_input(inp_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if inp_va == 0u64 { return .Ok([]) }
+    if !guest_ok(inp_va, DELTA_INPUT_SIZE, false) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let start_va = guest_rd_u64(inp_va) ?? 0u64
+    let sz = guest_rd_u64(inp_va + 8u64) ?? 0u64
+    if sz == 0u64 || start_va == 0u64 {
+        return .Ok([])
+    }
+    let .Some(buf) = guest_rd_bytes(start_va, sz) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(move buf)
+}
+
+priv fn write_delta_output(out_va: u64, ptr_va: u64, sz: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(out_va, ptr_va)
+    let _ = guest_wr_u64(out_va + 8u64, sz)
+}
+
+priv fn compute_and_write_hash(
+    alg_id: u32,
+    data: [u8],
+    lp_hash: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if !guest_ok(lp_hash, DELTA_HASH_SIZE, true) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let expected_len: u64 = match alg_id {
+        0u32 => 0u64
+        CALG_SHA_256 => 32u64
+        CALG_SHA1 => 20u64
+        CALG_MD5 => 16u64
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if expected_len == 0u64 {
+        let _ = guest_zero(lp_hash, DELTA_HASH_SIZE)
+        return .Ok(())
+    }
+    let .Some(digest) = Middleware1Host.hash_bytes(alg_id, data) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if digest.len() != expected_len {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let _ = guest_zero(lp_hash, DELTA_HASH_SIZE)
+    let _ = guest_wr_u32(lp_hash, expected_len.to_u32())
+    if !guest_wr_bytes_raw(lp_hash + 4u64, digest.view_of()) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn validate_create_delta_args(
+    file_type_set: i64,
+    set_flags: i64,
+    reset_flags: i64,
+    source_len: u64,
+    target_len: u64,
+    hash_alg_id: u32,
+) -> u32 {
+    if file_type_set == 0i64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let flags = set_flags & (reset_flags ^ -1i64)
+    if (flags & DELTA_FLAG_IGNORE_FILE_SIZE_LIMIT) == 0i64
+        && (source_len > DELTA_FILE_SIZE_LIMIT || target_len > DELTA_FILE_SIZE_LIMIT)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if hash_alg_id != 0u32
+        && hash_alg_id != CALG_MD5
+        && hash_alg_id != CALG_SHA1
+        && hash_alg_id != CALG_SHA_256
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_NOT_SUPPORTED
+}
+
+priv fn apply_delta_bytes(
+    apply_flags: i64,
+    source: [u8],
+    delta: [u8],
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if is_pa19(delta) {
+        if (apply_flags & DELTA_APPLY_FLAG_ALLOW_PA19) == 0i64 {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        let res = apply_pa19_buffers(delta, source, 0u32, 0u64, 0u64, false)
+        return match res {
+            .Ok(r) => .Ok(r.data)
+            .Err(e) => .Err(e)
+        }
+    }
+    if is_pa30(delta) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Err(ERROR_INVALID_DATA)
+}
+
+priv fn read_optional_source_file(path_opt: Option<str>) -> Result<Vec<u8>, u32> needs { Middleware1Host } {
+    let .Some(s) = path_opt else { return .Ok([]) }
+    if s.is_empty() { return .Ok([]) }
+    match Middleware1Host.read_file(s) {
+        .Ok(b) => .Ok(move b)
+        .Err(_) => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+/// `DeltaFree`.
+pub fn msdelta_delta_free(
+    mut st: Middleware1State,
+    lp_memory: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_memory == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if st.delta_allocs.remove(lp_memory) {
+        heap_free(mut st, lp_memory)
+        set_last_error(ERROR_SUCCESS)
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        WIN32_FALSE
+    }
+}
+
+/// `GetDeltaSignatureB`.
+pub fn msdelta_get_delta_signature_b(
+    file_type_set: i64,
+    hash_alg_id: u32,
+    source_va: u64,
+    lp_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if file_type_set == 0i64 || lp_hash == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let src = match read_delta_input(source_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let eff = if hash_alg_id == 0u32 { CALG_SHA_256 } else { hash_alg_id }
+    match compute_and_write_hash(eff, src.view_of(), lp_hash) {
+        .Ok(_) => {
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn get_delta_sig_path(
+    file_type_set: i64,
+    hash_alg_id: u32,
+    path_opt: Option<str>,
+    lp_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if file_type_set == 0i64 || lp_hash == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(name) = path_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let data = match Middleware1Host.read_file(name) {
+        .Ok(b) => move b
+        .Err(_) => {
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    let eff = if hash_alg_id == 0u32 { CALG_SHA_256 } else { hash_alg_id }
+    match compute_and_write_hash(eff, data.view_of(), lp_hash) {
+        .Ok(_) => {
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `GetDeltaSignatureA`.
+pub fn msdelta_get_delta_signature_a(
+    file_type_set: i64,
+    hash_alg_id: u32,
+    name_va: u64,
+    lp_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    get_delta_sig_path(file_type_set, hash_alg_id, guest_rd_cstr_opt(name_va), lp_hash)
+}
+
+/// `GetDeltaSignatureW`.
+pub fn msdelta_get_delta_signature_w(
+    file_type_set: i64,
+    hash_alg_id: u32,
+    name_va: u64,
+    lp_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    get_delta_sig_path(file_type_set, hash_alg_id, guest_rd_wstr_opt(name_va), lp_hash)
+}
+
+/// `GetDeltaInfoB`.
+pub fn msdelta_get_delta_info_b(
+    delta_va: u64,
+    lp_header_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if lp_header_info == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let delta = match read_delta_input(delta_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if is_pa30(delta.view_of()) {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    WIN32_FALSE
+}
+
+priv fn get_delta_info_path(
+    path_opt: Option<str>,
+    lp_header_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if lp_header_info == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(name) = path_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let data = match Middleware1Host.read_file(name) {
+        .Ok(b) => move b
+        .Err(_) => {
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    if is_pa30(data.view_of()) {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    WIN32_FALSE
+}
+
+/// `GetDeltaInfoA`.
+pub fn msdelta_get_delta_info_a(
+    name_va: u64,
+    lp_header_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    get_delta_info_path(guest_rd_cstr_opt(name_va), lp_header_info)
+}
+
+/// `GetDeltaInfoW`.
+pub fn msdelta_get_delta_info_w(
+    name_va: u64,
+    lp_header_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    get_delta_info_path(guest_rd_wstr_opt(name_va), lp_header_info)
+}
+
+/// `CreateDeltaB`.
+pub fn msdelta_create_delta_b(
+    file_type_set: i64,
+    set_flags: i64,
+    reset_flags: i64,
+    source_va: u64,
+    target_va: u64,
+    hash_alg_id: u32,
+    lp_delta: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if lp_delta == 0u64 || !guest_ok(lp_delta, DELTA_OUTPUT_SIZE, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    write_delta_output(lp_delta, 0u64, 0u64)
+    let source = match read_delta_input(source_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let target = match read_delta_input(target_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let err = validate_create_delta_args(
+        file_type_set, set_flags, reset_flags, source.len(), target.len(), hash_alg_id,
+    )
+    set_last_error(err)
+    WIN32_FALSE
+}
+
+priv fn create_delta_path(
+    file_type_set: i64,
+    set_flags: i64,
+    reset_flags: i64,
+    src_opt: Option<str>,
+    tgt_opt: Option<str>,
+    hash_alg_id: u32,
+    delta_opt: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(target_name) = tgt_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if delta_opt.is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let source = match read_optional_source_file(src_opt) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let target = match Middleware1Host.read_file(target_name) {
+        .Ok(b) => move b
+        .Err(_) => {
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    let err = validate_create_delta_args(
+        file_type_set, set_flags, reset_flags, source.len(), target.len(), hash_alg_id,
+    )
+    set_last_error(err)
+    WIN32_FALSE
+}
+
+/// `CreateDeltaA`.
+pub fn msdelta_create_delta_a(
+    file_type_set: i64,
+    set_flags: i64,
+    reset_flags: i64,
+    src_va: u64,
+    tgt_va: u64,
+    hash_alg_id: u32,
+    delta_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    create_delta_path(
+        file_type_set, set_flags, reset_flags,
+        guest_rd_cstr_opt(src_va), guest_rd_cstr_opt(tgt_va),
+        hash_alg_id, guest_rd_cstr_opt(delta_va),
+    )
+}
+
+/// `CreateDeltaW`.
+pub fn msdelta_create_delta_w(
+    file_type_set: i64,
+    set_flags: i64,
+    reset_flags: i64,
+    src_va: u64,
+    tgt_va: u64,
+    hash_alg_id: u32,
+    delta_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    create_delta_path(
+        file_type_set, set_flags, reset_flags,
+        guest_rd_wstr_opt(src_va), guest_rd_wstr_opt(tgt_va),
+        hash_alg_id, guest_rd_wstr_opt(delta_va),
+    )
+}
+
+/// `ApplyDeltaB`.
+pub fn msdelta_apply_delta_b(
+    mut st: Middleware1State,
+    apply_flags: i64,
+    source_va: u64,
+    delta_va: u64,
+    lp_target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if lp_target == 0u64 || !guest_ok(lp_target, DELTA_OUTPUT_SIZE, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let source = match read_delta_input(source_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let delta = match read_delta_input(delta_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let target = match apply_delta_bytes(apply_flags, source.view_of(), delta.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let alloc_sz = max_u64(target.len(), 1u64)
+    let mem = heap_alloc(mut st, alloc_sz)
+    if mem == 0u64 {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return WIN32_FALSE
+    }
+    if target.len() > 0u64 && !guest_wr_bytes_raw(mem, target.view_of()) {
+        heap_free(mut st, mem)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return WIN32_FALSE
+    }
+    let _ = st.delta_allocs.insert(mem)
+    write_delta_output(lp_target, mem, target.len())
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `ApplyDeltaProvidedB`.
+pub fn msdelta_apply_delta_provided_b(
+    apply_flags: i64,
+    source_va: u64,
+    delta_va: u64,
+    lp_target: u64,
+    u_target_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    if lp_target == 0u64 && u_target_size > 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let source = match read_delta_input(source_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let delta = match read_delta_input(delta_va) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let target = match apply_delta_bytes(apply_flags, source.view_of(), delta.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if target.len() > u_target_size {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if target.len() > 0u64 && !guest_wr_bytes(lp_target, target.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn apply_delta_path(
+    apply_flags: i64,
+    src_opt: Option<str>,
+    delta_opt: Option<str>,
+    tgt_opt: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    let .Some(delta_name) = delta_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(target_name) = tgt_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let source = match read_optional_source_file(src_opt) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let delta = match Middleware1Host.read_file(delta_name) {
+        .Ok(b) => move b
+        .Err(_) => {
+            set_last_error(ERROR_FILE_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    let target = match apply_delta_bytes(apply_flags, source.view_of(), delta.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    if Middleware1Host.write_file(target_name, target.view_of()) is .Err(_) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `ApplyDeltaA`.
+pub fn msdelta_apply_delta_a(
+    apply_flags: i64,
+    src_va: u64,
+    delta_va: u64,
+    tgt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    apply_delta_path(
+        apply_flags,
+        guest_rd_cstr_opt(src_va),
+        guest_rd_cstr_opt(delta_va),
+        guest_rd_cstr_opt(tgt_va),
+    )
+}
+
+/// `ApplyDeltaW`.
+pub fn msdelta_apply_delta_w(
+    apply_flags: i64,
+    src_va: u64,
+    delta_va: u64,
+    tgt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware1Host } {
+    apply_delta_path(
+        apply_flags,
+        guest_rd_wstr_opt(src_va),
+        guest_rd_wstr_opt(delta_va),
+        guest_rd_wstr_opt(tgt_va),
+    )
+}
+
+/// `DeltaNormalizeProvidedB`.
+pub fn msdelta_normalize_provided_b(
+    file_type: i64,
+    lp_source: u64,
+    u_source_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (lp_source == 0u64 && u_source_size > 0u64) || file_type == 0i64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if file_type != DELTA_FILE_TYPE_RAW {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
