@@ -37,6 +37,14 @@ pub const DEFAULT_MAX_SKIPPED_RECORDS: u64 = 4096u64
 /// reach and I-cache locality.
 pub const HOT_CHUNK_MAX_BYTES: u64 = 12u64 * 1024u64
 
+/// Maximum hot ARM64 instruction words per layout chunk (`3,072` words = `12 KiB`,
+/// matching Rust `ChunkAssembler::MAX_CHUNK_HOT`).
+pub const MAX_CHUNK_HOT_WORDS: u64 = 3072u64
+
+/// Maximum combined (hot + cold) ARM64 instruction words per layout chunk (`7,000` words,
+/// strictly under `±8,192`-word `tbz`/`tbnz` reach; matches Rust `MAX_CHUNK_SPAN`).
+pub const MAX_CHUNK_SPAN_WORDS: u64 = 7000u64
+
 /// Minimum worker thread count for `PrewarmOptions.threads`.
 pub const MIN_PREWARM_THREADS: u32 = 1u32
 
@@ -161,6 +169,23 @@ pub struct PrewarmOptions {
     /// Under Win64 ABI, treat architectural flags as dead (`0`) at `.Return` when `true`
     /// (defaults to `false`; `.Return` stays conservative `FLAG_ALL` unless opted in).
     pub flags_dead_at_ret: bool = false
+    /// Split compiled blocks inside each 12 KiB chunk into a dense hot `main` region
+    /// followed by cold out-of-line tails (`[0..hot_len)` then `[hot_len..chunk_len)`),
+    /// relocating internal PC-relative branches accurately. Defaults to `false` in
+    /// `PrewarmOptions.default()` and automatically defaults to `true` when
+    /// `jit.pin_regs && jit.budget_light` via `effective_split_hot_cold()` unless
+    /// overridden via `split_hot_cold_override`.
+    pub split_hot_cold: bool = false
+    /// Optional explicit override for `split_hot_cold` that applies even when
+    /// `jit.pin_regs && jit.budget_light`.
+    pub split_hot_cold_override: Option<bool> = .None
+    /// Optional extra runtime-discovered callback RVAs (e.g. from `load_runtime_callbacks`)
+    /// seeded alongside static roots (RVAs outside executable spans are ignored).
+    pub extra_callback_rvas: Vec<u64> = []
+    /// Optional module-relative RVAs of blocks known to cross a 16-byte granule under
+    /// `FEAT_LSE2` (e.g. from `load_runtime_lse2`). When `jit.lse2_tso` is `true`, blocks
+    /// at these RVAs are compiled with `lse2_tso = false` (safe inline alignment checks).
+    pub extra_lse2_strict_rvas: Vec<u64> = []
 }
 
 /// Resolve the effective `flags_dead_at_call` flag for `opts`: honors
@@ -170,6 +195,16 @@ pub fn PrewarmOptions.effective_flags_dead_at_call(opts: PrewarmOptions) -> bool
     match opts.flags_dead_at_call_override {
         .Some(v) => v
         .None => opts.flags_dead_at_call || default_flags_dead_at_call(opts.jit)
+    }
+}
+
+/// Resolve the effective `split_hot_cold` flag for `opts`: honors
+/// `split_hot_cold_override` when `.Some`, otherwise enables hot/cold chunk splitting
+/// when `opts.split_hot_cold` is set or `default_split_hot_cold(opts.jit)` is `true`.
+pub fn PrewarmOptions.effective_split_hot_cold(opts: PrewarmOptions) -> bool {
+    match opts.split_hot_cold_override {
+        .Some(v) => v
+        .None => opts.split_hot_cold || default_split_hot_cold(opts.jit)
     }
 }
 
@@ -199,6 +234,10 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         flags_dead_at_call: false
         flags_dead_at_call_override: .None
         flags_dead_at_ret: false
+        split_hot_cold: false
+        split_hot_cold_override: .None
+        extra_callback_rvas: []
+        extra_lse2_strict_rvas: []
     }
 }
 
@@ -256,6 +295,8 @@ pub struct PrewarmStats {
     pub trimmed_tail_branches: u64 = 0u64
     pub trimmed_tail_words: u64 = 0u64
     pub stub_banks: u64 = 0u64
+    pub hot_bytes: u64 = 0u64
+    pub cold_bytes: u64 = 0u64
     pub truncated_by_limit: bool = false
 }
 
@@ -1039,53 +1080,396 @@ priv fn check_trimmable_tail_target(
     .Some((site, match_li))
 }
 
-priv fn emit_block_words_into_bank(
-    mut img: aot_format.Image,
-    mut compiled: Vec<x86_jit.CompiledBlock>,
-    mut stub_sites: Vec<Vec<x86_jit.StubPatchSite>>,
-    idx: u64,
-    emit_wlen: u64,
-    cur_bank_off: u64,
-    stub_offs_opt: Option<x86_jit.StubBankOffsets>,
-) -> (u32, u32) fails { AotCacheError } {
-    let off = checked_add_u64_err(
-        aot_format.AOT_STUBS_BYTES,
-        checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
-    )?
-    if off > std.u32.MAX.to_u64() {
-        fail .Format(.Overflow)
+priv fn is_terminal_stub_kind(kind: x86_jit.StubKind) -> bool {
+    match kind {
+        .Exit | .BudgetExit | .LookupRip | .LookupRet | .LookupCall | .RetRas => true
+        _ => false
     }
-    let orig_wlen = compiled[idx].aot_words.len()
-    let wlen = std.num.min(emit_wlen, orig_wlen)
-    if wlen > std.u32.MAX.to_u64() {
-        fail .Format(.Overflow)
+}
+
+priv fn is_cold_only_stub_kind(kind: x86_jit.StubKind) -> bool {
+    match kind {
+        .ReloadXmm | .Vzeroupper | .ClearYmmHi | .LookupRet => true
+        _ => false
     }
-    for wi in 0u64..wlen {
-        img.code.push(compiled[idx].aot_words[wi])
+}
+
+priv fn is_hot_indirect_stub_kind(kind: x86_jit.StubKind) -> bool {
+    match kind {
+        .LookupRip | .LookupCall | .RetRas => true
+        _ => false
     }
-    if stub_offs_opt is .Some(soffs) && idx < stub_sites.len() && !stub_sites[idx].is_empty() {
-        for site in stub_sites[idx] {
-            let swo = site.word_offset.to_u64()
-            if swo >= wlen {
-                if swo < orig_wlen {
-                    // Trimmed unreachable fallback stub site.
-                    continue
-                }
-                fail .Format(.InvalidLink)
+}
+
+priv fn is_uncond_b_word(w: u32) -> bool {
+    (w & 0xFC00_0000u32) == 0x1400_0000u32
+}
+
+priv fn is_br_or_ret_word(w: u32) -> bool {
+    let masked = w & 0xFFFF_FC1Fu32
+    masked == 0xD61F_0000u32 || masked == 0xD65F_0000u32
+}
+
+priv fn is_ret_word(w: u32) -> bool {
+    (w & 0xFFFF_FC1Fu32) == 0xD65F_0000u32
+}
+
+priv fn build_stub_site_masks(
+    sites: [x86_jit.StubPatchSite],
+    wlen: u64,
+) -> (Vec<bool>, Vec<bool>) {
+    let is_any: Vec<bool> = Vec.filled(wlen, false)
+    let is_term: Vec<bool> = Vec.filled(wlen, false)
+    for s in sites {
+        let wo = s.word_offset.to_u64()
+        if wo < wlen {
+            is_any[wo] = true
+            if is_terminal_stub_kind(s.kind) {
+                is_term[wo] = true
             }
-            let site_region_off = checked_add_u64_err(off, swo * aot_format.CODE_WORD_BYTES)?
-            let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
-            let tgt_region_off = checked_add_u64_err(cur_bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
-            let b_word = encode_branch_checked(site_region_off, tgt_region_off, false)?
-            img.code[(site_region_off - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES] = b_word
         }
     }
-    // Release each block's backing word and stub-site buffers immediately after streaming into `img.code`.
-    compiled[idx].aot_words = []
-    if idx < stub_sites.len() {
-        stub_sites[idx] = []
+    (move is_any, move is_term)
+}
+
+priv fn build_link_word_mask(links: [x86_jit.BlockLink], wlen: u64) -> Vec<bool> {
+    let is_link: Vec<bool> = Vec.filled(wlen, false)
+    for l in links {
+        let wo = l.word_offset.to_u64()
+        if wo < wlen {
+            is_link[wo] = true
+        }
     }
-    (off.to_u32(), wlen.to_u32())
+    is_link
+}
+
+priv fn fits_adr_imm21(byte_off: i64) -> bool {
+    let min_v = -(1i64 << 20)
+    let max_v = (1i64 << 20) - 1i64
+    byte_off >= min_v && byte_off <= max_v
+}
+
+@overflow(wrap)
+priv fn encode_adr_patched(w: u32, byte_off: i64) -> u32 {
+    let u = byte_off.cast_unsigned().to_u32()
+    let immlo = u & 3u32
+    let immhi = (u >> 2u32) & 0x0007_FFFFu32
+    (w & 0x9F00_001Fu32) | (immlo << 29u32) | (immhi << 5u32)
+}
+
+/// Validate that `cand` (`1 <= cand < wlen`) is a semantics-preserving hot/cold split
+/// boundary for `words[0..wlen]`: `cand - 1` cannot fall through into `cand`, no `NOP`
+/// `BlockLink` slot is separated from its `+1` fallback word, no `ADRP` or PC-relative
+/// literal-pool load is present, and every non-stub internal PC-relative instruction stays
+/// strictly inside `[0, wlen)` (with 4-byte-aligned `ADR` targets when crossing `cand`).
+priv fn is_valid_split_boundary(
+    words: [u32],
+    sites: [x86_jit.StubPatchSite],
+    links: [x86_jit.BlockLink],
+    cand: u64,
+    wlen: u64,
+    is_pinned: bool,
+    chain_entry_offset: u32,
+) -> bool {
+    if cand < 1u64 || cand >= wlen || wlen > words.len() {
+        return false
+    }
+    if !is_pinned && chain_entry_offset >= 16u32 && cand <= 5u64 {
+        return false
+    }
+    if is_pinned && chain_entry_offset.to_u64() >= cand * 4u64 {
+        return false
+    }
+    let (is_stub, is_term) = build_stub_site_masks(sites, wlen)
+    let is_link = build_link_word_mask(links, wlen)
+    let last_w = words[cand - 1u64]
+    let terminates = is_term[cand - 1u64] || is_uncond_b_word(last_w) || is_br_or_ret_word(last_w)
+    if !terminates {
+        return false
+    }
+    for l in links {
+        let wo = l.word_offset.to_u64()
+        if l.orig_word == x86_jit.A64_NOP && wo + 1u64 == cand {
+            return false
+        }
+    }
+    let wlen_i = wlen.to_i64()
+    let cand_b = (cand * 4u64).to_i64()
+    let wlen_b = (wlen * 4u64).to_i64()
+    for i in 0u64..wlen {
+        if is_stub[i] {
+            continue
+        }
+        let w = words[i]
+        let ii = i.to_i64()
+        if (w & 0x9F00_0000u32) == 0x9000_0000u32 {
+            return false
+        }
+        if (w & 0x3B00_0000u32) == 0x1800_0000u32 {
+            return false
+        }
+        if (w & 0x7C00_0000u32) == 0x1400_0000u32 {
+            let tgt = ii + sign_extend_u32(w & 0x03FF_FFFFu32, 26u32)
+            if (tgt < 0i64 || tgt >= wlen_i) && !is_link[i] {
+                return false
+            }
+        } else if (w & 0xFF00_0010u32) == 0x5400_0000u32 || (w & 0x7E00_0000u32) == 0x3400_0000u32 {
+            let tgt = ii + sign_extend_u32((w >> 5u32) & 0x0007_FFFFu32, 19u32)
+            if tgt < 0i64 || tgt >= wlen_i {
+                return false
+            }
+        } else if (w & 0x7E00_0000u32) == 0x3600_0000u32 {
+            let tgt = ii + sign_extend_u32((w >> 5u32) & 0x3FFFu32, 14u32)
+            if tgt < 0i64 || tgt >= wlen_i {
+                return false
+            }
+        } else if (w & 0x9F00_0000u32) == 0x1000_0000u32 {
+            let imm21 = (((w >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w >> 29u32) & 3u32)
+            let tgt_b = ii * 4i64 + sign_extend_u32(imm21, 21u32)
+            if tgt_b < 0i64 || tgt_b >= wlen_b {
+                return false
+            }
+            let in_hot = i < cand
+            if (in_hot && tgt_b >= cand_b) || (!in_hot && tgt_b < cand_b) {
+                if (tgt_b & 3i64) != 0i64 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Choose a clean hot/cold split point `main` in `[1, emit_wlen]` for `blk`.
+/// Returns `emit_wlen` (contiguous) if the block was tail-trimmed, is too short, contains
+/// `ADRP`/literal-pool loads, or has no clean cold-tail boundary.
+priv fn find_hot_cold_split(
+    blk: x86_jit.CompiledBlock,
+    sites: [x86_jit.StubPatchSite],
+    emit_wlen: u64,
+    opt_region: bool,
+) -> u64 {
+    let words = blk.aot_words.view_of()
+    if emit_wlen < words.len() || emit_wlen < 4u64 || emit_wlen > (std.u32.MAX / 4u32).to_u64() {
+        return emit_wlen
+    }
+    let cand = emit_wlen
+    if blk.is_pinned && !sites.is_empty() {
+        let (_, is_term) = build_stub_site_masks(sites, emit_wlen)
+        let first_cold = emit_wlen
+        for s in sites {
+            let wo = s.word_offset.to_u64()
+            if wo < first_cold && is_cold_only_stub_kind(s.kind) {
+                let start = wo
+                if start > 0u64 && ((words[start - 1u64] & 0x9F00_0000u32) == 0x1000_0000u32 || words[start - 1u64] == x86_jit.A64_NOP) {
+                    start -= 1u64
+                }
+                if s.kind == .ClearYmmHi && start > 0u64 && (words[start - 1u64] & 0x7F80_0000u32) == 0x5280_0000u32 {
+                    start -= 1u64
+                }
+                if start < first_cold {
+                    first_cold = start
+                }
+            }
+        }
+        if !opt_region {
+            for i in 0u64..(emit_wlen - 1u64) {
+                if is_term[i] {
+                    cand = i + 1u64
+                    break
+                }
+            }
+        } else {
+            let last_hot_end: u64 = 0u64
+            for l in blk.links {
+                let wo = l.word_offset.to_u64()
+                if wo >= first_cold || l.orig_word != x86_jit.A64_NOP {
+                    continue
+                }
+                let j = wo + 1u64
+                while j < first_cold {
+                    if is_term[j] {
+                        if j + 1u64 > last_hot_end {
+                            last_hot_end = j + 1u64
+                        }
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            for s in sites {
+                let wo = s.word_offset.to_u64()
+                if wo < first_cold && is_hot_indirect_stub_kind(s.kind) && wo + 1u64 > last_hot_end {
+                    last_hot_end = wo + 1u64
+                }
+            }
+            if last_hot_end > 0u64 && last_hot_end <= first_cold {
+                cand = last_hot_end
+            }
+        }
+    } else {
+        for i in 0u64..(emit_wlen - 1u64) {
+            if is_ret_word(words[i]) {
+                cand = i + 1u64
+                break
+            }
+        }
+    }
+    if cand >= emit_wlen {
+        return emit_wlen
+    }
+    if is_valid_split_boundary(words, sites, blk.links.view_of(), cand, emit_wlen, blk.is_pinned, blk.chain_entry_offset) {
+        cand
+    } else {
+        emit_wlen
+    }
+}
+
+/// Return `true` iff every PC-relative branch/`ADR` crossing `main` in `words[0..wlen]`
+/// fits its ARM64 immediate range when the cold tail `[main..wlen)` shifts by `delta` words
+/// (`delta = cold_word - (hot_word + main)`).
+priv fn can_relocate_split(
+    words: [u32],
+    sites: [x86_jit.StubPatchSite],
+    main: u64,
+    wlen: u64,
+    delta: i64,
+) -> bool {
+    if main >= wlen || delta == 0i64 {
+        return true
+    }
+    let (is_stub, _) = build_stub_site_masks(sites, wlen)
+    let main_i = main.to_i64()
+    let main_b = main_i * 4i64
+    let delta_b = delta * 4i64
+    let wlen_i = wlen.to_i64()
+    for i in 0u64..wlen {
+        if is_stub[i] {
+            continue
+        }
+        let w = words[i]
+        let ii = i.to_i64()
+        let in_hot = i < main
+        if (w & 0x7C00_0000u32) == 0x1400_0000u32 {
+            let imm = sign_extend_u32(w & 0x03FF_FFFFu32, 26u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    if a64_encode.try_patch_branch(w, imm + delta).is_none() { return false }
+                } else if !in_hot && tgt < main_i {
+                    if a64_encode.try_patch_branch(w, imm - delta).is_none() { return false }
+                }
+            }
+        } else if (w & 0xFF00_0010u32) == 0x5400_0000u32 || (w & 0x7E00_0000u32) == 0x3400_0000u32 {
+            let imm = sign_extend_u32((w >> 5u32) & 0x0007_FFFFu32, 19u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    if a64_encode.try_patch_branch(w, imm + delta).is_none() { return false }
+                } else if !in_hot && tgt < main_i {
+                    if a64_encode.try_patch_branch(w, imm - delta).is_none() { return false }
+                }
+            }
+        } else if (w & 0x7E00_0000u32) == 0x3600_0000u32 {
+            let imm = sign_extend_u32((w >> 5u32) & 0x3FFFu32, 14u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    let noff = imm + delta
+                    if noff < -8191i64 || noff > 8191i64 || a64_encode.try_patch_branch(w, noff).is_none() {
+                        return false
+                    }
+                } else if !in_hot && tgt < main_i {
+                    let noff = imm - delta
+                    if noff < -8191i64 || noff > 8191i64 || a64_encode.try_patch_branch(w, noff).is_none() {
+                        return false
+                    }
+                }
+            }
+        } else if (w & 0x9F00_0000u32) == 0x1000_0000u32 {
+            let imm_raw = (((w >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w >> 29u32) & 3u32)
+            let imm_b = sign_extend_u32(imm_raw, 21u32)
+            let tgt_b = ii * 4i64 + imm_b
+            if in_hot && tgt_b >= main_b {
+                if !fits_adr_imm21(imm_b + delta_b) { return false }
+            } else if !in_hot && tgt_b < main_b {
+                if !fits_adr_imm21(imm_b - delta_b) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Relocate every PC-relative branch/`ADR` crossing `main` in `words[0..wlen]` in place
+/// by `delta` words (`delta = cold_word - (hot_word + main)`). Skips `sites` indices
+/// (patched separately against `cur_bank_off`). Returns `false` if any immediate overflows.
+priv fn relocate_split_words_inplace(
+    mut words: Vec<u32>,
+    sites: [x86_jit.StubPatchSite],
+    main: u64,
+    wlen: u64,
+    delta: i64,
+) -> bool {
+    if main >= wlen || delta == 0i64 {
+        return true
+    }
+    if !can_relocate_split(words.view_of(), sites, main, wlen, delta) {
+        return false
+    }
+    let (is_stub, _) = build_stub_site_masks(sites, wlen)
+    let main_i = main.to_i64()
+    let main_b = main_i * 4i64
+    let delta_b = delta * 4i64
+    let wlen_i = wlen.to_i64()
+    for i in 0u64..wlen {
+        if is_stub[i] {
+            continue
+        }
+        let w = words[i]
+        let ii = i.to_i64()
+        let in_hot = i < main
+        if (w & 0x7C00_0000u32) == 0x1400_0000u32 {
+            let imm = sign_extend_u32(w & 0x03FF_FFFFu32, 26u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    if a64_encode.try_patch_branch(w, imm + delta) is .Some(pw) { words[i] = pw }
+                } else if !in_hot && tgt < main_i {
+                    if a64_encode.try_patch_branch(w, imm - delta) is .Some(pw) { words[i] = pw }
+                }
+            }
+        } else if (w & 0xFF00_0010u32) == 0x5400_0000u32 || (w & 0x7E00_0000u32) == 0x3400_0000u32 {
+            let imm = sign_extend_u32((w >> 5u32) & 0x0007_FFFFu32, 19u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    if a64_encode.try_patch_branch(w, imm + delta) is .Some(pw) { words[i] = pw }
+                } else if !in_hot && tgt < main_i {
+                    if a64_encode.try_patch_branch(w, imm - delta) is .Some(pw) { words[i] = pw }
+                }
+            }
+        } else if (w & 0x7E00_0000u32) == 0x3600_0000u32 {
+            let imm = sign_extend_u32((w >> 5u32) & 0x3FFFu32, 14u32)
+            let tgt = ii + imm
+            if tgt >= 0i64 && tgt < wlen_i {
+                if in_hot && tgt >= main_i {
+                    if a64_encode.try_patch_branch(w, imm + delta) is .Some(pw) { words[i] = pw }
+                } else if !in_hot && tgt < main_i {
+                    if a64_encode.try_patch_branch(w, imm - delta) is .Some(pw) { words[i] = pw }
+                }
+            }
+        } else if (w & 0x9F00_0000u32) == 0x1000_0000u32 {
+            let imm_raw = (((w >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w >> 29u32) & 3u32)
+            let imm_b = sign_extend_u32(imm_raw, 21u32)
+            let tgt_b = ii * 4i64 + imm_b
+            if in_hot && tgt_b >= main_b {
+                words[i] = encode_adr_patched(w, imm_b + delta_b)
+            } else if !in_hot && tgt_b < main_b {
+                words[i] = encode_adr_patched(w, imm_b - delta_b)
+            }
+        }
+    }
+    true
 }
 
 priv fn pack_image(
@@ -1096,7 +1480,7 @@ priv fn pack_image(
 ) -> aot_format.Image fails { AotCacheError } {
     let empty_sites: Vec<Vec<x86_jit.StubPatchSite>> = []
     let empty_skip: [u64; 0] = []
-    pack_image_full(mut compiled, mut empty_sites, stubs, .None, mut stats, schedule_layout, false, empty_skip)?
+    pack_image_full(mut compiled, mut empty_sites, stubs, .None, mut stats, schedule_layout, false, empty_skip, false)?
 }
 
 priv fn pack_image_with_stubs(
@@ -1108,7 +1492,7 @@ priv fn pack_image_with_stubs(
     schedule_layout: bool,
 ) -> aot_format.Image fails { AotCacheError } {
     let empty_skip: [u64; 0] = []
-    pack_image_full(mut compiled, mut stub_sites, stubs, stub_offs_opt, mut stats, schedule_layout, false, empty_skip)?
+    pack_image_full(mut compiled, mut stub_sites, stubs, stub_offs_opt, mut stats, schedule_layout, false, empty_skip, false)?
 }
 
 priv fn pack_image_full(
@@ -1120,6 +1504,7 @@ priv fn pack_image_full(
     schedule_layout: bool,
     opt_region: bool,
     skip_hook_vas: [u64],
+    split_hot_cold: bool = false,
 ) -> aot_format.Image fails { AotCacheError } {
     let img = aot_format.Image.new()
     let stub_offs: [u32; 18] = [0u32; 18]
@@ -1147,32 +1532,47 @@ priv fn pack_image_full(
         if c == .Equal { cmp_u64(a.1, b.1) } else { c }
     }
 
+    let empty_sv: Vec<x86_jit.StubPatchSite> = []
     img.blocks.reserve(n)
     img.code.reserve(total_words)
     let cur_bank_off: u64 = 0u64
     let pos: u64 = 0u64
     while pos < n {
-        // Choose a chunk capped by `HOT_CHUNK_MAX_BYTES` (12 KiB) that fits in one stub bank,
-        // always admitting at least one block when a single block exceeds `HOT_CHUNK_MAX_BYTES`.
+        // Choose a chunk capped by `MAX_CHUNK_HOT_WORDS` (3072 w = 12 KiB) of hot code
+        // and `MAX_CHUNK_SPAN_WORDS` (7000 w) total (hot + cold) so intra-block `tbz`/`tbnz`
+        // branches stay within ±8192 words, always admitting at least one block.
         let chunk_start = pos
-        let chunk_bytes: u64 = 0u64
+        let chunk_hot_w: u64 = 0u64
+        let chunk_cold_w: u64 = 0u64
         let bank_used = checked_add_u64_err(
             aot_format.AOT_STUBS_BYTES,
             checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
         )? - cur_bank_off
         while pos < n {
-            let blk_bytes = checked_mul_u64_err(
-                compiled[order[pos].1].aot_words.len(),
-                aot_format.CODE_WORD_BYTES,
-            )?
-            let next_chunk = checked_add_u64_err(chunk_bytes, blk_bytes)?
-            if pos > chunk_start && next_chunk > HOT_CHUNK_MAX_BYTES {
-                break
+            let cidx = order[pos].1
+            let blk_w = compiled[cidx].aot_words.len()
+            let est_main = if split_hot_cold {
+                let sv = if cidx < stub_sites.len() { stub_sites[cidx].view_of() } else { empty_sv.view_of() }
+                find_hot_cold_split(compiled[cidx], sv, blk_w, opt_region)
+            } else {
+                blk_w
+            }
+            let est_cold = blk_w - est_main
+            let next_hot_w = checked_add_u64_err(chunk_hot_w, est_main)?
+            let next_cold_w = checked_add_u64_err(chunk_cold_w, est_cold)?
+            let next_total_w = checked_add_u64_err(next_hot_w, next_cold_w)?
+            let next_chunk = checked_mul_u64_err(next_total_w, aot_format.CODE_WORD_BYTES)?
+            if pos > chunk_start {
+                if next_hot_w > MAX_CHUNK_HOT_WORDS {
+                    break
+                }
+                if split_hot_cold && next_total_w > MAX_CHUNK_SPAN_WORDS {
+                    break
+                }
             }
             let next_bank = checked_add_u64_err(bank_used, next_chunk)?
             if next_bank > aot_format.AOT_BANK_SPAN {
                 if pos == chunk_start {
-                    // Start a fresh stub bank when even the first block of the chunk overflows.
                     let new_bank = try {
                         img.start_new_bank(0u64)?
                     } catch {
@@ -1180,14 +1580,15 @@ priv fn pack_image_full(
                     }
                     cur_bank_off = new_bank
                     bank_used = aot_format.AOT_STUBS_BYTES
-                    if bank_used + blk_bytes > aot_format.AOT_BANK_SPAN {
+                    if bank_used + next_chunk > aot_format.AOT_BANK_SPAN {
                         fail .Format(.InvalidBankLayout)
                     }
                 } else {
                     break
                 }
             }
-            chunk_bytes = next_chunk
+            chunk_hot_w = next_hot_w
+            chunk_cold_w = next_cold_w
             pos += 1u64
         }
 
@@ -1218,7 +1619,6 @@ priv fn pack_image_full(
         }
         if phys.len() >= 2u64 {
             let has_soffs = stub_offs_opt.is_some()
-            let empty_sv: Vec<x86_jit.StubPatchSite> = []
             for p in 0u64..(phys.len() - 1u64) {
                 let prev_bi = phys[p]
                 let next_bi = phys[p + 1u64]
@@ -1239,39 +1639,142 @@ priv fn pack_image_full(
             }
         }
 
-        let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
-        let word_counts: Vec<u32> = Vec.filled(chunk_len, 0u32)
-        for p in 0u64..phys.len() {
-            let bi = phys[p]
-            let idx = order[chunk_start + bi].1
-            let (off32, wlen32) = emit_block_words_into_bank(
-                mut img,
-                mut compiled,
-                mut stub_sites,
-                idx,
-                trim_lens[bi],
-                cur_bank_off,
-                stub_offs_opt,
-            )?
-            hot_offs[bi] = off32
-            word_counts[bi] = wlen32
+        // Choose initial per-block `split_main[bi]` (never splitting tail-trimmed blocks).
+        let split_main: Vec<u64> = Vec.with_capacity(chunk_len)
+        for bi in 0u64..chunk_len {
+            let tlen = trim_lens[bi]
+            if split_hot_cold {
+                let idx = order[chunk_start + bi].1
+                let sv = if idx < stub_sites.len() { stub_sites[idx].view_of() } else { empty_sv.view_of() }
+                split_main.push(find_hot_cold_split(compiled[idx], sv, tlen, opt_region))
+            } else {
+                split_main.push(tlen)
+            }
         }
 
-        // Shared monotone `cold_off` preserves `Image.block_at_offset` even when hot
-        // blocks inside this chunk were reordered by the layout scheduler.
-        let chunk_end = checked_add_u64_err(
+        let chunk_base_off = checked_add_u64_err(
             aot_format.AOT_STUBS_BYTES,
             checked_mul_u64_err(img.code.len(), aot_format.CODE_WORD_BYTES)?,
         )?
-        if chunk_end > std.u32.MAX.to_u64() {
-            fail .Format(.Overflow)
+        // Compute deterministic `(hot_offs[bi], cold_offs[bi])`: hot mains densely in `phys`
+        // order, followed by cold tails densely in ascending `bi` (`ip`) order so `cold_off`
+        // stays monotonically non-decreasing for `Image.block_at_offset`. If any split block's
+        // crossing branch (e.g. `tbz`/`tbnz` ±8191 w) would overflow, revert that block to
+        // contiguous and recompute.
+        let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        let cold_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        loop {
+            let cur_off = chunk_base_off
+            for p in 0u64..phys.len() {
+                let bi = phys[p]
+                if cur_off > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
+                hot_offs[bi] = cur_off.to_u32()
+                cur_off = checked_add_u64_err(cur_off, split_main[bi] * aot_format.CODE_WORD_BYTES)?
+            }
+            for bi in 0u64..chunk_len {
+                if cur_off > std.u32.MAX.to_u64() {
+                    fail .Format(.Overflow)
+                }
+                cold_offs[bi] = cur_off.to_u32()
+                let cw = trim_lens[bi] - split_main[bi]
+                cur_off = checked_add_u64_err(cur_off, cw * aot_format.CODE_WORD_BYTES)?
+            }
+            let reverted = false
+            for bi in 0u64..chunk_len {
+                let m = split_main[bi]
+                let tlen = trim_lens[bi]
+                if m < tlen {
+                    let delta = (cold_offs[bi].to_u64() / 4u64).to_i64()
+                        - ((hot_offs[bi].to_u64() / 4u64) + m).to_i64()
+                    let idx = order[chunk_start + bi].1
+                    let sv = if idx < stub_sites.len() { stub_sites[idx].view_of() } else { empty_sv.view_of() }
+                    if !can_relocate_split(compiled[idx].aot_words.view_of(), sv, m, tlen, delta) {
+                        split_main[bi] = tlen
+                        reverted = true
+                    }
+                }
+            }
+            if !reverted {
+                break
+            }
         }
-        let chunk_end32 = chunk_end.to_u32()
+
+        // Relocate crossing internal PC-relative instructions for every split block.
+        for bi in 0u64..chunk_len {
+            let m = split_main[bi]
+            let tlen = trim_lens[bi]
+            if m < tlen {
+                let delta = (cold_offs[bi].to_u64() / 4u64).to_i64()
+                    - ((hot_offs[bi].to_u64() / 4u64) + m).to_i64()
+                let idx = order[chunk_start + bi].1
+                let sv = if idx < stub_sites.len() { stub_sites[idx].view_of() } else { empty_sv.view_of() }
+                if !relocate_split_words_inplace(mut compiled[idx].aot_words, sv, m, tlen, delta) {
+                    fail .Format(.InvalidBlock)
+                }
+            }
+        }
+
+        // Emit hot `main` sections densely in `phys` order.
+        for p in 0u64..phys.len() {
+            let bi = phys[p]
+            let idx = order[chunk_start + bi].1
+            let m = split_main[bi]
+            for wi in 0u64..m {
+                img.code.push(compiled[idx].aot_words[wi])
+            }
+        }
+        // Emit cold tails densely in ascending `bi` (`ip`) order.
+        for bi in 0u64..chunk_len {
+            let idx = order[chunk_start + bi].1
+            let m = split_main[bi]
+            let tlen = trim_lens[bi]
+            for wi in m..tlen {
+                img.code.push(compiled[idx].aot_words[wi])
+            }
+        }
+        // Patch per-bank stub branches using `word_to_off` and release block word buffers.
+        for bi in 0u64..chunk_len {
+            let idx = order[chunk_start + bi].1
+            let tlen = trim_lens[bi]
+            let m32 = split_main[bi].to_u32()
+            let orig_wlen = compiled[idx].aot_words.len()
+            if stub_offs_opt is .Some(soffs) && idx < stub_sites.len() && !stub_sites[idx].is_empty() {
+                for site in stub_sites[idx] {
+                    let swo = site.word_offset.to_u64()
+                    if swo >= tlen {
+                        if swo < orig_wlen {
+                            continue
+                        }
+                        fail .Format(.InvalidLink)
+                    }
+                    let site_off32 = try {
+                        aot_format.word_to_off(site.word_offset, m32, hot_offs[bi], cold_offs[bi])?
+                    } catch {
+                        e => fail .Format(e)
+                    }
+                    let site_region_off = site_off32.to_u64()
+                    let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
+                    let tgt_region_off = checked_add_u64_err(cur_bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
+                    let b_word = encode_branch_checked(site_region_off, tgt_region_off, false)?
+                    img.code[(site_region_off - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES] = b_word
+                }
+            }
+            compiled[idx].aot_words = []
+            if idx < stub_sites.len() {
+                stub_sites[idx] = []
+            }
+        }
 
         for bi in 0u64..chunk_len {
             let idx = order[chunk_start + bi].1
             let code_off = hot_offs[bi]
-            let words_n = word_counts[bi]
+            let cold_off = cold_offs[bi]
+            let words_n = trim_lens[bi].to_u32()
+            let main_n = split_main[bi].to_u32()
+            stats.hot_bytes += main_n.to_u64() * aot_format.CODE_WORD_BYTES
+            stats.cold_bytes += (words_n - main_n).to_u64() * aot_format.CODE_WORD_BYTES
             if img.links.len() > std.u32.MAX.to_u64() {
                 fail .Format(.Overflow)
             }
@@ -1304,14 +1807,26 @@ priv fn pack_image_full(
                             && prev.target_rip == l.target_rip
                         {
                             if prev.word_offset.to_u64() < words_n.to_u64() {
-                                cond_off = code_off + prev.word_offset * 4u32
+                                cond_off = try {
+                                    aot_format.word_to_off(prev.word_offset, main_n, code_off, cold_off)?
+                                } catch {
+                                    e => fail .Format(e)
+                                }
                             }
                             break
                         }
                     }
                 }
-                let site_off = code_off + woff * 4u32
-                let fallback_off = code_off + (woff + 1u32) * 4u32
+                let site_off = try {
+                    aot_format.word_to_off(woff, main_n, code_off, cold_off)?
+                } catch {
+                    e => fail .Format(e)
+                }
+                let fallback_off = try {
+                    aot_format.word_to_off(woff + 1u32, main_n, code_off, cold_off)?
+                } catch {
+                    e => fail .Format(e)
+                }
                 img.links.push(aot_format.LinkEnt {
                     site_off
                     fallback_off
@@ -1331,9 +1846,9 @@ priv fn pack_image_full(
             img.blocks.push(aot_format.BlockEnt {
                 ip: compiled[idx].entry_rip
                 code_off
-                cold_off: chunk_end32
+                cold_off
                 words: words_n
-                main: words_n
+                main: main_n
                 guest: compiled[idx].guest_bytes
                 host_entry: false
                 insn_count: packed_insns
@@ -1908,6 +2423,7 @@ priv fn compile_one_item(
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
+    lse2_strict_rvas: [u64],
     item: WaveItem,
     wave_hints: [JtRegs],
 ) -> BatchOutcome {
@@ -2041,7 +2557,11 @@ priv fn compile_one_item(
     } else {
         x86_jit.StubCompileOptions.default()
     }
-    let compile_res: Result<x86_jit.CompileRegionOutcome, x86_jit.JitError> = if cfg.jit.opt_region {
+    let blk_jit = cfg.jit
+    if blk_jit.lse2_tso && !lse2_strict_rvas.is_empty() && contains_sorted_u64(lse2_strict_rvas, rva) {
+        blk_jit.lse2_tso = false
+    }
+    let compile_res: Result<x86_jit.CompileRegionOutcome, x86_jit.JitError> = if blk_jit.opt_region {
         let cands = gather_region_candidates(
             data,
             spans,
@@ -2061,9 +2581,9 @@ priv fn compile_one_item(
             exit_live,
         )
         refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
-        try x86_jit.compile_region_outcome_with_stats(reg, cfg.jit, stub_opts)
+        try x86_jit.compile_region_outcome_with_stats(reg, blk_jit, stub_opts)
     } else {
-        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
+        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), blk_jit, exit_live, stub_opts)) {
             .Err(e) => .Err(e)
             .Ok(.Bailout { at_rip, reason }) => .Ok(.Bailout { at_rip, reason })
             .Ok(.Compiled(sb)) => {
@@ -2205,6 +2725,7 @@ priv fn compile_batch(
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
+    lse2_strict_rvas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     lo: u64,
@@ -2213,7 +2734,7 @@ priv fn compile_batch(
     let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
     let i = lo
     while i < hi {
-        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items[i], wave_hints))
+        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
         i += 1u64
     }
     out
@@ -2226,6 +2747,7 @@ priv fn compile_wave_seq(
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
+    lse2_strict_rvas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
 ) -> Vec<Vec<BatchOutcome>> {
@@ -2235,7 +2757,7 @@ priv fn compile_wave_seq(
     for bi in 0u64..n_batches {
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints, lo, hi))
+        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
     }
     batches
 }
@@ -2247,19 +2769,20 @@ priv fn compile_wave_par(
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
+    lse2_strict_rvas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     workers: u32,
 ) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
     let total = wave_items.len()
     if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
-        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints)
+        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
     }
     let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
     std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints, lo, hi)
+        compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
     }
 }
 
@@ -2533,6 +3056,7 @@ priv fn finish_prewarm(
         opts.schedule_layout,
         opts.jit.opt_region,
         skip_hook_vas,
+        opts.effective_split_hot_cold(),
     )?
     image.opt = state.opt
     compiled = []
@@ -2650,6 +3174,13 @@ priv fn apply_prewarm_key_flags(key: aot_format.AotKey, opts: PrewarmOptions) ->
         opts.effective_flags_dead_at_call(),
         opts.flags_dead_at_ret,
     )
+    knobs = mix_split_hot_cold_knobs(knobs, opts.jit, opts.effective_split_hot_cold())
+    if opts.jit.lse2_tso && opts.lse2_digest.is_none() && !opts.extra_lse2_strict_rvas.is_empty() {
+        let d = digest_lse2_rvas(opts.extra_lse2_strict_rvas.view_of())
+        if d != 0u64 {
+            knobs = aot_format.mix_lse2_digest(knobs, d)
+        }
+    }
     if knobs == key.knobs {
         key
     } else {
@@ -2706,12 +3237,13 @@ priv fn prewarm_spans_seq(
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config(opts, base_va, pref_base, img_size)
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
+    let lse2_strict_sorted = sort_dedup_u64(opts.extra_lse2_strict_rvas.view_of())
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
+        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -2740,12 +3272,13 @@ priv fn prewarm_spans_par(
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config(opts, base_va, pref_base, img_size)
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
+    let lse2_strict_sorted = sort_dedup_u64(opts.extra_lse2_strict_rvas.view_of())
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
+        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -2769,6 +3302,13 @@ priv fn prepare_code_seeds(
         if find_span_idx(spans, r64).is_some() {
             if (try port_bytes.checked_add_u64(base_va, r64)) is .Ok(va) {
                 seeds.push(SeedRoot { va, source: .Profile })
+            }
+        }
+    }
+    for cb_rva in opts.extra_callback_rvas {
+        if cb_rva <= std.u32.MAX.to_u64() && find_span_idx(spans, cb_rva).is_some() {
+            if (try port_bytes.checked_add_u64(base_va, cb_rva)) is .Ok(va) {
+                seeds.push(SeedRoot { va, source: .Explicit })
             }
         }
     }
@@ -3489,6 +4029,11 @@ priv fn prepare_pe(
     for prva in opts.profile_roots {
         if prva != 0u32 && find_span_idx(spans.view_of(), prva.to_u64()).is_some() {
             push_rva_seed(mut seeds, base_va, prva, .Profile)
+        }
+    }
+    for cb_rva in opts.extra_callback_rvas {
+        if cb_rva > 0u64 && cb_rva <= std.u32.MAX.to_u64() && find_span_idx(spans.view_of(), cb_rva).is_some() {
+            push_rva_seed(mut seeds, base_va, cb_rva.to_u32(), .Explicit)
         }
     }
     for va in extra_roots {

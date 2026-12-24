@@ -101,6 +101,9 @@ pub struct VerifyPendingOptions {
     pub guard_indirect_calls: bool = true
     /// Maximum block bytes used when decoding sampled guest blocks.
     pub max_block_bytes: u32 = x86_jit.DEFAULT_MAX_BLOCK_BYTES
+    /// Optional module-relative RVAs compiled with `lse2_tso = false` (matching
+    /// `PrewarmOptions.extra_lse2_strict_rvas`).
+    pub lse2_strict_rvas: Vec<u64> = []
 }
 
 priv fn effective_verify_dead_call(vopts: VerifyPendingOptions, jit_opts: x86_jit.JitOptions) -> bool {
@@ -199,16 +202,23 @@ priv fn verify_decoded_mapped_blocks(
     let mem_buf: Vec<u8> = []
     let verified: u64 = 0u64
     let empty_pdata: [PdataRange; 0] = []
+    let lse2_strict_sorted = sort_dedup_u64(vopts.lse2_strict_rvas.view_of())
     for bi in 0u64..nb {
         if !should_sample_verify(nb, bi, seed) {
             continue
         }
         let b = img.blocks[bi]
-        if b.words != b.main {
-            fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "split hot/cold block mismatch" }
+        if b.main == 0u32 || b.main > b.words {
+            fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "invalid split main/words range" }
+        }
+        let blk_cfg = cfg
+        if blk_cfg.jit.lse2_tso && !lse2_strict_sorted.is_empty() && b.ip >= guest_base_va {
+            if contains_sorted_u64(lse2_strict_sorted.view_of(), b.ip - guest_base_va) {
+                blk_cfg.jit.lse2_tso = false
+            }
         }
         let recomp_opt: Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> = if !guest_code.is_empty() {
-            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), cfg, skip_hook_vas, b.ip, stub_opts)
+            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), blk_cfg, skip_hook_vas, b.ip, stub_opts)
         } else {
             let glen = b.guest.to_u64()
             if glen == 0u64 {
@@ -218,7 +228,7 @@ priv fn verify_decoded_mapped_blocks(
                 let dst = mem_buf.slice_mut(0u64, glen)
                 try { port_guest_mem.read_into(b.ip, mut dst)? } catch { e => fail .Mem(e) }
                 let mspans: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: glen, data_off: 0u64 }]
-                let mcfg = cfg
+                let mcfg = blk_cfg
                 mcfg.base_va = b.ip
                 mcfg.pref_base = b.ip
                 mcfg.img_size = glen
@@ -255,7 +265,7 @@ priv fn verify_decoded_mapped_blocks(
             }
         }
         if act_len < exp_len {
-            if !jit_opts.pin_regs || !exp_blk.is_pinned || act_len < 1u64 {
+            if b.main != b.words || !jit_opts.pin_regs || !exp_blk.is_pinned || act_len < 1u64 {
                 fail .VerifyMismatch {
                     path: path.clone()
                     rip: b.ip
@@ -287,6 +297,26 @@ priv fn verify_decoded_mapped_blocks(
                 }
             }
         }
+        // Relocate crossing PC-relative instructions when the on-disk block is split hot/cold.
+        let main_len = b.main.to_u64()
+        if main_len < act_len {
+            if !is_valid_split_boundary(
+                exp_blk.aot_words.view_of(),
+                exp_sites.view_of(),
+                exp_blk.links.view_of(),
+                main_len,
+                act_len,
+                exp_blk.is_pinned,
+                exp_blk.chain_entry_offset,
+            ) {
+                fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "invalid hot/cold split boundary" }
+            }
+            let delta = (b.cold_off.to_u64() / 4u64).to_i64()
+                - ((b.code_off.to_u64() / 4u64) + main_len).to_i64()
+            if !relocate_split_words_inplace(mut exp_blk.aot_words, exp_sites.view_of(), main_len, act_len, delta) {
+                fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "hot/cold split relocation overflow" }
+            }
+        }
         // Apply per-bank stub branch patches to `exp_blk.aot_words` to match on-disk encoding.
         let bank_off = bank_off_for_code_off(img, b.code_off)
         let blk_off64 = b.code_off.to_u64()
@@ -296,23 +326,45 @@ priv fn verify_decoded_mapped_blocks(
                 if swo >= act_len {
                     continue
                 }
-                let site_region_off = checked_add_u64_err(blk_off64, swo * aot_format.CODE_WORD_BYTES)?
+                let site_off32 = try {
+                    aot_format.word_to_off(site.word_offset, b.main, b.code_off, b.cold_off)?
+                } catch {
+                    e => fail .Format(e)
+                }
+                let site_region_off = site_off32.to_u64()
                 let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
                 let tgt_region_off = checked_add_u64_err(bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
                 exp_blk.aot_words[swo] = encode_branch_checked(site_region_off, tgt_region_off, false)?
             }
         }
-        let base_word_idx = (blk_off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
-        for wi in 0u64..act_len {
+        let hot_word_idx = (blk_off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+        for wi in 0u64..main_len {
             let actual = port_guest_mem.GuestMemSys.rd_u32(
-                code_addr + (base_word_idx + wi) * aot_format.CODE_WORD_BYTES,
+                code_addr + (hot_word_idx + wi) * aot_format.CODE_WORD_BYTES,
             )
             let expected = exp_blk.aot_words[wi]
             if actual != expected {
                 fail .VerifyMismatch {
                     path: path.clone()
                     rip: b.ip
-                    reason: "word $wi mismatch: actual=$actual expected=$expected"
+                    reason: "hot word $wi mismatch: actual=$actual expected=$expected"
+                }
+            }
+        }
+        if main_len < act_len {
+            let cold_word_idx = (b.cold_off.to_u64() - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+            for ci in 0u64..(act_len - main_len) {
+                let wi = main_len + ci
+                let actual = port_guest_mem.GuestMemSys.rd_u32(
+                    code_addr + (cold_word_idx + ci) * aot_format.CODE_WORD_BYTES,
+                )
+                let expected = exp_blk.aot_words[wi]
+                if actual != expected {
+                    fail .VerifyMismatch {
+                        path: path.clone()
+                        rip: b.ip
+                        reason: "cold word $ci mismatch: actual=$actual expected=$expected"
+                    }
                 }
             }
         }

@@ -1,0 +1,98 @@
+/// Wave G2 unit tests for `x86_jit_exec.AotCodeTable` per-module `va_gen`,
+/// `kill_batch` / `kill_va_range` / `revive_batch` / `revive_va_range`, and
+/// cold-tail reverse PC lookup.
+namespace x86_jit_exec
+
+test "AotCodeTable per-module va_gen kill_batch revive and cold PC reverse lookup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tbl = AotCodeTable.new()
+        defer tbl.release()
+
+        assert tbl.module_va_gen(1u64) == 0u64
+        tbl.set_module_va_gen(1u64, 5u64)
+        assert tbl.module_va_gen(1u64) == 5u64
+        assert tbl.bump_module_va_gen(1u64) == 6u64
+        tbl.set_module_va_gen(2u64, std.u64.MAX)
+        assert tbl.bump_module_va_gen(2u64) == 1u64 // skips 0 on wrap
+
+        let e1 = AotBlockEntry {
+            host_addr: 0x2000_0000_1000u64
+            chain_addr: 0x2000_0000_1000u64
+            insn_count: 3u32
+            guest_bytes: 12u32
+            is_pinned: true
+            enter_addr: 0x2000_0000_0000u64
+            host_bytes: 16u32
+            cold_bytes: 24u32
+            cold_addr: 0x2000_0000_4000u64
+        }
+        let e2 = AotBlockEntry {
+            host_addr: 0x2000_0000_1010u64
+            chain_addr: 0x2000_0000_1010u64
+            insn_count: 2u32
+            guest_bytes: 8u32
+            is_pinned: true
+            enter_addr: 0x2000_0000_0000u64
+            host_bytes: 12u32
+        }
+        let e3 = AotBlockEntry {
+            host_addr: 0x2000_0000_1020u64
+            chain_addr: 0x2000_0000_1020u64
+            insn_count: 2u32
+            guest_bytes: 8u32
+            is_pinned: true
+            enter_addr: 0x2000_0000_0000u64
+            host_bytes: 12u32
+        }
+        let r1 = 0x1_4000_1000u64
+        let r2 = 0x1_4000_1010u64
+        let r3 = 0x1_4000_1020u64
+        assert tbl.insert_batch([(r1, e1), (r2, e2), (r3, e3)]) == 3u64
+        assert tbl.len() == 3u64
+        assert tbl.killed_count() == 0u64
+        assert tbl.probe_tab_ptr() != 0u64
+
+        // Cold-tail reverse PC lookup finds `r1` inside `[cold_addr, cold_addr + cold_bytes)`.
+        assert aot_find_block_by_host_pc(tbl, 0x2000_0000_4008u64) == .Some((r1, e1))
+        assert aot_find_block_by_host_pc(tbl, 0x2000_0000_1008u64) == .Some((r1, e1))
+        assert aot_find_block_by_host_pc(tbl, 0x2000_0000_4020u64).is_none()
+
+        // Revivable kill removes from active lookup and ProbeTab, stashes in killed set.
+        let g0 = tbl.generation()
+        assert tbl.kill_va_range(r1, 0x14u64, false) == 2u64
+        assert tbl.generation() != g0
+        assert tbl.len() == 1u64
+        assert tbl.killed_count() == 2u64
+        assert tbl.lookup(r1).is_none()
+        assert tbl.lookup(r2).is_none()
+        assert tbl.lookup(r3) is .Some(g3) && g3.host_addr == e3.host_addr && g3.chain_addr == e3.chain_addr && g3.insn_count == e3.insn_count && g3.guest_bytes == e3.guest_bytes && g3.is_pinned == e3.is_pinned
+
+        // Upgrade `r2` to permanent kill discards its stashed entry; `r1` stays revivable.
+        assert tbl.kill_batch([r2], true) == 0u64
+        assert tbl.killed_count() == 1u64
+
+        // Revive range restores `r1` only (not `r2`).
+        let g1 = tbl.generation()
+        assert tbl.revive_va_range(r1, 0x20u64) == 1u64
+        assert tbl.generation() != g1
+        assert tbl.len() == 2u64
+        assert tbl.killed_count() == 0u64
+        assert tbl.lookup(r1) is .Some(g1_ent) && g1_ent.host_addr == e1.host_addr && g1_ent.chain_addr == e1.chain_addr && g1_ent.insn_count == e1.insn_count && g1_ent.guest_bytes == e1.guest_bytes && g1_ent.is_pinned == e1.is_pinned
+        assert aot_find_block_by_host_pc(tbl, 0x2000_0000_4008u64) == .Some((r1, e1))
+        assert tbl.lookup(r2).is_none()
+        assert tbl.lookup(r3) is .Some(g3) && g3.host_addr == e3.host_addr && g3.chain_addr == e3.chain_addr && g3.insn_count == e3.insn_count && g3.guest_bytes == e3.guest_bytes && g3.is_pinned == e3.is_pinned
+
+        // Permanent kill of live `r3` cannot be revived.
+        assert tbl.kill_batch([r3], true) == 1u64
+        assert tbl.killed_count() == 0u64
+        assert tbl.revive_batch([r3]) == 0u64
+        assert tbl.lookup(r3).is_none()
+
+        // `clear()` drops both active and revivable killed entries.
+        assert tbl.kill_batch([r1], false) == 1u64
+        assert tbl.killed_count() == 1u64
+        tbl.clear()
+        assert tbl.len() == 0u64
+        assert tbl.killed_count() == 0u64
+    }
+}

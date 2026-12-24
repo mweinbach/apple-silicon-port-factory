@@ -1,7 +1,7 @@
 /// End-to-end Phase 1E tests for zero-spill inline pinned-ABI host fast thunks
 /// (`x86_jit.FastThunkKind` wired into `JitExecState`).
 ///
-/// Covers all 19 `FastThunkKind` variants on:
+/// Covers all `FAST_THUNK_COUNT` (23) `FastThunkKind` variants on:
 /// 1. Direct `call rel32` and indirect `call r10` fast paths (`host_calls == 0`,
 ///    warm second call `blocks_entered == 1` & `interp_insns == 0`, exact guest
 ///    memory / return value / `TLS_SLOT_LAST_ERROR` sync).
@@ -87,7 +87,7 @@ priv fn ft_write_indirect_caller_r10_imm(
     site_va + 13u64
 }
 
-priv fn ft_all_kinds() -> [x86_jit.FastThunkKind; 19] {
+priv fn ft_all_kinds() -> Vec<x86_jit.FastThunkKind> {
     [
         .GetCurrentThreadId,
         .GetCurrentProcessId,
@@ -108,6 +108,10 @@ priv fn ft_all_kinds() -> [x86_jit.FastThunkKind; 19] {
         .TryAcquireSRWLockShared,
         .ReleaseSRWLockShared,
         .SwitchToThread,
+        .RtlEnterCriticalSection,
+        .RtlLeaveCriticalSection,
+        .NtYieldExecution,
+        .GetTickCount,
     ]
 }
 
@@ -163,7 +167,7 @@ priv fn ft_run_direct_fallback(
     assert seen_rsp == rsp_top - 40u64
 }
 
-test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cache clear" {
+test "fast thunks cover all 23 kinds on direct and indirect fast paths plus cache clear" {
     provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
         let avail = port_guest_mem.jit_probe_writable()
         assert !ft_require_jit() || avail
@@ -190,14 +194,18 @@ test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cach
         port_guest_mem.zero(data_pg, data_len)?
         let rsp_top = stack_pg + stack_len - 0x100u64
 
-        // First confirm every one of the 19 fast thunks emits cleanly into a `JitArena`
+        // First confirm every one of the 23 fast thunks emits cleanly into a `JitArena`
         // within `FAST_THUNK_MAX_WORDS` (64 words).
         let emit_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
         defer { let _ = try emit_arena.destroy() }
         let bank = x86_jit.emit_pinned_stub_bank(mut emit_arena)?
         let feats = port_guest_mem.cpu_features()
         let kinds = ft_all_kinds()
-        for i in 0u64..19u64 {
+        let n_kinds = x86_jit.FAST_THUNK_COUNT.to_u64()
+        assert kinds.len() == n_kinds
+        for i in 0u64..n_kinds {
+            assert kinds[i].to_index().to_u64() == i
+            assert x86_jit.FastThunkKind.from_index(i.to_u32()) == .Some(kinds[i])
             let ent = x86_jit.emit_fast_thunk(0x7FFE_1234_5678_0000u64 + i * 0x10u64, kinds[i], bank, feats, mut emit_arena)?
             assert ent.host_addr != 0u64
             assert ent.host_bytes > 0u32
@@ -210,9 +218,9 @@ test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cach
         let ind_r8_va = code_pg + 0x620u64
         let _ = ft_write_indirect_caller_rax(ind_rax_va)?
         let _ = ft_write_indirect_caller_r8(ind_r8_va)?
-        let targets: [u64; 19] = [0u64; 19]
-        let callers: [u64; 19] = [0u64; 19]
-        for i in 0u64..19u64 {
+        let targets: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        let callers: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        for i in 0u64..n_kinds {
             let tva = target_base + i * 0x20u64
             let cva = caller_base + i * 0x20u64
             targets[i] = tva
@@ -222,7 +230,7 @@ test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cach
         }
 
         let st = JitExecState.new_tuned(0u32, 2048u32)
-        for i in 0u64..19u64 {
+        for i in 0u64..n_kinds {
             st.register_fast_thunk(targets[i], kinds[i])
         }
         let obs = st.share()
@@ -231,7 +239,7 @@ test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cach
         provide { JitRunnerLive(move st) } {
             let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
             defer { let _ = try eng.destroy_jit() }
-            for i in 0u64..19u64 {
+            for i in 0u64..n_kinds {
                 let _ = eng.hooks.register(targets[i], "kernel32.dll", "ft_$i", x86_exec.HOOK_FLAG_NONE)?
             }
 
@@ -553,6 +561,70 @@ test "fast thunks cover all 19 kinds on direct and indirect fast paths plus cach
             }
             assert host_calls == 0u64
 
+            // --- 19 & 20: RtlEnterCriticalSection / RtlLeaveCriticalSection (return STATUS_SUCCESS = 0) ---
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0xFFFF_FFFFu32)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, 0u64)?
+            for exp_rec in [1u32, 2u32] {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, 0xFFFF_FFFFu64)
+                assert eng.call_guest_jit(mut cpu, callers[19u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 1u64 }
+                }? is .Returned { rax: 0u64, .. }
+                assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid
+                assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == exp_rec
+            }
+            for exp_rec in [1u32, 0u32] {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, 0xFFFF_FFFFu64)
+                assert eng.call_guest_jit(mut cpu, callers[20u64], x86_exec.GuestArgs.regs(cs_va, 0u64, 0u64, 0u64), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 1u64 }
+                }? is .Returned { rax: 0u64, .. }
+                assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == exp_rec
+            }
+            assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_LOCK)? == 0xFFFF_FFFFu32
+            assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == 0u64
+            assert host_calls == 0u64
+
+            // --- 21: NtYieldExecution (calls 1..63 return STATUS_SUCCESS = 0 inline) ---
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.switch_yield_ctr = 0u32
+            for k in 0u64..63u64 {
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, 0xFFFF_FFFFu64)
+                assert eng.call_guest_jit(mut cpu, callers[21u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 1u64 }
+                }? is .Returned { rax: 0u64, .. }
+                assert cpu.jx.switch_yield_ctr == (k + 1u64).to_u32()
+            }
+            assert host_calls == 0u64
+
+            // --- 22: GetTickCount (low 32 bits of millisecond counter) ---
+            if hw_freq == 24_000_000u64 {
+                let c0 = port_guest_mem.cntvct_ordered() / 24_000u64
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                let .Returned { rax: ms32, .. } = eng.call_guest_jit(mut cpu, callers[22u64], x86_exec.GuestArgs.empty(), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? else {
+                    assert false
+                    return
+                }
+                let c1 = port_guest_mem.cntvct_ordered() / 24_000u64
+                assert ms32 <= 0xFFFF_FFFFu64
+                let lo0 = c0 & 0xFFFF_FFFFu64
+                let lo1 = c1 & 0xFFFF_FFFFu64
+                assert (lo0 <= lo1 && ms32 >= lo0 && ms32 <= lo1) || (lo0 > lo1 && (ms32 >= lo0 || ms32 <= lo1))
+                assert host_calls == 0u64
+            }
+
             // --- Cache clear preserves registrations & config (`pid`, `qpc_freq`, `tls_mask`) ---
             obs.clear()
             port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0u64)?
@@ -606,10 +678,12 @@ test "fast thunks bail cleanly to host handler preserving args and stack on edge
         let rsp_top = stack_pg + stack_len - 0x100u64
 
         let kinds = ft_all_kinds()
-        let targets: [u64; 19] = [0u64; 19]
-        let callers: [u64; 19] = [0u64; 19]
-        let rets: [u64; 19] = [0u64; 19]
-        for i in 0u64..19u64 {
+        let n_kinds = x86_jit.FAST_THUNK_COUNT.to_u64()
+        assert kinds.len() == n_kinds
+        let targets: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        let callers: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        let rets: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        for i in 0u64..n_kinds {
             let tva = code_pg + 0x800u64 + i * 0x20u64
             let cva = code_pg + 0x100u64 + i * 0x20u64
             targets[i] = tva
@@ -622,7 +696,7 @@ test "fast thunks bail cleanly to host handler preserving args and stack on edge
 
         let st = JitExecState.new_tuned(0u32, 2048u32)
         st.set_fast_thunk_tls_mask(1u64 << 3u64)
-        for i in 0u64..19u64 {
+        for i in 0u64..n_kinds {
             st.register_fast_thunk(targets[i], kinds[i])
         }
         let obs = st.share()
@@ -631,7 +705,7 @@ test "fast thunks bail cleanly to host handler preserving args and stack on edge
         provide { JitRunnerLive(move st) } {
             let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
             defer { let _ = try eng.destroy_jit() }
-            for i in 0u64..19u64 {
+            for i in 0u64..n_kinds {
                 let _ = eng.hooks.register(targets[i], "kernel32.dll", "fb_$i", x86_exec.HOOK_FLAG_NONE)?
             }
 
@@ -699,8 +773,23 @@ test "fast thunks bail cleanly to host handler preserving args and stack on edge
             port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_WAIT)?
             ft_run_direct_fallback(mut eng, callers[15u64], targets[15u64], rets[15u64], rsp_top, teb_pg, srw_va, 31u64, rax_s, 0u32)?
 
-            // 18: SwitchToThread bails on 64th call (`switch_yield_ctr == 63 -> 64`)
+            // 18 & 21: SwitchToThread / NtYieldExecution bail on 64th call (`switch_yield_ctr == 63 -> 64`)
             ft_run_direct_fallback(mut eng, callers[18u64], targets[18u64], rets[18u64], rsp_top, teb_pg, 32u64, 33u64, rax_s, 63u32)?
+            ft_run_direct_fallback(mut eng, callers[21u64], targets[21u64], rets[21u64], rsp_top, teb_pg, 34u64, 35u64, rax_s, 63u32)?
+
+            // 19 & 20: RtlEnterCriticalSection / RtlLeaveCriticalSection null, unaligned, contended, non-owner, rec overflow
+            for idx in [19u64, 20u64] {
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, 0u64, 36u64, rax_s, 0u32)?
+                ft_run_direct_fallback(mut eng, callers[idx], targets[idx], rets[idx], rsp_top, teb_pg, cs_va + 4u64, 37u64, rax_s, 0u32)?
+            }
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, other_tid)?
+            ft_run_direct_fallback(mut eng, callers[19u64], targets[19u64], rets[19u64], rsp_top, teb_pg, cs_va, 38u64, rax_s, 0u32)?
+            ft_run_direct_fallback(mut eng, callers[20u64], targets[20u64], rets[20u64], rsp_top, teb_pg, cs_va, 39u64, rax_s, 0u32)?
+            port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, my_tid)?
+            port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0x7FFF_FFFFu32)?
+            ft_run_direct_fallback(mut eng, callers[19u64], targets[19u64], rets[19u64], rsp_top, teb_pg, cs_va, 40u64, rax_s, 0u32)?
         }
     }
 }
@@ -863,7 +952,7 @@ priv fn sft_run_engine_alias_bail(
     assert eng.jit.capacity_bytes() == 0u64
 }
 
-test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_only with zero MAP_JIT" {
+test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_only with zero MAP_JIT" {
     provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
         let avail = port_guest_mem.jit_probe_writable()
         assert !ft_require_jit() || avail
@@ -899,17 +988,21 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
         assert x86_jit.read_static_fast_thunk_addr(0u64, .GetCurrentThreadId) == 0u64
         assert x86_jit.read_static_fast_thunk_addr(bad_pg + 2u64, .GetCurrentThreadId) == 0u64
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        let min_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF + (2u32 + x86_jit.FAST_THUNK_COUNT) * 4u32
         let bad_hdr = bad_pg + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
         port_guest_mem.wr_u32(bad_hdr, x86_jit.STATIC_FAST_THUNK_MAGIC)?
         port_guest_mem.wr_u32(bad_hdr + 4u64, 18u32)?
-        port_guest_mem.wr_u32(bad_hdr + 8u64, 1108u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, min_off)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        port_guest_mem.wr_u32(bad_hdr + 4u64, 19u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, min_off)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
         port_guest_mem.wr_u32(bad_hdr + 4u64, x86_jit.FAST_THUNK_COUNT)?
-        port_guest_mem.wr_u32(bad_hdr + 8u64, 1104u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, min_off - 4u32)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
         port_guest_mem.wr_u32(bad_hdr + 8u64, x86_jit.STATIC_FAST_THUNK_END_OFF)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
-        port_guest_mem.wr_u32(bad_hdr + 8u64, 1110u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, min_off + 2u32)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
 
         // Assemble bank 0 offline at `0x2000_0000_0000` (distinct from the runtime slab VA)
@@ -938,10 +1031,12 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
         }?
         let rt_bank = x86_jit.PinnedStubBank.from_offsets(bank0_va, sb_img.offs)
         let kinds = ft_all_kinds()
-        let ft_hosts: [u64; 19] = [0u64; 19]
-        for i in 0u64..19u64 {
+        let n_kinds = x86_jit.FAST_THUNK_COUNT.to_u64()
+        assert kinds.len() == n_kinds
+        let ft_hosts: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        for i in 0u64..n_kinds {
             let h = x86_jit.read_static_fast_thunk_addr(bank0_va, kinds[i])
-            assert h >= bank0_va + 1108u64 && h < bank0_va + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
+            assert h >= bank0_va + min_off.to_u64() && h < bank0_va + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
             assert (h & 3u64) == 0u64
             ft_hosts[i] = h
         }
@@ -986,9 +1081,9 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
         let tbl_hold = tbl.share()
         defer { tbl_hold.release() }
 
-        let alias_a: [u64; 19] = [0u64; 19]
-        let alias_b: [u64; 19] = [0u64; 19]
-        for i in 0u64..19u64 {
+        let alias_a: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        let alias_b: Vec<u64> = Vec.filled(n_kinds, 0u64)
+        for i in 0u64..n_kinds {
             alias_a[i] = 0xFFFF_8100_0001_0000u64 + i * 0x10u64
             alias_b[i] = 0xFFFF_8100_0002_0000u64 + i * 0x10u64
         }
@@ -1003,7 +1098,7 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
         st.register_static_fast_thunk(0u64, ft_hosts[0u64], .GetCurrentThreadId)
         st.register_static_fast_thunk(alias_a[0u64], 0u64, .GetCurrentThreadId)
         st.register_static_fast_thunk(alias_a[0u64], ft_hosts[0u64] + 2u64, .GetCurrentThreadId)
-        for i in 0u64..19u64 {
+        for i in 0u64..n_kinds {
             st.register_static_fast_thunk(alias_a[i], ft_hosts[i], kinds[i])
             st.register_static_fast_thunk(alias_b[i], ft_hosts[i], kinds[i])
         }
@@ -1023,7 +1118,7 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
         provide { JitRunnerLive(move st) } {
             let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
             defer { let _ = try eng.destroy_jit() }
-            for i in 0u64..19u64 {
+            for i in 0u64..n_kinds {
                 let _ = eng.hooks.register(alias_a[i], "kernel32.dll", "sft_a_$i", x86_exec.HOOK_FLAG_NONE)?
                 let _ = eng.hooks.register(alias_b[i], "ntdll.dll", "sft_b_$i", x86_exec.HOOK_FLAG_NONE)?
             }
@@ -1037,9 +1132,9 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
             obs.set_fast_thunk_pid(9001u32)
             obs.set_fast_thunk_tls_mask(1u64 << 5u64)
 
-            // Cold `jit_table` hit -> `ic_table` fill -> warm `ic_table` hit across all 19 kinds (`blocks_entered == 1`).
-            for i in 0u64..19u64 {
-                if i == 8u64 && hw_freq != 24_000_000u64 {
+            // Cold `jit_table` hit -> `ic_table` fill -> warm `ic_table` hit across all 23 kinds (`blocks_entered == 1`).
+            for i in 0u64..n_kinds {
+                if (i == 8u64 || i == 22u64) && hw_freq != 24_000_000u64 {
                     continue
                 }
                 state_invalidate_stub_rt_for_test(obs)
@@ -1072,12 +1167,12 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
                     } else if i == 7u64 {
                         arg0 = qpf_va
                         port_guest_mem.wr_u64(qpf_va, 0u64)?
-                    } else if i == 9u64 || i == 11u64 {
+                    } else if i == 9u64 || i == 11u64 || i == 19u64 {
                         arg0 = cs_va
                         port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0xFFFF_FFFFu32)?
                         port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0u32)?
                         port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, 0u64)?
-                    } else if i == 10u64 {
+                    } else if i == 10u64 || i == 20u64 {
                         arg0 = cs_va
                         port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
                         port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
@@ -1158,6 +1253,18 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
                         assert port_guest_mem.rd_u64(srw_va)? == 0u64
                     } else if i == 18u64 {
                         assert rax == 1u64 && cpu.jx.switch_yield_ctr == 1u32
+                    } else if i == 19u64 {
+                        assert rax == 0u64
+                        assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid
+                        assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == 1u32
+                    } else if i == 20u64 {
+                        assert rax == 0u64
+                        assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_LOCK)? == 0xFFFF_FFFFu32
+                        assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == 0u64
+                    } else if i == 21u64 {
+                        assert rax == 0u64 && cpu.jx.switch_yield_ctr == 1u32
+                    } else if i == 22u64 {
+                        assert rax <= 0xFFFF_FFFFu64
                     }
                 }
             }
@@ -1234,8 +1341,8 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
             raw_rt.set_fast_pid(0u32)
             raw_rt.set_fast_os_tid(my_tid)
             raw_rt.set_fast_tls_mask(1u64 << 3u64)
-            for i in 0u64..19u64 {
-                if i == 8u64 && hw_freq == 24_000_000u64 {
+            for i in 0u64..n_kinds {
+                if (i == 8u64 || i == 22u64) && hw_freq == 24_000_000u64 {
                     continue
                 }
                 assert raw_rt.invalidate_all()
@@ -1251,7 +1358,7 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
                     b_rcx = 64u64
                 } else if i == 6u64 || i == 7u64 {
                     b_rcx = 0u64
-                } else if i == 9u64 || i == 10u64 {
+                } else if i == 9u64 || i == 10u64 || i == 19u64 || i == 20u64 {
                     b_rcx = cs_va
                     port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
                     port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
@@ -1272,7 +1379,7 @@ test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_on
                 } else if i == 17u64 {
                     b_rcx = srw_va
                     port_guest_mem.wr_u64(srw_va, 0u64)?
-                } else if i == 18u64 {
+                } else if i == 18u64 || i == 21u64 {
                     b_yield = 63u32
                 }
                 for target in [alias_a[i], alias_b[i], alias_a[i]] {

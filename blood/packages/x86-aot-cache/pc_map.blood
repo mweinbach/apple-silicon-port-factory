@@ -1,0 +1,568 @@
+/// Compact binary `.pcmap` sidecar codec, lookup, and sample-text resolver for
+/// `PORT_AOT_PCMAP` / `port-runner --aot-pcmap` (`caps: []`, zero globals).
+///
+/// Wire format (version 1):
+/// - `magic`: `[u8; 8]` = `"AW2PCMAP"`
+/// - `version`: `u32` LE (`1`)
+/// - `format_version`: `u32` LE (e.g. `9`)
+/// - `key`: `image_hash[0..2]`, `image_base`, `image_size`, `codegen_hash`, `knobs` (6 × `u64` LE)
+/// - `module_len`: `u32` LE + UTF-8 module name bytes
+/// - `bank_count`: `u32` LE
+/// - per bank: `bank_off` (`u32` LE), `record_count` (`u32` LE), followed by `record_count`
+///   delta-encoded records: `ULEB128(delta_native_off)`, `zigzag-SLEB128(delta_guest_rva)`,
+///   `insn_len` (`u8`). Records with `insn_len == 0` act as explicit end-of-block sentinels.
+/// - trailing `checksum64`: `u64` LE (`H128(PCMAP_CHECKSUM_SEED)` over `bytes[0..body_len]` + `body_len`).
+namespace x86_aot_cache
+
+/// Fixed 8-byte binary magic for `.pcmap` sidecar files (`"AW2PCMAP"`).
+pub const PCMAP_MAGIC: [u8; 8] = b"AW2PCMAP"
+
+/// Current `.pcmap` binary format version.
+pub const PCMAP_VERSION: u32 = 1u32
+
+/// Subdirectory inside the AOT cache root storing `<name>-<id:016x>.pcmap` files.
+pub const PCMAP_SUBDIR: str = "pcmap"
+
+/// Maximum stub banks accepted in one `.pcmap` file.
+pub const PCMAP_MAX_BANKS: u64 = 4096u64
+
+/// Maximum total mapping records accepted across all banks in one `.pcmap` file.
+pub const PCMAP_MAX_RECORDS: u64 = 64_000_000u64
+
+/// Default maximum `.pcmap` sidecar file size accepted on read/write (`512 MiB`).
+pub const DEFAULT_MAX_PCMAP_BYTES: u64 = 512u64 << 20
+
+priv const PCMAP_FIXED_HEADER_BYTES: u64 = 68u64
+priv const PCMAP_MIN_FILE_BYTES: u64 = 80u64 // 68 header + 4 bank_count + 8 checksum
+priv const PCMAP_CHECKSUM_SEED: u64 = 0x5043_4D41_5030_3031u64 // "PCMAP001"
+
+/// One sorted native-offset -> guest-RVA mapping record (16 bytes, `Copy`).
+/// `insn_len == 0` marks an unmapped/gap sentinel starting at `native_off`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PcMapRecord {
+    pub native_off: u32
+    pub guest_rva: u64
+    pub insn_len: u8
+}
+
+/// Strictly ascending `native_off` records belonging to one stub bank starting at `bank_off`.
+@derive(Eq, Show)
+pub struct PcMapBank {
+    pub bank_off: u32
+    pub records: Vec<PcMapRecord>
+}
+
+/// Complete `.pcmap` sidecar bound to an `AotKey` and module name.
+@derive(Eq)
+pub struct PcMap {
+    pub module: str
+    pub key: aot_format.AotKey
+    pub format_version: u32 = aot_format.FORMAT_VERSION
+    pub banks: Vec<PcMapBank>
+}
+
+/// Return the total number of records across all banks in `pcmap`.
+pub fn PcMap.record_count(pcmap: PcMap) -> u64 {
+    let total: u64 = 0u64
+    for b in pcmap.banks {
+        total += b.records.len()
+    }
+    total
+}
+
+priv fn push_uleb128(mut buf: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v != 0u64 {
+            buf.push_byte(byte | 0x80u8)
+        } else {
+            buf.push_byte(byte)
+            return
+        }
+    }
+}
+
+priv fn read_uleb128(bytes: [u8], mut pos: u64, limit: u64) -> u64 fails { AotCacheError } {
+    let out: u64 = 0u64
+    let shift: u64 = 0u64
+    for _ in 0u64..10u64 {
+        if pos >= limit {
+            fail .Format(.UnexpectedEof)
+        }
+        let b = bytes[pos]
+        pos += 1u64
+        if shift == 63u64 && (b & 0xFEu8) != 0u8 {
+            fail .Format(.Overflow)
+        }
+        out |= (b & 0x7Fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 {
+            return out
+        }
+        shift += 7u64
+    }
+    fail .Format(.Overflow)
+}
+
+@overflow(wrap)
+priv fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1i64) ^ (v >> 63i64)).cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn zigzag_decode_i64(v: u64) -> i64 {
+    ((v >> 1u64) ^ (0u64 - (v & 1u64))).cast_signed()
+}
+
+priv fn compute_pcmap_checksum(body: [u8]) -> u64 {
+    let h = aot_format.H128.new(PCMAP_CHECKSUM_SEED)
+    feed_checksum_chunk(mut h, body, body.len())
+    h.word(body.len())
+    h.finish()[0u64]
+}
+
+priv fn read_u32_le_at(bytes: [u8], mut pos: u64, limit: u64) -> u32 fails { AotCacheError } {
+    if pos > limit || limit - pos < 4u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let v = std.bytes.load_u32_le(bytes, pos)
+    pos += 4u64
+    v
+}
+
+/// Encode `pcmap` into the compact delta-encoded version-1 binary `.pcmap` wire format.
+/// Rejects invalid module names, unsorted/unaligned bank offsets, and unsorted/duplicate
+/// `native_off` entries within a bank.
+pub fn encode_pcmap(pcmap: PcMap) -> Vec<u8> fails { AotCacheError } {
+    validate_name_component(pcmap.module)?
+    if pcmap.banks.len() > PCMAP_MAX_BANKS {
+        fail .Format(.InvalidBankCount)
+    }
+    let total_recs = pcmap.record_count()
+    if total_recs > PCMAP_MAX_RECORDS {
+        fail .Format(.InvalidTableSize)
+    }
+    let mod_bytes: [u8] = pcmap.module
+    let est = PCMAP_MIN_FILE_BYTES
+        + mod_bytes.len()
+        + pcmap.banks.len() * 8u64
+        + std.u64.saturating_mul(total_recs, 4u64)
+    let buf = std.bytes.Bytes.with_capacity(est)
+    buf.push_bytes(PCMAP_MAGIC)
+    buf.push_u32_le(PCMAP_VERSION)
+    buf.push_u32_le(pcmap.format_version)
+    buf.push_u64_le(pcmap.key.image_hash[0u64])
+    buf.push_u64_le(pcmap.key.image_hash[1u64])
+    buf.push_u64_le(pcmap.key.image_base)
+    buf.push_u64_le(pcmap.key.image_size)
+    buf.push_u64_le(pcmap.key.codegen_hash)
+    buf.push_u64_le(pcmap.key.knobs)
+    buf.push_u32_le(mod_bytes.len().to_u32())
+    buf.push_bytes(mod_bytes)
+    buf.push_u32_le(pcmap.banks.len().to_u32())
+
+    for bi in 0u64..pcmap.banks.len() {
+        let bank = pcmap.banks[bi]
+        if (bank.bank_off & 15u32) != 0u32 {
+            fail .Format(.InvalidBankLayout)
+        }
+        if bi > 0u64 && bank.bank_off <= pcmap.banks[bi - 1u64].bank_off {
+            fail .Format(.InvalidBankLayout)
+        }
+        if bank.records.len() > std.u32.MAX.to_u64() {
+            fail .Format(.InvalidTableSize)
+        }
+        buf.push_u32_le(bank.bank_off)
+        buf.push_u32_le(bank.records.len().to_u32())
+        let prev_native: u64 = 0u64
+        let prev_rva: u64 = 0u64
+        for ri in 0u64..bank.records.len() {
+            let rec = bank.records[ri]
+            let noff = rec.native_off.to_u64()
+            if ri > 0u64 && noff <= prev_native {
+                fail .Format(.InvalidTableSize)
+            }
+            let d_native = noff - prev_native
+            let d_rva = std.u64.wrapping_sub(rec.guest_rva, prev_rva).cast_signed()
+            push_uleb128(mut buf, d_native)
+            push_uleb128(mut buf, zigzag_encode_i64(d_rva))
+            buf.push_byte(rec.insn_len)
+            prev_native = noff
+            prev_rva = rec.guest_rva
+        }
+    }
+    let csum = compute_pcmap_checksum(buf.view_of())
+    buf.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode and fully validate a version-1 binary `.pcmap` sidecar (magic, version,
+/// trailing checksum, UTF-8 module name, monotonic bank offsets, delta-encoded sorted
+/// records, bounds, and absence of trailing garbage).
+pub fn decode_pcmap(bytes: [u8]) -> PcMap fails { AotCacheError } {
+    if bytes.len() < PCMAP_MIN_FILE_BYTES {
+        fail .Format(.UnexpectedEof)
+    }
+    let body_len = bytes.len() - 8u64
+    let expected_sum = std.bytes.load_u64_le(bytes, body_len)
+    if !std.bytes.eq(bytes[0u64..8u64], PCMAP_MAGIC) {
+        fail .Format(.InvalidMagic)
+    }
+    let version = std.bytes.load_u32_le(bytes, 8u64)
+    if version != PCMAP_VERSION {
+        fail .Format(.UnsupportedVersion)
+    }
+    if compute_pcmap_checksum(bytes[0u64..body_len]) != expected_sum {
+        fail .Format(.BadChecksum)
+    }
+    let format_version = std.bytes.load_u32_le(bytes, 12u64)
+    let h0 = std.bytes.load_u64_le(bytes, 16u64)
+    let h1 = std.bytes.load_u64_le(bytes, 24u64)
+    let image_base = std.bytes.load_u64_le(bytes, 32u64)
+    let image_size = std.bytes.load_u64_le(bytes, 40u64)
+    let codegen_hash = std.bytes.load_u64_le(bytes, 48u64)
+    let knobs = std.bytes.load_u64_le(bytes, 56u64)
+    let name_len = std.bytes.load_u32_le(bytes, 64u64).to_u64()
+    if name_len == 0u64 || name_len > MAX_MODULE_NAME_BYTES {
+        fail .Format(.InvalidTableSize)
+    }
+    let pos = PCMAP_FIXED_HEADER_BYTES
+    if pos > body_len || body_len - pos < name_len {
+        fail .Format(.UnexpectedEof)
+    }
+    let module = try {
+        std.text.from_utf8_slice(bytes[pos..(pos + name_len)])?
+    } catch {
+        std.Malformed { .. } => fail .Format(.InvalidUtf8)
+    }
+    validate_name_component(module)?
+    pos += name_len
+
+    let bank_count = read_u32_le_at(bytes, mut pos, body_len)?.to_u64()
+    if bank_count > PCMAP_MAX_BANKS {
+        fail .Format(.InvalidBankCount)
+    }
+    let banks: Vec<PcMapBank> = Vec.with_capacity(bank_count)
+    let total_recs: u64 = 0u64
+    let prev_bank_off: u32 = 0u32
+    for bi in 0u64..bank_count {
+        let bank_off = read_u32_le_at(bytes, mut pos, body_len)?
+        if (bank_off & 15u32) != 0u32 || (bi > 0u64 && bank_off <= prev_bank_off) {
+            fail .Format(.InvalidBankLayout)
+        }
+        prev_bank_off = bank_off
+        let rec_count = read_u32_le_at(bytes, mut pos, body_len)?.to_u64()
+        if rec_count > PCMAP_MAX_RECORDS || total_recs > PCMAP_MAX_RECORDS - rec_count {
+            fail .Format(.InvalidTableSize)
+        }
+        total_recs += rec_count
+        let records: Vec<PcMapRecord> = Vec.with_capacity(rec_count)
+        let prev_native: u64 = 0u64
+        let prev_rva: u64 = 0u64
+        for ri in 0u64..rec_count {
+            let d_native = read_uleb128(bytes, mut pos, body_len)?
+            if ri > 0u64 && d_native == 0u64 {
+                fail .Format(.InvalidTableSize)
+            }
+            if prev_native > std.u32.MAX.to_u64() || d_native > std.u32.MAX.to_u64() - prev_native {
+                fail .Format(.Overflow)
+            }
+            let native_off = (prev_native + d_native).to_u32()
+            let zz = read_uleb128(bytes, mut pos, body_len)?
+            let d_rva = zigzag_decode_i64(zz).cast_unsigned()
+            let guest_rva = std.u64.wrapping_add(prev_rva, d_rva)
+            if pos >= body_len {
+                fail .Format(.UnexpectedEof)
+            }
+            let insn_len = bytes[pos]
+            pos += 1u64
+            records.push(PcMapRecord { native_off, guest_rva, insn_len })
+            prev_native = native_off.to_u64()
+            prev_rva = guest_rva
+        }
+        banks.push(PcMapBank { bank_off, records: move records })
+    }
+    if pos != body_len {
+        fail .Format(.InvalidTableSize)
+    }
+    PcMap {
+        module
+        key: aot_format.AotKey.new([h0, h1], image_base, image_size, codegen_hash, knobs)
+        format_version
+        banks: move banks
+    }
+}
+
+priv fn finalize_bank_records(mut recs: Vec<PcMapRecord>) {
+    if recs.len() < 2u64 {
+        return
+    }
+    // Ascending `native_off`, preferring real records (`insn_len > 0`) before `0` sentinels.
+    recs.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.native_off.to_u64(), b.native_off.to_u64())
+        if c != .Equal {
+            c
+        } else if a.insn_len > b.insn_len {
+            .Less
+        } else if a.insn_len < b.insn_len {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let w: u64 = 1u64
+    for r in 1u64..recs.len() {
+        if recs[r].native_off != recs[w - 1u64].native_off {
+            recs[w] = recs[r]
+            w += 1u64
+        }
+    }
+    recs.truncate(w)
+}
+
+/// Emit a sorted per-bank `PcMap` covering every hot and cold-tail block span of `img`.
+/// Inserts explicit `insn_len == 0` sentinel markers at the exclusive end of each block
+/// span (superseded whenever another block starts immediately at that offset) so padding
+/// and stub pages return `.None` on lookup.
+pub fn emit_pcmap_for_image(
+    module: str,
+    key: aot_format.AotKey,
+    img: aot_format.Image,
+) -> PcMap fails { AotCacheError } {
+    validate_name_component(module)?
+    try {
+        img.validate()?
+    } catch {
+        e => fail .Format(e)
+    }
+    let bc = img.bank_count()
+    let banks: Vec<PcMapBank> = Vec.with_capacity(bc)
+    for bi in 0u64..bc {
+        let bo = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
+        banks.push(PcMapBank { bank_off: bo, records: [] })
+    }
+    for b in img.blocks {
+        if b.main == 0u32 {
+            continue
+        }
+        let guest_rva = if key.image_base != 0u64 && b.ip >= key.image_base {
+            b.ip - key.image_base
+        } else {
+            b.ip
+        }
+        let raw_len = if b.guest == 0u32 { 1u8 } else if b.guest > 255u32 { 255u8 } else { b.guest.to_u8() }
+        let bi = img.bank_index_of(b.code_off)
+        let hot_end = std.u32.saturating_add(b.code_off, std.u32.saturating_mul(b.main, 4u32))
+        banks[bi].records.push(PcMapRecord { native_off: b.code_off, guest_rva, insn_len: raw_len })
+        if hot_end > b.code_off {
+            banks[bi].records.push(PcMapRecord { native_off: hot_end, guest_rva: 0u64, insn_len: 0u8 })
+        }
+        if b.words > b.main {
+            let cold_w = b.words - b.main
+            let cbi = img.bank_index_of(b.cold_off)
+            let cold_end = std.u32.saturating_add(b.cold_off, std.u32.saturating_mul(cold_w, 4u32))
+            banks[cbi].records.push(PcMapRecord { native_off: b.cold_off, guest_rva, insn_len: raw_len })
+            if cold_end > b.cold_off {
+                banks[cbi].records.push(PcMapRecord { native_off: cold_end, guest_rva: 0u64, insn_len: 0u8 })
+            }
+        }
+    }
+    for bi in 0u64..bc {
+        finalize_bank_records(mut banks[bi].records)
+    }
+    PcMap {
+        module: module.clone()
+        key
+        format_version: EMITTED_VERSION
+        banks: move banks
+    }
+}
+
+/// Binary-search `pcmap` for the `(guest_rva, insn_len)` covering `native_off` (region
+/// byte offset). Returns `.None` if `native_off` lies before the first record, past a
+/// block-end sentinel (`insn_len == 0`), or in an empty map.
+pub fn lookup_guest_rva(pcmap: PcMap, native_off: u64) -> Option<(u64, u8)> {
+    if pcmap.banks.is_empty() || native_off > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let target = native_off.to_u32()
+    // Find the last bank whose `bank_off <= target`.
+    let blo: u64 = 0u64
+    let bhi = pcmap.banks.len()
+    while blo < bhi {
+        let mid = blo + (bhi - blo) / 2u64
+        if pcmap.banks[mid].bank_off <= target {
+            blo = mid + 1u64
+        } else {
+            bhi = mid
+        }
+    }
+    if blo == 0u64 {
+        return .None
+    }
+    let recs = pcmap.banks[blo - 1u64].records.view_of()
+    if recs.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi = recs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if recs[mid].native_off <= target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let rec = recs[lo - 1u64]
+    if rec.insn_len == 0u8 {
+        .None
+    } else {
+        .Some((rec.guest_rva, rec.insn_len))
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x61u8 && b <= 0x66u8)
+        || (b >= 0x41u8 && b <= 0x46u8)
+}
+
+priv fn hex_digit_val(b: u8) -> u64 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        (b - 0x30u8).to_u64()
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        (b - 0x61u8 + 10u8).to_u64()
+    } else {
+        (b - 0x41u8 + 10u8).to_u64()
+    }
+}
+
+priv fn parse_hex_at(raw: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    if i >= raw.len() || !is_ascii_hex_byte(raw[i]) {
+        return .None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < raw.len() && is_ascii_hex_byte(raw[i]) {
+        digits += 1u64
+        if digits > 16u64 {
+            return .None
+        }
+        val = (val << 4u64) | hex_digit_val(raw[i])
+        i += 1u64
+    }
+    .Some((val, i))
+}
+
+/// Annotate each line of `sample_text` whose `+0x<hex>` (preferred) or standalone
+/// `0x<hex>` offset matches `lookup_guest_rva(pcmap, off)` by appending
+/// ` [<module>+0x<rva> len=<len>]`. Unmatched lines are preserved verbatim.
+pub fn resolve_sample_text(pcmap: PcMap, sample_text: str) -> str {
+    if sample_text.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    let lines = sample_text.lines()
+    let ends_nl = sample_text.ends_with("\n")
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let raw: [u8] = line
+        let matched: Option<(u64, u8)> = .None
+        // Pass 1: explicit `+0x<hex>` offset (e.g. `game.exe+0x1040` or `hot+0x1040`).
+        let i: u64 = 0u64
+        while i + 3u64 <= raw.len() {
+            if raw[i] == 0x2Bu8 && raw[i + 1u64] == 0x30u8
+                && (raw[i + 2u64] == 0x78u8 || raw[i + 2u64] == 0x58u8)
+            {
+                if parse_hex_at(raw, i + 3u64) is .Some((off, next_i)) {
+                    if lookup_guest_rva(pcmap, off) is .Some(hit) {
+                        matched = .Some(hit)
+                        break
+                    }
+                    i = next_i
+                    continue
+                }
+            }
+            i += 1u64
+        }
+        // Pass 2: standalone `0x<hex>` token when no `+0x` offset resolved.
+        if matched.is_none() {
+            let j: u64 = 0u64
+            while j + 2u64 <= raw.len() {
+                if raw[j] == 0x30u8 && (raw[j + 1u64] == 0x78u8 || raw[j + 1u64] == 0x58u8) {
+                    if parse_hex_at(raw, j + 2u64) is .Some((off, next_j)) {
+                        if lookup_guest_rva(pcmap, off) is .Some(hit) {
+                            matched = .Some(hit)
+                            break
+                        }
+                        j = next_j
+                        continue
+                    }
+                }
+                j += 1u64
+            }
+        }
+        out.push(line)
+        if matched is .Some((rva, ilen)) {
+            out.push(" [")
+            out.push(pcmap.module)
+            out.push("+0x")
+            std.text.push_hex_u64(mut out, rva, 1u64)
+            out.push(" len=")
+            std.text.push_u64(mut out, ilen.to_u64())
+            out.push("]")
+        }
+        if li + 1u64 < lines.len() || ends_nl {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Build the validated sidecar path `<cache_dir>/pcmap/<name>-<id:016x>.pcmap`.
+pub fn pcmap_path_for(cache_dir: str, name: str, key: aot_format.AotKey) -> str fails { AotCacheError } {
+    validate_cache_dir(cache_dir)?
+    validate_name_component(name)?
+    let sub = std.path.join(cache_dir, PCMAP_SUBDIR)
+    std.path.join(sub, "$name-${key_id_hex(key)}.pcmap")
+}
+
+/// Atomically encode and save `pcmap` to `dest` (rejecting symlinks and traversal).
+pub fn save_pcmap_atomic(
+    dest: str,
+    pcmap: PcMap,
+) needs { std.sys.Fs } fails { AotCacheError } {
+    let encoded = encode_pcmap(pcmap)?
+    if encoded.len() > DEFAULT_MAX_PCMAP_BYTES {
+        fail .FileTooLarge { path: dest.clone(), actual: encoded.len(), limit: DEFAULT_MAX_PCMAP_BYTES }
+    }
+    write_regular_atomic_in_dir(dest, encoded.view_of())?
+}
+
+/// Load and decode a `.pcmap` sidecar from `dest`, optionally verifying `expected_key`.
+pub fn load_pcmap(
+    dest: str,
+    expected_key: Option<aot_format.AotKey>,
+) -> PcMap needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dest)?
+    let raw = read_regular_nofollow(dest, DEFAULT_MAX_PCMAP_BYTES)?
+    let pm = decode_pcmap(raw.view_of())?
+    if expected_key is .Some(ek) {
+        if pm.key.image_hash[0u64] != ek.image_hash[0u64]
+            || pm.key.image_hash[1u64] != ek.image_hash[1u64]
+            || pm.key.image_base != ek.image_base
+            || pm.key.image_size != ek.image_size
+            || pm.key.codegen_hash != ek.codegen_hash
+            || pm.key.knobs != ek.knobs
+        {
+            fail .KeyMismatch { path: dest.clone(), reason: "pcmap AotKey mismatch" }
+        }
+    }
+    pm
+}

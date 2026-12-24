@@ -596,3 +596,360 @@ pub fn discover_static_callbacks(
     }
     deduped
 }
+
+/// Subdirectory inside the AOT cache root storing runtime callback logs (`<key:016x>.tsv`).
+pub const CALLBACKS_SUBDIR: str = "callbacks"
+
+/// Default maximum distinct `(mod_key, rva)` pairs retained in one `RuntimeCallbackLog`.
+pub const DEFAULT_MAX_RUNTIME_CALLBACKS: u64 = 16_384u64
+
+/// Maximum runtime callback TSV file size accepted on load (`16 MiB`).
+pub const DEFAULT_MAX_CALLBACK_FILE_BYTES: u64 = 16u64 << 20
+
+priv const CALLBACKS_TSV_HEADER: str = "# port-factory-callbacks v1"
+
+/// Composite key identifying one module-relative RVA inside runtime callback/LSE2 logs (16 B).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RuntimeRvaKey {
+    pub mod_key: u64
+    pub rva: u64
+}
+
+/// Bounded, deduplicated in-memory set of runtime-discovered `(mod_key, rva)` callback
+/// entries (kept strictly off executable pages; `caps: []`, zero globals).
+pub struct RuntimeCallbackLog {
+    priv entries: Set<RuntimeRvaKey>
+    priv max_entries: u64
+    priv dropped_count: u64
+    priv dirty: bool
+}
+
+/// Construct an empty `RuntimeCallbackLog` capped at `DEFAULT_MAX_RUNTIME_CALLBACKS`.
+pub fn RuntimeCallbackLog.new() -> RuntimeCallbackLog {
+    RuntimeCallbackLog.with_capacity(DEFAULT_MAX_RUNTIME_CALLBACKS)
+}
+
+/// Construct an empty `RuntimeCallbackLog` capped at `max_entries` distinct entries.
+pub fn RuntimeCallbackLog.with_capacity(max_entries: u64) -> RuntimeCallbackLog {
+    RuntimeCallbackLog {
+        entries: Set.new()
+        max_entries
+        dropped_count: 0u64
+        dirty: false
+    }
+}
+
+/// Record one runtime-discovered callback `(mod_key, rva)`.
+/// Returns `true` iff newly inserted; ignores `rva == 0`, duplicates, and entries beyond
+/// `max_entries` (incrementing `dropped()` when full).
+pub fn RuntimeCallbackLog.record(mut log: RuntimeCallbackLog, mod_key: u64, rva: u64) -> bool {
+    if rva == 0u64 || rva > std.u32.MAX.to_u64() {
+        return false
+    }
+    let key = RuntimeRvaKey { mod_key, rva }
+    if log.entries.contains(key) {
+        return false
+    }
+    if log.entries.len() >= log.max_entries {
+        log.dropped_count = std.u64.saturating_add(log.dropped_count, 1u64)
+        return false
+    }
+    let _ = log.entries.insert(key)
+    log.dirty = true
+    true
+}
+
+/// Return `true` iff `(mod_key, rva)` is currently recorded in `log`.
+pub fn RuntimeCallbackLog.contains(log: RuntimeCallbackLog, mod_key: u64, rva: u64) -> bool {
+    log.entries.contains(RuntimeRvaKey { mod_key, rva })
+}
+
+/// Return the number of distinct `(mod_key, rva)` entries in `log`.
+pub fn RuntimeCallbackLog.len(log: RuntimeCallbackLog) -> u64 {
+    log.entries.len()
+}
+
+/// Return `true` iff `log` holds zero entries.
+pub fn RuntimeCallbackLog.is_empty(log: RuntimeCallbackLog) -> bool {
+    log.entries.is_empty()
+}
+
+/// Return the number of distinct entries dropped because `max_entries` was reached.
+pub fn RuntimeCallbackLog.dropped(log: RuntimeCallbackLog) -> u64 {
+    log.dropped_count
+}
+
+/// Return `true` iff `log` has been modified since creation or the last `mark_clean`.
+pub fn RuntimeCallbackLog.is_dirty(log: RuntimeCallbackLog) -> bool {
+    log.dirty
+}
+
+/// Mark `log` clean (e.g. after a successful `flush_runtime_callbacks`).
+pub fn RuntimeCallbackLog.mark_clean(mut log: RuntimeCallbackLog) {
+    log.dirty = false
+}
+
+/// Remove all entries from `log` and clear `dirty` (preserving `max_entries`).
+pub fn RuntimeCallbackLog.clear(mut log: RuntimeCallbackLog) {
+    log.entries = Set.new()
+    log.dirty = false
+}
+
+/// Return all recorded RVAs for `mod_key`, sorted strictly ascending.
+pub fn RuntimeCallbackLog.rvas_for(log: RuntimeCallbackLog, mod_key: u64) -> Vec<u64> {
+    collect_rvas_for_key(log.entries, mod_key)
+}
+
+/// Return all distinct `mod_key` values present in `log`, sorted strictly ascending.
+pub fn RuntimeCallbackLog.module_keys(log: RuntimeCallbackLog) -> Vec<u64> {
+    collect_distinct_mod_keys(log.entries)
+}
+
+priv fn collect_rvas_for_key(entries: Set<RuntimeRvaKey>, mod_key: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in entries.items_view() {
+        if k.mod_key == mod_key {
+            out.push(k.rva)
+        }
+    }
+    out.sort_unstable_by { a, b => cmp_u64(a, b) }
+    out
+}
+
+priv fn collect_distinct_mod_keys(entries: Set<RuntimeRvaKey>) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for k in entries.items_view() {
+        if seen.insert(k.mod_key) {
+            out.push(k.mod_key)
+        }
+    }
+    out.sort_unstable_by { a, b => cmp_u64(a, b) }
+    out
+}
+
+priv fn format_hex16_u64(val: u64) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, val, 16u64)
+    s
+}
+
+priv fn parse_hex_u64_strict(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    let body: str = if t.starts_with("0x") || t.starts_with("0X") {
+        t[2u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    if body.is_empty() || body.len() > 16u64 {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(body, 16u8)
+    parsed
+}
+
+priv fn format_rva_list_tsv(header: str, mod_key: u64, rvas: [u64]) -> str {
+    let sorted = sort_dedup_u64(rvas)
+    let out: str = ""
+    out.push(header)
+    out.push("\n# key=")
+    out.push(format_hex16_u64(mod_key))
+    out.push("\n")
+    for r in sorted {
+        if r == 0u64 {
+            continue
+        }
+        out.push("0x")
+        std.text.push_hex_u64(mut out, r, 8u64)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn parse_rva_list_tsv(
+    text: str,
+    expected_header: str,
+    expected_key: u64,
+    label: str,
+) -> Vec<u64> fails { AotCacheError } {
+    let saw_header = false
+    let saw_key = false
+    let want_key = format_hex16_u64(expected_key)
+    let out: Vec<u64> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#") {
+            if line == expected_header {
+                saw_header = true
+            } else if line.starts_with("# key=") {
+                let got = std.text.ascii_lower_str(line[6u64..line.len()].trim())
+                if got != want_key {
+                    fail .KeyMismatch { path: label.clone(), reason: "module key mismatch in RVA log" }
+                }
+                saw_key = true
+            }
+            continue
+        }
+        let parts = line.split("\t")
+        let tok = if parts.is_empty() { line.clone() } else { parts[0u64].clone() }
+        let .Some(rva) = parse_hex_u64_strict(tok) else {
+            fail .Format(.InvalidPe)
+        }
+        if rva > 0u64 && rva <= std.u32.MAX.to_u64() {
+            out.push(rva)
+        }
+    }
+    if !saw_header {
+        fail .Format(.InvalidMagic)
+    }
+    if !saw_key {
+        fail .KeyMismatch { path: label.clone(), reason: "missing module key header in RVA log" }
+    }
+    sort_dedup_u64(out.view_of())
+}
+
+priv fn sort_dedup_u64(xs: [u64]) -> Vec<u64> {
+    if xs.is_empty() {
+        return []
+    }
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out.sort_unstable_by { a, b => cmp_u64(a, b) }
+    let w: u64 = 1u64
+    for r in 1u64..out.len() {
+        if out[r] != out[w - 1u64] {
+            out[w] = out[r]
+            w += 1u64
+        }
+    }
+    out.truncate(w)
+    out
+}
+
+priv fn contains_sorted_u64(xs: [u64], target: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target {
+            return true
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn write_regular_atomic_in_dir(
+    dest: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dest)?
+    if (try std.path.parent(dest)) is .Ok(parent) && !parent.is_empty() {
+        check_dir_not_symlink(parent, false)?
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail map_io(parent, "create directory", e)
+        }
+        check_dir_not_symlink(parent, true)?
+    }
+    match (try std.sys.Fs.lstat(dest)) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRejected { path: dest.clone() }
+            }
+            if st.kind != .File {
+                fail .NotRegularFile { path: dest.clone() }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail map_io(dest, "lstat", e)
+            }
+        }
+    }
+    let leaf = leaf_name_of(dest)
+    write_atomic_unique(dest, leaf, bytes)?
+}
+
+/// Build the validated runtime callback TSV path `<dir>/callbacks/<mod_key:016x>.tsv`.
+pub fn runtime_callbacks_path(dir: str, mod_key: u64) -> str fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    let sub = std.path.join(dir, CALLBACKS_SUBDIR)
+    std.path.join(sub, "${format_hex16_u64(mod_key)}.tsv")
+}
+
+/// Serialize `rvas` for `mod_key` into the deterministic runtime callback TSV format.
+pub fn format_runtime_callbacks_tsv(mod_key: u64, rvas: [u64]) -> str {
+    format_rva_list_tsv(CALLBACKS_TSV_HEADER, mod_key, rvas)
+}
+
+/// Parse and validate a runtime callback TSV matching `expected_key`.
+pub fn parse_runtime_callbacks_tsv(text: str, expected_key: u64) -> Vec<u64> fails { AotCacheError } {
+    parse_rva_list_tsv(text, CALLBACKS_TSV_HEADER, expected_key, "callbacks.tsv")?
+}
+
+/// Atomically flush all entries in `log` to `<dir>/callbacks/<mod_key:016x>.tsv`,
+/// merging with any existing valid file for each `mod_key` and enforcing the bounded
+/// `DEFAULT_MAX_RUNTIME_CALLBACKS` cap. Returns the number of files written.
+pub fn flush_runtime_callbacks(
+    dir: str,
+    log: RuntimeCallbackLog,
+) -> u64 needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    let mod_keys = log.module_keys()
+    if mod_keys.is_empty() {
+        return 0u64
+    }
+    let cap = if log.max_entries == 0u64 { DEFAULT_MAX_RUNTIME_CALLBACKS } else { log.max_entries }
+    let written: u64 = 0u64
+    for mk in mod_keys {
+        let dest = runtime_callbacks_path(dir, mk)?
+        let merged = log.rvas_for(mk)
+        let existing = load_runtime_callbacks(dir, mk)?
+        for r in existing {
+            merged.push(r)
+        }
+        let dedup = sort_dedup_u64(merged.view_of())
+        if dedup.len() > cap {
+            dedup.truncate(cap)
+        }
+        let text = format_runtime_callbacks_tsv(mk, dedup.view_of())
+        let raw: [u8] = text
+        write_regular_atomic_in_dir(dest, raw)?
+        written += 1u64
+    }
+    written
+}
+
+/// Load persisted runtime-discovered callback RVAs for `mod_key` from
+/// `<dir>/callbacks/<mod_key:016x>.tsv`. Returns an empty `Vec` on `NotFound`;
+/// propagates symlink, traversal, oversize, UTF-8, header, and key-mismatch errors.
+pub fn load_runtime_callbacks(
+    dir: str,
+    mod_key: u64,
+) -> Vec<u64> needs { std.sys.Fs } fails { AotCacheError } {
+    let dest = runtime_callbacks_path(dir, mod_key)?
+    let text = match (try read_regular_nofollow(dest, DEFAULT_MAX_CALLBACK_FILE_BYTES)) {
+        .Ok(v) => {
+            try {
+                std.text.from_utf8_slice(v.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Format(.InvalidUtf8)
+            }
+        }
+        .Err(.NotFound { .. }) => return []
+        .Err(e) => fail e
+    }
+    parse_rva_list_tsv(text, CALLBACKS_TSV_HEADER, mod_key, dest)?
+}

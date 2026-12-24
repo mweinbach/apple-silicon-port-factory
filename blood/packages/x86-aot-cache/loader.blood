@@ -13,9 +13,27 @@ priv const ARM64_B_OP: u32 = 0x1400_0000u32
 priv const ARM64_BL_OP: u32 = 0x9400_0000u32
 priv const ARM64_LDR_X16_LIT_P8: u32 = 0x5800_0050u32
 priv const ARM64_BR_X16: u32 = 0xD61F_0200u32
+priv const ARM64_DMB_ISHLD: u32 = 0xD503_39BFu32
+priv const ARM64_DMB_ISHST: u32 = 0xD503_3ABFu32
 priv const FAR_ISLAND_BYTES: u64 = 16u64
 priv const AOT_LSE2_TAIL_BYTES: u64 = 65_536u64
 priv const CODE_COPY_CHUNK_WORDS: u64 = 65_536u64
+priv const GUEST_HASH_DOMAIN: u64 = 0x4755_4553_5442_4C4Bu64 // "GUESTBLK"
+
+priv const BLOCK_STATE_ALIVE_U8: u8 = 0u8
+priv const BLOCK_STATE_DEAD_PERM_U8: u8 = 1u8
+priv const BLOCK_STATE_DEAD_ASSUME_U8: u8 = 2u8
+
+priv const LINK_STATE_UNLINKED: u8 = 0u8
+priv const LINK_STATE_INTRA: u8 = 1u8
+priv const LINK_STATE_CROSS: u8 = 2u8
+
+/// Static AOT descriptor flag bit indicating an LSE2/ADRP relocation tail is present
+/// (matches `factory_bundle.STATIC_AOT_MOD_HAS_LSE2_RELOCS`).
+pub const STATIC_AOT_MOD_HAS_LSE2_RELOCS: u32 = 1u32 << 4
+
+/// Magic word anchoring a static AOT LSE2 relocation tail (`"LSE2"`, matches `factory_bundle`).
+pub const STATIC_AOT_LSE2_TAIL_MAGIC: u32 = 0x4C53_4532u32
 
 /// External helper stub and relocation bindings supplied when loading an AOT image.
 pub struct StubBindings {
@@ -145,9 +163,12 @@ pub struct LoadStats {
     pub blocks_verified: u64 = 0u64
     pub verify_mismatches: u64 = 0u64
     pub verify_pending_cleared: bool = false
+    pub cross_module_links: u64 = 0u64
 }
 
-/// Read-only metadata entry for one loaded basic block (kept off executable pages).
+/// Read-only metadata entry for one loaded basic block (56 bytes, `Copy`, kept off executable pages).
+/// For split hot/cold blocks (`cold_bytes > 0`), `host_bytes` holds the contiguous hot span
+/// (`main_bytes`) starting at `host_addr`, and `cold_addr` holds the cold tail of length `cold_bytes`.
 @derive(Copy, Eq, Hash, Show)
 pub struct LoadedBlock {
     pub guest_rip: u64
@@ -157,6 +178,74 @@ pub struct LoadedBlock {
     pub guest_bytes: u32
     pub insn_count: u32 = 1u32
     pub host_entry: bool
+    pub cold_addr: u64 = 0u64
+    pub main_bytes: u32 = 0u32
+    pub cold_bytes: u32 = 0u32
+}
+
+/// Liveness state of a loaded AOT block (`va_gen` invalidation / revival).
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockState {
+    Alive
+    DeadPerm
+    DeadAssume
+}
+
+/// Result of `kill_va_range` / `kill_batch` (single-module or cross-module).
+@derive(Default, Eq, Show)
+pub struct KillReport {
+    pub killed: u64 = 0u64
+    pub unpatched_links: u64 = 0u64
+    pub va_gen: u64 = 0u64
+    pub killed_rips: Vec<u64> = []
+}
+
+/// Result of `revive_va_range` / `revive_va_range_from_mem`.
+@derive(Default, Eq, Show)
+pub struct ReviveReport {
+    pub revived: u64 = 0u64
+    pub skipped_mismatch: u64 = 0u64
+    pub skipped_permanent: u64 = 0u64
+    pub skipped_no_snapshot: u64 = 0u64
+    pub relinked_links: u64 = 0u64
+    pub va_gen: u64 = 0u64
+    pub revived_rips: Vec<u64> = []
+}
+
+/// Reverse/forward edge descriptor for one patched cross-module `B`/`BL` link (32 B, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct CrossLinkEdge {
+    pub src_module: u32
+    pub dst_module: u32
+    pub link_idx: u32
+    pub site_addr: u64
+    pub target_va: u64
+}
+
+/// Counters returned by `link_cross_module` (24 B, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct CrossLinkStats {
+    pub linked: u64 = 0u64
+    pub out_of_range: u64 = 0u64
+    pub abi_mismatch: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct LoadedLinkMeta {
+    site_off: u64
+    fallback_off: u64
+    cond_off: u64
+    target_va: u64
+    src_block_idx: u32
+    orig_site_word: u32
+    orig_cond_word: u32
+    target_mod: u32
+    state: u8
+    is_bl: bool
+    is_nop: bool
+    is_cond_site: bool
+    cond_patched: bool
 }
 
 /// Compute exact signed byte displacement `to - from` without `u64` wraparound.
@@ -663,11 +752,28 @@ pub struct LoadedAot {
     priv lse2_handles: Vec<u64>
     priv stats_val: LoadStats
     priv destroyed: bool
+    priv va_gen_val: u64 = 0u64
+    priv block_dead: Vec<u8> = []
+    priv dead_count: u64 = 0u64
+    priv block_hashes: Vec<u64> = []
+    priv block_hash_valid: Vec<bool> = []
+    priv links_meta: Vec<LoadedLinkMeta> = []
+    priv cross_incoming: Vec<CrossLinkEdge> = []
+    priv trimmed_from: Map<u32, u32> = Map.new()
+    priv trimmed_into: Map<u32, u32> = Map.new()
+    priv skip_hook_vas_sorted: Vec<u64> = []
 }
 
 priv fn preserve_populate_err(
     move primary: AotCacheError,
     _destroy_res: Result<(), x86_exec.ExecError>,
+) -> AotCacheError {
+    primary
+}
+
+priv fn preserve_mem_err(
+    move primary: AotCacheError,
+    _free_res: Result<(), port_guest_mem.MemError>,
 ) -> AotCacheError {
     primary
 }
@@ -916,10 +1022,22 @@ priv fn load_image_impl(
         region_bytes: total_bytes
     }
 
+    // Build link -> owning block index lookup for invalidation/revival metadata.
+    let link_owner: Vec<u32> = Vec.filled(img.links.len(), 0u32)
+    for bi in 0u64..block_count {
+        let b = img.blocks[bi]
+        let lo = b.link_lo.to_u64()
+        let hi = lo + b.link_n.to_u64()
+        for li in lo..hi {
+            link_owner[li] = bi.to_u32()
+        }
+    }
+
     // Plan and validate relative link patches (displacement is translation-invariant
     // inside the single contiguous mapping, so this runs before allocating `MAP_JIT`).
     let word_patches: Vec<PlannedWordWrite> = []
     let far_islands: Vec<PlannedFarIsland> = []
+    let links_meta: Vec<LoadedLinkMeta> = Vec.with_capacity(img.links.len())
     for i in 0u64..img.links.len() {
         let l = img.links[i]
         let orig = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.site_off)?
@@ -933,7 +1051,23 @@ priv fn load_image_impl(
         let src_bi = img.bank_index_of(l.site_off)
         let site_rt = rt_off_of(img, bank_shifts.view_of(), l.site_off)
         let fb_rt = rt_off_of(img, bank_shifts.view_of(), l.fallback_off)
+        let cond_rt = if l.cond_off != aot_format.NO_COND_OFF {
+            rt_off_of(img, bank_shifts.view_of(), l.cond_off)
+        } else {
+            std.u64.MAX
+        }
+        let orig_cond_word: u32 = if l.cond_off != aot_format.NO_COND_OFF {
+            let cw = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
+            if !is_cond_branch_word(cw) {
+                fail .InvalidLinkInstruction { site_off: l.cond_off, word: cw }
+            }
+            cw
+        } else {
+            0u32
+        }
         let site_va = checked_add_u64_err(aot_format.BUILD_VBASE, site_rt)?
+        let meta_state: u8 = LINK_STATE_UNLINKED
+        let meta_cond_patched = false
         if (try idx_map.get(l.target)) is .Ok(dst_idx) {
             let dst = img.blocks[dst_idx]
             if !opts.skip_hook_vas.is_empty()
@@ -944,6 +1078,21 @@ priv fn load_image_impl(
                     word_patches.push(PlannedWordWrite { off: site_rt, word: fb_word })
                 }
                 stats.links_unresolved += 1u64
+                links_meta.push(LoadedLinkMeta {
+                    src_block_idx: link_owner[i]
+                    site_off: site_rt
+                    fallback_off: fb_rt
+                    cond_off: cond_rt
+                    orig_site_word: orig
+                    orig_cond_word
+                    target_va: l.target
+                    state: LINK_STATE_UNLINKED
+                    target_mod: 0u32
+                    is_bl
+                    is_nop
+                    is_cond_site
+                    cond_patched: false
+                })
                 continue
             }
             let dst_main_bytes = checked_mul_u64_err(dst.main.to_u64(), aot_format.CODE_WORD_BYTES)?
@@ -965,11 +1114,27 @@ priv fn load_image_impl(
                     word_patches.push(PlannedWordWrite { off: site_rt, word: pw })
                     stats.cond_links_patched += 1u64
                     stats.links_patched += 1u64
+                    meta_state = LINK_STATE_INTRA
                 } else if opts.strict_cond_range {
                     fail .BranchOutOfRange { from: site_rt, to: dst_rt }
                 } else {
                     stats.links_unresolved += 1u64
                 }
+                links_meta.push(LoadedLinkMeta {
+                    src_block_idx: link_owner[i]
+                    site_off: site_rt
+                    fallback_off: fb_rt
+                    cond_off: cond_rt
+                    orig_site_word: orig
+                    orig_cond_word
+                    target_va: l.target
+                    state: meta_state
+                    target_mod: 0u32
+                    is_bl
+                    is_nop
+                    is_cond_site
+                    cond_patched: false
+                })
                 continue
             }
             let direct_opt: Option<u32> = if opts.force_far_links {
@@ -985,40 +1150,34 @@ priv fn load_image_impl(
                     patched
                 }
                 word_patches.push(PlannedWordWrite { off: site_rt, word: final_word })
-                if l.cond_off != aot_format.NO_COND_OFF {
-                    let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
-                    if !is_cond_branch_word(cond_word) {
-                        fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
-                    }
-                    let cond_rt = rt_off_of(img, bank_shifts.view_of(), l.cond_off)
+                if cond_rt != std.u64.MAX {
                     let cond_va = checked_add_u64_err(aot_format.BUILD_VBASE, cond_rt)?
-                    if x86_jit.encode_link_branch(cond_word, cond_va, dst_va) is .Some(pw) {
+                    if x86_jit.encode_link_branch(orig_cond_word, cond_va, dst_va) is .Some(pw) {
                         word_patches.push(PlannedWordWrite { off: cond_rt, word: pw })
                         stats.cond_links_patched += 1u64
+                        meta_cond_patched = true
                     } else if opts.strict_cond_range {
                         fail .BranchOutOfRange { from: cond_rt, to: dst_rt }
                     }
                 }
                 stats.links_patched += 1u64
+                meta_state = LINK_STATE_INTRA
             } else if alloc_far_island(mut far_plans, src_bi, dst_rt, mut far_islands, mut stats) is .Some(isl_rt) {
                 let isl_va = checked_add_u64_err(aot_format.BUILD_VBASE, isl_rt)?
                 let .Some(isl_br) = x86_jit.encode_link_branch(orig, site_va, isl_va) else {
                     fail .BranchOutOfRange { from: site_rt, to: isl_rt }
                 }
                 word_patches.push(PlannedWordWrite { off: site_rt, word: isl_br })
-                if l.cond_off != aot_format.NO_COND_OFF {
-                    let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
-                    if !is_cond_branch_word(cond_word) {
-                        fail .InvalidLinkInstruction { site_off: l.cond_off, word: cond_word }
-                    }
-                    let cond_rt = rt_off_of(img, bank_shifts.view_of(), l.cond_off)
+                if cond_rt != std.u64.MAX {
                     let cond_va = checked_add_u64_err(aot_format.BUILD_VBASE, cond_rt)?
-                    if x86_jit.encode_link_branch(cond_word, cond_va, isl_va) is .Some(pw) {
+                    if x86_jit.encode_link_branch(orig_cond_word, cond_va, isl_va) is .Some(pw) {
                         word_patches.push(PlannedWordWrite { off: cond_rt, word: pw })
                         stats.cond_links_patched += 1u64
+                        meta_cond_patched = true
                     }
                 }
                 stats.links_patched += 1u64
+                meta_state = LINK_STATE_INTRA
             } else if opts.strict_link_range {
                 fail .BranchOutOfRange { from: site_rt, to: dst_rt }
             } else {
@@ -1035,6 +1194,21 @@ priv fn load_image_impl(
             }
             stats.links_unresolved += 1u64
         }
+        links_meta.push(LoadedLinkMeta {
+            src_block_idx: link_owner[i]
+            site_off: site_rt
+            fallback_off: fb_rt
+            cond_off: cond_rt
+            orig_site_word: orig
+            orig_cond_word
+            target_va: l.target
+            state: meta_state
+            target_mod: 0u32
+            is_bl
+            is_nop
+            is_cond_site
+            cond_patched: meta_cond_patched
+        })
     }
 
     // Plan and resolve inline relocation literal slots (reject static-GOT `adrp; ldr`).
@@ -1295,6 +1469,13 @@ priv fn load_image_impl(
         let b = img.blocks[i]
         let host_addr = region_base + rt_off_of(img, bank_shifts.view_of(), b.code_off)
         let main_bytes = b.main.to_u64() * aot_format.CODE_WORD_BYTES
+        let cold_words = b.words - b.main
+        let cold_bytes = cold_words * 4u32
+        let cold_addr: u64 = if cold_words > 0u32 {
+            region_base + rt_off_of(img, bank_shifts.view_of(), b.cold_off)
+        } else {
+            0u64
+        }
         let chain_addr = if eff_chain_off.to_u64() < main_bytes {
             host_addr + eff_chain_off.to_u64()
         } else {
@@ -1318,11 +1499,40 @@ priv fn load_image_impl(
             guest_rip: b.ip
             host_addr
             chain_addr
-            host_bytes: b.words * 4u32
+            host_bytes: main_bytes.to_u32()
             guest_bytes: b.guest
             insn_count: insns
             host_entry: b.host_entry
+            cold_addr
+            main_bytes: main_bytes.to_u32()
+            cold_bytes
         })
+    }
+
+    // Record fallthrough edges for pinned tail-trimmed blocks so killing `dst` also
+    // transitively kills any predecessor falling straight through into `dst`.
+    let trimmed_from: Map<u32, u32> = Map.new()
+    let trimmed_into: Map<u32, u32> = Map.new()
+    if is_pinned && block_count >= 2u64 {
+        let host_to_idx: Map<u64, u32> = Map.with_capacity(block_count)
+        for i in 0u64..block_count {
+            host_to_idx.insert(loaded_blocks[i].host_addr, i.to_u32())
+        }
+        for i in 0u64..block_count {
+            let lb = loaded_blocks[i]
+            if lb.cold_bytes != 0u32 || lb.main_bytes < 4u32 {
+                continue
+            }
+            let next_host = lb.host_addr + lb.main_bytes.to_u64()
+            if host_to_idx.lookup(next_host) is .Some(ni) && ni.to_u64() != i {
+                let last_w = port_guest_mem.GuestMemSys.rd_u32(next_host - 4u64)
+                let is_brk = (last_w & 0xFFE0_001Fu32) == 0xD420_0000u32
+                if !is_uncond_b_word(last_w) && !is_br_or_ret_word(last_w) && !is_brk {
+                    trimmed_into.insert(i.to_u32(), ni)
+                    trimmed_from.insert(ni, i.to_u32())
+                }
+            }
+        }
     }
 
     // Register each bank's paired LSE2 patch-island tail after all fallible load
@@ -1353,6 +1563,9 @@ priv fn load_image_impl(
         0u64
     }
 
+    let block_dead: Vec<u8> = Vec.filled(block_count, BLOCK_STATE_ALIVE_U8)
+    let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
+
     LoadedAot {
         arena: move arena
         key_val: key
@@ -1371,6 +1584,16 @@ priv fn load_image_impl(
         lse2_handles: move lse2_handles
         stats_val: move stats
         destroyed: false
+        va_gen_val: 0u64
+        block_dead: move block_dead
+        dead_count: 0u64
+        block_hashes: []
+        block_hash_valid: []
+        links_meta: move links_meta
+        cross_incoming: []
+        trimmed_from: move trimmed_from
+        trimmed_into: move trimmed_into
+        skip_hook_vas_sorted: move skip_sorted
     }
 }
 
@@ -1536,7 +1759,7 @@ pub fn load_bytes(
     load_decoded_with_raw(decoded, bytes, bindings, opts)?
 }
 
-/// Look up the host public entry address for `guest_rip`, or `.None` if absent/destroyed.
+/// Look up the host public entry address for `guest_rip`, or `.None` if absent/dead/destroyed.
 pub fn LoadedAot.lookup(loaded: LoadedAot, guest_rip: u64) -> Option<u64> {
     if loaded.destroyed {
         return .None
@@ -1544,10 +1767,13 @@ pub fn LoadedAot.lookup(loaded: LoadedAot, guest_rip: u64) -> Option<u64> {
     let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
         return .None
     }
+    if idx < loaded.block_dead.len() && loaded.block_dead[idx] != BLOCK_STATE_ALIVE_U8 {
+        return .None
+    }
     .Some(loaded.blocks[idx].host_addr)
 }
 
-/// Look up the host chained entry address for `guest_rip`, or `.None` if absent/destroyed.
+/// Look up the host chained entry address for `guest_rip`, or `.None` if absent/dead/destroyed.
 pub fn LoadedAot.lookup_chain(loaded: LoadedAot, guest_rip: u64) -> Option<u64> {
     if loaded.destroyed {
         return .None
@@ -1555,15 +1781,21 @@ pub fn LoadedAot.lookup_chain(loaded: LoadedAot, guest_rip: u64) -> Option<u64> 
     let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
         return .None
     }
+    if idx < loaded.block_dead.len() && loaded.block_dead[idx] != BLOCK_STATE_ALIVE_U8 {
+        return .None
+    }
     .Some(loaded.blocks[idx].chain_addr)
 }
 
-/// Look up full metadata for the loaded block at `guest_rip`.
+/// Look up full metadata for the loaded block at `guest_rip` (`.None` if absent/dead/destroyed).
 pub fn LoadedAot.block_info(loaded: LoadedAot, guest_rip: u64) -> Option<LoadedBlock> {
     if loaded.destroyed {
         return .None
     }
     let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return .None
+    }
+    if idx < loaded.block_dead.len() && loaded.block_dead[idx] != BLOCK_STATE_ALIVE_U8 {
         return .None
     }
     .Some(loaded.blocks[idx])
@@ -1681,6 +1913,17 @@ pub fn LoadedAot.destroy(
     loaded.block_index = Map.new()
     loaded.blocks.clear()
     loaded.bank_stubs.clear()
+    loaded.block_dead.clear()
+    loaded.dead_count = 0u64
+    loaded.va_gen_val = 0u64
+    loaded.block_hashes.clear()
+    loaded.block_hash_valid.clear()
+    loaded.links_meta.clear()
+    loaded.cross_incoming.clear()
+    loaded.trimmed_from = Map.new()
+    loaded.trimmed_into = Map.new()
+    loaded.skip_hook_vas_sorted.clear()
+    loaded.stats_val.cross_module_links = 0u64
     for h in loaded.lse2_handles {
         port_guest_mem.lse2_unregister_region(h)
     }
@@ -1918,5 +2161,1406 @@ pub fn LoadedAot.run_with_interp(
                 return out
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-module `va_gen` tracking, `kill_batch` / `revive`, cross-module linking,
+// and macOS LSE2 `MAP_JIT` clone of signed static AOT banks.
+// ---------------------------------------------------------------------------
+
+priv fn hash_guest_slice(bytes: [u8]) -> u64 {
+    let h = aot_format.H128.new(GUEST_HASH_DOMAIN)
+    feed_checksum_chunk(mut h, bytes, bytes.len())
+    h.word(bytes.len())
+    h.finish()[0u64]
+}
+
+priv fn loader_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 {
+        return false
+    }
+    let a_last = a_len - 1u64
+    let b_last = b_len - 1u64
+    let a_wraps = a_start > std.u64.MAX - a_last
+    let b_wraps = b_start > std.u64.MAX - b_last
+    if !a_wraps && !b_wraps {
+        return a_start <= b_start + b_last && b_start <= a_start + a_last
+    }
+    if a_wraps && b_wraps {
+        return true
+    }
+    if a_wraps {
+        let a_hi = std.u64.wrapping_add(a_start, a_last)
+        return b_start + b_last >= a_start || b_start <= a_hi
+    }
+    let b_hi = std.u64.wrapping_add(b_start, b_last)
+    a_start + a_last >= b_start || a_start <= b_hi
+}
+
+priv fn bump_gen_u64(cur: u64) -> u64 {
+    let next = std.u64.wrapping_add(cur, 1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+priv fn patch_words_wx(
+    region_base: u64,
+    size_bytes: u64,
+    writes: [PlannedWordWrite],
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if writes.is_empty() {
+        return
+    }
+    for w in writes {
+        if (w.off & 3u64) != 0u64 {
+            fail .MisalignedAddress { addr: region_base + w.off }
+        }
+        if w.off > size_bytes || size_bytes - w.off < 4u64 {
+            fail .Format(.OutOfBounds)
+        }
+    }
+    port_guest_mem.jit_write_protect(false)
+    defer {
+        port_guest_mem.jit_write_protect(true)
+        for w in writes {
+            port_guest_mem.jit_icache_invalidate(region_base + w.off, 4u64)
+        }
+        port_guest_mem.dsb_isb()
+    }
+    for w in writes {
+        try {
+            port_guest_mem.wr_u32(region_base + w.off, w.word)?
+        } catch {
+            e => fail .Mem(e)
+        }
+    }
+}
+
+priv fn push_unlink_writes(
+    lm: LoadedLinkMeta,
+    mut writes: Vec<PlannedWordWrite>,
+) fails { AotCacheError } {
+    if lm.is_cond_site {
+        writes.push(PlannedWordWrite { off: lm.site_off, word: lm.orig_site_word })
+    } else if lm.is_nop {
+        writes.push(PlannedWordWrite { off: lm.site_off, word: aot_format.ARM64_NOP })
+    } else {
+        let fb_word = encode_branch_checked(lm.site_off, lm.fallback_off, lm.is_bl)?
+        writes.push(PlannedWordWrite { off: lm.site_off, word: fb_word })
+    }
+    if lm.cond_patched && lm.cond_off != std.u64.MAX && lm.orig_cond_word != 0u32 {
+        writes.push(PlannedWordWrite { off: lm.cond_off, word: lm.orig_cond_word })
+    }
+}
+
+/// Return the module's current `va_gen` generation counter (`0` until first mutation).
+pub fn LoadedAot.va_gen(loaded: LoadedAot) -> u64 {
+    loaded.va_gen_val
+}
+
+/// Set the module's `va_gen` generation counter explicitly.
+pub fn LoadedAot.set_va_gen(mut loaded: LoadedAot, gen: u64) {
+    if !loaded.destroyed {
+        loaded.va_gen_val = gen
+    }
+}
+
+/// Increment the module's `va_gen` generation counter (wrapping, skipping `0`) and return it.
+pub fn LoadedAot.bump_va_gen(mut loaded: LoadedAot) -> u64 {
+    if loaded.destroyed {
+        return 0u64
+    }
+    loaded.va_gen_val = bump_gen_u64(loaded.va_gen_val)
+    loaded.va_gen_val
+}
+
+/// Return the number of currently alive (non-killed) blocks in `loaded`.
+pub fn LoadedAot.live_block_count(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed || loaded.dead_count >= loaded.blocks.len() {
+        0u64
+    } else {
+        loaded.blocks.len() - loaded.dead_count
+    }
+}
+
+/// Return the number of currently killed blocks in `loaded`.
+pub fn LoadedAot.dead_block_count(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed { 0u64 } else { loaded.dead_count }
+}
+
+/// Return the number of currently active outgoing cross-module links from `loaded`.
+pub fn LoadedAot.cross_module_links_count(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed { 0u64 } else { loaded.stats_val.cross_module_links }
+}
+
+/// Return `true` iff `guest_rip` belongs to `loaded` and is currently marked dead.
+pub fn LoadedAot.is_block_dead(loaded: LoadedAot, guest_rip: u64) -> bool {
+    if loaded.destroyed {
+        return false
+    }
+    let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return false
+    }
+    idx < loaded.block_dead.len() && loaded.block_dead[idx] != BLOCK_STATE_ALIVE_U8
+}
+
+/// Return the `BlockState` of `guest_rip` (`.None` if absent or destroyed).
+pub fn LoadedAot.block_status(loaded: LoadedAot, guest_rip: u64) -> Option<BlockState> {
+    if loaded.destroyed {
+        return .None
+    }
+    let .Ok(idx) = try loaded.block_index.get(guest_rip) else {
+        return .None
+    }
+    if idx >= loaded.block_dead.len() {
+        return .None
+    }
+    match loaded.block_dead[idx] {
+        0u8 => .Some(.Alive)
+        1u8 => .Some(.DeadPerm)
+        _ => .Some(.DeadAssume)
+    }
+}
+
+/// Snapshot deterministic 64-bit guest-byte hashes for every block covered by
+/// `guest_bytes` (mapped at `bytes_base_va`), enabling subsequent `revive_va_range` calls
+/// to verify unchanged code bytes. Returns the number of blocks hashed.
+pub fn LoadedAot.snapshot_guest_hashes_from_slice(
+    mut loaded: LoadedAot,
+    guest_bytes: [u8],
+    bytes_base_va: u64,
+) -> u64 {
+    if loaded.destroyed {
+        return 0u64
+    }
+    let n = loaded.blocks.len()
+    if loaded.block_hashes.len() != n {
+        loaded.block_hashes = Vec.filled(n, 0u64)
+        loaded.block_hash_valid = Vec.filled(n, false)
+    }
+    let hashed: u64 = 0u64
+    for i in 0u64..n {
+        let b = loaded.blocks[i]
+        let glen = b.guest_bytes.to_u64()
+        if glen == 0u64 || b.guest_rip < bytes_base_va {
+            continue
+        }
+        let off = b.guest_rip - bytes_base_va
+        if off > guest_bytes.len() || glen > guest_bytes.len() - off {
+            continue
+        }
+        loaded.block_hashes[i] = hash_guest_slice(guest_bytes[off..(off + glen)])
+        loaded.block_hash_valid[i] = true
+        hashed += 1u64
+    }
+    hashed
+}
+
+/// Snapshot deterministic 64-bit guest-byte hashes for every loaded block directly from
+/// live guest memory via `port_guest_mem.read_into`. Returns the number of blocks hashed.
+pub fn LoadedAot.snapshot_guest_hashes(
+    mut loaded: LoadedAot,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let n = loaded.blocks.len()
+    if loaded.block_hashes.len() != n {
+        loaded.block_hashes = Vec.filled(n, 0u64)
+        loaded.block_hash_valid = Vec.filled(n, false)
+    }
+    let buf: Vec<u8> = []
+    let hashed: u64 = 0u64
+    for i in 0u64..n {
+        let b = loaded.blocks[i]
+        let glen = b.guest_bytes.to_u64()
+        if glen == 0u64 {
+            continue
+        }
+        if buf.len() < glen {
+            buf = Vec.filled(glen, 0u8)
+        }
+        let dst = buf.slice_mut(0u64, glen)
+        try {
+            port_guest_mem.read_into(b.guest_rip, mut dst)?
+        } catch {
+            e => fail .Mem(e)
+        }
+        loaded.block_hashes[i] = hash_guest_slice(buf.view_of()[0u64..glen])
+        loaded.block_hash_valid[i] = true
+        hashed += 1u64
+    }
+    hashed
+}
+
+/// Mark a batch of exact `guest_rip` blocks dead (`permanent == true` -> `DeadPerm`,
+/// `false` -> `DeadAssume` / revivable), transitively killing any tail-trimmed predecessor
+/// falling straight into a killed block, bumping `va_gen`, and restoring all incoming
+/// intra-module `MAP_JIT` direct links back to their fallback stubs under strict W^X.
+pub fn LoadedAot.kill_batch(
+    mut loaded: LoadedAot,
+    guest_rips: [u64],
+    permanent: bool,
+) -> KillReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let report = KillReport { va_gen: loaded.va_gen_val }
+    if guest_rips.is_empty() {
+        return report
+    }
+    let why = if permanent { BLOCK_STATE_DEAD_PERM_U8 } else { BLOCK_STATE_DEAD_ASSUME_U8 }
+    let newly_dead_set: Set<u64> = Set.new()
+    let work: Vec<u32> = []
+    for rip in guest_rips {
+        if (try loaded.block_index.get(rip)) is .Ok(idx) {
+            work.push(idx.to_u32())
+        }
+    }
+    let upgraded_perm = false
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let bi_u32 = work[wi]
+        let bi = bi_u32.to_u64()
+        wi += 1u64
+        let cur = loaded.block_dead[bi]
+        if cur == BLOCK_STATE_ALIVE_U8 {
+            loaded.block_dead[bi] = why
+            loaded.dead_count += 1u64
+            let rip = loaded.blocks[bi].guest_rip
+            if newly_dead_set.insert(rip) {
+                report.killed_rips.push(rip)
+                report.killed += 1u64
+            }
+            if loaded.trimmed_from.lookup(bi_u32) is .Some(pred) {
+                work.push(pred)
+            }
+        } else if permanent && cur == BLOCK_STATE_DEAD_ASSUME_U8 {
+            loaded.block_dead[bi] = BLOCK_STATE_DEAD_PERM_U8
+            upgraded_perm = true
+        }
+    }
+    if report.killed == 0u64 && !upgraded_perm {
+        return report
+    }
+    loaded.va_gen_val = bump_gen_u64(loaded.va_gen_val)
+    report.va_gen = loaded.va_gen_val
+    if newly_dead_set.is_empty() {
+        return report
+    }
+    let writes: Vec<PlannedWordWrite> = []
+    for li in 0u64..loaded.links_meta.len() {
+        if loaded.links_meta[li].state == LINK_STATE_INTRA
+            && newly_dead_set.contains(loaded.links_meta[li].target_va)
+        {
+            push_unlink_writes(loaded.links_meta[li], mut writes)?
+            loaded.links_meta[li].state = LINK_STATE_UNLINKED
+            loaded.links_meta[li].cond_patched = false
+            report.unpatched_links += 1u64
+        }
+    }
+    patch_words_wx(loaded.base_addr, loaded.size_bytes, writes.view_of())?
+    report
+}
+
+/// Kill every loaded block whose guest byte span overlaps `[start_va, start_va + len)`.
+pub fn LoadedAot.kill_va_range(
+    mut loaded: LoadedAot,
+    start_va: u64,
+    len: u64,
+    permanent: bool,
+) -> KillReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    if len == 0u64 {
+        return KillReport { va_gen: loaded.va_gen_val }
+    }
+    let rips: Vec<u64> = []
+    for b in loaded.blocks {
+        let span = if b.guest_bytes > 0u32 {
+            b.guest_bytes.to_u64()
+        } else {
+            b.insn_count.to_u64() * 15u64
+        }
+        if loader_ranges_overlap(b.guest_rip, span, start_va, len) {
+            rips.push(b.guest_rip)
+        }
+    }
+    loaded.kill_batch(rips.view_of(), permanent)?
+}
+
+priv fn finalize_revive_indices(
+    mut loaded: LoadedAot,
+    cands: Vec<u32>,
+    mut report: ReviveReport,
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if cands.is_empty() {
+        return
+    }
+    let cand_set: Set<u32> = Set.new()
+    for ci in cands {
+        let _ = cand_set.insert(ci)
+    }
+    // Drop any tail-trimmed predecessor whose fallthrough successor remains dead.
+    loop {
+        let dropped = false
+        for ci in cands {
+            if !cand_set.contains(ci) {
+                continue
+            }
+            if loaded.trimmed_into.lookup(ci) is .Some(succ) {
+                if loaded.block_dead[succ.to_u64()] != BLOCK_STATE_ALIVE_U8 && !cand_set.contains(succ) {
+                    let _ = cand_set.remove(ci)
+                    dropped = true
+                }
+            }
+        }
+        if !dropped {
+            break
+        }
+    }
+    let revived_rips: Set<u64> = Set.new()
+    for ci in cands {
+        if !cand_set.contains(ci) {
+            continue
+        }
+        let bi = ci.to_u64()
+        if loaded.block_dead[bi] == BLOCK_STATE_DEAD_ASSUME_U8 {
+            loaded.block_dead[bi] = BLOCK_STATE_ALIVE_U8
+            if loaded.dead_count > 0u64 {
+                loaded.dead_count -= 1u64
+            }
+            let rip = loaded.blocks[bi].guest_rip
+            if revived_rips.insert(rip) {
+                report.revived_rips.push(rip)
+                report.revived += 1u64
+            }
+        }
+    }
+    if report.revived == 0u64 {
+        return
+    }
+    loaded.va_gen_val = bump_gen_u64(loaded.va_gen_val)
+    report.va_gen = loaded.va_gen_val
+
+    // Re-link currently unlinked intra-module links from alive sources to revived blocks.
+    let allow_adj_nop = loaded.is_pinned_val
+        || aot_format.knob_bit_set(loaded.key_val.knobs, KNOB_BIT_OPT_REGION)
+    let writes: Vec<PlannedWordWrite> = []
+    for li in 0u64..loaded.links_meta.len() {
+        if loaded.links_meta[li].state != LINK_STATE_UNLINKED {
+            continue
+        }
+        let tgt = loaded.links_meta[li].target_va
+        if !revived_rips.contains(tgt) {
+            continue
+        }
+        let src_bi = loaded.links_meta[li].src_block_idx.to_u64()
+        if src_bi < loaded.block_dead.len() && loaded.block_dead[src_bi] != BLOCK_STATE_ALIVE_U8 {
+            continue
+        }
+        let .Ok(dst_idx) = try loaded.block_index.get(tgt) else { continue }
+        let dst = loaded.blocks[dst_idx]
+        if is_hook_va(loaded.skip_hook_vas_sorted.view_of(), dst.guest_rip, dst.guest_bytes) {
+            continue
+        }
+        let site_off = loaded.links_meta[li].site_off
+        let site_addr = loaded.base_addr + site_off
+        let is_cond_site = loaded.links_meta[li].is_cond_site
+        let is_bl = loaded.links_meta[li].is_bl
+        let orig_site = loaded.links_meta[li].orig_site_word
+        if is_cond_site {
+            if x86_jit.encode_link_branch(orig_site, site_addr, dst.chain_addr) is .Some(pw) {
+                writes.push(PlannedWordWrite { off: site_off, word: pw })
+                loaded.links_meta[li].state = LINK_STATE_INTRA
+                report.relinked_links += 1u64
+            }
+        } else if (try encode_branch_checked(site_addr, dst.chain_addr, is_bl)) is .Ok(pw) {
+            let final_w = if allow_adj_nop && !is_bl && site_addr + 4u64 == dst.chain_addr {
+                aot_format.ARM64_NOP
+            } else {
+                pw
+            }
+            writes.push(PlannedWordWrite { off: site_off, word: final_w })
+            let cond_off = loaded.links_meta[li].cond_off
+            let orig_cond = loaded.links_meta[li].orig_cond_word
+            if cond_off != std.u64.MAX && orig_cond != 0u32 {
+                let cond_addr = loaded.base_addr + cond_off
+                if x86_jit.encode_link_branch(orig_cond, cond_addr, dst.chain_addr) is .Some(cw) {
+                    writes.push(PlannedWordWrite { off: cond_off, word: cw })
+                    loaded.links_meta[li].cond_patched = true
+                }
+            }
+            loaded.links_meta[li].state = LINK_STATE_INTRA
+            report.relinked_links += 1u64
+        }
+    }
+    patch_words_wx(loaded.base_addr, loaded.size_bytes, writes.view_of())?
+}
+
+/// Revive revivable (`DeadAssume`) blocks overlapping `[start_va, start_va + len)` whose
+/// current guest bytes in `current_bytes` (mapped at `bytes_base_va`) match the hash
+/// recorded by `snapshot_guest_hashes*` (e.g. after `VirtualProtect` RW->RX without a write).
+/// Permanently killed blocks (`DeadPerm`), modified blocks, and blocks lacking a snapshot
+/// remain dead.
+pub fn LoadedAot.revive_va_range(
+    mut loaded: LoadedAot,
+    start_va: u64,
+    len: u64,
+    current_bytes: [u8],
+    bytes_base_va: u64,
+) -> ReviveReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let report = ReviveReport { va_gen: loaded.va_gen_val }
+    if len == 0u64 || loaded.dead_count == 0u64 {
+        return report
+    }
+    let cands: Vec<u32> = []
+    let n = loaded.blocks.len()
+    for i in 0u64..n {
+        let st = loaded.block_dead[i]
+        if st == BLOCK_STATE_ALIVE_U8 {
+            continue
+        }
+        let b = loaded.blocks[i]
+        let glen = b.guest_bytes.to_u64()
+        let span = if glen > 0u64 { glen } else { b.insn_count.to_u64() * 15u64 }
+        if !loader_ranges_overlap(b.guest_rip, span, start_va, len) {
+            continue
+        }
+        if st == BLOCK_STATE_DEAD_PERM_U8 {
+            report.skipped_permanent += 1u64
+            continue
+        }
+        if i >= loaded.block_hash_valid.len() || !loaded.block_hash_valid[i] || glen == 0u64 {
+            report.skipped_no_snapshot += 1u64
+            continue
+        }
+        if b.guest_rip < bytes_base_va {
+            report.skipped_mismatch += 1u64
+            continue
+        }
+        let off = b.guest_rip - bytes_base_va
+        if off > current_bytes.len() || glen > current_bytes.len() - off {
+            report.skipped_mismatch += 1u64
+            continue
+        }
+        if hash_guest_slice(current_bytes[off..(off + glen)]) == loaded.block_hashes[i] {
+            cands.push(i.to_u32())
+        } else {
+            report.skipped_mismatch += 1u64
+        }
+    }
+    finalize_revive_indices(mut loaded, cands, mut report)?
+    report
+}
+
+/// Like `revive_va_range`, reading current guest code bytes directly from live guest
+/// memory via `port_guest_mem.read_into`.
+pub fn LoadedAot.revive_va_range_from_mem(
+    mut loaded: LoadedAot,
+    start_va: u64,
+    len: u64,
+) -> ReviveReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if loaded.destroyed {
+        fail .Destroyed
+    }
+    let report = ReviveReport { va_gen: loaded.va_gen_val }
+    if len == 0u64 || loaded.dead_count == 0u64 {
+        return report
+    }
+    let cands: Vec<u32> = []
+    let buf: Vec<u8> = []
+    let n = loaded.blocks.len()
+    for i in 0u64..n {
+        let st = loaded.block_dead[i]
+        if st == BLOCK_STATE_ALIVE_U8 {
+            continue
+        }
+        let b = loaded.blocks[i]
+        let glen = b.guest_bytes.to_u64()
+        let span = if glen > 0u64 { glen } else { b.insn_count.to_u64() * 15u64 }
+        if !loader_ranges_overlap(b.guest_rip, span, start_va, len) {
+            continue
+        }
+        if st == BLOCK_STATE_DEAD_PERM_U8 {
+            report.skipped_permanent += 1u64
+            continue
+        }
+        if i >= loaded.block_hash_valid.len() || !loaded.block_hash_valid[i] || glen == 0u64 {
+            report.skipped_no_snapshot += 1u64
+            continue
+        }
+        if buf.len() < glen {
+            buf = Vec.filled(glen, 0u8)
+        }
+        let dst = buf.slice_mut(0u64, glen)
+        if (try port_guest_mem.read_into(b.guest_rip, mut dst)).is_err() {
+            report.skipped_mismatch += 1u64
+            continue
+        }
+        if hash_guest_slice(buf.view_of()[0u64..glen]) == loaded.block_hashes[i] {
+            cands.push(i.to_u32())
+        } else {
+            report.skipped_mismatch += 1u64
+        }
+    }
+    finalize_revive_indices(mut loaded, cands, mut report)?
+    report
+}
+
+priv fn unlink_module_cross_indices(
+    mut src: LoadedAot,
+    link_idxs: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if src.destroyed || link_idxs.is_empty() {
+        return 0u64
+    }
+    let writes: Vec<PlannedWordWrite> = []
+    let unlinked: u64 = 0u64
+    for li_u32 in link_idxs {
+        let li = li_u32.to_u64()
+        if li >= src.links_meta.len() || src.links_meta[li].state != LINK_STATE_CROSS {
+            continue
+        }
+        push_unlink_writes(src.links_meta[li], mut writes)?
+        src.links_meta[li].state = LINK_STATE_UNLINKED
+        src.links_meta[li].target_mod = 0u32
+        src.links_meta[li].cond_patched = false
+        if src.stats_val.cross_module_links > 0u64 {
+            src.stats_val.cross_module_links -= 1u64
+        }
+        unlinked += 1u64
+    }
+    patch_words_wx(src.base_addr, src.size_bytes, writes.view_of())?
+    unlinked
+}
+
+/// Resolve unresolved external-VA `B`/`BL` (and `NOP` -> `B`) links across loaded
+/// `modules` whenever the target block is alive, shares the same ABI (`is_pinned`), is
+/// not hooked by the source module's `skip_hook_vas`, and lies within `±128 MiB`.
+/// Patches via strict W^X (`jit_write_protect` + `jit_icache_invalidate` + `dsb_isb`),
+/// updates each module's `stats().cross_module_links`, and records reverse edges so
+/// `kill_batch_modules` / `kill_va_range_modules` / `unlink_cross_module_to` safely unlink.
+pub fn link_cross_module(
+    mut modules: Vec<LoadedAot>,
+) -> CrossLinkStats needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let stats = CrossLinkStats {}
+    let n_mods = modules.len()
+    if n_mods < 2u64 {
+        return stats
+    }
+    // Index all live target blocks across loaded modules (`guest_rip -> (mod_idx, chain_addr, is_pinned, guest_bytes)`).
+    let targets: Map<u64, (u32, u64, bool, u32)> = Map.new()
+    for di in 0u64..n_mods {
+        if modules[di].destroyed {
+            continue
+        }
+        let pinned = modules[di].is_pinned_val
+        let nb = modules[di].blocks.len()
+        for bi in 0u64..nb {
+            if modules[di].block_dead[bi] != BLOCK_STATE_ALIVE_U8 {
+                continue
+            }
+            let b = modules[di].blocks[bi]
+            if !targets.contains(b.guest_rip) {
+                targets.insert(b.guest_rip, (di.to_u32(), b.chain_addr, pinned, b.guest_bytes))
+            }
+        }
+    }
+    if targets.is_empty() {
+        return stats
+    }
+
+    let all_edges: Vec<CrossLinkEdge> = []
+    for si in 0u64..n_mods {
+        if modules[si].destroyed || modules[si].links_meta.is_empty() {
+            continue
+        }
+        let src_pinned = modules[si].is_pinned_val
+        let src_base = modules[si].base_addr
+        let src_size = modules[si].size_bytes
+        let writes: Vec<PlannedWordWrite> = []
+        let nl = modules[si].links_meta.len()
+        for li in 0u64..nl {
+            if modules[si].links_meta[li].state != LINK_STATE_UNLINKED
+                || modules[si].links_meta[li].is_cond_site
+            {
+                continue
+            }
+            let src_bi = modules[si].links_meta[li].src_block_idx.to_u64()
+            if src_bi < modules[si].block_dead.len()
+                && modules[si].block_dead[src_bi] != BLOCK_STATE_ALIVE_U8
+            {
+                continue
+            }
+            let tgt_va = modules[si].links_meta[li].target_va
+            let .Some((dst_mod, dst_chain, dst_pinned, dst_gbytes)) = targets.lookup(tgt_va) else {
+                continue
+            }
+            if dst_mod.to_u64() == si {
+                continue
+            }
+            if src_pinned != dst_pinned {
+                stats.abi_mismatch += 1u64
+                continue
+            }
+            if is_hook_va(modules[si].skip_hook_vas_sorted.view_of(), tgt_va, dst_gbytes) {
+                continue
+            }
+            let site_off = modules[si].links_meta[li].site_off
+            let site_addr = src_base + site_off
+            let is_bl = modules[si].links_meta[li].is_bl
+            let .Ok(patched_w) = try encode_branch_checked(site_addr, dst_chain, is_bl) else {
+                stats.out_of_range += 1u64
+                continue
+            }
+            writes.push(PlannedWordWrite { off: site_off, word: patched_w })
+            let cond_off = modules[si].links_meta[li].cond_off
+            let orig_cond = modules[si].links_meta[li].orig_cond_word
+            let cond_patched = false
+            if cond_off != std.u64.MAX && orig_cond != 0u32 {
+                let cond_addr = src_base + cond_off
+                if x86_jit.encode_link_branch(orig_cond, cond_addr, dst_chain) is .Some(cw) {
+                    writes.push(PlannedWordWrite { off: cond_off, word: cw })
+                    cond_patched = true
+                }
+            }
+            modules[si].links_meta[li].state = LINK_STATE_CROSS
+            modules[si].links_meta[li].target_mod = dst_mod
+            modules[si].links_meta[li].cond_patched = cond_patched
+            modules[si].stats_val.cross_module_links += 1u64
+            stats.linked += 1u64
+            all_edges.push(CrossLinkEdge {
+                src_module: si.to_u32()
+                dst_module: dst_mod
+                link_idx: li.to_u32()
+                site_addr
+                target_va: tgt_va
+            })
+        }
+        patch_words_wx(src_base, src_size, writes.view_of())?
+    }
+    for edge in all_edges {
+        modules[edge.dst_module.to_u64()].cross_incoming.push(edge)
+    }
+    stats
+}
+
+/// Unpatch every cross-module link pointing into `modules[dst_mod]` (call before unloading
+/// or destroying `modules[dst_mod]`). Returns the number of links unpatched.
+pub fn unlink_cross_module_to(
+    mut modules: Vec<LoadedAot>,
+    dst_mod: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if dst_mod >= modules.len() || modules[dst_mod].cross_incoming.is_empty() {
+        return 0u64
+    }
+    let edges = std.mem.take(mut modules[dst_mod].cross_incoming)
+    let by_src: Map<u64, Vec<u32>> = Map.new()
+    for e in edges {
+        let sm = e.src_module.to_u64()
+        if by_src.get_view(sm) is .Some(_) {
+            let cur = by_src.remove(sm) ?? []
+            cur.push(e.link_idx)
+            by_src.insert(sm, move cur)
+        } else {
+            by_src.insert(sm, [e.link_idx])
+        }
+    }
+    let total: u64 = 0u64
+    let src_keys: Vec<u64> = []
+    for k in by_src.keys_view() {
+        src_keys.push(k)
+    }
+    for sm in src_keys {
+        if sm < modules.len() {
+            let idxs = by_src.remove(sm) ?? []
+            total += unlink_module_cross_indices(mut modules[sm], idxs.view_of())?
+        }
+    }
+    total
+}
+
+/// Kill a batch of `(module_idx, guest_rip)` blocks across `modules`, bumping each affected
+/// module's `va_gen` and unpatching both intra-module AND incoming cross-module `B`/`BL`
+/// links using recorded reverse edges.
+pub fn kill_batch_modules(
+    mut modules: Vec<LoadedAot>,
+    kills: [(u64, u64)],
+    permanent: bool,
+) -> KillReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let report = KillReport {}
+    if kills.is_empty() {
+        return report
+    }
+    let by_mod: Map<u64, Vec<u64>> = Map.new()
+    for pair in kills {
+        let mi = pair.0
+        let rip = pair.1
+        if mi >= modules.len() || modules[mi].destroyed {
+            continue
+        }
+        let cur = by_mod.remove(mi) ?? []
+        cur.push(rip)
+        by_mod.insert(mi, move cur)
+    }
+    let mod_keys: Vec<u64> = []
+    for k in by_mod.keys_view() {
+        mod_keys.push(k)
+    }
+    let killed_by_mod: Map<u64, Set<u64>> = Map.new()
+    for mi in mod_keys {
+        let rips = by_mod.remove(mi) ?? []
+        let sub = modules[mi].kill_batch(rips.view_of(), permanent)?
+        report.killed += sub.killed
+        report.unpatched_links += sub.unpatched_links
+        report.va_gen = sub.va_gen
+        if !sub.killed_rips.is_empty() {
+            let ks: Set<u64> = Set.new()
+            for r in sub.killed_rips {
+                let _ = ks.insert(r)
+                report.killed_rips.push(r)
+            }
+            killed_by_mod.insert(mi, move ks)
+        }
+    }
+    if report.killed == 0u64 {
+        return report
+    }
+    let unpatch_by_src: Map<u64, Vec<u32>> = Map.new()
+    let km_keys: Vec<u64> = []
+    for k in killed_by_mod.keys_view() {
+        km_keys.push(k)
+    }
+    for mi in km_keys {
+        let ks = killed_by_mod.remove(mi) ?? Set.new()
+        let kept: Vec<CrossLinkEdge> = []
+        let incoming = std.mem.take(mut modules[mi].cross_incoming)
+        for e in incoming {
+            if ks.contains(e.target_va) {
+                let sm = e.src_module.to_u64()
+                let cur = unpatch_by_src.remove(sm) ?? []
+                cur.push(e.link_idx)
+                unpatch_by_src.insert(sm, move cur)
+            } else {
+                kept.push(e)
+            }
+        }
+        modules[mi].cross_incoming = move kept
+    }
+    let src_keys: Vec<u64> = []
+    for k in unpatch_by_src.keys_view() {
+        src_keys.push(k)
+    }
+    for sm in src_keys {
+        if sm < modules.len() {
+            let idxs = unpatch_by_src.remove(sm) ?? []
+            report.unpatched_links += unlink_module_cross_indices(mut modules[sm], idxs.view_of())?
+        }
+    }
+    report
+}
+
+/// Kill every block in `modules[target_mod]` overlapping `[start_va, start_va + len)` and
+/// unlink both intra-module and incoming cross-module `B`/`BL` edges across `modules`.
+pub fn kill_va_range_modules(
+    mut modules: Vec<LoadedAot>,
+    target_mod: u64,
+    start_va: u64,
+    len: u64,
+    permanent: bool,
+) -> KillReport needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if target_mod >= modules.len() || modules[target_mod].destroyed || len == 0u64 {
+        return KillReport {}
+    }
+    let kills: Vec<(u64, u64)> = []
+    for b in modules[target_mod].blocks {
+        let span = if b.guest_bytes > 0u32 {
+            b.guest_bytes.to_u64()
+        } else {
+            b.insn_count.to_u64() * 15u64
+        }
+        if loader_ranges_overlap(b.guest_rip, span, start_va, len) {
+            kills.push((target_mod, b.guest_rip))
+        }
+    }
+    kill_batch_modules(mut modules, kills.view_of(), permanent)?
+}
+
+/// Decoded `STATIC_AOT_LSE2_TAIL_MAGIC` metadata tail emitted by `factory_bundle`.
+@derive(Eq, Show)
+pub struct StaticLse2Tail {
+    pub bank_offs: Vec<u32>
+    pub adrp_offs: Vec<u32>
+    pub inline_slab_bytes: u32
+}
+
+/// Parse a `StaticAotModuleDesc` LSE2 relocation tail starting at `tail_off` inside the
+/// module's `(__TEXT, __const)` buffer (`[bank_count, adrp_count, inline_slab, magic]`,
+/// followed by `bank_offs[bank_count]` and `adrp_offs[adrp_count]`).
+pub fn parse_static_lse2_tail(bytes: [u8], tail_off: u64) -> StaticLse2Tail fails { AotCacheError } {
+    if tail_off > bytes.len() || bytes.len() - tail_off < 16u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let bank_count = std.bytes.load_u32_le(bytes, tail_off).to_u64()
+    let adrp_count = std.bytes.load_u32_le(bytes, tail_off + 4u64).to_u64()
+    let inline_slab_bytes = std.bytes.load_u32_le(bytes, tail_off + 8u64)
+    let magic = std.bytes.load_u32_le(bytes, tail_off + 12u64)
+    if magic != STATIC_AOT_LSE2_TAIL_MAGIC {
+        fail .Format(.InvalidMagic)
+    }
+    if bank_count == 0u64 || bank_count > 4096u64 || (inline_slab_bytes & 15u32) != 0u32 {
+        fail .Format(.InvalidBankLayout)
+    }
+    let count_sum = checked_add_u64_err(bank_count, adrp_count)?
+    let body_bytes = checked_mul_u64_err(count_sum, 4u64)?
+    let start = checked_add_u64_err(tail_off, 16u64)?
+    if start > bytes.len() || bytes.len() - start < body_bytes {
+        fail .Format(.UnexpectedEof)
+    }
+    let bank_offs: Vec<u32> = Vec.with_capacity(bank_count)
+    let pos = start
+    for bi in 0u64..bank_count {
+        let bo = std.bytes.load_u32_le(bytes, pos)
+        pos += 4u64
+        if (bo & 15u32) != 0u32 || (bi == 0u64 && bo != 0u32) || (bi > 0u64 && bo <= bank_offs[bi - 1u64]) {
+            fail .Format(.InvalidBankLayout)
+        }
+        bank_offs.push(bo)
+    }
+    let adrp_offs: Vec<u32> = Vec.with_capacity(adrp_count)
+    for _ in 0u64..adrp_count {
+        let off = std.bytes.load_u32_le(bytes, pos)
+        pos += 4u64
+        if (off & 3u32) != 0u32 {
+            fail .Format(.InvalidAlignment)
+        }
+        adrp_offs.push(off)
+    }
+    StaticLse2Tail {
+        bank_offs: move bank_offs
+        adrp_offs: move adrp_offs
+        inline_slab_bytes
+    }
+}
+
+/// Options controlling `clone_static_to_jit`.
+pub struct StaticCloneOptions {
+    /// Static module descriptor flags (checks `STATIC_AOT_MOD_HAS_LSE2_RELOCS`).
+    pub flags: u32 = STATIC_AOT_MOD_HAS_LSE2_RELOCS
+    /// Enable LSE2 16-byte island patching and per-bank LSE2 slab registration.
+    pub lse2_tso: bool = true
+    /// Optional bank start byte offsets (defaults to `[0]`).
+    pub bank_offs: Vec<u32> = []
+    /// Inline NOP slab bytes reserved after secondary bank stubs (from `StaticLse2Tail`).
+    pub inline_slab_bytes: u32 = 0u32
+    /// Original `__DATA,__saot_got` base VA (`0` if the static module has no GOT).
+    pub old_got_base: u64 = 0u64
+    /// Byte length of `__DATA,__saot_got` (`0` if none).
+    pub got_bytes: u64 = 0u64
+    /// Copy existing contents from `old_got_base` into the sibling RW GOT when `true`.
+    pub copy_got_contents: bool = false
+    /// Register remaining per-bank LSE2 patch slabs via `port_guest_mem.lse2_register_region`.
+    pub register_lse2_slabs: bool = true
+}
+
+/// Construct default `StaticCloneOptions` (`lse2_tso: true`, `STATIC_AOT_MOD_HAS_LSE2_RELOCS`).
+pub fn StaticCloneOptions.default() -> StaticCloneOptions {
+    StaticCloneOptions {}
+}
+
+/// Live `MAP_JIT` clone of a read-only signed static AOT bank (macOS only; iOS stays
+/// zero-`MAP_JIT`). Call `destroy()` when done to unregister LSE2 regions and unmap.
+pub struct StaticJitClone {
+    priv arena: x86_exec.JitArena
+    priv region_va: u64
+    priv region_bytes: u64
+    priv code_va: u64
+    priv got_region_va: u64
+    priv got_region_bytes: u64
+    priv got_va: u64
+    priv lse2_handles: Vec<u64>
+    priv islands_count: u64
+    priv adrps_count: u64
+    priv destroyed: bool
+}
+
+pub fn StaticJitClone.code_base(c: StaticJitClone) -> u64 {
+    if c.destroyed { 0u64 } else { c.code_va }
+}
+
+pub fn StaticJitClone.got_base(c: StaticJitClone) -> u64 {
+    if c.destroyed { 0u64 } else { c.got_va }
+}
+
+pub fn StaticJitClone.region_base(c: StaticJitClone) -> u64 {
+    if c.destroyed { 0u64 } else { c.region_va }
+}
+
+pub fn StaticJitClone.region_len(c: StaticJitClone) -> u64 {
+    if c.destroyed { 0u64 } else { c.region_bytes }
+}
+
+pub fn StaticJitClone.islands_patched(c: StaticJitClone) -> u64 {
+    c.islands_count
+}
+
+pub fn StaticJitClone.adrps_relocated(c: StaticJitClone) -> u64 {
+    c.adrps_count
+}
+
+pub fn StaticJitClone.lse2_region_count(c: StaticJitClone) -> u64 {
+    if c.destroyed { 0u64 } else { c.lse2_handles.len() }
+}
+
+pub fn StaticJitClone.is_destroyed(c: StaticJitClone) -> bool {
+    c.destroyed
+}
+
+/// Idempotently unregister LSE2 regions and release the `MAP_JIT` and sibling GOT mappings.
+pub fn StaticJitClone.destroy(
+    mut c: StaticJitClone,
+) needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if c.destroyed {
+        return
+    }
+    c.destroyed = true
+    c.code_va = 0u64
+    c.got_va = 0u64
+    c.region_va = 0u64
+    c.region_bytes = 0u64
+    for h in c.lse2_handles {
+        port_guest_mem.lse2_unregister_region(h)
+    }
+    c.lse2_handles.clear()
+    let got_va = c.got_region_va
+    let got_len = c.got_region_bytes
+    c.got_region_va = 0u64
+    c.got_region_bytes = 0u64
+    let got_res: Result<(), port_guest_mem.MemError> = if got_va != 0u64 && got_len != 0u64 {
+        try port_guest_mem.vm_free(got_va, got_len)
+    } else {
+        .Ok(())
+    }
+    try {
+        c.arena.destroy()?
+    } catch {
+        e => fail .Exec(e)
+    }
+    if got_res is .Err(e) {
+        fail .Mem(e)
+    }
+}
+
+/// Decode a 16/32/64-bit `LDAPR`/`LDAPUR`/`STLR`/`STLUR` word into `(is_load, plain_ldur_or_stur)`,
+/// matching `port-guest-mem/native/guest_mem.c::aspf_lse2_try_patch` bit-for-bit.
+priv fn decode_lse2_plain_insn(insn: u32) -> Option<(bool, u32)> {
+    let size = (insn >> 30u32) & 3u32
+    if size == 0u32 {
+        return .None
+    }
+    let rn = (insn >> 5u32) & 31u32
+    let rt = insn & 31u32
+    if (insn & 0x3FFF_FC00u32) == 0x38BF_C000u32 {
+        // LDAPR{H,} Wt|Xt, [Xn|SP] -> LDUR{H,} Wt|Xt, [Xn|SP, #0]
+        .Some((true, 0x3840_0000u32 | (size << 30u32) | (rn << 5u32) | rt))
+    } else if (insn & 0x3FE0_0C00u32) == 0x1940_0000u32 {
+        // LDAPUR{H,} Wt|Xt, [Xn|SP, #imm9] -> LDUR{H,} Wt|Xt, [Xn|SP, #imm9]
+        let imm9 = (insn >> 12u32) & 0x1FFu32
+        .Some((true, 0x3840_0000u32 | (size << 30u32) | (imm9 << 12u32) | (rn << 5u32) | rt))
+    } else if (insn & 0x3FFF_FC00u32) == 0x089F_FC00u32 {
+        // STLR{H,} Wt|Xt, [Xn|SP] -> STUR{H,} Wt|Xt, [Xn|SP, #0]
+        .Some((false, 0x3800_0000u32 | (size << 30u32) | (rn << 5u32) | rt))
+    } else if (insn & 0x3FE0_0C00u32) == 0x1900_0000u32 {
+        // STLUR{H,} Wt|Xt, [Xn|SP, #imm9] -> STUR{H,} Wt|Xt, [Xn|SP, #imm9]
+        let imm9 = (insn >> 12u32) & 0x1FFu32
+        .Some((false, 0x3800_0000u32 | (size << 30u32) | (imm9 << 12u32) | (rn << 5u32) | rt))
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn encode_adrp_checked(rd: u32, delta_pages: i64) -> Option<u32> {
+    let min_p = -(1i64 << 20)
+    let max_p = (1i64 << 20) - 1i64
+    if delta_pages < min_p || delta_pages > max_p {
+        return .None
+    }
+    let imm = delta_pages.cast_unsigned().to_u32()
+    .Some(0x9000_0000u32 | ((imm & 3u32) << 29u32) | (((imm >> 2u32) & 0x0007_FFFFu32) << 5u32) | (rd & 31u32))
+}
+
+priv fn u64_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn alloc_rw_near(
+    region_lo: u64,
+    region_hi: u64,
+    len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return .None
+    }
+    let max_dist: u64 = 0xF800_0000u64
+    let page_mask = std.u64.MAX ^ 0x3FFFu64
+    let hints: Vec<u64> = Vec.with_capacity(64u64)
+    hints.push((region_hi + 0x3FFFu64) & page_mask)
+    let round_len = (len + 0x3FFFu64) & page_mask
+    if region_lo >= round_len {
+        let below = region_lo - round_len
+        if below >= 0x1_0000_0000u64 {
+            hints.push(below & page_mask)
+        }
+    }
+    for step in 1u64..=30u64 {
+        let delta = step << 26u64
+        hints.push(std.u64.saturating_add(region_hi, delta) & page_mask)
+        if region_lo >= delta {
+            let below = region_lo - delta
+            if below >= 0x1_0000_0000u64 {
+                hints.push(below & page_mask)
+            }
+        }
+    }
+    for hint in hints {
+        if (try port_guest_mem.vm_alloc(hint, len, port_guest_mem.PROT_RW, false)) is .Ok(va) && va != 0u64 {
+            let hi = std.u64.saturating_add(va, len)
+            if u64_abs_diff(va, region_lo) <= max_dist
+                && u64_abs_diff(hi, region_lo) <= max_dist
+                && u64_abs_diff(va, region_hi) <= max_dist
+                && u64_abs_diff(hi, region_hi) <= max_dist
+            {
+                return .Some(va)
+            }
+            if (try port_guest_mem.vm_free(va, len)) is .Err(_) {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn relocate_static_adrp_site(
+    dst_va: u64,
+    can_4words: bool,
+    old_pc: u64,
+    new_pc: u64,
+    old_got_lo: u64,
+    old_got_hi: u64,
+    new_got_base: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Ok(w0) = try port_guest_mem.rd_u32(dst_va) else { return false }
+    let .Ok(w1) = try port_guest_mem.rd_u32(dst_va + 4u64) else { return false }
+    let pmask = std.u64.MAX ^ 0xFFFu64
+    let new_page = (new_pc & pmask).cast_signed()
+    if (w0 & 0x9F00_0000u32) == 0x9000_0000u32 {
+        let imm21 = sign_extend_u32((((w0 >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w0 >> 29u32) & 3u32), 21u32)
+        let target_page = ((old_pc & pmask).cast_signed() + (imm21 << 12i64)).cast_unsigned()
+        if (w1 & 0xFFC0_0000u32) == 0xF940_0000u32 {
+            let off12 = (((w1 >> 10u32) & 0xFFFu32).to_u64()) * 8u64
+            let target = target_page + off12
+            if old_got_lo != 0u64 && target >= old_got_lo && target < old_got_hi {
+                let new_target = new_got_base + (target - old_got_lo)
+                let delta_pages = ((new_target & pmask).cast_signed() - new_page) >> 12i64
+                let .Some(nw0) = encode_adrp_checked(w0 & 31u32, delta_pages) else { return false }
+                return (try port_guest_mem.wr_u32(dst_va, nw0)).is_ok()
+            }
+            if can_4words
+                && (try port_guest_mem.rd_u32(dst_va + 8u64)) == .Ok(ARM64_BR_X16)
+                && (try port_guest_mem.rd_u32(dst_va + 12u64)) == .Ok(aot_format.ARM64_NOP)
+            {
+                let .Ok(fn_ptr) = try port_guest_mem.rd_u64(target) else { return false }
+                return (try port_guest_mem.wr_u32(dst_va, ARM64_LDR_X16_LIT_P8)).is_ok()
+                    && (try port_guest_mem.wr_u32(dst_va + 4u64, ARM64_BR_X16)).is_ok()
+                    && (try port_guest_mem.wr_u64(dst_va + 8u64, fn_ptr)).is_ok()
+            }
+        } else if (w1 & 0xFFC0_0000u32) == 0x9100_0000u32
+            && can_4words
+            && (try port_guest_mem.rd_u32(dst_va + 8u64)) == .Ok(ARM64_BR_X16)
+            && (try port_guest_mem.rd_u32(dst_va + 12u64)) == .Ok(aot_format.ARM64_NOP)
+        {
+            let off12 = ((w1 >> 10u32) & 0xFFFu32).to_u64()
+            let target = target_page + off12
+            return (try port_guest_mem.wr_u32(dst_va, ARM64_LDR_X16_LIT_P8)).is_ok()
+                && (try port_guest_mem.wr_u32(dst_va + 4u64, ARM64_BR_X16)).is_ok()
+                && (try port_guest_mem.wr_u64(dst_va + 8u64, target)).is_ok()
+        }
+        let delta_pages = (target_page.cast_signed() - new_page) >> 12i64
+        let .Some(nw0) = encode_adrp_checked(w0 & 31u32, delta_pages) else { return false }
+        return (try port_guest_mem.wr_u32(dst_va, nw0)).is_ok()
+    }
+    if w0 == aot_format.ARM64_NOP && (w1 & 0x9F00_0000u32) == 0x1000_0000u32 {
+        let imm21 = sign_extend_u32((((w1 >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w1 >> 29u32) & 3u32), 21u32)
+        let target = ((old_pc + 4u64).cast_signed() + imm21).cast_unsigned()
+        if can_4words
+            && (try port_guest_mem.rd_u32(dst_va + 8u64)) == .Ok(ARM64_BR_X16)
+            && (try port_guest_mem.rd_u32(dst_va + 12u64)) == .Ok(aot_format.ARM64_NOP)
+        {
+            return (try port_guest_mem.wr_u32(dst_va, ARM64_LDR_X16_LIT_P8)).is_ok()
+                && (try port_guest_mem.wr_u32(dst_va + 4u64, ARM64_BR_X16)).is_ok()
+                && (try port_guest_mem.wr_u64(dst_va + 8u64, target)).is_ok()
+        }
+        let delta_pages = ((target & pmask).cast_signed() - new_page) >> 12i64
+        let rd = w1 & 31u32
+        let .Some(nw0) = encode_adrp_checked(rd, delta_pages) else { return false }
+        let nw1 = 0x9100_0000u32 | ((target.to_u32() & 0xFFFu32) << 10u32) | (rd << 5u32) | rd
+        return (try port_guest_mem.wr_u32(dst_va, nw0)).is_ok()
+            && (try port_guest_mem.wr_u32(dst_va + 4u64, nw1)).is_ok()
+    }
+    false
+}
+
+/// Clone a read-only signed static AOT code bank (`[code_ptr, code_ptr + code_len)`) into
+/// a strict-W^X `MAP_JIT` mapping on macOS so `FEAT_LSE2` 16-byte-crossing accesses can be
+/// patched into 16-byte exact-TSO islands (`ldur; dmb ishld; b back; nop` /
+/// `dmb ishst; stur; b back; nop`, matching disk AOT / `guest_mem.c::aspf_lse2_try_patch`).
+///
+/// Each offset in `lse2_relocs` is handled according to the instruction word at that site:
+/// - `LDAPR`/`LDAPUR`/`STLR`/`STLUR` (16/32/64-bit) when `opts.lse2_tso` and
+///   `STATIC_AOT_MOD_HAS_LSE2_RELOCS` apply: proactively patched into a 16-byte island.
+/// - `ADRP` / `NOP + ADR` veneer or `__saot_got` pair: relocated against the new base
+///   (and optional sibling RW GOT allocated near the clone), turning 4-word `host_xfer`
+///   veneers into 16-byte literal veneers (`ldr x16, .+8; br x16; .quad fn_ptr`).
+/// Remaining per-bank patch slabs are registered via `port_guest_mem.lse2_register_region`
+/// so future unseen faulting sites self-patch on first `SIGBUS`. Fails cleanly if
+/// `MAP_JIT` is unavailable (keeping iOS zero-`MAP_JIT`).
+pub fn clone_static_to_jit(
+    code_ptr: u64,
+    code_len: u64,
+    lse2_relocs: [u32],
+    opts: StaticCloneOptions,
+) -> StaticJitClone needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    if !port_guest_mem.jit_probe_writable() {
+        fail .InvalidOptions { reason: "MAP_JIT unavailable; cannot clone static AOT" }
+    }
+    if code_ptr == 0u64 || (code_ptr & 3u64) != 0u64 {
+        fail .MisalignedAddress { addr: code_ptr }
+    }
+    if code_len == 0u64 || (code_len & 3u64) != 0u64 {
+        fail .InvalidOptions { reason: "static AOT code_len must be positive and 4-byte aligned" }
+    }
+    let _ = checked_add_u64_err(code_ptr, code_len)?
+    if opts.got_bytes > 0u64 && opts.old_got_base != 0u64 {
+        let _ = checked_add_u64_err(opts.old_got_base, opts.got_bytes)?
+    }
+
+    let apply_lse2 = opts.lse2_tso
+        && ((opts.flags & STATIC_AOT_MOD_HAS_LSE2_RELOCS) != 0u32 || !lse2_relocs.is_empty())
+    let direct_lse2_count: u64 = 0u64
+    if apply_lse2 {
+        for off_u32 in lse2_relocs {
+            let off = off_u32.to_u64()
+            if (off & 3u64) != 0u64 || off > code_len || code_len - off < 4u64 {
+                fail .Format(.OutOfBounds)
+            }
+            let w0 = try { port_guest_mem.rd_u32(code_ptr + off)? } catch { e => fail .Mem(e) }
+            if decode_lse2_plain_insn(w0).is_some() {
+                direct_lse2_count += 1u64
+            }
+        }
+    }
+    let slab0: u64 = if apply_lse2 {
+        let base_slab: u64 = if code_len > (16u64 << 20) { 512u64 << 10 } else { 128u64 << 10 }
+        let need_slab = checked_add_u64_err(checked_mul_u64_err(direct_lse2_count, 16u64)?, 4096u64)?
+        let raw_slab = std.num.max(base_slab, need_slab)
+        try { port_bytes.align_up_u64(raw_slab, 16_384u64)? } catch { _ => fail .AddressOverflow }
+    } else {
+        0u64
+    }
+    let total_raw = checked_add_u64_err(slab0, code_len)?
+    let total = try { port_bytes.align_up_u64(total_raw, 16_384u64)? } catch { _ => fail .AddressOverflow }
+
+    let arena = try {
+        x86_exec.JitArena.new_without_lse2_slab(total)?
+    } catch {
+        e => fail .Exec(e)
+    }
+    let region_va: u64 = 0u64
+    let got_region_va: u64 = 0u64
+    let got_region_bytes: u64 = 0u64
+    let got_va: u64 = 0u64
+    let islands_count: u64 = 0u64
+    let adrps_count: u64 = 0u64
+    let slab0_cur: u64 = 0u64
+    let bank_offs: Vec<u32> = if opts.bank_offs.is_empty() { [0u32] } else { opts.bank_offs.clone() }
+    let inline_slab = opts.inline_slab_bytes.to_u64()
+    let sec_cur: Vec<u64> = Vec.with_capacity(bank_offs.len())
+    let sec_end: Vec<u64> = Vec.with_capacity(bank_offs.len())
+    for bi in 0u64..bank_offs.len() {
+        if bi == 0u64 || inline_slab == 0u64 {
+            sec_cur.push(0u64)
+            sec_end.push(0u64)
+        } else {
+            let sl = bank_offs[bi].to_u64() + aot_format.AOT_STUBS_BYTES
+            let sh = std.num.min(sl + inline_slab, code_len)
+            sec_cur.push(sl)
+            sec_end.push(if sh > sl { sh } else { sl })
+        }
+    }
+
+    let setup_res: Result<(), AotCacheError> = try {
+        region_va = try { arena.alloc_aligned(total, 16u64)? } catch { e => fail .Exec(e) }
+        let region_hi = checked_add_u64_err(region_va, total)?
+        let new_code_base = region_va + slab0
+
+        if opts.old_got_base != 0u64 && opts.got_bytes > 0u64 {
+            let page_off = opts.old_got_base & 0xFFFu64
+            let alloc_len = try {
+                port_bytes.align_up_u64(checked_add_u64_err(page_off, opts.got_bytes)?, 16_384u64)?
+            } catch {
+                _ => fail .AddressOverflow
+            }
+            let .Some(gr) = alloc_rw_near(region_va, region_hi, alloc_len) else {
+                fail .InvalidOptions { reason: "failed to allocate sibling RW GOT within +-4 GiB" }
+            }
+            got_region_va = gr
+            got_region_bytes = alloc_len
+            got_va = gr + page_off
+            if opts.copy_got_contents {
+                try { port_guest_mem.copy(got_va, opts.old_got_base, opts.got_bytes)? } catch { e => fail .Mem(e) }
+            }
+        }
+        let old_got_lo = opts.old_got_base
+        let old_got_hi = if old_got_lo != 0u64 { old_got_lo + opts.got_bytes } else { 0u64 }
+
+        x86_exec.with_writable(region_va, total) { =>
+            try { port_guest_mem.copy(new_code_base, code_ptr, code_len)? } catch { e => fail .Mem(e) }
+            for off_u32 in lse2_relocs {
+                let off = off_u32.to_u64()
+                if (off & 3u64) != 0u64 || off > code_len || code_len - off < 4u64 {
+                    fail .Format(.OutOfBounds)
+                }
+                let dst_va = new_code_base + off
+                let w0 = try { port_guest_mem.rd_u32(dst_va)? } catch { e => fail .Mem(e) }
+                if apply_lse2 {
+                    if decode_lse2_plain_insn(w0) is .Some((is_load, plain_word)) {
+                        let isl_va: u64 = 0u64
+                        if slab0_cur + 16u64 <= slab0
+                            && (try encode_branch_checked(dst_va, region_va + slab0_cur, false)).is_ok()
+                        {
+                            isl_va = region_va + slab0_cur
+                            slab0_cur += 16u64
+                        } else {
+                            // Try the owning secondary bank's inline NOP slab.
+                            let owner: u64 = 0u64
+                            for bi in 1u64..bank_offs.len() {
+                                if bank_offs[bi].to_u64() <= off {
+                                    owner = bi
+                                }
+                            }
+                            if owner > 0u64 && sec_cur[owner] + 16u64 <= sec_end[owner] {
+                                isl_va = new_code_base + sec_cur[owner]
+                                sec_cur[owner] += 16u64
+                            } else {
+                                fail .BranchOutOfRange { from: dst_va, to: region_va }
+                            }
+                        }
+                        let b_to_isl = encode_branch_checked(dst_va, isl_va, false)?
+                        let b_back = encode_branch_checked(isl_va + 8u64, dst_va + 4u64, false)?
+                        let iw0 = if is_load { plain_word } else { ARM64_DMB_ISHST }
+                        let iw1 = if is_load { ARM64_DMB_ISHLD } else { plain_word }
+                        try {
+                            port_guest_mem.wr_u32(isl_va, iw0)?
+                            port_guest_mem.wr_u32(isl_va + 4u64, iw1)?
+                            port_guest_mem.wr_u32(isl_va + 8u64, b_back)?
+                            port_guest_mem.wr_u32(isl_va + 12u64, aot_format.ARM64_NOP)?
+                            port_guest_mem.wr_u32(dst_va, b_to_isl)?
+                        } catch {
+                            e => fail .Mem(e)
+                        }
+                        islands_count += 1u64
+                        continue
+                    }
+                }
+                if code_len - off < 8u64 {
+                    fail .InvalidLinkInstruction { site_off: off_u32, word: w0 }
+                }
+                if !relocate_static_adrp_site(
+                    dst_va,
+                    code_len - off >= 16u64,
+                    code_ptr + off,
+                    dst_va,
+                    old_got_lo,
+                    old_got_hi,
+                    got_va,
+                ) {
+                    fail .InvalidLinkInstruction { site_off: off_u32, word: w0 }
+                }
+                adrps_count += 1u64
+            }
+        }?
+    }
+    if setup_res is .Err(err) {
+        let primary = if got_region_va != 0u64 && got_region_bytes != 0u64 {
+            let got_res = try port_guest_mem.vm_free(got_region_va, got_region_bytes)
+            preserve_mem_err(move err, got_res)
+        } else {
+            err
+        }
+        let destroy_res = try arena.destroy()
+        fail preserve_populate_err(move primary, destroy_res)
+    }
+
+    let new_code_base = region_va + slab0
+    let lse2_handles: Vec<u64> = []
+    if apply_lse2 && opts.register_lse2_slabs {
+        let stubs = aot_format.AOT_STUBS_BYTES
+        let max_reach: u64 = 128u64 << 20
+        for bi in 0u64..bank_offs.len() {
+            let b_end = if bi + 1u64 < bank_offs.len() {
+                std.num.min(bank_offs[bi + 1u64].to_u64(), code_len)
+            } else {
+                code_len
+            }
+            let code_lo: u64 = 0u64
+            let code_hi: u64 = 0u64
+            let slab_lo: u64 = 0u64
+            let slab_hi: u64 = 0u64
+            if bi == 0u64 {
+                code_lo = if b_end > stubs { new_code_base + stubs } else { new_code_base }
+                code_hi = new_code_base + b_end
+                slab_lo = region_va + slab0_cur
+                slab_hi = region_va + slab0
+            } else if inline_slab != 0u64 {
+                let sh = new_code_base + sec_end[bi]
+                code_lo = sh
+                code_hi = new_code_base + b_end
+                slab_lo = new_code_base + sec_cur[bi]
+                slab_hi = sh
+            } else {
+                continue
+            }
+            if code_lo < code_hi
+                && slab_lo + 16u64 <= slab_hi
+                && u64_abs_diff(code_lo, slab_hi) < max_reach
+                && u64_abs_diff(code_hi, slab_lo) < max_reach
+            {
+                let h = port_guest_mem.lse2_register_region(code_lo, code_hi, slab_lo, slab_hi)
+                if h != 0u64 {
+                    lse2_handles.push(h)
+                }
+            }
+        }
+    }
+
+    StaticJitClone {
+        arena: move arena
+        region_va
+        region_bytes: total
+        code_va: new_code_base
+        got_region_va
+        got_region_bytes
+        got_va
+        lse2_handles: move lse2_handles
+        islands_count
+        adrps_count
+        destroyed: false
     }
 }

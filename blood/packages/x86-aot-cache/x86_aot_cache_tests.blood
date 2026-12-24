@@ -3672,9 +3672,10 @@ test "opt_region pack_image trims trailing B and pinned adjacent fallthrough tai
     assert img.code.len() == 2u64
 
     // Case 2: real pinned `x86_jit` fallthrough block (`NOP; mov_imm; B stub`) -> adjacent block.
-    // With `max_insns = 1`, a 5x `add rax, 1` + `ret` chain (6 single-insn blocks) exceeds
-    // `OPT_REGION_MAX_BLOCKS = 4`, so `b0` merges `b0..b3` and ends in a `Fallthrough` to `b4` (`base + 16`),
-    // which hot-chain layout places immediately after `b0` and trims.
+    // With `max_insns = 1`, a 5x `add rax, 1` + `ret` chain (6 single-insn blocks) has non-terminating
+    // (`flow == .Next`) successors, which `build_forward_region` does not merge without a terminator
+    // (avoiding block truncation); hot-chain layout places them adjacently and trims `b0..b2` (and `b3`
+    // unless `b4` at `base + 16` is in `skip_hook_vas`).
     let code: [u8; 21] = [
         0x48u8, 0x83u8, 0xC0u8, 0x01u8,
         0x48u8, 0x83u8, 0xC0u8, 0x01u8,
@@ -3715,18 +3716,19 @@ test "opt_region pack_image trims trailing B and pinned adjacent fallthrough tai
     assert r_skip_b4.image.is_valid()
     assert r_on.image.is_valid()
     assert r_skip.image.is_valid()
-    // Verify `b0` in `r_skip_b4` keeps its link to hooked `base + 16` untrimmed.
-    let b0_has_b4_link = false
+    // Verify `b4`'s predecessor (`base + 12`, since non-terminating `max_insns = 1` blocks stay unmerged)
+    // in `r_skip_b4` keeps its link to hooked `base + 16` untrimmed.
+    let pred_has_b4_link = false
     for blk in r_skip_b4.image.blocks.view_of() {
-        if blk.ip == base {
+        if blk.ip + blk.guest.to_u64() == base + 16u64 {
             for li in blk.link_lo..(blk.link_lo + blk.link_n) {
                 if r_skip_b4.image.links[li.to_u64()].target == base + 16u64 {
-                    b0_has_b4_link = true
+                    pred_has_b4_link = true
                 }
             }
         }
     }
-    assert b0_has_b4_link
+    assert pred_has_b4_link
 
     // Verify `r_on` executes `b0 -> b4 -> ret` accurately after trimming (no `B` at `b0`'s tail),
     // and `loader.blood` turns an untrimmed adjacent `B` link into `ARM64_NOP` when `KNOB_BIT_OPT_REGION` is set.

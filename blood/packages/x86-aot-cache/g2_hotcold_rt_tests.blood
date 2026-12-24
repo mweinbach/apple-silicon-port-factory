@@ -1,0 +1,658 @@
+/// Wave G2 tests:
+/// - `ChunkAssembler` true hot `main` / cold tail splitting, execution parity,
+///   `verify_pending` recompile, `Image.block_at_offset`, and `tbz` overflow fallback.
+/// - Per-module `va_gen`, `kill_batch` / `kill_va_range` / `revive_va_range`,
+///   cross-module `B`/`BL` linking & reverse-edge unlinking, and `clone_static_to_jit`.
+/// - `RuntimeCallbackLog` & `RuntimeLse2Log` atomic flush/reload & prewarm integration.
+/// - `AotBgTracker` profile dump, stale rebuild detection, and `FLAG_VERIFY_PENDING` save.
+/// - `.pcmap` encode/decode/binary-search lookup, `resolve_sample_text`, and corrupt rejection.
+/// - `StrictTracker` per-reason counts, bounded site cap, report/fail policy, text & JSON.
+namespace x86_aot_cache
+
+priv fn g2_alloc_rw_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 16_384u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (va, len)
+}
+
+priv fn g2_make_synth_block(ip: u64, words: Vec<u32>, links: Vec<x86_jit.BlockLink>, guest_bytes: u32) -> x86_jit.CompiledBlock {
+    let hbytes = (words.len() * 4u64).to_u32()
+    x86_jit.CompiledBlock {
+        entry_rip: ip
+        guest_bytes
+        host_addr: 0u64
+        host_bytes: hbytes
+        insn_count: 1u32
+        exit_reason: .Ret
+        next_rip: ip + guest_bytes.to_u64()
+        branch_target: 0u64
+        aot_words: words.clone()
+        links: links.clone()
+        is_pinned: true
+        chain_entry_offset: 0u32
+    }
+}
+
+test "g2 hot/cold chunk split reduces hot_bytes matches interp passes verify_pending and handles tbz overflow" {
+    assert MAX_CHUNK_HOT_WORDS == 3072u64
+    assert MAX_CHUNK_SPAN_WORDS == 7000u64
+
+    // Effective default: `true` for pinned `budget_light`, `false` for default, overridable.
+    let def_po = PrewarmOptions.default()
+    assert !def_po.effective_split_hot_cold()
+    let pin_po = PrewarmOptions.default()
+    pin_po.jit = runner_aot_jit_opts()
+    assert pin_po.effective_split_hot_cold()
+    let pin_off = PrewarmOptions.default()
+    pin_off.jit = runner_aot_jit_opts()
+    pin_off.split_hot_cold_override = .Some(false)
+    assert !pin_off.effective_split_hot_cold()
+
+    // Code with conditional branch + call (generates `taken` fallback + `ret_pad` cold tails)
+    // and SSE scalar `addsd` (generates MXCSR guard deferred bailout tail!).
+    //   0x00: cmp rcx, 0 (48 83 F9 00); je +10 (74 0A) -> 0x10
+    //   0x06: add rax, rcx (48 01 C8); sub rcx, 1 (48 83 E9 01); jmp -15 (EB F1) -> 0x00
+    //   0x0F: nop (90)
+    //   0x10: addsd xmm0, xmm1 (F2 0F 58 C1); call +5 (E8 05 00 00 00) -> 0x1E
+    //   0x19: add rax, 7 (48 83 C0 07); ret (C3)
+    //   0x1E: add rax, 3 (48 83 C0 03); ret (C3)
+    let code: [u8; 35] = [
+        0x48u8, 0x83u8, 0xF9u8, 0x00u8, 0x74u8, 0x0Au8,
+        0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0x83u8, 0xE9u8, 0x01u8, 0xEBu8, 0xF1u8,
+        0x90u8,
+        0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0x83u8, 0xC0u8, 0x07u8, 0xC3u8,
+        0x48u8, 0x83u8, 0xC0u8, 0x03u8, 0xC3u8,
+    ]
+    let base: u64 = 0x1_4001_0000u64
+    let no_roots: [u64; 0] = []
+    let r_on = prewarm_code("hc_mod", code, base, no_roots, pin_po)?
+    let r_off = prewarm_code("hc_mod", code, base, no_roots, pin_off)?
+    assert r_on.image.is_valid()
+    assert r_off.image.is_valid()
+    let total_on = r_on.stats.hot_bytes + r_on.stats.cold_bytes
+    assert r_on.stats.cold_bytes > 0u64
+    assert r_on.stats.hot_bytes < total_on
+    assert r_off.stats.cold_bytes == 0u64
+    assert r_on.stats.hot_bytes < r_off.stats.hot_bytes
+    assert total_on == r_off.stats.hot_bytes
+    // Override folds into `[63:39]` only; default pinned key matches `module_key_for_code`.
+    assert r_on.key.knobs != r_off.key.knobs
+    assert (r_on.key.knobs & aot_format.KNOB_EXPLICIT_MASK) == (r_off.key.knobs & aot_format.KNOB_EXPLICIT_MASK)
+    assert r_on.key == module_key_for_code(code, base, pin_po.jit, 0u64)
+
+    // Verify all hot sections precede the first cold section and `cold_off` is monotone,
+    // and `Image.block_at_offset` resolves both hot and cold offsets accurately.
+    let min_cold = std.u32.MAX
+    let max_hot_end: u32 = 0u32
+    let prev_cold: u32 = 0u32
+    let saw_split = false
+    for bi in 0u64..r_on.image.blocks.len() {
+        let b = r_on.image.blocks[bi]
+        assert b.cold_off >= prev_cold
+        prev_cold = b.cold_off
+        let he = b.code_off + b.main * 4u32
+        if he > max_hot_end { max_hot_end = he }
+        if b.words > b.main {
+            saw_split = true
+            if b.cold_off < min_cold { min_cold = b.cold_off }
+            assert r_on.image.block_at_offset(b.cold_off.to_u64())
+                == .Some((b.ip, aot_format.COLD_OFFSET_FLAG))
+        }
+        assert r_on.image.block_at_offset(b.code_off.to_u64()) == .Some((b.ip, 0u32))
+    }
+    assert saw_split
+    assert max_hot_end <= min_cold
+
+    // `tbz` ±8191-word range overflow fallback: synthesize a block with `tbz x0, #0, cold`
+    // (`0xB600_0000`) where a large neighbor pushes `delta > 8191` so `pack_image_full` safely
+    // keeps the `tbz` block contiguous (`main == words`).
+    let tbz_words: Vec<u32> = Vec.filled(6u64, aot_format.ARM64_NOP)
+    // word 0: `tbz x0, #0, +3` -> word 3 (first word of cold tail)
+    tbz_words[0u64] = 0xB600_0000u32 | (3u32 << 5u32)
+    // word 2: `ret` (primary hot terminator -> candidate split at word 3)
+    tbz_words[2u64] = 0xD65F_03C0u32
+    // words 3..6: cold tail ending in `ret`
+    tbz_words[5u64] = 0xD65F_03C0u32
+    // Verify `can_relocate_split` accepts delta = 100 and rejects delta = 8200.
+    let empty_sites: [x86_jit.StubPatchSite; 0] = []
+    assert can_relocate_split(tbz_words.view_of(), empty_sites, 3u64, 6u64, 100i64)
+    assert !can_relocate_split(tbz_words.view_of(), empty_sites, 3u64, 6u64, 8200i64)
+    // Single-chunk pair with `tbz` targeting word 4096 (imm14 = +4096) + neighbor hot of 4200 words
+    // -> `delta` would be `4200`, `4096 + 4200 = 8296 > 8191`, so `pack_image_full` keeps it contiguous.
+    let big_tbz: Vec<u32> = Vec.filled(4100u64, aot_format.ARM64_NOP)
+    big_tbz[0u64] = 0xB600_0000u32 | (4096u32 << 5u32)
+    big_tbz[1u64] = 0xD65F_03C0u32
+    big_tbz[4099u64] = 0xD65F_03C0u32
+    assert !can_relocate_split(big_tbz.view_of(), empty_sites, 2u64, 4100u64, 4100i64)
+    // Also pack two small splittable `tbz` blocks (fits in chunk -> actually splits and relocates!).
+    let pair: Vec<x86_jit.CompiledBlock> = [
+        g2_make_synth_block(base, tbz_words, [], 8u32),
+        g2_make_synth_block(base + 0x20u64, tbz_words, [], 8u32),
+    ]
+    let pst = PrewarmStats {}
+    let psites: Vec<Vec<x86_jit.StubPatchSite>> = []
+    let pskip: [u64; 0] = []
+    let pimg = pack_image_full(mut pair, mut psites, standard_stub_offs(), .None, mut pst, false, false, pskip, true)?
+    assert pimg.is_valid()
+    assert pimg.blocks[0u64].main == 3u32 && pimg.blocks[0u64].words == 6u32
+    assert pimg.blocks[1u64].main == 3u32 && pimg.blocks[1u64].words == 6u32
+    assert pst.hot_bytes == 24u64 && pst.cold_bytes == 24u64
+    // Block 0's `tbz` (originally +3) now jumps over block 1's 3 hot words too -> +6.
+    assert ((pimg.code[0u64] >> 5u32) & 0x3FFFu32) == 6u32
+
+    // Also test a chunk where `tbz` target would exceed +8191 because of a second block's hot tail:
+    // Put `b0` with `main = 2` (tbz at 0 -> +7000 in cold), `b1` won't join due to `MAX_CHUNK_SPAN_WORDS`,
+    // instead put `b0` with `main = 2` (cold = 2, tbz 0 -> 8190? No, single-block `tbz` at 0 -> +3,
+    // plus neighbor `main = 2000` fits in chunk: `3 + 2000 = 2003 <= 8191`). Test with `tbz` at 0 -> 6000
+    // (total 6002) + neighbor `main = 3000`? Exceeds 7000 span. Instead pack `b0` (`tbz` 0 -> +6990)
+    // and check `delta = 0` stays valid, while `pack_image_full` on `big_tbz` + `b1(main=200)` with
+    // `big_tbz` total 4100 + 2800 = 6900 <= 7000: `4096 + 2800 = 6896 <= 8191`. And with `big_tbz`
+    // having `tbz` 0 -> +5800 (`wlen = 5802`) + `b1` having `main = 1100` (`total = 6902 <= 7000`):
+    // `5800 + 1100 = 6900 <= 8191`. Even at `MAX_CHUNK_SPAN_WORDS = 7000`, `tbz` never overflows!
+    let span_tbz: Vec<u32> = Vec.filled(5500u64, aot_format.ARM64_NOP)
+    span_tbz[0u64] = 0xB600_0000u32 | (5498u32 << 5u32)
+    span_tbz[1u64] = 0xD65F_03C0u32
+    span_tbz[5499u64] = 0xD65F_03C0u32
+    let span_hot: Vec<u32> = Vec.filled(1400u64, aot_format.ARM64_NOP)
+    span_hot[1399u64] = 0xD65F_03C0u32
+    let spair: Vec<x86_jit.CompiledBlock> = [
+        g2_make_synth_block(base, span_tbz, [], 8u32),
+        g2_make_synth_block(base + 0x20u64, span_hot, [], 8u32),
+    ]
+    let spst = PrewarmStats {}
+    let spsites: Vec<Vec<x86_jit.StubPatchSite>> = []
+    let spimg = pack_image_full(mut spair, mut spsites, standard_stub_offs(), .None, mut spst, false, false, pskip, true)?
+    assert spimg.is_valid()
+    assert spimg.blocks[0u64].main == 2u32
+    assert ((spimg.code[0u64] >> 5u32) & 0x3FFFu32) == 6898u32 // 5498 + 1400 <= 8191
+
+    // End-to-end execution parity vs `x86_interp` AND `load_file_zero_copy_verified` on split image!
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_g2_hc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(std.path.join(tmp.path(), "cache"))?
+        let raw_pending = aot_format.encode("hc_mod", r_on.key, r_on.image, aot_format.FLAG_VERIFY_PENDING)?
+        let p = store.save_raw("hc_mod", r_on.key, raw_pending.view_of())?
+        let vopts = VerifyPendingOptions { sample_seed: 99u64 }
+        let loaded = store.load_file_zero_copy_verified(p, code, base, StubBindings.empty(), LoaderOptions.default(), vopts)?
+        defer { let _ = try loaded.destroy() }
+        assert loaded.stats().blocks_verified == r_on.stats.blocks_compiled
+        assert loaded.stats().verify_mismatches == 0u64
+        assert loaded.stats().verify_pending_cleared
+
+        // Mutating a cold-tail word must trigger `VerifyMismatch`.
+        let bad_img = aot_format.decode(raw_pending.view_of())?.image
+        let cold_off_w = (r_on.image.blocks[0u64].cold_off.to_u64() - aot_format.AOT_STUBS_BYTES) / 4u64
+        bad_img.code[cold_off_w] = bad_img.code[cold_off_w] ^ 1u32
+        let raw_bad = aot_format.encode("hc_bad", r_on.key, bad_img, aot_format.FLAG_VERIFY_PENDING)?
+        let p_bad = std.path.join(store.dir, "hc_bad.aot")
+        std.sys.Fs.write_atomic(p_bad, raw_bad.view_of())?
+        assert (try load_file_zero_copy_verified(p_bad, code, base, StubBindings.empty(), LoaderOptions.default(), vopts))
+            is .Err(.VerifyMismatch { .. })
+
+        // Verify live execution matches `x86_interp` on both `rcx = 5` (sum 1..5 = 15 + 3 + 7 = 25,
+        // xmm0 = 1.5 + 2.25 = 3.75) and `rcx = 0` (0 + 3 + 7 = 10).
+        let (code_pg, code_len) = g2_alloc_rw_page()?
+        let (stk_pg, stk_len) = g2_alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stk_pg, stk_len)
+        }
+        port_guest_mem.write_from(code_pg, code)?
+        let r_live = prewarm_code("hc_live", code, code_pg, no_roots, pin_po)?
+        assert r_live.stats.cold_bytes > 0u64
+        let l_live = load_bytes(r_live.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_live.destroy() }
+        // Confirm `LoadedBlock` exposes separate `cold_addr` and `cold_bytes` for split block 0.
+        let b0_info = l_live.block_info(code_pg)
+        assert b0_info is .Some(bi) && bi.cold_bytes > 0u32 && bi.cold_addr != 0u64 && bi.host_bytes == bi.main_bytes
+
+        let ctx = x86_interp.InterpCtx.default()
+        ctx.return_sentinel = x86_cpu.RET_SENTINEL
+        let rsp0 = stk_pg + stk_len - 0x100u64
+        for n_iter in [0u64, 5u64] {
+            let init_cpu = x86_cpu.Cpu.new()
+            init_cpu.rip = code_pg
+            init_cpu.write_gpr(.RSP, rsp0)
+            init_cpu.write_gpr(.RAX, 0u64)
+            init_cpu.write_gpr(.RCX, n_iter)
+            init_cpu.xmm_set(0u8, 0x3FF8_0000_0000_0000u64, 0u64) // 1.5
+            init_cpu.xmm_set(1u8, 0x4002_0000_0000_0000u64, 0u64) // 2.25
+
+            port_guest_mem.wr_u64(rsp0, ctx.return_sentinel)?
+            let cpu_i = x86_exec.clone_cpu(init_cpu)
+            let dc_i = x86_exec.DecodeCache.new()
+            let ir = x86_interp.run_burst(mut cpu_i, ctx, 256u64) { rip =>
+                dc_i.decode_guest(rip)?
+            }?
+            assert ir.stop == .Returned
+
+            port_guest_mem.wr_u64(rsp0, ctx.return_sentinel)?
+            let cpu_a = x86_exec.clone_cpu(init_cpu)
+            let dc_a = x86_exec.DecodeCache.new()
+            let rr = l_live.run_with_interp(mut cpu_a, ctx, 256u64, mut dc_a)?
+            assert rr.stop == .Returned
+            let exp_rax = (n_iter * (n_iter + 1u64)) / 2u64 + 10u64
+            assert cpu_a.read_gpr(.RAX) == exp_rax
+            assert cpu_a.read_gpr(.RAX) == cpu_i.read_gpr(.RAX)
+            assert cpu_a.read_gpr(.RCX) == cpu_i.read_gpr(.RCX)
+            assert cpu_a.read_gpr(.RSP) == cpu_i.read_gpr(.RSP)
+            assert cpu_a.xmm_get(0u8) == (0x400E_0000_0000_0000u64, 0u64) // 3.75
+            assert cpu_a.xmm_get(0u8) == cpu_i.xmm_get(0u8)
+        }
+    }
+}
+
+test "g2 va_gen kill_batch revive and cross-module link/unlink with reverse edges" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+        let mod_a_base: u64 = 0x1_5000_0000u64
+        let mod_b_base: u64 = 0x1_6000_0000u64
+        let rip_a0 = mod_a_base + 0x10u64
+        let rip_a1 = mod_a_base + 0x20u64
+        let rip_b0 = mod_b_base + 0x10u64
+        let rip_b1 = mod_b_base + 0x20u64
+
+        // Module A:
+        // - block `rip_a0` (4 words): `[NOP (link -> rip_a1), movz x0, #1, ret, nop]`
+        // - block `rip_a1` (4 words): `[B +1 (link -> rip_b0), ret (fallback), ret, nop]`
+        let img_a = aot_format.Image.new()
+        img_a.stubs = standard_stub_offs()
+        img_a.code = [
+            aot_format.ARM64_NOP, 0xD280_0020u32, 0xD65F_03C0u32, aot_format.ARM64_NOP,
+            0x1400_0001u32, 0xD65F_03C0u32, 0xD65F_03C0u32, aot_format.ARM64_NOP,
+        ]
+        img_a.code_words_len = 8u64
+        img_a.blocks = [
+            aot_format.BlockEnt { ip: rip_a0, code_off: stub_sz, cold_off: stub_sz + 32u32, words: 4u32, main: 4u32, guest: 4u32, link_lo: 0u32, link_n: 1u32 },
+            aot_format.BlockEnt { ip: rip_a1, code_off: stub_sz + 16u32, cold_off: stub_sz + 32u32, words: 4u32, main: 4u32, guest: 4u32, link_lo: 1u32, link_n: 1u32 },
+        ]
+        img_a.links = [
+            aot_format.LinkEnt { site_off: stub_sz, fallback_off: stub_sz + 4u32, cond_off: aot_format.NO_COND_OFF, target: rip_a1 },
+            aot_format.LinkEnt { site_off: stub_sz + 16u32, fallback_off: stub_sz + 20u32, cond_off: aot_format.NO_COND_OFF, target: rip_b0 },
+        ]
+        let guest_a: [u8; 0x30] = [0x90u8; 0x30]
+        guest_a[0x20u64] = 0xC3u8
+        let key_a = module_key_for_code(guest_a, mod_a_base, x86_jit.JitOptions.default(), 1u64)
+
+        // Module B:
+        // - block `rip_b0` (2 words): `[movz x0, #0x42, ret]`
+        // - block `rip_b1` (2 words): `[movz x0, #0x99, ret]`
+        let img_b = aot_format.Image.new()
+        img_b.stubs = standard_stub_offs()
+        img_b.code = [
+            0xD280_0840u32, 0xD65F_03C0u32,
+            0xD280_1320u32, 0xD65F_03C0u32,
+        ]
+        img_b.code_words_len = 4u64
+        img_b.blocks = [
+            aot_format.BlockEnt { ip: rip_b0, code_off: stub_sz, cold_off: stub_sz + 16u32, words: 2u32, main: 2u32, guest: 4u32 },
+            aot_format.BlockEnt { ip: rip_b1, code_off: stub_sz + 8u32, cold_off: stub_sz + 16u32, words: 2u32, main: 2u32, guest: 4u32 },
+        ]
+        let guest_b: [u8; 0x30] = [0x90u8; 0x30]
+        guest_b[0x10u64] = 0xB8u8
+        let key_b = module_key_for_code(guest_b, mod_b_base, x86_jit.JitOptions.default(), 2u64)
+
+        let la = load_image("moda.dll", key_a, 9u32, img_a, StubBindings.empty(), LoaderOptions.raw())?
+        let lb = load_image("modb.dll", key_b, 9u32, img_b, StubBindings.empty(), LoaderOptions.raw())?
+        assert la.snapshot_guest_hashes_from_slice(guest_a, mod_a_base) == 2u64
+        assert lb.snapshot_guest_hashes_from_slice(guest_b, mod_b_base) == 2u64
+
+        // Intra-module link `rip_a0 -> rip_a1` is patched (`B +4` = `0x1400_0004`).
+        let site_a0 = la.region_base() + aot_format.AOT_STUBS_BYTES
+        let site_a1 = site_a0 + 16u64
+        assert port_guest_mem.rd_u32(site_a0)? == 0x1400_0004u32
+        assert la.va_gen() == 0u64
+
+        // Revivable kill of `rip_a1`: unpatches `site_a0` back to `NOP`, bumps `va_gen`, hides `rip_a1`.
+        let kr = la.kill_va_range(rip_a1, 4u64, false)?
+        assert kr.killed == 1u64 && kr.unpatched_links == 1u64 && kr.va_gen == 1u64
+        assert la.lookup(rip_a1).is_none()
+        assert la.block_status(rip_a1) == .Some(.DeadAssume)
+        assert port_guest_mem.rd_u32(site_a0)? == aot_format.ARM64_NOP
+
+        // Attempt revive with modified guest bytes -> rejected!
+        let bad_guest_a = guest_a
+        bad_guest_a[0x20u64] = 0xCCu8
+        let rr_bad = la.revive_va_range(rip_a1, 4u64, bad_guest_a, mod_a_base)?
+        assert rr_bad.revived == 0u64 && rr_bad.skipped_mismatch == 1u64
+        assert la.lookup(rip_a1).is_none()
+
+        // Revive with original matching bytes -> restored & `site_a0` re-linked!
+        let rr_ok = la.revive_va_range(rip_a1, 4u64, guest_a, mod_a_base)?
+        assert rr_ok.revived == 1u64 && rr_ok.relinked_links == 1u64 && rr_ok.va_gen == 2u64
+        assert la.lookup(rip_a1).is_some()
+        assert port_guest_mem.rd_u32(site_a0)? == 0x1400_0004u32
+
+        // Cross-module link `A:rip_a1 -> B:rip_b0` (when within ±128 MiB).
+        let b0_chain = lb.lookup_chain(rip_b0) ?? 0u64
+        let reachable = (try encode_branch_checked(site_a1, b0_chain, false)).is_ok()
+        let mods: Vec<LoadedAot> = [move la, move lb]
+        defer {
+            let _ = try mods[0u64].destroy()
+            let _ = try mods[1u64].destroy()
+        }
+        let cs = link_cross_module(mut mods)?
+        if reachable {
+            assert cs.linked == 1u64
+            assert mods[0u64].cross_module_links_count() == 1u64
+            assert port_guest_mem.rd_u32(site_a1)? == encode_branch_checked(site_a1, b0_chain, false)?
+
+            // Killing `B:rip_b0` via `kill_batch_modules` restores `A:site_a1` to `B +1` (fallback)!
+            let km = kill_batch_modules(mut mods, [(1u64, rip_b0)], true)?
+            assert km.killed == 1u64 && km.unpatched_links == 1u64
+            assert mods[0u64].cross_module_links_count() == 0u64
+            assert port_guest_mem.rd_u32(site_a1)? == 0x1400_0001u32
+            assert mods[1u64].block_status(rip_b0) == .Some(.DeadPerm)
+            // Permanent kill cannot be revived even with matching bytes.
+            let rr_perm = mods[1u64].revive_va_range(rip_b0, 4u64, guest_b, mod_b_base)?
+            assert rr_perm.revived == 0u64 && rr_perm.skipped_permanent == 1u64
+        } else {
+            assert cs.out_of_range == 1u64
+        }
+    }
+}
+
+test "g2 clone_static_to_jit patches LSE2 islands and ADRP host_xfer veneer plus tail codec" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        // Build a synthetic `StaticLse2Tail` buffer and verify parse round-trip.
+        let tbuf = std.bytes.Bytes.new()
+        tbuf.push_u32_le(2u32) // bank_count
+        tbuf.push_u32_le(2u32) // adrp_count
+        tbuf.push_u32_le(4096u32) // inline_slab
+        tbuf.push_u32_le(STATIC_AOT_LSE2_TAIL_MAGIC)
+        tbuf.push_u32_le(0u32)
+        tbuf.push_u32_le(0x10000u32)
+        tbuf.push_u32_le(0x20u32)
+        tbuf.push_u32_le(0x10040u32)
+        let tail = parse_static_lse2_tail(tbuf.view_of(), 0u64)?
+        assert tail.bank_offs.len() == 2u64 && tail.adrp_offs.len() == 2u64 && tail.inline_slab_bytes == 4096u32
+        // Bad magic fails.
+        let bad_t = std.bytes.Bytes.into_vec(move tbuf)
+        bad_t[12u64] = 0u8
+        assert (try parse_static_lse2_tail(bad_t.view_of(), 0u64)) is .Err(.Format(.InvalidMagic))
+
+        // Synthetic read-only static bank containing:
+        // - word 0: `ldapr x0, [x1]` (`0xF8BF_C020`)
+        // - word 1: `stlr x2, [x3]` (`0xC89F_FC62`)
+        // - words 2..6: `nop; adr x16, +12; br x16; nop` (ld64-relaxed veneer targeting word 6 = `src + 24`)
+        // - word 6: `ret`
+        let (src_pg, src_len) = g2_alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(src_pg, src_len) }
+        port_guest_mem.wr_u32(src_pg + 0u64, 0xF8BF_C020u32)?
+        port_guest_mem.wr_u32(src_pg + 4u64, 0xC89F_FC62u32)?
+        port_guest_mem.wr_u32(src_pg + 8u64, aot_format.ARM64_NOP)?
+        // `adr x16, #12` (at `src_pg + 12`, target = `src_pg + 24`): immlo = 0, immhi = 3
+        port_guest_mem.wr_u32(src_pg + 12u64, 0x1000_0070u32)?
+        port_guest_mem.wr_u32(src_pg + 16u64, ARM64_BR_X16)?
+        port_guest_mem.wr_u32(src_pg + 20u64, aot_format.ARM64_NOP)?
+        port_guest_mem.wr_u32(src_pg + 24u64, 0xD65F_03C0u32)?
+
+        let relocs: [u32; 3] = [0u32, 4u32, 8u32]
+        let clone = clone_static_to_jit(src_pg, 28u64, relocs, StaticCloneOptions.default())?
+        assert clone.code_base() != 0u64 && clone.code_base() != src_pg
+        assert clone.islands_patched() == 2u64
+        assert clone.adrps_relocated() == 1u64
+        assert clone.lse2_region_count() == 1u64
+        // Verify island 0 (load: `ldur x0, [x1, #0]; dmb ishld; b back; nop`).
+        let isl0 = clone.region_base()
+        assert port_guest_mem.rd_u32(isl0)? == 0xF840_0020u32
+        assert port_guest_mem.rd_u32(isl0 + 4u64)? == ARM64_DMB_ISHLD
+        assert port_guest_mem.rd_u32(isl0 + 12u64)? == aot_format.ARM64_NOP
+        // Verify island 1 (store: `dmb ishst; stur x2, [x3, #0]; b back; nop`).
+        let isl1 = isl0 + 16u64
+        assert port_guest_mem.rd_u32(isl1)? == ARM64_DMB_ISHST
+        assert port_guest_mem.rd_u32(isl1 + 4u64)? == 0xF800_0062u32
+        // Verify veneer rewritten to `ldr x16, .+8; br x16; .quad (src_pg + 24)`.
+        let ven = clone.code_base() + 8u64
+        assert port_guest_mem.rd_u32(ven)? == ARM64_LDR_X16_LIT_P8
+        assert port_guest_mem.rd_u32(ven + 4u64)? == ARM64_BR_X16
+        assert port_guest_mem.rd_u64(ven + 8u64)? == src_pg + 24u64
+        clone.destroy()?
+        assert clone.code_base() == 0u64
+        assert clone.lse2_region_count() == 0u64
+    }
+}
+
+test "g2 RuntimeCallbackLog and RuntimeLse2Log atomic flush reload merge cap and prewarm wiring" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_g2_logs_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "aot")
+        let mk: u64 = 0x0123_4567_89AB_CDEFu64
+
+        // Callback log: dedup, ignore 0, enforce cap, atomic flush + merge.
+        let cblog = RuntimeCallbackLog.with_capacity(3u64)
+        assert !cblog.record(mk, 0u64)
+        assert cblog.record(mk, 0x30u64)
+        assert !cblog.record(mk, 0x30u64) // dup
+        assert cblog.record(mk, 0x10u64)
+        assert cblog.record(mk, 0x20u64)
+        assert !cblog.record(mk, 0x40u64) // cap
+        assert cblog.dropped() == 1u64
+        assert cblog.len() == 3u64
+        assert flush_runtime_callbacks(dir, cblog)? == 1u64
+        assert load_runtime_callbacks(dir, mk)? == [0x10u64, 0x20u64, 0x30u64]
+        assert load_runtime_callbacks(dir, mk + 1u64)?.is_empty()
+        // Merge with a second batch.
+        let cblog2 = RuntimeCallbackLog.new()
+        assert cblog2.record(mk, 0x50u64)
+        assert flush_runtime_callbacks(dir, cblog2)? == 1u64
+        assert load_runtime_callbacks(dir, mk)? == [0x10u64, 0x20u64, 0x30u64, 0x50u64]
+
+        // LSE2 log: dedup, cap, flush/reload, digest determinism, and mismatch rejection.
+        let llog = RuntimeLse2Log.with_capacity(2u64)
+        assert llog.record(mk, 0x200u64)
+        assert llog.record(mk, 0x100u64)
+        assert !llog.record(mk, 0x300u64)
+        assert llog.dropped() == 1u64
+        assert flush_runtime_lse2(dir, llog)? == 1u64
+        let loaded_lse2 = load_runtime_lse2(dir, mk)?
+        assert loaded_lse2 == [0x100u64, 0x200u64]
+        assert digest_lse2_rvas([0x200u64, 0x100u64, 0x100u64]) == digest_lse2_rvas(loaded_lse2.view_of())
+        assert (try parse_runtime_lse2_log(format_runtime_lse2_log(mk, loaded_lse2.view_of()), mk + 1u64))
+            is .Err(.KeyMismatch { .. })
+
+        // Prewarm integration: unreachable callback RVA seeded via `extra_callback_rvas`,
+        // and `extra_lse2_strict_rvas` compiles that block without trapping `lse2_tso`.
+        let code: Vec<u8> = [
+            0x48u8, 0x8Bu8, 0x01u8, 0xC3u8, // 0x00: mov rax, [rcx]; ret
+            0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8, // 0x04: unreachable pad
+            0xB8u8, 0x7Bu8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, // 0x08: mov eax, 0x7B; ret (callback)
+        ]
+        let base: u64 = 0x1_4002_0000u64
+        let po_base = PrewarmOptions.default()
+        po_base.jit = runner_aot_jit_opts_with_lse2(true)
+        let r_plain = prewarm_code("cb_test", code.view_of(), base, [base], po_base)?
+        assert r_plain.stats.blocks_compiled == 1u64
+
+        let po_ext = PrewarmOptions.default()
+        po_ext.jit = runner_aot_jit_opts_with_lse2(true)
+        po_ext.extra_callback_rvas = [0x08u64]
+        po_ext.extra_lse2_strict_rvas = [0x00u64]
+        let r_ext = prewarm_code("cb_test", code.view_of(), base, [base], po_ext)?
+        assert r_ext.stats.blocks_compiled == 2u64
+        assert r_ext.key.knobs != r_plain.key.knobs
+        // Block at RVA 0 without `lse2_tso` emits the inline alignment diamond (more words than `ldapr`).
+        assert r_ext.image.blocks[0u64].words > r_plain.image.blocks[0u64].words
+    }
+}
+
+test "g2 AotBgTracker dumps profiles detects stale rebuilds and saves FLAG_VERIFY_PENDING" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_g2_bg_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "cache")
+
+        let cfg = AotBgConfig.default()
+        assert cfg.delay_secs == 60u64 && cfg.dump_interval_secs == 60u64 && cfg.max_concurrent == 1u32
+        let tracker = AotBgTracker.new(cfg, 100u64)
+
+        let code: [u8; 10] = [
+            0xC3u8, 0xCCu8, 0xCCu8, 0xCCu8, // 0x00: ret (initially compiled)
+            0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, // 0x04: mov eax, 1; ret (hot miss)
+        ]
+        let base: u64 = 0x1_4003_0000u64
+        let po = PrewarmOptions.default()
+        po.jit = runner_aot_jit_opts()
+        let initial = prewarm_code("Game.dll", code, base, [base], po)?
+        let mk = initial.key.id()
+        tracker.register_module("Game.dll", initial.key, compiled_rvas_from_image(initial.image, base).view_of())?
+        assert tracker.record_hit(mk, 0x00u32, 10u64)
+        assert tracker.record_hit(mk, 0x04u32, 50u64) // 1/2 = 50% missing > 10% -> stale!
+        assert tracker.record_callback(mk, 0x04u64)
+        assert tracker.record_lse2(mk, 0x04u64)
+
+        // Before `delay_secs` / `dump_interval_secs` (t = 130 < 160): neither flushes nor rebuilds.
+        let t_early = step_bg_tick(mut tracker, dir, 130u64)?
+        assert !t_early.flushed && t_early.stale_requests.is_empty()
+
+        // At t = 160: flushes profile + callbacks + lse2 AND reports stale rebuild request!
+        let t_due = step_bg_tick_with_rebuild(mut tracker, dir, 160u64) { req =>
+            assert req.name == "game.dll" && req.mod_key == mk
+            let rpo = PrewarmOptions.default()
+            rpo.jit = runner_aot_jit_opts()
+            rpo.profile_roots = req.merged_profile_rvas.clone()
+            let rebuilt = prewarm_code(req.name, code, base, [base], rpo)?
+            .Some((rebuilt.key, move rebuilt.image))
+        }?
+        assert t_due.flushed
+        assert t_due.flush_report.profiles_flushed == 1u64
+        assert t_due.flush_report.callback_files_flushed == 1u64
+        assert t_due.flush_report.lse2_files_flushed == 1u64
+        assert t_due.rebuilds_saved == 1u64
+        assert tracker.pending_profile_len(mk) == 0u64
+
+        // Saved `.aot` has `FLAG_VERIFY_PENDING` set, and a second tick sees module is no longer stale.
+        let store = AotStore.new(dir)?
+        let saved_path = store.path_for("game.dll", initial.key)?
+        assert (store.peek_path(saved_path)?.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+        assert !tracker.is_module_stale(dir, mk)?
+        let t_next = step_bg_tick(mut tracker, dir, 220u64)?
+        assert t_next.stale_requests.is_empty()
+    }
+}
+
+test "g2 pcmap encode decode lookup sample resolution and corrupt input rejection" {
+    let base: u64 = 0x1_4004_0000u64
+    let code: [u8; 16] = [
+        0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x39u8, 0xC8u8, 0x74u8, 0x03u8,
+        0x31u8, 0xC0u8, 0xC3u8,
+        0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0xC3u8,
+    ]
+    let po = PrewarmOptions.default()
+    po.jit = runner_aot_jit_opts()
+    let pre = prewarm_code("game.exe", code, base, [], po)?
+    let pm = emit_pcmap_for_image("game.exe", pre.key, pre.image)?
+    assert pm.record_count() > 0u64
+
+    let raw = encode_pcmap(pm)?
+    assert std.bytes.eq(raw.view_of()[0u64..8u64], b"AW2PCMAP")
+    let dec = decode_pcmap(raw.view_of())?
+    assert dec == pm
+
+    // Lookup hot start, hot interior, cold start, stub page (None), and past-end (None).
+    let b0 = pre.image.blocks[0u64]
+    let exp_len = b0.guest.to_u8()
+    assert lookup_guest_rva(dec, b0.code_off.to_u64()) == .Some((0u64, exp_len))
+    assert lookup_guest_rva(dec, b0.code_off.to_u64() + 4u64) == .Some((0u64, exp_len))
+    if b0.words > b0.main {
+        assert lookup_guest_rva(dec, b0.cold_off.to_u64()) == .Some((0u64, exp_len))
+    }
+    assert lookup_guest_rva(dec, 0x100u64).is_none()
+    let past_end = aot_format.AOT_STUBS_BYTES + pre.image.code_bytes() + 16u64
+    assert lookup_guest_rva(dec, past_end).is_none()
+
+    // `resolve_sample_text` annotates matching lines and preserves unmatched lines verbatim.
+    let hex_off: str = ""
+    std.text.push_hex_u64(mut hex_off, b0.code_off.to_u64(), 1u64)
+    let sample = "42 game.exe+0x$hex_off\n7 other+0x100\n"
+    let resolved = resolve_sample_text(dec, sample)
+    assert resolved.contains("[game.exe+0x0 len=$exp_len]")
+    assert resolved.contains("7 other+0x100\n")
+    assert !resolved.contains("7 other+0x100 [")
+
+    // Corrupt input rejection: truncated, bad magic, bad version, bad checksum, trailing byte.
+    assert (try decode_pcmap(raw.view_of()[0u64..16u64])) is .Err(.Format(.UnexpectedEof))
+    let bad_magic = raw.clone()
+    bad_magic[0u64] = 0x58u8
+    assert (try decode_pcmap(bad_magic.view_of())) is .Err(.Format(.InvalidMagic))
+    let bad_ver = raw.clone()
+    bad_ver[8u64] = 2u8
+    assert (try decode_pcmap(bad_ver.view_of())) is .Err(.Format(.UnsupportedVersion))
+    let bad_sum = raw.clone()
+    let last = bad_sum.len() - 1u64
+    bad_sum[last] = bad_sum[last] ^ 0xFFu8
+    assert (try decode_pcmap(bad_sum.view_of())) is .Err(.Format(.BadChecksum))
+    let extra = raw.clone()
+    extra.push(0u8)
+    assert (try decode_pcmap(extra.view_of())).is_err()
+
+    // Atomic save + load round-trip with `expected_key` check.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_g2_pcm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = pcmap_path_for(tmp.path(), "game.exe", pre.key)?
+        save_pcmap_atomic(dest, pm)?
+        let reloaded = load_pcmap(dest, .Some(pre.key))?
+        assert reloaded == dec
+        let wrong_key = aot_format.AotKey.new(pre.key.image_hash, pre.key.image_base + 0x1000u64, pre.key.image_size, pre.key.codegen_hash, pre.key.knobs)
+        assert (try load_pcmap(dest, .Some(wrong_key))) is .Err(.KeyMismatch { .. })
+    }
+}
+
+test "g2 StrictTracker per-reason counts bounded site cap report/fail policy and text/JSON" {
+    assert EXIT_AOT_FALLBACK == 87u32
+    assert StrictMode.parse("off") == .Off
+    assert StrictMode.parse("REPORT") == .Report
+    assert StrictMode.parse("1") == .Report
+    assert StrictMode.parse("fail") == .Fail
+    assert StrictMode.parse("strict") == .Fail
+
+    let t_off = StrictTracker.new(.Off)
+    record_fallback(mut t_off, .AotMiss, 0x1000u64)
+    assert t_off.total_fallbacks == 1u64
+    assert t_off.tracked_site_count() == 0u64
+    assert !should_fail(t_off)
+
+    let t_rep = StrictTracker.with_max_sites(.Report, 2u64)
+    record_fallback(mut t_rep, .AotMiss, 0x1000u64)
+    record_fallback(mut t_rep, .AotMiss, 0x1000u64)
+    record_fallback(mut t_rep, .Bailout, 0x2000u64)
+    record_fallback(mut t_rep, .GenericInterp, 0x3000u64) // overflows max_sites=2
+    record_fallback(mut t_rep, .UnlinkedEdge, 0x4000u64)
+    record_fallback(mut t_rep, .ModuleMissed, 0x5000u64)
+    record_fallback(mut t_rep, .VerifyMismatch, 0x6000u64)
+    record_fallback(mut t_rep, .Trap, 0x7000u64)
+    assert t_rep.total_fallbacks == 8u64
+    assert t_rep.count_for_reason(.AotMiss) == 2u64
+    assert t_rep.count_for_reason(.Trap) == 1u64
+    assert t_rep.site_count(.AotMiss, 0x1000u64) == 2u64
+    assert t_rep.tracked_site_count() == 2u64
+    assert t_rep.overflow_sites == 5u64
+    assert !should_fail(t_rep)
+    let txt = format_summary(t_rep, false)
+    assert txt.contains("mode=report") && txt.contains("total=8") && txt.contains("aot_miss: 2")
+    let js = format_summary(t_rep, true)
+    assert js.contains("\"mode\":\"report\"") && js.contains("\"total_fallbacks\":8") && js.contains("\"should_fail\":false")
+    assert js.contains("\"verify_mismatch\":1") && js.contains("\"guest_va\":\"0x1000\"")
+
+    let t_fail = StrictTracker.new(.Fail)
+    assert !should_fail(t_fail)
+    record_fallback(mut t_fail, .VerifyMismatch, 0x9000u64)
+    assert should_fail(t_fail)
+    assert format_summary(t_fail, true).contains("\"should_fail\":true")
+    t_fail.reset()
+    assert !should_fail(t_fail) && t_fail.total_fallbacks == 0u64
+}

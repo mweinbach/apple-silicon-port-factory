@@ -12,9 +12,18 @@
 /// - `jumptable.blood`: intra-function RIP-relative switch and jump-table discovery with
 ///   strict bound (`1..=4096`) and all-or-nothing `.pdata`-containment validation.
 /// - `callbacks.blood`: static `.CRT*`, SEH/FH3/FH4 `UNWIND_INFO`, and Load Config
-///   `GuardEHContinuationTable` callback/handler root discovery.
+///   `GuardEHContinuationTable` callback/handler root discovery plus bounded runtime
+///   callback persistence (`callbacks/*.tsv`).
+/// - `lse2.blood`: bounded runtime 16-byte-crossing `FEAT_LSE2` RVA persistence
+///   (`lse2/*.lse2`) and deterministic digest helper.
 /// - `profile.blood`: `PORT_AOT=2` `ProfileData` (`profile/*.tsv`) atomic load/save,
 ///   saturating merge (`2^32` halving), staleness check, and `MAPPED`->`PROFILE` lock witness.
+/// - `bg.blood`: `PORT_AOT=2` background rebuild and periodic dump coordinator (`caps: []`,
+///   caller-driven `step_bg_tick`).
+/// - `pc_map.blood`: `PORT_AOT_PCMAP` binary `.pcmap` sidecar codec, lookup, and sample
+///   text resolver.
+/// - `strict.blood`: `PORT_AOT_STRICT` bounded per-`(reason, guest_va)` fallback tracker
+///   and text/JSON summary formatter.
 /// - `session.blood`: `flock`-guarded 2-strike crash-loop guard (`session.strikes`).
 /// - `lru.blood`: age- and size-bounded LRU sweep preserving active `*.tmp-*` staging files.
 /// - `verify_pending.blood`: first-load verification sampling and streaming `FLAG_VERIFY_PENDING`
@@ -103,6 +112,7 @@ priv const PE_META_KNOB_DOMAIN: u64 = 0x5045_4D45_5441_3031u64  // "PEMETA01"
 priv const JIT_KNOB_DOMAIN: u64 = 0x4A49_544B_4E4F_4231u64      // "JITKNOB1"
 priv const FLAGS_DEAD_CALL_KNOB_TAG: u64 = 0x464C_4147_4341_4C4Cu64 // "FLAGCALL"
 priv const FLAGS_DEAD_RET_KNOB_TAG: u64 = 0x464C_4147_5245_5431u64  // "FLAGRET1"
+priv const SPLIT_HOT_COLD_KNOB_TAG: u64 = 0x5350_4C49_5448_4331u64  // "SPLITHC1"
 priv const TARGET_ABI_TAG: [u8; 22] = b"x86_64->aarch64-darwin"
 
 /// Typed, recoverable failure returned across `store`, `prewarm`, and `loader`.
@@ -387,6 +397,27 @@ pub fn default_flags_dead_at_call(jit_opts: x86_jit.JitOptions) -> bool {
     jit_opts.pin_regs && jit_opts.budget_light
 }
 
+/// Return the default hot/cold chunk splitting setting for `jit_opts`:
+/// `true` when `pin_regs && budget_light` (i.e. `runner_aot_jit_opts()`), else `false`.
+pub fn default_split_hot_cold(jit_opts: x86_jit.JitOptions) -> bool {
+    jit_opts.pin_regs && jit_opts.budget_light
+}
+
+/// Fold `split_hot_cold` into `AotKey.knobs` digest bits `[63:39]` only when it differs
+/// from `default_split_hot_cold(jit_opts)` so default keys match `encode_jit_knobs` /
+/// `encode_pe_knobs` bit-for-bit while overriding layout separates the cache key.
+priv fn mix_split_hot_cold_knobs(
+    knobs: u64,
+    jit_opts: x86_jit.JitOptions,
+    split_hot_cold: bool,
+) -> u64 {
+    if split_hot_cold != default_split_hot_cold(jit_opts) {
+        aot_format.mix_knob_digest(knobs, SPLIT_HOT_COLD_KNOB_TAG)
+    } else {
+        knobs
+    }
+}
+
 /// Fold `flags_dead_at_call` and `flags_dead_at_ret` into `AotKey.knobs` digest bits
 /// `[63:39]` without touching the explicit ABI bits `[38:0]`. Leaves `knobs` unchanged
 /// when `flags_dead_at_call == default_flags_dead_at_call(jit_opts)` and `!flags_dead_at_ret`
@@ -498,10 +529,12 @@ pub fn encode_jit_knobs(
     h.word(if is_file_layout { 1u64 } else { 0u64 })
     let mixed = aot_format.mix_knob_digest(low, h.finish()[0])
     if default_flags_dead_at_call(jit_opts) {
-        aot_format.mix_knob_digest(mixed, FLAGS_DEAD_CALL_KNOB_TAG)
-    } else {
-        mixed
+        mixed = aot_format.mix_knob_digest(mixed, FLAGS_DEAD_CALL_KNOB_TAG)
     }
+    if default_split_hot_cold(jit_opts) {
+        mixed = aot_format.mix_knob_digest(mixed, SPLIT_HOT_COLD_KNOB_TAG)
+    }
+    mixed
 }
 
 /// Compute a deterministic `AotKey.knobs` word for a PE32+ module.

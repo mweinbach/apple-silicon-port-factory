@@ -1,0 +1,199 @@
+/// Profile-guided `FEAT_LSE2` 16-byte-granule-crossing RVA persistence (`lse2/*.lse2`)
+/// and deterministic digest helper matching Rust `crates/x86-runtime/src/emu/aot/lse2.rs`.
+///
+/// Static signed Mach-O `.aot.o` modules cannot self-patch faulting `ldapur`/`stlur`
+/// instructions inside read-only `__TEXT`. Recording faulting RVAs in `RuntimeLse2Log`
+/// and persisting them under `<dir>/lse2/<mod_key:016x>.lse2` lets subsequent prewarms
+/// emit safe inline-aligned `ldapr`/`stlr` (`lse2_tso = false`) at those RVAs via
+/// `PrewarmOptions.extra_lse2_strict_rvas`.
+namespace x86_aot_cache
+
+/// Subdirectory inside the AOT cache root storing runtime LSE2 RVA logs (`<key:016x>.lse2`).
+pub const LSE2_SUBDIR: str = "lse2"
+
+/// Default maximum distinct `(mod_key, rva)` pairs retained in one `RuntimeLse2Log`.
+pub const DEFAULT_MAX_RUNTIME_LSE2: u64 = 16_384u64
+
+/// Maximum runtime LSE2 log file size accepted on load (`16 MiB`).
+pub const DEFAULT_MAX_LSE2_FILE_BYTES: u64 = 16u64 << 20
+
+priv const LSE2_LOG_HEADER: str = "# port-factory-lse2 v1"
+priv const LSE2_DIGEST_DOMAIN: u64 = 0x4C53_4532_5256_4131u64 // "LSE2RVA1"
+
+/// Bounded, deduplicated in-memory set of 16-byte-crossing `(mod_key, rva)` trap sites
+/// (kept strictly off executable pages; `caps: []`, zero globals).
+pub struct RuntimeLse2Log {
+    priv entries: Set<RuntimeRvaKey>
+    priv max_entries: u64
+    priv dropped_count: u64
+    priv dirty: bool
+}
+
+/// Construct an empty `RuntimeLse2Log` capped at `DEFAULT_MAX_RUNTIME_LSE2`.
+pub fn RuntimeLse2Log.new() -> RuntimeLse2Log {
+    RuntimeLse2Log.with_capacity(DEFAULT_MAX_RUNTIME_LSE2)
+}
+
+/// Construct an empty `RuntimeLse2Log` capped at `max_entries` distinct entries.
+pub fn RuntimeLse2Log.with_capacity(max_entries: u64) -> RuntimeLse2Log {
+    RuntimeLse2Log {
+        entries: Set.new()
+        max_entries
+        dropped_count: 0u64
+        dirty: false
+    }
+}
+
+/// Record one 16-byte-crossing atomic/unaligned trap RVA for `mod_key`.
+/// Returns `true` iff newly inserted; ignores `rva == 0`, values above `u32.MAX`,
+/// duplicates, and entries beyond `max_entries` (incrementing `dropped()` when full).
+pub fn RuntimeLse2Log.record(mut log: RuntimeLse2Log, mod_key: u64, rva: u64) -> bool {
+    if rva == 0u64 || rva > std.u32.MAX.to_u64() {
+        return false
+    }
+    let key = RuntimeRvaKey { mod_key, rva }
+    if log.entries.contains(key) {
+        return false
+    }
+    if log.entries.len() >= log.max_entries {
+        log.dropped_count = std.u64.saturating_add(log.dropped_count, 1u64)
+        return false
+    }
+    let _ = log.entries.insert(key)
+    log.dirty = true
+    true
+}
+
+/// Return `true` iff `(mod_key, rva)` is currently recorded in `log`.
+pub fn RuntimeLse2Log.contains(log: RuntimeLse2Log, mod_key: u64, rva: u64) -> bool {
+    log.entries.contains(RuntimeRvaKey { mod_key, rva })
+}
+
+/// Return the number of distinct `(mod_key, rva)` entries in `log`.
+pub fn RuntimeLse2Log.len(log: RuntimeLse2Log) -> u64 {
+    log.entries.len()
+}
+
+/// Return `true` iff `log` holds zero entries.
+pub fn RuntimeLse2Log.is_empty(log: RuntimeLse2Log) -> bool {
+    log.entries.is_empty()
+}
+
+/// Return the number of distinct entries dropped because `max_entries` was reached.
+pub fn RuntimeLse2Log.dropped(log: RuntimeLse2Log) -> u64 {
+    log.dropped_count
+}
+
+/// Return `true` iff `log` has been modified since creation or the last `mark_clean`.
+pub fn RuntimeLse2Log.is_dirty(log: RuntimeLse2Log) -> bool {
+    log.dirty
+}
+
+/// Mark `log` clean (e.g. after a successful `flush_runtime_lse2`).
+pub fn RuntimeLse2Log.mark_clean(mut log: RuntimeLse2Log) {
+    log.dirty = false
+}
+
+/// Remove all entries from `log` and clear `dirty` (preserving `max_entries`).
+pub fn RuntimeLse2Log.clear(mut log: RuntimeLse2Log) {
+    log.entries = Set.new()
+    log.dirty = false
+}
+
+/// Return all recorded RVAs for `mod_key`, sorted strictly ascending.
+pub fn RuntimeLse2Log.rvas_for(log: RuntimeLse2Log, mod_key: u64) -> Vec<u64> {
+    collect_rvas_for_key(log.entries, mod_key)
+}
+
+/// Return all distinct `mod_key` values present in `log`, sorted strictly ascending.
+pub fn RuntimeLse2Log.module_keys(log: RuntimeLse2Log) -> Vec<u64> {
+    collect_distinct_mod_keys(log.entries)
+}
+
+/// Compute a deterministic, order-independent 64-bit digest over a set of strict-LSE2
+/// block RVAs (matching Rust `lse2.rs::digest_rvas`), ready for `aot_format.mix_lse2_digest`.
+/// Returns `0` when `rvas` is empty.
+pub fn digest_lse2_rvas(rvas: [u64]) -> u64 {
+    let sorted = sort_dedup_u64(rvas)
+    if sorted.is_empty() {
+        return 0u64
+    }
+    let h = aot_format.H128.new(LSE2_DIGEST_DOMAIN)
+    h.word(sorted.len())
+    for r in sorted {
+        h.word(r)
+    }
+    h.finish()[0u64]
+}
+
+/// Build the validated runtime LSE2 log path `<dir>/lse2/<mod_key:016x>.lse2`.
+pub fn runtime_lse2_path(dir: str, mod_key: u64) -> str fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    let sub = std.path.join(dir, LSE2_SUBDIR)
+    std.path.join(sub, "${format_hex16_u64(mod_key)}.lse2")
+}
+
+/// Serialize `rvas` for `mod_key` into the deterministic runtime LSE2 log text format.
+pub fn format_runtime_lse2_log(mod_key: u64, rvas: [u64]) -> str {
+    format_rva_list_tsv(LSE2_LOG_HEADER, mod_key, rvas)
+}
+
+/// Parse and validate a runtime LSE2 log matching `expected_key`.
+pub fn parse_runtime_lse2_log(text: str, expected_key: u64) -> Vec<u64> fails { AotCacheError } {
+    parse_rva_list_tsv(text, LSE2_LOG_HEADER, expected_key, "lse2.lse2")?
+}
+
+/// Atomically flush all entries in `log` to `<dir>/lse2/<mod_key:016x>.lse2`, merging
+/// with any existing valid file for each `mod_key` and enforcing the bounded cap.
+/// Returns the number of files written.
+pub fn flush_runtime_lse2(
+    dir: str,
+    log: RuntimeLse2Log,
+) -> u64 needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(dir)?
+    let mod_keys = log.module_keys()
+    if mod_keys.is_empty() {
+        return 0u64
+    }
+    let cap = if log.max_entries == 0u64 { DEFAULT_MAX_RUNTIME_LSE2 } else { log.max_entries }
+    let written: u64 = 0u64
+    for mk in mod_keys {
+        let dest = runtime_lse2_path(dir, mk)?
+        let merged = log.rvas_for(mk)
+        let existing = load_runtime_lse2(dir, mk)?
+        for r in existing {
+            merged.push(r)
+        }
+        let dedup = sort_dedup_u64(merged.view_of())
+        if dedup.len() > cap {
+            dedup.truncate(cap)
+        }
+        let text = format_runtime_lse2_log(mk, dedup.view_of())
+        let raw: [u8] = text
+        write_regular_atomic_in_dir(dest, raw)?
+        written += 1u64
+    }
+    written
+}
+
+/// Load persisted 16-byte-crossing LSE2 RVAs for `mod_key` from
+/// `<dir>/lse2/<mod_key:016x>.lse2`. Returns an empty `Vec` on `NotFound`;
+/// propagates symlink, traversal, oversize, UTF-8, header, and key-mismatch errors.
+pub fn load_runtime_lse2(
+    dir: str,
+    mod_key: u64,
+) -> Vec<u64> needs { std.sys.Fs } fails { AotCacheError } {
+    let dest = runtime_lse2_path(dir, mod_key)?
+    let text = match (try read_regular_nofollow(dest, DEFAULT_MAX_LSE2_FILE_BYTES)) {
+        .Ok(v) => {
+            try {
+                std.text.from_utf8_slice(v.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Format(.InvalidUtf8)
+            }
+        }
+        .Err(.NotFound { .. }) => return []
+        .Err(e) => fail e
+    }
+    parse_rva_list_tsv(text, LSE2_LOG_HEADER, mod_key, dest)?
+}

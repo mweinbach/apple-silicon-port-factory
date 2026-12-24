@@ -1,0 +1,356 @@
+/// Strict AOT fallback accounting (`PORT_AOT_STRICT=off|report|fail`), matching Rust
+/// `crates/x86-runtime/src/emu/aot_strict.rs` with zero global/TLS state (`caps: []`).
+///
+/// Tracks saturating aggregate counts per `FallbackReason` (even in `Off` mode so
+/// callers emitting telemetry keep totals) plus a bounded per-`(reason, guest_va)` site
+/// counter map when `mode != .Off`.
+namespace x86_aot_cache
+
+/// Documented exit status when `PORT_AOT_STRICT=fail` observes any fallback event.
+pub const EXIT_AOT_FALLBACK: u32 = 87u32
+
+/// Default maximum distinct `(reason, guest_va)` sites tracked in `StrictTracker`.
+pub const DEFAULT_MAX_STRICT_SITES: u64 = 16_384u64
+
+/// Total number of `FallbackReason` variants.
+pub const FALLBACK_REASON_COUNT: u64 = 7u64
+
+/// Operating mode of `PORT_AOT_STRICT`.
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StrictMode {
+    Off
+    Report
+    Fail
+}
+
+/// Parse a `PORT_AOT_STRICT` environment string (`report|warn|log|1`,
+/// `fail|abort|strict|error|2`; all other values default to `.Off`).
+pub fn StrictMode.parse(raw: str) -> StrictMode {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "report" | "warn" | "log" | "1" => .Report
+        "fail" | "abort" | "strict" | "error" | "2" => .Fail
+        _ => .Off
+    }
+}
+
+/// Return the canonical lowercase label (`"off"`, `"report"`, `"fail"`).
+pub fn StrictMode.as_str(mode: StrictMode) -> str {
+    match mode {
+        .Off => "off"
+        .Report => "report"
+        .Fail => "fail"
+    }
+}
+
+/// Classification of one execution fallback leaving precompiled AOT code.
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FallbackReason {
+    AotMiss
+    Bailout
+    GenericInterp
+    UnlinkedEdge
+    ModuleMissed
+    VerifyMismatch
+    Trap
+}
+
+/// Return the canonical snake_case label for `reason`.
+pub fn FallbackReason.as_str(reason: FallbackReason) -> str {
+    match reason {
+        .AotMiss => "aot_miss"
+        .Bailout => "bailout"
+        .GenericInterp => "generic_interp"
+        .UnlinkedEdge => "unlinked_edge"
+        .ModuleMissed => "module_missed"
+        .VerifyMismatch => "verify_mismatch"
+        .Trap => "trap"
+    }
+}
+
+/// Return the dense index (`0..FALLBACK_REASON_COUNT`) for `reason`.
+pub fn FallbackReason.to_index(reason: FallbackReason) -> u64 {
+    match reason {
+        .AotMiss => 0u64
+        .Bailout => 1u64
+        .GenericInterp => 2u64
+        .UnlinkedEdge => 3u64
+        .ModuleMissed => 4u64
+        .VerifyMismatch => 5u64
+        .Trap => 6u64
+    }
+}
+
+/// Map a dense index (`0..FALLBACK_REASON_COUNT`) back to `FallbackReason`.
+pub fn FallbackReason.from_index(idx: u64) -> Option<FallbackReason> {
+    match idx {
+        0u64 => .Some(.AotMiss)
+        1u64 => .Some(.Bailout)
+        2u64 => .Some(.GenericInterp)
+        3u64 => .Some(.UnlinkedEdge)
+        4u64 => .Some(.ModuleMissed)
+        5u64 => .Some(.VerifyMismatch)
+        6u64 => .Some(.Trap)
+        _ => .None
+    }
+}
+
+/// Composite lookup key for one fallback site (16 bytes, `Copy`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FallbackSiteKey {
+    pub reason: FallbackReason
+    pub guest_va: u64
+}
+
+/// One aggregated fallback site record (24 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FallbackSiteCount {
+    pub reason: FallbackReason
+    pub guest_va: u64
+    pub count: u64
+}
+
+/// Per-event, bounded fallback tracker for `PORT_AOT_STRICT`.
+pub struct StrictTracker {
+    pub mode: StrictMode
+    pub max_sites: u64
+    pub total_fallbacks: u64
+    pub reason_totals: [u64; 7]
+    pub overflow_sites: u64
+    pub aot_insns: u64
+    pub runtime_jit_insns: u64
+    priv sites: Map<FallbackSiteKey, u64>
+}
+
+/// Construct a `StrictTracker` with `DEFAULT_MAX_STRICT_SITES` distinct site slots.
+pub fn StrictTracker.new(mode: StrictMode) -> StrictTracker {
+    StrictTracker.with_max_sites(mode, DEFAULT_MAX_STRICT_SITES)
+}
+
+/// Construct a `StrictTracker` capped at `max_sites` distinct `(reason, guest_va)` slots.
+pub fn StrictTracker.with_max_sites(mode: StrictMode, max_sites: u64) -> StrictTracker {
+    StrictTracker {
+        mode
+        max_sites
+        total_fallbacks: 0u64
+        reason_totals: [0u64; 7]
+        overflow_sites: 0u64
+        aot_insns: 0u64
+        runtime_jit_insns: 0u64
+        sites: Map.new()
+    }
+}
+
+/// Record `count` fallback events of `reason` at `guest_va` (saturating arithmetic).
+/// Aggregate counters always update; the bounded per-site map is populated when
+/// `mode != .Off` and `max_sites > 0`.
+pub fn StrictTracker.record_fallback_n(
+    mut tracker: StrictTracker,
+    reason: FallbackReason,
+    guest_va: u64,
+    count: u64,
+) {
+    if count == 0u64 {
+        return
+    }
+    let idx = reason.to_index()
+    tracker.total_fallbacks = std.u64.saturating_add(tracker.total_fallbacks, count)
+    tracker.reason_totals[idx] = std.u64.saturating_add(tracker.reason_totals[idx], count)
+    if tracker.mode == .Off || tracker.max_sites == 0u64 {
+        if tracker.mode != .Off && tracker.max_sites == 0u64 {
+            tracker.overflow_sites = std.u64.saturating_add(tracker.overflow_sites, 1u64)
+        }
+        return
+    }
+    let key = FallbackSiteKey { reason, guest_va }
+    if tracker.sites.lookup(key) is .Some(prev) {
+        tracker.sites.insert(key, std.u64.saturating_add(prev, count))
+    } else if tracker.sites.len() < tracker.max_sites {
+        tracker.sites.insert(key, count)
+    } else {
+        tracker.overflow_sites = std.u64.saturating_add(tracker.overflow_sites, 1u64)
+    }
+}
+
+/// Record a single fallback event of `reason` at `guest_va`.
+pub fn StrictTracker.record_fallback(
+    mut tracker: StrictTracker,
+    reason: FallbackReason,
+    guest_va: u64,
+) {
+    tracker.record_fallback_n(reason, guest_va, 1u64)
+}
+
+/// Return the total count recorded for `reason`.
+pub fn StrictTracker.count_for_reason(tracker: StrictTracker, reason: FallbackReason) -> u64 {
+    tracker.reason_totals[reason.to_index()]
+}
+
+/// Return the count recorded for the exact `(reason, guest_va)` site (`0` if untracked).
+pub fn StrictTracker.site_count(
+    tracker: StrictTracker,
+    reason: FallbackReason,
+    guest_va: u64,
+) -> u64 {
+    tracker.sites.lookup(FallbackSiteKey { reason, guest_va }) ?? 0u64
+}
+
+/// Return the number of distinct `(reason, guest_va)` entries stored in the site map.
+pub fn StrictTracker.tracked_site_count(tracker: StrictTracker) -> u64 {
+    tracker.sites.len()
+}
+
+/// Return `true` iff `mode == .Fail` and at least one fallback event was recorded.
+pub fn StrictTracker.should_fail(tracker: StrictTracker) -> bool {
+    tracker.mode == .Fail && tracker.total_fallbacks > 0u64
+}
+
+/// Reset all counters and clear tracked sites while preserving `mode` and `max_sites`.
+pub fn StrictTracker.reset(mut tracker: StrictTracker) {
+    tracker.total_fallbacks = 0u64
+    tracker.reason_totals = [0u64; 7]
+    tracker.overflow_sites = 0u64
+    tracker.aot_insns = 0u64
+    tracker.runtime_jit_insns = 0u64
+    tracker.sites = Map.new()
+}
+
+/// Return up to `limit` hottest tracked fallback sites sorted by descending `count`,
+/// then ascending `reason`, then ascending `guest_va`.
+pub fn StrictTracker.top_sites(tracker: StrictTracker, limit: u64) -> Vec<FallbackSiteCount> {
+    if limit == 0u64 || tracker.sites.is_empty() {
+        return []
+    }
+    let keys = tracker.sites.keys_view()
+    let out: Vec<FallbackSiteCount> = Vec.with_capacity(keys.len())
+    for k in keys {
+        out.push(FallbackSiteCount {
+            reason: k.reason
+            guest_va: k.guest_va
+            count: tracker.sites.lookup(k) ?? 0u64
+        })
+    }
+    out.sort_unstable_by { a, b =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else {
+            let rc = cmp_u64(a.reason.to_index(), b.reason.to_index())
+            if rc != .Equal { rc } else { cmp_u64(a.guest_va, b.guest_va) }
+        }
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Format a human-readable summary including up to `top_n` hottest sites.
+pub fn StrictTracker.format_summary_text(tracker: StrictTracker, top_n: u64) -> str {
+    let out: str = ""
+    out.push("aot-strict mode=")
+    out.push(tracker.mode.as_str())
+    out.push(" total=")
+    std.text.push_u64(mut out, tracker.total_fallbacks)
+    out.push(" should_fail=")
+    out.push(if tracker.should_fail() { "true" } else { "false" })
+    out.push(" tracked_sites=")
+    std.text.push_u64(mut out, tracker.sites.len())
+    out.push(" overflow_sites=")
+    std.text.push_u64(mut out, tracker.overflow_sites)
+    out.push("\n")
+    for i in 0u64..FALLBACK_REASON_COUNT {
+        let .Some(r) = FallbackReason.from_index(i) else { continue }
+        out.push("  ")
+        out.push(r.as_str())
+        out.push(": ")
+        std.text.push_u64(mut out, tracker.reason_totals[i])
+        out.push("\n")
+    }
+    let top = tracker.top_sites(top_n)
+    for s in top {
+        out.push("  site ")
+        out.push(s.reason.as_str())
+        out.push(" @ 0x")
+        std.text.push_hex_u64(mut out, s.guest_va, 1u64)
+        out.push(" = ")
+        std.text.push_u64(mut out, s.count)
+        out.push("\n")
+    }
+    out
+}
+
+/// Format a deterministic JSON summary including up to `top_n` hottest sites.
+pub fn StrictTracker.format_summary_json(tracker: StrictTracker, top_n: u64) -> str {
+    let out: str = ""
+    out.push("{\"mode\":\"")
+    out.push(tracker.mode.as_str())
+    out.push("\",\"total_fallbacks\":")
+    std.text.push_u64(mut out, tracker.total_fallbacks)
+    out.push(",\"should_fail\":")
+    out.push(if tracker.should_fail() { "true" } else { "false" })
+    out.push(",\"aot_insns\":")
+    std.text.push_u64(mut out, tracker.aot_insns)
+    out.push(",\"runtime_jit_insns\":")
+    std.text.push_u64(mut out, tracker.runtime_jit_insns)
+    out.push(",\"tracked_sites\":")
+    std.text.push_u64(mut out, tracker.sites.len())
+    out.push(",\"overflow_sites\":")
+    std.text.push_u64(mut out, tracker.overflow_sites)
+    out.push(",\"reasons\":{")
+    for i in 0u64..FALLBACK_REASON_COUNT {
+        let .Some(r) = FallbackReason.from_index(i) else { continue }
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(r.as_str())
+        out.push("\":")
+        std.text.push_u64(mut out, tracker.reason_totals[i])
+    }
+    out.push("},\"top_sites\":[")
+    let top = tracker.top_sites(top_n)
+    for i in 0u64..top.len() {
+        let s = top[i]
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"reason\":\"")
+        out.push(s.reason.as_str())
+        out.push("\",\"guest_va\":\"0x")
+        std.text.push_hex_u64(mut out, s.guest_va, 1u64)
+        out.push("\",\"count\":")
+        std.text.push_u64(mut out, s.count)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Format a summary as JSON (`as_json == true`) or plain text (`as_json == false`),
+/// listing up to 16 hottest fallback sites.
+pub fn StrictTracker.format_summary(tracker: StrictTracker, as_json: bool) -> str {
+    if as_json {
+        tracker.format_summary_json(16u64)
+    } else {
+        tracker.format_summary_text(16u64)
+    }
+}
+
+/// Convenience free-function wrapper matching `StrictTracker.record_fallback`.
+pub fn record_fallback(mut tracker: StrictTracker, reason: FallbackReason, guest_va: u64) {
+    tracker.record_fallback(reason, guest_va)
+}
+
+/// Convenience free-function wrapper matching `StrictTracker.should_fail`.
+pub fn should_fail(tracker: StrictTracker) -> bool {
+    tracker.should_fail()
+}
+
+/// Convenience free-function wrapper matching `StrictTracker.format_summary`.
+pub fn format_summary(tracker: StrictTracker, as_json: bool) -> str {
+    tracker.format_summary(as_json)
+}

@@ -1654,7 +1654,19 @@ priv const TRACE_LIVENESS_PEEK_BYTES: u32 = 64u32
 priv const TRACE_REGION_MAX_CANDS: u64 = 16u64
 priv const TRACE_MAX_TRIM_WORDS: u32 = 8u32
 priv const TRACE_MAX_VERIFY_WORDS: u64 = 1024u64
-priv const STATIC_FAST_THUNK_HDR_BYTES: u64 = 84u64
+priv const STATIC_FAST_THUNK_HDR_WORDS: u32 = 2u32 + x86_jit.FAST_THUNK_COUNT
+priv const STATIC_FAST_THUNK_HDR_BYTES: u64 = (STATIC_FAST_THUNK_HDR_WORDS * 4u32).to_u64()
+priv const STATIC_FAST_THUNK_LEGACY_COUNT: u32 = 19u32
+
+priv fn static_fast_thunk_hdr_bytes_for_count(count: u32) -> Option<u64> {
+    if count == x86_jit.FAST_THUNK_COUNT {
+        return .Some(STATIC_FAST_THUNK_HDR_BYTES)
+    }
+    if count == STATIC_FAST_THUNK_LEGACY_COUNT {
+        return .Some(((2u32 + STATIC_FAST_THUNK_LEGACY_COUNT) * 4u32).to_u64())
+    }
+    .None
+}
 
 priv fn static_fast_thunk_bank_contains(
     base: u64,
@@ -1663,14 +1675,25 @@ priv fn static_fast_thunk_bank_contains(
 ) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap } {
     let bank_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
     let end_off = x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
-    let code_off = bank_off + STATIC_FAST_THUNK_HDR_BYTES
     if base == 0u64 || (base & 3u64) != 0u64 || base > std.u64.MAX - end_off {
         return false
     }
-    if clean_pc < base + code_off || clean_pc >= base + end_off {
+    if clean_pc < base + bank_off + 8u64 || clean_pc >= base + end_off {
         return false
     }
-    read_u32_maybe_trapped(trap_buf, base + bank_off) == .Some(x86_jit.STATIC_FAST_THUNK_MAGIC)
+    if read_u32_maybe_trapped(trap_buf, base + bank_off) != .Some(x86_jit.STATIC_FAST_THUNK_MAGIC) {
+        return false
+    }
+    let .Some(count) = read_u32_maybe_trapped(trap_buf, base + bank_off + 4u64) else {
+        return false
+    }
+    let .Some(hdr_bytes) = static_fast_thunk_hdr_bytes_for_count(count) else {
+        return false
+    }
+    if hdr_bytes >= end_off - bank_off {
+        return false
+    }
+    clean_pc >= base + bank_off + hdr_bytes
 }
 
 priv fn find_fast_thunk_by_pc(
@@ -1691,8 +1714,9 @@ priv fn find_fast_thunk_by_pc(
             }
         }
     }
-    // Static PIC fast thunks live in bank 0 `[1024 + 84, 4080)` (where `offs.enter == 0`,
-    // anchored by `STATIC_FAST_THUNK_MAGIC` at `+1024`) and preserve `guest_va` in `x16`.
+    // Static PIC fast thunks live in bank 0 `[1024 + (2 + count) * 4, 4080)` (where
+    // `offs.enter == 0`, anchored by `STATIC_FAST_THUNK_MAGIC` at `+1024`, accepting both
+    // current `FAST_THUNK_COUNT` and legacy `19` entries) and preserve `guest_va` in `x16`.
     if regs_va != 0u64 {
         let in_static = static_fast_thunk_bank_contains(aot_enter_va, clean_pc, trap_buf)
             || (enter_va != aot_enter_va && static_fast_thunk_bank_contains(enter_va, clean_pc, trap_buf))

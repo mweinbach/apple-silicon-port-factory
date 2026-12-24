@@ -1,0 +1,528 @@
+/// `PORT_AOT=2` background profile dump and stale-cache rebuild coordinator, matching
+/// Rust `crates/x86-runtime/src/emu/aot/bg.rs`.
+///
+/// Keeps `x86_aot_cache` strictly `caps: []` with zero global state and zero internal
+/// thread spawns: callers (`port-runner`) own the background QoS thread, obey the
+/// `MAPPED` (rank 1) -> `PROFILE` (rank 2) lock order, and invoke `step_bg_tick` (or
+/// `step_bg_tick_with_rebuild`) with a monotonic `now_secs` timestamp and `std.sys.Fs`.
+namespace x86_aot_cache
+
+/// Default initial delay (seconds) before the first background stale-rebuild check.
+pub const DEFAULT_BG_DELAY_SECS: u64 = 60u64
+
+/// Default interval (seconds) between periodic profile/callback/LSE2 disk flushes.
+pub const DEFAULT_BG_DUMP_INTERVAL_SECS: u64 = 60u64
+
+/// Default maximum number of concurrent background module rebuilds.
+pub const DEFAULT_BG_MAX_CONCURRENT: u32 = 1u32
+
+/// Default cap on distinct pending profiled RVAs buffered per module between dumps.
+pub const DEFAULT_BG_MAX_PENDING_RVAS: u64 = 262_144u64
+
+/// Configuration for `AotBgTracker` (32 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct AotBgConfig {
+    pub delay_secs: u64 = DEFAULT_BG_DELAY_SECS
+    pub dump_interval_secs: u64 = DEFAULT_BG_DUMP_INTERVAL_SECS
+    pub max_concurrent: u32 = DEFAULT_BG_MAX_CONCURRENT
+    pub max_file_bytes: u64 = DEFAULT_MAX_AOT_BYTES
+    pub max_pending_rvas_per_mod: u64 = DEFAULT_BG_MAX_PENDING_RVAS
+}
+
+/// Construct an `AotBgConfig` with Rust-matching defaults (`60s` delay, `60s` dump, `1` concurrent).
+pub fn AotBgConfig.default() -> AotBgConfig {
+    AotBgConfig {}
+}
+
+/// Summary counters returned by `AotBgTracker.flush_all`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct BgFlushReport {
+    pub profiles_flushed: u64 = 0u64
+    pub profiles_halved: u64 = 0u64
+    pub callback_files_flushed: u64 = 0u64
+    pub lse2_files_flushed: u64 = 0u64
+}
+
+/// Descriptor of one stale module eligible for an asynchronous `.aot` rebuild.
+@derive(Eq)
+pub struct BgRebuildRequest {
+    pub name: str
+    pub mod_key: u64
+    pub key: aot_format.AotKey
+    pub merged_profile_rvas: Vec<u32>
+}
+
+/// Summary returned by `step_bg_tick` / `step_bg_tick_with_rebuild`.
+pub struct BgTickResult {
+    pub flushed: bool = false
+    pub flush_report: BgFlushReport = BgFlushReport {}
+    pub stale_requests: Vec<BgRebuildRequest> = []
+    pub rebuilds_saved: u64 = 0u64
+    pub rebuilds_skipped_limit: u64 = 0u64
+    pub stale_caches_evicted: u64 = 0u64
+}
+
+/// Per-module live profile and rebuild state owned by `AotBgTracker`.
+pub struct AotBgModule {
+    pub name: str
+    pub key: aot_format.AotKey
+    pub compiled_rvas: Vec<u32>
+    pub pending_profile: ProfileData
+    pub last_dump_secs: u64
+    pub last_rebuild_secs: u64
+    pub rebuild_in_flight: bool
+    pub rebuilds_completed: u64
+    pub profiles_dumped: u64
+    pub dropped_profile_rvas: u64
+}
+
+/// Caller-driven `PORT_AOT=2` background profile & rebuild tracker.
+pub struct AotBgTracker {
+    pub config: AotBgConfig
+    pub started_at_secs: u64
+    pub last_dump_tick_secs: u64
+    pub has_dumped: bool
+    pub in_flight_count: u32
+    pub callbacks: RuntimeCallbackLog
+    pub lse2: RuntimeLse2Log
+    priv modules: Vec<AotBgModule>
+    priv mod_index: Map<u64, u64>
+}
+
+priv fn sort_dedup_u32(xs: [u32]) -> Vec<u32> {
+    if xs.is_empty() {
+        return []
+    }
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out.sort_unstable_by { a, b => cmp_u64(a.to_u64(), b.to_u64()) }
+    let w: u64 = 1u64
+    for r in 1u64..out.len() {
+        if out[r] != out[w - 1u64] {
+            out[w] = out[r]
+            w += 1u64
+        }
+    }
+    out.truncate(w)
+    out
+}
+
+/// Extract sorted, deduplicated module-relative block RVAs from an `aot_format.Image`.
+pub fn compiled_rvas_from_image(img: aot_format.Image, image_base: u64) -> Vec<u32> {
+    let raw: Vec<u32> = Vec.with_capacity(img.blocks.len())
+    for b in img.blocks {
+        if b.ip >= image_base {
+            let rel = b.ip - image_base
+            if rel <= std.u32.MAX.to_u64() {
+                raw.push(rel.to_u32())
+            }
+        }
+    }
+    sort_dedup_u32(raw.view_of())
+}
+
+/// Construct a new `AotBgTracker` anchored at monotonic timestamp `started_at_secs`.
+pub fn AotBgTracker.new(config: AotBgConfig, started_at_secs: u64) -> AotBgTracker {
+    AotBgTracker {
+        config
+        started_at_secs
+        last_dump_tick_secs: started_at_secs
+        has_dumped: false
+        in_flight_count: 0u32
+        callbacks: RuntimeCallbackLog.new()
+        lse2: RuntimeLse2Log.new()
+        modules: []
+        mod_index: Map.new()
+    }
+}
+
+/// Register (or refresh) a loaded module with its normalized name, `AotKey`, and
+/// currently compiled block RVAs. Keyed by `key.id()`.
+pub fn AotBgTracker.register_module(
+    mut tracker: AotBgTracker,
+    name: str,
+    key: aot_format.AotKey,
+    compiled_rvas: [u32],
+) fails { AotCacheError } {
+    validate_name_component(name)?
+    let norm = normalize_module_name(name)
+    let sorted = sort_dedup_u32(compiled_rvas)
+    let mk = key.id()
+    if tracker.mod_index.lookup(mk) is .Some(idx) {
+        tracker.modules[idx].name = norm
+        tracker.modules[idx].key = key
+        tracker.modules[idx].compiled_rvas = move sorted
+        return
+    }
+    let idx = tracker.modules.len()
+    tracker.modules.push(AotBgModule {
+        name: norm
+        key
+        compiled_rvas: move sorted
+        pending_profile: ProfileData.new()
+        last_dump_secs: tracker.started_at_secs
+        last_rebuild_secs: 0u64
+        rebuild_in_flight: false
+        rebuilds_completed: 0u64
+        profiles_dumped: 0u64
+        dropped_profile_rvas: 0u64
+    })
+    tracker.mod_index.insert(mk, idx)
+}
+
+/// Return the number of registered modules.
+pub fn AotBgTracker.module_count(tracker: AotBgTracker) -> u64 {
+    tracker.modules.len()
+}
+
+/// Return `true` iff `mod_key` is registered in `tracker`.
+pub fn AotBgTracker.contains_module(tracker: AotBgTracker, mod_key: u64) -> bool {
+    tracker.mod_index.contains(mod_key)
+}
+
+/// Return the number of pending (unflushed) profiled RVAs buffered for `mod_key`.
+pub fn AotBgTracker.pending_profile_len(tracker: AotBgTracker, mod_key: u64) -> u64 {
+    let .Some(idx) = tracker.mod_index.lookup(mod_key) else { return 0u64 }
+    tracker.modules[idx].pending_profile.len()
+}
+
+/// Record a live block-hit delta `hits` for module `mod_key` at guest block `rva`.
+/// Returns `true` if accepted; `false` if `mod_key` is unknown, `hits == 0`, or the
+/// per-module pending RVA cap has been reached for a brand-new RVA.
+pub fn AotBgTracker.record_hit(
+    mut tracker: AotBgTracker,
+    mod_key: u64,
+    rva: u32,
+    hits: u64,
+) -> bool {
+    if hits == 0u64 {
+        return false
+    }
+    let .Some(idx) = tracker.mod_index.lookup(mod_key) else { return false }
+    let existing = tracker.modules[idx].pending_profile.counts.contains(rva)
+    if !existing && tracker.modules[idx].pending_profile.len() >= tracker.config.max_pending_rvas_per_mod {
+        tracker.modules[idx].dropped_profile_rvas =
+            std.u64.saturating_add(tracker.modules[idx].dropped_profile_rvas, 1u64)
+        return false
+    }
+    tracker.modules[idx].pending_profile.record(rva, hits)
+    true
+}
+
+/// Record a runtime-discovered callback RVA into the tracker's bounded callback log.
+pub fn AotBgTracker.record_callback(mut tracker: AotBgTracker, mod_key: u64, rva: u64) -> bool {
+    tracker.callbacks.record(mod_key, rva)
+}
+
+/// Record a runtime-observed 16-byte-crossing LSE2 trap RVA into the tracker's LSE2 log.
+pub fn AotBgTracker.record_lse2(mut tracker: AotBgTracker, mod_key: u64, rva: u64) -> bool {
+    tracker.lse2.record(mod_key, rva)
+}
+
+/// Mark a module's background rebuild as started (`true`) or finished (`false`), keeping
+/// `in_flight_count` consistent.
+pub fn AotBgTracker.set_rebuild_in_flight(
+    mut tracker: AotBgTracker,
+    mod_key: u64,
+    in_flight: bool,
+) -> bool {
+    let .Some(idx) = tracker.mod_index.lookup(mod_key) else { return false }
+    let prev = tracker.modules[idx].rebuild_in_flight
+    if prev == in_flight {
+        return true
+    }
+    tracker.modules[idx].rebuild_in_flight = in_flight
+    if in_flight {
+        tracker.in_flight_count = std.u32.saturating_add(tracker.in_flight_count, 1u32)
+    } else if tracker.in_flight_count > 0u32 {
+        tracker.in_flight_count -= 1u32
+    }
+    true
+}
+
+/// Update a module's key and compiled RVA set after a rebuild completes (clearing
+/// `rebuild_in_flight`, incrementing `rebuilds_completed`, and re-keying `mod_index`
+/// if `new_key.id()` changed).
+pub fn AotBgTracker.complete_rebuild(
+    mut tracker: AotBgTracker,
+    old_mod_key: u64,
+    new_key: aot_format.AotKey,
+    compiled_rvas: [u32],
+    now_secs: u64,
+) -> bool {
+    let .Some(idx) = tracker.mod_index.lookup(old_mod_key) else { return false }
+    if tracker.modules[idx].rebuild_in_flight {
+        tracker.modules[idx].rebuild_in_flight = false
+        if tracker.in_flight_count > 0u32 {
+            tracker.in_flight_count -= 1u32
+        }
+    }
+    tracker.modules[idx].key = new_key
+    tracker.modules[idx].compiled_rvas = sort_dedup_u32(compiled_rvas)
+    tracker.modules[idx].last_rebuild_secs = now_secs
+    tracker.modules[idx].rebuilds_completed =
+        std.u64.saturating_add(tracker.modules[idx].rebuilds_completed, 1u64)
+    let new_mk = new_key.id()
+    if new_mk != old_mod_key {
+        let _ = tracker.mod_index.remove(old_mod_key)
+        tracker.mod_index.insert(new_mk, idx)
+    }
+    true
+}
+
+/// Flush all pending per-module `ProfileData` deltas (merging with existing on-disk
+/// `profile/*.tsv` via `merge_profile` and writing atomically via `save_profile_tsv_atomic`),
+/// plus dirty `RuntimeCallbackLog` and `RuntimeLse2Log` files under `cache_dir`.
+pub fn AotBgTracker.flush_all(
+    mut tracker: AotBgTracker,
+    cache_dir: str,
+    now_secs: u64,
+) -> BgFlushReport needs { std.sys.Fs } fails { AotCacheError } {
+    validate_cache_dir(cache_dir)?
+    let report = BgFlushReport {}
+    for i in 0u64..tracker.modules.len() {
+        if tracker.modules[i].pending_profile.is_empty() {
+            continue
+        }
+        let mname = tracker.modules[i].name.clone()
+        let ihash = tracker.modules[i].key.image_hash
+        let ppath = profile_path_for(cache_dir, mname, ihash)?
+        let merged = try_load_profile_tsv(ppath)?
+        if merge_profile(mut merged, tracker.modules[i].pending_profile) {
+            report.profiles_halved += 1u64
+        }
+        save_profile_tsv_atomic(ppath, merged)?
+        tracker.modules[i].pending_profile = ProfileData.new()
+        tracker.modules[i].last_dump_secs = now_secs
+        tracker.modules[i].profiles_dumped += 1u64
+        report.profiles_flushed += 1u64
+    }
+    if tracker.callbacks.is_dirty() {
+        report.callback_files_flushed = flush_runtime_callbacks(cache_dir, tracker.callbacks)?
+        tracker.callbacks.mark_clean()
+    }
+    if tracker.lse2.is_dirty() {
+        report.lse2_files_flushed = flush_runtime_lse2(cache_dir, tracker.lse2)?
+        tracker.lse2.mark_clean()
+    }
+    tracker.last_dump_tick_secs = now_secs
+    tracker.has_dumped = true
+    report
+}
+
+priv fn load_merged_module_profile(
+    cache_dir: str,
+    m: AotBgModule,
+) -> ProfileData needs { std.sys.Fs } fails { AotCacheError } {
+    let ppath = profile_path_for(cache_dir, m.name, m.key.image_hash)?
+    let merged = try_load_profile_tsv(ppath)?
+    if !m.pending_profile.is_empty() {
+        let _ = merge_profile(mut merged, m.pending_profile)
+    }
+    merged
+}
+
+/// Return `true` iff module `mod_key`'s combined on-disk + pending profile satisfies
+/// `stale_rebuild_needed` against its registered `compiled_rvas`.
+pub fn AotBgTracker.is_module_stale(
+    tracker: AotBgTracker,
+    cache_dir: str,
+    mod_key: u64,
+) -> bool needs { std.sys.Fs } fails { AotCacheError } {
+    let .Some(idx) = tracker.mod_index.lookup(mod_key) else { return false }
+    let merged = load_merged_module_profile(cache_dir, tracker.modules[idx])?
+    stale_rebuild_needed(merged, tracker.modules[idx].compiled_rvas.view_of())
+}
+
+/// Atomically save a rebuilt `.aot` image under `cache_dir` with `FLAG_VERIFY_PENDING`
+/// set, and evict prior stale `.aot` files sharing the same `(name, image_hash)`.
+/// Returns `(saved_path, evicted_count)`.
+pub fn save_bg_rebuilt_image(
+    cache_dir: str,
+    name: str,
+    key: aot_format.AotKey,
+    image: aot_format.Image,
+    max_file_bytes: u64,
+) -> (str, u64) needs { std.sys.Fs } fails { AotCacheError } {
+    let norm = normalize_module_name(name)
+    let store = AotStore.with_limit(cache_dir, max_file_bytes)?
+    let saved = store.save(norm, key, image, aot_format.FLAG_VERIFY_PENDING)?
+    let evicted = store.evict_stale(norm, key)?
+    (saved, evicted)
+}
+
+priv fn merge_persisted_hints_into_opts(
+    cache_dir: str,
+    name: str,
+    image_hash: [u64; 2],
+    mod_key: u64,
+    mut opts: PrewarmOptions,
+) needs { std.sys.Fs } fails { AotCacheError } {
+    let ppath = profile_path_for(cache_dir, name, image_hash)?
+    let prof = try_load_profile_tsv(ppath)?
+    for rva in prof.sorted_rvas() {
+        opts.profile_roots.push(rva)
+    }
+    let cbs = load_runtime_callbacks(cache_dir, mod_key)?
+    for rva in cbs {
+        opts.extra_callback_rvas.push(rva)
+    }
+    let lse2_rvas = load_runtime_lse2(cache_dir, mod_key)?
+    for rva in lse2_rvas {
+        opts.extra_lse2_strict_rvas.push(rva)
+    }
+}
+
+/// Rebuild a PE32+ module's `.aot` cache merging persisted `profile/*.tsv`,
+/// `callbacks/*.tsv`, and `lse2/*.lse2` under `cache_dir`, then save atomically with
+/// `FLAG_VERIFY_PENDING` set and evict older keys for the same `image_hash`.
+pub fn rebuild_module_atomic_pending(
+    cache_dir: str,
+    name: str,
+    pe_bytes: [u8],
+    layout: pe_image.Layout,
+    mapped_base: Option<u64>,
+    opts: PrewarmOptions,
+    mod_key_hint: u64,
+    max_file_bytes: u64,
+) -> (PrewarmResult, str, u64) needs { std.sys.Fs } fails { AotCacheError } {
+    let norm = normalize_module_name(name)
+    let pe = try {
+        pe_image.Pe.parse_with_layout(pe_bytes, layout)?
+    } catch {
+        e => fail .Pe(e)
+    }
+    let base = mapped_base ?? pe.headers.image_base
+    let ihash = compute_pe_image_hash(pe, base, opts.hash_mode)
+    let eff_opts = opts.clone()
+    let hint_key = if mod_key_hint != 0u64 {
+        mod_key_hint
+    } else {
+        module_key_for_pe(pe, mapped_base, eff_opts.jit, eff_opts.hash_mode, eff_opts.version_salt, eff_opts.lse2_digest).id()
+    }
+    merge_persisted_hints_into_opts(cache_dir, norm, ihash, hint_key, mut eff_opts)?
+    let no_extra: [u64; 0] = []
+    let res = prewarm_pe(norm, pe, mapped_base, no_extra, eff_opts)?
+    let (saved, evicted) = save_bg_rebuilt_image(cache_dir, res.name, res.key, res.image, max_file_bytes)?
+    res.flags = aot_format.FLAG_VERIFY_PENDING
+    (move res, saved, evicted)
+}
+
+/// Rebuild a raw code slice's `.aot` cache merging persisted `profile/*.tsv`,
+/// `callbacks/*.tsv`, and `lse2/*.lse2`, then save atomically with `FLAG_VERIFY_PENDING`.
+pub fn rebuild_code_atomic_pending(
+    cache_dir: str,
+    name: str,
+    code: [u8],
+    base_va: u64,
+    roots: [u64],
+    opts: PrewarmOptions,
+    mod_key_hint: u64,
+    max_file_bytes: u64,
+) -> (PrewarmResult, str, u64) needs { std.sys.Fs } fails { AotCacheError } {
+    let norm = normalize_module_name(name)
+    let base_key = module_key_for_code(code, base_va, opts.jit, opts.version_salt)
+    let hint_key = if mod_key_hint != 0u64 { mod_key_hint } else { base_key.id() }
+    let eff_opts = opts.clone()
+    merge_persisted_hints_into_opts(cache_dir, norm, base_key.image_hash, hint_key, mut eff_opts)?
+    let res = prewarm_code(norm, code, base_va, roots, eff_opts)?
+    let (saved, evicted) = save_bg_rebuilt_image(cache_dir, res.name, res.key, res.image, max_file_bytes)?
+    res.flags = aot_format.FLAG_VERIFY_PENDING
+    (move res, saved, evicted)
+}
+
+priv fn elapsed_since(now_secs: u64, then_secs: u64) -> u64 {
+    if now_secs >= then_secs { now_secs - then_secs } else { 0u64 }
+}
+
+/// Advance `tracker` to monotonic timestamp `now_secs`:
+/// 1. If `dump_interval_secs` has elapsed since `last_dump_tick_secs` (or
+///    `dump_interval_secs == 0`), flushes pending profiles, callbacks, and LSE2 logs.
+/// 2. If `delay_secs` has elapsed since `started_at_secs`, inspects registered modules
+///    via `stale_rebuild_needed` and collects up to `max_concurrent - in_flight_count`
+///    `BgRebuildRequest` items (reporting any excess in `rebuilds_skipped_limit`).
+pub fn step_bg_tick(
+    mut tracker: AotBgTracker,
+    cache_dir: str,
+    now_secs: u64,
+) -> BgTickResult needs { std.sys.Fs } fails { AotCacheError } {
+    let out = BgTickResult {}
+    let should_dump = tracker.config.dump_interval_secs == 0u64
+        || elapsed_since(now_secs, tracker.last_dump_tick_secs) >= tracker.config.dump_interval_secs
+    if should_dump {
+        out.flush_report = tracker.flush_all(cache_dir, now_secs)?
+        out.flushed = true
+    }
+    if elapsed_since(now_secs, tracker.started_at_secs) < tracker.config.delay_secs {
+        return out
+    }
+    let max_conc = if tracker.config.max_concurrent == 0u32 { 1u32 } else { tracker.config.max_concurrent }
+    let budget: u64 = if tracker.in_flight_count >= max_conc {
+        0u64
+    } else {
+        (max_conc - tracker.in_flight_count).to_u64()
+    }
+    for i in 0u64..tracker.modules.len() {
+        if tracker.modules[i].rebuild_in_flight {
+            continue
+        }
+        let merged = load_merged_module_profile(cache_dir, tracker.modules[i])?
+        if stale_rebuild_needed(merged, tracker.modules[i].compiled_rvas.view_of()) {
+            if out.stale_requests.len() < budget {
+                out.stale_requests.push(BgRebuildRequest {
+                    name: tracker.modules[i].name.clone()
+                    mod_key: tracker.modules[i].key.id()
+                    key: tracker.modules[i].key
+                    merged_profile_rvas: merged.sorted_rvas()
+                })
+            } else {
+                out.rebuilds_skipped_limit += 1u64
+            }
+        }
+    }
+    out
+}
+
+/// Like `step_bg_tick`, invoking `on_rebuild(req)` for each stale `BgRebuildRequest`.
+/// Whenever `on_rebuild` returns `.Some((new_key, image))`, saves the image atomically
+/// with `FLAG_VERIFY_PENDING`, evicts stale prior keys for the same `image_hash`, and
+/// updates `tracker`'s compiled RVAs and key.
+pub fn step_bg_tick_with_rebuild(
+    mut tracker: AotBgTracker,
+    cache_dir: str,
+    now_secs: u64,
+    on_rebuild: (BgRebuildRequest) -> Option<(aot_format.AotKey, aot_format.Image)> from { on_rebuild } fails E,
+) -> BgTickResult needs { std.sys.Fs } fails { AotCacheError, E } {
+    let out = step_bg_tick(mut tracker, cache_dir, now_secs)?
+    let max_bytes = tracker.config.max_file_bytes
+    for i in 0u64..out.stale_requests.len() {
+        let req = BgRebuildRequest {
+            name: out.stale_requests[i].name.clone()
+            mod_key: out.stale_requests[i].mod_key
+            key: out.stale_requests[i].key
+            merged_profile_rvas: out.stale_requests[i].merged_profile_rvas.clone()
+        }
+        let old_mk = req.mod_key
+        let mname = req.name.clone()
+        let _ = tracker.set_rebuild_in_flight(old_mk, true)
+        errdefer {
+            let _ = tracker.set_rebuild_in_flight(old_mk, false)
+        }
+        let built = on_rebuild(req)?
+        match move built {
+            .None => {
+                let _ = tracker.set_rebuild_in_flight(old_mk, false)
+            }
+            .Some((new_key, image)) => {
+                let new_rvas = compiled_rvas_from_image(image, new_key.image_base)
+                let (_, evicted) = save_bg_rebuilt_image(cache_dir, mname, new_key, image, max_bytes)?
+                let _ = tracker.complete_rebuild(old_mk, new_key, new_rvas.view_of(), now_secs)
+                out.rebuilds_saved += 1u64
+                out.stale_caches_evicted += evicted
+            }
+        }
+    }
+    out
+}
