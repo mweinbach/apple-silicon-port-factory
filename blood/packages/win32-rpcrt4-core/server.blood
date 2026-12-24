@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/{server,endpoint}.rs.
+// Wine 12.0-rc2 dlls/rpcrt4/rpc_server.c (Copyright 2001 Ove Kåven,
+// TransGaming Technologies, 2004 Filip Navara, 2006-2008 Robert Shearman for
+// CodeWeavers), rpc_epmap.c (Copyright 2002 Greg Turner, 2001 Ove Kåven,
+// TransGaming Technologies, 2008 Robert Shearman for CodeWeavers),
+// programs/rpcss/epmp.c (Copyright 2007 Robert Shearman for CodeWeavers),
+// include/wine/epm.idl (Copyright 2006 Robert Shearman for CodeWeavers), and
+// include/rpcdce.h (Copyright 2000 Francois Gouget).
+
+/// In-process `ncalrpc` server lifecycle (`server.rs`, 37 exports) and
+/// process-local endpoint mapper (`endpoint.rs`, 11 exports).
+namespace win32_rpcrt4_core
+
+priv const MAX_SRV_ENDPOINTS: u64 = 4096u64
+priv const MAX_EP_ENTRIES: u64 = 65536u64
+priv const MAX_EP_ANNOTATION: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Server lifecycle (`server.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn op_srv_inq_sock_buf(
+    mut st: Rpcrt4CoreState,
+    recv_ptr: u64,
+    send_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if recv_ptr == 0u64 || send_ptr == 0u64
+        || !outputs_ok(mut st, [(recv_ptr, 4u64), (send_ptr, 4u64)])
+    {
+        return RPC_S_INVALID_ARG
+    }
+    wr_u32(recv_ptr, 0u64, st.srv_sock_recv)
+    wr_u32(send_ptr, 0u64, st.srv_sock_send)
+    RPC_S_OK
+}
+
+priv fn op_srv_set_sock_buf(mut st: Rpcrt4CoreState, recv: u32, send: u32) -> i32 {
+    st.srv_sock_recv = recv
+    st.srv_sock_send = send
+    RPC_S_OK
+}
+
+priv fn op_srv_set_addr_change(mut st: Rpcrt4CoreState, cb: u64) -> i32 needs { Rpcrt4CoreHost } {
+    if cb != 0u64 && !Rpcrt4CoreHost.valid_callback(cb) { return RPC_S_INVALID_ARG }
+    st.srv_addr_change = cb
+    RPC_S_OK
+}
+
+priv fn op_srv_inq_addr_change(st: Rpcrt4CoreState) -> u64 needs { Rpcrt4CoreHost } {
+    let cb = st.srv_addr_change
+    if cb != 0u64 && !Rpcrt4CoreHost.valid_callback(cb) { return 0u64 }
+    cb
+}
+
+priv fn op_srv_register_forward(mut st: Rpcrt4CoreState, cb: u64) -> i32 needs { Rpcrt4CoreHost } {
+    if cb != 0u64 && !Rpcrt4CoreHost.valid_callback(cb) { return RPC_S_INVALID_ARG }
+    st.srv_forward_fn = cb
+    RPC_S_OK
+}
+
+priv fn srv_check_options(
+    mut st: Rpcrt4CoreState,
+    security: u64,
+    policy: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if security != 0u64 { return .Err(RPC_S_CANNOT_SUPPORT) }
+    if policy != 0u64 {
+        let sz = match ndr_rd_u32(mut st, policy, 0u64) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+        let eps = match ndr_rd_u32(mut st, policy, 4u64) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+        let nics = match ndr_rd_u32(mut st, policy, 8u64) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+        if sz != 12u32 { return .Err(RPC_S_INVALID_ARG) }
+        if eps != 0u32 || nics != 0u32 { return .Err(RPC_S_CANNOT_SUPPORT) }
+    }
+    .Ok(())
+}
+
+priv fn srv_register_peers(mut st: Rpcrt4CoreState, peers: Vec<RpcPeer>) -> Result<(), i32> {
+    let old_len = st.listeners.len()
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        let dup = for j in 0u64..st.listeners.len() {
+            if p.dynamic || eq_ascii_ci(st.listeners[j].endpoint, p.endpoint) {
+                break true
+            }
+        } else { false }
+        if dup { continue }
+        if st.listeners.len() >= MAX_SRV_ENDPOINTS {
+            while st.listeners.len() > old_len {
+                let _ = (try st.listeners.pop()).is_ok()
+            }
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        st.listeners.push(clone_peer(p))
+    }
+    .Ok(())
+}
+
+priv fn op_srv_use_endpoint(
+    mut st: Rpcrt4CoreState,
+    address_ptr: u64,
+    proto_ptr: u64,
+    ep_ptr: u64,
+    security: u64,
+    policy: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let proto = match read_rpc_text(mut st, proto_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if proto != "ncalrpc" { return protocol_classify(proto) }
+    if srv_check_options(mut st, security, policy) is .Err(e) { return e }
+    let address = match read_rpc_text(mut st, address_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let dynamic = ep_ptr == 0u64
+    let endpoint = if dynamic {
+        let g = guid_format_upper(new_uuid())
+        "LRPC-$g"
+    } else {
+        let name = match read_rpc_text(mut st, ep_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+        if name.is_empty() { return RPC_S_INVALID_ENDPOINT_FORMAT }
+        move name
+    }
+    let peer = match peer_local_new(address, endpoint, dynamic) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    match srv_register_peers(mut st, [move peer]) { .Ok(()) => RPC_S_OK, .Err(e) => e }
+}
+
+priv fn op_srv_use_all(
+    mut st: Rpcrt4CoreState,
+    security: u64,
+    policy: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if srv_check_options(mut st, security, policy) is .Err(e) { return e }
+    let g = guid_format_upper(new_uuid())
+    let peer = match peer_local_new("", "LRPC-$g", true) { .Ok(p) => move p, .Err(e) => return e }
+    match srv_register_peers(mut st, [move peer]) { .Ok(()) => RPC_S_OK, .Err(e) => e }
+}
+
+priv fn op_srv_use_if(
+    mut st: Rpcrt4CoreState,
+    has_proto: bool,
+    proto_ptr: u64,
+    spec: u64,
+    security: u64,
+    policy: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if has_proto {
+        let proto = match read_rpc_text(mut st, proto_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+        if proto != "ncalrpc" { return protocol_classify(proto) }
+    }
+    if srv_check_options(mut st, security, policy) is .Err(e) { return e }
+    if interface_from_spec(mut st, spec) is .Err(e) { return e }
+    let count = port_guest_mem.GuestMemSys.rd_u32(spec + 56u64).to_u64()
+    let entries = port_guest_mem.GuestMemSys.rd_u64(spec + 64u64)
+    if count == 0u64 { return RPC_S_NO_ENDPOINT_FOUND }
+    if count > MAX_SRV_ENDPOINTS || !is_accessible(mut st, entries, count * 16u64, false) {
+        return RPC_S_INVALID_ARG
+    }
+    let peers: Vec<RpcPeer> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let proto_va = port_guest_mem.GuestMemSys.rd_u64(entries + i * 16u64)
+        let addr_va = port_guest_mem.GuestMemSys.rd_u64(entries + i * 16u64 + 8u64)
+        let p = match read_rpc_text(mut st, proto_va, false) { .Ok(s) => move s, .Err(e) => return e }
+        if p != "ncalrpc" { continue }
+        let name = match read_rpc_text(mut st, addr_va, false) { .Ok(s) => move s, .Err(e) => return e }
+        if name.is_empty() { return RPC_S_INVALID_ENDPOINT_FORMAT }
+        match peer_local_new("", name, false) {
+            .Ok(peer) => peers.push(move peer)
+            .Err(e) => return e
+        }
+    }
+    if peers.is_empty() { return RPC_S_NO_ENDPOINT_FOUND }
+    match srv_register_peers(mut st, peers) { .Ok(()) => RPC_S_OK, .Err(e) => e }
+}
+
+/// True iff `st` is actively listening on a local endpoint matching `endpoint`.
+pub fn server_peer_available(st: Rpcrt4CoreState, endpoint: str) -> bool {
+    if !st.srv_running { return false }
+    for i in 0u64..st.listeners.len() {
+        if eq_ascii_ci(st.listeners[i].endpoint, endpoint) { return true }
+    }
+    false
+}
+
+priv fn op_srv_inq_bindings(
+    mut st: Rpcrt4CoreState,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    let n = st.listeners.len()
+    if n == 0u64 {
+        wr_u64(out_slot, 0u64, 0u64)
+        return RPC_S_NO_BINDINGS
+    }
+    if n >= NDR_LIMIT / 8u64 { return RPC_S_OUT_OF_MEMORY }
+    let data = rpc_alloc(mut st, 8u64 + 8u64 * n, true)
+    if data == 0u64 { return RPC_S_OUT_OF_MEMORY }
+    wr_u32(data, 0u64, n.to_u32())
+    for i in 0u64..n {
+        let p = clone_peer(st.listeners[i])
+        match Rpcrt4CoreHost.binding_local(p, false, UuidKey {}, .None) {
+            .Ok(h) => wr_u64(data, (i + 1u64) * 8u64, h)
+            .Err(e) => {
+                for j in 0u64..i {
+                    Rpcrt4CoreHost.binding_discard(port_guest_mem.GuestMemSys.rd_u64(data + (j + 1u64) * 8u64))
+                }
+                let _ = rpc_free(mut st, data)
+                return e
+            }
+        }
+    }
+    wr_u64(out_slot, 0u64, data)
+    RPC_S_OK
+}
+
+priv fn op_srv_listen(
+    mut st: Rpcrt4CoreState,
+    minimum: u32,
+    maximum: u32,
+    dont_wait: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if st.listeners.is_empty() { return RPC_S_NO_PROTSEQS_REGISTERED }
+    if st.srv_waiting { return RPC_S_ALREADY_LISTENING }
+    if maximum == 0u32 || maximum < minimum { return RPC_S_MAX_CALLS_TOO_SMALL }
+    st.srv_max_calls = maximum
+    st.srv_generation = wrap_add_u64(st.srv_generation, 1u64)
+    st.srv_running = true
+    st.srv_waiting = true
+    if dont_wait != 0u32 { RPC_S_OK } else { op_srv_wait(mut st) }
+}
+
+priv fn op_srv_wait(mut st: Rpcrt4CoreState) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !st.srv_waiting { return RPC_S_NOT_LISTENING }
+    let gen = st.srv_generation
+    if current_call_handle(st) != 0u64 { return RPC_S_CALL_IN_PROGRESS }
+    loop (iter: u64 = 0u64) {
+        if st.srv_generation != gen || !st.srv_waiting { return RPC_S_OK }
+        if !st.srv_running && st.srv_active == 0u32 {
+            st.srv_waiting = false
+            return RPC_S_OK
+        }
+        if !Rpcrt4CoreHost.wait_step_ms(100u32) {
+            return RPC_S_CANNOT_SUPPORT
+        }
+        if iter >= 100000u64 { return RPC_S_TIMEOUT }
+        continue(iter + 1u64)
+    }
+}
+
+priv fn op_srv_set_authz(mut st: Rpcrt4CoreState, cb: u64) -> i32 needs { Rpcrt4CoreHost } {
+    if cb != 0u64 && !Rpcrt4CoreHost.valid_callback(cb) { return RPC_S_INVALID_ARG }
+    st.srv_authorize = cb
+    RPC_S_OK
+}
+
+priv fn server_authorize(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    op: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if binding == 0u64 { return .Ok(()) }
+    let peer = match Rpcrt4CoreHost.binding_peer(binding) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    match Rpcrt4CoreHost.binding_get_auth(binding) {
+        .Ok(.Some(_)) => return .Err(RPC_S_CANNOT_SUPPORT)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    if !server_peer_available(st, peer.endpoint) { return .Err(RPC_S_SERVER_UNAVAILABLE) }
+    let cb = st.srv_authorize
+    if cb == 0u64 {
+        return if op == 4u32 { .Err(RPC_S_ACCESS_DENIED) } else { .Ok(()) }
+    }
+    if !Rpcrt4CoreHost.valid_callback(cb) { return .Err(RPC_S_ACCESS_DENIED) }
+    let obj = match Rpcrt4CoreHost.binding_object(binding) { .Ok(u) => u, .Err(e) => return .Err(e) }
+    let ep_copy = peer.endpoint.clone()
+    let incoming = match Rpcrt4CoreHost.binding_local(peer, true, obj, .None) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let status_va = scratch_alloc(mut st, 8u64)
+    if status_va == 0u64 {
+        Rpcrt4CoreHost.binding_discard(incoming)
+        return .Err(RPC_S_OUT_OF_MEMORY)
+    }
+    wr_u32(status_va, 0u64, RPC_S_ACCESS_DENIED.cast_unsigned())
+    let res = Rpcrt4CoreHost.call_guest8(cb, incoming, op.to_u64(), status_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let status = port_guest_mem.GuestMemSys.rd_u32(status_va).cast_signed()
+    scratch_free(mut st, status_va)
+    Rpcrt4CoreHost.binding_discard(incoming)
+    let ret_u32 = match res { .Some(v) => low_u32(v), .None => 0u32 }
+    if ret_u32 == 0u32 {
+        return .Err(if status == RPC_S_OK { RPC_S_ACCESS_DENIED } else { status })
+    }
+    match Rpcrt4CoreHost.binding_get_auth(binding) {
+        .Ok(.Some(_)) => return .Err(RPC_S_SERVER_UNAVAILABLE)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    if !server_peer_available(st, ep_copy) { return .Err(RPC_S_SERVER_UNAVAILABLE) }
+    .Ok(())
+}
+
+priv fn op_srv_is_listening(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if server_authorize(mut st, binding, 3u32) is .Err(e) { return e }
+    if st.srv_running { RPC_S_OK } else { RPC_S_NOT_LISTENING }
+}
+
+priv fn op_srv_stop(mut st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if server_authorize(mut st, binding, 4u32) is .Err(e) { return e }
+    if !st.srv_waiting { return RPC_S_NOT_LISTENING }
+    st.srv_running = false
+    RPC_S_OK
+}
+
+priv fn op_srv_inq_if_ids(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if server_authorize(mut st, binding, 0u32) is .Err(e) { return e }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    let ids = match Rpcrt4CoreHost.managers_interfaces() { .Ok(v) => move v, .Err(e) => return e }
+    let n = ids.len()
+    if n == 0u64 {
+        wr_u64(out_slot, 0u64, 0u64)
+        return RPC_S_NO_INTERFACES
+    }
+    if n >= NDR_LIMIT / 8u64 { return RPC_S_OUT_OF_MEMORY }
+    let data = rpc_alloc(mut st, 8u64 + 8u64 * n, true)
+    if data == 0u64 { return RPC_S_OUT_OF_MEMORY }
+    wr_u32(data, 0u64, n.to_u32())
+    for i in 0u64..n {
+        let item = rpc_alloc(mut st, 20u64, false)
+        if item == 0u64 {
+            for j in 0u64..i {
+                let _ = rpc_free(mut st, port_guest_mem.GuestMemSys.rd_u64(data + (j + 1u64) * 8u64))
+            }
+            let _ = rpc_free(mut st, data)
+            return RPC_S_OUT_OF_MEMORY
+        }
+        wr_ifid(item, 0u64, ids[i])
+        wr_u64(data, (i + 1u64) * 8u64, item)
+    }
+    wr_u64(out_slot, 0u64, data)
+    RPC_S_OK
+}
+
+priv fn op_srv_inq_stats(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if server_authorize(mut st, binding, 2u32) is .Err(e) { return e }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    let data = rpc_alloc(mut st, 20u64, false)
+    if data == 0u64 { return RPC_S_OUT_OF_MEMORY }
+    wr_u32(data, 0u64, 4u32)
+    wr_u32(data, 4u64, st.srv_stats[0])
+    wr_u32(data, 8u64, st.srv_stats[1])
+    wr_u32(data, 12u64, st.srv_stats[2])
+    wr_u32(data, 16u64, st.srv_stats[3])
+    wr_u64(out_slot, 0u64, data)
+    RPC_S_OK
+}
+
+priv fn teb_stack_capacity() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u64 }
+    let .Some(b_va) = chk_add(teb, win32_abi_core.TEB_STACK_BASE) else { return 0u64 }
+    let .Some(l_va) = chk_add(teb, win32_abi_core.TEB_STACK_LIMIT) else { return 0u64 }
+    if !span_plausible(b_va, 8u64) || !span_plausible(l_va, 8u64) { return 0u64 }
+    let top = port_guest_mem.GuestMemSys.rd_u64(b_va)
+    let low = port_guest_mem.GuestMemSys.rd_u64(l_va)
+    sat_sub(top, low)
+}
+
+priv fn op_srv_set_stack_size(mut st: Rpcrt4CoreState, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bytes.to_u64() > teb_stack_capacity() { return RPC_S_CANNOT_SUPPORT }
+    st.srv_stack = bytes.to_u64()
+    RPC_S_OK
+}
+
+priv fn op_srv_enable_cleanup(mut st: Rpcrt4CoreState) -> i32 needs { Rpcrt4CoreHost } {
+    st.srv_idle_cleanup = true
+    Rpcrt4CoreHost.binding_trim()
+    RPC_S_OK
+}
+
+/// Admit an incoming local RPC call to `endpoint` (updates counters).
+pub fn server_enter_call(mut st: Rpcrt4CoreState, endpoint: str) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    let cap = teb_stack_capacity()
+    if !server_peer_available(st, endpoint) { return .Err(RPC_S_SERVER_UNAVAILABLE) }
+    if st.srv_active >= st.srv_max_calls { return .Err(RPC_S_SERVER_TOO_BUSY) }
+    if cap < st.srv_stack { return .Err(RPC_S_CANNOT_SUPPORT) }
+    st.srv_active = wrap_add_u32(st.srv_active, 1u32)
+    st.srv_stats = [
+        wrap_add_u32(st.srv_stats[0], 1u32),
+        wrap_add_u32(st.srv_stats[1], 1u32),
+        wrap_add_u32(st.srv_stats[2], 1u32),
+        wrap_add_u32(st.srv_stats[3], 1u32),
+    ]
+    .Ok(())
+}
+
+/// Record reply packets for an admitted server call.
+pub fn server_call_replied(mut st: Rpcrt4CoreState) {
+    st.srv_stats = [
+        st.srv_stats[0],
+        st.srv_stats[1],
+        wrap_add_u32(st.srv_stats[2], 1u32),
+        wrap_add_u32(st.srv_stats[3], 1u32),
+    ]
+}
+
+/// Leave an admitted server call.
+pub fn server_leave_call(mut st: Rpcrt4CoreState) needs { Rpcrt4CoreHost } {
+    if st.srv_active > 0u32 { st.srv_active -= 1u32 }
+    if st.srv_active == 0u32 && st.srv_idle_cleanup {
+        Rpcrt4CoreHost.binding_trim()
+    }
+}
+
+/// Return the currently registered forward callback (0 if invalid/unset).
+pub fn server_forward_function(st: Rpcrt4CoreState) -> u64 needs { Rpcrt4CoreHost } {
+    let cb = st.srv_forward_fn
+    if cb != 0u64 && !Rpcrt4CoreHost.valid_callback(cb) { 0u64 } else { cb }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint mapper (`endpoint.rs`, 11 exports)
+// ---------------------------------------------------------------------------
+
+priv fn ep_read_vector(mut st: Rpcrt4CoreState, input: u64) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let count = match ndr_rd_u32(mut st, input, 0u64) { .Ok(v) => v.to_u64(), .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+    if count > MAX_EP_ENTRIES || !is_accessible(mut st, input, (count + 1u64) * 8u64, false) {
+        return .Err(RPC_S_INVALID_ARG)
+    }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 1u64..=count {
+        out.push(port_guest_mem.GuestMemSys.rd_u64(input + i * 8u64))
+    }
+    .Ok(move out)
+}
+
+priv fn clone_ep_entry(e: EpEntry) -> EpEntry {
+    EpEntry {
+        iface: e.iface
+        object: e.object
+        peer: clone_peer(e.peer)
+        annotation: e.annotation.clone()
+    }
+}
+
+priv fn truncate_ep_annotation(text: str) -> str {
+    if text.len() < MAX_EP_ANNOTATION { return text.clone() }
+    let end = text.floor_char_boundary(MAX_EP_ANNOTATION - 1u64)
+    text[0u64..end].clone()
+}
+
+priv fn op_ep_change(
+    mut st: Rpcrt4CoreState,
+    spec: u64,
+    bindings_ptr: u64,
+    objects_ptr: u64,
+    ann_ptr: u64,
+    action: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    // action: 0 = Replace, 1 = Append, 2 = Remove
+    let iface = match interface_from_spec(mut st, spec) { .Ok(v) => v, .Err(e) => return e }
+    let handles = match ep_read_vector(mut st, bindings_ptr) { .Ok(v) => move v, .Err(e) => return e }
+    let obj_ptrs: Vec<u64> = if objects_ptr == 0u64 {
+        [0u64]
+    } else {
+        match ep_read_vector(mut st, objects_ptr) { .Ok(v) => move v, .Err(e) => return e }
+    }
+    let .Some(prod) = chk_mul(handles.len(), obj_ptrs.len()) else { return RPC_S_OUT_OF_MEMORY }
+    if prod > MAX_EP_ENTRIES { return RPC_S_OUT_OF_MEMORY }
+    let ids: Vec<UuidKey> = []
+    let id_set: Set<UuidKey> = Set.new()
+    for i in 0u64..obj_ptrs.len() {
+        let .Some(u) = uuid_input(mut st, obj_ptrs[i]) else { return RPC_S_INVALID_ARG }
+        if id_set.insert(u) { ids.push(u) }
+    }
+    let ann_raw = match read_rpc_text(mut st, ann_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let ann = truncate_ep_annotation(ann_raw)
+    let peers: Vec<RpcPeer> = []
+    let key_set: Set<str> = Set.new()
+    for i in 0u64..handles.len() {
+        let peer = match Rpcrt4CoreHost.binding_peer(handles[i]) { .Ok(p) => move p, .Err(e) => return e }
+        if peer.endpoint.is_empty() { return EPT_S_INVALID_ENTRY }
+        let k = ascii_lower_str(peer.endpoint)
+        if key_set.insert(move k) { peers.push(move peer) }
+    }
+    if peers.is_empty() || ids.is_empty() { return RPC_S_OK }
+    if action == 2u32 {
+        let found: Set<str> = Set.new()
+        let need = peers.len() * ids.len()
+        for i in 0u64..st.ep_entries.len() {
+            let e = st.ep_entries[i]
+            if e.iface == iface && id_set.contains(e.object) {
+                let k = ascii_lower_str(e.peer.endpoint)
+                if key_set.contains(k) {
+                    let _ = found.insert("${e.object.lo}:${e.object.hi}:$k")
+                }
+            }
+        }
+        if found.len() != need { return EPT_S_NOT_REGISTERED }
+        let kept: Vec<EpEntry> = []
+        let old = std.mem.take(mut st.ep_entries)
+        for i in 0u64..old.len() {
+            let e = old[i]
+            let drop_it = e.iface == iface && id_set.contains(e.object)
+                && key_set.contains(ascii_lower_str(e.peer.endpoint))
+            if !drop_it { kept.push(clone_ep_entry(e)) }
+        }
+        st.ep_entries = move kept
+        return RPC_S_OK
+    }
+    let retained: Vec<EpEntry> = []
+    for i in 0u64..st.ep_entries.len() {
+        let e = st.ep_entries[i]
+        let rep = e.iface == iface && id_set.contains(e.object)
+            && (action == 0u32 || key_set.contains(ascii_lower_str(e.peer.endpoint)))
+        if !rep { retained.push(clone_ep_entry(e)) }
+    }
+    let add_n = ids.len() * peers.len()
+    if retained.len() + add_n > MAX_EP_ENTRIES { return RPC_S_OUT_OF_MEMORY }
+    for i in 0u64..ids.len() {
+        for j in 0u64..peers.len() {
+            retained.push(EpEntry {
+                iface
+                object: ids[i]
+                peer: clone_peer(peers[j])
+                annotation: ann.clone()
+            })
+        }
+    }
+    st.ep_entries = move retained
+    RPC_S_OK
+}
+
+priv fn op_ep_resolve(
+    mut st: Rpcrt4CoreState,
+    handle: u64,
+    spec: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let peer = match Rpcrt4CoreHost.binding_peer(handle) { .Ok(p) => move p, .Err(e) => return e }
+    if !peer.endpoint.is_empty() { return RPC_S_OK }
+    let req = match interface_from_spec(mut st, spec) { .Ok(v) => v, .Err(e) => return e }
+    let obj = match Rpcrt4CoreHost.binding_object(handle) { .Ok(v) => v, .Err(e) => return e }
+    for i in 0u64..st.ep_entries.len() {
+        let e = st.ep_entries[i]
+        if e.object == obj && interface_matches(e.iface, req, 2u32) {
+            return match Rpcrt4CoreHost.binding_resolve(handle, obj, e.peer.endpoint) {
+                .Ok(()) => RPC_S_OK
+                .Err(err) => err
+            }
+        }
+    }
+    EPT_S_NOT_REGISTERED
+}
+
+priv fn ep_local_mapper(handle: u64) -> Result<(), i32> needs { Rpcrt4CoreHost } {
+    if handle != 0u64 {
+        if Rpcrt4CoreHost.binding_peer(handle) is .Err(e) { return .Err(e) }
+        match Rpcrt4CoreHost.binding_get_auth(handle) {
+            .Ok(.Some(_)) => return .Err(RPC_S_CANNOT_SUPPORT)
+            .Ok(.None) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn op_ep_mgmt_unregister(
+    mut st: Rpcrt4CoreState,
+    mapper: u64,
+    if_ptr: u64,
+    handle: u64,
+    obj_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ep_local_mapper(mapper) is .Err(e) { return e }
+    let id = match ndr_rd_ifid(mut st, if_ptr, 0u64) { .Ok(v) => v, .Err(_) => return RPC_S_INVALID_ARG }
+    let peer = match Rpcrt4CoreHost.binding_peer(handle) { .Ok(p) => move p, .Err(e) => return e }
+    let .Some(obj) = uuid_input(mut st, obj_ptr) else { return RPC_S_INVALID_ARG }
+    let old_len = st.ep_entries.len()
+    let kept: Vec<EpEntry> = []
+    let old = std.mem.take(mut st.ep_entries)
+    for i in 0u64..old.len() {
+        let e = old[i]
+        let drop_it = e.iface == id && e.object == obj && eq_ascii_ci(e.peer.endpoint, peer.endpoint)
+        if !drop_it { kept.push(clone_ep_entry(e)) }
+    }
+    let removed = kept.len() != old_len
+    st.ep_entries = move kept
+    if removed { RPC_S_OK } else { EPT_S_NOT_REGISTERED }
+}
+
+priv fn op_ep_inq_begin(
+    mut st: Rpcrt4CoreState,
+    mapper: u64,
+    kind: u32,
+    if_ptr: u64,
+    option: u32,
+    obj_ptr: u64,
+    out_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ep_local_mapper(mapper) is .Err(e) { return e }
+    if kind > 3u32 || !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    let filter_if: Option<IfIdKey> = if (kind & 1u32) != 0u32 {
+        if option < 1u32 || option > 5u32 { return RPC_S_INVALID_VERS_OPTION }
+        match ndr_rd_ifid(mut st, if_ptr, 0u64) { .Ok(v) => .Some(v), .Err(_) => return RPC_S_INVALID_ARG }
+    } else {
+        .None
+    }
+    let filter_obj: Option<UuidKey> = if (kind & 2u32) != 0u32 {
+        match uuid_input(mut st, obj_ptr) { .Some(v) => .Some(v), .None => return RPC_S_INVALID_ARG }
+    } else {
+        .None
+    }
+    let entries: Vec<EpEntry> = []
+    for i in 0u64..st.ep_entries.len() {
+        let e = st.ep_entries[i]
+        let ok_if = match filter_if { .Some(fid) => interface_matches(e.iface, fid, option), .None => true }
+        let ok_obj = match filter_obj { .Some(fo) => e.object == fo, .None => true }
+        if ok_if && ok_obj { entries.push(clone_ep_entry(e)) }
+    }
+    let .Some(next) = chk_add_u32(st.ep_next, 1u32) else { return RPC_S_OUT_OF_MEMORY }
+    let id = EP_INQUIRY_PREFIX | next.to_u64()
+    st.ep_next = next
+    st.ep_inquiries.insert(id, EpInquiry { entries: move entries, pos: 0u64 })
+    wr_u64(out_slot, 0u64, id)
+    RPC_S_OK
+}
+
+priv fn op_ep_inq_next(
+    mut st: Rpcrt4CoreState,
+    id: u64,
+    if_out: u64,
+    handle_out: u64,
+    obj_out: u64,
+    ann_out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !outputs_ok(mut st, [(if_out, 20u64), (handle_out, 8u64), (obj_out, 16u64), (ann_out, 8u64)]) {
+        return RPC_S_INVALID_ARG
+    }
+    let .Some(inq) = st.ep_inquiries.remove(id) else { return RPC_S_INVALID_ARG }
+    if inq.pos >= inq.entries.len() {
+        st.ep_inquiries.insert(id, move inq)
+        return RPC_X_NO_MORE_ENTRIES
+    }
+    let entry = clone_ep_entry(inq.entries[inq.pos])
+    let allocated = 0u64
+    if ann_out != 0u64 {
+        let tmp_slot = scratch_alloc(mut st, 8u64)
+        if tmp_slot == 0u64 {
+            st.ep_inquiries.insert(id, move inq)
+            return RPC_S_OUT_OF_MEMORY
+        }
+        let s = put_rpc_str(mut st, tmp_slot, entry.annotation, wide)
+        allocated = port_guest_mem.GuestMemSys.rd_u64(tmp_slot)
+        scratch_free(mut st, tmp_slot)
+        if s != RPC_S_OK {
+            st.ep_inquiries.insert(id, move inq)
+            return s
+        }
+    }
+    if handle_out != 0u64 {
+        match Rpcrt4CoreHost.binding_local(clone_peer(entry.peer), false, UuidKey {}, .None) {
+            .Ok(h) => wr_u64(handle_out, 0u64, h)
+            .Err(e) => {
+                if allocated != 0u64 { let _ = rpc_free(mut st, allocated) }
+                st.ep_inquiries.insert(id, move inq)
+                return e
+            }
+        }
+    }
+    if if_out != 0u64 { wr_ifid(if_out, 0u64, entry.iface) }
+    if obj_out != 0u64 { wr_uuid(obj_out, 0u64, entry.object) }
+    if ann_out != 0u64 { wr_u64(ann_out, 0u64, allocated) }
+    inq.pos += 1u64
+    st.ep_inquiries.insert(id, move inq)
+    RPC_S_OK
+}
+
+priv fn op_ep_inq_done(
+    mut st: Rpcrt4CoreState,
+    slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
+        return RPC_S_INVALID_ARG
+    }
+    let id = port_guest_mem.GuestMemSys.rd_u64(slot)
+    if st.ep_inquiries.remove(id).is_none() { return RPC_S_INVALID_ARG }
+    wr_u64(slot, 0u64, 0u64)
+    RPC_S_OK
+}

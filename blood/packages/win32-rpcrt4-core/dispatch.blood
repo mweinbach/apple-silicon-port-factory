@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs. Wine 12.0-rc2
+// dlls/rpcrt4/rpcrt4.spec (Copyright 2000 Huw D M Davies for CodeWeavers,
+// 2001 Ove Kåven, TransGaming Technologies; see THIRD_PARTY_NOTICES.md).
+
+/// Export catalog, `DllRegistry` registration (`201` `.FnPtr` + `1` `.DataPtr`
+/// `NdrTypeFlags` = `202` `rpcrt4.dll` exports), VA/token helpers, and
+/// range-split Win64 ABI dispatch (`<= 64` arms per `match`).
+namespace win32_rpcrt4_core
+
+/// Number of locally dispatched `.FnPtr` exports (`0..201`).
+pub const EXPORT_COUNT: u64 = 201u64
+/// Total `rpcrt4.dll` entries registered by `register_all` (`201` `.FnPtr` + `1` `.DataPtr`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT
+/// Exclusive upper bound of the exported `.FnPtr` synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+// Named slot indices referenced by internal helpers (matches sorted LOCAL_EXPORT_NAMES).
+priv const SLOT_CSTUB_CONNECT: u32 = 0u32
+priv const SLOT_CSTUB_DEBUG_QI: u32 = 1u32
+priv const SLOT_CSTUB_DEBUG_RELEASE: u32 = 2u32
+priv const SLOT_CSTUB_DISCONNECT: u32 = 3u32
+priv const SLOT_CSTUB_INVOKE: u32 = 4u32
+priv const SLOT_IUNKNOWN_ADDREF_PROXY: u32 = 7u32
+priv const SLOT_IUNKNOWN_QI_PROXY: u32 = 8u32
+priv const SLOT_IUNKNOWN_RELEASE_PROXY: u32 = 9u32
+priv const SLOT_NDR_GET_PARTIAL_BUFFER: u32 = 64u32
+priv const SLOT_NDR_GET_PIPE_BUFFER: u32 = 65u32
+priv const SLOT_NDR_IS_APP_DONE_WITH_PIPES: u32 = 72u32
+priv const SLOT_NDR_MARK_NEXT_ACTIVE_PIPE: u32 = 74u32
+priv const SLOT_NDR_OLE_ALLOCATE: u32 = 77u32
+priv const SLOT_NDR_OLE_FREE: u32 = 78u32
+priv const SLOT_NDR_PIPE_PULL: u32 = 80u32
+priv const SLOT_NDR_PIPE_PUSH: u32 = 81u32
+priv const SLOT_NDR_PIPE_SEND_RECEIVE: u32 = 82u32
+priv const SLOT_NDR_PIPES_INITIALIZE: u32 = 83u32
+priv const SLOT_NDR_RPC_SS_DEFAULT_ALLOCATE: u32 = 85u32
+priv const SLOT_NDR_RPC_SS_DEFAULT_FREE: u32 = 86u32
+priv const SLOT_NDR_STUB_CALL: u32 = 94u32
+priv const SLOT_NDR_STUB_CALL2: u32 = 95u32
+priv const SLOT_NDR_STUB_FWD: u32 = 96u32
+
+/// Exact sorted names of the 201 locally dispatched `rpcrt4.dll` `.FnPtr` exports.
+pub const LOCAL_EXPORT_NAMES: [str; 201] = [
+    "CStdStubBuffer_Connect"
+    "CStdStubBuffer_DebugServerQueryInterface"
+    "CStdStubBuffer_DebugServerRelease"
+    "CStdStubBuffer_Disconnect"
+    "CStdStubBuffer_Invoke"
+    "CreateProxyFromTypeInfo"
+    "CreateStubFromTypeInfo"
+    "IUnknown_AddRef_Proxy"
+    "IUnknown_QueryInterface_Proxy"
+    "IUnknown_Release_Proxy"
+    "I_RpcAllocate"
+    "I_RpcBCacheAllocate"
+    "I_RpcBCacheFree"
+    "I_RpcBindingInqConnId"
+    "I_RpcBindingInqWireIdForSnego"
+    "I_RpcBindingIsClientLocal"
+    "I_RpcConnectionInqSockBuffSize"
+    "I_RpcConnectionSetSockBuffSize"
+    "I_RpcExceptionFilter"
+    "I_RpcFree"
+    "I_RpcGetCurrentCallHandle"
+    "I_RpcGetExtendedError"
+    "I_RpcLogEvent"
+    "I_RpcNsInterfaceExported"
+    "I_RpcNsInterfaceUnexported"
+    "I_RpcPauseExecution"
+    "I_RpcServerInqAddressChangeFn"
+    "I_RpcServerInqLocalConnAddress"
+    "I_RpcServerInqTransportType"
+    "I_RpcServerRegisterForwardFunction"
+    "I_RpcServerSetAddressChangeFn"
+    "I_RpcServerStartListening"
+    "I_RpcServerStopListening"
+    "I_RpcServerUseProtseq2A"
+    "I_RpcServerUseProtseq2W"
+    "I_RpcServerUseProtseqEp2A"
+    "I_RpcServerUseProtseqEp2W"
+    "I_RpcSsDontSerializeContext"
+    "I_RpcSystemFunction001"
+    "I_RpcTurnOnEEInfoPropagation"
+    "NDRCContextBinding"
+    "NDRCContextMarshall"
+    "NDRCContextUnmarshall"
+    "NDRSContextMarshall"
+    "NDRSContextMarshall2"
+    "NDRSContextMarshallEx"
+    "NDRSContextUnmarshall"
+    "NDRSContextUnmarshall2"
+    "NDRSContextUnmarshallEx"
+    "Ndr64AsyncClientCall"
+    "NdrAsyncClientCall"
+    "NdrAsyncServerCall"
+    "NdrAsyncStubCall"
+    "NdrCStdStubBuffer2_Release"
+    "NdrCStdStubBuffer_Release"
+    "NdrClientCall2"
+    "NdrClientCall3"
+    "NdrClientContextMarshall"
+    "NdrClientContextUnmarshall"
+    "NdrContextHandleInitialize"
+    "NdrContextHandleSize"
+    "NdrDcomAsyncClientCall"
+    "NdrDcomAsyncStubCall"
+    "NdrDllGetClassObject"
+    "NdrGetPartialBuffer"
+    "NdrGetPipeBuffer"
+    "NdrGetTypeFlags"
+    "NdrInterfacePointerBufferSize"
+    "NdrInterfacePointerFree"
+    "NdrInterfacePointerMarshall"
+    "NdrInterfacePointerMemorySize"
+    "NdrInterfacePointerUnmarshall"
+    "NdrIsAppDoneWithPipes"
+    "NdrMapCommAndFaultStatus"
+    "NdrMarkNextActivePipe"
+    "NdrNsGetBuffer"
+    "NdrNsSendReceive"
+    "NdrOleAllocate"
+    "NdrOleFree"
+    "NdrOutInit"
+    "NdrPipePull"
+    "NdrPipePush"
+    "NdrPipeSendReceive"
+    "NdrPipesInitialize"
+    "NdrProxyErrorHandler"
+    "NdrRpcSsDefaultAllocate"
+    "NdrRpcSsDefaultFree"
+    "NdrServerCall"
+    "NdrServerCall2"
+    "NdrServerCallAll"
+    "NdrServerContextMarshall"
+    "NdrServerContextNewMarshall"
+    "NdrServerContextNewUnmarshall"
+    "NdrServerContextUnmarshall"
+    "NdrStubCall"
+    "NdrStubCall2"
+    "NdrStubForwardingFunction"
+    "NdrUnmarshallBasetypeInline"
+    "NdrpClientCall2"
+    "NdrpMemoryIncrement"
+    "RpcBindingInqAuthClientA"
+    "RpcBindingInqAuthClientExA"
+    "RpcBindingInqAuthClientExW"
+    "RpcBindingInqAuthClientW"
+    "RpcBindingInqAuthInfoA"
+    "RpcBindingInqAuthInfoExA"
+    "RpcBindingInqAuthInfoExW"
+    "RpcBindingInqAuthInfoW"
+    "RpcBindingSetAuthInfoA"
+    "RpcBindingSetAuthInfoExA"
+    "RpcBindingSetAuthInfoExW"
+    "RpcBindingSetAuthInfoW"
+    "RpcCancelThread"
+    "RpcCancelThreadEx"
+    "RpcCertGeneratePrincipalNameA"
+    "RpcCertGeneratePrincipalNameW"
+    "RpcEpRegisterA"
+    "RpcEpRegisterNoReplaceA"
+    "RpcEpRegisterNoReplaceW"
+    "RpcEpRegisterW"
+    "RpcEpResolveBinding"
+    "RpcEpUnregister"
+    "RpcErrorAddRecord"
+    "RpcErrorClearInformation"
+    "RpcErrorEndEnumeration"
+    "RpcErrorGetNextRecord"
+    "RpcErrorGetNumberOfRecords"
+    "RpcErrorLoadErrorInfo"
+    "RpcErrorNumberOfRecords"
+    "RpcErrorResetEnumeration"
+    "RpcErrorSaveErrorInfo"
+    "RpcErrorStartEnumeration"
+    "RpcExceptionFilter"
+    "RpcFreeAuthorizationContext"
+    "RpcIfIdVectorFree"
+    "RpcIfInqId"
+    "RpcImpersonateClient"
+    "RpcMgmtEnableIdleCleanup"
+    "RpcMgmtEpEltInqBegin"
+    "RpcMgmtEpEltInqDone"
+    "RpcMgmtEpEltInqNextA"
+    "RpcMgmtEpEltInqNextW"
+    "RpcMgmtEpUnregister"
+    "RpcMgmtInqDefaultProtectLevel"
+    "RpcMgmtInqIfIds"
+    "RpcMgmtInqServerPrincNameA"
+    "RpcMgmtInqServerPrincNameW"
+    "RpcMgmtInqStats"
+    "RpcMgmtIsServerListening"
+    "RpcMgmtSetAuthorizationFn"
+    "RpcMgmtSetCancelTimeout"
+    "RpcMgmtSetServerStackSize"
+    "RpcMgmtStatsVectorFree"
+    "RpcMgmtStopServerListening"
+    "RpcMgmtWaitServerListen"
+    "RpcObjectInqType"
+    "RpcObjectSetInqFn"
+    "RpcObjectSetType"
+    "RpcProtseqVectorFreeA"
+    "RpcProtseqVectorFreeW"
+    "RpcRaiseException"
+    "RpcRevertToSelf"
+    "RpcRevertToSelfEx"
+    "RpcServerInqBindings"
+    "RpcServerInqCallAttributesA"
+    "RpcServerInqCallAttributesW"
+    "RpcServerInqDefaultPrincNameA"
+    "RpcServerInqDefaultPrincNameW"
+    "RpcServerListen"
+    "RpcServerRegisterAuthInfoA"
+    "RpcServerRegisterAuthInfoW"
+    "RpcServerTestCancel"
+    "RpcServerUseAllProtseqs"
+    "RpcServerUseAllProtseqsEx"
+    "RpcServerUseAllProtseqsIf"
+    "RpcServerUseAllProtseqsIfEx"
+    "RpcServerUseProtseqA"
+    "RpcServerUseProtseqEpA"
+    "RpcServerUseProtseqEpExA"
+    "RpcServerUseProtseqEpExW"
+    "RpcServerUseProtseqEpW"
+    "RpcServerUseProtseqExA"
+    "RpcServerUseProtseqExW"
+    "RpcServerUseProtseqIfA"
+    "RpcServerUseProtseqIfExA"
+    "RpcServerUseProtseqIfExW"
+    "RpcServerUseProtseqIfW"
+    "RpcServerUseProtseqW"
+    "RpcServerYield"
+    "RpcSmDestroyClientContext"
+    "RpcSsContextLockExclusive"
+    "RpcSsContextLockShared"
+    "RpcSsDestroyClientContext"
+    "RpcSsDontSerializeContext"
+    "RpcSsGetContextBinding"
+    "RpcStringFreeA"
+    "RpcStringFreeW"
+    "RpcTestCancel"
+    "RpcUserFree"
+    "UuidToStringA"
+    "UuidToStringW"
+]
+
+/// Return the exact symbol name for exported slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(LOCAL_EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the exported slot `id` (`0..EXPORT_COUNT`) for a symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if LOCAL_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for exported slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its exported slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode an internal callback VA relative to `(base, stride)` back into its ID (`0..INTERNAL_COUNT`).
+pub fn internal_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    let .Some(ibase) = chk_add(base, 0x0001_0000u64) else { return .None }
+    if base == 0u64 || stride == 0u64 || va < ibase { return .None }
+    let delta = va - ibase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= INTERNAL_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid aligned default exported dispatch token or internal callback VA.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff `va` is a valid aligned default internal callback VA (`[INTERNAL_BASE, INTERNAL_END)`).
+pub fn is_internal_va(va: u64) -> bool {
+    internal_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(RPCRT4_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(RPCRT4_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Register all 201 `.FnPtr` exports on `rpcrt4.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// preserving any already-registered direct concrete entry via `reg.contains_direct`.
+/// Call `register_data_exports` or `register_all` to also register `NdrTypeFlags`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Validate `(base, stride)` and register all 201 `.FnPtr` exports on `rpcrt4.dll`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = chk_mul(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if chk_add(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = LOCAL_EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(RPCRT4_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Ensure `.DataPtr` globals (`NdrTypeFlags`) are allocated and register them on `rpcrt4.dll`.
+pub fn register_data_exports(
+    mut st: Rpcrt4CoreState,
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    let stats = RegisterStats {}
+    let items = ensure_data_exports(mut st)
+    for i in 0u64..items.len() {
+        let d = items[i]
+        if has_direct_concrete(reg, d.name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(d.dll, .Name(d.name.clone()), .DataPtr(d.va))
+            stats.data_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all 201 `.FnPtr` exports plus the `1` `.DataPtr` export (`NdrTypeFlags`).
+pub fn register_all(
+    mut st: Rpcrt4CoreState,
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    let s1 = register_exports(mut reg)
+    let s2 = register_data_exports(mut st, mut reg)
+    RegisterStats {
+        fn_added: s1.fn_added + s2.fn_added
+        data_added: s1.data_added + s2.data_added
+        fwd_added: s1.fwd_added + s2.fwd_added
+        skipped_existing: s1.skipped_existing + s2.skipped_existing
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked-exception dispatch adapters
+// ---------------------------------------------------------------------------
+
+priv fn chk_unit(mut st: Rpcrt4CoreState, id: u32, r: Result<(), i32>) -> u64 needs { Rpcrt4CoreHost } {
+    if r is .Err(code) { raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), code) }
+    0u64
+}
+
+priv fn chk_u64(mut st: Rpcrt4CoreState, id: u32, r: Result<u64, i32>) -> u64 needs { Rpcrt4CoreHost } {
+    match r {
+        .Ok(v) => v
+        .Err(code) => {
+            raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), code)
+            0u64
+        }
+    }
+}
+
+priv fn chk_u32(mut st: Rpcrt4CoreState, id: u32, r: Result<u32, i32>) -> u64 needs { Rpcrt4CoreHost } {
+    match r {
+        .Ok(v) => v.to_u64()
+        .Err(code) => {
+            raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), code)
+            0u64
+        }
+    }
+}
+
+priv fn chk_i32(mut st: Rpcrt4CoreState, id: u32, r: Result<i32, i32>) -> u64 needs { Rpcrt4CoreHost } {
+    match r {
+        .Ok(v) => i32_rax(v)
+        .Err(code) => {
+            raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), code)
+            0u64
+        }
+    }
+}
+
+priv fn run_local_server_scratch(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    msg: u64,
+    is_async: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let pva = scratch_alloc(mut st, 4u64)
+    if pva == 0u64 {
+        raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), RPC_S_OUT_OF_MEMORY)
+        return 0u64
+    }
+    wr_u32(pva, 0u64, 0u32)
+    let r = local_server(mut st, msg, is_async, pva)
+    scratch_free(mut st, pva)
+    if r is .Err(code) { raise_rpc(mut st, id, LOCAL_EXPORT_NAMES[id.to_u64()].clone(), code) }
+    0u64
+}
+
+priv fn run_stub_or_local(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+    is_async: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if a.rcx == 0u64 && a.rdx == 0u64 {
+        chk_i32(mut st, id, local_server(mut st, a.r8, is_async, a.r9))
+    } else {
+        chk_i32(mut st, id, interp_stub_call(mut st, a.rcx, a.rdx, a.r8, a.r9))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range-split dispatch (`<= 64` arms per `match`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_0_63(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match id {
+        0u32 => .Some(i32_rax(op_cstub_connect(mut st, a.rcx, a.rdx)))
+        1u32 => .Some(i32_rax(op_cstub_debug_qi(mut st, a.rcx, a.rdx)))
+        2u32 => {
+            com_drop_ref(mut st, a.rdx)
+            .Some(0u64)
+        }
+        3u32 => {
+            op_cstub_disconnect(mut st, a.rcx)
+            .Some(0u64)
+        }
+        4u32 => .Some(i32_rax(op_cstub_invoke(mut st, a.rcx, a.rdx, a.r8)))
+        5u32 => {
+            let out = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_create_proxy_from_typeinfo(mut st, a.rcx, a.rdx, a.r8, a.r9, out)))
+        }
+        6u32 => .Some(i32_rax(op_create_stub_from_typeinfo(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        7u32 => .Some(op_proxy_addref_or_rel(mut st, a.rcx, 1u64).to_u64())
+        8u32 => .Some(i32_rax(op_proxy_qi(mut st, a.rcx, a.rdx, a.r8)))
+        9u32 => .Some(op_proxy_addref_or_rel(mut st, a.rcx, 2u64).to_u64())
+        10u32 => .Some(rpc_alloc(mut st, low_u32(a.rcx).to_u64(), false))
+        11u32 => .Some(rpc_alloc(mut st, low_u32(a.rcx).to_u64(), false))
+        12u32 => {
+            let _ = rpc_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        13u32 => .Some(i32_rax(op_calls_connection(mut st, a.rcx, a.rdx, a.r8)))
+        14u32 => .Some(i32_rax(op_id_wire_id(mut st, a.rcx, a.rdx)))
+        15u32 => .Some(i32_rax(op_binding_is_client_local(mut st, a.rcx, a.rdx)))
+        16u32 => .Some(i32_rax(op_srv_inq_sock_buf(mut st, a.rcx, a.rdx)))
+        17u32 => .Some(i32_rax(op_srv_set_sock_buf(mut st, low_u32(a.rcx), low_u32(a.rdx))))
+        18u32 => .Some(i32_rax(op_rpc_exception_filter(low_u32(a.rcx))))
+        19u32 => {
+            let _ = rpc_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        20u32 => .Some(current_call_handle(st))
+        21u32 => .Some(i32_rax(op_err_latest(st)))
+        22u32 => {
+            let data = low_u32(win64_arg(mut st, a, 4u64))
+            op_rpc_log_event(mut st, low_u8(a.rcx), low_u8(a.rdx), a.r8, a.r9, data)
+            .Some(0u64)
+        }
+        23u32 => .Some(i32_rax(op_ns_notify(mut st, low_u32(a.rcx), a.rdx, a.r8, true)))
+        24u32 => .Some(i32_rax(op_ns_notify(mut st, low_u32(a.rcx), a.rdx, a.r8, false)))
+        25u32 => {
+            Rpcrt4CoreHost.sleep_ms(low_u32(a.rcx))
+            .Some(0u64)
+        }
+        26u32 => .Some(op_srv_inq_addr_change(st))
+        27u32 => .Some(i32_rax(op_calls_local_address(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        28u32 => .Some(i32_rax(op_server_inq_transport_type(mut st, a.rcx)))
+        29u32 => .Some(i32_rax(op_srv_register_forward(mut st, a.rcx)))
+        30u32 => .Some(i32_rax(op_srv_set_addr_change(mut st, a.rcx)))
+        31u32 => {
+            if a.rcx != 0u64 {
+                .Some(i32_rax(RPC_S_CANNOT_SUPPORT))
+            } else {
+                .Some(i32_rax(op_srv_listen(mut st, 1u32, 1234u32, 1u32)))
+            }
+        }
+        32u32 => .Some(i32_rax(op_srv_stop(mut st, 0u64)))
+        33u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, a.rcx, a.rdx, 0u64, a.r9, pol, false)))
+        }
+        34u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, a.rcx, a.rdx, 0u64, a.r9, pol, true)))
+        }
+        35u32 => {
+            let sec = win64_arg(mut st, a, 4u64)
+            let pol = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, a.rcx, a.rdx, a.r9, sec, pol, false)))
+        }
+        36u32 => {
+            let sec = win64_arg(mut st, a, 4u64)
+            let pol = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, a.rcx, a.rdx, a.r9, sec, pol, true)))
+        }
+        37u32 => {
+            st.ctx_srv_unserialized = true
+            .Some(0u64)
+        }
+        38u32 => .Some(i32_rax(op_system_function_001(mut st, low_u32(a.rcx), a.r8)))
+        39u32 => .Some(i32_rax(op_err_turn_on(mut st)))
+        40u32 => .Some(chk_u64(mut st, id, ctx_client_binding(st, a.rcx)))
+        41u32 => .Some(chk_unit(mut st, id, ctx_client_marshal_raw(mut st, a.rcx, a.rdx)))
+        42u32 => .Some(chk_unit(mut st, id, ctx_client_unmarshal_raw(mut st, a.rcx, a.rdx, a.r8)))
+        43u32 => {
+            let h = current_call_handle(st)
+            .Some(chk_unit(mut st, id, ctx_srv_marshal(mut st, h, a.rcx, a.rdx, a.r8, 0u64, 0u32)))
+        }
+        44u32 => {
+            let guard = win64_arg(mut st, a, 4u64)
+            let flags = low_u32(win64_arg(mut st, a, 5u64))
+            .Some(chk_unit(mut st, id, ctx_srv_marshal(mut st, a.rcx, a.rdx, a.r8, a.r9, guard, flags)))
+        }
+        45u32 => .Some(chk_unit(mut st, id, ctx_srv_marshal(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64, 0u32)))
+        46u32 => {
+            let h = current_call_handle(st)
+            .Some(chk_u64(mut st, id, ctx_srv_unmarshal(mut st, h, a.rcx, low_u32(a.rdx), 0u64, 0u32)))
+        }
+        47u32 => {
+            let flags = low_u32(win64_arg(mut st, a, 4u64))
+            .Some(chk_u64(mut st, id, ctx_srv_unmarshal(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, flags)))
+        }
+        48u32 => .Some(chk_u64(mut st, id, ctx_srv_unmarshal(mut st, a.rcx, a.rdx, low_u32(a.r8), 0u64, 0u32)))
+        49u32 => .Some(chk_u64(mut st, id, local_variadic(mut st, a, true, true)))
+        50u32 => .Some(chk_u64(mut st, id, local_variadic(mut st, a, false, true)))
+        51u32 => .Some(run_local_server_scratch(mut st, id, a.rcx, true))
+        52u32 => .Some(run_stub_or_local(mut st, id, a, true))
+        53u32 => .Some(op_cstub_release(mut st, a.rcx, a.rdx, true).to_u64())
+        54u32 => .Some(op_cstub_release(mut st, a.rcx, a.rdx, false).to_u64())
+        55u32 => {
+            if local_ordinary(mut st, a.rdx) {
+                .Some(chk_u64(mut st, id, local_variadic(mut st, a, false, false)))
+            } else {
+                .Some(interp_client_variadic(mut st, a))
+            }
+        }
+        56u32 => .Some(chk_u64(mut st, id, local_variadic(mut st, a, true, false)))
+        57u32 => .Some(chk_unit(mut st, id, ctx_client_stub_marshal(mut st, a.rcx, a.rdx)))
+        58u32 => .Some(chk_unit(mut st, id, ctx_client_stub_unmarshal(mut st, a.rcx, a.rdx, a.r8)))
+        59u32 => .Some(chk_u64(mut st, id, ctx_srv_read_stub(mut st, a.rcx, true, a.rdx, true)))
+        60u32 => .Some(chk_unit(mut st, id, ctx_client_size(mut st, a.rcx, a.r8)))
+        61u32 => .Some(interp_client_variadic(mut st, a))
+        62u32 => .Some(chk_i32(mut st, id, interp_stub_call(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        63u32 => {
+            let pclsid = win64_arg(mut st, a, 4u64)
+            let factory = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_ndr_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8, a.r9, pclsid, factory)))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_64_127(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match id {
+        64u32 => .Some(chk_unit(mut st, id, op_get_partial_buffer(mut st, a.rcx)))
+        65u32 => .Some(chk_u64(mut st, id, op_get_pipe_buffer(mut st, a.rcx, low_u32(a.rdx), a.r8)))
+        66u32 => .Some(ndr_type_flag_of(low_u8(a.rcx)).to_u64())
+        67u32 => .Some(chk_unit(mut st, id, op_ip_buffer_size(mut st, a.rcx, a.rdx, a.r8)))
+        68u32 => .Some(chk_unit(mut st, id, op_com_interface_free(mut st, a.rdx)))
+        69u32 => .Some(chk_unit(mut st, id, op_ip_marshal(mut st, a.rcx, a.rdx, a.r8)))
+        70u32 => .Some(chk_u32(mut st, id, op_com_interface_mem_size(mut st, a.rcx)))
+        71u32 => .Some(chk_unit(mut st, id, op_ip_unmarshal(mut st, a.rcx, a.rdx, a.r8)))
+        72u32 => .Some(chk_unit(mut st, id, op_is_app_done_with_pipes(mut st, a.rcx)))
+        73u32 => .Some(i32_rax(op_ndr_map_comm_and_fault(mut st, a.rdx, a.r8, low_i32(a.r9))))
+        74u32 => .Some(chk_unit(mut st, id, op_mark_next_active_pipe(mut st, a.rcx)))
+        75u32 => .Some(chk_u64(mut st, id, op_ndr_ns_get_buffer(mut st, a.rcx, low_u32(a.rdx), a.r8)))
+        76u32 => .Some(chk_u64(mut st, id, op_ndr_ns_send_receive(mut st, a.rcx, a.rdx, a.r8)))
+        77u32 => {
+            let p = match Rpcrt4CoreHost.ole_alloc(a.rcx) {
+                .Some(v) => v
+                .None => rpc_alloc(mut st, a.rcx, false)
+            }
+            .Some(p)
+        }
+        78u32 => {
+            if Rpcrt4CoreHost.ole_free(a.rcx).is_none() { let _ = rpc_free(mut st, a.rcx) }
+            .Some(0u64)
+        }
+        79u32 => .Some(chk_unit(mut st, id, r50_out_init(mut st, a.rcx, a.rdx, a.r8)))
+        80u32 => .Some(chk_unit(mut st, id, op_pipe_pull(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        81u32 => .Some(chk_unit(mut st, id, op_pipe_push(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        82u32 => .Some(chk_unit(mut st, id, op_pipe_send_receive(mut st, a.rcx, a.rdx)))
+        83u32 => .Some(chk_unit(mut st, id, op_pipes_initialize(mut st, a.rcx, a.rdx, a.r8)))
+        84u32 => .Some(i32_rax(ndr_proxy_error_handler(low_u32(a.rcx))))
+        85u32 => .Some(rpc_alloc(mut st, a.rcx, false))
+        86u32 => {
+            if a.rcx != 0u64 && !rpc_free(mut st, a.rcx) {
+                raise_rpc(mut st, id, "NdrRpcSsDefaultFree", RPC_S_INVALID_ARG)
+            }
+            .Some(0u64)
+        }
+        87u32 => .Some(run_local_server_scratch(mut st, id, a.rcx, false))
+        88u32 => .Some(run_local_server_scratch(mut st, id, a.rcx, false))
+        89u32 => .Some(run_local_server_scratch(mut st, id, a.rcx, false))
+        90u32 => .Some(chk_unit(mut st, id, ctx_srv_write_stub(mut st, a.rcx, a.rdx, a.r8, false, 0u64)))
+        91u32 => .Some(chk_unit(mut st, id, ctx_srv_write_stub(mut st, a.rcx, a.rdx, a.r8, true, a.r9)))
+        92u32 => .Some(chk_u64(mut st, id, ctx_srv_read_stub(mut st, a.rcx, true, a.rdx, false)))
+        93u32 => .Some(chk_u64(mut st, id, ctx_srv_read_stub(mut st, a.rcx, false, 0u64, false)))
+        94u32 => .Some(run_stub_or_local(mut st, id, a, false))
+        95u32 => .Some(run_stub_or_local(mut st, id, a, false))
+        96u32 => .Some(chk_unit(mut st, id, com_dispatch_invoke(mut st, a.rcx, a.r8, a.rdx, true)))
+        97u32 => .Some(chk_unit(mut st, id, r50_unmarshal_basetype_inline(mut st, a.rcx, a.rdx, low_u8(a.r8))))
+        98u32 => {
+            if local_ordinary(mut st, a.rdx) {
+                .Some(chk_u64(mut st, id, local_direct(mut st, a.rcx, a.rdx, a.r8, false)))
+            } else {
+                .Some(interp_client_direct(mut st, a.rcx, a.rdx, a.r8))
+            }
+        }
+        99u32 => .Some(chk_u64(mut st, id, r50_mem_inc(mut st, a.rcx, a.rdx, a.r8, 0u64)))
+        100u32 => .Some(i32_rax(op_id_inbound(st, current_or_explicit(st, a.rcx), 0u32)))
+        101u32 => {
+            let fl = low_u32(win64_arg(mut st, a, 6u64))
+            .Some(i32_rax(op_id_inbound(st, current_or_explicit(st, a.rcx), fl)))
+        }
+        102u32 => {
+            let fl = low_u32(win64_arg(mut st, a, 6u64))
+            .Some(i32_rax(op_id_inbound(st, current_or_explicit(st, a.rcx), fl)))
+        }
+        103u32 => .Some(i32_rax(op_id_inbound(st, current_or_explicit(st, a.rcx), 0u32)))
+        104u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_id_inq_auth(mut st, a.rcx, a.rdx, a.r8, a.r9, ident, authz, 1u32, 0u64, false)))
+        }
+        105u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = win64_arg(mut st, a, 5u64)
+            let ver = low_u32(win64_arg(mut st, a, 6u64))
+            let qos = win64_arg(mut st, a, 7u64)
+            .Some(i32_rax(op_id_inq_auth(mut st, a.rcx, a.rdx, a.r8, a.r9, ident, authz, ver, qos, false)))
+        }
+        106u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = win64_arg(mut st, a, 5u64)
+            let ver = low_u32(win64_arg(mut st, a, 6u64))
+            let qos = win64_arg(mut st, a, 7u64)
+            .Some(i32_rax(op_id_inq_auth(mut st, a.rcx, a.rdx, a.r8, a.r9, ident, authz, ver, qos, true)))
+        }
+        107u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_id_inq_auth(mut st, a.rcx, a.rdx, a.r8, a.r9, ident, authz, 1u32, 0u64, true)))
+        }
+        108u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = low_u32(win64_arg(mut st, a, 5u64))
+            .Some(i32_rax(op_id_set_auth(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), ident, authz, 0u64, false)))
+        }
+        109u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = low_u32(win64_arg(mut st, a, 5u64))
+            let qos = win64_arg(mut st, a, 6u64)
+            .Some(i32_rax(op_id_set_auth(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), ident, authz, qos, false)))
+        }
+        110u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = low_u32(win64_arg(mut st, a, 5u64))
+            let qos = win64_arg(mut st, a, 6u64)
+            .Some(i32_rax(op_id_set_auth(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), ident, authz, qos, true)))
+        }
+        111u32 => {
+            let ident = win64_arg(mut st, a, 4u64)
+            let authz = low_u32(win64_arg(mut st, a, 5u64))
+            .Some(i32_rax(op_id_set_auth(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), ident, authz, 0u64, true)))
+        }
+        112u32 => .Some(i32_rax(op_calls_cancel(mut st, a.rcx, false, 0)))
+        113u32 => .Some(i32_rax(op_calls_cancel(mut st, a.rcx, true, low_i32(a.rdx))))
+        114u32 => .Some(i32_rax(op_id_cert_name(mut st, a.rcx, low_u32(a.rdx), a.r8, false)))
+        115u32 => .Some(i32_rax(op_id_cert_name(mut st, a.rcx, low_u32(a.rdx), a.r8, true)))
+        116u32 => .Some(i32_rax(op_ep_change(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u32, false)))
+        117u32 => .Some(i32_rax(op_ep_change(mut st, a.rcx, a.rdx, a.r8, a.r9, 1u32, false)))
+        118u32 => .Some(i32_rax(op_ep_change(mut st, a.rcx, a.rdx, a.r8, a.r9, 1u32, true)))
+        119u32 => .Some(i32_rax(op_ep_change(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u32, true)))
+        120u32 => .Some(i32_rax(op_ep_resolve(mut st, a.rcx, a.rdx)))
+        121u32 => .Some(i32_rax(op_ep_change(mut st, a.rcx, a.rdx, a.r8, 0u64, 2u32, false)))
+        122u32 => .Some(i32_rax(op_err_add(mut st, a.rcx)))
+        123u32 => {
+            op_err_clear(mut st)
+            .Some(0u64)
+        }
+        124u32 => .Some(i32_rax(op_err_end(mut st, a.rcx)))
+        125u32 => .Some(i32_rax(op_err_next(mut st, a.rcx, low_i32(a.rdx), a.r8)))
+        126u32 => .Some(i32_rax(op_err_count(mut st, a.rcx, a.rdx)))
+        127u32 => .Some(i32_rax(op_err_load(mut st, a.rcx, a.rdx, a.r8)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_128_191(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match id {
+        128u32 => .Some(i32_rax(op_err_count(mut st, a.rcx, a.rdx)))
+        129u32 => .Some(i32_rax(op_err_reset(mut st, a.rcx)))
+        130u32 => .Some(i32_rax(op_err_save(mut st, a.rcx, a.rdx, a.r8)))
+        131u32 => .Some(i32_rax(op_err_start(mut st, a.rcx)))
+        132u32 => .Some(i32_rax(op_rpc_exception_filter(low_u32(a.rcx))))
+        133u32 => .Some(i32_rax(op_id_release_authz_ctx(mut st, a.rcx)))
+        134u32 => .Some(i32_rax(vec_free_ptrs(mut st, a.rcx, 2u32)))
+        135u32 => .Some(i32_rax(op_rpc_if_inq_id(mut st, a.rcx, a.rdx)))
+        136u32 => .Some(i32_rax(op_id_impersonation(st, current_or_explicit(st, a.rcx))))
+        137u32 => .Some(i32_rax(op_srv_enable_cleanup(mut st)))
+        138u32 => {
+            let obj = win64_arg(mut st, a, 4u64)
+            let out = win64_arg(mut st, a, 5u64)
+            .Some(i32_rax(op_ep_inq_begin(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), obj, out)))
+        }
+        139u32 => .Some(i32_rax(op_ep_inq_done(mut st, a.rcx)))
+        140u32 => {
+            let ann = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_ep_inq_next(mut st, a.rcx, a.rdx, a.r8, a.r9, ann, false)))
+        }
+        141u32 => {
+            let ann = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_ep_inq_next(mut st, a.rcx, a.rdx, a.r8, a.r9, ann, true)))
+        }
+        142u32 => .Some(i32_rax(op_ep_mgmt_unregister(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        143u32 => .Some(i32_rax(op_id_default_level(mut st, low_u32(a.rcx), a.rdx)))
+        144u32 => .Some(i32_rax(op_srv_inq_if_ids(mut st, a.rcx, a.rdx)))
+        145u32 => .Some(i32_rax(op_id_registered_name(mut st, a.rcx, low_u32(a.rdx), a.r8, false)))
+        146u32 => .Some(i32_rax(op_id_registered_name(mut st, a.rcx, low_u32(a.rdx), a.r8, true)))
+        147u32 => .Some(i32_rax(op_srv_inq_stats(mut st, a.rcx, a.rdx)))
+        148u32 => .Some(i32_rax(op_srv_is_listening(mut st, a.rcx)))
+        149u32 => .Some(i32_rax(op_srv_set_authz(mut st, a.rcx)))
+        150u32 => .Some(i32_rax(op_calls_timeout(mut st, low_i32(a.rcx))))
+        151u32 => .Some(i32_rax(op_srv_set_stack_size(mut st, low_u32(a.rcx))))
+        152u32 => .Some(i32_rax(op_free_stats_vector(mut st, a.rcx)))
+        153u32 => .Some(i32_rax(op_srv_stop(mut st, a.rcx)))
+        154u32 => .Some(i32_rax(op_srv_wait(mut st)))
+        155u32 => .Some(i32_rax(op_object_inq_type(mut st, a.rcx, a.rdx)))
+        156u32 => .Some(i32_rax(op_object_set_inq_fn(mut st, a.rcx)))
+        157u32 => .Some(i32_rax(op_object_set_type(mut st, a.rcx, a.rdx)))
+        158u32 => .Some(i32_rax(vec_free_ptrs(mut st, a.rcx, 0u32)))
+        159u32 => .Some(i32_rax(vec_free_ptrs(mut st, a.rcx, 1u32)))
+        160u32 => {
+            raise_rpc(mut st, id, "RpcRaiseException", low_i32(a.rcx))
+            .Some(0u64)
+        }
+        161u32 => .Some(i32_rax(op_id_impersonation(st, current_or_explicit(st, 0u64))))
+        162u32 => .Some(i32_rax(op_id_impersonation(st, current_or_explicit(st, a.rcx))))
+        163u32 => .Some(i32_rax(op_srv_inq_bindings(mut st, a.rcx)))
+        164u32 => .Some(i32_rax(op_calls_attributes(mut st, a.rcx, a.rdx)))
+        165u32 => .Some(i32_rax(op_calls_attributes(mut st, a.rcx, a.rdx)))
+        166u32 => .Some(i32_rax(op_id_default_name(mut st, low_u32(a.rcx), a.rdx, false)))
+        167u32 => .Some(i32_rax(op_id_default_name(mut st, low_u32(a.rcx), a.rdx, true)))
+        168u32 => .Some(i32_rax(op_srv_listen(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))))
+        169u32 => .Some(i32_rax(op_id_register_auth(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, false)))
+        170u32 => .Some(i32_rax(op_id_register_auth(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, true)))
+        171u32 => .Some(i32_rax(op_calls_test(st, a.rcx)))
+        172u32 => .Some(i32_rax(op_srv_use_all(mut st, a.rdx, 0u64)))
+        173u32 => .Some(i32_rax(op_srv_use_all(mut st, a.rdx, a.r8)))
+        174u32 => .Some(i32_rax(op_srv_use_if(mut st, false, 0u64, a.rdx, a.r8, 0u64, false)))
+        175u32 => .Some(i32_rax(op_srv_use_if(mut st, false, 0u64, a.rdx, a.r8, a.r9, false)))
+        176u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, 0u64, a.r8, 0u64, false)))
+        177u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, a.r8, a.r9, 0u64, false)))
+        178u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, a.r8, a.r9, pol, false)))
+        }
+        179u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, a.r8, a.r9, pol, true)))
+        }
+        180u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, a.r8, a.r9, 0u64, true)))
+        181u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, 0u64, a.r8, a.r9, false)))
+        182u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, 0u64, a.r8, a.r9, true)))
+        183u32 => .Some(i32_rax(op_srv_use_if(mut st, true, a.rcx, a.r8, a.r9, 0u64, false)))
+        184u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_if(mut st, true, a.rcx, a.r8, a.r9, pol, false)))
+        }
+        185u32 => {
+            let pol = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(op_srv_use_if(mut st, true, a.rcx, a.r8, a.r9, pol, true)))
+        }
+        186u32 => .Some(i32_rax(op_srv_use_if(mut st, true, a.rcx, a.r8, a.r9, 0u64, true)))
+        187u32 => .Some(i32_rax(op_srv_use_endpoint(mut st, 0u64, a.rcx, 0u64, a.r8, 0u64, true)))
+        188u32 => {
+            Rpcrt4CoreHost.switch_to_thread()
+            .Some(0u64)
+        }
+        189u32 => {
+            let code = match ctx_client_destroy(mut st, a.rcx) { .Ok(()) => RPC_S_OK, .Err(e) => e }
+            .Some(i32_rax(code))
+        }
+        190u32 => .Some(i32_rax(op_ctx_srv_lock(mut st, current_or_explicit(st, a.rcx), a.rdx, true)))
+        191u32 => .Some(i32_rax(op_ctx_srv_lock(mut st, current_or_explicit(st, a.rcx), a.rdx, false)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_192_200(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match id {
+        192u32 => .Some(chk_unit(mut st, id, ctx_client_destroy(mut st, a.rcx)))
+        193u32 => {
+            st.ctx_srv_unserialized = true
+            .Some(0u64)
+        }
+        194u32 => .Some(i32_rax(op_ss_get_context_binding(mut st, a.rcx, a.rdx)))
+        195u32 => .Some(i32_rax(op_rpc_string_free(mut st, a.rcx)))
+        196u32 => .Some(i32_rax(op_rpc_string_free(mut st, a.rcx)))
+        197u32 => .Some(i32_rax(op_calls_test(st, 0u64)))
+        198u32 => {
+            op_rpc_user_free(mut st, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        199u32 => .Some(i32_rax(op_uuid_to_string(mut st, a.rcx, a.rdx, false)))
+        200u32 => .Some(i32_rax(op_uuid_to_string(mut st, a.rcx, a.rdx, true)))
+        _ => .None
+    }
+}
+
+/// Dispatch an internal non-exported callback slot (`0..INTERNAL_COUNT`) with the
+/// active `Rpcrt4CoreHost` layer.
+pub fn dispatch_internal_by_id_with_host(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if st.destroyed { return .None }
+    if id >= INT_STUBLESS_FIRST && id < INT_STUBLESS_FIRST + 30u32 {
+        let mslot = (id - INT_STUBLESS_FIRST).to_u64() + 3u64
+        let a4 = win64_arg(mut st, a, 4u64)
+        let a5 = win64_arg(mut st, a, 5u64)
+        let a6 = win64_arg(mut st, a, 6u64)
+        let a7 = win64_arg(mut st, a, 7u64)
+        return .Some(registered_stubless_call(mut st, mslot, a.rcx, a.rdx, a.r8, a.r9, a4, a5, a6, a7))
+    }
+    match id {
+        0u32 => .Some(i32_rax(factory_query(mut st, a.rcx, a.rdx, a.r8)))
+        1u32 => .Some(factory_add_ref(mut st, a.rcx).to_u64())
+        2u32 => .Some(factory_release(mut st, a.rcx).to_u64())
+        3u32 => {
+            let out = win64_arg(mut st, a, 4u64)
+            .Some(i32_rax(factory_create_proxy(mut st, a.rcx, a.rdx, a.r8, a.r9, out)))
+        }
+        4u32 => .Some(i32_rax(factory_create_stub(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        5u32 => .Some(i32_rax(control_query(mut st, a.rcx, a.rdx, a.r8)))
+        6u32 => .Some(control_add_ref(mut st, a.rcx).to_u64())
+        7u32 => .Some(control_release(mut st, a.rcx).to_u64())
+        8u32 => .Some(i32_rax(control_connect(mut st, a.rcx, a.rdx)))
+        9u32 => {
+            control_disconnect(mut st, a.rcx)
+            .Some(0u64)
+        }
+        10u32 => .Some((typeinfo_release_owned(mut st, a.rcx) ?? 0u32).to_u64())
+        41u32 => {
+            int_pipe_alloc(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)
+            .Some(0u64)
+        }
+        42u32 => .Some(i32_rax(int_async_pipe_alloc(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        43u32 => .Some(i32_rax(int_async_pipe_pull(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        44u32 => .Some(i32_rax(int_async_pipe_push(mut st, a.rcx, a.rdx, low_u32(a.r8))))
+        _ => .None
+    }
+}
+
+/// Dispatch an exported slot `id` (`0..EXPORT_COUNT`) with the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_by_id_with_host(
+    mut st: Rpcrt4CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if st.destroyed { return .None }
+    if id < 64u32 { return dispatch_0_63(mut st, id, a) }
+    if id < 128u32 { return dispatch_64_127(mut st, id, a) }
+    if id < 192u32 { return dispatch_128_191(mut st, id, a) }
+    if id < 201u32 { return dispatch_192_200(mut st, id, a) }
+    .None
+}
+
+/// Dispatch an exported or internal synthetic VA relative to `(base, stride)`
+/// using the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_va_with_host(
+    mut st: Rpcrt4CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if internal_id_from_va(base, stride, va) is .Some(iid) {
+        return dispatch_internal_by_id_with_host(mut st, iid, a)
+    }
+    .None
+}
+
+/// Dispatch an exported or internal synthetic VA using fail-closed `Rpcrt4CoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: Rpcrt4CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Rpcrt4CoreHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using the active `Rpcrt4CoreHost` layer.
+pub fn dispatch_token_with_host(
+    mut st: Rpcrt4CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA using fail-closed `Rpcrt4CoreHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: Rpcrt4CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export by exact symbol name using fail-closed `Rpcrt4CoreHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Rpcrt4CoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    provide { Rpcrt4CoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}

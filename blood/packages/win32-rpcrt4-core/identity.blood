@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/identity.rs and wintrust.rs
+// DER DN extractor. Wine 12.0-rc2 dlls/rpcrt4/rpc_binding.c (Copyright 2001
+// Ove Kåven, TransGaming Technologies, 2003 Mike Hearn, 2004 Filip Navara,
+// 2006 CodeWeavers) and rpc_server.c (Copyright 2001 Ove Kåven, TransGaming
+// Technologies, 2004 Filip Navara, 2006-2008 Robert Shearman for CodeWeavers).
+
+/// RPC binding identity metadata, process-local principal registration,
+/// Authz context release, and `CERT_CONTEXT` `msstd:` principal formatting
+/// (`identity.rs`, 26 exports).
+namespace win32_rpcrt4_core
+
+priv const AUTHN_WINNT: u32 = 10u32
+priv const PROTECT_CONNECT: u32 = 2u32
+
+// Win64 CERT_CONTEXT / CERT_INFO offsets (matching wintrust.rs #[repr(C)]).
+priv const CERT_CONTEXT_SIZE: u64 = 40u64
+priv const CERT_CONTEXT_INFO_OFF: u64 = 24u64
+priv const CERT_INFO_SIZE: u64 = 208u64
+priv const CERT_INFO_SUBJECT_CB: u64 = 80u64
+priv const CERT_INFO_SUBJECT_PB: u64 = 88u64
+priv const CERT_INFO_C_EXT: u64 = 192u64
+priv const CERT_INFO_RG_EXT: u64 = 200u64
+
+priv fn op_id_default_level(
+    mut st: Rpcrt4CoreState,
+    service: u32,
+    level_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, level_out, 4u64, true) { return RPC_S_INVALID_ARG }
+    let res = if service == 0u32 {
+        1u32
+    } else if service == AUTHN_WINNT || service == 0xFFFF_FFFFu32 {
+        PROTECT_CONNECT
+    } else {
+        return RPC_S_UNKNOWN_AUTHN_SERVICE
+    }
+    wr_u32(level_out, 0u64, res)
+    RPC_S_OK
+}
+
+priv fn op_id_wire_id(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    wire_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, wire_out, 1u64, true) { return RPC_S_INVALID_ARG }
+    let eff = current_or_explicit(st, binding)
+    match Rpcrt4CoreHost.binding_get_auth(eff) {
+        .Err(e) if e == RPC_S_WRONG_KIND_OF_BINDING => RPC_S_BINDING_HAS_NO_AUTH
+        .Ok(.None) => RPC_S_BINDING_HAS_NO_AUTH
+        .Err(e) => e
+        .Ok(.Some(_)) => RPC_S_CANNOT_SUPPORT
+    }
+}
+
+priv fn op_id_set_auth(
+    mut st: Rpcrt4CoreState,
+    id: u64,
+    principal_ptr: u64,
+    level: u32,
+    service: u32,
+    identity: u64,
+    authorization: u32,
+    qos_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match Rpcrt4CoreHost.binding_is_server(id) {
+        .Err(e) => return e
+        .Ok(true) => return RPC_S_WRONG_KIND_OF_BINDING
+        .Ok(false) => {}
+    }
+    if level > 6u32 { return RPC_S_UNKNOWN_AUTHN_LEVEL }
+    if service == 0u32 || level == 1u32 {
+        if qos_ptr != 0u64 { return RPC_S_CANNOT_SUPPORT }
+        return Rpcrt4CoreHost.binding_set_auth(id, .None)
+    }
+    if service != AUTHN_WINNT && service != 0xFFFF_FFFFu32 {
+        return if authorization == 0u32 { RPC_S_UNKNOWN_AUTHN_SERVICE } else { RPC_S_UNKNOWN_AUTHZ_SERVICE }
+    }
+    if identity != 0u64 { return RPC_S_CANNOT_SUPPORT }
+    let q0 = 1u32
+    let q1 = 0u32
+    let q2 = 0u32
+    let q3 = 0u32
+    if qos_ptr != 0u64 {
+        if !is_accessible(mut st, qos_ptr, 16u64, false) { return RPC_S_INVALID_ARG }
+        q0 = port_guest_mem.GuestMemSys.rd_u32(qos_ptr)
+        q1 = port_guest_mem.GuestMemSys.rd_u32(qos_ptr + 4u64)
+        q2 = port_guest_mem.GuestMemSys.rd_u32(qos_ptr + 8u64)
+        q3 = port_guest_mem.GuestMemSys.rd_u32(qos_ptr + 12u64)
+        if q0 != 1u32 { return RPC_S_CANNOT_SUPPORT }
+        if (q1 & ~0x1Fu32) != 0u32 || q2 > 1u32 || q3 > 4u32 { return RPC_S_INVALID_ARG }
+    }
+    let principal: Option<str> = if principal_ptr == 0u64 {
+        .None
+    } else {
+        match read_rpc_text(mut st, principal_ptr, wide) {
+            .Ok(s) => .Some(move s)
+            .Err(e) => return e
+        }
+    }
+    let eff_level = if level == 0u32 { PROTECT_CONNECT } else { level }
+    Rpcrt4CoreHost.binding_set_auth(id, .Some(RpcAuthInfo {
+        principal: move principal
+        level: eff_level
+        authorization
+        qos0: q0
+        qos1: q1
+        qos2: q2
+        qos3: q3
+    }))
+}
+
+priv fn op_id_inq_auth(
+    mut st: Rpcrt4CoreState,
+    id: u64,
+    principal_out: u64,
+    level_out: u64,
+    service_out: u64,
+    identity_out: u64,
+    authz_out: u64,
+    version: u32,
+    qos_out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let auth = match Rpcrt4CoreHost.binding_get_auth(id) {
+        .Err(e) => return e
+        .Ok(.None) => return RPC_S_BINDING_HAS_NO_AUTH
+        .Ok(.Some(a)) => move a
+    }
+    if qos_out != 0u64 && version != 1u32 { return RPC_S_CANNOT_SUPPORT }
+    if !outputs_ok(mut st, [
+        (principal_out, 8u64),
+        (level_out, 4u64),
+        (service_out, 4u64),
+        (identity_out, 8u64),
+        (authz_out, 4u64),
+        (qos_out, 16u64),
+    ]) {
+        return RPC_S_INVALID_ARG
+    }
+    if principal_out != 0u64 {
+        if auth.principal is .Some(name) {
+            let s = put_rpc_str(mut st, principal_out, name, wide)
+            if s != RPC_S_OK { return s }
+        } else {
+            wr_u64(principal_out, 0u64, 0u64)
+        }
+    }
+    if level_out != 0u64 { wr_u32(level_out, 0u64, auth.level) }
+    if service_out != 0u64 { wr_u32(service_out, 0u64, AUTHN_WINNT) }
+    if authz_out != 0u64 { wr_u32(authz_out, 0u64, auth.authorization) }
+    if identity_out != 0u64 { wr_u64(identity_out, 0u64, 0u64) }
+    if qos_out != 0u64 {
+        wr_u32(qos_out, 0u64, auth.qos0)
+        wr_u32(qos_out, 4u64, auth.qos1)
+        wr_u32(qos_out, 8u64, auth.qos2)
+        wr_u32(qos_out, 12u64, auth.qos3)
+    }
+    RPC_S_OK
+}
+
+priv fn op_id_inbound(st: Rpcrt4CoreState, binding: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let eff = current_or_explicit(st, binding)
+    match Rpcrt4CoreHost.binding_is_server(eff) {
+        .Ok(true) => {}
+        _ => return RPC_S_INVALID_BINDING
+    }
+    if (flags & ~1u32) != 0u32 { return RPC_S_INVALID_ARG }
+    RPC_S_BINDING_HAS_NO_AUTH
+}
+
+priv fn op_id_impersonation(st: Rpcrt4CoreState, binding: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let eff = current_or_explicit(st, binding)
+    match Rpcrt4CoreHost.binding_is_server(eff) {
+        .Err(e) => e
+        .Ok(false) => RPC_S_WRONG_KIND_OF_BINDING
+        .Ok(true) => RPC_S_NO_CONTEXT_AVAILABLE
+    }
+}
+
+priv fn id_sam_name() -> Result<str, i32> needs { Rpcrt4CoreHost } {
+    match Rpcrt4CoreHost.user_name_sam() {
+        .Some(s) if !s.is_empty() && s.len() <= MAX_RPC_STRING => .Ok(move s)
+        _ => .Err(RPC_S_INTERNAL_ERROR)
+    }
+}
+
+priv fn op_id_release_authz_ctx(
+    mut st: Rpcrt4CoreState,
+    slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
+        return RPC_S_INVALID_ARG
+    }
+    let ctx = port_guest_mem.GuestMemSys.rd_u64(slot)
+    if ctx == 0u64 { return RPC_S_INVALID_ARG }
+    let saved = win32_rt_base.tls_get_last_error()
+    let retired = Rpcrt4CoreHost.authz_free_context(ctx)
+    win32_rt_base.tls_set_last_error(saved)
+    if !retired { return RPC_S_INVALID_ARG }
+    wr_u64(slot, 0u64, 0u64)
+    RPC_S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DER X.509 Name attribute extraction (wintrust.rs parity)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+priv struct DerSpan {
+    tag_byte: u8
+    val_off: u64
+    val_len: u64
+    next_off: u64
+}
+
+priv fn der_parse(buf: [u8], pos: u64, end: u64) -> Option<DerSpan> {
+    if pos >= end || end - pos < 2u64 { return .None }
+    let tb = buf[pos]
+    let lb = buf[pos + 1u64]
+    let hdr = 2u64
+    let vlen = 0u64
+    if (lb & 0x80u8) == 0u8 {
+        vlen = lb.to_u64()
+    } else {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || end - pos < 2u64 + n { return .None }
+        for i in 0u64..n {
+            vlen = (vlen << 8u64) | buf[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+    }
+    let .Some(val_off) = chk_add(pos, hdr) else { return .None }
+    let .Some(next_off) = chk_add(val_off, vlen) else { return .None }
+    if next_off > end { return .None }
+    .Some(DerSpan { tag_byte: tb, val_off, val_len: vlen, next_off })
+}
+
+priv fn der_children(buf: [u8], start: u64, len: u64, max_items: u64) -> Option<Vec<DerSpan>> {
+    let .Some(end) = chk_add(start, len) else { return .None }
+    let out: Vec<DerSpan> = []
+    let pos = start
+    while pos < end {
+        if out.len() >= max_items { return .None }
+        let .Some(el) = der_parse(buf, pos, end) else { return .None }
+        pos = el.next_off
+        out.push(el)
+    }
+    .Some(move out)
+}
+
+priv fn bytes_eq_slice(buf: [u8], off: u64, len: u64, target: [u8]) -> bool {
+    if len != target.len() { return false }
+    for i in 0u64..len {
+        if buf[off + i] != target[i] { return false }
+    }
+    true
+}
+
+priv fn der_decode_string(buf: [u8], el: DerSpan) -> Option<str> {
+    let tb = el.tag_byte
+    if tb == 0x0Cu8 || tb == 0x13u8 || tb == 0x16u8 || tb == 0x14u8 {
+        let raw: Vec<u8> = Vec.with_capacity(el.val_len)
+        for i in 0u64..el.val_len { raw.push(buf[el.val_off + i]) }
+        return .Some(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    if tb == 0x1Eu8 && (el.val_len % 2u64) == 0u64 {
+        let le = std.bytes.Bytes.with_capacity(el.val_len)
+        let n = el.val_len / 2u64
+        for i in 0u64..n {
+            let hi = buf[el.val_off + i * 2u64]
+            let lo = buf[el.val_off + i * 2u64 + 1u64]
+            le.push_byte(lo)
+            le.push_byte(hi)
+        }
+        let raw = std.bytes.Bytes.into_vec(move le)
+        return (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+    }
+    .None
+}
+
+priv fn der_extract_dn_attr(buf: [u8], target_oid: [u8]) -> Option<str> {
+    let .Some(seq) = der_parse(buf, 0u64, buf.len()) else { return .None }
+    if seq.tag_byte != 0x30u8 { return .None }
+    let .Some(rdns) = der_children(buf, seq.val_off, seq.val_len, 64u64) else { return .None }
+    for i in 0u64..rdns.len() {
+        let rdn = rdns[i]
+        if rdn.tag_byte != 0x31u8 { continue }
+        let .Some(atvs) = der_children(buf, rdn.val_off, rdn.val_len, 16u64) else { return .None }
+        for j in 0u64..atvs.len() {
+            let atv = atvs[j]
+            if atv.tag_byte != 0x30u8 { continue }
+            let .Some(kids) = der_children(buf, atv.val_off, atv.val_len, 8u64) else { return .None }
+            if kids.len() >= 2u64 && kids[0].tag_byte == 0x06u8
+                && bytes_eq_slice(buf, kids[0].val_off, kids[0].val_len, target_oid)
+            {
+                return der_decode_string(buf, kids[1])
+            }
+        }
+    }
+    .None
+}
+
+priv fn cert_subject_name(mut st: Rpcrt4CoreState, ctx: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, ctx, CERT_CONTEXT_SIZE, false) { return .Err(RPC_S_INVALID_ARG) }
+    let enc = port_guest_mem.GuestMemSys.rd_u32(ctx)
+    if (enc & 1u32) == 0u32 { return .Err(RPC_S_INVALID_ARG) }
+    let info = match ndr_rd_u64(mut st, ctx, CERT_CONTEXT_INFO_OFF) { .Ok(v) => v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+    if !is_accessible(mut st, info, CERT_INFO_SIZE, false) { return .Err(RPC_S_INVALID_ARG) }
+    let count = port_guest_mem.GuestMemSys.rd_u32(info + CERT_INFO_C_EXT).to_u64()
+    if count != 0u64 {
+        let exts = port_guest_mem.GuestMemSys.rd_u64(info + CERT_INFO_RG_EXT)
+        if count > 1024u64 || !is_accessible(mut st, exts, count * 32u64, false) {
+            return .Err(RPC_S_INVALID_ARG)
+        }
+        for i in 0u64..count {
+            let oid = port_guest_mem.GuestMemSys.rd_u64(exts + i * 32u64)
+            if oid == 0u64 { return .Err(RPC_S_INVALID_ARG) }
+            let val = match read_bounded_u8(mut st, oid, 256u64) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let s = std.text.from_utf8_lossy(val.view_of())
+            if s == "2.5.29.17" || s == "2.5.29.7" { return .Err(RPC_S_CANNOT_SUPPORT) }
+        }
+    }
+    let sz = port_guest_mem.GuestMemSys.rd_u32(info + CERT_INFO_SUBJECT_CB).to_u64()
+    let pb = port_guest_mem.GuestMemSys.rd_u64(info + CERT_INFO_SUBJECT_PB)
+    if sz == 0u64 { return .Err(RPC_S_NO_PRINC_NAME) }
+    if sz > MAX_RPC_STRING || !is_accessible(mut st, pb, sz, false) { return .Err(RPC_S_INVALID_ARG) }
+    let blob = match rd_bytes_checked(mut st, pb, sz) { .Ok(v) => move v, .Err(_) => return .Err(RPC_S_INVALID_ARG) }
+    let email_oid: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 9u8, 1u8]
+    let cn_oid: [u8; 3] = [0x55u8, 4u8, 3u8]
+    let chosen: Option<str> = match der_extract_dn_attr(blob.view_of(), email_oid) {
+        .Some(v) if v.contains("@") && !v.is_empty() && !v.contains("\0") => .Some(move v)
+        _ => match der_extract_dn_attr(blob.view_of(), cn_oid) {
+            .Some(v) if !v.is_empty() && !v.contains("\0") => .Some(move v)
+            _ => .None
+        }
+    }
+    let .Some(val) = chosen else { return .Err(RPC_S_NO_PRINC_NAME) }
+    let escaped = val.replace("\\", "\\\\")
+    let name = "msstd:$escaped"
+    if name.len() >= MAX_RPC_STRING { return .Err(RPC_S_STRING_TOO_LONG) }
+    .Ok(move name)
+}
+
+priv fn op_id_cert_name(
+    mut st: Rpcrt4CoreState,
+    ctx: u64,
+    flags: u32,
+    out_slot: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, out_slot, 8u64, true) || (flags & ~1u32) != 0u32 || ctx == 0u64 {
+        return RPC_S_INVALID_ARG
+    }
+    if flags == 1u32 { return RPC_S_CANNOT_SUPPORT }
+    match cert_subject_name(mut st, ctx) {
+        .Ok(name) => put_rpc_str(mut st, out_slot, name, wide)
+        .Err(e) => e
+    }
+}
+
+priv fn op_id_default_name(
+    mut st: Rpcrt4CoreState,
+    service: u32,
+    out_slot: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if service != AUTHN_WINNT { return RPC_S_UNKNOWN_AUTHN_SERVICE }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    match id_sam_name() {
+        .Ok(name) => put_rpc_str(mut st, out_slot, name, wide)
+        .Err(e) => e
+    }
+}
+
+priv fn op_id_register_auth(
+    mut st: Rpcrt4CoreState,
+    name_ptr: u64,
+    service: u32,
+    get_key: u64,
+    arg: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if service != AUTHN_WINNT { return RPC_S_UNKNOWN_AUTHN_SERVICE }
+    if get_key != 0u64 || arg != 0u64 { return RPC_S_CANNOT_SUPPORT }
+    let name = if name_ptr == 0u64 {
+        match id_sam_name() { .Ok(s) => move s, .Err(e) => return e }
+    } else {
+        match read_rpc_text(mut st, name_ptr, wide) { .Ok(s) => move s, .Err(e) => return e }
+    }
+    if name.is_empty() { return RPC_S_INVALID_ARG }
+    st.server_principal = .Some(move name)
+    RPC_S_OK
+}
+
+priv fn op_id_registered_name(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    service: u32,
+    out_slot: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if service != AUTHN_WINNT { return RPC_S_UNKNOWN_AUTHN_SERVICE }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    if server_authorize(mut st, binding, 1u32) is .Err(e) { return e }
+    if !is_accessible(mut st, out_slot, 8u64, true) { return RPC_S_INVALID_ARG }
+    match st.server_principal {
+        .Some(name) => put_rpc_str(mut st, out_slot, name.clone(), wide)
+        .None => RPC_S_NO_PRINC_NAME
+    }
+}

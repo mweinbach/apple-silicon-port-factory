@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/context.rs and context/server.rs.
+// Wine 12.0-rc2 dlls/rpcrt4/ndr_contexthandle.c (Copyright 2006 Mike McCormack
+// and 2006-2007 Robert Shearman for CodeWeavers), rpc_assoc.c (Copyright 2007
+// Robert Shearman for CodeWeavers), ndr_marshall.c (Copyright 2002 Greg Turner
+// and 2003-2006 CodeWeavers), and include/ndrtypes.h.
+
+/// Local NDR32 client (9 exports) and server (15 exports) context handles.
+/// Client context handles use strictly `0x00` top-byte opaque IDs; server
+/// `NDR_SCONTEXT` borrows allocate a real 24-byte block in `st.scratch_heap`
+/// so guest code can read/write `userContext` at `+16`.
+namespace win32_rpcrt4_core
+
+priv const FC_BIND_CONTEXT: u8 = 0x30u8
+priv const CTX_WIRE_SIZE: u64 = 20u64
+priv const CTX_SERIALIZE: u32 = 0x1000_0000u32
+priv const CTX_SHARED: u32 = 0x2000_0000u32
+priv const CTX_SRV_LIMIT: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Client context handles (`context.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_client_get(
+    st: Rpcrt4CoreState,
+    handle: u64,
+) -> Result<ClientCtxEntry, i32> needs { Rpcrt4CoreHost } {
+    let .Some(entry) = st.ctx_client_entries.lookup(handle) else {
+        return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+    }
+    if Rpcrt4CoreHost.binding_validate(entry.binding).is_err() {
+        return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+    }
+    .Ok(entry)
+}
+
+priv fn ctx_client_obtain(
+    mut st: Rpcrt4CoreState,
+    source: u64,
+    wire: WireContext,
+) -> Result<u64, i32> needs { Rpcrt4CoreHost } {
+    if st.ctx_client_by_uuid.lookup(wire.uuid) is .Some(existing) {
+        if ctx_client_get(st, existing) is .Err(e) { return .Err(e) }
+        return .Ok(existing)
+    }
+    let .Some(next) = chk_add_u32(st.ctx_client_last, 1u32) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let handle = NDRC_HANDLE_PREFIX | next.to_u64()
+    let dup = match Rpcrt4CoreHost.binding_duplicate(source) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    st.ctx_client_last = next
+    st.ctx_client_entries.insert(handle, ClientCtxEntry { binding: dup, wire })
+    st.ctx_client_by_uuid.insert(wire.uuid, handle)
+    .Ok(handle)
+}
+
+priv fn ctx_client_remove(mut st: Rpcrt4CoreState, handle: u64) -> Result<u64, i32> {
+    let .Some(entry) = st.ctx_client_entries.remove(handle) else {
+        return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+    }
+    let _ = st.ctx_client_by_uuid.remove(entry.wire.uuid)
+    .Ok(entry.binding)
+}
+
+priv fn ctx_client_binding(st: Rpcrt4CoreState, handle: u64) -> Result<u64, i32> needs { Rpcrt4CoreHost } {
+    match ctx_client_get(st, handle) { .Ok(e) => .Ok(e.binding), .Err(e) => .Err(e) }
+}
+
+priv fn ctx_client_marshal_raw(
+    mut st: Rpcrt4CoreState,
+    handle: u64,
+    wire_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, wire_va, CTX_WIRE_SIZE, true) { return .Err(RPC_X_BAD_STUB_DATA) }
+    let val = if handle == 0u64 {
+        WireContext {}
+    } else {
+        match ctx_client_get(st, handle) { .Ok(e) => e.wire, .Err(e) => return .Err(e) }
+    }
+    wr_u32(wire_va, 0u64, val.attributes)
+    wr_uuid(wire_va, 4u64, val.uuid)
+    .Ok(())
+}
+
+priv fn ctx_client_unmarshal_raw(
+    mut st: Rpcrt4CoreState,
+    slot: u64,
+    binding: u64,
+    wire_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, slot, 8u64, true) { return .Err(RPC_X_BAD_STUB_DATA) }
+    let attrs = match ndr_rd_u32(mut st, wire_va, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let uuid = match ndr_rd_uuid(mut st, wire_va, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let release_id = 0u64
+    let handle = if uuid.is_nil() {
+        let old = match ndr_rd_u64(mut st, slot, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if old != 0u64 {
+            release_id = match ctx_client_remove(mut st, old) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        }
+        0u64
+    } else {
+        match ctx_client_obtain(mut st, binding, WireContext { attributes: attrs, uuid }) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+    }
+    wr_u64(slot, 0u64, handle)
+    if release_id != 0u64 { Rpcrt4CoreHost.binding_discard(release_id) }
+    .Ok(())
+}
+
+priv fn ctx_client_destroy(
+    mut st: Rpcrt4CoreState,
+    slot: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
+        return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+    }
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot)
+    wr_u64(slot, 0u64, 0u64)
+    let id = match ctx_client_remove(mut st, handle) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    Rpcrt4CoreHost.binding_discard(id)
+    .Ok(())
+}
+
+priv fn ctx_client_stub_marshal(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    handle: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, true) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let base = match ndr_rd_u64(mut st, msg, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let slen = match ndr_rd_u32(mut st, stub, 40u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let .Some(end) = chk_add(base, slen) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    if base == 0u64 || range.cursor < base || range.next > end { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ctx_client_marshal_raw(mut st, handle, range.aligned) is .Err(e) { return .Err(e) }
+    if range.aligned > range.cursor {
+        port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+    }
+    wr_u64(stub, 8u64, range.next)
+    .Ok(())
+}
+
+priv fn ctx_client_stub_unmarshal(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    slot: u64,
+    binding: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, false) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let end = match ndr_rd_u64(mut st, stub, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if range.next > end { return .Err(RPC_X_BAD_STUB_DATA) }
+    let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_rd_u32(mut st, msg, 8u64) is .Err(e) { return .Err(e) }
+    let buf_field = sat_add(stub, 8u64)
+    if ranges_overlap(slot, 8u64, buf_field, 8u64) { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ctx_client_unmarshal_raw(mut st, slot, binding, range.aligned) is .Err(e) { return .Err(e) }
+    wr_u64(stub, 8u64, range.next)
+    .Ok(())
+}
+
+priv fn ctx_client_size(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    format: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let fc = match ndr_rd_u8(mut st, format, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if fc != FC_BIND_CONTEXT { return .Err(RPC_S_INTERNAL_ERROR) }
+    if ndr_access(mut st, stub, 44u64, true) is .Err(e) { return .Err(e) }
+    let cur = match ndr_rd_u32(mut st, stub, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let .Some(aligned) = chk_next_mult_u32(cur, 4u32) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let .Some(next) = chk_add_u32(aligned, 20u32) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    wr_u32(stub, 40u64, next)
+    .Ok(())
+}
+
+priv fn op_ss_get_context_binding(
+    mut st: Rpcrt4CoreState,
+    handle: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, out, 8u64, true) { return RPC_S_INVALID_ARG }
+    match ctx_client_binding(st, handle) {
+        .Ok(b) => {
+            wr_u64(out, 0u64, b)
+            RPC_S_OK
+        }
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server context handles (`context/server.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_srv_conflict(st: Rpcrt4CoreState, uuid: UuidKey, exclusive: bool, own: u64) -> bool {
+    if uuid.is_nil() { return false }
+    let keys = st.ctx_srv_active.keys_view()
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if h == own { continue }
+        if st.ctx_srv_active.lookup(h) is .Some(other) {
+            if other.uuid == uuid && (exclusive || other.exclusive) { return true }
+        }
+    }
+    false
+}
+
+priv fn ctx_srv_is_borrowed(st: Rpcrt4CoreState, uuid: UuidKey) -> bool {
+    let keys = st.ctx_srv_active.keys_view()
+    for i in 0u64..keys.len() {
+        if st.ctx_srv_active.lookup(keys[i]) is .Some(b) {
+            if b.uuid == uuid { return true }
+        }
+    }
+    false
+}
+
+priv fn ctx_srv_collect_and_rundown(mut st: Rpcrt4CoreState) needs { Rpcrt4CoreHost } {
+    let due: Vec<UuidKey> = []
+    let keys = st.ctx_srv_records.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.ctx_srv_records.lookup(k) is .Some(rec) {
+            if rec.retiring && !ctx_srv_is_borrowed(st, k) { due.push(k) }
+        }
+    }
+    let run_list: Vec<ServerCtxRecord> = []
+    for i in 0u64..due.len() {
+        if st.ctx_srv_records.remove(due[i]) is .Some(rec) { run_list.push(rec) }
+    }
+    for i in 0u64..run_list.len() {
+        let rec = run_list[i]
+        if rec.user != 0u64 && rec.rundown != 0u64 && Rpcrt4CoreHost.valid_callback(rec.rundown) {
+            let _ = Rpcrt4CoreHost.call_guest8(rec.rundown, rec.user, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn ctx_srv_retire_assoc(mut st: Rpcrt4CoreState, assoc_id: u64) needs { Rpcrt4CoreHost } {
+    let keys = st.ctx_srv_records.keys_view()
+    let mark: Vec<UuidKey> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.ctx_srv_records.lookup(k) is .Some(rec) && rec.assoc_id == assoc_id { mark.push(k) }
+    }
+    for i in 0u64..mark.len() {
+        if st.ctx_srv_records.remove(mark[i]) is .Some(rec) {
+            let r = rec
+            r.retiring = true
+            st.ctx_srv_records.insert(mark[i], r)
+        }
+    }
+    ctx_srv_collect_and_rundown(mut st)
+}
+
+/// Retire server contexts matching optional interface ID and/or manager type UUID.
+pub fn ctx_srv_unregister(
+    mut st: Rpcrt4CoreState,
+    id: Option<IfIdKey>,
+    ty: Option<UuidKey>,
+) needs { Rpcrt4CoreHost } {
+    let keys = st.ctx_srv_records.keys_view()
+    let mark: Vec<UuidKey> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.ctx_srv_records.lookup(k) is .Some(rec) {
+            let ok_id = match id { .Some(v) => rec.service_if == v, .None => true }
+            let ok_ty = match ty { .Some(v) => rec.service_obj == v, .None => true }
+            if ok_id && ok_ty { mark.push(k) }
+        }
+    }
+    for i in 0u64..mark.len() {
+        if st.ctx_srv_records.remove(mark[i]) is .Some(rec) {
+            let r = rec
+            r.retiring = true
+            st.ctx_srv_records.insert(mark[i], r)
+        }
+    }
+    ctx_srv_collect_and_rundown(mut st)
+}
+
+priv fn ctx_srv_release_server(mut st: Rpcrt4CoreState, server: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let drop_keys: Vec<u64> = []
+    let keys = st.ctx_srv_active.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.ctx_srv_active.lookup(k) is .Some(b) && b.server == server { drop_keys.push(k) }
+    }
+    for i in 0u64..drop_keys.len() {
+        if st.ctx_srv_active.remove(drop_keys[i]) is .Some(b) {
+            scratch_free(mut st, b.va)
+        }
+    }
+    ctx_srv_collect_and_rundown(mut st)
+}
+
+priv fn ctx_srv_current(st: Rpcrt4CoreState, binding: u64) -> Result<CallFrame, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match calls_current(st) {
+        .Some(f) if f.server == binding => .Ok(f)
+        _ => .Err(RPC_S_INVALID_BINDING)
+    }
+}
+
+priv fn ctx_srv_exclusive(st: Rpcrt4CoreState, flags: u32) -> Result<bool, i32> {
+    if flags == 0u32 { .Ok(!st.ctx_srv_unserialized) }
+    else if flags == CTX_SERIALIZE { .Ok(true) }
+    else if flags == CTX_SHARED { .Ok(false) }
+    else { .Err(RPC_S_INVALID_ARG) }
+}
+
+priv fn ctx_srv_unmarshal(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    wire_va: u64,
+    representation: u32,
+    guard_val: u64,
+    flags: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let excl = match ctx_srv_exclusive(st, flags) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let input = if wire_va == 0u64 {
+        WireContext {}
+    } else {
+        if representation != 0x10u32 { return .Err(RPC_S_CANNOT_SUPPORT) }
+        let attrs = match ndr_rd_u32(mut st, wire_va, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let uuid = match ndr_rd_uuid(mut st, wire_va, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        WireContext { attributes: attrs, uuid }
+    }
+    if input.attributes != 0u32 { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+    let user = if input.uuid.is_nil() {
+        0u64
+    } else {
+        let .Some(rec) = st.ctx_srv_records.lookup(input.uuid) else { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+        if rec.retiring || rec.assoc_id != frame.assoc_id || rec.guard_val != guard_val {
+            return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+        }
+        if ctx_srv_conflict(st, input.uuid, excl, 0u64) { return .Err(RPC_S_CALL_IN_PROGRESS) }
+        rec.user
+    }
+    if st.ctx_srv_active.len() >= CTX_SRV_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let va = scratch_alloc(mut st, 24u64)
+    if va == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    wr_u64(va, 0u64, 0u64)
+    wr_u64(va, 8u64, 0u64)
+    wr_u64(va, 16u64, user)
+    st.ctx_srv_active.insert(va, ServerCtxBorrow {
+        va, server: binding, uuid: input.uuid, guard_val, exclusive: excl
+    })
+    .Ok(va)
+}
+
+priv fn ctx_srv_marshal(
+    mut st: Rpcrt4CoreState,
+    binding: u64,
+    handle: u64,
+    wire_va: u64,
+    rundown: u64,
+    guard_val: u64,
+    flags: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    if ctx_srv_exclusive(st, flags) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, wire_va, CTX_WIRE_SIZE, true) is .Err(e) { return .Err(e) }
+    if ranges_overlap(wire_va, CTX_WIRE_SIZE, handle, 24u64) { return .Err(RPC_X_BAD_STUB_DATA) }
+    if rundown != 0u64 && !Rpcrt4CoreHost.valid_callback(rundown) { return .Err(RPC_S_INVALID_ARG) }
+    let .Some(borrowed) = st.ctx_srv_active.lookup(handle) else { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+    if borrowed.server != binding || borrowed.guard_val != guard_val {
+        return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+    }
+    let user = port_guest_mem.GuestMemSys.rd_u64(handle + 16u64)
+    let uuid = borrowed.uuid
+    if !uuid.is_nil() {
+        let .Some(rec) = st.ctx_srv_records.lookup(uuid) else { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+        if rec.retiring || rec.assoc_id != frame.assoc_id || rec.guard_val != guard_val {
+            return .Err(RPC_X_SS_CONTEXT_MISMATCH)
+        }
+        if rec.user != user && ctx_srv_conflict(st, uuid, true, handle) {
+            return .Err(RPC_S_CALL_IN_PROGRESS)
+        }
+        if user == 0u64 {
+            let _ = st.ctx_srv_records.remove(uuid)
+            uuid = UuidKey {}
+        } else if st.ctx_srv_records.remove(uuid) is .Some(r2) {
+            let rr = r2
+            rr.user = user
+            st.ctx_srv_records.insert(uuid, rr)
+        }
+    } else if user != 0u64 {
+        if st.ctx_srv_records.len() >= CTX_SRV_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+        uuid = new_uuid()
+        if st.ctx_srv_records.contains(uuid) { return .Err(RPC_S_UUID_LOCAL_ONLY) }
+        if frame.assoc_id != 0u64 {
+            let assoc = st.associations.remove(frame.assoc_id) ?? AssociationState {}
+            assoc.has_contexts = true
+            st.associations.insert(frame.assoc_id, assoc)
+        }
+        st.ctx_srv_records.insert(uuid, ServerCtxRecord {
+            assoc_id: frame.assoc_id
+            service_if: frame.service_if
+            service_obj: frame.service_obj
+            guard_val
+            user
+            rundown
+            retiring: false
+        })
+    }
+    wr_u32(wire_va, 0u64, 0u32)
+    wr_uuid(wire_va, 4u64, uuid)
+    let _ = st.ctx_srv_active.remove(handle)
+    scratch_free(mut st, handle)
+    .Ok(())
+}
+
+priv fn op_ctx_srv_lock(
+    mut st: Rpcrt4CoreState,
+    binding_arg: u64,
+    user: u64,
+    exclusive: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let binding = current_or_explicit(st, binding_arg)
+    if ctx_srv_current(st, binding).is_err() { return RPC_S_INVALID_BINDING }
+    if user == 0u64 { return RPC_S_INVALID_ARG }
+    let found = 0u64
+    let found_uuid = UuidKey {}
+    let matches = 0u64
+    let keys = st.ctx_srv_active.keys_view()
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if st.ctx_srv_active.lookup(h) is .Some(b) {
+            if b.server == binding && port_guest_mem.GuestMemSys.rd_u64(b.va + 16u64) == user {
+                found = h
+                found_uuid = b.uuid
+                matches += 1u64
+            }
+        }
+    }
+    if matches != 1u64 { return RPC_X_SS_CONTEXT_MISMATCH }
+    if ctx_srv_conflict(st, found_uuid, exclusive, found) { return RPC_S_CALL_IN_PROGRESS }
+    if st.ctx_srv_active.remove(found) is .Some(b) {
+        let br = b
+        br.exclusive = exclusive
+        st.ctx_srv_active.insert(found, br)
+    }
+    RPC_S_OK
+}
+
+@derive(Copy, Default)
+priv struct SrvStubInfo {
+    message: u64
+    binding: u64
+    guard_val: u64
+    flags: u32
+    representation: u32
+}
+
+priv fn ctx_srv_load_stub(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    has_fmt: bool,
+    format: u64,
+) -> Result<SrvStubInfo, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let msg = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let binding = match ndr_rd_u64(mut st, msg, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let frame = match ctx_srv_current(st, binding) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let is_client = match ndr_rd_u8(mut st, stub, 56u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if frame.message != msg || is_client != 0u8 { return .Err(RPC_X_BAD_STUB_DATA) }
+    let rep = match ndr_rd_u32(mut st, msg, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let guard_val = 0u64
+    let flags = 0u32
+    if has_fmt {
+        let kind = match ndr_rd_u8(mut st, format, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let attrs = match ndr_rd_u8(mut st, format, 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if kind != FC_BIND_CONTEXT { return .Err(RPC_X_BAD_STUB_DATA) }
+        if (attrs & 0x02u8) != 0u8 { flags |= CTX_SERIALIZE }
+        if (attrs & 0x04u8) != 0u8 { flags |= CTX_SHARED }
+        if (attrs & 0x08u8) != 0u8 {
+            let desc = match ndr_rd_u64(mut st, stub, 168u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let spec = match ndr_rd_u64(mut st, desc, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let msg_if = match ndr_rd_u64(mut st, msg, 40u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if spec != msg_if { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+            let ifid = match interface_from_spec(mut st, spec) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if ifid != frame.service_if { return .Err(RPC_X_SS_CONTEXT_MISMATCH) }
+            guard_val = spec + 4u64
+        }
+    }
+    .Ok(SrvStubInfo { message: msg, binding, guard_val, flags, representation: rep })
+}
+
+priv fn ctx_srv_read_stub(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    has_fmt: bool,
+    format: u64,
+    initialize: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let s = match ctx_srv_load_stub(mut st, stub, has_fmt, format) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if initialize {
+        return ctx_srv_unmarshal(mut st, s.binding, 0u64, s.representation, s.guard_val, s.flags)
+    }
+    let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, false) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let start = match ndr_rd_u64(mut st, s.message, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mlen = match ndr_rd_u32(mut st, s.message, 24u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let .Some(end) = chk_add(start, mlen) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    if range.cursor < start || range.next > end { return .Err(RPC_X_BAD_STUB_DATA) }
+    let handle = match ctx_srv_unmarshal(mut st, s.binding, range.aligned, s.representation, s.guard_val, s.flags) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    wr_u64(stub, 8u64, range.next)
+    .Ok(handle)
+}
+
+priv fn ctx_srv_write_stub(
+    mut st: Rpcrt4CoreState,
+    stub: u64,
+    handle: u64,
+    rundown: u64,
+    has_fmt: bool,
+    format: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let s = match ctx_srv_load_stub(mut st, stub, has_fmt, format) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let range = match ndr_stub_window(mut st, stub, 4u64, CTX_WIRE_SIZE, true) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let start = match ndr_rd_u64(mut st, s.message, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let slen = match ndr_rd_u32(mut st, stub, 40u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let .Some(end) = chk_add(start, slen) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    if range.cursor < start || range.next > end { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ctx_srv_marshal(mut st, s.binding, handle, range.aligned, rundown, s.guard_val, s.flags) is .Err(e) {
+        return .Err(e)
+    }
+    if range.aligned > range.cursor {
+        port_guest_mem.GuestMemSys.zero(range.cursor, range.aligned - range.cursor)
+    }
+    wr_u64(stub, 8u64, range.next)
+    .Ok(())
+}

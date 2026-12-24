@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs, ndr.rs, ndr/stub.rs, and
+// ndr/tables.rs. Wine 12.0-rc2 dlls/rpcrt4/rpcrt4_main.c (Copyright 2000
+// Huw D M Davies for CodeWeavers), ndr_marshall.c (Copyright 2002 Greg Turner
+// and 2003-2006 CodeWeavers), ndr_clientserver.c (Copyright 2002 Ove Kåven,
+// TransGaming Technologies), and include/rpcdce.h (Copyright 2000 Francois Gouget).
+
+/// Core ABI constants, RPC status codes, owned `Rpcrt4CoreState`, fail-closed
+/// `Rpcrt4CoreHost` service, opaque handle IDs (strictly `0x00` top byte), and
+/// unaligned-safe guest-memory / string / NDR / heap helpers for `win32_rpcrt4_core`.
+namespace win32_rpcrt4_core
+
+/// Package ABI version for `win32_rpcrt4_core`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const RPCRT4_DLL: str = "rpcrt4.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_1100_0000, 0xFFFF_4000_1200_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1100_0000u64
+/// Byte stride between adjacent synthetic dispatch VAs.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Internal non-exported callback VA sub-band inside the 16 MiB slot `0x11` band
+/// (covers COM factory/proxy vtables, typeinfo release, stubless slots 3..=32, and
+/// internal `NdrPipeAlloc` / `NdrAsyncPipe*` callbacks).
+pub const INTERNAL_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Number of exported `.DataPtr` globals (`NdrTypeFlags`).
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+/// Byte size of exported `NdrTypeFlags` (`256 * size_of::<u32>()`).
+pub const NDR_TYPE_FLAGS_BYTES: u64 = 1024u64
+/// Offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+// Opaque handle prefixes using strictly `0x00` top byte (no top-byte handle tags).
+priv const EP_INQUIRY_PREFIX: u64 = 0x0011_0001_0000_0000u64
+priv const NDRC_HANDLE_PREFIX: u64 = 0x0011_0002_0000_0000u64
+
+// Documented Win32 / RPC status codes.
+pub const RPC_S_OK: i32 = 0
+pub const RPC_S_ACCESS_DENIED: i32 = 5
+pub const RPC_X_SS_CONTEXT_MISMATCH: i32 = 6
+pub const RPC_S_OUT_OF_MEMORY: i32 = 14
+pub const RPC_S_INVALID_ARG: i32 = 87
+pub const RPC_S_BUFFER_TOO_SMALL: i32 = 122
+pub const RPC_S_IO_PENDING: i32 = 997
+pub const RPC_S_TIMEOUT: i32 = 1460
+pub const RPC_S_INVALID_STRING_BINDING: i32 = 1700
+pub const RPC_S_WRONG_KIND_OF_BINDING: i32 = 1701
+pub const RPC_S_INVALID_BINDING: i32 = 1702
+pub const RPC_S_PROTSEQ_NOT_SUPPORTED: i32 = 1703
+pub const RPC_S_INVALID_RPC_PROTSEQ: i32 = 1704
+pub const RPC_S_INVALID_ENDPOINT_FORMAT: i32 = 1706
+pub const RPC_S_INVALID_NET_ADDR: i32 = 1707
+pub const RPC_S_NO_ENDPOINT_FOUND: i32 = 1708
+pub const RPC_S_INVALID_TIMEOUT: i32 = 1709
+pub const RPC_S_OBJECT_NOT_FOUND: i32 = 1710
+pub const RPC_S_ALREADY_REGISTERED: i32 = 1711
+pub const RPC_S_ALREADY_LISTENING: i32 = 1713
+pub const RPC_S_NO_PROTSEQS_REGISTERED: i32 = 1714
+pub const RPC_S_NOT_LISTENING: i32 = 1715
+pub const RPC_S_UNKNOWN_IF: i32 = 1717
+pub const RPC_S_NO_BINDINGS: i32 = 1718
+pub const RPC_S_OUT_OF_RESOURCES: i32 = 1721
+pub const RPC_S_SERVER_UNAVAILABLE: i32 = 1722
+pub const RPC_S_SERVER_TOO_BUSY: i32 = 1723
+pub const RPC_S_INVALID_NETWORK_OPTIONS: i32 = 1724
+pub const RPC_S_NO_CALL_ACTIVE: i32 = 1725
+pub const RPC_S_UNSUPPORTED_TRANS_SYN: i32 = 1730
+pub const RPC_S_INVALID_BOUND: i32 = 1734
+pub const RPC_S_UNSUPPORTED_NAME_SYNTAX: i32 = 1737
+pub const RPC_S_MAX_CALLS_TOO_SMALL: i32 = 1742
+pub const RPC_S_STRING_TOO_LONG: i32 = 1743
+pub const RPC_S_PROCNUM_OUT_OF_RANGE: i32 = 1745
+pub const RPC_S_BINDING_HAS_NO_AUTH: i32 = 1746
+pub const RPC_S_UNKNOWN_AUTHN_SERVICE: i32 = 1747
+pub const RPC_S_UNKNOWN_AUTHN_LEVEL: i32 = 1748
+pub const RPC_S_UNKNOWN_AUTHZ_SERVICE: i32 = 1750
+pub const EPT_S_INVALID_ENTRY: i32 = 1751
+pub const EPT_S_NOT_REGISTERED: i32 = 1753
+pub const RPC_S_INVALID_VERS_OPTION: i32 = 1756
+pub const RPC_S_INCOMPLETE_NAME: i32 = 1755
+pub const RPC_S_ENTRY_ALREADY_EXISTS: i32 = 1760
+pub const RPC_S_ENTRY_NOT_FOUND: i32 = 1761
+pub const RPC_S_CANNOT_SUPPORT: i32 = 1764
+pub const RPC_S_NO_CONTEXT_AVAILABLE: i32 = 1765
+pub const RPC_S_INTERNAL_ERROR: i32 = 1766
+pub const RPC_X_NO_MORE_ENTRIES: i32 = 1772
+pub const RPC_X_NULL_REF_POINTER: i32 = 1780
+pub const RPC_X_ENUM_VALUE_OUT_OF_RANGE: i32 = 1781
+pub const RPC_X_BAD_STUB_DATA: i32 = 1783
+pub const RPC_X_INVALID_BUFFER: i32 = 1784
+pub const RPC_S_CALL_IN_PROGRESS: i32 = 1791
+pub const RPC_S_NO_INTERFACES: i32 = 1817
+pub const RPC_S_CALL_CANCELLED: i32 = 1818
+pub const RPC_S_NO_PRINC_NAME: i32 = 1822
+pub const RPC_S_UUID_LOCAL_ONLY: i32 = 1824
+pub const RPC_S_CALL_FAILED_DNE_NOT_CANCELLED: i32 = 1826
+pub const RPC_X_WRONG_STUB_VERSION: i32 = 1829
+pub const RPC_X_INVALID_PIPE_OBJECT: i32 = 1830
+pub const RPC_X_WRONG_PIPE_ORDER: i32 = 1831
+pub const RPC_S_INVALID_OBJECT: i32 = 1900
+pub const RPC_S_SEND_INCOMPLETE: i32 = 1913
+pub const RPC_S_INVALID_ASYNC_HANDLE: i32 = 1914
+pub const RPC_X_PIPE_CLOSED: i32 = 1916
+pub const RPC_X_PIPE_DISCIPLINE_ERROR: i32 = 1917
+pub const RPC_X_PIPE_EMPTY: i32 = 1918
+
+pub const MAX_RPC_STRING: u64 = 65536u64
+pub const NDR_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+
+// [MS-RPCE] 2.2.4.12 NDR transfer syntax v2.0.
+pub const NDR32_LO: u64 = 0x11C9_1CEB_8A88_5D04u64
+pub const NDR32_HI: u64 = 0x6048_102B_0008_E89Fu64
+pub const NDR32_VER: u32 = 2u32
+
+// Well-known COM IIDs (little-endian pairs).
+priv const IID_UNKNOWN_LO: u64 = 0x0000_0000_0000_0000u64
+priv const IID_UNKNOWN_HI: u64 = 0x4600_0000_0000_00C0u64
+priv const IID_FACTORY_LO: u64 = 0x101A_593B_D5F5_69D0u64
+priv const IID_FACTORY_HI: u64 = 0x7ABF_2D2B_0008_69B5u64
+priv const IID_PROXY_LO: u64 = 0x101A_593B_D5F5_6A34u64
+priv const IID_PROXY_HI: u64 = 0x7ABF_2D2B_0008_69B5u64
+
+priv const CLASS_E_CLASSNOTAVAILABLE_HR: i32 = -0x7FFB_FEEF // 0x8004_0111
+priv const RPC_E_DISCONNECTED_HR: i32 = -0x7FFE_FEF8 // 0x8001_0108
+priv const RPC_E_UNEXPECTED_HR: i32 = -0x7FFE_0001 // 0x8001_FFFF
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_all`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (`NdrTypeFlags`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments passed from `HostCall`.
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// 16-byte raw Windows UUID stored as two little-endian `u64` words.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct UuidKey {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+/// Return `true` iff `u` is the all-zero nil UUID.
+pub fn UuidKey.is_nil(u: UuidKey) -> bool {
+    u.lo == 0u64 && u.hi == 0u64
+}
+
+/// 20-byte `RPC_IF_ID` / `RPC_SYNTAX_IDENTIFIER` (UUID + packed major/minor `u32`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct IfIdKey {
+    pub uuid: UuidKey = UuidKey {}
+    pub ver: u32 = 0u32
+}
+
+/// Local `ncalrpc` endpoint descriptor exchanged across `Rpcrt4CoreHost`.
+@derive(Eq, Show)
+pub struct RpcPeer {
+    pub address: str
+    pub endpoint: str
+    pub dynamic: bool
+}
+
+/// Client-side RPC binding authentication metadata (matches `identity::Auth`).
+@derive(Eq, Show)
+pub struct RpcAuthInfo {
+    pub principal: Option<str>
+    pub level: u32
+    pub authorization: u32
+    pub qos0: u32
+    pub qos1: u32
+    pub qos2: u32
+    pub qos3: u32
+}
+
+/// Flattened 80-byte Win64 `RPC_MESSAGE` descriptor for `transport_exchange`.
+@derive(Default, Eq, Show)
+pub struct RpcTransportMsg {
+    pub handle: u64 = 0u64
+    pub representation: u32 = 0x10u32
+    pub buffer: u64 = 0u64
+    pub length: u32 = 0u32
+    pub proc_num: u32 = 0u32
+    pub syntax: u64 = 0u64
+    pub interface_va: u64 = 0u64
+    pub token: u64 = 0u64
+    pub epv: u64 = 0u64
+    pub import_context: u64 = 0u64
+    pub flags: u32 = 0u32
+}
+
+/// Result returned by `ndr_msg_get_for_stub`.
+@derive(Copy, Default, Eq, Show)
+pub struct NdrAllocResult {
+    pub addr: u64 = 0u64
+    pub has_retired: bool = false
+    pub retired_base: u64 = 0u64
+    pub retired_limit: u64 = 0u64
+}
+
+/// Borrowed descriptor addresses for a native `oleaut32` `ITypeInfo` fast path.
+@derive(Eq, Show)
+pub struct TypeInfoNativeSnapshot {
+    pub attr_va: u64
+    pub parent_attr_va: u64
+    pub lib_attr_va: u64
+    pub method_desc_vas: Vec<u64>
+}
+
+/// Decoupled host-integration service bridging `win32_rpcrt4_core` to the
+/// process heap, VM protections, guest callback dispatcher, SEH sink, threads,
+/// ETW, `combase`/`oleaut32`, and sibling `win32-rpcrt4-b` (`binding`, `ndr`,
+/// `managers`, `transport`, `asynchronous`, `ss`).
+/// Defaults to fail-closed `Rpcrt4CoreHost.Unavailable`.
+pub service Rpcrt4CoreHost default Rpcrt4CoreHost.Unavailable {
+    // Memory probing & allocator bridge
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn has_process_heap() -> bool
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn ole_alloc(size: u64) -> Option<u64>
+    fn ole_free(ptr: u64) -> Option<bool>
+
+    // Guest code validation, invocation, SEH & export resolution
+    fn valid_callback(addr: u64) -> bool
+    fn is_executable_addr(addr: u64) -> bool
+    fn call_guest8(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+    fn call_guest_n(target: u64, args: [u64]) -> Option<u64>
+    fn incoming_rsp_bounds() -> (u64, u64)
+    fn raise_exception(entry_va: u64, name: str, code: u32)
+    fn resolve_rpcrt4_export(name: str) -> Option<u64>
+    fn register_internal_va(va: u64)
+
+    // Process, thread, time, identity & Authz
+    fn current_thread_id() -> u64
+    fn is_thread_alive(tid: u64) -> bool
+    fn resolve_thread_handle(handle: u64) -> Option<u64>
+    fn current_process_id() -> u32
+    fn computer_name() -> str
+    fn user_name_sam() -> Option<str>
+    fn now_filetime() -> u64
+    fn new_guid_bytes() -> Option<Vec<u8>>
+    fn switch_to_thread()
+    fn sleep_ms(ms: u32)
+    fn wait_step_ms(ms: u32) -> bool
+    fn authz_free_context(ctx: u64) -> bool
+
+    // ETW (wmi182)
+    fn etw_event_register(guid_bytes: [u8]) -> Result<u64, u32>
+    fn etw_event_unregister(reg_handle: u64) -> u32
+    fn etw_event_enabled(reg_handle: u64, desc_bytes: [u8]) -> bool
+    fn etw_event_write_transfer(
+        reg_handle: u64,
+        desc_bytes: [u8],
+        payload: [u8],
+        chunk_lens: [u32],
+    ) -> u32
+
+    // Sibling win32-rpcrt4-b (`0x12`) binding bridge
+    fn binding_validate(handle: u64) -> Result<(), i32>
+    fn binding_is_server(handle: u64) -> Result<bool, i32>
+    fn binding_peer(handle: u64) -> Result<RpcPeer, i32>
+    fn binding_object(handle: u64) -> Result<UuidKey, i32>
+    fn binding_duplicate(handle: u64) -> Result<u64, i32>
+    fn binding_discard(handle: u64)
+    fn binding_trim()
+    fn binding_local(peer: RpcPeer, server: bool, object: UuidKey, entry_name: Option<str>) -> Result<u64, i32>
+    fn binding_resolve(handle: u64, object: UuidKey, endpoint: str) -> Result<(), i32>
+    fn binding_get_auth(handle: u64) -> Result<Option<RpcAuthInfo>, i32>
+    fn binding_set_auth(handle: u64, auth: Option<RpcAuthInfo>) -> i32
+
+    // Sibling managers, NDR, ss, async & transport bridge
+    fn managers_interfaces() -> Result<Vec<IfIdKey>, i32>
+    fn managers_method(iface: IfIdKey, obj: UuidKey, op: u32) -> Result<u64, i32>
+    fn ndr_convert_params(stub: u64, params_bytes: [u8], param_count: i32) -> Result<(), i32>
+    fn ndr_stub_init(msg: u64, stub: u64, desc: u64, has_op: bool, op: u32) -> Result<(), i32>
+    fn ndr_stub_get_buffer(stub: u64, size: u32, handle: u64) -> Result<u64, i32>
+    fn ndr_msg_owned_bounds(owner: u64, msg: u64) -> Result<(u64, u64), i32>
+    fn ndr_msg_get_for_stub(owner: u64, msg: u64, handle: u64, size: u32) -> Result<NdrAllocResult, i32>
+    fn ndr_msg_snapshot(owner: u64, msg: u64, len: u64) -> Result<Vec<u8>, i32>
+    fn ndr_msg_release(owner: u64, msg: u64) -> Result<(u64, u64), i32>
+    fn ndr_channel_bounds(stub: u64, msg: u64, channel: u64) -> Result<(u64, u64), i32>
+    fn ndr_channel_proxy_init(iface: u64, msg: u64, stub: u64, desc: u64, op: u32) -> Result<(), i32>
+    fn ndr_channel_proxy_get(iface: u64, stub: u64) -> Result<(), i32>
+    fn ndr_channel_proxy_exchange(stub: u64) -> Result<(), i32>
+    fn ndr_channel_proxy_free(stub: u64) -> Result<(), i32>
+    fn ndr_channel_stub_init(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32>
+    fn ndr_channel_stub_get(iface: u64, channel: u64, stub: u64) -> Result<(), i32>
+    fn ss_valid_free_callback(pfn: u64) -> bool
+    fn ss_free_callback(pfn: u64, buf: u64) -> Result<(), i32>
+    fn ss_alloc_callback(pfn: u64, size: u64) -> Result<u64, i32>
+    fn async_status(state_va: u64) -> i32
+    fn async_begin(state_va: u64, signal_id: u64) -> Result<(), i32>
+    fn async_deliver_ok(state_va: u64, reply_id: u64) -> Result<(), i32>
+    fn async_deliver_err(state_va: u64, code: i32) -> Result<(), i32>
+    fn async_server_begin(width: u64) -> Result<u64, i32>
+    fn async_server_finish(state_va: u64, invoked_ok: bool, err_code: i32) -> Result<u64, i32>
+    fn transport_exchange(req: RpcTransportMsg, payload: [u8], signal_id: u64) -> Result<Vec<u8>, i32>
+    fn transport_exchange_stub(stub: u64, end: u64) -> Result<u64, i32>
+    fn transport_free(msg_addr: u64) -> Result<(), i32>
+    fn transport_reallocate(msg_addr: u64, new_len: u32) -> Result<(), i32>
+    fn transport_receive(msg_addr: u64) -> Result<(), i32>
+
+    // COM / OLEAUT bridge
+    fn com_get_marshal_size_max(iid: UuidKey, obj: u64, ctx: u32) -> Result<u32, i32>
+    fn com_marshal_wdtp(obj: u64, iid: UuidKey, ctx: u32) -> Result<Vec<u8>, i32>
+    fn com_unmarshal_wdtp(ctx: u32, wdtp_bytes: [u8], iid: UuidKey) -> Result<u64, i32>
+    fn oleaut_inspect_type_info(info: u64, iid: UuidKey) -> Option<TypeInfoNativeSnapshot>
+}
+
+/// Fail-closed default `Rpcrt4CoreHost`.
+pub layer Rpcrt4CoreHost.Unavailable: Rpcrt4CoreHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn has_process_heap() -> bool { false }
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn ole_alloc(_size: u64) -> Option<u64> { .None }
+    fn ole_free(_ptr: u64) -> Option<bool> { .None }
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn is_executable_addr(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn call_guest_n(_t: u64, _args: [u64]) -> Option<u64> { .None }
+    fn incoming_rsp_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
+    fn resolve_rpcrt4_export(_name: str) -> Option<u64> { .None }
+    fn register_internal_va(_va: u64) {}
+    fn current_thread_id() -> u64 { 0u64 }
+    fn is_thread_alive(_tid: u64) -> bool { true }
+    fn resolve_thread_handle(_handle: u64) -> Option<u64> { .None }
+    fn current_process_id() -> u32 { 1u32 }
+    fn computer_name() -> str { "PORTFACTORY" }
+    fn user_name_sam() -> Option<str> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn new_guid_bytes() -> Option<Vec<u8>> { .None }
+    fn switch_to_thread() {}
+    fn sleep_ms(_ms: u32) {}
+    fn wait_step_ms(_ms: u32) -> bool { false }
+    fn authz_free_context(_ctx: u64) -> bool { false }
+    fn etw_event_register(_guid_bytes: [u8]) -> Result<u64, u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn etw_event_unregister(_reg_handle: u64) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn etw_event_enabled(_reg_handle: u64, _desc_bytes: [u8]) -> bool { false }
+    fn etw_event_write_transfer(
+        _reg_handle: u64, _desc_bytes: [u8], _payload: [u8], _chunk_lens: [u32],
+    ) -> u32 { win32_abi_core.ERROR_NOT_SUPPORTED }
+    fn binding_validate(_h: u64) -> Result<(), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_is_server(_h: u64) -> Result<bool, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_peer(_h: u64) -> Result<RpcPeer, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_object(_h: u64) -> Result<UuidKey, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_duplicate(_h: u64) -> Result<u64, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_discard(_h: u64) {}
+    fn binding_trim() {}
+    fn binding_local(_p: RpcPeer, _s: bool, _o: UuidKey, _e: Option<str>) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn binding_resolve(_h: u64, _o: UuidKey, _ep: str) -> Result<(), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_get_auth(_h: u64) -> Result<Option<RpcAuthInfo>, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn binding_set_auth(_h: u64, _a: Option<RpcAuthInfo>) -> i32 { RPC_S_INVALID_BINDING }
+    fn managers_interfaces() -> Result<Vec<IfIdKey>, i32> { .Ok([]) }
+    fn managers_method(_ifid: IfIdKey, _obj: UuidKey, _op: u32) -> Result<u64, i32> { .Err(RPC_S_UNKNOWN_IF) }
+    fn ndr_convert_params(_stub: u64, _params: [u8], _cnt: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_stub_init(_msg: u64, _stub: u64, _desc: u64, _ho: bool, _op: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_stub_get_buffer(_stub: u64, _sz: u32, _h: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_owned_bounds(_owner: u64, _msg: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<NdrAllocResult, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_msg_snapshot(_o: u64, _m: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Err(RPC_S_INVALID_BINDING) }
+    fn ndr_channel_bounds(_s: u64, _m: u64, _c: u64) -> Result<(u64, u64), i32> { .Err(RPC_X_BAD_STUB_DATA) }
+    fn ndr_channel_proxy_init(_i: u64, _m: u64, _s: u64, _d: u64, _o: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_get(_i: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_exchange(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_proxy_free(_s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_init(_m: u64, _s: u64, _d: u64, _c: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ndr_channel_stub_get(_i: u64, _c: u64, _s: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_valid_free_callback(_pfn: u64) -> bool { false }
+    fn ss_free_callback(_pfn: u64, _buf: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_alloc_callback(_pfn: u64, _sz: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_status(_sv: u64) -> i32 { RPC_S_INVALID_ASYNC_HANDLE }
+    fn async_begin(_sv: u64, _sig: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_ok(_sv: u64, _rid: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_err(_sv: u64, _code: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange(_r: RpcTransportMsg, _p: [u8], _sig: u64) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange_stub(_s: u64, _e: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_free(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_reallocate(_m: u64, _l: u32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_receive(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_get_marshal_size_max(_iid: UuidKey, _obj: u64, _ctx: u32) -> Result<u32, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_marshal_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_unmarshal_wdtp(_ctx: u32, _wdtp: [u8], _iid: UuidKey) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn oleaut_inspect_type_info(_info: u64, _iid: UuidKey) -> Option<TypeInfoNativeSnapshot> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Owned internal state records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct CallSignal {
+    pub status: i32 = 0
+    pub finished: bool = false
+}
+
+/// Active local RPC call frame (pushed by the host/transport during dispatch).
+@derive(Default, Eq, Show)
+pub struct CallFrame {
+    pub conn_id: u64 = 0u64
+    pub conn_first: bool = false
+    pub assoc_id: u64 = 0u64
+    pub service_if: IfIdKey = IfIdKey {}
+    pub service_obj: UuidKey = UuidKey {}
+    pub op: u64 = 0u64
+    pub server: u64 = 0u64
+    pub client: u64 = 0u64
+    pub message: u64 = 0u64
+    pub signal_id: u64 = 0u64
+}
+
+priv struct ThreadCalls {
+    timeout: i32
+    stack: Vec<CallFrame>
+}
+
+@derive(Copy, Default)
+priv struct AssociationState {
+    has_contexts: bool = false
+    connection: u64 = 0u64
+}
+
+priv struct EpEntry {
+    iface: IfIdKey
+    object: UuidKey
+    peer: RpcPeer
+    annotation: str
+}
+
+priv struct EpInquiry {
+    entries: Vec<EpEntry>
+    pos: u64
+}
+
+priv struct NsEntry {
+    name: str
+    iface: IfIdKey
+    peers: Vec<RpcPeer>
+}
+
+@derive(Copy, Default)
+priv struct WireContext {
+    attributes: u32 = 0u32
+    uuid: UuidKey = UuidKey {}
+}
+
+@derive(Copy, Default)
+priv struct ClientCtxEntry {
+    binding: u64
+    wire: WireContext
+}
+
+@derive(Default)
+priv struct ServerCtxRecord {
+    assoc_id: u64
+    service_if: IfIdKey
+    service_obj: UuidKey
+    guard_val: u64
+    user: u64
+    rundown: u64
+    retiring: bool
+}
+
+@derive(Copy, Default)
+priv struct ServerCtxBorrow {
+    va: u64
+    server: u64
+    uuid: UuidKey
+    guard_val: u64
+    exclusive: bool
+}
+
+@derive(Eq)
+priv enum ErrParam {
+    Ansi(Vec<u8>)
+    Wide(Vec<u16>)
+    Long(i32)
+    Short(i16)
+    Pointer(u64)
+    NoneVal
+}
+
+priv struct ErrRecord {
+    status: u32
+    pid: u32
+    timestamp: u64
+    params: Vec<ErrParam>
+}
+
+priv struct ErrSnapshot {
+    tok0: u64
+    tok1: u64
+    tok2: u64
+    records: Vec<ErrRecord>
+    pos: u64
+    pinned_vas: Vec<u64>
+}
+
+@derive(Copy, Default)
+priv struct PendingAcquire {
+    slot: u64
+    object: u64
+    readers: u64
+    releases: u64
+}
+
+@derive(Eq)
+priv struct ComImage {
+    base: u64
+    layout_bytes: Vec<u8>
+    procedures: Vec<u8>
+    iid: UuidKey
+    count: u64
+}
+
+priv struct ComStublessSlot {
+    target: u64
+    server_target: u64
+    proc: Option<Oi2Proc>
+}
+
+priv struct ComStublessTable {
+    image_id: Option<u64>
+    source: u64
+    stub_hdr: u64
+    hdr0: u64
+    hdr1: u64
+    iid: UuidKey
+    info: [u64; 6]
+    slots: Vec<ComStublessSlot>
+}
+
+priv struct ComProxy {
+    address: u64
+    bytes: u64
+    methods: u64
+    outer: u64
+    factory: u64
+    iid_va: u64
+    identity: UuidKey
+    channel: u64
+    ref_count: u64
+    retired: bool
+    table: Option<ComStublessTable>
+}
+
+@derive(Copy)
+priv struct ComOwnedStub {
+    address: u64
+    image_id: u64
+    server: u64
+    ref_count: u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct Oi2Param {
+    attr: u16
+    stack: u16
+    code: u8
+    reserved: u8
+}
+
+@derive(Eq)
+priv struct Oi2Record {
+    table: u64
+    align: u8
+    bytes: u8
+    fields: [u8; 56]
+}
+
+priv struct Oi2Proc {
+    desc: u64
+    index: u64
+    has_flags: bool
+    flags: u32
+    params: Vec<Oi2Param>
+    records: Vec<Option<Oi2Record>>
+}
+
+priv struct AsyncReply {
+    has_return: bool
+    return_width: u64
+    ret_val: u64
+    proc: Oi2Proc
+    values: Vec<[u64; 7]>
+    dests: Vec<(u64, u64)>
+}
+
+@derive(Copy, Default, Eq)
+priv struct StreamOwner {
+    stub_msg: u64
+    pipe_desc: u64
+    handle: u64
+}
+
+priv struct PipeStream {
+    owner: StreamOwner
+    send_buf: Vec<u8>
+    recv_buf: Option<Vec<u8>>
+    recv_pos: u64
+}
+
+@derive(Copy, Default)
+priv struct ActivePipeOp {
+    id: u64
+    a0: u64
+    l0: u64
+    a1: u64
+    l1: u64
+    a2: u64
+    l2: u64
+}
+
+priv struct HelperAllowlist {
+    helper: u64
+    vtable: u64
+    slots: [u64; 18]
+}
+
+@derive(Copy, Default)
+priv struct ClientPipeCb {
+    pm: u64 = 0u64
+    pipe_obj: u64 = 0u64
+    pull: u64 = 0u64
+    push: u64 = 0u64
+    alloc_fn: u64 = 0u64
+    state_va: u64 = 0u64
+}
+
+priv struct PipeSession {
+    stub_msg: u64
+    msg_addr: u64
+    pipe_desc: u64
+    alloc_ctx: u64
+    pipe_msg_base: u64
+    total_pipes: i16
+    helper: HelperAllowlist
+    client_pipes: Vec<ClientPipeCb>
+    has_partial_buf: bool
+    partial_buf_va: u64
+    partial_buf_size: u32
+    has_buffer_save: bool
+    buffer_save_va: u64
+    buffer_save_size: u32
+    completed: bool
+}
+
+/// Owned per-process state for all `202` `win32_rpcrt4_core` exports.
+/// Zero new `port_guest_mem` TLS or global slots. Call `.destroy()` to release
+/// all guest-memory mappings and heaps idempotently.
+pub struct Rpcrt4CoreState {
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv scratch_heap: Option<win32_rt_base.GuestHeap>
+    priv ndr_type_flags_va: u64
+    priv com_vtable_page_va: u64
+    priv factory_vtable_va: u64
+    priv proxy_vtable_va: u64
+    priv vtables_registered: bool
+
+    // Last raised RPC exception (for host inspection when SEH sink does not unwind).
+    pub last_exception_code: u32
+    pub last_exception_name: str
+    pub has_last_exception: bool
+
+    // calls
+    priv next_signal_id: u64
+    priv signals: Map<u64, CallSignal>
+    priv thread_calls: Map<u64, ThreadCalls>
+    priv next_conn_id: u64
+    priv associations: Map<u64, AssociationState>
+
+    // object
+    priv object_types: Map<UuidKey, UuidKey>
+    priv object_inquiry: u64
+
+    // server
+    priv listeners: Vec<RpcPeer>
+    priv srv_generation: u64
+    priv srv_waiting: bool
+    priv srv_running: bool
+    priv srv_max_calls: u32
+    priv srv_active: u32
+    priv srv_stack: u64
+    priv srv_stats: [u32; 4]
+    priv srv_authorize: u64
+    priv srv_idle_cleanup: bool
+    priv srv_sock_recv: u32
+    priv srv_sock_send: u32
+    priv srv_addr_change: u64
+    priv srv_forward_fn: u64
+
+    // endpoint
+    priv ep_entries: Vec<EpEntry>
+    priv ep_next: u32
+    priv ep_inquiries: Map<u64, EpInquiry>
+
+    // names
+    priv ns_entries: Vec<NsEntry>
+
+    // identity
+    priv server_principal: Option<str>
+
+    // context (client + server)
+    priv ctx_client_last: u32
+    priv ctx_client_entries: Map<u64, ClientCtxEntry>
+    priv ctx_client_by_uuid: Map<UuidKey, u64>
+    priv ctx_srv_unserialized: bool
+    priv ctx_srv_records: Map<UuidKey, ServerCtxRecord>
+    priv ctx_srv_active: Map<u64, ServerCtxBorrow>
+
+    // extended error info
+    priv err_propagate: bool
+    priv err_chains: Map<u64, Vec<ErrRecord>>
+    priv err_enum_last: u64
+    priv err_enums: Map<u64, ErrSnapshot>
+
+    // wmi182 ETW
+    priv etw_reg_handle: u64
+
+    // com
+    priv com_pending: Vec<PendingAcquire>
+    priv com_next_image_id: u64
+    priv com_images: Map<u64, ComImage>
+    priv com_proxies: Map<u64, ComProxy>
+    priv com_stubs: Map<u64, ComOwnedStub>
+    priv next_reply_id: u64
+    priv async_replies: Map<u64, AsyncReply>
+
+    // rpc110 pipes
+    priv pipe_streams: Map<u64, PipeStream>
+    priv pipe_total_staged: u64
+    priv pipe_next_op_id: u64
+    priv pipe_active_ops: Vec<ActivePipeOp>
+    priv pipe_sessions: Map<u64, PipeSession>
+}
+
+/// Construct a fresh, lazily initialized `Rpcrt4CoreState` (zero pages mapped).
+pub fn Rpcrt4CoreState.new() -> Rpcrt4CoreState {
+    Rpcrt4CoreState {
+        destroyed: false
+        heap: .None
+        scratch_heap: .None
+        ndr_type_flags_va: 0u64
+        com_vtable_page_va: 0u64
+        factory_vtable_va: 0u64
+        proxy_vtable_va: 0u64
+        vtables_registered: false
+        last_exception_code: 0u32
+        last_exception_name: ""
+        has_last_exception: false
+        next_signal_id: 1u64
+        signals: Map.new()
+        thread_calls: Map.new()
+        next_conn_id: 1u64
+        associations: Map.new()
+        object_types: Map.new()
+        object_inquiry: 0u64
+        listeners: []
+        srv_generation: 0u64
+        srv_waiting: false
+        srv_running: false
+        srv_max_calls: 0u32
+        srv_active: 0u32
+        srv_stack: 0u64
+        srv_stats: [0u32, 0u32, 0u32, 0u32]
+        srv_authorize: 0u64
+        srv_idle_cleanup: false
+        srv_sock_recv: 0u32
+        srv_sock_send: 0u32
+        srv_addr_change: 0u64
+        srv_forward_fn: 0u64
+        ep_entries: []
+        ep_next: 0u32
+        ep_inquiries: Map.new()
+        ns_entries: []
+        server_principal: .None
+        ctx_client_last: 0u32
+        ctx_client_entries: Map.new()
+        ctx_client_by_uuid: Map.new()
+        ctx_srv_unserialized: false
+        ctx_srv_records: Map.new()
+        ctx_srv_active: Map.new()
+        err_propagate: false
+        err_chains: Map.new()
+        err_enum_last: 0u64
+        err_enums: Map.new()
+        etw_reg_handle: 0u64
+        com_pending: []
+        com_next_image_id: 1u64
+        com_images: Map.new()
+        com_proxies: Map.new()
+        com_stubs: Map.new()
+        next_reply_id: 1u64
+        async_replies: Map.new()
+        pipe_streams: Map.new()
+        pipe_total_staged: 0u64
+        pipe_next_op_id: 0u64
+        pipe_active_ops: []
+        pipe_sessions: Map.new()
+    }
+}
+
+/// Return `true` after `Rpcrt4CoreState.destroy()` has run.
+pub fn Rpcrt4CoreState.is_destroyed(st: Rpcrt4CoreState) -> bool {
+    st.destroyed
+}
+
+/// Clear the recorded `last_exception` tuple on `st`.
+pub fn Rpcrt4CoreState.clear_last_exception(mut st: Rpcrt4CoreState) {
+    st.has_last_exception = false
+    st.last_exception_code = 0u32
+    st.last_exception_name = ""
+}
+
+/// Allocate and populate the read-only `NdrTypeFlags` guest page (idempotent).
+pub fn Rpcrt4CoreState.init_data(mut st: Rpcrt4CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.ndr_type_flags_va != 0u64 { return true }
+    let va = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if va == 0u64 { return false }
+    port_guest_mem.GuestMemSys.zero(va, 4096u64)
+    let raw = build_ndr_type_flags_bytes()
+    if (try port_guest_mem.write_from(va, raw.view_of())).is_err() {
+        let _ = (try port_guest_mem.vm_free(va, 4096u64)).is_ok()
+        return false
+    }
+    let _ = (try port_guest_mem.vm_protect(va, 4096u64, port_guest_mem.PROT_READ)).is_ok()
+    st.ndr_type_flags_va = va
+    true
+}
+
+/// Return the `.DataPtr` export list (`NdrTypeFlags` when initialized, empty otherwise).
+pub fn data_exports(st: Rpcrt4CoreState) -> Vec<DataExport> {
+    if st.destroyed || st.ndr_type_flags_va == 0u64 { return [] }
+    [DataExport {
+        dll: RPCRT4_DLL
+        name: "NdrTypeFlags"
+        va: st.ndr_type_flags_va
+        size: NDR_TYPE_FLAGS_BYTES
+    }]
+}
+
+/// Ensure `.DataPtr` globals are allocated and return their descriptors.
+pub fn ensure_data_exports(mut st: Rpcrt4CoreState) -> Vec<DataExport> needs { port_guest_mem.GuestMemSys } {
+    let _ = st.init_data()
+    data_exports(st)
+}
+
+/// Release all guest allocations and internal tables owned by `st`. Idempotent.
+pub fn Rpcrt4CoreState.destroy(mut st: Rpcrt4CoreState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    if st.ndr_type_flags_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.ndr_type_flags_va, 4096u64)).is_ok()
+        st.ndr_type_flags_va = 0u64
+    }
+    if st.com_vtable_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.com_vtable_page_va, 4096u64)).is_ok()
+        st.com_vtable_page_va = 0u64
+    }
+    st.factory_vtable_va = 0u64
+    st.proxy_vtable_va = 0u64
+    st.vtables_registered = false
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if std.mem.take(mut st.scratch_heap) is .Some(sh) {
+        let _ = (try sh.destroy()).is_ok()
+    }
+    st.signals = Map.new()
+    st.thread_calls = Map.new()
+    st.associations = Map.new()
+    st.object_types = Map.new()
+    st.object_inquiry = 0u64
+    st.listeners = []
+    st.srv_waiting = false
+    st.srv_running = false
+    st.ep_entries = []
+    st.ep_inquiries = Map.new()
+    st.ns_entries = []
+    st.server_principal = .None
+    st.ctx_client_entries = Map.new()
+    st.ctx_client_by_uuid = Map.new()
+    st.ctx_srv_records = Map.new()
+    st.ctx_srv_active = Map.new()
+    st.err_chains = Map.new()
+    st.err_enums = Map.new()
+    st.etw_reg_handle = 0u64
+    st.com_pending = []
+    st.com_images = Map.new()
+    st.com_proxies = Map.new()
+    st.com_stubs = Map.new()
+    st.async_replies = Map.new()
+    st.pipe_streams = Map.new()
+    st.pipe_total_staged = 0u64
+    st.pipe_active_ops = []
+    st.pipe_sessions = Map.new()
+}
+

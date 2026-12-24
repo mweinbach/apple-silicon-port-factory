@@ -1,0 +1,1055 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs and rpcrt4/*.rs.
+// Wine 12.0-rc2 dlls/rpcrt4/rpcrt4.spec (Copyright 2000 Huw D M Davies for
+// CodeWeavers, 2001 Ove Kåven, TransGaming Technologies; see THIRD_PARTY_NOTICES.md).
+
+/// Unit tests for `win32_rpcrt4_core`: catalog integrity (`201` `.FnPtr` + `1`
+/// `.DataPtr` `NdrTypeFlags` = `202` exports, `45` internal callback slots),
+/// `DllRegistry` preservation & stub upgrade, idempotent `.destroy()`,
+/// fail-closed `.Unavailable`, unaligned (`+1`) guest memory access, and
+/// behavioral parity tests across inline, calls, object, vector, names,
+/// info170, wmi182, server, endpoint, identity, context, extended, retail50,
+/// COM/interpreter, and pipes modules.
+namespace win32_rpcrt4_core
+
+priv const TEST_BUF_LEN: u64 = 32768u64
+
+priv fn alloc_tbuf() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TEST_BUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TEST_BUF_LEN)
+    va
+}
+
+priv fn free_tbuf(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TEST_BUF_LEN)).is_ok()
+}
+
+priv fn write_ansi_z(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn write_wide_z(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+}
+
+priv fn read_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b: Vec<u8> = []
+    for i in 0u64..1024u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if ch == 0u8 { break }
+        b.push(ch)
+    }
+    (try std.text.from_utf8(b)).ok() ?? ""
+}
+
+priv fn read_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let u: Vec<u16> = []
+    for i in 0u64..1024u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if ch == 0u16 { break }
+        u.push(ch)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..u.len() { out.push_byte((u[i] & 0xFFu16).to_u8()) }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn a0() -> Win64Args { Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn a1(c: u64) -> Win64Args { Win64Args.from_host_call(c, 0u64, 0u64, 0u64, 0u64) }
+priv fn a2(c: u64, d: u64) -> Win64Args { Win64Args.from_host_call(c, d, 0u64, 0u64, 0u64) }
+priv fn a3(c: u64, d: u64, r8: u64) -> Win64Args { Win64Args.from_host_call(c, d, r8, 0u64, 0u64) }
+priv fn a4(c: u64, d: u64, r8: u64, r9: u64) -> Win64Args { Win64Args.from_host_call(c, d, r8, r9, 0u64) }
+
+priv fn a_stk(rsp: u64, c: u64, d: u64, r8: u64, r9: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(c, d, r8, r9, rsp)
+}
+
+priv fn call_unavail(mut st: Rpcrt4CoreState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut st, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_host(mut st: Rpcrt4CoreState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_token_with_host(mut st, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+// ---------------------------------------------------------------------------
+// Mock host layer for cross-module & callback tests
+// ---------------------------------------------------------------------------
+
+priv const CB_SRV_METHOD: u64 = 0x0000_0001_0001_0030u64
+priv const CB_SRV_ADDREF: u64 = 0x0000_0001_0001_0010u64
+priv const CB_SRV_RELEASE: u64 = 0x0000_0001_0001_0020u64
+priv const CB_CH_GETBUF: u64 = 0x0000_0001_0001_0050u64
+priv const CB_CH_SENDRECV: u64 = 0x0000_0001_0001_0060u64
+priv const CB_CH_FREEBUF: u64 = 0x0000_0001_0001_0070u64
+priv const CB_LOCAL_OP0: u64 = 0x0000_0001_0001_0080u64
+priv const CB_LOOKUP: u64 = 0x0000_0001_0001_0090u64
+priv const CB_SRV_QI: u64 = 0x0000_0001_0001_00A0u64
+priv const CB_PIPE_BASE: u64 = 0x0000_0001_0002_0000u64
+priv const CB_RUNDOWN: u64 = 0x0000_0001_0001_00B0u64
+priv const CB_FWD: u64 = 0x0000_0001_0001_00C0u64
+priv const CB_ADDR: u64 = 0x0000_0001_0001_00D0u64
+
+priv struct MockBinding {
+    server: bool
+    peer: RpcPeer
+    object: UuidKey
+    auth: Option<RpcAuthInfo>
+}
+
+@derive(Default)
+priv struct MockRpcState {
+    tid: u64 = 77u64
+    etw_reg: u64 = 0x5555u64
+    etw_writes: u32 = 0u32
+    etw_last_id: u16 = 0u16
+    etw_last_op: u8 = 0u8
+    etw_unreg: u32 = 0u32
+    yields: u32 = 0u32
+    sleeps: u32 = 0u32
+    authz_freed: u32 = 0u32
+    guid_seq: u64 = 1u64
+    exc_count: u32 = 0u32
+    exc_code: u32 = 0u32
+    next_bind: u64 = 0x1000_0001u64
+    bindings: Map<u64, MockBinding> = Map.new()
+    pipe_desc_va: u64 = 0u64
+    pipe_arg_slot_in: u64 = 0u64
+    pipe_enum_pos: u32 = 0u32
+    pipe_enum_mode: u32 = 0u32 // 0 = empty, 1 = 1 IN pipe (server), 2 = 1 IN + 1 OUT
+    pipe_buf_va: u64 = 0u64
+    pipe_buf_len: u32 = 0u32
+    ch_reply_va: u64 = 0u64
+    ch_req_va: u64 = 0u64
+    ch_free_calls: u32 = 0u32
+    srv_calls: u32 = 0u32
+    rundown_calls: u32 = 0u32
+    local_mgr_va: u64 = 0u64
+    local_reply_va: u64 = 0u64
+    local_reply_len: u32 = 0u32
+    local_exchanges: u32 = 0u32
+    local_tx_bytes: Vec<u8> = []
+    local_rx_bytes: Vec<u8> = []
+}
+
+priv fn release_mock_rpc(move m: std.sync.Shared<std.sync.Mutex<MockRpcState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv fn is_mock_cb(addr: u64) -> bool {
+    addr == CB_SRV_METHOD || addr == CB_SRV_ADDREF || addr == CB_SRV_RELEASE
+        || addr == CB_CH_GETBUF || addr == CB_CH_SENDRECV || addr == CB_CH_FREEBUF
+        || addr == CB_LOCAL_OP0 || addr == CB_LOOKUP || addr == CB_SRV_QI
+        || addr == CB_RUNDOWN || addr == CB_FWD || addr == CB_ADDR
+        || (addr >= CB_PIPE_BASE && addr < CB_PIPE_BASE + 0x200u64)
+}
+
+priv layer MockRpcHost(move ms: std.sync.Shared<std.sync.Mutex<MockRpcState>>): Rpcrt4CoreHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock_rpc(move ms)
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> { .Some(span_plausible(addr, len)) }
+    fn has_process_heap() -> bool { false }
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn ole_alloc(_size: u64) -> Option<u64> { .None }
+    fn ole_free(_ptr: u64) -> Option<bool> { .None }
+    fn valid_callback(addr: u64) -> bool { is_mock_cb(addr) }
+    fn is_executable_addr(addr: u64) -> bool { is_mock_cb(addr) }
+    fn call_guest8(
+        target: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if target == CB_SRV_ADDREF {
+            let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+            return .Some(r)
+        }
+        if target == CB_SRV_RELEASE {
+            let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64)
+            let nx = if r > 0u64 { r - 1u64 } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, nx)
+            return .Some(nx)
+        }
+        if target == CB_SRV_QI {
+            let r = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 8u64, r)
+            port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+            return .Some(0u64)
+        }
+        if target == CB_SRV_METHOD {
+            std.sync.Shared.with_mutex(ms) { mut s => s.srv_calls += 1u32 }
+            let x = low_u32(a1)
+            port_guest_mem.GuestMemSys.wr_u32(a2, x * 2u32)
+            return .Some(0x1234u64)
+        }
+        if target == CB_LOCAL_OP0 {
+            let x = low_u32(a0)
+            port_guest_mem.GuestMemSys.wr_u32(a1, x + 10u32)
+            return .Some(42u64)
+        }
+        if target == CB_LOOKUP {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 0u32)
+            return .Some(1u64)
+        }
+        if target == CB_RUNDOWN {
+            std.sync.Shared.with_mutex(ms) { mut s => s.rundown_calls += 1u32 }
+            return .Some(0u64)
+        }
+        if target == CB_CH_FREEBUF {
+            std.sync.Shared.with_mutex(ms) { mut s => s.ch_free_calls += 1u32 }
+            return .Some(0u64)
+        }
+        if target >= CB_PIPE_BASE && target < CB_PIPE_BASE + 18u64 * 16u64 {
+            let slot = (target - CB_PIPE_BASE) / 16u64
+            return .Some(std.sync.Shared.with_mutex(ms) { mut s =>
+                if slot == HS_GET_PIPE_DESC { return s.pipe_desc_va }
+                if slot == HS_INIT_PARAM_ENUM {
+                    s.pipe_enum_pos = 0u32
+                    return if s.pipe_enum_mode == 0u32 { 0u64 } else { 1u64 }
+                }
+                if slot == HS_GOTO_NEXT_PARAM {
+                    s.pipe_enum_pos += 1u32
+                    let lim = if s.pipe_enum_mode == 2u32 { 2u32 } else { 1u32 }
+                    return if s.pipe_enum_pos < lim { 1u64 } else { 0u64 }
+                }
+                if slot == HS_GET_PARAM_PIPE_FLAGS {
+                    return if s.pipe_enum_pos == 0u32 { PF_IN.to_u64() } else { PF_OUT.to_u64() }
+                }
+                if slot == HS_GET_PARAM_TYPE_FORMAT { return 0x12340u64 }
+                if slot == HS_GET_PARAM_ARGUMENT { return s.pipe_arg_slot_in }
+                if slot == HS_INIT_PIPE_STATE {
+                    let pd = s.pipe_desc_va
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_CURRENT, 0u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_ELEM_ALIGN, 3u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_ELEM_WIRE, 4u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_ELEM_MEM, 4u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_LOW_LIMIT, 0u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_HIGH_LIMIT, 100u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_BLOCK_COPY, 1u32)
+                    port_guest_mem.GuestMemSys.wr_u32(pd + PD_ST_ELEM_PAD, 0u32)
+                    return 0u64
+                }
+                if slot == HS_HAS_CHUNK_TAIL { return 0u64 }
+                if slot == HS_CONVERT_TYPE { return 0u64 }
+                if slot == HS_UNMARSHAL_CHUNK_CNT {
+                    let stub = port_guest_mem.GuestMemSys.rd_u64(a1 + PM_STUB_MSG)
+                    let cur = port_guest_mem.GuestMemSys.rd_u64(stub + P_STUB_BUFFER)
+                    let msg = port_guest_mem.GuestMemSys.rd_u64(stub + P_STUB_RPC_MSG)
+                    let base = port_guest_mem.GuestMemSys.rd_u64(msg + P_RPC_MSG_BUFFER)
+                    let len = port_guest_mem.GuestMemSys.rd_u32(msg + P_RPC_MSG_BUFFER_LEN).to_u64()
+                    if cur + 4u64 > base + len { return 0u64 }
+                    let cc = port_guest_mem.GuestMemSys.rd_u32(cur)
+                    port_guest_mem.GuestMemSys.wr_u64(stub + P_STUB_BUFFER, cur + 4u64)
+                    port_guest_mem.GuestMemSys.wr_u32(a2, cc)
+                    return 1u64
+                }
+                if slot == HS_BUF_SZ_CHUNK_CNT {
+                    let stub = port_guest_mem.GuestMemSys.rd_u64(a1 + PM_STUB_MSG)
+                    let bl = port_guest_mem.GuestMemSys.rd_u32(stub + P_STUB_BUFFER_LENGTH)
+                    port_guest_mem.GuestMemSys.wr_u32(stub + P_STUB_BUFFER_LENGTH, bl + 4u32)
+                    return 0u64
+                }
+                if slot == HS_MARSHAL_CHUNK_CNT {
+                    let stub = port_guest_mem.GuestMemSys.rd_u64(a1 + PM_STUB_MSG)
+                    let cur = port_guest_mem.GuestMemSys.rd_u64(stub + P_STUB_BUFFER)
+                    port_guest_mem.GuestMemSys.wr_u32(cur, low_u32(a2))
+                    port_guest_mem.GuestMemSys.wr_u64(stub + P_STUB_BUFFER, cur + 4u64)
+                    return 0u64
+                }
+                0u64
+            })
+        }
+        .None
+    }
+    fn call_guest_n(_t: u64, _args: [u64]) -> Option<u64> { .None }
+    fn incoming_rsp_bounds() -> (u64, u64) { (0u64, 0u64) }
+    fn raise_exception(_entry_va: u64, _name: str, code: u32) {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.exc_count += 1u32
+            s.exc_code = code
+        }
+    }
+    fn resolve_rpcrt4_export(name: str) -> Option<u64> {
+        match export_id_by_name(name) {
+            .Some(id) => export_token(id)
+            .None => .None
+        }
+    }
+    fn register_internal_va(_va: u64) {}
+    fn current_thread_id() -> u64 { std.sync.Shared.with_mutex(ms) { mut s => s.tid } }
+    fn is_thread_alive(_tid: u64) -> bool { true }
+    fn resolve_thread_handle(handle: u64) -> Option<u64> { .Some(handle) }
+    fn current_process_id() -> u32 { 4242u32 }
+    fn computer_name() -> str { "TESTBOX" }
+    fn user_name_sam() -> Option<str> { .Some("TESTBOX\\alice") }
+    fn now_filetime() -> u64 { 132_537_600_000_000_000u64 } // 2021-01-01
+    fn new_guid_bytes() -> Option<Vec<u8>> {
+        let seq = std.sync.Shared.with_mutex(ms) { mut s =>
+            let v = s.guid_seq
+            s.guid_seq += 1u64
+            v
+        }
+        let b = std.bytes.Bytes.with_capacity(16u64)
+        b.push_u64_le(seq)
+        b.push_u64_le(0xAABB_CCDD_EEFF_0011u64)
+        .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    fn switch_to_thread() { std.sync.Shared.with_mutex(ms) { mut s => s.yields += 1u32 } }
+    fn sleep_ms(ms_v: u32) { std.sync.Shared.with_mutex(ms) { mut s => s.sleeps += ms_v } }
+    fn wait_step_ms(_ms_v: u32) -> bool { false }
+    fn authz_free_context(_ctx: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.authz_freed += 1u32 }
+        true
+    }
+    fn etw_event_register(_g: [u8]) -> Result<u64, u32> {
+        .Ok(std.sync.Shared.with_mutex(ms) { mut s => s.etw_reg })
+    }
+    fn etw_event_unregister(_h: u64) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.etw_unreg += 1u32 }
+        0u32
+    }
+    fn etw_event_enabled(_h: u64, _d: [u8]) -> bool { true }
+    fn etw_event_write_transfer(_h: u64, d: [u8], _p: [u8], _cl: [u32]) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.etw_writes += 1u32
+            if d.len() >= 16u64 {
+                s.etw_last_id = std.bytes.load_u16_le(d, 0u64)
+                s.etw_last_op = d[5]
+            }
+        }
+        0u32
+    }
+    fn binding_validate(h: u64) -> Result<(), i32> {
+        let ok = std.sync.Shared.with_mutex(ms) { mut s => s.bindings.contains(h) }
+        if ok { .Ok(()) } else { .Err(RPC_S_INVALID_BINDING) }
+    }
+    fn binding_is_server(h: u64) -> Result<bool, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            match s.bindings.get_view(h) { .Some(b) => .Ok(b.server), .None => .Err(RPC_S_INVALID_BINDING) }
+        }
+    }
+    fn binding_peer(h: u64) -> Result<RpcPeer, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            match s.bindings.get_view(h) { .Some(b) => .Ok(clone_peer(b.peer)), .None => .Err(RPC_S_INVALID_BINDING) }
+        }
+    }
+    fn binding_object(h: u64) -> Result<UuidKey, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            match s.bindings.get_view(h) { .Some(b) => .Ok(b.object), .None => .Err(RPC_S_INVALID_BINDING) }
+        }
+    }
+    fn binding_duplicate(h: u64) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(b) = s.bindings.get_view(h) else { return .Err(RPC_S_INVALID_BINDING) }
+            let cp = MockBinding { server: b.server, peer: clone_peer(b.peer), object: b.object, auth: .None }
+            let nh = s.next_bind
+            s.next_bind += 1u64
+            s.bindings.insert(nh, move cp)
+            .Ok(nh)
+        }
+    }
+    fn binding_discard(h: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => let _ = s.bindings.remove(h) }
+    }
+    fn binding_trim() {}
+    fn binding_local(peer: RpcPeer, server: bool, object: UuidKey, _e: Option<str>) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let nh = s.next_bind
+            s.next_bind += 1u64
+            s.bindings.insert(nh, MockBinding { server, peer: clone_peer(peer), object, auth: .None })
+            .Ok(nh)
+        }
+    }
+    fn binding_resolve(h: u64, object: UuidKey, endpoint: str) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(b) = s.bindings.remove(h) else { return .Err(RPC_S_INVALID_BINDING) }
+            let mut_b = move b
+            mut_b.object = object
+            mut_b.peer.endpoint = endpoint.clone()
+            s.bindings.insert(h, move mut_b)
+            .Ok(())
+        }
+    }
+    fn binding_get_auth(h: u64) -> Result<Option<RpcAuthInfo>, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(b) = s.bindings.get_view(h) else { return .Err(RPC_S_INVALID_BINDING) }
+            match b.auth {
+                .Some(a) => {
+                    let p: Option<str> = match a.principal { .Some(ps) => .Some(ps.clone()), .None => .None }
+                    .Ok(.Some(RpcAuthInfo { principal: move p, level: a.level, authorization: a.authorization, qos0: a.qos0, qos1: a.qos1, qos2: a.qos2, qos3: a.qos3 }))
+                }
+                .None => .Ok(.None)
+            }
+        }
+    }
+    fn binding_set_auth(h: u64, auth: Option<RpcAuthInfo>) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let .Some(b) = s.bindings.remove(h) else { return RPC_S_INVALID_BINDING }
+            let mut_b = move b
+            mut_b.auth = match auth {
+                .Some(a) => {
+                    let p: Option<str> = match a.principal { .Some(ps) => .Some(ps.clone()), .None => .None }
+                    .Some(RpcAuthInfo { principal: move p, level: a.level, authorization: a.authorization, qos0: a.qos0, qos1: a.qos1, qos2: a.qos2, qos3: a.qos3 })
+                }
+                .None => .None
+            }
+            s.bindings.insert(h, move mut_b)
+            RPC_S_OK
+        }
+    }
+    fn managers_interfaces() -> Result<Vec<IfIdKey>, i32> { .Ok([]) }
+    fn managers_method(_ifid: IfIdKey, _obj: UuidKey, _op: u32) -> Result<u64, i32> {
+        let v = std.sync.Shared.with_mutex(ms) { mut s => s.local_mgr_va }
+        if v == 0u64 { .Err(RPC_S_UNKNOWN_IF) } else { .Ok(v) }
+    }
+    fn ndr_convert_params(_stub: u64, _params: [u8], _cnt: i32) -> Result<(), i32> { .Ok(()) }
+    fn ndr_stub_init(msg: u64, stub: u64, desc: u64, has_op: bool, op: u32) -> Result<(), i32> {
+        wr_u64(stub, 0u64, msg)
+        wr_u64(stub, 168u64, desc)
+        wr_u8(stub, 56u64, if has_op { 1u8 } else { 0u8 })
+        wr_u16(stub, 192u64, 0u16)
+        wr_u64(stub, 224u64, 0u64)
+        if !has_op {
+            let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+            let l = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+            wr_u64(stub, 8u64, b)
+            wr_u64(stub, 16u64, b)
+            wr_u64(stub, 24u64, b + l)
+        } else {
+            wr_u32(msg, 8u64, 0x10u32)
+            wr_u32(msg, 28u64, op | 0x8000u32)
+        }
+        .Ok(())
+    }
+    fn ndr_stub_get_buffer(stub: u64, size: u32, _h: u64) -> Result<u64, i32> {
+        let msg = port_guest_mem.GuestMemSys.rd_u64(stub)
+        let (va, cap) = std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.pipe_buf_va != 0u64 {
+                s.pipe_buf_len = size
+                return (s.pipe_buf_va, size)
+            }
+            (s.local_reply_va, s.local_reply_len)
+        }
+        if va == 0u64 || (cap != 0u32 && size > cap) { return .Err(RPC_S_OUT_OF_MEMORY) }
+        wr_u64(msg, 16u64, va)
+        wr_u32(msg, 24u64, size)
+        wr_u64(stub, 8u64, va)
+        wr_u32(stub, 40u64, size)
+        let fl = port_guest_mem.GuestMemSys.rd_u16(stub + 192u64)
+        wr_u16(stub, 192u64, fl | 0x0200u16)
+        .Ok(va)
+    }
+    fn ndr_msg_owned_bounds(_owner: u64, msg: u64) -> Result<(u64, u64), i32> {
+        let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+        let l = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+        if b == 0u64 { .Err(RPC_S_INVALID_BINDING) } else { .Ok((b, b + l)) }
+    }
+    fn ndr_msg_get_for_stub(_o: u64, msg: u64, _h: u64, size: u32) -> Result<NdrAllocResult, i32> {
+        let va = std.sync.Shared.with_mutex(ms) { mut s =>
+            s.pipe_buf_len = size
+            s.pipe_buf_va
+        }
+        if va == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+        wr_u64(msg, 16u64, va)
+        wr_u32(msg, 24u64, size)
+        .Ok(NdrAllocResult { addr: va, has_retired: false, retired_base: 0u64, retired_limit: 0u64 })
+    }
+    fn ndr_msg_snapshot(_o: u64, msg: u64, len: u64) -> Result<Vec<u8>, i32> {
+        let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+        let out = Vec.zeroed_u8(len)
+        for i in 0u64..len { out[i] = port_guest_mem.GuestMemSys.rd_u8(b + i) }
+        .Ok(move out)
+    }
+    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Ok((0u64, 0u64)) }
+    fn ndr_channel_bounds(_s: u64, msg: u64, _c: u64) -> Result<(u64, u64), i32> {
+        let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+        let l = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+        .Ok((b, b + l))
+    }
+    fn ndr_channel_proxy_init(iface: u64, msg: u64, stub: u64, desc: u64, op: u32) -> Result<(), i32> {
+        wr_u64(msg, 0u64, 0u64)
+        wr_u32(msg, 8u64, 0x10u32)
+        wr_u32(msg, 28u64, op | 0x8000u32)
+        wr_u64(stub, 0u64, msg)
+        wr_u8(stub, 56u64, 1u8)
+        wr_u64(stub, 168u64, desc)
+        wr_u64(stub, 224u64, port_guest_mem.GuestMemSys.rd_u64(iface + 64u64))
+        wr_u16(stub, 192u64, 0u16)
+        .Ok(())
+    }
+    fn ndr_channel_proxy_get(_i: u64, stub: u64) -> Result<(), i32> {
+        let msg = port_guest_mem.GuestMemSys.rd_u64(stub)
+        let sz = port_guest_mem.GuestMemSys.rd_u32(stub + 40u64)
+        let va = std.sync.Shared.with_mutex(ms) { mut s => s.ch_req_va }
+        wr_u64(msg, 16u64, va)
+        wr_u32(msg, 24u64, sz)
+        wr_u64(stub, 8u64, va)
+        wr_u64(stub, 16u64, va)
+        wr_u64(stub, 24u64, va + sz.to_u64())
+        wr_u16(stub, 192u64, 0x0200u16)
+        .Ok(())
+    }
+    fn ndr_channel_proxy_exchange(stub: u64) -> Result<(), i32> {
+        let msg = port_guest_mem.GuestMemSys.rd_u64(stub)
+        let req = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+        let x = port_guest_mem.GuestMemSys.rd_u32(req)
+        let rep = std.sync.Shared.with_mutex(ms) { mut s => s.ch_reply_va }
+        wr_u32(rep, 0u64, x * 3u32)
+        wr_u32(rep, 4u64, 0u32)
+        wr_u64(msg, 16u64, rep)
+        wr_u32(msg, 24u64, 8u32)
+        wr_u64(stub, 8u64, rep)
+        wr_u64(stub, 16u64, rep)
+        wr_u64(stub, 24u64, rep + 8u64)
+        .Ok(())
+    }
+    fn ndr_channel_proxy_free(_s: u64) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.ch_free_calls += 1u32 }
+        .Ok(())
+    }
+    fn ndr_channel_stub_init(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> {
+        let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+        let l = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+        wr_u64(stub, 0u64, msg)
+        wr_u64(stub, 8u64, b)
+        wr_u64(stub, 16u64, b)
+        wr_u64(stub, 24u64, b + l)
+        wr_u8(stub, 56u64, 0u8)
+        wr_u64(stub, 168u64, desc)
+        wr_u64(stub, 224u64, channel)
+        wr_u16(stub, 192u64, 0u16)
+        .Ok(())
+    }
+    fn ndr_channel_stub_get(_i: u64, _c: u64, stub: u64) -> Result<(), i32> {
+        let msg = port_guest_mem.GuestMemSys.rd_u64(stub)
+        let sz = port_guest_mem.GuestMemSys.rd_u32(stub + 40u64)
+        let rep = std.sync.Shared.with_mutex(ms) { mut s => s.ch_reply_va }
+        wr_u64(msg, 16u64, rep)
+        wr_u32(msg, 24u64, sz)
+        wr_u64(stub, 8u64, rep)
+        wr_u32(stub, 40u64, sz)
+        .Ok(())
+    }
+    fn ss_valid_free_callback(_pfn: u64) -> bool { false }
+    fn ss_free_callback(_pfn: u64, _buf: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn ss_alloc_callback(_pfn: u64, _sz: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_status(_sv: u64) -> i32 { RPC_S_INVALID_ASYNC_HANDLE }
+    fn async_begin(_sv: u64, _sig: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_ok(_sv: u64, _rid: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_deliver_err(_sv: u64, _code: i32) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_exchange(_r: RpcTransportMsg, payload: [u8], _sig: u64) -> Result<Vec<u8>, i32> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.local_exchanges += 1u32
+            s.local_tx_bytes = []
+            for i in 0u64..payload.len() { s.local_tx_bytes.push(payload[i]) }
+            let out: Vec<u8> = []
+            for i in 0u64..s.local_rx_bytes.len() { out.push(s.local_rx_bytes[i]) }
+            .Ok(move out)
+        }
+    }
+    fn transport_exchange_stub(_s: u64, _e: u64) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn transport_free(_m: u64) -> Result<(), i32> { .Ok(()) }
+    fn transport_reallocate(msg: u64, new_len: u32) -> Result<(), i32> {
+        let va = std.sync.Shared.with_mutex(ms) { mut s => s.pipe_buf_va }
+        wr_u64(msg, 16u64, va)
+        wr_u32(msg, 24u64, new_len)
+        .Ok(())
+    }
+    fn transport_receive(_m: u64) -> Result<(), i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_get_marshal_size_max(_iid: UuidKey, _obj: u64, _ctx: u32) -> Result<u32, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_marshal_wdtp(_obj: u64, _iid: UuidKey, _ctx: u32) -> Result<Vec<u8>, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn com_unmarshal_wdtp(_ctx: u32, _wdtp: [u8], _iid: UuidKey) -> Result<u64, i32> { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn oleaut_inspect_type_info(_info: u64, _iid: UuidKey) -> Option<TypeInfoNativeSnapshot> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "rpcrt4 core catalog counts sorting uniqueness internal band and zero overlap" {
+    assert EXPORT_COUNT == 201u64
+    assert DATA_EXPORT_COUNT == 1u64
+    assert TOTAL_REGISTRY_ENTRIES == 202u64
+    assert INTERNAL_COUNT == 45u64
+    assert DISPATCH_BASE == 0xFFFF_4000_1100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 201u64 * 16u64
+    assert DISPATCH_END < INTERNAL_BASE
+    assert INTERNAL_END < 0xFFFF_4000_1200_0000u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let nm = LOCAL_EXPORT_NAMES[i]
+        if i > 0u64 { assert str_lt(LOCAL_EXPORT_NAMES[i - 1u64], nm) }
+        assert seen.insert(nm.clone())
+        assert export_name_by_id(i.to_u32()) == .Some(nm.clone())
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        assert !is_internal_va(tok)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+    }
+    assert export_name_by_id(201u32).is_none()
+    assert export_token(201u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    for k in 0u64..INTERNAL_COUNT {
+        let iva = INTERNAL_BASE + k * DISPATCH_STRIDE
+        assert is_internal_va(iva)
+        assert is_dispatch_va(iva)
+        assert !is_internal_va(iva + 4u64)
+    }
+    assert !is_internal_va(INTERNAL_END)
+    // Zero overlap with win32-com-shell's 3 existing rpcrt4 exports.
+    assert !seen.contains("UuidCreate")
+    assert !seen.contains("UuidCreateSequential")
+    assert !seen.contains("UuidCreateNil")
+    assert !seen.contains("I_UuidCreate")
+    assert !seen.contains("UuidIsNil")
+}
+
+test "rpcrt4 core registration preserves concrete upgrades stubs data export and destroys idempotently" {
+    provide { port_guest_mem.GuestMemSys } {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
+
+    reg.register_export(RPCRT4_DLL, .Name("UuidCreate"), .FnPtr(0x1111_0000u64))
+    reg.register_export(RPCRT4_DLL, .Name("I_RpcAllocate"), .FnPtr(0x2222_0000u64))
+    reg.register_export(RPCRT4_DLL, .Name("I_RpcLogEvent"), .WineStub { module: RPCRT4_DLL, key: .Name("I_RpcLogEvent"), syscall: false })
+
+    let st = Rpcrt4CoreState.new()
+    assert !st.is_destroyed()
+    assert data_exports(st).is_empty()
+    let stats = register_all(mut st, mut reg)
+    assert stats.fn_added == 200u64
+    assert stats.data_added == 1u64
+    assert stats.fwd_added == 0u64
+    assert stats.skipped_existing == 1u64
+
+    let dlist = data_exports(st)
+    assert dlist.len() == 1u64
+    assert dlist[0].name == "NdrTypeFlags"
+    assert dlist[0].size == 1024u64
+    for fc in 0u64..256u64 {
+        assert port_guest_mem.GuestMemSys.rd_u32(dlist[0].va + fc * 4u64) == ndr_type_flag_of(fc.to_u8())
+    }
+    let stats2 = register_all(mut st, mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.data_added == 0u64
+    assert stats2.skipped_existing == 202u64
+
+    st.destroy()
+    assert st.is_destroyed()
+    assert data_exports(st).is_empty()
+    assert dispatch_by_name(mut st, "RpcExceptionFilter", a1(0u64)).is_none()
+    st.destroy()
+    }
+}
+
+test "rpcrt4 core inline exports retail50 unaligned access and unavailable defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+    let buf = alloc_tbuf()
+    defer free_tbuf(buf)
+    let st = Rpcrt4CoreState.new()
+    defer st.destroy()
+
+    // Fail-closed unavailable defaults
+    assert low_i32(call_unavail(mut st, "I_RpcGetCurrentCallHandle", a0())) == 0
+    assert low_i32(call_unavail(mut st, "I_RpcServerInqTransportType", a1(buf))) == RPC_S_NO_CALL_ACTIVE
+    assert low_i32(call_unavail(mut st, "RpcMgmtInqDefaultProtectLevel", a2(10u64, buf + 1u64))) == RPC_S_OK
+    assert port_guest_mem.GuestMemSys.rd_u32(buf + 1u64) == 2u32
+
+    // Allocators & free
+    let p = call_unavail(mut st, "I_RpcAllocate", a1(64u64))
+    assert p != 0u64
+    let _ = call_unavail(mut st, "I_RpcFree", a1(p))
+    let p2 = call_unavail(mut st, "NdrOleAllocate", a1(32u64))
+    assert p2 != 0u64
+    let _ = call_unavail(mut st, "NdrOleFree", a1(p2))
+
+    // UuidToStringA/W at unaligned +1 (uppercase hex)
+    let u_va = buf + 17u64
+    port_guest_mem.GuestMemSys.wr_u32(u_va, 0x0123_4567u32)
+    port_guest_mem.GuestMemSys.wr_u16(u_va + 4u64, 0x89ABu16)
+    port_guest_mem.GuestMemSys.wr_u16(u_va + 6u64, 0xCDEFu16)
+    let tail: [u8; 8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8]
+    for i in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u8(u_va + 8u64 + i, tail[i]) }
+    let out_slot = buf + 65u64
+    assert low_i32(call_unavail(mut st, "UuidToStringA", a2(u_va, out_slot))) == RPC_S_OK
+    let sa = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    assert read_ansi_z(sa) == "01234567-89AB-CDEF-0123-456789ABCDEF"
+    assert low_i32(call_unavail(mut st, "RpcStringFreeA", a1(out_slot))) == RPC_S_OK
+    assert port_guest_mem.GuestMemSys.rd_u64(out_slot) == 0u64
+
+    assert low_i32(call_unavail(mut st, "UuidToStringW", a2(u_va, out_slot))) == RPC_S_OK
+    let sw = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    assert read_wide_z(sw) == "01234567-89AB-CDEF-0123-456789ABCDEF"
+    assert low_i32(call_unavail(mut st, "RpcStringFreeW", a1(out_slot))) == RPC_S_OK
+
+    // Exception filter, proxy error handler, map comm/fault, RpcIfInqId
+    assert low_i32(call_unavail(mut st, "RpcExceptionFilter", a1(0xC000_0005u64))) == 0
+    assert low_i32(call_unavail(mut st, "I_RpcExceptionFilter", a1(1783u64))) == 1
+    assert low_u32(call_unavail(mut st, "NdrProxyErrorHandler", a1(1783u64))) == 0x8007_06F7u32
+    let comm = buf + 129u64
+    let fault = buf + 137u64
+    assert low_i32(call_unavail(mut st, "NdrMapCommAndFaultStatus", a4(0u64, comm, fault, 1722u64))) == RPC_S_OK
+    assert port_guest_mem.GuestMemSys.rd_u32(comm) == 1722u32
+    assert port_guest_mem.GuestMemSys.rd_u32(fault) == 0u32
+    let spec = buf + 201u64
+    port_guest_mem.GuestMemSys.wr_u32(spec, 96u32)
+    port_guest_mem.GuestMemSys.wr_u64(spec + 4u64, 0x1122_3344_5566_7788u64)
+    port_guest_mem.GuestMemSys.wr_u32(spec + 20u64, 0x0001_0002u32)
+    let if_out = buf + 301u64
+    assert low_i32(call_unavail(mut st, "RpcIfInqId", a2(spec, if_out))) == RPC_S_OK
+    assert port_guest_mem.GuestMemSys.rd_u64(if_out) == 0x1122_3344_5566_7788u64
+    assert port_guest_mem.GuestMemSys.rd_u32(if_out + 16u64) == 0x0001_0002u32
+
+    // retail50: NdrGetTypeFlags & NdrUnmarshallBasetypeInline
+    assert low_u32(call_unavail(mut st, "NdrGetTypeFlags", a1(0x08u64))) == ndr_type_flag_of(0x08u8)
+    let stub = buf + 512u64
+    let wire = buf + 1024u64
+    let arg_va = buf + 1101u64
+    port_guest_mem.GuestMemSys.wr_u32(wire, 0xDEAD_BEEFu32)
+    wr_u64(stub, 8u64, wire)
+    wr_u64(stub, 16u64, wire)
+    wr_u64(stub, 24u64, wire + 8u64)
+    let _ = call_unavail(mut st, "NdrUnmarshallBasetypeInline", a3(stub, arg_va, 0x09u64))
+    assert port_guest_mem.GuestMemSys.rd_u32(arg_va) == 0xDEAD_BEEFu32
+    }
+}
+
+test "rpcrt4 core extended error info roundtrip server endpoint identity object wmi182" {
+    provide { port_guest_mem.GuestMemSys } {
+    let buf = alloc_tbuf()
+    defer free_tbuf(buf)
+    let st = Rpcrt4CoreState.new()
+    defer st.destroy()
+    let mock = std.sync.Shared.new_mutex(MockRpcState {})
+    defer release_mock_rpc(move mock)
+    let mref = mock.share()
+    provide { MockRpcHost(move mref) } {
+        // I_RpcLogEvent filters HbBr (subject=0x42/0x48 etc.) and logs normal events
+        let _ = call_host(mut st, "I_RpcLogEvent", a_stk(buf + 200u64, 0x41u64, 0x42u64, 1u64, 2u64, [9u64]))
+        assert std.sync.Shared.with_mutex(mock) { mut s => s.etw_writes } == 1u32
+        // info170 (op 20 = OP_GET_SEND_EE_INFO)
+        let out_u32 = buf + 401u64
+        assert low_i32(call_host(mut st, "I_RpcSystemFunction001", a3(1u64, 0u64, out_u32))) == RPC_S_CANNOT_SUPPORT
+        assert low_i32(call_host(mut st, "I_RpcSystemFunction001", a3(20u64, 0u64, out_u32))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(out_u32) == 0u32
+
+        // Extended error info add -> start -> count (both names) -> next (copy=0 pinned) -> save/load -> end
+        let rec = buf + 512u64
+        wr_u32(rec, 0u64, 1u32)
+        wr_u32(rec, 36u64, 0u32) // GeneratingComponent (must be 0 on RpcErrorAddRecord)
+        wr_u32(rec, 40u64, 1722u32) // Status
+        wr_u16(rec, 44u64, 0u16) // DetectionLocation (must be 0 on RpcErrorAddRecord)
+        wr_u16(rec, 46u64, 0u16)
+        wr_u32(rec, 48u64, 1u32) // NumberOfParameters
+        let s_va = buf + 900u64
+        write_ansi_z(s_va, "boom")
+        wr_u32(rec, 56u64, 1u32) // eeptAnsiString
+        wr_u64(rec, 64u64, s_va)
+        assert low_i32(call_host(mut st, "RpcErrorAddRecord", a1(rec))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "I_RpcGetExtendedError", a0())) == 1722
+        let eh = buf + 1024u64
+        let cnt_va = buf + 1060u64
+        assert low_i32(call_host(mut st, "RpcErrorStartEnumeration", a1(eh))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcErrorGetNumberOfRecords", a2(eh, cnt_va))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 1u32
+        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0u32)
+        assert low_i32(call_host(mut st, "RpcErrorNumberOfRecords", a2(eh, cnt_va))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 1u32
+        let out_rec = buf + 1200u64
+        wr_u32(out_rec, 0u64, 1u32)
+        wr_u32(out_rec, 48u64, 4u32)
+        assert low_i32(call_host(mut st, "RpcErrorGetNextRecord", a3(eh, 0u64, out_rec))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(out_rec + 36u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(out_rec + 40u64) == 1722u32
+        let pinned_s = port_guest_mem.GuestMemSys.rd_u64(out_rec + 64u64)
+        assert read_ansi_z(pinned_s) == "boom"
+        let blob_ptr = buf + 1500u64
+        let blob_sz = buf + 1508u64
+        assert low_i32(call_host(mut st, "RpcErrorResetEnumeration", a1(eh))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcErrorSaveErrorInfo", a3(eh, blob_ptr, blob_sz))) == RPC_S_OK
+        let bva = port_guest_mem.GuestMemSys.rd_u64(blob_ptr)
+        let bsz = port_guest_mem.GuestMemSys.rd_u64(blob_sz)
+        assert bsz > 8u64
+        assert low_i32(call_host(mut st, "RpcErrorEndEnumeration", a1(eh))) == RPC_S_OK
+        let eh2 = buf + 1600u64
+        assert low_i32(call_host(mut st, "RpcErrorLoadErrorInfo", a3(bva, bsz, eh2))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcErrorGetNumberOfRecords", a2(eh2, cnt_va))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 1u32
+        assert low_i32(call_host(mut st, "RpcErrorEndEnumeration", a1(eh2))) == RPC_S_OK
+        port_guest_mem.GuestMemSys.wr_u8(bva, 0xFFu8)
+        assert low_i32(call_host(mut st, "RpcErrorLoadErrorInfo", a3(bva, bsz, eh2))) != RPC_S_OK
+        let _ = call_host(mut st, "I_RpcFree", a1(bva))
+        let _ = call_host(mut st, "RpcErrorClearInformation", a0())
+
+        // Server + endpoint + object + identity
+        let proto = buf + 2000u64
+        let ep = buf + 2032u64
+        write_ansi_z(proto, "ncalrpc")
+        write_ansi_z(ep, "pf_test_ep")
+        assert low_i32(call_host(mut st, "RpcServerUseProtseqEpA", a4(proto, 10u64, ep, 0u64))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcServerListen", a3(1u64, 16u64, 1u64))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcMgmtIsServerListening", a1(0u64))) == RPC_S_OK
+        let bvec_slot = buf + 2100u64
+        assert low_i32(call_host(mut st, "RpcServerInqBindings", a1(bvec_slot))) == RPC_S_OK
+        let bvec = port_guest_mem.GuestMemSys.rd_u64(bvec_slot)
+        assert port_guest_mem.GuestMemSys.rd_u32(bvec) == 1u32
+        let spec = buf + 2200u64
+        wr_u32(spec, 0u64, 96u32)
+        wr_u64(spec, 4u64, 0x1111_2222_3333_4444u64)
+        wr_u32(spec, 20u64, 1u32)
+        wr_u64(spec, 24u64, NDR32_LO)
+        wr_u64(spec, 32u64, NDR32_HI)
+        wr_u32(spec, 40u64, NDR32_VER)
+        let ann = buf + 2300u64
+        write_ansi_z(ann, "demo")
+        assert low_i32(call_host(mut st, "RpcEpRegisterA", a4(spec, bvec, 0u64, ann))) == RPC_S_OK
+        let inq_slot = buf + 2350u64
+        assert low_i32(call_host(mut st, "RpcMgmtEpEltInqBegin", a_stk(buf + 2400u64, 0u64, 0u64, 0u64, 0u64, [0u64, inq_slot]))) == RPC_S_OK
+        let inq = port_guest_mem.GuestMemSys.rd_u64(inq_slot)
+        let ann_out = buf + 2500u64
+        assert low_i32(call_host(mut st, "RpcMgmtEpEltInqNextA", a_stk(buf + 2520u64, inq, buf + 2600u64, buf + 2632u64, 0u64, [ann_out]))) == RPC_S_OK
+        assert read_ansi_z(port_guest_mem.GuestMemSys.rd_u64(ann_out)) == "demo"
+        assert low_i32(call_host(mut st, "RpcStringFreeA", a1(ann_out))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcMgmtEpEltInqDone", a1(inq_slot))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcEpUnregister", a3(spec, bvec, 0u64))) == RPC_S_OK
+        assert low_i32(call_host(mut st, "RpcMgmtStopServerListening", a1(0u64))) == RPC_S_OK
+
+        // Identity + DER RpcCertGeneratePrincipalNameA
+        let princ = buf + 2700u64
+        write_ansi_z(princ, "HOST/testbox")
+        assert low_i32(call_host(mut st, "RpcServerRegisterAuthInfoA", a4(princ, 10u64, 0u64, 0u64))) == RPC_S_OK
+        let pout = buf + 2750u64
+        assert low_i32(call_host(mut st, "RpcMgmtInqServerPrincNameA", a3(0u64, 10u64, pout))) == RPC_S_OK
+        assert read_ansi_z(port_guest_mem.GuestMemSys.rd_u64(pout)) == "HOST/testbox"
+        assert low_i32(call_host(mut st, "RpcStringFreeA", a1(pout))) == RPC_S_OK
+        let der: [u8; 19] = [
+            0x30u8, 0x11u8, 0x31u8, 0x0Fu8, 0x30u8, 0x0Du8, 0x06u8, 0x03u8,
+            0x55u8, 0x04u8, 0x03u8, 0x0Cu8, 0x06u8, 0x74u8, 0x2Eu8, 0x74u8, 0x65u8, 0x73u8, 0x74u8,
+        ]
+        let der_va = buf + 2801u64
+        for i in 0u64..19u64 { wr_u8(der_va, i, der[i]) }
+        let cinfo = buf + 2901u64
+        wr_u32(cinfo, 80u64, 19u32)
+        wr_u64(cinfo, 88u64, der_va)
+        let cctx = buf + 3201u64
+        wr_u32(cctx, 0u64, 1u32)
+        wr_u64(cctx, 24u64, cinfo)
+        assert low_i32(call_host(mut st, "RpcCertGeneratePrincipalNameA", a3(cctx, 1u64, pout))) == RPC_S_CANNOT_SUPPORT
+        assert low_i32(call_host(mut st, "RpcCertGeneratePrincipalNameA", a3(cctx, 0u64, pout))) == RPC_S_OK
+        assert read_ansi_z(port_guest_mem.GuestMemSys.rd_u64(pout)) == "msstd:t.test"
+        assert low_i32(call_host(mut st, "RpcStringFreeA", a1(pout))) == RPC_S_OK
+    }
+    }
+}
+
+test "rpcrt4 core calls context handles com interpreter and pipes" {
+    provide { port_guest_mem.GuestMemSys } {
+    let buf = alloc_tbuf()
+    defer free_tbuf(buf)
+    let st = Rpcrt4CoreState.new()
+    defer st.destroy()
+    let mock = std.sync.Shared.new_mutex(MockRpcState {})
+    defer release_mock_rpc(move mock)
+    let mref = mock.share()
+    provide { MockRpcHost(move mref) } {
+        // Create client & server bindings + push call frame
+        let cli_b = Rpcrt4CoreHost.binding_local(RpcPeer { address: "", endpoint: "ep", dynamic: false }, false, UuidKey {}, .None).ok() ?? 0u64
+        let srv_b = Rpcrt4CoreHost.binding_local(RpcPeer { address: "", endpoint: "ep", dynamic: false }, true, UuidKey {}, .None).ok() ?? 0u64
+        let sig = alloc_signal(mut st)
+        assert calls_push_frame(mut st, CallFrame {
+            conn_id: 9u64, conn_first: true, assoc_id: 3u64,
+            service_if: IfIdKey {}, service_obj: UuidKey {}, op: 0u64,
+            server: srv_b, client: cli_b, message: buf + 4096u64, signal_id: sig,
+        }).is_ok()
+        assert call_host(mut st, "I_RpcGetCurrentCallHandle", a0()) == srv_b
+        let local_flag = buf + 101u64
+        assert low_i32(call_host(mut st, "I_RpcBindingIsClientLocal", a2(0u64, local_flag))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(local_flag) == 1u32
+        assert low_i32(call_host(mut st, "RpcServerTestCancel", a1(0u64))) == RPC_S_CALL_FAILED_DNE_NOT_CANCELLED
+
+        // Server context handle -> marshal -> client context handle -> destroy
+        let wire_ctx = buf + 200u64
+        let sctx = call_host(mut st, "NDRSContextUnmarshall", a2(0u64, 0x10u64))
+        assert sctx != 0u64
+        wr_u64(sctx, 16u64, 0xCAFE_BABEu64)
+        let _ = call_host(mut st, "NDRSContextMarshall", a3(sctx, wire_ctx, CB_RUNDOWN))
+        assert !st.has_last_exception
+        let cslot = buf + 240u64
+        let _ = call_host(mut st, "NDRCContextUnmarshall", a4(cslot, cli_b, wire_ctx, 0x10u64))
+        let ch = port_guest_mem.GuestMemSys.rd_u64(cslot)
+        assert ch != 0u64
+        let b_out = buf + 256u64
+        assert low_i32(call_host(mut st, "RpcSsGetContextBinding", a2(ch, b_out))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(b_out) != 0u64
+        assert low_i32(call_host(mut st, "RpcSmDestroyClientContext", a1(cslot))) == RPC_S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(cslot) == 0u64
+        calls_pop_frame(mut st)
+
+        // COM NdrStubCall2 + NdrpClientCall2 round-trip (HRESULT Method(ULONG in, ULONG *out))
+        let fmt_va = buf + 5000u64
+        let fmt: [u8; 30] = [
+            0x33u8, 0x64u8, 3u8, 0u8, 32u8, 0u8, 4u8, 0u8, 8u8, 0u8, 0x04u8, 3u8,
+            0x48u8, 0u8, 8u8, 0u8, 9u8, 0u8,
+            0x50u8, 0x21u8, 16u8, 0u8, 9u8, 0u8,
+            0x70u8, 0u8, 24u8, 0u8, 8u8, 0u8,
+        ]
+        for i in 0u64..30u64 { wr_u8(fmt_va, i, fmt[i]) }
+        let desc = buf + 5100u64
+        wr_u32(desc, 76u64, 0x50002u32)
+        let offs = buf + 5200u64
+        wr_u16(offs, 6u64, 0u16)
+        let sinfo = buf + 5240u64
+        wr_u64(sinfo, 0u64, desc)
+        wr_u64(sinfo, 16u64, fmt_va)
+        wr_u64(sinfo, 24u64, offs)
+        let iid = buf + 5320u64
+        wr_u64(iid, 0u64, 0x9999u64)
+        let shdr = buf + 5360u64
+        wr_u64(shdr, 0u64, iid)
+        wr_u64(shdr, 8u64, sinfo)
+        wr_u32(shdr, 16u64, 4u32)
+        let srv_vt = buf + 5440u64
+        wr_u64(srv_vt, 8u64, CB_SRV_ADDREF)
+        wr_u64(srv_vt, 16u64, CB_SRV_RELEASE)
+        wr_u64(srv_vt, 24u64, CB_SRV_METHOD)
+        let srv_obj = buf + 5500u64
+        wr_u64(srv_obj, 0u64, srv_vt)
+        wr_u64(srv_obj, 8u64, 1u64)
+        let stub_obj = buf + 5540u64
+        wr_u64(stub_obj, 0u64, shdr + 32u64)
+        wr_u64(stub_obj, 16u64, srv_obj)
+        let ch_vt = buf + 5600u64
+        wr_u64(ch_vt, 24u64, CB_CH_GETBUF)
+        wr_u64(ch_vt, 40u64, CB_CH_FREEBUF)
+        let ch_obj = buf + 5680u64
+        wr_u64(ch_obj, 0u64, ch_vt)
+        let req_va = buf + 5720u64
+        let rep_va = buf + 5760u64
+        wr_u32(req_va, 0u64, 21u32)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.ch_req_va = req_va
+            s.ch_reply_va = rep_va
+        }
+        let rpc_msg = buf + 5800u64
+        wr_u32(rpc_msg, 8u64, 0x10u32)
+        wr_u64(rpc_msg, 16u64, req_va)
+        wr_u32(rpc_msg, 24u64, 4u32)
+        wr_u32(rpc_msg, 28u64, 3u32)
+        let phase_va = buf + 5901u64
+        assert low_i32(call_host(mut st, "NdrStubCall2", a4(stub_obj, ch_obj, rpc_msg, phase_va))) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(phase_va) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(rep_va) == 42u32
+        assert port_guest_mem.GuestMemSys.rd_u32(rep_va + 4u64) == 0x1234u32
+
+        // NdrClientCall2 varargs object call
+        let prx_iface = buf + 6000u64
+        wr_u64(prx_iface, 64u64, ch_obj)
+        let out_v = buf + 6101u64
+        let r_cli = call_host(mut st, "NdrClientCall2", a_stk(buf + 6200u64, desc, fmt_va, prx_iface, 7u64, [out_v]))
+        assert low_u32(r_cli) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(out_v) == 21u32
+
+        // Local rpc110 pipes: NdrPipesInitialize -> NdrMarkNextActivePipe -> NdrPipePull -> NdrIsAppDoneWithPipes
+        let h_vt = buf + 8000u64
+        for s in 0u64..18u64 { wr_u64(h_vt, s * 8u64, CB_PIPE_BASE + s * 16u64) }
+        let helper = buf + 8200u64
+        wr_u64(helper, 0u64, h_vt)
+        let pd = buf + 8300u64
+        let actx = buf + 8600u64
+        wr_u64(actx, 0u64, buf + 9000u64)
+        wr_u64(actx, 8u64, actx + 8u64)
+        wr_u64(actx, 16u64, actx + 8u64)
+        wr_u64(actx, 24u64, 1024u64)
+        let arg_slot = buf + 8700u64
+        let p_stub = buf + 10240u64
+        let p_ctx = buf + 10752u64
+        let p_msg = buf + 11264u64
+        let p_wire = buf + 11520u64
+        wr_u32(p_wire, 0u64, 2u32)
+        wr_u32(p_wire, 4u64, 111u32)
+        wr_u32(p_wire, 8u64, 222u32)
+        wr_u32(p_wire, 12u64, 0u32)
+        wr_u64(p_msg, 0u64, srv_b)
+        wr_u64(p_msg, 16u64, p_wire)
+        wr_u32(p_msg, 24u64, 16u32)
+        wr_u32(p_msg, 72u64, P_RPC_BUFFER_COMPLETE)
+        wr_u64(p_stub, 0u64, p_msg)
+        wr_u64(p_stub, 8u64, p_wire)
+        wr_u64(p_stub, 16u64, p_wire)
+        wr_u64(p_stub, 24u64, p_wire + 16u64)
+        wr_u8(p_stub, 56u64, 0u8)
+        wr_u64(p_stub, P_STUB_CONTEXT, p_ctx)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.pipe_desc_va = pd
+            s.pipe_arg_slot_in = arg_slot
+            s.pipe_enum_mode = 1u32
+            s.pipe_buf_va = buf + 12000u64
+        }
+        st.clear_last_exception()
+        let _ = call_host(mut st, "NdrPipesInitialize", a3(p_stub, helper, actx))
+        assert !st.has_last_exception
+        let gp = port_guest_mem.GuestMemSys.rd_u64(arg_slot)
+        assert gp != 0u64
+        let pm_state = port_guest_mem.GuestMemSys.rd_u64(gp + GP_STATE)
+        assert port_guest_mem.GuestMemSys.rd_u64(gp + GP_ALLOC) == internal_va(INT_PIPE_ALLOC)
+        let _ = call_host(mut st, "NdrMarkNextActivePipe", a1(pd))
+        assert !st.has_last_exception
+        let pull_buf = buf + 13000u64
+        let pulled_cnt = buf + 13101u64
+        let _ = call_host(mut st, "NdrPipePull", a4(pm_state, pull_buf, 4u64, pulled_cnt))
+        assert !st.has_last_exception
+        assert port_guest_mem.GuestMemSys.rd_u32(pulled_cnt) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(pull_buf) == 111u32
+        assert port_guest_mem.GuestMemSys.rd_u32(pull_buf + 4u64) == 222u32
+        let _ = call_host(mut st, "NdrPipePull", a4(pm_state, pull_buf, 4u64, pulled_cnt))
+        assert port_guest_mem.GuestMemSys.rd_u32(pulled_cnt) == 0u32
+        let _ = call_host(mut st, "NdrIsAppDoneWithPipes", a1(pd))
+        assert !st.has_last_exception
+    }
+    }
+}

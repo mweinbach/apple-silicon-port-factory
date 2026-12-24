@@ -1,0 +1,1421 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/rpc110.rs (lines 1-2020).
+// Verified guest-local Windows 10 x64 rpcrt4.dll NDR pipe runtime exports
+// replacing Wine 12 stub rows; struct layouts follow Wine 12.0-rc2
+// include/{rpcndr.h,rpcdcep.h} (Copyright 2000 Francois Gouget) and
+// include/ndrtypes.h (Copyright 2006 Robert Shearman for CodeWeavers).
+
+/// NDR pipe runtime constants, stream staging, reentrancy guards, session
+/// registry, helper allowlist, `NdrGetPipeBuffer`, `NdrGetPartialBuffer`, and
+/// local send/receive transport engines (`rpc110.rs` part 1/2).
+namespace win32_rpcrt4_core
+
+// Win64 RPC_MESSAGE / MIDL_STUB_MESSAGE / NDR_PIPE_DESC / NDR_PIPE_MESSAGE offsets.
+priv const P_RPC_MSG_SIZE: u64 = 0x50u64
+priv const P_RPC_MSG_HANDLE: u64 = 0x00u64
+priv const P_RPC_MSG_DATA_REP: u64 = 0x08u64
+priv const P_RPC_MSG_BUFFER: u64 = 0x10u64
+priv const P_RPC_MSG_BUFFER_LEN: u64 = 0x18u64
+priv const P_RPC_MSG_PROC_NUM: u64 = 0x1Cu64
+priv const P_RPC_MSG_TOKEN: u64 = 0x30u64
+priv const P_RPC_MSG_FLAGS: u64 = 0x48u64
+
+priv const P_RPC_FLAGS_VALID_BIT: u32 = 0x8000u32
+priv const P_RPC_BUFFER_COMPLETE: u32 = 0x1000u32
+priv const P_RPC_BUFFER_PARTIAL: u32 = 0x2000u32
+priv const P_RPC_BUFFER_EXTRA: u32 = 0x4000u32
+priv const P_NDR_LOCAL_DATA_REP: u32 = 0x10u32
+
+priv const P_STUB_MSG_MIN: u64 = 0x168u64
+priv const P_STUB_RPC_MSG: u64 = 0x00u64
+priv const P_STUB_BUFFER: u64 = 0x08u64
+priv const P_STUB_BUFFER_START: u64 = 0x10u64
+priv const P_STUB_BUFFER_END: u64 = 0x18u64
+priv const P_STUB_BUFFER_LENGTH: u64 = 0x28u64
+priv const P_STUB_IS_CLIENT: u64 = 0x38u64
+priv const P_STUB_SAVED_HANDLE: u64 = 0xA0u64
+priv const P_STUB_STUB_DESC: u64 = 0xA8u64
+priv const P_STUB_BITFIELDS: u64 = 0xC0u64
+priv const P_STUB_ASYNC_MSG: u64 = 0x120u64
+priv const P_STUB_CONTEXT: u64 = 0x160u64
+
+priv const P_STUB_FLAG_BUFFER_VALID: u32 = 1u32 << 9u32
+priv const P_STUB_DESC_MIDL_VER: u64 = 0x4Cu64
+priv const P_ASYNC_MSG_FLAGS: u64 = 0x10u64
+priv const P_ASYNC_FLAG_ERROR: u16 = 0x0008u16
+
+priv const P_PROC_CTX_PIPE_DESC: u64 = 0xC8u64
+priv const P_PROC_CTX_MIN: u64 = 0xD0u64
+
+priv const P_DESC_SIZE: u64 = 0xC0u64
+priv const P_DESC_ZERO_LEN: u64 = 0xB0u64
+priv const PD_PIPE_MSG: u64 = 0x00u64
+priv const PD_CURRENT_PIPE: u64 = 0x08u64
+priv const PD_PREV_PIPE: u64 = 0x0Au64
+priv const PD_IN_PIPES: u64 = 0x0Cu64
+priv const PD_OUT_PIPES: u64 = 0x0Eu64
+priv const PD_TOTAL_PIPES: u64 = 0x10u64
+priv const PD_PIPE_VERSION: u64 = 0x12u64
+priv const PD_FLAGS: u64 = 0x14u64
+priv const PD_PIPE_EXCEPTION: u64 = 0x18u64
+priv const PD_DISPATCH_BUF: u64 = 0x20u64
+priv const PD_DISPATCH_LEN: u64 = 0x28u64
+priv const PD_PARTIAL_BUF_SIZE: u64 = 0x2Cu64
+priv const PD_PARTIAL_ELEM: u64 = 0x30u64
+priv const PD_PARTIAL_ELEM_SIZE: u64 = 0x38u64
+priv const PD_LAST_PARTIAL_BUF: u64 = 0x40u64
+priv const PD_LAST_PARTIAL_SIZE: u64 = 0x48u64
+priv const PD_ST_CURRENT: u64 = 0x50u64
+priv const PD_ST_ORIG_ELEMS: u64 = 0x58u64
+priv const PD_ST_ELEMS_IN_CHUNK: u64 = 0x5Cu64
+priv const PD_ST_ELEM_ALIGN: u64 = 0x60u64
+priv const PD_ST_ELEM_WIRE: u64 = 0x64u64
+priv const PD_ST_ELEM_MEM: u64 = 0x68u64
+priv const PD_ST_PARTIAL_BUF_SIZE: u64 = 0x6Cu64
+priv const PD_ST_PARTIAL_BUF: u64 = 0x70u64
+priv const PD_ST_PARTIAL_OFFSET: u64 = 0x78u64
+priv const PD_ST_PARTIAL_ALIGN: u64 = 0x7Cu64
+priv const PD_ST_END_OF_PIPE: u64 = 0x80u64
+priv const PD_ST_LOW_LIMIT: u64 = 0x84u64
+priv const PD_ST_HIGH_LIMIT: u64 = 0x88u64
+priv const PD_ST_BLOCK_COPY: u64 = 0x8Cu64
+priv const PD_ST_ELEM_PAD: u64 = 0x90u64
+priv const PD_BUFFER_SAVE: u64 = 0xA0u64
+priv const PD_LENGTH_SAVE: u64 = 0xA8u64
+priv const PD_PIPE_HELPER: u64 = 0xB0u64
+priv const PD_ALLOC_CONTEXT: u64 = 0xB8u64
+
+priv const P_PIPE_VERSION: u16 = 0x3031u16
+priv const P_PIPE_SIGNATURE: u16 = 0x5667u16
+
+priv const PD_FLAG_SERVER_OUT_ALLOCED: u16 = 0x0001u16
+priv const PD_FLAG_PARTIAL_RECV_ACTIVE: u16 = 0x0002u16
+priv const PD_FLAG_NO_MORE_DATA: u16 = 0x0008u16
+priv const PD_FLAG_NO_BUFFER_CALL: u16 = 0x0010u16
+priv const PD_FLAG_IN_PUSH: u16 = 0x0020u16
+
+priv const P_STATE_START: u32 = 0u32
+priv const P_STATE_COPY_ELEM: u32 = 1u32
+priv const P_STATE_RETURN_PARTIAL: u32 = 2u32
+priv const P_STATE_READ_PARTIAL: u32 = 3u32
+priv const P_STATE_VERIFY_TAIL: u32 = 4u32
+
+priv const P_EOP_DONE: u32 = 1u32
+priv const P_EOP_PENDING_TAIL: u32 = 2u32
+
+priv const P_MSG_SIZE: u64 = 0x20u64
+priv const PM_SIGNATURE: u64 = 0x00u64
+priv const PM_PIPE_ID: u64 = 0x02u64
+priv const PM_PIPE_STATUS: u64 = 0x04u64
+priv const PM_PIPE_FLAGS: u64 = 0x06u64
+priv const PM_TYPE_FORMAT: u64 = 0x08u64
+priv const PM_STUB_MSG: u64 = 0x10u64
+priv const PM_PIPE_OBJECT: u64 = 0x18u64
+
+priv const P_STATUS_NOT_PROCESSED: u16 = 0u16
+priv const P_STATUS_IN: u16 = 1u16
+priv const P_STATUS_OUT: u16 = 2u16
+priv const P_STATUS_PROCESSED: u16 = 3u16
+
+priv const PF_IN: u16 = 0x0001u16
+priv const PF_OUT: u16 = 0x0002u16
+priv const PF_LAST_IN: u16 = 0x0004u16
+priv const PF_LAST_OUT: u16 = 0x0008u16
+priv const PF_OUT_ALLOCED: u16 = 0x0010u16
+priv const PF_REF: u16 = 0x0020u16
+
+priv const P_GENERIC_PIPE_SIZE: u64 = 0x20u64
+priv const GP_PULL: u64 = 0x00u64
+priv const GP_PUSH: u64 = 0x08u64
+priv const GP_ALLOC: u64 = 0x10u64
+priv const GP_STATE: u64 = 0x18u64
+
+priv const P_ALLOCA_CTX_SIZE: u64 = 0x20u64
+priv const P_ALLOCA_BLOCK_PTR: u64 = 0x00u64
+priv const P_ALLOCA_LIST_FLINK: u64 = 0x08u64
+priv const P_ALLOCA_BYTES_REM: u64 = 0x18u64
+priv const P_ALLOCA_CHUNK_MIN: u32 = 0x1000u32
+
+priv const P_HELPER_SLOTS: u64 = 18u64
+priv const HS_GET_PIPE_DESC: u64 = 0u64
+priv const HS_INIT_PARAM_ENUM: u64 = 1u64
+priv const HS_GOTO_NEXT_PARAM: u64 = 2u64
+priv const HS_GET_PARAM_PIPE_FLAGS: u64 = 3u64
+priv const HS_GET_PARAM_TYPE_FORMAT: u64 = 4u64
+priv const HS_GET_PARAM_ARGUMENT: u64 = 5u64
+priv const HS_INIT_PIPE_STATE: u64 = 6u64
+priv const HS_MARSHALL_TYPE: u64 = 7u64
+priv const HS_UNMARSHALL_TYPE: u64 = 8u64
+priv const HS_BUFFER_SIZE_TYPE: u64 = 9u64
+priv const HS_CONVERT_TYPE: u64 = 10u64
+priv const HS_BUF_SZ_CHUNK_CNT: u64 = 11u64
+priv const HS_UNMARSHAL_CHUNK_CNT: u64 = 12u64
+priv const HS_MARSHAL_CHUNK_CNT: u64 = 13u64
+priv const HS_BUF_SZ_CHUNK_TAIL: u64 = 14u64
+priv const HS_MARSHAL_CHUNK_TAIL: u64 = 15u64
+priv const HS_VERIFY_CHUNK_TAIL: u64 = 16u64
+priv const HS_HAS_CHUNK_TAIL: u64 = 17u64
+
+priv const P_CLIENT_CHUNK_HINT: u32 = 0x1388u32
+priv const P_MAX_ENUM_PARAMS: u64 = 4096u64
+priv const P_MAX_STATE_STEPS: u64 = 1u64 << 20u64
+priv const P_MAX_STREAMS: u64 = 256u64
+priv const P_MAX_SESSIONS: u64 = 256u64
+priv const P_MAX_ACTIVE_OPS: u64 = 256u64
+priv const P_MAX_STREAM_BYTES: u64 = NDR_LIMIT
+priv const P_MAX_TOTAL_STAGED: u64 = 32u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Checked span, alignment & copy helpers
+// ---------------------------------------------------------------------------
+
+priv fn pipe_check_span(base: u64, len: u64) -> Result<u64, i32> {
+    if len == 0u64 { return .Ok(base) }
+    if base == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    match chk_add(base, len) {
+        .Some(e) => .Ok(e)
+        .None => .Err(RPC_X_BAD_STUB_DATA)
+    }
+}
+
+priv fn pipe_check_disjoint(spans: [(u64, u64)]) -> Result<(), i32> {
+    for i in 0u64..spans.len() {
+        let (a, al) = spans[i]
+        if pipe_check_span(a, al) is .Err(e) { return .Err(e) }
+        for j in 0u64..i {
+            let (b, bl) = spans[j]
+            if ranges_overlap(a, al, b, bl) { return .Err(RPC_X_BAD_STUB_DATA) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn pipe_check_align_mask(mask: u32) -> Result<u32, i32> {
+    if mask <= 15u32 && (mask & wrap_add_u32(mask, 1u32)) == 0u32 {
+        .Ok(mask)
+    } else {
+        .Err(RPC_X_BAD_STUB_DATA)
+    }
+}
+
+priv fn pipe_align_up_u64(addr: u64, mask: u64) -> Result<u64, i32> {
+    let .Some(s) = chk_add(addr, mask) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(s & ~mask)
+}
+
+priv fn pipe_align_up_u32(val: u32, mask: u32) -> Result<u32, i32> {
+    let .Some(s) = chk_add_u32(val, mask) else { return .Err(RPC_S_INVALID_BOUND) }
+    .Ok(s & ~mask)
+}
+
+priv fn pipe_msg_at(base: u64, index: i16, total: i16) -> Result<u64, i32> {
+    if base == 0u64 || index < 0 || total <= 0 || index >= total {
+        return .Err(RPC_X_INVALID_PIPE_OBJECT)
+    }
+    let .Some(off) = chk_mul(index.to_i64().cast_unsigned(), P_MSG_SIZE) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Some(pm) = chk_add(base, off) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if chk_add(pm, P_MSG_SIZE).is_none() { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    .Ok(pm)
+}
+
+priv fn pipe_checked_copy(
+    mut st: Rpcrt4CoreState,
+    src: u64,
+    dst: u64,
+    len: u64,
+    protected: [(u64, u64)],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if len == 0u64 { return .Ok(()) }
+    if pipe_check_span(src, len) is .Err(e) { return .Err(e) }
+    if pipe_check_span(dst, len) is .Err(e) { return .Err(e) }
+    if ranges_overlap(src, len, dst, len) { return .Err(RPC_X_BAD_STUB_DATA) }
+    for i in 0u64..protected.len() {
+        let (pb, pl) = protected[i]
+        if ranges_overlap(dst, len, pb, pl) { return .Err(RPC_X_BAD_STUB_DATA) }
+    }
+    if ndr_access(mut st, src, len, false) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, dst, len, true) is .Err(e) { return .Err(e) }
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(dst + i, port_guest_mem.GuestMemSys.rd_u8(src + i))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stream staging with strict ownership & aggregate budgets
+// ---------------------------------------------------------------------------
+
+priv fn pipe_stream_staged_bytes(s: PipeStream) -> u64 {
+    let r = match s.recv_buf {
+        .Some(v) => v.len()
+        .None => 0u64
+    }
+    s.send_buf.len() + r
+}
+
+priv fn pipe_stream_matches(s: PipeStream, owner: StreamOwner) -> bool {
+    s.owner.stub_msg == owner.stub_msg
+        && s.owner.handle == owner.handle
+        && (s.owner.pipe_desc == 0u64 || owner.pipe_desc == 0u64 || s.owner.pipe_desc == owner.pipe_desc)
+}
+
+priv fn pipe_stream_remove(mut st: Rpcrt4CoreState, msg_addr: u64) -> Option<PipeStream> {
+    let .Some(rem) = st.pipe_streams.remove(msg_addr) else { return .None }
+    st.pipe_total_staged = sat_sub(st.pipe_total_staged, pipe_stream_staged_bytes(rem))
+    .Some(move rem)
+}
+
+priv fn pipe_stream_avail_for_stub(st: Rpcrt4CoreState, msg_addr: u64, stub_msg: u64) -> Result<(), i32> {
+    if st.pipe_streams.get_view(msg_addr) is .Some(ex) {
+        if ex.owner.stub_msg != stub_msg { return .Err(RPC_S_INVALID_BINDING) }
+    }
+    .Ok(())
+}
+
+priv fn pipe_stream_clear_for_stub(mut st: Rpcrt4CoreState, msg_addr: u64, stub_msg: u64) {
+    let drop_it = match st.pipe_streams.get_view(msg_addr) {
+        .Some(s) => s.owner.stub_msg == stub_msg
+        .None => false
+    }
+    if drop_it { let _ = pipe_stream_remove(mut st, msg_addr) }
+}
+
+priv fn pipe_stream_cleanup(mut st: Rpcrt4CoreState, msg_addr: u64, owner: StreamOwner) {
+    let drop_it = match st.pipe_streams.get_view(msg_addr) {
+        .Some(s) => pipe_stream_matches(s, owner)
+        .None => false
+    }
+    if drop_it { let _ = pipe_stream_remove(mut st, msg_addr) }
+}
+
+priv fn pipe_stream_append(
+    mut st: Rpcrt4CoreState,
+    msg_addr: u64,
+    owner: StreamOwner,
+    chunk: [u8],
+) -> Result<(), i32> {
+    if chunk.len() > P_MAX_STREAM_BYTES { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if st.pipe_streams.contains(msg_addr) {
+        let .Some(ex) = st.pipe_streams.remove(msg_addr) else { return .Err(RPC_S_INVALID_BINDING) }
+        if !pipe_stream_matches(ex, owner) {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_INVALID_BINDING)
+        }
+        if ex.recv_buf.is_some() {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_X_PIPE_DISCIPLINE_ERROR)
+        }
+        let .Some(st_tot) = chk_add(ex.send_buf.len(), chunk.len()) else {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        let .Some(nx_tot) = chk_add(st.pipe_total_staged, chunk.len()) else {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        if st_tot > P_MAX_STREAM_BYTES || nx_tot > P_MAX_TOTAL_STAGED {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        if ex.owner.pipe_desc == 0u64 && owner.pipe_desc != 0u64 {
+            ex.owner.pipe_desc = owner.pipe_desc
+        }
+        for i in 0u64..chunk.len() { ex.send_buf.push(chunk[i]) }
+        st.pipe_streams.insert(msg_addr, move ex)
+        st.pipe_total_staged = nx_tot
+        return .Ok(())
+    }
+    if st.pipe_streams.len() >= P_MAX_STREAMS { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let .Some(nx_tot) = chk_add(st.pipe_total_staged, chunk.len()) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if nx_tot > P_MAX_TOTAL_STAGED { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let buf: Vec<u8> = Vec.with_capacity(chunk.len())
+    for i in 0u64..chunk.len() { buf.push(chunk[i]) }
+    st.pipe_streams.insert(msg_addr, PipeStream { owner, send_buf: move buf, recv_buf: .None, recv_pos: 0u64 })
+    st.pipe_total_staged = nx_tot
+    .Ok(())
+}
+
+priv fn pipe_stream_take_send(
+    mut st: Rpcrt4CoreState,
+    msg_addr: u64,
+    owner: StreamOwner,
+    tail: [u8],
+) -> Result<Vec<u8>, i32> {
+    if tail.len() > P_MAX_STREAM_BYTES {
+        pipe_stream_cleanup(mut st, msg_addr, owner)
+        return .Err(RPC_S_OUT_OF_MEMORY)
+    }
+    let prefix: Vec<u8> = match st.pipe_streams.remove(msg_addr) {
+        .Some(ex) => {
+            if !pipe_stream_matches(ex, owner) {
+                st.pipe_streams.insert(msg_addr, move ex)
+                return .Err(RPC_S_INVALID_BINDING)
+            }
+            if ex.recv_buf.is_some() {
+                st.pipe_streams.insert(msg_addr, move ex)
+                return .Err(RPC_X_PIPE_DISCIPLINE_ERROR)
+            }
+            st.pipe_total_staged = sat_sub(st.pipe_total_staged, pipe_stream_staged_bytes(ex))
+            move ex.send_buf
+        }
+        .None => []
+    }
+    let .Some(total) = chk_add(prefix.len(), tail.len()) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if total > P_MAX_STREAM_BYTES { return .Err(RPC_S_OUT_OF_MEMORY) }
+    for i in 0u64..tail.len() { prefix.push(tail[i]) }
+    .Ok(move prefix)
+}
+
+priv fn pipe_stream_stage_reply(
+    mut st: Rpcrt4CoreState,
+    msg_addr: u64,
+    owner: StreamOwner,
+    move reply: Vec<u8>,
+) -> Result<(), i32> {
+    if reply.len() > P_MAX_STREAM_BYTES { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if st.pipe_streams.remove(msg_addr) is .Some(ex) {
+        if !pipe_stream_matches(ex, owner) {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_INVALID_BINDING)
+        }
+        let old_b = pipe_stream_staged_bytes(ex)
+        let .Some(nx_tot) = chk_add(sat_sub(st.pipe_total_staged, old_b), reply.len()) else {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        if nx_tot > P_MAX_TOTAL_STAGED {
+            st.pipe_streams.insert(msg_addr, move ex)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        st.pipe_streams.insert(msg_addr, PipeStream { owner, send_buf: [], recv_buf: .Some(move reply), recv_pos: 0u64 })
+        st.pipe_total_staged = nx_tot
+        return .Ok(())
+    }
+    if st.pipe_streams.len() >= P_MAX_STREAMS { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let .Some(nx_tot) = chk_add(st.pipe_total_staged, reply.len()) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if nx_tot > P_MAX_TOTAL_STAGED { return .Err(RPC_S_OUT_OF_MEMORY) }
+    st.pipe_streams.insert(msg_addr, PipeStream { owner, send_buf: [], recv_buf: .Some(move reply), recv_pos: 0u64 })
+    st.pipe_total_staged = nx_tot
+    .Ok(())
+}
+
+priv fn pipe_stream_pull_reply(
+    mut st: Rpcrt4CoreState,
+    msg_addr: u64,
+    owner: StreamOwner,
+    requested: u32,
+    is_partial: bool,
+) -> Option<Result<(Vec<u8>, bool), i32>> {
+    let .Some(s) = st.pipe_streams.remove(msg_addr) else { return .None }
+    if !pipe_stream_matches(s, owner) {
+        st.pipe_streams.insert(msg_addr, move s)
+        return .Some(.Err(RPC_S_INVALID_BINDING))
+    }
+    let staged = pipe_stream_staged_bytes(s)
+    let recv_opt = std.mem.take(mut s.recv_buf)
+    match move recv_opt {
+        .None => {
+            st.pipe_streams.insert(msg_addr, move s)
+            .None
+        }
+        .Some(reply) => {
+            if s.recv_pos > reply.len() {
+                s.recv_buf = .Some(move reply)
+                st.pipe_streams.insert(msg_addr, move s)
+                return .Some(.Err(RPC_X_BAD_STUB_DATA))
+            }
+            let rem_len = reply.len() - s.recv_pos
+            let req = requested.to_u64()
+            let (take, complete) = if is_partial && req > 0u64 && req < rem_len {
+                (req, false)
+            } else {
+                (rem_len, true)
+            }
+            let out: Vec<u8> = Vec.with_capacity(take)
+            for i in 0u64..take { out.push(reply[s.recv_pos + i]) }
+            let next_pos = s.recv_pos + take
+            if complete {
+                st.pipe_total_staged = sat_sub(st.pipe_total_staged, staged)
+            } else {
+                s.recv_buf = .Some(move reply)
+                s.recv_pos = next_pos
+                st.pipe_streams.insert(msg_addr, move s)
+            }
+            .Some(.Ok((move out, complete)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active-operation reentrancy guard
+// ---------------------------------------------------------------------------
+
+priv fn pipe_op_enter(
+    mut st: Rpcrt4CoreState,
+    a0: u64, l0: u64,
+    a1: u64, l1: u64,
+    a2: u64, l2: u64,
+) -> Result<u64, i32> {
+    let incoming = [(a0, l0), (a1, l1), (a2, l2)]
+    for i in 0u64..st.pipe_active_ops.len() {
+        let act = st.pipe_active_ops[i]
+        let cur = [(act.a0, act.l0), (act.a1, act.l1), (act.a2, act.l2)]
+        for x in 0u64..3u64 {
+            let (ab, al) = cur[x]
+            if ab == 0u64 || al == 0u64 { continue }
+            for y in 0u64..3u64 {
+                let (bb, bl) = incoming[y]
+                if bb == 0u64 || bl == 0u64 { continue }
+                if ranges_overlap(ab, al, bb, bl) { return .Err(RPC_X_PIPE_DISCIPLINE_ERROR) }
+            }
+        }
+    }
+    if st.pipe_active_ops.len() >= P_MAX_ACTIVE_OPS { return .Err(RPC_S_OUT_OF_MEMORY) }
+    st.pipe_next_op_id = wrap_add_u64(st.pipe_next_op_id, 1u64)
+    let id = st.pipe_next_op_id
+    st.pipe_active_ops.push(ActivePipeOp { id, a0, l0, a1, l1, a2, l2 })
+    .Ok(id)
+}
+
+priv fn pipe_op_leave(mut st: Rpcrt4CoreState, id: u64) {
+    let n = st.pipe_active_ops.len()
+    for i in 0u64..n {
+        if st.pipe_active_ops[i].id == id {
+            if i + 1u64 < n {
+                let last = st.pipe_active_ops[n - 1u64]
+                st.pipe_active_ops[i] = last
+            }
+            let _ = (try st.pipe_active_ops.pop()).is_ok()
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session registry & helper vtable allowlist
+// ---------------------------------------------------------------------------
+
+priv fn clone_pipe_session(s: PipeSession) -> PipeSession {
+    let cbs: Vec<ClientPipeCb> = Vec.with_capacity(s.client_pipes.len())
+    for i in 0u64..s.client_pipes.len() { cbs.push(s.client_pipes[i]) }
+    PipeSession {
+        stub_msg: s.stub_msg,
+        msg_addr: s.msg_addr,
+        pipe_desc: s.pipe_desc,
+        alloc_ctx: s.alloc_ctx,
+        pipe_msg_base: s.pipe_msg_base,
+        total_pipes: s.total_pipes,
+        helper: HelperAllowlist { helper: s.helper.helper, vtable: s.helper.vtable, slots: s.helper.slots },
+        client_pipes: move cbs,
+        has_partial_buf: s.has_partial_buf,
+        partial_buf_va: s.partial_buf_va,
+        partial_buf_size: s.partial_buf_size,
+        has_buffer_save: s.has_buffer_save,
+        buffer_save_va: s.buffer_save_va,
+        buffer_save_size: s.buffer_save_size,
+        completed: s.completed,
+    }
+}
+
+priv fn pipe_session_register(
+    mut st: Rpcrt4CoreState,
+    session: PipeSession,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let pd = session.pipe_desc
+    if st.pipe_sessions.contains(pd) {
+        st.pipe_sessions.insert(pd, clone_pipe_session(session))
+        return .Ok(())
+    }
+    if st.pipe_sessions.len() >= P_MAX_SESSIONS {
+        let keys = st.pipe_sessions.keys_view()
+        let done_keys: Vec<u64> = []
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if st.pipe_sessions.get_view(k) is .Some(s) {
+                if s.completed { done_keys.push(k) }
+            }
+        }
+        for i in 0u64..done_keys.len() { let _ = st.pipe_sessions.remove(done_keys[i]) }
+    }
+    if st.pipe_sessions.len() >= P_MAX_SESSIONS {
+        let keys = st.pipe_sessions.keys_view()
+        let kcopy: Vec<u64> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() { kcopy.push(keys[i]) }
+        for i in 0u64..kcopy.len() {
+            let k = kcopy[i]
+            if !is_accessible(mut st, k, P_DESC_SIZE, true) {
+                let _ = st.pipe_sessions.remove(k)
+            }
+        }
+    }
+    if st.pipe_sessions.len() >= P_MAX_SESSIONS { return .Err(RPC_S_OUT_OF_MEMORY) }
+    st.pipe_sessions.insert(pd, clone_pipe_session(session))
+    .Ok(())
+}
+
+priv fn pipe_session_unregister(mut st: Rpcrt4CoreState, pd: u64) {
+    let _ = st.pipe_sessions.remove(pd)
+}
+
+priv fn pipe_session_mark_completed(mut st: Rpcrt4CoreState, pd: u64) {
+    if st.pipe_sessions.remove(pd) is .Some(s) {
+        let sess = move s
+        sess.completed = true
+        st.pipe_sessions.insert(pd, move sess)
+    }
+}
+
+priv fn pipe_session_lookup(st: Rpcrt4CoreState, pd: u64, expected_stub: u64) -> Option<PipeSession> {
+    let .Some(s) = st.pipe_sessions.get_view(pd) else { return .None }
+    if expected_stub != 0u64 && s.stub_msg != expected_stub { return .None }
+    .Some(clone_pipe_session(s))
+}
+
+priv fn pipe_session_record_pb(mut st: Rpcrt4CoreState, pd: u64, pb: u64, size: u32) {
+    if st.pipe_sessions.remove(pd) is .Some(s) {
+        let sess = move s
+        sess.has_partial_buf = true
+        sess.partial_buf_va = pb
+        sess.partial_buf_size = size
+        st.pipe_sessions.insert(pd, move sess)
+    }
+}
+
+priv fn pipe_session_matches_pb(st: Rpcrt4CoreState, pd: u64, pb: u64, size: u32) -> bool {
+    match st.pipe_sessions.get_view(pd) {
+        .Some(s) => s.has_partial_buf && s.partial_buf_va == pb && s.partial_buf_size == size
+        .None => false
+    }
+}
+
+priv fn pipe_session_record_save(mut st: Rpcrt4CoreState, pd: u64, has: bool, va: u64, size: u32) {
+    if st.pipe_sessions.remove(pd) is .Some(s) {
+        let sess = move s
+        sess.has_buffer_save = has
+        sess.buffer_save_va = va
+        sess.buffer_save_size = size
+        st.pipe_sessions.insert(pd, move sess)
+    }
+}
+
+priv fn pipe_is_own_cb(target: u64) -> bool needs { Rpcrt4CoreHost } {
+    if target == 0u64 { return false }
+    if target == internal_va(INT_PIPE_ALLOC)
+        || target == internal_va(INT_ASYNC_PIPE_ALLOC)
+        || target == internal_va(INT_ASYNC_PIPE_PULL)
+        || target == internal_va(INT_ASYNC_PIPE_PUSH)
+    {
+        return true
+    }
+    matches_own_export(target, "NdrPipePull", SLOT_NDR_PIPE_PULL)
+        || matches_own_export(target, "NdrPipePush", SLOT_NDR_PIPE_PUSH)
+        || matches_own_export(target, "NdrPipesInitialize", SLOT_NDR_PIPES_INITIALIZE)
+        || matches_own_export(target, "NdrPipeSendReceive", SLOT_NDR_PIPE_SEND_RECEIVE)
+        || matches_own_export(target, "NdrGetPipeBuffer", SLOT_NDR_GET_PIPE_BUFFER)
+        || matches_own_export(target, "NdrGetPartialBuffer", SLOT_NDR_GET_PARTIAL_BUFFER)
+        || matches_own_export(target, "NdrMarkNextActivePipe", SLOT_NDR_MARK_NEXT_ACTIVE_PIPE)
+        || matches_own_export(target, "NdrIsAppDoneWithPipes", SLOT_NDR_IS_APP_DONE_WITH_PIPES)
+}
+
+priv fn pipe_allowed_guest_cb(target: u64) -> bool needs { Rpcrt4CoreHost } {
+    target != 0u64 && !pipe_is_own_cb(target) && Rpcrt4CoreHost.valid_callback(target)
+}
+
+priv fn pipe_error(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if status == RPC_S_IO_PENDING || pd == 0u64 || !is_accessible(mut st, pd, P_DESC_SIZE, true) {
+        return status
+    }
+    let existing = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    if existing != 0 {
+        existing
+    } else {
+        wr_u32(pd, PD_PIPE_EXCEPTION, status.cast_unsigned())
+        status
+    }
+}
+
+priv fn pipe_mark_async_err(mut st: Rpcrt4CoreState, stub_msg: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let .Ok(am) = ndr_rd_u64(mut st, stub_msg, P_STUB_ASYNC_MSG) else { return }
+    if am != 0u64 && is_accessible(mut st, am, P_ASYNC_MSG_FLAGS + 2u64, true) {
+        let fl = port_guest_mem.GuestMemSys.rd_u16(am + P_ASYNC_MSG_FLAGS)
+        wr_u16(am, P_ASYNC_MSG_FLAGS, fl | P_ASYNC_FLAG_ERROR)
+    }
+}
+
+priv fn pipe_resolve_cb(export_name: Option<str>, slot_id: Option<u32>, int_id: Option<u32>) -> u64 needs { Rpcrt4CoreHost } {
+    if export_name is .Some(name) {
+        if slot_id is .Some(sid) {
+            return resolve_own_export(name, sid)
+        }
+    }
+    let .Some(iid) = int_id else { return 0u64 }
+    let va = internal_va(iid)
+    Rpcrt4CoreHost.register_internal_va(va)
+    va
+}
+
+priv fn pipe_snapshot_helper(
+    mut st: Rpcrt4CoreState,
+    helper: u64,
+) -> Result<HelperAllowlist, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if helper == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ndr_access(mut st, helper, 8u64, false) is .Err(e) { return .Err(e) }
+    let vtable = match ndr_rd_u64(mut st, helper, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vtable == 0u64 || !is_accessible(mut st, vtable, P_HELPER_SLOTS * 8u64, false) {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let sv: Vec<u64> = Vec.with_capacity(P_HELPER_SLOTS)
+    for i in 0u64..P_HELPER_SLOTS {
+        let tgt = match ndr_rd_u64(mut st, vtable, i * 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if tgt != 0u64 && !pipe_allowed_guest_cb(tgt) { return .Err(RPC_X_BAD_STUB_DATA) }
+        sv.push(tgt)
+    }
+    for req in 0u64..6u64 {
+        if sv[req] == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    }
+    .Ok(HelperAllowlist {
+        helper,
+        vtable,
+        slots: [
+            sv[0], sv[1], sv[2], sv[3], sv[4], sv[5], sv[6], sv[7], sv[8],
+            sv[9], sv[10], sv[11], sv[12], sv[13], sv[14], sv[15], sv[16], sv[17],
+        ],
+    })
+}
+
+priv fn pipe_helper_verify(
+    mut st: Rpcrt4CoreState,
+    h: HelperAllowlist,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if slot >= P_HELPER_SLOTS { return .Err(RPC_X_BAD_STUB_DATA) }
+    let tgt = h.slots[slot]
+    if !pipe_allowed_guest_cb(tgt) { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ndr_rd_u64(mut st, h.helper, 0u64) != .Ok(h.vtable) { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ndr_rd_u64(mut st, h.vtable, slot * 8u64) != .Ok(tgt) { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(tgt)
+}
+
+priv fn pipe_helper_raw_call0(
+    mut st: Rpcrt4CoreState,
+    h: HelperAllowlist,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let tgt = match pipe_helper_verify(mut st, h, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    call_guest8_or_err(tgt, h.helper, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn pipe_helper_call(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let .Some(sess) = pipe_session_lookup(st, pd, stub_msg) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let gh = match ndr_rd_u64(mut st, pd, PD_PIPE_HELPER) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if gh != sess.helper.helper { return .Err(RPC_X_BAD_STUB_DATA) }
+    let tgt = match pipe_helper_verify(mut st, sess.helper, slot) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    call_guest8_or_err(tgt, sess.helper.helper, a1, a2, a3, 0u64, 0u64, 0u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// NDR_ALLOCA_CONTEXT bump allocator & core descriptor helpers
+// ---------------------------------------------------------------------------
+
+priv fn pipe_private_alloc(
+    mut st: Rpcrt4CoreState,
+    alloc_ctx: u64,
+    size: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, alloc_ctx, P_ALLOCA_CTX_SIZE, true) is .Err(e) { return .Err(e) }
+    let .Some(a0) = chk_add_u32(size, 15u32) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let aligned = a0 & ~15u32
+    let aligned_u64 = aligned.to_u64()
+    if aligned_u64 > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let rem = match ndr_rd_u64(mut st, alloc_ctx, P_ALLOCA_BYTES_REM) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cur_blk = match ndr_rd_u64(mut st, alloc_ctx, P_ALLOCA_BLOCK_PTR) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if aligned_u64 > rem || cur_blk == 0u64 {
+        let .Some(needed) = chk_add_u32(aligned, 16u32) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+        let chunk_sz = if needed > P_ALLOCA_CHUNK_MIN { needed } else { P_ALLOCA_CHUNK_MIN }
+        if chunk_sz.to_u64() > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+        let .Some(head) = chk_add(alloc_ctx, P_ALLOCA_LIST_FLINK) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        let flink = match ndr_rd_u64(mut st, alloc_ctx, P_ALLOCA_LIST_FLINK) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ndr_access(mut st, flink, 16u64, true) is .Err(e) { return .Err(e) }
+        if ndr_rd_u64(mut st, flink, 8u64) != .Ok(head) { return .Err(RPC_X_BAD_STUB_DATA) }
+        let block = rpc_alloc(mut st, chunk_sz.to_u64(), false)
+        if block == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+        let data_ptr = match chk_add(block, 16u64) {
+            .Some(p) => if is_accessible(mut st, block, chunk_sz.to_u64(), true) { p } else { 0u64 }
+            .None => 0u64
+        }
+        if data_ptr == 0u64 {
+            let _ = rpc_free(mut st, block)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        wr_u64(block, 0u64, flink)
+        wr_u64(block, 8u64, head)
+        wr_u64(flink, 8u64, block)
+        wr_u64(alloc_ctx, P_ALLOCA_LIST_FLINK, block)
+        wr_u64(alloc_ctx, P_ALLOCA_BLOCK_PTR, data_ptr)
+        let .Some(nr) = chk_sub(chunk_sz.to_u64(), 16u64) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+        rem = nr
+    }
+    let ptr_out = match ndr_rd_u64(mut st, alloc_ctx, P_ALLOCA_BLOCK_PTR) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ptr_out == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let .Some(next_ptr) = chk_add(ptr_out, aligned_u64) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if aligned_u64 > 0u64 {
+        if ndr_access(mut st, ptr_out, aligned_u64, true) is .Err(e) { return .Err(e) }
+        if ranges_overlap(ptr_out, aligned_u64, alloc_ctx, P_ALLOCA_CTX_SIZE) { return .Err(RPC_X_BAD_STUB_DATA) }
+    }
+    let .Some(next_rem) = chk_sub(rem, aligned_u64) else { return .Err(RPC_S_OUT_OF_MEMORY) }
+    wr_u64(alloc_ctx, P_ALLOCA_BLOCK_PTR, next_ptr)
+    wr_u64(alloc_ctx, P_ALLOCA_BYTES_REM, next_rem)
+    .Ok(ptr_out)
+}
+
+priv fn pipe_stub_desc(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    let pc = match ndr_rd_u64(mut st, stub_msg, P_STUB_CONTEXT) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if pc == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ndr_access(mut st, pc, P_PROC_CTX_MIN, false) is .Err(e) { return .Err(e) }
+    let pd = match ndr_rd_u64(mut st, pc, P_PROC_CTX_PIPE_DESC) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if pd == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    .Ok(pd)
+}
+
+priv fn pipe_reset_to_dispatch(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, false) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    let db = match ndr_rd_u64(mut st, pd, PD_DISPATCH_BUF) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if db != 0u64 {
+        let dl = match ndr_rd_u32(mut st, pd, PD_DISPATCH_LEN) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let .Some(end) = chk_add(db, dl) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        wr_u64(stub_msg, P_STUB_BUFFER_START, db)
+        wr_u64(stub_msg, P_STUB_BUFFER_END, end)
+    }
+    .Ok(())
+}
+
+priv fn pipe_verify(mut st: Rpcrt4CoreState, state: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if state == 0u64 || !is_accessible(mut st, state, P_MSG_SIZE, false) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Ok(stub_msg) = ndr_rd_u64(mut st, state, PM_STUB_MSG) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if stub_msg == 0u64 || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Ok(sig) = ndr_rd_u16(mut st, state, PM_SIGNATURE) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if sig != P_PIPE_SIGNATURE { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Ok(pc) = ndr_rd_u64(mut st, stub_msg, P_STUB_CONTEXT) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if pc == 0u64 || !is_accessible(mut st, pc, P_PROC_CTX_MIN, false) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Ok(pd) = ndr_rd_u64(mut st, pc, P_PROC_CTX_PIPE_DESC) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if pd == 0u64 || !is_accessible(mut st, pd, P_DESC_SIZE, true) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if pipe_check_disjoint([(state, P_MSG_SIZE), (stub_msg, P_STUB_MSG_MIN), (pd, P_DESC_SIZE)]).is_err() {
+        return .Err(RPC_X_INVALID_PIPE_OBJECT)
+    }
+    let .Some(sess) = pipe_session_lookup(st, pd, stub_msg) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if ndr_rd_u16(mut st, pd, PD_PIPE_VERSION) != .Ok(P_PIPE_VERSION) { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let .Ok(pid_u16) = ndr_rd_u16(mut st, state, PM_PIPE_ID) else { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    if pid_u16 > 32767u16 { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let exp_slot = match pipe_msg_at(sess.pipe_msg_base, u16_to_i16(pid_u16), sess.total_pipes) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if state != exp_slot { return .Err(RPC_X_INVALID_PIPE_OBJECT) }
+    let exc = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    if exc != 0 { return .Err(exc) }
+    let cur = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_CURRENT_PIPE))
+    if cur != -1 {
+        let total = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_TOTAL_PIPES))
+        if total != sess.total_pipes || cur < 0 || cur >= total {
+            return .Err(pipe_error(mut st, pd, RPC_X_WRONG_PIPE_ORDER))
+        }
+        let base = port_guest_mem.GuestMemSys.rd_u64(pd + PD_PIPE_MSG)
+        if base != sess.pipe_msg_base { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
+        let exp = match pipe_msg_at(base, cur, total) {
+            .Ok(v) => v
+            .Err(_) => return .Err(pipe_error(mut st, pd, RPC_X_WRONG_PIPE_ORDER))
+        }
+        if state != exp { return .Err(pipe_error(mut st, pd, RPC_X_WRONG_PIPE_ORDER)) }
+    }
+    let pd_flags = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+    if (pd_flags & PD_FLAG_IN_PUSH) != 0u16 {
+        return .Err(pipe_error(mut st, pd, RPC_X_PIPE_DISCIPLINE_ERROR))
+    }
+    .Ok((stub_msg, pd))
+}
+
+priv fn pipe_forget_retired(mut st: Rpcrt4CoreState, stub_msg: u64, base: u64, limit: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let .Ok(start) = ndr_rd_u64(mut st, stub_msg, P_STUB_BUFFER_START) else { return }
+    let .Ok(end) = ndr_rd_u64(mut st, stub_msg, P_STUB_BUFFER_END) else { return }
+    let eff_end = if end == 0u64 {
+        sat_add(start, port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BUFFER_LENGTH).to_u64())
+    } else {
+        end
+    }
+    if (start >= base && start < limit) || (start < limit && base < eff_end) {
+        wr_u64(stub_msg, P_STUB_BUFFER_START, 0u64)
+        wr_u64(stub_msg, P_STUB_BUFFER_END, 0u64)
+    }
+}
+
+priv fn pipe_free_buf_if_owned(mut st: Rpcrt4CoreState, stub_msg: u64, msg_addr: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true) { return }
+    if port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN) != 0u64 {
+        let _ = Rpcrt4CoreHost.transport_free(msg_addr)
+    } else if Rpcrt4CoreHost.ndr_msg_release(stub_msg, msg_addr) is .Ok((rb, rl)) {
+        if is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true) {
+            pipe_forget_retired(mut st, stub_msg, rb, rl)
+            let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+            wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
+        }
+    }
+}
+
+priv fn pipe_reallocate_buf(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+    msg_addr: u64,
+    new_len: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let token = match ndr_rd_u64(mut st, msg_addr, P_RPC_MSG_TOKEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if token != 0u64 { return Rpcrt4CoreHost.transport_reallocate(msg_addr, new_len) }
+    if new_len.to_u64() > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let handle = match ndr_rd_u64(mut st, msg_addr, P_RPC_MSG_HANDLE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let old_len = match ndr_rd_u32(mut st, msg_addr, P_RPC_MSG_BUFFER_LEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let keep = (if old_len < new_len { old_len } else { new_len }).to_u64()
+    let old_bytes = match Rpcrt4CoreHost.ndr_msg_snapshot(stub_msg, msg_addr, keep) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(RPC_S_INVALID_BINDING)
+    }
+    let alloc = match Rpcrt4CoreHost.ndr_msg_get_for_stub(stub_msg, msg_addr, handle, new_len) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if alloc.has_retired { pipe_forget_retired(mut st, stub_msg, alloc.retired_base, alloc.retired_limit) }
+    for i in 0u64..keep {
+        if i < old_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(alloc.addr + i, old_bytes[i]) }
+    }
+    let bits = match ndr_rd_u32(mut st, stub_msg, P_STUB_BITFIELDS) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    wr_u32(stub_msg, P_STUB_BITFIELDS, bits | P_STUB_FLAG_BUFFER_VALID)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. NdrGetPipeBuffer & 2. NdrGetPartialBuffer
+// ---------------------------------------------------------------------------
+
+priv fn pipe_get_buf_inner(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+    buffer_length: u32,
+    handle: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, stub_msg, P_STUB_BITFIELDS + 4u64, true) is .Err(e) { return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(stub_msg, P_STUB_BITFIELDS + 4u64), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) { return .Err(e) }
+    if Rpcrt4CoreHost.binding_validate(handle) is .Err(e) { return .Err(e) }
+    if pipe_stream_avail_for_stub(st, msg_addr, stub_msg) is .Err(e) { return .Err(e) }
+    let buf_ptr = match Rpcrt4CoreHost.ndr_stub_get_buffer(stub_msg, buffer_length, handle) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    pipe_stream_clear_for_stub(mut st, msg_addr, stub_msg)
+    let pn = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_PROC_NUM)
+    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    wr_u32(msg_addr, P_RPC_MSG_PROC_NUM, pn | P_RPC_FLAGS_VALID_BIT)
+    wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_COMPLETE) | P_RPC_BUFFER_PARTIAL)
+    .Ok(buf_ptr)
+}
+
+priv fn op_get_pipe_buffer(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+    buffer_length: u32,
+    handle: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, stub_msg, P_STUB_BITFIELDS + 4u64, true) is .Err(e) { return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(stub_msg, P_STUB_BITFIELDS + 4u64), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) { return .Err(e) }
+    let gid = match pipe_op_enter(mut st, stub_msg, P_STUB_BITFIELDS + 4u64, msg_addr, P_RPC_MSG_SIZE, 0u64, 0u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let r = pipe_get_buf_inner(mut st, stub_msg, buffer_length, handle)
+    pipe_op_leave(mut st, gid)
+    r
+}
+
+priv fn pipe_get_partial_inner(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let pd = match pipe_stub_desc(mut st, stub_msg) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(stub_msg, P_STUB_MSG_MIN), (pd, P_DESC_SIZE), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        return .Err(e)
+    }
+    let raw_len = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BUFFER_LENGTH)
+    let aligned = match pipe_align_up_u32(raw_len, 3u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if aligned.cast_signed() < 0 || aligned.to_u64() > NDR_LIMIT { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let pb_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_BUF_SIZE).to_u64()
+    let pe_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_ELEM_SIZE).to_u64()
+    if pb_sz > aligned.to_u64() { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+    if pe_sz != 0u64 && (pe_sz > 8u64 || pe_sz > pb_sz) { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+    if pipe_reallocate_buf(mut st, stub_msg, msg_addr, aligned) is .Err(status) {
+        if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8 {
+            pipe_mark_async_err(mut st, stub_msg)
+        }
+        return .Err(pipe_error(mut st, pd, status))
+    }
+    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_COMPLETE) | P_RPC_BUFFER_PARTIAL)
+    wr_u32(stub_msg, P_STUB_BUFFER_LENGTH, aligned)
+    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_len = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    if pipe_check_span(buf_base, buf_len) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
+    if pb_sz > buf_len { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+    let .Some(cursor) = chk_add(buf_base, pb_sz) else { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+    if pe_sz != 0u64 {
+        let .Some(dst) = chk_sub(cursor, pe_sz) else { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+        if dst < buf_base
+            || ranges_overlap(dst, pe_sz, pd, P_DESC_SIZE)
+            || ranges_overlap(dst, pe_sz, stub_msg, P_STUB_MSG_MIN)
+            || ranges_overlap(dst, pe_sz, msg_addr, P_RPC_MSG_SIZE)
+        {
+            return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+        }
+        if ndr_access(mut st, dst, pe_sz, true) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
+        for i in 0u64..pe_sz {
+            port_guest_mem.GuestMemSys.wr_u8(dst + i, port_guest_mem.GuestMemSys.rd_u8(pd + PD_PARTIAL_ELEM + i))
+        }
+        wr_u32(pd, PD_PARTIAL_ELEM_SIZE, 0u32)
+    }
+    wr_u64(stub_msg, P_STUB_BUFFER, cursor)
+    .Ok(())
+}
+
+priv fn op_get_partial_buffer(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let pd = match pipe_stub_desc(mut st, stub_msg) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(stub_msg, P_STUB_MSG_MIN), (pd, P_DESC_SIZE), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        return .Err(e)
+    }
+    let gid = match pipe_op_enter(mut st, stub_msg, P_STUB_MSG_MIN, pd, P_DESC_SIZE, msg_addr, P_RPC_MSG_SIZE) {
+        .Ok(v) => v
+        .Err(e) => return .Err(pipe_error(mut st, pd, e))
+    }
+    let r = pipe_get_partial_inner(mut st, stub_msg)
+    pipe_op_leave(mut st, gid)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Internal local send/receive engines
+// ---------------------------------------------------------------------------
+
+priv fn pipe_ndr_send(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    is_partial: bool,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        return .Err(e)
+    }
+    let is_client = port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8
+    let async_msg = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let token = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN)
+    let owner_id = if token != 0u64 { 0u64 } else { stub_msg }
+    let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
+    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
+    let buf_cap = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    let .Some(used) = chk_sub(buf_cur, buf_base) else {
+        if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+    }
+    if used > buf_cap || pipe_check_span(buf_base, buf_cap).is_err() {
+        if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+    }
+    let (ob, oe) = match Rpcrt4CoreHost.ndr_msg_owned_bounds(owner_id, msg_addr) {
+        .Ok(b) => b
+        .Err(_) => {
+            if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+            return .Err(pipe_error(mut st, pd, RPC_S_INVALID_BINDING))
+        }
+    }
+    if ob != buf_base || used > sat_sub(oe, ob) {
+        if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+    }
+    if used > 0u64 {
+        if ndr_access(mut st, buf_base, used, false) is .Err(e) {
+            if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+            return .Err(pipe_error(mut st, pd, e))
+        }
+    }
+    wr_u32(msg_addr, P_RPC_MSG_BUFFER_LEN, used.to_u32())
+    let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
+    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    wr_u32(msg_addr, P_RPC_MSG_FLAGS, if is_partial { rf | P_RPC_BUFFER_PARTIAL } else { rf & ~P_RPC_BUFFER_PARTIAL })
+
+    let cleanup_on_err = is_client
+    let status = if !is_client {
+        if is_partial { RPC_S_SEND_INCOMPLETE } else { RPC_S_OK }
+    } else if is_partial {
+        let data = Vec.zeroed_u8(used)
+        for i in 0u64..used { data[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
+        match pipe_stream_append(mut st, msg_addr, sowner, data.view_of()) {
+            .Ok(()) => RPC_S_OK
+            .Err(e) => {
+                if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
+                e
+            }
+        }
+    } else {
+        let tail = Vec.zeroed_u8(used)
+        for i in 0u64..used { tail[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
+        match pipe_stream_take_send(mut st, msg_addr, sowner, tail.view_of()) {
+            .Ok(full_req) => {
+                let dmsg = match ndr_msg_load(mut st, msg_addr) { .Ok(m) => m, .Err(e) => return .Err(e) }
+                dmsg.flags &= ~(P_RPC_BUFFER_PARTIAL | P_RPC_BUFFER_EXTRA)
+                dmsg.length = full_req.len().to_u32()
+                let sig = alloc_signal(mut st)
+                let ex = Rpcrt4CoreHost.transport_exchange(dmsg, full_req.view_of(), sig)
+                let _ = st.signals.remove(sig)
+                match ex {
+                    .Ok(reply) => {
+                        if !is_accessible(mut st, pd, P_DESC_SIZE, true)
+                            || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true)
+                            || !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true)
+                            || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_RPC_MSG) != msg_addr
+                            || port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE) != handle
+                        {
+                            RPC_X_BAD_STUB_DATA
+                        } else {
+                            match pipe_stream_stage_reply(mut st, msg_addr, sowner, move reply) {
+                                .Ok(()) => RPC_S_OK
+                                .Err(e) => {
+                                    if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
+                                    e
+                                }
+                            }
+                        }
+                    }
+                    .Err(e) => e
+                }
+            }
+            .Err(e) => {
+                if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
+                e
+            }
+        }
+    }
+    if status != RPC_S_OK && !(status == RPC_S_SEND_INCOMPLETE && is_partial) {
+        if cleanup_on_err { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+        if async_msg != 0u64 {
+            pipe_mark_async_err(mut st, stub_msg)
+        } else if is_partial && !is_client {
+            let _ = pipe_reset_to_dispatch(mut st, pd, stub_msg)
+        }
+        return .Err(pipe_error(mut st, pd, status))
+    }
+    if (is_client && async_msg == 0u64) || status != RPC_S_OK {
+        let cb = match ndr_rd_u64(mut st, msg_addr, P_RPC_MSG_BUFFER) {
+            .Ok(v) => v
+            .Err(e) => {
+                if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+                return .Err(pipe_error(mut st, pd, e))
+            }
+        }
+        let cbits = match ndr_rd_u32(mut st, stub_msg, P_STUB_BITFIELDS) {
+            .Ok(v) => v
+            .Err(e) => {
+                if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+                return .Err(pipe_error(mut st, pd, e))
+            }
+        }
+        wr_u32(stub_msg, P_STUB_BITFIELDS, cbits | P_STUB_FLAG_BUFFER_VALID)
+        wr_u64(stub_msg, P_STUB_BUFFER, cb)
+    }
+    .Ok(status)
+}
+
+priv fn pipe_clear_no_buf_call(mut st: Rpcrt4CoreState, pd: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if pd != 0u64 && is_accessible(mut st, pd, P_DESC_SIZE, true) {
+        let fl = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+        wr_u16(pd, PD_FLAGS, fl & ~PD_FLAG_NO_BUFFER_CALL)
+    }
+}
+
+priv fn pipe_ndr_partial_send(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let r = pipe_ndr_partial_send_body(mut st, pd, stub_msg)
+    pipe_clear_no_buf_call(mut st, pd)
+    r
+}
+
+priv fn pipe_ndr_partial_send_body(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        return .Err(e)
+    }
+    let buf_base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let buf_cap = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+    let buf_end = match pipe_check_span(buf_base, buf_cap) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
+    let buf_cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
+    if buf_cur < buf_base || buf_cur > buf_end { return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)) }
+    let flags = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+    if (flags & PD_FLAG_NO_BUFFER_CALL) != 0u16 {
+        let rem = (buf_cur & 7u64).to_u32()
+        if rem != 0u32 {
+            let .Some(nc) = chk_sub(buf_cur, rem.to_u64()) else { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+            if nc < buf_base { return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)) }
+            if ndr_access(mut st, nc, rem.to_u64(), false) is .Err(e) { return .Err(pipe_error(mut st, pd, e)) }
+            for i in 0u64..rem.to_u64() {
+                port_guest_mem.GuestMemSys.wr_u8(pd + PD_PARTIAL_ELEM + i, port_guest_mem.GuestMemSys.rd_u8(nc + i))
+            }
+            wr_u32(pd, PD_PARTIAL_ELEM_SIZE, rem)
+            wr_u64(stub_msg, P_STUB_BUFFER, nc)
+        } else {
+            wr_u32(pd, PD_PARTIAL_ELEM_SIZE, 0u32)
+        }
+    } else {
+        let aligned = match pipe_align_up_u64(buf_cur, 3u64) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
+        if aligned > buf_end { return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)) }
+        wr_u64(stub_msg, P_STUB_BUFFER, aligned)
+    }
+    let status = match pipe_ndr_send(mut st, pd, stub_msg, true) {
+        .Ok(s) => s
+        .Err(e) => {
+            if is_accessible(mut st, pd, P_DESC_SIZE, true) { wr_u32(pd, PD_PARTIAL_ELEM_SIZE, 0u32) }
+            return .Err(e)
+        }
+    }
+    let partial_sz = if status == RPC_S_SEND_INCOMPLETE {
+        port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
+    } else {
+        0u32
+    }
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PARTIAL_ELEM_SIZE)
+    if elem_sz != 0u32 {
+        let .Some(s) = chk_add_u32(partial_sz, elem_sz) else { return .Err(pipe_error(mut st, pd, RPC_S_INVALID_BOUND)) }
+        partial_sz = s
+    }
+    wr_u32(pd, PD_PARTIAL_BUF_SIZE, partial_sz)
+    .Ok(())
+}
+
+priv fn pipe_ndr_receive(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    requested_size: u32,
+    is_partial: bool,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        return .Err(e)
+    }
+    let token = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_TOKEN)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let owner = if token != 0u64 { 0u64 } else { stub_msg }
+    let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
+    let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+    let want_extra = !is_partial && (rf & P_RPC_BUFFER_EXTRA) != 0u32
+
+    let saved_off = 0u32
+    let extra: Vec<u8> = []
+    if !is_partial {
+        let cur = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_BUFFER)
+        let base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+        let old_len = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
+        let .Some(off) = chk_sub(cur, base) else {
+            pipe_stream_cleanup(mut st, msg_addr, sowner)
+            return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+        }
+        if off > 0xFFFF_FFFFu64 {
+            pipe_stream_cleanup(mut st, msg_addr, sowner)
+            return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+        }
+        saved_off = off.to_u32()
+        if want_extra {
+            if off > old_len || old_len > P_MAX_STREAM_BYTES {
+                pipe_stream_cleanup(mut st, msg_addr, sowner)
+                return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+            }
+            if old_len > 0u64 {
+                match Rpcrt4CoreHost.ndr_msg_snapshot(owner, msg_addr, old_len) {
+                    .Ok(v) => { extra = move v }
+                    .Err(e) => {
+                        pipe_stream_cleanup(mut st, msg_addr, sowner)
+                        return .Err(pipe_error(mut st, pd, e))
+                    }
+                }
+            }
+        } else if old_len > 0u64 && off > old_len {
+            pipe_stream_cleanup(mut st, msg_addr, sowner)
+            return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+        }
+    }
+    let bits = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    wr_u32(stub_msg, P_STUB_BITFIELDS, bits & ~P_STUB_FLAG_BUFFER_VALID)
+    if is_partial {
+        wr_u32(msg_addr, P_RPC_MSG_FLAGS, (rf & ~P_RPC_BUFFER_EXTRA) | P_RPC_BUFFER_PARTIAL)
+    } else {
+        wr_u32(msg_addr, P_RPC_MSG_FLAGS, rf & ~P_RPC_BUFFER_PARTIAL)
+    }
+
+    let cleanup_on_err = true
+    let recv_res: Result<(), i32> = match pipe_stream_pull_reply(mut st, msg_addr, sowner, requested_size, is_partial) {
+        .Some(.Ok((chunk, complete))) => {
+            match chk_add(extra.len(), chunk.len()) {
+                .None => .Err(RPC_S_OUT_OF_MEMORY)
+                .Some(total) if total > P_MAX_STREAM_BYTES => .Err(RPC_S_OUT_OF_MEMORY)
+                .Some(total) => {
+                    for i in 0u64..chunk.len() { extra.push(chunk[i]) }
+                    match Rpcrt4CoreHost.ndr_msg_get_for_stub(owner, msg_addr, handle, total.to_u32()) {
+                        .Ok(alloc) => {
+                            if alloc.has_retired {
+                                pipe_forget_retired(mut st, stub_msg, alloc.retired_base, alloc.retired_limit)
+                            }
+                            for i in 0u64..extra.len() {
+                                port_guest_mem.GuestMemSys.wr_u8(alloc.addr + i, extra[i])
+                            }
+                            wr_u32(msg_addr, P_RPC_MSG_DATA_REP, P_NDR_LOCAL_DATA_REP)
+                            let cf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+                            wr_u32(msg_addr, P_RPC_MSG_FLAGS, if complete { cf | P_RPC_BUFFER_COMPLETE } else { cf & ~P_RPC_BUFFER_COMPLETE })
+                            .Ok(())
+                        }
+                        .Err(e) => .Err(e)
+                    }
+                }
+            }
+        }
+        .Some(.Err(e)) => {
+            if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
+            .Err(e)
+        }
+        .None => {
+            if token != 0u64 {
+                match Rpcrt4CoreHost.transport_receive(msg_addr) {
+                    .Ok(()) => {
+                        let cf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
+                        wr_u32(msg_addr, P_RPC_MSG_FLAGS, cf | P_RPC_BUFFER_COMPLETE)
+                        .Ok(())
+                    }
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                .Err(RPC_S_NO_CALL_ACTIVE)
+            }
+        }
+    }
+    if recv_res is .Err(status) {
+        if status == RPC_S_IO_PENDING {
+            let cb = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+            wr_u32(stub_msg, P_STUB_BITFIELDS, cb | P_STUB_FLAG_BUFFER_VALID)
+            if port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64 && pd != 0u64 {
+                wr_u32(pd, PD_PIPE_EXCEPTION, RPC_S_IO_PENDING.cast_unsigned())
+                return .Ok(())
+            }
+        } else {
+            if cleanup_on_err { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+            if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
+                let _ = pipe_reset_to_dispatch(mut st, pd, stub_msg)
+            }
+            pipe_mark_async_err(mut st, stub_msg)
+        }
+        return .Err(pipe_error(mut st, pd, status))
+    }
+    let rlen = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN)
+    if is_partial && rlen == 0u32 {
+        pipe_stream_cleanup(mut st, msg_addr, sowner)
+        return .Err(pipe_error(mut st, pd, RPC_X_INVALID_BUFFER))
+    }
+    let base = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+    let .Some(end) = chk_add(base, rlen.to_u64()) else {
+        pipe_stream_cleanup(mut st, msg_addr, sowner)
+        return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+    }
+    let .Some(cur) = chk_add(base, saved_off.to_u64()) else {
+        pipe_stream_cleanup(mut st, msg_addr, sowner)
+        return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+    }
+    if cur > end {
+        pipe_stream_cleanup(mut st, msg_addr, sowner)
+        return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+    }
+    wr_u64(stub_msg, P_STUB_BUFFER, cur)
+    wr_u64(stub_msg, P_STUB_BUFFER_START, base)
+    wr_u64(stub_msg, P_STUB_BUFFER_END, end)
+    let cb = port_guest_mem.GuestMemSys.rd_u32(stub_msg + P_STUB_BITFIELDS)
+    wr_u32(stub_msg, P_STUB_BITFIELDS, cb | P_STUB_FLAG_BUFFER_VALID)
+    .Ok(())
+}
+
+priv fn pipe_ndr_partial_recv(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    requested_size: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+    if (port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS) & PD_FLAG_NO_MORE_DATA) != 0u16 {
+        return .Err(pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA))
+    }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8 {
+        if port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER)
+            == port_guest_mem.GuestMemSys.rd_u64(pd + PD_DISPATCH_BUF)
+        {
+            wr_u64(msg_addr, P_RPC_MSG_BUFFER, 0u64)
+        }
+    }
+    if pipe_ndr_receive(mut st, pd, stub_msg, requested_size, true) is .Err(e) { return .Err(e) }
+    if port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
+        && port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed() == RPC_S_IO_PENDING
+    {
+        return .Ok(())
+    }
+    if (port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS) & P_RPC_BUFFER_COMPLETE) != 0u32 {
+        let fl = port_guest_mem.GuestMemSys.rd_u16(pd + PD_FLAGS)
+        wr_u16(pd, PD_FLAGS, fl | PD_FLAG_NO_MORE_DATA)
+    }
+    .Ok(())
+}
