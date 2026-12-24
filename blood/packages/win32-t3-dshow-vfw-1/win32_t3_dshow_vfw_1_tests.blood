@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_t3_dshow_vfw_1` (Wave W5 slot `0x97`).
+
+/// Self-contained tests covering dispatch contract, `register_exports`
+/// preservation/upgrade, all 11 DLLs, COM lifecycles, XMM `f64` vtable slots,
+/// mock host VFS / VCM / proxy / clock / window hooks, SMF parsing, Cinepak VQ
+/// decompression, and idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_dshow_vfw_1
+
+priv fn build_test_avi() -> Vec<u8> {
+    // 320x240, 25 fps (40_000 us/frame), 50 frames (= 2.0 s).
+    let avih = std.bytes.Bytes.with_capacity(56u64)
+    avih.push_u32_le(40_000u32)
+    for _ in 0u64..12u64 { avih.push_byte(0u8) }
+    avih.push_u32_le(50u32)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(1u32)
+    avih.push_u32_le(0u32)
+    avih.push_u32_le(320u32)
+    avih.push_u32_le(240u32)
+    for _ in 0u64..16u64 { avih.push_byte(0u8) }
+    let avih_v = std.bytes.Bytes.into_vec(move avih)
+    let hdrl = std.bytes.Bytes.new()
+    hdrl.push_str("hdrl")
+    hdrl.push_str("avih")
+    hdrl.push_u32_le(avih_v.len().to_u32())
+    hdrl.push_bytes(avih_v.view_of())
+    let hdrl_v = std.bytes.Bytes.into_vec(move hdrl)
+    let avi = std.bytes.Bytes.new()
+    avi.push_str("RIFF")
+    avi.push_u32_le((12u64 + hdrl_v.len()).to_u32())
+    avi.push_str("AVI ")
+    avi.push_str("LIST")
+    avi.push_u32_le(hdrl_v.len().to_u32())
+    avi.push_bytes(hdrl_v.view_of())
+    std.bytes.Bytes.into_vec(move avi)
+}
+
+priv fn make_test_vcm_mt() -> OwnedMediaType {
+    let fmt = std.bytes.Bytes.with_capacity(88u64)
+    for _ in 0u64..48u64 { fmt.push_byte(0u8) }
+    fmt.push_u32_le(40u32)
+    fmt.push_u32_le(8u32)
+    fmt.push_u32_le(4u32)
+    fmt.push_u16_le(1u16)
+    fmt.push_u16_le(24u16)
+    fmt.push_u32_le(VFW_FOURCC_CVID)
+    fmt.push_u32_le(96u32)
+    for _ in 0u64..16u64 { fmt.push_byte(0u8) }
+    OwnedMediaType {
+        majortype: MEDIATYPE_VIDEO
+        subtype: fourcc_subtype(VFW_FOURCC_CVID)
+        b_fixed_size_samples: TRUE
+        b_temporal_compression: FALSE
+        l_sample_size: 96u32
+        formattype: FORMAT_VIDEO_INFO
+        format: std.bytes.Bytes.into_vec(move fmt)
+    }
+}
+
+priv layer MockDshowHost: DshowVfw1Host {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn task_alloc(_b: u64) -> Option<u64> { .None }
+    fn task_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> Option<u64> { .None }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn create_event(_m: bool, _i: bool) -> u64 { 0x1001u64 }
+    fn set_event(_h: u64) -> bool { true }
+    fn reset_event(_h: u64) -> bool { true }
+    fn release_semaphore(_h: u64, _c: i32) -> bool { true }
+    fn wait_for_single_object(_h: u64, _t: u32) -> u32 { 0x102u32 }
+    fn close_handle(_h: u64) -> bool { true }
+    fn monotonic_100ns() -> Option<i64> { .Some(500_000i64) }
+    fn schedule_advise(_c: u64, _h: u64, _d: i64, _p: i64) -> bool { true }
+    fn cancel_advise(_c: u64) {}
+    fn file_exists(p: str) -> bool { p == "D:\\VIDEO_TS" || p == "C:\\clip.avi" || p == "C:\\data.bin" }
+    fn file_is_regular(p: str) -> bool { p == "C:\\clip.avi" || p == "C:\\data.bin" }
+    fn file_size(p: str) -> Option<u64> {
+        if p == "C:\\clip.avi" { return .Some(build_test_avi().len()) }
+        if p == "C:\\data.bin" { return .Some(10u64) }
+        .None
+    }
+    fn file_read_at(p: str, off: u64, max_len: u64) -> Option<Vec<u8>> {
+        let src: Vec<u8> = if p == "C:\\clip.avi" {
+            build_test_avi()
+        } else if p == "C:\\data.bin" {
+            std.bytes.of_str("0123456789")
+        } else {
+            return .None
+        }
+        let end = sat_add64(off, max_len)
+        .Some(probe_slice_vec(src.view_of(), off, end))
+    }
+    fn file_write_all(p: str, d: [u8]) -> bool { p == "C:\\out.bmp" && d.len() >= 54u64 }
+    fn register_capture_class(_c: str, _w: u64, _b: u64) -> bool { true }
+    fn create_window_ex_w(
+        _c: str, _t: Option<str>, _s: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _p: u64, _m: u64,
+    ) -> u64 { 0xCAFE_1000u64 }
+    fn def_window_proc_w(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn ndr_dll_get_class_object(
+        _c: u64, _i: u64, _o: u64, files_va: u64, clsid_va: u64, fac_va: u64,
+    ) -> i32 {
+        if files_va != 0u64 && clsid_va != 0u64 && fac_va != 0u64 { 0x0000_0042i32 } else { E_FAIL }
+    }
+    fn ic_locate(ft: u32, fh: u32, _bi: u64, _bo: u64, _fl: u16) -> u64 {
+        if ft == VFW_ICTYPE_VIDEO && fourcc_eq_ci(fh, VFW_FOURCC_CVID) { 0x2001u64 } else { 0u64 }
+    }
+    fn ic_send_message(_hic: u64, msg: u32, _d1: u64, d2: u64) -> i64 {
+        if msg == VFW_ICM_DECOMPRESS_QUERY { return 0i64 }
+        if msg == VFW_ICM_DECOMPRESS_GET_FORMAT {
+            if d2 == 0u64 { return 40i64 }
+            return -1i64
+        }
+        -1i64
+    }
+    fn ic_close(_hic: u64) -> i64 { 0i64 }
+    fn co_create_external(_c: port_bytes.Guid, _i: port_bytes.Guid) -> HostPtrResult {
+        HostPtrResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 }
+    }
+}
+
+priv fn t_call(
+    mut s: DshowVfw1State,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_wstr(mut s: DshowVfw1State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = heap_alloc_zero(mut s, raw.len())
+    guest_write_bytes(p, raw)
+    p
+}
+
+priv fn t_guid(mut s: DshowVfw1State, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = heap_alloc_zero(mut s, 16u64)
+    write_guid(p, g)
+    p
+}
+
+priv fn t_exp(
+    mut s: DshowVfw1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return 0xDEAD_BEEFu64 }
+    dispatch_by_id_with_host(mut s, id, a) ?? 0xDEAD_BEEFu64
+}
+
+test "contract constants exports registration and xmm table" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_9700_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END <= DISPATCH_BAND_LIMIT)
+    assert(EXPORT_COUNT == 40u64)
+    assert(VTABLE_SLOT_COUNT == 684u64)
+    assert(SLICE_DLL_NAMES.len() == 11u64)
+    assert(NEW_BUILTIN_DLL_NAMES.len() == 11u64)
+    assert(export_id_by_dll_name("l3codecx.ax", "DllCanUnloadNow") == export_id_by_dll_name("l3codecx_ax.dll", "DllCanUnloadNow"))
+    for i in 0u64..EXPORT_COUNT {
+        assert(export_name_by_id(i.to_u32()).is_some())
+        assert(ordinal_for_id(i.to_u32()).is_none())
+        let va = export_va_by_id(i.to_u32()) ?? 0u64
+        assert(export_id_from_va(va) == .Some(i.to_u32()))
+    }
+    let xmm_count: u64 = 0u64
+    for v in 0u64..VTABLE_SLOT_COUNT {
+        if vtable_slot_uses_xmm(v.to_u32()) { xmm_count += 1u64 }
+    }
+    assert(xmm_count == 14u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(data_exports(st).is_empty())
+        let reg = win32_abi_core.DllRegistry.new()
+        let keep_va = 0x1111_2222u64
+        reg.register_export("quartz.dll", .Name("AmpFactorToDB"), .FnPtr(keep_va))
+        reg.register_export("quartz.dll", .Name("DBToAmpFactor"), .WineStub { module: "quartz.dll", key: .Name("DBToAmpFactor"), syscall: false })
+        let inserted = register_exports(mut reg)
+        assert(inserted == 39u64)
+        let kept = match (try reg.resolve_detailed("quartz.dll", .Name("AmpFactorToDB"))) {
+            .Ok(r) => r.target is .FnPtr(v) && v == keep_va
+            .Err(_) => false
+        }
+        assert(kept)
+        let upgraded = match (try reg.resolve_detailed("quartz.dll", .Name("DBToAmpFactor"))) {
+            .Ok(r) => r.target is .FnPtr(v) && v >= DISPATCH_BASE && v < EXPORT_DISPATCH_END
+            .Err(_) => false
+        }
+        assert(upgraded)
+        st.destroy()
+        st.destroy()
+        assert(st.is_destroyed())
+    }
+}
+
+test "quartz exports proxy clock allocator graph xmm and avidec" {
+    provide { port_guest_mem.GuestMemSys, MockDshowHost } {
+        let s = DshowVfw1State.new()
+        // AmpFactorToDB / DBToAmpFactor
+        assert(quartz_amp_factor_to_db(0i32) == -10_000i32)
+        assert(quartz_amp_factor_to_db(0xFFFFi32) == 0i32)
+        assert(quartz_db_to_amp_factor(-10_000i32) == 0i32)
+        assert(quartz_db_to_amp_factor(0i32) == 0xFFFFi32)
+        let mid_db = quartz_amp_factor_to_db(32_768i32)
+        assert(mid_db < -500i32 && mid_db > -700i32)
+
+        // AMGetErrorTextA / W
+        let buf = heap_alloc_zero(mut s, 512u64)
+        let na = t_exp(mut s, "quartz.dll", "AMGetErrorTextA", Win64Args.from_regs(VFW_E_NOT_FOUND.cast_unsigned().to_u64(), buf, 128u64, 0u64, 0u64))
+        assert(na > 0u64)
+        let nw = t_exp(mut s, "quartz.dll", "AMGetErrorTextW", Win64Args.from_regs(S_OK.cast_unsigned().to_u64(), buf, 128u64, 0u64, 0u64))
+        assert(nw > 0u64)
+        assert(t_exp(mut s, "quartz.dll", "AMGetErrorTextA", Win64Args.from_regs(S_OK.cast_unsigned().to_u64(), buf, 2u64, 0u64, 0u64)) == 0u64)
+
+        // Unaligned GetProxyDllInfo + mock ndr_dll_get_class_object
+        let unaligned = buf + 1u64
+        let _ = t_exp(mut s, "quartz.dll", "GetProxyDllInfo", Win64Args.from_regs(unaligned, unaligned + 8u64, 0u64, 0u64, 0u64))
+        let pf = guest_rd_u64(unaligned) ?? 0u64
+        let pc = guest_rd_u64(unaligned + 8u64) ?? 0u64
+        assert(pf != 0u64 && pc != 0u64)
+        assert((guest_rd_u64(pf) ?? 1u64) == 0u64)
+        assert(read_guid_opt(pc) == .Some(CLSID_QUARTZ_PS_FACTORY))
+        let g_cf = t_guid(mut s, IID_ICLASSFACTORY)
+        let out = heap_alloc_zero(mut s, 32u64)
+        let ndr_hr = u32_to_hr(t_exp(mut s, "quartz.dll", "DllGetClassObject", Win64Args.from_regs(pc, g_cf, out, 0u64, 0u64)))
+        assert(ndr_hr == 0x0000_0042i32)
+
+        // SystemClock + AdviseTime + pump_clock_advises
+        assert(create_instance(mut s, CLSID_SYSTEM_CLOCK, IID_IREFERENCECLOCK, 0u64, out) == .Some(S_OK))
+        let clk = guest_rd_u64(out) ?? 0u64
+        assert(u32_to_hr(t_call(mut s, clk, 3u64, Win64Args.from_regs(clk, out + 8u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(guest_rd_i64(out + 8u64) == 500_000i64)
+        let stk = heap_alloc_zero(mut s, 16u64)
+        guest_wr_u64(stk, out + 16u64)
+        assert(u32_to_hr(t_call(mut s, clk, 4u64, Win64Args.from_regs(clk, 900_000u64, 0u64, 0x77u64, stk))) == S_OK)
+        assert(pump_clock_advises(mut s) == .Some(900_000i64))
+        let cookie = guest_rd_u64(out + 16u64) ?? 0u64
+        assert(u32_to_hr(t_call(mut s, clk, 6u64, Win64Args.from_regs(clk, cookie, 0u64, 0u64, 0u64))) == S_OK)
+        assert(pump_clock_advises(mut s).is_none())
+        com_release(mut s, clk)
+
+        // MemoryAllocator + IMediaSample2
+        assert(create_instance(mut s, CLSID_MEMORY_ALLOCATOR, IID_IMEMALLOCATOR, 0u64, out) == .Some(S_OK))
+        let alloc = guest_rd_u64(out) ?? 0u64
+        let req = heap_alloc_zero(mut s, 32u64)
+        guest_wr_i32(req, 2i32)
+        guest_wr_i32(req + 4u64, 100i32)
+        guest_wr_i32(req + 8u64, 16i32)
+        guest_wr_i32(req + 12u64, 0i32)
+        assert(u32_to_hr(t_call(mut s, alloc, 3u64, Win64Args.from_regs(alloc, req, req + 16u64, 0u64, 0u64))) == S_OK)
+        assert(guest_rd_u32(req + 20u64) == 112u32)
+        assert(u32_to_hr(t_call(mut s, alloc, 5u64, Win64Args.from_regs(alloc, 0u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(u32_to_hr(t_call(mut s, alloc, 7u64, Win64Args.from_regs(alloc, out + 8u64, 0u64, 0u64, 0u64))) == S_OK)
+        let smp = guest_rd_u64(out + 8u64) ?? 0u64
+        assert(t_call(mut s, smp, 4u64, Win64Args.from_regs(smp, 0u64, 0u64, 0u64, 0u64)) == 112u64)
+        com_release(mut s, smp)
+        com_release(mut s, alloc)
+
+        // FilterGraph + IMediaPosition XMM + IVideoWindow slots 33..36
+        assert(create_instance(mut s, CLSID_FILTER_GRAPH, IID_IGRAPHBUILDER, 0u64, out) == .Some(S_OK))
+        let fg = guest_rd_u64(out) ?? 0u64
+        let mp = match com_qi_guid(mut s, fg, IID_IMEDIAPOSITION) { .Ok(v) => v, .Err(_) => 0u64 }
+        assert(mp != 0u64)
+        let pos_bits = std.f64.to_bits(2.5)
+        assert(u32_to_hr(t_call(mut s, mp, 8u64, Win64Args.from_regs_xmm(mp, 0u64, 0u64, 0u64, 0u64, 0u64, pos_bits, 0u64, 0u64))) == S_OK)
+        assert(u32_to_hr(t_call(mut s, mp, 9u64, Win64Args.from_regs(mp, out + 8u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(std.f64.from_bits(guest_rd_u64(out + 8u64) ?? 0u64) == 2.5)
+        let vw = match com_qi_guid(mut s, fg, IID_IVIDEOWINDOW) { .Ok(v) => v, .Err(_) => 0u64 }
+        assert(vw != 0u64)
+        // put_BorderColor = slot 34, get_BorderColor = slot 33; put_FullScreenMode = 36, get = 35
+        assert(u32_to_hr(t_call(mut s, vw, 34u64, Win64Args.from_regs(vw, 0x0011_2233u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(u32_to_hr(t_call(mut s, vw, 33u64, Win64Args.from_regs(vw, out + 8u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(guest_rd_u32(out + 8u64) == 0x0011_2233u32)
+        assert(u32_to_hr(t_call(mut s, vw, 36u64, Win64Args.from_regs(vw, OATRUE.cast_unsigned().to_u64(), 0u64, 0u64, 0u64))) == S_OK)
+        assert(u32_to_hr(t_call(mut s, vw, 35u64, Win64Args.from_regs(vw, out + 8u64, 0u64, 0u64, 0u64))) == S_OK)
+        assert(guest_rd_u32(out + 8u64).cast_signed() == OATRUE)
+        com_release(mut s, vw)
+        com_release(mut s, mp)
+        com_release(mut s, fg)
+
+        // AsyncReader mock VFS read
+        assert(create_instance(mut s, CLSID_ASYNC_READER, IID_IBASEFILTER, 0u64, out) == .Some(S_OK))
+        let ar = guest_rd_u64(out) ?? 0u64
+        let fsrc = match com_qi_guid(mut s, ar, IID_IFILESOURCEFILTER) { .Ok(v) => v, .Err(_) => 0u64 }
+        let wp = t_wstr(mut s, "C:\\data.bin")
+        assert(u32_to_hr(t_call(mut s, fsrc, 3u64, Win64Args.from_regs(fsrc, wp, 0u64, 0u64, 0u64))) == S_OK)
+        let wout = t_wstr(mut s, "Output")
+        assert(u32_to_hr(t_call(mut s, ar, 11u64, Win64Args.from_regs(ar, wout, out + 8u64, 0u64, 0u64))) == S_OK)
+        let opin = guest_rd_u64(out + 8u64) ?? 0u64
+        let iar = match com_qi_guid(mut s, opin, IID_IASYNCREADER) { .Ok(v) => v, .Err(_) => 0u64 }
+        let rbuf = heap_alloc_zero(mut s, 16u64)
+        assert(u32_to_hr(t_call(mut s, iar, 7u64, Win64Args.from_regs(iar, 2u64, 4u64, rbuf, 0u64))) == S_OK)
+        assert(guest_rd_u8(rbuf) == '2' && guest_rd_u8(rbuf + 3u64) == '5')
+        com_release(mut s, iar)
+        com_release(mut s, opin)
+        com_release(mut s, fsrc)
+        com_release(mut s, ar)
+
+        // AVIDec mock VCM pin negotiation
+        assert(create_instance(mut s, CLSID_AVI_DEC, IID_IBASEFILTER, 0u64, out) == .Some(S_OK))
+        let ad = guest_rd_u64(out) ?? 0u64
+        let win_name = t_wstr(mut s, "XForm In")
+        let wout_name = t_wstr(mut s, "XForm Out")
+        assert(com_call_slot(mut s, ad, 11u64, win_name, out + 8u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, ad, 11u64, wout_name, out + 16u64, 0u64) == S_OK)
+        let pin_in = guest_rd_u64(out + 8u64) ?? 0u64
+        let pin_out = guest_rd_u64(out + 16u64) ?? 0u64
+        let dummy_src = create_pin(mut s, 0u64, "Src", PINDIR_OUTPUT, [], 0u32, 0u32)
+        let mt_va = heap_alloc_zero(mut s, AM_MEDIA_TYPE_SIZE)
+        let vcm_mt = make_test_vcm_mt()
+        assert(write_media_type(mut s, mt_va, vcm_mt) == S_OK)
+        assert(com_call_slot(mut s, dummy_src, 3u64, pin_in, mt_va, 0u64) == S_OK)
+        let dummy_snk = create_pin(mut s, 0u64, "Snk", PINDIR_INPUT, [], 0u32, 0u32)
+        assert(com_call_slot(mut s, pin_out, 3u64, dummy_snk, 0u64, 0u64) == S_OK)
+        // DirectShow IPin::Connect/ReceiveConnection hold mutual refs; disconnect both ends.
+        assert(com_call_slot(mut s, dummy_snk, 5u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, pin_out, 5u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, pin_in, 5u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, dummy_src, 5u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, dummy_src, 5u64, 0u64, 0u64, 0u64) == S_FALSE)
+        com_release(mut s, dummy_snk)
+        com_release(mut s, dummy_src)
+        com_release(mut s, pin_out)
+        com_release(mut s, pin_in)
+        com_release(mut s, ad)
+
+        assert(s.live_face_count() == 0u64)
+        s.destroy_with_host()
+        s.destroy_with_host()
+    }
+}
+
+test "devenum amstream qasf qdvd qedit and l3codecx lifecycle" {
+    provide { port_guest_mem.GuestMemSys, MockDshowHost } {
+        let s = DshowVfw1State.new()
+        let out = heap_alloc_zero(mut s, 64u64)
+
+        // devenum: empty category S_FALSE, AudioRendererCategory, IPropertyBag, BindToObject, ParseDisplayName
+        assert(create_instance(mut s, CLSID_SYSTEM_DEVICE_ENUM, IID_ICREATEDEVENUM, 0u64, out) == .Some(S_OK))
+        let de = guest_rd_u64(out) ?? 0u64
+        let g_vid_in = t_guid(mut s, CLSID_VIDEO_INPUT_DEVICE_CAT)
+        assert(com_call_slot(mut s, de, 3u64, g_vid_in, out + 8u64, 0u64) == S_FALSE)
+        let g_aud_ren = t_guid(mut s, CLSID_AUDIO_RENDERER_CAT)
+        assert(com_call_slot(mut s, de, 3u64, g_aud_ren, out + 8u64, 0u64) == S_OK)
+        let em = guest_rd_u64(out + 8u64) ?? 0u64
+        assert(com_call_slot(mut s, em, 3u64, 1u64, out + 16u64, out + 24u64) == S_OK)
+        let mon = guest_rd_u64(out + 16u64) ?? 0u64
+        let g_pb = t_guid(mut s, IID_IPROPERTYBAG)
+        assert(com_call_slot4(mut s, mon, 9u64, 0u64, 0u64, g_pb, out + 32u64) == S_OK)
+        let bag = guest_rd_u64(out + 32u64) ?? 0u64
+        let k_fn = t_wstr(mut s, "FriendlyName")
+        let var = heap_alloc_zero(mut s, 24u64)
+        assert(com_call_slot(mut s, bag, 3u64, k_fn, var, 0u64) == S_OK)
+        assert(guest_rd_u16(var) == 8u16)
+        assert(read_wide_z(guest_rd_u64(var + 8u64) ?? 0u64) == "Default DirectSound Device")
+        assert(try_free_alloc(mut s, guest_rd_u64(var + 8u64) ?? 0u64))
+        let g_bf = t_guid(mut s, IID_IBASEFILTER)
+        assert(com_call_slot4(mut s, mon, 8u64, 0u64, 0u64, g_bf, out + 40u64) == S_OK)
+        com_release(mut s, guest_rd_u64(out + 40u64) ?? 0u64)
+        assert(com_call_slot(mut s, mon, 20u64, 0u64, 0u64, out + 40u64) == S_OK)
+        let disp = guest_rd_u64(out + 40u64) ?? 0u64
+        assert(create_instance(mut s, CLSID_CDEVICE_MONIKER, IID_IPARSEDISPLAYNAME, 0u64, out + 48u64) == .Some(S_OK))
+        let pdn = guest_rd_u64(out + 48u64) ?? 0u64
+        let p_out = heap_alloc_zero(mut s, 16u64)
+        assert(com_call_slot4(mut s, pdn, 3u64, 0u64, disp, p_out, p_out + 8u64) == S_OK)
+        let parsed = guest_rd_u64(p_out + 8u64) ?? 0u64
+        assert(com_call_slot(mut s, mon, 13u64, parsed, 0u64, 0u64) == S_OK)
+        com_release(mut s, parsed)
+        com_release(mut s, pdn)
+        com_release(mut s, bag)
+        com_release(mut s, mon)
+        com_release(mut s, em)
+        com_release(mut s, de)
+
+        // amstream: AddMediaStream + CreateSharedSample + parent detach on drop
+        assert(create_instance(mut s, CLSID_AM_MULTIMEDIA_STREAM, IID_IAMMULTIMEDIASTREAM, 0u64, out) == .Some(S_OK))
+        let mms = guest_rd_u64(out) ?? 0u64
+        assert(com_call_slot(mut s, mms, 12u64, 0u64, 0u64, 0u64) == S_OK)
+        let g_pv = t_guid(mut s, MSPID_PRIMARY_VIDEO)
+        assert(com_call_slot4(mut s, mms, 15u64, 0u64, g_pv, 0u64, out + 8u64) == S_OK)
+        let vs = guest_rd_u64(out + 8u64) ?? 0u64
+        let dds = match com_qi_guid(mut s, vs, IID_IDIRECTDRAWMEDIASTREAM) { .Ok(v) => v, .Err(_) => 0u64 }
+        assert(com_call_slot(mut s, dds, 7u64, 0u64, 0x1234u64, out + 16u64) == S_OK)
+        com_release(mut s, guest_rd_u64(out + 16u64) ?? 0u64)
+        com_release(mut s, dds)
+        com_release(mut s, mms)
+        guest_wr_u64(out + 24u64, 0xDEADu64)
+        assert(com_call_slot(mut s, vs, 3u64, out + 24u64, 0u64, 0u64) == S_OK)
+        assert((guest_rd_u64(out + 24u64) ?? 1u64) == 0u64)
+        com_release(mut s, vs)
+
+        // qasf: DMOWrapperFilter double-init E_FAIL + pin detach + WMAsfReader missing
+        assert(create_instance(mut s, CLSID_DMO_WRAPPER_FILTER, IID_IDMOWRAPPERFILTER, 0u64, out) == .Some(S_OK))
+        let dmo = guest_rd_u64(out) ?? 0u64
+        assert(com_call_slot(mut s, dmo, 3u64, g_bf, g_bf, 0u64) == S_OK)
+        assert(com_call_slot(mut s, dmo, 3u64, g_bf, g_bf, 0u64) == E_FAIL)
+        let dmo_f = match com_qi_guid(mut s, dmo, IID_IBASEFILTER) { .Ok(v) => v, .Err(_) => 0u64 }
+        let w_in0 = t_wstr(mut s, "in0")
+        assert(com_call_slot(mut s, dmo_f, 11u64, w_in0, out + 8u64, 0u64) == S_OK)
+        let in0 = guest_rd_u64(out + 8u64) ?? 0u64
+        com_release(mut s, dmo_f)
+        com_release(mut s, dmo)
+        let pinfo = heap_alloc_zero(mut s, PIN_INFO_SIZE)
+        assert(com_call_slot(mut s, in0, 8u64, pinfo, 0u64, 0u64) == S_OK)
+        assert((guest_rd_u64(pinfo) ?? 1u64) == 0u64)
+        com_release(mut s, in0)
+        assert(create_instance(mut s, CLSID_WM_ASF_READER, IID_IFILESOURCEFILTER, 0u64, out) == .Some(S_OK))
+        let asf = guest_rd_u64(out) ?? 0u64
+        let wmiss = t_wstr(mut s, "C:\\missing.asf")
+        assert(com_call_slot(mut s, asf, 3u64, wmiss, 0u64, 0u64) == VFW_E_NOT_FOUND)
+        com_release(mut s, asf)
+
+        // qdvd: IDvdGraphBuilder + PlayForwards XMM + directory + no disc
+        assert(create_instance(mut s, CLSID_DVD_GRAPH_BUILDER, IID_IDVDGRAPHBUILDER, 0u64, out) == .Some(S_OK))
+        let dgb = guest_rd_u64(out) ?? 0u64
+        let g_dc = t_guid(mut s, IID_IDVDCONTROL2)
+        let g_di = t_guid(mut s, IID_IDVDINFO2)
+        assert(com_call_slot(mut s, dgb, 4u64, g_dc, out + 8u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, dgb, 4u64, g_di, out + 16u64, 0u64) == S_OK)
+        let dc = guest_rd_u64(out + 8u64) ?? 0u64
+        let di = guest_rd_u64(out + 16u64) ?? 0u64
+        assert(u32_to_hr(t_call(mut s, dc, 13u64, Win64Args.from_regs_xmm(dc, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(2.0), 0u64, 0u64))) == S_OK)
+        let wdir = t_wstr(mut s, "D:\\VIDEO_TS")
+        assert(com_call_slot(mut s, dc, 31u64, wdir, 0u64, 0u64) == S_OK)
+        let dbuf = heap_alloc_zero(mut s, 128u64)
+        assert(com_call_slot(mut s, di, 29u64, dbuf, 64u64, out + 24u64) == S_OK)
+        assert(read_wide_z(dbuf) == "D:\\VIDEO_TS")
+        let stbuf = heap_alloc_zero(mut s, 32u64)
+        assert(com_call_slot(mut s, dgb, 5u64, 0u64, 0u64, stbuf) == VFW_E_DVD_NO_DISC)
+        assert(guest_rd_u32(stbuf + 8u64).cast_signed() == TRUE)
+        com_release(mut s, di)
+        com_release(mut s, dc)
+        com_release(mut s, dgb)
+
+        // qedit: MediaDet AVI probe + AMTimeline XMM
+        assert(create_instance(mut s, CLSID_MEDIA_DET, IID_IMEDIADET, 0u64, out) == .Some(S_OK))
+        let md = guest_rd_u64(out) ?? 0u64
+        let wavi = t_wstr(mut s, "C:\\clip.avi")
+        assert(com_call_slot(mut s, md, 12u64, wavi, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, md, 5u64, out + 8u64, 0u64, 0u64) == S_OK)
+        assert(guest_rd_u32(out + 8u64) == 1u32)
+        assert(com_call_slot(mut s, md, 10u64, out + 16u64, 0u64, 0u64) == S_OK)
+        assert(std.f64.from_bits(guest_rd_u64(out + 16u64) ?? 0u64) == 2.0)
+        assert(u32_to_hr(t_call(mut s, md, 18u64, Win64Args.from_regs_xmm(md, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(0.5), 0u64, 0u64))) == S_OK)
+        com_release(mut s, md)
+
+        assert(create_instance(mut s, CLSID_AM_TIMELINE, IID_IAMTIMELINE, 0u64, out) == .Some(S_OK))
+        let tl = guest_rd_u64(out) ?? 0u64
+        assert(u32_to_hr(t_call(mut s, tl, 18u64, Win64Args.from_regs_xmm(tl, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(29.97), 0u64, 0u64))) == S_OK)
+        assert(com_call_slot(mut s, tl, 19u64, out + 8u64, 0u64, 0u64) == S_OK)
+        assert(std.f64.abs(std.f64.from_bits(guest_rd_u64(out + 8u64) ?? 0u64) - 29.97) < 0.0001)
+        com_release(mut s, tl)
+
+        // l3codecx_ax DllCanUnloadNow lifecycle + LockServer
+        assert(u32_to_hr(t_exp(mut s, "l3codecx_ax.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK)
+        let g_l3 = t_guid(mut s, CLSID_MPEG_LAYER3_DECODER)
+        let g_cf = t_guid(mut s, IID_ICLASSFACTORY)
+        assert(u32_to_hr(t_exp(mut s, "l3codecx_ax.dll", "DllGetClassObject", Win64Args.from_regs(g_l3, g_cf, out, 0u64, 0u64))) == S_OK)
+        let cf = guest_rd_u64(out) ?? 0u64
+        assert(u32_to_hr(t_exp(mut s, "l3codecx_ax.dll", "DllCanUnloadNow", Win64Args.default())) == S_FALSE)
+        assert(com_call_slot(mut s, cf, 4u64, 1u64, 0u64, 0u64) == S_OK)
+        assert(com_call_slot(mut s, cf, 3u64, 0u64, g_bf, out + 8u64) == S_OK)
+        let l3f = guest_rd_u64(out + 8u64) ?? 0u64
+        com_release(mut s, l3f)
+        assert(u32_to_hr(t_exp(mut s, "l3codecx_ax.dll", "DllCanUnloadNow", Win64Args.default())) == S_FALSE)
+        assert(com_call_slot(mut s, cf, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        com_release(mut s, cf)
+        assert(u32_to_hr(t_exp(mut s, "l3codecx_ax.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK)
+
+        s.destroy_with_host()
+    }
+}
+
+test "avicap32 mcicda mciseq and iccvid cinepak drivers" {
+    provide { port_guest_mem.GuestMemSys, MockDshowHost } {
+        let s = DshowVfw1State.new()
+        let buf = heap_alloc_zero(mut s, 1024u64)
+
+        // avicap32
+        guest_wr_u8(buf, 'X')
+        guest_wr_u8(buf + 64u64, 'Y')
+        let stk = heap_alloc_zero(mut s, 32u64)
+        guest_wr_u64(stk, 32u64)
+        assert(t_exp(mut s, "avicap32.dll", "capGetDriverDescriptionA", Win64Args.from_regs(0u64, buf, 32u64, buf + 64u64, stk)) == 0u64)
+        assert(guest_rd_u8(buf) == 0u8 && guest_rd_u8(buf + 64u64) == 0u8)
+        let wp_va = avicap_wndproc_va(s)
+        let hwnd = 0xCAFE_1234u64
+        assert((dispatch_va_with_host(mut s, wp_va, Win64Args.from_regs(hwnd, WM_CAP_SET_USER_DATA.to_u64(), 0u64, 0x1337u64, 0u64)) ?? 0u64) == 1u64)
+        assert((dispatch_va_with_host(mut s, wp_va, Win64Args.from_regs(hwnd, WM_CAP_GET_USER_DATA.to_u64(), 0u64, 0u64, 0u64)) ?? 0u64) == 0x1337u64)
+        assert((dispatch_va_with_host(mut s, wp_va, Win64Args.from_regs(hwnd, WM_CAP_GET_VIDEOFORMAT.to_u64(), 0u64, 0u64, 0u64)) ?? 0u64) == 40u64)
+
+        // mcicda
+        let open_drv = buf
+        guest_zero(open_drv, 20u64)
+        guest_wr_u32(open_drv, 1u32)
+        guest_wr_u64(stk, open_drv)
+        let hcda = t_exp(mut s, "mcicda.dll", "DriverProc", Win64Args.from_regs(0u64, 0u64, DRV_OPEN.to_u64(), 0u64, stk))
+        assert(hcda != 0u64)
+        assert(guest_rd_u32(open_drv + 16u64) == MCI_DEVTYPE_CD_AUDIO)
+        let set_ms = buf + 64u64
+        guest_wr_u32(set_ms + 8u64, MCI_FORMAT_MS)
+        guest_wr_u64(stk, set_ms)
+        assert(t_exp(mut s, "mcicda.dll", "DriverProc", Win64Args.from_regs(hcda, 0u64, MCI_SET.to_u64(), MCI_SET_TIME_FORMAT.to_u64(), stk)) == 0u64)
+        let play = buf + 128u64
+        guest_wr_u32(play + 8u64, 1000u32)
+        guest_wr_u32(play + 12u64, 5000u32)
+        guest_wr_u64(stk, play)
+        assert(t_exp(mut s, "mcicda.dll", "DriverProc", Win64Args.from_regs(hcda, 0u64, MCI_PLAY.to_u64(), (MCI_FROM | MCI_TO).to_u64(), stk)) == 0u64)
+        let stp = buf + 192u64
+        guest_wr_u32(stp + 16u64, 4u32)
+        guest_wr_u64(stk, stp)
+        assert(t_exp(mut s, "mcicda.dll", "DriverProc", Win64Args.from_regs(hcda, 0u64, MCI_STATUS.to_u64(), MCI_STATUS_ITEM.to_u64(), stk)) == MCI_RESOURCE_RETURNED.to_u64())
+        assert((guest_rd_u32(stp + 8u64) & 0xFFFFu32) == MCI_MODE_PLAY)
+        guest_wr_u64(stk, 0u64)
+        assert(t_exp(mut s, "mcicda.dll", "DriverProc", Win64Args.from_regs(hcda, 0u64, DRV_CLOSE.to_u64(), 0u64, stk)) == 1u64)
+
+        // mciseq SMF parser (480 PPQN, 120 BPM, 960 ticks = 1000 ms) + small MciSetParms
+        let smf: [u8; 35] = [
+            'M', 'T', 'h', 'd', 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 1u8, 0x01u8, 0xE0u8,
+            'M', 'T', 'r', 'k', 0u8, 0u8, 0u8, 13u8,
+            0x00u8, 0xFFu8, 0x51u8, 0x03u8, 0x07u8, 0xA1u8, 0x20u8,
+            0x87u8, 0x40u8, 0xFFu8, 0x2Fu8, 0x00u8, 0x00u8,
+        ]
+        let meta = parse_smf_metadata(smf)
+        assert(meta == .Some(MidiHeaderMeta { div_type: MCI_SEQ_DIV_PPQN, ppqn: 480u16, tempo_bpm: 120u32, duration_ms: 1000u64 }))
+        guest_wr_u64(stk, 0u64)
+        let hseq = t_exp(mut s, "mciseq.dll", "DriverProc", Win64Args.from_regs(0u64, 0u64, DRV_OPEN.to_u64(), 0u64, stk))
+        assert(hseq != 0u64)
+        let small_set = heap_alloc_zero(mut s, 16u64)
+        guest_wr_u32(small_set + 8u64, MCI_SEQ_FORMAT_SONGPTR)
+        guest_wr_u64(stk, small_set)
+        assert(t_exp(mut s, "mciseq.dll", "DriverProc", Win64Args.from_regs(hseq, 0u64, MCI_SET.to_u64(), MCI_SET_TIME_FORMAT.to_u64(), stk)) == 0u64)
+        guest_wr_u64(stk, 0u64)
+        assert(t_exp(mut s, "mciseq.dll", "DriverProc", Win64Args.from_regs(hseq, 0u64, DRV_CLOSE.to_u64(), 0u64, stk)) == 1u64)
+
+        // iccvid: i32::MIN height rejection + 8x4 V1 color intra decode + inter-skip
+        let hic = iccvid_driver_proc(mut s, 0u64, 0u64, DRV_OPEN, 0i64, 0i64).cast_unsigned()
+        assert(hic != 0u64)
+        let bi_in = buf
+        let bi_out = buf + 64u64
+        write_bmi_guest(bi_in, BmiHdr {
+            bi_size: 40u32, bi_width: 8i32, bi_height: -0x8000_0000i32, bi_planes: 1u16
+            bi_bit_count: 24u16, bi_compression: VFW_FOURCC_CVID, bi_size_image: 0u32
+            bi_x_ppm: 0i32, bi_y_ppm: 0i32, bi_clr_used: 0u32, bi_clr_important: 0u32
+        })
+        assert(iccvid_driver_proc(mut s, hic, 0u64, VFW_ICM_DECOMPRESS_QUERY, bi_in.cast_signed(), 0i64) == ICERR_BADFORMAT)
+
+        // Valid 8x4 top-down frame: 1 strip with 0x2200 (2 gray entries: Y=100, Y=200) + 0x3200 ([0, 1])
+        let frame = std.bytes.Bytes.new()
+        let total_len: u32 = 10u32 + 12u32 + 16u32 + 6u32
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        frame.push_byte(total_len.to_u8())
+        frame.push_u16_be(8u16)
+        frame.push_u16_be(4u16)
+        frame.push_u16_be(1u16)
+        // Strip header (12 bytes)
+        frame.push_u16_be(0x1000u16)
+        frame.push_u16_be(34u16)
+        frame.push_u16_be(0u16)
+        frame.push_u16_be(0u16)
+        frame.push_u16_be(4u16)
+        frame.push_u16_be(8u16)
+        // Chunk 0x2200: 2 color entries (12 bytes + 4)
+        frame.push_u16_be(0x2200u16)
+        frame.push_u16_be(16u16)
+        for _ in 0u64..4u64 { frame.push_byte(100u8) }
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        for _ in 0u64..4u64 { frame.push_byte(200u8) }
+        frame.push_byte(0u8)
+        frame.push_byte(0u8)
+        // Chunk 0x3200: 2 V1 block indices (2 + 4)
+        frame.push_u16_be(0x3200u16)
+        frame.push_u16_be(6u16)
+        frame.push_byte(0u8)
+        frame.push_byte(1u8)
+        let fv = std.bytes.Bytes.into_vec(move frame)
+        let f_va = buf + 128u64
+        let dst_va = buf + 256u64
+        guest_write_bytes(f_va, fv.view_of())
+        write_bmi_guest(bi_in, BmiHdr {
+            bi_size: 40u32, bi_width: 8i32, bi_height: -4i32, bi_planes: 1u16
+            bi_bit_count: 24u16, bi_compression: VFW_FOURCC_CVID, bi_size_image: fv.len().to_u32()
+            bi_x_ppm: 0i32, bi_y_ppm: 0i32, bi_clr_used: 0u32, bi_clr_important: 0u32
+        })
+        write_bmi_guest(bi_out, BmiHdr {
+            bi_size: 40u32, bi_width: 8i32, bi_height: -4i32, bi_planes: 1u16
+            bi_bit_count: 24u16, bi_compression: VFW_BI_RGB, bi_size_image: 96u32
+            bi_x_ppm: 0i32, bi_y_ppm: 0i32, bi_clr_used: 0u32, bi_clr_important: 0u32
+        })
+        let icd = buf + 512u64
+        guest_wr_u32(icd, 0u32)
+        guest_wr_u64(icd + 8u64, bi_in)
+        guest_wr_u64(icd + 16u64, f_va)
+        guest_wr_u64(icd + 24u64, bi_out)
+        guest_wr_u64(icd + 32u64, dst_va)
+        assert(iccvid_driver_proc(mut s, hic, 0u64, VFW_ICM_DECOMPRESS, icd.cast_signed(), ICDECOMPRESS_SIZE.cast_signed()) == ICERR_OK)
+        assert(guest_rd_u8(dst_va) == 100u8)
+        assert(guest_rd_u8(dst_va + 12u64) == 200u8)
+
+        // Inter-skip frame (0x3100, flags = 0x0000_0000 -> both blocks skipped, pixels preserved)
+        let iframe = std.bytes.Bytes.new()
+        iframe.push_byte(1u8)
+        iframe.push_byte(0u8)
+        iframe.push_byte(0u8)
+        iframe.push_byte(30u8)
+        iframe.push_u16_be(8u16)
+        iframe.push_u16_be(4u16)
+        iframe.push_u16_be(1u16)
+        iframe.push_u16_be(0x1100u16)
+        iframe.push_u16_be(20u16)
+        iframe.push_u16_be(0u16)
+        iframe.push_u16_be(0u16)
+        iframe.push_u16_be(4u16)
+        iframe.push_u16_be(8u16)
+        iframe.push_u16_be(0x3100u16)
+        iframe.push_u16_be(8u16)
+        iframe.push_u32_be(0u32)
+        let ifv = std.bytes.Bytes.into_vec(move iframe)
+        guest_write_bytes(f_va, ifv.view_of())
+        guest_wr_u32(bi_in + 20u64, ifv.len().to_u32())
+        assert(iccvid_driver_proc(mut s, hic, 0u64, VFW_ICM_DECOMPRESS, icd.cast_signed(), ICDECOMPRESS_SIZE.cast_signed()) == ICERR_OK)
+        assert(guest_rd_u8(dst_va) == 100u8 && guest_rd_u8(dst_va + 12u64) == 200u8)
+        assert(iccvid_driver_proc(mut s, hic, 0u64, DRV_CLOSE, 0i64, 0i64) == 1i64)
+
+        s.destroy_with_host()
+    }
+}

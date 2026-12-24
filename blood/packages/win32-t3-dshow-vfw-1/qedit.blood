@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/qedit.rs.
+// Derived from Wine 11.23 and Wine 12.0-rc2 dlls/qedit/ (Wine project authors).
+// Copyright 2004 Christian Costa, Copyright 2008 Google (Lei Zhang, Dan Hipschman),
+// Copyright 2008 Maarten Lankhorst, Copyright 2009 Paul Chitescu,
+// Copyright 2016 Alex Henrie.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `qedit.dll`: DirectShow Editing Services — `CLSID_SampleGrabber`
+/// (`ISampleGrabber`, 10), `CLSID_NullRenderer`, `CLSID_MediaDet` (`IMediaDet`,
+/// 19; slots 13/14/18 read `xmm1`), and `CLSID_AMTimeline` (`IAMTimelineObj`,
+/// 41; slots 8/34 read `xmm1`/`xmm2`, and `IAMTimeline`, 32; slot 18 reads `xmm1`).
+namespace win32_t3_dshow_vfw_1
+
+priv const QE_SAMPLE_GRABBER: u32 = 1u32
+priv const QE_MEDIA_DET: u32 = 2u32
+priv const QE_NULL_RENDERER: u32 = 3u32
+priv const QE_AM_TIMELINE: u32 = 4u32
+
+priv struct MediaDetStream {
+    major_type: port_bytes.Guid
+    media_type: OwnedMediaType
+    duration_sec: f64
+    frame_rate: f64
+}
+
+priv struct MediaDetObj {
+    refs: u32
+    base_va: u64
+    filename: Option<str>
+    filter: u64
+    streams: Vec<MediaDetStream>
+    current_stream: i32
+    bitmap_grab_mode: bool
+    grabber: u64
+}
+
+priv struct TimelineObj {
+    refs: u32
+    base_va: u64
+    major_type: i32
+    start: i64
+    stop: i64
+    user_id: i32
+    user_name: str
+    muted: bool
+    locked: bool
+}
+
+priv struct TimelineRootObj {
+    refs: u32
+    base_va: u64
+    groups: Vec<u64>
+    insert_mode: i32
+    transitions_enabled: bool
+    effects_enabled: bool
+    default_fps: f64
+    default_transition: port_bytes.Guid
+    default_effect: port_bytes.Guid
+}
+
+// ---------------------------------------------------------------------------
+// ISampleGrabber (10 slots, face 1 of FLAVOR_SAMPLE_GRABBER)
+// ---------------------------------------------------------------------------
+
+priv fn create_sample_grabber(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, VT_SAMPLE_GRABBER_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    let flt = new_filter_obj(id, base_va, 2u64, FLAVOR_SAMPLE_GRABBER, CLSID_SAMPLE_GRABBER, "SampleGrabber", "Microsoft Corporation", 0u32)
+    state.filters.insert(id, move flt)
+    let p_in = create_pin(mut state, base_va, "In", PINDIR_INPUT, [], 0u32, 0u32)
+    let p_out = create_pin(mut state, base_va, "Out", PINDIR_OUTPUT, [], 0u32, 0u32)
+    if state.filters.remove(id) is .Some(f) {
+        if p_in != 0u64 { f.pins.push(NamedPin { name: "In", pin_va: p_in }) }
+        if p_out != 0u64 { f.pins.push(NamedPin { name: "Out", pin_va: p_out }) }
+        state.filters.insert(id, move f)
+    }
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+priv fn dispatch_sample_grabber(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 8u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(filter_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => filter_add_ref_inner(mut state, id).to_u64()
+        2u64 => filter_release_inner(mut state, id).to_u64()
+        3u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.sg_one_shot = low_i32(a.rdx) != 0i32
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let mt = read_media_type(a.rdx)
+            if state.filters.remove(id) is .Some(f) {
+                f.sg_desired_mt = move mt
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(f) = state.filters.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let mt_opt: Option<OwnedMediaType> = match f.sg_connected_mt {
+                .Some(m) => .Some(OwnedMediaType.copy_of(m))
+                .None => match f.sg_desired_mt {
+                    .Some(d) => .Some(OwnedMediaType.copy_of(d))
+                    .None => .None
+                }
+            }
+            state.filters.insert(id, move f)
+            let .Some(mt) = move mt_opt else { return hr_ret(VFW_E_NOT_CONNECTED) }
+            hr_ret(write_media_type(mut state, a.rdx, mt))
+        }
+        6u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.sg_buffer_samples = low_i32(a.rdx) != 0i32
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if !writable_ptr(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if !f.sg_buffer_samples { return hr_ret(E_INVALIDARG) }
+            if f.sg_buffer_data.is_empty() { return hr_ret(VFW_E_WRONG_STATE) }
+            let blen = f.sg_buffer_data.len()
+            if a.r8 == 0u64 {
+                guest_wr_i32(a.rdx, blen.to_i32())
+                return hr_ret(S_OK)
+            }
+            let avail_i = guest_rd_u32(a.rdx).cast_signed()
+            let avail = if avail_i < 0i32 { 0u64 } else { avail_i.to_u64() }
+            let copy_len = if blen < avail { blen } else { avail }
+            if copy_len > 0u64 {
+                if !writable_ptr(a.r8, copy_len) { return hr_ret(E_POINTER) }
+                guest_write_bytes(a.r8, f.sg_buffer_data.slice(0u64, copy_len))
+            }
+            guest_wr_i32(a.rdx, copy_len.to_i32())
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            write_null_out(a.rdx)
+            hr_ret(E_NOTIMPL)
+        }
+        9u64 => {
+            let which = low_i32(a.r8)
+            if which != 0i32 && which != 1i32 { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { com_add_ref(mut state, a.rdx) }
+            let .Some(f) = state.filters.remove(id) else {
+                if a.rdx != 0u64 { com_release(mut state, a.rdx) }
+                return hr_ret(E_INVALIDARG)
+            }
+            let old = f.sg_callback
+            f.sg_callback = a.rdx
+            f.sg_callback_method = which
+            state.filters.insert(id, move f)
+            if old != 0u64 { com_release(mut state, old) }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaDet (19 slots; 13/14/18 read xmm1)
+// ---------------------------------------------------------------------------
+
+priv fn build_streams_from_probe(probe: MediaFileProbe) -> Vec<MediaDetStream> {
+    let streams: Vec<MediaDetStream> = []
+    let dur = probe.duration_100ns.to_f64() / UNITS_PER_SEC_F
+    if probe.has_video {
+        let fps = if probe.microsec_per_frame > 0u32 {
+            1_000_000.0 / probe.microsec_per_frame.to_f64()
+        } else {
+            30.0
+        }
+        let avg_100ns = if probe.microsec_per_frame > 0u32 {
+            probe.microsec_per_frame.to_i64() * 10i64
+        } else {
+            333_333i64
+        }
+        let vih = std.bytes.Bytes.with_capacity(88u64)
+        for _ in 0u64..40u64 { vih.push_byte(0u8) }
+        vih.push_u64_le(avg_100ns.cast_unsigned())
+        if probe.video_bmi.len() >= 40u64 {
+            vih.push_bytes(probe.video_bmi.slice(0u64, 40u64))
+        } else {
+            vih.push_u32_le(40u32)
+            vih.push_u32_le(probe.width.cast_unsigned())
+            vih.push_u32_le(probe.height.cast_unsigned())
+            vih.push_u16_le(1u16)
+            vih.push_u16_le(24u16)
+            for _ in 0u64..24u64 { vih.push_byte(0u8) }
+        }
+        let uw = if probe.width < 0i32 { 0u32 } else { probe.width.cast_unsigned() }
+        let uh = if probe.height < 0i32 { 0u32 } else { probe.height.cast_unsigned() }
+        streams.push(MediaDetStream {
+            major_type: MEDIATYPE_VIDEO
+            media_type: OwnedMediaType {
+                majortype: MEDIATYPE_VIDEO
+                subtype: MEDIASUBTYPE_RGB24
+                b_fixed_size_samples: TRUE
+                b_temporal_compression: FALSE
+                l_sample_size: sat_mul32(sat_mul32(uw, uh), 3u32)
+                formattype: FORMAT_VIDEO_INFO
+                format: std.bytes.Bytes.into_vec(move vih)
+            }
+            duration_sec: dur
+            frame_rate: fps
+        })
+    }
+    if probe.has_audio {
+        let ba = if probe.audio_block_align < 1u16 { 1u32 } else { probe.audio_block_align.to_u32() }
+        streams.push(MediaDetStream {
+            major_type: MEDIATYPE_AUDIO
+            media_type: OwnedMediaType {
+                majortype: MEDIATYPE_AUDIO
+                subtype: MEDIASUBTYPE_PCM
+                b_fixed_size_samples: TRUE
+                b_temporal_compression: FALSE
+                l_sample_size: ba
+                formattype: FORMAT_WAVE_FORMAT_EX
+                format: probe.wave_fmt.clone()
+            }
+            duration_sec: dur
+            frame_rate: 0.0
+        })
+    }
+    streams
+}
+
+priv fn md_cur_stream_idx(md: MediaDetObj) -> u64 {
+    if md.current_stream < 0i32 { 0u64 } else { md.current_stream.to_u64() }
+}
+
+priv fn dispatch_media_det(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_DET, 0u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 3u64 || slot == 9u64 || slot == 11u64 || slot == 16u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMEDIADET {
+                if state.media_dets.remove(id) is .Some(md) {
+                    let bva = md.base_va
+                    md.refs = sat_add32(md.refs, 1u32)
+                    state.media_dets.insert(id, move md)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(md) = state.media_dets.remove(id) else { return 0u64 }
+            let next = sat_add32(md.refs, 1u32)
+            md.refs = next
+            state.media_dets.insert(id, move md)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(md) = state.media_dets.remove(id) else { return 0u64 }
+            if md.refs <= 1u32 {
+                let flt = md.filter
+                let grb = md.grabber
+                free_com_faces(mut state, md.base_va, 1u64)
+                if flt != 0u64 { com_release(mut state, flt) }
+                if grb != 0u64 { com_release(mut state, grb) }
+                0u64
+            } else {
+                let next = md.refs - 1u32
+                md.refs = next
+                state.media_dets.insert(id, move md)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let flt = md.filter
+            if flt != 0u64 {
+                com_add_ref(mut state, flt)
+                return hr_ret(write_out_u64(a.rdx, flt))
+            }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx != 0u64 { com_add_ref(mut state, a.rdx) }
+            if state.media_dets.remove(id) is .Some(md) {
+                let old = md.filter
+                md.filter = a.rdx
+                state.media_dets.insert(id, move md)
+                if old != 0u64 { com_release(mut state, old) }
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, md.streams.len().to_i32()))
+        }
+        6u64 => {
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, md.current_stream))
+        }
+        7u64 => {
+            let nv = low_i32(a.rdx)
+            let .Some(md) = state.media_dets.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if nv < 0i32 || (!md.streams.is_empty() && nv.to_u64() >= md.streams.len()) {
+                state.media_dets.insert(id, move md)
+                return hr_ret(E_INVALIDARG)
+            }
+            md.current_stream = nv
+            state.media_dets.insert(id, move md)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let idx = md_cur_stream_idx(md)
+            if idx >= md.streams.len() { return hr_ret(E_INVALIDARG) }
+            write_guid(a.rdx, md.streams[idx].major_type)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let idx = md_cur_stream_idx(md)
+            if idx >= md.streams.len() { return hr_ret(E_INVALIDARG) }
+            let g = md.streams[idx].major_type
+            let bstr = alloc_bstr(mut state, format_guid_braced(g))
+            if bstr == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, bstr))
+        }
+        10u64 => {
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let idx = md_cur_stream_idx(md)
+            if idx >= md.streams.len() { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, md.streams[idx].duration_sec))
+        }
+        11u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let name_opt: Option<str> = match md.filename {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            if name_opt is .Some(name) {
+                let bstr = alloc_bstr(mut state, name)
+                if bstr == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+                return hr_ret(write_out_u64(a.rdx, bstr))
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let win_path = read_wide_z(a.rdx)
+            if !DshowVfw1Host.file_is_regular(win_path) { return hr_ret(VFW_E_NOT_FOUND) }
+            let probe = probe_media_file(win_path) ?? MediaFileProbe.empty()
+            let streams = build_streams_from_probe(probe)
+            if state.media_dets.remove(id) is .Some(md) {
+                md.filename = .Some(win_path)
+                md.streams = move streams
+                md.current_stream = 0i32
+                state.media_dets.insert(id, move md)
+            }
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            // GetBitmapBits(StreamTime in xmm1, pBufSize, pBuffer, width, height)
+            let _ = a.xmm1
+            let p_sz = a.r8
+            let p_buf = a.r9
+            let width = low_i32(a.arg(4u64))
+            let height = low_i32(a.arg(5u64))
+            if !writable_ptr(p_sz, 4u64) { return hr_ret(E_POINTER) }
+            if width <= 0i32 || height <= 0i32 { return hr_ret(E_INVALIDARG) }
+            let stride = ((width.to_u64() * 24u64 + 31u64) / 32u64) * 4u64
+            let img_sz = sat_mul64(stride, height.to_u64())
+            let total = sat_add64(40u64, img_sz)
+            if total > MAX_SAMPLE_ALLOC_BYTES { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_i32(p_sz, total.to_i32())
+            if p_buf == 0u64 { return hr_ret(S_OK) }
+            if !writable_ptr(p_buf, total) { return hr_ret(E_POINTER) }
+            guest_zero(p_buf, 40u64)
+            guest_wr_u32(p_buf, 40u32)
+            guest_wr_i32(p_buf + 4u64, width)
+            guest_wr_i32(p_buf + 8u64, height)
+            guest_wr_u16(p_buf + 12u64, 1u16)
+            guest_wr_u16(p_buf + 14u64, 24u16)
+            guest_wr_u32(p_buf + 20u64, img_sz.to_u32())
+            guest_zero(p_buf + 40u64, img_sz)
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            // WriteBitmapBits(StreamTime in xmm1, width, height, filename)
+            let _ = a.xmm1
+            let width = low_i32(a.r8)
+            let height = low_i32(a.r9)
+            let fname_va = a.arg(4u64)
+            if fname_va == 0u64 || width <= 0i32 || height <= 0i32 { return hr_ret(E_INVALIDARG) }
+            let stride = ((width.to_u64() * 24u64 + 31u64) / 32u64) * 4u64
+            let img_sz = sat_mul64(stride, height.to_u64())
+            let total = sat_add64(54u64, img_sz)
+            if total > MAX_SAMPLE_ALLOC_BYTES { return hr_ret(E_OUTOFMEMORY) }
+            let bmp = std.bytes.Bytes.with_capacity(total)
+            bmp.push_byte('B')
+            bmp.push_byte('M')
+            bmp.push_u32_le(total.to_u32())
+            bmp.push_u32_le(0u32)
+            bmp.push_u32_le(54u32)
+            bmp.push_u32_le(40u32)
+            bmp.push_u32_le(width.cast_unsigned())
+            bmp.push_u32_le(height.cast_unsigned())
+            bmp.push_u16_le(1u16)
+            bmp.push_u16_le(24u16)
+            bmp.push_u32_le(0u32)
+            bmp.push_u32_le(img_sz.to_u32())
+            for _ in 0u64..16u64 { bmp.push_byte(0u8) }
+            for _ in 0u64..img_sz { bmp.push_byte(0u8) }
+            let win_path = read_wide_z(fname_va)
+            let raw = std.bytes.Bytes.into_vec(move bmp)
+            hr_ret(if DshowVfw1Host.file_write_all(win_path, raw.view_of()) { S_OK } else { E_FAIL })
+        }
+        15u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let idx = md_cur_stream_idx(md)
+            if idx >= md.streams.len() { return hr_ret(E_INVALIDARG) }
+            let mt = OwnedMediaType.copy_of(md.streams[idx].media_type)
+            hr_ret(write_media_type(mut state, a.rdx, mt))
+        }
+        16u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if !md.bitmap_grab_mode { return hr_ret(E_INVALIDARG) }
+            let existing = md.grabber
+            if existing != 0u64 {
+                com_add_ref(mut state, existing)
+                return hr_ret(write_out_u64(a.rdx, existing))
+            }
+            let sc = heap_alloc_zero(mut state, 8u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            let hr = create_sample_grabber(mut state, IID_ISAMPLEGRABBER, sc)
+            let grb = guest_rd_u64(sc) ?? 0u64
+            heap_free_raw(mut state, sc)
+            if hr < 0i32 || grb == 0u64 { return hr_ret(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+            com_add_ref(mut state, grb)
+            if state.media_dets.remove(id) is .Some(md2) {
+                let old = md2.grabber
+                md2.grabber = grb
+                state.media_dets.insert(id, move md2)
+                if old != 0u64 { com_release(mut state, old) }
+            }
+            hr_ret(write_out_u64(a.rdx, grb))
+        }
+        17u64 => {
+            let .Some(md) = state.media_dets.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let idx = md_cur_stream_idx(md)
+            if idx >= md.streams.len() { return hr_ret(E_INVALIDARG) }
+            if md.streams[idx].major_type != MEDIATYPE_VIDEO { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, md.streams[idx].frame_rate))
+        }
+        18u64 => {
+            let _ = a.xmm1
+            if state.media_dets.remove(id) is .Some(md) {
+                md.bitmap_grab_mode = true
+                state.media_dets.insert(id, move md)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAMTimelineObj (41 slots; 8/34 read xmm1 & xmm2) & IAMTimeline (32; 18 xmm1)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_timeline_obj(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot == 34u64 {
+        let _ = a.xmm1
+        let _ = a.xmm2
+        return hr_ret(E_NOTIMPL)
+    }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_TIMELINE_OBJ, 0u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 23u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IAMTIMELINEOBJ {
+                if state.timeline_objs.remove(id) is .Some(o) {
+                    let bva = o.base_va
+                    o.refs = sat_add32(o.refs, 1u32)
+                    state.timeline_objs.insert(id, move o)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(o) = state.timeline_objs.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            o.refs = next
+            state.timeline_objs.insert(id, move o)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.timeline_objs.remove(id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_faces(mut state, o.base_va, 1u64)
+                0u64
+            } else {
+                let next = o.refs - 1u32
+                o.refs = next
+                state.timeline_objs.insert(id, move o)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            if !writable_ptr(a.rdx, 8u64) || !writable_ptr(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            guest_wr_i64(a.rdx, o.start)
+            guest_wr_i64(a.r8, o.stop)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if !writable_ptr(a.rdx, 8u64) || !writable_ptr(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            guest_wr_f64(a.rdx, o.start.to_f64() / UNITS_PER_SEC_F)
+            guest_wr_f64(a.r8, o.stop.to_f64() / UNITS_PER_SEC_F)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let st = a.rdx.cast_signed()
+            let sp = a.r8.cast_signed()
+            if st < 0i64 || sp < st { return hr_ret(E_INVALIDARG) }
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.start = st
+                o.stop = sp
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let st = std.f64.from_bits(a.xmm1)
+            let sp = std.f64.from_bits(a.xmm2)
+            if !std.f64.is_finite(st) || !std.f64.is_finite(sp) || st < 0.0 || sp < st {
+                return hr_ret(E_INVALIDARG)
+            }
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.start = f64_to_i64_sat(st * UNITS_PER_SEC_F)
+                o.stop = f64_to_i64_sat(sp * UNITS_PER_SEC_F)
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        18u64 => {
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, o.major_type))
+        }
+        19u64 => {
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.major_type = low_i32(a.rdx)
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        20u64 => {
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, o.user_id))
+        }
+        21u64 => {
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.user_id = low_i32(a.rdx)
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        23u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let un = o.user_name.clone()
+            let bstr = alloc_bstr(mut state, un)
+            hr_ret(write_out_u64(a.rdx, bstr))
+        }
+        24u64 => {
+            let un = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx) }
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.user_name = un
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        27u64 => {
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, if o.muted { TRUE } else { FALSE }))
+        }
+        28u64 => {
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.muted = low_i32(a.rdx) != 0i32
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        29u64 => {
+            let .Some(o) = state.timeline_objs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, if o.locked { TRUE } else { FALSE }))
+        }
+        30u64 => {
+            if state.timeline_objs.remove(id) is .Some(o) {
+                o.locked = low_i32(a.rdx) != 0i32
+                state.timeline_objs.insert(id, move o)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_timeline(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_TIMELINE, 0u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 3u64 || slot == 6u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IAMTIMELINE {
+                if state.timelines.remove(id) is .Some(tl) {
+                    let bva = tl.base_va
+                    tl.refs = sat_add32(tl.refs, 1u32)
+                    state.timelines.insert(id, move tl)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(tl) = state.timelines.remove(id) else { return 0u64 }
+            let next = sat_add32(tl.refs, 1u32)
+            tl.refs = next
+            state.timelines.insert(id, move tl)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(tl) = state.timelines.remove(id) else { return 0u64 }
+            if tl.refs <= 1u32 {
+                let gs = tl.groups.clone()
+                free_com_faces(mut state, tl.base_va, 1u64)
+                release_va_list(mut state, move gs)
+                0u64
+            } else {
+                let next = tl.refs - 1u32
+                tl.refs = next
+                state.timelines.insert(id, move tl)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let nid = alloc_id(mut state)
+            let .Some(bva) = alloc_com_faces(mut state, KIND_TIMELINE_OBJ, nid, [VT_TIMELINE_OBJ_BASE]) else {
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            state.timeline_objs.insert(nid, TimelineObj {
+                refs: 1u32
+                base_va: bva
+                major_type: low_i32(a.r8)
+                start: 0i64
+                stop: 0i64
+                user_id: 0i32
+                user_name: ""
+                muted: false
+                locked: false
+            })
+            hr_ret(write_out_u64(a.rdx, bva))
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            com_add_ref(mut state, a.rdx)
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.groups.push(a.rdx)
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let removed: u64 = 0u64
+            if state.timelines.remove(id) is .Some(tl) {
+                let kept: Vec<u64> = []
+                for i in 0u64..tl.groups.len() {
+                    if removed == 0u64 && tl.groups[i] == a.rdx {
+                        removed = tl.groups[i]
+                    } else {
+                        kept.push(tl.groups[i])
+                    }
+                }
+                tl.groups = move kept
+                state.timelines.insert(id, move tl)
+            }
+            if removed != 0u64 { com_release(mut state, removed) }
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let idx = low_i32(a.r8)
+            if idx < 0i32 { return hr_ret(E_INVALIDARG) }
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ui = idx.to_u64()
+            if ui >= tl.groups.len() { return hr_ret(E_INVALIDARG) }
+            let g = tl.groups[ui]
+            com_add_ref(mut state, g)
+            hr_ret(write_out_u64(a.rdx, g))
+        }
+        7u64 => {
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, tl.groups.len().to_i32()))
+        }
+        8u64 => {
+            if state.timelines.remove(id) is .Some(tl) {
+                let gs = std.mem.take(mut tl.groups)
+                state.timelines.insert(id, move tl)
+                release_va_list(mut state, move gs)
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, tl.insert_mode))
+        }
+        10u64 => {
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.insert_mode = low_i32(a.rdx)
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.transitions_enabled = low_i32(a.rdx) != 0i32
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, if tl.transitions_enabled { TRUE } else { FALSE }))
+        }
+        13u64 => {
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.effects_enabled = low_i32(a.rdx) != 0i32
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, if tl.effects_enabled { TRUE } else { FALSE }))
+        }
+        16u64 => hr_ret(write_out_i64(a.rdx, 0i64))
+        17u64 => hr_ret(write_out_f64(a.rdx, 0.0))
+        18u64 => {
+            let fps = std.f64.from_bits(a.xmm1)
+            if !std.f64.is_finite(fps) || fps <= 0.0 { return hr_ret(E_INVALIDARG) }
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.default_fps = fps
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        19u64 => {
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, tl.default_fps))
+        }
+        24u64 => {
+            let .Some(g) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.default_transition = g
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        25u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            write_guid(a.rdx, tl.default_transition)
+            hr_ret(S_OK)
+        }
+        26u64 => {
+            let .Some(g) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if state.timelines.remove(id) is .Some(tl) {
+                tl.default_effect = g
+                state.timelines.insert(id, move tl)
+            }
+            hr_ret(S_OK)
+        }
+        27u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let .Some(tl) = state.timelines.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            write_guid(a.rdx, tl.default_effect)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn classify_qedit_clsid(clsid: port_bytes.Guid) -> u32 {
+    if clsid == CLSID_SAMPLE_GRABBER { QE_SAMPLE_GRABBER }
+    else if clsid == CLSID_MEDIA_DET { QE_MEDIA_DET }
+    else if clsid == CLSID_NULL_RENDERER { QE_NULL_RENDERER }
+    else if clsid == CLSID_AM_TIMELINE { QE_AM_TIMELINE }
+    else { 0u32 }
+}
+
+priv fn instantiate_qedit(
+    mut state: DshowVfw1State,
+    cid: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match cid {
+        QE_SAMPLE_GRABBER => create_sample_grabber(mut state, iid, out_va)
+        QE_NULL_RENDERER => create_standard_filter(mut state, CLSID_NULL_RENDERER, "Null Renderer", [("In", PINDIR_INPUT)], 1u32, iid, out_va)
+        QE_MEDIA_DET => {
+            let id = alloc_id(mut state)
+            let .Some(bva) = alloc_com_faces(mut state, KIND_MEDIA_DET, id, [VT_MEDIA_DET_BASE]) else {
+                return E_OUTOFMEMORY
+            }
+            state.media_dets.insert(id, MediaDetObj {
+                refs: 1u32
+                base_va: bva
+                filename: .None
+                filter: 0u64
+                streams: []
+                current_stream: 0i32
+                bitmap_grab_mode: false
+                grabber: 0u64
+            })
+            let hr = com_qi_into(mut state, bva, iid, out_va)
+            com_release(mut state, bva)
+            hr
+        }
+        QE_AM_TIMELINE => {
+            let id = alloc_id(mut state)
+            let .Some(bva) = alloc_com_faces(mut state, KIND_TIMELINE, id, [VT_TIMELINE_BASE]) else {
+                return E_OUTOFMEMORY
+            }
+            state.timelines.insert(id, TimelineRootObj {
+                refs: 1u32
+                base_va: bva
+                groups: []
+                insert_mode: 1i32
+                transitions_enabled: true
+                effects_enabled: true
+                default_fps: 15.0
+                default_transition: GUID_ZERO
+                default_effect: GUID_ZERO
+            })
+            let hr = com_qi_into(mut state, bva, iid, out_va)
+            com_release(mut state, bva)
+            hr
+        }
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+}

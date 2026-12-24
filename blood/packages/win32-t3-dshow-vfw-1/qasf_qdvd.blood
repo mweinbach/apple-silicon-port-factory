@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/qasf.rs and crates/win32-rt/src/misc/qdvd.rs.
+// Derived from Wine 11.23 and Wine 12.0-rc2 dlls/qasf/ and dlls/qdvd/ (Wine project authors).
+// Copyright (C) 2019 Zebediah Figura, Copyright 2020 Jactry Zeng for CodeWeavers,
+// Copyright 2009 Austin English, Copyright 2020 Gijs Vermeulen.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `qasf.dll` (`CLSID_DMOWrapperFilter` `IDMOWrapperFilter`, `CLSID_WMAsfReader`
+/// `IFileSourceFilter`) and `qdvd.dll` (`CLSID_DVDNavigator` `IDvdControl2` /
+/// `IDvdInfo2` with `PlayForwards`/`PlayBackwards` reading `xmm1`, and
+/// `CLSID_DvdGraphBuilder` `IDvdGraphBuilder`).
+namespace win32_t3_dshow_vfw_1
+
+priv const QA_DMO_WRAPPER: u32 = 1u32
+priv const QA_WM_ASF_READER: u32 = 2u32
+
+priv const QD_DVD_GRAPH: u32 = 1u32
+priv const QD_DVD_NAV: u32 = 2u32
+
+priv const AM_DVD_RENDER_STATUS_SIZE: u64 = 32u64
+
+priv const ASF_HEADER_OBJECT_GUID: [u8; 16] = [
+    0x30u8, 0x26u8, 0xB2u8, 0x75u8, 0x8Eu8, 0x66u8, 0xCFu8, 0x11u8,
+    0xA6u8, 0xD9u8, 0x00u8, 0xAAu8, 0x00u8, 0x62u8, 0xCEu8, 0x6Cu8,
+]
+
+@derive(Copy, Eq, Show)
+priv struct DvdGraphObj {
+    refs: u32
+    base_va: u64
+    graph: u64
+    navigator: u64
+}
+
+// ---------------------------------------------------------------------------
+// qasf.dll: IDMOWrapperFilter (4 slots) & WMAsfReader IFileSourceFilter
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_dmo_wrapper(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(filter_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => filter_add_ref_inner(mut state, id).to_u64()
+        2u64 => filter_release_inner(mut state, id).to_u64()
+        3u64 => {
+            let .Some(dmo) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let cat = read_guid_opt(a.r8) ?? GUID_ZERO
+            let .Some(f) = state.filters.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if f.dmo_has_clsid {
+                state.filters.insert(id, move f)
+                return hr_ret(E_FAIL)
+            }
+            f.dmo_has_clsid = true
+            f.dmo_clsid = dmo
+            f.dmo_category = cat
+            state.filters.insert(id, move f)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn asf_file_source_load(
+    mut state: DshowVfw1State,
+    id: u32,
+    psz_file_name: u64,
+    pmt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if psz_file_name == 0u64 { return E_POINTER }
+    let win_path = read_wide_z(psz_file_name)
+    if !DshowVfw1Host.file_is_regular(win_path) { return VFW_E_NOT_FOUND }
+    let is_asf = match DshowVfw1Host.file_read_at(win_path, 0u64, 16u64) {
+        .Some(hdr) => {
+            if hdr.len() < 16u64 {
+                false
+            } else {
+                for i in 0u64..16u64 {
+                    if hdr[i] != ASF_HEADER_OBJECT_GUID[i] {
+                        break false
+                    }
+                } else { true }
+            }
+        }
+        .None => false
+    }
+    let mt = match read_media_type(pmt) {
+        .Some(m) => m
+        .None => OwnedMediaType {
+            majortype: MEDIATYPE_STREAM
+            subtype: GUID_ZERO
+            b_fixed_size_samples: TRUE
+            b_temporal_compression: FALSE
+            l_sample_size: 1u32
+            formattype: GUID_ZERO
+            format: []
+        }
+    }
+    let .Some(f) = state.filters.remove(id) else { return E_INVALIDARG }
+    f.asf_has_file = true
+    f.asf_file_name = win_path
+    f.asf_media_type = move mt
+    f.asf_is_valid = is_asf
+    state.filters.insert(id, move f)
+    S_OK
+}
+
+priv fn asf_file_source_get_cur_file(
+    mut state: DshowVfw1State,
+    id: u32,
+    ppsz: u64,
+    pmt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppsz == 0u64 { return E_POINTER }
+    write_null_out(ppsz)
+    let .Some(f) = state.filters.get_view(id) else { return E_INVALIDARG }
+    let has_file = f.asf_has_file
+    let fname = f.asf_file_name.clone()
+    let mt = OwnedMediaType.copy_of(f.asf_media_type)
+    if has_file {
+        let ptr = alloc_cotask_wide(mut state, fname)
+        if ptr == 0u64 { return E_OUTOFMEMORY }
+        let _ = write_out_u64(ppsz, ptr)
+    }
+    if pmt != 0u64 {
+        let hr = write_media_type(mut state, pmt, mt)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn classify_qasf_clsid(clsid: port_bytes.Guid) -> u32 {
+    if clsid == CLSID_DMO_WRAPPER_FILTER { QA_DMO_WRAPPER }
+    else if clsid == CLSID_WM_ASF_READER { QA_WM_ASF_READER }
+    else { 0u32 }
+}
+
+priv fn instantiate_qasf(
+    mut state: DshowVfw1State,
+    cid: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let is_dmo = if cid == QA_DMO_WRAPPER {
+        true
+    } else if cid == QA_WM_ASF_READER {
+        false
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = alloc_id(mut state)
+    let face1 = if is_dmo { VT_DMO_WRAPPER_BASE } else { VT_FILE_SOURCE_BASE }
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, face1]) else {
+        return E_OUTOFMEMORY
+    }
+    let flt = if is_dmo {
+        new_filter_obj(id, base_va, 2u64, FLAVOR_DMO_WRAPPER, CLSID_DMO_WRAPPER_FILTER, "DMO Wrapper Filter", "Microsoft Corporation", 0u32)
+    } else {
+        new_filter_obj(id, base_va, 2u64, FLAVOR_ASF_READER, CLSID_WM_ASF_READER, "WM ASF Reader", "Microsoft Corporation", 0u32)
+    }
+    state.filters.insert(id, move flt)
+    let created: Vec<NamedPin> = []
+    if is_dmo {
+        let p_in = create_pin(mut state, base_va, "in0", PINDIR_INPUT, [], 0u32, 0u32)
+        let p_out = create_pin(mut state, base_va, "out0", PINDIR_OUTPUT, [], 0u32, 0u32)
+        if p_in != 0u64 { created.push(NamedPin { name: "in0", pin_va: p_in }) }
+        if p_out != 0u64 { created.push(NamedPin { name: "out0", pin_va: p_out }) }
+    } else {
+        let p_out = create_pin(mut state, base_va, "Raw Video 0", PINDIR_OUTPUT, [], 0u32, 0u32)
+        if p_out != 0u64 { created.push(NamedPin { name: "Raw Video 0", pin_va: p_out }) }
+    }
+    if state.filters.remove(id) is .Some(f) {
+        f.pins = move created
+        state.filters.insert(id, move f)
+    }
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// qdvd.dll: IDvdControl2 (43 slots; 13/14 read xmm1) & IDvdInfo2 (42 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_dvd_ctrl2(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 13u64 || slot == 14u64 || slot == 25u64 { write_null_out(a.r9) }
+        else if slot == 39u64 { write_null_out(a.arg(4u64)) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(filter_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => filter_add_ref_inner(mut state, id).to_u64()
+        2u64 => filter_release_inner(mut state, id).to_u64()
+        6u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.flt_state = STATE_STOPPED
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        13u64 | 14u64 => {
+            write_null_out(a.r9)
+            let speed = std.f64.from_bits(a.xmm1)
+            if !std.f64.is_finite(speed) || speed <= 0.0 { return hr_ret(E_INVALIDARG) }
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_speed = if slot == 13u64 { speed } else { 0.0 - speed }
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        22u64 => {
+            let en = low_i32(a.rdx) != 0i32
+            if state.filters.remove(id) is .Some(f) {
+                f.flt_state = if en { STATE_PAUSED } else { STATE_RUNNING }
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        25u64 => {
+            write_null_out(a.r9)
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_subpic_enabled = low_i32(a.rdx)
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        27u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_parental_level = low_u32(a.rdx)
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        28u64 => {
+            if !readable_ptr(a.rdx, 2u64) { return hr_ret(E_POINTER) }
+            let c0 = guest_rd_u8(a.rdx)
+            let c1 = guest_rd_u8(a.rdx + 1u64)
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_parental_c0 = c0
+                f.dvd_parental_c1 = c1
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        31u64 => {
+            let dir = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx) }
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_dir = dir
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        39u64 => {
+            write_null_out(a.arg(4u64))
+            let idx = low_u32(a.rdx).to_u64()
+            if idx >= 16u64 { return hr_ret(E_INVALIDARG) }
+            let val = low_u16(a.r8)
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_gprm[idx] = val
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        40u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_menu_lcid = low_u32(a.rdx)
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        41u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_audio_lcid = low_u32(a.rdx)
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        42u64 => {
+            if state.filters.remove(id) is .Some(f) {
+                f.dvd_subpic_lcid = low_u32(a.rdx)
+                state.filters.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(VFW_E_DVD_INVALIDDOMAIN)
+    }
+}
+
+priv fn dispatch_dvd_info2(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 2u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(filter_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => filter_add_ref_inner(mut state, id).to_u64()
+        2u64 => filter_release_inner(mut state, id).to_u64()
+        3u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_u32(a.rdx, f.dvd_domain))
+        }
+        12u64 => {
+            if !writable_ptr(a.rdx, 32u64) { return hr_ret(E_POINTER) }
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..16u64 {
+                guest_wr_u16(a.rdx + i * 2u64, f.dvd_gprm[i])
+            }
+            hr_ret(S_OK)
+        }
+        26u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = write_out_u32(a.rdx, f.dvd_parental_level) }
+            if a.r8 != 0u64 && writable_ptr(a.r8, 2u64) {
+                guest_wr_u8(a.r8, f.dvd_parental_c0)
+                guest_wr_u8(a.r8 + 1u64, f.dvd_parental_c1)
+            }
+            hr_ret(S_OK)
+        }
+        29u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let dir = f.dvd_dir.clone()
+            let w = win32_rt_base.utf8_to_utf16le(dir)
+            let needed = ((w.len() / 2u64) + 1u64).to_u32()
+            if a.r9 != 0u64 { let _ = write_out_u32(a.r9, needed) }
+            let cap = low_u32(a.r8).to_u64()
+            if a.rdx != 0u64 && cap > 0u64 {
+                let _ = write_wide_z(a.rdx, cap, dir)
+            }
+            hr_ret(S_OK)
+        }
+        36u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_u32(a.rdx, f.dvd_menu_lcid))
+        }
+        37u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = write_out_u32(a.rdx, f.dvd_audio_lcid) }
+            if a.r8 != 0u64 { let _ = write_out_u32(a.r8, 0u32) }
+            hr_ret(S_OK)
+        }
+        38u64 => {
+            let .Some(f) = state.filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = write_out_u32(a.rdx, f.dvd_subpic_lcid) }
+            if a.r8 != 0u64 { let _ = write_out_u32(a.r8, 0u32) }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn create_dvd_navigator(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, VT_DVD_CTRL2_BASE, VT_DVD_INFO2_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    let flt = new_filter_obj(id, base_va, 3u64, FLAVOR_DVD_NAV, CLSID_DVD_NAVIGATOR, "DVD Navigator", "Microsoft Corporation", 0u32)
+    state.filters.insert(id, move flt)
+    let created: Vec<NamedPin> = []
+    let p_vid = create_pin(mut state, base_va, "Video", PINDIR_OUTPUT, [], 0u32, 0u32)
+    let p_aud = create_pin(mut state, base_va, "AC3", PINDIR_OUTPUT, [], 0u32, 0u32)
+    let p_sub = create_pin(mut state, base_va, "SubPicture", PINDIR_OUTPUT, [], 0u32, 0u32)
+    if p_vid != 0u64 { created.push(NamedPin { name: "Video", pin_va: p_vid }) }
+    if p_aud != 0u64 { created.push(NamedPin { name: "AC3", pin_va: p_aud }) }
+    if p_sub != 0u64 { created.push(NamedPin { name: "SubPicture", pin_va: p_sub }) }
+    if state.filters.remove(id) is .Some(f) {
+        f.pins = move created
+        state.filters.insert(id, move f)
+    }
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IDvdGraphBuilder (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dgb_ensure_graph(
+    mut state: DshowVfw1State,
+    id: u32,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.dvd_graphs.lookup(id) is .Some(dg) {
+        if dg.graph != 0u64 && dg.navigator != 0u64 {
+            return .Ok((dg.graph, dg.navigator))
+        }
+    }
+    let sc = heap_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = create_filter_graph(mut state, CLSID_FILTER_GRAPH, IID_IGRAPHBUILDER, sc)
+    let fg = guest_rd_u64(sc) ?? 0u64
+    if hr < 0i32 || fg == 0u64 {
+        heap_free_raw(mut state, sc)
+        return .Err(if hr < 0i32 { hr } else { E_FAIL })
+    }
+    let nhr = create_dvd_navigator(mut state, IID_IBASEFILTER, sc + 8u64)
+    let nav = guest_rd_u64(sc + 8u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if nhr < 0i32 || nav == 0u64 {
+        com_release(mut state, fg)
+        return .Err(if nhr < 0i32 { nhr } else { E_FAIL })
+    }
+    let .Some(dg) = state.dvd_graphs.lookup(id) else {
+        com_release(mut state, nav)
+        com_release(mut state, fg)
+        return .Err(E_INVALIDARG)
+    }
+    if dg.graph == 0u64 {
+        let u = dg
+        u.graph = fg
+        u.navigator = nav
+        state.dvd_graphs.insert(id, u)
+        .Ok((fg, nav))
+    } else {
+        com_release(mut state, nav)
+        com_release(mut state, fg)
+        .Ok((dg.graph, dg.navigator))
+    }
+}
+
+priv fn dispatch_dvd_graph(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_DVD_GRAPH, 0u32) else {
+        if slot == 0u64 || slot == 4u64 { write_null_out(a.r8) }
+        else if slot == 3u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    let .Some(dg) = state.dvd_graphs.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IDVDGRAPHBUILDER {
+                let u = dg
+                u.refs = sat_add32(u.refs, 1u32)
+                state.dvd_graphs.insert(id, u)
+                return hr_ret(write_out_u64(a.r8, dg.base_va))
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let u = dg
+            u.refs = sat_add32(u.refs, 1u32)
+            state.dvd_graphs.insert(id, u)
+            u.refs.to_u64()
+        }
+        2u64 => {
+            if dg.refs <= 1u32 {
+                let _ = state.dvd_graphs.remove(id)
+                free_com_faces(mut state, dg.base_va, 1u64)
+                if dg.navigator != 0u64 { com_release(mut state, dg.navigator) }
+                if dg.graph != 0u64 { com_release(mut state, dg.graph) }
+                0u64
+            } else {
+                let u = dg
+                u.refs = u.refs - 1u32
+                state.dvd_graphs.insert(id, u)
+                u.refs.to_u64()
+            }
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let (fg, _) = match dgb_ensure_graph(mut state, id) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            com_add_ref(mut state, fg)
+            hr_ret(write_out_u64(a.rdx, fg))
+        }
+        4u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let (fg, nav) = match dgb_ensure_graph(mut state, id) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            if com_qi_into(mut state, nav, iid, a.r8) == S_OK { return hr_ret(S_OK) }
+            hr_ret(com_qi_into(mut state, fg, iid, a.r8))
+        }
+        5u64 => {
+            let p_status = a.r9
+            if !writable_ptr(p_status, AM_DVD_RENDER_STATUS_SIZE) { return hr_ret(E_POINTER) }
+            guest_zero(p_status, AM_DVD_RENDER_STATUS_SIZE)
+            match dgb_ensure_graph(mut state, id) {
+                .Ok(_) => {}
+                .Err(hr) => return hr_ret(hr)
+            }
+            if a.rdx == 0u64 {
+                guest_wr_i32(p_status + 8u64, TRUE)
+                return hr_ret(VFW_E_DVD_NO_DISC)
+            }
+            let win_path = read_wide_z(a.rdx)
+            if !DshowVfw1Host.file_exists(win_path) {
+                guest_wr_i32(p_status + 4u64, TRUE)
+                return hr_ret(VFW_E_DVD_NO_DISC)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn classify_qdvd_clsid(clsid: port_bytes.Guid) -> u32 {
+    if clsid == CLSID_DVD_GRAPH_BUILDER { QD_DVD_GRAPH }
+    else if clsid == CLSID_DVD_NAVIGATOR { QD_DVD_NAV }
+    else { 0u32 }
+}
+
+priv fn instantiate_qdvd(
+    mut state: DshowVfw1State,
+    cid: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if cid == QD_DVD_GRAPH {
+        let id = alloc_id(mut state)
+        let .Some(bva) = alloc_com_faces(mut state, KIND_DVD_GRAPH, id, [VT_DVD_GRAPH_BASE]) else {
+            return E_OUTOFMEMORY
+        }
+        state.dvd_graphs.insert(id, DvdGraphObj { refs: 1u32, base_va: bva, graph: 0u64, navigator: 0u64 })
+        let hr = com_qi_into(mut state, bva, iid, out_va)
+        com_release(mut state, bva)
+        hr
+    } else if cid == QD_DVD_NAV {
+        create_dvd_navigator(mut state, iid, out_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}

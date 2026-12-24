@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/iccvid.rs and crates/win32-rt/src/misc/msrle32.rs.
+// Derived from Wine 11.23 and Wine 12.0-rc2 dlls/iccvid/ and dlls/msrle32/
+// (Wine project authors). Copyright 2001 Dr. Tim Ferguson,
+// Portions Copyright 2003 Mike McCormack for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `iccvid.dll`: Radius Cinepak (`cvid`) Video for Windows codec driver with
+/// full per-instance VQ decompression (`0x2000..0x2700` color/grayscale V4/V1
+/// codebooks, `0x3000`/`0x3100`/`0x3200` intra/inter strips, 15/16/24/32-bpp).
+namespace win32_t3_dshow_vfw_1
+
+priv const VFW_BI_RGB: u32 = 0u32
+priv const VFW_BI_BITFIELDS: u32 = 3u32
+priv const VFW_ICTYPE_VIDEO: u32 = 0x6364_6976u32 // 'vidc'
+priv const VFW_FOURCC_CVID: u32 = 0x6469_7663u32  // 'cvid'
+priv const VFW_ICVERSION: u32 = 0x0104u32
+
+priv const VFW_ICM_GETSTATE: u32 = 0x5000u32
+priv const VFW_ICM_SETSTATE: u32 = 0x5001u32
+priv const VFW_ICM_GETINFO: u32 = 0x5002u32
+priv const VFW_ICM_CONFIGURE: u32 = 0x500Au32
+priv const VFW_ICM_ABOUT: u32 = 0x500Bu32
+priv const VFW_ICM_COMPRESS_QUERY: u32 = 0x4006u32
+priv const VFW_ICM_DECOMPRESS_GET_FORMAT: u32 = 0x400Au32
+priv const VFW_ICM_DECOMPRESS_QUERY: u32 = 0x400Bu32
+priv const VFW_ICM_DECOMPRESS_BEGIN: u32 = 0x400Cu32
+priv const VFW_ICM_DECOMPRESS: u32 = 0x400Du32
+priv const VFW_ICM_DECOMPRESS_END: u32 = 0x400Eu32
+priv const VFW_ICM_DECOMPRESSEX_BEGIN: u32 = 0x403Cu32
+priv const VFW_ICM_DECOMPRESSEX_QUERY: u32 = 0x403Du32
+priv const VFW_ICM_DECOMPRESSEX: u32 = 0x403Eu32
+priv const VFW_ICM_DECOMPRESSEX_END: u32 = 0x403Fu32
+
+priv const VFW_ICDECOMPRESS_HURRYUP: u32 = 0x8000_0000u32
+priv const VFW_ICDECOMPRESS_NULLFRAME: u32 = 0x1000_0000u32
+
+priv const ICERR_OK: i64 = 0i64
+priv const ICERR_UNSUPPORTED: i64 = -1i64
+priv const ICERR_BADFORMAT: i64 = -2i64
+priv const ICERR_BADPARAM: i64 = -6i64
+priv const ICERR_BADHANDLE: i64 = -8i64
+priv const ICERR_ERROR: i64 = -100i64
+
+priv const CVID_MAX_STRIPS: u64 = 32u64
+priv const ICINFO_SIZE: u64 = 568u64
+priv const ICOPEN_SIZE: u64 = 56u64
+priv const ICDECOMPRESS_SIZE: u64 = 48u64
+priv const ICDECOMPRESSEX_SIZE: u64 = 72u64
+
+@derive(Copy, Eq, Show)
+priv struct CodebookEntry {
+    // Four pixels in BGR order: [TL, TR, BL, BR] (12 bytes total).
+    bgr: [u8; 12]
+}
+
+priv fn zero_cb_entry() -> CodebookEntry {
+    CodebookEntry { bgr: [0u8; 12] }
+}
+
+priv struct CinepakStrip {
+    v4: Vec<CodebookEntry>
+    v1: Vec<CodebookEntry>
+}
+
+priv fn new_cinepak_strip() -> CinepakStrip {
+    let v4: Vec<CodebookEntry> = Vec.with_capacity(256u64)
+    let v1: Vec<CodebookEntry> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        v4.push(zero_cb_entry())
+        v1.push(zero_cb_entry())
+    }
+    CinepakStrip { v4: move v4, v1: move v1 }
+}
+
+priv struct IccvidCodec {
+    strips: Vec<CinepakStrip>
+    width: u64
+    height: u64
+}
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64
+    bits: u32
+    rem: u8
+}
+
+priv fn br_next_bit(mut br: BitReader, data: [u8]) -> Option<bool> {
+    if br.rem == 0u8 {
+        if br.pos + 4u64 > data.len() { return .None }
+        br.bits = std.bytes.load_u32_be(data, br.pos)
+        br.pos += 4u64
+        br.rem = 32u8
+    }
+    let bit = (br.bits & 0x8000_0000u32) != 0u32
+    br.bits = br.bits << 1u32
+    br.rem -= 1u8
+    .Some(bit)
+}
+
+priv fn br_next_byte(mut br: BitReader, data: [u8]) -> Option<u8> {
+    if br.pos >= data.len() { return .None }
+    let b = data[br.pos]
+    br.pos += 1u64
+    .Some(b)
+}
+
+priv fn fourcc_eq_ci(a: u32, b: u32) -> bool {
+    ((a ^ b) & 0xDFDF_DFDFu32) == 0u32
+}
+
+priv fn dib_row_bytes(width: i32, bpp: u16) -> Option<u64> {
+    if width <= 0i32 || bpp == 0u16 { return .None }
+    let .Some(bits) = checked_mul64(width.to_u64(), bpp.to_u64()) else { return .None }
+    let .Some(p) = checked_add64(bits, 31u64) else { return .None }
+    .Some((p / 32u64) * 4u64)
+}
+
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn write_yuv_pixel(mut dst: [u8; 12], off: u64, y: u8, ui: i32, vi: i32) {
+    let yi = y.to_i32()
+    let half_u = if ui < 0i32 && (ui & 1i32) != 0i32 { (ui / 2i32) - 1i32 } else { ui / 2i32 }
+    dst[off] = clamp_u8_i32(yi + ui * 2i32)
+    dst[off + 1u64] = clamp_u8_i32(yi - half_u - vi)
+    dst[off + 2u64] = clamp_u8_i32(yi + vi * 2i32)
+}
+
+priv fn decode_cb_entry(data: [u8], pos: u64, is_gray: bool) -> CodebookEntry {
+    let bgr: [u8; 12] = [0u8; 12]
+    if is_gray {
+        for q in 0u64..4u64 {
+            let y = data[pos + q]
+            bgr[q * 3u64] = y
+            bgr[q * 3u64 + 1u64] = y
+            bgr[q * 3u64 + 2u64] = y
+        }
+    } else {
+        let u = u8_to_i8_i32(data[pos + 4u64])
+        let v = u8_to_i8_i32(data[pos + 5u64])
+        for q in 0u64..4u64 {
+            write_yuv_pixel(mut bgr, q * 3u64, data[pos + q], u, v)
+        }
+    }
+    CodebookEntry { bgr }
+}
+
+priv fn load_codebook(mut book: Vec<CodebookEntry>, data: [u8], is_partial: bool, is_gray: bool) {
+    let esz: u64 = if is_gray { 4u64 } else { 6u64 }
+    let pos: u64 = 0u64
+    if !is_partial {
+        let cnt = data.len() / esz
+        let lim = if cnt > 256u64 { 256u64 } else { cnt }
+        for i in 0u64..lim {
+            book[i] = decode_cb_entry(data, pos, is_gray)
+            pos += esz
+        }
+    } else {
+        let idx: u64 = 0u64
+        while idx < 256u64 && pos + 4u64 <= data.len() {
+            let mask = std.bytes.load_u32_be(data, pos)
+            pos += 4u64
+            for bit in 0u32..32u32 {
+                if idx >= 256u64 { break }
+                if (mask & (0x8000_0000u32 >> bit)) != 0u32 {
+                    if pos + esz > data.len() { return }
+                    book[idx] = decode_cb_entry(data, pos, is_gray)
+                    pos += esz
+                }
+                idx += 1u64
+            }
+        }
+    }
+}
+
+priv fn write_bgr_pixel(
+    dst: u64,
+    stride: u64,
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+    bpp: u16,
+    top_down: bool,
+    b: u8,
+    g: u8,
+    r: u8,
+) needs { port_guest_mem.GuestMemSys } {
+    if x >= width || y >= height { return }
+    let row = if top_down { y } else { height - 1u64 - y }
+    let rp = dst + row * stride
+    if bpp == 15u16 || bpp == 16u16 {
+        let b5 = (b >> 3u8).to_u16()
+        let g5 = (g >> 3u8).to_u16()
+        let r5 = (r >> 3u8).to_u16()
+        let packed = (r5 << 10u16) | (g5 << 5u16) | b5
+        guest_wr_u16(rp + x * 2u64, packed)
+    } else if bpp == 24u16 {
+        let p = rp + x * 3u64
+        guest_wr_u8(p, b)
+        guest_wr_u8(p + 1u64, g)
+        guest_wr_u8(p + 2u64, r)
+    } else if bpp == 32u16 {
+        let p = rp + x * 4u64
+        guest_wr_u8(p, b)
+        guest_wr_u8(p + 1u64, g)
+        guest_wr_u8(p + 2u64, r)
+        guest_wr_u8(p + 3u64, 0xFFu8)
+    }
+}
+
+priv fn draw_v1_block(
+    dst: u64, stride: u64, width: u64, height: u64,
+    bx: u64, by: u64, bpp: u16, top_down: bool,
+    entry: CodebookEntry,
+) needs { port_guest_mem.GuestMemSys } {
+    for py in 0u64..4u64 {
+        for px in 0u64..4u64 {
+            let qi = (((py >> 1u64) << 1u64) | (px >> 1u64)) * 3u64
+            write_bgr_pixel(dst, stride, width, height, bx + px, by + py, bpp, top_down, entry.bgr[qi], entry.bgr[qi + 1u64], entry.bgr[qi + 2u64])
+        }
+    }
+}
+
+priv fn draw_v4_quad(
+    dst: u64, stride: u64, width: u64, height: u64,
+    qx: u64, qy: u64, bpp: u16, top_down: bool,
+    entry: CodebookEntry,
+) needs { port_guest_mem.GuestMemSys } {
+    for sy in 0u64..2u64 {
+        for sx in 0u64..2u64 {
+            let qi = (sy * 2u64 + sx) * 3u64
+            write_bgr_pixel(dst, stride, width, height, qx + sx, qy + sy, bpp, top_down, entry.bgr[qi], entry.bgr[qi + 1u64], entry.bgr[qi + 2u64])
+        }
+    }
+}
+
+priv fn decode_cinepak_frame(
+    mut codec: IccvidCodec,
+    src: [u8],
+    dst: u64,
+    stride: u64,
+    width: u64,
+    height: u64,
+    bpp: u16,
+    top_down: bool,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if src.len() < 10u64 { return ICERR_ERROR }
+    let flags = src[0u64]
+    let frame_len = (src[1u64].to_u64() << 16u64) | (src[2u64].to_u64() << 8u64) | src[3u64].to_u64()
+    let raw_strips = std.bytes.load_u16_be(src, 8u64).to_u64()
+    let eff_len = if frame_len > 0u64 && frame_len <= src.len() { frame_len } else { src.len() }
+    if raw_strips == 0u64 { return ICERR_OK }
+    let strip_count = if raw_strips > CVID_MAX_STRIPS { CVID_MAX_STRIPS } else { raw_strips }
+    while codec.strips.len() < strip_count {
+        codec.strips.push(new_cinepak_strip())
+    }
+    codec.width = width
+    codec.height = height
+    let pos: u64 = 10u64
+    let y_cursor: u64 = 0u64
+    for s_idx in 0u64..strip_count {
+        if pos + 12u64 > eff_len { break }
+        let strip_id = std.bytes.load_u16_be(src, pos)
+        let strip_size = std.bytes.load_u16_be(src, pos + 2u64).to_u64()
+        let top = std.bytes.load_u16_be(src, pos + 4u64).to_u64()
+        let left = std.bytes.load_u16_be(src, pos + 6u64).to_u64()
+        let bottom = std.bytes.load_u16_be(src, pos + 8u64).to_u64()
+        let right = std.bytes.load_u16_be(src, pos + 10u64).to_u64()
+        if strip_size < 12u64 || pos + strip_size > eff_len { break }
+        let strip_end = pos + strip_size
+        pos += 12u64
+        if s_idx > 0u64 && (flags & 1u8) == 0u8 && strip_id == 0x1100u16 {
+            let prev_v4 = codec.strips[s_idx - 1u64].v4.clone()
+            let prev_v1 = codec.strips[s_idx - 1u64].v1.clone()
+            codec.strips[s_idx] = CinepakStrip { v4: move prev_v4, v1: move prev_v1 }
+        }
+        let y0 = if top == 0u64 && s_idx > 0u64 { y_cursor } else { top }
+        let raw_y1 = if bottom > y0 { bottom } else { sat_add64(y0, bottom) }
+        let y1 = if raw_y1 > height { height } else { raw_y1 }
+        let x0 = if left > width { width } else { left }
+        let x1 = if right > width { width } else { right }
+        y_cursor = y1
+        let st_v4 = codec.strips[s_idx].v4.clone()
+        let st_v1 = codec.strips[s_idx].v1.clone()
+        while pos + 4u64 <= strip_end {
+            let cid = std.bytes.load_u16_be(src, pos)
+            let csz = std.bytes.load_u16_be(src, pos + 2u64).to_u64()
+            if csz < 4u64 || pos + csz > strip_end { break }
+            let payload = probe_slice_vec(src, pos + 4u64, pos + csz)
+            let pv = payload.view_of()
+            pos += csz
+            if cid == 0x2000u16 { load_codebook(mut st_v4, pv, false, false) }
+            else if cid == 0x2100u16 { load_codebook(mut st_v4, pv, true, false) }
+            else if cid == 0x2200u16 { load_codebook(mut st_v1, pv, false, false) }
+            else if cid == 0x2300u16 { load_codebook(mut st_v1, pv, true, false) }
+            else if cid == 0x2400u16 { load_codebook(mut st_v4, pv, false, true) }
+            else if cid == 0x2500u16 { load_codebook(mut st_v4, pv, true, true) }
+            else if cid == 0x2600u16 { load_codebook(mut st_v1, pv, false, true) }
+            else if cid == 0x2700u16 { load_codebook(mut st_v1, pv, true, true) }
+            else if cid == 0x3000u16 || cid == 0x3100u16 {
+                let is_inter = cid == 0x3100u16
+                let br = BitReader { pos: 0u64, bits: 0u32, rem: 0u8 }
+                let done = false
+                let y = y0
+                while y < y1 && !done {
+                    let x = x0
+                    while x < x1 && !done {
+                        let coded = if is_inter {
+                            match br_next_bit(mut br, pv) {
+                                .Some(b) => b
+                                .None => {
+                                    done = true
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                        if done { break }
+                        if coded {
+                            let .Some(is_v4) = br_next_bit(mut br, pv) else {
+                                done = true
+                                break
+                            }
+                            if is_v4 {
+                                let .Some(i0) = br_next_byte(mut br, pv) else {
+                                    done = true
+                                    break
+                                }
+                                let .Some(i1) = br_next_byte(mut br, pv) else {
+                                    done = true
+                                    break
+                                }
+                                let .Some(i2) = br_next_byte(mut br, pv) else {
+                                    done = true
+                                    break
+                                }
+                                let .Some(i3) = br_next_byte(mut br, pv) else {
+                                    done = true
+                                    break
+                                }
+                                draw_v4_quad(dst, stride, width, height, x, y, bpp, top_down, st_v4[i0.to_u64()])
+                                draw_v4_quad(dst, stride, width, height, x + 2u64, y, bpp, top_down, st_v4[i1.to_u64()])
+                                draw_v4_quad(dst, stride, width, height, x, y + 2u64, bpp, top_down, st_v4[i2.to_u64()])
+                                draw_v4_quad(dst, stride, width, height, x + 2u64, y + 2u64, bpp, top_down, st_v4[i3.to_u64()])
+                            } else {
+                                let .Some(idx) = br_next_byte(mut br, pv) else {
+                                    done = true
+                                    break
+                                }
+                                draw_v1_block(dst, stride, width, height, x, y, bpp, top_down, st_v1[idx.to_u64()])
+                            }
+                        }
+                        x += 4u64
+                    }
+                    y += 4u64
+                }
+            } else if cid == 0x3200u16 {
+                let ip: u64 = 0u64
+                let done = false
+                let y = y0
+                while y < y1 && !done {
+                    let x = x0
+                    while x < x1 && !done {
+                        if ip >= pv.len() {
+                            done = true
+                            break
+                        }
+                        let idx = pv[ip].to_u64()
+                        ip += 1u64
+                        draw_v1_block(dst, stride, width, height, x, y, bpp, top_down, st_v1[idx])
+                        x += 4u64
+                    }
+                    y += 4u64
+                }
+            }
+        }
+        codec.strips[s_idx] = CinepakStrip { v4: move st_v4, v1: move st_v1 }
+        pos = strip_end
+    }
+    ICERR_OK
+}
+
+priv fn read_bmi_guest(addr: u64) -> Option<BmiHdr> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if !readable_ptr(addr, 40u64) { return .None }
+    .Some(BmiHdr {
+        bi_size: guest_rd_u32(addr)
+        bi_width: guest_rd_u32(addr + 4u64).cast_signed()
+        bi_height: guest_rd_u32(addr + 8u64).cast_signed()
+        bi_planes: guest_rd_u16(addr + 12u64)
+        bi_bit_count: guest_rd_u16(addr + 14u64)
+        bi_compression: guest_rd_u32(addr + 16u64)
+        bi_size_image: guest_rd_u32(addr + 20u64)
+        bi_x_ppm: guest_rd_u32(addr + 24u64).cast_signed()
+        bi_y_ppm: guest_rd_u32(addr + 28u64).cast_signed()
+        bi_clr_used: guest_rd_u32(addr + 32u64)
+        bi_clr_important: guest_rd_u32(addr + 36u64)
+    })
+}
+
+priv fn write_bmi_guest(addr: u64, h: BmiHdr) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, h.bi_size)
+    guest_wr_i32(addr + 4u64, h.bi_width)
+    guest_wr_i32(addr + 8u64, h.bi_height)
+    guest_wr_u16(addr + 12u64, h.bi_planes)
+    guest_wr_u16(addr + 14u64, h.bi_bit_count)
+    guest_wr_u32(addr + 16u64, h.bi_compression)
+    guest_wr_u32(addr + 20u64, h.bi_size_image)
+    guest_wr_i32(addr + 24u64, h.bi_x_ppm)
+    guest_wr_i32(addr + 28u64, h.bi_y_ppm)
+    guest_wr_u32(addr + 32u64, h.bi_clr_used)
+    guest_wr_u32(addr + 36u64, h.bi_clr_important)
+}
+
+priv fn is_valid_cvid_bpp(bpp: u16) -> bool {
+    bpp == 15u16 || bpp == 16u16 || bpp == 24u16 || bpp == 32u16
+}
+
+priv fn cvid_decompress_query(
+    lpbi_in: u64,
+    lpbi_out: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    let .Some(bi_in) = read_bmi_guest(lpbi_in) else { return ICERR_BADPARAM }
+    if bi_in.bi_size < 40u32 || !fourcc_eq_ci(bi_in.bi_compression, VFW_FOURCC_CVID) || bi_in.bi_width <= 0i32 || bi_in.bi_height == 0i32 || bi_in.bi_height == -0x8000_0000i32 {
+        return ICERR_BADFORMAT
+    }
+    if lpbi_out != 0u64 {
+        let .Some(bi_out) = read_bmi_guest(lpbi_out) else { return ICERR_BADFORMAT }
+        if bi_out.bi_compression != VFW_BI_RGB || !is_valid_cvid_bpp(bi_out.bi_bit_count) || bi_out.bi_width != bi_in.bi_width || bi_out.bi_height == -0x8000_0000i32 || i32_unsigned_abs(bi_out.bi_height) != i32_unsigned_abs(bi_in.bi_height) {
+            return ICERR_BADFORMAT
+        }
+    }
+    ICERR_OK
+}
+
+priv fn cvid_decompress_get_format(
+    lpbi_in: u64,
+    lpbi_out: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if lpbi_in == 0u64 { return ICERR_BADPARAM }
+    if cvid_decompress_query(lpbi_in, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
+    if lpbi_out == 0u64 { return 40i64 }
+    if !writable_ptr(lpbi_out, 40u64) { return ICERR_BADPARAM }
+    let .Some(bi_in) = read_bmi_guest(lpbi_in) else { return ICERR_BADPARAM }
+    let out_bpp = if is_valid_cvid_bpp(bi_in.bi_bit_count) { bi_in.bi_bit_count } else { 24u16 }
+    let .Some(stride) = dib_row_bytes(bi_in.bi_width, out_bpp) else { return ICERR_BADFORMAT }
+    let .Some(img) = checked_mul64(stride, i32_unsigned_abs(bi_in.bi_height).to_u64()) else { return ICERR_BADFORMAT }
+    if img > 0xFFFF_FFFFu64 { return ICERR_BADFORMAT }
+    write_bmi_guest(lpbi_out, BmiHdr {
+        bi_size: 40u32
+        bi_width: bi_in.bi_width
+        bi_height: bi_in.bi_height
+        bi_planes: 1u16
+        bi_bit_count: out_bpp
+        bi_compression: VFW_BI_RGB
+        bi_size_image: img.to_u32()
+        bi_x_ppm: bi_in.bi_x_ppm
+        bi_y_ppm: bi_in.bi_y_ppm
+        bi_clr_used: 0u32
+        bi_clr_important: 0u32
+    })
+    ICERR_OK
+}
+
+priv fn cvid_decompress_common(
+    mut state: DshowVfw1State,
+    dev_id: u64,
+    dw_flags: u32,
+    lpbi_in: u64,
+    lp_in: u64,
+    lpbi_out: u64,
+    lp_out: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if dev_id == 0u64 || dev_id > 0xFFFF_FFFFu64 { return ICERR_BADHANDLE }
+    if lpbi_in == 0u64 || lpbi_out == 0u64 { return ICERR_BADPARAM }
+    if (dw_flags & (VFW_ICDECOMPRESS_HURRYUP | VFW_ICDECOMPRESS_NULLFRAME)) != 0u32 { return ICERR_OK }
+    if lp_in == 0u64 || lp_out == 0u64 { return ICERR_BADPARAM }
+    if cvid_decompress_query(lpbi_in, lpbi_out) != ICERR_OK { return ICERR_BADFORMAT }
+    let .Some(bi_in) = read_bmi_guest(lpbi_in) else { return ICERR_BADPARAM }
+    let .Some(bi_out) = read_bmi_guest(lpbi_out) else { return ICERR_BADPARAM }
+    let src_len = bi_in.bi_size_image.to_u64()
+    if src_len < 10u64 || src_len > MAX_SAMPLE_ALLOC_BYTES || !readable_ptr(lp_in, src_len) { return ICERR_ERROR }
+    let .Some(stride) = dib_row_bytes(bi_out.bi_width, bi_out.bi_bit_count) else { return ICERR_BADFORMAT }
+    let h = i32_unsigned_abs(bi_out.bi_height).to_u64()
+    let .Some(out_bytes) = checked_mul64(stride, h) else { return ICERR_BADFORMAT }
+    if !writable_ptr(lp_out, out_bytes) { return ICERR_BADPARAM }
+    let key = dev_id.to_u32()
+    let .Some(codec) = state.iccvid_codecs.remove(key) else { return ICERR_BADHANDLE }
+    let src_buf = guest_read_bytes(lp_in, src_len)
+    let rc = decode_cinepak_frame(mut codec, src_buf.view_of(), lp_out, stride, bi_out.bi_width.to_u64(), h, bi_out.bi_bit_count, bi_out.bi_height < 0i32)
+    state.iccvid_codecs.insert(key, move codec)
+    rc
+}
+
+priv fn write_icinfo(
+    out_va: u64,
+    out_size: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if out_va == 0u64 { return ICINFO_SIZE.cast_signed() }
+    if out_size < ICINFO_SIZE || !writable_ptr(out_va, ICINFO_SIZE) { return 0i64 }
+    guest_zero(out_va, ICINFO_SIZE)
+    guest_wr_u32(out_va, ICINFO_SIZE.to_u32())
+    guest_wr_u32(out_va + 4u64, VFW_ICTYPE_VIDEO)
+    guest_wr_u32(out_va + 8u64, VFW_FOURCC_CVID)
+    guest_wr_u32(out_va + 12u64, 0u32)
+    guest_wr_u32(out_va + 16u64, 0x0001_0000u32)
+    guest_wr_u32(out_va + 20u64, VFW_ICVERSION)
+    write_fixed_wide(out_va + 24u64, 16u64, "Cinepak")
+    write_fixed_wide(out_va + 56u64, 128u64, "Cinepak Codec by Radius")
+    write_fixed_wide(out_va + 312u64, 128u64, "iccvid.dll")
+    ICINFO_SIZE.cast_signed()
+}
+
+priv fn iccvid_driver_proc(
+    mut state: DshowVfw1State,
+    dev_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let p1 = lp1.cast_unsigned()
+    let p2 = lp2.cast_unsigned()
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_INSTALL | DRV_REMOVE | DRV_CONFIGURE => 1i64
+        DRV_QUERYCONFIGURE => 0i64
+        DRV_OPEN => {
+            if p2 != 0u64 {
+                if !writable_ptr(p2, ICOPEN_SIZE) { return 0i64 }
+                let fcc_type = guest_rd_u32(p2 + 4u64)
+                let fcc_handler = guest_rd_u32(p2 + 8u64)
+                if fcc_type != 0u32 && !fourcc_eq_ci(fcc_type, VFW_ICTYPE_VIDEO) { return 0i64 }
+                if fcc_handler != 0u32 && !fourcc_eq_ci(fcc_handler, VFW_FOURCC_CVID) {
+                    guest_wr_i64(p2 + 24u64, ICERR_BADFORMAT)
+                    return 0i64
+                }
+                guest_wr_i64(p2 + 24u64, ICERR_OK)
+            }
+            let h = alloc_id(mut state)
+            state.iccvid_codecs.insert(h, IccvidCodec { strips: [], width: 0u64, height: 0u64 })
+            h.to_i64()
+        }
+        DRV_CLOSE => {
+            if dev_id > 0u64 && dev_id <= 0xFFFF_FFFFu64 {
+                let _ = state.iccvid_codecs.remove(dev_id.to_u32())
+            }
+            1i64
+        }
+        VFW_ICM_GETINFO => write_icinfo(p1, p2)
+        VFW_ICM_GETSTATE | VFW_ICM_SETSTATE => 0i64
+        VFW_ICM_ABOUT | VFW_ICM_CONFIGURE => ICERR_UNSUPPORTED
+        VFW_ICM_COMPRESS_QUERY => ICERR_BADFORMAT
+        VFW_ICM_DECOMPRESS_QUERY => cvid_decompress_query(p1, p2)
+        VFW_ICM_DECOMPRESSEX_QUERY => {
+            if p1 == 0u64 || !readable_ptr(p1, ICDECOMPRESSEX_SIZE) { return ICERR_BADPARAM }
+            let src_bi = guest_rd_u64(p1 + 8u64) ?? 0u64
+            let dst_bi = guest_rd_u64(p1 + 24u64) ?? 0u64
+            cvid_decompress_query(src_bi, dst_bi)
+        }
+        VFW_ICM_DECOMPRESS_GET_FORMAT => cvid_decompress_get_format(p1, p2)
+        VFW_ICM_DECOMPRESS_BEGIN => {
+            if dev_id == 0u64 { return ICERR_BADHANDLE }
+            cvid_decompress_query(p1, p2)
+        }
+        VFW_ICM_DECOMPRESSEX_BEGIN => {
+            if dev_id == 0u64 { return ICERR_BADHANDLE }
+            if p1 == 0u64 || !readable_ptr(p1, ICDECOMPRESSEX_SIZE) { return ICERR_BADPARAM }
+            let src_bi = guest_rd_u64(p1 + 8u64) ?? 0u64
+            let dst_bi = guest_rd_u64(p1 + 24u64) ?? 0u64
+            cvid_decompress_query(src_bi, dst_bi)
+        }
+        VFW_ICM_DECOMPRESS => {
+            if dev_id == 0u64 { return ICERR_BADHANDLE }
+            if p1 == 0u64 || p2 < ICDECOMPRESS_SIZE || !readable_ptr(p1, ICDECOMPRESS_SIZE) { return ICERR_BADPARAM }
+            let fl = guest_rd_u32(p1)
+            let bi_in = guest_rd_u64(p1 + 8u64) ?? 0u64
+            let buf_in = guest_rd_u64(p1 + 16u64) ?? 0u64
+            let bi_out = guest_rd_u64(p1 + 24u64) ?? 0u64
+            let buf_out = guest_rd_u64(p1 + 32u64) ?? 0u64
+            cvid_decompress_common(mut state, dev_id, fl, bi_in, buf_in, bi_out, buf_out)
+        }
+        VFW_ICM_DECOMPRESSEX => {
+            if dev_id == 0u64 { return ICERR_BADHANDLE }
+            if p1 == 0u64 || p2 < ICDECOMPRESSEX_SIZE || !readable_ptr(p1, ICDECOMPRESSEX_SIZE) { return ICERR_BADPARAM }
+            let fl = guest_rd_u32(p1)
+            let bi_in = guest_rd_u64(p1 + 8u64) ?? 0u64
+            let buf_in = guest_rd_u64(p1 + 16u64) ?? 0u64
+            let bi_out = guest_rd_u64(p1 + 24u64) ?? 0u64
+            let buf_out = guest_rd_u64(p1 + 32u64) ?? 0u64
+            cvid_decompress_common(mut state, dev_id, fl, bi_in, buf_in, bi_out, buf_out)
+        }
+        VFW_ICM_DECOMPRESS_END | VFW_ICM_DECOMPRESSEX_END => {
+            if dev_id == 0u64 || dev_id > 0xFFFF_FFFFu64 { return ICERR_BADHANDLE }
+            let key = dev_id.to_u32()
+            let .Some(codec) = state.iccvid_codecs.remove(key) else { return ICERR_BADHANDLE }
+            codec.strips.clear()
+            state.iccvid_codecs.insert(key, move codec)
+            ICERR_OK
+        }
+        _ => ICERR_UNSUPPORTED
+    }
+}

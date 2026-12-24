@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Owned state container and synthetic COM face manager for `win32_t3_dshow_vfw_1`.
+
+/// Owned `DshowVfw1State` container with lazy sealed `PROT_READ` static page
+/// (`684` COM vtable slot tokens + `quartz` `GetProxyDllInfo` `FILES`/`CLSID`
+/// + empty strings), lazy mutable 32-byte `CStdPSFactoryBuffer`, lazy owned
+/// `GuestHeap`, dense `u32`-indexed COM/driver tables, and idempotent
+/// `.destroy()` / `.destroy_with_host()` lifecycle.
+namespace win32_t3_dshow_vfw_1
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+    face: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct CfObj {
+    refs: u32
+    base_va: u64
+    dll_kind: u32
+    class_id: u32
+}
+
+/// Owned, global-free state backing all 11 DLLs, 40 exports, 1 thunk, and 684
+/// synthetic COM vtable slots in `win32_t3_dshow_vfw_1`.
+pub struct DshowVfw1State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv proxy_factory_va: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_id: u32
+    priv call_depth: u32
+    priv clock_epoch_ticks: u64
+    priv clock_epoch_init: bool
+    priv last_ref_time_100ns: i64
+    priv next_advise_cookie: u64
+    priv l3_active_objects: u32
+    priv l3_server_locks: u32
+    priv avicap_class_registered: bool
+    priv objects: Map<u64, ComFace>
+    priv local_allocs: Set<u64>
+    // Map from local BSTR payload pointer (`base + 4`) to raw heap `base`.
+    priv local_bstrs: Map<u64, u64>
+    priv cfs: Map<u32, CfObj>
+    priv clocks: Map<u32, SysClockObj>
+    priv samples: Map<u32, MediaSampleObj>
+    priv alloc_pools: Map<u32, AllocatorPoolObj>
+    priv allocators: Map<u32, MemAllocatorObj>
+    priv enum_mts: Map<u32, EnumMediaTypesObj>
+    priv enum_filters: Map<u32, EnumFiltersObj>
+    priv enum_pins: Map<u32, EnumPinsObj>
+    priv async_files: Map<u32, AsyncFileObj>
+    priv avi_inputs: Map<u32, AviInputObj>
+    priv avi_conns: Map<u32, u32> // conn_id -> active avi_input_id (0 = none)
+    priv pins: Map<u32, PinObj>
+    priv filters: Map<u32, FilterObj>
+    priv filter_mappers: Map<u32, FilterMapperObj>
+    priv seeking_passthrus: Map<u32, SeekingPassThruObj>
+    priv graphs: Map<u32, FilterGraphObj>
+    priv registered_filters: Vec<RegisteredFilterEntry>
+    priv prop_bags: Map<u32, PropertyBagObj>
+    priv monikers: Map<u32, DeviceMonikerObj>
+    priv enum_monikers: Map<u32, EnumMonikerObj>
+    priv dev_enums: Map<u32, SimpleComObj>
+    priv parse_names: Map<u32, SimpleComObj>
+    priv audio_datas: Map<u32, AudioDataObj>
+    priv stream_samples: Map<u32, StreamSampleObj>
+    priv media_streams: Map<u32, MediaStreamObj>
+    priv media_stream_flts: Map<u32, MediaStreamFilterObj>
+    priv mm_streams: Map<u32, MmStreamObj>
+    priv dvd_graphs: Map<u32, DvdGraphObj>
+    priv media_dets: Map<u32, MediaDetObj>
+    priv timeline_objs: Map<u32, TimelineObj>
+    priv timelines: Map<u32, TimelineRootObj>
+    priv cap_windows: Map<u64, CapWindowObj>
+    priv mcicda_devs: Map<u32, CdaDevice>
+    priv mciseq_devs: Map<u32, SeqDevice>
+    priv iccvid_codecs: Map<u32, IccvidCodec>
+    priv destroyed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimpleComObj {
+    refs: u32
+    base_va: u64
+}
+
+/// Top-level constructor matching the uniform `win32-*` package contract.
+pub fn new() -> DshowVfw1State {
+    DshowVfw1State.new()
+}
+
+/// Construct a fresh, lazy `DshowVfw1State` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn DshowVfw1State.new() -> DshowVfw1State {
+    DshowVfw1State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, lazy `DshowVfw1State` with explicit `(dispatch_base, dispatch_stride)`.
+pub fn DshowVfw1State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> DshowVfw1State {
+    DshowVfw1State {
+        dispatch_base
+        dispatch_stride
+        static_page_va: 0u64
+        static_page_len: 0u64
+        proxy_factory_va: 0u64
+        heap: .None
+        next_id: 1u32
+        call_depth: 0u32
+        clock_epoch_ticks: 0u64
+        clock_epoch_init: false
+        last_ref_time_100ns: 100_000i64
+        next_advise_cookie: 1u64
+        l3_active_objects: 0u32
+        l3_server_locks: 0u32
+        avicap_class_registered: false
+        objects: Map.new()
+        local_allocs: Set.new()
+        local_bstrs: Map.new()
+        cfs: Map.new()
+        clocks: Map.new()
+        samples: Map.new()
+        alloc_pools: Map.new()
+        allocators: Map.new()
+        enum_mts: Map.new()
+        enum_filters: Map.new()
+        enum_pins: Map.new()
+        async_files: Map.new()
+        avi_inputs: Map.new()
+        avi_conns: Map.new()
+        pins: Map.new()
+        filters: Map.new()
+        filter_mappers: Map.new()
+        seeking_passthrus: Map.new()
+        graphs: Map.new()
+        registered_filters: []
+        prop_bags: Map.new()
+        monikers: Map.new()
+        enum_monikers: Map.new()
+        dev_enums: Map.new()
+        parse_names: Map.new()
+        audio_datas: Map.new()
+        stream_samples: Map.new()
+        media_streams: Map.new()
+        media_stream_flts: Map.new()
+        mm_streams: Map.new()
+        dvd_graphs: Map.new()
+        media_dets: Map.new()
+        timeline_objs: Map.new()
+        timelines: Map.new()
+        cap_windows: Map.new()
+        mcicda_devs: Map.new()
+        mciseq_devs: Map.new()
+        iccvid_codecs: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn DshowVfw1State.is_destroyed(state: DshowVfw1State) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live guest-visible COM interface face VAs.
+pub fn DshowVfw1State.live_face_count(state: DshowVfw1State) -> u64 {
+    state.objects.len()
+}
+
+/// Return the synthetic VA for the `avicap32` window procedure thunk.
+pub fn avicap_wndproc_va(state: DshowVfw1State) -> u64 {
+    state.dispatch_base + THUNK_BASE_INDEX * state.dispatch_stride
+}
+
+/// Free `ptr` if it was allocated from the local `DshowVfw1State` heap fallback
+/// when `DshowVfw1Host.task_alloc` or `sys_alloc_string` returned `.None`.
+pub fn try_free_alloc(
+    mut state: DshowVfw1State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return false }
+    if state.proxy_factory_va != 0u64 && ptr == state.proxy_factory_va { return false }
+    if state.local_bstrs.remove(ptr) is .Some(raw_base) {
+        heap_free_raw(mut state, raw_base)
+        return true
+    }
+    if state.local_allocs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Release held external COM pointers, Win32 event handles, and VCM handles via
+/// `DshowVfw1Host`, then unmap all guest pages and destroy the owned heap.
+/// Idempotent.
+pub fn DshowVfw1State.destroy_with_host(
+    mut state: DshowVfw1State,
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return }
+    let self_faces: Set<u64> = Set.new()
+    for k in state.objects.keys_view() {
+        let _ = self_faces.insert(k)
+    }
+    let ext_coms: Vec<u64> = []
+    let ext_handles: Vec<u64> = []
+    let ext_hics: Vec<u64> = []
+    let ext_cookies: Vec<u64> = []
+
+    for ai in state.avi_inputs.values_view() {
+        if ai.hic != 0u64 { ext_hics.push(ai.hic) }
+    }
+    for clk in state.clocks.values_view() {
+        for i in 0u64..clk.advises.len() {
+            ext_cookies.push(clk.advises[i].cookie)
+        }
+    }
+    for ef in state.enum_filters.values_view() {
+        for i in 0u64..ef.filters.len() {
+            let p = ef.filters[i]
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for ep in state.enum_pins.values_view() {
+        for i in 0u64..ep.pins.len() {
+            let p = ep.pins[i]
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for af in state.async_files.values_view() {
+        for i in 0u64..af.pending.len() {
+            let p = af.pending[i].sample_va
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for pin in state.pins.values_view() {
+        if pin.connected_to != 0u64 && !self_faces.contains(pin.connected_to) {
+            ext_coms.push(pin.connected_to)
+        }
+    }
+    for flt in state.filters.values_view() {
+        if flt.clock != 0u64 && !self_faces.contains(flt.clock) { ext_coms.push(flt.clock) }
+        if flt.sg_callback != 0u64 && !self_faces.contains(flt.sg_callback) { ext_coms.push(flt.sg_callback) }
+        for i in 0u64..flt.pins.len() {
+            let p = flt.pins[i].pin_va
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for fg in state.graphs.values_view() {
+        if fg.clock != 0u64 && !self_faces.contains(fg.clock) { ext_coms.push(fg.clock) }
+        if fg.event_handle != 0u64 { ext_handles.push(fg.event_handle) }
+        for i in 0u64..fg.filters.len() {
+            let p = fg.filters[i].ptr
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for ss in state.stream_samples.values_view() {
+        if ss.parent_stream != 0u64 && !self_faces.contains(ss.parent_stream) { ext_coms.push(ss.parent_stream) }
+        if ss.audio_data != 0u64 && !self_faces.contains(ss.audio_data) { ext_coms.push(ss.audio_data) }
+        if ss.dd_surface != 0u64 && !self_faces.contains(ss.dd_surface) { ext_coms.push(ss.dd_surface) }
+    }
+    for ms in state.media_streams.values_view() {
+        if ms.ddraw != 0u64 && !self_faces.contains(ms.ddraw) { ext_coms.push(ms.ddraw) }
+    }
+    for msf in state.media_stream_flts.values_view() {
+        if msf.clock != 0u64 && !self_faces.contains(msf.clock) { ext_coms.push(msf.clock) }
+        for i in 0u64..msf.streams.len() {
+            let p = msf.streams[i].stream_va
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for mms in state.mm_streams.values_view() {
+        if mms.graph != 0u64 && !self_faces.contains(mms.graph) { ext_coms.push(mms.graph) }
+        if mms.filter != 0u64 && !self_faces.contains(mms.filter) { ext_coms.push(mms.filter) }
+        if mms.eos_event != 0u64 { ext_handles.push(mms.eos_event) }
+        for i in 0u64..mms.streams.len() {
+            let p = mms.streams[i].stream_va
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+    for dg in state.dvd_graphs.values_view() {
+        if dg.graph != 0u64 && !self_faces.contains(dg.graph) { ext_coms.push(dg.graph) }
+        if dg.navigator != 0u64 && !self_faces.contains(dg.navigator) { ext_coms.push(dg.navigator) }
+    }
+    for md in state.media_dets.values_view() {
+        if md.filter != 0u64 && !self_faces.contains(md.filter) { ext_coms.push(md.filter) }
+        if md.grabber != 0u64 && !self_faces.contains(md.grabber) { ext_coms.push(md.grabber) }
+    }
+    for tl in state.timelines.values_view() {
+        for i in 0u64..tl.groups.len() {
+            let p = tl.groups[i]
+            if p != 0u64 && !self_faces.contains(p) { ext_coms.push(p) }
+        }
+    }
+
+    state.destroy()
+
+    for i in 0u64..ext_cookies.len() { DshowVfw1Host.cancel_advise(ext_cookies[i]) }
+    for i in 0u64..ext_hics.len() { let _ = DshowVfw1Host.ic_close(ext_hics[i]) }
+    for i in 0u64..ext_handles.len() { let _ = DshowVfw1Host.close_handle(ext_handles[i]) }
+    for i in 0u64..ext_coms.len() { external_release_only(ext_coms[i]) }
+}
+
+/// Unmap all guest pages and destroy the owned `GuestHeap` without invoking
+/// external callbacks. Idempotent.
+pub fn DshowVfw1State.destroy(
+    mut state: DshowVfw1State,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.proxy_factory_va = 0u64
+    state.objects.clear()
+    state.local_allocs.clear()
+    state.local_bstrs.clear()
+    state.cfs.clear()
+    state.clocks.clear()
+    state.samples.clear()
+    state.alloc_pools.clear()
+    state.allocators.clear()
+    state.enum_mts.clear()
+    state.enum_filters.clear()
+    state.enum_pins.clear()
+    state.async_files.clear()
+    state.avi_inputs.clear()
+    state.avi_conns.clear()
+    state.pins.clear()
+    state.filters.clear()
+    state.filter_mappers.clear()
+    state.seeking_passthrus.clear()
+    state.graphs.clear()
+    state.registered_filters.clear()
+    state.prop_bags.clear()
+    state.monikers.clear()
+    state.enum_monikers.clear()
+    state.dev_enums.clear()
+    state.parse_names.clear()
+    state.audio_datas.clear()
+    state.stream_samples.clear()
+    state.media_streams.clear()
+    state.media_stream_flts.clear()
+    state.mm_streams.clear()
+    state.dvd_graphs.clear()
+    state.media_dets.clear()
+    state.timeline_objs.clear()
+    state.timelines.clear()
+    state.cap_windows.clear()
+    state.mcicda_devs.clear()
+    state.mciseq_devs.clear()
+    state.iccvid_codecs.clear()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mut_h = h
+        let _ = (try mut_h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy-backing and COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.page_size()
+    if raw == 0u64 { 4096u64 } else { raw }
+}
+
+priv fn ensure_static_page(mut state: DshowVfw1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.static_page_va != 0u64 { return true }
+    if state.dispatch_base == 0u64 || state.dispatch_stride == 0u64 { return false }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, state.dispatch_stride) else { return false }
+    if checked_add64(state.dispatch_base, span).is_none() { return false }
+    let page_sz = host_page_size()
+    let page_len = match (try port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if page_len == 0u64 { return false }
+    let page_va = match (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if page_va == 0u64 { return false }
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        let token = state.dispatch_base + (VTABLE_BASE_INDEX + i) * state.dispatch_stride
+        port_guest_mem.GuestMemSys.wr_u64(page_va + i * 8u64, token)
+    }
+    // NULL-terminated ProxyFileInfo* list + CLSID_QuartzPSFactoryBuffer
+    port_guest_mem.GuestMemSys.wr_u64(page_va + STATIC_OFF_PROXY_FILES, 0u64)
+    let clsid_bytes = CLSID_QUARTZ_PS_FACTORY.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page_va + STATIC_OFF_PROXY_CLSID, clsid_bytes, 16u64)
+    port_guest_mem.GuestMemSys.wr_u8(page_va + STATIC_OFF_EMPTY_CSTR, 0u8)
+    port_guest_mem.GuestMemSys.wr_u16(page_va + STATIC_OFF_EMPTY_WSTR, 0u16)
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+    state.static_page_va = page_va
+    state.static_page_len = page_len
+    true
+}
+
+priv fn proxy_files_va(state: DshowVfw1State) -> u64 {
+    if state.static_page_va == 0u64 { 0u64 } else { state.static_page_va + STATIC_OFF_PROXY_FILES }
+}
+
+priv fn proxy_clsid_va(state: DshowVfw1State) -> u64 {
+    if state.static_page_va == 0u64 { 0u64 } else { state.static_page_va + STATIC_OFF_PROXY_CLSID }
+}
+
+priv fn ensure_proxy_factory(mut state: DshowVfw1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut state) { return 0u64 }
+    if state.proxy_factory_va != 0u64 { return state.proxy_factory_va }
+    let va = heap_alloc_zero(mut state, 32u64)
+    state.proxy_factory_va = va
+    va
+}
+
+priv fn alloc_id(mut state: DshowVfw1State) -> u32 {
+    let id = state.next_id
+    state.next_id = if id >= 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: DshowVfw1State, base: u64) -> u64 {
+    state.static_page_va + base * 8u64
+}
+
+priv fn heap_alloc_zero(mut state: DshowVfw1State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let h = match cur {
+        .Some(existing) => existing
+        .None => {
+            let ps = host_page_size()
+            match (try win32_rt_base.GuestHeap.create(0u32, ps, 0u64)) {
+                .Ok(created) => created
+                .Err(_) => return 0u64
+            }
+        }
+    }
+    let ptr = match (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    state.heap = .Some(move h)
+    ptr
+}
+
+priv fn heap_free_raw(mut state: DshowVfw1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let _ = (try h.free(ptr)).is_ok()
+        state.heap = .Some(move h)
+    }
+}
+
+priv fn alloc_com_faces(
+    mut state: DshowVfw1State,
+    kind: u32,
+    id: u32,
+    vtbl_bases: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = vtbl_bases.len()
+    if n == 0u64 || !ensure_static_page(mut state) { return .None }
+    let base_va = heap_alloc_zero(mut state, n * 8u64)
+    if base_va == 0u64 { return .None }
+    for i in 0u64..n {
+        let face_va = base_va + i * 8u64
+        port_guest_mem.GuestMemSys.wr_u64(face_va, vtbl_va(state, vtbl_bases[i]))
+        state.objects.insert(face_va, ComFace { kind, id, face: i.to_u32() })
+    }
+    .Some(base_va)
+}
+
+priv fn free_com_faces(
+    mut state: DshowVfw1State,
+    base_va: u64,
+    face_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    for i in 0u64..face_count {
+        let _ = state.objects.remove(base_va + i * 8u64)
+    }
+    heap_free_raw(mut state, base_va)
+}
+
+priv fn lookup_face(state: DshowVfw1State, this_va: u64, kind: u32) -> Option<ComFace> {
+    if this_va == 0u64 { return .None }
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f)
+}
+
+priv fn lookup_face_exact(state: DshowVfw1State, this_va: u64, kind: u32, face: u32) -> Option<u32> {
+    let .Some(f) = lookup_face(state, this_va, kind) else { return .None }
+    if f.face != face { return .None }
+    .Some(f.id)
+}

@@ -1,0 +1,1190 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/amstream.rs.
+// Derived from Wine 11.23 and Wine 12.0-rc2 dlls/amstream/ (Wine project authors).
+// Copyright 2004, 2005, 2008, 2012 Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `amstream.dll`: DirectShow Multimedia Streaming (`CLSID_AMMultiMediaStream`,
+/// `CLSID_AMDirectDrawStream`, `CLSID_AMAudioStream`, `CLSID_AMAudioData`,
+/// `CLSID_MediaStreamFilter`) exposing `IAudioData` (8), `IStreamSample` (10),
+/// `IAMMediaStream` (14), `IDirectDrawMediaStream` (15), `IAudioMediaStream`
+/// (12), `IMediaStreamFilter` (24), and `IAMMultiMediaStream` (19).
+namespace win32_t3_dshow_vfw_1
+
+priv const STREAMTYPE_READ: u32 = 0u32
+priv const STREAMSTATE_STOP: u32 = 0u32
+priv const STREAMSTATE_RUN: u32 = 1u32
+priv const AMMSF_ADDDEFAULTRENDERER: u32 = 1u32
+
+priv const AMS_MM_STREAM: u32 = 1u32
+priv const AMS_DD_STREAM: u32 = 2u32
+priv const AMS_AUDIO_STREAM: u32 = 3u32
+priv const AMS_AUDIO_DATA: u32 = 4u32
+priv const AMS_STREAM_FILTER: u32 = 5u32
+
+@derive(Copy, Eq, Show)
+priv struct NamedStream {
+    purpose: port_bytes.Guid
+    stream_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct AudioDataObj {
+    refs: u32
+    base_va: u64
+    buffer: u64
+    size: u32
+    actual: u32
+    wave_fmt: [u8; 18]
+}
+
+@derive(Copy, Eq, Show)
+priv struct StreamSampleObj {
+    refs: u32
+    base_va: u64
+    parent_stream: u64
+    is_video: bool
+    start_time: i64
+    end_time: i64
+    audio_data: u64
+    dd_surface: u64
+    rect: [i32; 4]
+}
+
+@derive(Copy, Eq, Show)
+priv struct MediaStreamObj {
+    refs: u32
+    base_va: u64
+    is_video: bool
+    purpose_id: port_bytes.Guid
+    stream_type: u32
+    parent_mm: u64
+    filter: u64
+    graph: u64
+    ddraw: u64
+    wave_fmt: [u8; 18]
+    frame_time_100ns: i64
+}
+
+priv struct MediaStreamFilterObj {
+    refs: u32
+    base_va: u64
+    name: str
+    flt_state: i32
+    graph: u64
+    clock: u64
+    streams: Vec<NamedStream>
+}
+
+priv struct MmStreamObj {
+    refs: u32
+    base_va: u64
+    stream_type: u32
+    flags: u32
+    ms_state: u32
+    graph: u64
+    filter: u64
+    streams: Vec<NamedStream>
+    eos_event: u64
+}
+
+priv fn make_pcm_wfex(channels: u16, sample_rate: u32, bits: u16) -> [u8; 18] {
+    let block_align = (channels * (bits / 8u16))
+    let avg_bps = sample_rate * block_align.to_u32()
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_u16_le(1u16)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(avg_bps)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.push_u16_le(0u16)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let out: [u8; 18] = [0u8; 18]
+    for i in 0u64..18u64 { out[i] = v[i] }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// IAudioData (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_audio_data(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let .Some(bva) = alloc_com_faces(mut state, KIND_AUDIO_DATA, id, [VT_AUDIO_DATA_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.audio_datas.insert(id, AudioDataObj {
+        refs: 1u32
+        base_va: bva
+        buffer: 0u64
+        size: 0u32
+        actual: 0u32
+        wave_fmt: make_pcm_wfex(1u16, 11_025u32, 16u16)
+    })
+    let hr = com_qi_into(mut state, bva, iid, out_va)
+    com_release(mut state, bva)
+    hr
+}
+
+priv fn dispatch_audio_data(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_AUDIO_DATA, 0u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    let .Some(ad) = state.audio_datas.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMEMORYDATA || iid == IID_IAUDIODATA {
+                let u = AudioDataObj { refs: sat_add32(ad.refs, 1u32), base_va: ad.base_va, buffer: ad.buffer, size: ad.size, actual: ad.actual, wave_fmt: ad.wave_fmt }
+                state.audio_datas.insert(id, u)
+                return hr_ret(write_out_u64(a.r8, ad.base_va))
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let next = sat_add32(ad.refs, 1u32)
+            state.audio_datas.insert(id, AudioDataObj { refs: next, base_va: ad.base_va, buffer: ad.buffer, size: ad.size, actual: ad.actual, wave_fmt: ad.wave_fmt })
+            next.to_u64()
+        }
+        2u64 => {
+            if ad.refs <= 1u32 {
+                let _ = state.audio_datas.remove(id)
+                free_com_faces(mut state, ad.base_va, 1u64)
+                0u64
+            } else {
+                let next = ad.refs - 1u32
+                state.audio_datas.insert(id, AudioDataObj { refs: next, base_va: ad.base_va, buffer: ad.buffer, size: ad.size, actual: ad.actual, wave_fmt: ad.wave_fmt })
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let cb = low_u32(a.rdx)
+            let flags = low_u32(a.r9)
+            if cb == 0u32 || flags != 0u32 { return hr_ret(E_INVALIDARG) }
+            state.audio_datas.insert(id, AudioDataObj { refs: ad.refs, base_va: ad.base_va, buffer: a.r8, size: cb, actual: 0u32, wave_fmt: ad.wave_fmt })
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx != 0u64 { let _ = write_out_u32(a.rdx, ad.size) }
+            if a.r8 != 0u64 { let _ = write_out_u64(a.r8, ad.buffer) }
+            if a.r9 != 0u64 { let _ = write_out_u32(a.r9, ad.actual) }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let cb = low_u32(a.rdx)
+            if cb > ad.size { return hr_ret(E_INVALIDARG) }
+            state.audio_datas.insert(id, AudioDataObj { refs: ad.refs, base_va: ad.base_va, buffer: ad.buffer, size: ad.size, actual: cb, wave_fmt: ad.wave_fmt })
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !writable_ptr(a.rdx, 18u64) { return hr_ret(E_POINTER) }
+            guest_write_bytes(a.rdx, ad.wave_fmt)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if !readable_ptr(a.rdx, 18u64) { return hr_ret(E_POINTER) }
+            let raw = guest_read_bytes(a.rdx, 18u64)
+            if std.bytes.load_u16_le(raw.view_of(), 0u64) != 1u16 { return hr_ret(E_INVALIDARG) }
+            let wf: [u8; 18] = [0u8; 18]
+            for i in 0u64..18u64 { wf[i] = raw[i] }
+            state.audio_datas.insert(id, AudioDataObj { refs: ad.refs, base_va: ad.base_va, buffer: ad.buffer, size: ad.size, actual: ad.actual, wave_fmt: wf })
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IStreamSample (10 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_stream_sample(
+    mut state: DshowVfw1State,
+    parent_stream: u64,
+    is_video: bool,
+    audio_data: u64,
+    dd_surface: u64,
+    rect: [i32; 4],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(bva) = alloc_com_faces(mut state, KIND_STREAM_SAMPLE, id, [VT_STREAM_SAMPLE_BASE]) else {
+        return 0u64
+    }
+    state.stream_samples.insert(id, StreamSampleObj {
+        refs: 1u32
+        base_va: bva
+        parent_stream
+        is_video
+        start_time: 0i64
+        end_time: 0i64
+        audio_data
+        dd_surface
+        rect
+    })
+    bva
+}
+
+priv fn dispatch_stream_sample(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_STREAM_SAMPLE, 0u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 3u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    let .Some(ss) = state.stream_samples.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let ok = iid == IID_IUNKNOWN || iid == IID_ISTREAMSAMPLE
+                || (ss.is_video && iid == IID_IDIRECTDRAWSTREAMSAMPLE)
+                || (!ss.is_video && iid == IID_IAUDIOSTREAMSAMPLE)
+            if ok {
+                let u = ss
+                u.refs = sat_add32(u.refs, 1u32)
+                state.stream_samples.insert(id, u)
+                return hr_ret(write_out_u64(a.r8, ss.base_va))
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let u = ss
+            u.refs = sat_add32(u.refs, 1u32)
+            state.stream_samples.insert(id, u)
+            u.refs.to_u64()
+        }
+        2u64 => {
+            if ss.refs <= 1u32 {
+                let _ = state.stream_samples.remove(id)
+                free_com_faces(mut state, ss.base_va, 1u64)
+                if ss.parent_stream != 0u64 { com_release(mut state, ss.parent_stream) }
+                if ss.audio_data != 0u64 { com_release(mut state, ss.audio_data) }
+                if ss.dd_surface != 0u64 { com_release(mut state, ss.dd_surface) }
+                0u64
+            } else {
+                let u = ss
+                u.refs = u.refs - 1u32
+                state.stream_samples.insert(id, u)
+                u.refs.to_u64()
+            }
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            if ss.parent_stream != 0u64 {
+                com_add_ref(mut state, ss.parent_stream)
+                return hr_ret(write_out_u64(a.rdx, ss.parent_stream))
+            }
+            hr_ret(E_FAIL)
+        }
+        4u64 => {
+            if a.rdx != 0u64 { let _ = write_out_i64(a.rdx, ss.start_time) }
+            if a.r8 != 0u64 { let _ = write_out_i64(a.r8, ss.end_time) }
+            if a.r9 != 0u64 { let _ = write_out_i64(a.r9, ss.start_time) }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let u = ss
+            if a.rdx != 0u64 && readable_ptr(a.rdx, 8u64) { u.start_time = guest_rd_i64(a.rdx) }
+            if a.r8 != 0u64 && readable_ptr(a.r8, 8u64) { u.end_time = guest_rd_i64(a.r8) }
+            state.stream_samples.insert(id, u)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if a.r8 != 0u64 { let _ = DshowVfw1Host.set_event(a.r8) }
+            hr_ret(MS_S_ENDOFSTREAM)
+        }
+        7u64 => hr_ret(S_OK)
+        8u64 => {
+            if ss.is_video {
+                if a.rdx != 0u64 {
+                    if ss.dd_surface != 0u64 { com_add_ref(mut state, ss.dd_surface) }
+                    let _ = write_out_u64(a.rdx, ss.dd_surface)
+                }
+                if a.r8 != 0u64 && writable_ptr(a.r8, 16u64) {
+                    for i in 0u64..4u64 { guest_wr_i32(a.r8 + i * 4u64, ss.rect[i]) }
+                }
+                hr_ret(S_OK)
+            } else {
+                if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+                write_null_out(a.rdx)
+                if ss.audio_data != 0u64 {
+                    com_add_ref(mut state, ss.audio_data)
+                    let _ = write_out_u64(a.rdx, ss.audio_data)
+                }
+                hr_ret(S_OK)
+            }
+        }
+        9u64 => {
+            if !readable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let u = ss
+            for i in 0u64..4u64 { u.rect[i] = guest_rd_u32(a.rdx + i * 4u64).cast_signed() }
+            state.stream_samples.insert(id, u)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAMMediaStream (14), IDirectDrawMediaStream (15), IAudioMediaStream (12)
+// ---------------------------------------------------------------------------
+
+priv fn create_media_stream(
+    mut state: DshowVfw1State,
+    is_video: bool,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let typed_vt = if is_video { VT_DD_MEDIA_STREAM_BASE } else { VT_AU_MEDIA_STREAM_BASE }
+    let .Some(bva) = alloc_com_faces(mut state, KIND_MEDIA_STREAM, id, [VT_AM_MEDIA_STREAM_BASE, typed_vt]) else {
+        return E_OUTOFMEMORY
+    }
+    state.media_streams.insert(id, MediaStreamObj {
+        refs: 1u32
+        base_va: bva
+        is_video
+        purpose_id: if is_video { MSPID_PRIMARY_VIDEO } else { MSPID_PRIMARY_AUDIO }
+        stream_type: STREAMTYPE_READ
+        parent_mm: 0u64
+        filter: 0u64
+        graph: 0u64
+        ddraw: 0u64
+        wave_fmt: make_pcm_wfex(2u16, 44_100u32, 16u16)
+        frame_time_100ns: 333_333i64
+    })
+    let hr = com_qi_into(mut state, bva, iid, out_va)
+    com_release(mut state, bva)
+    hr
+}
+
+priv fn mstrm_qi_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(ms) = state.media_streams.lookup(id) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IMEDIASTREAM || iid == IID_IAMMEDIASTREAM {
+        let u = ms
+        u.refs = sat_add32(u.refs, 1u32)
+        state.media_streams.insert(id, u)
+        return write_out_u64(ppv, ms.base_va)
+    }
+    if (ms.is_video && iid == IID_IDIRECTDRAWMEDIASTREAM) || (!ms.is_video && iid == IID_IAUDIOMEDIASTREAM) {
+        let u = ms
+        u.refs = sat_add32(u.refs, 1u32)
+        state.media_streams.insert(id, u)
+        return write_out_u64(ppv, ms.base_va + 8u64)
+    }
+    E_NOINTERFACE
+}
+
+priv fn mstrm_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
+    let .Some(ms) = state.media_streams.lookup(id) else { return 0u32 }
+    let u = ms
+    u.refs = sat_add32(u.refs, 1u32)
+    state.media_streams.insert(id, u)
+    u.refs
+}
+
+priv fn mstrm_release_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(ms) = state.media_streams.lookup(id) else { return 0u32 }
+    if ms.refs <= 1u32 {
+        let _ = state.media_streams.remove(id)
+        free_com_faces(mut state, ms.base_va, 2u64)
+        if ms.ddraw != 0u64 { com_release(mut state, ms.ddraw) }
+        0u32
+    } else {
+        let u = ms
+        u.refs = u.refs - 1u32
+        state.media_streams.insert(id, u)
+        u.refs
+    }
+}
+
+priv fn mstrm_common_slot(
+    mut state: DshowVfw1State,
+    id: u32,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(ms) = state.media_streams.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        0u64 => hr_ret(mstrm_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => mstrm_add_ref_inner(mut state, id).to_u64()
+        2u64 => mstrm_release_inner(mut state, id).to_u64()
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            if ms.parent_mm != 0u64 {
+                com_add_ref(mut state, ms.parent_mm)
+                return hr_ret(write_out_u64(a.rdx, ms.parent_mm))
+            }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx != 0u64 && writable_ptr(a.rdx, 16u64) { write_guid(a.rdx, ms.purpose_id) }
+            if a.r8 != 0u64 { let _ = write_out_u32(a.r8, ms.stream_type) }
+            hr_ret(S_OK)
+        }
+        5u64 | 8u64 => hr_ret(S_OK)
+        6u64 | 7u64 => {
+            let pp = if slot == 6u64 { a.r8 } else { a.r9 }
+            if pp == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp)
+            let _ = mstrm_add_ref_inner(mut state, id)
+            let smp = create_stream_sample(mut state, ms.base_va, ms.is_video, 0u64, 0u64, [0i32, 0i32, 0i32, 0i32])
+            if smp == 0u64 {
+                let _ = mstrm_release_inner(mut state, id)
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            hr_ret(write_out_u64(pp, smp))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_am_media_stream(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot == 5u64 || slot == 8u64 || slot == 10u64 { return hr_ret(S_OK) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 0u32) else {
+        if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
+        else if slot == 3u64 { write_null_out(a.rdx) }
+        else if slot == 7u64 { write_null_out(a.r9) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    if slot <= 8u64 { return mstrm_common_slot(mut state, id, slot, a) }
+    let .Some(ms) = state.media_streams.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    let u = ms
+    match slot {
+        9u64 => {
+            if read_guid_opt(a.r9) is .Some(p) { u.purpose_id = p }
+            u.stream_type = a.u32(4u64)
+            state.media_streams.insert(id, u)
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            u.parent_mm = a.rdx
+            state.media_streams.insert(id, u)
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            u.filter = a.rdx
+            state.media_streams.insert(id, u)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            u.graph = a.rdx
+            state.media_streams.insert(id, u)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dd_media_stream(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot == 5u64 || slot == 8u64 { return hr_ret(S_OK) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 1u32) else {
+        if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
+        else if slot == 3u64 || slot == 11u64 { write_null_out(a.rdx) }
+        else if slot == 7u64 { write_null_out(a.r9) }
+        else if slot == 13u64 { write_null_out(a.arg(4u64)) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    if slot <= 8u64 { return mstrm_common_slot(mut state, id, slot, a) }
+    let .Some(ms) = state.media_streams.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        9u64 => {
+            let pdw = a.arg(4u64)
+            if pdw != 0u64 { let _ = write_out_u32(pdw, 0u32) }
+            hr_ret(S_OK)
+        }
+        10u64 => hr_ret(S_OK)
+        11u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            if ms.ddraw != 0u64 {
+                com_add_ref(mut state, ms.ddraw)
+                return hr_ret(write_out_u64(a.rdx, ms.ddraw))
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            let dd = a.rdx
+            if dd != 0u64 { com_add_ref(mut state, dd) }
+            let old = ms.ddraw
+            let u = ms
+            u.ddraw = dd
+            state.media_streams.insert(id, u)
+            if old != 0u64 { com_release(mut state, old) }
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            let surf = a.rdx
+            let prect = a.r8
+            let pp = a.arg(4u64)
+            if pp == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp)
+            let rect: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+            if prect != 0u64 && readable_ptr(prect, 16u64) {
+                for i in 0u64..4u64 { rect[i] = guest_rd_u32(prect + i * 4u64).cast_signed() }
+            }
+            if surf != 0u64 { com_add_ref(mut state, surf) }
+            let _ = mstrm_add_ref_inner(mut state, id)
+            let smp = create_stream_sample(mut state, ms.base_va, true, 0u64, surf, rect)
+            if smp == 0u64 {
+                let _ = mstrm_release_inner(mut state, id)
+                if surf != 0u64 { com_release(mut state, surf) }
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            hr_ret(write_out_u64(pp, smp))
+        }
+        14u64 => hr_ret(write_out_i64(a.rdx, ms.frame_time_100ns))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_au_media_stream(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot == 5u64 || slot == 8u64 { return hr_ret(S_OK) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 1u32) else {
+        if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
+        else if slot == 3u64 { write_null_out(a.rdx) }
+        else if slot == 7u64 || slot == 11u64 { write_null_out(a.r9) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    if slot <= 8u64 { return mstrm_common_slot(mut state, id, slot, a) }
+    let .Some(ms) = state.media_streams.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        9u64 => {
+            if !writable_ptr(a.rdx, 18u64) { return hr_ret(E_POINTER) }
+            guest_write_bytes(a.rdx, ms.wave_fmt)
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            if !readable_ptr(a.rdx, 18u64) { return hr_ret(E_POINTER) }
+            let raw = guest_read_bytes(a.rdx, 18u64)
+            let wf: [u8; 18] = [0u8; 18]
+            for i in 0u64..18u64 { wf[i] = raw[i] }
+            let u = ms
+            u.wave_fmt = wf
+            state.media_streams.insert(id, u)
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            let ad = a.rdx
+            let pp = a.r9
+            if pp == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp)
+            if ad == 0u64 { return hr_ret(E_POINTER) }
+            com_add_ref(mut state, ad)
+            let _ = mstrm_add_ref_inner(mut state, id)
+            let smp = create_stream_sample(mut state, ms.base_va, false, ad, 0u64, [0i32, 0i32, 0i32, 0i32])
+            if smp == 0u64 {
+                let _ = mstrm_release_inner(mut state, id)
+                com_release(mut state, ad)
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            hr_ret(write_out_u64(pp, smp))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaStreamFilter (24 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_media_stream_filter(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let .Some(bva) = alloc_com_faces(mut state, KIND_MEDIA_STREAM_FLT, id, [VT_MEDIA_STREAM_FLT_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.media_stream_flts.insert(id, MediaStreamFilterObj {
+        refs: 1u32
+        base_va: bva
+        name: "MediaStreamFilter"
+        flt_state: STATE_STOPPED
+        graph: 0u64
+        clock: 0u64
+        streams: []
+    })
+    let hr = com_qi_into(mut state, bva, iid, out_va)
+    com_release(mut state, bva)
+    hr
+}
+
+priv fn dispatch_media_stream_filter(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot == 18u64 || slot == 19u64 || slot == 21u64 || slot == 22u64 || slot == 23u64 {
+        return hr_ret(S_OK)
+    }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM_FLT, 0u32) else {
+        if slot == 0u64 || slot == 11u64 || slot == 16u64 || slot == 17u64 { write_null_out(a.r8) }
+        else if slot == 9u64 || slot == 10u64 || slot == 14u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IPERSIST || iid == IID_IMEDIAFILTER || iid == IID_IBASEFILTER || iid == IID_IMEDIASTREAMFILTER {
+                if state.media_stream_flts.remove(id) is .Some(f) {
+                    let bva = f.base_va
+                    f.refs = sat_add32(f.refs, 1u32)
+                    state.media_stream_flts.insert(id, move f)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(f) = state.media_stream_flts.remove(id) else { return 0u64 }
+            let next = sat_add32(f.refs, 1u32)
+            f.refs = next
+            state.media_stream_flts.insert(id, move f)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(f) = state.media_stream_flts.remove(id) else { return 0u64 }
+            if f.refs <= 1u32 {
+                let clk = f.clock
+                let sv: Vec<u64> = []
+                for i in 0u64..f.streams.len() { sv.push(f.streams[i].stream_va) }
+                free_com_faces(mut state, f.base_va, 1u64)
+                if clk != 0u64 { com_release(mut state, clk) }
+                release_va_list(mut state, move sv)
+                0u64
+            } else {
+                let next = f.refs - 1u32
+                f.refs = next
+                state.media_stream_flts.insert(id, move f)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            write_guid(a.rdx, CLSID_MEDIA_STREAM_FILTER)
+            hr_ret(S_OK)
+        }
+        4u64 | 5u64 | 6u64 => {
+            let ns = if slot == 4u64 { STATE_STOPPED } else if slot == 5u64 { STATE_PAUSED } else { STATE_RUNNING }
+            if state.media_stream_flts.remove(id) is .Some(f) {
+                f.flt_state = ns
+                state.media_stream_flts.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let .Some(f) = state.media_stream_flts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.r8, f.flt_state))
+        }
+        8u64 => {
+            if a.rdx != 0u64 { com_add_ref(mut state, a.rdx) }
+            if state.media_stream_flts.remove(id) is .Some(f) {
+                let old = f.clock
+                f.clock = a.rdx
+                state.media_stream_flts.insert(id, move f)
+                if old != 0u64 { com_release(mut state, old) }
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(f) = state.media_stream_flts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let clk = f.clock
+            if clk != 0u64 {
+                com_add_ref(mut state, clk)
+                return hr_ret(write_out_u64(a.rdx, clk))
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let ep = create_enum_pins(mut state, [], 0u64)
+            if ep == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, ep))
+        }
+        11u64 => {
+            write_null_out(a.r8)
+            hr_ret(VFW_E_NOT_FOUND)
+        }
+        12u64 => {
+            if !writable_ptr(a.rdx, FILTER_INFO_SIZE) { return hr_ret(E_POINTER) }
+            let .Some(f) = state.media_stream_flts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let name = f.name.clone()
+            let graph = f.graph
+            if graph != 0u64 { com_add_ref(mut state, graph) }
+            guest_zero(a.rdx, FILTER_INFO_SIZE)
+            write_fixed_wide(a.rdx, MAX_FILTER_NAME, name)
+            guest_wr_u64(a.rdx + 256u64, graph)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            let nopt: Option<str> = if a.r8 == 0u64 { .None } else { .Some(read_wide_z(a.r8)) }
+            if state.media_stream_flts.remove(id) is .Some(f) {
+                f.graph = a.rdx
+                if nopt is .Some(n) { f.name = n.clone() }
+                state.media_stream_flts.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let p = alloc_cotask_wide(mut state, "Microsoft Corporation")
+            if p == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, p))
+        }
+        15u64 => {
+            let ps = a.rdx
+            if ps == 0u64 { return hr_ret(E_POINTER) }
+            let sc = heap_alloc_zero(mut state, 16u64)
+            let purpose = if sc != 0u64 {
+                let _ = com_call_slot(mut state, ps, 4u64, sc, 0u64, 0u64)
+                let g = read_guid_opt(sc) ?? GUID_ZERO
+                heap_free_raw(mut state, sc)
+                g
+            } else {
+                GUID_ZERO
+            }
+            com_add_ref(mut state, ps)
+            if state.media_stream_flts.remove(id) is .Some(f) {
+                f.streams.push(NamedStream { purpose, stream_va: ps })
+                state.media_stream_flts.insert(id, move f)
+            }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(want) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let .Some(f) = state.media_stream_flts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let found: u64 = 0u64
+            for i in 0u64..f.streams.len() {
+                if f.streams[i].purpose == want {
+                    found = f.streams[i].stream_va
+                    break
+                }
+            }
+            if found != 0u64 {
+                com_add_ref(mut state, found)
+                hr_ret(write_out_u64(a.r8, found))
+            } else {
+                hr_ret(MS_E_NOSTREAM)
+            }
+        }
+        17u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let idx = low_i32(a.rdx)
+            if idx < 0i32 { return hr_ret(E_INVALIDARG) }
+            let .Some(f) = state.media_stream_flts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ui = idx.to_u64()
+            if ui >= f.streams.len() { return hr_ret(S_FALSE) }
+            let p = f.streams[ui].stream_va
+            com_add_ref(mut state, p)
+            hr_ret(write_out_u64(a.r8, p))
+        }
+        20u64 => hr_ret(write_out_i64(a.rdx, 0i64))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAMMultiMediaStream (19 slots)
+// ---------------------------------------------------------------------------
+
+priv fn mms_initialize_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    stream_type: u32,
+    dw_flags: u32,
+    p_graph: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let graph = if p_graph != 0u64 {
+        com_add_ref(mut state, p_graph)
+        p_graph
+    } else {
+        let sc = heap_alloc_zero(mut state, 8u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let hr = create_filter_graph(mut state, CLSID_FILTER_GRAPH, IID_IGRAPHBUILDER, sc)
+        let g = guest_rd_u64(sc) ?? 0u64
+        heap_free_raw(mut state, sc)
+        if hr < 0i32 || g == 0u64 { return if hr < 0i32 { hr } else { E_FAIL } }
+        g
+    }
+    let sc2 = heap_alloc_zero(mut state, 8u64)
+    if sc2 == 0u64 {
+        com_release(mut state, graph)
+        return E_OUTOFMEMORY
+    }
+    let fhr = create_media_stream_filter(mut state, IID_IMEDIASTREAMFILTER, sc2)
+    let flt = guest_rd_u64(sc2) ?? 0u64
+    heap_free_raw(mut state, sc2)
+    if fhr < 0i32 || flt == 0u64 {
+        com_release(mut state, graph)
+        return if fhr < 0i32 { fhr } else { E_FAIL }
+    }
+    let .Some(m) = state.mm_streams.remove(id) else {
+        com_release(mut state, flt)
+        com_release(mut state, graph)
+        return E_INVALIDARG
+    }
+    let old_g = m.graph
+    let old_f = m.filter
+    m.stream_type = stream_type
+    m.flags = dw_flags
+    m.graph = graph
+    m.filter = flt
+    state.mm_streams.insert(id, move m)
+    if old_f != 0u64 { com_release(mut state, old_f) }
+    if old_g != 0u64 { com_release(mut state, old_g) }
+    S_OK
+}
+
+priv fn dispatch_mm_stream(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MM_STREAM, 0u32) else {
+        if slot == 0u64 || slot == 4u64 || slot == 5u64 { write_null_out(a.r8) }
+        else if slot == 13u64 || slot == 14u64 { write_null_out(a.rdx) }
+        else if slot == 15u64 { write_null_out(a.arg(4u64)) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMULTIMEDIASTREAM || iid == IID_IAMMULTIMEDIASTREAM {
+                if state.mm_streams.remove(id) is .Some(m) {
+                    let bva = m.base_va
+                    m.refs = sat_add32(m.refs, 1u32)
+                    state.mm_streams.insert(id, move m)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(m) = state.mm_streams.remove(id) else { return 0u64 }
+            let next = sat_add32(m.refs, 1u32)
+            m.refs = next
+            state.mm_streams.insert(id, move m)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(m) = state.mm_streams.remove(id) else { return 0u64 }
+            if m.refs <= 1u32 {
+                let sv: Vec<u64> = []
+                for i in 0u64..m.streams.len() { sv.push(m.streams[i].stream_va) }
+                let flt = m.filter
+                let graph = m.graph
+                let eos = m.eos_event
+                free_com_faces(mut state, m.base_va, 1u64)
+                for i in 0u64..sv.len() {
+                    let s = sv[i]
+                    if s != 0u64 {
+                        let _ = com_call_slot(mut state, s, 11u64, 0u64, 0u64, 0u64)
+                        com_release(mut state, s)
+                    }
+                }
+                if flt != 0u64 { com_release(mut state, flt) }
+                if graph != 0u64 { com_release(mut state, graph) }
+                if eos != 0u64 { let _ = DshowVfw1Host.close_handle(eos) }
+                0u64
+            } else {
+                let next = m.refs - 1u32
+                m.refs = next
+                state.mm_streams.insert(id, move m)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { let _ = write_out_u32(a.rdx, m.flags) }
+            if a.r8 != 0u64 { let _ = write_out_u32(a.r8, m.stream_type) }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(want) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let found: u64 = 0u64
+            for i in 0u64..m.streams.len() {
+                if m.streams[i].purpose == want {
+                    found = m.streams[i].stream_va
+                    break
+                }
+            }
+            if found != 0u64 {
+                com_add_ref(mut state, found)
+                hr_ret(write_out_u64(a.r8, found))
+            } else {
+                hr_ret(MS_E_NOSTREAM)
+            }
+        }
+        5u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let idx = low_i32(a.rdx)
+            if idx < 0i32 { return hr_ret(E_INVALIDARG) }
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ui = idx.to_u64()
+            if ui >= m.streams.len() { return hr_ret(S_FALSE) }
+            let p = m.streams[ui].stream_va
+            com_add_ref(mut state, p)
+            hr_ret(write_out_u64(a.r8, p))
+        }
+        6u64 => {
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_u32(a.rdx, m.ms_state))
+        }
+        7u64 => {
+            let ns = low_u32(a.rdx)
+            let .Some(m) = state.mm_streams.remove(id) else { return hr_ret(E_INVALIDARG) }
+            m.ms_state = ns
+            let graph = m.graph
+            state.mm_streams.insert(id, move m)
+            if graph != 0u64 {
+                if com_qi_guid(mut state, graph, IID_IMEDIACONTROL) is .Ok(mc) {
+                    let call_slot = if ns == STREAMSTATE_RUN { 7u64 } else { 9u64 }
+                    let _ = com_call_slot(mut state, mc, call_slot, 0u64, 0u64, 0u64)
+                    com_release(mut state, mc)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        8u64 | 9u64 => {
+            if !writable_ptr(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let graph = m.graph
+            let val: i64 = 0i64
+            if graph != 0u64 {
+                if com_qi_guid(mut state, graph, IID_IMEDIASEEKING) is .Ok(ms) {
+                    let sc = heap_alloc_zero(mut state, 8u64)
+                    if sc != 0u64 {
+                        let s_slot = if slot == 8u64 { 12u64 } else { 10u64 }
+                        let _ = com_call_slot(mut state, ms, s_slot, sc, 0u64, 0u64)
+                        val = guest_rd_i64(sc)
+                        heap_free_raw(mut state, sc)
+                    }
+                    com_release(mut state, ms)
+                }
+            }
+            guest_wr_i64(a.rdx, val)
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let seek_t = a.rdx.cast_signed()
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let graph = m.graph
+            if graph != 0u64 {
+                if com_qi_guid(mut state, graph, IID_IMEDIASEEKING) is .Ok(ms) {
+                    let sc = heap_alloc_zero(mut state, 8u64)
+                    if sc != 0u64 {
+                        guest_wr_i64(sc, seek_t)
+                        let _ = com_call_slot4(mut state, ms, 14u64, sc, 1u64, 0u64, 0u64)
+                        heap_free_raw(mut state, sc)
+                    }
+                    com_release(mut state, ms)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            if !writable_ptr(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(m) = state.mm_streams.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if m.eos_event == 0u64 {
+                m.eos_event = DshowVfw1Host.create_event(true, false)
+            }
+            let h = m.eos_event
+            state.mm_streams.insert(id, move m)
+            guest_wr_u64(a.rdx, h)
+            hr_ret(S_OK)
+        }
+        12u64 => hr_ret(mms_initialize_inner(mut state, id, low_u32(a.rdx), low_u32(a.r8), a.r9))
+        13u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let g = m.graph
+            if g != 0u64 {
+                com_add_ref(mut state, g)
+                return hr_ret(write_out_u64(a.rdx, g))
+            }
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(m) = state.mm_streams.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let f = m.filter
+            if f != 0u64 {
+                com_add_ref(mut state, f)
+                return hr_ret(write_out_u64(a.rdx, f))
+            }
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            let pp_new = a.arg(4u64)
+            write_null_out(pp_new)
+            let .Some(purpose) = read_guid_opt(a.r8) else { return hr_ret(E_POINTER) }
+            let is_video = if purpose == MSPID_PRIMARY_VIDEO {
+                true
+            } else if purpose == MSPID_PRIMARY_AUDIO {
+                false
+            } else {
+                return hr_ret(MS_E_PURPOSEID)
+            }
+            let flags = low_u32(a.r9)
+            if (flags & AMMSF_ADDDEFAULTRENDERER) != 0u32 && !is_video {
+                return hr_ret(S_OK)
+            }
+            let sc = heap_alloc_zero(mut state, 8u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            let hr = create_media_stream(mut state, is_video, IID_IMEDIASTREAM, sc)
+            let strm = guest_rd_u64(sc) ?? 0u64
+            heap_free_raw(mut state, sc)
+            if hr < 0i32 || strm == 0u64 { return hr_ret(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+            let _ = com_call_slot(mut state, strm, 11u64, a.rcx, 0u64, 0u64)
+            com_add_ref(mut state, strm)
+            let flt = if state.mm_streams.remove(id) is .Some(m) {
+                m.streams.push(NamedStream { purpose, stream_va: strm })
+                let f = m.filter
+                state.mm_streams.insert(id, move m)
+                f
+            } else {
+                0u64
+            }
+            if flt != 0u64 {
+                let _ = com_call_slot(mut state, flt, 15u64, strm, 0u64, 0u64)
+            }
+            if pp_new != 0u64 {
+                let _ = write_out_u64(pp_new, strm)
+            } else {
+                com_release(mut state, strm)
+            }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let existing = match state.mm_streams.get_view(id) {
+                .Some(m) => m.graph
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if existing == 0u64 {
+                let ihr = mms_initialize_inner(mut state, id, STREAMTYPE_READ, 0u32, 0u64)
+                if ihr < 0i32 { return hr_ret(ihr) }
+            }
+            let graph = match state.mm_streams.get_view(id) {
+                .Some(m) => m.graph
+                .None => return hr_ret(E_FAIL)
+            }
+            if graph == 0u64 { return hr_ret(E_FAIL) }
+            hr_ret(com_call_slot(mut state, graph, 13u64, a.rdx, 0u64, 0u64))
+        }
+        17u64 => hr_ret(if a.r8 == 0u64 { E_INVALIDARG } else { E_NOTIMPL })
+        18u64 => hr_ret(S_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn classify_amstream_clsid(clsid: port_bytes.Guid) -> u32 {
+    if clsid == CLSID_AM_MULTIMEDIA_STREAM { AMS_MM_STREAM }
+    else if clsid == CLSID_AM_DIRECTDRAW_STREAM { AMS_DD_STREAM }
+    else if clsid == CLSID_AM_AUDIO_STREAM { AMS_AUDIO_STREAM }
+    else if clsid == CLSID_AM_AUDIO_DATA { AMS_AUDIO_DATA }
+    else if clsid == CLSID_MEDIA_STREAM_FILTER { AMS_STREAM_FILTER }
+    else { 0u32 }
+}
+
+priv fn instantiate_amstream(
+    mut state: DshowVfw1State,
+    cid: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match cid {
+        AMS_MM_STREAM => {
+            let id = alloc_id(mut state)
+            let .Some(bva) = alloc_com_faces(mut state, KIND_MM_STREAM, id, [VT_MM_STREAM_BASE]) else {
+                return E_OUTOFMEMORY
+            }
+            state.mm_streams.insert(id, MmStreamObj {
+                refs: 1u32
+                base_va: bva
+                stream_type: STREAMTYPE_READ
+                flags: 0u32
+                ms_state: STREAMSTATE_STOP
+                graph: 0u64
+                filter: 0u64
+                streams: []
+                eos_event: 0u64
+            })
+            let hr = com_qi_into(mut state, bva, iid, out_va)
+            com_release(mut state, bva)
+            hr
+        }
+        AMS_DD_STREAM => create_media_stream(mut state, true, iid, out_va)
+        AMS_AUDIO_STREAM => create_media_stream(mut state, false, iid, out_va)
+        AMS_AUDIO_DATA => create_audio_data(mut state, iid, out_va)
+        AMS_STREAM_FILTER => create_media_stream_filter(mut state, iid, out_va)
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+}

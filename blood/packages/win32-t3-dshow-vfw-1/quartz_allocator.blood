@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/allocator.rs.
+// Derived from Wine 11.23 dlls/quartz/memallocator.c (Wine project authors).
+// Copyright 2002 Lionel Ulmer, 2004 Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_MemoryAllocator`: `IMemAllocator` and `IMediaSample` / `IMediaSample2`
+/// with aligned guest-heap buffer allocation, timestamps, flags, and media types.
+namespace win32_t3_dshow_vfw_1
+
+priv const AM_SAMPLE_SPLICEPOINT: u32 = 0x01u32
+priv const AM_SAMPLE_PREROLL: u32 = 0x02u32
+priv const AM_SAMPLE_DATADISCONTINUITY: u32 = 0x04u32
+priv const AM_SAMPLE_TYPECHANGED: u32 = 0x08u32
+priv const AM_SAMPLE_TIMEVALID: u32 = 0x10u32
+priv const AM_SAMPLE_STOPVALID: u32 = 0x100u32
+
+priv struct MediaSampleObj {
+    refs: u32
+    base_va: u64
+    raw_buf_va: u64
+    data_va: u64
+    capacity: i32
+    actual_len: i32
+    has_start: bool
+    has_end: bool
+    start_time: i64
+    end_time: i64
+    has_media_start: bool
+    has_media_end: bool
+    media_start: i64
+    media_end: i64
+    sync_point: bool
+    preroll: bool
+    discontinuity: bool
+    media_type: Option<OwnedMediaType>
+    type_specific_flags: u32
+    stream_id: u32
+    pool_id: u32
+    sample_seq: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct AllocProps {
+    c_buffers: i32 = 0i32
+    cb_buffer: i32 = 0i32
+    cb_align: i32 = 0i32
+    cb_prefix: i32 = 0i32
+}
+
+priv struct AllocatorPoolObj {
+    refs: u32
+    props: AllocProps
+    props_set: bool
+    committed: bool
+    next_seq: u64
+    outstanding: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MemAllocatorObj {
+    refs: u32
+    base_va: u64
+    pool_id: u32
+}
+
+priv fn pool_retain(mut state: DshowVfw1State, pool_id: u32) {
+    if pool_id == 0u32 { return }
+    if state.alloc_pools.remove(pool_id) is .Some(p) {
+        p.refs = sat_add32(p.refs, 1u32)
+        state.alloc_pools.insert(pool_id, move p)
+    }
+}
+
+priv fn pool_release(mut state: DshowVfw1State, pool_id: u32) {
+    if pool_id == 0u32 { return }
+    let .Some(p) = state.alloc_pools.remove(pool_id) else { return }
+    if p.refs > 1u32 {
+        p.refs = p.refs - 1u32
+        state.alloc_pools.insert(pool_id, move p)
+    }
+}
+
+priv fn pool_remove_outstanding(mut state: DshowVfw1State, pool_id: u32, seq: u64) {
+    if pool_id == 0u32 { return }
+    let .Some(p) = state.alloc_pools.remove(pool_id) else { return }
+    let kept: Vec<u64> = []
+    for i in 0u64..p.outstanding.len() {
+        if p.outstanding[i] != seq { kept.push(p.outstanding[i]) }
+    }
+    p.outstanding = move kept
+    state.alloc_pools.insert(pool_id, move p)
+}
+
+// ---------------------------------------------------------------------------
+// IMediaSample / IMediaSample2 (21 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_media_sample(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_SAMPLE, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 || slot == 4u64 || slot == 11u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMEDIASAMPLE || iid == IID_IMEDIASAMPLE2 {
+                if state.samples.remove(id) is .Some(s) {
+                    let bva = s.base_va
+                    s.refs = sat_add32(s.refs, 1u32)
+                    state.samples.insert(id, move s)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(s) = state.samples.remove(id) else { return 0u64 }
+            let next = sat_add32(s.refs, 1u32)
+            s.refs = next
+            state.samples.insert(id, move s)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(s) = state.samples.remove(id) else { return 0u64 }
+            if s.refs <= 1u32 {
+                pool_remove_outstanding(mut state, s.pool_id, s.sample_seq)
+                pool_release(mut state, s.pool_id)
+                if s.raw_buf_va != 0u64 { heap_free_raw(mut state, s.raw_buf_va) }
+                free_com_faces(mut state, s.base_va, 1u64)
+                0u64
+            } else {
+                let next = s.refs - 1u32
+                s.refs = next
+                state.samples.insert(id, move s)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_u64(a.rdx, s.data_va))
+        }
+        4u64 => {
+            let .Some(s) = state.samples.get_view(id) else { return 0u64 }
+            s.capacity.cast_unsigned().to_u64()
+        }
+        5u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if s.has_start && s.has_end {
+                if write_out_i64(a.rdx, s.start_time) != S_OK { return hr_ret(E_POINTER) }
+                hr_ret(write_out_i64(a.r8, s.end_time))
+            } else if s.has_start {
+                if write_out_i64(a.rdx, s.start_time) != S_OK { return hr_ret(E_POINTER) }
+                if write_out_i64(a.r8, sat_add_i64(s.start_time, 1i64)) != S_OK { return hr_ret(E_POINTER) }
+                hr_ret(VFW_S_NO_MORE_ITEMS)
+            } else {
+                hr_ret(VFW_E_SAMPLE_TIME_NOT_SET)
+            }
+        }
+        6u64 => {
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 {
+                s.has_start = false
+                s.has_end = false
+            } else if readable_ptr(a.rdx, 8u64) {
+                s.has_start = true
+                s.start_time = guest_rd_i64(a.rdx)
+                if a.r8 != 0u64 && readable_ptr(a.r8, 8u64) {
+                    s.has_end = true
+                    s.end_time = guest_rd_i64(a.r8)
+                } else {
+                    s.has_end = false
+                }
+            } else {
+                state.samples.insert(id, move s)
+                return hr_ret(E_POINTER)
+            }
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if s.sync_point { S_OK } else { S_FALSE })
+        }
+        8u64 => {
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            s.sync_point = low_i32(a.rdx) != 0i32
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if s.preroll { S_OK } else { S_FALSE })
+        }
+        10u64 => {
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            s.preroll = low_i32(a.rdx) != 0i32
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            let .Some(s) = state.samples.get_view(id) else { return 0u64 }
+            s.actual_len.cast_unsigned().to_u64()
+        }
+        12u64 => {
+            let len = low_i32(a.rdx)
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if len < 0i32 || len > s.capacity {
+                state.samples.insert(id, move s)
+                return hr_ret(VFW_E_BUFFER_OVERFLOW)
+            }
+            s.actual_len = len
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let mt_copy: Option<OwnedMediaType> = match s.media_type {
+                .Some(m) => .Some(OwnedMediaType.copy_of(m))
+                .None => .None
+            }
+            state.samples.insert(id, move s)
+            let .Some(mt) = move mt_copy else { return hr_ret(S_FALSE) }
+            match alloc_media_type_cotask(mut state, mt) {
+                .Ok(p) => hr_ret(write_out_u64(a.rdx, p))
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        14u64 => {
+            let owned = read_media_type(a.rdx)
+            if a.rdx != 0u64 && owned.is_none() { return hr_ret(VFW_E_INVALIDMEDIATYPE) }
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            s.media_type = move owned
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if s.discontinuity { S_OK } else { S_FALSE })
+        }
+        16u64 => {
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            s.discontinuity = low_i32(a.rdx) != 0i32
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(s) = state.samples.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if s.has_media_start && s.has_media_end {
+                if write_out_i64(a.rdx, s.media_start) != S_OK { return hr_ret(E_POINTER) }
+                hr_ret(write_out_i64(a.r8, s.media_end))
+            } else {
+                hr_ret(VFW_E_MEDIA_TIME_NOT_SET)
+            }
+        }
+        18u64 => {
+            let .Some(s) = state.samples.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 {
+                s.has_media_start = false
+                s.has_media_end = false
+            } else if readable_ptr(a.rdx, 8u64) {
+                let sv = guest_rd_i64(a.rdx)
+                let ev = if a.r8 != 0u64 && readable_ptr(a.r8, 8u64) { guest_rd_i64(a.r8) } else { sv }
+                s.has_media_start = true
+                s.has_media_end = true
+                s.media_start = sv
+                s.media_end = ev
+            } else {
+                state.samples.insert(id, move s)
+                return hr_ret(E_POINTER)
+            }
+            state.samples.insert(id, move s)
+            hr_ret(S_OK)
+        }
+        19u64 => hr_ret(sample_get_properties(state, id, low_u32(a.rdx), a.r8))
+        20u64 => hr_ret(sample_set_properties(mut state, id, low_u32(a.rdx), a.r8))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn sample_get_properties(
+    state: DshowVfw1State,
+    id: u32,
+    cb_props: u32,
+    pb_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if cb_props == 0u32 { return S_OK }
+    let copy_len = if cb_props.to_u64() > AM_SAMPLE2_PROPS_SIZE { AM_SAMPLE2_PROPS_SIZE } else { cb_props.to_u64() }
+    if !writable_ptr(pb_props, copy_len) { return E_POINTER }
+    let .Some(s) = state.samples.get_view(id) else { return E_INVALIDARG }
+    let flags: u32 = 0u32
+    if s.sync_point { flags = flags | AM_SAMPLE_SPLICEPOINT }
+    if s.preroll { flags = flags | AM_SAMPLE_PREROLL }
+    if s.discontinuity { flags = flags | AM_SAMPLE_DATADISCONTINUITY }
+    if s.media_type.is_some() { flags = flags | AM_SAMPLE_TYPECHANGED }
+    if s.has_start { flags = flags | AM_SAMPLE_TIMEVALID }
+    if s.has_end { flags = flags | AM_SAMPLE_STOPVALID }
+    let buf = std.bytes.Bytes.with_capacity(AM_SAMPLE2_PROPS_SIZE)
+    buf.push_u32_le(copy_len.to_u32())
+    buf.push_u32_le(s.type_specific_flags)
+    buf.push_u32_le(flags)
+    buf.push_u32_le(s.actual_len.cast_unsigned())
+    buf.push_u64_le((if s.has_start { s.start_time } else { 0i64 }).cast_unsigned())
+    buf.push_u64_le((if s.has_end { s.end_time } else { 0i64 }).cast_unsigned())
+    buf.push_u32_le(s.stream_id)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(0u64)
+    buf.push_u64_le(s.data_va)
+    buf.push_u32_le(s.capacity.cast_unsigned())
+    buf.push_u32_le(0u32)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    guest_write_bytes(pb_props, raw.slice(0u64, copy_len))
+    S_OK
+}
+
+priv fn sample_set_properties(
+    mut state: DshowVfw1State,
+    id: u32,
+    cb_props: u32,
+    pb_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if cb_props == 0u32 { return S_OK }
+    let copy_len = if cb_props.to_u64() > AM_SAMPLE2_PROPS_SIZE { AM_SAMPLE2_PROPS_SIZE } else { cb_props.to_u64() }
+    if !readable_ptr(pb_props, copy_len) { return E_POINTER }
+    let tmp = std.bytes.Bytes.with_capacity(AM_SAMPLE2_PROPS_SIZE)
+    let src = guest_read_bytes(pb_props, copy_len)
+    tmp.push_bytes(src)
+    while tmp.len() < AM_SAMPLE2_PROPS_SIZE { tmp.push_byte(0u8) }
+    let raw = std.bytes.Bytes.into_vec(move tmp)
+    let v = raw.view_of()
+    let ts_flags = std.bytes.load_u32_le(v, 4u64)
+    let s_flags = std.bytes.load_u32_le(v, 8u64)
+    let l_actual = std.bytes.load_u32_le(v, 12u64).cast_signed()
+    let t_start = std.bytes.load_u64_le(v, 16u64).cast_signed()
+    let t_stop = std.bytes.load_u64_le(v, 24u64).cast_signed()
+    let stream_id = std.bytes.load_u32_le(v, 32u64)
+    let .Some(s) = state.samples.remove(id) else { return E_INVALIDARG }
+    if l_actual < 0i32 || l_actual > s.capacity {
+        state.samples.insert(id, move s)
+        return VFW_E_BUFFER_OVERFLOW
+    }
+    s.type_specific_flags = ts_flags
+    s.actual_len = l_actual
+    s.stream_id = stream_id
+    s.sync_point = (s_flags & AM_SAMPLE_SPLICEPOINT) != 0u32
+    s.preroll = (s_flags & AM_SAMPLE_PREROLL) != 0u32
+    s.discontinuity = (s_flags & AM_SAMPLE_DATADISCONTINUITY) != 0u32
+    if (s_flags & AM_SAMPLE_TIMEVALID) != 0u32 {
+        s.has_start = true
+        s.start_time = t_start
+        s.has_end = (s_flags & AM_SAMPLE_STOPVALID) != 0u32
+        s.end_time = if s.has_end { t_stop } else { 0i64 }
+    } else {
+        s.has_start = false
+        s.has_end = false
+    }
+    state.samples.insert(id, move s)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IMemAllocator (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_memory_allocator(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let pool_id = alloc_id(mut state)
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_MEM_ALLOCATOR, id, [VT_MEM_ALLOCATOR_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.alloc_pools.insert(pool_id, AllocatorPoolObj {
+        refs: 1u32, props: AllocProps.default(), props_set: false, committed: false
+        next_seq: 1u64, outstanding: []
+    })
+    state.allocators.insert(id, MemAllocatorObj { refs: 1u32, base_va, pool_id })
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+priv fn dispatch_mem_allocator(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEM_ALLOCATOR, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    let .Some(al) = state.allocators.lookup(id) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMEMALLOCATOR {
+                state.allocators.insert(id, MemAllocatorObj { refs: sat_add32(al.refs, 1u32), base_va: al.base_va, pool_id: al.pool_id })
+                return hr_ret(write_out_u64(a.r8, al.base_va))
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let next = sat_add32(al.refs, 1u32)
+            state.allocators.insert(id, MemAllocatorObj { refs: next, base_va: al.base_va, pool_id: al.pool_id })
+            next.to_u64()
+        }
+        2u64 => {
+            if al.refs <= 1u32 {
+                let _ = state.allocators.remove(id)
+                pool_release(mut state, al.pool_id)
+                free_com_faces(mut state, al.base_va, 1u64)
+                0u64
+            } else {
+                let next = al.refs - 1u32
+                state.allocators.insert(id, MemAllocatorObj { refs: next, base_va: al.base_va, pool_id: al.pool_id })
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            // SetProperties(pRequest, pActual)
+            if !readable_ptr(a.rdx, ALLOCATOR_PROPS_SIZE) || !writable_ptr(a.r8, ALLOCATOR_PROPS_SIZE) {
+                return hr_ret(E_POINTER)
+            }
+            let c_buf = guest_rd_u32(a.rdx).cast_signed()
+            let cb_buf_req = guest_rd_u32(a.rdx + 4u64).cast_signed()
+            let cb_align = guest_rd_u32(a.rdx + 8u64).cast_signed()
+            let cb_prefix = guest_rd_u32(a.rdx + 12u64).cast_signed()
+            if cb_align <= 0i32 { return hr_ret(VFW_E_BADALIGN) }
+            if cb_prefix < 0i32 { return hr_ret(E_INVALIDARG) }
+            let .Some(pool) = state.alloc_pools.remove(al.pool_id) else { return hr_ret(E_INVALIDARG) }
+            if pool.committed {
+                state.alloc_pools.insert(al.pool_id, move pool)
+                return hr_ret(VFW_E_ALREADY_COMMITTED)
+            }
+            if !pool.outstanding.is_empty() {
+                state.alloc_pools.insert(al.pool_id, move pool)
+                return hr_ret(VFW_E_BUFFERS_OUTSTANDING)
+            }
+            let cb_buf = if cb_buf_req > 0i32 {
+                let rem = cb_buf_req % cb_align
+                if rem == 0i32 { cb_buf_req } else { sat_add_i32(cb_buf_req, cb_align - rem) }
+            } else {
+                0i32
+            }
+            let actual = AllocProps {
+                c_buffers: if c_buf < 0i32 { 0i32 } else { c_buf }
+                cb_buffer: cb_buf
+                cb_align
+                cb_prefix
+            }
+            pool.props = actual
+            pool.props_set = true
+            state.alloc_pools.insert(al.pool_id, move pool)
+            guest_wr_i32(a.r8, actual.c_buffers)
+            guest_wr_i32(a.r8 + 4u64, actual.cb_buffer)
+            guest_wr_i32(a.r8 + 8u64, actual.cb_align)
+            guest_wr_i32(a.r8 + 12u64, actual.cb_prefix)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if !writable_ptr(a.rdx, ALLOCATOR_PROPS_SIZE) { return hr_ret(E_POINTER) }
+            let .Some(pool) = state.alloc_pools.get_view(al.pool_id) else { return hr_ret(E_INVALIDARG) }
+            guest_wr_i32(a.rdx, pool.props.c_buffers)
+            guest_wr_i32(a.rdx + 4u64, pool.props.cb_buffer)
+            guest_wr_i32(a.rdx + 8u64, pool.props.cb_align)
+            guest_wr_i32(a.rdx + 12u64, pool.props.cb_prefix)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(pool) = state.alloc_pools.remove(al.pool_id) else { return hr_ret(E_INVALIDARG) }
+            if !pool.props_set || pool.props.c_buffers <= 0i32 || pool.props.cb_buffer <= 0i32 {
+                state.alloc_pools.insert(al.pool_id, move pool)
+                return hr_ret(VFW_E_BUFFER_NOTSET)
+            }
+            pool.committed = true
+            state.alloc_pools.insert(al.pool_id, move pool)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            let .Some(pool) = state.alloc_pools.remove(al.pool_id) else { return hr_ret(E_INVALIDARG) }
+            pool.committed = false
+            state.alloc_pools.insert(al.pool_id, move pool)
+            hr_ret(S_OK)
+        }
+        7u64 => hr_ret(alloc_get_buffer(mut state, al.pool_id, a.rdx, a.r8, a.r9))
+        8u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            if lookup_face_exact(state, a.rdx, KIND_MEDIA_SAMPLE, 0u32) is .Some(sid) {
+                if state.samples.get_view(sid) is .Some(s) {
+                    let seq = s.sample_seq
+                    pool_remove_outstanding(mut state, al.pool_id, seq)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn alloc_get_buffer(
+    mut state: DshowVfw1State,
+    pool_id: u32,
+    pp_buf: u64,
+    p_start: u64,
+    p_end: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if pp_buf == 0u64 { return E_POINTER }
+    write_null_out(pp_buf)
+    let .Some(pool) = state.alloc_pools.remove(pool_id) else { return E_INVALIDARG }
+    if !pool.committed {
+        state.alloc_pools.insert(pool_id, move pool)
+        return VFW_E_NOT_COMMITTED
+    }
+    let size = pool.props.cb_buffer.to_u64()
+    let align = (if pool.props.cb_align < 1i32 { 1i32 } else { pool.props.cb_align }).to_u64()
+    let prefix = (if pool.props.cb_prefix < 0i32 { 0i32 } else { pool.props.cb_prefix }).to_u64()
+    let total = sat_add64(sat_add64(size, prefix), align)
+    if total > MAX_SAMPLE_ALLOC_BYTES {
+        state.alloc_pools.insert(pool_id, move pool)
+        return E_OUTOFMEMORY
+    }
+    let seq = pool.next_seq
+    pool.next_seq = if seq >= 0xFFFF_FFFF_FFFF_FFFEu64 { 1u64 } else { seq + 1u64 }
+    pool.outstanding.push(seq)
+    state.alloc_pools.insert(pool_id, move pool)
+
+    let raw_va = heap_alloc_zero(mut state, if total == 0u64 { 1u64 } else { total })
+    if raw_va == 0u64 {
+        pool_remove_outstanding(mut state, pool_id, seq)
+        return E_OUTOFMEMORY
+    }
+    let unaligned = raw_va + prefix
+    let data_va = if (align & (align - 1u64)) == 0u64 {
+        (unaligned + align - 1u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (align - 1u64))
+    } else {
+        ((unaligned + align - 1u64) / align) * align
+    }
+    let has_start = p_start != 0u64 && readable_ptr(p_start, 8u64)
+    let start_t = if has_start { guest_rd_i64(p_start) } else { 0i64 }
+    let has_end = p_end != 0u64 && readable_ptr(p_end, 8u64)
+    let end_t = if has_end { guest_rd_i64(p_end) } else { 0i64 }
+
+    let sid = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_MEDIA_SAMPLE, sid, [VT_MEDIA_SAMPLE_BASE]) else {
+        heap_free_raw(mut state, raw_va)
+        pool_remove_outstanding(mut state, pool_id, seq)
+        return E_OUTOFMEMORY
+    }
+    pool_retain(mut state, pool_id)
+    state.samples.insert(sid, MediaSampleObj {
+        refs: 1u32, base_va, raw_buf_va: raw_va, data_va
+        capacity: size.to_i32(), actual_len: size.to_i32()
+        has_start, has_end, start_time: start_t, end_time: end_t
+        has_media_start: false, has_media_end: false, media_start: 0i64, media_end: 0i64
+        sync_point: false, preroll: false, discontinuity: false
+        media_type: .None, type_specific_flags: 0u32, stream_id: 0u32
+        pool_id, sample_seq: seq
+    })
+    write_out_u64(pp_buf, base_va)
+}

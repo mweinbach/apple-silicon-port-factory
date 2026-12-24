@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/avidec.rs.
+// Adapted from Wine 12.0-rc2 dlls/quartz/avidec.c, Copyright 2004-2005
+// Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_AVIDec` VCM pin negotiation (`ICLocate` / `ICSendMessage` / `ICClose`
+/// bridged through `DshowVfw1Host` to sibling `win32-t3-dshow-vfw-2` `msvfw32`).
+namespace win32_t3_dshow_vfw_1
+
+priv const VCM_VIDEO_PREFIX: u64 = 48u64
+priv const VCM_VIDEO2_PREFIX: u64 = 72u64
+priv const VCM_ICMODE_DECOMPRESS: u16 = 2u16
+priv const VCM_FCC_YUY2: u32 = 0x3259_5559u32
+priv const VCM_FCC_UYVY: u32 = 0x5956_5955u32
+priv const VCM_FCC_CLJR: u32 = 0x524A_4C43u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct BmiHdr {
+    bi_size: u32 = 0u32
+    bi_width: i32 = 0i32
+    bi_height: i32 = 0i32
+    bi_planes: u16 = 0u16
+    bi_bit_count: u16 = 0u16
+    bi_compression: u32 = 0u32
+    bi_size_image: u32 = 0u32
+    bi_x_ppm: i32 = 0i32
+    bi_y_ppm: i32 = 0i32
+    bi_clr_used: u32 = 0u32
+    bi_clr_important: u32 = 0u32
+}
+
+priv struct AviInputObj {
+    refs: u32
+    hic: u64
+    prefix: [u8; 48]
+    bitmap: Vec<u8>
+    header: BmiHdr
+}
+
+priv fn fourcc_subtype(compression: u32) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: compression
+        data2: MEDIATYPE_VIDEO.data2
+        data3: MEDIATYPE_VIDEO.data3
+        data4: MEDIATYPE_VIDEO.data4
+    }
+}
+
+priv fn avidec_output_subtype(h: BmiHdr) -> Option<port_bytes.Guid> {
+    if h.bi_compression != VFW_BI_RGB {
+        return .Some(fourcc_subtype(h.bi_compression))
+    }
+    match h.bi_bit_count {
+        32u16 => .Some(MEDIASUBTYPE_RGB32)
+        24u16 => .Some(MEDIASUBTYPE_RGB24)
+        16u16 => .Some(MEDIASUBTYPE_RGB555)
+        8u16 => .Some(MEDIASUBTYPE_RGB8)
+        _ => .None
+    }
+}
+
+priv fn avidec_bitmap_header(bytes: [u8]) -> Option<BmiHdr> {
+    if bytes.len() < 40u64 { return .None }
+    let bi = BmiHdr {
+        bi_size: std.bytes.load_u32_le(bytes, 0u64)
+        bi_width: std.bytes.load_u32_le(bytes, 4u64).cast_signed()
+        bi_height: std.bytes.load_u32_le(bytes, 8u64).cast_signed()
+        bi_planes: std.bytes.load_u16_le(bytes, 12u64)
+        bi_bit_count: std.bytes.load_u16_le(bytes, 14u64)
+        bi_compression: std.bytes.load_u32_le(bytes, 16u64)
+        bi_size_image: std.bytes.load_u32_le(bytes, 20u64)
+        bi_x_ppm: std.bytes.load_u32_le(bytes, 24u64).cast_signed()
+        bi_y_ppm: std.bytes.load_u32_le(bytes, 28u64).cast_signed()
+        bi_clr_used: std.bytes.load_u32_le(bytes, 32u64)
+        bi_clr_important: std.bytes.load_u32_le(bytes, 36u64)
+    }
+    let hsz = bi.bi_size.to_u64()
+    if hsz < 40u64 || hsz > bytes.len() || bi.bi_width <= 0i32 || bi.bi_height == 0i32 || bi.bi_height == -0x8000_0000i32 || bi.bi_planes != 1u16 {
+        return .None
+    }
+    let masks: u64 = if bi.bi_compression == VFW_BI_BITFIELDS && hsz == 40u64 { 12u64 } else { 0u64 }
+    let .Some(s1) = checked_add64(hsz, masks) else { return .None }
+    let .Some(pal) = checked_mul64(bi.bi_clr_used.to_u64(), 4u64) else { return .None }
+    let .Some(s2) = checked_add64(s1, pal) else { return .None }
+    if s2 > bytes.len() { return .None }
+    .Some(bi)
+}
+
+priv fn avidec_image_size(width: i32, height: i32, depth: u16) -> Option<u32> {
+    if width <= 0i32 { return .None }
+    let bits = width.to_u64() * depth.to_u64()
+    let stride = ((bits + 31u64) / 32u64) * 4u64
+    let h = i32_unsigned_abs(height).to_u64()
+    let .Some(total) = checked_mul64(stride, h) else { return .None }
+    if total > 0xFFFF_FFFFu64 { return .None }
+    .Some(total.to_u32())
+}
+
+priv fn avidec_retain(mut state: DshowVfw1State, input_id: u32) {
+    if input_id == 0u32 { return }
+    if state.avi_inputs.remove(input_id) is .Some(ai) {
+        ai.refs = sat_add32(ai.refs, 1u32)
+        state.avi_inputs.insert(input_id, move ai)
+    }
+}
+
+priv fn avidec_release(mut state: DshowVfw1State, input_id: u32) needs { DshowVfw1Host } {
+    if input_id == 0u32 { return }
+    let .Some(ai) = state.avi_inputs.remove(input_id) else { return }
+    if ai.refs <= 1u32 {
+        let hic = ai.hic
+        if hic != 0u64 { let _ = DshowVfw1Host.ic_close(hic) }
+    } else {
+        ai.refs = ai.refs - 1u32
+        state.avi_inputs.insert(input_id, move ai)
+    }
+}
+
+priv fn avidec_open(
+    mut state: DshowVfw1State,
+    mt: OwnedMediaType,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if mt.majortype != MEDIATYPE_VIDEO || mt.subtype != fourcc_subtype(mt.subtype.data1) {
+        return .None
+    }
+    let off: u64 = if mt.formattype == FORMAT_VIDEO_INFO {
+        VCM_VIDEO_PREFIX
+    } else if mt.formattype == FORMAT_VIDEO_INFO2 {
+        VCM_VIDEO2_PREFIX
+    } else {
+        return .None
+    }
+    if mt.format.len() < off { return .None }
+    let bitmap = probe_slice_vec(mt.format.view_of(), off, mt.format.len())
+    let .Some(header) = avidec_bitmap_header(bitmap.view_of()) else { return .None }
+    if avidec_image_size(header.bi_width, header.bi_height, 8u16).is_none() { return .None }
+    let prefix: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 { prefix[i] = mt.format[i] }
+    let in_va = heap_alloc_zero(mut state, bitmap.len())
+    if in_va == 0u64 { return .None }
+    guest_write_bytes(in_va, bitmap.view_of())
+    let hic = DshowVfw1Host.ic_locate(VFW_ICTYPE_VIDEO, mt.subtype.data1, in_va, 0u64, VCM_ICMODE_DECOMPRESS)
+    heap_free_raw(mut state, in_va)
+    if hic == 0u64 { return .None }
+    let id = alloc_id(mut state)
+    state.avi_inputs.insert(id, AviInputObj { refs: 1u32, hic, prefix, bitmap: move bitmap, header })
+    .Some(id)
+}
+
+priv fn avidec_build_mt(prefix: [u8; 48], bitmap: [u8], subtype: port_bytes.Guid, sample_size: u32) -> OwnedMediaType {
+    let out = std.bytes.Bytes.with_capacity(48u64 + bitmap.len())
+    out.push_bytes(prefix)
+    out.push_bytes(bitmap)
+    OwnedMediaType {
+        majortype: MEDIATYPE_VIDEO, subtype
+        b_fixed_size_samples: TRUE, b_temporal_compression: FALSE
+        l_sample_size: sample_size, formattype: FORMAT_VIDEO_INFO
+        format: std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+priv fn avidec_driver_format(
+    mut state: DshowVfw1State,
+    hic: u64,
+    prefix: [u8; 48],
+    src_bitmap: [u8],
+    src_header: BmiHdr,
+) -> Option<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let in_va = heap_alloc_zero(mut state, src_bitmap.len())
+    if in_va == 0u64 { return .None }
+    guest_write_bytes(in_va, src_bitmap)
+    let raw_sz = DshowVfw1Host.ic_send_message(hic, VFW_ICM_DECOMPRESS_GET_FORMAT, in_va, 0u64)
+    if raw_sz < 40i64 || raw_sz.cast_unsigned() > MAX_FORMAT_BYTES - VCM_VIDEO_PREFIX {
+        heap_free_raw(mut state, in_va)
+        return .None
+    }
+    let sz = raw_sz.cast_unsigned()
+    let out_va = heap_alloc_zero(mut state, sz)
+    if out_va == 0u64 {
+        heap_free_raw(mut state, in_va)
+        return .None
+    }
+    let rc = DshowVfw1Host.ic_send_message(hic, VFW_ICM_DECOMPRESS_GET_FORMAT, in_va, out_va)
+    heap_free_raw(mut state, in_va)
+    if rc != 0i64 {
+        heap_free_raw(mut state, out_va)
+        return .None
+    }
+    let bytes = guest_read_bytes(out_va, sz)
+    heap_free_raw(mut state, out_va)
+    let .Some(bi) = avidec_bitmap_header(bytes.view_of()) else { return .None }
+    if bi.bi_compression == VFW_BI_RGB {
+        if avidec_image_size(bi.bi_width, bi.bi_height, bi.bi_bit_count).is_none() { return .None }
+        let s_off = src_header.bi_size.to_u64()
+        let d_off = bi.bi_size.to_u64()
+        if bi.bi_bit_count == 8u16 && src_header.bi_bit_count == 8u16 {
+            let all_zero = for i in d_off..bytes.len() {
+                if bytes[i] != 0u8 {
+                    break false
+                }
+            } else { true }
+            if all_zero {
+                let s_rem = sat_sub64(src_bitmap.len(), s_off)
+                let d_rem = sat_sub64(bytes.len(), d_off)
+                let n1 = if s_rem < d_rem { s_rem } else { d_rem }
+                let n = if n1 > 1024u64 { 1024u64 } else { n1 }
+                for i in 0u64..n {
+                    bytes[d_off + i] = src_bitmap[s_off + i]
+                }
+            }
+        }
+    }
+    let .Some(sub) = avidec_output_subtype(bi) else { return .None }
+    .Some(avidec_build_mt(prefix, bytes.view_of(), sub, bi.bi_size_image))
+}
+
+priv fn avidec_formats(
+    mut state: DshowVfw1State,
+    input_id: u32,
+) -> Vec<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(ai) = state.avi_inputs.get_view(input_id) else { return [] }
+    let hic = ai.hic
+    let prefix = ai.prefix
+    let hdr = ai.header
+    let src_bitmap = ai.bitmap.clone()
+    let specs: [(port_bytes.Guid, u32, u16); 8] = [
+        (fourcc_subtype(VCM_FCC_CLJR), VCM_FCC_CLJR, 8u16)
+        (fourcc_subtype(VCM_FCC_UYVY), VCM_FCC_UYVY, 16u16)
+        (fourcc_subtype(VCM_FCC_YUY2), VCM_FCC_YUY2, 16u16)
+        (MEDIASUBTYPE_RGB32, VFW_BI_RGB, 32u16)
+        (MEDIASUBTYPE_RGB24, VFW_BI_RGB, 24u16)
+        (MEDIASUBTYPE_RGB565, VFW_BI_BITFIELDS, 16u16)
+        (MEDIASUBTYPE_RGB555, VFW_BI_RGB, 16u16)
+        (MEDIASUBTYPE_RGB8, VFW_BI_RGB, 8u16)
+    ]
+    let out: Vec<OwnedMediaType> = []
+    for i in 0u64..8u64 {
+        let sp = specs[i]
+        let .Some(sz) = avidec_image_size(hdr.bi_width, hdr.bi_height, sp.2) else { continue }
+        let b = std.bytes.Bytes.with_capacity(52u64)
+        b.push_u32_le(40u32)
+        b.push_u32_le(hdr.bi_width.cast_unsigned())
+        b.push_u32_le(hdr.bi_height.cast_unsigned())
+        b.push_u16_le(1u16)
+        b.push_u16_le(sp.2)
+        b.push_u32_le(sp.1)
+        b.push_u32_le(sz)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        if sp.1 == VFW_BI_BITFIELDS {
+            b.push_u32_le(0xF800u32)
+            b.push_u32_le(0x07E0u32)
+            b.push_u32_le(0x001Fu32)
+        }
+        let raw = std.bytes.Bytes.into_vec(move b)
+        out.push(avidec_build_mt(prefix, raw.view_of(), sp.0, sz))
+    }
+    if avidec_driver_format(mut state, hic, prefix, src_bitmap.view_of(), hdr) is .Some(dmt) {
+        out.push(move dmt)
+    }
+    out
+}
+
+priv fn avidec_accepts(
+    mut state: DshowVfw1State,
+    input_id: u32,
+    mt: OwnedMediaType,
+) -> bool needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if mt.majortype != MEDIATYPE_VIDEO || mt.formattype != FORMAT_VIDEO_INFO { return false }
+    if mt.format.len() < VCM_VIDEO_PREFIX { return false }
+    let bitmap = probe_slice_vec(mt.format.view_of(), VCM_VIDEO_PREFIX, mt.format.len())
+    let .Some(bi) = avidec_bitmap_header(bitmap.view_of()) else { return false }
+    if bi.bi_compression == VFW_BI_RGB {
+        if avidec_output_subtype(bi) != .Some(mt.subtype) { return false }
+        if avidec_image_size(bi.bi_width, bi.bi_height, bi.bi_bit_count).is_none() { return false }
+    }
+    let abs_h = i32_unsigned_abs(bi.bi_height)
+    let fv = mt.format.view_of()
+    for r in 0u64..2u64 {
+        let base = r * 16u64
+        let left = std.bytes.load_u32_le(fv, base).cast_signed()
+        let top = std.bytes.load_u32_le(fv, base + 4u64).cast_signed()
+        let right = std.bytes.load_u32_le(fv, base + 8u64).cast_signed()
+        let bottom = std.bytes.load_u32_le(fv, base + 12u64).cast_signed()
+        if left != 0i32 || top != 0i32 || (right != 0i32 && right != bi.bi_width) || (bottom != 0i32 && (bottom < 0i32 || bottom.cast_unsigned() != abs_h)) {
+            return false
+        }
+    }
+    let .Some(ai) = state.avi_inputs.get_view(input_id) else { return false }
+    let hic = ai.hic
+    let src_bitmap = ai.bitmap.clone()
+    let in_va = heap_alloc_zero(mut state, src_bitmap.len())
+    let out_va = heap_alloc_zero(mut state, bitmap.len())
+    if in_va == 0u64 || out_va == 0u64 {
+        if in_va != 0u64 { heap_free_raw(mut state, in_va) }
+        if out_va != 0u64 { heap_free_raw(mut state, out_va) }
+        return false
+    }
+    guest_write_bytes(in_va, src_bitmap.view_of())
+    guest_write_bytes(out_va, bitmap.view_of())
+    let rc = DshowVfw1Host.ic_send_message(hic, VFW_ICM_DECOMPRESS_QUERY, in_va, out_va)
+    heap_free_raw(mut state, in_va)
+    heap_free_raw(mut state, out_va)
+    rc == 0i64
+}

@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{amstream,avicap32,devenum,iccvid,l3codecx_ax,
+// mcicda,mciseq,qasf,qdvd,qedit,quartz}.rs and Wine 12.0-rc2 dlls/*/*.spec.
+// Copyright 2002 Lionel Ulmer, 2002 Robert Shearman, 2002 Dmitry Timoshkov for CodeWeavers,
+// 2004-2005 Christian Costa, 2008 Google (Lei Zhang), 2020 Jactry Zeng for CodeWeavers,
+// 2020 Gijs Vermeulen, 2024 Rémi Bernon for CodeWeavers (Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Export table registration, lookup helpers, unified `IClassFactory`, and
+/// Win64 ABI dispatch for all `40` primary exports (`39` `real`, `1` `partial`,
+/// `0` fixed ordinals, `0` `-noname`, `0` data exports, `0` forwards), `1`
+/// internal window-procedure thunk (`avicap_wndproc`), and `684` synthetic COM
+/// vtable slots across `45` interfaces in `win32_t3_dshow_vfw_1` (slot `0x97`).
+namespace win32_t3_dshow_vfw_1
+
+/// Canonical `(dll, symbol)` pairs for all `40` concrete `FnPtr` exports
+/// (`0..EXPORT_COUNT`), sorted strictly ASCII ascending by `(dll, symbol)`.
+pub const EXPORT_ENTRIES: [(str, str); 40] = [
+    // 0..4: amstream.dll (4)
+    ("amstream.dll", "DllCanUnloadNow")
+    ("amstream.dll", "DllGetClassObject")
+    ("amstream.dll", "DllRegisterServer")
+    ("amstream.dll", "DllUnregisterServer")
+    // 4..8: avicap32.dll (4)
+    ("avicap32.dll", "capCreateCaptureWindowA")
+    ("avicap32.dll", "capCreateCaptureWindowW")
+    ("avicap32.dll", "capGetDriverDescriptionA")
+    ("avicap32.dll", "capGetDriverDescriptionW")
+    // 8..12: devenum.dll (4)
+    ("devenum.dll", "DllCanUnloadNow")
+    ("devenum.dll", "DllGetClassObject")
+    ("devenum.dll", "DllRegisterServer")
+    ("devenum.dll", "DllUnregisterServer")
+    // 12: iccvid.dll (1)
+    ("iccvid.dll", "DriverProc")
+    // 13..17: l3codecx_ax.dll (4)
+    ("l3codecx_ax.dll", "DllCanUnloadNow")
+    ("l3codecx_ax.dll", "DllGetClassObject")
+    ("l3codecx_ax.dll", "DllRegisterServer")
+    ("l3codecx_ax.dll", "DllUnregisterServer")
+    // 17: mcicda.dll (1)
+    ("mcicda.dll", "DriverProc")
+    // 18: mciseq.dll (1)
+    ("mciseq.dll", "DriverProc")
+    // 19..23: qasf.dll (4)
+    ("qasf.dll", "DllCanUnloadNow")
+    ("qasf.dll", "DllGetClassObject")
+    ("qasf.dll", "DllRegisterServer")
+    ("qasf.dll", "DllUnregisterServer")
+    // 23..27: qdvd.dll (4)
+    ("qdvd.dll", "DllCanUnloadNow")
+    ("qdvd.dll", "DllGetClassObject")
+    ("qdvd.dll", "DllRegisterServer")
+    ("qdvd.dll", "DllUnregisterServer")
+    // 27..31: qedit.dll (4)
+    ("qedit.dll", "DllCanUnloadNow")
+    ("qedit.dll", "DllGetClassObject")
+    ("qedit.dll", "DllRegisterServer")
+    ("qedit.dll", "DllUnregisterServer")
+    // 31..40: quartz.dll (9)
+    ("quartz.dll", "AMGetErrorTextA")
+    ("quartz.dll", "AMGetErrorTextW")
+    ("quartz.dll", "AmpFactorToDB")
+    ("quartz.dll", "DBToAmpFactor")
+    ("quartz.dll", "DllCanUnloadNow")
+    ("quartz.dll", "DllGetClassObject")
+    ("quartz.dll", "DllRegisterServer")
+    ("quartz.dll", "DllUnregisterServer")
+    ("quartz.dll", "GetProxyDllInfo")
+]
+
+/// Return the exact PE32+ symbol name for slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_ENTRIES[idx].1.clone())
+}
+
+/// Return the canonical lowercase DLL name for slot ID `0..EXPORT_COUNT`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_ENTRIES[idx].0.clone())
+}
+
+/// Look up slot ID (`0..EXPORT_COUNT`) for `(dll, name)` (ASCII case-insensitive
+/// on `dll`, case-sensitive on `name`). Also accepts `"l3codecx.ax"`.
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u32> {
+    let target = if std.text.eq_ignore_ascii_case(dll, "l3codecx.ax") {
+        DLL_L3CODECX_AX
+    } else {
+        dll
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        if e.1 == name && std.text.eq_ignore_ascii_case(target, e.0) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up slot ID by unique symbol name (returns the first match; prefer
+/// `export_id_by_dll_name` for `Dll*` and `DriverProc`).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ENTRIES[i].1 == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for slot ID `0..EXPORT_COUNT` (always `.None`;
+/// all 11 Wine 12 `.spec` files use `@` ordinal assignment with zero `-noname`).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: DshowVfw1State) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for slot ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode an internal callback thunk ID (`0..THUNK_COUNT`) from `va`.
+pub fn thunk_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < THUNK_BASE_INDEX || idx >= THUNK_END_INDEX { return .None }
+    .Some((idx - THUNK_BASE_INDEX).to_u32())
+}
+
+/// Decode an internal callback thunk ID from default-band `va`.
+pub fn thunk_id_from_va(va: u64) -> Option<u32> {
+    thunk_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from `va`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable slot from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_export_va(va: u64) -> bool { export_id_from_va(va).is_some() }
+pub fn is_thunk_va(va: u64) -> bool { thunk_id_from_va(va).is_some() }
+pub fn is_vtable_va(va: u64) -> bool { vtable_slot_from_va(va).is_some() }
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_thunk_va(va) || is_vtable_va(va) }
+pub fn is_any_token(va: u64) -> bool { is_dispatch_va(va) }
+
+/// Return `true` iff COM vtable slot `vslot` reads `f64` from `xmm1..xmm3`.
+/// Covers all `14` XMM-taking COM methods (zero primary exports, zero returns).
+pub fn vtable_slot_uses_xmm(vslot: u32) -> bool {
+    let s = vslot.to_u64()
+    s == VT_PIN_BASE + 17u64            // IPin::NewSegment (xmm3)
+        || s == VT_FG_SEEKING_BASE + 17u64  // IMediaSeeking::SetRate (xmm1)
+        || s == VT_FG_POSITION_BASE + 8u64  // IMediaPosition::put_CurrentPosition (xmm1)
+        || s == VT_FG_POSITION_BASE + 11u64 // IMediaPosition::put_StopTime (xmm1)
+        || s == VT_FG_POSITION_BASE + 13u64 // IMediaPosition::put_PrerollTime (xmm1)
+        || s == VT_FG_POSITION_BASE + 14u64 // IMediaPosition::put_Rate (xmm1)
+        || s == VT_DVD_CTRL2_BASE + 13u64   // IDvdControl2::PlayForwards (xmm1)
+        || s == VT_DVD_CTRL2_BASE + 14u64   // IDvdControl2::PlayBackwards (xmm1)
+        || s == VT_MEDIA_DET_BASE + 13u64   // IMediaDet::GetBitmapBits (xmm1)
+        || s == VT_MEDIA_DET_BASE + 14u64   // IMediaDet::WriteBitmapBits (xmm1)
+        || s == VT_MEDIA_DET_BASE + 18u64   // IMediaDet::EnterBitmapGrabMode (xmm1)
+        || s == VT_TIMELINE_OBJ_BASE + 8u64 // IAMTimelineObj::SetStartStop2 (xmm1, xmm2)
+        || s == VT_TIMELINE_OBJ_BASE + 34u64 // IAMTimelineObj::SetDirtyRange2 (xmm1, xmm2)
+        || s == VT_TIMELINE_BASE + 18u64    // IAMTimeline::SetDefaultFPS (xmm1)
+}
+
+/// Return `true` iff default-band synthetic VA `va` reads `xmm1..xmm3`.
+pub fn va_uses_xmm(va: u64) -> bool {
+    match vtable_slot_from_va(va) {
+        .Some(vslot) => vtable_slot_uses_xmm(vslot)
+        .None => false
+    }
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    name: str,
+) -> bool {
+    if !reg.contains_direct(dll, .Name(name.clone())) { return false }
+    match (try reg.resolve_detailed(dll, .Name(name.clone()))) {
+        .Ok(res) => res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+/// Validate `(base, stride)` and register all `40` concrete `FnPtr` exports
+/// across the 11 DLLs into `reg`. Preserves existing 0-hop `.FnPtr`/`.DataPtr`
+/// entries while upgrading `.WineStub`/`.Forward`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let inserted: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        let va = base + i * stride
+        if !has_direct_concrete(reg, e.0, e.1) {
+            reg.register_export(e.0, .Name(e.1.clone()), .FnPtr(va))
+            inserted += 1u64
+        }
+    }
+    inserted
+}
+
+/// Register all `40` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified IClassFactory for all 7 COM DLLs
+// ---------------------------------------------------------------------------
+
+priv fn create_class_factory(
+    mut state: DshowVfw1State,
+    dll_kind: u32,
+    class_id: u32,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY {
+        return E_NOINTERFACE
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_CF, id, [VT_CLASS_FACTORY_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.cfs.insert(id, CfObj { refs: 1u32, base_va, dll_kind, class_id })
+    if dll_kind == CFDLL_L3CODECX {
+        state.l3_active_objects = sat_add32(state.l3_active_objects, 1u32)
+    }
+    if write_out_u64(ppv, base_va) != S_OK {
+        let _ = cf_release_by_id(mut state, id)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn cf_release_by_id(mut state: DshowVfw1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cf) = state.cfs.lookup(id) else { return 0u32 }
+    if cf.refs <= 1u32 {
+        let _ = state.cfs.remove(id)
+        if cf.dll_kind == CFDLL_L3CODECX {
+            state.l3_active_objects = sat_sub32(state.l3_active_objects, 1u32)
+        }
+        free_com_faces(mut state, cf.base_va, 1u64)
+        0u32
+    } else {
+        let next = cf.refs - 1u32
+        state.cfs.insert(id, CfObj { refs: next, base_va: cf.base_va, dll_kind: cf.dll_kind, class_id: cf.class_id })
+        next
+    }
+}
+
+priv fn dispatch_cf(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CF, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 3u64 {
+            write_null_out(a.r9)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+                if state.cfs.lookup(id) is .Some(cf) {
+                    state.cfs.insert(id, CfObj { refs: sat_add32(cf.refs, 1u32), base_va: cf.base_va, dll_kind: cf.dll_kind, class_id: cf.class_id })
+                    return hr_ret(write_out_u64(a.r8, cf.base_va))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(cf) = state.cfs.lookup(id) else { return 0u64 }
+            let next = sat_add32(cf.refs, 1u32)
+            state.cfs.insert(id, CfObj { refs: next, base_va: cf.base_va, dll_kind: cf.dll_kind, class_id: cf.class_id })
+            next.to_u64()
+        }
+        2u64 => cf_release_by_id(mut state, id).to_u64()
+        3u64 => {
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            let .Some(iid) = read_guid_opt(a.r8) else { return hr_ret(E_POINTER) }
+            let .Some(cf) = state.cfs.lookup(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(instantiate_by_dll_class(mut state, cf.dll_kind, cf.class_id, iid, a.r9))
+        }
+        4u64 => {
+            if state.cfs.lookup(id) is .Some(cf) {
+                if cf.dll_kind == CFDLL_L3CODECX {
+                    if low_i32(a.rdx) != 0i32 {
+                        state.l3_server_locks = sat_add32(state.l3_server_locks, 1u32)
+                    } else {
+                        state.l3_server_locks = sat_sub32(state.l3_server_locks, 1u32)
+                    }
+                }
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary export, thunk, and synthetic COM vtable dispatch
+// ---------------------------------------------------------------------------
+
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DshowVfw1Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: DshowVfw1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    match id {
+        // amstream.dll
+        0u32 => .Some(hr_ret(S_FALSE))
+        1u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_AMSTREAM, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(hr_ret(S_OK))
+        3u32 => .Some(hr_ret(S_OK))
+        // avicap32.dll
+        4u32 => .Some(avicap_create_capture_window_a(mut state, a))
+        5u32 => .Some(avicap_create_capture_window_w(mut state, a))
+        6u32 => .Some(avicap_get_driver_desc_a(low_u16(a.rcx), a.rdx, low_i32(a.r8), a.r9, low_i32(a.arg(4u64))))
+        7u32 => .Some(avicap_get_driver_desc_w(low_u16(a.rcx), a.rdx, low_i32(a.r8), a.r9, low_i32(a.arg(4u64))))
+        // devenum.dll
+        8u32 => .Some(hr_ret(S_FALSE))
+        9u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_DEVENUM, a.rcx, a.rdx, a.r8)))
+        10u32 => .Some(hr_ret(S_OK))
+        11u32 => .Some(hr_ret(S_OK))
+        // iccvid.dll
+        12u32 => .Some(iccvid_driver_proc(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9.cast_signed(), a.arg(4u64).cast_signed()).cast_unsigned())
+        // l3codecx_ax.dll
+        13u32 => .Some(hr_ret(l3codecx_can_unload_now(state)))
+        14u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_L3CODECX, a.rcx, a.rdx, a.r8)))
+        15u32 => .Some(hr_ret(S_OK))
+        16u32 => .Some(hr_ret(S_OK))
+        // mcicda.dll
+        17u32 => .Some(mcicda_driver_proc(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        // mciseq.dll
+        18u32 => .Some(mciseq_driver_proc(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        // qasf.dll
+        19u32 => .Some(hr_ret(S_FALSE))
+        20u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_QASF, a.rcx, a.rdx, a.r8)))
+        21u32 => .Some(hr_ret(S_OK))
+        22u32 => .Some(hr_ret(S_OK))
+        // qdvd.dll
+        23u32 => .Some(hr_ret(S_FALSE))
+        24u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_QDVD, a.rcx, a.rdx, a.r8)))
+        25u32 => .Some(hr_ret(S_OK))
+        26u32 => .Some(hr_ret(S_OK))
+        // qedit.dll
+        27u32 => .Some(hr_ret(S_FALSE))
+        28u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_QEDIT, a.rcx, a.rdx, a.r8)))
+        29u32 => .Some(hr_ret(S_OK))
+        30u32 => .Some(hr_ret(S_OK))
+        // quartz.dll
+        31u32 => .Some(quartz_am_get_error_text_a(low_i32(a.rcx), a.rdx, low_u32(a.r8)).to_u64())
+        32u32 => .Some(quartz_am_get_error_text_w(low_i32(a.rcx), a.rdx, low_u32(a.r8)).to_u64())
+        33u32 => .Some(quartz_amp_factor_to_db(low_i32(a.rcx)).cast_unsigned().to_u64())
+        34u32 => .Some(quartz_db_to_amp_factor(low_i32(a.rcx)).cast_unsigned().to_u64())
+        35u32 => .Some(hr_ret(S_FALSE))
+        36u32 => .Some(hr_ret(dll_get_class_object_for_dll(mut state, CFDLL_QUARTZ, a.rcx, a.rdx, a.r8)))
+        37u32 => .Some(hr_ret(S_OK))
+        38u32 => .Some(hr_ret(S_OK))
+        39u32 => {
+            quartz_get_proxy_dll_info(mut state, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch primary export slot ID under fail-closed `DshowVfw1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: DshowVfw1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DshowVfw1Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+priv fn dispatch_thunk_id(
+    mut state: DshowVfw1State,
+    thunk_id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    match thunk_id {
+        THUNK_ID_AVICAP_WNDPROC => .Some(avicap_wndproc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vtable_slot_hi(
+    mut state: DshowVfw1State,
+    s: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if s < VT_MONIKER_BASE { return .Some(dispatch_prop_bag(mut state, s - VT_PROP_BAG_BASE, a)) }
+    if s < VT_ENUM_MONIKER_BASE { return .Some(dispatch_moniker(mut state, s - VT_MONIKER_BASE, a)) }
+    if s < VT_CREATE_DEV_ENUM_BASE { return .Some(dispatch_enum_moniker(mut state, s - VT_ENUM_MONIKER_BASE, a)) }
+    if s < VT_PARSE_DISP_NAME_BASE { return .Some(dispatch_create_dev_enum(mut state, s - VT_CREATE_DEV_ENUM_BASE, a)) }
+    if s < VT_AUDIO_DATA_BASE { return .Some(dispatch_parse_disp_name(mut state, s - VT_PARSE_DISP_NAME_BASE, a)) }
+    if s < VT_STREAM_SAMPLE_BASE { return .Some(dispatch_audio_data(mut state, s - VT_AUDIO_DATA_BASE, a)) }
+    if s < VT_AM_MEDIA_STREAM_BASE { return .Some(dispatch_stream_sample(mut state, s - VT_STREAM_SAMPLE_BASE, a)) }
+    if s < VT_DD_MEDIA_STREAM_BASE { return .Some(dispatch_am_media_stream(mut state, s - VT_AM_MEDIA_STREAM_BASE, a)) }
+    if s < VT_AU_MEDIA_STREAM_BASE { return .Some(dispatch_dd_media_stream(mut state, s - VT_DD_MEDIA_STREAM_BASE, a)) }
+    if s < VT_MEDIA_STREAM_FLT_BASE { return .Some(dispatch_au_media_stream(mut state, s - VT_AU_MEDIA_STREAM_BASE, a)) }
+    if s < VT_MM_STREAM_BASE { return .Some(dispatch_media_stream_filter(mut state, s - VT_MEDIA_STREAM_FLT_BASE, a)) }
+    if s < VT_DMO_WRAPPER_BASE { return .Some(dispatch_mm_stream(mut state, s - VT_MM_STREAM_BASE, a)) }
+    if s < VT_DVD_CTRL2_BASE { return .Some(dispatch_dmo_wrapper(mut state, s - VT_DMO_WRAPPER_BASE, a)) }
+    if s < VT_DVD_INFO2_BASE { return .Some(dispatch_dvd_ctrl2(mut state, s - VT_DVD_CTRL2_BASE, a)) }
+    if s < VT_DVD_GRAPH_BASE { return .Some(dispatch_dvd_info2(mut state, s - VT_DVD_INFO2_BASE, a)) }
+    if s < VT_SAMPLE_GRABBER_BASE { return .Some(dispatch_dvd_graph(mut state, s - VT_DVD_GRAPH_BASE, a)) }
+    if s < VT_MEDIA_DET_BASE { return .Some(dispatch_sample_grabber(mut state, s - VT_SAMPLE_GRABBER_BASE, a)) }
+    if s < VT_TIMELINE_OBJ_BASE { return .Some(dispatch_media_det(mut state, s - VT_MEDIA_DET_BASE, a)) }
+    if s < VT_TIMELINE_BASE { return .Some(dispatch_timeline_obj(mut state, s - VT_TIMELINE_OBJ_BASE, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_timeline(mut state, s - VT_TIMELINE_BASE, a)) }
+    .None
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: DshowVfw1State,
+    vslot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    let s = vslot.to_u64()
+    if s < VT_SYS_CLOCK_BASE { return .Some(dispatch_cf(mut state, s - VT_CLASS_FACTORY_BASE, a)) }
+    if s < VT_MEDIA_SAMPLE_BASE { return .Some(dispatch_sys_clock(mut state, s - VT_SYS_CLOCK_BASE, a)) }
+    if s < VT_MEM_ALLOCATOR_BASE { return .Some(dispatch_media_sample(mut state, s - VT_MEDIA_SAMPLE_BASE, a)) }
+    if s < VT_ENUM_MT_BASE { return .Some(dispatch_mem_allocator(mut state, s - VT_MEM_ALLOCATOR_BASE, a)) }
+    if s < VT_ENUM_FILTERS_BASE { return .Some(dispatch_enum_mt(mut state, s - VT_ENUM_MT_BASE, a)) }
+    if s < VT_ENUM_PINS_BASE { return .Some(dispatch_enum_filters(mut state, s - VT_ENUM_FILTERS_BASE, a)) }
+    if s < VT_PIN_BASE { return .Some(dispatch_enum_pins(mut state, s - VT_ENUM_PINS_BASE, a)) }
+    if s < VT_ASYNC_READER_BASE { return .Some(dispatch_pin(mut state, s - VT_PIN_BASE, a)) }
+    if s < VT_BASE_FILTER_BASE { return .Some(dispatch_async_reader(mut state, s - VT_ASYNC_READER_BASE, a)) }
+    if s < VT_FILE_SOURCE_BASE { return .Some(dispatch_base_filter(mut state, s - VT_BASE_FILTER_BASE, a)) }
+    if s < VT_MISC_FLAGS_BASE { return .Some(dispatch_file_source(mut state, s - VT_FILE_SOURCE_BASE, a)) }
+    if s < VT_FILTER_MAPPER2_BASE { return .Some(dispatch_misc_flags(mut state, s - VT_MISC_FLAGS_BASE, a)) }
+    if s < VT_FILTER_MAPPER1_BASE { return .Some(dispatch_filter_mapper2(mut state, s - VT_FILTER_MAPPER2_BASE, a)) }
+    if s < VT_SEEKING_PASSTHRU_BASE { return .Some(dispatch_filter_mapper1(mut state, s - VT_FILTER_MAPPER1_BASE, a)) }
+    if s < VT_FG_GRAPH_BASE { return .Some(dispatch_seeking_passthru(mut state, s - VT_SEEKING_PASSTHRU_BASE, a)) }
+    if s < VT_FG_CONTROL_BASE { return .Some(dispatch_fg_graph(mut state, s - VT_FG_GRAPH_BASE, a)) }
+    if s < VT_FG_SEEKING_BASE { return .Some(dispatch_fg_control(mut state, s - VT_FG_CONTROL_BASE, a)) }
+    if s < VT_FG_POSITION_BASE { return .Some(dispatch_fg_seeking(mut state, s - VT_FG_SEEKING_BASE, a)) }
+    if s < VT_FG_EVENT_BASE { return .Some(dispatch_fg_position(mut state, s - VT_FG_POSITION_BASE, a)) }
+    if s < VT_FG_AUDIO_BASE { return .Some(dispatch_fg_event(mut state, s - VT_FG_EVENT_BASE, a)) }
+    if s < VT_FG_VIDEO_BASE { return .Some(dispatch_fg_audio(mut state, s - VT_FG_AUDIO_BASE, a)) }
+    if s < VT_FG_WINDOW_BASE { return .Some(dispatch_fg_video(mut state, s - VT_FG_VIDEO_BASE, a)) }
+    if s < VT_FG_MEDIA_FLT_BASE { return .Some(dispatch_fg_window(mut state, s - VT_FG_WINDOW_BASE, a)) }
+    if s < VT_FG_FRAME_STEP_BASE { return .Some(dispatch_fg_media_flt(mut state, s - VT_FG_MEDIA_FLT_BASE, a)) }
+    if s < VT_PROP_BAG_BASE { return .Some(dispatch_fg_frame_step(mut state, s - VT_FG_FRAME_STEP_BASE, a)) }
+    dispatch_vtable_slot_hi(mut state, s, a)
+}
+
+/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`.
+pub fn dispatch_va_at_with_host(
+    mut state: DshowVfw1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if thunk_id_from_va_at(base, stride, va) is .Some(tid) {
+        return dispatch_thunk_id(mut state, tid, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot(mut state, vslot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if thunk_id_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(tid) {
+            return dispatch_thunk_id(mut state, tid, a)
+        }
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot(mut state, vslot, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` under fail-closed `DshowVfw1Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: DshowVfw1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DshowVfw1Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch in the default band with active `DshowVfw1Host`.
+pub fn dispatch_va_with_host(
+    mut state: DshowVfw1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch in the default band under fail-closed `DshowVfw1Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: DshowVfw1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DshowVfw1Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut state: DshowVfw1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+pub fn dispatch_token(
+    mut state: DshowVfw1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Dispatch `va` directly from `win32_abi_core.Context` (including `xmm0..xmm3`),
+/// storing the integer/HRESULT return into `ctx.gpr[RAX]`.
+pub fn dispatch_context_with_host(
+    mut state: DshowVfw1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(rax) = dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` from `win32_abi_core.Context` under `DshowVfw1Host.Unavailable`.
+pub fn dispatch_context(
+    mut state: DshowVfw1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { DshowVfw1Host.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}
+
+/// Dispatch an export by `(dll, name)` under `DshowVfw1Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: DshowVfw1State,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_va(mut state, DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE, a)
+}

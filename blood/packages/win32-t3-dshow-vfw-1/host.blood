@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Host service boundary for `win32_t3_dshow_vfw_1` (Wave W5 slot `0x97`).
+
+/// Decoupled host service bridging `win32_t3_dshow_vfw_1` to `port-runner`,
+/// `ole32` (`CoTaskMem*`), `oleaut32` (`SysAllocString`/`SysFreeString`),
+/// `kernel32` (events, semaphores, waits, `CloseHandle`), `user32`
+/// (`RegisterClassExW`, `CreateWindowExW`, `DefWindowProcW`), `win32-rpcrt4-core`
+/// (`NdrDllGetClassObject`), the VFS, and sibling `win32-t3-dshow-vfw-2` (`0x98`,
+/// `msvfw32` VCM `ICLocate`/`ICSendMessage`/`ICClose` and `qcap` activation).
+///
+/// The default `DshowVfw1Host.Unavailable` layer fails closed without faking
+/// success. `task_alloc` and `sys_alloc_string` return `.None` when unavailable
+/// (falling back to the owned `DshowVfw1State` heap, tracked for `try_free_alloc`
+/// and released on `.destroy()`); returning `.Some(0)` from a wired host injects
+/// a real `E_OUTOFMEMORY` without fallback.
+namespace win32_t3_dshow_vfw_1
+
+/// External runtime service consumed by `win32_t3_dshow_vfw_1`.
+pub service DshowVfw1Host default DshowVfw1Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing, code validation, and outbound Win64 dispatch
+    // -----------------------------------------------------------------------
+
+    /// Probe whether `[addr, addr + len)` is accessible for read (`write=false`)
+    /// or write (`write=true`). `.None` means host probing is unavailable.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Verify whether `addr` is a valid callable guest/thunk code pointer.
+    fn is_code_ptr(addr: u64) -> Option<bool>
+
+    /// Invoke an external Win64 callable VA with up to 8 integer/pointer args.
+    /// Internal COM objects self-dispatch without calling this hook.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // CoTaskMem & BSTR allocators (`ole32` / `oleaut32`)
+    // -----------------------------------------------------------------------
+
+    /// `CoTaskMemAlloc`. `.None` uses local heap fallback; `.Some(0)` injects OOM.
+    fn task_alloc(bytes: u64) -> Option<u64>
+    /// `CoTaskMemFree`. Returns `true` if freed by the host allocator.
+    fn task_free(ptr: u64) -> bool
+    /// `SysAllocString`. `.None` uses local heap fallback; `.Some(0)` injects OOM.
+    fn sys_alloc_string(text: str) -> Option<u64>
+    /// `SysFreeString`. Returns `true` if freed by the host allocator.
+    fn sys_free_string(bstr: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // Win32 synchronization (`kernel32`)
+    // -----------------------------------------------------------------------
+
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64
+    fn set_event(handle: u64) -> bool
+    fn reset_event(handle: u64) -> bool
+    fn release_semaphore(handle: u64, count: i32) -> bool
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn close_handle(handle: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // Monotonic clock & optional `IReferenceClock` advise timer wakeup
+    // -----------------------------------------------------------------------
+
+    /// Monotonic time in 100ns ticks (`.None` falls back to `cntvct_ordered`).
+    fn monotonic_100ns() -> Option<i64>
+    /// Optional host timer schedule hint for `AdviseTime`/`AdvisePeriodic`.
+    /// When `false`, entries remain queued and fire on `pump_clock_advises`.
+    fn schedule_advise(cookie: u64, handle: u64, due_time_100ns: i64, period_100ns: i64) -> bool
+    /// Cancel a previously scheduled advise cookie.
+    fn cancel_advise(cookie: u64)
+
+    // -----------------------------------------------------------------------
+    // Guest VFS file I/O
+    // -----------------------------------------------------------------------
+
+    /// True if `win_path` exists (file or directory; `qdvd::RenderDvdVideoVolume`).
+    fn file_exists(win_path: str) -> bool
+    /// True if `win_path` is a regular file.
+    fn file_is_regular(win_path: str) -> bool
+    /// File byte length for `win_path`, or `.None` if absent/inaccessible.
+    fn file_size(win_path: str) -> Option<u64>
+    /// Read up to `max_len` bytes from `win_path` starting at `offset`.
+    fn file_read_at(win_path: str, offset: u64, max_len: u64) -> Option<Vec<u8>>
+    /// Write `data` to `win_path` (host must enforce protected-path denial).
+    fn file_write_all(win_path: str, data: [u8]) -> bool
+
+    // -----------------------------------------------------------------------
+    // Windowing (`avicap32` -> `user32`)
+    // -----------------------------------------------------------------------
+
+    fn register_capture_class(class_name: str, wndproc_va: u64, bg_brush: u64) -> bool
+    fn create_window_ex_w(
+        class_name: str,
+        title: Option<str>,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu_or_id: u64,
+    ) -> u64
+    fn def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64
+
+    // -----------------------------------------------------------------------
+    // RPC proxy/stub (`quartz` `GetProxyDllInfo` -> `win32-rpcrt4-core`)
+    // -----------------------------------------------------------------------
+
+    fn ndr_dll_get_class_object(
+        clsid_va: u64,
+        iid_va: u64,
+        out_va: u64,
+        proxy_file_list_va: u64,
+        proxy_clsid_va: u64,
+        factory_va: u64,
+    ) -> i32
+
+    // -----------------------------------------------------------------------
+    // Sibling `win32-t3-dshow-vfw-2` (`0x98`) bridges (`msvfw32` VCM, `qcap`)
+    // -----------------------------------------------------------------------
+
+    fn ic_locate(fcc_type: u32, fcc_handler: u32, lpbi_in: u64, lpbi_out: u64, flags: u16) -> u64
+    fn ic_send_message(hic: u64, msg: u32, dw1: u64, dw2: u64) -> i64
+    fn ic_close(hic: u64) -> i64
+    fn co_create_external(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> HostPtrResult
+}
+
+/// Fail-closed default `DshowVfw1Host` layer used by `dispatch_va`.
+pub layer DshowVfw1Host.Unavailable: DshowVfw1Host {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn task_alloc(_b: u64) -> Option<u64> { .None }
+    fn task_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> Option<u64> { .None }
+    fn sys_free_string(_b: u64) -> bool { false }
+
+    fn create_event(_m: bool, _i: bool) -> u64 { 0u64 }
+    fn set_event(_h: u64) -> bool { false }
+    fn reset_event(_h: u64) -> bool { false }
+    fn release_semaphore(_h: u64, _c: i32) -> bool { false }
+    fn wait_for_single_object(_h: u64, _t: u32) -> u32 { WAIT_FAILED }
+    fn close_handle(_h: u64) -> bool { false }
+
+    fn monotonic_100ns() -> Option<i64> { .None }
+    fn schedule_advise(_c: u64, _h: u64, _d: i64, _p: i64) -> bool { false }
+    fn cancel_advise(_c: u64) {}
+
+    fn file_exists(_p: str) -> bool { false }
+    fn file_is_regular(_p: str) -> bool { false }
+    fn file_size(_p: str) -> Option<u64> { .None }
+    fn file_read_at(_p: str, _o: u64, _m: u64) -> Option<Vec<u8>> { .None }
+    fn file_write_all(_p: str, _d: [u8]) -> bool { false }
+
+    fn register_capture_class(_c: str, _w: u64, _b: u64) -> bool { false }
+    fn create_window_ex_w(
+        _c: str, _t: Option<str>, _s: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _p: u64, _m: u64,
+    ) -> u64 { 0u64 }
+    fn def_window_proc_w(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+
+    fn ndr_dll_get_class_object(
+        _c: u64, _i: u64, _o: u64, _f: u64, _pc: u64, _fac: u64,
+    ) -> i32 { E_NOTIMPL }
+
+    fn ic_locate(_ft: u32, _fh: u32, _bi: u64, _bo: u64, _fl: u16) -> u64 { 0u64 }
+    fn ic_send_message(_h: u64, _m: u32, _d1: u64, _d2: u64) -> i64 { -1 }
+    fn ic_close(_h: u64) -> i64 { 0 }
+    fn co_create_external(_c: port_bytes.Guid, _i: port_bytes.Guid) -> HostPtrResult {
+        HostPtrResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 }
+    }
+}

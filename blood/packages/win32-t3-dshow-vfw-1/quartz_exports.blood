@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz.rs, quartz/proxy.rs, and l3codecx_ax.rs.
+// Adapted from Wine 11.23 dlls/quartz/, dlls/l3codecx.ax/, and Wine 12.0-rc2
+// dlls/quartz/{quartz_strmif.idl,main.c,Makefile.in}, include/rpcproxy.h and
+// dlls/rpcrt4/cpsf.c. Copyright 2002 Lionel Ulmer, 2009 Alexandre Julliard,
+// 2001 Ove Kaaven and TransGaming Technologies, 2024 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `quartz.dll` primary exports (`AMGetErrorTextA/W`, `AmpFactorToDB`,
+/// `DBToAmpFactor`, `GetProxyDllInfo`, `DllGetClassObject`), `l3codecx_ax.dll`
+/// `DllCanUnloadNow` / filter factory, and unified cross-DLL `create_instance`.
+namespace win32_t3_dshow_vfw_1
+
+// ---------------------------------------------------------------------------
+// Quartz class IDs (1..=23)
+// ---------------------------------------------------------------------------
+
+priv const QC_SYSTEM_CLOCK: u32 = 1u32
+priv const QC_FILTER_GRAPH: u32 = 2u32
+priv const QC_FILTER_GRAPH_NO_THREAD: u32 = 3u32
+priv const QC_ASYNC_READER: u32 = 4u32
+priv const QC_MEMORY_ALLOCATOR: u32 = 5u32
+priv const QC_FILTER_MAPPER: u32 = 6u32
+priv const QC_FILTER_MAPPER2: u32 = 7u32
+priv const QC_SEEKING_PASSTHRU: u32 = 8u32
+priv const QC_VIDEO_RENDERER: u32 = 9u32
+priv const QC_VIDEO_RENDERER_DEFAULT: u32 = 10u32
+priv const QC_VMR: u32 = 11u32
+priv const QC_VMR9: u32 = 12u32
+priv const QC_ALLOC_PRESENTER: u32 = 13u32
+priv const QC_DSOUND_RENDER: u32 = 14u32
+priv const QC_AUDIO_RENDER: u32 = 15u32
+priv const QC_AVI_SPLITTER: u32 = 16u32
+priv const QC_AVI_DEC: u32 = 17u32
+priv const QC_MPEG1_SPLITTER: u32 = 18u32
+priv const QC_WAVE_PARSER: u32 = 19u32
+priv const QC_ACM_WRAPPER: u32 = 20u32
+priv const QC_COLOUR: u32 = 21u32
+priv const QC_MPEG_AUDIO_CODEC: u32 = 22u32
+priv const QC_MPEG_VIDEO_CODEC: u32 = 23u32
+
+priv fn classify_quartz_clsid(clsid: port_bytes.Guid) -> u32 {
+    if clsid == CLSID_SYSTEM_CLOCK { return QC_SYSTEM_CLOCK }
+    if clsid == CLSID_FILTER_GRAPH { return QC_FILTER_GRAPH }
+    if clsid == CLSID_FILTER_GRAPH_NO_THREAD { return QC_FILTER_GRAPH_NO_THREAD }
+    if clsid == CLSID_ASYNC_READER { return QC_ASYNC_READER }
+    if clsid == CLSID_MEMORY_ALLOCATOR { return QC_MEMORY_ALLOCATOR }
+    if clsid == CLSID_FILTER_MAPPER { return QC_FILTER_MAPPER }
+    if clsid == CLSID_FILTER_MAPPER2 { return QC_FILTER_MAPPER2 }
+    if clsid == CLSID_SEEKING_PASSTHRU { return QC_SEEKING_PASSTHRU }
+    if clsid == CLSID_VIDEO_RENDERER { return QC_VIDEO_RENDERER }
+    if clsid == CLSID_VIDEO_RENDERER_DEFAULT { return QC_VIDEO_RENDERER_DEFAULT }
+    if clsid == CLSID_VIDEO_MIXING_RENDERER { return QC_VMR }
+    if clsid == CLSID_VIDEO_MIXING_RENDERER9 { return QC_VMR9 }
+    if clsid == CLSID_ALLOC_PRESENTER { return QC_ALLOC_PRESENTER }
+    if clsid == CLSID_DSOUND_RENDER { return QC_DSOUND_RENDER }
+    if clsid == CLSID_AUDIO_RENDER { return QC_AUDIO_RENDER }
+    if clsid == CLSID_AVI_SPLITTER { return QC_AVI_SPLITTER }
+    if clsid == CLSID_AVI_DEC { return QC_AVI_DEC }
+    if clsid == CLSID_MPEG1_SPLITTER { return QC_MPEG1_SPLITTER }
+    if clsid == CLSID_WAVE_PARSER { return QC_WAVE_PARSER }
+    if clsid == CLSID_ACM_WRAPPER { return QC_ACM_WRAPPER }
+    if clsid == CLSID_COLOUR { return QC_COLOUR }
+    if clsid == CLSID_CMPEG_AUDIO_CODEC { return QC_MPEG_AUDIO_CODEC }
+    if clsid == CLSID_CMPEG_VIDEO_CODEC { return QC_MPEG_VIDEO_CODEC }
+    0u32
+}
+
+priv fn instantiate_quartz(
+    mut state: DshowVfw1State,
+    cid: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let rf = 1u32 // AM_FILTER_MISC_FLAGS_IS_RENDERER
+    match cid {
+        QC_SYSTEM_CLOCK => create_system_clock(mut state, iid, out_va)
+        QC_FILTER_GRAPH => create_filter_graph(mut state, CLSID_FILTER_GRAPH, iid, out_va)
+        QC_FILTER_GRAPH_NO_THREAD => create_filter_graph(mut state, CLSID_FILTER_GRAPH_NO_THREAD, iid, out_va)
+        QC_ASYNC_READER => create_async_reader(mut state, iid, out_va)
+        QC_MEMORY_ALLOCATOR => create_memory_allocator(mut state, iid, out_va)
+        QC_FILTER_MAPPER | QC_FILTER_MAPPER2 => create_filter_mapper(mut state, iid, out_va)
+        QC_SEEKING_PASSTHRU => create_seeking_passthru(mut state, iid, out_va)
+        QC_VIDEO_RENDERER => create_standard_filter(mut state, CLSID_VIDEO_RENDERER, "Video Renderer", [("In", PINDIR_INPUT)], rf, iid, out_va)
+        QC_VIDEO_RENDERER_DEFAULT => create_standard_filter(mut state, CLSID_VIDEO_RENDERER_DEFAULT, "Video Renderer", [("VMR Input0", PINDIR_INPUT)], rf, iid, out_va)
+        QC_VMR => create_standard_filter(mut state, CLSID_VIDEO_MIXING_RENDERER, "Video Mixing Renderer", [("VMR Input0", PINDIR_INPUT)], rf, iid, out_va)
+        QC_VMR9 => create_standard_filter(mut state, CLSID_VIDEO_MIXING_RENDERER9, "Video Mixing Renderer 9", [("VMR Input0", PINDIR_INPUT)], rf, iid, out_va)
+        QC_ALLOC_PRESENTER => create_standard_filter(mut state, CLSID_ALLOC_PRESENTER, "VMR7 Allocator Presenter", [], 0u32, iid, out_va)
+        QC_DSOUND_RENDER => create_standard_filter(mut state, CLSID_DSOUND_RENDER, "Default DirectSound Device", [("Audio Input pin (rendered)", PINDIR_INPUT)], rf, iid, out_va)
+        QC_AUDIO_RENDER => create_standard_filter(mut state, CLSID_AUDIO_RENDER, "Default WaveOut Device", [("Audio Input pin (rendered)", PINDIR_INPUT)], rf, iid, out_va)
+        QC_AVI_SPLITTER => create_standard_filter(mut state, CLSID_AVI_SPLITTER, "AVI Splitter", [("input pin", PINDIR_INPUT), ("Stream 00", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_AVI_DEC => create_standard_filter(mut state, CLSID_AVI_DEC, "AVI Decompressor", [("XForm In", PINDIR_INPUT), ("XForm Out", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_MPEG1_SPLITTER => create_standard_filter(mut state, CLSID_MPEG1_SPLITTER, "MPEG-I Stream Splitter", [("Input", PINDIR_INPUT), ("Video", PINDIR_OUTPUT), ("Audio", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_WAVE_PARSER => create_standard_filter(mut state, CLSID_WAVE_PARSER, "Wave Parser", [("input pin", PINDIR_INPUT), ("output", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_ACM_WRAPPER => create_standard_filter(mut state, CLSID_ACM_WRAPPER, "ACM Wrapper", [("In", PINDIR_INPUT), ("Out", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_COLOUR => create_standard_filter(mut state, CLSID_COLOUR, "Color Space Converter", [("Input", PINDIR_INPUT), ("XForm Out", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_MPEG_AUDIO_CODEC => create_standard_filter(mut state, CLSID_CMPEG_AUDIO_CODEC, "MPEG Audio Decoder", [("XForm In", PINDIR_INPUT), ("XForm Out", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        QC_MPEG_VIDEO_CODEC => create_standard_filter(mut state, CLSID_CMPEG_VIDEO_CODEC, "MPEG Video Decoder", [("XForm In", PINDIR_INPUT), ("XForm Out", PINDIR_OUTPUT)], 0u32, iid, out_va)
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+priv fn classify_for_dll(dll_kind: u32, clsid: port_bytes.Guid) -> u32 {
+    match dll_kind {
+        CFDLL_AMSTREAM => classify_amstream_clsid(clsid)
+        CFDLL_DEVENUM => classify_devenum_clsid(clsid)
+        CFDLL_L3CODECX => if clsid == CLSID_MPEG_LAYER3_DECODER { 1u32 } else { 0u32 }
+        CFDLL_QASF => classify_qasf_clsid(clsid)
+        CFDLL_QDVD => classify_qdvd_clsid(clsid)
+        CFDLL_QEDIT => classify_qedit_clsid(clsid)
+        CFDLL_QUARTZ => classify_quartz_clsid(clsid)
+        _ => 0u32
+    }
+}
+
+priv fn instantiate_by_dll_class(
+    mut state: DshowVfw1State,
+    dll_kind: u32,
+    class_id: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match dll_kind {
+        CFDLL_AMSTREAM => instantiate_amstream(mut state, class_id, iid, out_va)
+        CFDLL_DEVENUM => instantiate_devenum(mut state, class_id, iid, out_va)
+        CFDLL_L3CODECX => create_l3_mp3_filter(mut state, iid, out_va)
+        CFDLL_QASF => instantiate_qasf(mut state, class_id, iid, out_va)
+        CFDLL_QDVD => instantiate_qdvd(mut state, class_id, iid, out_va)
+        CFDLL_QEDIT => instantiate_qedit(mut state, class_id, iid, out_va)
+        CFDLL_QUARTZ => instantiate_quartz(mut state, class_id, iid, out_va)
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+priv fn dll_get_class_object_for_dll(
+    mut state: DshowVfw1State,
+    dll_kind: u32,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let bad_guid_hr = if dll_kind == CFDLL_L3CODECX { E_POINTER } else { E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(rclsid_va) else { return bad_guid_hr }
+    let .Some(iid) = read_guid_opt(riid_va) else { return bad_guid_hr }
+    if dll_kind == CFDLL_QUARTZ && clsid == CLSID_QUARTZ_PS_FACTORY {
+        return quartz_proxy_class_object(mut state, rclsid_va, riid_va, ppv_va)
+    }
+    let cid = classify_for_dll(dll_kind, clsid)
+    if cid == 0u32 { return CLASS_E_CLASSNOTAVAILABLE }
+    create_class_factory(mut state, dll_kind, cid, iid, ppv_va)
+}
+
+/// Cross-slice COM activation entry point for `ole32!CoCreateInstance` and
+/// sibling `win32-t3-dshow-vfw-2` (`0x98`). Returns `.None` if `clsid` is not
+/// owned by any of the 7 COM DLLs in this slice.
+pub fn create_instance(
+    mut state: DshowVfw1State,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    let dlls: [u32; 7] = [
+        CFDLL_QUARTZ, CFDLL_DEVENUM, CFDLL_QEDIT, CFDLL_QASF,
+        CFDLL_QDVD, CFDLL_AMSTREAM, CFDLL_L3CODECX,
+    ]
+    for i in 0u64..7u64 {
+        let dk = dlls[i]
+        let cid = classify_for_dll(dk, clsid)
+        if cid != 0u32 {
+            if out_va == 0u64 { return .Some(E_POINTER) }
+            write_null_out(out_va)
+            if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+            return .Some(instantiate_by_dll_class(mut state, dk, cid, iid, out_va))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `quartz!GetProxyDllInfo` & `proxy_class_object`
+// ---------------------------------------------------------------------------
+
+/// `void GetProxyDllInfo(const ProxyFileInfo ***files, const CLSID **clsid)`.
+pub fn quartz_get_proxy_dll_info(
+    mut state: DshowVfw1State,
+    files_out_va: u64,
+    clsid_out_va: u64,
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed || !ensure_static_page(mut state) { return }
+    if files_out_va != 0u64 && writable_ptr(files_out_va, 8u64) {
+        guest_wr_u64(files_out_va, proxy_files_va(state))
+    }
+    if clsid_out_va != 0u64 && writable_ptr(clsid_out_va, 8u64) {
+        guest_wr_u64(clsid_out_va, proxy_clsid_va(state))
+    }
+}
+
+priv fn quartz_proxy_class_object(
+    mut state: DshowVfw1State,
+    clsid_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let factory_va = ensure_proxy_factory(mut state)
+    if factory_va == 0u64 { return E_OUTOFMEMORY }
+    DshowVfw1Host.ndr_dll_get_class_object(
+        clsid_va,
+        iid_va,
+        out_va,
+        proxy_files_va(state),
+        proxy_clsid_va(state),
+        factory_va,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `quartz!AMGetErrorText{A,W}`, `AmpFactorToDB`, `DBToAmpFactor`
+// ---------------------------------------------------------------------------
+
+priv fn format_am_error_text(hr: i32) -> str {
+    if hr == S_OK { return "The operation completed successfully." }
+    if hr == S_FALSE { return "The operation completed with S_FALSE." }
+    if hr == E_NOTIMPL { return "Not implemented." }
+    if hr == E_NOINTERFACE { return "No such interface supported." }
+    if hr == E_POINTER { return "Invalid pointer." }
+    if hr == E_ABORT { return "Operation aborted." }
+    if hr == E_FAIL { return "Unspecified error." }
+    if hr == E_INVALIDARG { return "One or more arguments are invalid." }
+    if hr == E_OUTOFMEMORY { return "Ran out of memory." }
+    if hr == VFW_E_INVALIDMEDIATYPE { return "The specified media type is invalid." }
+    if hr == VFW_E_INVALIDSUBTYPE { return "The specified media subtype is invalid." }
+    if hr == VFW_E_ALREADY_CONNECTED { return "At least one of the pins involved in the operation is already connected." }
+    if hr == VFW_E_NO_ACCEPTABLE_TYPES { return "There is no common media type between these pins." }
+    if hr == VFW_E_NOT_CONNECTED { return "The operation cannot be performed because the pins are not connected." }
+    if hr == VFW_E_NO_ALLOCATOR { return "No buffer allocator is available." }
+    if hr == VFW_E_BUFFER_NOTSET { return "No buffer space has been set." }
+    if hr == VFW_E_BUFFER_OVERFLOW { return "The buffer is not big enough." }
+    if hr == VFW_E_BADALIGN { return "An invalid alignment was specified." }
+    if hr == VFW_E_ALREADY_COMMITTED { return "Cannot change allocated memory while the filter is active." }
+    if hr == VFW_E_BUFFERS_OUTSTANDING { return "One or more buffers are still active." }
+    if hr == VFW_E_NOT_COMMITTED { return "Cannot allocate a sample when the allocator is not active." }
+    if hr == VFW_E_NO_CLOCK { return "No reference clock is available." }
+    if hr == VFW_E_NOT_FOUND { return "An object or name was not found." }
+    if hr == VFW_E_CANNOT_CONNECT { return "No combination of intermediate filters could be found to make the connection." }
+    if hr == VFW_E_CANNOT_RENDER { return "No combination of filters could be found to render the stream." }
+    if hr == VFW_E_NOT_STOPPED { return "The operation could not be performed because the filter is not stopped." }
+    if hr == VFW_E_NOT_PAUSED { return "The operation could not be performed because the filter is not paused." }
+    if hr == VFW_E_NOT_RUNNING { return "The operation could not be performed because the filter is not running." }
+    if hr == VFW_E_WRONG_STATE { return "The operation could not be performed because the filter is in the wrong state." }
+    if hr == VFW_E_TIMEOUT { return "A time-out has expired." }
+    if hr == VFW_E_INVALID_FILE_FORMAT { return "The file format is invalid." }
+    if hr == VFW_E_UNKNOWN_FILE_TYPE { return "The media type of this file was not recognized." }
+    if hr == VFW_E_CANNOT_LOAD_SOURCE_FILTER { return "The source filter for this file could not be loaded." }
+    if hr == VFW_E_UNSUPPORTED_STREAM { return "Cannot play back the file: the format is not supported." }
+    "Error: 0x${format_hex8_lower(hr.cast_unsigned())}"
+}
+
+priv fn quartz_am_get_error_text_w(
+    hr: i32,
+    buf_va: u64,
+    maxlen: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if buf_va == 0u64 || maxlen == 0u32 { return 0u32 }
+    let msg = format_am_error_text(hr)
+    let raw = win32_rt_base.utf8_to_utf16le(msg)
+    let units = raw.len() / 2u64
+    if units >= maxlen.to_u64() { return 0u32 }
+    if !writable_ptr(buf_va, (units + 1u64) * 2u64) { return 0u32 }
+    if !raw.is_empty() { guest_write_bytes(buf_va, raw) }
+    guest_wr_u16(buf_va + units * 2u64, 0u16)
+    units.to_u32()
+}
+
+priv fn quartz_am_get_error_text_a(
+    hr: i32,
+    buf_va: u64,
+    maxlen: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if buf_va == 0u64 || maxlen == 0u32 { return 0u32 }
+    let msg = format_am_error_text(hr)
+    let bytes = encode_cp1252(msg)
+    let n = bytes.len()
+    if n >= maxlen.to_u64() { return 0u32 }
+    if !writable_ptr(buf_va, n + 1u64) { return 0u32 }
+    if n > 0u64 { guest_write_bytes(buf_va, bytes) }
+    guest_wr_u8(buf_va + n, 0u8)
+    n.to_u32()
+}
+
+/// Convert linear DirectShow amplitude factor (`0..=65535`) to hundredths of dB (`-10000..=0`).
+pub fn quartz_amp_factor_to_db(ampfactor: i32) -> i32 {
+    if ampfactor <= 0i32 { return -10_000i32 }
+    if ampfactor >= 0xFFFFi32 { return 0i32 }
+    let db = 2000.0 * std.f64.log10(ampfactor.to_f64() / 65535.0)
+    f64_to_i32_clamp(std.f64.round(db), -10_000i32, 0i32)
+}
+
+/// Convert hundredths of dB (`-10000..=0`) to linear DirectShow amplitude factor (`0..=65535`).
+pub fn quartz_db_to_amp_factor(db: i32) -> i32 {
+    if db <= -10_000i32 { return 0i32 }
+    if db >= 0i32 { return 0xFFFFi32 }
+    let linear = 65535.0 * std.f64.pow(10.0, db.to_f64() / 2000.0)
+    f64_to_i32_clamp(std.f64.round(linear), 0i32, 0xFFFFi32)
+}
+
+// ---------------------------------------------------------------------------
+// `l3codecx_ax.dll` (`CLSID_MPEGLayer3Decoder`)
+// ---------------------------------------------------------------------------
+
+priv fn l3codecx_can_unload_now(state: DshowVfw1State) -> i32 {
+    if state.l3_active_objects == 0u32 && state.l3_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn create_l3_mp3_filter(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    state.l3_active_objects = sat_add32(state.l3_active_objects, 1u32)
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE]) else {
+        state.l3_active_objects = sat_sub32(state.l3_active_objects, 1u32)
+        return E_OUTOFMEMORY
+    }
+    let in_mt = OwnedMediaType {
+        majortype: MEDIATYPE_AUDIO, subtype: MEDIASUBTYPE_MP3
+        b_fixed_size_samples: 0i32, b_temporal_compression: 0i32, l_sample_size: 0u32
+        formattype: GUID_ZERO, format: []
+    }
+    let out_mt = OwnedMediaType {
+        majortype: MEDIATYPE_AUDIO, subtype: MEDIASUBTYPE_PCM
+        b_fixed_size_samples: TRUE, b_temporal_compression: 0i32, l_sample_size: 4u32
+        formattype: GUID_ZERO, format: []
+    }
+    let flt = new_filter_obj(id, base_va, 1u64, FLAVOR_L3_MP3, CLSID_MPEG_LAYER3_DECODER, "MPEG Layer-3 Decoder", "Fraunhofer IIS", 0u32)
+    state.filters.insert(id, move flt)
+    let p_in = create_pin(mut state, base_va, "XForm In", PINDIR_INPUT, [move in_mt], 0u32, 0u32)
+    let p_out = create_pin(mut state, base_va, "XForm Out", PINDIR_OUTPUT, [move out_mt], 0u32, 0u32)
+    if state.filters.remove(id) is .Some(f) {
+        if p_in != 0u64 { f.pins.push(NamedPin { name: "XForm In", pin_va: p_in }) }
+        if p_out != 0u64 { f.pins.push(NamedPin { name: "XForm Out", pin_va: p_out }) }
+        state.filters.insert(id, move f)
+    }
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}

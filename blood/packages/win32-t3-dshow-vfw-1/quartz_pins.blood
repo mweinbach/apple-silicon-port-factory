@@ -1,0 +1,1350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/filters.rs.
+// Derived from Wine 11.23 dlls/quartz/{filesource,filtermapper,passthrough,
+// videorenderer,dsoundrender}.c (Wine project authors).
+// Copyright 2002 Lionel Ulmer, 2002 Robert Shearman, 2004-2005 Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// DirectShow enumerators (`IEnumMediaTypes`, `IEnumFilters`, `IEnumPins`),
+/// `IPin` (including `CLSID_AVIDec` VCM negotiation), `IAsyncReader` (backed by
+/// `DshowVfw1Host` VFS), unified `IBaseFilter` / `IFileSourceFilter` /
+/// `IAMFilterMiscFlags`, `IFilterMapper` / `IFilterMapper2`, and
+/// `ISeekingPassThru`.
+namespace win32_t3_dshow_vfw_1
+
+priv struct EnumMediaTypesObj {
+    refs: u32
+    base_va: u64
+    items: Vec<OwnedMediaType>
+    index: u64
+}
+
+priv struct EnumFiltersObj {
+    refs: u32
+    base_va: u64
+    filters: Vec<u64>
+    index: u64
+}
+
+priv struct EnumPinsObj {
+    refs: u32
+    base_va: u64
+    pins: Vec<u64>
+    index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsyncPendingReq {
+    sample_va: u64
+    dw_user: u64
+}
+
+priv struct AsyncFileObj {
+    refs: u32
+    loaded: bool
+    win_path: str
+    media_type: OwnedMediaType
+    flushing: bool
+    pending: Vec<AsyncPendingReq>
+}
+
+priv struct PinObj {
+    refs: u32
+    base_va: u64
+    owner_filter: u64
+    name: str
+    dir: u32
+    connected_to: u64
+    media_type: Option<OwnedMediaType>
+    preferred_types: Vec<OwnedMediaType>
+    avi_conn_id: u32
+    flushing: bool
+    async_file_id: u32
+}
+
+priv struct NamedPin {
+    name: str
+    pin_va: u64
+}
+
+priv struct FilterObj {
+    id: u32
+    refs: u32
+    base_va: u64
+    face_count: u64
+    flavor: u32
+    clsid: port_bytes.Guid
+    name: str
+    vendor: str
+    misc_flags: u32
+    flt_state: i32
+    graph: u64
+    clock: u64
+    pins: Vec<NamedPin>
+    async_file_id: u32
+    // IDMOWrapperFilter (FLAVOR_DMO_WRAPPER)
+    dmo_has_clsid: bool
+    dmo_clsid: port_bytes.Guid
+    dmo_category: port_bytes.Guid
+    // WMAsfReader IFileSourceFilter (FLAVOR_ASF_READER)
+    asf_has_file: bool
+    asf_file_name: str
+    asf_media_type: OwnedMediaType
+    asf_is_valid: bool
+    // DVDNavigator (FLAVOR_DVD_NAV)
+    dvd_dir: str
+    dvd_domain: u32
+    dvd_parental_level: u32
+    dvd_parental_c0: u8
+    dvd_parental_c1: u8
+    dvd_menu_lcid: u32
+    dvd_audio_lcid: u32
+    dvd_subpic_lcid: u32
+    dvd_subpic_enabled: i32
+    dvd_speed: f64
+    dvd_gprm: [u16; 16]
+    // SampleGrabber (FLAVOR_SAMPLE_GRABBER)
+    sg_one_shot: bool
+    sg_buffer_samples: bool
+    sg_desired_mt: Option<OwnedMediaType>
+    sg_connected_mt: Option<OwnedMediaType>
+    sg_buffer_data: Vec<u8>
+    sg_callback: u64
+    sg_callback_method: i32
+}
+
+priv fn new_filter_obj(
+    id: u32,
+    base_va: u64,
+    face_count: u64,
+    flavor: u32,
+    clsid: port_bytes.Guid,
+    name: str,
+    vendor: str,
+    misc_flags: u32,
+) -> FilterObj {
+    FilterObj {
+        id
+        refs: 1u32
+        base_va
+        face_count
+        flavor
+        clsid
+        name: name.clone()
+        vendor: vendor.clone()
+        misc_flags
+        flt_state: STATE_STOPPED
+        graph: 0u64
+        clock: 0u64
+        pins: []
+        async_file_id: 0u32
+        dmo_has_clsid: false
+        dmo_clsid: GUID_ZERO
+        dmo_category: GUID_ZERO
+        asf_has_file: false
+        asf_file_name: ""
+        asf_media_type: OwnedMediaType.empty()
+        asf_is_valid: false
+        dvd_dir: ""
+        dvd_domain: 1u32
+        dvd_parental_level: 8u32
+        dvd_parental_c0: 'U'
+        dvd_parental_c1: 'S'
+        dvd_menu_lcid: 0x0409u32
+        dvd_audio_lcid: 0x0409u32
+        dvd_subpic_lcid: 0x0409u32
+        dvd_subpic_enabled: FALSE
+        dvd_speed: 1.0
+        dvd_gprm: [0u16; 16]
+        sg_one_shot: false
+        sg_buffer_samples: false
+        sg_desired_mt: .None
+        sg_connected_mt: .None
+        sg_buffer_data: []
+        sg_callback: 0u64
+        sg_callback_method: 0i32
+    }
+}
+
+priv struct RegisteredFilterEntry {
+    clsid: port_bytes.Guid
+    category: port_bytes.Guid
+    name: str
+    merit: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct FilterMapperObj {
+    refs: u32
+    base_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeekingPassThruObj {
+    refs: u32
+    base_va: u64
+    initialized: bool
+    support_rendering: bool
+    pin: u64
+}
+
+priv fn clone_mt_vec(src: [OwnedMediaType]) -> Vec<OwnedMediaType> {
+    let out: Vec<OwnedMediaType> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(OwnedMediaType.copy_of(src[i]))
+    }
+    out
+}
+
+priv fn release_va_list(
+    mut state: DshowVfw1State,
+    move ptrs: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    for i in 0u64..ptrs.len() {
+        if ptrs[i] != 0u64 {
+            com_release(mut state, ptrs[i])
+        }
+    }
+}
+
+priv fn async_file_release(
+    mut state: DshowVfw1State,
+    af_id: u32,
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if af_id == 0u32 { return }
+    let .Some(af) = state.async_files.remove(af_id) else { return }
+    if af.refs <= 1u32 {
+        let samples: Vec<u64> = []
+        for i in 0u64..af.pending.len() {
+            samples.push(af.pending[i].sample_va)
+        }
+        release_va_list(mut state, move samples)
+    } else {
+        af.refs = af.refs - 1u32
+        state.async_files.insert(af_id, move af)
+    }
+}
+
+priv fn avi_conn_take_input(mut state: DshowVfw1State, conn_id: u32) -> u32 {
+    if conn_id == 0u32 { return 0u32 }
+    let prev = state.avi_conns.lookup(conn_id) ?? 0u32
+    if prev != 0u32 {
+        state.avi_conns.insert(conn_id, 0u32)
+    }
+    prev
+}
+
+priv fn avi_conn_get_retained(mut state: DshowVfw1State, conn_id: u32) -> u32 {
+    if conn_id == 0u32 { return 0u32 }
+    let cur = state.avi_conns.lookup(conn_id) ?? 0u32
+    if cur != 0u32 {
+        avidec_retain(mut state, cur)
+    }
+    cur
+}
+
+priv fn avi_conn_gc_if_unused(mut state: DshowVfw1State, conn_id: u32) needs { DshowVfw1Host } {
+    if conn_id == 0u32 { return }
+    for p in state.pins.values_view() {
+        if p.avi_conn_id == conn_id { return }
+    }
+    if state.avi_conns.remove(conn_id) is .Some(inp) {
+        if inp != 0u32 {
+            avidec_release(mut state, inp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumMediaTypes (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_enum_media_types(
+    mut state: DshowVfw1State,
+    move items: Vec<OwnedMediaType>,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ENUM_MT, id, [VT_ENUM_MT_BASE]) else {
+        return 0u64
+    }
+    state.enum_mts.insert(id, EnumMediaTypesObj { refs: 1u32, base_va, items: move items, index })
+    base_va
+}
+
+/// Public helper allowing sibling slice `0x98` to create an `IEnumMediaTypes`.
+pub fn create_enum_media_types_public(
+    mut state: DshowVfw1State,
+    items: [OwnedMediaType],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let cloned = clone_mt_vec(items)
+    create_enum_media_types(mut state, move cloned, 0u64)
+}
+
+priv fn dispatch_enum_mt(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_MT, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 6u64 {
+            write_null_out(a.rdx)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUMMEDIATYPES {
+                if state.enum_mts.remove(id) is .Some(em) {
+                    let bva = em.base_va
+                    em.refs = sat_add32(em.refs, 1u32)
+                    state.enum_mts.insert(id, move em)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(em) = state.enum_mts.remove(id) else { return 0u64 }
+            let next = sat_add32(em.refs, 1u32)
+            em.refs = next
+            state.enum_mts.insert(id, move em)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(em) = state.enum_mts.remove(id) else { return 0u64 }
+            if em.refs <= 1u32 {
+                free_com_faces(mut state, em.base_va, 1u64)
+                0u64
+            } else {
+                let next = em.refs - 1u32
+                em.refs = next
+                state.enum_mts.insert(id, move em)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let c_types = low_u32(a.rdx)
+            let pp_types = a.r8
+            let pc_fetched = a.r9
+            if pp_types == 0u64 || (c_types > 1u32 && pc_fetched == 0u64) {
+                return hr_ret(E_POINTER)
+            }
+            let .Some(em) = state.enum_mts.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let avail = sat_sub64(em.items.len(), em.index)
+            let want = c_types.to_u64()
+            let n = if want < avail { want } else { avail }
+            let batch: Vec<OwnedMediaType> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                batch.push(OwnedMediaType.copy_of(em.items[em.index + i]))
+            }
+            em.index += n
+            state.enum_mts.insert(id, move em)
+            let fetched: u32 = 0u32
+            for i in 0u64..batch.len() {
+                match alloc_media_type_cotask(mut state, batch[i]) {
+                    .Ok(p) => {
+                        let dst = checked_add64(pp_types, i * 8u64) ?? 0u64
+                        if !writable_ptr(dst, 8u64) {
+                            task_free(mut state, p)
+                            return hr_ret(E_POINTER)
+                        }
+                        guest_wr_u64(dst, p)
+                        fetched += 1u32
+                    }
+                    .Err(hr) => return hr_ret(hr)
+                }
+            }
+            if pc_fetched != 0u64 {
+                let _ = write_out_u32(pc_fetched, fetched)
+            }
+            hr_ret(if fetched == c_types { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let c = low_u32(a.rdx).to_u64()
+            let .Some(em) = state.enum_mts.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let next = sat_add64(em.index, c)
+            let hr = if next <= em.items.len() {
+                em.index = next
+                S_OK
+            } else {
+                em.index = em.items.len()
+                S_FALSE
+            }
+            state.enum_mts.insert(id, move em)
+            hr_ret(hr)
+        }
+        5u64 => {
+            let .Some(em) = state.enum_mts.remove(id) else { return hr_ret(E_INVALIDARG) }
+            em.index = 0u64
+            state.enum_mts.insert(id, move em)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(em) = state.enum_mts.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let items = clone_mt_vec(em.items.view_of())
+            let pos = em.index
+            let cloned = create_enum_media_types(mut state, move items, pos)
+            if cloned == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, cloned))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumFilters (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_enum_filters(
+    mut state: DshowVfw1State,
+    move filters: Vec<u64>,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ENUM_FILTERS, id, [VT_ENUM_FILTERS_BASE]) else {
+        return 0u64
+    }
+    state.enum_filters.insert(id, EnumFiltersObj { refs: 1u32, base_va, filters: move filters, index })
+    base_va
+}
+
+priv fn dispatch_enum_filters(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_FILTERS, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 6u64 {
+            write_null_out(a.rdx)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUMFILTERS {
+                if state.enum_filters.remove(id) is .Some(ef) {
+                    let bva = ef.base_va
+                    ef.refs = sat_add32(ef.refs, 1u32)
+                    state.enum_filters.insert(id, move ef)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(ef) = state.enum_filters.remove(id) else { return 0u64 }
+            let next = sat_add32(ef.refs, 1u32)
+            ef.refs = next
+            state.enum_filters.insert(id, move ef)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(ef) = state.enum_filters.remove(id) else { return 0u64 }
+            if ef.refs <= 1u32 {
+                let ptrs = ef.filters.clone()
+                free_com_faces(mut state, ef.base_va, 1u64)
+                release_va_list(mut state, move ptrs)
+                0u64
+            } else {
+                let next = ef.refs - 1u32
+                ef.refs = next
+                state.enum_filters.insert(id, move ef)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let c_filters = low_u32(a.rdx)
+            let pp_filters = a.r8
+            let pc_fetched = a.r9
+            if pp_filters == 0u64 || (c_filters > 1u32 && pc_fetched == 0u64) {
+                return hr_ret(E_POINTER)
+            }
+            let .Some(ef) = state.enum_filters.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let avail = sat_sub64(ef.filters.len(), ef.index)
+            let want = c_filters.to_u64()
+            let n = if want < avail { want } else { avail }
+            let batch: Vec<u64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                batch.push(ef.filters[ef.index + i])
+            }
+            ef.index += n
+            state.enum_filters.insert(id, move ef)
+            for i in 0u64..batch.len() {
+                let p = batch[i]
+                if p != 0u64 { com_add_ref(mut state, p) }
+                let dst = checked_add64(pp_filters, i * 8u64) ?? 0u64
+                if writable_ptr(dst, 8u64) { guest_wr_u64(dst, p) }
+            }
+            let fetched = batch.len().to_u32()
+            if pc_fetched != 0u64 {
+                let _ = write_out_u32(pc_fetched, fetched)
+            }
+            hr_ret(if fetched == c_filters { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let c = low_u32(a.rdx).to_u64()
+            let .Some(ef) = state.enum_filters.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let next = sat_add64(ef.index, c)
+            let hr = if next <= ef.filters.len() {
+                ef.index = next
+                S_OK
+            } else {
+                ef.index = ef.filters.len()
+                S_FALSE
+            }
+            state.enum_filters.insert(id, move ef)
+            hr_ret(hr)
+        }
+        5u64 => {
+            let .Some(ef) = state.enum_filters.remove(id) else { return hr_ret(E_INVALIDARG) }
+            ef.index = 0u64
+            state.enum_filters.insert(id, move ef)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ef) = state.enum_filters.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ptrs = ef.filters.clone()
+            let pos = ef.index
+            for i in 0u64..ptrs.len() {
+                if ptrs[i] != 0u64 { com_add_ref(mut state, ptrs[i]) }
+            }
+            let cloned = create_enum_filters(mut state, move ptrs, pos)
+            if cloned == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, cloned))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumPins (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_enum_pins(
+    mut state: DshowVfw1State,
+    move pins: Vec<u64>,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ENUM_PINS, id, [VT_ENUM_PINS_BASE]) else {
+        return 0u64
+    }
+    state.enum_pins.insert(id, EnumPinsObj { refs: 1u32, base_va, pins: move pins, index })
+    base_va
+}
+
+/// Public helper allowing sibling slice `0x98` to create an `IEnumPins` from
+/// already-AddRef'd `IPin*` VAs.
+pub fn create_enum_pins_public(
+    mut state: DshowVfw1State,
+    pins: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let copy: Vec<u64> = Vec.with_capacity(pins.len())
+    for i in 0u64..pins.len() { copy.push(pins[i]) }
+    create_enum_pins(mut state, move copy, 0u64)
+}
+
+priv fn dispatch_enum_pins(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_PINS, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 6u64 {
+            write_null_out(a.rdx)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUMPINS {
+                if state.enum_pins.remove(id) is .Some(ep) {
+                    let bva = ep.base_va
+                    ep.refs = sat_add32(ep.refs, 1u32)
+                    state.enum_pins.insert(id, move ep)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(ep) = state.enum_pins.remove(id) else { return 0u64 }
+            let next = sat_add32(ep.refs, 1u32)
+            ep.refs = next
+            state.enum_pins.insert(id, move ep)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(ep) = state.enum_pins.remove(id) else { return 0u64 }
+            if ep.refs <= 1u32 {
+                let ptrs = ep.pins.clone()
+                free_com_faces(mut state, ep.base_va, 1u64)
+                release_va_list(mut state, move ptrs)
+                0u64
+            } else {
+                let next = ep.refs - 1u32
+                ep.refs = next
+                state.enum_pins.insert(id, move ep)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let c_pins = low_u32(a.rdx)
+            let pp_pins = a.r8
+            let pc_fetched = a.r9
+            if pp_pins == 0u64 || (c_pins > 1u32 && pc_fetched == 0u64) {
+                return hr_ret(E_POINTER)
+            }
+            let .Some(ep) = state.enum_pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let avail = sat_sub64(ep.pins.len(), ep.index)
+            let want = c_pins.to_u64()
+            let n = if want < avail { want } else { avail }
+            let batch: Vec<u64> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                batch.push(ep.pins[ep.index + i])
+            }
+            ep.index += n
+            state.enum_pins.insert(id, move ep)
+            for i in 0u64..batch.len() {
+                let p = batch[i]
+                if p != 0u64 { com_add_ref(mut state, p) }
+                let dst = checked_add64(pp_pins, i * 8u64) ?? 0u64
+                if writable_ptr(dst, 8u64) { guest_wr_u64(dst, p) }
+            }
+            let fetched = batch.len().to_u32()
+            if pc_fetched != 0u64 {
+                let _ = write_out_u32(pc_fetched, fetched)
+            }
+            hr_ret(if fetched == c_pins { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let c = low_u32(a.rdx).to_u64()
+            let .Some(ep) = state.enum_pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let next = sat_add64(ep.index, c)
+            let hr = if next <= ep.pins.len() {
+                ep.index = next
+                S_OK
+            } else {
+                ep.index = ep.pins.len()
+                S_FALSE
+            }
+            state.enum_pins.insert(id, move ep)
+            hr_ret(hr)
+        }
+        5u64 => {
+            let .Some(ep) = state.enum_pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            ep.index = 0u64
+            state.enum_pins.insert(id, move ep)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ep) = state.enum_pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ptrs = ep.pins.clone()
+            let pos = ep.index
+            for i in 0u64..ptrs.len() {
+                if ptrs[i] != 0u64 { com_add_ref(mut state, ptrs[i]) }
+            }
+            let cloned = create_enum_pins(mut state, move ptrs, pos)
+            if cloned == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, cloned))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPin (18 slots) & IAsyncReader (11 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_pin(
+    mut state: DshowVfw1State,
+    owner_filter: u64,
+    name: str,
+    dir: u32,
+    move preferred_types: Vec<OwnedMediaType>,
+    async_file_id: u32,
+    avi_conn_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_PIN, id, [VT_PIN_BASE, VT_ASYNC_READER_BASE]) else {
+        return 0u64
+    }
+    state.pins.insert(id, PinObj {
+        refs: 1u32
+        base_va
+        owner_filter
+        name: name.clone()
+        dir
+        connected_to: 0u64
+        media_type: .None
+        preferred_types: move preferred_types
+        avi_conn_id
+        flushing: false
+        async_file_id
+    })
+    base_va
+}
+
+/// Public helper allowing sibling slice `0x98` to create an `IPin`.
+pub fn create_pin_public(
+    mut state: DshowVfw1State,
+    owner_filter: u64,
+    name: str,
+    dir: u32,
+    preferred_types: [OwnedMediaType],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let cloned = clone_mt_vec(preferred_types)
+    create_pin(mut state, owner_filter, name, dir, move cloned, 0u32, 0u32)
+}
+
+/// Clear the non-owning `owner_filter` back-pointer on an internal `PinObj`.
+pub fn detach_pin_owner(mut state: DshowVfw1State, pin_va: u64) {
+    if state.destroyed || pin_va == 0u64 { return }
+    if lookup_face_exact(state, pin_va, KIND_PIN, 0u32) is .Some(pid) {
+        if state.pins.remove(pid) is .Some(p) {
+            p.owner_filter = 0u64
+            state.pins.insert(pid, move p)
+        }
+    }
+}
+
+priv fn pin_qi_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(p) = state.pins.remove(id) else { return E_INVALIDARG }
+    let bva = p.base_va
+    let has_async = p.async_file_id != 0u32
+    if iid == IID_IUNKNOWN || iid == IID_IPIN {
+        p.refs = sat_add32(p.refs, 1u32)
+        state.pins.insert(id, move p)
+        return write_out_u64(ppv, bva)
+    }
+    if iid == IID_IASYNCREADER && has_async {
+        p.refs = sat_add32(p.refs, 1u32)
+        state.pins.insert(id, move p)
+        return write_out_u64(ppv, bva + 8u64)
+    }
+    state.pins.insert(id, move p)
+    E_NOINTERFACE
+}
+
+priv fn pin_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
+    let .Some(p) = state.pins.remove(id) else { return 0u32 }
+    let next = sat_add32(p.refs, 1u32)
+    p.refs = next
+    state.pins.insert(id, move p)
+    next
+}
+
+priv fn pin_release_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(p) = state.pins.remove(id) else { return 0u32 }
+    if p.refs <= 1u32 {
+        let peer = p.connected_to
+        let af_id = p.async_file_id
+        let conn_id = p.avi_conn_id
+        let is_in = p.dir == PINDIR_INPUT
+        free_com_faces(mut state, p.base_va, 2u64)
+        if is_in && conn_id != 0u32 {
+            let inp = avi_conn_take_input(mut state, conn_id)
+            if inp != 0u32 { avidec_release(mut state, inp) }
+        }
+        avi_conn_gc_if_unused(mut state, conn_id)
+        async_file_release(mut state, af_id)
+        if peer != 0u64 { com_release(mut state, peer) }
+        0u32
+    } else {
+        let next = p.refs - 1u32
+        p.refs = next
+        state.pins.insert(id, move p)
+        next
+    }
+}
+
+priv fn connect_media_type(
+    mut state: DshowVfw1State,
+    pin_id: u32,
+    this_va: u64,
+    recv_pin: u64,
+    mt: OwnedMediaType,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let wire_va = heap_alloc_zero(mut state, AM_MEDIA_TYPE_SIZE)
+    if wire_va == 0u64 { return E_OUTOFMEMORY }
+    let whr = write_media_type(mut state, wire_va, mt)
+    if whr < 0i32 {
+        heap_free_raw(mut state, wire_va)
+        return E_OUTOFMEMORY
+    }
+    let pb_fmt = guest_rd_u64(wire_va + 80u64) ?? 0u64
+    let hr = com_call_slot(mut state, recv_pin, 4u64, this_va, wire_va, 0u64)
+    if pb_fmt != 0u64 { task_free(mut state, pb_fmt) }
+    heap_free_raw(mut state, wire_va)
+    if hr != S_OK { return hr }
+    com_add_ref(mut state, recv_pin)
+    let .Some(p) = state.pins.remove(pin_id) else {
+        com_release(mut state, recv_pin)
+        return E_INVALIDARG
+    }
+    if p.connected_to != 0u64 {
+        state.pins.insert(pin_id, move p)
+        com_release(mut state, recv_pin)
+        return VFW_E_ALREADY_CONNECTED
+    }
+    p.connected_to = recv_pin
+    p.media_type = .Some(OwnedMediaType.copy_of(mt))
+    state.pins.insert(pin_id, move p)
+    S_OK
+}
+
+priv fn pin_connect_impl(
+    mut state: DshowVfw1State,
+    id: u32,
+    this_va: u64,
+    recv_pin: u64,
+    pmt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if recv_pin == 0u64 { return E_POINTER }
+    let .Some(p) = state.pins.remove(id) else { return E_INVALIDARG }
+    if p.connected_to != 0u64 {
+        state.pins.insert(id, move p)
+        return VFW_E_ALREADY_CONNECTED
+    }
+    if p.avi_conn_id != 0u32 && p.dir != PINDIR_OUTPUT {
+        state.pins.insert(id, move p)
+        return VFW_E_INVALID_DIRECTION
+    }
+    let conn_id = p.avi_conn_id
+    let preferred: Option<OwnedMediaType> = if !p.preferred_types.is_empty() {
+        .Some(OwnedMediaType.copy_of(p.preferred_types[0u64]))
+    } else {
+        .None
+    }
+    state.pins.insert(id, move p)
+    let requested = read_media_type(pmt)
+    if pmt != 0u64 && requested.is_none() {
+        return VFW_E_INVALIDMEDIATYPE
+    }
+    if conn_id != 0u32 {
+        let inp = avi_conn_get_retained(mut state, conn_id)
+        if inp == 0u32 { return VFW_E_NO_ACCEPTABLE_TYPES }
+        if requested is .Some(rmt) {
+            if rmt.majortype != GUID_ZERO && rmt.subtype != GUID_ZERO && rmt.formattype != GUID_ZERO {
+                let ok = avidec_accepts(mut state, inp, rmt)
+                if !ok {
+                    avidec_release(mut state, inp)
+                    return VFW_E_TYPE_NOT_ACCEPTED
+                }
+                let r = connect_media_type(mut state, id, this_va, recv_pin, rmt)
+                avidec_release(mut state, inp)
+                return r
+            }
+        }
+        let fmts = avidec_formats(mut state, inp)
+        for i in 0u64..fmts.len() {
+            let cand = fmts[i]
+            let skip = match requested {
+                .Some(hint) => {
+                    (hint.majortype != GUID_ZERO && hint.majortype != cand.majortype)
+                        || (hint.subtype != GUID_ZERO && hint.subtype != cand.subtype)
+                        || (hint.formattype != GUID_ZERO && hint.formattype != cand.formattype)
+                }
+                .None => false
+            }
+            if skip { continue }
+            if avidec_accepts(mut state, inp, cand) {
+                let hr = connect_media_type(mut state, id, this_va, recv_pin, cand)
+                if hr != VFW_E_TYPE_NOT_ACCEPTED && hr != VFW_E_NO_ACCEPTABLE_TYPES && hr != S_FALSE {
+                    avidec_release(mut state, inp)
+                    return hr
+                }
+            }
+        }
+        avidec_release(mut state, inp)
+        return VFW_E_NO_ACCEPTABLE_TYPES
+    }
+    let chosen = match move requested {
+        .Some(r) => r
+        .None => match move preferred {
+            .Some(pr) => pr
+            .None => OwnedMediaType.empty()
+        }
+    }
+    connect_media_type(mut state, id, this_va, recv_pin, chosen)
+}
+
+priv fn dispatch_pin(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_PIN, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 6u64 || slot == 10u64 || slot == 12u64 {
+            write_null_out(a.rdx)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(pin_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => pin_add_ref_inner(mut state, id).to_u64()
+        2u64 => pin_release_inner(mut state, id).to_u64()
+        3u64 => hr_ret(pin_connect_impl(mut state, id, a.rcx, a.rdx, a.r8))
+        4u64 => {
+            // ReceiveConnection(pConnector, pmt)
+            let conn = a.rdx
+            let pmt = a.r8
+            if conn == 0u64 || pmt == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(mt) = read_media_type(pmt) else { return hr_ret(VFW_E_INVALIDMEDIATYPE) }
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if p.connected_to != 0u64 { return hr_ret(VFW_E_ALREADY_CONNECTED) }
+            let conn_id = p.avi_conn_id
+            if conn_id != 0u32 && p.dir != PINDIR_INPUT { return hr_ret(VFW_E_INVALID_DIRECTION) }
+            let opened: u32 = if conn_id != 0u32 {
+                let .Some(inp) = avidec_open(mut state, mt) else {
+                    return hr_ret(VFW_E_TYPE_NOT_ACCEPTED)
+                }
+                inp
+            } else {
+                0u32
+            }
+            com_add_ref(mut state, conn)
+            let .Some(p2) = state.pins.remove(id) else {
+                if opened != 0u32 { avidec_release(mut state, opened) }
+                com_release(mut state, conn)
+                return hr_ret(E_INVALIDARG)
+            }
+            if p2.connected_to != 0u64 {
+                state.pins.insert(id, move p2)
+                if opened != 0u32 { avidec_release(mut state, opened) }
+                com_release(mut state, conn)
+                return hr_ret(VFW_E_ALREADY_CONNECTED)
+            }
+            p2.connected_to = conn
+            p2.media_type = .Some(move mt)
+            state.pins.insert(id, move p2)
+            if conn_id != 0u32 && opened != 0u32 {
+                let prev = state.avi_conns.lookup(conn_id) ?? 0u32
+                state.avi_conns.insert(conn_id, opened)
+                if prev != 0u32 { avidec_release(mut state, prev) }
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(p) = state.pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let old = p.connected_to
+            let is_in = p.dir == PINDIR_INPUT
+            let conn_id = p.avi_conn_id
+            p.connected_to = 0u64
+            p.media_type = .None
+            state.pins.insert(id, move p)
+            if is_in && conn_id != 0u32 {
+                let inp = avi_conn_take_input(mut state, conn_id)
+                if inp != 0u32 { avidec_release(mut state, inp) }
+            }
+            if old != 0u64 {
+                com_release(mut state, old)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(S_FALSE)
+            }
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let peer = p.connected_to
+            if peer == 0u64 { return hr_ret(VFW_E_NOT_CONNECTED) }
+            com_add_ref(mut state, peer)
+            hr_ret(write_out_u64(a.rdx, peer))
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(p) = state.pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if p.connected_to == 0u64 {
+                state.pins.insert(id, move p)
+                return hr_ret(VFW_E_NOT_CONNECTED)
+            }
+            let mt_copy: Option<OwnedMediaType> = match p.media_type {
+                .Some(m) => .Some(OwnedMediaType.copy_of(m))
+                .None => .None
+            }
+            state.pins.insert(id, move p)
+            let .Some(mt) = move mt_copy else { return hr_ret(VFW_E_NOT_CONNECTED) }
+            hr_ret(write_media_type(mut state, a.rdx, mt))
+        }
+        8u64 => {
+            if !writable_ptr(a.rdx, PIN_INFO_SIZE) { return hr_ret(E_POINTER) }
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let owner = p.owner_filter
+            let dir = p.dir
+            let name = p.name.clone()
+            if owner != 0u64 { com_add_ref(mut state, owner) }
+            guest_zero(a.rdx, PIN_INFO_SIZE)
+            guest_wr_u64(a.rdx, owner)
+            guest_wr_u32(a.rdx + 8u64, dir)
+            write_fixed_wide(a.rdx + 12u64, MAX_PIN_NAME, name)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_u32(a.rdx, p.dir))
+        }
+        10u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let name = p.name.clone()
+            let ptr = alloc_cotask_wide(mut state, name)
+            if ptr == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, ptr))
+        }
+        11u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let conn_id = if p.dir == PINDIR_OUTPUT { p.avi_conn_id } else { 0u32 }
+            if conn_id != 0u32 {
+                let inp = avi_conn_get_retained(mut state, conn_id)
+                if inp == 0u32 { return hr_ret(S_FALSE) }
+                let .Some(mt) = read_media_type(a.rdx) else {
+                    avidec_release(mut state, inp)
+                    return hr_ret(S_FALSE)
+                }
+                let ok = avidec_accepts(mut state, inp, mt)
+                avidec_release(mut state, inp)
+                if !ok { return hr_ret(S_FALSE) }
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let conn_id = if p.dir == PINDIR_OUTPUT { p.avi_conn_id } else { 0u32 }
+            let items = clone_mt_vec(p.preferred_types.view_of())
+            if conn_id != 0u32 {
+                let inp = avi_conn_get_retained(mut state, conn_id)
+                if inp != 0u32 {
+                    items = avidec_formats(mut state, inp)
+                    avidec_release(mut state, inp)
+                }
+            }
+            let em = create_enum_media_types(mut state, move items, 0u64)
+            if em == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, em))
+        }
+        13u64 => hr_ret(E_NOTIMPL)
+        14u64 => hr_ret(S_OK)
+        15u64 => {
+            let .Some(p) = state.pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            p.flushing = true
+            state.pins.insert(id, move p)
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            let .Some(p) = state.pins.remove(id) else { return hr_ret(E_INVALIDARG) }
+            p.flushing = false
+            state.pins.insert(id, move p)
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            // NewSegment(tStart, tStop, dRate in xmm3) — rate ignored
+            let _ = a.xmm3
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn async_read_into_guest(
+    win_path: str,
+    pos: i64,
+    len: i32,
+    dst: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if pos < 0i64 || len < 0i32 { return .Err(E_INVALIDARG) }
+    if len == 0i32 { return .Ok(0u64) }
+    let ulen = len.to_u64()
+    if !writable_ptr(dst, ulen) { return .Err(E_POINTER) }
+    let .Some(total) = DshowVfw1Host.file_size(win_path) else { return .Err(E_FAIL) }
+    let upos = pos.cast_unsigned()
+    if upos >= total { return .Ok(0u64) }
+    let avail = total - upos
+    let to_read = if ulen < avail { ulen } else { avail }
+    let .Some(bytes) = DshowVfw1Host.file_read_at(win_path, upos, to_read) else { return .Err(E_FAIL) }
+    let got = if bytes.len() > to_read { to_read } else { bytes.len() }
+    if got > 0u64 {
+        guest_write_bytes(dst, bytes.slice(0u64, got))
+    }
+    .Ok(got)
+}
+
+priv fn async_get_path(state: DshowVfw1State, pin_id: u32) -> Result<str, i32> {
+    let .Some(p) = state.pins.get_view(pin_id) else { return .Err(E_INVALIDARG) }
+    if p.async_file_id == 0u32 { return .Err(E_FAIL) }
+    let .Some(af) = state.async_files.get_view(p.async_file_id) else { return .Err(E_FAIL) }
+    if !af.loaded { return .Err(VFW_E_NOT_FOUND) }
+    .Ok(af.win_path.clone())
+}
+
+priv fn async_sync_read_aligned_impl(
+    mut state: DshowVfw1State,
+    pin_id: u32,
+    sample_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if sample_va == 0u64 { return E_POINTER }
+    let win_path = match async_get_path(state, pin_id) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let sc = heap_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_slot(mut state, sample_va, 5u64, sc, sc + 8u64, 0u64)
+    if hr < 0i32 {
+        heap_free_raw(mut state, sc)
+        return hr
+    }
+    let start_byte = guest_rd_i64(sc) / UNITS_PER_SEC
+    let stop_byte = guest_rd_i64(sc + 8u64) / UNITS_PER_SEC
+    let diff = if stop_byte > start_byte { stop_byte - start_byte } else { 0i64 }
+    let req_len = if diff > 0x7FFF_FFFFi64 { 0x7FFF_FFFFi32 } else { diff.to_i32() }
+    let phr = com_call_slot(mut state, sample_va, 3u64, sc + 16u64, 0u64, 0u64)
+    let buf_ptr = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if phr < 0i32 || buf_ptr == 0u64 { return E_FAIL }
+    match async_read_into_guest(win_path, start_byte, req_len, buf_ptr) {
+        .Ok(got) => {
+            let _ = com_call_slot(mut state, sample_va, 12u64, got, 0u64, 0u64)
+            if got < req_len.to_u64() { S_FALSE } else { S_OK }
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn dispatch_async_reader(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_PIN, 1u32) else {
+        if slot == 0u64 || slot == 5u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 3u64 {
+            write_null_out(a.r9)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(pin_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => pin_add_ref_inner(mut state, id).to_u64()
+        2u64 => pin_release_inner(mut state, id).to_u64()
+        3u64 => {
+            // RequestAllocator(pPreferred, pProps, ppActual)
+            let p_pref = a.rdx
+            let p_props = a.r8
+            let pp_actual = a.r9
+            if pp_actual == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp_actual)
+            let c_buf: i32 = 4i32
+            let cb_buf: i32 = 65_536i32
+            let cb_align: i32 = 1i32
+            let cb_prefix: i32 = 0i32
+            if p_props != 0u64 && readable_ptr(p_props, ALLOCATOR_PROPS_SIZE) {
+                let r_c = guest_rd_u32(p_props).cast_signed()
+                let r_b = guest_rd_u32(p_props + 4u64).cast_signed()
+                let r_a = guest_rd_u32(p_props + 8u64).cast_signed()
+                let r_p = guest_rd_u32(p_props + 12u64).cast_signed()
+                if r_c > 0i32 { c_buf = r_c }
+                if r_b > 0i32 { cb_buf = r_b }
+                if r_a > 0i32 { cb_align = r_a }
+                cb_prefix = r_p
+            }
+            let sc = heap_alloc_zero(mut state, 40u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_i32(sc, c_buf)
+            guest_wr_i32(sc + 4u64, cb_buf)
+            guest_wr_i32(sc + 8u64, cb_align)
+            guest_wr_i32(sc + 12u64, cb_prefix)
+            if p_pref != 0u64 {
+                let hr = com_call_slot(mut state, p_pref, 3u64, sc, sc + 16u64, 0u64)
+                if hr >= 0i32 {
+                    heap_free_raw(mut state, sc)
+                    com_add_ref(mut state, p_pref)
+                    return hr_ret(write_out_u64(pp_actual, p_pref))
+                }
+            }
+            let chr = create_memory_allocator(mut state, IID_IMEMALLOCATOR, sc + 32u64)
+            let alloc = guest_rd_u64(sc + 32u64) ?? 0u64
+            if chr < 0i32 || alloc == 0u64 {
+                heap_free_raw(mut state, sc)
+                return hr_ret(if chr < 0i32 { chr } else { E_OUTOFMEMORY })
+            }
+            let shr = com_call_slot(mut state, alloc, 3u64, sc, sc + 16u64, 0u64)
+            heap_free_raw(mut state, sc)
+            if shr < 0i32 {
+                com_release(mut state, alloc)
+                return hr_ret(shr)
+            }
+            hr_ret(write_out_u64(pp_actual, alloc))
+        }
+        4u64 => {
+            // Request(pSample, dwUser)
+            let p_sample = a.rdx
+            let dw_user = a.r8
+            if p_sample == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let af_id = p.async_file_id
+            if af_id == 0u32 { return hr_ret(VFW_E_NOT_CONNECTED) }
+            if state.async_files.get_view(af_id) is .Some(af) {
+                if af.flushing { return hr_ret(VFW_E_WRONG_STATE) }
+            }
+            let hr = async_sync_read_aligned_impl(mut state, id, p_sample)
+            if hr < 0i32 { return hr_ret(hr) }
+            com_add_ref(mut state, p_sample)
+            if state.async_files.remove(af_id) is .Some(af) {
+                af.pending.push(AsyncPendingReq { sample_va: p_sample, dw_user })
+                state.async_files.insert(af_id, move af)
+            } else {
+                com_release(mut state, p_sample)
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // WaitForNext(dwTimeout, ppSample, pdwUser)
+            let pp_sample = a.r8
+            let pdw_user = a.r9
+            if pp_sample == 0u64 || pdw_user == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp_sample)
+            let _ = write_out_u64(pdw_user, 0u64)
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let af_id = p.async_file_id
+            if af_id == 0u32 { return hr_ret(VFW_E_WRONG_STATE) }
+            let .Some(af) = state.async_files.remove(af_id) else { return hr_ret(VFW_E_WRONG_STATE) }
+            if af.pending.is_empty() {
+                state.async_files.insert(af_id, move af)
+                return hr_ret(VFW_E_TIMEOUT)
+            }
+            let first = af.pending[0u64]
+            let rest: Vec<AsyncPendingReq> = Vec.with_capacity(af.pending.len() - 1u64)
+            for i in 1u64..af.pending.len() { rest.push(af.pending[i]) }
+            af.pending = move rest
+            state.async_files.insert(af_id, move af)
+            let _ = write_out_u64(pp_sample, first.sample_va)
+            let _ = write_out_u64(pdw_user, first.dw_user)
+            hr_ret(S_OK)
+        }
+        6u64 => hr_ret(async_sync_read_aligned_impl(mut state, id, a.rdx))
+        7u64 => {
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            let win_path = match async_get_path(state, id) {
+                .Ok(s) => s
+                .Err(hr) => return hr_ret(hr)
+            }
+            let req = low_i32(a.r8)
+            match async_read_into_guest(win_path, a.rdx.cast_signed(), req, a.r9) {
+                .Ok(got) => {
+                    let want = if req < 0i32 { 0u64 } else { req.to_u64() }
+                    hr_ret(if got < want { S_FALSE } else { S_OK })
+                }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        8u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let win_path = match async_get_path(state, id) {
+                .Ok(s) => s
+                .Err(hr) => {
+                    let _ = write_out_i64(a.rdx, 0i64)
+                    let _ = write_out_i64(a.r8, 0i64)
+                    return hr_ret(hr)
+                }
+            }
+            let sz = DshowVfw1Host.file_size(win_path) ?? 0u64
+            let len_i = sz.cast_signed()
+            let _ = write_out_i64(a.rdx, len_i)
+            let _ = write_out_i64(a.r8, len_i)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let af_id = p.async_file_id
+            if af_id != 0u32 {
+                if state.async_files.remove(af_id) is .Some(af) {
+                    af.flushing = true
+                    let samples: Vec<u64> = []
+                    for i in 0u64..af.pending.len() { samples.push(af.pending[i].sample_va) }
+                    af.pending = []
+                    state.async_files.insert(af_id, move af)
+                    release_va_list(mut state, move samples)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let .Some(p) = state.pins.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let af_id = p.async_file_id
+            if af_id != 0u32 {
+                if state.async_files.remove(af_id) is .Some(af) {
+                    af.flushing = false
+                    state.async_files.insert(af_id, move af)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+

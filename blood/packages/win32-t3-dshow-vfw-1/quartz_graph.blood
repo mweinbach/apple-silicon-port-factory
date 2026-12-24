@@ -1,0 +1,1074 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/graph.rs.
+// Derived from Wine 11.23 dlls/quartz/filtergraph.c (Wine project authors).
+// Copyright 2002 Lionel Ulmer, 2002-2003 Robert Shearman, 2004 Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_FilterGraph` / `CLSID_FilterGraphNoThread`: 10-interface COM state,
+/// `IFilterGraph2` / `IGraphBuilder` / `IFilterGraph` (21), `IMediaControl` (16),
+/// `IMediaSeeking` (20, `SetRate` slot 17 reads `xmm1`), `IMediaPosition` (18,
+/// slots 8/11/13/14 read `xmm1`), `IMediaFilter` (10), and `IVideoFrameStep` (6).
+namespace win32_t3_dshow_vfw_1
+
+priv struct GraphFilterEntry {
+    name: str
+    ptr: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GraphEvent {
+    code: i32
+    param1: i64
+    param2: i64
+}
+
+priv struct FilterGraphObj {
+    refs: u32
+    base_va: u64
+    clsid: port_bytes.Guid
+    filters: Vec<GraphFilterEntry>
+    fg_state: i32
+    clock: u64
+    aborted: bool
+    log_file: u64
+    time_format: port_bytes.Guid
+    duration_100ns: i64
+    current_pos_100ns: i64
+    stop_pos_100ns: i64
+    preroll_100ns: i64
+    rate: f64
+    run_start_ref_100ns: i64
+    run_start_pos_100ns: i64
+    avg_time_per_frame_100ns: i64
+    bitrate: i32
+    volume: i32
+    balance: i32
+    video_width: i32
+    video_height: i32
+    src_rect: [i32; 4]
+    dst_rect: [i32; 4]
+    using_default_src: bool
+    using_default_dst: bool
+    caption: str
+    window_style: i32
+    window_style_ex: i32
+    auto_show: i32
+    window_state: i32
+    background_palette: i32
+    visible: i32
+    win_left: i32
+    win_top: i32
+    win_width: i32
+    win_height: i32
+    owner: i64
+    message_drain: i64
+    border_color: i32
+    fullscreen_mode: i32
+    cursor_hidden: i32
+    events: Vec<GraphEvent>
+    event_handle: u64
+    notify_hwnd: i64
+    notify_msg: i32
+    notify_instance_data: i64
+    notify_flags: i32
+    cancelled_default_events: Set<i32>
+}
+
+priv fn fg_to_current_fmt(fg: FilterGraphObj, t: i64) -> i64 {
+    if fg.time_format == TIME_FORMAT_FRAME && fg.avg_time_per_frame_100ns > 0i64 {
+        t / fg.avg_time_per_frame_100ns
+    } else {
+        t
+    }
+}
+
+priv fn fg_from_current_fmt(fg: FilterGraphObj, v: i64) -> i64 {
+    if fg.time_format == TIME_FORMAT_FRAME && fg.avg_time_per_frame_100ns > 0i64 {
+        sat_mul_i64(v, fg.avg_time_per_frame_100ns)
+    } else {
+        v
+    }
+}
+
+priv fn fg_push_event(mut fg: FilterGraphObj, code: i32, param1: i64, param2: i64) needs { DshowVfw1Host } {
+    fg.events.push(GraphEvent { code, param1, param2 })
+    if fg.event_handle != 0u64 {
+        let _ = DshowVfw1Host.set_event(fg.event_handle)
+    }
+}
+
+priv fn fg_ensure_event_handle(mut fg: FilterGraphObj) -> u64 needs { DshowVfw1Host } {
+    if fg.event_handle == 0u64 {
+        let initial = !fg.events.is_empty()
+        fg.event_handle = DshowVfw1Host.create_event(true, initial)
+    }
+    fg.event_handle
+}
+
+priv fn fg_effective_pos(mut fg: FilterGraphObj, now: i64) -> i64 needs { DshowVfw1Host } {
+    if fg.fg_state == STATE_RUNNING {
+        let elapsed = if now > fg.run_start_ref_100ns { now - fg.run_start_ref_100ns } else { 0i64 }
+        let scaled = f64_to_i64_sat(elapsed.to_f64() * fg.rate)
+        let pos = sat_add_i64(fg.run_start_pos_100ns, scaled)
+        if fg.stop_pos_100ns > 0i64 && pos >= fg.stop_pos_100ns {
+            fg.current_pos_100ns = fg.stop_pos_100ns
+            let has_complete = for i in 0u64..fg.events.len() {
+                if fg.events[i].code == EC_COMPLETE {
+                    break true
+                }
+            } else { false }
+            if !has_complete {
+                fg_push_event(mut fg, EC_COMPLETE, S_OK.to_i64(), 0i64)
+            }
+        } else {
+            fg.current_pos_100ns = if pos < 0i64 { 0i64 } else { pos }
+        }
+    }
+    fg.current_pos_100ns
+}
+
+priv fn fg_apply_probe(mut fg: FilterGraphObj, probe: MediaFileProbe) {
+    if probe.duration_100ns > 0i64 {
+        fg.duration_100ns = probe.duration_100ns
+        fg.stop_pos_100ns = probe.duration_100ns
+    }
+    if probe.microsec_per_frame > 0u32 {
+        fg.avg_time_per_frame_100ns = probe.microsec_per_frame.to_i64() * 10i64
+    }
+    if probe.bitrate > 0i32 {
+        fg.bitrate = probe.bitrate
+    }
+    if probe.width > 0i32 && probe.height > 0i32 {
+        fg.video_width = probe.width
+        fg.video_height = probe.height
+        fg.src_rect = [0i32, 0i32, probe.width, probe.height]
+        fg.dst_rect = [0i32, 0i32, probe.width, probe.height]
+        fg.win_width = probe.width
+        fg.win_height = probe.height
+        fg.using_default_src = true
+        fg.using_default_dst = true
+    }
+}
+
+priv fn create_filter_graph(
+    mut state: DshowVfw1State,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let id = alloc_id(mut state)
+    let vtbls: [u64; 10] = [
+        VT_FG_GRAPH_BASE
+        VT_FG_CONTROL_BASE
+        VT_FG_SEEKING_BASE
+        VT_FG_POSITION_BASE
+        VT_FG_EVENT_BASE
+        VT_FG_AUDIO_BASE
+        VT_FG_VIDEO_BASE
+        VT_FG_WINDOW_BASE
+        VT_FG_MEDIA_FLT_BASE
+        VT_FG_FRAME_STEP_BASE
+    ]
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER_GRAPH, id, vtbls) else {
+        return E_OUTOFMEMORY
+    }
+    state.graphs.insert(id, FilterGraphObj {
+        refs: 1u32
+        base_va
+        clsid
+        filters: []
+        fg_state: STATE_STOPPED
+        clock: 0u64
+        aborted: false
+        log_file: 0u64
+        time_format: TIME_FORMAT_MEDIA_TIME
+        duration_100ns: 0i64
+        current_pos_100ns: 0i64
+        stop_pos_100ns: 0i64
+        preroll_100ns: 0i64
+        rate: 1.0
+        run_start_ref_100ns: 0i64
+        run_start_pos_100ns: 0i64
+        avg_time_per_frame_100ns: 333_333i64
+        bitrate: 0i32
+        volume: 0i32
+        balance: 0i32
+        video_width: 0i32
+        video_height: 0i32
+        src_rect: [0i32, 0i32, 0i32, 0i32]
+        dst_rect: [0i32, 0i32, 0i32, 0i32]
+        using_default_src: true
+        using_default_dst: true
+        caption: "ActiveMovie Window"
+        window_style: 0x16CF_0000i32
+        window_style_ex: 0i32
+        auto_show: OATRUE
+        window_state: 1i32
+        background_palette: OAFALSE
+        visible: OAFALSE
+        win_left: 0i32
+        win_top: 0i32
+        win_width: 320i32
+        win_height: 240i32
+        owner: 0i64
+        message_drain: 0i64
+        border_color: 0i32
+        fullscreen_mode: OAFALSE
+        cursor_hidden: OAFALSE
+        events: []
+        event_handle: 0u64
+        notify_hwnd: 0i64
+        notify_msg: 0i32
+        notify_instance_data: 0i64
+        notify_flags: 0i32
+        cancelled_default_events: Set.new()
+    })
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+priv fn fg_qi_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    let bva = fg.base_va
+    let off_opt: Option<u64> = if iid == IID_IUNKNOWN || iid == IID_IFILTERGRAPH || iid == IID_IGRAPHBUILDER || iid == IID_IFILTERGRAPH2 {
+        .Some(0u64)
+    } else if iid == IID_IMEDIACONTROL || iid == IID_IDISPATCH {
+        .Some(8u64)
+    } else if iid == IID_IMEDIASEEKING {
+        .Some(16u64)
+    } else if iid == IID_IMEDIAPOSITION {
+        .Some(24u64)
+    } else if iid == IID_IMEDIAEVENT || iid == IID_IMEDIAEVENTEX {
+        .Some(32u64)
+    } else if iid == IID_IBASICAUDIO {
+        .Some(40u64)
+    } else if iid == IID_IBASICVIDEO || iid == IID_IBASICVIDEO2 {
+        .Some(48u64)
+    } else if iid == IID_IVIDEOWINDOW {
+        .Some(56u64)
+    } else if iid == IID_IMEDIAFILTER || iid == IID_IPERSIST {
+        .Some(64u64)
+    } else if iid == IID_IVIDEOFRAMESTEP {
+        .Some(72u64)
+    } else {
+        .None
+    }
+    let .Some(off) = off_opt else {
+        state.graphs.insert(id, move fg)
+        return E_NOINTERFACE
+    }
+    fg.refs = sat_add32(fg.refs, 1u32)
+    state.graphs.insert(id, move fg)
+    write_out_u64(ppv, bva + off)
+}
+
+priv fn fg_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
+    let .Some(fg) = state.graphs.remove(id) else { return 0u32 }
+    let next = sat_add32(fg.refs, 1u32)
+    fg.refs = next
+    state.graphs.insert(id, move fg)
+    next
+}
+
+priv fn fg_release_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(fg) = state.graphs.remove(id) else { return 0u32 }
+    if fg.refs <= 1u32 {
+        let flts: Vec<u64> = []
+        for i in 0u64..fg.filters.len() { flts.push(fg.filters[i].ptr) }
+        let clock = fg.clock
+        let evt = fg.event_handle
+        free_com_faces(mut state, fg.base_va, 10u64)
+        for i in 0u64..flts.len() {
+            let f = flts[i]
+            if f != 0u64 {
+                let _ = com_call_slot(mut state, f, 13u64, 0u64, 0u64, 0u64)
+                com_release(mut state, f)
+            }
+        }
+        if clock != 0u64 { com_release(mut state, clock) }
+        if evt != 0u64 { let _ = DshowVfw1Host.close_handle(evt) }
+        0u32
+    } else {
+        let next = fg.refs - 1u32
+        fg.refs = next
+        state.graphs.insert(id, move fg)
+        next
+    }
+}
+
+priv fn fg_add_filter_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    p_filter: u64,
+    p_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if p_filter == 0u64 { return E_POINTER }
+    let req_name = if p_name == 0u64 {
+        format_hex8_lower(low_u32(p_filter))
+    } else {
+        read_wide_z(p_name)
+    }
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    let name = req_name.clone()
+    let dup = false
+    let suffix: u32 = 1u32
+    while true {
+        let exists = for i in 0u64..fg.filters.len() {
+            if fg.filters[i].name == name {
+                break true
+            }
+        } else { false }
+        if !exists { break }
+        dup = true
+        name = "$req_name ${format_dec4(suffix)}"
+        suffix += 1u32
+    }
+    let graph_va = fg.base_va
+    let clock = fg.clock
+    fg.filters.push(GraphFilterEntry { name: name.clone(), ptr: p_filter })
+    state.graphs.insert(id, move fg)
+    com_add_ref(mut state, p_filter)
+    let raw_name = win32_rt_base.utf8_to_utf16le_z(name)
+    let name_va = heap_alloc_zero(mut state, raw_name.len())
+    if name_va != 0u64 { guest_write_bytes(name_va, raw_name) }
+    let jhr = com_call_slot(mut state, p_filter, 13u64, graph_va, name_va, 0u64)
+    if name_va != 0u64 { heap_free_raw(mut state, name_va) }
+    if jhr < 0i32 {
+        if state.graphs.remove(id) is .Some(fg2) {
+            let kept: Vec<GraphFilterEntry> = []
+            for i in 0u64..fg2.filters.len() {
+                if fg2.filters[i].ptr != p_filter {
+                    kept.push(GraphFilterEntry { name: fg2.filters[i].name.clone(), ptr: fg2.filters[i].ptr })
+                }
+            }
+            fg2.filters = move kept
+            state.graphs.insert(id, move fg2)
+        }
+        com_release(mut state, p_filter)
+        return jhr
+    }
+    if clock != 0u64 {
+        let _ = com_call_slot(mut state, p_filter, 8u64, clock, 0u64, 0u64)
+    }
+    if dup { VFW_S_DUPLICATE_NAME } else { S_OK }
+}
+
+priv fn fg_set_state_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    new_state: i32,
+    t_start: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let now = current_ref_time_100ns(mut state)
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    let cur_pos = fg_effective_pos(mut fg, now)
+    if new_state == STATE_RUNNING {
+        fg.run_start_ref_100ns = now
+        fg.run_start_pos_100ns = cur_pos
+    } else if new_state == STATE_PAUSED {
+        fg.current_pos_100ns = cur_pos
+        fg_push_event(mut fg, EC_PAUSED, S_OK.to_i64(), 0i64)
+    } else if new_state == STATE_STOPPED {
+        fg.current_pos_100ns = cur_pos
+    }
+    fg.fg_state = new_state
+    let flts: Vec<u64> = []
+    for i in 0u64..fg.filters.len() { flts.push(fg.filters[i].ptr) }
+    state.graphs.insert(id, move fg)
+    for i in 0u64..flts.len() {
+        if flts[i] != 0u64 { com_add_ref(mut state, flts[i]) }
+    }
+    for i in 0u64..flts.len() {
+        let f = flts[i]
+        if f != 0u64 {
+            if new_state == STATE_STOPPED {
+                let _ = com_call_slot(mut state, f, 4u64, 0u64, 0u64, 0u64)
+            } else if new_state == STATE_PAUSED {
+                let _ = com_call_slot(mut state, f, 5u64, 0u64, 0u64, 0u64)
+            } else if new_state == STATE_RUNNING {
+                let _ = com_call_slot(mut state, f, 6u64, t_start.cast_unsigned(), 0u64, 0u64)
+            }
+            com_release(mut state, f)
+        }
+    }
+    S_OK
+}
+
+priv fn fg_set_sync_source_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    p_clock: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if p_clock != 0u64 { com_add_ref(mut state, p_clock) }
+    let .Some(fg) = state.graphs.remove(id) else {
+        if p_clock != 0u64 { com_release(mut state, p_clock) }
+        return E_INVALIDARG
+    }
+    let old = fg.clock
+    fg.clock = p_clock
+    fg_push_event(mut fg, EC_CLOCK_CHANGED, 0i64, 0i64)
+    let flts: Vec<u64> = []
+    for i in 0u64..fg.filters.len() { flts.push(fg.filters[i].ptr) }
+    state.graphs.insert(id, move fg)
+    for i in 0u64..flts.len() {
+        if flts[i] != 0u64 { com_add_ref(mut state, flts[i]) }
+    }
+    for i in 0u64..flts.len() {
+        let f = flts[i]
+        if f != 0u64 {
+            let _ = com_call_slot(mut state, f, 8u64, p_clock, 0u64, 0u64)
+            com_release(mut state, f)
+        }
+    }
+    if old != 0u64 { com_release(mut state, old) }
+    S_OK
+}
+
+priv fn fg_add_source_filter_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    file_name: u64,
+    filter_name: u64,
+    pp_filter: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if pp_filter == 0u64 || file_name == 0u64 {
+        write_null_out(pp_filter)
+        return E_POINTER
+    }
+    write_null_out(pp_filter)
+    let win_path = read_wide_z(file_name)
+    if win_path.is_empty() { return E_INVALIDARG }
+    if !DshowVfw1Host.file_is_regular(win_path) { return VFW_E_NOT_FOUND }
+    let sc = heap_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = create_async_reader(mut state, IID_IBASEFILTER, sc)
+    let flt = guest_rd_u64(sc) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 || flt == 0u64 { return if hr < 0i32 { hr } else { E_OUTOFMEMORY } }
+    let fsrc = match com_qi_guid(mut state, flt, IID_IFILESOURCEFILTER) {
+        .Ok(v) => v
+        .Err(e) => {
+            com_release(mut state, flt)
+            return e
+        }
+    }
+    let lhr = com_call_slot(mut state, fsrc, 3u64, file_name, 0u64, 0u64)
+    com_release(mut state, fsrc)
+    if lhr < 0i32 {
+        com_release(mut state, flt)
+        return lhr
+    }
+    if probe_media_file(win_path) is .Some(probe) {
+        if state.graphs.remove(id) is .Some(fg) {
+            fg_apply_probe(mut fg, probe)
+            state.graphs.insert(id, move fg)
+        }
+    }
+    let name_ptr = if filter_name == 0u64 { file_name } else { filter_name }
+    let ahr = fg_add_filter_inner(mut state, id, flt, name_ptr)
+    if ahr < 0i32 {
+        com_release(mut state, flt)
+        return ahr
+    }
+    write_out_u64(pp_filter, flt)
+}
+
+priv fn fg_render_file_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    file_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if file_name == 0u64 { return E_POINTER }
+    let sc = heap_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = fg_add_source_filter_inner(mut state, id, file_name, file_name, sc)
+    let src = guest_rd_u64(sc) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return hr }
+    if src != 0u64 { com_release(mut state, src) }
+    S_OK
+}
+
+priv fn fg_reconnect_ex_inner(
+    mut state: DshowVfw1State,
+    ppin: u64,
+    pmt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if ppin == 0u64 { return E_POINTER }
+    let sc = heap_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_slot(mut state, ppin, 6u64, sc, 0u64, 0u64)
+    let peer = guest_rd_u64(sc) ?? 0u64
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 || peer == 0u64 { return VFW_E_NOT_CONNECTED }
+    let _ = com_call_slot(mut state, ppin, 5u64, 0u64, 0u64, 0u64)
+    let _ = com_call_slot(mut state, peer, 5u64, 0u64, 0u64, 0u64)
+    let chr = com_call_slot(mut state, ppin, 3u64, peer, pmt, 0u64)
+    com_release(mut state, peer)
+    chr
+}
+
+// ---------------------------------------------------------------------------
+// IFilterGraph2 (21 slots, face 0)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_graph(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 0u32) else {
+        if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
+        else if slot == 5u64 { write_null_out(a.rdx) }
+        else if slot == 14u64 { write_null_out(a.r9) }
+        else if slot == 18u64 { write_null_out(a.arg(4u64)) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        3u64 => hr_ret(fg_add_filter_inner(mut state, id, a.rdx, a.r8))
+        4u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let removed: u64 = 0u64
+            let kept: Vec<GraphFilterEntry> = []
+            for i in 0u64..fg.filters.len() {
+                if removed == 0u64 && fg.filters[i].ptr == a.rdx {
+                    removed = fg.filters[i].ptr
+                } else {
+                    kept.push(GraphFilterEntry { name: fg.filters[i].name.clone(), ptr: fg.filters[i].ptr })
+                }
+            }
+            fg.filters = move kept
+            state.graphs.insert(id, move fg)
+            if removed != 0u64 {
+                let _ = com_call_slot(mut state, removed, 13u64, 0u64, 0u64, 0u64)
+                com_release(mut state, removed)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(S_FALSE)
+            }
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let ptrs: Vec<u64> = []
+            for i in 0u64..fg.filters.len() { ptrs.push(fg.filters[i].ptr) }
+            for i in 0u64..ptrs.len() {
+                if ptrs[i] != 0u64 { com_add_ref(mut state, ptrs[i]) }
+            }
+            let ef = create_enum_filters(mut state, move ptrs, 0u64)
+            if ef == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, ef))
+        }
+        6u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let want = read_wide_z(a.rdx)
+            let found: u64 = 0u64
+            if state.graphs.get_view(id) is .Some(fg) {
+                for i in 0u64..fg.filters.len() {
+                    if fg.filters[i].name == want {
+                        found = fg.filters[i].ptr
+                        break
+                    }
+                }
+            }
+            if found != 0u64 {
+                com_add_ref(mut state, found)
+                hr_ret(write_out_u64(a.r8, found))
+            } else {
+                hr_ret(VFW_E_NOT_FOUND)
+            }
+        }
+        7u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            hr_ret(com_call_slot(mut state, a.rdx, 3u64, a.r8, a.r9, 0u64))
+        }
+        8u64 => hr_ret(fg_reconnect_ex_inner(mut state, a.rdx, 0u64))
+        9u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            hr_ret(com_call_slot(mut state, a.rdx, 5u64, 0u64, 0u64, 0u64))
+        }
+        10u64 => {
+            let sc = heap_alloc_zero(mut state, 8u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            let hr = create_system_clock(mut state, IID_IREFERENCECLOCK, sc)
+            let clk = guest_rd_u64(sc) ?? 0u64
+            heap_free_raw(mut state, sc)
+            if hr < 0i32 || clk == 0u64 { return hr_ret(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+            let res = fg_set_sync_source_inner(mut state, id, clk)
+            com_release(mut state, clk)
+            hr_ret(res)
+        }
+        11u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            hr_ret(com_call_slot(mut state, a.rdx, 3u64, a.r8, 0u64, 0u64))
+        }
+        12u64 | 20u64 => hr_ret(if a.rdx == 0u64 { E_POINTER } else { S_OK })
+        13u64 => hr_ret(fg_render_file_inner(mut state, id, a.rdx))
+        14u64 => hr_ret(fg_add_source_filter_inner(mut state, id, a.rdx, a.r8, a.r9))
+        15u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.log_file = a.rdx
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.aborted = true
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if fg.aborted { S_FALSE } else { S_OK })
+        }
+        18u64 => {
+            let p_mon = a.rdx
+            let p_ctx = a.r8
+            let fname = a.r9
+            let pp_flt = a.arg(4u64)
+            if pp_flt == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(pp_flt)
+            if p_mon == 0u64 { return hr_ret(E_POINTER) }
+            let sc = heap_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            write_guid(sc, IID_IBASEFILTER)
+            let bhr = com_call_slot4(mut state, p_mon, 8u64, p_ctx, 0u64, sc, sc + 16u64)
+            let flt = guest_rd_u64(sc + 16u64) ?? 0u64
+            heap_free_raw(mut state, sc)
+            if bhr < 0i32 || flt == 0u64 { return hr_ret(if bhr < 0i32 { bhr } else { E_FAIL }) }
+            let ahr = fg_add_filter_inner(mut state, id, flt, fname)
+            if ahr < 0i32 {
+                com_release(mut state, flt)
+                return hr_ret(ahr)
+            }
+            hr_ret(write_out_u64(pp_flt, flt))
+        }
+        19u64 => hr_ret(fg_reconnect_ex_inner(mut state, a.rdx, a.r8))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaControl (16 slots, face 1)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_control(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 1u32) else {
+        if slot == 0u64 || slot == 12u64 { write_null_out(a.r8) }
+        else if slot == 13u64 || slot == 14u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            let now = current_ref_time_100ns(mut state)
+            hr_ret(fg_set_state_inner(mut state, id, STATE_RUNNING, now))
+        }
+        8u64 => hr_ret(fg_set_state_inner(mut state, id, STATE_PAUSED, 0i64))
+        9u64 => hr_ret(fg_set_state_inner(mut state, id, STATE_STOPPED, 0i64))
+        10u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.r8, fg.fg_state))
+        }
+        11u64 => hr_ret(fg_render_file_inner(mut state, id, a.rdx))
+        12u64 => hr_ret(fg_add_source_filter_inner(mut state, id, a.rdx, a.rdx, a.r8))
+        13u64 | 14u64 => {
+            write_null_out(a.rdx)
+            hr_ret(E_NOTIMPL)
+        }
+        15u64 => {
+            let _ = fg_set_state_inner(mut state, id, STATE_PAUSED, 0i64)
+            hr_ret(fg_set_state_inner(mut state, id, STATE_STOPPED, 0i64))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaSeeking (20 slots, face 2; slot 17 SetRate reads xmm1)
+// ---------------------------------------------------------------------------
+
+priv fn fg_set_rate_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    d_rate: f64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if !std.f64.is_finite(d_rate) || d_rate <= 0.0 { return E_INVALIDARG }
+    let now = current_ref_time_100ns(mut state)
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    let pos = fg_effective_pos(mut fg, now)
+    fg.run_start_pos_100ns = pos
+    fg.run_start_ref_100ns = now
+    fg.rate = d_rate
+    state.graphs.insert(id, move fg)
+    S_OK
+}
+
+priv fn dispatch_fg_seeking(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 2u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        3u64 => hr_ret(write_out_u32(a.rdx, DEFAULT_SEEK_CAPS))
+        4u64 => {
+            if !writable_ptr(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            let req = guest_rd_u32(a.rdx)
+            let matched = req & DEFAULT_SEEK_CAPS
+            guest_wr_u32(a.rdx, matched)
+            hr_ret(if matched == req { S_OK } else if matched != 0u32 { S_FALSE } else { E_FAIL })
+        }
+        5u64 => {
+            let .Some(fmt) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            hr_ret(if fmt == TIME_FORMAT_MEDIA_TIME || fmt == TIME_FORMAT_FRAME { S_OK } else { S_FALSE })
+        }
+        6u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            write_guid(a.rdx, TIME_FORMAT_MEDIA_TIME)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            write_guid(a.rdx, fg.time_format)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let .Some(fmt) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if fg.time_format == fmt { S_OK } else { S_FALSE })
+        }
+        9u64 => {
+            let .Some(fmt) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if fmt != TIME_FORMAT_MEDIA_TIME && fmt != TIME_FORMAT_FRAME { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.time_format = fmt
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i64(a.rdx, fg_to_current_fmt(fg, fg.duration_100ns)))
+        }
+        11u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i64(a.rdx, fg_to_current_fmt(fg, fg.stop_pos_100ns)))
+        }
+        12u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let now = current_ref_time_100ns(mut state)
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let pos = fg_effective_pos(mut fg, now)
+            let out = fg_to_current_fmt(fg, pos)
+            state.graphs.insert(id, move fg)
+            hr_ret(write_out_i64(a.rdx, out))
+        }
+        13u64 => {
+            let p_target = a.rdx
+            if !writable_ptr(p_target, 8u64) { return hr_ret(E_POINTER) }
+            let source = a.r9.cast_signed()
+            let dst_opt = read_guid_opt(a.r8)
+            let src_opt = read_guid_opt(a.arg(4u64))
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let src_fmt = src_opt ?? fg.time_format
+            let dst_fmt = dst_opt ?? fg.time_format
+            let fd = if fg.avg_time_per_frame_100ns < 1i64 { 1i64 } else { fg.avg_time_per_frame_100ns }
+            let in_100ns = if src_fmt == TIME_FORMAT_MEDIA_TIME {
+                source
+            } else if src_fmt == TIME_FORMAT_FRAME {
+                sat_mul_i64(source, fd)
+            } else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let out = if dst_fmt == TIME_FORMAT_MEDIA_TIME {
+                in_100ns
+            } else if dst_fmt == TIME_FORMAT_FRAME {
+                in_100ns / fd
+            } else {
+                return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_i64(p_target, out)
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            let p_cur = a.rdx
+            let cur_flags = low_u32(a.r8)
+            let p_stop = a.r9
+            let stop_flags = a.u32(4u64)
+            let cur_mode = cur_flags & AM_SEEKING_POSITIONING_BITS_MASK
+            let stop_mode = stop_flags & AM_SEEKING_POSITIONING_BITS_MASK
+            let now = current_ref_time_100ns(mut state)
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            if cur_mode != AM_SEEKING_NO_POSITIONING {
+                if !readable_ptr(p_cur, 8u64) {
+                    state.graphs.insert(id, move fg)
+                    return hr_ret(E_POINTER)
+                }
+                let val = fg_from_current_fmt(fg, guest_rd_i64(p_cur))
+                let cur = fg_effective_pos(mut fg, now)
+                let new_cur = if cur_mode == AM_SEEKING_ABSOLUTE_POSITIONING {
+                    val
+                } else if cur_mode == AM_SEEKING_RELATIVE_POSITIONING {
+                    sat_add_i64(cur, val)
+                } else {
+                    state.graphs.insert(id, move fg)
+                    return hr_ret(E_INVALIDARG)
+                }
+                let clamped = if new_cur < 0i64 { 0i64 } else { new_cur }
+                fg.current_pos_100ns = clamped
+                fg.run_start_pos_100ns = clamped
+                fg.run_start_ref_100ns = now
+            }
+            if stop_mode != AM_SEEKING_NO_POSITIONING {
+                if !readable_ptr(p_stop, 8u64) {
+                    state.graphs.insert(id, move fg)
+                    return hr_ret(E_POINTER)
+                }
+                let val = fg_from_current_fmt(fg, guest_rd_i64(p_stop))
+                let new_stop = if stop_mode == AM_SEEKING_ABSOLUTE_POSITIONING {
+                    val
+                } else if stop_mode == AM_SEEKING_RELATIVE_POSITIONING {
+                    sat_add_i64(fg.stop_pos_100ns, val)
+                } else if stop_mode == AM_SEEKING_INCREMENTAL_POSITIONING {
+                    sat_add_i64(fg.current_pos_100ns, val)
+                } else {
+                    state.graphs.insert(id, move fg)
+                    return hr_ret(E_INVALIDARG)
+                }
+                fg.stop_pos_100ns = if new_stop < 0i64 { 0i64 } else { new_stop }
+            }
+            let out_cur = fg_to_current_fmt(fg, fg.current_pos_100ns)
+            let out_stop = fg_to_current_fmt(fg, fg.stop_pos_100ns)
+            state.graphs.insert(id, move fg)
+            if (cur_flags & AM_SEEKING_RETURN_TIME) != 0u32 && writable_ptr(p_cur, 8u64) {
+                guest_wr_i64(p_cur, out_cur)
+            }
+            if (stop_flags & AM_SEEKING_RETURN_TIME) != 0u32 && writable_ptr(p_stop, 8u64) {
+                guest_wr_i64(p_stop, out_stop)
+            }
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            let now = current_ref_time_100ns(mut state)
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let cur = fg_to_current_fmt(fg, fg_effective_pos(mut fg, now))
+            let stop = fg_to_current_fmt(fg, fg.stop_pos_100ns)
+            state.graphs.insert(id, move fg)
+            if a.rdx != 0u64 { let _ = write_out_i64(a.rdx, cur) }
+            if a.r8 != 0u64 { let _ = write_out_i64(a.r8, stop) }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let latest = fg_to_current_fmt(fg, fg.duration_100ns)
+            if a.rdx != 0u64 { let _ = write_out_i64(a.rdx, 0i64) }
+            if a.r8 != 0u64 { let _ = write_out_i64(a.r8, latest) }
+            hr_ret(S_OK)
+        }
+        17u64 => hr_ret(fg_set_rate_inner(mut state, id, std.f64.from_bits(a.xmm1)))
+        18u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.rate))
+        }
+        19u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i64(a.rdx, fg.preroll_100ns))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaPosition (18 slots, face 3; slots 8/11/13/14 read xmm1)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_position(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 3u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.duration_100ns.to_f64() / UNITS_PER_SEC_F))
+        }
+        8u64 => {
+            let t = std.f64.from_bits(a.xmm1)
+            if !std.f64.is_finite(t) || t < 0.0 { return hr_ret(E_INVALIDARG) }
+            let now = current_ref_time_100ns(mut state)
+            let ticks = f64_to_i64_sat(t * UNITS_PER_SEC_F)
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.current_pos_100ns = ticks
+                fg.run_start_pos_100ns = ticks
+                fg.run_start_ref_100ns = now
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let now = current_ref_time_100ns(mut state)
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let pos = fg_effective_pos(mut fg, now)
+            state.graphs.insert(id, move fg)
+            hr_ret(write_out_f64(a.rdx, pos.to_f64() / UNITS_PER_SEC_F))
+        }
+        10u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.stop_pos_100ns.to_f64() / UNITS_PER_SEC_F))
+        }
+        11u64 => {
+            let t = std.f64.from_bits(a.xmm1)
+            if !std.f64.is_finite(t) || t < 0.0 { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.stop_pos_100ns = f64_to_i64_sat(t * UNITS_PER_SEC_F)
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.preroll_100ns.to_f64() / UNITS_PER_SEC_F))
+        }
+        13u64 => {
+            let t = std.f64.from_bits(a.xmm1)
+            if !std.f64.is_finite(t) || t < 0.0 { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.preroll_100ns = f64_to_i64_sat(t * UNITS_PER_SEC_F)
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        14u64 => hr_ret(fg_set_rate_inner(mut state, id, std.f64.from_bits(a.xmm1)))
+        15u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.rate))
+        }
+        16u64 | 17u64 => hr_ret(write_out_i32(a.rdx, OATRUE))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaFilter (10 slots, face 8) & IVideoFrameStep (6 slots, face 9)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_media_flt(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 8u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 9u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        3u64 => {
+            if !writable_ptr(a.rdx, 16u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            write_guid(a.rdx, fg.clsid)
+            hr_ret(S_OK)
+        }
+        4u64 => hr_ret(fg_set_state_inner(mut state, id, STATE_STOPPED, 0i64))
+        5u64 => hr_ret(fg_set_state_inner(mut state, id, STATE_PAUSED, 0i64))
+        6u64 => hr_ret(fg_set_state_inner(mut state, id, STATE_RUNNING, a.rdx.cast_signed()))
+        7u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.r8, fg.fg_state))
+        }
+        8u64 => hr_ret(fg_set_sync_source_inner(mut state, id, a.rdx))
+        9u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let clk = fg.clock
+            if clk != 0u64 {
+                com_add_ref(mut state, clk)
+                return hr_ret(write_out_u64(a.rdx, clk))
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_fg_frame_step(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 9u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        3u64 => {
+            let count = low_u32(a.rdx).to_i64()
+            if state.graphs.remove(id) is .Some(fg) {
+                let delta = sat_mul_i64(count, fg.avg_time_per_frame_100ns)
+                fg.current_pos_100ns = sat_add_i64(fg.current_pos_100ns, delta)
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        4u64 | 5u64 => hr_ret(S_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

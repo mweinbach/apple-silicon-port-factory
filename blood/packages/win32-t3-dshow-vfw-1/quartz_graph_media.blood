@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/graph.rs.
+// Derived from Wine 11.23 dlls/quartz/{filtergraph,window}.c (Wine project authors).
+// Copyright 2002 Lionel Ulmer, 2002-2003 Robert Shearman, 2004 Christian Costa.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_FilterGraph` media/window faces: `IMediaEventEx` (16), `IBasicAudio`
+/// (11), `IBasicVideo2` (40), and `IVideoWindow` (46, preserving the exact
+/// get-before-put order on slots 33..36 for `BorderColor` and `FullScreenMode`).
+namespace win32_t3_dshow_vfw_1
+
+priv fn fg_pop_front_event(mut fg: FilterGraphObj) -> Option<GraphEvent> needs { DshowVfw1Host } {
+    if fg.events.is_empty() { return .None }
+    let first = fg.events[0u64]
+    let rest: Vec<GraphEvent> = Vec.with_capacity(fg.events.len() - 1u64)
+    for i in 1u64..fg.events.len() { rest.push(fg.events[i]) }
+    fg.events = move rest
+    if fg.events.is_empty() && fg.event_handle != 0u64 {
+        let _ = DshowVfw1Host.reset_event(fg.event_handle)
+    }
+    .Some(first)
+}
+
+priv fn fg_get_event_inner(
+    mut state: DshowVfw1State,
+    id: u32,
+    p_code: u64,
+    p_p1: u64,
+    p_p2: u64,
+    ms_timeout: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if !writable_ptr(p_code, 4u64) || !writable_ptr(p_p1, 8u64) || !writable_ptr(p_p2, 8u64) {
+        return E_POINTER
+    }
+    let now = current_ref_time_100ns(mut state)
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    let _ = fg_effective_pos(mut fg, now)
+    let ev_opt = fg_pop_front_event(mut fg)
+    let wait_h: u64 = if ev_opt.is_none() && ms_timeout != 0i32 {
+        fg_ensure_event_handle(mut fg)
+    } else {
+        0u64
+    }
+    state.graphs.insert(id, move fg)
+    if ev_opt is .Some(ev) {
+        guest_wr_i32(p_code, ev.code)
+        guest_wr_i64(p_p1, ev.param1)
+        guest_wr_i64(p_p2, ev.param2)
+        return S_OK
+    }
+    if wait_h != 0u64 {
+        let w = DshowVfw1Host.wait_for_single_object(wait_h, ms_timeout.cast_unsigned())
+        if w == WAIT_OBJECT_0 {
+            if state.graphs.remove(id) is .Some(fg2) {
+                let ev2 = fg_pop_front_event(mut fg2)
+                state.graphs.insert(id, move fg2)
+                if ev2 is .Some(ev) {
+                    guest_wr_i32(p_code, ev.code)
+                    guest_wr_i64(p_p1, ev.param1)
+                    guest_wr_i64(p_p2, ev.param2)
+                    return S_OK
+                }
+            }
+        }
+    }
+    E_ABORT
+}
+
+// ---------------------------------------------------------------------------
+// IMediaEventEx (16 slots, face 4)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_event(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 4u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let h = fg_ensure_event_handle(mut fg)
+            state.graphs.insert(id, move fg)
+            hr_ret(write_out_u64(a.rdx, h))
+        }
+        8u64 => hr_ret(fg_get_event_inner(mut state, id, a.rdx, a.r8, a.r9, low_i32(a.arg(4u64))))
+        9u64 => {
+            let ms_timeout = low_i32(a.rdx)
+            let p_ev = a.r8
+            if !writable_ptr(p_ev, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_i32(p_ev, 0i32)
+            let sc = heap_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            let hr = fg_get_event_inner(mut state, id, sc, sc + 8u64, sc + 16u64, ms_timeout)
+            let code = guest_rd_u32(sc).cast_signed()
+            heap_free_raw(mut state, sc)
+            if hr == S_OK && (code == EC_COMPLETE || code == EC_USERABORT || code == EC_ERRORABORT) {
+                guest_wr_i32(p_ev, code)
+                return hr_ret(S_OK)
+            }
+            if state.graphs.get_view(id) is .Some(fg) {
+                if fg.fg_state == STATE_STOPPED {
+                    guest_wr_i32(p_ev, EC_COMPLETE)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(E_ABORT)
+        }
+        10u64 => {
+            let ev = low_i32(a.rdx)
+            if state.graphs.remove(id) is .Some(fg) {
+                let _ = fg.cancelled_default_events.insert(ev)
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            let ev = low_i32(a.rdx)
+            if state.graphs.remove(id) is .Some(fg) {
+                let _ = fg.cancelled_default_events.remove(ev)
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        12u64 => hr_ret(S_OK)
+        13u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.notify_hwnd = a.rdx.cast_signed()
+                fg.notify_msg = low_i32(a.r8)
+                fg.notify_instance_data = a.r9.cast_signed()
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            let flags = low_i32(a.rdx)
+            if flags != 0i32 && flags != 1i32 { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.notify_flags = flags
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.notify_flags))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IBasicAudio (11 slots, face 5)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fg_audio(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 5u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            let v = low_i32(a.rdx)
+            if v < -10_000i32 || v > 0i32 { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.volume = v
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.volume))
+        }
+        9u64 => {
+            let b = low_i32(a.rdx)
+            if b < -10_000i32 || b > 10_000i32 { return hr_ret(E_INVALIDARG) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.balance = b
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.balance))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IBasicVideo2 (40 slots, face 6)
+// ---------------------------------------------------------------------------
+
+priv fn bv_put_rect_idx(mut state: DshowVfw1State, id: u32, is_src: bool, idx: u64, val: i32) -> i32 {
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    if is_src {
+        fg.src_rect[idx] = val
+        fg.using_default_src = false
+    } else {
+        fg.dst_rect[idx] = val
+        fg.using_default_dst = false
+    }
+    state.graphs.insert(id, move fg)
+    S_OK
+}
+
+priv fn bv_get_rect_idx(
+    state: DshowVfw1State,
+    id: u32,
+    is_src: bool,
+    idx: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(fg) = state.graphs.get_view(id) else { return E_INVALIDARG }
+    let v = if is_src { fg.src_rect[idx] } else { fg.dst_rect[idx] }
+    write_out_i32(out, v)
+}
+
+priv fn write_4_i32(
+    p0: u64, p1: u64, p2: u64, p3: u64,
+    v0: i32, v1: i32, v2: i32, v3: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if !writable_ptr(p0, 4u64) || !writable_ptr(p1, 4u64) || !writable_ptr(p2, 4u64) || !writable_ptr(p3, 4u64) {
+        return E_POINTER
+    }
+    guest_wr_i32(p0, v0)
+    guest_wr_i32(p1, v1)
+    guest_wr_i32(p2, v2)
+    guest_wr_i32(p3, v3)
+    S_OK
+}
+
+priv fn dispatch_fg_video(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 6u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_f64(a.rdx, fg.avg_time_per_frame_100ns.to_f64() / UNITS_PER_SEC_F))
+        }
+        8u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.bitrate))
+        }
+        9u64 => hr_ret(write_out_i32(a.rdx, 0i32))
+        10u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.video_width))
+        }
+        11u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i32(a.rdx, fg.video_height))
+        }
+        12u64 => hr_ret(bv_put_rect_idx(mut state, id, true, 0u64, low_i32(a.rdx)))
+        13u64 => hr_ret(bv_get_rect_idx(state, id, true, 0u64, a.rdx))
+        14u64 => hr_ret(bv_put_rect_idx(mut state, id, true, 2u64, low_i32(a.rdx)))
+        15u64 => hr_ret(bv_get_rect_idx(state, id, true, 2u64, a.rdx))
+        16u64 => hr_ret(bv_put_rect_idx(mut state, id, true, 1u64, low_i32(a.rdx)))
+        17u64 => hr_ret(bv_get_rect_idx(state, id, true, 1u64, a.rdx))
+        18u64 => hr_ret(bv_put_rect_idx(mut state, id, true, 3u64, low_i32(a.rdx)))
+        19u64 => hr_ret(bv_get_rect_idx(state, id, true, 3u64, a.rdx))
+        20u64 => hr_ret(bv_put_rect_idx(mut state, id, false, 0u64, low_i32(a.rdx)))
+        21u64 => hr_ret(bv_get_rect_idx(state, id, false, 0u64, a.rdx))
+        22u64 => hr_ret(bv_put_rect_idx(mut state, id, false, 2u64, low_i32(a.rdx)))
+        23u64 => hr_ret(bv_get_rect_idx(state, id, false, 2u64, a.rdx))
+        24u64 => hr_ret(bv_put_rect_idx(mut state, id, false, 1u64, low_i32(a.rdx)))
+        25u64 => hr_ret(bv_get_rect_idx(state, id, false, 1u64, a.rdx))
+        26u64 => hr_ret(bv_put_rect_idx(mut state, id, false, 3u64, low_i32(a.rdx)))
+        27u64 => hr_ret(bv_get_rect_idx(state, id, false, 3u64, a.rdx))
+        28u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.src_rect = [low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), low_i32(a.arg(4u64))]
+                fg.using_default_src = false
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        29u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let r = fg.src_rect
+            hr_ret(write_4_i32(a.rdx, a.r8, a.r9, a.arg(4u64), r[0u64], r[1u64], r[2u64], r[3u64]))
+        }
+        30u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.src_rect = [0i32, 0i32, fg.video_width, fg.video_height]
+                fg.using_default_src = true
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        31u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.dst_rect = [low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), low_i32(a.arg(4u64))]
+                fg.using_default_dst = false
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        32u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let r = fg.dst_rect
+            hr_ret(write_4_i32(a.rdx, a.r8, a.r9, a.arg(4u64), r[0u64], r[1u64], r[2u64], r[3u64]))
+        }
+        33u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.dst_rect = [0i32, 0i32, fg.video_width, fg.video_height]
+                fg.using_default_dst = true
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        34u64 => {
+            if !writable_ptr(a.rdx, 4u64) || !writable_ptr(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            guest_wr_i32(a.rdx, fg.video_width)
+            guest_wr_i32(a.r8, fg.video_height)
+            hr_ret(S_OK)
+        }
+        35u64 => {
+            if a.r9 != 0u64 { let _ = write_out_i32(a.r9, 0i32) }
+            hr_ret(VFW_E_NO_ACCEPTABLE_TYPES)
+        }
+        36u64 => {
+            if !writable_ptr(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let w = if fg.video_width < 0i32 { 0u64 } else { fg.video_width.to_u64() }
+            let h = if fg.video_height < 0i32 { 0u64 } else { fg.video_height.to_u64() }
+            if w == 0u64 || h == 0u64 { return hr_ret(VFW_E_NOT_PAUSED) }
+            let img_bytes = sat_mul64(sat_mul64(w, h), 4u64)
+            let total = sat_add64(40u64, img_bytes)
+            if total > MAX_SAMPLE_ALLOC_BYTES { return hr_ret(E_OUTOFMEMORY) }
+            if a.r8 == 0u64 {
+                guest_wr_i32(a.rdx, total.to_i32())
+                return hr_ret(S_OK)
+            }
+            let avail_i = guest_rd_u32(a.rdx).cast_signed()
+            let avail = if avail_i < 0i32 { 0u64 } else { avail_i.to_u64() }
+            if avail < total || !writable_ptr(a.r8, total) { return hr_ret(E_OUTOFMEMORY) }
+            guest_zero(a.r8, 40u64)
+            guest_wr_u32(a.r8, 40u32)
+            guest_wr_i32(a.r8 + 4u64, w.to_i32())
+            guest_wr_i32(a.r8 + 8u64, h.to_i32())
+            guest_wr_u16(a.r8 + 12u64, 1u16)
+            guest_wr_u16(a.r8 + 14u64, 32u16)
+            guest_wr_u32(a.r8 + 20u64, img_bytes.to_u32())
+            guest_zero(a.r8 + 40u64, img_bytes)
+            guest_wr_i32(a.rdx, total.to_i32())
+            hr_ret(S_OK)
+        }
+        37u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if fg.using_default_src { S_OK } else { S_FALSE })
+        }
+        38u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(if fg.using_default_dst { S_OK } else { S_FALSE })
+        }
+        39u64 => {
+            if !writable_ptr(a.rdx, 4u64) || !writable_ptr(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if fg.video_width > 0i32 && fg.video_height > 0i32 {
+                guest_wr_i32(a.rdx, fg.video_width)
+                guest_wr_i32(a.r8, fg.video_height)
+            } else {
+                guest_wr_i32(a.rdx, 4i32)
+                guest_wr_i32(a.r8, 3i32)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IVideoWindow (46 slots, face 7; slots 33-36 are get BEFORE put!)
+// ---------------------------------------------------------------------------
+
+priv fn vw_put_i32(mut state: DshowVfw1State, id: u32, slot: u64, v: i32) -> i32 {
+    let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
+    match slot {
+        9u64 => fg.window_style = v
+        11u64 => fg.window_style_ex = v
+        13u64 => fg.auto_show = v
+        15u64 => fg.window_state = v
+        17u64 => fg.background_palette = v
+        19u64 => fg.visible = v
+        21u64 => fg.win_left = v
+        23u64 => fg.win_width = v
+        25u64 => fg.win_top = v
+        27u64 => fg.win_height = v
+        34u64 => fg.border_color = v
+        36u64 => fg.fullscreen_mode = v
+        44u64 => fg.cursor_hidden = if v != 0i32 { OATRUE } else { OAFALSE }
+        _ => {}
+    }
+    state.graphs.insert(id, move fg)
+    S_OK
+}
+
+priv fn vw_get_i32(
+    state: DshowVfw1State,
+    id: u32,
+    slot: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(fg) = state.graphs.get_view(id) else { return E_INVALIDARG }
+    let v = match slot {
+        10u64 => fg.window_style
+        12u64 => fg.window_style_ex
+        14u64 => fg.auto_show
+        16u64 => fg.window_state
+        18u64 => fg.background_palette
+        20u64 => fg.visible
+        22u64 => fg.win_left
+        24u64 => fg.win_width
+        26u64 => fg.win_top
+        28u64 => fg.win_height
+        33u64 => fg.border_color
+        35u64 => fg.fullscreen_mode
+        45u64 => fg.cursor_hidden
+        _ => 0i32
+    }
+    write_out_i32(out, v)
+}
+
+priv fn dispatch_fg_window(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 7u32) else {
+        if slot == 0u64 { write_null_out(a.r8) }
+        else if slot == 8u64 { write_null_out(a.rdx) }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => hr_ret(fg_qi_inner(mut state, id, a.rdx, a.r8))
+        1u64 => fg_add_ref_inner(mut state, id).to_u64()
+        2u64 => fg_release_inner(mut state, id).to_u64()
+        7u64 => {
+            let cap = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx) }
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.caption = cap
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let cap = fg.caption.clone()
+            let bstr = alloc_bstr(mut state, cap)
+            if bstr == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            hr_ret(write_out_u64(a.rdx, bstr))
+        }
+        9u64 | 11u64 | 13u64 | 15u64 | 17u64 | 19u64 | 21u64 | 23u64 | 25u64 | 27u64 | 34u64 | 36u64 | 44u64 => {
+            hr_ret(vw_put_i32(mut state, id, slot, low_i32(a.rdx)))
+        }
+        10u64 | 12u64 | 14u64 | 16u64 | 18u64 | 20u64 | 22u64 | 24u64 | 26u64 | 28u64 | 33u64 | 35u64 | 45u64 => {
+            hr_ret(vw_get_i32(state, id, slot, a.rdx))
+        }
+        29u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.owner = a.rdx.cast_signed()
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        30u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i64(a.rdx, fg.owner))
+        }
+        31u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.message_drain = a.rdx.cast_signed()
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        32u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_out_i64(a.rdx, fg.message_drain))
+        }
+        37u64 | 38u64 => hr_ret(S_OK)
+        39u64 => {
+            if state.graphs.remove(id) is .Some(fg) {
+                fg.win_left = low_i32(a.rdx)
+                fg.win_top = low_i32(a.r8)
+                fg.win_width = low_i32(a.r9)
+                fg.win_height = low_i32(a.arg(4u64))
+                state.graphs.insert(id, move fg)
+            }
+            hr_ret(S_OK)
+        }
+        40u64 | 43u64 => {
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_4_i32(a.rdx, a.r8, a.r9, a.arg(4u64), fg.win_left, fg.win_top, fg.win_width, fg.win_height))
+        }
+        41u64 | 42u64 => {
+            if !writable_ptr(a.rdx, 4u64) || !writable_ptr(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(fg) = state.graphs.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let w = if fg.video_width < 1i32 { 1i32 } else { fg.video_width }
+            let h = if fg.video_height < 1i32 { 1i32 } else { fg.video_height }
+            guest_wr_i32(a.rdx, w)
+            guest_wr_i32(a.r8, h)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

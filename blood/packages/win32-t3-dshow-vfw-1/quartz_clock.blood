@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/quartz/clock.rs.
+// Derived from Wine 11.23 dlls/quartz/systemclock.c (Wine project authors).
+// Copyright 2002 Lionel Ulmer, 2003 Robert Shearman.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_SystemClock`: monotonic 100ns `IReferenceClock` with one-shot
+/// (`AdviseTime`) and periodic (`AdvisePeriodic`) Win32 event/semaphore
+/// advise entries. Because Blood `0.0.21` has no detached OS threads, hosts
+/// may either handle `DshowVfw1Host.schedule_advise` or poll
+/// `pump_clock_advises(mut state)`.
+namespace win32_t3_dshow_vfw_1
+
+@derive(Copy, Eq, Show)
+priv struct AdviseEntry {
+    cookie: u64
+    handle: u64
+    due_time: i64
+    period: i64 // 0 => one-shot event, >0 => periodic semaphore
+}
+
+priv struct SysClockObj {
+    refs: u32
+    base_va: u64
+    last_time: i64
+    advises: Vec<AdviseEntry>
+}
+
+priv fn clock_now_for(
+    mut state: DshowVfw1State,
+    id: u32,
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let cur = current_ref_time_100ns(mut state)
+    let .Some(clk) = state.clocks.remove(id) else { return cur }
+    let mono = if cur > clk.last_time { cur } else { clk.last_time }
+    clk.last_time = mono
+    state.clocks.insert(id, move clk)
+    mono
+}
+
+priv fn alloc_advise_cookie(mut state: DshowVfw1State) -> u64 {
+    let c = state.next_advise_cookie
+    state.next_advise_cookie = if c >= 0xFFFF_FFFF_FFFF_FFFEu64 { 1u64 } else { c + 1u64 }
+    c
+}
+
+/// Fire all due `IReferenceClock` advise entries across every live system clock
+/// and return the earliest remaining `due_time` (in 100ns ticks), or `.None`.
+pub fn pump_clock_advises(
+    mut state: DshowVfw1State,
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if state.destroyed { return .None }
+    let now = current_ref_time_100ns(mut state)
+    let ids: Vec<u32> = []
+    for k in state.clocks.keys_view() { ids.push(k) }
+    let fire_events: Vec<u64> = []
+    let fire_sems: Vec<u64> = []
+    let has_min = false
+    let min_due: i64 = 0i64
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(clk) = state.clocks.remove(id) else { continue }
+        let kept: Vec<AdviseEntry> = []
+        for j in 0u64..clk.advises.len() {
+            let e = clk.advises[j]
+            if e.due_time <= now {
+                if e.period > 0i64 {
+                    fire_sems.push(e.handle)
+                    let steps = ((now - e.due_time) / e.period) + 1i64
+                    let next_due = sat_add_i64(e.due_time, sat_mul_i64(steps, e.period))
+                    kept.push(AdviseEntry { cookie: e.cookie, handle: e.handle, due_time: next_due, period: e.period })
+                    if !has_min || next_due < min_due {
+                        has_min = true
+                        min_due = next_due
+                    }
+                } else {
+                    fire_events.push(e.handle)
+                }
+            } else {
+                kept.push(e)
+                if !has_min || e.due_time < min_due {
+                    has_min = true
+                    min_due = e.due_time
+                }
+            }
+        }
+        clk.advises = move kept
+        state.clocks.insert(id, move clk)
+    }
+    for i in 0u64..fire_events.len() {
+        if fire_events[i] != 0u64 { let _ = DshowVfw1Host.set_event(fire_events[i]) }
+    }
+    for i in 0u64..fire_sems.len() {
+        if fire_sems[i] != 0u64 { let _ = DshowVfw1Host.release_semaphore(fire_sems[i], 1i32) }
+    }
+    if has_min { .Some(min_due) } else { .None }
+}
+
+priv fn create_system_clock(
+    mut state: DshowVfw1State,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_SYS_CLOCK, id, [VT_SYS_CLOCK_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    let now = current_ref_time_100ns(mut state)
+    state.clocks.insert(id, SysClockObj { refs: 1u32, base_va, last_time: now, advises: [] })
+    let hr = com_qi_into(mut state, base_va, iid, out_va)
+    com_release(mut state, base_va)
+    hr
+}
+
+priv fn dispatch_sys_clock(
+    mut state: DshowVfw1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SYS_CLOCK, 0u32) else {
+        if slot == 0u64 {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        if slot == 1u64 || slot == 2u64 { return 0u64 }
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IREFERENCECLOCK {
+                if state.clocks.remove(id) is .Some(clk) {
+                    let bva = clk.base_va
+                    clk.refs = sat_add32(clk.refs, 1u32)
+                    state.clocks.insert(id, move clk)
+                    return hr_ret(write_out_u64(a.r8, bva))
+                }
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(clk) = state.clocks.remove(id) else { return 0u64 }
+            let next = sat_add32(clk.refs, 1u32)
+            clk.refs = next
+            state.clocks.insert(id, move clk)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(clk) = state.clocks.remove(id) else { return 0u64 }
+            if clk.refs <= 1u32 {
+                let cookies: Vec<u64> = []
+                for i in 0u64..clk.advises.len() { cookies.push(clk.advises[i].cookie) }
+                free_com_faces(mut state, clk.base_va, 1u64)
+                for i in 0u64..cookies.len() { DshowVfw1Host.cancel_advise(cookies[i]) }
+                0u64
+            } else {
+                let next = clk.refs - 1u32
+                clk.refs = next
+                state.clocks.insert(id, move clk)
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            // GetTime
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let _ = pump_clock_advises(mut state)
+            let t = clock_now_for(mut state, id)
+            hr_ret(write_out_i64(a.rdx, t))
+        }
+        4u64 => {
+            // AdviseTime(base, stream, hEvent, pdwCookie)
+            let pdw = a.arg(4u64)
+            if pdw == 0u64 { return hr_ret(E_POINTER) }
+            if write_out_u64(pdw, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let h_event = a.r9
+            if h_event == 0u64 { return hr_ret(E_INVALIDARG) }
+            let base_t = a.rdx.cast_signed()
+            let stream_t = a.r8.cast_signed()
+            let .Some(due) = checked_add_i64(base_t, stream_t) else { return hr_ret(E_INVALIDARG) }
+            if due < 0i64 { return hr_ret(E_INVALIDARG) }
+            let now = clock_now_for(mut state, id)
+            let cookie = alloc_advise_cookie(mut state)
+            guest_wr_u64(pdw, cookie)
+            if due <= now {
+                let _ = DshowVfw1Host.set_event(h_event)
+                return hr_ret(S_OK)
+            }
+            if state.clocks.remove(id) is .Some(clk) {
+                clk.advises.push(AdviseEntry { cookie, handle: h_event, due_time: due, period: 0i64 })
+                state.clocks.insert(id, move clk)
+            }
+            let _ = DshowVfw1Host.schedule_advise(cookie, h_event, due, 0i64)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // AdvisePeriodic(start, period, hSem, pdwCookie)
+            let pdw = a.arg(4u64)
+            if pdw == 0u64 { return hr_ret(E_POINTER) }
+            if write_out_u64(pdw, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let start_t = a.rdx.cast_signed()
+            let period_t = a.r8.cast_signed()
+            let h_sem = a.r9
+            if h_sem == 0u64 || start_t < 0i64 || period_t <= 0i64 { return hr_ret(E_INVALIDARG) }
+            let cookie = alloc_advise_cookie(mut state)
+            guest_wr_u64(pdw, cookie)
+            if state.clocks.remove(id) is .Some(clk) {
+                clk.advises.push(AdviseEntry { cookie, handle: h_sem, due_time: start_t, period: period_t })
+                state.clocks.insert(id, move clk)
+            }
+            let _ = DshowVfw1Host.schedule_advise(cookie, h_sem, start_t, period_t)
+            let _ = pump_clock_advises(mut state)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            // Unadvise(cookie)
+            let cookie = a.rdx
+            let .Some(clk) = state.clocks.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let kept: Vec<AdviseEntry> = []
+            let removed = false
+            for i in 0u64..clk.advises.len() {
+                if clk.advises[i].cookie == cookie {
+                    removed = true
+                } else {
+                    kept.push(clk.advises[i])
+                }
+            }
+            clk.advises = move kept
+            state.clocks.insert(id, move clk)
+            if removed {
+                DshowVfw1Host.cancel_advise(cookie)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(S_FALSE)
+            }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

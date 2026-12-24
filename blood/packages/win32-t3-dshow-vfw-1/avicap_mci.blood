@@ -1,0 +1,1229 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{avicap32,mcicda,mciseq}.rs.
+// Derived from Wine 11.23 and Wine 12.0-rc2 dlls/{avicap32,mcicda,mciseq}/
+// (Wine project authors). Copyright 1994 Martin Ayotte, 1998-99 Eric Pouech,
+// 2000 Andreas Mohr, 2002 Dmitry Timoshkov for CodeWeavers, 2005 Maarten Lankhorst.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `avicap32.dll` (`capCreateCaptureWindowA/W`, `capGetDriverDescriptionA/W`,
+/// and `avicap_wndproc`), `mcicda.dll` (`DriverProc` CD-Audio MCI driver), and
+/// `mciseq.dll` (`DriverProc` MIDI sequencer MCI driver with SMF `MThd`/`MTrk`
+/// header/track duration parsing).
+namespace win32_t3_dshow_vfw_1
+
+// ---------------------------------------------------------------------------
+// avicap32.dll
+// ---------------------------------------------------------------------------
+
+priv const WM_NCDESTROY: u32 = 0x0082u32
+priv const WM_CAP_GET_USER_DATA: u32 = 0x0408u32
+priv const WM_CAP_SET_USER_DATA: u32 = 0x0409u32
+priv const WM_CAP_DRIVER_CONNECT: u32 = 0x040Au32
+priv const WM_CAP_DRIVER_DISCONNECT: u32 = 0x040Bu32
+priv const WM_CAP_DRIVER_GET_NAMEA: u32 = 0x040Cu32
+priv const WM_CAP_DRIVER_GET_VERSIONA: u32 = 0x040Du32
+priv const WM_CAP_DRIVER_GET_CAPS: u32 = 0x040Eu32
+priv const WM_CAP_FILE_SET_CAPTURE_FILEA: u32 = 0x0414u32
+priv const WM_CAP_FILE_GET_CAPTURE_FILEA: u32 = 0x0415u32
+priv const WM_CAP_GET_VIDEOFORMAT: u32 = 0x042Cu32
+priv const WM_CAP_SET_VIDEOFORMAT: u32 = 0x042Du32
+priv const WM_CAP_SET_PREVIEW: u32 = 0x0432u32
+priv const WM_CAP_SET_PREVIEWRATE: u32 = 0x0434u32
+priv const WM_CAP_SET_SCALE: u32 = 0x0435u32
+priv const WM_CAP_GET_STATUS: u32 = 0x0436u32
+priv const WM_CAP_GRAB_FRAME: u32 = 0x043Cu32
+priv const WM_CAP_DRIVER_GET_NAMEW: u32 = 0x0470u32
+priv const WM_CAP_DRIVER_GET_VERSIONW: u32 = 0x0471u32
+priv const WM_CAP_FILE_SET_CAPTURE_FILEW: u32 = 0x0478u32
+priv const WM_CAP_FILE_GET_CAPTURE_FILEW: u32 = 0x0479u32
+
+priv struct CapWindowObj {
+    connected_driver: Option<u16>
+    user_data: i64
+    capture_file: str
+    preview: bool
+    preview_rate_ms: u32
+    scale: bool
+    video_format: Vec<u8>
+}
+
+priv fn default_cap_window() -> CapWindowObj {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_u32_le(40u32)
+    b.push_u32_le(320u32)
+    b.push_u32_le(240u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(24u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(320u32 * 240u32 * 3u32)
+    for _ in 0u64..16u64 { b.push_byte(0u8) }
+    CapWindowObj {
+        connected_driver: .None
+        user_data: 0i64
+        capture_file: "C:\\CAPTURE.AVI"
+        preview: false
+        preview_rate_ms: 0u32
+        scale: false
+        video_format: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn cap_take_or_default(mut state: DshowVfw1State, hwnd: u64) -> CapWindowObj {
+    match state.cap_windows.remove(hwnd) {
+        .Some(w) => w
+        .None => default_cap_window()
+    }
+}
+
+priv fn avicap_wndproc(
+    mut state: DshowVfw1State,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match msg {
+        WM_CAP_GET_USER_DATA => {
+            match state.cap_windows.get_view(hwnd) {
+                .Some(w) => w.user_data.cast_unsigned()
+                .None => 0u64
+            }
+        }
+        WM_CAP_SET_USER_DATA => {
+            let w = cap_take_or_default(mut state, hwnd)
+            w.user_data = lparam.cast_signed()
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_DRIVER_CONNECT | WM_CAP_GRAB_FRAME => FALSE.to_u64()
+        WM_CAP_DRIVER_DISCONNECT => {
+            if state.cap_windows.remove(hwnd) is .Some(w) {
+                w.connected_driver = .None
+                state.cap_windows.insert(hwnd, move w)
+            }
+            TRUE.to_u64()
+        }
+        WM_CAP_DRIVER_GET_NAMEA | WM_CAP_DRIVER_GET_VERSIONA => {
+            if lparam != 0u64 && wparam > 0u64 {
+                let _ = write_ansi_z(lparam, wparam, "")
+            }
+            FALSE.to_u64()
+        }
+        WM_CAP_DRIVER_GET_NAMEW | WM_CAP_DRIVER_GET_VERSIONW => {
+            if lparam != 0u64 && wparam > 0u64 {
+                let _ = write_wide_z(lparam, wparam, "")
+            }
+            FALSE.to_u64()
+        }
+        WM_CAP_DRIVER_GET_CAPS | WM_CAP_GET_STATUS => {
+            if lparam != 0u64 && wparam > 0u64 && writable_ptr(lparam, wparam) {
+                guest_zero(lparam, wparam)
+            }
+            let conn = match state.cap_windows.get_view(hwnd) {
+                .Some(w) => w.connected_driver.is_some()
+                .None => false
+            }
+            if conn { TRUE.to_u64() } else { FALSE.to_u64() }
+        }
+        WM_CAP_FILE_SET_CAPTURE_FILEA => {
+            if lparam == 0u64 { return FALSE.to_u64() }
+            let s = read_ansi_z(lparam)
+            let w = cap_take_or_default(mut state, hwnd)
+            w.capture_file = s
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_FILE_SET_CAPTURE_FILEW => {
+            if lparam == 0u64 { return FALSE.to_u64() }
+            let s = read_wide_z(lparam)
+            let w = cap_take_or_default(mut state, hwnd)
+            w.capture_file = s
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_FILE_GET_CAPTURE_FILEA => {
+            if lparam == 0u64 || wparam == 0u64 { return FALSE.to_u64() }
+            let w = cap_take_or_default(mut state, hwnd)
+            let s = w.capture_file.clone()
+            state.cap_windows.insert(hwnd, move w)
+            let _ = write_ansi_z(lparam, wparam, s)
+            TRUE.to_u64()
+        }
+        WM_CAP_FILE_GET_CAPTURE_FILEW => {
+            if lparam == 0u64 || wparam == 0u64 { return FALSE.to_u64() }
+            let w = cap_take_or_default(mut state, hwnd)
+            let s = w.capture_file.clone()
+            state.cap_windows.insert(hwnd, move w)
+            let _ = write_wide_z(lparam, wparam, s)
+            TRUE.to_u64()
+        }
+        WM_CAP_GET_VIDEOFORMAT => {
+            let w = cap_take_or_default(mut state, hwnd)
+            let fmt = w.video_format.clone()
+            state.cap_windows.insert(hwnd, move w)
+            if lparam == 0u64 { return fmt.len() }
+            let copy_len = if fmt.len() < wparam { fmt.len() } else { wparam }
+            if copy_len > 0u64 && writable_ptr(lparam, copy_len) {
+                guest_write_bytes(lparam, fmt.slice(0u64, copy_len))
+            }
+            copy_len
+        }
+        WM_CAP_SET_VIDEOFORMAT => {
+            if lparam == 0u64 || wparam < 40u64 { return FALSE.to_u64() }
+            let n = if wparam > 4096u64 { 4096u64 } else { wparam }
+            if !readable_ptr(lparam, n) { return FALSE.to_u64() }
+            let buf = guest_read_bytes(lparam, n)
+            let w = cap_take_or_default(mut state, hwnd)
+            w.video_format = move buf
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_SET_PREVIEW => {
+            let w = cap_take_or_default(mut state, hwnd)
+            w.preview = wparam != 0u64
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_SET_PREVIEWRATE => {
+            let w = cap_take_or_default(mut state, hwnd)
+            w.preview_rate_ms = low_u32(wparam)
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_CAP_SET_SCALE => {
+            let w = cap_take_or_default(mut state, hwnd)
+            w.scale = wparam != 0u64
+            state.cap_windows.insert(hwnd, move w)
+            TRUE.to_u64()
+        }
+        WM_NCDESTROY => {
+            let _ = state.cap_windows.remove(hwnd)
+            DshowVfw1Host.def_window_proc_w(hwnd, msg, wparam, lparam)
+        }
+        _ => DshowVfw1Host.def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+priv fn avicap_create_common(
+    mut state: DshowVfw1State,
+    title: Option<str>,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if !state.avicap_class_registered {
+        let wp = avicap_wndproc_va(state)
+        let _ = DshowVfw1Host.register_capture_class("avicap_capture_class", wp, 16u64)
+        state.avicap_class_registered = true
+    }
+    let style = low_u32(a.rdx)
+    let x = low_i32(a.r8)
+    let y = low_i32(a.r9)
+    let w = low_i32(a.arg(4u64))
+    let h = low_i32(a.arg(5u64))
+    let parent = a.arg(6u64)
+    let n_id = low_i32(a.arg(7u64)).to_i64().cast_unsigned()
+    let hwnd = DshowVfw1Host.create_window_ex_w("avicap_capture_class", title, style, x, y, w, h, parent, n_id)
+    if hwnd != 0u64 {
+        state.cap_windows.insert(hwnd, default_cap_window())
+    }
+    hwnd
+}
+
+priv fn avicap_create_capture_window_a(
+    mut state: DshowVfw1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let title: Option<str> = if a.rcx == 0u64 { .None } else { .Some(read_ansi_z(a.rcx)) }
+    avicap_create_common(mut state, title, a)
+}
+
+priv fn avicap_create_capture_window_w(
+    mut state: DshowVfw1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    let title: Option<str> = if a.rcx == 0u64 { .None } else { .Some(read_wide_z(a.rcx)) }
+    avicap_create_common(mut state, title, a)
+}
+
+priv fn avicap_get_driver_desc_a(
+    _idx: u16,
+    name: u64,
+    cb_name: i32,
+    ver: u64,
+    cb_ver: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if name != 0u64 && cb_name > 0i32 && writable_ptr(name, 1u64) { guest_wr_u8(name, 0u8) }
+    if ver != 0u64 && cb_ver > 0i32 && writable_ptr(ver, 1u64) { guest_wr_u8(ver, 0u8) }
+    FALSE.to_u64()
+}
+
+priv fn avicap_get_driver_desc_w(
+    _idx: u16,
+    name: u64,
+    cb_name: i32,
+    ver: u64,
+    cb_ver: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if name != 0u64 && cb_name > 0i32 && writable_ptr(name, 2u64) { guest_wr_u16(name, 0u16) }
+    if ver != 0u64 && cb_ver > 0i32 && writable_ptr(ver, 2u64) { guest_wr_u16(ver, 0u16) }
+    FALSE.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Shared MCI constants & helpers
+// ---------------------------------------------------------------------------
+
+priv const DRV_LOAD: u32 = 0x0001u32
+priv const DRV_ENABLE: u32 = 0x0002u32
+priv const DRV_OPEN: u32 = 0x0003u32
+priv const DRV_CLOSE: u32 = 0x0004u32
+priv const DRV_DISABLE: u32 = 0x0005u32
+priv const DRV_FREE: u32 = 0x0006u32
+priv const DRV_CONFIGURE: u32 = 0x0007u32
+priv const DRV_QUERYCONFIGURE: u32 = 0x0008u32
+priv const DRV_INSTALL: u32 = 0x0009u32
+priv const DRV_REMOVE: u32 = 0x000Au32
+
+priv const DRVCNF_OK: u64 = 1u64
+priv const DRVCNF_RESTART: u64 = 2u64
+
+priv const MMSYSERR_NOERROR: u32 = 0u32
+priv const MCIERR_INVALID_DEVICE_ID: u32 = 257u32
+priv const MCIERR_UNRECOGNIZED_KEYWORD: u32 = 259u32
+priv const MCIERR_UNRECOGNIZED_COMMAND: u32 = 261u32
+priv const MCIERR_PARAM_OVERFLOW: u32 = 268u32
+priv const MCIERR_MISSING_PARAMETER: u32 = 273u32
+priv const MCIERR_UNSUPPORTED_FUNCTION: u32 = 274u32
+priv const MCIERR_OUTOFRANGE: u32 = 282u32
+priv const MCIERR_BAD_TIME_FORMAT: u32 = 293u32
+priv const MCIERR_NULL_PARAMETER_BLOCK: u32 = 297u32
+
+priv const MCI_OPEN_DRIVER: u32 = 0x0801u32
+priv const MCI_CLOSE_DRIVER: u32 = 0x0802u32
+priv const MCI_PLAY: u32 = 0x0806u32
+priv const MCI_SEEK: u32 = 0x0807u32
+priv const MCI_STOP: u32 = 0x0808u32
+priv const MCI_PAUSE: u32 = 0x0809u32
+priv const MCI_INFO: u32 = 0x080Au32
+priv const MCI_GETDEVCAPS: u32 = 0x080Bu32
+priv const MCI_SET: u32 = 0x080Du32
+priv const MCI_RECORD: u32 = 0x080Fu32
+priv const MCI_SYSINFO: u32 = 0x0810u32
+priv const MCI_SAVE: u32 = 0x0813u32
+priv const MCI_STATUS: u32 = 0x0814u32
+priv const MCI_LOAD: u32 = 0x0850u32
+priv const MCI_RESUME: u32 = 0x0855u32
+
+priv const MCI_NO_COMMAND_TABLE: u32 = 0xFFFFu32
+priv const MCI_DEVTYPE_CD_AUDIO: u32 = 516u32
+priv const MCI_DEVTYPE_SEQUENCER: u32 = 523u32
+priv const MCI_MODE_STOP: u32 = 525u32
+priv const MCI_MODE_PLAY: u32 = 526u32
+priv const MCI_MODE_PAUSE: u32 = 529u32
+priv const MCI_MODE_OPEN: u32 = 530u32
+priv const MCI_FALSE_RES: u32 = 531u32
+priv const MCI_TRUE_RES: u32 = 532u32
+priv const MCI_FORMAT_MS_S: u32 = 533u32
+priv const MCI_FORMAT_MSF_S: u32 = 535u32
+priv const MCI_FORMAT_TMSF_S: u32 = 543u32
+priv const MCI_RESOURCE_RETURNED: u32 = 0x0001_0000u32
+priv const MCI_COLONIZED3_RETURN: u32 = 0x0002_0000u32
+priv const MCI_COLONIZED4_RETURN: u32 = 0x0004_0000u32
+priv const MCI_INTEGER_RETURNED: u32 = 0x0008_0000u32
+
+priv const MCI_FORMAT_MS: u32 = 0u32
+priv const MCI_FORMAT_MSF: u32 = 2u32
+priv const MCI_FORMAT_TMSF: u32 = 10u32
+priv const MCI_FROM: u32 = 0x04u32
+priv const MCI_TO: u32 = 0x08u32
+priv const MCI_TRACK: u32 = 0x10u32
+priv const MCI_SEEK_TO_START: u32 = 0x0100u32
+priv const MCI_SEEK_TO_END: u32 = 0x0200u32
+priv const MCI_STATUS_ITEM: u32 = 0x0100u32
+priv const MCI_STATUS_START: u32 = 0x0200u32
+priv const MCI_INFO_PRODUCT: u32 = 0x0100u32
+priv const MCI_INFO_FILE: u32 = 0x0200u32
+priv const MCI_INFO_MEDIA_ID: u32 = 0x0800u32
+priv const MCI_GETDEVCAPS_ITEM: u32 = 0x0100u32
+priv const MCI_SET_DOOR_OPEN: u32 = 0x0100u32
+priv const MCI_SET_DOOR_CLOSED: u32 = 0x0200u32
+priv const MCI_SET_TIME_FORMAT: u32 = 0x0400u32
+priv const MCI_SET_AUDIO: u32 = 0x0800u32
+priv const MCI_SYSINFO_QUANTITY: u32 = 0x0100u32
+priv const MCI_SYSINFO_NAME: u32 = 0x0400u32
+priv const MCI_OPEN_ELEMENT: u32 = 0x0200u32
+
+priv const MCI_SEQ_DIV_PPQN: u32 = 1216u32
+priv const MCI_SEQ_DIV_SMPTE_24: u32 = 1217u32
+priv const MCI_SEQ_DIV_SMPTE_25: u32 = 1218u32
+priv const MCI_SEQ_DIV_SMPTE_30DROP: u32 = 1219u32
+priv const MCI_SEQ_DIV_SMPTE_30: u32 = 1220u32
+priv const MCI_SEQ_FORMAT_SONGPTR: u32 = 0x4001u32
+priv const MCI_SEQ_FORMAT_SONGPTR_S: u32 = 1225u32
+priv const MCI_SEQ_NONE: u32 = 65533u32
+priv const MCI_SEQ_NONE_S: u32 = 1226u32
+priv const MIDIMAPPER_S: u32 = 1227u32
+
+priv fn make_mci_res(ret: u32, res: u32) -> u32 {
+    (ret & 0xFFFFu32) | ((res & 0xFFFFu32) << 16u32)
+}
+
+priv fn make_mci_bool_res(b: bool) -> u32 {
+    make_mci_res(if b { 1u32 } else { 0u32 }, if b { MCI_TRUE_RES } else { MCI_FALSE_RES })
+}
+
+priv fn write_wide_mci_str(
+    dst: u64,
+    cap_chars: u32,
+    text: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    if dst == 0u64 || cap_chars == 0u32 { return MCIERR_PARAM_OVERFLOW }
+    let _ = write_wide_z(dst, cap_chars.to_u64(), text)
+    MMSYSERR_NOERROR
+}
+
+priv fn mci_make_msf(m: u8, s: u8, f: u8) -> u32 {
+    m.to_u32() | (s.to_u32() << 8u32) | (f.to_u32() << 16u32)
+}
+
+priv fn mci_make_tmsf(t: u8, m: u8, s: u8, f: u8) -> u32 {
+    t.to_u32() | (m.to_u32() << 8u32) | (s.to_u32() << 16u32) | (f.to_u32() << 24u32)
+}
+
+// ---------------------------------------------------------------------------
+// mcicda.dll
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct CdaDevice {
+    device_id: u32
+    mode: u32 // 0=stop, 1=play, 2=pause, 3=open
+    time_format: u32
+    track_count: u32
+    track_len_ms: u64
+    position_ms: u64
+    end_ms: u64
+    play_started_ms: Option<u64>
+}
+
+priv fn cda_total_ms(d: CdaDevice) -> u64 {
+    sat_mul64(d.track_len_ms, d.track_count.to_u64())
+}
+
+priv fn cda_cur_pos_ms(mut d: CdaDevice, now_ms: u64) -> u64 {
+    if d.mode == 1u32 {
+        if d.play_started_ms is .Some(t0) {
+            let pos = sat_add64(d.position_ms, sat_sub64(now_ms, t0))
+            if pos >= d.end_ms {
+                d.position_ms = d.end_ms
+                d.mode = 0u32
+                d.play_started_ms = .None
+            } else {
+                return pos
+            }
+        }
+    }
+    d.position_ms
+}
+
+priv fn cda_time_to_ms(d: CdaDevice, val: u32) -> u64 {
+    if d.time_format == MCI_FORMAT_MS { return val.to_u64() }
+    if d.time_format == MCI_FORMAT_MSF {
+        let m = (val & 0xFFu32).to_u64()
+        let s = ((val >> 8u32) & 0xFFu32).to_u64()
+        let f = ((val >> 16u32) & 0xFFu32).to_u64()
+        return ((m * 4500u64 + s * 75u64 + f) * 1000u64) / 75u64
+    }
+    if d.time_format == MCI_FORMAT_TMSF {
+        let t = sat_sub64((val & 0xFFu32).to_u64(), 1u64)
+        let m = ((val >> 8u32) & 0xFFu32).to_u64()
+        let s = ((val >> 16u32) & 0xFFu32).to_u64()
+        let f = ((val >> 24u32) & 0xFFu32).to_u64()
+        return t * d.track_len_ms + ((m * 4500u64 + s * 75u64 + f) * 1000u64) / 75u64
+    }
+    val.to_u64()
+}
+
+priv fn clamp_u8_u64(v: u64, hi: u64) -> u8 {
+    (if v > hi { hi } else { v }).to_u8()
+}
+
+priv fn cda_ms_to_time(d: CdaDevice, ms: u64, is_length: bool) -> (u32, u32) {
+    if d.time_format == MCI_FORMAT_MS {
+        let v = if ms > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { ms.to_u32() }
+        return (v, 0u32)
+    }
+    if d.time_format == MCI_FORMAT_MSF || (d.time_format == MCI_FORMAT_TMSF && is_length) {
+        let frames = sat_mul64(ms, 75u64) / 1000u64
+        let m = clamp_u8_u64(frames / 4500u64, 255u64)
+        let s = ((frames % 4500u64) / 75u64).to_u8()
+        let f = (frames % 75u64).to_u8()
+        return (mci_make_msf(m, s, f), MCI_COLONIZED3_RETURN)
+    }
+    if d.time_format == MCI_FORMAT_TMSF {
+        let tl = if d.track_len_ms < 1u64 { 1u64 } else { d.track_len_ms }
+        let trk = clamp_u8_u64((ms / tl) + 1u64, 99u64)
+        let rel = ms % tl
+        let frames = sat_mul64(rel, 75u64) / 1000u64
+        let m = clamp_u8_u64(frames / 4500u64, 255u64)
+        let s = ((frames % 4500u64) / 75u64).to_u8()
+        let f = (frames % 75u64).to_u8()
+        return (mci_make_tmsf(trk, m, s, f), MCI_COLONIZED4_RETURN)
+    }
+    (low_u32(ms), 0u32)
+}
+
+priv fn mcicda_driver_proc(
+    mut state: DshowVfw1State,
+    dev_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: u64,
+    lp2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE | DRV_CONFIGURE => return DRVCNF_OK
+        DRV_INSTALL | DRV_REMOVE => return DRVCNF_RESTART
+        DRV_OPEN => {
+            let did: u32 = if lp2 != 0u64 && writable_ptr(lp2, 20u64) {
+                let d0 = guest_rd_u32(lp2)
+                guest_wr_u32(lp2 + 12u64, MCI_NO_COMMAND_TABLE)
+                guest_wr_u32(lp2 + 16u64, MCI_DEVTYPE_CD_AUDIO)
+                d0
+            } else {
+                0u32
+            }
+            let h = alloc_id(mut state)
+            state.mcicda_devs.insert(h, CdaDevice {
+                device_id: did
+                mode: 0u32
+                time_format: MCI_FORMAT_MSF
+                track_count: 1u32
+                track_len_ms: 180_000u64
+                position_ms: 0u64
+                end_ms: 180_000u64
+                play_started_ms: .None
+            })
+            return h.to_u64()
+        }
+        DRV_CLOSE => {
+            if dev_id > 0u64 && dev_id <= 0xFFFF_FFFFu64 {
+                let _ = state.mcicda_devs.remove(dev_id.to_u32())
+            }
+            return DRVCNF_OK
+        }
+        _ => {}
+    }
+    if dev_id == 0u64 || dev_id == 0xFFFF_FFFFu64 { return MCIERR_UNSUPPORTED_FUNCTION.to_u64() }
+    let key: u32 = if dev_id <= 0xFFFF_FFFEu64 { dev_id.to_u32() } else { 0u32 }
+    let flags = low_u32(lp1)
+    let now_ms = current_monotonic_ms(mut state)
+    let res: u32 = match msg {
+        MCI_OPEN_DRIVER => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            u.mode = 0u32
+            u.position_ms = 0u64
+            u.play_started_ms = .None
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_CLOSE_DRIVER => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            u.mode = 0u32
+            u.play_started_ms = .None
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_GETDEVCAPS => {
+            if lp2 == 0u64 || !writable_ptr(lp2, 16u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            if (flags & MCI_GETDEVCAPS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER.to_u64() }
+            let item = guest_rd_u32(lp2 + 12u64)
+            let ret = MCI_RESOURCE_RETURNED
+            let rv: u32 = match item {
+                1u32 | 3u32 | 5u32 | 6u32 | 9u32 => make_mci_bool_res(false)
+                2u32 | 7u32 | 8u32 => make_mci_bool_res(true)
+                4u32 => make_mci_res(MCI_DEVTYPE_CD_AUDIO, MCI_DEVTYPE_CD_AUDIO)
+                _ => {
+                    ret = MCIERR_UNRECOGNIZED_KEYWORD
+                    0u32
+                }
+            }
+            if ret == MCI_RESOURCE_RETURNED { guest_wr_u32(lp2 + 8u64, rv) }
+            ret
+        }
+        MCI_INFO => {
+            if lp2 == 0u64 || !readable_ptr(lp2, 20u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            let dst = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            let cap = guest_rd_u32(lp2 + 16u64)
+            if (flags & MCI_INFO_PRODUCT) != 0u32 { write_wide_mci_str(dst, cap, "CD Audio") }
+            else if (flags & MCI_INFO_MEDIA_ID) != 0u32 { write_wide_mci_str(dst, cap, "00000001") }
+            else { MCIERR_MISSING_PARAMETER }
+        }
+        MCI_STATUS => {
+            if lp2 == 0u64 || !writable_ptr(lp2, 24u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            if (flags & MCI_STATUS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER.to_u64() }
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            let item = guest_rd_u32(lp2 + 16u64)
+            let trk = guest_rd_u32(lp2 + 20u64)
+            let ret = MMSYSERR_NOERROR
+            let rv: u64 = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            match item {
+                4u32 => {
+                    let _ = cda_cur_pos_ms(mut u, now_ms)
+                    let m = match u.mode {
+                        1u32 => MCI_MODE_PLAY
+                        2u32 => MCI_MODE_PAUSE
+                        3u32 => MCI_MODE_OPEN
+                        _ => MCI_MODE_STOP
+                    }
+                    rv = make_mci_res(m, m).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                5u32 | 7u32 => {
+                    rv = make_mci_bool_res(u.mode != 3u32).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                6u32 => {
+                    let rid = match u.time_format {
+                        MCI_FORMAT_MS => MCI_FORMAT_MS_S
+                        MCI_FORMAT_TMSF => MCI_FORMAT_TMSF_S
+                        _ => MCI_FORMAT_MSF_S
+                    }
+                    rv = make_mci_res(u.time_format, rid).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                3u32 => rv = u.track_count.to_u64()
+                8u32 => {
+                    let pos = cda_cur_pos_ms(mut u, now_ms)
+                    let tl = if u.track_len_ms < 1u64 { 1u64 } else { u.track_len_ms }
+                    let ct = (pos / tl) + 1u64
+                    rv = if ct > u.track_count.to_u64() { u.track_count.to_u64() } else { ct }
+                }
+                1u32 => {
+                    let len = if (flags & MCI_TRACK) != 0u32 {
+                        if trk == 0u32 || trk > u.track_count { return MCIERR_OUTOFRANGE.to_u64() }
+                        u.track_len_ms
+                    } else {
+                        cda_total_ms(u)
+                    }
+                    let (v, ex) = cda_ms_to_time(u, len, true)
+                    rv = v.to_u64()
+                    ret = ex
+                }
+                2u32 => {
+                    let pos = if (flags & MCI_STATUS_START) != 0u32 {
+                        0u64
+                    } else if (flags & MCI_TRACK) != 0u32 {
+                        if trk == 0u32 || trk > u.track_count { return MCIERR_OUTOFRANGE.to_u64() }
+                        (trk.to_u64() - 1u64) * u.track_len_ms
+                    } else {
+                        cda_cur_pos_ms(mut u, now_ms)
+                    }
+                    let (v, ex) = cda_ms_to_time(u, pos, false)
+                    rv = v.to_u64()
+                    ret = ex
+                }
+                0x4001u32 => {
+                    if (flags & MCI_TRACK) == 0u32 || trk == 0u32 || trk > u.track_count {
+                        ret = MCIERR_OUTOFRANGE
+                    } else {
+                        rv = make_mci_res(1088u32, 1088u32).to_u64()
+                        ret = MCI_RESOURCE_RETURNED
+                    }
+                }
+                _ => ret = MCIERR_UNSUPPORTED_FUNCTION
+            }
+            state.mcicda_devs.insert(key, u)
+            guest_wr_u64(lp2 + 8u64, rv)
+            ret
+        }
+        MCI_SET => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            if (flags & MCI_SET_DOOR_OPEN) != 0u32 {
+                u.mode = 3u32
+                u.play_started_ms = .None
+            }
+            if (flags & MCI_SET_DOOR_CLOSED) != 0u32 && u.mode == 3u32 { u.mode = 0u32 }
+            if (flags & MCI_SET_TIME_FORMAT) != 0u32 {
+                if lp2 == 0u64 || !readable_ptr(lp2 + 8u64, 4u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+                let tf = guest_rd_u32(lp2 + 8u64)
+                if tf != MCI_FORMAT_MS && tf != MCI_FORMAT_MSF && tf != MCI_FORMAT_TMSF {
+                    return MCIERR_BAD_TIME_FORMAT.to_u64()
+                }
+                u.time_format = tf
+            }
+            if (flags & MCI_SET_AUDIO) != 0u32 && lp2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_PLAY => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            let total = cda_total_ms(u)
+            let start = cda_cur_pos_ms(mut u, now_ms)
+            let end = total
+            if (flags & (MCI_FROM | MCI_TO)) != 0u32 {
+                if lp2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+                if (flags & MCI_FROM) != 0u32 {
+                    if !readable_ptr(lp2 + 8u64, 4u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+                    let s = cda_time_to_ms(u, guest_rd_u32(lp2 + 8u64))
+                    start = if s > total { total } else { s }
+                }
+                if (flags & MCI_TO) != 0u32 {
+                    if !readable_ptr(lp2 + 12u64, 4u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+                    let e = cda_time_to_ms(u, guest_rd_u32(lp2 + 12u64))
+                    end = if e > total { total } else { e }
+                }
+            }
+            if start > end {
+                MCIERR_OUTOFRANGE
+            } else {
+                u.position_ms = start
+                u.end_ms = end
+                u.mode = 1u32
+                u.play_started_ms = .Some(now_ms)
+                state.mcicda_devs.insert(key, u)
+                MMSYSERR_NOERROR
+            }
+        }
+        MCI_STOP => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            let pos = cda_cur_pos_ms(mut u, now_ms)
+            u.position_ms = pos
+            u.mode = 0u32
+            u.play_started_ms = .None
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_PAUSE => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            let pos = cda_cur_pos_ms(mut u, now_ms)
+            u.position_ms = pos
+            if u.mode == 1u32 {
+                u.mode = 2u32
+                u.play_started_ms = .None
+            }
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_RESUME => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            if u.mode == 2u32 {
+                u.mode = 1u32
+                u.play_started_ms = .Some(now_ms)
+            }
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_SEEK => {
+            let .Some(d) = state.mcicda_devs.lookup(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let u = d
+            let total = cda_total_ms(u)
+            if (flags & MCI_SEEK_TO_START) != 0u32 {
+                u.position_ms = 0u64
+            } else if (flags & MCI_SEEK_TO_END) != 0u32 {
+                u.position_ms = total
+            } else if (flags & MCI_TO) != 0u32 {
+                if lp2 == 0u64 || !readable_ptr(lp2 + 8u64, 4u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+                let s = cda_time_to_ms(u, guest_rd_u32(lp2 + 8u64))
+                u.position_ms = if s > total { total } else { s }
+            }
+            u.mode = 0u32
+            u.play_started_ms = .None
+            state.mcicda_devs.insert(key, u)
+            MMSYSERR_NOERROR
+        }
+        MCI_SYSINFO => {
+            if lp2 == 0u64 || !readable_ptr(lp2, 28u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            let dst = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            let cap = guest_rd_u32(lp2 + 16u64)
+            if (flags & MCI_SYSINFO_QUANTITY) != 0u32 {
+                if dst != 0u64 && cap >= 4u32 && writable_ptr(dst, 4u64) {
+                    guest_wr_u32(dst, 1u32)
+                    MCI_INTEGER_RETURNED
+                } else {
+                    MCIERR_PARAM_OVERFLOW
+                }
+            } else if (flags & MCI_SYSINFO_NAME) != 0u32 {
+                write_wide_mci_str(dst, cap, "cdaudio")
+            } else {
+                MCIERR_MISSING_PARAMETER
+            }
+        }
+        MCI_RECORD | MCI_LOAD | MCI_SAVE => MCIERR_UNSUPPORTED_FUNCTION
+        _ => MCIERR_UNRECOGNIZED_COMMAND
+    }
+    res.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// mciseq.dll
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct MidiHeaderMeta {
+    div_type: u32
+    ppqn: u16
+    tempo_bpm: u32
+    duration_ms: u64
+}
+
+priv struct SeqDevice {
+    file_name: str
+    mode: u32 // 0=stop, 1=play, 2=pause
+    time_format: u32
+    div_type: u32
+    ppqn: u16
+    tempo_bpm: u32
+    port: u32
+    master: u32
+    slave: u32
+    offset: u32
+    length_ms: u64
+    position_ms: u64
+    end_ms: u64
+    play_started_ms: Option<u64>
+}
+
+priv fn default_seq_device() -> SeqDevice {
+    SeqDevice {
+        file_name: ""
+        mode: 0u32
+        time_format: MCI_FORMAT_MS
+        div_type: MCI_SEQ_DIV_PPQN
+        ppqn: 480u16
+        tempo_bpm: 120u32
+        port: 0xFFFF_FFFFu32
+        master: MCI_SEQ_NONE
+        slave: MCI_SEQ_NONE
+        offset: 0u32
+        length_ms: 0u64
+        position_ms: 0u64
+        end_ms: 0u64
+        play_started_ms: .None
+    }
+}
+
+priv fn read_vlq(data: [u8], end: u64, mut pos: u64) -> u64 {
+    let val: u64 = 0u64
+    for _ in 0u64..4u64 {
+        if pos >= end { break }
+        let b = data[pos]
+        pos += 1u64
+        val = (val << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 { break }
+    }
+    val
+}
+
+priv fn parse_smf_metadata(data: [u8]) -> Option<MidiHeaderMeta> {
+    if data.len() < 14u64 || !tag4_eq(data, 0u64, 'M', 'T', 'h', 'd') { return .None }
+    let hdr_len = std.bytes.load_u32_be(data, 4u64).to_u64()
+    if hdr_len < 6u64 || sat_add64(8u64, hdr_len) > data.len() { return .None }
+    let division = std.bytes.load_u16_be(data, 12u64)
+    let div_type: u32 = MCI_SEQ_DIV_PPQN
+    let ppqn: u16 = 480u16
+    if (division & 0x8000u16) == 0u16 {
+        ppqn = if division < 1u16 { 1u16 } else { division }
+    } else {
+        let neg_fps = u8_to_i8_i32(((division >> 8u16) & 0xFFu16).to_u8())
+        div_type = if neg_fps == -24i32 { MCI_SEQ_DIV_SMPTE_24 }
+        else if neg_fps == -25i32 { MCI_SEQ_DIV_SMPTE_25 }
+        else if neg_fps == -29i32 { MCI_SEQ_DIV_SMPTE_30DROP }
+        else { MCI_SEQ_DIV_SMPTE_30 }
+    }
+    let off = 8u64 + hdr_len
+    let max_ticks: u64 = 0u64
+    let us_per_q: u64 = 500_000u64
+    while off + 8u64 <= data.len() {
+        let is_trk = tag4_eq(data, off, 'M', 'T', 'r', 'k')
+        let clen = std.bytes.load_u32_be(data, off + 4u64).to_u64()
+        off += 8u64
+        let raw_end = sat_add64(off, clen)
+        let end = if raw_end > data.len() { data.len() } else { raw_end }
+        if is_trk {
+            let p = off
+            let ticks: u64 = 0u64
+            let running: u8 = 0u8
+            while p < end {
+                let delta = read_vlq(data, end, mut p)
+                ticks = sat_add64(ticks, delta)
+                if p >= end { break }
+                let status: u8 = if (data[p] & 0x80u8) != 0u8 {
+                    let s = data[p]
+                    p += 1u64
+                    if s < 0xF0u8 { running = s }
+                    s
+                } else {
+                    running
+                }
+                if status == 0xFFu8 {
+                    if p + 1u64 > end { break }
+                    let mtype = data[p]
+                    p += 1u64
+                    let mlen = read_vlq(data, end, mut p)
+                    if mtype == 0x51u8 && mlen == 3u64 && p + 3u64 <= end {
+                        let v = (data[p].to_u64() << 16u64) | (data[p + 1u64].to_u64() << 8u64) | data[p + 2u64].to_u64()
+                        if v > 0u64 { us_per_q = v }
+                    }
+                    let np = sat_add64(p, mlen)
+                    p = if np > end { end } else { np }
+                } else if status == 0xF0u8 || status == 0xF7u8 {
+                    let slen = read_vlq(data, end, mut p)
+                    let np = sat_add64(p, slen)
+                    p = if np > end { end } else { np }
+                } else if status >= 0xC0u8 && status <= 0xDFu8 {
+                    p = if p + 1u64 > end { end } else { p + 1u64 }
+                } else if (status >= 0x80u8 && status <= 0xBFu8) || (status >= 0xE0u8 && status <= 0xEFu8) {
+                    p = if p + 2u64 > end { end } else { p + 2u64 }
+                } else {
+                    break
+                }
+            }
+            if ticks > max_ticks { max_ticks = ticks }
+        }
+        off = end
+    }
+    let duration_ms = (sat_mul64(max_ticks, us_per_q) / ppqn.to_u64()) / 1000u64
+    let raw_bpm = 60_000_000u64 / us_per_q
+    let tempo_bpm = (if raw_bpm < 1u64 { 1u64 } else if raw_bpm > 1000u64 { 1000u64 } else { raw_bpm }).to_u32()
+    .Some(MidiHeaderMeta { div_type, ppqn, tempo_bpm, duration_ms })
+}
+
+priv fn seq_cur_pos_ms(mut d: SeqDevice, now_ms: u64) -> u64 {
+    if d.mode == 1u32 {
+        if d.play_started_ms is .Some(t0) {
+            let pos = sat_add64(d.position_ms, sat_sub64(now_ms, t0))
+            if pos >= d.end_ms {
+                d.position_ms = d.end_ms
+                d.mode = 0u32
+                d.play_started_ms = .None
+            } else {
+                return pos
+            }
+        }
+    }
+    d.position_ms
+}
+
+priv fn seq_ms_to_fmt(d: SeqDevice, ms: u64) -> u32 {
+    let v = if d.time_format == MCI_SEQ_FORMAT_SONGPTR {
+        let bpm = if d.tempo_bpm < 1u32 { 1u64 } else { d.tempo_bpm.to_u64() }
+        sat_mul64(sat_mul64(ms, bpm), 4u64) / 60_000u64
+    } else {
+        ms
+    }
+    if v > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { v.to_u32() }
+}
+
+priv fn seq_fmt_to_ms(d: SeqDevice, val: u32) -> u64 {
+    if d.time_format == MCI_SEQ_FORMAT_SONGPTR {
+        let bpm = if d.tempo_bpm < 1u32 { 1u64 } else { d.tempo_bpm.to_u64() }
+        sat_mul64(val.to_u64(), 60_000u64) / (bpm * 4u64)
+    } else {
+        val.to_u64()
+    }
+}
+
+priv fn mciseq_driver_proc(
+    mut state: DshowVfw1State,
+    dev_id: u64,
+    _hdrvr: u64,
+    msg: u32,
+    lp1: u64,
+    lp2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    match msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE | DRV_CONFIGURE => return DRVCNF_OK
+        DRV_INSTALL | DRV_REMOVE => return DRVCNF_RESTART
+        DRV_OPEN => {
+            if lp2 != 0u64 && writable_ptr(lp2, 20u64) {
+                guest_wr_u32(lp2 + 12u64, MCI_NO_COMMAND_TABLE)
+                guest_wr_u32(lp2 + 16u64, MCI_DEVTYPE_SEQUENCER)
+            }
+            let h = alloc_id(mut state)
+            state.mciseq_devs.insert(h, default_seq_device())
+            return h.to_u64()
+        }
+        DRV_CLOSE => {
+            if dev_id > 0u64 && dev_id <= 0xFFFF_FFFFu64 {
+                let _ = state.mciseq_devs.remove(dev_id.to_u32())
+            }
+            return DRVCNF_OK
+        }
+        _ => {}
+    }
+    if dev_id == 0u64 || dev_id == 0xFFFF_FFFFu64 { return MCIERR_UNSUPPORTED_FUNCTION.to_u64() }
+    let key: u32 = if dev_id <= 0xFFFF_FFFEu64 { dev_id.to_u32() } else { 0u32 }
+    let flags = low_u32(lp1)
+    let now_ms = current_monotonic_ms(mut state)
+    let res: u32 = match msg {
+        MCI_OPEN_DRIVER => {
+            let fname = ""
+            let meta: Option<MidiHeaderMeta> = .None
+            if lp2 != 0u64 && (flags & MCI_OPEN_ELEMENT) != 0u32 && readable_ptr(lp2 + 20u64, 8u64) {
+                let elem = guest_rd_u64(lp2 + 20u64) ?? 0u64
+                if elem != 0u64 {
+                    fname = read_wide_z(elem)
+                    if DshowVfw1Host.file_size(fname) is .Some(sz) {
+                        let cap = if sz > 16u64 * 1024u64 * 1024u64 { 16u64 * 1024u64 * 1024u64 } else { sz }
+                        if DshowVfw1Host.file_read_at(fname, 0u64, cap) is .Some(bytes) {
+                            meta = parse_smf_metadata(bytes.view_of())
+                        }
+                    }
+                }
+            }
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            d.file_name = fname
+            d.mode = 0u32
+            d.position_ms = 0u64
+            d.play_started_ms = .None
+            if meta is .Some(m) {
+                d.div_type = m.div_type
+                d.ppqn = m.ppqn
+                d.tempo_bpm = m.tempo_bpm
+                d.length_ms = m.duration_ms
+                d.end_ms = m.duration_ms
+            }
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_CLOSE_DRIVER => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            d.mode = 0u32
+            d.play_started_ms = .None
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_GETDEVCAPS => {
+            if lp2 == 0u64 || !writable_ptr(lp2, 16u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            if (flags & MCI_GETDEVCAPS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER.to_u64() }
+            let item = guest_rd_u32(lp2 + 12u64)
+            let ret = MCI_RESOURCE_RETURNED
+            let rv: u32 = match item {
+                1u32 | 3u32 | 7u32 | 9u32 => make_mci_bool_res(false)
+                2u32 | 5u32 | 6u32 | 8u32 => make_mci_bool_res(true)
+                4u32 => make_mci_res(MCI_DEVTYPE_SEQUENCER, MCI_DEVTYPE_SEQUENCER)
+                _ => {
+                    ret = MCIERR_UNRECOGNIZED_KEYWORD
+                    0u32
+                }
+            }
+            if ret == MCI_RESOURCE_RETURNED { guest_wr_u32(lp2 + 8u64, rv) }
+            ret
+        }
+        MCI_INFO => {
+            if lp2 == 0u64 || !readable_ptr(lp2, 20u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            let dst = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            let cap = guest_rd_u32(lp2 + 16u64)
+            if (flags & MCI_INFO_PRODUCT) != 0u32 {
+                write_wide_mci_str(dst, cap, "MIDI Sequencer")
+            } else if (flags & MCI_INFO_FILE) != 0u32 {
+                let fname = match state.mciseq_devs.get_view(key) {
+                    .Some(d) => d.file_name.clone()
+                    .None => ""
+                }
+                write_wide_mci_str(dst, cap, fname)
+            } else {
+                MCIERR_MISSING_PARAMETER
+            }
+        }
+        MCI_STATUS => {
+            if lp2 == 0u64 || !writable_ptr(lp2, 24u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            if (flags & MCI_STATUS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER.to_u64() }
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let item = guest_rd_u32(lp2 + 16u64)
+            let ret = MMSYSERR_NOERROR
+            let rv: u64 = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            match item {
+                4u32 => {
+                    let _ = seq_cur_pos_ms(mut d, now_ms)
+                    let m = if d.mode == 1u32 { MCI_MODE_PLAY } else if d.mode == 2u32 { MCI_MODE_PAUSE } else { MCI_MODE_STOP }
+                    rv = make_mci_res(m, m).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                5u32 | 7u32 => {
+                    rv = make_mci_bool_res(true).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                3u32 | 8u32 => rv = 1u64
+                1u32 => rv = seq_ms_to_fmt(d, d.length_ms).to_u64()
+                2u32 => {
+                    let pos = if (flags & MCI_STATUS_START) != 0u32 { 0u64 } else { seq_cur_pos_ms(mut d, now_ms) }
+                    rv = seq_ms_to_fmt(d, pos).to_u64()
+                }
+                6u32 => {
+                    let rid = if d.time_format == MCI_SEQ_FORMAT_SONGPTR { MCI_SEQ_FORMAT_SONGPTR_S } else { MCI_FORMAT_MS_S }
+                    rv = make_mci_res(d.time_format, rid).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                0x4002u32 => rv = d.tempo_bpm.to_u64()
+                0x4003u32 => {
+                    if d.port == 0xFFFF_FFFFu32 {
+                        rv = make_mci_res(d.port, MIDIMAPPER_S).to_u64()
+                        ret = MCI_RESOURCE_RETURNED
+                    } else {
+                        rv = d.port.to_u64()
+                    }
+                }
+                0x400Au32 => {
+                    rv = make_mci_res(d.div_type, d.div_type).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                0x4008u32 => {
+                    rv = make_mci_res(d.master, MCI_SEQ_NONE_S).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                0x4007u32 => {
+                    rv = make_mci_res(d.slave, MCI_SEQ_NONE_S).to_u64()
+                    ret = MCI_RESOURCE_RETURNED
+                }
+                0x4009u32 => rv = d.offset.to_u64()
+                _ => ret = MCIERR_UNSUPPORTED_FUNCTION
+            }
+            state.mciseq_devs.insert(key, move d)
+            guest_wr_u64(lp2 + 8u64, rv)
+            ret
+        }
+        MCI_SET => {
+            if lp2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            if (flags & MCI_SET_TIME_FORMAT) != 0u32 {
+                if !readable_ptr(lp2 + 8u64, 4u64) {
+                    state.mciseq_devs.insert(key, move d)
+                    return MCIERR_NULL_PARAMETER_BLOCK.to_u64()
+                }
+                let tf = guest_rd_u32(lp2 + 8u64)
+                if tf != MCI_FORMAT_MS && tf != MCI_SEQ_FORMAT_SONGPTR {
+                    state.mciseq_devs.insert(key, move d)
+                    return MCIERR_BAD_TIME_FORMAT.to_u64()
+                }
+                d.time_format = tf
+            }
+            if (flags & 0x0001_0000u32) != 0u32 && readable_ptr(lp2 + 16u64, 4u64) {
+                let t = guest_rd_u32(lp2 + 16u64)
+                d.tempo_bpm = if t < 1u32 { 1u32 } else { t }
+            }
+            if (flags & 0x0002_0000u32) != 0u32 && readable_ptr(lp2 + 20u64, 4u64) {
+                d.port = guest_rd_u32(lp2 + 20u64)
+            }
+            if (flags & 0x0008_0000u32) != 0u32 && readable_ptr(lp2 + 28u64, 4u64) {
+                d.master = guest_rd_u32(lp2 + 28u64)
+            }
+            if (flags & 0x0004_0000u32) != 0u32 && readable_ptr(lp2 + 24u64, 4u64) {
+                d.slave = guest_rd_u32(lp2 + 24u64)
+            }
+            if (flags & 0x0100_0000u32) != 0u32 && readable_ptr(lp2 + 32u64, 4u64) {
+                d.offset = guest_rd_u32(lp2 + 32u64)
+            }
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_PLAY => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            let start = seq_cur_pos_ms(mut d, now_ms)
+            let end = d.length_ms
+            if (flags & (MCI_FROM | MCI_TO)) != 0u32 {
+                if lp2 == 0u64 {
+                    state.mciseq_devs.insert(key, move d)
+                    return MCIERR_NULL_PARAMETER_BLOCK.to_u64()
+                }
+                if (flags & MCI_FROM) != 0u32 {
+                    if !readable_ptr(lp2 + 8u64, 4u64) {
+                        state.mciseq_devs.insert(key, move d)
+                        return MCIERR_NULL_PARAMETER_BLOCK.to_u64()
+                    }
+                    start = seq_fmt_to_ms(d, guest_rd_u32(lp2 + 8u64))
+                }
+                if (flags & MCI_TO) != 0u32 {
+                    if !readable_ptr(lp2 + 12u64, 4u64) {
+                        state.mciseq_devs.insert(key, move d)
+                        return MCIERR_NULL_PARAMETER_BLOCK.to_u64()
+                    }
+                    end = seq_fmt_to_ms(d, guest_rd_u32(lp2 + 12u64))
+                }
+            }
+            if end < start {
+                state.mciseq_devs.insert(key, move d)
+                MCIERR_OUTOFRANGE
+            } else {
+                d.position_ms = start
+                d.end_ms = end
+                d.mode = 1u32
+                d.play_started_ms = .Some(now_ms)
+                state.mciseq_devs.insert(key, move d)
+                MMSYSERR_NOERROR
+            }
+        }
+        MCI_STOP => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            d.position_ms = seq_cur_pos_ms(mut d, now_ms)
+            d.mode = 0u32
+            d.play_started_ms = .None
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_PAUSE => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            d.position_ms = seq_cur_pos_ms(mut d, now_ms)
+            if d.mode == 1u32 {
+                d.mode = 2u32
+                d.play_started_ms = .None
+            }
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_RESUME => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            if d.mode == 2u32 {
+                d.mode = 1u32
+                d.play_started_ms = .Some(now_ms)
+            }
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_SEEK => {
+            let .Some(d) = state.mciseq_devs.remove(key) else { return MCIERR_INVALID_DEVICE_ID.to_u64() }
+            if (flags & MCI_SEEK_TO_START) != 0u32 {
+                d.position_ms = 0u64
+            } else if (flags & MCI_SEEK_TO_END) != 0u32 {
+                d.position_ms = d.length_ms
+            } else if (flags & MCI_TO) != 0u32 {
+                if lp2 == 0u64 || !readable_ptr(lp2 + 8u64, 4u64) {
+                    state.mciseq_devs.insert(key, move d)
+                    return MCIERR_NULL_PARAMETER_BLOCK.to_u64()
+                }
+                d.position_ms = seq_fmt_to_ms(d, guest_rd_u32(lp2 + 8u64))
+            }
+            d.mode = 0u32
+            d.play_started_ms = .None
+            state.mciseq_devs.insert(key, move d)
+            MMSYSERR_NOERROR
+        }
+        MCI_SYSINFO => {
+            if lp2 == 0u64 || !readable_ptr(lp2, 28u64) { return MCIERR_NULL_PARAMETER_BLOCK.to_u64() }
+            let dst = guest_rd_u64(lp2 + 8u64) ?? 0u64
+            let cap = guest_rd_u32(lp2 + 16u64)
+            if (flags & MCI_SYSINFO_QUANTITY) != 0u32 {
+                if dst != 0u64 && cap >= 4u32 && writable_ptr(dst, 4u64) {
+                    guest_wr_u32(dst, 1u32)
+                    MCI_INTEGER_RETURNED
+                } else {
+                    MCIERR_PARAM_OVERFLOW
+                }
+            } else if (flags & MCI_SYSINFO_NAME) != 0u32 {
+                write_wide_mci_str(dst, cap, "sequencer")
+            } else {
+                MCIERR_MISSING_PARAMETER
+            }
+        }
+        _ => MCIERR_UNSUPPORTED_FUNCTION
+    }
+    res.to_u64()
+}
