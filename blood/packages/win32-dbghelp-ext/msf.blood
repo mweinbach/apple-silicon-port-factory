@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/source_lines.rs.
+// Adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,msc.c,pdb.c} and
+// include/wine/mscvpdb.h. Copyright 1993, 1996 Eric Youngdale, 1995 Alexandre
+// Julliard, 1999-2000 Ulrich Weigand, 2000-2009 Eric Pouech, and 2004-2025
+// Eric Pouech for CodeWeavers. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// MSF 7.0 container reader, `/names` lookup, C13 subsection & checksum
+/// parsers, OMAP address maps (`OmapMaps` / `InlineMapper`), `parse_pdb_line_cache`,
+/// and PE CodeView/section readers for `win32_dbghelp_ext`.
+namespace win32_dbghelp_ext
+
+priv struct MsfStream {
+    size: u64
+    blocks: Vec<u32>
+}
+
+priv struct MsfFile {
+    block_size: u64
+    streams: Vec<MsfStream>
+}
+
+priv fn msf_parse(data: [u8]) -> Option<MsfFile> {
+    if data.len() < 56u64 || !msf7_magic_matches(data) { return .None }
+    let block_size = rd_u32(data, 32u64)?.to_u64()
+    if block_size < 512u64 || block_size > 65536u64 || !is_pow2_u64(block_size) { return .None }
+    let block_count = rd_u32(data, 40u64)?.to_u64()
+    let dir_bytes = rd_u32(data, 44u64)?.to_u64()
+    let block_map_addr = rd_u32(data, 52u64)?.to_u64()
+    let dir_blocks = div_ceil64(dir_bytes, block_size)?
+    if block_count == 0u64 || block_count > data.len() / block_size
+        || block_map_addr >= block_count || dir_blocks > block_count
+        || dir_blocks > block_size / 4u64
+    {
+        return .None
+    }
+    let map_off = checked_mul64(block_map_addr, block_size)?
+    let dir_b = std.bytes.Bytes.with_capacity(dir_blocks * block_size)
+    for i in 0u64..dir_blocks {
+        let blk = rd_u32(data, map_off + i * 4u64)?.to_u64()
+        if blk >= block_count { return .None }
+        let start = checked_mul64(blk, block_size)?
+        if start + block_size > data.len() { return .None }
+        for k in 0u64..block_size { dir_b.push_byte(data[start + k]) }
+    }
+    let dir_full = std.bytes.Bytes.into_vec(move dir_b)
+    let dir_buf = copy_slice_range(dir_full, 0u64, dir_bytes)
+    let num_streams = rd_u32(dir_buf, 0u64)?.to_u64()
+    if num_streams > 65536u64 { return .None }
+    let sizes: Vec<u32> = Vec.with_capacity(num_streams)
+    let pos = 4u64
+    for _i in 0u64..num_streams {
+        sizes.push(rd_u32(dir_buf, pos)?)
+        pos += 4u64
+    }
+    let streams: Vec<MsfStream> = Vec.with_capacity(num_streams)
+    let rem_blocks = block_count
+    for raw_sz in sizes {
+        if raw_sz == std.u32.MAX || raw_sz == 0u32 {
+            streams.push(MsfStream { size: 0u64, blocks: [] })
+            continue
+        }
+        let sz = raw_sz.to_u64()
+        let nblocks = div_ceil64(sz, block_size)?
+        if nblocks > rem_blocks { return .None }
+        rem_blocks -= nblocks
+        if nblocks > sat_sub64(dir_buf.len(), pos) / 4u64 { return .None }
+        let blocks: Vec<u32> = Vec.with_capacity(nblocks)
+        for _j in 0u64..nblocks {
+            let blk = rd_u32(dir_buf, pos)?
+            if blk.to_u64() >= block_count { return .None }
+            blocks.push(blk)
+            pos += 4u64
+        }
+        streams.push(MsfStream { size: sz, blocks: move blocks })
+    }
+    .Some(MsfFile { block_size, streams: move streams })
+}
+
+priv fn msf_read_stream(data: [u8], msf: MsfFile, idx: u64) -> Option<Vec<u8>> {
+    if idx >= msf.streams.len() { return .None }
+    let sz = msf.streams[idx].size
+    if sz == 0u64 { return .Some([]) }
+    let nb = msf.streams[idx].blocks.len()
+    let total = checked_mul64(nb, msf.block_size)?
+    let out = std.bytes.Bytes.with_capacity(total)
+    for bi in 0u64..nb {
+        let blk = msf.streams[idx].blocks[bi].to_u64()
+        let start = checked_mul64(blk, msf.block_size)?
+        if start + msf.block_size > data.len() { return .None }
+        for k in 0u64..msf.block_size { out.push_byte(data[start + k]) }
+    }
+    let full = std.bytes.Bytes.into_vec(move out)
+    if full.len() == sz { .Some(move full) } else { .Some(copy_slice_range(full, 0u64, sz)) }
+}
+
+priv fn parse_pdb_names_stream_idx(pdb_info: [u8]) -> Option<u64> {
+    if pdb_info.len() < 32u64 { return .None }
+    let names_len = rd_u32(pdb_info, 28u64)?.to_u64()
+    let names_start = 32u64
+    let names_end = checked_add64(names_start, names_len)?
+    if names_end > pdb_info.len() { return .None }
+    let pos = names_end
+    let _sz = rd_u32(pdb_info, pos)?
+    pos += 4u64
+    let _cap = rd_u32(pdb_info, pos)?
+    pos += 4u64
+    let present_words = rd_u32(pdb_info, pos)?.to_u64()
+    pos = checked_add64(pos, 4u64)?
+    if present_words > sat_sub64(pdb_info.len(), pos) / 4u64 { return .None }
+    let present_count = 0u64
+    for _i in 0u64..present_words {
+        let w = rd_u32(pdb_info, pos)?
+        present_count += popcount32(w)
+        pos += 4u64
+    }
+    let del_words = rd_u32(pdb_info, pos)?.to_u64()
+    let del_bytes = checked_mul64(del_words, 4u64)?
+    pos = checked_add64(checked_add64(pos, 4u64)?, del_bytes)?
+    for _i in 0u64..present_count {
+        let name_off = rd_u32(pdb_info, pos)?.to_u64()
+        let stream_idx = rd_u32(pdb_info, pos + 4u64)?.to_u64()
+        pos += 8u64
+        if name_off < names_len {
+            let abs_off = names_start + name_off
+            let end = abs_off
+            while end < names_end && pdb_info[end] != 0u8 { end += 1u64 }
+            if end - abs_off == 6u64 && slice_eq_str(pdb_info, abs_off, "/names") {
+                return .Some(stream_idx)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// C13 subsection & DEBUG_S_FILECHKSMS
+// ---------------------------------------------------------------------------
+
+priv fn c13_subsection(data: [u8], pos: u64, limit: u64) -> Option<(u32, u64, u64, u64)> {
+    // Returns (kind, body_start, body_end, next_pos).
+    if pos + 8u64 > limit { return .None }
+    let kind = rd_u32(data, pos)?
+    let len = rd_u32(data, pos + 4u64)?.to_u64()
+    let body_start = pos + 8u64
+    let body_end = checked_add64(body_start, len)?
+    if body_end > limit { return .None }
+    let padded = (checked_add64(8u64 + len, 3u64)?) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let next = checked_add64(pos, padded)?
+    if next > limit { return .None }
+    .Some((kind, body_start, body_end, next))
+}
+
+priv struct C13Checksums {
+    offsets: Vec<u32>
+    name_offs: Vec<u32>
+}
+
+priv fn c13_checksums_parse(data: [u8], start: u64, end: u64) -> Option<C13Checksums> {
+    let offsets: Vec<u32> = []
+    let name_offs: Vec<u32> = []
+    let rel = 0u64
+    let len = end - start
+    while rel < len {
+        if rel + 6u64 > len { return .None }
+        let noff = rd_u32(data, start + rel)?
+        let sz = data[start + rel + 4u64].to_u64()
+        let next = (rel + 6u64 + sz + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        if next > len { return .None }
+        offsets.push(rel.to_u32())
+        name_offs.push(noff)
+        rel = next
+    }
+    .Some(C13Checksums { offsets: move offsets, name_offs: move name_offs })
+}
+
+priv fn c13_checksums_name_offset(c: C13Checksums, id: u64) -> Option<u32> {
+    if id > 0xFFFF_FFFFu64 { return .None }
+    let i = bsearch_u32(c.offsets, id.to_u32())?
+    .Some(c.name_offs[i])
+}
+
+// ---------------------------------------------------------------------------
+// OMAP_FROM_SRC / OMAP_TO_SRC maps
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct OmapPair {
+    rva: u32
+    target: u32
+}
+
+priv struct OmapMaps {
+    from_src: Vec<OmapPair>
+    to_src: Vec<OmapPair>
+}
+
+priv struct OmapPiece {
+    rva: u32
+    target: u32
+    lo: u32
+    hi: u32
+}
+
+priv fn omap_read_stream(pdb_bytes: [u8], msf: MsfFile, idx: u64) -> Option<Vec<OmapPair>> {
+    let data = msf_read_stream(pdb_bytes, msf, idx)?
+    if data.is_empty() || (data.len() % 8u64) != 0u64 { return .None }
+    let count = data.len() / 8u64
+    let out: Vec<OmapPair> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let rva = rd_u32(data, i * 8u64)?
+        let target = rd_u32(data, i * 8u64 + 4u64)?
+        if i > 0u64 && out[i - 1u64].rva >= rva { return .None }
+        out.push(OmapPair { rva, target })
+    }
+    .Some(move out)
+}
+
+priv fn omap_dbg_slot(debug: [u8], slot: u64) -> Option<u64> {
+    let v = rd_u16(debug, slot * 2u64)?
+    if v == 0u16 || v == NO_STREAM { return .None }
+    .Some(v.to_u64())
+}
+
+priv fn omap_sections(
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    debug: [u8],
+    fallback: [u32],
+) -> Option<(Vec<u32>, Option<OmapMaps>)> {
+    if (debug.len() % 2u64) != 0u64 { return .None }
+    let s_to = omap_dbg_slot(debug, 3u64)
+    let s_from = omap_dbg_slot(debug, 4u64)
+    let s_orig = omap_dbg_slot(debug, 10u64)
+    let sec_idx: Option<u64> = .None
+    let maps: Option<OmapMaps> = .None
+    if s_to.is_none() && s_from.is_none() && s_orig.is_none() {
+        sec_idx = omap_dbg_slot(debug, 5u64)
+    } else if s_to is .Some(to_i) && s_from is .Some(fr_i) && s_orig is .Some(or_i)
+        && to_i > 3u64 && fr_i > 3u64 && or_i > 3u64
+        && to_i != fr_i && to_i != or_i && fr_i != or_i
+    {
+        let from_src = omap_read_stream(pdb_bytes, msf, fr_i)?
+        let to_src = omap_read_stream(pdb_bytes, msf, to_i)?
+        sec_idx = .Some(or_i)
+        maps = .Some(OmapMaps { from_src: move from_src, to_src: move to_src })
+    } else {
+        return .None
+    }
+    let sections: Vec<u32> = []
+    if sec_idx is .Some(si) {
+        if msf_read_stream(pdb_bytes, msf, si) is .Some(bytes) {
+            if (bytes.len() % 40u64) != 0u64 || bytes.len() / 40u64 > 65535u64 { return .None }
+            let cnt = bytes.len() / 40u64
+            for i in 0u64..cnt {
+                sections.push(rd_u32(bytes, i * 40u64 + 12u64)?)
+            }
+        }
+    }
+    if sections.is_empty() {
+        if maps.is_some() { return .None }
+        for r in fallback { sections.push(r) }
+    }
+    .Some((move sections, move maps))
+}
+
+priv fn omap_pieces(entries: [OmapPair], span_lo: u32, span_hi: u32) -> Vec<OmapPiece> {
+    let n = entries.len()
+    let lo_idx = 0u64
+    let hi_idx = n
+    while lo_idx < hi_idx {
+        let mid = lo_idx + (hi_idx - lo_idx) / 2u64
+        if entries[mid].rva <= span_lo { lo_idx = mid + 1u64 } else { hi_idx = mid }
+    }
+    let start = sat_sub64(lo_idx, 1u64)
+    let sl = 0u64
+    let sh = n
+    while sl < sh {
+        let mid = sl + (sh - sl) / 2u64
+        if entries[mid].rva < span_hi { sl = mid + 1u64 } else { sh = mid }
+    }
+    let stop = sl
+    let out: Vec<OmapPiece> = []
+    for i in start..stop {
+        let e = entries[i]
+        let lo = max32(span_lo, e.rva)
+        let hi = if i + 1u64 < n { min32(span_hi, entries[i + 1u64].rva) } else { span_hi }
+        out.push(OmapPiece { rva: e.rva, target: e.target, lo, hi })
+    }
+    out
+}
+
+priv fn omap_single(entries: [OmapPair], lo: u32, hi: u32) -> Option<(u32, u32)> {
+    let pcs = omap_pieces(entries, lo, hi)
+    if pcs.is_empty() { return .None }
+    let p = pcs[0u64]
+    if p.target == 0u32 || p.lo != lo || p.hi != hi { return .None }
+    let out_lo = checked_add32(p.target, lo - p.rva)?
+    let out_hi = checked_add32(p.target, hi - p.rva)?
+    .Some((out_lo, out_hi))
+}
+
+priv fn omap_translate_range(maps: OmapMaps, start: u32, end: u32) -> Option<(u32, u32)> {
+    if start == 0u32 || start >= end { return .None }
+    let (img_lo, img_hi) = omap_single(maps.from_src, start, end)?
+    let (orig_lo, orig_hi) = omap_single(maps.to_src, img_lo, img_hi)?
+    if orig_lo == start && orig_hi == end { .Some((img_lo, img_hi)) } else { .None }
+}
+
+priv struct UniqueIntervals {
+    starts: Vec<u32>
+    ends: Vec<u32>
+}
+
+priv fn build_unique_intervals(entries: [OmapPair]) -> UniqueIntervals {
+    let starts: Vec<u32> = Vec.with_capacity(entries.len())
+    let ends: Vec<u32> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.target == 0u32 { continue }
+        let next = if i + 1u64 < entries.len() { entries[i + 1u64].rva } else { std.u32.MAX }
+        starts.push(e.target)
+        ends.push(sat_add32(e.target, next - e.rva))
+    }
+    starts.sort()
+    ends.sort()
+    UniqueIntervals { starts: move starts, ends: move ends }
+}
+
+priv fn unique_intervals_check(u: UniqueIntervals, lo: u32, hi: u32) -> bool {
+    let opened = part_point_u32_lt(u.starts, hi)
+    let closed = part_point_u32_le(u.ends, lo)
+    opened == closed + 1u64
+}
+
+priv struct InlineMapper {
+    img_unique: UniqueIntervals
+    src_unique: UniqueIntervals
+}
+
+priv fn build_inline_mapper(maps: OmapMaps, budget: u64) -> Option<InlineMapper> {
+    let total = checked_add64(maps.from_src.len(), maps.to_src.len())?
+    if total > budget / 8u64 { return .None }
+    .Some(InlineMapper {
+        img_unique: build_unique_intervals(maps.from_src)
+        src_unique: build_unique_intervals(maps.to_src)
+    })
+}
+
+priv fn inline_mapper_translate(
+    maps: OmapMaps,
+    mapper: InlineMapper,
+    lo: u32,
+    hi: u32,
+) -> Option<(u32, u32)> {
+    let (img_lo, img_hi) = omap_translate_range(maps, lo, hi)?
+    if unique_intervals_check(mapper.img_unique, img_lo, img_hi)
+        && unique_intervals_check(mapper.src_unique, lo, hi)
+    {
+        .Some((img_lo, img_hi))
+    } else {
+        .None
+    }
+}
+
+priv fn omap_translate_lines(
+    maps: OmapMaps,
+    input: [PdbLineEntry],
+    pdb_len: u64,
+) -> Option<Vec<PdbLineEntry>> {
+    let out: Vec<PdbLineEntry> = []
+    let budget = pdb_len / 4u64
+    let max_rows = max64(input.len(), pdb_len / 40u64)
+    let pos = 0u64
+    let n = input.len()
+    while pos < n {
+        let first = input[pos]
+        let count = 1u64
+        while pos + count < n && input[pos + count].rva == first.rva {
+            if input[pos + count].end_rva != first.end_rva { return .None }
+            count += 1u64
+        }
+        let end = if pos + count < n { min32(input[pos + count].rva, first.end_rva) } else { first.end_rva }
+        let ranges: Vec<(u32, u32)> = []
+        for p in omap_pieces(maps.from_src, first.rva, end) {
+            if p.target == 0u32 { continue }
+            let s = checked_add32(p.target, p.lo - p.rva)?
+            let stop = checked_add32(p.target, p.hi - p.rva)?
+            for b in omap_pieces(maps.to_src, s, stop) {
+                if budget == 0u64 { return .None }
+                budget -= 1u64
+                if b.target == 0u32 { continue }
+                let d1 = b.target.to_i64() - b.rva.to_i64()
+                let d2 = p.rva.to_i64() - p.target.to_i64()
+                if d1 != d2 { continue }
+                let merged = if !ranges.is_empty() {
+                    let (pl, ph) = ranges[ranges.len() - 1u64]
+                    if ph == b.lo {
+                        ranges[ranges.len() - 1u64] = (pl, b.hi)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if !merged {
+                    if ranges.len() >= (max_rows - out.len()) / count { return .None }
+                    ranges.push((b.lo, b.hi))
+                }
+            }
+        }
+        for r in ranges {
+            let (rlo, rhi) = r
+            for k in 0u64..count {
+                let row = input[pos + k]
+                out.push(PdbLineEntry {
+                    rva: rlo
+                    end_rva: rhi
+                    line: row.line
+                    file_idx: row.file_idx
+                    obj_idx: row.obj_idx
+                    block_idx: row.block_idx
+                })
+            }
+        }
+        pos += count
+    }
+    sort_line_entries(mut out)
+    .Some(move out)
+}
+
+priv fn sort_line_entries(mut xs: Vec<PdbLineEntry>) {
+    xs.sort_by { a, b => cmp_u32(a.rva, b.rva) }
+}
+
+// ---------------------------------------------------------------------------
+// PE in-memory debug metadata & section RVAs
+// ---------------------------------------------------------------------------
+
+priv fn read_pe_debug_metadata(
+    base: u64,
+) -> (u32, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(dos) = safe_read_vec(base, 64u64) else { return (0u32, 0u32, .None) }
+    if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return (0u32, 0u32, .None) }
+    let e_lfanew = (rd_u32(dos, 60u64) ?? 0u32).to_u64()
+    if e_lfanew < 64u64 || e_lfanew > 0x10_0000u64 { return (0u32, 0u32, .None) }
+    let .Some(nt) = safe_read_vec(wrap_add64(base, e_lfanew), 264u64) else { return (0u32, 0u32, .None) }
+    if nt[0u64] != 0x50u8 || nt[1u64] != 0x45u8 || nt[2u64] != 0u8 || nt[3u64] != 0u8 {
+        return (0u32, 0u32, .None)
+    }
+    let ts = rd_u32(nt, 8u64) ?? 0u32
+    let opt_magic = rd_u16(nt, 24u64) ?? 0u16
+    let csum = rd_u32(nt, 24u64 + 64u64) ?? 0u32
+    let dd_off = if opt_magic == 0x20Bu16 {
+        24u64 + 112u64 + 48u64
+    } else if opt_magic == 0x10Bu16 {
+        24u64 + 96u64 + 48u64
+    } else {
+        return (ts, csum, .None)
+    }
+    let num_rva = rd_u32(nt, dd_off - 48u64 - 4u64) ?? 0u32
+    if num_rva <= 6u32 || dd_off + 8u64 > nt.len() { return (ts, csum, .None) }
+    let dbg_rva = (rd_u32(nt, dd_off) ?? 0u32).to_u64()
+    let dbg_sz = (rd_u32(nt, dd_off + 4u64) ?? 0u32).to_u64()
+    if dbg_rva == 0u64 || dbg_sz < 28u64 { return (ts, csum, .None) }
+    let entries = min64(dbg_sz / 28u64, 32u64)
+    for i in 0u64..entries {
+        let .Some(dir) = safe_read_vec(wrap_add64(wrap_add64(base, dbg_rva), i * 28u64), 28u64) else {
+            break
+        }
+        if (rd_u32(dir, 12u64) ?? 0u32) == 2u32 {
+            let dsz = (rd_u32(dir, 16u64) ?? 0u32).to_u64()
+            let arva = (rd_u32(dir, 20u64) ?? 0u32).to_u64()
+            if arva != 0u64 && dsz >= 24u64 && dsz <= 4096u64 {
+                if safe_read_vec(wrap_add64(base, arva), dsz) is .Some(cv) {
+                    return (ts, csum, .Some(move cv))
+                }
+            }
+        }
+    }
+    (ts, csum, .None)
+}
+
+priv fn read_pe_section_rvas(
+    base: u64,
+) -> Vec<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(dos) = safe_read_vec(base, 64u64) else { return [] }
+    if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return [] }
+    let e_lfanew = (rd_u32(dos, 60u64) ?? 0u32).to_u64()
+    let .Some(coff) = safe_read_vec(wrap_add64(base, e_lfanew), 24u64) else { return [] }
+    if coff[0u64] != 0x50u8 || coff[1u64] != 0x45u8 || coff[2u64] != 0u8 || coff[3u64] != 0u8 {
+        return []
+    }
+    let num_sec = min64((rd_u16(coff, 6u64) ?? 0u16).to_u64(), 128u64)
+    let opt_sz = (rd_u16(coff, 20u64) ?? 0u16).to_u64()
+    let sec_start = wrap_add64(wrap_add64(base, e_lfanew), 24u64 + opt_sz)
+    let rvas: Vec<u32> = Vec.with_capacity(num_sec)
+    for i in 0u64..num_sec {
+        let .Some(hdr) = safe_read_vec(wrap_add64(sec_start, i * 40u64), 40u64) else { break }
+        rvas.push(rd_u32(hdr, 12u64) ?? 0u32)
+    }
+    rvas
+}
+
+// ---------------------------------------------------------------------------
+// parse_pdb_line_cache & load_pdb_for_module
+// ---------------------------------------------------------------------------
+
+priv struct C13FileInterner {
+    files: Vec<str>
+    file_map: Map<str, u64>
+    file_offsets: Map<u32, u64>
+    names_budget: u64
+}
+
+priv fn c13_intern_file_id(
+    mut intern: C13FileInterner,
+    chksms: C13Checksums,
+    str_table: [u8],
+    str_base: u64,
+    str_len: u64,
+    file_id: u64,
+) -> Option<u64> {
+    let name_off = c13_checksums_name_offset(chksms, file_id)?
+    if intern.file_offsets.get_view(name_off) is .Some(idx) {
+        return .Some(idx.to_owned())
+    }
+    let no = name_off.to_u64()
+    if no >= str_len { return .None }
+    let max_scan = min64(str_len - no, 32_768u64 * 4u64)
+    let nul = max_scan
+    let found = false
+    for k in 0u64..max_scan {
+        if str_table[str_base + no + k] == 0u8 {
+            nul = k
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    if nul + 1u64 > intern.names_budget { return .None }
+    intern.names_budget -= nul + 1u64
+    let name = bytes_to_utf8_lossy(copy_slice_range(str_table, str_base + no, str_base + no + nul))
+    let idx = if intern.file_map.get_view(name) is .Some(existing) {
+        existing.to_owned()
+    } else {
+        let ni = intern.files.len()
+        intern.file_map.insert(name.clone(), ni)
+        intern.files.push(move name)
+        ni
+    }
+    intern.file_offsets.insert(name_off, idx)
+    .Some(idx)
+}
+
+priv fn parse_pdb_line_cache(
+    mut st: DbghelpExtState,
+    pdb_bytes: [u8],
+    fallback_sec_rvas: [u32],
+    check_rsds: bool,
+    expected_guid: [u8; 16],
+    expected_age: u32,
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys } {
+    let msf = msf_parse(pdb_bytes)?
+    let pdb_info = msf_read_stream(pdb_bytes, msf, 1u64)?
+    if check_rsds {
+        if pdb_info.len() < 28u64 { return .None }
+        let pdb_age = rd_u32(pdb_info, 8u64)?
+        let pdb_guid = read_guid16(pdb_info, 12u64)?
+        if !guid16_eq(pdb_guid, expected_guid) || pdb_age != expected_age { return .None }
+    }
+    let types = parse_tpi_stream(pdb_bytes, msf)
+    if parse_c13(mut st, pdb_bytes, msf, pdb_info, fallback_sec_rvas, mut types) is .Some(cache) {
+        return .Some(move cache)
+    }
+    let .Some(t) = types else { return .None }
+    .Some(PdbLineCache {
+        inline: empty_inline_table()
+        types: .Some(move t)
+        objects: []
+        key_base: 0u64
+        files: []
+        ansi_file_vas: []
+        wide_file_vas: []
+        lines: []
+    })
+}
+
+priv fn parse_c13(
+    mut st: DbghelpExtState,
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    pdb_info: [u8],
+    fallback_sec_rvas: [u32],
+    mut types: Option<TypeTable>,
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys } {
+    let names_idx = parse_pdb_names_stream_idx(pdb_info)?
+    let names_stream = msf_read_stream(pdb_bytes, msf, names_idx)?
+    if names_stream.len() < 12u64 || rd_u32(names_stream, 0u64)? != 0xEFFE_EFFEu32 { return .None }
+    let str_len = rd_u32(names_stream, 8u64)?.to_u64()
+    if checked_add64(12u64, str_len)? > names_stream.len() { return .None }
+
+    let dbi = msf_read_stream(pdb_bytes, msf, 3u64)?
+    if dbi.len() < 64u64 { return .None }
+    let mod_info_sz = rd_u32(dbi, 24u64)?.to_u64()
+    let sec_contrib_sz = rd_u32(dbi, 28u64)?.to_u64()
+    let sec_map_sz = rd_u32(dbi, 32u64)?.to_u64()
+    let src_info_sz = rd_u32(dbi, 36u64)?.to_u64()
+    let type_srv_sz = rd_u32(dbi, 40u64)?.to_u64()
+    let opt_dbg_sz = rd_u32(dbi, 48u64)?.to_u64()
+    let ec_sz = rd_u32(dbi, 52u64)?.to_u64()
+    let opt_off = checked_add64(
+        checked_add64(
+            checked_add64(64u64, mod_info_sz)?,
+            checked_add64(sec_contrib_sz, sec_map_sz)?,
+        )?,
+        checked_add64(checked_add64(src_info_sz, type_srv_sz)?, ec_sz)?,
+    )?
+    if checked_add64(opt_off, opt_dbg_sz)? > dbi.len() { return .None }
+    let debug = copy_slice_range(dbi, opt_off, opt_off + opt_dbg_sz)
+    let (sec_rvas, maps) = omap_sections(pdb_bytes, msf, debug, fallback_sec_rvas)?
+
+    let stream_budget = pdb_bytes.len()
+    let intern = C13FileInterner {
+        files: []
+        file_map: Map.new()
+        file_offsets: Map.new()
+        names_budget: str_len
+    }
+    let lines: Vec<PdbLineEntry> = []
+    let objects: Vec<str> = []
+    let inline = inline_table_new(pdb_bytes.len())
+    let locals = inline_local_reader_new(pdb_bytes.len())
+
+    let mod_end = checked_add64(64u64, mod_info_sz)?
+    if mod_end > dbi.len() { return .None }
+    let mpos = 64u64
+    while mpos + 64u64 <= mod_end {
+        let mod_stream = rd_u16(dbi, mpos + 34u64)?
+        let sym_sz = rd_u32(dbi, mpos + 36u64)?.to_u64()
+        let c11_sz = rd_u32(dbi, mpos + 40u64)?.to_u64()
+        let c13_sz = rd_u32(dbi, mpos + 44u64)?.to_u64()
+        let nstart = mpos + 64u64
+        let nend = nstart
+        while nend < mod_end && dbi[nend] != 0u8 { nend += 1u64 }
+        if nend >= mod_end { return .None }
+        let ostart = nend + 1u64
+        let oend = ostart
+        while oend < mod_end && dbi[oend] != 0u8 { oend += 1u64 }
+        if oend >= mod_end { return .None }
+        let obj_idx = objects.len()
+        let comp_start = if nend == nstart { ostart } else { nstart }
+        let comp_end = if nend == nstart { oend } else { nend }
+        objects.push(bytes_to_utf8_lossy(copy_slice_range(dbi, comp_start, comp_end)))
+        let consumed = (oend + 1u64) - mpos
+        mpos += (consumed + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+
+        if mod_stream == NO_STREAM || c13_sz == 0u64 { continue }
+        let ms_idx = mod_stream.to_u64()
+        if ms_idx >= msf.streams.len() { return .None }
+        if msf.streams[ms_idx].size > stream_budget { return .None }
+        stream_budget -= msf.streams[ms_idx].size
+        let .Some(ms) = msf_read_stream(pdb_bytes, msf, ms_idx) else { continue }
+        let c13_start = checked_add64(sym_sz, c11_sz)?
+        let c13_end = checked_add64(c13_start, c13_sz)?
+        if c13_end > ms.len() || sym_sz > ms.len() { return .None }
+
+        let has_chk = false
+        let chksms = C13Checksums { offsets: [], name_offs: [] }
+        let rpos = c13_start
+        while rpos < c13_end {
+            let (stype, bs, be, next) = c13_subsection(ms, rpos, c13_end)?
+            rpos = next
+            if stype == DEBUG_S_FILECHKSMS {
+                if has_chk { return .None }
+                chksms = c13_checksums_parse(ms, bs, be)?
+                has_chk = true
+            }
+        }
+        if !has_chk { continue }
+
+        for fid in chksms.offsets {
+            let _ = c13_intern_file_id(mut intern, chksms, names_stream, 12u64, str_len, fid.to_u64())?
+        }
+
+        rpos = c13_start
+        while rpos < c13_end {
+            let (stype, bs, be, next) = c13_subsection(ms, rpos, c13_end)?
+            rpos = next
+            if stype != DEBUG_S_LINES { continue }
+            if be - bs < 12u64 { return .None }
+            let off_con = rd_u32(ms, bs)?
+            let seg_con = rd_u16(ms, bs + 4u64)?
+            let flags = rd_u16(ms, bs + 6u64)?
+            let has_cols = (flags & 1u16) != 0u16
+            if seg_con == 0u16 || (seg_con - 1u16).to_u64() >= sec_rvas.len() { continue }
+            let sec_rva = sec_rvas[(seg_con - 1u16).to_u64()]
+            let contrib = checked_add32(sec_rva, off_con)?
+            let end_rva = checked_add32(contrib, rd_u32(ms, bs + 8u64)?)?
+            let bpos = bs + 12u64
+            while bpos < be {
+                if bpos + 12u64 > be { return .None }
+                let file_id = rd_u32(ms, bpos)?.to_u64()
+                let n_lines = rd_u32(ms, bpos + 4u64)?.to_u64()
+                let cb_block = rd_u32(ms, bpos + 8u64)?.to_u64()
+                if cb_block < 12u64 || bpos + cb_block > be { return .None }
+                let file_idx = c13_intern_file_id(mut intern, chksms, names_stream, 12u64, str_len, file_id)?
+                let rec_start = bpos + 12u64
+                let max_lines = (cb_block - 12u64) / (if has_cols { 12u64 } else { 8u64 })
+                let block_idx = lines.len()
+                if n_lines > max_lines || checked_add64(block_idx, n_lines)? > pdb_bytes.len() / 8u64 {
+                    return .None
+                }
+                for li in 0u64..n_lines {
+                    let lpos = rec_start + li * 8u64
+                    let off = rd_u32(ms, lpos)?
+                    let raw_line = rd_u32(ms, lpos + 4u64)?
+                    let line_num = raw_line & 0x00FF_FFFFu32
+                    let rva = checked_add32(contrib, off)?
+                    if rva < end_rva {
+                        lines.push(PdbLineEntry { rva, end_rva, line: line_num, file_idx, obj_idx, block_idx })
+                    }
+                }
+                bpos += cb_block
+            }
+        }
+        inline_table_add_module(
+            mut inline, ms, sym_sz, c13_start, c13_end, sec_rvas,
+            mut locals, mut types, mut intern, chksms, names_stream, 12u64, str_len,
+        )
+    }
+
+    sort_line_entries(mut lines)
+    if maps is .Some(m) {
+        lines = omap_translate_lines(m, lines, pdb_bytes.len())?
+        inline_table_remap(mut inline, m)
+    }
+    if intern.files.is_empty() { return .None }
+    let key_base = reserve_line_keys(mut st, lines.len())?
+    inline_table_finish(mut inline, pdb_bytes, msf)
+
+    // Materialize stable guest-heap NUL-terminated ANSI & UTF-16LE file paths.
+    let ansi_vas: Vec<u64> = Vec.with_capacity(intern.files.len())
+    let wide_vas: Vec<u64> = Vec.with_capacity(intern.files.len())
+    let alloc_ok = true
+    for f in intern.files {
+        let ava = alloc_guest_cstr(mut st, f)
+        let wva = alloc_guest_wstr(mut st, f)
+        if ava is .Some(a) && wva is .Some(w) {
+            ansi_vas.push(a)
+            wide_vas.push(w)
+        } else {
+            if ava is .Some(a) { free_guest(mut st, a) }
+            if wva is .Some(w) { free_guest(mut st, w) }
+            alloc_ok = false
+            break
+        }
+    }
+    if !alloc_ok {
+        for a in ansi_vas { free_guest(mut st, a) }
+        for w in wide_vas { free_guest(mut st, w) }
+        return .None
+    }
+    let taken_types = std.mem.replace(mut types, .None)
+    .Some(PdbLineCache {
+        inline: move inline
+        types: move taken_types
+        objects: move objects
+        key_base
+        files: move intern.files
+        ansi_file_vas: move ansi_vas
+        wide_file_vas: move wide_vas
+        lines: move lines
+    })
+}
+
+priv fn push_unique_str(mut out: Vec<str>, p: str) {
+    if !p.is_empty() && !out.contains(p) { out.push(p.clone()) }
+}
+
+priv fn load_pdb_for_module(
+    mut st: DbghelpExtState,
+    m: SymModule,
+    search_path: str,
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let cands: Vec<str> = []
+    let check_rsds = false
+    let exp_guid = [0u8; 16]
+    let exp_age = 0u32
+    let img_parent = r51_parent_dir(m.image_name.trim())
+    let (_, _, cv_opt) = read_pe_debug_metadata(m.base)
+    if cv_opt is .Some(cv) {
+        if cv.len() > 24u64 && slice_eq_str(cv, 0u64, "RSDS") {
+            if read_guid16(cv, 4u64) is .Some(g) && rd_u32(cv, 20u64) is .Some(age) {
+                check_rsds = true
+                exp_guid = g
+                exp_age = age
+                let nul = cv.len()
+                for i in 24u64..cv.len() {
+                    if cv[i] == 0u8 { nul = i; break }
+                }
+                let raw = bytes_to_utf8_lossy(copy_slice_range(cv, 24u64, nul)).trim()
+                if !raw.is_empty() {
+                    push_unique_str(mut cands, raw.clone())
+                    let fname = path_basename(raw)
+                    if !fname.is_empty() {
+                        if img_parent is .Some(par) { push_unique_str(mut cands, path_join_win(par, fname)) }
+                        for d in str_split_byte(search_path, 0x3Bu8) {
+                            let dt = d.trim()
+                            if !dt.is_empty() { push_unique_str(mut cands, path_join_win(dt, fname)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stem = if m.module_name.len() > 4u64
+        && (ends_with_icase(m.module_name, ".dll") || ends_with_icase(m.module_name, ".exe"))
+    {
+        str_slice(m.module_name, 0u64, m.module_name.len() - 4u64)
+    } else {
+        m.module_name.clone()
+    }
+    let pf = "$stem.pdb"
+    if img_parent is .Some(par) { push_unique_str(mut cands, path_join_win(par, pf)) }
+    for d in str_split_byte(search_path, 0x3Bu8) {
+        let dt = d.trim()
+        if !dt.is_empty() { push_unique_str(mut cands, path_join_win(dt, pf)) }
+    }
+    let sec_rvas = read_pe_section_rvas(m.base)
+    for cand in cands {
+        if DbghelpExtHost.fs_read_guest_or_host(cand) is .Some(bytes) {
+            if parse_pdb_line_cache(mut st, bytes, sec_rvas, check_rsds, exp_guid, exp_age) is .Some(cache) {
+                return .Some(move cache)
+            }
+        }
+    }
+    .None
+}
+
+priv fn session_line_cache_id(
+    mut st: DbghelpExtState,
+    sidx: u64,
+    m: SymModule,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let offline = false
+    if st.sessions[sidx].records.remove(m.base) is .Some(store) {
+        store.deferred = false
+        offline = store.info.is_some()
+        st.sessions[sidx].records.insert(m.base, move store)
+    }
+    if offline {
+        if st.sessions[sidx].pdb_lines.get_view(m) is .Some(v) { return v.to_owned() }
+        return .None
+    }
+    if st.sessions[sidx].pdb_lines.get_view(m) is .Some(v) { return v.to_owned() }
+    let sp = st.sessions[sidx].search_path.clone()
+    let loaded = load_pdb_for_module(mut st, m.clone(), sp)
+    let cid_opt: Option<u32> = match loaded {
+        .Some(c) => .Some(insert_line_cache(mut st, move c))
+        .None => .None
+    }
+    st.sessions[sidx].pdb_lines.insert(m.clone(), cid_opt)
+    cid_opt
+}

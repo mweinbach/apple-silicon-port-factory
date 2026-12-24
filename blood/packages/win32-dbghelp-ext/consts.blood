@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/* and include/{dbghelp.h,
+// cvconst.h,wdbgexts.h,wine/mscvpdb.h}).
+// Copyright 1993, 1996-1997 Eric Youngdale, 1995 Alexandre Julliard,
+// 1999-2000 Ulrich Weigand, 2000-2009 Eric Pouech, and 2004-2025 Eric Pouech
+// for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Public ABI constants, slot `0x60` dispatch-band bounds, Win32 error codes,
+/// DbgHelp / CodeView / MSF / MiniDump / UserDump constants, `Win64Args`, and
+/// error enums for `win32_dbghelp_ext`.
+namespace win32_dbghelp_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `DllRegistry`.
+pub const DBGHELP_DLL: str = "dbghelp.dll"
+
+/// Reserved Wave W4 slot `0x60` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6000_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x60` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_6100_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of `dbghelp.dll` function exports registered by `register_exports`
+/// (all 166 remaining missing `db/win32_apis.tsv` `impl` exports; the other 34
+/// live in `win32_dbghelp_imm`).
+pub const EXPORT_COUNT: u64 = 166u64
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports (none; `dbghelp.spec` uses `@` for all rows).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of active synthetic dispatch tokens in slot `0x60`.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return VA at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Sealed read-only static guest page layout (API_VERSION & EXT_API_VERSION).
+priv const STATIC_PAGE_MIN_BYTES: u64 = 64u64
+priv const STATIC_OFF_API_VERSION: u64 = 0u64
+priv const STATIC_OFF_EXT_API_VERSION: u64 = 8u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const SYSTEM_DIR: str = "C:\\Windows\\System32"
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_BAD_FORMAT: u32 = 11u32
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_BAD_EXE_FORMAT: u32 = win32_abi_core.ERROR_BAD_EXE_FORMAT
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_FILE_TOO_LARGE: u32 = 223u32
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_FILE_CORRUPT: u32 = 1392u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+
+// ---------------------------------------------------------------------------
+// DbgHelp options, flags, tags, and struct sizes (all tags are `u32`)
+// ---------------------------------------------------------------------------
+
+pub const SYMOPT_CASE_INSENSITIVE: u32 = 0x0000_0001u32
+pub const SYMOPT_UNDNAME: u32 = 0x0000_0002u32
+pub const SYMOPT_DEFERRED_LOADS: u32 = 0x0000_0004u32
+pub const SYMOPT_NO_CPP: u32 = 0x0000_0008u32
+pub const SYMOPT_LOAD_LINES: u32 = 0x0000_0010u32
+pub const SYMOPT_OMAP_FIND_NEAREST: u32 = 0x0000_0020u32
+pub const SYMOPT_LOAD_ANYTHING: u32 = 0x0000_0040u32
+pub const SYMOPT_EXACT_SYMBOLS: u32 = 0x0000_0400u32
+pub const SYMOPT_PUBLICS_ONLY: u32 = 0x0000_4000u32
+pub const SYMOPT_NO_PUBLICS: u32 = 0x0000_8000u32
+pub const SYMOPT_IGNORE_IMAGEDIR: u32 = 0x0020_0000u32
+
+pub const SLMFLAG_VIRTUAL: u32 = 1u32
+pub const SLMFLAG_NO_SYMBOLS: u32 = 4u32
+
+pub const SYM_TYPE_NONE: u32 = 0u32
+pub const SYM_TYPE_PDB: u32 = 3u32
+pub const SYM_TYPE_EXPORT: u32 = 4u32
+pub const SYM_TYPE_DEFERRED: u32 = 5u32
+pub const SYM_TYPE_VIRTUAL: u32 = 8u32
+
+pub const SYMTAG_FUNCTION: u32 = 5u32
+pub const SYMTAG_DATA: u32 = 7u32
+pub const SYMTAG_PUBLIC: u32 = 10u32
+pub const SYMTAG_UDT: u32 = 11u32
+pub const SYMTAG_ENUM: u32 = 12u32
+pub const SYMTAG_FUNCTION_TYPE: u32 = 13u32
+pub const SYMTAG_POINTER_TYPE: u32 = 14u32
+pub const SYMTAG_ARRAY_TYPE: u32 = 15u32
+pub const SYMTAG_BASE_TYPE: u32 = 16u32
+pub const SYMTAG_TYPEDEF: u32 = 17u32
+pub const SYMTAG_BASE_CLASS: u32 = 18u32
+pub const SYMTAG_FUNCTION_ARG_TYPE: u32 = 20u32
+pub const SYMTAG_VTABLE_SHAPE: u32 = 24u32
+pub const SYMTAG_VTABLE: u32 = 25u32
+pub const SYMTAG_CUSTOM: u32 = 26u32
+pub const SYMTAG_INLINE_SITE: u32 = 32u32
+pub const SYMTAG_BASE_INTERFACE: u32 = 33u32
+
+pub const SYMFLAG_PARAMETER: u32 = 0x0000_0040u32
+pub const SYMFLAG_LOCAL: u32 = 0x0000_0080u32
+pub const SYMFLAG_EXPORT: u32 = 0x0000_0200u32
+pub const SYMFLAG_FUNCTION: u32 = 0x0000_0800u32
+pub const SYMFLAG_VIRTUAL: u32 = 0x0000_1000u32
+pub const SYMFLAG_METADATA: u32 = 0x0002_0000u32
+pub const SYMFLAG_CLR_TOKEN: u32 = 0x0004_0000u32
+pub const SYMFLAG_FUNC_NO_RETURN: u32 = 0x0010_0000u32
+pub const SYMFLAG_PUBLIC_CODE: u32 = 0x0040_0000u32
+pub const SYMFLAG_GLOBAL: u32 = 0x0200_0000u32
+
+pub const MAX_SYM_NAME: u64 = 2000u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 32_768u64
+pub const MAX_PATH_LEN: u64 = 260u64
+pub const PATH_CAP: u64 = 261u64
+pub const MAX_SEARCH_PATH: u64 = 32_768u64
+pub const SYMBOL_INFO_SIZE: u64 = 88u64
+pub const SYMBOL_INFO_NAME_OFF: u64 = 84u64
+pub const IMAGEHLP_SYMBOL64_SIZE: u64 = 32u64
+pub const IMAGEHLP_LINE64_SIZE: u64 = 40u64
+pub const STACKFRAME64_SIZE: u64 = 264u64
+pub const STACKFRAME_EX_SIZE: u64 = 272u64
+pub const IMAGEHLP_STACK_FRAME_SIZE: u64 = 128u64
+pub const WINDBG_EXT_API_BYTES: u64 = 8u64 + 11u64 * 8u64
+
+pub const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664u32
+pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4Du16
+pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550u32
+pub const IMAGE_FILE_DEBUG_STRIPPED: u16 = 0x0200u16
+pub const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2u32
+pub const IMAGE_DEBUG_TYPE_MISC: u32 = 4u32
+pub const IMAGE_DEBUG_TYPE_OMAP_TO_SRC: u32 = 7u32
+pub const IMAGE_DEBUG_TYPE_OMAP_FROM_SRC: u32 = 8u32
+pub const ADDR_MODE_FLAT: u32 = 3u32
+
+pub const SSRVOPT_DWORD: u32 = 2u32
+pub const SSRVOPT_DWORDPTR: u32 = 4u32
+pub const SSRVOPT_GUIDPTR: u32 = 8u32
+pub const SYMSRV_COMPRESS: u32 = 0x01u32
+pub const SYMSRV_OVERWRITE: u32 = 0x02u32
+pub const SYMSRV_RETURN_INDEX: u32 = 0x04u32
+pub const SYMSRV_POINTER: u32 = 0x08u32
+pub const SYMSRV_PASS_IF_EXISTS: u32 = 0x40u32
+
+pub const DBHHEADER_CVMISC: u32 = 2u32
+pub const DBHHEADER_PDBGUID: u32 = 3u32
+pub const ESLFLAG_FULLPATH: u32 = 0x01u32
+pub const SYMSEARCH_GLOBALSONLY: u32 = 4u32
+pub const WINE_EXTENSION_API: u32 = 1001u32
+pub const CBA_DEFERRED_SYMBOL_LOAD_CANCEL: u32 = 7u32
+pub const CBA_SET_OPTIONS: u32 = 8u32
+
+pub const INLINE_CTX_INLINE: u32 = 0x4000_0000u32
+pub const INLINE_CTX_REGULAR: u32 = 0x8000_0000u32
+pub const INLINE_CTX_IGNORE_MASK: u32 = 0xC000_0000u32
+pub const INLINE_CTX_DEPTH_MASK: u32 = 0x3FFF_FFFFu32
+pub const COMP_ERROR: u32 = 0u32
+pub const COMP_IDENTICAL: u32 = 1u32
+pub const COMP_STEPIN: u32 = 2u32
+pub const COMP_STEPOUT: u32 = 3u32
+
+pub const DEBUG_S_LINES: u32 = 0xF2u32
+pub const DEBUG_S_FILECHKSMS: u32 = 0xF4u32
+pub const DEBUG_S_INLINEELINES: u32 = 0xF6u32
+pub const PDB_INFO_VERSION: u32 = 20000404u32
+pub const DBI_VERSION_HEADER: u32 = 19990903u32
+pub const NO_STREAM: u16 = 0xFFFFu16
+pub const MAX_FILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+// CodeView symbol record kinds.
+priv const CV_S_END: u16 = 0x0006u16
+priv const CV_S_FRAMEPROC: u16 = 0x1012u16
+priv const CV_S_BLOCK32: u16 = 0x1103u16
+priv const CV_S_UDT: u16 = 0x1108u16
+priv const CV_S_LDATA32: u16 = 0x110Cu16
+priv const CV_S_GDATA32: u16 = 0x110Du16
+priv const CV_S_PUB32: u16 = 0x110Eu16
+priv const CV_S_LPROC32: u16 = 0x110Fu16
+priv const CV_S_GPROC32: u16 = 0x1110u16
+priv const CV_S_PROCREF: u16 = 0x1125u16
+priv const CV_S_LPROCREF: u16 = 0x1127u16
+priv const CV_S_SEPCODE: u16 = 0x1132u16
+priv const CV_S_FRAMECOOKIE: u16 = 0x113Au16
+priv const CV_S_LOCAL: u16 = 0x113Eu16
+priv const CV_S_DEFRANGE: u16 = 0x113Fu16
+priv const CV_S_DEFRANGE_REGISTER_REL: u16 = 0x1145u16
+priv const CV_S_LPROC32_ID: u16 = 0x1146u16
+priv const CV_S_GPROC32_ID: u16 = 0x1147u16
+priv const CV_S_INLINESITE: u16 = 0x114Du16
+priv const CV_S_INLINESITE_END: u16 = 0x114Eu16
+priv const CV_S_PROC_ID_END: u16 = 0x114Fu16
+priv const CV_S_INLINESITE2: u16 = 0x115Du16
+
+// CodeView type leaf kinds.
+priv const LF_VTSHAPE: u16 = 0x000Au16
+priv const LF_MODIFIER: u16 = 0x1001u16
+priv const LF_POINTER: u16 = 0x1002u16
+priv const LF_PROCEDURE: u16 = 0x1008u16
+priv const LF_MFUNCTION: u16 = 0x1009u16
+priv const LF_ARGLIST: u16 = 0x1201u16
+priv const LF_FIELDLIST: u16 = 0x1203u16
+priv const LF_BITFIELD: u16 = 0x1205u16
+priv const LF_METHODLIST: u16 = 0x1206u16
+priv const LF_BCLASS: u16 = 0x1400u16
+priv const LF_VBCLASS: u16 = 0x1401u16
+priv const LF_IVBCLASS: u16 = 0x1402u16
+priv const LF_INDEX: u16 = 0x1404u16
+priv const LF_VFUNCTAB: u16 = 0x1409u16
+priv const LF_VFUNCOFF: u16 = 0x140Cu16
+priv const LF_ENUMERATE: u16 = 0x1502u16
+priv const LF_ARRAY: u16 = 0x1503u16
+priv const LF_CLASS: u16 = 0x1504u16
+priv const LF_STRUCTURE: u16 = 0x1505u16
+priv const LF_UNION: u16 = 0x1506u16
+priv const LF_ENUM: u16 = 0x1507u16
+priv const LF_ALIAS: u16 = 0x150Au16
+priv const LF_MEMBER: u16 = 0x150Du16
+priv const LF_STMEMBER: u16 = 0x150Eu16
+priv const LF_METHOD: u16 = 0x150Fu16
+priv const LF_NESTTYPE: u16 = 0x1510u16
+priv const LF_ONEMETHOD: u16 = 0x1511u16
+priv const LF_NESTTYPEEX: u16 = 0x1512u16
+priv const LF_INTERFACE: u16 = 0x1519u16
+priv const LF_BINTERFACE: u16 = 0x151Au16
+priv const LF_FUNC_ID: u16 = 0x1601u16
+priv const LF_MFUNC_ID: u16 = 0x1602u16
+priv const LF_SUBSTR_LIST: u16 = 0x1604u16
+priv const LF_STRING_ID: u16 = 0x1605u16
+priv const PROP_FWDREF: u16 = 0x0080u16
+priv const PROP_UNIQUE_NAME: u16 = 0x0200u16
+
+// IMAGEHLP_SYMBOL_TYPE_INFO request codes.
+pub const TI_GET_SYMTAG: u32 = 0u32
+pub const TI_GET_SYMNAME: u32 = 1u32
+pub const TI_GET_LENGTH: u32 = 2u32
+pub const TI_GET_TYPE: u32 = 3u32
+pub const TI_GET_TYPEID: u32 = 4u32
+pub const TI_GET_BASETYPE: u32 = 5u32
+pub const TI_GET_ARRAYINDEXTYPEID: u32 = 6u32
+pub const TI_FINDCHILDREN: u32 = 7u32
+pub const TI_GET_DATAKIND: u32 = 8u32
+pub const TI_GET_OFFSET: u32 = 10u32
+pub const TI_GET_VALUE: u32 = 11u32
+pub const TI_GET_COUNT: u32 = 12u32
+pub const TI_GET_CHILDRENCOUNT: u32 = 13u32
+pub const TI_GET_BITPOSITION: u32 = 14u32
+pub const TI_GET_VIRTUALBASECLASS: u32 = 15u32
+pub const TI_GET_VIRTUALTABLESHAPEID: u32 = 16u32
+pub const TI_GET_VIRTUALBASEPOINTEROFFSET: u32 = 17u32
+pub const TI_GET_CLASSPARENTID: u32 = 18u32
+pub const TI_GET_NESTED: u32 = 19u32
+pub const TI_GET_SYMINDEX: u32 = 20u32
+pub const TI_GET_LEXICALPARENT: u32 = 21u32
+pub const TI_GET_THISADJUST: u32 = 23u32
+pub const TI_GET_UDTKIND: u32 = 24u32
+pub const TI_GET_CALLING_CONVENTION: u32 = 26u32
+pub const TI_GTIEX_REQS_VALID: u32 = 28u32
+pub const TI_GET_VIRTUALBASEOFFSET: u32 = 29u32
+pub const TI_GET_VIRTUALBASEDISPINDEX: u32 = 30u32
+pub const TI_GET_IS_REFERENCE: u32 = 31u32
+pub const TI_GET_INDIRECTVIRTUALBASECLASS: u32 = 32u32
+pub const TI_GET_VIRTUALBASETABLETYPE: u32 = 33u32
+pub const TI_GET_OBJECTPOINTERTYPE: u32 = 34u32
+pub const INFO_UNCACHED: u32 = 1u32
+pub const INFO_CHILDREN: u32 = 2u32
+
+// MiniDump / UserDump constants.
+priv const MINIDUMP_SIGNATURE: u32 = 0x504D_444Du32
+priv const MINIDUMP_VERSION: u32 = 0x0000_A793u32
+priv const MINIDUMP_THREAD_LIST_STREAM: u32 = 3u32
+priv const MINIDUMP_MODULE_LIST_STREAM: u32 = 4u32
+priv const MINIDUMP_MEMORY_LIST_STREAM: u32 = 5u32
+priv const MINIDUMP_EXCEPTION_STREAM: u32 = 6u32
+priv const MINIDUMP_SYSTEM_INFO_STREAM: u32 = 7u32
+priv const MINIDUMP_MISC_INFO_STREAM: u32 = 15u32
+priv const MINIDUMP_MISC1_PROCESS_ID: u32 = 0x0000_0001u32
+priv const MINIDUMP_FILTER_MODULE_PATHS: u32 = 0x0000_0080u32
+priv const MINIDUMP_SUPPORTED_FLAGS: u32 = MINIDUMP_FILTER_MODULE_PATHS
+
+priv const STACKWALK_INIT_MAGIC: u64 = 0x5357_3634_0000_0001u64
+priv const STACKWALK_MAX_DEPTH: u64 = 256u64
+priv const UNW_FLAG_CHAININFO: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Error types, data-export descriptor, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+/// Internal Win32 error wrapper for fallible helpers.
+@derive(Copy, Eq, Show)
+pub struct DbgErr {
+    pub code: u32
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `DbghelpExtState.new` / `with_dispatch_base`.
+@derive(Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Descriptor for a `DataPtr` export (unused; `dbghelp.dll` exports 0 data slots).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub name: str
+    pub offset: u64
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of stack argument `k = 0` (5th Win64 argument, index `4`).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` for a raw Win64 callee entry frame (`5th arg = [rsp + 0x28 + k * 8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if wrapping/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let k = index - 4u64
+            let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+/// Read the low 8 bits of Win64 argument `index`.
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+// `fs_check` targets for `DbghelpExtHost`.
+pub const FS_CHECK_FILE: u32 = 0u32
+pub const FS_CHECK_DIR: u32 = 1u32
+pub const FS_CHECK_CREATE_DIRS: u32 = 2u32
+
+// `fs_seek_handle` origin modes.
+pub const FILE_BEGIN: u32 = 0u32
+pub const FILE_CURRENT: u32 = 1u32

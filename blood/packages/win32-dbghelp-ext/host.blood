@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/* and include/dbghelp.h).
+// Copyright 1993, 1996 Eric Youngdale, 1995 Alexandre Julliard,
+// 2000-2009 Eric Pouech, and 2004-2025 Eric Pouech for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Decoupled `DbghelpExtHost` service contract and fail-closed `.Unavailable`
+/// default layer for `win32_dbghelp_ext`. Routes cross-package memory-map
+/// probing, guest callbacks, loader modules, symbolization, unwind lookup,
+/// window validation, guest OS version, guest environment, VFS/file handles,
+/// `LocalAlloc`/`LocalFree`, and MSVC symbol demangling without violating
+/// `caps: []` or creating circular package dependencies.
+namespace win32_dbghelp_ext
+
+/// Loaded guest module snapshot reported by the host loader.
+@derive(Default, Eq, Show)
+pub struct HostLoadedModule {
+    pub base: u64 = 0u64
+    pub size: u32 = 0u32
+    pub path: str = ""
+}
+
+/// Runtime function lookup result returned by the host unwinder.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRuntimeFunction {
+    pub image_base: u64 = 0u64
+    pub begin_rva: u32 = 0u32
+    pub end_rva: u32 = 0u32
+    pub unwind_rva: u32 = 0u32
+    /// Guest VA of the `RUNTIME_FUNCTION` record (`0` if synthetic/unavailable).
+    pub record_va: u64 = 0u64
+}
+
+/// Guest Windows version snapshot for `DbgHelpCreateUserDump*`.
+@derive(Default, Eq, Show)
+pub struct HostOsVersion {
+    pub major: u32 = 0u32
+    pub minor: u32 = 0u32
+    pub build: u32 = 0u32
+    pub csd: str = ""
+}
+
+/// Captured live secondary-thread snapshot for `MiniDumpWriteDump`.
+@derive(Default, Eq, Show)
+pub struct HostThreadSnapshot {
+    pub tid: u32 = 0u32
+    pub teb: u64 = 0u64
+    pub has_context: bool = false
+    pub context_bytes: Vec<u8> = []
+    pub stack_bytes: Vec<u8> = []
+}
+
+/// Mounted guest VFS prefix `(prefix_win, host_root)`.
+@derive(Default, Eq, Show)
+pub struct HostMount {
+    pub prefix_win: str = ""
+    pub host_root: str = ""
+}
+
+/// Directory entry returned by `fs_list_dir` (non-reparse only).
+@derive(Default, Eq, Show)
+pub struct HostDirEntry {
+    pub name: str = ""
+    pub is_dir: bool = false
+}
+
+/// Result carrying an optional `u64` or a Win32 error code.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64Result {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub value: u64 = 0u64
+}
+
+/// Result carrying an optional `bool` or a Win32 error code.
+@derive(Copy, Default, Eq, Show)
+pub struct HostBoolResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub value: bool = false
+}
+
+/// Result carrying raw bytes or a Win32 error code.
+@derive(Default, Eq, Show)
+pub struct HostBytesResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub bytes: Vec<u8> = []
+}
+
+/// Result carrying directory entries or a Win32 error code.
+@derive(Default, Eq, Show)
+pub struct HostDirResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub entries: Vec<HostDirEntry> = []
+}
+
+/// Result of opening a guest-local file for read with an opaque identity token
+/// so `open_checked` can detect if a callback closed and recycled the handle.
+@derive(Copy, Default, Eq, Show)
+pub struct HostOpenedFile {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub handle: u64 = 0u64
+    pub identity: u64 = 0u64
+}
+
+/// Result of reading an existing caller-supplied disk file handle.
+@derive(Default, Eq, Show)
+pub struct HostHandleBytes {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub win_path: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+/// Result of creating a guest file handle (`CREATE_NEW`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostHandleResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub handle: u64 = 0u64
+}
+
+/// Result of writing to a guest file handle.
+@derive(Copy, Default, Eq, Show)
+pub struct HostWriteResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub written: u32 = 0u32
+}
+
+/// Result of an LDT/selector query (`GetThreadSelectorEntry`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostSelectorResult {
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub descriptor: [u8; 8] = [0u8; 8]
+}
+
+/// Optional host bridge wired by `port_runner` (or test layers).
+/// Default `.Unavailable` is strictly fail-closed.
+pub service DbghelpExtHost default DbghelpExtHost.Unavailable {
+    // Guest memory probing & Win64 callback dispatch.
+    // `inaccessible_at` returns `.None` if no VMA tracker is wired,
+    // `.Some(.None)` if `[addr, addr + len)` is accessible, or
+    // `.Some(.Some(bad_addr))` at the first inaccessible byte.
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>>
+    fn is_unregistered_host_text(addr: u64) -> Option<bool>
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Optional fault-safe guest memory reader override (`.None` falls back to `port_guest_mem`).
+    fn safe_read(addr: u64, len: u64) -> Option<Option<Vec<u8>>>
+
+    // Process, loader, symbolization, unwind, and OS metadata.
+    fn is_valid_process(handle: u64) -> Option<bool>
+    fn current_process_id() -> Option<u32>
+    fn process_id_of(handle: u64) -> Option<u32>
+    fn loaded_modules() -> Option<Vec<HostLoadedModule>>
+    fn module_from_address(addr: u64) -> Option<u64>
+    fn get_module_handle(name: Option<str>) -> Option<u64>
+    fn symbolize(addr: u64) -> Option<str>
+    fn lookup_function_entry(addr: u64) -> Option<HostRuntimeFunction>
+    fn lookup_function_entry_no_callbacks(addr: u64) -> Option<HostRuntimeFunction>
+    fn get_thread_selector_entry(thread: u64, selector: u32) -> HostSelectorResult
+    fn is_window(hwnd: u64) -> Option<bool>
+    fn get_version_info() -> Option<HostOsVersion>
+    fn capture_guest_context() -> Option<Vec<u8>>
+    fn other_threads() -> Option<Vec<HostThreadSnapshot>>
+    fn unix_timestamp_secs() -> Option<u32>
+
+    // Optional companion dispatch tokens (e.g. `win32_dbghelp_imm` slots) so
+    // `StackWalk*` recognizes them as default `SymFunctionTableAccess64` /
+    // `SymGetModuleBase64` callbacks alongside this package's own tokens.
+    fn default_fn_table_va() -> Option<u64>
+    fn default_mod_base_va() -> Option<u64>
+
+    // Guest process environment & path normalization.
+    fn get_env(key: str) -> Option<str>
+    fn set_env(key: str, value: Option<str>) -> bool
+    fn default_search_path() -> Option<str>
+    fn abs_win_path(raw: str) -> Option<str>
+    fn list_mounts() -> Option<Vec<HostMount>>
+
+    // Guest-local VFS operations (caller enforces `absolute_local` /
+    // `local_component`; host enforces mount boundaries, no-symlink traversal,
+    // regular-file type, and `(dev, ino)` consistency on opened handles).
+    fn fs_check(full_win: str, target: u32) -> u32
+    fn fs_dir_writable(full_win: str) -> HostBoolResult
+    fn fs_file_len(full_win: str) -> HostU64Result
+    fn fs_read_at(full_win: str, offset: u64, len: u64) -> HostBytesResult
+    fn fs_read_limited(full_win: str, max_bytes: u64) -> HostBytesResult
+    fn fs_read_guest_or_host(raw_path: str) -> Option<Vec<u8>>
+    fn fs_list_dir(full_win: str) -> HostDirResult
+    fn fs_open_read(full_win: str) -> HostOpenedFile
+    fn fs_handle_matches(handle: u64, identity: u64) -> bool
+    fn fs_read_handle(handle: u64, max_bytes: u64) -> HostHandleBytes
+    fn fs_create_new(full_win: str) -> HostHandleResult
+    fn fs_write_handle(handle: u64, data: [u8]) -> HostWriteResult
+    fn fs_seek_handle(handle: u64, offset: i64, method: u32) -> HostU64Result
+    fn fs_close_handle(handle: u64) -> bool
+    fn fs_delete_file(full_win: str) -> bool
+    // Publish `data` into local symbol store `root` at `full_win`. When
+    // `overwrite` is true, atomically replaces an existing unlocked file
+    // without following symlinks/hard links; otherwise uses `CREATE_NEW`.
+    fn fs_store_write(root_win: str, full_win: str, data: [u8], overwrite: bool) -> u32
+
+    // Guest `LocalAlloc` / `LocalFree` for `TI_GET_SYMNAME` (`.None` falls back
+    // to `DbghelpExtState`'s owned `GuestHeap`, releasable via `free_type_name`).
+    fn local_alloc(bytes: u64) -> Option<u64>
+    fn local_free(ptr: u64) -> bool
+
+    // MSVC C++ symbol demangler (wire to `win32_ucrt_sys.demangle_msvc`).
+    fn demangle_msvc(name: str, flags: u32) -> Option<str>
+}
+
+/// Fail-closed default `DbghelpExtHost` layer used by `dispatch_va`.
+pub layer DbghelpExtHost.Unavailable: DbghelpExtHost {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn safe_read(_a: u64, _l: u64) -> Option<Option<Vec<u8>>> { .None }
+    fn is_valid_process(_h: u64) -> Option<bool> { .None }
+    fn current_process_id() -> Option<u32> { .None }
+    fn process_id_of(_h: u64) -> Option<u32> { .None }
+    fn loaded_modules() -> Option<Vec<HostLoadedModule>> { .None }
+    fn module_from_address(_a: u64) -> Option<u64> { .None }
+    fn get_module_handle(_n: Option<str>) -> Option<u64> { .None }
+    fn symbolize(_a: u64) -> Option<str> { .None }
+    fn lookup_function_entry(_a: u64) -> Option<HostRuntimeFunction> { .None }
+    fn lookup_function_entry_no_callbacks(_a: u64) -> Option<HostRuntimeFunction> { .None }
+    fn get_thread_selector_entry(_t: u64, _s: u32) -> HostSelectorResult {
+        HostSelectorResult { err: ERROR_NOT_SUPPORTED, descriptor: [0u8; 8] }
+    }
+    fn is_window(_h: u64) -> Option<bool> { .None }
+    fn get_version_info() -> Option<HostOsVersion> { .None }
+    fn capture_guest_context() -> Option<Vec<u8>> { .None }
+    fn other_threads() -> Option<Vec<HostThreadSnapshot>> { .None }
+    fn unix_timestamp_secs() -> Option<u32> { .None }
+    fn default_fn_table_va() -> Option<u64> { .None }
+    fn default_mod_base_va() -> Option<u64> { .None }
+    fn get_env(_k: str) -> Option<str> { .None }
+    fn set_env(_k: str, _v: Option<str>) -> bool { false }
+    fn default_search_path() -> Option<str> { .None }
+    fn abs_win_path(_r: str) -> Option<str> { .None }
+    fn list_mounts() -> Option<Vec<HostMount>> { .None }
+    fn fs_check(_p: str, _t: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn fs_dir_writable(_p: str) -> HostBoolResult { HostBoolResult { err: ERROR_NOT_SUPPORTED, value: false } }
+    fn fs_file_len(_p: str) -> HostU64Result { HostU64Result { err: ERROR_NOT_SUPPORTED, value: 0u64 } }
+    fn fs_read_at(_p: str, _o: u64, _l: u64) -> HostBytesResult { HostBytesResult { err: ERROR_NOT_SUPPORTED, bytes: [] } }
+    fn fs_read_limited(_p: str, _m: u64) -> HostBytesResult { HostBytesResult { err: ERROR_NOT_SUPPORTED, bytes: [] } }
+    fn fs_read_guest_or_host(_p: str) -> Option<Vec<u8>> { .None }
+    fn fs_list_dir(_p: str) -> HostDirResult { HostDirResult { err: ERROR_NOT_SUPPORTED, entries: [] } }
+    fn fs_open_read(_p: str) -> HostOpenedFile { HostOpenedFile { err: ERROR_NOT_SUPPORTED, handle: 0u64, identity: 0u64 } }
+    fn fs_handle_matches(_h: u64, _i: u64) -> bool { false }
+    fn fs_read_handle(_h: u64, _m: u64) -> HostHandleBytes {
+        HostHandleBytes { err: ERROR_NOT_SUPPORTED, win_path: "", bytes: [] }
+    }
+    fn fs_create_new(_p: str) -> HostHandleResult { HostHandleResult { err: ERROR_NOT_SUPPORTED, handle: 0u64 } }
+    fn fs_write_handle(_h: u64, _d: [u8]) -> HostWriteResult { HostWriteResult { err: ERROR_NOT_SUPPORTED, written: 0u32 } }
+    fn fs_seek_handle(_h: u64, _o: i64, _m: u32) -> HostU64Result { HostU64Result { err: ERROR_NOT_SUPPORTED, value: 0u64 } }
+    fn fs_close_handle(_h: u64) -> bool { false }
+    fn fs_delete_file(_p: str) -> bool { false }
+    fn fs_store_write(_r: str, _p: str, _d: [u8], _o: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn local_alloc(_b: u64) -> Option<u64> { .None }
+    fn local_free(_p: u64) -> bool { false }
+    fn demangle_msvc(_n: str, _f: u32) -> Option<str> { .None }
+}

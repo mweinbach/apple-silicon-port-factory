@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/file_index.rs.
+// Read-only DbgHelp file identification. PE, DBG and PDB metadata adapted
+// from Wine 12.0-rc2 dlls/dbghelp/{path.c,pe_module.c,msc.c,tests/path.c}
+// and include/wine/mscvpdb.h. Copyright 1996 Eric Youngdale, 1999-2000
+// Ulrich Weigand, 2004-2009, 2023 Eric Pouech. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Bounded read-only PE, DBG, MSF 2.0, and MSF 7.0 file identification for
+/// `SymSrvGetFileIndexInfo{,W}`, `SymSrvGetFileIndexes{,W}`, and
+/// `SymSrvGetFileIndexString{,W}`.
+namespace win32_dbghelp_ext
+
+priv const FI_NAME_CAP: u64 = 261u64
+priv const FI_DEBUG_ENTRY: u64 = 28u64
+priv const SYMSRV_INFO_A_SIZE: u64 = 828u64
+priv const SYMSRV_INFO_W_SIZE: u64 = 1608u64
+
+priv struct FileIndex {
+    timestamp: u32
+    size: u32
+    guid: [u8; 16]
+    sig: u32
+    age: u32
+    is_pdb: bool
+    is_dbg: bool
+    machine: u16
+    omap: bool
+    mixed_cv: bool
+    incomplete: bool
+    legacy_pdb: bool
+    stripped: bool
+    dbgfile: str
+    pdbfile: str
+}
+
+priv fn file_index_default() -> FileIndex {
+    FileIndex {
+        timestamp: 0u32
+        size: 0u32
+        guid: [0u8; 16]
+        sig: 0u32
+        age: 0u32
+        is_pdb: false
+        is_dbg: false
+        machine: 0u16
+        omap: false
+        mixed_cv: false
+        incomplete: false
+        legacy_pdb: false
+        stripped: false
+        dbgfile: ""
+        pdbfile: ""
+    }
+}
+
+priv fn fi_contains(total: u64, at: u64, len: u64) -> bool {
+    if checked_add64(at, len) is .Some(end) { end <= total } else { false }
+}
+
+priv fn fi_bytes(full: str, total: u64, at: u64, len: u64) -> Vec<u8> needs { DbghelpExtHost } fails { DbgErr } {
+    if !fi_contains(total, at, len) { fail dbg_err(ERROR_BAD_FORMAT) }
+    let res = DbghelpExtHost.fs_read_at(full, at, len)
+    if res.err != ERROR_SUCCESS || res.bytes.len() != len {
+        fail dbg_err(ERROR_BAD_FORMAT)
+    }
+    res.bytes
+}
+
+priv fn fi_u16(full: str, total: u64, at: u64) -> u16 needs { DbghelpExtHost } fails { DbgErr } {
+    let b = fi_bytes(full, total, at, 2u64)?
+    rd_u16(b, 0u64) ?? 0u16
+}
+
+priv fn fi_u32(full: str, total: u64, at: u64) -> u32 needs { DbghelpExtHost } fails { DbgErr } {
+    let b = fi_bytes(full, total, at, 4u64)?
+    rd_u32(b, 0u64) ?? 0u32
+}
+
+priv fn fi_name(full: str, total: u64, at: u64, len: u64, wide: bool) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let n = min64(len, FI_NAME_CAP * 4u64)
+    let data = fi_bytes(full, total, at, n)?
+    if wide {
+        let units: Vec<u16> = []
+        let found = false
+        let i = 0u64
+        while i + 2u64 <= n {
+            let u = rd_u16(data, i) ?? 0u16
+            if u == 0u16 {
+                found = true
+                break
+            }
+            units.push(u)
+            i += 2u64
+        }
+        if !found { fail dbg_err(ERROR_BAD_FORMAT) }
+        let .Some(s) = utf16_units_to_str_strict(units) else {
+            fail dbg_err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        s
+    } else {
+        let end = n
+        let found = false
+        for i in 0u64..n {
+            if data[i] == 0u8 {
+                end = i
+                found = true
+                break
+            }
+        }
+        if !found { fail dbg_err(ERROR_BAD_FORMAT) }
+        let sub = copy_slice_range(data, 0u64, end)
+        let .Some(s) = decode_utf8_or_cp1252(sub) else {
+            fail dbg_err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        s
+    }
+}
+
+priv fn fi_debug_entries(
+    full: str,
+    total: u64,
+    move idx_in: FileIndex,
+    at: u64,
+    size: u64,
+) -> FileIndex needs { DbghelpExtHost } fails { DbgErr } {
+    let idx = move idx_in
+    if !fi_contains(total, at, size) || (size % FI_DEBUG_ENTRY) != 0u64 || (size / FI_DEBUG_ENTRY) > 65536u64 {
+        fail dbg_err(ERROR_BAD_FORMAT)
+    }
+    let have_misc = false
+    let have_cv = false
+    let count = size / FI_DEBUG_ENTRY
+    for i in 0u64..count {
+        let dir = fi_bytes(full, total, at + i * FI_DEBUG_ENTRY, 28u64)?
+        let kind = rd_u32(dir, 12u64) ?? 0u32
+        let len = (rd_u32(dir, 16u64) ?? 0u32).to_u64()
+        if (kind == 7u32 || kind == 8u32) && len != 0u64 {
+            idx.omap = true
+        }
+        if kind != 2u32 && !(kind == 4u32 && idx.stripped) { continue }
+        let raw = (rd_u32(dir, 24u64) ?? 0u32).to_u64()
+        if raw == 0u64 || len < 4u64 || !fi_contains(total, raw, len) {
+            fail dbg_err(ERROR_BAD_FORMAT)
+        }
+        if kind == 2u32 {
+            let sig = fi_bytes(full, total, raw, 4u64)?
+            if slice_eq_str(sig, 0u64, "RSDS") {
+                if len <= 24u64 { fail dbg_err(ERROR_BAD_FORMAT) }
+                let gb = fi_bytes(full, total, raw + 4u64, 16u64)?
+                idx.guid = read_guid16(gb, 0u64) ?? [0u8; 16]
+                idx.age = fi_u32(full, total, raw + 20u64)?
+                idx.pdbfile = fi_name(full, total, raw + 24u64, len - 24u64, false)?
+            } else if slice_eq_str(sig, 0u64, "NB10") {
+                if len <= 16u64 { fail dbg_err(ERROR_BAD_FORMAT) }
+                idx.sig = fi_u32(full, total, raw + 8u64)?
+                idx.age = fi_u32(full, total, raw + 12u64)?
+                idx.pdbfile = fi_name(full, total, raw + 16u64, len - 16u64, false)?
+            } else {
+                continue
+            }
+            idx.mixed_cv = have_cv
+            have_cv = true
+        } else {
+            if len < 12u64 { fail dbg_err(ERROR_BAD_FORMAT) }
+            let misc_len = fi_u32(full, total, raw + 4u64)?.to_u64()
+            if misc_len <= 12u64 || misc_len > len { fail dbg_err(ERROR_BAD_FORMAT) }
+            let wf = fi_bytes(full, total, raw + 8u64, 1u64)?
+            let is_w = wf[0u64] != 0u8
+            idx.dbgfile = fi_name(full, total, raw + 12u64, misc_len - 12u64, is_w)?
+            have_misc = true
+        }
+    }
+    idx.incomplete = size == 0u64 || (idx.stripped && !have_misc)
+    idx
+}
+
+priv fn fi_pe(full: str, total: u64) -> FileIndex needs { DbghelpExtHost } fails { DbgErr } {
+    let nt = fi_u32(full, total, 0x3Cu64)?.to_u64()
+    let hdr = fi_bytes(full, total, nt, 24u64)?
+    if nt < 64u64 || hdr.len() < 4u64 || hdr[0u64] != 0x50u8 || hdr[1u64] != 0x45u8 || hdr[2u64] != 0u8 || hdr[3u64] != 0u8 { fail dbg_err(ERROR_BAD_FORMAT) }
+    let count = (rd_u16(hdr, 6u64) ?? 0u16).to_u64()
+    let opt_len = (rd_u16(hdr, 20u64) ?? 0u16).to_u64()
+    let opt = nt + 24u64
+    let sections = opt + opt_len
+    if !fi_contains(total, opt, opt_len + count * 40u64) { fail dbg_err(ERROR_BAD_FORMAT) }
+    let magic = fi_u16(full, total, opt)?
+    let dirs = if magic == 0x10Bu16 { 96u64 } else if magic == 0x20Bu16 { 112u64 } else {
+        fail dbg_err(ERROR_BAD_FORMAT)
+    }
+    if opt_len < dirs { fail dbg_err(ERROR_BAD_FORMAT) }
+    let idx = file_index_default()
+    idx.machine = rd_u16(hdr, 4u64) ?? 0u16
+    idx.timestamp = rd_u32(hdr, 8u64) ?? 0u32
+    idx.stripped = ((rd_u16(hdr, 22u64) ?? 0u16) & 0x0200u16) != 0u16
+    idx.size = fi_u32(full, total, opt + 56u64)?
+    if fi_u32(full, total, opt + dirs - 4u64)? <= 6u32 {
+        return fi_debug_entries(full, total, move idx, 0u64, 0u64)?
+    }
+    if opt_len < dirs + 7u64 * 8u64 { fail dbg_err(ERROR_BAD_FORMAT) }
+    let entry = opt + dirs + 6u64 * 8u64
+    let rva = fi_u32(full, total, entry)?.to_u64()
+    let len = fi_u32(full, total, entry + 4u64)?.to_u64()
+    if rva == 0u64 || len == 0u64 {
+        return fi_debug_entries(full, total, move idx, 0u64, 0u64)?
+    }
+    let hdr_len = fi_u32(full, total, opt + 60u64)?.to_u64()
+    if rva < hdr_len && rva + len <= hdr_len {
+        return fi_debug_entries(full, total, move idx, rva, len)?
+    }
+    for sec in 0u64..count {
+        let fields = fi_bytes(full, total, sections + 40u64 * sec + 12u64, 12u64)?
+        let start = (rd_u32(fields, 0u64) ?? 0u32).to_u64()
+        let raw_len = (rd_u32(fields, 4u64) ?? 0u32).to_u64()
+        if rva >= start && rva - start + len <= raw_len {
+            let raw = (rd_u32(fields, 8u64) ?? 0u32).to_u64()
+            return fi_debug_entries(full, total, move idx, raw + (rva - start), len)?
+        }
+    }
+    fail dbg_err(ERROR_BAD_FORMAT)
+}
+
+priv fn fi_dbg(full: str, total: u64) -> FileIndex needs { DbghelpExtHost } fails { DbgErr } {
+    let hdr = fi_bytes(full, total, 0u64, 48u64)?
+    let idx = file_index_default()
+    idx.is_dbg = true
+    idx.machine = rd_u16(hdr, 4u64) ?? 0u16
+    idx.timestamp = rd_u32(hdr, 8u64) ?? 0u32
+    idx.size = rd_u32(hdr, 20u64) ?? 0u32
+    let sections = (rd_u32(hdr, 24u64) ?? 0u32).to_u64()
+    let names = (rd_u32(hdr, 28u64) ?? 0u32).to_u64()
+    let size = (rd_u32(hdr, 32u64) ?? 0u32).to_u64()
+    fi_debug_entries(full, total, move idx, 48u64 + sections * 40u64 + names, size)?
+}
+
+priv struct MsfDir {
+    block: u64
+    blocks: u64
+    map: u64
+    len: u64
+    legacy: bool
+}
+
+priv fn msf_dir_page_width(d: MsfDir) -> u64 { if d.legacy { 2u64 } else { 4u64 } }
+
+priv fn msf_dir_page_off(full: str, total: u64, d: MsfDir, at: u64) -> Option<u64> needs { DbghelpExtHost } {
+    let page = if d.legacy {
+        (try fi_u16(full, total, at)).ok()?.to_u64()
+    } else {
+        (try fi_u32(full, total, at)).ok()?.to_u64()
+    }
+    if page > 0u64 && page < d.blocks { .Some(page * d.block) } else { .None }
+}
+
+priv fn msf_dir_loc(full: str, total: u64, d: MsfDir, offset: u64, width: u64) -> Option<u64> needs { DbghelpExtHost } {
+    let inside = offset % d.block
+    if offset + width > d.len || inside + width > d.block { return .None }
+    let table = d.map + (offset / d.block) * msf_dir_page_width(d)
+    let .Some(po) = msf_dir_page_off(full, total, d, table) else { return .None }
+    .Some(po + inside)
+}
+
+priv fn msf_dir_stream(full: str, total: u64, d: MsfDir, wanted: u64, hdr_len: u32) -> Option<u64> needs { DbghelpExtHost } {
+    let .Some(c_loc) = msf_dir_loc(full, total, d, 0u64, 4u64) else { return .None }
+    let count = (try fi_u32(full, total, c_loc)).ok()?.to_u64()
+    let stride = if d.legacy { 8u64 } else { 4u64 }
+    let pages = 4u64 + count * stride
+    if wanted >= count || pages > d.len { return .None }
+    for i in 0u64..=wanted {
+        let .Some(s_loc) = msf_dir_loc(full, total, d, 4u64 + i * stride, 4u64) else { return .None }
+        let raw_sz = (try fi_u32(full, total, s_loc)).ok()?
+        let sz = if raw_sz == std.u32.MAX { 0u32 } else { raw_sz }
+        let .Some(dc) = div_ceil64(sz.to_u64(), d.block) else { return .None }
+        let span = dc * msf_dir_page_width(d)
+        if pages + span > d.len { return .None }
+        if i == wanted {
+            if sz < hdr_len { return .None }
+            let .Some(p_loc) = msf_dir_loc(full, total, d, pages, msf_dir_page_width(d)) else { return .None }
+            return msf_dir_page_off(full, total, d, p_loc)
+        }
+        pages += span
+    }
+    .None
+}
+
+priv fn fi_pdb(full: str, total: u64, legacy: bool) -> Option<FileIndex> needs { DbghelpExtHost } {
+    let block = (try fi_u32(full, total, if legacy { 44u64 } else { 32u64 })).ok()?.to_u64()
+    if block < 512u64 || block > 65536u64 || !is_pow2_u64(block) { return .None }
+    let blocks = 0u64
+    let map = 0u64
+    let len = 0u64
+    if legacy {
+        blocks = (try fi_u16(full, total, 50u64)).ok()?.to_u64()
+        map = 60u64
+        len = (try fi_u32(full, total, 52u64)).ok()?.to_u64()
+    } else {
+        blocks = (try fi_u32(full, total, 40u64)).ok()?.to_u64()
+        map = (try fi_u32(full, total, 52u64)).ok()?.to_u64() * block
+        len = (try fi_u32(full, total, 44u64)).ok()?.to_u64()
+    }
+    let .Some(dc) = div_ceil64(len, block) else { return .None }
+    let map_len = dc * (if legacy { 2u64 } else { 4u64 })
+    if map == 0u64 || blocks * block > total || len < 4u64
+        || map + map_len > blocks * block || (map % block) + map_len > block
+    {
+        return .None
+    }
+    let d = MsfDir { block, blocks, map, len, legacy }
+    let idx = file_index_default()
+    idx.is_pdb = true
+    idx.legacy_pdb = legacy
+    let .Some(root) = msf_dir_stream(full, total, d, 1u64, if legacy { 12u32 } else { 28u32 }) else {
+        return .None
+    }
+    let version = (try fi_u32(full, total, root)).ok()?
+    if legacy {
+        if version != 19950623u32 && version != 19950814u32 && version != 19960307u32 && version != 19970604u32 {
+            return .None
+        }
+        idx.sig = (try fi_u32(full, total, root + 4u64)).ok()?
+        idx.guid[0u64] = (idx.sig & 0xFFu32).to_u8()
+        idx.guid[1u64] = ((idx.sig >> 8u32) & 0xFFu32).to_u8()
+        idx.guid[2u64] = ((idx.sig >> 16u32) & 0xFFu32).to_u8()
+        idx.guid[3u64] = ((idx.sig >> 24u32) & 0xFFu32).to_u8()
+        idx.age = (try fi_u32(full, total, root + 8u64)).ok()?
+    } else {
+        let .Some(dbi) = msf_dir_stream(full, total, d, 3u64, 12u32) else { return .None }
+        if version != PDB_INFO_VERSION || (try fi_u32(full, total, dbi + 4u64)).ok()? != DBI_VERSION_HEADER {
+            return .None
+        }
+        let gb = (try fi_bytes(full, total, root + 12u64, 16u64)).ok()?
+        idx.guid = read_guid16(gb, 0u64) ?? [0u8; 16]
+        idx.age = (try fi_u32(full, total, dbi + 8u64)).ok()?
+    }
+    .Some(move idx)
+}
+
+priv fn read_file_index(name: str) -> FileIndex needs { DbghelpExtHost } fails { DbgErr } {
+    let full = match try local_file_check(name) {
+        .Ok(f) => f
+        .Err(e) => {
+            if e.code == ERROR_PATH_NOT_FOUND { fail dbg_err(ERROR_FILE_NOT_FOUND) }
+            fail e
+        }
+    }
+    let lr = DbghelpExtHost.fs_file_len(full)
+    if lr.err != ERROR_SUCCESS { fail dbg_err(lr.err) }
+    if lr.value == 0u64 { fail dbg_err(ERROR_FILE_NOT_FOUND) }
+    let total = lr.value
+    let magic = fi_bytes(full, total, 0u64, 32u64)?
+    if magic[0u64] == 0x4Du8 && magic[1u64] == 0x5Au8 {
+        return fi_pe(full, total)?
+    }
+    if magic[0u64] == 0x44u8 && magic[1u64] == 0x49u8 {
+        return fi_dbg(full, total)?
+    }
+    let legacy = !msf7_magic_matches(magic)
+    if legacy {
+        let m2 = fi_bytes(full, total, 0u64, 44u64)?
+        if !msf2_magic_matches(m2) { fail dbg_err(ERROR_BAD_FORMAT) }
+    }
+    let .Some(idx) = fi_pdb(full, total, legacy) else { fail dbg_err(ERROR_FILE_CORRUPT) }
+    idx
+}
+
+priv fn file_index_key(idx: FileIndex) -> str {
+    if !idx.is_pdb {
+        return "${fmt_hex_u32_pad8_upper(idx.timestamp)}${fmt_hex_u32_lower(idx.size)}"
+    }
+    if idx.legacy_pdb {
+        return "${fmt_hex_u32_pad8_upper(idx.sig)}${fmt_hex_u32_lower(idx.age)}"
+    }
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    fmt_hex_u8_upper(idx.guid[3u64], mut out)
+    fmt_hex_u8_upper(idx.guid[2u64], mut out)
+    fmt_hex_u8_upper(idx.guid[1u64], mut out)
+    fmt_hex_u8_upper(idx.guid[0u64], mut out)
+    fmt_hex_u8_upper(idx.guid[5u64], mut out)
+    fmt_hex_u8_upper(idx.guid[4u64], mut out)
+    fmt_hex_u8_upper(idx.guid[7u64], mut out)
+    fmt_hex_u8_upper(idx.guid[6u64], mut out)
+    for i in 8u64..16u64 {
+        fmt_hex_u8_upper(idx.guid[i], mut out)
+    }
+    out.push_str(fmt_hex_u32_lower(idx.age))
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn index_info_impl(
+    file_va: u64,
+    out_va: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if is_inaccessible(out_va, 4u64, false) { fail dbg_err(ERROR_NOACCESS) }
+    let need_sz = if wide { SYMSRV_INFO_W_SIZE } else { SYMSRV_INFO_A_SIZE }
+    let cb = (guest_rd_u32(out_va) ?? 0u32).to_u64()
+    if cb < need_sz { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if is_inaccessible(out_va, need_sz, true) { fail dbg_err(ERROR_NOACCESS) }
+    let path = unit_input(file_va, wide)?
+    let idx = read_file_index(path)?
+    if idx.incomplete && !wide { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let base_idx = path.len()
+    while base_idx > 0u64 {
+        let ch = path.byte(base_idx - 1u64)
+        if ch == 0x5Cu8 || ch == 0x2Fu8 || ch == 0x3Au8 { break }
+        base_idx -= 1u64
+    }
+    let fname = str_slice(path, base_idx, path.len())
+    let (fb, fc) = unit_encode(fname, wide)
+    let (db, dc) = unit_encode(idx.dbgfile, wide)
+    let (pb, pc) = unit_encode(idx.pdbfile, wide)
+    if fc > FI_NAME_CAP || dc > FI_NAME_CAP || pc > FI_NAME_CAP {
+        fail dbg_err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    // SYMSRV_INDEX_INFOA (828): file@4(261), pad(3), stripped@268, ts@272, sz@276,
+    // dbg@280(261), pdb@541(261), pad(2), guid@804(16), sig@820, age@824.
+    // SYMSRV_INDEX_INFOW (1608): file@4(522), pad(2), stripped@528, ts@532, sz@536,
+    // dbg@540(522), pdb@1062(522), guid@1584(16), sig@1600, age@1604.
+    let _ = guest_write_bytes(wrap_add64(out_va, 4u64), fb)
+    let off_strip = if wide { 528u64 } else { 268u64 }
+    let off_dbg = if wide { 540u64 } else { 280u64 }
+    let off_pdb = if wide { 1062u64 } else { 541u64 }
+    let off_guid = if wide { 1584u64 } else { 804u64 }
+    let _ = guest_wr_u32(wrap_add64(out_va, off_strip), if idx.stripped { 1u32 } else { 0u32 })
+    let _ = guest_wr_u32(wrap_add64(out_va, off_strip + 4u64), idx.timestamp)
+    let _ = guest_wr_u32(wrap_add64(out_va, off_strip + 8u64), idx.size)
+    let _ = guest_write_bytes(wrap_add64(out_va, off_dbg), db)
+    let _ = guest_write_bytes(wrap_add64(out_va, off_pdb), pb)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u8(wrap_add64(out_va, off_guid + i), idx.guid[i])
+    }
+    let _ = guest_wr_u32(wrap_add64(out_va, off_guid + 16u64), idx.sig)
+    let _ = guest_wr_u32(wrap_add64(out_va, off_guid + 20u64), idx.age)
+    if idx.incomplete { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+}
+
+pub fn sym_srv_get_file_index_info(file: u64, info: u64, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try index_info_impl(file, info, false))
+}
+
+pub fn sym_srv_get_file_index_info_w(file: u64, info: u64, _flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try index_info_impl(file, info, true))
+}
+
+priv fn indexes_impl(
+    file_va: u64,
+    id_va: u64,
+    val1_va: u64,
+    val2_va: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if id_va == 0u64 || val1_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if is_inaccessible(id_va, 16u64, true)
+        || is_inaccessible(val1_va, 4u64, true)
+        || (val2_va != 0u64 && is_inaccessible(val2_va, 4u64, true))
+    {
+        fail dbg_err(ERROR_NOACCESS)
+    }
+    let path = unit_input(file_va, wide)?
+    let idx = read_file_index(path)?
+    let key = [0u8; 16]
+    let val = 0u32
+    if idx.is_pdb {
+        key = idx.guid
+        val = idx.age
+    } else {
+        key[0u64] = (idx.timestamp & 0xFFu32).to_u8()
+        key[1u64] = ((idx.timestamp >> 8u32) & 0xFFu32).to_u8()
+        key[2u64] = ((idx.timestamp >> 16u32) & 0xFFu32).to_u8()
+        key[3u64] = ((idx.timestamp >> 24u32) & 0xFFu32).to_u8()
+        val = idx.size
+    }
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u8(wrap_add64(id_va, i), key[i])
+    }
+    let _ = guest_wr_u32(val1_va, val)
+    if val2_va != 0u64 { let _ = guest_wr_u32(val2_va, 0u32) }
+}
+
+pub fn sym_srv_get_file_indexes(f: u64, id: u64, v1: u64, v2: u64, _fl: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try indexes_impl(f, id, v1, v2, false))
+}
+
+pub fn sym_srv_get_file_indexes_w(f: u64, id: u64, v1: u64, v2: u64, _fl: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try indexes_impl(f, id, v1, v2, true))
+}
+
+priv fn index_string_impl(
+    st: DbghelpExtState,
+    process: u64,
+    srv_path: u64,
+    file_va: u64,
+    out_va: u64,
+    size: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if find_session_idx(st, process).is_none() { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let width = if wide { 2u64 } else { 1u64 }
+    if srv_path != 0u64 {
+        if is_inaccessible(srv_path, width, false) { fail dbg_err(ERROR_NOACCESS) }
+        let nonempty = if wide {
+            (guest_rd_u16(srv_path) ?? 0u16) != 0u16
+        } else {
+            (guest_rd_u8(srv_path) ?? 0u8) != 0u8
+        }
+        if nonempty { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    }
+    let idx = read_file_index(unit_input(file_va, wide)?)?
+    let (raw, units) = unit_encode(file_index_key(idx), wide)
+    if units > size { fail dbg_err(ERROR_INSUFFICIENT_BUFFER) }
+    if is_inaccessible(out_va, raw.len(), true) { fail dbg_err(ERROR_NOACCESS) }
+    let _ = guest_write_bytes(out_va, raw)
+}
+
+pub fn sym_srv_get_file_index_string(st: DbghelpExtState, p: u64, sp: u64, f: u64, out: u64, sz: u64, _fl: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try index_string_impl(st, p, sp, f, out, sz, false))
+}
+
+pub fn sym_srv_get_file_index_string_w(st: DbghelpExtState, p: u64, sp: u64, f: u64, out: u64, sz: u64, _fl: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool_set_ok(try index_string_impl(st, p, sp, f, out, sz, true))
+}

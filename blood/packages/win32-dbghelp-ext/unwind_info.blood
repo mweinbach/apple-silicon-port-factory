@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/unwind_info.rs.
+// SymGetUnwindInfo (Wine 12 include/dbghelp.h and WinSDK DbgHelp.h).
+// Indirect RUNTIME_FUNCTION chaining adapted from Wine 12.0-rc2
+// dlls/ntdll/unwind.c, copyright Alexandre Julliard and Martin Storsjö,
+// LGPL-2.1-or-later. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `SymGetUnwindInfo` and bounded offline `.pdata` / `UNWIND_INFO` snapshot
+/// validation (AMD64 v1 and v2, including `UWOP_EPILOG` and `CHAININFO`).
+namespace win32_dbghelp_ext
+
+priv const UNW_MAX_ENTRIES: u64 = 512u64 * 1024u64
+priv const UNW_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct UnwindStored {
+    offset: u32
+    length: u16
+    minimum: u16
+}
+
+priv enum UnwindSlotData {
+    Ok(UnwindStored)
+    Err(u32)
+}
+
+priv struct UnwindSlot {
+    begin: u32
+    end: u32
+    data: UnwindSlotData
+}
+
+priv struct UnwindTable {
+    slots: Vec<UnwindSlot>
+    bytes: Vec<u8>
+}
+
+priv enum UnwindCatalog {
+    Absent
+    Err(u32)
+    Ready(UnwindTable)
+}
+
+priv fn unw_read_rf(bytes: [u8], off: u64) -> pe_image.RuntimeFunction {
+    pe_image.RuntimeFunction {
+        begin_rva: rd_u32(bytes, off) ?? 0u32
+        end_rva: rd_u32(bytes, off + 4u64) ?? 0u32
+        unwind_rva: rd_u32(bytes, off + 8u64) ?? 0u32
+    }
+}
+
+priv fn unw_check_fn(rf: pe_image.RuntimeFunction, limit: u32) fails { DbgErr } {
+    if rf.begin_rva >= rf.end_rva
+        || rf.end_rva > limit
+        || (rf.unwind_rva & 0xFFFF_FFFEu32) == 0u32
+        || rf.unwind_rva >= limit
+        || (rf.unwind_rva & 2u32) != 0u32
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+}
+
+priv fn unw_length(hdr: [u8]) -> u64 fails { DbgErr } {
+    if hdr.len() < 4u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let ver = hdr[0u64] & 7u8
+    if ver != 1u8 && ver != 2u8 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let flags = (hdr[0u64] >> 3u8).to_u32()
+    let trailer = if flags == 0u32 {
+        0u64
+    } else if flags == UNW_FLAG_CHAININFO {
+        12u64
+    } else if flags >= 1u32 && flags <= 3u32 {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    } else {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let slots = ((hdr[2u64].to_u64() + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64)
+    4u64 + slots * 2u64 + trailer
+}
+
+priv fn unw_epilogues(record: [u8], count: u64) -> (u64, u16) fails { DbgErr } {
+    if (record[0u64] & 7u8) != 2u8 || count == 0u64 || (record[5u64] & 15u8) != 6u8 {
+        return (0u64, 0u16)
+    }
+    let size = record[4u64].to_u16()
+    let flags = record[5u64] >> 4u8
+    if size == 0u16 || flags > 1u8 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let previous = if flags == 1u8 { size } else { 0u16 }
+    let slot = 1u64
+    while slot < count && (record[5u64 + 2u64 * slot] & 15u8) == 6u8 {
+        let lo = record[4u64 + 2u64 * slot].to_u16()
+        let hi = (record[5u64 + 2u64 * slot] >> 4u8).to_u16()
+        let offset = lo | (hi << 8u16)
+        slot += 1u64
+        if offset == 0u16 { break }
+        if offset < size || offset <= previous { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        previous = offset
+    }
+    if previous == 0u16 || (slot % 2u64) != 0u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    (slot, previous)
+}
+
+priv fn unw_validate(record: [u8], rf: pe_image.RuntimeFunction, limit: u32) -> u16 fails { DbgErr } {
+    let want_len = unw_length(record)?
+    if want_len != record.len()
+        || record.len() > (limit - rf.unwind_rva).to_u64()
+        || ((record[3u64] & 15u8) == 0u8 && record[3u64] != 0u8)
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let count = record[2u64].to_u64()
+    let (ep_i, epilogue) = unw_epilogues(record, count)?
+    let i = ep_i
+    let last = record[1u64]
+    while i < count {
+        let offset = record[4u64 + i * 2u64]
+        let code = record[5u64 + i * 2u64]
+        if offset > last { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        last = offset
+        let op = code & 15u8
+        let info = code >> 4u8
+        let step = if op == 0u8 || op == 2u8 || (op == 3u8 && info == 0u8) || (op == 10u8 && info <= 1u8) {
+            1u64
+        } else if (op == 1u8 && info == 0u8) || op == 4u8 || op == 8u8 {
+            2u64
+        } else if (op == 1u8 && info == 1u8) || op == 5u8 || op == 9u8 {
+            3u64
+        } else {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        i += step
+    }
+    if i != count { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if (record[0u64] >> 3u8).to_u32() == UNW_FLAG_CHAININFO {
+        let primary = unw_read_rf(record, record.len() - 12u64)
+        unw_check_fn(primary, limit)?
+        if (primary.unwind_rva & 1u32) != 0u32 || primary.unwind_rva == rf.unwind_rva {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+    }
+    let prolog = record[1u64].to_u16()
+    if epilogue > prolog { epilogue } else { prolog }
+}
+
+priv fn unw_indirect_pe(
+    pe: pe_image.Pe,
+    rf_in: pe_image.RuntimeFunction,
+    limit: u32,
+) -> pe_image.RuntimeFunction fails { DbgErr } {
+    let rf = rf_in
+    let seen = [0u32; 16]
+    let depth = 0u64
+    while true {
+        unw_check_fn(rf, limit)?
+        if (rf.unwind_rva & 1u32) == 0u32 { return rf }
+        let rva = rf.unwind_rva & 0xFFFF_FFFEu32
+        if limit - rva < 12u32 || depth == 16u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        for k in 0u64..depth {
+            if seen[k] == rva { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        }
+        seen[depth] = rva
+        depth += 1u64
+        if rva < pe.headers.size_of_headers { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let raw = pe_span(pe, rva, 12u64)?
+        rf = unw_read_rf(raw, 0u64)
+    }
+    rf
+}
+
+priv fn unw_capture_table(pe: pe_image.Pe, limit: u32) -> UnwindTable fails { DbgErr } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    if dir.size == 0u32 && dir.rva == 0u32 {
+        return UnwindTable { slots: [], bytes: [] }
+    }
+    if pe.headers.machine != pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+        || (dir.size.to_u64() / 12u64) > UNW_MAX_ENTRIES
+    {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(dir_end) = checked_add32(dir.rva, dir.size) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if dir.rva < pe.headers.size_of_headers
+        || (dir.rva & 3u32) != 0u32
+        || dir.size == 0u32
+        || (dir.size % 12u32) != 0u32
+        || dir_end > limit
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let records = pe_span(pe, dir.rva, dir.size.to_u64())?
+    let count = records.len() / 12u64
+    let slots: Vec<UnwindSlot> = Vec.with_capacity(count)
+    let bytes = std.bytes.Bytes.new()
+    let offsets: Map<u32, UnwindSlotData> = Map.new()
+    let prev_end = 0u32
+    for i in 0u64..count {
+        let rf = unw_read_rf(records, i * 12u64)
+        unw_check_fn(rf, limit)?
+        if rf.begin_rva < prev_end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        prev_end = rf.end_rva
+        let slot_data: UnwindSlotData = match try unw_indirect_pe(pe, rf, limit) {
+            .Err(e) => .Err(e.code)
+            .Ok(func) => {
+                let stored_res: UnwindSlotData = if offsets.get_view(func.unwind_rva) is .Some(v) {
+                    match v {
+                        .Ok(s) => .Ok(s)
+                        .Err(c) => .Err(c)
+                    }
+                } else {
+                    let computed: Result<UnwindStored, DbgErr> = try {
+                        if func.unwind_rva < pe.headers.size_of_headers { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+                        let hdr = pe_span(pe, func.unwind_rva, 4u64)?
+                        let ulen = unw_length(hdr)?
+                        let raw = pe_span(pe, func.unwind_rva, ulen)?
+                        let minimum = unw_validate(raw, func, limit)?
+                        let start = bytes.len()
+                        if start + ulen > UNW_MAX_BYTES { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                        bytes.push_bytes(raw)
+                        UnwindStored { offset: start.to_u32(), length: ulen.to_u16(), minimum }
+                    }
+                    let entry = match computed {
+                        .Ok(s) => UnwindSlotData.Ok(s)
+                        .Err(e) => UnwindSlotData.Err(e.code)
+                    }
+                    let saved = match entry {
+                        .Ok(s) => UnwindSlotData.Ok(s)
+                        .Err(c) => UnwindSlotData.Err(c)
+                    }
+                    offsets.insert(func.unwind_rva, move saved)
+                    move entry
+                }
+                match stored_res {
+                    .Ok(s) => {
+                        if s.minimum.to_u32() > func.end_rva - func.begin_rva {
+                            .Err(ERROR_BAD_EXE_FORMAT)
+                        } else {
+                            .Ok(s)
+                        }
+                    }
+                    .Err(c) => .Err(c)
+                }
+            }
+        }
+        slots.push(UnwindSlot { begin: rf.begin_rva, end: prev_end, data: move slot_data })
+    }
+    UnwindTable { slots: move slots, bytes: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+priv fn unwind_catalog_capture(pe: pe_image.Pe, size: u32) -> UnwindCatalog {
+    let limit = min32(size, pe.headers.size_of_image)
+    match try unw_capture_table(pe, limit) {
+        .Ok(t) => .Ready(move t)
+        .Err(e) => .Err(e.code)
+    }
+}
+
+priv fn unwind_catalog_get(cat: UnwindCatalog, rva: u32) -> Vec<u8> fails { DbgErr } {
+    match cat {
+        .Absent => fail dbg_err(ERROR_NOT_FOUND)
+        .Err(code) => fail dbg_err(code)
+        .Ready(t) => {
+            let lo = 0u64
+            let hi = t.slots.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if t.slots[mid].end <= rva { lo = mid + 1u64 } else { hi = mid }
+            }
+            if lo >= t.slots.len() || t.slots[lo].begin > rva { fail dbg_err(ERROR_NOT_FOUND) }
+            match t.slots[lo].data {
+                .Err(code) => fail dbg_err(code)
+                .Ok(s) => copy_slice_range(t.bytes, s.offset.to_u64(), s.offset.to_u64() + s.length.to_u64())
+            }
+        }
+    }
+}
+
+priv fn unw_live_read(
+    base: u64,
+    limit: u32,
+    rva: u32,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(addr) = checked_add64(base, rva.to_u64()) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if rva > limit || len > (limit - rva).to_u64() || is_inaccessible(addr, len, false) {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(bytes) = safe_read_vec(addr, len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    bytes
+}
+
+priv fn unw_lookup_live(
+    st: DbghelpExtState,
+    pc: u64,
+    base: u64,
+    limit: u32,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(hrf) = lookup_rf_no_callbacks(st, pc) else { fail dbg_err(ERROR_NOT_FOUND) }
+    if hrf.image_base != base { fail dbg_err(ERROR_NOT_FOUND) }
+    let rf = pe_image.RuntimeFunction {
+        begin_rva: hrf.begin_rva
+        end_rva: hrf.end_rva
+        unwind_rva: hrf.unwind_rva
+    }
+    let seen = [0u32; 16]
+    let depth = 0u64
+    while true {
+        unw_check_fn(rf, limit)?
+        if (rf.unwind_rva & 1u32) == 0u32 { break }
+        let rva = rf.unwind_rva & 0xFFFF_FFFEu32
+        if limit - rva < 12u32 || depth == 16u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        for k in 0u64..depth {
+            if seen[k] == rva { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        }
+        seen[depth] = rva
+        depth += 1u64
+        let raw = unw_live_read(base, limit, rva, 12u64)?
+        rf = unw_read_rf(raw, 0u64)
+    }
+    let hdr = unw_live_read(base, limit, rf.unwind_rva, 4u64)?
+    let ulen = unw_length(hdr)?
+    let record = unw_live_read(base, limit, rf.unwind_rva, ulen)?
+    let minimum = unw_validate(record, rf, limit)?
+    if minimum.to_u32() > rf.end_rva - rf.begin_rva { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    record
+}
+
+priv fn sym_get_unwind_info_impl(
+    st: DbghelpExtState,
+    process: u64,
+    address: u64,
+    buffer_va: u64,
+    size_va: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if size_va == 0u64
+        || is_inaccessible(size_va, 4u64, false)
+        || is_inaccessible(size_va, 4u64, true)
+    {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        fail dbg_err(ERROR_NOT_FOUND)
+    }
+    let mod_base = st.sessions[sidx].modules[midx].base
+    let mod_size = st.sessions[sidx].modules[midx].size
+    let rva = (address - mod_base).to_u32()
+    let has_offline = false
+    let record: Vec<u8> = []
+    if st.sessions[sidx].records.get_view(mod_base) is .Some(store) {
+        if store.info is .Some(info) {
+            has_offline = true
+            record = unwind_catalog_get(info.unwind, rva)?
+        }
+    }
+    if !has_offline {
+        record = unw_lookup_live(st, address, mod_base, mod_size)?
+    }
+    let needed = record.len().to_u32()
+    if buffer_va != 0u64 {
+        let cap = guest_rd_u32(size_va) ?? 0u32
+        if cap < needed {
+            let _ = guest_wr_u32(size_va, needed)
+            fail dbg_err(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if is_inaccessible(buffer_va, record.len(), true)
+            || ranges_overlap(buffer_va, record.len(), size_va, 4u64)
+            || !guest_write_bytes(buffer_va, record)
+        {
+            fail dbg_err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let _ = guest_wr_u32(size_va, needed)
+}
+
+/// `BOOL SymGetUnwindInfo(hProcess, Address, Buffer, Size)`.
+pub fn sym_get_unwind_info(
+    st: DbghelpExtState,
+    process: u64,
+    address: u64,
+    buffer_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_unwind_info_impl(st, process, address, buffer_va, size_va))
+}

@@ -1,0 +1,1204 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/type_info.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{pdb.c,type.c} and
+// include/{wine/mscvpdb.h,cvconst.h,dbghelp.h}).
+// Copyright 1996-1997 Eric Youngdale, 1999-2000 Ulrich Weigand,
+// 2004-2009 Eric Pouech and 2004-2025 Eric Pouech for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Offline CodeView TPI (stream 2) and IPI (stream 4) reader over validated
+/// MSF 7.0 PDB bytes. Stores records in one owned `Vec<u8>` indexed by dense
+/// `u32` PDB type IDs; global `S_UDT` aliases and field/argument children get
+/// module-local IDs at or above `limit`. Lazy name/child caches live directly
+/// on `TypeTable` (no `OnceLock`, `Mutex`, or raw pointers).
+namespace win32_dbghelp_ext
+
+priv const MAX_TYPE_DEPTH: u64 = 256u64
+priv const TPI_MIN_VERSION: u32 = 19960000u32
+priv const TPI_MAX_ALIASES: u64 = 1u64 << 20u64
+
+@derive(Copy, Eq, Show)
+priv struct CvNumber {
+    vt: u16
+    bits: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CvCursor {
+    pos: u64
+    end: u64
+}
+
+priv fn cv_cur_rem(c: CvCursor) -> u64 {
+    if c.end > c.pos { c.end - c.pos } else { 0u64 }
+}
+
+priv fn cv_take_u8(b: [u8], mut c: CvCursor) -> Option<u8> {
+    if c.pos >= c.end || c.pos >= b.len() { return .None }
+    let v = b[c.pos]
+    c.pos += 1u64
+    .Some(v)
+}
+
+priv fn cv_take_u16(b: [u8], mut c: CvCursor) -> Option<u16> {
+    if cv_cur_rem(c) < 2u64 { return .None }
+    let v = rd_u16(b, c.pos)?
+    c.pos += 2u64
+    .Some(v)
+}
+
+priv fn cv_take_u32(b: [u8], mut c: CvCursor) -> Option<u32> {
+    if cv_cur_rem(c) < 4u64 { return .None }
+    let v = rd_u32(b, c.pos)?
+    c.pos += 4u64
+    .Some(v)
+}
+
+priv fn cv_take_u64(b: [u8], mut c: CvCursor) -> Option<u64> {
+    if cv_cur_rem(c) < 8u64 { return .None }
+    let v = rd_u64(b, c.pos)?
+    c.pos += 8u64
+    .Some(v)
+}
+
+priv fn cv_take_str_span(b: [u8], mut c: CvCursor) -> Option<(u64, u64)> {
+    let i = c.pos
+    while i < c.end && i < b.len() {
+        if b[i] == 0u8 {
+            let start = c.pos
+            c.pos = i + 1u64
+            return .Some((start, i))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cv_take_str(b: [u8], mut c: CvCursor) -> Option<str> {
+    let (s, e) = cv_take_str_span(b, mut c)?
+    if s == e { return .Some("") }
+    bytes_to_utf8_strict(b[s..e])
+}
+
+priv fn cv_take_number(b: [u8], mut c: CvCursor) -> Option<CvNumber> {
+    let tag = cv_take_u16(b, mut c)?
+    if tag <= 0x7FFFu16 {
+        return .Some(CvNumber { vt: 2u16, bits: tag.to_u64() })
+    }
+    if tag == 0x8000u16 {
+        let v = cv_take_u8(b, mut c)?
+        let sv = if (v & 0x80u8) != 0u8 { 0xFFFF_FFFF_FFFF_FF00u64 | v.to_u64() } else { v.to_u64() }
+        return .Some(CvNumber { vt: 16u16, bits: sv })
+    }
+    if tag == 0x8001u16 {
+        let v = cv_take_u16(b, mut c)?
+        let sv = if (v & 0x8000u16) != 0u16 { 0xFFFF_FFFF_FFFF_0000u64 | v.to_u64() } else { v.to_u64() }
+        return .Some(CvNumber { vt: 2u16, bits: sv })
+    }
+    if tag == 0x8002u16 {
+        let v = cv_take_u16(b, mut c)?
+        return .Some(CvNumber { vt: 18u16, bits: v.to_u64() })
+    }
+    if tag == 0x8003u16 {
+        let v = cv_take_u32(b, mut c)?
+        let sv = v.cast_signed().to_i64().cast_unsigned()
+        return .Some(CvNumber { vt: 3u16, bits: sv })
+    }
+    if tag == 0x8004u16 {
+        let v = cv_take_u32(b, mut c)?
+        return .Some(CvNumber { vt: 19u16, bits: v.to_u64() })
+    }
+    if tag == 0x8009u16 {
+        let v = cv_take_u64(b, mut c)?
+        return .Some(CvNumber { vt: 20u16, bits: v })
+    }
+    if tag == 0x800Au16 {
+        let v = cv_take_u64(b, mut c)?
+        return .Some(CvNumber { vt: 21u16, bits: v })
+    }
+    .None
+}
+
+priv fn cv_take_unsigned(b: [u8], mut c: CvCursor) -> Option<u64> {
+    let n = cv_take_number(b, mut c)?
+    let signed = n.vt == 2u16 || n.vt == 3u16 || n.vt == 16u16 || n.vt == 20u16
+    if signed && n.bits.cast_signed() < 0i64 { return .None }
+    .Some(n.bits)
+}
+
+priv fn cv_take_numeric_dword(b: [u8], mut c: CvCursor) -> u32 fails { DbgErr } {
+    let .Some(v) = cv_take_unsigned(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if v > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_ARITHMETIC_OVERFLOW) }
+    v.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Decoded CodeView shapes, declarations, fields, and views
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum TypeShape {
+    Udt { kind: u32, bytes: u64, vshape: u32 }
+    Enum(u32)
+    Alias(u32)
+}
+
+@derive(Eq, Show)
+priv struct TypeDecl {
+    name: str
+    unique: Option<str>
+    properties: u16
+    count: u16
+    field_list: u32
+    shape: TypeShape
+}
+
+priv fn type_decl_tag(d: TypeDecl) -> u32 {
+    match d.shape {
+        .Udt { .. } => SYMTAG_UDT
+        .Enum(_) => SYMTAG_ENUM
+        .Alias(_) => SYMTAG_TYPEDEF
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct FnSig {
+    result: u32
+    convention: u32
+    count: u32
+    args: u32
+    class: Option<u32>
+    this_type: Option<u32>
+    adjust: Option<u32>
+}
+
+@derive(Copy, Eq, Show)
+priv enum BaseLayout {
+    Direct(u32)
+    Interface(u32)
+    Virtual {
+        indirect: bool
+        pointer: u32
+        pointer_offset: u32
+        displacement_index: u32
+    }
+}
+
+@derive(Eq, Show)
+priv enum TypeField {
+    Member { ty: u32, offset: Option<u32>, name: str }
+    Constant { value: CvNumber, name: str }
+    Base { ty: u32, layout: BaseLayout }
+    VTable(u32)
+    Nested { ty: u32, name: str }
+    Method { ty: u32, name: str, vtable_offset: Option<u32> }
+    Argument(u32)
+}
+
+@derive(Eq, Show)
+priv enum TypeView {
+    Named(TypeDecl)
+    Nested { parent: u32, ty: u32, tag: u32 }
+    VShape(u32)
+    Basic { kind: u32, bytes: u64 }
+    Pointer { target: u32, bytes: u64, reference: bool }
+    Array { element: u32, index: u32, bytes: u64 }
+    Bitfield { ty: u32, bits: u8, position: u8 }
+    Function(FnSig)
+    Child { parent: u32, field: TypeField }
+}
+
+priv fn type_view_tag(v: TypeView) -> u32 fails { DbgErr } {
+    match v {
+        .Named(d) => type_decl_tag(d)
+        .Nested { tag, .. } => tag
+        .VShape(_) => SYMTAG_VTABLE_SHAPE
+        .Basic { .. } => SYMTAG_BASE_TYPE
+        .Pointer { .. } => SYMTAG_POINTER_TYPE
+        .Array { .. } => SYMTAG_ARRAY_TYPE
+        .Function(_) => SYMTAG_FUNCTION_TYPE
+        .Child { field, .. } => match field {
+            .Member { .. } => SYMTAG_DATA
+            .Constant { .. } => SYMTAG_DATA
+            .Nested { .. } => SYMTAG_TYPEDEF
+            .Base { layout, .. } => match layout {
+                .Interface(_) => SYMTAG_BASE_INTERFACE
+                _ => SYMTAG_BASE_CLASS
+            }
+            .VTable(_) => SYMTAG_VTABLE
+            .Method { .. } => SYMTAG_FUNCTION
+            .Argument(_) => SYMTAG_FUNCTION_ARG_TYPE
+        }
+        .Bitfield { .. } => fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChildRef {
+    parent: u32
+    list: u32
+    offset: u32
+    method_offset: Option<u16>
+}
+
+priv struct TypeTable {
+    bytes: Vec<u8>
+    first: u32
+    offsets: Vec<u32>
+    names_ready: bool
+    names: Vec<u32>
+    aliases: Vec<(str, u32)>
+    child_ranges: Map<u32, (u32, u32)>
+    child_entries: Vec<ChildRef>
+}
+
+priv struct IdTable {
+    inner: TypeTable
+}
+
+// (BasicType, byte size) for CodeView primitive type IDs (< 0x100).
+priv fn primitive_type(id: u32) -> Option<(u32, u64)> {
+    if id >= 0x30u32 && id <= 0x34u32 {
+        return .Some((10u32, 1u64 << (id - 0x30u32).to_u64()))
+    }
+    match id {
+        0x03u32 => .Some((1u32, 0u64))
+        0x04u32 => .Some((25u32, 8u64))
+        0x08u32 => .Some((7u32, 4u64))
+        0x10u32 | 0x68u32 => .Some((6u32, 1u64))
+        0x11u32 | 0x72u32 => .Some((6u32, 2u64))
+        0x12u32 => .Some((13u32, 4u64))
+        0x13u32 | 0x76u32 => .Some((6u32, 8u64))
+        0x14u32 | 0x78u32 => .Some((6u32, 16u64))
+        0x20u32 | 0x69u32 => .Some((7u32, 1u64))
+        0x21u32 | 0x73u32 => .Some((7u32, 2u64))
+        0x22u32 => .Some((14u32, 4u64))
+        0x23u32 | 0x77u32 => .Some((7u32, 8u64))
+        0x24u32 | 0x79u32 => .Some((7u32, 16u64))
+        0x40u32 | 0x45u32 => .Some((8u32, 4u64))
+        0x41u32 => .Some((8u32, 8u64))
+        0x42u32 => .Some((8u32, 10u64))
+        0x43u32 => .Some((8u32, 16u64))
+        0x44u32 => .Some((8u32, 6u64))
+        0x46u32 => .Some((8u32, 2u64))
+        0x50u32 => .Some((28u32, 8u64))
+        0x51u32 => .Some((28u32, 16u64))
+        0x53u32 => .Some((28u32, 32u64))
+        0x70u32 => .Some((2u32, 1u64))
+        0x71u32 => .Some((3u32, 2u64))
+        0x74u32 => .Some((6u32, 4u64))
+        0x75u32 => .Some((7u32, 4u64))
+        0x7Au32 => .Some((32u32, 2u64))
+        0x7Bu32 => .Some((33u32, 4u64))
+        0x7Cu32 => .Some((34u32, 1u64))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing & framing
+// ---------------------------------------------------------------------------
+
+priv fn tt_framed(move bytes: Vec<u8>) -> Option<TypeTable> {
+    let version = rd_u32(bytes, 0u64)?
+    let start = rd_u32(bytes, 4u64)?
+    let first = rd_u32(bytes, 8u64)?
+    let limit = rd_u32(bytes, 12u64)?
+    let length = rd_u32(bytes, 16u64)?
+    if limit < first { return .None }
+    let count = limit - first
+    let end = checked_add32(start, length)?
+    if version < TPI_MIN_VERSION
+        || start < 56u32
+        || first < 0x1000u32
+        || limit > 0x8000_0000u32
+        || count == 0u32
+        || count > length / 4u32
+        || end.to_u64() > bytes.len()
+    {
+        return .None
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(count.to_u64() + 1u64)
+    let at = start
+    for _i in 0u32..count {
+        let sz = rd_u16(bytes, at.to_u64())?.to_u32()
+        let next_sz = checked_add32(sz, 2u32)?
+        if sz < 2u32 || (next_sz % 4u32) != 0u32 { return .None }
+        offsets.push(at)
+        at = checked_add32(at, next_sz)?
+        if at > end { return .None }
+    }
+    if at != end { return .None }
+    offsets.push(end)
+    .Some(TypeTable {
+        bytes: move bytes
+        first
+        offsets: move offsets
+        names_ready: false
+        names: []
+        aliases: []
+        child_ranges: Map.new()
+        child_entries: []
+    })
+}
+
+priv fn parse_tpi_stream(pdb_bytes: [u8], msf: MsfFile) -> Option<TypeTable> {
+    if msf.streams.len() <= 2u64 { return .None }
+    let sz = msf.streams[2u64].size
+    if sz < 56u64 || sz > pdb_bytes.len() { return .None }
+    let raw = msf_read_stream(pdb_bytes, msf, 2u64)?
+    let tbl = tt_framed(move raw)?
+    let lim = tt_limit(tbl)
+    let supported = false
+    for id in tbl.first..lim {
+        if tt_record(tbl, id) is .Some((leaf, cur)) {
+            if tt_decode(tbl, id, leaf, cur) is .Some(v) {
+                match v {
+                    .Named(d) => {
+                        if (d.properties & PROP_FWDREF) == 0u16 {
+                            supported = true
+                            break
+                        }
+                    }
+                    _ => {
+                        supported = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if supported { .Some(move tbl) } else { .None }
+}
+
+priv fn tt_limit(tbl: TypeTable) -> u32 {
+    tbl.first + (tbl.offsets.len() - 1u64).to_u32()
+}
+
+priv fn tt_first_child(tbl: TypeTable) -> u32 {
+    tt_limit(tbl) + tbl.aliases.len().to_u32()
+}
+
+priv fn tt_record(tbl: TypeTable, id: u32) -> Option<(u16, CvCursor)> {
+    if id < tbl.first { return .None }
+    let i = (id - tbl.first).to_u64()
+    if i + 1u64 >= tbl.offsets.len() { return .None }
+    let start = tbl.offsets[i].to_u64() + 2u64
+    let end = tbl.offsets[i + 1u64].to_u64()
+    if start > end || end > tbl.bytes.len() { return .None }
+    let cur = CvCursor { pos: start, end }
+    let leaf = cv_take_u16(tbl.bytes, mut cur)?
+    .Some((leaf, cur))
+}
+
+priv fn tt_declaration(tbl: TypeTable, id: u32) -> Option<TypeDecl> {
+    let (leaf, cur) = tt_record(tbl, id)?
+    let props = 0u16
+    let count = 0u16
+    let field_list = 0u32
+    let shape: TypeShape = if leaf == LF_CLASS || leaf == LF_STRUCTURE || leaf == LF_UNION || leaf == LF_INTERFACE {
+        count = cv_take_u16(tbl.bytes, mut cur)?
+        props = cv_take_u16(tbl.bytes, mut cur)?
+        field_list = cv_take_u32(tbl.bytes, mut cur)?
+        let kind = match leaf {
+            LF_CLASS => 1u32
+            LF_UNION => 2u32
+            LF_INTERFACE => 3u32
+            _ => 0u32
+        }
+        let vshape = if leaf != LF_UNION {
+            let _derived = cv_take_u32(tbl.bytes, mut cur)?
+            cv_take_u32(tbl.bytes, mut cur)?
+        } else {
+            0u32
+        }
+        let bytes = cv_take_unsigned(tbl.bytes, mut cur)?
+        .Udt { kind, bytes, vshape }
+    } else if leaf == LF_ENUM {
+        count = cv_take_u16(tbl.bytes, mut cur)?
+        props = cv_take_u16(tbl.bytes, mut cur)?
+        let ty = cv_take_u32(tbl.bytes, mut cur)?
+        field_list = cv_take_u32(tbl.bytes, mut cur)?
+        .Enum(ty)
+    } else if leaf == LF_ALIAS {
+        let ty = cv_take_u32(tbl.bytes, mut cur)?
+        .Alias(ty)
+    } else {
+        return .None
+    }
+    let name = cv_take_str(tbl.bytes, mut cur)?
+    if name.is_empty() { return .None }
+    let unique: Option<str> = if (props & PROP_UNIQUE_NAME) != 0u16 {
+        .Some(cv_take_str(tbl.bytes, mut cur)?)
+    } else {
+        .None
+    }
+    .Some(TypeDecl { name: move name, unique: move unique, properties: props, count, field_list, shape })
+}
+
+priv fn tt_decl_name(tbl: TypeTable, id: u32) -> str {
+    if tt_declaration(tbl, id) is .Some(d) { d.name } else { "" }
+}
+
+priv fn tt_ensure_names(mut tbl: TypeTable) {
+    if tbl.names_ready { return }
+    let lim = tt_limit(tbl)
+    let pairs: Vec<(str, u32)> = []
+    for id in tbl.first..lim {
+        if tt_declaration(tbl, id) is .Some(d) {
+            if (d.properties & PROP_FWDREF) == 0u16 {
+                pairs.push((move d.name, id))
+            }
+        }
+    }
+    pairs.sort_by { a, b =>
+        let c = cmp_str(a.0, b.0)
+        if c == .Equal { cmp_u32(a.1, b.1) } else { c }
+    }
+    let ids: Vec<u32> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        ids.push(p.1)
+    }
+    tbl.names = move ids
+    tbl.names_ready = true
+}
+
+priv fn tt_named_ids(mut tbl: TypeTable, name: str) -> Vec<u32> {
+    tt_ensure_names(mut tbl)
+    let lo = 0u64
+    let hi = tbl.names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mid_name = tt_decl_name(tbl, tbl.names[mid])
+        if mid_name < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    let out: Vec<u32> = []
+    let i = lo
+    while i < tbl.names.len() {
+        let id = tbl.names[i]
+        if tt_decl_name(tbl, id) != name { break }
+        out.push(id)
+        i += 1u64
+    }
+    out
+}
+
+priv fn tt_resolve(mut tbl: TypeTable, id: u32) -> Option<u32> {
+    let .Some(fwd) = tt_declaration(tbl, id) else { return .Some(id) }
+    if (fwd.properties & PROP_FWDREF) == 0u16 { return .Some(id) }
+    let cands = tt_named_ids(mut tbl, fwd.name)
+    let matched: Option<u32> = .None
+    for cid in cands {
+        let .Some(decl) = tt_declaration(tbl, cid) else { continue }
+        let same_kind = match fwd.shape {
+            .Enum(_) => decl.shape is .Enum(_)
+            .Udt { kind: ka, .. } => match decl.shape {
+                .Udt { kind: kb, .. } => ka == kb
+                _ => false
+            }
+            _ => false
+        }
+        let same_unique = match fwd.unique {
+            .None => true
+            .Some(fu) => match decl.unique {
+                .Some(du) => fu == du
+                .None => false
+            }
+        }
+        if same_kind && same_unique {
+            if matched.is_some() { return .None }
+            matched = .Some(cid)
+        }
+    }
+    matched
+}
+
+priv fn tt_alias(tbl: TypeTable, offset: u64) -> Option<(u32, TypeDecl)> {
+    if offset >= tbl.aliases.len() { return .None }
+    let name = tbl.aliases[offset].0.clone()
+    let ty = tbl.aliases[offset].1
+    let id = tt_limit(tbl) + offset.to_u32()
+    .Some((id, TypeDecl {
+        name: move name
+        unique: .None
+        properties: 0u16
+        count: 0u16
+        field_list: 0u32
+        shape: .Alias(ty)
+    }))
+}
+
+priv fn tt_find(mut tbl: TypeTable, name: str) -> Option<(u32, TypeDecl)> {
+    let ids = tt_named_ids(mut tbl, name)
+    if !ids.is_empty() {
+        let id = ids[0u64]
+        if tt_declaration(tbl, id) is .Some(d) {
+            return .Some((id, move d))
+        }
+    }
+    let lo = 0u64
+    let hi = tbl.aliases.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_str(tbl.aliases[mid].0, name)
+        match c {
+            .Equal => return tt_alias(tbl, mid)
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+priv fn tt_all_symbol_ids(tbl: TypeTable) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let lim = tt_limit(tbl)
+    for id in tbl.first..lim {
+        if tt_declaration(tbl, id) is .Some(d) {
+            if (d.properties & PROP_FWDREF) == 0u16 {
+                out.push(id)
+            }
+        }
+    }
+    for i in 0u64..tbl.aliases.len() {
+        out.push(lim + i.to_u32())
+    }
+    out
+}
+
+priv fn tt_symbol_decl(tbl: TypeTable, id: u32) -> Option<TypeDecl> {
+    let lim = tt_limit(tbl)
+    if id < lim {
+        let d = tt_declaration(tbl, id)?
+        if (d.properties & PROP_FWDREF) == 0u16 { .Some(move d) } else { .None }
+    } else {
+        let (_, d) = tt_alias(tbl, (id - lim).to_u64())?
+        .Some(move d)
+    }
+}
+
+priv fn type_table_add_aliases(
+    mut tbl: TypeTable,
+    move aliases_in: Vec<(str, u32)>,
+) fails { DbgErr } {
+    if !tbl.aliases.is_empty() || !tbl.child_entries.is_empty() || aliases_in.len() > TPI_MAX_ALIASES {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    let aliases = move aliases_in
+    aliases.sort_by { a, b => cmp_u32(a.1, b.1) }
+    let lim = tt_limit(tbl)
+    let i = 0u64
+    while i < aliases.len() {
+        let id = aliases[i].1
+        let j = i + 1u64
+        while j < aliases.len() && aliases[j].1 == id { j += 1u64 }
+        let target = 0u32
+        if tt_resolve(mut tbl, id) is .Some(resolved) {
+            if resolved < lim {
+                if tt_length(mut tbl, resolved) is .Some(n) {
+                    if n <= 0xFFFF_FFFFu64 { target = resolved }
+                }
+            }
+        }
+        for k in i..j {
+            aliases[k].1 = target
+        }
+        i = j
+    }
+    aliases.sort_by { a, b =>
+        let c = cmp_str(a.0, b.0)
+        if c == .Equal { cmp_u32(a.1, b.1) } else { c }
+    }
+    let dedup: Vec<(str, u32)> = []
+    for k in 0u64..aliases.len() {
+        if k == 0u64 || aliases[k].0 != aliases[k - 1u64].0 || aliases[k].1 != aliases[k - 1u64].1 {
+            dedup.push((aliases[k].0.clone(), aliases[k].1))
+        }
+    }
+    let selected: Vec<(str, u32)> = []
+    let p = 0u64
+    while p < dedup.len() {
+        let q = p + 1u64
+        while q < dedup.len() && dedup[q].0 == dedup[p].0 { q += 1u64 }
+        if q - p == 1u64 {
+            let nm = dedup[p].0.clone()
+            let tgt = dedup[p].1
+            if tgt != 0u32 && !nm.is_empty() && tt_named_ids(mut tbl, nm).is_empty() {
+                selected.push((move nm, tgt))
+            }
+        }
+        p = q
+    }
+    tbl.aliases = move selected
+}
+
+// ---------------------------------------------------------------------------
+// Field & record decoding
+// ---------------------------------------------------------------------------
+
+priv fn cv_field_overloads(b: [u8], mut c: CvCursor) -> (u16, u32, str) fails { DbgErr } {
+    if cv_take_u16(b, mut c) != .Some(LF_METHOD) { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(count) = cv_take_u16(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(list) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(name) = cv_take_str(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    (count, list, move name)
+}
+
+priv fn cv_field_method(
+    b: [u8],
+    mut c: CvCursor,
+    attr: u16,
+    group: Option<str>,
+) -> TypeField fails { DbgErr } {
+    let .Some(ty) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let mprop = (attr >> 2u16) & 7u16
+    let vtable_offset: Option<u32> = if mprop == 4u16 || mprop == 6u16 {
+        let .Some(off) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        .Some(off)
+    } else {
+        .None
+    }
+    let name = match group {
+        .Some(g) => g.clone()
+        .None => {
+            let .Some(s) = cv_take_str(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+            move s
+        }
+    }
+    .Method { ty, name: move name, vtable_offset }
+}
+
+priv fn cv_field_overload(b: [u8], mut c: CvCursor, group: str) -> TypeField fails { DbgErr } {
+    let .Some(attr) = cv_take_u16(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if cv_take_u16(b, mut c) != .Some(0u16) { fail dbg_err(ERROR_INVALID_DATA) }
+    cv_field_method(b, mut c, attr, .Some(group.clone()))?
+}
+
+priv fn cv_field_parse(b: [u8], mut c: CvCursor) -> TypeField fails { DbgErr } {
+    let .Some(leaf) = cv_take_u16(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(attr) = cv_take_u16(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if leaf == LF_MEMBER || leaf == LF_STMEMBER {
+        let .Some(ty) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let offset: Option<u32> = if leaf == LF_MEMBER {
+            .Some(cv_take_numeric_dword(b, mut c)?)
+        } else {
+            .None
+        }
+        let .Some(name) = cv_take_str(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        return .Member { ty, offset, name: move name }
+    }
+    if leaf == LF_ENUMERATE {
+        let .Some(value) = cv_take_number(b, mut c) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        let .Some(name) = cv_take_str(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        return .Constant { value, name: move name }
+    }
+    if leaf == LF_BCLASS || leaf == LF_BINTERFACE {
+        let .Some(ty) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let off = cv_take_numeric_dword(b, mut c)?
+        let layout: BaseLayout = if leaf == LF_BINTERFACE { .Interface(off) } else { .Direct(off) }
+        return .Base { ty, layout }
+    }
+    if leaf == LF_VBCLASS || leaf == LF_IVBCLASS {
+        let .Some(ty) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(pointer) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let pointer_offset = cv_take_numeric_dword(b, mut c)?
+        let displacement_index = cv_take_numeric_dword(b, mut c)?
+        return .Base {
+            ty
+            layout: .Virtual { indirect: leaf == LF_IVBCLASS, pointer, pointer_offset, displacement_index }
+        }
+    }
+    if (leaf == LF_VFUNCTAB || leaf == LF_VFUNCOFF || leaf == LF_NESTTYPE) && attr != 0u16 {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    if leaf == LF_VFUNCTAB || leaf == LF_VFUNCOFF {
+        let .Some(pointer) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        if leaf == LF_VFUNCOFF {
+            let .Some(_) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        }
+        return .VTable(pointer)
+    }
+    if leaf == LF_NESTTYPE || leaf == LF_NESTTYPEEX {
+        let .Some(ty) = cv_take_u32(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(name) = cv_take_str(b, mut c) else { fail dbg_err(ERROR_INVALID_DATA) }
+        return .Nested { ty, name: move name }
+    }
+    if leaf == LF_ONEMETHOD {
+        return cv_field_method(b, mut c, attr, .None)?
+    }
+    fail dbg_err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn tt_decode(tbl: TypeTable, id: u32, leaf: u16, cur_in: CvCursor) -> Option<TypeView> {
+    let cur = cur_in
+    if leaf == LF_VTSHAPE {
+        let count = cv_take_u16(tbl.bytes, mut cur)?
+        let needed = (count.to_u64() + 1u64) / 2u64
+        if cv_cur_rem(cur) < needed { return .None }
+        let rest_start = cur.pos + needed
+        let rest_len = cur.end - rest_start
+        if rest_len > 3u64 { return .None }
+        for i in 0u64..rest_len {
+            let byte = tbl.bytes[cur.end - 1u64 - i]
+            if byte != (0xF1u8 + i.to_u8()) { return .None }
+        }
+        return .Some(.VShape(count.to_u32()))
+    }
+    if leaf == LF_POINTER {
+        let target = cv_take_u32(tbl.bytes, mut cur)?
+        let attrs = cv_take_u32(tbl.bytes, mut cur)?
+        let mode = (attrs >> 5u32) & 7u32
+        let bytes = (attrs >> 13u32) & 0x3Fu32
+        if bytes == 0u32 || mode > 4u32 { return .None }
+        return .Some(.Pointer { target, bytes: bytes.to_u64(), reference: mode == 1u32 || mode == 4u32 })
+    }
+    if leaf == LF_ARRAY {
+        let element = cv_take_u32(tbl.bytes, mut cur)?
+        let index = cv_take_u32(tbl.bytes, mut cur)?
+        let bytes = cv_take_unsigned(tbl.bytes, mut cur)?
+        let _name = cv_take_str(tbl.bytes, mut cur)?
+        return .Some(.Array { element, index, bytes })
+    }
+    if leaf == LF_BITFIELD {
+        let ty = cv_take_u32(tbl.bytes, mut cur)?
+        let bits = cv_take_u8(tbl.bytes, mut cur)?
+        let position = cv_take_u8(tbl.bytes, mut cur)?
+        return .Some(.Bitfield { ty, bits, position })
+    }
+    if leaf == LF_PROCEDURE || leaf == LF_MFUNCTION {
+        let result = cv_take_u32(tbl.bytes, mut cur)?
+        let class: Option<u32> = if leaf == LF_MFUNCTION { .Some(cv_take_u32(tbl.bytes, mut cur)?) } else { .None }
+        let this_type: Option<u32> = if leaf == LF_MFUNCTION { .Some(cv_take_u32(tbl.bytes, mut cur)?) } else { .None }
+        let calling = cv_take_u8(tbl.bytes, mut cur)?
+        let _attrs = cv_take_u8(tbl.bytes, mut cur)?
+        let count = cv_take_u16(tbl.bytes, mut cur)?.to_u32()
+        let args = cv_take_u32(tbl.bytes, mut cur)?
+        let adjust: Option<u32> = if leaf == LF_MFUNCTION { .Some(cv_take_u32(tbl.bytes, mut cur)?) } else { .None }
+        return .Some(.Function(FnSig {
+            result, convention: calling.to_u32(), count, args, class, this_type, adjust
+        }))
+    }
+    if leaf == LF_CLASS || leaf == LF_STRUCTURE || leaf == LF_INTERFACE
+        || leaf == LF_UNION || leaf == LF_ENUM || leaf == LF_ALIAS
+    {
+        return .Some(.Named(tt_declaration(tbl, id)?))
+    }
+    .None
+}
+
+priv fn tt_direct(mut tbl: TypeTable, id: u32) -> TypeView fails { DbgErr } {
+    let budget = MAX_TYPE_DEPTH
+    tt_direct_bounded(mut tbl, id, mut budget)?
+}
+
+priv fn tt_direct_bounded(mut tbl: TypeTable, id_in: u32, mut budget: u64) -> TypeView fails { DbgErr } {
+    let id = id_in
+    let modifiers: Set<u32> = Set.new()
+    while true {
+        if budget == 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+        budget -= 1u64
+        if id < 0x1000u32 {
+            let base = id & 0xFFu32
+            let .Some((kind, bytes)) = primitive_type(base) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            let mode = id >> 8u32
+            if mode == 0u32 { return .Basic { kind, bytes } }
+            if mode == 4u32 || mode == 6u32 {
+                return .Pointer { target: base, bytes: if mode == 4u32 { 4u64 } else { 8u64 }, reference: false }
+            }
+            fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        let .Some(rid) = tt_resolve(mut tbl, id) else { fail dbg_err(ERROR_NOT_FOUND) }
+        id = rid
+        let .Some((leaf, cur)) = tt_record(tbl, id) else { fail dbg_err(ERROR_NOT_FOUND) }
+        if leaf != LF_MODIFIER {
+            let .Some(v) = tt_decode(tbl, id, leaf, cur) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            return v
+        }
+        if !modifiers.insert(id) { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(next_id) = cv_take_u32(tbl.bytes, mut cur) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(_) = cv_take_u16(tbl.bytes, mut cur) else { fail dbg_err(ERROR_INVALID_DATA) }
+        id = next_id
+    }
+    fail dbg_err(ERROR_INVALID_DATA)
+}
+
+priv fn tt_method_list(tbl: TypeTable, list: u32) -> CvCursor fails { DbgErr } {
+    let .Some((leaf, cur)) = tt_record(tbl, list) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if leaf != LF_METHODLIST { fail dbg_err(ERROR_INVALID_DATA) }
+    cur
+}
+
+priv fn tt_view(mut tbl: TypeTable, id: u32) -> TypeView fails { DbgErr } {
+    let lim = tt_limit(tbl)
+    if id < lim {
+        return tt_direct(mut tbl, id)?
+    }
+    if tt_alias(tbl, (id - lim).to_u64()) is .Some((_, alias)) {
+        return .Named(move alias)
+    }
+    let fc = tt_first_child(tbl)
+    let cidx = (id - fc).to_u64()
+    if cidx >= tbl.child_entries.len() { fail dbg_err(ERROR_NOT_FOUND) }
+    let key = tbl.child_entries[cidx]
+    let field: TypeField = if key.list == 0u32 {
+        .Argument(key.offset)
+    } else {
+        let .Some((leaf, body)) = tt_record(tbl, key.list) else { fail dbg_err(ERROR_INVALID_DATA) }
+        if leaf != LF_FIELDLIST { fail dbg_err(ERROR_INVALID_DATA) }
+        let off = key.offset.to_u64()
+        if off > cv_cur_rem(body) { fail dbg_err(ERROR_INVALID_DATA) }
+        let data = CvCursor { pos: body.pos + off, end: body.end }
+        match key.method_offset {
+            .Some(at) => {
+                let (_, mlist, name) = cv_field_overloads(tbl.bytes, mut data)?
+                let methods = tt_method_list(tbl, mlist)?
+                let atu = at.to_u64()
+                if atu > cv_cur_rem(methods) { fail dbg_err(ERROR_INVALID_DATA) }
+                let mcur = CvCursor { pos: methods.pos + atu, end: methods.end }
+                cv_field_overload(tbl.bytes, mut mcur, name)?
+            }
+            .None => cv_field_parse(tbl.bytes, mut data)?
+        }
+    }
+    if field is .Nested { ty, name } {
+        let target = tt_direct(mut tbl, ty)?
+        if target is .Named(nested) {
+            let outer_v = tt_direct(mut tbl, key.parent)?
+            let .Named(outer) = outer_v else { fail dbg_err(ERROR_INVALID_DATA) }
+            let expected = "${outer.name}::$name"
+            if (nested.properties & 8u16) != 0u16 && nested.name == expected {
+                let .Some(rid) = tt_resolve(mut tbl, ty) else { fail dbg_err(ERROR_NOT_FOUND) }
+                return .Nested { parent: key.parent, ty: rid, tag: type_decl_tag(nested) }
+            }
+        }
+    }
+    .Child { parent: key.parent, field: move field }
+}
+
+priv fn tt_underlying(mut tbl: TypeTable, ty: u32) -> u32 fails { DbgErr } {
+    if ty >= tt_limit(tbl) { fail dbg_err(ERROR_INVALID_DATA) }
+    let _ = tt_direct(mut tbl, ty)?
+    let .Some(rid) = tt_resolve(mut tbl, ty) else { fail dbg_err(ERROR_NOT_FOUND) }
+    rid
+}
+
+priv fn tt_target(mut tbl: TypeTable, view: TypeView) -> u32 fails { DbgErr } {
+    let raw = match view {
+        .Named(d) => match d.shape {
+            .Enum(t) => t
+            .Alias(t) => t
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        .Pointer { target, .. } => target
+        .Array { element, .. } => element
+        .Function(sig) => sig.result
+        .Bitfield { ty, .. } => ty
+        .Child { parent, field } => match field {
+            .Member { ty, .. } => {
+                let mv = tt_direct(mut tbl, ty)?
+                if mv is .Bitfield { ty: underlying, .. } { underlying } else { ty }
+            }
+            .Base { ty, .. } => ty
+            .Nested { ty, .. } => ty
+            .Method { ty, .. } => ty
+            .Argument(ty) => ty
+            .VTable(pointer) => {
+                let pv = tt_direct(mut tbl, pointer)?
+                let .Pointer { target, .. } = pv else { fail dbg_err(ERROR_INVALID_DATA) }
+                let sv = tt_direct(mut tbl, target)?
+                if !(sv is .VShape(_)) { fail dbg_err(ERROR_INVALID_DATA) }
+                target
+            }
+            .Constant { .. } => {
+                let pv = tt_direct(mut tbl, parent)?
+                let .Named(d) = pv else { fail dbg_err(ERROR_INVALID_DATA) }
+                let .Enum(base) = d.shape else { fail dbg_err(ERROR_INVALID_DATA) }
+                base
+            }
+        }
+        _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    tt_underlying(mut tbl, raw)?
+}
+
+priv fn tt_arguments(tbl: TypeTable, sig: FnSig) -> CvCursor fails { DbgErr } {
+    if sig.args == 0u32 && sig.count == 0u32 {
+        return CvCursor { pos: 0u64, end: 0u64 }
+    }
+    let .Some((leaf, cur)) = tt_record(tbl, sig.args) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if leaf != LF_ARGLIST { fail dbg_err(ERROR_INVALID_DATA) }
+    if cv_take_u32(tbl.bytes, mut cur) != .Some(sig.count) { fail dbg_err(ERROR_INVALID_DATA) }
+    if cv_cur_rem(cur) != sig.count.to_u64() * 4u64 { fail dbg_err(ERROR_INVALID_DATA) }
+    cur
+}
+
+priv fn type_table_reference(mut tbl: TypeTable, id: u32) -> Option<(u32, Option<u64>)> {
+    if id >= tt_limit(tbl) { return .None }
+    let .Ok(view) = try tt_direct(mut tbl, id) else { return .None }
+    let .Ok(tag) = try type_view_tag(view.clone()) else { return .None }
+    if view is .Function(sig) {
+        if (try tt_arguments(tbl, sig)).is_err() { return .None }
+        .Some((tag, .None))
+    } else {
+        let len = tt_length(mut tbl, id)?
+        .Some((tag, .Some(len)))
+    }
+}
+
+priv fn tt_length(mut tbl: TypeTable, id_in: u32) -> Option<u64> {
+    let id = id_in
+    let seen: Set<u32> = Set.new()
+    let budget = MAX_TYPE_DEPTH
+    let lim = tt_limit(tbl)
+    while true {
+        let view_res = if id < lim {
+            try tt_direct_bounded(mut tbl, id, mut budget)
+        } else {
+            try tt_view(mut tbl, id)
+        }
+        let .Ok(view) = view_res else { return .None }
+        let target = match view {
+            .Basic { bytes, .. } => return .Some(bytes)
+            .Pointer { bytes, .. } => return .Some(bytes)
+            .Array { bytes, .. } => return .Some(bytes)
+            .Named(d) => match d.shape {
+                .Udt { bytes, .. } => return .Some(bytes)
+                .Alias(ty) => ty
+                .Enum(ty) => ty
+            }
+            .Bitfield { bits, .. } => return .Some(bits.to_u64())
+            .Function(_) => return .None
+            .VShape(_) => return .None
+            .Nested { ty, .. } => ty
+            .Child { field, .. } => match field {
+                .Member { ty, .. } => ty
+                _ => {
+                    let .Ok(t) = try tt_target(mut tbl, view) else { return .None }
+                    t
+                }
+            }
+        }
+        if target >= lim || !seen.insert(id) { return .None }
+        id = target
+    }
+    .None
+}
+
+priv fn tt_read_fields(tbl: TypeTable, parent: u32, decl: TypeDecl) -> Vec<ChildRef> fails { DbgErr } {
+    let list = decl.field_list
+    let fields: Vec<ChildRef> = []
+    let visited: Set<u32> = Set.new()
+    let max_fields = decl.count.to_u64()
+    let is_enum = decl.shape is .Enum(_)
+    while list != 0u32 {
+        if visited.len() > max_fields || !visited.insert(list) { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some((leaf, data)) = tt_record(tbl, list) else { fail dbg_err(ERROR_INVALID_DATA) }
+        if leaf != LF_FIELDLIST { fail dbg_err(ERROR_INVALID_DATA) }
+        let body_start = data.pos
+        let next = 0u32
+        while cv_cur_rem(data) > 0u64 {
+            let offset = (data.pos - body_start).to_u32()
+            let peek = rd_u16(tbl.bytes, data.pos)
+            if peek == .Some(LF_INDEX) {
+                if cv_take_u32(tbl.bytes, mut data) != .Some(LF_INDEX.to_u32()) {
+                    fail dbg_err(ERROR_INVALID_DATA)
+                }
+                let .Some(nxt) = cv_take_u32(tbl.bytes, mut data) else { fail dbg_err(ERROR_INVALID_DATA) }
+                if nxt == 0u32 || cv_cur_rem(data) > 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+                next = nxt
+                break
+            }
+            if peek == .Some(LF_METHOD) {
+                let (cnt, group, name) = cv_field_overloads(tbl.bytes, mut data)?
+                if is_enum || cnt == 0u16 || fields.len() + cnt.to_u64() > max_fields {
+                    fail dbg_err(ERROR_INVALID_DATA)
+                }
+                let methods = tt_method_list(tbl, group)?
+                let mstart = methods.pos
+                for _k in 0u16..cnt {
+                    let at = (methods.pos - mstart).to_u16()
+                    let _ = cv_field_overload(tbl.bytes, mut methods, name)?
+                    fields.push(ChildRef { parent, list, offset, method_offset: .Some(at) })
+                }
+                if cv_cur_rem(methods) > 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+            } else {
+                let field = cv_field_parse(tbl.bytes, mut data)?
+                let is_const = field is .Constant { .. }
+                if is_const != is_enum { fail dbg_err(ERROR_INVALID_DATA) }
+                fields.push(ChildRef { parent, list, offset, method_offset: .None })
+            }
+            let pad = cv_cur_rem(data) % 4u64
+            let n = pad
+            while n > 0u64 {
+                if cv_take_u8(tbl.bytes, mut data) != .Some(0xF0u8 + n.to_u8()) {
+                    fail dbg_err(ERROR_INVALID_DATA)
+                }
+                n -= 1u64
+            }
+            if fields.len() > max_fields { fail dbg_err(ERROR_INVALID_DATA) }
+        }
+        list = next
+    }
+    if fields.len() != max_fields { fail dbg_err(ERROR_INVALID_DATA) }
+    fields
+}
+
+priv fn tt_read_arguments(tbl: TypeTable, parent: u32, sig: FnSig) -> Vec<ChildRef> fails { DbgErr } {
+    let data = tt_arguments(tbl, sig)?
+    let out: Vec<ChildRef> = Vec.with_capacity(sig.count.to_u64())
+    for _i in 0u32..sig.count {
+        let .Some(ty) = cv_take_u32(tbl.bytes, mut data) else { fail dbg_err(ERROR_INVALID_DATA) }
+        out.push(ChildRef { parent, list: 0u32, offset: ty, method_offset: .None })
+    }
+    out
+}
+
+priv fn tt_child_ids(mut tbl: TypeTable, id: u32) -> (u32, u32) fails { DbgErr } {
+    let cur = id
+    let view = tt_view(mut tbl, cur)?
+    if view is .Nested { ty, .. } {
+        cur = ty
+        view = tt_view(mut tbl, cur)?
+    }
+    if view is .Child { .. } { return (0u32, 0u32) }
+    let .Some(parent) = tt_resolve(mut tbl, cur) else { fail dbg_err(ERROR_NOT_FOUND) }
+    if tbl.child_ranges.get_view(parent) is .Some(r) {
+        return (r.0, r.1)
+    }
+    let items: Vec<ChildRef> = match view {
+        .Named(decl) => tt_read_fields(tbl, parent, decl)?
+        .Function(sig) => tt_read_arguments(tbl, parent, sig)?
+        _ => return (0u32, 0u32)
+    }
+    if items.is_empty() { return (0u32, 0u32) }
+    let .Some(new_len) = checked_add64(tbl.child_entries.len(), items.len()) else {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    if new_len > tbl.bytes.len() / 4u64 { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(start) = checked_add32(tt_first_child(tbl), tbl.child_entries.len().to_u32()) else {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    let .Some(end) = checked_add32(start, items.len().to_u32()) else {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    for item in items {
+        tbl.child_entries.push(item)
+    }
+    tbl.child_ranges.insert(parent, (start, end))
+    (start, end)
+}
+
+// ---------------------------------------------------------------------------
+// IPI stream (stream 4)
+// ---------------------------------------------------------------------------
+
+priv fn id_table_parse(pdb_bytes: [u8], msf: MsfFile) -> Option<IdTable> {
+    if msf.streams.len() <= 4u64 { return .None }
+    let sz = msf.streams[4u64].size
+    if sz < 56u64 || sz > pdb_bytes.len() { return .None }
+    let raw = msf_read_stream(pdb_bytes, msf, 4u64)?
+    let inner = tt_framed(move raw)?
+    .Some(IdTable { inner: move inner })
+}
+
+@derive(Copy, Eq, Show)
+priv struct IdFragment {
+    id: u32
+    parts: CvCursor
+    suf_start: u64
+    suf_end: u64
+}
+
+priv fn id_parse_fragment(tbl: TypeTable, id: u32) -> Option<IdFragment> {
+    let (leaf, text) = tt_record(tbl, id)?
+    if leaf != LF_STRING_ID { return .None }
+    let prefix = cv_take_u32(tbl.bytes, mut text)?
+    let (suf_start, suf_end) = cv_take_str_span(tbl.bytes, mut text)?
+    let parts = if prefix == 0u32 {
+        CvCursor { pos: 0u64, end: 0u64 }
+    } else {
+        let (pleaf, pcur) = tt_record(tbl, prefix)?
+        if pleaf != LF_SUBSTR_LIST { return .None }
+        let cnt = cv_take_u32(tbl.bytes, mut pcur)?
+        if cnt.to_u64() != cv_cur_rem(pcur) / 4u64 { return .None }
+        pcur
+    }
+    .Some(IdFragment { id, parts, suf_start, suf_end })
+}
+
+priv fn id_scope(it: IdTable, root: u32) -> Option<str> {
+    let first = id_parse_fragment(it.inner, root)?
+    if cv_cur_rem(first.parts) == 0u64 {
+        if first.suf_start == first.suf_end { return .Some("") }
+        return bytes_to_utf8_strict(it.inner.bytes[first.suf_start..first.suf_end])
+    }
+    let stack: Vec<IdFragment> = []
+    stack.push(first)
+    let active: Set<u32> = Set.new()
+    active.insert(root)
+    let remaining = DEFAULT_MAX_STR_LEN
+    let max_depth = DEFAULT_MAX_STR_LEN / 40u64
+    let out = std.bytes.Bytes.new()
+    while !stack.is_empty() {
+        let top = stack.len() - 1u64
+        if cv_cur_rem(stack[top].parts) > 0u64 {
+            let pcur = stack[top].parts
+            let next_id = cv_take_u32(it.inner.bytes, mut pcur)?
+            stack[top].parts = pcur
+            if remaining == 0u64 { return .None }
+            remaining -= 1u64
+            if stack.len() >= max_depth { return .None }
+            if !active.insert(next_id) { return .None }
+            stack.push(id_parse_fragment(it.inner, next_id)?)
+        } else {
+            let .Ok(part) = try stack.pop() else { return .None }
+            active.remove(part.id)
+            let slen = part.suf_end - part.suf_start
+            if slen > DEFAULT_MAX_STR_LEN - out.len() { return .None }
+            if slen > 0u64 {
+                out.push_bytes(it.inner.bytes[part.suf_start..part.suf_end])
+            }
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn id_function_record(it: IdTable, id: u32) -> Option<(u16, u32, u32, str)> {
+    let (kind, body) = tt_record(it.inner, id)?
+    let parent = cv_take_u32(it.inner.bytes, mut body)?
+    let signature = cv_take_u32(it.inner.bytes, mut body)?
+    let name = cv_take_str(it.inner.bytes, mut body)?
+    if name.is_empty() { return .None }
+    .Some((kind, parent, signature, move name))
+}
+
+priv fn id_table_direct_function(it: IdTable, id: u32) -> Option<(u32, str)> {
+    let (kind, parent, signature, name) = id_function_record(it, id)?
+    if kind != LF_FUNC_ID || parent != 0u32 { return .None }
+    .Some((signature, move name))
+}
+
+priv fn id_table_function(it: IdTable, mut types: TypeTable, id: u32) -> Option<(u32, str)> {
+    let (kind, parent, signature, name) = id_function_record(it, id)?
+    let .Ok(sig_v) = try tt_direct(mut types, signature) else { return .None }
+    let .Function(sig) = sig_v else { return .None }
+    if (try tt_arguments(types, sig)).is_err() { return .None }
+    let qualified = if kind == LF_MFUNC_ID {
+        let cls = sig.class?
+        if tt_resolve(mut types, cls)? != tt_resolve(mut types, parent)? { return .None }
+        let .Ok(cv) = try tt_direct(mut types, parent) else { return .None }
+        let .Named(class_decl) = cv else { return .None }
+        class_decl.name
+    } else if kind == LF_FUNC_ID && parent == 0u32 {
+        ""
+    } else if kind == LF_FUNC_ID {
+        id_scope(it, parent)?
+    } else {
+        return .None
+    }
+    if !qualified.is_empty() {
+        .Some((signature, "$qualified::$name"))
+    } else {
+        .Some((signature, move name))
+    }
+}

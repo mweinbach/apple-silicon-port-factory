@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_dbghelp_ext` (Wave W4 slot `0x60`): dispatch table
+// invariants, zero overlap with `win32_dbghelp_imm`, fail-closed behavior under
+// `DbghelpExtHost.Unavailable`, image/API version helpers, wildcard matching,
+// undecoration, symbol sessions, legacy/extended symbol APIs, callbacks,
+// source-server tokens, stack walking, extended options, and `MiniDumpWriteDump`.
+// Upstream: crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs (adapted
+// from Wine 12.0-rc2 dlls/dbghelp/*). Copyright 1993 Eric Youngdale,
+// 2000-2009 Eric Pouech. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_dbghelp_ext
+
+priv const IMM_DBGHELP_NAMES: [str; 34] = [
+    "ImageNtHeader",
+    "ImageRvaToSection",
+    "ImageRvaToVa",
+    "ImageDirectoryEntryToData",
+    "ImageDirectoryEntryToDataEx",
+    "SymSetOptions",
+    "SymGetOptions",
+    "SymInitialize",
+    "SymInitializeW",
+    "SymCleanup",
+    "SymRefreshModuleList",
+    "SymLoadModule64",
+    "SymLoadModuleEx",
+    "SymLoadModuleExW",
+    "SymUnloadModule64",
+    "SymGetModuleBase64",
+    "SymGetModuleInfo64",
+    "SymGetModuleInfoW64",
+    "SymFromAddr",
+    "SymFromAddrW",
+    "SymGetSymFromAddr64",
+    "SymFromName",
+    "SymFromNameW",
+    "SymGetLineFromAddr64",
+    "SymGetLineFromAddrW64",
+    "SymSetSearchPath",
+    "SymSetSearchPathW",
+    "SymGetSearchPath",
+    "SymGetSearchPathW",
+    "UnDecorateSymbolName",
+    "UnDecorateSymbolNameW",
+    "StackWalk64",
+    "SymFunctionTableAccess64",
+    "MiniDumpWriteDump",
+]
+
+// Shared guest-memory control block layout for `MockDbgHost(cfg_va)`:
+// +0:  cb_count (u64)
+// +8:  last_a0 (u64)
+// +16: last_a1 (u64)
+// +24: last_a2 (u64)
+// +32: last_a3 (u64)
+// +40: cb_return (u64)
+// +48: dump_buf_va (u64)
+// +56: dump_len (u64)
+// +64: dump_cap (u64)
+// +72: valid_hwnd (u64)
+// +80: valid_proc (u64)
+// +88: cb_fn_tag (u64)
+priv layer MockDbgHost(cfg: u64): DbghelpExtHost needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        let cnt = guest_rd_u64(cfg + 0u64) ?? 0u64
+        let _ = guest_wr_u64(cfg + 0u64, cnt + 1u64)
+        let _ = guest_wr_u64(cfg + 8u64, a0)
+        let _ = guest_wr_u64(cfg + 16u64, a1)
+        let _ = guest_wr_u64(cfg + 24u64, a2)
+        let _ = guest_wr_u64(cfg + 32u64, a3)
+        let _ = guest_wr_u64(cfg + 88u64, fn_va)
+        if fn_va == 0x3000u64 {
+            if a0 == UD_CB_DEBUG_EVENT.to_u64() {
+                let _ = guest_wr_u64(a1, a3)
+                return .Some(1u64)
+            }
+            return .Some(0u64)
+        }
+        .Some(guest_rd_u64(cfg + 40u64) ?? 1u64)
+    }
+    fn safe_read(a: u64, _l: u64) -> Option<Option<Vec<u8>>> {
+        if a >= 0x1_4000_0000u64 && a < 0x1_8002_0000u64 { .Some(.None) } else { .None }
+    }
+    fn is_valid_process(h: u64) -> Option<bool> {
+        let vp = guest_rd_u64(cfg + 80u64) ?? 0u64
+        .Some(h == CURRENT_PROCESS_HANDLE || (vp != 0u64 && h == vp))
+    }
+    fn current_process_id() -> Option<u32> { .Some(4242u32) }
+    fn process_id_of(h: u64) -> Option<u32> {
+        if h == CURRENT_PROCESS_HANDLE { .Some(4242u32) } else { .None }
+    }
+    fn loaded_modules() -> Option<Vec<HostLoadedModule>> {
+        let out: Vec<HostLoadedModule> = []
+        out.push(HostLoadedModule { base: 0x1_4000_0000u64, size: 0x10000u32, path: "C:\\app\\game.exe" })
+        out.push(HostLoadedModule { base: 0x1_8000_0000u64, size: 0x20000u32, path: "C:\\Windows\\System32\\foo.dll" })
+        .Some(move out)
+    }
+    fn module_from_address(addr: u64) -> Option<u64> {
+        if addr >= 0x1_4000_0000u64 && addr < 0x1_4001_0000u64 { .Some(0x1_4000_0000u64) } else { .None }
+    }
+    fn get_module_handle(name: Option<str>) -> Option<u64> {
+        match name {
+            .None => .Some(0x1_4000_0000u64)
+            .Some(n) => if n == "game.exe" { .Some(0x1_4000_0000u64) } else { .None }
+        }
+    }
+    fn symbolize(addr: u64) -> Option<str> {
+        if addr == 0x1_4000_1234u64 { .Some("game!entry") } else { .None }
+    }
+    fn lookup_function_entry(_a: u64) -> Option<HostRuntimeFunction> { .None }
+    fn lookup_function_entry_no_callbacks(_a: u64) -> Option<HostRuntimeFunction> { .None }
+    fn get_thread_selector_entry(_t: u64, selector: u32) -> HostSelectorResult {
+        if selector == 0x33u32 {
+            HostSelectorResult { err: ERROR_SUCCESS, descriptor: [0u8, 0u8, 0x00u8, 0x20u8, 0x00u8, 0u8, 0u8, 0u8] }
+        } else {
+            HostSelectorResult { err: ERROR_INVALID_PARAMETER, descriptor: [0u8; 8] }
+        }
+    }
+    fn is_window(hwnd: u64) -> Option<bool> {
+        let vh = guest_rd_u64(cfg + 72u64) ?? 0u64
+        .Some(vh != 0u64 && hwnd == vh)
+    }
+    fn get_version_info() -> Option<HostOsVersion> {
+        .Some(HostOsVersion { major: 10u32, minor: 0u32, build: 19045u32, csd: "SP0" })
+    }
+    fn capture_guest_context() -> Option<Vec<u8>> { .None }
+    fn other_threads() -> Option<Vec<HostThreadSnapshot>> { .Some([]) }
+    fn unix_timestamp_secs() -> Option<u32> { .Some(1700000000u32) }
+    fn default_fn_table_va() -> Option<u64> { .None }
+    fn default_mod_base_va() -> Option<u64> { .None }
+    fn get_env(key: str) -> Option<str> {
+        if key == "_NT_SYMBOL_PATH" { .Some("C:\\syms") } else { .None }
+    }
+    fn set_env(_k: str, _v: Option<str>) -> bool { true }
+    fn default_search_path() -> Option<str> { .None }
+    fn abs_win_path(raw: str) -> Option<str> {
+        if raw.len() >= 3u64 && raw.byte(1u64) == 0x3Au8 {
+            .Some(replace_slash_to_backslash(raw))
+        } else {
+            .Some("C:\\work\\${replace_slash_to_backslash(raw)}")
+        }
+    }
+    fn list_mounts() -> Option<Vec<HostMount>> {
+        let out: Vec<HostMount> = []
+        out.push(HostMount { prefix_win: "C:\\", host_root: "C:\\" })
+        .Some(move out)
+    }
+    fn fs_check(full_win: str, t: u32) -> u32 {
+        if (full_win == "C:\\syms\\pingme.txt" && t == FS_CHECK_FILE)
+            || ((full_win == "C:\\syms" || full_win == "C:\\work") && t == FS_CHECK_DIR)
+        {
+            ERROR_SUCCESS
+        } else {
+            ERROR_FILE_NOT_FOUND
+        }
+    }
+    fn fs_dir_writable(_p: str) -> HostBoolResult { HostBoolResult { err: ERROR_NOT_SUPPORTED, value: false } }
+    fn fs_file_len(_p: str) -> HostU64Result { HostU64Result { err: ERROR_FILE_NOT_FOUND, value: 0u64 } }
+    fn fs_read_at(_p: str, _o: u64, _l: u64) -> HostBytesResult { HostBytesResult { err: ERROR_FILE_NOT_FOUND, bytes: [] } }
+    fn fs_read_limited(_p: str, _m: u64) -> HostBytesResult { HostBytesResult { err: ERROR_FILE_NOT_FOUND, bytes: [] } }
+    fn fs_read_guest_or_host(_p: str) -> Option<Vec<u8>> { .None }
+    fn fs_list_dir(_p: str) -> HostDirResult { HostDirResult { err: ERROR_PATH_NOT_FOUND, entries: [] } }
+    fn fs_open_read(_p: str) -> HostOpenedFile { HostOpenedFile { err: ERROR_FILE_NOT_FOUND, handle: 0u64, identity: 0u64 } }
+    fn fs_handle_matches(_h: u64, _i: u64) -> bool { false }
+    fn fs_read_handle(_h: u64, _m: u64) -> HostHandleBytes {
+        HostHandleBytes { err: ERROR_INVALID_HANDLE, win_path: "", bytes: [] }
+    }
+    fn fs_create_new(full_win: str) -> HostHandleResult {
+        if full_win == "C:\\work\\out.dmp" {
+            let _ = guest_wr_u64(cfg + 56u64, 0u64)
+            HostHandleResult { err: ERROR_SUCCESS, handle: 0x777u64 }
+        } else {
+            HostHandleResult { err: ERROR_ACCESS_DENIED, handle: 0u64 }
+        }
+    }
+    fn fs_write_handle(handle: u64, data: [u8]) -> HostWriteResult {
+        if handle != 0x777u64 { return HostWriteResult { err: ERROR_INVALID_HANDLE, written: 0u32 } }
+        let buf_va = guest_rd_u64(cfg + 48u64) ?? 0u64
+        let len = guest_rd_u64(cfg + 56u64) ?? 0u64
+        let cap = guest_rd_u64(cfg + 64u64) ?? 0u64
+        if buf_va == 0u64 || len + data.len() > cap {
+            return HostWriteResult { err: ERROR_NOT_ENOUGH_MEMORY, written: 0u32 }
+        }
+        let _ = guest_write_bytes(buf_va + len, data)
+        let _ = guest_wr_u64(cfg + 56u64, len + data.len())
+        HostWriteResult { err: ERROR_SUCCESS, written: data.len().to_u32() }
+    }
+    fn fs_seek_handle(handle: u64, offset: i64, method: u32) -> HostU64Result {
+        if handle != 0x777u64 { return HostU64Result { err: ERROR_INVALID_HANDLE, value: 0u64 } }
+        let cur = guest_rd_u64(cfg + 56u64) ?? 0u64
+        if method == FILE_CURRENT && offset == 0i64 {
+            return HostU64Result { err: ERROR_SUCCESS, value: cur }
+        }
+        if method != FILE_BEGIN || offset < 0i64 {
+            return HostU64Result { err: ERROR_INVALID_PARAMETER, value: 0u64 }
+        }
+        let pos = offset.cast_unsigned()
+        let _ = guest_wr_u64(cfg + 56u64, pos)
+        HostU64Result { err: ERROR_SUCCESS, value: pos }
+    }
+    fn fs_close_handle(handle: u64) -> bool { handle == 0x777u64 }
+    fn fs_delete_file(_p: str) -> bool { true }
+    fn fs_store_write(_r: str, _p: str, _d: [u8], _o: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn local_alloc(_b: u64) -> Option<u64> { .None }
+    fn local_free(_p: u64) -> bool { false }
+    fn demangle_msvc(name: str, _f: u32) -> Option<str> {
+        if name == "?foo@@YAXXZ" { .Some("void __cdecl foo(void)") } else { .None }
+    }
+}
+
+priv fn t_read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_guest_cstr_opt(va, 4096u64) ?? ""
+}
+
+priv fn t_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_guest_wstr_opt(va, 4096u64) ?? ""
+}
+
+test "dispatch contract, 166 ascending names, zero overlap, registry, destroy" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_6000_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_6100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 166u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 166u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert data_exports().is_empty()
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = export_name_by_id(id) else { assert false
+ return }
+        assert export_id_by_name(nm) == .Some(id)
+        assert ordinal_for_id(id).is_none()
+        let .Some(va) = export_va_by_id(id) else { assert false
+ return }
+        assert va == DISPATCH_BASE + i * 16u64
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        if i > 0u64 {
+            assert EXPORT_NAMES[i - 1u64] < EXPORT_NAMES[i]
+        }
+    }
+    assert export_name_by_id(166u32).is_none()
+    assert export_va_by_id(166u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_by_name("SymFunctionTableAccess") == .Some(72u32)
+    assert export_id_by_name("SymGetModuleBase") == .Some(90u32)
+
+    for imm in IMM_DBGHELP_NAMES {
+        assert export_id_by_name(imm).is_none()
+    }
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
+    // Pre-existing direct concrete FnPtr is preserved; WineStub is replaced.
+    reg.register_export(DBGHELP_DLL, .Name("SymNext"), .FnPtr(0xDEAD_BEEFu64))
+    reg.register_export(DBGHELP_DLL, .Name("SymPrev"), .WineStub { module: "dbghelp", key: .Name("SymPrev"), syscall: false })
+    assert register_exports(mut reg) == 165u64
+    assert register_exports(mut reg) == 0u64
+    let .Ok(r_next) = try reg.resolve_detailed(DBGHELP_DLL, .Name("SymNext")) else { assert false
+ return }
+    assert r_next.target == .FnPtr(0xDEAD_BEEFu64)
+    let .Ok(r_prev) = try reg.resolve_detailed(DBGHELP_DLL, .Name("SymPrev")) else { assert false
+ return }
+    let .Some(prev_va) = export_va_by_id(export_id_by_name("SymPrev") ?? 999u32) else { assert false
+ return }
+    assert r_prev.target == .FnPtr(prev_va)
+
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try DbghelpExtState.with_dispatch_base(0u64, 16u64)).is_err()
+        assert (try DbghelpExtState.with_dispatch_base(DISPATCH_BASE, 0u64)).is_err()
+        assert (try DbghelpExtState.with_dispatch_base(std.u64.MAX - 8u64, 16u64)).is_err()
+        let .Ok(st) = try DbghelpExtState.new() else { assert false
+ return }
+        assert !st.is_destroyed()
+        assert !st.free_type_name(0u64)
+        assert !st.free_type_name(0x1234u64)
+        let .Some(ver_va) = dispatch_va(mut st, DISPATCH_BASE + 19u64 * 16u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else { assert false
+ return }
+        assert guest_rd_u16(ver_va + 0u64) == .Some(4u16)
+        assert guest_rd_u16(ver_va + 2u64) == .Some(0u16)
+        assert guest_rd_u16(ver_va + 4u64) == .Some(2u16)
+        let .Some(ever_va) = dispatch_va(mut st, DISPATCH_BASE + 9u64 * 16u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else { assert false
+ return }
+        assert guest_rd_u16(ever_va + 0u64) == .Some(5u16)
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE + 19u64 * 16u64, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}
+
+test "fail-closed defaults, matching, images, undname, and extended options" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else { assert false
+ return }
+        let .Some(scratch) = alloc_guest_zero(mut st, 4096u64) else { assert false
+ return }
+        provide { DbghelpExtHost.Unavailable } {
+            let .Some(s_path) = alloc_guest_cstr(mut st, "C:\\a\\b\\") else { assert false
+ return }
+            assert make_sure_directory_path_exists(s_path) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert sym_set_parent_window(mut st, 0u64) == WIN32_TRUE
+            assert sym_set_parent_window(mut st, 0x1234u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+            assert sym_initialize(mut st, CURRENT_PROCESS_HANDLE, 0u64, WIN32_TRUE) == WIN32_FALSE
+            assert enumerate_loaded_modules_64(mut st, CURRENT_PROCESS_HANDLE, 0x1000u64, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert mini_dump_write_dump(st, CURRENT_PROCESS_HANDLE, 0u32, 1u64, 0u32, 0u64, 0u64, 0u64) == WIN32_FALSE
+            assert sym_srv_is_store(st, 0u64, s_path) == WIN32_FALSE
+            free_guest(mut st, s_path)
+
+            // Undname: plain round-trips; mangled fails closed under Unavailable.
+            let .Some(plain) = alloc_guest_cstr(mut st, "plain_sym") else { assert false
+ return }
+            assert undecorate_symbol_name(plain, scratch, 64u32, 0u32) == 9u32
+            assert t_read_cstr(scratch) == "plain_sym"
+            let .Some(mangled) = alloc_guest_cstr(mut st, "?foo@@YAXXZ") else { assert false
+ return }
+            assert undecorate_symbol_name(mangled, scratch, 64u32, 0u32) == 0u32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            free_guest(mut st, plain)
+            free_guest(mut st, mangled)
+
+            // Wildcard matching A/W and filename matching.
+            let .Some(t1) = alloc_guest_cstr(mut st, "FooBar123") else { assert false
+ return }
+            let .Some(p1) = alloc_guest_cstr(mut st, "foo*1?3") else { assert false
+ return }
+            assert sym_match_string_a(t1, p1, WIN32_FALSE) == WIN32_TRUE
+            assert sym_match_string_a(t1, p1, WIN32_TRUE) == WIN32_FALSE
+            free_guest(mut st, t1)
+            free_guest(mut st, p1)
+
+            let .Some(tw) = alloc_guest_wstr(mut st, "C:/dir/Main.cpp") else { assert false
+ return }
+            let .Some(pw) = alloc_guest_wstr(mut st, "dir\\main.cpp") else { assert false
+ return }
+            assert sym_match_file_name_w(tw, pw, 0u64, 0u64) == WIN32_TRUE
+            free_guest(mut st, tw)
+            free_guest(mut st, pw)
+
+            // Synthetic PE timestamp + ImageNtHeader + MiniDumpReadDumpStream.
+            assert get_timestamp_for_loaded_library(0u64) == 0u32
+            let .Some(pe) = alloc_guest_zero(mut st, 256u64) else { assert false
+ return }
+            let _ = guest_wr_u16(pe, 0x5A4Du16)
+            let _ = guest_wr_u32(pe + 0x3Cu64, 0x40u32)
+            let _ = guest_wr_u32(pe + 0x40u64, 0x0000_4550u32)
+            let _ = guest_wr_u32(pe + 0x48u64, 0x6543_2100u32)
+            assert image_nt_header(pe) == pe + 0x40u64
+            assert get_timestamp_for_loaded_library(pe) == 0x6543_2100u32
+            free_guest(mut st, pe)
+        }
+
+        // Extended options + wine_get_module_information + WinDbgExtensionDllInit.
+        assert sym_get_extended_option(st, 999u32) == WIN32_FALSE
+        assert sym_set_extended_option(mut st, WINE_EXTENSION_API, WIN32_TRUE) == WIN32_FALSE
+        assert sym_get_extended_option(st, WINE_EXTENSION_API) == WIN32_TRUE
+        assert sym_set_extended_option(mut st, 0u32, 7i32) == WIN32_FALSE
+        assert sym_get_extended_option(st, 0u32) == 7i32
+
+        let _ = guest_wr_u32(scratch, 16u32)
+        let _ = guest_wr_u64(scratch + 8u64, 0x1122_3344u64)
+        provide { DbghelpExtHost.Unavailable } {
+            win_dbg_extension_dll_init(mut st, scratch, 6u16, 12u16)
+            win_dbg_extension_dll_init(mut st, 0u64, 0u16, 0u16)
+            assert sym_initialize(mut st, 0x10u64, 0u64, WIN32_FALSE) == WIN32_TRUE
+            let .Some(vn) = alloc_guest_cstr(mut st, "C:\\v\\virt.dll") else { assert false
+ return }
+            assert sym_load_module_ex(mut st, 0x10u64, 0u64, vn, 0u64, 0x5000_0000u64, 0x1000u32, 0u64, SLMFLAG_VIRTUAL) == 0x5000_0000u64
+            free_guest(mut st, vn)
+            assert wine_get_module_information(st, 0x10u64, 0x5000_0100u64, scratch, 12u32) == WIN32_TRUE
+            assert guest_rd_u32(scratch + 0u64) == .Some(3u32)
+            assert guest_rd_u32(scratch + 4u64) == .Some(6u32)
+            assert guest_rd_u32(scratch + 8u64) == .Some(0u32)
+            set_last_error(0x123u32)
+            assert wine_get_module_information(st, 0x10u64, 0x5000_0100u64, scratch, 16u32) == WIN32_FALSE
+            assert get_last_error() == 0x123u32
+            assert sym_cleanup(mut st, 0x10u64) == WIN32_TRUE
+        }
+        assert is_valid_ipv6_literal("::1")
+        assert is_valid_ipv6_literal("2001:db8::1")
+        assert !is_valid_ipv6_literal("2001::db8::1")
+        free_guest(mut st, scratch)
+        st.destroy()
+    }
+}
+
+test "symbols lifecycle, callbacks, source tokens, and host mock" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else { assert false
+ return }
+        let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else { assert false
+ return }
+        let .Some(dump_buf) = alloc_guest_zero(mut st, 16384u64) else { assert false
+ return }
+        let _ = guest_wr_u64(cfg + 40u64, 1u64)
+        let _ = guest_wr_u64(cfg + 48u64, dump_buf)
+        let _ = guest_wr_u64(cfg + 64u64, 16384u64)
+        let _ = guest_wr_u64(cfg + 72u64, 0x999u64)
+        provide { MockDbgHost(cfg) } {
+            assert sym_set_parent_window(mut st, 0x999u64) == WIN32_TRUE
+            assert sym_set_parent_window(mut st, 0x888u64) == WIN32_FALSE
+            let .Some(store_p) = alloc_guest_cstr(mut st, "C:\\syms") else { assert false
+ return }
+            assert sym_srv_is_store(st, 0u64, store_p) == WIN32_TRUE
+            free_guest(mut st, store_p)
+
+            let .Some(mangled) = alloc_guest_cstr(mut st, "?foo@@YAXXZ") else { assert false
+ return }
+            let .Some(out) = alloc_guest_zero(mut st, 512u64) else { assert false
+ return }
+            assert undecorate_symbol_name(mangled, out, 128u32, 0u32) == 22u32
+            assert t_read_cstr(out) == "void __cdecl foo(void)"
+            free_guest(mut st, mangled)
+
+            assert sym_initialize(mut st, CURRENT_PROCESS_HANDLE, 0u64, WIN32_TRUE) == WIN32_TRUE
+            assert sym_get_search_path(st, CURRENT_PROCESS_HANDLE, out, 128u32) == WIN32_TRUE
+            assert t_read_cstr(out) == ".;C:\\syms"
+            assert sym_get_module_base_64(st, CURRENT_PROCESS_HANDLE, 0x1_4000_0500u64) == 0x1_4000_0000u64
+
+            // Callback registration + CBA_SET_OPTIONS notification.
+            assert sym_register_callback_64(mut st, CURRENT_PROCESS_HANDLE, 0x2000u64, 0xCAFEu64) == WIN32_TRUE
+            assert sym_set_options(mut st, SYMOPT_CASE_INSENSITIVE) == SYMOPT_CASE_INSENSITIVE
+            assert (guest_rd_u64(cfg + 0u64) ?? 0u64) == 1u64
+            assert (guest_rd_u64(cfg + 16u64) ?? 0u64) == CBA_SET_OPTIONS.to_u64()
+
+            // SymAddSymbol, SymSetSymWithAddr64, lookup, SymNext/Prev, SymUnDName64, SymDeleteSymbol.
+            let .Some(n_alpha) = alloc_guest_cstr(mut st, "Alpha") else { assert false
+ return }
+            let .Some(n_beta) = alloc_guest_cstr(mut st, "?foo@@YAXXZ") else { assert false
+ return }
+            let .Some(n_gamma) = alloc_guest_cstr(mut st, "Gamma") else { assert false
+ return }
+            assert sym_add_symbol(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, n_alpha, 0x1_4000_1000u64, 0x10u32, 0u32) == WIN32_TRUE
+            assert sym_set_sym_with_addr_64(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_1004u64, n_beta, out) == WIN32_FALSE
+            assert get_last_error() == ERROR_ALREADY_EXISTS
+            assert sym_set_sym_with_addr_64(mut st, 0xBADu64, 0u64, 0u64, out) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let _ = guest_wr_u32(out, 32u32)
+            let _ = guest_wr_u32(out + 24u64, 128u32)
+            assert sym_set_sym_with_addr_64(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_1100u64, n_beta, out) == WIN32_TRUE
+            assert guest_rd_u64(out + 8u64) == .Some(0x1_4000_1100u64)
+            let .Some(und) = alloc_guest_zero(mut st, 128u64) else { assert false
+ return }
+            assert sym_undname_64(out, und, 128u32) == WIN32_TRUE
+            assert t_read_cstr(und) == "void __cdecl foo(void)"
+            free_guest(mut st, und)
+
+            let .Some(si) = alloc_guest_zero(mut st, 512u64) else { assert false
+ return }
+            let _ = guest_wr_u32(si, 88u32)
+            let _ = guest_wr_u32(si + 80u64, 128u32)
+            let .Some(q_lo) = alloc_guest_cstr(mut st, "game!alpha") else { assert false
+ return }
+            assert sym_from_name(mut st, CURRENT_PROCESS_HANDLE, q_lo, si) == WIN32_TRUE
+            assert guest_rd_u64(si + 56u64) == .Some(0x1_4000_1000u64)
+            assert sym_next(mut st, CURRENT_PROCESS_HANDLE, si) == WIN32_TRUE
+            assert guest_rd_u64(si + 56u64) == .Some(0x1_4000_1100u64)
+            assert sym_prev(mut st, CURRENT_PROCESS_HANDLE, si) == WIN32_TRUE
+            assert guest_rd_u64(si + 56u64) == .Some(0x1_4000_1000u64)
+            assert sym_prev(mut st, CURRENT_PROCESS_HANDLE, si) == WIN32_FALSE
+            assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+            // Enumeration callbacks & SymSearch.
+            let _ = guest_wr_u64(cfg + 0u64, 0u64)
+            assert sym_enum_symbols(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, 0u64, 0x2000u64, 0x42u64) == WIN32_TRUE
+            assert (guest_rd_u64(cfg + 0u64) ?? 0u64) == 2u64
+            assert sym_search(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, 0u32, 0u32, 0u64, 0u64, 0x2000u64, 0u64, 0u32) == WIN32_FALSE
+            assert sym_search(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, 0u32, 0u32, 0u64, 0x1_4000_1000u64, 0x2000u64, 0u64, SYMSEARCH_GLOBALSONLY) == WIN32_TRUE
+            assert (guest_rd_u64(cfg + 0u64) ?? 0u64) == 3u64
+            assert sym_enumerate_modules_64(mut st, CURRENT_PROCESS_HANDLE, 0x2000u64, 0u64) == WIN32_TRUE
+            assert sym_enum_processes(st, 0x2000u64, 0u64) == WIN32_TRUE
+            assert enumerate_loaded_modules_64(mut st, CURRENT_PROCESS_HANDLE, 0x2000u64, 0u64) == WIN32_TRUE
+
+            assert sym_delete_symbol(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, n_alpha, 0x1_4000_1000u64, 0u32) == WIN32_TRUE
+            assert sym_delete_symbol(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, n_gamma, 0x1_4000_1000u64, 0u32) == WIN32_FALSE
+            free_guest(mut st, q_lo)
+            free_guest(mut st, n_alpha)
+            free_guest(mut st, n_beta)
+            free_guest(mut st, n_gamma)
+            free_guest(mut st, si)
+
+            // Source server stream + token lookup.
+            let srv_txt = "SRCSRV: ini ------------------------------------------------\nVERSION=1\nSRCSRV: variables ------------------------------------------\nMYVAR=%var2%\nSRCSRVTRG=C:\\cache\\%var2%\nSRCSRV: source files ---------------------------------------\nC:\\src\\a.c*rev42\nSRCSRV: end ------------------------------------------------\n"
+            let .Some(srv_va) = alloc_guest_cstr(mut st, srv_txt) else { assert false
+ return }
+            assert sym_add_source_stream(mut st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, 0u64, srv_va, srv_txt.len()) == WIN32_TRUE
+            let .Some(spec) = alloc_guest_cstr(mut st, "c:/src/a.c") else { assert false
+ return }
+            assert sym_get_source_file_token(st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, spec, out, out + 8u64) == WIN32_TRUE
+            let tok_va = guest_rd_u64(out) ?? 0u64
+            assert tok_va != 0u64
+            let .Some(vk) = alloc_guest_cstr(mut st, "MYVAR") else { assert false
+ return }
+            assert sym_get_source_var_from_token(st, CURRENT_PROCESS_HANDLE, tok_va, 0u64, vk, out + 16u64, 64u32) == WIN32_TRUE
+            assert t_read_cstr(out + 16u64) == "rev42"
+            free_guest(mut st, vk)
+            free_guest(mut st, spec)
+            free_guest(mut st, srv_va)
+
+            // MiniDumpWriteDump -> MiniDumpReadDumpStream round-trip.
+            let _ = guest_wr_u64(cfg + 56u64, 0u64)
+            assert mini_dump_write_dump(st, CURRENT_PROCESS_HANDLE, 4242u32, 0x777u64, 0u32, 0u64, 0u64, 0u64) == WIN32_TRUE
+            let dlen = guest_rd_u64(cfg + 56u64) ?? 0u64
+            assert dlen >= 32u64
+            assert mini_dump_read_dump_stream(dump_buf, MINIDUMP_MISC_INFO_STREAM, 0u64, out, out + 8u64) == WIN32_TRUE
+            let misc_va = guest_rd_u64(out) ?? 0u64
+            assert guest_rd_u32(out + 8u64) == .Some(24u32)
+            assert guest_rd_u32(misc_va + 8u64) == .Some(4242u32)
+
+            // DbgHelpCreateUserDump rejects null callback and writes USERDU64 header with callback.
+            let .Some(dmp_name) = alloc_guest_cstr(mut st, "C:\\work\\out.dmp") else { assert false
+ return }
+            assert dbghelp_create_user_dump(mut st, dmp_name, 0u64, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let .Some(de_buf) = alloc_guest_zero(mut st, UD_DEBUG_EVENT_SIZE) else { assert false
+ return }
+            assert dbghelp_create_user_dump(mut st, dmp_name, 0x3000u64, de_buf) == WIN32_TRUE
+            assert guest_rd_u8(dump_buf + 0u64) == .Some(0x55u8)
+            assert guest_rd_u8(dump_buf + 6u64) == .Some(0x36u8)
+            assert guest_rd_u8(dump_buf + 7u64) == .Some(0x34u8)
+            free_guest(mut st, de_buf)
+            free_guest(mut st, dmp_name)
+
+            // SymGetModuleInfoW64 sanity.
+            let .Some(miw) = alloc_guest_zero(mut st, 3264u64) else { assert false
+ return }
+            let _ = guest_wr_u32(miw, 3264u32)
+            assert sym_get_module_info_w64(st, CURRENT_PROCESS_HANDLE, 0x1_4000_0000u64, miw) == WIN32_TRUE
+            assert t_read_wstr(miw + 36u64) == "game"
+            free_guest(mut st, miw)
+
+            free_guest(mut st, out)
+            assert sym_cleanup(mut st, CURRENT_PROCESS_HANDLE) == WIN32_TRUE
+        }
+        free_guest(mut st, dump_buf)
+        free_guest(mut st, cfg)
+        st.destroy()
+    }
+}
+
+test "StackWalk64, StackWalkEx, and SymGetUnwindInfo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else { assert false
+ return }
+        let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else { assert false
+ return }
+        let .Some(mem) = alloc_guest_zero(mut st, 4096u64) else { assert false
+ return }
+        // Build a 1-entry raw RUNTIME_FUNCTION + UNWIND_INFO (UWOP_ALLOC_SMALL 0x28).
+        let img_base = mem
+        let code_va = mem + 0x100u64
+        let unw_va = mem + 0x200u64
+        let rf_va = mem + 0x220u64
+        // UNWIND_INFO: version=1, flags=0, prolog=4, count=1, frame_reg=0; code: off=4, op=ALLOC_SMALL (2), info=4 -> (4+1)*8=40.
+        let _ = guest_wr_u8(unw_va + 0u64, 0x01u8)
+        let _ = guest_wr_u8(unw_va + 1u64, 0x04u8)
+        let _ = guest_wr_u8(unw_va + 2u64, 0x01u8)
+        let _ = guest_wr_u8(unw_va + 3u64, 0x00u8)
+        let _ = guest_wr_u8(unw_va + 4u64, 0x04u8)
+        let _ = guest_wr_u8(unw_va + 5u64, 0x42u8)
+        let _ = guest_wr_u16(unw_va + 6u64, 0u16)
+        // RUNTIME_FUNCTION at rf_va: [0x100, 0x140) -> unwind 0x200.
+        let _ = guest_wr_u32(rf_va + 0u64, 0x100u32)
+        let _ = guest_wr_u32(rf_va + 4u64, 0x140u32)
+        let _ = guest_wr_u32(rf_va + 8u64, 0x200u32)
+        assert st.function_tables.add_function_table(rf_va, 1u32, img_base)
+
+        let stack_va = mem + 0x800u64
+        let _ = guest_wr_u64(stack_va + 40u64, 0x1_4000_2000u64)
+        let _ = guest_wr_u64(stack_va + 48u64, 0u64)
+
+        let .Some(sf_va) = alloc_guest_zero(mut st, 272u64) else { assert false
+ return }
+        let .Some(ctx_va) = alloc_guest_zero(mut st, win32_abi_core.CONTEXT_SIZE) else { assert false
+ return }
+        let .Some(ubuf) = alloc_guest_zero(mut st, 64u64) else { assert false
+ return }
+        provide { MockDbgHost(cfg) } {
+            assert sym_initialize(mut st, CURRENT_PROCESS_HANDLE, 0u64, WIN32_FALSE) == WIN32_TRUE
+            assert sym_load_module_64(mut st, CURRENT_PROCESS_HANDLE, 0u64, 0u64, 0u64, img_base, 0x1000u32) == img_base
+            assert sym_function_table_access_64(st, CURRENT_PROCESS_HANDLE, code_va + 0x10u64) == rf_va
+            assert sym_get_unwind_info(st, CURRENT_PROCESS_HANDLE, code_va + 0x10u64, 0u64, ubuf) == WIN32_TRUE
+            assert guest_rd_u32(ubuf) == .Some(8u32)
+            assert sym_get_unwind_info(st, CURRENT_PROCESS_HANDLE, code_va + 0x10u64, ubuf + 8u64, ubuf) == WIN32_TRUE
+            assert guest_rd_u8(ubuf + 8u64) == .Some(0x01u8)
+
+            // StackWalkEx rejects bad size and nonzero flags.
+            assert stack_walk_ex(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, 0u64, 0u64, 0u64, 0u32) == WIN32_FALSE
+            let _ = guest_wr_u32(sf_va + 264u64, 272u32)
+            assert stack_walk_ex(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, 0u64, 0u64, 0u64, 1u32) == WIN32_FALSE
+
+            // Initialize frame PC = code_va + 0x10, RSP = stack_va.
+            let _ = guest_wr_u64(sf_va + 0u64, code_va + 0x10u64)
+            let _ = guest_wr_u32(sf_va + 12u64, ADDR_MODE_FLAT)
+            let _ = guest_wr_u64(sf_va + 48u64, stack_va)
+            let _ = guest_wr_u32(sf_va + 60u64, ADDR_MODE_FLAT)
+            let _ = guest_wr_u64(ctx_va + win32_abi_core.CTX_OFF_RIP, code_va + 0x10u64)
+            let _ = guest_wr_u64(ctx_va + win32_abi_core.CTX_OFF_RSP, stack_va)
+
+            let default_ft = DISPATCH_BASE + 72u64 * 16u64
+            let default_mb = DISPATCH_BASE + 90u64 * 16u64
+            assert stack_walk_ex(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, default_ft, default_mb, 0u64, 0u32) == WIN32_TRUE
+            assert guest_rd_u64(sf_va + 0u64) == .Some(code_va + 0x10u64)
+            assert guest_rd_u64(sf_va + 16u64) == .Some(0x1_4000_2000u64)
+            assert guest_rd_u32(sf_va + 268u64) == .Some(INLINE_CTX_REGULAR)
+            assert stack_walk_ex(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, default_ft, default_mb, 0u64, 0u32) == WIN32_TRUE
+            assert guest_rd_u64(sf_va + 0u64) == .Some(0x1_4000_2000u64)
+            assert stack_walk_ex(mut st, IMAGE_FILE_MACHINE_AMD64, CURRENT_PROCESS_HANDLE, 0u64, sf_va, ctx_va, 0u64, default_ft, default_mb, 0u64, 0u32) == WIN32_FALSE
+
+            // Real-mode address translation (mode = 2): seg=0x100, off=0x20 -> 0x1020.
+            let lin = try sw_linear_addr(mut st, CURRENT_PROCESS_HANDLE, 0u64, Address64 { offset: 0x20u64, segment: 0x100u16, mode: 2u32 }, 0u64)
+            assert lin == .Ok(flat_addr(0x1020u64))
+        }
+        free_guest(mut st, ubuf)
+        free_guest(mut st, ctx_va)
+        free_guest(mut st, sf_va)
+        free_guest(mut st, mem)
+        free_guest(mut st, cfg)
+        st.destroy()
+    }
+}

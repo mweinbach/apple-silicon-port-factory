@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/retail51.rs.
+// Guest-local `SymGetOmapBlockBase` and `DbgHelpCreateUserDump{,W}` (`USERDU64`).
+// ABI verified against public WinSDK DbgHelp.h and Wine 12.0-rc2 dbghelp.spec.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `SymGetOmapBlockBase`, `DbgHelpCreateUserDump`, and `DbgHelpCreateUserDumpW`.
+namespace win32_dbghelp_ext
+
+priv const R51_MAX_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const R51_MAX_OMAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const R51_MAX_DEBUG_DIR: u64 = 64u64 * 28u64
+priv const R51_MAX_RECORDS: u32 = 65_536u32
+priv const R51_MAX_REC_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const R51_MAX_TOTAL_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+priv const UD_HDR_SIZE: u64 = 0x60u64
+priv const UD_DEBUG_EVENT_SIZE: u64 = 0xB0u64
+priv const UD_MEM_REGION_SIZE: u64 = 0x30u64
+priv const UD_THREAD_STATE_SIZE: u64 = 0x50u64
+priv const UD_MOD_HDR_SIZE: u64 = 0x10u64
+
+priv const UD_CB_MEMORY_REGION: u32 = 2u32
+priv const UD_CB_THREAD_CONTEXT: u32 = 3u32
+priv const UD_CB_MODULE: u32 = 4u32
+priv const UD_CB_MEMORY_DATA: u32 = 5u32
+priv const UD_CB_DEBUG_EVENT: u32 = 6u32
+priv const UD_CB_THREAD_STATE: u32 = 7u32
+priv const UD_CB_FILE_HANDLE: u32 = 8u32
+
+// ---------------------------------------------------------------------------
+// SymGetOmapBlockBase
+// ---------------------------------------------------------------------------
+
+priv fn parse_omap_rvas(bytes: [u8]) -> Vec<u32> fails { DbgErr } {
+    if bytes.is_empty() || bytes.len() > R51_MAX_OMAP_BYTES || (bytes.len() % 8u64) != 0u64 {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    let count = bytes.len() / 8u64
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let has_prev = false
+    let prev = 0u32
+    for i in 0u64..count {
+        let rva = rd_u32(bytes, i * 8u64) ?? 0u32
+        if has_prev && rva <= prev { fail dbg_err(ERROR_INVALID_DATA) }
+        has_prev = true
+        prev = rva
+        out.push(rva)
+    }
+    out
+}
+
+priv fn parse_pdb_omap_to_src(
+    bytes: [u8],
+    expect_id: bool,
+    want_guid: [u8; 16],
+    want_age: u32,
+) -> Option<Vec<u32>> fails { DbgErr } {
+    let .Some(msf) = msf_parse(bytes) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(info) = msf_read_stream(bytes, msf, 1u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(dbi) = msf_read_stream(bytes, msf, 3u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if info.len() < 28u64 || dbi.len() < 64u64 { fail dbg_err(ERROR_INVALID_DATA) }
+    if rd_u32(info, 0u64) != .Some(PDB_INFO_VERSION)
+        || rd_u32(dbi, 0u64) != .Some(std.u32.MAX)
+        || rd_u32(dbi, 4u64) != .Some(DBI_VERSION_HEADER)
+    {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    if expect_id {
+        let .Some(age) = rd_u32(dbi, 8u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(g) = read_guid16(info, 12u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+        if !guid16_eq(g, want_guid) || age != want_age { return .None }
+    }
+    let start = 64u64
+    let fields: [u64; 6] = [24u64, 28u64, 32u64, 36u64, 40u64, 52u64]
+    for f in fields {
+        let .Some(len) = rd_u32(dbi, f) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(next) = checked_add64(start, len.to_u64()) else { fail dbg_err(ERROR_INVALID_DATA) }
+        start = next
+    }
+    let .Some(opt_len_u32) = rd_u32(dbi, 48u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let opt_len = opt_len_u32.to_u64()
+    if opt_len == 0u64 { return .None }
+    let .Some(opt_end) = checked_add64(start, opt_len) else { fail dbg_err(ERROR_INVALID_DATA) }
+    if opt_end > dbi.len() || (opt_len % 2u64) != 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(sidx) = rd_u16(dbi, start + 6u64) else { return .None }
+    if sidx == 0u16 || sidx == NO_STREAM { return .None }
+    if sidx < 4u16 || sidx.to_u64() >= msf.streams.len() { fail dbg_err(ERROR_INVALID_DATA) }
+    if msf.streams[sidx.to_u64()].size > R51_MAX_OMAP_BYTES { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(raw) = msf_read_stream(bytes, msf, sidx.to_u64()) else { fail dbg_err(ERROR_INVALID_DATA) }
+    .Some(parse_omap_rvas(raw)?)
+}
+
+priv fn r51_parent_dir(p: str) -> Option<str> {
+    let .Some(idx) = str_rfind_sep(p) else { return .None }
+    if idx == 2u64 && p.len() >= 2u64 && p.byte(1u64) == 0x3Au8 {
+        .Some(str_slice(p, 0u64, idx + 1u64))
+    } else if idx > 0u64 {
+        .Some(str_slice(p, 0u64, idx))
+    } else {
+        .None
+    }
+}
+
+priv fn r51_extract_rsds(blob: [u8]) -> Option<([u8; 16], u32, str)> {
+    if blob.len() < 25u64 || !slice_eq_str(blob, 0u64, "RSDS") { return .None }
+    let .Some(g) = read_guid16(blob, 4u64) else { return .None }
+    let .Some(age) = rd_u32(blob, 20u64) else { return .None }
+    let nul = blob.len()
+    let found = false
+    for i in 24u64..blob.len() {
+        if blob[i] == 0u8 {
+            nul = i
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    let .Some(text) = bytes_to_utf8_strict(copy_slice_range(blob, 24u64, nul)) else { return .None }
+    let leaf = path_basename(text)
+    if leaf.is_empty() || str_contains_byte(leaf, 0x25u8) || str_contains_byte(leaf, 0x3Bu8)
+        || (try local_component(leaf)).is_err()
+    {
+        return .None
+    }
+    .Some((g, age, move leaf))
+}
+
+priv fn resolve_file_pe_omap(
+    bytes: [u8],
+    image_path: str,
+    search_path: str,
+) -> Option<Vec<u32>> needs { DbghelpExtHost } fails { DbgErr } {
+    if bytes.len() < 0x40u64 || rd_u16(bytes, 0u64) != .Some(IMAGE_DOS_SIGNATURE) { return .None }
+    let lfanew = rd_i32(bytes, 0x3Cu64) ?? 0i32
+    if lfanew <= 0i32 || lfanew.to_u64() > MAX_LFANEW { return .None }
+    let nt = lfanew.to_u64()
+    if rd_u32(bytes, nt) != .Some(IMAGE_NT_SIGNATURE) { return .None }
+    let sec_cnt = (rd_u16(bytes, nt + 6u64) ?? 0u16).to_u64()
+    let opt_sz = (rd_u16(bytes, nt + 20u64) ?? 0u16).to_u64()
+    let .Some(opt) = checked_add64(nt, 24u64) else { return .None }
+    let .Some(secs) = checked_add64(opt, opt_sz) else { return .None }
+    if secs > bytes.len() { return .None }
+    let magic = rd_u16(bytes, opt) ?? 0u16
+    let (rva_off, dd_base) = if magic == 0x20Bu16 {
+        (108u64, 112u64)
+    } else if magic == 0x10Bu16 {
+        (92u64, 96u64)
+    } else {
+        return .None
+    }
+    let rva_cnt = (rd_u32(bytes, opt + rva_off) ?? 0u32).to_u64()
+    if rva_cnt <= 6u64 { return .None }
+    let dd_entry = opt + dd_base + 48u64
+    if dd_entry + 8u64 > secs { return .None }
+    let dbg_rva = (rd_u32(bytes, dd_entry) ?? 0u32).to_u64()
+    let dbg_sz = (rd_u32(bytes, dd_entry + 4u64) ?? 0u32).to_u64()
+    if dbg_rva == 0u64 || dbg_sz == 0u64 { return .None }
+    if dbg_sz > R51_MAX_DEBUG_DIR || (dbg_sz % 28u64) != 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+    // Locate debug directory in raw section data.
+    let dir_off = 0u64
+    let found_dir = false
+    for i in 0u64..sec_cnt {
+        let sh = secs + i * 40u64
+        if sh + 40u64 > bytes.len() { break }
+        let vs = (rd_u32(bytes, sh + 8u64) ?? 0u32).to_u64()
+        let va = (rd_u32(bytes, sh + 12u64) ?? 0u32).to_u64()
+        let rs = (rd_u32(bytes, sh + 16u64) ?? 0u32).to_u64()
+        let rp = (rd_u32(bytes, sh + 20u64) ?? 0u32).to_u64()
+        let span = max64(vs, rs)
+        if dbg_rva >= va && dbg_rva + dbg_sz <= va + span {
+            let delta = dbg_rva - va
+            if delta + dbg_sz <= rs && rp + delta + dbg_sz <= bytes.len() {
+                dir_off = rp + delta
+                found_dir = true
+            }
+            break
+        }
+    }
+    if !found_dir { fail dbg_err(ERROR_INVALID_DATA) }
+    let has_rsds = false
+    let rsds_guid = [0u8; 16]
+    let rsds_age = 0u32
+    let rsds_leaf = ""
+    let count = dbg_sz / 28u64
+    for i in 0u64..count {
+        let e = dir_off + i * 28u64
+        let kind = rd_u32(bytes, e + 12u64) ?? 0u32
+        let dsz = (rd_u32(bytes, e + 16u64) ?? 0u32).to_u64()
+        let rp = (rd_u32(bytes, e + 24u64) ?? 0u32).to_u64()
+        if kind == IMAGE_DEBUG_TYPE_OMAP_TO_SRC && dsz != 0u64 {
+            let .Some(end) = checked_add64(rp, dsz) else { fail dbg_err(ERROR_INVALID_DATA) }
+            if end > bytes.len() { fail dbg_err(ERROR_INVALID_DATA) }
+            return .Some(parse_omap_rvas(copy_slice_range(bytes, rp, end))?)
+        }
+        if kind == IMAGE_DEBUG_TYPE_CODEVIEW && dsz >= 25u64 && !has_rsds {
+            if checked_add64(rp, dsz) is .Some(end) && end <= bytes.len() {
+                if r51_extract_rsds(copy_slice_range(bytes, rp, end)) is .Some((g, age, leaf)) {
+                    has_rsds = true
+                    rsds_guid = g
+                    rsds_age = age
+                    rsds_leaf = move leaf
+                }
+            }
+        }
+    }
+    if !has_rsds { return .None }
+    let dirs: Vec<str> = []
+    if r51_parent_dir(image_path) is .Some(p) { dirs.push(move p) }
+    for d in str_split_byte(search_path, 0x3Bu8) {
+        if !d.is_empty() { dirs.push(d.clone()) }
+    }
+    for d in dirs {
+        let cand = path_join_win(d, rsds_leaf)
+        let res = DbghelpExtHost.fs_read_limited(cand, R51_MAX_IMAGE_BYTES)
+        if res.err != ERROR_SUCCESS || !msf7_magic_matches(res.bytes) { continue }
+        if parse_pdb_omap_to_src(res.bytes, true, rsds_guid, rsds_age)? is .Some(entries) {
+            return .Some(move entries)
+        }
+    }
+    .None
+}
+
+priv fn resolve_memory_pe_omap(
+    base: u64,
+    size: u32,
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(dos) = safe_read_vec(base, 0x40u64) else { return .None }
+    if rd_u16(dos, 0u64) != .Some(IMAGE_DOS_SIGNATURE) { return .None }
+    let lfanew = rd_i32(dos, 0x3Cu64) ?? 0i32
+    if lfanew <= 0i32 || lfanew.to_u64() > MAX_LFANEW { return .None }
+    let .Some(nt_va) = checked_add64(base, lfanew.to_u64()) else { return .None }
+    let .Some(coff) = safe_read_vec(nt_va, 24u64) else { return .None }
+    if rd_u32(coff, 0u64) != .Some(IMAGE_NT_SIGNATURE) { return .None }
+    let opt_sz = (rd_u16(coff, 20u64) ?? 0u16).to_u64()
+    if opt_sz < 160u64 || opt_sz > 240u64 { return .None }
+    let .Some(opt) = safe_read_vec(nt_va + 24u64, opt_sz) else { return .None }
+    let magic = rd_u16(opt, 0u64) ?? 0u16
+    let (rva_off, dd_base) = if magic == 0x20Bu16 {
+        (108u64, 112u64)
+    } else if magic == 0x10Bu16 {
+        (92u64, 96u64)
+    } else {
+        return .None
+    }
+    let .Some(rva_cnt) = rd_u32(opt, rva_off) else { return .None }
+    if rva_cnt <= 6u32 { return .None }
+    let dd_off = dd_base + 48u64
+    if dd_off + 8u64 > opt_sz { return .None }
+    let dbg_rva = (rd_u32(opt, dd_off) ?? 0u32).to_u64()
+    let dbg_sz = (rd_u32(opt, dd_off + 4u64) ?? 0u32).to_u64()
+    if dbg_rva == 0u64 || dbg_sz == 0u64 { return .None }
+    let img_limit = if size != 0u32 { size.to_u64() } else { (rd_u32(opt, 56u64) ?? 0u32).to_u64() }
+    if dbg_sz > R51_MAX_DEBUG_DIR || (dbg_sz % 28u64) != 0u64
+        || (img_limit != 0u64 && dbg_rva + dbg_sz > img_limit)
+    {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    let .Some(dir_va) = checked_add64(base, dbg_rva) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(dir) = safe_read_vec(dir_va, dbg_sz) else { fail dbg_err(ERROR_INVALID_DATA) }
+    let count = dbg_sz / 28u64
+    for i in 0u64..count {
+        let e = i * 28u64
+        let kind = rd_u32(dir, e + 12u64) ?? 0u32
+        let dsz = (rd_u32(dir, e + 16u64) ?? 0u32).to_u64()
+        let drva = (rd_u32(dir, e + 20u64) ?? 0u32).to_u64()
+        if kind == IMAGE_DEBUG_TYPE_OMAP_TO_SRC && dsz != 0u64 {
+            if drva == 0u64 || dsz > R51_MAX_OMAP_BYTES || (dsz % 8u64) != 0u64
+                || (img_limit != 0u64 && drva + dsz > img_limit)
+            {
+                fail dbg_err(ERROR_INVALID_DATA)
+            }
+            let .Some(data_va) = checked_add64(base, drva) else { fail dbg_err(ERROR_INVALID_DATA) }
+            let .Some(raw) = safe_read_vec(data_va, dsz) else { fail dbg_err(ERROR_INVALID_DATA) }
+            return .Some(parse_omap_rvas(raw)?)
+        }
+    }
+    .None
+}
+
+priv fn sym_get_omap_block_base_impl(
+    st: DbghelpExtState,
+    process: u64,
+    addr: u64,
+    out_va: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 || is_inaccessible(out_va, 8u64, true) {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], addr) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sidx].modules[midx].clone()
+    let search_path = st.sessions[sidx].search_path.clone()
+    let is_virtual = false
+    let is_offline = false
+    if st.sessions[sidx].records.get_view(module.base) is .Some(store) {
+        if store.info is .Some(info) {
+            is_offline = true
+            is_virtual = info.sym_type == SYM_TYPE_VIRTUAL
+        }
+    }
+    let omap: Option<Vec<u32>> = if is_virtual {
+        .None
+    } else {
+        let from_file: Option<Vec<u8>> = if !module.image_name.is_empty() {
+            let r = DbghelpExtHost.fs_read_limited(module.image_name, R51_MAX_IMAGE_BYTES)
+            if r.err == ERROR_SUCCESS { .Some(move r.bytes) } else { .None }
+        } else {
+            .None
+        }
+        match from_file {
+            .Some(bytes) => {
+                if msf7_magic_matches(bytes) {
+                    parse_pdb_omap_to_src(bytes, false, [0u8; 16], 0u32)?
+                } else {
+                    resolve_file_pe_omap(bytes, module.image_name, search_path)?
+                }
+            }
+            .None => {
+                if !is_offline && module.base != 0u64 {
+                    resolve_memory_pe_omap(module.base, module.size)?
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    let block_base = match omap {
+        .None => {
+            if addr == 0u64 { fail dbg_err(ERROR_NOT_FOUND) }
+            addr
+        }
+        .Some(entries) => {
+            let .Some(delta) = checked_sub64(addr, module.base) else { fail dbg_err(ERROR_NOT_FOUND) }
+            if delta > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_NOT_FOUND) }
+            let pos = part_point_u32_le(entries, delta.to_u32())
+            if pos == 0u64 { fail dbg_err(ERROR_NOT_FOUND) }
+            let .Some(bb) = checked_add64(module.base, entries[pos - 1u64].to_u64()) else {
+                fail dbg_err(ERROR_NOT_FOUND)
+            }
+            if bb == 0u64 { fail dbg_err(ERROR_NOT_FOUND) }
+            bb
+        }
+    }
+    let _ = guest_wr_u64(out_va, block_base)
+}
+
+pub fn sym_get_omap_block_base(st: DbghelpExtState, p: u64, addr: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_omap_block_base_impl(st, p, addr, out))
+}
+
+// ---------------------------------------------------------------------------
+// DbgHelpCreateUserDump / DbgHelpCreateUserDumpW (`USERDU64`)
+// ---------------------------------------------------------------------------
+
+priv fn ud_write_all(h_file: u64, data: [u8], mut total: u64) needs { DbghelpExtHost } fails { DbgErr } {
+    let .Some(next) = checked_add64(total, data.len()) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    if next > R51_MAX_TOTAL_BYTES { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    total = next
+    let off = 0u64
+    while off < data.len() {
+        let chunk = copy_slice_range(data, off, min64(off + 0x1000_0000u64, data.len()))
+        let res = DbghelpExtHost.fs_write_handle(h_file, chunk)
+        if res.err != ERROR_SUCCESS {
+            fail dbg_err(if res.err != 0u32 { res.err } else { ERROR_WRITE_FAULT })
+        }
+        if res.written.to_u64() != chunk.len() { fail dbg_err(ERROR_WRITE_FAULT) }
+        off += res.written.to_u64()
+    }
+}
+
+priv fn ud_file_pos(h_file: u64) -> u64 needs { DbghelpExtHost } fails { DbgErr } {
+    let res = DbghelpExtHost.fs_seek_handle(h_file, 0i64, FILE_CURRENT)
+    if res.err != ERROR_SUCCESS { fail dbg_err(res.err) }
+    res.value
+}
+
+priv fn ud_copy_guest(
+    ptr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if len == 0u64 { return [] }
+    if ptr == 0u64 || len > R51_MAX_REC_BYTES || is_inaccessible(ptr, len, false) {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(b) = guest_read_vec(ptr, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    b
+}
+
+priv fn ud_invoke(
+    callback: u64,
+    data_type: u32,
+    slot_va: u64,
+    init_data: u64,
+    user_data: u64,
+) -> (bool, u64, u32) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u64(slot_va, init_data)
+    let _ = guest_wr_u32(slot_va + 8u64, 0u32)
+    let .Some(ret) = call_guest8(
+        callback, data_type.to_u64(), slot_va, slot_va + 8u64, user_data,
+        0u64, 0u64, 0u64, 0u64,
+    ) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let p_data = guest_rd_u64(slot_va) ?? 0u64
+    let cb_len = guest_rd_u32(slot_va + 8u64) ?? 0u32
+    (low_u32(ret).cast_signed() != WIN32_FALSE, p_data, cb_len)
+}
+
+priv fn ud_version_block(v: HostOsVersion) -> Vec<u8> {
+    let sp = if v.csd.is_empty() { "none" } else { v.csd.clone() }
+    let os_ver = "${v.major}.${v.minor}"
+    let build = "${v.build}"
+    let entries: [str; 8] = [
+        "DRW: OS version"
+        os_ver
+        "DRW: build"
+        build
+        "CRASH: OS SP"
+        sp
+        "CRASH: Hotfixes"
+        "none"
+    ]
+    let out = std.bytes.Bytes.new()
+    for item in entries {
+        for u in win32_rt_base.utf8_to_utf16_units(item) { out.push_u16_le(u) }
+        out.push_u16_le(0u16)
+    }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ud_write_body(
+    h_file: u64,
+    callback: u64,
+    user_data: u64,
+    slot_va: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let total = 0u64
+    let thread_count = 0u32
+    let module_count = 0u32
+    let mem_region_count = 0u32
+
+    ud_write_all(h_file, alloc_zero_vec_u8(UD_HDR_SIZE), mut total)?
+
+    let debug_event_off = ud_file_pos(h_file)?
+    let (_, de_ptr, _) = ud_invoke(callback, UD_CB_DEBUG_EVENT, slot_va, 0u64, user_data)?
+    ud_write_all(h_file, ud_copy_guest(de_ptr, UD_DEBUG_EVENT_SIZE)?, mut total)?
+
+    let mem_region_off = ud_file_pos(h_file)?
+    while true {
+        let (ok, ptr, _) = ud_invoke(callback, UD_CB_MEMORY_REGION, slot_va, 0u64, user_data)?
+        if !ok { break }
+        if mem_region_count >= R51_MAX_RECORDS { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        mem_region_count += 1u32
+        ud_write_all(h_file, ud_copy_guest(ptr, UD_MEM_REGION_SIZE)?, mut total)?
+    }
+
+    let thread_off = ud_file_pos(h_file)?
+    while true {
+        let (ok, ptr, clen) = ud_invoke(callback, UD_CB_THREAD_CONTEXT, slot_va, 0u64, user_data)?
+        if !ok { break }
+        ud_write_all(h_file, ud_copy_guest(ptr, clen.to_u64())?, mut total)?
+        if thread_count >= R51_MAX_RECORDS { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        thread_count += 1u32
+    }
+
+    let thread_state_off = ud_file_pos(h_file)?
+    while true {
+        let (ok, ptr, _) = ud_invoke(callback, UD_CB_THREAD_STATE, slot_va, 0u64, user_data)?
+        if !ok { break }
+        ud_write_all(h_file, ud_copy_guest(ptr, UD_THREAD_STATE_SIZE)?, mut total)?
+    }
+
+    let module_off = ud_file_pos(h_file)?
+    while true {
+        let (ok, ptr, _) = ud_invoke(callback, UD_CB_MODULE, slot_va, 0u64, user_data)?
+        if !ok { break }
+        let mhdr = ud_copy_guest(ptr, UD_MOD_HDR_SIZE)?
+        let .Some(nlen) = rd_u32(mhdr, 0x0Cu64) else { fail dbg_err(ERROR_INVALID_DATA) }
+        let .Some(mtotal) = checked_add64(UD_MOD_HDR_SIZE, nlen.to_u64()) else {
+            fail dbg_err(ERROR_INVALID_PARAMETER)
+        }
+        ud_write_all(h_file, ud_copy_guest(ptr, mtotal)?, mut total)?
+        if module_count >= R51_MAX_RECORDS { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        module_count += 1u32
+    }
+
+    let data_off = ud_file_pos(h_file)?
+    while true {
+        let (ok, ptr, clen) = ud_invoke(callback, UD_CB_MEMORY_DATA, slot_va, 0u64, user_data)?
+        if !ok { break }
+        ud_write_all(h_file, ud_copy_guest(ptr, clen.to_u64())?, mut total)?
+    }
+
+    let ver_off = ud_file_pos(h_file)?
+    let .Some(osvi) = DbghelpExtHost.get_version_info() else { fail dbg_err(ERROR_GEN_FAILURE) }
+    ud_write_all(h_file, ud_version_block(osvi), mut total)?
+
+    let seek_res = DbghelpExtHost.fs_seek_handle(h_file, 0i64, FILE_BEGIN)
+    if seek_res.err != ERROR_SUCCESS { fail dbg_err(seek_res.err) }
+    let hdr = std.bytes.Bytes.with_capacity(UD_HDR_SIZE)
+    hdr.push_str("USERDU64")
+    hdr.push_u32_le(osvi.major)
+    hdr.push_u32_le(((osvi.build & 0xFFFFu32) << 16u32) | (osvi.minor & 0xFFFFu32))
+    hdr.push_u32_le(IMAGE_FILE_MACHINE_AMD64)
+    hdr.push_u32_le(thread_count)
+    hdr.push_u32_le(module_count)
+    hdr.push_u32_le(mem_region_count)
+    hdr.push_u64_le(thread_off)
+    hdr.push_u64_le(module_off)
+    hdr.push_u64_le(data_off)
+    hdr.push_u64_le(mem_region_off)
+    hdr.push_u64_le(debug_event_off)
+    hdr.push_u64_le(thread_state_off)
+    hdr.push_u64_le(ver_off)
+    hdr.push_u64_le(0u64)
+    let hdr_total = 0u64
+    ud_write_all(h_file, std.bytes.Bytes.into_vec(move hdr), mut hdr_total)?
+}
+
+priv fn create_user_dump_impl(
+    mut st: DbghelpExtState,
+    file_va: u64,
+    callback: u64,
+    user_data: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !is_callable(callback) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(slot_va) = alloc_guest_zero(mut st, 16u64) else {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let h_file = 0u64
+    let owned_path: Option<str> = .None
+    if file_va == 0u64 {
+        match try ud_invoke(callback, UD_CB_FILE_HANDLE, slot_va, INVALID_HANDLE_VALUE, user_data) {
+            .Ok((_, h, _)) => {
+                if h == 0u64 || h == INVALID_HANDLE_VALUE {
+                    free_guest(mut st, slot_va)
+                    return fail_bool(ERROR_INVALID_HANDLE)
+                }
+                h_file = h
+            }
+            .Err(e) => {
+                free_guest(mut st, slot_va)
+                return fail_bool(e.code)
+            }
+        }
+    } else {
+        let open_res: Result<(u64, str), DbgErr> = try {
+            let raw = unit_input(file_va, wide)?
+            let full = absolute_local(raw)?
+            let .Some(split) = str_rfind_byte(full, 0x5Cu8) else { fail dbg_err(ERROR_PATH_NOT_FOUND) }
+            let parent = if split == 2u64 { str_slice(full, 0u64, 3u64) } else { str_slice(full, 0u64, split) }
+            if split + 1u64 >= full.len() { fail dbg_err(ERROR_INVALID_NAME) }
+            let _ = local_dir_check(parent)?
+            let cr = DbghelpExtHost.fs_create_new(full)
+            if cr.err != ERROR_SUCCESS || cr.handle == 0u64 || cr.handle == INVALID_HANDLE_VALUE {
+                fail dbg_err(if cr.err != ERROR_SUCCESS { cr.err } else { ERROR_ACCESS_DENIED })
+            }
+            (cr.handle, move full)
+        }
+        match open_res {
+            .Ok((h, full)) => {
+                h_file = h
+                owned_path = .Some(move full)
+            }
+            .Err(e) => {
+                free_guest(mut st, slot_va)
+                return fail_bool(e.code)
+            }
+        }
+    }
+    let body_res = try ud_write_body(h_file, callback, user_data, slot_va)
+    free_guest(mut st, slot_va)
+    match body_res {
+        .Ok(_) => {
+            if owned_path.is_some() { let _ = DbghelpExtHost.fs_close_handle(h_file) }
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            if owned_path is .Some(full) {
+                let _ = DbghelpExtHost.fs_close_handle(h_file)
+                let _ = DbghelpExtHost.fs_delete_file(full)
+            }
+            fail_bool(e.code)
+        }
+    }
+}
+
+pub fn dbghelp_create_user_dump(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    create_user_dump_impl(mut st, f, cb, ud, false)
+}
+pub fn dbghelp_create_user_dump_w(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    create_user_dump_impl(mut st, f, cb, ud, true)
+}

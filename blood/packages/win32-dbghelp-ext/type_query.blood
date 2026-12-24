@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/type_info.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{pdb.c,type.c} and
+// include/{wine/mscvpdb.h,cvconst.h,dbghelp.h}).
+// Copyright 1996-1997 Eric Youngdale, 1999-2000 Ulrich Weigand,
+// 2004-2009 Eric Pouech and 2004-2025 Eric Pouech for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `SymGetTypeFromName{,W}`, `SymEnumTypes{,W}`, `SymEnumTypesByName{,W}`,
+/// `SymGetTypeInfo`, and `SymGetTypeInfoEx` backed by `TypeTable`.
+/// `TI_GET_SYMNAME` allocates via `DbghelpExtHost.local_alloc` (falling back
+/// to `DbghelpExtState`'s owned `GuestHeap`, tracked in `type_name_allocs` and
+/// releasable via `free_type_name`). Batch queries stage all cells before
+/// writing and free every staged name on failure.
+namespace win32_dbghelp_ext
+
+priv const TYPE_PARAMS_SIZE: u64 = 128u64
+priv const TYPE_PARAMS_SUMMARY_OFF: u64 = 88u64
+priv const MAX_BATCH_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const BATCH_CELL_BYTES: u64 = 40u64
+priv const MAX_BATCH_IDS: u64 = MAX_BATCH_BYTES / 4u64
+
+priv fn type_snapshot(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    filter: Option<str>,
+) -> Vec<(u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let mod_count = st.sessions[sidx].modules.len()
+    let found = false
+    let caches: Vec<(u64, u32)> = []
+    for i in 0u64..mod_count {
+        let m = st.sessions[sidx].modules[i].clone()
+        let matched = match filter {
+            .Some(mask) => line_module_match(st.sessions[sidx], m, mask, true)
+            .None => sym_module_contains(m, base)
+        }
+        if !matched { continue }
+        found = true
+        if session_line_cache_id(mut st, sidx, m.clone()) is .Some(cid) {
+            if st.line_caches[cid.to_u64()].live && st.line_caches[cid.to_u64()].cache.types.is_some() {
+                caches.push((m.base, cid))
+            }
+        }
+        if filter.is_none() { break }
+    }
+    if caches.is_empty() {
+        fail dbg_err(if found { ERROR_NOT_FOUND } else { ERROR_MOD_NOT_FOUND })
+    }
+    caches
+}
+
+priv fn take_cache_types(mut st: DbghelpExtState, cid: u32) -> TypeTable fails { DbgErr } {
+    let slot = cid.to_u64()
+    if slot >= st.line_caches.len() || !st.line_caches[slot].live { fail dbg_err(ERROR_NOT_FOUND) }
+    let taken = std.mem.replace(mut st.line_caches[slot].cache.types, .None)
+    let .Some(tbl) = taken else { fail dbg_err(ERROR_NOT_FOUND) }
+    tbl
+}
+
+priv fn put_cache_types(mut st: DbghelpExtState, cid: u32, move tbl: TypeTable) {
+    let slot = cid.to_u64()
+    if slot < st.line_caches.len() && st.line_caches[slot].live {
+        st.line_caches[slot].cache.types = .Some(move tbl)
+    }
+}
+
+priv fn type_read_name(
+    ptr: u64,
+    wide: bool,
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if ptr == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    unit_read(ptr, DEFAULT_MAX_STR_LEN, wide)?
+}
+
+priv struct TypeSymRecord {
+    id: u32
+    base: u64
+    tag: u32
+    size: u32
+    raw: Vec<u8>
+    unit_count: u64
+    wide: bool
+}
+
+priv fn type_sym_build(
+    mut tbl: TypeTable,
+    base: u64,
+    id: u32,
+    decl: TypeDecl,
+    wide: bool,
+) -> TypeSymRecord fails { DbgErr } {
+    let .Some(sz) = tt_length(mut tbl, id) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    if sz > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_ARITHMETIC_OVERFLOW) }
+    let (raw, unit_count) = unit_encode(decl.name, wide)
+    TypeSymRecord {
+        id, base, tag: type_decl_tag(decl), size: sz.to_u32(),
+        raw: move raw, unit_count, wide
+    }
+}
+
+priv fn type_sym_write(
+    rec: TypeSymRecord,
+    out: u64,
+    cap: u64,
+    enumerating: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let text_units = sat_sub64(rec.unit_count, 1u64)
+    let count = min64(text_units, sat_sub64(cap, 1u64))
+    let _ = guest_zero(out + 4u64, 76u64)
+    let _ = guest_wr_u32(out + 4u64, rec.id)
+    if !enumerating {
+        let _ = guest_wr_u32(out + 24u64, rec.id)
+    }
+    let _ = guest_wr_u32(out + 28u64, rec.size)
+    let _ = guest_wr_u64(out + 32u64, rec.base)
+    let _ = guest_wr_u32(out + 72u64, rec.tag)
+    let _ = guest_wr_u32(out + 76u64, text_units.to_u32())
+    if cap != 0u64 {
+        let w = if rec.wide { 2u64 } else { 1u64 }
+        let dst = out + SYMBOL_INFO_NAME_OFF
+        if count > 0u64 {
+            let _ = guest_write_bytes(dst, rec.raw[0u64..(count * w)])
+        }
+        if rec.wide {
+            let _ = guest_wr_u16(dst + count * 2u64, 0u16)
+        } else {
+            let _ = guest_wr_u8(dst + count, 0u8)
+        }
+    }
+}
+
+priv fn sym_get_type_from_name_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    name_va: u64,
+    out: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out == 0u64 || is_inaccessible(out, SYMBOL_INFO_SIZE, false) {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sz) = guest_rd_u32(out) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if sz.to_u64() < SYMBOL_INFO_SIZE { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let name = type_read_name(name_va, wide)?
+    let cap = (guest_rd_u32(out + 80u64) ?? 0u32).to_u64()
+    let ignore_case = (st.sym_options & SYMOPT_CASE_INSENSITIVE) != 0u32
+    let caches = type_snapshot(mut st, process, base, .None)?
+    let w = if wide { 2u64 } else { 1u64 }
+    for pair in caches {
+        let (mbase, cid) = pair
+        let tbl = take_cache_types(mut st, cid)?
+        let found = tt_find(mut tbl, name)
+        if found.is_none() && ignore_case {
+            let ids = tt_all_symbol_ids(tbl)
+            for id in ids {
+                if tt_symbol_decl(tbl, id) is .Some(d) {
+                    if same_text(d.name, name, true) {
+                        found = .Some((id, move d))
+                        break
+                    }
+                }
+            }
+        }
+        let build_res: Result<Option<TypeSymRecord>, DbgErr> = match found {
+            .Some((id, decl)) => match try type_sym_build(mut tbl, mbase, id, decl, wide) {
+                .Ok(r) => .Ok(.Some(move r))
+                .Err(e) => .Err(e)
+            }
+            .None => .Ok(.None)
+        }
+        put_cache_types(mut st, cid, move tbl)
+        match build_res {
+            .Err(e) => fail e
+            .Ok(.Some(rec)) => {
+                let name_bytes = checked_mul64(min64(cap, rec.unit_count), w) ?? std.u64.MAX
+                let total = max64(checked_add64(SYMBOL_INFO_NAME_OFF, name_bytes) ?? std.u64.MAX, SYMBOL_INFO_SIZE)
+                if is_inaccessible(out, total, true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+                type_sym_write(rec, out, cap, false)
+                return
+            }
+            .Ok(.None) => {}
+        }
+    }
+    fail dbg_err(ERROR_NOT_FOUND)
+}
+
+pub fn sym_get_type_from_name(
+    mut st: DbghelpExtState, process: u64, base: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_type_from_name_impl(mut st, process, base, name, out, false))
+}
+
+pub fn sym_get_type_from_name_w(
+    mut st: DbghelpExtState, process: u64, base: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_type_from_name_impl(mut st, process, base, name, out, true))
+}
+
+priv fn sym_enum_types_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    name_va: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let pattern = if name_va == 0u64 { "*" } else { type_read_name(name_va, wide)? }
+    let mod_filter: Option<str> = .None
+    let mask = pattern.clone()
+    if str_split_once_byte(pattern, 0x21u8) is .Some((m, rest)) {
+        if m.is_empty() && rest.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        if m.is_empty() {
+            mod_filter = .Some(move rest)
+            mask = "*"
+        } else {
+            mod_filter = .Some(move m)
+            mask = move rest
+        }
+    }
+    let ignore_case = (st.sym_options & SYMOPT_CASE_INSENSITIVE) != 0u32
+    let caches = type_snapshot(mut st, process, base, mod_filter)?
+    // Snapshot all matching records up front so reentrant unload/cleanup inside
+    // the guest callback cannot invalidate an active cache slot.
+    let records: Vec<TypeSymRecord> = []
+    for pair in caches {
+        let (mbase, cid) = pair
+        let tbl = take_cache_types(mut st, cid)?
+        let ids = tt_all_symbol_ids(tbl)
+        let err_opt: Option<DbgErr> = .None
+        for id in ids {
+            let .Some(decl) = tt_symbol_decl(tbl, id) else { continue }
+            if mask != "*" && !glob_str(decl.name, mask, ignore_case) { continue }
+            match try type_sym_build(mut tbl, mbase, id, decl, wide) {
+                .Ok(r) => records.push(move r)
+                .Err(e) => {
+                    err_opt = .Some(e)
+                    break
+                }
+            }
+        }
+        put_cache_types(mut st, cid, move tbl)
+        if err_opt is .Some(e) { fail e }
+    }
+    let w = if wide { 2u64 } else { 1u64 }
+    let buf_va = 0u64
+    let buf_cap = 0u64
+    let cb_err: Option<DbgErr> = .None
+    for rec in records {
+        let need = max64(SYMBOL_INFO_NAME_OFF + rec.unit_count * w, SYMBOL_INFO_SIZE)
+        if need > buf_cap {
+            free_guest(mut st, buf_va)
+            let .Some(nv) = alloc_guest_zero(mut st, need) else {
+                cb_err = .Some(dbg_err(ERROR_NOT_ENOUGH_MEMORY))
+                break
+            }
+            buf_va = nv
+            buf_cap = need
+        }
+        let _ = guest_wr_u32(buf_va, SYMBOL_INFO_SIZE.to_u32())
+        let _ = guest_wr_u32(buf_va + 80u64, rec.unit_count.to_u32())
+        let rec_sz = rec.size
+        type_sym_write(rec, buf_va, rec.unit_count, true)
+        if !is_callable(callback) {
+            cb_err = .Some(dbg_err(ERROR_INVALID_PARAMETER))
+            break
+        }
+        let .Some(ret) = call_guest8(callback, buf_va, rec_sz.to_u64(), context, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            cb_err = .Some(dbg_err(ERROR_NOT_SUPPORTED))
+            break
+        }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    free_guest(mut st, buf_va)
+    if cb_err is .Some(e) { fail e }
+}
+
+pub fn sym_enum_types(
+    mut st: DbghelpExtState, p: u64, b: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enum_types_impl(mut st, p, b, 0u64, cb, ctx, false))
+}
+
+pub fn sym_enum_types_w(
+    mut st: DbghelpExtState, p: u64, b: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enum_types_impl(mut st, p, b, 0u64, cb, ctx, true))
+}
+
+pub fn sym_enum_types_by_name(
+    mut st: DbghelpExtState, p: u64, b: u64, name: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enum_types_impl(mut st, p, b, name, cb, ctx, false))
+}
+
+pub fn sym_enum_types_by_name_w(
+    mut st: DbghelpExtState, p: u64, b: u64, name: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enum_types_impl(mut st, p, b, name, cb, ctx, true))
+}
+
+// ---------------------------------------------------------------------------
+// TI_* single and batch queries
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct StagedName {
+    ptr: u64
+    bytes: u64
+    from_host: bool
+}
+
+priv fn alloc_staged_name(
+    mut st: DbghelpExtState,
+    name: str,
+) -> StagedName needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(name)
+    let bytes = raw.len()
+    if DbghelpExtHost.local_alloc(bytes) is .Some(ptr) {
+        if ptr == 0u64 { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        if !guest_write_bytes(ptr, raw) {
+            let _ = DbghelpExtHost.local_free(ptr)
+            fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        return StagedName { ptr, bytes, from_host: true }
+    }
+    let .Some(ptr) = alloc_guest_bytes(mut st, raw) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    st.type_name_allocs.insert(ptr)
+    StagedName { ptr, bytes, from_host: false }
+}
+
+priv fn free_staged_name(
+    mut st: DbghelpExtState,
+    sn: StagedName,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if sn.ptr == 0u64 { return }
+    if sn.from_host {
+        let _ = DbghelpExtHost.local_free(sn.ptr)
+    } else {
+        st.type_name_allocs.remove(sn.ptr)
+        free_guest(mut st, sn.ptr)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TypeAnswer {
+    Dword(u32)
+    Qword(u64)
+    Name(StagedName)
+    Variant(CvNumber)
+}
+
+priv fn answer_size(a: TypeAnswer) -> u64 {
+    match a {
+        .Dword(_) => 4u64
+        .Qword(_) | .Name(_) => 8u64
+        .Variant(_) => 24u64
+    }
+}
+
+priv fn answer_write(a: TypeAnswer, out: u64) needs { port_guest_mem.GuestMemSys } {
+    match a {
+        .Dword(v) => { let _ = guest_wr_u32(out, v) }
+        .Qword(v) => { let _ = guest_wr_u64(out, v) }
+        .Name(sn) => { let _ = guest_wr_u64(out, sn.ptr) }
+        .Variant(num) => {
+            let _ = guest_zero(out, 24u64)
+            let _ = guest_wr_u16(out, num.vt)
+            let _ = guest_wr_u64(out + 8u64, num.bits)
+        }
+    }
+}
+
+priv fn answer_free(
+    mut st: DbghelpExtState,
+    a: TypeAnswer,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if a is .Name(sn) { free_staged_name(mut st, sn) }
+}
+
+priv fn tt_query(
+    mut st: DbghelpExtState,
+    mut tbl: TypeTable,
+    id_in: u32,
+    request: u32,
+) -> TypeAnswer needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let id = id_in
+    let view = tt_view(mut tbl, id)?
+    if view is .Nested { parent, ty, .. } {
+        if request == TI_GET_CLASSPARENTID || request == TI_GET_LEXICALPARENT {
+            return .Dword(parent)
+        }
+        if request == TI_GET_SYMINDEX { return .Dword(id) }
+        id = ty
+        view = tt_view(mut tbl, id)?
+    }
+    if (request == TI_GET_NESTED || request == TI_GET_UDTKIND || request == TI_GET_VIRTUALTABLESHAPEID)
+        && view is .Child { field: .Base { ty, .. }, .. }
+    {
+        id = tt_underlying(mut tbl, ty)?
+        view = tt_view(mut tbl, id)?
+    }
+    match request {
+        TI_GET_SYMTAG => .Dword(type_view_tag(view)?)
+        TI_GET_SYMNAME => match view {
+            .Named(d) => .Name(alloc_staged_name(mut st, d.name)?)
+            .Child { field, .. } => match field {
+                .Member { name, .. } => .Name(alloc_staged_name(mut st, name)?)
+                .Constant { name, .. } => .Name(alloc_staged_name(mut st, name)?)
+                .Nested { name, .. } => .Name(alloc_staged_name(mut st, name)?)
+                .Method { name, .. } => .Name(alloc_staged_name(mut st, name)?)
+                .Base { ty, .. } => {
+                    let bv = tt_direct(mut tbl, ty)?
+                    let .Named(d) = bv else { fail dbg_err(ERROR_INVALID_DATA) }
+                    .Name(alloc_staged_name(mut st, d.name)?)
+                }
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_LENGTH => {
+            let .Some(n) = tt_length(mut tbl, id) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            .Qword(n)
+        }
+        TI_GET_TYPE | TI_GET_TYPEID => .Dword(tt_target(mut tbl, view)?)
+        TI_GET_BASETYPE => match view {
+            .Basic { kind, .. } => .Dword(kind)
+            .Named(d) => match d.shape {
+                .Enum(ty) => {
+                    let ev = tt_direct(mut tbl, ty)?
+                    let .Basic { kind, .. } = ev else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                    .Dword(kind)
+                }
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_ARRAYINDEXTYPEID => match view {
+            .Array { index, .. } => .Dword(tt_underlying(mut tbl, index)?)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_DATAKIND => match view {
+            .Child { field, .. } => match field {
+                .Member { offset, .. } => .Dword(if offset.is_some() { 7u32 } else { 8u32 })
+                .Constant { .. } => .Dword(9u32)
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_OFFSET => match view {
+            .Child { field, .. } => match field {
+                .Member { offset: .Some(off), .. } => .Dword(off)
+                .Base { layout: .Direct(off), .. } => .Dword(off)
+                .Base { layout: .Interface(off), .. } => .Dword(off)
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_VALUE => match view {
+            .Child { field: .Constant { value, .. }, .. } => .Variant(value)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_COUNT => match view {
+            .Array { element, bytes, .. } => {
+                let ut = tt_underlying(mut tbl, element)?
+                let .Some(sz) = tt_length(mut tbl, ut) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                if sz == 0u64 || (bytes % sz) != 0u64 { fail dbg_err(ERROR_INVALID_DATA) }
+                let cnt = bytes / sz
+                if cnt > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_ARITHMETIC_OVERFLOW) }
+                .Dword(cnt.to_u32())
+            }
+            .Function(sig) => .Dword(sig.count)
+            .VShape(cnt) => .Dword(cnt)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_CHILDRENCOUNT => {
+            let (s, e) = tt_child_ids(mut tbl, id)?
+            .Dword(e - s)
+        }
+        TI_GET_BITPOSITION => match view {
+            .Bitfield { position, .. } => .Dword(position.to_u32())
+            .Child { field: .Member { ty, .. }, .. } => {
+                let mv = tt_direct(mut tbl, ty)?
+                let .Bitfield { position, .. } = mv else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                .Dword(position.to_u32())
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_VIRTUALTABLESHAPEID => match view {
+            .Named(d) => match d.shape {
+                .Udt { vshape, .. } => {
+                    if vshape == 0u32 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                    let sv = tt_direct(mut tbl, vshape)?
+                    if !(sv is .VShape(_)) { fail dbg_err(ERROR_INVALID_DATA) }
+                    .Dword(vshape)
+                }
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_VIRTUALBASEOFFSET => match view {
+            .Child { field: .Method { vtable_offset: .Some(off), .. }, .. } => .Dword(off)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_VIRTUALBASECLASS => match view {
+            .Child { field: .Base { layout, .. }, .. } => {
+                .Dword(if layout is .Virtual { .. } { 1u32 } else { 0u32 })
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_INDIRECTVIRTUALBASECLASS => match view {
+            .Child { field: .Base { layout, .. }, .. } => match layout {
+                .Virtual { indirect, .. } => .Dword(if indirect { 1u32 } else { 0u32 })
+                _ => .Dword(0u32)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_VIRTUALBASEPOINTEROFFSET | TI_GET_VIRTUALBASEDISPINDEX | TI_GET_VIRTUALBASETABLETYPE => {
+            match view {
+                .Child { field: .Base { layout: .Virtual { pointer, pointer_offset, displacement_index, .. }, .. }, .. } => {
+                    if request == TI_GET_VIRTUALBASEPOINTEROFFSET {
+                        .Dword(pointer_offset)
+                    } else if request == TI_GET_VIRTUALBASEDISPINDEX {
+                        .Dword(displacement_index)
+                    } else {
+                        .Dword(tt_underlying(mut tbl, pointer)?)
+                    }
+                }
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+        }
+        TI_GET_CLASSPARENTID => match view {
+            .Function(sig) => {
+                let .Some(cls) = sig.class else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                .Dword(tt_underlying(mut tbl, cls)?)
+            }
+            .Child { parent, field } => match field {
+                .Member { .. } | .Method { .. } | .Nested { .. } | .Base { .. } | .VTable(_) => .Dword(parent)
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_NESTED => match view {
+            .Named(d) => .Dword(if (d.properties & 8u16) != 0u16 { 1u32 } else { 0u32 })
+            .Child { field: .Nested { .. }, .. } => .Dword(1u32)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_SYMINDEX => .Dword(id)
+        TI_GET_LEXICALPARENT => match view {
+            .Child { parent, .. } => .Dword(parent)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_THISADJUST => match view {
+            .Function(sig) => {
+                let .Some(adj) = sig.adjust else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                .Dword(adj)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_UDTKIND => match view {
+            .Named(d) => match d.shape {
+                .Udt { kind, .. } => .Dword(kind)
+                _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_CALLING_CONVENTION => match view {
+            .Function(sig) => .Dword(sig.convention)
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_IS_REFERENCE => match view {
+            .Pointer { reference, .. } => .Dword(if reference { 1u32 } else { 0u32 })
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        TI_GET_OBJECTPOINTERTYPE => match view {
+            .Function(sig) => {
+                let .Some(tt) = sig.this_type else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                .Dword(tt_underlying(mut tbl, tt)?)
+            }
+            _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn tt_find_children(
+    mut tbl: TypeTable,
+    id: u32,
+    out: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if is_inaccessible(out, 8u64, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(count) = guest_rd_u32(out) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(start) = guest_rd_u32(out + 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let (cstart, cend) = tt_child_ids(mut tbl, id)?
+    let .Some(end) = checked_add32(start, count) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let clen = cend - cstart
+    let total = 8u64 + 4u64 * count.to_u64()
+    if end > clen || is_inaccessible(out, total, true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    for i in 0u32..count {
+        let _ = guest_wr_u32(out + 8u64 + 4u64 * i.to_u64(), cstart + start + i)
+    }
+}
+
+priv fn ti_request_size(kind: u32) -> u64 fails { DbgErr } {
+    match kind {
+        TI_GET_LENGTH | TI_GET_SYMNAME | TI_GTIEX_REQS_VALID => 8u64
+        TI_GET_VALUE => 24u64
+        TI_GET_SYMTAG | TI_GET_TYPE | TI_GET_TYPEID | TI_GET_BASETYPE
+        | TI_GET_ARRAYINDEXTYPEID | TI_GET_DATAKIND | TI_GET_OFFSET | TI_GET_COUNT
+        | TI_GET_CHILDRENCOUNT | TI_GET_BITPOSITION | TI_GET_VIRTUALBASECLASS
+        | TI_GET_VIRTUALTABLESHAPEID | TI_GET_VIRTUALBASEPOINTEROFFSET
+        | TI_GET_VIRTUALBASEOFFSET | TI_GET_VIRTUALBASEDISPINDEX
+        | TI_GET_VIRTUALBASETABLETYPE | TI_GET_CLASSPARENTID | TI_GET_NESTED
+        | TI_GET_SYMINDEX | TI_GET_LEXICALPARENT | TI_GET_THISADJUST
+        | TI_GET_UDTKIND | TI_GET_CALLING_CONVENTION | TI_GET_IS_REFERENCE
+        | TI_GET_INDIRECTVIRTUALBASECLASS | TI_GET_OBJECTPOINTERTYPE => 4u64
+        _ => fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn sym_get_type_info_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    id: u32,
+    request: u32,
+    out: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let caches = type_snapshot(mut st, process, base, .None)?
+    if caches.is_empty() { fail dbg_err(ERROR_NOT_FOUND) }
+    let cid = caches[caches.len() - 1u64].1
+    let tbl = take_cache_types(mut st, cid)?
+    if request == TI_FINDCHILDREN {
+        let res = try tt_find_children(mut tbl, id, out)
+        put_cache_types(mut st, cid, move tbl)
+        if res is .Err(e) { fail e }
+        return
+    }
+    if request == TI_GTIEX_REQS_VALID || (try ti_request_size(request)).is_err() {
+        put_cache_types(mut st, cid, move tbl)
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let qres = try tt_query(mut st, mut tbl, id, request)
+    put_cache_types(mut st, cid, move tbl)
+    let ans = match qres {
+        .Ok(a) => a
+        .Err(e) => fail e
+    }
+    if is_inaccessible(out, answer_size(ans), true) {
+        answer_free(mut st, ans)
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    answer_write(ans, out)
+}
+
+pub fn sym_get_type_info(
+    mut st: DbghelpExtState, p: u64, b: u64, id: u32, req: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_type_info_impl(mut st, p, b, id, req, out))
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchReq {
+    kind: u32
+    offset: u64
+    size: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchSummary {
+    matched: u32
+    filled: u32
+    tags: u64
+    valid: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchParams {
+    flags: u32
+    num_ids: u32
+    ids: u64
+    filter: u64
+    num_reqs: u32
+    kinds: u64
+    offsets: u64
+    sizes: u64
+    stride: u64
+    buffer_size: u64
+    buffer: u64
+    num_valid: u32
+    valid: u64
+}
+
+priv fn ti_check_span(
+    ptr: u64,
+    count: u64,
+    elem_sz: u64,
+    write: bool,
+) -> u64 needs { DbghelpExtHost } fails { DbgErr } {
+    let .Some(bytes) = checked_mul64(count, elem_sz) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if bytes != 0u64 {
+        if ptr == 0u64
+            || bytes > 0x7FFF_FFFF_FFFF_FFFFu64
+            || checked_add64(ptr, bytes).is_none()
+            || is_inaccessible(ptr, bytes, write)
+        {
+            fail dbg_err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    bytes
+}
+
+priv fn ti_parse_requests(
+    p: BatchParams,
+) -> Vec<BatchReq> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if (p.flags & ((INFO_UNCACHED | INFO_CHILDREN) ^ std.u32.MAX)) != 0u32 { fail dbg_err(ERROR_INVALID_FLAGS) }
+    let n = p.num_reqs.to_u64()
+    if p.num_ids == 0u32 || n < 1u64 || n > 64u64 || p.stride == 0u64 {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    if p.num_ids.to_u64() > MAX_BATCH_IDS { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = ti_check_span(p.ids, p.num_ids.to_u64(), 4u64, false)?
+    let _ = ti_check_span(p.kinds, n, 4u64, false)?
+    let _ = ti_check_span(p.offsets, n, 8u64, false)?
+    let _ = ti_check_span(p.sizes, n, 4u64, false)?
+    let reqs: Vec<BatchReq> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(kind) = guest_rd_u32(p.kinds + i * 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let .Some(offset) = guest_rd_u64(p.offsets + i * 8u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let .Some(sz32) = guest_rd_u32(p.sizes + i * 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let size = sz32.to_u64()
+        let required = ti_request_size(kind)?
+        if size != required { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let .Some(end) = checked_add64(offset, size) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        if end > p.stride { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        for other in reqs {
+            if ranges_overlap(offset, size, other.offset, other.size) {
+                fail dbg_err(ERROR_INVALID_PARAMETER)
+            }
+        }
+        reqs.push(BatchReq { kind, offset, size })
+    }
+    reqs
+}
+
+priv fn ti_select_one(
+    mut tbl: TypeTable,
+    p: BatchParams,
+    id: u32,
+    capacity: u64,
+    max_rows: u64,
+    mut visits: u64,
+    mut summary: BatchSummary,
+    mut ids: Vec<u32>,
+) fails { DbgErr } {
+    if visits == 0u64 { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    visits -= 1u64
+    let view = tt_view(mut tbl, id)?
+    let tag = type_view_tag(view)?
+    if tag >= 64u32 { fail dbg_err(ERROR_INVALID_DATA) }
+    let bit = 1u64 << tag.to_u64()
+    summary.tags = summary.tags | bit
+    if p.filter == 0u64 || (p.filter & bit) != 0u64 {
+        let .Some(m) = checked_add32(summary.matched, 1u32) else { fail dbg_err(ERROR_ARITHMETIC_OVERFLOW) }
+        summary.matched = m
+        if ids.len() < capacity {
+            if ids.len() >= max_rows { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+            ids.push(id)
+        }
+    }
+}
+
+priv fn ti_select_ids(
+    mut tbl: TypeTable,
+    p: BatchParams,
+) -> (BatchSummary, Vec<u32>) needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+    let summary = BatchSummary { matched: 0u32, filled: 0u32, tags: 0u64, valid: 0u64 }
+    let ids: Vec<u32> = []
+    let capacity = p.buffer_size / p.stride
+    let max_rows = MAX_BATCH_BYTES / (p.num_reqs.to_u64() * BATCH_CELL_BYTES)
+    let visits = MAX_BATCH_IDS
+    for i in 0u64..p.num_ids.to_u64() {
+        let .Some(id) = guest_rd_u32(p.ids + i * 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        if (p.flags & INFO_CHILDREN) != 0u32 {
+            let (cs, ce) = tt_child_ids(mut tbl, id)?
+            for child in cs..ce {
+                ti_select_one(mut tbl, p, child, capacity, max_rows, mut visits, mut summary, mut ids)?
+            }
+        } else {
+            ti_select_one(mut tbl, p, id, capacity, max_rows, mut visits, mut summary, mut ids)?
+        }
+    }
+    summary.filled = ids.len().to_u32()
+    (summary, move ids)
+}
+
+priv fn sym_get_type_info_ex_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    raw: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let _ = ti_check_span(raw, 4u64, 1u64, false)?
+    let .Some(sz) = guest_rd_u32(raw) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if sz.to_u64() < TYPE_PARAMS_SIZE { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let _ = ti_check_span(raw, 1u64, TYPE_PARAMS_SIZE, false)?
+    let _ = ti_check_span(raw + TYPE_PARAMS_SUMMARY_OFF, 24u64, 1u64, true)?
+    let p = BatchParams {
+        flags: guest_rd_u32(raw + 4u64) ?? 0u32
+        num_ids: guest_rd_u32(raw + 8u64) ?? 0u32
+        ids: guest_rd_u64(raw + 16u64) ?? 0u64
+        filter: guest_rd_u64(raw + 24u64) ?? 0u64
+        num_reqs: guest_rd_u32(raw + 32u64) ?? 0u32
+        kinds: guest_rd_u64(raw + 40u64) ?? 0u64
+        offsets: guest_rd_u64(raw + 48u64) ?? 0u64
+        sizes: guest_rd_u64(raw + 56u64) ?? 0u64
+        stride: guest_rd_u64(raw + 64u64) ?? 0u64
+        buffer_size: guest_rd_u64(raw + 72u64) ?? 0u64
+        buffer: guest_rd_u64(raw + 80u64) ?? 0u64
+        num_valid: guest_rd_u32(raw + 112u64) ?? 0u32
+        valid: guest_rd_u64(raw + 120u64) ?? 0u64
+    }
+    let reqs = ti_parse_requests(p)?
+    let caches = type_snapshot(mut st, process, base, .None)?
+    if caches.is_empty() { fail dbg_err(ERROR_NOT_FOUND) }
+    let cid = caches[caches.len() - 1u64].1
+    let tbl = take_cache_types(mut st, cid)?
+    let sel_res = try ti_select_ids(mut tbl, p)
+    let (summary, ids) = match sel_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            put_cache_types(mut st, cid, move tbl)
+            fail e
+        }
+    }
+    let out_bytes_res = try ti_check_span(p.buffer, ids.len(), p.stride, true)
+    let out_bytes = match out_bytes_res {
+        .Ok(b) => b
+        .Err(e) => {
+            put_cache_types(mut st, cid, move tbl)
+            fail e
+        }
+    }
+    let mask_count = if p.valid == 0u64 { 0u64 } else { min64(ids.len(), p.num_valid.to_u64()) }
+    let valid_bytes_res: Result<u64, DbgErr> = if p.valid == 0u64 {
+        .Ok(0u64)
+    } else {
+        try ti_check_span(p.valid, mask_count, 8u64, true)
+    }
+    let valid_bytes = match valid_bytes_res {
+        .Ok(b) => b
+        .Err(e) => {
+            put_cache_types(mut st, cid, move tbl)
+            fail e
+        }
+    }
+    if ranges_overlap(raw, TYPE_PARAMS_SIZE, p.buffer, out_bytes)
+        || ranges_overlap(raw, TYPE_PARAMS_SIZE, p.valid, valid_bytes)
+        || ranges_overlap(p.buffer, out_bytes, p.valid, valid_bytes)
+    {
+        put_cache_types(mut st, cid, move tbl)
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let cap_opt: Option<u64> = match checked_mul64(ids.len(), reqs.len()) {
+        .Some(n) => checked_add64(n, mask_count)
+        .None => .None
+    }
+    let .Some(capacity) = cap_opt else {
+        put_cache_types(mut st, cid, move tbl)
+        fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let cell_cost = checked_mul64(capacity, BATCH_CELL_BYTES) ?? std.u64.MAX
+    if cell_cost > MAX_BATCH_BYTES {
+        put_cache_types(mut st, cid, move tbl)
+        fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let name_budget = MAX_BATCH_BYTES - cell_cost
+    let writes: Vec<(u64, TypeAnswer)> = Vec.with_capacity(capacity)
+    let stage_err: Option<DbgErr> = .None
+    for row in 0u64..ids.len() {
+        let id = ids[row]
+        let row_out = p.buffer + row * p.stride
+        let valid_mask = 0u64
+        for col in 0u64..reqs.len() {
+            let req = reqs[col]
+            if req.kind != TI_GTIEX_REQS_VALID {
+                match try tt_query(mut st, mut tbl, id, req.kind) {
+                    .Ok(val) => {
+                        if val is .Name(sn) {
+                            if sn.bytes > name_budget {
+                                free_staged_name(mut st, sn)
+                                stage_err = .Some(dbg_err(ERROR_NOT_ENOUGH_MEMORY))
+                                break
+                            }
+                            name_budget -= sn.bytes
+                        }
+                        writes.push((row_out + req.offset, val))
+                    }
+                    .Err(e) => {
+                        if e.code == ERROR_NOT_SUPPORTED { continue }
+                        stage_err = .Some(e)
+                        break
+                    }
+                }
+            }
+            valid_mask = valid_mask | (1u64 << col)
+        }
+        if stage_err.is_some() { break }
+        for req in reqs {
+            if req.kind == TI_GTIEX_REQS_VALID {
+                writes.push((row_out + req.offset, .Qword(valid_mask)))
+            }
+        }
+        if row < mask_count {
+            writes.push((p.valid + row * 8u64, .Qword(valid_mask)))
+        }
+        summary.valid = if row == 0u64 { valid_mask } else { summary.valid & valid_mask }
+    }
+    put_cache_types(mut st, cid, move tbl)
+    if stage_err is .Some(e) {
+        for cell in writes { answer_free(mut st, cell.1) }
+        fail e
+    }
+    for cell in writes {
+        answer_write(cell.1, cell.0)
+    }
+    let sbase = raw + TYPE_PARAMS_SUMMARY_OFF
+    let _ = guest_wr_u32(sbase + 0u64, summary.matched)
+    let _ = guest_wr_u32(sbase + 4u64, summary.filled)
+    let _ = guest_wr_u64(sbase + 8u64, summary.tags)
+    let _ = guest_wr_u64(sbase + 16u64, summary.valid)
+}
+
+pub fn sym_get_type_info_ex(
+    mut st: DbghelpExtState, p: u64, b: u64, params: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_type_info_ex_impl(mut st, p, b, params))
+}

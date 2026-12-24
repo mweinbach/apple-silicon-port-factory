@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/{callbacks.rs,function_entry.rs}.
+// Per-session symbol notifications. Adapted from Wine 12.0-rc2
+// dlls/dbghelp/dbghelp.c, dlls/dbghelp/dbghelp.spec, and include/dbghelp.h.
+// Copyright Eric Youngdale 1993 and Eric Pouech 2000-2007. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Per-session notification callbacks (`SymRegisterCallback{,64,W64}`),
+/// `SymEnumProcesses`, and `SymRegisterFunctionEntryCallback{,64}` fallback.
+namespace win32_dbghelp_ext
+
+priv fn register_callback_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if callback != 0u64 && !is_callable(callback) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    st.sessions[sidx].registration = if callback != 0u64 {
+        .Some(CallbackReg { entry: callback, context, wide })
+    } else {
+        .None
+    }
+    WIN32_TRUE
+}
+
+/// `SymRegisterCallback64` (also aliases `SymRegisterCallback`).
+pub fn sym_register_callback_64(
+    mut st: DbghelpExtState,
+    process: u64,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    register_callback_impl(mut st, process, callback, context, false)
+}
+
+/// `SymRegisterCallbackW64`.
+pub fn sym_register_callback_w64(
+    mut st: DbghelpExtState,
+    process: u64,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    register_callback_impl(mut st, process, callback, context, true)
+}
+
+priv fn active_session_keys(st: DbghelpExtState) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(st.sessions.len())
+    for i in 0u64..st.sessions.len() {
+        out.push(st.sessions[i].process)
+    }
+    out
+}
+
+/// `SymEnumProcesses(EnumProcessesCallback, UserContext)`.
+pub fn sym_enum_processes(
+    st: DbghelpExtState,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !is_callable(callback) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let keys = active_session_keys(st)
+    for key in keys {
+        if !is_callable(callback) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(ret) = call_guest8(callback, key, context, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            return fail_bool(ERROR_NOT_SUPPORTED)
+        }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    WIN32_TRUE
+}
+
+priv fn invoke_reg(reg: CallbackReg, process: u64, action: u32, data: u64) -> bool needs { DbghelpExtHost } {
+    if !is_callable(reg.entry) { return false }
+    let .Some(ret) = call_guest8(reg.entry, process, action.to_u64(), data, reg.context, 0u64, 0u64, 0u64, 0u64) else {
+        return false
+    }
+    low_u32(ret).cast_signed() != WIN32_FALSE
+}
+
+priv fn notify_options_changed(
+    mut st: DbghelpExtState,
+    opts: u32,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let keys = active_session_keys(st)
+    for key in keys {
+        let .Some(sidx) = find_session_idx(st, key) else { continue }
+        let .Some(reg) = st.sessions[sidx].registration else { continue }
+        let .Some(slot_va) = alloc_guest_zero(mut st, 4u64) else { continue }
+        let _ = guest_wr_u32(slot_va, opts)
+        let _ = invoke_reg(reg, key, CBA_SET_OPTIONS, slot_va)
+        free_guest(mut st, slot_va)
+    }
+}
+
+priv const DEFERRED_A_SIZE: u64 = 304u64
+priv const DEFERRED_W_SIZE: u64 = 568u64
+
+priv fn cancel_symbol_search(
+    mut st: DbghelpExtState,
+    process: u64,
+    dir: str,
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else { return false }
+    let .Some(reg) = st.sessions[sidx].registration else { return false }
+    if reg.wide {
+        let .Some(va) = alloc_guest_zero(mut st, DEFERRED_W_SIZE) else { return false }
+        let _ = guest_wr_u32(va, DEFERRED_W_SIZE.to_u32())
+        write_guest_fixed_str(va + 24u64, 261u64, dir, true)
+        let cancelled = invoke_reg(reg, process, CBA_DEFERRED_SYMBOL_LOAD_CANCEL, va)
+        free_guest(mut st, va)
+        cancelled
+    } else {
+        let .Some(va) = alloc_guest_zero(mut st, DEFERRED_A_SIZE) else { return false }
+        let _ = guest_wr_u32(va, DEFERRED_A_SIZE.to_u32())
+        write_guest_fixed_str(va + 24u64, 260u64, dir, false)
+        let cancelled = invoke_reg(reg, process, CBA_DEFERRED_SYMBOL_LOAD_CANCEL, va)
+        free_guest(mut st, va)
+        cancelled
+    }
+}
+
+/// `SymRegisterFunctionEntryCallback64` (also aliases `SymRegisterFunctionEntryCallback`).
+pub fn sym_register_function_entry_callback_64(
+    mut st: DbghelpExtState,
+    process: u64,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if !is_callable(callback) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let gen = st.next_provider_gen
+    st.next_provider_gen = wrap_add64(gen, 1u64)
+    st.sessions[sidx].function_provider = .Some(FuncEntryProvider {
+        callback
+        context
+        generation: gen
+    })
+    WIN32_TRUE
+}
+
+priv fn fe_fallback(
+    mut st: DbghelpExtState,
+    process: u64,
+    pc: u64,
+    custom_base_cb: Option<u64>,
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else { return .None }
+    let .Some(provider) = st.sessions[sidx].function_provider else { return .None }
+    if st.active_fe_sessions.len() >= 16u64 || st.active_fe_sessions.contains(process) {
+        return .None
+    }
+    st.active_fe_sessions.push(process)
+    let res = fe_fallback_inner(st, process, pc, custom_base_cb, provider)
+    let _ = (try st.active_fe_sessions.pop()).is_ok()
+    res
+}
+
+priv fn fe_provider_matches(st: DbghelpExtState, process: u64, gen: u64) -> bool {
+    let .Some(sidx) = find_session_idx(st, process) else { return false }
+    let .Some(cur) = st.sessions[sidx].function_provider else { return false }
+    cur.generation == gen
+}
+
+priv fn fe_fallback_inner(
+    st: DbghelpExtState,
+    process: u64,
+    pc: u64,
+    custom_base_cb: Option<u64>,
+    provider: FuncEntryProvider,
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !is_callable(provider.callback) { return .None }
+    let .Some(at) = call_guest8(provider.callback, process, pc, provider.context, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return .None
+    }
+    if at < 0x1000u64 || !fe_provider_matches(st, process, provider.generation) {
+        return .None
+    }
+    let base = match custom_base_cb {
+        .Some(entry) => {
+            if !is_callable(entry) { return .None }
+            let .Some(r) = call_guest8(entry, process, pc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                return .None
+            }
+            if !fe_provider_matches(st, process, provider.generation) { return .None }
+            r
+        }
+        .None => sym_get_module_base_64(st, process, pc)
+    }
+    if base == 0u64 { return .None }
+    let .Some(delta) = checked_sub64(pc, base) else { return .None }
+    if delta > 0xFFFF_FFFFu64 { return .None }
+    let rva = delta.to_u32()
+    if checked_add64(at, 12u64).is_none() { return .None }
+    let .Some(raw) = safe_read_vec(at, 12u64) else { return .None }
+    let begin_rva = rd_u32(raw, 0u64) ?? 0u32
+    let end_rva = rd_u32(raw, 4u64) ?? 0u32
+    let unwind_rva = rd_u32(raw, 8u64) ?? 0u32
+    if !(rva >= begin_rva && rva < end_rva) { return .None }
+    if checked_add64(base, end_rva.to_u64()).is_none() { return .None }
+    let .Some(uw_va) = checked_add64(base, unwind_rva.to_u64()) else { return .None }
+    if checked_add64(uw_va, 4u64).is_none() { return .None }
+    let rf = pe_image.RuntimeFunction { begin_rva, end_rva, unwind_rva }
+    .Some((base, rf, at))
+}

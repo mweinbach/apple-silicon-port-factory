@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs (`MiniDumpWriteDump`
+// section). See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Parity `MiniDumpWriteDump` writer producing Windows `MDMP` dumps
+/// (`SystemInfo`, `MiscInfo`, `ModuleList`, `ThreadList`, `MemoryList`,
+/// optional `ExceptionStream`, and caller `UserStream`s) through
+/// `DbghelpExtHost`. Fails closed on unsupported `MINIDUMP_TYPE` flags,
+/// non-null `MINIDUMP_CALLBACK_INFORMATION` routines, oversized user streams,
+/// or `.Unavailable` file write handles.
+namespace win32_dbghelp_ext
+
+priv const MAX_MDMP_USER_STREAMS: u64 = 64u64
+priv const MAX_MDMP_USER_STREAM_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_MDMP_TOTAL_USER_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn filter_module_path(path: str) -> str {
+    let trimmed = trim_end_seps(path)
+    path_basename(trimmed)
+}
+
+priv fn filter_codeview_pdb_path(cv: [u8]) -> Vec<u8> {
+    let hdr_len = if cv.len() > 24u64 && slice_eq_str(cv, 0u64, "RSDS") {
+        24u64
+    } else if cv.len() > 16u64 && slice_eq_str(cv, 0u64, "NB10") {
+        16u64
+    } else {
+        return copy_slice_range(cv, 0u64, cv.len())
+    }
+    let nul_pos = cv.len()
+    for i in hdr_len..cv.len() {
+        if cv[i] == 0u8 {
+            nul_pos = i
+            break
+        }
+    }
+    let pdb_path = bytes_to_utf8_lossy(cv[hdr_len..nul_pos])
+    let filtered = filter_module_path(pdb_path)
+    let out = std.bytes.Bytes.with_capacity(hdr_len + filtered.len() + 1u64)
+    out.push_bytes(cv[0u64..hdr_len])
+    out.push_str(filtered)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn safe_read_range(
+    start: u64,
+    max_bytes: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if start < 0x1000u64 || max_bytes == 0u64 { return [] }
+    let out = std.bytes.Bytes.new()
+    let cur = start
+    while out.len() < max_bytes {
+        let page_rem = 0x1000u64 - (cur & 0xFFFu64)
+        let step = min64(page_rem, max_bytes - out.len())
+        let .Some(chunk) = safe_read_vec(cur, step) else { break }
+        if chunk.len() != step { break }
+        out.push_bytes(chunk)
+        let .Some(next) = checked_add64(cur, step) else { break }
+        cur = next
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct MdmpBody {
+    base_rva: u64
+    buf: std.bytes.Bytes
+}
+
+priv fn mdmp_rva(m: MdmpBody) -> u32 {
+    (m.base_rva + m.buf.len()).to_u32()
+}
+
+priv fn mdmp_align4(mut m: MdmpBody) {
+    while ((m.base_rva + m.buf.len()) & 3u64) != 0u64 {
+        m.buf.push_byte(0u8)
+    }
+}
+
+priv fn mdmp_push_bytes(mut m: MdmpBody, b: [u8]) -> (u32, u32) {
+    let rva = mdmp_rva(m)
+    m.buf.push_bytes(b)
+    (b.len().to_u32(), rva)
+}
+
+priv fn mdmp_push_string(mut m: MdmpBody, s: str) -> u32 {
+    mdmp_align4(mut m)
+    let rva = mdmp_rva(m)
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    m.buf.push_u32_le((units.len() * 2u64).to_u32())
+    for u in units { m.buf.push_u16_le(u) }
+    m.buf.push_u16_le(0u16)
+    rva
+}
+
+priv struct MdmpThreadEntry {
+    tid: u32
+    teb: u64
+    has_ctx: bool
+    ctx_bytes: Vec<u8>
+    rsp: u64
+    stack_bytes: Vec<u8>
+}
+
+priv fn mdmp_write_all(
+    h_file: u64,
+    data: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let off = 0u64
+    while off < data.len() {
+        let step = min64(data.len() - off, 0xFFFF_FFFFu64)
+        let res = DbghelpExtHost.fs_write_handle(h_file, data[off..(off + step)])
+        if res.err != ERROR_SUCCESS {
+            set_last_error(res.err)
+            return false
+        }
+        if res.written == 0u32 {
+            set_last_error(ERROR_WRITE_FAULT)
+            return false
+        }
+        off += res.written.to_u64()
+    }
+    true
+}
+
+/// Parity `MiniDumpWriteDump` (not registered in slot `0x60`; slot lives in
+/// `win32_dbghelp_imm`).
+pub fn mini_dump_write_dump(
+    st: DbghelpExtState,
+    h_process: u64,
+    process_id: u32,
+    h_file: u64,
+    dump_type: u32,
+    exception_param: u64,
+    user_stream_param: u64,
+    callback_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if h_file == 0u64 || h_file == INVALID_HANDLE_VALUE { return fail_bool(ERROR_INVALID_HANDLE) }
+    if (dump_type & (MINIDUMP_SUPPORTED_FLAGS ^ std.u32.MAX)) != 0u32 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if callback_param != 0u64 {
+        let .Some(raw) = safe_read_vec(callback_param, 8u64) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        if (rd_u64(raw, 0u64) ?? 0u64) != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    }
+    let my_pid = DbghelpExtHost.current_process_id() ?? 0u32
+    let is_self = h_process == 0u64
+        || h_process == CURRENT_PROCESS_HANDLE
+        || (my_pid != 0u32 && h_process == my_pid.to_u64())
+        || (my_pid != 0u32 && DbghelpExtHost.process_id_of(h_process) == .Some(my_pid))
+    if !is_self && process_id != 0u32 && (my_pid == 0u32 || process_id != my_pid) {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+
+    let exc_tid: Option<u32> = .None
+    let exc_rec: Option<win32_abi_core.ExceptionRecord> = .None
+    let exc_ctx: Option<win32_abi_core.Context> = .None
+    if exception_param != 0u64 {
+        let .Some(ep_hdr) = safe_read_vec(exception_param, 12u64) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let tid = rd_u32(ep_hdr, 0u64) ?? 0u32
+        let ep_ptr = rd_u64(ep_hdr, 4u64) ?? 0u64
+        if ep_ptr != 0u64 {
+            let .Some(ptrs) = safe_read_vec(ep_ptr, 16u64) else {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let er_ptr = rd_u64(ptrs, 0u64) ?? 0u64
+            let ctx_ptr = rd_u64(ptrs, 8u64) ?? 0u64
+            if er_ptr != 0u64 {
+                let .Some(erb) = safe_read_vec(er_ptr, 0x98u64) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                let .Ok(er) = try win32_abi_core.ExceptionRecord.read_le(erb, 0u64) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                exc_rec = .Some(er)
+            }
+            if ctx_ptr != 0u64 {
+                let .Some(ctxb) = safe_read_vec(ctx_ptr, win32_abi_core.CONTEXT_SIZE) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                let .Ok(ctx) = try win32_abi_core.Context.from_le_slice(ctxb) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                exc_ctx = .Some(move ctx)
+            }
+            exc_tid = .Some(tid)
+        }
+    }
+
+    let user_streams: Vec<(u32, Vec<u8>)> = []
+    if user_stream_param != 0u64 {
+        let .Some(info_raw) = safe_read_vec(user_stream_param, 12u64) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let count = (rd_u32(info_raw, 0u64) ?? 0u32).to_u64()
+        let arr_ptr = rd_u64(info_raw, 4u64) ?? 0u64
+        if count > 0u64 {
+            if arr_ptr == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if count > MAX_MDMP_USER_STREAMS { return fail_bool(ERROR_NOT_SUPPORTED) }
+            let total_user = 0u64
+            for i in 0u64..count {
+                let .Some(elem_va) = checked_add64(arr_ptr, i * 16u64) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                let .Some(elem) = safe_read_vec(elem_va, 16u64) else {
+                    return fail_bool(ERROR_INVALID_PARAMETER)
+                }
+                let stype = rd_u32(elem, 0u64) ?? 0u32
+                let sz = (rd_u32(elem, 4u64) ?? 0u32).to_u64()
+                let ptr = rd_u64(elem, 8u64) ?? 0u64
+                if sz > MAX_MDMP_USER_STREAM_BYTES { return fail_bool(ERROR_NOT_SUPPORTED) }
+                let .Some(nt) = checked_add64(total_user, sz) else {
+                    return fail_bool(ERROR_NOT_SUPPORTED)
+                }
+                if nt > MAX_MDMP_TOTAL_USER_BYTES { return fail_bool(ERROR_NOT_SUPPORTED) }
+                total_user = nt
+                let data: Vec<u8> = if sz > 0u64 {
+                    if ptr == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+                    let .Some(d) = safe_read_vec(ptr, sz) else {
+                        return fail_bool(ERROR_INVALID_PARAMETER)
+                    }
+                    d
+                } else {
+                    []
+                }
+                user_streams.push((stype, move data))
+            }
+        }
+    }
+
+    let current_tid = current_tid_u32()
+    let active_ctx_bytes: Option<Vec<u8>> = match exc_ctx {
+        .Some(c) => .Some(c.to_le_bytes())
+        .None => match DbghelpExtHost.capture_guest_context() {
+            .Some(b) => if b.len() == win32_abi_core.CONTEXT_SIZE { .Some(move b) } else { .None }
+            .None => .None
+        }
+    }
+    let active_rip = 0u64
+    let active_rsp = 0u64
+    if active_ctx_bytes is .Some(cb) {
+        active_rsp = rd_u64(cb, win32_abi_core.CTX_OFF_RSP) ?? 0u64
+        active_rip = rd_u64(cb, win32_abi_core.CTX_OFF_RIP) ?? 0u64
+    }
+
+    let modules: Vec<SymModule> = []
+    if DbghelpExtHost.loaded_modules() is .Some(lms) {
+        for lm in lms {
+            modules.push(SymModule {
+                base: lm.base, size: lm.size,
+                module_name: path_basename(lm.path), image_name: lm.path.clone()
+            })
+        }
+    }
+    if find_session_idx(st, h_process) is .Some(sidx) {
+        for m in st.sessions[sidx].modules {
+            let exists = false
+            for ex in modules {
+                if ex.base == m.base {
+                    exists = true
+                    break
+                }
+            }
+            if !exists { modules.push(m.clone()) }
+        }
+    }
+
+    let others = DbghelpExtHost.other_threads() ?? []
+    let main_tid = exc_tid ?? current_tid
+    let main_teb = if main_tid == current_tid {
+        win32_rt_base.tls_get_teb()
+    } else {
+        let found = 0u64
+        for t in others {
+            if t.tid == main_tid {
+                found = t.teb
+                break
+            }
+        }
+        found
+    }
+    let threads: Vec<MdmpThreadEntry> = []
+    if active_ctx_bytes is .Some(cb) {
+        let stack = safe_read_range(active_rsp, 64u64 * 1024u64)
+        threads.push(MdmpThreadEntry {
+            tid: main_tid, teb: main_teb, has_ctx: true,
+            ctx_bytes: move cb, rsp: active_rsp, stack_bytes: move stack
+        })
+    } else {
+        threads.push(MdmpThreadEntry {
+            tid: main_tid, teb: main_teb, has_ctx: false,
+            ctx_bytes: [], rsp: 0u64, stack_bytes: []
+        })
+    }
+    for t in others {
+        if t.tid == 0u32 || t.tid == main_tid { continue }
+        let ok_ctx = t.has_context && t.context_bytes.len() == win32_abi_core.CONTEXT_SIZE
+        let rsp = if ok_ctx { rd_u64(t.context_bytes, win32_abi_core.CTX_OFF_RSP) ?? 0u64 } else { 0u64 }
+        threads.push(MdmpThreadEntry {
+            tid: t.tid, teb: t.teb, has_ctx: ok_ctx,
+            ctx_bytes: if ok_ctx { t.context_bytes.clone() } else { [] },
+            rsp,
+            stack_bytes: if ok_ctx { t.stack_bytes.clone() } else { [] }
+        })
+    }
+
+    let has_exc = exc_rec.is_some()
+    let num_streams = 5u64 + (if has_exc { 1u64 } else { 0u64 }) + user_streams.len()
+    let body_base = 32u64 + num_streams * 12u64
+    let body = MdmpBody { base_rva: body_base, buf: std.bytes.Bytes.with_capacity(4096u64) }
+    let dirs: Vec<(u32, u32, u32)> = Vec.with_capacity(num_streams)
+
+    // 1. SystemInfoStream (7)
+    let ver_opt = DbghelpExtHost.get_version_info()
+    let csd_str = match ver_opt {
+        .Some(v) => v.csd.clone()
+        .None => ""
+    }
+    let csd_rva = mdmp_push_string(mut body, csd_str)
+    mdmp_align4(mut body)
+    let sys_rva = mdmp_rva(body)
+    let maj = match ver_opt {
+        .Some(v) => v.major
+        .None => 10u32
+    }
+    let min = match ver_opt {
+        .Some(v) => v.minor
+        .None => 0u32
+    }
+    let bld = match ver_opt {
+        .Some(v) => v.build
+        .None => 19045u32
+    }
+    body.buf.push_u16_le(9u16)
+    body.buf.push_u16_le(6u16)
+    body.buf.push_u16_le(0u16)
+    body.buf.push_byte(1u8)
+    body.buf.push_byte(1u8)
+    body.buf.push_u32_le(maj)
+    body.buf.push_u32_le(min)
+    body.buf.push_u32_le(bld)
+    body.buf.push_u32_le(2u32)
+    body.buf.push_u32_le(csd_rva)
+    body.buf.push_u16_le(0x0100u16)
+    body.buf.push_u16_le(0u16)
+    body.buf.push_u64_le(0u64)
+    body.buf.push_u64_le(0u64)
+    body.buf.push_u64_le(0u64)
+    dirs.push((MINIDUMP_SYSTEM_INFO_STREAM, 56u32, sys_rva))
+
+    // 2. MiscInfoStream (15)
+    mdmp_align4(mut body)
+    let misc_rva = mdmp_rva(body)
+    body.buf.push_u32_le(24u32)
+    body.buf.push_u32_le(MINIDUMP_MISC1_PROCESS_ID)
+    body.buf.push_u32_le(if process_id != 0u32 { process_id } else { my_pid })
+    body.buf.push_u32_le(0u32)
+    body.buf.push_u32_le(0u32)
+    body.buf.push_u32_le(0u32)
+    dirs.push((MINIDUMP_MISC_INFO_STREAM, 24u32, misc_rva))
+
+    // 3. ModuleListStream (4)
+    let filter_paths = (dump_type & MINIDUMP_FILTER_MODULE_PATHS) != 0u32
+    let mod_meta: Vec<(u32, u32, u32, u32, u32)> = Vec.with_capacity(modules.len())
+    for m in modules {
+        let dname = if filter_paths { filter_module_path(m.image_name) } else { m.image_name.clone() }
+        let name_rva = mdmp_push_string(mut body, dname)
+        let (ts, csum, cv_opt) = read_pe_debug_metadata(m.base)
+        let cv_sz = 0u32
+        let cv_rva = 0u32
+        if cv_opt is .Some(cv) {
+            let final_cv = if filter_paths { filter_codeview_pdb_path(cv) } else { move cv }
+            mdmp_align4(mut body)
+            let (s, r) = mdmp_push_bytes(mut body, final_cv)
+            cv_sz = s
+            cv_rva = r
+        }
+        mod_meta.push((name_rva, ts, csum, cv_sz, cv_rva))
+    }
+    mdmp_align4(mut body)
+    let mod_list_rva = mdmp_rva(body)
+    body.buf.push_u32_le(modules.len().to_u32())
+    for i in 0u64..modules.len() {
+        let m = modules[i]
+        let (name_rva, ts, csum, cv_sz, cv_rva) = mod_meta[i]
+        body.buf.push_u64_le(m.base)
+        body.buf.push_u32_le(m.size)
+        body.buf.push_u32_le(csum)
+        body.buf.push_u32_le(ts)
+        body.buf.push_u32_le(name_rva)
+        body.buf.push_u32_le(0xFEEF_04BDu32)
+        body.buf.push_u32_le(0x0001_0000u32)
+        for _k in 0u64..11u64 { body.buf.push_u32_le(0u32) }
+        body.buf.push_u32_le(cv_sz)
+        body.buf.push_u32_le(cv_rva)
+        body.buf.push_u32_le(0u32)
+        body.buf.push_u32_le(0u32)
+        body.buf.push_u64_le(0u64)
+        body.buf.push_u64_le(0u64)
+    }
+    dirs.push((MINIDUMP_MODULE_LIST_STREAM, 4u32 + modules.len().to_u32() * 108u32, mod_list_rva))
+
+    // 4. ThreadListStream (3)
+    let mem_ranges: Vec<(u64, u32, u32)> = []
+    let thr_locs: Vec<(u32, u64, u64, u32, u32, u32, u32)> = Vec.with_capacity(threads.len())
+    let primary_ctx_sz = 0u32
+    let primary_ctx_rva = 0u32
+    for i in 0u64..threads.len() {
+        let t = threads[i]
+        let st_start = 0u64
+        let st_sz = 0u32
+        let st_rva = 0u32
+        let ctx_sz = 0u32
+        let ctx_rva = 0u32
+        if t.has_ctx {
+            mdmp_align4(mut body)
+            let (cs, cr) = mdmp_push_bytes(mut body, t.ctx_bytes)
+            ctx_sz = cs
+            ctx_rva = cr
+            if i == 0u64 {
+                primary_ctx_sz = cs
+                primary_ctx_rva = cr
+            }
+            if !t.stack_bytes.is_empty() {
+                mdmp_align4(mut body)
+                let (ss, sr) = mdmp_push_bytes(mut body, t.stack_bytes)
+                st_start = t.rsp
+                st_sz = ss
+                st_rva = sr
+                mem_ranges.push((st_start, ss, sr))
+            }
+        }
+        thr_locs.push((t.tid, t.teb, st_start, st_sz, st_rva, ctx_sz, ctx_rva))
+    }
+    mdmp_align4(mut body)
+    let thr_list_rva = mdmp_rva(body)
+    body.buf.push_u32_le(thr_locs.len().to_u32())
+    for tl in thr_locs {
+        body.buf.push_u32_le(tl.0)
+        body.buf.push_u32_le(0u32)
+        body.buf.push_u32_le(0x20u32)
+        body.buf.push_u32_le(0u32)
+        body.buf.push_u64_le(tl.1)
+        body.buf.push_u64_le(tl.2)
+        body.buf.push_u32_le(tl.3)
+        body.buf.push_u32_le(tl.4)
+        body.buf.push_u32_le(tl.5)
+        body.buf.push_u32_le(tl.6)
+    }
+    dirs.push((MINIDUMP_THREAD_LIST_STREAM, 4u32 + thr_locs.len().to_u32() * 48u32, thr_list_rva))
+
+    // 5. Optional RIP code window + MemoryListStream (5)
+    if active_rip >= 0x1000u64 {
+        let code_start = sat_sub64(active_rip, 64u64)
+        let code_bytes = safe_read_range(code_start, 256u64)
+        if !code_bytes.is_empty() {
+            let covered = false
+            for mr in mem_ranges {
+                if code_start >= mr.0 && code_start < sat_add64(mr.0, mr.1.to_u64()) {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                mdmp_align4(mut body)
+                let (sz, rva) = mdmp_push_bytes(mut body, code_bytes)
+                mem_ranges.push((code_start, sz, rva))
+            }
+        }
+    }
+    mdmp_align4(mut body)
+    let mem_list_rva = mdmp_rva(body)
+    body.buf.push_u32_le(mem_ranges.len().to_u32())
+    for mr in mem_ranges {
+        body.buf.push_u64_le(mr.0)
+        body.buf.push_u32_le(mr.1)
+        body.buf.push_u32_le(mr.2)
+    }
+    dirs.push((MINIDUMP_MEMORY_LIST_STREAM, 4u32 + mem_ranges.len().to_u32() * 16u32, mem_list_rva))
+
+    // 6. Optional ExceptionStream (6)
+    if exc_rec is .Some(er) {
+        mdmp_align4(mut body)
+        let exc_rva = mdmp_rva(body)
+        body.buf.push_u32_le(main_tid)
+        body.buf.push_u32_le(0u32)
+        body.buf.push_u32_le(er.code)
+        body.buf.push_u32_le(er.flags)
+        body.buf.push_u64_le(er.record)
+        body.buf.push_u64_le(er.address)
+        body.buf.push_u32_le(min32(er.number_parameters, 15u32))
+        body.buf.push_u32_le(0u32)
+        for i in 0u64..15u64 { body.buf.push_u64_le(er.information[i]) }
+        body.buf.push_u32_le(primary_ctx_sz)
+        body.buf.push_u32_le(primary_ctx_rva)
+        dirs.push((MINIDUMP_EXCEPTION_STREAM, 168u32, exc_rva))
+    }
+
+    // 7. UserStreams
+    for us in user_streams {
+        mdmp_align4(mut body)
+        let (sz, rva) = mdmp_push_bytes(mut body, us.1)
+        dirs.push((us.0, sz, rva))
+    }
+
+    let now_unix = DbghelpExtHost.unix_timestamp_secs() ?? 0u32
+    let hdr = std.bytes.Bytes.with_capacity(body_base)
+    hdr.push_u32_le(MINIDUMP_SIGNATURE)
+    hdr.push_u32_le(MINIDUMP_VERSION)
+    hdr.push_u32_le(num_streams.to_u32())
+    hdr.push_u32_le(32u32)
+    hdr.push_u32_le(0u32)
+    hdr.push_u32_le(now_unix)
+    hdr.push_u64_le(dump_type.to_u64())
+    for d in dirs {
+        hdr.push_u32_le(d.0)
+        hdr.push_u32_le(d.1)
+        hdr.push_u32_le(d.2)
+    }
+    if !mdmp_write_all(h_file, hdr.view_of()) { return WIN32_FALSE }
+    if !mdmp_write_all(h_file, body.buf.view_of()) { return WIN32_FALSE }
+    WIN32_TRUE
+}

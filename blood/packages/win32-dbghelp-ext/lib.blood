@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,module.c} and
+// include/dbghelp.h).
+// Copyright 1993 Eric Youngdale, 2000-2007 Eric Pouech.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free runtime state (`DbghelpExtState`), sealed read-only
+/// static guest page (`API_VERSION` and `EXT_API_VERSION`), session/cache/store
+/// data structures, and lifecycle helpers for `win32_dbghelp_ext`.
+///
+/// Allocates zero new `port_guest_mem` TLS or process-global slots and defines
+/// zero 64-bit top-byte handle-tag constants. Every internal cache, source index,
+/// and per-thread string return buffer uses dense `u32` IDs or `GuestHeap` VAs
+/// owned by `DbghelpExtState` and reclaimed on idempotent `.destroy()`.
+namespace win32_dbghelp_ext
+
+// ---------------------------------------------------------------------------
+// Core session & cache structs
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show)
+pub struct SymModule {
+    pub base: u64
+    pub size: u32
+    pub module_name: str
+    pub image_name: str
+}
+
+priv fn sym_module_contains(m: SymModule, addr: u64) -> bool {
+    let span = max32(m.size, 1u32).to_u64()
+    if checked_sub64(addr, m.base) is .Some(off) {
+        off < span
+    } else {
+        false
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CallbackReg {
+    entry: u64
+    context: u64
+    wide: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct FuncEntryProvider {
+    callback: u64
+    context: u64
+    generation: u64
+}
+
+@derive(Eq, Show)
+priv struct DebuggerInit {
+    major: u16
+    minor: u16
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct SymScope {
+    base: u64
+    index: u32
+    has_frame: bool
+    frame: [u64; 4]
+}
+
+@derive(Eq, Show)
+priv struct SymLocal {
+    name: str
+    size: u32
+    type_index: u32
+    parameter: bool
+}
+
+@derive(Eq, Show)
+priv struct SymTyped {
+    locals: Vec<SymLocal>
+    name: str
+    rva: u32
+    size: u32
+    type_index: u32
+    tag: u32
+    flags: u32
+}
+
+@derive(Eq, Show)
+priv struct SymEntry {
+    base: u64
+    scope: u32
+    type_index: u32
+    address: u64
+    index: u32
+    name: str
+    size: u32
+    tag: u32
+    flags: u32
+}
+
+priv fn sym_entry_covers(e: SymEntry, addr: u64) -> bool {
+    let span = max32(e.size, 1u32).to_u64()
+    if checked_sub64(addr, e.address) is .Some(off) {
+        off < span
+    } else {
+        false
+    }
+}
+
+priv struct SymPublicRaw {
+    name: str
+    rva: u32
+    flags: u32
+}
+
+priv struct SymExportRaw {
+    name: str
+    rva: u32
+}
+
+priv struct SymMethodRaw {
+    token: u32
+    typed: SymTyped
+}
+
+priv struct SymModuleInfo {
+    sym_type: u32
+    alias: Option<str>
+    loaded_image: str
+    timestamp: u32
+    checksum: u32
+    pdb: str
+    pdb_sig: u32
+    pdb_guid: [u8; 16]
+    pdb_age: u32
+    pdb_unmatched: bool
+    publics: Vec<SymPublicRaw>
+    typed: Vec<SymTyped>
+    methods: Vec<SymMethodRaw>
+    unwind: UnwindCatalog
+}
+
+priv fn sym_module_info_default() -> SymModuleInfo {
+    SymModuleInfo {
+        sym_type: SYM_TYPE_NONE
+        alias: .None
+        loaded_image: ""
+        timestamp: 0u32
+        checksum: 0u32
+        pdb: ""
+        pdb_sig: 0u32
+        pdb_guid: [0u8; 16]
+        pdb_age: 0u32
+        pdb_unmatched: false
+        publics: []
+        typed: []
+        methods: []
+        unwind: UnwindCatalog.Absent
+    }
+}
+
+priv struct SymStore {
+    base: u64
+    source_index_id: Option<u32>
+    info: Option<SymModuleInfo>
+    deferred: bool
+    entries: Vec<SymEntry>
+    tokens: Map<u32, u64>
+    locals: Map<u32, Vec<SymEntry>>
+}
+
+priv fn sym_store_empty(base: u64) -> SymStore {
+    SymStore {
+        base
+        source_index_id: .None
+        info: .None
+        deferred: false
+        entries: []
+        tokens: Map.new()
+        locals: Map.new()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PdbLineEntry {
+    rva: u32
+    end_rva: u32
+    line: u32
+    file_idx: u64
+    obj_idx: u64
+    block_idx: u64
+}
+
+priv struct PdbLineCache {
+    inline: InlineTable
+    types: Option<TypeTable>
+    objects: Vec<str>
+    key_base: u64
+    files: Vec<str>
+    /// Guest-heap NUL-terminated ANSI and UTF-16LE file paths (freed when cache closes).
+    ansi_file_vas: Vec<u64>
+    wide_file_vas: Vec<u64>
+    lines: Vec<PdbLineEntry>
+}
+
+priv struct LineCacheSlot {
+    live: bool
+    cache: PdbLineCache
+}
+
+priv struct SourceIndexSlot {
+    live: bool
+    index: SourceIndex
+}
+
+priv struct SymSession {
+    process: u64
+    scope: Option<SymScope>
+    registration: Option<CallbackReg>
+    function_provider: Option<FuncEntryProvider>
+    records: Map<u64, SymStore>
+    last_index: u32
+    search_path: str
+    modules: Vec<SymModule>
+    /// `SymModule` -> `.Some(cache_id)` or `.None` (negative cache).
+    pdb_lines: Map<SymModule, Option<u32>>
+}
+
+/// Owned, global-free runtime state for `win32_dbghelp_ext`.
+/// Call `.destroy()` when tearing down the guest process (idempotent).
+pub struct DbghelpExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    /// Dynamic/static `.pdata` function tables consulted by `StackWalk*` and
+    /// `SymFunctionTableAccess*`.
+    pub function_tables: x86_eh.FunctionTableRegistry
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv sym_options: u32
+    priv ext_options: [i32; 5]
+    priv parent_hwnd: u64
+    priv debugger_init: Option<DebuggerInit>
+    priv sessions: Vec<SymSession>
+    priv line_caches: Vec<LineCacheSlot>
+    priv source_indices: Vec<SourceIndexSlot>
+    priv srv_text_a: Map<u32, u64>
+    priv srv_text_w: Map<u32, u64>
+    priv home_fallback_a: Map<u32, u64>
+    priv home_fallback_w: Map<u32, u64>
+    priv type_name_allocs: Set<u64>
+    priv active_fe_sessions: Vec<u64>
+    priv next_provider_gen: u64
+    priv next_line_key: u64
+    priv next_source_gen: u64
+    priv destroyed: bool
+}
+
+/// Construct a `DbghelpExtState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn DbghelpExtState.new() -> DbghelpExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    DbghelpExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `DbghelpExtState` rooted at `(dispatch_base, dispatch_stride)`.
+pub fn DbghelpExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> DbghelpExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, dispatch_stride) else { fail .DispatchOverflow }
+    if checked_add64(dispatch_base, span).is_none() { fail .DispatchOverflow }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    // Write read-only API_VERSION = [4, 0, 2, 0] and EXT_API_VERSION = [5, 5, 5, 0].
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_API_VERSION + 0u64, 4u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_API_VERSION + 2u64, 0u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_API_VERSION + 4u64, 2u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_API_VERSION + 6u64, 0u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_EXT_API_VERSION + 0u64, 5u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_EXT_API_VERSION + 2u64, 5u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_EXT_API_VERSION + 4u64, 5u16)?
+        port_guest_mem.wr_u16(page_va + STATIC_OFF_EXT_API_VERSION + 6u64, 0u16)?
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    DbghelpExtState {
+        dispatch_base
+        dispatch_stride
+        function_tables: x86_eh.FunctionTableRegistry.new()
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        sym_options: 0u32
+        ext_options: [WIN32_FALSE; 5]
+        parent_hwnd: 0u64
+        debugger_init: .None
+        sessions: []
+        line_caches: []
+        source_indices: []
+        srv_text_a: Map.new()
+        srv_text_w: Map.new()
+        home_fallback_a: Map.new()
+        home_fallback_w: Map.new()
+        type_name_allocs: Set.new()
+        active_fe_sessions: []
+        next_provider_gen: 1u64
+        next_line_key: 1u64
+        next_source_gen: 1u64
+        destroyed: false
+    }
+}
+
+/// Return `true` after `DbghelpExtState.destroy()` has run.
+pub fn DbghelpExtState.is_destroyed(st: DbghelpExtState) -> bool { st.destroyed }
+
+/// Number of currently active `dbghelp` symbol sessions.
+pub fn DbghelpExtState.session_count(st: DbghelpExtState) -> u64 { st.sessions.len() }
+
+/// Return current accounting statistics for `st`'s owned `GuestHeap`.
+pub fn DbghelpExtState.heap_stats(st: DbghelpExtState) -> win32_rt_base.HeapStats {
+    st.heap.stats()
+}
+
+/// Free a UTF-16LE type name previously allocated on `st`'s fallback heap when
+/// `DbghelpExtHost.local_alloc` returned `.None` (for wiring `LocalFree`).
+pub fn DbghelpExtState.free_type_name(
+    mut st: DbghelpExtState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return false }
+    if !st.type_name_allocs.remove(ptr) { return false }
+    (try st.heap.free(ptr)).is_ok()
+}
+
+/// Unmap the sealed static page and owned `GuestHeap`, and clear all sessions,
+/// cached PDB line/type tables, source indices, and scratch buffers. Idempotent.
+pub fn DbghelpExtState.destroy(mut st: DbghelpExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.sessions.clear()
+    st.line_caches.clear()
+    st.source_indices.clear()
+    st.function_tables.clear()
+    st.srv_text_a.clear()
+    st.srv_text_w.clear()
+    st.home_fallback_a.clear()
+    st.home_fallback_w.clear()
+    st.type_name_allocs.clear()
+    st.active_fe_sessions.clear()
+    st.debugger_init = .None
+    st.parent_hwnd = 0u64
+    if st.static_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+        st.static_page_va = 0u64
+        st.static_page_len = 0u64
+    }
+    if (try st.heap.destroy()) is .Err(e) {
+        set_last_error(e.win32_code())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal session / cache / scratch-buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_session_idx(st: DbghelpExtState, process: u64) -> Option<u64> {
+    for i in 0u64..st.sessions.len() {
+        if st.sessions[i].process == process { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_session_idx(mut st: DbghelpExtState, process: u64) -> u64 {
+    if find_session_idx(st, process) is .Some(i) { return i }
+    let idx = st.sessions.len()
+    st.sessions.push(SymSession {
+        process
+        scope: .None
+        registration: .None
+        function_provider: .None
+        records: Map.new()
+        last_index: 0u32
+        search_path: ""
+        modules: []
+        pdb_lines: Map.new()
+    })
+    idx
+}
+
+priv fn release_line_cache(
+    mut st: DbghelpExtState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let idx = id.to_u64()
+    if idx >= st.line_caches.len() || !st.line_caches[idx].live { return }
+    st.line_caches[idx].live = false
+    let ansi_vas = st.line_caches[idx].cache.ansi_file_vas.clone()
+    let wide_vas = st.line_caches[idx].cache.wide_file_vas.clone()
+    st.line_caches[idx].cache = empty_line_cache()
+    for va in ansi_vas { free_guest(mut st, va) }
+    for va in wide_vas { free_guest(mut st, va) }
+}
+
+priv fn release_source_index(
+    mut st: DbghelpExtState,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let idx = id.to_u64()
+    if idx >= st.source_indices.len() || !st.source_indices[idx].live { return }
+    st.source_indices[idx].live = false
+    let va = st.source_indices[idx].index.tokens_va
+    st.source_indices[idx].index = empty_source_index()
+    free_guest(mut st, va)
+}
+
+priv fn insert_line_cache(
+    mut st: DbghelpExtState,
+    move cache: PdbLineCache,
+) -> u32 {
+    for i in 0u64..st.line_caches.len() {
+        if !st.line_caches[i].live {
+            st.line_caches[i] = LineCacheSlot { live: true, cache: move cache }
+            return i.to_u32()
+        }
+    }
+    let id = st.line_caches.len().to_u32()
+    st.line_caches.push(LineCacheSlot { live: true, cache: move cache })
+    id
+}
+
+priv fn insert_source_index(
+    mut st: DbghelpExtState,
+    move index: SourceIndex,
+) -> u32 {
+    for i in 0u64..st.source_indices.len() {
+        if !st.source_indices[i].live {
+            st.source_indices[i] = SourceIndexSlot { live: true, index: move index }
+            return i.to_u32()
+        }
+    }
+    let id = st.source_indices.len().to_u32()
+    st.source_indices.push(SourceIndexSlot { live: true, index: move index })
+    id
+}
+
+priv fn reserve_line_keys(mut st: DbghelpExtState, count: u64) -> Option<u64> {
+    let start = st.next_line_key
+    let .Some(next) = checked_add64(start, count) else { return .None }
+    st.next_line_key = next
+    .Some(start)
+}
+
+priv fn reserve_source_gen(mut st: DbghelpExtState) -> Option<u64> {
+    let cur = st.next_source_gen
+    let .Some(next) = checked_add64(cur, 1u64) else { return .None }
+    st.next_source_gen = next
+    .Some(cur)
+}
+
+priv fn session_search_path(st: DbghelpExtState, process: u64) -> str fails { DbgErr } {
+    let .Some(idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    st.sessions[idx].search_path.clone()
+}
+
+priv fn session_find_module_idx_containing(s: SymSession, addr: u64) -> Option<u64> {
+    for i in 0u64..s.modules.len() {
+        if sym_module_contains(s.modules[i], addr) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn session_find_module_idx_base(s: SymSession, base: u64) -> Option<u64> {
+    for i in 0u64..s.modules.len() {
+        if s.modules[i].base == base { return .Some(i) }
+    }
+    .None
+}
+
+priv fn store_thread_scratch(
+    mut st: DbghelpExtState,
+    slot_kind: u32,
+    raw: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // slot_kind: 0=srv_a, 1=srv_w, 2=home_a, 3=home_w
+    let tid = current_tid_u32()
+    let .Some(new_va) = alloc_guest_bytes(mut st, raw) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let old_opt = match slot_kind {
+        0u32 => {
+            let p = st.srv_text_a.remove(tid)
+            st.srv_text_a.insert(tid, new_va)
+            p
+        }
+        1u32 => {
+            let p = st.srv_text_w.remove(tid)
+            st.srv_text_w.insert(tid, new_va)
+            p
+        }
+        2u32 => {
+            let p = st.home_fallback_a.remove(tid)
+            st.home_fallback_a.insert(tid, new_va)
+            p
+        }
+        _ => {
+            let p = st.home_fallback_w.remove(tid)
+            st.home_fallback_w.insert(tid, new_va)
+            p
+        }
+    }
+    if old_opt is .Some(old_va) { free_guest(mut st, old_va) }
+    new_va
+}
+
+priv fn empty_line_cache() -> PdbLineCache {
+    PdbLineCache {
+        inline: empty_inline_table()
+        types: .None
+        objects: []
+        key_base: 0u64
+        files: []
+        ansi_file_vas: []
+        wide_file_vas: []
+        lines: []
+    }
+}
+
+priv fn remove_session_at(
+    mut st: DbghelpExtState,
+    sidx: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    // Collect cache IDs and source index IDs before removing the session.
+    let cache_ids: Vec<u32> = []
+    let keys = st.sessions[sidx].pdb_lines.keys_view()
+    for k in keys {
+        if st.sessions[sidx].pdb_lines.get_view(k) is .Some(v) {
+            if v is .Some(cid) { cache_ids.push(cid) }
+        }
+    }
+    let src_ids: Vec<u32> = []
+    let rkeys = st.sessions[sidx].records.keys_view()
+    for rk in rkeys {
+        if st.sessions[sidx].records.get_view(rk) is .Some(store) {
+            if store.source_index_id is .Some(sid) { src_ids.push(sid) }
+        }
+    }
+    // Remove sidx from st.sessions.
+    let kept: Vec<SymSession> = Vec.with_capacity(st.sessions.len() - 1u64)
+    let i = 0u64
+    let old = std.mem.replace(mut st.sessions, [])
+    let rem = old.len()
+    let _ = rem
+    for s in old {
+        if i != sidx { kept.push(s.clone()) }
+        i += 1u64
+    }
+    st.sessions = move kept
+    for cid in cache_ids { release_line_cache(mut st, cid) }
+    for sid in src_ids { release_source_index(mut st, sid) }
+}
+
+priv fn remove_module_from_session(
+    mut st: DbghelpExtState,
+    sidx: u64,
+    midx: u64,
+) -> SymModule needs { port_guest_mem.GuestMemSys } {
+    let target = st.sessions[sidx].modules[midx].clone()
+    let kept: Vec<SymModule> = []
+    for i in 0u64..st.sessions[sidx].modules.len() {
+        if i != midx { kept.push(st.sessions[sidx].modules[i].clone()) }
+    }
+    st.sessions[sidx].modules = move kept
+    if st.sessions[sidx].pdb_lines.remove(target.clone()) is .Some(opt_cid) {
+        if opt_cid is .Some(cid) { release_line_cache(mut st, cid) }
+    }
+    if st.sessions[sidx].scope is .Some(sc) && sc.base == target.base {
+        st.sessions[sidx].scope = .None
+    }
+    if st.sessions[sidx].records.remove(target.base) is .Some(store) {
+        if store.source_index_id is .Some(sid) { release_source_index(mut st, sid) }
+    }
+    target
+}

@@ -1,0 +1,1037 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/extensions.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,dbghelp_private.h,
+// module.c,stack.c} and include/{dbghelp.h,wdbgexts.h}).
+// Copyright 1993, 1996 Eric Youngdale, 1995 Alexandre Julliard,
+// 1999 Ove Kåven, 2000-2007 Eric Pouech.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Core symbol session lifecycle, module enumeration, extended options,
+/// `WinDbgExtensionDllInit`, `wine_get_module_information`, `SymSetParentWindow`,
+/// `SymEnumSym`, `StackWalk64`, and `StackWalkEx` (backed by `x86_eh` and
+/// `DbghelpExtHost`). Also exposes `pub fn` parity entry points for the 34 core
+/// `dbghelp.dll` exports whose dispatch slots live in `win32_dbghelp_imm` so a
+/// runner can route both bands onto one unified `DbghelpExtState`.
+namespace win32_dbghelp_ext
+
+priv const SW_SCRATCH_DATA_BYTES: u64 = 528u64
+priv const SW_SCRATCH_TOTAL_BYTES: u64 = 544u64
+priv const SW_SLOT_FN_TABLE: u64 = 72u64
+priv const SW_SLOT_MOD_BASE: u64 = 90u64
+
+// ---------------------------------------------------------------------------
+// Options, function-table lookup, and session/module helpers
+// ---------------------------------------------------------------------------
+
+pub fn sym_set_options(
+    mut st: DbghelpExtState,
+    opts: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    st.sym_options = opts
+    notify_options_changed(mut st, opts)
+    opts
+}
+
+pub fn sym_get_options(st: DbghelpExtState) -> u32 {
+    st.sym_options
+}
+
+priv fn lookup_rf_no_callbacks(
+    st: DbghelpExtState,
+    pc: u64,
+) -> Option<HostRuntimeFunction> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let hit_opt = st.function_tables.lookup_no_callbacks_with(pc, { addr, mut dst => safe_read_into(addr, mut dst) })
+    if hit_opt is .Some(hit) {
+        return .Some(HostRuntimeFunction {
+            image_base: hit.image_base
+            begin_rva: hit.entry.begin_rva
+            end_rva: hit.entry.end_rva
+            unwind_rva: hit.entry.unwind_rva
+            record_va: hit.entry_addr
+        })
+    }
+    DbghelpExtHost.lookup_function_entry_no_callbacks(pc)
+}
+
+priv fn lookup_rf_with_callbacks(
+    st: DbghelpExtState,
+    pc: u64,
+) -> Option<HostRuntimeFunction> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let hit = st.function_tables.lookup_with(
+        pc,
+        { addr, mut dst => safe_read_into(addr, mut dst) },
+        { cb, target_pc => match cb.target {
+            .Guest { va } => call_guest8(va, target_pc, cb.context, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            .Host { .. } => .None
+        } },
+    )
+    if hit is .Some(h) {
+        return .Some(HostRuntimeFunction {
+            image_base: h.image_base
+            begin_rva: h.entry.begin_rva
+            end_rva: h.entry.end_rva
+            unwind_rva: h.entry.unwind_rva
+            record_va: h.entry_addr
+        })
+    }
+    DbghelpExtHost.lookup_function_entry(pc)
+}
+
+pub fn sym_function_table_access_64(
+    st: DbghelpExtState,
+    _process: u64,
+    addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    match lookup_rf_with_callbacks(st, addr) {
+        .Some(hrf) => hrf.record_va
+        .None => 0u64
+    }
+}
+
+pub fn sym_get_module_base_64(
+    st: DbghelpExtState,
+    process: u64,
+    addr: u64,
+) -> u64 needs { DbghelpExtHost } {
+    if find_session_idx(st, process) is .Some(sidx) {
+        return match session_find_module_idx_containing(st.sessions[sidx], addr) {
+            .Some(midx) => st.sessions[sidx].modules[midx].base
+            .None => 0u64
+        }
+    }
+    DbghelpExtHost.module_from_address(addr) ?? 0u64
+}
+
+priv fn default_symbol_path() -> str needs { DbghelpExtHost } {
+    if DbghelpExtHost.default_search_path() is .Some(sp) { return sp }
+    let out = "."
+    if DbghelpExtHost.get_env("_NT_SYMBOL_PATH") is .Some(v) {
+        if !v.is_empty() { out = "$out;$v" }
+    }
+    if DbghelpExtHost.get_env("_NT_ALT_SYMBOL_PATH") is .Some(v) {
+        if !v.is_empty() { out = "$out;$v" }
+    }
+    out
+}
+
+priv fn loaded_symbol_modules(process: u64) -> Option<Vec<SymModule>> needs { DbghelpExtHost } {
+    if process != CURRENT_PROCESS_HANDLE {
+        if DbghelpExtHost.is_valid_process(process) != .Some(true) { return .None }
+    }
+    let lms = DbghelpExtHost.loaded_modules()?
+    let out: Vec<SymModule> = Vec.with_capacity(lms.len())
+    for lm in lms {
+        let leaf = path_basename(lm.path)
+        let mname = if leaf.ends_with(".dll") || leaf.ends_with(".exe") {
+            str_slice(leaf, 0u64, leaf.len() - 4u64)
+        } else {
+            leaf
+        }
+        out.push(SymModule { base: lm.base, size: lm.size, module_name: move mname, image_name: move lm.path })
+    }
+    .Some(move out)
+}
+
+priv fn init_sym_state(
+    mut st: DbghelpExtState,
+    process: u64,
+    search_path: Option<str>,
+    invade: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if find_session_idx(st, process).is_some() { return WIN32_TRUE }
+    let modules: Vec<SymModule> = if invade {
+        let .Some(ms) = loaded_symbol_modules(process) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        ms
+    } else {
+        []
+    }
+    let sp = match search_path {
+        .Some(s) => s.clone()
+        .None => default_symbol_path()
+    }
+    let sidx = ensure_session_idx(mut st, process)
+    st.sessions[sidx].search_path = move sp
+    st.sessions[sidx].modules = move modules
+    WIN32_TRUE
+}
+
+pub fn sym_initialize(
+    mut st: DbghelpExtState, process: u64, search_va: u64, invade: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    init_sym_state(mut st, process, read_guest_cstr_opt(search_va, DEFAULT_MAX_STR_LEN), invade != 0i32)
+}
+
+pub fn sym_initialize_w(
+    mut st: DbghelpExtState, process: u64, search_va: u64, invade: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    init_sym_state(mut st, process, read_guest_wstr_opt(search_va, DEFAULT_MAX_STR_LEN), invade != 0i32)
+}
+
+pub fn sym_cleanup(
+    mut st: DbghelpExtState, process: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    remove_session_at(mut st, sidx)
+    WIN32_TRUE
+}
+
+pub fn sym_refresh_module_list(
+    mut st: DbghelpExtState, process: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let .Some(modules) = loaded_symbol_modules(process) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    for m in modules {
+        if session_find_module_idx_base(st.sessions[sidx], m.base).is_none() {
+            st.sessions[sidx].modules.push(m.clone())
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn sym_unload_module_64(
+    mut st: DbghelpExtState, process: u64, address: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+    let _ = remove_module_from_session(mut st, sidx, midx)
+    WIN32_TRUE
+}
+
+priv fn sym_get_search_path_impl(
+    st: DbghelpExtState, process: u64, dst: u64, cap: u32, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    write_guest_fixed_str(dst, cap.to_u64(), st.sessions[sidx].search_path, wide)
+    WIN32_TRUE
+}
+
+pub fn sym_get_search_path(
+    st: DbghelpExtState, p: u64, dst: u64, cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sym_get_search_path_impl(st, p, dst, cap, false)
+}
+
+pub fn sym_get_search_path_w(
+    st: DbghelpExtState, p: u64, dst: u64, cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sym_get_search_path_impl(st, p, dst, cap, true)
+}
+
+priv fn sym_set_search_path_impl(
+    mut st: DbghelpExtState, process: u64, path_opt: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let sp = match path_opt {
+        .Some(s) => s.clone()
+        .None => default_symbol_path()
+    }
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    st.sessions[sidx].search_path = move sp
+    // Invalidate negative PDB cache entries so newly added directories retry.
+    let drop_keys: Vec<SymModule> = []
+    let keys = st.sessions[sidx].pdb_lines.keys_view()
+    for k in keys {
+        if st.sessions[sidx].pdb_lines.get_view(k) is .Some(v) {
+            if v.is_none() { drop_keys.push(k.clone()) }
+        }
+    }
+    for dk in drop_keys {
+        let _ = st.sessions[sidx].pdb_lines.remove(dk)
+    }
+    WIN32_TRUE
+}
+
+pub fn sym_set_search_path(
+    mut st: DbghelpExtState, p: u64, sp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_set_search_path_impl(mut st, p, read_guest_cstr_opt(sp, DEFAULT_MAX_STR_LEN))
+}
+
+pub fn sym_set_search_path_w(
+    mut st: DbghelpExtState, p: u64, sp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_set_search_path_impl(mut st, p, read_guest_wstr_opt(sp, DEFAULT_MAX_STR_LEN))
+}
+
+pub fn sym_load_module_64(
+    mut st: DbghelpExtState,
+    process: u64,
+    _file: u64,
+    image_va: u64,
+    module_va: u64,
+    base_of_dll: u64,
+    size_of_dll: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let img = read_guest_cstr_opt(image_va, DEFAULT_MAX_STR_LEN) ?? ""
+    let mname = read_guest_cstr_opt(module_va, DEFAULT_MAX_STR_LEN) ?? path_basename(img)
+    let base = if base_of_dll != 0u64 {
+        base_of_dll
+    } else {
+        let q: Option<str> = if img.is_empty() { .None } else { .Some(img.clone()) }
+        DbghelpExtHost.get_module_handle(q) ?? 0u64
+    }
+    if base == 0u64 {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return 0u64
+    }
+    let sidx = ensure_session_idx(mut st, process)
+    while session_find_module_idx_base(st.sessions[sidx], base) is .Some(midx) {
+        let _ = remove_module_from_session(mut st, sidx, midx)
+    }
+    st.sessions[sidx].modules.push(SymModule {
+        base, size: size_of_dll, module_name: move mname, image_name: move img
+    })
+    base
+}
+
+priv fn find_sym_module_or_loader(
+    st: DbghelpExtState,
+    process: u64,
+    addr: u64,
+) -> Option<SymModule> needs { DbghelpExtHost } {
+    if find_session_idx(st, process) is .Some(sidx) {
+        return match session_find_module_idx_containing(st.sessions[sidx], addr) {
+            .Some(midx) => .Some(st.sessions[sidx].modules[midx].clone())
+            .None => .None
+        }
+    }
+    if DbghelpExtHost.loaded_modules() is .Some(lms) {
+        for lm in lms {
+            if addr >= lm.base && addr < sat_add64(lm.base, lm.size.to_u64()) {
+                return .Some(SymModule {
+                    base: lm.base, size: lm.size,
+                    module_name: path_basename(lm.path), image_name: move lm.path
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn sym_get_module_info_impl(
+    st: DbghelpExtState, process: u64, addr: u64, info_va: u64, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(m) = find_sym_module_or_loader(st, process, addr) else {
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+    let .Some(raw_cb) = guest_rd_u32(info_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let max_cb = if wide { 3264u64 } else { 1680u64 }
+    let min_cb = if wide { 1124u64 } else { 584u64 }
+    let cb = min64(raw_cb.to_u64(), max_cb)
+    if cb < min_cb || is_inaccessible(info_va, cb, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_zero(info_va + 4u64, cb - 4u64)
+    let _ = guest_wr_u64(info_va + 8u64, m.base)
+    let _ = guest_wr_u32(info_va + 16u64, m.size)
+    let _ = guest_wr_u32(info_va + 32u64, 3u32)
+    write_guest_fixed_str(info_va + 36u64, 32u64, m.module_name, wide)
+    write_guest_fixed_str(info_va + (if wide { 100u64 } else { 68u64 }), 256u64, m.image_name, wide)
+    write_guest_fixed_str(info_va + (if wide { 612u64 } else { 324u64 }), 256u64, m.image_name, wide)
+    sym_module_fields(st, process, m, info_va, cb, wide)
+    WIN32_TRUE
+}
+
+pub fn sym_get_module_info_64(
+    st: DbghelpExtState, p: u64, addr: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_get_module_info_impl(st, p, addr, out, false)
+}
+
+pub fn sym_get_module_info_w64(
+    st: DbghelpExtState, p: u64, addr: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_get_module_info_impl(st, p, addr, out, true)
+}
+
+priv fn sym_from_addr_fallback(
+    st: DbghelpExtState, process: u64, addr: u64, disp: u64, out: u64, layout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(name) = DbghelpExtHost.symbolize(addr) else {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    let mod_base = sym_get_module_base_64(st, process, addr)
+    let delta = if mod_base != 0u64 && addr >= mod_base { addr - mod_base } else { 0u64 }
+    if disp != 0u64 { let _ = guest_wr_u64(disp, delta) }
+    if layout == SYM_LAYOUT_LEGACY {
+        let max_name = (guest_rd_u32(out + 24u64) ?? 0u32).to_u64()
+        let _ = guest_wr_u64(out + 8u64, addr)
+        if max_name > 0u64 { write_guest_fixed_str(out + 28u64, max_name, name, false) }
+    } else {
+        let wide = layout == SYM_LAYOUT_WIDE
+        let max_name = (guest_rd_u32(out + 80u64) ?? 0u32).to_u64()
+        let _ = guest_wr_u64(out + 32u64, mod_base)
+        let _ = guest_wr_u64(out + 56u64, addr)
+        let full = if wide { win32_rt_base.utf8_to_utf16_units(name).len() } else { name.len() }
+        let copy_n = if max_name > 0u64 { min64(full, max_name - 1u64) } else { 0u64 }
+        let _ = guest_wr_u32(out + 76u64, copy_n.to_u32())
+        if max_name > 0u64 { write_guest_fixed_str(out + 84u64, max_name, name, wide) }
+    }
+    WIN32_TRUE
+}
+
+pub fn sym_from_addr(
+    mut st: DbghelpExtState, p: u64, addr: u64, disp: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if sym_by_address(mut st, p, addr, disp, out, SYM_LAYOUT_ANSI) is .Some(v) { return v }
+    sym_from_addr_fallback(st, p, addr, disp, out, SYM_LAYOUT_ANSI)
+}
+
+pub fn sym_from_addr_w(
+    mut st: DbghelpExtState, p: u64, addr: u64, disp: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if sym_by_address(mut st, p, addr, disp, out, SYM_LAYOUT_WIDE) is .Some(v) { return v }
+    sym_from_addr_fallback(st, p, addr, disp, out, SYM_LAYOUT_WIDE)
+}
+
+pub fn sym_get_sym_from_addr_64(
+    mut st: DbghelpExtState, p: u64, addr: u64, disp: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if sym_by_address(mut st, p, addr, disp, out, SYM_LAYOUT_LEGACY) is .Some(v) { return v }
+    sym_from_addr_fallback(st, p, addr, disp, out, SYM_LAYOUT_LEGACY)
+}
+
+// ---------------------------------------------------------------------------
+// Module enumeration & extensions.rs exports
+// ---------------------------------------------------------------------------
+
+priv fn enum_loaded_modules_impl(
+    mut st: DbghelpExtState, callback: u64, user_ctx: u64, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(mods) = DbghelpExtHost.loaded_modules() else { return fail_bool(ERROR_NOT_SUPPORTED) }
+    for m in mods {
+        let va_opt = if wide { alloc_guest_wstr(mut st, m.path) } else { alloc_guest_cstr(mut st, m.path) }
+        let .Some(name_va) = va_opt else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let ret_opt = call_guest8(callback, name_va, m.base, m.size.to_u64(), user_ctx, 0u64, 0u64, 0u64, 0u64)
+        free_guest(mut st, name_va)
+        let .Some(ret) = ret_opt else { return fail_bool(ERROR_NOT_SUPPORTED) }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    WIN32_TRUE
+}
+
+pub fn enumerate_loaded_modules_64(
+    mut st: DbghelpExtState, _p: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    enum_loaded_modules_impl(mut st, cb, ctx, false)
+}
+
+pub fn enumerate_loaded_modules_w64(
+    mut st: DbghelpExtState, _p: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    enum_loaded_modules_impl(mut st, cb, ctx, true)
+}
+
+priv fn enum_sym_modules_impl(
+    mut st: DbghelpExtState, process: u64, callback: u64, ctx: u64, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if callback == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let snap: Vec<SymModule> = []
+    for m in st.sessions[sidx].modules { snap.push(m.clone()) }
+    for m in snap {
+        let va_opt = if wide {
+            alloc_guest_wstr(mut st, m.module_name)
+        } else {
+            alloc_guest_cstr(mut st, m.module_name)
+        }
+        let .Some(name_va) = va_opt else { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let ret_opt = call_guest8(callback, name_va, m.base, ctx, 0u64, 0u64, 0u64, 0u64, 0u64)
+        free_guest(mut st, name_va)
+        let .Some(ret) = ret_opt else { return fail_bool(ERROR_NOT_SUPPORTED) }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    WIN32_TRUE
+}
+
+pub fn sym_enumerate_modules_64(
+    mut st: DbghelpExtState, p: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    enum_sym_modules_impl(mut st, p, cb, ctx, false)
+}
+
+pub fn sym_enumerate_modules_w64(
+    mut st: DbghelpExtState, p: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    enum_sym_modules_impl(mut st, p, cb, ctx, true)
+}
+
+priv fn ext_option_slot(key: u32) -> Option<u64> {
+    if key == 0u32 { return .Some(0u64) }
+    if key >= 1000u32 && key <= 1003u32 { return .Some((key - 999u32).to_u64()) }
+    .None
+}
+
+pub fn sym_set_extended_option(mut st: DbghelpExtState, option: u32, value: i32) -> i32 {
+    let .Some(slot) = ext_option_slot(option) else { return WIN32_FALSE }
+    let prev = st.ext_options[slot]
+    st.ext_options[slot] = value
+    prev
+}
+
+pub fn sym_get_extended_option(st: DbghelpExtState, option: u32) -> i32 {
+    let .Some(slot) = ext_option_slot(option) else { return WIN32_FALSE }
+    st.ext_options[slot]
+}
+
+pub fn sym_enum_sym(
+    mut st: DbghelpExtState, p: u64, base: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_enum_symbols(mut st, p, base, 0u64, cb, ctx)
+}
+
+pub fn sym_set_parent_window(
+    mut st: DbghelpExtState, hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if hwnd != 0u64 && DbghelpExtHost.is_window(hwnd) != .Some(true) {
+        return fail_bool(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    st.parent_hwnd = hwnd
+    WIN32_TRUE
+}
+
+pub fn win_dbg_extension_dll_init(
+    mut st: DbghelpExtState, apis: u64, major: u16, minor: u16,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if apis == 0u64 {
+        st.debugger_init = .None
+        return
+    }
+    let .Some(hdr) = safe_read_vec(apis, 4u64) else { return }
+    let sz = (rd_u32(hdr, 0u64) ?? 0u32).to_u64()
+    if sz < 4u64 { return }
+    let n = min64(sz, WINDBG_EXT_API_BYTES)
+    let .Some(raw) = safe_read_vec(apis, n) else { return }
+    let buf = alloc_zero_vec_u8(WINDBG_EXT_API_BYTES)
+    for i in 0u64..n { buf[i] = raw[i] }
+    st.debugger_init = .Some(DebuggerInit { major, minor, bytes: move buf })
+}
+
+pub fn wine_get_module_information(
+    st: DbghelpExtState, process: u64, address: u64, out: u64, len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if sym_get_extended_option(st, WINE_EXTENSION_API) == WIN32_FALSE {
+        return fail_bool(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    let .Some(sidx) = find_session_idx(st, process) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let n = len.to_u64()
+    if n > 12u64 { return WIN32_FALSE }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+    let base = st.sessions[sidx].modules[midx].base
+    let is_virt = match st.sessions[sidx].records.get_view(base) {
+        .Some(store) => sym_store_is_virtual(store)
+        .None => false
+    }
+    if n != 0u64 {
+        if out == 0u64 || is_inaccessible(out, n, true) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let info = std.bytes.Bytes.with_capacity(12u64)
+        info.push_u32_le(3u32)
+        info.push_u32_le(4u32 | (if is_virt { 2u32 } else { 0u32 }))
+        info.push_u32_le(0u32)
+        let _ = guest_write_bytes(out, info.view_of()[0u64..n])
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// StackWalk64 & StackWalkEx
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct Address64 {
+    offset: u64 = 0u64
+    segment: u16 = 0u16
+    mode: u32 = 0u32
+}
+
+priv fn flat_addr(offset: u64) -> Address64 {
+    Address64 { offset, segment: 0u16, mode: ADDR_MODE_FLAT }
+}
+
+priv fn sf_read_addr(raw: [u8], off: u64) -> Address64 {
+    Address64 {
+        offset: rd_u64(raw, off) ?? 0u64
+        segment: rd_u16(raw, off + 8u64) ?? 0u16
+        mode: rd_u32(raw, off + 12u64) ?? 0u32
+    }
+}
+
+priv fn sf_write_u32(mut raw: [u8], off: u64, v: u32) {
+    raw[off] = (v & 0xFFu32).to_u8()
+    raw[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    raw[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    raw[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn sf_write_u64(mut raw: [u8], off: u64, v: u64) {
+    sf_write_u32(mut raw, off, low_u32(v))
+    sf_write_u32(mut raw, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn sf_write_addr(mut raw: [u8], off: u64, a: Address64) {
+    sf_write_u64(mut raw, off, a.offset)
+    raw[off + 8u64] = (a.segment & 0xFFu16).to_u8()
+    raw[off + 9u64] = ((a.segment >> 8u16) & 0xFFu16).to_u8()
+    raw[off + 10u64] = 0u8
+    raw[off + 11u64] = 0u8
+    sf_write_u32(mut raw, off + 12u64, a.mode)
+}
+
+priv fn sw_available(ptr: u64, len: u64) -> bool needs { DbghelpExtHost } {
+    ptr != 0u64 && !is_inaccessible(ptr, len, false) && !is_inaccessible(ptr, len, true)
+}
+
+priv fn sw_read_mem_scratch(
+    scratch_va: u64,
+    h_process: u64,
+    read_mem_cb: u64,
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let n = dst.len()
+    if addr < 0x1000u64 || n == 0u64 { return false }
+    if read_mem_cb != 0u64 {
+        if scratch_va == 0u64 || n > SW_SCRATCH_DATA_BYTES { return false }
+        let nread_va = scratch_va + SW_SCRATCH_DATA_BYTES
+        let _ = guest_wr_u32(nread_va, 0u32)
+        let .Some(ok) = call_guest8(read_mem_cb, h_process, addr, scratch_va, n, nread_va, 0u64, 0u64, 0u64) else {
+            return false
+        }
+        if low_u32(ok).cast_signed() == WIN32_FALSE { return false }
+        let .Some(nread) = guest_rd_u32(nread_va) else { return false }
+        if nread.to_u64() != n { return false }
+        return (try port_guest_mem.read_into(scratch_va, mut dst)).is_ok()
+    }
+    safe_read_into(addr, mut dst)
+}
+
+priv fn sw_read_u64_scratch(
+    scratch_va: u64,
+    h_process: u64,
+    read_mem_cb: u64,
+    addr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let b = [0u8; 8]
+    if !sw_read_mem_scratch(scratch_va, h_process, read_mem_cb, addr, mut b) { return .None }
+    rd_u64(b, 0u64)
+}
+
+priv fn sw_is_default_ft(st: DbghelpExtState, cb: u64) -> bool needs { DbghelpExtHost } {
+    if cb == 0u64 { return true }
+    if cb == DISPATCH_BASE + SW_SLOT_FN_TABLE * DISPATCH_STRIDE { return true }
+    if cb == st.dispatch_base + SW_SLOT_FN_TABLE * st.dispatch_stride { return true }
+    DbghelpExtHost.default_fn_table_va() == .Some(cb)
+}
+
+priv fn sw_is_default_mb(st: DbghelpExtState, cb: u64) -> bool needs { DbghelpExtHost } {
+    if cb == 0u64 { return true }
+    if cb == DISPATCH_BASE + SW_SLOT_MOD_BASE * DISPATCH_STRIDE { return true }
+    if cb == st.dispatch_base + SW_SLOT_MOD_BASE * st.dispatch_stride { return true }
+    DbghelpExtHost.default_mod_base_va() == .Some(cb)
+}
+
+priv fn sw_lookup_rf(
+    mut st: DbghelpExtState,
+    h_process: u64,
+    pc: u64,
+    fn_table_cb: u64,
+    mod_base_cb: u64,
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if pc < 0x1000u64 { return .None }
+    let custom_ft = !sw_is_default_ft(st, fn_table_cb)
+    let custom_mb = !sw_is_default_mb(st, mod_base_cb)
+    if !custom_ft && !custom_mb {
+        let .Some(hrf) = lookup_rf_with_callbacks(st, pc) else {
+            return fe_fallback(mut st, h_process, pc, .None)
+        }
+        return .Some((
+            hrf.image_base,
+            pe_image.RuntimeFunction {
+                begin_rva: hrf.begin_rva, end_rva: hrf.end_rva, unwind_rva: hrf.unwind_rva
+            },
+            hrf.record_va,
+        ))
+    }
+    let rf_addr = if custom_ft {
+        call_guest8(fn_table_cb, h_process, pc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    } else {
+        sym_function_table_access_64(st, h_process, pc)
+    }
+    if rf_addr == 0u64 {
+        let mb_opt: Option<u64> = if custom_mb { .Some(mod_base_cb) } else { .None }
+        return fe_fallback(mut st, h_process, pc, mb_opt)
+    }
+    let base = if custom_mb {
+        call_guest8(mod_base_cb, h_process, pc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    } else {
+        sym_get_module_base_64(st, h_process, pc)
+    }
+    if base == 0u64 { return .None }
+    let .Some(raw) = safe_read_vec(rf_addr, 12u64) else { return .None }
+    .Some((base, unw_read_rf(raw, 0u64), rf_addr))
+}
+
+priv fn sw_unwind_one(
+    mut st: DbghelpExtState,
+    scratch_va: u64,
+    h_process: u64,
+    mut ctx: win32_abi_core.Context,
+    is_first: bool,
+    fn_table_cb: u64,
+    mod_base_cb: u64,
+    read_mem_cb: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if ctx.rip == 0u64 { return false }
+    let old_rip = ctx.rip
+    let old_rsp = ctx.gpr[win32_abi_core.RSP]
+    let lookup_pc = if is_first { ctx.rip } else { sat_sub64(ctx.rip, 1u64) }
+    let unwound = if sw_lookup_rf(mut st, h_process, lookup_pc, fn_table_cb, mod_base_cb) is .Some((base, rf, _)) {
+        let res = try x86_eh.virtual_unwind_with(
+            win32_abi_core.UNW_FLAG_NHANDLER,
+            base,
+            lookup_pc,
+            rf,
+            mut ctx,
+            is_first,
+            { addr, mut dst => sw_read_mem_scratch(scratch_va, h_process, read_mem_cb, addr, mut dst) },
+        )
+        res.is_ok()
+    } else {
+        match sw_read_u64_scratch(scratch_va, h_process, read_mem_cb, ctx.gpr[win32_abi_core.RSP]) {
+            .Some(ret) => {
+                if ret == 0u64 {
+                    false
+                } else {
+                    ctx.rip = ret
+                    ctx.gpr[win32_abi_core.RSP] = wrap_add64(ctx.gpr[win32_abi_core.RSP], 8u64)
+                    true
+                }
+            }
+            .None => false
+        }
+    }
+    if !unwound || ctx.rip == 0u64 { return false }
+    if ctx.gpr[win32_abi_core.RSP] < old_rsp
+        || (ctx.gpr[win32_abi_core.RSP] == old_rsp && ctx.rip == old_rip)
+    {
+        return false
+    }
+    true
+}
+
+priv fn sw_fill_params(
+    scratch_va: u64,
+    h_process: u64,
+    read_mem_cb: u64,
+    rsp: u64,
+    mut sf: [u8],
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    for i in 0u64..4u64 {
+        let addr = wrap_add64(rsp, 8u64 + i * 8u64)
+        let val = sw_read_u64_scratch(scratch_va, h_process, read_mem_cb, addr) ?? 0u64
+        sf_write_u64(mut sf, 88u64 + i * 8u64, val)
+    }
+}
+
+priv fn stack_walk_64_staged(
+    mut st: DbghelpExtState,
+    h_process: u64,
+    mut sf: [u8],
+    mut ctx: win32_abi_core.Context,
+    read_mem_cb: u64,
+    fn_table_cb: u64,
+    mod_base_cb: u64,
+) -> (bool, bool) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    // Returns `(ok, ctx_updated)`.
+    let scratch_va = if read_mem_cb != 0u64 {
+        let .Some(sv) = alloc_guest_zero(mut st, SW_SCRATCH_TOTAL_BYTES) else {
+            return (false, false)
+        }
+        sv
+    } else {
+        0u64
+    }
+    let res = stack_walk_64_inner(mut st, scratch_va, h_process, mut sf, mut ctx, read_mem_cb, fn_table_cb, mod_base_cb)
+    free_guest(mut st, scratch_va)
+    res
+}
+
+priv fn stack_walk_64_inner(
+    mut st: DbghelpExtState,
+    scratch_va: u64,
+    h_process: u64,
+    mut sf: [u8],
+    mut ctx: win32_abi_core.Context,
+    read_mem_cb: u64,
+    fn_table_cb: u64,
+    mod_base_cb: u64,
+) -> (bool, bool) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let magic = rd_u64(sf, 128u64) ?? 0u64
+    if magic != STACKWALK_INIT_MAGIC {
+        let pc_off = sf_read_addr(sf, 0u64).offset
+        let sp_off = sf_read_addr(sf, 48u64).offset
+        let fp_off = sf_read_addr(sf, 32u64).offset
+        if pc_off != 0u64 { ctx.rip = pc_off }
+        if sp_off != 0u64 { ctx.gpr[win32_abi_core.RSP] = sp_off }
+        if fp_off != 0u64 { ctx.gpr[win32_abi_core.RBP] = fp_off }
+        if ctx.rip == 0u64 { return (false, false) }
+        sf_write_addr(mut sf, 0u64, flat_addr(ctx.rip))
+        sf_write_addr(mut sf, 48u64, flat_addr(ctx.gpr[win32_abi_core.RSP]))
+        sf_write_addr(mut sf, 32u64, flat_addr(ctx.gpr[win32_abi_core.RBP]))
+        let fte = match sw_lookup_rf(mut st, h_process, ctx.rip, fn_table_cb, mod_base_cb) {
+            .Some((_, _, ptr)) => ptr
+            .None => 0u64
+        }
+        sf_write_u64(mut sf, 80u64, fte)
+        sw_fill_params(scratch_va, h_process, read_mem_cb, ctx.gpr[win32_abi_core.RSP], mut sf)
+        let peek = ctx.clone()
+        let next_rip = if sw_unwind_one(mut st, scratch_va, h_process, mut peek, true, fn_table_cb, mod_base_cb, read_mem_cb) {
+            peek.rip
+        } else {
+            0u64
+        }
+        sf_write_addr(mut sf, 16u64, flat_addr(next_rip))
+        sf_write_u32(mut sf, 120u64, 0u32)
+        sf_write_u32(mut sf, 124u64, 1u32)
+        sf_write_u64(mut sf, 128u64, STACKWALK_INIT_MAGIC)
+        sf_write_u64(mut sf, 136u64, 1u64)
+        return (true, false)
+    }
+    let depth = rd_u64(sf, 136u64) ?? 0u64
+    let ret_off = sf_read_addr(sf, 16u64).offset
+    if ret_off == 0u64 || depth >= STACKWALK_MAX_DEPTH {
+        sf_write_addr(mut sf, 0u64, flat_addr(0u64))
+        sf_write_addr(mut sf, 16u64, flat_addr(0u64))
+        return (false, false)
+    }
+    if !sw_unwind_one(mut st, scratch_va, h_process, mut ctx, depth == 1u64, fn_table_cb, mod_base_cb, read_mem_cb) {
+        sf_write_addr(mut sf, 0u64, flat_addr(0u64))
+        sf_write_addr(mut sf, 16u64, flat_addr(0u64))
+        return (false, false)
+    }
+    sf_write_addr(mut sf, 0u64, flat_addr(ctx.rip))
+    sf_write_addr(mut sf, 48u64, flat_addr(ctx.gpr[win32_abi_core.RSP]))
+    sf_write_addr(mut sf, 32u64, flat_addr(ctx.gpr[win32_abi_core.RBP]))
+    let fte = match sw_lookup_rf(mut st, h_process, sat_sub64(ctx.rip, 1u64), fn_table_cb, mod_base_cb) {
+        .Some((_, _, ptr)) => ptr
+        .None => 0u64
+    }
+    sf_write_u64(mut sf, 80u64, fte)
+    sw_fill_params(scratch_va, h_process, read_mem_cb, ctx.gpr[win32_abi_core.RSP], mut sf)
+    let peek = ctx.clone()
+    let next_rip = if sw_unwind_one(mut st, scratch_va, h_process, mut peek, false, fn_table_cb, mod_base_cb, read_mem_cb) {
+        peek.rip
+    } else {
+        0u64
+    }
+    sf_write_addr(mut sf, 16u64, flat_addr(next_rip))
+    sf_write_u64(mut sf, 136u64, depth + 1u64)
+    (true, true)
+}
+
+pub fn stack_walk_64(
+    mut st: DbghelpExtState,
+    machine_type: u32,
+    h_process: u64,
+    _h_thread: u64,
+    stack_frame: u64,
+    context_record: u64,
+    read_mem_cb: u64,
+    fn_table_cb: u64,
+    mod_base_cb: u64,
+    _translate: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if machine_type != IMAGE_FILE_MACHINE_AMD64
+        || !sw_available(stack_frame, STACKFRAME64_SIZE)
+        || (context_record != 0u64 && !sw_available(context_record, win32_abi_core.CONTEXT_SIZE))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sf) = guest_read_vec(stack_frame, STACKFRAME64_SIZE) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let ctx = if context_record != 0u64 {
+        let .Some(cb) = guest_read_vec(context_record, win32_abi_core.CONTEXT_SIZE) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let .Ok(c) = try win32_abi_core.Context.from_le_slice(cb) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        c
+    } else {
+        let c = win32_abi_core.Context.zeroed()
+        c.rip = sf_read_addr(sf, 0u64).offset
+        c.gpr[win32_abi_core.RSP] = sf_read_addr(sf, 48u64).offset
+        c.gpr[win32_abi_core.RBP] = sf_read_addr(sf, 32u64).offset
+        c
+    }
+    let (ok, ctx_updated) = stack_walk_64_staged(
+        mut st, h_process, mut sf, mut ctx, read_mem_cb, fn_table_cb, mod_base_cb,
+    )
+    if !ok {
+        if sw_available(stack_frame, STACKFRAME64_SIZE) {
+            let _ = guest_write_bytes(stack_frame, sf)
+        }
+        return WIN32_FALSE
+    }
+    if context_record != 0u64 && ctx_updated {
+        if !sw_available(context_record, win32_abi_core.CONTEXT_SIZE) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let _ = guest_write_bytes(context_record, ctx.to_le_bytes())
+    }
+    if !sw_available(stack_frame, STACKFRAME64_SIZE) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_bytes(stack_frame, sf)
+    WIN32_TRUE
+}
+
+priv fn sw_linear_addr(
+    mut st: DbghelpExtState,
+    process: u64,
+    thread: u64,
+    addr: Address64,
+    callback: u64,
+) -> Address64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if addr.mode == ADDR_MODE_FLAT || (addr.offset == 0u64 && addr.segment == 0u16) {
+        return addr
+    }
+    let val = if callback != 0u64 {
+        if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let .Some(ava) = alloc_guest_zero(mut st, 16u64) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        let _ = guest_wr_u64(ava, addr.offset)
+        let _ = guest_wr_u16(ava + 8u64, addr.segment)
+        let _ = guest_wr_u32(ava + 12u64, addr.mode)
+        let ret_opt = call_guest8(callback, process, thread, ava, 0u64, 0u64, 0u64, 0u64, 0u64)
+        free_guest(mut st, ava)
+        let .Some(ret) = ret_opt else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        if ret == 0u64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+        ret
+    } else if addr.mode == 0u32 || addr.mode == 1u32 {
+        let sel = DbghelpExtHost.get_thread_selector_entry(thread, addr.segment.to_u32())
+        if sel.err != ERROR_SUCCESS { fail dbg_err(sel.err) }
+        let base = sel.descriptor[2u64].to_u32()
+            | (sel.descriptor[3u64].to_u32() << 8u32)
+            | (sel.descriptor[4u64].to_u32() << 16u32)
+            | (sel.descriptor[7u64].to_u32() << 24u32)
+        let off = if addr.mode == 0u32 { addr.offset & 0xFFFFu64 } else { addr.offset }
+        let .Some(sum) = checked_add64(base.to_u64(), off) else { fail dbg_err(ERROR_INVALID_ADDRESS) }
+        sum
+    } else if addr.mode == 2u32 {
+        let .Some(sum) = checked_add64(addr.segment.to_u64() << 4u64, addr.offset) else {
+            fail dbg_err(ERROR_INVALID_ADDRESS)
+        }
+        sum
+    } else {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    flat_addr(val)
+}
+
+pub fn stack_walk_ex(
+    mut st: DbghelpExtState,
+    machine: u32,
+    process: u64,
+    thread: u64,
+    frame: u64,
+    context: u64,
+    read_mem: u64,
+    fn_table: u64,
+    mod_base: u64,
+    translate: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if machine != IMAGE_FILE_MACHINE_AMD64
+        || flags != 0u32
+        || !sw_available(frame, STACKFRAME_EX_SIZE)
+        || (context != 0u64 && !sw_available(context, win32_abi_core.CONTEXT_SIZE))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(ex) = guest_read_vec(frame, STACKFRAME_EX_SIZE) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (rd_u32(ex, 264u64) ?? 0u32).to_u64() != STACKFRAME_EX_SIZE {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let sf = copy_slice_range(ex, 0u64, STACKFRAME64_SIZE)
+    let inline_ctx = rd_u32(ex, 268u64) ?? 0u32
+    let ctx = if context != 0u64 {
+        let .Some(cb) = guest_read_vec(context, win32_abi_core.CONTEXT_SIZE) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let .Ok(c) = try win32_abi_core.Context.from_le_slice(cb) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        c
+    } else {
+        win32_abi_core.Context.zeroed()
+    }
+    let pc = match try sw_linear_addr(mut st, process, thread, sf_read_addr(sf, 0u64), translate) {
+        .Ok(a) => a
+        .Err(e) => return fail_bool(e.code)
+    }
+    let inlined = (inline_ctx & (INLINE_CTX_DEPTH_MASK ^ std.u32.MAX)) == INLINE_CTX_INLINE
+    let ctx_updated = false
+    if inlined {
+        let depth = (try inline_depth_at(mut st, process, pc.offset)).ok() ?? 0u32
+        inline_ctx = if (inline_ctx & INLINE_CTX_DEPTH_MASK) + 1u32 < depth {
+            inline_ctx + 1u32
+        } else {
+            INLINE_CTX_REGULAR
+        }
+    } else {
+        sf_write_addr(mut sf, 0u64, pc)
+        let sp = match try sw_linear_addr(mut st, process, thread, sf_read_addr(sf, 48u64), translate) {
+            .Ok(a) => a
+            .Err(e) => return fail_bool(e.code)
+        }
+        let fp = match try sw_linear_addr(mut st, process, thread, sf_read_addr(sf, 32u64), translate) {
+            .Ok(a) => a
+            .Err(e) => return fail_bool(e.code)
+        }
+        sf_write_addr(mut sf, 48u64, sp)
+        sf_write_addr(mut sf, 32u64, fp)
+        if context == 0u64 {
+            ctx.rip = pc.offset
+            ctx.gpr[win32_abi_core.RSP] = sp.offset
+            ctx.gpr[win32_abi_core.RBP] = fp.offset
+        }
+        let (ok, updated) = stack_walk_64_staged(
+            mut st, process, mut sf, mut ctx, read_mem, fn_table, mod_base,
+        )
+        if !ok { return WIN32_FALSE }
+        ctx_updated = updated
+        if inline_ctx != std.u32.MAX {
+            let new_pc = sf_read_addr(sf, 0u64).offset
+            let depth = (try inline_depth_at(mut st, process, new_pc)).ok() ?? 0u32
+            inline_ctx = if depth == 0u32 { INLINE_CTX_REGULAR } else { INLINE_CTX_INLINE }
+        }
+    }
+    if !sw_available(frame, STACKFRAME_EX_SIZE)
+        || (context != 0u64 && !sw_available(context, win32_abi_core.CONTEXT_SIZE))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !inlined && context != 0u64 && ctx_updated {
+        let _ = guest_write_bytes(context, ctx.to_le_bytes())
+    }
+    let _ = guest_write_bytes(frame, sf)
+    let _ = guest_wr_u32(frame + 264u64, STACKFRAME_EX_SIZE.to_u32())
+    let _ = guest_wr_u32(frame + 268u64, inline_ctx)
+    WIN32_TRUE
+}

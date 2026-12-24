@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/images.rs and dbghelp.rs.
+// Adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,image.c,pe_module.c,
+// minidump.c} and dlls/ntdll/loader.c. Copyright 1996 Eric Youngdale,
+// 1999-2000 Ulrich Weigand, 2004-2007 Eric Pouech, 1995, 2003 Alexandre
+// Julliard and 2002 Dmitry Timoshkov for CodeWeavers. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Read-only PE, version, and minidump helpers over guest-owned mappings.
+namespace win32_dbghelp_ext
+
+priv const MAX_LFANEW: u64 = 0x1000_0000u64
+
+/// `LPAPI_VERSION ImagehlpApiVersion()`.
+pub fn imagehlp_api_version(st: DbghelpExtState) -> u64 {
+    if st.destroyed || st.static_page_va == 0u64 { return 0u64 }
+    st.static_page_va + STATIC_OFF_API_VERSION
+}
+
+/// `LPAPI_VERSION ImagehlpApiVersionEx(LPAPI_VERSION AppVersion)`.
+pub fn imagehlp_api_version_ex(
+    version_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if version_va != 0u64 {
+        let _ = guest_wr_u16(wrap_add64(version_va, 0u64), 4u16)
+        let _ = guest_wr_u16(wrap_add64(version_va, 2u64), 0u16)
+        let _ = guest_wr_u16(wrap_add64(version_va, 4u64), 2u16)
+        let _ = guest_wr_u16(wrap_add64(version_va, 6u64), 0u16)
+    }
+    version_va
+}
+
+/// `LPEXT_API_VERSION ExtensionApiVersion()`.
+pub fn extension_api_version(st: DbghelpExtState) -> u64 {
+    if st.destroyed || st.static_page_va == 0u64 { return 0u64 }
+    st.static_page_va + STATIC_OFF_EXT_API_VERSION
+}
+
+priv fn fetch_guest(
+    base: u64,
+    offset: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(start) = checked_add64(base, offset) else { return .None }
+    if checked_add64(start, len).is_none() { return .None }
+    safe_read_vec(start, len)
+}
+
+/// Parity helper `ImageNtHeader(Base)` (registered in `win32-dbghelp-imm`).
+pub fn image_nt_header(
+    base: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if base == 0u64 {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    let .Some(dos) = safe_read_vec(base, 0x40u64) else {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    if (rd_u16(dos, 0u64) ?? 0u16) != IMAGE_DOS_SIGNATURE {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    let lfanew = rd_i32(dos, 0x3Cu64) ?? 0i32
+    if lfanew <= 0i32 || lfanew.to_u64() > MAX_LFANEW {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    let .Some(nt_addr) = checked_add64(base, lfanew.to_u64()) else {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    let .Some(nt_hdr) = safe_read_vec(nt_addr, 24u64) else {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    if (rd_u32(nt_hdr, 0u64) ?? 0u32) != IMAGE_NT_SIGNATURE {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    nt_addr
+}
+
+/// `DWORD GetTimestampForLoadedLibrary(HMODULE Module)`.
+pub fn get_timestamp_for_loaded_library(
+    module: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let nt = image_nt_header(module)
+    if nt == 0u64 { return 0u32 }
+    let .Some(raw) = fetch_guest(nt, 8u64, 4u64) else { return 0u32 }
+    rd_u32(raw, 0u64) ?? 0u32
+}
+
+priv fn dump_find_entry(
+    base: u64,
+    stream_type: u32,
+) -> Option<(u64, u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(header) = fetch_guest(base, 0u64, 32u64) else { return .None }
+    if !slice_eq_str(header, 0u64, "MDMP") { return .None }
+    let count = rd_u32(header, 8u64) ?? 0u32
+    let table = rd_u32(header, 12u64) ?? 0u32
+    let .Some(table_bytes) = checked_mul32(count, 12u32) else { return .None }
+    if checked_add32(table, table_bytes).is_none() { return .None }
+    for i in 0u64..count.to_u64() {
+        let off = table.to_u64() + 12u64 * i
+        let .Some(entry) = fetch_guest(base, off, 12u64) else { return .None }
+        if (rd_u32(entry, 0u64) ?? 0u32) != stream_type { continue }
+        let length = rd_u32(entry, 4u64) ?? 0u32
+        let rva = rd_u32(entry, 8u64) ?? 0u32
+        if checked_add32(rva, length).is_none() { return .None }
+        let .Some(data) = checked_add64(base, rva.to_u64()) else { return .None }
+        if checked_add64(data, length.to_u64()).is_none() { return .None }
+        let .Some(dir_va) = checked_add64(base, off) else { return .None }
+        return .Some((dir_va, data, length))
+    }
+    .None
+}
+
+/// `BOOL MiniDumpReadDumpStream(BaseOfDump, StreamNumber, Dir, StreamPointer, StreamSize)`.
+pub fn mini_dump_read_dump_stream(
+    base: u64,
+    stream_type: u32,
+    dir_out: u64,
+    stream_out: u64,
+    size_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some((entry_va, data_va, length)) = dump_find_entry(base, stream_type) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dir_out != 0u64 { let _ = guest_wr_u64(dir_out, entry_va) }
+    if stream_out != 0u64 { let _ = guest_wr_u64(stream_out, data_va) }
+    if size_out != 0u64 { let _ = guest_wr_u32(size_out, length) }
+    WIN32_TRUE
+}

@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/module_file.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{module.c,pe_module.c} and
+// include/dbghelp.h).
+// Copyright 1993, 1996 Eric Youngdale, 1999-2000 Ulrich Weigand,
+// 2000-2007 Eric Pouech.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Offline PE32+ / DBG / MSF 7.0 PDB symbol module loader (`sym_load_module_ex`,
+/// `sym_load_module_ex_w`) and strict bounded PE RVA slice helpers (`pe_tail`,
+/// `pe_span`). All files are read through `DbghelpExtHost` guest-local VFS
+/// primitives; no image is mapped or read from the target process.
+namespace win32_dbghelp_ext
+
+priv const PDB_MATCH_EXACT: u8 = 3u8
+priv const MAX_EXPORT_NAME_BUDGET: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn mf_word(b: [u8], off: u64) -> u16 fails { DbgErr } {
+    let .Some(v) = rd_u16(b, off) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    v
+}
+
+priv fn mf_dword(b: [u8], off: u64) -> u32 fails { DbgErr } {
+    let .Some(v) = rd_u32(b, off) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    v
+}
+
+priv fn mf_qword(b: [u8], off: u64) -> u64 fails { DbgErr } {
+    let .Some(v) = rd_u64(b, off) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    v
+}
+
+priv fn mf_module_name(name: str) -> str {
+    let leaf = to_ascii_lower(path_basename(name))
+    if str_rsplit_once_byte(leaf, 0x2Eu8) is .Some((stem, ext)) {
+        if !stem.is_empty()
+            && (ext == "acm" || ext == "dll" || ext == "drv"
+                || ext == "exe" || ext == "ocx" || ext == "vxd" || ext == "pdb")
+        {
+            return stem
+        }
+    }
+    leaf
+}
+
+priv fn mf_read_limited(name: str, limit: u64) -> Vec<u8> needs { DbghelpExtHost } fails { DbgErr } {
+    let cap = min64(limit, MAX_FILE_BYTES)
+    let res = DbghelpExtHost.fs_read_limited(name, cap)
+    if res.err != ERROR_SUCCESS { fail dbg_err(res.err) }
+    res.bytes
+}
+
+priv fn mf_read_path(name: str) -> Vec<u8> needs { DbghelpExtHost } fails { DbgErr } {
+    mf_read_limited(name, MAX_FILE_BYTES)?
+}
+
+priv fn mf_image_bytes(
+    handle: u64,
+    name: str,
+    search: str,
+) -> (str, Vec<u8>) needs { DbghelpExtHost } fails { DbgErr } {
+    if handle != 0u64 {
+        let res = DbghelpExtHost.fs_read_handle(handle, MAX_FILE_BYTES)
+        if res.err != ERROR_SUCCESS { fail dbg_err(res.err) }
+        let guest = absolute_local(res.win_path)?
+        return (move guest, move res.bytes)
+    }
+    let leaf = path_basename(name)
+    if name.is_empty() || leaf.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let full = absolute_local(name)?
+    match try mf_read_path(full) {
+        .Ok(bytes) => return (move full, move bytes)
+        .Err(e) => {
+            if e.code != ERROR_FILE_NOT_FOUND && e.code != ERROR_PATH_NOT_FOUND { fail e }
+        }
+    }
+    let dirs = str_split_byte(search, 0x3Bu8)
+    for dir in dirs {
+        if dir.is_empty() { continue }
+        let .Ok(cand) = try absolute_local(path_join_win(dir, leaf)) else { continue }
+        match try mf_read_path(cand) {
+            .Ok(bytes) => return (move cand, move bytes)
+            .Err(e) => {
+                if e.code != ERROR_FILE_NOT_FOUND
+                    && e.code != ERROR_PATH_NOT_FOUND
+                    && e.code != ERROR_ACCESS_DENIED
+                {
+                    fail e
+                }
+            }
+        }
+    }
+    fail dbg_err(ERROR_NO_MORE_FILES)
+}
+
+priv fn parse_pe_offline(bytes: [u8]) -> (pe_image.Pe, u32, u32) from { bytes } fails { DbgErr } {
+    if bytes.len() < 64u64 || bytes[0u64] != 0x4Du8 || bytes[1u64] != 0x5Au8 {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let nt = mf_dword(bytes, 60u64)?.to_u64()
+    if nt < 64u64 || nt + 24u64 > bytes.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if bytes[nt] != 0x50u8 || bytes[nt + 1u64] != 0x45u8
+        || bytes[nt + 2u64] != 0u8 || bytes[nt + 3u64] != 0u8
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let sections = mf_word(bytes, nt + 6u64)?.to_u64()
+    let optional = nt + 24u64
+    let opt_len = mf_word(bytes, nt + 20u64)?.to_u64()
+    let .Some(sec_bytes) = checked_mul64(40u64, sections) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(opt_end) = checked_add64(optional, opt_len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(table_end) = checked_add64(opt_end, sec_bytes) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if sections == 0u64 || sections > 96u64 || table_end > bytes.len() || opt_len < 112u64 {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if mf_word(bytes, optional)? != 0x020Bu16 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if mf_dword(bytes, optional + 108u64)?.to_u64() > (opt_len - 112u64) / 8u64 {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Ok(pe) = try pe_image.Pe.parse(bytes) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let soh = pe.headers.size_of_headers.to_u64()
+    let soi = pe.headers.size_of_image
+    if soh < table_end || soh > bytes.len()
+        || pe.headers.size_of_headers > soi
+        || pe.sections.len() != sections
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let end = pe.headers.size_of_headers
+    let raw_ranges: Vec<(u32, u32)> = Vec.with_capacity(sections)
+    for sec in pe.sections {
+        let slen = max32(sec.raw_size, sec.virtual_size)
+        if slen == 0u32 { continue }
+        if sec.rva < end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(next_end) = checked_add32(sec.rva, slen) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        end = next_end
+        if end > soi { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if sec.raw_size != 0u32 {
+            let .Some(stop) = checked_add32(sec.raw_offset, sec.raw_size) else {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+            if sec.raw_offset < pe.headers.size_of_headers || stop.to_u64() > bytes.len() {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+            raw_ranges.push((sec.raw_offset, stop))
+        }
+    }
+    raw_ranges.sort_by { a, b => cmp_u32(a.0, b.0) }
+    if raw_ranges.len() >= 2u64 {
+        for i in 1u64..raw_ranges.len() {
+            if raw_ranges[i].0 < raw_ranges[i - 1u64].1 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        }
+    }
+    let ts = mf_dword(bytes, nt + 8u64)?
+    let csum = mf_dword(bytes, optional + 64u64)?
+    (move pe, ts, csum)
+}
+
+/// Bounded RVA slice strictly inside PE headers or the raw bytes of one section
+/// (never crossing into zero-fill tails, neighboring sections, or overlays).
+priv fn pe_tail(pe: pe_image.Pe, rva: u32) -> Vec<u8> fails { DbgErr } {
+    if rva == 0u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let len = if rva < pe.headers.size_of_headers {
+        pe.headers.size_of_headers - rva
+    } else {
+        let .Some(sec) = pe.section_for_rva(rva) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let off = rva - sec.rva
+        if off > sec.raw_size { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        sec.raw_size - off
+    }
+    let .Ok(sl) = try pe.bytes_at(rva, len.to_u64()) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    copy_slice_range(sl, 0u64, sl.len())
+}
+
+priv fn pe_span(pe: pe_image.Pe, rva: u32, len: u64) -> Vec<u8> fails { DbgErr } {
+    if len == 0u64 { return [] }
+    if rva == 0u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let avail = if rva < pe.headers.size_of_headers {
+        pe.headers.size_of_headers - rva
+    } else {
+        let .Some(sec) = pe.section_for_rva(rva) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let off = rva - sec.rva
+        if off > sec.raw_size { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        sec.raw_size - off
+    }
+    if len > avail.to_u64() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Ok(sl) = try pe.bytes_at(rva, len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    copy_slice_range(sl, 0u64, sl.len())
+}
+
+priv fn pe_directory(pe: pe_image.Pe, index: u64) -> Vec<u8> fails { DbgErr } {
+    let dir = pe.headers.dir(index)
+    if (dir.rva == 0u32) != (dir.size == 0u32) { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    pe_span(pe, dir.rva, dir.size.to_u64())?
+}
+
+priv fn mf_cstr(data: [u8], off: u64, limit: u64) -> str fails { DbgErr } {
+    if off >= data.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let max_end = min64(data.len(), off + limit + 1u64)
+    let i = off
+    let found = false
+    while i < max_end {
+        if data[i] == 0u8 {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found || i == off { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(s) = bytes_to_utf8_strict(data[off..i]) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    s
+}
+
+priv fn mf_cstr_at_rva(pe: pe_image.Pe, rva: u32, limit: u64) -> str fails { DbgErr } {
+    let raw = pe_tail(pe, rva)?
+    mf_cstr(raw, 0u64, limit)?
+}
+
+priv fn pe_exports(pe: pe_image.Pe, size: u32) -> Vec<SymExportRaw> fails { DbgErr } {
+    let dir = pe_directory(pe, 0u64)?
+    if dir.is_empty() { return [] }
+    let start = pe.headers.dir(0u64).rva
+    let .Some(end) = checked_add32(start, dir.len().to_u32()) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let dll_name = mf_dword(dir, 12u64)?
+    if dll_name != 0u32 {
+        let dn = mf_cstr_at_rva(pe, dll_name, MAX_SYM_NAME)?
+        if !is_ascii_str(dn) { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    }
+    let functions = mf_dword(dir, 20u64)?.to_u64()
+    let names = mf_dword(dir, 24u64)?.to_u64()
+    if functions > 65536u64 || names > 65536u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let addresses = pe_span(pe, mf_dword(dir, 28u64)?, functions * 4u64)?
+    let pointers = pe_span(pe, mf_dword(dir, 32u64)?, names * 4u64)?
+    let ordinals = pe_span(pe, mf_dword(dir, 36u64)?, names * 2u64)?
+    for i in 0u64..functions {
+        let rva = mf_dword(addresses, i * 4u64)?
+        if rva >= start && rva < end {
+            let target = mf_cstr(dir, (rva - start).to_u64(), MAX_SYM_NAME)?
+            if !is_ascii_str(target) || !str_contains_byte(target, 0x2Eu8) {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+        } else if rva != 0u32 && rva >= pe.headers.size_of_headers && pe.section_for_rva(rva).is_none() {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+    }
+    let result: Vec<SymExportRaw> = []
+    let budget = MAX_EXPORT_NAME_BUDGET
+    for i in 0u64..names {
+        let name = mf_cstr_at_rva(pe, mf_dword(pointers, i * 4u64)?, MAX_SYM_NAME)?
+        if !is_ascii_str(name) || name.len() > budget { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        budget -= name.len()
+        let ord = mf_word(ordinals, i * 2u64)?.to_u64()
+        let rva = mf_dword(addresses, ord * 4u64)?
+        if rva != 0u32 && rva < size && !(rva >= start && rva < end) {
+            result.push(SymExportRaw { name: move name, rva })
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// CodeView / separate DBG / MSF validation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PdbId {
+    guid: [u8; 16]
+    age: u32
+    sig: u32
+}
+
+priv fn pdb_id_record(id: PdbId, mut info: SymModuleInfo) {
+    info.pdb_guid = id.guid
+    info.pdb_age = id.age
+    info.pdb_sig = if guid16_is_zero(id.guid) { id.sig } else { 0u32 }
+}
+
+priv fn mf_cv_record(blob: [u8]) -> Option<(str, PdbId)> fails { DbgErr } {
+    if blob.len() < 4u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let header = 0u64
+    let id = if slice_eq_str(blob, 0u64, "RSDS") {
+        let .Some(guid) = read_guid16(blob, 4u64) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        header = 24u64
+        PdbId { guid, age: mf_dword(blob, 20u64)?, sig: 0u32 }
+    } else if slice_eq_str(blob, 0u64, "NB10") {
+        header = 16u64
+        PdbId { guid: [0u8; 16], age: mf_dword(blob, 12u64)?, sig: mf_dword(blob, 8u64)? }
+    } else {
+        return .None
+    }
+    let raw_name = mf_cstr(blob, header, 32_767u64)?
+    let leaf = path_basename(raw_name)
+    if str_contains_byte(leaf, 0x25u8) || str_contains_byte(leaf, 0x3Bu8)
+        || (try local_component(leaf)).is_err()
+    {
+        return .None
+    }
+    .Some((move leaf, id))
+}
+
+priv fn mf_debug_data(pe: pe_image.Pe, dir: [u8], entry_off: u64) -> Vec<u8> fails { DbgErr } {
+    let len = mf_dword(dir, entry_off + 16u64)?.to_u64()
+    let rva = mf_dword(dir, entry_off + 20u64)?
+    let offset = mf_dword(dir, entry_off + 24u64)?.to_u64()
+    if offset != 0u64 {
+        let raw = pe.data()
+        let .Some(end) = checked_add64(offset, len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if end > raw.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if rva != 0u32 {
+            let .Some(mapped_off) = pe.rva_to_offset(rva) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            if mapped_off != offset { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            let _ = pe_span(pe, rva, len)?
+        }
+        copy_slice_range(raw, offset, end)
+    } else {
+        pe_span(pe, rva, len)?
+    }
+}
+
+priv fn mf_codeview(pe: pe_image.Pe) -> Option<(str, PdbId)> fails { DbgErr } {
+    let dir = pe_directory(pe, 6u64)?
+    if (dir.len() % 28u64) != 0u64 || dir.len() / 28u64 > 65536u64 {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let selected: Option<(str, PdbId)> = .None
+    let count = dir.len() / 28u64
+    for i in 0u64..count {
+        let off = i * 28u64
+        if mf_dword(dir, off + 12u64)? != IMAGE_DEBUG_TYPE_CODEVIEW { continue }
+        let blob = mf_debug_data(pe, dir, off)?
+        if mf_cv_record(blob)? is .Some((rname, rid)) {
+            match selected {
+                .Some((sname, sid)) => {
+                    if !ascii_eq_icase(sname, rname) || sid != rid {
+                        fail dbg_err(ERROR_NOT_SUPPORTED)
+                    }
+                }
+                .None => { selected = .Some((move rname, rid)) }
+            }
+        }
+    }
+    selected
+}
+
+priv fn mf_misc_name(blob: [u8]) -> str fails { DbgErr } {
+    let length = mf_dword(blob, 4u64)?.to_u64()
+    if length < 12u64 || length > blob.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let kind = mf_dword(blob, 0u64)?
+    let enc = blob[8u64]
+    if kind != 1u32 || (enc != 0u8 && enc != 1u8) { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let text = if enc == 0u8 {
+        mf_cstr(blob[0u64..length], 12u64, 32_767u64)?
+    } else {
+        let units: Vec<u16> = []
+        let pos = 12u64
+        let found = false
+        while pos + 2u64 <= length && units.len() < 32_768u64 {
+            let u = mf_word(blob, pos)?
+            if u == 0u16 {
+                found = true
+                break
+            }
+            units.push(u)
+            pos += 2u64
+        }
+        if !found { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(s) = utf16_units_to_str_strict(units) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        s
+    }
+    let leaf = path_basename(text)
+    if str_contains_byte(leaf, 0x25u8) || str_contains_byte(leaf, 0x3Bu8)
+        || (try local_component(leaf)).is_err()
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    leaf
+}
+
+priv fn mf_separate_codeview(
+    pe: pe_image.Pe,
+    image: str,
+    search: str,
+    timestamp: u32,
+    opts: u32,
+) -> Option<(str, PdbId)> needs { DbghelpExtHost } fails { DbgErr } {
+    let dir = pe_directory(pe, 6u64)?
+    let name_opt: Option<str> = .None
+    let count = dir.len() / 28u64
+    for i in 0u64..count {
+        let off = i * 28u64
+        if mf_dword(dir, off + 12u64)? == IMAGE_DEBUG_TYPE_MISC {
+            if name_opt.is_some() { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            let blob = mf_debug_data(pe, dir, off)?
+            name_opt = .Some(mf_misc_name(blob)?)
+        }
+    }
+    let .Some(dbgfile) = name_opt else { return .None }
+    let input = file_index_default()
+    input.timestamp = timestamp
+    input.size = pe.headers.size_of_image
+    input.stripped = true
+    input.dbgfile = move dbgfile
+    let adjacent = (opts & SYMOPT_IGNORE_IMAGEDIR) == 0u32
+    match try matching_debug_file(image, search, input, adjacent, true) {
+        .Ok((_, dbg)) => {
+            let leaf = path_basename(dbg.pdbfile)
+            if str_contains_byte(leaf, 0x25u8) || str_contains_byte(leaf, 0x3Bu8)
+                || (try local_component(leaf)).is_err()
+            {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+            .Some((move leaf, PdbId { guid: dbg.guid, age: dbg.age, sig: 0u32 }))
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { .None } else { fail e }
+        }
+    }
+}
+
+priv fn mf_needs_omap(pe: pe_image.Pe) -> bool fails { DbgErr } {
+    let dir = pe_directory(pe, 6u64)?
+    let count = dir.len() / 28u64
+    for i in 0u64..count {
+        let off = i * 28u64
+        let kind = mf_dword(dir, off + 12u64)?
+        if (kind == IMAGE_DEBUG_TYPE_OMAP_TO_SRC || kind == IMAGE_DEBUG_TYPE_OMAP_FROM_SRC)
+            && mf_dword(dir, off + 16u64)? != 0u32
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mf_pdb_info(bytes: [u8]) -> (PdbId, MsfFile) fails { DbgErr } {
+    if bytes.len() < 56u64 || !msf7_magic_matches(bytes) { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let block = mf_dword(bytes, 32u64)?.to_u64()
+    let count = mf_dword(bytes, 40u64)?.to_u64()
+    let dir_len = mf_dword(bytes, 44u64)?.to_u64()
+    let map = mf_dword(bytes, 52u64)?.to_u64()
+    if block < 512u64 || block > 65536u64 || !is_pow2_u64(block) {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(total_bytes) = checked_mul64(count, block) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(dir_blocks) = div_ceil64(dir_len, block) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if total_bytes > bytes.len() || map == 0u64 || map >= count
+        || dir_len < 4u64 || dir_len > (1u64 + 65536u64 + count) * 4u64
+        || dir_blocks > block / 4u64
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let used: Vec<bool> = Vec.with_capacity(count)
+    for _i in 0u64..count { used.push(false) }
+    used[0u64] = true
+    used[map] = true
+    for i in 0u64..dir_blocks {
+        let page = mf_dword(bytes, map * block + i * 4u64)?.to_u64()
+        if page >= count || used[page] { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        used[page] = true
+    }
+    let .Some(msf) = msf_parse(bytes) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    for stream in msf.streams {
+        let .Some(nb) = div_ceil64(stream.size, block) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if stream.size > bytes.len() || nb != stream.blocks.len() {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        for pg in stream.blocks {
+            let pgu = pg.to_u64()
+            if pgu >= count || used[pgu] { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            used[pgu] = true
+        }
+    }
+    if msf.streams.len() <= 3u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let info_s = msf.streams[1u64]
+    let dbi_s = msf.streams[3u64]
+    if info_s.size < 28u64 || info_s.blocks.is_empty()
+        || dbi_s.size < 64u64 || dbi_s.blocks.is_empty()
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let info_off = info_s.blocks[0u64].to_u64() * block
+    let dbi_off = dbi_s.blocks[0u64].to_u64() * block
+    if info_off + 28u64 > bytes.len() || dbi_off + 64u64 > bytes.len() {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if mf_dword(bytes, info_off)? != PDB_INFO_VERSION
+        || mf_dword(bytes, dbi_off)? != std.u32.MAX
+        || mf_dword(bytes, dbi_off + 4u64)? != DBI_VERSION_HEADER
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(guid) = read_guid16(bytes, info_off + 12u64) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let id = PdbId {
+        guid
+        age: mf_dword(bytes, dbi_off + 8u64)?
+        sig: mf_dword(bytes, info_off + 4u64)?
+    }
+    (id, move msf)
+}
+
+priv fn free_line_cache_guest_vas(
+    mut st: DbghelpExtState,
+    move cache: PdbLineCache,
+) needs { port_guest_mem.GuestMemSys } {
+    for va in cache.ansi_file_vas { free_guest(mut st, va) }
+    for va in cache.wide_file_vas { free_guest(mut st, va) }
+}
+
+priv struct PdbSymbols {
+    cache: Option<PdbLineCache>
+    publics: Vec<SymPublicRaw>
+    typed: Vec<SymTyped>
+}
+
+priv fn mf_is_typed(records: [SymTyped], name: str, rva: u32) -> bool {
+    let lo = 0u64
+    let hi = records.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_u32(records[mid].rva, rva)
+        let ord = if c == .Equal { cmp_str(records[mid].name, name) } else { c }
+        match ord {
+            .Equal => return true
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    false
+}
+
+priv fn mf_pdb_symbols(
+    mut st: DbghelpExtState,
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    size: u32,
+    opts: u32,
+) -> PdbSymbols needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+    let cache: Option<PdbLineCache> = if (opts & SYMOPT_PUBLICS_ONLY) == 0u32 {
+        let empty_rvas: Vec<u32> = []
+        parse_pdb_line_cache(mut st, pdb_bytes, empty_rvas, false, [0u8; 16], 0u32)
+    } else {
+        .None
+    }
+    if std.mem.replace(mut cache, .None) is .Some(c) {
+        let oob = false
+        for ln in c.lines {
+            if ln.rva >= size {
+                oob = true
+                break
+            }
+        }
+        if oob {
+            free_line_cache_guest_vas(mut st, move c)
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        cache = .Some(move c)
+    }
+    let has_types = match cache {
+        .Some(c) => c.types.is_some()
+        .None => false
+    }
+    let want_pub = (opts & SYMOPT_NO_PUBLICS) == 0u32
+    let idx_res = try pdb_index_open(pdb_bytes, msf, size, want_pub, has_types)
+    let index_opt = match idx_res {
+        .Ok(io) => io
+        .Err(e) => {
+            if std.mem.replace(mut cache, .None) is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+            fail e
+        }
+    }
+    let publics: Vec<SymPublicRaw> = match index_opt {
+        .Some(idx) => match try pdb_idx_publics(idx) {
+            .Ok(ps) => ps
+            .Err(e) => {
+                if cache is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+                fail e
+            }
+        }
+        .None => []
+    }
+    let typed: Vec<SymTyped> = []
+    if index_opt is .Some(idx) {
+        let c_taken = std.mem.replace(mut cache, .None)
+        if c_taken is .Some(c) {
+            let taken = std.mem.replace(mut c.types, .None)
+            if taken is .Some(tbl) {
+                let gres = try parse_pdb_globals(pdb_bytes, msf, idx, mut tbl)
+                c.types = .Some(move tbl)
+                match gres {
+                    .Ok(ts) => { typed = move ts }
+                    .Err(e) => {
+                        free_line_cache_guest_vas(mut st, move c)
+                        fail e
+                    }
+                }
+            }
+            cache = .Some(move c)
+        }
+    }
+    if !typed.is_empty() {
+        let kept: Vec<SymPublicRaw> = []
+        for p in publics {
+            if !mf_is_typed(typed, p.name, p.rva) { kept.push(p.clone()) }
+        }
+        publics = move kept
+    }
+    if cache.is_none() && publics.is_empty() && typed.is_empty() {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    PdbSymbols { cache: move cache, publics: move publics, typed: move typed }
+}
+
+priv struct PdbMatch {
+    name: str
+    id: PdbId
+    symbols: PdbSymbols
+    rank: u8
+}
+
+priv fn mf_find_pdb(
+    mut st: DbghelpExtState,
+    image: str,
+    search: str,
+    cv: Option<(str, PdbId)>,
+    size: u32,
+    opts: u32,
+) -> Option<PdbMatch> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let filename = path_basename(image)
+    let loose = (opts & (SYMOPT_LOAD_ANYTHING | SYMOPT_EXACT_SYMBOLS)) == SYMOPT_LOAD_ANYTHING
+    let leaf = match cv {
+        .Some((l, _)) => l.clone()
+        .None => {
+            if !loose { return .None }
+            let stem = match str_rsplit_once_byte(filename, 0x2Eu8) {
+                .Some((s, _)) => s
+                .None => filename
+            }
+            "$stem.pdb"
+        }
+    }
+    let identity: Option<FileIdentity> = match cv {
+        .Some((_, id)) => identity_pdb(id.guid, id.sig, id.age)
+        .None => .None
+    }
+    let adjacent = (opts & SYMOPT_IGNORE_IMAGEDIR) == 0u32
+    let cands = symbol_candidates(image, search, leaf, identity, adjacent)
+    let best: Option<PdbMatch> = .None
+    for name in cands {
+        let .Ok(bytes) = try mf_read_path(name) else { continue }
+        let .Ok((id, msf)) = try mf_pdb_info(bytes) else { continue }
+        let rank: u8 = match cv {
+            .None => 0u8
+            .Some((_, exp)) => {
+                let sig_ok = if !guid16_is_zero(exp.guid) {
+                    guid16_eq(id.guid, exp.guid)
+                } else {
+                    exp.sig != 0u32 && id.sig == exp.sig
+                }
+                let age_ok = id.age == exp.age
+                (if sig_ok { 2u8 } else { 0u8 }) + (if age_ok { 1u8 } else { 0u8 })
+            }
+        }
+        if rank != PDB_MATCH_EXACT && !loose { continue }
+        let skip = match best {
+            .Some(b) => b.rank >= rank
+            .None => false
+        }
+        if skip { continue }
+        let .Ok(symbols) = try mf_pdb_symbols(mut st, bytes, msf, size, opts) else { continue }
+        if std.mem.replace(mut best, .None) is .Some(old) {
+            if old.symbols.cache is .Some(oc) { free_line_cache_guest_vas(mut st, move oc) }
+        }
+        let found = PdbMatch { name: name.clone(), id, symbols: move symbols, rank }
+        if rank == PDB_MATCH_EXACT || cv.is_none() {
+            return .Some(move found)
+        }
+        best = .Some(move found)
+    }
+    best
+}
+
+priv fn mf_copy_guest(
+    addr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if is_inaccessible(addr, len, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(bytes) = safe_read_vec(addr, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if bytes.len() != len { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    bytes
+}
+
+priv fn mf_supplied_pdb(
+    mut st: DbghelpExtState,
+    data: u64,
+    image_in: str,
+    search: str,
+    size: u32,
+    opts: u32,
+    mut info: SymModuleInfo,
+) -> PdbSymbols needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let header = mf_copy_guest(data, 24u64)?
+    if mf_dword(header, 0u64)? != 24u32 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let kind = mf_dword(header, 4u64)?
+    let address = mf_qword(header, 8u64)?
+    let length = mf_dword(header, 16u64)?.to_u64()
+    let flags = mf_dword(header, 20u64)?
+    if flags != 0u32 || (kind != DBHHEADER_CVMISC && kind != DBHHEADER_PDBGUID) {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let image = explicit_local(image_in)?
+    if kind == DBHHEADER_PDBGUID {
+        if length != 20u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let expected = mf_copy_guest(address, 20u64)?
+        let bytes = mf_read_path(image)?
+        let (id, msf) = mf_pdb_info(bytes)?
+        let .Some(exp_guid) = read_guid16(expected, 0u64) else { fail dbg_err(ERROR_INVALID_DATA) }
+        if guid16_is_zero(id.guid) || !guid16_eq(id.guid, exp_guid)
+            || id.age != mf_dword(expected, 16u64)?
+        {
+            fail dbg_err(ERROR_INVALID_DATA)
+        }
+        pdb_id_record(id, mut info)
+        info.pdb = move image
+        return mf_pdb_symbols(mut st, bytes, msf, size, opts)?
+    }
+    if length < 40u64 || length > 40u64 + 24u64 + 32_768u64 {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let block = mf_copy_guest(address, length)?
+    let offset = mf_dword(block, 0u64)?.to_u64()
+    let len = mf_qword(block, 8u64)?
+    if mf_dword(block, 16u64)? != 0u32 || mf_qword(block, 24u64)? != 0u64 {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let declared = mf_dword(block, 36u64)?
+    if offset < 40u64 || (declared != 0u32 && declared != size) {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(rec_end) = checked_add64(offset, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if rec_end > block.len() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some((leaf, expected)) = mf_cv_record(block[offset..rec_end])? else {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if guid16_is_zero(expected.guid) {
+        fail dbg_err(if expected.sig != 0u32 { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_DATA })
+    }
+    let .Some(found) = mf_find_pdb(mut st, image, search, .Some((move leaf, expected)), size, opts & (SYMOPT_LOAD_ANYTHING ^ std.u32.MAX)) else {
+        fail dbg_err(ERROR_FILE_NOT_FOUND)
+    }
+    info.timestamp = mf_dword(block, 32u64)?
+    info.loaded_image = ""
+    info.pdb = found.name
+    pdb_id_record(found.id, mut info)
+    found.symbols
+}
+
+priv fn sym_load_module_ex_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    file: u64,
+    image_va: u64,
+    module_va: u64,
+    base: u64,
+    size: u32,
+    data: u64,
+    flags: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    if base != 0u64 && session_find_module_idx_base(st.sessions[sidx], base).is_some() {
+        set_last_error(ERROR_SUCCESS)
+        return 0u64
+    }
+    let search = st.sessions[sidx].search_path.clone()
+    if (data != 0u64 && (flags != 0u32 || file != 0u64))
+        || (flags & ((SLMFLAG_VIRTUAL | SLMFLAG_NO_SYMBOLS) ^ std.u32.MAX)) != 0u32
+    {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let image = unit_read(image_va, PATH_CAP, wide)?
+    let alias = unit_read(module_va, PATH_CAP, wide)?
+    let info = sym_module_info_default()
+    info.loaded_image = image.clone()
+    if !alias.is_empty() { info.alias = .Some(move alias) }
+    let entry = SymModule { base, size, module_name: "", image_name: move image }
+    let symbols: Vec<SymExportRaw> = []
+    let lines: Option<PdbLineCache> = .None
+    let opts = st.sym_options
+    if data != 0u64 {
+        if base == 0u64 || size == 0u32 || entry.image_name.is_empty()
+            || checked_add64(base, size.to_u64()).is_none()
+        {
+            fail dbg_err(ERROR_INVALID_PARAMETER)
+        }
+        let records = mf_supplied_pdb(mut st, data, entry.image_name, search, size, opts, mut info)?
+        info.sym_type = SYM_TYPE_PDB
+        info.publics = move records.publics
+        info.typed = move records.typed
+        lines = move records.cache
+    } else if (flags & SLMFLAG_VIRTUAL) != 0u32 {
+        info.sym_type = SYM_TYPE_VIRTUAL
+    } else {
+        let (loaded, bytes) = mf_image_bytes(file, entry.image_name, search)?
+        if entry.image_name.is_empty() { entry.image_name = loaded.clone() }
+        info.loaded_image = move loaded
+        if msf7_magic_matches(bytes) {
+            if base == 0u64 || size == 0u32 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+            let (id, msf) = mf_pdb_info(bytes)?
+            pdb_id_record(id, mut info)
+            if (flags & SLMFLAG_NO_SYMBOLS) == 0u32 {
+                let records = mf_pdb_symbols(mut st, bytes, msf, size, opts)?
+                lines = move records.cache
+                info.publics = move records.publics
+                info.typed = move records.typed
+                info.sym_type = SYM_TYPE_PDB
+                info.pdb = info.loaded_image.clone()
+            }
+        } else {
+            let (pe, timestamp, checksum) = parse_pe_offline(bytes)?
+            info.timestamp = timestamp
+            info.checksum = checksum
+            if base == 0u64 { entry.base = pe.headers.image_base }
+            if size == 0u32 { entry.size = pe.headers.size_of_image }
+            info.unwind = unwind_catalog_capture(pe, entry.size)
+            let direct = mf_codeview(pe)?
+            let separate = direct.is_none() && (pe.headers.characteristics & IMAGE_FILE_DEBUG_STRIPPED) != 0u16
+            let cv: Option<(str, PdbId)> = if separate && (flags & SLMFLAG_NO_SYMBOLS) == 0u32 {
+                if mf_needs_omap(pe)? { fail dbg_err(ERROR_NOT_SUPPORTED) }
+                mf_separate_codeview(pe, info.loaded_image, search, timestamp, opts)?
+            } else {
+                move direct
+            }
+            if cv is .Some((_, id)) { pdb_id_record(id, mut info) }
+            if (flags & SLMFLAG_NO_SYMBOLS) == 0u32 {
+                if (try managed_methods(pe, entry.size, (opts & SYMOPT_PUBLICS_ONLY) != 0u32)) is .Ok(methods) {
+                    info.methods = move methods
+                }
+                if (opts & (SYMOPT_NO_PUBLICS | SYMOPT_EXACT_SYMBOLS)) == 0u32 {
+                    symbols = pe_exports(pe, entry.size)?
+                    if !symbols.is_empty() { info.sym_type = SYM_TYPE_EXPORT }
+                }
+                let pdb_opt: Option<PdbMatch> = if separate {
+                    mf_find_pdb(mut st, info.loaded_image, search, cv, entry.size, opts & (SYMOPT_LOAD_ANYTHING ^ std.u32.MAX))
+                } else if mf_needs_omap(pe)? {
+                    .None
+                } else {
+                    mf_find_pdb(mut st, info.loaded_image, search, cv, entry.size, opts)
+                }
+                if pdb_opt is .Some(found) {
+                    info.pdb_unmatched = found.rank != PDB_MATCH_EXACT
+                    if info.pdb_unmatched { pdb_id_record(found.id, mut info) }
+                    info.pdb = move found.name
+                    info.sym_type = SYM_TYPE_PDB
+                    lines = move found.symbols.cache
+                    info.publics = move found.symbols.publics
+                    info.typed = move found.symbols.typed
+                    if !symbols.is_empty() && !info.publics.is_empty() {
+                        info.publics.sort_by { a, b =>
+                            let c = cmp_u32(a.rva, b.rva)
+                            if c == .Equal { cmp_str(a.name, b.name) } else { c }
+                        }
+                        let kept: Vec<SymExportRaw> = []
+                        for sym in symbols {
+                            let lo = 0u64
+                            let hi = info.publics.len()
+                            let dup = false
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2u64
+                                let c = cmp_u32(info.publics[mid].rva, sym.rva)
+                                let ord = if c == .Equal { cmp_str(info.publics[mid].name, sym.name) } else { c }
+                                match ord {
+                                    .Equal => {
+                                        dup = true
+                                        break
+                                    }
+                                    .Less => lo = mid + 1u64
+                                    .Greater => hi = mid
+                                }
+                            }
+                            if !dup { kept.push(sym.clone()) }
+                        }
+                        symbols = move kept
+                    }
+                }
+            }
+        }
+    }
+    if !info.typed.is_empty() {
+        let kept: Vec<SymExportRaw> = []
+        for sym in symbols {
+            if !mf_is_typed(info.typed, sym.name, sym.rva) { kept.push(sym.clone()) }
+        }
+        symbols = move kept
+    }
+    entry.module_name = mf_module_name(entry.image_name)
+    let address = install_module(mut st, process, move entry, move info, move symbols, move lines)?
+    if address == 0u64 && base == 0u64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    address
+}
+
+/// Parity `SymLoadModuleEx` (not registered in slot `0x60`; slot lives in `win32_dbghelp_imm`).
+pub fn sym_load_module_ex(
+    mut st: DbghelpExtState, p: u64, file: u64, img: u64, module: u64,
+    base: u64, size: u32, data: u64, flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try sym_load_module_ex_impl(mut st, p, file, img, module, base, size, data, flags, false))
+}
+
+/// Parity `SymLoadModuleExW` (not registered in slot `0x60`; slot lives in `win32_dbghelp_imm`).
+pub fn sym_load_module_ex_w(
+    mut st: DbghelpExtState, p: u64, file: u64, img: u64, module: u64,
+    base: u64, size: u32, data: u64, flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try sym_load_module_ex_impl(mut st, p, file, img, module, base, size, data, flags, true))
+}

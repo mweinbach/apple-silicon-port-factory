@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Synthetic MSF 7.0 PDB, TPI/IPI type-info, C13 source-line, inline-site,
+// lexical-scope, OMAP, and CLR MethodDef token tests for `win32_dbghelp_ext`.
+// Upstream: crates/win32-rt/src/misc/dbghelp/{type_info,source_lines,
+// inline_sites,symbols,managed}.rs (adapted from Wine 12.0-rc2 dlls/dbghelp/*).
+// Copyright 1996-1997 Eric Youngdale, 2004-2025 Eric Pouech for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_dbghelp_ext
+
+priv const PDB_BLK: u64 = 4096u64
+
+priv fn tp_push_cv_rec(mut out: std.bytes.Bytes, leaf: u16, body: [u8]) {
+    let raw_len = 2u64 + body.len()
+    let pad = (4u64 - ((2u64 + raw_len) % 4u64)) % 4u64
+    out.push_u16_le((raw_len + pad).to_u16())
+    out.push_u16_le(leaf)
+    out.push_bytes(body)
+    let n = pad
+    while n > 0u64 {
+        out.push_byte(0xF0u8 + n.to_u8())
+        n -= 1u64
+    }
+}
+
+priv fn tp_pad4_lf(mut b: std.bytes.Bytes) {
+    let pad = (4u64 - (b.len() % 4u64)) % 4u64
+    let n = pad
+    while n > 0u64 {
+        b.push_byte(0xF0u8 + n.to_u8())
+        n -= 1u64
+    }
+}
+
+priv fn tp_build_tpi() -> Vec<u8> {
+    let recs = std.bytes.Bytes.new()
+    // 0x1000: LF_FIELDLIST for Point { i32 x @ 0; i32 y @ 4; }
+    let fl = std.bytes.Bytes.new()
+    fl.push_u16_le(LF_MEMBER)
+    fl.push_u16_le(3u16)
+    fl.push_u32_le(0x0074u32)
+    fl.push_u16_le(0u16)
+    fl.push_str("x")
+    fl.push_byte(0u8)
+    tp_pad4_lf(mut fl)
+    fl.push_u16_le(LF_MEMBER)
+    fl.push_u16_le(3u16)
+    fl.push_u32_le(0x0074u32)
+    fl.push_u16_le(4u16)
+    fl.push_str("y")
+    fl.push_byte(0u8)
+    tp_pad4_lf(mut fl)
+    tp_push_cv_rec(mut recs, LF_FIELDLIST, fl.view_of())
+
+    // 0x1001: LF_STRUCTURE Point (size 8, 2 fields)
+    let pt = std.bytes.Bytes.new()
+    pt.push_u16_le(2u16)
+    pt.push_u16_le(0u16)
+    pt.push_u32_le(0x1000u32)
+    pt.push_u32_le(0u32)
+    pt.push_u32_le(0u32)
+    pt.push_u16_le(8u16)
+    pt.push_str("Point")
+    pt.push_byte(0u8)
+    tp_push_cv_rec(mut recs, LF_STRUCTURE, pt.view_of())
+
+    // 0x1002: LF_FIELDLIST for Mode { A = 1, B = -2 }
+    let efl = std.bytes.Bytes.new()
+    efl.push_u16_le(LF_ENUMERATE)
+    efl.push_u16_le(3u16)
+    efl.push_u16_le(1u16)
+    efl.push_str("A")
+    efl.push_byte(0u8)
+    tp_pad4_lf(mut efl)
+    efl.push_u16_le(LF_ENUMERATE)
+    efl.push_u16_le(3u16)
+    efl.push_u16_le(0x8003u16)
+    efl.push_u32_le(0xFFFF_FFFEu32)
+    efl.push_str("B")
+    efl.push_byte(0u8)
+    tp_pad4_lf(mut efl)
+    tp_push_cv_rec(mut recs, LF_FIELDLIST, efl.view_of())
+
+    // 0x1003: LF_ENUM Mode (underlying int32 = 0x74)
+    let en = std.bytes.Bytes.new()
+    en.push_u16_le(2u16)
+    en.push_u16_le(0u16)
+    en.push_u32_le(0x0074u32)
+    en.push_u32_le(0x1002u32)
+    en.push_str("Mode")
+    en.push_byte(0u8)
+    tp_push_cv_rec(mut recs, LF_ENUM, en.view_of())
+
+    // 0x1004: LF_ARGLIST ()
+    let al = std.bytes.Bytes.new()
+    al.push_u32_le(0u32)
+    tp_push_cv_rec(mut recs, LF_ARGLIST, al.view_of())
+
+    // 0x1005: LF_PROCEDURE void()
+    let pr = std.bytes.Bytes.new()
+    pr.push_u32_le(0x0003u32)
+    pr.push_byte(0u8)
+    pr.push_byte(0u8)
+    pr.push_u16_le(0u16)
+    pr.push_u32_le(0x1004u32)
+    tp_push_cv_rec(mut recs, LF_PROCEDURE, pr.view_of())
+
+    // 0x1006: LF_POINTER Point& (lvalue ref, 8 bytes)
+    let rf = std.bytes.Bytes.new()
+    rf.push_u32_le(0x1001u32)
+    rf.push_u32_le((1u32 << 5u32) | (8u32 << 13u32))
+    tp_push_cv_rec(mut recs, LF_POINTER, rf.view_of())
+
+    // 0x1007: LF_ALIAS PointRef -> 0x1006
+    let als = std.bytes.Bytes.new()
+    als.push_u32_le(0x1006u32)
+    als.push_str("PointRef")
+    als.push_byte(0u8)
+    tp_push_cv_rec(mut recs, LF_ALIAS, als.view_of())
+
+    let hdr = std.bytes.Bytes.with_capacity(56u64 + recs.len())
+    hdr.push_u32_le(20040203u32)
+    hdr.push_u32_le(56u32)
+    hdr.push_u32_le(0x1000u32)
+    hdr.push_u32_le(0x1008u32)
+    hdr.push_u32_le(recs.len().to_u32())
+    for _i in 0u64..9u64 { hdr.push_u32_le(0u32) }
+    hdr.push_bytes(recs.view_of())
+    std.bytes.Bytes.into_vec(move hdr)
+}
+
+priv fn tp_build_ipi() -> Vec<u8> {
+    let recs = std.bytes.Bytes.new()
+    // 0x1000: LF_FUNC_ID parent=0, sig=0x1005, name="helper"
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(0u32)
+    f.push_u32_le(0x1005u32)
+    f.push_str("helper")
+    f.push_byte(0u8)
+    tp_push_cv_rec(mut recs, LF_FUNC_ID, f.view_of())
+
+    let hdr = std.bytes.Bytes.with_capacity(56u64 + recs.len())
+    hdr.push_u32_le(20040203u32)
+    hdr.push_u32_le(56u32)
+    hdr.push_u32_le(0x1000u32)
+    hdr.push_u32_le(0x1001u32)
+    hdr.push_u32_le(recs.len().to_u32())
+    for _i in 0u64..9u64 { hdr.push_u32_le(0u32) }
+    hdr.push_bytes(recs.view_of())
+    std.bytes.Bytes.into_vec(move hdr)
+}
+
+priv fn tp_build_msf(streams: [Vec<u8>]) -> Vec<u8> {
+    // Block 0: superblock; Block 1: FPM1; Block 2: FPM2; Block 3: dir map; Block 4: dir; Blocks 5..: stream data.
+    let dir = std.bytes.Bytes.new()
+    dir.push_u32_le(streams.len().to_u32())
+    for s in streams { dir.push_u32_le(s.len().to_u32()) }
+    let next_blk = 5u32
+    let stream_blks: Vec<Vec<u32>> = []
+    for s in streams {
+        let nb = if s.is_empty() { 0u64 } else { (s.len() + PDB_BLK - 1u64) / PDB_BLK }
+        let blks: Vec<u32> = []
+        for _k in 0u64..nb {
+            dir.push_u32_le(next_blk)
+            blks.push(next_blk)
+            next_blk += 1u32
+        }
+        stream_blks.push(move blks)
+    }
+    let dir_bytes = std.bytes.Bytes.into_vec(move dir)
+    assert dir_bytes.len() <= PDB_BLK
+    let total_blocks = next_blk.to_u64()
+    let img = alloc_zero_vec_u8(total_blocks * PDB_BLK)
+    let magic = "Microsoft C/C++ MSF 7.00\r\n"
+    for i in 0u64..magic.len() { img[i] = magic.byte(i) }
+    img[26u64] = 0x1Au8
+    img[27u64] = 0x44u8
+    img[28u64] = 0x53u8
+    wr_u32_vec(mut img, 32u64, PDB_BLK.to_u32())
+    wr_u32_vec(mut img, 36u64, 1u32)
+    wr_u32_vec(mut img, 40u64, total_blocks.to_u32())
+    wr_u32_vec(mut img, 44u64, dir_bytes.len().to_u32())
+    wr_u32_vec(mut img, 48u64, 0u32)
+    wr_u32_vec(mut img, 52u64, 3u32)
+    // Directory map at block 3 -> block 4.
+    wr_u32_vec(mut img, 3u64 * PDB_BLK, 4u32)
+    for i in 0u64..dir_bytes.len() { img[4u64 * PDB_BLK + i] = dir_bytes[i] }
+    for si in 0u64..streams.len() {
+        let s = streams[si]
+        let blks = stream_blks[si]
+        for bi in 0u64..blks.len() {
+            let dst_off = blks[bi].to_u64() * PDB_BLK
+            let src_off = bi * PDB_BLK
+            let copy_n = min64(PDB_BLK, s.len() - src_off)
+            for k in 0u64..copy_n { img[dst_off + k] = s[src_off + k] }
+        }
+    }
+    img
+}
+
+priv fn tp_build_pdb() -> Vec<u8> {
+    // Stream 1: PDB Info with /names -> stream 5.
+    let info = std.bytes.Bytes.new()
+    info.push_u32_le(PDB_INFO_VERSION)
+    info.push_u32_le(0x1111_2222u32)
+    info.push_u32_le(1u32)
+    for i in 0u64..16u64 { info.push_byte((i + 1u64).to_u8()) }
+    // Name buffer: "/names\0" (7 bytes)
+    info.push_u32_le(7u32)
+    info.push_str("/names")
+    info.push_byte(0u8)
+    // Hash table: size=1, cap=2, present_words=1, bits=1, deleted_words=0, pair=(0, 5)
+    info.push_u32_le(1u32)
+    info.push_u32_le(2u32)
+    info.push_u32_le(1u32)
+    info.push_u32_le(1u32)
+    info.push_u32_le(0u32)
+    info.push_u32_le(0u32)
+    info.push_u32_le(5u32)
+
+    // Stream 5: /names
+    let names = std.bytes.Bytes.new()
+    names.push_u32_le(0xEFFE_EFFEu32)
+    names.push_u32_le(1u32)
+    names.push_u32_le(14u32)
+    names.push_byte(0u8)
+    names.push_str("src\\main.cpp")
+    names.push_byte(0u8)
+
+    // Stream 6: Module stream with C13 lines + inline site.
+    let syms = std.bytes.Bytes.new()
+    syms.push_u32_le(4u32)
+    // S_GPROC32 @ 4 (48 bytes) -> S_INLINESITE @ 52 (20 bytes) -> S_INLINESITE_END @ 72 (4 bytes) -> S_END @ 76.
+    let proc = std.bytes.Bytes.new()
+    proc.push_u32_le(0u32)
+    proc.push_u32_le(76u32)
+    proc.push_u32_le(0u32)
+    proc.push_u32_le(0x40u32)
+    proc.push_u32_le(0u32)
+    proc.push_u32_le(0x40u32)
+    proc.push_u32_le(0x1005u32)
+    proc.push_u32_le(0x10u32)
+    proc.push_u16_le(1u16)
+    proc.push_byte(0u8)
+    proc.push_str("outer")
+    proc.push_byte(0u8)
+    tp_push_cv_rec(mut syms, CV_S_GPROC32, proc.view_of())
+    assert syms.len() == 52u64
+    // S_INLINESITE: pParent(4), pEnd(4), inlinee(4), binaryAnnotations:
+    //   ChangeCodeOffset(3, 0x08), ChangeCodeLength(4, 0x10)
+    let site = std.bytes.Bytes.new()
+    site.push_u32_le(4u32)
+    site.push_u32_le(72u32)
+    site.push_u32_le(0x1000u32)
+    site.push_byte(3u8)
+    site.push_byte(0x08u8)
+    site.push_byte(4u8)
+    site.push_byte(0x10u8)
+    tp_push_cv_rec(mut syms, CV_S_INLINESITE, site.view_of())
+    assert syms.len() == 72u64
+    tp_push_cv_rec(mut syms, CV_S_INLINESITE_END, [])
+    assert syms.len() == 76u64
+    tp_push_cv_rec(mut syms, CV_S_END, [])
+
+    let c13 = std.bytes.Bytes.new()
+    // DEBUG_S_FILECHKSMS: offset=1 ("src\\main.cpp"), hash_len=0, hash_type=0, pad=2 (8 bytes)
+    c13.push_u32_le(DEBUG_S_FILECHKSMS)
+    c13.push_u32_le(8u32)
+    c13.push_u32_le(1u32)
+    c13.push_byte(0u8)
+    c13.push_byte(0u8)
+    c13.push_u16_le(0u16)
+    // DEBUG_S_LINES: offCon=0x10, segCon=1, flags=0, cbCon=0x40; block: file_id=0, n_lines=2, cb=28; (0, 10), (0x10, 12)
+    c13.push_u32_le(DEBUG_S_LINES)
+    c13.push_u32_le(12u32 + 28u32)
+    c13.push_u32_le(0x10u32)
+    c13.push_u16_le(1u16)
+    c13.push_u16_le(0u16)
+    c13.push_u32_le(0x40u32)
+    c13.push_u32_le(0u32)
+    c13.push_u32_le(2u32)
+    c13.push_u32_le(28u32)
+    c13.push_u32_le(0u32)
+    c13.push_u32_le(10u32)
+    c13.push_u32_le(0x10u32)
+    c13.push_u32_le(12u32)
+    // DEBUG_S_INLINEELINES: sig=0 (no extra files), (inlinee=0x1000, file_id=0, src_line=50)
+    c13.push_u32_le(DEBUG_S_INLINEELINES)
+    c13.push_u32_le(16u32)
+    c13.push_u32_le(0u32)
+    c13.push_u32_le(0x1000u32)
+    c13.push_u32_le(0u32)
+    c13.push_u32_le(50u32)
+
+    let sym_sz = syms.len().to_u32()
+    let c13_sz = c13.len().to_u32()
+    let mod_s = std.bytes.Bytes.new()
+    mod_s.push_bytes(syms.view_of())
+    mod_s.push_bytes(c13.view_of())
+
+    // Stream 7: 40-byte IMAGE_SECTION_HEADER (.text @ RVA 0x1000, size 0x1000)
+    let sec = alloc_zero_vec_u8(40u64)
+    sec[0u64] = 0x2Eu8
+    sec[1u64] = 0x74u8
+    wr_u32_vec(mut sec, 8u64, 0x1000u32)
+    wr_u32_vec(mut sec, 12u64, 0x1000u32)
+
+    // Stream 3: DBI header (64 bytes) + 1 ModInfo + OptDbgHdr (6 * u16, entry 5 = stream 7)
+    let mi = std.bytes.Bytes.new()
+    for _i in 0u64..34u64 { mi.push_byte(0u8) }
+    mi.push_u16_le(6u16)
+    mi.push_u32_le(sym_sz)
+    mi.push_u32_le(0u32)
+    mi.push_u32_le(c13_sz)
+    for _i in 0u64..16u64 { mi.push_byte(0u8) }
+    mi.push_str("main.obj")
+    mi.push_byte(0u8)
+    mi.push_str("main.obj")
+    mi.push_byte(0u8)
+    while (mi.len() & 3u64) != 0u64 { mi.push_byte(0u8) }
+
+    let dbi = std.bytes.Bytes.new()
+    dbi.push_u32_le(std.u32.MAX)
+    dbi.push_u32_le(DBI_VERSION_HEADER)
+    dbi.push_u32_le(1u32)
+    dbi.push_u16_le(NO_STREAM)
+    dbi.push_u16_le(0u16)
+    dbi.push_u16_le(NO_STREAM)
+    dbi.push_u16_le(0u16)
+    dbi.push_u16_le(NO_STREAM)
+    dbi.push_u16_le(0u16)
+    dbi.push_u32_le(mi.len().to_u32())
+    dbi.push_u32_le(0u32)
+    dbi.push_u32_le(0u32)
+    dbi.push_u32_le(0u32)
+    dbi.push_u32_le(0u32)
+    dbi.push_u32_le(0u32)
+    dbi.push_u32_le(12u32)
+    dbi.push_u32_le(0u32)
+    dbi.push_u16_le(0u16)
+    dbi.push_u16_le(0x8664u16)
+    dbi.push_u32_le(0u32)
+    dbi.push_bytes(mi.view_of())
+    for _i in 0u64..5u64 { dbi.push_u16_le(NO_STREAM) }
+    dbi.push_u16_le(7u16)
+
+    let streams: Vec<Vec<u8>> = []
+    streams.push([])
+    streams.push(std.bytes.Bytes.into_vec(move info))
+    streams.push(tp_build_tpi())
+    streams.push(std.bytes.Bytes.into_vec(move dbi))
+    streams.push(tp_build_ipi())
+    streams.push(std.bytes.Bytes.into_vec(move names))
+    streams.push(std.bytes.Bytes.into_vec(move mod_s))
+    streams.push(move sec)
+    tp_build_msf(streams)
+}
+
+test "synthetic MSF 7.0 PDB: types, TI_*, batch SymGetTypeInfoEx, lines, and inline sites" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try DbghelpExtState.new() else { assert false
+ return }
+        let pdb = tp_build_pdb()
+        let empty_rvas: Vec<u32> = []
+        let .Some(cache) = parse_pdb_line_cache(mut st, pdb, empty_rvas, false, [0u8; 16], 0u32) else { assert false
+ return }
+        assert cache.types.is_some()
+        assert cache.lines.len() == 2u64
+
+        // Add an S_UDT alias `MyPt -> 0x1001`.
+        let t_taken = std.mem.replace(mut cache.types, .None)
+        let .Some(tbl) = t_taken else { assert false
+ return }
+        let aliases: Vec<(str, u32)> = []
+        aliases.push(("MyPt", 0x1001u32))
+        assert (try type_table_add_aliases(mut tbl, move aliases)).is_ok()
+        cache.types = .Some(move tbl)
+
+        let base = 0x2_0000_0000u64
+        let proc = 0x55u64
+        provide { DbghelpExtHost.Unavailable } {
+            assert sym_initialize(mut st, proc, 0u64, WIN32_FALSE) == WIN32_TRUE
+            let info = sym_module_info_default()
+            info.sym_type = SYM_TYPE_PDB
+            // Add a typed function `outer` with a local variable `val` and a CLR token method.
+            let locs: Vec<SymLocal> = []
+            locs.push(SymLocal { name: "val", size: 4u32, type_index: 0x74u32, parameter: false })
+            info.typed.push(SymTyped {
+                locals: move locs, name: "outer", rva: 0x1010u32, size: 0x40u32,
+                type_index: 0x1005u32, tag: SYMTAG_FUNCTION, flags: SYMFLAG_FUNCTION
+            })
+            info.methods.push(SymMethodRaw {
+                token: 0x0600_0001u32,
+                typed: SymTyped {
+                    locals: [], name: "Main", rva: 0x1060u32, size: 0x10u32,
+                    type_index: 0u32, tag: SYMTAG_FUNCTION, flags: SYMFLAG_CLR_TOKEN | SYMFLAG_METADATA
+                }
+            })
+            let m = SymModule { base, size: 0x2000u32, module_name: "mod", image_name: "C:\\mod.dll" }
+            assert (try install_module(mut st, proc, move m, move info, [], .Some(move cache))) == .Ok(base)
+
+            let .Some(si) = alloc_guest_zero(mut st, 512u64) else { assert false
+ return }
+            let .Some(out) = alloc_guest_zero(mut st, 256u64) else { assert false
+ return }
+            let _ = guest_wr_u32(si, 88u32)
+            let _ = guest_wr_u32(si + 80u64, 128u32)
+
+            // Type lookup by name + alias + TI_* queries.
+            let .Some(qn) = alloc_guest_cstr(mut st, "Point") else { assert false
+ return }
+            assert sym_get_type_from_name(mut st, proc, base, qn, si) == WIN32_TRUE
+            assert guest_rd_u32(si + 4u64) == .Some(0x1001u32)
+            assert guest_rd_u32(si + 28u64) == .Some(8u32)
+            assert guest_rd_u32(si + 72u64) == .Some(SYMTAG_UDT)
+            free_guest(mut st, qn)
+
+            let .Some(qa) = alloc_guest_wstr(mut st, "MyPt") else { assert false
+ return }
+            assert sym_get_type_from_name_w(mut st, proc, base, qa, si) == WIN32_TRUE
+            assert guest_rd_u32(si + 72u64) == .Some(SYMTAG_TYPEDEF)
+            free_guest(mut st, qa)
+
+            assert sym_get_type_info(mut st, proc, base, 0x1001u32, TI_GET_CHILDRENCOUNT, out) == WIN32_TRUE
+            assert guest_rd_u32(out) == .Some(2u32)
+            let _ = guest_wr_u32(out, 2u32)
+            let _ = guest_wr_u32(out + 4u64, 0u32)
+            assert sym_get_type_info(mut st, proc, base, 0x1001u32, TI_FINDCHILDREN, out) == WIN32_TRUE
+            let child_y = guest_rd_u32(out + 12u64) ?? 0u32
+            assert sym_get_type_info(mut st, proc, base, child_y, TI_GET_OFFSET, out) == WIN32_TRUE
+            assert guest_rd_u32(out) == .Some(4u32)
+            assert sym_get_type_info(mut st, proc, base, child_y, TI_GET_SYMNAME, out) == WIN32_TRUE
+            let name_va = guest_rd_u64(out) ?? 0u64
+            assert read_guest_wstr_opt(name_va, 64u64) == .Some("y")
+            assert st.free_type_name(name_va)
+
+            // Enum negative constant value B = -2.
+            let _ = guest_wr_u32(out, 2u32)
+            let _ = guest_wr_u32(out + 4u64, 0u32)
+            assert sym_get_type_info(mut st, proc, base, 0x1003u32, TI_FINDCHILDREN, out) == WIN32_TRUE
+            let enum_b = guest_rd_u32(out + 12u64) ?? 0u32
+            assert sym_get_type_info(mut st, proc, base, enum_b, TI_GET_VALUE, out) == WIN32_TRUE
+            assert guest_rd_u16(out) == .Some(3u16)
+            assert guest_rd_u64(out + 8u64) == .Some(0xFFFF_FFFF_FFFF_FFFEu64)
+
+            // Pointer reference check.
+            assert sym_get_type_info(mut st, proc, base, 0x1006u32, TI_GET_IS_REFERENCE, out) == WIN32_TRUE
+            assert guest_rd_u32(out) == .Some(1u32)
+
+            // Batch SymGetTypeInfoEx on Point children (SYMTAG + OFFSET + REQS_VALID).
+            let .Some(prm) = alloc_guest_zero(mut st, 128u64) else { assert false
+ return }
+            let .Some(ids_va) = alloc_guest_zero(mut st, 8u64) else { assert false
+ return }
+            let .Some(k_va) = alloc_guest_zero(mut st, 12u64) else { assert false
+ return }
+            let .Some(o_va) = alloc_guest_zero(mut st, 24u64) else { assert false
+ return }
+            let .Some(s_va) = alloc_guest_zero(mut st, 12u64) else { assert false
+ return }
+            let _ = guest_wr_u32(ids_va, 0x1001u32)
+            let _ = guest_wr_u32(k_va + 0u64, TI_GET_SYMTAG)
+            let _ = guest_wr_u32(k_va + 4u64, TI_GET_OFFSET)
+            let _ = guest_wr_u32(k_va + 8u64, TI_GTIEX_REQS_VALID)
+            let _ = guest_wr_u64(o_va + 0u64, 0u64)
+            let _ = guest_wr_u64(o_va + 8u64, 4u64)
+            let _ = guest_wr_u64(o_va + 16u64, 8u64)
+            let _ = guest_wr_u32(s_va + 0u64, 4u32)
+            let _ = guest_wr_u32(s_va + 4u64, 4u32)
+            let _ = guest_wr_u32(s_va + 8u64, 8u32)
+            let _ = guest_wr_u32(prm + 0u64, 128u32)
+            let _ = guest_wr_u32(prm + 4u64, INFO_CHILDREN)
+            let _ = guest_wr_u32(prm + 8u64, 1u32)
+            let _ = guest_wr_u64(prm + 16u64, ids_va)
+            let _ = guest_wr_u32(prm + 32u64, 3u32)
+            let _ = guest_wr_u64(prm + 40u64, k_va)
+            let _ = guest_wr_u64(prm + 48u64, o_va)
+            let _ = guest_wr_u64(prm + 56u64, s_va)
+            let _ = guest_wr_u64(prm + 64u64, 16u64)
+            let _ = guest_wr_u64(prm + 72u64, 32u64)
+            let _ = guest_wr_u64(prm + 80u64, out)
+            assert sym_get_type_info_ex(mut st, proc, base, prm) == WIN32_TRUE
+            assert guest_rd_u32(prm + 88u64) == .Some(2u32)
+            assert guest_rd_u32(prm + 92u64) == .Some(2u32)
+            assert guest_rd_u32(out + 4u64) == .Some(0u32)
+            assert guest_rd_u32(out + 20u64) == .Some(4u32)
+            assert guest_rd_u64(out + 8u64) == .Some(7u64)
+            free_guest(mut st, s_va)
+            free_guest(mut st, o_va)
+            free_guest(mut st, k_va)
+            free_guest(mut st, ids_va)
+            free_guest(mut st, prm)
+
+            // C13 source lines: from addr, next, prev, from name, offsets.
+            let .Some(ln) = alloc_guest_zero(mut st, 40u64) else { assert false
+ return }
+            let _ = guest_wr_u32(ln, 40u32)
+            assert sym_get_line_from_addr_64(mut st, proc, base + 0x1014u64, out, ln) == WIN32_TRUE
+            assert guest_rd_u32(out) == .Some(4u32)
+            assert guest_rd_u32(ln + 16u64) == .Some(10u32)
+            assert sym_get_line_next_64(st, proc, ln) == WIN32_TRUE
+            assert guest_rd_u32(ln + 16u64) == .Some(12u32)
+            assert sym_get_line_prev_64(st, proc, ln) == WIN32_TRUE
+            assert guest_rd_u32(ln + 16u64) == .Some(10u32)
+            let .Some(fn_s) = alloc_guest_cstr(mut st, "main.cpp") else { assert false
+ return }
+            assert sym_get_line_from_name_64(mut st, proc, 0u64, fn_s, 12u32, out, ln) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_ADDRESS
+            let _ = sym_set_options(mut st, SYMOPT_LOAD_LINES)
+            assert sym_get_line_from_name_64(mut st, proc, 0u64, fn_s, 12u32, out, ln) == WIN32_TRUE
+            assert guest_rd_u64(ln + 32u64) == .Some(base + 0x1020u64)
+            assert sym_get_file_line_offsets_64(mut st, proc, 0u64, fn_s, out, 16u32) == 12u32
+            assert guest_rd_u64(out + 9u64 * 8u64) == .Some(base + 0x1010u64)
+            free_guest(mut st, fn_s)
+
+            // Inline site queries at base + 0x1018 (offset 0x08 inside outer @ 0x1010).
+            assert sym_addr_include_inline_trace(mut st, proc, base + 0x1018u64) == 1u32
+            assert sym_addr_include_inline_trace(mut st, proc, base + 0x1010u64) == 0u32
+            assert sym_from_inline_context(mut st, proc, base + 0x1018u64, INLINE_CTX_INLINE, out, si) == WIN32_TRUE
+            assert read_guest_cstr_opt(si + 84u64, 64u64) == .Some("helper")
+            assert sym_get_line_from_inline_context(mut st, proc, base + 0x1018u64, INLINE_CTX_INLINE, 0u64, out, ln) == WIN32_TRUE
+            assert guest_rd_u32(ln + 16u64) == .Some(50u32)
+            free_guest(mut st, ln)
+
+            // Lexical scope & locals + SymGetScope.
+            assert sym_set_scope_from_addr(mut st, proc, base + 0x1014u64) == WIN32_TRUE
+            let .Some(qv) = alloc_guest_cstr(mut st, "val") else { assert false
+ return }
+            assert sym_from_name(mut st, proc, qv, si) == WIN32_TRUE
+            let loc_idx = guest_rd_u32(si + 24u64) ?? 0u32
+            assert guest_rd_u32(si + 40u64) == .Some(SYMFLAG_LOCAL)
+            assert sym_get_scope(mut st, proc, base, loc_idx, out) == WIN32_FALSE
+            let _ = guest_wr_u32(out, 88u32)
+            let _ = guest_wr_u32(out + 80u64, 64u32)
+            assert sym_get_scope(mut st, proc, base, loc_idx, out) == WIN32_TRUE
+            free_guest(mut st, qv)
+
+            // CLR token stays stable across SymAddSymbol + SymDeleteSymbol before it.
+            let .Some(tmp) = alloc_guest_cstr(mut st, "earlier") else { assert false
+ return }
+            assert sym_add_symbol(mut st, proc, base, tmp, base + 0x100u64, 4u32, 0u32) == WIN32_TRUE
+            assert sym_from_token(mut st, proc, base, 0x0600_0001u32, si) == WIN32_TRUE
+            assert read_guest_cstr_opt(si + 84u64, 64u64) == .Some("Main")
+            assert sym_delete_symbol(mut st, proc, base, tmp, base + 0x100u64, 0u32) == WIN32_TRUE
+            assert sym_from_token_w(mut st, proc, base, 0x0600_0001u32, si) == WIN32_TRUE
+            assert read_guest_wstr_opt(si + 84u64, 64u64) == .Some("Main")
+            free_guest(mut st, tmp)
+
+            // SymGetOmapBlockBase returns identity address without OMAP, and fails outside any module.
+            assert sym_get_omap_block_base(st, proc, base + 0x1010u64, out) == WIN32_TRUE
+            assert guest_rd_u64(out) == .Some(base + 0x1010u64)
+            assert sym_get_omap_block_base(st, proc, 0x9_0000_0000u64, out) == WIN32_FALSE
+            assert get_last_error() == ERROR_MOD_NOT_FOUND
+
+            // SymSetOptions(SYMOPT_DEFERRED_LOADS) + SymLoadModuleEx virtual reports SYM_TYPE_DEFERRED.
+            let _ = sym_set_options(mut st, SYMOPT_DEFERRED_LOADS)
+            let .Some(dv) = alloc_guest_cstr(mut st, "C:\\def.dll") else { assert false
+ return }
+            assert sym_load_module_ex(mut st, proc, 0u64, dv, 0u64, 0x3_0000_0000u64, 0x1000u32, 0u64, SLMFLAG_VIRTUAL) == 0x3_0000_0000u64
+            let .Some(mi) = alloc_guest_zero(mut st, 1680u64) else { assert false
+ return }
+            let _ = guest_wr_u32(mi, 1680u32)
+            assert sym_get_module_info_64(st, proc, 0x3_0000_0000u64, mi) == WIN32_TRUE
+            assert guest_rd_u32(mi + 32u64) == .Some(SYM_TYPE_DEFERRED)
+            free_guest(mut st, mi)
+            free_guest(mut st, dv)
+
+            free_guest(mut st, out)
+            free_guest(mut st, si)
+            assert sym_cleanup(mut st, proc) == WIN32_TRUE
+        }
+        st.destroy()
+    }
+}

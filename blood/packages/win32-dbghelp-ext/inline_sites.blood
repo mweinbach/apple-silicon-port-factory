@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/inline_sites.rs.
+// Offline C13 inline traces. Adapted from Wine 12.0-rc2
+// dlls/dbghelp/{pdb.c,symbol.c,dbghelp_private.h}, include/{dbghelp.h,
+// wine/mscvpdb.h}. Copyright 1993, 1996-1997 Eric Youngdale, 1999-2000
+// Ulrich Weigand, 2004-2009 Eric Pouech and 2004-2025 Eric Pouech for
+// CodeWeavers. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Offline C13 inline site decoding (`CVUncompressData` binary annotations),
+/// OMAP remapping, and `SymAddrIncludeInlineTrace`, `SymCompareInlineTrace`,
+/// and `SymQueryInlineTrace`.
+namespace win32_dbghelp_ext
+
+@derive(Copy, Eq, Show)
+priv struct InlineOrigin {
+    inlinee: u32
+    file: u32
+    line: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct InlineLine {
+    rva: u32
+    end: u32
+    file_idx: u64
+    line: u32
+}
+
+priv struct InlineSite {
+    inlinee: u32
+    parent: Option<u64>
+    ranges: Vec<InlineLine>
+    locals: Option<Vec<SymLocal>>
+    index: Option<u32>
+}
+
+priv struct InlineProcedure {
+    start: u32
+    end: u32
+    sites: Option<Vec<InlineSite>>
+}
+
+priv struct InlineTable {
+    procedures: Vec<InlineProcedure>
+    ids: Option<IdTable>
+    remaining: u64
+}
+
+priv struct InlineLocalReader {
+    sizes: Map<u32, Option<u32>>
+    remaining: u64
+}
+
+priv struct InlineSymbol {
+    base: u64
+    address: u64
+    index: u32
+    type_index: u32
+    name: str
+}
+
+priv fn empty_inline_table() -> InlineTable {
+    InlineTable { procedures: [], ids: .None, remaining: 0u64 }
+}
+
+priv fn inline_table_new(size: u64) -> InlineTable {
+    InlineTable { procedures: [], ids: .None, remaining: size }
+}
+
+priv fn inline_local_reader_new(bytes: u64) -> InlineLocalReader {
+    InlineLocalReader { sizes: Map.new(), remaining: min64(bytes, 64u64 << 20u64) }
+}
+
+priv fn inline_sources_parse(ms: [u8], c13_start: u64, c13_end: u64) -> Option<Vec<InlineOrigin>> {
+    let out: Vec<InlineOrigin> = []
+    let pos = c13_start
+    while pos < c13_end {
+        let (kind, bs, be, next) = c13_subsection(ms, pos, c13_end)?
+        pos = next
+        if kind != DEBUG_S_INLINEELINES { continue }
+        let fmt = rd_u32(ms, bs)?
+        if fmt > 1u32 { return .None }
+        let p = bs + 4u64
+        while p < be {
+            if p + 12u64 > be { return .None }
+            let inlinee = rd_u32(ms, p)?
+            let file = rd_u32(ms, p + 4u64)?
+            let line = rd_u32(ms, p + 8u64)?
+            out.push(InlineOrigin { inlinee, file, line })
+            p += 12u64
+            if fmt == 1u32 {
+                let extra = rd_u32(ms, p)?.to_u64()
+                p = checked_add64(p, checked_add64(4u64, checked_mul64(4u64, extra)?)?)?
+                if p > be { return .None }
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_u32(a.inlinee, b.inlinee) }
+    for i in 1u64..out.len() {
+        if out[i].inlinee == out[i - 1u64].inlinee { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn inline_sources_find(origins: [InlineOrigin], id: u32) -> Option<InlineOrigin> {
+    let lo = 0u64
+    let hi = origins.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if origins[mid].inlinee == id { return .Some(origins[mid]) }
+        if origins[mid].inlinee < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn cv_uncompress(data: [u8], mut pos: u64, end: u64) -> Option<u32> {
+    if pos >= end { return .None }
+    let first = data[pos]
+    pos += 1u64
+    let val = 0u32
+    let rem = 0u64
+    if first <= 0x7Fu8 {
+        val = first.to_u32()
+        rem = 0u64
+    } else if first <= 0xBFu8 {
+        val = (first & 0x3Fu8).to_u32()
+        rem = 1u64
+    } else if first <= 0xDFu8 {
+        val = (first & 0x1Fu8).to_u32()
+        rem = 3u64
+    } else {
+        return .None
+    }
+    if pos + rem > end { return .None }
+    for _i in 0u64..rem {
+        val = (val << 8u32) | data[pos].to_u32()
+        pos += 1u64
+    }
+    .Some(val)
+}
+
+priv fn cv_signed_delta(enc: u32) -> i32 {
+    let n = (enc >> 1u32).to_i32()
+    if (enc & 1u32) == 0u32 { n } else { 0i32 - n }
+}
+
+priv fn decode_annotations(
+    ms: [u8],
+    start: u64,
+    end: u64,
+    proc_start: u32,
+    proc_end: u32,
+    origin: InlineOrigin,
+    mut intern: C13FileInterner,
+    chksms: C13Checksums,
+    names_stream: [u8],
+    str_base: u64,
+    str_len: u64,
+    mut budget: u64,
+) -> Option<Vec<InlineLine>> {
+    let pos = start
+    let cur = proc_start
+    let line_num = origin.line
+    let file = c13_intern_file_id(mut intern, chksms, names_stream, str_base, str_len, origin.file.to_u64())?
+    let pending = false
+    let res: Vec<InlineLine> = []
+    while pos < end {
+        let op = cv_uncompress(ms, mut pos, end)?
+        if op == 0u32 {
+            for k in pos..end {
+                if ms[k] != 0u8 { return .None }
+            }
+            break
+        }
+        let arg = cv_uncompress(ms, mut pos, end)?
+        let has_exp = false
+        let exp_len = 0u32
+        let delta = 0u32
+        if op == 1u32 {
+            cur = checked_add32(proc_start, arg)?
+            if cur > proc_end || pending { return .None }
+            continue
+        } else if op == 2u32 {
+            if arg != 0u32 { return .None }
+            continue
+        } else if op == 3u32 {
+            delta = arg
+        } else if op == 4u32 {
+            cur = checked_add32(cur, arg)?
+            if !pending || res.is_empty() { return .None }
+            let li = res.len() - 1u64
+            if cur < res[li].rva || cur > proc_end { return .None }
+            res[li].end = cur
+            pending = false
+            continue
+        } else if op == 5u32 {
+            file = c13_intern_file_id(mut intern, chksms, names_stream, str_base, str_len, arg.to_u64())?
+            continue
+        } else if op == 6u32 {
+            line_num = checked_add32_signed(line_num, cv_signed_delta(arg))?
+            continue
+        } else if op == 7u32 || op == 9u32 || op == 10u32 || op == 13u32 {
+            continue
+        } else if op == 8u32 {
+            if arg > 1u32 { return .None }
+            continue
+        } else if op == 11u32 {
+            line_num = checked_add32_signed(line_num, cv_signed_delta(arg >> 4u32))?
+            delta = arg & 0xFu32
+        } else if op == 12u32 {
+            has_exp = true
+            exp_len = arg
+            delta = cv_uncompress(ms, mut pos, end)?
+        } else {
+            return .None
+        }
+        cur = checked_add32(cur, delta)?
+        if cur >= proc_end || line_num == 0u32 { return .None }
+        if !res.is_empty() {
+            let li = res.len() - 1u64
+            if pending {
+                if cur < res[li].rva { return .None }
+                res[li].end = cur
+            } else if cur < res[li].end {
+                return .None
+            }
+        }
+        let rend = if has_exp { checked_add32(cur, exp_len)? } else { cur }
+        if rend > proc_end { return .None }
+        pending = !has_exp
+        if budget < 24u64 { return .None }
+        budget -= 24u64
+        res.push(InlineLine { rva: cur, end: rend, file_idx: file, line: line_num })
+    }
+    if pending || res.is_empty() { return .None }
+    let kept: Vec<InlineLine> = []
+    for row in res {
+        if row.rva < row.end { kept.push(row) }
+    }
+    .Some(move kept)
+}
+
+priv fn inline_read_local(
+    mut lr: InlineLocalReader,
+    mut types_opt: Option<TypeTable>,
+    ms: [u8],
+    bs: u64,
+    be: u64,
+    mut out: Vec<SymLocal>,
+) -> bool {
+    let taken_t = std.mem.replace(mut types_opt, .None)
+    let .Some(types) = taken_t else { return false }
+    if be - bs < 6u64 {
+        types_opt = .Some(move types)
+        return false
+    }
+    let ti = rd_u32(ms, bs) ?? 0u32
+    let flags = rd_u16(ms, bs + 4u64) ?? 0u16
+    if (flags & 0xFFFCu16) != 0u16 {
+        types_opt = .Some(move types)
+        return true
+    }
+    let ns = bs + 6u64
+    let ne = ns
+    while ne < be && ms[ne] != 0u8 { ne += 1u64 }
+    if ne >= be {
+        types_opt = .Some(move types)
+        return false
+    }
+    let nlen = ne - ns
+    if nlen == 0u64 || nlen > MAX_SYM_NAME {
+        types_opt = .Some(move types)
+        return true
+    }
+    let .Some(name) = bytes_to_utf8_strict(copy_slice_range(ms, ns, ne)) else {
+        types_opt = .Some(move types)
+        return false
+    }
+    let sz_opt: Option<u32> = if lr.sizes.get_view(ti) is .Some(v) {
+        v.to_owned()
+    } else {
+        if lr.sizes.len() >= (1u64 << 20u64) {
+            types_opt = .Some(move types)
+            return false
+        }
+        let computed: Option<u32> = match type_table_reference(mut types, ti) {
+            .Some((_, .Some(l))) => if l > 0u64 && l <= 0xFFFF_FFFFu64 { .Some(l.to_u32()) } else { .None }
+            _ => .None
+        }
+        lr.sizes.insert(ti, computed)
+        computed
+    }
+    types_opt = .Some(move types)
+    let .Some(sz) = sz_opt else { return true }
+    let cost = nlen + 40u64
+    if cost > lr.remaining { return false }
+    lr.remaining -= cost
+    out.push(SymLocal { name: move name, size: sz, type_index: ti, parameter: (flags & 1u16) != 0u16 })
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv struct InlScope {
+    begin: u64
+    end: u64
+    site: Option<u64>
+    closer: u16
+}
+
+priv fn cv_rec_at(ms: [u8], pos: u64, limit: u64) -> Option<(u16, u64, u64)> {
+    // Returns (kind, body_start, next).
+    if pos + 4u64 > limit { return .None }
+    let sz = rd_u16(ms, pos)?.to_u64() + 2u64
+    if sz < 4u64 || (sz % 4u64) != 0u64 || pos + sz > limit { return .None }
+    let kind = rd_u16(ms, pos + 2u64)?
+    .Some((kind, pos + 4u64, pos + sz))
+}
+
+priv fn parse_proc_sites(
+    ms: [u8],
+    sym_sz: u64,
+    proc_start: u32,
+    proc_end: u32,
+    outer: InlScope,
+    start_pos: u64,
+    origins: [InlineOrigin],
+    mut lr: InlineLocalReader,
+    mut types: Option<TypeTable>,
+    mut intern: C13FileInterner,
+    chksms: C13Checksums,
+    names_stream: [u8],
+    str_base: u64,
+    str_len: u64,
+    mut budget: u64,
+) -> Option<Vec<InlineSite>> {
+    let stack: Vec<InlScope> = [outer]
+    let sites: Vec<InlineSite> = []
+    let pos = start_pos
+    while pos < outer.end {
+        if stack.is_empty() { return .None }
+        let scope = stack[stack.len() - 1u64]
+        let (kind, bs, next) = cv_rec_at(ms, pos, sym_sz)?
+        if pos == scope.end {
+            if kind != scope.closer || bs != next { return .None }
+            let _ = (try stack.pop()).is_ok()
+        } else {
+            if next > scope.end { return .None }
+            if kind == CV_S_INLINESITE || kind == CV_S_INLINESITE2 || kind == CV_S_BLOCK32 {
+                if next - bs < 8u64 { return .None }
+                let parent = rd_u32(ms, bs)?.to_u64()
+                let send = rd_u32(ms, bs + 4u64)?.to_u64()
+                if parent != scope.begin || send < next || send >= scope.end { return .None }
+                if kind == CV_S_BLOCK32 {
+                    stack.push(InlScope { begin: pos, end: send, site: scope.site, closer: CV_S_END })
+                } else {
+                    let inlinee = rd_u32(ms, bs + 8u64)?
+                    let aoff = if kind == CV_S_INLINESITE { 12u64 } else { 16u64 }
+                    if bs + aoff > next { return .None }
+                    let orig = inline_sources_find(origins, inlinee)?
+                    let ranges = decode_annotations(
+                        ms, bs + aoff, next, proc_start, proc_end, orig,
+                        mut intern, chksms, names_stream, str_base, str_len, mut budget,
+                    )?
+                    if budget < 64u64 { return .None }
+                    budget -= 64u64
+                    let idx = sites.len()
+                    sites.push(InlineSite {
+                        inlinee
+                        parent: scope.site
+                        ranges: move ranges
+                        locals: .Some([])
+                        index: .None
+                    })
+                    stack.push(InlScope { begin: pos, end: send, site: .Some(idx), closer: CV_S_INLINESITE_END })
+                }
+            } else if kind == CV_S_LOCAL && scope.closer == CV_S_INLINESITE_END {
+                let sidx = scope.site?
+                let cur_locs = std.mem.replace(mut sites[sidx].locals, .None)
+                if cur_locs is .Some(entries) {
+                    if inline_read_local(mut lr, mut types, ms, bs, next, mut entries) {
+                        sites[sidx].locals = .Some(move entries)
+                    } else {
+                        sites[sidx].locals = .None
+                    }
+                }
+            } else if kind == CV_S_SEPCODE || kind == CV_S_END || kind == CV_S_INLINESITE_END
+                || kind == CV_S_PROC_ID_END || kind == CV_S_GPROC32 || kind == CV_S_LPROC32
+                || kind == CV_S_GPROC32_ID || kind == CV_S_LPROC32_ID
+            {
+                return .None
+            }
+        }
+        pos = next
+    }
+    if pos == outer.end && stack.len() == 1u64 { .Some(move sites) } else { .None }
+}
+
+priv fn inline_table_add_module(
+    mut tbl: InlineTable,
+    ms: [u8],
+    sym_sz: u64,
+    c13_start: u64,
+    c13_end: u64,
+    sec_rvas: [u32],
+    mut lr: InlineLocalReader,
+    mut types: Option<TypeTable>,
+    mut intern: C13FileInterner,
+    chksms: C13Checksums,
+    names_stream: [u8],
+    str_base: u64,
+    str_len: u64,
+) {
+    if sym_sz < 4u64 || rd_u32(ms, 0u64) != .Some(4u32) { return }
+    let old_len = tbl.procedures.len()
+    let old_budget = tbl.remaining
+    let ok = inline_parse_mod_inner(
+        mut tbl, ms, sym_sz, c13_start, c13_end, sec_rvas,
+        mut lr, mut types, mut intern, chksms, names_stream, str_base, str_len,
+    )
+    if !ok {
+        let kept: Vec<InlineProcedure> = []
+        let i = 0u64
+        for p in std.mem.replace(mut tbl.procedures, []) {
+            if i < old_len { kept.push(p.clone()) }
+            i += 1u64
+        }
+        tbl.procedures = move kept
+        tbl.remaining = old_budget
+    }
+}
+
+priv fn inline_parse_mod_inner(
+    mut tbl: InlineTable,
+    ms: [u8],
+    sym_sz: u64,
+    c13_start: u64,
+    c13_end: u64,
+    sec_rvas: [u32],
+    mut lr: InlineLocalReader,
+    mut types: Option<TypeTable>,
+    mut intern: C13FileInterner,
+    chksms: C13Checksums,
+    names_stream: [u8],
+    str_base: u64,
+    str_len: u64,
+) -> bool {
+    let .Some(origins) = inline_sources_parse(ms, c13_start, c13_end) else { return false }
+    let pos = 4u64
+    while pos < sym_sz {
+        let .Some((kind, bs, next)) = cv_rec_at(ms, pos, sym_sz) else { return false }
+        if kind != CV_S_GPROC32 && kind != CV_S_LPROC32 && kind != CV_S_GPROC32_ID && kind != CV_S_LPROC32_ID {
+            pos = next
+            continue
+        }
+        if next - bs < 36u64 { return false }
+        let parent = rd_u32(ms, bs) ?? 1u32
+        let finish = (rd_u32(ms, bs + 4u64) ?? 0u32).to_u64()
+        if finish < next || parent != 0u32 { return false }
+        let .Some((ekind, ebs, enext)) = cv_rec_at(ms, finish, sym_sz) else { return false }
+        if (ekind != CV_S_END && ekind != CV_S_PROC_ID_END) || ebs != enext { return false }
+        let frame = InlScope { begin: pos, end: finish, site: .None, closer: ekind }
+        pos = enext
+        let section = rd_u16(ms, bs + 32u64) ?? 0u16
+        let length = rd_u32(ms, bs + 12u64) ?? 0u32
+        if section == 0u16 || length == 0u32 { continue }
+        let has_nul = false
+        for k in (bs + 35u64)..next {
+            if ms[k] == 0u8 { has_nul = true; break }
+        }
+        if !has_nul || (section - 1u16).to_u64() >= sec_rvas.len() { return false }
+        let .Some(start) = checked_add32(sec_rvas[(section - 1u16).to_u64()], rd_u32(ms, bs + 28u64) ?? 0u32) else {
+            return false
+        }
+        let .Some(end) = checked_add32(start, length) else { return false }
+        let budget = tbl.remaining
+        let sites_opt = parse_proc_sites(
+            ms, sym_sz, start, end, frame, next, origins,
+            mut lr, mut types, mut intern, chksms, names_stream, str_base, str_len, mut budget,
+        )
+        if sites_opt.is_some() { tbl.remaining = budget }
+        if tbl.remaining < 40u64 { return false }
+        tbl.remaining -= 40u64
+        tbl.procedures.push(InlineProcedure { start, end, sites: move sites_opt })
+    }
+    true
+}
+
+priv fn inline_reject_overlaps(mut tbl: InlineTable) {
+    tbl.procedures.sort_by { a, b => cmp_u32(a.start, b.start) }
+    let out: Vec<InlineProcedure> = []
+    for p in std.mem.replace(mut tbl.procedures, []) {
+        if !out.is_empty() && p.start < out[out.len() - 1u64].end {
+            let li = out.len() - 1u64
+            out[li].end = max32(out[li].end, p.end)
+            out[li].sites = .None
+        } else {
+            out.push(p.clone())
+        }
+    }
+    tbl.procedures = move out
+}
+
+priv fn inline_table_remap(mut tbl: InlineTable, maps: OmapMaps) {
+    if tbl.procedures.is_empty() { return }
+    inline_reject_overlaps(mut tbl)
+    let .Some(mapper) = build_inline_mapper(maps, tbl.remaining) else {
+        tbl.procedures.clear()
+        return
+    }
+    let kept: Vec<InlineProcedure> = []
+    for proc in std.mem.replace(mut tbl.procedures, []) {
+        let .Some((img_lo, img_hi)) = inline_mapper_translate(maps, mapper, proc.start, proc.end) else {
+            continue
+        }
+        let ok = true
+        if proc.sites is .Some(sites) {
+            let new_sites: Vec<InlineSite> = []
+            for s in sites {
+                let new_ranges: Vec<InlineLine> = []
+                for l in s.ranges {
+                    if l.rva < proc.start || l.rva >= l.end || l.end > proc.end {
+                        ok = false
+                        break
+                    }
+                    new_ranges.push(InlineLine {
+                        rva: img_lo + (l.rva - proc.start)
+                        end: img_lo + (l.end - proc.start)
+                        file_idx: l.file_idx
+                        line: l.line
+                    })
+                }
+                if !ok { break }
+                new_sites.push(InlineSite {
+                    inlinee: s.inlinee
+                    parent: s.parent
+                    ranges: move new_ranges
+                    locals: move s.locals
+                    index: s.index
+                })
+            }
+            if ok {
+                kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .Some(move new_sites) })
+            }
+        } else {
+            kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .None })
+        }
+    }
+    tbl.procedures = move kept
+}
+
+priv fn inline_table_finish(mut tbl: InlineTable, pdb_bytes: [u8], msf: MsfFile) {
+    inline_reject_overlaps(mut tbl)
+    let has_any = false
+    for i in 0u64..tbl.procedures.len() {
+        if tbl.procedures[i].sites is .Some(v) && !v.is_empty() {
+            has_any = true
+            break
+        }
+    }
+    if has_any {
+        tbl.ids = id_table_parse(pdb_bytes, msf)
+    }
+}
+
+priv fn inline_find_proc_idx(tbl: InlineTable, rva: u32) -> u64 fails { DbgErr } {
+    if tbl.procedures.is_empty() { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let lo = 0u64
+    let hi = tbl.procedures.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tbl.procedures[mid].start <= rva { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 || rva >= tbl.procedures[lo - 1u64].end { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    lo - 1u64
+}
+
+priv fn inline_proc_trace(proc: InlineProcedure, rva: u32) -> Vec<(u64, InlineLine)> fails { DbgErr } {
+    let .Some(sites) = proc.sites else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let active: Vec<(u64, InlineLine)> = []
+    let parent: Option<u64> = .None
+    for id in 0u64..sites.len() {
+        let lo = 0u64
+        let hi = sites[id].ranges.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if sites[id].ranges[mid].rva <= rva { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo > 0u64 {
+            let line = sites[id].ranges[lo - 1u64]
+            if rva < line.end {
+                if parent != sites[id].parent { fail dbg_err(ERROR_INVALID_DATA) }
+                active.push((id, line))
+                parent = .Some(id)
+            }
+        }
+    }
+    active
+}
+
+priv fn inline_table_frame(tbl: InlineTable, rva: u32, context: u32) -> (u64, u64, InlineLine) fails { DbgErr } {
+    if (context & (0xFFFF_FFFFu32 ^ INLINE_CTX_DEPTH_MASK)) != INLINE_CTX_INLINE {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let pidx = inline_find_proc_idx(tbl, rva)?
+    let trace = inline_proc_trace(tbl.procedures[pidx], rva)?
+    let depth = (context & INLINE_CTX_DEPTH_MASK).to_u64()
+    if depth >= trace.len() { fail dbg_err(ERROR_NOT_FOUND) }
+    let (sidx, line) = trace[trace.len() - 1u64 - depth]
+    (pidx, sidx, line)
+}
+
+priv fn inline_site_materialize_symbol(
+    mut st: DbghelpExtState,
+    cid: u32,
+    pidx: u64,
+    sidx: u64,
+    module: SymModule,
+    sess_idx: u64,
+) -> InlineSymbol fails { DbgErr } {
+    let slot = cid.to_u64()
+    let has_ids = st.line_caches[slot].cache.inline.ids.is_some()
+    let has_types = st.line_caches[slot].cache.types.is_some()
+    if !has_ids || !has_types { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let ids = std.mem.replace(mut st.line_caches[slot].cache.inline.ids, .None)
+    let types = std.mem.replace(mut st.line_caches[slot].cache.types, .None)
+    let .Some(id_tbl) = ids else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let .Some(ty_tbl) = types else {
+        st.line_caches[slot].cache.inline.ids = .Some(move id_tbl)
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let inlinee = 0u32
+    let first_rva = 0u32
+    let has_range = false
+    let existing_idx: Option<u32> = .None
+    if st.line_caches[slot].cache.inline.procedures[pidx].sites is .Some(sites) {
+        inlinee = sites[sidx].inlinee
+        existing_idx = sites[sidx].index
+        if !sites[sidx].ranges.is_empty() {
+            first_rva = sites[sidx].ranges[0u64].rva
+            has_range = true
+        }
+    }
+    let fn_res = id_table_function(id_tbl, mut ty_tbl, inlinee)
+    st.line_caches[slot].cache.inline.ids = .Some(move id_tbl)
+    st.line_caches[slot].cache.types = .Some(move ty_tbl)
+    let .Some((type_index, name)) = fn_res else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    if !has_range { fail dbg_err(ERROR_INVALID_DATA) }
+    let .Some(address) = checked_add64(module.base, first_rva.to_u64()) else {
+        fail dbg_err(ERROR_INVALID_ADDRESS)
+    }
+    if !sym_module_contains(module, address) { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let index = match existing_idx {
+        .Some(i) => i
+        .None => {
+            if st.sessions[sess_idx].last_index == std.u32.MAX { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+            st.sessions[sess_idx].last_index += 1u32
+            let ni = st.sessions[sess_idx].last_index
+            let taken_sites = std.mem.replace(mut st.line_caches[slot].cache.inline.procedures[pidx].sites, .None)
+            if taken_sites is .Some(sites) {
+                sites[sidx].index = .Some(ni)
+                st.line_caches[slot].cache.inline.procedures[pidx].sites = .Some(move sites)
+            }
+            ni
+        }
+    }
+    InlineSymbol { base: module.base, address, index, type_index, name: move name }
+}
+
+priv fn inline_symbol_at(
+    mut st: DbghelpExtState,
+    process: u64,
+    address: u64,
+    context: u32,
+) -> InlineSymbol needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], address) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sess_idx].modules[midx].clone()
+    let .Some(cid) = session_line_cache_id(mut st, sess_idx, module.clone()) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let delta = address - module.base
+    if delta > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let (pidx, sidx, _) = inline_table_frame(st.line_caches[cid.to_u64()].cache.inline, delta.to_u32(), context)?
+    inline_site_materialize_symbol(mut st, cid, pidx, sidx, module, sess_idx)?
+}
+
+priv fn inline_symbol_by_index(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    index: u32,
+) -> InlineSymbol fails { DbgErr } {
+    let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], base) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sess_idx].modules[midx].clone()
+    let cid_opt: Option<u32> = match st.sessions[sess_idx].pdb_lines.get_view(module) {
+        .Some(v) => v.to_owned()
+        .None => .None
+    }
+    let .Some(cid) = cid_opt else { fail dbg_err(ERROR_NOT_FOUND) }
+    let slot = cid.to_u64()
+    for pidx in 0u64..st.line_caches[slot].cache.inline.procedures.len() {
+        if st.line_caches[slot].cache.inline.procedures[pidx].sites is .Some(sites) {
+            for sidx in 0u64..sites.len() {
+                if sites[sidx].index == .Some(index) {
+                    return inline_site_materialize_symbol(mut st, cid, pidx, sidx, module, sess_idx)?
+                }
+            }
+        }
+    }
+    fail dbg_err(ERROR_NOT_FOUND)
+}
+
+priv fn inline_depth_at(
+    mut st: DbghelpExtState,
+    process: u64,
+    address: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], address) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sess_idx].modules[midx].clone()
+    let .Some(cid) = session_line_cache_id(mut st, sess_idx, module.clone()) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let delta = address - module.base
+    if delta > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let rva = delta.to_u32()
+    let tbl = st.line_caches[cid.to_u64()].cache.inline
+    let pidx = inline_find_proc_idx(tbl, rva)?
+    let trace = inline_proc_trace(tbl.procedures[pidx], rva)?
+    trace.len().to_u32()
+}
+
+/// `DWORD SymAddrIncludeInlineTrace(hProcess, Address)`.
+pub fn sym_addr_include_inline_trace(
+    mut st: DbghelpExtState,
+    process: u64,
+    address: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    match try inline_depth_at(mut st, process, address) {
+        .Ok(d) => d
+        .Err(e) => {
+            set_last_error(e.code)
+            0u32
+        }
+    }
+}
+
+priv fn compare_inline_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    addr1: u64,
+    ctx1: u32,
+    ret1: u64,
+    addr2: u64,
+    ret2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], addr1) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sess_idx].modules[midx].clone()
+    let .Some(cid) = session_line_cache_id(mut st, sess_idx, module.clone()) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    if ret1 != ret2 || !sym_module_contains(module, addr2) { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let d1 = addr1 - module.base
+    let d2 = addr2 - module.base
+    if d1 > 0xFFFF_FFFFu64 || d2 > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let tbl = st.line_caches[cid.to_u64()].cache.inline
+    let p1 = inline_find_proc_idx(tbl, d1.to_u32())?
+    let p2 = inline_find_proc_idx(tbl, d2.to_u32())?
+    if p1 != p2 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let first = inline_proc_trace(tbl.procedures[p1], d1.to_u32())?
+    if ctx1 == 0u32 {
+        // INLINE_FRAME_CONTEXT_INIT
+    } else if ctx1 == INLINE_CTX_INLINE && !first.is_empty() {
+        // ok
+    } else if ctx1 == INLINE_CTX_REGULAR && first.is_empty() {
+        // ok
+    } else if (ctx1 & (0xFFFF_FFFFu32 ^ INLINE_CTX_DEPTH_MASK)) == INLINE_CTX_INLINE
+        && (ctx1 & INLINE_CTX_DEPTH_MASK).to_u64() >= first.len()
+    {
+        fail dbg_err(ERROR_NOT_FOUND)
+    } else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let second = inline_proc_trace(tbl.procedures[p1], d2.to_u32())?
+    let common = min64(first.len(), second.len())
+    for i in 0u64..common {
+        let (sa, _) = first[i]
+        let (sb, _) = second[i]
+        if sa != sb { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    }
+    if first.len() == second.len() { return COMP_IDENTICAL }
+    if second.len() == first.len() + 1u64 { return COMP_STEPIN }
+    if first.len() == second.len() + 1u64 { return COMP_STEPOUT }
+    fail dbg_err(ERROR_NOT_SUPPORTED)
+}
+
+pub fn sym_compare_inline_trace(
+    mut st: DbghelpExtState,
+    p: u64, a1: u64, c1: u32, r1: u64, a2: u64, r2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    match try compare_inline_impl(mut st, p, a1, c1, r1, a2, r2) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_last_error(e.code)
+            COMP_ERROR
+        }
+    }
+}
+
+priv fn query_inline_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    start: u64,
+    start_ctx: u32,
+    ret_addr: u64,
+    current: u64,
+    ctx_out: u64,
+    idx_out: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let diff = if ctx_out >= idx_out { ctx_out - idx_out } else { idx_out - ctx_out }
+    if ctx_out == 0u64 || idx_out == 0u64 || diff < 4u64
+        || is_inaccessible(ctx_out, 4u64, true) || is_inaccessible(idx_out, 4u64, true)
+    {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], current) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let module = st.sessions[sess_idx].modules[midx].clone()
+    let .Some(cid) = session_line_cache_id(mut st, sess_idx, module.clone()) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let delta = current - module.base
+    if delta > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let rva = delta.to_u32()
+    let tbl = st.line_caches[cid.to_u64()].cache.inline
+    let pidx = inline_find_proc_idx(tbl, rva)?
+    let pstart = tbl.procedures[pidx].start.to_u64()
+    let pend = tbl.procedures[pidx].end.to_u64()
+    let start_in = sym_module_contains(module, start) && (start - module.base) >= pstart && (start - module.base) < pend
+    let ret_in = sym_module_contains(module, ret_addr) && (ret_addr - module.base) >= pstart && (ret_addr - module.base) < pend
+    if !start_in && !ret_in { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if start_ctx != 0u32 || !start_in { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let depth = inline_proc_trace(tbl.procedures[pidx], rva)?.len().to_u32()
+    let mode = if depth == 0u32 { INLINE_CTX_REGULAR } else { INLINE_CTX_INLINE }
+    let _ = guest_wr_u32(ctx_out, mode)
+    let _ = guest_wr_u32(idx_out, depth)
+}
+
+pub fn sym_query_inline_trace(
+    mut st: DbghelpExtState,
+    p: u64, start: u64, sc: u32, ra: u64, cur: u64, ctx: u64, fidx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try query_inline_impl(mut st, p, start, sc, ra, cur, ctx, fidx))
+}

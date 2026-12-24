@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/matching.rs.
+// DbgHelp wildcard expressions and filename suffixes. Adapted from Wine
+// 12.0-rc2 dlls/dbghelp/{symbol.c,path.c}. Copyright 1993 Eric Youngdale,
+// 2004, 2008 Eric Pouech. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Non-backtracking DP wildcard matcher and filename suffix comparator for
+/// `SymMatchString{,A,W}` and `SymMatchFileName{,W}`.
+namespace win32_dbghelp_ext
+
+priv enum MatchAtom {
+    Any
+    Literal(u16)
+    Class(Vec<(u16, u16)>)
+}
+
+priv fn match_atom_test(atom: MatchAtom, value: u16) -> bool {
+    match atom {
+        .Any => true
+        .Literal(unit) => unit == value
+        .Class(ranges) => {
+            for r in ranges {
+                let (lo, hi) = r
+                if lo <= value && value <= hi { return true }
+            }
+            false
+        }
+    }
+}
+
+priv const REP_ONCE: u32 = 0u32
+priv const REP_ZERO_OR_MORE: u32 = 1u32
+priv const REP_ONE_OR_MORE: u32 = 2u32
+
+priv fn pat_class_unit(pat: [u16], mut pos: u64) -> Option<u16> {
+    if pos >= pat.len() { return .None }
+    let u = pat[pos]
+    pos += 1u64
+    if u == 0x5Cu16 {
+        if pos >= pat.len() { return .None }
+        let esc = pat[pos]
+        pos += 1u64
+        return .Some(esc)
+    }
+    if u == 0x5Du16 { return .None }
+    .Some(u)
+}
+
+priv fn pat_next_atom(pat: [u16], mut pos: u64) -> Option<(MatchAtom, u32)> {
+    if pos >= pat.len() { return .None }
+    let first = pat[pos]
+    pos += 1u64
+    if first == 0x2Au16 {
+        return .Some((.Any, REP_ZERO_OR_MORE))
+    }
+    let atom = if first == 0x3Fu16 {
+        MatchAtom.Any
+    } else if first == 0x5Cu16 {
+        if pos >= pat.len() { return .None }
+        let esc = pat[pos]
+        pos += 1u64
+        MatchAtom.Literal(esc)
+    } else if first == 0x5Du16 || first == 0x2Bu16 || first == 0x23u16 {
+        return .None
+    } else if first == 0x5Bu16 {
+        let ranges: Vec<(u16, u16)> = []
+        while true {
+            if pos >= pat.len() { return .None }
+            if pat[pos] == 0x5Du16 {
+                pos += 1u64
+                break
+            }
+            let .Some(lo) = pat_class_unit(pat, mut pos) else { return .None }
+            let hi = if pos + 1u64 < pat.len() && pat[pos] == 0x2Du16 && pat[pos + 1u64] != 0x5Du16 {
+                pos += 1u64
+                let .Some(h) = pat_class_unit(pat, mut pos) else { return .None }
+                h
+            } else {
+                lo
+            }
+            ranges.push((lo, hi))
+        }
+        if ranges.is_empty() { return .None }
+        MatchAtom.Class(move ranges)
+    } else {
+        MatchAtom.Literal(first)
+    }
+
+    let repeat = if pos < pat.len() && pat[pos] == 0x23u16 {
+        pos += 1u64
+        REP_ZERO_OR_MORE
+    } else if pos < pat.len() && pat[pos] == 0x2Bu16 {
+        pos += 1u64
+        REP_ONE_OR_MORE
+    } else {
+        REP_ONCE
+    }
+    .Some((move atom, repeat))
+}
+
+/// Match `text_in` against DbgHelp wildcard pattern `pat_in` in UTF-16 code units.
+/// Uses O(N*M) dynamic programming (no recursive backtracking).
+priv fn wildcard_matches(text_in: [u16], pat_in: [u16], sensitive: i32) -> bool {
+    let tlen = text_in.len()
+    let plen = pat_in.len()
+    let text: Vec<u16> = Vec.with_capacity(tlen)
+    let pat: Vec<u16> = Vec.with_capacity(plen)
+    if sensitive == WIN32_FALSE {
+        for i in 0u64..tlen { text.push(wupper_u16(text_in[i])) }
+        for i in 0u64..plen { pat.push(wupper_u16(pat_in[i])) }
+    } else {
+        for i in 0u64..tlen { text.push(text_in[i]) }
+        for i in 0u64..plen { pat.push(pat_in[i]) }
+    }
+    let reachable: Vec<bool> = Vec.with_capacity(tlen + 1u64)
+    for _i in 0u64..(tlen + 1u64) { reachable.push(false) }
+    reachable[0u64] = true
+    let first = 0u64
+    let last = 0u64
+    let ppos = 0u64
+    while ppos < plen {
+        let .Some((atom, repeat)) = pat_next_atom(pat.view_of(), mut ppos) else {
+            return false
+        }
+        let old_first = first
+        let end = if repeat == REP_ONCE { min64(tlen, last + 1u64) } else { tlen }
+        let previous = false
+        first = end + 1u64
+        for i in old_first..=end {
+            let was = reachable[i]
+            let prev_ok = i > old_first && (previous || (repeat != REP_ONCE && reachable[i - 1u64]))
+            let matched = (repeat == REP_ZERO_OR_MORE && was)
+                || (prev_ok && match_atom_test(atom, text[i - 1u64]))
+            reachable[i] = matched
+            previous = was
+            if matched {
+                if i < first { first = i }
+                last = i
+            }
+        }
+        if first > end { return false }
+    }
+    reachable[tlen]
+}
+
+priv fn glob_str(text: str, pattern: str, ignore_case: bool) -> bool {
+    if pattern == "*" { return true }
+    let tu = win32_rt_base.utf8_to_utf16_units(text)
+    let pu = win32_rt_base.utf8_to_utf16_units(pattern)
+    wildcard_matches(tu.view_of(), pu.view_of(), if ignore_case { WIN32_FALSE } else { WIN32_TRUE })
+}
+
+/// `SymMatchStringA(string, expression, fCase)` (also aliases `SymMatchString`).
+pub fn sym_match_string_a(
+    text_va: u64,
+    pat_va: u64,
+    sensitive: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if text_va == 0u64 || pat_va == 0u64 {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let text = read_guest_cstr_opt(text_va, DEFAULT_MAX_STR_LEN) ?? ""
+    let pat = read_guest_cstr_opt(pat_va, DEFAULT_MAX_STR_LEN) ?? ""
+    let tu = win32_rt_base.utf8_to_utf16_units(text)
+    let pu = win32_rt_base.utf8_to_utf16_units(pat)
+    if wildcard_matches(tu.view_of(), pu.view_of(), sensitive) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `SymMatchStringW(string, expression, fCase)`.
+pub fn sym_match_string_w(
+    text_va: u64,
+    pat_va: u64,
+    sensitive: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if text_va == 0u64 || pat_va == 0u64 {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let tu = read_wide_units_z(text_va, DEFAULT_MAX_STR_LEN)
+    let pu = read_wide_units_z(pat_va, DEFAULT_MAX_STR_LEN)
+    if wildcard_matches(tu.view_of(), pu.view_of(), sensitive) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn match_filename_impl(
+    file_va: u64,
+    pat_va: u64,
+    file_stop_va: u64,
+    pat_stop_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if file_va == 0u64 || pat_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let width = if wide { 2u64 } else { 1u64 }
+    let left = 0u64
+    let right = 0u64
+    if wide {
+        left = read_wide_units_z(file_va, DEFAULT_MAX_STR_LEN).len()
+        right = read_wide_units_z(pat_va, DEFAULT_MAX_STR_LEN).len()
+    } else {
+        left = read_ansi_bytes_z(file_va, DEFAULT_MAX_STR_LEN).len()
+        right = read_ansi_bytes_z(pat_va, DEFAULT_MAX_STR_LEN).len()
+    }
+    while left != 0u64 && right != 0u64 {
+        let a_raw = if wide {
+            guest_rd_u16(wrap_add64(file_va, (left - 1u64) * 2u64)) ?? 0u16
+        } else {
+            (guest_rd_u8(wrap_add64(file_va, left - 1u64)) ?? 0u8).to_u16()
+        }
+        let b_raw = if wide {
+            guest_rd_u16(wrap_add64(pat_va, (right - 1u64) * 2u64)) ?? 0u16
+        } else {
+            (guest_rd_u8(wrap_add64(pat_va, right - 1u64)) ?? 0u8).to_u16()
+        }
+        let a = if wide { wupper_u16(a_raw) } else { ascii_upper_u8(a_raw.to_u8()).to_u16() }
+        let b = if wide { wupper_u16(b_raw) } else { ascii_upper_u8(b_raw.to_u8()).to_u16() }
+        let both_sep = (a == 0x2Fu16 || a == 0x5Cu16) && (b == 0x2Fu16 || b == 0x5Cu16)
+        if a != b && !both_sep { break }
+        left -= 1u64
+        right -= 1u64
+    }
+    if file_stop_va != 0u64 {
+        let stop_f = wrap_sub64(wrap_add64(file_va, left * width), width)
+        let _ = guest_wr_u64(file_stop_va, stop_f)
+    }
+    if pat_stop_va != 0u64 {
+        let stop_p = wrap_sub64(wrap_add64(pat_va, right * width), width)
+        let _ = guest_wr_u64(pat_stop_va, stop_p)
+    }
+    if right == 0u64 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `SymMatchFileName(FileName, Match, FileNameStop, MatchStop)`.
+pub fn sym_match_file_name(
+    file_va: u64,
+    pat_va: u64,
+    file_stop_va: u64,
+    pat_stop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match_filename_impl(file_va, pat_va, file_stop_va, pat_stop_va, false)
+}
+
+/// `SymMatchFileNameW(FileName, Match, FileNameStop, MatchStop)`.
+pub fn sym_match_file_name_w(
+    file_va: u64,
+    pat_va: u64,
+    file_stop_va: u64,
+    pat_stop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match_filename_impl(file_va, pat_va, file_stop_va, pat_stop_va, true)
+}
+
+/// Pure-Blood UTF-16 suffix match matching `SymMatchFileNameW` semantics
+/// (for internal `EnumDirTree` / `SearchTreeForFile` calls without guest memory).
+priv fn suffix_match_w(file: str, pat_units: [u16]) -> bool {
+    let fu = win32_rt_base.utf8_to_utf16_units(file)
+    let left = fu.len()
+    let right = pat_units.len()
+    while left != 0u64 && right != 0u64 {
+        let a = wupper_u16(fu[left - 1u64])
+        let b = wupper_u16(pat_units[right - 1u64])
+        let both_sep = (a == 0x2Fu16 || a == 0x5Cu16) && (b == 0x2Fu16 || b == 0x5Cu16)
+        if a != b && !both_sep { break }
+        left -= 1u64
+        right -= 1u64
+    }
+    right == 0u64
+}

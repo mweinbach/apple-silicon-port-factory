@@ -1,0 +1,1286 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/{symbols,addr285}.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{symbol.c,module.c,dbghelp.c} and
+// include/{dbghelp.h,cvconst.h}).
+// Copyright 1993 Eric Youngdale and 2000-2007 Eric Pouech.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Symbol store, lookup, scope, neighbor navigation, and enumeration exports
+/// over caller-added symbols, offline PE exports, PDB publics/globals/locals,
+/// inline sites, and ECMA-335 `MethodDef` CLR tokens. `SymStore.tokens` maps
+/// each CLR token to the entry's stable nonzero `SymEntry.index` so insertions
+/// and deletions never invalidate token lookups.
+namespace win32_dbghelp_ext
+
+priv const SYM_LAYOUT_ANSI: u32 = 0u32
+priv const SYM_LAYOUT_WIDE: u32 = 1u32
+priv const SYM_LAYOUT_LEGACY: u32 = 2u32
+
+priv fn sym_insensitive(st: DbghelpExtState) -> bool {
+    (st.sym_options & SYMOPT_CASE_INSENSITIVE) != 0u32
+}
+
+priv fn sym_next_index(mut index: u32) -> u32 fails { DbgErr } {
+    if index == std.u32.MAX { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    index += 1u32
+    index
+}
+
+priv fn sym_entry_from_inline(move site: InlineSymbol) -> SymEntry {
+    SymEntry {
+        base: site.base
+        scope: 0u32
+        type_index: site.type_index
+        address: site.address
+        index: site.index
+        name: move site.name
+        size: 0u32
+        tag: SYMTAG_INLINE_SITE
+        flags: 0u32
+    }
+}
+
+priv fn sym_store_is_virtual(store: SymStore) -> bool {
+    match store.info {
+        .Some(info) => info.sym_type == SYM_TYPE_VIRTUAL
+        .None => false
+    }
+}
+
+priv fn sym_register_locals(
+    mut groups: Map<u32, Vec<SymEntry>>,
+    base: u64,
+    scope: u32,
+    locals: [SymLocal],
+    mut last_index: u32,
+) fails { DbgErr } {
+    if locals.is_empty() || groups.contains(scope) { return }
+    let entries: Vec<SymEntry> = Vec.with_capacity(locals.len())
+    let next = last_index
+    for loc in locals {
+        if loc.name.is_empty() || loc.name.len() > MAX_SYM_NAME
+            || str_contains_byte(loc.name, 0u8)
+            || loc.size == 0u32 || loc.type_index == 0u32
+        {
+            fail dbg_err(ERROR_INVALID_DATA)
+        }
+        let idx = sym_next_index(mut next)?
+        entries.push(SymEntry {
+            base, scope, type_index: loc.type_index, address: 0u64, index: idx,
+            name: loc.name.clone(), size: loc.size, tag: SYMTAG_DATA,
+            flags: if loc.parameter { SYMFLAG_LOCAL | SYMFLAG_PARAMETER } else { SYMFLAG_LOCAL }
+        })
+    }
+    groups.insert(scope, move entries)
+    last_index = next
+}
+
+priv fn sym_matches_one(name: str, wanted: str, pattern: bool) -> bool {
+    if pattern { glob_str(name, wanted, true) } else { same_text(name, wanted, true) }
+}
+
+priv fn sym_matches_module(
+    m: SymModule,
+    info_opt: Option<SymModuleInfo>,
+    wanted: str,
+    pattern: bool,
+) -> bool {
+    if sym_matches_one(m.module_name, wanted, pattern) { return true }
+    if info_opt is .Some(info) {
+        if info.alias is .Some(al) {
+            if sym_matches_one(al, wanted, pattern) { return true }
+        }
+    }
+    let leaf = path_basename(m.image_name)
+    if leaf.is_empty() { return false }
+    if sym_matches_one(leaf, wanted, pattern) { return true }
+    if str_rsplit_once_byte(leaf, 0x2Eu8) is .Some((stem, _)) {
+        return sym_matches_one(stem, wanted, pattern)
+    }
+    false
+}
+
+priv fn sym_entries_push_typed(
+    base: u64,
+    mod_size: u32,
+    token_opt: Option<u32>,
+    rec: SymTyped,
+    mut last_index: u32,
+    mut entries: Vec<SymEntry>,
+    mut groups: Map<u32, Vec<SymEntry>>,
+    mut tokens: Map<u32, u64>,
+) fails { DbgErr } {
+    if rec.rva >= mod_size || rec.size > mod_size - rec.rva
+        || rec.name.is_empty() || rec.name.len() > MAX_SYM_NAME
+        || str_contains_byte(rec.name, 0u8)
+    {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    if !rec.locals.is_empty() && rec.tag != SYMTAG_FUNCTION {
+        fail dbg_err(ERROR_INVALID_DATA)
+    }
+    let idx = sym_next_index(mut last_index)?
+    sym_register_locals(mut groups, base, idx, rec.locals, mut last_index)?
+    if token_opt is .Some(tok) {
+        tokens.insert(tok, idx.to_u64())
+    }
+    entries.push(SymEntry {
+        base, scope: 0u32, address: base + rec.rva.to_u64(), index: idx,
+        name: rec.name.clone(), size: rec.size, type_index: rec.type_index,
+        tag: rec.tag, flags: rec.flags
+    })
+}
+
+priv fn install_module(
+    mut st: DbghelpExtState,
+    process: u64,
+    move module: SymModule,
+    move info_in: SymModuleInfo,
+    move exports: Vec<SymExportRaw>,
+    move lines: Option<PdbLineCache>,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+    let base = module.base
+    let mod_size = module.size
+    if base == 0u64 || mod_size == 0u32 || checked_add64(base, mod_size.to_u64() - 1u64).is_none() {
+        if lines is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(sidx) = find_session_idx(st, process) else {
+        if lines is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+        fail dbg_err(ERROR_INVALID_HANDLE)
+    }
+    if session_find_module_idx_base(st.sessions[sidx], base).is_some() {
+        if lines is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+        set_last_error(ERROR_SUCCESS)
+        return 0u64
+    }
+    let info = move info_in
+    let publics = std.mem.replace(mut info.publics, [])
+    let typed = std.mem.replace(mut info.typed, [])
+    let methods = std.mem.replace(mut info.methods, [])
+    let last_index = st.sessions[sidx].last_index
+    let entries: Vec<SymEntry> = []
+    let groups: Map<u32, Vec<SymEntry>> = Map.new()
+    let tokens: Map<u32, u64> = Map.new()
+    let build_err: Option<DbgErr> = .None
+    for ex in exports {
+        let tr = SymTyped {
+            locals: [], name: move ex.name, rva: ex.rva, size: 0u32,
+            type_index: 0u32, tag: SYMTAG_PUBLIC, flags: SYMFLAG_EXPORT
+        }
+        if (try sym_entries_push_typed(base, mod_size, .None, tr, mut last_index, mut entries, mut groups, mut tokens)) is .Err(e) {
+            build_err = .Some(e)
+            break
+        }
+    }
+    if build_err.is_none() {
+        for pb in publics {
+            let fl = if (pb.flags & 3u32) != 0u32 { SYMFLAG_PUBLIC_CODE } else { 0u32 }
+            let tr = SymTyped {
+                locals: [], name: move pb.name, rva: pb.rva, size: 0u32,
+                type_index: 0u32, tag: SYMTAG_PUBLIC, flags: fl
+            }
+            if (try sym_entries_push_typed(base, mod_size, .None, tr, mut last_index, mut entries, mut groups, mut tokens)) is .Err(e) {
+                build_err = .Some(e)
+                break
+            }
+        }
+    }
+    if build_err.is_none() {
+        for td in typed {
+            if (try sym_entries_push_typed(base, mod_size, .None, td, mut last_index, mut entries, mut groups, mut tokens)) is .Err(e) {
+                build_err = .Some(e)
+                break
+            }
+        }
+    }
+    if build_err.is_none() {
+        for md in methods {
+            if (try sym_entries_push_typed(base, mod_size, .Some(md.token), md.typed, mut last_index, mut entries, mut groups, mut tokens)) is .Err(e) {
+                build_err = .Some(e)
+                break
+            }
+        }
+    }
+    if build_err is .Some(e) {
+        if lines is .Some(c) { free_line_cache_guest_vas(mut st, move c) }
+        fail e
+    }
+    entries.sort_by { a, b =>
+        let c = cmp_u64(a.address, b.address)
+        if c == .Equal { cmp_u32(a.index, b.index) } else { c }
+    }
+    let deferred = (st.sym_options & SYMOPT_DEFERRED_LOADS) != 0u32
+    // Remove any older module whose span hides `base`.
+    let old_cids: Vec<u32> = []
+    let old_sids: Vec<u32> = []
+    let kept: Vec<SymModule> = []
+    for i in 0u64..st.sessions[sidx].modules.len() {
+        let m = st.sessions[sidx].modules[i].clone()
+        if sym_module_contains(m, base) {
+            if st.sessions[sidx].scope is .Some(sc) && sc.base == m.base {
+                st.sessions[sidx].scope = .None
+            }
+            if st.sessions[sidx].records.remove(m.base) is .Some(old_store) {
+                if old_store.source_index_id is .Some(sid) { old_sids.push(sid) }
+            }
+            if st.sessions[sidx].pdb_lines.remove(m.clone()) is .Some(opt_cid) {
+                if opt_cid is .Some(cid) { old_cids.push(cid) }
+            }
+        } else {
+            kept.push(move m)
+        }
+    }
+    st.sessions[sidx].modules = move kept
+    st.sessions[sidx].last_index = last_index
+    st.sessions[sidx].records.insert(base, SymStore {
+        base, source_index_id: .None, info: .Some(move info), deferred,
+        entries: move entries, tokens: move tokens, locals: move groups
+    })
+    let mod_copy = module.clone()
+    st.sessions[sidx].modules.push(move module)
+    if lines is .Some(cache) {
+        let cid = insert_line_cache(mut st, move cache)
+        st.sessions[sidx].pdb_lines.insert(move mod_copy, .Some(cid))
+    }
+    for cid in old_cids { release_line_cache(mut st, cid) }
+    for sid in old_sids { release_source_index(mut st, sid) }
+    base
+}
+
+priv fn sym_part_le(entries: [SymEntry], addr: u64) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].address <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn sym_part_lt(entries: [SymEntry], addr: u64) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].address < addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn sym_check_addr(s: SymSession, base: u64, addr: u64) fails { DbgErr } {
+    let .Some(midx) = session_find_module_idx_base(s, base) else { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    if !sym_module_contains(s.modules[midx], addr) { fail dbg_err(ERROR_INVALID_ADDRESS) }
+}
+
+priv fn sym_layout_size(layout: u32) -> u64 {
+    if layout == SYM_LAYOUT_LEGACY { IMAGEHLP_SYMBOL64_SIZE } else { SYMBOL_INFO_SIZE }
+}
+
+priv fn sym_layout_cap_off(layout: u32) -> u64 {
+    if layout == SYM_LAYOUT_LEGACY { 24u64 } else { 80u64 }
+}
+
+priv fn sym_layout_validate(
+    layout: u32,
+    out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let lsz = sym_layout_size(layout)
+    if out == 0u64 || is_inaccessible(out, lsz, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(sz) = guest_rd_u32(out) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if sz.to_u64() < lsz { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(cap) = guest_rd_u32(out + sym_layout_cap_off(layout)) else {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    cap.to_u64()
+}
+
+priv fn sym_layout_write(
+    layout: u32,
+    out: u64,
+    entry: SymEntry,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let cap = sym_layout_validate(layout, out)?
+    let wide = layout == SYM_LAYOUT_WIDE
+    let name_off = sym_layout_cap_off(layout) + 4u64
+    let (raw, unit_count_z) = unit_encode(entry.name, wide)
+    let full_len = sat_sub64(unit_count_z, 1u64)
+    let count = min64(full_len, sat_sub64(cap, 1u64))
+    let w = if wide { 2u64 } else { 1u64 }
+    let bytes = checked_mul64(count + (if cap != 0u64 { 1u64 } else { 0u64 }), w) ?? std.u64.MAX
+    let total = max64(sym_layout_size(layout), checked_add64(name_off, bytes) ?? std.u64.MAX)
+    if is_inaccessible(out, total, true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if layout == SYM_LAYOUT_LEGACY {
+        let _ = guest_wr_u64(out + 8u64, entry.address)
+        let _ = guest_wr_u32(out + 16u64, entry.size)
+        let _ = guest_wr_u32(out + 20u64, entry.flags)
+    } else {
+        let _ = guest_zero(out + 4u64, 76u64)
+        let _ = guest_wr_u32(out + 4u64, entry.type_index)
+        let _ = guest_wr_u32(out + 24u64, entry.index)
+        let _ = guest_wr_u32(out + 28u64, entry.size)
+        let _ = guest_wr_u64(out + 32u64, entry.base)
+        let _ = guest_wr_u32(out + 40u64, entry.flags)
+        let _ = guest_wr_u64(out + 56u64, entry.address)
+        let _ = guest_wr_u32(out + 68u64, entry.scope)
+        let _ = guest_wr_u32(out + 72u64, entry.tag)
+        let _ = guest_wr_u32(out + 76u64, full_len.to_u32())
+    }
+    if cap != 0u64 {
+        let dst = out + name_off
+        if count > 0u64 {
+            let _ = guest_write_bytes(dst, raw[0u64..(count * w)])
+        }
+        if wide {
+            let _ = guest_wr_u16(dst + count * 2u64, 0u16)
+        } else {
+            let _ = guest_wr_u8(dst + count, 0u8)
+        }
+    }
+}
+
+priv fn sym_read_text_opt(
+    ptr: u64,
+    wide: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if ptr == 0u64 { return .None }
+    .Some(unit_read(ptr, DEFAULT_MAX_STR_LEN, wide)?)
+}
+
+priv fn sym_insert_user(
+    mut st: DbghelpExtState,
+    sidx: u64,
+    base: u64,
+    move name_opt: Option<str>,
+    address: u64,
+    size: u32,
+    wide: bool,
+    legacy_out: Option<u64>,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(name) = name_opt else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if name.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let nlen = if wide { win32_rt_base.utf8_to_utf16_units(name).len() } else { name.len() }
+    if nlen > MAX_SYM_NAME { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    sym_check_addr(st.sessions[sidx], base, address)?
+    let next = st.sessions[sidx].last_index
+    let index = sym_next_index(mut next)?
+    let entry = SymEntry {
+        base, scope: 0u32, address, index, name: move name, size,
+        type_index: 0u32, tag: SYMTAG_CUSTOM, flags: SYMFLAG_VIRTUAL
+    }
+    if legacy_out is .Some(out) {
+        sym_layout_write(SYM_LAYOUT_LEGACY, out, entry)?
+    }
+    let store = match st.sessions[sidx].records.remove(base) {
+        .Some(s) => s
+        .None => sym_store_empty(base)
+    }
+    store.deferred = false
+    let pos = sym_part_le(store.entries, address)
+    let updated: Vec<SymEntry> = Vec.with_capacity(store.entries.len() + 1u64)
+    for i in 0u64..pos { updated.push(store.entries[i].clone()) }
+    updated.push(move entry)
+    for i in pos..store.entries.len() { updated.push(store.entries[i].clone()) }
+    store.entries = move updated
+    st.sessions[sidx].records.insert(base, move store)
+    st.sessions[sidx].last_index = index
+}
+
+priv fn sym_add_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    name_va: u64,
+    address: u64,
+    size: u32,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let name = sym_read_text_opt(name_va, wide)?
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    sym_insert_user(mut st, sidx, base, move name, address, size, wide, .None)?
+}
+
+pub fn sym_add_symbol(
+    mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, sz: u32, _fl: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_add_impl(mut st, p, b, n, a, sz, false))
+}
+
+pub fn sym_add_symbol_w(
+    mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, sz: u32, _fl: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_add_impl(mut st, p, b, n, a, sz, true))
+}
+
+priv fn sym_set_with_addr_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    address: u64,
+    name_va: u64,
+    out: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if name_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let base = st.sessions[sidx].modules[midx].base
+    if st.sessions[sidx].records.remove(base) is .Some(store) {
+        store.deferred = false
+        let end = sym_part_le(store.entries, address)
+        let dup = false
+        let i = end
+        while i > 0u64 {
+            i -= 1u64
+            if sym_entry_covers(store.entries[i], address) {
+                dup = true
+                break
+            }
+        }
+        st.sessions[sidx].records.insert(base, move store)
+        if dup { fail dbg_err(ERROR_ALREADY_EXISTS) }
+    }
+    let name = match try sym_read_text_opt(name_va, false) {
+        .Ok(v) => v
+        .Err(e) => fail dbg_err(if e.code == ERROR_FILENAME_EXCED_RANGE { ERROR_INVALID_PARAMETER } else { e.code })
+    }
+    sym_insert_user(mut st, sidx, base, move name, address, 0u32, false, .Some(out))?
+}
+
+pub fn sym_set_sym_with_addr_64(
+    mut st: DbghelpExtState, p: u64, addr: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_set_with_addr_impl(mut st, p, addr, name, out))
+}
+
+priv fn sym_delete_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    name_va: u64,
+    address: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let name_opt = sym_read_text_opt(name_va, wide)?
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    sym_check_addr(st.sessions[sidx], base, address)?
+    let .Some(store) = st.sessions[sidx].records.remove(base) else { fail dbg_err(ERROR_NOT_FOUND) }
+    store.deferred = false
+    let icase = sym_insensitive(st)
+    let hit: Option<u64> = .None
+    for i in 0u64..store.entries.len() {
+        let e = store.entries[i]
+        let nm_ok = match name_opt {
+            .None => true
+            .Some(n) => same_text(e.name, n, icase)
+        }
+        if e.tag == SYMTAG_CUSTOM && e.address == address && nm_ok {
+            hit = .Some(i)
+            break
+        }
+    }
+    if hit is .Some(pos) {
+        let kept: Vec<SymEntry> = Vec.with_capacity(store.entries.len() - 1u64)
+        for i in 0u64..store.entries.len() {
+            if i != pos { kept.push(store.entries[i].clone()) }
+        }
+        store.entries = move kept
+        st.sessions[sidx].records.insert(base, move store)
+        return
+    }
+    st.sessions[sidx].records.insert(base, move store)
+    fail dbg_err(ERROR_NOT_FOUND)
+}
+
+pub fn sym_delete_symbol(
+    mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, _fl: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_delete_impl(mut st, p, b, n, a, false))
+}
+
+pub fn sym_delete_symbol_w(
+    mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, _fl: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_delete_impl(mut st, p, b, n, a, true))
+}
+
+priv fn sym_write_address(
+    layout: u32,
+    out: u64,
+    disp: u64,
+    addr: u64,
+    record: SymEntry,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if disp != 0u64 && is_inaccessible(disp, 8u64, true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(delta) = checked_sub64(addr, record.address) else { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    sym_layout_write(layout, out, record)?
+    if disp != 0u64 { let _ = guest_wr_u64(disp, delta) }
+}
+
+priv fn sym_by_address(
+    mut st: DbghelpExtState,
+    process: u64,
+    addr: u64,
+    disp: u64,
+    out: u64,
+    layout: u32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let .Some(sidx) = find_session_idx(st, process) else { return .None }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], addr) else { return .None }
+    let base = st.sessions[sidx].modules[midx].base
+    let .Some(store) = st.sessions[sidx].records.remove(base) else { return .None }
+    store.deferred = false
+    let end = sym_part_le(store.entries, addr)
+    let found: Option<SymEntry> = .None
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if sym_entry_covers(store.entries[i], addr) {
+            found = .Some(store.entries[i].clone())
+            break
+        }
+    }
+    let is_offline = store.info.is_some()
+    st.sessions[sidx].records.insert(base, move store)
+    let .Some(record) = found else {
+        if !is_offline { return .None }
+        return .Some(fail_bool(ERROR_INVALID_ADDRESS))
+    }
+    .Some(finish_bool(try sym_write_address(layout, out, disp, addr, record)))
+}
+
+priv fn sym_current_locals(s: SymSession) -> Vec<SymEntry> fails { DbgErr } {
+    let .Some(selected) = s.scope else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let .Some(store) = s.records.get_view(selected.base) else { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    match store.locals.get_view(selected.index) {
+        .Some(xs) => {
+            let out: Vec<SymEntry> = []
+            for x in xs.view_of() { out.push(x.clone()) }
+            out
+        }
+        .None => []
+    }
+}
+
+priv fn sym_lookup_name(
+    mut st: DbghelpExtState,
+    process: u64,
+    qual_opt: Option<str>,
+) -> SymEntry fails { DbgErr } {
+    let .Some(qualified) = qual_opt else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if qualified.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let scope: Option<str> = .None
+    let name = qualified.clone()
+    if str_split_once_byte(qualified, 0x21u8) is .Some((sc, nm)) {
+        if sc.is_empty() || nm.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        scope = .Some(move sc)
+        name = move nm
+    }
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let icase = sym_insensitive(st)
+    if scope.is_none() && st.sessions[sidx].scope.is_some() {
+        let locs = sym_current_locals(st.sessions[sidx])?
+        for r in locs {
+            if same_text(r.name, name, icase) { return r.clone() }
+        }
+    }
+    let nmods = st.sessions[sidx].modules.len()
+    for i in 0u64..nmods {
+        let m = st.sessions[sidx].modules[i].clone()
+        let .Some(store) = st.sessions[sidx].records.remove(m.base) else { continue }
+        let ok_mod = match scope {
+            .None => true
+            .Some(sc) => sym_matches_module(m, store.info, sc, false)
+        }
+        let hit: Option<SymEntry> = .None
+        if ok_mod {
+            store.deferred = false
+            for r in store.entries {
+                if same_text(r.name, name, icase) {
+                    hit = .Some(r.clone())
+                    break
+                }
+            }
+        }
+        st.sessions[sidx].records.insert(m.base, move store)
+        if hit is .Some(r) { return r }
+    }
+    fail dbg_err(ERROR_MOD_NOT_FOUND)
+}
+
+priv fn sym_emit_from_name(
+    mut st: DbghelpExtState, p: u64, name_va: u64, out: u64, layout: u32, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let name = match try sym_read_text_opt(name_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e.code)
+    }
+    let rec = match try sym_lookup_name(mut st, p, name) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_layout_write(layout, out, rec))
+}
+
+/// Parity `SymFromName` (slot lives in `win32_dbghelp_imm`).
+pub fn sym_from_name(
+    mut st: DbghelpExtState, p: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_ANSI, false)
+}
+
+/// Parity `SymFromNameW` (slot lives in `win32_dbghelp_imm`).
+pub fn sym_from_name_w(
+    mut st: DbghelpExtState, p: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_WIDE, true)
+}
+
+pub fn sym_get_sym_from_name_64(
+    mut st: DbghelpExtState, p: u64, name: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_LEGACY, false)
+}
+
+priv fn sym_lookup_index(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    index: u32,
+) -> SymEntry fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let first_err: u32 = ERROR_MOD_NOT_FOUND
+    if st.sessions[sidx].records.remove(base) is .Some(store) {
+        store.deferred = false
+        let hit: Option<SymEntry> = .None
+        for e in store.entries {
+            if e.index == index {
+                hit = .Some(e.clone())
+                break
+            }
+        }
+        if hit.is_none() {
+            let lkeys = store.locals.keys_view()
+            for lk in lkeys {
+                if store.locals.get_view(lk) is .Some(xs) {
+                    for e in xs.view_of() {
+                        if e.index == index {
+                            hit = .Some(e.clone())
+                            break
+                        }
+                    }
+                }
+                if hit.is_some() { break }
+            }
+        }
+        st.sessions[sidx].records.insert(base, move store)
+        if hit is .Some(e) { return e }
+        first_err = ERROR_NOT_FOUND
+    }
+    if (try inline_symbol_by_index(mut st, process, base, index)) is .Ok(site) {
+        if site.base == base { return sym_entry_from_inline(move site) }
+    }
+    fail dbg_err(first_err)
+}
+
+priv fn sym_lookup_token(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    token: u32,
+) -> SymEntry fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(store) = st.sessions[sidx].records.remove(base) else { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    store.deferred = false
+    let hit: Option<SymEntry> = .None
+    if store.tokens.get_view(token) is .Some(id64) {
+        let target_idx = low_u32(id64)
+        for e in store.entries {
+            if e.index == target_idx {
+                hit = .Some(e.clone())
+                break
+            }
+        }
+    }
+    st.sessions[sidx].records.insert(base, move store)
+    let .Some(e) = hit else { fail dbg_err(ERROR_NOT_FOUND) }
+    e
+}
+
+pub fn sym_from_token(
+    mut st: DbghelpExtState, p: u64, b: u64, tok: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let rec = match try sym_lookup_token(mut st, p, b, tok) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_layout_write(SYM_LAYOUT_ANSI, out, rec))
+}
+
+pub fn sym_from_token_w(
+    mut st: DbghelpExtState, p: u64, b: u64, tok: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let rec = match try sym_lookup_token(mut st, p, b, tok) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_layout_write(SYM_LAYOUT_WIDE, out, rec))
+}
+
+pub fn sym_from_index(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let rec = match try sym_lookup_index(mut st, p, b, idx) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_layout_write(SYM_LAYOUT_ANSI, out, rec))
+}
+
+pub fn sym_from_index_w(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let rec = match try sym_lookup_index(mut st, p, b, idx) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_layout_write(SYM_LAYOUT_WIDE, out, rec))
+}
+
+priv fn sym_select_proc(
+    mut st: DbghelpExtState,
+    sidx: u64,
+    address: u64,
+    index_opt: Option<u32>,
+    has_frame: bool,
+    frame: [u64; 4],
+) fails { DbgErr } {
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let base = st.sessions[sidx].modules[midx].base
+    let .Some(store) = st.sessions[sidx].records.remove(base) else { fail dbg_err(ERROR_NOT_FOUND) }
+    store.deferred = false
+    let found_idx: Option<u32> = match index_opt {
+        .Some(idx) => {
+            let hit: Option<u32> = .None
+            for e in store.entries {
+                if e.index == idx && e.tag == SYMTAG_FUNCTION {
+                    hit = .Some(e.index)
+                    break
+                }
+            }
+            hit
+        }
+        .None => {
+            let end = sym_part_le(store.entries, address)
+            let hit: Option<u32> = .None
+            let i = end
+            while i > 0u64 {
+                i -= 1u64
+                let e = store.entries[i]
+                if e.tag == SYMTAG_FUNCTION && sym_entry_covers(e, address) {
+                    hit = .Some(e.index)
+                    break
+                }
+            }
+            hit
+        }
+    }
+    st.sessions[sidx].records.insert(base, move store)
+    let .Some(entry_idx) = found_idx else { fail dbg_err(ERROR_NOT_FOUND) }
+    st.sessions[sidx].scope = .Some(SymScope { base, index: entry_idx, has_frame, frame })
+}
+
+pub fn sym_set_context(
+    mut st: DbghelpExtState, p: u64, stack_frame: u64, _ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if stack_frame == 0u64 || is_inaccessible(stack_frame, IMAGEHLP_STACK_FRAME_SIZE, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let frame = [
+        guest_rd_u64(stack_frame + 0u64) ?? 0u64,
+        guest_rd_u64(stack_frame + 8u64) ?? 0u64,
+        guest_rd_u64(stack_frame + 16u64) ?? 0u64,
+        guest_rd_u64(stack_frame + 24u64) ?? 0u64,
+    ]
+    let .Some(sidx) = find_session_idx(st, p) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if st.sessions[sidx].scope is .Some(sc) {
+        if sc.has_frame
+            && sc.frame[0u64] == frame[0u64] && sc.frame[1u64] == frame[1u64]
+            && sc.frame[2u64] == frame[2u64] && sc.frame[3u64] == frame[3u64]
+        {
+            return fail_bool(ERROR_SUCCESS)
+        }
+    }
+    finish_bool(try sym_select_proc(mut st, sidx, frame[0u64], .None, true, frame))
+}
+
+pub fn sym_set_scope_from_addr(
+    mut st: DbghelpExtState, p: u64, addr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = find_session_idx(st, p) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    finish_bool(try sym_select_proc(mut st, sidx, addr, .None, false, [0u64; 4]))
+}
+
+pub fn sym_set_scope_from_index(
+    mut st: DbghelpExtState, p: u64, base: u64, index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = find_session_idx(st, p) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    finish_bool(try sym_select_proc(mut st, sidx, base, .Some(index), false, [0u64; 4]))
+}
+
+priv fn sym_set_scope_inline_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    address: u64,
+    context: u32,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let m = st.sessions[sidx].modules[midx].clone()
+    let .Some(cid) = session_line_cache_id(mut st, sidx, m.clone()) else {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let delta = address - m.base
+    if delta > 0xFFFF_FFFFu64 { fail dbg_err(ERROR_INVALID_ADDRESS) }
+    let (pidx, site_idx, _) = inline_table_frame(st.line_caches[cid.to_u64()].cache.inline, delta.to_u32(), context)?
+    let locals_opt: Option<Vec<SymLocal>> = .None
+    if st.line_caches[cid.to_u64()].cache.inline.procedures[pidx].sites is .Some(sites) {
+        if sites[site_idx].locals is .Some(ls) {
+            let copied: Vec<SymLocal> = []
+            for l in ls { copied.push(l.clone()) }
+            locals_opt = .Some(move copied)
+        }
+    }
+    let .Some(locals) = locals_opt else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let symbol = inline_site_materialize_symbol(mut st, cid, pidx, site_idx, m.clone(), sidx)?
+    let store = match st.sessions[sidx].records.remove(m.base) {
+        .Some(s) => s
+        .None => sym_store_empty(m.base)
+    }
+    let last_index = st.sessions[sidx].last_index
+    let rres = try sym_register_locals(mut store.locals, m.base, symbol.index, locals, mut last_index)
+    st.sessions[sidx].records.insert(m.base, move store)
+    if rres is .Err(e) { fail e }
+    st.sessions[sidx].last_index = last_index
+    st.sessions[sidx].scope = .Some(SymScope { base: m.base, index: symbol.index, has_frame: false, frame: [0u64; 4] })
+}
+
+pub fn sym_set_scope_from_inline_context(
+    mut st: DbghelpExtState, p: u64, addr: u64, ctx: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let mode = ctx & INLINE_CTX_IGNORE_MASK
+    if mode == INLINE_CTX_REGULAR || mode == INLINE_CTX_IGNORE_MASK {
+        return sym_set_scope_from_addr(mut st, p, addr)
+    }
+    if mode == INLINE_CTX_INLINE {
+        return finish_bool(try sym_set_scope_inline_impl(mut st, p, addr, ctx))
+    }
+    fail_bool(ERROR_INVALID_PARAMETER)
+}
+
+priv fn sym_get_scope_impl(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64, layout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let rec = match try sym_lookup_index(mut st, p, b, idx) {
+        .Ok(r) => r
+        .Err(e) => return fail_bool(e.code)
+    }
+    if rec.scope == 0u32 { return fail_bool(ERROR_NOT_FOUND) }
+    finish_bool(try sym_layout_write(layout, out, rec))
+}
+
+pub fn sym_get_scope(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_get_scope_impl(mut st, p, b, idx, out, SYM_LAYOUT_ANSI)
+}
+
+pub fn sym_get_scope_w(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_get_scope_impl(mut st, p, b, idx, out, SYM_LAYOUT_WIDE)
+}
+
+priv fn sym_from_inline_impl(
+    mut st: DbghelpExtState, p: u64, addr: u64, ctx: u32, disp: u64, out: u64, layout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let mode = ctx & INLINE_CTX_IGNORE_MASK
+    if mode == INLINE_CTX_REGULAR || mode == INLINE_CTX_IGNORE_MASK {
+        return match sym_by_address(mut st, p, addr, disp, out, layout) {
+            .Some(v) => v
+            .None => fail_bool(ERROR_INVALID_ADDRESS)
+        }
+    }
+    if mode == INLINE_CTX_INLINE {
+        let site = match try inline_symbol_at(mut st, p, addr, ctx) {
+            .Ok(s) => s
+            .Err(e) => return fail_bool(e.code)
+        }
+        let rec = sym_entry_from_inline(move site)
+        return finish_bool(try sym_write_address(layout, out, disp, addr, rec))
+    }
+    fail_bool(ERROR_INVALID_PARAMETER)
+}
+
+pub fn sym_from_inline_context(
+    mut st: DbghelpExtState, p: u64, a: u64, c: u32, d: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_from_inline_impl(mut st, p, a, c, d, out, SYM_LAYOUT_ANSI)
+}
+
+pub fn sym_from_inline_context_w(
+    mut st: DbghelpExtState, p: u64, a: u64, c: u32, d: u64, out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_from_inline_impl(mut st, p, a, c, d, out, SYM_LAYOUT_WIDE)
+}
+
+priv fn sym_neighbor_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    out: u64,
+    layout: u32,
+    forward: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let _ = sym_layout_validate(layout, out)?
+    let legacy = layout == SYM_LAYOUT_LEGACY
+    let addr = guest_rd_u64(out + (if legacy { 8u64 } else { 56u64 })) ?? 0u64
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], addr) else {
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let mbase = st.sessions[sidx].modules[midx].base
+    let .Some(store) = st.sessions[sidx].records.remove(mbase) else { fail dbg_err(ERROR_NOT_FOUND) }
+    store.deferred = false
+    let start = sym_part_lt(store.entries, addr)
+    let end = sym_part_le(store.entries, addr)
+    let ok = start != end
+    if ok && !legacy {
+        let base = guest_rd_u64(out + 32u64) ?? 0u64
+        let id = guest_rd_u32(out + 24u64) ?? 0u32
+        if base != mbase {
+            ok = false
+        } else {
+            let found_id = false
+            for i in start..end {
+                if store.entries[i].index == id {
+                    found_id = true
+                    break
+                }
+            }
+            ok = found_id
+        }
+    }
+    let next_opt: Option<SymEntry> = if ok {
+        if forward {
+            if end < store.entries.len() { .Some(store.entries[end].clone()) } else { .None }
+        } else {
+            if start > 0u64 { .Some(store.entries[start - 1u64].clone()) } else { .None }
+        }
+    } else {
+        .None
+    }
+    st.sessions[sidx].records.insert(mbase, move store)
+    if !ok { fail dbg_err(ERROR_NOT_FOUND) }
+    let .Some(record) = next_opt else { fail dbg_err(ERROR_NO_MORE_ITEMS) }
+    sym_layout_write(layout, out, record)?
+}
+
+pub fn sym_next(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_ANSI, true))
+}
+pub fn sym_next_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_WIDE, true))
+}
+pub fn sym_prev(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_ANSI, false))
+}
+pub fn sym_prev_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_WIDE, false))
+}
+pub fn sym_get_sym_next_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_LEGACY, true))
+}
+pub fn sym_get_sym_prev_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_LEGACY, false))
+}
+
+// ---------------------------------------------------------------------------
+// Enumeration & SymSearch
+// ---------------------------------------------------------------------------
+
+priv struct SymFilter {
+    base: u64
+    mask: Option<str>
+    index: u32
+    tag: u32
+    address: Option<u64>
+}
+
+priv fn sym_collect(
+    mut st: DbghelpExtState,
+    process: u64,
+    f: SymFilter,
+) -> Vec<SymEntry> fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let raw_mask = match f.mask {
+        .Some(m) => m.clone()
+        .None => "*"
+    }
+    let scope: Option<str> = .None
+    let mask = raw_mask.clone()
+    if str_split_once_byte(raw_mask, 0x21u8) is .Some((m, nm)) {
+        if m.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        scope = .Some(move m)
+        mask = move nm
+    }
+    let icase = sym_insensitive(st)
+    let selected: Vec<SymEntry> = []
+    let base = if f.base == 0u64 && scope.is_none() {
+        match f.address {
+            .None => {
+                let locs = sym_current_locals(st.sessions[sidx])?
+                for r in locs {
+                    if (f.index == 0u32 || f.index == r.index)
+                        && (f.tag == 0u32 || f.tag == r.tag)
+                        && glob_str(r.name, mask, icase)
+                    {
+                        selected.push(r.clone())
+                    }
+                }
+                return selected
+            }
+            .Some(a) => a
+        }
+    } else {
+        f.base
+    }
+    let found = false
+    let nmods = st.sessions[sidx].modules.len()
+    for i in 0u64..nmods {
+        let m = st.sessions[sidx].modules[i].clone()
+        if scope.is_none() && !sym_module_contains(m, base) { continue }
+        let .Some(store) = st.sessions[sidx].records.remove(m.base) else { continue }
+        let ok_mod = match scope {
+            .None => true
+            .Some(w) => sym_matches_module(m, store.info, w, true)
+        }
+        if ok_mod {
+            found = true
+            store.deferred = false
+            for r in store.entries {
+                let addr_ok = match f.address {
+                    .None => true
+                    .Some(a) => sym_entry_covers(r, a)
+                }
+                if (f.index == 0u32 || f.index == r.index)
+                    && (f.tag == 0u32 || f.tag == r.tag)
+                    && addr_ok
+                    && glob_str(r.name, mask, icase)
+                {
+                    selected.push(r.clone())
+                }
+            }
+        }
+        st.sessions[sidx].records.insert(m.base, move store)
+        if ok_mod && scope.is_none() { break }
+    }
+    if !found && scope.is_none() { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    selected
+}
+
+priv fn sym_enumerate_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    f: SymFilter,
+    callback: u64,
+    context: u64,
+    wide: bool,
+    by_name: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let selected = sym_collect(mut st, process, f)?
+    let layout = if wide { SYM_LAYOUT_WIDE } else { SYM_LAYOUT_ANSI }
+    let buf_sz = SYMBOL_INFO_SIZE + (MAX_SYM_NAME + 1u64) * 2u64
+    let .Some(buf_va) = alloc_guest_zero(mut st, buf_sz) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    let cb_err: Option<DbgErr> = .None
+    for rec in selected {
+        let a0 = 0u64
+        let a1 = 0u64
+        let a2 = 0u64
+        let a3 = 0u64
+        if !by_name {
+            let _ = guest_wr_u32(buf_va, SYMBOL_INFO_SIZE.to_u32())
+            let _ = guest_wr_u32(buf_va + 80u64, (MAX_SYM_NAME + 1u64).to_u32())
+            if (try sym_layout_write(layout, buf_va, rec)) is .Err(e) {
+                cb_err = .Some(e)
+                break
+            }
+            a0 = buf_va
+            a1 = rec.size.to_u64()
+            a2 = context
+        } else {
+            let name_va = buf_va + SYMBOL_INFO_NAME_OFF
+            write_guest_fixed_str(name_va, MAX_SYM_NAME + 1u64, rec.name, wide)
+            a0 = name_va
+            a1 = rec.address
+            a2 = rec.size.to_u64()
+            a3 = context
+        }
+        if !is_callable(callback) {
+            cb_err = .Some(dbg_err(ERROR_INVALID_PARAMETER))
+            break
+        }
+        let .Some(ret) = call_guest8(callback, a0, a1, a2, a3, 0u64, 0u64, 0u64, 0u64) else {
+            cb_err = .Some(dbg_err(ERROR_NOT_SUPPORTED))
+            break
+        }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    free_guest(mut st, buf_va)
+    if cb_err is .Some(e) { fail e }
+}
+
+pub fn sym_enum_symbols(
+    mut st: DbghelpExtState, p: u64, base: u64, mask_va: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let mask = match try sym_read_text_opt(mask_va, false) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: move mask, index: 0u32, tag: 0u32, address: .None }, cb, ctx, false, false))
+}
+
+pub fn sym_enum_symbols_w(
+    mut st: DbghelpExtState, p: u64, base: u64, mask_va: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let mask = match try sym_read_text_opt(mask_va, true) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e.code)
+    }
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: move mask, index: 0u32, tag: 0u32, address: .None }, cb, ctx, true, false))
+}
+
+pub fn sym_enumerate_symbols_64(
+    mut st: DbghelpExtState, p: u64, base: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: .None, index: 0u32, tag: 0u32, address: .None }, cb, ctx, false, true))
+}
+
+pub fn sym_enumerate_symbols_w64(
+    mut st: DbghelpExtState, p: u64, base: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: .None, index: 0u32, tag: 0u32, address: .None }, cb, ctx, true, true))
+}
+
+pub fn sym_enum_symbols_for_addr(
+    mut st: DbghelpExtState, p: u64, addr: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base: 0u64, mask: .None, index: 0u32, tag: 0u32, address: .Some(addr) }, cb, ctx, false, false))
+}
+
+pub fn sym_enum_symbols_for_addr_w(
+    mut st: DbghelpExtState, p: u64, addr: u64, cb: u64, ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base: 0u64, mask: .None, index: 0u32, tag: 0u32, address: .Some(addr) }, cb, ctx, true, false))
+}
+
+priv fn sym_search_impl(
+    mut st: DbghelpExtState, p: u64, base: u64, index: u32, tag: u32,
+    mask_va: u64, addr: u64, cb: u64, ctx: u64, options: u32, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let mask = match try sym_read_text_opt(mask_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e.code)
+    }
+    if options != SYMSEARCH_GLOBALSONLY { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let aopt: Option<u64> = if addr != 0u64 { .Some(addr) } else { .None }
+    finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: move mask, index, tag, address: aopt }, cb, ctx, wide, false))
+}
+
+pub fn sym_search(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, tag: u32,
+    mask: u64, addr: u64, cb: u64, ctx: u64, opts: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_search_impl(mut st, p, b, idx, tag, mask, addr, cb, ctx, opts, false)
+}
+
+pub fn sym_search_w(
+    mut st: DbghelpExtState, p: u64, b: u64, idx: u32, tag: u32,
+    mask: u64, addr: u64, cb: u64, ctx: u64, opts: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_search_impl(mut st, p, b, idx, tag, mask, addr, cb, ctx, opts, true)
+}
+
+// ---------------------------------------------------------------------------
+// IMAGEHLP_MODULE{,W}64 overlay fields
+// ---------------------------------------------------------------------------
+
+priv fn sym_wr_u32_if(dst: u64, cb: u64, off: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if off + 4u64 <= cb { let _ = guest_wr_u32(dst + off, val) }
+}
+
+priv fn sym_wr_fname_if(
+    dst: u64, cb: u64, off: u64, val: str, wide: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let width = if wide { 512u64 } else { 256u64 }
+    if off + width <= cb {
+        let _ = guest_zero(dst + off, width)
+        write_guest_fixed_str(dst + off, 256u64, val, wide)
+    }
+}
+
+priv fn sym_module_fields(
+    st: DbghelpExtState,
+    process: u64,
+    m: SymModule,
+    dst: u64,
+    cb: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = find_session_idx(st, process) else { return }
+    let .Some(store) = st.sessions[sidx].records.get_view(m.base) else { return }
+    let deferred = store.deferred
+    sym_wr_u32_if(dst, cb, 28u64, if deferred { 0u32 } else { store.entries.len().to_u32() })
+    let .Some(info) = store.info else { return }
+    sym_wr_u32_if(dst, cb, 20u64, info.timestamp)
+    sym_wr_u32_if(dst, cb, 24u64, info.checksum)
+    sym_wr_u32_if(dst, cb, 32u64, if deferred { SYM_TYPE_DEFERRED } else { info.sym_type })
+    sym_wr_fname_if(dst, cb, if wide { 612u64 } else { 324u64 }, if deferred { "" } else { info.loaded_image }, wide)
+    if deferred { return }
+    sym_wr_fname_if(dst, cb, if wide { 1124u64 } else { 580u64 }, info.pdb, wide)
+    let sig_off = if wide { 3200u64 } else { 1620u64 }
+    sym_wr_u32_if(dst, cb, sig_off, info.pdb_sig)
+    if sig_off + 20u64 <= cb {
+        for i in 0u64..16u64 {
+            let _ = guest_wr_u8(dst + sig_off + 4u64 + i, info.pdb_guid[i])
+        }
+    }
+    sym_wr_u32_if(dst, cb, sig_off + 20u64, info.pdb_age)
+    sym_wr_u32_if(dst, cb, sig_off + 24u64, if info.pdb_unmatched { 1u32 } else { 0u32 })
+    let has_lines = false
+    let has_types = false
+    if st.sessions[sidx].pdb_lines.get_view(m) is .Some(opt_cid) {
+        if opt_cid is .Some(cid) {
+            let slot = cid.to_u64()
+            if slot < st.line_caches.len() && st.line_caches[slot].live {
+                has_lines = !st.line_caches[slot].cache.lines.is_empty()
+                has_types = st.line_caches[slot].cache.types.is_some()
+            }
+        }
+    }
+    sym_wr_u32_if(dst, cb, sig_off + 32u64, if has_lines { 1u32 } else { 0u32 })
+    sym_wr_u32_if(dst, cb, sig_off + 36u64, if !store.entries.is_empty() { 1u32 } else { 0u32 })
+    sym_wr_u32_if(dst, cb, sig_off + 40u64, if has_types { 1u32 } else { 0u32 })
+    let has_pub = false
+    for e in store.entries {
+        if e.tag == SYMTAG_PUBLIC {
+            has_pub = true
+            break
+        }
+    }
+    sym_wr_u32_if(dst, cb, sig_off + 48u64, if has_pub { 1u32 } else { 0u32 })
+}

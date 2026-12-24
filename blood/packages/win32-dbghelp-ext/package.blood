@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp.rs and dbghelp/**/*.rs
+// (adapted from Wine 12.0-rc2 dlls/dbghelp/{dbghelp.c,dbghelp_private.h,
+// image.c,minidump.c,module.c,msc.c,path.c,pdb.c,pe_module.c,source.c,
+// stack.c,symbol.c,type.c,dbghelp.spec}, dlls/ntdll/{loader.c,unwind.c},
+// dlls/msvcrt/undname.c, and include/{cvconst.h,dbghelp.h,wdbgexts.h,
+// wine/mscvpdb.h}).
+// Copyright 1993, 1996-1997 Eric Youngdale, 1995, 2003 Alexandre Julliard,
+// 1999 Ove Kåven, 1999-2000 Ulrich Weigand, 2000 Jon Griffiths,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2000-2009, 2023 Eric Pouech,
+// 2004-2025 Eric Pouech for CodeWeavers, and Martin Storsjö.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `win32_dbghelp_ext`: Wave W4 slot `0x60` singleton companion package for
+/// `dbghelp.dll` (`DISPATCH_BASE = 0xFFFF_4000_6000_0000`, stride `16`, 16 MiB
+/// band), registering all 166 remaining missing `db/win32_apis.tsv` `impl`
+/// (`real` + `partial`) exports of `dbghelp.dll` with zero overlap against the
+/// 34 `dbghelp.dll` exports already registered by `win32_dbghelp_imm` (union:
+/// 200 / 200 = 100%; zero fixed ordinals, zero `DataPtr`s, zero forwards).
+///
+/// Also exports full `pub fn` parity entry points for the session-owning and
+/// PDB-backed core routines (`sym_initialize*`, `sym_cleanup`, `sym_load_module*`,
+/// `sym_from_addr*`, `sym_from_name*`, `sym_get_line_from_addr*`, `stack_walk_64`,
+/// `mini_dump_write_dump`, `undecorate_symbol_name*`, etc.) so a host runner can
+/// route both bands onto one coherent `DbghelpExtState`.
+///
+/// Strict leaf library (`caps: []`, `ffi: Ffi { symbols: [] }`, zero C/ObjC
+/// sources, zero `libs`, zero `frameworks`, zero GPU bindings, zero new TLS or
+/// process-global slots, zero 64-bit top-byte handle-tag constants). All mutable
+/// state resides inside caller-owned `DbghelpExtState` with idempotent
+/// `.destroy()`. External VFS, loader, process, unwind, callback, `LocalAlloc`,
+/// window, version, and MSVC demangler operations flow through `DbghelpExtHost`
+/// (default `DbghelpExtHost.Unavailable`, fail-closed).
+Package {
+    name: "win32_dbghelp_ext"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "pe_image" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "x86_eh", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/{pdb_publics.rs,pdb_globals.rs,
+// managed.rs}.
+// DBI, GSI, PSI and CodeView layouts adapted from Wine 12.0-rc2
+// dlls/dbghelp/{pdb.c,msc.c} and include/wine/mscvpdb.h.
+// Copyright 1996-1997 Eric Youngdale, 1999-2000 Ulrich Weigand,
+// 2004-2009 Eric Pouech and 2004-2025 Eric Pouech for CodeWeavers.
+// LGPL-2.1-or-later. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// PDB PSI/GSI public & typed global symbol indexers (`PdbPublicIndex`,
+/// `parse_pdb_globals`) plus offline ECMA-335 `MethodDef` metadata extraction
+/// (`managed_methods`).
+namespace win32_dbghelp_ext
+
+priv const PDB_MAX_SYMBOLS: u64 = 1u64 << 20u64
+priv const PDB_MAX_NAMES: u64 = 64u64 << 20u64
+priv const PDB_PUBLIC_HDR: u64 = 28u64
+priv const PDB_HASH_HDR: u64 = 16u64
+priv const PDB_BITMAP_SIZE: u64 = 129u64 * 4u64
+priv const PDB_MAX_LOCAL_RECS: u64 = 1u64 << 20u64
+priv const PDB_MAX_NESTED_SCOPES: u64 = 128u64
+
+priv fn pdb_w(b: [u8], at: u64) -> u16 fails { DbgErr } {
+    let .Some(v) = rd_u16(b, at) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    v
+}
+
+priv fn pdb_dw(b: [u8], at: u64) -> u32 fails { DbgErr } {
+    let .Some(v) = rd_u32(b, at) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    v
+}
+
+priv fn pdb_stream(data: [u8], msf: MsfFile, index: u16, limit: u64) -> Vec<u8> fails { DbgErr } {
+    let idx = index.to_u64()
+    if idx >= msf.streams.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if msf.streams[idx].size > limit { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(b) = msf_read_stream(data, msf, idx) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    b
+}
+
+priv fn pdb_debug_hdr(dbi: [u8]) -> (u64, u64) fails { DbgErr } {
+    let start = 64u64
+    let fields: [u64; 6] = [24u64, 28u64, 32u64, 36u64, 40u64, 52u64]
+    for f in fields {
+        let len = pdb_dw(dbi, f)?.to_u64()
+        let .Some(next) = checked_add64(start, len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        start = next
+    }
+    let len = pdb_dw(dbi, 48u64)?.to_u64()
+    let .Some(end) = checked_add64(start, len) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if end > dbi.len() || (len % 2u64) != 0u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    (start, end)
+}
+
+priv fn pdb_dbg_slot(dbi: [u8], ds: u64, de: u64, slot: u64) -> Option<u16> {
+    let off = ds + slot * 2u64
+    if off + 2u64 > de { return .None }
+    let v = rd_u16(dbi, off)?
+    if v == 0u16 || v == NO_STREAM { .None } else { .Some(v) }
+}
+
+priv fn pdb_read_sections(data: [u8], msf: MsfFile, index: u16) -> Vec<(u32, u32)> fails { DbgErr } {
+    if index < 4u16 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let hdrs = pdb_stream(data, msf, index, 96u64 * 40u64)?
+    if hdrs.is_empty() || (hdrs.len() % 40u64) != 0u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let out: Vec<(u32, u32)> = []
+    let prev_end = 0u32
+    let cnt = hdrs.len() / 40u64
+    for i in 0u64..cnt {
+        let off = i * 40u64
+        let base = pdb_dw(hdrs, off + 12u64)?
+        let size = max32(pdb_dw(hdrs, off + 8u64)?, pdb_dw(hdrs, off + 16u64)?)
+        if size != 0u32 {
+            if base == 0u32 || base < prev_end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            let .Some(e) = checked_add32(base, size) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            prev_end = e
+        }
+        out.push((base, size))
+    }
+    out
+}
+
+priv struct PdbRemap {
+    maps: OmapMaps
+    image: Vec<(u32, u32)>
+}
+
+priv fn pdb_remap_open(
+    data: [u8],
+    msf: MsfFile,
+    dbi: [u8],
+    ds: u64,
+    de: u64,
+    res0: u16,
+    res1: u16,
+    res2: u16,
+) -> Option<(Vec<(u32, u32)>, PdbRemap)> fails { DbgErr } {
+    let .Some(to_s) = pdb_dbg_slot(dbi, ds, de, 3u64) else { return .None }
+    let .Some(fr_s) = pdb_dbg_slot(dbi, ds, de, 4u64) else { return .None }
+    let .Some(im_s) = pdb_dbg_slot(dbi, ds, de, 5u64) else { return .None }
+    let .Some(or_s) = pdb_dbg_slot(dbi, ds, de, 10u64) else { return .None }
+    let idxs: [u16; 4] = [to_s, fr_s, im_s, or_s]
+    for p in 0u64..4u64 {
+        let v = idxs[p]
+        if v < 4u16 || v == res0 || v == res1 || v == res2 { return .None }
+        for q in 0u64..p {
+            if idxs[q] == v { return .None }
+        }
+    }
+    if to_s.to_u64() >= msf.streams.len() || fr_s.to_u64() >= msf.streams.len() { return .None }
+    if msf.streams[to_s.to_u64()].size > (32u64 << 20u64) || msf.streams[fr_s.to_u64()].size > (32u64 << 20u64) {
+        return .None
+    }
+    let orig = pdb_read_sections(data, msf, or_s)?
+    let img_raw = pdb_read_sections(data, msf, im_s)?
+    let image: Vec<(u32, u32)> = []
+    for pair in img_raw {
+        let (_, sz) = pair
+        if sz != 0u32 { image.push(pair) }
+    }
+    let dbg_slice = copy_slice_range(dbi, ds, de)
+    let empty_fb: Vec<u32> = []
+    let .Some((_, maps_opt)) = omap_sections(data, msf, dbg_slice, empty_fb) else { return .None }
+    let .Some(maps) = maps_opt else { return .None }
+    .Some((move orig, PdbRemap { maps: move maps, image: move image }))
+}
+
+priv fn pdb_remap_addr(remap: PdbRemap, start: u32, size: u32) -> Option<u32> {
+    let end = checked_add32(start, size)?
+    let (slo, shi) = omap_translate_range(remap.maps, start, end)?
+    let lo = 0u64
+    let hi = remap.image.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let (b, _) = remap.image[mid]
+        if b <= slo { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .None }
+    let (base, length) = remap.image[lo - 1u64]
+    if shi <= checked_add32(base, length)? { .Some(slo) } else { .None }
+}
+
+priv fn pdb_hash_offsets(hash: [u8]) -> Vec<u32> fails { DbgErr } {
+    if hash.len() < PDB_HASH_HDR { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let records = pdb_dw(hash, 8u64)?.to_u64()
+    let buckets = pdb_dw(hash, 12u64)?.to_u64()
+    let count = records / 8u64
+    if pdb_dw(hash, 0u64)? != std.u32.MAX
+        || pdb_dw(hash, 4u64)? != (0xEFFE_0000u32 + 19990810u32)
+        || count > PDB_MAX_SYMBOLS
+        || records != count * 8u64
+        || PDB_HASH_HDR + records + buckets != hash.len()
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if count == 0u64 { return [] }
+    let first = PDB_HASH_HDR + records
+    if first + PDB_BITMAP_SIZE > hash.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let used = 0u64
+    for i in 0u64..PDB_BITMAP_SIZE {
+        used += popcount8(hash[first + i])
+    }
+    if used == 0u64 || buckets != PDB_BITMAP_SIZE + used * 4u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let prev = 0u64
+    for i in 0u64..used {
+        let s = pdb_dw(hash, first + PDB_BITMAP_SIZE + i * 4u64)?.to_u64()
+        if (s % 12u64) != 0u64 || s >= count * 12u64 || (i == 0u64 && s != 0u64) || (i != 0u64 && s <= prev) {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        prev = s
+    }
+    let names: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let raw = pdb_dw(hash, PDB_HASH_HDR + i * 8u64)?
+        if raw == 0u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        names.push(raw - 1u32)
+    }
+    names.sort()
+    for i in 1u64..names.len() {
+        if names[i] == names[i - 1u64] { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    }
+    names
+}
+
+priv fn pdb_public_offsets(psi: [u8]) -> Vec<u32> fails { DbgErr } {
+    if psi.len() < PDB_PUBLIC_HDR { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let hash_len = pdb_dw(psi, 0u64)?.to_u64()
+    let map_len = pdb_dw(psi, 4u64)?.to_u64()
+    let map_start = PDB_PUBLIC_HDR + hash_len
+    if map_start > psi.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let map_end = map_start + map_len
+    if map_end > psi.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let thunk_end = map_end + pdb_dw(psi, 8u64)?.to_u64() * 4u64
+    let isect_end = thunk_end + pdb_dw(psi, 24u64)?.to_u64() * 8u64
+    if psi.len() != thunk_end && psi.len() != isect_end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let names = pdb_hash_offsets(copy_slice_range(psi, PDB_PUBLIC_HDR, map_start))?
+    if map_len != names.len() * 4u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let by_addr: Vec<u32> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        by_addr.push(pdb_dw(psi, map_start + i * 4u64)?)
+    }
+    by_addr.sort()
+    if by_addr.len() != names.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    for i in 0u64..names.len() {
+        if by_addr[i] != names[i] { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    }
+    names
+}
+
+priv fn pdb_rec_name(rec: [u8], rec_start: u64, rec_end: u64, rel_off: u64) -> Option<str> fails { DbgErr } {
+    let start = rec_start + rel_off
+    if start > rec_end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let end = start
+    while end < rec_end && rec[end] != 0u8 { end += 1u64 }
+    if end >= rec_end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let n = end - start
+    if n == 0u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if n > MAX_SYM_NAME { return .None }
+    let .Some(s) = bytes_to_utf8_strict(copy_slice_range(rec, start, end)) else {
+        fail dbg_err(ERROR_NO_UNICODE_TRANSLATION)
+    }
+    .Some(move s)
+}
+
+priv struct PdbPublicIndex {
+    dbi: Vec<u8>
+    dbg_start: u64
+    dbg_end: u64
+    sections: Vec<(u32, u32)>
+    remap: Option<PdbRemap>
+    records: Vec<u8>
+    publics: Vec<u32>
+    globals: Vec<u32>
+    image_size: u32
+}
+
+priv fn pdb_index_open(
+    data: [u8],
+    msf: MsfFile,
+    image_size: u32,
+    want_publics: bool,
+    want_globals: bool,
+) -> Option<PdbPublicIndex> fails { DbgErr } {
+    if !want_publics && !want_globals { return .None }
+    let dbi = pdb_stream(data, msf, 3u16, 32u64 << 20u64)?
+    if dbi.len() < 64u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let (ds, de) = pdb_debug_hdr(dbi)?
+    let gsi = pdb_w(dbi, 12u64)?
+    let psi = pdb_w(dbi, 16u64)?
+    let shared = pdb_w(dbi, 20u64)?
+    let publics: Vec<u32> = if want_publics && psi != 0u16 && psi != NO_STREAM {
+        if psi < 4u16 || psi == shared || gsi == psi { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let b = pdb_stream(data, msf, psi, 32u64 << 20u64)?
+        if b.is_empty() { [] } else { pdb_public_offsets(b)? }
+    } else {
+        []
+    }
+    let globals: Vec<u32> = if want_globals && gsi != 0u16 && gsi != NO_STREAM {
+        if gsi < 4u16 || gsi == shared || gsi == psi { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let b = pdb_stream(data, msf, gsi, 32u64 << 20u64)?
+        if b.is_empty() { [] } else { pdb_hash_offsets(b)? }
+    } else {
+        []
+    }
+    if publics.is_empty() && globals.is_empty() { return .None }
+    if pdb_w(dbi, 58u64)? != 0x8664u16 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    if shared < 4u16 || shared == NO_STREAM { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let has_omap = pdb_dbg_slot(dbi, ds, de, 3u64).is_some()
+        || pdb_dbg_slot(dbi, ds, de, 4u64).is_some()
+        || pdb_dbg_slot(dbi, ds, de, 10u64).is_some()
+    let sections: Vec<(u32, u32)> = []
+    let remap: Option<PdbRemap> = .None
+    if has_omap {
+        let .Some((secs, rm)) = pdb_remap_open(data, msf, dbi, ds, de, gsi, psi, shared)? else {
+            return .None
+        }
+        sections = move secs
+        remap = .Some(move rm)
+    } else {
+        let .Some(hdrs) = pdb_dbg_slot(dbi, ds, de, 5u64) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        if hdrs == gsi || hdrs == psi || hdrs == shared { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        sections = pdb_read_sections(data, msf, hdrs)?
+    }
+    let records = pdb_stream(data, msf, shared, 128u64 << 20u64)?
+    .Some(PdbPublicIndex {
+        dbi: move dbi
+        dbg_start: ds
+        dbg_end: de
+        sections: move sections
+        remap: move remap
+        records: move records
+        publics: move publics
+        globals: move globals
+        image_size
+    })
+}
+
+priv fn pdb_idx_reserved(idx: PdbPublicIndex, s: u16) -> bool {
+    if pdb_w_opt(idx.dbi, 12u64) == .Some(s)
+        || pdb_w_opt(idx.dbi, 16u64) == .Some(s)
+        || pdb_w_opt(idx.dbi, 20u64) == .Some(s)
+    {
+        return true
+    }
+    pdb_dbg_slot(idx.dbi, idx.dbg_start, idx.dbg_end, 3u64) == .Some(s)
+        || pdb_dbg_slot(idx.dbi, idx.dbg_start, idx.dbg_end, 4u64) == .Some(s)
+        || pdb_dbg_slot(idx.dbi, idx.dbg_start, idx.dbg_end, 5u64) == .Some(s)
+        || pdb_dbg_slot(idx.dbi, idx.dbg_start, idx.dbg_end, 10u64) == .Some(s)
+}
+
+priv fn pdb_w_opt(b: [u8], at: u64) -> Option<u16> { rd_u16(b, at) }
+
+priv fn pdb_idx_original(idx: PdbPublicIndex, seg: u16, disp: u32, size: u32) -> u32 fails { DbgErr } {
+    if seg == 0u16 || (seg - 1u16).to_u64() >= idx.sections.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let (base, span) = idx.sections[(seg - 1u16).to_u64()]
+    if disp >= span || size > span - disp { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(r) = checked_add32(base, disp) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    r
+}
+
+priv fn pdb_idx_address(idx: PdbPublicIndex, seg: u16, disp: u32, size: u32) -> Option<u32> fails { DbgErr } {
+    let orig = pdb_idx_original(idx, seg, disp, size)?
+    let rva = if idx.remap is .Some(rm) {
+        let .Some(m) = pdb_remap_addr(rm, orig, size) else { return .None }
+        m
+    } else {
+        orig
+    }
+    if rva < idx.image_size && size <= idx.image_size - rva { .Some(rva) } else { .None }
+}
+
+priv fn pdb_walk_offsets(records: [u8], offsets: [u32]) -> Vec<(u64, u64)> fails { DbgErr } {
+    if !offsets.is_empty() && offsets[offsets.len() - 1u64].to_u64() >= records.len() {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(offsets.len())
+    let pos = 0u64
+    for off_u32 in offsets {
+        let off = off_u32.to_u64()
+        while true {
+            if pos > off { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            let len = pdb_w(records, pos)?.to_u64() + 2u64
+            if len < 4u64 || (len % 4u64) != 0u64 || pos + len > records.len() {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+            let rstart = pos
+            pos += len
+            if rstart == off {
+                out.push((rstart, pos))
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn pdb_idx_publics(idx: PdbPublicIndex) -> Vec<SymPublicRaw> fails { DbgErr } {
+    let spans = pdb_walk_offsets(idx.records, idx.publics)?
+    let out: Vec<SymPublicRaw> = []
+    let rem = PDB_MAX_NAMES
+    for sp in spans {
+        let (rs, re) = sp
+        if pdb_w(idx.records, rs + 2u64)? != CV_S_PUB32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let flags = pdb_dw(idx.records, rs + 4u64)?
+        if (flags & 0xFFFF_FFF0u32) != 0u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let rva_opt = pdb_idx_address(idx, pdb_w(idx.records, rs + 12u64)?, pdb_dw(idx.records, rs + 8u64)?, 1u32)?
+        let name_opt = pdb_rec_name(idx.records, rs, re, 14u64)?
+        if rva_opt is .Some(rva) && name_opt is .Some(name) && (flags & 8u32) == 0u32 {
+            if name.len() > rem { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+            rem -= name.len()
+            out.push(SymPublicRaw { name: move name, rva, flags })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// pdb_globals
+// ---------------------------------------------------------------------------
+
+priv struct ProcRefItem {
+    module: u16
+    offset: u32
+    kind: u16
+    name: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProcNestedScope {
+    start: u64
+    end: u64
+    terminator: u16
+}
+
+priv struct ActiveProc {
+    start: u64
+    end: u64
+    terminator: u16
+    symbol: Option<u64>
+    nested: Vec<ProcNestedScope>
+}
+
+priv struct CheckedTypeRef {
+    valid: bool
+    tag: u32
+    has_size: bool
+    size: u64
+}
+
+priv struct SigEntry {
+    valid: bool
+    sig: u32
+    name: str
+}
+
+priv struct GlobalState {
+    checked: Map<u32, CheckedTypeRef>
+    ids_loaded: bool
+    ids: Option<IdTable>
+    signatures: Map<u32, SigEntry>
+    mapper_loaded: bool
+    mapper: Option<InlineMapper>
+    symbols: Vec<SymTyped>
+    remaining: u64
+    local_budget: u64
+}
+
+priv fn gs_reference(
+    mut gs: GlobalState,
+    mut table: TypeTable,
+    id: u32,
+) -> CheckedTypeRef {
+    if gs.checked.get_view(id) is .Some(v) { return v.to_owned() }
+    let r = match type_table_reference(mut table, id) {
+        .Some((tag, sz_opt)) => match sz_opt {
+            .Some(sz) => CheckedTypeRef { valid: true, tag, has_size: true, size: sz }
+            .None => CheckedTypeRef { valid: true, tag, has_size: false, size: 0u64 }
+        }
+        .None => CheckedTypeRef { valid: false, tag: 0u32, has_size: false, size: 0u64 }
+    }
+    gs.checked.insert(id, r.clone())
+    r
+}
+
+priv fn gs_unique_scope(
+    mut gs: GlobalState,
+    idx: PdbPublicIndex,
+    budget: u64,
+    seg: u16,
+    disp: u32,
+    size: u32,
+) -> bool {
+    let .Some(rm) = idx.remap else { return true }
+    if !gs.mapper_loaded {
+        gs.mapper_loaded = true
+        gs.mapper = build_inline_mapper(rm.maps, budget)
+    }
+    let .Some(mapper) = gs.mapper else { return false }
+    let .Ok(start) = try pdb_idx_original(idx, seg, disp, size) else { return false }
+    let .Some(end) = checked_add32(start, size) else { return false }
+    inline_mapper_translate(rm.maps, mapper, start, end).is_some()
+}
+
+priv fn gs_add(
+    mut gs: GlobalState,
+    idx: PdbPublicIndex,
+    scope_budget: u64,
+    move name: str,
+    seg: u16,
+    off: u32,
+    size: u32,
+    type_index: u32,
+    tag: u32,
+    flags: u32,
+) fails { DbgErr } {
+    if seg == 0u16 || size == 0u32 { return }
+    let .Some(rva) = pdb_idx_address(idx, seg, off, size)? else { return }
+    if tag == SYMTAG_FUNCTION && !gs_unique_scope(mut gs, idx, scope_budget, seg, off, size) { return }
+    if name.len() > gs.remaining { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    gs.remaining -= name.len()
+    gs.symbols.push(SymTyped {
+        locals: []
+        name: move name
+        rva
+        size
+        type_index
+        tag
+        flags
+    })
+}
+
+priv fn gs_signature(
+    mut gs: GlobalState,
+    idx: PdbPublicIndex,
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    id: u32,
+    expected: str,
+) -> Option<u32> fails { DbgErr } {
+    if !gs.signatures.contains(id) {
+        if pdb_idx_reserved(idx, 4u16) { return .None }
+        if !gs.ids_loaded {
+            gs.ids_loaded = true
+            gs.ids = id_table_parse(pdb_bytes, msf)
+        }
+        let ent = if gs.ids is .Some(it) {
+            if id_table_direct_function(it, id) is .Some((sig, nm)) {
+                if nm.len() > gs.remaining { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+                gs.remaining -= nm.len()
+                SigEntry { valid: true, sig, name: move nm }
+            } else {
+                SigEntry { valid: false, sig: 0u32, name: "" }
+            }
+        } else {
+            SigEntry { valid: false, sig: 0u32, name: "" }
+        }
+        gs.signatures.insert(id, move ent)
+    }
+    let .Some(e) = gs.signatures.get_view(id) else { return .None }
+    if e.valid && e.name == expected { .Some(e.sig) } else { .None }
+}
+
+priv fn active_proc_local_owner(
+    mut proc: ActiveProc,
+    pos: u64,
+    kind: u16,
+    rec: [u8],
+    rs: u64,
+    re: u64,
+) -> Option<u64> fails { DbgErr } {
+    let .Some(symbol) = proc.symbol else { return .None }
+    let rlen = re - rs
+    let parent = proc.start
+    let limit = proc.end
+    if !proc.nested.is_empty() {
+        let top = proc.nested[proc.nested.len() - 1u64]
+        if pos > top.end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if pos == top.end {
+            if kind != top.terminator || rlen != 4u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            let _ = (try proc.nested.pop()).is_ok()
+            return .None
+        }
+        parent = top.start
+        limit = top.end
+    }
+    if kind == CV_S_LOCAL && proc.nested.is_empty() { return .Some(symbol) }
+    if kind == CV_S_BLOCK32 || kind == CV_S_INLINESITE || kind == CV_S_INLINESITE2 {
+        let min_len = if kind == CV_S_BLOCK32 { 24u64 } else if kind == CV_S_INLINESITE { 16u64 } else { 20u64 }
+        if rlen < min_len { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let end = pdb_dw(rec, rs + 8u64)?.to_u64()
+        if pdb_dw(rec, rs + 4u64)?.to_u64() != parent
+            || end < pos + rlen || end >= limit || (end % 4u64) != 0u64
+            || proc.nested.len() >= PDB_MAX_NESTED_SCOPES
+        {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        let term = if kind == CV_S_BLOCK32 { CV_S_END } else { CV_S_INLINESITE_END }
+        proc.nested.push(ProcNestedScope { start: pos, end, terminator: term })
+        return .None
+    }
+    if kind == CV_S_END || kind == CV_S_PROC_ID_END || kind == CV_S_INLINESITE_END
+        || kind == CV_S_LPROC32 || kind == CV_S_GPROC32
+        || kind == CV_S_LPROC32_ID || kind == CV_S_GPROC32_ID
+    {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if kind == CV_S_LOCAL || kind == CV_S_FRAMEPROC || kind == CV_S_FRAMECOOKIE
+        || kind == CV_S_LDATA32 || kind == CV_S_GDATA32
+        || (kind >= CV_S_DEFRANGE && kind <= CV_S_DEFRANGE_REGISTER_REL)
+    {
+        return .None
+    }
+    proc.symbol = .None
+    proc.nested.clear()
+    .None
+}
+
+priv fn gs_scan_module(
+    mut gs: GlobalState,
+    idx: PdbPublicIndex,
+    mut table: TypeTable,
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    scope_budget: u64,
+    syms: [u8],
+    syms_len: u64,
+    refs: [ProcRefItem],
+    ref_lo: u64,
+    ref_hi: u64,
+) fails { DbgErr } {
+    if syms_len < 4u64 || pdb_dw(syms, 0u64)? != 4u32 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let pos = 4u64
+    let ri = ref_lo
+    let has_active = false
+    let active = ActiveProc { start: 0u64, end: 0u64, terminator: 0u16, symbol: .None, nested: [] }
+    while ri < ref_hi || has_active {
+        if pos + 4u64 > syms_len { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let len = pdb_w(syms, pos)?.to_u64() + 2u64
+        if len < 4u64 || (len % 4u64) != 0u64 || pos + len > syms_len { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let rs = pos
+        let re = pos + len
+        let kind = pdb_w(syms, rs + 2u64)?
+        if has_active {
+            if pos > active.end { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            if pos == active.end {
+                if kind != active.terminator || len != 4u64 || !active.nested.is_empty() {
+                    fail dbg_err(ERROR_BAD_EXE_FORMAT)
+                }
+                has_active = false
+            } else if active_proc_local_owner(mut active, pos, kind, syms, rs, re)? is .Some(owner) {
+                if gs.local_budget == 0u64 { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+                gs.local_budget -= 1u64
+                if len > 10u64 {
+                    let ti = pdb_dw(syms, rs + 4u64)?
+                    let fl = pdb_w(syms, rs + 8u64)?
+                    if (fl & 0xFFFCu16) == 0u16 && syms[rs + 10u64] != 0u8 {
+                        if pdb_rec_name(syms, rs, re, 10u64)? is .Some(lname) {
+                            let tr = gs_reference(mut gs, mut table, ti)
+                            if tr.valid && tr.has_size && tr.size > 0u64 && tr.size <= 0xFFFF_FFFFu64 {
+                                let cost = lname.len() + 40u64
+                                if cost > gs.remaining { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+                                gs.remaining -= cost
+                                gs.symbols[owner].locals.push(SymLocal {
+                                    name: move lname
+                                    type_index: ti
+                                    size: tr.size.to_u32()
+                                    parameter: (fl & 1u16) != 0u16
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ri < ref_hi {
+            let target = refs[ri].offset.to_u64()
+            if target < pos { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            if target == pos {
+                let rkind = refs[ri].kind
+                let rname = refs[ri].name.clone()
+                ri += 1u64
+                if has_active || len < 40u64 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+                let indexed_id = (kind == CV_S_LPROC32_ID && rkind == CV_S_LPROC32)
+                    || (kind == CV_S_GPROC32_ID && rkind == CV_S_GPROC32)
+                if (!indexed_id && kind != rkind) || pdb_dw(syms, rs + 4u64)? != 0u32 {
+                    fail dbg_err(ERROR_BAD_EXE_FORMAT)
+                }
+                let finish = pdb_dw(syms, rs + 8u64)?.to_u64()
+                if finish < re || finish + 4u64 > syms_len { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+                let next_sym = gs.symbols.len()
+                let plen = pdb_dw(syms, rs + 16u64)?
+                let pid = pdb_dw(syms, rs + 28u64)?
+                let pdisp = pdb_dw(syms, rs + 32u64)?
+                let pseg = pdb_w(syms, rs + 36u64)?
+                if pdb_rec_name(syms, rs, re, 39u64)? is .Some(pname) && pname == rname {
+                    let ok_id = true
+                    if indexed_id {
+                        if gs_signature(mut gs, idx, pdb_bytes, msf, pid, pname)? is .Some(ti) {
+                            pid = ti
+                        } else {
+                            ok_id = false
+                        }
+                    }
+                    if ok_id {
+                        let tr = gs_reference(mut gs, mut table, pid)
+                        if tr.valid && tr.tag == SYMTAG_FUNCTION_TYPE && !tr.has_size {
+                            let fl = SYMFLAG_FUNCTION
+                            if (syms[rs + 38u64] & 8u8) != 0u8 { fl = fl | SYMFLAG_FUNC_NO_RETURN }
+                            gs_add(mut gs, idx, scope_budget, move pname, pseg, pdisp, plen, pid, SYMTAG_FUNCTION, fl)?
+                        }
+                    }
+                }
+                active = ActiveProc {
+                    start: pos
+                    end: finish
+                    terminator: if indexed_id { CV_S_PROC_ID_END } else { CV_S_END }
+                    symbol: if next_sym < gs.symbols.len() { .Some(next_sym) } else { .None }
+                    nested: []
+                }
+                has_active = true
+            }
+        }
+        pos = re
+    }
+}
+
+priv fn parse_pdb_globals(
+    pdb_bytes: [u8],
+    msf: MsfFile,
+    idx: PdbPublicIndex,
+    mut table: TypeTable,
+) -> Vec<SymTyped> fails { DbgErr } {
+    let scope_budget = min64(pdb_bytes.len(), PDB_MAX_NAMES)
+    let gs = GlobalState {
+        checked: Map.new()
+        ids_loaded: false
+        ids: .None
+        signatures: Map.new()
+        mapper_loaded: false
+        mapper: .None
+        symbols: []
+        remaining: PDB_MAX_NAMES
+        local_budget: PDB_MAX_LOCAL_RECS
+    }
+    let refs: Vec<ProcRefItem> = []
+    let aliases: Vec<(str, u32)> = []
+    let spans = pdb_walk_offsets(idx.records, idx.globals)?
+    for sp in spans {
+        let (rs, re) = sp
+        let kind = pdb_w(idx.records, rs + 2u64)?
+        if kind == CV_S_UDT {
+            let id = pdb_dw(idx.records, rs + 4u64)?
+            if pdb_rec_name(idx.records, rs, re, 8u64)? is .Some(nm) {
+                if nm.len() > gs.remaining { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+                gs.remaining -= nm.len()
+                aliases.push((move nm, id))
+            }
+        } else if kind == CV_S_GDATA32 || kind == CV_S_LDATA32 {
+            let id = pdb_dw(idx.records, rs + 4u64)?
+            let disp = pdb_dw(idx.records, rs + 8u64)?
+            let seg = pdb_w(idx.records, rs + 12u64)?
+            if pdb_rec_name(idx.records, rs, re, 14u64)? is .Some(nm) {
+                let tr = gs_reference(mut gs, mut table, id)
+                if tr.valid && tr.has_size && tr.size <= 0xFFFF_FFFFu64 {
+                    let fl = if kind == CV_S_GDATA32 { SYMFLAG_GLOBAL } else { 0u32 }
+                    gs_add(mut gs, idx, scope_budget, move nm, seg, disp, tr.size.to_u32(), id, SYMTAG_DATA, fl)?
+                }
+            }
+        } else if kind == CV_S_PROCREF || kind == CV_S_LPROCREF {
+            if pdb_rec_name(idx.records, rs, re, 14u64)? is .Some(nm) {
+                refs.push(ProcRefItem {
+                    module: pdb_w(idx.records, rs + 12u64)?
+                    offset: pdb_dw(idx.records, rs + 8u64)?
+                    kind: if kind == CV_S_PROCREF { CV_S_GPROC32 } else { CV_S_LPROC32 }
+                    name: move nm
+                })
+            }
+        }
+    }
+    refs.sort_by { a, b =>
+        let c = cmp_u32(a.module.to_u32(), b.module.to_u32())
+        if c == .Equal { cmp_u32(a.offset, b.offset) } else { c }
+    }
+    if !refs.is_empty() {
+        let mlen = pdb_dw(idx.dbi, 24u64)?.to_u64()
+        let mend = 64u64 + mlen
+        if mend > idx.dbi.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let pos = 64u64
+        let number = 0u64
+        let budget = pdb_bytes.len()
+        let seen: Vec<bool> = Vec.with_capacity(msf.streams.len())
+        for _i in 0u64..msf.streams.len() { seen.push(false) }
+        let ri = 0u64
+        while ri < refs.len() {
+            if pos + 64u64 > mend { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            let ent = pos
+            pos += 64u64
+            for _k in 0u64..2u64 {
+                while pos < mend && idx.dbi[pos] != 0u8 { pos += 1u64 }
+                if pos >= mend { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+                pos += 1u64
+            }
+            pos = 64u64 + (((pos - 64u64) + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64)
+            number += 1u64
+            let target_mod = refs[ri].module.to_u64()
+            if pos > mend || number > target_mod { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            if number != target_mod { continue }
+            let sidx = pdb_w(idx.dbi, ent + 34u64)?
+            if sidx < 4u16 || sidx == NO_STREAM || pdb_idx_reserved(idx, sidx)
+                || sidx.to_u64() >= seen.len() || seen[sidx.to_u64()]
+            {
+                fail dbg_err(ERROR_BAD_EXE_FORMAT)
+            }
+            seen[sidx.to_u64()] = true
+            let bytes = pdb_stream(pdb_bytes, msf, sidx, min64(budget, 128u64 << 20u64))?
+            budget -= bytes.len()
+            let rhi = ri + 1u64
+            while rhi < refs.len() && refs[rhi].module == refs[ri].module { rhi += 1u64 }
+            let sym_len = pdb_dw(idx.dbi, ent + 36u64)?.to_u64()
+            if sym_len > bytes.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            gs_scan_module(mut gs, idx, mut table, pdb_bytes, msf, scope_budget, bytes, sym_len, refs, ri, rhi)?
+            ri = rhi
+        }
+    }
+    gs.symbols.sort_by { a, b =>
+        let c = cmp_u32(a.rva, b.rva)
+        if c != .Equal { return c }
+        let c2 = cmp_str(a.name, b.name)
+        if c2 != .Equal { return c2 }
+        let c3 = cmp_u32(a.size, b.size)
+        if c3 != .Equal { return c3 }
+        let c4 = cmp_u32(a.type_index, b.type_index)
+        if c4 != .Equal { return c4 }
+        let c5 = cmp_u32(a.tag, b.tag)
+        if c5 != .Equal { return c5 }
+        cmp_u32(a.flags, b.flags)
+    }
+    let deduped: Vec<SymTyped> = []
+    for i in 0u64..gs.symbols.len() {
+        let same_prev = if !deduped.is_empty() {
+            let p = deduped[deduped.len() - 1u64]
+            let q = gs.symbols[i]
+            p.rva == q.rva && p.name == q.name && p.size == q.size
+                && p.type_index == q.type_index && p.tag == q.tag && p.flags == q.flags
+                && p.locals == q.locals
+        } else {
+            false
+        }
+        if !same_prev { deduped.push(gs.symbols[i].clone()) }
+    }
+    if !aliases.is_empty() {
+        type_table_add_aliases(mut table, move aliases)?
+    }
+    deduped
+}
+
+// ---------------------------------------------------------------------------
+// Offline ECMA-335 MethodDef extraction (`managed.rs`)
+// ---------------------------------------------------------------------------
+
+priv const CLR_MAX_ROOT: u32 = 32u32 * 1024u32 * 1024u32
+priv const CLR_MAX_ROWS: u64 = 262_144u64
+
+priv fn clr_rd_idx(t: [u8], mut cur: u64, wide: bool) -> u32 fails { DbgErr } {
+    if wide {
+        let v = pdb_dw(t, cur)?
+        cur += 4u64
+        v
+    } else {
+        let v = pdb_w(t, cur)?.to_u32()
+        cur += 2u64
+        v
+    }
+}
+
+priv fn clr_method_body(pe: pe_image.Pe, rva: u32, limit: u32) -> (u32, u32) fails { DbgErr } {
+    if rva < pe.headers.size_of_headers { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let bytes = pe_tail(pe, rva)?
+    if bytes.is_empty() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let first = bytes[0u64]
+    let kind = first & 3u8
+    let hdr = 0u32
+    let length = 0u32
+    if kind == 2u8 {
+        hdr = 1u32
+        length = (first >> 2u8).to_u32()
+    } else if kind == 3u8 {
+        let w = pdb_w(bytes, 0u64)?
+        hdr = (w >> 12u16).to_u32() * 4u32
+        if hdr < 12u32 || (rva % 4u32) != 0u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        length = pdb_dw(bytes, 4u64)?
+    } else {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(code) = checked_add32(rva, hdr) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(code_end) = checked_add32(code, length) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    if length == 0u32 || code_end > limit || hdr.to_u64() + length.to_u64() > bytes.len() {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    (code, length)
+}
+
+priv fn managed_methods(pe: pe_image.Pe, limit: u32, public_only: bool) -> Vec<SymMethodRaw> fails { DbgErr } {
+    let .Ok(clr_opt) = try pe.clr_header() else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(clr) = clr_opt else { return [] }
+    if clr.cb < 72u32 || clr.metadata.rva < pe.headers.size_of_headers || clr.metadata.size < 16u32 {
+        fail dbg_err(ERROR_BAD_EXE_FORMAT)
+    }
+    if (clr.flags & 1u32) == 0u32 || clr.managed_native_header.rva != 0u32 { return [] }
+    if clr.metadata.size > CLR_MAX_ROOT { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let root = pe_span(pe, clr.metadata.rva, clr.metadata.size.to_u64())?
+    if root.len() < 16u64 || pdb_dw(root, 0u64)? != 0x424A_5342u32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let ver_len = pdb_dw(root, 12u64)?.to_u64()
+    if 16u64 + ver_len > root.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let aligned = (16u64 + ver_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let num_streams = pdb_w(root, aligned + 2u64)?.to_u64()
+    let cur = aligned + 4u64
+    let tbl_off = 0u64
+    let tbl_sz = 0u64
+    let has_tbl = false
+    let str_off = 0u64
+    let str_sz = 0u64
+    for _i in 0u64..num_streams {
+        let so = pdb_dw(root, cur)?.to_u64()
+        let ss = pdb_dw(root, cur + 4u64)?.to_u64()
+        let .Some(send) = checked_add64(so, ss) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        if send > root.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        cur += 8u64
+        let ns = cur
+        while cur < root.len() && root[cur] != 0u8 { cur += 1u64 }
+        if cur >= root.len() { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let sname = bytes_to_utf8_lossy(copy_slice_range(root, ns, cur))
+        cur += 1u64
+        cur = (cur + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        if sname == "#~" || sname == "#-" {
+            tbl_off = so; tbl_sz = ss; has_tbl = true
+        } else if sname == "#Strings" {
+            str_off = so; str_sz = ss
+        }
+    }
+    if !has_tbl || tbl_sz < 24u64 { return [] }
+    let heap_sizes = root[tbl_off + 6u64]
+    let valid = rd_u64(root, tbl_off + 8u64) ?? 0u64
+    let tc = tbl_off + 24u64
+    let tend = tbl_off + tbl_sz
+    let counts = [0u32; 64]
+    for i in 0u64..64u64 {
+        if (valid & (1u64 << i)) != 0u64 {
+            let c = pdb_dw(root, tc)?
+            if c > 0x00FF_FFFFu32 { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+            counts[i] = c
+            tc += 4u64
+        }
+    }
+    if (heap_sizes & 0x40u8) != 0u8 { tc += 4u64 }
+    if tc > tend { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    let str_w = (heap_sizes & 1u8) != 0u8
+    let guid_w = (heap_sizes & 2u8) != 0u8
+    let blob_w = (heap_sizes & 4u8) != 0u8
+    let str_sz_b = if str_w { 4u64 } else { 2u64 }
+    let guid_sz_b = if guid_w { 4u64 } else { 2u64 }
+    let blob_sz_b = if blob_w { 4u64 } else { 2u64 }
+    // Skip tables 0..5: Module, TypeRef, TypeDef, FieldPtr, Field, MethodPtr.
+    let mod_row = 2u64 + str_sz_b + guid_sz_b * 3u64
+    let rs_max = max32(max32(counts[0u64], counts[0x1Au64]), max32(counts[0x23u64], counts[1u64]))
+    let rs_sz = if rs_max < (1u32 << 14u32) { 2u64 } else { 4u64 }
+    let tref_row = rs_sz + str_sz_b * 2u64
+    let ext_max = max32(counts[2u64], max32(counts[1u64], counts[0x1Bu64]))
+    let ext_sz = if ext_max < (1u32 << 14u32) { 2u64 } else { 4u64 }
+    let f_sz = if counts[4u64] < 65536u32 { 2u64 } else { 4u64 }
+    let m_sz = if counts[6u64] < 65536u32 { 2u64 } else { 4u64 }
+    let p_w = counts[8u64] >= 65536u32
+    let tdef_row = 4u64 + str_sz_b * 2u64 + ext_sz + f_sz + m_sz
+    let fld_row = 2u64 + str_sz_b + blob_sz_b
+    let skip = counts[0u64].to_u64() * mod_row
+        + counts[1u64].to_u64() * tref_row
+        + counts[2u64].to_u64() * tdef_row
+        + counts[3u64].to_u64() * f_sz
+        + counts[4u64].to_u64() * fld_row
+        + counts[5u64].to_u64() * m_sz
+    let mcount = counts[6u64].to_u64()
+    if mcount > CLR_MAX_ROWS { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let mdef_row = 8u64 + str_sz_b + blob_sz_b + (if p_w { 4u64 } else { 2u64 })
+    if tc + skip + mcount * mdef_row > tend { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+    tc += skip
+    let out: Vec<SymMethodRaw> = []
+    let left = CLR_MAX_ROOT.to_u64()
+    for row in 0u64..mcount {
+        let rva = pdb_dw(root, tc)?
+        let impl_fl = pdb_w(root, tc + 4u64)?
+        let flags = pdb_w(root, tc + 6u64)?
+        tc += 8u64
+        let name_off = clr_rd_idx(root, mut tc, str_w)?.to_u64()
+        let _sig = clr_rd_idx(root, mut tc, blob_w)?
+        let _plist = clr_rd_idx(root, mut tc, p_w)?
+        if rva == 0u32 || (impl_fl & 0x1017u16) != 0u16 || (flags & 0x2400u16) != 0u16
+            || (public_only && (flags & 7u16) != 6u16)
+        {
+            continue
+        }
+        if name_off >= str_sz { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let ns = str_off + name_off
+        let ne_lim = min64(str_off + str_sz, ns + MAX_SYM_NAME + 1u64)
+        let ne = ns
+        while ne < ne_lim && root[ne] != 0u8 { ne += 1u64 }
+        if ne >= ne_lim || ne == ns { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
+        let nlen = ne - ns
+        if nlen > left { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        left -= nlen
+        let .Some(nm) = bytes_to_utf8_strict(copy_slice_range(root, ns, ne)) else {
+            fail dbg_err(ERROR_BAD_EXE_FORMAT)
+        }
+        let (code_rva, code_sz) = clr_method_body(pe, rva, limit)?
+        let token = (6u32 << 24u32) | (row.to_u32() + 1u32)
+        out.push(SymMethodRaw {
+            token
+            typed: SymTyped {
+                locals: []
+                name: move nm
+                rva: code_rva
+                size: code_sz
+                type_index: 0u32
+                tag: SYMTAG_FUNCTION
+                flags: SYMFLAG_FUNCTION | SYMFLAG_METADATA | SYMFLAG_CLR_TOKEN
+            }
+        })
+    }
+    out
+}

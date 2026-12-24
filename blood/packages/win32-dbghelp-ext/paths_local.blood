@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/paths_local.rs.
+// Local DbgHelp paths. Adapted from Wine 12.0-rc2 dlls/dbghelp/path.c,
+// Copyright (C) 2004, 2008 Eric Pouech. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Guest-local path validation, symbol-store resolution, directory creation,
+/// recursive tree search/enumeration, `SymFindFileInPath{,W}`, `FindFileInPath`,
+/// `FindFileInSearchPath`, `FindExecutableImage*`, `SymFindExecutableImage*`,
+/// `FindDebugInfoFile*`, and `SymFindDebugInfoFile*`.
+namespace win32_dbghelp_ext
+
+priv const PATH_MAX_DEPTH: u64 = 32u64
+
+priv fn check_optional_callback(cb: u64) needs { DbghelpExtHost } fails { DbgErr } {
+    if cb != 0u64 && !is_callable(cb) {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn local_component(name: str) fails { DbgErr } {
+    if name.is_empty() { fail dbg_err(ERROR_INVALID_NAME) }
+    let last = name.byte(name.len() - 1u64)
+    if last == 0x2Eu8 || last == 0x20u8 { fail dbg_err(ERROR_INVALID_NAME) }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8
+            || b == 0x5Cu8 || b == 0x2Fu8 || b == 0x3Au8 || b == 0x3Fu8
+            || b == 0x2Au8 || b == 0x7Cu8 || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8
+        {
+            fail dbg_err(ERROR_INVALID_NAME)
+        }
+    }
+    let stem_raw = match str_split_once_byte(name, 0x2Eu8) {
+        .Some((s, _)) => s
+        .None => name.clone()
+    }
+    let end = stem_raw.len()
+    while end > 0u64 && stem_raw.byte(end - 1u64) == 0x20u8 {
+        end -= 1u64
+    }
+    let stem = to_ascii_upper(str_slice(stem_raw, 0u64, end))
+    if stem == "CON" || stem == "CONIN$" || stem == "CONOUT$" || stem == "NUL" || stem == "AUX" || stem == "PRN" {
+        fail dbg_err(ERROR_INVALID_NAME)
+    }
+    let is_com_lpt = stem.starts_with("COM") || stem.starts_with("LPT")
+    if is_com_lpt && stem.len() > 3u64 {
+        let rest = str_slice(stem, 3u64, stem.len())
+        if rest.len() == 1u64 {
+            let d = rest.byte(0u64)
+            if d >= 0x31u8 && d <= 0x39u8 { fail dbg_err(ERROR_INVALID_NAME) }
+        } else if rest.len() == 2u64 && rest.byte(0u64) == 0xC2u8 {
+            // UTF-8 superscript 1 (C2 B9), 2 (C2 B2), 3 (C2 B3).
+            let b1 = rest.byte(1u64)
+            if b1 == 0xB9u8 || b1 == 0xB2u8 || b1 == 0xB3u8 { fail dbg_err(ERROR_INVALID_NAME) }
+        }
+    }
+}
+
+priv fn is_unc_path_str(s: str) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) == 0x5Cu8 && s.byte(1u64) == 0x5Cu8
+}
+
+priv fn is_dos_device_name(name: str) -> bool {
+    if name.starts_with("\\\\.\\") || name.starts_with("\\??\\") { return true }
+    let leaf = path_basename(name)
+    (try local_component(leaf)).is_err() && !leaf.is_empty() && !str_contains_byte(leaf, 0x3Au8)
+}
+
+priv fn absolute_local(raw: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let name = replace_slash_to_backslash(raw)
+    if name.is_empty()
+        || is_unc_path_str(name)
+        || name.starts_with("\\\\.\\")
+        || name.starts_with("\\??\\")
+        || starts_with_icase(name, "\\Device\\")
+    {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let full = match DbghelpExtHost.abs_win_path(name) {
+        .Some(p) => p
+        .None => {
+            if name.len() >= 3u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 0x3Au8 && name.byte(2u64) == 0x5Cu8 {
+                let .Ok(norm) = try win32_rt_base.normalize_win_path(name, "C:\\") else {
+                    fail dbg_err(ERROR_INVALID_NAME)
+                }
+                norm
+            } else {
+                fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+    if full.len() < 3u64 || !is_ascii_alpha(full.byte(0u64)) || full.byte(1u64) != 0x3Au8 || full.byte(2u64) != 0x5Cu8 {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    if str_count_byte(full, 0x25u8) > 1u64 {
+        fail dbg_err(ERROR_INVALID_NAME)
+    }
+    if win32_rt_base.utf16_code_unit_len(full) >= PATH_CAP {
+        fail dbg_err(ERROR_FILENAME_EXCED_RANGE)
+    }
+    let parts = str_split_byte(str_slice(full, 3u64, full.len()), 0x5Cu8)
+    for part in parts {
+        if !part.is_empty() {
+            local_component(part)?
+        }
+    }
+    full
+}
+
+priv fn mount_prefix_len_for(full: str) -> u64 needs { DbghelpExtHost } fails { DbgErr } {
+    let .Some(mounts) = DbghelpExtHost.list_mounts() else {
+        fail dbg_err(ERROR_PATH_NOT_FOUND)
+    }
+    for m in mounts {
+        let plen = m.prefix_win.len()
+        if full.len() >= plen && ascii_eq_icase(str_slice(full, 0u64, plen), m.prefix_win) {
+            if full.len() == plen || full.byte(plen) == 0x5Cu8 || (plen > 0u64 && m.prefix_win.byte(plen - 1u64) == 0x5Cu8) {
+                return plen
+            }
+        }
+    }
+    fail dbg_err(ERROR_PATH_NOT_FOUND)
+}
+
+priv fn check_local(full: str, target: u32) needs { DbghelpExtHost } fails { DbgErr } {
+    let code = DbghelpExtHost.fs_check(full, target)
+    if code != ERROR_SUCCESS { fail dbg_err(code) }
+}
+
+priv fn local_file_check(name: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let full = absolute_local(name)?
+    check_local(full, FS_CHECK_FILE)?
+    full
+}
+
+priv fn local_dir_check(name: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let full = absolute_local(name)?
+    check_local(full, FS_CHECK_DIR)?
+    full
+}
+
+priv fn explicit_local(name: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    if name.len() < 3u64
+        || !is_ascii_alpha(name.byte(0u64))
+        || name.byte(1u64) != 0x3Au8
+        || (name.byte(2u64) != 0x5Cu8 && name.byte(2u64) != 0x2Fu8)
+        || str_contains_byte(name, 0x25u8)
+        || str_contains_byte(name, 0x3Bu8)
+    {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let parts = str_split_seps(str_slice(name, 3u64, name.len()))
+    for part in parts {
+        if !part.is_empty() { local_component(part)? }
+    }
+    absolute_local(name)?
+}
+
+priv fn store_root(element: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let tagged = starts_with_icase(element, "srv*")
+    let name = if tagged { str_slice(element, 4u64, element.len()) } else { element.clone() }
+    if str_contains_byte(name, 0x2Au8) || name.contains("://") {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let root = explicit_local(name)?
+    if tagged {
+        let _ = local_dir_check(root)?
+    } else {
+        let _ = store_file(root, "pingme.txt")?
+    }
+    root
+}
+
+priv fn store_file(root_in: str, suffix: str) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let root = absolute_local(root_in)?
+    if str_contains_byte(suffix, 0x25u8) { fail dbg_err(ERROR_INVALID_NAME) }
+    let parts = str_split_byte(suffix, 0x5Cu8)
+    for part in parts {
+        local_component(part)?
+    }
+    let path = absolute_local(path_join_win(root, suffix))?
+    if DbghelpExtHost.list_mounts().is_some() {
+        let mp = mount_prefix_len_for(path)?
+        if mp > root.len() { fail dbg_err(ERROR_ACCESS_DENIED) }
+    }
+    let _ = local_dir_check(root)?
+    let _ = local_file_check(path)?
+    path
+}
+
+// ---------------------------------------------------------------------------
+// File identity for SymFindFileInPath and SymSrv lookups
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum FileIdentity {
+    Signature { a: u32, b: u32 }
+    Guid { id: [u8; 16], age: u32 }
+}
+
+priv fn identity_pdb(guid: [u8; 16], sig: u32, age: u32) -> Option<FileIdentity> {
+    if !guid16_is_zero(guid) {
+        .Some(.Guid { id: guid, age })
+    } else if sig != 0u32 {
+        .Some(.Signature { a: sig, b: age })
+    } else {
+        .None
+    }
+}
+
+priv fn identity_key(id: FileIdentity) -> str {
+    let rec = file_index_default()
+    match id {
+        .Signature { a, b } => {
+            rec.timestamp = a
+            rec.size = b
+        }
+        .Guid { id: g, age } => {
+            rec.guid = g
+            rec.age = age
+            rec.is_pdb = true
+        }
+    }
+    file_index_key(rec)
+}
+
+priv fn identity_requested(
+    id_va: u64,
+    two: u32,
+    three: u32,
+    flags: u32,
+    needed: bool,
+) -> Option<FileIdentity> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if flags != 0u32 && flags != SSRVOPT_DWORD && flags != SSRVOPT_DWORDPTR && flags != SSRVOPT_GUIDPTR {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    if !needed { return .None }
+    if three != 0u32 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    if flags == 0u32 {
+        if id_va == 0u64 && two == 0u32 { return .None }
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    if flags == SSRVOPT_DWORD {
+        return .Some(.Signature { a: low_u32(id_va), b: two })
+    }
+    if flags == SSRVOPT_DWORDPTR {
+        if is_inaccessible(id_va, 4u64, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        let .Some(raw) = safe_read_vec(id_va, 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+        return .Some(.Signature { a: rd_u32(raw, 0u64) ?? 0u32, b: two })
+    }
+    if is_inaccessible(id_va, 16u64, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = safe_read_vec(id_va, 16u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(g) = read_guid16(raw, 0u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    .Some(.Guid { id: g, age: two })
+}
+
+priv fn identity_matches_file(id: FileIdentity, file: str) -> bool needs { DbghelpExtHost } {
+    let .Ok(idx) = try read_file_index(file) else { return false }
+    match id {
+        .Guid { id: g, age } => idx.is_pdb && !idx.legacy_pdb && guid16_eq(idx.guid, g) && idx.age == age
+        .Signature { a, b } => {
+            if idx.is_pdb {
+                idx.legacy_pdb && idx.sig == a && idx.age == b
+            } else {
+                idx.timestamp == a && idx.size == b
+            }
+        }
+    }
+}
+
+priv fn identity_in_store(
+    id: FileIdentity,
+    root: str,
+    leaf: str,
+) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    local_component(leaf)?
+    let key = identity_key(id)
+    let suffix = match try store_file(root, "index2.txt") {
+        .Ok(_) => {
+            let tier = str_take_chars(leaf, 2u64)
+            "$tier\\$leaf\\$key\\$leaf"
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND {
+                "$leaf\\$key\\$leaf"
+            } else {
+                fail e
+            }
+        }
+    }
+    let file = store_file(root, suffix)?
+    if !identity_matches_file(id, file) { fail dbg_err(ERROR_FILE_NOT_FOUND) }
+    file
+}
+
+priv fn str_take_chars(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let seen = 0u64
+    let pos = 0u64
+    while pos < s.len() && seen < count {
+        let b0 = s.byte(pos)
+        let step = if b0 < 0x80u8 { 1u64 } else if b0 < 0xE0u8 { 2u64 } else if b0 < 0xF0u8 { 3u64 } else { 4u64 }
+        let end = min64(pos + step, s.len())
+        for i in pos..end { out.push_byte(s.byte(i)) }
+        pos = end
+        seen += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn symbol_candidates(
+    image: str,
+    search: str,
+    leaf: str,
+    identity: Option<FileIdentity>,
+    adjacent: bool,
+) -> Vec<str> needs { DbghelpExtHost } {
+    let (parent, filename) = match str_rsplit_once_byte(image, 0x5Cu8) {
+        .Some(p) => p
+        .None => ("", image.clone())
+    }
+    let ext = match str_rsplit_once_byte(filename, 0x2Eu8) {
+        .Some((_, e)) => if e.is_empty() { "" } else { e }
+        .None => ""
+    }
+    let raw_list: Vec<str> = []
+    let dirs = str_split_byte(search, 0x3Bu8)
+    for dir in dirs {
+        if dir.is_empty() { continue }
+        match try store_root(dir) {
+            .Ok(root) => {
+                if identity is .Some(id) {
+                    if (try identity_in_store(id, root, leaf)) is .Ok(found) {
+                        raw_list.push(move found)
+                    }
+                }
+            }
+            .Err(_) => {
+                if str_contains_byte(dir, 0x2Au8) || dir.contains("://") { continue }
+                raw_list.push(path_join_win(dir, leaf))
+                if !ext.is_empty() {
+                    raw_list.push(path_join_win(dir, "$ext\\$leaf"))
+                    raw_list.push(path_join_win(dir, "symbols\\$ext\\$leaf"))
+                }
+            }
+        }
+    }
+    if adjacent && !parent.is_empty() {
+        raw_list.push(path_join_win(parent, leaf))
+    }
+    let out: Vec<str> = []
+    let visited: Set<str> = Set.new()
+    for cand in raw_list {
+        if (try absolute_local(cand)) is .Ok(full) {
+            let key = to_ascii_lower(full)
+            if visited.insert(move key) {
+                out.push(move full)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MakeSureDirectoryPathExists
+// ---------------------------------------------------------------------------
+
+priv fn make_sure_dir_impl(
+    name_va: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let raw = unit_input(name_va, false)?
+    if str_rfind_sep(raw) is .Some(last) {
+        let dir = absolute_local(str_slice(raw, 0u64, last + 1u64))?
+        check_local(dir, FS_CHECK_CREATE_DIRS)?
+    }
+    if get_last_error() == ERROR_ALREADY_EXISTS {
+        set_last_error(ERROR_SUCCESS)
+    }
+}
+
+/// `BOOL MakeSureDirectoryPathExists(PCSTR DirPath)`.
+pub fn make_sure_directory_path_exists(
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try make_sure_dir_impl(name_va))
+}
+
+// ---------------------------------------------------------------------------
+// SearchTreeForFile{,W} & EnumDirTree{,W}
+// ---------------------------------------------------------------------------
+
+priv fn walk_tree(
+    mut st: DbghelpExtState,
+    dir: str,
+    pat_units: [u16],
+    process: u64,
+    depth: u64,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if process != 0u64 && cancel_symbol_search(mut st, process, dir) {
+        fail dbg_err(ERROR_CANCELLED)
+    }
+    check_local(dir, FS_CHECK_DIR)?
+    let listing = DbghelpExtHost.fs_list_dir(dir)
+    if listing.err != ERROR_SUCCESS {
+        if listing.err == ERROR_NO_MORE_FILES { return false }
+        fail dbg_err(listing.err)
+    }
+    for entry in listing.entries {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".."
+            || str_contains_byte(entry.name, 0x2Fu8) || str_contains_byte(entry.name, 0x5Cu8)
+        {
+            continue
+        }
+        let candidate = path_join_win(dir, entry.name)
+        if entry.is_dir {
+            if depth < PATH_MAX_DEPTH {
+                if (try absolute_local(candidate)) is .Ok(norm) && norm == candidate {
+                    match try walk_tree(mut st, candidate, pat_units, process, depth + 1u64, out_va, callback, context, wide) {
+                        .Ok(true) => return true
+                        .Ok(false) => {}
+                        .Err(e) => {
+                            if e.code == ERROR_CANCELLED || e.code == ERROR_INVALID_PARAMETER {
+                                fail e
+                            }
+                        }
+                    }
+                }
+            }
+        } else if suffix_match_w(candidate, pat_units) {
+            let norm = absolute_local(candidate)?
+            if norm != candidate { continue }
+            if (try check_local(candidate, FS_CHECK_FILE)).is_err() { continue }
+            check_optional_callback(callback)?
+            let encoded = unit_output_path(candidate, wide)?
+            write_guest_output(out_va, encoded)?
+            if callback == 0u64 { return true }
+            let .Some(buf_va) = alloc_guest_bytes(mut st, encoded) else {
+                fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            let ret_opt = call_guest8(callback, buf_va, context, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            free_guest(mut st, buf_va)
+            let .Some(ret) = ret_opt else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            if low_u32(ret).cast_signed() != WIN32_FALSE { return true }
+        }
+    }
+    false
+}
+
+priv fn tree_search_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    root_va: u64,
+    file_va: u64,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    output_required: bool,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if output_required && out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    check_optional_callback(callback)?
+    if process != 0u64 { let _ = session_search_path(st, process)? }
+    let root_raw = unit_input(root_va, wide)?
+    let dir = absolute_local(root_raw)?
+    let file_raw = unit_input(file_va, wide)?
+    let pat_units = win32_rt_base.utf8_to_utf16_units(file_raw)
+    let depth = 0u64
+    let parts = str_split_byte(str_slice(dir, 3u64, dir.len()), 0x5Cu8)
+    for p in parts {
+        if !p.is_empty() { depth += 1u64 }
+    }
+    if depth > PATH_MAX_DEPTH { fail dbg_err(ERROR_FILENAME_EXCED_RANGE) }
+    let found = walk_tree(mut st, dir, pat_units, process, depth, out_va, callback, context, wide)?
+    if !found { fail dbg_err(ERROR_FILE_NOT_FOUND) }
+}
+
+pub fn search_tree_for_file(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try tree_search_impl(mut st, 0u64, root, file, out, 0u64, 0u64, true, false))
+}
+
+pub fn search_tree_for_file_w(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try tree_search_impl(mut st, 0u64, root, file, out, 0u64, 0u64, true, true))
+}
+
+pub fn enum_dir_tree(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try tree_search_impl(mut st, proc, root, file, out, cb, ctx, false, false))
+}
+
+pub fn enum_dir_tree_w(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try tree_search_impl(mut st, proc, root, file, out, cb, ctx, false, true))
+}
+
+// ---------------------------------------------------------------------------
+// SymFindFileInPath{,W}, FindFileInPath, FindFileInSearchPath
+// ---------------------------------------------------------------------------
+
+priv fn find_in_path_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    search_va: u64,
+    file_va: u64,
+    id_va: u64,
+    two: u32,
+    three: u32,
+    flags: u32,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    check_optional_callback(callback)?
+    let session = session_search_path(st, process)?
+    let paths = if search_va == 0u64 { session } else { unit_read(search_va, MAX_SEARCH_PATH, wide)? }
+    let input = unit_input(file_va, wide)?
+    let leaf = path_basename(input)
+    local_component(leaf)?
+    let exact = (st.sym_options & SYMOPT_EXACT_SYMBOLS) != 0u32
+    let dir_items = str_split_byte(paths, 0x3Bu8)
+    let dirs: Vec<(str, Option<str>)> = []
+    let keyed = false
+    for d in dir_items {
+        if d.is_empty() { continue }
+        let sr = (try store_root(d)).ok()
+        if sr.is_some() { keyed = true }
+        dirs.push((d.clone(), move sr))
+    }
+    let identity = identity_requested(id_va, two, three, flags, exact || keyed)?
+    let failure = ERROR_FILE_NOT_FOUND
+    for item in dirs {
+        let (dir, sr_opt) = item
+        let cand_res: Result<str, DbgErr> = match sr_opt {
+            .Some(root) => {
+                let .Some(id) = identity else { continue }
+                try identity_in_store(id, root, leaf)
+            }
+            .None => try absolute_local(path_join_win(dir, leaf))
+        }
+        let candidate = match cand_res {
+            .Ok(name) => name
+            .Err(e) => {
+                if e.code == ERROR_FILENAME_EXCED_RANGE { failure = ERROR_FILENAME_EXCED_RANGE }
+                continue
+            }
+        }
+        if sr_opt.is_none() {
+            if (try check_local(candidate, FS_CHECK_FILE)).is_err() { continue }
+            if exact {
+                if identity is .Some(wanted) && !identity_matches_file(wanted, candidate) {
+                    continue
+                }
+            }
+        }
+        let encoded = unit_output_path(candidate, wide)?
+        check_optional_callback(callback)?
+        if callback != 0u64 {
+            let .Some(buf_va) = alloc_guest_bytes(mut st, encoded) else {
+                fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            let ret_opt = call_guest8(callback, buf_va, context, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            free_guest(mut st, buf_va)
+            let .Some(ret) = ret_opt else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+            if low_u32(ret).cast_signed() != WIN32_FALSE { continue }
+        }
+        write_guest_output(out_va, encoded)?
+        return
+    }
+    fail dbg_err(failure)
+}
+
+pub fn sym_find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try find_in_path_impl(mut st, p, s, f, id, two, three, fl, out, cb, ctx, false))
+}
+
+pub fn sym_find_file_in_path_w(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try find_in_path_impl(mut st, p, s, f, id, two, three, fl, out, cb, ctx, true))
+}
+
+pub fn find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    sym_find_file_in_path(mut st, p, s, f, id, two, three, fl, out, 0u64, 0u64)
+}
+
+pub fn find_file_in_search_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, one: u32, two: u32, three: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    find_file_in_path(mut st, p, s, f, one.to_u64(), two, three, SSRVOPT_DWORD, out)
+}
+
+// ---------------------------------------------------------------------------
+// FindExecutableImage*, SymFindExecutableImage*, FindDebugInfoFile*, SymFindDebugInfoFile*
+// ---------------------------------------------------------------------------
+
+priv const SEARCH_IMAGE: u32 = 0u32
+priv const SEARCH_DEBUG: u32 = 1u32
+priv const SEARCH_DEBUG_EX: u32 = 2u32
+
+priv fn open_checked(
+    mut st: DbghelpExtState,
+    path: str,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    check_local(path, FS_CHECK_FILE)?
+    let encoded = unit_output_path(path, wide)?
+    let opened = DbghelpExtHost.fs_open_read(path)
+    if opened.err != ERROR_SUCCESS || opened.handle == 0u64 || opened.handle == INVALID_HANDLE_VALUE {
+        fail dbg_err(if opened.err != ERROR_SUCCESS { opened.err } else { ERROR_FILE_NOT_FOUND })
+    }
+    if callback != 0u64 {
+        if !is_callable(callback) {
+            let _ = DbghelpExtHost.fs_close_handle(opened.handle)
+            fail dbg_err(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(buf_va) = alloc_guest_bytes(mut st, encoded) else {
+            let _ = DbghelpExtHost.fs_close_handle(opened.handle)
+            fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let ret_opt = call_guest8(callback, opened.handle, buf_va, context, 0u64, 0u64, 0u64, 0u64, 0u64)
+        free_guest(mut st, buf_va)
+        if !DbghelpExtHost.fs_handle_matches(opened.handle, opened.identity) {
+            fail dbg_err(ERROR_INVALID_HANDLE)
+        }
+        let .Some(ret) = ret_opt else {
+            let _ = DbghelpExtHost.fs_close_handle(opened.handle)
+            fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        if low_u32(ret).cast_signed() == WIN32_FALSE {
+            let _ = DbghelpExtHost.fs_close_handle(opened.handle)
+            return .None
+        }
+    }
+    if (try write_guest_output(out_va, encoded)) is .Err(e) {
+        let _ = DbghelpExtHost.fs_close_handle(opened.handle)
+        fail e
+    }
+    .Some(opened.handle)
+}
+
+priv fn find_open_impl(
+    mut st: DbghelpExtState,
+    kind: u32,
+    use_session: bool,
+    loc_arg: u64,
+    file_va: u64,
+    out_va: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    check_optional_callback(callback)?
+    let paths = if use_session {
+        session_search_path(st, loc_arg)?
+    } else {
+        let supplied = unit_read(loc_arg, MAX_SEARCH_PATH, wide)?
+        if supplied.is_empty() {
+            DbghelpExtHost.default_search_path() ?? ""
+        } else {
+            supplied
+        }
+    }
+    let name = replace_slash_to_backslash(unit_input(file_va, wide)?)
+    let leaf = path_basename(name)
+    if leaf.is_empty() || is_unc_path_str(name) || is_dos_device_name(name) {
+        fail dbg_err(ERROR_INVALID_NAME)
+    }
+    let explicit = name.starts_with("\\")
+        || (name.len() >= 2u64 && name.byte(1u64) == 0x3Au8)
+        || name.starts_with(".\\")
+        || name.starts_with("..\\")
+    let first: Option<str> = .None
+    let last: Option<str> = .None
+    let suffixes: Vec<str> = []
+    if kind == SEARCH_IMAGE {
+        if explicit { first = .Some(name.clone()) } else { suffixes.push(name.clone()) }
+    } else if kind == SEARCH_DEBUG {
+        first = .Some(name.clone())
+        suffixes.push(leaf.clone())
+    } else {
+        let (stem, ext) = match str_rsplit_once_byte(leaf, 0x2Eu8) {
+            .Some(p) => p
+            .None => (leaf.clone(), "")
+        }
+        if ascii_eq_icase(ext, "dbg") {
+            if explicit {
+                first = .Some(name.clone())
+            } else if name != leaf {
+                suffixes.push(name.clone())
+            }
+            suffixes.push(leaf.clone())
+        } else {
+            let dbg = "$stem.dbg"
+            if !ext.is_empty() {
+                suffixes.push("Symbols\\$ext\\$dbg")
+                suffixes.push("$ext\\$dbg")
+            }
+            let prefix = str_slice(name, 0u64, name.len() - leaf.len())
+            last = .Some("$prefix$dbg")
+            suffixes.push(move dbg)
+        }
+    }
+    let cands: Vec<str> = []
+    if first is .Some(f) { cands.push(move f) }
+    let dir_items = str_split_byte(paths, 0x3Bu8)
+    for d in dir_items {
+        if d.is_empty() { continue }
+        for suf in suffixes {
+            cands.push(path_join_win(d, suf))
+        }
+    }
+    if last is .Some(l) { cands.push(move l) }
+    let visited: Set<str> = Set.new()
+    let failure = ERROR_FILE_NOT_FOUND
+    for cand in cands {
+        let full = match try absolute_local(cand) {
+            .Ok(f) => f
+            .Err(e) => {
+                failure = e.code
+                continue
+            }
+        }
+        if !visited.insert(to_ascii_upper(full)) { continue }
+        match try open_checked(mut st, full, out_va, callback, context, wide) {
+            .Ok(.Some(h)) => return h
+            .Ok(.None) => failure = ERROR_FILE_NOT_FOUND
+            .Err(e) => {
+                if e.code == ERROR_INVALID_HANDLE || e.code == ERROR_INVALID_PARAMETER { fail e }
+                if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                    failure = ERROR_FILE_NOT_FOUND
+                } else {
+                    failure = e.code
+                }
+            }
+        }
+    }
+    fail dbg_err(failure)
+}
+
+pub fn find_executable_image(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    find_executable_image_ex(mut st, name, paths, out, 0u64, 0u64)
+}
+pub fn find_executable_image_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, false, paths, name, out, cb, ctx, false))
+}
+pub fn find_executable_image_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, false, paths, name, out, cb, ctx, true))
+}
+pub fn sym_find_executable_image(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, true, proc, name, out, cb, ctx, false))
+}
+pub fn sym_find_executable_image_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, true, proc, name, out, cb, ctx, true))
+}
+pub fn find_debug_info_file(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_DEBUG, false, paths, name, out, 0u64, 0u64, false))
+}
+pub fn find_debug_info_file_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, false, paths, name, out, cb, ctx, false))
+}
+pub fn find_debug_info_file_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, false, paths, name, out, cb, ctx, true))
+}
+pub fn sym_find_debug_info_file(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, true, proc, name, out, cb, ctx, false))
+}
+pub fn sym_find_debug_info_file_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, true, proc, name, out, cb, ctx, true))
+}

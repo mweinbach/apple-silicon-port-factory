@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/undname.rs.
+// DbgHelp symbol undecoration, adapted from Wine 12.0-rc2
+// dlls/dbghelp/symbol.c and dlls/msvcrt/undname.c. Copyright 1993 Eric
+// Youngdale, 2000 Jon Griffiths, 2004 Eric Pouech. LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `SymUnDName` / `SymUnDName64` plus parity `UnDecorateSymbolName{,W}`.
+/// Delegates MSVC decorated-name (`?`-prefixed) decoding to
+/// `DbghelpExtHost.demangle_msvc` (wired to `win32_ucrt_sys.demangle_msvc`).
+/// Non-decorated names (and invalid UTF-8 ANSI names) round-trip verbatim.
+/// When `demangle_msvc` returns `.None` on a `?`-prefixed name, fails honestly
+/// with `ERROR_NOT_SUPPORTED` instead of pretending to have demangled it.
+namespace win32_dbghelp_ext
+
+priv fn undecorate_text(name: str, flags: u32) -> Result<str, u32> needs { DbghelpExtHost } {
+    if !name.is_empty() && name.byte(0u64) == 0x3Fu8 {
+        match DbghelpExtHost.demangle_msvc(name, flags & 0xFFFFu32) {
+            .Some(out) => .Ok(out)
+            .None => .Err(ERROR_NOT_SUPPORTED)
+        }
+    } else {
+        .Ok(name.clone())
+    }
+}
+
+priv fn valid_undname_buffers(
+    src: u64,
+    dst: u64,
+    capacity: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || capacity == 0u32 { return false }
+    if src == 0u64 || capacity > 0x7FFF_FFFFu32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    true
+}
+
+priv fn write_ansi_undname(
+    src: u64,
+    limit: u64,
+    dst: u64,
+    capacity: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    let readable = read_limit_units(src, limit, 1u64)
+    let input = read_ansi_bytes_z(src, readable)
+    if input.len() == readable {
+        set_last_error(if readable < limit { ERROR_INVALID_PARAMETER } else { ERROR_INVALID_DATA })
+        return 0u32
+    }
+    let bytes = if bytes_to_utf8_strict(input) is .Some(name) {
+        match undecorate_text(name, flags) {
+            .Ok(decoded) => std.bytes.of_str(decoded)
+            .Err(code) => {
+                set_last_error(code)
+                return 0u32
+            }
+        }
+    } else {
+        move input
+    }
+    let count = min64(bytes.len(), (capacity - 1u32).to_u64())
+    if is_inaccessible(dst, count + 1u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    for i in 0u64..count {
+        let _ = guest_wr_u8(wrap_add64(dst, i), bytes[i])
+    }
+    let _ = guest_wr_u8(wrap_add64(dst, count), 0u8)
+    count.to_u32()
+}
+
+/// Parity entry point `UnDecorateSymbolName` (registered in `win32-dbghelp-imm`).
+pub fn undecorate_symbol_name(
+    src: u64,
+    dst: u64,
+    capacity: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !valid_undname_buffers(src, dst, capacity) { return 0u32 }
+    write_ansi_undname(src, DEFAULT_MAX_STR_LEN, dst, capacity, flags)
+}
+
+/// Parity entry point `UnDecorateSymbolNameW` (registered in `win32-dbghelp-imm`).
+pub fn undecorate_symbol_name_w(
+    src: u64,
+    dst: u64,
+    capacity: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !valid_undname_buffers(src, dst, capacity) { return 0u32 }
+    let limit = read_limit_units(src, DEFAULT_MAX_STR_LEN, 2u64)
+    let units = read_wide_units_z(src, limit)
+    if units.len() == limit || is_inaccessible(dst, capacity.to_u64() * 2u64, true) {
+        set_last_error(if units.len() == DEFAULT_MAX_STR_LEN { ERROR_INVALID_DATA } else { ERROR_INVALID_PARAMETER })
+        return 0u32
+    }
+    let src_text = utf16_units_to_str_lossy(units)
+    let text = match undecorate_text(src_text, flags) {
+        .Ok(decoded) => decoded
+        .Err(code) => {
+            set_last_error(code)
+            return 0u32
+        }
+    }
+    let out_units = win32_rt_base.utf8_to_utf16_units(text)
+    let cap_u = capacity.to_u64()
+    let truncated = out_units.len() >= cap_u
+    let count = min64(out_units.len(), cap_u - 1u64)
+    for i in 0u64..count {
+        let _ = guest_wr_u16(wrap_add64(dst, i * 2u64), out_units[i])
+    }
+    let _ = guest_wr_u16(wrap_add64(dst, count * 2u64), 0u16)
+    let _ = guest_wr_u16(wrap_add64(dst, (cap_u - 1u64) * 2u64), 0u16)
+    if truncated {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+    }
+    count.to_u32()
+}
+
+/// `BOOL SymUnDName64(PIMAGEHLP_SYMBOL64 sym, PSTR UnDecName, DWORD UnDecNameLength)`
+/// (also aliases `SymUnDName`).
+pub fn sym_undname_64(
+    symbol_va: u64,
+    dst: u64,
+    capacity: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if !valid_undname_buffers(symbol_va, dst, capacity) { return WIN32_FALSE }
+    if is_inaccessible(symbol_va, 28u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let max_name = (guest_rd_u32(wrap_add64(symbol_va, 24u64)) ?? 0u32).to_u64()
+    let limit = if max_name == 0u64 { DEFAULT_MAX_STR_LEN } else { min64(max_name, DEFAULT_MAX_STR_LEN) }
+    if write_ansi_undname(wrap_add64(symbol_va, 28u64), limit, dst, capacity, 0u32) != 0u32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}

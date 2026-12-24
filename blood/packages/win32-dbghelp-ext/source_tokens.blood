@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbghelp/source_tokens.rs.
+// ABI follows Microsoft DbgHelp.h and Wine 12.0-rc2 dlls/dbghelp/{source.c,
+// dbghelp.spec}. Copyright 2004-2008 Eric Pouech (ABI contract).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Source index metadata for explicitly supplied SRCSRV streams:
+/// `SymAddSourceStream{,A,W}`, `SymGetSourceFileToken{,W}`,
+/// `SymGetSourceVarFromToken{,W}`, `SymGetSourceFile{,W}`,
+/// `SymGetSourceFileFromToken{,W}`, and `SymEnumSourceFileTokens`.
+namespace win32_dbghelp_ext
+
+priv const SRC_MAX_STREAM: u64 = 16u64 * 1024u64 * 1024u64
+priv const SRC_MAX_LINE: u64 = 32_768u64
+priv const SRC_MAX_KEY: u64 = 128u64
+priv const SRC_MAX_ENTRIES: u64 = 131_072u64
+priv const SRC_MAX_VARS: u64 = 4096u64
+priv const SRC_TOKEN_SIZE: u64 = 24u64
+
+priv struct SourceIndex {
+    generation: u64
+    base: u64
+    paths: Map<str, u64>
+    definitions: Map<str, str>
+    rows: Vec<str>
+    /// Contiguous `rows.len() * 24` byte buffer on `DbghelpExtState.heap`.
+    tokens_va: u64
+}
+
+priv fn empty_source_index() -> SourceIndex {
+    SourceIndex {
+        generation: 0u64
+        base: 0u64
+        paths: Map.new()
+        definitions: Map.new()
+        rows: []
+        tokens_va: 0u64
+    }
+}
+
+priv fn make_src_token(base: u64, generation: u64, row: u64) -> [u8; 24] {
+    let out = [0u8; 24]
+    out[0u64] = 0x53u8 // 'S'
+    out[1u64] = 0x52u8 // 'R'
+    out[2u64] = 0x43u8 // 'C'
+    out[3u64] = 0x31u8 // '1'
+    let r = row.to_u32()
+    out[4u64] = (r & 0xFFu32).to_u8()
+    out[5u64] = ((r >> 8u32) & 0xFFu32).to_u8()
+    out[6u64] = ((r >> 16u32) & 0xFFu32).to_u8()
+    out[7u64] = ((r >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..8u64 {
+        out[8u64 + i] = ((base >> (i * 8u64)) & 0xFFu64).to_u8()
+        out[16u64 + i] = ((generation >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn src_var_slot(key: str) -> Option<u64> {
+    if !key.starts_with("VAR") { return .None }
+    let suf = str_slice(key, 3u64, key.len())
+    if suf == "10" { return .Some(9u64) }
+    if suf.len() == 1u64 {
+        let d = suf.byte(0u64)
+        if d >= 0x31u8 && d <= 0x39u8 { return .Some((d - 0x31u8).to_u64()) }
+    }
+    .None
+}
+
+priv fn src_path_key(name: str) -> str fails { DbgErr } {
+    if name.len() <= 3u64
+        || !is_ascii_alpha(name.byte(0u64))
+        || name.byte(1u64) != 0x3Au8
+        || (name.byte(2u64) != 0x5Cu8 && name.byte(2u64) != 0x2Fu8)
+        || str_contains_byte(name, 0x25u8)
+    {
+        fail dbg_err(ERROR_INVALID_NAME)
+    }
+    let parts = str_split_seps(str_slice(name, 3u64, name.len()))
+    for part in parts {
+        local_component(part)?
+    }
+    to_ascii_lower(replace_slash_to_backslash(name))
+}
+
+priv fn trim_heading(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x2Du8 { start += 1u64 } else { break }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x2Du8 { end -= 1u64 } else { break }
+    }
+    to_ascii_lower(str_slice(s, start, end))
+}
+
+priv fn parse_source_index(
+    mut st: DbghelpExtState,
+    base: u64,
+    input: [u8],
+) -> SourceIndex needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+    let ilen = input.len()
+    if ilen > 0u64 && input[ilen - 1u64] == 0u8 { ilen -= 1u64 }
+    let trimmed = copy_slice_range(input, 0u64, ilen)
+    let .Some(text_raw) = bytes_to_utf8_strict(trimmed) else {
+        fail dbg_err(ERROR_NO_UNICODE_TRANSLATION)
+    }
+    let text = if text_raw.len() >= 3u64
+        && text_raw.byte(0u64) == 0xEFu8
+        && text_raw.byte(1u64) == 0xBBu8
+        && text_raw.byte(2u64) == 0xBFu8
+    {
+        str_slice(text_raw, 3u64, text_raw.len())
+    } else {
+        move text_raw
+    }
+    if str_contains_byte(text, 0u8) { fail dbg_err(ERROR_INVALID_DATA) }
+    let definitions: Map<str, str> = Map.new()
+    let rows: Vec<str> = []
+    let paths: Map<str, u64> = Map.new()
+    // 0=Start, 1=Ini, 2=Variables, 3=Files, 4=End
+    let section = 0u32
+    let lines = str_split_byte(text, 0x0Au8)
+    for raw_line in lines {
+        let line = if !raw_line.is_empty() && raw_line.byte(raw_line.len() - 1u64) == 0x0Du8 {
+            str_slice(raw_line, 0u64, raw_line.len() - 1u64)
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() { continue }
+        if line.len() > SRC_MAX_LINE || str_contains_byte(line, 0x0Du8) {
+            fail dbg_err(ERROR_INVALID_DATA)
+        }
+        if starts_with_icase(line, "SRCSRV:") {
+            let heading = trim_heading(str_slice(line, 7u64, line.len()))
+            if section == 0u32 && heading == "ini" {
+                section = 1u32
+            } else if section == 1u32 && heading == "variables" {
+                section = 2u32
+            } else if section == 2u32 && heading == "source files" {
+                section = 3u32
+            } else if section == 3u32 && heading == "end" {
+                section = 4u32
+            } else {
+                fail dbg_err(ERROR_INVALID_DATA)
+            }
+            continue
+        }
+        if section == 1u32 || section == 2u32 {
+            let .Some((k_raw, val)) = str_split_once_byte(line, 0x3Du8) else {
+                fail dbg_err(ERROR_INVALID_DATA)
+            }
+            let key = to_ascii_upper(k_raw.trim())
+            if key.is_empty()
+                || key.len() > SRC_MAX_KEY
+                || str_contains_byte(key, 0x25u8)
+                || (key == "VERSION" && section != 1u32)
+                || (key == "SRCSRVTRG" && section != 2u32)
+                || src_var_slot(key).is_some()
+                || definitions.len() >= SRC_MAX_VARS
+            {
+                fail dbg_err(ERROR_INVALID_DATA)
+            }
+            for i in 0u64..key.len() {
+                if key.byte(i) < 32u8 { fail dbg_err(ERROR_INVALID_DATA) }
+            }
+            if key == "SRCSRVCMD" || key == "SRCSRVENV" || key == "TARG" { continue }
+            if definitions.contains(key) { fail dbg_err(ERROR_INVALID_DATA) }
+            definitions.insert(move key, move val)
+        } else if section == 3u32 {
+            let fields = str_split_byte(line, 0x2Au8)
+            if fields.is_empty() || fields.len() > 10u64 || rows.len() >= SRC_MAX_ENTRIES {
+                fail dbg_err(ERROR_INVALID_DATA)
+            }
+            let pkey = src_path_key(fields[0u64])?
+            if !paths.contains(pkey) {
+                paths.insert(move pkey, rows.len())
+            }
+            rows.push(move line)
+        } else {
+            fail dbg_err(ERROR_INVALID_DATA)
+        }
+    }
+    if section != 4u32 { fail dbg_err(ERROR_INVALID_DATA) }
+    let has_trg = if definitions.get_view("SRCSRVTRG") is .Some(v) { !v.is_empty() } else { false }
+    if !has_trg { fail dbg_err(ERROR_INVALID_DATA) }
+    let ver_str = match definitions.get_view("VERSION") {
+        .Some(v) => v.trim()
+        .None => fail dbg_err(ERROR_INVALID_DATA)
+    }
+    if ver_str != "1" && ver_str != "2" { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let .Some(generation) = reserve_source_gen(mut st) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+    let tokens_va = if rows.is_empty() {
+        0u64
+    } else {
+        let total = rows.len() * SRC_TOKEN_SIZE
+        let buf = std.bytes.Bytes.with_capacity(total)
+        for r in 0u64..rows.len() {
+            let tok = make_src_token(base, generation, r)
+            for k in 0u64..SRC_TOKEN_SIZE { buf.push_byte(tok[k]) }
+        }
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        let .Some(va) = alloc_guest_bytes(mut st, raw) else { fail dbg_err(ERROR_NOT_ENOUGH_MEMORY) }
+        va
+    }
+    SourceIndex {
+        generation
+        base
+        paths: move paths
+        definitions: move definitions
+        rows: move rows
+        tokens_va
+    }
+}
+
+priv fn src_eval_value(idx: SourceIndex, row_num: u64, key_in: str) -> str fails { DbgErr } {
+    if row_num >= idx.rows.len() { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let fields = str_split_byte(idx.rows[row_num], 0x2Au8)
+    let key = to_ascii_upper(key_in)
+    if src_var_slot(key) is .Some(slot) {
+        if slot >= fields.len() { fail dbg_err(ERROR_NOT_FOUND) }
+        let val = fields[slot].clone()
+        if str_contains_byte(val, 0x25u8) { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        return val
+    }
+    if key == "TARG" || key == "SRCSRVCMD" || key == "SRCSRVENV"
+        || key == "FNVAR" || key == "FNFILE" || key == "FNBKSL"
+    {
+        fail dbg_err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(def_v) = idx.definitions.get_view(key) else { fail dbg_err(ERROR_NOT_FOUND) }
+    let rest: str = def_v.to_owned()
+    let out = std.bytes.Bytes.new()
+    while str_split_once_byte(rest, 0x25u8) is .Some(pair) {
+        let (lit, expr) = pair
+        let .Some((vname, tail)) = str_split_once_byte(expr, 0x25u8) else {
+            fail dbg_err(ERROR_INVALID_DATA)
+        }
+        let .Some(slot) = src_var_slot(to_ascii_upper(vname)) else {
+            fail dbg_err(ERROR_NOT_SUPPORTED)
+        }
+        if slot >= fields.len() { fail dbg_err(ERROR_NOT_FOUND) }
+        let text = fields[slot].clone()
+        if str_contains_byte(text, 0x25u8) { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        if out.len() + lit.len() + text.len() > SRC_MAX_LINE { fail dbg_err(ERROR_BAD_LENGTH) }
+        out.push_str(lit)
+        out.push_str(text)
+        rest = tail.clone()
+    }
+    if out.len() + rest.len() > SRC_MAX_LINE { fail dbg_err(ERROR_BAD_LENGTH) }
+    out.push_str(rest)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn src_existing_target(idx: SourceIndex, row_num: u64) -> str needs { DbghelpExtHost } fails { DbgErr } {
+    let .Some(tmpl_v) = idx.definitions.get_view("SRCSRVTRG") else { fail dbg_err(ERROR_NOT_FOUND) }
+    let template: str = tmpl_v.to_owned()
+    let lit: str = match str_split_once_byte(template, 0x25u8) {
+        .Some((l, _)) => l.clone()
+        .None => template.clone()
+    }
+    let .Some(split) = str_rfind_sep(lit) else { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    if split <= 3u64 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+    let prefix = str_slice(template, 0u64, split)
+    if prefix.len() < 3u64 { fail dbg_err(ERROR_INVALID_NAME) }
+    for part in str_split_seps(str_slice(prefix, 3u64, prefix.len())) {
+        if part.is_empty() { fail dbg_err(ERROR_INVALID_NAME) }
+    }
+    let root = explicit_local(prefix)?
+    for part in str_split_seps(str_slice(template, split + 1u64, template.len())) {
+        if str_contains_byte(part, 0x25u8) {
+            if part.len() < 3u64 || part.byte(0u64) != 0x25u8 || part.byte(part.len() - 1u64) != 0x25u8 {
+                fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            let inner = str_slice(part, 1u64, part.len() - 1u64)
+            let .Some(slot) = src_var_slot(to_ascii_upper(inner)) else {
+                fail dbg_err(ERROR_NOT_SUPPORTED)
+            }
+            if slot < 1u64 || slot > 9u64 { fail dbg_err(ERROR_NOT_SUPPORTED) }
+        }
+    }
+    let target = src_eval_value(idx, row_num, "SRCSRVTRG")?
+    let suffix = replace_slash_to_backslash(str_slice(target, split + 1u64, target.len()))
+    if str_contains_byte(suffix, 0x3Bu8) { fail dbg_err(ERROR_INVALID_NAME) }
+    match try store_file(root, suffix) {
+        .Ok(p) => p
+        .Err(e) => {
+            if e.code == ERROR_PATH_NOT_FOUND { fail dbg_err(ERROR_FILE_NOT_FOUND) }
+            fail e
+        }
+    }
+}
+
+priv fn src_lookup_index_id(st: DbghelpExtState, process: u64, base: u64) -> u32 fails { DbgErr } {
+    let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    if session_find_module_idx_base(st.sessions[sidx], base).is_none() { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    let .Some(store) = st.sessions[sidx].records.get_view(base) else { fail dbg_err(ERROR_NOT_FOUND) }
+    let .Some(sid) = store.source_index_id else { fail dbg_err(ERROR_NOT_FOUND) }
+    sid
+}
+
+priv fn src_copy_input(
+    ptr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if ptr == 0u64 || is_inaccessible(ptr, len, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(b) = safe_read_vec(ptr, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    b
+}
+
+priv fn sym_add_source_stream_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    file_va: u64,
+    buf_va: u64,
+    size: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if buf_va == 0u64 && file_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let .Some(sidx0) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
+    if session_find_module_idx_base(st.sessions[sidx0], base).is_none() { fail dbg_err(ERROR_MOD_NOT_FOUND) }
+    let bytes = if buf_va != 0u64 {
+        if size == 0u64 || size > SRC_MAX_STREAM { fail dbg_err(ERROR_BAD_LENGTH) }
+        src_copy_input(buf_va, size)?
+    } else {
+        let name = unit_input(file_va, wide)?
+        if str_contains_byte(name, 0x25u8) { fail dbg_err(ERROR_INVALID_NAME) }
+        let full = absolute_local(name)?
+        let res = DbghelpExtHost.fs_read_limited(full, SRC_MAX_STREAM)
+        if res.err != ERROR_SUCCESS { fail dbg_err(res.err) }
+        res.bytes
+    }
+    let parsed = parse_source_index(mut st, base, bytes)?
+    let new_va = parsed.tokens_va
+    let .Some(sidx) = find_session_idx(st, process) else {
+        free_guest(mut st, new_va)
+        fail dbg_err(ERROR_INVALID_HANDLE)
+    }
+    if session_find_module_idx_base(st.sessions[sidx], base).is_none() {
+        free_guest(mut st, new_va)
+        fail dbg_err(ERROR_MOD_NOT_FOUND)
+    }
+    let sid = insert_source_index(mut st, move parsed)
+    let store = match st.sessions[sidx].records.remove(base) {
+        .Some(s) => s
+        .None => sym_store_empty(base)
+    }
+    let old_sid = store.source_index_id
+    store.source_index_id = .Some(sid)
+    st.sessions[sidx].records.insert(base, move store)
+    if old_sid is .Some(old) { release_source_index(mut st, old) }
+}
+
+pub fn sym_add_source_stream(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_add_source_stream_impl(mut st, p, base, f, buf, sz, false))
+}
+pub fn sym_add_source_stream_w(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_add_source_stream_impl(mut st, p, base, f, buf, sz, true))
+}
+
+priv fn src_from_spec(
+    st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    spec_va: u64,
+    wide: bool,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if spec_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let key = src_path_key(unit_read(spec_va, SRC_MAX_LINE + 1u64, wide)?)?
+    let sid = src_lookup_index_id(st, process, base)?
+    let .Some(row) = st.source_indices[sid.to_u64()].index.paths.get_view(key) else {
+        fail dbg_err(ERROR_FILE_NOT_FOUND)
+    }
+    (sid, row.to_owned())
+}
+
+priv fn src_from_token(
+    st: DbghelpExtState,
+    process: u64,
+    tok_va: u64,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    let raw = src_copy_input(tok_va, SRC_TOKEN_SIZE)?
+    if !slice_eq_str(raw, 0u64, "SRC1") { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let row = (rd_u32(raw, 4u64) ?? 0u32).to_u64()
+    let base = rd_u64(raw, 8u64) ?? 0u64
+    let sid = src_lookup_index_id(st, process, base)?
+    let sidx = st.source_indices[sid.to_u64()].index
+    if row >= sidx.rows.len() { fail dbg_err(ERROR_INVALID_HANDLE) }
+    let expected = make_src_token(base, sidx.generation, row)
+    for i in 0u64..SRC_TOKEN_SIZE {
+        if raw[i] != expected[i] { fail dbg_err(ERROR_INVALID_HANDLE) }
+    }
+    (sid, row)
+}
+
+priv fn sym_get_source_file_token_impl(
+    st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    spec_va: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 || size_va == 0u64
+        || is_inaccessible(out_va, 8u64, true)
+        || is_inaccessible(size_va, 4u64, true)
+        || ranges_overlap(out_va, 8u64, size_va, 4u64)
+    {
+        fail dbg_err(ERROR_INVALID_PARAMETER)
+    }
+    let (sid, row) = src_from_spec(st, process, base, spec_va, wide)?
+    let tok_ptr = st.source_indices[sid.to_u64()].index.tokens_va + row * SRC_TOKEN_SIZE
+    let _ = guest_wr_u64(out_va, tok_ptr)
+    let _ = guest_wr_u32(size_va, SRC_TOKEN_SIZE.to_u32())
+}
+
+pub fn sym_get_source_file_token(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_source_file_token_impl(st, p, b, s, out, sz, false))
+}
+pub fn sym_get_source_file_token_w(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_source_file_token_impl(st, p, b, s, out, sz, true))
+}
+
+priv fn src_write_out(
+    text: str,
+    out_va: u64,
+    cap_units: u32,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let (raw, units) = unit_encode(text, wide)
+    if units > cap_units.to_u64() { fail dbg_err(ERROR_INSUFFICIENT_BUFFER) }
+    if is_inaccessible(out_va, raw.len(), true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let _ = guest_write_bytes(out_va, raw)
+}
+
+priv fn sym_get_source_var_impl(
+    st: DbghelpExtState,
+    process: u64,
+    tok_va: u64,
+    key_va: u64,
+    out_va: u64,
+    size: u32,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if key_va == 0u64 || out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let (sid, row) = src_from_token(st, process, tok_va)?
+    let key = unit_read(key_va, SRC_MAX_KEY + 1u64, wide)?
+    if key.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let expanded = src_eval_value(st.source_indices[sid.to_u64()].index, row, key)?
+    src_write_out(expanded, out_va, size, wide)?
+}
+
+pub fn sym_get_source_var_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_source_var_impl(st, p, t, k, out, sz, false))
+}
+pub fn sym_get_source_var_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_get_source_var_impl(st, p, t, k, out, sz, true))
+}
+
+priv fn src_cached_impl(
+    st: DbghelpExtState,
+    res: Result<(u32, u64), DbgErr>,
+    out_va: u64,
+    size: u32,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let (sid, row) = match res {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
+    let path = src_existing_target(st.source_indices[sid.to_u64()].index, row)?
+    src_write_out(path, out_va, size, wide)?
+}
+
+pub fn sym_get_source_file(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try src_cached_impl(st, try src_from_spec(st, p, b, s, false), out, sz, false))
+}
+pub fn sym_get_source_file_w(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try src_cached_impl(st, try src_from_spec(st, p, b, s, true), out, sz, true))
+}
+pub fn sym_get_source_file_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try src_cached_impl(st, try src_from_token(st, p, t), out, sz, false))
+}
+pub fn sym_get_source_file_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try src_cached_impl(st, try src_from_token(st, p, t), out, sz, true))
+}
+
+priv fn sym_enum_source_file_tokens_impl(
+    mut st: DbghelpExtState,
+    process: u64,
+    base: u64,
+    callback: u64,
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+    if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
+    let sid = src_lookup_index_id(st, process, base)?
+    let gen = st.source_indices[sid.to_u64()].index.generation
+    let count = st.source_indices[sid.to_u64()].index.rows.len()
+    let .Some(scratch_va) = alloc_guest_zero(mut st, SRC_TOKEN_SIZE) else {
+        fail dbg_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let err_out: Option<u32> = .None
+    for r in 0u64..count {
+        if !is_callable(callback) {
+            err_out = .Some(ERROR_INVALID_PARAMETER)
+            break
+        }
+        let tok = make_src_token(base, gen, r)
+        for k in 0u64..SRC_TOKEN_SIZE {
+            let _ = guest_wr_u8(scratch_va + k, tok[k])
+        }
+        let .Some(ret) = call_guest8(callback, scratch_va, SRC_TOKEN_SIZE, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            err_out = .Some(ERROR_NOT_SUPPORTED)
+            break
+        }
+        if low_u32(ret).cast_signed() == WIN32_FALSE { break }
+    }
+    free_guest(mut st, scratch_va)
+    if err_out is .Some(code) { fail dbg_err(code) }
+}
+
+pub fn sym_enum_source_file_tokens(mut st: DbghelpExtState, p: u64, base: u64, cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    finish_bool(try sym_enum_source_file_tokens_impl(mut st, p, base, cb))
+}
