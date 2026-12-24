@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/vk_device.rs (plus `vk_chain`
+// and `vk_extensions` helpers from vk_instance.rs).
+// Upstream: Wine 12 libs/vkd3d/include/vkd3d.h and
+// libs/vkd3d/libs/vkd3d/{vkd3d_main,device,resource,command}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// vkd3d 2.2 device creation, parent/instance queries, resource refcounting,
+/// Vulkan interop rejections, and CPU queue fence signalling (`12` exports).
+/// Never fabricates a `VkDevice`, `VkPhysicalDevice`, or `VkQueue`, and never
+/// aliases a Vulkan image onto a native `ID3D12Resource`.
+namespace win32_wined3d_ext
+
+// IID_ID3D12Device = {189819f1-1db6-4b57-be54-1821339b85f7}
+priv const IID_ID3D12DEVICE_LO: u64 = 0x4B57_1DB6_1898_19F1u64
+priv const IID_ID3D12DEVICE_HI: u64 = 0xF785_9B33_2118_54BEu64
+priv const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFF_FFFFu32
+
+priv fn read_vk_chain(start: u64) -> Option<Vec<ScanExtNode>> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let chain: Vec<ScanExtNode> = []
+    let next = start
+    while next != 0u64 {
+        if chain.len() == 64u64 { return .None }
+        for e in chain { if e.addr == next { return .None } }
+        let .Some(k) = read_u32_checked(next) else { return .None }
+        let .Some(no) = checked_add64(next, 8u64) else { return .None }
+        let .Some(np) = read_u64_checked(no) else { return .None }
+        chain.push(ScanExtNode { kind: k, addr: next })
+        next = np
+    }
+    .Some(chain)
+}
+
+priv fn validate_vk_extensions(names: u64, count: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if count > 4096u32 || !valid(names, count.to_u64() * 8u64, false) { return .None }
+    let unique: Vec<Vec<u8>> = []
+    for i in 0u64..count.to_u64() {
+        let ptr = guest_rd_u64(names + i * 8u64) ?? 0u64
+        let .Some(s) = read_cstr_ascii_or_bytes(ptr, 256u64) else { return .None }
+        if s.is_empty() || s.len() >= 256u64 { return .None }
+        for b in s { if b >= 0x80u8 { return .None } }
+        let seen = false
+        for u in unique {
+            if u.len() == s.len() {
+                let eq = true
+                for j in 0u64..s.len() { if u[j] != s[j] { eq = false } }
+                if eq { seen = true }
+            }
+        }
+        if !seen { unique.push(move s) }
+    }
+    .Some(unique.len())
+}
+
+priv fn vkd3d_create_device_impl(
+    mut st: Wined3dExtState,
+    info: u64,
+    iid_ptr: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(info, 80u64, false) { return E_INVALIDARG }
+    let kind = guest_rd_u32(info) ?? 0u32
+    let next = guest_rd_u64(info + 8u64) ?? 0u64
+    let level = guest_rd_u32(info + 16u64) ?? 0u32
+    let inst_in = guest_rd_u64(info + 24u64) ?? 0u64
+    let create_in = guest_rd_u64(info + 32u64) ?? 0u64
+    let physical = guest_rd_u64(info + 40u64) ?? 0u64
+    let names = guest_rd_u64(info + 48u64) ?? 0u64
+    let count = guest_rd_u32(info + 56u64) ?? 0u32
+    let parent = guest_rd_u64(info + 64u64) ?? 0u64
+    let luid = guest_rd_u64(info + 72u64) ?? 0u64
+    let level_ok = level == 0xB000u32 || level == 0xB100u32 || level == 0xC000u32 || level == 0xC100u32 || level == 0xC200u32
+    if kind != 1u32 || (inst_in == 0u64) == (create_in == 0u64) || !level_ok {
+        return E_INVALIDARG
+    }
+    if out != 0u64 && (!valid_out(out, 8u64) || !valid(iid_ptr, 16u64, false)) {
+        return E_INVALIDARG
+    }
+    if parent != 0u64 {
+        let .Some(vtbl) = read_u64_checked(parent) else { return E_INVALIDARG }
+        if !valid(vtbl, 24u64, false) { return E_INVALIDARG }
+        let f1 = guest_rd_u64(vtbl + 8u64) ?? 0u64
+        let f2 = guest_rd_u64(vtbl + 16u64) ?? 0u64
+        if f1 < 0x10000u64 || f2 < 0x10000u64 { return E_INVALIDARG }
+    }
+    let .Some(chain) = read_vk_chain(next) else { return E_INVALIDARG }
+    for node in chain {
+        if node.kind == 4u32 {
+            if !valid(node.addr, 28u64, false) { return E_INVALIDARG }
+            let en = guest_rd_u64(node.addr + 16u64) ?? 0u64
+            let ec = guest_rd_u32(node.addr + 24u64) ?? 0u32
+            if validate_vk_extensions(en, ec).is_none() { return E_INVALIDARG }
+        }
+    }
+    let .Some(req_ext_count) = validate_vk_extensions(names, count) else { return E_INVALIDARG }
+    let instance = if inst_in != 0u64 {
+        if Wined3dExtHost.obj_retain(OBJ_VK_INSTANCE, inst_in) == 0u32 { return E_INVALIDARG }
+        inst_in
+    } else {
+        let created = Wined3dExtHost.vk_new_instance(create_in)
+        if created.hr < 0i32 || created.value == 0u64 { return E_FAIL }
+        created.value
+    }
+    let host_luid = Wined3dExtHost.adapter_gpu_info().luid
+    if req_ext_count != 0u64 || physical != 0u64 || (luid != 0u64 && luid != host_luid) {
+        let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, instance)
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    let iid_lo = if valid(iid_ptr, 16u64, false) { guest_rd_u64(iid_ptr) ?? IID_ID3D12DEVICE_LO } else { IID_ID3D12DEVICE_LO }
+    let iid_hi = if valid(iid_ptr, 16u64, false) { guest_rd_u64(iid_ptr + 8u64) ?? IID_ID3D12DEVICE_HI } else { IID_ID3D12DEVICE_HI }
+    let dev_res = Wined3dExtHost.d3d12_create_device(level, iid_lo, iid_hi, out != 0u64)
+    if out == 0u64 || dev_res.hr != S_OK {
+        let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, instance)
+        if out != 0u64 && dev_res.hr == E_NOINTERFACE { write_u64_checked(out, 0u64) }
+        return dev_res.hr
+    }
+    let dev = dev_res.value
+    if !Wined3dExtHost.d3d12_is_device(dev) {
+        if dev != 0u64 { let _ = Wined3dExtHost.com_release(dev) }
+        let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, instance)
+        return E_FAIL
+    }
+    if st.vk_device_links.lookup(dev) is .Some(old) {
+        let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, instance)
+        if old.instance != instance || old.parent != parent {
+            let _ = Wined3dExtHost.com_release(dev)
+            return DXGI_ERROR_UNSUPPORTED
+        }
+        guest_wr_u64(out, dev)
+        return S_OK
+    }
+    if parent != 0u64 { let _ = Wined3dExtHost.com_add_ref(parent) }
+    st.vk_device_links.insert(dev, VkDeviceLink { instance, parent })
+    guest_wr_u64(out, dev)
+    S_OK
+}
+
+/// Public cross-slice helper: release vkd3d owner link when a D3D12 device is destroyed.
+pub fn on_d3d12_device_destroyed(mut st: Wined3dExtState, device: u64) needs { Wined3dExtHost } {
+    if st.vk_device_links.remove(device) is .Some(link) {
+        if link.instance != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, link.instance) }
+        if link.parent != 0u64 { let _ = Wined3dExtHost.com_release(link.parent) }
+    }
+}
+
+priv fn lookup_device_owner(st: Wined3dExtState, device: u64) -> Option<VkDeviceLink> needs { Wined3dExtHost } {
+    if !Wined3dExtHost.d3d12_is_device(device) { return .None }
+    st.vk_device_links.lookup(device)
+}
+
+priv fn vkd3d_get_device_parent_impl(st: Wined3dExtState, device: u64) -> u64 needs { Wined3dExtHost } {
+    if lookup_device_owner(st, device) is .Some(l) { l.parent } else { 0u64 }
+}
+
+priv fn vkd3d_instance_from_device_impl(st: Wined3dExtState, device: u64) -> u64 needs { Wined3dExtHost } {
+    if lookup_device_owner(st, device) is .Some(l) { l.instance } else { 0u64 }
+}
+
+priv fn vkd3d_get_vk_device_impl(_st: Wined3dExtState, _device: u64) -> u64 { 0u64 }
+priv fn vkd3d_get_vk_physical_device_impl(_st: Wined3dExtState, _device: u64) -> u64 { 0u64 }
+
+priv fn vkd3d_create_image_resource_impl(
+    device: u64,
+    info: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(info, 88u64, false) { return E_INVALIDARG }
+    let kind = guest_rd_u32(info) ?? 0u32
+    let image = guest_rd_u64(info + 16u64) ?? 0u64
+    let dim = guest_rd_u32(info + 24u64) ?? 0u32
+    let width = guest_rd_u64(info + 40u64) ?? 0u64
+    let height = guest_rd_u32(info + 48u64) ?? 0u32
+    let depth = guest_rd_u16(info + 52u64) ?? 0u16
+    let mips = guest_rd_u16(info + 54u64) ?? 0u16
+    let format = guest_rd_u32(info + 56u64) ?? 0u32
+    let samples = guest_rd_u32(info + 60u64) ?? 0u32
+    let flags = guest_rd_u32(info + 80u64) ?? 0u32
+    if kind != 2u32 || !valid_out(out, 8u64) || image == 0u64 || (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || dim < 2u32 || dim > 4u32 || width == 0u64 || height == 0u32 || depth == 0u16
+        || (dim == 2u32 && height != 1u32)
+        || !is_pow2_u32(samples)
+        || (samples > 1u32 && (dim != 3u32 || mips > 1u16))
+        || format == 0u32
+    {
+        return E_INVALIDARG
+    }
+    if !Wined3dExtHost.d3d12_is_device(device) { return E_INVALIDARG }
+    if Wined3dExtHost.d3d12_is_device_removed(device) { return DXGI_ERROR_DEVICE_REMOVED }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+priv fn vkd3d_resource_incref_impl(resource: u64) -> u32 needs { Wined3dExtHost } {
+    if Wined3dExtHost.d3d12_is_resource(resource) { Wined3dExtHost.com_add_ref(resource) } else { 0u32 }
+}
+
+priv fn vkd3d_resource_decref_impl(resource: u64) -> u32 needs { Wined3dExtHost } {
+    if Wined3dExtHost.d3d12_is_resource(resource) { Wined3dExtHost.com_release(resource) } else { 0u32 }
+}
+
+priv fn vkd3d_get_vk_queue_family_index_impl(_queue: u64) -> u32 { VK_QUEUE_FAMILY_IGNORED }
+priv fn vkd3d_acquire_vk_queue_impl(_queue: u64) -> u64 { 0u64 }
+priv fn vkd3d_release_vk_queue_impl(_queue: u64) {}
+
+priv fn vkd3d_queue_signal_on_cpu_impl(
+    queue: u64,
+    fence: u64,
+    value: u64,
+) -> i32 needs { Wined3dExtHost } {
+    if !Wined3dExtHost.d3d12_is_queue(queue) || !Wined3dExtHost.d3d12_is_fence(fence) {
+        return E_INVALIDARG
+    }
+    Wined3dExtHost.d3d12_queue_signal_on_cpu(queue, fence, value)
+}

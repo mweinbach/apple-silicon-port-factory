@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/decoder.rs and private helper
+// crates/win32-rt/src/misc/wined3d/h264.rs.
+// Upstream: Wine 12 dlls/wined3d/decoder.c (Elizabeth Figura, LGPL-2.1-or-later)
+// and include/dxva.h (Michael Müller).
+// Copyright (C) Elizabeth Figura, Michael Müller, and the Wine project authors.
+
+/// DXVA H.264 SPS/PPS & AVCC access-unit packing and WineD3D video decoder
+/// (`9` exports). Actual hardware/VideoToolbox decoding delegates through
+/// `Wined3dExtHost.vt_h264_*` (default `.Unavailable`, fail-closed).
+namespace win32_wined3d_ext
+
+priv const H264_PARAMS: u64 = 1040u64
+priv const H264_MATRIX: u64 = 224u64
+priv const H264_CONTROL: u64 = 4096u64
+priv const H264_SHORT: u64 = 10u64
+priv const H264_LONG: u64 = 864u64
+
+// DXVA_ModeH264_VLD_NoFGT (DXVA_ModeH264_E).
+priv const GUID_DXVA_AVC: [u8; 16] = [
+    0x68u8, 0xBEu8, 0x81u8, 0x1Bu8, 0xC7u8, 0xA0u8, 0xD3u8, 0x11u8,
+    0xB9u8, 0x84u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x2Eu8, 0x73u8, 0xC5u8
+]
+
+// ---------------------------------------------------------------------------
+// Private H.264 bitstream synthesis (`h264.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct BitWriter {
+    bytes: Vec<u8>
+    count: u8
+}
+
+priv fn bw_new() -> BitWriter { BitWriter { bytes: [], count: 0u8 } }
+
+priv fn bw_bit(mut w: BitWriter, b: bool) {
+    if w.count == 0u8 { w.bytes.push(0u8) }
+    if b {
+        let last = w.bytes.len() - 1u64
+        w.bytes[last] = w.bytes[last] | (0x80u8 >> w.count)
+    }
+    w.count = (w.count + 1u8) & 7u8
+}
+
+priv fn bw_field(mut w: BitWriter, n: u32, v: u32) {
+    let i = n
+    while i > 0u32 {
+        i -= 1u32
+        bw_bit(mut w, ((v >> i) & 1u32) != 0u32)
+    }
+}
+
+priv fn bw_ue(mut w: BitWriter, v: u32) {
+    let code = v + 1u32
+    let n = 31u32 - std.u32.leading_zeros(code)
+    bw_field(mut w, n, 0u32)
+    bw_field(mut w, n + 1u32, code)
+}
+
+priv fn bw_se(mut w: BitWriter, v: i32) {
+    let u = abs_i32_to_u32(v) * 2u32 - (if v > 0i32 { 1u32 } else { 0u32 })
+    bw_ue(mut w, u)
+}
+
+priv fn bw_finish(mut w: BitWriter, header: u8) -> Vec<u8> {
+    bw_bit(mut w, true)
+    let nal: Vec<u8> = [header]
+    let zeroes = 0u32
+    for b in w.bytes {
+        if zeroes == 2u32 && b <= 3u8 {
+            nal.push(3u8)
+            zeroes = 0u32
+        }
+        nal.push(b)
+        zeroes = if b == 0u8 { zeroes + 1u32 } else { 0u32 }
+    }
+    nal
+}
+
+priv fn h264_read_ue(rbsp: [u8], mut bit_pos: u64) -> Option<u32> {
+    let total = rbsp.len() * 8u64
+    let n = 0u32
+    while true {
+        if bit_pos >= total { return .None }
+        let bit = (rbsp[bit_pos / 8u64] >> (7u64 - (bit_pos % 8u64)).to_u8()) & 1u8
+        bit_pos += 1u64
+        if bit != 0u8 { break }
+        n += 1u32
+        if n > 20u32 { return .None }
+    }
+    let code = 1u32
+    for _ in 0u32..n {
+        if bit_pos >= total { return .None }
+        let bit = (rbsp[bit_pos / 8u64] >> (7u64 - (bit_pos % 8u64)).to_u8()) & 1u8
+        bit_pos += 1u64
+        code = (code << 1u32) | bit.to_u32()
+    }
+    .Some(code - 1u32)
+}
+
+priv fn h264_slice_pps_id(nal: [u8]) -> Option<u32> {
+    if nal.is_empty() { return .None }
+    let ntype = nal[0] & 0x9Fu8
+    if ntype != 1u8 && ntype != 5u8 { return .None }
+    let rbsp: Vec<u8> = Vec.with_capacity(20u64)
+    let zeroes = 0u32
+    let limit = min_u64(nal.len(), 25u64)
+    for i in 1u64..limit {
+        let b = nal[i]
+        if zeroes == 2u32 && b == 3u8 {
+            zeroes = 0u32
+            continue
+        }
+        rbsp.push(b)
+        zeroes = if b == 0u8 { zeroes + 1u32 } else { 0u32 }
+    }
+    let bp = 0u64
+    if h264_read_ue(rbsp, mut bp).is_none() { return .None } // first_mb_in_slice
+    let .Some(stype) = h264_read_ue(rbsp, mut bp) else { return .None }
+    if stype > 9u32 { return .None }
+    let .Some(pps) = h264_read_ue(rbsp, mut bp) else { return .None }
+    if pps < 256u32 { .Some(pps) } else { .None }
+}
+
+priv struct H264AccessUnit {
+    pps_id: u32
+    au: Vec<u8>
+}
+
+priv fn h264_access_unit(stream: [u8], control: [u8], long: bool) -> Option<H264AccessUnit> {
+    let stride = if long { H264_LONG } else { H264_SHORT }
+    if control.is_empty() || control.len() > H264_CONTROL || (control.len() % stride) != 0u64 {
+        return .None
+    }
+    let dest: Vec<u8> = []
+    let has_id = false
+    let pps_id = 0u32
+    let prev_end = 0u64
+    let count = control.len() / stride
+    for s in 0u64..count {
+        let base = s * stride
+        let start = rd_u32_le_slice(control, base).to_u64()
+        let len = rd_u32_le_slice(control, base + 4u64).to_u64()
+        if start < prev_end || control[base + 8u64] != 0u8 || control[base + 9u64] != 0u8 {
+            return .None
+        }
+        let .Some(end) = checked_add64(start, len) else { return .None }
+        if end > stream.len() { return .None }
+        prev_end = end
+        let ns = start
+        let ne = end
+        if ne - ns >= 4u64 && stream[ns] == 0u8 && stream[ns + 1u64] == 0u8
+            && stream[ns + 2u64] == 0u8 && stream[ns + 3u64] == 1u8
+        {
+            ns += 4u64
+        } else if ne - ns >= 3u64 && stream[ns] == 0u8 && stream[ns + 1u64] == 0u8 && stream[ns + 2u64] == 1u8 {
+            ns += 3u64
+        }
+        while ne > ns && stream[ne - 1u64] == 0u8 { ne -= 1u64 }
+        let .Some(idx) = h264_slice_pps_id(stream[ns..ne]) else { return .None }
+        if has_id && pps_id != idx { return .None }
+        has_id = true
+        pps_id = idx
+        let nlen = ne - ns
+        if nlen > 0xFFFF_FFFFu64 { return .None }
+        push_u32_be(mut dest, nlen.to_u32())
+        push_bytes(mut dest, stream[ns..ne])
+    }
+    if !has_id { return .None }
+    .Some(H264AccessUnit { pps_id, au: move dest })
+}
+
+priv fn h264_level(frame: u32, refs: u8) -> Option<u32> {
+    let r = if refs == 0u8 { 1u32 } else { refs.to_u32() }
+    let .Some(dpb) = checked_mul32(frame, r) else { return .None }
+    let ids: [u32; 12] = [10u32, 11u32, 12u32, 21u32, 22u32, 31u32, 32u32, 40u32, 42u32, 50u32, 51u32, 60u32]
+    let fss: [u32; 12] = [99u32, 396u32, 396u32, 792u32, 1620u32, 3600u32, 5120u32, 8192u32, 8704u32, 22080u32, 36864u32, 139264u32]
+    let ns: [u32; 12] = [396u32, 900u32, 2376u32, 4752u32, 8100u32, 18000u32, 20480u32, 32768u32, 34816u32, 110400u32, 184320u32, 696320u32]
+    for i in 0u64..12u64 {
+        if frame <= fss[i] && dpb <= ns[i] { return .Some(ids[i]) }
+    }
+    .None
+}
+
+priv struct H264SpsPps {
+    sps: Vec<u8>
+    pps: Vec<u8>
+}
+
+priv fn h264_parameters(p: [u8], matrix: [u8], id: u32, width: u32, height: u32) -> Option<H264SpsPps> {
+    if p.len() != H264_PARAMS || matrix.len() != H264_MATRIX || id > 255u32
+        || width == 0u32 || height == 0u32 || ((width | height) & 1u32) != 0u32
+    {
+        return .None
+    }
+    let w = rd_u16_le_slice(p, 0u64).to_u32() + 1u32
+    let h = rd_u16_le_slice(p, 2u64).to_u32() + 1u32
+    let flags = rd_u16_le_slice(p, 6u64)
+    if w != div_ceil32(width, 16u32) || h != div_ceil32(height, 16u32)
+        || (flags & 0x1037u16) != 0x1010u16
+        || p[5] > 16u8 || p[8] != 0u8 || p[9] != 0u8 || p[171] != 0u8
+        || p[173] > 31u8 || p[174] > 31u8 || p[216] > 12u8
+        || (p[217] != 0u8 && p[217] != 2u8)
+        || p[218] > 12u8 || p[223] != 0u8 || (flags & 0x600u16) == 0x600u16
+    {
+        return .None
+    }
+    let .Some(mbs) = checked_mul32(w, h) else { return .None }
+    let .Some(lvl) = h264_level(mbs, p[5]) else { return .None }
+    let s = bw_new()
+    bw_field(mut s, 8u32, 100u32)
+    bw_field(mut s, 8u32, 0u32)
+    bw_field(mut s, 8u32, lvl)
+    bw_ue(mut s, 0u32)
+    bw_ue(mut s, 1u32)
+    bw_ue(mut s, 0u32)
+    bw_ue(mut s, 0u32)
+    bw_bit(mut s, false)
+    bw_bit(mut s, false)
+    bw_ue(mut s, p[216].to_u32())
+    bw_ue(mut s, p[217].to_u32())
+    if p[217] == 0u8 { bw_ue(mut s, p[218].to_u32()) }
+    bw_ue(mut s, p[5].to_u32())
+    bw_bit(mut s, true)
+    bw_ue(mut s, w - 1u32)
+    bw_ue(mut s, h - 1u32)
+    bw_bit(mut s, true)
+    bw_bit(mut s, p[220] != 0u8)
+    let crop = (w * 16u32 != width) || (h * 16u32 != height)
+    bw_bit(mut s, crop)
+    if crop {
+        bw_ue(mut s, 0u32)
+        bw_ue(mut s, (w * 16u32 - width) / 2u32)
+        bw_ue(mut s, 0u32)
+        bw_ue(mut s, (h * 16u32 - height) / 2u32)
+    }
+    bw_bit(mut s, false)
+
+    let t = bw_new()
+    bw_ue(mut t, id)
+    bw_ue(mut t, 0u32)
+    bw_bit(mut t, p[221] != 0u8)
+    bw_bit(mut t, p[222] != 0u8)
+    bw_ue(mut t, 0u32)
+    bw_ue(mut t, p[173].to_u32())
+    bw_ue(mut t, p[174].to_u32())
+    bw_bit(mut t, (flags & 0x100u16) != 0u16)
+    bw_field(mut t, 2u32, (flags >> 9u16).to_u32() & 3u32)
+    bw_se(mut t, u8_to_i32_signed(p[172]))
+    bw_se(mut t, u8_to_i32_signed(p[168]))
+    bw_se(mut t, u8_to_i32_signed(p[169]))
+    bw_bit(mut t, p[225] != 0u8)
+    bw_bit(mut t, (flags & 0x80u16) != 0u16)
+    bw_bit(mut t, p[226] != 0u8)
+    let large = (flags & 0x2000u16) != 0u16
+    bw_bit(mut t, large)
+    let tlen = if large { H264_MATRIX } else { 96u64 }
+    let custom = false
+    for i in 0u64..tlen { if matrix[i] != 16u8 { custom = true } }
+    bw_bit(mut t, custom)
+    if custom {
+        for i in 0u64..tlen { if matrix[i] == 0u8 { return .None } }
+        for blk in 0u64..6u64 {
+            bw_bit(mut t, true)
+            let last = 8u8
+            for j in 0u64..16u64 {
+                let v = matrix[blk * 16u64 + j]
+                let diff = u32_low_u8(std.u32.wrapping_sub(v.to_u32(), last.to_u32()))
+                bw_se(mut t, u8_to_i32_signed(diff))
+                last = v
+            }
+        }
+        if large {
+            for blk in 0u64..2u64 {
+                bw_bit(mut t, true)
+                let last = 8u8
+                for j in 0u64..64u64 {
+                    let v = matrix[96u64 + blk * 64u64 + j]
+                    let diff = u32_low_u8(std.u32.wrapping_sub(v.to_u32(), last.to_u32()))
+                    bw_se(mut t, u8_to_i32_signed(diff))
+                    last = v
+                }
+            }
+        }
+    }
+    bw_se(mut t, u8_to_i32_signed(p[170]))
+    .Some(H264SpsPps { sps: bw_finish(mut s, 0x67u8), pps: bw_finish(mut t, 0x68u8) })
+}
+
+// ---------------------------------------------------------------------------
+// Decoder exports (`decoder.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct DecoderEntry {
+    refs: u32
+    device: u64
+    width: u32
+    height: u32
+    format: u32
+    long_slices: bool
+    buffers: [u64; 4]
+    has_view: bool
+    view_handle: u64
+    view_info: ViewInfo
+    has_feedback: bool
+    feedback: [u8; 12]
+    codec_id: u64
+}
+
+priv fn wined3d_adapter_get_decode_profile_count_impl(
+    st: Wined3dExtState,
+    adapter: u64,
+) -> u32 needs { Wined3dExtHost } {
+    if is_adapter(st, adapter) && Wined3dExtHost.vt_h264_available() { 1u32 } else { 0u32 }
+}
+
+priv fn wined3d_adapter_get_decode_profile_impl(
+    st: Wined3dExtState,
+    adapter: u64,
+    index: u32,
+    profile: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(profile, 16u64) || index >= wined3d_adapter_get_decode_profile_count_impl(st, adapter) {
+        return E_INVALIDARG
+    }
+    let _ = guest_write_from(profile, GUID_DXVA_AVC)
+    S_OK
+}
+
+priv fn create_decoder_buffer(dev: u64, size: u32) -> Result<u64, i32> needs { Wined3dExtHost } {
+    let res = Wined3dExtHost.res_buffer_create(dev, size, 0u32, 0u32, 14u32)
+    if res.hr < 0i32 { return .Err(res.hr) }
+    if res.value == 0u64 || !Wined3dExtHost.is_resource(res.value) { return .Err(E_FAIL) }
+    .Ok(res.value)
+}
+
+priv fn wined3d_decoder_create_impl(
+    mut st: Wined3dExtState,
+    device: u64,
+    desc_ptr: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(desc_ptr, 32u64, false) || !valid_out(dst, 8u64) { return E_INVALIDARG }
+    let codec_guid: [u8; 16] = [0u8; 16]
+    if !guest_read_into(desc_ptr, mut codec_guid) { return E_INVALIDARG }
+    let width = guest_rd_u32(desc_ptr + 16u64) ?? 0u32
+    let height = guest_rd_u32(desc_ptr + 20u64) ?? 0u32
+    let format = guest_rd_u32(desc_ptr + 24u64) ?? 0u32
+    let long_flag = guest_rd_u8(desc_ptr + 28u64) ?? 0u8
+    if Wined3dExtHost.obj_retain(OBJ_DEVICE, device) == 0u32 { return E_INVALIDARG }
+    let adapter = Wined3dExtHost.device_adapter(device)
+    let guid_ok = true
+    for i in 0u64..16u64 { if codec_guid[i] != GUID_DXVA_AVC[i] { guid_ok = false } }
+    if !guid_ok
+        || wined3d_adapter_get_decode_profile_count_impl(st, adapter) == 0u32
+        || width == 0u32 || height == 0u32 || width > 8192u32 || height > 8192u32
+        || ((width | height) & 1u32) != 0u32
+        || long_flag > 1u8
+        || (format != 100u32 && format != FMT_NV12)
+    {
+        let _ = Wined3dExtHost.obj_release(OBJ_DEVICE, device)
+        return E_INVALIDARG
+    }
+    let sizes: [u32; 4] = [H264_PARAMS.to_u32(), H264_MATRIX.to_u32(), H264_CONTROL.to_u32(), width * height]
+    let bufs: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 {
+        match create_decoder_buffer(device, sizes[i]) {
+            .Ok(b) => bufs[i] = b
+            .Err(hr) => {
+                for j in 0u64..i { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, bufs[j]) }
+                let _ = Wined3dExtHost.obj_release(OBJ_DEVICE, device)
+                return hr
+            }
+        }
+    }
+    let cid = Wined3dExtHost.vt_h264_create()
+    let h = alloc_handle(mut st)
+    st.decoders.insert(h, DecoderEntry {
+        refs: 1u32
+        device
+        width
+        height
+        format
+        long_slices: long_flag != 0u8
+        buffers: bufs
+        has_view: false
+        view_handle: 0u64
+        view_info: ViewInfo {}
+        has_feedback: false
+        feedback: [0u8; 12]
+        codec_id: cid
+    })
+    guest_wr_u64(dst, h)
+    S_OK
+}
+
+priv fn wined3d_decoder_decref_impl(
+    mut st: Wined3dExtState,
+    decoder: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(d) = st.decoders.remove(decoder) else { return 0u32 }
+    d.refs -= 1u32
+    if d.refs != 0u32 {
+        let n = d.refs
+        st.decoders.insert(decoder, move d)
+        return n
+    }
+    enter_defer(mut st)
+    if d.codec_id != 0u64 { Wined3dExtHost.vt_h264_destroy(d.codec_id) }
+    if d.has_view && d.view_handle != 0u64 { let _ = view_release_kind(mut st, VIEW_DECODER, d.view_handle) }
+    for i in 0u64..4u64 {
+        if d.buffers[i] != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, d.buffers[i]) }
+    }
+    let _ = Wined3dExtHost.obj_release(OBJ_DEVICE, d.device)
+    leave_defer(mut st)
+    0u32
+}
+
+priv fn wined3d_decoder_get_buffer_impl(st: Wined3dExtState, decoder: u64, kind: u32) -> u64 {
+    let slot = match kind {
+        0u32 => 0u64
+        4u32 => 1u64
+        5u32 => 2u64
+        6u32 => 3u64
+        _ => return 0u64
+    }
+    if st.decoders.get_view(decoder) is .Some(d) { d.buffers[slot] } else { 0u64 }
+}
+
+priv fn wined3d_decoder_begin_frame_impl(
+    mut st: Wined3dExtState,
+    decoder: u64,
+    view: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if view_retain_kind(mut st, VIEW_DECODER, view) == 0u32 { return E_INVALIDARG }
+    let .Some(info) = view_info_for_kind(st, VIEW_DECODER, view) else {
+        let _ = view_release_kind(mut st, VIEW_DECODER, view)
+        return E_INVALIDARG
+    }
+    let r = Wined3dExtHost.res_info(info.resource)
+    let sub = Wined3dExtHost.res_sub_info(info.resource, info.sub)
+    if !r.valid || !sub.valid {
+        let _ = view_release_kind(mut st, VIEW_DECODER, view)
+        return E_INVALIDARG
+    }
+    let .Some(d) = st.decoders.remove(decoder) else {
+        let _ = view_release_kind(mut st, VIEW_DECODER, view)
+        return E_INVALIDARG
+    }
+    if d.has_view || info.device != d.device || r.format != d.format
+        || info.width != d.width || info.height != d.height
+    {
+        st.decoders.insert(decoder, move d)
+        let _ = view_release_kind(mut st, VIEW_DECODER, view)
+        return E_INVALIDARG
+    }
+    d.has_view = true
+    d.view_handle = view
+    d.view_info = info
+    st.decoders.insert(decoder, move d)
+    S_OK
+}
+
+priv fn wined3d_decoder_end_frame_impl(
+    mut st: Wined3dExtState,
+    decoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(d) = st.decoders.remove(decoder) else { return E_INVALIDARG }
+    if !d.has_view {
+        st.decoders.insert(decoder, move d)
+        return E_INVALIDARG
+    }
+    let vh = d.view_handle
+    d.has_view = false
+    d.view_handle = 0u64
+    d.view_info = ViewInfo {}
+    st.decoders.insert(decoder, move d)
+    let _ = view_release_kind(mut st, VIEW_DECODER, vh)
+    S_OK
+}
+
+priv fn read_decoder_buf(res: u64, size: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if size == 0u32 { return .Err(E_INVALIDARG) }
+    let sub = Wined3dExtHost.res_sub_info(res, 0u32)
+    if !sub.valid || sub.busy() || !sub_available(sub, false) || size > sub.size {
+        return .Err(E_INVALIDARG)
+    }
+    let buf = vec_zero_u8(size.to_u64())
+    if !guest_read_into(sub.addr, mut buf.items.slice_mut(0u64, size.to_u64())) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(buf)
+}
+
+priv fn wined3d_decoder_decode_impl(
+    mut st: Wined3dExtState,
+    decoder: u64,
+    size: u32,
+    control_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(d) = st.decoders.remove(decoder) else { return E_INVALIDARG }
+    let hr = decoder_decode_inner(mut st, mut d, size, control_size)
+    st.decoders.insert(decoder, move d)
+    hr
+}
+
+priv fn decoder_decode_inner(
+    mut st: Wined3dExtState,
+    mut d: DecoderEntry,
+    size: u32,
+    control_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !d.has_view { return E_INVALIDARG }
+    let target = Wined3dExtHost.res_sub_info(d.view_info.resource, d.view_info.sub)
+    if !target.valid { return E_INVALIDARG }
+    if target.busy() { return HR_SURFACE_BUSY }
+    let params = match read_decoder_buf(d.buffers[0], H264_PARAMS.to_u32()) { .Ok(v) => move v, .Err(e) => return e }
+    let matrix = match read_decoder_buf(d.buffers[1], H264_MATRIX.to_u32()) { .Ok(v) => move v, .Err(e) => return e }
+    let slices = match read_decoder_buf(d.buffers[2], control_size) { .Ok(v) => move v, .Err(e) => return e }
+    let stream = match read_decoder_buf(d.buffers[3], size) { .Ok(v) => move v, .Err(e) => return e }
+    let .Some(au) = h264_access_unit(stream, slices, d.long_slices) else { return E_INVALIDARG }
+    let .Some(sp) = h264_parameters(params, matrix, au.pps_id, d.width, d.height) else { return E_INVALIDARG }
+    let dec = Wined3dExtHost.vt_h264_decode_nv12(d.codec_id, sp.sps, sp.pps, au.au)
+    if dec.hr < 0i32 { return dec.hr }
+    if dec.width != d.view_info.width || dec.height != d.view_info.height || dec.nv12.is_empty() {
+        return E_FAIL
+    }
+    let .Some(tmp_va) = heap_dup_bytes(mut st, dec.nv12) else { return E_OUTOFMEMORY }
+    let r = Wined3dExtHost.res_info(d.view_info.resource)
+    let fl_opt: Option<FormatLayout> = if r.valid { format_layout(r.format) } else { .None }
+    let .Some(fl) = fl_opt else {
+        heap_free(mut st, tmp_va)
+        return E_INVALIDARG
+    }
+    let area: [u32; 6] = [0u32, 0u32, dec.width, dec.height, 0u32, 1u32]
+    let uhr = sub_upload(target, fl, area, tmp_va, dec.width, dec.nv12.len().to_u32(), true)
+    heap_free(mut st, tmp_va)
+    if uhr < 0i32 { return uhr }
+    Wined3dExtHost.res_mark(d.view_info.resource, d.view_info.sub, area)
+    let status: [u8; 12] = [0u8; 12]
+    status[0] = params[12]
+    status[1] = params[13]
+    status[2] = params[14]
+    status[3] = params[15]
+    status[4] = params[4]
+    status[5] = params[6] & 1u8
+    status[6] = 1u8
+    status[7] = 0xFFu8
+    status[10] = 0xFFu8
+    status[11] = 0xFFu8
+    let non_zero = status[0] != 0u8 || status[1] != 0u8 || status[2] != 0u8 || status[3] != 0u8
+    d.has_feedback = non_zero
+    if non_zero { d.feedback = status } else { d.feedback = [0u8; 12] }
+    S_OK
+}
+
+priv fn wined3d_decoder_extension_impl(
+    st: Wined3dExtState,
+    decoder: u64,
+    function: u32,
+    _input: u64,
+    _input_size: u32,
+    dst: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if function != 7u32 { return E_NOTIMPL }
+    if size < 12u32 || !valid_out(dst, 12u64) { return E_FAIL }
+    let .Some(d) = st.decoders.get_view(decoder) else { return E_FAIL }
+    if !d.has_feedback { return E_FAIL }
+    let _ = guest_write_from(dst, d.feedback)
+    S_OK
+}

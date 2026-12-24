@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/{lighting,vertices}.rs and
+// `mul_matrix` from crates/win32-rt/src/misc/wined3d/stateblock.rs.
+// Upstream: Wine 12 dlls/wined3d/{device,stateblock,utils}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// Fixed-function vertex transforms, material selection, lighting, vertex fog,
+/// vertex input decoding, and `wined3d_device_process_vertices` (`1` export).
+/// Matrices use D3D row-vector order packed row-major into `[f32; 16]`.
+namespace win32_wined3d_ext
+
+priv const MAX_VERTICES: u64 = 262_144u64
+
+// ---------------------------------------------------------------------------
+// Vector / matrix math (`lighting.rs` + `stateblock.rs::mul_matrix`)
+// ---------------------------------------------------------------------------
+
+priv fn mat_identity() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32
+        0.0f32, 1.0f32, 0.0f32, 0.0f32
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+        0.0f32, 0.0f32, 0.0f32, 1.0f32
+    ]
+}
+
+priv fn mat_from_bits(w: [u32; 16]) -> [f32; 16] {
+    let m: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        m[i] = std.f32.from_bits(w[i])
+    }
+    m
+}
+
+priv fn world_mat_at(words: [u32], index: u64) -> [f32; 16] {
+    let base = index * 16u64
+    if base + 16u64 > words.len() {
+        return mat_identity()
+    }
+    let m: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        m[i] = std.f32.from_bits(words[base + i])
+    }
+    m
+}
+
+priv fn rs_at(rs: [u32], index: u64) -> u32 {
+    if index < rs.len() { rs[index] } else { 0u32 }
+}
+
+priv fn v3_xyz(v: [f32; 4]) -> [f32; 3] {
+    [v[0], v[1], v[2]]
+}
+
+priv fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn v3_unit(v: [f32; 3]) -> [f32; 3] {
+    let n = std.f32.sqrt(v3_dot(v, v))
+    if n > 0.0f32 {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn mat_apply(v: [f32; 4], m: [f32; 16]) -> [f32; 4] {
+    [
+        v[0] * m[0] + v[1] * m[4] + v[2] * m[8] + v[3] * m[12]
+        v[0] * m[1] + v[1] * m[5] + v[2] * m[9] + v[3] * m[13]
+        v[0] * m[2] + v[1] * m[6] + v[2] * m[10] + v[3] * m[14]
+        v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + v[3] * m[15]
+    ]
+}
+
+priv fn mul_matrix(lhs: [f32; 16], rhs: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..4u64 {
+        let r = i * 4u64
+        for j in 0u64..4u64 {
+            out[r + j] = lhs[r] * rhs[j]
+                + lhs[r + 1u64] * rhs[4u64 + j]
+                + lhs[r + 2u64] * rhs[8u64 + j]
+                + lhs[r + 3u64] * rhs[12u64 + j]
+        }
+    }
+    out
+}
+
+priv fn mat_transpose(m: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            out[i * 4u64 + j] = m[j * 4u64 + i]
+        }
+    }
+    out
+}
+
+/// IEEE 754 `total_cmp` order key matching Rust `f32::total_cmp`.
+priv fn f32_total_key(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x).cast_signed()
+    let mask = ((bits >> 31i32).cast_unsigned() >> 1u32).cast_signed()
+    bits ^ mask
+}
+
+priv fn inverse_transpose(m: [f32; 16], legacy: bool) -> [f32; 16] {
+    let a = m
+    let b = mat_identity()
+    let n = if legacy { 3u64 } else { 4u64 }
+    for col in 0u64..n {
+        let pivot = col
+        let best = f32_total_key(std.f32.abs(a[col * 4u64 + col]))
+        for i in (col + 1u64)..n {
+            let key = f32_total_key(std.f32.abs(a[i * 4u64 + col]))
+            // Match `Iterator::max_by` tie-breaking toward the later index.
+            if key >= best {
+                best = key
+                pivot = i
+            }
+        }
+        let k = a[pivot * 4u64 + col]
+        if k == 0.0f32 {
+            return mat_transpose(m)
+        }
+        if pivot != col {
+            for j in 0u64..4u64 {
+                let ta = a[pivot * 4u64 + j]
+                a[pivot * 4u64 + j] = a[col * 4u64 + j]
+                a[col * 4u64 + j] = ta
+                let tb = b[pivot * 4u64 + j]
+                b[pivot * 4u64 + j] = b[col * 4u64 + j]
+                b[col * 4u64 + j] = tb
+            }
+        }
+        for j in 0u64..n {
+            a[col * 4u64 + j] = a[col * 4u64 + j] / k
+            b[col * 4u64 + j] = b[col * 4u64 + j] / k
+        }
+        for i in 0u64..n {
+            if i == col { continue }
+            let f = a[i * 4u64 + col]
+            for j in 0u64..n {
+                a[i * 4u64 + j] = a[i * 4u64 + j] - f * a[col * 4u64 + j]
+                b[i * 4u64 + j] = b[i * 4u64 + j] - f * b[col * 4u64 + j]
+            }
+        }
+    }
+    mat_transpose(b)
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-function lights & vertex lighting pipeline
+// ---------------------------------------------------------------------------
+
+priv struct LightEntry {
+    kind: u32
+    position: [f32; 3]
+    direction: [f32; 3]
+    ambient: [f32; 3]
+    diffuse: [f32; 3]
+    specular: [f32; 3]
+    range: f32
+    falloff: f32
+    attenuation: [f32; 3]
+    theta: f32
+    phi: f32
+}
+
+priv fn light_from_raw(raw: [u32; 26], view: [f32; 16]) -> LightEntry {
+    let a: [f32; 26] = [0.0f32; 26]
+    for i in 0u64..26u64 { a[i] = std.f32.from_bits(raw[i]) }
+    let kind = raw[0]
+    let pos = v3_xyz(mat_apply([a[13], a[14], a[15], 1.0f32], view))
+    let dir = v3_unit(v3_xyz(mat_apply([a[16], a[17], a[18], 0.0f32], view)))
+    let final_dir = if kind == 3u32 { [-dir[0], -dir[1], -dir[2]] } else { dir }
+    LightEntry {
+        kind
+        position: pos
+        direction: final_dir
+        ambient: [a[9], a[10], a[11]]
+        diffuse: [a[1], a[2], a[3]]
+        specular: [a[5], a[6], a[7]]
+        range: a[19]
+        falloff: a[20]
+        attenuation: [a[21], a[22], a[23]]
+        theta: std.f32.cos(a[24] * 0.5f32)
+        phi: std.f32.cos(a[25] * 0.5f32)
+    }
+}
+
+priv fn light_sort_rank(kind: u32) -> u32 {
+    match kind {
+        3u32 => 0u32
+        1u32 => 1u32
+        2u32 => 2u32
+        _ => 3u32
+    }
+}
+
+@derive(Copy, Default)
+priv struct Incident {
+    ok: bool = false
+    dir: [f32; 3] = [0.0f32; 3]
+    attenuation: f32 = 0.0f32
+}
+
+priv fn light_incident(l: LightEntry, eye: [f32; 3], legacy: bool) -> Incident {
+    if l.kind == 3u32 {
+        return Incident { ok: true, dir: l.direction, attenuation: 1.0f32 }
+    }
+    if l.kind == 4u32 {
+        return Incident { ok: true, dir: v3_unit(l.position), attenuation: 1.0f32 }
+    }
+    let delta = v3_sub(l.position, eye)
+    let distance = std.f32.sqrt(v3_dot(delta, delta))
+    if distance > l.range || (legacy && distance >= l.range) {
+        return Incident {}
+    }
+    let d = if legacy { (l.range - distance) / l.range } else { distance }
+    let k = v3_dot(l.attenuation, [1.0f32, d, d * d])
+    let dir = v3_unit(delta)
+    let cone = if l.kind != 2u32 {
+        1.0f32
+    } else {
+        let z = -v3_dot(dir, l.direction)
+        if z > l.theta {
+            1.0f32
+        } else if z <= l.phi {
+            0.0f32
+        } else {
+            std.f32.pow((z - l.phi) / (l.theta - l.phi), l.falloff)
+        }
+    }
+    Incident { ok: true, dir, attenuation: if legacy { cone * k } else { cone / k } }
+}
+
+priv struct VertexTransform {
+    modelview: [f32; 16]
+    normal: [f32; 16]
+    clip: [f32; 16]
+}
+
+priv struct LightingState {
+    rs: Vec<u32>
+    material: [f32; 17]
+    transforms: Vec<VertexTransform>
+    lights: Vec<LightEntry>
+    legacy: bool
+}
+
+priv fn lighting_new(
+    st: Wined3dExtState,
+    device: u64,
+    rs_in: [u32],
+    view_bits: [u32; 16],
+    proj_bits: [u32; 16],
+    world_bits: [u32],
+    mat_bits: [u32; 17],
+    lights_in: [HostLightData],
+) -> Result<LightingState, i32> needs { Wined3dExtHost } {
+    let root = Wined3dExtHost.device_root(device)
+    if root == 0u64 { return .Err(HR_INVALID) }
+    let .Some(rflags) = root_flags(st, root) else { return .Err(HR_INVALID) }
+    let legacy = (rflags & 0x100u32) != 0u32
+    let weights = rs_at(rs_in, 151u64)
+    if weights > 3u32 || (weights != 0u32 && rs_at(rs_in, 167u64) != 0u32) {
+        return .Err(HR_NOT_AVAILABLE)
+    }
+    let view = mat_from_bits(view_bits)
+    let proj = mat_from_bits(proj_bits)
+    let transforms: Vec<VertexTransform> = Vec.with_capacity(weights.to_u64() + 1u64)
+    for i in 0u64..(weights.to_u64() + 1u64) {
+        let world = world_mat_at(world_bits, i)
+        let mv = mul_matrix(world, view)
+        transforms.push(VertexTransform {
+            modelview: mv
+            normal: inverse_transpose(mv, legacy)
+            clip: mul_matrix(mv, proj)
+        })
+    }
+    // Stable rank sort matching `lights.sort_by_key(...)`.
+    let lights: Vec<LightEntry> = Vec.with_capacity(lights_in.len())
+    for rank in 0u32..4u32 {
+        for i in 0u64..lights_in.len() {
+            if light_sort_rank(lights_in[i].words[0]) == rank {
+                lights.push(light_from_raw(lights_in[i].words, view))
+            }
+        }
+    }
+    let rs: Vec<u32> = Vec.with_capacity(rs_in.len())
+    for i in 0u64..rs_in.len() { rs.push(rs_in[i]) }
+    let material: [f32; 17] = [0.0f32; 17]
+    for i in 0u64..17u64 { material[i] = std.f32.from_bits(mat_bits[i]) }
+    .Ok(LightingState { rs: move rs, material, transforms: move transforms, lights: move lights, legacy })
+}
+
+priv fn pick_material(
+    ls: LightingState,
+    inp: VertexInput,
+    offset: u64,
+    source_rs: u64,
+) -> [f32; 4] {
+    if rs_at(ls.rs, 141u64) != 0u32 {
+        let src = rs_at(ls.rs, source_rs)
+        if src == 1u32 && inp.has_diffuse { return inp.diffuse }
+        if src == 2u32 && inp.has_specular { return inp.specular }
+    }
+    [
+        ls.material[offset]
+        ls.material[offset + 1u64]
+        ls.material[offset + 2u64]
+        ls.material[offset + 3u64]
+    ]
+}
+
+priv fn lighting_process(ls: LightingState, inp: VertexInput) -> Result<VertexOutput, i32> {
+    let position: [f32; 4] = [inp.position[0], inp.position[1], inp.position[2], 1.0f32]
+    let clip: [f32; 4] = [0.0f32; 4]
+    let camera: [f32; 4] = [0.0f32; 4]
+    let normal: [f32; 3] = [0.0f32; 3]
+    let remaining = 1.0f32
+    let tlen = ls.transforms.len()
+    for i in 0u64..tlen {
+        let weight = if i + 1u64 == tlen {
+            remaining
+        } else {
+            if !inp.has_weights { return .Err(HR_INVALID) }
+            let w = inp.weights[i]
+            remaining = remaining - w
+            w
+        }
+        let eye_v = mat_apply(position, ls.transforms[i].modelview)
+        let pos_v = mat_apply(position, ls.transforms[i].clip)
+        for j in 0u64..4u64 {
+            clip[j] = clip[j] + weight * pos_v[j]
+            camera[j] = camera[j] + weight * eye_v[j]
+        }
+        if inp.has_normal {
+            let nv: [f32; 4] = [inp.normal[0], inp.normal[1], inp.normal[2], 0.0f32]
+            let n_out = mat_apply(nv, ls.transforms[i].normal)
+            for j in 0u64..3u64 {
+                normal[j] = normal[j] + weight * n_out[j]
+            }
+        }
+    }
+    let eye: [f32; 3] = [camera[0] / camera[3], camera[1] / camera[3], camera[2] / camera[3]]
+    let lit = rs_at(ls.rs, 137u64) != 0u32
+    let diffuse = if inp.has_diffuse { inp.diffuse } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    let specular = if inp.has_specular { inp.specular } else { [0.0f32; 4] }
+    if lit {
+        if rs_at(ls.rs, 143u64) != 0u32 {
+            normal = v3_unit(normal)
+        }
+        let rs29 = rs_at(ls.rs, 29u64)
+        let rs141 = rs_at(ls.rs, 141u64)
+        let md = pick_material(ls, inp, 0u64, 145u64)
+        let ma = pick_material(ls, inp, 4u64, 147u64)
+        let ms = if rs29 == 0u32 && (rs141 == 0u32 || rs_at(ls.rs, 146u64) == 0u32) {
+            [0.0f32; 4]
+        } else {
+            pick_material(ls, inp, 8u64, 146u64)
+        }
+        let me = pick_material(ls, inp, 12u64, 148u64)
+        let power = if rs29 != 0u32 { ls.material[16] } else { 0.0f32 }
+        let amb_word = rs_at(ls.rs, 139u64)
+        let ambient: [f32; 3] = [
+            ((amb_word >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+            ((amb_word >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+            (amb_word & 0xFFu32).to_f32() / 255.0f32
+        ]
+        let diffuse_sum: [f32; 3] = [0.0f32; 3]
+        let specular_sum: [f32; 3] = [0.0f32; 3]
+        let viewer = if rs_at(ls.rs, 142u64) != 0u32 { v3_unit(eye) } else { [0.0f32, 0.0f32, 1.0f32] }
+        for li in 0u64..ls.lights.len() {
+            let inc = light_incident(ls.lights[li], eye, ls.legacy)
+            if !inc.ok { continue }
+            let lambert = clamp_f32(v3_dot(inc.dir, normal), 0.0f32, 1.0f32)
+            let h = v3_dot(v3_unit(v3_sub(inc.dir, viewer)), normal)
+            let highlight = if lambert > 0.0f32 && h > 0.0f32 && (!ls.legacy || power > 0.0f32) {
+                std.f32.pow(h, power)
+            } else {
+                0.0f32
+            }
+            for i in 0u64..3u64 {
+                ambient[i] = ambient[i] + ls.lights[li].ambient[i] * inc.attenuation
+                diffuse_sum[i] = diffuse_sum[i] + ls.lights[li].diffuse[i] * lambert * inc.attenuation
+                specular_sum[i] = specular_sum[i] + ls.lights[li].specular[i] * highlight * inc.attenuation
+            }
+        }
+        for i in 0u64..3u64 {
+            diffuse[i] = ambient[i] * ma[i] + diffuse_sum[i] * md[i] + me[i]
+            specular[i] = specular_sum[i] * ms[i]
+        }
+        diffuse[3] = md[3]
+        specular[3] = if ls.legacy { 0.0f32 } else { ms[3] }
+    }
+    let fog = if rs_at(ls.rs, 48u64) != 0u32 {
+        std.f32.sqrt(v3_dot(eye, eye))
+    } else {
+        std.f32.abs(eye[2])
+    }
+    let fstart = std.f32.from_bits(rs_at(ls.rs, 36u64))
+    let fend = std.f32.from_bits(rs_at(ls.rs, 37u64))
+    let fdensity = std.f32.from_bits(rs_at(ls.rs, 38u64))
+    specular[3] = match rs_at(ls.rs, 140u64) {
+        1u32 => std.f32.exp(-fog * fdensity)
+        2u32 => std.f32.exp(-fog * fog * fdensity * fdensity)
+        3u32 => (fend - fog) / (fend - fstart)
+        _ => specular[3]
+    }
+    .Ok(VertexOutput {
+        clip
+        diffuse: [
+            clamp_f32(diffuse[0], 0.0f32, 1.0f32)
+            clamp_f32(diffuse[1], 0.0f32, 1.0f32)
+            clamp_f32(diffuse[2], 0.0f32, 1.0f32)
+            clamp_f32(diffuse[3], 0.0f32, 1.0f32)
+        ]
+        specular: [
+            clamp_f32(specular[0], 0.0f32, 1.0f32)
+            clamp_f32(specular[1], 0.0f32, 1.0f32)
+            clamp_f32(specular[2], 0.0f32, 1.0f32)
+            clamp_f32(specular[3], 0.0f32, 1.0f32)
+        ]
+    })
+}
+
+@derive(Copy, Default)
+priv struct VertexOutput {
+    clip: [f32; 4] = [0.0f32; 4]
+    diffuse: [f32; 4] = [0.0f32; 4]
+    specular: [f32; 4] = [0.0f32; 4]
+}
+
+priv fn viewport_from_host(v: HostViewport) -> [f32; 6] {
+    [
+        std.f32.from_bits(v.x)
+        std.f32.from_bits(v.y)
+        std.f32.from_bits(v.w)
+        std.f32.from_bits(v.h)
+        std.f32.from_bits(v.min_z)
+        std.f32.from_bits(v.max_z)
+    ]
+}
+
+priv fn viewport_transform(clip: [f32; 4], vp: [f32; 6]) -> [f32; 4] {
+    let x = clip[0]
+    let y = clip[1]
+    let z = clip[2]
+    let w = clip[3]
+    let left = vp[0]
+    let top = vp[1]
+    let width = vp[2]
+    let height = vp[3]
+    let vmin = vp[4]
+    let vmax = vp[5]
+    let span = std.f32.max(vmax, vmin + 0.001f32) - vmin
+    [
+        (x / w) * width * 0.5f32 + (left + width * 0.5f32)
+        (-y / w) * height * 0.5f32 + (top + height * 0.5f32)
+        (z / w) * span + vmin
+        1.0f32 / w
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Vertex input decoding & `wined3d_device_process_vertices` (`vertices.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Default)
+priv struct VertexInput {
+    position: [f32; 4] = [0.0f32; 4]
+    transformed: bool = false
+    has_weights: bool = false
+    weights: [f32; 4] = [0.0f32; 4]
+    has_normal: bool = false
+    normal: [f32; 4] = [0.0f32; 4]
+    has_diffuse: bool = false
+    diffuse: [f32; 4] = [0.0f32; 4]
+    has_specular: bool = false
+    specular: [f32; 4] = [0.0f32; 4]
+    tex_set: [bool; 8] = [false; 8]
+    tex: [[f32; 4]; 8] = [[0.0f32; 4]; 8]
+    has_size: bool = false
+    size: [f32; 4] = [0.0f32; 4]
+}
+
+priv fn elem_usage(e: [u32; 7]) -> (u32, u32) {
+    ((e[6] >> 8u32) & 255u32, (e[6] >> 16u32) & 255u32)
+}
+
+priv fn has_position_elem(elements: [[u32; 7]]) -> bool {
+    for i in 0u64..elements.len() {
+        let u = elem_usage(elements[i])
+        if (u.0 == 0u32 || u.0 == 9u32) && u.1 == 0u32 { return true }
+    }
+    false
+}
+
+priv fn vertex_input_put(mut vi: VertexInput, e: [u32; 7], v: [f32; 4]) {
+    let u = elem_usage(e)
+    if (u.0 == 0u32 || u.0 == 9u32) && u.1 == 0u32 {
+        vi.position = v
+        vi.transformed = u.0 == 9u32
+    } else if u.0 == 1u32 && u.1 == 0u32 {
+        vi.has_weights = true
+        vi.weights = v
+    } else if u.0 == 3u32 && u.1 == 0u32 {
+        vi.has_normal = true
+        vi.normal = v
+    } else if u.0 == 4u32 && u.1 == 0u32 {
+        vi.has_size = true
+        vi.size = v
+    } else if u.0 == 5u32 && u.1 < 8u32 {
+        vi.tex_set[u.1.to_u64()] = true
+        vi.tex[u.1.to_u64()] = v
+    } else if u.0 == 10u32 && u.1 == 0u32 {
+        vi.has_diffuse = true
+        vi.diffuse = v
+    } else if u.0 == 10u32 && u.1 == 1u32 {
+        vi.has_specular = true
+        vi.specular = v
+    }
+}
+
+priv fn vertex_input_passthrough(vi: VertexInput) -> VertexOutput {
+    VertexOutput {
+        clip: vi.position
+        diffuse: if vi.has_diffuse { vi.diffuse } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+        specular: if vi.has_specular { vi.specular } else { [0.0f32; 4] }
+    }
+}
+
+priv fn vertex_input_attr(
+    vi: VertexInput,
+    out: VertexOutput,
+    position: [f32; 4],
+    u0: u32,
+    u1: u32,
+) -> Option<[f32; 4]> {
+    if (u0 == 0u32 || u0 == 9u32) && u1 == 0u32 { return .Some(position) }
+    if u0 == 3u32 && u1 == 0u32 { return if vi.has_normal { .Some(vi.normal) } else { .None } }
+    if u0 == 4u32 && u1 == 0u32 { return if vi.has_size { .Some(vi.size) } else { .None } }
+    if u0 == 5u32 && u1 < 8u32 {
+        let idx = u1.to_u64()
+        return if vi.tex_set[idx] { .Some(vi.tex[idx]) } else { .None }
+    }
+    if u0 == 10u32 && u1 == 0u32 { return .Some(out.diffuse) }
+    if u0 == 10u32 && u1 == 1u32 { return .Some(out.specular) }
+    .None
+}
+
+priv fn read_buffer_u32s(
+    device: u64,
+    buffer: u64,
+    offset: u32,
+    count: u64,
+) -> Result<[u32; 5], i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if count > 5u64 { return .Err(HR_INVALID) }
+    let r = Wined3dExtHost.res_info(buffer)
+    if !r.valid || r.device != device || r.is_texture() { return .Err(HR_INVALID) }
+    let s = Wined3dExtHost.res_sub_info(buffer, 0u32)
+    let .Some(bytes) = checked_mul64(count, 4u64) else { return .Err(HR_INVALID) }
+    let .Some(end) = checked_add64(offset.to_u64(), bytes) else { return .Err(HR_INVALID) }
+    if !s.valid || s.busy() || !sub_available(s, false) || end > s.size.to_u64() {
+        return .Err(HR_INVALID)
+    }
+    let out: [u32; 5] = [0u32; 5]
+    for i in 0u64..count {
+        out[i] = guest_rd_u32(s.addr + offset.to_u64() + i * 4u64) ?? 0u32
+    }
+    .Ok(out)
+}
+
+priv fn input_vertices(
+    st: Wined3dExtState,
+    device: u64,
+    decl: u64,
+    streams: [HostStream],
+    indices: [u32],
+) -> Result<Vec<VertexInput>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(d) = st.decls.get_view(decl) else { return .Err(HR_INVALID) }
+    if d.device != device { return .Err(HR_INVALID) }
+    if !has_position_elem(d.elements) { return .Err(HR_INVALID) }
+    if indices.len() > MAX_VERTICES { return .Err(E_OUTOFMEMORY) }
+    let vertices: Vec<VertexInput> = Vec.with_capacity(indices.len())
+    for _ in 0u64..indices.len() { vertices.push(VertexInput {}) }
+    for ei in 0u64..d.elements.len() {
+        let e = d.elements[ei]
+        let sidx = e[1].to_u64()
+        let channel = if sidx < streams.len() { streams[sidx] } else { HostStream {} }
+        if e[4] != 0u32 || channel.flags != 0u32 || (e[6] & 255u32) != 0u32 {
+            return .Err(HR_NOT_AVAILABLE)
+        }
+        let .Some(codec) = codec_new(e[0]) else { return .Err(HR_NOT_AVAILABLE) }
+        let base = channel.offset.to_u64() + e[2].to_u64()
+        let r = Wined3dExtHost.res_info(channel.buffer)
+        if !r.valid || r.device != device || r.is_texture() { return .Err(HR_INVALID) }
+        let s = Wined3dExtHost.res_sub_info(channel.buffer, 0u32)
+        if !s.valid || s.busy() || !sub_available(s, false) || base + codec.size > s.size.to_u64() {
+            return .Err(HR_INVALID)
+        }
+        let remaining = s.size.to_u64() - base - codec.size
+        for vi in 0u64..indices.len() {
+            let advance = indices[vi].to_u64() * channel.stride.to_u64()
+            if advance > remaining { return .Err(HR_INVALID) }
+            let raw = load_texel(s.addr + base + advance, codec.size)
+            vertex_input_put(mut vertices[vi], e, codec_decode(codec, raw))
+        }
+    }
+    .Ok(vertices)
+}
+
+@derive(Copy, Default)
+priv struct OutputChannel {
+    offset: u64 = 0u64
+    codec: Codec = Codec {}
+    u0: u32 = 0u32
+    u1: u32 = 0u32
+}
+
+priv fn wined3d_device_process_vertices_impl(
+    st: Wined3dExtState,
+    device: u64,
+    block: u64,
+    src_idx: u32,
+    dst_idx: u32,
+    count: u32,
+    dest: u64,
+    decl: u64,
+    flags: u32,
+    fvf: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let snap = Wined3dExtHost.block_snapshot(block, device)
+    if !snap.valid { return HR_INVALID }
+    let fvf_pos = fvf & 0x400Eu32
+    if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || !resource_for(device, dest, .Some(false))
+        || (decl == 0u64 && fvf_pos != 2u32 && fvf_pos != 4u32)
+    {
+        return HR_INVALID
+    }
+    let elements: Vec<[u32; 7]> = if decl != 0u64 {
+        let .Some(d) = st.decls.get_view(decl) else { return HR_INVALID }
+        if d.device != device { return HR_INVALID }
+        let saved = d.elements.clone()
+        Wined3dExtHost.device_apply_stateblock(device, block)
+        if fvf == 0u32 {
+            move saved
+        } else {
+            let .Some(fe) = fvf_elements(fvf) else { return HR_INVALID }
+            move fe
+        }
+    } else {
+        let .Some(fe) = fvf_elements(fvf) else { return HR_INVALID }
+        move fe
+    }
+    if !has_position_elem(elements) { return HR_INVALID }
+    let stride = 0u64
+    let channels: Vec<OutputChannel> = Vec.with_capacity(elements.len())
+    for i in 0u64..elements.len() {
+        let e = elements[i]
+        let u = elem_usage(e)
+        let usage_ok = ((u.0 == 0u32 || u.0 == 3u32 || u.0 == 4u32 || u.0 == 9u32) && u.1 == 0u32)
+            || (u.0 == 10u32 && (u.1 == 0u32 || u.1 == 1u32))
+            || (u.0 == 5u32 && u.1 <= 7u32)
+        if e[1] != 0u32 || e[4] != 0u32 || !usage_ok {
+            return HR_NOT_AVAILABLE
+        }
+        let .Some(codec) = codec_new(e[0]) else { return HR_NOT_AVAILABLE }
+        stride = max_u64(stride, e[2].to_u64() + codec.size)
+        channels.push(OutputChannel { offset: e[2].to_u64(), codec, u0: u.0, u1: u.1 })
+    }
+    let .Some(end32) = checked_add32(dst_idx, count) else { return HR_INVALID }
+    let .Some(bytes) = checked_mul64(end32.to_u64(), stride) else { return HR_INVALID }
+    if bytes > 0xFFFF_FFFFu64 || count.to_u64() > MAX_VERTICES { return HR_INVALID }
+    let dsub0 = Wined3dExtHost.res_sub_info(dest, 0u32)
+    if !dsub0.valid || bytes > dsub0.size.to_u64() { return HR_INVALID }
+    if count == 0u32 { return S_OK }
+    let ctx = Wined3dExtHost.device_immediate_context(device)
+    let vp_host = if ctx != 0u64 {
+        let p = Wined3dExtHost.ctx_pipeline_snapshot(ctx)
+        if p.valid && !p.viewports.is_empty() { p.viewports[0] } else { snap.viewport }
+    } else {
+        snap.viewport
+    }
+    let vp = viewport_from_host(vp_host)
+    let .Some(src_end) = checked_add32(src_idx, count) else { return HR_INVALID }
+    let indices: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for idx in src_idx..src_end { indices.push(idx) }
+    let inputs = match input_vertices(st, device, snap.declaration, snap.streams, indices) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let light = match lighting_new(
+        st,
+        device,
+        snap.rs,
+        snap.view_mat,
+        snap.proj_mat,
+        snap.world_mats,
+        snap.material,
+        snap.lights,
+    ) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let outputs: Vec<VertexOutput> = Vec.with_capacity(inputs.len())
+    for i in 0u64..inputs.len() {
+        match lighting_process(light, inputs[i]) {
+            .Ok(o) => outputs.push(o)
+            .Err(hr) => return hr
+        }
+    }
+    let s = Wined3dExtHost.res_sub_info(dest, 0u32)
+    if !s.valid || s.busy() || !sub_available(s, true) || bytes > s.size.to_u64() {
+        return HR_INVALID
+    }
+    let start = dst_idx.to_u64() * stride
+    for i in 0u64..inputs.len() {
+        let pos = viewport_transform(outputs[i].clip, vp)
+        let base = s.addr + start + i * stride
+        for ci in 0u64..channels.len() {
+            let ch = channels[ci]
+            if (flags & 1u32) != 0u32 && ch.u0 >= 3u32 && ch.u0 <= 5u32 { continue }
+            if vertex_input_attr(inputs[i], outputs[i], pos, ch.u0, ch.u1) is .Some(val) {
+                store_texel(base + ch.offset, ch.codec.size, codec_encode(ch.codec, val))
+            }
+        }
+    }
+    Wined3dExtHost.res_mark(dest, 0u32, [start.to_u32(), 0u32, bytes.to_u32(), 1u32, 0u32, 1u32])
+    S_OK
+}

@@ -1,0 +1,1129 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/compute.rs (lines 1471-3173).
+// Upstream: Wine 12 include/wine/wined3d.h and dlls/wined3d/{cs,device}.c
+// (LGPL-2.1-or-later). Copyright (C) the Wine project authors.
+
+/// SM4/SM5 compute thread/threadgroup interpreter, uniform barrier scheduling,
+/// and direct/indirect dispatch entry points (`2` exports).
+namespace win32_wined3d_ext
+
+priv struct TgsmBuf {
+    has_stride: bool
+    stride: u64
+    bytes: Vec<u8>
+}
+
+priv struct ExecEnv {
+    cb_idx: Map<u32, u64>
+    cbs: Vec<Vec<u8>>
+    srv_idx: Map<u32, u64>
+    srvs: Vec<StagedView>
+    uav_idx: Map<u32, u64>
+    uavs: Vec<StagedView>
+    tgsm_idx: Map<u32, u64>
+    tgsm: Vec<TgsmBuf>
+}
+
+@derive(Copy, Default, Eq)
+priv struct ComputeBlock {
+    is_loop: bool = false
+    start: u64 = 0u64
+    end: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct CallFrame {
+    ret_pc: u64 = 0u64
+    saved_blocks: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv enum StepOutcome {
+    Done
+    Barrier(u64)
+}
+
+priv struct ComputeThread {
+    temps: Vec<[u32; 4]>
+    x_temps: Vec<Vec<[u32; 4]>>
+    dispatch_id: [u32; 4]
+    group_id: [u32; 4]
+    thread_id: [u32; 4]
+    flat_id: u32
+    pc: u64
+    call_stack: Vec<CallFrame>
+    blocks: Vec<ComputeBlock>
+    steps: u64
+}
+
+priv fn thread_new(prog: ComputeProgram, group_id: [u32; 3], thread_id: [u32; 3]) -> ComputeThread {
+    let x_temps: Vec<Vec<[u32; 4]>> = Vec.with_capacity(prog.x_temp_lens.len())
+    for i in 0u64..prog.x_temp_lens.len() {
+        x_temps.push(vec_zero_u32x4(prog.x_temp_lens[i]))
+    }
+    let dispatch_id: [u32; 4] = [
+        group_id[0] * prog.group[0] + thread_id[0]
+        group_id[1] * prog.group[1] + thread_id[1]
+        group_id[2] * prog.group[2] + thread_id[2]
+        0u32
+    ]
+    let flat_id = thread_id[2] * prog.group[0] * prog.group[1] + thread_id[1] * prog.group[0] + thread_id[0]
+    let tcount = max_u64(prog.temps, 1u64)
+    ComputeThread {
+        temps: vec_zero_u32x4(tcount)
+        x_temps: move x_temps
+        dispatch_id
+        group_id: [group_id[0], group_id[1], group_id[2], 0u32]
+        thread_id: [thread_id[0], thread_id[1], thread_id[2], 0u32]
+        flat_id
+        pc: 0u64
+        call_stack: []
+        blocks: []
+        steps: 0u64
+    }
+}
+
+priv fn swizzle4(v: [u32; 4], sw: [u8; 4]) -> [u32; 4] {
+    [v[sw[0].to_u64()], v[sw[1].to_u64()], v[sw[2].to_u64()], v[sw[3].to_u64()]]
+}
+
+priv fn th_resolve_idx(th: ComputeThread, prog: ComputeProgram, env: ExecEnv, idx: Sm5RegIndex) -> u32 {
+    if !idx.is_rel { return idx.imm_val }
+    let v = th_read_src_u32(th, prog, env, idx.addr_op)[0]
+    let off = if idx.has_offset { idx.imm_val } else { 0u32 }
+    std.u32.wrapping_add(v, off)
+}
+
+priv fn th_read_base(th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32) -> [u32; 4] {
+    let opnd = prog.arena[op_id.to_u64()]
+    match opnd.reg_type {
+        RT_IMMCONST => {
+            if opnd.imm_u32.len() == 1u64 {
+                let v = opnd.imm_u32[0]
+                [v, v, v, v]
+            } else if opnd.imm_u32.len() >= 4u64 {
+                [opnd.imm_u32[0], opnd.imm_u32[1], opnd.imm_u32[2], opnd.imm_u32[3]]
+            } else {
+                [0u32; 4]
+            }
+        }
+        RT_TEMP => {
+            let r = if opnd.indices.is_empty() { 0u64 } else { th_resolve_idx(th, prog, env, opnd.indices[0]).to_u64() }
+            if r < th.temps.len() { th.temps[r] } else { [0u32; 4] }
+        }
+        RT_INDEXABLE_TEMP => {
+            let id = if opnd.indices.is_empty() { 0u32 } else { th_resolve_idx(th, prog, env, opnd.indices[0]) }
+            let elem = if opnd.indices.len() < 2u64 { 0u64 } else { th_resolve_idx(th, prog, env, opnd.indices[1]).to_u64() }
+            let .Some(xi) = prog.x_temp_idx.lookup(id) else { return [0u32; 4] }
+            if elem < th.x_temps[xi].len() { th.x_temps[xi][elem] } else { [0u32; 4] }
+        }
+        RT_CONSTBUFFER => {
+            let slot = if opnd.indices.is_empty() { 0u32 } else { th_resolve_idx(th, prog, env, opnd.indices[0]) }
+            let vidx = if opnd.indices.len() < 2u64 { 0u32 } else { th_resolve_idx(th, prog, env, opnd.indices[1]) }
+            let .Some(ci) = env.cb_idx.lookup(slot) else { return [0u32; 4] }
+            let .Some(off) = checked_mul64(vidx.to_u64(), 16u64) else { return [0u32; 4] }
+            let out: [u32; 4] = [0u32; 4]
+            for l in 0u64..4u64 {
+                if checked_add64(off, l * 4u64) is .Some(o) {
+                    if checked_add64(o, 4u64) is .Some(e) && e <= env.cbs[ci].len() {
+                        out[l] = rd_u32_le_slice(env.cbs[ci], o)
+                    }
+                }
+            }
+            out
+        }
+        RT_IMMCONSTBUFFER => {
+            let idx = if opnd.indices.is_empty() { 0u64 } else { th_resolve_idx(th, prog, env, opnd.indices[0]).to_u64() }
+            if idx < prog.icb.len() { prog.icb[idx] } else { [0u32; 4] }
+        }
+        RT_THREAD_ID => th.dispatch_id
+        RT_THREAD_GROUP_ID => th.group_id
+        RT_THREAD_ID_IN_GROUP => th.thread_id
+        RT_THREAD_ID_IN_GROUP_FLATTENED => [th.flat_id, 0u32, 0u32, 0u32]
+        _ => [0u32; 4]
+    }
+}
+
+priv fn th_read_src_u32(th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32) -> [u32; 4] {
+    let opnd = prog.arena[op_id.to_u64()]
+    let out = swizzle4(th_read_base(th, prog, env, op_id), sm5_op_swizzle4(opnd))
+    if opnd.src_mod == 1u32 {
+        for i in 0u64..4u64 { out[i] = std.u32.wrapping_neg(out[i]) }
+    } else if opnd.src_mod == 2u32 {
+        for i in 0u64..4u64 { out[i] = abs_i32_to_u32(out[i].cast_signed()) }
+    } else if opnd.src_mod == 3u32 {
+        for i in 0u64..4u64 { out[i] = std.u32.wrapping_neg(abs_i32_to_u32(out[i].cast_signed())) }
+    }
+    out
+}
+
+priv fn th_read_src_f32(th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32) -> [f32; 4] {
+    let opnd = prog.arena[op_id.to_u64()]
+    let raw = swizzle4(th_read_base(th, prog, env, op_id), sm5_op_swizzle4(opnd))
+    let out: [f32; 4] = [
+        std.f32.from_bits(raw[0])
+        std.f32.from_bits(raw[1])
+        std.f32.from_bits(raw[2])
+        std.f32.from_bits(raw[3])
+    ]
+    if opnd.src_mod == 1u32 {
+        for i in 0u64..4u64 { out[i] = -out[i] }
+    } else if opnd.src_mod == 2u32 {
+        for i in 0u64..4u64 { out[i] = std.f32.abs(out[i]) }
+    } else if opnd.src_mod == 3u32 {
+        for i in 0u64..4u64 { out[i] = -std.f32.abs(out[i]) }
+    }
+    out
+}
+
+priv fn th_read_src_raw_fmod(th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32) -> [u32; 4] {
+    let opnd = prog.arena[op_id.to_u64()]
+    if opnd.src_mod != 0u32 {
+        let f = th_read_src_f32(th, prog, env, op_id)
+        [std.f32.to_bits(f[0]), std.f32.to_bits(f[1]), std.f32.to_bits(f[2]), std.f32.to_bits(f[3])]
+    } else {
+        swizzle4(th_read_base(th, prog, env, op_id), sm5_op_swizzle4(opnd))
+    }
+}
+
+priv fn th_write_u32(mut th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32, vals: [u32; 4]) -> Result<(), i32> {
+    let dst = prog.arena[op_id.to_u64()]
+    if dst.reg_type == RT_NULL { return .Ok(()) }
+    let mask = sm5_op_write_mask(dst)
+    if dst.reg_type == RT_TEMP {
+        if dst.indices.is_empty() { return .Err(HR_INVALID) }
+        let r = th_resolve_idx(th, prog, env, dst.indices[0]).to_u64()
+        if r >= 4096u64 { return .Err(HR_INVALID) }
+        let need = r + 1u64
+        if th.temps.len() < need {
+            th.temps.reserve(need - th.temps.len())
+            while th.temps.len() < need { th.temps.push([0u32; 4]) }
+        }
+        for i in 0u64..4u64 {
+            if (mask & (1u8 << i.to_u8())) != 0u8 { th.temps[r][i] = vals[i] }
+        }
+        return .Ok(())
+    }
+    if dst.reg_type == RT_INDEXABLE_TEMP {
+        if dst.indices.len() < 2u64 { return .Err(HR_INVALID) }
+        let id = th_resolve_idx(th, prog, env, dst.indices[0])
+        let elem = th_resolve_idx(th, prog, env, dst.indices[1]).to_u64()
+        if prog.x_temp_idx.lookup(id) is .Some(xi) && elem < th.x_temps[xi].len() {
+            for i in 0u64..4u64 {
+                if (mask & (1u8 << i.to_u8())) != 0u8 { th.x_temps[xi][elem][i] = vals[i] }
+            }
+        }
+        return .Ok(())
+    }
+    .Err(HR_INVALID)
+}
+
+priv fn th_write_f32(mut th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32, vals: [f32; 4], sat: bool) -> Result<(), i32> {
+    let bits: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        let v = if sat {
+            if std.f32.is_nan(vals[i]) { 0.0f32 } else { clamp_f32(vals[i], 0.0f32, 1.0f32) }
+        } else {
+            vals[i]
+        }
+        bits[i] = std.f32.to_bits(v)
+    }
+    th_write_u32(mut th, prog, env, op_id, bits)
+}
+
+priv fn th_write_f_or_u(mut th: ComputeThread, prog: ComputeProgram, env: ExecEnv, op_id: u32, vals: [u32; 4], sat: bool) -> Result<(), i32> {
+    if !sat { return th_write_u32(mut th, prog, env, op_id, vals) }
+    th_write_f32(mut th, prog, env, op_id, [
+        std.f32.from_bits(vals[0])
+        std.f32.from_bits(vals[1])
+        std.f32.from_bits(vals[2])
+        std.f32.from_bits(vals[3])
+    ], true)
+}
+
+// ---------------------------------------------------------------------------
+// ALU & memory instruction dispatchers (each `match` <= 35 arms)
+// ---------------------------------------------------------------------------
+
+priv fn exec_float_and_mov(
+    mut th: ComputeThread,
+    prog: ComputeProgram,
+    env: ExecEnv,
+    ins: ComputeInsn,
+    sat: bool,
+) -> Option<Result<(), i32>> {
+    let o = ins.operands
+    match ins.op {
+        OP_MOV => {
+            let v = th_read_src_raw_fmod(th, prog, env, o[1])
+            .Some(th_write_f_or_u(mut th, prog, env, o[0], v, sat))
+        }
+        OP_MOVC => {
+            let c = th_read_src_u32(th, prog, env, o[1])
+            let a = th_read_src_raw_fmod(th, prog, env, o[2])
+            let b = th_read_src_raw_fmod(th, prog, env, o[3])
+            let out: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 { out[i] = if c[i] != 0u32 { a[i] } else { b[i] } }
+            .Some(th_write_f_or_u(mut th, prog, env, o[0], out, sat))
+        }
+        OP_SWAPC => {
+            let c = th_read_src_u32(th, prog, env, o[2])
+            let a = th_read_src_raw_fmod(th, prog, env, o[3])
+            let b = th_read_src_raw_fmod(th, prog, env, o[4])
+            let d0: [u32; 4] = [0u32; 4]
+            let d1: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                d0[i] = if c[i] != 0u32 { b[i] } else { a[i] }
+                d1[i] = if c[i] != 0u32 { a[i] } else { b[i] }
+            }
+            if th_write_u32(mut th, prog, env, o[0], d0) is .Err(hr) { return .Some(.Err(hr)) }
+            .Some(th_write_u32(mut th, prog, env, o[1], d1))
+        }
+        OP_ADD | OP_MUL | OP_DIV | OP_MIN | OP_MAX | OP_EQ | OP_NE | OP_LT | OP_GE => {
+            let a = th_read_src_f32(th, prog, env, o[1])
+            let b = th_read_src_f32(th, prog, env, o[2])
+            if ins.op == OP_EQ || ins.op == OP_NE || ins.op == OP_LT || ins.op == OP_GE {
+                let u: [u32; 4] = [0u32; 4]
+                for i in 0u64..4u64 {
+                    let hit = match ins.op {
+                        OP_EQ => a[i] == b[i]
+                        OP_NE => a[i] != b[i]
+                        OP_LT => a[i] < b[i]
+                        _ => a[i] >= b[i]
+                    }
+                    u[i] = if hit { 0xFFFF_FFFFu32 } else { 0u32 }
+                }
+                return .Some(th_write_u32(mut th, prog, env, o[0], u))
+            }
+            let r: [f32; 4] = [0.0f32; 4]
+            for i in 0u64..4u64 {
+                r[i] = match ins.op {
+                    OP_ADD => a[i] + b[i]
+                    OP_MUL => a[i] * b[i]
+                    OP_DIV => a[i] / b[i]
+                    OP_MIN => std.f32.min(a[i], b[i])
+                    _ => std.f32.max(a[i], b[i])
+                }
+            }
+            .Some(th_write_f32(mut th, prog, env, o[0], r, sat))
+        }
+        OP_MAD => {
+            let a = th_read_src_f32(th, prog, env, o[1])
+            let b = th_read_src_f32(th, prog, env, o[2])
+            let c = th_read_src_f32(th, prog, env, o[3])
+            .Some(th_write_f32(mut th, prog, env, o[0], [
+                a[0] * b[0] + c[0]
+                a[1] * b[1] + c[1]
+                a[2] * b[2] + c[2]
+                a[3] * b[3] + c[3]
+            ], sat))
+        }
+        OP_DP2 | OP_DP3 | OP_DP4 => {
+            let a = th_read_src_f32(th, prog, env, o[1])
+            let b = th_read_src_f32(th, prog, env, o[2])
+            let d = if ins.op == OP_DP2 {
+                a[0] * b[0] + a[1] * b[1]
+            } else if ins.op == OP_DP3 {
+                a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+            } else {
+                a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+            }
+            .Some(th_write_f32(mut th, prog, env, o[0], [d, d, d, d], sat))
+        }
+        OP_FRC | OP_SQRT | OP_RSQ | OP_RCP | OP_EXP | OP_LOG
+        | OP_ROUND_NE | OP_ROUND_NI | OP_ROUND_PI | OP_ROUND_Z => {
+            let a = th_read_src_f32(th, prog, env, o[1])
+            let r: [f32; 4] = [0.0f32; 4]
+            for i in 0u64..4u64 {
+                r[i] = match ins.op {
+                    OP_FRC => a[i] - std.f32.floor(a[i])
+                    OP_SQRT => std.f32.sqrt(a[i])
+                    OP_RSQ => 1.0f32 / std.f32.sqrt(a[i])
+                    OP_RCP => 1.0f32 / a[i]
+                    OP_EXP => std.f32.exp2(a[i])
+                    OP_LOG => std.f32.log2(a[i])
+                    OP_ROUND_NE => std.f32.round_ties_even(a[i])
+                    OP_ROUND_NI => std.f32.floor(a[i])
+                    OP_ROUND_PI => std.f32.ceil(a[i])
+                    _ => std.f32.trunc(a[i])
+                }
+            }
+            .Some(th_write_f32(mut th, prog, env, o[0], r, sat))
+        }
+        OP_SINCOS => {
+            let a = th_read_src_f32(th, prog, env, o[2])
+            if prog.arena[o[0].to_u64()].reg_type != RT_NULL {
+                let s: [f32; 4] = [std.f32.sin(a[0]), std.f32.sin(a[1]), std.f32.sin(a[2]), std.f32.sin(a[3])]
+                if th_write_f32(mut th, prog, env, o[0], s, sat) is .Err(hr) { return .Some(.Err(hr)) }
+            }
+            if prog.arena[o[1].to_u64()].reg_type != RT_NULL {
+                let c: [f32; 4] = [std.f32.cos(a[0]), std.f32.cos(a[1]), std.f32.cos(a[2]), std.f32.cos(a[3])]
+                if th_write_f32(mut th, prog, env, o[1], c, sat) is .Err(hr) { return .Some(.Err(hr)) }
+            }
+            .Some(.Ok(()))
+        }
+        OP_FTOI | OP_FTOU | OP_F32TOF16 => {
+            let a = th_read_src_f32(th, prog, env, o[1])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                u[i] = match ins.op {
+                    OP_FTOI => std.f32.to_i32_sat(a[i]).cast_unsigned()
+                    OP_FTOU => std.f32.to_u32_sat(a[i])
+                    _ => f32_to_f16(a[i]).to_u32()
+                }
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        OP_ITOF | OP_UTOF | OP_F16TOF32 => {
+            let a = th_read_src_u32(th, prog, env, o[1])
+            let r: [f32; 4] = [0.0f32; 4]
+            for i in 0u64..4u64 {
+                r[i] = match ins.op {
+                    OP_ITOF => a[i].cast_signed().to_f32()
+                    OP_UTOF => a[i].to_f32()
+                    _ => f16_to_f32(u32_low_u16(a[i]))
+                }
+            }
+            .Some(th_write_f32(mut th, prog, env, o[0], r, sat))
+        }
+        _ => .None
+    }
+}
+
+priv fn exec_int_alu(
+    mut th: ComputeThread,
+    prog: ComputeProgram,
+    env: ExecEnv,
+    ins: ComputeInsn,
+) -> Option<Result<(), i32>> {
+    let o = ins.operands
+    match ins.op {
+        OP_IADD | OP_IMAX | OP_IMIN | OP_UMAX | OP_UMIN
+        | OP_IEQ | OP_INE | OP_IGE | OP_ILT | OP_UGE | OP_ULT
+        | OP_ISHL | OP_ISHR | OP_USHR | OP_AND | OP_OR | OP_XOR => {
+            let a = th_read_src_u32(th, prog, env, o[1])
+            let b = th_read_src_u32(th, prog, env, o[2])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                u[i] = match ins.op {
+                    OP_IADD => std.u32.wrapping_add(a[i], b[i])
+                    OP_IMAX => max_i32(a[i].cast_signed(), b[i].cast_signed()).cast_unsigned()
+                    OP_IMIN => min_i32(a[i].cast_signed(), b[i].cast_signed()).cast_unsigned()
+                    OP_UMAX => max_u32(a[i], b[i])
+                    OP_UMIN => min_u32(a[i], b[i])
+                    OP_IEQ => if a[i] == b[i] { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_INE => if a[i] != b[i] { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_IGE => if a[i].cast_signed() >= b[i].cast_signed() { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_ILT => if a[i].cast_signed() < b[i].cast_signed() { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_UGE => if a[i] >= b[i] { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_ULT => if a[i] < b[i] { 0xFFFF_FFFFu32 } else { 0u32 }
+                    OP_ISHL => wrap_shl32(a[i], b[i])
+                    OP_ISHR => wrap_sar32(a[i].cast_signed(), b[i]).cast_unsigned()
+                    OP_USHR => wrap_shr32(a[i], b[i])
+                    OP_AND => a[i] & b[i]
+                    OP_OR => a[i] | b[i]
+                    _ => a[i] ^ b[i]
+                }
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        OP_INEG | OP_NOT | OP_COUNTBITS | OP_FIRSTBIT_HI | OP_FIRSTBIT_LO | OP_FIRSTBIT_SHI | OP_BFREV => {
+            let a = th_read_src_u32(th, prog, env, o[1])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                u[i] = match ins.op {
+                    OP_INEG => std.u32.wrapping_neg(a[i])
+                    OP_NOT => a[i] ^ 0xFFFF_FFFFu32
+                    OP_COUNTBITS => popcount32(a[i])
+                    OP_FIRSTBIT_HI => if a[i] == 0u32 { 0xFFFF_FFFFu32 } else { std.u32.leading_zeros(a[i]) }
+                    OP_FIRSTBIT_LO => if a[i] == 0u32 { 0xFFFF_FFFFu32 } else { std.u32.trailing_zeros(a[i]) }
+                    OP_FIRSTBIT_SHI => {
+                        let s = a[i].cast_signed()
+                        let v = if s < 0i32 { a[i] ^ 0xFFFF_FFFFu32 } else { a[i] }
+                        if v == 0u32 { 0xFFFF_FFFFu32 } else { std.u32.leading_zeros(v) }
+                    }
+                    _ => std.u32.reverse_bits(a[i])
+                }
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        OP_IMAD | OP_UMAD => {
+            let a = th_read_src_u32(th, prog, env, o[1])
+            let b = th_read_src_u32(th, prog, env, o[2])
+            let c = th_read_src_u32(th, prog, env, o[3])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 { u[i] = std.u32.wrapping_add(std.u32.wrapping_mul(a[i], b[i]), c[i]) }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        OP_IMUL | OP_UMUL | OP_UDIV => {
+            let a = th_read_src_u32(th, prog, env, o[2])
+            let b = th_read_src_u32(th, prog, env, o[3])
+            let d0: [u32; 4] = [0u32; 4]
+            let d1: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                if ins.op == OP_IMUL {
+                    let p = a[i].cast_signed().to_i64() * b[i].cast_signed().to_i64()
+                    d0[i] = low_u32((p >> 32i64).cast_unsigned())
+                    d1[i] = low_u32(p.cast_unsigned())
+                } else if ins.op == OP_UMUL {
+                    let p = a[i].to_u64() * b[i].to_u64()
+                    d0[i] = low_u32(p >> 32u64)
+                    d1[i] = low_u32(p)
+                } else if b[i] == 0u32 {
+                    d0[i] = 0xFFFF_FFFFu32
+                    d1[i] = 0xFFFF_FFFFu32
+                } else {
+                    d0[i] = a[i] / b[i]
+                    d1[i] = a[i] % b[i]
+                }
+            }
+            if prog.arena[o[0].to_u64()].reg_type != RT_NULL {
+                if th_write_u32(mut th, prog, env, o[0], d0) is .Err(hr) { return .Some(.Err(hr)) }
+            }
+            if prog.arena[o[1].to_u64()].reg_type != RT_NULL {
+                if th_write_u32(mut th, prog, env, o[1], d1) is .Err(hr) { return .Some(.Err(hr)) }
+            }
+            .Some(.Ok(()))
+        }
+        OP_UBFE | OP_IBFE => {
+            let w = th_read_src_u32(th, prog, env, o[1])
+            let off = th_read_src_u32(th, prog, env, o[2])
+            let v = th_read_src_u32(th, prog, env, o[3])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                let width = w[i] & 0x1Fu32
+                let sh = off[i] & 0x1Fu32
+                if width == 0u32 {
+                    u[i] = 0u32
+                } else if ins.op == OP_UBFE {
+                    u[i] = if width + sh < 32u32 {
+                        wrap_shr32(wrap_shl32(v[i], 32u32 - width - sh), 32u32 - width)
+                    } else {
+                        wrap_shr32(v[i], sh)
+                    }
+                } else {
+                    u[i] = if width + sh < 32u32 {
+                        wrap_sar32(wrap_shl32(v[i], 32u32 - width - sh).cast_signed(), 32u32 - width).cast_unsigned()
+                    } else {
+                        wrap_sar32(v[i].cast_signed(), sh).cast_unsigned()
+                    }
+                }
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        OP_BFI => {
+            let w = th_read_src_u32(th, prog, env, o[1])
+            let off = th_read_src_u32(th, prog, env, o[2])
+            let iv = th_read_src_u32(th, prog, env, o[3])
+            let base = th_read_src_u32(th, prog, env, o[4])
+            let u: [u32; 4] = [0u32; 4]
+            for i in 0u64..4u64 {
+                let width = w[i] & 0x1Fu32
+                let sh = off[i] & 0x1Fu32
+                let bm = wrap_shl32(low_u32((1u64 << width.to_u64()) - 1u64), sh)
+                u[i] = (wrap_shl32(iv[i], sh) & bm) | (base[i] & (bm ^ 0xFFFF_FFFFu32))
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], u))
+        }
+        _ => .None
+    }
+}
+
+priv fn exec_mem_op(
+    mut th: ComputeThread,
+    prog: ComputeProgram,
+    mut env: ExecEnv,
+    ins: ComputeInsn,
+) -> Option<Result<(), i32>> {
+    let o = ins.operands
+    match ins.op {
+        OP_LD | OP_LD_UAV_TYPED => {
+            let coord = th_read_src_u32(th, prog, env, o[1])
+            let op2 = prog.arena[o[2].to_u64()]
+            let slot = match imm_slot(op2) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let raw = if ins.op == OP_LD {
+                if env.srv_idx.lookup(slot) is .Some(i) { staged_read_typed(env.srvs[i], coord, ins.tex_offset, true) } else { [0u32; 4] }
+            } else {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_read_typed(env.uavs[i], coord, [0i32; 3], false) } else { [0u32; 4] }
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], swizzle4(raw, sm5_op_swizzle4(op2))))
+        }
+        OP_STORE_UAV_TYPED => {
+            let op0 = prog.arena[o[0].to_u64()]
+            let slot = match imm_slot(op0) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let coord = th_read_src_u32(th, prog, env, o[1])
+            let val = th_read_src_u32(th, prog, env, o[2])
+            if env.uav_idx.lookup(slot) is .Some(i) { staged_write_typed(mut env.uavs[i], coord, val) }
+            .Some(.Ok(()))
+        }
+        OP_LD_RAW => {
+            let bo = th_read_src_u32(th, prog, env, o[1])[0].to_u64()
+            let op2 = prog.arena[o[2].to_u64()]
+            let slot = match imm_slot(op2) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let raw = if op2.reg_type == RT_RESOURCE {
+                if env.srv_idx.lookup(slot) is .Some(i) { staged_read_raw(env.srvs[i], bo) } else { [0u32; 4] }
+            } else if op2.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_read_raw(env.uavs[i], bo) } else { [0u32; 4] }
+            } else if op2.reg_type == RT_TGSM {
+                if env.tgsm_idx.lookup(slot) is .Some(i) { read_raw_words(env.tgsm[i].bytes, bo) } else { [0u32; 4] }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], swizzle4(raw, sm5_op_swizzle4(op2))))
+        }
+        OP_STORE_RAW => {
+            let op0 = prog.arena[o[0].to_u64()]
+            let slot = match imm_slot(op0) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let mask = sm5_op_write_mask(op0)
+            let bo = th_read_src_u32(th, prog, env, o[1])[0].to_u64()
+            let val = th_read_src_u32(th, prog, env, o[2])
+            if op0.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_write_raw(mut env.uavs[i], bo, mask, val) }
+            } else if op0.reg_type == RT_TGSM {
+                if env.tgsm_idx.lookup(slot) is .Some(i) {
+                    let blen = env.tgsm[i].bytes.len()
+                    write_raw_words(mut env.tgsm[i].bytes.items.slice_mut(0u64, blen), bo, mask, val)
+                }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(.Ok(()))
+        }
+        OP_LD_STRUCTURED => {
+            let elem = th_read_src_u32(th, prog, env, o[1])[0].to_u64()
+            let member = th_read_src_u32(th, prog, env, o[2])[0].to_u64()
+            let op3 = prog.arena[o[3].to_u64()]
+            let slot = match imm_slot(op3) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let raw = if op3.reg_type == RT_RESOURCE {
+                if env.srv_idx.lookup(slot) is .Some(i) { staged_read_structured(env.srvs[i], elem, member) } else { [0u32; 4] }
+            } else if op3.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_read_structured(env.uavs[i], elem, member) } else { [0u32; 4] }
+            } else if op3.reg_type == RT_TGSM {
+                if env.tgsm_idx.lookup(slot) is .Some(i) {
+                    let st_v = if env.tgsm[i].has_stride { env.tgsm[i].stride } else { 0u64 }
+                    read_structured_words(env.tgsm[i].bytes, st_v, elem, member)
+                } else {
+                    [0u32; 4]
+                }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], swizzle4(raw, sm5_op_swizzle4(op3))))
+        }
+        OP_STORE_STRUCTURED => {
+            let op0 = prog.arena[o[0].to_u64()]
+            let slot = match imm_slot(op0) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let mask = sm5_op_write_mask(op0)
+            let elem = th_read_src_u32(th, prog, env, o[1])[0].to_u64()
+            let member = th_read_src_u32(th, prog, env, o[2])[0].to_u64()
+            let val = th_read_src_u32(th, prog, env, o[3])
+            if op0.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_write_structured(mut env.uavs[i], elem, member, mask, val) }
+            } else if op0.reg_type == RT_TGSM {
+                if env.tgsm_idx.lookup(slot) is .Some(i) {
+                    let st_v = if env.tgsm[i].has_stride { env.tgsm[i].stride } else { 0u64 }
+                    let blen = env.tgsm[i].bytes.len()
+                    write_structured_words(mut env.tgsm[i].bytes.items.slice_mut(0u64, blen), st_v, elem, member, mask, val)
+                }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(.Ok(()))
+        }
+        OP_BUFINFO => {
+            let op1 = prog.arena[o[1].to_u64()]
+            let slot = match imm_slot(op1) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let raw = if op1.reg_type == RT_RESOURCE {
+                if env.srv_idx.lookup(slot) is .Some(i) { staged_bufinfo(env.srvs[i]) } else { [0u32; 4] }
+            } else if op1.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_bufinfo(env.uavs[i]) } else { [0u32; 4] }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], swizzle4(raw, sm5_op_swizzle4(op1))))
+        }
+        OP_RESINFO => {
+            let mip = th_read_src_u32(th, prog, env, o[1])[0]
+            let op2 = prog.arena[o[2].to_u64()]
+            let slot = match imm_slot(op2) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let raw = if op2.reg_type == RT_RESOURCE {
+                if env.srv_idx.lookup(slot) is .Some(i) { staged_resinfo(env.srvs[i], mip) } else { [0u32; 4] }
+            } else if op2.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_resinfo(env.uavs[i], mip) } else { [0u32; 4] }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            let mode = (ins.token >> 11u32) & 3u32
+            let conv: [u32; 4] = [0u32; 4]
+            if mode == 2u32 {
+                conv = raw
+            } else if mode == 1u32 {
+                for i in 0u64..4u64 {
+                    conv[i] = if raw[i] == 0u32 { 0u32 } else { std.f32.to_bits(1.0f32 / raw[i].to_f32()) }
+                }
+            } else if mode == 0u32 {
+                for i in 0u64..4u64 { conv[i] = std.f32.to_bits(raw[i].to_f32()) }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(th_write_u32(mut th, prog, env, o[0], swizzle4(conv, sm5_op_swizzle4(op2))))
+        }
+        OP_ATOMIC_AND | OP_ATOMIC_OR | OP_ATOMIC_XOR | OP_ATOMIC_CMP_STORE
+        | OP_ATOMIC_IADD | OP_ATOMIC_IMAX | OP_ATOMIC_IMIN | OP_ATOMIC_UMAX | OP_ATOMIC_UMIN => {
+            let op0 = prog.arena[o[0].to_u64()]
+            let slot = match imm_slot(op0) { .Ok(s) => s, .Err(hr) => return .Some(.Err(hr)) }
+            let addr = th_read_src_u32(th, prog, env, o[1])
+            let cmp = if ins.op == OP_ATOMIC_CMP_STORE { th_read_src_u32(th, prog, env, o[2])[0] } else { 0u32 }
+            let val = if ins.op == OP_ATOMIC_CMP_STORE {
+                th_read_src_u32(th, prog, env, o[3])[0]
+            } else {
+                th_read_src_u32(th, prog, env, o[2])[0]
+            }
+            if op0.reg_type == RT_UAV {
+                if env.uav_idx.lookup(slot) is .Some(i) { staged_atomic(mut env.uavs[i], ins.op, addr, cmp, val) }
+            } else if op0.reg_type == RT_TGSM {
+                if env.tgsm_idx.lookup(slot) is .Some(i) {
+                    let blen = env.tgsm[i].bytes.len()
+                    if env.tgsm[i].has_stride {
+                        let st_v = env.tgsm[i].stride
+                        apply_atomic_structured(mut env.tgsm[i].bytes.items.slice_mut(0u64, blen), st_v, addr[0].to_u64(), addr[1].to_u64(), ins.op, cmp, val)
+                    } else {
+                        apply_atomic_raw(mut env.tgsm[i].bytes.items.slice_mut(0u64, blen), addr[0].to_u64(), ins.op, cmp, val)
+                    }
+                }
+            } else {
+                return .Some(.Err(HR_INVALID))
+            }
+            .Some(.Ok(()))
+        }
+        _ => .None
+    }
+}
+
+priv fn truncate_blocks(mut blocks: Vec<ComputeBlock>, n: u64) {
+    while blocks.len() > n { let _ = (try blocks.pop()).is_ok() }
+}
+
+priv fn thread_run_until_yield(
+    mut th: ComputeThread,
+    prog: ComputeProgram,
+    mut env: ExecEnv,
+) -> Result<StepOutcome, i32> {
+    while th.pc < prog.insns.len() {
+        th.steps += 1u64
+        if th.steps > CS_MAX_STEPS_PER_THREAD { return .Err(E_FAIL) }
+        let ins = prog.insns[th.pc]
+        let sat = (ins.token & CS_SATURATE_BIT) != 0u32
+        let cond_nz = (ins.token & CS_COND_NZ_BIT) != 0u32
+        match ins.op {
+            OP_NOP | OP_ENDIF | OP_CASE | OP_DEFAULT => { th.pc += 1u64 }
+            OP_SYNC => {
+                let bpc = th.pc
+                th.pc += 1u64
+                if (ins.token & 0x0800u32) != 0u32 { return .Ok(.Barrier(bpc)) }
+            }
+            OP_RET => {
+                if (try th.call_stack.pop()) is .Ok(cf) {
+                    truncate_blocks(mut th.blocks, cf.saved_blocks)
+                    th.pc = cf.ret_pc
+                } else {
+                    return .Ok(.Done)
+                }
+            }
+            OP_RETC => {
+                let c = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                if (c != 0u32) == cond_nz {
+                    if (try th.call_stack.pop()) is .Ok(cf) {
+                        truncate_blocks(mut th.blocks, cf.saved_blocks)
+                        th.pc = cf.ret_pc
+                    } else {
+                        return .Ok(.Done)
+                    }
+                } else {
+                    th.pc += 1u64
+                }
+            }
+            OP_CALL => {
+                let lbl = match imm_slot(prog.arena[ins.operands[0].to_u64()]) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+                let .Some(target) = prog.labels.lookup(lbl) else { return .Err(HR_INVALID) }
+                th.call_stack.push(CallFrame { ret_pc: th.pc + 1u64, saved_blocks: th.blocks.len() })
+                th.pc = target + 1u64
+            }
+            OP_CALLC => {
+                let c = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                if (c != 0u32) == cond_nz {
+                    let lbl = match imm_slot(prog.arena[ins.operands[1].to_u64()]) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+                    let .Some(target) = prog.labels.lookup(lbl) else { return .Err(HR_INVALID) }
+                    th.call_stack.push(CallFrame { ret_pc: th.pc + 1u64, saved_blocks: th.blocks.len() })
+                    th.pc = target + 1u64
+                } else {
+                    th.pc += 1u64
+                }
+            }
+            OP_LABEL => return .Ok(.Done)
+            OP_IF => {
+                let c = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                if (c != 0u32) == cond_nz {
+                    th.pc += 1u64
+                } else {
+                    let .Some(fpc) = prog.if_false.lookup(th.pc) else { return .Err(HR_INVALID) }
+                    th.pc = fpc
+                }
+            }
+            OP_ELSE => {
+                let .Some(epc) = prog.else_end.lookup(th.pc) else { return .Err(HR_INVALID) }
+                th.pc = epc + 1u64
+            }
+            OP_LOOP => {
+                let .Some(end) = prog.loop_end.lookup(th.pc) else { return .Err(HR_INVALID) }
+                th.blocks.push(ComputeBlock { is_loop: true, start: th.pc + 1u64, end })
+                th.pc += 1u64
+            }
+            OP_ENDLOOP => {
+                let .Some(start) = prog.end_to_loop.lookup(th.pc) else { return .Err(HR_INVALID) }
+                th.pc = start + 1u64
+            }
+            OP_BREAK => {
+                let .Ok(blk) = (try th.blocks.pop()) else { return .Err(HR_INVALID) }
+                th.pc = blk.end + 1u64
+            }
+            OP_BREAKC => {
+                let c = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                if (c != 0u32) == cond_nz {
+                    let .Ok(blk) = (try th.blocks.pop()) else { return .Err(HR_INVALID) }
+                    th.pc = blk.end + 1u64
+                } else {
+                    th.pc += 1u64
+                }
+            }
+            OP_CONTINUE | OP_CONTINUEC => {
+                let take = if ins.op == OP_CONTINUE {
+                    true
+                } else {
+                    let c = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                    (c != 0u32) == cond_nz
+                }
+                if take {
+                    while !th.blocks.is_empty() && !th.blocks[th.blocks.len() - 1u64].is_loop {
+                        let _ = (try th.blocks.pop()).is_ok()
+                    }
+                    if th.blocks.is_empty() { return .Err(HR_INVALID) }
+                    th.pc = th.blocks[th.blocks.len() - 1u64].start
+                } else {
+                    th.pc += 1u64
+                }
+            }
+            OP_SWITCH => {
+                let val = th_read_src_u32(th, prog, env, ins.operands[0])[0]
+                let .Some(si) = prog.switch_idx.lookup(th.pc) else { return .Err(HR_INVALID) }
+                let sw = prog.switches[si]
+                th.blocks.push(ComputeBlock { is_loop: false, start: 0u64, end: sw.end })
+                let found: Option<u64> = .None
+                for ci in 0u64..sw.cases.len() {
+                    if sw.cases[ci].val == val {
+                        found = .Some(sw.cases[ci].target)
+                        break
+                    }
+                }
+                if found is .Some(t) {
+                    th.pc = t
+                } else if sw.default_target is .Some(d) {
+                    th.pc = d
+                } else {
+                    let _ = (try th.blocks.pop()).is_ok()
+                    th.pc = sw.end + 1u64
+                }
+            }
+            OP_ENDSWITCH => {
+                if !th.blocks.is_empty() && !th.blocks[th.blocks.len() - 1u64].is_loop {
+                    let _ = (try th.blocks.pop()).is_ok()
+                }
+                th.pc += 1u64
+            }
+            _ => {
+                if exec_float_and_mov(mut th, prog, env, ins, sat) is .Some(res) {
+                    if res is .Err(hr) { return .Err(hr) }
+                    th.pc += 1u64
+                } else if exec_int_alu(mut th, prog, env, ins) is .Some(res) {
+                    if res is .Err(hr) { return .Err(hr) }
+                    th.pc += 1u64
+                } else if exec_mem_op(mut th, prog, mut env, ins) is .Some(res) {
+                    if res is .Err(hr) { return .Err(hr) }
+                    th.pc += 1u64
+                } else {
+                    return .Err(HR_NOT_AVAILABLE)
+                }
+            }
+        }
+    }
+    .Ok(.Done)
+}
+
+priv fn run_group(prog: ComputeProgram, mut env: ExecEnv, group_id: [u32; 3]) -> Result<(), i32> {
+    env.tgsm_idx.clear()
+    env.tgsm.clear()
+    for i in 0u64..prog.tgsm.len() {
+        let d = prog.tgsm[i]
+        env.tgsm_idx.insert(d.id, env.tgsm.len())
+        env.tgsm.push(TgsmBuf {
+            has_stride: d.decl.has_stride
+            stride: d.decl.stride.to_u64()
+            bytes: vec_zero_u8(d.decl.bytes)
+        })
+    }
+    let gx = prog.group[0]
+    let gy = prog.group[1]
+    let gz = prog.group[2]
+    if !prog.has_barrier {
+        for tz in 0u32..gz {
+            for ty in 0u32..gy {
+                for tx in 0u32..gx {
+                    let th = thread_new(prog, group_id, [tx, ty, tz])
+                    match thread_run_until_yield(mut th, prog, mut env) {
+                        .Ok(.Done) => {}
+                        .Ok(.Barrier(_)) => return .Err(HR_INVALID)
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let total = (gx * gy * gz).to_u64()
+    let threads: Vec<ComputeThread> = Vec.with_capacity(total)
+    for tz in 0u32..gz {
+        for ty in 0u32..gy {
+            for tx in 0u32..gx {
+                threads.push(thread_new(prog, group_id, [tx, ty, tz]))
+            }
+        }
+    }
+    while true {
+        let barrier_pc: Option<u64> = .None
+        let done_count = 0u64
+        for i in 0u64..threads.len() {
+            match thread_run_until_yield(mut threads[i], prog, mut env) {
+                .Ok(.Done) => { done_count += 1u64 }
+                .Ok(.Barrier(pc)) => {
+                    if barrier_pc is .Some(prev) {
+                        if prev != pc { return .Err(HR_INVALID) }
+                    } else {
+                        barrier_pc = .Some(pc)
+                    }
+                }
+                .Err(hr) => return .Err(hr)
+            }
+        }
+        if done_count == threads.len() { return .Ok(()) }
+        if done_count != 0u64 || barrier_pc.is_none() { return .Err(HR_INVALID) }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch execution & Win64 entry points
+// ---------------------------------------------------------------------------
+
+priv fn find_cb_binding(cbs: [HostCbBinding], slot: u32) -> Option<HostCbBinding> {
+    for i in 0u64..cbs.len() {
+        if cbs[i].slot == slot { return .Some(cbs[i]) }
+    }
+    .None
+}
+
+priv fn find_view_binding(views: [HostViewBinding], slot: u32) -> Option<HostViewBinding> {
+    for i in 0u64..views.len() {
+        if views[i].slot == slot {
+            return .Some(HostViewBinding {
+                slot: views[i].slot
+                handle: views[i].handle
+                has_view: views[i].has_view
+                view: views[i].view
+            })
+        }
+    }
+    .None
+}
+
+priv fn execute_compute_cmd(st: Wined3dExtState, op: ComputeCmdOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let dx = op.dx
+    let dy = op.dy
+    let dz = op.dz
+    if op.indirect {
+        if (op.ind_offset % 4u32) != 0u32 { return HR_INVALID }
+        let r = Wined3dExtHost.res_info(op.ind_buffer)
+        if !r.valid || r.device != op.device || r.is_texture() || (r.bind & WINED3D_BIND_INDIRECT_BUFFER) == 0u32 {
+            return HR_INVALID
+        }
+        let s = Wined3dExtHost.res_sub_info(op.ind_buffer, 0u32)
+        let .Some(end) = checked_add64(op.ind_offset.to_u64(), 12u64) else { return HR_INVALID }
+        if !s.valid || s.busy() || !sub_available(s, false) || end > s.size.to_u64() {
+            return HR_INVALID
+        }
+        let base = s.addr + op.ind_offset.to_u64()
+        dx = guest_rd_u32(base) ?? 0u32
+        dy = guest_rd_u32(base + 4u64) ?? 0u32
+        dz = guest_rd_u32(base + 8u64) ?? 0u32
+    }
+    if dx > CS_MAX_GROUPS_PER_DIM || dy > CS_MAX_GROUPS_PER_DIM || dz > CS_MAX_GROUPS_PER_DIM {
+        return HR_INVALID
+    }
+    let p = op.pipeline
+    if dx == 0u32 || dy == 0u32 || dz == 0u32 || !p.predicate_allows { return S_OK }
+    if p.cs_shader == 0u64 { return S_OK }
+    let .Some(sh) = st.shaders.get_view(p.cs_shader) else { return HR_INVALID }
+    if sh.device != op.device || sh.kind != 5u32 { return HR_INVALID }
+    let prog = match parse_compute_program(sh.code) {
+        .Ok(pr) => move pr
+        .Err(hr) => return hr
+    }
+    let group_threads = prog.group[0].to_u64() * prog.group[1].to_u64() * prog.group[2].to_u64()
+    let .Some(g0) = checked_mul64(dx.to_u64(), dy.to_u64()) else { return E_OUTOFMEMORY }
+    let .Some(groups) = checked_mul64(g0, dz.to_u64()) else { return E_OUTOFMEMORY }
+    let .Some(invocations) = checked_mul64(groups, group_threads) else { return E_OUTOFMEMORY }
+    if invocations > CS_MAX_INVOCATIONS { return E_OUTOFMEMORY }
+
+    let cb_idx: Map<u32, u64> = Map.new()
+    let cbs: Vec<Vec<u8>> = []
+    for i in 0u64..prog.cbs.len() {
+        let decl = prog.cbs[i]
+        let .Some(b) = find_cb_binding(p.cs_cbs, decl.slot) else { continue }
+        if b.handle == 0u64 { continue }
+        let r = Wined3dExtHost.res_info(b.handle)
+        if !r.valid || r.device != op.device || r.is_texture() || (r.bind & 4u32) == 0u32 { return HR_INVALID }
+        let s = Wined3dExtHost.res_sub_info(b.handle, 0u32)
+        if !s.valid || s.busy() || !sub_available(s, false) { return HR_INVALID }
+        let start = min_u64(b.offset.to_u64(), s.size.to_u64())
+        let avail = s.size.to_u64() - start
+        let max_bytes = decl.vectors.to_u64() * 16u64
+        let len = min_u64(min_u64(b.size.to_u64(), avail), max_bytes)
+        let buf = vec_zero_u8(len)
+        if len != 0u64 && !guest_read_into(s.addr + start, mut buf.items.slice_mut(0u64, len)) {
+            return HR_INVALID
+        }
+        cb_idx.insert(decl.slot, cbs.len())
+        cbs.push(move buf)
+    }
+
+    let srv_claims: Vec<MemClaim> = []
+    let srv_idx: Map<u32, u64> = Map.new()
+    let srvs: Vec<StagedView> = []
+    for i in 0u64..prog.srvs.len() {
+        let decl = prog.srvs[i]
+        let .Some(b) = find_view_binding(p.cs_srvs, decl.slot) else { continue }
+        if b.handle == 0u64 { continue }
+        if !b.has_view { return HR_INVALID }
+        let staged = match stage_view(op.device, b.view, decl.kind, false, mut srv_claims) {
+            .Ok(sv) => move sv
+            .Err(hr) => return hr
+        }
+        srv_idx.insert(decl.slot, srvs.len())
+        srvs.push(move staged)
+    }
+
+    let uav_claims: Vec<MemClaim> = []
+    let uav_idx: Map<u32, u64> = Map.new()
+    let uavs: Vec<StagedView> = []
+    for i in 0u64..prog.uavs.len() {
+        let decl = prog.uavs[i]
+        let .Some(b) = find_view_binding(p.cs_uavs, decl.slot) else { continue }
+        if b.handle == 0u64 { continue }
+        if !b.has_view { return HR_INVALID }
+        let slot_claims: Vec<MemClaim> = []
+        let staged = match stage_view(op.device, b.view, decl.kind, true, mut slot_claims) {
+            .Ok(sv) => move sv
+            .Err(hr) => return hr
+        }
+        for ci in 0u64..slot_claims.len() {
+            let c = slot_claims[ci]
+            for pi in 0u64..uav_claims.len() {
+                if claim_overlaps(c, uav_claims[pi]) { return HR_INVALID }
+            }
+            for si in 0u64..srv_claims.len() {
+                if claim_overlaps(c, srv_claims[si]) { return HR_INVALID }
+            }
+        }
+        for ci in 0u64..slot_claims.len() { uav_claims.push(slot_claims[ci]) }
+        uav_idx.insert(decl.slot, uavs.len())
+        uavs.push(move staged)
+    }
+
+    let env = ExecEnv {
+        cb_idx: move cb_idx
+        cbs: move cbs
+        srv_idx: move srv_idx
+        srvs: move srvs
+        uav_idx: move uav_idx
+        uavs: move uavs
+        tgsm_idx: Map.new()
+        tgsm: []
+    }
+    for gz in 0u32..dz {
+        for gy in 0u32..dy {
+            for gx in 0u32..dx {
+                if run_group(prog, mut env, [gx, gy, gz]) is .Err(hr) { return hr }
+            }
+        }
+    }
+    for i in 0u64..env.uavs.len() {
+        if staged_verify_commit(env.uavs[i]) is .Err(hr) { return hr }
+    }
+    for i in 0u64..env.uavs.len() {
+        staged_commit(env.uavs[i])
+    }
+    Wined3dExtHost.publish_stats(op.device, HostStats { compute: invocations })
+    S_OK
+}
+
+priv fn dispatch_submit(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    indirect: bool,
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    ind_buffer: u64,
+    ind_offset: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let info = Wined3dExtHost.ctx_info(ctx)
+    if !info.valid || !Wined3dExtHost.is_device(info.device) {
+        if indirect && ind_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, ind_buffer) }
+        return
+    }
+    let p = Wined3dExtHost.ctx_pipeline_snapshot(ctx)
+    if !p.valid {
+        if indirect && ind_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, ind_buffer) }
+        return
+    }
+    let op = ComputeCmdOp {
+        device: info.device
+        pipeline: move p
+        indirect
+        dx
+        dy
+        dz
+        ind_buffer
+        ind_offset
+    }
+    let _ = submit_cmd(mut st, ctx, .Compute(move op))
+}
+
+priv fn wined3d_device_context_dispatch_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    dispatch_submit(mut st, ctx, false, x, y, z, 0u64, 0u32)
+}
+
+priv fn wined3d_device_context_dispatch_indirect_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    buffer: u64,
+    offset: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if Wined3dExtHost.obj_retain(OBJ_RESOURCE, buffer) == 0u32 { return }
+    dispatch_submit(mut st, ctx, true, 0u32, 0u32, 0u32, buffer, offset)
+}

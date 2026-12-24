@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/{vk_formats,vk_dxbc}.rs (plus
+// private Request/SignatureData helpers from vk_compile.rs and vk_signature.rs).
+// Upstream: Wine 12 libs/vkd3d/libs/vkd3d/utils.c (Józef Kucia for CodeWeavers,
+// LGPL-2.1-or-later), include/dxgiformat.idl, include/wine/vulkan.h, and
+// libs/vkd3d/libs/vkd3d-shader/{dxbc,tpf,vkd3d_shader_main}.c.
+// Copyright (C) Józef Kucia for CodeWeavers, and the Wine project authors.
+
+/// vkd3d 2.2 DXGI <-> Vulkan format translation (`2` exports) and vkd3d-shader
+/// 2.2 DXBC container parsing, serialization, version query, and allocation
+/// release (`6` exports).
+namespace win32_wined3d_ext
+
+// ---------------------------------------------------------------------------
+// Format translation (`vk_formats.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn vkd3d_get_vk_format_impl(format: u32) -> u32 {
+    if format < 50u32 {
+        match format {
+            1u32 | 2u32 => 109u32
+            3u32 => 107u32
+            4u32 => 108u32
+            5u32 | 6u32 => 106u32
+            7u32 => 104u32
+            8u32 => 105u32
+            9u32 | 10u32 => 97u32
+            11u32 => 91u32
+            12u32 => 95u32
+            13u32 => 92u32
+            14u32 => 96u32
+            15u32 | 16u32 => 103u32
+            17u32 => 101u32
+            18u32 => 102u32
+            19u32 | 20u32 | 21u32 | 22u32 => 130u32
+            23u32 | 24u32 => 64u32
+            25u32 => 68u32
+            26u32 => 122u32
+            27u32 | 28u32 => 37u32
+            29u32 => 43u32
+            30u32 => 41u32
+            31u32 => 38u32
+            32u32 => 42u32
+            33u32 | 34u32 => 83u32
+            35u32 => 77u32
+            36u32 => 81u32
+            37u32 => 78u32
+            38u32 => 82u32
+            39u32 | 42u32 => 98u32
+            40u32 => 126u32
+            41u32 => 100u32
+            43u32 => 99u32
+            44u32 | 45u32 | 46u32 | 47u32 => 129u32
+            48u32 | 49u32 => 16u32
+            _ => 0u32
+        }
+    } else {
+        match format {
+            50u32 => 20u32
+            51u32 => 17u32
+            52u32 => 21u32
+            53u32 | 57u32 => 74u32
+            54u32 => 76u32
+            55u32 => 124u32
+            56u32 => 70u32
+            58u32 => 71u32
+            59u32 => 75u32
+            60u32 | 61u32 | 65u32 => 9u32
+            62u32 => 13u32
+            63u32 => 10u32
+            64u32 => 14u32
+            70u32 | 71u32 => 133u32
+            72u32 => 134u32
+            73u32 | 74u32 => 135u32
+            75u32 => 136u32
+            76u32 | 77u32 => 137u32
+            78u32 => 138u32
+            79u32 | 80u32 => 139u32
+            81u32 => 140u32
+            82u32 | 83u32 => 141u32
+            84u32 => 142u32
+            85u32 => 4u32
+            86u32 => 8u32
+            87u32 | 88u32 | 90u32 | 92u32 => 44u32
+            91u32 | 93u32 => 50u32
+            94u32 | 95u32 => 143u32
+            96u32 => 144u32
+            97u32 | 98u32 => 145u32
+            99u32 => 146u32
+            _ => 0u32
+        }
+    }
+}
+
+priv fn vkd3d_get_dxgi_format_impl(format: u32) -> u32 {
+    if format < 85u32 {
+        match format {
+            4u32 => 85u32
+            8u32 => 86u32
+            9u32 => 61u32
+            10u32 => 63u32
+            13u32 => 62u32
+            14u32 => 64u32
+            16u32 => 49u32
+            17u32 => 51u32
+            20u32 => 50u32
+            21u32 => 52u32
+            37u32 => 28u32
+            38u32 => 31u32
+            41u32 => 30u32
+            42u32 => 32u32
+            43u32 => 29u32
+            44u32 => 87u32
+            50u32 => 91u32
+            64u32 => 24u32
+            68u32 => 25u32
+            70u32 => 56u32
+            71u32 => 58u32
+            74u32 => 57u32
+            75u32 => 59u32
+            76u32 => 54u32
+            77u32 => 35u32
+            78u32 => 37u32
+            81u32 => 36u32
+            82u32 => 38u32
+            83u32 => 34u32
+            _ => 0u32
+        }
+    } else {
+        match format {
+            91u32 => 11u32
+            92u32 => 13u32
+            95u32 => 12u32
+            96u32 => 14u32
+            97u32 => 10u32
+            98u32 => 42u32
+            99u32 => 43u32
+            100u32 => 41u32
+            101u32 => 17u32
+            102u32 => 18u32
+            103u32 => 16u32
+            104u32 => 7u32
+            105u32 => 8u32
+            106u32 => 6u32
+            107u32 => 3u32
+            108u32 => 4u32
+            109u32 => 2u32
+            122u32 => 26u32
+            124u32 => 55u32
+            126u32 => 40u32
+            133u32 => 71u32
+            134u32 => 72u32
+            135u32 => 74u32
+            136u32 => 75u32
+            137u32 => 77u32
+            138u32 => 78u32
+            139u32 => 80u32
+            140u32 => 81u32
+            141u32 => 83u32
+            142u32 => 84u32
+            143u32 => 95u32
+            144u32 => 96u32
+            145u32 => 98u32
+            146u32 => 99u32
+            _ => 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DXBC container helpers & exports (`vk_dxbc.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct GuestCode {
+    addr: u64
+    bytes: Vec<u8>
+}
+
+priv fn read_vk_code(code_ptr: u64) -> Option<GuestCode> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(code_ptr, 16u64, false) { return .None }
+    let addr = guest_rd_u64(code_ptr) ?? 0u64
+    let len = guest_rd_u64(code_ptr + 8u64) ?? 0u64
+    if len == 0u64 { return .Some(GuestCode { addr, bytes: [] }) }
+    if len > 0xFFFF_FFFFu64 { return .None }
+    let .Some(bytes) = read_guest_vec(addr, len) else { return .None }
+    .Some(GuestCode { addr, bytes: move bytes })
+}
+
+priv fn validate_dxbc_container(bytes: [u8], flags: u32) -> Result<dxbc_core.Container, str> from { bytes } {
+    if bytes.len() < 32u64 || bytes[0] != 'D' || bytes[1] != 'X' || bytes[2] != 'B' || bytes[3] != 'C' {
+        return .Err("Invalid DXBC header.")
+    }
+    if rd_u32_le_slice(bytes, 20u64) != 1u32 {
+        return .Err("Unsupported DXBC version.")
+    }
+    if rd_u32_le_slice(bytes, 24u64).to_u64() != bytes.len() {
+        return .Err("Invalid DXBC size.")
+    }
+    let c = try { dxbc_core.Container.parse(bytes)? } catch {
+        _ => return .Err("Invalid DXBC section bounds.")
+    }
+    if (flags & 1u32) == 0u32 && !dxbc_core.verify_checksum(bytes) {
+        return .Err("Invalid DXBC checksum.")
+    }
+    .Ok(c)
+}
+
+priv fn vkd3d_shader_free_messages_impl(
+    mut st: Wined3dExtState,
+    messages: u64,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    vk_dispose(mut st, messages, VK_ALLOC_MESSAGES)
+}
+
+priv fn vkd3d_shader_free_shader_code_impl(
+    mut st: Wined3dExtState,
+    code_ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(code_ptr, 16u64, false) { return }
+    let addr = guest_rd_u64(code_ptr) ?? 0u64
+    vk_dispose(mut st, addr, VK_ALLOC_CODE)
+}
+
+priv fn vkd3d_shader_parse_dxbc_impl(
+    mut st: Wined3dExtState,
+    code_ptr: u64,
+    flags: u32,
+    dst: u64,
+    messages: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !vk_messages_start(messages) || !valid_out(dst, 48u64) {
+        return VKD3D_ERROR_INVALID_ARGUMENT
+    }
+    let .Some(gc) = read_vk_code(code_ptr) else { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let c = match validate_dxbc_container(gc.bytes, flags) {
+        .Ok(v) => v
+        .Err(msg) => return vk_write_message(mut st, messages, VKD3D_ERROR_INVALID_ARGUMENT, msg)
+    }
+    let count = c.parts.len()
+    let sec_va = if count == 0u64 {
+        0u64
+    } else {
+        let .Some(va) = heap_alloc_zero(mut st, count * 24u64) else {
+            return VKD3D_ERROR_OUT_OF_MEMORY
+        }
+        for i in 0u64..count {
+            let p = c.parts[i]
+            let base = va + i * 24u64
+            let _ = guest_write_from(base, p.fourcc.bytes)
+            guest_wr_u64(base + 8u64, gc.addr + p.data_offset)
+            guest_wr_u64(base + 16u64, p.data_len)
+        }
+        vk_keep(mut st, va, VK_ALLOC_DXBC_SECTIONS, [])
+        va
+    }
+    let magic: [u8; 4] = ['D', 'X', 'B', 'C']
+    let _ = guest_write_from(dst, magic)
+    let _ = guest_write_from(dst + 4u64, c.digest)
+    guest_wr_u32(dst + 20u64, 1u32)
+    guest_wr_u64(dst + 24u64, gc.bytes.len())
+    guest_wr_u64(dst + 32u64, count)
+    guest_wr_u64(dst + 40u64, sec_va)
+    S_OK
+}
+
+priv fn vkd3d_shader_free_dxbc_impl(
+    mut st: Wined3dExtState,
+    desc_ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(desc_ptr, 48u64, false) { return }
+    let sec_va = guest_rd_u64(desc_ptr + 40u64) ?? 0u64
+    vk_dispose(mut st, sec_va, VK_ALLOC_DXBC_SECTIONS)
+}
+
+@derive(Copy, Default, Eq)
+priv struct SectionSpec {
+    tag: [u8; 4] = [0u8; 4]
+    addr: u64 = 0u64
+    len: u64 = 0u64
+}
+
+priv fn vkd3d_shader_serialize_dxbc_impl(
+    mut st: Wined3dExtState,
+    count: u64,
+    sections_ptr: u64,
+    dst: u64,
+    messages: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !vk_messages_start(messages) || !valid_out(dst, 16u64) || count > 1024u64 {
+        return VKD3D_ERROR_INVALID_ARGUMENT
+    }
+    if !valid(sections_ptr, count * 24u64, false) { return VKD3D_ERROR_INVALID_ARGUMENT }
+    let specs: Vec<SectionSpec> = Vec.with_capacity(count)
+    let header = 32u64 + 4u64 * count
+    let total = header
+    for i in 0u64..count {
+        let base = sections_ptr + i * 24u64
+        let tag: [u8; 4] = [
+            guest_rd_u8(base) ?? 0u8
+            guest_rd_u8(base + 1u64) ?? 0u8
+            guest_rd_u8(base + 2u64) ?? 0u8
+            guest_rd_u8(base + 3u64) ?? 0u8
+        ]
+        let addr = guest_rd_u64(base + 8u64) ?? 0u64
+        let len = guest_rd_u64(base + 16u64) ?? 0u64
+        if len > 0xFFFF_FFFFu64 || !valid(addr, len, false) {
+            return VKD3D_ERROR_INVALID_ARGUMENT
+        }
+        total = sat_add64(sat_add64(align_up64(total, 4u64), 8u64), len)
+        if total > 0xFFFF_FFFFu64 { return VKD3D_ERROR_OUT_OF_MEMORY }
+        specs.push(SectionSpec { tag, addr, len })
+    }
+    let bytes = vec_zero_u8(header)
+    bytes[0] = 'D'
+    bytes[1] = 'X'
+    bytes[2] = 'B'
+    bytes[3] = 'C'
+    wr_u32_le_slice(mut bytes.items.slice_mut(0u64, header), 20u64, 1u32)
+    wr_u32_le_slice(mut bytes.items.slice_mut(0u64, header), 24u64, total.to_u32())
+    wr_u32_le_slice(mut bytes.items.slice_mut(0u64, header), 28u64, count.to_u32())
+    for i in 0u64..count {
+        let sec = specs[i]
+        let off = align_up64(bytes.len(), 4u64)
+        if bytes.len() < off {
+            bytes.reserve(off - bytes.len())
+            while bytes.len() < off { bytes.push(0u8) }
+        }
+        wr_u32_le_slice(mut bytes.items.slice_mut(0u64, bytes.len()), 32u64 + 4u64 * i, off.to_u32())
+        push_bytes(mut bytes, sec.tag)
+        push_u32_le(mut bytes, sec.len.to_u32())
+        if sec.len > 0u64 {
+            let .Some(payload) = read_guest_vec(sec.addr, sec.len) else {
+                return VKD3D_ERROR_INVALID_ARGUMENT
+            }
+            push_bytes(mut bytes, payload)
+        }
+    }
+    let signed_ok = (try dxbc_core.sign_container(mut bytes.items.slice_mut(0u64, bytes.len()))).is_ok()
+    if !signed_ok { return VKD3D_ERROR_INVALID_ARGUMENT }
+    vk_publish_code(mut st, dst, bytes, false)
+}
+
+priv fn vkd3d_shader_get_version_impl(
+    mut st: Wined3dExtState,
+    major: u64,
+    minor: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    write_u32_checked(major, 2u32)
+    write_u32_checked(minor, 2u32)
+    if st.version_str_va == 0u64 {
+        let s: str = "vkd3d-shader 2.2 (Wine bundled)"
+        let raw: [u8] = s
+        let buf: Vec<u8> = Vec.with_capacity(raw.len() + 1u64)
+        push_bytes(mut buf, raw)
+        buf.push(0u8)
+        st.version_str_va = heap_dup_bytes(mut st, buf) ?? 0u64
+    }
+    st.version_str_va
+}

@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d.rs and
+// crates/win32-rt/src/misc/wined3d/objects.rs.
+// Upstream: Wine 12 include/wine/wined3d.h and dlls/wined3d (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// Core constants, dispatch VA band (`0x7F`), Win64 ABI argument/result types,
+/// owned `Wined3dExtState` with idempotent `.destroy()` / `.destroy_with_host()`,
+/// deferred parent-destruction queue, and public cross-slice bridge helpers for
+/// sibling `win32_wined3d_core` (slot `0x7E`) and `port-runner`.
+namespace win32_wined3d_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WINED3D_DLL: str = "wined3d.dll"
+
+/// Exclusive 16 MiB synthetic dispatch band `[DISPATCH_BASE, DISPATCH_BAND_END)`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7F00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_8000_0000u64
+/// Exact number of local `.FnPtr` exports (`0..147`).
+pub const EXPORT_COUNT: u64 = 147u64
+/// Number of `DataPtr` exports (`wined3d.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports (`wined3d.spec` has none).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Number of forwarder exports (`wined3d.spec` has none).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens (`0xFFFF_4000_7F00_0930`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// HRESULT, D3DERR, DXGI_ERROR, and vkd3d-shader status codes
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = 0i32
+pub const E_NOTIMPL: i32 = -2147467263i32          // 0x80004001
+pub const E_NOINTERFACE: i32 = -2147467262i32      // 0x80004002
+pub const E_FAIL: i32 = -2147467259i32             // 0x80004005
+pub const E_OUTOFMEMORY: i32 = -2147024882i32      // 0x8007000E
+pub const E_INVALIDARG: i32 = -2147024809i32       // 0x80070057
+
+pub const D3DERR_INVALIDCALL: i32 = -2005530516i32 // 0x8876086C
+pub const D3DERR_NOTAVAILABLE: i32 = -2005530518i32 // 0x8876086A
+pub const HR_INVALID: i32 = D3DERR_INVALIDCALL
+pub const HR_NOT_AVAILABLE: i32 = D3DERR_NOTAVAILABLE
+pub const HR_INVALID_RECT: i32 = -2005532522i32    // 0x88760096
+pub const HR_SURFACE_BUSY: i32 = -2005532242i32    // 0x887601AE
+pub const HR_INVISIBLE: i32 = -2005532095i32       // 0x88760241
+pub const HR_NOT_OVERLAY: i32 = -2005532092i32     // 0x88760244
+pub const HR_NOT_LOCKED: i32 = -2005532088i32      // 0x88760248
+
+pub const DXGI_ERROR_UNSUPPORTED: i32 = -2005270524i32             // 0x887A0004
+pub const DXGI_ERROR_DEVICE_REMOVED: i32 = -2005270523i32          // 0x887A0005
+pub const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: i32 = -2005270494i32 // 0x887A0022
+
+pub const VKD3D_ERROR_OUT_OF_MEMORY: i32 = -2i32
+pub const VKD3D_ERROR_INVALID_ARGUMENT: i32 = -3i32
+pub const VKD3D_ERROR_INVALID_SHADER: i32 = -4i32
+pub const VKD3D_ERROR_NOT_IMPLEMENTED: i32 = -5i32
+
+// ---------------------------------------------------------------------------
+// WineD3D format, usage, and renderer constants
+// ---------------------------------------------------------------------------
+
+pub const WINED3D_RENDERER_NO3D: u32 = 3u32
+pub const NO3D_FEATURE_LEVEL: u32 = 0x5000u32
+
+pub const FMT_BGRA: u32 = 118u32
+pub const FMT_BGRX: u32 = 119u32
+pub const FMT_RGBA: u32 = 58u32
+pub const FMT_RGB565: u32 = 116u32
+pub const FMT_P8: u32 = 10u32
+pub const FMT_A8: u32 = 95u32
+pub const FMT_NV12: u32 = 0x3231564Eu32 // "NV12"
+pub const FMT_YV12: u32 = 0x32315659u32 // "YV12"
+
+pub const USAGE_DYNAMIC: u32 = 0x200u32
+pub const MAP_READ: u32 = 0x8000_0000u32
+pub const MAP_WRITE: u32 = 0x4000_0000u32
+
+pub const MODE_SWITCH: u32 = 0x1000u32
+pub const MODE_IMPLICIT: u32 = 0x10000u32
+pub const MODE_WAITABLE: u32 = 0x400000u32
+
+pub const VENDOR_APPLE: u32 = 0x106Bu32
+pub const SUBSYS_APPLE: u32 = 0x106B_0001u32
+pub const REVISION_APPLE: u32 = 1u32
+pub const UMD_DRIVER_VERSION: u64 = (32u64 << 48u64) | (15u64 << 16u64) | 4000u64
+pub const QPC_FREQUENCY: u64 = 10_000_000u64
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+
+// ---------------------------------------------------------------------------
+// Dense u32 discriminants (object kinds, view kinds, vkd3d alloc kinds)
+// ---------------------------------------------------------------------------
+
+pub const OBJ_DEVICE: u32 = 1u32
+pub const OBJ_RESOURCE: u32 = 2u32
+pub const OBJ_VK_INSTANCE: u32 = 3u32
+
+pub const VIEW_TARGET: u32 = 0u32
+pub const VIEW_SHADER: u32 = 1u32
+pub const VIEW_UNORDERED: u32 = 2u32
+pub const VIEW_DECODER: u32 = 3u32
+pub const VIEW_FORWARD_REFERENCE: u32 = 0x80u32
+
+pub const VK_ALLOC_MESSAGES: u32 = 1u32
+pub const VK_ALLOC_CODE: u32 = 2u32
+pub const VK_ALLOC_DXBC_SECTIONS: u32 = 3u32
+pub const VK_ALLOC_ROOT_PARAMS: u32 = 4u32
+pub const VK_ALLOC_ROOT_SAMPLERS: u32 = 5u32
+pub const VK_ALLOC_SCAN_DESCS: u32 = 6u32
+pub const VK_ALLOC_SIGNATURE: u32 = 7u32
+
+// 0x00-top-byte sequential handle seed matching the locked 0x7E/0x7F split
+// (`0x007E_0001` in core, `0x007F_0001` here). Never a top-byte tag constant.
+priv const HANDLE_SEED_LO: u64 = 0x0000_0000_007F_0001u64
+priv const HANDLE_SEED_LO_MAX: u64 = 0x0000_0000_007F_FFFFu64
+priv const HANDLE_SEED_HI: u64 = 0x0000_7F00_0000_0001u64
+
+// ---------------------------------------------------------------------------
+// Public ABI types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct Wined3dExtDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 register and stack-argument frame (72 B; omits `Copy`).
+/// `stack_args_va` points to the 5th positional argument (`rsp + 0x20` on `HostCall`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32_at(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_at(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u8_at(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.f32_bits_at(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => low_u32(a.xmm0)
+        1u64 => low_u32(a.xmm1)
+        2u64 => low_u32(a.xmm2)
+        3u64 => low_u32(a.xmm3)
+        _ => low_u32(a.arg(index))
+    }
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host`.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn ret_void() -> DispatchResult { DispatchResult {} }
+priv fn ret_u64(v: u64) -> DispatchResult { DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u32(v: u32) -> DispatchResult { DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_i32(v: i32) -> DispatchResult { DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false } }
+
+// ---------------------------------------------------------------------------
+// Shared cross-slice structs (`ViewInfo`, `ChainDesc`, `ParentRef`)
+// ---------------------------------------------------------------------------
+
+/// Guest parent pointer + optional `wined3d_parent_ops.wined3d_object_destroyed` callback VA.
+@derive(Copy, Default, Eq, Show)
+pub struct ParentRef {
+    pub addr: u64 = 0u64
+    pub destroyed: u64 = 0u64
+}
+
+/// Validated metadata for an RTV, SRV, UAV, or video decoder output view.
+@derive(Copy, Default, Eq, Show)
+pub struct ViewInfo {
+    pub device: u64 = 0u64
+    pub resource: u64 = 0u64
+    pub desc: [u32; 6] = [0u32; 6]
+    pub sub: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub stride: u32 = 0u32
+    pub all: bool = false
+    pub format: u32 = 0u32
+}
+
+/// Win64 `wined3d_swapchain_desc` (72 bytes, `window` at offset 40).
+@derive(Default, Eq, Show)
+pub struct ChainDesc {
+    pub output: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: u32 = 0u32
+    pub count: u32 = 0u32
+    pub bind: u32 = 0u32
+    pub samples: u32 = 0u32
+    pub quality: u32 = 0u32
+    pub effect: u32 = 0u32
+    pub window: u64 = 0u64
+    pub windowed: i32 = 0i32
+    pub auto_depth: i32 = 0i32
+    pub depth_format: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub refresh: u32 = 0u32
+    pub restore: i32 = 0i32
+}
+
+/// Registered window entry attached to a `Root` (`wined3d_register_window`).
+@derive(Copy, Default, Eq, Show)
+pub struct RootWindow {
+    pub hwnd: u64 = 0u64
+    pub device: u64 = 0u64
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct PendingDrop {
+    func: u64 = 0u64
+    parent: u64 = 0u64
+}
+
+priv struct VkAllocEntry {
+    kind: u32
+    children: Vec<u64>
+}
+
+@derive(Copy, Default, Eq)
+priv struct VkDeviceLink {
+    instance: u64 = 0u64
+    parent: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct OutputOwner {
+    output: u64 = 0u64
+    monitor: u32 = 0u32
+    exclusive: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Owned package state (`Wined3dExtState`)
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state for `win32_wined3d_ext`. Zero new TLS or global slots.
+pub struct Wined3dExtState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_handle: u64
+    priv next_cmd_id: u64
+    priv next_map_id: u64
+    priv next_dc_id: u64
+    priv version_str_va: u64
+    priv mutex_depth: u32
+    priv defer_depth: u32
+    priv pending_drops: Vec<PendingDrop>
+
+    priv roots: Map<u64, RootEntry>
+    priv adapters: Map<u64, AdapterEntry>
+    priv outputs: Map<u64, OutputEntry>
+    priv output_owners: Vec<OutputOwner>
+    priv budget_cookies: Vec<u32>
+
+    priv palettes: Map<u64, PaletteEntry>
+    priv decls: Map<u64, DeclEntry>
+    priv shaders: Map<u64, ShaderEntry>
+    priv views: Map<u64, ViewEntry>
+    priv cmd_lists: Map<u64, CmdListEntry>
+    priv ext_cmds: Map<u64, ExtCmdEntry>
+    priv chain_states: Map<u64, ChainStateEntry>
+    priv decoders: Map<u64, DecoderEntry>
+
+    priv deferred_maps: Map<u64, DeferredMapEntry>
+    priv surface_dcs: Map<u64, SurfaceDcEntry>
+    priv vk_allocs: Map<u64, VkAllocEntry>
+    priv vk_device_links: Map<u64, VkDeviceLink>
+    priv destroyed: bool
+}
+
+/// Construct an empty, zero-alloc `Wined3dExtState`. The internal `GuestHeap`
+/// is created lazily on the first allocation requiring guest-visible storage.
+pub fn Wined3dExtState.new() -> Wined3dExtState {
+    Wined3dExtState {
+        heap: .None
+        next_handle: HANDLE_SEED_LO
+        next_cmd_id: 1u64
+        next_map_id: 1u64
+        next_dc_id: 1u64
+        version_str_va: 0u64
+        mutex_depth: 0u32
+        defer_depth: 0u32
+        pending_drops: []
+        roots: Map.new()
+        adapters: Map.new()
+        outputs: Map.new()
+        output_owners: []
+        budget_cookies: []
+        palettes: Map.new()
+        decls: Map.new()
+        shaders: Map.new()
+        views: Map.new()
+        cmd_lists: Map.new()
+        ext_cmds: Map.new()
+        chain_states: Map.new()
+        decoders: Map.new()
+        deferred_maps: Map.new()
+        surface_dcs: Map.new()
+        vk_allocs: Map.new()
+        vk_device_links: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform Wave W5 contract.
+pub fn new() -> Wined3dExtState {
+    Wined3dExtState.new()
+}
+
+pub fn Wined3dExtState.is_destroyed(st: Wined3dExtState) -> bool {
+    st.destroyed
+}
+
+/// Allocate the next unique `0x00`-top-byte handle (`0x007F_0001+`).
+pub fn alloc_handle(mut st: Wined3dExtState) -> u64 {
+    let h = st.next_handle
+    if h >= HANDLE_SEED_LO && h < HANDLE_SEED_LO_MAX {
+        st.next_handle = h + 1u64
+    } else if h == HANDLE_SEED_LO_MAX {
+        st.next_handle = HANDLE_SEED_HI
+    } else {
+        let next = wrap_add64(h, 1u64) & 0x00FF_FFFF_FFFF_FFFFu64
+        st.next_handle = if next <= HANDLE_SEED_LO_MAX { HANDLE_SEED_HI } else { next }
+    }
+    h
+}
+
+priv fn enter_defer(mut st: Wined3dExtState) {
+    st.defer_depth = std.u32.saturating_add(st.defer_depth, 1u32)
+}
+
+priv fn leave_defer(mut st: Wined3dExtState) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if st.defer_depth > 0u32 {
+        st.defer_depth -= 1u32
+    }
+    if st.defer_depth == 0u32 && !st.pending_drops.is_empty() {
+        let pending = std.mem.take(mut st.pending_drops)
+        for item in pending {
+            if item.func != 0u64 {
+                let _ = Wined3dExtHost.call_guest2(item.func, item.parent, 0u64)
+            }
+        }
+    }
+}
+
+priv fn schedule_parent_drop(mut st: Wined3dExtState, p: ParentRef) {
+    if p.destroyed != 0u64 {
+        st.pending_drops.push(PendingDrop { func: p.destroyed, parent: p.addr })
+    }
+}
+
+/// Release all tracked host references, destroy the lazy `GuestHeap`, and
+/// clear every table. Safe to call repeatedly.
+pub fn Wined3dExtState.destroy_with_host(mut st: Wined3dExtState) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    for k in st.outputs.keys_view() {
+        if st.outputs.get_view(k) is .Some(o) && o.gamma_dc != 0u64 {
+            Wined3dExtHost.gdi_delete_dc(o.gamma_dc)
+        }
+    }
+    st.outputs.clear()
+    st.adapters.clear()
+    st.roots.clear()
+    st.output_owners.clear()
+
+    let cookies = std.mem.take(mut st.budget_cookies)
+    for c in cookies {
+        Wined3dExtHost.unregister_budget_notification(c)
+    }
+
+    for k in st.decoders.keys_view() {
+        if st.decoders.get_view(k) is .Some(d) {
+            if d.codec_id != 0u64 {
+                Wined3dExtHost.vt_h264_destroy(d.codec_id)
+            }
+            if d.has_view && d.view_handle != 0u64 {
+                let _ = d.view_handle
+            }
+            for i in 0u64..4u64 {
+                if d.buffers[i] != 0u64 {
+                    let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, d.buffers[i])
+                }
+            }
+            if d.device != 0u64 {
+                let _ = Wined3dExtHost.obj_release(OBJ_DEVICE, d.device)
+            }
+        }
+    }
+    st.decoders.clear()
+
+    for k in st.views.keys_view() {
+        if st.views.get_view(k) is .Some(v) && v.owns_resource && v.info.resource != 0u64 {
+            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, v.info.resource)
+        }
+    }
+    st.views.clear()
+
+    for k in st.surface_dcs.keys_view() {
+        if st.surface_dcs.get_view(k) is .Some(dc) {
+            Wined3dExtHost.gdi_destroy_external_surface_dc(dc.dc, dc.bitmap)
+        }
+    }
+    st.surface_dcs.clear()
+
+    for k in st.deferred_maps.keys_view() {
+        if st.deferred_maps.get_view(k) is .Some(m) && m.dest != 0u64 {
+            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, m.dest)
+        }
+    }
+    st.deferred_maps.clear()
+
+    let cmd_keys: Vec<u64> = []
+    for k in st.ext_cmds.keys_view() { cmd_keys.push(k) }
+    let local_cmd_set: Set<u64> = Set.new()
+    for k in cmd_keys { let _ = local_cmd_set.insert(k) }
+
+    for k in st.cmd_lists.keys_view() {
+        if st.cmd_lists.get_view(k) is .Some(cl) {
+            for cid in cl.cmd_ids {
+                if !local_cmd_set.contains(cid) {
+                    Wined3dExtHost.ctx_release_cmd(cid)
+                }
+            }
+        }
+    }
+    st.cmd_lists.clear()
+
+    for k in cmd_keys {
+        if st.ext_cmds.remove(k) is .Some(ec) {
+            drop_ext_cmd_resources(mut st, move ec.cmd)
+        }
+    }
+    st.ext_cmds.clear()
+
+    for k in st.vk_device_links.keys_view() {
+        if st.vk_device_links.lookup(k) is .Some(link) {
+            if link.instance != 0u64 {
+                let _ = Wined3dExtHost.obj_release(OBJ_VK_INSTANCE, link.instance)
+            }
+            if link.parent != 0u64 {
+                let _ = Wined3dExtHost.com_release(link.parent)
+            }
+        }
+    }
+    st.vk_device_links.clear()
+
+    st.palettes.clear()
+    st.decls.clear()
+    st.shaders.clear()
+    st.chain_states.clear()
+    st.vk_allocs.clear()
+    st.pending_drops.clear()
+    st.version_str_va = 0u64
+    st.mutex_depth = 0u32
+    st.defer_depth = 0u32
+
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Idempotent teardown using `Wined3dExtHost.Unavailable`.
+pub fn Wined3dExtState.destroy(mut st: Wined3dExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { Wined3dExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Return global `DataPtr` exports (`wined3d.dll` has none).
+pub fn data_exports(_st: Wined3dExtState) -> Vec<Wined3dExtDataExport> {
+    []
+}

@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/ (host & cross-slice interface).
+// Upstream: Wine 12 dlls/wined3d and libs/vkd3d (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// Value-typed fail-closed host bridge `Wined3dExtHost` (default `.Unavailable`)
+/// decoupling `win32_wined3d_ext` (slot `0x7F`) from OS/display/GDI/USER32/
+/// VideoToolbox/D3D12/DXIL services, guest VM probes, guest callbacks, and
+/// sibling `win32_wined3d_core` (slot `0x7E`).
+namespace win32_wined3d_ext
+
+// ---------------------------------------------------------------------------
+// Plain value-typed host records (zero raw host pointer exposure)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostDisplayMode {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub refresh_hz: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct HostMonitor {
+    pub id: u32 = 0u32
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+    pub refresh_hz: u32 = 60u32
+    pub hmonitor: u64 = 0u64
+    pub modes: Vec<HostDisplayMode> = []
+}
+
+@derive(Default, Eq, Show)
+pub struct HostGpuInfo {
+    pub available: bool = false
+    pub name: str = "CPU (NO3D)"
+    pub reported_vram: u64 = 0u64
+    pub physical_memory: u64 = 0u64
+    pub pci_device_id: u32 = 0u32
+    pub luid: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostVramBudget {
+    pub available: bool = false
+    pub budget: u64 = 0u64
+    pub current: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostBudgetReg {
+    pub hr: i32 = DXGI_ERROR_UNSUPPORTED
+    pub cookie: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostRect {
+    pub ok: bool = false
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64 {
+    pub hr: i32 = E_NOTIMPL
+    pub value: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostExtDc {
+    pub ok: bool = false
+    pub dc: u64 = 0u64
+    pub bitmap: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostCtxInfo {
+    pub valid: bool = false
+    pub device: u64 = 0u64
+    pub deferred: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostTopology {
+    pub valid: bool = false
+    pub topology: u32 = 0u32
+    pub patch: u32 = 0u32
+}
+
+/// Snapshot of a `0x7E`-owned `Resource` header (omits `Copy`, >64 B).
+@derive(Default, Eq, Show)
+pub struct HostResourceInfo {
+    pub valid: bool = false
+    pub device: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub format: u32 = 0u32
+    pub samples: u32 = 0u32
+    pub quality: u32 = 0u32
+    pub usage: u32 = 0u32
+    pub bind: u32 = 0u32
+    pub access: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u32 = 0u32
+    pub size: u32 = 0u32
+    pub levels: u32 = 0u32
+    pub layers: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub stride: u32 = 0u32
+    pub swapchain: u64 = 0u64
+    pub identity_srv: u64 = 0u64
+    pub parent_addr: u64 = 0u64
+    pub sub_count: u32 = 0u32
+}
+
+pub fn HostResourceInfo.is_texture(r: HostResourceInfo) -> bool {
+    r.kind != 1u32
+}
+
+/// Snapshot of one `Sub` inside a `0x7E`-owned `Resource` (omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct HostSubInfo {
+    pub valid: bool = false
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub d: u32 = 0u32
+    pub row: u32 = 0u32
+    pub slice: u32 = 0u32
+    pub size: u32 = 0u32
+    pub addr: u64 = 0u64
+    pub owned: bool = false
+    pub maps: u32 = 0u32
+    pub dc_refs: u32 = 0u32
+    pub parent_addr: u64 = 0u64
+    pub ov_target: u64 = 0u64
+    pub ov_target_idx: u32 = 0u32
+    pub ov_src: [i32; 4] = [0i32; 4]
+    pub ov_dst: [i32; 4] = [0i32; 4]
+}
+
+pub fn HostSubInfo.busy(s: HostSubInfo) -> bool {
+    s.maps != 0u32 || s.dc_refs != 0u32
+}
+
+pub fn HostSubInfo.full(s: HostSubInfo) -> [u32; 6] {
+    [0u32, 0u32, s.w, s.h, 0u32, s.d]
+}
+
+pub fn HostSubInfo.rect(s: HostSubInfo) -> [i32; 4] {
+    [0i32, 0i32, s.w.cast_signed(), s.h.cast_signed()]
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostViewport {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub min_z: u32 = 0u32
+    pub max_z: u32 = 0x3F80_0000u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostRectI32 {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostStream {
+    pub buffer: u64 = 0u64
+    pub offset: u32 = 0u32
+    pub stride: u32 = 0u32
+    pub frequency: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostCbBinding {
+    pub slot: u32 = 0u32
+    pub handle: u64 = 0u64
+    pub offset: u32 = 0u32
+    pub size: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct HostViewBinding {
+    pub slot: u32 = 0u32
+    pub handle: u64 = 0u64
+    pub has_view: bool = false
+    pub view: ViewInfo = ViewInfo {}
+}
+
+/// 26 `u32` words matching `wined3d_light` / `LightData = [u32; 26]`.
+@derive(Default, Eq, Show)
+pub struct HostLightData {
+    pub words: [u32; 26] = [0u32; 26]
+}
+
+/// Minimal `BlockState` snapshot for `vertices.rs` and `lighting.rs`.
+@derive(Default, Eq, Show)
+pub struct HostBlockSnapshot {
+    pub valid: bool = false
+    pub declaration: u64 = 0u64
+    pub streams: Vec<HostStream> = []
+    pub rs: Vec<u32> = []
+    pub view_mat: [u32; 16] = [0u32; 16]
+    pub proj_mat: [u32; 16] = [0u32; 16]
+    pub world_mats: Vec<u32> = []
+    pub material: [u32; 17] = [0u32; 17]
+    pub viewport: HostViewport = HostViewport {}
+    pub lights: Vec<HostLightData> = []
+}
+
+/// Pipeline snapshot captured by `clear_device`, `draw`, and `compute`.
+@derive(Default, Eq, Show)
+pub struct HostPipelineSnapshot {
+    pub valid: bool = false
+    pub topology: u32 = 0u32
+    pub patch: u32 = 0u32
+    pub viewports: Vec<HostViewport> = []
+    pub scissors: Vec<HostRectI32> = []
+    pub factor: [u32; 4] = [0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0000u32]
+    pub mask: u32 = 0xFFFF_FFFFu32
+    pub stencil: u32 = 0u32
+    pub predicate_allows: bool = true
+
+    pub declaration: u64 = 0u64
+    pub index_buffer: u64 = 0u64
+    pub index_format: u32 = 0u32
+    pub index_offset: u32 = 0u32
+    pub streams: Vec<HostStream> = []
+
+    pub has_any_gfx_shader: bool = false
+    pub has_any_stream_output: bool = false
+    pub has_extra_target: bool = false
+    pub has_ps_srv: bool = false
+    pub cs_shader: u64 = 0u64
+
+    pub rts: Vec<HostViewBinding> = []
+    pub has_dsv: bool = false
+    pub dsv: ViewInfo = ViewInfo {}
+    pub cs_cbs: Vec<HostCbBinding> = []
+    pub cs_srvs: Vec<HostViewBinding> = []
+    pub cs_uavs: Vec<HostViewBinding> = []
+
+    pub raster_desc: [u32; 9] = [3u32, 3u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32]
+    pub ds_desc: [u32; 14] = [1u32, 1u32, 2u32, 0u32, 255u32, 255u32, 1u32, 1u32, 1u32, 8u32, 1u32, 1u32, 1u32, 8u32]
+    pub blend_desc: [u32; 8] = [0u32, 2u32, 1u32, 1u32, 2u32, 1u32, 1u32, 15u32]
+
+    pub has_legacy: bool = false
+    pub legacy_rs: Vec<u32> = []
+    pub legacy_view: [u32; 16] = [0u32; 16]
+    pub legacy_proj: [u32; 16] = [0u32; 16]
+    pub legacy_worlds: Vec<u32> = []
+    pub legacy_material: [u32; 17] = [0u32; 17]
+    pub lights: Vec<HostLightData> = []
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostStats {
+    pub vertices: u64 = 0u64
+    pub primitives: u64 = 0u64
+    pub vertex_invocations: u64 = 0u64
+    pub clip_input: u64 = 0u64
+    pub clip_output: u64 = 0u64
+    pub fragments: u64 = 0u64
+    pub visible: u64 = 0u64
+    pub compute: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostDxilScan {
+    pub status: i32 = VKD3D_ERROR_NOT_IMPLEMENTED
+    pub is_compute: bool = false
+    pub group_x: u32 = 0u32
+    pub group_y: u32 = 0u32
+    pub group_z: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct HostDecodeResult {
+    pub hr: i32 = HR_NOT_AVAILABLE
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub nv12: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------------------
+// Host service contract (`Wined3dExtHost`)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host bridge for `win32_wined3d_ext`. Defaults to fail-closed
+/// `Wined3dExtHost.Unavailable`.
+pub service Wined3dExtHost default Wined3dExtHost.Unavailable {
+    // Guest VM probes & callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest2(fn_va: u64, a0: u64, a1: u64) -> Option<u64>
+    fn mutex_lock()
+    fn mutex_unlock()
+
+    // Display, GPU, clock, DXGI budget notifications
+    fn list_monitors() -> Vec<HostMonitor>
+    fn find_monitor(id: u32) -> Option<HostMonitor>
+    fn adapter_gpu_info() -> HostGpuInfo
+    fn dynamic_vram_budget() -> HostVramBudget
+    fn interrupt_time_100ns() -> Option<u64>
+    fn broadcast_display_change(bpp: i32, width: i32, height: i32)
+    fn register_budget_notification(event: u64) -> HostBudgetReg
+    fn unregister_budget_notification(cookie: u32)
+
+    // USER32 / GDI32 helpers
+    fn win_is_window(hwnd: u64) -> bool
+    fn win_get_client_rect(hwnd: u64) -> HostRect
+    fn win_get_window_rect(hwnd: u64) -> HostRect
+    fn win_get_window_long(hwnd: u64, index: i32) -> u32
+    fn win_adjust_window_rect_ex(left: i32, top: i32, right: i32, bottom: i32, style: u32, exstyle: u32) -> HostRect
+    fn win_move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32) -> bool
+    fn gdi_create_compatible_dc() -> u64
+    fn gdi_delete_dc(dc: u64)
+    fn gdi_set_device_gamma_ramp(dc: u64, ramp_va: u64) -> bool
+    fn gdi_get_device_gamma_ramp(dc: u64, ramp_va: u64) -> bool
+    fn gdi_set_dib_color_table(dc: u64, entries_va: u64, count: u32)
+    fn gdi_create_external_surface_dc(w: u64, h: u64, row: u64, addr: u64, size: u64) -> HostExtDc
+    fn gdi_destroy_external_surface_dc(dc: u64, bitmap: u64)
+
+    // VideoToolbox H.264 decoder bridge
+    fn vt_h264_available() -> bool
+    fn vt_h264_create() -> u64
+    fn vt_h264_destroy(codec_id: u64)
+    fn vt_h264_decode_nv12(codec_id: u64, sps: [u8], pps: [u8], au: [u8]) -> HostDecodeResult
+
+    // Sibling `0x7E` (`win32_wined3d_core`) object refcounts & queries
+    fn obj_retain(kind: u32, handle: u64) -> u32
+    fn obj_release(kind: u32, handle: u64) -> u32
+    fn is_device(device: u64) -> bool
+    fn device_adapter(device: u64) -> u64
+    fn device_root(device: u64) -> u64
+    fn device_immediate_context(device: u64) -> u64
+    fn device_apply_stateblock(device: u64, block: u64)
+    fn block_snapshot(block: u64, device: u64) -> HostBlockSnapshot
+    fn publish_stats(device: u64, stats: HostStats)
+
+    // Sibling `0x7E` context & command-queue bridge
+    fn ctx_info(ctx: u64) -> HostCtxInfo
+    fn ctx_get_topology(ctx: u64) -> HostTopology
+    fn ctx_set_topology(ctx: u64, topology: u32, patch: u32)
+    fn ctx_get_viewports(ctx: u64) -> Option<Vec<HostViewport>>
+    fn ctx_set_viewports(ctx: u64, vps: [HostViewport])
+    fn ctx_get_scissors(ctx: u64) -> Option<Vec<HostRectI32>>
+    fn ctx_set_scissors(ctx: u64, rects: [HostRectI32])
+    fn ctx_reset_state(ctx: u64)
+    fn ctx_enqueue_cmd(ctx: u64, cmd_id: u64) -> i32
+    fn ctx_take_cmds(ctx: u64) -> Option<Vec<u64>>
+    fn ctx_extend_cmds(ctx: u64, cmd_ids: [u64])
+    fn ctx_retain_cmd(cmd_id: u64)
+    fn ctx_release_cmd(cmd_id: u64)
+    fn ctx_exec_cmd(cmd_id: u64) -> i32
+    fn ctx_pipeline_snapshot(ctx: u64) -> HostPipelineSnapshot
+
+    // Sibling `0x7E` resource & subresource bridge
+    fn is_resource(res: u64) -> bool
+    fn res_info(res: u64) -> HostResourceInfo
+    fn res_set_identity_srv(res: u64, srv: u64) -> bool
+    fn res_sub_info(res: u64, idx: u32) -> HostSubInfo
+    fn res_any_dc_busy(res: u64) -> bool
+    fn res_any_busy(res: u64) -> bool
+    fn res_sub_set_maps(res: u64, idx: u32, maps: u32)
+    fn res_sub_set_dc_refs(res: u64, idx: u32, refs: u32)
+    fn res_sub_set_overlay(res: u64, idx: u32, target: u64, target_idx: u32, src: [i32; 4], dst: [i32; 4])
+    fn res_mark(res: u64, idx: u32, area: [u32; 6])
+    fn res_buffer_create(dev: u64, size: u32, usage: u32, bind: u32, access: u32) -> HostU64
+
+    // Sibling `0x7E` vkd3d instance & foreign alloc disposal
+    fn vk_new_instance(create_info_va: u64) -> HostU64
+    fn vk_dispose_foreign(kind: u32, addr: u64)
+    fn translate_dxil_strict(bytes: [u8]) -> HostDxilScan
+
+    // Native D3D12 COM / IUnknown bridge (`vk_device.rs`)
+    fn com_add_ref(ptr: u64) -> u32
+    fn com_release(ptr: u64) -> u32
+    fn d3d12_create_device(level: u32, iid_lo: u64, iid_hi: u64, want_out: bool) -> HostU64
+    fn d3d12_is_device(ptr: u64) -> bool
+    fn d3d12_is_device_removed(ptr: u64) -> bool
+    fn d3d12_is_resource(ptr: u64) -> bool
+    fn d3d12_is_queue(ptr: u64) -> bool
+    fn d3d12_is_fence(ptr: u64) -> bool
+    fn d3d12_queue_signal_on_cpu(queue: u64, fence: u64, value: u64) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// Default fail-closed layer (`Wined3dExtHost.Unavailable`)
+// ---------------------------------------------------------------------------
+
+pub layer Wined3dExtHost.Unavailable: Wined3dExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add64(addr, len).is_some()
+    }
+    fn call_guest2(_fn_va: u64, _a0: u64, _a1: u64) -> Option<u64> { .None }
+    fn mutex_lock() {}
+    fn mutex_unlock() {}
+
+    fn list_monitors() -> Vec<HostMonitor> { [] }
+    fn find_monitor(_id: u32) -> Option<HostMonitor> { .None }
+    fn adapter_gpu_info() -> HostGpuInfo { HostGpuInfo {} }
+    fn dynamic_vram_budget() -> HostVramBudget { HostVramBudget {} }
+    fn interrupt_time_100ns() -> Option<u64> { .None }
+    fn broadcast_display_change(_bpp: i32, _width: i32, _height: i32) {}
+    fn register_budget_notification(_event: u64) -> HostBudgetReg { HostBudgetReg { hr: DXGI_ERROR_UNSUPPORTED, cookie: 0u32 } }
+    fn unregister_budget_notification(_cookie: u32) {}
+
+    fn win_is_window(_hwnd: u64) -> bool { false }
+    fn win_get_client_rect(_hwnd: u64) -> HostRect { HostRect {} }
+    fn win_get_window_rect(_hwnd: u64) -> HostRect { HostRect {} }
+    fn win_get_window_long(_hwnd: u64, _index: i32) -> u32 { 0u32 }
+    fn win_adjust_window_rect_ex(_l: i32, _t: i32, _r: i32, _b: i32, _s: u32, _e: u32) -> HostRect { HostRect {} }
+    fn win_move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32) -> bool { false }
+    fn gdi_create_compatible_dc() -> u64 { 0u64 }
+    fn gdi_delete_dc(_dc: u64) {}
+    fn gdi_set_device_gamma_ramp(_dc: u64, _ramp_va: u64) -> bool { false }
+    fn gdi_get_device_gamma_ramp(_dc: u64, _ramp_va: u64) -> bool { false }
+    fn gdi_set_dib_color_table(_dc: u64, _entries_va: u64, _count: u32) {}
+    fn gdi_create_external_surface_dc(_w: u64, _h: u64, _row: u64, _addr: u64, _size: u64) -> HostExtDc { HostExtDc {} }
+    fn gdi_destroy_external_surface_dc(_dc: u64, _bitmap: u64) {}
+
+    fn vt_h264_available() -> bool { false }
+    fn vt_h264_create() -> u64 { 0u64 }
+    fn vt_h264_destroy(_codec_id: u64) {}
+    fn vt_h264_decode_nv12(_codec_id: u64, _sps: [u8], _pps: [u8], _au: [u8]) -> HostDecodeResult { HostDecodeResult {} }
+
+    fn obj_retain(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn obj_release(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn is_device(_device: u64) -> bool { false }
+    fn device_adapter(_device: u64) -> u64 { 0u64 }
+    fn device_root(_device: u64) -> u64 { 0u64 }
+    fn device_immediate_context(_device: u64) -> u64 { 0u64 }
+    fn device_apply_stateblock(_device: u64, _block: u64) {}
+    fn block_snapshot(_block: u64, _device: u64) -> HostBlockSnapshot { HostBlockSnapshot {} }
+    fn publish_stats(_device: u64, _stats: HostStats) {}
+
+    fn ctx_info(_ctx: u64) -> HostCtxInfo { HostCtxInfo {} }
+    fn ctx_get_topology(_ctx: u64) -> HostTopology { HostTopology {} }
+    fn ctx_set_topology(_ctx: u64, _topology: u32, _patch: u32) {}
+    fn ctx_get_viewports(_ctx: u64) -> Option<Vec<HostViewport>> { .None }
+    fn ctx_set_viewports(_ctx: u64, _vps: [HostViewport]) {}
+    fn ctx_get_scissors(_ctx: u64) -> Option<Vec<HostRectI32>> { .None }
+    fn ctx_set_scissors(_ctx: u64, _rects: [HostRectI32]) {}
+    fn ctx_reset_state(_ctx: u64) {}
+    fn ctx_enqueue_cmd(_ctx: u64, _cmd_id: u64) -> i32 { HR_INVALID }
+    fn ctx_take_cmds(_ctx: u64) -> Option<Vec<u64>> { .None }
+    fn ctx_extend_cmds(_ctx: u64, _cmd_ids: [u64]) {}
+    fn ctx_retain_cmd(_cmd_id: u64) {}
+    fn ctx_release_cmd(_cmd_id: u64) {}
+    fn ctx_exec_cmd(_cmd_id: u64) -> i32 { HR_INVALID }
+    fn ctx_pipeline_snapshot(_ctx: u64) -> HostPipelineSnapshot { HostPipelineSnapshot {} }
+
+    fn is_resource(_res: u64) -> bool { false }
+    fn res_info(_res: u64) -> HostResourceInfo { HostResourceInfo {} }
+    fn res_set_identity_srv(_res: u64, _srv: u64) -> bool { false }
+    fn res_sub_info(_res: u64, _idx: u32) -> HostSubInfo { HostSubInfo {} }
+    fn res_any_dc_busy(_res: u64) -> bool { false }
+    fn res_any_busy(_res: u64) -> bool { false }
+    fn res_sub_set_maps(_res: u64, _idx: u32, _maps: u32) {}
+    fn res_sub_set_dc_refs(_res: u64, _idx: u32, _refs: u32) {}
+    fn res_sub_set_overlay(_res: u64, _idx: u32, _target: u64, _target_idx: u32, _src: [i32; 4], _dst: [i32; 4]) {}
+    fn res_mark(_res: u64, _idx: u32, _area: [u32; 6]) {}
+    fn res_buffer_create(_dev: u64, _size: u32, _usage: u32, _bind: u32, _access: u32) -> HostU64 {
+        HostU64 { hr: E_NOTIMPL, value: 0u64 }
+    }
+
+    fn vk_new_instance(_create_info_va: u64) -> HostU64 { HostU64 { hr: E_FAIL, value: 0u64 } }
+    fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
+    fn translate_dxil_strict(_bytes: [u8]) -> HostDxilScan { HostDxilScan {} }
+
+    fn com_add_ref(_ptr: u64) -> u32 { 0u32 }
+    fn com_release(_ptr: u64) -> u32 { 0u32 }
+    fn d3d12_create_device(_level: u32, _iid_lo: u64, _iid_hi: u64, _want_out: bool) -> HostU64 {
+        HostU64 { hr: DXGI_ERROR_UNSUPPORTED, value: 0u64 }
+    }
+    fn d3d12_is_device(_ptr: u64) -> bool { false }
+    fn d3d12_is_device_removed(_ptr: u64) -> bool { false }
+    fn d3d12_is_resource(_ptr: u64) -> bool { false }
+    fn d3d12_is_queue(_ptr: u64) -> bool { false }
+    fn d3d12_is_fence(_ptr: u64) -> bool { false }
+    fn d3d12_queue_signal_on_cpu(_queue: u64, _fence: u64, _value: u64) -> i32 { DXGI_ERROR_UNSUPPORTED }
+}

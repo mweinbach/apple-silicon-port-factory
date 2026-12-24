@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/d3d11/sm5.rs (Operand, RegIndex, OP_*, RT_*)
+// and crates/win32-rt/src/misc/wined3d/compute.rs.
+// Upstream: Wine 12 libs/vkd3d/libs/vkd3d-shader/tpf.c and dlls/wined3d/cs.c
+// (LGPL-2.1-or-later). Copyright (C) the Wine project authors.
+
+/// SM4/SM5 token opcodes, register types, and a flat (non-recursive) operand
+/// decoder shared by `vk_scan` and `compute`.
+namespace win32_wined3d_ext
+
+priv const OP_ADD: u32 = 0x00u32
+priv const OP_AND: u32 = 0x01u32
+priv const OP_BREAK: u32 = 0x02u32
+priv const OP_BREAKC: u32 = 0x03u32
+priv const OP_CALL: u32 = 0x04u32
+priv const OP_CALLC: u32 = 0x05u32
+priv const OP_CASE: u32 = 0x06u32
+priv const OP_CONTINUE: u32 = 0x07u32
+priv const OP_CONTINUEC: u32 = 0x08u32
+priv const OP_DEFAULT: u32 = 0x0Au32
+priv const OP_DIV: u32 = 0x0Eu32
+priv const OP_DP2: u32 = 0x0Fu32
+priv const OP_DP3: u32 = 0x10u32
+priv const OP_DP4: u32 = 0x11u32
+priv const OP_ELSE: u32 = 0x12u32
+priv const OP_ENDIF: u32 = 0x15u32
+priv const OP_ENDLOOP: u32 = 0x16u32
+priv const OP_ENDSWITCH: u32 = 0x17u32
+priv const OP_EQ: u32 = 0x18u32
+priv const OP_EXP: u32 = 0x19u32
+priv const OP_FRC: u32 = 0x1Au32
+priv const OP_FTOI: u32 = 0x1Bu32
+priv const OP_FTOU: u32 = 0x1Cu32
+priv const OP_GE: u32 = 0x1Du32
+priv const OP_IADD: u32 = 0x1Eu32
+priv const OP_IF: u32 = 0x1Fu32
+priv const OP_IEQ: u32 = 0x20u32
+priv const OP_IGE: u32 = 0x21u32
+priv const OP_ILT: u32 = 0x22u32
+priv const OP_IMAD: u32 = 0x23u32
+priv const OP_IMAX: u32 = 0x24u32
+priv const OP_IMIN: u32 = 0x25u32
+priv const OP_IMUL: u32 = 0x26u32
+priv const OP_INE: u32 = 0x27u32
+priv const OP_INEG: u32 = 0x28u32
+priv const OP_ISHL: u32 = 0x29u32
+priv const OP_ISHR: u32 = 0x2Au32
+priv const OP_ITOF: u32 = 0x2Bu32
+priv const OP_LABEL: u32 = 0x2Cu32
+priv const OP_LD: u32 = 0x2Du32
+priv const OP_LOG: u32 = 0x2Fu32
+priv const OP_LOOP: u32 = 0x30u32
+priv const OP_LT: u32 = 0x31u32
+priv const OP_MAD: u32 = 0x32u32
+priv const OP_MIN: u32 = 0x33u32
+priv const OP_MAX: u32 = 0x34u32
+priv const OP_CUSTOMDATA: u32 = 0x35u32
+priv const OP_MOV: u32 = 0x36u32
+priv const OP_MOVC: u32 = 0x37u32
+priv const OP_MUL: u32 = 0x38u32
+priv const OP_NE: u32 = 0x39u32
+priv const OP_NOP: u32 = 0x3Au32
+priv const OP_NOT: u32 = 0x3Bu32
+priv const OP_OR: u32 = 0x3Cu32
+priv const OP_RESINFO: u32 = 0x3Du32
+priv const OP_RET: u32 = 0x3Eu32
+priv const OP_RETC: u32 = 0x3Fu32
+priv const OP_ROUND_NE: u32 = 0x40u32
+priv const OP_ROUND_NI: u32 = 0x41u32
+priv const OP_ROUND_PI: u32 = 0x42u32
+priv const OP_ROUND_Z: u32 = 0x43u32
+priv const OP_RSQ: u32 = 0x44u32
+priv const OP_SQRT: u32 = 0x4Bu32
+priv const OP_SWITCH: u32 = 0x4Cu32
+priv const OP_SINCOS: u32 = 0x4Du32
+priv const OP_UDIV: u32 = 0x4Eu32
+priv const OP_ULT: u32 = 0x4Fu32
+priv const OP_UGE: u32 = 0x50u32
+priv const OP_UMUL: u32 = 0x51u32
+priv const OP_UMAD: u32 = 0x52u32
+priv const OP_UMAX: u32 = 0x53u32
+priv const OP_UMIN: u32 = 0x54u32
+priv const OP_USHR: u32 = 0x55u32
+priv const OP_UTOF: u32 = 0x56u32
+priv const OP_XOR: u32 = 0x57u32
+priv const OP_DCL_RESOURCE: u32 = 0x58u32
+priv const OP_DCL_CONSTANT_BUFFER: u32 = 0x59u32
+priv const OP_DCL_SAMPLER: u32 = 0x5Au32
+priv const OP_DCL_INPUT: u32 = 0x5Fu32
+priv const OP_DCL_TEMPS: u32 = 0x68u32
+priv const OP_DCL_INDEXABLE_TEMP: u32 = 0x69u32
+priv const OP_DCL_GLOBAL_FLAGS: u32 = 0x6Au32
+priv const OP_BUFINFO: u32 = 0x79u32
+priv const OP_RCP: u32 = 0x81u32
+priv const OP_F32TOF16: u32 = 0x82u32
+priv const OP_F16TOF32: u32 = 0x83u32
+priv const OP_COUNTBITS: u32 = 0x86u32
+priv const OP_FIRSTBIT_HI: u32 = 0x87u32
+priv const OP_FIRSTBIT_LO: u32 = 0x88u32
+priv const OP_FIRSTBIT_SHI: u32 = 0x89u32
+priv const OP_UBFE: u32 = 0x8Au32
+priv const OP_IBFE: u32 = 0x8Bu32
+priv const OP_BFI: u32 = 0x8Cu32
+priv const OP_BFREV: u32 = 0x8Du32
+priv const OP_SWAPC: u32 = 0x8Eu32
+priv const OP_DCL_THREAD_GROUP: u32 = 0x9Bu32
+priv const OP_DCL_UAV_TYPED: u32 = 0x9Cu32
+priv const OP_DCL_UAV_RAW: u32 = 0x9Du32
+priv const OP_DCL_UAV_STRUCTURED: u32 = 0x9Eu32
+priv const OP_DCL_TGSM_RAW: u32 = 0x9Fu32
+priv const OP_DCL_TGSM_STRUCTURED: u32 = 0xA0u32
+priv const OP_DCL_RESOURCE_RAW: u32 = 0xA1u32
+priv const OP_DCL_RESOURCE_STRUCTURED: u32 = 0xA2u32
+priv const OP_LD_UAV_TYPED: u32 = 0xA3u32
+priv const OP_STORE_UAV_TYPED: u32 = 0xA4u32
+priv const OP_LD_RAW: u32 = 0xA5u32
+priv const OP_STORE_RAW: u32 = 0xA6u32
+priv const OP_LD_STRUCTURED: u32 = 0xA7u32
+priv const OP_STORE_STRUCTURED: u32 = 0xA8u32
+priv const OP_ATOMIC_AND: u32 = 0xA9u32
+priv const OP_ATOMIC_OR: u32 = 0xAAu32
+priv const OP_ATOMIC_XOR: u32 = 0xABu32
+priv const OP_ATOMIC_CMP_STORE: u32 = 0xACu32
+priv const OP_ATOMIC_IADD: u32 = 0xADu32
+priv const OP_ATOMIC_IMAX: u32 = 0xAEu32
+priv const OP_ATOMIC_IMIN: u32 = 0xAFu32
+priv const OP_ATOMIC_UMAX: u32 = 0xB0u32
+priv const OP_ATOMIC_UMIN: u32 = 0xB1u32
+priv const OP_SYNC: u32 = 0xBEu32
+
+priv const RT_TEMP: u32 = 0x00u32
+priv const RT_INDEXABLE_TEMP: u32 = 0x03u32
+priv const RT_IMMCONST: u32 = 0x04u32
+priv const RT_IMMCONST64: u32 = 0x05u32
+priv const RT_RESOURCE: u32 = 0x07u32
+priv const RT_CONSTBUFFER: u32 = 0x08u32
+priv const RT_IMMCONSTBUFFER: u32 = 0x09u32
+priv const RT_NULL: u32 = 0x0Du32
+priv const RT_FUNCTION_BODY: u32 = 0x11u32
+priv const RT_UAV: u32 = 30u32
+priv const RT_TGSM: u32 = 31u32
+priv const RT_THREAD_ID: u32 = 32u32
+priv const RT_THREAD_GROUP_ID: u32 = 33u32
+priv const RT_THREAD_ID_IN_GROUP: u32 = 34u32
+priv const RT_THREAD_ID_IN_GROUP_FLATTENED: u32 = 36u32
+
+/// Arena-indexed operand index (supports arbitrary nesting depth without recursion).
+@derive(Copy, Default, Eq)
+priv struct Sm5RegIndex {
+    is_rel: bool = false
+    has_offset: bool = false
+    imm_val: u32 = 0u32
+    /// Index into `Sm5Arena.ops` when `is_rel == true`.
+    addr_op: u32 = 0u32
+}
+
+priv struct Sm5Operand {
+    token: u32
+    reg_type: u32
+    src_mod: u32
+    indices: Vec<Sm5RegIndex>
+    imm_u32: Vec<u32>
+}
+
+priv fn sm5_op_write_mask(op: Sm5Operand) -> u8 {
+    let dim = op.token & 3u32
+    if dim == 0u32 { return 0u8 }
+    if dim == 1u32 { return 1u8 }
+    if dim == 2u32 {
+        let mode = (op.token >> 2u32) & 3u32
+        if mode == 0u32 { return u32_low_u8((op.token >> 4u32) & 0xFu32) }
+    }
+    0xFu8
+}
+
+priv fn sm5_op_swizzle4(op: Sm5Operand) -> [u8; 4] {
+    let dim = op.token & 3u32
+    if dim == 0u32 || dim == 1u32 { return [0u8, 0u8, 0u8, 0u8] }
+    if dim == 2u32 {
+        let mode = (op.token >> 2u32) & 3u32
+        if mode == 1u32 {
+            let s = (op.token >> 4u32) & 0xFFu32
+            return [u32_low_u8(s & 3u32), u32_low_u8((s >> 2u32) & 3u32), u32_low_u8((s >> 4u32) & 3u32), u32_low_u8((s >> 6u32) & 3u32)]
+        }
+        if mode == 2u32 {
+            let c = u32_low_u8((op.token >> 4u32) & 3u32)
+            return [c, c, c, c]
+        }
+    }
+    [0u8, 1u8, 2u8, 3u8]
+}
+
+/// Decode one SM4/SM5 operand into `arena`, returning its index in `arena`.
+priv fn sm5_decode_operand(
+    words: [u32],
+    mut pos: u64,
+    mut arena: Vec<Sm5Operand>,
+    depth: u32,
+) -> Option<u32> {
+    if depth > 8u32 || pos >= words.len() { return .None }
+    let token = words[pos]
+    pos += 1u64
+    let src_mod = 0u32
+    let found_mod = false
+    let has_ext = (token & 0x8000_0000u32) != 0u32
+    while has_ext {
+        if pos >= words.len() { return .None }
+        let e = words[pos]
+        pos += 1u64
+        has_ext = (e & 0x8000_0000u32) != 0u32
+        if !found_mod && (e & 0x3Fu32) == 1u32 {
+            src_mod = (e >> 6u32) & 0xFFu32
+            found_mod = true
+        }
+    }
+    let reg_type = (token >> 12u32) & 0xFFu32
+    let order = (token >> 20u32) & 3u32
+    let indices: Vec<Sm5RegIndex> = Vec.with_capacity(order.to_u64())
+    for d in 0u32..order {
+        let shift = 22u32 + d * 3u32
+        let mode = (token >> shift) & 7u32
+        if mode == 0u32 {
+            if pos >= words.len() { return .None }
+            let imm = words[pos]
+            pos += 1u64
+            indices.push(Sm5RegIndex { is_rel: false, has_offset: false, imm_val: imm, addr_op: 0u32 })
+        } else if mode == 2u32 {
+            let .Some(sub) = sm5_decode_operand(words, mut pos, mut arena, depth + 1u32) else { return .None }
+            indices.push(Sm5RegIndex { is_rel: true, has_offset: false, imm_val: 0u32, addr_op: sub })
+        } else if mode == 3u32 {
+            if pos >= words.len() { return .None }
+            let imm = words[pos]
+            pos += 1u64
+            let .Some(sub) = sm5_decode_operand(words, mut pos, mut arena, depth + 1u32) else { return .None }
+            indices.push(Sm5RegIndex { is_rel: true, has_offset: true, imm_val: imm, addr_op: sub })
+        } else {
+            return .None
+        }
+    }
+    let imm_u32: Vec<u32> = []
+    if reg_type == RT_IMMCONST || reg_type == RT_IMMCONST64 {
+        let dim = token & 3u32
+        let count = if dim == 1u32 {
+            if reg_type == RT_IMMCONST64 { 2u64 } else { 1u64 }
+        } else if dim == 2u32 {
+            4u64
+        } else {
+            0u64
+        }
+        if pos + count > words.len() { return .None }
+        for _ in 0u64..count {
+            imm_u32.push(words[pos])
+            pos += 1u64
+        }
+    }
+    let id = arena.len().to_u32()
+    arena.push(Sm5Operand { token, reg_type, src_mod, indices: move indices, imm_u32: move imm_u32 })
+    .Some(id)
+}

@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/{fragments,raster,draw}.rs and
+// `capture`/`upload_owned` from crates/win32-rt/src/misc/wined3d/transfer.rs.
+// Upstream: Wine 12 include/wine/wined3d.h and dlls/wined3d/{device,cs}.c
+// (LGPL-2.1-or-later). Copyright (C) the Wine project authors.
+
+/// Single-sample CPU render-target stage, homogeneous-clip fixed-function
+/// rasterizer, and direct/indexed/indirect draw entry points (`3` exports).
+namespace win32_wined3d_ext
+
+// ---------------------------------------------------------------------------
+// Comparison helpers & staged CPU plane (`fragments.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn cmp_u32(func: u32, lhs: u32, rhs: u32) -> bool {
+    match func {
+        2u32 => lhs < rhs
+        3u32 => lhs == rhs
+        4u32 => lhs <= rhs
+        5u32 => lhs > rhs
+        6u32 => lhs != rhs
+        7u32 => lhs >= rhs
+        8u32 => true
+        _ => false
+    }
+}
+
+priv fn cmp_f32(func: u32, lhs: f32, rhs: f32) -> bool {
+    match func {
+        2u32 => lhs < rhs
+        3u32 => lhs == rhs
+        4u32 => lhs <= rhs
+        5u32 => lhs > rhs
+        6u32 => lhs != rhs
+        7u32 => lhs >= rhs
+        8u32 => true
+        _ => false
+    }
+}
+
+priv fn cmp_tb(func: u32, lhs: TexelBits, rhs: TexelBits) -> bool {
+    match func {
+        2u32 => tb_lt(lhs, rhs)
+        3u32 => lhs.lo == rhs.lo && lhs.hi == rhs.hi
+        4u32 => tb_lt(lhs, rhs) || (lhs.lo == rhs.lo && lhs.hi == rhs.hi)
+        5u32 => tb_lt(rhs, lhs)
+        6u32 => lhs.lo != rhs.lo || lhs.hi != rhs.hi
+        7u32 => tb_lt(rhs, lhs) || (lhs.lo == rhs.lo && lhs.hi == rhs.hi)
+        8u32 => true
+        _ => false
+    }
+}
+
+priv struct CpuPlane {
+    view: ViewInfo
+    area: [u32; 6]
+    w: u32
+    h: u32
+    row: u64
+    bytes: u64
+    pixels: Vec<u8>
+}
+
+priv fn plane_open(view: ViewInfo) -> Result<CpuPlane, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(view.resource)
+    if !r.valid { return .Err(HR_INVALID) }
+    let sub = Wined3dExtHost.res_sub_info(view.resource, view.sub)
+    let .Some(rfl) = format_layout(r.format) else { return .Err(HR_INVALID) }
+    let .Some(vfl) = format_layout(view.format) else { return .Err(HR_INVALID) }
+    if !sub.valid || !r.is_texture() || rfl.planar || rfl.bw != 1u32 || view.desc[5] != 1u32
+        || sub.busy() || !sub_available(sub, true) || !sub_available(sub, false)
+        || rfl.bytes != vfl.bytes
+    {
+        return .Err(HR_INVALID)
+    }
+    let z = if r.kind == 4u32 { view.desc[4] } else { 0u32 }
+    let area: [u32; 6] = [0u32, 0u32, view.width, view.height, z, z + 1u32]
+    if !sub_contains(sub, area, rfl) { return .Err(HR_INVALID) }
+    let bytes = rfl.bytes.to_u64()
+    let .Some(row) = checked_mul64(view.width.to_u64(), bytes) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(total) = checked_mul64(row, view.height.to_u64()) else { return .Err(E_OUTOFMEMORY) }
+    if total > 0xFFFF_FFFFu64 { return .Err(E_OUTOFMEMORY) }
+    let pixels = vec_zero_u8(total)
+    let src_base = sub_pixel(sub, area, rfl)
+    for y in 0u64..view.height.to_u64() {
+        let doff = y * row
+        if !guest_read_into(src_base + y * sub.row.to_u64(), mut pixels.items.slice_mut(doff, doff + row)) {
+            return .Err(HR_INVALID)
+        }
+    }
+    .Ok(CpuPlane {
+        view
+        area
+        w: view.width
+        h: view.height
+        row
+        bytes
+        pixels: move pixels
+    })
+}
+
+priv fn plane_finish(p: CpuPlane) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(p.view.resource)
+    if !r.valid { return .Err(HR_INVALID) }
+    let .Some(rfl) = format_layout(r.format) else { return .Err(HR_INVALID) }
+    let sub = Wined3dExtHost.res_sub_info(p.view.resource, p.view.sub)
+    if !sub.valid || !sub_contains(sub, p.area, rfl) || !sub_available(sub, true) || sub.busy() {
+        return .Err(HR_INVALID)
+    }
+    let dst_base = sub_pixel(sub, p.area, rfl)
+    let src = p.pixels.view_of()
+    for y in 0u64..p.h.to_u64() {
+        let soff = y * p.row
+        if !guest_write_from(dst_base + y * sub.row.to_u64(), src[soff..(soff + p.row)]) {
+            return .Err(HR_INVALID)
+        }
+    }
+    Wined3dExtHost.res_mark(p.view.resource, p.view.sub, p.area)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Depth/stencil test, blend, and fragment buffer (`fragments.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct DepthStage {
+    plane: CpuPlane
+    state: [u32; 14]
+    reference: u32
+    bytes: u64
+    depth_mask: TexelBits
+    stencil_mask: u32
+    shift: u32
+    is_float: bool
+}
+
+priv fn depth_open(view: ViewInfo, mut state: [u32; 14], reference: u32) -> Result<DepthStage, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let dl = match depth_layout(view.format) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if state[0] > 1u32 { return .Err(HR_NOT_AVAILABLE) }
+    if (view.desc[1] & 0x20u32) != 0u32 { state[1] = 0u32 }
+    if (view.desc[1] & 0x40u32) != 0u32 { state[5] = 0u32 }
+    if dl.stencil_bits == 0u32 { state[3] = 0u32 }
+    let .Some(fl) = format_layout(view.format) else { return .Err(HR_INVALID) }
+    let plane = match plane_open(view) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let sm = if dl.stencil_bits == 0u32 { 0u32 } else { (1u32 << dl.stencil_bits) - 1u32 }
+    .Ok(DepthStage {
+        plane: move plane
+        state
+        reference
+        bytes: fl.bytes.to_u64()
+        depth_mask: tb_mask_n(dl.depth_bits)
+        stencil_mask: sm
+        shift: dl.shift
+        is_float: dl.is_float
+    })
+}
+
+priv fn depth_test(mut d: DepthStage, x: u32, y: u32, z_in: f32, front: bool) -> bool {
+    let off = y.to_u64() * d.plane.row + x.to_u64() * d.bytes
+    let old = tb_from_bytes(d.plane.pixels, off, d.bytes)
+    let stencil = low_u32(tb_shr(old, d.shift).lo) & d.stencil_mask
+    let fb = if front { 6u64 } else { 10u64 }
+    let read_mask = d.state[4] & d.stencil_mask
+    let stencil_pass = d.state[3] == 0u32
+        || cmp_u32(d.state[fb + 3u64], d.reference & read_mask, stencil & read_mask)
+    let z = clamp_f32(z_in, 0.0f32, 1.0f32)
+    let depth = if d.is_float {
+        tb_from_u64(std.f32.to_bits(z).to_u64())
+    } else {
+        tb_from_u64(f64_to_u64_sat(std.f64.round_ties_even(z.to_f64() * d.depth_mask.lo.to_f64())))
+    }
+    let depth_pass = d.state[0] == 0u32 || (if d.is_float {
+        cmp_f32(d.state[2], z, std.f32.from_bits(low_u32(old.lo)))
+    } else {
+        cmp_tb(d.state[2], depth, tb_and(old, d.depth_mask))
+    })
+    let new_v = old
+    if d.state[3] != 0u32 {
+        let op = if !stencil_pass {
+            d.state[fb]
+        } else if !depth_pass {
+            d.state[fb + 1u64]
+        } else {
+            d.state[fb + 2u64]
+        }
+        let value = match op {
+            2u32 => 0u32
+            3u32 => d.reference
+            4u32 => min_u32(stencil + 1u32, d.stencil_mask)
+            5u32 => std.u32.saturating_sub(stencil, 1u32)
+            6u32 => stencil ^ 0xFFFF_FFFFu32
+            7u32 => std.u32.wrapping_add(stencil, 1u32)
+            8u32 => std.u32.wrapping_sub(stencil, 1u32)
+            _ => stencil
+        }
+        let mask = d.stencil_mask & d.state[5]
+        let mshift = tb_shl(tb_from_u64(mask.to_u64()), d.shift)
+        let vshift = tb_shl(tb_from_u64((value & mask).to_u64()), d.shift)
+        new_v = tb_or(tb_and(old, tb_not(mshift)), vshift)
+    }
+    if stencil_pass && depth_pass && d.state[0] != 0u32 && d.state[1] != 0u32 {
+        new_v = tb_or(tb_and(new_v, tb_not(d.depth_mask)), depth)
+    }
+    if new_v.lo != old.lo || new_v.hi != old.hi {
+        let plen = d.plane.pixels.len()
+        tb_to_bytes(mut d.plane.pixels.items.slice_mut(0u64, plen), off, d.bytes, new_v)
+    }
+    stencil_pass && depth_pass
+}
+
+priv fn blend_factor(kind: u32, src: [f32; 4], dst: [f32; 4], constant: [f32; 4], i: u64) -> f32 {
+    match kind {
+        1u32 => 0.0f32
+        2u32 => 1.0f32
+        3u32 => src[i]
+        4u32 => 1.0f32 - src[i]
+        5u32 | 12u32 => src[3]
+        6u32 | 13u32 => 1.0f32 - src[3]
+        7u32 => dst[3]
+        8u32 => 1.0f32 - dst[3]
+        9u32 => dst[i]
+        10u32 => 1.0f32 - dst[i]
+        11u32 => if i == 3u64 { 1.0f32 } else { std.f32.min(src[3], 1.0f32 - dst[3]) }
+        14u32 => constant[i]
+        15u32 => 1.0f32 - constant[i]
+        _ => 0.0f32
+    }
+}
+
+priv fn blend_color(src: [f32; 4], dst: [f32; 4], constant: [f32; 4], state: [u32; 8]) -> [f32; 4] {
+    if state[0] == 0u32 { return src }
+    let out: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        let j = if i == 3u64 { 4u64 } else { 1u64 }
+        let sf = state[j]
+        let df = match sf {
+            12u32 => 6u32
+            13u32 => 5u32
+            _ => state[j + 1u64]
+        }
+        let a = src[i] * blend_factor(sf, src, dst, constant, i)
+        let b = dst[i] * blend_factor(df, src, dst, constant, i)
+        out[i] = match state[j + 2u64] {
+            2u32 => a - b
+            3u32 => b - a
+            4u32 => std.f32.min(src[i], dst[i])
+            5u32 => std.f32.max(src[i], dst[i])
+            _ => a + b
+        }
+    }
+    out
+}
+
+priv struct Fragments {
+    target: CpuPlane
+    codec: Codec
+    depth: Option<DepthStage>
+    blend: [u32; 8]
+    write_mask: TexelBits
+    factor: [f32; 4]
+    has_alpha: bool
+    alpha_func: u32
+    alpha_ref: u32
+    specular: bool
+    has_fog: bool
+    fog: [f32; 4]
+    bounds: [i32; 4]
+    vp: [f32; 6]
+    raster: [u32; 9]
+    flat: bool
+    stats: HostStats
+}
+
+priv fn find_rt0(rts: [HostViewBinding]) -> Option<ViewInfo> {
+    for i in 0u64..rts.len() {
+        if rts[i].slot == 0u32 && rts[i].has_view {
+            return .Some(rts[i].view)
+        }
+    }
+    .None
+}
+
+priv fn fragments_new(p: HostPipelineSnapshot) -> Result<Fragments, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(rt_view) = find_rt0(p.rts) else { return .Err(HR_INVALID) }
+    let .Some(codec) = codec_new(rt_view.format) else { return .Err(HR_NOT_AVAILABLE) }
+    let target = match plane_open(rt_view) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let raster = p.raster_desc
+    if raster[0] < 1u32 || raster[0] > 3u32 || raster[1] < 1u32 || raster[1] > 3u32
+        || raster[8] != 0u32
+        || std.f32.from_bits(raster[3]) != 0.0f32
+        || std.f32.from_bits(raster[4]) != 0.0f32
+        || std.f32.from_bits(raster[5]) != 0.0f32
+    {
+        return .Err(HR_NOT_AVAILABLE)
+    }
+    let bounds: [i32; 4] = [0i32, 0i32, target.w.cast_signed(), target.h.cast_signed()]
+    let vp: [f32; 6] = if !p.viewports.is_empty() {
+        viewport_from_host(p.viewports[0])
+    } else {
+        [0.0f32, 0.0f32, bounds[2].to_f32(), bounds[3].to_f32(), 0.0f32, 1.0f32]
+    }
+    for i in 0u64..6u64 {
+        if !std.f32.is_finite(vp[i]) || std.f32.abs(vp[i]) > 65536.0f32 {
+            return .Err(HR_INVALID)
+        }
+    }
+    if vp[2] <= 0.0f32 || vp[3] <= 0.0f32 { return .Err(HR_INVALID) }
+    let area: [i32; 4] = [
+        std.f32.to_i32_sat(std.f32.ceil(vp[0]))
+        std.f32.to_i32_sat(std.f32.ceil(vp[1]))
+        std.f32.to_i32_sat(std.f32.ceil(vp[0] + vp[2]))
+        std.f32.to_i32_sat(std.f32.ceil(vp[1] + vp[3]))
+    ]
+    bounds = rect_intersect(bounds, area) ?? [0i32; 4]
+    if raster[7] != 0u32 {
+        bounds = if !p.scissors.is_empty() {
+            let sc = p.scissors[0]
+            rect_intersect(bounds, [sc.left, sc.top, sc.right, sc.bottom]) ?? [0i32; 4]
+        } else {
+            [0i32; 4]
+        }
+    }
+    if (p.mask & 1u32) == 0u32 { bounds = [0i32; 4] }
+    let depth: Option<DepthStage> = if p.has_dsv {
+        if p.dsv.width < target.view.width || p.dsv.height < target.view.height
+            || p.dsv.resource == target.view.resource
+        {
+            return .Err(HR_INVALID)
+        }
+        let dstate = p.ds_desc
+        match depth_open(p.dsv, mut dstate, p.stencil) {
+            .Ok(d) => .Some(move d)
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        .None
+    }
+    let b = p.blend_desc
+    if b[0] != 0u32 {
+        let bad_f = b[1] < 1u32 || b[1] > 15u32 || b[2] < 1u32 || b[2] > 15u32
+            || b[4] < 1u32 || b[4] > 15u32 || b[5] < 1u32 || b[5] > 15u32
+        let bad_op = b[3] < 1u32 || b[3] > 5u32 || b[6] < 1u32 || b[6] > 5u32
+        if bad_f || bad_op { return .Err(HR_NOT_AVAILABLE) }
+    }
+    let has_alpha = p.has_legacy && rs_at(p.legacy_rs, 15u64) != 0u32
+    let alpha_func = if has_alpha { rs_at(p.legacy_rs, 25u64) } else { 0u32 }
+    let alpha_ref = if has_alpha { rs_at(p.legacy_rs, 24u64) & 255u32 } else { 0u32 }
+    let has_fog = p.has_legacy && rs_at(p.legacy_rs, 28u64) != 0u32
+    let fog: [f32; 4] = if has_fog {
+        let w = rs_at(p.legacy_rs, 34u64)
+        [
+            ((w >> 16u32) & 255u32).to_f32() / 255.0f32
+            ((w >> 8u32) & 255u32).to_f32() / 255.0f32
+            (w & 255u32).to_f32() / 255.0f32
+            ((w >> 24u32) & 255u32).to_f32() / 255.0f32
+        ]
+    } else {
+        [0.0f32; 4]
+    }
+    .Ok(Fragments {
+        target: move target
+        codec
+        depth: move depth
+        blend: b
+        write_mask: codec_channel_mask(codec, b[7])
+        factor: [
+            std.f32.from_bits(p.factor[0])
+            std.f32.from_bits(p.factor[1])
+            std.f32.from_bits(p.factor[2])
+            std.f32.from_bits(p.factor[3])
+        ]
+        has_alpha
+        alpha_func
+        alpha_ref
+        specular: p.has_legacy && rs_at(p.legacy_rs, 29u64) != 0u32
+        has_fog
+        fog
+        bounds
+        vp
+        raster
+        flat: p.has_legacy && rs_at(p.legacy_rs, 9u64) == 1u32
+        stats: HostStats {}
+    })
+}
+
+priv fn frag_pixel(
+    mut f: Fragments,
+    x: i32,
+    y: i32,
+    z: f32,
+    front: bool,
+    src_in: [f32; 4],
+    specular: [f32; 4],
+) {
+    if x < f.bounds[0] || x >= f.bounds[2] || y < f.bounds[1] || y >= f.bounds[3] {
+        return
+    }
+    f.stats.fragments += 1u64
+    let src = src_in
+    if f.has_alpha {
+        let av = std.f32.to_u32_sat(std.f32.round_ties_even(clamp_f32(src[3], 0.0f32, 1.0f32) * 255.0f32))
+        if !cmp_u32(f.alpha_func, av, f.alpha_ref) { return }
+    }
+    let ux = x.cast_unsigned()
+    let uy = y.cast_unsigned()
+    if std.mem.take(mut f.depth) is .Some(d) {
+        let pass = depth_test(mut d, ux, uy, z, front)
+        f.depth = .Some(move d)
+        if !pass { return }
+    }
+    f.stats.visible += 1u64
+    if tb_is_zero(f.write_mask) { return }
+    for i in 0u64..3u64 {
+        if f.specular { src[i] = src[i] + specular[i] }
+        if f.has_fog { src[i] = f.fog[i] + (src[i] - f.fog[i]) * specular[3] }
+    }
+    let off = uy.to_u64() * f.target.row + ux.to_u64() * f.codec.size
+    let old = tb_from_bytes(f.target.pixels, off, f.codec.size)
+    let dst = codec_decode(f.codec, old)
+    let raw = codec_encode(f.codec, blend_color(src, dst, f.factor, f.blend))
+    let out = tb_or(tb_and(raw, f.write_mask), tb_and(old, tb_not(f.write_mask)))
+    let plen = f.target.pixels.len()
+    tb_to_bytes(mut f.target.pixels.items.slice_mut(0u64, plen), off, f.codec.size, out)
+}
+
+priv fn fragments_finish(move f: Fragments, device: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if f.depth is .Some(d) {
+        if plane_finish(d.plane) is .Err(hr) { return .Err(hr) }
+    }
+    if plane_finish(f.target) is .Err(hr) { return .Err(hr) }
+    Wined3dExtHost.publish_stats(device, f.stats)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Homogeneous clipping & rasterization (`raster.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn clip_plane_val(v: VertexOutput, i: u64) -> f32 {
+    match i {
+        0u64 => v.clip[3] + v.clip[0]
+        1u64 => v.clip[3] - v.clip[0]
+        2u64 => v.clip[3] + v.clip[1]
+        3u64 => v.clip[3] - v.clip[1]
+        4u64 => v.clip[2]
+        _ => v.clip[3] - v.clip[2]
+    }
+}
+
+priv fn vout_lerp(a: VertexOutput, b: VertexOutput, t: f32) -> VertexOutput {
+    VertexOutput {
+        clip: color_mix(a.clip, b.clip, t)
+        diffuse: color_mix(a.diffuse, b.diffuse, t)
+        specular: color_mix(a.specular, b.specular, t)
+    }
+}
+
+@derive(Copy, Default)
+priv struct ScreenVertex {
+    pos: [f32; 4] = [0.0f32; 4]
+    diffuse: [f32; 4] = [0.0f32; 4]
+    specular: [f32; 4] = [0.0f32; 4]
+}
+
+priv fn screen_from_vout(v: VertexOutput, vp: [f32; 6]) -> Option<ScreenVertex> {
+    if v.clip[3] <= 0.0f32 { return .None }
+    let pos = viewport_transform(v.clip, vp)
+    if !std.f32.is_finite(pos[0]) || !std.f32.is_finite(pos[1])
+        || !std.f32.is_finite(pos[2]) || !std.f32.is_finite(pos[3])
+    {
+        return .None
+    }
+    .Some(ScreenVertex { pos, diffuse: v.diffuse, specular: v.specular })
+}
+
+priv fn screen_xy(s: ScreenVertex) -> [i64; 2] {
+    [
+        f32_to_i64_sat(std.f32.round_ties_even(s.pos[0] * 256.0f32))
+        f32_to_i64_sat(std.f32.round_ties_even(s.pos[1] * 256.0f32))
+    ]
+}
+
+priv fn edge_fn(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+priv fn is_top_left(a: [i64; 2], b: [i64; 2]) -> bool {
+    a[1] > b[1] || (a[1] == b[1] && a[0] < b[0])
+}
+
+priv fn frag_planes(f: Fragments) -> u64 {
+    if f.raster[6] != 0u32 { 6u64 } else { 4u64 }
+}
+
+priv fn frag_dot(mut f: Fragments, p: ScreenVertex, front: bool) {
+    frag_pixel(
+        mut f,
+        std.f32.to_i32_sat(std.f32.round(p.pos[0])),
+        std.f32.to_i32_sat(std.f32.round(p.pos[1])),
+        p.pos[2],
+        front,
+        p.diffuse,
+        p.specular,
+    )
+}
+
+priv fn frag_point(mut f: Fragments, v: VertexOutput) {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let n = frag_planes(f)
+    for i in 0u64..n {
+        if clip_plane_val(v, i) < 0.0f32 { return }
+    }
+    if screen_from_vout(v, f.vp) is .Some(p) {
+        f.stats.clip_output += 1u64
+        frag_dot(mut f, p, true)
+    }
+}
+
+priv fn frag_segment(mut f: Fragments, a: ScreenVertex, b: ScreenVertex, front: bool) {
+    let dx = std.f32.abs(b.pos[0] - a.pos[0])
+    let dy = std.f32.abs(b.pos[1] - a.pos[1])
+    let count = std.f32.to_u32_sat(std.f32.ceil(std.f32.max(dx, dy)))
+    let cf = count.to_f32()
+    for i in 0u32..count {
+        let t = i.to_f32() / cf
+        let pos = color_mix(a.pos, b.pos, t)
+        let blend = t * b.pos[3] / pos[3]
+        frag_pixel(
+            mut f,
+            std.f32.to_i32_sat(std.f32.round(pos[0])),
+            std.f32.to_i32_sat(std.f32.round(pos[1])),
+            pos[2],
+            front,
+            color_mix(a.diffuse, b.diffuse, blend),
+            color_mix(a.specular, b.specular, blend),
+        )
+    }
+}
+
+priv fn frag_line(mut f: Fragments, a_in: VertexOutput, b_in: VertexOutput) {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let a = a_in
+    let b = b_in
+    if f.flat {
+        b.diffuse = a.diffuse
+        b.specular = a.specular
+    }
+    let n = frag_planes(f)
+    for i in 0u64..n {
+        let fa = clip_plane_val(a, i)
+        let fb = clip_plane_val(b, i)
+        if fa < 0.0f32 && fb < 0.0f32 { return }
+        if (fa < 0.0f32) != (fb < 0.0f32) {
+            let cut = vout_lerp(a, b, fa / (fa - fb))
+            if fa < 0.0f32 { a = cut } else { b = cut }
+        }
+    }
+    let .Some(sa) = screen_from_vout(a, f.vp) else { return }
+    let .Some(sb) = screen_from_vout(b, f.vp) else { return }
+    f.stats.clip_output += 1u64
+    frag_segment(mut f, sa, sb, true)
+}
+
+priv fn frag_face(mut f: Fragments, v_in: [ScreenVertex; 3]) {
+    let v = v_in
+    let pts: [[i64; 2]; 3] = [screen_xy(v[0]), screen_xy(v[1]), screen_xy(v[2])]
+    let area = edge_fn(pts[0], pts[1], pts[2])
+    let front = (area > 0i64) != (f.raster[2] != 0u32)
+    let cull_mode: u32 = if front { 2u32 } else { 3u32 }
+    if area == 0i64 || f.raster[1] == cull_mode { return }
+    if f.raster[0] == 1u32 {
+        for i in 0u64..3u64 { frag_dot(mut f, v[i], front) }
+        return
+    }
+    if f.raster[0] == 2u32 {
+        for i in 0u64..3u64 { frag_segment(mut f, v[i], v[(i + 1u64) % 3u64], front) }
+        return
+    }
+    if area < 0i64 {
+        let tp = pts[1]
+        pts[1] = pts[2]
+        pts[2] = tp
+        let tv = v[1]
+        v[1] = v[2]
+        v[2] = tv
+    }
+    let min_x = std.num.min(pts[0][0], std.num.min(pts[1][0], pts[2][0]))
+    let max_x = std.num.max(pts[0][0], std.num.max(pts[1][0], pts[2][0]))
+    let min_y = std.num.min(pts[0][1], std.num.min(pts[1][1], pts[2][1]))
+    let max_y = std.num.max(pts[0][1], std.num.max(pts[1][1], pts[2][1]))
+    let x0 = ((min_x + 255i64) >> 8i64).to_i32()
+    let x1 = ((max_x >> 8i64) + 1i64).to_i32()
+    let y0 = ((min_y + 255i64) >> 8i64).to_i32()
+    let y1 = ((max_y >> 8i64) + 1i64).to_i32()
+    let .Some(hit) = rect_intersect([x0, y0, x1, y1], f.bounds) else { return }
+    let t0: i64 = if is_top_left(pts[1], pts[2]) { 0i64 } else { 1i64 }
+    let t1: i64 = if is_top_left(pts[2], pts[0]) { 0i64 } else { 1i64 }
+    let t2: i64 = if is_top_left(pts[0], pts[1]) { 0i64 } else { 1i64 }
+    let abs_area = if area >= 0i64 { area.cast_unsigned() } else { std.u64.wrapping_neg(area.cast_unsigned()) }
+    let inv = 1.0f32 / abs_area.to_f32()
+    for y in hit[1]..hit[3] {
+        for x in hit[0]..hit[2] {
+            let p: [i64; 2] = [x.to_i64() * 256i64, y.to_i64() * 256i64]
+            let w0i = edge_fn(pts[1], pts[2], p)
+            let w1i = edge_fn(pts[2], pts[0], p)
+            let w2i = edge_fn(pts[0], pts[1], p)
+            if w0i < t0 || w1i < t1 || w2i < t2 { continue }
+            let w0 = w0i.to_f32() * inv
+            let w1 = w1i.to_f32() * inv
+            let w2 = w2i.to_f32() * inv
+            let z = w0 * v[0].pos[2] + w1 * v[1].pos[2] + w2 * v[2].pos[2]
+            let rhw = w0 * v[0].pos[3] + w1 * v[1].pos[3] + w2 * v[2].pos[3]
+            let f0 = w0 * v[0].pos[3] / rhw
+            let f1 = w1 * v[1].pos[3] / rhw
+            let f2 = w2 * v[2].pos[3] / rhw
+            let diff: [f32; 4] = [
+                f0 * v[0].diffuse[0] + f1 * v[1].diffuse[0] + f2 * v[2].diffuse[0]
+                f0 * v[0].diffuse[1] + f1 * v[1].diffuse[1] + f2 * v[2].diffuse[1]
+                f0 * v[0].diffuse[2] + f1 * v[1].diffuse[2] + f2 * v[2].diffuse[2]
+                f0 * v[0].diffuse[3] + f1 * v[1].diffuse[3] + f2 * v[2].diffuse[3]
+            ]
+            let spec: [f32; 4] = [
+                f0 * v[0].specular[0] + f1 * v[1].specular[0] + f2 * v[2].specular[0]
+                f0 * v[0].specular[1] + f1 * v[1].specular[1] + f2 * v[2].specular[1]
+                f0 * v[0].specular[2] + f1 * v[1].specular[2] + f2 * v[2].specular[2]
+                f0 * v[0].specular[3] + f1 * v[1].specular[3] + f2 * v[2].specular[3]
+            ]
+            frag_pixel(mut f, x, y, z, front, diff, spec)
+        }
+    }
+}
+
+priv fn frag_triangle(mut f: Fragments, v_in: [VertexOutput; 3]) {
+    f.stats.primitives += 1u64
+    f.stats.clip_input += 1u64
+    let v = v_in
+    if f.flat {
+        v[1].diffuse = v[0].diffuse
+        v[1].specular = v[0].specular
+        v[2].diffuse = v[0].diffuse
+        v[2].specular = v[0].specular
+    }
+    let poly: Vec<VertexOutput> = [v[0], v[1], v[2]]
+    let n = frag_planes(f)
+    for i in 0u64..n {
+        let all_in = true
+        for pi in 0u64..poly.len() {
+            if clip_plane_val(poly[pi], i) < 0.0f32 { all_in = false }
+        }
+        if all_in { continue }
+        let a = poly[poly.len() - 1u64]
+        let next: Vec<VertexOutput> = Vec.with_capacity(poly.len() + 1u64)
+        for pi in 0u64..poly.len() {
+            let b = poly[pi]
+            let fa = clip_plane_val(a, i)
+            let fb = clip_plane_val(b, i)
+            if (fa < 0.0f32) != (fb < 0.0f32) {
+                next.push(vout_lerp(a, b, fa / (fa - fb)))
+            }
+            if fb >= 0.0f32 { next.push(b) }
+            a = b
+        }
+        if next.len() < 3u64 { return }
+        poly = move next
+    }
+    let .Some(sa) = screen_from_vout(poly[0], f.vp) else { return }
+    for i in 1u64..(poly.len() - 1u64) {
+        let .Some(sb) = screen_from_vout(poly[i], f.vp) else { continue }
+        let .Some(sc) = screen_from_vout(poly[i + 1u64], f.vp) else { continue }
+        f.stats.clip_output += 1u64
+        frag_face(mut f, [sa, sb, sc])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct & indirect draw execution (`draw.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_indices(
+    device: u64,
+    p: HostPipelineSnapshot,
+    has_base: bool,
+    base: i32,
+    start: u32,
+    count: u32,
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(end) = checked_add32(start, count) else { return .Err(HR_INVALID) }
+    if !has_base {
+        let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for i in start..end { out.push(i) }
+        return .Ok(out)
+    }
+    if p.index_buffer == 0u64 { return .Err(HR_INVALID) }
+    let stride = match p.index_format {
+        87u32 => 2u64
+        72u32 => 4u64
+        _ => return .Err(HR_INVALID)
+    }
+    let r = Wined3dExtHost.res_info(p.index_buffer)
+    if !r.valid || r.device != device || r.is_texture() { return .Err(HR_INVALID) }
+    let s = Wined3dExtHost.res_sub_info(p.index_buffer, 0u32)
+    let .Some(byte_end) = checked_add64(p.index_offset.to_u64(), end.to_u64() * stride) else { return .Err(HR_INVALID) }
+    if !s.valid || s.busy() || !sub_available(s, false) || byte_end > s.size.to_u64() {
+        return .Err(HR_INVALID)
+    }
+    let addr = s.addr + p.index_offset.to_u64()
+    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in start..end {
+        let raw = load_texel(addr + i.to_u64() * stride, stride).lo
+        let sum = raw.cast_signed() + base.to_i64()
+        if sum < 0i64 || sum > 0xFFFF_FFFFi64 { return .Err(HR_INVALID) }
+        out.push(sum.cast_unsigned().to_u32())
+    }
+    .Ok(out)
+}
+
+priv fn execute_draw_cmd(st: Wined3dExtState, op: DrawCmdOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let has_base = op.has_base
+    let base = op.base
+    let start = op.start
+    let count = op.count
+    let instances = op.instances
+    if op.indirect {
+        if (op.ind_offset % 4u32) != 0u32 { return HR_INVALID }
+        let want = if op.ind_indexed { 5u64 } else { 4u64 }
+        let words = match read_buffer_u32s(op.device, op.ind_buffer, op.ind_offset, want) {
+            .Ok(w) => w
+            .Err(hr) => return hr
+        }
+        count = words[0]
+        instances = words[1]
+        start = words[2]
+        has_base = op.ind_indexed
+        base = if op.ind_indexed { words[3].cast_signed() } else { 0i32 }
+    }
+    let p = op.pipeline
+    if count == 0u32 || instances == 0u32 || !p.predicate_allows { return S_OK }
+    if count.to_u64() * instances.to_u64() > MAX_VERTICES { return E_OUTOFMEMORY }
+    if p.topology < 1u32 || p.topology > 6u32
+        || p.has_any_gfx_shader || p.has_any_stream_output
+        || p.has_extra_target || p.has_ps_srv
+    {
+        return HR_NOT_AVAILABLE
+    }
+    let frame = match fragments_new(p) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let indices = match draw_indices(op.device, p, has_base, base, start, count) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let inputs = match input_vertices(st, op.device, p.declaration, p.streams, indices) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let transform: Option<LightingState> = if p.has_legacy {
+        match lighting_new(
+            st,
+            op.device,
+            p.legacy_rs,
+            p.legacy_view,
+            p.legacy_proj,
+            p.legacy_worlds,
+            p.legacy_material,
+            p.lights,
+        ) {
+            .Ok(ls) => .Some(move ls)
+            .Err(hr) => return hr
+        }
+    } else {
+        .None
+    }
+    let vertices: Vec<VertexOutput> = Vec.with_capacity(inputs.len())
+    for i in 0u64..inputs.len() {
+        let out = if inputs[i].transformed {
+            let x = inputs[i].position[0]
+            let y = inputs[i].position[1]
+            let z = inputs[i].position[2]
+            let rhw = inputs[i].position[3]
+            let w = 1.0f32 / rhw
+            let span = std.f32.max(frame.vp[5], frame.vp[4] + 0.001f32) - frame.vp[4]
+            let pt = vertex_input_passthrough(inputs[i])
+            VertexOutput {
+                clip: [
+                    ((x - frame.vp[0]) * 2.0f32 / frame.vp[2] - 1.0f32) * w
+                    (1.0f32 - (y - frame.vp[1]) * 2.0f32 / frame.vp[3]) * w
+                    (z - frame.vp[4]) / span * w
+                    w
+                ]
+                diffuse: pt.diffuse
+                specular: pt.specular
+            }
+        } else if transform is .Some(ls) {
+            match lighting_process(ls, inputs[i]) {
+                .Ok(o) => o
+                .Err(hr) => return hr
+            }
+        } else {
+            vertex_input_passthrough(inputs[i])
+        }
+        if !std.f32.is_finite(out.clip[0]) || !std.f32.is_finite(out.clip[1])
+            || !std.f32.is_finite(out.clip[2]) || !std.f32.is_finite(out.clip[3])
+        {
+            return HR_INVALID
+        }
+        vertices.push(out)
+    }
+    frame.stats.vertices = vertices.len() * instances.to_u64()
+    frame.stats.vertex_invocations = frame.stats.vertices
+    let vlen = vertices.len()
+    for _ in 0u32..instances {
+        match p.topology {
+            1u32 => {
+                for i in 0u64..vlen { frag_point(mut frame, vertices[i]) }
+            }
+            2u32 => {
+                let i = 0u64
+                while i + 1u64 < vlen {
+                    frag_line(mut frame, vertices[i], vertices[i + 1u64])
+                    i += 2u64
+                }
+            }
+            3u32 => {
+                if vlen >= 2u64 {
+                    for i in 0u64..(vlen - 1u64) { frag_line(mut frame, vertices[i], vertices[i + 1u64]) }
+                }
+            }
+            4u32 => {
+                let i = 0u64
+                while i + 2u64 < vlen {
+                    frag_triangle(mut frame, [vertices[i], vertices[i + 1u64], vertices[i + 2u64]])
+                    i += 3u64
+                }
+            }
+            5u32 => {
+                if vlen >= 3u64 {
+                    for i in 0u64..(vlen - 2u64) {
+                        if (i & 1u64) == 0u64 {
+                            frag_triangle(mut frame, [vertices[i], vertices[i + 1u64], vertices[i + 2u64]])
+                        } else {
+                            frag_triangle(mut frame, [vertices[i + 1u64], vertices[i], vertices[i + 2u64]])
+                        }
+                    }
+                }
+            }
+            6u32 => {
+                if vlen >= 3u64 {
+                    for i in 1u64..(vlen - 1u64) {
+                        frag_triangle(mut frame, [vertices[0], vertices[i], vertices[i + 1u64]])
+                    }
+                }
+            }
+            _ => return HR_INVALID
+        }
+    }
+    match fragments_finish(move frame, op.device) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn draw_submit(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    indirect: bool,
+    has_base: bool,
+    base: i32,
+    start: u32,
+    count: u32,
+    instances: u32,
+    ind_buffer: u64,
+    ind_offset: u32,
+    ind_indexed: bool,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let info = Wined3dExtHost.ctx_info(ctx)
+    if !info.valid || !Wined3dExtHost.is_device(info.device) {
+        if indirect && ind_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, ind_buffer) }
+        return
+    }
+    let p = Wined3dExtHost.ctx_pipeline_snapshot(ctx)
+    if !p.valid {
+        if indirect && ind_buffer != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, ind_buffer) }
+        return
+    }
+    let op = DrawCmdOp {
+        device: info.device
+        pipeline: move p
+        indirect
+        has_base
+        base
+        start
+        count
+        instances
+        ind_buffer
+        ind_offset
+        ind_indexed
+    }
+    let _ = submit_cmd(mut st, ctx, .Draw(move op))
+}
+
+priv fn wined3d_device_context_draw_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    start: u32,
+    count: u32,
+    _first_instance: u32,
+    instances: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    draw_submit(mut st, ctx, false, false, 0i32, start, count, max_u32(instances, 1u32), 0u64, 0u32, false)
+}
+
+priv fn wined3d_device_context_draw_indexed_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    base: i32,
+    start: u32,
+    count: u32,
+    _first_instance: u32,
+    instances: u32,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    draw_submit(mut st, ctx, false, true, base, start, count, max_u32(instances, 1u32), 0u64, 0u32, false)
+}
+
+priv fn wined3d_device_context_draw_indirect_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    buffer: u64,
+    offset: u32,
+    indexed: u8,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if Wined3dExtHost.obj_retain(OBJ_RESOURCE, buffer) == 0u32 { return }
+    draw_submit(mut st, ctx, true, false, 0i32, 0u32, 0u32, 0u32, buffer, offset, indexed != 0u8)
+}

@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Mock Wined3dExtHost integration tests for win32_wined3d_ext (slot 0x7F):
+// adapter/output, swapchain state, palette, vertex declaration, shader,
+// views/identity SRV, deferred mapping & command lists, clear (incl. stack-
+// passed z: f32 arg 5), fixed-function draw/raster, process_vertices, SM5
+// compute dispatch (TGSM barrier, atomics, indirect, typed tex), decoder,
+// and vk_device.
+// Upstream: Wine 12 dlls/wined3d and libs/vkd3d (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+namespace win32_wined3d_ext
+
+priv const MH_DEV: u64 = 0x007E_0010u64
+priv const MH_IMM: u64 = 0x007E_0020u64
+priv const MH_DEF: u64 = 0x007E_0021u64
+priv const MH_BLK: u64 = 0x007E_0030u64
+priv const MH_HWND: u64 = 0x007E_0040u64
+priv const MH_VKI: u64 = 0x007E_0050u64
+priv const MH_D3D12_DEV: u64 = 0x007E_0060u64
+priv const MH_D3D12_RES: u64 = 0x007E_0061u64
+priv const MH_D3D12_Q: u64 = 0x007E_0062u64
+priv const MH_D3D12_F: u64 = 0x007E_0063u64
+priv const MH_RES_BASE: u64 = 0x007E_0100u64
+
+// Control block layout (4096 bytes)
+priv const MC_ROOT: u64 = 0x00u64
+priv const MC_ADAPTER: u64 = 0x08u64
+priv const MC_CB_COUNT: u64 = 0x10u64
+priv const MC_CB_LAST_A0: u64 = 0x18u64
+priv const MC_STATS_VERTS: u64 = 0x20u64
+priv const MC_STATS_PRIMS: u64 = 0x28u64
+priv const MC_STATS_COMPUTE: u64 = 0x30u64
+priv const MC_RES_MARKS: u64 = 0x38u64
+priv const MC_COM_REFS: u64 = 0x40u64
+priv const MC_COM_RELEASES: u64 = 0x48u64
+priv const MC_OBJ_RELEASES: u64 = 0x50u64
+priv const MC_BUDGET_REGS: u64 = 0x58u64
+priv const MC_MOVE_COUNT: u64 = 0x60u64
+priv const MC_SIGNAL_VAL: u64 = 0x68u64
+priv const MC_NEXT_BUF_IDX: u64 = 0x70u64
+priv const MC_DIB_CALLS: u64 = 0x78u64
+priv const MC_TOPO: u64 = 0x80u64
+priv const MC_PATCH: u64 = 0x88u64
+priv const MC_VP_PTR: u64 = 0x90u64
+priv const MC_VP_CNT: u64 = 0x98u64
+priv const MC_SC_PTR: u64 = 0xA0u64
+priv const MC_SC_CNT: u64 = 0xA8u64
+priv const MC_CMD_CNT: u64 = 0xB0u64
+priv const MC_CMDS: u64 = 0xB8u64 // 16 * 8 = 128 bytes
+priv const MC_DECL: u64 = 0x140u64
+priv const MC_VB0: u64 = 0x148u64
+priv const MC_VB0_STRIDE: u64 = 0x150u64
+priv const MC_IB: u64 = 0x158u64
+priv const MC_IB_FMT: u64 = 0x160u64
+priv const MC_RTV_RES: u64 = 0x168u64
+priv const MC_RTV_FMT: u64 = 0x170u64
+priv const MC_DSV_RES: u64 = 0x178u64
+priv const MC_DSV_FMT: u64 = 0x180u64
+priv const MC_CS: u64 = 0x188u64
+priv const MC_SRV0_RES: u64 = 0x190u64
+priv const MC_SRV0_FLAGS: u64 = 0x198u64
+priv const MC_SRV0_CNT: u64 = 0x1A0u64
+priv const MC_UAV0_RES: u64 = 0x1A8u64
+priv const MC_UAV0_FLAGS: u64 = 0x1B0u64
+priv const MC_UAV0_CNT: u64 = 0x1B8u64
+priv const MC_UAV0_FMT: u64 = 0x1C0u64
+priv const MC_CB0_RES: u64 = 0x1C8u64
+priv const MC_CB0_OFF: u64 = 0x1D0u64
+priv const MC_CB0_SZ: u64 = 0x1D8u64
+priv const MC_HAS_LEGACY: u64 = 0x1E0u64
+priv const MC_PRED_ALLOW: u64 = 0x1E8u64
+priv const MC_DYN_POOL: u64 = 0x1F0u64
+priv const MC_WIN_W: u64 = 0x1F8u64
+priv const MC_WIN_H: u64 = 0x200u64
+priv const MC_SCISSOR_EN: u64 = 0x208u64
+priv const MC_VT_CALLS: u64 = 0x210u64
+priv const MC_RESET_CNT: u64 = 0x218u64
+priv const MC_RES_TABLE: u64 = 0x300u64 // 8 slots * 128 bytes = 1024 bytes
+priv const MC_RES_STRIDE: u64 = 128u64
+
+priv fn mc_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(ctrl + off) ?? 0u64
+}
+
+priv fn mc_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(ctrl + off, v)
+}
+
+priv fn mc_inc(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    mc_wr(ctrl, off, mc_rd(ctrl, off) + 1u64)
+}
+
+priv fn mc_res_slot(ctrl: u64, h: u64) -> Option<u64> {
+    if h < MH_RES_BASE || h >= MH_RES_BASE + 8u64 { return .None }
+    .Some(ctrl + MC_RES_TABLE + (h - MH_RES_BASE) * MC_RES_STRIDE)
+}
+
+priv fn mc_init_res(
+    ctrl: u64,
+    idx: u64,
+    kind: u32,
+    fmt: u32,
+    bind: u32,
+    access: u32,
+    usage: u32,
+    w: u32,
+    h: u32,
+    stride: u32,
+    row: u32,
+    size: u32,
+    addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = ctrl + MC_RES_TABLE + idx * MC_RES_STRIDE
+    guest_wr_u32(base, 1u32) // valid
+    guest_wr_u32(base + 4u64, kind)
+    guest_wr_u32(base + 8u64, fmt)
+    guest_wr_u32(base + 12u64, bind)
+    guest_wr_u32(base + 16u64, access)
+    guest_wr_u32(base + 20u64, usage)
+    guest_wr_u32(base + 24u64, w)
+    guest_wr_u32(base + 28u64, h)
+    guest_wr_u32(base + 32u64, stride)
+    guest_wr_u32(base + 36u64, row)
+    guest_wr_u32(base + 40u64, size)
+    guest_wr_u32(base + 44u64, 1u32) // refs
+    guest_wr_u64(base + 48u64, addr)
+    guest_wr_u32(base + 56u64, 0u32) // maps
+    guest_wr_u32(base + 60u64, 0u32) // dc_refs
+    guest_wr_u64(base + 64u64, 0u64) // identity_srv
+    guest_wr_u64(base + 72u64, 0u64) // ov_target
+    guest_wr_u32(base + 80u64, 0u32) // ov_idx
+    guest_wr_u64(base + 88u64, 0u64) // ov_dst_x/y
+    MH_RES_BASE + idx
+}
+
+priv fn mc_make_view(ctrl: u64, res: u64, fmt: u32, flags: u32, cnt: u32) -> ViewInfo needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = mc_res_slot(ctrl, res) else { return ViewInfo {} }
+    let kind = guest_rd_u32(b + 4u64) ?? 0u32
+    let w = guest_rd_u32(b + 24u64) ?? 0u32
+    let h = guest_rd_u32(b + 28u64) ?? 0u32
+    let stride = guest_rd_u32(b + 32u64) ?? 0u32
+    let is_buf = kind == 1u32
+    ViewInfo {
+        device: MH_DEV
+        resource: res
+        desc: [fmt, flags, 0u32, if is_buf { cnt } else { 1u32 }, 0u32, if is_buf { 0u32 } else { 1u32 }]
+        sub: 0u32
+        width: w
+        height: h
+        stride: if is_buf { if (flags & 1u32) != 0u32 { 4u32 } else if stride != 0u32 { stride } else { 4u32 } } else { 0u32 }
+        all: false
+        format: fmt
+    }
+}
+
+priv fn mc_res_info(ctrl: u64, res: u64) -> HostResourceInfo needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = mc_res_slot(ctrl, res) else { return HostResourceInfo {} }
+    if (guest_rd_u32(b) ?? 0u32) == 0u32 { return HostResourceInfo {} }
+    HostResourceInfo {
+        valid: true
+        device: MH_DEV
+        kind: guest_rd_u32(b + 4u64) ?? 0u32
+        format: guest_rd_u32(b + 8u64) ?? 0u32
+        samples: 1u32
+        quality: 0u32
+        usage: guest_rd_u32(b + 20u64) ?? 0u32
+        bind: guest_rd_u32(b + 12u64) ?? 0u32
+        access: guest_rd_u32(b + 16u64) ?? 0u32
+        width: guest_rd_u32(b + 24u64) ?? 0u32
+        height: guest_rd_u32(b + 28u64) ?? 0u32
+        depth: 1u32
+        size: guest_rd_u32(b + 40u64) ?? 0u32
+        levels: 1u32
+        layers: 1u32
+        flags: guest_rd_u32(b + 96u64) ?? 0u32
+        stride: guest_rd_u32(b + 32u64) ?? 0u32
+        swapchain: 0u64
+        identity_srv: guest_rd_u64(b + 64u64) ?? 0u64
+        parent_addr: 0u64
+        sub_count: 1u32
+    }
+}
+
+priv fn mc_sub_info(ctrl: u64, res: u64, idx: u32) -> HostSubInfo needs { port_guest_mem.GuestMemSys } {
+    if idx != 0u32 { return HostSubInfo {} }
+    let .Some(b) = mc_res_slot(ctrl, res) else { return HostSubInfo {} }
+    if (guest_rd_u32(b) ?? 0u32) == 0u32 { return HostSubInfo {} }
+    let ox = (guest_rd_u32(b + 88u64) ?? 0u32).cast_signed()
+    let oy = (guest_rd_u32(b + 92u64) ?? 0u32).cast_signed()
+    let w = guest_rd_u32(b + 24u64) ?? 0u32
+    let h = guest_rd_u32(b + 28u64) ?? 0u32
+    HostSubInfo {
+        valid: true
+        w
+        h
+        d: 1u32
+        row: guest_rd_u32(b + 36u64) ?? 0u32
+        slice: guest_rd_u32(b + 40u64) ?? 0u32
+        size: guest_rd_u32(b + 40u64) ?? 0u32
+        addr: guest_rd_u64(b + 48u64) ?? 0u64
+        owned: true
+        maps: guest_rd_u32(b + 56u64) ?? 0u32
+        dc_refs: guest_rd_u32(b + 60u64) ?? 0u32
+        parent_addr: 0u64
+        ov_target: guest_rd_u64(b + 72u64) ?? 0u64
+        ov_target_idx: guest_rd_u32(b + 80u64) ?? 0u32
+        ov_src: [0i32, 0i32, w.cast_signed(), h.cast_signed()]
+        ov_dst: [ox, oy, ox + w.cast_signed(), oy + h.cast_signed()]
+    }
+}
+
+priv fn mc_monitor() -> HostMonitor {
+    HostMonitor {
+        id: 1u32
+        left: 0i32
+        top: 0i32
+        right: 1920i32
+        bottom: 1080i32
+        refresh_hz: 60u32
+        hmonitor: 0x0002_0001u64
+        modes: [
+            HostDisplayMode { width: 1920u32, height: 1080u32, refresh_hz: 60u32 }
+            HostDisplayMode { width: 1280u32, height: 720u32, refresh_hz: 60u32 }
+        ]
+    }
+}
+
+priv layer MockWined3dHost(ctrl: u64): Wined3dExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        len == 0u64 || (addr > 0xFFFFu64 && checked_add64(addr, len).is_some())
+    }
+    fn call_guest2(_fn_va: u64, a0: u64, _a1: u64) -> Option<u64> {
+        mc_inc(ctrl, MC_CB_COUNT)
+        mc_wr(ctrl, MC_CB_LAST_A0, a0)
+        .Some(0u64)
+    }
+    fn mutex_lock() {}
+    fn mutex_unlock() {}
+
+    fn list_monitors() -> Vec<HostMonitor> { [mc_monitor()] }
+    fn find_monitor(id: u32) -> Option<HostMonitor> { if id == 1u32 { .Some(mc_monitor()) } else { .None } }
+    fn adapter_gpu_info() -> HostGpuInfo {
+        HostGpuInfo {
+            available: true
+            name: "Mock Apple GPU"
+            reported_vram: 4u64 * 1024u64 * 1024u64 * 1024u64
+            physical_memory: 16u64 * 1024u64 * 1024u64 * 1024u64
+            pci_device_id: 0x1001u32
+            luid: 0x1122_3344_5566_7788u64
+        }
+    }
+    fn dynamic_vram_budget() -> HostVramBudget {
+        HostVramBudget { available: true, budget: 2_000_000_000u64, current: 123_456u64 }
+    }
+    fn interrupt_time_100ns() -> Option<u64> { .Some(1_000_000u64) }
+    fn broadcast_display_change(_bpp: i32, _width: i32, _height: i32) {}
+    fn register_budget_notification(_event: u64) -> HostBudgetReg {
+        mc_inc(ctrl, MC_BUDGET_REGS)
+        HostBudgetReg { hr: S_OK, cookie: 42u32 }
+    }
+    fn unregister_budget_notification(_cookie: u32) {}
+
+    fn win_is_window(hwnd: u64) -> bool { hwnd == MH_HWND }
+    fn win_get_client_rect(hwnd: u64) -> HostRect {
+        if hwnd != MH_HWND { return HostRect {} }
+        HostRect { ok: true, left: 0i32, top: 0i32, right: low_i32(mc_rd(ctrl, MC_WIN_W)), bottom: low_i32(mc_rd(ctrl, MC_WIN_H)) }
+    }
+    fn win_get_window_rect(hwnd: u64) -> HostRect {
+        if hwnd != MH_HWND { return HostRect {} }
+        HostRect { ok: true, left: 10i32, top: 20i32, right: 10i32 + low_i32(mc_rd(ctrl, MC_WIN_W)), bottom: 20i32 + low_i32(mc_rd(ctrl, MC_WIN_H)) }
+    }
+    fn win_get_window_long(_hwnd: u64, _index: i32) -> u32 { 0u32 }
+    fn win_adjust_window_rect_ex(l: i32, t: i32, r: i32, b: i32, _s: u32, _e: u32) -> HostRect {
+        HostRect { ok: true, left: l, top: t, right: r, bottom: b }
+    }
+    fn win_move_window(hwnd: u64, _x: i32, _y: i32, w: i32, h: i32) -> bool {
+        if hwnd != MH_HWND { return false }
+        mc_inc(ctrl, MC_MOVE_COUNT)
+        mc_wr(ctrl, MC_WIN_W, w.cast_unsigned().to_u64())
+        mc_wr(ctrl, MC_WIN_H, h.cast_unsigned().to_u64())
+        true
+    }
+    fn gdi_create_compatible_dc() -> u64 { 0x007E_0900u64 }
+    fn gdi_delete_dc(_dc: u64) {}
+    fn gdi_set_device_gamma_ramp(_dc: u64, _ramp_va: u64) -> bool { true }
+    fn gdi_get_device_gamma_ramp(_dc: u64, _ramp_va: u64) -> bool { true }
+    fn gdi_set_dib_color_table(_dc: u64, _entries_va: u64, _count: u32) { mc_inc(ctrl, MC_DIB_CALLS) }
+    fn gdi_create_external_surface_dc(_w: u64, _h: u64, _row: u64, _addr: u64, _size: u64) -> HostExtDc {
+        HostExtDc { ok: true, dc: 0x007E_0901u64, bitmap: 0x007E_0902u64 }
+    }
+    fn gdi_destroy_external_surface_dc(_dc: u64, _bitmap: u64) {}
+
+    fn vt_h264_available() -> bool { true }
+    fn vt_h264_create() -> u64 { 0x007E_0A01u64 }
+    fn vt_h264_destroy(_codec_id: u64) {}
+    fn vt_h264_decode_nv12(_codec_id: u64, _sps: [u8], _pps: [u8], _au: [u8]) -> HostDecodeResult {
+        mc_inc(ctrl, MC_VT_CALLS)
+        let nv12 = vec_zero_u8(24u64) // 4x4 Y (16) + 4x2 UV (8)
+        for i in 0u64..16u64 { nv12[i] = 0x5Au8 }
+        for i in 16u64..24u64 { nv12[i] = 0x80u8 }
+        HostDecodeResult { hr: S_OK, width: 4u32, height: 4u32, nv12: move nv12 }
+    }
+
+    fn obj_retain(kind: u32, handle: u64) -> u32 {
+        if kind == OBJ_DEVICE && handle == MH_DEV { return 2u32 }
+        if kind == OBJ_VK_INSTANCE && handle == MH_VKI { return 2u32 }
+        if kind == OBJ_RESOURCE {
+            let .Some(b) = mc_res_slot(ctrl, handle) else { return 0u32 }
+            if (guest_rd_u32(b) ?? 0u32) == 0u32 { return 0u32 }
+            let r = (guest_rd_u32(b + 44u64) ?? 0u32) + 1u32
+            guest_wr_u32(b + 44u64, r)
+            return r
+        }
+        0u32
+    }
+    fn obj_release(kind: u32, handle: u64) -> u32 {
+        mc_inc(ctrl, MC_OBJ_RELEASES)
+        if kind == OBJ_RESOURCE {
+            if mc_res_slot(ctrl, handle) is .Some(b) {
+                let r = guest_rd_u32(b + 44u64) ?? 0u32
+                if r > 0u32 { guest_wr_u32(b + 44u64, r - 1u32); return r - 1u32 }
+            }
+        }
+        0u32
+    }
+    fn is_device(device: u64) -> bool { device == MH_DEV }
+    fn device_adapter(device: u64) -> u64 { if device == MH_DEV { mc_rd(ctrl, MC_ADAPTER) } else { 0u64 } }
+    fn device_root(device: u64) -> u64 { if device == MH_DEV { mc_rd(ctrl, MC_ROOT) } else { 0u64 } }
+    fn device_immediate_context(device: u64) -> u64 { if device == MH_DEV { MH_IMM } else { 0u64 } }
+    fn device_apply_stateblock(_device: u64, _block: u64) {}
+    fn block_snapshot(block: u64, device: u64) -> HostBlockSnapshot {
+        if block != MH_BLK || device != MH_DEV { return HostBlockSnapshot {} }
+        let id_mat: [u32; 16] = [
+            0x3F80_0000u32, 0u32, 0u32, 0u32
+            0u32, 0x3F80_0000u32, 0u32, 0u32
+            0u32, 0u32, 0x3F80_0000u32, 0u32
+            0u32, 0u32, 0u32, 0x3F80_0000u32
+        ]
+        HostBlockSnapshot {
+            valid: true
+            declaration: mc_rd(ctrl, MC_DECL)
+            streams: [HostStream { buffer: mc_rd(ctrl, MC_VB0), offset: 0u32, stride: low_u32(mc_rd(ctrl, MC_VB0_STRIDE)), frequency: 0u32, flags: 0u32 }]
+            rs: []
+            view_mat: id_mat
+            proj_mat: id_mat
+            world_mats: []
+            material: [0u32; 17]
+            viewport: HostViewport { x: 0u32, y: 0u32, w: std.f32.to_bits(100.0f32), h: std.f32.to_bits(200.0f32), min_z: 0u32, max_z: 0x3F80_0000u32 }
+            lights: []
+        }
+    }
+    fn publish_stats(_device: u64, stats: HostStats) {
+        mc_wr(ctrl, MC_STATS_VERTS, stats.vertices)
+        mc_wr(ctrl, MC_STATS_PRIMS, stats.primitives)
+        mc_wr(ctrl, MC_STATS_COMPUTE, stats.compute)
+    }
+
+    fn ctx_info(ctx: u64) -> HostCtxInfo {
+        if ctx == MH_IMM { HostCtxInfo { valid: true, device: MH_DEV, deferred: false } }
+        else if ctx == MH_DEF { HostCtxInfo { valid: true, device: MH_DEV, deferred: true } }
+        else { HostCtxInfo {} }
+    }
+    fn ctx_get_topology(ctx: u64) -> HostTopology {
+        if ctx != MH_IMM && ctx != MH_DEF { return HostTopology {} }
+        HostTopology { valid: true, topology: low_u32(mc_rd(ctrl, MC_TOPO)), patch: low_u32(mc_rd(ctrl, MC_PATCH)) }
+    }
+    fn ctx_set_topology(_ctx: u64, topology: u32, patch: u32) {
+        mc_wr(ctrl, MC_TOPO, topology.to_u64())
+        mc_wr(ctrl, MC_PATCH, patch.to_u64())
+    }
+    fn ctx_get_viewports(_ctx: u64) -> Option<Vec<HostViewport>> {
+        let p = mc_rd(ctrl, MC_VP_PTR)
+        let n = mc_rd(ctrl, MC_VP_CNT)
+        let out: Vec<HostViewport> = []
+        for i in 0u64..n {
+            let b = p + i * 24u64
+            out.push(HostViewport {
+                x: guest_rd_u32(b) ?? 0u32, y: guest_rd_u32(b + 4u64) ?? 0u32
+                w: guest_rd_u32(b + 8u64) ?? 0u32, h: guest_rd_u32(b + 12u64) ?? 0u32
+                min_z: guest_rd_u32(b + 16u64) ?? 0u32, max_z: guest_rd_u32(b + 20u64) ?? 0u32
+            })
+        }
+        .Some(out)
+    }
+    fn ctx_set_viewports(_ctx: u64, vps: [HostViewport]) {
+        let p = mc_rd(ctrl, MC_VP_PTR)
+        if p == 0u64 { return }
+        mc_wr(ctrl, MC_VP_CNT, vps.len())
+        for i in 0u64..vps.len() {
+            let b = p + i * 24u64
+            guest_wr_u32(b, vps[i].x); guest_wr_u32(b + 4u64, vps[i].y)
+            guest_wr_u32(b + 8u64, vps[i].w); guest_wr_u32(b + 12u64, vps[i].h)
+            guest_wr_u32(b + 16u64, vps[i].min_z); guest_wr_u32(b + 20u64, vps[i].max_z)
+        }
+    }
+    fn ctx_get_scissors(_ctx: u64) -> Option<Vec<HostRectI32>> {
+        let p = mc_rd(ctrl, MC_SC_PTR)
+        let n = mc_rd(ctrl, MC_SC_CNT)
+        let out: Vec<HostRectI32> = []
+        for i in 0u64..n {
+            let b = p + i * 16u64
+            out.push(HostRectI32 {
+                left: guest_rd_i32(b) ?? 0i32, top: guest_rd_i32(b + 4u64) ?? 0i32
+                right: guest_rd_i32(b + 8u64) ?? 0i32, bottom: guest_rd_i32(b + 12u64) ?? 0i32
+            })
+        }
+        .Some(out)
+    }
+    fn ctx_set_scissors(_ctx: u64, rects: [HostRectI32]) {
+        let p = mc_rd(ctrl, MC_SC_PTR)
+        if p == 0u64 { return }
+        mc_wr(ctrl, MC_SC_CNT, rects.len())
+        for i in 0u64..rects.len() {
+            let b = p + i * 16u64
+            guest_wr_i32(b, rects[i].left); guest_wr_i32(b + 4u64, rects[i].top)
+            guest_wr_i32(b + 8u64, rects[i].right); guest_wr_i32(b + 12u64, rects[i].bottom)
+        }
+    }
+    fn ctx_reset_state(_ctx: u64) { mc_inc(ctrl, MC_RESET_CNT) }
+    fn ctx_enqueue_cmd(_ctx: u64, cmd_id: u64) -> i32 {
+        let n = mc_rd(ctrl, MC_CMD_CNT)
+        if n >= 16u64 { return E_OUTOFMEMORY }
+        mc_wr(ctrl, MC_CMDS + n * 8u64, cmd_id)
+        mc_wr(ctrl, MC_CMD_CNT, n + 1u64)
+        S_OK
+    }
+    fn ctx_take_cmds(_ctx: u64) -> Option<Vec<u64>> {
+        let n = mc_rd(ctrl, MC_CMD_CNT)
+        let out: Vec<u64> = []
+        for i in 0u64..n { out.push(mc_rd(ctrl, MC_CMDS + i * 8u64)) }
+        mc_wr(ctrl, MC_CMD_CNT, 0u64)
+        .Some(out)
+    }
+    fn ctx_extend_cmds(_ctx: u64, cmd_ids: [u64]) {
+        for i in 0u64..cmd_ids.len() {
+            let n = mc_rd(ctrl, MC_CMD_CNT)
+            if n < 16u64 {
+                mc_wr(ctrl, MC_CMDS + n * 8u64, cmd_ids[i])
+                mc_wr(ctrl, MC_CMD_CNT, n + 1u64)
+            }
+        }
+    }
+    fn ctx_retain_cmd(_cmd_id: u64) {}
+    fn ctx_release_cmd(_cmd_id: u64) {}
+    fn ctx_exec_cmd(_cmd_id: u64) -> i32 { S_OK }
+    fn ctx_pipeline_snapshot(ctx: u64) -> HostPipelineSnapshot {
+        if ctx != MH_IMM && ctx != MH_DEF { return HostPipelineSnapshot {} }
+        let p = HostPipelineSnapshot { valid: true }
+        p.topology = low_u32(mc_rd(ctrl, MC_TOPO))
+        p.patch = low_u32(mc_rd(ctrl, MC_PATCH))
+        p.predicate_allows = mc_rd(ctrl, MC_PRED_ALLOW) != 0u64
+        p.declaration = mc_rd(ctrl, MC_DECL)
+        p.index_buffer = mc_rd(ctrl, MC_IB)
+        p.index_format = low_u32(mc_rd(ctrl, MC_IB_FMT))
+        p.cs_shader = mc_rd(ctrl, MC_CS)
+        p.has_legacy = mc_rd(ctrl, MC_HAS_LEGACY) != 0u64
+        if mc_rd(ctrl, MC_SCISSOR_EN) != 0u64 {
+            p.raster_desc[7] = 1u32
+        }
+        let sc_p = mc_rd(ctrl, MC_SC_PTR)
+        let sc_n = mc_rd(ctrl, MC_SC_CNT)
+        for i in 0u64..sc_n {
+            let b = sc_p + i * 16u64
+            p.scissors.push(HostRectI32 {
+                left: guest_rd_i32(b) ?? 0i32, top: guest_rd_i32(b + 4u64) ?? 0i32
+                right: guest_rd_i32(b + 8u64) ?? 0i32, bottom: guest_rd_i32(b + 12u64) ?? 0i32
+            })
+        }
+        let vb0 = mc_rd(ctrl, MC_VB0)
+        if vb0 != 0u64 {
+            p.streams.push(HostStream { buffer: vb0, offset: 0u32, stride: low_u32(mc_rd(ctrl, MC_VB0_STRIDE)), frequency: 0u32, flags: 0u32 })
+        }
+        let rtv = mc_rd(ctrl, MC_RTV_RES)
+        if rtv != 0u64 {
+            let vi = mc_make_view(ctrl, rtv, low_u32(mc_rd(ctrl, MC_RTV_FMT)), 0u32, 0u32)
+            p.rts.push(HostViewBinding { slot: 0u32, handle: 0x007E_0500u64, has_view: true, view: vi })
+        }
+        let dsv = mc_rd(ctrl, MC_DSV_RES)
+        if dsv != 0u64 {
+            p.has_dsv = true
+            p.dsv = mc_make_view(ctrl, dsv, low_u32(mc_rd(ctrl, MC_DSV_FMT)), 0u32, 0u32)
+        }
+        let cb0 = mc_rd(ctrl, MC_CB0_RES)
+        if cb0 != 0u64 {
+            p.cs_cbs.push(HostCbBinding { slot: 0u32, handle: cb0, offset: low_u32(mc_rd(ctrl, MC_CB0_OFF)), size: low_u32(mc_rd(ctrl, MC_CB0_SZ)) })
+        }
+        let srv0 = mc_rd(ctrl, MC_SRV0_RES)
+        if srv0 != 0u64 {
+            let vi = mc_make_view(ctrl, srv0, 69u32, low_u32(mc_rd(ctrl, MC_SRV0_FLAGS)), low_u32(mc_rd(ctrl, MC_SRV0_CNT)))
+            p.cs_srvs.push(HostViewBinding { slot: 0u32, handle: 0x007E_0501u64, has_view: true, view: vi })
+        }
+        let uav0 = mc_rd(ctrl, MC_UAV0_RES)
+        if uav0 != 0u64 {
+            let vi = mc_make_view(ctrl, uav0, low_u32(mc_rd(ctrl, MC_UAV0_FMT)), low_u32(mc_rd(ctrl, MC_UAV0_FLAGS)), low_u32(mc_rd(ctrl, MC_UAV0_CNT)))
+            p.cs_uavs.push(HostViewBinding { slot: 0u32, handle: 0x007E_0502u64, has_view: true, view: vi })
+        }
+        p
+    }
+
+    fn is_resource(res: u64) -> bool { mc_res_info(ctrl, res).valid }
+    fn res_info(res: u64) -> HostResourceInfo { mc_res_info(ctrl, res) }
+    fn res_set_identity_srv(res: u64, srv: u64) -> bool {
+        let .Some(b) = mc_res_slot(ctrl, res) else { return false }
+        guest_wr_u64(b + 64u64, srv)
+        true
+    }
+    fn res_sub_info(res: u64, idx: u32) -> HostSubInfo { mc_sub_info(ctrl, res, idx) }
+    fn res_any_dc_busy(res: u64) -> bool { mc_sub_info(ctrl, res, 0u32).dc_refs != 0u32 }
+    fn res_any_busy(res: u64) -> bool { mc_sub_info(ctrl, res, 0u32).busy() }
+    fn res_sub_set_maps(res: u64, _idx: u32, maps: u32) {
+        if mc_res_slot(ctrl, res) is .Some(b) { guest_wr_u32(b + 56u64, maps) }
+    }
+    fn res_sub_set_dc_refs(res: u64, _idx: u32, refs: u32) {
+        if mc_res_slot(ctrl, res) is .Some(b) { guest_wr_u32(b + 60u64, refs) }
+    }
+    fn res_sub_set_overlay(res: u64, _idx: u32, target: u64, target_idx: u32, _src: [i32; 4], dst: [i32; 4]) {
+        if mc_res_slot(ctrl, res) is .Some(b) {
+            guest_wr_u64(b + 72u64, target)
+            guest_wr_u32(b + 80u64, target_idx)
+            guest_wr_u32(b + 88u64, dst[0].cast_unsigned())
+            guest_wr_u32(b + 92u64, dst[1].cast_unsigned())
+        }
+    }
+    fn res_mark(_res: u64, _idx: u32, _area: [u32; 6]) { mc_inc(ctrl, MC_RES_MARKS) }
+    fn res_buffer_create(_dev: u64, size: u32, usage: u32, bind: u32, access: u32) -> HostU64 {
+        let idx = mc_rd(ctrl, MC_NEXT_BUF_IDX)
+        let pool = mc_rd(ctrl, MC_DYN_POOL)
+        if idx >= 8u64 || pool == 0u64 { return HostU64 { hr: E_OUTOFMEMORY, value: 0u64 } }
+        mc_wr(ctrl, MC_NEXT_BUF_IDX, idx + 1u64)
+        let h = mc_init_res(ctrl, idx, 1u32, 91u32, bind, access | 12u32, usage, size, 1u32, 0u32, size, size, pool + (idx - 4u64) * 256u64)
+        HostU64 { hr: S_OK, value: h }
+    }
+
+    fn vk_new_instance(_create_info_va: u64) -> HostU64 { HostU64 { hr: S_OK, value: MH_VKI } }
+    fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
+    fn translate_dxil_strict(_bytes: [u8]) -> HostDxilScan { HostDxilScan {} }
+
+    fn com_add_ref(_ptr: u64) -> u32 {
+        let r = low_u32(mc_rd(ctrl, MC_COM_REFS)) + 1u32
+        mc_wr(ctrl, MC_COM_REFS, r.to_u64())
+        r
+    }
+    fn com_release(_ptr: u64) -> u32 {
+        mc_inc(ctrl, MC_COM_RELEASES)
+        let r = low_u32(mc_rd(ctrl, MC_COM_REFS))
+        let nr = if r > 0u32 { r - 1u32 } else { 0u32 }
+        mc_wr(ctrl, MC_COM_REFS, nr.to_u64())
+        nr
+    }
+    fn d3d12_create_device(_level: u32, _iid_lo: u64, _iid_hi: u64, _want_out: bool) -> HostU64 {
+        HostU64 { hr: S_OK, value: MH_D3D12_DEV }
+    }
+    fn d3d12_is_device(ptr: u64) -> bool { ptr == MH_D3D12_DEV }
+    fn d3d12_is_device_removed(_ptr: u64) -> bool { false }
+    fn d3d12_is_resource(ptr: u64) -> bool { ptr == MH_D3D12_RES }
+    fn d3d12_is_queue(ptr: u64) -> bool { ptr == MH_D3D12_Q }
+    fn d3d12_is_fence(ptr: u64) -> bool { ptr == MH_D3D12_F }
+    fn d3d12_queue_signal_on_cpu(_queue: u64, _fence: u64, value: u64) -> i32 {
+        mc_wr(ctrl, MC_SIGNAL_VAL, value)
+        S_OK
+    }
+}
+
+priv fn mc_setup(mut st: Wined3dExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ctrl = t_buf(mut st, 4096u64)
+    mc_wr(ctrl, MC_PRED_ALLOW, 1u64)
+    mc_wr(ctrl, MC_WIN_W, 800u64)
+    mc_wr(ctrl, MC_WIN_H, 600u64)
+    mc_wr(ctrl, MC_NEXT_BUF_IDX, 4u64)
+    let vp_buf = t_buf(mut st, 512u64)
+    let sc_buf = t_buf(mut st, 512u64)
+    let pool = t_buf(mut st, 2048u64)
+    mc_wr(ctrl, MC_VP_PTR, vp_buf)
+    mc_wr(ctrl, MC_SC_PTR, sc_buf)
+    mc_wr(ctrl, MC_DYN_POOL, pool)
+    provide { MockWined3dHost(ctrl) } {
+        let root = t_call_host(mut st, "wined3d_create", Win64Args {}).rax
+        let adapter = t_call_host(mut st, "wined3d_get_adapter", Win64Args.from_regs(root, 0u64, 0u64, 0u64, 0u64)).rax
+        mc_wr(ctrl, MC_ROOT, root)
+        mc_wr(ctrl, MC_ADAPTER, adapter)
+    }
+    ctrl
+}
+
+test "wined3d ext mock adapter output and swapchain state" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let root = mc_rd(ctrl, MC_ROOT)
+        let adapter = mc_rd(ctrl, MC_ADAPTER)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let mode_va = t_odd_buf(mut st, 20u64)
+        let caps_va = t_odd_buf(mut st, 360u64)
+        let vmem_va = t_odd_buf(mut st, 32u64)
+        let cookie_va = t_odd_buf(mut st, 4u64)
+        let raster_va = t_odd_buf(mut st, 8u64)
+        let desc_va = t_odd_buf(mut st, 72u64)
+        let w_va = t_odd_buf(mut st, 4u64)
+        let h_va = t_odd_buf(mut st, 4u64)
+        let stack_5 = t_stack_args(mut st, [out_va])
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_call_host(mut st, "wined3d_adapter_get_output_count", Win64Args.from_regs(adapter, 0u64, 0u64, 0u64, 0u64)).rax == 1u64)
+            let out = t_call_host(mut st, "wined3d_adapter_get_output", Win64Args.from_regs(adapter, 0u64, 0u64, 0u64, 0u64)).rax
+            assert(out != 0u64 && is_output(st, out))
+            assert(t_i32(t_call_host(mut st, "wined3d_get_device_caps", Win64Args.from_regs(adapter, 1u64, caps_va, 0u64, 0u64))) == S_OK)
+            assert(t_i32(t_call_host(mut st, "wined3d_adapter_get_video_memory_info", Win64Args.from_regs(adapter, 0u64, 0u64, vmem_va, 0u64))) == S_OK)
+            assert(guest_rd_u64(vmem_va) == .Some(2_000_000_000u64))
+            assert(t_i32(t_call_host(mut st, "wined3d_adapter_register_budget_change_notification", Win64Args.from_regs(adapter, 0x100u64, cookie_va, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u32(cookie_va) == .Some(42u32))
+            let _ = t_call_host(mut st, "wined3d_adapter_unregister_budget_change_notification", Win64Args.from_regs(adapter, 42u64, 0u64, 0u64, 0u64))
+
+            let mcnt = t_call_host(mut st, "wined3d_output_get_mode_count", Win64Args.from_regs(out, FMT_BGRX.to_u64(), 0u64, 0u64, 0u64)).rax
+            assert(mcnt >= 2u64)
+            guest_wr_u32(mode_va, 1300u32)
+            guest_wr_u32(mode_va + 4u64, 700u32)
+            guest_wr_u32(mode_va + 12u64, FMT_BGRX)
+            assert(t_i32(t_call_host(mut st, "wined3d_output_find_closest_matching_mode", Win64Args.from_regs(out, mode_va, 0u64, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u32(mode_va) == .Some(1280u32))
+            assert(t_i32(t_call_host(mut st, "wined3d_output_get_raster_status", Win64Args.from_regs(out, raster_va, 0u64, 0u64, 0u64))) == S_OK)
+            assert(t_i32(t_call_host(mut st, "wined3d_output_set_display_mode", Win64Args.from_regs(out, mode_va, 0u64, 0u64, 0u64))) == S_OK)
+            assert(t_i32(t_call_host(mut st, "wined3d_output_take_ownership", Win64Args.from_regs(out, 1u64, 0u64, 0u64, 0u64))) == S_OK)
+            let _ = t_call_host(mut st, "wined3d_output_release_ownership", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64))
+            assert(t_i32(t_call_host(mut st, "wined3d_restore_display_modes", Win64Args.from_regs(root, 0u64, 0u64, 0u64, 0u64))) == S_OK)
+
+            // SwapchainState create (windowed, 0x0 picks window client rect 800x600).
+            guest_wr_u64(desc_va, out)
+            guest_wr_i32(desc_va + 48u64, 1i32) // windowed = 1
+            guest_wr_u32(desc_va + 60u64, MODE_SWITCH)
+            guest_wr_i32(desc_va + 68u64, 1i32) // restore = 1
+            assert(t_i32(t_call_host(mut st, "wined3d_swapchain_state_create", Win64Args.from_regs(desc_va, MH_HWND, root, 0u64, stack_5))) == S_OK)
+            let ss = guest_rd_u64(out_va) ?? 0u64
+            assert(ss != 0u64)
+            let _ = t_call_host(mut st, "wined3d_swapchain_state_get_size", Win64Args.from_regs(ss, w_va, h_va, 0u64, 0u64))
+            assert(guest_rd_u32(w_va) == .Some(800u32) && guest_rd_u32(h_va) == .Some(600u32))
+            assert(t_call_host(mut st, "wined3d_swapchain_state_is_windowed", Win64Args.from_regs(ss, 0u64, 0u64, 0u64, 0u64)).rax == 1u64)
+            guest_wr_i32(desc_va + 48u64, 0i32) // fullscreen
+            guest_wr_u32(desc_va + 8u64, 1280u32)
+            guest_wr_u32(desc_va + 12u64, 720u32)
+            guest_wr_u32(desc_va + 16u64, FMT_BGRA)
+            assert(t_i32(t_call_host(mut st, "wined3d_swapchain_state_set_fullscreen", Win64Args.from_regs(ss, desc_va, mode_va, 0u64, 0u64))) == S_OK)
+            assert(t_call_host(mut st, "wined3d_swapchain_state_is_windowed", Win64Args.from_regs(ss, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            let _ = t_call_host(mut st, "wined3d_swapchain_state_destroy", Win64Args.from_regs(ss, 0u64, 0u64, 0u64, 0u64))
+        }
+        st.destroy()
+    }
+}
+
+test "wined3d ext mock palette decl and shader" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let entries = t_odd_buf(mut st, 1024u64)
+        guest_wr_u8(entries, 99u8)
+        guest_wr_u8(entries + 4u64, 12u8)
+        guest_wr_u8(entries + 5u64, 34u8)
+        guest_wr_u8(entries + 6u64, 56u8)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let s_out = t_stack_args(mut st, [out_va])
+        let ops_va = t_odd_buf(mut st, 8u64)
+        guest_wr_u64(ops_va, 0x7000_0099u64)
+        let rd_entries = t_odd_buf(mut st, 16u64)
+        let s_rd = t_stack_args(mut st, [rd_entries])
+
+        let sm5 = t_cs_dxbc([0x0400_009bu32, 1u32, 1u32, 1u32, 0x0100_003eu32])
+        let sm5_va = t_odd_buf(mut st, sm5.len())
+        t_wr_bytes(sm5_va, sm5)
+        let sh_desc = t_odd_buf(mut st, 16u64)
+        guest_wr_u64(sh_desc, sm5_va)
+        guest_wr_u64(sh_desc + 8u64, sm5.len())
+        let sz_va = t_odd_buf(mut st, 4u64)
+        let bc_va = t_odd_buf(mut st, sm5.len())
+
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_i32(t_call_host(mut st, "wined3d_palette_create", Win64Args.from_regs(MH_DEV, 0u64, 256u64, entries, s_out))) == S_OK)
+            let pal = guest_rd_u64(out_va) ?? 0u64
+            assert(t_i32(t_call_host(mut st, "wined3d_palette_get_entries", Win64Args.from_regs(pal, 0u64, 0u64, 2u64, s_rd))) == S_OK)
+            // Entry 0 clamped to black when flag 2 is unset; entry 1 preserved.
+            assert(guest_rd_u8(rd_entries) == .Some(0u8))
+            assert(guest_rd_u8(rd_entries + 4u64) == .Some(12u8))
+            let _ = t_call_host(mut st, "wined3d_palette_apply_to_dc", Win64Args.from_regs(pal, 0x555u64, 0u64, 0u64, 0u64))
+            assert(mc_rd(ctrl, MC_DIB_CALLS) == 1u64)
+            assert(t_call_host(mut st, "wined3d_palette_decref", Win64Args.from_regs(pal, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+
+            // Vertex declaration from FVF (XYZRHW | DIFFUSE = 0x44) with parent callback.
+            assert(t_i32(t_call_host(mut st, "wined3d_vertex_declaration_create_from_fvf", Win64Args.from_regs(MH_DEV, 0x44u64, 0xCAFEu64, ops_va, s_out))) == S_OK)
+            let decl = guest_rd_u64(out_va) ?? 0u64
+            assert(t_call_host(mut st, "wined3d_vertex_declaration_get_parent", Win64Args.from_regs(decl, 0u64, 0u64, 0u64, 0u64)).rax == 0xCAFEu64)
+            assert(t_call_host(mut st, "wined3d_vertex_declaration_decref", Win64Args.from_regs(decl, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            assert(mc_rd(ctrl, MC_CB_COUNT) == 1u64 && mc_rd(ctrl, MC_CB_LAST_A0) == 0xCAFEu64)
+
+            // Compute shader create + bytecode round-trip + release.
+            assert(t_i32(t_call_host(mut st, "wined3d_shader_create_cs", Win64Args.from_regs(MH_DEV, sh_desc, 0xBEEFu64, ops_va, s_out))) == S_OK)
+            let sh = guest_rd_u64(out_va) ?? 0u64
+            assert(t_i32(t_call_host(mut st, "wined3d_shader_get_byte_code", Win64Args.from_regs(sh, 0u64, sz_va, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u32(sz_va) == .Some(sm5.len().to_u32()))
+            assert(t_i32(t_call_host(mut st, "wined3d_shader_get_byte_code", Win64Args.from_regs(sh, bc_va, sz_va, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u8(bc_va) == .Some('D'))
+            assert(t_call_host(mut st, "wined3d_shader_decref", Win64Args.from_regs(sh, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            assert(mc_rd(ctrl, MC_CB_COUNT) == 2u64 && mc_rd(ctrl, MC_CB_LAST_A0) == 0xBEEFu64)
+        }
+        st.destroy()
+    }
+}
+
+test "wined3d ext mock views deferred map commands and clear" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let tex_mem = t_buf(mut st, 64u64) // 4x4 RGBA8
+        let tex = mc_init_res(ctrl, 0u64, 3u32, FMT_RGBA, 0x8u32 | 0x20u32 | 0x80u32, 0x3u32, 0u32, 4u32, 4u32, 0u32, 16u32, 64u32, tex_mem)
+        let dsv_mem = t_buf(mut st, 64u64) // 4x4 D24S8
+        let dsv_res = mc_init_res(ctrl, 1u64, 3u32, 75u32, 0x40u32, 0x3u32, 0u32, 4u32, 4u32, 0u32, 16u32, 64u32, dsv_mem)
+        let dyn_mem = t_buf(mut st, 64u64)
+        let dyn_buf = mc_init_res(ctrl, 2u64, 1u32, 91u32, 0x1u32, 12u32, USAGE_DYNAMIC, 64u32, 1u32, 0u32, 64u32, 64u32, dyn_mem)
+        let gdi_mem = t_buf(mut st, 64u64)
+        let gdi_tex = mc_init_res(ctrl, 3u64, 3u32, FMT_BGRA, 0x20u32, 12u32, 0u32, 4u32, 4u32, 0u32, 16u32, 64u32, gdi_mem)
+        guest_wr_u32(ctrl + MC_RES_TABLE + 3u64 * MC_RES_STRIDE + 96u64, 4u32)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let s_out = t_stack_args(mut st, [out_va])
+        let vdesc = t_odd_buf(mut st, 24u64)
+        let map_desc = t_odd_buf(mut st, 16u64)
+        let s_map_discard = t_stack_args(mut st, [0u64, MAP_WRITE.to_u64() | 0x2000u64])
+        let col_va = t_odd_buf(mut st, 16u64)
+        guest_wr_u32(col_va, std.f32.to_bits(1.0f32))
+        guest_wr_u32(col_va + 4u64, std.f32.to_bits(0.0f32))
+        guest_wr_u32(col_va + 8u64, std.f32.to_bits(0.5f32))
+        guest_wr_u32(col_va + 12u64, std.f32.to_bits(1.0f32))
+        // Stack args for clear_rendertarget_view: [4]=color, [5]=z (0.5f32), [6]=stencil (0x5A)
+        let z_bits = std.f32.to_bits(0.5f32).to_u64()
+        let s_clr = t_stack_args(mut st, [0u64, z_bits, 0x5Au64])
+        let s_sys = t_stack_args(mut st, [0u64, col_va])
+        let uav_vals = t_odd_buf(mut st, 16u64)
+        guest_wr_u32(uav_vals, 0x11u32); guest_wr_u32(uav_vals + 4u64, 0x22u32)
+        guest_wr_u32(uav_vals + 8u64, 0x33u32); guest_wr_u32(uav_vals + 12u64, 0x44u32)
+        let cl_va = t_odd_buf(mut st, 8u64)
+        let dc_va = t_odd_buf(mut st, 8u64)
+
+        provide { MockWined3dHost(ctrl) } {
+            // Identity SRV returns identical handle on second call.
+            let isrv1 = t_call_host(mut st, "wined3d_texture_acquire_identity_srv", Win64Args.from_regs(tex, 0u64, 0u64, 0u64, 0u64)).rax
+            let isrv2 = t_call_host(mut st, "wined3d_texture_acquire_identity_srv", Win64Args.from_regs(tex, 0u64, 0u64, 0u64, 0u64)).rax
+            assert(isrv1 != 0u64 && isrv1 == isrv2)
+            let _ = t_call_host(mut st, "wined3d_shader_resource_view_decref", Win64Args.from_regs(isrv1, 0u64, 0u64, 0u64, 0u64))
+
+            // Sysmem clear + UAV clear.
+            assert(t_i32(t_call_host(mut st, "wined3d_device_context_clear_sysmem_texture", Win64Args.from_regs(MH_IMM, tex, 0u64, 0u64, s_sys))) == S_OK)
+            assert(guest_rd_u32(tex_mem) == .Some(0xFF80_00FFu32))
+
+            guest_wr_u32(vdesc, FMT_RGBA); guest_wr_u32(vdesc + 12u64, 1u32); guest_wr_u32(vdesc + 20u64, 1u32)
+            assert(t_i32(t_call_host(mut st, "wined3d_unordered_access_view_create", Win64Args.from_regs(vdesc, tex, 0u64, 0u64, s_out))) == S_OK)
+            let uav = guest_rd_u64(out_va) ?? 0u64
+            let _ = t_call_host(mut st, "wined3d_device_context_clear_uav_uint", Win64Args.from_regs(MH_IMM, uav, uav_vals, 0u64, 0u64))
+            assert(guest_rd_u32(tex_mem) == .Some(0x4433_2211u32))
+
+            // D24S8 clear via dispatch_va with stack-passed z=0.5f32 (and bogus xmm0/xmm1!).
+            guest_wr_u32(vdesc, 75u32)
+            assert(t_i32(t_call_host(mut st, "wined3d_rendertarget_view_create", Win64Args.from_regs(vdesc, dsv_res, 0u64, 0u64, s_out))) == S_OK)
+            let dsv = guest_rd_u64(out_va) ?? 0u64
+            let a_clr = Win64Args.from_regs(MH_IMM, dsv, 0u64, 6u64, s_clr)
+            a_clr.xmm0 = 0x3F80_0000u64
+            a_clr.xmm1 = 0x3F80_0000u64
+            assert(t_i32(t_call_host(mut st, "wined3d_device_context_clear_rendertarget_view", a_clr)) == S_OK)
+            let ds_word = guest_rd_u32(dsv_mem) ?? 0u32
+            assert((ds_word >> 24u32) == 0x5Au32)
+            assert((ds_word & 0x00FF_FFFFu32) == 0x0080_0000u32)
+
+            // Deferred map -> record rejected while mapped -> unmap -> record -> execute.
+            assert(t_i32(t_call_host(mut st, "wined3d_device_context_map", Win64Args.from_regs(MH_DEF, dyn_buf, 0u64, map_desc, s_map_discard))) == S_OK)
+            let staged_ptr = guest_rd_u64(map_desc + 8u64) ?? 0u64
+            assert(staged_ptr != 0u64 && staged_ptr != dyn_mem)
+            guest_wr_u32(staged_ptr, 0xDEAD_BEEFu32)
+            assert(t_i32(t_call_host(mut st, "wined3d_deferred_context_record_command_list", Win64Args.from_regs(MH_DEF, 0u64, cl_va, 0u64, 0u64))) == HR_INVALID)
+            assert(t_i32(t_call_host(mut st, "wined3d_device_context_unmap", Win64Args.from_regs(MH_DEF, dyn_buf, 0u64, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u32(dyn_mem) == .Some(0u32))
+            assert(t_i32(t_call_host(mut st, "wined3d_deferred_context_record_command_list", Win64Args.from_regs(MH_DEF, 0u64, cl_va, 0u64, 0u64))) == S_OK)
+            let cl = guest_rd_u64(cl_va) ?? 0u64
+            let _ = t_call_host(mut st, "wined3d_device_context_execute_command_list", Win64Args.from_regs(MH_IMM, cl, 0u64, 0u64, 0u64))
+            assert(guest_rd_u32(dyn_mem) == .Some(0xDEAD_BEEFu32))
+            assert(t_call_host(mut st, "wined3d_command_list_decref", Win64Args.from_regs(cl, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+
+            // Surface DC get/release.
+            assert(t_i32(t_call_host(mut st, "wined3d_texture_get_dc", Win64Args.from_regs(gdi_tex, 0u64, dc_va, 0u64, 0u64))) == S_OK)
+            let dc = guest_rd_u64(dc_va) ?? 0u64
+            assert(dc != 0u64)
+            assert(t_i32(t_call_host(mut st, "wined3d_texture_release_dc", Win64Args.from_regs(gdi_tex, 0u64, dc, 0u64, 0u64))) == S_OK)
+
+            // Topology & flush.
+            let _ = t_call_host(mut st, "wined3d_device_context_set_primitive_type", Win64Args.from_regs(MH_IMM, 4u64, 0u64, 0u64, 0u64))
+            assert(mc_rd(ctrl, MC_TOPO) == 4u64)
+            let _ = t_call_host(mut st, "wined3d_device_context_flush", Win64Args.from_regs(MH_IMM, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call_host(mut st, "wined3d_unordered_access_view_decref", Win64Args.from_regs(uav, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call_host(mut st, "wined3d_rendertarget_view_decref", Win64Args.from_regs(dsv, 0u64, 0u64, 0u64, 0u64))
+        }
+        st.destroy()
+    }
+}
+
+priv fn t_write_rhw(vb_mem: u64, idx: u64, x: f32, y: f32, bgra: u32) needs { port_guest_mem.GuestMemSys } {
+    let b = vb_mem + idx * 20u64
+    guest_wr_u32(b, std.f32.to_bits(x))
+    guest_wr_u32(b + 4u64, std.f32.to_bits(y))
+    guest_wr_u32(b + 8u64, std.f32.to_bits(0.5f32))
+    guest_wr_u32(b + 12u64, std.f32.to_bits(1.0f32))
+    guest_wr_u32(b + 16u64, bgra)
+}
+
+test "wined3d ext mock draw raster and process vertices" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let rtv_mem = t_buf(mut st, 64u64) // 4x4 RGBA8
+        let rtv = mc_init_res(ctrl, 0u64, 3u32, FMT_RGBA, 0x20u32, 0u32, 0u32, 4u32, 4u32, 0u32, 16u32, 64u32, rtv_mem)
+        // 3 pre-transformed XYZRHW + DIFFUSE vertices (20 bytes each) covering [0,4)x[0,4) CW.
+        let vb_mem = t_buf(mut st, 128u64)
+        t_write_rhw(vb_mem, 0u64, -1.0f32, -1.0f32, 0xFFFF_0000u32) // red in BGRA
+        t_write_rhw(vb_mem, 1u64, 8.0f32, -1.0f32, 0xFFFF_0000u32)
+        t_write_rhw(vb_mem, 2u64, -1.0f32, 8.0f32, 0xFFFF_0000u32)
+        let vb = mc_init_res(ctrl, 1u64, 1u32, 0u32, 0x1u32, 0u32, 0u32, 128u32, 1u32, 0u32, 128u32, 128u32, vb_mem)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let s_out = t_stack_args(mut st, [out_va])
+        let s_one = t_stack_args(mut st, [1u64])
+        // Also prepare XYZ (12 B) source + XYZRHW (16 B) dest for process_vertices.
+        let psrc_mem = t_buf(mut st, 32u64)
+        guest_wr_u32(psrc_mem, std.f32.to_bits(0.0f32))
+        guest_wr_u32(psrc_mem + 4u64, std.f32.to_bits(0.0f32))
+        guest_wr_u32(psrc_mem + 8u64, std.f32.to_bits(0.5f32))
+        let psrc = mc_init_res(ctrl, 2u64, 1u32, 0u32, 0x1u32, 0u32, 0u32, 32u32, 1u32, 0u32, 32u32, 32u32, psrc_mem)
+        let pdst_mem = t_buf(mut st, 32u64)
+        let pdst = mc_init_res(ctrl, 3u64, 1u32, 0u32, 0x1u32, 0u32, 0u32, 32u32, 1u32, 0u32, 32u32, 32u32, pdst_mem)
+        let s_pv = t_stack_args(mut st, [1u64, pdst, 0u64, 0u64, 0x4u64])
+
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_i32(t_call_host(mut st, "wined3d_vertex_declaration_create_from_fvf", Win64Args.from_regs(MH_DEV, 0x44u64, 0u64, 0u64, s_out))) == S_OK)
+            let decl = guest_rd_u64(out_va) ?? 0u64
+            mc_wr(ctrl, MC_TOPO, 4u64) // TRIANGLELIST
+            mc_wr(ctrl, MC_DECL, decl)
+            mc_wr(ctrl, MC_VB0, vb)
+            mc_wr(ctrl, MC_VB0_STRIDE, 20u64)
+            mc_wr(ctrl, MC_RTV_RES, rtv)
+            mc_wr(ctrl, MC_RTV_FMT, FMT_RGBA.to_u64())
+            let _ = t_call_host(mut st, "wined3d_device_context_draw", Win64Args.from_regs(MH_IMM, 0u64, 3u64, 0u64, s_one))
+            assert(mc_rd(ctrl, MC_STATS_VERTS) == 3u64 && mc_rd(ctrl, MC_STATS_PRIMS) == 1u64)
+            assert(guest_rd_u32(rtv_mem + 20u64) == .Some(0xFF00_00FFu32)) // pixel (1,1) = red in RGBA
+
+            assert(t_i32(t_call_host(mut st, "wined3d_vertex_declaration_create_from_fvf", Win64Args.from_regs(MH_DEV, 0x2u64, 0u64, 0u64, s_out))) == S_OK)
+            let decl_xyz = guest_rd_u64(out_va) ?? 0u64
+            mc_wr(ctrl, MC_DECL, decl_xyz)
+            mc_wr(ctrl, MC_VB0, psrc)
+            mc_wr(ctrl, MC_VB0_STRIDE, 12u64)
+            assert(t_i32(t_call_host(mut st, "wined3d_device_process_vertices", Win64Args.from_regs(MH_DEV, MH_BLK, 0u64, 0u64, s_pv))) == S_OK)
+            // Center of 100x200 viewport = (50, 100, 0.5, 1.0).
+            assert(guest_rd_u32(pdst_mem) == .Some(std.f32.to_bits(50.0f32)))
+            assert(guest_rd_u32(pdst_mem + 4u64) == .Some(std.f32.to_bits(100.0f32)))
+            let _ = t_call_host(mut st, "wined3d_vertex_declaration_decref", Win64Args.from_regs(decl, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call_host(mut st, "wined3d_vertex_declaration_decref", Win64Args.from_regs(decl_xyz, 0u64, 0u64, 0u64, 0u64))
+        }
+        st.destroy()
+    }
+}
+
+test "wined3d ext mock compute tgsm barrier atomic and indirect" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        // [numthreads(4, 1, 1)], TGSM reverse + atomic_iadd + sync_g_t.
+        let dxbc = t_cs_dxbc([
+            0x0100_086au32
+            0x0300_00a1u32, 0x0010_7000u32, 0u32
+            0x0300_009du32, 0x0011_e000u32, 0u32
+            0x0400_009fu32, 0x0011_f000u32, 0u32, 20u32
+            0x0200_005fu32, 0x0002_0012u32
+            0x0200_005fu32, 0x0002_4001u32
+            0x0200_0068u32, 2u32
+            0x0400_009bu32, 4u32, 1u32, 1u32
+            0x0600_0029u32, 0x0010_0012u32, 0u32, 0x0002_000au32, 0x0000_4001u32, 2u32
+            0x0700_00a5u32, 0x0010_0022u32, 0u32, 0x0010_000au32, 0u32, 0x0010_700au32, 0u32
+            0x0600_0029u32, 0x0010_0042u32, 0u32, 0x0002_4001u32, 0x0000_4001u32, 2u32
+            0x0700_00a6u32, 0x0011_f012u32, 0u32, 0x0010_002au32, 0u32, 0x0010_001au32, 0u32
+            0x0700_00adu32, 0x0011_f000u32, 0u32, 0x0000_4001u32, 16u32, 0x0010_001au32, 0u32
+            0x0100_18beu32
+            0x0400_0028u32, 0x0010_0082u32, 0u32, 0x0002_4001u32
+            0x0700_001eu32, 0x0010_0082u32, 0u32, 0x0010_003au32, 0u32, 0x0000_4001u32, 3u32
+            0x0700_0029u32, 0x0010_0082u32, 0u32, 0x0010_003au32, 0u32, 0x0000_4001u32, 2u32
+            0x0700_00a5u32, 0x0010_0012u32, 1u32, 0x0010_003au32, 0u32, 0x0011_f00au32, 0u32
+            0x0700_00a5u32, 0x0010_0022u32, 1u32, 0x0000_4001u32, 16u32, 0x0011_f00au32, 0u32
+            0x0900_0023u32, 0x0010_0042u32, 1u32, 0x0010_000au32, 1u32, 0x0000_4001u32, 100u32, 0x0010_001au32, 1u32
+            0x0700_00a6u32, 0x0011_e012u32, 0u32, 0x0010_000au32, 0u32, 0x0010_002au32, 1u32
+            0x0100_003eu32
+        ])
+        let src_mem = t_buf(mut st, 32u64)
+        guest_wr_u32(src_mem, 1u32); guest_wr_u32(src_mem + 4u64, 2u32)
+        guest_wr_u32(src_mem + 8u64, 3u32); guest_wr_u32(src_mem + 12u64, 4u32)
+        let dst_mem = t_buf(mut st, 32u64)
+        let ind_mem = t_buf(mut st, 16u64)
+        guest_wr_u32(ind_mem, 1u32); guest_wr_u32(ind_mem + 4u64, 1u32); guest_wr_u32(ind_mem + 8u64, 1u32)
+        let src = mc_init_res(ctrl, 0u64, 1u32, 69u32, 0x8u32, 0u32, 0u32, 16u32, 1u32, 0u32, 16u32, 16u32, src_mem)
+        let dst = mc_init_res(ctrl, 1u64, 1u32, 69u32, 0x80u32, 0u32, 0u32, 16u32, 1u32, 0u32, 16u32, 16u32, dst_mem)
+        let ind = mc_init_res(ctrl, 2u64, 1u32, 0u32, WINED3D_BIND_INDIRECT_BUFFER, 0u32, 0u32, 16u32, 1u32, 0u32, 16u32, 16u32, ind_mem)
+        let cs_va = t_odd_buf(mut st, dxbc.len())
+        t_wr_bytes(cs_va, dxbc)
+        let sh_desc = t_odd_buf(mut st, 16u64)
+        guest_wr_u64(sh_desc, cs_va); guest_wr_u64(sh_desc + 8u64, dxbc.len())
+        let out_va = t_odd_buf(mut st, 8u64)
+        let s_out = t_stack_args(mut st, [out_va])
+
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_i32(t_call_host(mut st, "wined3d_shader_create_cs", Win64Args.from_regs(MH_DEV, sh_desc, 0u64, 0u64, s_out))) == S_OK)
+            let cs = guest_rd_u64(out_va) ?? 0u64
+            mc_wr(ctrl, MC_CS, cs)
+            mc_wr(ctrl, MC_SRV0_RES, src); mc_wr(ctrl, MC_SRV0_FLAGS, 1u64); mc_wr(ctrl, MC_SRV0_CNT, 4u64)
+            mc_wr(ctrl, MC_UAV0_RES, dst); mc_wr(ctrl, MC_UAV0_FLAGS, 1u64); mc_wr(ctrl, MC_UAV0_CNT, 4u64); mc_wr(ctrl, MC_UAV0_FMT, 69u64)
+
+            let _ = t_call_host(mut st, "wined3d_device_context_dispatch_indirect", Win64Args.from_regs(MH_IMM, ind, 0u64, 0u64, 0u64))
+            // Sum = 1+2+3+4 = 10; reversed * 100 + 10 -> [410, 310, 210, 110].
+            assert(guest_rd_u32(dst_mem) == .Some(410u32))
+            assert(guest_rd_u32(dst_mem + 4u64) == .Some(310u32))
+            assert(guest_rd_u32(dst_mem + 8u64) == .Some(210u32))
+            assert(guest_rd_u32(dst_mem + 12u64) == .Some(110u32))
+            assert(mc_rd(ctrl, MC_STATS_COMPUTE) == 4u64)
+            assert(mc_rd(ctrl, MC_OBJ_RELEASES) >= 1u64)
+
+            // Non-uniform barrier: thread 0 exits early before sync_g_t -> rejected cleanly.
+            let bad_dxbc = t_cs_dxbc([
+                0x0200_005fu32, 0x0002_4001u32
+                0x0400_009bu32, 2u32, 1u32, 1u32
+                0x0200_003fu32, 0x0002_4001u32 // retc_z vThreadIDInGroupFlattened
+                0x0100_18beu32 // sync_g_t
+                0x0100_003eu32
+            ])
+            let .Ok(bad_prog) = parse_compute_program(bad_dxbc) else { assert(false); return }
+            let empty_env = ExecEnv { cb_idx: Map.new(), cbs: [], srv_idx: Map.new(), srvs: [], uav_idx: Map.new(), uavs: [], tgsm_idx: Map.new(), tgsm: [] }
+            assert(run_group(bad_prog, mut empty_env, [0u32; 3]).is_err())
+
+            let _ = t_call_host(mut st, "wined3d_shader_decref", Win64Args.from_regs(cs, 0u64, 0u64, 0u64, 0u64))
+        }
+        st.destroy()
+    }
+}
+
+test "wined3d ext mock vk device and resource refcount" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let vtbl = t_odd_buf(mut st, 24u64)
+        guest_wr_u64(vtbl, 0x1_0001u64)
+        guest_wr_u64(vtbl + 8u64, 0x1_0002u64)
+        guest_wr_u64(vtbl + 16u64, 0x1_0003u64)
+        let parent = t_odd_buf(mut st, 8u64)
+        guest_wr_u64(parent, vtbl)
+        let cinfo = t_odd_buf(mut st, 80u64)
+        guest_wr_u32(cinfo, 1u32) // STRUCTURE_TYPE_DEVICE_CREATE_INFO
+        guest_wr_u32(cinfo + 16u64, 0xB000u32) // D3D_FEATURE_LEVEL_11_0
+        guest_wr_u64(cinfo + 24u64, MH_VKI)
+        guest_wr_u64(cinfo + 64u64, parent)
+        let iid = t_odd_buf(mut st, 16u64)
+        guest_wr_u64(iid, IID_ID3D12DEVICE_LO)
+        guest_wr_u64(iid + 8u64, IID_ID3D12DEVICE_HI)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let img_info = t_odd_buf(mut st, 88u64)
+        guest_wr_u32(img_info, 2u32)
+        guest_wr_u64(img_info + 16u64, 0x5555u64)
+        guest_wr_u32(img_info + 24u64, 3u32) // TEXTURE2D
+        guest_wr_u64(img_info + 40u64, 64u64)
+        guest_wr_u32(img_info + 48u64, 64u32)
+        guest_wr_u16(img_info + 52u64, 1u16)
+        guest_wr_u16(img_info + 54u64, 1u16)
+        guest_wr_u32(img_info + 56u64, 28u32)
+        guest_wr_u32(img_info + 60u64, 1u32)
+
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_i32(t_call_host(mut st, "vkd3d_create_device", Win64Args.from_regs(cinfo, iid, out_va, 0u64, 0u64))) == S_OK)
+            let dev = guest_rd_u64(out_va) ?? 0u64
+            assert(dev == MH_D3D12_DEV)
+            assert(t_call_host(mut st, "vkd3d_get_device_parent", Win64Args.from_regs(dev, 0u64, 0u64, 0u64, 0u64)).rax == parent)
+            assert(t_call_host(mut st, "vkd3d_instance_from_device", Win64Args.from_regs(dev, 0u64, 0u64, 0u64, 0u64)).rax == MH_VKI)
+            assert(t_call_host(mut st, "vkd3d_get_vk_device", Win64Args.from_regs(dev, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            assert(t_call_host(mut st, "vkd3d_get_vk_physical_device", Win64Args.from_regs(dev, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            assert(t_i32(t_call_host(mut st, "vkd3d_create_image_resource", Win64Args.from_regs(dev, img_info, out_va, 0u64, 0u64))) == DXGI_ERROR_UNSUPPORTED)
+
+            // Resource incref/decref returns real remaining refcount from com_release.
+            mc_wr(ctrl, MC_COM_REFS, 2u64)
+            assert(t_call_host(mut st, "vkd3d_resource_incref", Win64Args.from_regs(MH_D3D12_RES, 0u64, 0u64, 0u64, 0u64)).rax == 3u64)
+            assert(t_call_host(mut st, "vkd3d_resource_decref", Win64Args.from_regs(MH_D3D12_RES, 0u64, 0u64, 0u64, 0u64)).rax == 2u64)
+            assert(t_call_host(mut st, "vkd3d_resource_decref", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+
+            assert(t_i32(t_call_host(mut st, "vkd3d_queue_signal_on_cpu", Win64Args.from_regs(MH_D3D12_Q, MH_D3D12_F, 99u64, 0u64, 0u64))) == S_OK)
+            assert(mc_rd(ctrl, MC_SIGNAL_VAL) == 99u64)
+            assert(t_i32(t_call_host(mut st, "vkd3d_queue_signal_on_cpu", Win64Args.from_regs(0u64, MH_D3D12_F, 1u64, 0u64, 0u64))) == E_INVALIDARG)
+
+            let prev_rel = mc_rd(ctrl, MC_COM_RELEASES)
+            on_d3d12_device_destroyed(mut st, dev)
+            assert(mc_rd(ctrl, MC_COM_RELEASES) == prev_rel + 1u64)
+            assert(t_call_host(mut st, "vkd3d_get_device_parent", Win64Args.from_regs(dev, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+        }
+        st.destroy()
+    }
+}
+
+test "wined3d ext mock decoder lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = mc_setup(mut st)
+        let ddesc = t_odd_buf(mut st, 32u64)
+        t_wr_bytes(ddesc, GUID_DXVA_AVC)
+        guest_wr_u32(ddesc + 16u64, 16u32)
+        guest_wr_u32(ddesc + 20u64, 16u32)
+        guest_wr_u32(ddesc + 24u64, FMT_NV12)
+        let out_va = t_odd_buf(mut st, 8u64)
+        let guid_va = t_odd_buf(mut st, 16u64)
+        let s_out = t_stack_args(mut st, [out_va])
+        let nv12_mem = t_buf(mut st, 384u64)
+        let nv12 = mc_init_res(ctrl, 0u64, 3u32, FMT_NV12, 0x200u32, 0u32, 0u32, 16u32, 16u32, 0u32, 16u32, 384u32, nv12_mem)
+        let vdesc = t_odd_buf(mut st, 24u64)
+        guest_wr_u32(vdesc, FMT_NV12); guest_wr_u32(vdesc + 12u64, 1u32); guest_wr_u32(vdesc + 20u64, 1u32)
+        let adapter = mc_rd(ctrl, MC_ADAPTER)
+        provide { MockWined3dHost(ctrl) } {
+            assert(t_call_host(mut st, "wined3d_adapter_get_decode_profile_count", Win64Args.from_regs(adapter, 0u64, 0u64, 0u64, 0u64)).rax == 1u64)
+            assert(t_i32(t_call_host(mut st, "wined3d_adapter_get_decode_profile", Win64Args.from_regs(adapter, 0u64, guid_va, 0u64, 0u64))) == S_OK)
+            assert(guest_rd_u8(guid_va) == .Some(0x68u8))
+            assert(t_i32(t_call_host(mut st, "wined3d_decoder_output_view_create", Win64Args.from_regs(vdesc, nv12, 0u64, 0u64, s_out))) == S_OK)
+            let dov = guest_rd_u64(out_va) ?? 0u64
+            assert(t_i32(t_call_host(mut st, "wined3d_decoder_create", Win64Args.from_regs(MH_DEV, ddesc, out_va, 0u64, 0u64))) == S_OK)
+            let dec = guest_rd_u64(out_va) ?? 0u64
+            assert(dec != 0u64)
+            assert(t_i32(t_call_host(mut st, "wined3d_decoder_begin_frame", Win64Args.from_regs(dec, dov, 0u64, 0u64, 0u64))) == S_OK)
+            assert(t_i32(t_call_host(mut st, "wined3d_decoder_end_frame", Win64Args.from_regs(dec, 0u64, 0u64, 0u64, 0u64))) == S_OK)
+            assert(t_call_host(mut st, "wined3d_decoder_decref", Win64Args.from_regs(dec, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+            assert(t_call_host(mut st, "wined3d_decoder_output_view_decref", Win64Args.from_regs(dov, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+        }
+        st.destroy()
+    }
+}

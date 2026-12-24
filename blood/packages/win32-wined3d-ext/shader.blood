@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/shader.rs (plus SM1-3 token
+// collector matching blood/packages/native-sm13/decode.blood).
+// Upstream: Wine 12 dlls/wined3d/shader.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// WineD3D shader object creation, stage validation (via `native_sm13` and
+/// `native_dxbc`), bytecode retrieval, and local float constants (`11` exports).
+namespace win32_wined3d_ext
+
+@derive(Copy, Default, Eq)
+priv struct LocalConst {
+    present: bool = false
+    words: [u32; 4] = [0u32; 4]
+}
+
+priv struct ShaderEntry {
+    refs: u32
+    device: u64
+    kind: u32
+    parent: ParentRef
+    code: Vec<u8>
+    inputs: Vec<u32>
+    local: Vec<LocalConst>
+}
+
+priv fn stage_for_kind(kind: u32) -> shader_types.ShaderStage {
+    match kind {
+        0u32 => .Fragment
+        1u32 => .Vertex
+        2u32 => .Geometry
+        3u32 => .Hull
+        4u32 => .Domain
+        _ => .Compute
+    }
+}
+
+priv fn sm13_operand_count(major: u8, minor: u8, is_vertex: bool, token: u32) -> Result<u64, i32> {
+    let op = u32_low_u16(token)
+    if (token & 0x8000_0000u32) != 0u32 { return .Err(HR_INVALID) }
+    if op == 0xFFFEu16 { return .Ok((token >> 16u32).to_u64()) }
+    if op == 0xFFFFu16 { return .Err(HR_INVALID) }
+    if major >= 2u8 { return .Ok(((token >> 24u32) & 15u32).to_u64()) }
+    let early_ps = !is_vertex && major == 1u8 && minor < 4u8
+    if op == 0u16 || op == 0xFFFDu16 { return .Ok(0u64) }
+    if op == 65u16 || op == 87u16 { return .Ok(1u64) }
+    if (op == 64u16 || op == 66u16) && early_ps { return .Ok(1u64) }
+    if op == 1u16 || op == 6u16 || op == 7u16
+        || (op >= 14u16 && op <= 16u16)
+        || op == 19u16 || op == 31u16 || op == 64u16
+        || (op >= 66u16 && op <= 75u16)
+        || (op >= 77u16 && op <= 79u16)
+        || (op >= 82u16 && op <= 86u16)
+    {
+        return .Ok(2u64)
+    }
+    if op == 2u16 || op == 3u16 || op == 5u16
+        || (op >= 8u16 && op <= 13u16)
+        || op == 17u16
+        || (op >= 20u16 && op <= 24u16)
+        || op == 76u16 || op == 89u16
+    {
+        return .Ok(3u64)
+    }
+    if op == 4u16 || op == 18u16 || op == 80u16 || op == 88u16 { return .Ok(4u64) }
+    if op == 81u16 { return .Ok(5u64) }
+    .Err(HR_NOT_AVAILABLE)
+}
+
+priv fn collect_sm13_tokens_guest(address: u64) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(header) = read_u32_checked(address) else { return .Err(HR_INVALID) }
+    let hi = header >> 16u32
+    if hi != 0xFFFEu32 && hi != 0xFFFFu32 { return .Err(HR_INVALID) }
+    let is_vertex = hi == 0xFFFEu32
+    let major = u32_low_u8(header >> 8u32)
+    let minor = u32_low_u8(header)
+    let supported = (major == 1u8 && minor <= 1u8)
+        || (major == 2u8 && minor <= 1u8)
+        || (major == 3u8 && minor == 0u8)
+        || (!is_vertex && major == 1u8 && minor >= 2u8 && minor <= 4u8)
+    if !supported { return .Err(HR_NOT_AVAILABLE) }
+    let words: Vec<u32> = [header]
+    while true {
+        let at = words.len()
+        if at >= 65536u64 { return .Err(HR_INVALID) }
+        let .Some(off) = checked_mul64(at, 4u64) else { return .Err(HR_INVALID) }
+        let .Some(va) = checked_add64(address, off) else { return .Err(HR_INVALID) }
+        let .Some(tok) = read_u32_checked(va) else { return .Err(HR_INVALID) }
+        words.push(tok)
+        if tok == 0xFFFFu32 { return .Ok(words) }
+        let count = match sm13_operand_count(major, minor, is_vertex, tok) {
+            .Ok(c) => c
+            .Err(hr) => return .Err(hr)
+        }
+        for _ in 0u64..count {
+            let idx = words.len()
+            if idx >= 65536u64 { return .Err(HR_INVALID) }
+            let .Some(aoff) = checked_mul64(idx, 4u64) else { return .Err(HR_INVALID) }
+            let .Some(ava) = checked_add64(address, aoff) else { return .Err(HR_INVALID) }
+            let .Some(arg) = read_u32_checked(ava) else { return .Err(HR_INVALID) }
+            words.push(arg)
+        }
+    }
+    .Err(HR_INVALID)
+}
+
+priv fn validate_stream_output(so: u64) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if so == 0u64 { return S_OK }
+    if !valid(so, 40u64, false) { return HR_INVALID }
+    let .Some(elems_ptr) = guest_rd_u64(so) else { return HR_INVALID }
+    let .Some(elem_count) = guest_rd_u32(so + 8u64) else { return HR_INVALID }
+    let .Some(stride_count) = guest_rd_u32(so + 28u64) else { return HR_INVALID }
+    let .Some(raster_stream) = guest_rd_u32(so + 32u64) else { return HR_INVALID }
+    if stride_count > 4u32 || elem_count > 128u32
+        || (raster_stream >= 4u32 && raster_stream != 0xFFFF_FFFFu32)
+    {
+        return HR_INVALID
+    }
+    for i in 0u64..stride_count.to_u64() {
+        let .Some(s) = guest_rd_u32(so + 12u64 + i * 4u64) else { return HR_INVALID }
+        if (s % 4u32) != 0u32 || s > 2048u32 { return HR_INVALID }
+    }
+    if elem_count != 0u32 {
+        let .Some(bytes) = checked_mul64(elem_count.to_u64(), 24u64) else { return HR_INVALID }
+        if !valid(elems_ptr, bytes, false) { return HR_INVALID }
+        for i in 0u64..elem_count.to_u64() {
+            let base = elems_ptr + i * 24u64
+            let .Some(stream_idx) = guest_rd_u32(base) else { return HR_INVALID }
+            let .Some(sem_name) = guest_rd_u64(base + 8u64) else { return HR_INVALID }
+            let .Some(comp_idx) = guest_rd_u8(base + 20u64) else { return HR_INVALID }
+            let .Some(comp_cnt) = guest_rd_u8(base + 21u64) else { return HR_INVALID }
+            let .Some(out_slot) = guest_rd_u8(base + 22u64) else { return HR_INVALID }
+            if stream_idx >= 4u32 || out_slot >= 4u8 || comp_cnt == 0u8 || comp_cnt > 4u8
+                || comp_idx.to_u32() + comp_cnt.to_u32() > 4u32
+                || (sem_name != 0u64 && !valid(sem_name, 1u64, false))
+            {
+                return HR_INVALID
+            }
+        }
+    }
+    if elem_count != 0u32 || stride_count != 0u32 || raster_stream != 0u32 {
+        return HR_NOT_AVAILABLE
+    }
+    S_OK
+}
+
+priv fn wined3d_shader_create_impl(
+    mut st: Wined3dExtState,
+    device: u64,
+    kind: u32,
+    desc: u64,
+    so: u64,
+    parent: u64,
+    ops: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !Wined3dExtHost.is_device(device) || kind > 5u32 || !valid_out(dst, 8u64) {
+        return HR_INVALID
+    }
+    if !valid(desc, 16u64, false) { return HR_INVALID }
+    let .Some(address) = guest_rd_u64(desc) else { return HR_INVALID }
+    let .Some(size) = guest_rd_u64(desc + 8u64) else { return HR_INVALID }
+    let so_hr = validate_stream_output(so)
+    if so_hr < 0i32 { return so_hr }
+    let expected = stage_for_kind(kind)
+    let code: Vec<u8> = []
+    let inputs: Vec<u32> = []
+    let limit = 0u64
+    if size == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        let words = match collect_sm13_tokens_guest(address) {
+            .Ok(w) => move w
+            .Err(hr) => return hr
+        }
+        let tr = try { native_sm13.translate_words(words)? } catch {
+            e => return if e.kind == .Unsupported { HR_NOT_AVAILABLE } else { HR_INVALID }
+        }
+        if tr.version.stage != expected { return HR_INVALID }
+        limit = if kind == 1u32 {
+            256u64
+        } else if kind == 0u32 {
+            match tr.version.major {
+                1u8 => 8u64
+                2u8 => 32u64
+                3u8 => 224u64
+                _ => 0u64
+            }
+        } else {
+            0u64
+        }
+        for inp in tr.inputs {
+            if inp.register is .Input(idx) {
+                inputs.push(idx.to_u32())
+            }
+        }
+        code = Vec.with_capacity(words.len() * 4u64)
+        for w in words { push_u32_le(mut code, w) }
+    } else {
+        if size < 32u64 || size > 64u64 * 1024u64 * 1024u64 { return HR_INVALID }
+        let .Some(raw) = read_guest_vec(address, size) else { return HR_INVALID }
+        let opts = shader_types.CompileOptions.default()
+        let req = native_dxbc.CompileRequest.new(raw, .None, opts)
+        req.expected_stage = .Some(expected)
+        let tr = try { native_dxbc.translate(req)? } catch {
+            e => return if e.is_unsupported() { HR_NOT_AVAILABLE } else { HR_INVALID }
+        }
+        for inp in tr.inputs {
+            inputs.push(inp.register)
+        }
+        code = move raw
+    }
+    let .Some(pref) = parent_new(parent, ops) else { return HR_INVALID }
+    let local: Vec<LocalConst> = Vec.with_capacity(limit)
+    for _ in 0u64..limit { local.push(LocalConst {}) }
+    let h = alloc_handle(mut st)
+    st.shaders.insert(h, ShaderEntry {
+        refs: 1u32
+        device
+        kind
+        parent: pref
+        code: move code
+        inputs: move inputs
+        local: move local
+    })
+    guest_wr_u64(dst, h)
+    S_OK
+}
+
+pub fn retain_shader(mut st: Wined3dExtState, h: u64) -> u32 {
+    let .Some(s) = st.shaders.remove(h) else { return 0u32 }
+    if s.refs == 0xFFFF_FFFFu32 {
+        st.shaders.insert(h, move s)
+        return 0u32
+    }
+    s.refs += 1u32
+    let n = s.refs
+    st.shaders.insert(h, move s)
+    n
+}
+
+pub fn release_shader(mut st: Wined3dExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(s) = st.shaders.remove(h) else { return 0u32 }
+    s.refs -= 1u32
+    if s.refs != 0u32 {
+        let n = s.refs
+        st.shaders.insert(h, move s)
+        return n
+    }
+    enter_defer(mut st)
+    schedule_parent_drop(mut st, s.parent)
+    leave_defer(mut st)
+    0u32
+}
+
+/// Public cross-slice helper for `0x7E` `bindings.rs` / `stateblock.rs`.
+pub fn shader_meta(st: Wined3dExtState, h: u64) -> Option<(u64, u32)> {
+    if st.shaders.get_view(h) is .Some(s) { .Some((s.device, s.kind)) } else { .None }
+}
+
+priv fn wined3d_shader_incref_impl(mut st: Wined3dExtState, h: u64) -> u32 { retain_shader(mut st, h) }
+priv fn wined3d_shader_decref_impl(mut st: Wined3dExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } { release_shader(mut st, h) }
+
+priv fn wined3d_shader_get_parent_impl(st: Wined3dExtState, shader: u64) -> u64 {
+    if st.shaders.get_view(shader) is .Some(s) { s.parent.addr } else { 0u64 }
+}
+
+priv fn wined3d_shader_get_byte_code_impl(
+    st: Wined3dExtState,
+    shader: u64,
+    code_ptr: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(s) = st.shaders.get_view(shader) else { return HR_INVALID }
+    let required = s.code.len().to_u32()
+    if code_ptr == 0u64 {
+        if !valid_out(size_ptr, 4u64) { return HR_INVALID }
+        guest_wr_u32(size_ptr, required)
+        return S_OK
+    }
+    let .Some(cap) = read_u32_checked(size_ptr) else { return HR_INVALID }
+    if cap < required || !valid(code_ptr, s.code.len(), true) { return HR_INVALID }
+    let _ = guest_write_from(code_ptr, s.code)
+    S_OK
+}
+
+priv fn wined3d_shader_set_local_constants_float_impl(
+    mut st: Wined3dExtState,
+    shader: u64,
+    start: u32,
+    src: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(s) = st.shaders.remove(shader) else { return HR_INVALID }
+    let avail = std.u32.saturating_sub(s.local.len().to_u32(), start)
+    let n = min_u32(count, avail)
+    if n > 256u32 || !valid(src, n.to_u64() * 16u64, false) {
+        st.shaders.insert(shader, move s)
+        return HR_INVALID
+    }
+    for i in 0u64..n.to_u64() {
+        let base = src + i * 16u64
+        let w: [u32; 4] = [
+            guest_rd_u32(base) ?? 0u32
+            guest_rd_u32(base + 4u64) ?? 0u32
+            guest_rd_u32(base + 8u64) ?? 0u32
+            guest_rd_u32(base + 12u64) ?? 0u32
+        ]
+        s.local[start.to_u64() + i] = LocalConst { present: true, words: w }
+    }
+    st.shaders.insert(shader, move s)
+    S_OK
+}

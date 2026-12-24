@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/compute.rs (lines 1-740).
+// Upstream: Wine 12 include/wine/wined3d.h and dlls/wined3d/{cs,device}.c
+// (LGPL-2.1-or-later). Copyright (C) the Wine project authors.
+
+/// SM4/SM5 compute shader parser, declaration validator, and structured
+/// control-flow map builder for the CPU NO3D compute interpreter.
+namespace win32_wined3d_ext
+
+priv const CS_SATURATE_BIT: u32 = 1u32 << 13u32
+priv const CS_COND_NZ_BIT: u32 = 1u32 << 18u32
+priv const WINED3D_BIND_INDIRECT_BUFFER: u32 = 0x100u32
+priv const CS_MAX_GROUPS_PER_DIM: u32 = 65_535u32
+priv const CS_MAX_INVOCATIONS: u64 = 1_048_576u64
+priv const CS_MAX_STEPS_PER_THREAD: u64 = 1_000_000u64
+priv const CS_MAX_CONTROL_DEPTH: u64 = 64u64
+
+@derive(Copy, Eq)
+priv enum ScalarKind {
+    Float
+    Uint
+    Sint
+}
+
+@derive(Copy, Eq)
+priv enum ViewKind {
+    Raw
+    Structured(u32)
+    TypedBuffer(ScalarKind)
+    Texture2D(ScalarKind)
+    Texture2DArray(ScalarKind)
+}
+
+priv fn view_kind_is_typed(k: ViewKind) -> bool {
+    match k {
+        .TypedBuffer(_) | .Texture2D(_) | .Texture2DArray(_) => true
+        _ => false
+    }
+}
+
+priv fn view_kind_is_buffer(k: ViewKind) -> bool {
+    match k {
+        .Raw | .Structured(_) | .TypedBuffer(_) => true
+        _ => false
+    }
+}
+
+priv fn view_kind_is_tex(k: ViewKind) -> bool {
+    match k {
+        .Texture2D(_) | .Texture2DArray(_) => true
+        _ => false
+    }
+}
+
+priv fn view_kind_is_structured(k: ViewKind) -> bool {
+    if k is .Structured(_) { true } else { false }
+}
+
+priv fn view_kind_is_typed_float(k: ViewKind) -> bool {
+    match k {
+        .TypedBuffer(.Float) | .Texture2D(.Float) | .Texture2DArray(.Float) => true
+        _ => false
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct TgsmDecl {
+    has_stride: bool = false
+    stride: u32 = 0u32
+    bytes: u64 = 0u64
+}
+
+priv struct ComputeInsn {
+    op: u32
+    token: u32
+    tex_offset: [i32; 3]
+    operands: Vec<u32>
+}
+
+@derive(Copy, Default, Eq)
+priv struct SwitchCase {
+    val: u32 = 0u32
+    target: u64 = 0u64
+}
+
+priv struct SwitchEntry {
+    cases: Vec<SwitchCase>
+    default_target: Option<u64>
+    end: u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct IfStackItem {
+    if_idx: u64 = 0u64
+    else_idx: Option<u64> = .None
+}
+
+priv struct SwitchStackItem {
+    sw_idx: u64
+    cases: Vec<SwitchCase>
+    default_target: Option<u64>
+}
+
+@derive(Copy, Default, Eq)
+priv struct CbDecl {
+    slot: u32 = 0u32
+    vectors: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+priv struct ViewDecl {
+    slot: u32
+    kind: ViewKind
+}
+
+@derive(Copy, Default, Eq)
+priv struct TgsmSlotDecl {
+    id: u32 = 0u32
+    decl: TgsmDecl = TgsmDecl {}
+}
+
+priv struct ComputeProgram {
+    group: [u32; 3]
+    temps: u64
+    x_temp_idx: Map<u32, u64>
+    x_temp_lens: Vec<u64>
+    icb: Vec<[u32; 4]>
+    cbs: Vec<CbDecl>
+    srvs: Vec<ViewDecl>
+    uavs: Vec<ViewDecl>
+    tgsm: Vec<TgsmSlotDecl>
+    arena: Vec<Sm5Operand>
+    insns: Vec<ComputeInsn>
+    has_barrier: bool
+    labels: Map<u32, u64>
+    if_false: Map<u64, u64>
+    else_end: Map<u64, u64>
+    loop_end: Map<u64, u64>
+    end_to_loop: Map<u64, u64>
+    switch_idx: Map<u64, u64>
+    switches: Vec<SwitchEntry>
+}
+
+priv fn scalar_from_return(word: u32) -> Result<ScalarKind, i32> {
+    match word {
+        0x1111u32 | 0x2222u32 | 0x5555u32 => .Ok(.Float)
+        0x3333u32 => .Ok(.Sint)
+        0x4444u32 => .Ok(.Uint)
+        _ => .Err(HR_NOT_AVAILABLE)
+    }
+}
+
+priv fn typed_view_kind(dim: u32, ret_word: u32) -> Result<ViewKind, i32> {
+    let scalar = match scalar_from_return(ret_word) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    match dim {
+        1u32 => .Ok(.TypedBuffer(scalar))
+        3u32 => .Ok(.Texture2D(scalar))
+        8u32 => .Ok(.Texture2DArray(scalar))
+        _ => .Err(HR_NOT_AVAILABLE)
+    }
+}
+
+priv fn imm_slot(opnd: Sm5Operand) -> Result<u32, i32> {
+    if opnd.indices.is_empty() { return .Err(HR_INVALID) }
+    let idx = opnd.indices[0]
+    if idx.is_rel { .Err(HR_NOT_AVAILABLE) } else { .Ok(idx.imm_val) }
+}
+
+priv fn check_operand_reg_inner(arena: [Sm5Operand], op_id: u32, nested: bool) -> Result<(), i32> {
+    let opnd = arena[op_id.to_u64()]
+    match opnd.reg_type {
+        RT_TEMP | RT_INDEXABLE_TEMP | RT_IMMCONST | RT_CONSTBUFFER | RT_IMMCONSTBUFFER
+        | RT_NULL | RT_RESOURCE | RT_UAV | RT_TGSM | RT_THREAD_ID | RT_THREAD_GROUP_ID
+        | RT_THREAD_ID_IN_GROUP | RT_THREAD_ID_IN_GROUP_FLATTENED | RT_FUNCTION_BODY => {}
+        _ => return .Err(HR_NOT_AVAILABLE)
+    }
+    for dim in 0u64..opnd.indices.len() {
+        let idx = opnd.indices[dim]
+        if idx.is_rel {
+            if nested { return .Err(HR_NOT_AVAILABLE) }
+            let ok = (opnd.reg_type == RT_CONSTBUFFER && dim == 1u64)
+                || (opnd.reg_type == RT_IMMCONSTBUFFER && dim == 0u64)
+                || (opnd.reg_type == RT_INDEXABLE_TEMP && dim == 1u64)
+            if !ok { return .Err(HR_NOT_AVAILABLE) }
+            if check_operand_reg_inner(arena, idx.addr_op, true) is .Err(hr) { return .Err(hr) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn expected_operands(op: u32) -> Option<u64> {
+    match op {
+        OP_NOP | OP_ELSE | OP_ENDIF | OP_LOOP | OP_ENDLOOP | OP_BREAK | OP_CONTINUE
+        | OP_DEFAULT | OP_ENDSWITCH | OP_RET | OP_SYNC => .Some(0u64)
+        OP_IF | OP_BREAKC | OP_CONTINUEC | OP_SWITCH | OP_CASE | OP_RETC | OP_LABEL | OP_CALL => .Some(1u64)
+        OP_CALLC | OP_MOV | OP_FRC | OP_SQRT | OP_RSQ | OP_RCP | OP_EXP | OP_LOG | OP_ROUND_NE
+        | OP_ROUND_NI | OP_ROUND_PI | OP_ROUND_Z | OP_FTOI | OP_FTOU | OP_ITOF | OP_UTOF
+        | OP_F32TOF16 | OP_F16TOF32 | OP_INEG | OP_NOT | OP_COUNTBITS | OP_FIRSTBIT_HI
+        | OP_FIRSTBIT_LO | OP_FIRSTBIT_SHI | OP_BFREV | OP_BUFINFO => .Some(2u64)
+        OP_ADD | OP_MUL | OP_DIV | OP_DP2 | OP_DP3 | OP_DP4 | OP_MIN | OP_MAX | OP_EQ | OP_NE
+        | OP_LT | OP_GE | OP_IADD | OP_IMAX | OP_IMIN | OP_IEQ | OP_INE | OP_IGE | OP_ILT
+        | OP_ISHL | OP_ISHR | OP_UMAX | OP_UMIN | OP_UGE | OP_ULT | OP_USHR | OP_AND | OP_OR
+        | OP_XOR | OP_SINCOS | OP_LD | OP_LD_UAV_TYPED | OP_STORE_UAV_TYPED | OP_LD_RAW
+        | OP_STORE_RAW | OP_RESINFO | OP_ATOMIC_AND | OP_ATOMIC_OR | OP_ATOMIC_XOR
+        | OP_ATOMIC_IADD | OP_ATOMIC_IMAX | OP_ATOMIC_IMIN | OP_ATOMIC_UMAX | OP_ATOMIC_UMIN => .Some(3u64)
+        OP_MAD | OP_MOVC | OP_IMAD | OP_UMAD | OP_IMUL | OP_UMUL | OP_UDIV | OP_UBFE | OP_IBFE
+        | OP_LD_STRUCTURED | OP_STORE_STRUCTURED | OP_ATOMIC_CMP_STORE => .Some(4u64)
+        OP_SWAPC | OP_BFI => .Some(5u64)
+        _ => .None
+    }
+}
+
+priv fn lookup_decl_view(
+    opnd: Sm5Operand,
+    srvs: Map<u32, ViewKind>,
+    uavs: Map<u32, ViewKind>,
+    tgsm: Map<u32, TgsmDecl>,
+) -> Result<ViewKind, i32> {
+    let slot = match imm_slot(opnd) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if opnd.reg_type == RT_RESOURCE {
+        if srvs.lookup(slot) is .Some(k) { .Ok(k) } else { .Err(HR_INVALID) }
+    } else if opnd.reg_type == RT_UAV {
+        if uavs.lookup(slot) is .Some(k) { .Ok(k) } else { .Err(HR_INVALID) }
+    } else if opnd.reg_type == RT_TGSM {
+        if tgsm.lookup(slot) is .Some(g) {
+            if g.has_stride { .Ok(.Structured(g.stride)) } else { .Ok(.Raw) }
+        } else {
+            .Err(HR_INVALID)
+        }
+    } else {
+        .Err(HR_INVALID)
+    }
+}
+
+priv fn valid_store_mask(m: u8) -> bool {
+    m == 1u8 || m == 3u8 || m == 7u8 || m == 15u8
+}
+
+priv fn validate_mem_op(
+    op: u32,
+    arena: [Sm5Operand],
+    operands: [u32],
+    srvs: Map<u32, ViewKind>,
+    uavs: Map<u32, ViewKind>,
+    tgsm: Map<u32, TgsmDecl>,
+) -> Result<(), i32> {
+    match op {
+        OP_LD => {
+            let o2 = arena[operands[2].to_u64()]
+            if o2.reg_type != RT_RESOURCE { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o2, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_typed(kind) { return .Err(HR_INVALID) }
+        }
+        OP_LD_UAV_TYPED => {
+            let o2 = arena[operands[2].to_u64()]
+            if o2.reg_type != RT_UAV { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o2, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_typed(kind) { return .Err(HR_INVALID) }
+        }
+        OP_STORE_UAV_TYPED => {
+            let o0 = arena[operands[0].to_u64()]
+            if o0.reg_type != RT_UAV || sm5_op_write_mask(o0) != 15u8 { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o0, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_typed(kind) { return .Err(HR_INVALID) }
+        }
+        OP_LD_RAW => {
+            let o2 = arena[operands[2].to_u64()]
+            let kind = match lookup_decl_view(o2, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if kind != .Raw { return .Err(HR_INVALID) }
+        }
+        OP_STORE_RAW => {
+            let o0 = arena[operands[0].to_u64()]
+            if (o0.reg_type != RT_UAV && o0.reg_type != RT_TGSM) || !valid_store_mask(sm5_op_write_mask(o0)) {
+                return .Err(HR_INVALID)
+            }
+            let kind = match lookup_decl_view(o0, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if kind != .Raw { return .Err(HR_INVALID) }
+        }
+        OP_LD_STRUCTURED => {
+            let o3 = arena[operands[3].to_u64()]
+            let kind = match lookup_decl_view(o3, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_structured(kind) { return .Err(HR_INVALID) }
+        }
+        OP_STORE_STRUCTURED => {
+            let o0 = arena[operands[0].to_u64()]
+            if (o0.reg_type != RT_UAV && o0.reg_type != RT_TGSM) || !valid_store_mask(sm5_op_write_mask(o0)) {
+                return .Err(HR_INVALID)
+            }
+            let kind = match lookup_decl_view(o0, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_structured(kind) { return .Err(HR_INVALID) }
+        }
+        OP_BUFINFO => {
+            let o1 = arena[operands[1].to_u64()]
+            if o1.reg_type != RT_RESOURCE && o1.reg_type != RT_UAV { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o1, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_buffer(kind) { return .Err(HR_INVALID) }
+        }
+        OP_RESINFO => {
+            let o2 = arena[operands[2].to_u64()]
+            if o2.reg_type != RT_RESOURCE && o2.reg_type != RT_UAV { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o2, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if !view_kind_is_tex(kind) { return .Err(HR_INVALID) }
+        }
+        OP_ATOMIC_AND | OP_ATOMIC_OR | OP_ATOMIC_XOR | OP_ATOMIC_CMP_STORE
+        | OP_ATOMIC_IADD | OP_ATOMIC_IMAX | OP_ATOMIC_IMIN | OP_ATOMIC_UMAX | OP_ATOMIC_UMIN => {
+            let o0 = arena[operands[0].to_u64()]
+            if o0.reg_type != RT_UAV && o0.reg_type != RT_TGSM { return .Err(HR_INVALID) }
+            let kind = match lookup_decl_view(o0, srvs, uavs, tgsm) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            if view_kind_is_typed_float(kind) { return .Err(HR_INVALID) }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn sorted_u32_keys(raw: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out.sort()
+    out
+}
+
+priv fn extract_shader_chunk(dxbc: [u8]) -> Result<Vec<u32>, i32> {
+    let .Ok(container) = (try dxbc_core.Container.parse(dxbc)) else { return .Err(HR_INVALID) }
+    let chosen: Option<dxbc_core.PartEntry> = .None
+    for i in 0u64..container.parts.len() {
+        let pe = container.parts[i]
+        if pe.fourcc == dxbc_core.FOURCC_SHEX {
+            chosen = .Some(pe)
+            break
+        }
+        if chosen.is_none() && pe.fourcc == dxbc_core.FOURCC_SHDR {
+            chosen = .Some(pe)
+        }
+    }
+    let .Some(part) = chosen else { return .Err(HR_INVALID) }
+    if part.data_len < 8u64 || (part.data_len % 4u64) != 0u64 { return .Err(HR_INVALID) }
+    let count = part.data_len / 4u64
+    let words: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        words.push(rd_u32_le_slice(dxbc, part.data_offset + i * 4u64))
+    }
+    .Ok(words)
+}
+
+priv fn parse_compute_program(dxbc: [u8]) -> Result<ComputeProgram, i32> {
+    let words = match extract_shader_chunk(dxbc) {
+        .Ok(w) => move w
+        .Err(hr) => return .Err(hr)
+    }
+    if words[1].to_u64() != words.len() { return .Err(HR_INVALID) }
+    let stage = words[0] >> 16u32
+    if stage != 5u32 { return .Err(HR_INVALID) }
+    let ver = words[0] & 0xFFFFu32
+    if ver == 0x51u32 { return .Err(HR_NOT_AVAILABLE) }
+    if ver != 0x40u32 && ver != 0x41u32 && ver != 0x50u32 { return .Err(HR_INVALID) }
+
+    let has_group = false
+    let group: [u32; 3] = [0u32; 3]
+    let temps = 0u64
+    let x_temps_map: Map<u32, u64> = Map.new()
+    let icb: Vec<[u32; 4]> = []
+    let cbs_map: Map<u32, u32> = Map.new()
+    let srvs_map: Map<u32, ViewKind> = Map.new()
+    let uavs_map: Map<u32, ViewKind> = Map.new()
+    let tgsm_map: Map<u32, TgsmDecl> = Map.new()
+    let tgsm_total = 0u64
+    let arena: Vec<Sm5Operand> = []
+    let insns: Vec<ComputeInsn> = []
+    let has_barrier = false
+
+    let wview = words.view_of()
+    let pos = 2u64
+    while pos < wview.len() {
+        let token = wview[pos]
+        let op = token & 0x7FFu32
+        let ilen = if op == OP_CUSTOMDATA {
+            if pos + 1u64 < wview.len() { wview[pos + 1u64].to_u64() } else { 0u64 }
+        } else {
+            ((token >> 24u32) & 0x7Fu32).to_u64()
+        }
+        let min_len: u64 = if op == OP_CUSTOMDATA { 2u64 } else { 1u64 }
+        let .Some(end) = checked_add64(pos, ilen) else { return .Err(HR_INVALID) }
+        if ilen < min_len || end > wview.len() { return .Err(HR_INVALID) }
+        let start = pos
+        let sl = wview[start..end]
+        pos = end
+
+        if op == OP_CUSTOMDATA {
+            let class = token >> 11u32
+            if class == 0u32 || class == 1u32 { continue }
+            if class == 3u32 {
+                let dlen = sl.len() - 2u64
+                if dlen == 0u64 || (dlen % 4u64) != 0u64 || dlen > 4096u64 * 4u64 || !icb.is_empty() {
+                    return .Err(HR_INVALID)
+                }
+                let di = 2u64
+                while di < sl.len() {
+                    icb.push([sl[di], sl[di + 1u64], sl[di + 2u64], sl[di + 3u64]])
+                    di += 4u64
+                }
+                continue
+            }
+            return .Err(HR_NOT_AVAILABLE)
+        }
+
+        if op == OP_DCL_GLOBAL_FLAGS { continue }
+        if op == OP_DCL_TEMPS {
+            if sl.len() != 2u64 || sl[1] > 4096u32 { return .Err(HR_INVALID) }
+            temps = max_u64(temps, sl[1].to_u64())
+            continue
+        }
+        if op == OP_DCL_INDEXABLE_TEMP {
+            if sl.len() < 3u64 || sl[2] > 65_536u32 { return .Err(HR_INVALID) }
+            x_temps_map.insert(sl[1], sl[2].to_u64())
+            continue
+        }
+        if op == OP_DCL_THREAD_GROUP {
+            if sl.len() != 4u64 || has_group { return .Err(HR_INVALID) }
+            let gx = sl[1]
+            let gy = sl[2]
+            let gz = sl[3]
+            if gx == 0u32 || gy == 0u32 || gz == 0u32 || gx > 1024u32 || gy > 1024u32 || gz > 64u32
+                || gx.to_u64() * gy.to_u64() * gz.to_u64() > 1024u64
+            {
+                return .Err(HR_INVALID)
+            }
+            group = [gx, gy, gz]
+            has_group = true
+            continue
+        }
+        if op == OP_DCL_INPUT {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if p != sl.len() { return .Err(HR_INVALID) }
+            let rt = arena[oid.to_u64()].reg_type
+            if rt != RT_THREAD_ID && rt != RT_THREAD_GROUP_ID
+                && rt != RT_THREAD_ID_IN_GROUP && rt != RT_THREAD_ID_IN_GROUP_FLATTENED
+            {
+                return .Err(HR_INVALID)
+            }
+            continue
+        }
+        if op == OP_DCL_CONSTANT_BUFFER {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            let opnd = arena[oid.to_u64()]
+            if p != sl.len() || opnd.reg_type != RT_CONSTBUFFER || opnd.indices.len() != 2u64 {
+                return .Err(HR_INVALID)
+            }
+            let i0 = opnd.indices[0]
+            let i1 = opnd.indices[1]
+            if i0.is_rel || i0.imm_val >= 15u32 { return .Err(HR_INVALID) }
+            if i1.is_rel { return .Err(HR_INVALID) }
+            if i1.imm_val == 0u32 { return .Err(HR_NOT_AVAILABLE) }
+            if i1.imm_val > 4096u32 { return .Err(HR_INVALID) }
+            if cbs_map.contains(i0.imm_val) { return .Err(HR_INVALID) }
+            cbs_map.insert(i0.imm_val, i1.imm_val)
+            continue
+        }
+        if op == OP_DCL_SAMPLER {
+            let p = 1u64
+            let .Some(_) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if p != sl.len() { return .Err(HR_INVALID) }
+            continue
+        }
+        if op == OP_DCL_RESOURCE || op == OP_DCL_UAV_TYPED {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if p + 1u64 != sl.len() { return .Err(HR_INVALID) }
+            let dim = (token >> 11u32) & 31u32
+            let kind = match typed_view_kind(dim, sl[p]) { .Ok(k) => k, .Err(hr) => return .Err(hr) }
+            let opnd = arena[oid.to_u64()]
+            let slot = match imm_slot(opnd) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+            if op == OP_DCL_RESOURCE {
+                if opnd.reg_type != RT_RESOURCE || slot >= 128u32 || srvs_map.contains(slot) { return .Err(HR_INVALID) }
+                srvs_map.insert(slot, kind)
+            } else {
+                if opnd.reg_type != RT_UAV || slot >= 8u32 || uavs_map.contains(slot) { return .Err(HR_INVALID) }
+                uavs_map.insert(slot, kind)
+            }
+            continue
+        }
+        if op == OP_DCL_RESOURCE_RAW || op == OP_DCL_UAV_RAW {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if p != sl.len() { return .Err(HR_INVALID) }
+            let opnd = arena[oid.to_u64()]
+            let slot = match imm_slot(opnd) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+            if op == OP_DCL_RESOURCE_RAW {
+                if opnd.reg_type != RT_RESOURCE || slot >= 128u32 || srvs_map.contains(slot) { return .Err(HR_INVALID) }
+                srvs_map.insert(slot, .Raw)
+            } else {
+                if opnd.reg_type != RT_UAV || slot >= 8u32 || uavs_map.contains(slot) { return .Err(HR_INVALID) }
+                uavs_map.insert(slot, .Raw)
+            }
+            continue
+        }
+        if op == OP_DCL_RESOURCE_STRUCTURED || op == OP_DCL_UAV_STRUCTURED {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if p + 1u64 != sl.len() { return .Err(HR_INVALID) }
+            let stride = sl[p]
+            if stride == 0u32 || (stride % 4u32) != 0u32 || stride > 2048u32 { return .Err(HR_INVALID) }
+            let opnd = arena[oid.to_u64()]
+            let slot = match imm_slot(opnd) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+            if op == OP_DCL_RESOURCE_STRUCTURED {
+                if opnd.reg_type != RT_RESOURCE || slot >= 128u32 || srvs_map.contains(slot) { return .Err(HR_INVALID) }
+                srvs_map.insert(slot, .Structured(stride))
+            } else {
+                if opnd.reg_type != RT_UAV || slot >= 8u32 || uavs_map.contains(slot) { return .Err(HR_INVALID) }
+                uavs_map.insert(slot, .Structured(stride))
+            }
+            continue
+        }
+        if op == OP_DCL_TGSM_RAW {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            let opnd = arena[oid.to_u64()]
+            if p + 1u64 != sl.len() || opnd.reg_type != RT_TGSM { return .Err(HR_INVALID) }
+            let id = match imm_slot(opnd) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+            let bytes = sl[p].to_u64()
+            if bytes == 0u64 || (bytes % 4u64) != 0u64 || bytes > sat_sub64(32_768u64, tgsm_total) {
+                return .Err(HR_INVALID)
+            }
+            tgsm_total += bytes
+            if tgsm_map.contains(id) { return .Err(HR_INVALID) }
+            tgsm_map.insert(id, TgsmDecl { has_stride: false, stride: 0u32, bytes })
+            continue
+        }
+        if op == OP_DCL_TGSM_STRUCTURED {
+            let p = 1u64
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            let opnd = arena[oid.to_u64()]
+            if p + 2u64 != sl.len() || opnd.reg_type != RT_TGSM { return .Err(HR_INVALID) }
+            let id = match imm_slot(opnd) { .Ok(s) => s, .Err(hr) => return .Err(hr) }
+            let stride = sl[p]
+            let count = sl[p + 1u64]
+            if stride == 0u32 || (stride % 4u32) != 0u32 || stride > 2048u32 { return .Err(HR_INVALID) }
+            let .Some(bytes) = checked_mul64(stride.to_u64(), count.to_u64()) else { return .Err(HR_INVALID) }
+            if bytes == 0u64 || bytes > sat_sub64(32_768u64, tgsm_total) { return .Err(HR_INVALID) }
+            tgsm_total += bytes
+            if tgsm_map.contains(id) { return .Err(HR_INVALID) }
+            tgsm_map.insert(id, TgsmDecl { has_stride: true, stride, bytes })
+            continue
+        }
+
+        let .Some(want_ops) = expected_operands(op) else { return .Err(HR_NOT_AVAILABLE) }
+        if op == OP_SYNC {
+            let flags = token & 0x00FF_F800u32
+            if flags == 0x1000u32 {
+            } else if flags == 0x0800u32 || flags == 0x1800u32 {
+                has_barrier = true
+            } else {
+                return .Err(HR_NOT_AVAILABLE)
+            }
+        }
+
+        let p = 1u64
+        let ext_tok = token
+        let tex_offset: [i32; 3] = [0i32; 3]
+        while (ext_tok >> 31u32) != 0u32 {
+            if p >= sl.len() { return .Err(HR_INVALID) }
+            ext_tok = sl[p]
+            p += 1u64
+            let v = ext_tok & 0x7FFF_FFFFu32
+            let kind = v & 63u32
+            if kind == 1u32 {
+                for i in 0u32..3u32 {
+                    let n = ((v >> (9u32 + 4u32 * i)) & 15u32).cast_signed()
+                    tex_offset[i.to_u64()] = (n ^ 8i32) - 8i32
+                }
+            } else if kind != 2u32 && kind != 3u32 {
+                return .Err(HR_NOT_AVAILABLE)
+            }
+        }
+
+        let operands: Vec<u32> = Vec.with_capacity(want_ops)
+        while p < sl.len() {
+            let .Some(oid) = sm5_decode_operand(sl, mut p, mut arena, 0u32) else { return .Err(HR_INVALID) }
+            if check_operand_reg_inner(arena, oid, false) is .Err(hr) { return .Err(hr) }
+            operands.push(oid)
+        }
+        if operands.len() != want_ops { return .Err(HR_INVALID) }
+        if validate_mem_op(op, arena, operands, srvs_map, uavs_map, tgsm_map) is .Err(hr) {
+            return .Err(hr)
+        }
+        insns.push(ComputeInsn { op, token, tex_offset, operands: move operands })
+    }
+
+    if !has_group || insns.is_empty() || insns[insns.len() - 1u64].op != OP_RET {
+        return .Err(HR_INVALID)
+    }
+
+    let labels: Map<u32, u64> = Map.new()
+    let if_false: Map<u64, u64> = Map.new()
+    let else_end: Map<u64, u64> = Map.new()
+    let loop_end: Map<u64, u64> = Map.new()
+    let end_to_loop: Map<u64, u64> = Map.new()
+    let switch_idx: Map<u64, u64> = Map.new()
+    let switches: Vec<SwitchEntry> = []
+    let if_stack: Vec<IfStackItem> = []
+    let loop_stack: Vec<u64> = []
+    let switch_stack: Vec<SwitchStackItem> = []
+
+    for i in 0u64..insns.len() {
+        let depth = if_stack.len() + loop_stack.len() + switch_stack.len()
+        if depth > CS_MAX_CONTROL_DEPTH { return .Err(HR_INVALID) }
+        let iop = insns[i].op
+        match iop {
+            OP_LABEL => {
+                let id = match imm_slot(arena[insns[i].operands[0].to_u64()]) {
+                    .Ok(s) => s
+                    .Err(hr) => return .Err(hr)
+                }
+                labels.insert(id, i)
+            }
+            OP_IF => if_stack.push(IfStackItem { if_idx: i, else_idx: .None })
+            OP_ELSE => {
+                if if_stack.is_empty() { return .Err(HR_INVALID) }
+                let ti = if_stack.len() - 1u64
+                if if_stack[ti].else_idx.is_some() { return .Err(HR_INVALID) }
+                if_stack[ti].else_idx = .Some(i)
+            }
+            OP_ENDIF => {
+                let .Ok(top) = (try if_stack.pop()) else { return .Err(HR_INVALID) }
+                let ft = match top.else_idx {
+                    .Some(e) => {
+                        else_end.insert(e, i)
+                        e + 1u64
+                    }
+                    .None => i
+                }
+                if_false.insert(top.if_idx, ft)
+            }
+            OP_LOOP => loop_stack.push(i)
+            OP_ENDLOOP => {
+                let .Ok(start) = (try loop_stack.pop()) else { return .Err(HR_INVALID) }
+                loop_end.insert(start, i)
+                end_to_loop.insert(i, start)
+            }
+            OP_SWITCH => switch_stack.push(SwitchStackItem { sw_idx: i, cases: [], default_target: .None })
+            OP_CASE => {
+                if switch_stack.is_empty() { return .Err(HR_INVALID) }
+                let op0 = arena[insns[i].operands[0].to_u64()]
+                if op0.imm_u32.is_empty() { return .Err(HR_INVALID) }
+                let ti = switch_stack.len() - 1u64
+                switch_stack[ti].cases.push(SwitchCase { val: op0.imm_u32[0], target: i + 1u64 })
+            }
+            OP_DEFAULT => {
+                if switch_stack.is_empty() { return .Err(HR_INVALID) }
+                let ti = switch_stack.len() - 1u64
+                if switch_stack[ti].default_target.is_some() { return .Err(HR_INVALID) }
+                switch_stack[ti].default_target = .Some(i + 1u64)
+            }
+            OP_ENDSWITCH => {
+                let .Ok(top) = (try switch_stack.pop()) else { return .Err(HR_INVALID) }
+                let idx = switches.len()
+                switches.push(SwitchEntry { cases: move top.cases, default_target: top.default_target, end: i })
+                switch_idx.insert(top.sw_idx, idx)
+            }
+            _ => {}
+        }
+    }
+    if !if_stack.is_empty() || !loop_stack.is_empty() || !switch_stack.is_empty() {
+        return .Err(HR_INVALID)
+    }
+
+    let x_temp_idx: Map<u32, u64> = Map.new()
+    let x_temp_lens: Vec<u64> = []
+    for k in sorted_u32_keys(x_temps_map.keys_view()) {
+        if x_temps_map.lookup(k) is .Some(n) {
+            x_temp_idx.insert(k, x_temp_lens.len())
+            x_temp_lens.push(n)
+        }
+    }
+    let cbs: Vec<CbDecl> = []
+    for k in sorted_u32_keys(cbs_map.keys_view()) {
+        if cbs_map.lookup(k) is .Some(v) { cbs.push(CbDecl { slot: k, vectors: v }) }
+    }
+    let srvs: Vec<ViewDecl> = []
+    for k in sorted_u32_keys(srvs_map.keys_view()) {
+        if srvs_map.lookup(k) is .Some(v) { srvs.push(ViewDecl { slot: k, kind: v }) }
+    }
+    let uavs: Vec<ViewDecl> = []
+    for k in sorted_u32_keys(uavs_map.keys_view()) {
+        if uavs_map.lookup(k) is .Some(v) { uavs.push(ViewDecl { slot: k, kind: v }) }
+    }
+    let tgsm: Vec<TgsmSlotDecl> = []
+    for k in sorted_u32_keys(tgsm_map.keys_view()) {
+        if tgsm_map.lookup(k) is .Some(d) { tgsm.push(TgsmSlotDecl { id: k, decl: d }) }
+    }
+
+    .Ok(ComputeProgram {
+        group
+        temps
+        x_temp_idx: move x_temp_idx
+        x_temp_lens: move x_temp_lens
+        icb: move icb
+        cbs: move cbs
+        srvs: move srvs
+        uavs: move uavs
+        tgsm: move tgsm
+        arena: move arena
+        insns: move insns
+        has_barrier
+        labels: move labels
+        if_false: move if_false
+        else_end: move else_end
+        loop_end: move loop_end
+        end_to_loop: move end_to_loop
+        switch_idx: move switch_idx
+        switches: move switches
+    })
+}

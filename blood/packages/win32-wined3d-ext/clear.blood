@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/clear.rs.
+// Upstream: Wine 12 dlls/wined3d/{device,cs,view}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// CPU backing-storage clears: sysmem texture, render-target/depth-stencil view,
+/// device-level multi-target clear, and float/uint UAV clears (`5` exports,
+/// including `EXTRA_EXPORTS` `wined3d_device_clear` and
+/// `wined3d_device_context_clear_rendertarget_view`).
+namespace win32_wined3d_ext
+
+@derive(Copy, Default, Eq)
+priv struct DepthLayout {
+    depth_bits: u32 = 0u32
+    stencil_bits: u32 = 0u32
+    shift: u32 = 0u32
+    is_float: bool = false
+}
+
+priv fn depth_layout(format: u32) -> Result<DepthLayout, i32> {
+    match format {
+        21u32 | 85u32 => .Ok(DepthLayout { depth_bits: 16u32, stencil_bits: 0u32, shift: 0u32, is_float: false })
+        22u32 => .Ok(DepthLayout { depth_bits: 32u32, stencil_bits: 0u32, shift: 0u32, is_float: false })
+        23u32 => .Ok(DepthLayout { depth_bits: 15u32, stencil_bits: 1u32, shift: 15u32, is_float: false })
+        24u32 => .Ok(DepthLayout { depth_bits: 24u32, stencil_bits: 0u32, shift: 0u32, is_float: false })
+        25u32 => .Ok(DepthLayout { depth_bits: 24u32, stencil_bits: 4u32, shift: 28u32, is_float: false })
+        48u32 => .Ok(DepthLayout { depth_bits: 32u32, stencil_bits: 8u32, shift: 32u32, is_float: true })
+        70u32 => .Ok(DepthLayout { depth_bits: 32u32, stencil_bits: 0u32, shift: 0u32, is_float: true })
+        75u32 => .Ok(DepthLayout { depth_bits: 24u32, stencil_bits: 8u32, shift: 24u32, is_float: false })
+        _ => .Err(HR_INVALID)
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct FillPattern {
+    value: TexelBits = TexelBits {}
+    mask: TexelBits = TexelBits {}
+    size: u64 = 0u64
+}
+
+priv fn fill_color(format: u32, col: [f32; 4]) -> Result<FillPattern, i32> {
+    if format_layout(format).is_none() || format_typeless(format) || depth_layout(format).is_ok() {
+        return .Err(HR_INVALID)
+    }
+    let .Some(codec) = codec_new(format) else { return .Err(HR_NOT_AVAILABLE) }
+    .Ok(FillPattern { value: codec_encode(codec, col), mask: tb_all(), size: codec.size })
+}
+
+priv fn fill_depth(format: u32, flags: u32, z: f32, stencil: u32) -> Result<FillPattern, i32> {
+    let dl = match depth_layout(format) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(fl) = format_layout(format) else { return .Err(HR_INVALID) }
+    let mask = tb_zero()
+    let value = tb_zero()
+    if (flags & 2u32) != 0u32 {
+        mask = tb_mask_n(dl.depth_bits)
+        value = if dl.is_float {
+            tb_from_u64(std.f32.to_bits(z).to_u64())
+        } else {
+            let cz = clamp_f32(z, 0.0f32, 1.0f32).to_f64()
+            let scaled = std.f64.round_ties_even(cz * mask.lo.to_f64())
+            tb_from_u64(f64_to_u64_sat(scaled))
+        }
+    }
+    if (flags & 4u32) != 0u32 && dl.stencil_bits != 0u32 {
+        let sm = tb_mask_n(dl.stencil_bits)
+        mask = tb_or(mask, tb_shl(sm, dl.shift))
+        value = tb_or(value, tb_shl(tb_and(tb_from_u64(stencil.to_u64()), sm), dl.shift))
+    }
+    .Ok(FillPattern { value, mask, size: fl.bytes.to_u64() })
+}
+
+priv fn fill_region(s: HostSubInfo, val: TexelBits, mask: TexelBits, size: u64, area: [u32; 6]) needs { port_guest_mem.GuestMemSys } {
+    if tb_is_zero(mask) { return }
+    let full = tb_is_all(mask)
+    let inv = tb_not(mask)
+    for z in area[4]..area[5] {
+        for y in area[1]..area[3] {
+            let addr = sub_texel(s, size, area[0], y, z)
+            for _ in area[0]..area[2] {
+                let out = if full {
+                    val
+                } else {
+                    tb_or(tb_and(load_texel(addr, size), inv), val)
+                }
+                store_texel(addr, size, out)
+                addr += size
+            }
+        }
+    }
+}
+
+priv fn rect_intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let l = max_i32(a[0], b[0])
+    let t = max_i32(a[1], b[1])
+    let r = min_i32(a[2], b[2])
+    let bot = min_i32(a[3], b[3])
+    if l < r && t < bot { .Some([l, t, r, bot]) } else { .None }
+}
+
+priv fn build_clear_view(info: ViewInfo, pattern: FillPattern, rects: [[i32; 4]]) -> Result<ClearOp, i32> needs { Wined3dExtHost } {
+    if Wined3dExtHost.obj_retain(OBJ_RESOURCE, info.resource) == 0u32 { return .Err(HR_INVALID) }
+    let r = Wined3dExtHost.res_info(info.resource)
+    let fl_opt: Option<FormatLayout> = if r.valid { format_layout(r.format) } else { .None }
+    let .Some(fl) = fl_opt else {
+        let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+        return .Err(HR_INVALID)
+    }
+    if !r.is_texture() || fl.planar || fl.bw != 1u32 || pattern.size != fl.bytes.to_u64() {
+        let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+        return .Err(HR_INVALID)
+    }
+    let first = info.desc[4]
+    let count = info.desc[5]
+    let slices = if r.kind == 4u32 { 1u32 } else { count }
+    let front = if r.kind == 4u32 { first } else { 0u32 }
+    let back = if r.kind == 4u32 { first + count } else { 1u32 }
+    if (checked_mul64(slices.to_u64(), rects.len()) ?? 0xFFFF_FFFFu64) > 1_048_576u64 {
+        let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let ranges: Vec<ClearRange> = []
+    for layer in 0u32..slices {
+        let index = info.sub + layer * r.levels
+        let sub = Wined3dExtHost.res_sub_info(info.resource, index)
+        if !sub.valid {
+            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+            return .Err(HR_INVALID)
+        }
+        if sub.busy() {
+            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+            return .Err(HR_SURFACE_BUSY)
+        }
+        let srect = sub.rect()
+        for rect in rects {
+            let .Some(hit) = rect_intersect(rect, srect) else { continue }
+            let area: [u32; 6] = [
+                hit[0].cast_unsigned()
+                hit[1].cast_unsigned()
+                hit[2].cast_unsigned()
+                hit[3].cast_unsigned()
+                front
+                back
+            ]
+            if !sub_contains(sub, area, fl) {
+                let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, info.resource)
+                return .Err(HR_INVALID_RECT)
+            }
+            ranges.push(ClearRange { sub: index, area })
+        }
+    }
+    .Ok(ClearOp {
+        resource: info.resource
+        fill_val: pattern.value
+        fill_mask: pattern.mask
+        fill_size: pattern.size
+        ranges: move ranges
+    })
+}
+
+priv fn execute_clear_op(op: ClearOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(op.resource)
+    if !r.valid { return HR_INVALID }
+    let .Some(fl) = format_layout(r.format) else { return HR_INVALID }
+    for item in op.ranges {
+        let sub = Wined3dExtHost.res_sub_info(op.resource, item.sub)
+        if !sub.valid { return HR_INVALID }
+        if sub.busy() { return HR_SURFACE_BUSY }
+        if !sub_available(sub, true) || !sub_contains(sub, item.area, fl) || op.fill_size != fl.bytes.to_u64() {
+            return HR_INVALID
+        }
+    }
+    for item in op.ranges {
+        let sub = Wined3dExtHost.res_sub_info(op.resource, item.sub)
+        fill_region(sub, op.fill_val, op.fill_mask, op.fill_size, item.area)
+        Wined3dExtHost.res_mark(op.resource, item.sub, item.area)
+    }
+    S_OK
+}
+
+priv fn execute_clear_uav_buf_op(op: ClearUavBufOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let sub = Wined3dExtHost.res_sub_info(op.resource, 0u32)
+    if !sub.valid || sub.busy() || !sub_available(sub, true) || op.start > sub.size || op.bytes > sub.size - op.start {
+        return HR_INVALID
+    }
+    let off = op.start.to_u64()
+    let end = (op.start + op.bytes).to_u64()
+    while off < end {
+        store_texel(sub.addr + off, op.fill_size, op.fill_val)
+        off += op.fill_size
+    }
+    S_OK
+}
+
+priv fn wined3d_device_context_clear_sysmem_texture_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    texture: u64,
+    index: u32,
+    rect_ptr: u64,
+    _flags: u32,
+    color_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let cinfo = Wined3dExtHost.ctx_info(ctx)
+    if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return HR_INVALID }
+    let r = Wined3dExtHost.res_info(texture)
+    if !r.valid || r.device != cinfo.device || r.kind == 1u32 { return HR_INVALID }
+    let .Some(fl) = format_layout(r.format) else { return HR_INVALID }
+    let sub = Wined3dExtHost.res_sub_info(texture, index)
+    if !sub.valid { return HR_INVALID }
+    let rect = if rect_ptr == 0u64 {
+        sub.rect()
+    } else {
+        let .Some(rr) = read_rect_checked(rect_ptr) else { return HR_INVALID }
+        rr
+    }
+    let area = match surface_area(sub.w, sub.h, fl, rect) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if sub.busy() { return HR_SURFACE_BUSY }
+    let .Some(col) = read_color_checked(color_ptr) else { return HR_INVALID }
+    let pattern = match fill_color(r.format, col) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if Wined3dExtHost.obj_retain(OBJ_RESOURCE, texture) == 0u32 { return HR_INVALID }
+    let op = ClearOp {
+        resource: texture
+        fill_val: pattern.value
+        fill_mask: pattern.mask
+        fill_size: pattern.size
+        ranges: [ClearRange { sub: index, area }]
+    }
+    submit_cmd(mut st, ctx, .Clear(move op))
+}
+
+priv fn target_fill(
+    info: ViewInfo,
+    flags: u32,
+    color_ptr: u64,
+    z: f32,
+    stencil: u32,
+) -> Result<FillPattern, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if (flags & 1u32) != 0u32 {
+        if (flags & 6u32) != 0u32 { return .Err(HR_INVALID) }
+        let .Some(col) = read_color_checked(color_ptr) else { return .Err(HR_INVALID) }
+        fill_color(info.format, col)
+    } else if (flags & 6u32) != 0u32 {
+        if ((flags & 2u32) != 0u32 && (info.desc[1] & 0x20u32) != 0u32)
+            || ((flags & 4u32) != 0u32 && (info.desc[1] & 0x40u32) != 0u32)
+        {
+            return .Err(HR_INVALID)
+        }
+        fill_depth(info.format, flags, z, stencil)
+    } else {
+        .Err(HR_INVALID)
+    }
+}
+
+priv fn wined3d_device_context_clear_rendertarget_view_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    view: u64,
+    rect_ptr: u64,
+    flags: u32,
+    color_ptr: u64,
+    z: f32,
+    stencil: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if flags == 0u32 { return S_OK }
+    let cinfo = Wined3dExtHost.ctx_info(ctx)
+    if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return HR_INVALID }
+    let .Some(info) = view_info_for_kind(st, VIEW_TARGET, view) else { return HR_INVALID }
+    if info.device != cinfo.device || info.stride != 0u32 { return HR_INVALID }
+    let area = if rect_ptr == 0u64 {
+        [0i32, 0i32, info.width.cast_signed(), info.height.cast_signed()]
+    } else {
+        let .Some(rr) = read_rect_checked(rect_ptr) else { return HR_INVALID }
+        let r = Wined3dExtHost.res_info(info.resource)
+        let fl_opt: Option<FormatLayout> = if r.valid { format_layout(r.format) } else { .None }
+        let .Some(fl) = fl_opt else { return HR_INVALID }
+        let sub = Wined3dExtHost.res_sub_info(info.resource, info.sub)
+        if !sub.valid { return HR_INVALID }
+        if surface_area(sub.w, sub.h, fl, rr) is .Err(hr) { return hr }
+        rr
+    }
+    let pattern = match target_fill(info, flags, color_ptr, z, stencil) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let op = match build_clear_view(info, pattern, [area]) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    submit_cmd(mut st, ctx, .Clear(move op))
+}
+
+priv struct PendingTargetClear {
+    info: ViewInfo
+    mask: u32
+}
+
+priv fn wined3d_device_clear_impl(
+    _st: Wined3dExtState,
+    device: u64,
+    count: u32,
+    rects_ptr: u64,
+    flags: u32,
+    color_ptr: u64,
+    z: f32,
+    stencil: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let ctx = Wined3dExtHost.device_immediate_context(device)
+    if ctx == 0u64 { return HR_INVALID }
+    if (count == 0u32 && rects_ptr != 0u64) || flags == 0u32 { return S_OK }
+    if count > 65536u32 || !valid(rects_ptr, count.to_u64() * 16u64, false) { return HR_INVALID }
+    let rects: Vec<[i32; 4]> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let base = rects_ptr + i * 16u64
+        rects.push([
+            guest_rd_i32(base) ?? 0i32
+            guest_rd_i32(base + 4u64) ?? 0i32
+            guest_rd_i32(base + 8u64) ?? 0i32
+            guest_rd_i32(base + 12u64) ?? 0i32
+        ])
+    }
+    let p = Wined3dExtHost.ctx_pipeline_snapshot(ctx)
+    if !p.valid { return HR_INVALID }
+    let views: Vec<PendingTargetClear> = []
+    if (flags & 1u32) != 0u32 {
+        for slot in 0u32..8u32 {
+            for rt in p.rts {
+                if rt.slot == slot && rt.has_view {
+                    views.push(PendingTargetClear { info: rt.view, mask: 1u32 })
+                }
+            }
+        }
+    }
+    if (flags & 6u32) != 0u32 {
+        if !p.has_dsv { return HR_INVALID }
+        if !views.is_empty() && (p.dsv.width < views[0].info.width || p.dsv.height < views[0].info.height) {
+            return S_OK
+        }
+        views.push(PendingTargetClear { info: p.dsv, mask: flags & 6u32 })
+    }
+    let scissor = p.raster_desc[7] != 0u32
+    let ops: Vec<ClearOp> = []
+    for item in views {
+        let pattern = match target_fill(item.info, item.mask, color_ptr, z, stencil) {
+            .Ok(v) => v
+            .Err(hr) => {
+                for op in ops { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, op.resource) }
+                return hr
+            }
+        }
+        let bounds: [i32; 4] = [0i32, 0i32, item.info.width.cast_signed(), item.info.height.cast_signed()]
+        if !p.viewports.is_empty() {
+            let vp = p.viewports[0]
+            let vx = std.f32.from_bits(vp.x)
+            let vy = std.f32.from_bits(vp.y)
+            let vw = std.f32.from_bits(vp.w)
+            let vh = std.f32.from_bits(vp.h)
+            let vpr: [i32; 4] = [
+                std.f32.to_i32_sat(vx)
+                std.f32.to_i32_sat(vy)
+                std.f32.to_i32_sat(vx + vw)
+                std.f32.to_i32_sat(vy + vh)
+            ]
+            let .Some(hit) = rect_intersect(bounds, vpr) else { continue }
+            bounds = hit
+        }
+        if scissor {
+            if p.scissors.is_empty() { continue }
+            let sc = p.scissors[0]
+            let .Some(hit) = rect_intersect(bounds, [sc.left, sc.top, sc.right, sc.bottom]) else { continue }
+            bounds = hit
+        }
+        let clipped: Vec<[i32; 4]> = []
+        if rects.is_empty() {
+            clipped.push(bounds)
+        } else {
+            for r in rects {
+                if rect_intersect(r, bounds) is .Some(hit) { clipped.push(hit) }
+            }
+        }
+        match build_clear_view(item.info, pattern, clipped) {
+            .Ok(v) => ops.push(move v)
+            .Err(hr) => {
+                for op in ops { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, op.resource) }
+                return hr
+            }
+        }
+    }
+    let result = S_OK
+    for op in ops {
+        if result >= 0i32 {
+            let hr = execute_clear_op(op)
+            if hr < 0i32 { result = hr }
+        }
+        let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, op.resource)
+    }
+    result
+}
+
+priv fn wined3d_device_context_clear_uav_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    view: u64,
+    values: u64,
+    is_float: bool,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let cinfo = Wined3dExtHost.ctx_info(ctx)
+    if !cinfo.valid || !Wined3dExtHost.is_device(cinfo.device) { return }
+    let .Some(info) = view_info_for_kind(st, VIEW_UNORDERED, view) else { return }
+    if info.device != cinfo.device { return }
+    let .Some(words) = read_u32x4_checked(values) else { return }
+    let .Some(codec) = codec_new(info.format) else { return }
+    if is_float && !codec_normalized(codec) { return }
+    let val = if is_float {
+        codec_encode(codec, [
+            std.f32.from_bits(words[0])
+            std.f32.from_bits(words[1])
+            std.f32.from_bits(words[2])
+            std.f32.from_bits(words[3])
+        ])
+    } else {
+        codec_encode_uint(codec, words)
+    }
+    if info.stride != 0u32 {
+        let .Some(start) = checked_mul32(info.desc[2], info.stride) else { return }
+        let .Some(bytes) = checked_mul32(info.desc[3], info.stride) else { return }
+        if (start.to_u64() % codec.size) != 0u64 || (bytes.to_u64() % codec.size) != 0u64 { return }
+        if Wined3dExtHost.obj_retain(OBJ_RESOURCE, info.resource) == 0u32 { return }
+        let _ = submit_cmd(mut st, ctx, .ClearUavBuf(ClearUavBufOp {
+            resource: info.resource
+            start
+            bytes
+            fill_val: val
+            fill_size: codec.size
+        }))
+    } else {
+        let pat = FillPattern { value: val, mask: tb_all(), size: codec.size }
+        let rect: [i32; 4] = [0i32, 0i32, info.width.cast_signed(), info.height.cast_signed()]
+        if build_clear_view(info, pat, [rect]) is .Ok(op) {
+            let _ = submit_cmd(mut st, ctx, .Clear(move op))
+        }
+    }
+}

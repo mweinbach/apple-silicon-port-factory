@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/{palette,declaration}.rs.
+// Upstream: Wine 12 dlls/wined3d/{palette,vertexdeclaration}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// Palettes (`6` exports) and FVF/vertex declarations (`5` exports).
+namespace win32_wined3d_ext
+
+// ---------------------------------------------------------------------------
+// Palette (`palette.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct PaletteEntry {
+    refs: u32
+    flags: u32
+    count: u32
+    colors: Vec<u8> // 256 * 4 = 1024 bytes (PALETTEENTRY: r, g, b, flags)
+}
+
+priv fn palette_transfer(
+    mut p: PaletteEntry,
+    start: u32,
+    count: u32,
+    ptr: u64,
+    set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let indexed = (p.flags & 1u32) != 0u32
+    let stride = if indexed { 1u64 } else { 4u64 }
+    if start > p.count || count > p.count - start || !valid(ptr, count.to_u64() * stride, !set) {
+        return HR_INVALID
+    }
+    for i in 0u64..count.to_u64() {
+        let base = (start.to_u64() + i) * 4u64
+        if indexed {
+            let va = ptr + i
+            if set {
+                p.colors[base] = guest_rd_u8(va) ?? 0u8
+            } else {
+                guest_wr_u8(va, p.colors[base])
+            }
+        } else {
+            let va = ptr + i * 4u64
+            if set {
+                p.colors[base] = guest_rd_u8(va) ?? 0u8
+                p.colors[base + 1u64] = guest_rd_u8(va + 1u64) ?? 0u8
+                p.colors[base + 2u64] = guest_rd_u8(va + 2u64) ?? 0u8
+                p.colors[base + 3u64] = guest_rd_u8(va + 3u64) ?? 0u8
+            } else {
+                guest_wr_u8(va, p.colors[base])
+                guest_wr_u8(va + 1u64, p.colors[base + 1u64])
+                guest_wr_u8(va + 2u64, p.colors[base + 2u64])
+                guest_wr_u8(va + 3u64, p.colors[base + 3u64])
+            }
+        }
+    }
+    if set && !indexed && (p.flags & 2u32) == 0u32 {
+        p.colors[0] = 0u8
+        p.colors[1] = 0u8
+        p.colors[2] = 0u8
+        p.colors[1020] = 255u8
+        p.colors[1021] = 255u8
+        p.colors[1022] = 255u8
+    }
+    S_OK
+}
+
+priv fn wined3d_palette_create_impl(
+    mut st: Wined3dExtState,
+    dev: u64,
+    flags: u32,
+    count: u32,
+    entries: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !Wined3dExtHost.is_device(dev) || count > 256u32 || !valid_out(dst, 8u64) {
+        return HR_INVALID
+    }
+    let p = PaletteEntry { refs: 1u32, flags, count, colors: vec_zero_u8(1024u64) }
+    let hr = palette_transfer(mut p, 0u32, count, entries, true)
+    if hr < 0i32 { return hr }
+    let h = alloc_handle(mut st)
+    st.palettes.insert(h, move p)
+    guest_wr_u64(dst, h)
+    S_OK
+}
+
+pub fn retain_palette(mut st: Wined3dExtState, h: u64) -> u32 {
+    let .Some(p) = st.palettes.remove(h) else { return 0u32 }
+    if p.refs == 0xFFFF_FFFFu32 {
+        st.palettes.insert(h, move p)
+        return 0u32
+    }
+    p.refs += 1u32
+    let n = p.refs
+    st.palettes.insert(h, move p)
+    n
+}
+
+pub fn release_palette(mut st: Wined3dExtState, h: u64) -> u32 {
+    let .Some(p) = st.palettes.remove(h) else { return 0u32 }
+    p.refs -= 1u32
+    if p.refs != 0u32 {
+        let n = p.refs
+        st.palettes.insert(h, move p)
+        return n
+    }
+    0u32
+}
+
+pub fn is_palette(st: Wined3dExtState, h: u64) -> bool { st.palettes.contains(h) }
+
+/// Public cross-slice helper returning the 1024-byte `PALETTEENTRY` array.
+pub fn palette_colors(st: Wined3dExtState, h: u64) -> Option<Vec<u8>> {
+    if st.palettes.get_view(h) is .Some(p) { .Some(p.colors.clone()) } else { .None }
+}
+
+priv fn wined3d_palette_incref_impl(mut st: Wined3dExtState, h: u64) -> u32 { retain_palette(mut st, h) }
+priv fn wined3d_palette_decref_impl(mut st: Wined3dExtState, h: u64) -> u32 { release_palette(mut st, h) }
+
+priv fn wined3d_palette_get_entries_impl(
+    mut st: Wined3dExtState,
+    palette: u64,
+    flags: u32,
+    start: u32,
+    count: u32,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if flags != 0u32 { return HR_INVALID }
+    let .Some(p) = st.palettes.remove(palette) else { return HR_INVALID }
+    let hr = palette_transfer(mut p, start, count, dst, false)
+    st.palettes.insert(palette, move p)
+    hr
+}
+
+priv fn wined3d_palette_set_entries_impl(
+    mut st: Wined3dExtState,
+    palette: u64,
+    _flags: u32,
+    start: u32,
+    count: u32,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(p) = st.palettes.remove(palette) else { return HR_INVALID }
+    let hr = palette_transfer(mut p, start, count, src, true)
+    st.palettes.insert(palette, move p)
+    hr
+}
+
+priv fn wined3d_palette_apply_to_dc_impl(
+    mut st: Wined3dExtState,
+    palette: u64,
+    dc: u64,
+) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(p) = st.palettes.get_view(palette) else { return }
+    let buf = vec_zero_u8(1024u64)
+    for i in 0u64..256u64 {
+        let base = i * 4u64
+        buf[base] = p.colors[base + 2u64]
+        buf[base + 1u64] = p.colors[base + 1u64]
+        buf[base + 2u64] = p.colors[base]
+        buf[base + 3u64] = p.colors[base + 3u64]
+    }
+    let .Some(va) = heap_dup_bytes(mut st, buf) else { return }
+    Wined3dExtHost.gdi_set_dib_color_table(dc, va, 256u32)
+    heap_free(mut st, va)
+}
+
+// ---------------------------------------------------------------------------
+// Vertex declaration (`declaration.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct DeclEntry {
+    refs: u32
+    device: u64
+    elements: Vec<[u32; 7]>
+    parent: ParentRef
+}
+
+priv fn push_fvf_elem(mut elems: Vec<[u32; 7]>, mut off: u32, fmt: u32, usage: u32, idx: u32) -> bool {
+    let .Some(fl) = format_layout(fmt) else { return false }
+    elems.push([fmt, 0u32, off, 0xFFFF_FFFFu32, 0u32, 0u32, (usage << 8u32) | (idx << 16u32)])
+    off = off + fl.bytes
+    true
+}
+
+priv fn fvf_elements(fvf: u32) -> Option<Vec<[u32; 7]>> {
+    let pos = fvf & 0x400Eu32
+    let tex = (fvf >> 8u32) & 15u32
+    if tex > 8u32 || ((pos & 0x4000u32) != 0u32 && pos != 0x4002u32) {
+        return .None
+    }
+    let elems: Vec<[u32; 7]> = Vec.with_capacity(16u64)
+    let off = 0u32
+    if pos != 0u32 {
+        let ok = if pos == 4u32 {
+            push_fvf_elem(mut elems, mut off, 30u32, 9u32, 0u32)
+        } else if pos == 0x4002u32 {
+            push_fvf_elem(mut elems, mut off, 30u32, 0u32, 0u32)
+        } else {
+            push_fvf_elem(mut elems, mut off, 34u32, 0u32, 0u32)
+        }
+        if !ok { return .None }
+    }
+    if pos >= 6u32 && pos <= 14u32 {
+        let indices = pos == 14u32 || (fvf & 0x9000u32) != 0u32
+        let weights = (pos - 4u32) / 2u32 - (if indices { 1u32 } else { 0u32 })
+        let color = pos == 8u32 && (fvf & 0x8000u32) != 0u32
+        if weights != 0u32 {
+            let fmt = if color {
+                FMT_BGRA
+            } else {
+                match weights - 1u32 {
+                    0u32 => 71u32
+                    1u32 => 44u32
+                    2u32 => 34u32
+                    _ => 30u32
+                }
+            }
+            if !push_fvf_elem(mut elems, mut off, fmt, 1u32, 0u32) { return .None }
+        }
+        if indices {
+            let fmt = if color || (fvf & 0x1000u32) != 0u32 {
+                60u32
+            } else if (fvf & 0x8000u32) != 0u32 {
+                FMT_BGRA
+            } else {
+                71u32
+            }
+            if !push_fvf_elem(mut elems, mut off, fmt, 2u32, 0u32) { return .None }
+        }
+    }
+    if (fvf & 16u32) != 0u32 && !push_fvf_elem(mut elems, mut off, 34u32, 3u32, 0u32) { return .None }
+    if (fvf & 32u32) != 0u32 && !push_fvf_elem(mut elems, mut off, 71u32, 4u32, 0u32) { return .None }
+    if (fvf & 64u32) != 0u32 && !push_fvf_elem(mut elems, mut off, FMT_BGRA, 10u32, 0u32) { return .None }
+    if (fvf & 128u32) != 0u32 && !push_fvf_elem(mut elems, mut off, FMT_BGRA, 10u32, 1u32) { return .None }
+    for i in 0u32..tex {
+        let n = (fvf >> (16u32 + i * 2u32)) & 3u32
+        let fmt = match n {
+            0u32 => 44u32
+            1u32 => 34u32
+            2u32 => 30u32
+            _ => 71u32
+        }
+        if !push_fvf_elem(mut elems, mut off, fmt, 5u32, i) { return .None }
+    }
+    .Some(elems)
+}
+
+priv fn is_valid_decl_format(f: u32) -> bool {
+    (f >= 14u32 && f <= 20u32) || f == 28u32
+        || (f >= 30u32 && f <= 32u32)
+        || (f >= 34u32 && f <= 36u32)
+        || (f >= 38u32 && f <= 42u32)
+        || (f >= 44u32 && f <= 46u32)
+        || (f >= 52u32 && f <= 54u32)
+        || f == 56u32
+        || (f >= 58u32 && f <= 62u32)
+        || (f >= 64u32 && f <= 68u32)
+        || (f >= 71u32 && f <= 73u32)
+        || (f >= 79u32 && f <= 82u32)
+        || f == 84u32
+        || (f >= 86u32 && f <= 89u32)
+        || (f >= 91u32 && f <= 94u32)
+        || f == 118u32 || f == 119u32
+}
+
+priv fn decl_create_from_vec(
+    mut st: Wined3dExtState,
+    device: u64,
+    move elements: Vec<[u32; 7]>,
+    shader: u64,
+    parent: u64,
+    ops: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !Wined3dExtHost.is_device(device) || !valid_out(dst, 8u64) {
+        return HR_INVALID
+    }
+    if shader != 0u64 {
+        let .Some(s) = st.shaders.get_view(shader) else { return HR_INVALID }
+        if s.device != device || s.kind != 1u32 { return HR_INVALID }
+        for req_idx in s.inputs {
+            let found = for e in elements {
+                if e[3] == req_idx { break true }
+            } else {
+                false
+            }
+            if !found { return HR_INVALID }
+        }
+    }
+    let offsets: [u32; 16] = [0u32; 16]
+    for i in 0u64..elements.len() {
+        let e = elements[i]
+        let slot = e[1].to_u64()
+        if slot >= 16u64 { continue }
+        let .Some(fl) = format_layout(e[0]) else { return E_INVALIDARG }
+        if !is_valid_decl_format(e[0]) || e[4] > 1u32 { return E_INVALIDARG }
+        let align = min_u32(fl.bytes, 4u32)
+        let off = e[2]
+        if off == 0xFFFF_FFFFu32 {
+            let .Some(a) = checked_add32(offsets[slot], align - 1u32) else { return E_INVALIDARG }
+            off = a & ((align - 1u32) ^ 0xFFFF_FFFFu32)
+            elements[i] = [e[0], e[1], off, e[3], e[4], e[5], e[6]]
+        }
+        if (off & (align - 1u32)) != 0u32 { return E_INVALIDARG }
+        let .Some(end) = checked_add32(off, fl.bytes) else { return E_INVALIDARG }
+        offsets[slot] = end
+    }
+    let .Some(pref) = parent_new(parent, ops) else { return HR_INVALID }
+    let h = alloc_handle(mut st)
+    st.decls.insert(h, DeclEntry { refs: 1u32, device, elements: move elements, parent: pref })
+    guest_wr_u64(dst, h)
+    S_OK
+}
+
+priv fn wined3d_vertex_declaration_create_impl(
+    mut st: Wined3dExtState,
+    device: u64,
+    elements: u64,
+    count: u32,
+    shader: u64,
+    parent: u64,
+    ops: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if count > 256u32 { return E_INVALIDARG }
+    let .Some(total) = checked_mul64(count.to_u64(), 28u64) else { return E_INVALIDARG }
+    if !valid(elements, total, false) { return E_INVALIDARG }
+    let items: Vec<[u32; 7]> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let base = elements + i * 28u64
+        let w: [u32; 7] = [0u32; 7]
+        for j in 0u64..7u64 {
+            let .Some(v) = guest_rd_u32(base + j * 4u64) else { return E_INVALIDARG }
+            w[j] = v
+        }
+        items.push(w)
+    }
+    decl_create_from_vec(mut st, device, move items, shader, parent, ops, dst)
+}
+
+priv fn wined3d_vertex_declaration_create_from_fvf_impl(
+    mut st: Wined3dExtState,
+    device: u64,
+    fvf: u32,
+    parent: u64,
+    ops: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(items) = fvf_elements(fvf) else { return E_INVALIDARG }
+    decl_create_from_vec(mut st, device, move items, 0u64, parent, ops, dst)
+}
+
+pub fn retain_declaration(mut st: Wined3dExtState, h: u64) -> u32 {
+    let .Some(d) = st.decls.remove(h) else { return 0u32 }
+    if d.refs == 0xFFFF_FFFFu32 {
+        st.decls.insert(h, move d)
+        return 0u32
+    }
+    d.refs += 1u32
+    let n = d.refs
+    st.decls.insert(h, move d)
+    n
+}
+
+pub fn release_declaration(mut st: Wined3dExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(d) = st.decls.remove(h) else { return 0u32 }
+    d.refs -= 1u32
+    if d.refs != 0u32 {
+        let n = d.refs
+        st.decls.insert(h, move d)
+        return n
+    }
+    enter_defer(mut st)
+    schedule_parent_drop(mut st, d.parent)
+    leave_defer(mut st)
+    0u32
+}
+
+pub fn decl_device(st: Wined3dExtState, h: u64) -> Option<u64> {
+    if st.decls.get_view(h) is .Some(d) { .Some(d.device) } else { .None }
+}
+
+priv fn wined3d_vertex_declaration_incref_impl(mut st: Wined3dExtState, h: u64) -> u32 { retain_declaration(mut st, h) }
+priv fn wined3d_vertex_declaration_decref_impl(mut st: Wined3dExtState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } { release_declaration(mut st, h) }
+
+priv fn wined3d_vertex_declaration_get_parent_impl(st: Wined3dExtState, h: u64) -> u64 {
+    if st.decls.get_view(h) is .Some(d) { d.parent.addr } else { 0u64 }
+}

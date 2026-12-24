@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/adapter.rs.
+// Upstream: Wine 12 dlls/wined3d/{directx,wined3d_main}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// WineD3D root, private NO3D adapter, guest-visible outputs, display modes,
+/// gamma ramps, output ownership, budget notifications, and global mutex
+/// (`27` `impl` exports; excludes `failing` `wined3d_register_software_device`).
+namespace win32_wined3d_ext
+
+priv struct RootEntry {
+    refs: u32
+    flags: u32
+    adapter: u64
+    windows: Vec<RootWindow>
+}
+
+priv struct AdapterEntry {
+    refs: u32
+    outputs: Vec<u64>
+}
+
+priv struct OutputEntry {
+    refs: u32
+    adapter: u64
+    ordinal: u32
+    monitor: u32
+    modes: Vec<[u32; 5]>
+    has_selected: bool
+    selected: [u32; 5]
+    gamma_dc: u64
+}
+
+priv fn wined3d_mutex_lock_impl(mut st: Wined3dExtState) needs { Wined3dExtHost } {
+    Wined3dExtHost.mutex_lock()
+    st.mutex_depth = std.u32.saturating_add(st.mutex_depth, 1u32)
+}
+
+priv fn wined3d_mutex_unlock_impl(mut st: Wined3dExtState) needs { Wined3dExtHost } {
+    if st.mutex_depth > 0u32 { st.mutex_depth -= 1u32 }
+    Wined3dExtHost.mutex_unlock()
+}
+
+priv fn disown_output(mut st: Wined3dExtState, out: u64) {
+    let kept: Vec<OutputOwner> = []
+    for o in st.output_owners {
+        if o.output != out { kept.push(o) }
+    }
+    st.output_owners = move kept
+}
+
+priv fn drop_output(mut st: Wined3dExtState, out: u64) needs { Wined3dExtHost } {
+    if st.outputs.remove(out) is .Some(o) {
+        disown_output(mut st, out)
+        if o.gamma_dc != 0u64 {
+            Wined3dExtHost.gdi_delete_dc(o.gamma_dc)
+        }
+    }
+}
+
+priv fn drop_adapter(mut st: Wined3dExtState, adapter: u64) needs { Wined3dExtHost } {
+    if st.adapters.remove(adapter) is .Some(a) {
+        for out in a.outputs {
+            release_output(mut st, out)
+        }
+    }
+}
+
+priv fn release_output(mut st: Wined3dExtState, out: u64) needs { Wined3dExtHost } {
+    let .Some(o) = st.outputs.remove(out) else { return }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        st.outputs.insert(out, move o)
+        return
+    }
+    st.outputs.insert(out, move o)
+    drop_output(mut st, out)
+}
+
+priv fn release_adapter(mut st: Wined3dExtState, adapter: u64) needs { Wined3dExtHost } {
+    let .Some(a) = st.adapters.remove(adapter) else { return }
+    if a.refs > 1u32 {
+        a.refs -= 1u32
+        st.adapters.insert(adapter, move a)
+        return
+    }
+    st.adapters.insert(adapter, move a)
+    drop_adapter(mut st, adapter)
+}
+
+priv fn wined3d_create_impl(mut st: Wined3dExtState, flags: u32) -> u64 needs { Wined3dExtHost } {
+    let adapter = alloc_handle(mut st)
+    let monitors = Wined3dExtHost.list_monitors()
+    let outputs: Vec<u64> = []
+    for i in 0u64..monitors.len() {
+        let out = alloc_handle(mut st)
+        st.outputs.insert(out, OutputEntry {
+            refs: 1u32
+            adapter
+            ordinal: i.to_u32()
+            monitor: monitors[i].id
+            modes: []
+            has_selected: false
+            selected: [0u32; 5]
+            gamma_dc: 0u64
+        })
+        outputs.push(out)
+    }
+    st.adapters.insert(adapter, AdapterEntry { refs: 1u32, outputs: move outputs })
+    let root = alloc_handle(mut st)
+    st.roots.insert(root, RootEntry {
+        refs: 1u32
+        flags: flags | 2u32
+        adapter
+        windows: []
+    })
+    root
+}
+
+/// Public cross-slice helper: increment `Root` refcount.
+pub fn retain_root(mut st: Wined3dExtState, root: u64) -> u32 {
+    let .Some(r) = st.roots.remove(root) else { return 0u32 }
+    if r.refs == 0xFFFF_FFFFu32 {
+        st.roots.insert(root, move r)
+        return 0u32
+    }
+    r.refs += 1u32
+    let n = r.refs
+    st.roots.insert(root, move r)
+    n
+}
+
+/// Public cross-slice helper: decrement `Root` refcount.
+pub fn release_root(mut st: Wined3dExtState, root: u64) -> u32 needs { Wined3dExtHost } {
+    let .Some(r) = st.roots.remove(root) else { return 0u32 }
+    r.refs -= 1u32
+    if r.refs != 0u32 {
+        let n = r.refs
+        st.roots.insert(root, move r)
+        return n
+    }
+    release_adapter(mut st, r.adapter)
+    0u32
+}
+
+priv fn wined3d_incref_impl(mut st: Wined3dExtState, root: u64) -> u32 { retain_root(mut st, root) }
+priv fn wined3d_decref_impl(mut st: Wined3dExtState, root: u64) -> u32 needs { Wined3dExtHost } { release_root(mut st, root) }
+
+/// Public cross-slice helpers for `0x7E` (`device.rs`, `formats.rs`, `swapchain.rs`).
+pub fn is_root(st: Wined3dExtState, root: u64) -> bool { st.roots.contains(root) }
+pub fn is_adapter(st: Wined3dExtState, adapter: u64) -> bool { st.adapters.contains(adapter) }
+pub fn is_output(st: Wined3dExtState, out: u64) -> bool { st.outputs.contains(out) }
+
+pub fn root_owns_adapter(st: Wined3dExtState, root: u64, adapter: u64) -> bool {
+    if st.roots.get_view(root) is .Some(r) { r.adapter == adapter } else { false }
+}
+
+pub fn root_flags(st: Wined3dExtState, root: u64) -> Option<u32> {
+    if st.roots.get_view(root) is .Some(r) { .Some(r.flags) } else { .None }
+}
+
+pub fn root_register_window(mut st: Wined3dExtState, root: u64, hwnd: u64, device: u64, flags: u32) -> bool {
+    let .Some(r) = st.roots.remove(root) else { return false }
+    let replaced = false
+    for i in 0u64..r.windows.len() {
+        if r.windows[i].hwnd == hwnd {
+            r.windows[i] = RootWindow { hwnd, device, flags }
+            replaced = true
+        }
+    }
+    if !replaced {
+        r.windows.push(RootWindow { hwnd, device, flags })
+    }
+    st.roots.insert(root, move r)
+    true
+}
+
+pub fn root_lookup_window(st: Wined3dExtState, root: u64, hwnd: u64) -> Option<RootWindow> {
+    let .Some(r) = st.roots.get_view(root) else { return .None }
+    for w in r.windows {
+        if w.hwnd == hwnd { return .Some(w) }
+    }
+    .None
+}
+
+pub fn root_take_windows(mut st: Wined3dExtState, root: u64) -> Vec<RootWindow> {
+    let .Some(r) = st.roots.remove(root) else { return [] }
+    let out = std.mem.take(mut r.windows)
+    st.roots.insert(root, move r)
+    out
+}
+
+pub fn root_remove_window(mut st: Wined3dExtState, root: u64, hwnd: u64) -> Option<RootWindow> {
+    let .Some(r) = st.roots.remove(root) else { return .None }
+    let found: Option<RootWindow> = .None
+    let kept: Vec<RootWindow> = []
+    for w in r.windows {
+        if w.hwnd == hwnd { found = .Some(w) } else { kept.push(w) }
+    }
+    r.windows = move kept
+    st.roots.insert(root, move r)
+    found
+}
+
+priv fn wined3d_get_adapter_impl(st: Wined3dExtState, root: u64, idx: u32) -> u64 {
+    if idx != 0u32 { return 0u64 }
+    if st.roots.get_view(root) is .Some(r) { r.adapter } else { 0u64 }
+}
+
+priv fn wined3d_get_adapter_count_impl(st: Wined3dExtState, root: u64) -> u32 {
+    if st.roots.contains(root) { 1u32 } else { 0u32 }
+}
+
+priv fn wined3d_adapter_get_output_impl(st: Wined3dExtState, adapter: u64, idx: u32) -> u64 {
+    let .Some(a) = st.adapters.get_view(adapter) else { return 0u64 }
+    let i = idx.to_u64()
+    if i < a.outputs.len() { a.outputs[i] } else { 0u64 }
+}
+
+priv fn wined3d_adapter_get_output_count_impl(st: Wined3dExtState, adapter: u64) -> u32 {
+    if st.adapters.get_view(adapter) is .Some(a) { a.outputs.len().to_u32() } else { 0u32 }
+}
+
+pub fn output_get_adapter(st: Wined3dExtState, out: u64) -> u64 {
+    if st.outputs.get_view(out) is .Some(o) { o.adapter } else { 0u64 }
+}
+
+priv fn wined3d_output_get_adapter_impl(st: Wined3dExtState, out: u64) -> u64 {
+    output_get_adapter(st, out)
+}
+
+pub fn wined3d_get_device_caps_impl(
+    st: Wined3dExtState,
+    adapter: u64,
+    kind: u32,
+    caps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !is_adapter(st, adapter) || kind < 1u32 || kind > 4u32 || !valid_out(caps, 356u64) {
+        return HR_INVALID
+    }
+    guest_zero(caps, 356u64)
+    guest_wr_u32(caps, if kind == 1u32 { 1u32 } else { 2u32 })
+    guest_wr_u32(caps + 8u64, 0x0008_0000u32 | 0x2000_0000u32)
+    guest_wr_u32(caps + 12u64, 0x200u32)
+    guest_wr_u32(caps + 80u64, 16384u32)
+    guest_wr_u32(caps + 84u64, 16384u32)
+    guest_wr_u32(caps + 88u64, 2048u32)
+    guest_wr_u32(caps + 180u64, 16u32)
+    guest_wr_u32(caps + 352u64, NO3D_FEATURE_LEVEL)
+    S_OK
+}
+
+priv fn copy_cstr_padded(dest: u64, size: u32, text: str) needs { port_guest_mem.GuestMemSys } {
+    if size == 0u32 { return }
+    let raw: [u8] = text
+    let sz = size.to_u64()
+    let n = min_u64(raw.len(), sz - 1u64)
+    if n > 0u64 {
+        let _ = guest_write_from(dest, raw[0u64..n])
+    }
+    guest_zero(dest + n, sz - n)
+}
+
+priv fn wined3d_adapter_get_identifier_impl(
+    st: Wined3dExtState,
+    adapter: u64,
+    _flags: u32,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !is_adapter(st, adapter) || !valid_out(dst, 136u64) {
+        return HR_INVALID
+    }
+    let .Some(driver) = read_u64_checked(dst) else { return HR_INVALID }
+    let .Some(driver_size) = read_u32_checked(dst + 8u64) else { return HR_INVALID }
+    let .Some(description) = read_u64_checked(dst + 16u64) else { return HR_INVALID }
+    let .Some(description_size) = read_u32_checked(dst + 24u64) else { return HR_INVALID }
+    if !valid(driver, driver_size.to_u64(), true) || !valid(description, description_size.to_u64(), true) {
+        return HR_INVALID
+    }
+    let gpu = Wined3dExtHost.adapter_gpu_info()
+    let mem = if gpu.available { gpu.reported_vram } else { 0u64 }
+    let desc_name = if gpu.available { gpu.name } else { "CPU (NO3D)" }
+    copy_cstr_padded(driver, driver_size, "wined3d.dll")
+    copy_cstr_padded(description, description_size, desc_name)
+    guest_zero(dst, 136u64)
+    guest_wr_u64(dst, driver)
+    guest_wr_u32(dst + 8u64, driver_size)
+    guest_wr_u64(dst + 16u64, description)
+    guest_wr_u32(dst + 24u64, description_size)
+    guest_wr_u64(dst + 32u64, UMD_DRIVER_VERSION)
+    guest_wr_u32(dst + 40u64, VENDOR_APPLE)
+    guest_wr_u32(dst + 44u64, if gpu.available { gpu.pci_device_id } else { 0u32 })
+    guest_wr_u32(dst + 48u64, SUBSYS_APPLE)
+    guest_wr_u32(dst + 52u64, REVISION_APPLE)
+    let dev_id: [u8; 16] = [
+        0xD4u8, 0xCDu8, 0xB2u8, 0xAEu8, 0x41u8, 0x6Eu8, 0xEAu8, 0x43u8,
+        0x94u8, 0x1Cu8, 0x83u8, 0x61u8, 0xCCu8, 0x76u8, 0x07u8, 0x81u8
+    ]
+    let _ = guest_write_from(dst + 56u64, dev_id)
+    guest_wr_u32(dst + 108u64, low_u32(gpu.luid))
+    guest_wr_u32(dst + 112u64, low_u32(gpu.luid >> 32u64))
+    guest_wr_u64(dst + 120u64, mem)
+    guest_wr_u64(dst + 128u64, sat_sub64(gpu.physical_memory, mem))
+    S_OK
+}
+
+priv fn wined3d_adapter_get_video_memory_info_impl(
+    st: Wined3dExtState,
+    adapter: u64,
+    node: u32,
+    group: u32,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !is_adapter(st, adapter) || node != 0u32 || group > 1u32 || !valid_out(dst, 32u64) {
+        return E_INVALIDARG
+    }
+    let budget = 0u64
+    let current = 0u64
+    if group == 0u32 {
+        let info = Wined3dExtHost.dynamic_vram_budget()
+        if info.available {
+            budget = info.budget
+            current = info.current
+        }
+    }
+    // WineD3D puts current_reservation before available_reservation, unlike DXGI.
+    guest_wr_u64(dst, budget)
+    guest_wr_u64(dst + 8u64, current)
+    guest_wr_u64(dst + 16u64, 0u64)
+    guest_wr_u64(dst + 24u64, budget / 2u64)
+    S_OK
+}
+
+priv fn wined3d_adapter_register_budget_change_notification_impl(
+    mut st: Wined3dExtState,
+    adapter: u64,
+    event: u64,
+    cookie_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !is_adapter(st, adapter) || !valid_out(cookie_ptr, 4u64) || event == 0u64 {
+        return E_INVALIDARG
+    }
+    let reg = Wined3dExtHost.register_budget_notification(event)
+    if reg.hr < 0i32 { return reg.hr }
+    st.budget_cookies.push(reg.cookie)
+    guest_wr_u32(cookie_ptr, reg.cookie)
+    S_OK
+}
+
+priv fn wined3d_adapter_unregister_budget_change_notification_impl(
+    mut st: Wined3dExtState,
+    cookie: u32,
+) -> i32 needs { Wined3dExtHost } {
+    let found = false
+    let kept: Vec<u32> = []
+    for c in st.budget_cookies {
+        if !found && c == cookie { found = true } else { kept.push(c) }
+    }
+    st.budget_cookies = move kept
+    if found {
+        Wined3dExtHost.unregister_budget_notification(cookie)
+    }
+    S_OK
+}
+
+priv fn output_current_mode(st: Wined3dExtState, out: u64) -> Option<[u32; 5]> needs { Wined3dExtHost } {
+    let .Some(o) = st.outputs.get_view(out) else { return .None }
+    let .Some(mon) = Wined3dExtHost.find_monitor(o.monitor) else { return .None }
+    if o.has_selected { return .Some(o.selected) }
+    let w = if mon.right > mon.left { (mon.right - mon.left).cast_unsigned() } else { 0u32 }
+    let h = if mon.bottom > mon.top { (mon.bottom - mon.top).cast_unsigned() } else { 0u32 }
+    .Some([w, h, mon.refresh_hz, FMT_BGRX, 1u32])
+}
+
+priv fn mode_eq(a: [u32; 5], b: [u32; 5]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4]
+}
+
+priv fn output_collect_modes(
+    mut st: Wined3dExtState,
+    out: u64,
+    format: u32,
+    scanline: u32,
+    cached: bool,
+) -> Option<Vec<[u32; 5]>> needs { Wined3dExtHost } {
+    if scanline > 1u32 { return if is_output(st, out) { .Some([]) } else { .None } }
+    if format != 0u32 {
+        let .Some(fl) = format_layout(format) else { return if is_output(st, out) { .Some([]) } else { .None } }
+        if fl.bytes != 4u32 || fl.bw != 1u32 || fl.bh != 1u32 {
+            return if is_output(st, out) { .Some([]) } else { .None }
+        }
+    }
+    let .Some(o) = st.outputs.remove(out) else { return .None }
+    if o.modes.is_empty() || !cached {
+        if Wined3dExtHost.find_monitor(o.monitor) is .Some(mon) {
+            let fresh: Vec<[u32; 5]> = []
+            for m in mon.modes {
+                let entry: [u32; 5] = [m.width, m.height, m.refresh_hz, FMT_BGRX, 1u32]
+                let dup = if !fresh.is_empty() { mode_eq(fresh[fresh.len() - 1u64], entry) } else { false }
+                if !dup { fresh.push(entry) }
+            }
+            o.modes = move fresh
+        } else {
+            o.modes.clear()
+        }
+    }
+    let res: Vec<[u32; 5]> = Vec.with_capacity(o.modes.len())
+    for m in o.modes {
+        if format != 0u32 {
+            res.push([m[0], m[1], m[2], format, m[4]])
+        } else {
+            res.push(m)
+        }
+    }
+    st.outputs.insert(out, move o)
+    .Some(res)
+}
+
+priv fn wined3d_output_get_desc_impl(
+    st: Wined3dExtState,
+    out: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(dst, 96u64) { return HR_INVALID }
+    let .Some(o) = st.outputs.get_view(out) else { return HR_INVALID }
+    let idx = o.ordinal
+    let .Some(mon) = Wined3dExtHost.find_monitor(o.monitor) else { return HR_INVALID }
+    guest_zero(dst, 96u64)
+    guest_wr_u32(dst, idx)
+    let name: str = "\\\\.\\DISPLAY"
+    std.text.push_u64(mut name, (idx + 1u32).to_u64())
+    let raw: [u8] = name
+    let n = min_u64(raw.len(), 31u64)
+    for i in 0u64..n {
+        guest_wr_u16(dst + 4u64 + i * 2u64, raw[i].to_u16())
+    }
+    guest_wr_i32(dst + 68u64, mon.left)
+    guest_wr_i32(dst + 72u64, mon.top)
+    guest_wr_i32(dst + 76u64, mon.right)
+    guest_wr_i32(dst + 80u64, mon.bottom)
+    guest_wr_i32(dst + 84u64, 1i32)
+    guest_wr_u64(dst + 88u64, mon.hmonitor)
+    S_OK
+}
+
+priv fn wined3d_output_get_display_mode_impl(
+    st: Wined3dExtState,
+    out: u64,
+    mode_ptr: u64,
+    rotation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(mode_ptr, 20u64) || (rotation != 0u64 && !valid_out(rotation, 4u64)) {
+        return HR_INVALID
+    }
+    let .Some(val) = output_current_mode(st, out) else { return HR_INVALID }
+    write_mode_checked(mode_ptr, val)
+    if rotation != 0u64 { write_u32_checked(rotation, 1u32) }
+    S_OK
+}
+
+pub fn output_get_mode_count(
+    mut st: Wined3dExtState,
+    out: u64,
+    format: u32,
+    scanline: u32,
+    cached: u8,
+) -> u32 needs { Wined3dExtHost } {
+    if output_collect_modes(mut st, out, format, scanline, cached != 0u8) is .Some(ms) {
+        ms.len().to_u32()
+    } else {
+        0u32
+    }
+}
+
+priv fn wined3d_output_get_mode_count_impl(
+    mut st: Wined3dExtState,
+    out: u64,
+    format: u32,
+    scanline: u32,
+    cached: u8,
+) -> u32 needs { Wined3dExtHost } {
+    output_get_mode_count(mut st, out, format, scanline, cached)
+}
+
+priv fn wined3d_output_get_mode_impl(
+    mut st: Wined3dExtState,
+    out: u64,
+    format: u32,
+    scanline: u32,
+    idx: u32,
+    dst: u64,
+    cached: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(dst, 20u64) { return HR_INVALID }
+    let .Some(ms) = output_collect_modes(mut st, out, format, scanline, cached != 0u8) else { return HR_INVALID }
+    let i = idx.to_u64()
+    if i >= ms.len() { return HR_INVALID }
+    write_mode_checked(dst, ms[i])
+    S_OK
+}
+
+priv fn find_closest_mode_value(
+    mut st: Wined3dExtState,
+    out: u64,
+    req_in: [u32; 5],
+) -> Result<[u32; 5], i32> needs { Wined3dExtHost } {
+    let req = req_in
+    let .Some(current) = output_current_mode(st, out) else { return .Err(HR_INVALID) }
+    let .Some(modes) = output_collect_modes(mut st, out, req[3], 0u32, false) else { return .Err(HR_INVALID) }
+    if req[4] != 0u32 {
+        let filtered: Vec<[u32; 5]> = []
+        for m in modes { if m[4] == req[4] { filtered.push(m) } }
+        if !filtered.is_empty() { modes = move filtered }
+    }
+    if req[2] != 0u32 {
+        let filtered: Vec<[u32; 5]> = []
+        for m in modes { if m[2] == req[2] { filtered.push(m) } }
+        if !filtered.is_empty() { modes = move filtered }
+    }
+    if req[0] == 0u32 || req[1] == 0u32 {
+        req[0] = current[0]
+        req[1] = current[1]
+    }
+    if modes.is_empty() { return .Err(E_FAIL) }
+    let best = modes[0]
+    let best_d = abs_diff_u32(best[0], req[0]).to_u64() + abs_diff_u32(best[1], req[1]).to_u64()
+    for i in 1u64..modes.len() {
+        let m = modes[i]
+        let d = abs_diff_u32(m[0], req[0]).to_u64() + abs_diff_u32(m[1], req[1]).to_u64()
+        if d < best_d {
+            best = m
+            best_d = d
+        }
+    }
+    .Ok(best)
+}
+
+priv fn wined3d_output_find_closest_matching_mode_impl(
+    mut st: Wined3dExtState,
+    out: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let .Some(req) = read_mode_checked(dst) else { return HR_INVALID }
+    if !valid_out(dst, 20u64) { return HR_INVALID }
+    match find_closest_mode_value(mut st, out, req) {
+        .Ok(best) => {
+            write_mode_checked(dst, best)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn wined3d_output_get_raster_status_impl(
+    st: Wined3dExtState,
+    out: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(status, 8u64) { return HR_INVALID }
+    let .Some(cur) = output_current_mode(st, out) else { return HR_INVALID }
+    let height = cur[1]
+    let hz = if cur[2] == 0u32 { 60u64 } else { cur[2].to_u64() }
+    let .Some(tick) = Wined3dExtHost.interrupt_time_100ns() else { return HR_NOT_AVAILABLE }
+    let frame = QPC_FREQUENCY / hz
+    let line = frame / (height.to_u64() + 20u64)
+    if line == 0u64 { return HR_INVALID }
+    let y = (tick % frame) / line
+    if y >= height.to_u64() {
+        guest_wr_u32(status, 1u32)
+        guest_wr_u32(status + 4u64, 0u32)
+    } else {
+        guest_wr_u32(status, 0u32)
+        guest_wr_u32(status + 4u64, y.to_u32())
+    }
+    S_OK
+}
+
+priv fn set_display_mode_opt(
+    mut st: Wined3dExtState,
+    out: u64,
+    req: Option<[u32; 5]>,
+) -> i32 needs { Wined3dExtHost } {
+    if !is_output(st, out) { return HR_INVALID }
+    let .Some(before) = output_current_mode(st, out) else { return HR_NOT_AVAILABLE }
+    let has_sel = false
+    let sel: [u32; 5] = [0u32; 5]
+    if req is .Some(m) {
+        let .Some(modes) = output_collect_modes(mut st, out, m[3], m[4], false) else { return HR_INVALID }
+        let matched = false
+        for e in modes {
+            if !matched && e[0] == m[0] && e[1] == m[1] && (m[2] == 0u32 || e[2] == m[2]) {
+                sel = e
+                has_sel = true
+                matched = true
+            }
+        }
+        if !matched { return HR_NOT_AVAILABLE }
+    }
+    let .Some(o) = st.outputs.remove(out) else { return HR_INVALID }
+    o.has_selected = has_sel
+    o.selected = sel
+    st.outputs.insert(out, move o)
+    let .Some(after) = output_current_mode(st, out) else { return HR_NOT_AVAILABLE }
+    if !mode_eq(before, after) {
+        Wined3dExtHost.broadcast_display_change(32i32, after[0].cast_signed(), after[1].cast_signed())
+    }
+    S_OK
+}
+
+priv fn wined3d_output_set_display_mode_impl(
+    mut st: Wined3dExtState,
+    out: u64,
+    mode_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let req: Option<[u32; 5]> = if mode_ptr == 0u64 {
+        .None
+    } else {
+        let .Some(m) = read_mode_checked(mode_ptr) else { return HR_INVALID }
+        .Some(m)
+    }
+    set_display_mode_opt(mut st, out, req)
+}
+
+priv fn wined3d_restore_display_modes_impl(mut st: Wined3dExtState, root: u64) -> i32 needs { Wined3dExtHost } {
+    let adapter = wined3d_get_adapter_impl(st, root, 0u32)
+    if adapter == 0u64 { return HR_INVALID }
+    let count = wined3d_adapter_get_output_count_impl(st, adapter)
+    for i in 0u32..count {
+        let out = wined3d_adapter_get_output_impl(st, adapter, i)
+        let hr = set_display_mode_opt(mut st, out, .None)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+/// Public cross-slice helper used by `wined3d_output_set_gamma_ramp` and `swapchain.rs`.
+pub fn output_gamma(
+    mut st: Wined3dExtState,
+    out: u64,
+    ramp: u64,
+    set: bool,
+) -> i32 needs { Wined3dExtHost } {
+    if !valid(ramp, 1536u64, !set) { return HR_INVALID }
+    let .Some(o) = st.outputs.remove(out) else { return HR_INVALID }
+    if o.gamma_dc == 0u64 {
+        o.gamma_dc = Wined3dExtHost.gdi_create_compatible_dc()
+    }
+    let ok = if o.gamma_dc == 0u64 {
+        false
+    } else if set {
+        Wined3dExtHost.gdi_set_device_gamma_ramp(o.gamma_dc, ramp)
+    } else {
+        Wined3dExtHost.gdi_get_device_gamma_ramp(o.gamma_dc, ramp)
+    }
+    st.outputs.insert(out, move o)
+    if ok { S_OK } else { E_FAIL }
+}
+
+priv fn wined3d_output_release_ownership_impl(mut st: Wined3dExtState, out: u64) {
+    disown_output(mut st, out)
+}
+
+priv fn wined3d_output_take_ownership_impl(mut st: Wined3dExtState, out: u64, exclusive: i32) -> i32 {
+    let .Some(o) = st.outputs.get_view(out) else { return E_INVALIDARG }
+    let mon = o.monitor
+    let excl = exclusive != 0i32
+    for cur in st.output_owners {
+        if cur.output != out && cur.monitor == mon && (cur.exclusive || excl) {
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        }
+    }
+    disown_output(mut st, out)
+    st.output_owners.push(OutputOwner { output: out, monitor: mon, exclusive: excl })
+    S_OK
+}

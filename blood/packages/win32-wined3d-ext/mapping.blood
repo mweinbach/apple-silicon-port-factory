@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wined3d/mapping.rs.
+// Upstream: Wine 12 dlls/wined3d/{buffer,texture,resource,cs,device}.c (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+
+/// Direct and deferred CPU resource mapping, preload, GDI surface DC views
+/// (including BGRA shadow conversion for non-BGRA/BGRX DDI formats), streaming
+/// buffer maps/uploads, and overlay tracking (`13` exports).
+namespace win32_wined3d_ext
+
+priv const MAP_FLAG_NO_OVERWRITE: u32 = 0x1000u32
+priv const MAP_FLAG_DISCARD: u32 = 0x2000u32
+priv const MAP_FLAG_NO_DIRTY: u32 = 0x8000u32
+
+priv const USAGE_OVERLAY: u32 = 0x0800_0000u32
+priv const OVERLAY_HIDE: u32 = 0x200u32
+priv const OVERLAY_SHOW: u32 = 0x4000u32
+priv const OVERLAY_KNOWN_FLAGS: u32 = 0x00FB_FFFFu32
+
+@derive(Copy, Default, Eq)
+priv struct DeferredMapEntry {
+    ctx: u64 = 0u64
+    dest: u64 = 0u64
+    idx: u32 = 0u32
+    area: [u32; 6] = [0u32; 6]
+    staging_va: u64 = 0u64
+    row: u32 = 0u32
+    slice: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct SurfaceDcEntry {
+    res: u64 = 0u64
+    idx: u32 = 0u32
+    dc: u64 = 0u64
+    bitmap: u64 = 0u64
+    refs: u32 = 0u32
+    shadow_va: u64 = 0u64
+}
+
+priv fn ctx_has_deferred_maps(st: Wined3dExtState, ctx: u64) -> bool {
+    for k in st.deferred_maps.keys_view() {
+        if st.deferred_maps.lookup(k) is .Some(m) && m.ctx == ctx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_deferred_map(st: Wined3dExtState, ctx: u64, res: u64, idx: u32) -> Option<u64> {
+    for k in st.deferred_maps.keys_view() {
+        if st.deferred_maps.lookup(k) is .Some(m) && m.ctx == ctx && m.dest == res && m.idx == idx {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn find_surface_dc(st: Wined3dExtState, res: u64, idx: u32) -> Option<u64> {
+    for k in st.surface_dcs.keys_view() {
+        if st.surface_dcs.lookup(k) is .Some(d) && d.res == res && d.idx == idx {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// Public cross-slice helper: release abandoned deferred maps when a deferred
+/// context is destroyed in `0x7E`.
+pub fn on_context_destroyed(mut st: Wined3dExtState, ctx: u64) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let drop_keys: Vec<u64> = []
+    for k in st.deferred_maps.keys_view() {
+        if st.deferred_maps.lookup(k) is .Some(m) && m.ctx == ctx { drop_keys.push(k) }
+    }
+    for k in drop_keys {
+        if st.deferred_maps.remove(k) is .Some(m) {
+            if m.dest != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, m.dest) }
+            if m.staging_va != 0u64 { heap_free(mut st, m.staging_va) }
+        }
+    }
+}
+
+/// Public cross-slice helper: destroy cached GDI DCs and shadows when a
+/// resource is destroyed in `0x7E`.
+pub fn on_resource_destroyed(mut st: Wined3dExtState, res: u64) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let drop_keys: Vec<u64> = []
+    for k in st.surface_dcs.keys_view() {
+        if st.surface_dcs.lookup(k) is .Some(d) && d.res == res { drop_keys.push(k) }
+    }
+    for k in drop_keys {
+        if st.surface_dcs.remove(k) is .Some(d) {
+            Wined3dExtHost.gdi_destroy_external_surface_dc(d.dc, d.bitmap)
+            if d.shadow_va != 0u64 { heap_free(mut st, d.shadow_va) }
+        }
+    }
+}
+
+priv fn execute_deferred_upload_op(op: DeferredUploadOp) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(op.dest)
+    if !r.valid { return HR_INVALID }
+    let .Some(fl) = format_layout(r.format) else { return HR_INVALID }
+    let sub = Wined3dExtHost.res_sub_info(op.dest, op.idx)
+    if !sub.valid { return HR_INVALID }
+    let hr = sub_upload(sub, fl, op.area, op.staging_va, op.row, op.slice, true)
+    if hr >= 0i32 {
+        Wined3dExtHost.res_mark(op.dest, op.idx, op.area)
+    }
+    hr
+}
+
+priv fn u32x6_equal(a: [u32; 6], b: [u32; 6]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+}
+
+priv fn resource_map_inner(
+    mut st: Wined3dExtState,
+    res: u64,
+    idx: u32,
+    reg: Option<[u32; 6]>,
+    flags: u32,
+    deferred: u64,
+) -> Result<(u32, u32, u64), i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if (flags & (MAP_READ | MAP_WRITE)) == 0u32 { return .Err(E_INVALIDARG) }
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid { return .Err(HR_INVALID) }
+    if ((flags & MAP_READ) != 0u32 && (r.access & 4u32) == 0u32)
+        || ((flags & MAP_WRITE) != 0u32 && (r.access & 8u32) == 0u32)
+    {
+        return .Err(E_INVALIDARG)
+    }
+    if (r.flags & 4u32) == 0u32 && Wined3dExtHost.res_any_dc_busy(res) {
+        return .Err(HR_INVALID)
+    }
+    let .Some(fl) = format_layout(r.format) else { return .Err(HR_INVALID) }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid { return .Err(E_INVALIDARG) }
+    let is_tex = r.is_texture()
+    if (is_tex && sub.busy()) || sub.maps == 0xFFFF_FFFFu32 {
+        return .Err(HR_INVALID)
+    }
+    let area = reg ?? sub.full()
+    if !sub_contains(sub, area, fl) || !sub_available(sub, (flags & MAP_WRITE) != 0u32) {
+        return .Err(HR_INVALID)
+    }
+    if fl.planar && !u32x6_equal(area, sub.full()) {
+        return .Err(HR_NOT_AVAILABLE)
+    }
+    let row = sub.row
+    let slice = sub.slice
+    let data = sub_pixel(sub, area, fl)
+    if deferred != 0u64 {
+        if (flags & MAP_READ) != 0u32
+            || (flags & (MAP_FLAG_DISCARD | MAP_FLAG_NO_OVERWRITE)) == 0u32
+            || (r.usage & USAGE_DYNAMIC) == 0u32
+        {
+            return .Err(E_INVALIDARG)
+        }
+        if sub.size == 0u32 { return .Err(HR_INVALID) }
+        if find_deferred_map(st, deferred, res, idx).is_some() { return .Err(HR_INVALID) }
+        let cinfo = Wined3dExtHost.ctx_info(deferred)
+        if !cinfo.valid || !cinfo.deferred { return .Err(HR_INVALID) }
+        if Wined3dExtHost.obj_retain(OBJ_RESOURCE, res) == 0u32 { return .Err(HR_INVALID) }
+        let .Some(staging) = heap_alloc_zero(mut st, sub.size.to_u64()) else {
+            let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, res)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let mid = st.next_map_id
+        st.next_map_id += 1u64
+        st.deferred_maps.insert(mid, DeferredMapEntry {
+            ctx: deferred
+            dest: res
+            idx
+            area
+            staging_va: staging
+            row
+            slice
+        })
+        data = staging
+    } else {
+        Wined3dExtHost.res_sub_set_maps(res, idx, sub.maps + 1u32)
+        if (flags & (MAP_WRITE | MAP_FLAG_NO_DIRTY)) == MAP_WRITE {
+            Wined3dExtHost.res_mark(res, idx, area)
+        }
+    }
+    .Ok((row, slice, data))
+}
+
+priv fn resource_map_guest(
+    mut st: Wined3dExtState,
+    res: u64,
+    idx: u32,
+    dst: u64,
+    region_ptr: u64,
+    flags: u32,
+    deferred: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if (flags & (MAP_READ | MAP_WRITE)) == 0u32 || !valid_out(dst, 16u64) {
+        return E_INVALIDARG
+    }
+    let reg: Option<[u32; 6]> = if region_ptr == 0u64 {
+        .None
+    } else {
+        let .Some(r) = read_region_checked(region_ptr) else { return HR_INVALID }
+        .Some(r)
+    }
+    match resource_map_inner(mut st, res, idx, reg, flags, deferred) {
+        .Ok((row, slice, data)) => {
+            guest_wr_u32(dst, row)
+            guest_wr_u32(dst + 4u64, slice)
+            guest_wr_u64(dst + 8u64, data)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn wined3d_resource_map_impl(
+    mut st: Wined3dExtState,
+    res: u64,
+    idx: u32,
+    dst: u64,
+    reg: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    resource_map_guest(mut st, res, idx, dst, reg, flags, 0u64)
+}
+
+priv fn wined3d_resource_unmap_impl(res: u64, idx: u32) -> i32 needs { Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid { return HR_INVALID }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid { return E_INVALIDARG }
+    if sub.maps == 0u32 {
+        return if r.is_texture() && !sub.busy() { HR_NOT_LOCKED } else { S_OK }
+    }
+    Wined3dExtHost.res_sub_set_maps(res, idx, sub.maps - 1u32)
+    S_OK
+}
+
+priv fn wined3d_device_context_map_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    res: u64,
+    idx: u32,
+    dst: u64,
+    reg: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let info = Wined3dExtHost.ctx_info(ctx)
+    if !info.valid || !Wined3dExtHost.is_device(info.device) { return HR_INVALID }
+    if !resource_for(info.device, res, .None) { return HR_INVALID }
+    resource_map_guest(mut st, res, idx, dst, reg, flags, if info.deferred { ctx } else { 0u64 })
+}
+
+priv fn wined3d_device_context_unmap_impl(
+    mut st: Wined3dExtState,
+    ctx: u64,
+    res: u64,
+    idx: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let info = Wined3dExtHost.ctx_info(ctx)
+    if !info.valid || !Wined3dExtHost.is_device(info.device) { return HR_INVALID }
+    if !resource_for(info.device, res, .None) { return HR_INVALID }
+    if !info.deferred { return wined3d_resource_unmap_impl(res, idx) }
+    let .Some(mid) = find_deferred_map(st, ctx, res, idx) else { return HR_NOT_LOCKED }
+    let .Some(m) = st.deferred_maps.remove(mid) else { return HR_NOT_LOCKED }
+    let op = DeferredUploadOp {
+        dest: m.dest
+        idx: m.idx
+        area: m.area
+        staging_va: m.staging_va
+        row: m.row
+        slice: m.slice
+    }
+    let cid = insert_ext_cmd(mut st, .DeferredUpload(op))
+    let hr = Wined3dExtHost.ctx_enqueue_cmd(ctx, cid)
+    if hr < 0i32 {
+        let _ = release_ext_cmd(mut st, cid)
+        return hr
+    }
+    S_OK
+}
+
+priv fn wined3d_resource_preload_impl(res: u64) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid { return }
+    for i in 0u32..r.sub_count {
+        let sub = Wined3dExtHost.res_sub_info(res, i)
+        if !sub.valid || sub.busy() || !sub_available(sub, false) { continue }
+        let off = 0u64
+        let sz = sub.size.to_u64()
+        while off < sz {
+            let _ = guest_rd_u8(sub.addr + off)
+            off += 4096u64
+        }
+    }
+}
+
+priv fn is_gdi_ddi_format(f: u32) -> bool {
+    f == 1u32 || f == 2u32 || f == 3u32 || f == 6u32
+        || f == FMT_RGB565 || f == 117u32 || f == FMT_BGRA || f == FMT_BGRX
+}
+
+priv fn sync_sub_to_shadow(sub: HostSubInfo, format: u32, shadow_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(sc) = codec_new(format) else { return false }
+    let .Some(dc) = codec_new(FMT_BGRA) else { return false }
+    for y in 0u32..sub.h {
+        for x in 0u32..sub.w {
+            let raw = load_texel(sub_texel(sub, sc.size, x, y, 0u32), sc.size)
+            let bgra = codec_encode(dc, codec_decode(sc, raw))
+            store_texel(shadow_va + (y.to_u64() * sub.w.to_u64() + x.to_u64()) * 4u64, 4u64, bgra)
+        }
+    }
+    true
+}
+
+priv fn sync_shadow_to_sub(shadow_va: u64, sub: HostSubInfo, format: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(sc) = codec_new(FMT_BGRA) else { return false }
+    let .Some(dc) = codec_new(format) else { return false }
+    for y in 0u32..sub.h {
+        for x in 0u32..sub.w {
+            let raw = load_texel(shadow_va + (y.to_u64() * sub.w.to_u64() + x.to_u64()) * 4u64, 4u64)
+            let enc = codec_encode(dc, codec_decode(sc, raw))
+            store_texel(sub_texel(sub, dc.size, x, y, 0u32), dc.size, enc)
+        }
+    }
+    true
+}
+
+priv fn wined3d_texture_get_dc_impl(
+    mut st: Wined3dExtState,
+    res: u64,
+    idx: u32,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(dst, 8u64) { return HR_INVALID }
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid || r.kind != 3u32 || (r.flags & 12u32) == 0u32 { return HR_INVALID }
+    if (r.flags & 4u32) == 0u32 && Wined3dExtHost.res_any_busy(res) { return HR_INVALID }
+    if r.format == FMT_P8 { return HR_NOT_AVAILABLE }
+    if !is_gdi_ddi_format(r.format) { return HR_INVALID }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid || !sub_available(sub, true) || sub.maps != 0u32 { return HR_INVALID }
+    let dc_key = find_surface_dc(st, res, idx)
+    let entry = match dc_key {
+        .Some(k) => {
+            let .Some(e) = st.surface_dcs.remove(k) else { return HR_INVALID }
+            e
+        }
+        .None => {
+            if r.format == FMT_BGRA || r.format == FMT_BGRX {
+                let ext = Wined3dExtHost.gdi_create_external_surface_dc(
+                    sub.w.to_u64(), sub.h.to_u64(), sub.row.to_u64(), sub.addr, sub.size.to_u64()
+                )
+                if !ext.ok || ext.dc == 0u64 { return HR_NOT_AVAILABLE }
+                SurfaceDcEntry { res, idx, dc: ext.dc, bitmap: ext.bitmap, refs: 0u32, shadow_va: 0u64 }
+            } else {
+                let .Some(srow) = checked_mul32(sub.w, 4u32) else { return E_OUTOFMEMORY }
+                let .Some(ssz) = checked_mul32(srow, sub.h) else { return E_OUTOFMEMORY }
+                let .Some(shadow) = heap_alloc_zero(mut st, ssz.to_u64()) else { return E_OUTOFMEMORY }
+                if !sync_sub_to_shadow(sub, r.format, shadow) {
+                    heap_free(mut st, shadow)
+                    return HR_INVALID
+                }
+                let ext = Wined3dExtHost.gdi_create_external_surface_dc(
+                    sub.w.to_u64(), sub.h.to_u64(), srow.to_u64(), shadow, ssz.to_u64()
+                )
+                if !ext.ok || ext.dc == 0u64 {
+                    heap_free(mut st, shadow)
+                    return HR_NOT_AVAILABLE
+                }
+                SurfaceDcEntry { res, idx, dc: ext.dc, bitmap: ext.bitmap, refs: 0u32, shadow_va: shadow }
+            }
+        }
+    }
+    let key = match dc_key {
+        .Some(k) => k
+        .None => {
+            let k = st.next_dc_id
+            st.next_dc_id += 1u64
+            k
+        }
+    }
+    if entry.refs == 0xFFFF_FFFFu32 {
+        st.surface_dcs.insert(key, entry)
+        return HR_INVALID
+    }
+    entry.refs += 1u32
+    let dc_handle = entry.dc
+    let refs = entry.refs
+    st.surface_dcs.insert(key, entry)
+    Wined3dExtHost.res_sub_set_dc_refs(res, idx, refs)
+    guest_wr_u64(dst, dc_handle)
+    S_OK
+}
+
+priv fn wined3d_texture_release_dc_impl(
+    mut st: Wined3dExtState,
+    res: u64,
+    idx: u32,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid { return HR_INVALID }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid { return HR_INVALID }
+    let .Some(key) = find_surface_dc(st, res, idx) else { return HR_INVALID }
+    let .Some(entry) = st.surface_dcs.remove(key) else { return HR_INVALID }
+    if entry.dc != handle || entry.refs == 0u32 {
+        st.surface_dcs.insert(key, entry)
+        return HR_INVALID
+    }
+    entry.refs -= 1u32
+    let refs = entry.refs
+    let swapchain_usage = (r.usage & 0x0200_0000u32) != 0u32
+    let drop_dc = refs == 0u32 && (entry.shadow_va != 0u64 || !swapchain_usage)
+    let shadow = entry.shadow_va
+    if !drop_dc {
+        st.surface_dcs.insert(key, entry)
+    } else {
+        Wined3dExtHost.gdi_destroy_external_surface_dc(entry.dc, entry.bitmap)
+    }
+    Wined3dExtHost.res_sub_set_dc_refs(res, idx, refs)
+    let hr = S_OK
+    if shadow != 0u64 {
+        if !sub_available(sub, true) || !sync_shadow_to_sub(shadow, sub, r.format) {
+            hr = HR_INVALID
+        }
+        if drop_dc { heap_free(mut st, shadow) }
+    }
+    if hr == S_OK {
+        Wined3dExtHost.res_mark(res, idx, sub.full())
+    }
+    hr
+}
+
+priv fn streaming_map_inner(
+    mut st: Wined3dExtState,
+    dev: u64,
+    stream: u64,
+    size: u32,
+    stride: u32,
+    position: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if size == 0u32 || stride == 0u32 || !valid_out(position, 4u64) || !valid_out(stream, 16u64) {
+        return .Err(HR_INVALID)
+    }
+    let .Some(s_buf_init) = read_u64_checked(stream) else { return .Err(HR_INVALID) }
+    let .Some(s_pos_init) = read_u32_checked(stream + 8u64) else { return .Err(HR_INVALID) }
+    let .Some(s_bind) = read_u32_checked(stream + 12u64) else { return .Err(HR_INVALID) }
+    let s_buf = s_buf_init
+    let s_pos = s_pos_init
+    let old = s_buf
+    let capacity = if old == 0u64 {
+        0u32
+    } else {
+        if !resource_for(dev, old, .Some(false)) { return .Err(HR_INVALID) }
+        Wined3dExtHost.res_info(old).size
+    }
+    if capacity < size {
+        capacity = max_u32(max_u32(size, std.u32.saturating_mul(capacity, 2u32)), 512u32 * 1024u32)
+        let created = Wined3dExtHost.res_buffer_create(dev, capacity, USAGE_DYNAMIC, s_bind, 9u32)
+        if created.hr < 0i32 || created.value == 0u64 {
+            return .Err(if created.hr < 0i32 { created.hr } else { E_FAIL })
+        }
+        s_buf = created.value
+        s_pos = 0u32
+    }
+    let start = 0u32
+    let flags = MAP_FLAG_DISCARD
+    if checked_mul32(div_ceil32(s_pos, stride), stride) is .Some(p) {
+        if p <= capacity - size {
+            start = p
+            flags = MAP_FLAG_NO_OVERWRITE
+        }
+    }
+    let area: [u32; 6] = [start, 0u32, start + size, 1u32, 0u32, 1u32]
+    let mapped_data = match resource_map_inner(mut st, s_buf, 0u32, .Some(area), MAP_WRITE | flags, 0u64) {
+        .Ok((_, _, d)) => d
+        .Err(hr) => {
+            if old != s_buf { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, s_buf) }
+            return .Err(hr)
+        }
+    }
+    s_pos = start + size
+    guest_wr_u64(stream, s_buf)
+    guest_wr_u32(stream + 8u64, s_pos)
+    guest_wr_u32(stream + 12u64, s_bind)
+    guest_wr_u32(position, start)
+    if old != 0u64 && old != s_buf {
+        let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, old)
+    }
+    .Ok(mapped_data)
+}
+
+priv fn wined3d_streaming_buffer_map_impl(
+    mut st: Wined3dExtState,
+    dev: u64,
+    stream: u64,
+    size: u32,
+    stride: u32,
+    position: u64,
+    address: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(address, 8u64) { return HR_INVALID }
+    match streaming_map_inner(mut st, dev, stream, size, stride, position) {
+        .Ok(data) => {
+            guest_wr_u64(address, data)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn wined3d_streaming_buffer_unmap_impl(stream: u64) needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(stream, 16u64, false) { return }
+    let .Some(buf) = guest_rd_u64(stream) else { return }
+    if resource_kind(buf, false) {
+        let _ = wined3d_resource_unmap_impl(buf, 0u32)
+    }
+}
+
+priv fn wined3d_streaming_buffer_upload_impl(
+    mut st: Wined3dExtState,
+    dev: u64,
+    stream: u64,
+    src: u64,
+    size: u32,
+    stride: u32,
+    pos: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid(src, size.to_u64(), false) { return HR_INVALID }
+    // Pin old buffer in case a growing map releases it while `src` points inside.
+    let pinned = 0u64
+    if valid(stream, 16u64, false) {
+        if guest_rd_u64(stream) is .Some(old_buf) && old_buf != 0u64 {
+            if Wined3dExtHost.obj_retain(OBJ_RESOURCE, old_buf) != 0u32 {
+                pinned = old_buf
+            }
+        }
+    }
+    let hr = match streaming_map_inner(mut st, dev, stream, size, stride, pos) {
+        .Ok(dst) => {
+            guest_move(dst, src, size.to_u64())
+            wined3d_streaming_buffer_unmap_impl(stream)
+            S_OK
+        }
+        .Err(e) => e
+    }
+    if pinned != 0u64 { let _ = Wined3dExtHost.obj_release(OBJ_RESOURCE, pinned) }
+    hr
+}
+
+priv fn wined3d_texture_update_overlay_impl(
+    res: u64,
+    idx: u32,
+    src: u64,
+    target: u64,
+    target_idx: u32,
+    dst: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid || (r.usage & USAGE_OVERLAY) == 0u32 || r.kind != 3u32 { return HR_NOT_OVERLAY }
+    let ssub = Wined3dExtHost.res_sub_info(res, idx)
+    if !ssub.valid { return HR_NOT_OVERLAY }
+    let src_bounds = ssub.rect()
+    let tr = Wined3dExtHost.res_info(target)
+    if !tr.valid || tr.kind != 3u32 || tr.device != r.device { return HR_INVALID }
+    let dsub = Wined3dExtHost.res_sub_info(target, target_idx)
+    if !dsub.valid { return HR_INVALID }
+    let dst_bounds = dsub.rect()
+    if (flags & (OVERLAY_KNOWN_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags & (OVERLAY_HIDE | OVERLAY_SHOW)) == (OVERLAY_HIDE | OVERLAY_SHOW)
+    {
+        return HR_INVALID
+    }
+    let origin = if src == 0u64 {
+        src_bounds
+    } else {
+        let .Some(o) = read_rect_checked(src) else { return HR_INVALID }
+        o
+    }
+    let dest = if dst == 0u64 {
+        dst_bounds
+    } else {
+        let .Some(d) = read_rect_checked(dst) else { return HR_INVALID }
+        d
+    }
+    if (flags & OVERLAY_HIDE) == 0u32
+        && (origin[0] < 0i32 || origin[1] < 0i32
+            || origin[2] <= origin[0] || origin[3] <= origin[1]
+            || origin[2] > src_bounds[2] || origin[3] > src_bounds[3]
+            || dest[2] <= dest[0] || dest[3] <= dest[1])
+    {
+        return HR_INVALID_RECT
+    }
+    if (flags & ((OVERLAY_HIDE | OVERLAY_SHOW) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return HR_NOT_AVAILABLE
+    }
+    if (flags & OVERLAY_HIDE) != 0u32 {
+        Wined3dExtHost.res_sub_set_overlay(res, idx, 0u64, 0u32, [0i32; 4], [0i32; 4])
+    } else {
+        let new_t = ssub.ov_target
+        let new_ti = ssub.ov_target_idx
+        if (flags & OVERLAY_SHOW) != 0u32 {
+            new_t = target
+            new_ti = target_idx
+        } else if new_t != target || new_ti != target_idx {
+            new_t = 0u64
+        }
+        Wined3dExtHost.res_sub_set_overlay(res, idx, new_t, new_ti, origin, dest)
+    }
+    S_OK
+}
+
+priv fn wined3d_texture_get_overlay_position_impl(
+    res: u64,
+    idx: u32,
+    x_ptr: u64,
+    y_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Wined3dExtHost } {
+    if !valid_out(x_ptr, 4u64) || !valid_out(y_ptr, 4u64) { return HR_INVALID }
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid || (r.usage & USAGE_OVERLAY) == 0u32 { return HR_NOT_OVERLAY }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid { return HR_NOT_OVERLAY }
+    if !Wined3dExtHost.is_resource(sub.ov_target) {
+        guest_wr_i32(x_ptr, 0i32)
+        guest_wr_i32(y_ptr, 0i32)
+        return HR_INVISIBLE
+    }
+    guest_wr_i32(x_ptr, sub.ov_dst[0])
+    guest_wr_i32(y_ptr, sub.ov_dst[1])
+    S_OK
+}
+
+priv fn wined3d_texture_set_overlay_position_impl(
+    res: u64,
+    idx: u32,
+    x: i32,
+    y: i32,
+) -> i32 needs { Wined3dExtHost } {
+    let r = Wined3dExtHost.res_info(res)
+    if !r.valid || (r.usage & USAGE_OVERLAY) == 0u32 { return HR_NOT_OVERLAY }
+    let sub = Wined3dExtHost.res_sub_info(res, idx)
+    if !sub.valid { return HR_NOT_OVERLAY }
+    let a = sub.ov_dst[0]
+    let b = sub.ov_dst[1]
+    let c = sub.ov_dst[2]
+    let d = sub.ov_dst[3]
+    let nd: [i32; 4] = [x, y, wrap_add32_i(x, wrap_sub32_i(c, a)), wrap_add32_i(y, wrap_sub32_i(d, b))]
+    Wined3dExtHost.res_sub_set_overlay(res, idx, sub.ov_target, sub.ov_target_idx, sub.ov_src, nd)
+    S_OK
+}
