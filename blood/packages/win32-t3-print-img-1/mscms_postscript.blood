@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms/postscript.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mscms/ and ICC.1:1998-09 §§6.4.32-37, PS LR 3rd ed.).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` PostScript Level 2 CSA, CRD, and rendering intent generator
+/// (`GetPS2ColorRenderingIntent`, `GetPS2ColorRenderingDictionary`,
+/// `GetPS2ColorSpaceArray`, plus shared helpers for `InternalGetPS2*`).
+namespace win32_t3_print_img_1
+
+priv const PS_IDENTITY_TABLE: str = "[2 2 2 [<0000000000ff00ff0000ffff> <ff0000ff00ffffff00ffffff>]]"
+priv const CSA_A: u32 = 1u32
+priv const CSA_ABC: u32 = 2u32
+priv const CSA_DEF: u32 = 3u32
+priv const CSA_DEFG: u32 = 4u32
+priv const CSA_GRAY: u32 = 5u32
+priv const CSA_RGB: u32 = 6u32
+priv const CSA_CMYK: u32 = 7u32
+priv const CSA_LAB: u32 = 8u32
+
+priv const PS_INTENTS: [str; 4] = [
+    "/Perceptual"
+    "/RelativeColorimetric"
+    "/Saturation"
+    "/AbsoluteColorimetric"
+]
+priv const PS_INTENT_ABSOLUTE: u64 = 3u64
+
+priv const PS_NONNEGATIVE: str = "dup 0 lt { pop 0 } if"
+priv const PS_CLAMP: str = "dup 0 lt { pop 0 } if dup 1 gt { pop 1 } if"
+
+priv const SIG_DATA: u32 = 0x6461_7461u32 // 'data'
+priv const SIG_TEXT: u32 = 0x7465_7874u32 // 'text'
+priv const SIG_UI08: u32 = 0x7569_3038u32 // 'ui08'
+
+@derive(Copy, Eq)
+priv enum PsOperand {
+    Intent
+    Dictionary
+    Space(u32)
+}
+
+priv fn ps_operand_valid(op: PsOperand, space: u32) -> bool {
+    match op {
+        .Space(k) => match k {
+            CSA_A | CSA_GRAY => space == SPACE_GRAY
+            CSA_ABC | CSA_DEF => space == SPACE_RGB || space == SPACE_LAB
+            CSA_RGB => space == SPACE_RGB
+            CSA_LAB => space == SPACE_LAB
+            CSA_DEFG | CSA_CMYK => space == SPACE_CMYK
+            _ => false
+        }
+        _ => true
+    }
+}
+
+priv struct PsResource {
+    bytes: Vec<u8>
+    binary: bool
+}
+
+priv fn ps_resource_text(s: str) -> PsResource {
+    PsResource { bytes: std.bytes.of_str(s), binary: false }
+}
+
+priv fn ps_ascii85(data: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let rem = n - i
+        let clen = if rem < 4u64 { rem } else { 4u64 }
+        let b0 = data[i].to_u32()
+        let b1 = if clen > 1u64 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if clen > 2u64 { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3 = if clen > 3u64 { data[i + 3u64].to_u32() } else { 0u32 }
+        let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        if clen == 4u64 && word == 0u32 {
+            out.push(122u8) // 'z'
+            i += 4u64
+            continue
+        }
+        let d: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+        let v = word
+        let k: u64 = 5u64
+        while k > 0u64 {
+            k -= 1u64
+            d[k] = (33u32 + (v % 85u32)).to_u8()
+            v = v / 85u32
+        }
+        for j in 0u64..(clen + 1u64) {
+            out.push(d[j])
+        }
+        i += clen
+    }
+}
+
+priv fn ps_resource_stored(tag: [u8], allow_binary: bool) -> Result<PsResource, u32> {
+    if tag.len() < 8u64
+        || tag[4u64] != 0u8 || tag[5u64] != 0u8 || tag[6u64] != 0u8 || tag[7u64] != 0u8
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let sig = std.bytes.load_u32_be(tag, 0u64)
+    let binary = false
+    let start: u64 = 8u64
+    if sig == SIG_DATA {
+        let .Some(flag) = read_be_u32(tag, 8u64) else { return .Err(ERROR_INVALID_PROFILE) }
+        if flag != 0u32 && flag != 1u32 { return .Err(ERROR_INVALID_PROFILE) }
+        binary = flag == 1u32
+        start = 12u64
+    } else if sig == SIG_TEXT {
+        binary = false
+        start = 8u64
+    } else if sig == SIG_UI08 {
+        binary = true
+        start = 8u64
+    } else {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    if !binary {
+        if tag.len() <= start + 1u64 || tag[tag.len() - 1u64] != 0u8 {
+            return .Err(ERROR_INVALID_PROFILE)
+        }
+        let end = tag.len() - 1u64
+        let out: Vec<u8> = Vec.with_capacity(end - start)
+        for i in start..end {
+            let b = tag[i]
+            if b == 0u8 || b >= 128u8 { return .Err(ERROR_INVALID_PROFILE) }
+            out.push(b)
+        }
+        return .Ok(PsResource { bytes: move out, binary: false })
+    }
+    if tag.len() <= start { return .Err(ERROR_INVALID_PROFILE) }
+    let payload = bytes_subvec(tag, start, tag.len())
+    if allow_binary {
+        return .Ok(PsResource { bytes: move payload, binary: true })
+    }
+    let out: Vec<u8> = std.bytes.of_str("currentfile /ASCII85Decode filter cvx exec\n")
+    ps_ascii85(payload.view_of(), mut out)
+    out.push(126u8) // '~'
+    out.push(62u8)  // '>'
+    out.push(10u8)  // '\n'
+    .Ok(PsResource { bytes: move out, binary: false })
+}
+
+priv fn ps_number(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, v, 12u8)
+    let end = s.len()
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+        s = str_slice_copy(s, 0u64, end)
+    }
+    if s.is_empty() || s == "-0" { "0" } else { s }
+}
+
+priv fn ps_array(vals: [f64]) -> str {
+    let s = "["
+    for i in 0u64..vals.len() {
+        if i > 0u64 { s.push(" ") }
+        s.push(ps_number(vals[i]))
+    }
+    s.push("]")
+    s
+}
+
+priv fn ps_matrix(m: [f64; 9]) -> str {
+    // Column-major order for PostScript matrices.
+    let v: Vec<f64> = Vec.with_capacity(9u64)
+    v.push(m[0u64]); v.push(m[3u64]); v.push(m[6u64])
+    v.push(m[1u64]); v.push(m[4u64]); v.push(m[7u64])
+    v.push(m[2u64]); v.push(m[5u64]); v.push(m[8u64])
+    ps_array(v.view_of())
+}
+
+priv fn ps_ranges(m: [f64; 9]) -> str {
+    let v: Vec<f64> = Vec.with_capacity(6u64)
+    for r in 0u64..3u64 {
+        let mn = 0.0f64
+        let mx = 0.0f64
+        for c in 0u64..3u64 {
+            let x = m[r * 3u64 + c]
+            if x < 0.0f64 { mn += x }
+            if x > 0.0f64 { mx += x }
+        }
+        if mx < 1.0f64 { mx = 1.0f64 }
+        v.push(mn)
+        v.push(mx)
+    }
+    ps_array(v.view_of())
+}
+
+priv fn ps_push_hex_u16_lower(mut s: str, v: u16) {
+    let digits = "0123456789abcdef"
+    let d0 = digits.byte(((v >> 12) & 0xFu16).to_u64())
+    let d1 = digits.byte(((v >> 8) & 0xFu16).to_u64())
+    let d2 = digits.byte(((v >> 4) & 0xFu16).to_u64())
+    let d3 = digits.byte((v & 0xFu16).to_u64())
+    if d0 < 128u8 { std.text.push_byte(mut s, d0) }
+    if d1 < 128u8 { std.text.push_byte(mut s, d1) }
+    if d2 < 128u8 { std.text.push_byte(mut s, d2) }
+    if d3 < 128u8 { std.text.push_byte(mut s, d3) }
+}
+
+priv fn ps_sampled_curve(samples: [f64], inverse: bool) -> str {
+    let span: u64 = 16384u64
+    let n = samples.len() - 1u64
+    let table = "["
+    let start: u64 = 0u64
+    while start < n {
+        table.push("<")
+        let end = if start + span < n { start + span } else { n }
+        for i in start..=end {
+            ps_push_hex_u16_lower(mut table, quant_u16(samples[i]))
+        }
+        table.push(">")
+        start += span
+    }
+    table.push("]")
+    let pair = "dup 16384 idiv 3 -1 roll exch get exch 16384 mod 2 mul 4 getinterval"
+    let unpack = "dup 0 get 256 mul 1 index 1 get add exch dup 2 get 256 mul exch 3 get add"
+    if !inverse {
+        let nm1 = n - 1u64
+        return "$n mul dup floor cvi dup $n ge { pop $nm1 } if dup 3 1 roll sub exch $table exch $pair $unpack 1 index sub 3 -1 roll mul add 65535 div"
+    }
+    let first = quant_u16(samples[0u64])
+    let last = quant_u16(samples[n])
+    let p: u64 = 1u64
+    let turns: u64 = 0u64
+    while p < n {
+        p = p << 1
+        turns += 1u64
+    }
+    "65535 mul dup $first le { pop 0 } { dup $last gt { pop 1 } { $table 0 $n $turns { 2 copy add 2 idiv 3 index 1 index $pair dup 0 get 256 mul exch 1 get add 5 index lt { 3 -1 roll pop exch } { exch pop } ifelse } repeat pop dup 4 1 roll $pair $unpack 1 index sub 3 1 roll sub exch div add $n div } ifelse } ifelse"
+}
+
+priv fn ps_transfer_body(curve: ToneCurve, inverse: bool) -> str {
+    let body = match curve {
+        .Identity => ""
+        .Gamma(g) => {
+            let pw = ps_number(if inverse { 1.0f64 / g } else { g })
+            "$pw exp"
+        }
+        .Lut(values) => ps_sampled_curve(values.view_of(), inverse)
+        .Parametric { func_type, g, a, b, c, d, e, f } => {
+            let pw = ps_number(if inverse { 1.0f64 / g } else { g })
+            if func_type == 0u16 {
+                "$pw exp"
+            } else {
+                let offset = if func_type == 2u16 { c } else { e }
+                let split = if func_type <= 2u16 { (0.0f64 - b) / a } else { d }
+                let slope = if func_type <= 2u16 { 0.0f64 } else { c }
+                let low = ""
+                let high = ""
+                let breakpoint = 0.0f64
+                if inverse {
+                    low = if slope == 0.0f64 {
+                        "pop 0"
+                    } else {
+                        "${ps_number(f)} sub ${ps_number(slope)} div"
+                    }
+                    high = "${ps_number(offset)} sub $PS_NONNEGATIVE $pw exp ${ps_number(b)} sub ${ps_number(a)} div"
+                    breakpoint = tone_curve_eval(
+                        ToneCurve.Parametric { func_type, g, a, b, c, d, e, f },
+                        split,
+                    )
+                } else {
+                    low = "${ps_number(slope)} mul ${ps_number(f)} add"
+                    high = "${ps_number(a)} mul ${ps_number(b)} add $PS_NONNEGATIVE $pw exp ${ps_number(offset)} add"
+                    breakpoint = split
+                }
+                let cmp = if inverse && slope == 0.0f64 { "le" } else { "lt" }
+                "dup ${ps_number(breakpoint)} $cmp { $low } { $high } ifelse $PS_CLAMP"
+            }
+        }
+    }
+    "$PS_CLAMP $body"
+}
+
+priv fn ps_transfer(curve: ToneCurve, inverse: bool) -> str {
+    "{ ${ps_transfer_body(curve, inverse)} } bind"
+}
+
+priv fn ps_channels(model: ParsedColorModel, inverse: bool) -> Result<str, u32> {
+    let .Some(cr) = model.trc_r else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(cg) = model.trc_g else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(cb) = model.trc_b else { return .Err(ERROR_INVALID_PROFILE) }
+    let sr = ps_transfer(cr, inverse)
+    let sg = ps_transfer(cg, inverse)
+    let sb = ps_transfer(cb, inverse)
+    .Ok("[$sr $sg $sb ]")
+}
+
+priv fn ps_white(tags: IccTags, data: [u8], intent: u64) -> Result<[f64; 3], u32> {
+    if intent != PS_INTENT_ABSOLUTE { return .Ok(D50_WHITE) }
+    let .Some(xyz) = icc_tags_xyz(tags, data, SIG_WTPT) else { return .Err(ERROR_INVALID_PROFILE) }
+    if xyz[0u64] <= 0.0f64 || xyz[1u64] <= 0.0f64 || xyz[2u64] <= 0.0f64 {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    .Ok([xyz[0u64] / xyz[1u64], 1.0f64, xyz[2u64] / xyz[1u64]])
+}
+
+priv fn ps_scaled_matrix(model: ParsedColorModel, white: [f64; 3]) -> [f64; 9] {
+    let m = model.to_xyz
+    for i in 0u64..3u64 {
+        let f = white[i] / D50_WHITE[i]
+        m[i * 3u64] *= f
+        m[i * 3u64 + 1u64] *= f
+        m[i * 3u64 + 2u64] *= f
+    }
+    m
+}
+
+priv fn ps_transform_pqr(intent: u64) -> str {
+    let out = "["
+    for idx in 3u64..6u64 {
+        out.push("{ ")
+        if intent != PS_INTENT_ABSOLUTE {
+            out.push("2 index $idx get mul 4 index $idx get div ")
+        }
+        out.push("5 1 roll pop pop pop pop } bind ")
+    }
+    out.push("]")
+    out
+}
+
+priv fn ps_white_vec3(w: [f64; 3]) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(3u64)
+    v.push(w[0u64]); v.push(w[1u64]); v.push(w[2u64])
+    v
+}
+
+priv fn ps_white_limits(w: [f64; 3]) -> str {
+    let v: Vec<f64> = Vec.with_capacity(6u64)
+    for i in 0u64..3u64 {
+        v.push(0.0f64)
+        v.push(if w[i] > 1.0f64 { w[i] } else { 1.0f64 })
+    }
+    ps_array(v.view_of())
+}
+
+priv fn ps_dictionary(tags: IccTags, data: [u8], intent: u64) -> Result<PsResource, u32> {
+    if tags.header.ph_data_color_space != SPACE_RGB || tags.header.ph_connection_space != SPACE_XYZ {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(model) = icc_tags_rgb(tags, data) else { return .Err(ERROR_INVALID_PROFILE) }
+    let white = match ps_white(tags, data, intent) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let .Some(xyz_to_rgb) = invert_3x3(ps_scaled_matrix(model, white)) else {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let enc = match ps_channels(model, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let cr = ps_white_limits(white)
+    let wv = ps_white_vec3(white)
+    let ws = ps_array(wv.view_of())
+    let tpqr = ps_transform_pqr(intent)
+    let mat = ps_matrix(xyz_to_rgb)
+    let iname = PS_INTENTS[intent]
+    .Ok(ps_resource_text(
+        "<< /ColorRenderingType 1 /RenderingIntent $iname /WhitePoint $ws /RangePQR $cr /TransformPQR $tpqr /RangeLMN $cr /MatrixABC $mat /EncodeABC $enc >>"
+    ))
+}
+
+priv fn ps_space_array(tags: IccTags, data: [u8], intent: u64, kind: u32) -> Result<PsResource, u32> {
+    if tags.header.ph_connection_space != SPACE_XYZ { return .Err(ERROR_NOT_SUPPORTED) }
+    let white = match ps_white(tags, data, intent) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let wv = ps_white_vec3(white)
+    let ws = ps_array(wv.view_of())
+    if kind == CSA_A || kind == CSA_GRAY {
+        let .Some(curve) = icc_tags_curve(tags, data, SIG_KTRC) else { return .Err(ERROR_INVALID_PROFILE) }
+        let dec = ps_transfer(curve, false)
+        return .Ok(ps_resource_text("[/CIEBasedA << /WhitePoint $ws /MatrixA $ws /DecodeA $dec >>]"))
+    }
+    if tags.header.ph_data_color_space != SPACE_RGB { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Some(model) = icc_tags_rgb(tags, data) else { return .Err(ERROR_INVALID_PROFILE) }
+    let dec = match ps_channels(model, false) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let sm = ps_scaled_matrix(model, white)
+    let fields = "/WhitePoint $ws /DecodeABC $dec /MatrixABC ${ps_matrix(sm)} /RangeLMN ${ps_ranges(sm)}"
+    let abc = "[/CIEBasedABC << $fields >>]"
+    let def = "[/CIEBasedDEF << /Table $PS_IDENTITY_TABLE $fields >>]"
+    if kind == CSA_ABC { return .Ok(ps_resource_text(abc)) }
+    if kind == CSA_DEF { return .Ok(ps_resource_text(def)) }
+    if kind == CSA_RGB {
+        return .Ok(ps_resource_text(
+            "/CIEBasedDEF /ColorSpaceFamily resourcestatus { pop pop $def } { $abc } ifelse"
+        ))
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn ps_bytes_starts_with(data: [u8], prefix: str) -> bool {
+    let pb = std.bytes.of_str(prefix)
+    bytes_slice_eq(data, 0u64, pb.view_of())
+}
+
+priv fn ps_build(
+    tags: IccTags,
+    data: [u8],
+    intent: u64,
+    op: PsOperand,
+    allow_binary: bool,
+) -> Result<PsResource, u32> {
+    if !ps_operand_valid(op, tags.header.ph_data_color_space) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let embedded: Option<Vec<u8>> = match op {
+        .Intent => if tags.header.ph_rendering_intent.to_u64() == intent {
+            icc_tags_get(tags, data, SIG_PS2I)
+        } else {
+            .None
+        }
+        .Space(_) => icc_tags_get(tags, data, SIG_PS2S)
+        .Dictionary => icc_tags_get(tags, data, SIG_PSD0 + intent.to_u32())
+    }
+    if embedded is .Some(tag) {
+        if tag.len() > MAX_ICC_BYTES { return .Err(ERROR_NOT_SUPPORTED) }
+        let stored = match ps_resource_stored(tag.view_of(), allow_binary) {
+            .Ok(r) => move r
+            .Err(e) => return .Err(e)
+        }
+        let mismatch = match op {
+            .Space(CSA_ABC | CSA_LAB) => ps_bytes_starts_with(stored.bytes.view_of(), "[/CIEBasedDEF ")
+            .Space(CSA_DEF) => ps_bytes_starts_with(stored.bytes.view_of(), "[/CIEBasedABC ")
+            _ => false
+        }
+        if !mismatch { return .Ok(move stored) }
+    }
+    let lut_base: u32 = match op {
+        .Intent => return .Ok(ps_resource_text(PS_INTENTS[intent]))
+        .Space(_) => SIG_A2B0
+        .Dictionary => SIG_B2A0
+    }
+    let idx: u32 = if intent == PS_INTENT_ABSOLUTE { 1u32 } else { intent.to_u32() }
+    let lut_tag: Option<Vec<u8>> = match icc_tags_get(tags, data, lut_base + idx) {
+        .Some(t) => .Some(move t)
+        .None => icc_tags_get(tags, data, lut_base)
+    }
+    if lut_tag is .Some(lt) {
+        return ps_lut_generate(tags, data, lt.view_of(), intent, op)
+    }
+    match op {
+        .Dictionary => ps_dictionary(tags, data, intent)
+        .Space(kind) => ps_space_array(tags, data, intent, kind)
+        .Intent => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn ps_request_profile_bytes(
+    data: [u8],
+    intent: u32,
+    op: PsOperand,
+    output_va: u64,
+    size_va: u64,
+    binary_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let has_binary = match op {
+        .Intent => false
+        _ => true
+    }
+    if intent >= 4u32
+        || !guest_buffer_ok(size_va, 4u64, true)
+        || (output_va != 0u64 && !guest_buffer_ok(size_va, 4u64, false))
+        || (has_binary && (!guest_buffer_ok(binary_va, 4u64, true) || !guest_buffer_ok(binary_va, 4u64, false)))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let allow_binary = has_binary && port_guest_mem.GuestMemSys.rd_u32(binary_va) != 0u32
+    let .Some(tags) = icc_tags_parse(data) else { return fail_bool(ERROR_INVALID_PROFILE) }
+    let res = match ps_build(tags, data, intent.to_u64(), op, allow_binary) {
+        .Ok(r) => move r
+        .Err(err) => return fail_bool(err)
+    }
+    if res.bytes.len() > std.u32.MAX.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let required = res.bytes.len().to_u32()
+    if output_va != 0u64 {
+        let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+        if cap < required {
+            let _ = guest_wr_u32(size_va, required)
+            return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if !guest_buffer_ok(output_va, res.bytes.len(), true) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        guest_write_bytes(output_va, res.bytes.view_of())
+    }
+    let _ = guest_wr_u32(size_va, required)
+    if has_binary {
+        let _ = guest_wr_u32(binary_va, if res.binary { 1u32 } else { 0u32 })
+    }
+    TRUE_VAL
+}
+
+priv fn op_ps2_request(
+    state: PrintImgState,
+    handle: u64,
+    intent: u32,
+    op: PsOperand,
+    output_va: u64,
+    size_va: u64,
+    binary_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let has_binary = match op {
+        .Intent => false
+        _ => true
+    }
+    if intent >= 4u32
+        || !guest_buffer_ok(size_va, 4u64, true)
+        || (output_va != 0u64 && !guest_buffer_ok(size_va, 4u64, false))
+        || (has_binary && (!guest_buffer_ok(binary_va, 4u64, true) || !guest_buffer_ok(binary_va, 4u64, false)))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pobj) = state.mscms.profiles.get_view(handle) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    ps_request_profile_bytes(pobj.data.view_of(), intent, op, output_va, size_va, binary_va)
+}

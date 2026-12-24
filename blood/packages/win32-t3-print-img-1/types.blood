@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{compstui,icmui,localspl,mscms,printui,
+// prntvpt,spoolss,sti,windowscodecsext,xpsprint,xpssvcs}.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/*).
+// Copyright (C) 2002-2026 the Wine project authors.
+
+/// Band constants, canonical DLL names, internal COM vtable and callback token
+/// layout, Win32/HRESULT status codes, GUIDs, `SpoolerOp`/`WinprintOp`, and
+/// `Win64Args` for `win32_t3_print_img_1` (slot `0x91`).
+namespace win32_t3_print_img_1
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0x91, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9100_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9200_0000u64
+
+pub const EXPORT_COUNT: u64 = 398u64
+pub const NAMED_EXPORT_COUNT: u64 = 396u64
+pub const ORDINAL_ONLY_COUNT: u64 = 2u64
+pub const FIXED_ORDINAL_COUNT: u64 = 5u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and callback dispatch tokens (stride `16`).
+pub const CALLBACK_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const CALLBACK_COUNT: u64 = 148u64
+pub const CALLBACK_END: u64 = CALLBACK_BASE + (CALLBACK_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL names (11 DLLs; none currently in port-runner BUILTIN_DLL_NAMES)
+// ---------------------------------------------------------------------------
+
+pub const COMPSTUI_DLL: str = "compstui.dll"
+pub const ICMUI_DLL: str = "icmui.dll"
+pub const LOCALSPL_DLL: str = "localspl.dll"
+pub const MSCMS_DLL: str = "mscms.dll"
+pub const PRINTUI_DLL: str = "printui.dll"
+pub const PRNTVPT_DLL: str = "prntvpt.dll"
+pub const SPOOLSS_DLL: str = "spoolss.dll"
+pub const STI_DLL: str = "sti.dll"
+pub const WINDOWSCODECSEXT_DLL: str = "windowscodecsext.dll"
+pub const XPSPRINT_DLL: str = "xpsprint.dll"
+pub const XPSSVCS_DLL: str = "xpssvcs.dll"
+
+pub const DLL_COUNT: u64 = 11u64
+
+/// Sorted list of all 11 canonical DLL names owned by this package.
+pub const PACKAGE_DLL_NAMES: [str; 11] = [
+    "compstui.dll"
+    "icmui.dll"
+    "localspl.dll"
+    "mscms.dll"
+    "printui.dll"
+    "prntvpt.dll"
+    "spoolss.dll"
+    "sti.dll"
+    "windowscodecsext.dll"
+    "xpsprint.dll"
+    "xpssvcs.dll"
+]
+
+// ---------------------------------------------------------------------------
+// Internal callback & COM vtable token offsets (relative to CALLBACK_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const CB_CPSUI_SLOT: u64 = 0u64             // 1 slot: compstui pfnComPropSheet
+priv const VT_STI_MAIN_BASE: u64 = 1u64          // 18 slots: IStillImageW
+priv const VT_STI_MAIN_SLOTS: u64 = 18u64
+priv const VT_STI_UNK_BASE: u64 = 19u64          // 3 slots: inner non-delegating IUnknown
+priv const VT_STI_UNK_SLOTS: u64 = 3u64
+priv const VT_STI_CF_BASE: u64 = 22u64           // 5 slots: IClassFactory (CLSID_Sti)
+priv const VT_STI_CF_SLOTS: u64 = 5u64
+priv const VT_XPS_JOB_BASE: u64 = 27u64          // 5 slots: IXpsPrintJob
+priv const VT_XPS_JOB_SLOTS: u64 = 5u64
+priv const VT_XPS_STREAM_BASE: u64 = 32u64       // 6 slots: IXpsPrintJobStream
+priv const VT_XPS_STREAM_SLOTS: u64 = 6u64
+priv const VT_XPS_TARGET_BASE: u64 = 38u64       // 6 slots: IXpsDocumentPackageTarget
+priv const VT_XPS_TARGET_SLOTS: u64 = 6u64
+priv const CB_LOCALMON_BASE: u64 = 44u64         // 10 slots: localmon callbacks
+priv const CB_LOCALMON_SLOTS: u64 = 10u64
+priv const CB_PROVIDOR_BASE: u64 = 54u64         // 85 slots: PRINTPROVIDOR (56, 80..82 null)
+priv const CB_PROVIDOR_SLOTS: u64 = 85u64
+priv const CB_WINSPOOL_TBL_BASE: u64 = 139u64    // 9 slots: SplInitializeWinSpoolDrv
+priv const CB_WINSPOOL_TBL_SLOTS: u64 = 9u64
+
+priv const VTBL_PAGE_BYTES: u64 = 0x4000u64      // 16 KiB sealed PROT_READ page
+priv const MONITOR_SIZE_BYTES: u32 = 136u32      // 17 * 8
+priv const MONITOREX_SIZE_BYTES: u64 = 144u64    // 4 + 4 pad + 136
+priv const PRINTPROVIDOR_SIZE_BYTES: u64 = 680u64 // 85 * 8
+
+// ---------------------------------------------------------------------------
+// Standard BOOL, HRESULT & Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const TRUE_VAL: i32 = win32_abi_core.TRUE
+pub const FALSE_VAL: i32 = win32_abi_core.FALSE
+pub const INVALID_HANDLE_VAL: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+pub const STG_E_UNIMPLEMENTEDFUNCTION: i32 = -0x7FFC_FF04 // 0x8003_00FC
+pub const RPC_E_CHANGED_MODE: i32 = -0x7FFE_FEFA // 0x8001_0106
+pub const E_ARITHMETIC_OVERFLOW: i32 = -0x7FF8_FDEA // 0x8007_0216
+pub const HR_INVALID_PROFILE: i32 = -0x7FF8_F825 // 0x8007_07DB
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_PRINT_CANCELLED: u32 = 63u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_LEVEL: u32 = 124u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346u32
+pub const ERROR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+pub const ERROR_UNKNOWN_PORT: u32 = 1796u32
+pub const ERROR_INVALID_PRINTER_NAME: u32 = 1801u32
+pub const ERROR_INVALID_PROFILE: u32 = 2011u32
+pub const ERROR_NOT_ASSOCIATED: u32 = 2015u32
+pub const ERROR_PROFILE_NOT_FOUND: u32 = 2016u32
+pub const ERROR_INVALID_TRANSFORM: u32 = 2020u32
+
+// Predefined registry root handles & constants
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_DWORD: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Verified GUIDs (sti.h, xpsprint.h, xpsobjectmodel_1.idl, objidl.idl, wincodec.idl)
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASS_FACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISEQUENTIAL_STREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0C73_3A30u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8] }
+pub const IID_IWIC_IMAGING_FACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0xEC5E_C8A9u32, data2: 0xC395u16, data3: 0x4314u16, data4: [0x9Cu8, 0x77u8, 0x54u8, 0xD7u8, 0xA9u8, 0x35u8, 0xFFu8, 0x70u8] }
+pub const CLSID_STI: port_bytes.Guid = port_bytes.Guid { data1: 0xB323_F8E0u32, data2: 0x2E68u16, data3: 0x11D0u16, data4: [0x90u8, 0xEAu8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0xF8u8, 0x6Cu8] }
+pub const IID_ISTILL_IMAGE_W: port_bytes.Guid = port_bytes.Guid { data1: 0x641B_D880u32, data2: 0x2DC8u16, data3: 0x11D0u16, data4: [0x90u8, 0xEAu8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0xF8u8, 0x6Cu8] }
+pub const IID_ISTILL_IMAGE_A: port_bytes.Guid = port_bytes.Guid { data1: 0xA7B1_F740u32, data2: 0x1D7Fu16, data3: 0x11D1u16, data4: [0xACu8, 0xA9u8, 0x00u8, 0xA0u8, 0x24u8, 0x38u8, 0xADu8, 0x48u8] }
+pub const IID_IXPS_PRINT_JOB: port_bytes.Guid = port_bytes.Guid { data1: 0x5AB8_9B06u32, data2: 0x8194u16, data3: 0x425Fu16, data4: [0xABu8, 0x3Bu8, 0xD7u8, 0xA9u8, 0x6Eu8, 0x35u8, 0x01u8, 0x61u8] }
+pub const IID_IXPS_PRINT_JOB_STREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x7A77_DC5Fu32, data2: 0x45D6u16, data3: 0x4DFFu16, data4: [0x93u8, 0x07u8, 0xD8u8, 0xCBu8, 0x84u8, 0x63u8, 0x47u8, 0xCAu8] }
+pub const IID_IXPS_DOCUMENT_PACKAGE_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x3B0B_6D38u32, data2: 0x53ADu16, data3: 0x41DAu16, data4: [0xB2u8, 0x12u8, 0xD3u8, 0x76u8, 0x37u8, 0xA6u8, 0x71u8, 0x4Eu8] }
+
+// ---------------------------------------------------------------------------
+// Public errors, data exports, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct PrintImgDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Breakdown returned by `register_exports_detailed`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub named_added: u64 = 0u64
+    pub ordinal_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+pub fn RegisterStats.total_added(s: RegisterStats) -> u64 {
+    s.named_added + s.ordinal_added
+}
+
+/// Win64 integer/pointer arguments (40 bytes; zero exports in slice `0x91`
+/// pass or return floating-point values in XMM registers).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Delegated `winspool_drv.dll` (80 ops) and `winprint.dll` (6 ops) enums
+// ---------------------------------------------------------------------------
+
+/// Operations routed to `winspool_drv.dll` (slice `0x92` / `win32-system-misc`).
+/// Arguments follow the exact Win64 x64 ABI of the named `winspool.drv` export.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpoolerOp {
+    AbortPrinter
+    AddFormW
+    AddJobW
+    AddMonitorW
+    AddPerMachineConnectionW
+    AddPortExW
+    AddPortW
+    AddPrintProcessorW
+    AddPrintProvidorW
+    AddPrinterConnectionW
+    AddPrinterDriverExW
+    AddPrinterDriverW
+    AddPrinterW
+    ClosePrinter
+    ClusterSplClose
+    ClusterSplIsAlive
+    ClusterSplOpen
+    ConfigurePortW
+    CreatePrinterIC
+    DeleteFormW
+    DeleteMonitorW
+    DeletePerMachineConnectionW
+    DeletePortW
+    DeletePrintProcessorW
+    DeletePrintProvidorW
+    DeletePrinter
+    DeletePrinterConnectionW
+    DeletePrinterDataExW
+    DeletePrinterDriverExW
+    DeletePrinterDriverW
+    DeletePrinterIC
+    DeviceCapabilitiesW
+    DocumentPropertiesW
+    EndDocPrinter
+    EndPagePrinter
+    EnumFormsW
+    EnumJobsW
+    EnumMonitorsW
+    EnumPerMachineConnectionsW
+    EnumPortsW
+    EnumPrintProcessorDatatypesW
+    EnumPrintProcessorsW
+    EnumPrinterDataExW
+    EnumPrinterDataW
+    EnumPrinterDriversW
+    EnumPrinterKeyW
+    EnumPrintersW
+    FindClosePrinterChangeNotification
+    FindFirstPrinterChangeNotification
+    FindNextPrinterChangeNotification
+    ForceUnloadDriver
+    GetFormW
+    GetJobW
+    GetPrintProcessorDirectoryW
+    GetPrinterDataExW
+    GetPrinterDataW
+    GetPrinterDriverDirectoryW
+    GetPrinterDriverW
+    GetPrinterW
+    IsValidDevmodeW
+    LoadPrinterDriver
+    OpenPrinterW
+    PlayGdiScriptOnPrinterIC
+    PrinterMessageBoxW
+    ReadPrinter
+    RefCntLoadDriver
+    RefCntUnloadDriver
+    ResetPrinterW
+    ScheduleJob
+    SeekPrinter
+    SendRecvBidiData
+    SetAllocFailCount
+    SetDefaultPrinterW
+    SetFormW
+    SetJobW
+    SetPortW
+    SetPrinterDataExW
+    SetPrinterDataW
+    SetPrinterW
+    SplReadPrinter
+    SpoolerDevQueryPrintW
+    SpoolerInit
+    SpoolerPrinterEvent
+    StartDocPrinterW
+    StartPagePrinter
+    WaitForPrinterChange
+    WritePrinter
+    XcvDataW
+}
+
+/// Operations routed to `winprint.dll` (slice `0x92`).
+@derive(Copy, Eq, Hash, Show)
+pub enum WinprintOp {
+    OpenPrintProcessor
+    ClosePrintProcessor
+    ControlPrintProcessor
+    EnumPrintProcessorDatatypesW
+    GetPrintProcessorCapabilities
+    PrintDocumentOnPrintProcessor
+}

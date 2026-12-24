@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{icmui,windowscodecsext,xpssvcs}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/{icmui,windowscodecsext,xpssvcs}/).
+// Copyright 2013 Austin English, Copyright (C) 2024 Mohamad Al-Jaf, and the
+// Wine project authors.
+
+/// `icmui.dll` (2 exports), `windowscodecsext.dll` (3 exports), and
+/// `xpssvcs.dll` (9 exports).
+namespace win32_t3_print_img_1
+
+// ---------------------------------------------------------------------------
+// icmui.dll (`SetupColorMatchingA`, `SetupColorMatchingW`)
+// ---------------------------------------------------------------------------
+
+priv const COLOR_MATCH_VERSION: u32 = 0x0200u32
+priv const COLORMATCHSETUP_SIZE: u32 = 136u32
+priv const CMS_USEHOOK: u32 = 0x0000_0080u32
+priv const CMS_USEAPPLYCALLBACK: u32 = 0x0000_0100u32
+
+priv fn op_setup_color_matching(cms_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if cms_va == 0u64 || !valid_range(cms_va, 136u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let dw_size = port_guest_mem.GuestMemSys.rd_u32(cms_va + 0u64)
+    let dw_version = port_guest_mem.GuestMemSys.rd_u32(cms_va + 4u64)
+    let dw_flags = port_guest_mem.GuestMemSys.rd_u32(cms_va + 8u64)
+    let p_monitor = port_guest_mem.GuestMemSys.rd_u64(cms_va + 56u64)
+    let cc_monitor = port_guest_mem.GuestMemSys.rd_u32(cms_va + 64u64)
+    let p_printer = port_guest_mem.GuestMemSys.rd_u64(cms_va + 72u64)
+    let cc_printer = port_guest_mem.GuestMemSys.rd_u32(cms_va + 80u64)
+    let p_target = port_guest_mem.GuestMemSys.rd_u64(cms_va + 88u64)
+    let cc_target = port_guest_mem.GuestMemSys.rd_u32(cms_va + 96u64)
+    let lpfn_hook = port_guest_mem.GuestMemSys.rd_u64(cms_va + 104u64)
+    let lpfn_apply = port_guest_mem.GuestMemSys.rd_u64(cms_va + 120u64)
+
+    if dw_size != COLORMATCHSETUP_SIZE || dw_version != COLOR_MATCH_VERSION {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (dw_flags & CMS_USEHOOK) != 0u32 && lpfn_hook == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (dw_flags & CMS_USEAPPLYCALLBACK) != 0u32 && lpfn_apply == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (cc_monitor > 0u32 && p_monitor == 0u64)
+        || (cc_printer > 0u32 && p_printer == 0u64)
+        || (cc_target > 0u32 && p_target == 0u64)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    // Interactive color matching dialog is unsupported in headless/native runtime.
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// windowscodecsext.dll (3 exports)
+// ---------------------------------------------------------------------------
+
+priv const IWICIMAGINGFACTORY_CREATE_COLOR_TRANSFORMER: u64 = 16u64
+priv const IWICCOLORTRANSFORM_INITIALIZE: u64 = 8u64
+
+priv fn op_wicext_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn op_wic_create_color_transform_proxy(pp_ct: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if pp_ct == 0u64 { return E_INVALIDARG }
+    write_null_out(pp_ct)
+    let (hr, factory) = PrintImgHost.wic_create_imaging_factory(IID_IWIC_IMAGING_FACTORY)
+    if hr < 0i32 || factory == 0u64 {
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let args: Vec<u64> = [pp_ct]
+    let hr2 = match PrintImgHost.com_call_slot(
+        factory,
+        IWICIMAGINGFACTORY_CREATE_COLOR_TRANSFORMER,
+        args.view_of(),
+    ) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_FAIL
+    }
+    com_release_ext(factory)
+    hr2
+}
+
+priv fn op_iwic_color_transform_initialize_proxy(
+    iface: u64,
+    p_bitmap_source: u64,
+    p_ctx_source: u64,
+    p_ctx_dest: u64,
+    pixel_fmt_dest: u64,
+) -> i32 needs { PrintImgHost } {
+    if iface == 0u64 { return E_INVALIDARG }
+    let args: Vec<u64> = [p_bitmap_source, p_ctx_source, p_ctx_dest, pixel_fmt_dest]
+    match PrintImgHost.com_call_slot(iface, IWICCOLORTRANSFORM_INITIALIZE, args.view_of()) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xpssvcs.dll (9 exports)
+// ---------------------------------------------------------------------------
+
+priv fn op_xpssvcs_not_impl() -> i32 {
+    E_NOTIMPL
+}
+
+priv fn op_xpssvcs_dd_log_helper() -> i32 {
+    S_OK
+}

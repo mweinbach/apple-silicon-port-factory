@@ -1,0 +1,1398 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms.rs and
+// crates/win32-rt/src/misc/mscms/{channels,spool}.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/mscms/).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// Core `mscms.dll` exports (57 exports from `mscms.rs`), WCS packed-channel
+/// conversions (`WcsCheckColors`, `WcsTranslateColors`), and Point-and-Print
+/// spooler callbacks (`GenerateCopyFilePaths`, `SpoolerCopyFileEvent`).
+namespace win32_t3_print_img_1
+
+priv const WCS_ALWAYS: u32 = 0x0020_0000u32
+priv const COLOR_BYTE: u32 = 1u32
+priv const COLOR_WORD: u32 = 2u32
+priv const COLOR_FLOAT: u32 = 3u32
+priv const COLOR_FIXED: u32 = 4u32
+priv const COLOR_PACKED: u32 = 5u32
+priv const COLOR_XR: u32 = 6u32
+priv const COLOR_HALF: u32 = 7u32
+
+priv const CMM_WIN_VERSION: u32 = 0u32
+priv const CMM_IDENT: u32 = 1u32
+priv const CMM_DRIVER_VERSION: u32 = 2u32
+priv const CMM_DLL_VERSION: u32 = 3u32
+priv const CMM_VERSION: u32 = 4u32
+priv const CMM_DESCRIPTION: u32 = 5u32
+
+priv const SPOOL_CLIENT: u32 = 1u32
+priv const SPOOL_SERVER: u32 = 2u32
+priv const SPLCLIENT_INFO_1_SIZE: u64 = 40u64
+
+@derive(Copy, Eq)
+priv struct ColorUnion {
+    w0: u16
+    w1: u16
+    w2: u16
+    w3: u16
+}
+
+priv struct EnumFilter {
+    fields: u32
+    device_name: Option<str>
+    cmm_type: u32
+    class: u32
+    data_space: u32
+    conn_space: u32
+    sig: u32
+    platform: u32
+    flags: u32
+    manufacturer: u32
+    model: u32
+    attr0: u32
+    attr1: u32
+    intent: u32
+    creator: u32
+    device_class: u32
+}
+
+// ---------------------------------------------------------------------------
+// Pixel & COLOR format converters
+// ---------------------------------------------------------------------------
+
+priv fn bmformat_bpp(fmt: u32) -> Option<u64> {
+    match fmt {
+        BM_GRAY => .Some(1u64)
+        BM_X555RGB | BM_565RGB | BM_16B_GRAY => .Some(2u64)
+        BM_RGBTRIPLETS | BM_BGRTRIPLETS => .Some(3u64)
+        BM_XRGBQUADS | BM_XBGRQUADS | BM_10B_RGB | BM_CMYKQUADS | BM_KYMCQUADS
+        | BM_R10G10B10A2 => .Some(4u64)
+        BM_16B_RGB => .Some(6u64)
+        BM_R16G16B16A16_FLOAT => .Some(8u64)
+        BM_32B_SCRGB => .Some(12u64)
+        BM_32B_SCARGB => .Some(16u64)
+        _ => .None
+    }
+}
+
+priv fn read_bm_pixel(ptr: u64, fmt: u32) -> ([f64; 3], f64, bool) needs {
+    port_guest_mem.GuestMemSys
+} {
+    match fmt {
+        BM_RGBTRIPLETS | BM_XRGBQUADS => {
+            let b = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            let g = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
+            let r = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            ([r, g, b], 0.0f64, false)
+        }
+        BM_BGRTRIPLETS | BM_XBGRQUADS => {
+            let r = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            let g = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
+            let b = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            ([r, g, b], 0.0f64, false)
+        }
+        BM_GRAY => {
+            let v = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            ([v, v, v], 0.0f64, true)
+        }
+        BM_16B_GRAY => {
+            let v = port_guest_mem.GuestMemSys.rd_u16(ptr).to_f64() / 65535.0f64
+            ([v, v, v], 0.0f64, true)
+        }
+        BM_X555RGB => {
+            let v = port_guest_mem.GuestMemSys.rd_u16(ptr)
+            ([((v >> 10) & 0x1Fu16).to_f64() / 31.0f64, ((v >> 5) & 0x1Fu16).to_f64() / 31.0f64, (v & 0x1Fu16).to_f64() / 31.0f64], 0.0f64, false)
+        }
+        BM_565RGB => {
+            let v = port_guest_mem.GuestMemSys.rd_u16(ptr)
+            ([((v >> 11) & 0x1Fu16).to_f64() / 31.0f64, ((v >> 5) & 0x3Fu16).to_f64() / 63.0f64, (v & 0x1Fu16).to_f64() / 31.0f64], 0.0f64, false)
+        }
+        BM_16B_RGB => {
+            let r = port_guest_mem.GuestMemSys.rd_u16(ptr).to_f64() / 65535.0f64
+            let g = port_guest_mem.GuestMemSys.rd_u16(ptr + 2u64).to_f64() / 65535.0f64
+            let b = port_guest_mem.GuestMemSys.rd_u16(ptr + 4u64).to_f64() / 65535.0f64
+            ([r, g, b], 0.0f64, false)
+        }
+        BM_10B_RGB | BM_R10G10B10A2 => {
+            let v = port_guest_mem.GuestMemSys.rd_u32(ptr)
+            let r = (v & 0x3FFu32).to_f64() / 1023.0f64
+            let g = ((v >> 10) & 0x3FFu32).to_f64() / 1023.0f64
+            let b = ((v >> 20) & 0x3FFu32).to_f64() / 1023.0f64
+            let a = ((v >> 30) & 0x3u32).to_f64() / 3.0f64
+            ([r, g, b], a, false)
+        }
+        BM_CMYKQUADS => {
+            let k = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            let y = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
+            let m = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            let c = port_guest_mem.GuestMemSys.rd_u8(ptr + 3u64).to_f64() / 255.0f64
+            ([(1.0f64 - c) * (1.0f64 - k), (1.0f64 - m) * (1.0f64 - k), (1.0f64 - y) * (1.0f64 - k)], 0.0f64, false)
+        }
+        BM_KYMCQUADS => {
+            let c = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            let m = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
+            let y = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            let k = port_guest_mem.GuestMemSys.rd_u8(ptr + 3u64).to_f64() / 255.0f64
+            ([(1.0f64 - c) * (1.0f64 - k), (1.0f64 - m) * (1.0f64 - k), (1.0f64 - y) * (1.0f64 - k)], 0.0f64, false)
+        }
+        BM_32B_SCRGB => {
+            let r = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr)).to_f64()
+            let g = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)).to_f64()
+            let b = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)).to_f64()
+            ([r, g, b], 1.0f64, false)
+        }
+        BM_32B_SCARGB => {
+            let a = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr)).to_f64()
+            let r = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)).to_f64()
+            let g = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)).to_f64()
+            let b = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 12u64)).to_f64()
+            ([r, g, b], a, false)
+        }
+        BM_R16G16B16A16_FLOAT => {
+            let r = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr)).to_f64()
+            let g = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 2u64)).to_f64()
+            let b = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 4u64)).to_f64()
+            let a = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 6u64)).to_f64()
+            ([r, g, b], a, false)
+        }
+        _ => ([0.0f64, 0.0f64, 0.0f64], 0.0f64, false)
+    }
+}
+
+priv fn write_bm_pixel(ptr: u64, fmt: u32, rgb: [f64; 3], gray: f64, alpha: f64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    match fmt {
+        BM_RGBTRIPLETS => {
+            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[2u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[0u64]))
+        }
+        BM_BGRTRIPLETS => {
+            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[0u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[2u64]))
+        }
+        BM_XRGBQUADS => {
+            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[2u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[0u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, 0u8)
+        }
+        BM_XBGRQUADS => {
+            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[0u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[2u64]))
+            port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, 0u8)
+        }
+        BM_GRAY => port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(gray))
+        BM_16B_GRAY => port_guest_mem.GuestMemSys.wr_u16(ptr, quant_u16(gray))
+        BM_X555RGB => {
+            let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 31.0f64)
+            let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 31.0f64)
+            let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 31.0f64)
+            port_guest_mem.GuestMemSys.wr_u16(ptr, (r << 10) | (g << 5) | b)
+        }
+        BM_565RGB => {
+            let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 31.0f64)
+            let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 63.0f64)
+            let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 31.0f64)
+            port_guest_mem.GuestMemSys.wr_u16(ptr, (r << 11) | (g << 5) | b)
+        }
+        BM_16B_RGB => {
+            port_guest_mem.GuestMemSys.wr_u16(ptr, quant_u16(rgb[0u64]))
+            port_guest_mem.GuestMemSys.wr_u16(ptr + 2u64, quant_u16(rgb[1u64]))
+            port_guest_mem.GuestMemSys.wr_u16(ptr + 4u64, quant_u16(rgb[2u64]))
+        }
+        BM_10B_RGB | BM_R10G10B10A2 => {
+            let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
+            let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
+            let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
+            let a = quant_u16_scaled(alpha, 0.0f64, 1.0f64, 3.0f64).to_u32()
+            port_guest_mem.GuestMemSys.wr_u32(ptr, r | (g << 10) | (b << 20) | (a << 30))
+        }
+        BM_CMYKQUADS | BM_KYMCQUADS => {
+            let mx = std.f64.max(rgb[0u64], std.f64.max(rgb[1u64], rgb[2u64]))
+            let k = 1.0f64 - clamp_f64(mx, 0.0f64, 1.0f64)
+            let denom = std.f64.max(1.0f64 - k, 1e-6f64)
+            let c = (1.0f64 - rgb[0u64] - k) / denom
+            let m = (1.0f64 - rgb[1u64] - k) / denom
+            let y = (1.0f64 - rgb[2u64] - k) / denom
+            if fmt == BM_CMYKQUADS {
+                port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(k))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(y))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(m))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, quant_u8(c))
+            } else {
+                port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(c))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(m))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(y))
+                port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, quant_u8(k))
+            }
+        }
+        BM_32B_SCRGB => {
+            port_guest_mem.GuestMemSys.wr_u32(ptr, std.f32.to_bits(rgb[0u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u32(ptr + 4u64, std.f32.to_bits(rgb[1u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u32(ptr + 8u64, std.f32.to_bits(rgb[2u64].to_f32()))
+        }
+        BM_32B_SCARGB => {
+            port_guest_mem.GuestMemSys.wr_u32(ptr, std.f32.to_bits(alpha.to_f32()))
+            port_guest_mem.GuestMemSys.wr_u32(ptr + 4u64, std.f32.to_bits(rgb[0u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u32(ptr + 8u64, std.f32.to_bits(rgb[1u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u32(ptr + 12u64, std.f32.to_bits(rgb[2u64].to_f32()))
+        }
+        BM_R16G16B16A16_FLOAT => {
+            port_guest_mem.GuestMemSys.wr_u16(ptr, f32_to_f16(rgb[0u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u16(ptr + 2u64, f32_to_f16(rgb[1u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u16(ptr + 4u64, f32_to_f16(rgb[2u64].to_f32()))
+            port_guest_mem.GuestMemSys.wr_u16(ptr + 6u64, f32_to_f16(alpha.to_f32()))
+        }
+        _ => {}
+    }
+}
+
+priv fn color_to_xyz(c: ColorUnion, ty: u32, model: ParsedColorModel) -> Option<[f64; 3]> {
+    match ty {
+        COLOR_GRAY => .Some(model_gray_to_xyz(model, c.w0.to_f64() / 65535.0f64))
+        COLOR_RGB | COLOR_3_CHANNEL => .Some(model_rgb_to_xyz(model, [
+            c.w0.to_f64() / 65535.0f64,
+            c.w1.to_f64() / 65535.0f64,
+            c.w2.to_f64() / 65535.0f64,
+        ]))
+        COLOR_XYZ => .Some([c.w0.to_f64() / 32768.0f64, c.w1.to_f64() / 32768.0f64, c.w2.to_f64() / 32768.0f64])
+        COLOR_YXY => {
+            let big_y = c.w0.to_f64() / 65535.0f64
+            let x = c.w1.to_f64() / 65535.0f64
+            let y = std.f64.max(c.w2.to_f64() / 65535.0f64, 1e-6f64)
+            .Some([big_y * x / y, big_y, big_y * (1.0f64 - x - y) / y])
+        }
+        COLOR_LAB => {
+            let l = c.w0.to_f64() * (100.0f64 / 65280.0f64)
+            let a = c.w1.to_i16().to_f64() / 256.0f64
+            let b = c.w2.to_i16().to_f64() / 256.0f64
+            .Some(lab_to_xyz_d50([l, a, b]))
+        }
+        COLOR_CMYK => {
+            let cv = c.w0.to_f64() / 65535.0f64
+            let mv = c.w1.to_f64() / 65535.0f64
+            let yv = c.w2.to_f64() / 65535.0f64
+            let kv = c.w3.to_f64() / 65535.0f64
+            .Some(model_rgb_to_xyz(model, [(1.0f64 - cv) * (1.0f64 - kv), (1.0f64 - mv) * (1.0f64 - kv), (1.0f64 - yv) * (1.0f64 - kv)]))
+        }
+        _ => .None
+    }
+}
+
+priv fn xyz_to_color(xyz: [f64; 3], ty: u32, model: ParsedColorModel) -> Option<ColorUnion> {
+    match ty {
+        COLOR_GRAY => .Some(ColorUnion { w0: quant_u16(model_xyz_to_gray(model, xyz)), w1: 0u16, w2: 0u16, w3: 0u16 })
+        COLOR_RGB | COLOR_3_CHANNEL => {
+            let rgb = model_xyz_to_rgb(model, xyz)
+            .Some(ColorUnion { w0: quant_u16(rgb[0u64]), w1: quant_u16(rgb[1u64]), w2: quant_u16(rgb[2u64]), w3: 0u16 })
+        }
+        COLOR_XYZ => .Some(ColorUnion {
+            w0: quant_u16_scaled(std.f64.max(xyz[0u64], 0.0f64) * 32768.0f64, 0.0f64, 65535.0f64, 1.0f64)
+            w1: quant_u16_scaled(std.f64.max(xyz[1u64], 0.0f64) * 32768.0f64, 0.0f64, 65535.0f64, 1.0f64)
+            w2: quant_u16_scaled(std.f64.max(xyz[2u64], 0.0f64) * 32768.0f64, 0.0f64, 65535.0f64, 1.0f64)
+            w3: 0u16
+        })
+        COLOR_YXY => {
+            let sum = std.f64.max(xyz[0u64] + xyz[1u64] + xyz[2u64], 1e-6f64)
+            .Some(ColorUnion { w0: quant_u16(xyz[1u64]), w1: quant_u16(xyz[0u64] / sum), w2: quant_u16(xyz[1u64] / sum), w3: 0u16 })
+        }
+        COLOR_LAB => {
+            let lab = xyz_d50_to_lab(xyz)
+            .Some(ColorUnion {
+                w0: quant_u16_scaled(lab[0u64], 0.0f64, 100.0f64, 652.8f64)
+                w1: quant_i16_sat(clamp_f64(lab[1u64], -128.0f64, 127.99f64) * 256.0f64)
+                w2: quant_i16_sat(clamp_f64(lab[2u64], -128.0f64, 127.99f64) * 256.0f64)
+                w3: 0u16
+            })
+        }
+        COLOR_CMYK => {
+            let rgb = model_xyz_to_rgb(model, xyz)
+            let mx = std.f64.max(rgb[0u64], std.f64.max(rgb[1u64], rgb[2u64]))
+            let k = 1.0f64 - clamp_f64(mx, 0.0f64, 1.0f64)
+            let denom = std.f64.max(1.0f64 - k, 1e-6f64)
+            .Some(ColorUnion {
+                w0: quant_u16((1.0f64 - rgb[0u64] - k) / denom)
+                w1: quant_u16((1.0f64 - rgb[1u64] - k) / denom)
+                w2: quant_u16((1.0f64 - rgb[2u64] - k) / denom)
+                w3: quant_u16(k)
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn match_enum_record(
+    f: EnumFilter,
+    hdr: ProfileHeader,
+    profile_filename: str,
+    check_assoc: bool,
+    associations: Map<str, Vec<str>>,
+) -> bool {
+    if check_assoc && (f.fields & ET_DEVICENAME) != 0u32 {
+        if f.device_name is .Some(dev) {
+            let key = to_ascii_lower(dev)
+            let base = to_ascii_lower(basename_str(profile_filename))
+            if associations.get_view(key) is .Some(list) {
+                let found = for i in 0u64..list.len() {
+                    if to_ascii_lower(basename_str(list[i])) == base { break true }
+                } else { false }
+                if !found { return false }
+            } else if !is_builtin_srgb_name(profile_filename) {
+                return false
+            }
+        }
+    }
+    if (f.fields & ET_CMMTYPE) != 0u32 && f.cmm_type != hdr.ph_cmm_type { return false }
+    if (f.fields & ET_CLASS) != 0u32 && f.class != hdr.ph_class { return false }
+    if (f.fields & ET_DATACOLORSPACE) != 0u32 && f.data_space != hdr.ph_data_color_space { return false }
+    if (f.fields & ET_CONNECTIONSPACE) != 0u32 && f.conn_space != hdr.ph_connection_space { return false }
+    if (f.fields & ET_SIGNATURE) != 0u32 && f.sig != hdr.ph_signature { return false }
+    if (f.fields & ET_PLATFORM) != 0u32 && f.platform != hdr.ph_platform { return false }
+    if (f.fields & ET_PROFILEFLAGS) != 0u32 && f.flags != hdr.ph_profile_flags { return false }
+    if (f.fields & ET_MANUFACTURER) != 0u32 && f.manufacturer != hdr.ph_manufacturer { return false }
+    if (f.fields & ET_MODEL) != 0u32 && f.model != hdr.ph_model { return false }
+    if (f.fields & ET_ATTRIBUTES) != 0u32 && (f.attr0 != hdr.ph_attr0 || f.attr1 != hdr.ph_attr1) { return false }
+    if (f.fields & ET_RENDERINGINTENT) != 0u32 && f.intent != hdr.ph_rendering_intent { return false }
+    if (f.fields & ET_CREATOR) != 0u32 && f.creator != hdr.ph_creator { return false }
+    true
+}
+
+priv fn read_enum_filter_guest(rec_va: u64, wide: bool) -> EnumFilter needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let fields = port_guest_mem.GuestMemSys.rd_u32(rec_va + 8u64)
+    let p_dev = port_guest_mem.GuestMemSys.rd_u64(rec_va + 16u64)
+    let dev_name: Option<str> = if (fields & ET_DEVICENAME) != 0u32 && p_dev != 0u64 {
+        if wide { read_wide_z_opt(p_dev, 1024u64) } else { read_ansi_z_opt(p_dev, 1024u64) }
+    } else {
+        .None
+    }
+    EnumFilter {
+        fields
+        device_name: move dev_name
+        cmm_type: port_guest_mem.GuestMemSys.rd_u32(rec_va + 40u64)
+        class: port_guest_mem.GuestMemSys.rd_u32(rec_va + 44u64)
+        data_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 48u64)
+        conn_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 52u64)
+        sig: port_guest_mem.GuestMemSys.rd_u32(rec_va + 56u64)
+        platform: port_guest_mem.GuestMemSys.rd_u32(rec_va + 60u64)
+        flags: port_guest_mem.GuestMemSys.rd_u32(rec_va + 64u64)
+        manufacturer: port_guest_mem.GuestMemSys.rd_u32(rec_va + 68u64)
+        model: port_guest_mem.GuestMemSys.rd_u32(rec_va + 72u64)
+        attr0: port_guest_mem.GuestMemSys.rd_u32(rec_va + 76u64)
+        attr1: port_guest_mem.GuestMemSys.rd_u32(rec_va + 80u64)
+        intent: port_guest_mem.GuestMemSys.rd_u32(rec_va + 84u64)
+        creator: port_guest_mem.GuestMemSys.rd_u32(rec_va + 88u64)
+        device_class: port_guest_mem.GuestMemSys.rd_u32(rec_va + 92u64)
+    }
+}
+
+priv fn rewrite_icc_tag_table(mut data: Vec<u8>, tags: [IccTagEntry]) {
+    write_be_u32_vec(mut data, 128u64, tags.len().to_u32())
+    for i in 0u64..tags.len() {
+        let base = 132u64 + i * 12u64
+        write_be_u32_vec(mut data, base, tags[i].sig)
+        write_be_u32_vec(mut data, base + 4u64, tags[i].offset)
+        write_be_u32_vec(mut data, base + 8u64, tags[i].size)
+    }
+    let total = data.len().to_u32()
+    write_be_u32_vec(mut data, 0u64, total)
+}
+
+priv fn insert_12_zero_bytes(mut data: Vec<u8>, pos: u64) {
+    let old_len = data.len()
+    data.resize_u8(old_len + 12u64, 0u8)
+    let i = old_len
+    while i > pos {
+        i -= 1u64
+        data[i + 12u64] = data[i]
+    }
+    for k in 0u64..12u64 { data[pos + k] = 0u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Core profile open/close/header/element exports
+// ---------------------------------------------------------------------------
+
+priv fn open_color_profile_impl(
+    mut state: PrintImgState,
+    profile_va: u64,
+    access: u32,
+    creation: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if profile_va == 0u64 || !valid_range(profile_va, PROFILE_STRUCT_SIZE, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let dw_type = port_guest_mem.GuestMemSys.rd_u32(profile_va + 0u64)
+    let p_data = port_guest_mem.GuestMemSys.rd_u64(profile_va + 8u64)
+    let cb_size = port_guest_mem.GuestMemSys.rd_u32(profile_va + 16u64)
+    if p_data == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+
+    let data: Vec<u8> = []
+    let win_path: Option<str> = .None
+    let host_path: Option<str> = .None
+
+    if dw_type == PROFILE_MEMBUFFER {
+        if cb_size < 128u32 {
+            set_last_error(ERROR_INVALID_PROFILE)
+            return 0u64
+        }
+        if !valid_range(p_data, cb_size.to_u64(), false) {
+            set_last_error(ERROR_INVALID_PROFILE)
+            return 0u64
+        }
+        data = guest_read_bytes(p_data, cb_size.to_u64())
+        if !is_valid_icc_profile(data.view_of()) {
+            set_last_error(ERROR_INVALID_PROFILE)
+            return 0u64
+        }
+    } else if dw_type == PROFILE_FILENAME {
+        if (access & (PROFILE_READ | PROFILE_READWRITE)) == 0u32 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let raw_name = if wide {
+            read_wide_z_opt(p_data, 4096u64) ?? ""
+        } else {
+            read_ansi_z_opt(p_data, 4096u64) ?? ""
+        }
+        if raw_name.is_empty() {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let resolved_win = resolve_profile_win_path(raw_name)
+        match load_profile_bytes_from_path(raw_name) {
+            .Some((bytes, hp)) => {
+                if !is_valid_icc_profile(bytes.view_of()) {
+                    set_last_error(ERROR_INVALID_PROFILE)
+                    return 0u64
+                }
+                data = move bytes
+                win_path = .Some(move resolved_win)
+                host_path = move hp
+            }
+            .None => {
+                if (access & PROFILE_READWRITE) != 0u32
+                    && (creation == 1u32 || creation == 2u32 || creation == 4u32)
+                {
+                    data = builtin_srgb_icc_bytes()
+                    host_path = PrintImgHost.vfs_resolve_host_path(resolved_win)
+                    win_path = .Some(move resolved_win)
+                } else {
+                    set_last_error(ERROR_FILE_NOT_FOUND)
+                    return 0u64
+                }
+            }
+        }
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+
+    let model = parsed_color_model_from_icc(data.view_of())
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.profiles.insert(h, ProfileObj {
+        data: move data
+        access
+        win_path: move win_path
+        host_path: move host_path
+        dirty: false
+        model: move model
+    })
+    h
+}
+
+priv fn op_close_color_profile(mut state: PrintImgState, handle: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if handle == 0u64 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if p.dirty && (p.access & PROFILE_READWRITE) != 0u32 {
+        if p.win_path is .Some(wp) {
+            let _ = PrintImgHost.vfs_write_file(wp, p.data.view_of())
+        }
+    }
+    TRUE_VAL
+}
+
+priv fn op_get_color_profile_header(state: PrintImgState, handle: u64, hdr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if hdr_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(hdr) = parse_icc_header(p.data.view_of()) else { return fail_bool(ERROR_INVALID_PROFILE) }
+    write_icc_header_guest(hdr_va, hdr)
+    TRUE_VAL
+}
+
+priv fn op_set_color_profile_header(mut state: PrintImgState, handle: u64, hdr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if hdr_va == 0u64 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (p.access & PROFILE_READWRITE) == 0u32 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let hdr = read_icc_header_guest(hdr_va)
+    if !write_icc_header_vec(mut p.data, hdr) {
+        state.mscms.profiles.insert(handle, move p)
+        return FALSE_VAL
+    }
+    p.dirty = true
+    p.model = parsed_color_model_from_icc(p.data.view_of())
+    state.mscms.profiles.insert(handle, move p)
+    TRUE_VAL
+}
+
+priv fn op_get_count_color_profile_elements(state: PrintImgState, handle: u64, count_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if count_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let tags = parse_icc_tag_table(p.data.view_of())
+    let _ = guest_wr_u32(count_va, tags.len().to_u32())
+    TRUE_VAL
+}
+
+priv fn op_get_color_profile_element_tag(
+    state: PrintImgState,
+    handle: u64,
+    index: u32,
+    tag_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if tag_va == 0u64 || index == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let tags = parse_icc_tag_table(p.data.view_of())
+    let idx = (index - 1u32).to_u64()
+    if idx >= tags.len() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u32(tag_va, tags[idx].sig)
+    TRUE_VAL
+}
+
+priv fn op_is_color_profile_tag_present(
+    state: PrintImgState,
+    handle: u64,
+    sig: u32,
+    present_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if present_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let present = if find_icc_tag(p.data.view_of(), sig).is_some() { 1u32 } else { 0u32 }
+    let _ = guest_wr_u32(present_va, present)
+    TRUE_VAL
+}
+
+priv fn op_is_color_profile_valid(state: PrintImgState, handle: u64, valid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if valid_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let ok = is_valid_icc_profile(p.data.view_of())
+    let _ = guest_wr_u32(valid_va, if ok { 1u32 } else { 0u32 })
+    bool_to_i32(ok)
+}
+
+priv fn op_get_color_profile_element(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let handle = a.rcx
+    let sig = a.u32(1u64)
+    let offset = a.u32(2u64)
+    let size_va = a.r9
+    let buf_va = a.arg(4u64)
+    let ref_va = a.arg(5u64)
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if size_va == 0u64 || ref_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(entry) = find_icc_tag(p.data.view_of(), sig) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let eff_off = if buf_va == 0u64 { 0u64 } else { offset.to_u64() }
+    let tsz = entry.size.to_u64()
+    if eff_off > tsz { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let avail = tsz - eff_off
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    if buf_va == 0u64 || cap < avail {
+        let _ = guest_wr_u32(size_va, avail.to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let src_off = entry.offset.to_u64() + eff_off
+    for i in 0u64..avail {
+        port_guest_mem.GuestMemSys.wr_u8(buf_va + i, p.data[src_off + i])
+    }
+    let _ = guest_wr_u32(size_va, avail.to_u32())
+    let linked = if is_icc_tag_linked(p.data.view_of(), entry) { 1u32 } else { 0u32 }
+    let _ = guest_wr_u32(ref_va, linked)
+    TRUE_VAL
+}
+
+priv fn op_set_color_profile_element(mut state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let handle = a.rcx
+    let sig = a.u32(1u64)
+    let offset = a.u32(2u64)
+    let size_va = a.r9
+    let buf_va = a.arg(4u64)
+    let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if size_va == 0u64 || buf_va == 0u64 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (p.access & PROFILE_READWRITE) == 0u32 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let .Some(entry) = find_icc_tag(p.data.view_of(), sig) else {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let off = offset.to_u64()
+    let tsz = entry.size.to_u64()
+    if off > tsz {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let req = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    let n = if req < tsz - off { req } else { tsz - off }
+    let dst_off = entry.offset.to_u64() + off
+    for i in 0u64..n {
+        p.data[dst_off + i] = port_guest_mem.GuestMemSys.rd_u8(buf_va + i)
+    }
+    let _ = guest_wr_u32(size_va, n.to_u32())
+    p.dirty = true
+    p.model = parsed_color_model_from_icc(p.data.view_of())
+    state.mscms.profiles.insert(handle, move p)
+    TRUE_VAL
+}
+
+priv fn op_set_color_profile_element_size(
+    mut state: PrintImgState,
+    handle: u64,
+    sig: u32,
+    new_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if (p.access & PROFILE_READWRITE) == 0u32 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let tags = parse_icc_tag_table(p.data.view_of())
+    let found_idx: Option<u64> = .None
+    for i in 0u64..tags.len() {
+        if tags[i].sig == sig { found_idx = .Some(i); break }
+    }
+    if found_idx is .Some(fi) {
+        if new_size == 0u32 {
+            if (try tags.remove(fi)) is .Err(_) {}
+        } else {
+            while (p.data.len() % 4u64) != 0u64 { p.data.push_byte(0u8) }
+            let new_off = p.data.len().to_u32()
+            let old_off = tags[fi].offset.to_u64()
+            let old_sz = tags[fi].size.to_u64()
+            let ns = new_size.to_u64()
+            let copy_len = if old_sz < ns { old_sz } else { ns }
+            if old_off + copy_len > p.data.len() { copy_len = 0u64 }
+            let buf: Vec<u8> = Vec.with_capacity_u8(ns)
+            buf.resize_u8(ns, 0u8)
+            for k in 0u64..copy_len { buf[k] = p.data[old_off + k] }
+            p.data.push_bytes(buf.view_of())
+            tags[fi] = IccTagEntry { sig, offset: new_off, size: new_size }
+        }
+    } else if new_size > 0u32 {
+        let insert_pos = 132u64 + tags.len() * 12u64
+        insert_12_zero_bytes(mut p.data, insert_pos)
+        for elem in mut tags {
+            elem = IccTagEntry { sig: elem.sig, offset: elem.offset + 12u32, size: elem.size }
+        }
+        while (p.data.len() % 4u64) != 0u64 { p.data.push_byte(0u8) }
+        let new_off = p.data.len().to_u32()
+        let old_len = p.data.len()
+        p.data.resize_u8(old_len + new_size.to_u64(), 0u8)
+        tags.push(IccTagEntry { sig, offset: new_off, size: new_size })
+    }
+    rewrite_icc_tag_table(mut p.data, tags.view_of())
+    p.dirty = true
+    state.mscms.profiles.insert(handle, move p)
+    TRUE_VAL
+}
+
+priv fn op_set_color_profile_element_ref(
+    mut state: PrintImgState,
+    handle: u64,
+    new_sig: u32,
+    ref_sig: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if (p.access & PROFILE_READWRITE) == 0u32 {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let tags = parse_icc_tag_table(p.data.view_of())
+    let src_opt: Option<IccTagEntry> = .None
+    let dst_idx: Option<u64> = .None
+    for i in 0u64..tags.len() {
+        if tags[i].sig == ref_sig { src_opt = .Some(tags[i]) }
+        if tags[i].sig == new_sig { dst_idx = .Some(i) }
+    }
+    let .Some(src) = src_opt else {
+        state.mscms.profiles.insert(handle, move p)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dst_idx is .Some(di) {
+        tags[di] = IccTagEntry { sig: new_sig, offset: src.offset, size: src.size }
+    } else {
+        let insert_pos = 132u64 + tags.len() * 12u64
+        insert_12_zero_bytes(mut p.data, insert_pos)
+        for elem in mut tags {
+            elem = IccTagEntry { sig: elem.sig, offset: elem.offset + 12u32, size: elem.size }
+        }
+        tags.push(IccTagEntry { sig: new_sig, offset: src.offset + 12u32, size: src.size })
+    }
+    rewrite_icc_tag_table(mut p.data, tags.view_of())
+    p.dirty = true
+    state.mscms.profiles.insert(handle, move p)
+    TRUE_VAL
+}
+
+priv fn op_get_color_profile_from_handle(
+    state: PrintImgState,
+    handle: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let needed = p.data.len().to_u32()
+    if buf_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+        let _ = guest_wr_u32(size_va, needed)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    guest_write_bytes(buf_va, p.data.view_of())
+    let _ = guest_wr_u32(size_va, needed)
+    TRUE_VAL
+}
+
+// ---------------------------------------------------------------------------
+// Directory, standard color space, associations, install/uninstall & enum
+// ---------------------------------------------------------------------------
+
+priv fn write_sized_string(dst_va: u64, size_va: u64, text: str, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let raw = if wide {
+        str_to_utf16le_z(text)
+    } else {
+        let b = std.bytes.of_str(text)
+        b.push_byte(0u8)
+        move b
+    }
+    let needed = raw.len().to_u32()
+    if dst_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+        let _ = guest_wr_u32(size_va, needed)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    guest_write_bytes(dst_va, raw.view_of())
+    let _ = guest_wr_u32(size_va, needed)
+    TRUE_VAL
+}
+
+priv fn op_get_color_directory(machine: u64, buf_va: u64, size_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    write_sized_string(buf_va, size_va, DEFAULT_COLOR_DIR_WIN, wide)
+}
+
+priv fn op_get_std_color_space(
+    state: PrintImgState,
+    machine: u64,
+    space_id: u32,
+    buf_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(path) = state.mscms.standard_profiles.lookup(space_id) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    write_sized_string(buf_va, size_va, path, wide)
+}
+
+priv fn op_set_std_color_space(
+    mut state: PrintImgState,
+    machine: u64,
+    space_id: u32,
+    prof_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
+    if s.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    state.mscms.standard_profiles.insert(space_id, move s)
+    TRUE_VAL
+}
+
+priv fn op_associate_profile(
+    mut state: PrintImgState,
+    machine: u64,
+    prof_va: u64,
+    dev_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if prof_va == 0u64 || dev_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let prof_s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
+    let dev_s = if wide { read_wide_z_opt(dev_va, 4096u64) ?? "" } else { read_ansi_z_opt(dev_va, 4096u64) ?? "" }
+    if prof_s.is_empty() || dev_s.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if load_profile_bytes_from_path(prof_s).is_none() { return fail_bool(ERROR_INVALID_PROFILE) }
+    let dk = to_ascii_lower(dev_s)
+    let list = state.mscms.device_associations.remove(dk) ?? []
+    let base = basename_str(prof_s)
+    let dup = for i in 0u64..list.len() {
+        if ascii_eq_ci(list[i], base) { break true }
+    } else { false }
+    if !dup { list.push(move base) }
+    let snap = list.clone()
+    state.mscms.device_associations.insert(move dk, move list)
+    PrintImgHost.spooler_publish_icm_copyfiles(dev_s, snap.view_of())
+    TRUE_VAL
+}
+
+priv fn op_disassociate_profile(
+    mut state: PrintImgState,
+    machine: u64,
+    prof_va: u64,
+    dev_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if prof_va == 0u64 || dev_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let prof_s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
+    let dev_s = if wide { read_wide_z_opt(dev_va, 4096u64) ?? "" } else { read_ansi_z_opt(dev_va, 4096u64) ?? "" }
+    let base = to_ascii_lower(basename_str(prof_s))
+    let dk = to_ascii_lower(dev_s)
+    if state.mscms.device_associations.remove(dk) is .Some(list) {
+        list.retain { x => to_ascii_lower(x) != base }
+        let snap = list.clone()
+        state.mscms.device_associations.insert(move dk, move list)
+        PrintImgHost.spooler_publish_icm_copyfiles(dev_s, snap.view_of())
+    }
+    TRUE_VAL
+}
+
+priv fn op_enum_color_profiles(
+    state: PrintImgState,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let machine = a.rcx
+    let rec_va = a.rdx
+    let buf_va = a.r8
+    let size_va = a.r9
+    let num_va = a.arg(4u64)
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if rec_va == 0u64 || size_va == 0u64 || !valid_range(rec_va, ENUMTYPE_SIZE, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let dw_size = port_guest_mem.GuestMemSys.rd_u32(rec_va + 0u64)
+    let dw_ver = port_guest_mem.GuestMemSys.rd_u32(rec_va + 4u64)
+    if dw_size != 96u32 || dw_ver != ENUM_TYPE_VERSION { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let filter = read_enum_filter_guest(rec_va, wide)
+    let cands = collect_candidate_profiles(state)
+    let multi: Vec<u8> = []
+    let count: u32 = 0u32
+    for i in 0u64..cands.len() {
+        if match_enum_record(filter, cands[i].1, cands[i].0, true, state.mscms.device_associations) {
+            if wide {
+                multi.push_bytes(str_to_utf16le_z(cands[i].0).view_of())
+            } else {
+                multi.push_str(cands[i].0)
+                multi.push_byte(0u8)
+            }
+            count += 1u32
+        }
+    }
+    if wide { multi.push_u16_le(0u16) } else { multi.push_byte(0u8) }
+    let needed = multi.len().to_u32()
+    if num_va != 0u64 { let _ = guest_wr_u32(num_va, count) }
+    if buf_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+        let _ = guest_wr_u32(size_va, needed)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    guest_write_bytes(buf_va, multi.view_of())
+    let _ = guest_wr_u32(size_va, needed)
+    TRUE_VAL
+}
+
+priv fn op_install_color_profile_w(mut state: PrintImgState, machine: u64, prof_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let src_s = read_wide_z_opt(prof_va, 4096u64) ?? ""
+    let .Some((bytes, _)) = load_profile_bytes_from_path(src_s) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    if !is_valid_icc_profile(bytes.view_of()) { return fail_bool(ERROR_INVALID_PROFILE) }
+    let base = basename_str(src_s)
+    let dest_win = "$DEFAULT_COLOR_DIR_WIN\\$base"
+    let rc = PrintImgHost.vfs_write_file(dest_win, bytes.view_of())
+    if rc == ERROR_SUCCESS {
+        catalog_register(mut state, src_s)
+        return TRUE_VAL
+    }
+    fail_bool(rc)
+}
+
+priv fn op_install_color_profile_a(mut state: PrintImgState, machine: u64, prof_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let s = read_ansi_z_opt(prof_va, 4096u64) ?? ""
+    let w = alloc_scratch_wide_z(mut state, s)
+    if w == 0u64 { return FALSE_VAL }
+    let ok = op_install_color_profile_w(mut state, 0u64, w)
+    priv_free(mut state, w)
+    ok
+}
+
+priv fn op_uninstall_color_profile(
+    mut state: PrintImgState,
+    machine: u64,
+    prof_va: u64,
+    del: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let name = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
+    let .Some((base, _)) = catalog_installed(state, name) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    if del != FALSE_VAL {
+        let installed_win = resolve_profile_win_path(base)
+        let rc = PrintImgHost.vfs_remove_file(installed_win)
+        if rc != ERROR_SUCCESS { return fail_bool(ERROR_FILE_NOT_FOUND) }
+    }
+    catalog_forget(mut state, base)
+    TRUE_VAL
+}
+
+// ---------------------------------------------------------------------------
+// Transforms, TranslateColors, TranslateBitmapBits, Check*
+// ---------------------------------------------------------------------------
+
+priv fn wcs_channels_supported(flags: u32) -> bool {
+    (flags & 0x0090_0000u32) == 0u32
+}
+
+priv fn op_create_color_transform(
+    mut state: PrintImgState,
+    space_va: u64,
+    dest: u64,
+    target: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let wcs = (flags & WCS_ALWAYS) != 0u32
+    if !valid_range(space_va, LCS_PREFIX_SIZE, false) || dest == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dst_obj) = state.mscms.profiles.get_view(dest) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if target != 0u64 && !state.mscms.profiles.contains(target) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let pfx = read_lcs_prefix_guest(space_va)
+    let src_model = parsed_color_model_srgb()
+    let dst_model = parsed_color_model_srgb()
+    if wcs {
+        if target != 0u64 || !wcs_channels_supported(flags) {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return 0u64
+        }
+        let s_opt: Option<ParsedColorModel> = match pfx.lcs_cs_type {
+            LCS_CALIBRATED_RGB => calibrated_rgb_from_lcs(pfx)
+            LCS_SRGB | LCS_WINDOWS_COLOR_SPACE => .Some(parsed_color_model_srgb())
+            _ => .None
+        }
+        let d_opt: Option<ParsedColorModel> = if icc_tags_parse(dst_obj.data.view_of()) is .Some(tags) {
+            icc_tags_rgb(tags, dst_obj.data.view_of())
+        } else { .None }
+        if s_opt is .Some(sm) && d_opt is .Some(dm) {
+            src_model = move sm
+            dst_model = move dm
+        } else {
+            set_last_error(ERROR_INVALID_PROFILE)
+            return 0u64
+        }
+    } else {
+        src_model = model_from_lcs(pfx)
+        dst_model = dst_obj.model.clone()
+    }
+    let id_rgb = model_is_same_rgb(src_model, dst_model)
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.transforms.insert(h, TransformObj { wcs, src: move src_model, dst: move dst_model, identity_rgb: id_rgb })
+    h
+}
+
+priv fn op_create_multi_profile_transform(mut state: PrintImgState, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let profiles_va = a.rcx
+    let n_profiles = a.u32(1u64)
+    let intents_va = a.r8
+    let n_intents = a.u32(3u64)
+    let flags = a.u32(4u64)
+    if profiles_va == 0u64 || intents_va == 0u64 || (n_intents != 1u32 && n_intents != n_profiles) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if n_profiles < 2u32 {
+        set_last_error(ERROR_INVALID_TRANSFORM)
+        return 0u64
+    }
+    let wcs = (flags & WCS_ALWAYS) != 0u32
+    if wcs && (n_profiles != 2u32 || !wcs_channels_supported(flags)) {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if n_profiles > 10u32
+        || !valid_range(profiles_va, n_profiles.to_u64() * 8u64, false)
+        || !valid_range(intents_va, n_intents.to_u64() * 4u64, false)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if wcs {
+        for i in 0u64..n_intents.to_u64() {
+            let it = port_guest_mem.GuestMemSys.rd_u32(intents_va + i * 4u64)
+            if it > 3u32 && it != 0xFFFF_FFFFu32 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+        }
+    }
+    let models: Vec<ParsedColorModel> = Vec.with_capacity(n_profiles.to_u64())
+    for i in 0u64..n_profiles.to_u64() {
+        let ph = port_guest_mem.GuestMemSys.rd_u64(profiles_va + i * 8u64)
+        let .Some(pobj) = state.mscms.profiles.get_view(ph) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+        if wcs {
+            let .Some(tags) = icc_tags_parse(pobj.data.view_of()) else {
+                set_last_error(ERROR_INVALID_PROFILE)
+                return 0u64
+            }
+            let .Some(m) = icc_tags_rgb(tags, pobj.data.view_of()) else {
+                set_last_error(ERROR_INVALID_PROFILE)
+                return 0u64
+            }
+            models.push(move m)
+        } else {
+            models.push(pobj.model.clone())
+        }
+    }
+    let src = models[0u64].clone()
+    let dst = models[models.len() - 1u64].clone()
+    let id_rgb = model_is_same_rgb(src, dst)
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.transforms.insert(h, TransformObj { wcs, src: move src, dst: move dst, identity_rgb: id_rgb })
+    h
+}
+
+priv fn op_delete_color_transform(mut state: PrintImgState, handle: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if handle == 0u64 || state.mscms.transforms.remove(handle).is_none() {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    TRUE_VAL
+}
+
+priv fn op_translate_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(tr) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let in_va = a.rdx
+    let count = a.u32(2u64)
+    let in_ty = a.u32(3u64)
+    let out_va = a.arg(4u64)
+    let out_ty = a.u32(5u64)
+    if count > 0u32 && (in_va == 0u64 || out_va == 0u64) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..count.to_u64() {
+        let off = i * 16u64
+        let c_in = ColorUnion {
+            w0: port_guest_mem.GuestMemSys.rd_u16(in_va + off)
+            w1: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 2u64)
+            w2: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 4u64)
+            w3: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 6u64)
+        }
+        if tr.identity_rgb && in_ty == COLOR_RGB && out_ty == COLOR_RGB {
+            for k in 0u64..16u64 {
+                port_guest_mem.GuestMemSys.wr_u8(out_va + off + k, port_guest_mem.GuestMemSys.rd_u8(in_va + off + k))
+            }
+            continue
+        }
+        let .Some(xyz) = color_to_xyz(c_in, in_ty, tr.src) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let .Some(c_out) = xyz_to_color(xyz, out_ty, tr.dst) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let _ = guest_zero(out_va + off, 16u64)
+        port_guest_mem.GuestMemSys.wr_u16(out_va + off, c_out.w0)
+        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 2u64, c_out.w1)
+        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 4u64, c_out.w2)
+        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 6u64, c_out.w3)
+    }
+    TRUE_VAL
+}
+
+priv fn op_translate_bitmap_bits(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(tr_v) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let tr = tr_v.clone()
+    let src_bits = a.rdx
+    let in_fmt = a.u32(2u64)
+    let width = a.u32(3u64).to_u64()
+    let height = a.u32(4u64).to_u64()
+    let in_stride = a.u32(5u64).to_u64()
+    let dst_bits = a.arg(6u64)
+    let out_fmt = a.u32(7u64)
+    let out_stride = a.u32(8u64).to_u64()
+    let callback = a.arg(9u64)
+    let cb_data = a.arg(10u64)
+    if src_bits == 0u64 || dst_bits == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(in_bpp) = bmformat_bpp(in_fmt) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(out_bpp) = bmformat_bpp(out_fmt) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let in_row = if in_stride == 0u64 { (width * in_bpp + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64 } else { in_stride }
+    let out_row = if out_stride == 0u64 { (width * out_bpp + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64 } else { out_stride }
+
+    for y in 0u64..height {
+        let sline = src_bits + y * in_row
+        let dline = dst_bits + y * out_row
+        for x in 0u64..width {
+            let (in_rgb, alpha, is_gray) = read_bm_pixel(sline + x * in_bpp, in_fmt)
+            let out_rgb: [f64; 3] = in_rgb
+            let out_gray: f64 = 0.0f64
+            if tr.identity_rgb && !is_gray {
+                out_gray = 0.2126f64 * in_rgb[0u64] + 0.7152f64 * in_rgb[1u64] + 0.0722f64 * in_rgb[2u64]
+            } else {
+                let xyz = if is_gray { model_gray_to_xyz(tr.src, in_rgb[0u64]) } else { model_rgb_to_xyz(tr.src, in_rgb) }
+                out_rgb = model_xyz_to_rgb(tr.dst, xyz)
+                out_gray = model_xyz_to_gray(tr.dst, xyz)
+            }
+            write_bm_pixel(dline + x * out_bpp, out_fmt, out_rgb, out_gray, alpha)
+        }
+        if callback != 0u64 {
+            let cba: Vec<u64> = [height, y + 1u64, cb_data]
+            let cont = low_u32(PrintImgHost.call_guest(callback, cba.view_of()) ?? 0u64)
+            if cont == 0u32 { return FALSE_VAL }
+        }
+    }
+    TRUE_VAL
+}
+
+priv fn lin_in_gamut(lin: [f64; 3]) -> bool {
+    lin[0u64] >= -0.005f64 && lin[0u64] <= 1.005f64
+        && lin[1u64] >= -0.005f64 && lin[1u64] <= 1.005f64
+        && lin[2u64] >= -0.005f64 && lin[2u64] <= 1.005f64
+}
+
+priv fn op_check_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(tr) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let in_va = a.rdx
+    let count = a.u32(2u64)
+    let in_ty = a.u32(3u64)
+    let res_va = a.arg(4u64)
+    if count > 0u32 && (in_va == 0u64 || res_va == 0u64) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..count.to_u64() {
+        let off = i * 16u64
+        let c_in = ColorUnion {
+            w0: port_guest_mem.GuestMemSys.rd_u16(in_va + off)
+            w1: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 2u64)
+            w2: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 4u64)
+            w3: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 6u64)
+        }
+        let .Some(xyz) = color_to_xyz(c_in, in_ty, tr.src) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let lin = mul_3x3_vec(tr.dst.from_xyz, xyz)
+        port_guest_mem.GuestMemSys.wr_u8(res_va + i, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
+    }
+    TRUE_VAL
+}
+
+priv fn op_check_bitmap_bits(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(tr_v) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let tr = tr_v.clone()
+    let src_bits = a.rdx
+    let in_fmt = a.u32(2u64)
+    let width = a.u32(3u64).to_u64()
+    let height = a.u32(4u64).to_u64()
+    let in_stride = a.u32(5u64).to_u64()
+    let res_va = a.arg(6u64)
+    let callback = a.arg(7u64)
+    let cb_data = a.arg(8u64)
+    let .Some(in_bpp) = bmformat_bpp(in_fmt) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if src_bits == 0u64 || res_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let in_row = if in_stride == 0u64 { (width * in_bpp + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64 } else { in_stride }
+    for y in 0u64..height {
+        let sline = src_bits + y * in_row
+        for x in 0u64..width {
+            let (in_rgb, _, is_gray) = read_bm_pixel(sline + x * in_bpp, in_fmt)
+            let xyz = if is_gray { model_gray_to_xyz(tr.src, in_rgb[0u64]) } else { model_rgb_to_xyz(tr.src, in_rgb) }
+            let lin = mul_3x3_vec(tr.dst.from_xyz, xyz)
+            port_guest_mem.GuestMemSys.wr_u8(res_va + y * width + x, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
+        }
+        if callback != 0u64 {
+            let cba: Vec<u64> = [height, y + 1u64, cb_data]
+            let cont = low_u32(PrintImgHost.call_guest(callback, cba.view_of()) ?? 0u64)
+            if cont == 0u32 { return FALSE_VAL }
+        }
+    }
+    TRUE_VAL
+}
+
+priv fn op_create_profile_from_lcs(
+    mut state: PrintImgState,
+    space_va: u64,
+    out_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if space_va == 0u64 || out_buf_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    write_null_out(out_buf_va)
+    let pfx = read_lcs_prefix_guest(space_va)
+    let icc = if pfx.lcs_cs_type == LCS_CALIBRATED_RGB {
+        let m = model_from_lcs(pfx)
+        let gr = if pfx.gamma_red > 0u32 { pfx.gamma_red.to_f64() / 65536.0f64 } else { 2.2f64 }
+        let gg = if pfx.gamma_green > 0u32 { pfx.gamma_green.to_f64() / 65536.0f64 } else { 2.2f64 }
+        let gb = if pfx.gamma_blue > 0u32 { pfx.gamma_blue.to_f64() / 65536.0f64 } else { 2.2f64 }
+        let tr = make_gamma_curv_tag(gr)
+        build_icc_rgb_profile(
+            "Calibrated RGB Profile",
+            [m.to_xyz[0u64], m.to_xyz[3u64], m.to_xyz[6u64]],
+            [m.to_xyz[1u64], m.to_xyz[4u64], m.to_xyz[7u64]],
+            [m.to_xyz[2u64], m.to_xyz[5u64], m.to_xyz[8u64]],
+            tr.view_of(),
+            .Some(make_gamma_curv_tag(gg)),
+            .Some(make_gamma_curv_tag(gb)),
+        )
+    } else {
+        builtin_srgb_icc_bytes()
+    }
+    let mem = host_global_alloc_zero(mut state, icc.len())
+    if mem == 0u64 { return FALSE_VAL }
+    guest_write_bytes(mem, icc.view_of())
+    let _ = guest_wr_u64(out_buf_va, mem)
+    TRUE_VAL
+}
+
+priv fn op_get_cmm_info(state: PrintImgState, handle: u64, info: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !state.mscms.transforms.contains(handle) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    match info {
+        CMM_WIN_VERSION => 0x0004_0000u32
+        CMM_IDENT => state.mscms.selected_cmm
+        CMM_DRIVER_VERSION | CMM_DLL_VERSION | CMM_VERSION => 0x0001_0000u32
+        CMM_DESCRIPTION => 0u32
+        _ => 0u32
+    }
+}
+
+priv fn op_select_cmm(mut state: PrintImgState, cmm_id: u32) -> i32 {
+    state.mscms.selected_cmm = if cmm_id == 0u32 { SIG_MSFT } else { cmm_id }
+    TRUE_VAL
+}
+
+priv fn op_register_cmm(
+    mut state: PrintImgState,
+    machine: u64,
+    cmm_id: u32,
+    dll_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if machine != 0u64 || dll_va == 0u64 || cmm_id == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let s = if wide { read_wide_z_opt(dll_va, 1024u64) ?? "" } else { read_ansi_z_opt(dll_va, 1024u64) ?? "" }
+    state.mscms.registered_cmms.insert(cmm_id, move s)
+    TRUE_VAL
+}
+
+priv fn op_unregister_cmm(mut state: PrintImgState, machine: u64, cmm_id: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if machine != 0u64 || cmm_id == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    bool_to_i32(state.mscms.registered_cmms.remove(cmm_id).is_some())
+}
+
+priv fn op_get_named_profile_info(state: PrintImgState, handle: u64, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(entry) = find_icc_tag(p.data.view_of(), SIG_NCL2) else { return fail_bool(ERROR_INVALID_PROFILE) }
+    if entry.size < 84u32 { return fail_bool(ERROR_INVALID_PROFILE) }
+    let off = entry.offset.to_u64()
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 0u64, std.bytes.load_u32_be(p.data.view_of(), off + 8u64))
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 4u64, std.bytes.load_u32_be(p.data.view_of(), off + 12u64))
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 8u64, std.bytes.load_u32_be(p.data.view_of(), off + 16u64))
+    for i in 0u64..32u64 {
+        port_guest_mem.GuestMemSys.wr_u8(info_va + 12u64 + i, p.data[off + 20u64 + i])
+        port_guest_mem.GuestMemSys.wr_u8(info_va + 44u64 + i, p.data[off + 52u64 + i])
+    }
+    TRUE_VAL
+}
+
+priv fn op_named_color_unsupported(state: PrintImgState, handle: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !state.mscms.profiles.contains(handle) { fail_bool(ERROR_INVALID_HANDLE) } else { fail_bool(ERROR_NOT_SUPPORTED) }
+}
+
+priv fn op_create_device_link_profile(out_buf: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_buf)
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+priv fn op_wcs_create_icc_profile(mut state: PrintImgState, handle: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(p) = state.mscms.profiles.get_view(handle) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let copy = p.data.clone()
+    let model = parsed_color_model_from_icc(copy.view_of())
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.profiles.insert(h, ProfileObj {
+        data: move copy
+        access: PROFILE_READ
+        win_path: .None
+        host_path: .None
+        dirty: false
+        model: move model
+    })
+    h
+}

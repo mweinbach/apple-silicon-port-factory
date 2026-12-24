@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/xpsprint.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/xpsprint/ and xpsprint.spec).
+// Copyright (C) 2010-2026 the Wine project authors.
+
+/// `xpsprint.dll`: XPS Print API (`DllMain`, `StartXpsPrintJob`,
+/// `StartXpsPrintJob1`, and ordinal-only `@3` / `@5`) plus `IXpsPrintJob` (5
+/// slots), `IXpsPrintJobStream` (6 slots), and `IXpsDocumentPackageTarget` (6
+/// slots) backed by `PrintImgHost.winspool_call`.
+namespace win32_t3_print_img_1
+
+priv const XPS_JOB_IN_PROGRESS: u32 = 0u32
+priv const XPS_JOB_COMPLETED: u32 = 1u32
+priv const XPS_JOB_CANCELLED: u32 = 2u32
+priv const XPS_JOB_FAILED: u32 = 3u32
+
+priv const XPS_DOCUMENT_TYPE_XPS: u32 = 2u32
+
+priv struct XpsSharedJob {
+    wrappers: u32
+    printer_handle: u64
+    job_id: u32
+    progress_event: u64
+    completion_event: u64
+    bytes_written: u64
+    print_ticket: Vec<u8>
+    doc_closed: bool
+    ticket_closed: bool
+    completion: u32
+    job_status: i32
+}
+
+@derive(Copy, Eq)
+priv struct XpsJobObj {
+    job_key: u64
+    refs: u32
+}
+
+@derive(Copy, Eq)
+priv struct XpsStreamObj {
+    job_key: u64
+    is_ticket: bool
+    refs: u32
+}
+
+@derive(Copy, Eq)
+priv struct XpsTargetObj {
+    job_key: u64
+    refs: u32
+}
+
+priv fn xps_signal_event(ev: u64) needs { PrintImgHost } {
+    if ev != 0u64 { PrintImgHost.set_event(ev) }
+}
+
+priv fn xps_shared_release(mut state: PrintImgState, job_key: u64) needs { PrintImgHost } {
+    let .Some(job) = state.xps_jobs.remove(job_key) else { return }
+    if job.wrappers <= 1u32 {
+        let h = job.printer_handle
+        if h != 0u64 {
+            let a: Vec<u64> = [h]
+            let _ = PrintImgHost.winspool_call(.EndDocPrinter, a.view_of())
+            let _ = PrintImgHost.winspool_call(.ClosePrinter, a.view_of())
+        }
+    } else {
+        job.wrappers -= 1u32
+        state.xps_jobs.insert(job_key, move job)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IXpsPrintJob (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_xps_job(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(obj) = state.xps_job_objs.lookup(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IXPS_PRINT_JOB {
+                state.xps_job_objs.insert(a.rcx, XpsJobObj { job_key: obj.job_key, refs: obj.refs + 1u32 })
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                i32_to_rax(S_OK)
+            } else {
+                i32_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(obj) = state.xps_job_objs.lookup(a.rcx) else { return 0u64 }
+            let next = obj.refs + 1u32
+            state.xps_job_objs.insert(a.rcx, XpsJobObj { job_key: obj.job_key, refs: next })
+            u32_to_rax(next)
+        }
+        2u64 => {
+            let .Some(obj) = state.xps_job_objs.lookup(a.rcx) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let _ = state.xps_job_objs.remove(a.rcx)
+                priv_free(mut state, a.rcx)
+                xps_shared_release(mut state, obj.job_key)
+                0u64
+            } else {
+                let next = obj.refs - 1u32
+                state.xps_job_objs.insert(a.rcx, XpsJobObj { job_key: obj.job_key, refs: next })
+                u32_to_rax(next)
+            }
+        }
+        3u64 => {
+            // Cancel()
+            let .Some(obj) = state.xps_job_objs.lookup(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(job) = state.xps_jobs.remove(obj.job_key) else { return i32_to_rax(E_INVALIDARG) }
+            if job.completion == XPS_JOB_COMPLETED || job.completion == XPS_JOB_CANCELLED {
+                state.xps_jobs.insert(obj.job_key, move job)
+                return i32_to_rax(S_OK)
+            }
+            let h = job.printer_handle
+            let comp_ev = job.completion_event
+            job.completion = XPS_JOB_CANCELLED
+            job.job_status = hresult_from_win32(ERROR_PRINT_CANCELLED)
+            job.doc_closed = true
+            job.ticket_closed = true
+            job.printer_handle = 0u64
+            state.xps_jobs.insert(obj.job_key, move job)
+            if h != 0u64 {
+                let ha: Vec<u64> = [h]
+                let _ = PrintImgHost.winspool_call(.AbortPrinter, ha.view_of())
+                let _ = PrintImgHost.winspool_call(.ClosePrinter, ha.view_of())
+            }
+            xps_signal_event(comp_ev)
+            i32_to_rax(S_OK)
+        }
+        4u64 => {
+            // GetJobStatus(XPS_JOB_STATUS *jobStatus)
+            let .Some(obj) = state.xps_job_objs.lookup(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            let .Some(job) = state.xps_jobs.get_view(obj.job_key) else { return i32_to_rax(E_INVALIDARG) }
+            let active = if job.bytes_written > 0u64 || job.doc_closed { 1u32 } else { 0u32 }
+            let total = if job.doc_closed { 1u32 } else { 0u32 }
+            let _ = guest_wr_u32(a.rdx + 0u64, job.job_id)
+            let _ = guest_wr_u32(a.rdx + 4u64, active)
+            let _ = guest_wr_u32(a.rdx + 8u64, active)
+            let _ = guest_wr_u32(a.rdx + 12u64, total)
+            let _ = guest_wr_u32(a.rdx + 16u64, job.completion)
+            let _ = guest_wr_u32(a.rdx + 20u64, job.job_status.cast_unsigned())
+            i32_to_rax(S_OK)
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IXpsPrintJobStream (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn xps_stream_write(
+    mut state: PrintImgState,
+    this_va: u64,
+    pv: u64,
+    cb: u32,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, 0u32) }
+    let .Some(obj) = state.xps_stream_objs.lookup(this_va) else { return E_INVALIDARG }
+    if cb > 0u32 && pv == 0u64 { return E_POINTER }
+
+    if obj.is_ticket {
+        let .Some(job) = state.xps_jobs.remove(obj.job_key) else { return E_INVALIDARG }
+        if job.completion == XPS_JOB_CANCELLED {
+            state.xps_jobs.insert(obj.job_key, move job)
+            return E_ABORT
+        }
+        if job.ticket_closed {
+            state.xps_jobs.insert(obj.job_key, move job)
+            return E_UNEXPECTED
+        }
+        if cb > 0u32 {
+            if !valid_range(pv, cb.to_u64(), false) {
+                state.xps_jobs.insert(obj.job_key, move job)
+                return E_POINTER
+            }
+            for i in 0u64..cb.to_u64() {
+                job.print_ticket.push(port_guest_mem.GuestMemSys.rd_u8(pv + i))
+            }
+        }
+        state.xps_jobs.insert(obj.job_key, move job)
+        if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, cb) }
+        return S_OK
+    }
+
+    let .Some(jview) = state.xps_jobs.get_view(obj.job_key) else { return E_INVALIDARG }
+    if jview.completion == XPS_JOB_CANCELLED { return E_ABORT }
+    if jview.doc_closed || jview.printer_handle == 0u64 { return E_UNEXPECTED }
+    let h = jview.printer_handle
+    let prog_ev = jview.progress_event
+
+    let written: u32 = 0u32
+    if cb > 0u32 {
+        let w_slot = priv_alloc_zero(mut state, 4u64)
+        if w_slot == 0u64 { return E_OUTOFMEMORY }
+        let wa: Vec<u64> = [h, pv, cb.to_u64(), w_slot]
+        let ok = ws_bool(.WritePrinter, wa.view_of())
+        written = port_guest_mem.GuestMemSys.rd_u32(w_slot)
+        priv_free(mut state, w_slot)
+        if ok == 0i32 {
+            let hr = hresult_from_win32(get_last_error())
+            if state.xps_jobs.remove(obj.job_key) is .Some(job) {
+                job.completion = XPS_JOB_FAILED
+                job.job_status = hr
+                state.xps_jobs.insert(obj.job_key, move job)
+            }
+            return hr
+        }
+        if state.xps_jobs.remove(obj.job_key) is .Some(job) {
+            job.bytes_written = std.u64.saturating_add(job.bytes_written, written.to_u64())
+            state.xps_jobs.insert(obj.job_key, move job)
+        }
+    }
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, written) }
+    xps_signal_event(prog_ev)
+    S_OK
+}
+
+priv fn xps_stream_close(mut state: PrintImgState, this_va: u64) -> i32 needs { PrintImgHost } {
+    let .Some(obj) = state.xps_stream_objs.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(job) = state.xps_jobs.remove(obj.job_key) else { return E_INVALIDARG }
+    if obj.is_ticket {
+        job.ticket_closed = true
+        state.xps_jobs.insert(obj.job_key, move job)
+        return S_OK
+    }
+    if job.doc_closed {
+        state.xps_jobs.insert(obj.job_key, move job)
+        return S_OK
+    }
+    job.doc_closed = true
+    let h = job.printer_handle
+    let comp_ev = job.completion_event
+    job.printer_handle = 0u64
+    if job.completion == XPS_JOB_IN_PROGRESS {
+        job.completion = XPS_JOB_COMPLETED
+        job.job_status = S_OK
+    }
+    state.xps_jobs.insert(obj.job_key, move job)
+    if h != 0u64 {
+        let ha: Vec<u64> = [h]
+        let _ = PrintImgHost.winspool_call(.EndDocPrinter, ha.view_of())
+        let _ = PrintImgHost.winspool_call(.ClosePrinter, ha.view_of())
+    }
+    xps_signal_event(comp_ev)
+    S_OK
+}
+
+priv fn dispatch_xps_stream(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(obj) = state.xps_stream_objs.lookup(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IXPS_PRINT_JOB_STREAM || iid == IID_ISEQUENTIAL_STREAM {
+                state.xps_stream_objs.insert(a.rcx, XpsStreamObj {
+                    job_key: obj.job_key
+                    is_ticket: obj.is_ticket
+                    refs: obj.refs + 1u32
+                })
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                i32_to_rax(S_OK)
+            } else {
+                i32_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(obj) = state.xps_stream_objs.lookup(a.rcx) else { return 0u64 }
+            let next = obj.refs + 1u32
+            state.xps_stream_objs.insert(a.rcx, XpsStreamObj {
+                job_key: obj.job_key
+                is_ticket: obj.is_ticket
+                refs: next
+            })
+            u32_to_rax(next)
+        }
+        2u64 => {
+            let .Some(obj) = state.xps_stream_objs.lookup(a.rcx) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let _ = state.xps_stream_objs.remove(a.rcx)
+                priv_free(mut state, a.rcx)
+                xps_shared_release(mut state, obj.job_key)
+                0u64
+            } else {
+                let next = obj.refs - 1u32
+                state.xps_stream_objs.insert(a.rcx, XpsStreamObj {
+                    job_key: obj.job_key
+                    is_ticket: obj.is_ticket
+                    refs: next
+                })
+                u32_to_rax(next)
+            }
+        }
+        3u64 => {
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, 0u32) }
+            i32_to_rax(E_NOTIMPL)
+        }
+        4u64 => i32_to_rax(xps_stream_write(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        5u64 => i32_to_rax(xps_stream_close(mut state, a.rcx))
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IXpsDocumentPackageTarget (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_xps_target(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(obj) = state.xps_target_objs.lookup(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IXPS_DOCUMENT_PACKAGE_TARGET {
+                state.xps_target_objs.insert(a.rcx, XpsTargetObj { job_key: obj.job_key, refs: obj.refs + 1u32 })
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                i32_to_rax(S_OK)
+            } else {
+                i32_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(obj) = state.xps_target_objs.lookup(a.rcx) else { return 0u64 }
+            let next = obj.refs + 1u32
+            state.xps_target_objs.insert(a.rcx, XpsTargetObj { job_key: obj.job_key, refs: next })
+            u32_to_rax(next)
+        }
+        2u64 => {
+            let .Some(obj) = state.xps_target_objs.lookup(a.rcx) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let _ = state.xps_target_objs.remove(a.rcx)
+                priv_free(mut state, a.rcx)
+                xps_shared_release(mut state, obj.job_key)
+                0u64
+            } else {
+                let next = obj.refs - 1u32
+                state.xps_target_objs.insert(a.rcx, XpsTargetObj { job_key: obj.job_key, refs: next })
+                u32_to_rax(next)
+            }
+        }
+        3u64 => {
+            if a.rcx == 0u64 || !state.xps_target_objs.contains(a.rcx) { return i32_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            i32_to_rax(E_NOTIMPL)
+        }
+        4u64 => {
+            if a.rcx == 0u64 || !state.xps_target_objs.contains(a.rcx) { return i32_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            i32_to_rax(E_NOTIMPL)
+        }
+        5u64 => {
+            if a.rcx == 0u64 || !state.xps_target_objs.contains(a.rcx) { return i32_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, XPS_DOCUMENT_TYPE_XPS)
+            i32_to_rax(S_OK)
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal spooler job creation & exports
+// ---------------------------------------------------------------------------
+
+priv fn open_xps_spool_job(
+    mut state: PrintImgState,
+    printer_name_va: u64,
+    job_name_va: u64,
+    output_file_va: u64,
+    progress_ev: u64,
+    completion_ev: u64,
+    wrappers: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let .Some(pname) = read_wide_z_opt(printer_name_va, 4096u64) else { return .Err(E_POINTER) }
+    if pname.is_empty() { return .Err(E_INVALIDARG) }
+    if !ensure_tables(mut state) { return .Err(E_OUTOFMEMORY) }
+
+    let ph_slot = priv_alloc_zero(mut state, 8u64)
+    let pname_buf = alloc_scratch_wide_z(mut state, pname)
+    if ph_slot == 0u64 || pname_buf == 0u64 {
+        priv_free(mut state, ph_slot)
+        priv_free(mut state, pname_buf)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let oa: Vec<u64> = [pname_buf, ph_slot, 0u64]
+    let ok = ws_bool(.OpenPrinterW, oa.view_of())
+    let hprn = port_guest_mem.GuestMemSys.rd_u64(ph_slot)
+    priv_free(mut state, ph_slot)
+    priv_free(mut state, pname_buf)
+    if ok == 0i32 { return .Err(hresult_from_win32(get_last_error())) }
+    if hprn == 0u64 { return .Err(E_HANDLE) }
+
+    let jname = read_wide_z_opt(job_name_va, 4096u64) ?? "XPS Print Document"
+    let jname_buf = alloc_scratch_wide_z(mut state, jname)
+    let out_str = read_nonempty_wide_opt(output_file_va, 4096u64)
+    let out_buf: u64 = match out_str {
+        .Some(s) => alloc_scratch_wide_z(mut state, s)
+        .None => 0u64
+    }
+    let dtype_buf = alloc_scratch_wide_z(mut state, "XPS_PASS")
+    let doc_buf = priv_alloc_zero(mut state, 24u64)
+    if jname_buf == 0u64 || dtype_buf == 0u64 || doc_buf == 0u64 {
+        priv_free(mut state, jname_buf)
+        priv_free(mut state, out_buf)
+        priv_free(mut state, dtype_buf)
+        priv_free(mut state, doc_buf)
+        let ca: Vec<u64> = [hprn]
+        let _ = PrintImgHost.winspool_call(.ClosePrinter, ca.view_of())
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 0u64, jname_buf)
+    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 8u64, out_buf)
+    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 16u64, dtype_buf)
+    let sa: Vec<u64> = [hprn, 1u64, doc_buf]
+    let job_id = ws_u32(.StartDocPrinterW, sa.view_of())
+    priv_free(mut state, jname_buf)
+    priv_free(mut state, out_buf)
+    priv_free(mut state, dtype_buf)
+    priv_free(mut state, doc_buf)
+    if job_id == 0u32 {
+        let hr = hresult_from_win32(get_last_error())
+        let ca: Vec<u64> = [hprn]
+        let _ = PrintImgHost.winspool_call(.ClosePrinter, ca.view_of())
+        return .Err(hr)
+    }
+
+    let key = state.xps_next_job_key
+    state.xps_next_job_key += 1u64
+    state.xps_jobs.insert(key, XpsSharedJob {
+        wrappers
+        printer_handle: hprn
+        job_id
+        progress_event: progress_ev
+        completion_event: completion_ev
+        bytes_written: 0u64
+        print_ticket: []
+        doc_closed: false
+        ticket_closed: false
+        completion: XPS_JOB_IN_PROGRESS
+        job_status: S_OK
+    })
+    .Ok(key)
+}
+
+priv fn op_start_xps_print_job(mut state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let pname = a.rcx
+    let jname = a.rdx
+    let out_file = a.r8
+    let prog_ev = a.r9
+    let comp_ev = a.arg(4u64)
+    let pp_job = a.arg(7u64)
+    let pp_doc = a.arg(8u64)
+    let pp_ticket = a.arg(9u64)
+    write_null_out(pp_job)
+    write_null_out(pp_doc)
+    write_null_out(pp_ticket)
+    if pname == 0u64 || pp_job == 0u64 || pp_doc == 0u64 { return E_POINTER }
+
+    let wrappers = if pp_ticket != 0u64 { 3u32 } else { 2u32 }
+    let key = match open_xps_spool_job(mut state, pname, jname, out_file, prog_ev, comp_ev, wrappers) {
+        .Ok(k) => k
+        .Err(hr) => return hr
+    }
+    let jv: Vec<u64> = [state.tables.xps_job]
+    let sv: Vec<u64> = [state.tables.xps_stream]
+    let job_va = alloc_com_header(mut state, jv.view_of())
+    let doc_va = alloc_com_header(mut state, sv.view_of())
+    if job_va == 0u64 || doc_va == 0u64 {
+        priv_free(mut state, job_va)
+        priv_free(mut state, doc_va)
+        let _ = state.xps_jobs.remove(key)
+        return E_OUTOFMEMORY
+    }
+    state.xps_job_objs.insert(job_va, XpsJobObj { job_key: key, refs: 1u32 })
+    state.xps_stream_objs.insert(doc_va, XpsStreamObj { job_key: key, is_ticket: false, refs: 1u32 })
+    let _ = guest_wr_u64(pp_job, job_va)
+    let _ = guest_wr_u64(pp_doc, doc_va)
+    if pp_ticket != 0u64 {
+        let t_va = alloc_com_header(mut state, sv.view_of())
+        if t_va == 0u64 {
+            xps_shared_release(mut state, key)
+            return E_OUTOFMEMORY
+        }
+        state.xps_stream_objs.insert(t_va, XpsStreamObj { job_key: key, is_ticket: true, refs: 1u32 })
+        let _ = guest_wr_u64(pp_ticket, t_va)
+    }
+    xps_signal_event(prog_ev)
+    S_OK
+}
+
+priv fn op_start_xps_print_job1(mut state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let pname = a.rcx
+    let jname = a.rdx
+    let out_file = a.r8
+    let prog_ev = a.r9
+    let comp_ev = a.arg(4u64)
+    let pp_job = a.arg(5u64)
+    let pp_target = a.arg(6u64)
+    write_null_out(pp_job)
+    write_null_out(pp_target)
+    if pname == 0u64 || pp_job == 0u64 || pp_target == 0u64 { return E_POINTER }
+
+    let key = match open_xps_spool_job(mut state, pname, jname, out_file, prog_ev, comp_ev, 2u32) {
+        .Ok(k) => k
+        .Err(hr) => return hr
+    }
+    let jv: Vec<u64> = [state.tables.xps_job]
+    let tv: Vec<u64> = [state.tables.xps_target]
+    let job_va = alloc_com_header(mut state, jv.view_of())
+    let tgt_va = alloc_com_header(mut state, tv.view_of())
+    if job_va == 0u64 || tgt_va == 0u64 {
+        priv_free(mut state, job_va)
+        priv_free(mut state, tgt_va)
+        let _ = state.xps_jobs.remove(key)
+        return E_OUTOFMEMORY
+    }
+    state.xps_job_objs.insert(job_va, XpsJobObj { job_key: key, refs: 1u32 })
+    state.xps_target_objs.insert(tgt_va, XpsTargetObj { job_key: key, refs: 1u32 })
+    let _ = guest_wr_u64(pp_job, job_va)
+    let _ = guest_wr_u64(pp_target, tgt_va)
+    xps_signal_event(prog_ev)
+    S_OK
+}

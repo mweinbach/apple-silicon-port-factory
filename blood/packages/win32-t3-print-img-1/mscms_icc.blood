@@ -1,0 +1,1450 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms.rs and
+// crates/win32-rt/src/misc/mscms/{catalog,matrix}.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/mscms/).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` ICC v2/v4 profile engine, built-in sRGB/scRGB profile builders,
+/// header/tag-table parser & writer, `IccTags` validator, `ToneCurve`, 3x3
+/// matrix & Lab/XYZ math, `ParsedColorModel`, `GdiMapper`, pixel/color
+/// converters, `Catalog`, and `MscmsState` container.
+namespace win32_t3_print_img_1
+
+// ---------------------------------------------------------------------------
+// Constants & ICC FourCC signatures (typed u32; zero *_TAG u64 constants)
+// ---------------------------------------------------------------------------
+
+priv const PROFILE_FILENAME: u32 = 1u32
+priv const PROFILE_MEMBUFFER: u32 = 2u32
+priv const PROFILE_READ: u32 = 1u32
+priv const PROFILE_READWRITE: u32 = 2u32
+
+priv const ENUM_TYPE_VERSION: u32 = 0x0300u32
+priv const ENUMTYPE_SIZE: u64 = 96u64
+priv const PROFILE_STRUCT_SIZE: u64 = 24u64
+priv const PROFILEHEADER_SIZE: u64 = 128u64
+priv const LCS_PREFIX_SIZE: u64 = 68u64
+
+priv const ET_DEVICENAME: u32 = 0x0000_0001u32
+priv const ET_CMMTYPE: u32 = 0x0000_0010u32
+priv const ET_CLASS: u32 = 0x0000_0020u32
+priv const ET_DATACOLORSPACE: u32 = 0x0000_0040u32
+priv const ET_CONNECTIONSPACE: u32 = 0x0000_0080u32
+priv const ET_SIGNATURE: u32 = 0x0000_0100u32
+priv const ET_PLATFORM: u32 = 0x0000_0200u32
+priv const ET_PROFILEFLAGS: u32 = 0x0000_0400u32
+priv const ET_MANUFACTURER: u32 = 0x0000_0800u32
+priv const ET_MODEL: u32 = 0x0000_1000u32
+priv const ET_ATTRIBUTES: u32 = 0x0000_2000u32
+priv const ET_RENDERINGINTENT: u32 = 0x0000_4000u32
+priv const ET_CREATOR: u32 = 0x0000_8000u32
+priv const ET_DEVICECLASS: u32 = 0x0001_0000u32
+
+pub const LCS_CALIBRATED_RGB: u32 = 0x0000_0000u32
+pub const LCS_SRGB: u32 = 0x7352_4742u32               // 'sRGB'
+pub const LCS_WINDOWS_COLOR_SPACE: u32 = 0x5769_6E20u32 // 'Win '
+
+priv const ICC_SIGNATURE: u32 = 0x6163_7370u32  // 'acsp'
+priv const SIG_MSFT: u32 = 0x4D53_4654u32       // 'MSFT'
+priv const SIG_IEC: u32 = 0x4945_4320u32        // 'IEC '
+priv const CLASS_MONITOR: u32 = 0x6D6E_7472u32  // 'mntr'
+priv const CLASS_SCANNER: u32 = 0x7363_6E72u32  // 'scnr'
+priv const CLASS_PRINTER: u32 = 0x7072_7472u32  // 'prtr'
+priv const CLASS_COLORSPACE: u32 = 0x7370_6163u32 // 'spac'
+priv const CLASS_CAMP: u32 = 0x6361_6D70u32     // 'camp'
+priv const CLASS_GMMP: u32 = 0x676D_6D70u32     // 'gmmp'
+priv const SPACE_XYZ: u32 = 0x5859_5A20u32      // 'XYZ '
+priv const SPACE_LAB: u32 = 0x4C61_6220u32      // 'Lab '
+priv const SPACE_RGB: u32 = 0x5247_4220u32      // 'RGB '
+priv const SPACE_GRAY: u32 = 0x4752_4159u32     // 'GRAY'
+priv const SPACE_CMYK: u32 = 0x434D_594Bu32     // 'CMYK'
+
+priv const SIG_DESC: u32 = 0x6465_7363u32       // 'desc'
+priv const SIG_CPRT: u32 = 0x6370_7274u32       // 'cprt'
+priv const SIG_WTPT: u32 = 0x7774_7074u32       // 'wtpt'
+priv const SIG_RXYZ: u32 = 0x7258_595Au32       // 'rXYZ'
+priv const SIG_GXYZ: u32 = 0x6758_595Au32       // 'gXYZ'
+priv const SIG_BXYZ: u32 = 0x6258_595Au32       // 'bXYZ'
+priv const SIG_RTRC: u32 = 0x7254_5243u32       // 'rTRC'
+priv const SIG_GTRC: u32 = 0x6754_5243u32       // 'gTRC'
+priv const SIG_BTRC: u32 = 0x6254_5243u32       // 'bTRC'
+priv const SIG_KTRC: u32 = 0x6B54_5243u32       // 'kTRC'
+priv const SIG_NCL2: u32 = 0x6E63_6C32u32       // 'ncl2'
+priv const SIG_DMND: u32 = 0x646D_6E64u32       // 'dmnd'
+priv const SIG_DMDD: u32 = 0x646D_6464u32       // 'dmdd'
+priv const SIG_VCGT: u32 = 0x7663_6774u32       // 'vcgt'
+priv const SIG_A2B0: u32 = 0x4132_4230u32       // 'A2B0'
+priv const SIG_B2A0: u32 = 0x4232_4130u32       // 'B2A0'
+priv const SIG_PS2I: u32 = 0x7073_3269u32       // 'ps2i'
+priv const SIG_PS2S: u32 = 0x7073_3273u32       // 'ps2s'
+priv const SIG_PSD0: u32 = 0x7073_6430u32       // 'psd0'
+
+priv const COLOR_GRAY: u32 = 1u32
+priv const COLOR_RGB: u32 = 2u32
+priv const COLOR_XYZ: u32 = 3u32
+priv const COLOR_YXY: u32 = 4u32
+priv const COLOR_LAB: u32 = 5u32
+priv const COLOR_3_CHANNEL: u32 = 6u32
+priv const COLOR_CMYK: u32 = 7u32
+
+priv const BM_X555RGB: u32 = 0x0000u32
+priv const BM_565RGB: u32 = 0x0001u32
+priv const BM_RGBTRIPLETS: u32 = 0x0002u32
+priv const BM_BGRTRIPLETS: u32 = 0x0004u32
+priv const BM_XRGBQUADS: u32 = 0x0008u32
+priv const BM_10B_RGB: u32 = 0x0009u32
+priv const BM_16B_RGB: u32 = 0x000Au32
+priv const BM_XBGRQUADS: u32 = 0x0010u32
+priv const BM_CMYKQUADS: u32 = 0x0020u32
+priv const BM_GRAY: u32 = 0x0209u32
+priv const BM_KYMCQUADS: u32 = 0x0305u32
+priv const BM_16B_GRAY: u32 = 0x0505u32
+priv const BM_32B_SCRGB: u32 = 0x0601u32
+priv const BM_32B_SCARGB: u32 = 0x0602u32
+priv const BM_R10G10B10A2: u32 = 0x0701u32
+priv const BM_R16G16B16A16_FLOAT: u32 = 0x0703u32
+
+priv const DEFAULT_COLOR_DIR_WIN: str = "C:\\Windows\\System32\\spool\\drivers\\color"
+priv const DEFAULT_SRGB_FILENAME: str = "sRGB Color Space Profile.icm"
+priv const MAX_ICC_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MSCMS_HANDLE_FIRST: u32 = 0x6000_0000u32
+
+priv const D50_WHITE: [f64; 3] = [0.96420288f64, 1.0f64, 0.82490540f64]
+priv const XYZ_SCALE: f64 = 65535.0f64 / 32768.0f64
+
+priv const SRGB_TO_XYZ_D50: [f64; 9] = [
+    0.43606567f64, 0.38514709f64, 0.14306641f64,
+    0.22248840f64, 0.71687317f64, 0.06060791f64,
+    0.01391602f64, 0.09707642f64, 0.71409607f64,
+]
+
+priv const IDENTITY_MAT9: [f64; 9] = [
+    1.0f64, 0.0f64, 0.0f64,
+    0.0f64, 1.0f64, 0.0f64,
+    0.0f64, 0.0f64, 1.0f64,
+]
+
+// ---------------------------------------------------------------------------
+// State structs
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct ProfileHeader {
+    ph_size: u32
+    ph_cmm_type: u32
+    ph_version: u32
+    ph_class: u32
+    ph_data_color_space: u32
+    ph_connection_space: u32
+    ph_dt0: u32
+    ph_dt1: u32
+    ph_dt2: u32
+    ph_signature: u32
+    ph_platform: u32
+    ph_profile_flags: u32
+    ph_manufacturer: u32
+    ph_model: u32
+    ph_attr0: u32
+    ph_attr1: u32
+    ph_rendering_intent: u32
+    ph_illum_x: i32
+    ph_illum_y: i32
+    ph_illum_z: i32
+    ph_creator: u32
+    ph_reserved: [u8; 44]
+}
+
+@derive(Eq)
+priv struct LcsPrefix {
+    lcs_signature: u32
+    lcs_version: u32
+    lcs_size: u32
+    lcs_cs_type: u32
+    lcs_intent: u32
+    rx: i32
+    ry: i32
+    rz: i32
+    gx: i32
+    gy: i32
+    gz: i32
+    bx: i32
+    by: i32
+    bz: i32
+    gamma_red: u32
+    gamma_green: u32
+    gamma_blue: u32
+}
+
+@derive(Copy, Eq)
+priv struct IccTagEntry {
+    sig: u32
+    offset: u32
+    size: u32
+}
+
+priv enum ToneCurve {
+    Identity
+    Gamma(f64)
+    Lut(Vec<f64>)
+    Parametric {
+        func_type: u16
+        g: f64
+        a: f64
+        b: f64
+        c: f64
+        d: f64
+        e: f64
+        f: f64
+    }
+}
+
+priv struct ParsedColorModel {
+    data_space: u32
+    to_xyz: [f64; 9]
+    from_xyz: [f64; 9]
+    trc_r: Option<ToneCurve>
+    trc_g: Option<ToneCurve>
+    trc_b: Option<ToneCurve>
+    trc_k: Option<ToneCurve>
+}
+
+priv struct GdiMapperEntry {
+    src: ParsedColorModel
+    dst: ParsedColorModel
+}
+
+priv struct ProfileObj {
+    data: Vec<u8>
+    access: u32
+    win_path: Option<str>
+    host_path: Option<str>
+    dirty: bool
+    model: ParsedColorModel
+}
+
+priv struct TransformObj {
+    wcs: bool
+    src: ParsedColorModel
+    dst: ParsedColorModel
+    identity_rgb: bool
+}
+
+priv struct MscmsCatalog {
+    names: Map<str, str>
+    removed: Set<str>
+    preferred: Vec<str>
+}
+
+@derive(Eq, Hash)
+priv struct WcsDefaultKey {
+    scope: u32
+    device: str
+    subtype: u32
+    id: u32
+}
+
+@derive(Eq, Hash)
+priv struct DevClassKey {
+    device: str
+    class: u32
+}
+
+priv struct WcsSettings {
+    enabled: Set<DevClassKey>
+    associations: Map<str, Vec<str>>
+    defaults: Map<WcsDefaultKey, Option<str>>
+    intent_sys: Option<u32>
+    intent_user: Option<u32>
+    calibration: bool
+}
+
+@derive(Eq, Hash)
+priv struct DeviceConfigKey {
+    scope: u32
+    class: u32
+    device: str
+}
+
+@derive(Eq, Hash)
+priv struct ScopeDeviceKey {
+    scope: u32
+    device: str
+}
+
+@derive(Eq, Hash)
+priv struct SnapshotKey {
+    class: u32
+    device: str
+    advanced_color: bool
+}
+
+@derive(Copy, Eq)
+priv struct DccwListOwned {
+    buf_va: u64
+    cch: u32
+}
+
+priv struct MscmsRetailState {
+    device_config: Map<DeviceConfigKey, Vec<u8>>
+    ac_associations: Map<ScopeDeviceKey, Vec<str>>
+    system_snapshots: Map<SnapshotKey, Vec<str>>
+    dccw_lists: Map<u64, DccwListOwned>
+    prop_strings: Set<u64>
+    cpl_depth: Map<u64, u32>
+}
+
+priv struct MscmsState {
+    next_handle: u32
+    next_mapper: u64
+    catalog: MscmsCatalog
+    settings: WcsSettings
+    retail: MscmsRetailState
+    profiles: Map<u64, ProfileObj>
+    transforms: Map<u64, TransformObj>
+    mappers: Map<u64, GdiMapperEntry>
+    standard_profiles: Map<u32, str>
+    device_associations: Map<str, Vec<str>>
+    registered_cmms: Map<u32, str>
+    selected_cmm: u32
+}
+
+priv fn mscms_state_new() -> MscmsState {
+    let std_profs: Map<u32, str> = Map.new()
+    let srgb_full = "$DEFAULT_COLOR_DIR_WIN\\$DEFAULT_SRGB_FILENAME"
+    std_profs.insert(LCS_SRGB, srgb_full.clone())
+    std_profs.insert(LCS_WINDOWS_COLOR_SPACE, move srgb_full)
+    MscmsState {
+        next_handle: MSCMS_HANDLE_FIRST
+        next_mapper: 1u64
+        catalog: MscmsCatalog { names: Map.new(), removed: Set.new(), preferred: [] }
+        settings: WcsSettings {
+            enabled: Set.new()
+            associations: Map.new()
+            defaults: Map.new()
+            intent_sys: .None
+            intent_user: .None
+            calibration: false
+        }
+        retail: MscmsRetailState {
+            device_config: Map.new()
+            ac_associations: Map.new()
+            system_snapshots: Map.new()
+            dccw_lists: Map.new()
+            prop_strings: Set.new()
+            cpl_depth: Map.new()
+        }
+        profiles: Map.new()
+        transforms: Map.new()
+        mappers: Map.new()
+        standard_profiles: move std_profs
+        device_associations: Map.new()
+        registered_cmms: Map.new()
+        selected_cmm: SIG_MSFT
+    }
+}
+
+priv fn mscms_alloc_handle(mut state: PrintImgState) -> u64 {
+    let id = state.mscms.next_handle
+    let next = wrap_add32(id, 0x10u32)
+    state.mscms.next_handle = if next < MSCMS_HANDLE_FIRST { MSCMS_HANDLE_FIRST } else { next }
+    id.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Built-in ICC v2.1 sRGB & linear scRGB builders
+// ---------------------------------------------------------------------------
+
+priv fn srgb_eotf(u: f64) -> f64 {
+    let x = clamp_f64(u, 0.0f64, 1.0f64)
+    if x <= 0.04045f64 { x / 12.92f64 } else { std.f64.pow((x + 0.055f64) / 1.055f64, 2.4f64) }
+}
+
+priv fn srgb_oetf(v: f64) -> f64 {
+    let x = clamp_f64(v, 0.0f64, 1.0f64)
+    if x <= 0.0031308f64 { x * 12.92f64 } else { 1.055f64 * std.f64.pow(x, 1.0f64 / 2.4f64) - 0.055f64 }
+}
+
+priv fn make_xyz_tag(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity_u8(20u64)
+    b.push_u32_be(SPACE_XYZ)
+    b.push_u32_be(0u32)
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(x * 65536.0f64)).cast_unsigned())
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(y * 65536.0f64)).cast_unsigned())
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(z * 65536.0f64)).cast_unsigned())
+    move b
+}
+
+priv fn make_desc_tag(ascii: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(SIG_DESC)
+    b.push_u32_be(0u32)
+    b.push_u32_be((ascii.len() + 1u64).to_u32())
+    b.push_str(ascii)
+    b.push_byte(0u8)
+    for _ in 0u64..78u64 { b.push_byte(0u8) }
+    move b
+}
+
+priv fn make_text_tag(ascii: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(0x7465_7874u32) // 'text'
+    b.push_u32_be(0u32)
+    b.push_str(ascii)
+    b.push_byte(0u8)
+    move b
+}
+
+priv fn make_srgb_curv_tag() -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity_u8(524u64)
+    b.push_u32_be(0x6375_7276u32) // 'curv'
+    b.push_u32_be(0u32)
+    b.push_u32_be(256u32)
+    for i in 0u64..256u64 {
+        let lin = srgb_eotf(i.to_f64() / 255.0f64)
+        b.push_u16_be(quant_u16(lin))
+    }
+    move b
+}
+
+priv fn make_gamma_curv_tag(gamma: f64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity_u8(14u64)
+    b.push_u32_be(0x6375_7276u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    let q = std.f64.to_u32_sat(clamp_f64(std.f64.round(gamma * 256.0f64), 1.0f64, 65535.0f64)).to_u16()
+    b.push_u16_be(q)
+    move b
+}
+
+priv fn append_icc_blob(mut data_buf: Vec<u8>, table_end: u64, blob: [u8]) -> (u32, u32) {
+    while (data_buf.len() % 4u64) != 0u64 { data_buf.push_byte(0u8) }
+    let off = (table_end + data_buf.len()).to_u32()
+    data_buf.push_bytes(blob)
+    (off, blob.len().to_u32())
+}
+
+priv fn build_icc_rgb_profile(
+    desc: str,
+    r_xyz: [f64; 3],
+    g_xyz: [f64; 3],
+    b_xyz: [f64; 3],
+    r_trc: [u8],
+    g_trc_opt: Option<Vec<u8>>,
+    b_trc_opt: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let table_end = 128u64 + 4u64 + 9u64 * 12u64
+    let data_buf: Vec<u8> = []
+    let entries: Vec<IccTagEntry> = Vec.with_capacity(9u64)
+
+    let desc_b = make_desc_tag(desc)
+    let cprt_b = make_text_tag("Public Domain sRGB ICC v2.1")
+    let wtpt_b = make_xyz_tag(0.96420288f64, 1.0f64, 0.82490540f64)
+    let rxyz_b = make_xyz_tag(r_xyz[0u64], r_xyz[1u64], r_xyz[2u64])
+    let gxyz_b = make_xyz_tag(g_xyz[0u64], g_xyz[1u64], g_xyz[2u64])
+    let bxyz_b = make_xyz_tag(b_xyz[0u64], b_xyz[1u64], b_xyz[2u64])
+
+    let (o0, s0) = append_icc_blob(mut data_buf, table_end, desc_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_DESC, offset: o0, size: s0 })
+    let (o1, s1) = append_icc_blob(mut data_buf, table_end, cprt_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_CPRT, offset: o1, size: s1 })
+    let (o2, s2) = append_icc_blob(mut data_buf, table_end, wtpt_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_WTPT, offset: o2, size: s2 })
+    let (o3, s3) = append_icc_blob(mut data_buf, table_end, rxyz_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_RXYZ, offset: o3, size: s3 })
+    let (o4, s4) = append_icc_blob(mut data_buf, table_end, gxyz_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_GXYZ, offset: o4, size: s4 })
+    let (o5, s5) = append_icc_blob(mut data_buf, table_end, bxyz_b.view_of())
+    entries.push(IccTagEntry { sig: SIG_BXYZ, offset: o5, size: s5 })
+
+    let (or, sr) = append_icc_blob(mut data_buf, table_end, r_trc)
+    entries.push(IccTagEntry { sig: SIG_RTRC, offset: or, size: sr })
+    if g_trc_opt.is_none() && b_trc_opt.is_none() {
+        entries.push(IccTagEntry { sig: SIG_GTRC, offset: or, size: sr })
+        entries.push(IccTagEntry { sig: SIG_BTRC, offset: or, size: sr })
+    } else {
+        let (og, sg) = match g_trc_opt {
+            .Some(gb) => append_icc_blob(mut data_buf, table_end, gb.view_of())
+            .None => append_icc_blob(mut data_buf, table_end, r_trc)
+        }
+        let (ob, sb) = match b_trc_opt {
+            .Some(bb) => append_icc_blob(mut data_buf, table_end, bb.view_of())
+            .None => append_icc_blob(mut data_buf, table_end, r_trc)
+        }
+        entries.push(IccTagEntry { sig: SIG_GTRC, offset: og, size: sg })
+        entries.push(IccTagEntry { sig: SIG_BTRC, offset: ob, size: sb })
+    }
+    while (data_buf.len() % 4u64) != 0u64 { data_buf.push_byte(0u8) }
+
+    let total = (table_end + data_buf.len()).to_u32()
+    let out: Vec<u8> = Vec.with_capacity_u8(table_end + data_buf.len())
+    out.resize_u8(table_end, 0u8)
+    write_be_u32_vec(mut out, 0u64, total)
+    write_be_u32_vec(mut out, 4u64, SIG_MSFT)
+    write_be_u32_vec(mut out, 8u64, 0x0210_0000u32)
+    write_be_u32_vec(mut out, 12u64, CLASS_MONITOR)
+    write_be_u32_vec(mut out, 16u64, SPACE_RGB)
+    write_be_u32_vec(mut out, 20u64, SPACE_XYZ)
+    write_be_u32_vec(mut out, 36u64, ICC_SIGNATURE)
+    write_be_u32_vec(mut out, 40u64, SIG_MSFT)
+    write_be_u32_vec(mut out, 48u64, SIG_IEC)
+    write_be_u32_vec(mut out, 52u64, LCS_SRGB)
+    write_be_u32_vec(mut out, 64u64, 0u32)
+    write_be_u32_vec(mut out, 68u64, 0x0000_F6D6u32)
+    write_be_u32_vec(mut out, 72u64, 0x0001_0000u32)
+    write_be_u32_vec(mut out, 76u64, 0x0000_D32Du32)
+    write_be_u32_vec(mut out, 80u64, SIG_IEC)
+    write_be_u32_vec(mut out, 128u64, 9u32)
+    for i in 0u64..9u64 {
+        let base = 132u64 + i * 12u64
+        write_be_u32_vec(mut out, base, entries[i].sig)
+        write_be_u32_vec(mut out, base + 4u64, entries[i].offset)
+        write_be_u32_vec(mut out, base + 8u64, entries[i].size)
+    }
+    out.push_bytes(data_buf.view_of())
+    move out
+}
+
+priv fn builtin_srgb_icc_bytes() -> Vec<u8> {
+    let trc = make_srgb_curv_tag()
+    build_icc_rgb_profile(
+        "sRGB IEC61966-2.1",
+        [0.43606567f64, 0.22248840f64, 0.01391602f64],
+        [0.38514709f64, 0.71687317f64, 0.09707642f64],
+        [0.14306641f64, 0.06060791f64, 0.71409607f64],
+        trc.view_of(),
+        .None,
+        .None,
+    )
+}
+
+priv fn builtin_scrgb_icc_bytes() -> Vec<u8> {
+    let trc = make_gamma_curv_tag(1.0f64)
+    let bytes = build_icc_rgb_profile(
+        "Linear sRGB",
+        [0.43606567f64, 0.22248840f64, 0.01391602f64],
+        [0.38514709f64, 0.71687317f64, 0.09707642f64],
+        [0.14306641f64, 0.06060791f64, 0.71409607f64],
+        trc.view_of(),
+        .None,
+        .None,
+    )
+    bytes[52u64] = 0u8
+    bytes[53u64] = 0u8
+    bytes[54u64] = 0u8
+    bytes[55u64] = 0u8
+    move bytes
+}
+
+// ---------------------------------------------------------------------------
+// Header & tag table helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_icc_header(data: [u8]) -> Option<ProfileHeader> {
+    if data.len() < 128u64 { return .None }
+    let res: [u8; 44] = [0u8; 44]
+    for i in 0u64..44u64 { res[i] = data[84u64 + i] }
+    .Some(ProfileHeader {
+        ph_size: std.bytes.load_u32_be(data, 0u64)
+        ph_cmm_type: std.bytes.load_u32_be(data, 4u64)
+        ph_version: std.bytes.load_u32_be(data, 8u64)
+        ph_class: std.bytes.load_u32_be(data, 12u64)
+        ph_data_color_space: std.bytes.load_u32_be(data, 16u64)
+        ph_connection_space: std.bytes.load_u32_be(data, 20u64)
+        ph_dt0: std.bytes.load_u32_be(data, 24u64)
+        ph_dt1: std.bytes.load_u32_be(data, 28u64)
+        ph_dt2: std.bytes.load_u32_be(data, 32u64)
+        ph_signature: std.bytes.load_u32_be(data, 36u64)
+        ph_platform: std.bytes.load_u32_be(data, 40u64)
+        ph_profile_flags: std.bytes.load_u32_be(data, 44u64)
+        ph_manufacturer: std.bytes.load_u32_be(data, 48u64)
+        ph_model: std.bytes.load_u32_be(data, 52u64)
+        ph_attr0: std.bytes.load_u32_be(data, 56u64)
+        ph_attr1: std.bytes.load_u32_be(data, 60u64)
+        ph_rendering_intent: std.bytes.load_u32_be(data, 64u64)
+        ph_illum_x: std.bytes.load_i32_be(data, 68u64)
+        ph_illum_y: std.bytes.load_i32_be(data, 72u64)
+        ph_illum_z: std.bytes.load_i32_be(data, 76u64)
+        ph_creator: std.bytes.load_u32_be(data, 80u64)
+        ph_reserved: res
+    })
+}
+
+priv fn write_icc_header_guest(dst: u64, h: ProfileHeader) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(dst + 0u64, h.ph_size)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 4u64, h.ph_cmm_type)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 8u64, h.ph_version)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 12u64, h.ph_class)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 16u64, h.ph_data_color_space)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 20u64, h.ph_connection_space)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 24u64, h.ph_dt0)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 28u64, h.ph_dt1)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 32u64, h.ph_dt2)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 36u64, h.ph_signature)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 40u64, h.ph_platform)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 44u64, h.ph_profile_flags)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 48u64, h.ph_manufacturer)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 52u64, h.ph_model)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 56u64, h.ph_attr0)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 60u64, h.ph_attr1)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 64u64, h.ph_rendering_intent)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 68u64, h.ph_illum_x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 72u64, h.ph_illum_y.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 76u64, h.ph_illum_z.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 80u64, h.ph_creator)
+    for i in 0u64..44u64 {
+        port_guest_mem.GuestMemSys.wr_u8(dst + 84u64 + i, h.ph_reserved[i])
+    }
+}
+
+priv fn read_icc_header_guest(src: u64) -> ProfileHeader needs { port_guest_mem.GuestMemSys } {
+    let res: [u8; 44] = [0u8; 44]
+    for i in 0u64..44u64 { res[i] = port_guest_mem.GuestMemSys.rd_u8(src + 84u64 + i) }
+    ProfileHeader {
+        ph_size: port_guest_mem.GuestMemSys.rd_u32(src + 0u64)
+        ph_cmm_type: port_guest_mem.GuestMemSys.rd_u32(src + 4u64)
+        ph_version: port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
+        ph_class: port_guest_mem.GuestMemSys.rd_u32(src + 12u64)
+        ph_data_color_space: port_guest_mem.GuestMemSys.rd_u32(src + 16u64)
+        ph_connection_space: port_guest_mem.GuestMemSys.rd_u32(src + 20u64)
+        ph_dt0: port_guest_mem.GuestMemSys.rd_u32(src + 24u64)
+        ph_dt1: port_guest_mem.GuestMemSys.rd_u32(src + 28u64)
+        ph_dt2: port_guest_mem.GuestMemSys.rd_u32(src + 32u64)
+        ph_signature: port_guest_mem.GuestMemSys.rd_u32(src + 36u64)
+        ph_platform: port_guest_mem.GuestMemSys.rd_u32(src + 40u64)
+        ph_profile_flags: port_guest_mem.GuestMemSys.rd_u32(src + 44u64)
+        ph_manufacturer: port_guest_mem.GuestMemSys.rd_u32(src + 48u64)
+        ph_model: port_guest_mem.GuestMemSys.rd_u32(src + 52u64)
+        ph_attr0: port_guest_mem.GuestMemSys.rd_u32(src + 56u64)
+        ph_attr1: port_guest_mem.GuestMemSys.rd_u32(src + 60u64)
+        ph_rendering_intent: port_guest_mem.GuestMemSys.rd_u32(src + 64u64)
+        ph_illum_x: port_guest_mem.GuestMemSys.rd_u32(src + 68u64).cast_signed()
+        ph_illum_y: port_guest_mem.GuestMemSys.rd_u32(src + 72u64).cast_signed()
+        ph_illum_z: port_guest_mem.GuestMemSys.rd_u32(src + 76u64).cast_signed()
+        ph_creator: port_guest_mem.GuestMemSys.rd_u32(src + 80u64)
+        ph_reserved: res
+    }
+}
+
+priv fn write_icc_header_vec(mut data: Vec<u8>, h: ProfileHeader) -> bool {
+    if data.len() < 128u64 { return false }
+    write_be_u32_vec(mut data, 0u64, h.ph_size)
+    write_be_u32_vec(mut data, 4u64, h.ph_cmm_type)
+    write_be_u32_vec(mut data, 8u64, h.ph_version)
+    write_be_u32_vec(mut data, 12u64, h.ph_class)
+    write_be_u32_vec(mut data, 16u64, h.ph_data_color_space)
+    write_be_u32_vec(mut data, 20u64, h.ph_connection_space)
+    write_be_u32_vec(mut data, 24u64, h.ph_dt0)
+    write_be_u32_vec(mut data, 28u64, h.ph_dt1)
+    write_be_u32_vec(mut data, 32u64, h.ph_dt2)
+    write_be_u32_vec(mut data, 36u64, h.ph_signature)
+    write_be_u32_vec(mut data, 40u64, h.ph_platform)
+    write_be_u32_vec(mut data, 44u64, h.ph_profile_flags)
+    write_be_u32_vec(mut data, 48u64, h.ph_manufacturer)
+    write_be_u32_vec(mut data, 52u64, h.ph_model)
+    write_be_u32_vec(mut data, 56u64, h.ph_attr0)
+    write_be_u32_vec(mut data, 60u64, h.ph_attr1)
+    write_be_u32_vec(mut data, 64u64, h.ph_rendering_intent)
+    write_be_u32_vec(mut data, 68u64, h.ph_illum_x.cast_unsigned())
+    write_be_u32_vec(mut data, 72u64, h.ph_illum_y.cast_unsigned())
+    write_be_u32_vec(mut data, 76u64, h.ph_illum_z.cast_unsigned())
+    write_be_u32_vec(mut data, 80u64, h.ph_creator)
+    for i in 0u64..44u64 { data[84u64 + i] = h.ph_reserved[i] }
+    true
+}
+
+priv fn read_lcs_prefix_guest(src: u64) -> LcsPrefix needs { port_guest_mem.GuestMemSys } {
+    LcsPrefix {
+        lcs_signature: port_guest_mem.GuestMemSys.rd_u32(src + 0u64)
+        lcs_version: port_guest_mem.GuestMemSys.rd_u32(src + 4u64)
+        lcs_size: port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
+        lcs_cs_type: port_guest_mem.GuestMemSys.rd_u32(src + 12u64)
+        lcs_intent: port_guest_mem.GuestMemSys.rd_u32(src + 16u64)
+        rx: port_guest_mem.GuestMemSys.rd_u32(src + 20u64).cast_signed()
+        ry: port_guest_mem.GuestMemSys.rd_u32(src + 24u64).cast_signed()
+        rz: port_guest_mem.GuestMemSys.rd_u32(src + 28u64).cast_signed()
+        gx: port_guest_mem.GuestMemSys.rd_u32(src + 32u64).cast_signed()
+        gy: port_guest_mem.GuestMemSys.rd_u32(src + 36u64).cast_signed()
+        gz: port_guest_mem.GuestMemSys.rd_u32(src + 40u64).cast_signed()
+        bx: port_guest_mem.GuestMemSys.rd_u32(src + 44u64).cast_signed()
+        by: port_guest_mem.GuestMemSys.rd_u32(src + 48u64).cast_signed()
+        bz: port_guest_mem.GuestMemSys.rd_u32(src + 52u64).cast_signed()
+        gamma_red: port_guest_mem.GuestMemSys.rd_u32(src + 56u64)
+        gamma_green: port_guest_mem.GuestMemSys.rd_u32(src + 60u64)
+        gamma_blue: port_guest_mem.GuestMemSys.rd_u32(src + 64u64)
+    }
+}
+
+priv fn parse_icc_tag_table(data: [u8]) -> Vec<IccTagEntry> {
+    if data.len() < 132u64 { return [] }
+    let count = std.bytes.load_u32_be(data, 128u64).to_u64()
+    let .Some(bytes) = checked_mul64(count, 12u64) else { return [] }
+    let .Some(end) = checked_add64(132u64, bytes) else { return [] }
+    if end > data.len() { return [] }
+    let out: Vec<IccTagEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = 132u64 + i * 12u64
+        out.push(IccTagEntry {
+            sig: std.bytes.load_u32_be(data, base)
+            offset: std.bytes.load_u32_be(data, base + 4u64)
+            size: std.bytes.load_u32_be(data, base + 8u64)
+        })
+    }
+    move out
+}
+
+priv fn is_valid_icc_profile(data: [u8]) -> bool {
+    if data.len() < 132u64 { return false }
+    if std.bytes.load_u32_be(data, 36u64) != ICC_SIGNATURE { return false }
+    let count = std.bytes.load_u32_be(data, 128u64).to_u64()
+    let .Some(bytes) = checked_mul64(count, 12u64) else { return false }
+    let .Some(end) = checked_add64(132u64, bytes) else { return false }
+    end <= data.len()
+}
+
+priv fn find_icc_tag(data: [u8], sig: u32) -> Option<IccTagEntry> {
+    let tags = parse_icc_tag_table(data)
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        if t.sig == sig {
+            let .Some(end) = checked_add64(t.offset.to_u64(), t.size.to_u64()) else { return .None }
+            if end <= data.len() { return .Some(t) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn is_icc_tag_linked(data: [u8], target: IccTagEntry) -> bool {
+    let tags = parse_icc_tag_table(data)
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        if t.sig != target.sig && t.offset == target.offset && t.size == target.size { return true }
+    }
+    false
+}
+
+priv fn read_raw_icc_snapshot(ptr: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !valid_range(ptr, 132u64, false) { return .Err(ERROR_INVALID_PROFILE) }
+    let pfx = guest_read_bytes(ptr, 132u64)
+    let declared = std.bytes.load_u32_be(pfx.view_of(), 0u64).to_u64()
+    let sig = std.bytes.load_u32_be(pfx.view_of(), 36u64)
+    let count = std.bytes.load_u32_be(pfx.view_of(), 128u64).to_u64()
+    let .Some(tb) = checked_mul64(count, 12u64) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(tend) = checked_add64(132u64, tb) else { return .Err(ERROR_INVALID_PROFILE) }
+    if sig != ICC_SIGNATURE || declared < 132u64 || declared > MAX_ICC_BYTES || tend > declared
+        || !valid_range(ptr, declared, false)
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let copy = guest_read_bytes(ptr, declared)
+    if !is_valid_icc_profile(copy.view_of()) { return .Err(ERROR_INVALID_PROFILE) }
+    .Ok(move copy)
+}
+
+// ---------------------------------------------------------------------------
+// ToneCurve, 3x3 matrix, Lab/XYZ & ParsedColorModel
+// ---------------------------------------------------------------------------
+
+priv fn tone_curve_parse(tag: [u8]) -> Option<ToneCurve> {
+    if tag.len() < 12u64 { return .None }
+    let kind = std.bytes.load_u32_be(tag, 0u64)
+    if kind == 0x6375_7276u32 { // 'curv'
+        let n = std.bytes.load_u32_be(tag, 8u64).to_u64()
+        if n == 0u64 { return .Some(.Identity) }
+        if n == 1u64 {
+            let .Some(raw) = read_be_u16(tag, 12u64) else { return .None }
+            return .Some(.Gamma(raw.to_f64() / 256.0f64))
+        }
+        let .Some(nb) = checked_mul64(n, 2u64) else { return .None }
+        let .Some(end) = checked_add64(12u64, nb) else { return .None }
+        if end > tag.len() { return .None }
+        let lut: Vec<f64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            lut.push(std.bytes.load_u16_be(tag, 12u64 + i * 2u64).to_f64() / 65535.0f64)
+        }
+        return .Some(.Lut(move lut))
+    }
+    if kind == 0x7061_7261u32 { // 'para'
+        let ft = std.bytes.load_u16_be(tag, 8u64)
+        if ft > 4u16 { return .None }
+        let g = (read_be_i32(tag, 12u64) ?? 0i32).to_f64() / 65536.0f64
+        let a = if ft >= 1u16 { (read_be_i32(tag, 16u64) ?? 0i32).to_f64() / 65536.0f64 } else { 1.0f64 }
+        let b = if ft >= 1u16 { (read_be_i32(tag, 20u64) ?? 0i32).to_f64() / 65536.0f64 } else { 0.0f64 }
+        let c = if ft >= 2u16 { (read_be_i32(tag, 24u64) ?? 0i32).to_f64() / 65536.0f64 } else { 0.0f64 }
+        let d = if ft >= 3u16 { (read_be_i32(tag, 28u64) ?? 0i32).to_f64() / 65536.0f64 } else { 0.0f64 }
+        let e = if ft >= 4u16 { (read_be_i32(tag, 32u64) ?? 0i32).to_f64() / 65536.0f64 } else { 0.0f64 }
+        let f = if ft >= 4u16 { (read_be_i32(tag, 36u64) ?? 0i32).to_f64() / 65536.0f64 } else { 0.0f64 }
+        return .Some(.Parametric { func_type: ft, g, a, b, c, d, e, f })
+    }
+    .None
+}
+
+priv fn tone_curve_eval(curve: ToneCurve, x_in: f64) -> f64 {
+    let x = clamp_f64(x_in, 0.0f64, 1.0f64)
+    match curve {
+        .Identity => x
+        .Gamma(g) => std.f64.pow(x, g)
+        .Lut(lut) => {
+            if lut.len() < 2u64 { return x }
+            let pos = x * (lut.len() - 1u64).to_f64()
+            let idx = f64_to_u64_sat(std.f64.floor(pos))
+            let ci = if idx > lut.len() - 2u64 { lut.len() - 2u64 } else { idx }
+            let frac = pos - ci.to_f64()
+            lut[ci] + (lut[ci + 1u64] - lut[ci]) * frac
+        }
+        .Parametric { func_type, g, a, b, c, d, e, f } => {
+            let r = match func_type {
+                0u16 => std.f64.pow(x, g)
+                1u16 => {
+                    let v = a * x + b
+                    if v > 0.0f64 { std.f64.pow(v, g) } else { 0.0f64 }
+                }
+                2u16 => {
+                    let v = a * x + b
+                    if v > 0.0f64 { std.f64.pow(v, g) + c } else { c }
+                }
+                3u16 => {
+                    if x >= d {
+                        let v = a * x + b
+                        std.f64.pow(if v > 0.0f64 { v } else { 0.0f64 }, g)
+                    } else {
+                        c * x
+                    }
+                }
+                4u16 => {
+                    if x >= d {
+                        let v = a * x + b
+                        std.f64.pow(if v > 0.0f64 { v } else { 0.0f64 }, g) + e
+                    } else {
+                        c * x + f
+                    }
+                }
+                _ => x
+            }
+            clamp_f64(r, 0.0f64, 1.0f64)
+        }
+    }
+}
+
+priv fn tone_curve_eval_inv(curve: ToneCurve, y_in: f64) -> f64 {
+    let y = clamp_f64(y_in, 0.0f64, 1.0f64)
+    match curve {
+        .Identity => y
+        .Gamma(g) => if g > 1e-6f64 { std.f64.pow(y, 1.0f64 / g) } else { y }
+        .Lut(_) | .Parametric { .. } => {
+            let lo = 0.0f64
+            let hi = 1.0f64
+            for _ in 0u64..24u64 {
+                let mid = 0.5f64 * (lo + hi)
+                if tone_curve_eval(curve, mid) < y { lo = mid } else { hi = mid }
+            }
+            0.5f64 * (lo + hi)
+        }
+    }
+}
+
+priv fn parse_xyz_tag(tag: [u8]) -> Option<[f64; 3]> {
+    if tag.len() < 20u64 || std.bytes.load_u32_be(tag, 0u64) != SPACE_XYZ { return .None }
+    .Some([
+        std.bytes.load_i32_be(tag, 8u64).to_f64() / 65536.0f64,
+        std.bytes.load_i32_be(tag, 12u64).to_f64() / 65536.0f64,
+        std.bytes.load_i32_be(tag, 16u64).to_f64() / 65536.0f64,
+    ])
+}
+
+priv fn invert_3x3(m: [f64; 9]) -> Option<[f64; 9]> {
+    let det = m[0u64] * (m[4u64] * m[8u64] - m[5u64] * m[7u64])
+        - m[1u64] * (m[3u64] * m[8u64] - m[5u64] * m[6u64])
+        + m[2u64] * (m[3u64] * m[7u64] - m[4u64] * m[6u64])
+    if std.f64.abs(det) < 1e-12f64 { return .None }
+    let inv = 1.0f64 / det
+    .Some([
+        (m[4u64] * m[8u64] - m[5u64] * m[7u64]) * inv,
+        (m[2u64] * m[7u64] - m[1u64] * m[8u64]) * inv,
+        (m[1u64] * m[5u64] - m[2u64] * m[4u64]) * inv,
+        (m[5u64] * m[6u64] - m[3u64] * m[8u64]) * inv,
+        (m[0u64] * m[8u64] - m[2u64] * m[6u64]) * inv,
+        (m[2u64] * m[3u64] - m[0u64] * m[5u64]) * inv,
+        (m[3u64] * m[7u64] - m[4u64] * m[6u64]) * inv,
+        (m[1u64] * m[6u64] - m[0u64] * m[7u64]) * inv,
+        (m[0u64] * m[4u64] - m[1u64] * m[3u64]) * inv,
+    ])
+}
+
+priv fn mul_3x3_vec(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0u64] * v[0u64] + m[1u64] * v[1u64] + m[2u64] * v[2u64],
+        m[3u64] * v[0u64] + m[4u64] * v[1u64] + m[5u64] * v[2u64],
+        m[6u64] * v[0u64] + m[7u64] * v[1u64] + m[8u64] * v[2u64],
+    ]
+}
+
+priv fn mat9_is_identity(m: [f64; 9]) -> bool {
+    m[0u64] == 1.0f64 && m[1u64] == 0.0f64 && m[2u64] == 0.0f64
+        && m[3u64] == 0.0f64 && m[4u64] == 1.0f64 && m[5u64] == 0.0f64
+        && m[6u64] == 0.0f64 && m[7u64] == 0.0f64 && m[8u64] == 1.0f64
+}
+
+priv fn lab_f(t: f64) -> f64 {
+    if t > 0.008856451679f64 { std.f64.cbrt(t) } else { 7.787037037f64 * t + 16.0f64 / 116.0f64 }
+}
+
+priv fn lab_f_inv(t: f64) -> f64 {
+    let t3 = t * t * t
+    if t3 > 0.008856451679f64 { t3 } else { (t - 16.0f64 / 116.0f64) / 7.787037037f64 }
+}
+
+priv fn xyz_d50_to_lab(xyz: [f64; 3]) -> [f64; 3] {
+    let x = xyz[0u64] / D50_WHITE[0u64]
+    let y = xyz[1u64] / D50_WHITE[1u64]
+    let z = xyz[2u64] / D50_WHITE[2u64]
+    let fx = lab_f(if x > 0.0f64 { x } else { 0.0f64 })
+    let fy = lab_f(if y > 0.0f64 { y } else { 0.0f64 })
+    let fz = lab_f(if z > 0.0f64 { z } else { 0.0f64 })
+    [116.0f64 * fy - 16.0f64, 500.0f64 * (fx - fy), 200.0f64 * (fy - fz)]
+}
+
+priv fn lab_to_xyz_d50(lab: [f64; 3]) -> [f64; 3] {
+    let fy = (lab[0u64] + 16.0f64) / 116.0f64
+    let fx = fy + lab[1u64] / 500.0f64
+    let fz = fy - lab[2u64] / 200.0f64
+    [D50_WHITE[0u64] * lab_f_inv(fx), D50_WHITE[1u64] * lab_f_inv(fy), D50_WHITE[2u64] * lab_f_inv(fz)]
+}
+
+priv fn parsed_color_model_srgb() -> ParsedColorModel {
+    let from_xyz = invert_3x3(SRGB_TO_XYZ_D50) ?? IDENTITY_MAT9
+    ParsedColorModel {
+        data_space: SPACE_RGB
+        to_xyz: SRGB_TO_XYZ_D50
+        from_xyz
+        trc_r: .None
+        trc_g: .None
+        trc_b: .None
+        trc_k: .None
+    }
+}
+
+priv fn tag_bytes_copy(data: [u8], entry: IccTagEntry) -> Vec<u8> {
+    bytes_subvec(data, entry.offset.to_u64(), entry.offset.to_u64() + entry.size.to_u64())
+}
+
+priv fn parsed_color_model_from_icc(data: [u8]) -> ParsedColorModel {
+    let .Some(hdr) = parse_icc_header(data) else { return parsed_color_model_srgb() }
+    let r_opt: Option<[f64; 3]> = if find_icc_tag(data, SIG_RXYZ) is .Some(t) {
+        parse_xyz_tag(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let g_opt: Option<[f64; 3]> = if find_icc_tag(data, SIG_GXYZ) is .Some(t) {
+        parse_xyz_tag(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let b_opt: Option<[f64; 3]> = if find_icc_tag(data, SIG_BXYZ) is .Some(t) {
+        parse_xyz_tag(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let to_xyz = if r_opt is .Some(r) && g_opt is .Some(g) && b_opt is .Some(b) {
+        [r[0u64], g[0u64], b[0u64], r[1u64], g[1u64], b[1u64], r[2u64], g[2u64], b[2u64]]
+    } else {
+        SRGB_TO_XYZ_D50
+    }
+    let from_xyz = invert_3x3(to_xyz) ?? (invert_3x3(SRGB_TO_XYZ_D50) ?? IDENTITY_MAT9)
+    let trc_r: Option<ToneCurve> = if find_icc_tag(data, SIG_RTRC) is .Some(t) {
+        tone_curve_parse(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let trc_g: Option<ToneCurve> = if find_icc_tag(data, SIG_GTRC) is .Some(t) {
+        tone_curve_parse(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let trc_b: Option<ToneCurve> = if find_icc_tag(data, SIG_BTRC) is .Some(t) {
+        tone_curve_parse(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    let trc_k: Option<ToneCurve> = if find_icc_tag(data, SIG_KTRC) is .Some(t) {
+        tone_curve_parse(tag_bytes_copy(data, t).view_of())
+    } else { .None }
+    ParsedColorModel { data_space: hdr.ph_data_color_space, to_xyz, from_xyz, trc_r, trc_g, trc_b, trc_k }
+}
+
+priv fn model_rgb_to_xyz(m: ParsedColorModel, rgb: [f64; 3]) -> [f64; 3] {
+    let r = if m.trc_r is .Some(c) { tone_curve_eval(c, rgb[0u64]) } else { srgb_eotf(rgb[0u64]) }
+    let g = if m.trc_g is .Some(c) { tone_curve_eval(c, rgb[1u64]) } else { srgb_eotf(rgb[1u64]) }
+    let b = if m.trc_b is .Some(c) { tone_curve_eval(c, rgb[2u64]) } else { srgb_eotf(rgb[2u64]) }
+    mul_3x3_vec(m.to_xyz, [r, g, b])
+}
+
+priv fn model_xyz_to_rgb(m: ParsedColorModel, xyz: [f64; 3]) -> [f64; 3] {
+    let lin = mul_3x3_vec(m.from_xyz, xyz)
+    let r = if m.trc_r is .Some(c) { tone_curve_eval_inv(c, lin[0u64]) } else { srgb_oetf(lin[0u64]) }
+    let g = if m.trc_g is .Some(c) { tone_curve_eval_inv(c, lin[1u64]) } else { srgb_oetf(lin[1u64]) }
+    let b = if m.trc_b is .Some(c) { tone_curve_eval_inv(c, lin[2u64]) } else { srgb_oetf(lin[2u64]) }
+    [clamp_f64(r, 0.0f64, 1.0f64), clamp_f64(g, 0.0f64, 1.0f64), clamp_f64(b, 0.0f64, 1.0f64)]
+}
+
+priv fn model_gray_to_xyz(m: ParsedColorModel, g: f64) -> [f64; 3] {
+    let lin = if m.trc_k is .Some(c) {
+        tone_curve_eval(c, g)
+    } else if m.trc_g is .Some(c) {
+        tone_curve_eval(c, g)
+    } else {
+        srgb_eotf(g)
+    }
+    [D50_WHITE[0u64] * lin, D50_WHITE[1u64] * lin, D50_WHITE[2u64] * lin]
+}
+
+priv fn model_xyz_to_gray(m: ParsedColorModel, xyz: [f64; 3]) -> f64 {
+    let y = clamp_f64(xyz[1u64], 0.0f64, 1.0f64)
+    let out = if m.trc_k is .Some(c) {
+        tone_curve_eval_inv(c, y)
+    } else if m.trc_g is .Some(c) {
+        tone_curve_eval_inv(c, y)
+    } else {
+        srgb_oetf(y)
+    }
+    clamp_f64(out, 0.0f64, 1.0f64)
+}
+
+priv fn model_is_same_rgb(a: ParsedColorModel, b: ParsedColorModel) -> bool {
+    if a.data_space != SPACE_RGB || b.data_space != SPACE_RGB { return false }
+    for i in 0u64..9u64 {
+        if std.f64.abs(a.to_xyz[i] - b.to_xyz[i]) > 1e-4f64 { return false }
+    }
+    let pts: [f64; 5] = [0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64]
+    for i in 0u64..5u64 {
+        let x = pts[i]
+        let pa = model_rgb_to_xyz(a, [x, x, x])
+        let pb = model_rgb_to_xyz(b, [x, x, x])
+        if std.f64.abs(pa[0u64] - pb[0u64]) > 1e-3f64
+            || std.f64.abs(pa[1u64] - pb[1u64]) > 1e-3f64
+            || std.f64.abs(pa[2u64] - pb[2u64]) > 1e-3f64
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn calibrated_rgb_from_lcs(pfx: LcsPrefix) -> Option<ParsedColorModel> {
+    if pfx.lcs_cs_type != LCS_CALIBRATED_RGB { return .None }
+    let denom = 1073741824.0f64 // 1 << 30
+    let to_xyz: [f64; 9] = [
+        pfx.rx.to_f64() / denom, pfx.gx.to_f64() / denom, pfx.bx.to_f64() / denom,
+        pfx.ry.to_f64() / denom, pfx.gy.to_f64() / denom, pfx.by.to_f64() / denom,
+        pfx.rz.to_f64() / denom, pfx.gz.to_f64() / denom, pfx.bz.to_f64() / denom,
+    ]
+    let .Some(from_xyz) = invert_3x3(to_xyz) else { return .None }
+    let tr: Option<ToneCurve> = if pfx.gamma_red == 0u32 { .None } else { .Some(.Gamma(pfx.gamma_red.to_f64() / 65536.0f64)) }
+    let tg: Option<ToneCurve> = if pfx.gamma_green == 0u32 { .None } else { .Some(.Gamma(pfx.gamma_green.to_f64() / 65536.0f64)) }
+    let tb: Option<ToneCurve> = if pfx.gamma_blue == 0u32 { .None } else { .Some(.Gamma(pfx.gamma_blue.to_f64() / 65536.0f64)) }
+    .Some(ParsedColorModel { data_space: SPACE_RGB, to_xyz, from_xyz, trc_r: tr, trc_g: tg, trc_b: tb, trc_k: .None })
+}
+
+priv fn model_from_lcs(pfx: LcsPrefix) -> ParsedColorModel {
+    calibrated_rgb_from_lcs(pfx) ?? parsed_color_model_srgb()
+}
+
+// ---------------------------------------------------------------------------
+// Validated `IccTags` (matrix.rs) — never substitutes sRGB defaults
+// ---------------------------------------------------------------------------
+
+priv struct IccTags {
+    header: ProfileHeader
+    tags: Map<u32, (u64, u64)>
+}
+
+priv fn icc_tags_parse(data: [u8]) -> Option<IccTags> {
+    let .Some(header) = parse_icc_header(data) else { return .None }
+    let ph_len = header.ph_size.to_u64()
+    if ph_len > data.len() || ph_len < 132u64 { return .None }
+    let count = std.bytes.load_u32_be(data, 128u64).to_u64()
+    if std.bytes.load_u32_be(data, 36u64) != ICC_SIGNATURE || count == 0u64 || count > 65536u64 {
+        return .None
+    }
+    let start = 132u64 + count * 12u64
+    if start > ph_len { return .None }
+    let tags: Map<u32, (u64, u64)> = Map.with_capacity(count)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = 132u64 + i * 12u64
+        let sig = std.bytes.load_u32_be(data, base)
+        let off = std.bytes.load_u32_be(data, base + 4u64).to_u64()
+        let sz = std.bytes.load_u32_be(data, base + 8u64).to_u64()
+        let .Some(end) = checked_add64(off, sz) else { return .None }
+        if off < start || (off % 4u64) != 0u64 || sz < 8u64 || end > ph_len { return .None }
+        if tags.contains(sig) { return .None }
+        tags.insert(sig, (off, end))
+        ranges.push((off, end))
+    }
+    ranges.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less }
+        else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 < b.1 { Ordering.Less }
+        else if a.1 > b.1 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    for i in 1u64..ranges.len() {
+        let prev = ranges[i - 1u64]
+        let cur = ranges[i]
+        if (prev.0 != cur.0 || prev.1 != cur.1) && prev.1 > cur.0 { return .None }
+    }
+    .Some(IccTags { header, tags: move tags })
+}
+
+priv fn icc_tags_get(tags: IccTags, data: [u8], sig: u32) -> Option<Vec<u8>> {
+    let .Some((off, end)) = tags.tags.lookup(sig) else { return .None }
+    .Some(bytes_subvec(data, off, end))
+}
+
+priv fn icc_curve_element(tag: [u8]) -> Option<(ToneCurve, u64)> {
+    if tag.len() < 12u64 || std.bytes.load_u32_be(tag, 4u64) != 0u32 { return .None }
+    let kind = std.bytes.load_u32_be(tag, 0u64)
+    let bytes: u64 = if kind == 0x6375_7276u32 { // 'curv'
+        let n = std.bytes.load_u32_be(tag, 8u64).to_u64()
+        if n > 65536u64 { return .None }
+        12u64 + n * 2u64
+    } else if kind == 0x7061_7261u32 { // 'para'
+        let func = std.bytes.load_u16_be(tag, 8u64)
+        let params: u64 = match func {
+            0u16 => 1u64
+            1u16 => 3u64
+            2u16 => 4u64
+            3u16 => 5u64
+            4u16 => 7u64
+            _ => return .None
+        }
+        if std.bytes.load_u16_be(tag, 10u64) != 0u16 { return .None }
+        12u64 + 4u64 * params
+    } else {
+        return .None
+    }
+    if bytes > tag.len() { return .None }
+    let sub = bytes_subvec(tag, 0u64, bytes)
+    let .Some(curve) = tone_curve_parse(sub.view_of()) else { return .None }
+    match curve {
+        .Gamma(g) => if g <= 0.0f64 { return .None }
+        .Lut(vals) => {
+            for i in 1u64..vals.len() {
+                if vals[i] < vals[i - 1u64] { return .None }
+            }
+        }
+        .Parametric { func_type, g, a, c, d, .. } => {
+            if g <= 0.0f64 || a <= 0.0f64 { return .None }
+            if func_type >= 3u16 {
+                if c < 0.0f64 || d < 0.0f64 || d > 1.0f64 { return .None }
+                if tone_curve_eval(curve, d - 1e-9f64) > tone_curve_eval(curve, d) + 1.0f64 / 65536.0f64 {
+                    return .None
+                }
+            }
+        }
+        .Identity => {}
+    }
+    if tone_curve_eval(curve, 0.0f64) < tone_curve_eval(curve, 1.0f64) {
+        .Some((move curve, bytes))
+    } else {
+        .None
+    }
+}
+
+priv fn icc_tags_curve(tags: IccTags, data: [u8], sig: u32) -> Option<ToneCurve> {
+    let .Some(raw) = icc_tags_get(tags, data, sig) else { return .None }
+    let .Some((curve, _)) = icc_curve_element(raw.view_of()) else { return .None }
+    .Some(move curve)
+}
+
+priv fn icc_tags_xyz(tags: IccTags, data: [u8], sig: u32) -> Option<[f64; 3]> {
+    let .Some(raw) = icc_tags_get(tags, data, sig) else { return .None }
+    if raw.len() < 8u64 || std.bytes.load_u32_be(raw.view_of(), 4u64) != 0u32 { return .None }
+    parse_xyz_tag(raw.view_of())
+}
+
+priv fn icc_tags_rgb(tags: IccTags, data: [u8]) -> Option<ParsedColorModel> {
+    if tags.header.ph_data_color_space != SPACE_RGB || tags.header.ph_connection_space != SPACE_XYZ {
+        return .None
+    }
+    let .Some(r) = icc_tags_xyz(tags, data, SIG_RXYZ) else { return .None }
+    let .Some(g) = icc_tags_xyz(tags, data, SIG_GXYZ) else { return .None }
+    let .Some(b) = icc_tags_xyz(tags, data, SIG_BXYZ) else { return .None }
+    let to_xyz: [f64; 9] = [r[0u64], g[0u64], b[0u64], r[1u64], g[1u64], b[1u64], r[2u64], g[2u64], b[2u64]]
+    let .Some(from_xyz) = invert_3x3(to_xyz) else { return .None }
+    let .Some(tr) = icc_tags_curve(tags, data, SIG_RTRC) else { return .None }
+    let .Some(tg) = icc_tags_curve(tags, data, SIG_GTRC) else { return .None }
+    let .Some(tb) = icc_tags_curve(tags, data, SIG_BTRC) else { return .None }
+    .Some(ParsedColorModel {
+        data_space: SPACE_RGB
+        to_xyz
+        from_xyz
+        trc_r: .Some(move tr)
+        trc_g: .Some(move tg)
+        trc_b: .Some(move tb)
+        trc_k: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Path loading, candidate profiles & Catalog (catalog.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_builtin_srgb_name(p: str) -> bool {
+    let base = to_ascii_lower(basename_str(p))
+    base == "srgb color space profile.icm" || base == "srgb2014.icc" || base == "srgb.icm"
+}
+
+priv fn resolve_profile_win_path(raw: str) -> str {
+    if raw.contains("\\") || raw.contains("/") || raw.contains(":") {
+        raw.clone()
+    } else {
+        "$DEFAULT_COLOR_DIR_WIN\\$raw"
+    }
+}
+
+priv fn load_profile_bytes_from_path(raw: str) -> Option<(Vec<u8>, Option<str>)> needs { PrintImgHost } {
+    let win_path = resolve_profile_win_path(raw)
+    if PrintImgHost.vfs_read_file(win_path, MAX_ICC_BYTES) is .Some((bytes, hp)) {
+        return .Some((move bytes, .Some(move hp)))
+    }
+    if is_builtin_srgb_name(raw) {
+        return .Some((builtin_srgb_icc_bytes(), .None))
+    }
+    .None
+}
+
+priv fn catalog_register(mut state: PrintImgState, name: str) {
+    let base = basename_str(name)
+    let key = to_ascii_lower(base)
+    let _ = state.mscms.catalog.removed.remove(key)
+    state.mscms.catalog.names.insert(move key, move base)
+}
+
+priv fn catalog_forget(mut state: PrintImgState, name: str) {
+    let key = to_ascii_lower(basename_str(name))
+    let _ = state.mscms.catalog.names.remove(key)
+    let _ = state.mscms.catalog.removed.insert(key.clone())
+    state.mscms.catalog.preferred.retain { n => n != key }
+    wcs_settings_forget(mut state, key)
+    let dkeys: Vec<str> = []
+    let kv = state.mscms.device_associations.keys_view()
+    for i in 0u64..kv.len() { dkeys.push(kv[i].clone()) }
+    for dk in dkeys {
+        if state.mscms.device_associations.remove(dk) is .Some(list) {
+            list.retain { p => !ascii_eq_ci(p, key) }
+            state.mscms.device_associations.insert(dk.clone(), move list)
+        }
+    }
+}
+
+priv fn has_icc_ext(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    low.ends_with(".icm") || low.ends_with(".icc")
+}
+
+priv fn collect_candidate_profiles(state: PrintImgState) -> Vec<(str, ProfileHeader)> needs { PrintImgHost } {
+    let seen: Set<str> = Set.new()
+    let result: Vec<(str, ProfileHeader)> = []
+    let entries = PrintImgHost.vfs_list_color_dir(DEFAULT_COLOR_DIR_WIN)
+    for i in 0u64..entries.len() {
+        let name = entries[i].0
+        let bytes = entries[i].1
+        if has_icc_ext(name) && is_valid_icc_profile(bytes.view_of()) {
+            if parse_icc_header(bytes.view_of()) is .Some(hdr) {
+                let lk = to_ascii_lower(name)
+                if seen.insert(move lk) {
+                    result.push((name.clone(), hdr))
+                }
+            }
+        }
+    }
+    if seen.insert(to_ascii_lower(DEFAULT_SRGB_FILENAME)) {
+        let srgb = builtin_srgb_icc_bytes()
+        if parse_icc_header(srgb.view_of()) is .Some(hdr) {
+            result.push((DEFAULT_SRGB_FILENAME, hdr))
+        }
+    }
+    let filtered: Vec<(str, ProfileHeader)> = []
+    for i in 0u64..result.len() {
+        if !state.mscms.catalog.removed.contains(to_ascii_lower(result[i].0)) {
+            filtered.push(result[i].clone())
+        }
+    }
+    let ckeys = state.mscms.catalog.names.keys_view()
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        if seen.contains(k) { continue }
+        let _ = seen.insert(k.clone())
+        if state.mscms.catalog.names.get_view(k) is .Some(name) {
+            if load_profile_bytes_from_path(name) is .Some((data, _)) {
+                if is_valid_icc_profile(data.view_of()) {
+                    if parse_icc_header(data.view_of()) is .Some(hdr) {
+                        filtered.push((name.to_owned(), hdr))
+                    }
+                }
+            }
+        }
+    }
+    if state.mscms.catalog.preferred.len() > 0u64 {
+        let ordered: Vec<(str, ProfileHeader)> = Vec.with_capacity(filtered.len())
+        let used: Vec<bool> = Vec.with_capacity(filtered.len())
+        for _ in 0u64..filtered.len() { used.push(false) }
+        for pi in 0u64..state.mscms.catalog.preferred.len() {
+            let pref = state.mscms.catalog.preferred[pi]
+            for fi in 0u64..filtered.len() {
+                if !used[fi] && ascii_eq_ci(filtered[fi].0, pref) {
+                    used[fi] = true
+                    ordered.push(filtered[fi].clone())
+                }
+            }
+        }
+        for fi in 0u64..filtered.len() {
+            if !used[fi] { ordered.push(filtered[fi].clone()) }
+        }
+        return move ordered
+    }
+    move filtered
+}
+
+priv fn catalog_installed(state: PrintImgState, name: str) -> Option<(str, ProfileHeader)> needs {
+    PrintImgHost
+} {
+    let base = basename_str(name)
+    let cands = collect_candidate_profiles(state)
+    for i in 0u64..cands.len() {
+        if ascii_eq_ci(base, cands[i].0) { return .Some(cands[i].clone()) }
+    }
+    .None
+}
+
+priv fn catalog_device_has_profile(state: PrintImgState, device: str) -> bool needs { PrintImgHost } {
+    let cands = collect_candidate_profiles(state)
+    let dk = to_ascii_lower(device)
+    if state.mscms.device_associations.get_view(dk) is .Some(list) {
+        for ci in 0u64..cands.len() {
+            for li in 0u64..list.len() {
+                if ascii_eq_ci(cands[ci].0, list[li]) { return true }
+            }
+        }
+        return false
+    }
+    if ascii_eq_ci(device, "DISPLAY") || ascii_eq_ci(device, "\\\\.\\DISPLAY1") {
+        for ci in 0u64..cands.len() {
+            if is_builtin_srgb_name(cands[ci].0) { return true }
+        }
+    }
+    false
+}
+
+priv fn catalog_update_legacy(mut state: PrintImgState, name: str, command: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if command == 1u32 {
+        let .Some((data, host)) = load_profile_bytes_from_path(name) else {
+            return fail_bool(ERROR_FILE_NOT_FOUND)
+        }
+        if !is_valid_icc_profile(data.view_of()) { return fail_bool(ERROR_INVALID_PROFILE) }
+        let dest = resolve_profile_win_path(basename_str(name))
+        let dest_host = PrintImgHost.vfs_resolve_host_path(dest)
+        if host.is_some() && host != dest_host {
+            let w = alloc_scratch_wide_z(mut state, name)
+            if w == 0u64 { return FALSE_VAL }
+            let ok = op_install_color_profile_w(mut state, 0u64, w)
+            priv_free(mut state, w)
+            return ok
+        }
+        catalog_register(mut state, name)
+        return TRUE_VAL
+    }
+    let .Some((base, _)) = catalog_installed(state, name) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    match command {
+        2u32 => catalog_forget(mut state, base)
+        3u32 => {}
+        4u32 => {
+            let key = to_ascii_lower(base)
+            state.mscms.catalog.preferred.retain { n => n != key }
+            if (try state.mscms.catalog.preferred.insert(0u64, move key)) is .Err(_) {}
+        }
+        _ => return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    TRUE_VAL
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice `GdiMapper` & `icm_*` helpers (for `win32-gdi32-b` / `win32-win32u-c`)
+// ---------------------------------------------------------------------------
+
+pub fn mscms_icm_load_profile(path: str) -> Option<Vec<u8>> needs { PrintImgHost } {
+    if load_profile_bytes_from_path(path) is .Some((data, _)) { .Some(move data) } else { .None }
+}
+
+pub fn mscms_icm_mapper_create(mut state: PrintImgState, header17: [u32], profile: [u8]) -> Option<u64> {
+    if state.destroyed || header17.len() < 17u64 { return .None }
+    let pfx = LcsPrefix {
+        lcs_signature: header17[0u64]
+        lcs_version: header17[1u64]
+        lcs_size: header17[2u64]
+        lcs_cs_type: header17[3u64]
+        lcs_intent: header17[4u64]
+        rx: header17[5u64].cast_signed(), ry: header17[6u64].cast_signed(), rz: header17[7u64].cast_signed()
+        gx: header17[8u64].cast_signed(), gy: header17[9u64].cast_signed(), gz: header17[10u64].cast_signed()
+        bx: header17[11u64].cast_signed(), by: header17[12u64].cast_signed(), bz: header17[13u64].cast_signed()
+        gamma_red: header17[14u64], gamma_green: header17[15u64], gamma_blue: header17[16u64]
+    }
+    let src = match pfx.lcs_cs_type {
+        LCS_CALIBRATED_RGB => match calibrated_rgb_from_lcs(pfx) { .Some(m) => move m, .None => return .None }
+        LCS_SRGB | LCS_WINDOWS_COLOR_SPACE => model_from_lcs(pfx)
+        _ => return .None
+    }
+    let .Some(tags) = icc_tags_parse(profile) else { return .None }
+    let .Some(dst) = icc_tags_rgb(tags, profile) else { return .None }
+    let id = state.mscms.next_mapper
+    state.mscms.next_mapper += 1u64
+    state.mscms.mappers.insert(id, GdiMapperEntry { src: move src, dst: move dst })
+    .Some(id)
+}
+
+pub fn mscms_icm_mapper_between(mut state: PrintImgState, src_icc: [u8], dst_icc: [u8]) -> Option<u64> {
+    if state.destroyed { return .None }
+    let .Some(st) = icc_tags_parse(src_icc) else { return .None }
+    let .Some(src) = icc_tags_rgb(st, src_icc) else { return .None }
+    let .Some(dt) = icc_tags_parse(dst_icc) else { return .None }
+    let .Some(dst) = icc_tags_rgb(dt, dst_icc) else { return .None }
+    let id = state.mscms.next_mapper
+    state.mscms.next_mapper += 1u64
+    state.mscms.mappers.insert(id, GdiMapperEntry { src: move src, dst: move dst })
+    .Some(id)
+}
+
+pub fn mscms_icm_mapper_release(mut state: PrintImgState, id: u64) {
+    let _ = state.mscms.mappers.remove(id)
+}
+
+pub fn mscms_icm_mapper_translate(state: PrintImgState, id: u64, colorref: u32) -> Option<u32> {
+    let .Some(m) = state.mscms.mappers.get_view(id) else { return .None }
+    let r = (colorref & 0xFFu32).to_f64() / 255.0f64
+    let g = ((colorref >> 8) & 0xFFu32).to_f64() / 255.0f64
+    let b = ((colorref >> 16) & 0xFFu32).to_f64() / 255.0f64
+    let out = model_xyz_to_rgb(m.dst, model_rgb_to_xyz(m.src, [r, g, b]))
+    .Some(quant_u8(out[0u64]).to_u32() | (quant_u8(out[1u64]).to_u32() << 8) | (quant_u8(out[2u64]).to_u32() << 16))
+}
+
+pub fn mscms_icm_mapper_in_gamut(state: PrintImgState, id: u64, colorref: u32) -> bool {
+    let .Some(m) = state.mscms.mappers.get_view(id) else { return false }
+    let r = (colorref & 0xFFu32).to_f64() / 255.0f64
+    let g = ((colorref >> 8) & 0xFFu32).to_f64() / 255.0f64
+    let b = ((colorref >> 16) & 0xFFu32).to_f64() / 255.0f64
+    let dev = mul_3x3_vec(m.dst.from_xyz, model_rgb_to_xyz(m.src, [r, g, b]))
+    let tol = 1.0f64 / 65536.0f64
+    let .Some(cr) = m.dst.trc_r else { return false }
+    let .Some(cg) = m.dst.trc_g else { return false }
+    let .Some(cb) = m.dst.trc_b else { return false }
+    dev[0u64] >= tone_curve_eval(cr, 0.0f64) - tol && dev[0u64] <= tone_curve_eval(cr, 1.0f64) + tol
+        && dev[1u64] >= tone_curve_eval(cg, 0.0f64) - tol && dev[1u64] <= tone_curve_eval(cg, 1.0f64) + tol
+        && dev[2u64] >= tone_curve_eval(cb, 0.0f64) - tol && dev[2u64] <= tone_curve_eval(cb, 1.0f64) + tol
+}
+
+pub fn mscms_icm_register_cmm(mut state: PrintImgState, cmm_id: u32, dll: str) -> bool {
+    if state.destroyed || cmm_id == 0u32 { return false }
+    state.mscms.registered_cmms.insert(cmm_id, dll.clone())
+    true
+}
+
+pub fn mscms_icm_unregister_cmm(mut state: PrintImgState, cmm_id: u32) -> bool {
+    if state.destroyed || cmm_id == 0u32 { return false }
+    state.mscms.registered_cmms.remove(cmm_id).is_some()
+}

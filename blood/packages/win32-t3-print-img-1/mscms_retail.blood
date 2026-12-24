@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms/retail.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mscms/ and static Win10/11 PE+PDB inspection).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` retail internal PS2, device config, WCS internal associate,
+/// display registry key, device rename, and DCCW exports (14 exports).
+namespace win32_t3_print_img_1
+
+priv const DISPLAY_SAM_READ: u32 = 0x0002_0001u32
+priv const DISPLAY_SAM_WRITE: u32 = 0x0002_0007u32
+priv const DISPLAY_CLASS_REG_ROOT: str = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E96E-E325-11CE-BFC1-08002BE10318}"
+priv const ICM_REG_ROOT: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM"
+
+priv const PS2_LCS_MIN_BUFFER: u32 = 0x800u32
+priv const MAX_DEVICE_CONFIG_BYTES: u64 = 64u64 * 1024u64
+priv const MAX_ASSOC_FILE_BYTES: u64 = 1024u64 * 1024u64
+priv const DCCW_ASSOC_LIST_SIZE: u64 = 16u64
+
+priv const COLORCPL_E_PER_USER_DISABLED: i32 = -0x7FFB_FFFE // 0x8004_0002
+priv const COLORCPL_E_INVALID_FILE: i32 = -0x7FFB_FFFB      // 0x8004_0005
+priv const COLORCPL_E_PARTIAL_ASSOCIATION: i32 = -0x7FFB_FFFA // 0x8004_0006
+priv const COLORCPL_E_NOT_INITIALIZED: i32 = -0x7FFB_FFF7   // 0x8004_0009
+
+priv fn retail_is_config_class(class: u32) -> bool {
+    wcs_class_ok(class) || class == CLASS_COLORSPACE || class == CLASS_CAMP || class == CLASS_GMMP
+}
+
+priv fn retail_alloc_wide_heap(mut state: PrintImgState, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let raw = str_to_utf16le_z(s)
+    let mem = host_heap_alloc(mut state, raw.len(), true)
+    if mem == 0u64 { return 0u64 }
+    guest_write_bytes(mem, raw.view_of())
+    mem
+}
+
+priv fn retail_alloc_multi_sz_heap(mut state: PrintImgState, names: [str]) -> Option<(u64, u32)> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if names.len() == 0u64 { return .Some((0u64, 0u32)) }
+    let wide: Vec<u16> = []
+    for i in 0u64..names.len() {
+        if names[i].is_empty() { continue }
+        let u = str_to_utf16_units_z(names[i])
+        for j in 0u64..u.len() { wide.push(u[j]) }
+    }
+    if wide.len() == 0u64 { return .Some((0u64, 0u32)) }
+    wide.push(0u16)
+    if wide.len() > std.u32.MAX.to_u64() { return .None }
+    let cch = wide.len().to_u32()
+    let .Some(byte_len) = checked_mul64(wide.len(), 2u64) else { return .None }
+    let mem = host_heap_alloc(mut state, byte_len, true)
+    if mem == 0u64 { return .None }
+    for i in 0u64..wide.len() {
+        port_guest_mem.GuestMemSys.wr_u16(mem + i * 2u64, wide[i])
+    }
+    .Some((mem, cch))
+}
+
+priv fn retail_parse_multi_sz_guest(ptr: u64, cch: u32) -> Option<Vec<str>> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if cch == 0u32 { return .Some([]) }
+    let count = cch.to_u64()
+    let .Some(byte_len) = checked_mul64(count, 2u64) else { return .None }
+    if byte_len > MAX_ASSOC_FILE_BYTES || !valid_range(ptr, byte_len, false) { return .None }
+    let words: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        words.push(port_guest_mem.GuestMemSys.rd_u16(ptr + i * 2u64))
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    while start < count {
+        if words[start] == 0u16 { break }
+        let end = start
+        while end < count && words[end] != 0u16 { end += 1u64 }
+        let sub: Vec<u16> = Vec.with_capacity(end - start)
+        for j in start..end { sub.push(words[j]) }
+        let entry = utf16_units_to_str_lossy(sub.view_of())
+        if !entry.is_empty() { out.push(move entry) }
+        start = end + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn retail_get_assoc_list(state: PrintImgState, scope: u32, device: str, ac: bool) -> Vec<str> {
+    let key = to_ascii_lower(device)
+    if ac {
+        let sk = ScopeDeviceKey { scope, device: move key }
+        if state.mscms.retail.ac_associations.get_view(sk) is .Some(l) {
+            return wcs_clone_str_vec(l.view_of())
+        }
+        return []
+    }
+    if scope == WCS_SCOPE_SYSTEM {
+        if state.mscms.device_associations.get_view(key) is .Some(l) {
+            return wcs_clone_str_vec(l.view_of())
+        }
+        []
+    } else {
+        wcs_user_profiles(state, key)
+    }
+}
+
+priv fn retail_replace_assoc_list(
+    mut state: PrintImgState,
+    scope: u32,
+    device: str,
+    ac: bool,
+    profiles: [str],
+) -> u64 needs { PrintImgHost } {
+    let key = to_ascii_lower(device)
+    let cands = collect_candidate_profiles(state)
+    let cat: Map<str, str> = Map.with_capacity(cands.len())
+    for i in 0u64..cands.len() {
+        let cname = cands[i].0
+        cat.insert(to_ascii_lower(cname), cname.clone())
+    }
+    let rev_installed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let failed: u64 = 0u64
+    let i = profiles.len()
+    while i > 0u64 {
+        i -= 1u64
+        let base = to_ascii_lower(basename_str(profiles[i]))
+        if cat.get_view(base) is .Some(canon) {
+            if seen.insert(base.clone()) {
+                rev_installed.push(canon.to_owned())
+            }
+        } else {
+            failed += 1u64
+        }
+    }
+    let installed: Vec<str> = Vec.with_capacity(rev_installed.len())
+    let j = rev_installed.len()
+    while j > 0u64 {
+        j -= 1u64
+        installed.push(rev_installed[j].clone())
+    }
+    if ac {
+        state.mscms.retail.ac_associations.insert(ScopeDeviceKey { scope, device: move key }, move installed)
+    } else {
+        wcs_replace_profiles(mut state, scope, key, move installed)
+    }
+    failed
+}
+
+priv fn retail_lists_equal_ci(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !ascii_eq_ci(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn retail_update_system_snapshots(mut state: PrintImgState, device: str, class: u32) {
+    let key = to_ascii_lower(device)
+    let sdr = retail_get_assoc_list(state, WCS_SCOPE_SYSTEM, device, false)
+    let ac = retail_get_assoc_list(state, WCS_SCOPE_SYSTEM, device, true)
+    state.mscms.retail.system_snapshots.insert(SnapshotKey { class, device: key.clone(), advanced_color: false }, move sdr)
+    state.mscms.retail.system_snapshots.insert(SnapshotKey { class, device: move key, advanced_color: true }, move ac)
+}
+
+// ---------------------------------------------------------------------------
+// Group 1: PostScript Level 2 internal generators
+// ---------------------------------------------------------------------------
+
+priv fn format_ps2_gamma(raw_16_16: u32, mut out: str) {
+    let v = raw_16_16.cast_signed().to_f64() / 65536.0f64
+    let rounded = std.f64.floor(v * 10000.0f64 + 0.5f64) / 10000.0f64
+    let s = ""
+    std.text.push_f64_trimmed(mut s, rounded, 4u8)
+    let end = s.len()
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        s = str_slice_copy(s, 0u64, end - 1u64)
+    }
+    if s.is_empty() || s == "-0" { out.push("0") } else { out.push(s) }
+}
+
+priv fn format_ps2_fxpt2dot30(raw: u32, mut out: str) {
+    let int_part = raw >> 30
+    std.text.push_u64(mut out, int_part.to_u64())
+    let frac = raw & 0x3FFF_FFFFu32
+    if frac != 0u32 {
+        out.push(".")
+        for _ in 0u64..10u64 {
+            if frac == 0u32 { break }
+            let prod = frac.to_u64() * 10u64
+            let digit = (prod >> 30).to_u8()
+            let ch = 48u8 + digit
+            if ch < 128u8 { std.text.push_byte(mut out, ch) }
+            frac = (prod & 0x3FFF_FFFFu64).to_u32()
+        }
+    }
+    out.push(" ")
+}
+
+priv fn op_internal_get_ps2_csa_from_lcs(lcs_va: u64, buf_va: u64, size_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if !valid_range(lcs_va, LCS_PREFIX_SIZE, false) || !valid_range(size_va, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if buf_va == 0u64 {
+        let _ = guest_wr_u32(size_va, PS2_LCS_MIN_BUFFER)
+        return TRUE_VAL
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    if cap < PS2_LCS_MIN_BUFFER { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if !guest_buffer_ok(buf_va, cap.to_u64(), true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let pfx = read_lcs_prefix_guest(lcs_va)
+    let ps = "\r\n[/CIEBasedABC << /DecodeLMN [{"
+    format_ps2_gamma(pfx.gamma_red, mut ps)
+    ps.push(" exp} bind {")
+    format_ps2_gamma(pfx.gamma_green, mut ps)
+    ps.push(" exp} bind {")
+    format_ps2_gamma(pfx.gamma_blue, mut ps)
+    ps.push(" exp} bind ]/WhitePoint [0.9642 1 0.8249] /MatrixLMN [")
+    let vals: [u32; 9] = [
+        pfx.rx.cast_unsigned(), pfx.ry.cast_unsigned(), pfx.rz.cast_unsigned(),
+        pfx.gx.cast_unsigned(), pfx.gy.cast_unsigned(), pfx.gz.cast_unsigned(),
+        pfx.bx.cast_unsigned(), pfx.by.cast_unsigned(), pfx.bz.cast_unsigned(),
+    ]
+    for i in 0u64..9u64 {
+        format_ps2_fxpt2dot30(vals[i], mut ps)
+    }
+    ps.push("]>>]")
+    let bytes = std.bytes.of_str(ps)
+    if bytes.len() > cap.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    guest_write_bytes(buf_va, bytes.view_of())
+    let _ = guest_wr_u32(size_va, bytes.len().to_u32())
+    TRUE_VAL
+}
+
+priv fn op_internal_get_ps2_crd(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let bytes = match read_raw_icc_snapshot(a.rcx) {
+        .Ok(b) => move b
+        .Err(err) => return fail_bool(err)
+    }
+    ps_request_profile_bytes(bytes.view_of(), a.u32(1u64), .Dictionary, a.r8, a.r9, a.arg(4u64))
+}
+
+priv fn op_internal_get_ps2_csa(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let bytes = match read_raw_icc_snapshot(a.rcx) {
+        .Ok(b) => move b
+        .Err(err) => return fail_bool(err)
+    }
+    ps_request_profile_bytes(bytes.view_of(), a.u32(1u64), .Space(a.u32(2u64)), a.r9, a.arg(4u64), a.arg(5u64))
+}
+
+// ---------------------------------------------------------------------------
+// Group 2: Device config, WCS internal associate, display keys, rename
+// ---------------------------------------------------------------------------
+
+priv fn retail_config_probe_classes(class: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(3u64)
+    if wcs_class_ok(class) {
+        v.push(class)
+    } else if class == CLASS_COLORSPACE || class == CLASS_CAMP || class == CLASS_GMMP {
+        v.push(CLASS_MONITOR); v.push(CLASS_PRINTER); v.push(CLASS_SCANNER)
+    }
+    v
+}
+
+priv fn retail_find_config_in_scope(
+    state: PrintImgState,
+    scope: u32,
+    classes: [u32],
+    key: str,
+) -> Option<Vec<u8>> {
+    for i in 0u64..classes.len() {
+        let ck = DeviceConfigKey { scope, class: classes[i], device: key.clone() }
+        if state.mscms.retail.device_config.get_view(ck) is .Some(b) {
+            return .Some(bytes_subvec(b.view_of(), 0u64, b.len()))
+        }
+    }
+    .None
+}
+
+priv fn op_internal_get_device_config(state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let scope = a.u32(0u64)
+    let device_va = a.rdx
+    let dev_class = a.u32(2u64)
+    let cfg_type = a.u32(3u64)
+    let data_va = a.arg(4u64)
+    let size_va = a.arg(5u64)
+    if scope > WCS_SCOPE_USER || cfg_type != 1u32 || !retail_is_config_class(dev_class)
+        || !valid_range(size_va, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let key = to_ascii_lower(dev)
+    let classes = retail_config_probe_classes(dev_class)
+    let payload: Option<Vec<u8>> = if scope == WCS_SCOPE_USER {
+        match retail_find_config_in_scope(state, WCS_SCOPE_USER, classes.view_of(), key) {
+            .Some(b) => .Some(move b)
+            .None => retail_find_config_in_scope(state, WCS_SCOPE_SYSTEM, classes.view_of(), key)
+        }
+    } else {
+        retail_find_config_in_scope(state, WCS_SCOPE_SYSTEM, classes.view_of(), key)
+    }
+    let .Some(bytes) = payload else { return fail_bool(ERROR_FILE_NOT_FOUND) }
+    let needed = bytes.len().to_u32()
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    if data_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(size_va, needed)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_buffer_ok(data_va, bytes.len(), true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if bytes.len() > 0u64 { guest_write_bytes(data_va, bytes.view_of()) }
+    let _ = guest_wr_u32(size_va, needed)
+    TRUE_VAL
+}
+
+priv fn op_internal_set_device_config(mut state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let scope = a.u32(0u64)
+    let device_va = a.rdx
+    let dev_class = a.u32(2u64)
+    let cfg_type = a.u32(3u64)
+    let data_va = a.arg(4u64)
+    let size = a.u32(5u64)
+    if scope > WCS_SCOPE_USER || cfg_type != 1u32 || !retail_is_config_class(dev_class)
+        || size.to_u64() > MAX_DEVICE_CONFIG_BYTES
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let len = size.to_u64()
+    let payload: Vec<u8> = if len > 0u64 {
+        if !guest_buffer_ok(data_va, len, false) { return fail_bool(ERROR_INVALID_PARAMETER) }
+        guest_read_bytes(data_va, len)
+    } else {
+        []
+    }
+    let key = to_ascii_lower(dev)
+    let classes = retail_config_probe_classes(dev_class)
+    let target_class = classes[0u64]
+    for i in 0u64..classes.len() {
+        let ck = DeviceConfigKey { scope, class: classes[i], device: key.clone() }
+        if state.mscms.retail.device_config.contains(ck) {
+            target_class = classes[i]
+            break
+        }
+    }
+    state.mscms.retail.device_config.insert(
+        DeviceConfigKey { scope, class: target_class, device: move key },
+        move payload,
+    )
+    TRUE_VAL
+}
+
+priv fn op_internal_wcs_associate(mut state: PrintImgState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let scope = a.u32(0u64)
+    let profile_va = a.rdx
+    let device_va = a.r8
+    let set_as_default = a.i32(3u64)
+    let advanced_color = a.i32(4u64)
+    if scope > WCS_SCOPE_USER { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(prof_name) = read_nonempty_wide_checked(profile_va, 4096u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(dev_name) = read_nonempty_wide_checked(device_va, 4096u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some((base, _hdr)) = catalog_installed(state, prof_name) else {
+        return fail_bool(ERROR_PROFILE_NOT_FOUND)
+    }
+    let key = to_ascii_lower(dev_name)
+    if advanced_color != FALSE_VAL {
+        let sk = ScopeDeviceKey { scope, device: key.clone() }
+        let existing: Vec<str> = match state.mscms.retail.ac_associations.remove(sk) {
+            .Some(l) => move l
+            .None => []
+        }
+        let next: Vec<str> = Vec.with_capacity(existing.len() + 1u64)
+        let kept: Vec<str> = []
+        for item in existing {
+            if !ascii_eq_ci(item, base) { kept.push(item.clone()) }
+        }
+        if set_as_default != FALSE_VAL || kept.len() == 0u64 {
+            for item in kept { next.push(item.clone()) }
+            next.push(move base)
+        } else {
+            next.push(move base)
+            for item in kept { next.push(item.clone()) }
+        }
+        state.mscms.retail.ac_associations.insert(ScopeDeviceKey { scope, device: move key }, move next)
+        return TRUE_VAL
+    }
+    let current = retail_get_assoc_list(state, scope, dev_name, false)
+    if set_as_default != FALSE_VAL || current.len() == 0u64 {
+        return if wcs_associate_by_name(mut state, scope, prof_name, dev_name) { TRUE_VAL } else { FALSE_VAL }
+    }
+    let updated: Vec<str> = Vec.with_capacity(current.len() + 1u64)
+    updated.push(move base)
+    for item in current {
+        if !ascii_eq_ci(item, updated[0u64]) { updated.push(item.clone()) }
+    }
+    if retail_replace_assoc_list(mut state, scope, dev_name, false, updated.view_of()) != 0u64 {
+        return fail_bool(ERROR_PROFILE_NOT_FOUND)
+    }
+    TRUE_VAL
+}
+
+priv fn rename_class_subpath(class: u32) -> Option<str> {
+    match class {
+        CLASS_MONITOR => .Some("ProfileAssociations\\Display")
+        CLASS_PRINTER => .Some("ProfileAssociations\\Print")
+        CLASS_SCANNER => .Some("ProfileAssociations\\Capture")
+        _ => .None
+    }
+}
+
+priv fn op_device_rename_event(
+    mut state: PrintImgState,
+    dev_class: u32,
+    old_va: u64,
+    new_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let .Some(class_sub) = rename_class_subpath(dev_class) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(old_s) = read_nonempty_wide_checked(old_va, 4096u64) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(new_s) = read_nonempty_wide_checked(new_va, 4096u64) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if old_s == new_s { return TRUE_VAL }
+
+    let reg_path = "$ICM_REG_ROOT\\$class_sub\\$old_s"
+    match PrintImgHost.reg_open_key(HKEY_CURRENT_USER, reg_path, KEY_WRITE) {
+        .Ok(hkey) => {
+            if hkey != 0u64 {
+                let units = str_to_utf16_units_z(new_s)
+                let byte_len = if units.len() > 0u64 { (units.len() - 1u64) * 2u64 } else { 0u64 }
+                if byte_len > 65535u64 {
+                    let _ = PrintImgHost.reg_close_key(hkey)
+                    return fail_bool(ERROR_ARITHMETIC_OVERFLOW)
+                }
+                let status = PrintImgHost.nt_rename_key(hkey, new_s)
+                let _ = PrintImgHost.reg_close_key(hkey)
+                if status < 0i32 {
+                    let dos = PrintImgHost.rtl_ntstatus_to_dos_error(status)
+                    let err = if dos == ERROR_MR_MID_NOT_FOUND { status.cast_unsigned() } else { dos }
+                    return fail_bool(err)
+                }
+            }
+        }
+        .Err(rc) => {
+            if rc != ERROR_FILE_NOT_FOUND { return fail_bool(rc) }
+        }
+    }
+
+    let old_key = to_ascii_lower(old_s)
+    let new_key = to_ascii_lower(new_s)
+    if old_key != new_key {
+        wcs_rename_device(mut state, old_key, new_key, dev_class)
+        if state.mscms.device_associations.remove(old_key.clone()) is .Some(list) {
+            let snap = wcs_clone_str_vec(list.view_of())
+            state.mscms.device_associations.insert(new_key.clone(), move list)
+            let empty: [str] = []
+            PrintImgHost.spooler_publish_icm_copyfiles(old_key, empty)
+            PrintImgHost.spooler_publish_icm_copyfiles(new_key, snap.view_of())
+        }
+        for scope in 0u32..2u32 {
+            if state.mscms.retail.device_config.remove(DeviceConfigKey { scope, class: dev_class, device: old_key.clone() }) is .Some(cfg) {
+                state.mscms.retail.device_config.insert(DeviceConfigKey { scope, class: dev_class, device: new_key.clone() }, move cfg)
+            }
+            if state.mscms.retail.ac_associations.remove(ScopeDeviceKey { scope, device: old_key.clone() }) is .Some(ac) {
+                state.mscms.retail.ac_associations.insert(ScopeDeviceKey { scope, device: new_key.clone() }, move ac)
+            }
+        }
+        let flags: [bool; 2] = [false, true]
+        for fi in 0u64..2u64 {
+            let ac = flags[fi]
+            if state.mscms.retail.system_snapshots.remove(SnapshotKey { class: dev_class, device: old_key.clone(), advanced_color: ac }) is .Some(snap) {
+                state.mscms.retail.system_snapshots.insert(SnapshotKey { class: dev_class, device: new_key.clone(), advanced_color: ac }, move snap)
+            }
+        }
+    }
+    TRUE_VAL
+}
+
+priv fn op_open_display(device_va: u64, out_key_va: u64, read_only: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if !valid_range(out_key_va, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u64(out_key_va, 0u64)
+    let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let upper = to_ascii_upper(dev)
+    if !upper.contains(MONITOR_CLASS_GUID_UPPER) { return FALSE_VAL }
+    let last_bs: Option<u64> = .None
+    for i in 0u64..dev.len() {
+        if dev.byte(i) == 92u8 { last_bs = .Some(i) }
+    }
+    let suffix = match last_bs {
+        .Some(pos) => if pos + 1u64 < dev.len() { str_slice_copy(dev, pos + 1u64, dev.len()) } else { "0000" }
+        .None => "0000"
+    }
+    if suffix.is_empty() || suffix.len() > 200u64 { return FALSE_VAL }
+    let full_key = "$DISPLAY_CLASS_REG_ROOT\\$suffix"
+    let sam = if read_only != FALSE_VAL { DISPLAY_SAM_READ } else { DISPLAY_SAM_WRITE }
+    match PrintImgHost.reg_create_key(HKEY_LOCAL_MACHINE, full_key, sam) {
+        .Ok(hkey) => {
+            let _ = guest_wr_u64(out_key_va, hkey)
+            bool_to_i32(hkey != 0u64)
+        }
+        .Err(rc) => fail_bool(rc)
+    }
+}
+
+priv fn op_close_display(display_key: u64) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let rc = PrintImgHost.reg_close_key(display_key)
+    set_last_error(rc)
+    bool_to_i32(rc == 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Group 3: DCCW (Display Color Calibration Wizard)
+// ---------------------------------------------------------------------------
+
+priv fn op_dccw_create_assoc_list(mut state: PrintImgState, out_list_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if !valid_range(out_list_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_list_va, 0u64)
+    let ptr = host_heap_alloc(mut state, DCCW_ASSOC_LIST_SIZE, true)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    state.mscms.retail.dccw_lists.insert(ptr, DccwListOwned { buf_va: 0u64, cch: 0u32 })
+    let _ = guest_wr_u64(out_list_va, ptr)
+    S_OK
+}
+
+priv fn op_dccw_release_assoc_list(mut state: PrintImgState, list_va: u64) needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if list_va == 0u64 { return }
+    if state.mscms.retail.dccw_lists.remove(list_va) is .Some(owned) {
+        if owned.buf_va != 0u64 { host_heap_free(mut state, owned.buf_va) }
+        host_heap_free(mut state, list_va)
+    }
+}
+
+priv fn op_dccw_get_assoc_list(
+    mut state: PrintImgState,
+    list_va: u64,
+    scope: u32,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if !state.mscms.retail.dccw_lists.contains(list_va)
+        || !valid_range(list_va, DCCW_ASSOC_LIST_SIZE, true)
+        || scope > WCS_SCOPE_USER
+    {
+        return E_INVALIDARG
+    }
+    let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else { return E_INVALIDARG }
+    if scope == WCS_SCOPE_USER && !wcs_settings_enabled(state, to_ascii_lower(dev), .Some(CLASS_MONITOR)) {
+        return S_OK
+    }
+    let profiles = retail_get_assoc_list(state, scope, dev, false)
+    let .Some((new_buf, cch)) = retail_alloc_multi_sz_heap(mut state, profiles.view_of()) else {
+        return E_OUTOFMEMORY
+    }
+    let .Some(old) = state.mscms.retail.dccw_lists.lookup(list_va) else {
+        host_heap_free(mut state, new_buf)
+        return E_INVALIDARG
+    }
+    state.mscms.retail.dccw_lists.insert(list_va, DccwListOwned { buf_va: new_buf, cch })
+    let _ = guest_wr_u64(list_va, new_buf)
+    let _ = guest_wr_u32(list_va + 8u64, cch)
+    let _ = guest_wr_u32(list_va + 12u64, 0u32)
+    if old.buf_va != 0u64 { host_heap_free(mut state, old.buf_va) }
+    S_OK
+}
+
+priv fn op_dccw_set_assoc_list(
+    mut state: PrintImgState,
+    list_va: u64,
+    scope: u32,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if !state.mscms.retail.dccw_lists.contains(list_va)
+        || !valid_range(list_va, DCCW_ASSOC_LIST_SIZE, false)
+        || scope > WCS_SCOPE_USER
+    {
+        return E_INVALIDARG
+    }
+    let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else { return E_INVALIDARG }
+    if scope == WCS_SCOPE_USER && !wcs_settings_enabled(state, to_ascii_lower(dev), .Some(CLASS_MONITOR)) {
+        return S_OK
+    }
+    let .Some(owned) = state.mscms.retail.dccw_lists.lookup(list_va) else { return E_INVALIDARG }
+    let hdr_ptr = port_guest_mem.GuestMemSys.rd_u64(list_va)
+    let hdr_cch = port_guest_mem.GuestMemSys.rd_u32(list_va + 8u64)
+    if hdr_ptr != owned.buf_va || hdr_cch > owned.cch { return E_INVALIDARG }
+    let .Some(names) = retail_parse_multi_sz_guest(hdr_ptr, hdr_cch) else { return E_INVALIDARG }
+    if retail_replace_assoc_list(mut state, scope, dev, false, names.view_of()) != 0u64 {
+        return COLORCPL_E_PARTIAL_ASSOCIATION
+    }
+    S_OK
+}
+
+priv fn dccw_primary_xy(model: ParsedColorModel, rgb: [f64; 3]) -> Option<(f32, f32)> {
+    let xyz = model_rgb_to_xyz(model, rgb)
+    let sum = (xyz[0u64] + xyz[1u64] + xyz[2u64]).to_f32()
+    if !std.f32.is_finite(sum) || sum <= 0.0f32 { return .None }
+    .Some((xyz[0u64].to_f32() / sum, xyz[1u64].to_f32() / sum))
+}
+
+priv fn dccw_dist(p0: (f32, f32), p1: (f32, f32)) -> f32 {
+    let dx = p0.0 - p1.0
+    let dy = p0.1 - p1.1
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn op_dccw_get_gamut_size(state: PrintImgState, profile: u64, gamut_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if !valid_range(gamut_va, 4u64, true) { return E_INVALIDARG }
+    let .Some(pobj) = state.mscms.profiles.get_view(profile) else {
+        return hresult_from_win32(ERROR_INVALID_PROFILE)
+    }
+    if pobj.model.data_space != SPACE_RGB { return E_INVALIDARG }
+    let .Some(r) = dccw_primary_xy(pobj.model, [1.0f64, 0.0f64, 0.0f64]) else { return E_FAIL }
+    let .Some(g) = dccw_primary_xy(pobj.model, [0.0f64, 1.0f64, 0.0f64]) else { return E_FAIL }
+    let .Some(b) = dccw_primary_xy(pobj.model, [0.0f64, 0.0f64, 1.0f64]) else { return E_FAIL }
+    let a = dccw_dist(r, g)
+    let b_len = dccw_dist(g, b)
+    let c = dccw_dist(b, r)
+    let p = a + b_len + c
+    let prod = (p * 0.5f32) * (p - a) * (p - b_len) * (p - c)
+    let size = if prod > 0.0f32 { std.f32.pow(prod, 0.5f32) } else { 0.0f32 }
+    let _ = guest_wr_u32(gamut_va, std.f32.to_bits(size))
+    S_OK
+}

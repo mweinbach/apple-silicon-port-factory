@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/printui.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/printui/).
+// Copyright 2006-2007 Detlef Riekenberg.
+
+/// `printui.dll`: Printer User Interface command-line and folder entry points
+/// (23 exports, delegating spooler operations through `PrintImgHost`).
+namespace win32_t3_print_img_1
+
+priv struct ParsedPrintUiCmd {
+    options: Map<u32, str>
+    flags: Vec<u32>
+    command: Option<u32>
+    subcommand: Option<u32>
+}
+
+priv fn is_pui_option(c: u32) -> bool {
+    match c {
+        97u32 | 98u32 | 99u32 | 102u32 | 104u32 | 106u32 | 108u32 | 109u32 | 110u32 | 116u32
+        | 114u32 | 118u32 => true // a b c f h j l m n t r v
+        _ => false
+    }
+}
+
+priv fn is_pui_flag(c: u32) -> bool {
+    match c {
+        113u32 | 119u32 | 121u32 | 122u32 | 90u32 => true // q w y z Z
+        _ => false
+    }
+}
+
+priv fn is_pui_two_char(c: u32) -> bool {
+    match c {
+        100u32 | 103u32 | 105u32 | 83u32 | 88u32 => true // d g i S X
+        _ => false
+    }
+}
+
+priv fn split_win_args(cmd: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let cur = ""
+    let in_quotes = false
+    for c in cmd.chars() {
+        if c == 34u32 { // '"'
+            in_quotes = !in_quotes
+        } else if (c == 32u32 || c == 9u32) && !in_quotes {
+            if !cur.is_empty() {
+                args.push(move cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, c)
+        }
+    }
+    if !cur.is_empty() {
+        args.push(move cur)
+    }
+    move args
+}
+
+priv fn parse_printui_cmdline(cmd: str) -> Option<ParsedPrintUiCmd> {
+    let args = split_win_args(cmd)
+    let out = ParsedPrintUiCmd {
+        options: Map.new()
+        flags: []
+        command: .None
+        subcommand: .None
+    }
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let tok = args[idx]
+        idx += 1u64
+        if tok.starts_with("@") { return .None }
+        if tok.starts_with("/") {
+            let scalars: Vec<u32> = []
+            for c in tok.chars() { let u: u32 = c; scalars.push(u) }
+            let ci: u64 = 1u64
+            while ci < scalars.len() {
+                let c = scalars[ci]
+                ci += 1u64
+                if is_pui_option(c) {
+                    let tail = ""
+                    while ci < scalars.len() {
+                        std.text.push_scalar(mut tail, scalars[ci])
+                        ci += 1u64
+                    }
+                    let val = if !tail.is_empty() {
+                        move tail
+                    } else if idx < args.len() {
+                        let v = args[idx].clone()
+                        idx += 1u64
+                        move v
+                    } else {
+                        ""
+                    }
+                    out.options.insert(c, move val)
+                    break
+                } else if is_pui_flag(c) {
+                    if !out.flags.contains(c) {
+                        out.flags.push(c)
+                    }
+                    if c == 121u32 && out.command.is_none() {
+                        out.command = .Some(121u32)
+                    }
+                } else {
+                    out.command = .Some(c)
+                    out.subcommand = .None
+                    if c == 63u32 { // '?'
+                        return .Some(move out)
+                    }
+                    if is_pui_two_char(c) && ci < scalars.len() {
+                        out.subcommand = .Some(scalars[ci])
+                        ci += 1u64
+                    }
+                }
+            }
+        } else if out.command == .Some(83u32) || out.command == .Some(88u32) {
+            return .Some(move out)
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+priv fn op_printui_entry_w(mut state: PrintImgState, command_va: u64) needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(cmd_str) = read_nonempty_wide_opt(command_va, 8192u64) else { return }
+    let .Some(parsed) = parse_printui_cmdline(cmd_str) else { return }
+    let .Some(name) = parsed.options.lookup(110u32) else { return } // 'n'
+    if parsed.command == .Some(121u32) { // 'y'
+        let w = alloc_scratch_wide_z(mut state, name)
+        if w != 0u64 {
+            let a: Vec<u64> = [w]
+            let _ = ws_bool(.SetDefaultPrinterW, a.view_of())
+            priv_free(mut state, w)
+        }
+    } else if parsed.command == .Some(100u32) && parsed.subcommand == .Some(108u32) { // "dl"
+        let w = alloc_scratch_wide_z(mut state, name)
+        let ph = priv_alloc_zero(mut state, 8u64)
+        if w != 0u64 && ph != 0u64 {
+            let oa: Vec<u64> = [w, ph, 0u64]
+            if ws_bool(.OpenPrinterW, oa.view_of()) != FALSE_VAL {
+                let h = port_guest_mem.GuestMemSys.rd_u64(ph)
+                let ha: Vec<u64> = [h]
+                let _ = ws_bool(.DeletePrinter, ha.view_of())
+                let _ = ws_bool(.ClosePrinter, ha.view_of())
+            }
+        }
+        priv_free(mut state, w)
+        priv_free(mut state, ph)
+    }
+}
+
+priv fn op_construct_printer_friendly_name(
+    printer_va: u64,
+    friendly_va: u64,
+    pcch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if pcch_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = read_nonempty_wide_opt(printer_va, 1024u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let friendly = raw.clone()
+    if raw.starts_with("\\\\") {
+        let found = false
+        let sep: u64 = 0u64
+        for i in 2u64..raw.len() {
+            if raw.byte(i) == 92u8 {
+                sep = i
+                found = true
+                break
+            }
+        }
+        if found {
+            let server = str_slice_copy(raw, 2u64, sep)
+            let share = str_slice_copy(raw, sep + 1u64, raw.len())
+            friendly = "$share on $server"
+        }
+    }
+    let needed = (win32_rt_base.utf16_code_unit_len(friendly) + 1u64).to_u32()
+    let cap = port_guest_mem.GuestMemSys.rd_u32(pcch_va)
+    port_guest_mem.GuestMemSys.wr_u32(pcch_va, needed)
+    if friendly_va == 0u64 || cap < needed {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = write_wide_z(friendly_va, cap.to_u64(), friendly)
+    TRUE_VAL
+}
+
+priv fn op_printui_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn op_printui_connect_to_printer_dlg() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CANCELLED)
+    0u64
+}

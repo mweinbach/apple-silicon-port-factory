@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/sti.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/sti/ and include/sti.h).
+// Copyright (C) 2002 Aric Stewart for CodeWeavers, Copyright (C) 2009 Damjan
+// Jovanovic.
+
+/// `sti.dll`: Windows Still Image (STI) COM interface (`IStillImageW`, 18
+/// slots), non-delegating inner `IUnknown` (3 slots) for COM aggregation,
+/// `CLSID_Sti` `IClassFactory` (5 slots), and all 7 exported entry points.
+namespace win32_t3_print_img_1
+
+priv const STI_VERSION_REAL: u32 = 0x0000_0002u32
+priv const STI_VERSION_FLAG_UNICODE: u32 = 0x0100_0000u32
+priv const STIERR_OBJECTNOTFOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+
+priv const STI_REGISTERED_APPS_PATH: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\StillImage\\Registered Applications"
+priv const STI_LAUNCH_CMD_SUFFIX: str = "/StiDevice:%1 /StiEvent:%2"
+
+@derive(Copy, Eq)
+priv struct StiObjEntry {
+    outer_unk: u64
+    refs: u32
+}
+
+// ---------------------------------------------------------------------------
+// Non-delegating inner IUnknown (object header offset +8)
+// ---------------------------------------------------------------------------
+
+priv fn sti_inner_unk_qi(
+    mut state: PrintImgState,
+    iface: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if iface < 8u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let base = iface - 8u64
+    let .Some(entry) = state.sti_objs.lookup(base) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN {
+        state.sti_objs.insert(base, StiObjEntry { outer_unk: entry.outer_unk, refs: entry.refs + 1u32 })
+        let out_va = if entry.outer_unk == 0u64 { base } else { iface }
+        let _ = guest_wr_u64(ppv, out_va)
+        S_OK
+    } else if iid == IID_ISTILL_IMAGE_W {
+        let _ = guest_wr_u64(ppv, base)
+        let _ = sti_add_ref(mut state, base)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn sti_inner_unk_add_ref(mut state: PrintImgState, iface: u64) -> u32 {
+    if iface < 8u64 { return 0u32 }
+    let base = iface - 8u64
+    let .Some(entry) = state.sti_objs.lookup(base) else { return 0u32 }
+    let next = entry.refs + 1u32
+    state.sti_objs.insert(base, StiObjEntry { outer_unk: entry.outer_unk, refs: next })
+    next
+}
+
+priv fn sti_inner_unk_release(mut state: PrintImgState, iface: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if iface < 8u64 { return 0u32 }
+    let base = iface - 8u64
+    let .Some(entry) = state.sti_objs.lookup(base) else { return 0u32 }
+    if entry.refs <= 1u32 {
+        let _ = state.sti_objs.remove(base)
+        if state.sti_live_objects > 0u32 {
+            state.sti_live_objects -= 1u32
+        }
+        priv_free(mut state, base)
+        0u32
+    } else {
+        let next = entry.refs - 1u32
+        state.sti_objs.insert(base, StiObjEntry { outer_unk: entry.outer_unk, refs: next })
+        next
+    }
+}
+
+priv fn dispatch_sti_unk(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => i32_to_rax(sti_inner_unk_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => u32_to_rax(sti_inner_unk_add_ref(mut state, a.rcx))
+        2u64 => u32_to_rax(sti_inner_unk_release(mut state, a.rcx))
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IStillImageW (object header offset +0, 18 slots)
+// ---------------------------------------------------------------------------
+
+priv fn sti_qi(
+    mut state: PrintImgState,
+    iface: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if iface == 0u64 { return E_INVALIDARG }
+    let .Some(entry) = state.sti_objs.lookup(iface) else { return E_INVALIDARG }
+    if entry.outer_unk != 0u64 {
+        let args: Vec<u64> = [riid, ppv]
+        return match PrintImgHost.com_call_slot(entry.outer_unk, 0u64, args.view_of()) {
+            .Some(r) => low_u32(r).cast_signed()
+            .None => E_NOINTERFACE
+        }
+    }
+    sti_inner_unk_qi(mut state, iface + 8u64, riid, ppv)
+}
+
+priv fn sti_add_ref(mut state: PrintImgState, iface: u64) -> u32 needs { PrintImgHost } {
+    if iface == 0u64 { return 0u32 }
+    let .Some(entry) = state.sti_objs.lookup(iface) else { return 0u32 }
+    if entry.outer_unk != 0u64 {
+        let empty: Vec<u64> = []
+        return low_u32(PrintImgHost.com_call_slot(entry.outer_unk, 1u64, empty.view_of()) ?? 0u64)
+    }
+    sti_inner_unk_add_ref(mut state, iface + 8u64)
+}
+
+priv fn sti_release(mut state: PrintImgState, iface: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if iface == 0u64 { return 0u32 }
+    let .Some(entry) = state.sti_objs.lookup(iface) else { return 0u32 }
+    if entry.outer_unk != 0u64 {
+        let empty: Vec<u64> = []
+        return low_u32(PrintImgHost.com_call_slot(entry.outer_unk, 2u64, empty.view_of()) ?? 0u64)
+    }
+    sti_inner_unk_release(mut state, iface + 8u64)
+}
+
+priv fn sti_register_launch_application(pwsz_app: u64, pwsz_cmd: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if pwsz_app == 0u64 || pwsz_cmd == 0u64 { return E_INVALIDARG }
+    let app = read_wide_z_opt(pwsz_app, 4096u64) ?? ""
+    let cmd = read_wide_z_opt(pwsz_cmd, 4096u64) ?? ""
+    let full_cmd = "$cmd $STI_LAUNCH_CMD_SUFFIX"
+    let val_bytes = str_to_utf16le_z(full_cmd)
+    match PrintImgHost.reg_create_key(HKEY_LOCAL_MACHINE, STI_REGISTERED_APPS_PATH, KEY_WRITE) {
+        .Err(rc) => hresult_from_win32(rc)
+        .Ok(hkey) => {
+            let wr = PrintImgHost.reg_set_value(hkey, app, REG_SZ, val_bytes.view_of())
+            let _ = PrintImgHost.reg_close_key(hkey)
+            hresult_from_win32(wr)
+        }
+    }
+}
+
+priv fn sti_unregister_launch_application(pwsz_app: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if pwsz_app == 0u64 { return E_INVALIDARG }
+    let app = read_wide_z_opt(pwsz_app, 4096u64) ?? ""
+    let res = PrintImgHost.reg_create_key(HKEY_LOCAL_MACHINE, STI_REGISTERED_APPS_PATH, KEY_WRITE)
+    match res {
+        .Err(rc) => hresult_from_win32(rc)
+        .Ok(hkey) => {
+            let dr = PrintImgHost.reg_delete_value(hkey, app)
+            let _ = PrintImgHost.reg_close_key(hkey)
+            hresult_from_win32(dr)
+        }
+    }
+}
+
+priv fn dispatch_sti_main(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => i32_to_rax(sti_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => u32_to_rax(sti_add_ref(mut state, a.rcx))
+        2u64 => u32_to_rax(sti_release(mut state, a.rcx))
+        3u64 => i32_to_rax(S_OK) // Initialize
+        4u64 => {
+            // GetDeviceList(dwType, dwFlags, pdwItemsReturned, ppBuffer)
+            let pdw = a.r9
+            let pp = a.arg(4u64)
+            if pdw != 0u64 { let _ = guest_wr_u32(pdw, 0u32) }
+            if pp != 0u64 { write_null_out(pp) }
+            i32_to_rax(if pdw == 0u64 || pp == 0u64 { E_INVALIDARG } else { S_OK })
+        }
+        5u64 => {
+            // GetDeviceInfo(pwszDeviceName, ppBuffer)
+            if a.r8 != 0u64 { write_null_out(a.r8) }
+            i32_to_rax(if a.rdx == 0u64 || a.r8 == 0u64 { E_INVALIDARG } else { STIERR_OBJECTNOTFOUND })
+        }
+        6u64 => {
+            // CreateDevice(pwszDeviceName, dwMode, pDevice, pUnkOuter)
+            if a.r9 != 0u64 { write_null_out(a.r9) }
+            i32_to_rax(if a.rdx == 0u64 || a.r9 == 0u64 { E_INVALIDARG } else { STIERR_OBJECTNOTFOUND })
+        }
+        7u64 | 8u64 | 9u64 | 12u64 | 13u64 | 14u64 | 15u64 | 16u64 => i32_to_rax(E_NOTIMPL)
+        10u64 => i32_to_rax(sti_register_launch_application(a.rdx, a.r8))
+        11u64 => i32_to_rax(sti_unregister_launch_application(a.rdx))
+        17u64 => {
+            // WriteToErrorLog(dwMessageType, pszMessage)
+            i32_to_rax(if a.r8 == 0u64 { E_INVALIDARG } else { S_OK })
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory for CLSID_Sti (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn sti_cf_qi(mut state: PrintImgState, this_va: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(refs) = state.sti_cfs.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        state.sti_cfs.insert(this_va, refs + 1u32)
+        let _ = guest_wr_u64(ppv, this_va)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn sti_cf_add_ref(mut state: PrintImgState, this_va: u64) -> u32 {
+    let .Some(refs) = state.sti_cfs.lookup(this_va) else { return 0u32 }
+    let next = refs + 1u32
+    state.sti_cfs.insert(this_va, next)
+    next
+}
+
+priv fn sti_cf_release(mut state: PrintImgState, this_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = state.sti_cfs.lookup(this_va) else { return 0u32 }
+    if refs <= 1u32 {
+        let _ = state.sti_cfs.remove(this_va)
+        priv_free(mut state, this_va)
+        0u32
+    } else {
+        let next = refs - 1u32
+        state.sti_cfs.insert(this_va, next)
+        next
+    }
+}
+
+priv fn sti_cf_create_instance(
+    mut state: PrintImgState,
+    p_unk_outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if p_unk_outer != 0u64 && iid != IID_IUNKNOWN {
+        return CLASS_E_NOAGGREGATION
+    }
+    if iid == IID_IUNKNOWN {
+        op_sti_create_instance_w(mut state, 0u64, STI_VERSION_REAL | STI_VERSION_FLAG_UNICODE, ppv, p_unk_outer)
+    } else if iid == IID_ISTILL_IMAGE_W {
+        op_sti_create_instance_w(mut state, 0u64, STI_VERSION_REAL | STI_VERSION_FLAG_UNICODE, ppv, 0u64)
+    } else if iid == IID_ISTILL_IMAGE_A {
+        op_sti_create_instance_a(0u64, STI_VERSION_REAL, ppv, 0u64)
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn dispatch_sti_cf(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => i32_to_rax(sti_cf_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => u32_to_rax(sti_cf_add_ref(mut state, a.rcx))
+        2u64 => u32_to_rax(sti_cf_release(mut state, a.rcx))
+        3u64 => i32_to_rax(sti_cf_create_instance(mut state, a.rdx, a.r8, a.r9))
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                state.sti_server_locks += 1u32
+            } else if state.sti_server_locks > 0u32 {
+                state.sti_server_locks -= 1u32
+            }
+            i32_to_rax(S_OK)
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 APIs (7 exports)
+// ---------------------------------------------------------------------------
+
+priv fn op_sti_create_instance_w(
+    mut state: PrintImgState,
+    _hinst: u64,
+    _dw_ver: u32,
+    pp_sti: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sti == 0u64 { return E_POINTER }
+    write_null_out(pp_sti)
+    if !ensure_tables(mut state) { return E_OUTOFMEMORY }
+    let vtbls: Vec<u64> = [state.tables.sti_main, state.tables.sti_unk]
+    let base = alloc_com_header(mut state, vtbls.view_of())
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.sti_objs.insert(base, StiObjEntry { outer_unk: p_unk_outer, refs: 1u32 })
+    state.sti_live_objects += 1u32
+    let out_va = if p_unk_outer != 0u64 { base + 8u64 } else { base }
+    let _ = guest_wr_u64(pp_sti, out_va)
+    S_OK
+}
+
+priv fn op_sti_create_instance_a(
+    _hinst: u64,
+    _dw_ver: u32,
+    pp_sti: u64,
+    _p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sti != 0u64 { write_null_out(pp_sti) }
+    STG_E_UNIMPLEMENTEDFUNCTION
+}
+
+priv fn op_sti_dll_get_class_object(
+    mut state: PrintImgState,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if riid == 0u64 { return E_INVALIDARG }
+    if clsid != CLSID_STI { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_tables(mut state) { return E_OUTOFMEMORY }
+    let vtbls: Vec<u64> = [state.tables.sti_cf]
+    let cf = alloc_com_header(mut state, vtbls.view_of())
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.sti_cfs.insert(cf, 1u32)
+    let hr = sti_cf_qi(mut state, cf, riid, ppv)
+    let _ = sti_cf_release(mut state, cf)
+    hr
+}
+
+priv fn op_sti_dll_can_unload_now(state: PrintImgState) -> i32 {
+    if state.sti_live_objects == 0u32 && state.sti_server_locks == 0u32 { S_OK } else { S_FALSE }
+}

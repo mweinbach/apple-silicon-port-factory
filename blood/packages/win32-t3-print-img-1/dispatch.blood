@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{compstui,icmui,localspl,mscms,
+// printui,prntvpt,spoolss,sti,windowscodecsext,xpsprint,xpssvcs}.rs and Wine
+// 11.23 / 12.0-rc2 dlls/*.
+// Copyright (C) 2002-2026 the Wine project authors.
+
+/// Range-split primary-export (`0..398`, every `match` <= 105 arms) and
+/// internal COM vtable / callback (`0..148`) dispatch entry points for
+/// `win32_t3_print_img_1` (slot `0x91`).
+namespace win32_t3_print_img_1
+
+priv fn wp_fwd_bool(op: WinprintOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    i32_to_rax(wp_bool(op, v.view_of()))
+}
+
+priv fn wp_fwd_u32(op: WinprintOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    u32_to_rax(wp_u32(op, v.view_of()))
+}
+
+priv fn wp_fwd_handle(op: WinprintOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    wp_handle(op, v.view_of())
+}
+
+priv fn dispatch_small(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        0u32 => .Some(i32_to_rax(op_common_property_sheet_ui_a(mut state, a.rcx, a.rdx, a.r8, a.r9))) // compstui.dll!CommonPropertySheetUIA
+        1u32 => .Some(i32_to_rax(op_common_property_sheet_ui_w(mut state, a.rcx, a.rdx, a.r8, a.r9))) // compstui.dll!CommonPropertySheetUIW
+        2u32 => .Some(op_get_cpsui_user_data(state, a.rcx)) // compstui.dll!GetCPSUIUserData
+        3u32 => .Some(i32_to_rax(op_set_cpsui_user_data(mut state, a.rcx, a.rdx))) // compstui.dll!SetCPSUIUserData
+        4u32 => .Some(i32_to_rax(op_setup_color_matching(a.rcx))) // icmui.dll!SetupColorMatchingA
+        5u32 => .Some(i32_to_rax(op_setup_color_matching(a.rcx))) // icmui.dll!SetupColorMatchingW
+        374u32 => .Some(i32_to_rax(op_sti_dll_can_unload_now(state))) // sti.dll!DllCanUnloadNow
+        375u32 => .Some(i32_to_rax(op_sti_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8))) // sti.dll!DllGetClassObject
+        376u32 => .Some(i32_to_rax(S_OK)) // sti.dll!DllRegisterServer
+        377u32 => .Some(i32_to_rax(S_OK)) // sti.dll!DllUnregisterServer
+        378u32 => .Some(i32_to_rax(op_sti_create_instance_w(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))) // sti.dll!StiCreateInstance
+        379u32 => .Some(i32_to_rax(op_sti_create_instance_a(a.rcx, a.u32(1u64), a.r8, a.r9))) // sti.dll!StiCreateInstanceA
+        380u32 => .Some(i32_to_rax(op_sti_create_instance_w(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))) // sti.dll!StiCreateInstanceW
+        381u32 => .Some(i32_to_rax(op_wicext_dll_get_class_object(a.r8))) // windowscodecsext.dll!DllGetClassObject
+        382u32 => .Some(i32_to_rax(op_iwic_color_transform_initialize_proxy(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // windowscodecsext.dll!IWICColorTransform_Initialize_Proxy
+        383u32 => .Some(i32_to_rax(op_wic_create_color_transform_proxy(a.rcx))) // windowscodecsext.dll!WICCreateColorTransform_Proxy
+        384u32 => .Some(i32_to_rax(TRUE_VAL)) // xpsprint.dll!DllMain
+        385u32 => .Some(i32_to_rax(op_start_xps_print_job(mut state, a))) // xpsprint.dll!StartXpsPrintJob
+        386u32 => .Some(i32_to_rax(op_start_xps_print_job1(mut state, a))) // xpsprint.dll!StartXpsPrintJob1
+        387u32 => .Some(i32_to_rax(E_NOTIMPL)) // xpsprint.dll!XpsPrintOrd3
+        388u32 => .Some(i32_to_rax(E_NOTIMPL)) // xpsprint.dll!XpsPrintOrd5
+        389u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateContainerConsumer
+        390u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateContainerProducer
+        391u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateReachPackageReceiver
+        392u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateReachPackageSender
+        393u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateSeekableBuffer
+        394u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateStreamReceiverOnFileHandle
+        395u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateStreamSenderOnFileHandle
+        396u32 => .Some(i32_to_rax(op_xpssvcs_not_impl())) // xpssvcs.dll!CreateStreamSenderOnIStream
+        397u32 => .Some(i32_to_rax(op_xpssvcs_dd_log_helper())) // xpssvcs.dll!DDLogHelper
+        _ => .None
+    }
+}
+
+priv fn dispatch_localspl(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        6u32 => .Some(wp_fwd_bool(.ClosePrintProcessor, a, 1u64)) // localspl.dll!ClosePrintProcessor
+        7u32 => .Some(wp_fwd_bool(.ControlPrintProcessor, a, 2u64)) // localspl.dll!ControlPrintProcessor
+        8u32 => .Some(wp_fwd_bool(.EnumPrintProcessorDatatypesW, a, 7u64)) // localspl.dll!EnumPrintProcessorDatatypesW
+        9u32 => .Some(wp_fwd_u32(.GetPrintProcessorCapabilities, a, 6u64)) // localspl.dll!GetPrintProcessorCapabilities
+        10u32 => .Some(op_initialize_print_monitor(mut state, a.rcx)) // localspl.dll!InitializePrintMonitor
+        11u32 => .Some(i32_to_rax(op_initialize_print_providor(a.rcx, a.u32(1u64)))) // localspl.dll!InitializePrintProvidor
+        12u32 => .Some(wp_fwd_handle(.OpenPrintProcessor, a, 2u64)) // localspl.dll!OpenPrintProcessor
+        13u32 => .Some(wp_fwd_bool(.PrintDocumentOnPrintProcessor, a, 2u64)) // localspl.dll!PrintDocumentOnPrintProcessor
+        14u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!PrintProcLogEvent
+        15u32 => .Some(ws_fwd_bool(.AddFormW, a, 3u64)) // localspl.dll!SplAddForm
+        16u32 => .Some(ws_fwd_bool(.AddMonitorW, a, 3u64)) // localspl.dll!SplAddMonitor
+        17u32 => .Some(ws_fwd_bool(.AddPortW, a, 3u64)) // localspl.dll!SplAddPort
+        18u32 => .Some(ws_fwd_bool(.AddPortExW, a, 4u64)) // localspl.dll!SplAddPortEx
+        19u32 => .Some(ws_fwd_bool(.AddPrintProcessorW, a, 4u64)) // localspl.dll!SplAddPrintProcessor
+        20u32 => .Some(ws_fwd_handle(.AddPrinterW, a, 3u64)) // localspl.dll!SplAddPrinter
+        21u32 => .Some(ws_fwd_bool(.AddPrinterDriverExW, a, 4u64)) // localspl.dll!SplAddPrinterDriverEx
+        22u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplBroadcastChange
+        23u32 => .Some(ws_fwd_bool(.ClosePrinter, a, 1u64)) // localspl.dll!SplClosePrinter
+        24u32 => .Some(ws_fwd_bool(.ClosePrinter, a, 1u64)) // localspl.dll!SplCloseSpooler
+        25u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplConfigChange
+        26u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplCopyFileEvent
+        27u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // localspl.dll!SplCopyNumberOfFiles
+        28u32 => .Some(op_spl_create_spooler(mut state)) // localspl.dll!SplCreateSpooler
+        29u32 => .Some(ws_fwd_bool(.DeleteFormW, a, 2u64)) // localspl.dll!SplDeleteForm
+        30u32 => .Some(ws_fwd_bool(.DeleteMonitorW, a, 3u64)) // localspl.dll!SplDeleteMonitor
+        31u32 => .Some(ws_fwd_bool(.DeletePortW, a, 3u64)) // localspl.dll!SplDeletePort
+        32u32 => .Some(ws_fwd_bool(.DeletePrintProcessorW, a, 3u64)) // localspl.dll!SplDeletePrintProcessor
+        33u32 => .Some(ws_fwd_bool(.DeletePrinter, a, 1u64)) // localspl.dll!SplDeletePrinter
+        34u32 => .Some(ws_fwd_bool(.DeletePrinterDriverExW, a, 5u64)) // localspl.dll!SplDeletePrinterDriverEx
+        35u32 => .Some(u32_to_rax(op_spl_delete_printer_key(a.rcx, a.rdx))) // localspl.dll!SplDeletePrinterKey
+        36u32 => .Some(ws_fwd_bool(.ClosePrinter, a, 1u64)) // localspl.dll!SplDeleteSpooler
+        37u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplDriverEvent
+        38u32 => .Some(ws_fwd_bool(.EnumFormsW, a, 6u64)) // localspl.dll!SplEnumForms
+        39u32 => .Some(ws_fwd_bool(.EnumMonitorsW, a, 6u64)) // localspl.dll!SplEnumMonitors
+        40u32 => .Some(ws_fwd_bool(.EnumPortsW, a, 6u64)) // localspl.dll!SplEnumPorts
+        41u32 => .Some(ws_fwd_bool(.EnumPrintProcessorDatatypesW, a, 7u64)) // localspl.dll!SplEnumPrintProcessorDatatypes
+        42u32 => .Some(ws_fwd_bool(.EnumPrintProcessorsW, a, 7u64)) // localspl.dll!SplEnumPrintProcessors
+        43u32 => .Some(ws_fwd_err(.EnumPrinterDataExW, a, 6u64)) // localspl.dll!SplEnumPrinterDataEx
+        44u32 => .Some(ws_fwd_err(.EnumPrinterKeyW, a, 5u64)) // localspl.dll!SplEnumPrinterKey
+        45u32 => .Some(ws_fwd_bool(.EnumPrintersW, a, 7u64)) // localspl.dll!SplEnumPrinters
+        46u32 => .Some(i32_to_rax(op_spl_get_driver_dir(a.rcx, a.rdx, a.u32(2u64), a.r9))) // localspl.dll!SplGetDriverDir
+        47u32 => .Some(ws_fwd_bool(.GetFormW, a, 6u64)) // localspl.dll!SplGetForm
+        48u32 => .Some(ws_fwd_bool(.GetPrintProcessorDirectoryW, a, 6u64)) // localspl.dll!SplGetPrintProcessorDirectory
+        49u32 => .Some(ws_fwd_bool(.GetPrinterW, a, 5u64)) // localspl.dll!SplGetPrinter
+        50u32 => .Some(ws_fwd_err(.GetPrinterDataW, a, 6u64)) // localspl.dll!SplGetPrinterData
+        51u32 => .Some(ws_fwd_err(.GetPrinterDataExW, a, 7u64)) // localspl.dll!SplGetPrinterDataEx
+        52u32 => .Some(ws_fwd_bool(.GetPrinterDriverW, a, 6u64)) // localspl.dll!SplGetPrinterDriver
+        53u32 => .Some(ws_fwd_bool(.GetPrinterDriverDirectoryW, a, 6u64)) // localspl.dll!SplGetPrinterDriverDirectory
+        54u32 => .Some(i32_to_rax(op_spl_get_printer_driver_ex(a))) // localspl.dll!SplGetPrinterDriverEx
+        55u32 => .Some(i32_to_rax(op_spl_get_printer_extra(a.rdx))) // localspl.dll!SplGetPrinterExtra
+        56u32 => .Some(i32_to_rax(op_spl_get_printer_extra(a.rdx))) // localspl.dll!SplGetPrinterExtraEx
+        57u32 => .Some(op_load_driver_not_found()) // localspl.dll!SplLoadLibraryTheCopyFileModule
+        58u32 => .Some(i32_to_rax(op_spl_monitor_is_installed(a.rcx))) // localspl.dll!SplMonitorIsInstalled
+        59u32 => .Some(ws_fwd_bool(.OpenPrinterW, a, 3u64)) // localspl.dll!SplOpenPrinter
+        60u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplReenumeratePorts
+        61u32 => .Some(ws_fwd_bool(.ResetPrinterW, a, 2u64)) // localspl.dll!SplResetPrinter
+        62u32 => .Some(ws_fwd_bool(.SetFormW, a, 4u64)) // localspl.dll!SplSetForm
+        63u32 => .Some(ws_fwd_bool(.SetPrinterW, a, 4u64)) // localspl.dll!SplSetPrinter
+        64u32 => .Some(ws_fwd_err(.SetPrinterDataW, a, 5u64)) // localspl.dll!SplSetPrinterData
+        65u32 => .Some(ws_fwd_err(.SetPrinterDataExW, a, 6u64)) // localspl.dll!SplSetPrinterDataEx
+        66u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplSetPrinterExtra
+        67u32 => .Some(i32_to_rax(TRUE_VAL)) // localspl.dll!SplSetPrinterExtraEx
+        68u32 => .Some(ws_fwd_bool(.XcvDataW, a, 8u64)) // localspl.dll!SplXcvData
+        _ => .None
+    }
+}
+
+priv fn dispatch_mscms(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        69u32 => .Some(i32_to_rax(op_associate_profile(mut state, a.rcx, a.rdx, a.r8, false))) // mscms.dll!AssociateColorProfileWithDeviceA
+        70u32 => .Some(i32_to_rax(op_associate_profile(mut state, a.rcx, a.rdx, a.r8, true))) // mscms.dll!AssociateColorProfileWithDeviceW
+        71u32 => .Some(i32_to_rax(op_check_bitmap_bits(state, a))) // mscms.dll!CheckBitmapBits
+        72u32 => .Some(i32_to_rax(op_check_colors(state, a))) // mscms.dll!CheckColors
+        73u32 => .Some(i32_to_rax(op_close_color_profile(mut state, a.rcx))) // mscms.dll!CloseColorProfile
+        74u32 => .Some(i32_to_rax(op_close_display(a.rcx))) // mscms.dll!CloseDisplay
+        75u32 => .Some(i32_to_rax(op_color_cpl_get_default_profile_scope(state, a))) // mscms.dll!ColorCplGetDefaultProfileScope
+        76u32 => .Some(i32_to_rax(op_color_cpl_get_default_rendering_intent_scope(state, a.rcx))) // mscms.dll!ColorCplGetDefaultRenderingIntentScope
+        77u32 => .Some(i32_to_rax(op_color_cpl_get_profile_properties(mut state, a.rcx, a.rdx))) // mscms.dll!ColorCplGetProfileProperties
+        78u32 => .Some(i32_to_rax(op_color_cpl_has_system_changed(state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!ColorCplHasSystemWideAssociationListChanged
+        79u32 => .Some(i32_to_rax(op_color_cpl_initialize(mut state))) // mscms.dll!ColorCplInitialize
+        80u32 => .Some(i32_to_rax(op_color_cpl_load_assoc_list(mut state, a))) // mscms.dll!ColorCplLoadAssociationList
+        81u32 => .Some(i32_to_rax(op_color_cpl_merge_assoc_lists(mut state, a.rcx, a.u32(1u64)))) // mscms.dll!ColorCplMergeAssociationLists
+        82u32 => .Some(i32_to_rax(op_color_cpl_overwrite_per_user(mut state, a.rcx, a.u32(1u64)))) // mscms.dll!ColorCplOverwritePerUserAssociationList
+        83u32 => .Some(i32_to_rax(op_color_cpl_release_profile_properties(mut state, a.rcx))) // mscms.dll!ColorCplReleaseProfileProperties
+        84u32 => .Some(i32_to_rax(op_color_cpl_reset_system_warning(mut state, a.rcx, a.u32(1u64)))) // mscms.dll!ColorCplResetSystemWideAssociationListChangedWarning
+        85u32 => .Some(i32_to_rax(op_color_cpl_save_assoc_list(state, a))) // mscms.dll!ColorCplSaveAssociationList
+        86u32 => .Some(i32_to_rax(op_color_cpl_set_use_per_user_profiles(mut state, a.rcx, a.u32(1u64), a.i32(2u64)))) // mscms.dll!ColorCplSetUsePerUserProfiles
+        87u32 => .Some({ op_color_cpl_uninitialize(mut state); 0u64 }) // mscms.dll!ColorCplUninitialize
+        88u32 => .Some(i32_to_rax(op_named_color_unsupported(state, a.rcx))) // mscms.dll!ConvertColorNameToIndex
+        89u32 => .Some(i32_to_rax(op_named_color_unsupported(state, a.rcx))) // mscms.dll!ConvertIndexToColorName
+        90u32 => .Some(op_create_color_transform(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64))) // mscms.dll!CreateColorTransformA
+        91u32 => .Some(op_create_color_transform(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64))) // mscms.dll!CreateColorTransformW
+        92u32 => .Some(i32_to_rax(op_create_device_link_profile(a.arg(5u64)))) // mscms.dll!CreateDeviceLinkProfile
+        93u32 => .Some(op_create_multi_profile_transform(mut state, a)) // mscms.dll!CreateMultiProfileTransform
+        94u32 => .Some(i32_to_rax(op_create_profile_from_lcs(mut state, a.rcx, a.rdx))) // mscms.dll!CreateProfileFromLogColorSpaceA
+        95u32 => .Some(i32_to_rax(op_create_profile_from_lcs(mut state, a.rcx, a.rdx))) // mscms.dll!CreateProfileFromLogColorSpaceW
+        96u32 => .Some(i32_to_rax(op_dccw_create_assoc_list(mut state, a.rcx))) // mscms.dll!DccwCreateDisplayProfileAssociationList
+        97u32 => .Some(i32_to_rax(op_dccw_get_assoc_list(mut state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!DccwGetDisplayProfileAssociationList
+        98u32 => .Some(i32_to_rax(op_dccw_get_gamut_size(state, a.rcx, a.rdx))) // mscms.dll!DccwGetGamutSize
+        99u32 => .Some({ op_dccw_release_assoc_list(mut state, a.rcx); 0u64 }) // mscms.dll!DccwReleaseDisplayProfileAssociationList
+        100u32 => .Some(i32_to_rax(op_dccw_set_assoc_list(mut state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!DccwSetDisplayProfileAssociationList
+        101u32 => .Some(i32_to_rax(op_delete_color_transform(mut state, a.rcx))) // mscms.dll!DeleteColorTransform
+        102u32 => .Some(i32_to_rax(op_device_rename_event(mut state, a.u32(0u64), a.rdx, a.r8))) // mscms.dll!DeviceRenameEvent
+        103u32 => .Some(i32_to_rax(op_disassociate_profile(mut state, a.rcx, a.rdx, a.r8, false))) // mscms.dll!DisassociateColorProfileFromDeviceA
+        104u32 => .Some(i32_to_rax(op_disassociate_profile(mut state, a.rcx, a.rdx, a.r8, true))) // mscms.dll!DisassociateColorProfileFromDeviceW
+        105u32 => .Some(i32_to_rax(S_FALSE)) // mscms.dll!DllCanUnloadNow
+        106u32 => .Some(i32_to_rax(op_enum_color_profiles(state, a, false))) // mscms.dll!EnumColorProfilesA
+        107u32 => .Some(i32_to_rax(op_enum_color_profiles(state, a, true))) // mscms.dll!EnumColorProfilesW
+        108u32 => .Some(u32_to_rax(op_generate_copy_file_paths(a))) // mscms.dll!GenerateCopyFilePaths
+        109u32 => .Some(u32_to_rax(op_get_cmm_info(state, a.rcx, a.u32(1u64)))) // mscms.dll!GetCMMInfo
+        110u32 => .Some(i32_to_rax(op_get_color_directory(a.rcx, a.rdx, a.r8, false))) // mscms.dll!GetColorDirectoryA
+        111u32 => .Some(i32_to_rax(op_get_color_directory(a.rcx, a.rdx, a.r8, true))) // mscms.dll!GetColorDirectoryW
+        112u32 => .Some(i32_to_rax(op_get_color_profile_element(state, a))) // mscms.dll!GetColorProfileElement
+        113u32 => .Some(i32_to_rax(op_get_color_profile_element_tag(state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!GetColorProfileElementTag
+        114u32 => .Some(i32_to_rax(op_get_color_profile_from_handle(state, a.rcx, a.rdx, a.r8))) // mscms.dll!GetColorProfileFromHandle
+        115u32 => .Some(i32_to_rax(op_get_color_profile_header(state, a.rcx, a.rdx))) // mscms.dll!GetColorProfileHeader
+        116u32 => .Some(i32_to_rax(op_get_count_color_profile_elements(state, a.rcx, a.rdx))) // mscms.dll!GetCountColorProfileElements
+        117u32 => .Some(i32_to_rax(op_get_named_profile_info(state, a.rcx, a.rdx))) // mscms.dll!GetNamedProfileInfo
+        118u32 => .Some(i32_to_rax(op_ps2_request(state, a.rcx, a.u32(1u64), .Dictionary, a.r8, a.r9, a.arg(4u64)))) // mscms.dll!GetPS2ColorRenderingDictionary
+        119u32 => .Some(i32_to_rax(op_ps2_request(state, a.rcx, a.u32(1u64), .Intent, a.r8, a.r9, 0u64))) // mscms.dll!GetPS2ColorRenderingIntent
+        120u32 => .Some(i32_to_rax(op_ps2_request(state, a.rcx, a.u32(1u64), .Space(a.u32(2u64)), a.r9, a.arg(4u64), a.arg(5u64)))) // mscms.dll!GetPS2ColorSpaceArray
+        121u32 => .Some(i32_to_rax(op_get_std_color_space(state, a.rcx, a.u32(1u64), a.r8, a.r9, false))) // mscms.dll!GetStandardColorSpaceProfileA
+        122u32 => .Some(i32_to_rax(op_get_std_color_space(state, a.rcx, a.u32(1u64), a.r8, a.r9, true))) // mscms.dll!GetStandardColorSpaceProfileW
+        123u32 => .Some(i32_to_rax(op_install_color_profile_a(mut state, a.rcx, a.rdx))) // mscms.dll!InstallColorProfileA
+        124u32 => .Some(i32_to_rax(op_install_color_profile_w(mut state, a.rcx, a.rdx))) // mscms.dll!InstallColorProfileW
+        125u32 => .Some(i32_to_rax(op_internal_get_device_config(state, a))) // mscms.dll!InternalGetDeviceConfig
+        126u32 => .Some(i32_to_rax(op_internal_get_ps2_csa_from_lcs(a.rcx, a.rdx, a.r8))) // mscms.dll!InternalGetPS2CSAFromLCS
+        127u32 => .Some(i32_to_rax(op_internal_get_ps2_crd(a))) // mscms.dll!InternalGetPS2ColorRenderingDictionary
+        128u32 => .Some(i32_to_rax(op_internal_get_ps2_csa(a))) // mscms.dll!InternalGetPS2ColorSpaceArray
+        129u32 => .Some(i32_to_rax(op_internal_get_ps2_preview_crd(a))) // mscms.dll!InternalGetPS2PreviewCRD
+        130u32 => .Some(i32_to_rax(op_internal_refresh_calibration(state, a.rcx, a.i32(1u64)))) // mscms.dll!InternalRefreshCalibration
+        131u32 => .Some(i32_to_rax(op_internal_set_device_config(mut state, a))) // mscms.dll!InternalSetDeviceConfig
+        132u32 => .Some(i32_to_rax(op_internal_wcs_associate(mut state, a))) // mscms.dll!InternalWcsAssociateColorProfileWithDevice
+        133u32 => .Some(i32_to_rax(op_is_color_profile_tag_present(state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!IsColorProfileTagPresent
+        134u32 => .Some(i32_to_rax(op_is_color_profile_valid(state, a.rcx, a.rdx))) // mscms.dll!IsColorProfileValid
+        135u32 => .Some(open_color_profile_impl(mut state, a.rcx, a.u32(1u64), a.u32(3u64), false)) // mscms.dll!OpenColorProfileA
+        136u32 => .Some(open_color_profile_impl(mut state, a.rcx, a.u32(1u64), a.u32(3u64), true)) // mscms.dll!OpenColorProfileW
+        137u32 => .Some(i32_to_rax(op_open_display(a.rcx, a.rdx, a.i32(3u64)))) // mscms.dll!OpenDisplay
+        138u32 => .Some(i32_to_rax(op_register_cmm(mut state, a.rcx, a.u32(1u64), a.r8, false))) // mscms.dll!RegisterCMMA
+        139u32 => .Some(i32_to_rax(op_register_cmm(mut state, a.rcx, a.u32(1u64), a.r8, true))) // mscms.dll!RegisterCMMW
+        140u32 => .Some(i32_to_rax(op_select_cmm(mut state, a.u32(0u64)))) // mscms.dll!SelectCMM
+        141u32 => .Some(i32_to_rax(op_set_color_profile_element(mut state, a))) // mscms.dll!SetColorProfileElement
+        142u32 => .Some(i32_to_rax(op_set_color_profile_element_ref(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))) // mscms.dll!SetColorProfileElementReference
+        143u32 => .Some(i32_to_rax(op_set_color_profile_element_size(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))) // mscms.dll!SetColorProfileElementSize
+        144u32 => .Some(i32_to_rax(op_set_color_profile_header(mut state, a.rcx, a.rdx))) // mscms.dll!SetColorProfileHeader
+        145u32 => .Some(i32_to_rax(op_set_std_color_space(mut state, a.rcx, a.u32(1u64), a.r8, false))) // mscms.dll!SetStandardColorSpaceProfileA
+        146u32 => .Some(i32_to_rax(op_set_std_color_space(mut state, a.rcx, a.u32(1u64), a.r8, true))) // mscms.dll!SetStandardColorSpaceProfileW
+        147u32 => .Some(i32_to_rax(op_spooler_copy_file_event(mut state, a.rcx, a.rdx, a.u32(2u64)))) // mscms.dll!SpoolerCopyFileEvent
+        148u32 => .Some(i32_to_rax(op_translate_bitmap_bits(state, a))) // mscms.dll!TranslateBitmapBits
+        149u32 => .Some(i32_to_rax(op_translate_colors(state, a))) // mscms.dll!TranslateColors
+        150u32 => .Some(i32_to_rax(op_uninstall_color_profile(mut state, a.rcx, a.rdx, a.i32(2u64), false))) // mscms.dll!UninstallColorProfileA
+        151u32 => .Some(i32_to_rax(op_uninstall_color_profile(mut state, a.rcx, a.rdx, a.i32(2u64), true))) // mscms.dll!UninstallColorProfileW
+        152u32 => .Some(i32_to_rax(op_unregister_cmm(mut state, a.rcx, a.u32(1u64)))) // mscms.dll!UnregisterCMMA
+        153u32 => .Some(i32_to_rax(op_unregister_cmm(mut state, a.rcx, a.u32(1u64)))) // mscms.dll!UnregisterCMMW
+        154u32 => .Some(i32_to_rax(op_wcs_associate_color_profile_with_device(mut state, a.u32(0u64), a.rdx, a.r8))) // mscms.dll!WcsAssociateColorProfileWithDevice
+        155u32 => .Some(i32_to_rax(wcs_chan_apply(state, a.rcx, a.u32(1u64), a.u32(3u64), a.u32(2u64), a.u32(4u64), a.arg(5u64), false, 0u32, 0u32, 0u32, a.arg(6u64)))) // mscms.dll!WcsCheckColors
+        156u32 => .Some(op_wcs_create_icc_profile(mut state, a.rcx)) // mscms.dll!WcsCreateIccProfile
+        157u32 => .Some(i32_to_rax(op_wcs_disassociate_color_profile_from_device(mut state, a.u32(0u64), a.rdx, a.r8))) // mscms.dll!WcsDisassociateColorProfileFromDevice
+        158u32 => .Some(i32_to_rax(op_wcs_enum_color_profiles(state, a))) // mscms.dll!WcsEnumColorProfiles
+        159u32 => .Some(i32_to_rax(op_wcs_enum_color_profiles_size(state, a.u32(0u64), a.rdx, a.r8))) // mscms.dll!WcsEnumColorProfilesSize
+        160u32 => .Some(i32_to_rax(op_wcs_get_calibration_management_state(state, a.rcx))) // mscms.dll!WcsGetCalibrationManagementState
+        161u32 => .Some(i32_to_rax(op_wcs_get_default_color_profile(state, a))) // mscms.dll!WcsGetDefaultColorProfile
+        162u32 => .Some(i32_to_rax(op_wcs_get_default_color_profile_size(state, a))) // mscms.dll!WcsGetDefaultColorProfileSize
+        163u32 => .Some(i32_to_rax(op_wcs_get_default_rendering_intent(state, a.u32(0u64), a.rdx))) // mscms.dll!WcsGetDefaultRenderingIntent
+        164u32 => .Some(i32_to_rax(op_wcs_get_use_per_user_profiles(state, a.rcx, a.u32(1u64), a.r8))) // mscms.dll!WcsGetUsePerUserProfiles
+        165u32 => .Some(i32_to_rax(op_wcs_gp_can_install_or_uninstall_profiles(a.rcx))) // mscms.dll!WcsGpCanInstallOrUninstallProfiles
+        166u32 => .Some(open_color_profile_impl(mut state, a.rcx, a.u32(3u64), a.u32(5u64), false)) // mscms.dll!WcsOpenColorProfileA
+        167u32 => .Some(open_color_profile_impl(mut state, a.rcx, a.u32(3u64), a.u32(5u64), true)) // mscms.dll!WcsOpenColorProfileW
+        168u32 => .Some(i32_to_rax(op_wcs_set_calibration_management_state(mut state, a.i32(0u64)))) // mscms.dll!WcsSetCalibrationManagementState
+        169u32 => .Some(i32_to_rax(op_wcs_set_default_color_profile(mut state, a))) // mscms.dll!WcsSetDefaultColorProfile
+        170u32 => .Some(i32_to_rax(op_wcs_set_default_rendering_intent(mut state, a.u32(0u64), a.u32(1u64)))) // mscms.dll!WcsSetDefaultRenderingIntent
+        171u32 => .Some(i32_to_rax(op_wcs_set_use_per_user_profiles(mut state, a.rcx, a.u32(1u64), a.i32(2u64)))) // mscms.dll!WcsSetUsePerUserProfiles
+        172u32 => .Some(i32_to_rax(wcs_chan_apply(state, a.rcx, a.u32(1u64), a.u32(3u64), a.u32(2u64), a.u32(4u64), a.arg(5u64), true, a.u32(7u64), a.u32(6u64), a.u32(8u64), a.arg(9u64)))) // mscms.dll!WcsTranslateColors
+        _ => .None
+    }
+}
+
+priv fn dispatch_printui_prntvpt(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        173u32 => .Some(op_printui_connect_to_printer_dlg()) // printui.dll!ConnectToPrinterDlg
+        174u32 => .Some(i32_to_rax(fail_bool(ERROR_CANCELLED))) // printui.dll!ConnectToPrinterPropertyPage
+        175u32 => .Some(i32_to_rax(op_construct_printer_friendly_name(a.rcx, a.rdx, a.r8))) // printui.dll!ConstructPrinterFriendlyName
+        176u32 => .Some(i32_to_rax(S_OK)) // printui.dll!DllCanUnloadNow
+        177u32 => .Some(i32_to_rax(op_printui_dll_get_class_object(a.r8))) // printui.dll!DllGetClassObject
+        178u32 => .Some(ws_fwd_i32(.DocumentPropertiesW, a, 6u64)) // printui.dll!DocumentPropertiesWrap
+        179u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // printui.dll!PnPInterface
+        180u32 => .Some(i32_to_rax(TRUE_VAL)) // printui.dll!PrintNotifyTray_Exit
+        181u32 => .Some(i32_to_rax(TRUE_VAL)) // printui.dll!PrintNotifyTray_Init
+        182u32 => .Some({ op_printui_entry_w(mut state, a.r8); 0u64 }) // printui.dll!PrintUIEntryW
+        183u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // printui.dll!PrinterPropPageProvider
+        184u32 => .Some(i32_to_rax(E_NOTIMPL)) // printui.dll!RegisterPrintNotify
+        185u32 => .Some(i32_to_rax(1i32)) // printui.dll!ShowErrorMessageHR
+        186u32 => .Some(i32_to_rax(1i32)) // printui.dll!ShowErrorMessageSC
+        187u32 => .Some(i32_to_rax(E_NOTIMPL)) // printui.dll!UnregisterPrintNotify
+        188u32 => .Some(ws_fwd_bool(.EnumPrintersW, a, 7u64)) // printui.dll!bFolderEnumPrinters
+        189u32 => .Some(ws_fwd_bool(.GetPrinterW, a, 5u64)) // printui.dll!bFolderGetPrinter
+        190u32 => .Some(i32_to_rax(TRUE_VAL)) // printui.dll!bFolderRefresh
+        191u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // printui.dll!bPrinterSetup
+        192u32 => .Some(0u64) // printui.dll!vDocumentDefaults
+        193u32 => .Some(0u64) // printui.dll!vPrinterPropPages
+        194u32 => .Some(0u64) // printui.dll!vQueueCreate
+        195u32 => .Some(0u64) // printui.dll!vServerPropPages
+        196u32 => .Some(i32_to_rax(op_pt_open_provider_ex(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))) // prntvpt.dll!BindPTProviderThunk
+        197u32 => .Some(i32_to_rax(op_pt_convert_dm_to_pt_thunk(mut state, a))) // prntvpt.dll!ConvertDevModeToPrintTicketThunk
+        198u32 => .Some(i32_to_rax(op_pt_convert_dm_to_pt_thunk(mut state, a))) // prntvpt.dll!ConvertDevModeToPrintTicketThunk2
+        199u32 => .Some(i32_to_rax(op_pt_convert_pt_to_dm_thunk(mut state, a))) // prntvpt.dll!ConvertPrintTicketToDevModeThunk
+        200u32 => .Some(i32_to_rax(op_pt_convert_pt_to_dm_thunk(mut state, a))) // prntvpt.dll!ConvertPrintTicketToDevModeThunk2
+        201u32 => .Some(i32_to_rax(S_OK)) // prntvpt.dll!DllCanUnloadNow
+        202u32 => .Some(i32_to_rax(op_printui_dll_get_class_object(a.r8))) // prntvpt.dll!DllGetClassObject
+        203u32 => .Some(i32_to_rax(TRUE_VAL)) // prntvpt.dll!DllMain
+        204u32 => .Some(i32_to_rax(S_OK)) // prntvpt.dll!DllRegisterServer
+        205u32 => .Some(i32_to_rax(S_OK)) // prntvpt.dll!DllUnregisterServer
+        206u32 => .Some(i32_to_rax(op_pt_get_device_default_ticket_thunk(mut state, a.rcx, a.rdx, a.r8))) // prntvpt.dll!GetDeviceDefaultPrintTicketThunk
+        207u32 => .Some(i32_to_rax(op_pt_get_device_namespaces_thunk(a.rdx))) // prntvpt.dll!GetDeviceNamespacesThunk
+        208u32 => .Some(i32_to_rax(op_pt_get_caps_thunk(mut state, a))) // prntvpt.dll!GetPrintCapabilitiesThunk
+        209u32 => .Some(i32_to_rax(op_pt_get_caps_thunk(mut state, a))) // prntvpt.dll!GetPrintCapabilitiesThunk2
+        210u32 => .Some(i32_to_rax(op_pt_query_schema_version_support(mut state, a.rcx, a.rdx))) // prntvpt.dll!GetSchemaVersionThunk
+        211u32 => .Some(i32_to_rax(op_pt_merge_thunk(mut state, a))) // prntvpt.dll!MergeAndValidatePrintTicketThunk
+        212u32 => .Some(i32_to_rax(op_pt_merge_thunk(mut state, a))) // prntvpt.dll!MergeAndValidatePrintTicketThunk2
+        213u32 => .Some(i32_to_rax(op_pt_close_provider(mut state, a.rcx))) // prntvpt.dll!PTCloseProvider
+        214u32 => .Some(i32_to_rax(op_pt_convert_devmode_to_print_ticket(mut state, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))) // prntvpt.dll!PTConvertDevModeToPrintTicket
+        215u32 => .Some(i32_to_rax(op_pt_convert_print_ticket_to_devmode(mut state, a))) // prntvpt.dll!PTConvertPrintTicketToDevMode
+        216u32 => .Some(i32_to_rax(op_pt_get_print_capabilities(mut state, a))) // prntvpt.dll!PTGetPrintCapabilities
+        217u32 => .Some(i32_to_rax(op_pt_merge_and_validate_print_ticket(mut state, a))) // prntvpt.dll!PTMergeAndValidatePrintTicket
+        218u32 => .Some(i32_to_rax(op_pt_open_provider(mut state, a.rcx, a.u32(1u64), a.r8))) // prntvpt.dll!PTOpenProvider
+        219u32 => .Some(i32_to_rax(op_pt_open_provider_ex(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))) // prntvpt.dll!PTOpenProviderEx
+        220u32 => .Some(i32_to_rax(op_pt_query_schema_version_support(mut state, a.rcx, a.rdx))) // prntvpt.dll!PTQuerySchemaVersionSupport
+        221u32 => .Some(i32_to_rax(op_pt_release_memory(mut state, a.rcx))) // prntvpt.dll!PTReleaseMemory
+        222u32 => .Some(i32_to_rax(op_pt_close_provider(mut state, a.rcx))) // prntvpt.dll!UnbindPTProviderThunk
+        _ => .None
+    }
+}
+
+priv fn dispatch_spoolss_lo(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        223u32 => .Some(ws_fwd_bool(.AbortPrinter, a, 1u64)) // spoolss.dll!AbortPrinter
+        224u32 => .Some(ws_fwd_bool(.AddFormW, a, 3u64)) // spoolss.dll!AddFormW
+        225u32 => .Some(ws_fwd_bool(.AddJobW, a, 5u64)) // spoolss.dll!AddJobW
+        226u32 => .Some(ws_fwd_bool(.AddMonitorW, a, 3u64)) // spoolss.dll!AddMonitorW
+        227u32 => .Some(ws_fwd_bool(.AddPerMachineConnectionW, a, 4u64)) // spoolss.dll!AddPerMachineConnectionW
+        228u32 => .Some(ws_fwd_bool(.AddPortExW, a, 4u64)) // spoolss.dll!AddPortExW
+        229u32 => .Some(ws_fwd_bool(.AddPortW, a, 3u64)) // spoolss.dll!AddPortW
+        230u32 => .Some(ws_fwd_bool(.AddPrintProcessorW, a, 4u64)) // spoolss.dll!AddPrintProcessorW
+        231u32 => .Some(ws_fwd_bool(.AddPrintProvidorW, a, 3u64)) // spoolss.dll!AddPrintProvidorW
+        232u32 => .Some(ws_fwd_bool(.AddPrinterConnectionW, a, 1u64)) // spoolss.dll!AddPrinterConnectionW
+        233u32 => .Some(ws_fwd_bool(.AddPrinterDriverExW, a, 4u64)) // spoolss.dll!AddPrinterDriverExW
+        234u32 => .Some(ws_fwd_bool(.AddPrinterDriverW, a, 3u64)) // spoolss.dll!AddPrinterDriverW
+        235u32 => .Some(ws_fwd_handle(.AddPrinterW, a, 3u64)) // spoolss.dll!AddPrinterExW
+        236u32 => .Some(ws_fwd_handle(.AddPrinterW, a, 3u64)) // spoolss.dll!AddPrinterW
+        237u32 => .Some(op_alloc_spl_str(mut state, a.rcx)) // spoolss.dll!AllocSplStr
+        238u32 => .Some(i32_to_rax(op_append_printer_notify_info_data(a.rcx, a.rdx))) // spoolss.dll!AppendPrinterNotifyInfoData
+        239u32 => .Some(i32_to_rax(op_build_other_names(mut state, a.rcx, a.rdx))) // spoolss.dll!BuildOtherNamesFromMachineName
+        240u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // spoolss.dll!CallDrvDevModeConversion
+        241u32 => .Some(u32_to_rax(op_call_router_find_first_pcn(a))) // spoolss.dll!CallRouterFindFirstPrinterChangeNotification
+        242u32 => .Some(ws_fwd_bool(.ClosePrinter, a, 1u64)) // spoolss.dll!ClosePrinter
+        243u32 => .Some(ws_fwd_bool(.ClusterSplClose, a, 1u64)) // spoolss.dll!ClusterSplClose
+        244u32 => .Some(ws_fwd_bool(.ClusterSplIsAlive, a, 1u64)) // spoolss.dll!ClusterSplIsAlive
+        245u32 => .Some(ws_fwd_bool(.ClusterSplOpen, a, 5u64)) // spoolss.dll!ClusterSplOpen
+        246u32 => .Some(ws_fwd_bool(.ConfigurePortW, a, 3u64)) // spoolss.dll!ConfigurePortW
+        247u32 => .Some(ws_fwd_handle(.CreatePrinterIC, a, 2u64)) // spoolss.dll!CreatePrinterIC
+        248u32 => .Some(0u64) // spoolss.dll!DbgGetPointers
+        249u32 => .Some(ws_fwd_bool(.DeleteFormW, a, 2u64)) // spoolss.dll!DeleteFormW
+        250u32 => .Some(ws_fwd_bool(.DeleteMonitorW, a, 3u64)) // spoolss.dll!DeleteMonitorW
+        251u32 => .Some(ws_fwd_bool(.DeletePerMachineConnectionW, a, 2u64)) // spoolss.dll!DeletePerMachineConnectionW
+        252u32 => .Some(ws_fwd_bool(.DeletePortW, a, 3u64)) // spoolss.dll!DeletePortW
+        253u32 => .Some(ws_fwd_bool(.DeletePrintProcessorW, a, 3u64)) // spoolss.dll!DeletePrintProcessorW
+        254u32 => .Some(ws_fwd_bool(.DeletePrintProvidorW, a, 3u64)) // spoolss.dll!DeletePrintProvidorW
+        255u32 => .Some(ws_fwd_bool(.DeletePrinter, a, 1u64)) // spoolss.dll!DeletePrinter
+        256u32 => .Some(ws_fwd_bool(.DeletePrinterConnectionW, a, 1u64)) // spoolss.dll!DeletePrinterConnectionW
+        257u32 => .Some(ws_fwd_err(.DeletePrinterDataExW, a, 3u64)) // spoolss.dll!DeletePrinterDataExW
+        258u32 => .Some(u32_to_rax(op_delete_printer_data_default(mut state, a.rcx, a.rdx))) // spoolss.dll!DeletePrinterDataW
+        259u32 => .Some(ws_fwd_bool(.DeletePrinterDriverExW, a, 5u64)) // spoolss.dll!DeletePrinterDriverExW
+        260u32 => .Some(ws_fwd_bool(.DeletePrinterDriverW, a, 3u64)) // spoolss.dll!DeletePrinterDriverW
+        261u32 => .Some(ws_fwd_bool(.DeletePrinterIC, a, 1u64)) // spoolss.dll!DeletePrinterIC
+        262u32 => .Some(u32_to_rax(op_spl_delete_printer_key(a.rcx, a.rdx))) // spoolss.dll!DeletePrinterKeyW
+        263u32 => .Some(op_dll_alloc_spl_mem(mut state, a.u32(0u64))) // spoolss.dll!DllAllocSplMem
+        264u32 => .Some(i32_to_rax(op_dll_free_spl_mem(mut state, a.rcx))) // spoolss.dll!DllFreeSplMem
+        265u32 => .Some(i32_to_rax(op_dll_free_spl_mem(mut state, a.rcx))) // spoolss.dll!DllFreeSplStr
+        266u32 => .Some(ws_fwd_bool(.EndDocPrinter, a, 1u64)) // spoolss.dll!EndDocPrinter
+        267u32 => .Some(ws_fwd_bool(.EndPagePrinter, a, 1u64)) // spoolss.dll!EndPagePrinter
+        268u32 => .Some(ws_fwd_bool(.EnumFormsW, a, 6u64)) // spoolss.dll!EnumFormsW
+        269u32 => .Some(ws_fwd_bool(.EnumJobsW, a, 8u64)) // spoolss.dll!EnumJobsW
+        270u32 => .Some(ws_fwd_bool(.EnumMonitorsW, a, 6u64)) // spoolss.dll!EnumMonitorsW
+        271u32 => .Some(ws_fwd_bool(.EnumPerMachineConnectionsW, a, 5u64)) // spoolss.dll!EnumPerMachineConnectionsW
+        272u32 => .Some(ws_fwd_bool(.EnumPortsW, a, 6u64)) // spoolss.dll!EnumPortsW
+        273u32 => .Some(ws_fwd_bool(.EnumPrintProcessorDatatypesW, a, 7u64)) // spoolss.dll!EnumPrintProcessorDatatypesW
+        274u32 => .Some(ws_fwd_bool(.EnumPrintProcessorsW, a, 7u64)) // spoolss.dll!EnumPrintProcessorsW
+        275u32 => .Some(ws_fwd_err(.EnumPrinterDataExW, a, 6u64)) // spoolss.dll!EnumPrinterDataExW
+        276u32 => .Some(ws_fwd_err(.EnumPrinterDataW, a, 9u64)) // spoolss.dll!EnumPrinterDataW
+        277u32 => .Some(ws_fwd_bool(.EnumPrinterDriversW, a, 7u64)) // spoolss.dll!EnumPrinterDriversW
+        278u32 => .Some(ws_fwd_err(.EnumPrinterKeyW, a, 5u64)) // spoolss.dll!EnumPrinterKeyW
+        279u32 => .Some(ws_fwd_bool(.EnumPrintersW, a, 7u64)) // spoolss.dll!EnumPrintersW
+        280u32 => .Some(ws_fwd_bool(.FindClosePrinterChangeNotification, a, 1u64)) // spoolss.dll!FindClosePrinterChangeNotification
+        281u32 => .Some(ws_fwd_bool(.WritePrinter, a, 4u64)) // spoolss.dll!FlushPrinter
+        282u32 => .Some(i32_to_rax(op_format_printer_reg_key(a.rcx, a.rdx, a.u32(2u64), true))) // spoolss.dll!FormatPrinterForRegistryKey
+        283u32 => .Some(i32_to_rax(op_format_printer_reg_key(a.rcx, a.rdx, a.u32(2u64), false))) // spoolss.dll!FormatRegistryKeyForPrinter
+        284u32 => .Some({ op_free_other_names(mut state, a.rcx, a.u32(1u64)); 0u64 }) // spoolss.dll!FreeOtherNames
+        285u32 => .Some(0u64) // spoolss.dll!GetClientUserHandle
+        286u32 => .Some(ws_fwd_bool(.GetFormW, a, 6u64)) // spoolss.dll!GetFormW
+        287u32 => .Some(i32_to_rax(op_get_job_attributes(a.r8))) // spoolss.dll!GetJobAttributes
+        288u32 => .Some(ws_fwd_bool(.GetJobW, a, 6u64)) // spoolss.dll!GetJobW
+        289u32 => .Some(u32_to_rax(op_get_network_id(a.rdx, a.u32(2u64)))) // spoolss.dll!GetNetworkId
+        290u32 => .Some(ws_fwd_bool(.GetPrintProcessorDirectoryW, a, 6u64)) // spoolss.dll!GetPrintProcessorDirectoryW
+        291u32 => .Some(ws_fwd_err(.GetPrinterDataExW, a, 7u64)) // spoolss.dll!GetPrinterDataExW
+        292u32 => .Some(ws_fwd_err(.GetPrinterDataW, a, 6u64)) // spoolss.dll!GetPrinterDataW
+        293u32 => .Some(ws_fwd_bool(.GetPrinterDriverDirectoryW, a, 6u64)) // spoolss.dll!GetPrinterDriverDirectoryW
+        294u32 => .Some(i32_to_rax(op_spl_get_printer_driver_ex(a))) // spoolss.dll!GetPrinterDriverExW
+        295u32 => .Some(ws_fwd_bool(.GetPrinterDriverW, a, 6u64)) // spoolss.dll!GetPrinterDriverW
+        296u32 => .Some(ws_fwd_bool(.GetPrinterW, a, 5u64)) // spoolss.dll!GetPrinterW
+        297u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!ImpersonatePrinterClient
+        298u32 => .Some(i32_to_rax(op_spoolss_mark_init(mut state))) // spoolss.dll!InitializeRouter
+        299u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!IsLocalCall
+        _ => .None
+    }
+}
+
+priv fn dispatch_spoolss_hi(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match id {
+        300u32 => .Some(i32_to_rax(FALSE_VAL)) // spoolss.dll!IsNamedPipeRpcCall
+        301u32 => .Some(op_load_driver_not_found()) // spoolss.dll!LoadDriver
+        302u32 => .Some(op_load_driver_not_found()) // spoolss.dll!LoadDriverFiletoConvertDevmode
+        303u32 => .Some(host_heap_alloc(mut state, a.rcx, true)) // spoolss.dll!MIDL_user_allocate1
+        304u32 => .Some({ host_heap_free(mut state, a.rcx); 0u64 }) // spoolss.dll!MIDL_user_free1
+        305u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!MarshallDownStructure
+        306u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!MarshallUpStructure
+        307u32 => .Some(ws_fwd_bool(.GetPrinterDriverW, a, 6u64)) // spoolss.dll!OldGetPrinterDriverW
+        308u32 => .Some(ws_fwd_bool(.OpenPrinterW, a, 3u64)) // spoolss.dll!OpenPrinterExW
+        309u32 => .Some(ws_fwd_bool(.OpenPrinterW, a, 3u64)) // spoolss.dll!OpenPrinterPortW
+        310u32 => .Some(ws_fwd_bool(.OpenPrinterW, a, 3u64)) // spoolss.dll!OpenPrinterW
+        311u32 => .Some(op_pack_strings(a.rcx, a.rdx, a.r8, a.r9)) // spoolss.dll!PackStrings
+        312u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!PartialReplyPrinterChangeNotification
+        313u32 => .Some(ws_fwd_bool(.PlayGdiScriptOnPrinterIC, a, 6u64)) // spoolss.dll!PlayGdiScriptOnPrinterIC
+        314u32 => .Some({ let _ = ws_fwd_bool(.ClosePrinter, a, 1u64); 0u64 }) // spoolss.dll!PrinterHandleRundown
+        315u32 => .Some(ws_fwd_u32(.PrinterMessageBoxW, a, 6u64)) // spoolss.dll!PrinterMessageBoxW
+        316u32 => .Some(ws_fwd_bool(.FindClosePrinterChangeNotification, a, 1u64)) // spoolss.dll!ProvidorFindClosePrinterChangeNotification
+        317u32 => .Some(i32_to_rax(op_router_find_first_pcn(a.rcx, a.u32(1u64), a.u32(2u64), a.arg(4u64)))) // spoolss.dll!ProvidorFindFirstPrinterChangeNotification
+        318u32 => .Some(ws_fwd_bool(.ReadPrinter, a, 4u64)) // spoolss.dll!ReadPrinter
+        319u32 => .Some(op_realloc_spl_mem(mut state, a.rcx, a.u32(1u64), a.u32(2u64))) // spoolss.dll!ReallocSplMem
+        320u32 => .Some(i32_to_rax(op_realloc_spl_str(mut state, a.rcx, a.rdx))) // spoolss.dll!ReallocSplStr
+        321u32 => .Some(i32_to_rax(fail_bool(ERROR_NOT_SUPPORTED))) // spoolss.dll!RemoteFindFirstPrinterChangeNotification
+        322u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!ReplyClosePrinter
+        323u32 => .Some(i32_to_rax(op_reply_open_printer(a.rdx))) // spoolss.dll!ReplyOpenPrinter
+        324u32 => .Some(i32_to_rax(op_reply_pcn(a.r8))) // spoolss.dll!ReplyPrinterChangeNotification
+        325u32 => .Some(ws_fwd_bool(.ResetPrinterW, a, 2u64)) // spoolss.dll!ResetPrinterW
+        326u32 => .Some(REVERT_PRINTER_SELF_TOKEN) // spoolss.dll!RevertToPrinterSelf
+        327u32 => .Some(op_router_alloc_printer_notify_info(mut state, a.u32(0u64))) // spoolss.dll!RouterAllocPrinterNotifyInfo
+        328u32 => .Some(i32_to_rax(op_router_find_first_pcn(a.rcx, a.u32(1u64), a.u32(2u64), a.arg(4u64)))) // spoolss.dll!RouterFindFirstPrinterChangeNotification
+        329u32 => .Some(ws_fwd_bool(.FindNextPrinterChangeNotification, a, 4u64)) // spoolss.dll!RouterFindNextPrinterChangeNotification
+        330u32 => .Some(i32_to_rax(op_dll_free_spl_mem(mut state, a.rcx))) // spoolss.dll!RouterFreePrinterNotifyInfo
+        331u32 => .Some(i32_to_rax(op_router_refresh_pcn(mut state, a.r9))) // spoolss.dll!RouterRefreshPrinterChangeNotification
+        332u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!RouterReplyPrinter
+        333u32 => .Some(ws_fwd_bool(.ScheduleJob, a, 2u64)) // spoolss.dll!ScheduleJob
+        334u32 => .Some(ws_fwd_bool(.SeekPrinter, a, 5u64)) // spoolss.dll!SeekPrinter
+        335u32 => .Some(ws_fwd_u32(.SetAllocFailCount, a, 5u64)) // spoolss.dll!SetAllocFailCount
+        336u32 => .Some(ws_fwd_bool(.SetFormW, a, 4u64)) // spoolss.dll!SetFormW
+        337u32 => .Some(ws_fwd_bool(.SetJobW, a, 5u64)) // spoolss.dll!SetJobW
+        338u32 => .Some(ws_fwd_bool(.SetPortW, a, 4u64)) // spoolss.dll!SetPortW
+        339u32 => .Some(ws_fwd_err(.SetPrinterDataExW, a, 6u64)) // spoolss.dll!SetPrinterDataExW
+        340u32 => .Some(ws_fwd_err(.SetPrinterDataW, a, 5u64)) // spoolss.dll!SetPrinterDataW
+        341u32 => .Some(ws_fwd_bool(.SetPrinterW, a, 4u64)) // spoolss.dll!SetPrinterW
+        342u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SplCloseSpoolFileHandle
+        343u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SplCommitSpoolData
+        344u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SplDriverUnloadComplete
+        345u32 => .Some(i32_to_rax(op_spl_get_spool_file_info(a.r8))) // spoolss.dll!SplGetSpoolFileInfo
+        346u32 => .Some(i32_to_rax(op_spl_initialize_winspool_drv(a.rcx))) // spoolss.dll!SplInitializeWinSpoolDrv
+        347u32 => .Some(i32_to_rax(FALSE_VAL)) // spoolss.dll!SplIsUpgrade
+        348u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SplProcessPnPEvent
+        349u32 => .Some(ws_fwd_bool(.SplReadPrinter, a, 3u64)) // spoolss.dll!SplReadPrinter
+        350u32 => .Some(op_spl_register_for_device_events()) // spoolss.dll!SplRegisterForDeviceEvents
+        351u32 => .Some(i32_to_rax(op_spoolss_mark_init(mut state))) // spoolss.dll!SplStartPhase2Init
+        352u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SplUnregisterForDeviceEvents
+        353u32 => .Some(ws_fwd_bool(.FindClosePrinterChangeNotification, a, 1u64)) // spoolss.dll!SpoolerFindClosePrinterChangeNotification
+        354u32 => .Some(i32_to_rax(op_spooler_find_first_pcn(a))) // spoolss.dll!SpoolerFindFirstPrinterChangeNotification
+        355u32 => .Some(i32_to_rax(op_spooler_find_next_pcn(a))) // spoolss.dll!SpoolerFindNextPrinterChangeNotification
+        356u32 => .Some({ let _ = op_dll_free_spl_mem(mut state, a.rcx); 0u64 }) // spoolss.dll!SpoolerFreePrinterNotifyInfo
+        357u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!SpoolerHasInitialized
+        358u32 => .Some(i32_to_rax(op_spooler_init(mut state))) // spoolss.dll!SpoolerInit
+        359u32 => .Some(ws_fwd_u32(.StartDocPrinterW, a, 3u64)) // spoolss.dll!StartDocPrinterW
+        360u32 => .Some(ws_fwd_bool(.StartPagePrinter, a, 1u64)) // spoolss.dll!StartPagePrinter
+        361u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!UnloadDriver
+        362u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!UnloadDriverFile
+        363u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!UpdateBufferSize
+        364u32 => .Some(u32_to_rax(ERROR_SUCCESS)) // spoolss.dll!UpdatePrinterRegAll
+        365u32 => .Some(u32_to_rax(ERROR_SUCCESS)) // spoolss.dll!UpdatePrinterRegUser
+        366u32 => .Some(ws_fwd_u32(.WaitForPrinterChange, a, 2u64)) // spoolss.dll!WaitForPrinterChange
+        367u32 => .Some(i32_to_rax(op_spoolss_mark_init(mut state))) // spoolss.dll!WaitForSpoolerInitialization
+        368u32 => .Some(ws_fwd_bool(.WritePrinter, a, 4u64)) // spoolss.dll!WritePrinter
+        369u32 => .Some(ws_fwd_bool(.XcvDataW, a, 8u64)) // spoolss.dll!XcvDataW
+        370u32 => .Some(i32_to_rax(op_b_get_devmode_per_user(a.r8))) // spoolss.dll!bGetDevModePerUser
+        371u32 => .Some(i32_to_rax(TRUE_VAL)) // spoolss.dll!bSetDevModePerUser
+        372u32 => .Some(0u64) // spoolss.dll!pszDbgAllocMsgA
+        373u32 => .Some(0u64) // spoolss.dll!vDbgLogError
+        _ => .None
+    }
+}
+
+priv fn dispatch_primary(mut state: PrintImgState, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if id < 6u32 || (id >= 374u32 && id < 398u32) { dispatch_small(mut state, id, a) }
+    else if id < 69u32 { dispatch_localspl(mut state, id, a) }
+    else if id < 173u32 { dispatch_mscms(mut state, id, a) }
+    else if id < 223u32 { dispatch_printui_prntvpt(mut state, id, a) }
+    else if id < 300u32 { dispatch_spoolss_lo(mut state, id, a) }
+    else if id < 374u32 { dispatch_spoolss_hi(mut state, id, a) }
+    else { .None }
+}
+
+priv fn dispatch_callbacks(mut state: PrintImgState, s: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if s == CB_CPSUI_SLOT { .Some(cps_callback(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)) }
+    else if s < VT_STI_UNK_BASE { .Some(dispatch_sti_main(mut state, s - VT_STI_MAIN_BASE, a)) }
+    else if s < VT_STI_CF_BASE { .Some(dispatch_sti_unk(mut state, s - VT_STI_UNK_BASE, a)) }
+    else if s < VT_XPS_JOB_BASE { .Some(dispatch_sti_cf(mut state, s - VT_STI_CF_BASE, a)) }
+    else if s < VT_XPS_STREAM_BASE { .Some(dispatch_xps_job(mut state, s - VT_XPS_JOB_BASE, a)) }
+    else if s < VT_XPS_TARGET_BASE { .Some(dispatch_xps_stream(mut state, s - VT_XPS_STREAM_BASE, a)) }
+    else if s < CB_LOCALMON_BASE { .Some(dispatch_xps_target(mut state, s - VT_XPS_TARGET_BASE, a)) }
+    else if s < CB_PROVIDOR_BASE { .Some(dispatch_localmon(mut state, s - CB_LOCALMON_BASE, a)) }
+    else if s < CB_WINSPOOL_TBL_BASE { .Some(dispatch_providor(mut state, s - CB_PROVIDOR_BASE, a)) }
+    else if s < CALLBACK_COUNT { .Some(dispatch_winspool_drv_tbl(s - CB_WINSPOOL_TBL_BASE, a)) }
+    else { .None }
+}
+
+/// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
+/// or internal callback/vtable tokens, with caller-provided `PrintImgHost`.
+pub fn dispatch_va_with_host(mut state: PrintImgState, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let base = state.dispatch_base
+    let stride = state.dispatch_stride
+    dispatch_va_at_with_host(mut state, base, stride, va, args)
+}
+
+/// Dispatch `va` with fail-closed `PrintImgHost.Unavailable`.
+pub fn dispatch_va(mut state: PrintImgState, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { PrintImgHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Dispatch a primary export token at `(base, stride)` or an internal callback
+/// / COM vtable token (`CALLBACK_BASE..CALLBACK_END`) with caller-provided `PrintImgHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: PrintImgState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, args)
+    }
+    if is_callback_va(va) {
+        return dispatch_callbacks(mut state, (va - CALLBACK_BASE) / DISPATCH_STRIDE, args)
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` with fail-closed `PrintImgHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: PrintImgState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { PrintImgHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch primary export `id` (`0..398`) with caller-provided `PrintImgHost`.
+pub fn dispatch_by_id_with_host(mut state: PrintImgState, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch primary export `id` (`0..398`) with `PrintImgHost.Unavailable`.
+pub fn dispatch_by_id(mut state: PrintImgState, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { PrintImgHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch named primary export `(dll, name)` with caller-provided `PrintImgHost`.
+pub fn dispatch_by_dll_name_with_host(
+    mut state: PrintImgState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch named primary export `(dll, name)` with `PrintImgHost.Unavailable`.
+pub fn dispatch_by_dll_name(
+    mut state: PrintImgState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { PrintImgHost.Unavailable } {
+        dispatch_by_dll_name_with_host(mut state, dll, name, args)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(mut state: PrintImgState, token: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    dispatch_va_with_host(mut state, token, args)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(mut state: PrintImgState, token: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_va(mut state, token, args)
+}
+
+/// Dispatch `va` reading Win64 registers from `ctx`, with `PrintImgHost`.
+pub fn dispatch_context_with_host(
+    mut state: PrintImgState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch `va` reading Win64 registers from `ctx`, with `PrintImgHost.Unavailable`.
+pub fn dispatch_context(
+    mut state: PrintImgState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { PrintImgHost.Unavailable } {
+        dispatch_context_with_host(mut state, va, ctx)
+    }
+}

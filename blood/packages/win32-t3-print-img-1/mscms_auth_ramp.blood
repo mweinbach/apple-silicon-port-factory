@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms/{auth175,ramp196}.rs (adapted
+// from Wine 11.23 / 12.0-rc2 dlls/mscms/ and static Win10/11 PE+PDB evidence).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` retail Group Policy profile-install authorization
+/// (`WcsGpCanInstallOrUninstallProfiles`, `ord #99`) and display calibration
+/// refresh (`InternalRefreshCalibration`, `ord #63`).
+namespace win32_t3_print_img_1
+
+priv const WCS_POLICY_SUBKEY: str = "Software\\Policies\\Microsoft\\Windows\\WindowsColorSystem"
+priv const PROHIBIT_VALUE_NAME: str = "ProhibitInstallUninstall"
+priv const ERROR_MORE_DATA_CODE: u32 = 234u32
+
+priv const SM_REMOTESESSION: i32 = 0x1000i32
+priv const MONITOR_CLASS_GUID_LOWER: str = "{4d36e96e-e325-11ce-bfc1-08002be10318}"
+priv const MONITOR_CLASS_GUID_UPPER: str = "{4D36E96E-E325-11CE-BFC1-08002BE10318}"
+priv const VCGT_MIN_BYTES: u64 = 0x30u64
+priv const VCGT_TABLE_HEADER_BYTES: u64 = 18u64
+priv const VCGT_TYPE_TABLE: u32 = 0u32
+priv const VCGT_TYPE_FORMULA: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// WcsGpCanInstallOrUninstallProfiles (auth175.rs, ord #99)
+// ---------------------------------------------------------------------------
+
+priv fn auth_hr_from_win32(err: u32) -> i32 {
+    let s = err.cast_signed()
+    if s <= 0i32 { s } else { ((err & 0xFFFFu32) | 0x8007_0000u32).cast_signed() }
+}
+
+priv fn query_wcs_install_policy() -> (i32, u32) needs { PrintImgHost } {
+    let policy_state: u32 = 2u32
+    let hr: i32 = S_OK
+    let roots: [u64; 2] = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+    for i in 0u64..2u64 {
+        let root = roots[i]
+        let hkey = match PrintImgHost.reg_open_key(root, WCS_POLICY_SUBKEY, KEY_READ) {
+            .Ok(h) => h
+            .Err(rc) => {
+                if rc == ERROR_FILE_NOT_FOUND { continue }
+                hr = auth_hr_from_win32(rc)
+                break
+            }
+        }
+        let acl_rc = PrintImgHost.check_policy_key_read_acl(hkey)
+        if acl_rc != ERROR_SUCCESS {
+            hr = auth_hr_from_win32(acl_rc)
+            let close_rc = PrintImgHost.reg_close_key(hkey)
+            if close_rc != ERROR_SUCCESS { hr = auth_hr_from_win32(close_rc) }
+            break
+        }
+        let qres = PrintImgHost.reg_query_value(hkey, PROHIBIT_VALUE_NAME)
+        let close_rc = PrintImgHost.reg_close_key(hkey)
+        match qres {
+            .Err(rc) => {
+                if rc == ERROR_FILE_NOT_FOUND {
+                    if close_rc != ERROR_SUCCESS {
+                        hr = auth_hr_from_win32(close_rc)
+                        break
+                    }
+                    continue
+                }
+                hr = auth_hr_from_win32(rc)
+            }
+            .Ok((val_type, val_data)) => {
+                if val_data.len() > 4u64 {
+                    hr = auth_hr_from_win32(ERROR_MORE_DATA_CODE)
+                } else if val_type != REG_DWORD || val_data.len() != 4u64 {
+                    hr = E_FAIL
+                } else {
+                    let v = std.bytes.load_u32_le(val_data.view_of(), 0u64)
+                    policy_state = if v == 0u32 { 1u32 } else { 0u32 }
+                }
+            }
+        }
+        if close_rc != ERROR_SUCCESS { hr = auth_hr_from_win32(close_rc) }
+        break
+    }
+    (hr, policy_state)
+}
+
+priv fn op_wcs_gp_can_install_or_uninstall_profiles(can_install_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if !valid_range(can_install_va, 4u64, true) { return E_INVALIDARG }
+    let user_sec = match PrintImgHost.enter_critical_policy_section(false) {
+        .Ok(h) => h
+        .Err(rc) => return auth_hr_from_win32(rc)
+    }
+    let machine_sec = match PrintImgHost.enter_critical_policy_section(true) {
+        .Ok(h) => h
+        .Err(rc) => {
+            let hr = auth_hr_from_win32(rc)
+            if PrintImgHost.leave_critical_policy_section(user_sec) is .Err(lrc) {
+                hr = auth_hr_from_win32(lrc)
+            }
+            return hr
+        }
+    }
+    let (hr, policy_state) = query_wcs_install_policy()
+    if hr >= 0i32 {
+        let allowed = if policy_state != 0u32 { 1u32 } else { 0u32 }
+        if !guest_wr_u32(can_install_va, allowed) { hr = E_INVALIDARG }
+    }
+    if PrintImgHost.leave_critical_policy_section(machine_sec) is .Err(lrc) {
+        hr = auth_hr_from_win32(lrc)
+    }
+    if PrintImgHost.leave_critical_policy_section(user_sec) is .Err(lrc) {
+        hr = auth_hr_from_win32(lrc)
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// InternalRefreshCalibration (ramp196.rs, ord #63)
+// ---------------------------------------------------------------------------
+
+priv enum VcgtCurves {
+    Table { r: Vec<f32>, g: Vec<f32>, b: Vec<f32> }
+    Formula { params: [f32; 9] } // (gamma_eff, a, c) * 3
+}
+
+priv fn decode_u16_fixed16(bytes: [u8], off: u64) -> Option<f32> {
+    let .Some(raw) = read_be_u32(bytes, off) else { return .None }
+    let hi = (raw >> 16).to_f32()
+    let lo = (raw & 0xFFFFu32).to_f32()
+    .Some(hi + lo * (1.0f32 / 65536.0f32))
+}
+
+priv fn vcgt_eval_table(pts: [f32], x: f32) -> f32 {
+    let n = pts.len()
+    let scaled = x * (n - 1u64).to_f32()
+    if scaled <= 0.0f32 { return pts[0u64] }
+    let i = std.f32.to_u32_sat(scaled).to_u64()
+    if i >= n - 1u64 { return pts[n - 1u64] }
+    let frac = scaled - i.to_f32()
+    pts[i] * (1.0f32 - frac) + pts[i + 1u64] * frac
+}
+
+priv fn vcgt_eval(curves: VcgtCurves, ch: u64, x: f32) -> f32 {
+    match curves {
+        .Table { r, g, b } => match ch {
+            0u64 => vcgt_eval_table(r.view_of(), x)
+            1u64 => vcgt_eval_table(g.view_of(), x)
+            _ => vcgt_eval_table(b.view_of(), x)
+        }
+        .Formula { params } => {
+            let gamma_eff = params[ch * 3u64]
+            let a = params[ch * 3u64 + 1u64]
+            let c = params[ch * 3u64 + 2u64]
+            std.f32.pow(a * x, gamma_eff) + c
+        }
+    }
+}
+
+priv fn parse_vcgt_tag(tag: [u8]) -> Result<VcgtCurves, i32> {
+    if tag.len() < VCGT_MIN_BYTES { return .Err(HR_INVALID_PROFILE) }
+    if std.bytes.load_u32_be(tag, 0u64) != SIG_VCGT { return .Err(HR_INVALID_PROFILE) }
+    let .Some(gamma_type) = read_be_u32(tag, 8u64) else { return .Err(HR_INVALID_PROFILE) }
+    if gamma_type == VCGT_TYPE_TABLE {
+        let .Some(channels) = read_be_u16(tag, 12u64) else { return .Err(HR_INVALID_PROFILE) }
+        let .Some(entries_u16) = read_be_u16(tag, 14u64) else { return .Err(HR_INVALID_PROFILE) }
+        let .Some(entry_size) = read_be_u16(tag, 16u64) else { return .Err(HR_INVALID_PROFILE) }
+        let entries = entries_u16.to_u64()
+        if channels != 3u16 || entries < 2u64 || (entry_size != 1u16 && entry_size != 2u16) {
+            return .Err(HR_INVALID_PROFILE)
+        }
+        let .Some(p1) = checked_mul64(channels.to_u64(), entries) else { return .Err(E_ARITHMETIC_OVERFLOW) }
+        let .Some(payload) = checked_mul64(p1, entry_size.to_u64()) else { return .Err(E_ARITHMETIC_OVERFLOW) }
+        if payload > std.u32.MAX.to_u64() { return .Err(E_ARITHMETIC_OVERFLOW) }
+        let .Some(end) = checked_add64(VCGT_TABLE_HEADER_BYTES, payload) else { return .Err(HR_INVALID_PROFILE) }
+        if end > tag.len() { return .Err(HR_INVALID_PROFILE) }
+        let r: Vec<f32> = Vec.with_capacity(entries)
+        let g: Vec<f32> = Vec.with_capacity(entries)
+        let b: Vec<f32> = Vec.with_capacity(entries)
+        let pos = VCGT_TABLE_HEADER_BYTES
+        for ch in 0u64..3u64 {
+            for _ in 0u64..entries {
+                let v: f32 = if entry_size == 1u16 {
+                    let bv = tag[pos]
+                    pos += 1u64
+                    bv.to_f32() / 255.0f32
+                } else {
+                    let w = std.bytes.load_u16_be(tag, pos)
+                    pos += 2u64
+                    w.to_f32() / 65535.0f32
+                }
+                if ch == 0u64 { r.push(v) }
+                else if ch == 1u64 { g.push(v) }
+                else { b.push(v) }
+            }
+        }
+        return .Ok(.Table { r: move r, g: move g, b: move b })
+    }
+    if gamma_type == VCGT_TYPE_FORMULA {
+        let gamma_scale = std.f32.from_bits(0x400C_CCCDu32)
+        let params: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for ch in 0u64..3u64 {
+            let base = 12u64 + ch * 12u64
+            let .Some(gamma) = decode_u16_fixed16(tag, base) else { return .Err(HR_INVALID_PROFILE) }
+            let .Some(mn) = decode_u16_fixed16(tag, base + 4u64) else { return .Err(HR_INVALID_PROFILE) }
+            let .Some(mx) = decode_u16_fixed16(tag, base + 8u64) else { return .Err(HR_INVALID_PROFILE) }
+            if !std.f32.is_finite(gamma) || !std.f32.is_finite(mn) || !std.f32.is_finite(mx)
+                || gamma <= 0.0f32 || mn < 0.0f32 || mn > 1.0f32 || mx < 0.0f32 || mx > 1.0f32 || mn >= mx
+            {
+                return .Err(HR_INVALID_PROFILE)
+            }
+            params[ch * 3u64] = gamma * gamma_scale
+            params[ch * 3u64 + 1u64] = mx - mn
+            params[ch * 3u64 + 2u64] = mn
+        }
+        return .Ok(.Formula { params })
+    }
+    .Err(HR_INVALID_PROFILE)
+}
+
+priv fn evaluate_vcgt_ramp(curves: VcgtCurves) -> CalibrationGammaRamp {
+    let entries: Vec<u16> = Vec.with_capacity(768u64)
+    for ch in 0u64..3u64 {
+        for i in 0u64..256u64 {
+            let x = i.to_f32() / 255.0f32
+            let y = vcgt_eval(curves, ch, x)
+            let clamped = if std.f32.is_finite(y) { clamp_f32(y, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let bv = std.f32.to_u32_sat(clamped * 255.0f32 + 0.5f32)
+            let c = if bv > 255u32 { 255u16 } else { bv.to_u16() }
+            entries.push(c << 8)
+        }
+    }
+    CalibrationGammaRamp { entries: move entries }
+}
+
+priv fn fmt_u32_pad4(v: u32) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v.to_u64())
+    while s.len() < 4u64 {
+        let p = "0"
+        p.push(s)
+        s = move p
+    }
+    s
+}
+
+priv fn normalize_monitor_target(name_va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if name_va == 0u64 { return .Ok(.None) }
+    let .Some(raw) = read_wide_text_checked(name_va, 1024u64) else { return .Err(E_INVALIDARG) }
+    let lower = to_ascii_lower(raw)
+    if (try lower.find(MONITOR_CLASS_GUID_LOWER)) is .Ok(pos) {
+        return .Ok(.Some(str_slice_copy(lower, pos, lower.len())))
+    }
+    if lower == "display" {
+        return .Ok(.Some("$MONITOR_CLASS_GUID_LOWER\\0000"))
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn ramp_device_has_explicit_profile(state: PrintImgState, scope: u32, key_lower: str) -> bool {
+    let sys = if state.mscms.device_associations.get_view(key_lower) is .Some(l) {
+        l.len() > 0u64
+    } else {
+        false
+    }
+    if scope == WCS_SCOPE_USER {
+        let usr = if state.mscms.settings.associations.get_view(key_lower) is .Some(l) {
+            l.len() > 0u64
+        } else {
+            false
+        }
+        usr || sys
+    } else {
+        sys
+    }
+}
+
+priv fn ramp_resolve_monitor_profile(state: PrintImgState, source: u32) -> Result<Option<str>, i32> needs {
+    PrintImgHost
+} {
+    let pad = fmt_u32_pad4(source)
+    let icm_name = "$MONITOR_CLASS_GUID_LOWER\\$pad"
+    let full_id = "monitor\\appl0001\\$icm_name"
+    let cands: Vec<str> = Vec.with_capacity(2u64)
+    cands.push(move icm_name)
+    cands.push(move full_id)
+    for i in 0u64..cands.len() {
+        let cand = cands[i]
+        let per_user = wcs_settings_enabled(state, cand, .Some(CLASS_MONITOR))
+        let scope = if per_user { WCS_SCOPE_USER } else { WCS_SCOPE_SYSTEM }
+        if ramp_device_has_explicit_profile(state, scope, cand) {
+            return match wcs_default_profile_name_for_key(state, scope, cand, CPT_ICC, CPST_NONE, 0u32) {
+                .Ok(n) => .Ok(if n.is_empty() { .None } else { .Some(move n) })
+                .Err(err) => {
+                    if err == ERROR_PROFILE_NOT_FOUND { .Ok(.None) } else { .Err(auth_hr_from_win32(err)) }
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn ramp_load_monitor_vcgt(profile_name: str) -> Result<Option<VcgtCurves>, i32> needs {
+    PrintImgHost
+} {
+    let .Some((bytes, _hp)) = load_profile_bytes_from_path(profile_name) else {
+        return .Err(auth_hr_from_win32(ERROR_FILE_NOT_FOUND))
+    }
+    if bytes.len() > MAX_ICC_BYTES || !is_valid_icc_profile(bytes.view_of()) {
+        return .Err(HR_INVALID_PROFILE)
+    }
+    let .Some(tags) = icc_tags_parse(bytes.view_of()) else { return .Err(HR_INVALID_PROFILE) }
+    let .Some(vcgt_raw) = icc_tags_get(tags, bytes.view_of(), SIG_VCGT) else { return .Ok(.None) }
+    match parse_vcgt_tag(vcgt_raw.view_of()) {
+        .Ok(c) => .Ok(.Some(move c))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn ramp_refresh_one_monitor(state: PrintImgState, source: u32, enabled: bool) -> i32 needs {
+    PrintImgHost
+} {
+    let vcgt: Option<VcgtCurves> = match ramp_resolve_monitor_profile(state, source) {
+        .Ok(.Some(pname)) => match ramp_load_monitor_vcgt(pname) {
+            .Ok(c) => move c
+            .Err(hr) => return hr
+        }
+        .Ok(.None) => .None
+        .Err(hr) => return hr
+    }
+    let target_ramp: Option<CalibrationGammaRamp> = if enabled {
+        match vcgt {
+            .Some(c) => .Some(evaluate_vcgt_ramp(c))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let rc = PrintImgHost.set_display_calibration_gamma(source, target_ramp)
+    if rc == ERROR_SUCCESS { S_OK } else { auth_hr_from_win32(rc) }
+}
+
+priv fn op_internal_refresh_calibration(
+    state: PrintImgState,
+    monitor_name_va: u64,
+    ignore_cal_state: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let cal_enabled = if ignore_cal_state != FALSE_VAL {
+        true
+    } else {
+        state.mscms.settings.calibration
+    }
+    if PrintImgHost.get_system_metrics(SM_REMOTESESSION) != 0i32 { return E_FAIL }
+    let target = match normalize_monitor_target(monitor_name_va) {
+        .Ok(t) => move t
+        .Err(hr) => return hr
+    }
+    let count = match PrintImgHost.monitor_count() {
+        .Ok(n) => n
+        .Err(rc) => return auth_hr_from_win32(rc)
+    }
+    if target is .Some(target_icm) {
+        for source in 0u32..count {
+            let icm_name = "$MONITOR_CLASS_GUID_LOWER\\${fmt_u32_pad4(source)}"
+            if icm_name == target_icm {
+                return ramp_refresh_one_monitor(state, source, cal_enabled)
+            }
+        }
+        return E_INVALIDARG
+    }
+    let first_err: Option<i32> = .None
+    for source in 0u32..count {
+        let hr = ramp_refresh_one_monitor(state, source, cal_enabled)
+        if hr < 0i32 && first_err.is_none() { first_err = .Some(hr) }
+    }
+    first_err ?? S_OK
+}

@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/localspl.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/localspl/).
+// Copyright 2006-2009 Detlef Riekenberg, Copyright 2021 Huw Davies,
+// Copyright 2022 Piotr Caban.
+
+/// `localspl.dll`: Local Print Provider (`InitializePrintProvidor`, 85-slot
+/// `PRINTPROVIDOR`), Local Port Monitor (`InitializePrintMonitor`, sealed
+/// `MONITOREX` + 10 callback slots), and all 63 exported entry points.
+namespace win32_t3_print_img_1
+
+priv const LMON_HANDLE_FIRST: u32 = 0x4C4D_0001u32
+
+priv struct LocalMonPort {
+    name: str
+    output_file: Option<str>
+    buf: Vec<u8>
+}
+
+priv struct LocalMonXcv {
+    name: str
+    granted_access: u32
+}
+
+priv fn lmon_alloc_id(mut state: PrintImgState) -> u64 {
+    let id = state.lmon_next_id
+    let next = wrap_add32(id, 1u32)
+    state.lmon_next_id = if next < LMON_HANDLE_FIRST { LMON_HANDLE_FIRST } else { next }
+    id.to_u64()
+}
+
+priv fn collect_args(a: Win64Args, count: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(a.arg(i))
+    }
+    move out
+}
+
+priv fn ws_fwd_bool(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    i32_to_rax(ws_bool(op, v.view_of()))
+}
+
+priv fn ws_fwd_u32(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    u32_to_rax(ws_u32(op, v.view_of()))
+}
+
+priv fn ws_fwd_err(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    u32_to_rax(ws_err(op, v.view_of()))
+}
+
+priv fn ws_fwd_handle(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    ws_handle(op, v.view_of())
+}
+
+priv fn ws_fwd_inv_handle(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    match PrintImgHost.winspool_call(op, v.view_of()) {
+        .Some(r) => r
+        .None => {
+            set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+            INVALID_HANDLE_VAL
+        }
+    }
+}
+
+priv fn ws_fwd_i32(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v = collect_args(a, n)
+    i32_to_rax(ws_i32(op, v.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Local Port Monitor callbacks (CB_LOCALMON_BASE + 0..10)
+// ---------------------------------------------------------------------------
+
+priv fn localmon_open_port_w(mut state: PrintImgState, name_va: u64, ph_port_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if ph_port_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(port_name) = read_nonempty_wide_opt(name_va, 1024u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let special = port_name.starts_with("/")
+        || port_name.starts_with("|")
+        || str_starts_with_ci(port_name, "CUPS:")
+        || str_starts_with_ci(port_name, "LPR:")
+    if !special {
+        match PrintImgHost.spooler_port_exists(port_name) {
+            .Ok(true) => {}
+            .Ok(false) => return fail_bool(ERROR_UNKNOWN_PORT)
+            .Err(code) => return fail_bool(code)
+        }
+    }
+    let id = lmon_alloc_id(mut state)
+    state.lmon_ports.insert(id, LocalMonPort { name: move port_name, output_file: .None, buf: [] })
+    let _ = guest_wr_u64(ph_port_va, id)
+    TRUE_VAL
+}
+
+priv fn localmon_start_doc_port(mut state: PrintImgState, h_port: u64, p_doc_info: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let out_file: Option<str> = if p_doc_info == 0u64 {
+        .None
+    } else if valid_range(p_doc_info, 24u64, false) {
+        let p_out = port_guest_mem.GuestMemSys.rd_u64(p_doc_info + 8u64)
+        read_nonempty_wide_opt(p_out, 1024u64)
+    } else {
+        .None
+    }
+    let .Some(port) = state.lmon_ports.remove(h_port) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if ascii_eq_ci(port.name, "FILE:") && out_file.is_none() {
+        state.lmon_ports.insert(h_port, move port)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port.output_file = move out_file
+    port.buf.clear()
+    state.lmon_ports.insert(h_port, move port)
+    TRUE_VAL
+}
+
+priv fn localmon_write_port(
+    mut state: PrintImgState,
+    h_port: u64,
+    buf_va: u64,
+    cb_buf: u32,
+    pcb_written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if pcb_written_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u32(pcb_written_va, 0u32)
+    if cb_buf > 0u32 && (buf_va == 0u64 || !valid_range(buf_va, cb_buf.to_u64(), false)) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(port) = state.lmon_ports.remove(h_port) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    for i in 0u64..cb_buf.to_u64() {
+        port.buf.push(port_guest_mem.GuestMemSys.rd_u8(buf_va + i))
+    }
+    state.lmon_ports.insert(h_port, move port)
+    let _ = guest_wr_u32(pcb_written_va, cb_buf)
+    TRUE_VAL
+}
+
+priv fn localmon_end_doc_port(mut state: PrintImgState, h_port: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(port) = state.lmon_ports.remove(h_port) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let data = move port.buf
+    port.buf = []
+    let out_opt = move port.output_file
+    port.output_file = .None
+    state.lmon_ports.insert(h_port, move port)
+    if out_opt is .Some(path) {
+        let _ = PrintImgHost.spooler_flush_output_file(path, data.view_of())
+    }
+    TRUE_VAL
+}
+
+priv fn localmon_close_port(mut state: PrintImgState, h_port: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let _ = localmon_end_doc_port(mut state, h_port)
+    if state.lmon_ports.remove(h_port).is_some() {
+        TRUE_VAL
+    } else {
+        fail_bool(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn localmon_xcv_open_port(
+    mut state: PrintImgState,
+    name_va: u64,
+    granted_access: u32,
+    ph_xcv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if ph_xcv_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let target = read_wide_z_opt(name_va, 1024u64) ?? ""
+    let id = lmon_alloc_id(mut state)
+    state.lmon_xcvs.insert(id, LocalMonXcv { name: move target, granted_access })
+    let _ = guest_wr_u64(ph_xcv_va, id)
+    TRUE_VAL
+}
+
+priv fn localmon_xcv_data_port(state: PrintImgState, a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let h_xcv = a.rcx
+    let data_name_va = a.rdx
+    if data_name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !state.lmon_xcvs.contains(h_xcv) { return ERROR_INVALID_HANDLE }
+    let cmd = read_wide_z_opt(data_name_va, 1024u64) ?? ""
+    PrintImgHost.spooler_xcv_data(cmd, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))
+}
+
+priv fn dispatch_localmon(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => ws_fwd_bool(.EnumPortsW, a, 6u64)
+        1u64 => i32_to_rax(localmon_open_port_w(mut state, a.rcx, a.rdx))
+        2u64 => i32_to_rax(localmon_start_doc_port(mut state, a.rcx, a.arg(4u64)))
+        3u64 => i32_to_rax(localmon_write_port(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        4u64 => i32_to_rax(localmon_end_doc_port(mut state, a.rcx))
+        5u64 => i32_to_rax(localmon_close_port(mut state, a.rcx))
+        6u64 => ws_fwd_bool(.AddPortExW, a, 4u64)
+        7u64 => i32_to_rax(localmon_xcv_open_port(mut state, a.rcx, a.u32(1u64), a.r8))
+        8u64 => u32_to_rax(localmon_xcv_data_port(state, a))
+        9u64 => i32_to_rax(if state.lmon_xcvs.remove(a.rcx).is_some() { TRUE_VAL } else { FALSE_VAL })
+        _ => 0u64
+    }
+}
+
+priv fn op_initialize_print_monitor(mut state: PrintImgState, regroot_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if read_nonempty_wide_opt(regroot_va, 1024u64).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !ensure_tables(mut state) {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    state.tables.local_monitor_ex
+}
+
+// ---------------------------------------------------------------------------
+// PRINTPROVIDOR (85 slots, CB_PROVIDOR_BASE + 0..85; 56, 80, 81, 82 null)
+// ---------------------------------------------------------------------------
+
+priv fn op_spl_get_printer_driver_ex(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let srv_maj = a.arg(8u64)
+    let srv_min = a.arg(9u64)
+    if srv_maj != 0u64 { let _ = guest_wr_u32(srv_maj, 3u32) }
+    if srv_min != 0u64 { let _ = guest_wr_u32(srv_min, 0u32) }
+    let v = collect_args(a, 6u64)
+    ws_bool(.GetPrinterDriverW, v.view_of())
+}
+
+priv fn op_delete_printer_data_default(mut state: PrintImgState, printer: u64, value_name: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let key_va = alloc_scratch_wide_z(mut state, "PrinterDriverData")
+    if key_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let v: Vec<u64> = [printer, key_va, value_name]
+    let rc = ws_err(.DeletePrinterDataExW, v.view_of())
+    priv_free(mut state, key_va)
+    rc
+}
+
+priv fn op_spl_delete_printer_key(printer: u64, key_name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(key) = read_nonempty_wide_opt(key_name_va, 1024u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    PrintImgHost.spooler_delete_printer_key(printer, key)
+}
+
+priv fn op_initialize_print_providor(prov_va: u64, cb_prov: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if prov_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let copy_len = if cb_prov.to_u64() < PRINTPROVIDOR_SIZE_BYTES {
+        cb_prov.to_u64()
+    } else {
+        PRINTPROVIDOR_SIZE_BYTES
+    }
+    if copy_len > 0u64 && !valid_range(prov_va, copy_len, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let tmp: Vec<u8> = Vec.with_capacity_u8(PRINTPROVIDOR_SIZE_BYTES)
+    for i in 0u64..85u64 {
+        let is_null = i == 56u64 || i == 80u64 || i == 81u64 || i == 82u64
+        let ptr = if is_null { 0u64 } else { callback_token(CB_PROVIDOR_BASE + i) }
+        tmp.push_u64_le(ptr)
+    }
+    for i in 0u64..copy_len {
+        port_guest_mem.GuestMemSys.wr_u8(prov_va + i, tmp[i])
+    }
+    TRUE_VAL
+}
+
+priv fn dispatch_providor(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    match slot {
+        0u64 => ws_fwd_bool(.OpenPrinterW, a, 3u64)
+        1u64 => ws_fwd_bool(.SetJobW, a, 5u64)
+        2u64 => ws_fwd_bool(.GetJobW, a, 6u64)
+        3u64 => ws_fwd_bool(.EnumJobsW, a, 8u64)
+        4u64 => ws_fwd_handle(.AddPrinterW, a, 3u64)
+        5u64 => ws_fwd_bool(.DeletePrinter, a, 1u64)
+        6u64 => ws_fwd_bool(.SetPrinterW, a, 4u64)
+        7u64 => ws_fwd_bool(.GetPrinterW, a, 5u64)
+        8u64 => ws_fwd_bool(.EnumPrintersW, a, 7u64)
+        9u64 => ws_fwd_bool(.AddPrinterDriverW, a, 3u64)
+        10u64 => ws_fwd_bool(.EnumPrinterDriversW, a, 7u64)
+        11u64 => ws_fwd_bool(.GetPrinterDriverW, a, 6u64)
+        12u64 => ws_fwd_bool(.GetPrinterDriverDirectoryW, a, 6u64)
+        13u64 => ws_fwd_bool(.DeletePrinterDriverW, a, 3u64)
+        14u64 => ws_fwd_bool(.AddPrintProcessorW, a, 4u64)
+        15u64 => ws_fwd_bool(.EnumPrintProcessorsW, a, 7u64)
+        16u64 => ws_fwd_bool(.GetPrintProcessorDirectoryW, a, 6u64)
+        17u64 => ws_fwd_bool(.DeletePrintProcessorW, a, 3u64)
+        18u64 => ws_fwd_bool(.EnumPrintProcessorDatatypesW, a, 7u64)
+        19u64 => ws_fwd_u32(.StartDocPrinterW, a, 3u64)
+        20u64 => ws_fwd_bool(.StartPagePrinter, a, 1u64)
+        21u64 => ws_fwd_bool(.WritePrinter, a, 4u64)
+        22u64 => ws_fwd_bool(.EndPagePrinter, a, 1u64)
+        23u64 => ws_fwd_bool(.AbortPrinter, a, 1u64)
+        24u64 => ws_fwd_bool(.ReadPrinter, a, 4u64)
+        25u64 => ws_fwd_bool(.EndDocPrinter, a, 1u64)
+        26u64 => ws_fwd_bool(.AddJobW, a, 5u64)
+        27u64 => ws_fwd_bool(.ScheduleJob, a, 2u64)
+        28u64 => ws_fwd_err(.GetPrinterDataW, a, 6u64)
+        29u64 => ws_fwd_err(.SetPrinterDataW, a, 5u64)
+        30u64 => ws_fwd_u32(.WaitForPrinterChange, a, 2u64)
+        31u64 => ws_fwd_bool(.ClosePrinter, a, 1u64)
+        32u64 => ws_fwd_bool(.AddFormW, a, 3u64)
+        33u64 => ws_fwd_bool(.DeleteFormW, a, 2u64)
+        34u64 => ws_fwd_bool(.GetFormW, a, 6u64)
+        35u64 => ws_fwd_bool(.SetFormW, a, 4u64)
+        36u64 => ws_fwd_bool(.EnumFormsW, a, 6u64)
+        37u64 => ws_fwd_bool(.EnumMonitorsW, a, 6u64)
+        38u64 => ws_fwd_bool(.EnumPortsW, a, 6u64)
+        39u64 => ws_fwd_bool(.AddPortW, a, 3u64)
+        40u64 => ws_fwd_bool(.ConfigurePortW, a, 3u64)
+        41u64 => ws_fwd_bool(.DeletePortW, a, 3u64)
+        42u64 => ws_fwd_handle(.CreatePrinterIC, a, 2u64)
+        43u64 => ws_fwd_bool(.PlayGdiScriptOnPrinterIC, a, 6u64)
+        44u64 => ws_fwd_bool(.DeletePrinterIC, a, 1u64)
+        45u64 => ws_fwd_bool(.AddPrinterConnectionW, a, 1u64)
+        46u64 => ws_fwd_bool(.DeletePrinterConnectionW, a, 1u64)
+        47u64 => ws_fwd_u32(.PrinterMessageBoxW, a, 6u64)
+        48u64 => ws_fwd_bool(.AddMonitorW, a, 3u64)
+        49u64 => ws_fwd_bool(.DeleteMonitorW, a, 3u64)
+        50u64 => ws_fwd_bool(.ResetPrinterW, a, 2u64)
+        51u64 => i32_to_rax(op_spl_get_printer_driver_ex(a))
+        52u64 => ws_fwd_inv_handle(.FindFirstPrinterChangeNotification, a, 4u64)
+        53u64 => ws_fwd_bool(.FindClosePrinterChangeNotification, a, 1u64)
+        54u64 => ws_fwd_bool(.AddPortExW, a, 4u64)
+        55u64 => i32_to_rax(TRUE_VAL) // ShutDown
+        57u64 => ws_fwd_bool(.OpenPrinterW, a, 3u64)
+        58u64 => ws_fwd_handle(.AddPrinterW, a, 3u64)
+        59u64 => ws_fwd_bool(.SetPortW, a, 4u64)
+        60u64 => ws_fwd_err(.EnumPrinterDataW, a, 9u64)
+        61u64 => u32_to_rax(op_delete_printer_data_default(mut state, a.rcx, a.rdx))
+        62u64 => ws_fwd_bool(.ClusterSplOpen, a, 5u64)
+        63u64 => ws_fwd_bool(.ClusterSplClose, a, 1u64)
+        64u64 => ws_fwd_bool(.ClusterSplIsAlive, a, 1u64)
+        65u64 => ws_fwd_err(.SetPrinterDataExW, a, 6u64)
+        66u64 => ws_fwd_err(.GetPrinterDataExW, a, 7u64)
+        67u64 => ws_fwd_err(.EnumPrinterDataExW, a, 6u64)
+        68u64 => ws_fwd_err(.EnumPrinterKeyW, a, 5u64)
+        69u64 => ws_fwd_err(.DeletePrinterDataExW, a, 3u64)
+        70u64 => u32_to_rax(op_spl_delete_printer_key(a.rcx, a.rdx))
+        71u64 => ws_fwd_bool(.SeekPrinter, a, 5u64)
+        72u64 => ws_fwd_bool(.DeletePrinterDriverExW, a, 5u64)
+        73u64 => ws_fwd_bool(.AddPerMachineConnectionW, a, 4u64)
+        74u64 => ws_fwd_bool(.DeletePerMachineConnectionW, a, 2u64)
+        75u64 => ws_fwd_bool(.EnumPerMachineConnectionsW, a, 5u64)
+        76u64 => ws_fwd_bool(.XcvDataW, a, 8u64)
+        77u64 => ws_fwd_bool(.AddPrinterDriverExW, a, 4u64)
+        78u64 => ws_fwd_bool(.SplReadPrinter, a, 3u64)
+        79u64 => ws_fwd_bool(.ForceUnloadDriver, a, 1u64)
+        83u64 => ws_fwd_bool(.WritePrinter, a, 4u64)
+        84u64 => ws_fwd_err(.SendRecvBidiData, a, 4u64)
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-trivial localspl exports
+// ---------------------------------------------------------------------------
+
+priv fn op_spl_create_spooler(mut state: PrintImgState) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let ph = priv_alloc_zero(mut state, 8u64)
+    if ph == 0u64 { return 0u64 }
+    let v: Vec<u64> = [0u64, ph, 0u64]
+    let ok = ws_bool(.OpenPrinterW, v.view_of())
+    let h = port_guest_mem.GuestMemSys.rd_u64(ph)
+    priv_free(mut state, ph)
+    if ok != FALSE_VAL { h } else { 0u64 }
+}
+
+priv fn op_spl_monitor_is_installed(monitor_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let .Some(name) = read_nonempty_wide_opt(monitor_va, 1024u64) else { return FALSE_VAL }
+    bool_to_i32(PrintImgHost.spooler_monitor_exists(name))
+}
+
+priv fn op_spl_get_driver_dir(env: u64, buf: u64, cb_buf: u32, pcb_needed: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let v: Vec<u64> = [0u64, env, 1u64, buf, cb_buf.to_u64(), pcb_needed]
+    ws_bool(.GetPrinterDriverDirectoryW, v.view_of())
+}
+
+priv fn op_spl_get_printer_extra(pp_extra: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_extra)
+    TRUE_VAL
+}
+
+priv fn op_load_driver_not_found() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_MOD_NOT_FOUND)
+    0u64
+}

@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{compstui,icmui,localspl,mscms,printui,
+// prntvpt,spoolss,sti,windowscodecsext,xpsprint,xpssvcs}.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/*).
+// Copyright (C) 2002-2026 the Wine project authors.
+
+/// Decoupled fail-closed host service contract (`PrintImgHost`, default
+/// `PrintImgHost.Unavailable`) bridging `win32_t3_print_img_1` to `port-runner`,
+/// guest VM probing, Win64 callback / COM vtable invocation, guest allocators,
+/// `winspool_drv.dll` / `winprint.dll` (slice `0x92`), `windowscodecs.dll`,
+/// `advapi32` / `ntdll` registry + ACL checks, `userenv` critical policy
+/// sections, `ole32` COM init, `kernel32` events/files, VFS color-profile
+/// directory access, and `user32` / `gdi32` display calibration.
+namespace win32_t3_print_img_1
+
+/// Distinguishes a host-handled pointer allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Outcome of reading a guest-visible file with an upper byte bound.
+@derive(Eq, Show)
+pub enum HostFileReadResult {
+    Ok(Vec<u8>)
+    TooLarge
+    Win32Err(u32)
+}
+
+/// Printer registry value returned by `spooler_get_icm_files_value`.
+@derive(Eq, Show)
+pub struct HostPrinterDataValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Keyed display calibration gamma ramp (3 planar 256-entry `u16` tables = 768 `u16`s).
+@derive(Eq, Show)
+pub struct CalibrationGammaRamp {
+    pub entries: Vec<u16>
+}
+
+/// Host hook service for `win32_t3_print_img_1`. Defaults to `.Unavailable`.
+pub service PrintImgHost default PrintImgHost.Unavailable {
+    // Guest VM probing & callback / COM dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn com_call_slot(iface_va: u64, slot: u64, args: [u64]) -> Option<u64>
+
+    // Allocators (returning `.Unavailable` falls back to `PrintImgState`'s owned `GuestHeap`)
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn global_alloc_zero(bytes: u64) -> HostPtrResult
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // `winspool_drv.dll` and `winprint.dll` exports & shared spooler state (slice 0x92)
+    fn winspool_call(op: SpoolerOp, args: [u64]) -> Option<u64>
+    fn winprint_call(op: WinprintOp, args: [u64]) -> Option<u64>
+    fn spooler_port_exists(name: str) -> Result<bool, u32>
+    fn spooler_monitor_exists(name: str) -> bool
+    fn spooler_printer_exists(queue: str) -> Result<bool, u32>
+    fn spooler_flush_output_file(path: str, data: [u8]) -> u32
+    fn spooler_xcv_data(
+        cmd: str,
+        in_va: u64,
+        cb_in: u32,
+        out_va: u64,
+        cb_out: u32,
+        pcb_needed_va: u64,
+    ) -> u32
+    fn spooler_delete_printer_key(printer: u64, key_name: str) -> u32
+    fn spooler_publish_icm_copyfiles(queue: str, profiles: [str])
+    fn spooler_get_icm_files_value(queue: str) -> Result<Option<HostPrinterDataValue>, u32>
+    fn local_computer_name() -> Option<str>
+
+    // `windowscodecs.dll` factory (used by `WICCreateColorTransform_Proxy`)
+    fn wic_create_imaging_factory(iid: port_bytes.Guid) -> (i32, u64)
+
+    // `kernel32` events & Win32 guest file I/O
+    fn set_event(handle: u64)
+    fn win_read_file(win_path: str, max_bytes: u64) -> HostFileReadResult
+    fn win_write_file(win_path: str, data: [u8]) -> u32
+
+    // VFS color-profile directory access (`mscms`)
+    fn vfs_resolve_host_path(win_path: str) -> Option<str>
+    fn vfs_read_file(win_path: str, max_bytes: u64) -> Option<(Vec<u8>, str)>
+    fn vfs_write_file(win_path: str, data: [u8]) -> u32
+    fn vfs_remove_file(win_path: str) -> u32
+    fn vfs_list_color_dir(dir_win: str) -> Vec<(str, Vec<u8>)>
+
+    // `advapi32` / `ntdll` registry & security ACLs (`sti`, `mscms`)
+    fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: str) -> Result<(u32, Vec<u8>), u32>
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn nt_rename_key(hkey: u64, new_name: str) -> i32
+    fn rtl_ntstatus_to_dos_error(status: i32) -> u32
+    fn check_policy_key_read_acl(hkey: u64) -> u32
+
+    // `userenv` Group Policy critical sections (`WcsGpCanInstallOrUninstallProfiles`)
+    fn enter_critical_policy_section(machine: bool) -> Result<u64, u32>
+    fn leave_critical_policy_section(handle: u64) -> Result<(), u32>
+
+    // `ole32` COM initialization (`ColorCplInitialize` / `ColorCplUninitialize`)
+    fn co_initialize_ex(coinit: u32) -> i32
+    fn co_uninitialize()
+
+    // `user32` / `gdi32` / display (`InternalRefreshCalibration`)
+    fn get_system_metrics(index: i32) -> i32
+    fn monitor_count() -> Result<u32, u32>
+    fn set_display_calibration_gamma(source: u32, ramp: Option<CalibrationGammaRamp>) -> u32
+}
+
+/// Fail-closed default `PrintImgHost` layer when no external host is wired.
+/// `is_accessible` verifies non-null and no `u64` span overflow; `port-runner`
+/// binds the real guest VM probe.
+pub layer PrintImgHost.Unavailable: PrintImgHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn com_call_slot(_iface_va: u64, _slot: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn global_alloc_zero(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+
+    fn winspool_call(_op: SpoolerOp, _args: [u64]) -> Option<u64> { .None }
+    fn winprint_call(_op: WinprintOp, _args: [u64]) -> Option<u64> { .None }
+    fn spooler_port_exists(_name: str) -> Result<bool, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn spooler_monitor_exists(_name: str) -> bool { false }
+    fn spooler_printer_exists(_queue: str) -> Result<bool, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn spooler_flush_output_file(_path: str, _data: [u8]) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn spooler_xcv_data(
+        _cmd: str,
+        _in_va: u64,
+        _cb_in: u32,
+        _out_va: u64,
+        _cb_out: u32,
+        _pcb_needed_va: u64,
+    ) -> u32 {
+        ERROR_CALL_NOT_IMPLEMENTED
+    }
+    fn spooler_delete_printer_key(_printer: u64, _key_name: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn spooler_publish_icm_copyfiles(_queue: str, _profiles: [str]) {}
+    fn spooler_get_icm_files_value(_queue: str) -> Result<Option<HostPrinterDataValue>, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn local_computer_name() -> Option<str> { .None }
+
+    fn wic_create_imaging_factory(_iid: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn set_event(_handle: u64) {}
+    fn win_read_file(_win_path: str, _max_bytes: u64) -> HostFileReadResult {
+        .Win32Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn win_write_file(_win_path: str, _data: [u8]) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+
+    fn vfs_resolve_host_path(_win_path: str) -> Option<str> { .None }
+    fn vfs_read_file(_win_path: str, _max_bytes: u64) -> Option<(Vec<u8>, str)> { .None }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn vfs_remove_file(_win_path: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn vfs_list_color_dir(_dir_win: str) -> Vec<(str, Vec<u8>)> { [] }
+
+    fn reg_open_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn reg_query_value(_hkey: u64, _name: str) -> Result<(u32, Vec<u8>), u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_CALL_NOT_IMPLEMENTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn nt_rename_key(_hkey: u64, _new_name: str) -> i32 { -0x3FFF_FFFE } // STATUS_NOT_IMPLEMENTED
+    fn rtl_ntstatus_to_dos_error(_status: i32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn check_policy_key_read_acl(_hkey: u64) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+
+    fn enter_critical_policy_section(_machine: bool) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn leave_critical_policy_section(_handle: u64) -> Result<(), u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+
+    fn co_initialize_ex(_coinit: u32) -> i32 { E_NOTIMPL }
+    fn co_uninitialize() {}
+
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn monitor_count() -> Result<u32, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn set_display_calibration_gamma(_source: u32, _ramp: Option<CalibrationGammaRamp>) -> u32 {
+        ERROR_CALL_NOT_IMPLEMENTED
+    }
+}

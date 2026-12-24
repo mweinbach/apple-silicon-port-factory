@@ -1,0 +1,1001 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_t3_print_img_1 (slot 0x91), covering export catalog
+// integrity across all 11 DLLs, strict .Ordinal(N) registration, concrete
+// FnPtr/DataPtr preservation, WineStub/Forward upgrades, fail-closed
+// PrintImgHost.Unavailable behavior, unaligned guest pointers, ICC/WCS/PS2/
+// PreviewCRD/DCCW/ColorCpl/auth175/ramp196/spool/prntvpt/xpsprint/localspl/
+// sti/printui/compstui semantics, and idempotent destroy().
+// Copyright (C) 2002-2026 the Wine project authors.
+
+namespace win32_t3_print_img_1
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn t_i32(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_u32(raw: u64) -> u32 {
+    low_u32(raw)
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match (try h.alloc(0u32, bytes)) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+}
+
+priv fn t_destroy_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_write_wide(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+priv fn t_write_ascii(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + s.len(), 0u8)
+}
+
+priv fn t_write_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, g.data1)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 4u64, g.data2)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 6u64, g.data3)
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + 8u64 + i, g.data4[i])
+    }
+}
+
+priv fn t_read_wide(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    utf16_units_to_str_lossy(units.view_of())
+}
+
+priv fn t_read_ascii(addr: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len { b.push(port_guest_mem.GuestMemSys.rd_u8(addr + i)) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn t_call(mut s: PrintImgState, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_dll_name(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_h(mut s: PrintImgState, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    dispatch_by_dll_name_with_host(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_id(mut s: PrintImgState, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_id(mut s, id, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_id_h(mut s: PrintImgState, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    dispatch_by_id_with_host(mut s, id, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_com(mut s: PrintImgState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_com_h(mut s: PrintImgState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_args(rcx: u64, rdx: u64, r8: u64, r9: u64) -> Win64Args {
+    Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+}
+
+priv fn t_args_stk(rcx: u64, rdx: u64, r8: u64, r9: u64, stk: u64) -> Win64Args {
+    Win64Args.from_regs(rcx, rdx, r8, r9, stk)
+}
+
+priv fn t_wr_stk(stk: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(stk + i * 8u64, vals[i])
+    }
+}
+
+priv fn t_open_mem_profile(mut h: win32_rt_base.GuestHeap, mut s: PrintImgState, icc: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let buf = t_alloc(mut h, icc.len() + 4u64) + 1u64 // intentionally odd offset
+    for i in 0u64..icc.len() { port_guest_mem.GuestMemSys.wr_u8(buf + i, icc[i]) }
+    let prof = t_alloc(mut h, 32u64) + 1u64 // intentionally odd offset
+    port_guest_mem.GuestMemSys.wr_u32(prof, PROFILE_MEMBUFFER)
+    port_guest_mem.GuestMemSys.wr_u32(prof + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(prof + 8u64, buf)
+    port_guest_mem.GuestMemSys.wr_u32(prof + 16u64, icc.len().to_u32())
+    t_call(mut s, MSCMS_DLL, "OpenColorProfileW", t_args(prof, PROFILE_READ.to_u64(), 0u64, 3u64))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Export catalog integrity, ordinals, band layout, and idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "export catalog integrity across 11 DLLs and idempotent destroy" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_9100_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(DISPATCH_BAND_END, 0xFFFF_4000_9200_0000u64)
+    t_eq(EXPORT_COUNT, 398u64)
+    t_eq(NAMED_EXPORT_COUNT, 396u64)
+    t_eq(ORDINAL_ONLY_COUNT, 2u64)
+    t_eq(FIXED_ORDINAL_COUNT, 5u64)
+    t_eq(DATA_EXPORT_COUNT, 0u64)
+    t_eq(FORWARD_COUNT, 0u64)
+    t_eq(DLL_COUNT, 11u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 398u64 * 16u64)
+    t_eq(CALLBACK_COUNT, 148u64)
+    t_eq(CALLBACK_END, CALLBACK_BASE + 148u64 * 16u64)
+    assert(CALLBACK_BASE >= DISPATCH_END)
+    assert(CALLBACK_END <= DISPATCH_BAND_END)
+
+    let counts: [u64; 11] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let named_total: u64 = 0u64
+    let ord_only_total: u64 = 0u64
+    let prev_dll = ""
+    let prev_name = ""
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(ent) = export_entry_by_id(id) else { assert(false); return }
+        t_eq(ent.id, id)
+        assert(!export_uses_xmm(id))
+        let .Some(tok) = export_token(id) else { assert(false); return }
+        t_eq(tok, DISPATCH_BASE + i * DISPATCH_STRIDE)
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        assert(!is_dispatch_va(tok + 8u64))
+        t_eq(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok), .Some(id))
+        if ent.ordinal_only {
+            ord_only_total += 1u64
+            assert(is_ordinal_only(id))
+            t_eq(export_id_by_dll_name(ent.dll, ent.name), .None)
+        } else {
+            named_total += 1u64
+            assert(!is_ordinal_only(id))
+            t_eq(export_id_by_dll_name(ent.dll, ent.name), .Some(id))
+            t_eq(export_va_for_dll(ent.dll, ent.name), .Some(tok))
+            if ent.dll == prev_dll && !prev_name.is_empty() {
+                assert(prev_name < ent.name)
+            }
+            prev_name = ent.name.clone()
+        }
+        if ent.dll != prev_dll {
+            prev_dll = ent.dll.clone()
+            prev_name = if ent.ordinal_only { "" } else { ent.name.clone() }
+        }
+        for d in 0u64..11u64 {
+            if PACKAGE_DLL_NAMES[d] == ent.dll { counts[d] += 1u64 }
+        }
+    }
+    t_eq(named_total, 396u64)
+    t_eq(ord_only_total, 2u64)
+    let want: [u64; 11] = [4u64, 2u64, 63u64, 104u64, 23u64, 27u64, 151u64, 7u64, 3u64, 5u64, 9u64]
+    for d in 0u64..11u64 { t_eq(counts[d], want[d]) }
+
+    // 5 fixed ordinals: 3 dual on mscms.dll + 2 ordinal-only on xpsprint.dll
+    t_eq(ordinal_exports().len(), 5u64)
+    t_eq(ordinal_for_id(129u32), .Some(62u16))
+    t_eq(ordinal_for_id(130u32), .Some(63u16))
+    t_eq(ordinal_for_id(165u32), .Some(99u16))
+    t_eq(ordinal_for_id(387u32), .Some(3u16))
+    t_eq(ordinal_for_id(388u32), .Some(5u16))
+    t_eq(export_id_by_dll_ordinal(MSCMS_DLL, 62u16), .Some(129u32))
+    t_eq(export_id_by_dll_ordinal(MSCMS_DLL, 63u16), .Some(130u32))
+    t_eq(export_id_by_dll_ordinal(MSCMS_DLL, 99u16), .Some(165u32))
+    t_eq(export_id_by_dll_ordinal(XPSPRINT_DLL, 3u16), .Some(387u32))
+    t_eq(export_id_by_dll_ordinal(XPSPRINT_DLL, 5u16), .Some(388u32))
+    t_eq(export_id_by_dll_ordinal(MSCMS_DLL, 3u16), .None)
+    t_eq(export_id_by_dll_name(XPSPRINT_DLL, "#3"), .None)
+    t_eq(export_id_by_dll_name(XPSPRINT_DLL, "#5"), .None)
+    t_eq(export_id_by_dll_name(XPSPRINT_DLL, "XpsPrintOrd3"), .None)
+    t_eq(export_id_by_dll_name(XPSPRINT_DLL, "XpsPrintOrd5"), .None)
+    t_eq(export_id_by_name("#3"), .None)
+    t_eq(export_id_by_name("XpsPrintOrd3"), .None)
+
+    // Boundary checks
+    t_eq(export_name_by_id(398u32), .None)
+    t_eq(export_dll_by_id(398u32), .None)
+    t_eq(export_token(398u32), .None)
+    t_eq(export_id_from_va(0u64, 16u64, DISPATCH_BASE), .None)
+    t_eq(export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE), .None)
+    t_eq(export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_END), .None)
+    assert(is_dispatch_va(CALLBACK_BASE))
+    assert(is_dispatch_va(CALLBACK_END - 16u64))
+    assert(!is_dispatch_va(CALLBACK_END))
+    assert(!is_dispatch_va(CALLBACK_BASE + 8u64))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        assert(!s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        t_eq(dispatch_va(mut s, DISPATCH_BASE, Win64Args.default()), .None)
+        t_eq(dispatch_by_id(mut s, 0u32, Win64Args.default()), .None)
+        t_eq(dispatch_by_dll_name(mut s, XPSSVCS_DLL, "DDLogHelper", Win64Args.default()), .None)
+        assert(!try_free_heap_alloc(mut s, 0x1000u64))
+        assert(!try_free_global_alloc(mut s, 0x1000u64))
+        assert(!try_free_task_alloc(mut s, 0x1000u64))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Registration: 401 keys, strict .Ordinal, preserve FnPtr/DataPtr, upgrade
+// ---------------------------------------------------------------------------
+
+test "register_exports preserves concrete entries and upgrades stubs and forwards" {
+    let clean = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut clean, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut clean, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut clean, std.u64.MAX - 16u64, 16u64)).is_err())
+    t_eq(register_exports(mut clean), 401u64)
+    t_eq(register_exports(mut clean), 0u64)
+
+    // Pre-populated registry with concrete FnPtr, DataPtr, WineStubs, live & dangling Forwards
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(COMPSTUI_DLL, .Name("GetCPSUIUserData"), .FnPtr(0x1111_2222u64))
+    reg.register_export(COMPSTUI_DLL, .Name("SetCPSUIUserData"), .DataPtr(0x3333_4444u64))
+    reg.register_export(
+        ICMUI_DLL,
+        .Name("SetupColorMatchingW"),
+        .WineStub { module: ICMUI_DLL, key: .Name("SetupColorMatchingW"), syscall: false },
+    )
+    reg.register_export(
+        XPSPRINT_DLL,
+        .Ordinal(3u16),
+        .WineStub { module: XPSPRINT_DLL, key: .Ordinal(3u16), syscall: false },
+    )
+    reg.register_export("other_target.dll", .Name("RealTarget"), .FnPtr(0x5555_6666u64))
+    reg.register_export(
+        ICMUI_DLL,
+        .Name("SetupColorMatchingA"),
+        .Forward { dll: "other_target.dll", key: .Name("RealTarget") },
+    )
+    reg.register_export(
+        XPSSVCS_DLL,
+        .Name("DDLogHelper"),
+        .Forward { dll: "missing_target.dll", key: .Name("NoSuch") },
+    )
+
+    let .Ok(st) = (try register_exports_detailed(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) else {
+        assert(false)
+        return
+    }
+    t_eq(st.named_added, 394u64)
+    t_eq(st.ordinal_added, 5u64)
+    t_eq(st.skipped_existing, 2u64)
+    t_eq(st.total_added(), 399u64)
+
+    // Concrete preserved
+    let .Ok(r_fn) = (try reg.resolve_detailed(COMPSTUI_DLL, .Name("GetCPSUIUserData"))) else { assert(false); return }
+    assert(r_fn.target is .FnPtr(0x1111_2222u64))
+    let .Ok(r_dp) = (try reg.resolve_detailed(COMPSTUI_DLL, .Name("SetCPSUIUserData"))) else { assert(false); return }
+    assert(r_dp.target is .DataPtr(0x3333_4444u64))
+
+    // Stubs and both live/dangling forwards upgraded
+    let .Ok(r_sw) = (try reg.resolve_detailed(ICMUI_DLL, .Name("SetupColorMatchingW"))) else { assert(false); return }
+    assert(r_sw.target is .FnPtr(v) && export_va_for_dll(ICMUI_DLL, "SetupColorMatchingW") == .Some(v))
+    let .Ok(r_sa) = (try reg.resolve_detailed(ICMUI_DLL, .Name("SetupColorMatchingA"))) else { assert(false); return }
+    t_eq(r_sa.hops, 0u64)
+    assert(r_sa.target is .FnPtr(v) && export_va_for_dll(ICMUI_DLL, "SetupColorMatchingA") == .Some(v))
+    let .Ok(r_dd) = (try reg.resolve_detailed(XPSSVCS_DLL, .Name("DDLogHelper"))) else { assert(false); return }
+    t_eq(r_dd.hops, 0u64)
+    assert(r_dd.target is .FnPtr(v) && export_va_for_dll(XPSSVCS_DLL, "DDLogHelper") == .Some(v))
+
+    // Dual mscms ordinals share VA with their named keys
+    let dual_names: [str; 3] = ["InternalGetPS2PreviewCRD", "InternalRefreshCalibration", "WcsGpCanInstallOrUninstallProfiles"]
+    let dual_ords: [u16; 3] = [62u16, 63u16, 99u16]
+    for i in 0u64..3u64 {
+        let .Ok(rn) = (try reg.resolve_detailed(MSCMS_DLL, .Name(dual_names[i].clone()))) else { assert(false); return }
+        let .Ok(ro) = (try reg.resolve_detailed(MSCMS_DLL, .Ordinal(dual_ords[i]))) else { assert(false); return }
+        let want = export_va_for_dll(MSCMS_DLL, dual_names[i]) ?? 0u64
+        assert(rn.target is .FnPtr(vn) && vn == want)
+        assert(ro.target is .FnPtr(vo) && vo == want)
+    }
+
+    // xpsprint ordinal-only strictly .Ordinal(3)/(5), NEVER .Name("#3")/("#5")/("XpsPrintOrd3")
+    assert(reg.contains_direct(XPSPRINT_DLL, .Ordinal(3u16)))
+    assert(reg.contains_direct(XPSPRINT_DLL, .Ordinal(5u16)))
+    assert(!reg.contains_direct(XPSPRINT_DLL, .Name("#3")))
+    assert(!reg.contains_direct(XPSPRINT_DLL, .Name("#5")))
+    assert(!reg.contains_direct(XPSPRINT_DLL, .Name("XpsPrintOrd3")))
+    assert(!reg.contains_direct(XPSPRINT_DLL, .Name("XpsPrintOrd5")))
+    let .Ok(ro3) = (try reg.resolve_detailed(XPSPRINT_DLL, .Ordinal(3u16))) else { assert(false); return }
+    assert(ro3.target is .FnPtr(v3) && export_token(387u32) == .Some(v3))
+
+    // Shared symbol names across distinct DLLs get distinct VAs
+    let v_loc = export_va_for_dll(LOCALSPL_DLL, "EnumPrintProcessorDatatypesW") ?? 0u64
+    let v_spl = export_va_for_dll(SPOOLSS_DLL, "EnumPrintProcessorDatatypesW") ?? 0u64
+    assert(v_loc != v_spl && v_loc != 0u64 && v_spl != 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-closed Unavailable across all 11 DLLs, STI COM, spoolss, localspl
+// ---------------------------------------------------------------------------
+
+test "fail-closed Unavailable and local behavior across all 11 DLLs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let z = Win64Args.default()
+        let out_ptr = t_alloc(mut h, 16u64)
+        let out_u32 = t_alloc(mut h, 16u64) + 1u64 // unaligned
+
+        // compstui
+        t_eq(t_call(mut s, COMPSTUI_DLL, "GetCPSUIUserData", t_args(0x100u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_i32(t_call(mut s, COMPSTUI_DLL, "SetCPSUIUserData", t_args(0x100u64, 0xCAFE_BABEu64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_call(mut s, COMPSTUI_DLL, "GetCPSUIUserData", t_args(0x100u64, 0u64, 0u64, 0u64)), 0xCAFE_BABEu64)
+
+        // icmui
+        t_eq(t_i32(t_call(mut s, ICMUI_DLL, "SetupColorMatchingW", z)), FALSE_VAL)
+        t_eq(t_i32(t_call(mut s, ICMUI_DLL, "SetupColorMatchingA", z)), FALSE_VAL)
+
+        // localspl: InitializePrintMonitor + InitializePrintProvidor + fail-closed forwards
+        t_eq(t_call(mut s, LOCALSPL_DLL, "InitializePrintMonitor", z), 0u64)
+        let reg_str = t_alloc(mut h, 128u64)
+        t_write_wide(reg_str, "System\\CurrentControlSet\\Control\\Print\\Monitors\\Local Port")
+        let mon_ex = t_call(mut s, LOCALSPL_DLL, "InitializePrintMonitor", t_args(reg_str, 0u64, 0u64, 0u64))
+        assert(mon_ex != 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(mon_ex), MONITOR_SIZE_BYTES)
+        assert(port_guest_mem.GuestMemSys.rd_u64(mon_ex + 8u64) != 0u64)  // EnumPorts
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(mon_ex + 24u64), 0u64)    // OpenPortEx null
+        let prov = t_alloc(mut h, 700u64)
+        t_eq(t_i32(t_call(mut s, LOCALSPL_DLL, "InitializePrintProvidor", t_args(prov, 680u64, 0u64, 0u64))), TRUE_VAL)
+        assert(port_guest_mem.GuestMemSys.rd_u64(prov) != 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(prov + 56u64 * 8u64), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(prov + 80u64 * 8u64), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(prov + 82u64 * 8u64), 0u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(prov + 84u64 * 8u64) != 0u64)
+        t_eq(t_i32(t_call(mut s, LOCALSPL_DLL, "SplOpenPrinter", z)), FALSE_VAL)
+        t_eq(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED)
+        t_eq(t_call(mut s, LOCALSPL_DLL, "OpenPrintProcessor", z), 0u64)
+        t_eq(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED)
+        t_eq(t_i32(t_call(mut s, LOCALSPL_DLL, "SplCopyNumberOfFiles", z)), FALSE_VAL)
+        t_eq(get_last_error(), ERROR_NOT_SUPPORTED)
+
+        // mscms: DllCanUnloadNow == S_FALSE, host-dependent ops fail closed
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DllCanUnloadNow", z)), S_FALSE)
+        assert(t_i32(t_call(mut s, MSCMS_DLL, "WcsGpCanInstallOrUninstallProfiles", t_args(out_u32, 0u64, 0u64, 0u64))) < 0i32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalRefreshCalibration", z)), hresult_from_win32(ERROR_CALL_NOT_IMPLEMENTED))
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "ColorCplInitialize", z)), E_NOTIMPL)
+
+        // printui
+        t_eq(t_i32(t_call(mut s, PRINTUI_DLL, "DllCanUnloadNow", z)), S_OK)
+        port_guest_mem.GuestMemSys.wr_u64(out_ptr, 0x99u64)
+        t_eq(t_i32(t_call(mut s, PRINTUI_DLL, "DllGetClassObject", t_args(0u64, 0u64, out_ptr, 0u64))), CLASS_E_CLASSNOTAVAILABLE)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(out_ptr), 0u64)
+        t_eq(t_call(mut s, PRINTUI_DLL, "ConnectToPrinterDlg", z), 0u64)
+        t_eq(get_last_error(), ERROR_CANCELLED)
+        let unc = t_alloc(mut h, 64u64)
+        t_write_wide(unc, "\\\\PrintSrv\\LaserJet")
+        let fbuf = t_alloc(mut h, 128u64)
+        port_guest_mem.GuestMemSys.wr_u32(out_u32, 0u32)
+        t_eq(t_i32(t_call(mut s, PRINTUI_DLL, "ConstructPrinterFriendlyName", t_args(unc, 0u64, out_u32, 0u64))), FALSE_VAL)
+        t_eq(get_last_error(), ERROR_INSUFFICIENT_BUFFER)
+        t_eq(t_i32(t_call(mut s, PRINTUI_DLL, "ConstructPrinterFriendlyName", t_args(unc, fbuf, out_u32, 0u64))), TRUE_VAL)
+        t_eq(t_read_wide(fbuf), "LaserJet on PrintSrv")
+
+        // prntvpt
+        t_eq(t_i32(t_call(mut s, PRNTVPT_DLL, "DllMain", z)), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, PRNTVPT_DLL, "DllCanUnloadNow", z)), S_OK)
+        t_eq(t_i32(t_call(mut s, PRNTVPT_DLL, "PTReleaseMemory", z)), S_OK)
+        let pname = t_alloc(mut h, 64u64)
+        t_write_wide(pname, "TestPrinter")
+        assert(t_i32(t_call(mut s, PRNTVPT_DLL, "PTOpenProvider", t_args(pname, 1u64, out_ptr, 0u64))) < 0i32)
+
+        // spoolss
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "InitializeRouter", z)), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "SpoolerHasInitialized", z)), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "IsLocalCall", z)), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "SplIsUpgrade", z)), FALSE_VAL)
+        t_eq(t_call(mut s, SPOOLSS_DLL, "RevertToPrinterSelf", z), REVERT_PRINTER_SELF_TOKEN)
+        let mem = t_call(mut s, SPOOLSS_DLL, "DllAllocSplMem", t_args(32u64, 0u64, 0u64, 0u64))
+        assert(mem != 0u64)
+        port_guest_mem.GuestMemSys.wr_u8(mem, 0xABu8)
+        let mem2 = t_call(mut s, SPOOLSS_DLL, "ReallocSplMem", t_args(mem, 32u64, 64u64, 0u64))
+        assert(mem2 != 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(mem2), 0xABu8)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "DllFreeSplMem", t_args(mem2, 0u64, 0u64, 0u64))), TRUE_VAL)
+        let dup = t_call(mut s, SPOOLSS_DLL, "AllocSplStr", t_args(unc, 0u64, 0u64, 0u64))
+        t_eq(t_read_wide(dup), "\\\\PrintSrv\\LaserJet")
+        assert(try_free_heap_alloc(mut s, dup))
+        assert(!try_free_heap_alloc(mut s, dup))
+        let fmt_out = t_alloc(mut h, 128u64)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "FormatPrinterForRegistryKey", t_args(unc, fmt_out, 64u64, 0u64))), TRUE_VAL)
+        t_eq(t_read_wide(fmt_out), ",,PrintSrv,LaserJet")
+        let fmt_back = t_alloc(mut h, 128u64)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "FormatRegistryKeyForPrinter", t_args(fmt_out, fmt_back, 64u64, 0u64))), TRUE_VAL)
+        t_eq(t_read_wide(fmt_back), "\\\\PrintSrv\\LaserJet")
+        let ws_tbl = t_alloc(mut h, 80u64)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "SplInitializeWinSpoolDrv", t_args(ws_tbl, 0u64, 0u64, 0u64))), TRUE_VAL)
+        for i in 0u64..9u64 { assert(is_callback_va(port_guest_mem.GuestMemSys.rd_u64(ws_tbl + i * 8u64))) }
+        let ni = t_call(mut s, SPOOLSS_DLL, "RouterAllocPrinterNotifyInfo", t_args(2u64, 0u64, 0u64, 0u64))
+        assert(ni != 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(ni), 2u32)
+        let nd = t_alloc(mut h, 32u64)
+        port_guest_mem.GuestMemSys.wr_u16(nd, 0x1234u16)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "AppendPrinterNotifyInfoData", t_args(ni, nd, 0u64, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(ni + 8u64), 1u32)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "RouterFreePrinterNotifyInfo", t_args(ni, 0u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, SPOOLSS_DLL, "OpenPrinterW", z)), FALSE_VAL)
+        t_eq(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED)
+
+        // sti COM lifecycle
+        t_eq(t_i32(t_call(mut s, STI_DLL, "DllCanUnloadNow", z)), S_OK)
+        t_eq(t_i32(t_call(mut s, STI_DLL, "StiCreateInstanceA", t_args(0u64, 2u64, out_ptr, 0u64))), STG_E_UNIMPLEMENTEDFUNCTION)
+        t_eq(t_i32(t_call(mut s, STI_DLL, "StiCreateInstanceW", t_args(0u64, 2u64, out_ptr, 0u64))), S_OK)
+        let sti = port_guest_mem.GuestMemSys.rd_u64(out_ptr)
+        assert(sti != 0u64)
+        t_eq(t_i32(t_call(mut s, STI_DLL, "DllCanUnloadNow", z)), S_FALSE)
+        let iid_buf = t_alloc(mut h, 16u64)
+        t_write_guid(iid_buf, IID_ISTILL_IMAGE_W)
+        let qi_out = t_alloc(mut h, 8u64)
+        t_eq(t_i32(t_call_com(mut s, sti, 0u64, iid_buf, qi_out, 0u64)), S_OK)
+        t_eq(t_u32(t_call_com(mut s, sti, 2u64, 0u64, 0u64, 0u64)), 1u32)
+        t_eq(t_u32(t_call_com(mut s, sti, 2u64, 0u64, 0u64, 0u64)), 0u32)
+        t_eq(t_i32(t_call(mut s, STI_DLL, "DllCanUnloadNow", z)), S_OK)
+
+        // windowscodecsext
+        t_eq(t_i32(t_call(mut s, WINDOWSCODECSEXT_DLL, "DllGetClassObject", t_args(0u64, 0u64, out_ptr, 0u64))), CLASS_E_CLASSNOTAVAILABLE)
+        t_eq(t_i32(t_call(mut s, WINDOWSCODECSEXT_DLL, "WICCreateColorTransform_Proxy", t_args(out_ptr, 0u64, 0u64, 0u64))), E_NOTIMPL)
+
+        // xpsprint
+        t_eq(t_i32(t_call(mut s, XPSPRINT_DLL, "DllMain", z)), TRUE_VAL)
+        t_eq(t_i32(t_call_id(mut s, 387u32, z)), E_NOTIMPL)
+        t_eq(t_i32(t_call_id(mut s, 388u32, z)), E_NOTIMPL)
+        assert(t_i32(t_call(mut s, XPSPRINT_DLL, "StartXpsPrintJob", z)) < 0i32)
+
+        // xpssvcs
+        t_eq(t_i32(t_call(mut s, XPSSVCS_DLL, "CreateContainerConsumer", z)), E_NOTIMPL)
+        t_eq(t_i32(t_call(mut s, XPSSVCS_DLL, "DDLogHelper", z)), S_OK)
+
+        // dispatch_context
+        let ctx = win32_abi_core.Context.zeroed()
+        let dd_va = export_va_for_dll(XPSSVCS_DLL, "DDLogHelper") ?? 0u64
+        t_eq(dispatch_context(mut s, dd_va, ctx), .Some(0u64))
+
+        s.destroy()
+        t_destroy_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. mscms: ICC, transforms, WCS channels, PS2, PreviewCRD, DCCW gamut
+// ---------------------------------------------------------------------------
+
+test "mscms ICC profiles, transforms, WCS channels, PS2, PreviewCRD, gamut" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let srgb = mscms_builtin_srgb_icc()
+        let scrgb = mscms_builtin_scrgb_icc()
+        assert(mscms_is_valid_icc(srgb.view_of()))
+        assert(mscms_is_valid_icc(scrgb.view_of()))
+        let hp_srgb = t_open_mem_profile(mut h, mut s, srgb.view_of())
+        let hp_scrgb = t_open_mem_profile(mut h, mut s, scrgb.view_of())
+        assert(hp_srgb != 0u64 && hp_scrgb != 0u64)
+
+        let flag_va = t_alloc(mut h, 8u64) + 1u64
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "IsColorProfileValid", t_args(hp_srgb, flag_va, 0u64, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(flag_va), 1u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "GetCountColorProfileElements", t_args(hp_srgb, flag_va, 0u64, 0u64))), TRUE_VAL)
+        assert(port_guest_mem.GuestMemSys.rd_u32(flag_va) >= 9u32)
+
+        // Color directory & standard profile
+        let sz_va = t_alloc(mut h, 8u64) + 1u64
+        let bin_va = t_alloc(mut h, 8u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "GetColorDirectoryW", t_args(0u64, 0u64, sz_va, 0u64))), FALSE_VAL)
+        let dir_buf = t_alloc(mut h, 256u64)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 256u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "GetColorDirectoryW", t_args(0u64, dir_buf, sz_va, 0u64))), TRUE_VAL)
+        t_eq(t_read_wide(dir_buf), mscms_default_color_dir())
+
+        // Multi-profile transform (sRGB -> scRGB) + TranslateColors + TranslateBitmapBits
+        let handles = t_alloc(mut h, 16u64)
+        let intents = t_alloc(mut h, 8u64)
+        let stk = t_alloc(mut h, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(handles, hp_srgb)
+        port_guest_mem.GuestMemSys.wr_u64(handles + 8u64, hp_scrgb)
+        port_guest_mem.GuestMemSys.wr_u32(intents, 0u32)
+        let s_mpt: Vec<u64> = [0u64, 0u64]
+        t_wr_stk(stk, s_mpt.view_of())
+        let htr = t_call(mut s, MSCMS_DLL, "CreateMultiProfileTransform", t_args_stk(handles, 2u64, intents, 1u64, stk))
+        assert(htr != 0u64)
+
+        let c_in = t_alloc(mut h, 16u64)
+        let c_out = t_alloc(mut h, 16u64)
+        port_guest_mem.GuestMemSys.wr_u16(c_in, 0x8000u16)
+        port_guest_mem.GuestMemSys.wr_u16(c_in + 2u64, 0x8000u16)
+        port_guest_mem.GuestMemSys.wr_u16(c_in + 4u64, 0x8000u16)
+        let s_tc: Vec<u64> = [c_out, COLOR_RGB.to_u64()]
+        t_wr_stk(stk, s_tc.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "TranslateColors", t_args_stk(htr, c_in, 1u64, COLOR_RGB.to_u64(), stk))), TRUE_VAL)
+        let lin_r = port_guest_mem.GuestMemSys.rd_u16(c_out)
+        assert(lin_r > 12000u16 && lin_r < 16000u16) // ~0.214 * 65535
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DeleteColorTransform", t_args(htr, 0u64, 0u64, 0u64))), TRUE_VAL)
+
+        // WCS_ALWAYS transform + WcsTranslateColors + WcsCheckColors
+        let s_wmpt: Vec<u64> = [0x0020_0000u64, 0u64]
+        t_wr_stk(stk, s_wmpt.view_of())
+        let wtr = t_call(mut s, MSCMS_DLL, "CreateMultiProfileTransform", t_args_stk(handles, 2u64, intents, 1u64, stk))
+        assert(wtr != 0u64)
+        let px_in = t_alloc(mut h, 16u64)
+        let px_out = t_alloc(mut h, 16u64)
+        port_guest_mem.GuestMemSys.wr_u8(px_in, 128u8)
+        port_guest_mem.GuestMemSys.wr_u8(px_in + 1u64, 255u8)
+        port_guest_mem.GuestMemSys.wr_u8(px_in + 2u64, 0u8)
+        let s_wtc: Vec<u64> = [3u64, px_in, 3u64, 1u64, 3u64, px_out]
+        t_wr_stk(stk, s_wtc.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsTranslateColors", t_args_stk(wtr, 1u64, 3u64, 1u64, stk))), TRUE_VAL)
+        assert(port_guest_mem.GuestMemSys.rd_u8(px_out) > 45u8 && port_guest_mem.GuestMemSys.rd_u8(px_out) < 65u8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(px_out + 1u64), 255u8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(px_out + 2u64), 0u8)
+        let s_wcc: Vec<u64> = [3u64, px_in, px_out]
+        t_wr_stk(stk, s_wcc.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsCheckColors", t_args_stk(wtr, 1u64, 3u64, 1u64, stk))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(px_out), 0u8)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DeleteColorTransform", t_args(wtr, 0u64, 0u64, 0u64))), TRUE_VAL)
+
+        // PS2 CSA / CRD / Intent
+        port_guest_mem.GuestMemSys.wr_u32(bin_va, 0u32)
+        let s_ps: Vec<u64> = [sz_va, bin_va]
+        t_wr_stk(stk, s_ps.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "GetPS2ColorSpaceArray", t_args_stk(hp_srgb, 0u64, CSA_ABC.to_u64(), 0u64, stk))), TRUE_VAL)
+        let req = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+        assert(req > 100u64)
+        let ps_buf = t_alloc(mut h, req + 4u64) + 1u64
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "GetPS2ColorSpaceArray", t_args_stk(hp_srgb, 0u64, CSA_ABC.to_u64(), ps_buf, stk))), TRUE_VAL)
+        let ps_txt = t_read_ascii(ps_buf, req)
+        assert(ps_txt.starts_with("[/CIEBasedABC <<"))
+        assert(ps_txt.contains("/MatrixABC ["))
+
+        // InternalGetPS2CSAFromLCS (unaligned)
+        let lcs = t_alloc(mut h, 80u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u32(lcs, 0x5053_4F43u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 4u64, 0x0400u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 8u64, 68u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 20u64, 0x2000_0000u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 56u64, 0x0002_0000u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 60u64, 0x0002_0000u32)
+        port_guest_mem.GuestMemSys.wr_u32(lcs + 64u64, 0x0002_0000u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalGetPS2CSAFromLCS", t_args(lcs, 0u64, sz_va, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 0x800u32)
+        let lcs_out = t_alloc(mut h, 0x810u64) + 1u64
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalGetPS2CSAFromLCS", t_args(lcs, lcs_out, sz_va, 0u64))), TRUE_VAL)
+        let lcs_txt = t_read_ascii(lcs_out, port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64())
+        assert(lcs_txt.starts_with("\r\n[/CIEBasedABC <<"))
+        assert(lcs_txt.contains("/MatrixLMN [0.5 "))
+
+        // InternalGetPS2PreviewCRD (@62, binary token 0x8F)
+        let raw_icc = t_alloc(mut h, srgb.len() + 4u64) + 1u64
+        for i in 0u64..srgb.len() { port_guest_mem.GuestMemSys.wr_u8(raw_icc + i, srgb[i]) }
+        port_guest_mem.GuestMemSys.wr_u32(bin_va, 1u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalGetPS2PreviewCRD", t_args_stk(raw_icc, raw_icc, 1u64, 0u64, stk))), TRUE_VAL)
+        let preq = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+        assert(preq > 12000u64)
+        let pbuf = t_alloc(mut h, preq + 4u64)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalGetPS2PreviewCRD", t_args_stk(raw_icc, raw_icc, 1u64, pbuf, stk))), TRUE_VAL)
+        assert(t_read_ascii(pbuf, 32u64).contains("%** CRD Begin"))
+
+        // DccwGetGamutSize (unaligned)
+        let gam_va = t_alloc(mut h, 8u64) + 1u64
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DccwGetGamutSize", t_args(hp_srgb, gam_va, 0u64, 0u64))), S_OK)
+        let gam = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(gam_va))
+        assert(std.f32.is_finite(gam) && gam > 0.1f32 && gam < 2.0f32)
+
+        // Cross-slice GdiMapper
+        let .Some(mid) = mscms_icm_mapper_between(mut s, srgb.view_of(), scrgb.view_of()) else { assert(false); return }
+        assert(mscms_icm_mapper_in_gamut(s, mid, 0x0080_8080u32))
+        let .Some(mapped) = mscms_icm_mapper_translate(s, mid, 0x0080_8080u32) else { assert(false); return }
+        assert((mapped & 0xFFu32) < 100u32)
+        mscms_icm_mapper_release(mut s, mid)
+
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "CloseColorProfile", t_args(hp_srgb, 0u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "CloseColorProfile", t_args(hp_scrgb, 0u64, 0u64, 0u64))), TRUE_VAL)
+        s.destroy()
+        t_destroy_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. mscms: WCS scoped associations, defaults, intents, retail config, DCCW
+// ---------------------------------------------------------------------------
+
+test "mscms WCS scopes, intents, retail device config, and DCCW list" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let dev = t_alloc(mut h, 128u64)
+        let base = t_alloc(mut h, 128u64)
+        t_write_wide(dev, "WCS Test Monitor")
+        t_write_wide(base, DEFAULT_SRGB_FILENAME)
+        let rec = t_alloc(mut h, 104u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u32(rec, 96u32)
+        port_guest_mem.GuestMemSys.wr_u32(rec + 4u64, 0x0300u32)
+        port_guest_mem.GuestMemSys.wr_u32(rec + 8u64, ET_DEVICENAME)
+        port_guest_mem.GuestMemSys.wr_u64(rec + 16u64, dev)
+        let sz_va = t_alloc(mut h, 8u64) + 1u64
+        let cnt_va = t_alloc(mut h, 8u64) + 1u64
+        let stk = t_alloc(mut h, 32u64)
+
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsAssociateColorProfileWithDevice", t_args(2u64, base, dev, 0u64))), FALSE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsAssociateColorProfileWithDevice", t_args(0u64, base, dev, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsEnumColorProfilesSize", t_args(1u64, rec, sz_va, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 4u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsSetUsePerUserProfiles", t_args(dev, CLASS_MONITOR.to_u64(), 1u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsDisassociateColorProfileFromDevice", t_args(0u64, base, dev, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsDisassociateColorProfileFromDevice", t_args(0u64, base, dev, 0u64))), FALSE_VAL)
+        t_eq(get_last_error(), ERROR_NOT_ASSOCIATED)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsEnumColorProfilesSize", t_args(0u64, rec, sz_va, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 4u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsEnumColorProfilesSize", t_args(1u64, rec, sz_va, 0u64))), TRUE_VAL)
+        let ubytes = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+        assert(ubytes > 4u32)
+        let ebuf = t_alloc(mut h, 256u64) + 1u64
+        let s_en: Vec<u64> = [cnt_va]
+        t_wr_stk(stk, s_en.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsEnumColorProfiles", t_args_stk(1u64, rec, ebuf, ubytes.to_u64(), stk))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(cnt_va), 1u32)
+        t_eq(t_read_wide(ebuf), DEFAULT_SRGB_FILENAME)
+
+        // Rendering intent inheritance & calibration flag
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsSetDefaultRenderingIntent", t_args(0u64, 2u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsSetDefaultRenderingIntent", t_args(1u64, 3u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsGetDefaultRenderingIntent", t_args(1u64, sz_va, 0u64, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 3u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsSetDefaultRenderingIntent", t_args(1u64, 0xFFFF_FFFFu64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsGetDefaultRenderingIntent", t_args(1u64, sz_va, 0u64, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 2u32)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsSetCalibrationManagementState", t_args(1u64, 0u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "WcsGetCalibrationManagementState", t_args(sz_va, 0u64, 0u64, 0u64))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_va), 1u32)
+
+        // InternalSetDeviceConfig / InternalGetDeviceConfig (USER falls back to SYSTEM)
+        let cfg_in = t_alloc(mut h, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg_in, 0x1122_3344u32)
+        let s_sc: Vec<u64> = [cfg_in, 4u64]
+        t_wr_stk(stk, s_sc.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalSetDeviceConfig", t_args_stk(0u64, dev, CLASS_MONITOR.to_u64(), 1u64, stk))), TRUE_VAL)
+        let cfg_out = t_alloc(mut h, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 4u32)
+        let s_gc: Vec<u64> = [cfg_out, sz_va]
+        t_wr_stk(stk, s_gc.view_of())
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "InternalGetDeviceConfig", t_args_stk(1u64, dev, CLASS_COLORSPACE.to_u64(), 1u64, stk))), TRUE_VAL)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(cfg_out), 0x1122_3344u32)
+
+        // DCCW list lifecycle + tamper rejection
+        let plist = t_alloc(mut h, 8u64)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DccwCreateDisplayProfileAssociationList", t_args(plist, 0u64, 0u64, 0u64))), S_OK)
+        let list = port_guest_mem.GuestMemSys.rd_u64(plist)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DccwGetDisplayProfileAssociationList", t_args(list, 1u64, dev, 0u64))), S_OK)
+        let orig_ptr = port_guest_mem.GuestMemSys.rd_u64(list)
+        assert(orig_ptr != 0u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(list + 8u64) > 0u32)
+        // Tamper pointer -> E_INVALIDARG
+        port_guest_mem.GuestMemSys.wr_u64(list, orig_ptr + 2u64)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DccwSetDisplayProfileAssociationList", t_args(list, 1u64, dev, 0u64))), E_INVALIDARG)
+        port_guest_mem.GuestMemSys.wr_u64(list, orig_ptr)
+        t_eq(t_i32(t_call(mut s, MSCMS_DLL, "DccwSetDisplayProfileAssociationList", t_args(list, 1u64, dev, 0u64))), S_OK)
+        let _ = t_call(mut s, MSCMS_DLL, "DccwReleaseDisplayProfileAssociationList", t_args(list, 0u64, 0u64, 0u64))
+
+        s.destroy()
+        t_destroy_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Mock PrintImgHost: auth175, ramp196, colorcpl, spool, prntvpt, xpsprint
+// ---------------------------------------------------------------------------
+
+priv layer MockPrintHost: PrintImgHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .Some(1u64) }
+    fn com_call_slot(_iface_va: u64, _slot: u64, _args: [u64]) -> Option<u64> { .Some(0u64) }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn global_alloc_zero(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+
+    fn winspool_call(op: SpoolerOp, args: [u64]) -> Option<u64> {
+        match op {
+            .OpenPrinterW => {
+                if args.len() >= 2u64 && args[1u64] != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u64(args[1u64], 0x5100u64)
+                }
+                .Some(1u64)
+            }
+            .ClosePrinter => .Some(1u64)
+            .StartDocPrinterW => .Some(42u64)
+            .StartPagePrinter | .EndPagePrinter | .EndDocPrinter | .AbortPrinter => .Some(1u64)
+            .WritePrinter => {
+                if args.len() >= 4u64 && args[3u64] != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(args[3u64], low_u32(args[2u64]))
+                }
+                .Some(1u64)
+            }
+            .IsValidDevmodeW => .Some(1u64)
+            .GetPrinterW => {
+                if args.len() >= 5u64 && args[4u64] != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(args[4u64], 136u32)
+                }
+                if args.len() >= 4u64 && args[2u64] != 0u64 && args[3u64] >= 136u64 {
+                    .Some(1u64)
+                } else {
+                    set_last_error(ERROR_INSUFFICIENT_BUFFER)
+                    .Some(0u64)
+                }
+            }
+            .DeviceCapabilitiesW => .Some(0xFFFF_FFFFu64)
+            _ => .None
+        }
+    }
+    fn winprint_call(_op: WinprintOp, _args: [u64]) -> Option<u64> { .None }
+    fn spooler_port_exists(name: str) -> Result<bool, u32> { .Ok(ascii_eq_ci(name, "FILE:") || ascii_eq_ci(name, "PORTPROMPT:")) }
+    fn spooler_monitor_exists(name: str) -> bool { ascii_eq_ci(name, "Local Port") }
+    fn spooler_printer_exists(queue: str) -> Result<bool, u32> { .Ok(ascii_eq_ci(queue, "MockPrinter")) }
+    fn spooler_flush_output_file(_path: str, _data: [u8]) -> u32 { 0u32 }
+    fn spooler_xcv_data(cmd: str, _in_va: u64, _cb_in: u32, out_va: u64, cb_out: u32, pcb_va: u64) -> u32 {
+        if cmd == "GetTransmissionRetryTimeout" {
+            if pcb_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcb_va, 4u32) }
+            if out_va != 0u64 && cb_out >= 4u32 { port_guest_mem.GuestMemSys.wr_u32(out_va, 45u32) }
+            return 0u32
+        }
+        ERROR_NOT_SUPPORTED
+    }
+    fn spooler_delete_printer_key(_printer: u64, _key_name: str) -> u32 { 0u32 }
+    fn spooler_publish_icm_copyfiles(_queue: str, _profiles: [str]) {}
+    fn spooler_get_icm_files_value(_queue: str) -> Result<Option<HostPrinterDataValue>, u32> { .Ok(.None) }
+    fn local_computer_name() -> Option<str> { .Some("MOCKHOST") }
+
+    fn wic_create_imaging_factory(_iid: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn set_event(_handle: u64) {}
+    fn win_read_file(win_path: str, _max_bytes: u64) -> HostFileReadResult {
+        if win_path == "C:\\assoc.txt" {
+            let b: Vec<u8> = []
+            b.push_u16_le(0xFEFFu16)
+            let units = win32_rt_base.utf8_to_utf16_units(DEFAULT_SRGB_FILENAME)
+            for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+            b.push_u16_le(13u16); b.push_u16_le(10u16)
+            return .Ok(move b)
+        }
+        .Win32Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn win_write_file(_win_path: str, _data: [u8]) -> u32 { 0u32 }
+
+    fn vfs_resolve_host_path(_win_path: str) -> Option<str> { .None }
+    fn vfs_read_file(_win_path: str, _max_bytes: u64) -> Option<(Vec<u8>, str)> { .None }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> u32 { 0u32 }
+    fn vfs_remove_file(_win_path: str) -> u32 { 0u32 }
+    fn vfs_list_color_dir(_dir_win: str) -> Vec<(str, Vec<u8>)> { [] }
+
+    fn reg_open_key(root: u64, subkey: str, _sam: u32) -> Result<u64, u32> {
+        if root == HKEY_CURRENT_USER && subkey == WCS_POLICY_SUBKEY { return .Ok(0x9001u64) }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Ok(0x9002u64) }
+    fn reg_close_key(_hkey: u64) -> u32 { 0u32 }
+    fn reg_query_value(hkey: u64, name: str) -> Result<(u32, Vec<u8>), u32> {
+        if hkey == 0x9001u64 && name == PROHIBIT_VALUE_NAME {
+            let v: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+            return .Ok((REG_DWORD, move v))
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { 0u32 }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { 0u32 }
+    fn nt_rename_key(_hkey: u64, _new_name: str) -> i32 { 0i32 }
+    fn rtl_ntstatus_to_dos_error(_status: i32) -> u32 { 0u32 }
+    fn check_policy_key_read_acl(_hkey: u64) -> u32 { 0u32 }
+
+    fn enter_critical_policy_section(machine: bool) -> Result<u64, u32> {
+        .Ok(if machine { 0xA002u64 } else { 0xA001u64 })
+    }
+    fn leave_critical_policy_section(_handle: u64) -> Result<(), u32> { .Ok(()) }
+
+    fn co_initialize_ex(_coinit: u32) -> i32 { S_OK }
+    fn co_uninitialize() {}
+
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn monitor_count() -> Result<u32, u32> { .Ok(1u32) }
+    fn set_display_calibration_gamma(_source: u32, _ramp: Option<CalibrationGammaRamp>) -> u32 { 0u32 }
+}
+
+test "mock host: auth175, ramp196, colorcpl, prntvpt, xpsprint, localspl, spool" {
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let z = Win64Args.default()
+        let stk = t_alloc(mut h, 64u64)
+        let out_u32 = t_alloc(mut h, 8u64) + 1u64
+
+        // auth175: HKCU ProhibitInstallUninstall = 1 -> S_OK, FALSE
+        port_guest_mem.GuestMemSys.wr_u32(out_u32, 99u32)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "WcsGpCanInstallOrUninstallProfiles", t_args(out_u32, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(out_u32), 0u32)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "WcsGpCanInstallOrUninstallProfiles", z)), E_INVALIDARG)
+
+        // ramp196: InternalRefreshCalibration
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "InternalRefreshCalibration", t_args(0u64, 1u64, 0u64, 0u64))), S_OK)
+        let bad_mon = t_alloc(mut h, 64u64)
+        t_write_wide(bad_mon, "BOGUS")
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "InternalRefreshCalibration", t_args(bad_mon, 1u64, 0u64, 0u64))), E_INVALIDARG)
+        let disp_mon = t_alloc(mut h, 64u64)
+        t_write_wide(disp_mon, "DISPLAY")
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "InternalRefreshCalibration", t_args(disp_mon, 1u64, 0u64, 0u64))), S_OK)
+
+        // OpenDisplay / CloseDisplay
+        let dev_guid = t_alloc(mut h, 160u64)
+        t_write_wide(dev_guid, "MONITOR\\APPL0001\\{4D36E96E-E325-11CE-BFC1-08002BE10318}\\0000")
+        let hkey_out = t_alloc(mut h, 8u64)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "OpenDisplay", t_args(dev_guid, hkey_out, 0u64, 1u64))), TRUE_VAL)
+        let hk = port_guest_mem.GuestMemSys.rd_u64(hkey_out)
+        t_eq(hk, 0x9002u64)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "CloseDisplay", t_args(hk, 0u64, 0u64, 0u64))), TRUE_VAL)
+
+        // ColorCpl lifecycle, properties, save/load
+        let props = t_alloc(mut h, 0xB0u64) + 1u64
+        let _ = guest_zero(props, 0xA8u64)
+        port_guest_mem.GuestMemSys.wr_u32(props, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(props + 4u64, PROP_SIZE | PROP_TYPE | PROP_CLASS | PROP_DESCRIPTION | PROP_VERSION | PROP_CMM)
+        let prof_w = t_alloc(mut h, 128u64)
+        t_write_wide(prof_w, DEFAULT_SRGB_FILENAME)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplGetProfileProperties", t_args(prof_w, props, 0u64, 0u64))), COLORCPL_E_NOT_INITIALIZED)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplInitialize", z)), S_OK)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplGetProfileProperties", t_args(prof_w, props, 0u64, 0u64))), S_OK)
+        let pop = port_guest_mem.GuestMemSys.rd_u32(props + 8u64)
+        assert((pop & (PROP_SIZE | PROP_TYPE | PROP_CLASS | PROP_DESCRIPTION | PROP_VERSION)) == (PROP_SIZE | PROP_TYPE | PROP_CLASS | PROP_DESCRIPTION | PROP_VERSION))
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(props + 0x78u64), 0u32)
+        t_eq(t_read_wide(props + 0x58u64), "2.1.0")
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplReleaseProfileProperties", t_args(props, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(props + 0x38u64), 0u64)
+
+        let dev_w = t_alloc(mut h, 64u64)
+        t_write_wide(dev_w, "MockMon")
+        let assoc_path = t_alloc(mut h, 64u64)
+        t_write_wide(assoc_path, "C:\\assoc.txt")
+        let s_al: Vec<u64> = [0u64]
+        t_wr_stk(stk, s_al.view_of())
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplLoadAssociationList", t_args_stk(0u64, dev_w, CLASS_MONITOR.to_u64(), assoc_path, stk))), S_OK)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplSaveAssociationList", t_args_stk(0u64, dev_w, CLASS_MONITOR.to_u64(), assoc_path, stk))), S_OK)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplSetUsePerUserProfiles", t_args(dev_w, CLASS_MONITOR.to_u64(), 1u64, 0u64))), S_OK)
+        t_eq(t_i32(t_call_h(mut s, MSCMS_DLL, "ColorCplHasSystemWideAssociationListChanged", t_args(dev_w, CLASS_MONITOR.to_u64(), out_u32, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(out_u32), 0u32)
+        let _ = t_call_h(mut s, MSCMS_DLL, "ColorCplUninitialize", z)
+
+        // localspl Xcv & SplMonitorIsInstalled
+        let mon_name = t_alloc(mut h, 64u64)
+        t_write_wide(mon_name, "Local Port")
+        t_eq(t_i32(t_call_h(mut s, LOCALSPL_DLL, "SplMonitorIsInstalled", t_args(mon_name, 0u64, 0u64, 0u64))), TRUE_VAL)
+        let mon_ex = t_call_h(mut s, LOCALSPL_DLL, "InitializePrintMonitor", t_args(mon_name, 0u64, 0u64, 0u64))
+        let xcv_open = port_guest_mem.GuestMemSys.rd_u64(mon_ex + 8u64 + 14u64 * 8u64)
+        let xcv_data = port_guest_mem.GuestMemSys.rd_u64(mon_ex + 8u64 + 15u64 * 8u64)
+        let xcv_close = port_guest_mem.GuestMemSys.rd_u64(mon_ex + 8u64 + 16u64 * 8u64)
+        let hxcv_out = t_alloc(mut h, 8u64)
+        t_eq(t_i32(dispatch_va_with_host(mut s, xcv_open, t_args(mon_name, 1u64, hxcv_out, 0u64)) ?? 0u64), TRUE_VAL)
+        let hxcv = port_guest_mem.GuestMemSys.rd_u64(hxcv_out)
+        let cmd_w = t_alloc(mut h, 128u64)
+        t_write_wide(cmd_w, "GetTransmissionRetryTimeout")
+        let s_xd: Vec<u64> = [out_u32, 4u64, 0u64]
+        t_wr_stk(stk, s_xd.view_of())
+        t_eq(t_u32(dispatch_va_with_host(mut s, xcv_data, t_args_stk(hxcv, cmd_w, 0u64, 0u64, stk)) ?? 99u64), 0u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(out_u32), 45u32)
+        t_eq(t_i32(dispatch_va_with_host(mut s, xcv_close, t_args(hxcv, 0u64, 0u64, 0u64)) ?? 0u64), TRUE_VAL)
+
+        // GenerateCopyFilePaths
+        let prn_w = t_alloc(mut h, 64u64)
+        let dir_w = t_alloc(mut h, 64u64)
+        let src_w = t_alloc(mut h, 64u64)
+        let dst_w = t_alloc(mut h, 256u64)
+        let ci = t_alloc(mut h, 48u64)
+        let ssz = t_alloc(mut h, 8u64)
+        let dsz = t_alloc(mut h, 8u64)
+        t_write_wide(prn_w, "MockPrinter")
+        t_write_wide(dir_w, "COLOR")
+        t_write_wide(src_w, "C:\\src")
+        port_guest_mem.GuestMemSys.wr_u32(ci, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(ssz, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(dsz, 128u32)
+        let s_gc: Vec<u64> = [src_w, ssz, dst_w, dsz, 1u64]
+        t_wr_stk(stk, s_gc.view_of())
+        t_eq(t_u32(t_call_h(mut s, MSCMS_DLL, "GenerateCopyFilePaths", t_args_stk(prn_w, dir_w, ci, 1u64, stk))), 0u32)
+        t_eq(t_read_wide(dst_w), mscms_default_color_dir())
+
+        // prntvpt round-trip: DEVMODEW <-> PrintTicket XML
+        let hpt_out = t_alloc(mut h, 8u64)
+        t_eq(t_i32(t_call_h(mut s, PRNTVPT_DLL, "PTOpenProvider", t_args(prn_w, 1u64, hpt_out, 0u64))), S_OK)
+        let hpt = port_guest_mem.GuestMemSys.rd_u64(hpt_out)
+        let dm = t_alloc(mut h, 224u64)
+        let _ = guest_zero(dm, 220u64)
+        port_guest_mem.GuestMemSys.wr_u16(dm + 68u64, 220u16)
+        port_guest_mem.GuestMemSys.wr_u32(dm + 72u64, 0x0001u32 | 0x0100u32) // DM_ORIENTATION | DM_COPIES
+        port_guest_mem.GuestMemSys.wr_u16(dm + 76u64, 2u16) // Landscape
+        port_guest_mem.GuestMemSys.wr_u16(dm + 86u64, 3u16) // 3 copies
+        let pt_ptr = t_alloc(mut h, 8u64)
+        let pt_len = t_alloc(mut h, 8u64)
+        let s_dm2pt: Vec<u64> = [pt_ptr, pt_len]
+        t_wr_stk(stk, s_dm2pt.view_of())
+        t_eq(t_i32(t_call_h(mut s, PRNTVPT_DLL, "ConvertDevModeToPrintTicketThunk", t_args_stk(hpt, dm, 220u64, 2u64, stk))), S_OK)
+        let pt_va = port_guest_mem.GuestMemSys.rd_u64(pt_ptr)
+        let pt_sz = port_guest_mem.GuestMemSys.rd_u32(pt_len)
+        assert(pt_va != 0u64 && pt_sz > 50u32)
+        let xml = t_read_ascii(pt_va, pt_sz.to_u64())
+        assert(xml.contains("Landscape"))
+        assert(xml.contains("JobCopiesAllDocuments"))
+        let dm2_ptr = t_alloc(mut h, 8u64)
+        let dm2_len = t_alloc(mut h, 8u64)
+        let s_pt2dm: Vec<u64> = [2u64, dm2_ptr, dm2_len, 0u64]
+        t_wr_stk(stk, s_pt2dm.view_of())
+        t_eq(t_i32(t_call_h(mut s, PRNTVPT_DLL, "ConvertPrintTicketToDevModeThunk", t_args_stk(hpt, pt_va, pt_sz.to_u64(), 0u64, stk))), S_OK)
+        let dm2 = port_guest_mem.GuestMemSys.rd_u64(dm2_ptr)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(dm2 + 76u64), 2u16)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(dm2 + 86u64), 3u16)
+        assert(try_free_task_alloc(mut s, pt_va))
+        assert(!try_free_task_alloc(mut s, pt_va))
+        t_eq(t_i32(t_call_h(mut s, PRNTVPT_DLL, "PTReleaseMemory", t_args(dm2, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_i32(t_call_h(mut s, PRNTVPT_DLL, "PTCloseProvider", t_args(hpt, 0u64, 0u64, 0u64))), S_OK)
+
+        // xpsprint: StartXpsPrintJob -> Write -> Close -> GetStatus (COMPLETED)
+        let job_out = t_alloc(mut h, 8u64)
+        let doc_out = t_alloc(mut h, 8u64)
+        let s_xps: Vec<u64> = [0u64, 0u64, 0u64, job_out, doc_out, 0u64]
+        t_wr_stk(stk, s_xps.view_of())
+        t_eq(t_i32(t_call_h(mut s, XPSPRINT_DLL, "StartXpsPrintJob", t_args_stk(prn_w, prn_w, 0u64, 0u64, stk))), S_OK)
+        let job = port_guest_mem.GuestMemSys.rd_u64(job_out)
+        let doc = port_guest_mem.GuestMemSys.rd_u64(doc_out)
+        let payload = t_alloc(mut h, 16u64)
+        t_write_ascii(payload, "XPSDATA")
+        t_eq(t_i32(t_call_com_h(mut s, doc, 4u64, payload, 7u64, out_u32)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(out_u32), 7u32)
+        t_eq(t_i32(t_call_com_h(mut s, doc, 5u64, 0u64, 0u64, 0u64)), S_OK)
+        let st_buf = t_alloc(mut h, 32u64) + 1u64
+        t_eq(t_i32(t_call_com_h(mut s, job, 4u64, st_buf, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(st_buf), 42u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(st_buf + 16u64), 1u32) // XPS_JOB_COMPLETED
+        let _ = t_call_com_h(mut s, doc, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_call_com_h(mut s, job, 2u64, 0u64, 0u64, 0u64)
+
+        s.destroy_with_host()
+        t_destroy_heap(mut h)
+    }
+}

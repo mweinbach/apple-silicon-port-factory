@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms/{channels,spool}.rs (adapted from
+// Wine 11.23 / 12.0-rc2 dlls/mscms/).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` WCS packed-channel color conversion (`WcsCheckColors`,
+/// `WcsTranslateColors`) and Point-and-Print spooler callbacks
+/// (`GenerateCopyFilePaths`, `SpoolerCopyFileEvent`).
+namespace win32_t3_print_img_1
+
+// ---------------------------------------------------------------------------
+// WCS packed-channel conversions (channels.rs)
+// ---------------------------------------------------------------------------
+
+priv fn wcs_chan_width(channels: u32, ty: u32) -> Option<u64> {
+    if channels == 3u32 && ty == COLOR_BYTE { return .Some(3u64) }
+    if channels == 3u32 && (ty == COLOR_WORD || ty == COLOR_FIXED || ty == COLOR_HALF) { return .Some(6u64) }
+    if channels == 3u32 && ty == COLOR_FLOAT { return .Some(12u64) }
+    if (channels == 3u32 || channels == 4u32) && (ty == COLOR_PACKED || ty == COLOR_XR) { return .Some(4u64) }
+    .None
+}
+
+priv fn wcs_chan_decode(data: [u8], off: u64, ty: u32) -> Option<([f64; 3], u32)> {
+    if ty == COLOR_PACKED || ty == COLOR_XR {
+        let bits = std.bytes.load_u32_le(data, off)
+        let scale = if ty == COLOR_XR { 510.0f64 } else { 1023.0f64 }
+        let bias = if ty == COLOR_XR { 384.0f64 } else { 0.0f64 }
+        let r = ((bits & 1023u32).to_f64() - bias) / scale
+        let g = (((bits >> 10) & 1023u32).to_f64() - bias) / scale
+        let b = (((bits >> 20) & 1023u32).to_f64() - bias) / scale
+        return .Some(([r, g, b], bits >> 30))
+    }
+    let bpc: u64 = match ty {
+        COLOR_BYTE => 1u64
+        COLOR_WORD | COLOR_FIXED | COLOR_HALF => 2u64
+        COLOR_FLOAT => 4u64
+        _ => return .None
+    }
+    let rgb: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..3u64 {
+        let p = off + i * bpc
+        let v: f64 = match ty {
+            COLOR_BYTE => data[p].to_f64() / 255.0f64
+            COLOR_WORD => std.bytes.load_u16_le(data, p).to_f64() / 65535.0f64
+            COLOR_FLOAT => std.f32.from_bits(std.bytes.load_u32_le(data, p)).to_f64()
+            COLOR_FIXED => std.bytes.load_i16_le(data, p).to_f64() / 8192.0f64
+            COLOR_HALF => f16_to_f32(std.bytes.load_u16_le(data, p)).to_f64()
+            _ => return .None
+        }
+        if !std.f64.is_finite(v) { return .None }
+        rgb[i] = v
+    }
+    .Some((rgb, 3u32))
+}
+
+priv fn wcs_chan_encode(mut out: Vec<u8>, ty: u32, rgb: [f64; 3], alpha: u32) {
+    if ty == COLOR_PACKED || ty == COLOR_XR {
+        let scale = if ty == COLOR_XR { 510.0f64 } else { 1023.0f64 }
+        let bias = if ty == COLOR_XR { 384.0f64 } else { 0.0f64 }
+        let bits = alpha << 30
+        for i in 0u64..3u64 {
+            let c = std.f64.to_u32_sat(clamp_f64(std.f64.round(rgb[i] * scale + bias), 0.0f64, 1023.0f64))
+            bits = bits | (c << (i.to_u32() * 10u32))
+        }
+        out.push_u32_le(bits)
+        return
+    }
+    for i in 0u64..3u64 {
+        let v = rgb[i]
+        match ty {
+            COLOR_BYTE => out.push(quant_u8(v))
+            COLOR_WORD => out.push_u16_le(quant_u16(v))
+            COLOR_FLOAT => out.push_u32_le(std.f32.to_bits(v.to_f32()))
+            COLOR_FIXED => out.push_u16_le(quant_i16_sat(v * 8192.0f64))
+            COLOR_HALF => out.push_u16_le(f32_to_f16(v.to_f32()))
+            _ => {}
+        }
+    }
+}
+
+priv fn wcs_chan_apply(
+    state: PrintImgState,
+    transform: u64,
+    count: u32,
+    src_ty: u32,
+    src_ch: u32,
+    src_bytes: u32,
+    in_va: u64,
+    has_dst: bool,
+    dst_ty: u32,
+    dst_ch: u32,
+    dst_bytes: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let .Some(tr) = state.mscms.transforms.get_view(transform) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    if !tr.wcs { return fail_bool(ERROR_INVALID_TRANSFORM) }
+    let n = count.to_u64()
+    if n == 0u64 || n > (1u64 << 24) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(src_stride) = wcs_chan_width(src_ch, src_ty) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(in_size) = checked_mul64(n, src_stride) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if in_size > src_bytes.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let out_size = n
+    if has_dst {
+        let .Some(ds) = wcs_chan_width(dst_ch, dst_ty) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        let .Some(os) = checked_mul64(n, ds) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        if os > dst_bytes.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+        out_size = os
+    }
+    if !valid_range(in_va, in_size, false) || !valid_range(out_va, out_size, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let pixels = guest_read_bytes(in_va, in_size)
+    let staged: Vec<u8> = Vec.with_capacity(out_size)
+    for i in 0u64..n {
+        let .Some((rgb, alpha)) = wcs_chan_decode(pixels.view_of(), i * src_stride, src_ty) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        if has_dst {
+            let color = if tr.identity_rgb { rgb } else { model_xyz_to_rgb(tr.dst, model_rgb_to_xyz(tr.src, rgb)) }
+            wcs_chan_encode(mut staged, dst_ty, color, alpha)
+        } else {
+            let linear = mul_3x3_vec(tr.dst.from_xyz, model_rgb_to_xyz(tr.src, rgb))
+            let in_unit = rgb[0u64] >= 0.0f64 && rgb[0u64] <= 1.0f64
+                && rgb[1u64] >= 0.0f64 && rgb[1u64] <= 1.0f64
+                && rgb[2u64] >= 0.0f64 && rgb[2u64] <= 1.0f64
+            staged.push(if in_unit && lin_in_gamut(linear) { 0u8 } else { 255u8 })
+        }
+    }
+    guest_write_bytes(out_va, staged.view_of())
+    TRUE_VAL
+}
+
+// ---------------------------------------------------------------------------
+// Point-and-Print spooler callbacks (spool.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_relative_dir(rel: str) -> bool {
+    if rel.contains(":") || rel.is_empty() { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= rel.len() {
+        let at_sep = i == rel.len() || rel.byte(i) == 47u8 || rel.byte(i) == 92u8
+        if at_sep {
+            let seg = str_slice_copy(rel, start, i)
+            if seg.is_empty() || seg == "." || seg == ".." { return false }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn op_generate_copy_file_paths(a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let printer_va = a.rcx
+    let dir_va = a.rdx
+    let client_va = a.r8
+    let level = a.u32(3u64)
+    let src_va = a.arg(4u64)
+    let src_sz_va = a.arg(5u64)
+    let dst_va = a.arg(6u64)
+    let dst_sz_va = a.arg(7u64)
+    let flags = a.u32(8u64)
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    if (flags != SPOOL_CLIENT && flags != SPOOL_SERVER)
+        || !valid_range(client_va, SPLCLIENT_INFO_1_SIZE, false)
+        || port_guest_mem.GuestMemSys.rd_u32(client_va).to_u64() < SPLCLIENT_INFO_1_SIZE
+        || !valid_range(src_sz_va, 4u64, true)
+        || !valid_range(dst_sz_va, 4u64, true)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(queue) = read_nonempty_wide_checked(printer_va, 1024u64) else {
+        return ERROR_INVALID_PRINTER_NAME
+    }
+    let .Some(rel) = read_wide_text_checked(dir_va, 32768u64) else { return ERROR_INVALID_PARAMETER }
+    if !is_valid_relative_dir(rel) { return ERROR_INVALID_PARAMETER }
+    match PrintImgHost.spooler_printer_exists(queue) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_INVALID_PRINTER_NAME
+        .Err(code) => return code
+    }
+    let src_cap = port_guest_mem.GuestMemSys.rd_u32(src_sz_va).to_u64()
+    let dst_cap = port_guest_mem.GuestMemSys.rd_u32(dst_sz_va).to_u64()
+    let cap_lim = if src_cap < 32768u64 { src_cap } else { 32768u64 }
+    if read_nonempty_wide_checked(src_va, cap_lim).is_none() { return ERROR_INVALID_PARAMETER }
+    let chosen = if flags == SPOOL_CLIENT { DEFAULT_COLOR_DIR_WIN } else { rel }
+    let out_units = str_to_utf16_units_z(chosen)
+    if dst_cap < out_units.len() || dst_va == 0u64 {
+        let _ = guest_wr_u32(dst_sz_va, out_units.len().to_u32())
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let byte_len = out_units.len() * 2u64
+    if !valid_range(dst_va, byte_len, true) { return ERROR_INVALID_PARAMETER }
+    for i in 0u64..out_units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(dst_va + i * 2u64, out_units[i])
+    }
+    0u32
+}
+
+priv fn spool_decode_files_value(
+    state: PrintImgState,
+    val: HostPrinterDataValue,
+) -> Result<Vec<str>, u32> needs { PrintImgHost } {
+    let dlen = val.data.len()
+    if val.reg_type != 7u32 || dlen < 4u64 || (dlen % 2u64) != 0u64
+        || val.data[dlen - 4u64] != 0u8 || val.data[dlen - 3u64] != 0u8
+        || val.data[dlen - 2u64] != 0u8 || val.data[dlen - 1u64] != 0u8
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let n_units = dlen / 2u64
+    let available = collect_candidate_profiles(state)
+    let list: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < n_units {
+        let cur: Vec<u16> = []
+        while pos < n_units {
+            let u = std.bytes.load_u16_le(val.data.view_of(), pos * 2u64)
+            pos += 1u64
+            if u == 0u16 { break }
+            cur.push(u)
+        }
+        if cur.len() == 0u64 { break }
+        let .Some(name) = utf16_units_to_str_strict(cur.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+        if name.contains("/") || name.contains("\\") || name.contains(":") {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        if !has_icc_ext(name) { continue }
+        let canon: Option<str> = .None
+        for i in 0u64..available.len() {
+            if ascii_eq_ci(name, available[i].0) { canon = .Some(available[i].0.clone()); break }
+        }
+        let .Some(c) = canon else { return .Err(ERROR_FILE_NOT_FOUND) }
+        if !list.contains(c) { list.push(move c) }
+    }
+    .Ok(move list)
+}
+
+priv fn op_spooler_copy_file_event(
+    mut state: PrintImgState,
+    printer_va: u64,
+    key_va: u64,
+    code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    let .Some(queue) = read_wide_text_checked(printer_va, 1024u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(comp) = read_wide_text_checked(key_va, 32768u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if code < 1u32 || code > 5u32 || queue.is_empty() || comp.is_empty() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !ascii_eq_ci(comp, "ICM") && !ascii_eq_ci(comp, "copyfiles\\icm") {
+        return TRUE_VAL
+    }
+    let device = to_ascii_lower(strip_local_server_prefix(queue))
+    if code == 2u32 || code == 4u32 {
+        let _ = state.mscms.device_associations.remove(device)
+        return TRUE_VAL
+    }
+    let val_opt = match PrintImgHost.spooler_get_icm_files_value(queue) {
+        .Ok(v) => move v
+        .Err(err) => return fail_bool(err)
+    }
+    if val_opt is .Some(val) {
+        match spool_decode_files_value(state, val) {
+            .Ok(list) => state.mscms.device_associations.insert(move device, move list)
+            .Err(err) => return fail_bool(err)
+        }
+    }
+    TRUE_VAL
+}

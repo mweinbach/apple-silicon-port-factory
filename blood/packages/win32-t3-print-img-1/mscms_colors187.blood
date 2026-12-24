@@ -1,0 +1,707 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscms/colors187.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mscms/ and static Win10/11 PE+PDB inspection).
+// Copyright 2004, 2005, 2006, 2008 Hans Leidekker.
+
+/// `mscms.dll` PostScript Level 2 soft-proof CRD export:
+/// `InternalGetPS2PreviewCRD` (`ord #62`).
+namespace win32_t3_print_img_1
+
+priv const MAX_CLUT_SAMPLES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MIN_PREVIEW_GRID: u64 = 16u64
+priv const MAX_PREVIEW_GRID: u64 = 33u64
+priv const PREVIEW_CLAMP_PROC: str = "{ dup 0 lt { pop 0 } if dup 1 gt { pop 1 } if } bind"
+
+priv struct EvalLut {
+    is_v4: bool
+    in_ch: u64
+    out_ch: u64
+    pcs: u32
+    legacy_lab: bool
+    matrix: [f64; 9]
+    bias: [f64; 3]
+    has_matrix: bool
+    a_curves: Vec<ToneCurve>
+    m_curves: Vec<ToneCurve>
+    b_curves: Vec<ToneCurve>
+    grid: Vec<u64>
+    stride: u64
+    lattice: Vec<u8>
+}
+
+priv fn prev_channel_count(space: u32) -> Option<u64> {
+    match space {
+        SPACE_GRAY => .Some(1u64)
+        SPACE_RGB => .Some(3u64)
+        SPACE_CMYK => .Some(4u64)
+        _ => .None
+    }
+}
+
+priv fn prev_media_white(tags: IccTags, data: [u8], intent: u64) -> Result<[f64; 3], u32> {
+    if intent != PS_INTENT_ABSOLUTE { return .Ok(D50_WHITE) }
+    let .Some(xyz) = icc_tags_xyz(tags, data, SIG_WTPT) else { return .Err(ERROR_INVALID_PROFILE) }
+    if !std.f64.is_finite(xyz[0u64]) || !std.f64.is_finite(xyz[1u64]) || !std.f64.is_finite(xyz[2u64])
+        || xyz[0u64] <= 0.0f64 || xyz[1u64] <= 0.0f64 || xyz[2u64] <= 0.0f64
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    .Ok([xyz[0u64] / xyz[1u64], 1.0f64, xyz[2u64] / xyz[1u64]])
+}
+
+priv fn prev_parse_1d_tables(
+    data: [u8],
+    start: u64,
+    channels: u64,
+    entries: u64,
+    stride: u64,
+) -> Vec<ToneCurve> {
+    let curves: Vec<ToneCurve> = Vec.with_capacity(channels)
+    let ch_bytes = entries * stride
+    for c in 0u64..channels {
+        let base = start + c * ch_bytes
+        let samples: Vec<f64> = Vec.with_capacity(entries)
+        for i in 0u64..entries {
+            let p = base + i * stride
+            let v: u16 = if stride == 1u64 {
+                data[p].to_u16() * 257u16
+            } else {
+                std.bytes.load_u16_be(data, p)
+            }
+            samples.push(v.to_f64() / 65535.0f64)
+        }
+        curves.push(.Lut(move samples))
+    }
+    curves
+}
+
+priv fn eval_lut_parse_legacy(
+    data: [u8],
+    in_ch: u64,
+    out_ch: u64,
+    is_b2a: bool,
+    pcs: u32,
+    stride: u64,
+) -> Result<EvalLut, u32> {
+    let header = if stride == 1u64 { 48u64 } else { 52u64 }
+    let in_count: u64 = 256u64
+    let out_count: u64 = 256u64
+    if stride == 2u64 {
+        let .Some(ic) = read_be_u16(data, 48u64) else { return .Err(ERROR_INVALID_PROFILE) }
+        let .Some(oc) = read_be_u16(data, 50u64) else { return .Err(ERROR_INVALID_PROFILE) }
+        in_count = ic.to_u64()
+        out_count = oc.to_u64()
+    }
+    if data.len() < header
+        || data[4u64] != 0u8 || data[5u64] != 0u8 || data[6u64] != 0u8 || data[7u64] != 0u8
+        || data[11u64] != 0u8
+        || data[8u64].to_u64() != in_ch || data[9u64].to_u64() != out_ch
+        || in_count < 2u64 || in_count > 4096u64
+        || out_count < 2u64 || out_count > 4096u64
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let grid_n = data[10u64].to_u64()
+    if grid_n < 2u64 { return .Err(ERROR_INVALID_PROFILE) }
+    let matrix = IDENTITY_MAT9
+    for i in 0u64..9u64 {
+        let .Some(raw) = read_be_i32(data, 12u64 + i * 4u64) else { return .Err(ERROR_INVALID_PROFILE) }
+        matrix[i] = raw.to_f64() / 65536.0f64
+    }
+    let input_is_xyz = is_b2a && pcs == SPACE_XYZ
+    if !input_is_xyz && !mat9_is_identity(matrix) { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(gp) = checked_pow64(grid_n, in_ch.to_u32()) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(samples) = checked_mul64(gp, out_ch) else { return .Err(ERROR_INVALID_PROFILE) }
+    if samples > MAX_CLUT_SAMPLES { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Some(clut_bytes) = checked_mul64(samples, stride) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(in_bytes) = checked_mul64(in_ch * in_count, stride) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(out_bytes) = checked_mul64(out_ch * out_count, stride) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(lattice_start) = checked_add64(header, in_bytes) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(lattice_end) = checked_add64(lattice_start, clut_bytes) else { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(table_end) = checked_add64(lattice_end, out_bytes) else { return .Err(ERROR_INVALID_PROFILE) }
+    if table_end > data.len() { return .Err(ERROR_INVALID_PROFILE) }
+    let in_curves = prev_parse_1d_tables(data, header, in_ch, in_count, stride)
+    let out_curves = prev_parse_1d_tables(data, lattice_end, out_ch, out_count, stride)
+    let (a_curves, b_curves) = if is_b2a { (move out_curves, move in_curves) } else { (move in_curves, move out_curves) }
+    let grid: Vec<u64> = Vec.with_capacity(in_ch)
+    for _ in 0u64..in_ch { grid.push(grid_n) }
+    .Ok(EvalLut {
+        is_v4: false
+        in_ch
+        out_ch
+        pcs
+        legacy_lab: stride == 2u64
+        matrix
+        bias: [0.0f64, 0.0f64, 0.0f64]
+        has_matrix: input_is_xyz && !mat9_is_identity(matrix)
+        a_curves: move a_curves
+        m_curves: []
+        b_curves: move b_curves
+        grid: move grid
+        stride
+        lattice: bytes_subvec(data, lattice_start, lattice_end)
+    })
+}
+
+priv fn eval_lut_parse_v4(
+    data: [u8],
+    in_ch: u64,
+    out_ch: u64,
+    is_b2a: bool,
+    pcs: u32,
+) -> Result<EvalLut, u32> {
+    if data.len() < 32u64 { return .Err(ERROR_INVALID_PROFILE) }
+    let sig = std.bytes.load_u32_be(data, 0u64)
+    if (sig == SIG_MBA) != is_b2a
+        || data[4u64] != 0u8 || data[5u64] != 0u8 || data[6u64] != 0u8 || data[7u64] != 0u8
+        || data[8u64].to_u64() != in_ch || data[9u64].to_u64() != out_ch
+        || data[10u64] != 0u8 || data[11u64] != 0u8
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let offsets: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..5u64 {
+        let o = std.bytes.load_u32_be(data, 12u64 + 4u64 * i).to_u64()
+        if o != 0u64 && (o < 32u64 || (o % 4u64) != 0u64 || o >= data.len()) {
+            return .Err(ERROR_INVALID_PROFILE)
+        }
+        offsets[i] = o
+    }
+    let b_off = offsets[0u64]
+    let mat_off = offsets[1u64]
+    let m_off = offsets[2u64]
+    let clut_off = offsets[3u64]
+    let a_off = offsets[4u64]
+    if b_off == 0u64
+        || (mat_off == 0u64) != (m_off == 0u64)
+        || (a_off == 0u64) != (clut_off == 0u64)
+        || ((in_ch != 3u64 || out_ch != 3u64) && clut_off == 0u64)
+        || (clut_off != 0u64 && (clut_off == a_off || clut_off == b_off || clut_off == m_off || clut_off == mat_off))
+        || (mat_off != 0u64 && (mat_off == a_off || mat_off == b_off || mat_off == m_off))
+    {
+        return .Err(ERROR_INVALID_PROFILE)
+    }
+    let matrix = IDENTITY_MAT9
+    let bias: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let m_curves: Vec<ToneCurve> = []
+    if mat_off != 0u64 {
+        let mend = ps_lut_block_end(offsets, mat_off, data.len())
+        if mend - mat_off < 48u64 { return .Err(ERROR_INVALID_PROFILE) }
+        for i in 0u64..9u64 {
+            matrix[i] = std.bytes.load_i32_be(data, mat_off + i * 4u64).to_f64() / 65536.0f64
+        }
+        for i in 0u64..3u64 {
+            bias[i] = std.bytes.load_i32_be(data, mat_off + 36u64 + i * 4u64).to_f64() / 65536.0f64
+        }
+        let cend = ps_lut_block_end(offsets, m_off, data.len())
+        m_curves = match ps_lut_v4_curves(data, m_off, cend, 3u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let bend = ps_lut_block_end(offsets, b_off, data.len())
+    let b_curves = match ps_lut_v4_curves(data, b_off, bend, 3u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let grid: Vec<u64> = []
+    let stride: u64 = 1u64
+    let lattice: Vec<u8> = []
+    let a_curves: Vec<ToneCurve> = []
+    if clut_off != 0u64 {
+        let tend = ps_lut_block_end(offsets, clut_off, data.len())
+        let tlen = tend - clut_off
+        if tlen < 20u64 { return .Err(ERROR_INVALID_PROFILE) }
+        for i in 0u64..in_ch {
+            if data[clut_off + i] < 2u8 { return .Err(ERROR_INVALID_PROFILE) }
+            grid.push(data[clut_off + i].to_u64())
+        }
+        for i in in_ch..16u64 {
+            if data[clut_off + i] != 0u8 { return .Err(ERROR_INVALID_PROFILE) }
+        }
+        let prec = data[clut_off + 16u64]
+        if (prec != 1u8 && prec != 2u8)
+            || data[clut_off + 17u64] != 0u8 || data[clut_off + 18u64] != 0u8 || data[clut_off + 19u64] != 0u8
+        {
+            return .Err(ERROR_INVALID_PROFILE)
+        }
+        stride = prec.to_u64()
+        let samples = out_ch
+        for i in 0u64..grid.len() {
+            let .Some(next) = checked_mul64(samples, grid[i]) else { return .Err(ERROR_INVALID_PROFILE) }
+            samples = next
+        }
+        if samples > MAX_CLUT_SAMPLES { return .Err(ERROR_NOT_SUPPORTED) }
+        let .Some(lbytes) = checked_mul64(samples, stride) else { return .Err(ERROR_INVALID_PROFILE) }
+        let .Some(end_rel) = checked_add64(20u64, lbytes) else { return .Err(ERROR_INVALID_PROFILE) }
+        if end_rel > tlen { return .Err(ERROR_INVALID_PROFILE) }
+        lattice = bytes_subvec(data, clut_off + 20u64, clut_off + end_rel)
+        let aend = ps_lut_block_end(offsets, a_off, data.len())
+        let ac_n = if is_b2a { out_ch } else { in_ch }
+        a_curves = match ps_lut_v4_curves(data, a_off, aend, ac_n) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(EvalLut {
+        is_v4: true
+        in_ch
+        out_ch
+        pcs
+        legacy_lab: false
+        matrix
+        bias
+        has_matrix: mat_off != 0u64
+        a_curves: move a_curves
+        m_curves: move m_curves
+        b_curves: move b_curves
+        grid: move grid
+        stride
+        lattice: move lattice
+    })
+}
+
+priv fn eval_lut_parse(
+    data: [u8],
+    in_ch: u64,
+    out_ch: u64,
+    is_b2a: bool,
+    pcs: u32,
+) -> Result<EvalLut, u32> {
+    if data.len() < 4u64 { return .Err(ERROR_NOT_SUPPORTED) }
+    let sig = std.bytes.load_u32_be(data, 0u64)
+    if sig == SIG_MAB || sig == SIG_MBA { return eval_lut_parse_v4(data, in_ch, out_ch, is_b2a, pcs) }
+    if sig == SIG_MFT1 { return eval_lut_parse_legacy(data, in_ch, out_ch, is_b2a, pcs, 1u64) }
+    if sig == SIG_MFT2 { return eval_lut_parse_legacy(data, in_ch, out_ch, is_b2a, pcs, 2u64) }
+    .Err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn eval_lut_grid_hint(lut: EvalLut) -> u64 {
+    let best: u64 = 2u64
+    for i in 0u64..lut.grid.len() {
+        if lut.grid[i] > best { best = lut.grid[i] }
+    }
+    best
+}
+
+priv fn eval_lut_sample(lut: EvalLut, flat_idx: u64) -> f64 {
+    let off = flat_idx * lut.stride
+    if lut.stride == 1u64 {
+        lut.lattice[off].to_f64() / 255.0f64
+    } else {
+        std.bytes.load_u16_be(lut.lattice.view_of(), off).to_f64() / 65535.0f64
+    }
+}
+
+priv fn eval_lut_clut(lut: EvalLut, input: [f64; 4]) -> [f64; 4] {
+    let dims = lut.grid.len()
+    let lo: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let hi: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let frac: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let strides: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let stride_acc = lut.out_ch
+    let d = dims
+    while d > 0u64 {
+        d -= 1u64
+        strides[d] = stride_acc
+        stride_acc *= lut.grid[d]
+        let max_idx = lut.grid[d] - 1u64
+        let pos = clamp_f64(input[d], 0.0f64, 1.0f64) * max_idx.to_f64()
+        let i0 = f64_to_u64_sat(std.f64.floor(pos))
+        if i0 > max_idx { i0 = max_idx }
+        let i1 = if i0 + 1u64 > max_idx { max_idx } else { i0 + 1u64 }
+        lo[d] = i0
+        hi[d] = i1
+        frac[d] = pos - i0.to_f64()
+    }
+    let out: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let corners = 1u64 << dims.to_u32()
+    for mask in 0u64..corners {
+        let weight = 1.0f64
+        let base: u64 = 0u64
+        for di in 0u64..dims {
+            if (mask & (1u64 << di.to_u32())) != 0u64 {
+                weight *= frac[di]
+                base += hi[di] * strides[di]
+            } else {
+                weight *= 1.0f64 - frac[di]
+                base += lo[di] * strides[di]
+            }
+        }
+        if weight == 0.0f64 { continue }
+        for c in 0u64..lut.out_ch {
+            out[c] += weight * eval_lut_sample(lut, base + c)
+        }
+    }
+    for c in 0u64..lut.out_ch {
+        out[c] = clamp_f64(out[c], 0.0f64, 1.0f64)
+    }
+    out
+}
+
+priv fn eval_lut_encode_pcs(lut: EvalLut, xyz: [f64; 3]) -> [f64; 3] {
+    if lut.pcs == SPACE_XYZ {
+        return [
+            clamp_f64(xyz[0u64] / XYZ_SCALE, 0.0f64, 1.0f64),
+            clamp_f64(xyz[1u64] / XYZ_SCALE, 0.0f64, 1.0f64),
+            clamp_f64(xyz[2u64] / XYZ_SCALE, 0.0f64, 1.0f64),
+        ]
+    }
+    let lab = xyz_d50_to_lab(xyz)
+    if lut.legacy_lab {
+        [
+            clamp_f64(lab[0u64] * 652.80f64 / 65535.0f64, 0.0f64, 1.0f64),
+            clamp_f64((lab[1u64] + 128.0f64) * 256.0f64 / 65535.0f64, 0.0f64, 1.0f64),
+            clamp_f64((lab[2u64] + 128.0f64) * 256.0f64 / 65535.0f64, 0.0f64, 1.0f64),
+        ]
+    } else {
+        [
+            clamp_f64(lab[0u64] / 100.0f64, 0.0f64, 1.0f64),
+            clamp_f64((lab[1u64] + 128.0f64) / 255.0f64, 0.0f64, 1.0f64),
+            clamp_f64((lab[2u64] + 128.0f64) / 255.0f64, 0.0f64, 1.0f64),
+        ]
+    }
+}
+
+priv fn eval_lut_decode_pcs(lut: EvalLut, enc: [f64; 3]) -> [f64; 3] {
+    if lut.pcs == SPACE_XYZ {
+        return [enc[0u64] * XYZ_SCALE, enc[1u64] * XYZ_SCALE, enc[2u64] * XYZ_SCALE]
+    }
+    if lut.legacy_lab {
+        let l = enc[0u64] * (65535.0f64 / 652.80f64)
+        let a = enc[1u64] * (65535.0f64 / 256.0f64) - 128.0f64
+        let b = enc[2u64] * (65535.0f64 / 256.0f64) - 128.0f64
+        lab_to_xyz_d50([l, a, b])
+    } else {
+        let l = enc[0u64] * 100.0f64
+        let a = enc[1u64] * 255.0f64 - 128.0f64
+        let b = enc[2u64] * 255.0f64 - 128.0f64
+        lab_to_xyz_d50([l, a, b])
+    }
+}
+
+priv fn eval_lut_b2a(lut: EvalLut, xyz: [f64; 3]) -> [f64; 4] {
+    let v3 = eval_lut_encode_pcs(lut, xyz)
+    if !lut.is_v4 {
+        if lut.has_matrix {
+            let m = mul_3x3_vec(lut.matrix, v3)
+            v3 = [clamp_f64(m[0u64], 0.0f64, 1.0f64), clamp_f64(m[1u64], 0.0f64, 1.0f64), clamp_f64(m[2u64], 0.0f64, 1.0f64)]
+        }
+        for i in 0u64..3u64 { v3[i] = tone_curve_eval(lut.b_curves[i], v3[i]) }
+        let out = eval_lut_clut(lut, [v3[0u64], v3[1u64], v3[2u64], 0.0f64])
+        for c in 0u64..lut.out_ch {
+            out[c] = clamp_f64(tone_curve_eval(lut.a_curves[c], out[c]), 0.0f64, 1.0f64)
+        }
+        return out
+    }
+    for i in 0u64..3u64 { v3[i] = tone_curve_eval(lut.b_curves[i], v3[i]) }
+    if lut.has_matrix {
+        let m = mul_3x3_vec(lut.matrix, v3)
+        for i in 0u64..3u64 {
+            v3[i] = tone_curve_eval(lut.m_curves[i], clamp_f64(m[i] + lut.bias[i], 0.0f64, 1.0f64))
+        }
+    }
+    let out = if lut.grid.len() > 0u64 {
+        let lo = eval_lut_clut(lut, [v3[0u64], v3[1u64], v3[2u64], 0.0f64])
+        for c in 0u64..lut.out_ch {
+            lo[c] = clamp_f64(tone_curve_eval(lut.a_curves[c], lo[c]), 0.0f64, 1.0f64)
+        }
+        lo
+    } else {
+        [v3[0u64], v3[1u64], v3[2u64], 0.0f64]
+    }
+    for c in 0u64..lut.out_ch { out[c] = clamp_f64(out[c], 0.0f64, 1.0f64) }
+    out
+}
+
+priv fn eval_lut_a2b(lut: EvalLut, dev: [f64; 4]) -> [f64; 3] {
+    if !lut.is_v4 {
+        let inp: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+        for c in 0u64..lut.in_ch { inp[c] = tone_curve_eval(lut.a_curves[c], dev[c]) }
+        let mid = eval_lut_clut(lut, inp)
+        let enc: [f64; 3] = [
+            tone_curve_eval(lut.b_curves[0u64], mid[0u64]),
+            tone_curve_eval(lut.b_curves[1u64], mid[1u64]),
+            tone_curve_eval(lut.b_curves[2u64], mid[2u64]),
+        ]
+        return eval_lut_decode_pcs(lut, enc)
+    }
+    let v3: [f64; 3] = if lut.grid.len() > 0u64 {
+        let inp: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+        for c in 0u64..lut.in_ch { inp[c] = tone_curve_eval(lut.a_curves[c], dev[c]) }
+        let mid = eval_lut_clut(lut, inp)
+        [mid[0u64], mid[1u64], mid[2u64]]
+    } else {
+        [dev[0u64], dev[1u64], dev[2u64]]
+    }
+    if lut.has_matrix {
+        for i in 0u64..3u64 { v3[i] = tone_curve_eval(lut.m_curves[i], v3[i]) }
+        let m = mul_3x3_vec(lut.matrix, v3)
+        for i in 0u64..3u64 { v3[i] = clamp_f64(m[i] + lut.bias[i], 0.0f64, 1.0f64) }
+    }
+    for i in 0u64..3u64 { v3[i] = tone_curve_eval(lut.b_curves[i], v3[i]) }
+    eval_lut_decode_pcs(lut, v3)
+}
+
+priv enum PcsMap {
+    Lut(EvalLut)
+    RgbMatrix(ParsedColorModel)
+    GrayTrc(ToneCurve)
+}
+
+priv fn parse_pcs_to_dev(tags: IccTags, data: [u8], intent: u64) -> Result<(PcsMap, u64, u64), u32> {
+    let pcs = tags.header.ph_connection_space
+    if pcs != SPACE_XYZ && pcs != SPACE_LAB { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(channels) = prev_channel_count(tags.header.ph_data_color_space) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let idx: u32 = if intent == PS_INTENT_ABSOLUTE { 1u32 } else { intent.to_u32() }
+    let raw: Option<Vec<u8>> = match icc_tags_get(tags, data, SIG_B2A0 + idx) {
+        .Some(t) => .Some(move t)
+        .None => icc_tags_get(tags, data, SIG_B2A0)
+    }
+    if raw is .Some(rl) {
+        let lut = match eval_lut_parse(rl.view_of(), 3u64, channels, true, pcs) {
+            .Ok(l) => move l
+            .Err(e) => return .Err(e)
+        }
+        let hint = eval_lut_grid_hint(lut)
+        return .Ok((.Lut(move lut), channels, hint))
+    }
+    if pcs != SPACE_XYZ { return .Err(ERROR_NOT_SUPPORTED) }
+    match tags.header.ph_data_color_space {
+        SPACE_RGB => {
+            let .Some(model) = icc_tags_rgb(tags, data) else { return .Err(ERROR_INVALID_PROFILE) }
+            .Ok((.RgbMatrix(move model), 3u64, 2u64))
+        }
+        SPACE_GRAY => {
+            let .Some(curve) = icc_tags_curve(tags, data, SIG_KTRC) else { return .Err(ERROR_INVALID_PROFILE) }
+            .Ok((.GrayTrc(move curve), 1u64, 2u64))
+        }
+        _ => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn parse_dev_to_pcs(tags: IccTags, data: [u8], intent: u64) -> Result<(PcsMap, u64), u32> {
+    let pcs = tags.header.ph_connection_space
+    if pcs != SPACE_XYZ && pcs != SPACE_LAB { return .Err(ERROR_INVALID_PROFILE) }
+    let .Some(channels) = prev_channel_count(tags.header.ph_data_color_space) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let idx: u32 = if intent == PS_INTENT_ABSOLUTE { 1u32 } else { intent.to_u32() }
+    let raw: Option<Vec<u8>> = match icc_tags_get(tags, data, SIG_A2B0 + idx) {
+        .Some(t) => .Some(move t)
+        .None => icc_tags_get(tags, data, SIG_A2B0)
+    }
+    if raw is .Some(rl) {
+        let lut = match eval_lut_parse(rl.view_of(), channels, 3u64, false, pcs) {
+            .Ok(l) => move l
+            .Err(e) => return .Err(e)
+        }
+        let hint = eval_lut_grid_hint(lut)
+        return .Ok((.Lut(move lut), hint))
+    }
+    if pcs != SPACE_XYZ { return .Err(ERROR_NOT_SUPPORTED) }
+    match tags.header.ph_data_color_space {
+        SPACE_RGB => {
+            let .Some(model) = icc_tags_rgb(tags, data) else { return .Err(ERROR_INVALID_PROFILE) }
+            .Ok((.RgbMatrix(move model), 2u64))
+        }
+        SPACE_GRAY => {
+            let .Some(curve) = icc_tags_curve(tags, data, SIG_KTRC) else { return .Err(ERROR_INVALID_PROFILE) }
+            .Ok((.GrayTrc(move curve), 2u64))
+        }
+        _ => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn eval_pcs_to_dev(m: PcsMap, xyz: [f64; 3]) -> [f64; 4] {
+    match m {
+        .Lut(lut) => eval_lut_b2a(lut, xyz)
+        .RgbMatrix(model) => {
+            let rgb = model_xyz_to_rgb(model, xyz)
+            [rgb[0u64], rgb[1u64], rgb[2u64], 0.0f64]
+        }
+        .GrayTrc(curve) => [clamp_f64(tone_curve_eval_inv(curve, clamp_f64(xyz[1u64], 0.0f64, 1.0f64)), 0.0f64, 1.0f64), 0.0f64, 0.0f64, 0.0f64]
+    }
+}
+
+priv fn eval_dev_to_pcs(m: PcsMap, dev: [f64; 4]) -> [f64; 3] {
+    match m {
+        .Lut(lut) => eval_lut_a2b(lut, dev)
+        .RgbMatrix(model) => model_rgb_to_xyz(model, [dev[0u64], dev[1u64], dev[2u64]])
+        .GrayTrc(curve) => {
+            let y = clamp_f64(tone_curve_eval(curve, dev[0u64]), 0.0f64, 1.0f64)
+            [D50_WHITE[0u64] * y, D50_WHITE[1u64] * y, D50_WHITE[2u64] * y]
+        }
+    }
+}
+
+priv fn build_preview_crd(
+    out_tags: IccTags,
+    out_data: [u8],
+    tgt_tags: IccTags,
+    tgt_data: [u8],
+    intent: u64,
+    use_binary: bool,
+) -> Result<Vec<u8>, u32> {
+    let (out_b2a, out_channels, out_grid) = match parse_pcs_to_dev(out_tags, out_data, intent) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let (tgt_b2a, _tgt_channels, tgt_grid_b2a) = match parse_pcs_to_dev(tgt_tags, tgt_data, intent) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let (tgt_a2b, tgt_grid_a2b) = match parse_dev_to_pcs(tgt_tags, tgt_data, intent) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out_white = match prev_media_white(out_tags, out_data, intent) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let tgt_white = match prev_media_white(tgt_tags, tgt_data, intent) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let grid = out_grid
+    if tgt_grid_b2a > grid { grid = tgt_grid_b2a }
+    if tgt_grid_a2b > grid { grid = tgt_grid_a2b }
+    if grid < MIN_PREVIEW_GRID { grid = MIN_PREVIEW_GRID }
+    if grid > MAX_PREVIEW_GRID { grid = MAX_PREVIEW_GRID }
+    let slice_bytes = grid * grid * out_channels
+    if slice_bytes > 65535u64 { return .Err(ERROR_NOT_SUPPORTED) }
+
+    let crd_white = out_white
+    let limits = ps_white_limits(crd_white)
+    let wv = ps_white_vec3(crd_white)
+    let ws = ps_array(wv.view_of())
+    let inv_v: Vec<f64> = Vec.with_capacity(9u64)
+    inv_v.push(1.0f64 / crd_white[0u64]); inv_v.push(0.0f64); inv_v.push(0.0f64)
+    inv_v.push(0.0f64); inv_v.push(1.0f64 / crd_white[1u64]); inv_v.push(0.0f64)
+    inv_v.push(0.0f64); inv_v.push(0.0f64); inv_v.push(1.0f64 / crd_white[2u64])
+    let inv_mat = ps_array(inv_v.view_of())
+    let iname = PS_INTENTS[intent]
+    let tpqr = ps_transform_pqr(intent)
+
+    let header = "\r\n%** CRD Begin \r\n<<\r\n/ColorRenderingType 1 \r\n/RenderingIntent $iname\r\n/WhitePoint $ws\r\n/RangePQR $limits\r\n/TransformPQR $tpqr\r\n/RangeLMN $limits\r\n/MatrixABC $inv_mat\r\n/RangeABC [0 1 0 1 0 1]\r\n/EncodeABC [$PREVIEW_CLAMP_PROC $PREVIEW_CLAMP_PROC $PREVIEW_CLAMP_PROC]\r\n/RenderTable [$grid $grid $grid\r\n["
+    let ps = std.bytes.of_str(header)
+    let denom = (grid - 1u64).to_f64()
+    let hex_digits = "0123456789ABCDEF"
+    let slice_buf: Vec<u8> = Vec.with_capacity(slice_bytes)
+    for _ in 0u64..slice_bytes { slice_buf.push(0u8) }
+
+    for i in 0u64..grid {
+        let a = i.to_f64() / denom
+        let pos: u64 = 0u64
+        for j in 0u64..grid {
+            let b = j.to_f64() / denom
+            for k in 0u64..grid {
+                let c = k.to_f64() / denom
+                let xyz_in: [f64; 3] = [a * crd_white[0u64], b * crd_white[1u64], c * crd_white[2u64]]
+                let xyz_for_tgt: [f64; 3] = if intent == PS_INTENT_ABSOLUTE {
+                    [
+                        xyz_in[0u64] * (D50_WHITE[0u64] / tgt_white[0u64]),
+                        xyz_in[1u64] * (D50_WHITE[1u64] / tgt_white[1u64]),
+                        xyz_in[2u64] * (D50_WHITE[2u64] / tgt_white[2u64]),
+                    ]
+                } else {
+                    xyz_in
+                }
+                let dev2 = eval_pcs_to_dev(tgt_b2a, xyz_for_tgt)
+                let xyz_sim = eval_dev_to_pcs(tgt_a2b, dev2)
+                let xyz_for_out: [f64; 3] = if intent == PS_INTENT_ABSOLUTE {
+                    [
+                        xyz_sim[0u64] * (tgt_white[0u64] / out_white[0u64]),
+                        xyz_sim[1u64] * (tgt_white[1u64] / out_white[1u64]),
+                        xyz_sim[2u64] * (tgt_white[2u64] / out_white[2u64]),
+                    ]
+                } else {
+                    xyz_sim
+                }
+                let dev1 = eval_pcs_to_dev(out_b2a, xyz_for_out)
+                for ch in 0u64..out_channels {
+                    slice_buf[pos] = quant_u8(dev1[ch])
+                    pos += 1u64
+                }
+            }
+        }
+        ps.push(13u8); ps.push(10u8)
+        if use_binary {
+            ps.push(0x8Fu8)
+            ps.push(((slice_bytes >> 8) & 0xFFu64).to_u8())
+            ps.push((slice_bytes & 0xFFu64).to_u8())
+            for s_i in 0u64..slice_bytes { ps.push(slice_buf[s_i]) }
+        } else {
+            ps.push(60u8) // '<'
+            let line_len: u64 = 1u64
+            for s_i in 0u64..slice_bytes {
+                let bv = slice_buf[s_i]
+                ps.push(hex_digits.byte((bv >> 4).to_u64()))
+                ps.push(hex_digits.byte((bv & 0x0Fu8).to_u64()))
+                line_len += 2u64
+                if line_len > 240u64 {
+                    ps.push(13u8); ps.push(10u8)
+                    line_len = 0u64
+                }
+            }
+            ps.push(62u8) // '>'
+        }
+    }
+    let tail = "\r\n] $out_channels"
+    for _ in 0u64..out_channels {
+        tail.push(" ")
+        tail.push(PREVIEW_CLAMP_PROC)
+    }
+    tail.push("\r\n]>>\r\n%** CRD End ")
+    let tb = std.bytes.of_str(tail)
+    for i in 0u64..tb.len() { ps.push(tb[i]) }
+    .Ok(move ps)
+}
+
+priv fn op_internal_get_ps2_preview_crd(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let out_prof_va = a.rcx
+    let tgt_prof_va = a.rdx
+    let intent = a.u32(2u64)
+    let buf_va = a.r9
+    let size_va = a.arg(4u64)
+    let binary_va = a.arg(5u64)
+    if out_prof_va == 0u64 || tgt_prof_va == 0u64 || intent >= 4u32
+        || !valid_range(size_va, 4u64, true)
+        || !valid_range(binary_va, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let out_bytes = match read_raw_icc_snapshot(out_prof_va) {
+        .Ok(b) => move b
+        .Err(err) => return fail_bool(err)
+    }
+    let tgt_bytes = match read_raw_icc_snapshot(tgt_prof_va) {
+        .Ok(b) => move b
+        .Err(err) => return fail_bool(err)
+    }
+    let .Some(out_tags) = icc_tags_parse(out_bytes.view_of()) else { return fail_bool(ERROR_INVALID_PROFILE) }
+    let .Some(tgt_tags) = icc_tags_parse(tgt_bytes.view_of()) else { return fail_bool(ERROR_INVALID_PROFILE) }
+    let use_binary = port_guest_mem.GuestMemSys.rd_u32(binary_va) != 0u32
+    let crd = match build_preview_crd(out_tags, out_bytes.view_of(), tgt_tags, tgt_bytes.view_of(), intent.to_u64(), use_binary) {
+        .Ok(b) => move b
+        .Err(err) => return fail_bool(err)
+    }
+    if crd.len() > std.u32.MAX.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let required = crd.len().to_u32()
+    if buf_va != 0u64 {
+        let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+        if cap < required {
+            let _ = guest_wr_u32(size_va, required)
+            return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if !guest_buffer_ok(buf_va, crd.len(), true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+        guest_write_bytes(buf_va, crd.view_of())
+    }
+    let _ = guest_wr_u32(size_va, required)
+    let _ = guest_wr_u32(binary_va, if use_binary { 1u32 } else { 0u32 })
+    TRUE_VAL
+}

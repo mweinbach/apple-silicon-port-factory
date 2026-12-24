@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/compstui.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/compstui/).
+// Copyright 2006 Detlef Riekenberg.
+
+/// `compstui.dll`: Common Property Sheet User Interface (`CommonPropertySheetUIA`,
+/// `CommonPropertySheetUIW`, `GetCPSUIUserData`, `SetCPSUIUserData`) and the
+/// internal `pfnComPropSheet` callback dispatched via `CB_CPSUI_SLOT`.
+namespace win32_t3_print_img_1
+
+priv const PROPSHEETUI_REASON_INIT: u16 = 0u16
+priv const PROPSHEETUI_REASON_GET_INFO_HEADER: u16 = 1u16
+priv const PROPSHEETUI_REASON_DESTROY: u16 = 2u16
+priv const PROPSHEETUI_REASON_BEFORE_INIT: u16 = 5u16
+
+priv const PROPSHEETUI_INFO_VERSION: u16 = 0x0100u16
+priv const PSUIINFO_UNICODE: u16 = 0x0001u16
+priv const PROPSHEETUI_INFO_SIZE: u16 = 48u16
+priv const PROPSHEETUI_INFO_HEADER_SIZE: u16 = 40u16
+
+priv const CPSFUNC_ADD_HPROPSHEETPAGE: u32 = 0u32
+priv const CPSFUNC_ADD_PROPSHEETPAGEW: u32 = 1u32
+priv const CPSFUNC_ADD_PFNPROPSHEETUIA: u32 = 4u32
+priv const CPSFUNC_ADD_PFNPROPSHEETUIW: u32 = 5u32
+priv const CPSFUNC_DELETE_HCOMPROPSHEET: u32 = 6u32
+priv const CPSFUNC_SET_HSTARTPAGE: u32 = 7u32
+priv const CPSFUNC_GET_PAGECOUNT: u32 = 8u32
+priv const CPSFUNC_SET_RESULT: u32 = 9u32
+priv const CPSFUNC_GET_HPSUIPAGES: u32 = 10u32
+priv const CPSFUNC_LOAD_CPSUI_STRINGA: u32 = 11u32
+priv const CPSFUNC_LOAD_CPSUI_STRINGW: u32 = 12u32
+priv const CPSFUNC_ADD_PROPSHEETPAGEA: u32 = 15u32
+priv const CPSFUNC_SET_DATABLOCK: u32 = 21u32
+priv const CPSFUNC_QUERY_DATABLOCK: u32 = 22u32
+
+priv const CPSUI_CANCEL: i32 = 0i32
+priv const CPSUI_OK: i32 = 1i32
+priv const ERR_CPSUI_GETLASTERROR: i32 = -1i32
+priv const ERR_CPSUI_NO_PROPSHEETPAGE: i32 = -8i32
+
+priv const CPS_HANDLE_FIRST: u32 = 0x4344_0001u32
+
+@derive(Copy, Eq)
+priv struct CpsChildFunc {
+    handle: u64
+    func_va: u64
+    lparam: u64
+    unicode: bool
+    user_data: u64
+    result: u64
+}
+
+priv struct CpsPropSheet {
+    pages: Vec<u64>
+    funcs: Vec<CpsChildFunc>
+    start_page: u64
+    result: u64
+    datablocks: Map<u32, Vec<u8>>
+}
+
+@derive(Copy, Eq)
+priv struct CpsInfoBuf {
+    version: u16
+    flags: u16
+    reason: u16
+    hcps: u64
+    pfn: u64
+    lparam_init: u64
+    user_data: u64
+    result: u64
+}
+
+priv fn cps_alloc_id(mut state: PrintImgState) -> u64 {
+    let id = state.cps_next_id
+    let next = wrap_add32(id, 1u32)
+    state.cps_next_id = if next < CPS_HANDLE_FIRST { CPS_HANDLE_FIRST } else { next }
+    id.to_u64()
+}
+
+priv fn cpsui_string(id: u32) -> Option<str> {
+    match id {
+        64700u32 => .Some("Setup")
+        64713u32 => .Some("Properties")
+        64714u32 => .Some("Default Document")
+        64715u32 => .Some("Document")
+        64717u32 => .Some("Printer")
+        64721u32 => .Some("Options")
+        64722u32 => .Some("Advanced")
+        64732u32 => .Some("Default")
+        64738u32 => .Some("Orientation")
+        64739u32 => .Some("Scaling")
+        64740u32 => .Some("Copies")
+        64743u32 => .Some("Resolution")
+        64745u32 => .Some("Duplex")
+        64753u32 => .Some("Portrait")
+        64754u32 => .Some("Landscape")
+        64756u32 => .Some("Collate")
+        64764u32 => .Some("Color")
+        64766u32 => .Some("Monochrome")
+        _ => .None
+    }
+}
+
+priv fn cps_write_info(va: u64, info: CpsInfoBuf) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va + 0u64, PROPSHEETUI_INFO_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(va + 2u64, info.version)
+    port_guest_mem.GuestMemSys.wr_u16(va + 4u64, info.flags)
+    port_guest_mem.GuestMemSys.wr_u16(va + 6u64, info.reason)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, info.hcps)
+    port_guest_mem.GuestMemSys.wr_u64(va + 16u64, info.pfn)
+    port_guest_mem.GuestMemSys.wr_u64(va + 24u64, info.lparam_init)
+    port_guest_mem.GuestMemSys.wr_u64(va + 32u64, info.user_data)
+    port_guest_mem.GuestMemSys.wr_u64(va + 40u64, info.result)
+}
+
+priv fn cps_invoke_pfn(
+    mut state: PrintImgState,
+    func_va: u64,
+    info: CpsInfoBuf,
+    lparam: u64,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if func_va == 0u64 {
+        return (0i32, info.user_data, info.result)
+    }
+    let va = priv_alloc_zero(mut state, 48u64)
+    if va == 0u64 {
+        return (0i32, info.user_data, info.result)
+    }
+    cps_write_info(va, info)
+    let args: Vec<u64> = [va, lparam]
+    let raw = PrintImgHost.call_guest(func_va, args.view_of()) ?? 0u64
+    let ud = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+    let res = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+    priv_free(mut state, va)
+    (low_u32(raw).cast_signed(), ud, res)
+}
+
+/// Internal `pfnComPropSheet` callback dispatched via `CALLBACK_BASE + 0`.
+priv fn cps_callback(
+    mut state: PrintImgState,
+    hcps: u64,
+    func: u32,
+    lparam1: u64,
+    lparam2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    match func {
+        CPSFUNC_ADD_HPROPSHEETPAGE | CPSFUNC_ADD_PROPSHEETPAGEA | CPSFUNC_ADD_PROPSHEETPAGEW => {
+            if lparam1 == 0u64 { return 0u64 }
+            if func != CPSFUNC_ADD_HPROPSHEETPAGE {
+                let .Some(dw_size) = guest_rd_u32(lparam1) else { return 0u64 }
+                if dw_size < 40u32 { return 0u64 }
+            }
+            let .Some(sheet) = state.cps_sheets.remove(hcps) else { return 0u64 }
+            if sheet.pages.len() >= 100u64 {
+                state.cps_sheets.insert(hcps, move sheet)
+                return 0u64
+            }
+            let page_id = cps_alloc_id(mut state)
+            state.cps_pages.insert(page_id, lparam1)
+            sheet.pages.push(page_id)
+            state.cps_sheets.insert(hcps, move sheet)
+            page_id
+        }
+        CPSFUNC_ADD_PFNPROPSHEETUIA | CPSFUNC_ADD_PFNPROPSHEETUIW => {
+            if lparam1 == 0u64 || !state.cps_sheets.contains(hcps) { return 0u64 }
+            let unicode = func == CPSFUNC_ADD_PFNPROPSHEETUIW
+            let func_id = cps_alloc_id(mut state)
+            state.cps_funcs.insert(func_id, hcps)
+            let base = CpsInfoBuf {
+                version: PROPSHEETUI_INFO_VERSION
+                flags: if unicode { PSUIINFO_UNICODE } else { 0u16 }
+                reason: PROPSHEETUI_REASON_INIT
+                hcps
+                pfn: callback_token(CB_CPSUI_SLOT)
+                lparam_init: lparam2
+                user_data: 0u64
+                result: 0u64
+            }
+            let (lret, ud, res) = cps_invoke_pfn(mut state, lparam1, base, lparam2)
+            if lret <= 0i32 {
+                let _ = state.cps_funcs.remove(func_id)
+                let dinfo = CpsInfoBuf {
+                    version: base.version
+                    flags: base.flags
+                    reason: PROPSHEETUI_REASON_DESTROY
+                    hcps
+                    pfn: base.pfn
+                    lparam_init: lparam2
+                    user_data: ud
+                    result: res
+                }
+                let _ = cps_invoke_pfn(mut state, lparam1, dinfo, 0u64)
+                return 0u64
+            }
+            if state.cps_sheets.remove(hcps) is .Some(sheet) {
+                sheet.funcs.push(CpsChildFunc {
+                    handle: func_id
+                    func_va: lparam1
+                    lparam: lparam2
+                    unicode
+                    user_data: ud
+                    result: res
+                })
+                state.cps_sheets.insert(hcps, move sheet)
+                func_id
+            } else {
+                let _ = state.cps_funcs.remove(func_id)
+                0u64
+            }
+        }
+        CPSFUNC_DELETE_HCOMPROPSHEET => {
+            let .Some(sheet) = state.cps_sheets.remove(hcps) else { return 0u64 }
+            let before = sheet.pages.len()
+            sheet.pages.retain { p => p != lparam1 }
+            let removed = sheet.pages.len() != before
+            state.cps_sheets.insert(hcps, move sheet)
+            if removed {
+                let _ = state.cps_pages.remove(lparam1)
+                1u64
+            } else {
+                0u64
+            }
+        }
+        CPSFUNC_SET_HSTARTPAGE => {
+            let .Some(sheet) = state.cps_sheets.remove(hcps) else { return 0u64 }
+            sheet.start_page = lparam1
+            state.cps_sheets.insert(hcps, move sheet)
+            1u64
+        }
+        CPSFUNC_GET_PAGECOUNT => {
+            if state.cps_sheets.get_view(hcps) is .Some(sheet) {
+                sheet.pages.len()
+            } else {
+                0u64
+            }
+        }
+        CPSFUNC_SET_RESULT => {
+            let .Some(sheet) = state.cps_sheets.remove(hcps) else { return 0u64 }
+            sheet.result = lparam2
+            state.cps_sheets.insert(hcps, move sheet)
+            1u64
+        }
+        CPSFUNC_GET_HPSUIPAGES => {
+            let .Some(sheet) = state.cps_sheets.get_view(hcps) else { return 0u64 }
+            let total = sheet.pages.len()
+            let lp2_signed = lparam2.cast_signed()
+            if lparam1 == 0u64 || lp2_signed <= 0i64 {
+                return total
+            }
+            let cap = if lparam2 < total { lparam2 } else { total }
+            for i in 0u64..cap {
+                let pid = sheet.pages[i]
+                let h = state.cps_pages.lookup(pid) ?? pid
+                let _ = guest_wr_u64(lparam1 + i * 8u64, h)
+            }
+            cap
+        }
+        CPSFUNC_LOAD_CPSUI_STRINGW | CPSFUNC_LOAD_CPSUI_STRINGA => {
+            if lparam1 == 0u64 { return 0u64 }
+            let packed = low_u32(lparam2)
+            let cap = (packed & 0xFFFFu32).to_u64()
+            let str_id = (packed >> 16) & 0xFFFFu32
+            if cap == 0u64 || str_id == 0u32 { return 0u64 }
+            let .Some(s) = cpsui_string(str_id) else { return 0u64 }
+            if func == CPSFUNC_LOAD_CPSUI_STRINGW {
+                write_wide_z(lparam1, cap, s)
+            } else {
+                write_ansi_z(lparam1, cap, s)
+            }
+        }
+        CPSFUNC_SET_DATABLOCK => {
+            if lparam1 == 0u64 || lparam2 == 0u64 { return 0u64 }
+            let .Some(cb) = guest_rd_u32(lparam1) else { return 0u64 }
+            let .Some(pb) = guest_rd_u64(lparam1 + 8u64) else { return 0u64 }
+            let id = low_u32(lparam2)
+            if cb == 0u32 || pb == 0u64 || !valid_range(pb, cb.to_u64(), false) { return 0u64 }
+            let data = guest_read_bytes(pb, cb.to_u64())
+            let .Some(sheet) = state.cps_sheets.remove(hcps) else { return 0u64 }
+            sheet.datablocks.insert(id, move data)
+            state.cps_sheets.insert(hcps, move sheet)
+            1u64
+        }
+        CPSFUNC_QUERY_DATABLOCK => {
+            if lparam1 == 0u64 || lparam2 == 0u64 { return 0u64 }
+            let .Some(cap32) = guest_rd_u32(lparam1) else { return 0u64 }
+            let .Some(pb) = guest_rd_u64(lparam1 + 8u64) else { return 0u64 }
+            if pb == 0u64 { return 0u64 }
+            let id = low_u32(lparam2)
+            let .Some(sheet) = state.cps_sheets.get_view(hcps) else { return 0u64 }
+            let .Some(data) = sheet.datablocks.get_view(id) else { return 0u64 }
+            let cap = cap32.to_u64()
+            let n = if cap < data.len() { cap } else { data.len() }
+            if n > 0u64 {
+                if !valid_range(pb, n, true) { return 0u64 }
+                for i in 0u64..n {
+                    port_guest_mem.GuestMemSys.wr_u8(pb + i, data[i])
+                }
+            }
+            n
+        }
+        _ => 0u64
+    }
+}
+
+priv fn run_common_propsheet_ui(
+    mut state: PrintImgState,
+    hwnd: u64,
+    callback: u64,
+    lparam: u64,
+    res_va: u64,
+    unicode: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if callback == 0u64 {
+        set_last_error(0u32)
+        return ERR_CPSUI_GETLASTERROR
+    }
+    let sheet_id = cps_alloc_id(mut state)
+    state.cps_sheets.insert(sheet_id, CpsPropSheet {
+        pages: []
+        funcs: []
+        start_page: 0u64
+        result: 0u64
+        datablocks: Map.new()
+    })
+
+    let info = CpsInfoBuf {
+        version: 0u16
+        flags: 0u16
+        reason: PROPSHEETUI_REASON_BEFORE_INIT
+        hcps: 0u64
+        pfn: 0u64
+        lparam_init: lparam
+        user_data: 0u64
+        result: 0u64
+    }
+    let _ = cps_invoke_pfn(mut state, callback, info, lparam)
+
+    info.version = PROPSHEETUI_INFO_VERSION
+    info.flags = if unicode { PSUIINFO_UNICODE } else { 0u16 }
+    info.hcps = sheet_id
+    info.pfn = callback_token(CB_CPSUI_SLOT)
+    info.reason = PROPSHEETUI_REASON_INIT
+    let (init_ret, ud1, res1) = cps_invoke_pfn(mut state, callback, info, lparam)
+    info.user_data = ud1
+    info.result = res1
+
+    let final_ret: i32 = ERR_CPSUI_GETLASTERROR
+    if init_ret > 0i32 {
+        let hdr_va = priv_alloc_zero(mut state, 40u64)
+        if hdr_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u16(hdr_va, PROPSHEETUI_INFO_HEADER_SIZE)
+            port_guest_mem.GuestMemSys.wr_u64(hdr_va + 16u64, hwnd)
+            info.reason = PROPSHEETUI_REASON_GET_INFO_HEADER
+            let (hdr_ret, ud2, res2) = cps_invoke_pfn(mut state, callback, info, hdr_va)
+            priv_free(mut state, hdr_va)
+            info.user_data = ud2
+            info.result = res2
+            if hdr_ret > 0i32 {
+                let page_cnt: u64 = if state.cps_sheets.get_view(sheet_id) is .Some(ps) {
+                    ps.pages.len()
+                } else {
+                    0u64
+                }
+                final_ret = if page_cnt == 0u64 { ERR_CPSUI_NO_PROPSHEETPAGE } else { CPSUI_OK }
+            }
+        }
+    }
+
+    let child_funcs: Vec<CpsChildFunc> = []
+    let pages: Vec<u64> = []
+    let sheet_result: u64 = 0u64
+    if state.cps_sheets.remove(sheet_id) is .Some(ps) {
+        child_funcs = move ps.funcs
+        pages = move ps.pages
+        sheet_result = ps.result
+    }
+
+    let destroy_lparam: u64 = if final_ret <= 0i32 { 0u64 } else { 0x100u64 }
+    info.reason = PROPSHEETUI_REASON_DESTROY
+    for i in 0u64..child_funcs.len() {
+        let ch = child_funcs[i]
+        let dinfo = CpsInfoBuf {
+            version: info.version
+            flags: if ch.unicode { PSUIINFO_UNICODE } else { 0u16 }
+            reason: PROPSHEETUI_REASON_DESTROY
+            hcps: sheet_id
+            pfn: info.pfn
+            lparam_init: ch.lparam
+            user_data: ch.user_data
+            result: ch.result
+        }
+        let _ = cps_invoke_pfn(mut state, ch.func_va, dinfo, destroy_lparam)
+        let _ = state.cps_funcs.remove(ch.handle)
+    }
+
+    if sheet_result != 0u64 {
+        info.result = sheet_result
+    }
+    let (_, _, final_user_res) = cps_invoke_pfn(mut state, callback, info, destroy_lparam)
+
+    for i in 0u64..pages.len() {
+        let _ = state.cps_pages.remove(pages[i])
+    }
+    if res_va != 0u64 {
+        let _ = guest_wr_u32(res_va, low_u32(final_user_res))
+    }
+    final_ret
+}
+
+priv fn op_common_property_sheet_ui_a(
+    mut state: PrintImgState,
+    hwnd: u64,
+    callback: u64,
+    lparam: u64,
+    res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    if callback == 0u64 { return CPSUI_CANCEL }
+    run_common_propsheet_ui(mut state, hwnd, callback, lparam, res_va, false)
+}
+
+priv fn op_common_property_sheet_ui_w(
+    mut state: PrintImgState,
+    hwnd: u64,
+    callback: u64,
+    lparam: u64,
+    res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+    run_common_propsheet_ui(mut state, hwnd, callback, lparam, res_va, true)
+}
+
+priv fn op_get_cpsui_user_data(state: PrintImgState, hdlg: u64) -> u64 {
+    state.cps_user_data.lookup(hdlg) ?? 0u64
+}
+
+priv fn op_set_cpsui_user_data(mut state: PrintImgState, hdlg: u64, user_data: u64) -> i32 {
+    if hdlg == 0u64 { return FALSE_VAL }
+    state.cps_user_data.insert(hdlg, user_data)
+    TRUE_VAL
+}

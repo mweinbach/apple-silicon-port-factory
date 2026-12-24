@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{compstui,icmui,localspl,mscms,printui,
+// prntvpt,spoolss,sti,windowscodecsext,xpsprint,xpssvcs}.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/*).
+// Copyright (C) 2002-2026 the Wine project authors.
+
+/// Caller-owned package state (`PrintImgState`) with idempotent `destroy()` /
+/// `destroy_with_host()`, zero global/TLS slots, sealed `PROT_READ` COM vtable
+/// and `MONITOREX` page (`SealedTables`), `data_exports()`, private allocator
+/// fallback release hooks, and cross-slice `mscms` helpers for `port-runner`.
+namespace win32_t3_print_img_1
+
+@derive(Copy)
+priv struct SealedTables {
+    initialized: bool
+    sti_main: u64
+    sti_unk: u64
+    sti_cf: u64
+    xps_job: u64
+    xps_stream: u64
+    xps_target: u64
+    local_monitor_ex: u64
+}
+
+priv fn empty_tables() -> SealedTables {
+    SealedTables {
+        initialized: false
+        sti_main: 0u64
+        sti_unk: 0u64
+        sti_cf: 0u64
+        xps_job: 0u64
+        xps_stream: 0u64
+        xps_target: 0u64
+        local_monitor_ex: 0u64
+    }
+}
+
+/// Caller-owned state for `win32_t3_print_img_1` (slot `0x91`).
+/// Holds all per-DLL handles, COM objects, color profiles/transforms, WCS
+/// settings, per-thread `ColorCpl` depths (keyed by `port_guest_mem.thr_self_id()`),
+/// lazy private `GuestHeap`, and the sealed `PROT_READ` vtable/`MONITOREX` page.
+pub struct PrintImgState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv tables: SealedTables
+    priv heap_ptrs: Set<u64>
+    priv global_ptrs: Set<u64>
+    priv task_ptrs: Set<u64>
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // compstui.dll
+    priv cps_next_id: u32
+    priv cps_sheets: Map<u64, CpsPropSheet>
+    priv cps_pages: Map<u64, u64>
+    priv cps_funcs: Map<u64, u64>
+    priv cps_user_data: Map<u64, u64>
+
+    // localspl.dll
+    priv lmon_next_id: u32
+    priv lmon_ports: Map<u64, LocalMonPort>
+    priv lmon_xcvs: Map<u64, LocalMonXcv>
+
+    // prntvpt.dll
+    priv pt_next_id: u32
+    priv pt_providers: Map<u64, PtProviderEntry>
+
+    // spoolss.dll
+    priv router_init: bool
+
+    // sti.dll
+    priv sti_objs: Map<u64, StiObjEntry>
+    priv sti_cfs: Map<u64, u32>
+    priv sti_live_objects: u32
+    priv sti_server_locks: u32
+
+    // xpsprint.dll
+    priv xps_next_job_key: u64
+    priv xps_jobs: Map<u64, XpsSharedJob>
+    priv xps_job_objs: Map<u64, XpsJobObj>
+    priv xps_stream_objs: Map<u64, XpsStreamObj>
+    priv xps_target_objs: Map<u64, XpsTargetObj>
+
+    // mscms.dll
+    priv mscms: MscmsState
+}
+
+/// Construct a fresh, infallible `PrintImgState` (allocates lazily).
+pub fn PrintImgState.new() -> PrintImgState {
+    PrintImgState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `PrintImgState` bound to custom `(base, stride)`.
+pub fn PrintImgState.with_dispatch_base(base: u64, stride: u64) -> PrintImgState {
+    PrintImgState {
+        heaps: []
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        tables: empty_tables()
+        heap_ptrs: Set.new()
+        global_ptrs: Set.new()
+        task_ptrs: Set.new()
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        cps_next_id: 0x4344_0001u32
+        cps_sheets: Map.new()
+        cps_pages: Map.new()
+        cps_funcs: Map.new()
+        cps_user_data: Map.new()
+        lmon_next_id: 0x4C4D_0001u32
+        lmon_ports: Map.new()
+        lmon_xcvs: Map.new()
+        pt_next_id: 0x5054_0001u32
+        pt_providers: Map.new()
+        router_init: false
+        sti_objs: Map.new()
+        sti_cfs: Map.new()
+        sti_live_objects: 0u32
+        sti_server_locks: 0u32
+        xps_next_job_key: 1u64
+        xps_jobs: Map.new()
+        xps_job_objs: Map.new()
+        xps_stream_objs: Map.new()
+        xps_target_objs: Map.new()
+        mscms: mscms_state_new()
+    }
+}
+
+/// Package-level constructor alias for `PrintImgState.new()`.
+pub fn new() -> PrintImgState {
+    PrintImgState.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn PrintImgState.is_destroyed(state: PrintImgState) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `PrintImgHost.Unavailable` layer.
+pub fn PrintImgState.destroy(mut state: PrintImgState) needs { port_guest_mem.GuestMemSys } {
+    provide { PrintImgHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently close live spooler/provider printer handles, unmap the sealed
+/// `PROT_READ` vtable/`MONITOREX` page, clear all tables, and destroy the lazy
+/// private `GuestHeap`. Does not re-enter guest callbacks during teardown.
+pub fn PrintImgState.destroy_with_host(mut state: PrintImgState) needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    // Close open prntvpt provider printer handles.
+    let pt_handles: Vec<u64> = []
+    let pt_keys = state.pt_providers.keys_view()
+    for i in 0u64..pt_keys.len() {
+        let k = pt_keys[i]
+        if state.pt_providers.get_view(k) is .Some(entry) {
+            if entry.hprn != 0u64 {
+                pt_handles.push(entry.hprn)
+            }
+        }
+    }
+    state.pt_providers.clear()
+    for h in pt_handles {
+        let a: [u64; 1] = [h]
+        let _ = PrintImgHost.winspool_call(.ClosePrinter, a)
+    }
+
+    // Close open xpsprint shared job printer handles.
+    let xps_handles: Vec<u64> = []
+    let xps_keys = state.xps_jobs.keys_view()
+    for i in 0u64..xps_keys.len() {
+        let k = xps_keys[i]
+        if state.xps_jobs.get_view(k) is .Some(job) {
+            if job.printer_handle != 0u64 {
+                xps_handles.push(job.printer_handle)
+            }
+        }
+    }
+    state.xps_jobs.clear()
+    state.xps_job_objs.clear()
+    state.xps_stream_objs.clear()
+    state.xps_target_objs.clear()
+    for h in xps_handles {
+        let a: [u64; 1] = [h]
+        let _ = PrintImgHost.winspool_call(.EndDocPrinter, a)
+        let _ = PrintImgHost.winspool_call(.ClosePrinter, a)
+    }
+
+    state.cps_sheets.clear()
+    state.cps_pages.clear()
+    state.cps_funcs.clear()
+    state.cps_user_data.clear()
+    state.lmon_ports.clear()
+    state.lmon_xcvs.clear()
+    state.router_init = false
+    state.sti_objs.clear()
+    state.sti_cfs.clear()
+    state.sti_live_objects = 0u32
+    state.sti_server_locks = 0u32
+    state.mscms = mscms_state_new()
+    state.heap_ptrs.clear()
+    state.global_ptrs.clear()
+    state.task_ptrs.clear()
+    state.tables = empty_tables()
+
+    if state.vtbl_page_va != 0u64 {
+        let p = state.vtbl_page_va
+        let len = state.vtbl_page_len
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Global `DataPtr` exports published by this package (always empty).
+pub fn data_exports(_state: PrintImgState) -> Vec<PrintImgDataExport> {
+    []
+}
+
+/// Free a pointer allocated from the private `GuestHeap` fallback when
+/// `PrintImgHost.heap_alloc` returned `.Unavailable`. Returns `true` if owned.
+pub fn try_free_heap_alloc(mut state: PrintImgState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.heap_ptrs.remove(ptr) {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a pointer allocated from the private `GuestHeap` fallback when
+/// `PrintImgHost.global_alloc_zero` returned `.Unavailable`.
+pub fn try_free_global_alloc(mut state: PrintImgState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.global_ptrs.remove(ptr) {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a pointer allocated from the private `GuestHeap` fallback when
+/// `PrintImgHost.co_task_mem_alloc` returned `.Unavailable`.
+pub fn try_free_task_alloc(mut state: PrintImgState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr) {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice `mscms` helpers (for `win32-gdi32-b`, `win32-win32u-c`,
+// `win32-gdiplus-b`, and `win32-d2d1-ext` wiring via `port-runner`)
+// ---------------------------------------------------------------------------
+
+/// Build and return the built-in IEC 61966-2-1 sRGB ICC v2.1 profile bytes.
+pub fn mscms_builtin_srgb_icc() -> Vec<u8> {
+    builtin_srgb_icc_bytes()
+}
+
+/// Build and return the built-in linear sRGB (scRGB) ICC v2.1 profile bytes.
+pub fn mscms_builtin_scrgb_icc() -> Vec<u8> {
+    builtin_scrgb_icc_bytes()
+}
+
+/// Return `true` iff `data` has a valid ICC header and bounded tag table.
+pub fn mscms_is_valid_icc(data: [u8]) -> bool {
+    is_valid_icc_profile(data)
+}
+
+/// Return the default color profile directory (`C:\Windows\System32\spool\drivers\color`).
+pub fn mscms_default_color_dir() -> str {
+    DEFAULT_COLOR_DIR_WIN
+}
+
+/// Return the configured standard sRGB profile path, if present.
+pub fn mscms_get_standard_srgb_profile(state: PrintImgState) -> Option<str> {
+    state.mscms.standard_profiles.lookup(LCS_SRGB)
+}
+
+/// Open an in-memory ICC profile directly, returning its `HPROFILE` handle or `0`.
+pub fn mscms_open_profile_mem(mut state: PrintImgState, bytes: [u8]) -> u64 {
+    if state.destroyed || bytes.len() < 128u64 { return 0u64 }
+    let copy: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+    copy.push_bytes(bytes)
+    if !is_valid_icc_profile(copy.view_of()) { return 0u64 }
+    let model = parsed_color_model_from_icc(copy.view_of())
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.profiles.insert(h, ProfileObj {
+        data: move copy
+        access: PROFILE_READ
+        win_path: .None
+        host_path: .None
+        dirty: false
+        model: move model
+    })
+    h
+}
+
+/// Open a profile by filename or Windows path via `PrintImgHost` (or built-in sRGB).
+pub fn mscms_open_profile_file(mut state: PrintImgState, raw_name: str) -> u64 needs { PrintImgHost } {
+    if state.destroyed || raw_name.is_empty() { return 0u64 }
+    let .Some((data, hp)) = load_profile_bytes_from_path(raw_name) else { return 0u64 }
+    if !is_valid_icc_profile(data.view_of()) { return 0u64 }
+    let model = parsed_color_model_from_icc(data.view_of())
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.profiles.insert(h, ProfileObj {
+        data: move data
+        access: PROFILE_READ
+        win_path: .Some(resolve_profile_win_path(raw_name))
+        host_path: move hp
+        dirty: false
+        model: move model
+    })
+    h
+}
+
+/// Close an `HPROFILE` handle returned by `mscms_open_profile_*` or `OpenColorProfile{A,W}`.
+pub fn mscms_close_profile(mut state: PrintImgState, h: u64) needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    let _ = op_close_color_profile(mut state, h)
+}
+
+/// Create a multi-profile transform from an existing slice of `HPROFILE` handles.
+pub fn mscms_create_multi_profile_transform(mut state: PrintImgState, profiles: [u64]) -> u64 {
+    if state.destroyed || profiles.len() < 2u64 || profiles.len() > 10u64 { return 0u64 }
+    let models: Vec<ParsedColorModel> = Vec.with_capacity(profiles.len())
+    for i in 0u64..profiles.len() {
+        let .Some(pobj) = state.mscms.profiles.get_view(profiles[i]) else { return 0u64 }
+        models.push(pobj.model.clone())
+    }
+    let src = models[0u64].clone()
+    let dst = models[models.len() - 1u64].clone()
+    let id_rgb = model_is_same_rgb(src, dst)
+    let h = mscms_alloc_handle(mut state)
+    state.mscms.transforms.insert(h, TransformObj { wcs: false, src: move src, dst: move dst, identity_rgb: id_rgb })
+    h
+}
+
+/// Return `true` iff `device` has at least one installed/associated profile.
+pub fn mscms_device_has_profile(state: PrintImgState, device: str) -> bool needs { PrintImgHost } {
+    catalog_device_has_profile(state, device)
+}
+
+/// Mirror `mscms::catalog::update_legacy(name, command)` for `gdi32` `UpdateICMRegKey{A,W}`.
+pub fn mscms_update_legacy(mut state: PrintImgState, name: str, command: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImgHost
+} {
+    catalog_update_legacy(mut state, name, command)
+}
