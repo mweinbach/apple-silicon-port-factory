@@ -384,9 +384,23 @@ priv fn dispatch_forward_gpu_export(
 ) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
     let norm = port_manifest.normalize_dll_name(dll)
     let cpu = x86_cpu.Cpu.new()
+    cpu.gpr[x86_cpu.GPR_RCX] = args.rcx
+    cpu.gpr[x86_cpu.GPR_RDX] = args.rdx
+    cpu.gpr[x86_cpu.GPR_R8] = args.r8
+    cpu.gpr[x86_cpu.GPR_R9] = args.r9
+    cpu.gpr[x86_cpu.GPR_RSP] = args.rsp
     let act: DispatchAction = if norm == "dxgi.dll" {
-        let .Some(idx) = find_name_index(win32_dxgi.DXGI_EXPORT_NAMES, name) else { return .None }
-        let va = win32_dxgi.export_va(idx)
+        let va_opt: Option<u64> = if name == win32_gpu_vendor.FFX_DXGI_CREATE_SWAPCHAIN_NAME {
+            .Some(win32_dxgi.com_slot_va(.Factory, 10u64))
+        } else if name == win32_gpu_vendor.FFX_DXGI_CREATE_SWAPCHAIN_FOR_HWND_NAME {
+            .Some(win32_dxgi.com_slot_va(.Factory, 15u64))
+        } else {
+            match find_name_index(win32_dxgi.DXGI_EXPORT_NAMES, name) {
+                .Some(idx) => .Some(win32_dxgi.export_va(idx))
+                .None => .None
+            }
+        }
+        let .Some(va) = va_opt else { return .None }
         dispatch_ext_dxgi(h, .Dxgi(va), va, args.rcx, args.rdx, args.r8, args.r9, args.rsp, args.xmm0, args.xmm1, args.xmm2, args.xmm3, mut cpu)
     } else if norm == "d3d12.dll" {
         let .Some(idx) = find_name_index(win32_d3d12_com.D3D12_EXPORT_NAMES, name) else { return .None }
@@ -403,6 +417,48 @@ priv fn dispatch_forward_gpu_export(
         .Continue { rax } => .Some(rax)
         _ => .None
     }
+}
+
+priv fn try_dxgi_add_ref(
+    h: RunnerHandle,
+    obj_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.dxgi) }) {
+        .Ready(st) => {
+            let res: Option<u32> = if st.resolve_handle(obj_va).is_some() {
+                .Some(win32_dxgi.com_add_ref(mut st, obj_va))
+            } else {
+                .None
+            }
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+            res
+        }
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
+            .None
+        }
+        .Busy => .None
+    }
+}
+
+priv fn try_dxgi_release(
+    h: RunnerHandle,
+    obj_va: u64,
+) -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some((dxgi_st, d3d12_st, be)) = reacquire_dxgi_d3d12(h) else { return .None }
+    let res: Option<u32> = if dxgi_st.resolve_handle(obj_va).is_some() {
+        .Some(win32_dxgi.com_release(mut dxgi_st, mut be.dev, obj_va))
+    } else {
+        .None
+    }
+    let closes = dxgi_st.drain_pending_waitable_closes()
+    d3d12_st.backend = .Some(move be)
+    put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+    put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+    for wh in closes {
+        let _ = close_dxgi_waitable(h, wh)
+    }
+    res
 }
 
 priv layer RunnerD3dForwardHook(
@@ -464,7 +520,7 @@ priv layer RunnerD3dForwardHook(
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
             if res.is_some() { return res }
         }
-        .None
+        try_dxgi_add_ref(h, obj_va)
     }
 
     fn release_com(obj_va: u64) -> Option<u32> {
@@ -487,7 +543,7 @@ priv layer RunnerD3dForwardHook(
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
             if res.is_some() { return res }
         }
-        .None
+        try_dxgi_release(h, obj_va)
     }
 }
 

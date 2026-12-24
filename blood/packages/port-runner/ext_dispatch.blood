@@ -241,10 +241,13 @@ priv fn take_or_init_d3d12_com(
     match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d12) }) {
         .Ready(s) => .Some(move s)
         .Init => {
-            let sdk_va = with_meta(h) { mut m => m.sdk_version_page.va() }
+            let (sdk_va, dxr_enabled) = with_meta(h) { mut m => (m.sdk_version_page.va(), m.dxr_enabled) }
             let .Some(s) = open_shared_d3d12_com_state(sdk_va) else {
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
                 return .None
+            }
+            if dxr_enabled {
+                s.set_dxr_enabled(true)
             }
             .Some(move s)
         }

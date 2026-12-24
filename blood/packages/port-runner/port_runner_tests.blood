@@ -4635,3 +4635,63 @@ test "acquire_guest_lock_unlocked wakes via wake bucket on host lock release" {
         assert std.sync.Shared.with(h.inner, { ri => ri.atomics.lock_waiters.load(.SeqCst) }) == 0u32
     }
 }
+
+test "PORT_DXR env parsing and FFX DXGI swapchain forwarding" {
+    assert !RunnerEnv {}.dxr_enabled
+    let env_unset = provide { SteamSnapshotEnv([]) } { RunnerEnv.from_host() }
+    assert !env_unset.dxr_enabled
+    let env_zero = provide { SteamSnapshotEnv([("PORT_DXR", "0")]) } { RunnerEnv.from_host() }
+    assert !env_zero.dxr_enabled
+    let env_one = provide { SteamSnapshotEnv([("PORT_DXR", "1")]) } { RunnerEnv.from_host() }
+    assert env_one.dxr_enabled
+    let env_true = provide { SteamSnapshotEnv([("PORT_DXR", "true")]) } { RunnerEnv.from_host() }
+    assert env_true.dxr_enabled
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-dxr-ffx-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h0, ch0) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        defer {
+            close_and_drop_spawn_ch(move ch0)
+            destroy_runner_state(h0)
+            close_runner_handle(move h0)
+        }
+        assert try_dxgi_add_ref(h0, 0x1000u64).is_none()
+        if take_or_init_d3d12_com(h0) is .Some(s0) {
+            assert !s0.dxr_enabled
+            put_lazy_with(h0, move s0) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        }
+        let (h1, ch1) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        defer {
+            close_and_drop_spawn_ch(move ch1)
+            destroy_runner_state(h1)
+            close_runner_handle(move h1)
+        }
+        with_meta(h1) { mut m => m.dxr_enabled = true }
+        if take_or_init_d3d12_com(h1) is .Some(s1) {
+            assert s1.dxr_enabled
+            put_lazy_with(h1, move s1) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        }
+    }
+}

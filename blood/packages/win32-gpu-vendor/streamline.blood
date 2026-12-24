@@ -855,11 +855,23 @@ priv fn dispatch_sl_feature_fn(
         }
         SL_FN_DLSSG_SET_OPT => if args.rdx == 0u64 { SL_RESULT_ERROR_INVALID_PARAMETER } else { SL_RESULT_OK }
         SL_FN_DLSSG_GET_STATE => {
-            if args.r8 == 0u64 {
+            // `slDLSSGGetState(const ViewportHandle&, DLSSGState& state, const DLSSGOptions*)`
+            if args.rcx == 0u64 || args.rdx == 0u64 {
                 SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
-                let _ = guest_zero(args.r8 + 0x20u64, 0x38u64)
-                let _ = guest_wr_u32(args.r8 + 0x34u64, 1u32)
+                let ver = guest_rd_u64(args.rdx + 0x18u64) ?? 1u64
+                let payload_len: u64 = if ver <= 1u64 {
+                    0x14u64
+                } else if ver == 2u64 {
+                    0x20u64
+                } else if ver == 3u64 {
+                    0x30u64
+                } else {
+                    0x38u64
+                }
+                let _ = guest_zero(args.rdx + 0x20u64, payload_len)
+                let _ = guest_wr_u32(args.rdx + 0x2Cu64, 64u32)
+                let _ = guest_wr_u32(args.rdx + 0x30u64, 1u32)
                 SL_RESULT_OK
             }
         }
@@ -883,7 +895,12 @@ priv fn dispatch_sl_feature_fn(
             }
         }
         SL_FN_PCL_GET_STATE => {
-            if args.rcx == 0u64 { SL_RESULT_ERROR_INVALID_PARAMETER } else { SL_RESULT_OK }
+            if args.rcx == 0u64 {
+                SL_RESULT_ERROR_INVALID_PARAMETER
+            } else {
+                let _ = guest_wr_u32(args.rcx + 0x20u64, 0u32)
+                SL_RESULT_OK
+            }
         }
         SL_FN_PCL_SET_MARKER => {
             state.sl.pcl_last_marker = low_u32(args.rcx)

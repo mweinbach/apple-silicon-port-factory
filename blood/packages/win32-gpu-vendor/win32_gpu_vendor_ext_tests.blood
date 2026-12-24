@@ -755,6 +755,280 @@ test "amd_fidelityfx_loader_dx12 query, create, configure, dispatch, and reactiv
     }
 }
 
+priv const MOCK_DXGI_SC_VA: u64 = 0x5C00_0001u64
+priv const MOCK_DXGI_FAIL_FACTORY_VA: u64 = 0xBAD0_FAC0u64
+
+// Offsets in a 64-byte guest scratch record for `TrackFfxDxgiForward`:
+//   +0x00 create_legacy (u32), +0x04 create_hwnd (u32),
+//   +0x08 last_fs_desc (u64),  +0x10 last_restrict (u64),
+//   +0x18 add_refs (u32),      +0x1C releases (u32).
+priv layer TrackFfxDxgiForward(counts_va: u64): D3dForwardHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn adapter_info() -> GpuAdapterInfo { GpuAdapterInfo.unavailable() }
+    fn forward_export(dll: str, name: str, args: Win64Args) -> Option<u64> {
+        if dll == "dxgi.dll" && name == FFX_DXGI_CREATE_SWAPCHAIN_NAME {
+            if args.rcx == MOCK_DXGI_FAIL_FACTORY_VA {
+                return .Some(hresult_to_rax(E_INVALIDARG))
+            }
+            if args.r9 == 0u64 || !guest_wr_u64(args.r9, MOCK_DXGI_SC_VA) {
+                return .Some(hresult_to_rax(E_INVALIDARG))
+            }
+            let cur = guest_rd_u32(counts_va + 0x00u64) ?? 0u32
+            let _ = guest_wr_u32(counts_va + 0x00u64, cur + 1u32)
+            return .Some(hresult_to_rax(S_OK))
+        }
+        if dll == "dxgi.dll" && name == FFX_DXGI_CREATE_SWAPCHAIN_FOR_HWND_NAME {
+            if args.rcx == MOCK_DXGI_FAIL_FACTORY_VA {
+                return .Some(hresult_to_rax(E_INVALIDARG))
+            }
+            let fs_desc = read_stack_arg(args.rsp, 0u64)
+            let restrict_out = read_stack_arg(args.rsp, 1u64)
+            let pp_sc = read_stack_arg(args.rsp, 2u64)
+            if pp_sc == 0u64 || !guest_wr_u64(pp_sc, MOCK_DXGI_SC_VA) {
+                return .Some(hresult_to_rax(E_INVALIDARG))
+            }
+            let cur = guest_rd_u32(counts_va + 0x04u64) ?? 0u32
+            let _ = guest_wr_u32(counts_va + 0x04u64, cur + 1u32)
+            let _ = guest_wr_u64(counts_va + 0x08u64, fs_desc)
+            let _ = guest_wr_u64(counts_va + 0x10u64, restrict_out)
+            return .Some(hresult_to_rax(S_OK))
+        }
+        .None
+    }
+    fn add_ref_com(obj_va: u64) -> Option<u32> {
+        if obj_va != MOCK_DXGI_SC_VA { return .None }
+        let cur = (guest_rd_u32(counts_va + 0x18u64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(counts_va + 0x18u64, cur)
+        .Some(cur + 1u32)
+    }
+    fn release_com(obj_va: u64) -> Option<u32> {
+        if obj_va != MOCK_DXGI_SC_VA { return .None }
+        let adds = guest_rd_u32(counts_va + 0x18u64) ?? 0u32
+        let rels = (guest_rd_u32(counts_va + 0x1Cu64) ?? 0u32) + 1u32
+        let _ = guest_wr_u32(counts_va + 0x1Cu64, rels)
+        .Some(if adds >= rels { adds - rels + 1u32 } else { 0u32 })
+    }
+}
+
+test "amd_fidelityfx_loader_dx12 framegen swapchain passthrough, queries, and pNext" {
+    // 1. Fail-closed when D3dForwardHook is Unsupported.
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let ctx_va = base + 0x10u64
+        let sc_va = base + 0x20u64
+        let desc_va = base + 0x100u64
+        assert guest_zero(desc_va, 0x80u64)
+        assert guest_wr_u64(sc_va, MOCK_DXGI_SC_VA)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, sc_va)
+        assert guest_wr_u64(desc_va + 0x18u64, base + 0x200u64)
+        assert guest_wr_u64(desc_va + 0x20u64, 0xFAC1u64)
+        assert guest_wr_u64(desc_va + 0x28u64, 0x0000_BEEFu64)
+        assert guest_wr_u64(ctx_va, 0xDEADu64)
+        assert call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert (guest_rd_u64(ctx_va) ?? 1u64) == 0u64
+        assert (guest_rd_u64(sc_va) ?? 1u64) == 0u64
+        // GET_VERSIONS for 0x30005 fails closed with count=0 when unhooked.
+        let cnt_va = base + 0x30u64
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_GET_VERSIONS)
+        assert guest_wr_u64(desc_va + 0x10u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12)
+        assert guest_wr_u64(desc_va + 0x20u64, cnt_va)
+        assert guest_wr_u64(cnt_va, 3u64)
+        assert call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert (guest_rd_u64(cnt_va) ?? 1u64) == 0u64
+        st.destroy()
+        free_scratch(base, len)
+    }
+
+    // 2. Passthrough swapchain works even when UpscalerBackendHook is Unsupported (no upscaler backend attached).
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(3u64) else { assert false; return }
+        let counts_va = base + 0x400u64
+        assert guest_zero(counts_va, 0x40u64)
+        assert guest_wr_u64(counts_va + 0x10u64, 0xFFFFu64)
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            UpscalerBackendHook.Unsupported,
+            TrackFfxDxgiForward(counts_va),
+            DmlBufferHook.Unsupported,
+        } {
+            let st = GpuVendorState.new()
+        let ctx_va = base + 0x10u64
+        let sc_va = base + 0x20u64
+        let head_va = base + 0x80u64
+        let desc_va = base + 0x100u64
+        let out_va = base + 0x300u64
+        let out_b = base + 0x340u64
+        let out_c = base + 0x360u64
+
+        // GET_VERSIONS: 0x30005 -> OK (1, 3.1.4); 0x20001 -> NO_PROVIDER (0).
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_GET_VERSIONS)
+        assert guest_wr_u64(desc_va + 0x10u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12)
+        assert guest_wr_u64(desc_va + 0x20u64, out_va)
+        assert guest_wr_u64(desc_va + 0x28u64, out_b)
+        assert guest_wr_u64(desc_va + 0x30u64, out_c)
+        assert guest_wr_u64(out_va, 1u64)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(out_va) ?? 0u64) == 1u64
+        assert (guest_rd_u64(out_b) ?? 0u64) == FFX_PROVIDER_VERSION_ID
+        assert guest_read_cstr_lossy(guest_rd_u64(out_c) ?? 0u64, 16u64) == .Some("3.1.4")
+
+        assert guest_wr_u64(desc_va + 0x10u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+
+        // Jitter queries fall back to phaseCount=1 and (0, 0) when temporal upscaler is absent.
+        assert guest_zero(desc_va, 0x30u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT)
+        assert guest_wr_u32(desc_va + 0x10u64, 1280u32)
+        assert guest_wr_u32(desc_va + 0x14u64, 1920u32)
+        assert guest_wr_u64(desc_va + 0x18u64, out_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u32(out_va) ?? 0u32) == 1u32
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET)
+        assert guest_wr_u32(desc_va + 0x10u64, 3u32)
+        assert guest_wr_u32(desc_va + 0x14u64, 18u32)
+        assert guest_wr_u64(desc_va + 0x18u64, out_va)
+        assert guest_wr_u64(desc_va + 0x20u64, out_b)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u32(out_va) ?? 1u32) == 0u32 && (guest_rd_u32(out_b) ?? 1u32) == 0u32
+
+        // 0x30001 WRAP_DX12: null rejected, valid AddRefs and Destroy releases.
+        assert guest_zero(desc_va, 0x30u64)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_ERROR_PARAMETER.to_u64()
+        assert guest_wr_u64(sc_va, 0u64)
+        assert guest_wr_u64(desc_va + 0x10u64, sc_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_ERROR_PARAMETER.to_u64()
+        assert guest_wr_u64(sc_va, MOCK_DXGI_SC_VA)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(ctx_va) ?? 0u64) != 0u64
+        assert (guest_rd_u32(counts_va + 0x18u64) ?? 0u32) == 1u32
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDestroyContext", Win64Args.from_host_call(ctx_va, 0, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u32(counts_va + 0x1Cu64) ?? 0u32) == 1u32
+
+        // 0x30005 NEW_DX12: pNext BACKEND_DX12 -> 0x30005, plus non-null memCb accepted.
+        assert guest_zero(head_va, 0x20u64)
+        assert guest_wr_u64(head_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12)
+        assert guest_wr_u64(head_va + 0x08u64, desc_va)
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(sc_va, 0xDEADu64)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, sc_va)
+        assert guest_wr_u64(desc_va + 0x18u64, base + 0x200u64)
+        assert guest_wr_u64(desc_va + 0x20u64, 0xFAC1u64)
+        assert guest_wr_u64(desc_va + 0x28u64, 0x0000_BEEFu64)
+        let fake_mem_cb = base + 0x280u64
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, head_va, fake_mem_cb, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(sc_va) ?? 0u64) == MOCK_DXGI_SC_VA
+        assert (guest_rd_u32(counts_va + 0x00u64) ?? 0u32) == 1u32 && (guest_rd_u32(counts_va + 0x18u64) ?? 0u32) == 2u32
+
+        // Configure / Dispatch / Query on active swapchain context.
+        assert guest_zero(desc_va, 0x50u64)
+        assert guest_wr_u64(desc_va, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxConfigure", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert guest_wr_u64(desc_va, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxConfigure", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert guest_wr_u64(desc_va, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxConfigure", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert guest_wr_u64(desc_va, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDispatch", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert guest_wr_u64(desc_va, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDispatch", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+
+        // 0x30003 & 0x30004 zero outputs and honestly return NO_PROVIDER.
+        assert guest_wr_u64(out_va, 0xCAFEu64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONCOMMANDLIST_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, out_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+        for i in 0u64..6u64 { assert guest_wr_u64(out_va + i * 8u64, 0xAAAA_BBBBu64) }
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONTEXTURE_DX12)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        for i in 0u64..6u64 { assert (guest_rd_u64(out_va + i * 8u64) ?? 1u64) == 0u64 }
+
+        // 0x30009 (via pNext OVERRIDE_VERSION) & 0x3000A zero 16B and return OK.
+        assert guest_wr_u64(out_va, 123u64)
+        assert guest_wr_u64(out_va + 8u64, 456u64)
+        assert guest_zero(head_va, 0x18u64)
+        assert guest_wr_u64(head_va, FFX_API_DESC_TYPE_OVERRIDE_VERSION)
+        assert guest_wr_u64(head_va + 0x08u64, desc_va)
+        assert guest_zero(desc_va, 0x48u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, out_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(ctx_va, head_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64 && (guest_rd_u64(out_va + 8u64) ?? 1u64) == 0u64
+
+        assert guest_wr_u64(out_va, 789u64)
+        assert guest_wr_u64(out_va + 8u64, 999u64)
+        assert guest_zero(desc_va, 0x48u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_DX12_V2)
+        assert guest_wr_u64(desc_va + 0x38u64, out_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64 && (guest_rd_u64(out_va + 8u64) ?? 1u64) == 0u64
+
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDestroyContext", Win64Args.from_host_call(ctx_va, fake_mem_cb, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u32(counts_va + 0x1Cu64) ?? 0u32) == 2u32
+
+        // 0x30006 FOR_HWND_DX12 forwards fs_desc + restrict=0 + sc_out on temp stack.
+        assert guest_zero(desc_va, 0x48u64)
+        assert guest_wr_u64(sc_va, 0xDEADu64)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, sc_va)
+        assert guest_wr_u64(desc_va + 0x18u64, 0x1234u64)
+        assert guest_wr_u64(desc_va + 0x20u64, base + 0x200u64)
+        assert guest_wr_u64(desc_va + 0x28u64, 0xF5D0u64)
+        assert guest_wr_u64(desc_va + 0x30u64, 0xFAC1u64)
+        assert guest_wr_u64(desc_va + 0x38u64, 0x0000_BEEFu64)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(sc_va) ?? 0u64) == MOCK_DXGI_SC_VA
+        assert (guest_rd_u32(counts_va + 0x04u64) ?? 0u32) == 1u32
+            && (guest_rd_u64(counts_va + 0x08u64) ?? 0u64) == 0xF5D0u64
+            && (guest_rd_u64(counts_va + 0x10u64) ?? 1u64) == 0u64
+            && (guest_rd_u32(counts_va + 0x18u64) ?? 0u32) == 3u32
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDestroyContext", Win64Args.from_host_call(ctx_va, 0, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u32(counts_va + 0x1Cu64) ?? 0u32) == 3u32
+
+        // Failing CreateSwapChain returns RUNTIME_ERROR, zeroes outputs, no AddRef.
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(sc_va, 0xDEADu64)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_NEW_DX12)
+        assert guest_wr_u64(desc_va + 0x10u64, sc_va)
+        assert guest_wr_u64(desc_va + 0x18u64, base + 0x200u64)
+        assert guest_wr_u64(desc_va + 0x20u64, MOCK_DXGI_FAIL_FACTORY_VA)
+        assert guest_wr_u64(desc_va + 0x28u64, 0x0000_BEEFu64)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_ERROR_RUNTIME_ERROR.to_u64()
+        assert (guest_rd_u64(sc_va) ?? 1u64) == 0u64 && (guest_rd_u64(ctx_va) ?? 1u64) == 0u64
+        assert (guest_rd_u32(counts_va + 0x18u64) ?? 0u32) == 3u32
+
+        // Self-cycle pNext is rejected cleanly.
+        assert guest_wr_u64(head_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12)
+        assert guest_wr_u64(head_va + 0x08u64, head_va)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, head_va, 0, 0, 0)) == FFX_API_RETURN_ERROR_PARAMETER.to_u64()
+
+        // Streamline `slPCLGetState` & `slDLSSGGetState` zero outputs accurately (`rdx` for DLSSG).
+        assert guest_wr_u32(out_va + 0x20u64, 0xFFFFu32)
+        assert dispatch_sl_feature_fn(mut st, SL_FN_PCL_GET_STATE, Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(out_va + 0x20u64) ?? 1u32) == 0u32
+        assert guest_zero(out_va, 0x60u64)
+        assert guest_wr_u64(out_va + 0x18u64, 2u64)
+        assert guest_wr_u32(out_va + 0x34u64, 99u32)
+        assert dispatch_sl_feature_fn(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(0x100u64, out_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(out_va + 0x34u64) ?? 1u32) == 0u32
+        assert (guest_rd_u32(out_va + 0x2Cu64) ?? 0u32) == 64u32
+
+        st.destroy()
+        }
+        free_scratch(base, len)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. `sl.interposer.dll` (28 exports)
 // ---------------------------------------------------------------------------
