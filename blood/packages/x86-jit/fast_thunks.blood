@@ -9,7 +9,10 @@
 /// - Pinned registers: `x19 = RAX`, `x20 = RCX`, `x21 = RDX`, `x22 = RBX`,
 ///   `x23 = RSP`, `x15 = cpu: *mut Cpu`, `x8 = XBUD`, `x9..x14 = R10..R15`,
 ///   `x24..x28 = RBP..R9`, `v16..v31 = XMM0..15`.
-/// - Scratch: `x0..x7`, `x16`, `x17`, `NZCV`. NEVER touches `x18` or `v0..v31`.
+/// - Scratch: `x0..x7`, `x16`, `x17`, `NZCV` (and `v0..v1`, `v16` return lane for
+///   the FP math thunks `Ceil`..`Roundf`, after reloading `v16..v31` if `XBUD` bit 2
+///   `XBUD_FLAG_XMM_UNLOADED` is set). Integer thunks NEVER touch `v0..v31`; no thunk
+///   ever touches `x18` or `v8..v15`.
 /// - **Success:** writes return value (if any) to `x19` (`RAX`/`EAX`), pops
 ///   `x0 = [x23], #8`, sets `w1 = STUB_NO_IC_SITE`, and branches to
 ///   `bank.ret_ras()` (direct `B` when within `±128 MiB`, else indirect via `StubCtx`).
@@ -38,7 +41,7 @@ namespace x86_jit
 pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 
 /// Total number of `FastThunkKind` variants in the static PIC fast-thunk table.
-pub const FAST_THUNK_COUNT: u32 = 23u32
+pub const FAST_THUNK_COUNT: u32 = 30u32
 
 /// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
 /// (past `PinnedStubBank`'s 241 words = `964` B).
@@ -53,7 +56,7 @@ pub const STATIC_FAST_THUNK_MAGIC: u32 = 0x5446_5041u32
 
 priv const STATIC_FAST_THUNK_HEADER_WORDS: u32 = 2u32 + FAST_THUNK_COUNT
 priv const STATIC_FAST_THUNK_MIN_OFF: u32 = STATIC_FAST_THUNK_BANK_OFF + STATIC_FAST_THUNK_HEADER_WORDS * 4u32
-priv const STATIC_FAST_THUNK_MAX_WORDS: u64 = ((STATIC_FAST_THUNK_END_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
+priv const STATIC_FAST_THUNK_MAX_WORDS: u64 = ((EXT_STUB_BANK_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
 
 priv const FT_RAX: u32 = 19u32
 priv const FT_RCX: u32 = 20u32
@@ -100,9 +103,16 @@ pub enum FastThunkKind {
     RtlLeaveCriticalSection
     NtYieldExecution
     GetTickCount
+    Ceil
+    Ceilf
+    Isnan
+    Floorf
+    Fmaxf
+    Fminf
+    Roundf
 }
 
-/// Return the dense table index (`0..23`) for `k` in the static PIC fast-thunk table.
+/// Return the dense table index (`0..30`) for `k` in the static PIC fast-thunk table.
 pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
     match k {
         .GetCurrentThreadId => 0u32
@@ -128,10 +138,17 @@ pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
         .RtlLeaveCriticalSection => 20u32
         .NtYieldExecution => 21u32
         .GetTickCount => 22u32
+        .Ceil => 23u32
+        .Ceilf => 24u32
+        .Isnan => 25u32
+        .Floorf => 26u32
+        .Fmaxf => 27u32
+        .Fminf => 28u32
+        .Roundf => 29u32
     }
 }
 
-/// Map a dense table index (`0..23`) back to its `FastThunkKind`.
+/// Map a dense table index (`0..30`) back to its `FastThunkKind`.
 pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
     match i {
         0u32 => .Some(.GetCurrentThreadId)
@@ -157,6 +174,13 @@ pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
         20u32 => .Some(.RtlLeaveCriticalSection)
         21u32 => .Some(.NtYieldExecution)
         22u32 => .Some(.GetTickCount)
+        23u32 => .Some(.Ceil)
+        24u32 => .Some(.Ceilf)
+        25u32 => .Some(.Isnan)
+        26u32 => .Some(.Floorf)
+        27u32 => .Some(.Fmaxf)
+        28u32 => .Some(.Fminf)
+        29u32 => .Some(.Roundf)
         _ => .None
     }
 }
@@ -221,6 +245,15 @@ priv fn ft_bind_all(mut a: a64_encode.Asm, bails: Vec<u64>) {
     }
 }
 
+priv fn ft_emit_xmm_reload(mut a: a64_encode.Asm, reload_va: u64) {
+    let ready = a.tbz(PINNED_BUDGET_REG, 2u32)
+    let adr_pos = a.adr(16u32)
+    ft_jump_stub(mut a, reload_va, STUB_CTX_OFF_STUB_RELOAD_XMM)
+    let after = a.pos()
+    a.patch_adr(adr_pos, after)
+    a.bind(ready)
+}
+
 priv fn emit_fast_thunk_impl(
     mut a: a64_encode.Asm,
     guest_va: u64,
@@ -228,15 +261,26 @@ priv fn emit_fast_thunk_impl(
     bank: PinnedStubBank,
     cpu_feats: u32,
     pic: bool,
+    mut shared_bails: Vec<u64>,
 ) -> u32 {
     let start = a.pos()
     let ret_ras = bank.ret_ras()
     let exit_va = bank.exit()
     let bails: Vec<u64> = []
+    let is_fp = match kind {
+        .Ceil | .Ceilf | .Isnan | .Floorf | .Fmaxf | .Fminf | .Roundf => true
+        _ => false
+    }
+    if is_fp {
+        // Reload `v16..v31` from `[cpu + OFF_XMM]` if `XBUD` bit 2 is set. Run before
+        // saving `x0 -> x16` since `stub_reload_xmm` uses `x16` as return PC and preserves `x0`.
+        ft_emit_xmm_reload(mut a, bank.reload_xmm())
+    }
     if pic {
         // Indirect dispatch (`probe_only` / `lookup_rip` / `lookup_call`) passes
-        // `guest_va` in `x0`. None of the 23 arms below, `stub_and_imm64`, or
-        // `ft_jump_stub` writes `x16`, so `x16` stays live until the bail tail.
+        // `guest_va` in `x0`. None of the 30 arms below, `stub_and_imm64`, or
+        // `ft_jump_stub` writes `x16`, so `x16` stays live until the bail tail
+        // (and for fault recovery if popping `[RSP]` traps).
         a.mov_rr(true, 16u32, 0u32)
     }
 
@@ -534,13 +578,62 @@ priv fn emit_fast_thunk_impl(
             a.movz(false, FT_RAX, if kind == .NtYieldExecution { 0u32 } else { 1u32 }, 0u32)
             ft_emit_return(mut a, ret_ras)
         }
+        .Ceil => {
+            a.s_frint(true, 2u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintp d16, d16
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Ceilf => {
+            a.s_frint(false, 2u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintp s16, s16
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Isnan => {
+            a.fcmp(true, PINNED_XMM_BASE, PINNED_XMM_BASE)
+            a.cset(FT_RAX, a64_encode.VS)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Floorf => {
+            a.s_frint(false, 1u8, PINNED_XMM_BASE, PINNED_XMM_BASE) // frintm s16, s16
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Fmaxf => {
+            // `fmaxnm v16.4s, v16.4s, v17.4s`, then zero bits 127:32 of `XMM0`.
+            a.neon_3same(false, 0u32, 24u32, PINNED_XMM_BASE, PINNED_XMM_BASE, PINNED_XMM_BASE + 1u32)
+            a.fmov_s(false, PINNED_XMM_BASE, PINNED_XMM_BASE)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Fminf => {
+            // `fminnm v16.4s, v16.4s, v17.4s`, then zero bits 127:32 of `XMM0`.
+            a.neon_3same(false, 2u32, 24u32, PINNED_XMM_BASE, PINNED_XMM_BASE, PINNED_XMM_BASE + 1u32)
+            a.fmov_s(false, PINNED_XMM_BASE, PINNED_XMM_BASE)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Roundf => {
+            // Exact C11/UCRT `roundf` (ties away from zero, independent of `FPCR.RMode`):
+            // `d = truncf(x)`, `rem = x - d`; `0.5 <= |rem| < 1.0` iff biased exponent == 126.
+            a.s_frint(false, 3u8, 0u32, PINNED_XMM_BASE) // frintz s0, s16
+            a.s_fsub(false, 1u32, PINNED_XMM_BASE, 0u32) // fsub s1, s16, s0
+            a.fmov_fg(false, 2u32, 1u32)
+            a.ubfx(3u32, 2u32, 23u32, 8u32)
+            a.fmov_s(false, PINNED_XMM_BASE, 0u32)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 3u32, 126u32, .Lsl0)
+            let done = a.bcond(a64_encode.NE)
+            stub_and_imm64(mut a, 2u32, 2u32, 0x8000_0000u64)
+            a.movz(false, 4u32, 0x3F80u32, 1u32) // 1.0f
+            a.logic_rr(false, 1u32, 2u32, 2u32, 4u32, 0u32, 0u32)
+            a.fmov_gf(false, 1u32, 2u32)
+            a.s_fadd(false, PINNED_XMM_BASE, 0u32, 1u32)
+            a.bind(done)
+            ft_emit_return(mut a, ret_ras)
+        }
     }
 
     if !bails.is_empty() {
-        ft_bind_all(mut a, bails)
         if pic {
-            ft_emit_pic_bail_tail(mut a, exit_va)
+            for b in bails {
+                shared_bails.push(b)
+            }
         } else {
+            ft_bind_all(mut a, bails)
             ft_emit_bail_tail(mut a, guest_va, exit_va)
         }
     }
@@ -557,19 +650,21 @@ pub fn emit_fast_thunk_into(
     bank: PinnedStubBank,
     cpu_feats: u32,
 ) -> u32 {
-    emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false)
+    let unused_bails: Vec<u64> = []
+    emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false, mut unused_bails)
 }
 
-/// Assemble the position-independent 23-entry fast-thunk table anchored at
+/// Assemble the position-independent 30-entry fast-thunk table anchored at
 /// `bank.base + STATIC_FAST_THUNK_BANK_OFF` with portable `cpu_feats = 0`.
 ///
-/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[22]]`
-/// (25 `u32` words) followed immediately by the 23 PIC thunk bodies, where each
-/// `off[i]` is a 4-byte-aligned byte offset from `bank.base` in `[1124, 4080)`.
+/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[29]]`
+/// (32 `u32` words) followed immediately by the 30 PIC thunk bodies and a single
+/// shared 3-word PIC bail tail, where each `off[i]` is a 4-byte-aligned byte offset
+/// from `bank.base` in `[1152, EXT_STUB_BANK_OFF)` (`3456`).
 /// Each thunk expects `x0 = guest_va` on entry (as supplied by `probe_only`,
 /// `lookup_rip`, and `lookup_call`) and must never be targeted by a direct `B`
 /// chain slot that skips setting `x0`. Returns an empty `Vec` if `bank` is
-/// invalid or the emitted table overflows `STATIC_FAST_THUNK_BANK_OFF..STATIC_FAST_THUNK_END_OFF`.
+/// invalid or the emitted table overflows `STATIC_FAST_THUNK_BANK_OFF..EXT_STUB_BANK_OFF`.
 pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
     if !bank.is_valid()
         || (bank.base & 3u64) != 0u64
@@ -583,23 +678,28 @@ pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
     for _ in 0u32..STATIC_FAST_THUNK_HEADER_WORDS {
         a.emit(0u32)
     }
-    let offs: [u32; 23] = [0u32; 23]
+    let offs: [u32; 30] = [0u32; 30]
+    let shared_bails: Vec<u64> = []
     for i in 0u32..FAST_THUNK_COUNT {
         let .Some(kind) = FastThunkKind.from_index(i) else {
             return []
         }
         let off_bytes = STATIC_FAST_THUNK_BANK_OFF.to_u64() + a.pos() * 4u64
         if off_bytes < STATIC_FAST_THUNK_MIN_OFF.to_u64()
-            || off_bytes >= STATIC_FAST_THUNK_END_OFF.to_u64()
+            || off_bytes >= EXT_STUB_BANK_OFF.to_u64()
             || (off_bytes & 3u64) != 0u64
         {
             return []
         }
         offs[i.to_u64()] = off_bytes.to_u32()
-        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, 0u32, true)
+        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, 0u32, true, mut shared_bails)
         if emitted == 0u32 || a.overflow() {
             return []
         }
+    }
+    if !shared_bails.is_empty() {
+        ft_bind_all(mut a, shared_bails)
+        ft_emit_pic_bail_tail(mut a, bank.exit())
     }
     if a.overflow() || a.pos() > STATIC_FAST_THUNK_MAX_WORDS {
         return []

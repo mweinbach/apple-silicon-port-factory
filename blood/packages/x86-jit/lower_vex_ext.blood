@@ -458,24 +458,13 @@ priv fn lower_vpacked_fp_minmax(
         .Err(r) => return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
     let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
     let va = emit_read_xmm128_reg(mut em, s1, V_T0)
-    if is_max {
-        em.a.v_fcmgt(is_f64, V_T2, va, vb)
-    } else {
-        em.a.v_fcmgt(is_f64, V_T2, vb, va)
-    }
-    em.a.v_bsl(V_T2, va, vb)
+    emit_minmax_vec(mut em, is_max, is_f64, va, vb)
     emit_store_xmm128(mut em, d, V_T2)
     if is_256 {
         emit_read_ymm_hi(mut em, s1, V_T0)
-        if is_max {
-            em.a.v_fcmgt(is_f64, V_T2, V_T0, V_T4)
-        } else {
-            em.a.v_fcmgt(is_f64, V_T2, V_T4, V_T0)
-        }
-        em.a.v_bsl(V_T2, V_T0, V_T4)
+        emit_minmax_vec(mut em, is_max, is_f64, V_T0, V_T4)
         emit_store_ymm_hi_sync(mut em, d, V_T2)
     } else {
         emit_clear_ymm_hi(mut em, d)
@@ -1934,6 +1923,19 @@ priv fn lower_vcvtph2ps(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     .Continue
 }
 
+priv fn emit_flush_f32_below_vec(
+    mut a: a64_encode.Asm,
+    v: u32,
+    v_thresh: u32,
+    v_abs_mask: u32,
+    v_tmp: u32,
+) {
+    a.v_and(v_tmp, v, v_abs_mask)
+    a.neon_3same(true, 2u32, 7u32, v_tmp, v_tmp, v_thresh) // cmhs .4s: all-1s iff |x| >= thresh
+    a.v_bic(v_tmp, v_abs_mask, v_tmp)                       // 0x7FFF_FFFF iff |x| < thresh
+    a.v_bic(v, v, v_tmp)                                    // keep sign bit iff |x| < thresh
+}
+
 priv fn lower_vcvtps2ph(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
     if ins.op_count != 3u8 || ins.op(1u8).kind != .Reg || ins.op(2u8).kind != .Imm {
         return .Bailout(.UnsupportedOperand)
@@ -1959,13 +1961,38 @@ priv fn lower_vcvtps2ph(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u3
     } else {
         return .Bailout(.UnsupportedOperand)
     }
-    // `FCVTN .4H, .4S` does not consult `FPCR.FZ` for f16 subnormal FTZ (`FZ16` stays 0),
-    // so require `FTZ == DAZ == 0`.
+    // `FCVTN .4H, .4S` does not consult `FPCR.FZ` for f16 subnormal FTZ (`FZ16` stays 0):
+    // flush `|x| < 2^-14` (`0x3880_0000`, tiny before rounding) when `FTZ=1 && UM=1`,
+    // and `|x| < 2^-126` (`0x0080_0000`) when `DAZ=1`, preserving signed zeros.
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
     let vlo = emit_read_xmm128_reg(mut em, s, V_T0)
     if is_256 {
         emit_read_ymm_hi(mut em, s, V_T1)
+    }
+    if em.opts.hw_fpcr {
+        em.a.v_mov(V_T0, vlo)
+        em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
+        let fz_daz_mask = (x86_cpu.MXCSR_FTZ_BIT | x86_cpu.MXCSR_DAZ_BIT).to_u64()
+        emit_logic_imm(mut em, false, 0u32, R_TMP2, R_TMP, fz_daz_mask, R_T3)
+        let no_flush = em.a.cbz(false, R_TMP2)
+        em.a.movz(false, R_T3, 0u32, 0u32)
+        let no_daz = em.a.tbz(R_TMP, 6u32)
+        em.a.movz(false, R_T3, 0x0080u32, 1u32) // 0x0080_0000 (min f32 normal)
+        em.a.bind(no_daz)
+        let no_ftz = em.a.tbz(R_TMP, 15u32)
+        let no_um = em.a.tbz(R_TMP, 11u32)
+        em.a.movz(false, R_T3, 0x3880u32, 1u32) // 0x3880_0000 (2^-14, min f16 normal)
+        em.a.bind(no_um)
+        em.a.bind(no_ftz)
+        em.a.v_dup(2u32, V_T3, R_T3)
+        em.a.mov_imm(false, R_TMP2, 0x7FFF_FFFFu64)
+        em.a.v_dup(2u32, V_T5, R_TMP2)
+        emit_flush_f32_below_vec(mut em.a, V_T0, V_T3, V_T5, V_T6)
+        if is_256 {
+            emit_flush_f32_below_vec(mut em.a, V_T1, V_T3, V_T5, V_T6)
+        }
+        em.a.bind(no_flush)
+        vlo = V_T0
     }
     if use_mxcsr_rc {
         em.a.v_fcvtn_h(false, V_T2, vlo)

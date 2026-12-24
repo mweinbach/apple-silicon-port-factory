@@ -374,17 +374,11 @@ priv fn lower_scalar_minmax(
         return .Bailout(r)
     }
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
-    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
     let va = emit_read_xmm_scalar_v(mut em, d, is_sd, V_T0)
     let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
     // Strict `FCMGT + BSL` returns second operand `b` unquieted on NaN and `±0.0` ties,
-    // without touching `PSTATE.NZCV`.
-    if is_max {
-        em.a.v_fcmgt(is_sd, V_T2, va, vb)
-    } else {
-        em.a.v_fcmgt(is_sd, V_T2, vb, va)
-    }
-    em.a.v_bsl(V_T2, va, vb)
+    // without touching `PSTATE.NZCV`; when `MXCSR.DAZ == 1`, flushes subnormals inline/cold.
+    emit_minmax_vec(mut em, is_max, is_sd, va, vb)
     emit_store_xmm_scalar_preserve(mut em, d, is_sd, V_T2)
     .Continue
 }

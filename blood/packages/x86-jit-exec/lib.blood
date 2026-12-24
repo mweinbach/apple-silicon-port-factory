@@ -1151,6 +1151,7 @@ priv struct JitExecInner {
     last_aot_gen: u64
     last_aot_len: u64
     has_afp: bool
+    stub_rt_has_afp: bool
     last_fpcr: u64
     last_fpcr_valid: bool
     fpcr_writes: u64
@@ -1278,6 +1279,7 @@ priv fn state_with_ic_capacity(
             last_aot_gen: 0u64
             last_aot_len: 0u64
             has_afp: (cfg.opts.cpu_feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
+            stub_rt_has_afp: false
             last_fpcr: 0u64
             last_fpcr_valid: false
             fpcr_writes: 0u64
@@ -2410,11 +2412,16 @@ priv fn ensure_pinned_stub_rt_locked(
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+        slot.stub_rt_has_afp = false
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+    }
+    if slot.stub_rt_has_afp != slot.has_afp {
+        slot.stub_rt.set_has_afp(slot.has_afp)
+        slot.stub_rt_has_afp = slot.has_afp
     }
     let bank = match ensure_pinned_stub_bank_locked(mut slot, mut arena) {
         .Ok(b) => b
@@ -2486,11 +2493,16 @@ priv fn ensure_stub_rt_rw_locked(
         slot.ext_stub_bank_bound_base = 0u64
         slot.static_fast_thunks_in_rt = false
         slot.fast_thunk_cfg_dirty = true
+        slot.stub_rt_has_afp = false
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+    }
+    if slot.stub_rt_has_afp != slot.has_afp {
+        slot.stub_rt.set_has_afp(slot.has_afp)
+        slot.stub_rt_has_afp = slot.has_afp
     }
     if aot_enter_va != 0u64 && slot.stub_bank_bound_base != aot_enter_va {
         if (try x86_jit.emit_pinned_stub_bank_words(0u64)) is .Ok(img) {
@@ -3840,7 +3852,29 @@ priv fn run_burst_locked(
         // the block, unguarded host-eligible `call`s (preserving `[RSP - 8]`), and
         // pinned AOT blocks in `aot_only` mode when neither a `PinnedStubBank` nor
         // an AOT `enter_addr` is available (so `aot_only` never allocates `MAP_JIT`).
+        // On large burst budgets (e.g. `port-runner`'s `2_097_152`-step slice), when we
+        // already executed work and the next compiled block simply exceeds `remaining`,
+        // return `.StepLimit` cleanly instead of single-stepping `1..max_block_insns - 1`
+        // tail instructions in the interpreter. Small explicit budgets still step to exact
+        // `max_steps` for strict `StepLimit` parity.
+        let burst_tail_min: u64 = 1_048_576u64
         let aot_only_pinned = blk_is_pinned && slot.aot_only && blk_is_aot && aot_enter_va != 0u64
+        if host_addr != 0u64
+            && blk_insns != 0u32
+            && remaining < blk_insns.to_u64()
+            && !blk_static_host_call
+            && !blk_unguarded_ind_call
+            && stats.steps > 0u64
+            && max_steps >= burst_tail_min
+            && !(blk_is_pinned && slot.aot_only && slot.pinned_stub_banks.is_empty() && !aot_only_pinned)
+        {
+            if cpu_in_buf {
+                if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+                    return .Error { err: e, stats }
+                }
+            }
+            return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
+        }
         if host_addr == 0u64
             || blk_insns == 0u32
             || remaining < blk_insns.to_u64()
@@ -4109,9 +4143,10 @@ priv fn run_burst_locked(
 
         if res.reason == .Bailout || res.insns_executed == 0u64 {
             let is_guarded_call_miss = res.reason == .Bailout && missed_ic != 0u64
+            let is_budget_exhaust = res.reason == .Fallthrough && res.insns_executed == 0u64
             if is_guarded_call_miss {
                 slot.ic_misses += 1u64
-            } else {
+            } else if !is_budget_exhaust {
                 stats.bailouts += 1u64
             }
             if cpu.rip == ctx.return_sentinel {
@@ -4120,7 +4155,9 @@ priv fn run_burst_locked(
                 }
                 return .Stopped { stop: .Returned, call_rip: 0u64, stats }
             }
-            if stats.steps >= max_steps {
+            if stats.steps >= max_steps
+                || (is_budget_exhaust && stats.steps > 0u64 && max_steps >= burst_tail_min)
+            {
                 if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
                     return .Error { err: e, stats }
                 }

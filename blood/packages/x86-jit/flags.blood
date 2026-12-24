@@ -197,7 +197,7 @@ priv fn shift_imm_is_nonzero(ins: x86_ir.DecodedInsn, cnt_op_idx: u8, bits: u32)
 }
 
 /// Conservatively classify `(read_mask, kill_mask, is_terminator)` for `ins`
-/// while advancing `mxcsr_checked` and `mxcsr_no_daz_checked`.
+/// while advancing `mxcsr_checked` and `zmm_checked`.
 ///
 /// Soundness contract:
 /// - `read_mask` is an over-approximation (includes `F_ALL` whenever `ins` may
@@ -209,7 +209,6 @@ priv fn insn_flag_effects(
     opts: JitOptions,
     ignore_deopt_bail: bool,
     mut mxcsr_checked: bool,
-    mut mxcsr_no_daz_checked: bool,
     mut zmm_checked: bool,
 ) -> (u8, u8, bool) {
     if !ins.is_valid() || ins.len == 0u8 || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
@@ -307,7 +306,6 @@ priv fn insn_flag_effects(
             | .Mulx | .Rorx | .Shlx | .Shrx | .Sarx | .Pdep | .Pext => (0u8, 0u8, false)
             .Vldmxcsr => {
                 mxcsr_checked = false
-                mxcsr_no_daz_checked = false
                 (F_ALL, 0u8, false)
             }
             .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist => {
@@ -381,12 +379,8 @@ priv fn insn_flag_effects(
             }
             .Vminps | .Vmaxps | .Vminpd | .Vmaxpd | .Vminss | .Vmaxss | .Vminsd | .Vmaxsd => {
                 let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
-                let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if !ignore_deopt_bail && (need_def || need_daz) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && need_def { F_ALL } else { 0u8 }
                 mxcsr_checked = true
-                if opts.hw_fpcr {
-                    mxcsr_no_daz_checked = true
-                }
                 (r, 0u8, false)
             }
             .Vcvtps2ph => (F_ALL, 0u8, false)
@@ -511,7 +505,6 @@ priv fn insn_flag_effects(
         match ins.mnemonic {
             .Fxrstor | .Fxrstor64 | .Xrstor | .Xrstor64 => {
                 mxcsr_checked = false
-                mxcsr_no_daz_checked = false
                 zmm_checked = false
             }
             _ => {}
@@ -565,7 +558,6 @@ priv fn insn_flag_effects(
         .Xend => (F_ALL, 0u8, true)
         .Ldmxcsr => {
             mxcsr_checked = false
-            mxcsr_no_daz_checked = false
             (F_ALL, 0u8, false)
         }
         .Crc32 => (if opts_has_crc32(opts) { (0u8, 0u8, false) } else { (F_ALL, 0u8, true) })
@@ -685,12 +677,8 @@ priv fn insn_flag_effects(
         }
         .Minss | .Maxss | .Minsd | .Maxsd => {
             let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
-            let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-            let r = if !ignore_deopt_bail && (need_def || need_daz) { F_ALL } else { 0u8 }
+            let r = if !ignore_deopt_bail && need_def { F_ALL } else { 0u8 }
             mxcsr_checked = true
-            if opts.hw_fpcr {
-                mxcsr_no_daz_checked = true
-            }
             (r, 0u8, false)
         }
         .Ucomiss | .Comiss | .Ucomisd | .Comisd => {
@@ -786,16 +774,12 @@ priv fn insn_flag_effects(
                 (F_ALL, 0u8, true)
             }
         }
-        // Packed FP min/max (MXCSR + DAZ guard + optional align16 guard).
+        // Packed FP min/max (MXCSR + optional align16 guard; `DAZ=1` handled inline/cold).
         .Minps | .Minpd | .Maxps | .Maxpd => {
             if validate_xmm_rm128(ins).is_ok() {
                 let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
-                let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if !ignore_deopt_bail && (need_def || need_daz || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && (need_def || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
-                if opts.hw_fpcr {
-                    mxcsr_no_daz_checked = true
-                }
                 (r, 0u8, false)
             } else {
                 (F_ALL, 0u8, true)
@@ -847,7 +831,6 @@ priv fn compute_block_liveness_opts(
     let guest_bytes: u32 = 0u32
     let expected_rip = insns[0u64].ip
     let mxcsr_checked = false
-    let mxcsr_no_daz_checked = false
     let zmm_checked = init_zmm_checked
     let max_n = opts.max_insns.to_u64()
 
@@ -864,7 +847,7 @@ priv fn compute_block_liveness_opts(
             live[limit] = F_ALL
             break
         }
-        let (r, k, is_term) = insn_flag_effects(ins, opts, ignore_deopt_bail, mut mxcsr_checked, mut mxcsr_no_daz_checked, mut zmm_checked)
+        let (r, k, is_term) = insn_flag_effects(ins, opts, ignore_deopt_bail, mut mxcsr_checked, mut zmm_checked)
         reads.push(r)
         kills.push(k)
         limit += 1u64

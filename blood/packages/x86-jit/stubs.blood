@@ -126,6 +126,9 @@ pub const STUB_CTX_OFF_FAST_QPC_FREQ: u64 = 0xE8u64
 pub const STUB_CTX_OFF_FAST_OS_TID: u64 = 0xF0u64
 pub const STUB_CTX_OFF_FAST_TLS_MASK: u64 = 0xF8u64
 pub const STUB_CTX_OFF_FAST_LAST_ERR_DIRTY: u64 = 0x100u64
+/// Nonzero iff the host CPU has ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`), allowing
+/// portable pinned AOT `ldmxcsr` to install mixed `FTZ != DAZ` modes inline.
+pub const STUB_CTX_OFF_HAS_AFP: u64 = 0x108u64
 
 /// Wave G2 additive extended pinned-ABI stub entry VAs inside the first 4 KiB `StubCtx` page
 /// (preserved across `StubRuntime.invalidate_all`).
@@ -613,6 +616,7 @@ pub fn StubRuntime.new(
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_OS_TID, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_TLS_MASK, std.u64.MAX)
     port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_FAST_LAST_ERR_DIRTY, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(base + STUB_CTX_OFF_HAS_AFP, 0u64)
 
     StubRuntime {
         base
@@ -697,6 +701,15 @@ pub fn StubRuntime.set_fast_tls_mask(rt: StubRuntime, mask: u64) needs { port_gu
         return
     }
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_TLS_MASK, mask)
+}
+
+/// Record whether the host runtime supports ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`)
+/// for portable pinned AOT `ldmxcsr` mixed-denormal transitions.
+pub fn StubRuntime.set_has_afp(rt: StubRuntime, enabled: bool) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_HAS_AFP, if enabled { 1u64 } else { 0u64 })
 }
 
 /// Return and clear the flag set when an inline fast thunk updated `TEB + 0x68` (`LastErrorValue`).

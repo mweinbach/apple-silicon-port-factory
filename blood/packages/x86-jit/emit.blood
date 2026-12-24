@@ -107,7 +107,7 @@ priv const O_SWITCH_YIELD_CTR: u32 = x86_cpu.OFF_SWITCH_YIELD_CTR.to_u32()
 @repr(u8)
 @derive(Copy, Eq, Hash, Show)
 pub enum RuntimeBailKind {
-    /// Non-default `MXCSR` control bits (or `DAZ == 1` on packed `min`/`max` under `hw_fpcr`).
+    /// Non-default `MXCSR` control bits (or mixed `FTZ != DAZ` without `FEAT_AFP`).
     MxcsrNonDefault
     /// Misaligned 16/32-byte memory operand (`#GP`) on aligned SSE/VEX or `cmpxchg16b`.
     AlignmentGp
@@ -175,6 +175,16 @@ priv struct YmmClearSite {
     mask: u32
 }
 
+@derive(Copy)
+priv struct DazMinMaxSite {
+    br_pos: u64
+    resume_pos: u64
+    va: u8
+    vb: u8
+    is_max: bool
+    is_f64: bool
+}
+
 /// Per-block ARM64 emission state (exposed for thin compatibility wrappers such
 /// as `x86_jit_ext` so all baseline and extended emitters share one `Emitter`).
 pub struct Emitter {
@@ -188,7 +198,6 @@ pub struct Emitter {
     priv bail_sites: Vec<BailSite>
     priv links: Vec<BlockLink>
     priv mxcsr_checked: bool
-    priv mxcsr_no_daz_checked: bool
     priv flags: FlagState
     priv cur_live_in: u8
     priv cur_live_out: u8
@@ -208,6 +217,7 @@ pub struct Emitter {
     priv budget_sub_word: u32
     priv pinned_epi_jumps: Vec<u64>
     priv ymm_clears: Vec<YmmClearSite>
+    priv daz_minmax_sites: Vec<DazMinMaxSite>
     priv ymm_clean_mask: u16
     /// Deferred static x87 FPU `TOP` register (`0..=7`, or `X87_TOP_UNKNOWN = 0xFF`).
     priv x87_top_known: u8
@@ -256,7 +266,6 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         bail_sites: []
         links: []
         mxcsr_checked: false
-        mxcsr_no_daz_checked: false
         flags: flag_state_mem_all()
         cur_live_in: F_ALL
         cur_live_out: F_ALL
@@ -276,6 +285,7 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         budget_sub_word: A64_NOP
         pinned_epi_jumps: []
         ymm_clears: []
+        daz_minmax_sites: []
         ymm_clean_mask: 0u16
         x87_top_known: X87_TOP_UNKNOWN
         x87_top_dirty: false
@@ -720,6 +730,9 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         }
     }
 
+    // 3b. Cold inline `DAZ=1` subnormal-flushing `min`/`max` stubs.
+    emit_daz_minmax_cold_stubs(mut em)
+
     // 4. Cold RAS return landing pads.
     if !em.ret_pads.is_empty() {
         let pads = std.mem.replace(mut em.ret_pads, [])
@@ -1017,19 +1030,86 @@ priv fn emit_mxcsr_rc_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
     emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
 }
 
-/// Guard once per block that `MXCSR.DAZ == 0` when `opts.hw_fpcr` is `true`.
-/// Packed `minps`/`maxps`/`minpd`/`maxpd` lower to `FCMGT + BSL`, which copies
-/// raw unflushed subnormal bits even when `FPCR.FZ = 1` (`MXCSR = 0x9FC0`).
-/// Preserves live `NZCV` (uses `and` + `cbnz`).
-priv fn emit_mxcsr_no_daz_guard(mut em: Emitter, at_rip: u64, done_count: u32) {
-    if !em.opts.hw_fpcr || em.mxcsr_no_daz_checked {
+/// Flush subnormal `f32` (`is_f64 == false`, `.4s`) or `f64` (`is_f64 == true`, `.2d`)
+/// lanes of `vn` to signed `±0.0` into `vd` (preserving sign bits, normals, `±Inf`,
+/// and unquieted `qNaN`/`sNaN`). `vd` must not alias `vn`. Preserves `NZCV`.
+priv fn emit_daz_flush_vec(mut a: a64_encode.Asm, is_f64: bool, vd: u32, vn: u32) {
+    let ebits: u32 = if is_f64 { 64u32 } else { 32u32 }
+    let size: u32 = if is_f64 { 3u32 } else { 2u32 }
+    let exp_shift: u32 = if is_f64 { 53u32 } else { 24u32 }
+    a.v_shl_i(ebits, vd, vn, 1u32)
+    a.v_shr_i(true, ebits, vd, vd, exp_shift)
+    a.v_cmeq0(size, vd, vd)
+    a.v_shr_i(true, ebits, vd, vd, 1u32)
+    a.v_bic(vd, vn, vd)
+}
+
+/// Emit strict x86 `min`/`max` (`(is_max ? a > b : b > a) ? a : b`) into `V_T2`
+/// without flushing subnormals or touching `NZCV`.
+priv fn emit_raw_minmax_vec(mut a: a64_encode.Asm, is_max: bool, is_f64: bool, va: u32, vb: u32) {
+    if is_max {
+        a.v_fcmgt(is_f64, V_T2, va, vb)
+    } else {
+        a.v_fcmgt(is_f64, V_T2, vb, va)
+    }
+    a.v_bsl(V_T2, va, vb)
+}
+
+/// Emit `DAZ=1` x86 `min`/`max` into `V_T2`, flushing subnormal inputs to signed `±0.0`
+/// using only `V_T2`, `V_T3`, and `V_T5` (preserving `va`, `vb`, `V_T4`, and `NZCV`).
+priv fn emit_daz_minmax_body(mut a: a64_encode.Asm, is_max: bool, is_f64: bool, va: u32, vb: u32) {
+    if va == vb {
+        emit_daz_flush_vec(mut a, is_f64, V_T2, va)
+        return
+    }
+    emit_daz_flush_vec(mut a, is_f64, V_T3, va)
+    emit_daz_flush_vec(mut a, is_f64, V_T5, vb)
+    emit_raw_minmax_vec(mut a, is_max, is_f64, V_T3, V_T5)
+}
+
+priv fn emit_daz_minmax_cold_stubs(mut em: Emitter) {
+    if em.daz_minmax_sites.is_empty() {
+        return
+    }
+    let sites = std.mem.replace(mut em.daz_minmax_sites, [])
+    for site in sites {
+        em.a.bind(site.br_pos)
+        emit_daz_minmax_body(mut em.a, site.is_max, site.is_f64, site.va.to_u32(), site.vb.to_u32())
+        let back = em.a.b()
+        em.a.patch(back, site.resume_pos)
+    }
+}
+
+/// Emit x86 scalar/packed FP `min`/`max` into `V_T2` with exact `DAZ=1` semantics
+/// and zero interpreter bailouts (`va`, `vb` must not alias `V_T2`, `V_T3`, or `V_T5`).
+/// When `opts.hw_fpcr == false`, `emit_mxcsr_default_guard` already guarantees `DAZ == 0`.
+/// In pinned mode, the `DAZ=1` flush path is deferred to the cold tail so the hot path
+/// stays at 4 instructions (`ldr` + `tbnz` + `fcmgt` + `bsl`). Preserves `NZCV` and `V_T4`.
+priv fn emit_minmax_vec(mut em: Emitter, is_max: bool, is_f64: bool, va: u32, vb: u32) {
+    if !em.opts.hw_fpcr {
+        emit_raw_minmax_vec(mut em.a, is_max, is_f64, va, vb)
         return
     }
     em.a.ldr(32u32, R_TMP, em.cpu_reg(), O_MXCSR)
-    emit_logic_imm(mut em, false, 0u32, R_TMP, R_TMP, x86_cpu.MXCSR_DAZ_BIT.to_u64(), R_TMP2)
-    let fail_br = em.a.cbnz(false, R_TMP)
-    emit_bail_br_kind(mut em, fail_br, at_rip, done_count, .MxcsrNonDefault)
-    em.mxcsr_no_daz_checked = true
+    if em.opts.pin_regs {
+        let br_pos = em.a.tbnz(R_TMP, 6u32)
+        emit_raw_minmax_vec(mut em.a, is_max, is_f64, va, vb)
+        em.daz_minmax_sites.push(DazMinMaxSite {
+            br_pos
+            resume_pos: em.a.pos()
+            va: va.to_u8()
+            vb: vb.to_u8()
+            is_max
+            is_f64
+        })
+        return
+    }
+    let no_daz = em.a.tbz(R_TMP, 6u32)
+    emit_daz_minmax_body(mut em.a, is_max, is_f64, va, vb)
+    let done = em.a.b()
+    em.a.bind(no_daz)
+    emit_raw_minmax_vec(mut em.a, is_max, is_f64, va, vb)
+    em.a.bind(done)
 }
 
 /// Verify `(addr & mask) == 0`; otherwise bail out to `at_rip` with `kind`

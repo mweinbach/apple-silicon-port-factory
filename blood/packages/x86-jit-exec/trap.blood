@@ -1340,6 +1340,9 @@ priv fn step_interp_trapped(
             return .Some(.Error { err: .Mem(me), stats })
         }
     }
+    if ins.is_valid() {
+        decode_cache.insert(clone_decoded_insn_local(ins))
+    }
     step_interp_trapped_insn(
         mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
         saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
@@ -1663,14 +1666,15 @@ priv const TRACE_MAX_TRIM_WORDS: u32 = 8u32
 priv const TRACE_MAX_VERIFY_WORDS: u64 = 1024u64
 priv const STATIC_FAST_THUNK_HDR_WORDS: u32 = 2u32 + x86_jit.FAST_THUNK_COUNT
 priv const STATIC_FAST_THUNK_HDR_BYTES: u64 = (STATIC_FAST_THUNK_HDR_WORDS * 4u32).to_u64()
-priv const STATIC_FAST_THUNK_LEGACY_COUNT: u32 = 19u32
+priv const STATIC_FAST_THUNK_LEGACY_COUNT_19: u32 = 19u32
+priv const STATIC_FAST_THUNK_LEGACY_COUNT_23: u32 = 23u32
 
 priv fn static_fast_thunk_hdr_bytes_for_count(count: u32) -> Option<u64> {
     if count == x86_jit.FAST_THUNK_COUNT {
         return .Some(STATIC_FAST_THUNK_HDR_BYTES)
     }
-    if count == STATIC_FAST_THUNK_LEGACY_COUNT {
-        return .Some(((2u32 + STATIC_FAST_THUNK_LEGACY_COUNT) * 4u32).to_u64())
+    if count == STATIC_FAST_THUNK_LEGACY_COUNT_23 || count == STATIC_FAST_THUNK_LEGACY_COUNT_19 {
+        return .Some(((2u32 + count) * 4u32).to_u64())
     }
     .None
 }
@@ -2600,6 +2604,9 @@ priv fn trace_matched_block_pc(
     if is_aot {
         let o_cur_portable = o_cur
         o_cur_portable.cpu_feats = 0u32
+        if is_pinned && !o_cur_portable.opt_region && !o_cur_portable.budget_no_fwd_dec {
+            push_unique_opts(mut base_list, o_cur_portable.with_budget_no_fwd_dec(true))
+        }
         let o_alt_lse2 = o_alt
         o_alt_lse2.lse2_tso = o_cur.lse2_tso
         push_unique_opts(mut base_list, o_cur_portable)
@@ -2616,6 +2623,13 @@ priv fn trace_matched_block_pc(
             let o_feat_flip = o_cur
             o_feat_flip.lse2_tso = !o_cur.lse2_tso
             push_unique_opts(mut base_list, o_feat_flip)
+        }
+        if is_pinned {
+            let n_base = base_list.len()
+            for bi in 0u64..n_base {
+                let ob = base_list[bi]
+                push_unique_opts(mut base_list, ob.with_budget_no_fwd_dec(!ob.budget_no_fwd_dec))
+            }
         }
     } else {
         push_unique_opts(mut base_list, o_cur)

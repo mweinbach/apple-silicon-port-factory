@@ -112,6 +112,13 @@ priv fn ft_all_kinds() -> Vec<x86_jit.FastThunkKind> {
         .RtlLeaveCriticalSection,
         .NtYieldExecution,
         .GetTickCount,
+        .Ceil,
+        .Ceilf,
+        .Isnan,
+        .Floorf,
+        .Fmaxf,
+        .Fminf,
+        .Roundf,
     ]
 }
 
@@ -625,6 +632,47 @@ test "fast thunks cover all 23 kinds on direct and indirect fast paths plus cach
                 assert host_calls == 0u64
             }
 
+            // --- 23..29: Inline FP math fast thunks (`Ceil`..`Roundf`, direct + indirect, cold XMM reload) ---
+            let fp_check_cases: Vec<(u64, u64, u64, u64, u64, bool)> = [
+                (23u64, std.f64.to_bits(-0.5f64), 0u64, 0x8000_0000_0000_0000u64, 0u64, true),
+                (23u64, std.f64.to_bits(2.25f64), 0u64, std.f64.to_bits(3.0f64), 0u64, true),
+                (24u64, 0xDEAD_BEEF_0000_0000u64 | std.f32.to_bits(-1.5f32).to_u64(), 0u64, std.f32.to_bits(-1.0f32).to_u64(), 0u64, true),
+                (25u64, 0x7FF8_0000_0000_0001u64, 0u64, 0x7FF8_0000_0000_0001u64, 1u64, false),
+                (25u64, std.f64.to_bits(1.5f64), 0u64, std.f64.to_bits(1.5f64), 0u64, false),
+                (26u64, std.f32.to_bits(-1.5f32).to_u64(), 0u64, std.f32.to_bits(-2.0f32).to_u64(), 0u64, true),
+                (27u64, 0x7FC0_0000u64, std.f32.to_bits(2.5f32).to_u64(), std.f32.to_bits(2.5f32).to_u64(), 0u64, true),
+                (27u64, 0x8000_0000u64, 0x0000_0000u64, 0x0000_0000u64, 0u64, true),
+                (28u64, std.f32.to_bits(-3.0f32).to_u64(), 0x7FC0_0001u64, std.f32.to_bits(-3.0f32).to_u64(), 0u64, true),
+                (28u64, std.f32.to_bits(-3.0f32).to_u64(), 0x7F80_0001u64, 0x7FC0_0001u64, 0u64, true),
+                (28u64, 0x0000_0000u64, 0x8000_0000u64, 0x8000_0000u64, 0u64, true),
+                (29u64, std.f32.to_bits(2.5f32).to_u64(), 0u64, std.f32.to_bits(3.0f32).to_u64(), 0u64, true),
+                (29u64, std.f32.to_bits(-0.5f32).to_u64(), 0u64, std.f32.to_bits(-1.0f32).to_u64(), 0u64, true),
+                (29u64, 0x3EFF_FFFFu64, 0u64, 0x0000_0000u64, 0u64, true),
+            ]
+            for (ki, x0_lo, x1_lo, want_x0_lo, want_rax, returns_xmm) in fp_check_cases {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.write_gpr(.RAX, 0x5555_6666_7777_8888u64)
+                let ga = x86_exec.GuestArgs.empty()
+                    .with_xmm(0u8, x0_lo, 0xAAAA_BBBB_CCCC_DDDDu64)
+                    .with_xmm(1u8, x1_lo, 0x1111_2222_3333_4444u64)
+                let .Returned { rax: r_fp, .. } = eng.call_guest_jit(mut cpu, callers[ki], ga, 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? else {
+                    assert false
+                    return
+                }
+                assert host_calls == 0u64
+                if returns_xmm {
+                    assert cpu.xmm_get(0u8) == (want_x0_lo, 0u64)
+                } else {
+                    assert r_fp == want_rax
+                    assert cpu.xmm_get(0u8) == (want_x0_lo, 0xAAAA_BBBB_CCCC_DDDDu64)
+                }
+                assert cpu.xmm_get(1u8) == (x1_lo, 0x1111_2222_3333_4444u64)
+            }
+
             // --- Cache clear preserves registrations & config (`pid`, `qpc_freq`, `tls_mask`) ---
             obs.clear()
             port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0u64)?
@@ -997,6 +1045,9 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
         port_guest_mem.wr_u32(bad_hdr + 4u64, 19u32)?
         port_guest_mem.wr_u32(bad_hdr + 8u64, min_off)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        port_guest_mem.wr_u32(bad_hdr + 4u64, 23u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, min_off)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
         port_guest_mem.wr_u32(bad_hdr + 4u64, x86_jit.FAST_THUNK_COUNT)?
         port_guest_mem.wr_u32(bad_hdr + 8u64, min_off - 4u32)?
         assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
@@ -1192,10 +1243,28 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
                     cpu.write_gpr(.RSP, rsp_top)
                     cpu.jx.teb = teb_pg
                     cpu.jx.switch_yield_ctr = 0u32
+                    let ga = x86_exec.GuestArgs.regs(arg0, arg1, 0u64, iat_va)
+                    if i == 23u64 {
+                        ga = ga.with_xmm(0u8, std.f64.to_bits(1.25f64), 0x1234u64)
+                    } else if i == 24u64 {
+                        ga = ga.with_xmm(0u8, std.f32.to_bits(1.25f32).to_u64(), 0x1234u64)
+                    } else if i == 25u64 {
+                        ga = ga.with_xmm(0u8, 0x7FF8_0000_0000_0000u64, 0u64)
+                    } else if i == 26u64 {
+                        ga = ga.with_xmm(0u8, std.f32.to_bits(-1.25f32).to_u64(), 0u64)
+                    } else if i == 27u64 {
+                        ga = ga.with_xmm(0u8, std.f32.to_bits(-2.0f32).to_u64(), 0u64)
+                            .with_xmm(1u8, std.f32.to_bits(3.5f32).to_u64(), 0u64)
+                    } else if i == 28u64 {
+                        ga = ga.with_xmm(0u8, std.f32.to_bits(-2.0f32).to_u64(), 0u64)
+                            .with_xmm(1u8, std.f32.to_bits(3.5f32).to_u64(), 0u64)
+                    } else if i == 29u64 {
+                        ga = ga.with_xmm(0u8, std.f32.to_bits(-1.5f32).to_u64(), 0u64)
+                    }
                     let .Returned { rax, .. } = eng.call_guest_jit(
                         mut cpu,
                         p_call_iat,
-                        x86_exec.GuestArgs.regs(arg0, arg1, 0u64, iat_va),
+                        ga,
                         64u64,
                     ) { _c, mut _u =>
                         host_calls += 1u64
@@ -1265,6 +1334,20 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
                         assert rax == 0u64 && cpu.jx.switch_yield_ctr == 1u32
                     } else if i == 22u64 {
                         assert rax <= 0xFFFF_FFFFu64
+                    } else if i == 23u64 {
+                        assert cpu.xmm_get(0u8) == (std.f64.to_bits(2.0f64), 0u64)
+                    } else if i == 24u64 {
+                        assert cpu.xmm_get(0u8) == (std.f32.to_bits(2.0f32).to_u64(), 0u64)
+                    } else if i == 25u64 {
+                        assert rax == 1u64
+                    } else if i == 26u64 {
+                        assert cpu.xmm_get(0u8) == (std.f32.to_bits(-2.0f32).to_u64(), 0u64)
+                    } else if i == 27u64 {
+                        assert cpu.xmm_get(0u8) == (std.f32.to_bits(3.5f32).to_u64(), 0u64)
+                    } else if i == 28u64 {
+                        assert cpu.xmm_get(0u8) == (std.f32.to_bits(-2.0f32).to_u64(), 0u64)
+                    } else if i == 29u64 {
+                        assert cpu.xmm_get(0u8) == (std.f32.to_bits(-2.0f32).to_u64(), 0u64)
                     }
                 }
             }
@@ -1342,7 +1425,7 @@ test "static PIC fast thunks execute all 23 kinds and aliased bailouts in aot_on
             raw_rt.set_fast_os_tid(my_tid)
             raw_rt.set_fast_tls_mask(1u64 << 3u64)
             for i in 0u64..n_kinds {
-                if (i == 8u64 || i == 22u64) && hw_freq == 24_000_000u64 {
+                if ((i == 8u64 || i == 22u64) && hw_freq == 24_000_000u64) || i >= 23u64 {
                     continue
                 }
                 assert raw_rt.invalidate_all()

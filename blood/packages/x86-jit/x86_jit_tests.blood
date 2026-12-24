@@ -2685,7 +2685,7 @@ test "phase 1c unified single block mixes int cmov bit sse2 atomic and vex" {
     assert blk.guest_bytes == 36u32
     assert blk.exit_reason == .Fallthrough
     assert blk.next_rip == 0x4024u64
-    // `minps` keeps the DAZ guard under `hw_fpcr = true`, and `LOCK` keeps `dmb ish`.
+    // `minps` handles `DAZ=1` inline/cold without bailing; `LOCK` keeps `dmb ish`.
     let hw = JitOptions.default()
     hw.hw_fpcr = true
     hw.stack_tso = false
@@ -2694,14 +2694,13 @@ test "phase 1c unified single block mixes int cmov bit sse2 atomic and vex" {
         return
     }
     assert meta.block.insn_count == 9u32
-    // `MxcsrNonDefault` (FTZ!=DAZ) + `MxcsrNonDefault` (DAZ on minps) + 2x `UnalignedAtomic`
+    // `MxcsrNonDefault` (FTZ!=DAZ) + 2x `UnalignedAtomic`
     // + once-per-block `zmm_hi_dirty` guard on `vaddsd`.
-    assert meta.bail_kinds.len() == 5u64
+    assert meta.bail_kinds.len() == 4u64
     assert meta.bail_kinds[0u64] == .MxcsrNonDefault
-    assert meta.bail_kinds[1u64] == .MxcsrNonDefault
+    assert meta.bail_kinds[1u64] == .UnalignedAtomic
     assert meta.bail_kinds[2u64] == .UnalignedAtomic
-    assert meta.bail_kinds[3u64] == .UnalignedAtomic
-    assert meta.bail_kinds[4u64] == .MxcsrNonDefault
+    assert meta.bail_kinds[3u64] == .MxcsrNonDefault
     assert count_word(meta.block.aot_words.view_of(), 0xD503_3BBFu32) == 2u64 // 2x dmb ish
 }
 
@@ -3933,10 +3932,10 @@ test "phase 1d pinned execution lazy xmm ymm vzeroupper chaining budget and lse2
     }
 }
 
-test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 23 kinds near and far" {
+test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 30 kinds near and far" {
     let bank_base = 0x1_0000_0000u64
     let bank = PinnedStubBank.from_offsets(bank_base, emit_pinned_stub_bank_words(bank_base)?.offs)
-    let kinds: [FastThunkKind; 23] = [
+    let kinds: [FastThunkKind; 30] = [
         .GetCurrentThreadId,
         .GetCurrentProcessId,
         .GetLastError,
@@ -3960,6 +3959,13 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 23 kinds nea
         .RtlLeaveCriticalSection,
         .NtYieldExecution,
         .GetTickCount,
+        .Ceil,
+        .Ceilf,
+        .Isnan,
+        .Floorf,
+        .Fmaxf,
+        .Fminf,
+        .Roundf,
     ]
     for vbase in [bank_base + 0x1000u64, 0x4000_0000_0000u64] {
         for feats in [0u32, port_guest_mem.CPU_FEAT_ECV] {
@@ -3974,7 +3980,7 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 23 kinds nea
 }
 
 test "emit_static_fast_thunk_table_words fits bank 0 and is position independent" {
-    assert FAST_THUNK_COUNT == 23u32
+    assert FAST_THUNK_COUNT == 30u32
     assert STATIC_FAST_THUNK_BANK_OFF == 1024u32
     assert STATIC_FAST_THUNK_END_OFF == 4080u32
     assert STATIC_FAST_THUNK_MAGIC == 0x5446_5041u32
@@ -4000,15 +4006,15 @@ test "emit_static_fast_thunk_table_words fits bank 0 and is position independent
     let words_b = emit_static_fast_thunk_table_words(bank_b)
     assert words_a == words_b
 
-    let max_words = ((STATIC_FAST_THUNK_END_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
-    assert words_a.len() > 25u64
+    let max_words = ((EXT_STUB_BANK_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
+    assert words_a.len() > 32u64
     assert words_a.len() <= max_words
     let end_off = STATIC_FAST_THUNK_BANK_OFF.to_u64() + words_a.len() * 4u64
-    assert end_off <= STATIC_FAST_THUNK_END_OFF.to_u64()
+    assert end_off <= EXT_STUB_BANK_OFF.to_u64()
     assert words_a[0u64] == STATIC_FAST_THUNK_MAGIC
     assert words_a[1u64] == FAST_THUNK_COUNT
 
-    let min_off = STATIC_FAST_THUNK_BANK_OFF + 100u32
+    let min_off = STATIC_FAST_THUNK_BANK_OFF + 128u32
     let prev: u32 = 0u32
     for i in 0u64..FAST_THUNK_COUNT.to_u64() {
         let off = words_a[2u64 + i]
@@ -4451,5 +4457,483 @@ test "g4 codegen density budget_no_fwd_dec paired stack hoisted zmm and cold sta
         assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == std.u64.MAX
         let cz_out = x86_exec.read_cpu_raw(cpu_pg)?
         assert cz_out.rip == code_pg && cz_out.gpr[x86_cpu.GPR_RSP] == rsp_top
+    }
+}
+
+priv fn g4p_check_insn_parity(
+    ins: x86_ir.DecodedInsn,
+    init: x86_cpu.Cpu,
+    pin_va: u64,
+    unp_blk: CompiledBlock,
+    pb: PinnedStubBank,
+    rt: StubRuntime,
+    cpu_pg: u64,
+    has_afp: bool,
+    orig_fpcr: u64,
+    ctx: x86_interp.InterpCtx,
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError, JitError } {
+    let want_next = ins.next_ip()
+    let fpcr = (orig_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK)) | x86_cpu.mxcsr_to_fpcr(init.jx.mxcsr, has_afp)
+
+    let ref_c = init.clone()
+    ref_c.rip = ins.ip
+    port_guest_mem.write_fpcr(orig_fpcr)
+    assert x86_interp.step(mut ref_c, ins, ctx)? == .Step
+
+    // Pinned (`cpu_feats = 0`, `hw_fpcr = true`, cold-tail DAZ flush).
+    let pc = init.clone()
+    pc.rip = ins.ip
+    pc.jx.budget = 16i64
+    pc.jx.table = rt.ctx_addr()
+    pc.jx.target = pin_va
+    x86_exec.write_cpu_raw(cpu_pg, pc)?
+    port_guest_mem.write_fpcr(fpcr)
+    let pret = port_guest_mem.call_jit(pb.enter(), cpu_pg)?
+    port_guest_mem.write_fpcr(orig_fpcr)
+    std.r#test.assert_msg(pret == want_next, "pinned bailed/mismatched: mn=${ins.mnemonic} mx=${init.jx.mxcsr} pret=$pret want=$want_next")
+    let pout = x86_exec.read_cpu_raw(cpu_pg)?
+    std.r#test.assert_msg(
+        pout.xmm_get(0u8) == ref_c.xmm_get(0u8) && pout.ymm_hi_get(0u8) == ref_c.ymm_hi_get(0u8),
+        "pinned xmm0 mismatch: mn=${ins.mnemonic} mx=${init.jx.mxcsr} got=${pout.xmm_get(0u8)}/${pout.ymm_hi_get(0u8)} want=${ref_c.xmm_get(0u8)}/${ref_c.ymm_hi_get(0u8)}",
+    )
+    assert pout.xmm_get(1u8) == ref_c.xmm_get(1u8) && pout.ymm_hi_get(1u8) == ref_c.ymm_hi_get(1u8)
+    assert pout.xmm_get(2u8) == ref_c.xmm_get(2u8) && pout.ymm_hi_get(2u8) == ref_c.ymm_hi_get(2u8)
+
+    // Unpinned (`cpu_feats = 0`, `hw_fpcr = true`, inline DAZ flush).
+    let uc = init.clone()
+    uc.rip = ins.ip
+    port_guest_mem.write_fpcr(fpcr)
+    let ures = exec_block(unp_blk, mut uc, 16u64)?
+    port_guest_mem.write_fpcr(orig_fpcr)
+    std.r#test.assert_msg(
+        ures.reason == .Fallthrough && ures.next_rip == want_next && ures.insns_executed == 1u64,
+        "unpinned bailed/mismatched: mn=${ins.mnemonic} mx=${init.jx.mxcsr} reason=${ures.reason} next=${ures.next_rip} n=${ures.insns_executed}",
+    )
+    std.r#test.assert_msg(
+        uc.xmm_get(0u8) == ref_c.xmm_get(0u8) && uc.ymm_hi_get(0u8) == ref_c.ymm_hi_get(0u8),
+        "unpinned xmm0 mismatch: mn=${ins.mnemonic} mx=${init.jx.mxcsr} got=${uc.xmm_get(0u8)}/${uc.ymm_hi_get(0u8)} want=${ref_c.xmm_get(0u8)}/${ref_c.ymm_hi_get(0u8)}",
+    )
+}
+
+test "g4p inline DAZ min max vcvtps2ph and portable ldmxcsr match interp with zero bailouts" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let has_afp = (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(512u64 * 1024u64)?
+        let rt = StubRuntime.new(StubRuntimeConfig.default())?
+        defer {
+            port_guest_mem.write_fpcr(orig_fpcr)
+            rt.destroy()
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+        }
+        let pb = emit_pinned_stub_bank(mut arena)?
+        rt.bind_pinned_bank(pb)
+        rt.set_has_afp(has_afp)
+        let ctx = x86_interp.InterpCtx.default()
+        let so_d = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+
+        let popts = JitOptions.new_pinned()
+        popts.hw_fpcr = true
+        popts.cpu_feats = 0u32
+        popts.emit_chain_slots = false
+        let uopts = JitOptions.default()
+        uopts.hw_fpcr = true
+        uopts.cpu_feats = 0u32
+
+        let mxcsrs: Vec<u32> = [0x1F80u32, 0x9FC0u32, 0x9FE0u32]
+        if has_afp {
+            mxcsrs.push(0x9F80u32)
+            mxcsrs.push(0x1FC0u32)
+        }
+        let f32_vals: [u32; 10] = [
+            0x0000_0001u32, // +subnorm
+            0x8000_0001u32, // -subnorm
+            0x0000_0000u32, // +0.0
+            0x8000_0000u32, // -0.0
+            0x3F80_0000u32, // +1.0
+            0xBF80_0000u32, // -1.0
+            0x7FC0_1234u32, // qNaN
+            0x7F80_1234u32, // sNaN
+            0x7F80_0000u32, // +Inf
+            0xFF80_0000u32, // -Inf
+        ]
+        let f64_vals: [u64; 10] = [
+            0x0000_0000_0000_0001u64, // +subnorm
+            0x8000_0000_0000_0001u64, // -subnorm
+            0x0000_0000_0000_0000u64, // +0.0
+            0x8000_0000_0000_0000u64, // -0.0
+            0x3FF0_0000_0000_0000u64, // +1.0
+            0xBFF0_0000_0000_0000u64, // -1.0
+            0x7FF8_0000_0000_1234u64, // qNaN
+            0x7FF0_0000_0000_1234u64, // sNaN
+            0x7FF0_0000_0000_0000u64, // +Inf
+            0xFFF0_0000_0000_0000u64, // -Inf
+        ]
+        let ip = 0x4000u64
+        let r0 = x86_ir.Operand.reg(.XMM0)
+        let r1 = x86_ir.Operand.reg(.XMM1)
+        let r2 = x86_ir.Operand.reg(.XMM2)
+        let y0 = x86_ir.Operand.reg(.YMM0)
+        let y1 = x86_ir.Operand.reg(.YMM1)
+        let y2 = x86_ir.Operand.reg(.YMM2)
+
+        // (1) Scalar & packed SSE/VEX f32/f64 min/max (incl. 128/256 and self-alias `va == vb`).
+        let mm_cases: Vec<(x86_ir.DecodedInsn, bool, bool)> = [
+            (mk_ext_insn(ip, 4u8, .Minss, 2u8, r0, r1, 0u32, 32u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Maxss, 2u8, r0, r1, 0u32, 32u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Minss, 2u8, r0, r0, 0u32, 32u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Maxss, 2u8, r0, r0, 0u32, 32u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Minsd, 2u8, r0, r1, 0u32, 64u16), true, false),
+            (mk_ext_insn(ip, 4u8, .Maxsd, 2u8, r0, r1, 0u32, 64u16), true, false),
+            (mk_ext_insn(ip, 4u8, .Minps, 2u8, r0, r1, 0u32, 128u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Maxps, 2u8, r0, r1, 0u32, 128u16), false, false),
+            (mk_ext_insn(ip, 4u8, .Minpd, 2u8, r0, r1, 0u32, 128u16), true, false),
+            (mk_ext_insn(ip, 4u8, .Maxpd, 2u8, r0, r1, 0u32, 128u16), true, false),
+            (mk_vex_insn(ip, .Vminss, 3u8, r0, r1, r2, 32u16), false, true),
+            (mk_vex_insn(ip, .Vmaxss, 3u8, r0, r1, r2, 32u16), false, true),
+            (mk_vex_insn(ip, .Vminsd, 3u8, r0, r1, r2, 64u16), true, true),
+            (mk_vex_insn(ip, .Vmaxsd, 3u8, r0, r1, r2, 64u16), true, true),
+            (mk_vex_insn(ip, .Vminps, 3u8, r0, r1, r2, 128u16), false, true),
+            (mk_vex_insn(ip, .Vmaxps, 3u8, r0, r1, r2, 128u16), false, true),
+            (mk_vex_insn(ip, .Vminpd, 3u8, r0, r1, r2, 128u16), true, true),
+            (mk_vex_insn(ip, .Vmaxpd, 3u8, r0, r1, r2, 128u16), true, true),
+            (mk_vex_insn(ip, .Vminps, 3u8, y0, y1, y2, 256u16), false, true),
+            (mk_vex_insn(ip, .Vmaxps, 3u8, y0, y1, y2, 256u16), false, true),
+            (mk_vex_insn(ip, .Vminpd, 3u8, y0, y1, y2, 256u16), true, true),
+            (mk_vex_insn(ip, .Vmaxpd, 3u8, y0, y1, y2, 256u16), true, true),
+        ]
+        for (ins, is_f64, is_vex) in mm_cases {
+            let .Compiled(pc) = compile_block_outcome_with_stubs([ins.clone()], popts, 0u8, so_d)? else {
+                assert false
+                return
+            }
+            let pblk = move pc.block
+            let pin_va = emit_block_with_pinned_stubs(mut pblk, pc.stub_sites.view_of(), pb, mut arena)?
+            let ublk = compile_block([ins.clone()], uopts)?
+            let _ = emit_block_to_arena(mut ublk, mut arena)?
+            for mx in mxcsrs {
+                for ai in 0u64..10u64 {
+                    for bi in 0u64..10u64 {
+                        let c = x86_cpu.Cpu.new()
+                        c.set_mxcsr(mx)
+                        c.jx.ymm_dirty = 0x0007u16
+                        c.xmm_set(0u8, 0xCAFE_0000_0000_0000u64, 0xDEAD_BEEF_0000_0001u64)
+                        c.ymm_hi_set(0u8, 0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+                        if is_f64 {
+                            let a0 = f64_vals[ai]
+                            let a1 = f64_vals[(ai + 3u64) % 10u64]
+                            let b0 = f64_vals[bi]
+                            let b1 = f64_vals[(bi + 5u64) % 10u64]
+                            if is_vex {
+                                c.xmm_set(1u8, a0, a1)
+                                c.xmm_set(2u8, b0, b1)
+                                c.ymm_hi_set(1u8, a1, a0)
+                                c.ymm_hi_set(2u8, b1, b0)
+                            } else {
+                                c.xmm_set(0u8, a0, a1)
+                                c.xmm_set(1u8, b0, b1)
+                            }
+                        } else {
+                            let a0 = f32_vals[ai].to_u64()
+                            let a1 = f32_vals[(ai + 2u64) % 10u64].to_u64()
+                            let a2 = f32_vals[(ai + 4u64) % 10u64].to_u64()
+                            let a3 = f32_vals[(ai + 6u64) % 10u64].to_u64()
+                            let b0 = f32_vals[bi].to_u64()
+                            let b1 = f32_vals[(bi + 1u64) % 10u64].to_u64()
+                            let b2 = f32_vals[(bi + 3u64) % 10u64].to_u64()
+                            let b3 = f32_vals[(bi + 7u64) % 10u64].to_u64()
+                            let alo = a0 | (a1 << 32)
+                            let ahi = a2 | (a3 << 32)
+                            let blo = b0 | (b1 << 32)
+                            let bhi = b2 | (b3 << 32)
+                            if is_vex {
+                                c.xmm_set(1u8, alo, ahi)
+                                c.xmm_set(2u8, blo, bhi)
+                                c.ymm_hi_set(1u8, ahi, alo)
+                                c.ymm_hi_set(2u8, bhi, blo)
+                            } else {
+                                c.xmm_set(0u8, alo, ahi)
+                                c.xmm_set(1u8, blo, bhi)
+                            }
+                        }
+                        g4p_check_insn_parity(ins, c, pin_va, ublk, pb, rt, cpu_pg, has_afp, orig_fpcr, ctx)?
+                    }
+                }
+            }
+        }
+
+        // (2) `vcvtps2ph` (128- and 256-bit) across rounding overrides and FTZ/DAZ modes.
+        let cvt_vals: [u32; 8] = [
+            0x0000_0001u32, // +f32 subnorm
+            0x8000_0001u32, // -f32 subnorm
+            0x3800_0000u32, // +2^-15 (f16 subnorm)
+            0xB800_0000u32, // -2^-15
+            0x387F_FFFFu32, // just below 2^-14 (tiny before rounding)
+            0x3880_0000u32, // +2^-14 (min f16 normal)
+            0x3FC0_0000u32, // +1.5
+            0xBF80_0000u32, // -1.0
+        ]
+        let cvt_lo = cvt_vals[0u64].to_u64() | (cvt_vals[1u64].to_u64() << 32)
+        let cvt_hi = cvt_vals[2u64].to_u64() | (cvt_vals[3u64].to_u64() << 32)
+        let cvt_ylo = cvt_vals[4u64].to_u64() | (cvt_vals[5u64].to_u64() << 32)
+        let cvt_yhi = cvt_vals[6u64].to_u64() | (cvt_vals[7u64].to_u64() << 32)
+        for is_256 in [false, true] {
+            for imm in [0u64, 1u64, 2u64, 3u64, 4u64] {
+                let src_op = if is_256 { y1 } else { r1 }
+                let ins = mk_vex_insn(ip, .Vcvtps2ph, 3u8, r0, src_op, x86_ir.Operand.imm(imm, 8u16), if is_256 { 256u16 } else { 128u16 })
+                let .Compiled(pc) = compile_block_outcome_with_stubs([ins.clone()], popts, 0u8, so_d)? else {
+                    assert false
+                    return
+                }
+                let pblk = move pc.block
+                let pin_va = emit_block_with_pinned_stubs(mut pblk, pc.stub_sites.view_of(), pb, mut arena)?
+                let ublk = compile_block([ins.clone()], uopts)?
+                let _ = emit_block_to_arena(mut ublk, mut arena)?
+                for mx in mxcsrs {
+                    let c = x86_cpu.Cpu.new()
+                    c.set_mxcsr(mx)
+                    c.jx.ymm_dirty = 0x0003u16
+                    c.xmm_set(1u8, cvt_lo, cvt_hi)
+                    c.ymm_hi_set(1u8, cvt_ylo, cvt_yhi)
+                    g4p_check_insn_parity(ins, c, pin_va, ublk, pb, rt, cpu_pg, has_afp, orig_fpcr, ctx)?
+                }
+            }
+        }
+
+        // (3) Portable pinned AOT `ldmxcsr [rdi]` (`cpu_feats = 0`) uses `StubCtx.STUB_CTX_OFF_HAS_AFP`.
+        let rdi_m4 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RDI, index: .None, scale: 0u8, seg: .None, size_bytes: 4u8 })
+        let ld_ins = mk_ext_insn(ip, 3u8, .Ldmxcsr, 1u8, rdi_m4, x86_ir.Operand.none(), 0u32, 32u16)
+        let .Compiled(ld_c) = compile_block_outcome_with_stubs([ld_ins], popts, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        let ld_blk = move ld_c.block
+        let ld_va = emit_block_with_pinned_stubs(mut ld_blk, ld_c.stub_sites.view_of(), pb, mut arena)?
+        for mix_mx in [0x9F80u32, 0x1FC0u32] {
+            port_guest_mem.wr_u32(data_pg, mix_mx)?
+            // Without runtime AFP flag, bails before mutating `Cpu.jx.mxcsr`.
+            rt.set_has_afp(false)
+            let cb = x86_cpu.Cpu.new()
+            cb.rip = ip
+            cb.gpr[x86_cpu.GPR_RDI] = data_pg
+            cb.jx.budget = 16i64
+            cb.jx.table = rt.ctx_addr()
+            cb.jx.target = ld_va
+            x86_exec.write_cpu_raw(cpu_pg, cb)?
+            port_guest_mem.write_fpcr(orig_fpcr)
+            assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == EXIT_BAILOUT
+            let cb_out = x86_exec.read_cpu_raw(cpu_pg)?
+            assert cb_out.rip == ip && cb_out.jx.mxcsr == x86_cpu.MXCSR_DEFAULT
+            if has_afp {
+                rt.set_has_afp(true)
+                let co = x86_cpu.Cpu.new()
+                co.rip = ip
+                co.gpr[x86_cpu.GPR_RDI] = data_pg
+                co.jx.budget = 16i64
+                co.jx.table = rt.ctx_addr()
+                co.jx.target = ld_va
+                x86_exec.write_cpu_raw(cpu_pg, co)?
+                port_guest_mem.write_fpcr(orig_fpcr)
+                assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == ip + 3u64
+                let got_fpcr = port_guest_mem.read_fpcr()
+                port_guest_mem.write_fpcr(orig_fpcr)
+                let co_out = x86_exec.read_cpu_raw(cpu_pg)?
+                assert co_out.jx.mxcsr == mix_mx
+                assert (got_fpcr & x86_cpu.FPCR_GUEST_MASK) == x86_cpu.mxcsr_to_fpcr(mix_mx, true)
+            }
+        }
+    }
+}
+
+priv fn g4p_call_fp_thunk(
+    pb: PinnedStubBank,
+    thunk_va: u64,
+    cpu_pg: u64,
+    stack_pg: u64,
+    rt: StubRuntime,
+    x0_lo: u64,
+    x1_lo: u64,
+) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError } {
+    let ret_sentinel = 0xDEAD_0000_1234_5678u64
+    let rsp_top = stack_pg + 0x200u64
+    port_guest_mem.wr_u64(rsp_top - 8u64, ret_sentinel)?
+    let c = x86_cpu.Cpu.new()
+    c.gpr[x86_cpu.GPR_RSP] = rsp_top - 8u64
+    c.gpr[x86_cpu.GPR_RAX] = 0x7777_8888_9999_AAAAu64
+    c.xmm_set(0u8, x0_lo, 0x1234_5678_9ABC_DEF0u64)
+    c.xmm_set(1u8, x1_lo, 0x0FED_CBA9_8765_4321u64)
+    c.jx.budget = 64i64
+    c.jx.table = rt.ctx_addr()
+    c.jx.target = thunk_va
+    x86_exec.write_cpu_raw(cpu_pg, c)?
+    let got_ret = port_guest_mem.call_jit(pb.enter(), cpu_pg)?
+    assert got_ret == ret_sentinel
+    let out = x86_exec.read_cpu_raw(cpu_pg)?
+    assert out.gpr[x86_cpu.GPR_RSP] == rsp_top
+    assert out.xmm_get(1u8) == (x1_lo, 0x0FED_CBA9_8765_4321u64)
+    let (rlo, rhi) = out.xmm_get(0u8)
+    (out.gpr[x86_cpu.GPR_RAX], rlo, rhi)
+}
+
+test "g4p seven inline FP fast thunks match IEEE-754 edge cases" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        let rt = StubRuntime.new(StubRuntimeConfig.default())?
+        defer {
+            port_guest_mem.write_fpcr(orig_fpcr)
+            rt.destroy()
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+        }
+        let pb_img = emit_pinned_stub_bank_words(0x1_0000_0000u64)?
+        let pb_ref = PinnedStubBank.from_offsets(0x1_0000_0000u64, pb_img.offs)
+        let apft_words = emit_static_fast_thunk_table_words(pb_ref)
+        let ft_off_w = (STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+        assert !apft_words.is_empty()
+        assert STATIC_FAST_THUNK_BANK_OFF.to_u64() + apft_words.len() * 4u64 <= EXT_STUB_BANK_OFF.to_u64()
+        let bank0 = arena.build_a64(1024u64) { mut asm =>
+            for wi in 0u64..1024u64 {
+                if wi < pb_img.words.len() {
+                    asm.emit(pb_img.words[wi])
+                } else if wi >= ft_off_w && wi < ft_off_w + apft_words.len() {
+                    asm.emit(apft_words[wi - ft_off_w])
+                } else {
+                    asm.emit(A64_NOP)
+                }
+            }
+        }?
+        let pb = PinnedStubBank.from_offsets(bank0, pb_img.offs)
+        rt.bind_pinned_bank(pb)
+
+        let fp_kinds: [FastThunkKind; 7] = [.Ceil, .Ceilf, .Isnan, .Floorf, .Fmaxf, .Fminf, .Roundf]
+        let dyn_vas: Vec<u64> = []
+        let pic_vas: Vec<u64> = []
+        for k in fp_kinds {
+            dyn_vas.push(emit_fast_thunk(0x7FFE_0000_0000_1000u64 + k.to_index().to_u64() * 8u64, k, pb, 0u32, mut arena)?.host_addr)
+            let pv = read_static_fast_thunk_addr(bank0, k)
+            assert pv != 0u64
+            pic_vas.push(pv)
+        }
+
+        let f64_edges: [u64; 12] = [
+            0x0000_0000_0000_0000u64, // +0.0
+            0x8000_0000_0000_0000u64, // -0.0
+            std.f64.to_bits(1.5f64),
+            std.f64.to_bits(-1.5f64),
+            std.f64.to_bits(2.5f64),
+            std.f64.to_bits(-2.5f64),
+            std.f64.to_bits(-0.5f64),
+            0x7FF8_0000_0000_0123u64, // qNaN
+            0x7FF0_0000_0000_0123u64, // sNaN
+            0x7FF0_0000_0000_0000u64, // +Inf
+            0xFFF0_0000_0000_0000u64, // -Inf
+            0x0000_0000_0000_0001u64, // +subnorm
+        ]
+        let f32_edges: [u32; 16] = [
+            0x0000_0000u32, // +0.0
+            0x8000_0000u32, // -0.0
+            std.f32.to_bits(1.5f32),
+            std.f32.to_bits(-1.5f32),
+            std.f32.to_bits(2.5f32),
+            std.f32.to_bits(-2.5f32),
+            std.f32.to_bits(-0.5f32),
+            std.f32.to_bits(0.5f32),
+            0x3EFF_FFFFu32, // 0.5 - 1ulp
+            0xBEFF_FFFFu32, // -0.5 + 1ulp
+            0x4AFF_FFFFu32, // 8388607.5
+            0x7FC0_0123u32, // qNaN
+            0x7F80_0123u32, // sNaN
+            0x7F80_0000u32, // +Inf
+            0xFF80_0000u32, // -Inf
+            0x0000_0001u32, // +subnorm
+        ]
+
+        // Exercise both dynamic (`emit_fast_thunk`) and static PIC (`APFT`) thunks.
+        for is_pic in [false, true] {
+            let vas = if is_pic { pic_vas.view_of() } else { dyn_vas.view_of() }
+            for b in f64_edges {
+                let x = std.f64.from_bits(b)
+                let (_, clo, chi) = g4p_call_fp_thunk(pb, vas[0u64], cpu_pg, stack_pg, rt, b, 0u64)?
+                assert chi == 0u64
+                if x.is_nan() {
+                    assert std.f64.from_bits(clo).is_nan()
+                } else {
+                    assert clo == std.f64.to_bits(std.f64.ceil(x))
+                }
+                let (rax, ilo, ihi) = g4p_call_fp_thunk(pb, vas[2u64], cpu_pg, stack_pg, rt, b, 0u64)?
+                assert rax == (if x.is_nan() { 1u64 } else { 0u64 })
+                assert ilo == b && ihi == 0x1234_5678_9ABC_DEF0u64
+            }
+            for b in f32_edges {
+                let x = std.f32.from_bits(b)
+                let (_, cflo, cfhi) = g4p_call_fp_thunk(pb, vas[1u64], cpu_pg, stack_pg, rt, 0xBEEF_0000_0000_0000u64 | b.to_u64(), 0u64)?
+                assert cfhi == 0u64 && (cflo >> 32) == 0u64
+                if x.is_nan() {
+                    assert std.f32.from_bits(cflo.to_u32()).is_nan()
+                } else {
+                    assert cflo.to_u32() == std.f32.to_bits(std.f32.ceil(x))
+                }
+                let (_, fflo, ffhi) = g4p_call_fp_thunk(pb, vas[3u64], cpu_pg, stack_pg, rt, b.to_u64(), 0u64)?
+                assert ffhi == 0u64 && (fflo >> 32) == 0u64
+                if x.is_nan() {
+                    assert std.f32.from_bits(fflo.to_u32()).is_nan()
+                } else {
+                    assert fflo.to_u32() == std.f32.to_bits(std.f32.floor(x))
+                }
+                // `Roundf` must be ties-away-from-zero across all 4 `FPCR.RMode` settings.
+                for rm in [0u64, 1u64, 2u64, 3u64] {
+                    port_guest_mem.write_fpcr((orig_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_RMODE_MASK)) | (rm << x86_cpu.FPCR_RMODE_SHIFT))
+                    let (_, rlo, rhi) = g4p_call_fp_thunk(pb, vas[6u64], cpu_pg, stack_pg, rt, b.to_u64(), 0u64)?
+                    port_guest_mem.write_fpcr(orig_fpcr)
+                    assert rhi == 0u64 && (rlo >> 32) == 0u64
+                    if x.is_nan() {
+                        assert std.f32.from_bits(rlo.to_u32()).is_nan()
+                    } else {
+                        assert rlo.to_u32() == std.f32.to_bits(std.f32.round(x))
+                    }
+                }
+            }
+            for ab in f32_edges {
+                let xa = std.f32.from_bits(ab)
+                for bb in f32_edges {
+                    let xb = std.f32.from_bits(bb)
+                    let (_, mxlo, mxhi) = g4p_call_fp_thunk(pb, vas[4u64], cpu_pg, stack_pg, rt, ab.to_u64(), bb.to_u64())?
+                    assert mxhi == 0u64 && (mxlo >> 32) == 0u64
+                    let (_, mnlo, mnhi) = g4p_call_fp_thunk(pb, vas[5u64], cpu_pg, stack_pg, rt, ab.to_u64(), bb.to_u64())?
+                    assert mnhi == 0u64 && (mnlo >> 32) == 0u64
+                    let a_snan = (ab & 0x7FFF_FFFFu32) > 0x7F80_0000u32 && (ab & 0x0040_0000u32) == 0u32
+                    let b_snan = (bb & 0x7FFF_FFFFu32) > 0x7F80_0000u32 && (bb & 0x0040_0000u32) == 0u32
+                    if (xa.is_nan() && xb.is_nan()) || a_snan || b_snan {
+                        // IEEE-754-2008 `maxNum`/`minNum` (`fmaxnm`/`fminnm`) quiets any `sNaN`.
+                        assert std.f32.from_bits(mxlo.to_u32()).is_nan()
+                        assert std.f32.from_bits(mnlo.to_u32()).is_nan()
+                    } else if xa.is_nan() {
+                        assert mxlo.to_u32() == bb && mnlo.to_u32() == bb
+                    } else if xb.is_nan() {
+                        assert mxlo.to_u32() == ab && mnlo.to_u32() == ab
+                    } else if (ab == 0x0000_0000u32 && bb == 0x8000_0000u32) || (ab == 0x8000_0000u32 && bb == 0x0000_0000u32) {
+                        assert mxlo.to_u32() == 0x0000_0000u32
+                        assert mnlo.to_u32() == 0x8000_0000u32
+                    } else {
+                        assert mxlo.to_u32() == std.f32.to_bits(std.f32.max(xa, xb))
+                        assert mnlo.to_u32() == std.f32.to_bits(std.f32.min(xa, xb))
+                    }
+                }
+            }
+        }
     }
 }

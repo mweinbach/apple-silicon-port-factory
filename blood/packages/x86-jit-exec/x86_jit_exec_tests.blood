@@ -3520,3 +3520,97 @@ test "fpcr pin across bursts, has_afp from cpu_feats, vex int fpcr elision, and 
         assert port_guest_mem.read_fpcr() == orig_fpcr
     }
 }
+
+test "g4p burst tail returns StepLimit without bailout or interp step and exact small budget" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let orig_tls = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            assert_tls_eq(orig_tls)
+        }
+        let rsp_top = stack_pg + stack_len - 0x100u64
+        // 3-insn loop: `add rax, 1` (4B); `dec rcx` (3B); `jne -9` (2B); `ret` (1B).
+        // `2_097_152 % 3 == 2`, leaving a 2-insn burst tail (< 3-insn block).
+        port_guest_mem.write_from(code_pg, [
+            0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+            0x48u8, 0xFFu8, 0xC9u8,
+            0x75u8, 0xF7u8,
+            0xC3u8,
+        ])?
+        let cfg = x86_jit.JitRunConfig.default()
+        cfg.opts.pin_regs = true
+        cfg.opts.use_stubs = true
+        cfg.opts.hw_fpcr = true
+        cfg.opts.cpu_feats = 0u32
+        let hooks = x86_exec.HookRegistry.new()
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer { let _ = try arena.destroy() }
+        let ctx = x86_interp.InterpCtx.default()
+        ctx.return_sentinel = 0xDEAD_0000_0000_0000u64
+        port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        let st = JitExecState.with_ext(cfg, .Enabled, .Disabled)
+        let obs = st.share()
+        defer { obs.destroy() }
+
+        provide { JitRunnerLive(move st) } {
+            // 1. Large `2_097_152`-step burst exits cleanly on `.StepLimit` with 0 bailouts and 0 interp insns.
+            let c1 = x86_cpu.Cpu.new()
+            c1.rip = code_pg
+            c1.write_gpr(.RSP, rsp_top)
+            c1.write_gpr(.RCX, 1_000_000u64)
+            let out1 = x86_exec.JitRunner.run_burst(mut c1, ctx, 2_097_152u64, cpu_pg, mut dc, mut arena, hooks)
+            let .Stopped { stop: .StepLimit, stats: s1, .. } = out1 else {
+                assert false
+                return
+            }
+            assert s1.steps == 2_097_150u64
+            assert s1.bailouts == 0u64
+            assert s1.interp_insns == 0u64
+            assert c1.rip == code_pg
+            assert c1.read_gpr(.RAX) == 699_050u64
+
+            // 2. Small explicit budget (`17`) still reaches exact `17` with 0 bailouts.
+            let c2 = x86_cpu.Cpu.new()
+            c2.rip = code_pg
+            c2.write_gpr(.RSP, rsp_top)
+            c2.write_gpr(.RCX, 100u64)
+            let out2 = x86_exec.JitRunner.run_burst(mut c2, ctx, 17u64, cpu_pg, mut dc, mut arena, hooks)
+            let .Stopped { stop: .StepLimit, stats: s2, .. } = out2 else {
+                assert false
+                return
+            }
+            assert s2.steps == 17u64
+            assert s2.bailouts == 0u64
+            assert s2.interp_insns == 2u64
+
+            // 3. Portable AOT `ldmxcsr [rdi]` syncs `StubCtx.STUB_CTX_OFF_HAS_AFP` when `set_has_afp(true)`.
+            if (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32 {
+                let p_ld = code_pg + 0x40u64
+                port_guest_mem.write_from(p_ld, [0x0Fu8, 0xAEu8, 0x17u8, 0xC3u8])? // ldmxcsr [rdi]; ret
+                port_guest_mem.wr_u32(data_pg, 0x9F80u32)?
+                obs.set_has_afp(true)
+                let c3 = x86_cpu.Cpu.new()
+                c3.rip = p_ld
+                c3.write_gpr(.RSP, rsp_top)
+                c3.write_gpr(.RDI, data_pg)
+                let out3 = x86_exec.JitRunner.run_burst(mut c3, ctx, 32u64, cpu_pg, mut dc, mut arena, hooks)
+                let .Stopped { stop: .Returned, stats: s3, .. } = out3 else {
+                    assert false
+                    return
+                }
+                assert s3.bailouts == 0u64 && s3.interp_insns == 0u64 && c3.jx.mxcsr == 0x9F80u32
+            }
+        }
+    }
+}
