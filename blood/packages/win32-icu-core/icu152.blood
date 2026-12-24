@@ -1,0 +1,1391 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/icu/icu152.rs (clean-room
+// implementation of the six Windows `icu.dll` grouping-letter and NLS-ICU
+// sorting adapter exports: `CloseDefaultICUGroupingLetters`,
+// `GetDefaultICUGroupingLetters`, `GetICUGroupingLetter`, `SortCloseHandle`,
+// `SortGetHandle`, and `SortGetSearchKey`, plus the 6-slot `SortingHandle`
+// redirect callback sub-band at `SORT_REDIRECT_BASE`).
+
+/// Windows `icu.dll` grouping-letter and NLS-ICU sorting adapter exports.
+namespace win32_icu_core
+
+priv const S_OK: i32 = 0i32
+priv const E_INVALIDARG: i32 = -2_147_024_809i32
+priv const E_OUTOFMEMORY: i32 = -2_147_024_882i32
+
+priv const ERROR_SUCCESS: u32 = 0u32
+priv const ERROR_FILE_NOT_FOUND: u32 = 2u32
+priv const ERROR_INVALID_DATA: u32 = 13u32
+priv const ERROR_OUTOFMEMORY: u32 = 14u32
+priv const ERROR_INVALID_PARAMETER: u32 = 87u32
+priv const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+priv const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const ERROR_ILLEGAL_CHARACTER: u32 = 582u32
+priv const ERROR_NOACCESS: u32 = 998u32
+priv const ERROR_INVALID_FLAGS: u32 = 1004u32
+priv const ERROR_UNIDENTIFIED_ERROR: u32 = 1287u32
+priv const ERROR_INTERNAL_ERROR: u32 = 1359u32
+priv const ERROR_INVALID_INDEX: u32 = 1413u32
+priv const ERROR_FUNCTION_FAILED: u32 = 1627u32
+
+priv const LOCALE_NAME_MAX_LENGTH: u64 = 85u64
+priv const MAX_LIVE_GROUPING_ARRAYS: u64 = 4096u64
+priv const MAX_LIVE_SORT_HANDLES: u64 = 512u64
+priv const MAX_CACHED_COLLATORS_PER_HANDLE: u64 = 64u64
+priv const GROUPING_ENTRY_BYTES: u64 = 0x20u64
+priv const SORTING_HANDLE_BYTES: u64 = 0x110u64
+
+priv const NORM_IGNORECASE: u32 = 0x0000_0001u32
+priv const NORM_IGNORENONSPACE: u32 = 0x0000_0002u32
+priv const NORM_IGNORESYMBOLS: u32 = 0x0000_0004u32
+priv const SORT_DIGITSASNUMBERS: u32 = 0x0000_0008u32
+priv const LINGUISTIC_IGNORECASE: u32 = 0x0000_0010u32
+priv const LINGUISTIC_IGNOREDIACRITIC: u32 = 0x0000_0020u32
+priv const SORT_STRINGSORT: u32 = 0x0000_1000u32
+priv const NORM_IGNOREKANATYPE: u32 = 0x0001_0000u32
+priv const NORM_IGNOREWIDTH: u32 = 0x0002_0000u32
+priv const COMPARE_STOP_AT_NUL_FLAG: u32 = 0x1000_0000u32
+
+priv const FIND_STARTSWITH: u32 = 0x0010_0000u32
+priv const FIND_ENDSWITH: u32 = 0x0020_0000u32
+priv const FIND_FROMSTART: u32 = 0x0040_0000u32
+priv const FIND_FROMEND: u32 = 0x0080_0000u32
+priv const FIND_DIRECTION_MASK: u32 = FIND_STARTSWITH | FIND_ENDSWITH | FIND_FROMSTART | FIND_FROMEND
+
+priv const LCMAP_LOWERCASE: u32 = 0x0000_0100u32
+priv const LCMAP_UPPERCASE: u32 = 0x0000_0200u32
+priv const LCMAP_TITLECASE: u32 = 0x0000_0300u32
+priv const LCMAP_LINGUISTIC_CASING: u32 = 0x0100_0000u32
+priv const COMPARE_STRING_FN: u32 = 1u32
+
+priv const UCOL_ALTERNATE_HANDLING: i32 = 1i32
+priv const UCOL_CASE_LEVEL: i32 = 3i32
+priv const UCOL_STRENGTH: i32 = 5i32
+priv const UCOL_NUMERIC_COLLATION: i32 = 7i32
+
+priv const UCOL_DEFAULT: i32 = -1i32
+priv const UCOL_PRIMARY: i32 = 0i32
+priv const UCOL_SECONDARY: i32 = 1i32
+priv const UCOL_TERTIARY: i32 = 2i32
+priv const UCOL_IDENTICAL: i32 = 15i32
+priv const UCOL_ON: i32 = 17i32
+priv const UCOL_SHIFTED: i32 = 20i32
+priv const UCOL_REORDER_CODE_SPACE: i32 = 0x1000i32
+priv const UCOL_NULLORDER: i32 = -1i32
+priv const USEARCH_DONE: i32 = -1i32
+
+priv const ULOC_ACTUAL_LOCALE: i32 = 0i32
+priv const ULOCDATA_ES_STANDARD: i32 = 0i32
+priv const ULOCDATA_ES_INDEX: i32 = 2i32
+
+priv const BASE_ICU_VERSION_GUID: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Eu8, 0x16u8, 0xB2u8, 0x4Au8,
+    0x96u8, 0xDDu8, 0x3Eu8, 0x34u8, 0x2Bu8, 0xA4u8, 0x03u8, 0x63u8,
+]
+
+priv const ICU_COLLATION_GUID_JUMPLIST: [str; 109] = [
+    "root", "aa", "af", "am", "ar", "as", "az", "be", "bg", "bn",
+    "br", "bs", "bs-Cyrl", "ceb", "chr", "cs", "cu", "cy", "da", "dsb",
+    "ee", "el", "en-US-u-va-posix", "eo", "es", "et", "fa", "fa-AF", "ff-Adlm", "fi",
+    "fil", "fo", "fr-CA", "gl", "gu", "ha", "haw", "he", "hi", "hr",
+    "hsb", "hu", "hy", "ig", "is", "ja", "ka", "kk", "kl", "km",
+    "kn", "ko", "kok", "ky", "lkt", "ln", "lo", "lt", "lv", "mk",
+    "ml", "mn", "mr", "mt", "my", "nb", "ne", "nn", "nso", "om",
+    "or", "pa", "pl", "ps", "ro", "ru", "se", "si", "sk", "sl",
+    "smn", "sq", "sr", "sr-Latn", "ssy", "sv", "ta", "te", "th", "tk",
+    "tn", "to", "tr", "ug", "uk", "ur", "uz", "vi", "vo", "wo",
+    "yi", "yo", "zh", "zh-u-co-stroke", "de-u-co-phonebk", "es-u-co-trad", "ja-u-co-unihan", "zh-u-co-unihan", "zh-u-co-zhuyin",
+]
+
+priv const NLS_SORT_NAMES: [str; 15] = [
+    "de-DE_phoneb", "es-ES_tradnl", "hu-HU_technl", "ja-JP_radstr", "ka-GE_modern",
+    "x-IV_mathan", "zh-CN_phoneb", "zh-CN_stroke", "zh-HK_radstr", "zh-MO_radstr",
+    "zh-MO_stroke", "zh-SG_phoneb", "zh-SG_stroke", "zh-TW_pronun", "zh-TW_radstr",
+]
+
+priv const NLS_SORT_ICU_TARGETS: [str; 15] = [
+    "de-DE-u-co-phonebk", "es-ES-u-co-trad", "hu", "ja-JP-u-co-unihan", "ka",
+    "root", "zh-Hans-CN", "zh-CN-u-co-stroke", "zh-HK-u-co-unihan", "zh-MO-u-co-unihan",
+    "zh-MO-u-co-stroke", "zh-Hans-SG", "zh-SG-u-co-stroke", "zh-TW-u-co-zhuyin", "zh-TW-u-co-unihan",
+]
+
+priv fn map_icu_error_to_win32(err: i32, default_err: u32) -> u32 {
+    match err {
+        0i32 => ERROR_SUCCESS
+        1i32 => ERROR_INVALID_PARAMETER
+        2i32 => ERROR_FILE_NOT_FOUND
+        4i32 => ERROR_FILE_NOT_FOUND
+        3i32 => ERROR_INVALID_DATA
+        13i32 => ERROR_INVALID_DATA
+        14i32 => ERROR_INVALID_DATA
+        17i32 => ERROR_INVALID_DATA
+        5i32 => ERROR_INTERNAL_ERROR
+        7i32 => ERROR_OUTOFMEMORY
+        8i32 => ERROR_INVALID_INDEX
+        10i32 => ERROR_ILLEGAL_CHARACTER
+        11i32 => ERROR_ILLEGAL_CHARACTER
+        12i32 => ERROR_ILLEGAL_CHARACTER
+        15i32 => ERROR_BUFFER_OVERFLOW
+        30i32 => ERROR_NOACCESS
+        _ => default_err
+    }
+}
+
+priv fn hresult_from_win32(win32: u32) -> i32 {
+    if win32 == 0u32 { S_OK } else { (0x8007_0000u32 | (win32 & 0xFFFFu32)).cast_signed() }
+}
+
+priv fn count_ones_u32(v_in: u32) -> u32 {
+    let v = v_in
+    let c = 0u32
+    while v != 0u32 {
+        c += v & 1u32
+        v >>= 1u32
+    }
+    c
+}
+
+priv fn vec_u8_insert(mut v: Vec<u8>, idx: u64, byte: u8) {
+    v.push(0u8)
+    let i = v.len() - 1u64
+    while i > idx {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[idx] = byte
+}
+
+priv fn icu152_open_collator(locale: [u8]) -> Result<u64, u32> needs { IcuCoreHost } {
+    if !IcuCoreHost.has_symbol("ucol_open") { return .Err(ERROR_INTERNAL_ERROR) }
+    let r = IcuCoreHost.open_cstr_status("ucol_open", true, locale, U_ZERO_ERROR)
+    if !r.available { return .Err(ERROR_INTERNAL_ERROR) }
+    if u_failure(r.status) {
+        if r.value != 0u64 { IcuCoreHost.close_handle(HK_COLLATOR, r.value) }
+        return .Err(map_icu_error_to_win32(r.status, ERROR_INTERNAL_ERROR))
+    }
+    if r.value == 0u64 { return .Err(ERROR_INTERNAL_ERROR) }
+    .Ok(r.value)
+}
+
+priv fn icu152_clone_collator(base: u64) -> Result<u64, u32> needs { IcuCoreHost } {
+    let r = if IcuCoreHost.has_symbol("ucol_clone") {
+        IcuCoreHost.open_h_status("ucol_clone", base, U_ZERO_ERROR)
+    } else if IcuCoreHost.has_symbol("ucol_safeClone") {
+        IcuCoreHost.open_h_status("ucol_safeClone", base, U_ZERO_ERROR)
+    } else {
+        return .Err(ERROR_INTERNAL_ERROR)
+    }
+    if !r.available { return .Err(ERROR_INTERNAL_ERROR) }
+    if u_failure(r.status) || r.value == 0u64 {
+        if r.value != 0u64 { IcuCoreHost.close_handle(HK_COLLATOR, r.value) }
+        return .Err(if u_failure(r.status) { map_icu_error_to_win32(r.status, ERROR_INTERNAL_ERROR) } else { ERROR_INTERNAL_ERROR })
+    }
+    .Ok(r.value)
+}
+
+priv fn icu152_strcoll(col: u64, a: [u16], b: [u16]) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.h_u16_2_i32("ucol_strcoll", col, a, b)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn icu152_to_upper_wide(src: [u16], locale: [u8]) -> Vec<u16> needs { IcuCoreHost } {
+    if !IcuCoreHost.has_symbol("u_strToUpper") { return clone_u16s(src) }
+    let cap = (src.len() + 4u64).to_i32()
+    let empty: Vec<u16> = []
+    let r = IcuCoreHost.call_case_map("u_strToUpper", src, true, locale, empty, cap, U_ZERO_ERROR)
+    if !r.available { return clone_u16s(src) }
+    if r.status == U_BUFFER_OVERFLOW_ERROR && r.len > 0i32 {
+        let r2 = IcuCoreHost.call_case_map("u_strToUpper", src, true, locale, empty, r.len, U_ZERO_ERROR)
+        if r2.available && !u_failure(r2.status) && r2.len >= 0i32 {
+            return slice_u16(r2.data, 0u64, r2.len.to_u64())
+        }
+    } else if !u_failure(r.status) && r.len >= 0i32 {
+        return slice_u16(r.data, 0u64, r.len.to_u64())
+    }
+    clone_u16s(src)
+}
+
+priv fn expand_set_data(bounds: [i32], strings: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    let i = 0u64
+    while i + 1u64 < bounds.len() {
+        let lo = bounds[i]
+        let hi = bounds[i + 1u64]
+        let cp = lo
+        while cp < hi {
+            if is_scalar_cp(cp) {
+                let item: Vec<u16> = []
+                push_cp_u16(mut item, cp)
+                out.push(move item)
+            }
+            cp += 1i32
+        }
+        i += 2u64
+    }
+    for j in 0u64..strings.len() {
+        if !strings[j].is_empty() {
+            out.push(clone_u16s(strings[j]))
+        }
+    }
+    out
+}
+
+priv fn sort_indices_by_collator(col: u64, keys: Vec<Vec<u16>>) -> Vec<u64> needs { IcuCoreHost } {
+    let n = keys.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { order.push(i) }
+    let width = 1u64
+    let scratch: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { scratch.push(0u64) }
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = min_u64(left + width, n)
+            let right = min_u64(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if icu152_strcoll(col, keys[order[i]], keys[order[j]]) <= 0i32 {
+                    scratch[k] = order[i]
+                    i += 1u64
+                } else {
+                    scratch[k] = order[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                scratch[k] = order[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                scratch[k] = order[j]
+                j += 1u64
+                k += 1u64
+            }
+            left += width * 2u64
+        }
+        for p in 0u64..n { order[p] = scratch[p] }
+        width *= 2u64
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// AlphabeticIndex (grouping letters)
+// ---------------------------------------------------------------------------
+
+priv struct AlphaBucket {
+    label: Vec<u16>
+    lower_boundary: Vec<u16>
+}
+
+priv struct AlphaIndex {
+    collator: u64
+    buckets: Vec<AlphaBucket>
+}
+
+priv fn alpha_script_of(col: u64, first_scripts: Vec<Vec<u16>>, bound: [u16]) -> Option<u64> needs { IcuCoreHost } {
+    if first_scripts.is_empty() { return .None }
+    let lo = 0u64
+    let hi = first_scripts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if icu152_strcoll(col, bound, first_scripts[mid]) < 0i32 {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    if lo == 0u64 { .None } else { .Some(lo - 1u64) }
+}
+
+priv fn alpha_index_build(locale: [u8]) -> Result<AlphaIndex, i32> needs { IcuCoreHost } {
+    let col = match icu152_open_collator(locale) {
+        .Ok(c) => c
+        .Err(w) => return .Err(hresult_from_win32(w))
+    }
+    let sr = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", col, UCOL_STRENGTH, UCOL_PRIMARY, U_ZERO_ERROR)
+    if !sr.available || u_failure(sr.status) {
+        IcuCoreHost.close_handle(HK_COLLATOR, col)
+        let w = if !sr.available { ERROR_INTERNAL_ERROR } else { map_icu_error_to_win32(sr.status, ERROR_INTERNAL_ERROR) }
+        return .Err(hresult_from_win32(w))
+    }
+    let empty_u16: Vec<u16> = []
+    let raw_scripts: Vec<Vec<u16>> = []
+    let raw_chinese: Vec<Vec<u16>> = []
+    let ce = IcuCoreHost.uset_contractions(col, 1i8, U_ZERO_ERROR)
+    if ce.available && !u_failure(ce.status) {
+        let items = expand_set_data(ce.bounds, ce.strings)
+        for i in 0u64..items.len() {
+            if items[i].len() >= 2u64 && items[i][0u64] == 0xFDD1u16 {
+                if icu152_strcoll(col, items[i], empty_u16) > 0i32 {
+                    raw_scripts.push(clone_u16s(items[i]))
+                }
+            } else if items[i].len() >= 2u64 && items[i][0u64] == 0xFDD0u16 {
+                if icu152_strcoll(col, items[i], empty_u16) > 0i32 {
+                    raw_chinese.push(clone_u16s(items[i]))
+                }
+            }
+        }
+    }
+    let script_ord = sort_indices_by_collator(col, raw_scripts)
+    let first_scripts: Vec<Vec<u16>> = []
+    for i in 0u64..script_ord.len() {
+        let idx = script_ord[i]
+        if !first_scripts.is_empty() && icu152_strcoll(col, first_scripts[first_scripts.len() - 1u64], raw_scripts[idx]) == 0i32 {
+            continue
+        }
+        first_scripts.push(clone_u16s(raw_scripts[idx]))
+    }
+
+    let raw_disp: Vec<Vec<u16>> = []
+    let raw_bound: Vec<Vec<u16>> = []
+    if !raw_chinese.is_empty() {
+        let ch_ord = sort_indices_by_collator(col, raw_chinese)
+        for i in 0u64..ch_ord.len() {
+            let idx = ch_ord[i]
+            raw_disp.push(slice_u16(raw_chinese[idx], 1u64, raw_chinese[idx].len()))
+            raw_bound.push(clone_u16s(raw_chinese[idx]))
+        }
+    } else if IcuCoreHost.has_symbol("ulocdata_open") && IcuCoreHost.has_symbol("ulocdata_getExemplarSet") {
+        let ldr = IcuCoreHost.open_cstr_status("ulocdata_open", true, locale, U_ZERO_ERROR)
+        if ldr.available && ldr.value != 0u64 && !u_failure(ldr.status) {
+            let ex = IcuCoreHost.uset_exemplar(ldr.value, 0u32, ULOCDATA_ES_INDEX, U_ZERO_ERROR)
+            if ex.available && ex.found && !u_failure(ex.status) {
+                let items = expand_set_data(ex.bounds, ex.strings)
+                for i in 0u64..items.len() {
+                    if icu152_strcoll(col, items[i], empty_u16) > 0i32 {
+                        raw_disp.push(clone_u16s(items[i]))
+                        raw_bound.push(clone_u16s(items[i]))
+                    }
+                }
+            } else if ex.available && ex.status == U_MISSING_RESOURCE_ERROR {
+                let ex_std = IcuCoreHost.uset_exemplar(ldr.value, 0u32, ULOCDATA_ES_STANDARD, U_ZERO_ERROR)
+                if ex_std.available && ex_std.found && !u_failure(ex_std.status) {
+                    let items = expand_set_data(ex_std.bounds, ex_std.strings)
+                    for i in 0u64..items.len() {
+                        if icu152_strcoll(col, items[i], empty_u16) > 0i32 {
+                            raw_disp.push(icu152_to_upper_wide(items[i], locale))
+                            raw_bound.push(clone_u16s(items[i]))
+                        }
+                    }
+                }
+            }
+            IcuCoreHost.close_handle(HK_LOCDATA, ldr.value)
+        } else if ldr.value != 0u64 {
+            IcuCoreHost.close_handle(HK_LOCDATA, ldr.value)
+        }
+    }
+
+    let lbl_ord = sort_indices_by_collator(col, raw_bound)
+    let uniq_disp: Vec<Vec<u16>> = []
+    let uniq_bound: Vec<Vec<u16>> = []
+    for i in 0u64..lbl_ord.len() {
+        let idx = lbl_ord[i]
+        if !uniq_bound.is_empty() && icu152_strcoll(col, uniq_bound[uniq_bound.len() - 1u64], raw_bound[idx]) == 0i32 {
+            continue
+        }
+        uniq_disp.push(clone_u16s(raw_disp[idx]))
+        uniq_bound.push(clone_u16s(raw_bound[idx]))
+    }
+
+    let buckets: Vec<AlphaBucket> = []
+    buckets.push(AlphaBucket { label: [33u16], lower_boundary: [] })
+    let has_last_script = false
+    let last_script = 0u64
+    for i in 0u64..uniq_disp.len() {
+        let cur_opt = alpha_script_of(col, first_scripts, uniq_bound[i])
+        if has_last_script && cur_opt is .Some(cur) {
+            if cur > last_script + 1u64 && last_script + 1u64 < first_scripts.len() {
+                buckets.push(AlphaBucket {
+                    label: [0x2026u16]
+                    lower_boundary: clone_u16s(first_scripts[last_script + 1u64])
+                })
+            }
+        }
+        buckets.push(AlphaBucket {
+            label: clone_u16s(uniq_disp[i])
+            lower_boundary: clone_u16s(uniq_bound[i])
+        })
+        if cur_opt is .Some(cur) {
+            has_last_script = true
+            last_script = cur
+        }
+    }
+    if has_last_script && last_script + 1u64 < first_scripts.len() {
+        buckets.push(AlphaBucket {
+            label: [0x2026u16]
+            lower_boundary: clone_u16s(first_scripts[last_script + 1u64])
+        })
+    } else if !has_last_script && buckets.len() == 1u64 {
+        let ob = if !first_scripts.is_empty() { clone_u16s(first_scripts[0u64]) } else { [] }
+        buckets.push(AlphaBucket { label: [0x2026u16], lower_boundary: move ob })
+    }
+    .Ok(AlphaIndex { collator: col, buckets: move buckets })
+}
+
+priv fn alpha_bucket_for_unit(idx: AlphaIndex, unit: u16) -> u64 needs { IcuCoreHost } {
+    if idx.buckets.len() <= 1u64 { return 0u64 }
+    let probe: Vec<u16> = [unit]
+    let lo = 0u64
+    let hi = idx.buckets.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if idx.buckets[mid].lower_boundary.is_empty() || icu152_strcoll(idx.collator, probe, idx.buckets[mid].lower_boundary) < 0i32 {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    lo
+}
+
+priv fn convert_locale_name(locale_name: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if locale_name == 0u64 { return .Ok([]) }
+    let len = match checked_terminated_len_u16(locale_name, LOCALE_NAME_MAX_LENGTH) {
+        .Ok(n) => n
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    if len == LOCALE_NAME_MAX_LENGTH { return .Err(E_INVALIDARG) }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let u = guest_rd_u16(wrap_add64(locale_name, i * 2u64)) ?? 0u16
+        if u > 0x7Fu16 || u == 0u16 { return .Err(E_INVALIDARG) }
+        out.push(u16_low_u8(u))
+    }
+    .Ok(move out)
+}
+
+priv fn alloc_cotask_wide_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(need) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(need, 2u64) else { return 0u64 }
+    let mem = IcuCoreHost.co_task_mem_alloc(bytes)
+    if mem == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        guest_wr_u16(wrap_add64(mem, i * 2u64), units[i])
+    }
+    guest_wr_u16(wrap_add64(mem, units.len() * 2u64), 0u16)
+    mem
+}
+
+// ---------------------------------------------------------------------------
+// Grouping letter exports
+// ---------------------------------------------------------------------------
+
+priv fn close_default_icu_grouping_letters_impl(mut st: IcuCoreState, letters: u64, _count: i32) needs { port_guest_mem.GuestMemSys } {
+    if letters == 0u64 { return }
+    if st.grouping_arrays.remove(letters) is .Some(rec) {
+        for i in 0u64..rec.label_vas.len() {
+            heap_free(mut st, rec.label_vas[i])
+        }
+        heap_free(mut st, rec.array_va)
+    }
+}
+
+priv fn get_default_icu_grouping_letters_impl(mut st: IcuCoreState, locale_name: u64, out_letters: u64, out_count: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let oc_end = checked_add64(out_count, 4u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let ol_end = checked_add64(out_letters, 8u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if out_letters < oc_end && out_count < ol_end { return E_INVALIDARG }
+    if !text_span(out_letters, 1u64, 8u64, true) || !text_span(out_count, 1u64, 4u64, true) {
+        if text_span(out_letters, 1u64, 8u64, true) { guest_wr_u64(out_letters, 0u64) }
+        if text_span(out_count, 1u64, 4u64, true) { guest_wr_i32(out_count, 0i32) }
+        return E_INVALIDARG
+    }
+    guest_wr_u64(out_letters, 0u64)
+    guest_wr_i32(out_count, 0i32)
+    let locale = match convert_locale_name(locale_name) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let idx = match alpha_index_build(locale) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    IcuCoreHost.close_handle(HK_COLLATOR, idx.collator)
+    let count = idx.buckets.len()
+    if st.grouping_arrays.len() >= MAX_LIVE_GROUPING_ARRAYS { return E_OUTOFMEMORY }
+    let .Some(array_bytes) = checked_mul64(count, GROUPING_ENTRY_BYTES) else { return E_OUTOFMEMORY }
+    let .Some(arr_va) = heap_alloc(mut st, max_u64(array_bytes, 1u64)) else { return E_OUTOFMEMORY }
+    let label_vas: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let lva = alloc_u16_z(mut st, idx.buckets[i].label)
+        if lva == 0u64 {
+            for j in 0u64..label_vas.len() { heap_free(mut st, label_vas[j]) }
+            heap_free(mut st, arr_va)
+            return E_OUTOFMEMORY
+        }
+        label_vas.push(lva)
+        let entry_va = wrap_add64(arr_va, i * GROUPING_ENTRY_BYTES)
+        guest_wr_u32(entry_va, 0u32)
+        guest_wr_u32(wrap_add64(entry_va, 4u64), 0u32)
+        guest_wr_u64(wrap_add64(entry_va, 8u64), lva)
+        guest_wr_u64(wrap_add64(entry_va, 16u64), 0u64)
+        guest_wr_u64(wrap_add64(entry_va, 24u64), 0u64)
+    }
+    st.grouping_arrays.insert(arr_va, GroupingArrayEntry { array_va: arr_va, label_vas: move label_vas })
+    guest_wr_u64(out_letters, arr_va)
+    guest_wr_i32(out_count, count.to_i32())
+    S_OK
+}
+
+priv fn get_icu_grouping_letter_impl(locale_name: u64, input: u64, out_label1: u64, out_label2: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if (out_label1 != 0u64 && !text_span(out_label1, 1u64, 8u64, true))
+        || (out_label2 != 0u64 && !text_span(out_label2, 1u64, 8u64, true))
+        || (out_label1 != 0u64 && out_label2 != 0u64 && abs_diff_u64(out_label1, out_label2) < 8u64)
+    {
+        return E_INVALIDARG
+    }
+    if out_label1 != 0u64 { guest_wr_u64(out_label1, 0u64) }
+    if out_label2 != 0u64 { guest_wr_u64(out_label2, 0u64) }
+    let locale = match convert_locale_name(locale_name) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if !text_span(input, 1u64, 2u64, false) { return E_INVALIDARG }
+    let idx = match alpha_index_build(locale) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let first_unit = guest_rd_u16(input) ?? 0u16
+    let bi = alpha_bucket_for_unit(idx, first_unit)
+    IcuCoreHost.close_handle(HK_COLLATOR, idx.collator)
+    let label = clone_u16s(idx.buckets[bi].label)
+    let alloc1 = 0u64
+    if out_label1 != 0u64 {
+        alloc1 = alloc_cotask_wide_z(label)
+        if alloc1 == 0u64 { return E_OUTOFMEMORY }
+        guest_wr_u64(out_label1, alloc1)
+    }
+    if out_label2 != 0u64 {
+        let alloc2 = alloc_cotask_wide_z(label)
+        if alloc2 == 0u64 {
+            if out_label1 != 0u64 && alloc1 != 0u64 {
+                let _ = IcuCoreHost.co_task_mem_free(alloc1)
+                guest_wr_u64(out_label1, 0u64)
+            }
+            return E_OUTOFMEMORY
+        }
+        guest_wr_u64(out_label2, alloc2)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Sorting adapter helpers
+// ---------------------------------------------------------------------------
+
+priv fn are_collation_flags_valid(flags: u32) -> bool {
+    if (flags & 0xB7FC_EFC0u32) != 0u32 { return false }
+    if (flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC)) == (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC) {
+        return false
+    }
+    if (flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) == (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) {
+        return false
+    }
+    true
+}
+
+priv fn get_max_strength(cur: i32, cand: i32) -> Result<i32, u32> {
+    if cur < UCOL_DEFAULT || cur > 16i32 || cand < UCOL_DEFAULT || cand > 16i32 {
+        return .Err(ERROR_INTERNAL_ERROR)
+    }
+    .Ok(if cur == UCOL_DEFAULT { cand } else { min_i32(cur, cand) })
+}
+
+priv fn write_mapped_guid(dst: u64, bcp47: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let is_root = bcp47.is_empty() || bytes_eq_ignore_ascii(bcp47, "und")
+    let found = -1i32
+    if is_root {
+        found = 0i32
+    } else {
+        for i in 0u64..109u64 {
+            if bytes_eq_ignore_ascii(bcp47, ICU_COLLATION_GUID_JUMPLIST[i]) {
+                found = i.to_i32()
+                break
+            }
+        }
+    }
+    if found < 0i32 {
+        guest_zero(dst, 16u64)
+        return
+    }
+    for i in 0u64..16u64 {
+        guest_wr_u8(wrap_add64(dst, i), BASE_ICU_VERSION_GUID[i])
+    }
+    guest_wr_u32(dst, found.cast_unsigned())
+}
+
+priv fn build_collator_for_flags(base: u64, flags: u32) -> Result<u64, u32> needs { IcuCoreHost } {
+    if !are_collation_flags_valid(flags) { return .Err(ERROR_INVALID_FLAGS) }
+    let col = match icu152_clone_collator(base) {
+        .Ok(c) => c
+        .Err(w) => return .Err(w)
+    }
+    if !IcuCoreHost.has_symbol("ucol_setAttribute") || !IcuCoreHost.has_symbol("ucol_setMaxVariable") {
+        IcuCoreHost.close_handle(HK_COLLATOR, col)
+        return .Err(ERROR_INTERNAL_ERROR)
+    }
+    let err = U_ZERO_ERROR
+    let strength = UCOL_DEFAULT
+    let case_level = false
+    let set_max_var_space = true
+    let alt_shifted = (flags & SORT_STRINGSORT) == 0u32
+    if (flags & SORT_DIGITSASNUMBERS) != 0u32 {
+        let r = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", col, UCOL_NUMERIC_COLLATION, UCOL_ON, err)
+        err = if r.available { r.status } else { U_INTERNAL_PROGRAM_ERROR }
+    }
+    if (flags & NORM_IGNORENONSPACE) != 0u32 {
+        strength = UCOL_PRIMARY
+        case_level = true
+    }
+    if (flags & LINGUISTIC_IGNOREDIACRITIC) != 0u32 {
+        strength = UCOL_PRIMARY
+        case_level = true
+    }
+    if (flags & NORM_IGNORESYMBOLS) != 0u32 {
+        strength = UCOL_TERTIARY
+        alt_shifted = true
+        set_max_var_space = false
+    }
+    let s1 = get_max_strength(strength, if (flags & NORM_IGNOREWIDTH) != 0u32 { UCOL_SECONDARY } else { UCOL_IDENTICAL })
+    match s1 {
+        .Ok(v) => strength = v
+        .Err(w) => {
+            IcuCoreHost.close_handle(HK_COLLATOR, col)
+            return .Err(w)
+        }
+    }
+    let s2 = get_max_strength(strength, if (flags & NORM_IGNOREKANATYPE) != 0u32 { UCOL_SECONDARY } else { UCOL_IDENTICAL })
+    match s2 {
+        .Ok(v) => strength = v
+        .Err(w) => {
+            IcuCoreHost.close_handle(HK_COLLATOR, col)
+            return .Err(w)
+        }
+    }
+    if (flags & LINGUISTIC_IGNORECASE) != 0u32 {
+        match get_max_strength(strength, UCOL_SECONDARY) {
+            .Ok(v) => strength = v
+            .Err(w) => {
+                IcuCoreHost.close_handle(HK_COLLATOR, col)
+                return .Err(w)
+            }
+        }
+        case_level = false
+    }
+    if (flags & NORM_IGNORECASE) != 0u32 {
+        match get_max_strength(strength, UCOL_SECONDARY) {
+            .Ok(v) => strength = v
+            .Err(w) => {
+                IcuCoreHost.close_handle(HK_COLLATOR, col)
+                return .Err(w)
+            }
+        }
+    } else if case_level {
+        let r = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", col, UCOL_CASE_LEVEL, UCOL_ON, err)
+        err = if r.available { r.status } else { U_INTERNAL_PROGRAM_ERROR }
+    }
+    if alt_shifted {
+        let r = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", col, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, err)
+        err = if r.available { r.status } else { U_INTERNAL_PROGRAM_ERROR }
+    }
+    if set_max_var_space {
+        let r = IcuCoreHost.h_void_i32_status("ucol_setMaxVariable", col, UCOL_REORDER_CODE_SPACE, err)
+        err = if r.available { r.status } else { U_INTERNAL_PROGRAM_ERROR }
+    }
+    if strength != UCOL_DEFAULT {
+        if strength < 0i32 || strength > 16i32 {
+            IcuCoreHost.close_handle(HK_COLLATOR, col)
+            return .Err(ERROR_INTERNAL_ERROR)
+        }
+        let r = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", col, UCOL_STRENGTH, strength, err)
+        err = if r.available { r.status } else { U_INTERNAL_PROGRAM_ERROR }
+    }
+    if u_failure(err) {
+        IcuCoreHost.close_handle(HK_COLLATOR, col)
+        return .Err(map_icu_error_to_win32(err, ERROR_UNIDENTIFIED_ERROR))
+    }
+    .Ok(col)
+}
+
+priv fn sort_collator_for_flags(mut st: IcuCoreState, handle: u64, flags: u32) -> Result<u64, u32> needs { IcuCoreHost } {
+    let .Some(sh) = st.sort_handles.remove(handle) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if !are_collation_flags_valid(flags) {
+        st.sort_handles.insert(handle, move sh)
+        return .Err(ERROR_INVALID_FLAGS)
+    }
+    for i in 0u64..sh.cached_flags.len() {
+        if sh.cached_flags[i] == flags {
+            let found = sh.cached_collators[i]
+            st.sort_handles.insert(handle, move sh)
+            return .Ok(found)
+        }
+    }
+    let built = build_collator_for_flags(sh.base_collator, flags)
+    match built {
+        .Ok(col) => {
+            if sh.cached_flags.len() >= MAX_CACHED_COLLATORS_PER_HANDLE && !sh.cached_flags.is_empty() {
+                let evicted = sh.cached_collators[0u64]
+                if evicted != 0u64 { IcuCoreHost.close_handle(HK_COLLATOR, evicted) }
+                sh.cached_flags[0u64] = flags
+                sh.cached_collators[0u64] = col
+            } else {
+                sh.cached_flags.push(flags)
+                sh.cached_collators.push(col)
+            }
+            st.sort_handles.insert(handle, move sh)
+            .Ok(col)
+        }
+        .Err(w) => {
+            st.sort_handles.insert(handle, move sh)
+            .Err(w)
+        }
+    }
+}
+
+priv fn minimal_primary_weight(mut st: IcuCoreState, col: u64) -> Option<u8> needs { IcuCoreHost } {
+    if st.min_primary_weight != 0u8 { return .Some(st.min_primary_weight) }
+    let probe: Vec<u16> = [0xFFFEu16]
+    let er = IcuCoreHost.open_h_u16_status("ucol_openElements", col, probe, U_ZERO_ERROR)
+    if !er.available || u_failure(er.status) || er.value == 0u64 {
+        if er.value != 0u64 { IcuCoreHost.close_handle(HK_COL_ELEMS, er.value) }
+        return .None
+    }
+    let nr = IcuCoreHost.h_i32_status("ucol_next", er.value, U_ZERO_ERROR)
+    IcuCoreHost.close_handle(HK_COL_ELEMS, er.value)
+    if !nr.available || u_failure(nr.status) || nr.value == UCOL_NULLORDER || nr.value == 0i32 {
+        return .None
+    }
+    let primary = (nr.value.cast_unsigned() >> 16u32) & 0xFFFFu32
+    let hi = ((primary >> 8u32) & 0xFFu32).to_u8()
+    let lo = (primary & 0xFFu32).to_u8()
+    if primary == 0u32 || lo != 0u8 || hi == 0u8 || hi == 1u8 { return .None }
+    st.min_primary_weight = hi
+    .Some(hi)
+}
+
+priv fn generate_prefix_search_key(mut st: IcuCoreState, include_secondary: bool, col: u64, units: [u16]) -> Result<Vec<u8>, i32> needs { IcuCoreHost } {
+    if units.is_empty() || units[0u64] == 0u16 { return .Ok([]) }
+    let er = IcuCoreHost.open_h_u16_status("ucol_openElements", col, units, U_ZERO_ERROR)
+    if !er.available { return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    if u_failure(er.status) || er.value == 0u64 {
+        if er.value != 0u64 { IcuCoreHost.close_handle(HK_COL_ELEMS, er.value) }
+        return .Err(if u_failure(er.status) { er.status } else { U_INTERNAL_PROGRAM_ERROR })
+    }
+    let elems = er.value
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    if !include_secondary {
+        while true {
+            let nr = IcuCoreHost.h_i32_status("ucol_next", elems, U_ZERO_ERROR)
+            if !nr.available || u_failure(nr.status) {
+                IcuCoreHost.close_handle(HK_COL_ELEMS, elems)
+                return .Err(if !nr.available { U_INTERNAL_PROGRAM_ERROR } else { nr.status })
+            }
+            if nr.value == UCOL_NULLORDER { break }
+            if nr.value == 0i32 { continue }
+            let primary = (nr.value.cast_unsigned() >> 16u32) & 0xFFFFu32
+            if primary == 0u32 { continue }
+            out.push(((primary >> 8u32) & 0xFFu32).to_u8())
+            let lo = (primary & 0xFFu32).to_u8()
+            if lo != 0u8 { out.push(lo) }
+        }
+        IcuCoreHost.close_handle(HK_COL_ELEMS, elems)
+        return .Ok(move out)
+    }
+    let .Some(min_w) = minimal_primary_weight(mut st, col) else {
+        IcuCoreHost.close_handle(HK_COL_ELEMS, elems)
+        return .Err(U_INTERNAL_PROGRAM_ERROR)
+    }
+    let first_ce = true
+    let prev_bytes = 0u64
+    while true {
+        let nr = IcuCoreHost.h_i32_status("ucol_next", elems, U_ZERO_ERROR)
+        if !nr.available || u_failure(nr.status) {
+            IcuCoreHost.close_handle(HK_COL_ELEMS, elems)
+            return .Err(if !nr.available { U_INTERNAL_PROGRAM_ERROR } else { nr.status })
+        }
+        if nr.value == UCOL_NULLORDER { break }
+        if nr.value == 0i32 { continue }
+        let ce = nr.value.cast_unsigned()
+        let primary = (ce >> 16u32) & 0xFFFFu32
+        let p_hi = ((primary >> 8u32) & 0xFFu32).to_u8()
+        let p_lo = (primary & 0xFFu32).to_u8()
+        let sec = ((ce >> 8u32) & 0xFFu32).to_u8()
+        if first_ce || primary != 0u32 {
+            first_ce = false
+            prev_bytes = 0u64
+            if primary != 0u32 {
+                out.push(p_hi)
+                prev_bytes = 1u64
+                if p_lo != 0u8 {
+                    out.push(p_lo)
+                    prev_bytes = 2u64
+                }
+            }
+            out.push(sec)
+            prev_bytes += 1u64
+        } else {
+            let split = if out.len() >= prev_bytes { out.len() - prev_bytes } else { 0u64 }
+            vec_u8_insert(mut out, split, min_w)
+            out.push(sec)
+            prev_bytes = 1u64
+        }
+    }
+    IcuCoreHost.close_handle(HK_COL_ELEMS, elems)
+    .Ok(move out)
+}
+
+priv fn read_sort_wide(src: u64, cch: i32) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let eff = if cch < 0i32 { -1i32 } else { cch }
+    match checked_wide_input(src, eff) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6 `SortingHandle` redirect callbacks (`SORT_REDIRECT_BASE + slot * 16`)
+// ---------------------------------------------------------------------------
+
+priv fn sort_get_sort_key_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || cch_src == 0i32 || cb_dst < 0i32 || (dst == 0u64 && cb_dst > 0i32) || src == dst || (cb_dst > 0i32 && !text_span(dst, cb_dst.to_u64(), 1u64, true)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if !st.sort_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let units = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    if !IcuCoreHost.has_symbol("ucol_getSortKey") {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0i32
+    }
+    let col = match sort_collator_for_flags(mut st, handle, flags) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    let pre = IcuCoreHost.h_u16_fmt_u8("ucol_getSortKey", col, units, 0i32, U_ZERO_ERROR)
+    if !pre.available {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0i32
+    }
+    let needed = pre.len
+    if needed <= 0i32 { return 0i32 }
+    if cb_dst == 0i32 { return needed }
+    if needed > cb_dst {
+        guest_wr_u8(dst, 0u8)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    let full = IcuCoreHost.h_u16_fmt_u8("ucol_getSortKey", col, units, needed, U_ZERO_ERROR)
+    if !full.available {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0i32
+    }
+    let copy_len = min_u64(max_i32(full.len, 0i32).to_u64(), min_u64(cb_dst.to_u64(), full.data.len()))
+    for i in 0u64..copy_len { guest_wr_u8(wrap_add64(dst, i), full.data[i]) }
+    full.len
+}
+
+priv fn sort_change_case_cb(st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cch_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || cch_src == 0i32 || cch_dst < 0i32 || (dst == 0u64 && cch_dst > 0i32) || (cch_dst > 0i32 && !text_span(dst, cch_dst.to_u64(), 2u64, true)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let mode = flags & (0xFFFF_FFFFu32 - LCMAP_LINGUISTIC_CASING)
+    if mode != LCMAP_LOWERCASE && mode != LCMAP_UPPERCASE && mode != LCMAP_TITLECASE {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0i32
+    }
+    let .Some(sh) = st.sort_handles.get_view(handle) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let units = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    let locale = sh.locale_bytes.clone()
+    let cap = (units.len() + 4u64).to_i32()
+    let empty: Vec<u16> = []
+    let op = if mode == LCMAP_LOWERCASE { "u_strToLower" } else if mode == LCMAP_UPPERCASE { "u_strToUpper" } else { "u_strToTitle" }
+    let r = if mode == LCMAP_TITLECASE {
+        IcuCoreHost.call_str_to_title(units, 0u64, true, locale, empty, cap, U_ZERO_ERROR)
+    } else {
+        IcuCoreHost.call_case_map(op, units, true, locale, empty, cap, U_ZERO_ERROR)
+    }
+    if !r.available {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0i32
+    }
+    let final_r = if r.status == U_BUFFER_OVERFLOW_ERROR && r.len > 0i32 {
+        if mode == LCMAP_TITLECASE {
+            IcuCoreHost.call_str_to_title(units, 0u64, true, locale, empty, r.len, U_ZERO_ERROR)
+        } else {
+            IcuCoreHost.call_case_map(op, units, true, locale, empty, r.len, U_ZERO_ERROR)
+        }
+    } else {
+        move r
+    }
+    if !final_r.available || u_failure(final_r.status) || final_r.len < 0i32 {
+        set_last_error(map_icu_error_to_win32(final_r.status, ERROR_INTERNAL_ERROR))
+        return 0i32
+    }
+    let out = slice_u16(final_r.data, 0u64, final_r.len.to_u64())
+    if cch_src < 0i32 { out.push(0u16) }
+    let total = out.len().to_i32()
+    if cch_dst == 0i32 { return total }
+    if total > cch_dst {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    write_u16_slice(dst, out, out.len())
+    total
+}
+
+priv fn sort_compare_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, s1: u64, cch1: i32, s2: u64, cch2: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if s1 == 0u64 || s2 == 0u64 || !st.sort_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let stop_nul = (flags & COMPARE_STOP_AT_NUL_FLAG) != 0u32
+    let col_flags = flags & (0xFFFF_FFFFu32 - COMPARE_STOP_AT_NUL_FLAG)
+    let v1 = match read_sort_wide(s1, cch1) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    let v2 = match read_sort_wide(s2, cch2) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    if stop_nul {
+        for i in 0u64..v1.len() {
+            if v1[i] == 0u16 {
+                v1.truncate(i)
+                break
+            }
+        }
+        for i in 0u64..v2.len() {
+            if v2[i] == 0u16 {
+                v2.truncate(i)
+                break
+            }
+        }
+    }
+    let col = match sort_collator_for_flags(mut st, handle, col_flags) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    icu152_strcoll(col, v1, v2) + 2i32
+}
+
+priv fn sort_find_string_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, pat: u64, cch_pat: i32, pcch_found: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || pat == 0u64 || cch_src == 0i32 || cch_pat == 0i32 || (pcch_found != 0u64 && !text_span(pcch_found, 1u64, 4u64, true)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let dir_flags = flags & FIND_DIRECTION_MASK
+    if count_ones_u32(dir_flags) != 1u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return -1i32
+    }
+    if !st.sort_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let col_flags = flags & (0xFFFF_FFFFu32 - FIND_DIRECTION_MASK)
+    let src_u = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return -1i32
+        }
+    }
+    let pat_u = match read_sort_wide(pat, cch_pat) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return -1i32
+        }
+    }
+    if pat_u.is_empty() {
+        if pcch_found != 0u64 { guest_wr_i32(pcch_found, 0i32) }
+        return if (dir_flags & (FIND_FROMEND | FIND_ENDSWITH)) != 0u32 { src_u.len().to_i32() } else { 0i32 }
+    }
+    if !IcuCoreHost.has_symbol("usearch_openFromCollator") || !IcuCoreHost.has_symbol("usearch_first") || !IcuCoreHost.has_symbol("usearch_last") || !IcuCoreHost.has_symbol("usearch_getMatchedLength") {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return -1i32
+    }
+    let col = match sort_collator_for_flags(mut st, handle, col_flags) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return -1i32
+        }
+    }
+    let sr = IcuCoreHost.open_usearch(pat_u, src_u, col, U_ZERO_ERROR)
+    if !sr.available || u_failure(sr.status) || sr.value == 0u64 {
+        if sr.value != 0u64 { IcuCoreHost.close_handle(HK_SEARCH, sr.value) }
+        set_last_error(map_icu_error_to_win32(sr.status, ERROR_INTERNAL_ERROR))
+        return -1i32
+    }
+    let op = if (dir_flags & (FIND_FROMEND | FIND_ENDSWITH)) != 0u32 { "usearch_last" } else { "usearch_first" }
+    let pr = IcuCoreHost.h_i32_status(op, sr.value, U_ZERO_ERROR)
+    if !pr.available || u_failure(pr.status) {
+        IcuCoreHost.close_handle(HK_SEARCH, sr.value)
+        set_last_error(map_icu_error_to_win32(pr.status, ERROR_INTERNAL_ERROR))
+        return -1i32
+    }
+    let pos = pr.value
+    if pos == USEARCH_DONE {
+        IcuCoreHost.close_handle(HK_SEARCH, sr.value)
+        set_last_error(ERROR_SUCCESS)
+        return -1i32
+    }
+    let mr = IcuCoreHost.h_i32("usearch_getMatchedLength", sr.value)
+    IcuCoreHost.close_handle(HK_SEARCH, sr.value)
+    let mlen = if mr.available { mr.value } else { 0i32 }
+    if (dir_flags & FIND_STARTSWITH) != 0u32 && pos != 0i32 {
+        set_last_error(ERROR_SUCCESS)
+        return -1i32
+    }
+    if (dir_flags & FIND_ENDSWITH) != 0u32 && pos + mlen != src_u.len().to_i32() {
+        set_last_error(ERROR_SUCCESS)
+        return -1i32
+    }
+    if pcch_found != 0u64 { guest_wr_i32(pcch_found, mlen) }
+    pos
+}
+
+priv fn sort_is_defined_string_cb(st: IcuCoreState, handle: u64, function: u32, flags: u32, src: u64, cch_src: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !st.sort_handles.contains(handle) || src == 0u64 || cch_src == 0i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if function != COMPARE_STRING_FN || flags != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0i32
+    }
+    let units = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    if !IcuCoreHost.has_symbol("u_isdefined") {
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0i32
+    }
+    let i = 0u64
+    while i < units.len() {
+        let u = units[i]
+        let cp = if is_lead(u) {
+            if i + 1u64 >= units.len() || !is_trail(units[i + 1u64]) { return 0i32 }
+            let joined = join_surrogates(u, units[i + 1u64])
+            i += 2u64
+            joined
+        } else if is_trail(u) {
+            return 0i32
+        } else {
+            i += 1u64
+            u.to_i32()
+        }
+        let r = IcuCoreHost.call_i32_1("u_isdefined", cp)
+        if !r.available || r.value == 0i32 { return 0i32 }
+    }
+    1i32
+}
+
+priv fn sort_get_hash_code_cb(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, out_hash: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(out_hash, 1u64, 4u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    guest_wr_i32(out_hash, 0i32)
+    if src == 0u64 || cch_src == 0i32 || !st.sort_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let units = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    if !IcuCoreHost.has_symbol("ucol_getSortKey") || !IcuCoreHost.has_symbol("ucol_keyHashCode") {
+        set_last_error(ERROR_FUNCTION_FAILED)
+        return 0i32
+    }
+    let col = match sort_collator_for_flags(mut st, handle, flags) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return 0i32
+        }
+    }
+    let pre = IcuCoreHost.h_u16_fmt_u8("ucol_getSortKey", col, units, 0i32, U_ZERO_ERROR)
+    if !pre.available || pre.len <= 0i32 {
+        set_last_error(ERROR_FUNCTION_FAILED)
+        return 0i32
+    }
+    let full = IcuCoreHost.h_u16_fmt_u8("ucol_getSortKey", col, units, pre.len, U_ZERO_ERROR)
+    if !full.available || full.len <= 0i32 {
+        set_last_error(ERROR_FUNCTION_FAILED)
+        return 0i32
+    }
+    let key = slice_u8_prefix(full.data, full.len.to_u64())
+    let hr = IcuCoreHost.col_key_hash(key)
+    if !hr.available {
+        set_last_error(ERROR_FUNCTION_FAILED)
+        return 0i32
+    }
+    guest_wr_i32(out_hash, hr.value)
+    hr.value
+}
+
+priv fn dispatch_sort_redirect(mut st: IcuCoreState, slot_idx: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    match slot_idx {
+        0u64 => ret_i32(sort_get_sort_key_cb(mut st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64)))
+        1u64 => ret_i32(sort_change_case_cb(st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64)))
+        2u64 => ret_i32(sort_compare_string_cb(mut st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64)))
+        3u64 => ret_i32(sort_find_string_cb(mut st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64), a.i32_at(5u64), a.arg(6u64)))
+        4u64 => ret_i32(sort_is_defined_string_cb(st, a.arg(0u64), a.u32_at(1u64), a.u32_at(2u64), a.arg(3u64), a.i32_at(4u64)))
+        5u64 => ret_i32(sort_get_hash_code_cb(mut st, a.arg(0u64), a.u32_at(1u64), a.arg(2u64), a.i32_at(3u64), a.arg(4u64)))
+        _ => ret_i32(0i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sorting adapter exports
+// ---------------------------------------------------------------------------
+
+priv fn sort_close_handle_impl(mut st: IcuCoreState, handle: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if handle == 0u64 { return }
+    if st.sort_handles.remove(handle) is .Some(sh) {
+        for i in 0u64..sh.cached_collators.len() {
+            if sh.cached_collators[i] != 0u64 {
+                IcuCoreHost.close_handle(HK_COLLATOR, sh.cached_collators[i])
+            }
+        }
+        if sh.base_collator != 0u64 {
+            IcuCoreHost.close_handle(HK_COLLATOR, sh.base_collator)
+        }
+        heap_free(mut st, sh.guest_va)
+    }
+}
+
+priv fn sort_get_handle_impl(mut st: IcuCoreState, locale_name: u64, version_info: u64, reserved: u32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if reserved != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    let has_guid = false
+    let guid_d1 = 0u32
+    if version_info != 0u64 {
+        if !text_span(version_info, 1u64, 4u64, false) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let info_size = guest_rd_u32(version_info) ?? 0u32
+        if info_size >= 0x20u32 {
+            if !text_span(version_info, 0x20u64, 1u64, false) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            for i in 0u64..16u64 {
+                if (guest_rd_u8(wrap_add64(version_info, 0x10u64 + i)) ?? 0u8) != 0u8 {
+                    has_guid = true
+                    break
+                }
+            }
+            guid_d1 = guest_rd_u32(wrap_add64(version_info, 0x10u64)) ?? 0u32
+        }
+    }
+    let resolved: Vec<u8> = if has_guid {
+        if guid_d1.to_u64() >= 109u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        str_to_bytes(ICU_COLLATION_GUID_JUMPLIST[guid_d1.to_u64()])
+    } else {
+        if locale_name == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let len = match checked_terminated_len_u16(locale_name, LOCALE_NAME_MAX_LENGTH) {
+            .Ok(n) => n
+            .Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+        }
+        if len >= LOCALE_NAME_MAX_LENGTH {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let ascii: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            let u = guest_rd_u16(wrap_add64(locale_name, i * 2u64)) ?? 0u16
+            if u > 0x7Fu16 || u == 0u16 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            ascii.push(u16_low_u8(u))
+        }
+        let mapped_idx = -1i32
+        for i in 0u64..15u64 {
+            if bytes_eq_ignore_ascii(ascii, NLS_SORT_NAMES[i]) {
+                mapped_idx = i.to_i32()
+                break
+            }
+        }
+        let out = if mapped_idx >= 0i32 { str_to_bytes(NLS_SORT_ICU_TARGETS[mapped_idx.to_u64()]) } else { move ascii }
+        if out.len() > LOCALE_NAME_MAX_LENGTH {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        move out
+    }
+    let base_col = match icu152_open_collator(resolved) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return 0u64
+        }
+    }
+    if !IcuCoreHost.has_symbol("ucol_getLocaleByType") || !IcuCoreHost.has_symbol("uloc_toLanguageTag") {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0u64
+    }
+    let lr = IcuCoreHost.h_str_i32_status("ucol_getLocaleByType", base_col, ULOC_ACTUAL_LOCALE, U_ZERO_ERROR)
+    if !lr.available || u_failure(lr.status) || !lr.found {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(map_icu_error_to_win32(lr.status, ERROR_INTERNAL_ERROR))
+        return 0u64
+    }
+    let tr = IcuCoreHost.call_to_lang_tag(lr.data, LOCALE_NAME_MAX_LENGTH.to_i32(), 1i8, U_ZERO_ERROR)
+    if !tr.available {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(ERROR_INTERNAL_ERROR)
+        return 0u64
+    }
+    let tag_err = if tr.status == U_STRING_NOT_TERMINATED_WARNING { U_BUFFER_OVERFLOW_ERROR } else { tr.status }
+    if u_failure(tag_err) || tr.len < 0i32 {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(map_icu_error_to_win32(tag_err, ERROR_INTERNAL_ERROR))
+        return 0u64
+    }
+    let used = min_u64(tr.len.to_u64(), LOCALE_NAME_MAX_LENGTH - 1u64)
+    let bcp47 = slice_u8_prefix(tr.data, used)
+    if st.sort_handles.len() >= MAX_LIVE_SORT_HANDLES {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    let .Some(guest_va) = heap_alloc(mut st, SORTING_HANDLE_BYTES) else {
+        IcuCoreHost.close_handle(HK_COLLATOR, base_col)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    guest_zero(guest_va, SORTING_HANDLE_BYTES)
+    guest_wr_u32(guest_va, 2u32)
+    write_mapped_guid(wrap_add64(guest_va, 0xC8u64), bcp47)
+    guest_wr_u32(wrap_add64(guest_va, 0xD8u64), 0x0102_0000u32)
+    for slot in 0u64..SORT_REDIRECT_COUNT {
+        guest_wr_u64(wrap_add64(guest_va, 0xE0u64 + slot * 8u64), SORT_REDIRECT_BASE + slot * DISPATCH_STRIDE)
+    }
+    st.sort_handles.insert(guest_va, SortHandleEntry {
+        guest_va
+        locale_bytes: move resolved
+        base_collator: base_col
+        cached_flags: []
+        cached_collators: []
+    })
+    guest_va
+}
+
+priv fn sort_get_search_key_impl(mut st: IcuCoreState, handle: u64, flags: u32, src: u64, cch_src: i32, dst: u64, cb_dst: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || cch_src == 0i32 || cb_dst < 0i32 || (dst == 0u64 && cb_dst != 0i32) || src == dst || (cb_dst > 0i32 && !text_span(dst, cb_dst.to_u64(), 1u64, true)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let allowed = LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC
+    if (flags & (0xFFFF_FFFFu32 - allowed)) != 0u32 || (flags & LINGUISTIC_IGNORECASE) == 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return -1i32
+    }
+    if !st.sort_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let units = match read_sort_wide(src, cch_src) {
+        .Ok(v) => move v
+        .Err(w) => {
+            set_last_error(w)
+            return -1i32
+        }
+    }
+    let col = match sort_collator_for_flags(mut st, handle, flags) {
+        .Ok(c) => c
+        .Err(w) => {
+            set_last_error(w)
+            return -1i32
+        }
+    }
+    let include_sec = (flags & LINGUISTIC_IGNOREDIACRITIC) == 0u32
+    if include_sec {
+        let ar = IcuCoreHost.h_i32_1_status("ucol_getAttribute", col, UCOL_STRENGTH, U_ZERO_ERROR)
+        if !ar.available {
+            set_last_error(ERROR_INTERNAL_ERROR)
+            return -1i32
+        }
+        if ar.value == UCOL_PRIMARY {
+            set_last_error(ERROR_INVALID_FLAGS)
+            return -1i32
+        }
+    }
+    let key = match generate_prefix_search_key(mut st, include_sec, col, units) {
+        .Ok(k) => move k
+        .Err(ec) => {
+            set_last_error(map_icu_error_to_win32(ec, ERROR_INTERNAL_ERROR))
+            return -1i32
+        }
+    }
+    let needed = key.len().to_i32()
+    if cb_dst == 0i32 { return needed }
+    if needed > cb_dst {
+        guest_wr_u8(dst, 0u8)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return -1i32
+    }
+    guest_write_bytes(dst, key)
+    needed
+}

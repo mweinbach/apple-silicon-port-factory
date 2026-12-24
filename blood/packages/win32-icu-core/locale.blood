@@ -1,0 +1,1084 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 6180-6460, 8820-8905) and
+// crates/win32-rt/src/misc/icu/locale.rs (lines 1-1455; Wine 12.0-rc2
+// dlls/icu/icu.spec, include/icu.h, libs/icucommon/{locid,locdispnames,uloc}.cpp;
+// LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// Richard Gillam, Alan Liu, and the Wine project authors.
+
+/// Locale (`uloc_*`), enumeration (`uenum_*`), gender (`ugender_*`), region
+/// (`uregion_*`), locale display names (`uldn_*`), and locale data (`ulocdata_*`)
+/// exports.
+namespace win32_icu_core
+
+// ---------------------------------------------------------------------------
+// Enumeration handle helpers (`uenum_*`)
+// ---------------------------------------------------------------------------
+
+priv fn register_enum_handle(mut st: IcuCoreState, native: u64, err: i32) -> u64 {
+    if native == 0u64 || u_failure(err) { return 0u64 }
+    let h = alloc_handle(mut st)
+    st.enums.insert(h, EnumEntry { native, bufs: [] })
+    h
+}
+
+priv fn resolve_enum_native(st: IcuCoreState, en: u64) -> Option<u64> needs { IcuCoreHost } {
+    if en == 0u64 { return .None }
+    if st.enums.get_view(en) is .Some(e) { return .Some(e.native) }
+    let sh = IcuCoreHost.shared_lookup(HK_ENUM, en)
+    if sh.found { .Some(sh.native) } else { .None }
+}
+
+priv fn enum_record_buf(mut st: IcuCoreState, en: u64, va: u64) {
+    if va == 0u64 { return }
+    if st.enums.remove(en) is .Some(e) {
+        e.bufs.push(va)
+        st.enums.insert(en, move e)
+    }
+}
+
+priv fn uenum_close_impl(mut st: IcuCoreState, en: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if en == 0u64 { return }
+    if st.enums.remove(en) is .Some(e) {
+        if e.native != 0u64 {
+            IcuCoreHost.close_handle(HK_ENUM, e.native)
+        }
+        for i in 0u64..e.bufs.len() {
+            heap_free(mut st, e.bufs[i])
+        }
+        return
+    }
+    let _ = IcuCoreHost.shared_close(HK_ENUM, en)
+}
+
+priv fn uenum_count_impl(st: IcuCoreState, en: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    if !IcuCoreHost.has_symbol("uenum_count") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    let .Some(native) = resolve_enum_native(st, en) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let r = IcuCoreHost.h_i32_status("uenum_count", native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn uenum_next_impl(mut st: IcuCoreState, en: u64, result_len: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !check_optional_output(result_len, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let .Some(native) = resolve_enum_native(st, en) else {
+        write_err(status, if IcuCoreHost.has_symbol("uenum_next") { U_ILLEGAL_ARGUMENT_ERROR } else { U_UNSUPPORTED_ERROR })
+        return 0u64
+    }
+    let r = IcuCoreHost.h_str_status("uenum_next", native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(r.status) || !r.found {
+        write_err(status, r.status)
+        return 0u64
+    }
+    let va = alloc_cstr_bytes(mut st, r.data)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    enum_record_buf(mut st, en, va)
+    if result_len != 0u64 {
+        guest_wr_i32(result_len, r.len)
+    }
+    write_err(status, r.status)
+    va
+}
+
+priv fn uenum_unext_impl(mut st: IcuCoreState, en: u64, result_len: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !check_optional_output(result_len, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let .Some(native) = resolve_enum_native(st, en) else {
+        write_err(status, if IcuCoreHost.has_symbol("uenum_unext") { U_ILLEGAL_ARGUMENT_ERROR } else { U_UNSUPPORTED_ERROR })
+        return 0u64
+    }
+    let r = IcuCoreHost.h_u16_out_status("uenum_unext", native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(r.status) || !r.found {
+        write_err(status, r.status)
+        return 0u64
+    }
+    let va = alloc_u16_z(mut st, r.data)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    enum_record_buf(mut st, en, va)
+    if result_len != 0u64 {
+        guest_wr_i32(result_len, r.len)
+    }
+    write_err(status, r.status)
+    va
+}
+
+priv fn uenum_reset_impl(st: IcuCoreState, en: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !IcuCoreHost.has_symbol("uenum_reset") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let .Some(native) = resolve_enum_native(st, en) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let r = IcuCoreHost.h_status("uenum_reset", native, err)
+    write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
+}
+
+priv fn read_cstr_array(src: u64, count: i32) -> Result<Vec<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if count < 0i32 || !text_span(src, count.to_u64(), 8u64, false) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let p = guest_rd_u64(wrap_add64(src, i * 8u64)) ?? 0u64
+        match checked_bytes_input(p, -1i32) {
+            .Ok(s) => out.push(move s)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn read_ustr_array(src: u64, count: i32) -> Result<Vec<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if count < 0i32 || !text_span(src, count.to_u64(), 8u64, false) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let out: Vec<Vec<u16>> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let p = guest_rd_u64(wrap_add64(src, i * 8u64)) ?? 0u64
+        match checked_wide_input(p, -1i32) {
+            .Ok(s) => out.push(move s)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn uenum_open_char_strings_impl(mut st: IcuCoreState, strings: u64, count: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if count < 0i32 || (count > 0i32 && strings == 0u64) {
+        return 0u64
+    }
+    let items = match read_cstr_array(strings, count) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.open_enum_chars(items, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn uenum_open_uchar_strings_impl(mut st: IcuCoreState, strings: u64, count: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if count < 0i32 || (count > 0i32 && strings == 0u64) {
+        return 0u64
+    }
+    let items = match read_ustr_array(strings, count) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.open_enum_uchars(items, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+// ---------------------------------------------------------------------------
+// Core locale exports (`uloc_*`)
+// ---------------------------------------------------------------------------
+
+priv fn uloc_get_default_impl(mut st: IcuCoreState) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if st.has_default_locale {
+        if st.default_locale_va == 0u64 {
+            let copy = st.default_locale.clone()
+            st.default_locale_va = intern_cstr_bytes(mut st, copy)
+        }
+        return st.default_locale_va
+    }
+    let r = IcuCoreHost.call_str_0("uloc_getDefault")
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uloc_set_default_impl(mut st: IcuCoreState, new_default: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if new_default == 0u64 {
+        st.has_default_locale = false
+        st.default_locale.clear()
+        st.default_locale_va = 0u64
+        return
+    }
+    let input = match checked_bytes_input(new_default, -1i32) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let pre = IcuCoreHost.call_cstr_fmt_u8("uloc_getName", true, input, 0i32, U_ZERO_ERROR)
+    if !pre.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if u_failure(pre.status) && pre.status != U_BUFFER_OVERFLOW_ERROR {
+        return
+    }
+    if pre.len < 0i32 || pre.len == 2_147_483_647i32 {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return
+    }
+    let cap = pre.len + 1i32
+    let full = IcuCoreHost.call_cstr_fmt_u8("uloc_getName", true, input, cap, U_ZERO_ERROR)
+    if !full.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if u_failure(full.status) || full.len != pre.len {
+        return
+    }
+    let norm = slice_u8_prefix(full.data, full.len.to_u64())
+    for i in 0u64..norm.len() {
+        if norm[i] == 0u8 {
+            write_err(status, U_INVALID_FORMAT_ERROR)
+            return
+        }
+    }
+    let va = intern_cstr_bytes(mut st, norm)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return
+    }
+    st.default_locale = move norm
+    st.default_locale_va = va
+    st.has_default_locale = true
+}
+
+priv fn slice_u8_prefix(src: [u8], n: u64) -> Vec<u8> {
+    let lim = min_u64(src.len(), n)
+    let out: Vec<u8> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(src[i]) }
+    out
+}
+
+priv fn uloc_transform(mut st: IcuCoreState, op: str, id: u64, dest: u64, cap: i32, status: u64, neg_on_err: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(dest, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let has = false
+    let input: Vec<u8> = []
+    if id != 0u64 {
+        match checked_bytes_input(id, -1i32) {
+            .Ok(v) => {
+                has = true
+                input = move v
+            }
+            .Err(e) => {
+                write_err(status, e)
+                return 0i32
+            }
+        }
+    } else if st.has_default_locale {
+        has = true
+        input = st.default_locale.clone()
+    } else if !neg_on_err {
+        let def = uloc_get_default_impl(mut st)
+        if def == 0u64 {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0i32
+        }
+        match checked_bytes_input(def, -1i32) {
+            .Ok(v) => {
+                has = true
+                input = move v
+            }
+            .Err(e) => {
+                write_err(status, e)
+                return 0i32
+            }
+        }
+    }
+    let r = IcuCoreHost.call_cstr_fmt_u8(op, has, input, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(dest, cap, r)
+    write_err(status, r.status)
+    if neg_on_err && u_failure(r.status) && r.status != U_BUFFER_OVERFLOW_ERROR { -1i32 } else { r.len }
+}
+
+priv fn uloc_to_language_tag_impl(locale_id: u64, langtag: u64, cap: i32, strict: i8, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_toLanguageTag") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(langtag, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match checked_bytes_input(locale_id, -1i32) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.call_to_lang_tag(input, cap, strict, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(langtag, cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_for_language_tag_impl(langtag: u64, locale_id: u64, cap: i32, parsed_len: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_forLanguageTag") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(locale_id, cap, 1u64) || !check_optional_output(parsed_len, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match checked_bytes_input(langtag, -1i32) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.call_for_lang_tag(input, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if locale_id != 0u64 && cap > 0i32 && !r.data.is_empty() {
+        let n = min_u64(r.data.len(), cap.to_u64())
+        for i in 0u64..n { guest_wr_u8(wrap_add64(locale_id, i), r.data[i]) }
+    }
+    if r.parsed_len >= 0i32 && parsed_len != 0u64 {
+        guest_wr_i32(parsed_len, r.parsed_len)
+    }
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_iso3_impl(mut st: IcuCoreState, op: str, locale_id: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let loc = match resolve_optional_locale(st, locale_id) {
+        .Ok(v) => move v
+        .Err(_) => return empty_cstr_va(mut st)
+    }
+    let has = loc.is_some()
+    let bytes = opt_bytes_slice(loc)
+    let r = IcuCoreHost.call_cstr_to_cstr(op, has, bytes)
+    if !r.available || !r.found { return empty_cstr_va(mut st) }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uloc_get_lcid_impl(locale_id: u64) -> u32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(id) = read_required_cstr(locale_id) else { return 0u32 }
+    let r = IcuCoreHost.call_cstr_to_i32("uloc_getLCID", true, id)
+    if !r.available { 0u32 } else { r.value.cast_unsigned() }
+}
+
+priv fn uloc_get_locale_for_lcid_impl(host_id: u32, locale: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_getLocaleForLCID") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(locale, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_i32_fmt_u8("uloc_getLocaleForLCID", host_id.cast_signed(), cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(locale, cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_count_available_impl() -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_ret("uloc_countAvailable")
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn uloc_get_available_impl(mut st: IcuCoreState, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if n < 0i32 || n >= uloc_count_available_impl() { return 0u64 }
+    let r = IcuCoreHost.call_str_i32("uloc_getAvailable", n)
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uloc_is_rtl_impl(st: IcuCoreState, locale: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(loc) = resolve_optional_locale(st, locale) else { return 0i8 }
+    let has = loc.is_some()
+    let bytes = opt_bytes_slice(loc)
+    let r = IcuCoreHost.call_cstr_to_i32("uloc_isRightToLeft", has, bytes)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn uloc_open_available_by_type_impl(mut st: IcuCoreState, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if kind < 0i32 || kind > 2i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_i32_status("uloc_openAvailableByType", kind, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn uloc_open_keywords_impl(mut st: IcuCoreState, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let has = loc.is_some()
+    let bytes = opt_bytes_slice(loc)
+    let r = IcuCoreHost.open_cstr_status("uloc_openKeywords", has, bytes, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn uloc_accept_language_impl(st: IcuCoreState, dest: u64, cap: i32, result: u64, accept: u64, count: i32, available: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_acceptLanguage") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let list = match read_cstr_array(accept, count) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 1u64) || !check_optional_output(result, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let .Some(en) = resolve_enum_native(st, available) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.accept_language(cap, list, en, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if dest != 0u64 && cap > 0i32 && !r.data.is_empty() {
+        let n = min_u64(r.data.len(), cap.to_u64())
+        for i in 0u64..n { guest_wr_u8(wrap_add64(dest, i), r.data[i]) }
+    }
+    if r.result_code != -1i32 && result != 0u64 {
+        guest_wr_i32(result, r.result_code)
+    }
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_accept_language_http_impl(st: IcuCoreState, dest: u64, cap: i32, result: u64, header: u64, available: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_acceptLanguageFromHTTP") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let hdr = match read_required_cstr(header) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 1u64) || !check_optional_output(result, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let .Some(en) = resolve_enum_native(st, available) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.accept_language_http(cap, hdr, en, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if dest != 0u64 && cap > 0i32 && !r.data.is_empty() {
+        let n = min_u64(r.data.len(), cap.to_u64())
+        for i in 0u64..n { guest_wr_u8(wrap_add64(dest, i), r.data[i]) }
+    }
+    if r.result_code != -1i32 && result != 0u64 {
+        guest_wr_i32(result, r.result_code)
+    }
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_get_keyword_value_impl(locale: u64, keyword: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_getKeywordValue") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(dest, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if locale == 0u64 {
+        let empty: Vec<u8> = []
+        let n = write_cstr_icu(dest, cap, empty, mut err)
+        write_err(status, err)
+        return n
+    }
+    let loc = match read_required_cstr(locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let kw = match read_required_cstr(keyword) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.call_keyword_get(loc, kw, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(dest, cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_set_keyword_value_impl(keyword: u64, value: u64, locale: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if text_span(status, 1u64, 4u64, true) && u_failure(guest_rd_i32(status) ?? 0i32) {
+        return -1i32
+    }
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_setKeywordValue") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(locale, cap, 1u64) || cap <= 1i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let term_len = match checked_terminated_len_u8(locale, cap.to_u64() + 1u64) {
+        .Ok(n) => n
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if term_len > cap.to_u64() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let kw = match read_required_cstr(keyword) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let val_opt = match read_optional_cstr(value) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let loc_buf = guest_read_bytes(locale, term_len)
+    let has_val = val_opt.is_some()
+    let val_bytes = opt_bytes_slice(val_opt)
+    let r = IcuCoreHost.call_keyword_set(kw, has_val, val_bytes, loc_buf, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(locale, cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_iso_list_impl(mut st: IcuCoreState, op: str, countries: bool) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if countries && st.iso_countries_va != 0u64 { return st.iso_countries_va }
+    if !countries && st.iso_languages_va != 0u64 { return st.iso_languages_va }
+    let r = IcuCoreHost.call_str_list_0(op)
+    if !r.available { return 0u64 }
+    let count = r.items.len()
+    let .Some(bytes) = checked_mul64(count + 1u64, 8u64) else { return 0u64 }
+    let .Some(arr) = heap_alloc(mut st, bytes) else { return 0u64 }
+    for i in 0u64..count {
+        let va = intern_cstr_bytes(mut st, r.items[i])
+        if va == 0u64 {
+            heap_free(mut st, arr)
+            return 0u64
+        }
+        guest_wr_u64(wrap_add64(arr, i * 8u64), va)
+    }
+    guest_wr_u64(wrap_add64(arr, count * 8u64), 0u64)
+    if countries { st.iso_countries_va = arr } else { st.iso_languages_va = arr }
+    arr
+}
+
+priv fn uloc_key_map_impl(mut st: IcuCoreState, op: str, keyword: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(kw) = read_required_cstr(keyword) else { return 0u64 }
+    let r = IcuCoreHost.call_cstr_to_cstr(op, true, kw)
+    if !r.available || !r.found { return 0u64 }
+    if r.same_as_input { return keyword }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uloc_type_map_impl(mut st: IcuCoreState, op: str, keyword: u64, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(kw) = read_required_cstr(keyword) else { return 0u64 }
+    let .Ok(val) = read_required_cstr(value) else { return 0u64 }
+    let r = IcuCoreHost.call_cstr2_to_cstr(op, kw, val)
+    if !r.available || !r.found { return 0u64 }
+    if r.same_as_input { return value }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uloc_orientation_impl(st: IcuCoreState, op: str, locale: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 4i32 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 4i32
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 4i32
+        }
+    }
+    let has = loc.is_some()
+    let bytes = opt_bytes_slice(loc)
+    let r = IcuCoreHost.call_cstr_to_i32_status(op, has, bytes, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 4i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn uloc_display_name_impl(st: IcuCoreState, op: str, locale: u64, language: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let lang = match resolve_optional_locale(st, language) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 2u64) || (cap > 0i32 && !text_span(dest, cap.to_u64(), 2u64, false)) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let init = read_guest_u16_prefix(dest, cap)
+    let r = IcuCoreHost.call_cstr2_fmt_u16(op, loc.is_some(), opt_bytes_slice(loc), lang.is_some(), opt_bytes_slice(lang), init, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_all(dest, cap, r.data)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_display_keyword_impl(st: IcuCoreState, keyword: u64, language: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_getDisplayKeyword") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let kw = match read_required_cstr(keyword) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let lang = match resolve_optional_locale(st, language) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 2u64) || (cap > 0i32 && !text_span(dest, cap.to_u64(), 2u64, false)) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let init = read_guest_u16_prefix(dest, cap)
+    let r = IcuCoreHost.call_cstr2_fmt_u16("uloc_getDisplayKeyword", true, kw, lang.is_some(), opt_bytes_slice(lang), init, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_all(dest, cap, r.data)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uloc_display_keyword_value_impl(st: IcuCoreState, locale: u64, keyword: u64, language: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uloc_getDisplayKeywordValue") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let loc = match read_optional_cstr(locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let kw = match read_required_cstr(keyword) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let lang = match resolve_optional_locale(st, language) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 2u64) || (cap > 0i32 && !text_span(dest, cap.to_u64(), 2u64, false)) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let init = read_guest_u16_prefix(dest, cap)
+    let r = IcuCoreHost.call_cstr3_fmt_u16("uloc_getDisplayKeywordValue", loc.is_some(), opt_bytes_slice(loc), kw, lang.is_some(), opt_bytes_slice(lang), init, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_all(dest, cap, r.data)
+    write_err(status, r.status)
+    r.len
+}
+
+// ---------------------------------------------------------------------------
+// Singletons: `ugender_*` and `uregion_*`
+// ---------------------------------------------------------------------------
+
+priv fn intern_singleton(mut st: IcuCoreState, kind: u8, native: u64) -> u64 {
+    if native == 0u64 { return 0u64 }
+    for k in st.singletons.keys_view() {
+        if st.singletons.get_view(k) is .Some(e) && e.kind == kind && e.native == native {
+            return k
+        }
+    }
+    let h = alloc_handle(mut st)
+    st.singletons.insert(h, SingletonEntry { kind, native })
+    h
+}
+
+priv fn resolve_singleton(st: IcuCoreState, kind: u8, h: u64) -> Result<u64, i32> {
+    let .Some(e) = st.singletons.get_view(h) else { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    if e.kind != kind { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    .Ok(e.native)
+}
+
+priv fn ugender_get_instance_impl(mut st: IcuCoreState, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ugender_getInstance") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.open_cstr_status("ugender_getInstance", loc.is_some(), opt_bytes_slice(loc), err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    intern_singleton(mut st, SINGLETON_GENDER, r.value)
+}
+
+priv fn ugender_get_list_gender_impl(st: IcuCoreState, info: u64, genders: u64, size: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 2i32 }
+    if !IcuCoreHost.has_symbol("ugender_getListGender") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 2i32
+    }
+    let native = match resolve_singleton(st, SINGLETON_GENDER, info) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 2i32
+        }
+    }
+    if size < 0i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 2i32
+    }
+    let items = match checked_i32_input(genders, size) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 2i32
+        }
+    }
+    for i in 0u64..items.len() {
+        if items[i] < 0i32 || items[i] > 2i32 {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 2i32
+        }
+    }
+    let r = IcuCoreHost.h_i32s_status("ugender_getListGender", native, items, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 2i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn uregion_from_code_impl(mut st: IcuCoreState, code: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("uregion_getRegionFromCode") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let c = match read_required_cstr(code) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.open_cstr_status("uregion_getRegionFromCode", true, c, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    intern_singleton(mut st, SINGLETON_REGION, r.value)
+}
+
+priv fn uregion_from_numeric_impl(mut st: IcuCoreState, code: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let r = IcuCoreHost.open_i32_status("uregion_getRegionFromNumericCode", code, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    intern_singleton(mut st, SINGLETON_REGION, r.value)
+}
+
+priv fn uregion_get_code_impl(mut st: IcuCoreState, reg_h: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(native) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return 0u64 }
+    let r = IcuCoreHost.h_str("uregion_getRegionCode", native)
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uregion_get_numeric_impl(st: IcuCoreState, reg_h: u64) -> i32 needs { IcuCoreHost } {
+    let .Ok(native) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return -1i32 }
+    let r = IcuCoreHost.h_i32("uregion_getNumericCode", native)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn uregion_get_type_impl(st: IcuCoreState, reg_h: u64) -> i32 needs { IcuCoreHost } {
+    let .Ok(native) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return 0i32 }
+    let r = IcuCoreHost.h_i32("uregion_getType", native)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn uregion_get_containing_impl(mut st: IcuCoreState, reg_h: u64) -> u64 needs { IcuCoreHost } {
+    let .Ok(native) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return 0u64 }
+    let r = IcuCoreHost.open_h_u64("uregion_getContainingRegion", native)
+    if !r.available { return 0u64 }
+    intern_singleton(mut st, SINGLETON_REGION, r.value)
+}
+
+priv fn uregion_get_containing_of_type_impl(mut st: IcuCoreState, reg_h: u64, kind: i32) -> u64 needs { IcuCoreHost } {
+    let .Ok(native) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return 0u64 }
+    if kind < 0i32 || kind > 6i32 { return 0u64 }
+    let r = IcuCoreHost.open_h_i32_u64("uregion_getContainingRegionOfType", native, kind)
+    if !r.available { return 0u64 }
+    intern_singleton(mut st, SINGLETON_REGION, r.value)
+}
+
+priv fn uregion_pair_pred(st: IcuCoreState, op: str, reg_h: u64, other: u64) -> i8 needs { IcuCoreHost } {
+    let .Ok(a) = resolve_singleton(st, SINGLETON_REGION, reg_h) else { return 0i8 }
+    let .Ok(b) = resolve_singleton(st, SINGLETON_REGION, other) else { return 0i8 }
+    let r = IcuCoreHost.h_h_i32(op, a, b)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn uregion_get_available_impl(mut st: IcuCoreState, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if kind < 0i32 || kind > 6i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_i32_status("uregion_getAvailable", kind, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn uregion_get_contained_of_type_impl(mut st: IcuCoreState, reg_h: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let native = match resolve_singleton(st, SINGLETON_REGION, reg_h) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if kind < 0i32 || kind > 6i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_h_i32_status("uregion_getContainedRegionsOfType", native, kind, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn uregion_get_enum_h(mut st: IcuCoreState, op: str, reg_h: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let native = match resolve_singleton(st, SINGLETON_REGION, reg_h) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.open_h_status(op, native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}

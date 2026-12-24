@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 6875-7338, 8908-8950) and
+// crates/win32-rt/src/misc/icu/scripts.rs (Wine 12.0-rc2 dlls/icu/icu.spec,
+// include/icu.h, libs/icucommon/{uscript,uscript_props,normalizer2,
+// filterednormalizer2}.cpp; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// Markus W. Scherer, Alan Liu, and the Wine project authors.
+
+/// Script metadata (`uscript_*`) and normalization (`unorm2_*`, `unorm_compare`)
+/// exports with refcounted filtered-normalizer ownership.
+namespace win32_icu_core
+
+// ---------------------------------------------------------------------------
+// Script exports (`uscript_*`)
+// ---------------------------------------------------------------------------
+
+priv fn uscript_get_script_impl(cp: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    let r = IcuCoreHost.call_i32_1_status("uscript_getScript", cp, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn uscript_str_impl(mut st: IcuCoreState, op: str, script_code: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let r = IcuCoreHost.call_str_i32(op, script_code)
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn uscript_i8_impl(op: str, script: i32) -> i8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1(op, script)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn uscript_get_usage_impl(script: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("uscript_getUsage", script)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn uscript_has_script_impl(cp: i32, script: i32) -> i8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("uscript_hasScript", cp, script)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn uscript_get_sample_impl(script: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uscript_getSampleString") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(dest, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_i32_fmt_u16("uscript_getSampleString", script, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(dest, cap, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn commit_script_list(dest: u64, cap: i32, partial: bool, r: HostI32s, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if r.len > 0i32 && (!u_failure(r.status) || (partial && r.status == U_BUFFER_OVERFLOW_ERROR)) {
+        let count = min_u64(min_i32(r.len, cap).to_u64(), r.data.len())
+        for i in 0u64..count {
+            guest_wr_i32(wrap_add64(dest, i * 4u64), r.data[i])
+        }
+    }
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uscript_get_code_impl(name: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let nm = match read_required_cstr(name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuCoreHost.has_symbol("uscript_getCode") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(dest, cap, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_cstr_fmt_i32s("uscript_getCode", nm, cap, err)
+    commit_script_list(dest, cap, false, r, status)
+}
+
+priv fn uscript_get_extensions_impl(cp: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uscript_getScriptExtensions") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_output(dest, cap, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_i32_fmt_i32s("uscript_getScriptExtensions", cp, cap, err)
+    commit_script_list(dest, cap, true, r, status)
+}
+
+// ---------------------------------------------------------------------------
+// Normalizer registry (`unorm2_*`)
+// ---------------------------------------------------------------------------
+
+priv fn remember_norm_singleton(mut st: IcuCoreState, native: u64, err: i32) -> u64 {
+    if native == 0u64 || u_failure(err) { return 0u64 }
+    for k in st.normalizers.keys_view() {
+        if st.normalizers.get_view(k) is .Some(e) && !e.owned && e.native == native {
+            return e.guest_handle
+        }
+    }
+    let guest = alloc_handle(mut st)
+    let id = st.next_norm_id
+    st.next_norm_id = wrap_add64(id, 1u64)
+    st.normalizers.insert(id, NormalizerEntry {
+        native
+        owned: false
+        refs: 1u32
+        parent_handle: 0u64
+        guest_handle: guest
+    })
+    st.norm_by_guest.insert(guest, id)
+    guest
+}
+
+priv fn resolve_norm_native(st: IcuCoreState, guest: u64) -> Option<u64> {
+    let .Some(id) = st.norm_by_guest.lookup(guest) else { return .None }
+    let .Some(e) = st.normalizers.get_view(id) else { return .None }
+    .Some(e.native)
+}
+
+priv fn release_norm_id(mut st: IcuCoreState, start_id: u64) needs { IcuCoreHost } {
+    let cur = start_id
+    while cur != 0u64 {
+        let .Some(e) = st.normalizers.remove(cur) else { break }
+        if e.refs > 1u32 {
+            e.refs -= 1u32
+            st.normalizers.insert(cur, move e)
+            break
+        }
+        let parent = e.parent_handle
+        if e.owned && e.native != 0u64 {
+            IcuCoreHost.close_handle(HK_NORMALIZER, e.native)
+        }
+        cur = parent
+    }
+}
+
+priv fn unorm2_singleton_impl(mut st: IcuCoreState, op: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let r = IcuCoreHost.open_status(op, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    remember_norm_singleton(mut st, r.value, r.status)
+}
+
+priv fn is_builtin_norm_name(key: [u8]) -> bool {
+    bytes_eq_str(key, "nfc")
+        || bytes_eq_str(key, "nfkc")
+        || bytes_eq_str(key, "nfkc_cf")
+        || bytes_eq_str(key, "nfkc_scf")
+        || bytes_eq_str(key, "uts46")
+}
+
+priv fn unorm2_get_instance_impl(mut st: IcuCoreState, package: u64, name: u64, mode: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let key = match read_required_cstr(name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if key.is_empty() || mode < 0i32 || mode > 3i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if package != 0u64 {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !is_builtin_norm_name(key) {
+        write_err(status, U_FILE_ACCESS_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_cstr_i32_status("unorm2_getInstance", true, key, mode, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    remember_norm_singleton(mut st, r.value, r.status)
+}
+
+priv fn unorm2_open_filtered_impl(mut st: IcuCoreState, base: u64, filter_set: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(base_id) = st.norm_by_guest.lookup(base) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let base_native = match st.normalizers.get_view(base_id) {
+        .Some(e) => e.native
+        .None => {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0u64
+        }
+    }
+    let .Some(snap) = snapshot_uset_handle(st, filter_set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuCoreHost.has_symbol("unorm2_openFiltered") || !IcuCoreHost.has_symbol("unorm2_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_filtered_norm(base_native, snap.bounds, snap.strings, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if r.value == 0u64 {
+        write_err(status, if u_failure(r.status) { r.status } else { U_MEMORY_ALLOCATION_ERROR })
+        return 0u64
+    }
+    if u_failure(r.status) {
+        IcuCoreHost.close_handle(HK_NORMALIZER, r.value)
+        write_err(status, r.status)
+        return 0u64
+    }
+    if st.normalizers.remove(base_id) is .Some(pe) {
+        let updated = pe
+        updated.refs += 1u32
+        st.normalizers.insert(base_id, updated)
+    }
+    let guest = alloc_handle(mut st)
+    let id = st.next_norm_id
+    st.next_norm_id = wrap_add64(id, 1u64)
+    st.normalizers.insert(id, NormalizerEntry {
+        native: r.value
+        owned: true
+        refs: 1u32
+        parent_handle: base_id
+        guest_handle: guest
+    })
+    st.norm_by_guest.insert(guest, id)
+    write_err(status, r.status)
+    guest
+}
+
+priv fn unorm2_close_impl(mut st: IcuCoreState, normalizer: u64) needs { IcuCoreHost } {
+    let .Some(id) = st.norm_by_guest.lookup(normalizer) else { return }
+    let is_owned = match st.normalizers.get_view(id) {
+        .Some(e) => e.owned
+        .None => false
+    }
+    if !is_owned { return }
+    let _ = st.norm_by_guest.remove(normalizer)
+    release_norm_id(mut st, id)
+}
+
+priv fn unorm2_normalize_impl(st: IcuCoreState, norm2: u64, src: u64, length: i32, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(native) = resolve_norm_native(st, norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if cap < 0i32 || (cap > 0i32 && dest == 0u64) || (src != 0u64 && src == dest) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("unorm2_normalize") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let input = match checked_wide_input(src, length) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let empty: Vec<u16> = []
+    let r = IcuCoreHost.h_u16_fmt_u16("unorm2_normalize", native, input, empty, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(dest, cap, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn unorm2_query_text(st: IcuCoreState, op: str, norm2: u64, s: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(native) = resolve_norm_native(st, norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let aligned = match checked_wide_input(s, length) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.h_u16_status(op, native, aligned, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn unorm2_compose_pair_impl(st: IcuCoreState, norm2: u64, a: i32, b: i32) -> i32 needs { IcuCoreHost } {
+    let .Some(native) = resolve_norm_native(st, norm2) else { return -1i32 }
+    let r = IcuCoreHost.h_i32_2("unorm2_composePair", native, a, b)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn unorm2_cp_query(st: IcuCoreState, op: str, norm2: u64, c: i32, fallback_invalid: i32, fallback_unavail: i32) -> i32 needs { IcuCoreHost } {
+    let .Some(native) = resolve_norm_native(st, norm2) else { return fallback_invalid }
+    let r = IcuCoreHost.h_i32_1(op, native, c)
+    if r.available { r.value } else { fallback_unavail }
+}
+
+priv fn unorm_compare_impl(a: u64, len_a: i32, b: u64, len_b: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if a == 0u64 || b == 0u64 || len_a < -1i32 || len_b < -1i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("unorm_compare") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let ua = match checked_wide_input(a, len_a) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let ub = match checked_wide_input(b, len_b) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.call_u16_2_u32_status("unorm_compare", ua, ub, options, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn unorm2_append_common(st: IcuCoreState, op: str, norm2: u64, first: u64, first_len_in: i32, cap: i32, second: u64, second_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(native) = resolve_norm_native(st, norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if first_len_in < -1i32
+        || second_len < -1i32
+        || cap < 0i32
+        || (first == 0u64 && (cap != 0i32 || first_len_in != 0i32))
+        || !text_span(first, cap.to_u64(), 2u64, true)
+        || (second == 0u64 && second_len != 0i32)
+        || (second_len == 0i32 && first_len_in > cap)
+        || (first != 0u64 && first == second)
+    {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if first_len_in > cap {
+        if cap > 0i32 { guest_wr_u16(first, 0u16) }
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let first_len = if first_len_in == -1i32 {
+        match checked_terminated_len_u16(first, cap.to_u64()) {
+            .Ok(n) => n.to_i32()
+            .Err(e) => {
+                write_err(status, e)
+                return 0i32
+            }
+        }
+    } else {
+        first_len_in
+    }
+    let prefix = match checked_wide_input(first, first_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let suffix = match checked_wide_input(second, second_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.h_u16_fmt_u16(op, native, suffix, prefix, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(first, cap, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn unorm2_decomp_common(st: IcuCoreState, op: str, norm2: u64, c: i32, decomp: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    let .Some(native) = resolve_norm_native(st, norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    if !check_output(decomp, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let empty: Vec<u16> = []
+    let r = IcuCoreHost.h_i32_fmt_u16(op, native, c, empty, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    commit_host_u16_checked(decomp, cap, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}

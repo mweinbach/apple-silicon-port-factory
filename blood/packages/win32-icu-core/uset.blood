@@ -1,0 +1,1094 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 3649-5040; Wine 12.0-rc2
+// dlls/icu/icu.spec and include/icu.h; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// and the Wine project authors.
+
+/// Opaque `USet` algebra (sorted alternating code-point bounds + sorted unique
+/// UTF-16 strings), span operations (UTF-16 and UTF-8), serialization
+/// (`uset_serialize` and 32-byte `USerializedSet`), and host-backed pattern /
+/// property / closure operations (`u_getBinaryPropertySet`, `uset_*Pattern*`,
+/// `uset_apply*`, `uset_closeOver`).
+namespace win32_icu_core
+
+priv const SET_OP_UNION: u8 = 0u8
+priv const SET_OP_DIFF: u8 = 1u8
+priv const SET_OP_INTER: u8 = 2u8
+priv const SET_OP_XOR: u8 = 3u8
+
+priv fn set_op_combine(op: u8, a: bool, b: bool) -> bool {
+    match op {
+        SET_OP_UNION => a || b
+        SET_OP_DIFF => a && !b
+        SET_OP_INTER => a && b
+        _ => a != b
+    }
+}
+
+priv fn bounds_part_point(bounds: [i32], target: i32) -> u64 {
+    let lo = 0u64
+    let hi = bounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if bounds[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn bounds_contains(bounds: [i32], cp: i32) -> bool {
+    (bounds_part_point(bounds, cp) & 1u64) != 0u64
+}
+
+priv fn bounds_contains_range(bounds: [i32], start: i32, end: i32) -> bool {
+    let i = bounds_part_point(bounds, start)
+    (i & 1u64) != 0u64 && end < bounds[i]
+}
+
+priv fn bounds_range(start: i32, end: i32) -> Vec<i32> {
+    let s = clamp_i32(start, 0i32, 0x10FFFFi32)
+    let e = clamp_i32(end, 0i32, 0x10FFFFi32)
+    if s <= e { [s, e + 1i32] } else { [] }
+}
+
+priv fn bounds_combine(a: [i32], b: [i32], op: u8) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(a.len() + b.len())
+    let ia = 0u64
+    let ib = 0u64
+    while ia < a.len() || ib < b.len() {
+        let x = if ia < a.len() { a[ia] } else { 2_147_483_647i32 }
+        let y = if ib < b.len() { b[ib] } else { 2_147_483_647i32 }
+        if x <= y { ia += 1u64 }
+        if y <= x { ib += 1u64 }
+        if set_op_combine(op, (ia & 1u64) != 0u64, (ib & 1u64) != 0u64) != ((out.len() & 1u64) != 0u64) {
+            out.push(min_i32(x, y))
+        }
+    }
+    out
+}
+
+priv fn strings_contains(list: Vec<Vec<u16>>, needle: [u16]) -> bool {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_u16_slices(list[mid], needle)
+        if c == 0i32 { return true }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+priv fn strings_insert_sorted(mut list: Vec<Vec<u16>>, move item: Vec<u16>) {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_u16_slices(list[mid], item)
+        if c == 0i32 { return }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    list.push(move item)
+    let j = list.len() - 1u64
+    while j > lo {
+        let tmp = std.mem.take(mut list[j])
+        list[j] = std.mem.take(mut list[j - 1u64])
+        list[j - 1u64] = move tmp
+        j -= 1u64
+    }
+}
+
+priv fn strings_combine(a: Vec<Vec<u16>>, b: Vec<Vec<u16>>, op: u8) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    let ia = 0u64
+    let ib = 0u64
+    while ia < a.len() || ib < b.len() {
+        if ia < a.len() && ib < b.len() {
+            let c = cmp_u16_slices(a[ia], b[ib])
+            if c == 0i32 {
+                if set_op_combine(op, true, true) { out.push(clone_u16s(a[ia])) }
+                ia += 1u64
+                ib += 1u64
+            } else if c < 0i32 {
+                if set_op_combine(op, true, false) { out.push(clone_u16s(a[ia])) }
+                ia += 1u64
+            } else {
+                if set_op_combine(op, false, true) { out.push(clone_u16s(b[ib])) }
+                ib += 1u64
+            }
+        } else if ia < a.len() {
+            if set_op_combine(op, true, false) { out.push(clone_u16s(a[ia])) }
+            ia += 1u64
+        } else {
+            if set_op_combine(op, false, true) { out.push(clone_u16s(b[ib])) }
+            ib += 1u64
+        }
+    }
+    out
+}
+
+priv fn normalize_host_strings(raw: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    for i in 0u64..raw.len() {
+        strings_insert_sorted(mut out, clone_u16s(raw[i]))
+    }
+    out
+}
+
+priv fn single_set_point(units: [u16]) -> Option<i32> {
+    if units.len() == 1u64 { return .Some(units[0u64].to_i32()) }
+    if units.len() == 2u64 && is_lead(units[0u64]) && is_trail(units[1u64]) {
+        return .Some(join_surrogates(units[0u64], units[1u64]))
+    }
+    .None
+}
+
+priv fn bounds_from_points(text: [u16]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i = 0u64
+    while i < text.len() {
+        let step = utf16_point_slice(text, i)
+        let r: Vec<i32> = [step.cp, step.cp + 1i32]
+        out = bounds_combine(out, r, SET_OP_UNION)
+        i += step.width
+    }
+    out
+}
+
+priv fn register_uset(
+    mut st: IcuCoreState,
+    move bounds: Vec<i32>,
+    move strings: Vec<Vec<u16>>,
+    frozen: bool,
+    has_property: bool,
+    property: i32,
+) -> u64 {
+    if has_property {
+        for k in st.usets.keys_view() {
+            if st.usets.get_view(k) is .Some(e) && e.has_property && e.property == property {
+                return k
+            }
+        }
+    }
+    let h = alloc_handle(mut st)
+    st.usets.insert(h, USetEntry {
+        bounds: move bounds
+        strings: move strings
+        frozen
+        borrowed: false
+        has_property
+        property
+        has_pattern: false
+        pattern: []
+        pattern_options: 0u32
+    })
+    h
+}
+
+priv fn uset_open_impl(mut st: IcuCoreState, start: i32, end: i32) -> u64 {
+    let b = bounds_range(start, end)
+    let s: Vec<Vec<u16>> = []
+    register_uset(mut st, move b, move s, false, false, 0i32)
+}
+
+priv fn uset_open_empty_impl(mut st: IcuCoreState) -> u64 {
+    let b: Vec<i32> = []
+    let s: Vec<Vec<u16>> = []
+    register_uset(mut st, move b, move s, false, false, 0i32)
+}
+
+priv fn uset_close_impl(mut st: IcuCoreState, set: u64) {
+    let can = if st.usets.get_view(set) is .Some(e) { !e.borrowed && !e.has_property } else { false }
+    if can { let _ = st.usets.remove(set) }
+}
+
+priv fn uset_clone_impl(mut st: IcuCoreState, set: u64, thaw: bool) -> u64 {
+    let .Some(e) = st.usets.get_view(set) else { return 0u64 }
+    let b = e.bounds.clone()
+    let s = clone_u16_list(e.strings)
+    let frozen = e.frozen && !thaw
+    let has_pat = e.has_pattern
+    let pat = e.pattern.clone()
+    let pat_opt = e.pattern_options
+    let h = alloc_handle(mut st)
+    st.usets.insert(h, USetEntry {
+        bounds: move b
+        strings: move s
+        frozen
+        borrowed: false
+        has_property: false
+        property: 0i32
+        has_pattern: has_pat
+        pattern: move pat
+        pattern_options: pat_opt
+    })
+    h
+}
+
+priv fn uset_is_frozen_impl(st: IcuCoreState, set: u64) -> i8 {
+    if st.usets.get_view(set) is .Some(e) { bool_i8(e.frozen) } else { 0i8 }
+}
+
+priv fn uset_freeze_impl(mut st: IcuCoreState, set: u64) {
+    let .Some(e) = st.usets.remove(set) else { return }
+    e.frozen = true
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_clear_impl(mut st: IcuCoreState, set: u64) {
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.bounds = []
+        e.strings = []
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_compact_impl(mut st: IcuCoreState, set: u64) {
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_remove_all_strings_impl(mut st: IcuCoreState, set: u64) {
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.strings = []
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_set_impl(mut st: IcuCoreState, set: u64, start: i32, end: i32) {
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.bounds = bounds_range(start, end)
+        e.strings = []
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_change_range(mut st: IcuCoreState, set: u64, start: i32, end: i32, op: u8) {
+    let r = bounds_range(start, end)
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        if r.is_empty() && op == SET_OP_INTER {
+            e.bounds = []
+            e.strings = []
+        } else {
+            e.bounds = bounds_combine(e.bounds, r, op)
+        }
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_change_text(
+    mut st: IcuCoreState,
+    set: u64,
+    text: u64,
+    length: i32,
+    individual: bool,
+    op: u8,
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(units) = checked_wide_input(text, length) else { return }
+    if !individual {
+        if single_set_point(units) is .Some(cp) {
+            uset_change_range(mut st, set, cp, cp, op)
+            return
+        }
+    }
+    let ob: Vec<i32> = if individual { bounds_from_points(units) } else { [] }
+    let os: Vec<Vec<u16>> = []
+    if !individual { os.push(move units) }
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.bounds = bounds_combine(e.bounds, ob, op)
+        e.strings = strings_combine(e.strings, os, op)
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_change_sets(mut st: IcuCoreState, set: u64, other: u64, op: u8) {
+    if set == other {
+        if op == SET_OP_DIFF || op == SET_OP_XOR {
+            uset_clear_impl(mut st, set)
+        }
+        return
+    }
+    let .Some(o) = st.usets.get_view(other) else { return }
+    let ob = o.bounds.clone()
+    let os = clone_u16_list(o.strings)
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        e.bounds = bounds_combine(e.bounds, ob, op)
+        e.strings = strings_combine(e.strings, os, op)
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_contains_impl(st: IcuCoreState, set: u64, cp: i32) -> i8 {
+    if st.usets.get_view(set) is .Some(e) { bool_i8(bounds_contains(e.bounds, cp)) } else { 0i8 }
+}
+
+priv fn uset_contains_range_impl(st: IcuCoreState, set: u64, start: i32, end: i32) -> i8 {
+    if st.usets.get_view(set) is .Some(e) { bool_i8(bounds_contains_range(e.bounds, start, end)) } else { 0i8 }
+}
+
+priv fn uset_contains_string_impl(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(units) = checked_wide_input(text, length) else { return 0i8 }
+    let .Some(e) = st.usets.get_view(set) else { return 0i8 }
+    if single_set_point(units) is .Some(cp) {
+        bool_i8(bounds_contains(e.bounds, cp))
+    } else {
+        bool_i8(strings_contains(e.strings, units))
+    }
+}
+
+priv fn pending_insert_sorted(mut q: Vec<u64>, val: u64) {
+    let lo = 0u64
+    let hi = q.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if q[mid] == val { return }
+        if q[mid] < val { lo = mid + 1u64 } else { hi = mid }
+    }
+    q.push(val)
+    let j = q.len() - 1u64
+    while j > lo {
+        let t = q[j]
+        q[j] = q[j - 1u64]
+        q[j - 1u64] = t
+        j -= 1u64
+    }
+}
+
+priv fn pending_pop_first(mut q: Vec<u64>) -> Option<u64> {
+    if q.is_empty() { return .None }
+    let first = q[0u64]
+    let i = 1u64
+    while i < q.len() {
+        q[i - 1u64] = q[i]
+        i += 1u64
+    }
+    let _ = (try q.pop()).is_ok()
+    .Some(first)
+}
+
+priv fn span_set_wide(bounds: [i32], strings: Vec<Vec<u16>>, units: [u16], condition: i32, backwards: bool) -> u64 {
+    let n = units.len()
+    let pending: Vec<u64> = []
+    let i = 0u64
+    let branch = condition == 1i32 && !strings.is_empty()
+    while i < n {
+        let pos = if backwards { n - i } else { i }
+        let step = if backwards { prev_utf16_point_slice(units, pos) } else { utf16_point_slice(units, pos) }
+        let best = if bounds_contains(bounds, step.cp) { step.width } else { 0u64 }
+        for ti in 0u64..strings.len() {
+            let sz = strings[ti].len()
+            if sz == 0u64 || sz > n - i { continue }
+            let start = if backwards { pos - sz } else { pos }
+            let lim = if backwards { pos } else { pos + sz }
+            let edge = if backwards { start } else { lim }
+            let ok_b = edge == 0u64 || edge == n || !is_lead(units[edge - 1u64]) || !is_trail(units[edge])
+            if ok_b && starts_with_u16(units, start, strings[ti]) {
+                if branch && best != 0u64 { pending_insert_sorted(mut pending, i + best) }
+                if sz > best { best = sz }
+                if branch && sz < best { pending_insert_sorted(mut pending, i + sz) }
+            }
+        }
+        if condition == 0i32 {
+            if best != 0u64 { break }
+            i += step.width
+        } else if branch {
+            if best != 0u64 { pending_insert_sorted(mut pending, i + best) }
+            let .Some(nxt) = pending_pop_first(mut pending) else { break }
+            i = nxt
+        } else if best != 0u64 {
+            i += best
+        } else {
+            break
+        }
+    }
+    if backwards { n - i } else { i }
+}
+
+priv fn uset_contains_all_code_points(st: IcuCoreState, set: u64, text: u64, length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(units) = checked_wide_input(text, length) else { return 0i8 }
+    let .Some(e) = st.usets.get_view(set) else { return 0i8 }
+    bool_i8(span_set_wide(e.bounds, e.strings, units, 1i32, false) == units.len())
+}
+
+priv fn uset_span_wide_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(units) = checked_wide_input(text, length) else { return 0i32 }
+    let .Some(e) = st.usets.get_view(set) else { return 0i32 }
+    span_set_wide(e.bounds, e.strings, units, condition, backwards).to_i32()
+}
+
+priv fn uset_span_utf8_impl(st: IcuCoreState, set: u64, text: u64, length: i32, condition: i32, backwards: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if text == 0u64 || length < -1i32 { return 0i32 }
+    let .Ok(bytes) = checked_bytes_input(text, length) else { return 0i32 }
+    let .Some(e) = st.usets.get_view(set) else { return 0i32 }
+    let utf8_strs: Vec<Vec<u8>> = []
+    for si in 0u64..e.strings.len() {
+        if encode_u16_to_utf8_strict(e.strings[si]) is .Some(u8s) {
+            utf8_strs.push(move u8s)
+        }
+    }
+    let n = bytes.len()
+    let pending: Vec<u64> = []
+    let i = 0u64
+    let branch = condition == 1i32 && !utf8_strs.is_empty()
+    while i < n {
+        let pos = if backwards { n - i } else { i }
+        let cp = -1i32
+        let width = 1u64
+        if backwards {
+            let last = bytes[pos - 1u64]
+            if last < 0x80u8 {
+                cp = last.to_i32()
+                width = 1u64
+            } else {
+                let r = utf8_previous_slice(bytes, 0i32, pos.to_i32() - 1i32, last.to_i32(), false)
+                width = pos - r.pos.to_u64()
+                cp = utf8_result_cp(r.cp, -3i8, width)
+            }
+        } else {
+            let lead = bytes[pos]
+            if lead < 0x80u8 {
+                cp = lead.to_i32()
+                width = 1u64
+            } else {
+                let s = decode_utf8_tail_slice(lead, bytes, pos + 1u64, n - pos - 1u64, false)
+                width = s.width
+                cp = utf8_result_cp(s.cp, -3i8, width)
+            }
+        }
+        let best = if bounds_contains(e.bounds, cp) { width } else { 0u64 }
+        for ti in 0u64..utf8_strs.len() {
+            let sz = utf8_strs[ti].len()
+            if sz == 0u64 || sz > n - i { continue }
+            let start = if backwards { pos - sz } else { pos }
+            if starts_with_u8(bytes, start, utf8_strs[ti]) {
+                if branch && best != 0u64 { pending_insert_sorted(mut pending, i + best) }
+                if sz > best { best = sz }
+                if branch && sz < best { pending_insert_sorted(mut pending, i + sz) }
+            }
+        }
+        if condition == 0i32 {
+            if best != 0u64 { break }
+            i += width
+        } else if branch {
+            if best != 0u64 { pending_insert_sorted(mut pending, i + best) }
+            let .Some(nxt) = pending_pop_first(mut pending) else { break }
+            i = nxt
+        } else if best != 0u64 {
+            i += best
+        } else {
+            break
+        }
+    }
+    (if backwards { n - i } else { i }).to_i32()
+}
+
+priv fn uset_equals_impl(st: IcuCoreState, a: u64, b: u64) -> i8 {
+    let .Some(ea) = st.usets.get_view(a) else { return 0i8 }
+    let .Some(eb) = st.usets.get_view(b) else { return 0i8 }
+    if ea.bounds.len() != eb.bounds.len() || ea.strings.len() != eb.strings.len() { return 0i8 }
+    for i in 0u64..ea.bounds.len() { if ea.bounds[i] != eb.bounds[i] { return 0i8 } }
+    for i in 0u64..ea.strings.len() { if cmp_u16_slices(ea.strings[i], eb.strings[i]) != 0i32 { return 0i8 } }
+    1i8
+}
+
+priv fn uset_contains_all_impl(st: IcuCoreState, a: u64, b: u64) -> i8 {
+    let .Some(ea) = st.usets.get_view(a) else { return 0i8 }
+    let .Some(eb) = st.usets.get_view(b) else { return 0i8 }
+    for i in 0u64..eb.strings.len() {
+        if !strings_contains(ea.strings, eb.strings[i]) { return 0i8 }
+    }
+    let i = 0u64
+    while i + 1u64 < eb.bounds.len() {
+        if !bounds_contains_range(ea.bounds, eb.bounds[i], eb.bounds[i + 1u64] - 1i32) { return 0i8 }
+        i += 2u64
+    }
+    1i8
+}
+
+priv fn uset_intersects(ea: USetEntry, eb: USetEntry) -> bool {
+    for i in 0u64..eb.strings.len() {
+        if strings_contains(ea.strings, eb.strings[i]) { return true }
+    }
+    let i = 0u64
+    while i + 1u64 < eb.bounds.len() {
+        let p = bounds_part_point(ea.bounds, eb.bounds[i])
+        if (p & 1u64) != 0u64 { return true }
+        if p < ea.bounds.len() && ea.bounds[p] < eb.bounds[i + 1u64] { return true }
+        i += 2u64
+    }
+    false
+}
+
+priv fn uset_contains_some_impl(st: IcuCoreState, a: u64, b: u64, invert: bool) -> i8 {
+    let .Some(ea) = st.usets.get_view(a) else { return 0i8 }
+    let .Some(eb) = st.usets.get_view(b) else { return 0i8 }
+    let hit = uset_intersects(ea, eb)
+    bool_i8(if invert { !hit } else { hit })
+}
+
+priv fn uset_has_strings_impl(st: IcuCoreState, set: u64) -> i8 {
+    if st.usets.get_view(set) is .Some(e) { bool_i8(!e.strings.is_empty()) } else { 0i8 }
+}
+
+priv fn uset_is_empty_impl(st: IcuCoreState, set: u64) -> i8 {
+    if st.usets.get_view(set) is .Some(e) { bool_i8(e.strings.is_empty() && e.bounds.is_empty()) } else { 0i8 }
+}
+
+priv fn uset_size_impl(st: IcuCoreState, set: u64) -> i32 {
+    let .Some(e) = st.usets.get_view(set) else { return 0i32 }
+    let pts = 0i32
+    let i = 0u64
+    while i + 1u64 < e.bounds.len() {
+        pts = sat_add_i32(pts, e.bounds[i + 1u64] - e.bounds[i])
+        i += 2u64
+    }
+    sat_add_i32(pts, u64_low_i32(min_u64(e.strings.len(), 2_147_483_647u64)))
+}
+
+priv fn uset_get_range_count_impl(st: IcuCoreState, set: u64) -> i32 {
+    if st.usets.get_view(set) is .Some(e) { (e.bounds.len() / 2u64).to_i32() } else { 0i32 }
+}
+
+priv fn uset_get_item_count_impl(st: IcuCoreState, set: u64) -> i32 {
+    if st.usets.get_view(set) is .Some(e) { u64_low_i32(e.bounds.len() / 2u64 + e.strings.len()) } else { 0i32 }
+}
+
+priv fn uset_index_of_impl(st: IcuCoreState, set: u64, cp: i32) -> i32 {
+    let .Some(e) = st.usets.get_view(set) else { return -1i32 }
+    let before = 0i32
+    let i = 0u64
+    while i + 1u64 < e.bounds.len() {
+        let lo = e.bounds[i]
+        let hi = e.bounds[i + 1u64]
+        if cp < lo { break }
+        if cp < hi { return before + (cp - lo) }
+        before += hi - lo
+        i += 2u64
+    }
+    -1i32
+}
+
+priv fn uset_char_at_impl(st: IcuCoreState, set: u64, index_in: i32) -> i32 {
+    if index_in < 0i32 { return -1i32 }
+    let .Some(e) = st.usets.get_view(set) else { return -1i32 }
+    let idx = index_in
+    let i = 0u64
+    while i + 1u64 < e.bounds.len() {
+        let w = e.bounds[i + 1u64] - e.bounds[i]
+        if idx < w { return e.bounds[i] + idx }
+        idx -= w
+        i += 2u64
+    }
+    -1i32
+}
+
+priv fn uset_get_item_impl(
+    st: IcuCoreState,
+    set: u64,
+    index: i32,
+    start: u64,
+    end: u64,
+    string: u64,
+    cap: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(e) = st.usets.get_view(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if index < 0i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let idx = index.to_u64()
+    let ranges = e.bounds.len() / 2u64
+    if idx < ranges {
+        if !text_span(start, 1u64, 4u64, true) || !text_span(end, 1u64, 4u64, true) {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return -1i32
+        }
+        guest_wr_i32(start, e.bounds[idx * 2u64])
+        guest_wr_i32(end, e.bounds[idx * 2u64 + 1u64] - 1i32)
+        return 0i32
+    }
+    let si = idx - ranges
+    if si >= e.strings.len() {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return -1i32
+    }
+    let units = e.strings[si]
+    let n = units.len().to_i32()
+    if cap < 0i32 || !text_span(string, cap.to_u64(), 2u64, true) {
+        err = U_ILLEGAL_ARGUMENT_ERROR
+    } else if n > cap {
+        err = U_BUFFER_OVERFLOW_ERROR
+    } else {
+        write_u16_slice(string, units, units.len())
+        if n == cap {
+            err = U_STRING_NOT_TERMINATED_WARNING
+        } else {
+            guest_wr_u16(wrap_add64(string, units.len() * 2u64), 0u16)
+            if err == U_STRING_NOT_TERMINATED_WARNING { err = U_ZERO_ERROR }
+        }
+    }
+    write_err(status, err)
+    n
+}
+
+priv fn uset_serialize_impl(st: IcuCoreState, set: u64, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if status == 0u64 || u_failure(read_err(status)) { return 0i32 }
+    let .Some(e) = st.usets.get_view(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if capacity < 0i32 || !text_span(dest, capacity.to_u64(), 2u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let blen = e.bounds.len()
+    if blen > 0u64 && e.bounds[blen - 1u64] == 0x110000i32 { blen -= 1u64 }
+    let bmp = 0u64
+    while bmp < blen && e.bounds[bmp] < 0x10000i32 { bmp += 1u64 }
+    let length = bmp + (blen - bmp) * 2u64
+    if length > 0x7FFFu64 {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return 0i32
+    }
+    let ext = bmp < length
+    let needed = length.to_i32() + (if ext { 2i32 } else { 1i32 })
+    if capacity < needed {
+        write_err(status, U_BUFFER_OVERFLOW_ERROR)
+        return needed
+    }
+    let hdr = length.to_u16() | (if ext { 0x8000u16 } else { 0u16 })
+    guest_wr_u16(dest, hdr)
+    let pos = 1u64
+    if ext {
+        guest_wr_u16(wrap_add64(dest, pos * 2u64), bmp.to_u16())
+        pos += 1u64
+    }
+    for i in 0u64..blen {
+        let bv = e.bounds[i]
+        if bv > 0xFFFFi32 {
+            guest_wr_u16(wrap_add64(dest, pos * 2u64), i32_low_u16(bv >> 16i32))
+            pos += 1u64
+        }
+        guest_wr_u16(wrap_add64(dest, pos * 2u64), i32_low_u16(bv))
+        pos += 1u64
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// Host-backed `USet` pattern, property, and closure APIs
+// ---------------------------------------------------------------------------
+
+priv fn u_get_binary_property_set(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if which < 0i32 || which >= 0x1000i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    for k in st.usets.keys_view() {
+        if st.usets.get_view(k) is .Some(e) && e.has_property && e.property == which {
+            return k
+        }
+    }
+    let r = IcuCoreHost.uset_binary_prop(which, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !r.found || u_failure(r.status) {
+        write_err(status, if u_failure(r.status) { r.status } else { U_MISSING_RESOURCE_ERROR })
+        return 0u64
+    }
+    write_err(status, r.status)
+    let strs = normalize_host_strings(r.strings)
+    register_uset(mut st, r.bounds, move strs, true, true, which)
+}
+
+priv fn uset_resembles_pattern(text: u64, length: i32, pos_in: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if text == 0u64 || pos_in < 0i32 || length < -1i32 { return 0i8 }
+    let pos = pos_in.to_u64()
+    let n = if length < 0i32 {
+        let .Ok(v) = checked_terminated_len_u16(text, pos + 5u64) else { return 0i8 }
+        v
+    } else {
+        let .Ok(v) = checked_text_len_u16(text, length) else { return 0i8 }
+        v
+    }
+    if pos + 2u64 > n { return 0i8 }
+    let c0 = guest_rd_u16(wrap_add64(text, pos * 2u64)) ?? 0u16
+    if c0 == 0x5Bu16 { return 1i8 }
+    if c0 == 0x5Cu16 && pos + 5u64 <= n {
+        let c1 = guest_rd_u16(wrap_add64(text, (pos + 1u64) * 2u64)) ?? 0u16
+        return bool_i8(c1 == 0x70u16 || c1 == 0x50u16 || c1 == 0x4Eu16)
+    }
+    0i8
+}
+
+priv fn uset_open_pattern_options(
+    mut st: IcuCoreState,
+    pattern: u64,
+    length: i32,
+    options: u32,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let units = match checked_wide_input(pattern, length) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.uset_parse_pattern(units, options, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(r.status) {
+        write_err(status, r.status)
+        return 0u64
+    }
+    write_err(status, r.status)
+    let h = alloc_handle(mut st)
+    let strs = normalize_host_strings(r.strings)
+    st.usets.insert(h, USetEntry {
+        bounds: r.bounds
+        strings: move strs
+        frozen: false
+        borrowed: false
+        has_property: false
+        property: 0i32
+        has_pattern: true
+        pattern: move units
+        pattern_options: options
+    })
+    h
+}
+
+priv fn uset_apply_pattern(
+    mut st: IcuCoreState,
+    set: u64,
+    pattern: u64,
+    length: i32,
+    options: u32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(e) = st.usets.remove(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if e.frozen {
+        st.usets.insert(set, move e)
+        write_err(status, U_NO_WRITE_PERMISSION)
+        return 0i32
+    }
+    let units = match checked_wide_input(pattern, length) {
+        .Ok(v) => move v
+        .Err(code) => {
+            st.usets.insert(set, move e)
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.uset_parse_pattern(units, options, err)
+    if !r.available {
+        st.usets.insert(set, move e)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    e.bounds = r.bounds
+    e.strings = normalize_host_strings(r.strings)
+    if !u_failure(r.status) && r.consumed >= 0i32 && r.consumed.to_u64() <= units.len() {
+        units.truncate(r.consumed.to_u64())
+        e.has_pattern = true
+        e.pattern = move units
+        e.pattern_options = options
+    } else {
+        e.has_pattern = false
+        e.pattern = []
+    }
+    st.usets.insert(set, move e)
+    write_err(status, r.status)
+    r.consumed
+}
+
+priv fn uset_apply_int_property_value(mut st: IcuCoreState, set: u64, prop: i32, val: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(e) = st.usets.remove(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if e.frozen {
+        st.usets.insert(set, move e)
+        return
+    }
+    let r = IcuCoreHost.uset_apply_int_prop(prop, val, err)
+    if !r.available {
+        st.usets.insert(set, move e)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if u_failure(r.status) {
+        st.usets.insert(set, move e)
+        write_err(status, r.status)
+        return
+    }
+    e.bounds = r.bounds
+    e.strings = normalize_host_strings(r.strings)
+    e.has_pattern = false
+    e.pattern = []
+    st.usets.insert(set, move e)
+    write_err(status, r.status)
+}
+
+priv fn uset_apply_property_alias(
+    mut st: IcuCoreState,
+    set: u64,
+    prop_va: u64,
+    prop_len: i32,
+    val_va: u64,
+    val_len: i32,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(e) = st.usets.remove(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if e.frozen {
+        st.usets.insert(set, move e)
+        return
+    }
+    let prop = match checked_wide_input(prop_va, prop_len) {
+        .Ok(v) => move v
+        .Err(code) => {
+            st.usets.insert(set, move e)
+            write_err(status, code)
+            return
+        }
+    }
+    let val: Vec<u16> = if val_va == 0u64 && val_len == -1i32 {
+        []
+    } else {
+        match checked_wide_input(val_va, val_len) {
+            .Ok(v) => move v
+            .Err(code) => {
+                st.usets.insert(set, move e)
+                write_err(status, code)
+                return
+            }
+        }
+    }
+    let r = IcuCoreHost.uset_apply_prop_alias(prop, val, err)
+    if !r.available {
+        st.usets.insert(set, move e)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if u_failure(r.status) {
+        st.usets.insert(set, move e)
+        write_err(status, r.status)
+        return
+    }
+    e.bounds = r.bounds
+    e.strings = normalize_host_strings(r.strings)
+    e.has_pattern = false
+    e.pattern = []
+    st.usets.insert(set, move e)
+    write_err(status, r.status)
+}
+
+priv fn uset_close_over(mut st: IcuCoreState, set: u64, attrs: i32) needs { IcuCoreHost } {
+    if !IcuCoreHost.has_symbol("uset_closeOver") { return }
+    let .Some(e) = st.usets.remove(set) else { return }
+    if !e.frozen {
+        let r = IcuCoreHost.uset_close_over(e.bounds, e.strings, attrs)
+        if r.available && !u_failure(r.status) {
+            e.bounds = r.bounds
+            e.strings = normalize_host_strings(r.strings)
+            e.has_pattern = false
+            e.pattern = []
+        }
+    }
+    st.usets.insert(set, move e)
+}
+
+priv fn uset_to_pattern(
+    st: IcuCoreState,
+    set: u64,
+    result: u64,
+    capacity: i32,
+    escape: i8,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("uset_toPattern") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let .Some(e) = st.usets.get_view(set) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !check_output(result, capacity, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.uset_to_pattern(e.has_pattern, e.pattern, e.pattern_options, e.bounds, e.strings, escape, capacity, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(result, capacity, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+// ---------------------------------------------------------------------------
+// `USerializedSet` (32 bytes: array@0, bmp_length@8, length@12, static_array@16)
+// ---------------------------------------------------------------------------
+
+priv fn set_serialized_header(set: u64, array: u64, bmp: i32, length: i32) needs { port_guest_mem.GuestMemSys } {
+    if array != 0u64 { guest_wr_u64(set, array) }
+    guest_wr_i32(wrap_add64(set, 8u64), bmp)
+    guest_wr_i32(wrap_add64(set, 12u64), length)
+}
+
+priv fn uset_get_serialized_set(set: u64, src: u64, src_length: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(set, 1u64, SERIALIZED_SET_BYTES, true) { return 0i8 }
+    if src_length > 0i32 && text_span(src, src_length.to_u64(), 2u64, false) {
+        let hdr = guest_rd_u16(src) ?? 0u16
+        let len = (hdr & 0x7FFFu16).to_i32()
+        let skip = if (hdr & 0x8000u16) == 0u16 { 1i32 } else { 2i32 }
+        if src_length >= len + skip {
+            let bmp = if skip == 1i32 { len } else { (guest_rd_u16(wrap_add64(src, 2u64)) ?? 0u16).to_i32() }
+            if bmp <= len && ((len - bmp) % 2i32) == 0i32 {
+                set_serialized_header(set, wrap_add64(src, skip.to_u64() * 2u64), bmp, len)
+                return 1i8
+            }
+        }
+    }
+    set_serialized_header(set, 0u64, 0i32, 0i32)
+    0i8
+}
+
+priv fn uset_set_serialized_to_one(set: u64, c: i32) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(set, 1u64, SERIALIZED_SET_BYTES, true) || c < 0i32 || c > 0x10FFFFi32 { return }
+    let array = wrap_add64(set, 16u64)
+    let length = 0i32
+    let bmp = 0i32
+    let b0 = c
+    let b1 = c + 1i32
+    let pair: Vec<i32> = [b0, b1]
+    for k in 0u64..2u64 {
+        let bv = pair[k]
+        if bv == 0x110000i32 { break }
+        if bv > 0xFFFFi32 {
+            guest_wr_u16(wrap_add64(array, length.to_u64() * 2u64), i32_low_u16(bv >> 16i32))
+            length += 1i32
+        } else {
+            bmp += 1i32
+        }
+        guest_wr_u16(wrap_add64(array, length.to_u64() * 2u64), i32_low_u16(bv))
+        length += 1i32
+    }
+    set_serialized_header(set, array, bmp, length)
+}
+
+@derive(Copy, Default, Eq)
+priv struct SerBounds {
+    ok: bool = false
+    array: u64 = 0u64
+    bmp: u64 = 0u64
+    count: u64 = 0u64
+}
+
+priv fn ser_bounds_from_guest(set: u64) -> SerBounds needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(set, 1u64, SERIALIZED_SET_BYTES, false) { return SerBounds {} }
+    let len = guest_rd_i32(wrap_add64(set, 12u64)) ?? 0i32
+    let bmp = guest_rd_i32(wrap_add64(set, 8u64)) ?? 0i32
+    if len < 1i32 || len > 0x7FFFi32 || bmp < 0i32 || bmp > len || ((len - bmp) % 2i32) != 0i32 {
+        return SerBounds {}
+    }
+    let array = guest_rd_u64(set) ?? 0u64
+    if !text_span(array, len.to_u64(), 2u64, false) { return SerBounds {} }
+    SerBounds { ok: true, array, bmp: bmp.to_u64(), count: ((len + bmp) / 2i32).to_u64() }
+}
+
+priv fn ser_bounds_at(sb: SerBounds, i: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if i >= sb.count { return 0x110000u32 }
+    if i < sb.bmp { return (guest_rd_u16(wrap_add64(sb.array, i * 2u64)) ?? 0u16).to_u32() }
+    let p = wrap_add64(sb.array, (2u64 * i - sb.bmp) * 2u64)
+    let hi = (guest_rd_u16(p) ?? 0u16).to_u32()
+    let lo = (guest_rd_u16(wrap_add64(p, 2u64)) ?? 0u16).to_u32()
+    (hi << 16u32) | lo
+}
+
+priv fn uset_serialized_contains(set: u64, c: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if c < 0i32 || c > 0x10FFFFi32 { return 0i8 }
+    let sb = ser_bounds_from_guest(set)
+    if !sb.ok { return 0i8 }
+    let lo = 0u64
+    let hi = sb.count
+    let cu = c.cast_unsigned()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ser_bounds_at(sb, mid) <= cu { lo = mid + 1u64 } else { hi = mid }
+    }
+    bool_i8((lo & 1u64) != 0u64)
+}
+
+priv fn uset_get_serialized_range_count(set: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let sb = ser_bounds_from_guest(set)
+    if !sb.ok { return 0i32 }
+    ((sb.count + 1u64) / 2u64).to_i32()
+}
+
+priv fn uset_get_serialized_range(set: u64, index: i32, start: u64, end: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if index < 0i32 || !text_span(start, 1u64, 4u64, true) || !text_span(end, 1u64, 4u64, true) { return 0i8 }
+    let sb = ser_bounds_from_guest(set)
+    if !sb.ok { return 0i8 }
+    let i = 2u64 * index.to_u64()
+    if i >= sb.count { return 0i8 }
+    let low = ser_bounds_at(sb, i)
+    let lim = ser_bounds_at(sb, i + 1u64)
+    if low >= lim || lim > 0x110000u32 { return 0i8 }
+    guest_wr_i32(start, low.cast_signed())
+    guest_wr_i32(end, (lim - 1u32).cast_signed())
+    1i8
+}

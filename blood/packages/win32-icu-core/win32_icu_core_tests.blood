@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_icu_core (slot 0x56): registry/band contract,
+// unaligned guest-memory string/transcode/BiDi/USet/UCharIterator/uchar
+// behavior, FallbackBreakIter, and fail-closed IcuCoreHost.Unavailable checks.
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0),
+// and the Wine project authors.
+
+namespace win32_icu_core
+
+priv fn t_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = heap_alloc(mut st, bytes) else {
+        assert(false)
+        return 0u64
+    }
+    guest_zero(p, bytes)
+    p
+}
+
+priv fn t_odd_buf(mut st: IcuCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    t_buf(mut st, bytes + 1u64) + 1u64
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        guest_wr_u8(va + i, s.byte(i))
+    }
+    guest_wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_wr_u16z(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..units.len() {
+        guest_wr_u16(va + i * 2u64, units[i])
+    }
+    guest_wr_u16(va + units.len() * 2u64, 0u16)
+}
+
+priv fn t_rd_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    for i in 0u64..expected.len() {
+        if (guest_rd_u8(va + i) ?? 0u8) != expected.byte(i) { return false }
+    }
+    (guest_rd_u8(va + expected.len()) ?? 1u8) == 0u8
+}
+
+priv fn t_stack_args(mut st: IcuCoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_odd_buf(mut st, vals.len() * 8u64 + 8u64)
+    for i in 0u64..vals.len() {
+        guest_wr_u64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_call(mut st: IcuCoreState, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut st, name, a) else {
+        assert(false)
+        return ret_void()
+    }
+    r
+}
+
+priv fn t_call_host(mut st: IcuCoreState, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, name, a) else {
+        assert(false)
+        return ret_void()
+    }
+    r
+}
+
+test "exports table sorted unique counts xmm and registration" {
+    assert(EXPORT_COUNT == 514u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_5600_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 514u64 * 16u64)
+    assert(DISPATCH_END < UITER_CB_BASE)
+    assert(UITER_CB_END < SORT_REDIRECT_BASE)
+    assert(SORT_REDIRECT_END < DISPATCH_BAND_END)
+    assert(export_name_by_id(514u32).is_none())
+    assert(export_id_by_name("u_nonexistent").is_none())
+    assert(export_token(514u32).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE - 16u64).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 1u64).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END).is_none())
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(UITER_CB_BASE))
+    assert(!is_dispatch_va(UITER_CB_BASE + 3u64))
+    assert(is_uiter_cb_va(UITER_CB_BASE + 29u64 * 16u64))
+    assert(!is_uiter_cb_va(UITER_CB_END))
+    assert(is_sort_redirect_va(SORT_REDIRECT_BASE))
+    assert(is_sort_redirect_va(SORT_REDIRECT_BASE + 5u64 * 16u64))
+    assert(!is_sort_redirect_va(SORT_REDIRECT_END))
+
+    let xmm_all = 0u64
+    let xmm_ret = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else {
+            assert(false)
+            return
+        }
+        assert(export_id_by_name(nm) == .Some(i.to_u32()))
+        assert(ordinal_for_id(i.to_u32()).is_none())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert(false)
+            return
+        }
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32()))
+        assert(is_dispatch_va(tok))
+        if i > 0u64 {
+            assert(ascii_cmp_str(EXPORT_NAMES[i - 1u64], nm) < 0i32)
+        }
+        if export_uses_xmm(i.to_u32()) { xmm_all += 1u64 }
+        if export_returns_xmm0(i.to_u32()) { xmm_ret += 1u64 }
+    }
+    assert(xmm_all == 18u64)
+    assert(xmm_ret == 9u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("icu.dll", .Name("u_strlen"), .FnPtr(0x1234_5678u64))
+    reg.register_export("icu.dll", .Name("u_init"), .WineStub { module: "icu.dll", key: .Name("u_init"), syscall: false })
+    let s1 = register_exports(mut reg)
+    assert(s1.fn_added == 513u64)
+    assert(s1.skipped_existing == 1u64)
+    assert(s1.fwd_added == 0u64)
+    let .Ok(res_len) = try reg.resolve_detailed("icu.dll", .Name("u_strlen")) else {
+            assert(false)
+            return
+        }
+    assert(res_len.target == .FnPtr(0x1234_5678u64))
+    let .Ok(res_init) = try reg.resolve_detailed("icu.dll", .Name("u_init")) else {
+            assert(false)
+            return
+        }
+    assert(!(res_init.target is .WineStub { .. }))
+
+    let s2 = register_exports(mut reg)
+    assert(s2.fn_added == 0u64)
+    assert(s2.skipped_existing == 514u64)
+
+    let e_null = try register_exports_at(mut reg, 0u64, 16u64)
+    assert(e_null == .Err(.NullBase))
+    let e_zero = try register_exports_at(mut reg, DISPATCH_BASE, 0u64)
+    assert(e_zero == .Err(.ZeroStride))
+    let e_ovf = try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)
+    assert(e_ovf == .Err(.AddressOverflow))
+}
+
+test "state lifecycle idempotent destroy and post destroy none" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(!st.is_destroyed())
+        assert(data_exports(st).is_empty())
+        let .Some(id) = export_id_by_name("u_cleanup") else {
+            assert(false)
+            return
+        }
+        let tok = DISPATCH_BASE + id.to_u64() * 16u64
+        assert(dispatch_va(mut st, tok, Win64Args {}).is_some())
+        assert(dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none())
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(dispatch_va(mut st, tok, Win64Args {}).is_none())
+        assert(dispatch_by_id(mut st, id, Win64Args {}).is_none())
+        assert(dispatch_by_name(mut st, "u_cleanup", Win64Args {}).is_none())
+        let ctx = win32_abi_core.Context.zeroed()
+        assert(!dispatch_context(mut st, tok, mut ctx))
+    }
+}
+
+test "numeric value xmm0 constant and context dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert(std.f64.to_bits(-123456789.0) == U_NO_NUMERIC_VALUE_BITS)
+        let st = new()
+        let r7 = t_call(mut st, "u_getNumericValue", Win64Args.from_regs(55u64, 0u64, 0u64, 0u64, 0u64))
+        assert(r7.returns_xmm0)
+        assert(r7.xmm0 == std.f64.to_bits(7.0))
+        let ra = t_call(mut st, "u_getNumericValue", Win64Args.from_regs(65u64, 0u64, 0u64, 0u64, 0u64))
+        assert(ra.returns_xmm0)
+        assert(ra.xmm0 == U_NO_NUMERIC_VALUE_BITS)
+
+        let .Some(id) = export_id_by_name("u_getNumericValue") else {
+            assert(false)
+            return
+        }
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = 57u64
+        assert(dispatch_context(mut st, DISPATCH_BASE + id.to_u64() * 16u64, mut ctx))
+        assert(ctx.xmm(0u64).low == std.f64.to_bits(9.0))
+        st.destroy()
+    }
+}
+
+test "unaligned strings code point order and search" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let s1 = t_odd_buf(mut st, 32u64)
+        let s2 = t_odd_buf(mut st, 32u64)
+        let dst = t_odd_buf(mut st, 64u64)
+        t_wr_u16z(s1, [65u16, 0xD83Du16, 0xDE00u16, 66u16])
+        assert(low_i32(t_call(mut st, "u_strlen", Win64Args.from_regs(s1, 0u64, 0u64, 0u64, 0u64)).rax) == 4i32)
+        assert(low_i32(t_call(mut st, "u_countChar32", Win64Args.from_regs(s1, -1i32.cast_unsigned().to_u64(), 0u64, 0u64, 0u64)).rax) == 3i32)
+        assert(low_i8(t_call(mut st, "u_strHasMoreChar32Than", Win64Args.from_regs(s1, 4u64, 2u64, 0u64, 0u64)).rax) == 1i8)
+        assert(low_i8(t_call(mut st, "u_strHasMoreChar32Than", Win64Args.from_regs(s1, 4u64, 3u64, 0u64, 0u64)).rax) == 0i8)
+
+        let hit = t_call(mut st, "u_strchr32", Win64Args.from_regs(s1, 0x1F600u64, 0u64, 0u64, 0u64)).rax
+        assert(hit == s1 + 2u64)
+        let _ = t_call(mut st, "u_strcpy", Win64Args.from_regs(dst, s1, 0u64, 0u64, 0u64))
+        assert(low_i32(t_call(mut st, "u_strcmp", Win64Args.from_regs(dst, s1, 0u64, 0u64, 0u64)).rax) == 0i32)
+
+        // U+FF00 vs U+10000: code-unit order says 0xD800 < 0xFF00; code-point order says U+10000 > U+FF00.
+        t_wr_u16z(s1, [0xD800u16, 0xDC00u16])
+        t_wr_u16z(s2, [0xFF00u16])
+        assert(low_i32(t_call(mut st, "u_strcmp", Win64Args.from_regs(s1, s2, 0u64, 0u64, 0u64)).rax) < 0i32)
+        assert(low_i32(t_call(mut st, "u_strcmpCodePointOrder", Win64Args.from_regs(s1, s2, 0u64, 0u64, 0u64)).rax) > 0i32)
+
+        // Overlapping memmove
+        t_wr_u16z(dst, [1u16, 2u16, 3u16, 4u16, 0u16])
+        let _ = t_call(mut st, "u_memmove", Win64Args.from_regs(dst + 2u64, dst, 3u64, 0u64, 0u64))
+        assert((guest_rd_u16(dst + 2u64) ?? 0u16) == 1u16)
+        assert((guest_rd_u16(dst + 6u64) ?? 0u16) == 3u16)
+
+        // Case-insensitive ASCII compare
+        t_wr_u16z(s1, [72u16, 105u16])
+        t_wr_u16z(s2, [104u16, 73u16])
+        assert(low_i32(t_call(mut st, "u_strcasecmp", Win64Args.from_regs(s1, s2, 0u64, 0u64, 0u64)).rax) == 0i32)
+
+        // u_strtok_r
+        t_wr_u16z(dst, [97u16, 44u16, 98u16])
+        t_wr_u16z(s2, [44u16])
+        let save = t_odd_buf(mut st, 8u64)
+        assert(t_call(mut st, "u_strtok_r", Win64Args.from_regs(dst, s2, save, 0u64, 0u64)).rax == dst)
+        assert(t_call(mut st, "u_strtok_r", Win64Args.from_regs(0u64, s2, save, 0u64, 0u64)).rax == dst + 4u64)
+        assert(t_call(mut st, "u_strtok_r", Win64Args.from_regs(0u64, s2, save, 0u64, 0u64)).rax == 0u64)
+        st.destroy()
+    }
+}
+
+test "transcode utf8 cesu8 utf32 unescape version and bidi" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let src16 = t_odd_buf(mut st, 32u64)
+        let out8 = t_odd_buf(mut st, 32u64)
+        let out16 = t_odd_buf(mut st, 32u64)
+        let out32 = t_odd_buf(mut st, 32u64)
+        let plen = t_odd_buf(mut st, 4u64)
+        let psubs = t_odd_buf(mut st, 4u64)
+        let err = t_odd_buf(mut st, 4u64)
+
+        // UTF-16 -> UTF-8 with lone surrogate replaced by '?' (63)
+        t_wr_u16z(src16, [65u16, 0xD800u16, 0xD83Du16, 0xDE00u16])
+        guest_wr_i32(err, 0i32)
+        let stk = t_stack_args(mut st, [4u64, 63u64, psubs, err])
+        let ret = t_call(mut st, "u_strToUTF8WithSub", Win64Args.from_regs(out8, 16u64, plen, src16, stk)).rax
+        assert(ret == out8)
+        assert((guest_rd_i32(err) ?? -1i32) == 0i32)
+        assert((guest_rd_i32(plen) ?? -1i32) == 6i32)
+        assert((guest_rd_i32(psubs) ?? -1i32) == 1i32)
+        assert((guest_rd_u8(out8 + 1u64) ?? 0u8) == 63u8)
+
+        // Java Modified UTF-8: embedded NUL -> C0 80
+        t_wr_u16z(src16, [0u16, 65u16])
+        guest_wr_i32(err, 0i32)
+        let stk_j = t_stack_args(mut st, [2u64, err])
+        let _ = t_call(mut st, "u_strToJavaModifiedUTF8", Win64Args.from_regs(out8, 16u64, plen, src16, stk_j))
+        assert((guest_rd_i32(plen) ?? -1i32) == 3i32)
+        assert((guest_rd_u8(out8) ?? 0u8) == 0xC0u8 && (guest_rd_u8(out8 + 1u64) ?? 0u8) == 0x80u8)
+        let stk_jf = t_stack_args(mut st, [3u64, 0xFFFDu64, psubs, err])
+        let _ = t_call(mut st, "u_strFromJavaModifiedUTF8WithSub", Win64Args.from_regs(out16, 16u64, plen, out8, stk_jf))
+        assert((guest_rd_i32(plen) ?? -1i32) == 2i32)
+        assert((guest_rd_u16(out16) ?? 1u16) == 0u16 && (guest_rd_u16(out16 + 2u64) ?? 0u16) == 65u16)
+
+        // UTF-32 round trip
+        t_wr_u16z(src16, [0xD83Du16, 0xDE00u16, 66u16])
+        guest_wr_i32(err, 0i32)
+        let stk_32 = t_stack_args(mut st, [3u64, err])
+        let _ = t_call(mut st, "u_strToUTF32", Win64Args.from_regs(out32, 8u64, plen, src16, stk_32))
+        assert((guest_rd_i32(plen) ?? 0i32) == 2i32)
+        assert((guest_rd_i32(out32) ?? 0i32) == 0x1F600i32)
+        let stk_f32 = t_stack_args(mut st, [2u64, err])
+        let _ = t_call(mut st, "u_strFromUTF32", Win64Args.from_regs(out16, 8u64, plen, out32, stk_f32))
+        assert((guest_rd_i32(plen) ?? 0i32) == 3i32)
+
+        // utf8_appendCharSafeBody & utf8_back1SafeBody
+        let is_err = t_odd_buf(mut st, 1u64)
+        guest_wr_u8(is_err, 0u8)
+        let stk_a = t_stack_args(mut st, [is_err])
+        let next_i = low_i32(t_call(mut st, "utf8_appendCharSafeBody", Win64Args.from_regs(out8, 0u64, 8u64, 0x1F600u64, stk_a)).rax)
+        assert(next_i == 4i32 && (guest_rd_u8(is_err) ?? 1u8) == 0u8)
+        assert(low_i32(t_call(mut st, "utf8_back1SafeBody", Win64Args.from_regs(out8, 0u64, 3u64, 0u64, 0u64)).rax) == 0i32)
+
+        // u_unescape
+        t_wr_cstr(out8, "\\u0041\\U0001F600\\x{42}\\103")
+        let un = low_i32(t_call(mut st, "u_unescape", Win64Args.from_regs(out8, out16, 16u64, 0u64, 0u64)).rax)
+        assert(un == 5i32)
+        assert((guest_rd_u16(out16) ?? 0u16) == 65u16)
+        assert((guest_rd_u16(out16 + 6u64) ?? 0u16) == 66u16)
+        assert((guest_rd_u16(out16 + 8u64) ?? 0u16) == 67u16)
+
+        // u_versionFromString / ToString (incl. 101 -> "11.0")
+        let ver = t_odd_buf(mut st, 4u64)
+        t_wr_cstr(out8, "10.2.3.4")
+        let _ = t_call(mut st, "u_versionFromString", Win64Args.from_regs(ver, out8, 0u64, 0u64, 0u64))
+        assert((guest_rd_u8(ver) ?? 0u8) == 10u8 && (guest_rd_u8(ver + 3u64) ?? 0u8) == 4u8)
+        guest_wr_u8(ver, 101u8)
+        guest_wr_u8(ver + 1u64, 0u8)
+        guest_wr_u8(ver + 2u64, 0u8)
+        guest_wr_u8(ver + 3u64, 0u8)
+        let _ = t_call(mut st, "u_versionToString", Win64Args.from_regs(ver, out8, 0u64, 0u64, 0u64))
+        assert(t_rd_cstr_eq(out8, "11.0"))
+
+        // u_errorName & u_setMemoryFunctions
+        let en = t_call(mut st, "u_errorName", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).rax
+        assert(t_rd_cstr_eq(en, "U_ZERO_ERROR"))
+        guest_wr_i32(err, 0i32)
+        let stk_m = t_stack_args(mut st, [err])
+        let _ = t_call(mut st, "u_setMemoryFunctions", Win64Args.from_regs(0u64, 1u64, 2u64, 3u64, stk_m))
+        assert((guest_rd_i32(err) ?? 0i32) == U_UNSUPPORTED_ERROR)
+
+        // BiDi reorderVisual + invertMap
+        guest_wr_u8(out8, 0u8)
+        guest_wr_u8(out8 + 1u64, 1u8)
+        guest_wr_u8(out8 + 2u64, 1u8)
+        guest_wr_u8(out8 + 3u64, 0u8)
+        let map_a = t_odd_buf(mut st, 16u64)
+        let map_b = t_odd_buf(mut st, 16u64)
+        let _ = t_call(mut st, "ubidi_reorderVisual", Win64Args.from_regs(out8, 4u64, map_a, 0u64, 0u64))
+        assert((guest_rd_i32(map_a) ?? -1i32) == 0i32 && (guest_rd_i32(map_a + 4u64) ?? -1i32) == 2i32 && (guest_rd_i32(map_a + 8u64) ?? -1i32) == 1i32)
+        let _ = t_call(mut st, "ubidi_invertMap", Win64Args.from_regs(map_a, map_b, 4u64, 0u64, 0u64))
+        assert((guest_rd_i32(map_b + 4u64) ?? -1i32) == 2i32 && (guest_rd_i32(map_b + 8u64) ?? -1i32) == 1i32)
+        st.destroy()
+    }
+}
+
+test "uset algebra serialization and frozen ownership" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let s = t_call(mut st, "uset_open", Win64Args.from_regs(65u64, 67u64, 0u64, 0u64, 0u64)).rax
+        assert(s != 0u64)
+        assert(low_i32(t_call(mut st, "uset_size", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64)).rax) == 3i32)
+        assert(low_i8(t_call(mut st, "uset_contains", Win64Args.from_regs(s, 66u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        let _ = t_call(mut st, "uset_addRange", Win64Args.from_regs(s, 0x1F600u64, 0x1F601u64, 0u64, 0u64))
+        assert(low_i32(t_call(mut st, "uset_getRangeCount", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64)).rax) == 2i32)
+        assert(low_i32(t_call(mut st, "uset_indexOf", Win64Args.from_regs(s, 0x1F601u64, 0u64, 0u64, 0u64)).rax) == 4i32)
+        assert(low_i32(t_call(mut st, "uset_charAt", Win64Args.from_regs(s, 3u64, 0u64, 0u64, 0u64)).rax) == 0x1F600i32)
+
+        let ser = t_odd_buf(mut st, 32u64)
+        let err = t_odd_buf(mut st, 4u64)
+        guest_wr_i32(err, 0i32)
+        let n = low_i32(t_call(mut st, "uset_serialize", Win64Args.from_regs(s, ser, 16u64, err, 0u64)).rax)
+        assert((guest_rd_i32(err) ?? -1i32) == 0i32 && n > 0i32)
+        let sset = t_odd_buf(mut st, 32u64)
+        assert(low_i8(t_call(mut st, "uset_getSerializedSet", Win64Args.from_regs(sset, ser, n.cast_unsigned().to_u64(), 0u64, 0u64)).rax) == 1i8)
+        assert(low_i8(t_call(mut st, "uset_serializedContains", Win64Args.from_regs(sset, 65u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        assert(low_i8(t_call(mut st, "uset_serializedContains", Win64Args.from_regs(sset, 0x1F600u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        assert(low_i8(t_call(mut st, "uset_serializedContains", Win64Args.from_regs(sset, 68u64, 0u64, 0u64, 0u64)).rax) == 0i8)
+
+        let _ = t_call(mut st, "uset_freeze", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64))
+        assert(low_i8(t_call(mut st, "uset_isFrozen", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        let _ = t_call(mut st, "uset_add", Win64Args.from_regs(s, 90u64, 0u64, 0u64, 0u64))
+        assert(low_i8(t_call(mut st, "uset_contains", Win64Args.from_regs(s, 90u64, 0u64, 0u64, 0u64)).rax) == 0i8)
+        let thawed = t_call(mut st, "uset_cloneAsThawed", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64)).rax
+        let _ = t_call(mut st, "uset_add", Win64Args.from_regs(thawed, 90u64, 0u64, 0u64, 0u64))
+        assert(low_i8(t_call(mut st, "uset_contains", Win64Args.from_regs(thawed, 90u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+
+        let borrowed = register_uset_snapshot(mut st, [48i32, 58i32], [], .FrozenBorrowed)
+        let _ = t_call(mut st, "uset_close", Win64Args.from_regs(borrowed, 0u64, 0u64, 0u64, 0u64))
+        assert(is_valid_uset(st, borrowed))
+        assert(snapshot_uset_handle(st, borrowed).is_some())
+        let _ = t_call(mut st, "uset_close", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64))
+        let _ = t_call(mut st, "uset_close", Win64Args.from_regs(thawed, 0u64, 0u64, 0u64, 0u64))
+        assert(!is_valid_uset(st, s))
+        st.destroy()
+    }
+}
+
+test "uiter utf16 utf8 half surrogate state and compare" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let it_a = t_odd_buf(mut st, UITER_BYTES)
+        let it_b = t_odd_buf(mut st, UITER_BYTES)
+        let u8s = t_odd_buf(mut st, 16u64)
+        // "A" + U+1F600 (F0 9F 98 80) + "B"
+        guest_write_bytes(u8s, [0x41u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x42u8])
+        let _ = t_call(mut st, "uiter_setUTF8", Win64Args.from_regs(it_a, u8s, 6u64, 0u64, 0u64))
+        assert((guest_rd_u64(it_a + 32u64 + 7u64 * 8u64) ?? 1u64) == 0u64)
+        assert(low_i32(t_call(mut st, "uiter_next32", Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64)).rax) == 0x41i32)
+
+        // Step one UTF-16 code unit via direct UITER_CB_BASE next callback (slot 5, mode 2 = 25)
+        let next_cb = guest_rd_u64(it_a + 32u64 + 5u64 * 8u64) ?? 0u64
+        assert(is_uiter_cb_va(next_cb))
+        let .Some(lead_r) = dispatch_va(mut st, next_cb, Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        assert(low_i32(lead_r.rax) == 0xD83Di32)
+        let saved = low_u32(t_call(mut st, "uiter_getState", Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64)).rax)
+        assert((saved & 1u32) == 1u32)
+        assert(low_i32(t_call(mut st, "uiter_current32", Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64)).rax) == 0x1F600i32)
+        let _ = t_call(mut st, "uiter_next32", Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64))
+        let err = t_odd_buf(mut st, 4u64)
+        guest_wr_i32(err, 0i32)
+        let _ = t_call(mut st, "uiter_setState", Win64Args.from_regs(it_a, saved.to_u64(), err, 0u64, 0u64))
+        assert((guest_rd_i32(err) ?? -1i32) == 0i32)
+        let .Some(trail_r) = dispatch_va(mut st, next_cb, Win64Args.from_regs(it_a, 0u64, 0u64, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        assert(low_i32(trail_r.rax) == 0xDE00i32)
+
+        // u_strCompareIter against UTF-16LE equivalent
+        let u16s = t_odd_buf(mut st, 16u64)
+        t_wr_u16z(u16s, [0x41u16, 0xD83Du16, 0xDE00u16, 0x42u16])
+        let _ = t_call(mut st, "uiter_setString", Win64Args.from_regs(it_b, u16s, 4u64, 0u64, 0u64))
+        assert(low_i32(t_call(mut st, "u_strCompareIter", Win64Args.from_regs(it_a, it_b, 1u64, 0u64, 0u64)).rax) == 0i32)
+        st.destroy()
+    }
+}
+
+test "uchar alias compare fallback break iter and fail closed checks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(low_i8(t_call(mut st, "u_isalpha", Win64Args.from_regs(65u64, 0u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        assert(low_i32(t_call(mut st, "u_tolower", Win64Args.from_regs(65u64, 0u64, 0u64, 0u64, 0u64)).rax) == 97i32)
+        assert(low_i32(t_call(mut st, "u_digit", Win64Args.from_regs(102u64, 16u64, 0u64, 0u64, 0u64)).rax) == 15i32)
+        assert(low_i32(t_call(mut st, "u_forDigit", Win64Args.from_regs(10u64, 16u64, 0u64, 0u64, 0u64)).rax) == 97i32)
+
+        let a = t_odd_buf(mut st, 16u64)
+        let b = t_odd_buf(mut st, 16u64)
+        t_wr_cstr(a, "UTF-8")
+        t_wr_cstr(b, "utf_008")
+        assert(low_i32(t_call(mut st, "ucnv_compareNames", Win64Args.from_regs(a, b, 0u64, 0u64, 0u64)).rax) == 0i32)
+        assert(t_rd_cstr_eq(t_call(mut st, "ucnv_getDefaultName", Win64Args {}).rax, "UTF-8"))
+
+        // FallbackBreakIter (UBRK_WORD = 1)
+        let txt = t_odd_buf(mut st, 32u64)
+        t_wr_u16z(txt, [104u16, 105u16, 32u16, 117u16])
+        let err = t_odd_buf(mut st, 4u64)
+        guest_wr_i32(err, 0i32)
+        let stk = t_stack_args(mut st, [err])
+        let bi = t_call(mut st, "ubrk_open", Win64Args.from_regs(1u64, 0u64, txt, 4u64, stk)).rax
+        assert(bi != 0u64 && (guest_rd_i32(err) ?? -1i32) == 0i32)
+        assert(low_i32(t_call(mut st, "ubrk_first", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64)).rax) == 0i32)
+        assert(low_i32(t_call(mut st, "ubrk_next", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64)).rax) == 2i32)
+        assert(low_i32(t_call(mut st, "ubrk_next", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64)).rax) == 3i32)
+        assert(low_i32(t_call(mut st, "ubrk_next", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64)).rax) == 4i32)
+        assert(low_i32(t_call(mut st, "ubrk_next", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64)).rax) == UBRK_DONE)
+        assert(low_i8(t_call(mut st, "ubrk_isBoundary", Win64Args.from_regs(bi, 2u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+        let _ = t_call(mut st, "ubrk_close", Win64Args.from_regs(bi, 0u64, 0u64, 0u64, 0u64))
+
+        // u_catgets retains fallback pointer and writes length on incoming error without clearing
+        let plen = t_odd_buf(mut st, 4u64)
+        guest_wr_i32(err, U_INVALID_FORMAT_ERROR)
+        let stk_c = t_stack_args(mut st, [plen, err])
+        let fb = t_call(mut st, "u_catgets", Win64Args.from_regs(0u64, 1u64, 2u64, txt, stk_c)).rax
+        assert(fb == txt)
+        assert((guest_rd_i32(plen) ?? -1i32) == 4i32)
+        assert((guest_rd_i32(err) ?? 0i32) == U_INVALID_FORMAT_ERROR)
+
+        // unorm2_getInstance package / unknown name / mode validation
+        t_wr_cstr(a, "pkg")
+        t_wr_cstr(b, "nfc")
+        guest_wr_i32(err, 0i32)
+        assert(t_call(mut st, "unorm2_getInstance", Win64Args.from_regs(a, b, 0u64, err, 0u64)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_UNSUPPORTED_ERROR)
+        t_wr_cstr(b, "bogus")
+        guest_wr_i32(err, 0i32)
+        assert(t_call(mut st, "unorm2_getInstance", Win64Args.from_regs(0u64, b, 0u64, err, 0u64)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_FILE_ACCESS_ERROR)
+
+        // ures_open rejects non-null package
+        guest_wr_i32(err, 0i32)
+        assert(t_call(mut st, "ures_open", Win64Args.from_regs(a, 0u64, err, 0u64, 0u64)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_UNSUPPORTED_ERROR)
+
+        // ucptrie_openFromBinary rejects unaligned & bad header
+        guest_wr_i32(err, 0i32)
+        let stk_t = t_stack_args(mut st, [0u64, err])
+        assert(t_call(mut st, "ucptrie_openFromBinary", Win64Args.from_regs(0u64, 0u64, a, 16u64, stk_t)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_ILLEGAL_ARGUMENT_ERROR)
+        let aligned = t_buf(mut st, 32u64)
+        guest_wr_i32(err, 0i32)
+        assert(t_call(mut st, "ucptrie_openFromBinary", Win64Args.from_regs(0u64, 0u64, aligned, 16u64, stk_t)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_INVALID_FORMAT_ERROR)
+
+        // uenum_openCharStringsEnumeration negative count leaves status untouched
+        guest_wr_i32(err, U_USING_FALLBACK_WARNING)
+        assert(t_call(mut st, "uenum_openCharStringsEnumeration", Win64Args.from_regs(0u64, -1i32.cast_unsigned().to_u64(), err, 0u64, 0u64)).rax == 0u64)
+        assert((guest_rd_i32(err) ?? 0i32) == U_USING_FALLBACK_WARNING)
+
+        // icu152 validation + SetLastError
+        assert(t_call(mut st, "SortGetHandle", Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, 0u64)).rax == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_FLAGS)
+        assert(t_call(mut st, "SortGetHandle", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).rax == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER)
+        let stk_sk = t_stack_args(mut st, [0u64, 0u64])
+        assert(low_i32(t_call(mut st, "SortGetSearchKey", Win64Args.from_regs(1u64, 0x01u64, txt, 2u64, stk_sk)).rax) == -1i32)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_FLAGS)
+        assert(low_i32(t_call(mut st, "GetDefaultICUGroupingLetters", Win64Args.from_regs(0u64, aligned, aligned + 4u64, 0u64, 0u64)).rax) == E_INVALIDARG)
+        t_wr_u16z(txt, [0x00E9u16])
+        assert(low_i32(t_call(mut st, "GetDefaultICUGroupingLetters", Win64Args.from_regs(txt, aligned, aligned + 16u64, 0u64, 0u64)).rax) == E_INVALIDARG)
+        st.destroy()
+    }
+}

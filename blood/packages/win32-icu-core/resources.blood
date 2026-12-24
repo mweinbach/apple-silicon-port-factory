@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/locale.rs (lines 1456-1945) and
+// crates/win32-rt/src/misc/icu/catalog.rs (Wine 12.0-rc2 dlls/icu/icu.spec,
+// include/icu.h, libs/icucommon/{uresbund,ucat}.cpp; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// Alan Liu, and the Wine project authors.
+
+/// Resource bundle (`ures_*`) and message catalog (`u_catopen`, `u_catclose`,
+/// `u_catgets`) exports.
+namespace win32_icu_core
+
+priv fn is_unsafe_bundle_name(name: [u8]) -> bool {
+    if bytes_eq_str(name, ".") || bytes_eq_str(name, "..") { return true }
+    for i in 0u64..name.len() {
+        let b = name[i]
+        if b == 47u8 || b == 92u8 || b == 58u8 { return true }
+    }
+    false
+}
+
+priv fn ures_bundle_open(mut st: IcuCoreState, op: str, package: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if package != 0u64 {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !IcuCoreHost.has_symbol(op) || !IcuCoreHost.has_symbol("ures_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let has = loc.is_some()
+    let bytes = opt_bytes_slice(loc)
+    if has && is_unsafe_bundle_name(bytes) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_cstr_status(op, has, bytes, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    adopt_obj(mut st, OBJ_KIND_BUNDLE, r.value, r.status)
+}
+
+priv fn ures_open_available_impl(mut st: IcuCoreState, package: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if package != 0u64 {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_status("ures_openAvailableLocales", err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    register_enum_handle(mut st, r.value, r.status)
+}
+
+priv fn ures_get_type_impl(st: IcuCoreState, bundle: u64) -> i32 needs { IcuCoreHost } {
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return -1i32 }
+    let r = IcuCoreHost.h_i32("ures_getType", native)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn ures_get_size_impl(st: IcuCoreState, bundle: u64) -> i32 needs { IcuCoreHost } {
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return 0i32 }
+    let r = IcuCoreHost.h_i32("ures_getSize", native)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn ures_get_key_impl(mut st: IcuCoreState, bundle: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return 0u64 }
+    let r = IcuCoreHost.h_str("ures_getKey", native)
+    if !r.available || !r.found { return 0u64 }
+    let va = alloc_cstr_bytes(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_get_version_impl(st: IcuCoreState, bundle: u64, version: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(version, 4u64, 1u64, true) { return }
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return }
+    let r = IcuCoreHost.call_h_ver("ures_getVersion", native)
+    if r.available { write_ver_to_guest(version, r) }
+}
+
+priv fn ures_get_locale_by_type_impl(mut st: IcuCoreState, bundle: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if kind != 0i32 && kind != 1i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuCoreHost.has_symbol("ures_getLocaleByType") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_str_i32_status("ures_getLocaleByType", native, kind, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    let va = alloc_cstr_bytes(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_get_int_impl(st: IcuCoreState, op: str, bundle: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.h_i32_status(op, native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn ures_has_next_impl(st: IcuCoreState, bundle: u64) -> i8 needs { IcuCoreHost } {
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return 0i8 }
+    let r = IcuCoreHost.h_i32("ures_hasNext", native)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn ures_reset_iterator_impl(st: IcuCoreState, bundle: u64) needs { IcuCoreHost } {
+    let .Ok(native) = lookup_obj(st, OBJ_KIND_BUNDLE, bundle) else { return }
+    let _ = IcuCoreHost.h_void("ures_resetIterator", native)
+}
+
+priv fn ures_commit_child(mut st: IcuCoreState, fill: u64, r: HostU64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return fill
+    }
+    if r.value == 0u64 {
+        write_err(status, r.status)
+        return fill
+    }
+    if u_failure(r.status) {
+        IcuCoreHost.close_handle(HK_BUNDLE, r.value)
+        write_err(status, r.status)
+        return fill
+    }
+    if fill == 0u64 {
+        let h = alloc_handle(mut st)
+        st.objects.insert(h, OwnedObjEntry { kind: OBJ_KIND_BUNDLE, native: r.value, bufs: [] })
+        write_err(status, r.status)
+        return h
+    }
+    let old = st.objects.remove(fill)
+    st.objects.insert(fill, OwnedObjEntry { kind: OBJ_KIND_BUNDLE, native: r.value, bufs: [] })
+    if old is .Some(o) {
+        if o.native != 0u64 { IcuCoreHost.close_handle(HK_BUNDLE, o.native) }
+        for i in 0u64..o.bufs.len() { heap_free(mut st, o.bufs[i]) }
+    }
+    write_err(status, r.status)
+    fill
+}
+
+priv fn ures_get_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return fill }
+    if !IcuCoreHost.has_symbol("ures_getByIndex") || !IcuCoreHost.has_symbol("ures_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return fill
+    }
+    if fill != 0u64 && lookup_obj(st, OBJ_KIND_BUNDLE, fill).is_err() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return fill
+        }
+    }
+    let r = IcuCoreHost.open_h_i32_status("ures_getByIndex", native, index, err)
+    ures_commit_child(mut st, fill, r, status)
+}
+
+priv fn ures_get_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return fill }
+    if !IcuCoreHost.has_symbol("ures_getByKey") || !IcuCoreHost.has_symbol("ures_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return fill
+    }
+    let k = match read_required_cstr(key) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return fill
+        }
+    }
+    if fill != 0u64 && lookup_obj(st, OBJ_KIND_BUNDLE, fill).is_err() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return fill
+        }
+    }
+    let r = IcuCoreHost.open_h_cstr_status("ures_getByKey", native, k, err)
+    ures_commit_child(mut st, fill, r, status)
+}
+
+priv fn ures_get_next_resource_impl(mut st: IcuCoreState, bundle: u64, fill: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return fill }
+    if !IcuCoreHost.has_symbol("ures_getNextResource") || !IcuCoreHost.has_symbol("ures_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return fill
+    }
+    if fill != 0u64 && lookup_obj(st, OBJ_KIND_BUNDLE, fill).is_err() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return fill
+        }
+    }
+    let r = IcuCoreHost.open_h_status("ures_getNextResource", native, err)
+    ures_commit_child(mut st, fill, r, status)
+}
+
+priv fn ures_get_binary_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getBinary") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_str_status("ures_getBinary", native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length != 0u64 && r.len >= 0i32 { guest_wr_i32(length, r.len) }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    let va = alloc_raw_bytes(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_get_int_vector_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getIntVector") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_i32s_out_status("ures_getIntVector", native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length != 0u64 && r.len >= 0i32 { guest_wr_i32(length, r.len) }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    let va = alloc_i32_slice(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_commit_u16(mut st: IcuCoreState, bundle: u64, length: u64, r: HostU16s, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length != 0u64 && r.len >= 0i32 { guest_wr_i32(length, r.len) }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    let va = alloc_u16_z(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_get_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getString") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_u16_out_status("ures_getString", native, err)
+    ures_commit_u16(mut st, bundle, length, r, status)
+}
+
+priv fn ures_get_string_by_index_impl(mut st: IcuCoreState, bundle: u64, index: i32, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getStringByIndex") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_u16_out_i32_status("ures_getStringByIndex", native, index, err)
+    ures_commit_u16(mut st, bundle, length, r, status)
+}
+
+priv fn ures_get_string_by_key_bytes(mut st: IcuCoreState, bundle: u64, key: [u8], length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getStringByKey") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_u16_out_cstr_status("ures_getStringByKey", native, key, err)
+    ures_commit_u16(mut st, bundle, length, r, status)
+}
+
+priv fn ures_get_string_by_key_impl(mut st: IcuCoreState, bundle: u64, key: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getStringByKey") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let k = match read_required_cstr(key) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    ures_get_string_by_key_bytes(mut st, bundle, k, length, status)
+}
+
+priv fn ures_get_next_string_impl(mut st: IcuCoreState, bundle: u64, length: u64, key: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ures_getNextString") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_optional_output(key, 8u64) || !check_optional_output(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_res_next_str(native, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if key != 0u64 && r.has_key {
+        let kva = alloc_cstr_bytes(mut st, r.key)
+        obj_record_buf(mut st, bundle, kva)
+        guest_wr_u64(key, kva)
+    }
+    if length != 0u64 && r.found {
+        guest_wr_i32(length, r.data.len().to_i32())
+    }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    let va = alloc_u16_z(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+priv fn ures_utf8_common(mut st: IcuCoreState, op: str, bundle: u64, idx: i32, has_key: bool, key_ptr: u64, dest: u64, length: u64, force_copy: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let key: Vec<u8> = []
+    if has_key {
+        match read_required_cstr(key_ptr) {
+            .Ok(v) => key = move v
+            .Err(e) => {
+                write_err(status, e)
+                return 0u64
+            }
+        }
+    }
+    if !check_optional_output(length, 4u64) || (length != 0u64 && !text_span(length, 1u64, 4u64, false)) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let cap = if length == 0u64 { 0i32 } else { guest_rd_i32(length) ?? 0i32 }
+    if !check_output(dest, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let native = match lookup_obj(st, OBJ_KIND_BUNDLE, bundle) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let r = IcuCoreHost.h_res_utf8(op, native, idx, key, cap, length != 0u64, force_copy, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length != 0u64 {
+        guest_wr_i32(length, r.length)
+    }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    if r.in_dest {
+        if dest != 0u64 && cap > 0i32 {
+            let n = min_u64(r.data.len(), cap.to_u64())
+            for i in 0u64..n { guest_wr_u8(wrap_add64(dest, i), r.data[i]) }
+        }
+        return dest
+    }
+    let va = alloc_cstr_bytes(mut st, r.data)
+    obj_record_buf(mut st, bundle, va)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Message catalog exports (`u_cat*`)
+// ---------------------------------------------------------------------------
+
+priv fn push_decimal_i32(mut out: Vec<u8>, val: i32) {
+    if val == 0i32 {
+        out.push(48u8)
+        return
+    }
+    let mag = if val < 0i32 {
+        out.push(45u8)
+        abs_u32_of_i32(val)
+    } else {
+        val.cast_unsigned()
+    }
+    let digits: Vec<u8> = []
+    let x = mag
+    while x > 0u32 {
+        digits.push((48u32 + (x % 10u32)).to_u8())
+        x /= 10u32
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits[i])
+    }
+}
+
+priv fn u_catopen_impl(mut st: IcuCoreState, name: u64, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    ures_bundle_open(mut st, "ures_open", name, locale, status)
+}
+
+priv fn u_catclose_impl(mut st: IcuCoreState, catalog: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    close_obj(mut st, OBJ_KIND_BUNDLE, catalog)
+}
+
+priv fn u_catgets_impl(mut st: IcuCoreState, catalog: u64, set: i32, message: i32, fallback: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let key: Vec<u8> = []
+    push_decimal_i32(mut key, set)
+    key.push(37u8)
+    push_decimal_i32(mut key, message)
+    let found = ures_get_string_by_key_bytes(mut st, catalog, key, length, status)
+    if found != 0u64 { return found }
+    if text_span(length, 1u64, 4u64, true) {
+        let count = match checked_text_len_u16(fallback, -1i32) {
+            .Ok(n) => n
+            .Err(_) => 0u64
+        }
+        guest_wr_i32(length, count.to_i32())
+    }
+    fallback
+}

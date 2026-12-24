@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs and
+// crates/win32-rt/src/misc/icu/{catalog,locale,messages,scripts,trie}.rs
+// (adapted from Wine 11.23 dlls/icu/ and Wine 12.0-rc2 dlls/icu/icu.spec,
+// include/icu.h; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// and the Wine project authors.
+
+/// Core constants, dispatch VA band (`0x56`), ICU error codes, Win64 ABI
+/// argument/result structs (including `xmm0..xmm3` and `returns_xmm0`), owned
+/// `IcuCoreState` (lazy `GuestHeap`, idempotent `.destroy()` /
+/// `.destroy_with_host()`), and public cross-slice bridge helpers.
+namespace win32_icu_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const ICU_DLL: str = "icu.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_5600_0000, 0xFFFF_4000_5700_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_5700_0000u64
+/// Number of primary `icu.dll` local `.FnPtr` exports (`0..514`).
+pub const EXPORT_COUNT: u64 = 514u64
+/// Number of `DataPtr` exports (`icu.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Internal `UCharIterator` callback sub-band (`3` modes x `10` slots = `30`).
+pub const UITER_CB_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const UITER_CB_COUNT: u64 = 30u64
+pub const UITER_CB_END: u64 = UITER_CB_BASE + (UITER_CB_COUNT * DISPATCH_STRIDE)
+
+/// Internal `SortingHandle` redirect callback sub-band (`6` slots: `+0xe0..+0x108`).
+pub const SORT_REDIRECT_BASE: u64 = DISPATCH_BASE + 0x0001_1000u64
+pub const SORT_REDIRECT_COUNT: u64 = 6u64
+pub const SORT_REDIRECT_END: u64 = SORT_REDIRECT_BASE + (SORT_REDIRECT_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// ICU error codes & shared constants
+// ---------------------------------------------------------------------------
+
+pub const U_USING_FALLBACK_WARNING: i32 = -128i32
+pub const U_USING_DEFAULT_WARNING: i32 = -127i32
+pub const U_SAFECLONE_ALLOCATED_WARNING: i32 = -126i32
+pub const U_STRING_NOT_TERMINATED_WARNING: i32 = -124i32
+
+pub const U_ZERO_ERROR: i32 = 0i32
+pub const U_ILLEGAL_ARGUMENT_ERROR: i32 = 1i32
+pub const U_MISSING_RESOURCE_ERROR: i32 = 2i32
+pub const U_INVALID_FORMAT_ERROR: i32 = 3i32
+pub const U_FILE_ACCESS_ERROR: i32 = 4i32
+pub const U_INTERNAL_PROGRAM_ERROR: i32 = 5i32
+pub const U_MESSAGE_PARSE_ERROR: i32 = 6i32
+pub const U_MEMORY_ALLOCATION_ERROR: i32 = 7i32
+pub const U_INDEX_OUTOFBOUNDS_ERROR: i32 = 8i32
+pub const U_PARSE_ERROR: i32 = 9i32
+pub const U_INVALID_CHAR_FOUND: i32 = 10i32
+pub const U_TRUNCATED_CHAR_FOUND: i32 = 11i32
+pub const U_ILLEGAL_CHAR_FOUND: i32 = 12i32
+pub const U_BUFFER_OVERFLOW_ERROR: i32 = 15i32
+pub const U_UNSUPPORTED_ERROR: i32 = 16i32
+pub const U_INVALID_STATE_ERROR: i32 = 27i32
+pub const U_NO_WRITE_PERMISSION: i32 = 30i32
+pub const U_ARGUMENT_TYPE_MISMATCH: i32 = 0x1010Ci32
+
+pub const UBRK_DONE: i32 = -1i32
+pub const U_NO_NUMERIC_VALUE: f64 = -123456789.0
+/// IEEE-754 bit pattern of `-123456789.0`.
+pub const U_NO_NUMERIC_VALUE_BITS: u64 = 0xC19D_6F34_5400_0000u64
+
+priv const MAX_U16_UNITS: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_DATES_UNITS: i32 = 33_554_432i32
+priv const UCAL_FIELD_COUNT: i32 = 23i32
+priv const PARSE_ERROR_BYTES: u64 = 72u64
+priv const FIELD_POS_BYTES: u64 = 12u64
+priv const IDNA_INFO_BYTES: u64 = 16u64
+priv const SERIALIZED_SET_BYTES: u64 = 32u64
+priv const UITER_BYTES: u64 = 112u64
+
+priv const FMT_KIND_CALENDAR: u8 = 1u8
+priv const FMT_KIND_DATE: u8 = 2u8
+priv const FMT_KIND_NUMBER: u8 = 3u8
+
+priv const SINGLETON_REGION: u8 = 1u8
+priv const SINGLETON_GENDER: u8 = 2u8
+
+priv const OBJ_KIND_DISPLAY: u8 = 1u8
+priv const OBJ_KIND_DATA: u8 = 2u8
+priv const OBJ_KIND_BUNDLE: u8 = 3u8
+
+// Sequential handle seed (`0x00` top byte; never a raw host pointer or tag).
+priv const INITIAL_HANDLE_SEQ: u64 = 0x0000_0000_1C00_0001u64
+
+// ---------------------------------------------------------------------------
+// Public ABI types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct IcuCoreDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 register and stack-argument frame (72 B; omits `Copy`).
+/// `stack_args_va` points to the 5th positional argument (`rsp + 0x20` on `HostCall`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        ctx.xmm(0u64).low,
+        ctx.xmm(1u64).low,
+        ctx.xmm(2u64).low,
+        ctx.xmm(3u64).low,
+    )
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32_at(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_at(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.i64_at(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+pub fn Win64Args.u16_at(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i8_at(a: Win64Args, index: u64) -> i8 needs { port_guest_mem.GuestMemSys } {
+    low_i8(a.arg(index))
+}
+
+pub fn Win64Args.u8_at(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.f64_bits_at(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn ret_void() -> DispatchResult { DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u64(v: u64) -> DispatchResult { DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_i64(v: i64) -> DispatchResult { DispatchResult { rax: v.cast_unsigned(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u32(v: u32) -> DispatchResult { DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_i32(v: i32) -> DispatchResult { DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u8(v: u8) -> DispatchResult { DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_i8(v: i8) -> DispatchResult { DispatchResult { rax: i8_to_u8_bits(v).to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_f64_bits(bits: u64) -> DispatchResult { DispatchResult { rax: 0u64, xmm0: bits, returns_xmm0: true } }
+
+// ---------------------------------------------------------------------------
+// Internal handle records stored in `IcuCoreState`
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a `USet` (code-point alternating bounds + sorted unique UTF-16 strings).
+@derive(Eq, Show)
+pub struct USetSnapshot {
+    pub bounds: Vec<i32>
+    pub strings: Vec<Vec<u16>>
+}
+
+priv struct USetEntry {
+    bounds: Vec<i32>
+    strings: Vec<Vec<u16>>
+    frozen: bool
+    borrowed: bool
+    has_property: bool
+    property: i32
+    has_pattern: bool
+    pattern: Vec<u16>
+    pattern_options: u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct NormalizerEntry {
+    native: u64 = 0u64
+    owned: bool = false
+    refs: u32 = 0u32
+    parent_handle: u64 = 0u64
+    guest_handle: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct FormatEntry {
+    kind: u8 = 0u8
+    native: u64 = 0u64
+    /// `0` denotes an independently owned formatter/calendar; else parent `UDateFormat` handle.
+    owner: u64 = 0u64
+}
+
+priv struct EnumEntry {
+    native: u64
+    bufs: Vec<u64>
+}
+
+@derive(Copy, Default, Eq)
+priv struct SingletonEntry {
+    kind: u8 = 0u8
+    native: u64 = 0u64
+}
+
+priv struct OwnedObjEntry {
+    kind: u8
+    native: u64
+    bufs: Vec<u64>
+}
+
+priv struct BreakEntry {
+    is_fallback: bool
+    kind: i32
+    native: u64
+    adopted: bool
+    boundaries: Vec<i32>
+    pos_idx: u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct PropMapEntry {
+    native: u64 = 0u64
+    which: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq)
+priv struct TrieLayout {
+    index_length: i32 = 0i32
+    data_length: i32 = 0i32
+    high_start: i32 = 0i32
+    shifted_high_start: u16 = 0u16
+    kind: i8 = 0i8
+    width: i8 = 0i8
+    index3_null: u16 = 0u16
+    data_null: i32 = 0i32
+    null_value: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct TrieEntry {
+    native: u64 = 0u64
+    layout: TrieLayout = TrieLayout {}
+}
+
+@derive(Copy, Default, Eq)
+priv struct MutableTrieEntry {
+    native: u64 = 0u64
+}
+
+priv struct GroupingArrayEntry {
+    array_va: u64
+    label_vas: Vec<u64>
+}
+
+priv struct SortHandleEntry {
+    guest_va: u64
+    locale_bytes: Vec<u8>
+    base_collator: u64
+    cached_flags: Vec<u32>
+    cached_collators: Vec<u64>
+}
+
+priv struct InternedStr {
+    bytes: Vec<u8>
+    va: u64
+}
+
+/// Owned, global-free state for `win32_icu_core`. Zero new TLS or global slots.
+pub struct IcuCoreState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_handle: u64
+    priv interned_cstrs: Vec<InternedStr>
+    priv empty_cstr_va: u64
+    priv utf8_cstr_va: u64
+    priv iso_countries_va: u64
+    priv iso_languages_va: u64
+    priv has_default_locale: bool
+    priv default_locale: Vec<u8>
+    priv default_locale_va: u64
+
+    priv usets: Map<u64, USetEntry>
+    priv normalizers: Map<u64, NormalizerEntry>
+    priv next_norm_id: u64
+    priv norm_by_guest: Map<u64, u64>
+    priv formats: Map<u64, FormatEntry>
+    priv enums: Map<u64, EnumEntry>
+    priv singletons: Map<u64, SingletonEntry>
+    priv objects: Map<u64, OwnedObjEntry>
+    priv breaks: Map<u64, BreakEntry>
+    priv collators: Map<u64, u64>
+    priv converters: Map<u64, u64>
+    priv idnas: Map<u64, u64>
+    priv prop_maps: Map<u64, PropMapEntry>
+    priv tries: Map<u64, TrieEntry>
+    priv mtries: Map<u64, MutableTrieEntry>
+    priv grouping_arrays: Map<u64, GroupingArrayEntry>
+    priv sort_handles: Map<u64, SortHandleEntry>
+    priv min_primary_weight: u8
+    priv temp_name_va: u64
+    priv temp_name_cap: u64
+    priv destroyed: bool
+}
+
+/// Construct an empty, zero-alloc `IcuCoreState`. The internal `GuestHeap` is
+/// created lazily on the first allocation requiring guest-visible storage.
+pub fn IcuCoreState.new() -> IcuCoreState {
+    IcuCoreState {
+        heap: .None
+        next_handle: INITIAL_HANDLE_SEQ
+        interned_cstrs: []
+        empty_cstr_va: 0u64
+        utf8_cstr_va: 0u64
+        iso_countries_va: 0u64
+        iso_languages_va: 0u64
+        has_default_locale: false
+        default_locale: []
+        default_locale_va: 0u64
+        usets: Map.new()
+        normalizers: Map.new()
+        next_norm_id: 1u64
+        norm_by_guest: Map.new()
+        formats: Map.new()
+        enums: Map.new()
+        singletons: Map.new()
+        objects: Map.new()
+        breaks: Map.new()
+        collators: Map.new()
+        converters: Map.new()
+        idnas: Map.new()
+        prop_maps: Map.new()
+        tries: Map.new()
+        mtries: Map.new()
+        grouping_arrays: Map.new()
+        sort_handles: Map.new()
+        min_primary_weight: 0u8
+        temp_name_va: 0u64
+        temp_name_cap: 0u64
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform Wave W4 contract.
+pub fn new() -> IcuCoreState {
+    IcuCoreState.new()
+}
+
+pub fn IcuCoreState.is_destroyed(st: IcuCoreState) -> bool {
+    st.destroyed
+}
+
+/// Release all tracked native handles via `IcuCoreHost.close_handle`, destroy
+/// the owned `GuestHeap`, and clear all tables. Safe to call repeatedly.
+pub fn IcuCoreState.destroy_with_host(mut st: IcuCoreState) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    for k in st.enums.keys_view() {
+        if st.enums.get_view(k) is .Some(e) && e.native != 0u64 {
+            IcuCoreHost.close_handle(HK_ENUM, e.native)
+        }
+    }
+    st.enums.clear()
+
+    for k in st.formats.keys_view() {
+        if st.formats.get_view(k) is .Some(f) && f.owner == 0u64 && f.native != 0u64 {
+            let hk = if f.kind == FMT_KIND_CALENDAR { HK_CALENDAR } else if f.kind == FMT_KIND_DATE { HK_DATE } else { HK_NUMBER }
+            IcuCoreHost.close_handle(hk, f.native)
+        }
+    }
+    st.formats.clear()
+
+    for k in st.objects.keys_view() {
+        if st.objects.get_view(k) is .Some(o) && o.native != 0u64 {
+            let hk = if o.kind == OBJ_KIND_DISPLAY { HK_DISPLAY } else if o.kind == OBJ_KIND_DATA { HK_LOCDATA } else { HK_BUNDLE }
+            IcuCoreHost.close_handle(hk, o.native)
+        }
+    }
+    st.objects.clear()
+
+    for k in st.breaks.keys_view() {
+        if st.breaks.get_view(k) is .Some(b) && !b.is_fallback && !b.adopted && b.native != 0u64 {
+            IcuCoreHost.close_handle(HK_BREAK, b.native)
+        }
+    }
+    st.breaks.clear()
+
+    for k in st.collators.keys_view() {
+        if st.collators.get_view(k) is .Some(n) && n != 0u64 {
+            IcuCoreHost.close_handle(HK_COLLATOR, n)
+        }
+    }
+    st.collators.clear()
+
+    for k in st.converters.keys_view() {
+        if st.converters.get_view(k) is .Some(n) && n != 0u64 {
+            IcuCoreHost.close_handle(HK_CONVERTER, n)
+        }
+    }
+    st.converters.clear()
+
+    for k in st.idnas.keys_view() {
+        if st.idnas.get_view(k) is .Some(n) && n != 0u64 {
+            IcuCoreHost.close_handle(HK_IDNA, n)
+        }
+    }
+    st.idnas.clear()
+
+    for k in st.normalizers.keys_view() {
+        if st.normalizers.get_view(k) is .Some(n) && n.owned && n.native != 0u64 {
+            IcuCoreHost.close_handle(HK_NORMALIZER, n.native)
+        }
+    }
+    st.normalizers.clear()
+    st.norm_by_guest.clear()
+
+    for k in st.tries.keys_view() {
+        if st.tries.get_view(k) is .Some(t) && t.native != 0u64 {
+            IcuCoreHost.close_handle(HK_TRIE, t.native)
+        }
+    }
+    st.tries.clear()
+
+    for k in st.mtries.keys_view() {
+        if st.mtries.get_view(k) is .Some(m) && m.native != 0u64 {
+            IcuCoreHost.close_handle(HK_MTRIE, m.native)
+        }
+    }
+    st.mtries.clear()
+
+    for k in st.sort_handles.keys_view() {
+        if st.sort_handles.get_view(k) is .Some(sh) {
+            for i in 0u64..sh.cached_collators.len() {
+                if sh.cached_collators[i] != 0u64 {
+                    IcuCoreHost.close_handle(HK_COLLATOR, sh.cached_collators[i])
+                }
+            }
+            if sh.base_collator != 0u64 {
+                IcuCoreHost.close_handle(HK_COLLATOR, sh.base_collator)
+            }
+        }
+    }
+    st.sort_handles.clear()
+
+    st.grouping_arrays.clear()
+    st.usets.clear()
+    st.singletons.clear()
+    st.prop_maps.clear()
+    st.interned_cstrs.clear()
+    st.default_locale.clear()
+    st.has_default_locale = false
+    st.default_locale_va = 0u64
+    st.empty_cstr_va = 0u64
+    st.utf8_cstr_va = 0u64
+    st.iso_countries_va = 0u64
+    st.iso_languages_va = 0u64
+    st.min_primary_weight = 0u8
+    st.temp_name_va = 0u64
+    st.temp_name_cap = 0u64
+
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Idempotent teardown using `IcuCoreHost.Unavailable`.
+pub fn IcuCoreState.destroy(mut st: IcuCoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { IcuCoreHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Return global `DataPtr` exports (`icu.dll` has none).
+pub fn data_exports(_st: IcuCoreState) -> Vec<IcuCoreDataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-slice bridge helpers (for `port-runner` <-> `win32_icu_b`)
+// ---------------------------------------------------------------------------
+
+pub fn alloc_handle(mut st: IcuCoreState) -> u64 {
+    let h = st.next_handle
+    st.next_handle = wrap_add64(h, 1u64)
+    if st.next_handle == 0u64 { st.next_handle = INITIAL_HANDLE_SEQ }
+    h
+}
+
+pub fn current_default_locale(st: IcuCoreState) -> Option<Vec<u8>> {
+    if !st.has_default_locale { return .None }
+    .Some(st.default_locale.clone())
+}
+
+pub fn is_valid_enum(st: IcuCoreState, h: u64) -> bool { st.enums.contains(h) }
+pub fn is_valid_calendar(st: IcuCoreState, h: u64) -> bool {
+    if st.formats.get_view(h) is .Some(f) { f.kind == FMT_KIND_CALENDAR } else { false }
+}
+pub fn is_valid_date(st: IcuCoreState, h: u64) -> bool {
+    if st.formats.get_view(h) is .Some(f) { f.kind == FMT_KIND_DATE } else { false }
+}
+pub fn is_valid_number(st: IcuCoreState, h: u64) -> bool {
+    if st.formats.get_view(h) is .Some(f) { f.kind == FMT_KIND_NUMBER } else { false }
+}
+pub fn is_owned_calendar(st: IcuCoreState, h: u64) -> bool {
+    if st.formats.get_view(h) is .Some(f) { f.kind == FMT_KIND_CALENDAR && f.owner == 0u64 } else { false }
+}
+pub fn is_owned_number(st: IcuCoreState, h: u64) -> bool {
+    if st.formats.get_view(h) is .Some(f) { f.kind == FMT_KIND_NUMBER && f.owner == 0u64 } else { false }
+}
+pub fn is_valid_collator(st: IcuCoreState, h: u64) -> bool { st.collators.contains(h) }
+pub fn is_valid_converter(st: IcuCoreState, h: u64) -> bool { st.converters.contains(h) }
+pub fn is_valid_normalizer(st: IcuCoreState, h: u64) -> bool { st.norm_by_guest.contains(h) }
+pub fn is_valid_uset(st: IcuCoreState, h: u64) -> bool { st.usets.contains(h) }
+
+/// Lookup a locally owned handle by `HK_*` kind for `port-runner` cross-slice wiring.
+pub fn lookup_local_handle(st: IcuCoreState, kind: u32, h: u64) -> HostSharedHandle {
+    match kind {
+        HK_ENUM => if st.enums.get_view(h) is .Some(e) { HostSharedHandle { found: true, owned: true, native: e.native } } else { HostSharedHandle {} }
+        HK_CALENDAR => if st.formats.get_view(h) is .Some(f) && f.kind == FMT_KIND_CALENDAR { HostSharedHandle { found: true, owned: f.owner == 0u64, native: f.native } } else { HostSharedHandle {} }
+        HK_DATE => if st.formats.get_view(h) is .Some(f) && f.kind == FMT_KIND_DATE { HostSharedHandle { found: true, owned: f.owner == 0u64, native: f.native } } else { HostSharedHandle {} }
+        HK_NUMBER => if st.formats.get_view(h) is .Some(f) && f.kind == FMT_KIND_NUMBER { HostSharedHandle { found: true, owned: f.owner == 0u64, native: f.native } } else { HostSharedHandle {} }
+        HK_COLLATOR => if st.collators.lookup(h) is .Some(n) { HostSharedHandle { found: true, owned: true, native: n } } else { HostSharedHandle {} }
+        HK_CONVERTER => if st.converters.lookup(h) is .Some(n) { HostSharedHandle { found: true, owned: true, native: n } } else { HostSharedHandle {} }
+        HK_BREAK => if st.breaks.get_view(h) is .Some(b) && !b.is_fallback { HostSharedHandle { found: true, owned: !b.adopted, native: b.native } } else { HostSharedHandle {} }
+        _ => HostSharedHandle {}
+    }
+}
+
+/// Snapshot a `USet` handle into plain bounds and UTF-16 string vectors.
+pub fn snapshot_uset_handle(st: IcuCoreState, h: u64) -> Option<USetSnapshot> {
+    let .Some(e) = st.usets.get_view(h) else { return .None }
+    .Some(USetSnapshot { bounds: e.bounds.clone(), strings: clone_u16_list(e.strings) })
+}
+
+/// Ownership and mutability mode for `register_uset_snapshot`.
+@derive(Copy, Eq, Show)
+pub enum USetOwnership {
+    MutableOwned
+    FrozenOwned
+    FrozenBorrowed
+}
+
+/// Register an owned or borrowed `USet` from a snapshot (for `win32_icu_b` interop).
+pub fn register_uset_snapshot(
+    mut st: IcuCoreState,
+    move bounds: Vec<i32>,
+    move strings: Vec<Vec<u16>>,
+    ownership: USetOwnership,
+) -> u64 {
+    let frozen = match ownership {
+        .MutableOwned => false
+        .FrozenOwned => true
+        .FrozenBorrowed => true
+    }
+    let borrowed = ownership == .FrozenBorrowed
+    let h = alloc_handle(mut st)
+    let entry = USetEntry {
+        bounds: move bounds
+        strings: move strings
+        frozen
+        borrowed
+        has_property: false
+        property: 0i32
+        has_pattern: false
+        pattern: []
+        pattern_options: 0u32
+    }
+    st.usets.insert(h, move entry)
+    h
+}
+
+/// Check whether `st.breaks` tracks `h` as an open native break iterator and mark it adopted.
+pub fn mark_break_adopted(mut st: IcuCoreState, h: u64) -> bool {
+    let .Some(mut_e) = st.breaks.remove(h) else { return false }
+    if mut_e.is_fallback || mut_e.adopted {
+        st.breaks.insert(h, move mut_e)
+        return false
+    }
+    mut_e.adopted = true
+    st.breaks.insert(h, move mut_e)
+    true
+}

@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 1128-1955) and
+// crates/win32-rt/src/misc/icu/conversion.rs (lines 1149-1240; Wine 12.0-rc2
+// dlls/icu/icu.spec, libs/icucommon/{ustrcase,ustr_titlecase_brkiter,ustr_cnv}.cpp;
+// LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// Markus W. Scherer, and the Wine project authors.
+
+/// Core UTF-16 string and memory operations (`u_str*`, `u_mem*`, `u_uastr*`,
+/// `u_austr*`, `u_charsToUChars`, `u_UCharsToChars`) and case-mapping exports
+/// (`u_strToUpper`, `u_strToLower`, `u_strToTitle`, `u_strFoldCase`).
+namespace win32_icu_core
+
+priv const U64_MAX_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Core UTF-16 string operations (`u_str*`)
+// ---------------------------------------------------------------------------
+
+priv fn u_strlen_impl(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0i32 }
+    let n = 0u64
+    while (guest_rd_u16(wrap_add64(s, n * 2u64)) ?? 0u16) != 0u16 {
+        n += 1u64
+    }
+    u64_low_i32(n)
+}
+
+priv fn u_strcpy_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return dst }
+    let i = 0u64
+    loop {
+        let u = guest_rd_u16(wrap_add64(src, i * 2u64)) ?? 0u16
+        guest_wr_u16(wrap_add64(dst, i * 2u64), u)
+        if u == 0u16 { break }
+        i += 1u64
+    }
+    dst
+}
+
+priv fn u_strncpy_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 || n <= 0i32 { return dst }
+    let lim = n.to_u64()
+    let i = 0u64
+    while i < lim {
+        let u = guest_rd_u16(wrap_add64(src, i * 2u64)) ?? 0u16
+        guest_wr_u16(wrap_add64(dst, i * 2u64), u)
+        i += 1u64
+        if u == 0u16 { break }
+    }
+    while i < lim {
+        guest_wr_u16(wrap_add64(dst, i * 2u64), 0u16)
+        i += 1u64
+    }
+    dst
+}
+
+priv fn u_strcat_impl(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return dst }
+    let end = u_strlen_impl(dst).cast_unsigned().to_u64()
+    let _ = u_strcpy_impl(wrap_add64(dst, end * 2u64), src)
+    dst
+}
+
+priv fn u_strncat_impl(dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 || n <= 0i32 { return dst }
+    let end = u_strlen_impl(dst).cast_unsigned().to_u64()
+    let lim = n.to_u64()
+    let i = 0u64
+    while i < lim {
+        let u = guest_rd_u16(wrap_add64(src, i * 2u64)) ?? 0u16
+        if u == 0u16 { break }
+        guest_wr_u16(wrap_add64(dst, (end + i) * 2u64), u)
+        i += 1u64
+    }
+    guest_wr_u16(wrap_add64(dst, (end + i) * 2u64), 0u16)
+    dst
+}
+
+priv fn u_strcmp_impl(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1 == s2 { return 0i32 }
+    if s1 == 0u64 { return -1i32 }
+    if s2 == 0u64 { return 1i32 }
+    let i = 0u64
+    loop {
+        let a = guest_rd_u16(wrap_add64(s1, i * 2u64)) ?? 0u16
+        let b = guest_rd_u16(wrap_add64(s2, i * 2u64)) ?? 0u16
+        if a != b { return a.to_i32() - b.to_i32() }
+        if a == 0u16 { return 0i32 }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn u_strncmp_impl(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if n <= 0i32 || s1 == s2 { return 0i32 }
+    if s1 == 0u64 { return -1i32 }
+    if s2 == 0u64 { return 1i32 }
+    for i in 0u64..n.to_u64() {
+        let a = guest_rd_u16(wrap_add64(s1, i * 2u64)) ?? 0u16
+        let b = guest_rd_u16(wrap_add64(s2, i * 2u64)) ?? 0u16
+        if a != b { return a.to_i32() - b.to_i32() }
+        if a == 0u16 { return 0i32 }
+    }
+    0i32
+}
+
+priv fn paired_unit_guest(s: u64, i: u64, limit: u64, u: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if is_lead(u) && i + 1u64 < limit {
+        let nxt = guest_rd_u16(wrap_add64(s, (i + 1u64) * 2u64)) ?? 0u16
+        if is_trail(nxt) { return true }
+    }
+    if is_trail(u) && i != 0u64 {
+        let prv = guest_rd_u16(wrap_add64(s, (i - 1u64) * 2u64)) ?? 0u16
+        if is_lead(prv) { return true }
+    }
+    false
+}
+
+priv fn compare_units(
+    a: u64,
+    raw_len_a: u64,
+    b: u64,
+    raw_len_b: u64,
+    stop_at_nul: bool,
+    code_point_order: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let len_a = if a == 0u64 { 0u64 } else { raw_len_a }
+    let len_b = if b == 0u64 { 0u64 } else { raw_len_b }
+    let common = min_u64(len_a, len_b)
+    let i = 0u64
+    while i < common {
+        let x = guest_rd_u16(wrap_add64(a, i * 2u64)) ?? 0u16
+        let y = guest_rd_u16(wrap_add64(b, i * 2u64)) ?? 0u16
+        if x != y {
+            let diff = x.to_i32() - y.to_i32()
+            if code_point_order && x >= 0xD800u16 && y >= 0xD800u16 {
+                if !paired_unit_guest(a, i, len_a, x) { diff -= 0x2800i32 }
+                if !paired_unit_guest(b, i, len_b, y) { diff += 0x2800i32 }
+            }
+            return diff
+        }
+        if stop_at_nul && x == 0u16 { return 0i32 }
+        i += 1u64
+    }
+    if len_a < len_b { -1i32 } else if len_a > len_b { 1i32 } else { 0i32 }
+}
+
+priv fn u_strcmp_code_point_order(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    compare_units(s1, U64_MAX_SENTINEL, s2, U64_MAX_SENTINEL, true, true)
+}
+
+priv fn u_strncmp_code_point_order(s1: u64, s2: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let lim = if n < 0i32 { U64_MAX_SENTINEL } else { n.to_u64() }
+    compare_units(s1, lim, s2, lim, true, true)
+}
+
+priv fn u_str_compare(s1: u64, len1: i32, s2: u64, len2: i32, cpo: i8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if len1 < 0i32 && len2 < 0i32 {
+        return compare_units(s1, U64_MAX_SENTINEL, s2, U64_MAX_SENTINEL, true, cpo != 0i8)
+    }
+    let l1 = if len1 < 0i32 { u_strlen_impl(s1) } else { len1 }
+    let l2 = if len2 < 0i32 { u_strlen_impl(s2) } else { len2 }
+    compare_units(s1, l1.cast_unsigned().to_u64(), s2, l2.cast_unsigned().to_u64(), false, cpo != 0i8)
+}
+
+priv fn fallback_case_compare_slices(a: [u16], b: [u16]) -> i32 {
+    let ia = 0u64
+    let ib = 0u64
+    while ia < a.len() && ib < b.len() {
+        let sa = utf16_point_slice(a, ia)
+        let sb = utf16_point_slice(b, ib)
+        let ca = if is_surrogate_cp(sa.cp) { 0xFFFDi32 } else { fallback_tolower_cp(sa.cp) }
+        let cb = if is_surrogate_cp(sb.cp) { 0xFFFDi32 } else { fallback_tolower_cp(sb.cp) }
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+        ia += sa.width
+        ib += sb.width
+    }
+    if ia < a.len() { 1i32 } else if ib < b.len() { -1i32 } else { 0i32 }
+}
+
+priv fn u_str_case_compare(
+    s1: u64,
+    len1: i32,
+    s2: u64,
+    len2: i32,
+    options: u32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let a = match checked_wide_input(s1, len1) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let b = match checked_wide_input(s2, len2) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let res = IcuCoreHost.call_u16_2_u32_status("u_strCaseCompare", a, b, options, err)
+    if res.available {
+        write_err(status, res.status)
+        return res.value
+    }
+    fallback_case_compare_slices(a, b)
+}
+
+priv fn u_strcasecmp_impl(s1: u64, s2: u64, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let a = match checked_wide_input(s1, -1i32) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let b = match checked_wide_input(s2, -1i32) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let res = IcuCoreHost.call_u16_2_u32_status("u_strCaseCompare", a, b, options, U_ZERO_ERROR)
+    if res.available { return res.value }
+    fallback_case_compare_slices(a, b)
+}
+
+priv fn u_strncasecmp_impl(s1: u64, s2: u64, n: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if n <= 0i32 { return 0i32 }
+    let a_len = match checked_terminated_len_u16(s1, n.to_u64()) {
+        .Ok(v) => v
+        .Err(_) => return 0i32
+    }
+    let b_len = match checked_terminated_len_u16(s2, n.to_u64()) {
+        .Ok(v) => v
+        .Err(_) => return 0i32
+    }
+    let a = match checked_wide_input(s1, a_len.to_i32()) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let b = match checked_wide_input(s2, b_len.to_i32()) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let res = IcuCoreHost.call_u16_2_u32_status("u_strCaseCompare", a, b, options, U_ZERO_ERROR)
+    if res.available { return res.value }
+    fallback_case_compare_slices(a, b)
+}
+
+priv fn find_point_guest(s: u64, limit: u64, c: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let found = 0u64
+    if s == 0u64 || c < 0i32 || c > 0x10FFFFi32 { return 0u64 }
+    let i = 0u64
+    while i < limit {
+        let step = utf16_point_guest(s, i, limit)
+        if step.cp == c {
+            found = wrap_add64(s, i * 2u64)
+            if !last { break }
+        }
+        if limit == U64_MAX_SENTINEL && step.cp == 0i32 { break }
+        i += step.width
+    }
+    found
+}
+
+priv fn u_strchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, U64_MAX_SENTINEL, c.to_i32(), false)
+}
+
+priv fn u_strrchr_impl(s: u64, c: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, U64_MAX_SENTINEL, c.to_i32(), true)
+}
+
+priv fn u_strchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, U64_MAX_SENTINEL, c, false)
+}
+
+priv fn u_strrchr32_impl(s: u64, c: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, U64_MAX_SENTINEL, c, true)
+}
+
+priv fn span_units_guest(s: u64, set: u64, include: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i = 0u64
+    if s != 0u64 && set != 0u64 {
+        loop {
+            let step = utf16_point_guest(s, i, U64_MAX_SENTINEL)
+            if step.cp == 0i32 || (u_strchr32_impl(set, step.cp) == 0u64) == include {
+                break
+            }
+            i += step.width
+        }
+    }
+    i
+}
+
+priv fn u_strspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    u64_low_i32(span_units_guest(s, set, true))
+}
+
+priv fn u_strcspn_impl(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    u64_low_i32(span_units_guest(s, set, false))
+}
+
+priv fn u_strpbrk_impl(s: u64, set: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return 0u64 }
+    let p = wrap_add64(s, span_units_guest(s, set, false) * 2u64)
+    if (guest_rd_u16(p) ?? 0u16) == 0u16 { 0u64 } else { p }
+}
+
+priv fn u_strtok_r_impl(src_in: u64, delim: u64, save_state: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if save_state == 0u64 || delim == 0u64 { return 0u64 }
+    let src = if src_in == 0u64 { guest_rd_u64(save_state) ?? 0u64 } else { src_in }
+    if src == 0u64 { return 0u64 }
+    let token = wrap_add64(src, span_units_guest(src, delim, true) * 2u64)
+    if (guest_rd_u16(token) ?? 0u16) == 0u16 {
+        guest_wr_u64(save_state, 0u64)
+        return 0u64
+    }
+    let end = u_strpbrk_impl(token, delim)
+    if end == 0u64 {
+        guest_wr_u64(save_state, 0u64)
+    } else {
+        guest_wr_u16(end, 0u16)
+        guest_wr_u64(save_state, wrap_add64(end, 2u64))
+    }
+    token
+}
+
+priv fn u_memcmp_impl(buf1: u64, buf2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count <= 0i32 || buf1 == buf2 { return 0i32 }
+    if buf1 == 0u64 { return -1i32 }
+    if buf2 == 0u64 { return 1i32 }
+    for i in 0u64..count.to_u64() {
+        let a = guest_rd_u16(wrap_add64(buf1, i * 2u64)) ?? 0u16
+        let b = guest_rd_u16(wrap_add64(buf2, i * 2u64)) ?? 0u16
+        if a != b { return a.to_i32() - b.to_i32() }
+    }
+    0i32
+}
+
+priv fn find_substring_guest(s: u64, len: i32, sub: u64, sub_len: i32, last: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || sub == 0u64 || len < -1i32 || sub_len < -1i32 { return 0u64 }
+    let m = (if sub_len == -1i32 { u_strlen_impl(sub) } else { sub_len }).cast_unsigned().to_u64()
+    if m == 0u64 { return s }
+    if m == 1u64 {
+        let lim = if len == -1i32 { U64_MAX_SENTINEL } else { len.to_u64() }
+        return find_point_guest(s, lim, (guest_rd_u16(sub) ?? 0u16).to_i32(), last)
+    }
+    let n = (if len == -1i32 { u_strlen_impl(s) } else { len }).cast_unsigned().to_u64()
+    if m > n { return 0u64 }
+    let first = guest_rd_u16(sub) ?? 0u16
+    let last_u = guest_rd_u16(wrap_add64(sub, (m - 1u64) * 2u64)) ?? 0u16
+    let check_start = is_trail(first)
+    let check_end = is_lead(last_u)
+    let count = n - m + 1u64
+    let step_idx = 0u64
+    while step_idx < count {
+        let i = if last { (n - m) - step_idx } else { step_idx }
+        let at_i = wrap_add64(s, i * 2u64)
+        if (guest_rd_u16(at_i) ?? 0u16) == first {
+            let bad_start = check_start && i != 0u64 && is_lead(guest_rd_u16(wrap_add64(s, (i - 1u64) * 2u64)) ?? 0u16)
+            let bad_end = check_end && i + m < n && is_trail(guest_rd_u16(wrap_add64(s, (i + m) * 2u64)) ?? 0u16)
+            if !bad_start && !bad_end && u_memcmp_impl(at_i, sub, u64_low_i32(m)) == 0i32 {
+                return at_i
+            }
+        }
+        step_idx += 1u64
+    }
+    0u64
+}
+
+priv fn u_strstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || sub == 0u64 { return 0u64 }
+    find_substring_guest(s, -1i32, sub, -1i32, false)
+}
+
+priv fn u_strrstr_impl(s: u64, sub: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || sub == 0u64 { return 0u64 }
+    find_substring_guest(s, -1i32, sub, -1i32, true)
+}
+
+priv fn u_str_find_first(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_substring_guest(s, len, sub, sub_len, false)
+}
+
+priv fn u_str_find_last(s: u64, len: i32, sub: u64, sub_len: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_substring_guest(s, len, sub, sub_len, true)
+}
+
+priv fn count_points_guest(s: u64, len: i32, threshold: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || len < -1i32 { return 0i32 }
+    let lim = if len == -1i32 { U64_MAX_SENTINEL } else { len.to_u64() }
+    let i = 0u64
+    let count = 0i32
+    while i < lim && count < threshold {
+        let step = utf16_point_guest(s, i, lim)
+        if len == -1i32 && step.cp == 0i32 { break }
+        count += 1i32
+        i += step.width
+    }
+    count
+}
+
+priv fn u_count_char32(s: u64, len: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    count_points_guest(s, len, 2_147_483_647i32)
+}
+
+priv fn u_str_has_more_char32_than(s: u64, len: i32, number: i32) -> i8 needs { port_guest_mem.GuestMemSys } {
+    if number < 0i32 { return 1i8 }
+    if s == 0u64 || len < -1i32 || (len >= 0i32 && len <= number) { return 0i8 }
+    if len > sat_mul2_i32(number) { return 1i8 }
+    if count_points_guest(s, len, sat_add_i32(number, 1i32)) > number { 1i8 } else { 0i8 }
+}
+
+priv fn u_chars_to_uchars(cs: u64, us: u64, length: i32) needs { port_guest_mem.GuestMemSys } {
+    if cs == 0u64 || us == 0u64 || length <= 0i32 { return }
+    for i in 0u64..length.to_u64() {
+        let b = guest_rd_u8(wrap_add64(cs, i)) ?? 0u8
+        guest_wr_u16(wrap_add64(us, i * 2u64), b.to_u16())
+    }
+}
+
+priv fn u_uchars_to_chars(us: u64, cs: u64, length: i32) needs { port_guest_mem.GuestMemSys } {
+    if cs == 0u64 || us == 0u64 || length <= 0i32 { return }
+    for i in 0u64..length.to_u64() {
+        let u = guest_rd_u16(wrap_add64(us, i * 2u64)) ?? 0u16
+        guest_wr_u8(wrap_add64(cs, i), u16_low_u8(u))
+    }
+}
+
+priv fn u_memcpy_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 && src != 0u64 && count > 0i32 {
+        guest_copy(dst, src, count.to_u64() * 2u64)
+    }
+    dst
+}
+
+priv fn u_memmove_impl(dst: u64, src: u64, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 && src != 0u64 && count > 0i32 {
+        guest_move(dst, src, count.to_u64() * 2u64)
+    }
+    dst
+}
+
+priv fn u_memset_impl(dst: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 && count > 0i32 {
+        for i in 0u64..count.to_u64() {
+            guest_wr_u16(wrap_add64(dst, i * 2u64), c)
+        }
+    }
+    dst
+}
+
+priv fn u_memcmp_code_point_order(s1: u64, s2: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = max_i32(count, 0i32).to_u64()
+    compare_units(s1, n, s2, n, false, true)
+}
+
+priv fn u_memcasecmp_impl(s1: u64, s2: u64, length: i32, options: u32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let a = match checked_wide_input(s1, length) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let b = match checked_wide_input(s2, length) {
+        .Ok(v) => move v
+        .Err(_) => return 0i32
+    }
+    let res = IcuCoreHost.call_u16_2_u32_status("u_strCaseCompare", a, b, options, U_ZERO_ERROR)
+    if res.available { return res.value }
+    fallback_case_compare_slices(a, b)
+}
+
+priv fn u_memchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, max_i32(count, 0i32).to_u64(), c.to_i32(), false)
+}
+
+priv fn u_memrchr_impl(s: u64, c: u16, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, max_i32(count, 0i32).to_u64(), c.to_i32(), true)
+}
+
+priv fn u_memchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, max_i32(count, 0i32).to_u64(), c, false)
+}
+
+priv fn u_memrchr32_impl(s: u64, c: i32, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_point_guest(s, max_i32(count, 0i32).to_u64(), c, true)
+}
+
+// ---------------------------------------------------------------------------
+// Default-converter narrow/wide copy (`u_uastr*`, `u_austr*`)
+// ---------------------------------------------------------------------------
+
+priv fn open_default_converter_native(mut st: IcuCoreState) -> u64 needs { IcuCoreHost } {
+    let def = IcuCoreHost.default_converter_name()
+    let has = def.is_some()
+    let empty: Vec<u8> = []
+    let name = match def {
+        .Some(v) => v
+        .None => empty
+    }
+    let res = IcuCoreHost.open_cstr_status("ucnv_open", has, name, U_ZERO_ERROR)
+    if !res.available || u_failure(res.status) || res.value == 0u64 {
+        if res.value != 0u64 { IcuCoreHost.close_handle(HK_CONVERTER, res.value) }
+        return 0u64
+    }
+    let _ = st.destroyed
+    res.value
+}
+
+priv fn u_uastrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || dst == 0u64 || !text_span(dst, 1u64, 2u64, true) { return dst }
+    let cnv = open_default_converter_native(mut st)
+    if cnv == 0u64 {
+        guest_wr_u16(dst, 0u16)
+        return dst
+    }
+    let ok = match checked_bytes_input(src, -1i32) {
+        .Ok(bytes) => {
+            let pre = IcuCoreHost.h_u8_fmt_u16("ucnv_toUChars", cnv, bytes, 0i32, U_ZERO_ERROR)
+            let req = pre.len
+            if pre.available && req >= 0i32 && req < 0x0FFF_FFFFi32 && (!u_failure(pre.status) || pre.status == U_BUFFER_OVERFLOW_ERROR) {
+                let cap = req + 1i32
+                if check_output(dst, cap, 2u64) {
+                    let run = IcuCoreHost.h_u8_fmt_u16("ucnv_toUChars", cnv, bytes, cap, U_ZERO_ERROR)
+                    if run.available && !u_failure(run.status) {
+                        commit_host_u16_all(dst, cap, run.data)
+                        true
+                    } else { false }
+                } else { false }
+            } else { false }
+        }
+        .Err(_) => false
+    }
+    IcuCoreHost.close_handle(HK_CONVERTER, cnv)
+    if !ok { guest_wr_u16(dst, 0u16) }
+    dst
+}
+
+priv fn u_austrcpy_impl(mut st: IcuCoreState, dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || dst == 0u64 || !text_span(dst, 1u64, 1u64, true) { return dst }
+    let cnv = open_default_converter_native(mut st)
+    if cnv == 0u64 {
+        guest_wr_u8(dst, 0u8)
+        return dst
+    }
+    let ok = match checked_wide_input(src, -1i32) {
+        .Ok(units) => {
+            let pre = IcuCoreHost.h_u16_fmt_u8("ucnv_fromUChars", cnv, units, 0i32, U_ZERO_ERROR)
+            let req = pre.len
+            if pre.available && req >= 0i32 && req < 0x0FFF_FFFFi32 && (!u_failure(pre.status) || pre.status == U_BUFFER_OVERFLOW_ERROR) {
+                let cap = req + 1i32
+                if check_output(dst, cap, 1u64) {
+                    let run = IcuCoreHost.h_u16_fmt_u8("ucnv_fromUChars", cnv, units, cap, U_ZERO_ERROR)
+                    if run.available && !u_failure(run.status) {
+                        commit_host_u8_out(dst, cap, run)
+                        true
+                    } else { false }
+                } else { false }
+            } else { false }
+        }
+        .Err(_) => false
+    }
+    IcuCoreHost.close_handle(HK_CONVERTER, cnv)
+    if !ok { guest_wr_u8(dst, 0u8) }
+    dst
+}
+
+priv fn u_uastrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || dst == 0u64 || n <= 0i32 || !text_span(dst, 1u64, 2u64, true) { return dst }
+    let cnv = open_default_converter_native(mut st)
+    if cnv == 0u64 {
+        guest_wr_u16(dst, 0u16)
+        return dst
+    }
+    let ok = match checked_terminated_len_u8(src, n.to_u64()) {
+        .Ok(len) => {
+            if check_output(dst, n, 2u64) {
+                match checked_bytes_input(src, len.to_i32()) {
+                    .Ok(bytes) => {
+                        let res = IcuCoreHost.cnv_stream_to_u(cnv, bytes, n, true, U_ZERO_ERROR)
+                        let err = if !res.available { U_UNSUPPORTED_ERROR } else if res.status == U_BUFFER_OVERFLOW_ERROR { U_ZERO_ERROR } else { res.status }
+                        if !u_failure(err) {
+                            let written = min_u64(res.u16_out.len(), n.to_u64())
+                            write_u16_slice(dst, res.u16_out, written)
+                            if written < n.to_u64() { guest_wr_u16(wrap_add64(dst, written * 2u64), 0u16) }
+                            true
+                        } else { false }
+                    }
+                    .Err(_) => false
+                }
+            } else { false }
+        }
+        .Err(_) => false
+    }
+    IcuCoreHost.close_handle(HK_CONVERTER, cnv)
+    if !ok { guest_wr_u16(dst, 0u16) }
+    dst
+}
+
+priv fn u_austrncpy_impl(mut st: IcuCoreState, dst: u64, src: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if src == 0u64 || dst == 0u64 || n <= 0i32 || !text_span(dst, 1u64, 1u64, true) { return dst }
+    let cnv = open_default_converter_native(mut st)
+    if cnv == 0u64 {
+        guest_wr_u8(dst, 0u8)
+        return dst
+    }
+    let ok = match checked_terminated_len_u16(src, n.to_u64()) {
+        .Ok(len) => {
+            if check_output(dst, n, 1u64) {
+                match checked_wide_input(src, len.to_i32()) {
+                    .Ok(units) => {
+                        let res = IcuCoreHost.cnv_stream_from_u(cnv, units, n, true, U_ZERO_ERROR)
+                        let err = if !res.available { U_UNSUPPORTED_ERROR } else if res.status == U_BUFFER_OVERFLOW_ERROR { U_ZERO_ERROR } else { res.status }
+                        if !u_failure(err) {
+                            let written = min_u64(res.u8_out.len(), n.to_u64())
+                            for i in 0u64..written { guest_wr_u8(wrap_add64(dst, i), res.u8_out[i]) }
+                            if written < n.to_u64() { guest_wr_u8(wrap_add64(dst, written), 0u8) }
+                            true
+                        } else { false }
+                    }
+                    .Err(_) => false
+                }
+            } else { false }
+        }
+        .Err(_) => false
+    }
+    IcuCoreHost.close_handle(HK_CONVERTER, cnv)
+    if !ok { guest_wr_u8(dst, 0u8) }
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Case conversion (`u_strToUpper`, `u_strToLower`, `u_strToTitle`, `u_strFoldCase`)
+// ---------------------------------------------------------------------------
+
+priv fn map_case_impl(
+    st: IcuCoreState,
+    op: str,
+    dest: u64,
+    cap: i32,
+    src: u64,
+    len: i32,
+    locale: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if src == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let text = match dates_input(src, len) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    if !check_dates_output_buf(dest, cap) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let initial = read_guest_u16_prefix(dest, cap)
+    let has_loc = loc.is_some()
+    let loc_bytes = opt_bytes_slice(loc)
+    let res = IcuCoreHost.call_case_map(op, text, has_loc, loc_bytes, initial, cap, err)
+    if !res.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let overlap = overlapping_wide(src, text.len(), dest, cap.to_u64())
+    if !((u_failure(res.status) || res.len > cap) && overlap) {
+        commit_host_u16_dates(dest, cap, res.data, res.len)
+    }
+    write_err(status, res.status)
+    res.len
+}
+
+priv fn u_str_to_title_impl(
+    st: IcuCoreState,
+    dest: u64,
+    dest_cap: i32,
+    src: u64,
+    src_len: i32,
+    title_iter: u64,
+    locale: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("u_strToTitle") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if src == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let text = match dates_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    let native_iter = 0u64
+    if title_iter != 0u64 {
+        let .Some(b) = st.breaks.get_view(title_iter) else {
+            let shared = IcuCoreHost.shared_lookup(HK_BREAK, title_iter)
+            if !shared.found || shared.native == 0u64 {
+                write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+                return 0i32
+            }
+            native_iter = shared.native
+            if !check_dates_output_buf(dest, dest_cap) {
+                write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+                return 0i32
+            }
+            if !IcuCoreHost.has_symbol("ubrk_setText") || !IcuCoreHost.has_symbol("ubrk_last") {
+                write_err(status, U_UNSUPPORTED_ERROR)
+                return 0i32
+            }
+            let init0 = read_guest_u16_prefix(dest, dest_cap)
+            let r0 = IcuCoreHost.call_str_to_title(text, native_iter, loc.is_some(), opt_bytes_slice(loc), init0, dest_cap, err)
+            if !r0.available {
+                write_err(status, U_UNSUPPORTED_ERROR)
+                return 0i32
+            }
+            let ov0 = overlapping_wide(src, text.len(), dest, dest_cap.to_u64())
+            if !((u_failure(r0.status) || r0.len > dest_cap) && ov0) {
+                commit_host_u16_dates(dest, dest_cap, r0.data, r0.len)
+            }
+            let rb0 = IcuCoreHost.h_u16_status("ubrk_setText", native_iter, text, U_ZERO_ERROR)
+            if !rb0.available || u_failure(rb0.status) {
+                write_err(status, if !rb0.available { U_UNSUPPORTED_ERROR } else { rb0.status })
+                return 0i32
+            }
+            let _ = IcuCoreHost.h_i32("ubrk_last", native_iter)
+            write_err(status, r0.status)
+            return r0.len
+        }
+        if b.is_fallback {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0i32
+        }
+        native_iter = b.native
+        if !IcuCoreHost.has_symbol("ubrk_setText") || !IcuCoreHost.has_symbol("ubrk_last") {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0i32
+        }
+    }
+    if !check_dates_output_buf(dest, dest_cap) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let initial = read_guest_u16_prefix(dest, dest_cap)
+    let res = IcuCoreHost.call_str_to_title(text, native_iter, loc.is_some(), opt_bytes_slice(loc), initial, dest_cap, err)
+    if !res.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let overlap = overlapping_wide(src, text.len(), dest, dest_cap.to_u64())
+    if !((u_failure(res.status) || res.len > dest_cap) && overlap) {
+        commit_host_u16_dates(dest, dest_cap, res.data, res.len)
+    }
+    if native_iter != 0u64 {
+        let rb = IcuCoreHost.h_u16_status("ubrk_setText", native_iter, text, U_ZERO_ERROR)
+        if !rb.available || u_failure(rb.status) {
+            write_err(status, if !rb.available { U_UNSUPPORTED_ERROR } else { rb.status })
+            return 0i32
+        }
+        let _ = IcuCoreHost.h_i32("ubrk_last", native_iter)
+    }
+    write_err(status, res.status)
+    res.len
+}
+
+priv fn u_str_fold_case_impl(
+    dest: u64,
+    dest_cap: i32,
+    src: u64,
+    src_len: i32,
+    options: u32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("u_strFoldCase") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if src == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let text = match dates_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    if !check_dates_output_buf(dest, dest_cap) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let initial = read_guest_u16_prefix(dest, dest_cap)
+    let res = IcuCoreHost.call_u16_u32_fmt_u16("u_strFoldCase", text, options, initial, dest_cap, err)
+    if !res.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let overlap = overlapping_wide(src, text.len(), dest, dest_cap.to_u64())
+    if !((u_failure(res.status) || res.len > dest_cap) && overlap) {
+        commit_host_u16_dates(dest, dest_cap, res.data, res.len)
+    }
+    write_err(status, res.status)
+    res.len
+}

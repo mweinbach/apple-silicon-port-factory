@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 620-635, 2550-3588;
+// Wine 12.0-rc2 dlls/icu/icu.spec and include/icu.h; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// and the Wine project authors.
+
+/// Character classification, case mapping, numeric value, Unicode property
+/// queries/aliases, `UCPMap` lookup & filtered range traversal,
+/// `u_getFC_NFKC_Closure`, `u_shapeArabic`, `u_enumCharTypes`, and
+/// `u_enumCharNames`.
+namespace win32_icu_core
+
+// ---------------------------------------------------------------------------
+// Character predicates & simple mappings (host-first, exact scalar fallback)
+// ---------------------------------------------------------------------------
+
+priv fn bool_i8(b: bool) -> i8 { if b { 1i8 } else { 0i8 } }
+
+priv fn fallback_pred(op_id: u32, c: i32) -> i8 {
+    if !is_scalar_cp(c) { return 0i8 }
+    let is_ascii = c <= 0x7Fi32
+    let b = if is_ascii { i32_low_u8(c) } else { 0u8 }
+    match op_id {
+        0u32 => bool_i8(is_ascii && is_ascii_alpha(b))
+        1u32 => bool_i8(is_ascii && is_ascii_digit(b))
+        2u32 => bool_i8(is_ascii && is_ascii_alnum(b))
+        3u32 => bool_i8(is_unicode_space_fallback(c))
+        4u32 => bool_i8(is_ascii && is_ascii_lower(b))
+        5u32 => bool_i8(is_ascii && is_ascii_upper(b))
+        6u32 => 0i8
+        7u32 => bool_i8(is_ascii && is_ascii_xdigit(b))
+        8u32 => bool_i8(is_ascii && is_ascii_punct(b))
+        9u32 => bool_i8(!is_unicode_ctrl(c))
+        10u32 => bool_i8(!is_unicode_ctrl(c) && !is_unicode_space_fallback(c))
+        11u32 => bool_i8(is_unicode_ctrl(c))
+        12u32 => bool_i8(c == 32i32 || c == 9i32)
+        13u32 => 1i8
+        14u32 => bool_i8((is_ascii && is_ascii_alpha(b)) || c == 95i32)
+        15u32 => bool_i8((is_ascii && is_ascii_alnum(b)) || c == 95i32)
+        16u32 => bool_i8(c == 40i32 || c == 41i32 || c == 91i32 || c == 93i32 || c == 123i32 || c == 125i32 || c == 60i32 || c == 62i32)
+        _ => 0i8
+    }
+}
+
+priv fn uchar_pred(op: str, c: i32, fb_id: u32) -> i8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1(op, c)
+    if r.available { i32_to_i8_bits(r.value) } else { fallback_pred(fb_id, c) }
+}
+
+priv fn fallback_tolower_cp(c: i32) -> i32 {
+    if c >= 65i32 && c <= 90i32 { c + 32i32 } else { c }
+}
+
+priv fn fallback_toupper_cp(c: i32) -> i32 {
+    if c >= 97i32 && c <= 122i32 { c - 32i32 } else { c }
+}
+
+priv fn u_tolower_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_tolower", c)
+    if r.available { r.value } else { fallback_tolower_cp(c) }
+}
+
+priv fn u_toupper_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_toupper", c)
+    if r.available { r.value } else { fallback_toupper_cp(c) }
+}
+
+priv fn u_totitle_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_totitle", c)
+    if r.available { r.value } else { u_toupper_impl(c) }
+}
+
+priv fn u_fold_case_impl(c: i32, options: u32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("u_foldCase", c, options.cast_signed())
+    if r.available { r.value } else { u_tolower_impl(c) }
+}
+
+priv fn u_char_type_impl(c: i32) -> i8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_charType", c)
+    if r.available { return i32_to_i8_bits(r.value) }
+    if !is_scalar_cp(c) { return 0i8 }
+    if c <= 0x7Fi32 {
+        let b = i32_low_u8(c)
+        if is_ascii_upper(b) { return 1i8 }
+        if is_ascii_lower(b) { return 2i8 }
+        if is_ascii_digit(b) { return 9i8 }
+        if c == 32i32 { return 12i8 }
+        if is_unicode_ctrl(c) { return 15i8 }
+        if is_ascii_punct(b) { return 23i8 }
+    } else if is_unicode_ctrl(c) {
+        return 15i8
+    }
+    0i8
+}
+
+priv fn u_char_direction_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_charDirection", c)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn u_char_digit_value_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_charDigitValue", c)
+    if r.available { return r.value }
+    ascii_digit_val(c, 10i32)
+}
+
+priv fn u_digit_impl(ch: i32, radix: i8) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("u_digit", ch, radix.to_i32())
+    if r.available { return r.value }
+    ascii_digit_val(ch, radix.to_i32())
+}
+
+priv fn u_for_digit_impl(digit: i32, radix: i8) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("u_forDigit", digit, radix.to_i32())
+    if r.available { return r.value }
+    let rad = radix.to_i32()
+    if rad < 2i32 || rad > 36i32 || digit < 0i32 || digit >= rad { return 0i32 }
+    if digit < 10i32 { 48i32 + digit } else { 87i32 + digit }
+}
+
+priv fn u_char_mirror_impl(c: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_charMirror", c)
+    if r.available { return r.value }
+    match c {
+        40i32 => 41i32
+        41i32 => 40i32
+        91i32 => 93i32
+        93i32 => 91i32
+        123i32 => 125i32
+        125i32 => 123i32
+        60i32 => 62i32
+        62i32 => 60i32
+        _ => c
+    }
+}
+
+priv fn u_get_numeric_value_bits(c: i32) -> u64 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_f64_i32("u_getNumericValue", c)
+    if r.available { return r.bits }
+    let d = ascii_digit_val(c, 10i32)
+    if d >= 0i32 {
+        std.f64.to_bits(d.to_f64())
+    } else {
+        U_NO_NUMERIC_VALUE_BITS
+    }
+}
+
+priv fn u_get_combining_class_impl(c: i32) -> u8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_1("u_getCombiningClass", c)
+    if r.available { i32_low_u8(r.value) } else { 0u8 }
+}
+
+priv fn u_has_binary_property_impl(c: i32, which: i32) -> i8 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("u_hasBinaryProperty", c, which)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn u_get_int_property_value_impl(c: i32, which: i32) -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_2("u_getIntPropertyValue", c, which)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn u_get_int_property_min_value(which: i32) -> i32 needs { IcuCoreHost } {
+    if which >= 0i32 && which <= 64i32 { return 0i32 }
+    if which < 0i32 || which >= 0x2000i32 { return 0i32 }
+    if !IcuCoreHost.has_symbol("u_getIntPropertyMaxValue") { return 0i32 }
+    let r = IcuCoreHost.call_i32_1("u_getIntPropertyMinValue", which)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn u_get_int_property_max_value(which: i32) -> i32 needs { IcuCoreHost } {
+    if which >= 0i32 && which <= 64i32 { return 1i32 }
+    if which < 0i32 || which >= 0x2000i32 { return -1i32 }
+    if !IcuCoreHost.has_symbol("u_getIntPropertyMinValue") { return -1i32 }
+    let r = IcuCoreHost.call_i32_1("u_getIntPropertyMaxValue", which)
+    if r.available { r.value } else { -1i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Property aliases, names, and `UCPMap`
+// ---------------------------------------------------------------------------
+
+priv fn normalize_property_alias(src: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(_) = checked_text_len_u8(src, -1i32) else { return .None }
+    let alias: Vec<u8> = []
+    let p = src
+    loop {
+        let b = guest_rd_u8(p) ?? 0u8
+        p = wrap_add64(p, 1u64)
+        if b == 0u8 {
+            if alias.is_empty() { return .None }
+            return .Some(move alias)
+        }
+        if is_ascii_ws(b) || b == 45u8 || b == 95u8 { continue }
+        if b >= 0x80u8 { return .None }
+        alias.push(ascii_lower_byte(b))
+    }
+    .None
+}
+
+priv fn u_get_property_enum(alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(norm) = normalize_property_alias(alias) else { return -1i32 }
+    let r = IcuCoreHost.call_cstr_to_i32("u_getPropertyEnum", true, norm)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn u_get_property_value_enum(which: i32, alias: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if which < 0i32 { return -1i32 }
+    let .Some(norm) = normalize_property_alias(alias) else { return -1i32 }
+    let r = IcuCoreHost.call_i32_cstr_to_i32("u_getPropertyValueEnum", which, norm)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn u_get_property_name(mut st: IcuCoreState, which: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if which < 0i32 || choice < 0i32 { return 0u64 }
+    let r = IcuCoreHost.call_str_i32_2("u_getPropertyName", which, choice)
+    if r.available && r.found { intern_cstr_bytes(mut st, r.data) } else { 0u64 }
+}
+
+priv fn u_get_property_value_name(mut st: IcuCoreState, which: i32, value: i32, choice: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if which < 0i32 || value < 0i32 || choice < 0i32 { return 0u64 }
+    let r = IcuCoreHost.call_str_i32_3("u_getPropertyValueName", which, value, choice)
+    if r.available && r.found { intern_cstr_bytes(mut st, r.data) } else { 0u64 }
+}
+
+priv fn u_get_int_property_map(mut st: IcuCoreState, which: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if which < 0x1000i32 || which >= 0x2000i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_i32_status("u_getIntPropertyMap", which, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    if r.value == 0u64 || u_failure(r.status) { return 0u64 }
+    for k in st.prop_maps.keys_view() {
+        if st.prop_maps.get_view(k) is .Some(e) && e.native == r.value {
+            return k
+        }
+    }
+    let h = alloc_handle(mut st)
+    st.prop_maps.insert(h, PropMapEntry { native: r.value, which })
+    h
+}
+
+priv fn ucpmap_get_impl(st: IcuCoreState, map: u64, c: i32) -> u32 needs { IcuCoreHost } {
+    let .Some(e) = st.prop_maps.get_view(map) else { return 0u32 }
+    if c >= 0i32 && c <= 0x10FFFFi32 {
+        return u_get_int_property_value_impl(c, e.which).cast_unsigned()
+    }
+    let r = IcuCoreHost.h_i32_1("ucpmap_get", e.native, c)
+    if r.available { r.value.cast_unsigned() } else { 0u32 }
+}
+
+priv fn call_property_filter(filter: u64, ctx: u64, value: u32) -> u32 needs { IcuCoreHost } {
+    if filter == 0u64 || !valid_callback(filter) { return value }
+    let .Some(res) = IcuCoreHost.call_guest(filter, ctx, value.to_u64(), 0u64, 0u64) else { return value }
+    low_u32(res)
+}
+
+/// Shared filtered `getRange` loop over maximal unfiltered runs (zero reentrant C trampolines).
+priv fn read_filtered_range(
+    op: str,
+    native: u64,
+    start: i32,
+    option: i32,
+    surrogate: u32,
+    filter: u64,
+    context: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let first = IcuCoreHost.get_range_unfiltered(op, native, start, option, surrogate)
+    if !first.available || first.end < start { return -1i32 }
+    let target = call_property_filter(filter, context, first.value)
+    let end = first.end
+    if filter != 0u64 {
+        while end < 0x10FFFFi32 {
+            let nxt = IcuCoreHost.get_range_unfiltered(op, native, end + 1i32, option, surrogate)
+            if !nxt.available || nxt.end <= end { break }
+            let fv = call_property_filter(filter, context, nxt.value)
+            if fv != target { break }
+            end = nxt.end
+        }
+    }
+    if value_va != 0u64 {
+        if !text_span(value_va, 1u64, 4u64, true) { return -1i32 }
+        guest_wr_u32(value_va, target)
+    }
+    end
+}
+
+priv fn ucpmap_get_range_impl(
+    st: IcuCoreState,
+    map: u64,
+    start: i32,
+    option: i32,
+    surrogate: u32,
+    filter: u64,
+    context: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if start < 0i32 || start > 0x10FFFFi32 || (filter != 0u64 && !valid_callback(filter)) || !check_optional_output(value_va, 4u64) {
+        return -1i32
+    }
+    let .Some(e) = st.prop_maps.get_view(map) else { return -1i32 }
+    read_filtered_range("ucpmap_getRange", e.native, start, option, surrogate, filter, context, value_va)
+}
+
+// ---------------------------------------------------------------------------
+// Closure, Arabic shaping, Java ID predicates, names
+// ---------------------------------------------------------------------------
+
+priv fn u_get_fc_nfkc_closure(cp: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !check_output(dest, capacity, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_i32_fmt_u16("u_getFC_NFKC_Closure", cp, capacity, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(dest, capacity, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn u_shape_arabic(src: u64, src_len: i32, dest: u64, capacity: i32, options: u32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if src == 0u64 || capacity < 0i32 || (capacity > 0i32 && dest == 0u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let source = match checked_wide_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(code) => {
+            write_err(status, code)
+            return 0i32
+        }
+    }
+    if overlapping_wide(src, source.len(), dest, capacity.to_u64()) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("u_shapeArabic") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !text_span(dest, capacity.to_u64(), 2u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let empty: Vec<u16> = []
+    let r = IcuCoreHost.call_u16_u32_fmt_u16("u_shapeArabic", source, options, empty, capacity, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_checked(dest, capacity, r.data, r.len, r.status)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn u_is_java_id_start(c: i32) -> i8 needs { IcuCoreHost } {
+    let ct = u_char_type_impl(c)
+    bool_i8((ct >= 1i8 && ct <= 5i8) || ct == 22i8 || ct == 25i8)
+}
+
+priv fn u_is_java_id_part(c: i32) -> i8 needs { IcuCoreHost } {
+    let ct = u_char_type_impl(c)
+    bool_i8(
+        (ct >= 1i8 && ct <= 6i8)
+            || (ct >= 8i8 && ct <= 10i8)
+            || ct == 16i8
+            || ct == 22i8
+            || ct == 25i8
+            || (c >= 0i32 && c <= 8i32)
+            || (c >= 14i32 && c <= 27i32)
+            || (c >= 0x7Fi32 && c <= 0x9Fi32),
+    )
+}
+
+priv fn u_is_java_space_char(c: i32) -> i8 needs { IcuCoreHost } {
+    let ct = u_char_type_impl(c)
+    bool_i8(ct >= 12i8 && ct <= 14i8)
+}
+
+priv fn u_get_bidi_paired_bracket(c: i32) -> i32 needs { IcuCoreHost } {
+    if u_get_int_property_value_impl(c, 0x1015i32) != 0i32 {
+        u_char_mirror_impl(c)
+    } else {
+        c
+    }
+}
+
+priv fn ublock_get_code(c: i32) -> i32 needs { IcuCoreHost } {
+    u_get_int_property_value_impl(c, 0x1001i32)
+}
+
+priv fn u_enum_char_types(callback: u64, context: u64) needs { IcuCoreHost } {
+    if !valid_callback(callback) { return }
+    let first = 0i32
+    let cat = u_char_type_impl(0i32)
+    let next = 1i32
+    while next <= 0x110000i32 {
+        let val = if next < 0x110000i32 { u_char_type_impl(next) } else { -1i8 }
+        if val != cat {
+            if !valid_callback(callback) { return }
+            let more = IcuCoreHost.call_guest(callback, context, first.cast_unsigned().to_u64(), next.cast_unsigned().to_u64(), cat.to_i32().cast_unsigned().to_u64()) ?? 0u64
+            if low_i8(more) == 0i8 { break }
+            first = next
+            cat = val
+        }
+        next += 1i32
+    }
+}
+
+priv fn u_string_has_binary_property(s: u64, length: i32, which: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if s == 0u64 || length == 0i32 || which < 0i32 { return 0i8 }
+    let eff_len = max_i32(length, -1i32)
+    let .Ok(limit) = checked_text_len_u16(s, eff_len) else { return 0i8 }
+    if limit == 0u64 { return 0i8 }
+    let step = utf16_point_guest(s, 0u64, limit)
+    if step.width == limit {
+        return u_has_binary_property_impl(step.cp, which)
+    }
+    if which <= 64i32 { return 0i8 }
+    let .Ok(units) = checked_wide_input(s, eff_len) else { return 0i8 }
+    let r = IcuCoreHost.call_u16_to_i32("u_stringHasBinaryProperty", units, which)
+    if r.available { i32_to_i8_bits(r.value) } else { 0i8 }
+}
+
+priv fn u_char_from_name(name_choice: i32, name: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0xFFFFi32 }
+    let .Ok(n) = checked_text_len_u8(name, -1i32) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0xFFFFi32
+    }
+    if name_choice >= 4i32 || n == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0xFFFFi32
+    }
+    let .Ok(bytes) = checked_bytes_input(name, n.to_i32()) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0xFFFFi32
+    }
+    let r = IcuCoreHost.call_i32_cstr_to_i32_status("u_charFromName", name_choice, bytes, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0xFFFFi32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn u_enum_char_names(
+    mut st: IcuCoreState,
+    start: i32,
+    limit: i32,
+    callback: u64,
+    context: u64,
+    name_choice: i32,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !valid_callback(callback) || name_choice < 0i32 || name_choice >= 4i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuCoreHost.has_symbol("u_enumCharNames") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let cur = start
+    while cur < limit {
+        let r = IcuCoreHost.next_char_name(cur, limit, name_choice, err)
+        if !r.available {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return
+        }
+        err = r.status
+        if !r.found || u_failure(err) { break }
+        if !valid_callback(callback) { break }
+        let name_va = stage_temp_cstr(mut st, r.name)
+        let more = IcuCoreHost.call_guest5(
+            callback,
+            context,
+            r.code.cast_unsigned().to_u64(),
+            name_choice.cast_unsigned().to_u64(),
+            name_va,
+            r.name.len(),
+        ) ?? 0u64
+        if low_i8(more) == 0i8 { break }
+        if r.code >= limit - 1i32 || r.code == 2_147_483_647i32 { break }
+        cur = r.code + 1i32
+    }
+    write_err(status, err)
+}
+
+priv fn u_char_name(code: i32, name_choice: i32, buffer: u64, buffer_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if buffer_len < 0i32 || !text_span(buffer, buffer_len.to_u64(), 1u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.call_i32_2_fmt_u8("u_charName", code, name_choice, buffer_len, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let st_out = r.status
+    let len_out = r.len
+    commit_host_u8_out(buffer, buffer_len, r)
+    write_err(status, st_out)
+    len_out
+}

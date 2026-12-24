@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs (lines 525-605, 6460-6875,
+// 7340-7615, 8300-8615) and crates/win32-rt/src/misc/icu/conversion.rs
+// (lines 380-515; Wine 12.0-rc2 dlls/icu/icu.spec, include/icu.h,
+// libs/icucommon/{ucnv,ucnv_io,uts46}.cpp; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1995-2016 International Business Machines Corporation and others,
+// Markus W. Scherer, and the Wine project authors.
+
+/// Character set converters (`ucnv_*`), collation (`ucol_*`), break iterators
+/// (`ubrk_*` with pure-Blood `FallbackBreakIter`), and IDNA UTS #46 (`uidna_*`).
+namespace win32_icu_core
+
+// ---------------------------------------------------------------------------
+// Converters (`ucnv_*`)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_converter(st: IcuCoreState, cnv: u64) -> Option<u64> needs { IcuCoreHost } {
+    if cnv == 0u64 { return .None }
+    if st.converters.lookup(cnv) is .Some(n) { return .Some(n) }
+    let sh = IcuCoreHost.shared_lookup(HK_CONVERTER, cnv)
+    if sh.found { .Some(sh.native) } else { .None }
+}
+
+priv fn ucnv_open_bytes(mut st: IcuCoreState, has_name: bool, name: [u8], status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("ucnv_open") || !IcuCoreHost.has_symbol("ucnv_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let eff_has = has_name
+    let eff_name = clone_bytes(name)
+    if !eff_has {
+        if IcuCoreHost.default_converter_name() is .Some(def) {
+            eff_has = true
+            eff_name = move def
+        }
+    }
+    let r = IcuCoreHost.open_cstr_status("ucnv_open", eff_has, eff_name, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if r.value == 0u64 || u_failure(r.status) {
+        if r.value != 0u64 { IcuCoreHost.close_handle(HK_CONVERTER, r.value) }
+        write_err(status, if u_failure(r.status) { r.status } else { U_MEMORY_ALLOCATION_ERROR })
+        return 0u64
+    }
+    let h = alloc_handle(mut st)
+    st.converters.insert(h, r.value)
+    write_err(status, r.status)
+    h
+}
+
+priv fn ucnv_open_impl(mut st: IcuCoreState, name: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if name == 0u64 {
+        let empty: Vec<u8> = []
+        return ucnv_open_bytes(mut st, false, empty, status)
+    }
+    let nm = match read_required_cstr(name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    ucnv_open_bytes(mut st, true, nm, status)
+}
+
+priv fn ucnv_open_u_impl(mut st: IcuCoreState, alias: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if alias == 0u64 {
+        let empty: Vec<u8> = []
+        return ucnv_open_bytes(mut st, false, empty, status)
+    }
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let max_name = 60u64
+    let n = match checked_terminated_len_u16(alias, max_name) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if n >= max_name {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let units = read_u16_aligned(alias, n.to_i32())
+    let def_name = IcuCoreHost.default_converter_name()
+    let open_r = IcuCoreHost.open_cstr_status("ucnv_open", def_name.is_some(), opt_bytes_slice(def_name), U_ZERO_ERROR)
+    if !open_r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if open_r.value == 0u64 || u_failure(open_r.status) {
+        if open_r.value != 0u64 { IcuCoreHost.close_handle(HK_CONVERTER, open_r.value) }
+        write_err(status, if u_failure(open_r.status) { open_r.status } else { U_INTERNAL_PROGRAM_ERROR })
+        return 0u64
+    }
+    let conv = IcuCoreHost.h_u16_fmt_u8("ucnv_fromUChars", open_r.value, units, 60i32, U_ZERO_ERROR)
+    IcuCoreHost.close_handle(HK_CONVERTER, open_r.value)
+    if !conv.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(conv.status) && conv.status != U_BUFFER_OVERFLOW_ERROR {
+        write_err(status, conv.status)
+        return 0u64
+    }
+    if conv.status == U_BUFFER_OVERFLOW_ERROR || conv.len < 0i32 || conv.len >= 60i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let narrow = slice_u8_prefix(conv.data, conv.len.to_u64())
+    ucnv_open_bytes(mut st, true, narrow, status)
+}
+
+priv fn ucnv_close_impl(mut st: IcuCoreState, cnv: u64) needs { IcuCoreHost } {
+    if cnv == 0u64 { return }
+    if st.converters.remove(cnv) is .Some(n) {
+        if n != 0u64 { IcuCoreHost.close_handle(HK_CONVERTER, n) }
+        return
+    }
+    let _ = IcuCoreHost.shared_close(HK_CONVERTER, cnv)
+}
+
+priv fn ucnv_void_op(st: IcuCoreState, op: str, cnv: u64) needs { IcuCoreHost } {
+    let .Some(n) = resolve_converter(st, cnv) else { return }
+    let _ = IcuCoreHost.h_void(op, n)
+}
+
+priv fn ucnv_to_uchars_impl(st: IcuCoreState, cnv: u64, dest: u64, dest_cap: i32, src: u64, src_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(n) = resolve_converter(st, cnv) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("ucnv_toUChars") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let bytes = match checked_bytes_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, dest_cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.h_u8_fmt_u16("ucnv_toUChars", n, bytes, dest_cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_all(dest, dest_cap, r.data)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn ucnv_from_uchars_impl(st: IcuCoreState, cnv: u64, dest: u64, dest_cap: i32, src: u64, src_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(n) = resolve_converter(st, cnv) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("ucnv_fromUChars") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let units = match checked_wide_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, dest_cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let r = IcuCoreHost.h_u16_fmt_u8("ucnv_fromUChars", n, units, dest_cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(dest, dest_cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn ucnv_convert_impl(to_name: u64, from_name: u64, target: u64, target_cap: i32, source: u64, source_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !IcuCoreHost.has_symbol("ucnv_convert") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if source == 0u64 || !check_output(target, target_cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let src_bytes = match checked_bytes_input(source, source_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let to_opt = match read_optional_cstr(to_name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let from_opt = match read_optional_cstr(from_name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let def_opt: Option<Vec<u8>> = if to_opt.is_none() || from_opt.is_none() { IcuCoreHost.default_converter_name() } else { .None }
+    let has_to = to_opt.is_some() || def_opt.is_some()
+    let to_bytes = if to_opt.is_some() { opt_bytes_slice(to_opt) } else { opt_bytes_slice(def_opt) }
+    let has_from = from_opt.is_some() || def_opt.is_some()
+    let from_bytes = if from_opt.is_some() { opt_bytes_slice(from_opt) } else { opt_bytes_slice(def_opt) }
+    let r = IcuCoreHost.cnv_convert(has_to, to_bytes, has_from, from_bytes, src_bytes, target_cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u8_out(target, target_cap, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn ucnv_get_default_name_impl(mut st: IcuCoreState) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if IcuCoreHost.default_converter_name() is .Some(name) {
+        return intern_cstr_bytes(mut st, name)
+    }
+    let r = IcuCoreHost.call_str_0("ucnv_getDefaultName")
+    if r.available && r.found {
+        return intern_cstr_bytes(mut st, r.data)
+    }
+    utf8_cstr_va(mut st)
+}
+
+priv fn ucnv_get_name_impl(mut st: IcuCoreState, cnv: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(n) = resolve_converter(st, cnv) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.h_str_status("ucnv_getName", n, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, r.status)
+    if !r.found || u_failure(r.status) { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn ucnv_i32_query(st: IcuCoreState, op: str, cnv: u64, fallback: i32) -> i32 needs { IcuCoreHost } {
+    let .Some(n) = resolve_converter(st, cnv) else { return fallback }
+    let r = IcuCoreHost.h_i32(op, n)
+    if r.available { r.value } else { fallback }
+}
+
+priv fn ucnv_count_available_impl() -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_ret("ucnv_countAvailable")
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn ucnv_get_available_name_impl(mut st: IcuCoreState, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let r = IcuCoreHost.call_str_i32("ucnv_getAvailableName", n)
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+priv fn alias_next_byte(name: [u8], mut pos: u64, mut prev_digit: bool) -> u8 {
+    while pos < name.len() {
+        let ch = name[pos]
+        pos += 1u64
+        if is_ascii_alpha(ch) {
+            prev_digit = false
+            return ascii_lower_byte(ch)
+        }
+        if is_ascii_digit(ch) {
+            if ch == 48u8 && !prev_digit && pos < name.len() && is_ascii_digit(name[pos]) {
+                continue
+            }
+            prev_digit = true
+            return ch
+        }
+        prev_digit = false
+    }
+    0u8
+}
+
+priv fn ucnv_compare_names_impl(name1: u64, name2: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Ok(left) = read_required_cstr(name1) else { return -1i32 }
+    let .Ok(right) = read_required_cstr(name2) else { return -1i32 }
+    let r = IcuCoreHost.call_cstr2_to_i32("ucnv_compareNames", left, right)
+    if r.available { return r.value }
+    let lp = 0u64
+    let rp = 0u64
+    let ld = false
+    let rd = false
+    while true {
+        let a = alias_next_byte(left, mut lp, mut ld)
+        let b = alias_next_byte(right, mut rp, mut rd)
+        if a == 0u8 || a != b {
+            return a.to_i32() - b.to_i32()
+        }
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Collation (`ucol_*`)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_collator(st: IcuCoreState, coll: u64) -> Option<u64> needs { IcuCoreHost } {
+    if coll == 0u64 { return .None }
+    if st.collators.lookup(coll) is .Some(n) { return .Some(n) }
+    let sh = IcuCoreHost.shared_lookup(HK_COLLATOR, coll)
+    if sh.found { .Some(sh.native) } else { .None }
+}
+
+priv fn ucol_open_impl(mut st: IcuCoreState, loc_ptr: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let loc = match resolve_optional_locale(st, loc_ptr) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuCoreHost.has_symbol("ucol_open") || !IcuCoreHost.has_symbol("ucol_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_cstr_status("ucol_open", loc.is_some(), opt_bytes_slice(loc), err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(r.status) {
+        if r.value != 0u64 { IcuCoreHost.close_handle(HK_COLLATOR, r.value) }
+        write_err(status, r.status)
+        return 0u64
+    }
+    if r.value == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let h = alloc_handle(mut st)
+    st.collators.insert(h, r.value)
+    write_err(status, r.status)
+    h
+}
+
+priv fn ucol_close_impl(mut st: IcuCoreState, coll: u64) needs { IcuCoreHost } {
+    if coll == 0u64 { return }
+    if st.collators.remove(coll) is .Some(n) {
+        if n != 0u64 { IcuCoreHost.close_handle(HK_COLLATOR, n) }
+        return
+    }
+    let _ = IcuCoreHost.shared_close(HK_COLLATOR, coll)
+}
+
+priv fn compare_collation_opt(st: IcuCoreState, coll: u64, src: u64, src_len: i32, tgt: u64, tgt_len: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(n) = resolve_collator(st, coll) else { return .None }
+    if !IcuCoreHost.has_symbol("ucol_strcoll") { return .None }
+    let .Ok(a) = checked_wide_input(src, src_len) else { return .None }
+    let .Ok(b) = checked_wide_input(tgt, tgt_len) else { return .None }
+    let r = IcuCoreHost.h_u16_2_i32("ucol_strcoll", n, a, b)
+    if r.available { .Some(r.value) } else { .None }
+}
+
+priv fn ucol_strcoll_impl(st: IcuCoreState, coll: u64, src: u64, src_len: i32, tgt: u64, tgt_len: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    compare_collation_opt(st, coll, src, src_len, tgt, tgt_len) ?? 0i32
+}
+
+priv fn ucol_strcoll_utf8_impl(st: IcuCoreState, coll: u64, src: u64, src_len: i32, tgt: u64, tgt_len: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(n) = resolve_collator(st, coll) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol("ucol_strcollUTF8") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let a = match checked_bytes_input(src, src_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let b = match checked_bytes_input(tgt, tgt_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let r = IcuCoreHost.h_u8_2_i32_status("ucol_strcollUTF8", n, a, b, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn ucol_pred(st: IcuCoreState, mode: i32, coll: u64, src: u64, src_len: i32, tgt: u64, tgt_len: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(order) = compare_collation_opt(st, coll, src, src_len, tgt, tgt_len) else { return 0i8 }
+    let ok = if mode == 0i32 { order == 0i32 } else if mode == 1i32 { order > 0i32 } else { order >= 0i32 }
+    if ok { 1i8 } else { 0i8 }
+}
+
+priv fn ucol_get_strength_impl(st: IcuCoreState, coll: u64) -> i32 needs { IcuCoreHost } {
+    let .Some(n) = resolve_collator(st, coll) else { return -1i32 }
+    let r = IcuCoreHost.h_i32("ucol_getStrength", n)
+    if r.available { r.value } else { -1i32 }
+}
+
+priv fn ucol_set_strength_impl(st: IcuCoreState, coll: u64, strength: i32) needs { IcuCoreHost } {
+    let .Some(n) = resolve_collator(st, coll) else { return }
+    let _ = IcuCoreHost.h_void_i32("ucol_setStrength", n, strength)
+}
+
+priv fn ucol_get_attribute_impl(st: IcuCoreState, coll: u64, attr: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    let .Some(n) = resolve_collator(st, coll) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let r = IcuCoreHost.h_i32_1_status("ucol_getAttribute", n, attr, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    write_err(status, r.status)
+    r.value
+}
+
+priv fn ucol_set_attribute_impl(st: IcuCoreState, coll: u64, attr: i32, value: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(n) = resolve_collator(st, coll) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let r = IcuCoreHost.h_void_i32_2_status("ucol_setAttribute", n, attr, value, err)
+    write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
+}
+
+priv fn ucol_get_sort_key_impl(st: IcuCoreState, coll: u64, src: u64, src_len: i32, result: u64, result_len: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let .Some(n) = resolve_collator(st, coll) else { return 0i32 }
+    if !IcuCoreHost.has_symbol("ucol_getSortKey") { return 0i32 }
+    if !check_output(result, result_len, 1u64) { return 0i32 }
+    let .Ok(units) = checked_wide_input(src, src_len) else { return 0i32 }
+    let r = IcuCoreHost.h_u16_fmt_u8("ucol_getSortKey", n, units, result_len, U_ZERO_ERROR)
+    if !r.available { return 0i32 }
+    commit_host_u8_out(result, result_len, r)
+    r.len
+}
+
+// ---------------------------------------------------------------------------
+// Break iterators (`ubrk_*`) with `FallbackBreakIter`
+// ---------------------------------------------------------------------------
+
+priv fn fallback_is_alnum(cp: i32) -> bool {
+    if cp < 128i32 {
+        let b = i32_low_u8(cp)
+        return is_ascii_alnum(b) || b == 95u8
+    }
+    !is_unicode_space_fallback(cp) && !is_unicode_ctrl(cp) && cp != 0xFFFDi32
+}
+
+priv fn compute_fallback_boundaries(kind: i32, text: [u16]) -> Vec<i32> {
+    let b: Vec<i32> = [0i32]
+    if text.is_empty() { return b }
+    let i = 0u64
+    let offset = 0i32
+    let first = true
+    let prev_alnum = false
+    let prev_space = false
+    while i < text.len() {
+        let step = utf16_point_slice(text, i)
+        let cp = if is_surrogate_cp(step.cp) { 0xFFFDi32 } else { step.cp }
+        let u16_len = step.width.to_i32()
+        let cur_alnum = fallback_is_alnum(cp)
+        let cur_space = is_unicode_space_fallback(cp)
+        if !first {
+            let is_brk = match kind {
+                0i32 => true
+                1i32 => cur_alnum != prev_alnum || cur_space != prev_space
+                2i32 => prev_space && !cur_space
+                _ => false
+            }
+            if is_brk { b.push(offset) }
+        }
+        offset += u16_len
+        if kind == 3i32 && (cp == 46i32 || cp == 33i32 || cp == 63i32) {
+            b.push(offset)
+        }
+        prev_alnum = cur_alnum
+        prev_space = cur_space
+        first = false
+        i += step.width
+    }
+    let total = text.len().to_i32()
+    if b[b.len() - 1u64] != total { b.push(total) }
+    b
+}
+
+priv fn ubrk_open_impl(mut st: IcuCoreState, kind: i32, locale: u64, text: u64, text_len: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let loc = match resolve_optional_locale(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let pinned: Vec<u16> = if text == 0u64 && (text_len == 0i32 || text_len == -1i32) {
+        []
+    } else {
+        match checked_wide_input(text, text_len) {
+            .Ok(v) => move v
+            .Err(e) => {
+                write_err(status, e)
+                return 0u64
+            }
+        }
+    }
+    if IcuCoreHost.has_symbol("ubrk_open") {
+        if !IcuCoreHost.has_symbol("ubrk_close") {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        let r = IcuCoreHost.open_ubrk(kind, loc.is_some(), opt_bytes_slice(loc), text != 0u64, pinned, err)
+        if !r.available {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        if r.value == 0u64 || u_failure(r.status) {
+            if r.value != 0u64 { IcuCoreHost.close_handle(HK_BREAK, r.value) }
+            write_err(status, if u_failure(r.status) { r.status } else { U_MEMORY_ALLOCATION_ERROR })
+            return 0u64
+        }
+        let h = alloc_handle(mut st)
+        st.breaks.insert(h, BreakEntry {
+            is_fallback: false
+            kind
+            native: r.value
+            adopted: false
+            boundaries: []
+            pos_idx: 0u64
+        })
+        write_err(status, r.status)
+        return h
+    }
+    if kind < 0i32 || kind > 4i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let bounds = compute_fallback_boundaries(kind, pinned)
+    let h = alloc_handle(mut st)
+    st.breaks.insert(h, BreakEntry {
+        is_fallback: true
+        kind
+        native: 0u64
+        adopted: false
+        boundaries: move bounds
+        pos_idx: 0u64
+    })
+    write_err(status, err)
+    h
+}
+
+priv fn ubrk_close_impl(mut st: IcuCoreState, bi: u64) needs { IcuCoreHost } {
+    if bi == 0u64 { return }
+    if st.breaks.remove(bi) is .Some(e) {
+        if !e.is_fallback && e.adopted {
+            st.breaks.insert(bi, move e)
+            return
+        }
+        if !e.is_fallback && e.native != 0u64 {
+            IcuCoreHost.close_handle(HK_BREAK, e.native)
+        }
+        return
+    }
+    let _ = IcuCoreHost.shared_close(HK_BREAK, bi)
+}
+
+priv fn ubrk_set_text_impl(mut st: IcuCoreState, bi: u64, text: u64, text_len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let pinned = match checked_wide_input(text, text_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if st.breaks.remove(bi) is .Some(e) {
+        if e.is_fallback {
+            e.boundaries = compute_fallback_boundaries(e.kind, pinned)
+            e.pos_idx = 0u64
+            st.breaks.insert(bi, move e)
+            write_err(status, err)
+            return
+        }
+        let native = e.native
+        st.breaks.insert(bi, move e)
+        let r = IcuCoreHost.h_u16_status("ubrk_setText", native, pinned, err)
+        write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
+        return
+    }
+    let sh = IcuCoreHost.shared_lookup(HK_BREAK, bi)
+    if sh.found {
+        let r = IcuCoreHost.h_u16_status("ubrk_setText", sh.native, pinned, err)
+        write_err(status, if r.available { r.status } else { U_UNSUPPORTED_ERROR })
+        return
+    }
+    write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+}
+
+priv fn ubrk_nav0(mut st: IcuCoreState, op: str, mode: i32, bi: u64) -> i32 needs { IcuCoreHost } {
+    if bi == 0u64 { return UBRK_DONE }
+    if st.breaks.remove(bi) is .Some(e) {
+        if e.is_fallback {
+            let res = UBRK_DONE
+            let n = e.boundaries.len()
+            match mode {
+                0i32 => {
+                    e.pos_idx = 0u64
+                    if n > 0u64 { res = e.boundaries[0u64] }
+                }
+                1i32 => {
+                    e.pos_idx = if n > 0u64 { n - 1u64 } else { 0u64 }
+                    if n > 0u64 { res = e.boundaries[e.pos_idx] }
+                }
+                2i32 => if e.pos_idx + 1u64 < n {
+                    e.pos_idx += 1u64
+                    res = e.boundaries[e.pos_idx]
+                }
+                3i32 => if e.pos_idx > 0u64 {
+                    e.pos_idx -= 1u64
+                    res = e.boundaries[e.pos_idx]
+                }
+                _ => if e.pos_idx < n { res = e.boundaries[e.pos_idx] }
+            }
+            st.breaks.insert(bi, move e)
+            return res
+        }
+        let native = e.native
+        st.breaks.insert(bi, move e)
+        let r = IcuCoreHost.h_i32(op, native)
+        return if r.available { r.value } else { UBRK_DONE }
+    }
+    let sh = IcuCoreHost.shared_lookup(HK_BREAK, bi)
+    if !sh.found { return UBRK_DONE }
+    let r = IcuCoreHost.h_i32(op, sh.native)
+    if r.available { r.value } else { UBRK_DONE }
+}
+
+priv fn ubrk_nav1(mut st: IcuCoreState, op: str, mode: i32, bi: u64, offset: i32) -> i32 needs { IcuCoreHost } {
+    if bi == 0u64 { return if mode == 2i32 { 0i32 } else { UBRK_DONE } }
+    if st.breaks.remove(bi) is .Some(e) {
+        if e.is_fallback {
+            let res = if mode == 2i32 { 0i32 } else { UBRK_DONE }
+            let n = e.boundaries.len()
+            if mode == 0i32 {
+                for i in 0u64..n {
+                    if e.boundaries[i] > offset {
+                        e.pos_idx = i
+                        res = e.boundaries[i]
+                        break
+                    }
+                }
+            } else if mode == 1i32 {
+                let i = n
+                while i > 0u64 {
+                    i -= 1u64
+                    if e.boundaries[i] < offset {
+                        e.pos_idx = i
+                        res = e.boundaries[i]
+                        break
+                    }
+                }
+            } else {
+                for i in 0u64..n {
+                    if e.boundaries[i] == offset {
+                        res = 1i32
+                        break
+                    }
+                }
+            }
+            st.breaks.insert(bi, move e)
+            return res
+        }
+        let native = e.native
+        st.breaks.insert(bi, move e)
+        let r = IcuCoreHost.h_i32_1(op, native, offset)
+        return if r.available { r.value } else if mode == 2i32 { 0i32 } else { UBRK_DONE }
+    }
+    let sh = IcuCoreHost.shared_lookup(HK_BREAK, bi)
+    if !sh.found { return if mode == 2i32 { 0i32 } else { UBRK_DONE } }
+    let r = IcuCoreHost.h_i32_1(op, sh.native, offset)
+    if r.available { r.value } else if mode == 2i32 { 0i32 } else { UBRK_DONE }
+}
+
+priv fn ubrk_get_rule_status_impl(st: IcuCoreState, bi: u64) -> i32 needs { IcuCoreHost } {
+    if st.breaks.get_view(bi) is .Some(e) {
+        if e.is_fallback { return 0i32 }
+        let r = IcuCoreHost.h_i32("ubrk_getRuleStatus", e.native)
+        return if r.available { r.value } else { 0i32 }
+    }
+    let sh = IcuCoreHost.shared_lookup(HK_BREAK, bi)
+    if !sh.found { return 0i32 }
+    let r = IcuCoreHost.h_i32("ubrk_getRuleStatus", sh.native)
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn ubrk_count_available_impl() -> i32 needs { IcuCoreHost } {
+    let r = IcuCoreHost.call_i32_ret("ubrk_countAvailable")
+    if r.available { r.value } else { 0i32 }
+}
+
+priv fn ubrk_get_available_impl(mut st: IcuCoreState, index: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let r = IcuCoreHost.call_str_i32("ubrk_getAvailable", index)
+    if !r.available || !r.found { return 0u64 }
+    intern_cstr_bytes(mut st, r.data)
+}
+
+// ---------------------------------------------------------------------------
+// IDNA UTS #46 (`uidna_*`)
+// ---------------------------------------------------------------------------
+
+priv fn uidna_open_uts46_impl(mut st: IcuCoreState, options: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuCoreHost.has_symbol("uidna_openUTS46") || !IcuCoreHost.has_symbol("uidna_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let r = IcuCoreHost.open_i32_status("uidna_openUTS46", options.cast_signed(), err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if r.value == 0u64 || u_failure(r.status) {
+        if r.value != 0u64 { IcuCoreHost.close_handle(HK_IDNA, r.value) }
+        write_err(status, if u_failure(r.status) { r.status } else { U_MEMORY_ALLOCATION_ERROR })
+        return 0u64
+    }
+    let h = alloc_handle(mut st)
+    st.idnas.insert(h, r.value)
+    write_err(status, r.status)
+    h
+}
+
+priv fn uidna_close_impl(mut st: IcuCoreState, idna: u64) needs { IcuCoreHost } {
+    if st.idnas.remove(idna) is .Some(n) {
+        if n != 0u64 { IcuCoreHost.close_handle(HK_IDNA, n) }
+    }
+}
+
+priv fn validate_idna_info(info: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !text_span(info, 1u64, 2u64, false) { return .None }
+    let declared = guest_rd_u16(info) ?? 0u16
+    if declared < IDNA_INFO_BYTES.to_u16() || declared >= 0x8000u16 { return .None }
+    if !text_span(info, declared.to_u64(), 1u64, true) { return .None }
+    .Some(declared)
+}
+
+priv fn write_idna_info(info: u64, declared: u16, r: HostIdnaOut) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(info, declared)
+    guest_wr_i8(wrap_add64(info, 2u64), r.is_transitional_different)
+    guest_wr_u8(wrap_add64(info, 3u64), 0u8)
+    guest_wr_u32(wrap_add64(info, 4u64), r.errors)
+    guest_wr_i32(wrap_add64(info, 8u64), 0i32)
+    guest_wr_i32(wrap_add64(info, 12u64), 0i32)
+    let ext = declared.to_u64() - IDNA_INFO_BYTES
+    if ext > 0u64 { guest_zero(wrap_add64(info, IDNA_INFO_BYTES), ext) }
+}
+
+priv fn uidna_u16_impl(st: IcuCoreState, op: str, idna: u64, src: u64, len: i32, dest: u64, cap: i32, info: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(native) = st.idnas.lookup(idna) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let .Some(declared) = validate_idna_info(info) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if src != 0u64 && src == dest {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let text = match dates_input(src, len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_dates_output_buf(dest, cap) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let init = read_guest_u16_prefix(dest, cap)
+    let empty_u8: Vec<u8> = []
+    let r = IcuCoreHost.idna_call(op, native, false, text, empty_u8, init, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    commit_host_u16_dates(dest, cap, r.u16_data, r.len)
+    write_idna_info(info, declared, r)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn uidna_utf8_impl(st: IcuCoreState, op: str, idna: u64, src: u64, len: i32, dest: u64, cap: i32, info: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let .Some(native) = st.idnas.lookup(idna) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let .Some(declared) = validate_idna_info(info) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuCoreHost.has_symbol(op) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if (src != 0u64 && src == dest) || !check_output(dest, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let text = match checked_bytes_input(src, len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let empty_u16: Vec<u16> = []
+    let r = IcuCoreHost.idna_call(op, native, true, empty_u16, text, empty_u16, cap, err)
+    if !r.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if dest != 0u64 && cap > 0i32 && !r.u8_data.is_empty() {
+        let n = min_u64(r.u8_data.len(), cap.to_u64())
+        for i in 0u64..n { guest_wr_u8(wrap_add64(dest, i), r.u8_data[i]) }
+    }
+    write_idna_info(info, declared, r)
+    write_err(status, r.status)
+    r.len
+}

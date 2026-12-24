@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Mock IcuCoreHost integration tests for win32_icu_core (slot 0x56).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0),
+// and the Wine project authors.
+
+namespace win32_icu_core
+
+priv const MOCK_CB_FILTER: u64 = 0x7000_0010u64
+priv const MOCK_CB_CHAR_AT: u64 = 0x7000_0020u64
+priv const MOCK_CB_ENUM_TYPE: u64 = 0x7000_0030u64
+
+priv const M_NEXT_NATIVE: u64 = 0x00u64
+priv const M_CLOSES: u64 = 0x08u64
+priv const M_CAL_MILLIS: u64 = 0x10u64
+priv const M_NUM_DATTR: u64 = 0x18u64
+priv const M_LAST_COL_IS_ES: u64 = 0x20u64
+priv const M_LAST_STRENGTH: u64 = 0x28u64
+priv const M_CE_STEP: u64 = 0x30u64
+priv const M_COTASK_POOL: u64 = 0x38u64
+priv const M_COTASK_USED: u64 = 0x40u64
+priv const M_COTASK_ALLOCS: u64 = 0x48u64
+priv const M_COTASK_FREES: u64 = 0x50u64
+priv const M_COTASK_FAIL_AT: u64 = 0x58u64
+priv const M_ENUM_TYPE_CNT: u64 = 0x60u64
+priv const M_CE0_STEP: u64 = 0x68u64
+
+priv fn mock_next_native(ctrl: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u64(ctrl + M_NEXT_NATIVE) ?? 0x1000u64
+    let nxt = if cur == 0u64 { 0x1000u64 } else { cur }
+    guest_wr_u64(ctrl + M_NEXT_NATIVE, nxt + 1u64)
+    nxt
+}
+
+/// Build a valid minimal SMALL (kind=1), 8-bit (width=2) Tri3 binary image (272 bytes).
+priv fn mock_small_trie_image() -> Vec<u8> {
+    let img: Vec<u8> = []
+    img.resize_u8(272u64, 0u8)
+    // Header: lo=0x6933, hi=0x5472, options=(1<<6)|2=0x0042, indexes=64, data=128, index3_null=0xFFFF, null_low=0, shifted=0
+    img[0u64] = 0x33u8
+    img[1u64] = 0x69u8
+    img[2u64] = 0x72u8
+    img[3u64] = 0x54u8
+    img[4u64] = 0x42u8
+    img[5u64] = 0x00u8
+    img[6u64] = 64u8
+    img[7u64] = 0u8
+    img[8u64] = 128u8
+    img[9u64] = 0u8
+    img[10u64] = 0xFFu8
+    img[11u64] = 0xFFu8
+    img[12u64] = 0u8
+    img[13u64] = 0u8
+    img[14u64] = 0u8
+    img[15u64] = 0u8
+    // index[0]=0, index[1]=64, index[2..64]=0
+    img[18u64] = 64u8
+    img
+}
+
+priv layer MockIcuHost(ctrl: u64): IcuCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool { fn_va == MOCK_CB_FILTER || fn_va == MOCK_CB_CHAR_AT || fn_va == MOCK_CB_ENUM_TYPE }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, _a3: u64) -> Option<u64> {
+        if fn_va == MOCK_CB_FILTER {
+            return .Some((low_u32(a1) & 1u32).to_u64())
+        }
+        if fn_va == MOCK_CB_CHAR_AT {
+            let idx = low_u32(a0).to_u64()
+            let ch = if idx == 0u64 { 0x75u64 } else if idx <= 4u64 { if idx == 4u64 { 0x31u64 } else if idx == 3u64 { 0x34u64 } else { 0x30u64 } } else { 0u64 }
+            return .Some(ch)
+        }
+        if fn_va == MOCK_CB_ENUM_TYPE {
+            let cnt = guest_rd_u64(ctrl + M_ENUM_TYPE_CNT) ?? 0u64
+            guest_wr_u64(ctrl + M_ENUM_TYPE_CNT, cnt + 1u64)
+            let _ = a2
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn stack_bounds() -> HostStackBounds { HostStackBounds {} }
+    fn co_task_mem_alloc(bytes: u64) -> u64 {
+        let fail_on = guest_rd_u64(ctrl + M_COTASK_FAIL_AT) ?? 0u64
+        let n = (guest_rd_u64(ctrl + M_COTASK_ALLOCS) ?? 0u64) + 1u64
+        guest_wr_u64(ctrl + M_COTASK_ALLOCS, n)
+        if fail_on != 0u64 && n == fail_on { return 0u64 }
+        let base = guest_rd_u64(ctrl + M_COTASK_POOL) ?? 0u64
+        let used = guest_rd_u64(ctrl + M_COTASK_USED) ?? 0u64
+        if base == 0u64 || used + bytes > 512u64 { return 0u64 }
+        guest_wr_u64(ctrl + M_COTASK_USED, used + bytes + 8u64)
+        base + used
+    }
+    fn co_task_mem_free(_ptr: u64) -> bool {
+        let n = (guest_rd_u64(ctrl + M_COTASK_FREES) ?? 0u64) + 1u64
+        guest_wr_u64(ctrl + M_COTASK_FREES, n)
+        true
+    }
+    fn close_handle(_kind: u32, _native: u64) {
+        let n = (guest_rd_u64(ctrl + M_CLOSES) ?? 0u64) + 1u64
+        guest_wr_u64(ctrl + M_CLOSES, n)
+    }
+    fn shared_lookup(_kind: u32, _guest_handle: u64) -> HostSharedHandle { HostSharedHandle {} }
+    fn shared_close(_kind: u32, _guest_handle: u64) -> bool { false }
+    fn default_zone() -> Option<Vec<u16>> { .None }
+    fn registered_locale(_has_loc: bool, _locale: [u8]) -> Option<Vec<u8>> { .None }
+    fn default_converter_name() -> Option<Vec<u8>> { .None }
+    fn msg_handle_info(handle: u64) -> HostMsgHandleInfo {
+        if handle == 0x7777u64 {
+            return HostMsgHandleInfo { available: true, found: true, native: 0x7777u64, has_zone: false, zone: [], has_locale: true, locale: str_to_bytes("en"), pattern: [123u16, 48u16, 125u16], status: 0i32 }
+        }
+        HostMsgHandleInfo.not_found()
+    }
+    fn has_symbol(_op: str) -> bool { true }
+    fn call_status(_op: str, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn call_i32_ret(_op: str) -> HostI32 { HostI32.unavail() }
+    fn call_i32_1(op: str, a0: i32) -> HostI32 {
+        if op == "u_isdefined" { return HostI32.ok(if a0 == 0x0378i32 { 0i32 } else { 1i32 }, 0i32) }
+        if op == "u_charType" { return HostI32.ok(if a0 == 65i32 { 1i32 } else { 0i32 }, 0i32) }
+        HostI32.unavail()
+    }
+    fn call_i32_2(_op: str, _a0: i32, _a1: i32) -> HostI32 { HostI32.unavail() }
+    fn call_i32_1_status(_op: str, _a0: i32, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn call_f64_0(op: str) -> HostF64 {
+        if op == "ucal_getNow" { return HostF64.ok(std.f64.to_bits(1_700_000_000_000.0), 0i32) }
+        HostF64.unavail()
+    }
+    fn call_f64_i32(_op: str, _a0: i32) -> HostF64 { HostF64.unavail() }
+    fn call_ver_get(_op: str) -> HostVer { HostVer.unavail() }
+    fn call_ver_i32(_op: str, _a0: i32) -> HostVer { HostVer.unavail() }
+    fn call_ver_status(_op: str, _incoming: i32) -> HostVer { HostVer.unavail() }
+    fn call_h_ver(_op: str, _native: u64) -> HostVer { HostVer.unavail() }
+    fn call_str_0(op: str) -> HostBytes {
+        if op == "uloc_getDefault" { return HostBytes.ok(str_to_bytes("en_US"), 5i32, 0i32) }
+        HostBytes.unavail()
+    }
+    fn call_str_0_status(_op: str, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_str_i32(_op: str, _a0: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_str_i32_2(_op: str, _a0: i32, _a1: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_str_i32_3(_op: str, _a0: i32, _a1: i32, _a2: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_str_list_0(op: str) -> HostBytesList {
+        if op == "uloc_getISOCountries" {
+            return HostBytesList { available: true, status: 0i32, items: [str_to_bytes("US"), str_to_bytes("JP")] }
+        }
+        HostBytesList.unavail()
+    }
+    fn call_cstr_to_i32(_op: str, _has_s: bool, _s: [u8]) -> HostI32 { HostI32.unavail() }
+    fn call_i32_cstr_to_i32(_op: str, _a0: i32, _s: [u8]) -> HostI32 { HostI32.unavail() }
+    fn call_i32_cstr_to_i32_status(_op: str, _a0: i32, _s: [u8], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn call_cstr_to_i32_status(_op: str, _has_s: bool, _s: [u8], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn call_cstr_to_cstr(op: str, has_s: bool, s: [u8]) -> HostKeyLookup {
+        if op == "uloc_toLegacyKey" && has_s {
+            if bytes_eq_str(s, "ca") {
+                return HostKeyLookup { available: true, same_as_input: false, found: true, data: str_to_bytes("calendar") }
+            }
+            return HostKeyLookup { available: true, same_as_input: true, found: true, data: [] }
+        }
+        HostKeyLookup.unavail()
+    }
+    fn call_cstr2_to_cstr(_op: str, _a: [u8], _b: [u8]) -> HostKeyLookup { HostKeyLookup.unavail() }
+    fn call_cstr2_to_i32(_op: str, _a: [u8], _b: [u8]) -> HostI32 { HostI32.unavail() }
+    fn call_cstr_fmt_u8(op: str, has_s: bool, s: [u8], cap: i32, _incoming: i32) -> HostBytes {
+        if op == "uloc_getName" && has_s {
+            let out = if bytes_eq_str(s, "fr-FR") { str_to_bytes("fr_FR") } else { clone_bytes(s) }
+            let n = out.len().to_i32()
+            if cap < n { return HostBytes { available: true, found: true, status: U_BUFFER_OVERFLOW_ERROR, len: n, data: slice_u8_prefix(out, max_i32(cap, 0i32).to_u64()) } }
+            let st = if cap == n { U_STRING_NOT_TERMINATED_WARNING } else { 0i32 }
+            if cap > n { out.push(0u8) }
+            return HostBytes.ok(move out, n, st)
+        }
+        HostBytes.unavail()
+    }
+    fn call_i32_fmt_u8(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_i32_2_fmt_u8(_op: str, _a0: i32, _a1: i32, _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_to_lang_tag(s: [u8], cap: i32, _strict: i8, _incoming: i32) -> HostBytes {
+        let out = clone_bytes(s)
+        let n = out.len().to_i32()
+        if cap > n { out.push(0u8) }
+        HostBytes.ok(move out, n, if cap == n { U_STRING_NOT_TERMINATED_WARNING } else { 0i32 })
+    }
+    fn call_for_lang_tag(_s: [u8], _cap: i32, _incoming: i32) -> HostForLangTag { HostForLangTag.unavail() }
+    fn call_keyword_get(_loc: [u8], _kw: [u8], _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_keyword_set(_kw: [u8], _has_val: bool, _val: [u8], _loc_buf: [u8], _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn call_paper_size(_has_loc: bool, _loc: [u8], _incoming: i32) -> HostPaperSize { HostPaperSize.unavail() }
+    fn call_i32_fmt_u16(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn call_i32_fmt_i32s(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> HostI32s { HostI32s.unavail() }
+    fn call_cstr_fmt_i32s(_op: str, _s: [u8], _cap: i32, _incoming: i32) -> HostI32s { HostI32s.unavail() }
+    fn call_cstr2_fmt_u16(_op: str, _has_a: bool, _a: [u8], _has_b: bool, _b: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn call_cstr3_fmt_u16(_op: str, _has_a: bool, _a: [u8], _b: [u8], _has_c: bool, _c: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn call_u16_to_i32(_op: str, _s: [u16], _a0: i32) -> HostI32 { HostI32.unavail() }
+    fn call_u16_2_u32_status(_op: str, _a: [u16], _b: [u16], _opts: u32, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn call_u16_u32_fmt_u16(_op: str, _src: [u16], _opts: u32, _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn call_case_map(_op: str, _src: [u16], _has_loc: bool, _loc: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn call_str_to_title(_src: [u16], _title_iter: u64, _has_loc: bool, _loc: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn get_default_tz(_initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn open_status(op: str, _incoming: i32) -> HostU64 {
+        if op == "unorm2_getNFDInstance" { return HostU64.ok(0x9001u64, 0i32) }
+        HostU64.unavail()
+    }
+    fn open_i32_status(op: str, a0: i32, _incoming: i32) -> HostU64 {
+        if op == "uregion_getRegionFromNumericCode" && a0 == 840i32 { return HostU64.ok(0x8840u64, 0i32) }
+        HostU64.unavail()
+    }
+    fn open_u32_2_status(_op: str, _a0: u32, _a1: u32, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_cstr_status(op: str, has_s: bool, s: [u8], _incoming: i32) -> HostU64 {
+        if op == "uregion_getRegionFromCode" && has_s && bytes_eq_str(s, "US") { return HostU64.ok(0x8840u64, 0i32) }
+        if op == "ures_open" || op == "ulocdata_open" || op == "ucol_open" {
+            let id = mock_next_native(ctrl)
+            if op == "ucol_open" && has_s && bytes_eq_str(s, "es") { guest_wr_u64(ctrl + M_LAST_COL_IS_ES, id) }
+            return HostU64.ok(id, 0i32)
+        }
+        HostU64.unavail()
+    }
+    fn open_cstr_i32_status(op: str, has_s: bool, s: [u8], a0: i32, _incoming: i32) -> HostU64 {
+        if op == "unorm2_getInstance" && has_s && bytes_eq_str(s, "nfc") && a0 == 1i32 { return HostU64.ok(0x9001u64, 0i32) }
+        HostU64.unavail()
+    }
+    fn open_cstr_i32s_status(_op: str, _has_s: bool, _s: [u8], _items: [i32], _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_h_status(op: str, _native: u64, _incoming: i32) -> HostU64 {
+        if op == "ucal_clone" || op == "ucol_clone" { return HostU64.ok(mock_next_native(ctrl), 0i32) }
+        HostU64.unavail()
+    }
+    fn open_h_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_h_i32_2_status(_op: str, _native: u64, _a0: i32, _a1: i32, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_h_cstr_status(op: str, _native: u64, s: [u8], _incoming: i32) -> HostU64 {
+        if op == "ures_getByKey" {
+            if bytes_eq_str(s, "child") { return HostU64.ok(mock_next_native(ctrl), 0i32) }
+            return HostU64.ok(0u64, U_MISSING_RESOURCE_ERROR)
+        }
+        HostU64.unavail()
+    }
+    fn open_h_u16_status(op: str, _native: u64, s: [u16], _incoming: i32) -> HostU64 {
+        if op == "ucol_openElements" {
+            if s.len() == 1u64 && s[0u64] == 0xFFFEu16 {
+                guest_wr_u64(ctrl + M_CE0_STEP, 0u64)
+                return HostU64.ok(0xCE00u64, 0i32)
+            }
+            guest_wr_u64(ctrl + M_CE_STEP, 0u64)
+            return HostU64.ok(0xCE01u64, 0i32)
+        }
+        HostU64.unavail()
+    }
+    fn open_h_u64(op: str, _native: u64) -> HostU64 {
+        if op == "udat_getCalendar" { return HostU64.ok(0xCA01u64, 0i32) }
+        if op == "udat_getNumberFormat" { return HostU64.ok(0xDA01u64, 0i32) }
+        HostU64.unavail()
+    }
+    fn open_h_i32_u64(_op: str, _native: u64, _a0: i32) -> HostU64 { HostU64.unavail() }
+    fn open_enum_chars(_items: Vec<Vec<u8>>, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_enum_uchars(_items: Vec<Vec<u16>>, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_filtered_norm(_base: u64, _bounds: [i32], _strings: Vec<Vec<u16>>, _incoming: i32) -> HostU64 {
+        HostU64.ok(mock_next_native(ctrl), 0i32)
+    }
+    fn open_ubrk(_kind: i32, _has_loc: bool, _loc: [u8], _has_text: bool, _text: [u16], _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_udat(_ts: i32, _ds: i32, _hl: bool, _loc: [u8], _hz: bool, _z: [u16], _hp: bool, _p: [u16], _inc: i32) -> HostU64 {
+        HostU64.ok(mock_next_native(ctrl), 0i32)
+    }
+    fn open_unum(_style: i32, _hp: bool, _pat: [u16], _hl: bool, _loc: [u8], _pe: [u8], _inc: i32) -> HostOpenWithErr {
+        HostOpenWithErr { available: true, status: 0i32, handle: mock_next_native(ctrl), parse_err: [] }
+    }
+    fn open_ucal(_has_zone: bool, _zone: [u16], _has_loc: bool, _loc: [u8], _cal_type: i32, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_usearch(_pat: [u16], _src: [u16], _col: u64, _incoming: i32) -> HostU64 { HostU64.unavail() }
+    fn open_umsg(_pat: [u16], _hl: bool, _loc: [u8], _pe: [u8], _inc: i32) -> HostOpenWithErr {
+        HostOpenWithErr { available: true, status: 0i32, handle: mock_next_native(ctrl), parse_err: [] }
+    }
+    fn open_trie_binary(_kind: i32, _width: i32, data: [u8], _inc: i32) -> HostTrieOpen {
+        HostTrieOpen { available: true, status: 0i32, handle: mock_next_native(ctrl), actual_length: data.len().to_i32() }
+    }
+    fn h_void(_op: str, _native: u64) -> bool { false }
+    fn h_status(_op: str, _native: u64, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_void_i32(_op: str, _native: u64, _a0: i32) -> bool { false }
+    fn h_void_i32_2(_op: str, _native: u64, _a0: i32, _a1: i32) -> bool { false }
+    fn h_void_i32_f64(op: str, _native: u64, _a0: i32, bits: u64) -> bool {
+        if op == "unum_setDoubleAttribute" {
+            guest_wr_u64(ctrl + M_NUM_DATTR, bits)
+            return true
+        }
+        false
+    }
+    fn h_void_h(op: str, _native: u64, _other: u64) -> bool { op == "udat_setCalendar" }
+    fn h_void_f64_status(op: str, _native: u64, bits: u64, _inc: i32) -> HostI32 {
+        if op == "ucal_setMillis" {
+            guest_wr_u64(ctrl + M_CAL_MILLIS, bits)
+            return HostI32.ok(0i32, 0i32)
+        }
+        HostI32.unavail()
+    }
+    fn h_void_i32_status(op: str, _native: u64, _a0: i32, _inc: i32) -> HostI32 {
+        if op == "ucol_setMaxVariable" { return HostI32.ok(0i32, 0i32) }
+        HostI32.unavail()
+    }
+    fn h_void_i32_2_status(op: str, native: u64, a0: i32, a1: i32, _inc: i32) -> HostI32 {
+        if op == "ucol_setAttribute" {
+            if a0 == 5i32 { guest_wr_u64(ctrl + M_LAST_STRENGTH, a1.cast_unsigned().to_u64()) }
+            let _ = native
+            return HostI32.ok(0i32, 0i32)
+        }
+        HostI32.unavail()
+    }
+    fn h_void_i32_3_status(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_void_i32_6_status(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32, _a5: i32, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_i32(_op: str, _native: u64) -> HostI32 { HostI32.unavail() }
+    fn h_i32_status(op: str, native: u64, _inc: i32) -> HostI32 {
+        if op == "ucol_next" {
+            let slot = if native == 0xCE00u64 { M_CE0_STEP } else { M_CE_STEP }
+            let step = guest_rd_u64(ctrl + slot) ?? 0u64
+            guest_wr_u64(ctrl + slot, step + 1u64)
+            if native == 0xCE00u64 {
+                return HostI32.ok(if step == 0u64 { 0x0200_0500u32.cast_signed() } else { -1i32 }, 0i32)
+            }
+            if step == 0u64 { return HostI32.ok(0x2700_0500u32.cast_signed(), 0i32) }
+            if step == 1u64 { return HostI32.ok(0x0000_8A00u32.cast_signed(), 0i32) }
+            return HostI32.ok(-1i32, 0i32)
+        }
+        HostI32.unavail()
+    }
+    fn h_i32_1(_op: str, _native: u64, _a0: i32) -> HostI32 { HostI32.unavail() }
+    fn h_i32_2(_op: str, _native: u64, _a0: i32, _a1: i32) -> HostI32 { HostI32.unavail() }
+    fn h_i32_3(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32) -> HostI32 { HostI32.unavail() }
+    fn h_trie_u8_prev(_native: u64, _c: i32, _bytes: [u8]) -> HostI32 { HostI32.unavail() }
+    fn h_i32_1_status(op: str, _native: u64, a0: i32, _inc: i32) -> HostI32 {
+        if op == "ucol_getAttribute" && a0 == 5i32 {
+            let s = guest_rd_u64(ctrl + M_LAST_STRENGTH) ?? 1u64
+            return HostI32.ok(low_i32(s), 0i32)
+        }
+        HostI32.unavail()
+    }
+    fn h_f64_status(op: str, _native: u64, _inc: i32) -> HostF64 {
+        if op == "ucal_getMillis" { return HostF64.ok(guest_rd_u64(ctrl + M_CAL_MILLIS) ?? 0u64, 0i32) }
+        HostF64.unavail()
+    }
+    fn h_f64_i32(op: str, _native: u64, _a0: i32) -> HostF64 {
+        if op == "unum_getDoubleAttribute" { return HostF64.ok(guest_rd_u64(ctrl + M_NUM_DATTR) ?? 0u64, 0i32) }
+        HostF64.unavail()
+    }
+    fn h_f64_i32_status(_op: str, _native: u64, _bits: u64, _a0: i32, _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_h_i32(_op: str, _a: u64, _b: u64) -> HostI32 { HostI32.unavail() }
+    fn h_i32s_status(_op: str, _native: u64, _items: [i32], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_str(_op: str, _native: u64) -> HostBytes { HostBytes.unavail() }
+    fn h_str_status(_op: str, _native: u64, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn h_str_i32_status(op: str, native: u64, _a0: i32, _inc: i32) -> HostBytes {
+        if op == "ucol_getLocaleByType" {
+            let es = guest_rd_u64(ctrl + M_LAST_COL_IS_ES) ?? 0u64
+            let tag = if native == es { "es" } else { "en" }
+            return HostBytes.ok(str_to_bytes(tag), tag.len().to_i32(), 0i32)
+        }
+        HostBytes.unavail()
+    }
+    fn h_i32s_out_status(_op: str, _native: u64, _incoming: i32) -> HostI32s { HostI32s.unavail() }
+    fn h_u16_out_status(_op: str, _native: u64, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_u16_out_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_u16_out_cstr_status(op: str, _native: u64, s: [u8], _inc: i32) -> HostU16s {
+        if op == "ures_getStringByKey" && bytes_eq_str(s, "3%7") {
+            return HostU16s.ok([79u16, 75u16], 2i32, 0i32)
+        }
+        HostU16s.unavail()
+    }
+    fn h_res_next_str(_native: u64, _inc: i32) -> HostResNextStr {
+        HostResNextStr { available: true, status: 0i32, found: true, has_key: true, key: str_to_bytes("k1"), data: [65u16] }
+    }
+    fn h_res_utf8(_op: str, _native: u64, _idx: i32, _key: [u8], _cap: i32, _has_len: bool, _force_copy: i8, _incoming: i32) -> HostResUtf8 { HostResUtf8.unavail() }
+    fn h_trie_to_binary(_native: u64) -> HostBytes {
+        HostBytes.ok(mock_small_trie_image(), 272i32, 0i32)
+    }
+    fn h_u16_fmt_u8(_op: str, _native: u64, _src: [u16], _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn h_u8_fmt_u16(_op: str, _native: u64, _src: [u8], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn cnv_convert(_has_to: bool, _to_name: [u8], _has_from: bool, _from_name: [u8], _src: [u8], _cap: i32, _incoming: i32) -> HostBytes { HostBytes.unavail() }
+    fn cnv_stream_to_u(_native: u64, _src: [u8], _dst_cap: i32, _flush: bool, _incoming: i32) -> HostCnvStream { HostCnvStream.unavail() }
+    fn cnv_stream_from_u(_native: u64, _src: [u16], _dst_cap: i32, _flush: bool, _incoming: i32) -> HostCnvStream { HostCnvStream.unavail() }
+    fn col_key_hash(_key: [u8]) -> HostI32 { HostI32.unavail() }
+    fn h_cstr_fmt_u16(_op: str, _native: u64, _s: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_cstr2_fmt_u16(_op: str, _native: u64, _a: [u8], _b: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_fmt_u16(_op: str, _native: u64, _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_i32_fmt_u16(_op: str, _native: u64, _a0: i32, _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_i32_2_fmt_u16(_op: str, _native: u64, _a0: i32, _a1: i32, _initial: [u16], _cap: i32, _incoming: i32) -> HostU16s { HostU16s.unavail() }
+    fn h_u16_fmt_u16(op: str, _native: u64, _src: [u16], _init: [u16], _cap: i32, _inc: i32) -> HostU16s {
+        if op == "unorm2_normalize" { return HostU16s.ok([0x65u16, 0x301u16], 2i32, 0i32) }
+        HostU16s.unavail()
+    }
+    fn h_u16_status(_op: str, _native: u64, _src: [u16], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_i32_u16_status(_op: str, _native: u64, _a0: i32, _src: [u16], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn h_u16_2_i32(op: str, _native: u64, a: [u16], b: [u16]) -> HostI32 {
+        if op == "ucol_strcoll" {
+            let av = if a.len() >= 2u64 && a[0u64] == 0xFDD1u16 { a[1u64..a.len()] } else { a }
+            let bv = if b.len() >= 2u64 && b[0u64] == 0xFDD1u16 { b[1u64..b.len()] } else { b }
+            return HostI32.ok(cmp_u16_slices(av, bv), 0i32)
+        }
+        HostI32.unavail()
+    }
+    fn h_u8_2_i32_status(_op: str, _native: u64, _a: [u8], _b: [u8], _incoming: i32) -> HostI32 { HostI32.unavail() }
+    fn fmt_i32(_native: u64, _val: i32, _initial: [u16], _cap: i32, _has_pos: bool, _field: i32, _incoming: i32) -> HostFmtResult { HostFmtResult.unavail() }
+    fn fmt_i64(_native: u64, _val: i64, _initial: [u16], _cap: i32, _has_pos: bool, _field: i32, _incoming: i32) -> HostFmtResult { HostFmtResult.unavail() }
+    fn fmt_f64(op: str, _native: u64, _bits: u64, _cur: [u16], _init: [u16], _cap: i32, _hp: bool, _f: i32, _inc: i32) -> HostFmtResult {
+        if op == "udat_format" || op == "unum_formatDouble" || op == "unum_formatDoubleCurrency" {
+            return HostFmtResult { available: true, status: 0i32, len: 2i32, data: [52u16, 50u16, 0u16], begin_index: 0i32, end_index: 2i32 }
+        }
+        HostFmtResult.unavail()
+    }
+    fn parse_i32(_native: u64, _text: [u16], _has_pos: bool, _pos: i32, _incoming: i32) -> HostParseI32 { HostParseI32.unavail() }
+    fn parse_i64(_native: u64, _text: [u16], _has_pos: bool, _pos: i32, _incoming: i32) -> HostParseI64 { HostParseI64.unavail() }
+    fn parse_f64(op: str, _native: u64, _text: [u16], _rl: i32, _hp: bool, pos: i32, _inc: i32) -> HostParseF64 {
+        if op == "unum_parseDoubleCurrency" {
+            return HostParseF64 { available: true, status: 0i32, bits: std.f64.to_bits(12.5), pos: pos + 4i32, cur0: 85u16, cur1: 83u16, cur2: 68u16, cur3: 0u16 }
+        }
+        if op == "udat_parse" {
+            return HostParseF64 { available: true, status: 0i32, bits: std.f64.to_bits(1000.0), pos: pos + 1i32, cur0: 0u16, cur1: 0u16, cur2: 0u16, cur3: 0u16 }
+        }
+        HostParseF64.unavail()
+    }
+    fn parse_formattable(_native: u64, _text: [u16], _pos: i32, _incoming: i32) -> HostFormattable { HostFormattable.unavail() }
+    fn idna_call(_op: str, _native: u64, _is_utf8: bool, _u16_src: [u16], _u8_src: [u8], _initial_u16: [u16], _cap: i32, _incoming: i32) -> HostIdnaOut { HostIdnaOut.unavail() }
+    fn accept_language(_dest_cap: i32, _accept: Vec<Vec<u8>>, _enum_h: u64, _incoming: i32) -> HostAcceptLang { HostAcceptLang.unavail() }
+    fn accept_language_http(_dest_cap: i32, _header: [u8], _enum_h: u64, _incoming: i32) -> HostAcceptLang { HostAcceptLang.unavail() }
+    fn msg_vformat(_fmt: u64, args: Vec<HostMsgArg>, _init: [u16], _cap: i32, _inc: i32) -> HostU16s {
+        if args.len() == 1u64 && args[0u64].kind == MSG_ARG_STRING {
+            let out = clone_u16s(args[0u64].str_val)
+            let n = out.len().to_i32()
+            out.push(0u16)
+            return HostU16s.ok(move out, n, 0i32)
+        }
+        HostU16s.unavail()
+    }
+    fn uset_binary_prop(_which: i32, _incoming: i32) -> HostSetData { HostSetData.unavail() }
+    fn uset_exemplar(_locdata_h: u64, _opts: u32, kind: i32, _inc: i32) -> HostSetData {
+        if kind == ULOCDATA_ES_INDEX {
+            return HostSetData { available: true, found: true, status: 0i32, bounds: [65i32, 67i32], strings: [] }
+        }
+        HostSetData.unavail()
+    }
+    fn uset_contractions(_col_h: u64, _add_p: i8, _inc: i32) -> HostSetData {
+        HostSetData { available: true, found: true, status: 0i32, bounds: [], strings: [[0xFDD1u16, 65u16], [0xFDD1u16, 0x0391u16]] }
+    }
+    fn uset_parse_pattern(pat: [u16], _opts: u32, _inc: i32) -> HostSetApply {
+        HostSetApply { available: true, status: 0i32, consumed: pat.len().to_i32(), bounds: [97i32, 100i32], strings: [] }
+    }
+    fn uset_apply_int_prop(_prop: i32, _val: i32, _incoming: i32) -> HostSetData { HostSetData.unavail() }
+    fn uset_apply_prop_alias(_prop: [u16], _val: [u16], _incoming: i32) -> HostSetData { HostSetData.unavail() }
+    fn uset_close_over(_bounds: [i32], _strings: Vec<Vec<u16>>, _attrs: i32) -> HostSetData { HostSetData.unavail() }
+    fn uset_to_pattern(_hp: bool, _pat: [u16], _opts: u32, _b: [i32], _s: Vec<Vec<u16>>, _esc: i8, cap: i32, _inc: i32) -> HostU16s {
+        let out: Vec<u16> = [91u16, 97u16, 45u16, 99u16, 93u16]
+        if cap > 5i32 { out.push(0u16) }
+        HostU16s.ok(move out, 5i32, 0i32)
+    }
+    fn get_range_unfiltered(op: str, _native: u64, start: i32, _opt: i32, _sur: u32) -> HostRangeResult {
+        if op == "ucptrie_getRange" {
+            if start < 5i32 { return HostRangeResult { available: true, end: 4i32, value: 3u32 } }
+            if start < 10i32 { return HostRangeResult { available: true, end: 9i32, value: 5u32 } }
+            return HostRangeResult { available: true, end: 0x10FFFFi32, value: 4u32 }
+        }
+        HostRangeResult.unavail()
+    }
+    fn next_char_name(_start: i32, _limit: i32, _choice: i32, _incoming: i32) -> HostCharName { HostCharName.unavail() }
+}
+test "mock host xmm bridges and borrowed format lifetime" {
+    provide { port_guest_mem.GuestMemSys } {
+        let host_st = new()
+        let st = new()
+        let ctrl = t_buf(mut host_st, 128u64)
+        let err = t_odd_buf(mut st, 4u64)
+        let out16 = t_odd_buf(mut st, 32u64)
+        let cur = t_odd_buf(mut st, 16u64)
+        let pos = t_odd_buf(mut st, 12u64)
+        provide { MockIcuHost(ctrl) } {
+            let now = t_call_host(mut st, "ucal_getNow", Win64Args {})
+            assert(now.returns_xmm0 && now.xmm0 == std.f64.to_bits(1_700_000_000_000.0))
+
+            guest_wr_i32(err, 0i32)
+            let stk_d = t_stack_args(mut st, [0u64, 0u64, 0u64, err])
+            let df = t_call_host(mut st, "udat_open", Win64Args.from_regs(2u64, 2u64, 0u64, 0u64, stk_d)).rax
+            assert(df != 0u64)
+            let cal = t_call_host(mut st, "udat_getCalendar", Win64Args.from_regs(df, 0u64, 0u64, 0u64, 0u64)).rax
+            let num = t_call_host(mut st, "udat_getNumberFormat", Win64Args.from_regs(df, 0u64, 0u64, 0u64, 0u64)).rax
+            assert(is_valid_calendar(st, cal) && !is_owned_calendar(st, cal))
+            assert(is_valid_number(st, num) && !is_owned_number(st, num))
+            // Closing borrowed calendar must be a no-op; mutating must fail with U_ILLEGAL_ARGUMENT_ERROR.
+            let _ = t_call_host(mut st, "ucal_close", Win64Args.from_regs(cal, 0u64, 0u64, 0u64, 0u64))
+            assert(is_valid_calendar(st, cal))
+            let a_set = Win64Args.from_host_call_xmm(cal, 0u64, err, 0u64, 0u64, 0u64, std.f64.to_bits(500.0), 0u64, 0u64)
+            let _ = t_call_host(mut st, "ucal_setMillis", a_set)
+            assert((guest_rd_i32(err) ?? 0i32) == U_ILLEGAL_ARGUMENT_ERROR)
+
+            // Clone calendar -> owned, setMillis via XMM1, read back via XMM0
+            guest_wr_i32(err, 0i32)
+            let owned_cal = t_call_host(mut st, "ucal_clone", Win64Args.from_regs(cal, err, 0u64, 0u64, 0u64)).rax
+            assert(is_owned_calendar(st, owned_cal))
+            let a_set2 = Win64Args.from_host_call_xmm(owned_cal, 0u64, err, 0u64, 0u64, 0u64, std.f64.to_bits(500.0), 0u64, 0u64)
+            let _ = t_call_host(mut st, "ucal_setMillis", a_set2)
+            let got_ms = t_call_host(mut st, "ucal_getMillis", Win64Args.from_regs(owned_cal, err, 0u64, 0u64, 0u64))
+            assert(got_ms.returns_xmm0 && got_ms.xmm0 == std.f64.to_bits(500.0))
+
+            // udat_setCalendar forgets old borrowed calendar; udat_close forgets borrowed number
+            let _ = t_call_host(mut st, "udat_setCalendar", Win64Args.from_regs(df, owned_cal, 0u64, 0u64, 0u64))
+            assert(!is_valid_calendar(st, cal))
+            let _ = t_call_host(mut st, "udat_close", Win64Args.from_regs(df, 0u64, 0u64, 0u64, 0u64))
+            assert(!is_valid_number(st, num))
+            assert(is_valid_calendar(st, owned_cal))
+
+            // unum_open + XMM2 unum_setDoubleAttribute + XMM0 unum_getDoubleAttribute + parseDoubleCurrency
+            let stk_n = t_stack_args(mut st, [0u64, err])
+            let nf = t_call_host(mut st, "unum_open", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, stk_n)).rax
+            let a_da = Win64Args.from_host_call_xmm(nf, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(2.25), 0u64)
+            let _ = t_call_host(mut st, "unum_setDoubleAttribute", a_da)
+            let da = t_call_host(mut st, "unum_getDoubleAttribute", Win64Args.from_regs(nf, 3u64, 0u64, 0u64, 0u64))
+            assert(da.returns_xmm0 && da.xmm0 == std.f64.to_bits(2.25))
+            t_wr_u16z(out16, [49u16, 50u16, 46u16, 53u16])
+            guest_wr_i32(pos, 0i32)
+            let stk_pc = t_stack_args(mut st, [cur, err])
+            let pc = t_call_host(mut st, "unum_parseDoubleCurrency", Win64Args.from_regs(nf, out16, 4u64, pos, stk_pc))
+            assert(pc.returns_xmm0 && pc.xmm0 == std.f64.to_bits(12.5))
+            assert((guest_rd_u16(cur) ?? 0u16) == 85u16 && (guest_rd_u16(cur + 4u64) ?? 0u16) == 68u16)
+            assert((guest_rd_i32(pos) ?? 0i32) == 4i32)
+
+            st.destroy_with_host()
+            assert((guest_rd_u64(ctrl + M_CLOSES) ?? 0u64) == 3u64)
+        }
+        host_st.destroy()
+    }
+}
+
+test "mock host locale region bundle normalizer uset and trie" {
+    provide { port_guest_mem.GuestMemSys } {
+        let host_st = new()
+        let st = new()
+        let ctrl = t_buf(mut host_st, 128u64)
+        let err = t_odd_buf(mut st, 4u64)
+        let s1 = t_odd_buf(mut st, 32u64)
+        let s2 = t_odd_buf(mut st, 32u64)
+        provide { MockIcuHost(ctrl) } {
+            assert(t_rd_cstr_eq(t_call_host(mut st, "uloc_getDefault", Win64Args {}).rax, "en_US"))
+            t_wr_cstr(s1, "fr-FR")
+            let _ = t_call_host(mut st, "uloc_setDefault", Win64Args.from_regs(s1, err, 0u64, 0u64, 0u64))
+            assert(t_rd_cstr_eq(t_call_host(mut st, "uloc_getDefault", Win64Args {}).rax, "fr_FR"))
+            let _ = t_call_host(mut st, "uloc_setDefault", Win64Args.from_regs(0u64, err, 0u64, 0u64, 0u64))
+            assert(t_rd_cstr_eq(t_call_host(mut st, "uloc_getDefault", Win64Args {}).rax, "en_US"))
+
+            // toLegacyKey pointer identity vs interned mapping
+            t_wr_cstr(s1, "ca")
+            t_wr_cstr(s2, "zz")
+            assert(t_rd_cstr_eq(t_call_host(mut st, "uloc_toLegacyKey", Win64Args.from_regs(s1, 0u64, 0u64, 0u64, 0u64)).rax, "calendar"))
+            assert(t_call_host(mut st, "uloc_toLegacyKey", Win64Args.from_regs(s2, 0u64, 0u64, 0u64, 0u64)).rax == s2)
+
+            // ISOCountries cached NUL-terminated list
+            let iso = t_call_host(mut st, "uloc_getISOCountries", Win64Args {}).rax
+            assert(iso != 0u64 && iso == t_call_host(mut st, "uloc_getISOCountries", Win64Args {}).rax)
+            assert(t_rd_cstr_eq(guest_rd_u64(iso) ?? 0u64, "US"))
+            assert((guest_rd_u64(iso + 16u64) ?? 1u64) == 0u64)
+
+            // uregion singleton identity across code & numeric
+            t_wr_cstr(s1, "US")
+            let r1 = t_call_host(mut st, "uregion_getRegionFromCode", Win64Args.from_regs(s1, err, 0u64, 0u64, 0u64)).rax
+            let r2 = t_call_host(mut st, "uregion_getRegionFromNumericCode", Win64Args.from_regs(840u64, err, 0u64, 0u64, 0u64)).rax
+            assert(r1 != 0u64 && r1 == r2)
+
+            // ures + u_catgets hit + fill reuse
+            let b = t_call_host(mut st, "ures_open", Win64Args.from_regs(0u64, 0u64, err, 0u64, 0u64)).rax
+            let plen = t_odd_buf(mut st, 4u64)
+            let pkey = t_odd_buf(mut st, 8u64)
+            let ns = t_call_host(mut st, "ures_getNextString", Win64Args.from_regs(b, plen, pkey, err, 0u64)).rax
+            assert(ns != 0u64 && (guest_rd_u16(ns) ?? 0u16) == 65u16)
+            assert(t_rd_cstr_eq(guest_rd_u64(pkey) ?? 0u64, "k1"))
+            let stk_cat = t_stack_args(mut st, [plen, err])
+            let hit = t_call_host(mut st, "u_catgets", Win64Args.from_regs(b, 3u64, 7u64, 0u64, stk_cat)).rax
+            assert(hit != 0u64 && (guest_rd_u16(hit) ?? 0u16) == 79u16 && (guest_rd_i32(plen) ?? 0i32) == 2i32)
+            t_wr_cstr(s1, "child")
+            let ch = t_call_host(mut st, "ures_getByKey", Win64Args.from_regs(b, s1, 0u64, err, 0u64)).rax
+            assert(ch != 0u64 && t_call_host(mut st, "ures_getByKey", Win64Args.from_regs(b, s1, ch, err, 0u64)).rax == ch)
+            let _ = t_call_host(mut st, "ures_close", Win64Args.from_regs(ch, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call_host(mut st, "ures_close", Win64Args.from_regs(b, 0u64, 0u64, 0u64, 0u64))
+
+            // unorm2 singleton equality + nested filtered normalizer refcount
+            let nfd1 = t_call_host(mut st, "unorm2_getNFDInstance", Win64Args.from_regs(err, 0u64, 0u64, 0u64, 0u64)).rax
+            t_wr_cstr(s1, "nfc")
+            let nfd2 = t_call_host(mut st, "unorm2_getInstance", Win64Args.from_regs(0u64, s1, 1u64, err, 0u64)).rax
+            assert(nfd1 != 0u64 && nfd1 == nfd2)
+            let fset = t_call_host(mut st, "uset_open", Win64Args.from_regs(0xE9u64, 0xE9u64, 0u64, 0u64, 0u64)).rax
+            let inner = t_call_host(mut st, "unorm2_openFiltered", Win64Args.from_regs(nfd1, fset, err, 0u64, 0u64)).rax
+            let outer = t_call_host(mut st, "unorm2_openFiltered", Win64Args.from_regs(inner, fset, err, 0u64, 0u64)).rax
+            let c0 = guest_rd_u64(ctrl + M_CLOSES) ?? 0u64
+            let _ = t_call_host(mut st, "unorm2_close", Win64Args.from_regs(inner, 0u64, 0u64, 0u64, 0u64))
+            assert((guest_rd_u64(ctrl + M_CLOSES) ?? 0u64) == c0)
+            let _ = t_call_host(mut st, "unorm2_close", Win64Args.from_regs(outer, 0u64, 0u64, 0u64, 0u64))
+            assert((guest_rd_u64(ctrl + M_CLOSES) ?? 0u64) == c0 + 2u64)
+
+            // ulocdata_getExemplarSet rejects frozen fill
+            let ld = t_call_host(mut st, "ulocdata_open", Win64Args.from_regs(0u64, err, 0u64, 0u64, 0u64)).rax
+            let _ = t_call_host(mut st, "uset_freeze", Win64Args.from_regs(fset, 0u64, 0u64, 0u64, 0u64))
+            let stk_ex = t_stack_args(mut st, [err])
+            assert(t_call_host(mut st, "ulocdata_getExemplarSet", Win64Args.from_regs(ld, fset, 0u64, 2u64, stk_ex)).rax == 0u64)
+            assert((guest_rd_i32(err) ?? 0i32) == U_NO_WRITE_PERMISSION)
+
+            // uset_openPattern + uset_toPattern
+            guest_wr_i32(err, 0i32)
+            let pat = t_odd_buf(mut st, 16u64)
+            t_wr_u16z(pat, [91u16, 97u16, 45u16, 99u16, 93u16])
+            let ps = t_call_host(mut st, "uset_openPattern", Win64Args.from_regs(pat, 5u64, err, 0u64, 0u64)).rax
+            assert(ps != 0u64 && low_i8(t_call_host(mut st, "uset_contains", Win64Args.from_regs(ps, 98u64, 0u64, 0u64, 0u64)).rax) == 1i8)
+            let outp = t_odd_buf(mut st, 16u64)
+            assert(low_i32(t_call_host(mut st, "uset_toPattern", Win64Args.from_regs(ps, outp, 8u64, 0u64, stk_ex)).rax) == 5i32)
+
+            // ucptrie_openFromBinary + 48-byte TrieView + toBinary short untouched + filtered getRange
+            let img = mock_small_trie_image()
+            let tbuf = t_buf(mut st, 300u64)
+            guest_write_bytes(tbuf, img)
+            let act = t_odd_buf(mut st, 4u64)
+            let stk_tb = t_stack_args(mut st, [act, err])
+            let tv = t_call_host(mut st, "ucptrie_openFromBinary", Win64Args.from_regs(1u64, 2u64, tbuf, 272u64, stk_tb)).rax
+            assert(tv != 0u64 && (guest_rd_i32(act) ?? 0i32) == 272i32)
+            assert((guest_rd_u64(tv) ?? 0u64) == tv + 48u64)
+            assert((guest_rd_u64(tv + 8u64) ?? 0u64) == tv + 48u64 + 128u64)
+            assert((guest_rd_i32(tv + 16u64) ?? 0i32) == 64i32 && (guest_rd_i32(tv + 20u64) ?? 0i32) == 128i32)
+            assert((guest_rd_i8(tv + 30u64) ?? -1i8) == 1i8 && (guest_rd_i8(tv + 31u64) ?? -1i8) == 2i8)
+            let short_out = t_buf(mut st, 16u64)
+            guest_wr_u8(short_out, 0xAAu8)
+            assert(low_i32(t_call_host(mut st, "ucptrie_toBinary", Win64Args.from_regs(tv, short_out, 16u64, err, 0u64)).rax) == 272i32)
+            assert((guest_rd_i32(err) ?? 0i32) == U_BUFFER_OVERFLOW_ERROR && (guest_rd_u8(short_out) ?? 0u8) == 0xAAu8)
+            // Filter merges 0..4 (val 3 -> 1) and 5..9 (val 5 -> 1) into 0..9
+            let rval = t_odd_buf(mut st, 4u64)
+            let stk_gr = t_stack_args(mut st, [MOCK_CB_FILTER, 0u64, rval])
+            assert(low_i32(t_call_host(mut st, "ucptrie_getRange", Win64Args.from_regs(tv, 0u64, 0u64, 0u64, stk_gr)).rax) == 9i32)
+            assert((guest_rd_u32(rval) ?? 0u32) == 1u32)
+            let _ = t_call_host(mut st, "ucptrie_close", Win64Args.from_regs(tv, 0u64, 0u64, 0u64, 0u64))
+            st.destroy_with_host()
+        }
+        host_st.destroy()
+    }
+}
+
+test "mock host messages icu152 and callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let host_st = new()
+        let st = new()
+        let ctrl = t_buf(mut host_st, 128u64)
+        let pool = t_buf(mut st, 512u64)
+        guest_wr_u64(ctrl + M_COTASK_POOL, pool)
+        let err = t_odd_buf(mut st, 4u64)
+        let out16 = t_odd_buf(mut st, 32u64)
+        provide { MockIcuHost(ctrl) } {
+            // umsg_format varargs
+            let arg_s = t_odd_buf(mut st, 16u64)
+            t_wr_u16z(arg_s, [72u16, 105u16])
+            let va_stk = t_stack_args(mut st, [arg_s])
+            let fn_len = low_i32(t_call_host(mut st, "umsg_format", Win64Args.from_regs(0x7777u64, out16, 8u64, err, va_stk)).rax)
+            assert(fn_len == 2i32 && (guest_rd_u16(out16) ?? 0u16) == 72u16)
+
+            // u_vparseMessage with ChoiceFormat "{0,choice,0#zero|1#one|2#many}"
+            let pat = t_odd_buf(mut st, 64u64)
+            let pat_s = "{0,choice,0#zero|1#one|2#many}"
+            let pat_u: Vec<u16> = []
+            for i in 0u64..pat_s.len() { pat_u.push(pat_s.byte(i).to_u16()) }
+            t_wr_u16z(pat, pat_u)
+            let src = t_odd_buf(mut st, 16u64)
+            t_wr_u16z(src, [109u16, 97u16, 110u16, 121u16])
+            let out_f64 = t_odd_buf(mut st, 8u64)
+            let ap = t_stack_args(mut st, [out_f64])
+            let stk_vp = t_stack_args(mut st, [4u64, ap, err])
+            guest_wr_i32(err, 0i32)
+            let _ = t_call_host(mut st, "u_vparseMessage", Win64Args.from_regs(0u64, pat, pat_s.len(), src, stk_vp))
+            assert((guest_rd_i32(err) ?? -1i32) == 0i32)
+            assert((guest_rd_u64(out_f64) ?? 0u64) == std.f64.to_bits(2.0))
+
+            // SortGetHandle for "es" (GUID Data1 = 24) + redirect callbacks + SortGetSearchKey
+            let es_w = t_odd_buf(mut st, 8u64)
+            t_wr_u16z(es_w, [101u16, 115u16])
+            let sh = t_call_host(mut st, "SortGetHandle", Win64Args.from_regs(es_w, 0u64, 0u64, 0u64, 0u64)).rax
+            assert(sh != 0u64)
+            assert((guest_rd_u32(sh) ?? 0u32) == 2u32)
+            assert((guest_rd_u32(sh + 0xC8u64) ?? 0u32) == 24u32)
+            assert((guest_rd_u32(sh + 0xD8u64) ?? 0u32) == 0x0102_0000u32)
+            let cmp_cb = guest_rd_u64(sh + 0xF0u64) ?? 0u64
+            let def_cb = guest_rd_u64(sh + 0x100u64) ?? 0u64
+            assert(is_sort_redirect_va(cmp_cb) && is_sort_redirect_va(def_cb))
+            let stk_cmp = t_stack_args(mut st, [es_w, 2u64])
+            let .Some(cr) = dispatch_va_with_host(mut st, cmp_cb, Win64Args.from_regs(sh, 0u64, es_w, 2u64, stk_cmp)) else {
+                assert(false)
+                return
+            }
+            assert(low_i32(cr.rax) == 2i32)
+            let stk_def = t_stack_args(mut st, [2u64])
+            let .Some(dr) = dispatch_va_with_host(mut st, def_cb, Win64Args.from_regs(sh, 1u64, 0u64, es_w, stk_def)) else {
+                assert(false)
+                return
+            }
+            assert(low_i32(dr.rax) == 1i32)
+
+            // SortGetSearchKey with secondary CE (0x10): inserts min_weight 0x02 before [0x27, 0x05], then 0x8A
+            let kbuf = t_odd_buf(mut st, 16u64)
+            let stk_sk = t_stack_args(mut st, [kbuf, 16u64])
+            let kn = low_i32(t_call_host(mut st, "SortGetSearchKey", Win64Args.from_regs(sh, 0x10u64, es_w, 2u64, stk_sk)).rax)
+            assert(kn == 4i32)
+            assert((guest_rd_u8(kbuf) ?? 0u8) == 0x02u8 && (guest_rd_u8(kbuf + 1u64) ?? 0u8) == 0x27u8 && (guest_rd_u8(kbuf + 2u64) ?? 0u8) == 0x05u8 && (guest_rd_u8(kbuf + 3u64) ?? 0u8) == 0x8Au8)
+            // Primary-only (0x30): [0x27]
+            let knp = low_i32(t_call_host(mut st, "SortGetSearchKey", Win64Args.from_regs(sh, 0x30u64, es_w, 2u64, stk_sk)).rax)
+            assert(knp == 1i32 && (guest_rd_u8(kbuf) ?? 0u8) == 0x27u8)
+            let _ = t_call_host(mut st, "SortCloseHandle", Win64Args.from_regs(sh, 0u64, 0u64, 0u64, 0u64))
+
+            // GetDefaultICUGroupingLetters ("!", "A", "B", "…")
+            let out_l = t_buf(mut st, 8u64)
+            let out_c = t_buf(mut st, 4u64)
+            assert(low_i32(t_call_host(mut st, "GetDefaultICUGroupingLetters", Win64Args.from_regs(0u64, out_l, out_c, 0u64, 0u64)).rax) == S_OK)
+            let arr = guest_rd_u64(out_l) ?? 0u64
+            let cnt = guest_rd_i32(out_c) ?? 0i32
+            assert(arr != 0u64 && cnt == 4i32)
+            assert((guest_rd_u16(guest_rd_u64(arr + 8u64) ?? 0u64) ?? 0u16) == 33u16)
+            assert((guest_rd_u16(guest_rd_u64(arr + 0x20u64 + 8u64) ?? 0u64) ?? 0u16) == 65u16)
+            assert((guest_rd_u16(guest_rd_u64(arr + 0x60u64 + 8u64) ?? 0u64) ?? 0u16) == 0x2026u16)
+            let _ = t_call_host(mut st, "CloseDefaultICUGroupingLetters", Win64Args.from_regs(arr, cnt.cast_unsigned().to_u64(), 0u64, 0u64, 0u64))
+
+            // GetICUGroupingLetter: 2nd CoTaskMemAlloc failure frees 1st and zeroes out_label1
+            let lbl1 = t_buf(mut st, 8u64)
+            let lbl2 = t_buf(mut st, 8u64)
+            let inp = t_odd_buf(mut st, 4u64)
+            t_wr_u16z(inp, [66u16])
+            guest_wr_u64(ctrl + M_COTASK_FAIL_AT, 2u64)
+            assert(low_i32(t_call_host(mut st, "GetICUGroupingLetter", Win64Args.from_regs(0u64, inp, lbl1, lbl2, 0u64)).rax) == E_OUTOFMEMORY)
+            assert((guest_rd_u64(lbl1) ?? 1u64) == 0u64 && (guest_rd_u64(ctrl + M_COTASK_FREES) ?? 0u64) == 1u64)
+
+            // u_unescapeAt & u_enumCharTypes callbacks
+            let off = t_odd_buf(mut st, 4u64)
+            guest_wr_i32(off, 0i32)
+            assert(low_i32(t_call_host(mut st, "u_unescapeAt", Win64Args.from_regs(MOCK_CB_CHAR_AT, off, 5u64, 0u64, 0u64)).rax) == 0x41i32)
+            assert((guest_rd_i32(off) ?? 0i32) == 5i32)
+            let _ = t_call_host(mut st, "u_enumCharTypes", Win64Args.from_regs(MOCK_CB_ENUM_TYPE, 0u64, 0u64, 0u64, 0u64))
+            assert((guest_rd_u64(ctrl + M_ENUM_TYPE_CNT) ?? 0u64) == 1u64)
+            st.destroy_with_host()
+        }
+        host_st.destroy()
+    }
+}

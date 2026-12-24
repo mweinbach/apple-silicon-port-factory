@@ -1,0 +1,1083 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/messages.rs (Wine 12.0-rc2
+// dlls/icu/icu.spec, include/icu.h, libs/icui18n/{umsg,msgfmt,choicfmt}.cpp,
+// libs/icucommon/messagepattern.cpp; LGPL-2.1-or-later).
+// Copyright (C) 2016-2025 Unicode, Inc. (Unicode-3.0 / Unicode-DFS-2016),
+// Copyright (C) 1997-2016 International Business Machines Corporation and others,
+// and the Wine project authors.
+
+/// `MessageFormat` C varargs and `va_list` exports (12 total): `umsg_format`,
+/// `umsg_vformat`, `umsg_parse`, `umsg_vparse`, `u_formatMessage`,
+/// `u_vformatMessage`, `u_formatMessageWithError`, `u_vformatMessageWithError`,
+/// `u_parseMessage`, `u_vparseMessage`, `u_parseMessageWithError`, and
+/// `u_vparseMessageWithError`.
+namespace win32_icu_core
+
+priv const MSG_MAX_INDEX: u64 = 0x7FFFu64
+priv const MSG_QUOTE: u16 = 39u16
+priv const MSG_OPEN: u16 = 123u16
+priv const MSG_CLOSE: u16 = 125u16
+priv const MSG_COMMA: u16 = 44u16
+
+priv const FIELD_NONE: u8 = 0u8
+priv const FIELD_STRING: u8 = 1u8
+priv const FIELD_NUMBER: u8 = 2u8
+priv const FIELD_DATE: u8 = 3u8
+priv const FIELD_TIME: u8 = 4u8
+priv const FIELD_SPELLOUT: u8 = 5u8
+priv const FIELD_ORDINAL: u8 = 6u8
+priv const FIELD_DURATION: u8 = 7u8
+priv const FIELD_CHOICE: u8 = 8u8
+priv const FIELD_PLURAL: u8 = 9u8
+priv const FIELD_SELECT: u8 = 10u8
+
+priv const PARSED_LONG: u8 = 1u8
+priv const PARSED_INT64: u8 = 2u8
+priv const PARSED_DOUBLE: u8 = 3u8
+priv const PARSED_TEXT: u8 = 4u8
+
+@derive(Copy, Default, Eq)
+priv struct MsgPlaceholder {
+    index: u64 = 0u64
+    field: u8 = 0u8
+    style_start: u64 = 0u64
+    style_end: u64 = 0u64
+    range_start: u64 = 0u64
+    range_end: u64 = 0u64
+    top_level: bool = false
+}
+
+priv struct MsgPlan {
+    has_names: bool
+    has_dates: bool
+    slots: Vec<u8>
+    fields: Vec<MsgPlaceholder>
+}
+
+@derive(Copy, Default, Eq)
+priv struct MsgGuestArgs {
+    base: u64 = 0u64
+    limit: u64 = 0u64
+}
+
+priv struct MsgParsed {
+    kind: u8
+    long_val: i32
+    i64_val: i64
+    bits_val: u64
+    text_val: Vec<u16>
+}
+
+priv fn is_pattern_space(c: u16) -> bool {
+    (c >= 9u16 && c <= 13u16)
+        || c == 32u16
+        || c == 0x85u16
+        || c == 0x200Eu16
+        || c == 0x200Fu16
+        || c == 0x2028u16
+        || c == 0x2029u16
+}
+
+priv fn trim_start_u16(text: [u16], start_in: u64, end: u64) -> u64 {
+    let s = start_in
+    while s < end && is_pattern_space(text[s]) { s += 1u64 }
+    s
+}
+
+priv fn trim_end_u16(text: [u16], start: u64, end_in: u64) -> u64 {
+    let e = end_in
+    while e > start && is_pattern_space(text[e - 1u64]) { e -= 1u64 }
+    e
+}
+
+priv fn msg_keyword(text: [u16], start: u64, end: u64, key: str) -> bool {
+    let s = trim_start_u16(text, start, end)
+    let e = trim_end_u16(text, s, end)
+    if e - s != key.len() { return false }
+    for i in 0u64..key.len() {
+        let c = text[s + i]
+        if c > 0x7Fu16 { return false }
+        if ascii_lower_byte(u16_low_u8(c)) != ascii_lower_byte(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn field_from_name(text: [u16], start: u64, end: u64) -> Result<u8, i32> {
+    if msg_keyword(text, start, end, "number") { return .Ok(FIELD_NUMBER) }
+    if msg_keyword(text, start, end, "date") { return .Ok(FIELD_DATE) }
+    if msg_keyword(text, start, end, "time") { return .Ok(FIELD_TIME) }
+    if msg_keyword(text, start, end, "spellout") { return .Ok(FIELD_SPELLOUT) }
+    if msg_keyword(text, start, end, "ordinal") { return .Ok(FIELD_ORDINAL) }
+    if msg_keyword(text, start, end, "duration") { return .Ok(FIELD_DURATION) }
+    if msg_keyword(text, start, end, "choice") { return .Ok(FIELD_CHOICE) }
+    if msg_keyword(text, start, end, "plural") { return .Ok(FIELD_PLURAL) }
+    if msg_keyword(text, start, end, "selectordinal") { return .Ok(FIELD_PLURAL) }
+    if msg_keyword(text, start, end, "select") { return .Ok(FIELD_SELECT) }
+    .Err(U_UNSUPPORTED_ERROR)
+}
+
+priv fn field_arg_kind(field: u8, text: [u16], style_s: u64, style_e: u64) -> u8 {
+    if field == FIELD_STRING || field == FIELD_SELECT { return MSG_ARG_STRING }
+    if field == FIELD_NUMBER && msg_keyword(text, style_s, style_e, "integer") { return MSG_ARG_INTEGER }
+    if field == FIELD_DATE || field == FIELD_TIME { return MSG_ARG_DATE }
+    MSG_ARG_DOUBLE
+}
+
+priv fn starts_quote(text: [u16], start: u64, parent: u8) -> bool {
+    if start + 1u64 >= text.len() { return false }
+    let next = text[start + 1u64]
+    next == MSG_OPEN
+        || next == MSG_CLOSE
+        || (parent == FIELD_PLURAL && next == 35u16)
+        || (parent == FIELD_CHOICE && next == 124u16)
+}
+
+priv fn skip_quoted(text: [u16], start: u64, parent: u8) -> u64 {
+    if start + 1u64 < text.len() && text[start + 1u64] == MSG_QUOTE {
+        return start + 2u64
+    }
+    if !starts_quote(text, start, parent) { return start + 1u64 }
+    let i = start + 1u64
+    while i < text.len() {
+        let c = text[i]
+        i += 1u64
+        if c == MSG_QUOTE {
+            if i < text.len() && text[i] == MSG_QUOTE {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    i
+}
+
+priv fn msg_literal(text: [u16], from: u64, to: u64) -> Vec<u16> {
+    let sub = slice_u16(text, from, to)
+    let out: Vec<u16> = Vec.with_capacity(sub.len())
+    let i = 0u64
+    while i < sub.len() {
+        if sub[i] != MSG_QUOTE {
+            out.push(sub[i])
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < sub.len() && sub[i + 1u64] == MSG_QUOTE {
+            out.push(MSG_QUOTE)
+            i += 2u64
+            continue
+        }
+        if !starts_quote(sub, i, FIELD_NONE) {
+            out.push(MSG_QUOTE)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        while i < sub.len() {
+            let c = sub[i]
+            i += 1u64
+            if c == MSG_QUOTE {
+                if i < sub.len() && sub[i] == MSG_QUOTE {
+                    out.push(MSG_QUOTE)
+                    i += 1u64
+                } else {
+                    break
+                }
+            } else {
+                out.push(c)
+            }
+        }
+    }
+    out
+}
+
+priv fn style_scan_end(text: [u16], start: u64) -> Result<u64, i32> {
+    let depth = 0u64
+    let i = start
+    while i < text.len() {
+        let c = text[i]
+        i += 1u64
+        if c == MSG_QUOTE {
+            while i < text.len() && text[i] != MSG_QUOTE { i += 1u64 }
+            if i == text.len() { return .Err(U_UNSUPPORTED_ERROR) }
+            i += 1u64
+        } else if c == MSG_OPEN {
+            depth += 1u64
+        } else if c == MSG_CLOSE {
+            if depth == 0u64 { return .Ok(i) }
+            depth -= 1u64
+        }
+    }
+    .Err(U_UNSUPPORTED_ERROR)
+}
+
+priv fn plan_parse_branches(mut plan: MsgPlan, text: [u16], start: u64, parent: u8, depth: u64) -> Result<u64, i32> {
+    let i = start
+    while i < text.len() {
+        let c = text[i]
+        if c == MSG_OPEN {
+            match plan_parse_message(mut plan, text, i + 1u64, parent, depth) {
+                .Ok(next) => i = next
+                .Err(e) => return .Err(e)
+            }
+        } else if c == MSG_CLOSE {
+            return .Ok(i + 1u64)
+        } else if c == MSG_QUOTE {
+            return .Err(U_UNSUPPORTED_ERROR)
+        } else {
+            i += 1u64
+        }
+    }
+    .Err(U_UNSUPPORTED_ERROR)
+}
+
+priv fn plan_parse_placeholder(mut plan: MsgPlan, text: [u16], start: u64, depth: u64) -> Result<u64, i32> {
+    let i = start + 1u64
+    let first = i
+    while i < text.len() && text[i] != MSG_COMMA && text[i] != MSG_CLOSE { i += 1u64 }
+    let ns = trim_start_u16(text, first, i)
+    let ne = trim_end_u16(text, ns, i)
+    if ns == ne { return .Err(U_UNSUPPORTED_ERROR) }
+    let field = FIELD_STRING
+    if i < text.len() && text[i] == MSG_COMMA {
+        i += 1u64
+        let begin = i
+        while i < text.len() && text[i] != MSG_COMMA && text[i] != MSG_CLOSE { i += 1u64 }
+        match field_from_name(text, begin, i) {
+            .Ok(f) => field = f
+            .Err(e) => return .Err(e)
+        }
+    }
+    let style_s = 0u64
+    let style_e = 0u64
+    let end = if i < text.len() && text[i] == MSG_CLOSE {
+        i + 1u64
+    } else if i < text.len() && text[i] == MSG_COMMA {
+        let begin = i + 1u64
+        let e_res = if field == FIELD_CHOICE {
+            plan_parse_message(mut plan, text, begin, field, depth + 1u64)
+        } else if field == FIELD_PLURAL || field == FIELD_SELECT {
+            plan_parse_branches(mut plan, text, begin, field, depth + 1u64)
+        } else {
+            style_scan_end(text, begin)
+        }
+        match e_res {
+            .Ok(ev) => {
+                style_s = begin
+                style_e = ev - 1u64
+                ev
+            }
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let arg = field_arg_kind(field, text, style_s, style_e)
+    if arg == MSG_ARG_DATE { plan.has_dates = true }
+    let all_digits = for k in ns..ne {
+        if text[k] < 48u16 || text[k] > 57u16 {
+            break false
+        }
+    } else { true }
+    if !all_digits {
+        plan.has_names = true
+        return .Ok(end)
+    }
+    if ne - ns > 1u64 && text[ns] == 48u16 {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let index = 0u64
+    for k in ns..ne {
+        index = index * 10u64 + (text[k] - 48u16).to_u64()
+        if index > MSG_MAX_INDEX { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+    }
+    let need_slots = index + 1u64
+    if need_slots > plan.slots.len() {
+        plan.slots.resize_u8(need_slots, MSG_ARG_UNUSED)
+    }
+    if plan.slots[index] != MSG_ARG_UNUSED && plan.slots[index] != arg {
+        return .Err(U_ARGUMENT_TYPE_MISMATCH)
+    }
+    plan.slots[index] = arg
+    plan.fields.push(MsgPlaceholder {
+        index
+        field
+        style_start: style_s
+        style_end: style_e
+        range_start: start
+        range_end: end
+        top_level: depth == 0u64
+    })
+    .Ok(end)
+}
+
+priv fn plan_parse_message(mut plan: MsgPlan, text: [u16], start: u64, parent: u8, depth: u64) -> Result<u64, i32> {
+    if depth > 32u64 { return .Err(U_UNSUPPORTED_ERROR) }
+    let i = start
+    while i < text.len() {
+        let c = text[i]
+        if c == MSG_QUOTE {
+            i = skip_quoted(text, i, parent)
+        } else if c == MSG_OPEN {
+            match plan_parse_placeholder(mut plan, text, i, depth) {
+                .Ok(next) => i = next
+                .Err(e) => return .Err(e)
+            }
+        } else if c == MSG_CLOSE && parent != FIELD_NONE {
+            return .Ok(i + 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+    if parent != FIELD_NONE { return .Err(U_UNSUPPORTED_ERROR) }
+    .Ok(i)
+}
+
+priv fn build_msg_plan(text: [u16]) -> Result<MsgPlan, i32> {
+    let plan = MsgPlan { has_names: false, has_dates: false, slots: [], fields: [] }
+    match plan_parse_message(mut plan, text, 0u64, FIELD_NONE, 0u64) {
+        .Ok(_) => .Ok(move plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn msg_guest_text(ptr: u64, len: i32) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if ptr == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    if len > MAX_DATES_UNITS { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+    dates_input(ptr, len)
+}
+
+priv fn msg_validate_args(args: MsgGuestArgs, count: u64) -> Result<(), i32> needs { IcuCoreHost } {
+    if count == 0u64 { return .Ok(()) }
+    if count <= args.limit && text_span(args.base, count, 8u64, false) {
+        .Ok(())
+    } else {
+        .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+}
+
+priv fn msg_read_arg_u64(args: MsgGuestArgs, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(wrap_add64(args.base, slot * 8u64)) ?? 0u64
+}
+
+priv fn msg_read_arg_u32(args: MsgGuestArgs, slot: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u32(wrap_add64(args.base, slot * 8u64)) ?? 0u32
+}
+
+priv fn msg_varargs_from_frame(a: Win64Args, fixed: u64) -> MsgGuestArgs needs { IcuCoreHost } {
+    if a.stack_args_va == 0u64 || fixed < 4u64 {
+        return MsgGuestArgs { base: 0u64, limit: 0u64 }
+    }
+    let off = (fixed - 4u64) * 8u64
+    let .Some(va) = checked_add64(a.stack_args_va, off) else {
+        return MsgGuestArgs { base: 0u64, limit: 0u64 }
+    }
+    let sb = IcuCoreHost.stack_bounds()
+    if sb.lo != 0u64 && sb.hi > sb.lo && a.stack_args_va >= sb.lo && a.stack_args_va <= sb.hi {
+        let lim = if va <= sb.hi { (sb.hi - va) / 8u64 } else { 0u64 }
+        return MsgGuestArgs { base: va, limit: lim }
+    }
+    MsgGuestArgs { base: va, limit: 0x0FFF_FFFF_FFFF_FFFFu64 }
+}
+
+priv fn msg_explicit_args(ap: u64) -> MsgGuestArgs {
+    MsgGuestArgs { base: ap, limit: 0x0FFF_FFFF_FFFF_FFFFu64 }
+}
+
+priv fn msg_skeleton_offset(text: [u16], style_s: u64, style_e: u64) -> Option<u64> {
+    let first = trim_start_u16(text, style_s, style_e)
+    if first + 2u64 <= style_e && text[first] == 58u16 && text[first + 1u64] == 58u16 {
+        return .Some(first + 2u64)
+    }
+    .None
+}
+
+priv fn msg_collect_best_pattern(gen_native: u64, skel: [u16]) -> Result<Vec<u16>, i32> needs { IcuCoreHost } {
+    let empty: Vec<u16> = []
+    let cap = 128i32
+    for _ in 0u64..2u64 {
+        let r = IcuCoreHost.h_u16_fmt_u16("udatpg_getBestPattern", gen_native, skel, empty, cap, U_ZERO_ERROR)
+        if !r.available { return .Err(U_UNSUPPORTED_ERROR) }
+        if u_failure(r.status) && r.status != U_BUFFER_OVERFLOW_ERROR { return .Err(r.status) }
+        if r.len < 0i32 || r.len > MAX_DATES_UNITS { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+        if r.len < cap && !u_failure(r.status) {
+            return .Ok(slice_u16(r.data, 0u64, r.len.to_u64()))
+        }
+        if r.len < cap { return .Err(r.status) }
+        cap = r.len + 1i32
+    }
+    .Err(U_INTERNAL_PROGRAM_ERROR)
+}
+
+priv fn msg_open_date_native(ph: MsgPlaceholder, text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16]) -> Result<u64, i32> needs { IcuCoreHost } {
+    let time_style = -2i32
+    let date_style = -2i32
+    let pat: Vec<u16> = []
+    if msg_skeleton_offset(text, ph.style_start, ph.style_end) is .Some(sk_off) {
+        let skel = slice_u16(text, sk_off, ph.style_end)
+        let gr = IcuCoreHost.open_cstr_status("udatpg_open", has_loc, loc, U_ZERO_ERROR)
+        if !gr.available { return .Err(U_UNSUPPORTED_ERROR) }
+        if gr.value == 0u64 || u_failure(gr.status) {
+            if gr.value != 0u64 { IcuCoreHost.close_handle(HK_DATPG, gr.value) }
+            return .Err(if u_failure(gr.status) { gr.status } else { U_MEMORY_ALLOCATION_ERROR })
+        }
+        let best = msg_collect_best_pattern(gr.value, skel)
+        IcuCoreHost.close_handle(HK_DATPG, gr.value)
+        match best {
+            .Ok(v) => pat = move v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        let ts = trim_start_u16(text, ph.style_start, ph.style_end)
+        let te = trim_end_u16(text, ts, ph.style_end)
+        let kind = if msg_keyword(text, ph.style_start, ph.style_end, "short") {
+            3i32
+        } else if msg_keyword(text, ph.style_start, ph.style_end, "medium") || ts == te {
+            2i32
+        } else if msg_keyword(text, ph.style_start, ph.style_end, "long") {
+            1i32
+        } else if msg_keyword(text, ph.style_start, ph.style_end, "full") {
+            0i32
+        } else {
+            -2i32
+        }
+        if kind == -2i32 {
+            pat = slice_u16(text, ph.style_start, ph.style_end)
+        } else if ph.field == FIELD_DATE {
+            time_style = -1i32
+            date_style = kind
+        } else {
+            time_style = kind
+            date_style = -1i32
+        }
+    }
+    let dr = IcuCoreHost.open_udat(time_style, date_style, has_loc, loc, has_zone, zone, !pat.is_empty() || time_style == -2i32, pat, U_ZERO_ERROR)
+    if !dr.available { return .Err(U_UNSUPPORTED_ERROR) }
+    if dr.value == 0u64 || u_failure(dr.status) {
+        if dr.value != 0u64 { IcuCoreHost.close_handle(HK_DATE, dr.value) }
+        return .Err(if u_failure(dr.status) { dr.status } else { U_MEMORY_ALLOCATION_ERROR })
+    }
+    .Ok(dr.value)
+}
+
+priv fn msg_format_date_full(date_native: u64, bits: u64) -> Result<Vec<u16>, i32> needs { IcuCoreHost } {
+    let empty: Vec<u16> = []
+    let cap = 128i32
+    for _ in 0u64..2u64 {
+        let r = IcuCoreHost.fmt_f64("udat_format", date_native, bits, empty, empty, cap, false, 0i32, U_ZERO_ERROR)
+        if !r.available { return .Err(U_UNSUPPORTED_ERROR) }
+        if u_failure(r.status) && r.status != U_BUFFER_OVERFLOW_ERROR { return .Err(r.status) }
+        if r.len < 0i32 || r.len > MAX_DATES_UNITS { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+        if r.len < cap && !u_failure(r.status) {
+            return .Ok(slice_u16(r.data, 0u64, r.len.to_u64()))
+        }
+        if r.len < cap { return .Err(r.status) }
+        cap = r.len + 1i32
+    }
+    .Err(U_INTERNAL_PROGRAM_ERROR)
+}
+
+priv fn msg_open_native(pat: [u16], has_loc: bool, loc: [u8], parse_error: u64, err: i32) -> HostOpenWithErr needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if parse_error != 0u64 && !check_optional_output(parse_error, PARSE_ERROR_BYTES) {
+        return HostOpenWithErr { available: true, status: U_ILLEGAL_ARGUMENT_ERROR, handle: 0u64, parse_err: [] }
+    }
+    let init_pe: Vec<u8> = if parse_error != 0u64 { guest_read_bytes(parse_error, PARSE_ERROR_BYTES) } else { [] }
+    let r = IcuCoreHost.open_umsg(pat, has_loc, loc, init_pe, err)
+    if !r.available { return r }
+    if parse_error != 0u64 && r.parse_err.len() == PARSE_ERROR_BYTES {
+        guest_write_bytes(parse_error, r.parse_err)
+    }
+    if u_failure(r.status) && r.handle != 0u64 {
+        IcuCoreHost.close_handle(HK_MSG, r.handle)
+        r.handle = 0u64
+    }
+    r
+}
+
+priv fn push_u64_u16(mut out: Vec<u16>, val: u64) {
+    let s = std.text.show(val)
+    for i in 0u64..s.len() { out.push(s.byte(i).to_u16()) }
+}
+
+priv fn msg_read_values(args: MsgGuestArgs, slots: [u8]) -> Result<Vec<HostMsgArg>, i32> needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if msg_validate_args(args, slots.len()) is .Err(e) { return .Err(e) }
+    let out: Vec<HostMsgArg> = Vec.with_capacity(slots.len())
+    let remaining = MAX_DATES_UNITS.to_u64()
+    for i in 0u64..slots.len() {
+        let kind = slots[i]
+        if kind == MSG_ARG_UNUSED {
+            out.push(HostMsgArg { kind: MSG_ARG_UNUSED, int_val: 0i32, bits_val: 0u64, str_val: [] })
+        } else if kind == MSG_ARG_INTEGER {
+            let v = msg_read_arg_u32(args, i).cast_signed()
+            out.push(HostMsgArg { kind: MSG_ARG_INTEGER, int_val: v, bits_val: 0u64, str_val: [] })
+        } else if kind == MSG_ARG_DOUBLE || kind == MSG_ARG_DATE {
+            let b = msg_read_arg_u64(args, i)
+            out.push(HostMsgArg { kind, int_val: 0i32, bits_val: b, str_val: [] })
+        } else {
+            let src = msg_read_arg_u64(args, i)
+            let n = match checked_terminated_len_u16(src, remaining + 1u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if n > remaining { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+            let text = match checked_wide_input(src, n.to_i32()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            remaining -= text.len()
+            out.push(HostMsgArg { kind: MSG_ARG_STRING, int_val: 0i32, bits_val: 0u64, str_val: move text })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn msg_format_core(fmt_native: u64, plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], result: u64, cap: i32, args: MsgGuestArgs, err: i32) -> HostU16s needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if !IcuCoreHost.has_symbol("umsg_vformat") {
+        return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
+    }
+    if !check_output(result, cap, 2u64) || !check_dates_output_buf(result, cap) {
+        return HostU16s { available: true, found: false, status: U_ILLEGAL_ARGUMENT_ERROR, len: -1i32, data: [] }
+    }
+    let rewrite = has_zone && plan.has_dates && !plan.slots.is_empty()
+    if rewrite && plan.has_names {
+        return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
+    }
+    let values = match msg_read_values(args, plan.slots) {
+        .Ok(v) => move v
+        .Err(e) => return HostU16s { available: true, found: false, status: e, len: -1i32, data: [] }
+    }
+    let eff_fmt = fmt_native
+    let owned_replacement = 0u64
+    if rewrite {
+        let new_pat: Vec<u16> = Vec.with_capacity(pat_text.len())
+        let last = 0u64
+        for fi in 0u64..plan.fields.len() {
+            let ph = plan.fields[fi]
+            if ph.field != FIELD_DATE && ph.field != FIELD_TIME { continue }
+            if values.len() > MSG_MAX_INDEX || ph.range_start < last {
+                return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
+            }
+            let dh = match msg_open_date_native(ph, pat_text, has_loc, loc, true, zone) {
+                .Ok(h) => h
+                .Err(e) => return HostU16s { available: true, found: false, status: e, len: -1i32, data: [] }
+            }
+            let formatted = msg_format_date_full(dh, values[ph.index].bits_val)
+            IcuCoreHost.close_handle(HK_DATE, dh)
+            let ftext = match formatted {
+                .Ok(v) => move v
+                .Err(e) => return HostU16s { available: true, found: false, status: e, len: -1i32, data: [] }
+            }
+            for k in 0u64..ftext.len() {
+                if ftext[k] == 0u16 {
+                    return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
+                }
+            }
+            append_u16_range(mut new_pat, pat_text, last, ph.range_start)
+            new_pat.push(MSG_OPEN)
+            push_u64_u16(mut new_pat, values.len())
+            new_pat.push(MSG_CLOSE)
+            last = ph.range_end
+            values.push(HostMsgArg { kind: MSG_ARG_STRING, int_val: 0i32, bits_val: 0u64, str_val: move ftext })
+        }
+        append_u16_range(mut new_pat, pat_text, last, pat_text.len())
+        for si in 0u64..plan.slots.len() {
+            if plan.slots[si] == MSG_ARG_DATE {
+                values[si] = HostMsgArg { kind: MSG_ARG_UNUSED, int_val: 0i32, bits_val: 0u64, str_val: [] }
+            }
+        }
+        let or = msg_open_native(new_pat, has_loc, loc, 0u64, U_ZERO_ERROR)
+        if !or.available || or.handle == 0u64 || u_failure(or.status) {
+            return HostU16s { available: true, found: false, status: if !or.available { U_UNSUPPORTED_ERROR } else { or.status }, len: -1i32, data: [] }
+        }
+        owned_replacement = or.handle
+        eff_fmt = or.handle
+    }
+    let init = read_guest_u16_prefix(result, cap)
+    let r = IcuCoreHost.msg_vformat(eff_fmt, values, init, cap, err)
+    if owned_replacement != 0u64 {
+        IcuCoreHost.close_handle(HK_MSG, owned_replacement)
+    }
+    if !r.available {
+        return HostU16s { available: true, found: false, status: U_UNSUPPORTED_ERROR, len: -1i32, data: [] }
+    }
+    commit_host_u16_dates(result, cap, r.data, r.len)
+    r
+}
+
+priv fn msg_open_number_native(ph: MsgPlaceholder, text: [u16], has_loc: bool, loc: [u8]) -> Result<u64, i32> needs { IcuCoreHost } {
+    let ts = trim_start_u16(text, ph.style_start, ph.style_end)
+    let te = trim_end_u16(text, ts, ph.style_end)
+    let is_int = ph.field == FIELD_NUMBER && msg_keyword(text, ph.style_start, ph.style_end, "integer")
+    let mode = if ph.field == FIELD_SPELLOUT {
+        5i32
+    } else if ph.field == FIELD_ORDINAL {
+        6i32
+    } else if ph.field == FIELD_DURATION {
+        7i32
+    } else if ph.field == FIELD_NUMBER && (ts == te || is_int) {
+        1i32
+    } else if ph.field == FIELD_NUMBER && msg_keyword(text, ph.style_start, ph.style_end, "currency") {
+        2i32
+    } else if ph.field == FIELD_NUMBER && msg_keyword(text, ph.style_start, ph.style_end, "percent") {
+        3i32
+    } else if ph.field == FIELD_NUMBER && msg_skeleton_offset(text, ph.style_start, ph.style_end).is_none() {
+        0i32
+    } else if ph.field == FIELD_NUMBER {
+        return .Err(U_MESSAGE_PARSE_ERROR)
+    } else {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let pat: Vec<u16> = if mode == 0i32 { slice_u16(text, ph.style_start, ph.style_end) } else { [] }
+    let empty_pe: Vec<u8> = []
+    let r = IcuCoreHost.open_unum(mode, mode == 0i32, pat, has_loc, loc, empty_pe, U_ZERO_ERROR)
+    if !r.available { return .Err(U_UNSUPPORTED_ERROR) }
+    if r.handle == 0u64 || u_failure(r.status) {
+        if r.handle != 0u64 { IcuCoreHost.close_handle(HK_NUMBER, r.handle) }
+        return .Err(if u_failure(r.status) { r.status } else { U_MEMORY_ALLOCATION_ERROR })
+    }
+    if is_int {
+        let _ = IcuCoreHost.h_void_i32_2("unum_setAttribute", r.handle, 6i32, 0i32)
+        let _ = IcuCoreHost.h_void_i32_2("unum_setAttribute", r.handle, 2i32, 0i32)
+        let _ = IcuCoreHost.h_void_i32_2("unum_setAttribute", r.handle, 0i32, 1i32)
+    } else if mode >= 5i32 && ph.style_start < ph.style_end {
+        let style = slice_u16(text, ph.style_start, ph.style_end)
+        let _ = IcuCoreHost.h_i32_u16_status("unum_setTextAttribute", r.handle, 6i32, style, U_ZERO_ERROR)
+    }
+    .Ok(r.handle)
+}
+
+priv fn msg_parse_number_val(ph: MsgPlaceholder, text: [u16], has_loc: bool, loc: [u8], source: [u16], mut pos: i32) -> Result<MsgParsed, i32> needs { IcuCoreHost } {
+    let nh = match msg_open_number_native(ph, text, has_loc, loc) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let r = IcuCoreHost.parse_formattable(nh, source, pos, U_ZERO_ERROR)
+    IcuCoreHost.close_handle(HK_NUMBER, nh)
+    if !r.available { return .Err(U_UNSUPPORTED_ERROR) }
+    pos = r.pos
+    if u_failure(r.status) {
+        return .Err(if r.status == U_PARSE_ERROR { U_MESSAGE_PARSE_ERROR } else { r.status })
+    }
+    if r.kind == 1i32 {
+        .Ok(MsgParsed { kind: PARSED_DOUBLE, long_val: 0i32, i64_val: 0i64, bits_val: r.bits, text_val: [] })
+    } else if r.kind == 2i32 {
+        .Ok(MsgParsed { kind: PARSED_LONG, long_val: low_i32(r.bits), i64_val: 0i64, bits_val: 0u64, text_val: [] })
+    } else if r.kind == 5i32 {
+        .Ok(MsgParsed { kind: PARSED_INT64, long_val: 0i32, i64_val: r.bits.cast_signed(), bits_val: 0u64, text_val: [] })
+    } else {
+        .Err(U_UNSUPPORTED_ERROR)
+    }
+}
+
+priv fn msg_parse_date_val(ph: MsgPlaceholder, text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], source: [u16], mut pos: i32) -> Result<MsgParsed, i32> needs { IcuCoreHost } {
+    let dh = match msg_open_date_native(ph, text, has_loc, loc, has_zone, zone) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let r = IcuCoreHost.parse_f64("udat_parse", dh, source, source.len().to_i32(), true, pos, U_ZERO_ERROR)
+    IcuCoreHost.close_handle(HK_DATE, dh)
+    if !r.available { return .Err(U_UNSUPPORTED_ERROR) }
+    pos = r.pos
+    if r.status == U_PARSE_ERROR { return .Err(U_MESSAGE_PARSE_ERROR) }
+    if u_failure(r.status) { return .Err(r.status) }
+    .Ok(MsgParsed { kind: PARSED_DOUBLE, long_val: 0i32, i64_val: 0i64, bits_val: r.bits, text_val: [] })
+}
+
+priv fn parse_choice_bound(style: [u16], ns: u64, ne: u64) -> Result<u64, i32> {
+    let len = ne - ns
+    if (len == 1u64 && style[ns] == 0x221Eu16) || (len == 2u64 && style[ns] == 0x2Bu16 && style[ns + 1u64] == 0x221Eu16) {
+        return .Ok(std.f64.to_bits(std.f64.INFINITY))
+    }
+    if len == 2u64 && style[ns] == 0x2Du16 && style[ns + 1u64] == 0x221Eu16 {
+        return .Ok(std.f64.to_bits(std.f64.NEG_INFINITY))
+    }
+    let sub = slice_u16(style, ns, ne)
+    let .Some(utf8) = encode_u16_to_utf8_strict(sub) else { return .Err(U_UNSUPPORTED_ERROR) }
+    let .Ok(s) = (try std.text.from_utf8(utf8)) else { return .Err(U_UNSUPPORTED_ERROR) }
+    let parsed_i: Option<i64> = try std.num.parse_i64(s)
+    if parsed_i is .Some(iv) {
+        if iv >= -32768i64 && iv <= 32767i64 {
+            return .Ok(std.f64.to_bits(iv.to_f64()))
+        }
+    }
+    let .Ok(fv) = (try std.num.parse_f64(s)) else { return .Err(U_UNSUPPORTED_ERROR) }
+    .Ok(std.f64.to_bits(fv))
+}
+
+priv fn slice_u16_starts_with_range(src: [u16], src_off: u64, pat: [u16], ps: u64, pe: u64) -> bool {
+    let n = pe - ps
+    if src_off + n > src.len() { return false }
+    for i in 0u64..n {
+        if src[src_off + i] != pat[ps + i] { return false }
+    }
+    true
+}
+
+priv fn msg_parse_choice_val(style: [u16], source: [u16], mut pos: i32) -> Result<MsgParsed, i32> {
+    let rest_off = pos.to_u64()
+    let rest_len = source.len() - rest_off
+    let i = 0u64
+    let has_best = false
+    let best_bits = 0u64
+    let longest = 0u64
+    while i < style.len() {
+        let start = i
+        while i < style.len() && style[i] != 0x23u16 && style[i] != 0x3Cu16 && style[i] != 0x2264u16 {
+            i += 1u64
+        }
+        if i == style.len() { return .Err(U_UNSUPPORTED_ERROR) }
+        let ns = trim_start_u16(style, start, i)
+        let ne = trim_end_u16(style, ns, i)
+        let bound_bits = match parse_choice_bound(style, ns, ne) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        i += 1u64
+        let begin = i
+        let matched = true
+        let n = 0u64
+        let depth = 0u64
+        while i < style.len() {
+            let c = style[i]
+            if c == 0x7Cu16 && depth == 0u64 {
+                break
+            } else if c == MSG_OPEN {
+                depth += 1u64
+                i += 1u64
+            } else if c == MSG_CLOSE {
+                if depth == 0u64 { return .Err(U_UNSUPPORTED_ERROR) }
+                depth -= 1u64
+                i += 1u64
+            } else if c == MSG_QUOTE {
+                if depth > 0u64 { return .Err(U_UNSUPPORTED_ERROR) }
+                if i + 1u64 < style.len() && style[i + 1u64] == MSG_QUOTE {
+                    let at = i + 1u64
+                    if !slice_u16_starts_with_range(source, rest_off, style, begin, at) { matched = false }
+                    n += at - begin
+                    begin = at + 1u64
+                    i += 2u64
+                } else if starts_quote(style, i, FIELD_CHOICE) {
+                    if !slice_u16_starts_with_range(source, rest_off, style, begin, i) { matched = false }
+                    n += i - begin
+                    begin = i + 1u64
+                    i += 1u64
+                    while i < style.len() {
+                        let qc = style[i]
+                        i += 1u64
+                        if qc == MSG_QUOTE {
+                            if i < style.len() && style[i] == MSG_QUOTE {
+                                if !slice_u16_starts_with_range(source, rest_off, style, begin, i) { matched = false }
+                                n += i - begin
+                                begin = i + 1u64
+                                i += 1u64
+                            } else {
+                                let at = i - 1u64
+                                if !slice_u16_starts_with_range(source, rest_off, style, begin, at) { matched = false }
+                                n += at - begin
+                                begin = at + 1u64
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        n += i - begin
+        if matched && slice_u16_starts_with_range(source, rest_off, style, begin, i) && n > longest && n <= rest_len {
+            has_best = true
+            best_bits = bound_bits
+            longest = n
+            if n == rest_len { break }
+        }
+        i += 1u64
+    }
+    pos += longest.to_i32()
+    if !has_best { return .Err(U_MESSAGE_PARSE_ERROR) }
+    .Ok(MsgParsed { kind: PARSED_DOUBLE, long_val: 0i32, i64_val: 0i64, bits_val: best_bits, text_val: [] })
+}
+
+priv fn is_unreplaced_token(source: [u16], start: u64, end: u64, index: u64) -> bool {
+    let tok: Vec<u16> = [MSG_OPEN]
+    push_u64_u16(mut tok, index)
+    tok.push(MSG_CLOSE)
+    if end - start != tok.len() { return false }
+    for i in 0u64..tok.len() {
+        if source[start + i] != tok[i] { return false }
+    }
+    true
+}
+
+priv fn find_sub_u16(hay: [u16], from: u64, needle: [u16]) -> Option<u64> {
+    if needle.is_empty() { return .Some(from) }
+    if from + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let ok = for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn msg_parse_values(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], source: [u16]) -> Result<Vec<MsgParsed>, i32> needs { IcuCoreHost } {
+    let values: Vec<MsgParsed> = []
+    for _ in 0u64..plan.slots.len() {
+        values.push(MsgParsed { kind: PARSED_LONG, long_val: 0i32, i64_val: 0i64, bits_val: 0u64, text_val: [] })
+    }
+    let top: Vec<MsgPlaceholder> = []
+    for i in 0u64..plan.fields.len() {
+        if plan.fields[i].top_level { top.push(plan.fields[i]) }
+    }
+    let count = 0u64
+    let pos = 0u64
+    let first = if top.is_empty() { pat_text.len() } else { top[0u64].range_start }
+    let before = msg_literal(pat_text, 0u64, first)
+    for ti in 0u64..top.len() {
+        let ph = top[ti]
+        if !starts_with_u16(source, pos, before) { return .Err(U_MESSAGE_PARSE_ERROR) }
+        pos += before.len()
+        let next = if ti + 1u64 < top.len() { top[ti + 1u64].range_start } else { pat_text.len() }
+        before = msg_literal(pat_text, ph.range_end, next)
+        let val = if ph.field == FIELD_STRING {
+            let end = if before.is_empty() {
+                source.len()
+            } else {
+                let .Some(found) = find_sub_u16(source, pos, before) else { return .Err(U_MESSAGE_PARSE_ERROR) }
+                found
+            }
+            let seg_start = pos
+            pos = end
+            if is_unreplaced_token(source, seg_start, end, ph.index) {
+                continue
+            }
+            MsgParsed { kind: PARSED_TEXT, long_val: 0i32, i64_val: 0i64, bits_val: 0u64, text_val: slice_u16(source, seg_start, end) }
+        } else {
+            let consumed = pos.to_i32()
+            let res = if ph.field == FIELD_DATE || ph.field == FIELD_TIME {
+                msg_parse_date_val(ph, pat_text, has_loc, loc, has_zone, zone, source, mut consumed)
+            } else if ph.field == FIELD_CHOICE {
+                let style = slice_u16(pat_text, ph.style_start, ph.style_end)
+                msg_parse_choice_val(style, source, mut consumed)
+            } else if ph.field == FIELD_PLURAL || ph.field == FIELD_SELECT {
+                return .Err(U_MESSAGE_PARSE_ERROR)
+            } else {
+                msg_parse_number_val(ph, pat_text, has_loc, loc, source, mut consumed)
+            }
+            let v = match res {
+                .Ok(x) => move x
+                .Err(e) => return .Err(e)
+            }
+            if consumed <= pos.to_i32() || consumed.to_u64() > source.len() {
+                return .Err(U_MESSAGE_PARSE_ERROR)
+            }
+            pos = consumed.to_u64()
+            move v
+        }
+        values[ph.index] = move val
+        count = max_u64(count, ph.index + 1u64)
+    }
+    if !starts_with_u16(source, pos, before) || pos + before.len() == 0u64 {
+        return .Err(U_MESSAGE_PARSE_ERROR)
+    }
+    values.truncate(count)
+    .Ok(move values)
+}
+
+priv fn msg_parsed_writable(v: MsgParsed, dst: u64) -> bool needs { IcuCoreHost } {
+    let bytes = if v.kind == PARSED_LONG {
+        4u64
+    } else if v.kind == PARSED_INT64 || v.kind == PARSED_DOUBLE {
+        8u64
+    } else {
+        (v.text_val.len() + 1u64) * 2u64
+    }
+    text_span(dst, bytes, 1u64, true)
+}
+
+priv fn msg_parsed_write(v: MsgParsed, dst: u64) needs { port_guest_mem.GuestMemSys } {
+    if v.kind == PARSED_LONG {
+        guest_wr_i32(dst, v.long_val)
+    } else if v.kind == PARSED_INT64 {
+        guest_wr_i64(dst, v.i64_val)
+    } else if v.kind == PARSED_DOUBLE {
+        guest_wr_u64(dst, v.bits_val)
+    } else {
+        for i in 0u64..v.text_val.len() {
+            guest_wr_u16(wrap_add64(dst, i * 2u64), v.text_val[i])
+        }
+        guest_wr_u16(wrap_add64(dst, v.text_val.len() * 2u64), 0u16)
+    }
+}
+
+priv fn msg_parse_core(plan: MsgPlan, pat_text: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], source_ptr: u64, length: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    if has_count && !text_span(count_ptr, 1u64, 4u64, true) {
+        return U_ILLEGAL_ARGUMENT_ERROR
+    }
+    let input = match msg_guest_text(source_ptr, length) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let values = match msg_parse_values(plan, pat_text, has_loc, loc, has_zone, zone, input) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if has_count { guest_wr_i32(count_ptr, 0i32) }
+            return e
+        }
+    }
+    if msg_validate_args(args, values.len()) is .Err(e) { return e }
+    let dests: Vec<u64> = Vec.with_capacity(values.len())
+    for i in 0u64..values.len() {
+        let dst = msg_read_arg_u64(args, i)
+        if !msg_parsed_writable(values[i], dst) { return U_ILLEGAL_ARGUMENT_ERROR }
+        dests.push(dst)
+    }
+    if has_count { guest_wr_i32(count_ptr, values.len().to_i32()) }
+    for i in 0u64..values.len() {
+        msg_parsed_write(values[i], dests[i])
+    }
+    U_ZERO_ERROR
+}
+
+priv fn msg_apply_op(is_parse: bool, fmt_native: u64, pat: [u16], has_loc: bool, loc: [u8], has_zone: bool, zone: [u16], text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, err: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let plan = match build_msg_plan(pat) {
+        .Ok(p) => move p
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    if plan.has_names && is_parse {
+        write_err(status, U_ARGUMENT_TYPE_MISMATCH)
+        return -1i32
+    }
+    if is_parse {
+        let pe = msg_parse_core(plan, pat, has_loc, loc, has_zone, zone, text_ptr, text_len, has_count, count_ptr, args)
+        if u_failure(pe) {
+            write_err(status, pe)
+            return -1i32
+        }
+        write_err(status, err)
+        return 0i32
+    }
+    let r = msg_format_core(fmt_native, plan, pat, has_loc, loc, has_zone, zone, text_ptr, text_len, args, err)
+    write_err(status, r.status)
+    r.len
+}
+
+priv fn msg_for_handle(is_parse: bool, fmt: u64, text_ptr: u64, text_len: i32, has_count: bool, count_ptr: u64, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    if !IcuCoreHost.has_symbol("umsg_toPattern") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    let info = IcuCoreHost.msg_handle_info(fmt)
+    if !info.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    if !info.found {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if u_failure(info.status) {
+        write_err(status, info.status)
+        return -1i32
+    }
+    let native = if info.native != 0u64 { info.native } else { fmt }
+    msg_apply_op(is_parse, native, info.pattern, info.has_locale, info.locale, info.has_zone, info.zone, text_ptr, text_len, has_count, count_ptr, args, err, status)
+}
+
+priv fn msg_for_pattern(st: IcuCoreState, is_parse: bool, locale: u64, pattern: u64, pat_len: i32, parse_error: u64, text_ptr: u64, text_len: i32, args: MsgGuestArgs, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    let pat = match msg_guest_text(pattern, pat_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    let loc_opt = match resolve_locale_with_registered(st, locale) {
+        .Ok(v) => move v
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    let has_loc = loc_opt.is_some()
+    let loc = opt_bytes_slice(loc_opt)
+    let or = msg_open_native(pat, has_loc, loc, parse_error, err)
+    if !or.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    if or.handle == 0u64 || u_failure(or.status) {
+        write_err(status, if u_failure(or.status) { or.status } else { U_MEMORY_ALLOCATION_ERROR })
+        return -1i32
+    }
+    let zone_opt = IcuCoreHost.default_zone()
+    let res = msg_apply_op(is_parse, or.handle, pat, has_loc, loc, zone_opt.is_some(), opt_u16s_slice(zone_opt), text_ptr, text_len, false, 0u64, args, or.status, status)
+    IcuCoreHost.close_handle(HK_MSG, or.handle)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// 12 exported entry points (6 varargs + 6 explicit va_list)
+// ---------------------------------------------------------------------------
+
+priv fn u_format_message_varargs(st: IcuCoreState, a: Win64Args, with_err: bool, is_parse: bool) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let fixed = if with_err { 7u64 } else { 6u64 }
+    let locale = a.arg(0u64)
+    let pattern = a.arg(1u64)
+    let pat_len = a.i32_at(2u64)
+    let text = a.arg(3u64)
+    let size = a.i32_at(4u64)
+    let parse_err = if with_err { a.arg(5u64) } else { 0u64 }
+    let status = a.arg(fixed - 1u64)
+    let va = msg_varargs_from_frame(a, fixed)
+    msg_for_pattern(st, is_parse, locale, pattern, pat_len, parse_err, text, size, va, status)
+}
+
+priv fn umsg_format_varargs(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let va = msg_varargs_from_frame(a, 4u64)
+    msg_for_handle(false, a.arg(0u64), a.arg(1u64), a.i32_at(2u64), false, 0u64, va, a.arg(3u64))
+}
+
+priv fn umsg_parse_varargs(a: Win64Args) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let va = msg_varargs_from_frame(a, 5u64)
+    let _ = msg_for_handle(true, a.arg(0u64), a.arg(1u64), a.i32_at(2u64), true, a.arg(3u64), va, a.arg(4u64))
+}
+
+priv fn u_vformat_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    msg_for_pattern(st, false, locale, pat, pat_len, 0u64, res, cap, msg_explicit_args(ap), status)
+}
+
+priv fn u_vformat_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, res: u64, cap: i32, parse_err: u64, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    msg_for_pattern(st, false, locale, pat, pat_len, parse_err, res, cap, msg_explicit_args(ap), status)
+}
+
+priv fn u_vparse_message_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let _ = msg_for_pattern(st, true, locale, pat, pat_len, 0u64, src, len, msg_explicit_args(ap), status)
+}
+
+priv fn u_vparse_message_err_impl(st: IcuCoreState, locale: u64, pat: u64, pat_len: i32, src: u64, len: i32, ap: u64, parse_err: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let _ = msg_for_pattern(st, true, locale, pat, pat_len, parse_err, src, len, msg_explicit_args(ap), status)
+}
+
+priv fn umsg_vformat_impl(fmt: u64, res: u64, cap: i32, ap: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    msg_for_handle(false, fmt, res, cap, false, 0u64, msg_explicit_args(ap), status)
+}
+
+priv fn umsg_vparse_impl(fmt: u64, src: u64, len: i32, count: u64, ap: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuCoreHost } {
+    let _ = msg_for_handle(true, fmt, src, len, true, count, msg_explicit_args(ap), status)
+}
