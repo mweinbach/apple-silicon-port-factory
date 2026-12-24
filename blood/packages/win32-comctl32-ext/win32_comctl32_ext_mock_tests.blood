@@ -1,0 +1,932 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_comctl32_ext (derived from Wine 12.0-rc2 dlls/comctl32/
+// and dlls/comctl32_v6/ specifications, LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 and 2000 Eric Kohl,
+// 2014-2015 Michael Müller, 2025 Alexandre Julliard, and the Wine project authors.
+
+/// Unit tests covering `win32_comctl32_ext`: registration counts, fixed ordinals,
+/// zero overlap with `win32_shell_misc`, opt-in `register_v5_overrides`, `*Wrap`
+/// forwards, v5/v6 version/MUI separation, alloc/`Str*` (incl. unaligned access),
+/// `DSA_*`/`DPA_*` + `IStream`, `ImageList_*` + COM vtable + drag + read/write,
+/// subclassing, `FlatSB_*`, MRU, `_TrackMouseEvent`, `TaskDialog*`, `MirrorIcon`,
+/// `LoadIcon*`, `DrawShadowText`, controls/draglist/`SmoothScrollWindow`/#383,
+/// `Toolbar`/`UpDown`, `PropertySheetA/W`, `.Unavailable` fail-closed, and
+/// idempotent `Comctl32ExtState.destroy()`.
+namespace win32_comctl32_ext
+
+// Sentinel callback/vtable addresses used by `MockHost`.
+priv const MOCK_FN_STRM_READ: u64 = 0x7000_0001u64
+priv const MOCK_FN_STRM_WRITE: u64 = 0x7000_0002u64
+priv const MOCK_FN_STRM_SEEK: u64 = 0x7000_0003u64
+priv const MOCK_FN_DPA_CMP: u64 = 0x7000_0010u64
+priv const MOCK_FN_ENUM_CB: u64 = 0x7000_0011u64
+priv const MOCK_FN_DPA_MERGE: u64 = 0x7000_0012u64
+priv const MOCK_FN_DPA_SAVE: u64 = 0x7000_0013u64
+priv const MOCK_FN_DPA_LOAD: u64 = 0x7000_0014u64
+priv const MOCK_FN_SUBCLASS_1: u64 = 0x7000_0020u64
+priv const MOCK_FN_SUBCLASS_2: u64 = 0x7000_0021u64
+priv const MOCK_FN_SCROLL: u64 = 0x7000_0030u64
+priv const MOCK_FN_READER: u64 = 0x7000_0031u64
+priv const MOCK_FN_SHEET_CB: u64 = 0x7000_0040u64
+priv const MOCK_FN_PAGE_CB: u64 = 0x7000_0041u64
+priv const MOCK_FN_PAGE_DLG: u64 = 0x7000_0042u64
+
+priv struct MockBitmap {
+    w: i32
+    h: i32
+    bpp: u16
+    pixels: Vec<u8>
+}
+
+priv struct MockWindow {
+    class_name: str
+    parent: u64
+    text: str
+    style: u32
+    ctrl_id: i32
+    wndproc: u64
+    visible: bool
+    enabled: bool
+    dwlp_msgresult: i64
+    rect: Rect
+    lb_count: i32
+    lb_item_h: i32
+    lb_top: i32
+    lb_caret: i32
+    lb_sel: i32
+    dlg_items: Map<i32, u64>
+}
+
+priv fn mock_window_new(class_name: str, parent: u64, style: u32, ctrl_id: i32) -> MockWindow {
+    MockWindow {
+        class_name: class_name.clone()
+        parent
+        text: ""
+        style
+        ctrl_id
+        wndproc: 0u64
+        visible: (style & WS_VISIBLE) != 0u32
+        enabled: (style & WS_DISABLED) == 0u32
+        dwlp_msgresult: 0i64
+        rect: Rect.new(0, 0, 100, 30)
+        lb_count: 0
+        lb_item_h: 16
+        lb_top: 0
+        lb_caret: 0
+        lb_sel: -1
+        dlg_items: Map.new()
+    }
+}
+
+priv struct MockHostState {
+    next_id: u64
+    can_invoke: bool
+    interactive: bool
+    has_modal_driver: bool
+    tick: u32
+    thousand_sep: u16
+    tid: u32
+    classes: Set<str>
+    windows: Map<u64, MockWindow>
+    bitmaps: Map<u64, MockBitmap>
+    icons: Map<u64, (u64, u64)>
+    dcs: Set<u64>
+    dc_selected: Map<u64, u64>
+    stream: Vec<u8>
+    stream_pos: u64
+    enum_sum: u64
+    calls: Vec<(u64, u64, u64)>
+    sent_msgs: Vec<(u64, u32, u64, u64)>
+    bad_addrs: Set<u64>
+    dialog_ret: i64
+    dialog_last_tmpl: u64
+    dialog_last_proc: u64
+    dialog_last_param: u64
+    page_cb_allow: u64
+    notify_ret: i64
+    notify_codes: Vec<u32>
+    task_dlg_hr: Option<i32>
+    pixels_set: u64
+    last_draw_text: str
+    last_text_color: u32
+    capture: u64
+    menu_checked: bool
+    loaded_string: str
+    load_icon_handle: u64
+    load_bmp_handle: u64
+    res_ptr: u64
+    res_size: u64
+    cursor_x: i32
+    cursor_y: i32
+}
+
+priv fn mock_state_new() -> MockHostState {
+    MockHostState {
+        next_id: 0x1000u64
+        can_invoke: true
+        interactive: true
+        has_modal_driver: false
+        tick: 100u32
+        thousand_sep: 44u16
+        tid: 0u32
+        classes: Set.new()
+        windows: Map.new()
+        bitmaps: Map.new()
+        icons: Map.new()
+        dcs: Set.new()
+        dc_selected: Map.new()
+        stream: []
+        stream_pos: 0u64
+        enum_sum: 0u64
+        calls: []
+        sent_msgs: []
+        bad_addrs: Set.new()
+        dialog_ret: 0i64
+        dialog_last_tmpl: 0u64
+        dialog_last_proc: 0u64
+        dialog_last_param: 0u64
+        page_cb_allow: 1u64
+        notify_ret: 0i64
+        notify_codes: []
+        task_dlg_hr: .None
+        pixels_set: 0u64
+        last_draw_text: ""
+        last_text_color: 0u32
+        capture: 0u64
+        menu_checked: false
+        loaded_string: ""
+        load_icon_handle: 0u64
+        load_bmp_handle: 0u64
+        res_ptr: 0u64
+        res_size: 0u64
+        cursor_x: 10
+        cursor_y: 10
+    }
+}
+
+priv fn mock_alloc_id(mut m: MockHostState) -> u64 {
+    let id = m.next_id
+    m.next_id += 4u64
+    id
+}
+
+priv fn mock_add_bitmap(mut m: MockHostState, w: i32, h: i32, bpp: u16, fill_b: u8, fill_g: u8, fill_r: u8, fill_a: u8) -> u64 {
+    let id = mock_alloc_id(mut m)
+    let n = (w * h).cast_unsigned().to_u64()
+    let px = Vec.zeroed_u8(n * 4u64)
+    for i in 0u64..n {
+        let o = i * 4u64
+        px[o] = fill_b
+        px[o + 1u64] = fill_g
+        px[o + 2u64] = fill_r
+        px[o + 3u64] = fill_a
+    }
+    m.bitmaps.insert(id, MockBitmap { w, h, bpp, pixels: move px })
+    id
+}
+
+priv fn mock_clone_bitmap(mut m: MockHostState, bid: u64) -> u64 {
+    let copy_opt: Option<(i32, i32, u16, Vec<u8>)> = match m.bitmaps.get_view(bid) {
+        .Some(b) => {
+            let px: Vec<u8> = Vec.with_capacity(b.pixels.len())
+            for i in 0u64..b.pixels.len() { px.push(b.pixels[i]) }
+            .Some((b.w, b.h, b.bpp, move px))
+        }
+        .None => .None
+    }
+    match move copy_opt {
+        .Some((w, h, bpp, px)) => {
+            let nid = mock_alloc_id(mut m)
+            m.bitmaps.insert(nid, MockBitmap { w, h, bpp, pixels: move px })
+            nid
+        }
+        .None => 0u64
+    }
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>): Comctl32ExtHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn can_invoke_guest() -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.can_invoke }
+    }
+    fn is_valid_callback(va: u64) -> bool { va >= 0x1000u64 }
+    fn is_valid_dialog_proc(va: u64) -> bool { va >= 0x1000u64 }
+
+    fn call_guest(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        let ok = std.sync.Shared.with_mutex(sh) { mut m =>
+            m.calls.push((fn_va, a0, a1))
+            m.can_invoke
+        }
+        if !ok { return .None }
+        if fn_va == MOCK_FN_DPA_CMP {
+            let r: i32 = if a0 < a1 { -1 } else if a0 > a1 { 1 } else { 0 }
+            return .Some(i32_to_rax(r))
+        }
+        if fn_va == MOCK_FN_ENUM_CB {
+            let v = if a1 == 99u64 { rd_u32(a0).to_u64() } else { a0 }
+            std.sync.Shared.with_mutex(sh) { mut m => m.enum_sum += v }
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_FN_DPA_MERGE {
+            // DPAMM_MERGE (1) -> keep dest (a1); DPAMM_INSERT (3) -> insert src (a1); DPAMM_DELETE (2) -> 0.
+            return .Some(if a0 == 1u64 || a0 == 3u64 { a1 } else { 0u64 })
+        }
+        if fn_va == MOCK_FN_STRM_WRITE {
+            let raw = read_bytes_vec(a1, a2)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                for i in 0u64..a2 {
+                    let pos = m.stream_pos + i
+                    if pos < m.stream.len() {
+                        m.stream[pos] = raw[i]
+                    } else {
+                        while m.stream.len() < pos { m.stream.push(0u8) }
+                        m.stream.push(raw[i])
+                    }
+                }
+                m.stream_pos += a2
+            }
+            if a3 != 0u64 { wr_u32(a3, a2.to_u32()) }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_STRM_READ {
+            let got_bytes: Vec<u8> = std.sync.Shared.with_mutex(sh) { mut m =>
+                let avail = if m.stream_pos < m.stream.len() { m.stream.len() - m.stream_pos } else { 0u64 }
+                let take = min_u64(a2, avail)
+                let out = Vec.with_capacity(take)
+                for i in 0u64..take { out.push(m.stream[m.stream_pos + i]) }
+                m.stream_pos += take
+                move out
+            }
+            write_bytes_slice(a1, got_bytes.view_of())
+            if a3 != 0u64 { wr_u32(a3, got_bytes.len().to_u32()) }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_STRM_SEEK {
+            let np = std.sync.Shared.with_mutex(sh) { mut m =>
+                let off = a1.cast_signed()
+                let base_p: i64 = if a2 == 0u64 { 0i64 } else if a2 == 1u64 { m.stream_pos.cast_signed() } else { m.stream.len().cast_signed() }
+                let next = base_p + off
+                m.stream_pos = if next < 0i64 { 0u64 } else { next.cast_unsigned() }
+                m.stream_pos
+            }
+            if a3 != 0u64 { wr_u64(a3, np) }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_DPA_SAVE {
+            let item = rd_u64(a0 + 8u64)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                for b in 0u64..8u64 {
+                    let byte = ((item >> (b * 8u64)) & 0xFFu64).to_u8()
+                    let pos = m.stream_pos + b
+                    if pos < m.stream.len() { m.stream[pos] = byte } else { m.stream.push(byte) }
+                }
+                m.stream_pos += 8u64
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_DPA_LOAD {
+            let item_opt: Option<u64> = std.sync.Shared.with_mutex(sh) { mut m =>
+                if m.stream_pos + 8u64 > m.stream.len() {
+                    .None
+                } else {
+                    let v = 0u64
+                    for b in 0u64..8u64 {
+                        v = v | (m.stream[m.stream_pos + b].to_u64() << (b * 8u64))
+                    }
+                    m.stream_pos += 8u64
+                    .Some(v)
+                }
+            }
+            let .Some(item) = item_opt else { return .Some(i32_to_rax(E_FAIL)) }
+            wr_u64(a0 + 8u64, item)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_SUBCLASS_1 { return .Some(0x1111u64) }
+        if fn_va == MOCK_FN_SUBCLASS_2 { return .Some(0x2222u64) }
+        if fn_va == MOCK_FN_SCROLL { return .Some(1u64) }
+        if fn_va == MOCK_FN_READER { return .Some(1u64) }
+        if fn_va == MOCK_FN_PAGE_CB {
+            if a1 == 2u64 {
+                return .Some(std.sync.Shared.with_mutex(sh) { mut m => m.page_cb_allow })
+            }
+            return .Some(1u64)
+        }
+        .Some(0u64)
+    }
+
+    fn is_readable(addr: u64, len: u64) -> bool {
+        if !default_va_accessible(addr, len) { return false }
+        std.sync.Shared.with_mutex(sh) { mut m => !m.bad_addrs.contains(addr) }
+    }
+    fn is_writable(addr: u64, len: u64) -> bool {
+        if !default_va_accessible(addr, len) { return false }
+        std.sync.Shared.with_mutex(sh) { mut m => !m.bad_addrs.contains(addr) }
+    }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn heap_alloc(_h_heap: u64, _flags: u32, _size: u64) -> u64 { 0u64 }
+    fn heap_free(_h_heap: u64, _flags: u32, _ptr: u64) -> bool { false }
+    fn get_tick_count() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.tick } }
+    fn get_locale_thousand_sep() -> Option<u16> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m => m.thousand_sep })
+    }
+    fn register_native_va(_va: u64) {}
+
+    fn register_class_w(_style: u32, _wndproc: u64, _ce: i32, _we: i32, name: str) -> u16 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.classes.insert(name.clone())
+        }
+        0xC001u16
+    }
+    fn class_exists(name: str) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.classes.contains(name) }
+    }
+    fn create_window_ex_w(class_name: str, args: CreateWindowArgs) -> u64 {
+        let text = if args.text_va != 0u64 { read_wide_str_lossy(args.text_va, 256u64) } else { "" }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m)
+            let w = mock_window_new(class_name.clone(), args.parent, args.style, low_i32(args.menu_or_id))
+            w.text = move text
+            w.rect = Rect.new(args.x, args.y, args.x + args.w, args.y + args.h)
+            m.windows.insert(id, move w)
+            id
+        }
+    }
+    fn destroy_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.windows.remove(hwnd).is_some() }
+    }
+    fn is_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.windows.contains(hwnd) }
+    }
+    fn get_desktop_window() -> u64 { 0x10u64 }
+    fn get_parent(hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => w.parent
+                .None => 0u64
+            }
+        }
+    }
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => w.dlg_items.get_cloned(id) ?? 0u64
+                .None => 0u64
+            }
+        }
+    }
+    fn get_dlg_ctrl_id(hwnd: u64) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => w.ctrl_id
+                .None => 0
+            }
+        }
+    }
+    fn get_window_thread_id(_hwnd: u64) -> u32 {
+        let cur = current_tid_u32()
+        std.sync.Shared.with_mutex(sh) { mut m => if m.tid == 0u32 { cur } else { m.tid } }
+    }
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => if index == GWL_STYLE { w.style.to_i64() } else if index == GWLP_WNDPROC { w.wndproc.cast_signed() } else { w.dwlp_msgresult }
+                .None => 0i64
+            }
+        }
+    }
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, value: i64) -> i64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(w) = m.windows.remove(hwnd) else { return 0i64 }
+            let old = if index == GWLP_WNDPROC {
+                let p = w.wndproc.cast_signed()
+                w.wndproc = value.cast_unsigned()
+                p
+            } else if index == DWLP_MSGRESULT {
+                let p = w.dwlp_msgresult
+                w.dwlp_msgresult = value
+                p
+            } else {
+                0i64
+            }
+            m.windows.insert(hwnd, move w)
+            old
+        }
+    }
+    fn get_window_rect(hwnd: u64, rect_va: u64) -> bool {
+        let r_opt: Option<Rect> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => .Some(w.rect)
+                .None => .None
+            }
+        }
+        let .Some(r) = r_opt else { return false }
+        wr_rect(rect_va, r)
+        true
+    }
+    fn get_client_rect(hwnd: u64, rect_va: u64) -> bool {
+        let r_opt: Option<Rect> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => .Some(Rect.new(0, 0, w.rect.right - w.rect.left, w.rect.bottom - w.rect.top))
+                .None => .None
+            }
+        }
+        let .Some(r) = r_opt else { return false }
+        wr_rect(rect_va, r)
+        true
+    }
+    fn map_window_points(_from: u64, _to: u64, _pts_va: u64, _count: u32) -> i32 { 1 }
+    fn screen_to_client(_hwnd: u64, _pt_va: u64) -> bool { true }
+    fn client_to_screen(_hwnd: u64, _pt_va: u64) -> bool { true }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> bool { true }
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, _repaint: bool) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(win) = m.windows.remove(hwnd) else { return false }
+            win.rect = Rect.new(x, y, x + w, y + h)
+            m.windows.insert(hwnd, move win)
+            true
+        }
+    }
+    fn show_window(hwnd: u64, cmd: i32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(win) = m.windows.remove(hwnd) else { return false }
+            win.visible = cmd != SW_HIDE
+            if win.visible { win.style = win.style | WS_VISIBLE } else { win.style = win.style & (WS_VISIBLE ^ 0xFFFF_FFFFu32) }
+            m.windows.insert(hwnd, move win)
+            true
+        }
+    }
+    fn enable_window(hwnd: u64, enable: bool) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(win) = m.windows.remove(hwnd) else { return false }
+            win.enabled = enable
+            m.windows.insert(hwnd, move win)
+            true
+        }
+    }
+    fn invalidate_rect(_hwnd: u64, _rect_va: u64, _erase: bool) -> bool { true }
+    fn redraw_window(_hwnd: u64, _rect_va: u64, _hrgn: u64, _flags: u32) -> bool { true }
+    fn get_window_text_w(hwnd: u64, buf_va: u64, max_count: i32) -> i32 {
+        let text = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => w.text.clone()
+                .None => ""
+            }
+        }
+        if max_count <= 0 { return 0 }
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        let n = min_u64(units.len(), (max_count - 1).cast_unsigned().to_u64())
+        for i in 0u64..n { wr_u16(buf_va + i * 2u64, units[i]) }
+        wr_u16(buf_va + n * 2u64, 0u16)
+        n.to_i32()
+    }
+    fn set_window_text_w(hwnd: u64, text_va: u64) -> bool {
+        let text = read_wide_str_lossy(text_va, 256u64)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(win) = m.windows.remove(hwnd) else { return false }
+            win.text = move text
+            m.windows.insert(hwnd, move win)
+            true
+        }
+    }
+    fn get_class_name_w(hwnd: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.windows.get_view(hwnd) {
+                .Some(w) => .Some(w.class_name.clone())
+                .None => .None
+            }
+        }
+    }
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+        if msg == WM_NOTIFY && lp != 0u64 {
+            let code = rd_u32(lp + 16u64)
+            return std.sync.Shared.with_mutex(sh) { mut m =>
+                m.sent_msgs.push((hwnd, msg, wp, lp))
+                m.notify_codes.push(code)
+                m.notify_ret.cast_unsigned()
+            }
+        }
+        if msg == 0x0198u32 && lp != 0u64 {
+            // LB_GETITEMRECT
+            let idx = low_i32(wp)
+            let h = std.sync.Shared.with_mutex(sh) { mut m =>
+                match m.windows.get_view(hwnd) {
+                    .Some(w) => if idx >= 0 && idx < w.lb_count { w.lb_item_h } else { -1 }
+                    .None => -1
+                }
+            }
+            if h < 0 { return i32_to_rax(-1) }
+            wr_rect(lp, Rect.new(0, idx * h, 100, (idx + 1) * h))
+            return 0u64
+        }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.sent_msgs.push((hwnd, msg, wp, lp))
+            if msg == 0x018Bu32 {
+                return match m.windows.get_view(hwnd) {
+                    .Some(w) => w.lb_count.to_u64()
+                    .None => 0u64
+                }
+            }
+            if msg == 0x018Eu32 {
+                return match m.windows.get_view(hwnd) {
+                    .Some(w) => w.lb_top.to_u64()
+                    .None => 0u64
+                }
+            }
+            if msg == 0x019Fu32 {
+                return match m.windows.get_view(hwnd) {
+                    .Some(w) => i32_to_rax(w.lb_caret)
+                    .None => i32_to_rax(-1)
+                }
+            }
+            if msg == 0x0186u32 {
+                if m.windows.remove(hwnd) is .Some(w) {
+                    w.lb_sel = low_i32(wp)
+                    m.windows.insert(hwnd, move w)
+                }
+                return 0u64
+            }
+            0u64
+        }
+    }
+    fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+        if msg == WM_NOTIFY && lp != 0u64 {
+            let code = rd_u32(lp + 16u64)
+            return std.sync.Shared.with_mutex(sh) { mut m =>
+                m.sent_msgs.push((hwnd, msg, wp, lp))
+                m.notify_codes.push(code)
+                m.notify_ret.cast_unsigned()
+            }
+        }
+        std.sync.Shared.with_mutex(sh) { mut m => m.sent_msgs.push((hwnd, msg, wp, lp)) }
+        0u64
+    }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { true }
+    fn peek_message_w(_msg_va: u64, _hwnd: u64, _min_m: u32, _max_m: u32, _rem: u32) -> bool { false }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> u64 { 0u64 }
+    fn post_quit_message(_code: i32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0xDEF0u64 }
+    fn register_window_message_w(_name: str) -> u32 { 0xC123u32 }
+    fn set_timer(_hwnd: u64, id: u64, _elapse: u32) -> u64 { id }
+    fn kill_timer(_hwnd: u64, _id: u64) -> bool { true }
+    fn set_capture(hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let old = m.capture
+            m.capture = hwnd
+            old
+        }
+    }
+    fn get_capture() -> u64 { std.sync.Shared.with_mutex(sh) { mut m => m.capture } }
+    fn release_capture() -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.capture = 0u64 }
+        true
+    }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_cursor_pos(pt_va: u64) -> bool {
+        let (x, y) = std.sync.Shared.with_mutex(sh) { mut m => (m.cursor_x, m.cursor_y) }
+        wr_i32(pt_va, x)
+        wr_i32(pt_va + 4u64, y)
+        true
+    }
+    fn get_menu_state(_hmenu: u64, _id: u32, _flags: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => if m.menu_checked { 8u32 } else { 0u32 } }
+    }
+    fn check_menu_item(_hmenu: u64, _id: u32, check: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let prev: u32 = if m.menu_checked { 8u32 } else { 0u32 }
+            m.menu_checked = (check & 8u32) != 0u32
+            prev
+        }
+    }
+    fn get_sys_color(_idx: i32) -> u32 { 0x00102030u32 }
+    fn get_system_metrics(idx: i32) -> i32 {
+        if idx == 49 || idx == 50 { 16 } else { 32 }
+    }
+    fn draw_text_w(_hdc: u64, text_va: u64, _cch: i32, _rect_va: u64, _flags: u32) -> i32 {
+        let s = read_wide_str_lossy(text_va, 256u64)
+        std.sync.Shared.with_mutex(sh) { mut m => m.last_draw_text = move s }
+        16
+    }
+    fn load_string_w(_hinst: u64, _id: u32, buf_va: u64, max_chars: i32) -> i32 {
+        let s = std.sync.Shared.with_mutex(sh) { mut m => m.loaded_string.clone() }
+        if s.is_empty() || max_chars <= 0 { return 0 }
+        let u = win32_rt_base.utf8_to_utf16_units(s)
+        let n = min_u64(u.len(), (max_chars - 1).cast_unsigned().to_u64())
+        for i in 0u64..n { wr_u16(buf_va + i * 2u64, u[i]) }
+        wr_u16(buf_va + n * 2u64, 0u16)
+        n.to_i32()
+    }
+    fn load_cursor_w(_hinst: u64, name_va: u64) -> u64 { 0x5000u64 + (name_va & 0xFFu64) }
+    fn set_cursor(_hcur: u64) -> u64 { 0u64 }
+    fn load_bitmap_w(_hinst: u64, _name_va: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.load_bmp_handle }
+    }
+    fn load_image_w(_hinst: u64, _name_va: u64, _ty: u32, _cx: i32, _cy: i32, _fl: u32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.load_icon_handle }
+    }
+    fn get_icon_info(hicon: u64, info_va: u64) -> bool {
+        let pair_opt: Option<(u64, u64)> = std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some((col, msk)) = m.icons.get_cloned(hicon) else { return .None }
+            .Some((mock_clone_bitmap(mut m, col), mock_clone_bitmap(mut m, msk)))
+        }
+        let .Some((col, msk)) = pair_opt else { return false }
+        wr_u32(info_va, 1u32)
+        wr_u32(info_va + 4u64, 0u32)
+        wr_u32(info_va + 8u64, 0u32)
+        wr_u64(info_va + 16u64, msk)
+        wr_u64(info_va + 24u64, col)
+        true
+    }
+    fn create_icon_indirect(info_va: u64) -> u64 {
+        let msk = rd_u64(info_va + 16u64)
+        let col = rd_u64(info_va + 24u64)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let c_id = mock_clone_bitmap(mut m, col)
+            let m_id = mock_clone_bitmap(mut m, msk)
+            let id = mock_alloc_id(mut m)
+            m.icons.insert(id, (c_id, m_id))
+            id
+        }
+    }
+    fn destroy_icon(hicon: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.icons.remove(hicon).is_some() }
+    }
+    fn destroy_cursor(hcur: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.icons.remove(hcur).is_some() }
+    }
+    fn mirror_icon(hicon: u64) -> Option<u64> {
+        if hicon == 0u64 { .None } else { .Some(hicon + 1u64) }
+    }
+    fn get_module_handle_w(_name: str) -> u64 { 0x1_0000_0000u64 }
+    fn get_dc(_hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m)
+            let _ = m.dcs.insert(id)
+            id
+        }
+    }
+    fn get_window_dc(hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m) + (hwnd & 0u64)
+            let _ = m.dcs.insert(id)
+            id
+        }
+    }
+    fn release_dc(_hwnd: u64, hdc: u64) -> i32 {
+        let _ = std.sync.Shared.with_mutex(sh) { mut m => m.dcs.remove(hdc) }
+        1
+    }
+    fn read_disk_file_bytes(_path_va: u64, _max: u64) -> Option<Vec<u8>> { .None }
+    fn find_load_resource(_hinst: u64, _name_va: u64, _rt: u32, _uni: bool) -> Option<(u64, u64)> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.res_ptr != 0u64 && m.res_size != 0u64 { .Some((m.res_ptr, m.res_size)) } else { .None }
+        }
+    }
+    fn is_interactive() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.interactive } }
+    fn has_modal_driver() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.has_modal_driver } }
+    fn dialog_box_indirect_param(_hi: u64, tmpl_va: u64, _parent: u64, dlg_proc: u64, init_param: u64, _uni: bool) -> i64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.dialog_last_tmpl = tmpl_va
+            m.dialog_last_proc = dlg_proc
+            m.dialog_last_param = init_param
+            m.dialog_ret
+        }
+    }
+    fn create_dialog_indirect_param(_hi: u64, _tmpl_va: u64, parent: u64, _dlg_proc: u64, _param: u64, _uni: bool) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m)
+            m.windows.insert(id, mock_window_new("#32770", parent, WS_CHILD, 0))
+            id
+        }
+    }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { true }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { true }
+    fn track_mouse_event(_tme_va: u64) -> Option<bool> { .None }
+    fn present_task_dialog_indirect(_cfg: u64, pn_btn: u64, _pn_radio: u64, _pf_ver: u64) -> Option<i32> {
+        let hr_opt = std.sync.Shared.with_mutex(sh) { mut m => m.task_dlg_hr }
+        if hr_opt == .Some(S_OK) && pn_btn != 0u64 { wr_i32(pn_btn, 1) }
+        move hr_opt
+    }
+
+    fn get_object_type(hobj: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => if m.bitmaps.contains(hobj) { 7u32 } else { 0u32 } }
+    }
+    fn get_object_w(hobj: u64, size: i32, buf_va: u64) -> i32 {
+        if size < 24 || buf_va == 0u64 { return 0 }
+        let info_opt: Option<(i32, i32, u16)> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.bitmaps.get_view(hobj) {
+                .Some(b) => .Some((b.w, b.h, b.bpp))
+                .None => .None
+            }
+        }
+        let .Some((w, h, bpp)) = info_opt else { return 0 }
+        wr_i32(buf_va + 4u64, w)
+        wr_i32(buf_va + 8u64, h)
+        wr_i32(buf_va + 12u64, w * 4)
+        wr_u16(buf_va + 16u64, 1u16)
+        wr_u16(buf_va + 18u64, bpp)
+        32
+    }
+    fn create_compatible_dc(_hdc: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m)
+            let _ = m.dcs.insert(id)
+            id
+        }
+    }
+    fn delete_dc(hdc: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.dcs.remove(hdc) }
+    }
+    fn create_compatible_bitmap(_hdc: u64, cx: i32, cy: i32) -> u64 {
+        if cx <= 0 || cy <= 0 { return 0u64 }
+        std.sync.Shared.with_mutex(sh) { mut m => mock_add_bitmap(mut m, cx, cy, 32u16, 0u8, 0u8, 0u8, 0u8) }
+    }
+    fn create_bitmap(cx: i32, cy: i32, _planes: u32, bpp: u32, bits_va: u64) -> u64 {
+        if cx <= 0 || cy <= 0 { return 0u64 }
+        let n = (cx * cy).cast_unsigned().to_u64() * 4u64
+        let px = if bits_va != 0u64 && bpp == 32u32 { read_bytes_vec(bits_va, n) } else { Vec.zeroed_u8(n) }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let id = mock_alloc_id(mut m)
+            m.bitmaps.insert(id, MockBitmap { w: cx, h: cy, bpp: bpp.to_u16(), pixels: move px })
+            id
+        }
+    }
+    fn delete_object(hobj: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.bitmaps.remove(hobj).is_some() }
+    }
+    fn select_object(hdc: u64, hobj: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let old = m.dc_selected.get_cloned(hdc) ?? 0u64
+            m.dc_selected.insert(hdc, hobj)
+            old
+        }
+    }
+    fn get_current_object(hdc: u64, _ty: u32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.dc_selected.get_cloned(hdc) ?? 0u64 }
+    }
+    fn get_bitmap_bits(hbm: u64, count: i32, bits_va: u64) -> i32 {
+        if count == 0 && bits_va == 0u64 {
+            return std.sync.Shared.with_mutex(sh) { mut m =>
+                match m.bitmaps.get_view(hbm) {
+                    .Some(b) => b.pixels.len().to_i32()
+                    .None => 0
+                }
+            }
+        }
+        if count <= 0 || bits_va == 0u64 { return 0 }
+        let data_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.bitmaps.get_view(hbm) {
+                .Some(b) => {
+                    let take = min_u64(count.cast_unsigned().to_u64(), b.pixels.len())
+                    let out = Vec.with_capacity(take)
+                    for i in 0u64..take { out.push(b.pixels[i]) }
+                    .Some(move out)
+                }
+                .None => .None
+            }
+        }
+        let .Some(data) = data_opt else { return 0 }
+        write_bytes_slice(bits_va, data.view_of())
+        data.len().to_i32()
+    }
+    fn set_bitmap_bits(hbm: u64, count: u32, bits_va: u64) -> i32 {
+        let raw = read_bytes_vec(bits_va, count.to_u64())
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(b) = m.bitmaps.remove(hbm) else { return 0 }
+            let take = min_u64(raw.len(), b.pixels.len())
+            for i in 0u64..take { b.pixels[i] = raw[i] }
+            m.bitmaps.insert(hbm, move b)
+            take.to_i32()
+        }
+    }
+    fn get_di_bits(args: DiBitsArgs) -> i32 {
+        let data_opt: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.bitmaps.get_view(args.hbm) {
+                .Some(b) => {
+                    let out = Vec.with_capacity(b.pixels.len())
+                    for i in 0u64..b.pixels.len() { out.push(b.pixels[i]) }
+                    .Some((b.h, move out))
+                }
+                .None => .None
+            }
+        }
+        let .Some((h, data)) = data_opt else { return 0 }
+        if args.bits_va != 0u64 { write_bytes_slice(args.bits_va, data.view_of()) }
+        h
+    }
+    fn set_di_bits(args: DiBitsArgs) -> i32 {
+        let info_opt: Option<(i32, u64)> = std.sync.Shared.with_mutex(sh) { mut m =>
+            match m.bitmaps.get_view(args.hbm) {
+                .Some(b) => .Some((b.h, b.pixels.len()))
+                .None => .None
+            }
+        }
+        let .Some((h, len)) = info_opt else { return 0 }
+        if args.bits_va != 0u64 {
+            let raw = read_bytes_vec(args.bits_va, len)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                if m.bitmaps.remove(args.hbm) is .Some(b) {
+                    b.pixels = move raw
+                    m.bitmaps.insert(args.hbm, move b)
+                }
+            }
+        }
+        h
+    }
+    fn bit_blt(_args: BlitArgs) -> bool { true }
+    fn gdi_alpha_blend(_args: BlitArgs) -> bool { true }
+    fn set_bk_mode(_hdc: u64, _mode: i32) -> i32 { 1 }
+    fn get_text_color(_hdc: u64) -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.last_text_color } }
+    fn set_text_color(_hdc: u64, color: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let old = m.last_text_color
+            m.last_text_color = color
+            old
+        }
+    }
+    fn set_pixel(_hdc: u64, _x: i32, _y: i32, color: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.pixels_set += 1u64 }
+        color
+    }
+}
+
+priv fn alloc_test_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    write_bytes_slice(va, raw.view_of())
+    wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() { wr_u16(va + i * 2u64, u[i]) }
+    wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, vals[i])
+    }
+}
+
+priv fn make_mock_stream(page: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = page + 0x800u64
+    wr_u64(vtbl + 24u64, MOCK_FN_STRM_READ)
+    wr_u64(vtbl + 32u64, MOCK_FN_STRM_WRITE)
+    wr_u64(vtbl + 40u64, MOCK_FN_STRM_SEEK)
+    let obj = page + 0x900u64
+    wr_u64(obj, vtbl)
+    obj
+}
+
+priv fn write_min_dlg_template(va: u64, is_ex: bool, title: str) needs { port_guest_mem.GuestMemSys } {
+    let words: Vec<u16> = []
+    let style = WS_POPUP | WS_CAPTION | WS_VISIBLE
+    if is_ex {
+        words.push(1u16)
+        words.push(0xFFFFu16)
+        words.push(0u16)
+        words.push(0u16)
+        words.push(0u16)
+        words.push(0u16)
+        words.push((style & 0xFFFFu32).to_u16())
+        words.push((style >> 16u32).to_u16())
+        words.push(0u16)
+        words.push(5u16)
+        words.push(6u16)
+        words.push(200u16)
+        words.push(100u16)
+    } else {
+        words.push((style & 0xFFFFu32).to_u16())
+        words.push((style >> 16u32).to_u16())
+        words.push(0u16)
+        words.push(0u16)
+        words.push(0u16)
+        words.push(5u16)
+        words.push(6u16)
+        words.push(200u16)
+        words.push(100u16)
+    }
+    words.push(0u16)
+    words.push(0u16)
+    let tu = win32_rt_base.utf8_to_utf16_units(title)
+    for i in 0u64..tu.len() { words.push(tu[i]) }
+    words.push(0u16)
+    for i in 0u64..words.len() { wr_u16(va + i * 2u64, words[i]) }
+}

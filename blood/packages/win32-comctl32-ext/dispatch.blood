@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/comctl32/comctl32.spec and
+// dlls/comctl32_v6/comctl32_v6.spec (cross-checked against db/win32_apis.tsv).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 and 2000 Eric Kohl,
+// 2014-2015 Michael Müller, 2025 Alexandre Julliard, and the Wine project authors.
+
+/// `DllRegistry` registration, fixed ordinal tables, `*Wrap` forwarders,
+/// internal COM/callback VA helpers, and range-split Win64 ABI dispatch for
+/// `comctl32.dll` (v5.81) and `comctl32_v6.dll` (v6.16).
+namespace win32_comctl32_ext
+
+/// Exclusive upper bound of the default public `FnPtr` dispatch slots (`0..182`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// One fixed PE32+ ordinal registration emitted by `register_exports`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+    pub is_forward: bool
+}
+
+/// One `*Wrap` forwarder entry emitted by `register_exports`.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: u16
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Return the symbol label for dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the first dispatch slot `id` matching `name` (`0..176` canonical
+/// v6/shared slots are searched before `176..182` v5-only slots).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return `true` iff dispatch slot `id` is strictly ordinal-only (`#383`).
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return false }
+    (EXPORT_FLAGS[idx] & FLAG_ORDINAL_ONLY) != 0u8
+}
+
+/// Return the fixed PE32+ ordinal for dispatch slot `id`, or `.None` if none.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Return all non-overlapping fixed ordinal bindings (`205` total: `95` on
+/// `comctl32.dll` + `110` on `comctl32_v6.dll`) registered by `register_exports`.
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(205u64)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord == 0u16 { continue }
+        let fl = EXPORT_FLAGS[i]
+        let id = i.to_u32()
+        if (fl & FLAG_REG_V5_ORD) != 0u8 {
+            out.push(OrdinalExport {
+                dll: DLL_COMCTL32
+                ordinal: ord
+                id
+                name: EXPORT_NAMES[i].clone()
+                is_forward: false
+            })
+        }
+        if (fl & FLAG_REG_V6_ORD) != 0u8 {
+            out.push(OrdinalExport {
+                dll: DLL_COMCTL32_V6
+                ordinal: ord
+                id
+                name: EXPORT_NAMES[i].clone()
+                is_forward: false
+            })
+        }
+    }
+    for i in 0u64..FORWARD_PER_DLL_COUNT {
+        let ord = FORWARD_ORDINALS[i]
+        out.push(OrdinalExport {
+            dll: DLL_COMCTL32
+            ordinal: ord
+            id: 0xFFFF_FFFFu32
+            name: FORWARD_NAMES[i].clone()
+            is_forward: true
+        })
+        out.push(OrdinalExport {
+            dll: DLL_COMCTL32_V6
+            ordinal: ord
+            id: 0xFFFF_FFFFu32
+            name: FORWARD_NAMES[i].clone()
+            is_forward: true
+        })
+    }
+    move out
+}
+
+/// Return all `14` `*Wrap` forwarder entries (`7` on `comctl32.dll` + `7` on
+/// `comctl32_v6.dll`).
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_TOTAL_COUNT)
+    for i in 0u64..FORWARD_PER_DLL_COUNT {
+        out.push(ForwardExport {
+            dll: DLL_COMCTL32
+            name: FORWARD_NAMES[i].clone()
+            ordinal: FORWARD_ORDINALS[i]
+            target_dll: FORWARD_TARGET_DLLS[i].clone()
+            target_name: FORWARD_TARGET_NAMES[i].clone()
+        })
+        out.push(ForwardExport {
+            dll: DLL_COMCTL32_V6
+            name: FORWARD_NAMES[i].clone()
+            ordinal: FORWARD_ORDINALS[i]
+            target_dll: FORWARD_TARGET_DLLS[i].clone()
+            target_name: FORWARD_TARGET_NAMES[i].clone()
+        })
+    }
+    move out
+}
+
+/// Return all `51` internal dispatch VAs (`44` `IImageList`/`IImageList2` COM
+/// vtable slots + `7` internal host callback/wndproc/dlgproc slots) relative to
+/// `(base, stride)`.
+pub fn all_internal_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(COM_IML_SLOT_COUNT + INTERNAL_CB_COUNT)
+    for i in 0u64..COM_IML_SLOT_COUNT {
+        out.push(base + COM_IML_BASE_OFFSET + i * stride)
+    }
+    for i in 0u64..INTERNAL_CB_COUNT {
+        out.push(base + INTERNAL_CB_BASE_OFFSET + i * stride)
+    }
+    move out
+}
+
+/// Return all `51` default-band internal dispatch VAs.
+pub fn all_internal_dispatch_vas() -> Vec<u64> {
+    all_internal_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Return the default synthetic dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a VA relative to `(base, stride)` back into its export slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a VA relative to `(base, stride)` into an internal `IImageList` COM slot (`0..44`).
+pub fn com_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(cbase) = checked_add64(base, COM_IML_BASE_OFFSET) else { return .None }
+    if va < cbase { return .None }
+    let delta = va - cbase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= COM_IML_SLOT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a VA relative to `(base, stride)` into an internal callback slot (`0..7`).
+pub fn internal_cb_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(ibase) = checked_add64(base, INTERNAL_CB_BASE_OFFSET) else { return .None }
+    if va < ibase { return .None }
+    let delta = va - ibase
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= INTERNAL_CB_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a default-band public export token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff `va` is any default-band dispatch token owned by `win32_comctl32_ext`
+/// (public export, `IImageList` COM vtable slot, or internal callback slot).
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || com_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_cb_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn validate_band(base: u64, stride: u64) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(exp_span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, exp_span).is_none() { fail .AddressOverflow }
+    let .Some(exp_bytes) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if exp_bytes > COM_IML_BASE_OFFSET { fail .AddressOverflow }
+    let .Some(com_bytes) = checked_mul64(COM_IML_SLOT_COUNT, stride) else { fail .AddressOverflow }
+    if com_bytes > (INTERNAL_CB_BASE_OFFSET - COM_IML_BASE_OFFSET) { fail .AddressOverflow }
+    let .Some(cb_base) = checked_add64(base, INTERNAL_CB_BASE_OFFSET) else { fail .AddressOverflow }
+    let .Some(cb_span) = checked_mul64(INTERNAL_CB_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(cb_base, cb_span).is_none() { fail .AddressOverflow }
+}
+
+/// Validate `(base, stride)` and register all `349` missing TSV `impl` rows
+/// (`161` on `comctl32.dll` + `188` on `comctl32_v6.dll`) plus all `205`
+/// non-overlapping fixed ordinals (`95` v5 + `110` v6), with **zero overlap**
+/// against `win32_shell_misc`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_band(base, stride)?
+    for i in 0u64..EXPORT_COUNT {
+        let fl = EXPORT_FLAGS[i]
+        let va = base + i * stride
+        let ord = EXPORT_ORDINALS[i]
+        let ord_only = (fl & FLAG_ORDINAL_ONLY) != 0u8
+        if !ord_only && (fl & FLAG_REG_V5_NAME) != 0u8 {
+            reg.register_export(DLL_COMCTL32, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+        }
+        if ord != 0u16 && (fl & FLAG_REG_V5_ORD) != 0u8 {
+            reg.register_export(DLL_COMCTL32, .Ordinal(ord), .FnPtr(va))
+        }
+        if !ord_only && (fl & FLAG_REG_V6_NAME) != 0u8 {
+            reg.register_export(DLL_COMCTL32_V6, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+        }
+        if ord != 0u16 && (fl & FLAG_REG_V6_ORD) != 0u8 {
+            reg.register_export(DLL_COMCTL32_V6, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+    for i in 0u64..ALIAS_COUNT {
+        let alias = ALIAS_NAMES[i]
+        let target_va = base + ALIAS_TARGET_IDS[i].to_u64() * stride
+        reg.register_export(DLL_COMCTL32, .Name(alias.clone()), .FnPtr(target_va))
+        reg.register_export(DLL_COMCTL32_V6, .Name(alias.clone()), .FnPtr(target_va))
+    }
+    for i in 0u64..FORWARD_PER_DLL_COUNT {
+        let name = FORWARD_NAMES[i]
+        let ord = FORWARD_ORDINALS[i]
+        let td = FORWARD_TARGET_DLLS[i]
+        let tn = FORWARD_TARGET_NAMES[i]
+        reg.register_forward(DLL_COMCTL32, .Name(name.clone()), td, .Name(tn.clone()))
+        reg.register_forward(DLL_COMCTL32, .Ordinal(ord), td, .Name(tn.clone()))
+        reg.register_forward(DLL_COMCTL32_V6, .Name(name.clone()), td, .Name(tn.clone()))
+        reg.register_forward(DLL_COMCTL32_V6, .Ordinal(ord), td, .Name(tn.clone()))
+    }
+}
+
+/// Register all non-overlapping `comctl32.dll` and `comctl32_v6.dll` exports at
+/// default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Opt-in helper: overwrite the `18` named + `13` ordinal `comctl32.dll`
+/// builtin entries owned by `win32_shell_misc` so `comctl32.dll` and
+/// `comctl32_v6.dll` share `Comctl32ExtState` (guest-memory `_DPA` handles,
+/// COM-backed `HIMAGELIST` handles, and unified subclass chains). Not called by
+/// `register_exports`.
+pub fn register_v5_overrides_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_band(base, stride)?
+    for i in 0u64..EXPORT_COUNT {
+        let fl = EXPORT_FLAGS[i]
+        let va = base + i * stride
+        let ord = EXPORT_ORDINALS[i]
+        if (fl & FLAG_OVR_V5_NAME) != 0u8 {
+            reg.register_export(DLL_COMCTL32, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+        }
+        if ord != 0u16 && (fl & FLAG_OVR_V5_ORD) != 0u8 {
+            reg.register_export(DLL_COMCTL32, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+}
+
+/// Opt-in `register_v5_overrides_at` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_v5_overrides(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_v5_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Range-split Win64 ABI dispatch (<= 64 arms per match)
+// ---------------------------------------------------------------------------
+
+priv fn sarg_or_zero(a: Win64Args, idx: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    a.arg(idx)
+}
+
+priv fn dispatch_range_0(
+    mut state: Comctl32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    match id {
+        0u32 => {
+            do_reader_mode(mut state, a.rcx)
+            .Some(0u64)
+        }
+        1u32 => .Some(i32_to_rax(add_mru_data(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        2u32 => .Some(i32_to_rax(add_mru_string_a(mut state, a.rcx, a.rdx)))
+        3u32 => .Some(i32_to_rax(add_mru_string_w(mut state, a.rcx, a.rdx)))
+        4u32 => .Some(comctl_alloc(mut state, low_u32(a.rcx)))
+        5u32 => .Some(create_mru_list(mut state, a.rcx))
+        6u32 => .Some(create_mru_list(mut state, a.rcx))
+        7u32 => .Some(create_mru_list(mut state, a.rcx))
+        8u32 => .Some(create_mru_list(mut state, a.rcx))
+        9u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            .Some(create_mapped_bitmap(a.rcx, a.rdx, low_u32(a.r8), a.r9, low_i32(s4)))
+        }
+        10u32 => .Some(create_property_sheet_page_a(mut state, a.rcx))
+        11u32 => .Some(create_property_sheet_page_w(mut state, a.rcx))
+        12u32 => .Some(create_status_window_a(mut state, low_i32(a.rcx), a.rdx, a.r8, low_u32(a.r9)))
+        13u32 => .Some(create_status_window_w(state, low_i32(a.rcx), a.rdx, a.r8, low_u32(a.r9)))
+        14u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(0u64) }
+            .Some(create_toolbar(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_i32(a.r9), s4, low_u32(s5), s6, low_i32(s7)))
+        }
+        15u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg_or_zero(a, 8u64) else { return .Some(0u64) }
+            let .Some(s9) = sarg_or_zero(a, 9u64) else { return .Some(0u64) }
+            let .Some(s10) = sarg_or_zero(a, 10u64) else { return .Some(0u64) }
+            let .Some(s11) = sarg_or_zero(a, 11u64) else { return .Some(0u64) }
+            let .Some(s12) = sarg_or_zero(a, 12u64) else { return .Some(0u64) }
+            .Some(create_toolbar_ex(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_i32(a.r9), s4, s5, s6, low_i32(s7), low_i32(s8), low_i32(s9), low_i32(s10), low_i32(s11), low_u32(s12)))
+        }
+        16u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg_or_zero(a, 8u64) else { return .Some(0u64) }
+            let .Some(s9) = sarg_or_zero(a, 9u64) else { return .Some(0u64) }
+            let .Some(s10) = sarg_or_zero(a, 10u64) else { return .Some(0u64) }
+            let .Some(s11) = sarg_or_zero(a, 11u64) else { return .Some(0u64) }
+            .Some(create_up_down_control(mut state, low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), low_i32(s4), s5, low_i32(s6), s7, s8, low_i32(s9), low_i32(s10), low_i32(s11)))
+        }
+        17u32 => .Some(dpa_clone(mut state, a.rcx, a.rdx))
+        18u32 => .Some(dpa_create(mut state, low_i32(a.rcx)))
+        19u32 => .Some(dpa_create_ex(mut state, low_i32(a.rcx), a.rdx))
+        20u32 => .Some(i32_to_rax(dpa_delete_all_ptrs(mut state, a.rcx)))
+        21u32 => .Some(dpa_delete_ptr(mut state, a.rcx, low_i32(a.rdx)))
+        22u32 => .Some(i32_to_rax(dpa_destroy(mut state, a.rcx)))
+        23u32 => {
+            dpa_destroy_callback(mut state, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        24u32 => {
+            dpa_enum_callback(state, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        25u32 => .Some(dpa_get_ptr(state, a.rcx, a.rdx.cast_signed()))
+        26u32 => .Some(i32_to_rax(dpa_get_ptr_index(state, a.rcx, a.rdx)))
+        27u32 => .Some(dpa_get_size(state, a.rcx))
+        28u32 => .Some(i32_to_rax(dpa_grow(mut state, a.rcx, low_i32(a.rdx))))
+        29u32 => .Some(i32_to_rax(dpa_insert_ptr(mut state, a.rcx, low_i32(a.rdx), a.r8)))
+        30u32 => .Some(i32_to_rax(dpa_load_stream(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        31u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(dpa_merge(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, s5)))
+        }
+        32u32 => .Some(i32_to_rax(dpa_save_stream(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        33u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(i32_to_rax(-1)) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(i32_to_rax(-1)) }
+            .Some(i32_to_rax(dpa_search(state, a.rcx, a.rdx, low_i32(a.r8), a.r9, s4, low_u32(s5))))
+        }
+        34u32 => .Some(i32_to_rax(dpa_set_ptr(mut state, a.rcx, low_i32(a.rdx), a.r8)))
+        35u32 => .Some(i32_to_rax(dpa_sort(mut state, a.rcx, a.rdx, a.r8)))
+        36u32 => .Some(dsa_clone(mut state, a.rcx))
+        37u32 => .Some(dsa_create(mut state, low_i32(a.rcx), low_i32(a.rdx)))
+        38u32 => .Some(i32_to_rax(dsa_delete_all_items(mut state, a.rcx)))
+        39u32 => .Some(i32_to_rax(dsa_delete_item(mut state, a.rcx, low_i32(a.rdx))))
+        40u32 => .Some(i32_to_rax(dsa_destroy(mut state, a.rcx)))
+        41u32 => {
+            dsa_destroy_callback(mut state, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        42u32 => {
+            dsa_enum_callback(state, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        43u32 => .Some(i32_to_rax(dsa_get_item(state, a.rcx, low_i32(a.rdx), a.r8)))
+        44u32 => .Some(dsa_get_item_ptr(state, a.rcx, low_i32(a.rdx)))
+        45u32 => .Some(dsa_get_size(state, a.rcx))
+        46u32 => .Some(i32_to_rax(dsa_insert_item(mut state, a.rcx, low_i32(a.rdx), a.r8)))
+        47u32 => .Some(i32_to_rax(dsa_set_item(mut state, a.rcx, low_i32(a.rdx), a.r8)))
+        48u32 => .Some(def_subclass_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        49u32 => .Some(i32_to_rax(del_mru_string(mut state, a.rcx, low_i32(a.rdx))))
+        50u32 => .Some(i32_to_rax(destroy_property_sheet_page(mut state, a.rcx)))
+        51u32 => .Some(i32_to_rax(dll_get_version_v6(a.rcx)))
+        52u32 => .Some(i32_to_rax(dll_install(low_i32(a.rcx), a.rdx)))
+        53u32 => {
+            draw_insert(mut state, a.rcx, a.rdx, low_i32(a.r8))
+            .Some(0u64)
+        }
+        54u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg_or_zero(a, 8u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(draw_shadow_text(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(s4), low_u32(s5), low_u32(s6), low_i32(s7), low_i32(s8))))
+        }
+        55u32 => {
+            draw_status_text_a(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9))
+            .Some(0u64)
+        }
+        56u32 => {
+            draw_status_text_w(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9))
+            .Some(0u64)
+        }
+        57u32 => .Some(i32_to_rax(enum_mru_list_a(state, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9))))
+        58u32 => .Some(i32_to_rax(enum_mru_list_w(state, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9))))
+        59u32 => .Some(i32_to_rax(find_mru_data(state, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        60u32 => .Some(i32_to_rax(find_mru_string_a(state, a.rcx, a.rdx, a.r8)))
+        61u32 => .Some(i32_to_rax(find_mru_string_w(state, a.rcx, a.rdx, a.r8)))
+        62u32 => .Some(i32_to_rax(flat_sb_enable_scroll_bar(mut state, a.rcx, low_i32(a.rdx), low_u32(a.r8))))
+        63u32 => .Some(i32_to_rax(flat_sb_get_scroll_info(state, a.rcx, low_i32(a.rdx), a.r8)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_1(
+    mut state: Comctl32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    match id {
+        64u32 => .Some(i32_to_rax(flat_sb_get_scroll_pos(state, a.rcx, low_i32(a.rdx))))
+        65u32 => .Some(i32_to_rax(flat_sb_get_scroll_prop(state, a.rcx, low_i32(a.rdx), a.r8)))
+        66u32 => .Some(i32_to_rax(flat_sb_get_scroll_range(state, a.rcx, low_i32(a.rdx), a.r8, a.r9)))
+        67u32 => .Some(i32_to_rax(flat_sb_set_scroll_info(mut state, a.rcx, low_i32(a.rdx), a.r8, low_i32(a.r9))))
+        68u32 => .Some(i32_to_rax(flat_sb_set_scroll_pos(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))))
+        69u32 => .Some(i32_to_rax(flat_sb_set_scroll_prop(mut state, a.rcx, low_u32(a.rdx), a.r8.cast_signed(), low_i32(a.r9))))
+        70u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(flat_sb_set_scroll_range(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), low_i32(s4))))
+        }
+        71u32 => .Some(i32_to_rax(flat_sb_show_scroll_bar(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8))))
+        72u32 => .Some(i32_to_rax(comctl_free(mut state, a.rcx)))
+        73u32 => .Some(i32_to_rax(free_mru_list(mut state, a.rcx)))
+        74u32 => {
+            get_effective_client_rect(mut state, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        75u32 => .Some(get_mui_language_v6(state).to_u64())
+        76u32 => .Some(comctl_get_size(state, a.rcx).to_u64())
+        77u32 => .Some(i32_to_rax(get_window_subclass(state, a.rcx, a.rdx, a.r8, a.r9)))
+        78u32 => .Some(i32_to_rax(himagelist_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+        79u32 => .Some(i32_to_rax(image_list_add(mut state, a.rcx, a.rdx, a.r8)))
+        80u32 => .Some(i32_to_rax(image_list_add_icon(mut state, a.rcx, a.rdx)))
+        81u32 => .Some(i32_to_rax(image_list_add_masked(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        82u32 => .Some(i32_to_rax(image_list_begin_drag(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))))
+        83u32 => .Some(i32_to_rax(image_list_co_create_instance(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        84u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(image_list_copy(mut state, a.rcx, low_i32(a.rdx), a.r8, low_i32(a.r9), low_u32(s4))))
+        }
+        85u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            .Some(image_list_create(mut state, low_i32(a.rcx), low_i32(a.rdx), low_u32(a.r8), low_i32(a.r9), low_i32(s4)))
+        }
+        86u32 => .Some(i32_to_rax(image_list_destroy(mut state, a.rcx)))
+        87u32 => .Some(i32_to_rax(image_list_drag_enter(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8))))
+        88u32 => .Some(i32_to_rax(image_list_drag_leave(mut state, a.rcx)))
+        89u32 => .Some(i32_to_rax(image_list_drag_move(mut state, low_i32(a.rcx), low_i32(a.rdx))))
+        90u32 => .Some(i32_to_rax(image_list_drag_show_nolock(mut state, low_i32(a.rcx))))
+        91u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(image_list_draw(mut state, a.rcx, low_i32(a.rdx), a.r8, low_i32(a.r9), low_i32(s4), low_u32(s5))))
+        }
+        92u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg_or_zero(a, 8u64) else { return .Some(0u64) }
+            let .Some(s9) = sarg_or_zero(a, 9u64) else { return .Some(0u64) }
+            .Some(i32_to_rax(image_list_draw_ex(mut state, a.rcx, low_i32(a.rdx), a.r8, low_i32(a.r9), low_i32(s4), low_i32(s5), low_i32(s6), low_u32(s7), low_u32(s8), low_u32(s9))))
+        }
+        93u32 => .Some(i32_to_rax(image_list_draw_indirect(mut state, a.rcx)))
+        94u32 => .Some(image_list_duplicate(mut state, a.rcx))
+        95u32 => {
+            image_list_end_drag(mut state)
+            .Some(0u64)
+        }
+        96u32 => .Some(image_list_get_bk_color(state, a.rcx).to_u64())
+        97u32 => .Some(image_list_get_drag_image(state, a.rcx, a.rdx))
+        98u32 => .Some(image_list_get_flags(state, a.rcx).to_u64())
+        99u32 => .Some(image_list_get_icon(mut state, a.rcx, low_i32(a.rdx), low_u32(a.r8)))
+        100u32 => .Some(i32_to_rax(image_list_get_icon_size(state, a.rcx, a.rdx, a.r8)))
+        101u32 => .Some(i32_to_rax(image_list_get_image_count(state, a.rcx)))
+        102u32 => .Some(i32_to_rax(image_list_get_image_info(state, a.rcx, low_i32(a.rdx), a.r8)))
+        103u32 => .Some(i32_to_rax(image_list_get_image_rect(state, a.rcx, low_i32(a.rdx), a.r8)))
+        104u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            .Some(image_list_load_image_a(mut state, a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9), low_u32(s4), low_u32(s5), low_u32(s6)))
+        }
+        105u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(0u64) }
+            .Some(image_list_load_image_w(mut state, a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9), low_u32(s4), low_u32(s5), low_u32(s6)))
+        }
+        106u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(0u64) }
+            .Some(image_list_merge(mut state, a.rcx, low_i32(a.rdx), a.r8, low_i32(a.r9), low_i32(s4), low_i32(s5)))
+        }
+        107u32 => .Some(image_list_read(mut state, a.rcx))
+        108u32 => .Some(i32_to_rax(image_list_remove(mut state, a.rcx, low_i32(a.rdx))))
+        109u32 => .Some(i32_to_rax(image_list_replace(mut state, a.rcx, low_i32(a.rdx), a.r8, a.r9)))
+        110u32 => .Some(i32_to_rax(image_list_replace_icon(mut state, a.rcx, low_i32(a.rdx), a.r8)))
+        111u32 => .Some(image_list_set_bk_color(mut state, a.rcx, low_u32(a.rdx)).to_u64())
+        112u32 => .Some(image_list_set_color_table(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), a.r9).to_u64())
+        113u32 => .Some(i32_to_rax(image_list_set_drag_cursor_image(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))))
+        114u32 => .Some(i32_to_rax(image_list_set_filter(a.rcx, low_i32(a.rdx), low_u32(a.r8))))
+        115u32 => .Some(i32_to_rax(image_list_set_flags(mut state, a.rcx, low_u32(a.rdx))))
+        116u32 => .Some(i32_to_rax(image_list_set_icon_size(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8))))
+        117u32 => .Some(i32_to_rax(image_list_set_image_count(mut state, a.rcx, low_u32(a.rdx))))
+        118u32 => .Some(i32_to_rax(image_list_set_overlay_image(mut state, a.rcx, low_i32(a.rdx), low_i32(a.r8))))
+        119u32 => .Some(i32_to_rax(image_list_write(mut state, a.rcx, a.rdx)))
+        120u32 => .Some(i32_to_rax(image_list_write_ex(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        121u32 => {
+            init_common_controls_v6(state)
+            .Some(0u64)
+        }
+        122u32 => .Some(i32_to_rax(init_common_controls_ex_v6(state, a.rcx)))
+        123u32 => {
+            init_mui_language_v6(mut state, low_u16(a.rcx))
+            .Some(0u64)
+        }
+        124u32 => .Some(i32_to_rax(initialize_flat_sb(mut state, a.rcx)))
+        125u32 => .Some(i32_to_rax(intl_str_eq_worker_a(low_i32(a.rcx), a.rdx, a.r8, low_i32(a.r9))))
+        126u32 => .Some(i32_to_rax(intl_str_eq_worker_w(low_i32(a.rcx), a.rdx, a.r8, low_i32(a.r9))))
+        127u32 => .Some(i32_to_rax(lb_item_from_pt(mut state, a.rcx, a.rdx, low_i32(a.r8))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_2(
+    mut state: Comctl32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    match id {
+        128u32 => .Some(i32_to_rax(load_icon_metric(a.rcx, a.rdx, low_i32(a.r8), a.r9)))
+        129u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(load_icon_with_scale_down(a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9), s4)))
+        }
+        130u32 => .Some(i32_to_rax(make_drag_list(mut state, a.rcx)))
+        131u32 => {
+            if sarg_or_zero(a, 4u64) is .Some(s4) && sarg_or_zero(a, 5u64) is .Some(s5) && sarg_or_zero(a, 6u64) is .Some(s6) {
+                menu_help(mut state, low_u32(a.rcx), a.rdx, a.r8, a.r9, s4, s5, s6)
+            }
+            .Some(0u64)
+        }
+        132u32 => .Some(i32_to_rax(mirror_icon(a.rcx, a.rdx)))
+        133u32 => .Some(i64_to_rax(property_sheet_a(mut state, a.rcx)))
+        134u32 => .Some(i64_to_rax(property_sheet_w(mut state, a.rcx)))
+        135u32 => .Some(comctl_realloc(mut state, a.rcx, low_u32(a.rdx)))
+        136u32 => .Some(i32_to_rax(register_class_name_w_v6(state, a.rcx)))
+        137u32 => .Some(i32_to_rax(remove_window_subclass(mut state, a.rcx, a.rdx, a.r8)))
+        138u32 => .Some(send_notify(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        139u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(0u64) }
+            .Some(send_notify_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(s4)))
+        }
+        140u32 => .Some(set_path_word_break_proc(state, a.rcx, low_i32(a.rdx)))
+        141u32 => .Some(i32_to_rax(set_window_subclass(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        142u32 => .Some(i32_to_rax(show_hide_menu_ctl(a.rcx, a.rdx, a.r8)))
+        143u32 => .Some(i32_to_rax(smooth_scroll_window(mut state, a.rcx)))
+        144u32 => .Some(i32_to_rax(str_cspn_a(a.rcx, a.rdx, false)))
+        145u32 => .Some(i32_to_rax(str_cspn_a(a.rcx, a.rdx, true)))
+        146u32 => .Some(i32_to_rax(str_cspn_w(a.rcx, a.rdx, true)))
+        147u32 => .Some(i32_to_rax(str_cspn_w(a.rcx, a.rdx, false)))
+        148u32 => .Some(str_chr_a(a.rcx, low_u8(a.rdx), false))
+        149u32 => .Some(str_chr_a(a.rcx, low_u8(a.rdx), true))
+        150u32 => .Some(str_chr_iw(a.rcx, low_u16(a.rdx)))
+        151u32 => .Some(str_chr_w(a.rcx, low_u16(a.rdx)))
+        152u32 => .Some(i32_to_rax(str_cmp_n_a(a.rcx, a.rdx, low_i32(a.r8), false)))
+        153u32 => .Some(i32_to_rax(str_cmp_n_a(a.rcx, a.rdx, low_i32(a.r8), true)))
+        154u32 => .Some(i32_to_rax(str_cmp_n_w(a.rcx, a.rdx, low_i32(a.r8), true)))
+        155u32 => .Some(i32_to_rax(str_cmp_n_w(a.rcx, a.rdx, low_i32(a.r8), false)))
+        156u32 => .Some(str_rchr_a(a.rcx, a.rdx, low_u8(a.r8), false))
+        157u32 => .Some(str_rchr_a(a.rcx, a.rdx, low_u8(a.r8), true))
+        158u32 => .Some(str_rchr_w(a.rcx, a.rdx, low_u16(a.r8), true))
+        159u32 => .Some(str_rchr_w(a.rcx, a.rdx, low_u16(a.r8), false))
+        160u32 => .Some(str_rstr_ia(a.rcx, a.rdx, a.r8))
+        161u32 => .Some(str_rstr_iw(a.rcx, a.rdx, a.r8))
+        162u32 => .Some(str_str_a(a.rcx, a.rdx, false))
+        163u32 => .Some(str_str_a(a.rcx, a.rdx, true))
+        164u32 => .Some(str_str_w(a.rcx, a.rdx, true))
+        165u32 => .Some(str_str_w(a.rcx, a.rdx, false))
+        166u32 => .Some(i32_to_rax(str_to_int_a(a.rcx)))
+        167u32 => .Some(i32_to_rax(str_to_int_w(a.rcx)))
+        168u32 => .Some(i32_to_rax(str_get_ptr_a(a.rcx, a.rdx, low_i32(a.r8))))
+        169u32 => .Some(i32_to_rax(str_get_ptr_w(a.rcx, a.rdx, low_i32(a.r8))))
+        170u32 => .Some(i32_to_rax(str_set_ptr_a(mut state, a.rcx, a.rdx)))
+        171u32 => .Some(i32_to_rax(str_set_ptr_w(mut state, a.rcx, a.rdx)))
+        172u32 => {
+            let .Some(s4) = sarg_or_zero(a, 4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s5) = sarg_or_zero(a, 5u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s6) = sarg_or_zero(a, 6u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(s7) = sarg_or_zero(a, 7u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(task_dialog(mut state, a.rcx, a.rdx, a.r8, a.r9, s4, low_u32(s5), s6, s7)))
+        }
+        173u32 => .Some(i32_to_rax(task_dialog_indirect(a.rcx, a.rdx, a.r8, a.r9)))
+        174u32 => .Some(i32_to_rax(uninitialize_flat_sb(mut state, a.rcx)))
+        175u32 => .Some(i32_to_rax(track_mouse_event(mut state, a.rcx)))
+        176u32 => {
+            init_mui_language_v5(mut state, low_u16(a.rcx))
+            .Some(0u64)
+        }
+        177u32 => .Some(get_mui_language_v5(state).to_u64())
+        178u32 => .Some(i32_to_rax(register_class_name_w_v5(state, a.rcx)))
+        179u32 => {
+            init_common_controls_v5(state)
+            .Some(0u64)
+        }
+        180u32 => .Some(i32_to_rax(init_common_controls_ex_v5(state, a.rcx)))
+        181u32 => .Some(i32_to_rax(dll_get_version_v5(a.rcx)))
+        _ => .None
+    }
+}
+
+/// Dispatch an internal callback slot (`0..7`).
+pub fn dispatch_internal_cb(
+    mut state: Comctl32ExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    match slot {
+        CB_SLOT_COMMON_WNDPROC => .Some(Comctl32ExtHost.def_window_proc_w(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        CB_SLOT_PATH_WORD_BREAK => .Some(i32_to_rax(path_word_break_proc(a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9))))
+        CB_SLOT_DRAG_PROC => .Some(drag_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64) ?? 0u64))
+        CB_SLOT_CONTROL_PROC => .Some(control_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64) ?? 0u64))
+        CB_SLOT_TAB_WNDPROC => .Some(tab_ctrl_wndproc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        CB_SLOT_SHEET_DLGPROC => .Some(sheet_dialog_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        CB_SLOT_SUBCLASS_MASTER => .Some(dispatch_subclass_message(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        _ => .None
+    }
+}
+
+/// Dispatch a public export slot `id` (`0..EXPORT_COUNT`) with `Comctl32ExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Comctl32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if id < 64u32 { return dispatch_range_0(mut state, id, a) }
+    if id < 128u32 { return dispatch_range_1(mut state, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_range_2(mut state, id, a) }
+    .None
+}
+
+/// Dispatch any synthetic VA (export, `IImageList` COM slot, or internal
+/// callback slot) relative to `(base, stride)` using `Comctl32ExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Comctl32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if com_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_iml_com_slot(mut state, slot, a)
+    }
+    if internal_cb_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_internal_cb(mut state, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a default-band synthetic VA using `Comctl32ExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: Comctl32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the fail-closed
+/// default `Comctl32ExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: Comctl32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Comctl32ExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using the fail-closed default
+/// `Comctl32ExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Comctl32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with `Comctl32ExtHost`.
+pub fn dispatch_token_with_host(
+    mut state: Comctl32ExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with the fail-closed default `Comctl32ExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Comctl32ExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

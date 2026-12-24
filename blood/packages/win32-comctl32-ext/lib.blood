@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/comctl32.rs and comctl32_v6.rs:
+// Based on Wine 12.0-rc2 dlls/comctl32/ and dlls/comctl32_v6/ (LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 and 2000 Eric Kohl,
+// 2014-2015 Michael Müller, 2025 Alexandre Julliard, and the Wine project authors.
+
+/// Shared constants, `Win64Args`, `Comctl32ExtHost` service (default fail-closed
+/// `.Unavailable`), caller-owned `Comctl32ExtState`, `GuestHeap` scratch helpers,
+/// overflow-checked unaligned-safe (`align 1`) guest memory accessors, and COM
+/// vtable invocation helpers for `win32_comctl32_ext`.
+namespace win32_comctl32_ext
+
+/// Package ABI contract version for `win32_comctl32_ext`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module names owned by this package.
+pub const DLL_COMCTL32: str = "comctl32.dll"
+pub const DLL_COMCTL32_V6: str = "comctl32_v6.dll"
+
+/// Default synthetic dispatch base (`16 MiB` reserved Wave W2 band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0200_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_0300_0000u64
+
+/// Internal `IImageList` / `IImageList2` COM vtable token range (`44` slots).
+pub const COM_IML_SLOT_COUNT: u64 = 44u64
+pub const COM_IML_BASE_OFFSET: u64 = 0x1000u64
+pub const COM_IML_BASE: u64 = DISPATCH_BASE + COM_IML_BASE_OFFSET
+pub const COM_IML_END: u64 = COM_IML_BASE + (COM_IML_SLOT_COUNT * DISPATCH_STRIDE)
+
+/// Internal host callback / wndproc / dlgproc token range (`7` slots).
+pub const INTERNAL_CB_COUNT: u64 = 7u64
+pub const INTERNAL_CB_BASE_OFFSET: u64 = 0x2000u64
+pub const INTERNAL_CB_BASE: u64 = DISPATCH_BASE + INTERNAL_CB_BASE_OFFSET
+pub const INTERNAL_CB_END: u64 = INTERNAL_CB_BASE + (INTERNAL_CB_COUNT * DISPATCH_STRIDE)
+
+pub const CB_SLOT_COMMON_WNDPROC: u32 = 0u32
+pub const CB_SLOT_PATH_WORD_BREAK: u32 = 1u32
+pub const CB_SLOT_DRAG_PROC: u32 = 2u32
+pub const CB_SLOT_CONTROL_PROC: u32 = 3u32
+pub const CB_SLOT_TAB_WNDPROC: u32 = 4u32
+pub const CB_SLOT_SHEET_DLGPROC: u32 = 5u32
+pub const CB_SLOT_SUBCLASS_MASTER: u32 = 6u32
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Disjoint top-byte handle tags (exclusive top byte `0xC2`, distinct 32-bit
+/// ASCII sub-prefixes `"MRU"` and `"PSP"`).
+pub const MRU_HANDLE_TAG: u64 = 0xC24D_0000_0000_0000u64
+pub const PROPPAGE_HANDLE_TAG: u64 = 0xC250_0000_0000_0000u64
+priv const HANDLE_PREFIX_MASK: u64 = 0xFFFF_0000_0000_0000u64
+priv const HANDLE_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+// Shared Win32 booleans, HRESULTs, and error codes.
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90
+
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+pub const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND
+
+pub const MAX_ALLOC_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_STR_SCAN: u64 = 1024u64 * 1024u64
+
+pub const CLR_NONE: u32 = 0xFFFF_FFFFu32
+pub const CLR_DEFAULT: u32 = 0xFF00_0000u32
+pub const ILC_MASK: u32 = 0x0000_0001u32
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+pub const SRCAND: u32 = 0x0088_00C6u32
+
+// Window messages and styles shared across control modules.
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_CANCELMODE: u32 = 0x001Fu32
+pub const WM_NOTIFY: u32 = 0x004Eu32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_GETDLGCODE: u32 = 0x0087u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_MENUSELECT: u32 = 0x011Fu32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONDOWN: u32 = 0x0201u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_RBUTTONDOWN: u32 = 0x0204u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+pub const WM_MBUTTONDOWN: u32 = 0x0207u32
+pub const WM_MBUTTONUP: u32 = 0x0208u32
+pub const WM_MOUSEWHEEL: u32 = 0x020Au32
+pub const WM_CAPTURECHANGED: u32 = 0x0215u32
+pub const WM_USER: u32 = 0x0400u32
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_GROUP: u32 = 0x0002_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_CONTROLPARENT: u32 = 0x0001_0000u32
+
+pub const GWL_STYLE: i32 = -16
+pub const GWLP_WNDPROC: i32 = -4
+pub const DWLP_MSGRESULT: i32 = 0
+
+pub const SW_HIDE: i32 = 0
+pub const SW_SHOW: i32 = 5
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+pub const SWP_HIDEWINDOW: u32 = 0x0080u32
+pub const PM_REMOVE: u32 = 0x0001u32
+
+/// Errors returned by `register_exports_at` / `register_v5_overrides_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Win32 `RECT` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0
+}
+
+/// Parameter record for `Comctl32ExtHost.create_window_ex_w`.
+@derive(Copy, Default, Eq, Show)
+pub struct CreateWindowArgs {
+    pub ex_style: u32 = 0
+    pub text_va: u64 = 0
+    pub style: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub parent: u64 = 0
+    pub menu_or_id: u64 = 0
+    pub hinst: u64 = 0
+    pub param: u64 = 0
+}
+
+/// Parameter record for `Comctl32ExtHost.bit_blt` and `gdi_alpha_blend`.
+@derive(Copy, Default, Eq, Show)
+pub struct BlitArgs {
+    pub dst: u64 = 0
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub src: u64 = 0
+    pub sx: i32 = 0
+    pub sy: i32 = 0
+    pub rop_or_bf: u32 = 0
+}
+
+/// Parameter record for `Comctl32ExtHost.get_di_bits` / `set_di_bits`.
+@derive(Copy, Default, Eq, Show)
+pub struct DiBitsArgs {
+    pub hdc: u64 = 0
+    pub hbm: u64 = 0
+    pub start: u32 = 0
+    pub lines: u32 = 0
+    pub bits_va: u64 = 0
+    pub bmi_va: u64 = 0
+    pub usage: u32 = 0
+}
+
+/// Optional host hook decoupling `win32_comctl32_ext` from `port-runner`,
+/// `user32`, `gdi32`, `kernel32`, and guest callback execution.
+///
+/// Defaults to `Comctl32ExtHost.Unavailable`, which fails closed honestly.
+pub service Comctl32ExtHost default Comctl32ExtHost.Unavailable {
+    // Guest callbacks, heap & probing
+    fn can_invoke_guest() -> bool
+    fn is_valid_callback(va: u64) -> bool
+    fn is_valid_dialog_proc(va: u64) -> bool
+    fn call_guest(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+    fn is_readable(addr: u64, len: u64) -> bool
+    fn is_writable(addr: u64, len: u64) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    fn heap_alloc(h_heap: u64, flags: u32, size: u64) -> u64
+    fn heap_free(h_heap: u64, flags: u32, ptr: u64) -> bool
+    fn get_tick_count() -> u32
+    fn get_locale_thousand_sep() -> Option<u16>
+    fn register_native_va(va: u64)
+
+    // user32 / windowing / icons / dialogs
+    fn register_class_w(style: u32, wndproc: u64, cls_extra: i32, wnd_extra: i32, name: str) -> u16
+    fn class_exists(name: str) -> bool
+    fn create_window_ex_w(class_name: str, args: CreateWindowArgs) -> u64
+    fn destroy_window(hwnd: u64) -> bool
+    fn is_window(hwnd: u64) -> bool
+    fn get_desktop_window() -> u64
+    fn get_parent(hwnd: u64) -> u64
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn get_dlg_ctrl_id(hwnd: u64) -> i32
+    fn get_window_thread_id(hwnd: u64) -> u32
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, value: i64) -> i64
+    fn get_window_rect(hwnd: u64, rect_va: u64) -> bool
+    fn get_client_rect(hwnd: u64, rect_va: u64) -> bool
+    fn map_window_points(from: u64, to: u64, pts_va: u64, count: u32) -> i32
+    fn screen_to_client(hwnd: u64, pt_va: u64) -> bool
+    fn client_to_screen(hwnd: u64, pt_va: u64) -> bool
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool
+    fn show_window(hwnd: u64, cmd: i32) -> bool
+    fn enable_window(hwnd: u64, enable: bool) -> bool
+    fn invalidate_rect(hwnd: u64, rect_va: u64, erase: bool) -> bool
+    fn redraw_window(hwnd: u64, rect_va: u64, hrgn: u64, flags: u32) -> bool
+    fn get_window_text_w(hwnd: u64, buf_va: u64, max_count: i32) -> i32
+    fn set_window_text_w(hwnd: u64, text_va: u64) -> bool
+    fn get_class_name_w(hwnd: u64) -> Option<str>
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool
+    fn peek_message_w(msg_va: u64, hwnd: u64, min_msg: u32, max_msg: u32, remove: u32) -> bool
+    fn translate_message(msg_va: u64) -> bool
+    fn dispatch_message_w(msg_va: u64) -> u64
+    fn post_quit_message(exit_code: i32)
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn register_window_message_w(name: str) -> u32
+    fn set_timer(hwnd: u64, id: u64, elapse: u32) -> u64
+    fn kill_timer(hwnd: u64, id: u64) -> bool
+    fn set_capture(hwnd: u64) -> u64
+    fn get_capture() -> u64
+    fn release_capture() -> bool
+    fn set_focus(hwnd: u64) -> u64
+    fn get_cursor_pos(pt_va: u64) -> bool
+    fn get_menu_state(hmenu: u64, id: u32, flags: u32) -> u32
+    fn check_menu_item(hmenu: u64, id: u32, check: u32) -> u32
+    fn get_sys_color(index: i32) -> u32
+    fn get_system_metrics(index: i32) -> i32
+    fn draw_text_w(hdc: u64, text_va: u64, cch: i32, rect_va: u64, flags: u32) -> i32
+    fn load_string_w(hinst: u64, id: u32, buf_va: u64, max_chars: i32) -> i32
+    fn load_cursor_w(hinst: u64, name_va: u64) -> u64
+    fn set_cursor(hcur: u64) -> u64
+    fn load_bitmap_w(hinst: u64, name_va: u64) -> u64
+    fn load_image_w(hinst: u64, name_va: u64, img_type: u32, cx: i32, cy: i32, flags: u32) -> u64
+    fn get_icon_info(hicon: u64, info_va: u64) -> bool
+    fn create_icon_indirect(info_va: u64) -> u64
+    fn destroy_icon(hicon: u64) -> bool
+    fn destroy_cursor(hcur: u64) -> bool
+    fn mirror_icon(hicon: u64) -> Option<u64>
+    fn get_module_handle_w(name: str) -> u64
+    fn get_dc(hwnd: u64) -> u64
+    fn get_window_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64) -> i32
+    fn read_disk_file_bytes(path_w_va: u64, max_bytes: u64) -> Option<Vec<u8>>
+    fn find_load_resource(hinst: u64, name_va: u64, res_type: u32, unicode: bool) -> Option<(u64, u64)>
+    fn is_interactive() -> bool
+    fn has_modal_driver() -> bool
+    fn dialog_box_indirect_param(hinst: u64, tmpl_va: u64, parent: u64, dlg_proc: u64, init_param: u64, unicode: bool) -> i64
+    fn create_dialog_indirect_param(hinst: u64, tmpl_va: u64, parent: u64, dlg_proc: u64, init_param: u64, unicode: bool) -> u64
+    fn end_dialog(hwnd: u64, result: i64) -> bool
+    fn map_dialog_rect(hwnd: u64, rect_va: u64) -> bool
+    fn track_mouse_event(tme_va: u64) -> Option<bool>
+    fn present_task_dialog_indirect(cfg_va: u64, pn_btn: u64, pn_radio: u64, pf_ver: u64) -> Option<i32>
+
+    // gdi32
+    fn get_object_type(hobj: u64) -> u32
+    fn get_object_w(hobj: u64, size: i32, buf_va: u64) -> i32
+    fn create_compatible_dc(hdc: u64) -> u64
+    fn delete_dc(hdc: u64) -> bool
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64
+    fn create_bitmap(cx: i32, cy: i32, planes: u32, bpp: u32, bits_va: u64) -> u64
+    fn delete_object(hobj: u64) -> bool
+    fn select_object(hdc: u64, hobj: u64) -> u64
+    fn get_current_object(hdc: u64, obj_type: u32) -> u64
+    fn get_bitmap_bits(hbm: u64, count: i32, bits_va: u64) -> i32
+    fn set_bitmap_bits(hbm: u64, count: u32, bits_va: u64) -> i32
+    fn get_di_bits(args: DiBitsArgs) -> i32
+    fn set_di_bits(args: DiBitsArgs) -> i32
+    fn bit_blt(args: BlitArgs) -> bool
+    fn gdi_alpha_blend(args: BlitArgs) -> bool
+    fn set_bk_mode(hdc: u64, mode: i32) -> i32
+    fn get_text_color(hdc: u64) -> u32
+    fn set_text_color(hdc: u64, color: u32) -> u32
+    fn set_pixel(hdc: u64, x: i32, y: i32, color: u32) -> u32
+}
+
+/// Fail-closed default `Comctl32ExtHost` implementation.
+pub layer Comctl32ExtHost.Unavailable: Comctl32ExtHost {
+    fn can_invoke_guest() -> bool { false }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn is_valid_dialog_proc(_va: u64) -> bool { false }
+    fn call_guest(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn heap_alloc(_h_heap: u64, _flags: u32, _size: u64) -> u64 { 0u64 }
+    fn heap_free(_h_heap: u64, _flags: u32, _ptr: u64) -> bool { false }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn get_locale_thousand_sep() -> Option<u16> { .None }
+    fn register_native_va(_va: u64) {}
+
+    fn register_class_w(_style: u32, _wndproc: u64, _cls_extra: i32, _wnd_extra: i32, _name: str) -> u16 { 0u16 }
+    fn class_exists(_name: str) -> bool { false }
+    fn create_window_ex_w(_class_name: str, _args: CreateWindowArgs) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn get_dlg_ctrl_id(_hwnd: u64) -> i32 { 0 }
+    fn get_window_thread_id(_hwnd: u64) -> u32 { 0u32 }
+    fn get_window_long_ptr_w(_hwnd: u64, _index: i32) -> i64 { 0 }
+    fn set_window_long_ptr_w(_hwnd: u64, _index: i32, _value: i64) -> i64 { 0 }
+    fn get_window_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn get_client_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn map_window_points(_from: u64, _to: u64, _pts_va: u64, _count: u32) -> i32 { 0 }
+    fn screen_to_client(_hwnd: u64, _pt_va: u64) -> bool { false }
+    fn client_to_screen(_hwnd: u64, _pt_va: u64) -> bool { false }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> bool { false }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn enable_window(_hwnd: u64, _enable: bool) -> bool { false }
+    fn invalidate_rect(_hwnd: u64, _rect_va: u64, _erase: bool) -> bool { false }
+    fn redraw_window(_hwnd: u64, _rect_va: u64, _hrgn: u64, _flags: u32) -> bool { false }
+    fn get_window_text_w(_hwnd: u64, _buf_va: u64, _max_count: i32) -> i32 { -1 }
+    fn set_window_text_w(_hwnd: u64, _text_va: u64) -> bool { false }
+    fn get_class_name_w(_hwnd: u64) -> Option<str> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+    fn peek_message_w(_msg_va: u64, _hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: u32) -> bool { false }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> u64 { 0u64 }
+    fn post_quit_message(_exit_code: i32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn set_timer(_hwnd: u64, _id: u64, _elapse: u32) -> u64 { 0u64 }
+    fn kill_timer(_hwnd: u64, _id: u64) -> bool { false }
+    fn set_capture(_hwnd: u64) -> u64 { 0u64 }
+    fn get_capture() -> u64 { 0u64 }
+    fn release_capture() -> bool { false }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_cursor_pos(_pt_va: u64) -> bool { false }
+    fn get_menu_state(_hmenu: u64, _id: u32, _flags: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn check_menu_item(_hmenu: u64, _id: u32, _check: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_system_metrics(_index: i32) -> i32 { 0 }
+    fn draw_text_w(_hdc: u64, _text_va: u64, _cch: i32, _rect_va: u64, _flags: u32) -> i32 { 0 }
+    fn load_string_w(_hinst: u64, _id: u32, _buf_va: u64, _max_chars: i32) -> i32 { 0 }
+    fn load_cursor_w(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn set_cursor(_hcur: u64) -> u64 { 0u64 }
+    fn load_bitmap_w(_hinst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn load_image_w(_hinst: u64, _name_va: u64, _img_type: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0u64 }
+    fn get_icon_info(_hicon: u64, _info_va: u64) -> bool { false }
+    fn create_icon_indirect(_info_va: u64) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) -> bool { false }
+    fn destroy_cursor(_hcur: u64) -> bool { false }
+    fn mirror_icon(_hicon: u64) -> Option<u64> { .None }
+    fn get_module_handle_w(_name: str) -> u64 { 0u64 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0 }
+    fn read_disk_file_bytes(_path_w_va: u64, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn find_load_resource(_hinst: u64, _name_va: u64, _res_type: u32, _unicode: bool) -> Option<(u64, u64)> { .None }
+    fn is_interactive() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn dialog_box_indirect_param(_hinst: u64, _tmpl_va: u64, _parent: u64, _dlg_proc: u64, _init_param: u64, _unicode: bool) -> i64 { -1 }
+    fn create_dialog_indirect_param(_hinst: u64, _tmpl_va: u64, _parent: u64, _dlg_proc: u64, _init_param: u64, _unicode: bool) -> u64 { 0u64 }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn track_mouse_event(_tme_va: u64) -> Option<bool> { .None }
+    fn present_task_dialog_indirect(_cfg_va: u64, _pn_btn: u64, _pn_radio: u64, _pf_ver: u64) -> Option<i32> { .None }
+
+    fn get_object_type(_hobj: u64) -> u32 { 0u32 }
+    fn get_object_w(_hobj: u64, _size: i32, _buf_va: u64) -> i32 { 0 }
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn delete_dc(_hdc: u64) -> bool { false }
+    fn create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 { 0u64 }
+    fn create_bitmap(_cx: i32, _cy: i32, _planes: u32, _bpp: u32, _bits_va: u64) -> u64 { 0u64 }
+    fn delete_object(_hobj: u64) -> bool { false }
+    fn select_object(_hdc: u64, _hobj: u64) -> u64 { 0u64 }
+    fn get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn get_bitmap_bits(_hbm: u64, _count: i32, _bits_va: u64) -> i32 { 0 }
+    fn set_bitmap_bits(_hbm: u64, _count: u32, _bits_va: u64) -> i32 { 0 }
+    fn get_di_bits(_args: DiBitsArgs) -> i32 { 0 }
+    fn set_di_bits(_args: DiBitsArgs) -> i32 { 0 }
+    fn bit_blt(_args: BlitArgs) -> bool { false }
+    fn gdi_alpha_blend(_args: BlitArgs) -> bool { false }
+    fn set_bk_mode(_hdc: u64, _mode: i32) -> i32 { 0 }
+    fn get_text_color(_hdc: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_text_color(_hdc: u64, _color: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_pixel(_hdc: u64, _x: i32, _y: i32, _color: u32) -> u32 { 0xFFFF_FFFFu32 }
+}
+
+/// Caller-owned, global-free state backing all `comctl32.dll` and
+/// `comctl32_v6.dll` operations in `win32_comctl32_ext`.
+/// Call `.destroy()` to unmap the lazily allocated `GuestHeap` and release all
+/// tracked records (idempotent).
+pub struct Comctl32ExtState {
+    pub mui_lang_v5: u16
+    pub mui_lang_v6: u16
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv allocs: Map<u64, u32>
+    priv dsas: Map<u64, DsaRecord>
+    priv dpas: Map<u64, DpaRecord>
+    priv iml_vtbl_va: u64
+    priv image_lists: Map<u64, ImageListRecord>
+    priv drag: Option<DragState>
+    priv next_drag_token: u64
+    priv flat_sb: Map<u64, FlatSbWindow>
+    priv mru_lists: win32_rt_base.HandleTable<MruList>
+    priv subclasses: Map<u64, SubclassHeader>
+    priv subclass_stack: Vec<SubclassFrame>
+    priv mouse_track: Map<u64, MouseTrackEntry>
+    priv mouse_track_last: u64
+    priv drag_msg: u32
+    priv drag_lists: Map<u64, DragListData>
+    priv last_scroll_tick: u32
+    priv toolbars: Map<u64, ToolbarState>
+    priv updowns: Map<u64, UpDownState>
+    priv prop_pages: win32_rt_base.HandleTable<PropSheetPageRecord>
+    priv tab_titles: Map<u64, Vec<u16>>
+    priv active_sheets: Vec<SheetSession>
+    priv next_sheet_token: u64
+    priv destroyed: bool
+}
+
+/// Construct a fresh, empty `Comctl32ExtState` (lazy guest heap, zero globals).
+pub fn Comctl32ExtState.new() -> Comctl32ExtState {
+    Comctl32ExtState {
+        mui_lang_v5: 0u16
+        mui_lang_v6: 0x0409u16
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        heaps: []
+        allocs: Map.new()
+        dsas: Map.new()
+        dpas: Map.new()
+        iml_vtbl_va: 0u64
+        image_lists: Map.new()
+        drag: .None
+        next_drag_token: 1u64
+        flat_sb: Map.new()
+        mru_lists: win32_rt_base.HandleTable.with_capacity(8u64)
+        subclasses: Map.new()
+        subclass_stack: []
+        mouse_track: Map.new()
+        mouse_track_last: 0u64
+        drag_msg: 0u32
+        drag_lists: Map.new()
+        last_scroll_tick: 0u32
+        toolbars: Map.new()
+        updowns: Map.new()
+        prop_pages: win32_rt_base.HandleTable.with_capacity(8u64)
+        tab_titles: Map.new()
+        active_sheets: []
+        next_sheet_token: 1u64
+        destroyed: false
+    }
+}
+
+/// Return `true` after `.destroy()` has completed.
+pub fn Comctl32ExtState.is_destroyed(state: Comctl32ExtState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tracked tables. Idempotent.
+pub fn Comctl32ExtState.destroy(mut state: Comctl32ExtState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.allocs.clear()
+    state.dsas.clear()
+    state.dpas.clear()
+    state.iml_vtbl_va = 0u64
+    state.image_lists.clear()
+    state.drag = .None
+    state.flat_sb.clear()
+    state.mru_lists = win32_rt_base.HandleTable.new()
+    state.subclasses.clear()
+    state.subclass_stack.clear()
+    state.mouse_track.clear()
+    state.mouse_track_last = 0u64
+    state.drag_lists.clear()
+    state.toolbars.clear()
+    state.updowns.clear()
+    state.prop_pages = win32_rt_base.HandleTable.new()
+    state.tab_titles.clear()
+    state.active_sheets.clear()
+    if state.heaps.try_pop() is .Some(heap) {
+        match try heap.destroy() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal arithmetic, handle tagging, GuestHeap, and guest memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn internal_cb_va(state: Comctl32ExtState, slot: u32) -> u64 {
+    state.dispatch_base + INTERNAL_CB_BASE_OFFSET + (slot.to_u64() * state.dispatch_stride)
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    checked_add64(base, len - 1u64).is_some()
+}
+
+priv fn default_va_accessible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_read_guest(addr: u64, len: u64) -> bool needs { Comctl32ExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    Comctl32ExtHost.is_readable(addr, len)
+}
+
+priv fn can_write_guest(addr: u64, len: u64) -> bool needs { Comctl32ExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    Comctl32ExtHost.is_writable(addr, len)
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn u16_to_i32_sext(v: u16) -> i32 {
+    let x = v.to_i32()
+    if x >= 32768 { x - 65536 } else { x }
+}
+priv fn low_i16(v: u64) -> i16 { u16_to_i32_sext(low_u16(v)).to_i16() }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn i64_to_rax(v: i64) -> u64 { v.cast_unsigned() }
+priv fn bool_to_win32(b: bool) -> i32 { if b { WIN32_TRUE } else { WIN32_FALSE } }
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 || a == 0u64 { return 0u64 }
+    ((a - 1u64) / b) + 1u64
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn abs_i32_u32(v: i32) -> u32 {
+    if v == std.i32.MIN {
+        0x8000_0000u32
+    } else if v < 0 {
+        (0 - v).cast_unsigned()
+    } else {
+        v.cast_unsigned()
+    }
+}
+
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if s < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else {
+        s.to_i32()
+    }
+}
+
+priv fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if s < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else {
+        s.to_i32()
+    }
+}
+
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() || s < std.i32.MIN.to_i64() {
+        .None
+    } else {
+        .Some(s.to_i32())
+    }
+}
+
+priv fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() - b.to_i64()
+    if s > std.i32.MAX.to_i64() || s < std.i32.MIN.to_i64() {
+        .None
+    } else {
+        .Some(s.to_i32())
+    }
+}
+
+priv fn checked_neg_i32(a: i32) -> Option<i32> {
+    if a == std.i32.MIN { .None } else { .Some(0 - a) }
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if checked_va_span(tid_va, 4u64) {
+                let tid = port_guest_mem.GuestMemSys.rd_u32(tid_va)
+                if tid != 0u32 { return tid }
+            }
+        }
+    }
+    let os_tid = low_u32(port_guest_mem.thr_self_id())
+    if os_tid == 0u32 { 1u32 } else { os_tid }
+}
+
+priv fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+priv fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if (h & HANDLE_PREFIX_MASK) != tag { return .None }
+    let raw = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) { return .None }
+    .Some(raw)
+}
+
+priv fn heap_alloc_zero(mut state: Comctl32ExtState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.heaps.is_empty() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            return 0u64
+        }
+        state.heaps.push(move h)
+    }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let .Ok(ptr) = try state.heaps[0].alloc(win32_rt_base.HEAP_ZERO_MEMORY, req) else {
+        return 0u64
+    }
+    ptr
+}
+
+priv fn heap_free_ptr(mut state: Comctl32ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.is_empty() { return }
+    match try state.heaps[0].free(ptr) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn heap_alloc_bytes(mut state: Comctl32ExtState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    let va = heap_alloc_zero(mut state, n)
+    if va != 0u64 && n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, n)
+    }
+    va
+}
+
+priv fn heap_alloc_wstr_z(mut state: Comctl32ExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    heap_alloc_bytes(mut state, raw.view_of())
+}
+
+priv fn heap_alloc_units_z(mut state: Comctl32ExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    let va = heap_alloc_zero(mut state, (n + 1u64) * 2u64)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(va + n * 2u64, 0u16)
+    va
+}
+
+priv fn rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(va)
+}
+
+priv fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(va)
+}
+
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+
+priv fn rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+}
+
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+priv fn wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va, v)
+}
+
+priv fn wr_u16(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va, v)
+}
+
+priv fn wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+
+priv fn wr_i32(va: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v.cast_unsigned())
+}
+
+priv fn wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+priv fn rd_rect(va: u64) -> Rect needs { port_guest_mem.GuestMemSys } {
+    Rect {
+        left: rd_i32(va)
+        top: rd_i32(va + 4u64)
+        right: rd_i32(va + 8u64)
+        bottom: rd_i32(va + 12u64)
+    }
+}
+
+priv fn wr_rect(va: u64, r: Rect) needs { port_guest_mem.GuestMemSys } {
+    wr_i32(va, r.left)
+    wr_i32(va + 4u64, r.top)
+    wr_i32(va + 8u64, r.right)
+    wr_i32(va + 12u64, r.bottom)
+}
+
+priv fn read_bytes_vec(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(va, mut out.view_of_mut(), len)
+    }
+    move out
+}
+
+priv fn write_bytes_slice(va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, src, n)
+    }
+}
+
+priv fn le_u16(data: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(data, off)
+}
+
+priv fn le_u32(data: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(data, off)
+}
+
+priv fn put_le16(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn put_le32(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_le64(mut dst: [u8], off: u64, v: u64) {
+    put_le32(mut dst, off, low_u32(v))
+    put_le32(mut dst, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn read_ansi_bytes_z(va: u64, max_bytes: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    if va == 0u64 { return move out }
+    let i = 0u64
+    while i < max_bytes {
+        let .Some(cur) = checked_add64(va, i) else { break }
+        let b = rd_u8(cur)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    move out
+}
+
+priv fn read_wide_units_z(va: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = []
+    if va == 0u64 { return move out }
+    let i = 0u64
+    while i < max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(cur) = checked_add64(va, off) else { break }
+        if !checked_va_span(cur, 2u64) { break }
+        let u = rd_u16(cur)
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    move out
+}
+
+priv fn read_wide_units_len(va: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    read_wide_units_z(va, max_units)
+}
+
+priv fn read_ansi_bytes_len(va: u64, max_bytes: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    read_ansi_bytes_z(va, max_bytes)
+}
+
+priv fn units_to_utf8_lossy(units: [u16]) -> str {
+    let raw = Vec.zeroed_u8(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        put_le16(mut raw.view_of_mut(), i * 2u64, units[i])
+    }
+    match (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+priv fn read_wide_str_lossy(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units = read_wide_units_z(va, max_units)
+    units_to_utf8_lossy(units.view_of())
+}
+
+priv fn read_ansi_str_lossy(va: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let bytes = read_ansi_bytes_z(va, max_bytes)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Read stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn read_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Some(slot_off) = checked_mul64(k, 8u64) else { return .None }
+    let .Some(total) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
+    let .Some(addr) = checked_add64(rsp, total) else { return .None }
+    if !checked_va_span(addr, 8u64) { return .None }
+    .Some(rd_u64(addr))
+}
+
+/// Read 0-based Win64 argument `index` (`0..=3` GPR, `4 + k` stack slot).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => read_stack_arg(a.rsp, index - 4u64)
+    }
+}
+
+/// Read a guest `GUID` as `(u64, u64)` (16 bytes LE).
+priv fn read_guid(va: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if va == 0u64 || !can_read_guest(va, 16u64) { return .None }
+    .Some((rd_u64(va), rd_u64(va + 8u64)))
+}
+
+/// Invoke a guest COM vtable slot on `obj_va` with up to 3 arguments after `this`.
+priv fn com_call_slot(
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if obj_va == 0u64 || !can_read_guest(obj_va, 8u64) { return .None }
+    let vtbl = rd_u64(obj_va)
+    if vtbl == 0u64 { return .None }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry_va) = checked_add64(vtbl, off) else { return .None }
+    if !can_read_guest(entry_va, 8u64) { return .None }
+    let fn_va = rd_u64(entry_va)
+    if fn_va == 0u64 { return .None }
+    Comctl32ExtHost.call_guest(fn_va, obj_va, a1, a2, a3, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn stream_call(
+    stream_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(raw) = com_call_slot(stream_va, slot, a1, a2, a3) else {
+        return .Err(E_NOINTERFACE)
+    }
+    let hr = low_i32(raw)
+    if hr == S_OK { .Ok(()) } else { .Err(hr) }
+}
+
+priv fn stream_read_exact(
+    mut state: Comctl32ExtState,
+    stream_va: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if len > std.u32.MAX.to_u64() { return .None }
+    let buf_va = heap_alloc_zero(mut state, len + 8u64)
+    if buf_va == 0u64 { return .None }
+    let got_va = buf_va + len
+    wr_u32(got_va, 0u32)
+    let ok = stream_call(stream_va, 3u64, buf_va, len, got_va).is_ok()
+    let got = rd_u32(got_va).to_u64()
+    let out: Option<Vec<u8>> = if ok && got == len {
+        .Some(read_bytes_vec(buf_va, len))
+    } else {
+        .None
+    }
+    heap_free_ptr(mut state, buf_va)
+    move out
+}
+
+priv fn stream_write_all(
+    mut state: Comctl32ExtState,
+    stream_va: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let len = src.len()
+    if len > std.u32.MAX.to_u64() { return false }
+    let buf_va = heap_alloc_zero(mut state, len + 8u64)
+    if buf_va == 0u64 { return false }
+    write_bytes_slice(buf_va, src)
+    let wr_va = buf_va + len
+    wr_u32(wr_va, 0u32)
+    let ok = stream_call(stream_va, 4u64, buf_va, len, wr_va).is_ok()
+    let written = rd_u32(wr_va).to_u64()
+    heap_free_ptr(mut state, buf_va)
+    ok && written == len
+}
+
+priv fn stream_position(
+    mut state: Comctl32ExtState,
+    stream_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let pos_va = heap_alloc_zero(mut state, 8u64)
+    if pos_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let res = stream_call(stream_va, 5u64, 0u64, 1u64, pos_va)
+    let pos = rd_u64(pos_va)
+    heap_free_ptr(mut state, pos_va)
+    match res {
+        .Ok(_) => .Ok(pos)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn stream_seek(
+    stream_va: u64,
+    pos: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    stream_call(stream_va, 5u64, pos, 0u64, 0u64)
+}
+
+priv fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn wupper_u16(c: u16) -> u16 {
+    if c >= 0x0061u16 && c <= 0x007Au16 { return c - 32u16 }
+    if c >= 0x00E0u16 && c <= 0x00F6u16 { return c - 32u16 }
+    if c >= 0x00F8u16 && c <= 0x00FEu16 { return c - 32u16 }
+    if c == 0x00FFu16 { return 0x0178u16 }
+    if c >= 0x03B1u16 && c <= 0x03CBu16 && c != 0x03C2u16 { return c - 32u16 }
+    if c == 0x03C2u16 { return 0x03A3u16 }
+    if c >= 0x0430u16 && c <= 0x044Fu16 { return c - 32u16 }
+    if c >= 0x0450u16 && c <= 0x045Fu16 { return c - 80u16 }
+    c
+}

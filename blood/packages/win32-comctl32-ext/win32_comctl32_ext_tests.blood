@@ -1,0 +1,795 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_comctl32_ext (derived from Wine 12.0-rc2 dlls/comctl32/
+// and dlls/comctl32_v6/ specifications, LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 and 2000 Eric Kohl,
+// 2014-2015 Michael Müller, 2025 Alexandre Julliard, and the Wine project authors.
+
+/// Unit tests for `win32_comctl32_ext` (mock host harness lives in
+/// `win32_comctl32_ext_mock_tests.blood`).
+namespace win32_comctl32_ext
+
+test "registration counts, fixed ordinals, forwards, zero shell-misc overlap, and overrides" {
+    assert DISPATCH_BASE == 0xFFFF_4000_0200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 182u64
+    assert DISPATCH_END == DISPATCH_BASE + 182u64 * 16u64
+    assert DISPATCH_END < COM_IML_BASE
+    assert COM_IML_END < INTERNAL_CB_BASE
+    assert INTERNAL_CB_END < DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_TOTAL_COUNT == 14u64
+    assert ordinal_exports().len() == 205u64
+    assert forward_exports().len() == 14u64
+    let internals = all_internal_dispatch_vas()
+    assert internals.len() == 51u64
+    for va in internals {
+        assert is_dispatch_va(va)
+        assert !is_export_va(va)
+    }
+    assert is_ordinal_only(0u32)
+    assert ordinal_for_id(0u32) == .Some(383u16)
+    assert export_name_by_id(0u32) == .Some("#383")
+    assert export_name_by_id(182u32) == .None
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 32u64)).err() == .Some(.AddressOverflow)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+    assert bad_reg.builtin_count() == 0u64
+
+    // Pre-seed sentinel entries for all 18 named + 13 ordinal win32_shell_misc exports.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert reg.canonical_dll(DLL_COMCTL32) == DLL_COMCTL32
+    assert reg.canonical_dll(DLL_COMCTL32_V6) == DLL_COMCTL32_V6
+    let sm_names: [str; 18] = [
+        "InitCommonControls"
+        "InitCommonControlsEx"
+        "DllGetVersion"
+        "TaskDialog"
+        "TaskDialogIndirect"
+        "SetWindowSubclass"
+        "GetWindowSubclass"
+        "RemoveWindowSubclass"
+        "DefSubclassProc"
+        "ImageList_Create"
+        "ImageList_Destroy"
+        "ImageList_GetImageCount"
+        "ImageList_GetIconSize"
+        "DPA_Create"
+        "DPA_Destroy"
+        "DPA_GetPtr"
+        "DPA_InsertPtr"
+        "DPA_Sort"
+    ]
+    let sm_ords: [u16; 13] = [17u16, 328u16, 329u16, 332u16, 334u16, 338u16, 344u16, 345u16, 410u16, 411u16, 412u16, 413u16, 414u16]
+    let sentinel = 0xDEAD_0000u64
+    for i in 0u64..18u64 {
+        reg.register_export(DLL_COMCTL32, .Name(sm_names[i].clone()), .FnPtr(sentinel + i))
+    }
+    for i in 0u64..13u64 {
+        reg.register_export(DLL_COMCTL32, .Ordinal(sm_ords[i]), .FnPtr(sentinel + 100u64 + i))
+    }
+    let before = reg.builtin_count()
+    assert before == 31u64
+
+    register_exports(mut reg)
+    // Added: v5 (160 names + 95 ords = 255) + v6 (187 names + 110 ords = 297) = 552.
+    assert reg.builtin_count() == 31u64 + 255u64 + 297u64
+
+    // Zero overlap with win32_shell_misc.
+    for i in 0u64..18u64 {
+        assert reg.resolve_name(DLL_COMCTL32, sm_names[i])? == .FnPtr(sentinel + i)
+    }
+    for i in 0u64..13u64 {
+        assert reg.resolve_ordinal(DLL_COMCTL32, sm_ords[i])? == .FnPtr(sentinel + 100u64 + i)
+    }
+
+    // MirrorIcon: named on both, ordinal #414 only on v6 (v5 kept sentinel).
+    let .Some(mi_va) = export_token(132u32) else { assert false; return }
+    assert reg.resolve_name(DLL_COMCTL32, "MirrorIcon")? == .FnPtr(mi_va)
+    assert reg.resolve_name(DLL_COMCTL32_V6, "MirrorIcon")? == .FnPtr(mi_va)
+    assert reg.resolve_ordinal(DLL_COMCTL32_V6, 414u16)? == .FnPtr(mi_va)
+
+    // #383 strictly ordinal-only on both DLLs; stubs #163/#164/#389 absent.
+    let .Some(rm_va) = export_token(0u32) else { assert false; return }
+    assert !reg.contains_direct(DLL_COMCTL32, .Name("#383"))
+    assert !reg.contains_direct(DLL_COMCTL32_V6, .Name("#383"))
+    assert reg.resolve_ordinal(DLL_COMCTL32, 383u16)? == .FnPtr(rm_va)
+    assert reg.resolve_ordinal(DLL_COMCTL32_V6, 383u16)? == .FnPtr(rm_va)
+    let stubs: [u16; 3] = [163u16, 164u16, 389u16]
+    for so in stubs {
+        assert !reg.contains_direct(DLL_COMCTL32, .Ordinal(so))
+        assert !reg.contains_direct(DLL_COMCTL32_V6, .Ordinal(so))
+    }
+
+    // 9 v6-only exports absent on comctl32.dll, present on comctl32_v6.dll.
+    let v6_only: [str; 9] = [
+        "DPA_GetSize"
+        "DSA_Clone"
+        "DSA_GetSize"
+        "DllInstall"
+        "DrawShadowText"
+        "ImageList_CoCreateInstance"
+        "ImageList_WriteEx"
+        "LoadIconMetric"
+        "LoadIconWithScaleDown"
+    ]
+    for nm in v6_only {
+        assert !reg.contains_direct(DLL_COMCTL32, .Name(nm.clone()))
+        assert reg.contains_direct(DLL_COMCTL32_V6, .Name(nm.clone()))
+    }
+    assert reg.resolve_ordinal(DLL_COMCTL32_V6, 380u16)? == reg.resolve_name(DLL_COMCTL32_V6, "LoadIconMetric")?
+    assert reg.resolve_ordinal(DLL_COMCTL32_V6, 381u16)? == reg.resolve_name(DLL_COMCTL32_V6, "LoadIconWithScaleDown")?
+
+    // 5 ANSI aliases share exact FnPtr VA with *A on both DLLs.
+    for i in 0u64..ALIAS_COUNT {
+        let .Some(tva) = export_token(ALIAS_TARGET_IDS[i]) else { assert false; return }
+        assert reg.resolve_name(DLL_COMCTL32, ALIAS_NAMES[i])? == .FnPtr(tva)
+        assert reg.resolve_name(DLL_COMCTL32_V6, ALIAS_NAMES[i])? == .FnPtr(tva)
+    }
+
+    // 7 *Wrap forwards resolve cleanly once user32/gdi32 targets exist.
+    for i in 0u64..FORWARD_PER_DLL_COUNT {
+        let tva = 0xBEEF_0000u64 + i * 16u64
+        reg.register_export(FORWARD_TARGET_DLLS[i], .Name(FORWARD_TARGET_NAMES[i].clone()), .FnPtr(tva))
+        assert reg.resolve_name(DLL_COMCTL32, FORWARD_NAMES[i])? == .FnPtr(tva)
+        assert reg.resolve_ordinal(DLL_COMCTL32, FORWARD_ORDINALS[i])? == .FnPtr(tva)
+        assert reg.resolve_name(DLL_COMCTL32_V6, FORWARD_NAMES[i])? == .FnPtr(tva)
+        assert reg.resolve_ordinal(DLL_COMCTL32_V6, FORWARD_ORDINALS[i])? == .FnPtr(tva)
+    }
+
+    // Opt-in register_v5_overrides replaces all 18 named + 13 ordinal sentinels.
+    register_v5_overrides(mut reg)
+    assert reg.builtin_count() == 31u64 + 255u64 + 297u64 + 7u64
+    let .Some(v5_ver) = export_token(181u32) else { assert false; return }
+    assert reg.resolve_name(DLL_COMCTL32, "DllGetVersion")? == .FnPtr(v5_ver)
+    assert reg.resolve_ordinal(DLL_COMCTL32, 414u16)? == .FnPtr(mi_va)
+    for i in 0u64..18u64 {
+        assert reg.resolve_name(DLL_COMCTL32, sm_names[i])? != .FnPtr(sentinel + i)
+    }
+    for i in 0u64..13u64 {
+        assert reg.resolve_ordinal(DLL_COMCTL32, sm_ords[i])? != .FnPtr(sentinel + 100u64 + i)
+    }
+}
+
+test "v5 vs v6 version/MUI/class, alloc, Str*, and unaligned dispatch" {
+    provide { port_guest_mem.GuestMemSys, Comctl32ExtHost.Unavailable } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let st = Comctl32ExtState.new()
+        defer st.destroy()
+
+        // DllGetVersion v5 vs v6 at odd/unaligned address (page + 3).
+        let dvi = page + 3u64
+        wr_u32(dvi, 20u32)
+        assert dll_get_version_v5(dvi) == S_OK
+        assert rd_u32(dvi + 4u64) == 5u32
+        assert rd_u32(dvi + 8u64) == 81u32
+        assert rd_u32(dvi + 12u64) == 4704u32
+        wr_u32(dvi, 32u32)
+        assert dll_get_version_v6(dvi) == S_OK
+        assert rd_u32(dvi + 4u64) == 6u32
+        assert rd_u32(dvi + 8u64) == 16u32
+        assert rd_u32(dvi + 12u64) == 7600u32
+        assert dll_install(1, 0u64) == S_OK
+
+        // Independent MUI language slots.
+        assert get_mui_language_v5(st) == 0u16
+        assert get_mui_language_v6(st) == 0x0409u16
+        init_mui_language_v5(mut st, 0x0407u16)
+        init_mui_language_v6(mut st, 0x0411u16)
+        assert get_mui_language_v5(st) == 0x0407u16
+        assert get_mui_language_v6(st) == 0x0411u16
+
+        // Alloc / ReAlloc / GetSize / Free.
+        let p = comctl_alloc(mut st, 16u32)
+        assert p != 0u64
+        assert comctl_get_size(st, p) == 16u32
+        wr_u32(p, 0x1234_5678u32)
+        let p2 = comctl_realloc(mut st, p, 48u32)
+        assert p2 != 0u64
+        assert comctl_get_size(st, p2) == 48u32
+        assert rd_u32(p2) == 0x1234_5678u32
+        assert comctl_free(mut st, p2) == WIN32_TRUE
+        assert comctl_get_size(st, p2) == 0u32
+
+        // Str_SetPtrA/W & Str_GetPtrA/W + Str* suite (incl. odd offsets).
+        let sa = page + 0x101u64
+        let sb = page + 0x141u64
+        let sw = page + 0x201u64
+        let sw2 = page + 0x281u64
+        wr_cstr(sa, "Hello World")
+        wr_cstr(sb, "world")
+        wr_wstr(sw, "AbCdEf")
+        wr_wstr(sw2, "cd")
+
+        let pp = page + 0x301u64
+        assert str_set_ptr_a(mut st, pp, sa) == WIN32_TRUE
+        let dup_a = rd_u64(pp)
+        assert dup_a != 0u64
+        let out_a = page + 0x321u64
+        assert str_get_ptr_a(dup_a, out_a, 32) == 12
+        assert str_set_ptr_a(mut st, pp, 0u64) == WIN32_TRUE
+        assert rd_u64(pp) == 0u64
+
+        assert str_set_ptr_w(mut st, pp, sw) == WIN32_TRUE
+        let dup_w = rd_u64(pp)
+        assert dup_w != 0u64
+        let out_w = page + 0x361u64
+        assert str_get_ptr_w(dup_w, out_w, 32) == 6
+        assert str_set_ptr_w(mut st, pp, 0u64) == WIN32_TRUE
+
+        assert intl_str_eq_worker_a(0, sa + 6u64, sb, 5) == WIN32_TRUE
+        assert intl_str_eq_worker_a(1, sa + 6u64, sb, 5) == WIN32_FALSE
+        assert intl_str_eq_worker_w(0, sw + 4u64, sw2, 2) == WIN32_TRUE
+
+        assert str_chr_a(sa, 111u8, false) == sa + 4u64
+        assert str_chr_a(sa, 0u8, false) == 0u64
+        assert str_chr_a(sa, 119u8, true) == sa + 6u64
+        // StrChrW finds NUL terminator; StrChrIW does not.
+        assert str_chr_w(sw, 0u16) == sw + 12u64
+        assert str_chr_iw(sw, 0u16) == 0u64
+        assert str_chr_iw(sw, 100u16) == sw + 6u64
+        assert str_rchr_a(sa, 0u64, 108u8, false) == sa + 9u64
+        assert str_rchr_w(sw, 0u64, 98u16, true) == sw + 2u64
+        assert str_str_a(sa, sb, true) == sa + 6u64
+        assert str_str_w(sw, sw2, true) == sw + 4u64
+        assert str_rstr_ia(sa, 0u64, sb) == sa + 6u64
+        assert str_rstr_iw(sw, 0u64, sw2) == sw + 4u64
+        let rej = page + 0x401u64
+        wr_cstr(rej, "ow")
+        assert str_cspn_a(sa, rej, false) == 4
+        let rejw = page + 0x421u64
+        wr_wstr(rejw, "e")
+        assert str_cspn_w(sw, rejw, true) == 4
+        assert str_cmp_n_a(sa + 6u64, sb, 5, true) == 0
+        assert str_cmp_n_w(sw + 4u64, sw2, 2, true) == 0
+        let num_a = page + 0x441u64
+        let num_w = page + 0x461u64
+        wr_cstr(num_a, "-42xyz")
+        wr_wstr(num_w, "123")
+        assert str_to_int_a(num_a) == -42
+        assert str_to_int_w(num_w) == 123
+
+        // Default dispatch_va round-trip & invalid VA rejection.
+        let .Some(tok) = export_token(166u32) else { assert false; return }
+        let .Some(rax) = dispatch_va(mut st, tok, Win64Args.from_host_call(num_a, 0u64, 0u64, 0u64, 0u64)) else {
+            assert false
+            return
+        }
+        assert low_i32(rax) == -42
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args.default()) == .None
+        assert dispatch_va(mut st, 0x1234u64, Win64Args.default()) == .None
+    }
+}
+
+test "DSA and DPA lifecycle, guest header layout, callbacks, and stream round-trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Comctl32ExtState.new()
+            defer st.destroy()
+
+            // DSA
+            let hdsa = dsa_create(mut st, 4, 2)
+            assert hdsa != 0u64
+            let slot = page + 0x10u64
+            wr_u32(slot, 10u32)
+            assert dsa_insert_item(mut st, hdsa, 0x7FFF_FFFF, slot) == 0
+            wr_u32(slot, 20u32)
+            assert dsa_insert_item(mut st, hdsa, 0x7FFF_FFFF, slot) == 1
+            assert rd_i32(hdsa) == 2
+            let out = page + 0x20u64
+            assert dsa_get_item(st, hdsa, 1, out) == WIN32_TRUE
+            assert rd_u32(out) == 20u32
+            wr_u32(slot, 25u32)
+            assert dsa_set_item(mut st, hdsa, 1, slot) == WIN32_TRUE
+            assert rd_u32(dsa_get_item_ptr(st, hdsa, 1)) == 25u32
+            assert dsa_get_size(st, hdsa) > 0u64
+            let hdsa2 = dsa_clone(mut st, hdsa)
+            assert hdsa2 != 0u64 && hdsa2 != hdsa
+            dsa_enum_callback(st, hdsa2, MOCK_FN_ENUM_CB, 99u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.enum_sum } == 35u64
+            assert dsa_delete_item(mut st, hdsa2, 0) == WIN32_TRUE
+            assert dsa_delete_all_items(mut st, hdsa2) == WIN32_TRUE
+            assert dsa_destroy(mut st, hdsa2) == WIN32_TRUE
+            dsa_destroy_callback(mut st, hdsa, MOCK_FN_ENUM_CB, 99u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.enum_sum } == 70u64
+
+            // DPA + Sort + Search + Merge + Clone + Stream
+            let hdpa = dpa_create(mut st, 4)
+            assert hdpa != 0u64
+            assert dpa_insert_ptr(mut st, hdpa, 0x7FFF_FFFF, 30u64) == 0
+            assert dpa_insert_ptr(mut st, hdpa, 0x7FFF_FFFF, 10u64) == 1
+            assert dpa_insert_ptr(mut st, hdpa, 0x7FFF_FFFF, 20u64) == 2
+            assert rd_i32(hdpa) == 3
+            assert dpa_sort(mut st, hdpa, MOCK_FN_DPA_CMP, 0u64) == WIN32_TRUE
+            assert dpa_get_ptr(st, hdpa, 0i64) == 10u64
+            assert dpa_get_ptr(st, hdpa, 1i64) == 20u64
+            assert dpa_get_ptr(st, hdpa, 2i64) == 30u64
+            assert dpa_get_ptr_index(st, hdpa, 20u64) == 1
+            assert dpa_search(st, hdpa, 20u64, 0, MOCK_FN_DPA_CMP, 0u64, 1u32) == 1
+            assert dpa_get_size(st, hdpa) > 0u64
+
+            let strm = make_mock_stream(page)
+            assert dpa_save_stream(mut st, hdpa, MOCK_FN_DPA_SAVE, strm, 0u64) == S_OK
+            std.sync.Shared.with_mutex(sh) { mut m => m.stream_pos = 0u64 }
+            let loaded_va = page + 0x40u64
+            assert dpa_load_stream(mut st, loaded_va, MOCK_FN_DPA_LOAD, strm, 0u64) == S_OK
+            let hdpa_l = rd_u64(loaded_va)
+            assert hdpa_l != 0u64
+            assert dpa_get_ptr(st, hdpa_l, 2i64) == 30u64
+
+            let hdpa_src = dpa_create(mut st, 2)
+            assert dpa_insert_ptr(mut st, hdpa_src, 0, 25u64) == 0
+            assert dpa_merge(mut st, hdpa_l, hdpa_src, 0x0Eu32, MOCK_FN_DPA_CMP, MOCK_FN_DPA_MERGE, 0u64) == WIN32_TRUE
+            assert dpa_get_ptr_index(st, hdpa_l, 25u64) >= 0
+            let hdpa_c = dpa_clone(mut st, hdpa, 0u64)
+            assert dpa_delete_ptr(mut st, hdpa_c, 0) == 10u64
+            assert dpa_delete_all_ptrs(mut st, hdpa_c) == WIN32_TRUE
+            assert dpa_set_ptr(mut st, hdpa_c, 0, 77u64) == WIN32_TRUE
+            assert dpa_get_ptr(st, hdpa_c, 0i64) == 77u64
+            assert dpa_destroy(mut st, hdpa_c) == WIN32_TRUE
+            assert dpa_destroy(mut st, hdpa_src) == WIN32_TRUE
+            assert dpa_destroy(mut st, hdpa_l) == WIN32_TRUE
+            assert dpa_destroy(mut st, hdpa) == WIN32_TRUE
+        }
+    }
+}
+
+test "ImageList CRUD, drag, stream round-trip, and IImageList2 COM vtable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Comctl32ExtState.new()
+            defer st.destroy()
+
+            let himl = image_list_create(mut st, 4, 4, ILC_MASK | 0x20u32, 2, 2)
+            assert himl != 0u64
+            let hbm = std.sync.Shared.with_mutex(sh) { mut m => mock_add_bitmap(mut m, 8, 4, 32u16, 10u8, 20u8, 30u8, 255u8) }
+            assert image_list_add(mut st, himl, hbm, 0u64) == 0
+            assert image_list_get_image_count(st, himl) == 2
+            let cx_va = page + 0x10u64
+            let cy_va = page + 0x14u64
+            assert image_list_get_icon_size(st, himl, cx_va, cy_va) == WIN32_TRUE
+            assert rd_i32(cx_va) == 4 && rd_i32(cy_va) == 4
+            assert image_list_set_bk_color(mut st, himl, 0x00112233u32) == CLR_NONE
+            assert image_list_get_bk_color(st, himl) == 0x00112233u32
+            assert image_list_set_overlay_image(mut st, himl, 1, 1) == WIN32_TRUE
+            let hicon = image_list_get_icon(mut st, himl, 0, 0u32)
+            assert hicon != 0u64
+            assert image_list_add_icon(mut st, himl, hicon) == 2
+            let dup = image_list_duplicate(mut st, himl)
+            assert dup != 0u64 && image_list_get_image_count(st, dup) == 3
+            assert image_list_copy(mut st, dup, 0, dup, 1, 1u32) == WIN32_TRUE
+            let merged = image_list_merge(mut st, himl, 0, dup, 0, 1, 1)
+            assert merged != 0u64 && image_list_get_image_count(st, merged) == 1
+            let dc = Comctl32ExtHost.create_compatible_dc(0u64)
+            assert image_list_draw(mut st, himl, 0, dc, 0, 0, 0u32) == WIN32_TRUE
+            assert image_list_set_filter(himl, 0, 0u32) == WIN32_FALSE
+
+            // Drag session
+            assert image_list_begin_drag(mut st, himl, 0, 1, 2) == WIN32_TRUE
+            assert image_list_drag_enter(mut st, 0u64, 5, 6) == WIN32_TRUE
+            assert image_list_drag_move(mut st, 7, 8) == WIN32_TRUE
+            let pt_va = page + 0x20u64
+            let hot_va = page + 0x28u64
+            assert image_list_get_drag_image(st, pt_va, hot_va) != 0u64
+            assert rd_i32(pt_va) == 7 && rd_i32(hot_va) == 1
+            assert image_list_drag_show_nolock(mut st, 0) == WIN32_TRUE
+            assert image_list_drag_leave(mut st, 0u64) == WIN32_TRUE
+            image_list_end_drag(mut st)
+
+            // WriteEx + Read stream round-trip
+            let strm = make_mock_stream(page)
+            assert image_list_write_ex(mut st, himl, 0u32, strm) == S_OK
+            std.sync.Shared.with_mutex(sh) { mut m => m.stream_pos = 0u64 }
+            let himl2 = image_list_read(mut st, strm)
+            assert himl2 != 0u64 && image_list_get_image_count(st, himl2) == 3
+
+            // COM QueryInterface + CoCreateInstance + COM vtable dispatch
+            let iid_va = page + 0x40u64
+            let ppv_va = page + 0x50u64
+            wr_u64(iid_va, IID_IIMAGELIST2_LO)
+            wr_u64(iid_va + 8u64, IID_IIMAGELIST2_HI)
+            assert himagelist_query_interface(mut st, himl, iid_va, ppv_va) == S_OK
+            let unk = rd_u64(ppv_va)
+            assert unk == himl
+            let stats_va = page + 0x60u64
+            wr_u32(stats_va, IML_STATS_SIZE)
+            let .Some(s_rax) = dispatch_va_with_host(mut st, COM_IML_BASE + 40u64 * 16u64, Win64Args.from_host_call(unk, stats_va, 0u64, 0u64, 0u64)) else {
+                assert false
+                return
+            }
+            assert low_i32(s_rax) == S_OK
+            assert rd_i32(stats_va + 4u64) == 3
+            // Resize (slot 32) and Release (slot 2)
+            let _ = dispatch_va_with_host(mut st, COM_IML_BASE + 32u64 * 16u64, Win64Args.from_host_call(unk, 8u64, 8u64, 0u64, 0u64))
+            assert image_list_get_icon_size(st, himl, cx_va, cy_va) == WIN32_TRUE && rd_i32(cx_va) == 8
+            let _ = dispatch_va_with_host(mut st, COM_IML_BASE + 2u64 * 16u64, Win64Args.from_host_call(unk, 0u64, 0u64, 0u64, 0u64))
+
+            let clsid_va = page + 0x80u64
+            wr_u64(clsid_va, CLSID_IMAGELIST_LO)
+            wr_u64(clsid_va + 8u64, CLSID_IMAGELIST_HI)
+            assert image_list_co_create_instance(mut st, clsid_va, 0u64, iid_va, ppv_va) == S_OK
+            let co_iml = rd_u64(ppv_va)
+            assert co_iml != 0u64
+
+            assert image_list_remove(mut st, himl, -1) == WIN32_TRUE
+            assert image_list_get_image_count(st, himl) == 0
+            assert image_list_destroy(mut st, co_iml) == WIN32_TRUE
+            assert image_list_destroy(mut st, himl2) == WIN32_TRUE
+            assert image_list_destroy(mut st, merged) == WIN32_TRUE
+            assert image_list_destroy(mut st, dup) == WIN32_TRUE
+            assert image_list_destroy(mut st, himl) == WIN32_TRUE
+        }
+    }
+}
+
+test "subclassing, FlatSB, MRU, TME, TaskDialog, icons, controls, and #383" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Comctl32ExtState.new()
+            defer st.destroy()
+
+            let hwnd = Comctl32ExtHost.create_window_ex_w("ListBox", CreateWindowArgs { style: WS_VISIBLE, w: 200, h: 100 })
+            let ref_out = page + 0x10u64
+            assert set_window_subclass(mut st, hwnd, MOCK_FN_SUBCLASS_1, 1u64, 0xAAu64) == WIN32_TRUE
+            assert set_window_subclass(mut st, hwnd, MOCK_FN_SUBCLASS_2, 2u64, 0xBBu64) == WIN32_TRUE
+            assert get_window_subclass(st, hwnd, MOCK_FN_SUBCLASS_1, 1u64, ref_out) == WIN32_TRUE
+            assert rd_u64(ref_out) == 0xAAu64
+            assert dispatch_subclass_message(mut st, hwnd, 0x0401u32, 0u64, 0u64) == 0x2222u64
+            assert remove_window_subclass(mut st, hwnd, MOCK_FN_SUBCLASS_2, 2u64) == WIN32_TRUE
+            assert dispatch_subclass_message(mut st, hwnd, 0x0401u32, 0u64, 0u64) == 0x1111u64
+            assert remove_window_subclass(mut st, hwnd, MOCK_FN_SUBCLASS_1, 1u64) == WIN32_TRUE
+
+            // FlatSB
+            assert initialize_flat_sb(mut st, hwnd) == WIN32_TRUE
+            assert flat_sb_set_scroll_range(mut st, hwnd, 0, 0, 100, 1) == WIN32_TRUE
+            assert flat_sb_set_scroll_pos(mut st, hwnd, 0, 25, 1) == 0
+            assert flat_sb_get_scroll_pos(st, hwnd, 0) == 25
+            let min_va = page + 0x20u64
+            let max_va = page + 0x24u64
+            assert flat_sb_get_scroll_range(st, hwnd, 0, min_va, max_va) == WIN32_TRUE
+            assert rd_i32(min_va) == 0 && rd_i32(max_va) == 100
+            assert flat_sb_enable_scroll_bar(mut st, hwnd, 3, 1u32) == WIN32_TRUE
+            assert flat_sb_show_scroll_bar(mut st, hwnd, 3, 1) == WIN32_TRUE
+            assert flat_sb_set_scroll_prop(mut st, hwnd, 1u32, 42i64, 0) == WIN32_TRUE
+            let prop_va = page + 0x30u64
+            assert flat_sb_get_scroll_prop(st, hwnd, 1, prop_va) == WIN32_TRUE
+            assert rd_u64(prop_va) == 42u64
+            assert uninitialize_flat_sb(mut st, hwnd) == S_OK
+
+            // MRU
+            let info_va = page + 0x40u64
+            wr_u32(info_va, 40u32)
+            wr_u32(info_va + 4u64, 2u32)
+            let hmru = create_mru_list(mut st, info_va)
+            assert hmru != 0u64 && (hmru & HANDLE_PREFIX_MASK) == MRU_HANDLE_TAG
+            let s1 = page + 0x80u64
+            let s2 = page + 0x90u64
+            let s3 = page + 0xA0u64
+            wr_cstr(s1, "one")
+            wr_cstr(s2, "two")
+            wr_cstr(s3, "three")
+            assert add_mru_string_a(mut st, hmru, s1) == 0
+            assert add_mru_string_a(mut st, hmru, s2) == 0
+            assert add_mru_string_a(mut st, hmru, s1) == 0
+            assert enum_mru_list_a(st, hmru, -1, 0u64, 0u32) == 2
+            assert find_mru_string_a(st, hmru, s1, 0u64) == 0
+            assert add_mru_string_a(mut st, hmru, s3) == 0
+            assert find_mru_string_a(st, hmru, s2, 0u64) == -1
+            assert del_mru_string(mut st, hmru, 0) == WIN32_TRUE
+            assert free_mru_list(mut st, hmru) == 0
+            assert enum_mru_list_a(st, hmru, -1, 0u64, 0u32) == -1
+
+            // _TrackMouseEvent
+            let tme = page + 0xC0u64
+            wr_u32(tme, 24u32)
+            wr_u32(tme + 4u64, 3u32)
+            wr_u64(tme + 8u64, hwnd)
+            wr_u32(tme + 16u64, 400u32)
+            assert track_mouse_event(mut st, tme) == WIN32_TRUE
+            wr_u32(tme + 4u64, 0x4000_0000u32)
+            assert track_mouse_event(mut st, tme) == WIN32_TRUE
+            assert rd_u32(tme + 4u64) == 3u32
+
+            // TaskDialog, MirrorIcon, LoadIcon*, DrawShadowText, CreateMappedBitmap
+            let btn_out = page + 0xE0u64
+            assert task_dialog(mut st, hwnd, 0u64, 0u64, 0u64, 0u64, 1u32, 0u64, btn_out) == E_NOTIMPL
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.task_dlg_hr = .Some(S_OK)
+                m.load_icon_handle = 0x9000u64
+                m.load_bmp_handle = 0x9004u64
+                m.loaded_string = "Help"
+                if m.windows.remove(hwnd) is .Some(w) {
+                    w.lb_count = 3
+                    w.lb_item_h = 16
+                    m.windows.insert(hwnd, move w)
+                }
+            }
+            assert task_dialog(mut st, hwnd, 0u64, 0u64, 0u64, 0u64, 1u32, 0u64, btn_out) == S_OK
+            assert rd_i32(btn_out) == 1
+            let ic_va = page + 0xF0u64
+            wr_u64(ic_va, 0x700u64)
+            assert mirror_icon(ic_va, 0u64) == WIN32_TRUE && rd_u64(ic_va) == 0x701u64
+            assert load_icon_metric(0u64, 1u64, 0, ic_va) == S_OK && rd_u64(ic_va) == 0x9000u64
+            assert load_icon_with_scale_down(0u64, 1u64, 24, 24, ic_va) == S_OK
+            assert create_mapped_bitmap(0u64, 1u64, 0u32, 0u64, 0) == 0x9004u64
+            let rc_va = page + 0x100u64
+            wr_rect(rc_va, Rect.new(0, 0, 100, 20))
+            let txt_w = page + 0x120u64
+            wr_wstr(txt_w, "Shadow")
+            assert draw_shadow_text(mut st, 1u64, txt_w, 0xFFFF_FFFFu32, rc_va, 0u32, 0xFFFFFFu32, 0u32, 1, 1) == 16
+
+            // Controls, DragList, SmoothScrollWindow, DoReaderMode (#383)
+            let status = create_status_window_w(st, WS_VISIBLE.cast_signed(), txt_w, hwnd, 10u32)
+            assert status != 0u64
+            draw_status_text_w(mut st, 1u64, rc_va, txt_w, 0u32)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_draw_text == "Shadow" }
+            let eff_info = page + 0x140u64
+            wr_i32(eff_info, 1)
+            wr_i32(eff_info + 4u64, 10)
+            wr_i32(eff_info + 8u64, 0)
+            wr_i32(eff_info + 12u64, 0)
+            let eff_out = page + 0x160u64
+            get_effective_client_rect(mut st, hwnd, eff_out, eff_info)
+            assert rd_i32(eff_out + 8u64) == 200
+            assert send_notify(mut st, hwnd, status, 77u32, 0u64) == 0u64
+            let path_w = page + 0x180u64
+            wr_wstr(path_w, "a\\bc/d")
+            assert path_word_break_proc(path_w, 1, 6, 6) == WIN32_TRUE
+            assert set_path_word_break_proc(st, hwnd, 1) == 0u64
+            assert make_drag_list(mut st, hwnd) == WIN32_TRUE
+            assert lb_item_from_pt(mut st, hwnd, 20u64 << 32u64, 0) == 1
+            draw_insert(mut st, hwnd, hwnd, 0)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.pixels_set > 0u64 }
+
+            let ssi = page + 0x200u64
+            wr_u32(ssi, 80u32)
+            wr_u32(ssi + 4u64, 1u32)
+            wr_u64(ssi + 8u64, hwnd)
+            wr_u64(ssi + 72u64, MOCK_FN_SCROLL)
+            assert smooth_scroll_window(mut st, ssi) == WIN32_TRUE
+
+            let rmi = page + 0x280u64
+            wr_u32(rmi, 40u32)
+            wr_u64(rmi + 8u64, hwnd)
+            wr_u64(rmi + 24u64, MOCK_FN_READER)
+            do_reader_mode(mut st, rmi)
+        }
+    }
+}
+
+test "Toolbar, UpDown, PropertySheet, .Unavailable fail-closed, and destroy idempotence" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Comctl32ExtState.new()
+            defer st.destroy()
+
+            let parent = Comctl32ExtHost.create_window_ex_w("STATIC", CreateWindowArgs { style: WS_VISIBLE, w: 400, h: 300 })
+
+            // CreateToolbarEx via 13-arg Win64 dispatch (unaligned rsp = page + 0x501)
+            let rsp = page + 0x501u64
+            let extra_tb: [u64; 9] = [0u64, 0u64, 0u64, 0u64, 24u64, 24u64, 16u64, 16u64, 32u64]
+            wr_stack(rsp, extra_tb)
+            let .Some(tb_tok) = export_token(15u32) else { assert false; return }
+            let .Some(tb) = dispatch_va_with_host(mut st, tb_tok, Win64Args.from_host_call(parent, 0u64, 1u64, 0u64, rsp)) else {
+                assert false
+                return
+            }
+            assert tb != 0u64
+            let lbl = page + 0x10u64
+            wr_wstr(lbl, "Save")
+            let btns = page + 0x40u64
+            for k in 0u64..2u64 {
+                let b = btns + k * 32u64
+                wr_i32(b, k.to_i32())
+                wr_i32(b + 4u64, 100 + k.to_i32())
+                wr_u8(b + 8u64, 4u8)
+                wr_u64(b + 24u64, lbl)
+            }
+            // Shared label dedup + mutation isolation
+            assert control_proc(mut st, tb, WM_USER + 68u32, 2u64, btns, 0u64) == 1u64
+            wr_u16(lbl, 0u16)
+            assert control_proc(mut st, tb, WM_USER + 24u32, 0u64, 0u64, 0u64) == 2u64
+            let txt_out = page + 0x90u64
+            assert control_proc(mut st, tb, WM_USER + 75u32, 100u64, txt_out, 0u64) == 4u64
+            assert rd_u16(txt_out) == 83u16
+            // Atomic rollback on bad label span
+            std.sync.Shared.with_mutex(sh) { mut m => let _ = m.bad_addrs.insert(0x8888_0000u64) }
+            wr_u64(btns + 32u64 + 24u64, 0x8888_0000u64)
+            assert control_proc(mut st, tb, WM_USER + 68u32, 2u64, btns, 0u64) == 0u64
+            assert control_proc(mut st, tb, WM_USER + 24u32, 0u64, 0u64, 0u64) == 2u64
+            assert control_proc(mut st, tb, WM_USER + 1u32, 100u64, 0u64, 0u64) == 1u64
+            assert control_proc(mut st, tb, WM_USER + 9u32, 100u64, 0u64, 0u64) == 0u64
+            assert control_proc(mut st, tb, WM_USER + 22u32, 0u64, 0u64, 0u64) == 1u64
+            assert control_proc(mut st, tb, WM_USER + 24u32, 0u64, 0u64, 0u64) == 1u64
+            let _ = control_proc(mut st, tb, WM_NCDESTROY, 0u64, 0u64, 0u64)
+
+            // CreateUpDownControl via 12-arg Win64 dispatch + buddy formatting
+            let buddy = Comctl32ExtHost.create_window_ex_w("EDIT", CreateWindowArgs { style: WS_VISIBLE })
+            let extra_ud: [u64; 8] = [20u64, parent, 2u64, 0u64, buddy, 10000u64, 0u64, 1234u64]
+            wr_stack(rsp, extra_ud)
+            let .Some(ud_tok) = export_token(16u32) else { assert false; return }
+            let .Some(ud) = dispatch_va_with_host(mut st, ud_tok, Win64Args.from_host_call((WS_VISIBLE | UDS_SETBUDDYINT).to_u64(), 0u64, 0u64, 20u64, rsp)) else {
+                assert false
+                return
+            }
+            assert ud != 0u64
+            let _ = control_proc(mut st, ud, WM_USER + 105u32, buddy, 0u64, 0u64)
+            let _ = control_proc(mut st, ud, WM_USER + 111u32, 0u64, 10000u64, 0u64)
+            let _ = control_proc(mut st, ud, WM_USER + 113u32, 0u64, 1234u64, 0u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                match m.windows.get_view(buddy) {
+                    .Some(w) => w.text == "1,234"
+                    .None => false
+                }
+            }
+            let _ = control_proc(mut st, ud, WM_USER + 109u32, 16u64, 0u64, 0u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                match m.windows.get_view(buddy) {
+                    .Some(w) => w.text == "0x04D2"
+                    .None => false
+                }
+            }
+            let err_va = page + 0xB0u64
+            assert control_proc(mut st, ud, WM_USER + 114u32, 0u64, err_va, 0u64) == 1234u64
+            assert rd_i32(err_va) == 0
+
+            // PropertySheetW: page lifecycle, snapshot isolation, template normalization, modal lifecycle
+            let tmpl = page + 0x100u64
+            write_min_dlg_template(tmpl, false, "General")
+            let psp = page + 0x180u64
+            wr_u32(psp, 0x48u32)
+            wr_u32(psp + 0x04u64, PSP_DLGINDIRECT | PSP_USETITLE | PSP_USECALLBACK)
+            wr_u64(psp + 0x10u64, tmpl)
+            let ptitle = page + 0x200u64
+            wr_wstr(ptitle, "Custom")
+            wr_u64(psp + 0x20u64, ptitle)
+            wr_u64(psp + 0x28u64, MOCK_FN_PAGE_DLG)
+            wr_u64(psp + 0x38u64, MOCK_FN_PAGE_CB)
+            let hpage = create_property_sheet_page_w(mut st, psp)
+            assert hpage != 0u64 && (hpage & HANDLE_PREFIX_MASK) == PROPPAGE_HANDLE_TAG
+            wr_u16(ptitle, 0u16)
+
+            let phpage = page + 0x240u64
+            wr_u64(phpage, hpage)
+            let psh = page + 0x280u64
+            wr_u32(psh, 0x48u32)
+            wr_u32(psh + 0x04u64, PSH_PROPTITLE | PSH_USECALLBACK)
+            wr_u64(psh + 0x08u64, parent)
+            wr_u32(psh + 0x28u64, 1u32)
+            wr_u64(psh + 0x38u64, phpage)
+            wr_u64(psh + 0x40u64, MOCK_FN_SHEET_CB)
+
+            // Mixed A/W fails honestly without consuming hpage.
+            assert property_sheet_a(mut st, psh) == -1i64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            // Headless without driver fails with ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION.
+            std.sync.Shared.with_mutex(sh) { mut m => m.can_invoke = false }
+            assert property_sheet_w(mut st, psh) == -1i64
+            assert get_last_error() == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+            std.sync.Shared.with_mutex(sh) { mut m => m.can_invoke = true }
+
+            // Modal PropertySheetW consumes hpage and invokes PSCB_PRECREATE + PSPCB_RELEASE.
+            assert property_sheet_w(mut st, psh) == 0i64
+            assert destroy_property_sheet_page(mut st, hpage) == WIN32_FALSE
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.dialog_last_proc == INTERNAL_CB_BASE + CB_SLOT_SHEET_DLGPROC.to_u64() * 16u64 }
+
+            // DLGTEMPLATEEX normalization
+            let tmpl_ex = page + 0x300u64
+            write_min_dlg_template(tmpl_ex, true, "ExTab")
+            match parse_normalize_page_template(tmpl_ex, .None) {
+                .Ok(nt) => {
+                    assert nt.title == "ExTab"
+                    assert nt.cx == 200 && nt.cy == 100
+                    let ns = le_u32(nt.bytes.view_of(), 12u64)
+                    assert (ns & WS_CHILD) != 0u32 && (ns & WS_POPUP) == 0u32 && (ns & WS_VISIBLE) == 0u32
+                }
+                .Err(_) => assert false
+            }
+
+            // Direct sheet_dialog_proc & tab_ctrl_wndproc check
+            let sheet_hwnd = Comctl32ExtHost.create_window_ex_w("#32770", CreateWindowArgs { style: WS_POPUP })
+            let tab_hwnd = Comctl32ExtHost.create_window_ex_w("SysTabControl32", CreateWindowArgs { parent: sheet_hwnd, style: WS_CHILD })
+            let ok_hwnd = Comctl32ExtHost.create_window_ex_w("BUTTON", CreateWindowArgs { parent: sheet_hwnd, style: WS_CHILD })
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                if m.windows.remove(sheet_hwnd) is .Some(w) {
+                    w.dlg_items.insert(IDC_TABCONTROL, tab_hwnd)
+                    w.dlg_items.insert(IDOK, ok_hwnd)
+                    m.windows.insert(sheet_hwnd, move w)
+                }
+            }
+            let p_va = heap_alloc_zero(mut st, 64u64)
+            st.active_sheets.push(SheetSession {
+                token: 99u64
+                hwnd: 0u64
+                page_hwnd: 0u64
+                h_instance: 0u64
+                no_apply: true
+                page_unicode: true
+                sheet_callback: MOCK_FN_SHEET_CB
+                page_h_instance: 0u64
+                page_dlg_proc: MOCK_FN_PAGE_DLG
+                page_callback: MOCK_FN_PAGE_CB
+                page_psp_va: p_va
+                page_tmpl_va: p_va
+                page_title_units: win32_rt_base.utf8_to_utf16_units("TabOne")
+                page_area: Rect.new(0, 0, 180, 80)
+                busy: false
+                ended: false
+                failed: false
+                restart_result: 0i64
+                result: 0i64
+                error: 0u32
+            })
+            let _ = sheet_dialog_proc(mut st, sheet_hwnd, WM_INITDIALOG, 0u64, 99u64)
+            assert tab_ctrl_wndproc(mut st, tab_hwnd, TCM_GETITEMCOUNT, 0u64, 0u64) == 1u64
+            let tci = page + 0x380u64
+            let tbuf = page + 0x3C0u64
+            wr_u32(tci, TCIF_TEXT)
+            wr_u64(tci + 0x10u64, tbuf)
+            wr_i32(tci + 0x18u64, 16)
+            assert tab_ctrl_wndproc(mut st, tab_hwnd, TCM_GETITEMW, 0u64, tci) == 1u64
+            assert rd_u16(tbuf) == 84u16
+            let _ = sheet_dialog_proc(mut st, sheet_hwnd, PSM_RESTARTWINDOWS, 0u64, 0u64)
+            let _ = sheet_dialog_proc(mut st, sheet_hwnd, PSM_PRESSBUTTON, PSBTN_OK, 0u64)
+            let _ = sheet_dialog_proc(mut st, sheet_hwnd, PSM_GETRESULT, 0u64, 0u64)
+            assert Comctl32ExtHost.get_window_long_ptr_w(sheet_hwnd, DWLP_MSGRESULT) == ID_PSRESTARTWINDOWS
+            let _ = sheet_dialog_proc(mut st, sheet_hwnd, WM_DESTROY, 0u64, 0u64)
+            let _ = pop_sheet_by_token(mut st, 99u64)
+            heap_free_ptr(mut st, p_va)
+
+            // Idempotent destroy
+            assert !st.is_destroyed()
+            st.destroy()
+            assert st.is_destroyed()
+            st.destroy()
+            assert st.is_destroyed()
+        }
+
+        // .Unavailable fail-closed checks
+        let st_u = Comctl32ExtState.new()
+        defer st_u.destroy()
+        provide { Comctl32ExtHost.Unavailable } {
+            set_last_error(0u32)
+            assert load_icon_metric(0u64, 1u64, 0, page + 0x10u64) == E_FAIL
+            wr_u64(page + 0x10u64, 0x100u64)
+            assert mirror_icon(page + 0x10u64, 0u64) == WIN32_FALSE
+            assert task_dialog_indirect(0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            wr_u32(page + 0x100u64, 160u32)
+            assert task_dialog_indirect(page + 0x100u64, 0u64, 0u64, 0u64) == E_NOTIMPL
+            assert create_toolbar_ex(mut st_u, 0u64, 0u32, 0u32, 0, 0u64, 0u64, 0u64, 0, 0, 0, 0, 0, 32u32) == 0u64
+            let hd = dpa_create(mut st_u, 2)
+            assert dpa_insert_ptr(mut st_u, hd, 0, 2u64) == 0
+            assert dpa_insert_ptr(mut st_u, hd, 1, 1u64) == 1
+            assert dpa_sort(mut st_u, hd, 0x1234u64, 0u64) == WIN32_FALSE
+            assert dpa_destroy(mut st_u, hd) == WIN32_TRUE
+        }
+        // Null rsp on multi-arg export returns cleanly without trapping.
+        let .Some(tb_tok2) = export_token(15u32) else { assert false; return }
+        assert dispatch_va(mut st_u, tb_tok2, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        st_u.destroy()
+        st_u.destroy()
+    }
+}

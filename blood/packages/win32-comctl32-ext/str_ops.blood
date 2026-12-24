@@ -1,0 +1,955 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{comctl32.rs,comctl32_v6.rs,comctl32/controls.rs,
+// shlwapi/strings.rs,uxtheme.rs}.
+// Based on Wine 12.0-rc2 dlls/comctl32/commctrl.c, dlls/comctl32_v6/,
+// dlls/kernelbase/string.c (Copyright 2019 Nikolay Sivov for CodeWeavers),
+// and dlls/shlwapi/string.c (Copyright 1998 Juergen Schmied, 2002 Jon Griffiths).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 and 2000 Eric Kohl,
+// 2014-2015 Michael Müller, 2025 Alexandre Julliard, and the Wine project authors.
+
+/// Initialization, version/MUI queries, class registration, `_TrackMouseEvent`,
+/// private heap allocators (`#71..#74`), `Str_GetPtr*`/`Str_SetPtr*` (`#233..#236`),
+/// `IntlStrEqWorker*` (`#376..#377`), shell string exports (`#350..#375`),
+/// `MirrorIcon` (`#414`), `LoadIconMetric` (`#380`), `LoadIconWithScaleDown`
+/// (`#381`), `DrawShadowText`, and `CreateMappedBitmap`.
+namespace win32_comctl32_ext
+
+priv const DLLVER_PLATFORM_NT: u32 = 2u32
+priv const DLLVERSIONINFO_SIZE: u32 = 20u32
+priv const DLLVERSIONINFO2_SIZE: u32 = 32u32
+
+priv const LIM_SMALL: i32 = 0
+priv const LIM_LARGE: i32 = 1
+priv const SM_CXICON: i32 = 11
+priv const SM_CYICON: i32 = 12
+priv const SM_CXSMICON: i32 = 49
+priv const SM_CYSMICON: i32 = 50
+priv const IMAGE_ICON: u32 = 1u32
+priv const LR_LOADFROMFILE: u32 = 0x0010u32
+priv const TRANSPARENT_BK: i32 = 1
+
+priv const TME_HOVER: u32 = 0x0000_0001u32
+priv const TME_LEAVE: u32 = 0x0000_0002u32
+priv const TME_NONCLIENT: u32 = 0x0000_0010u32
+priv const TME_QUERY: u32 = 0x4000_0000u32
+priv const TME_CANCEL: u32 = 0x8000_0000u32
+priv const TME_VALID_TRACK_MASK: u32 = TME_HOVER | TME_LEAVE | TME_NONCLIENT
+priv const HOVER_DEFAULT: u32 = 0xFFFF_FFFFu32
+priv const DEFAULT_HOVER_MS: u32 = 400u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct MouseTrackEntry {
+    flags: u32 = 0
+    hover_time: u32 = 0
+}
+
+priv const V5_CLASSES: [str; 19] = [
+    "ComboBoxEx32"
+    "msctls_hotkey32"
+    "msctls_progress32"
+    "msctls_statusbar32"
+    "msctls_trackbar32"
+    "msctls_updown32"
+    "NativeFontCtl"
+    "ReBarWindow32"
+    "SysAnimate32"
+    "SysDateTimePick32"
+    "SysHeader32"
+    "SysIPAddress32"
+    "SysListView32"
+    "SysMonthCal32"
+    "SysPager"
+    "SysTabControl32"
+    "SysTreeView32"
+    "ToolbarWindow32"
+    "tooltips_class32"
+]
+
+priv const V6_CLASSES: [str; 26] = [
+    "msctls_statusbar32"
+    "ToolbarWindow32"
+    "msctls_updown32"
+    "msctls_progress32"
+    "msctls_trackbar32"
+    "msctls_hotkey32"
+    "SysListView32"
+    "SysTreeView32"
+    "SysTabControl32"
+    "SysHeader32"
+    "SysAnimate32"
+    "SysDateTimePick32"
+    "SysMonthCal32"
+    "SysIPAddress32"
+    "SysLink"
+    "SysPager"
+    "ReBarWindow32"
+    "ComboBoxEx32"
+    "tooltips_class32"
+    "NativeFontCtl"
+    "Button"
+    "Edit"
+    "ListBox"
+    "ComboBox"
+    "Static"
+    "ScrollBar"
+]
+
+priv fn register_common_class(state: Comctl32ExtState, name: str) needs { Comctl32ExtHost } {
+    let wndproc = internal_cb_va(state, CB_SLOT_COMMON_WNDPROC)
+    Comctl32ExtHost.register_native_va(wndproc)
+    let _ = Comctl32ExtHost.register_class_w(0x4000u32, wndproc, 0, 8, name)
+}
+
+pub fn init_common_controls_v5(state: Comctl32ExtState) needs { Comctl32ExtHost } {
+    for cls in V5_CLASSES {
+        if !Comctl32ExtHost.class_exists(cls) {
+            register_common_class(state, cls)
+        }
+    }
+}
+
+pub fn init_common_controls_v6(state: Comctl32ExtState) needs { Comctl32ExtHost } {
+    for cls in V6_CLASSES {
+        register_common_class(state, cls)
+    }
+}
+
+pub fn init_common_controls_ex_v5(
+    state: Comctl32ExtState,
+    icce_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if icce_va == 0u64 || !can_read_guest(icce_va, 4u64) {
+        return WIN32_FALSE
+    }
+    if rd_u32(icce_va) != 8u32 {
+        return WIN32_FALSE
+    }
+    init_common_controls_v5(state)
+    WIN32_TRUE
+}
+
+pub fn init_common_controls_ex_v6(
+    state: Comctl32ExtState,
+    icce_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if icce_va == 0u64 || !can_read_guest(icce_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if rd_u32(icce_va) != 8u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    init_common_controls_v6(state)
+    WIN32_TRUE
+}
+
+pub fn register_class_name_w_v5(
+    state: Comctl32ExtState,
+    class_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if class_name_va <= 0xFFFFu64 {
+        return 0
+    }
+    let req = read_wide_str_lossy(class_name_va, 1024u64)
+    for cls in V5_CLASSES {
+        if win32_rt_base.ascii_eq_ignore_case(cls, req) {
+            if !Comctl32ExtHost.class_exists(cls) {
+                register_common_class(state, cls)
+            }
+            return if Comctl32ExtHost.class_exists(cls) { 1 } else { 0 }
+        }
+    }
+    0
+}
+
+pub fn register_class_name_w_v6(
+    state: Comctl32ExtState,
+    class_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if class_name_va <= 0xFFFFu64 {
+        return WIN32_FALSE
+    }
+    let name = read_wide_str_lossy(class_name_va, 1024u64)
+    if name.is_empty() {
+        return WIN32_FALSE
+    }
+    register_common_class(state, name)
+    WIN32_TRUE
+}
+
+priv fn write_dll_version(
+    pdvi_va: u64,
+    major: u32,
+    minor: u32,
+    build: u32,
+    qfe: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if pdvi_va == 0u64 || !can_read_guest(pdvi_va, 4u64) {
+        return E_INVALIDARG
+    }
+    let cb = rd_u32(pdvi_va)
+    if cb != DLLVERSIONINFO_SIZE && cb != DLLVERSIONINFO2_SIZE {
+        return E_INVALIDARG
+    }
+    if !can_write_guest(pdvi_va, cb.to_u64()) {
+        return E_INVALIDARG
+    }
+    wr_u32(pdvi_va + 4u64, major)
+    wr_u32(pdvi_va + 8u64, minor)
+    wr_u32(pdvi_va + 12u64, build)
+    wr_u32(pdvi_va + 16u64, DLLVER_PLATFORM_NT)
+    if cb == DLLVERSIONINFO2_SIZE {
+        let ull = (major.to_u64() << 48u64)
+            | (minor.to_u64() << 32u64)
+            | (build.to_u64() << 16u64)
+            | qfe.to_u64()
+        wr_u32(pdvi_va + 20u64, 0u32)
+        wr_u64(pdvi_va + 24u64, ull)
+    }
+    S_OK
+}
+
+pub fn dll_get_version_v5(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    write_dll_version(pdvi_va, 5u32, 81u32, 4704u32, 1100u32)
+}
+
+pub fn dll_get_version_v6(pdvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    write_dll_version(pdvi_va, 6u32, 16u32, 7600u32, 16385u32)
+}
+
+pub fn dll_install(_install: i32, _cmdline_va: u64) -> i32 {
+    S_OK
+}
+
+pub fn init_mui_language_v5(mut state: Comctl32ExtState, lang: u16) {
+    state.mui_lang_v5 = lang
+}
+
+pub fn get_mui_language_v5(state: Comctl32ExtState) -> u16 {
+    state.mui_lang_v5
+}
+
+pub fn init_mui_language_v6(mut state: Comctl32ExtState, lang: u16) {
+    state.mui_lang_v6 = lang
+}
+
+pub fn get_mui_language_v6(state: Comctl32ExtState) -> u16 {
+    state.mui_lang_v6
+}
+
+pub fn track_mouse_event(
+    mut state: Comctl32ExtState,
+    tme_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if Comctl32ExtHost.track_mouse_event(tme_va) is .Some(ok) {
+        return bool_to_win32(ok)
+    }
+    if tme_va == 0u64 || !can_read_guest(tme_va, 24u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb_size = rd_u32(tme_va)
+    if cb_size < 24u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let flags = rd_u32(tme_va + 4u64)
+    let hwnd = rd_u64(tme_va + 8u64)
+    let hover_time = rd_u32(tme_va + 16u64)
+    if (flags & TME_QUERY) != 0u32 {
+        if !can_write_guest(tme_va, 24u64) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let q_hwnd = if hwnd != 0u64 { hwnd } else { state.mouse_track_last }
+        match state.mouse_track.lookup(q_hwnd) {
+            .Some(ent) => {
+                wr_u32(tme_va + 4u64, ent.flags)
+                wr_u64(tme_va + 8u64, q_hwnd)
+                wr_u32(tme_va + 16u64, ent.hover_time)
+            }
+            .None => {
+                wr_u32(tme_va + 4u64, 0u32)
+                wr_u32(tme_va + 16u64, 0u32)
+            }
+        }
+        return WIN32_TRUE
+    }
+    if hwnd == 0u64 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let track_bits = flags & TME_VALID_TRACK_MASK
+    if (flags & TME_CANCEL) != 0u32 {
+        if state.mouse_track.remove(hwnd) is .Some(ent) {
+            let e = ent
+            e.flags = e.flags & (0xFFFF_FFFFu32 ^ track_bits)
+            if e.flags == 0u32 {
+                if state.mouse_track_last == hwnd {
+                    state.mouse_track_last = 0u64
+                }
+            } else {
+                state.mouse_track.insert(hwnd, e)
+            }
+        }
+        return WIN32_TRUE
+    }
+    let eff_hover = if hover_time == HOVER_DEFAULT { DEFAULT_HOVER_MS } else { hover_time }
+    let ent = match state.mouse_track.remove(hwnd) {
+        .Some(prev) => prev
+        .None => MouseTrackEntry.default()
+    }
+    ent.flags = ent.flags | track_bits
+    if (track_bits & TME_HOVER) != 0u32 {
+        ent.hover_time = eff_hover
+    }
+    state.mouse_track.insert(hwnd, ent)
+    state.mouse_track_last = hwnd
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Private Heap Allocators (ordinals 71..74)
+// ---------------------------------------------------------------------------
+
+pub fn comctl_alloc(mut state: Comctl32ExtState, size: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = min_u64(size.to_u64(), MAX_ALLOC_BYTES)
+    let len = if sz == 0u64 { 1u64 } else { sz }
+    let va = heap_alloc_zero(mut state, len)
+    if va != 0u64 {
+        state.allocs.insert(va, len.to_u32())
+    }
+    va
+}
+
+pub fn comctl_realloc(
+    mut state: Comctl32ExtState,
+    old_va: u64,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if old_va == 0u64 {
+        return comctl_alloc(mut state, size)
+    }
+    let sz = min_u64(size.to_u64(), MAX_ALLOC_BYTES)
+    let .Some(old_len_u32) = state.allocs.remove(old_va) else {
+        return comctl_alloc(mut state, size)
+    }
+    let old_len = old_len_u32.to_u64()
+    let next_len = if sz == 0u64 { 1u64 } else { sz }
+    let next_va = heap_alloc_zero(mut state, next_len)
+    if next_va == 0u64 {
+        state.allocs.insert(old_va, old_len_u32)
+        return 0u64
+    }
+    let copy_len = min_u64(old_len, sz)
+    if copy_len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(next_va, old_va, copy_len)
+    }
+    heap_free_ptr(mut state, old_va)
+    state.allocs.insert(next_va, next_len.to_u32())
+    next_va
+}
+
+pub fn comctl_free(mut state: Comctl32ExtState, ptr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ptr_va == 0u64 {
+        return WIN32_TRUE
+    }
+    let .Some(_) = state.allocs.remove(ptr_va) else {
+        return WIN32_FALSE
+    }
+    heap_free_ptr(mut state, ptr_va)
+    WIN32_TRUE
+}
+
+pub fn comctl_get_size(state: Comctl32ExtState, ptr_va: u64) -> u32 {
+    if ptr_va == 0u64 { return 0u32 }
+    state.allocs.lookup(ptr_va) ?? 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Str_GetPtrA/W, Str_SetPtrA/W (233..236) & IntlStrEqWorkerA/W (376..377)
+// ---------------------------------------------------------------------------
+
+pub fn str_get_ptr_a(
+    src_va: u64,
+    dst_va: u64,
+    max_len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if (dst_va == 0u64 || max_len == 0) && src_va != 0u64 {
+        return (read_ansi_bytes_z(src_va, MAX_STR_SCAN).len() + 1u64).to_i32()
+    }
+    if dst_va == 0u64 || max_len <= 0 || !can_write_guest(dst_va, max_len.cast_unsigned().to_u64()) {
+        return 0
+    }
+    if src_va == 0u64 {
+        wr_u8(dst_va, 0u8)
+        return 0
+    }
+    let bytes = read_ansi_bytes_z(src_va, MAX_STR_SCAN)
+    let copy_len = min_u64(bytes.len(), (max_len - 1).cast_unsigned().to_u64())
+    if copy_len > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(dst_va, bytes.view_of(), copy_len)
+    }
+    wr_u8(dst_va + copy_len, 0u8)
+    (copy_len + 1u64).to_i32()
+}
+
+pub fn str_set_ptr_a(
+    mut state: Comctl32ExtState,
+    pp_dst_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if pp_dst_va == 0u64 || !can_write_guest(pp_dst_va, 8u64) {
+        return WIN32_FALSE
+    }
+    let cur = rd_u64(pp_dst_va)
+    if src_va == 0u64 {
+        let _ = comctl_free(mut state, cur)
+        wr_u64(pp_dst_va, 0u64)
+        return WIN32_TRUE
+    }
+    let bytes = read_ansi_bytes_z(src_va, MAX_STR_SCAN)
+    let n = bytes.len()
+    let p = comctl_realloc(mut state, cur, (n + 1u64).to_u32())
+    if p == 0u64 { return WIN32_FALSE }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, bytes.view_of(), n)
+    }
+    wr_u8(p + n, 0u8)
+    wr_u64(pp_dst_va, p)
+    WIN32_TRUE
+}
+
+pub fn str_get_ptr_w(
+    src_va: u64,
+    dst_va: u64,
+    max_len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if dst_va == 0u64 && src_va != 0u64 {
+        return read_wide_units_z(src_va, MAX_STR_SCAN).len().to_i32()
+    }
+    if dst_va == 0u64 || max_len <= 0 {
+        return 0
+    }
+    let cap_u64 = max_len.cast_unsigned().to_u64()
+    if !can_write_guest(dst_va, cap_u64 * 2u64) {
+        return 0
+    }
+    if src_va == 0u64 {
+        wr_u16(dst_va, 0u16)
+        return 0
+    }
+    let units = read_wide_units_z(src_va, MAX_STR_SCAN)
+    let copy_len = min_u64(units.len(), cap_u64 - 1u64)
+    for i in 0u64..copy_len {
+        wr_u16(dst_va + i * 2u64, units[i])
+    }
+    wr_u16(dst_va + copy_len * 2u64, 0u16)
+    copy_len.to_i32()
+}
+
+pub fn str_set_ptr_w(
+    mut state: Comctl32ExtState,
+    pp_dst_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if pp_dst_va == 0u64 || !can_write_guest(pp_dst_va, 8u64) {
+        return WIN32_FALSE
+    }
+    let cur = rd_u64(pp_dst_va)
+    if src_va == 0u64 {
+        let _ = comctl_free(mut state, cur)
+        wr_u64(pp_dst_va, 0u64)
+        return WIN32_TRUE
+    }
+    let units = read_wide_units_z(src_va, MAX_STR_SCAN)
+    let n = units.len()
+    let p = comctl_realloc(mut state, cur, ((n + 1u64) * 2u64).to_u32())
+    if p == 0u64 { return WIN32_FALSE }
+    for i in 0u64..n {
+        wr_u16(p + i * 2u64, units[i])
+    }
+    wr_u16(p + n * 2u64, 0u16)
+    wr_u64(pp_dst_va, p)
+    WIN32_TRUE
+}
+
+pub fn intl_str_eq_worker_a(
+    case_sensitive: i32,
+    s1_va: u64,
+    s2_va: u64,
+    n_char: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1_va == 0u64 || s2_va == 0u64 || n_char < 0 {
+        return WIN32_FALSE
+    }
+    let a = read_ansi_bytes_len(s1_va, n_char.cast_unsigned().to_u64())
+    let b = read_ansi_bytes_len(s2_va, n_char.cast_unsigned().to_u64())
+    if a.len() != b.len() { return WIN32_FALSE }
+    for i in 0u64..a.len() {
+        let ca = if case_sensitive != 0 { a[i] } else { ascii_upper_u8(a[i]) }
+        let cb = if case_sensitive != 0 { b[i] } else { ascii_upper_u8(b[i]) }
+        if ca != cb { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+pub fn intl_str_eq_worker_w(
+    case_sensitive: i32,
+    s1_va: u64,
+    s2_va: u64,
+    n_char: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1_va == 0u64 || s2_va == 0u64 || n_char < 0 {
+        return WIN32_FALSE
+    }
+    let a = read_wide_units_len(s1_va, n_char.cast_unsigned().to_u64())
+    let b = read_wide_units_len(s2_va, n_char.cast_unsigned().to_u64())
+    if a.len() != b.len() { return WIN32_FALSE }
+    for i in 0u64..a.len() {
+        let ca = if case_sensitive != 0 { a[i] } else { wupper_u16(a[i]) }
+        let cb = if case_sensitive != 0 { b[i] } else { wupper_u16(b[i]) }
+        if ca != cb { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Shell string helpers (ordinals 350..369, 372..375)
+// ---------------------------------------------------------------------------
+
+priv fn same_a(a: u8, b: u8, ci: bool) -> bool {
+    a == b || (ci && ascii_upper_u8(a) == ascii_upper_u8(b))
+}
+
+priv fn same_w(a: u16, b: u16, ci: bool) -> bool {
+    a == b || (ci && wupper_u16(a) == wupper_u16(b))
+}
+
+pub fn str_chr_a(s_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0u64 }
+    let i = 0u64
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s_va, i) else { return 0u64 }
+        let c = rd_u8(cur)
+        if c == 0u8 { return 0u64 }
+        if same_a(c, ch, ci) { return cur }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn find_chr_w(s_va: u64, ch: u16, ci: bool, include_nul: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0u64 }
+    let i = 0u64
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s_va, i * 2u64) else { return 0u64 }
+        if !checked_va_span(cur, 2u64) { return 0u64 }
+        let c = rd_u16(cur)
+        if c == 0u16 && !include_nul { return 0u64 }
+        if same_w(c, ch, ci) { return cur }
+        if c == 0u16 { return 0u64 }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn str_chr_w(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_chr_w(s_va, ch, false, true)
+}
+
+pub fn str_chr_iw(s_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_chr_w(s_va, ch, true, false)
+}
+
+pub fn str_rchr_a(s_va: u64, end_va: u64, ch: u8, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0u64 }
+    let cur = s_va
+    let found = 0u64
+    let i = 0u64
+    while i < MAX_STR_SCAN && (end_va == 0u64 || cur <= end_va) {
+        let c = rd_u8(cur)
+        if c == 0u8 { break }
+        if same_a(c, ch, ci) { found = cur }
+        let .Some(next) = checked_add64(cur, 1u64) else { break }
+        cur = next
+        i += 1u64
+    }
+    found
+}
+
+pub fn str_rchr_w(s_va: u64, end_va: u64, ch: u16, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0u64 }
+    let cur = s_va
+    let found = 0u64
+    let i = 0u64
+    while i < MAX_STR_SCAN && (end_va == 0u64 || cur < end_va) {
+        if !checked_va_span(cur, 2u64) { break }
+        let c = rd_u16(cur)
+        if c == 0u16 { break }
+        if same_w(c, ch, ci) { found = cur }
+        let .Some(next) = checked_add64(cur, 2u64) else { break }
+        cur = next
+        i += 1u64
+    }
+    found
+}
+
+priv fn substr_a(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || needle_va == 0u64 || limit == 0u64 || rd_u8(needle_va) == 0u8 {
+        return 0u64
+    }
+    let found = 0u64
+    let cap = min_u64(limit, MAX_STR_SCAN)
+    let i = 0u64
+    while i < cap {
+        let .Some(cand) = checked_add64(s_va, i) else { return found }
+        let n = 0u64
+        loop {
+            let .Some(np) = checked_add64(needle_va, n) else { return found }
+            let nc = rd_u8(np)
+            if nc == 0u8 {
+                found = cand
+                if !rev { return found }
+                break
+            }
+            let .Some(hp) = checked_add64(cand, n) else { return found }
+            let hc = rd_u8(hp)
+            if hc == 0u8 { return found }
+            if !same_a(hc, nc, ci) { break }
+            n += 1u64
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn substr_w(s_va: u64, needle_va: u64, limit: u64, ci: bool, rev: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || needle_va == 0u64 || limit == 0u64 || !checked_va_span(needle_va, 2u64) {
+        return 0u64
+    }
+    if rd_u16(needle_va) == 0u16 { return 0u64 }
+    let found = 0u64
+    let cap = min_u64(limit, MAX_STR_SCAN)
+    let i = 0u64
+    while i < cap {
+        let .Some(cand) = checked_add64(s_va, i * 2u64) else { return found }
+        let n = 0u64
+        loop {
+            let .Some(np) = checked_add64(needle_va, n * 2u64) else { return found }
+            if !checked_va_span(np, 2u64) { return found }
+            let nc = rd_u16(np)
+            if nc == 0u16 {
+                found = cand
+                if !rev { return found }
+                break
+            }
+            let .Some(hp) = checked_add64(cand, n * 2u64) else { return found }
+            if !checked_va_span(hp, 2u64) { return found }
+            let hc = rd_u16(hp)
+            if hc == 0u16 { return found }
+            if !same_w(hc, nc, ci) { break }
+            n += 1u64
+        }
+        i += 1u64
+    }
+    found
+}
+
+pub fn str_str_a(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    substr_a(s_va, needle_va, MAX_STR_SCAN, ci, false)
+}
+
+pub fn str_str_w(s_va: u64, needle_va: u64, ci: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    substr_w(s_va, needle_va, MAX_STR_SCAN, ci, false)
+}
+
+pub fn str_rstr_ia(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let limit = if end_va == 0u64 {
+        MAX_STR_SCAN
+    } else if end_va > s_va {
+        end_va - s_va
+    } else {
+        0u64
+    }
+    substr_a(s_va, needle_va, limit, true, true)
+}
+
+pub fn str_rstr_iw(s_va: u64, end_va: u64, needle_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let limit = if end_va == 0u64 {
+        MAX_STR_SCAN
+    } else if end_va > s_va {
+        (end_va - s_va) / 2u64
+    } else {
+        0u64
+    }
+    substr_w(s_va, needle_va, limit, true, true)
+}
+
+pub fn str_cspn_a(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || reject_va == 0u64 { return 0 }
+    let i = 0u64
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s_va, i) else { break }
+        let c = rd_u8(cur)
+        if c == 0u8 || str_chr_a(reject_va, c, ci) != 0u64 { break }
+        i += 1u64
+    }
+    i.to_i32()
+}
+
+pub fn str_cspn_w(s_va: u64, reject_va: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || reject_va == 0u64 { return 0 }
+    let i = 0u64
+    while i < MAX_STR_SCAN {
+        let .Some(cur) = checked_add64(s_va, i * 2u64) else { break }
+        if !checked_va_span(cur, 2u64) { break }
+        let c = rd_u16(cur)
+        if c == 0u16 || find_chr_w(reject_va, c, ci, false) != 0u64 { break }
+        i += 1u64
+    }
+    i.to_i32()
+}
+
+pub fn str_cmp_n_a(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a_va == 0u64 || b_va == 0u64 {
+        if !ci { return 0 }
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -2
+    }
+    if n == 0 { return 0 }
+    let max_n = if n < 0 { MAX_STR_SCAN } else { n.cast_unsigned().to_u64() }
+    let i = 0u64
+    while i < max_n {
+        let .Some(pa) = checked_add64(a_va, i) else { break }
+        let .Some(pb) = checked_add64(b_va, i) else { break }
+        let ca = rd_u8(pa)
+        let cb = rd_u8(pb)
+        let fa = if ci { ascii_upper_u8(ca) } else { ca }
+        let fb = if ci { ascii_upper_u8(cb) } else { cb }
+        if fa < fb { return -1 }
+        if fa > fb { return 1 }
+        if ca == 0u8 { return 0 }
+        i += 1u64
+    }
+    0
+}
+
+pub fn str_cmp_n_w(a_va: u64, b_va: u64, n: i32, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a_va == 0u64 || b_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -2
+    }
+    if n == 0 { return 0 }
+    let max_n = if n < 0 { MAX_STR_SCAN } else { n.cast_unsigned().to_u64() }
+    let i = 0u64
+    while i < max_n {
+        let .Some(pa) = checked_add64(a_va, i * 2u64) else { break }
+        let .Some(pb) = checked_add64(b_va, i * 2u64) else { break }
+        if !checked_va_span(pa, 2u64) || !checked_va_span(pb, 2u64) { break }
+        let ca = rd_u16(pa)
+        let cb = rd_u16(pb)
+        let fa = if ci { wupper_u16(ca) } else { ca }
+        let fb = if ci { wupper_u16(cb) } else { cb }
+        if fa < fb { return -1 }
+        if fa > fb { return 1 }
+        if ca == 0u16 { return 0 }
+        i += 1u64
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn parse_dec_i32(units: [u16]) -> i32 {
+    if units.is_empty() { return 0 }
+    let i = 0u64
+    let neg = units[0] == 45u16
+    if neg { i = 1u64 }
+    let start = i
+    let val: i64 = 0
+    while i < units.len() {
+        let c = units[i]
+        if c < 48u16 || c > 57u16 { break }
+        val = val * 10 + (c - 48u16).to_i64()
+        i += 1u64
+    }
+    if i == start { return 0 }
+    let out = if neg { 0 - val } else { val }
+    (out.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+pub fn str_to_int_a(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0 }
+    let units: Vec<u16> = []
+    let i = 0u64
+    while i < 64u64 {
+        let .Some(cur) = checked_add64(s_va, i) else { break }
+        let c = rd_u8(cur)
+        if c == 0u8 { break }
+        units.push(c.to_u16())
+        i += 1u64
+    }
+    parse_dec_i32(units.view_of())
+}
+
+pub fn str_to_int_w(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return 0 }
+    let units = read_wide_units_z(s_va, 64u64)
+    parse_dec_i32(units.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Icons, DrawShadowText, CreateMappedBitmap, MirrorIcon
+// ---------------------------------------------------------------------------
+
+pub fn load_icon_with_scale_down(
+    hinst: u64,
+    name_va: u64,
+    cx: i32,
+    cy: i32,
+    picon_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if picon_va == 0u64 || !can_write_guest(picon_va, 8u64) {
+        return E_POINTER
+    }
+    wr_u64(picon_va, 0u64)
+    if name_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let flags = if hinst != 0u64 || name_va <= 0xFFFFu64 { 0u32 } else { LR_LOADFROMFILE }
+    let h = Comctl32ExtHost.load_image_w(hinst, name_va, IMAGE_ICON, cx, cy, flags)
+    if h == 0u64 {
+        let e = get_last_error()
+        if e == 0u32 { return E_FAIL }
+        return (0x8007_0000u32 | (e & 0xFFFFu32)).cast_signed()
+    }
+    wr_u64(picon_va, h)
+    S_OK
+}
+
+pub fn load_icon_metric(
+    hinst: u64,
+    name_va: u64,
+    lims: i32,
+    picon_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if picon_va == 0u64 || !can_write_guest(picon_va, 8u64) {
+        return E_POINTER
+    }
+    let (cx, cy) = match lims {
+        LIM_SMALL => (
+            Comctl32ExtHost.get_system_metrics(SM_CXSMICON),
+            Comctl32ExtHost.get_system_metrics(SM_CYSMICON),
+        )
+        LIM_LARGE => (
+            Comctl32ExtHost.get_system_metrics(SM_CXICON),
+            Comctl32ExtHost.get_system_metrics(SM_CYICON),
+        )
+        _ => {
+            wr_u64(picon_va, 0u64)
+            return E_INVALIDARG
+        }
+    }
+    load_icon_with_scale_down(hinst, name_va, cx, cy, picon_va)
+}
+
+pub fn draw_shadow_text(
+    mut state: Comctl32ExtState,
+    hdc: u64,
+    text_va: u64,
+    cch: u32,
+    rect_va: u64,
+    flags: u32,
+    cr_text: u32,
+    cr_shadow: u32,
+    ix_offset: i32,
+    iy_offset: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if hdc == 0u64 || text_va == 0u64 || rect_va == 0u64 || !can_read_guest(rect_va, 16u64) {
+        return 0
+    }
+    let r = rd_rect(rect_va)
+    let shadow_va = heap_alloc_zero(mut state, 16u64)
+    if shadow_va == 0u64 { return 0 }
+    wr_rect(shadow_va, Rect {
+        left: sat_add_i32(r.left, ix_offset)
+        top: sat_add_i32(r.top, iy_offset)
+        right: sat_add_i32(r.right, ix_offset)
+        bottom: sat_add_i32(r.bottom, iy_offset)
+    })
+    let bk = Comctl32ExtHost.set_bk_mode(hdc, TRANSPARENT_BK)
+    let old_clr = Comctl32ExtHost.set_text_color(hdc, cr_shadow)
+    let _ = Comctl32ExtHost.draw_text_w(hdc, text_va, cch.cast_signed(), shadow_va, flags)
+    let _ = Comctl32ExtHost.set_text_color(hdc, cr_text)
+    let ret = Comctl32ExtHost.draw_text_w(hdc, text_va, cch.cast_signed(), rect_va, flags)
+    let _ = Comctl32ExtHost.set_text_color(hdc, old_clr)
+    let _ = Comctl32ExtHost.set_bk_mode(hdc, bk)
+    heap_free_ptr(mut state, shadow_va)
+    ret
+}
+
+pub fn create_mapped_bitmap(
+    hinst: u64,
+    id_bitmap: u64,
+    _w_flags: u32,
+    _color_map_va: u64,
+    _num_maps: i32,
+) -> u64 needs { Comctl32ExtHost } {
+    Comctl32ExtHost.load_bitmap_w(hinst, id_bitmap)
+}
+
+pub fn mirror_icon(
+    small_va: u64,
+    large_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if small_va != 0u64 && large_va != 0u64 && small_va != large_va
+        && abs_diff_u64(small_va, large_va) < 8u64
+    {
+        return WIN32_FALSE
+    }
+    let old_small = 0u64
+    if small_va != 0u64 {
+        if !can_read_guest(small_va, 8u64) || !can_write_guest(small_va, 8u64) {
+            return WIN32_FALSE
+        }
+        old_small = rd_u64(small_va)
+    }
+    let old_large = 0u64
+    if large_va != 0u64 {
+        if !can_read_guest(large_va, 8u64) || !can_write_guest(large_va, 8u64) {
+            return WIN32_FALSE
+        }
+        old_large = rd_u64(large_va)
+    }
+    let new_small = 0u64
+    if small_va != 0u64 && old_small != 0u64 {
+        let .Some(m) = Comctl32ExtHost.mirror_icon(old_small) else {
+            return WIN32_FALSE
+        }
+        new_small = m
+    }
+    let new_large = 0u64
+    if large_va != 0u64 && old_large != 0u64 {
+        if small_va == large_va {
+            new_large = new_small
+        } else {
+            let .Some(m) = Comctl32ExtHost.mirror_icon(old_large) else {
+                if new_small != 0u64 {
+                    let _ = Comctl32ExtHost.destroy_icon(new_small)
+                }
+                return WIN32_FALSE
+            }
+            new_large = m
+        }
+    }
+    if small_va != 0u64 && old_small != 0u64 {
+        wr_u64(small_va, new_small)
+        let _ = Comctl32ExtHost.destroy_icon(old_small)
+    }
+    if large_va != 0u64 && large_va != small_va && old_large != 0u64 {
+        wr_u64(large_va, new_large)
+        let _ = Comctl32ExtHost.destroy_icon(old_large)
+    }
+    WIN32_TRUE
+}

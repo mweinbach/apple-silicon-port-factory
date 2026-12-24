@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/comctl32_v6.rs and comctl32/image_stream.rs.
+// Image-list streaming and IImageList/IImageList2 COM methods follow Wine 12.0-rc2
+// dlls/comctl32/imagelist.c (LGPL-2.1-or-later).
+// Copyright 1998 Eric Kohl, 2000 Jason Mawdsley, 2001 and 2004 Michael Stefaniuc,
+// 2001 Charles Loep, 2002 Dimitrie O. Paun, 2009 Owen Rudge.
+
+/// `ImageList_Write`/`WriteEx`/`Read` `IStream` codecs,
+/// `HIMAGELIST_QueryInterface`, `ImageList_CoCreateInstance`, and the 44-slot
+/// `IImageList` / `IImageList2` COM vtable dispatcher.
+namespace win32_comctl32_ext
+
+pub fn image_list_write(
+    mut state: Comctl32ExtState,
+    himl: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if stream_va == 0u64 { return WIN32_FALSE }
+    let .Some(rec) = state.image_lists.remove(himl) else { return WIN32_FALSE }
+    let count = rec.images.len()
+    let max_c = rec.storage.max
+    let cx = rec.cx
+    let cy = rec.cy
+    let flags = rec.flags
+    let bk = rec.bk_color
+    let grow = rec.storage.grow
+    let ovs = [rec.overlays[0], rec.overlays[1], rec.overlays[2], rec.overlays[3]]
+    let pal = rec.storage.palette.clone()
+    let cells: Vec<(u64, u64)> = Vec.with_capacity(count)
+    for i in 0u64..count { cells.push((rec.images[i].hbm_image, rec.images[i].hbm_mask)) }
+    state.image_lists.insert(himl, move rec)
+
+    if count > 65535u64 || max_c > 65535u64 || count > max_c { return WIN32_FALSE }
+    let .Some(grid) = iml_grid_new(cx, cy, max_c) else { return WIN32_FALSE }
+    let .Some(depth) = iml_bpp(flags) else { return WIN32_FALSE }
+    let .Some(color) = dib_new(grid, depth) else { return WIN32_FALSE }
+    if !pal.is_empty() && pal.len() == color.palette.len() { color.palette = move pal }
+    let mask_opt: Option<ImlDib> = if (flags & ILC_MASK) != 0u32 {
+        let .Some(md) = dib_new(grid, 1u64) else { return WIN32_FALSE }
+        .Some(move md)
+    } else {
+        .None
+    }
+    for i in 0u64..count {
+        let x0 = (i % IML_TILE_COUNT) * grid.cx
+        let y0 = (i / IML_TILE_COUNT) * grid.cy
+        let .Some(cp) = iml_read_pixels(mut state, cells[i].0, cx, cy) else { return WIN32_FALSE }
+        for k in 0u64..(grid.cx * grid.cy) {
+            let o = k * 4u64
+            dib_set_pixel(mut color, x0 + (k % grid.cx), y0 + (k / grid.cx), cp[o], cp[o + 1u64], cp[o + 2u64], cp[o + 3u64])
+        }
+        if std.mem.take(mut mask_opt) is .Some(md) {
+            let .Some(mp) = iml_read_pixels(mut state, cells[i].1, cx, cy) else { return WIN32_FALSE }
+            for k in 0u64..(grid.cx * grid.cy) {
+                let o = k * 4u64
+                dib_set_pixel(mut md, x0 + (k % grid.cx), y0 + (k / grid.cx), mp[o], mp[o + 1u64], mp[o + 2u64], mp[o + 3u64])
+            }
+            mask_opt = .Some(move md)
+        }
+    }
+    let hdr = Vec.zeroed_u8(IML_HEAD_SIZE)
+    put_le16(mut hdr.view_of_mut(), 0u64, 0x4C49u16)
+    put_le16(mut hdr.view_of_mut(), 2u64, 0x0101u16)
+    put_le16(mut hdr.view_of_mut(), 4u64, count.to_u16())
+    put_le16(mut hdr.view_of_mut(), 6u64, max_c.to_u16())
+    put_le16(mut hdr.view_of_mut(), 8u64, grow)
+    put_le16(mut hdr.view_of_mut(), 10u64, grid.cx.to_u16())
+    put_le16(mut hdr.view_of_mut(), 12u64, grid.cy.to_u16())
+    put_le32(mut hdr.view_of_mut(), 14u64, bk)
+    put_le16(mut hdr.view_of_mut(), 18u64, (flags & 0xFFFFu32).to_u16())
+    for k in 0u64..4u64 {
+        put_le16(mut hdr.view_of_mut(), 20u64 + k * 2u64, (ovs[k].cast_unsigned() & 0xFFFFu32).to_u16())
+    }
+    if !stream_write_all(mut state, stream_va, hdr.view_of()) { return WIN32_FALSE }
+    if !dib_write_stream(mut state, color, stream_va) { return WIN32_FALSE }
+    if mask_opt is .Some(md) {
+        if !dib_write_stream(mut state, md, stream_va) { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+pub fn image_list_write_ex(
+    mut state: Comctl32ExtState,
+    himl: u64,
+    _dw_flags: u32,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if image_list_write(mut state, himl, stream_va) != WIN32_FALSE { S_OK } else { E_FAIL }
+}
+
+priv fn dib_load_cell_into_hbm(
+    mut state: Comctl32ExtState,
+    d: ImlDib,
+    index: u64,
+    hbm: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let x0 = (index % IML_TILE_COUNT) * d.grid.cx
+    let y0 = (index / IML_TILE_COUNT) * d.grid.cy
+    let cell = Vec.zeroed_u8(d.grid.cx * d.grid.cy * 4u64)
+    let k = 0u64
+    for y in y0..(y0 + d.grid.cy) {
+        for x in x0..(x0 + d.grid.cx) {
+            let (b, g, r, a) = dib_pixel(d, x, y)
+            set_pal(mut cell.view_of_mut(), k, b, g, r, a)
+            k += 1u64
+        }
+    }
+    let va = heap_alloc_bytes(mut state, cell.view_of())
+    if va == 0u64 { return false }
+    let set = Comctl32ExtHost.set_bitmap_bits(hbm, cell.len().to_u32(), va)
+    heap_free_ptr(mut state, va)
+    set == cell.len().to_i32()
+}
+
+pub fn image_list_read(
+    mut state: Comctl32ExtState,
+    stream_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(hdr) = stream_read_exact(mut state, stream_va, IML_HEAD_SIZE) else { return 0u64 }
+    if hdr[0] != 73u8 || hdr[1] != 76u8 || hdr[2] != 1u8 || hdr[3] != 1u8 { return 0u64 }
+    let count = le_u16(hdr.view_of(), 4u64).to_u64()
+    let max_c = le_u16(hdr.view_of(), 6u64).to_u64()
+    let grow = le_u16(hdr.view_of(), 8u64).to_i32()
+    let cx = le_u16(hdr.view_of(), 10u64).to_i32()
+    let cy = le_u16(hdr.view_of(), 12u64).to_i32()
+    let bk = le_u32(hdr.view_of(), 14u64)
+    let flags = le_u16(hdr.view_of(), 18u64).to_u32()
+    if count > max_c || iml_bpp(flags).is_none() { return 0u64 }
+    let .Some(grid) = iml_grid_new(cx, cy, max_c) else { return 0u64 }
+    let .Some(color) = dib_read_stream(mut state, stream_va, grid, false) else { return 0u64 }
+    let mask_opt: Option<ImlDib> = if (flags & ILC_MASK) != 0u32 {
+        let .Some(md) = dib_read_stream(mut state, stream_va, grid, true) else { return 0u64 }
+        .Some(move md)
+    } else {
+        .None
+    }
+    let list = image_list_create(mut state, cx, cy, flags, max_c.to_i32(), grow)
+    if list == 0u64 { return 0u64 }
+    if image_list_set_image_count(mut state, list, count.to_u32()) == WIN32_FALSE {
+        let _ = image_list_destroy(mut state, list)
+        return 0u64
+    }
+    let cells: Vec<(u64, u64)> = []
+    if state.image_lists.get_view(list) is .Some(rec) {
+        for i in 0u64..rec.images.len() { cells.push((rec.images[i].hbm_image, rec.images[i].hbm_mask)) }
+    }
+    let ok = cells.len() == count
+    for i in 0u64..count {
+        if !ok { break }
+        if !dib_load_cell_into_hbm(mut state, color, i, cells[i].0) {
+            ok = false
+            break
+        }
+        if mask_opt is .Some(md) {
+            if !dib_load_cell_into_hbm(mut state, md, i, cells[i].1) {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok {
+        let _ = image_list_destroy(mut state, list)
+        return 0u64
+    }
+    if state.image_lists.remove(list) is .Some(rec) {
+        rec.storage = image_storage_new(max_c.to_i32(), grow)
+        rec.storage.max = max_c
+        rec.storage.palette = move color.palette
+        rec.bk_color = if bk == CLR_DEFAULT { CLR_NONE } else { bk }
+        for k in 0u64..4u64 {
+            let ov = u16_to_i32_sext(le_u16(hdr.view_of(), 20u64 + k * 2u64))
+            if ov >= 0 && ov.cast_unsigned().to_u64() < rec.images.len() {
+                rec.overlays[k] = ov
+            }
+        }
+        state.image_lists.insert(list, move rec)
+    }
+    list
+}
+
+pub fn himagelist_query_interface(
+    mut state: Comctl32ExtState,
+    himl: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    iml_qi(mut state, himl, riid_va, ppv_va)
+}
+
+pub fn image_list_co_create_instance(
+    mut state: Comctl32ExtState,
+    rclsid_va: u64,
+    punk_outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if ppv_va == 0u64 || !can_write_guest(ppv_va, 8u64) { return E_POINTER }
+    wr_u64(ppv_va, 0u64)
+    if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some((lo, hi)) = read_guid(rclsid_va) else { return E_INVALIDARG }
+    if lo != CLSID_IMAGELIST_LO || hi != CLSID_IMAGELIST_HI { return CLASS_E_CLASSNOTAVAILABLE }
+    let himl = image_list_create(mut state, 16, 16, ILC_MASK | 0x20u32, 0, 4)
+    if himl == 0u64 { return E_OUTOFMEMORY }
+    let hr = iml_qi(mut state, himl, riid_va, ppv_va)
+    let _ = image_list_destroy(mut state, himl)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IImageList (0..31) & IImageList2 (32..43) COM vtable dispatch (44 arms)
+// ---------------------------------------------------------------------------
+
+priv fn hr_bool(ok: i32, err: i32) -> u64 {
+    i32_to_rax(if ok != WIN32_FALSE { S_OK } else { err })
+}
+
+priv fn iml_resize(
+    mut state: Comctl32ExtState,
+    himl: u64,
+    x_size: i32,
+    y_size: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if x_size <= 0 || y_size <= 0 { return E_INVALIDARG }
+    let .Some(rec) = state.image_lists.remove(himl) else { return E_INVALIDARG }
+    if !iml_valid_size(x_size, y_size, rec.images.len()) {
+        state.image_lists.insert(himl, move rec)
+        return E_INVALIDARG
+    }
+    let pal = iml_effective_palette(rec.storage, rec.flags)
+    let resized: Vec<ImageSlot> = Vec.with_capacity(rec.images.len())
+    let ok = for i in 0u64..rec.images.len() {
+        let s = rec.images[i]
+        match copy_slot(mut state, s, x_size, y_size, rec.flags, pal.view_of()) {
+            .Some(c0) => {
+                let c = c0
+                if !s.has_orig {
+                    c.has_orig = true
+                    c.orig_cx = rec.cx
+                    c.orig_cy = rec.cy
+                }
+                resized.push(c)
+            }
+            .None => break false
+        }
+    } else {
+        true
+    }
+    if !ok {
+        discard_slots(resized.view_of())
+        state.image_lists.insert(himl, move rec)
+        return E_OUTOFMEMORY
+    }
+    let old = std.mem.replace(mut rec.images, move resized)
+    rec.cx = x_size
+    rec.cy = y_size
+    state.image_lists.insert(himl, move rec)
+    discard_slots(old.view_of())
+    S_OK
+}
+
+priv fn iml_initialize(
+    mut state: Comctl32ExtState,
+    himl: u64,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    c_initial: i32,
+    c_grow: i32,
+) -> i32 needs { Comctl32ExtHost } {
+    if cx < 0 || cy < 0 || c_initial < 0 { return E_INVALIDARG }
+    if !iml_valid_size(cx, cy, 1u64) && !((flags & 0xFEu32) == 0xFEu32 && (cx == 0 || cy == 0)) {
+        return E_INVALIDARG
+    }
+    let .Some(rec) = state.image_lists.remove(himl) else { return E_INVALIDARG }
+    rec.cx = cx
+    rec.cy = cy
+    rec.flags = flags
+    rec.storage = image_storage_new(c_initial, c_grow)
+    rec.bk_color = CLR_NONE
+    rec.overlays = [-1i32; 15]
+    let old = std.mem.replace(mut rec.images, Vec.with_capacity(min_u64(c_initial.cast_unsigned().to_u64(), 1024u64)))
+    state.image_lists.insert(himl, move rec)
+    discard_slots(old.view_of())
+    S_OK
+}
+
+pub fn dispatch_iml_com_slot(
+    mut state: Comctl32ExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(i32_to_rax(iml_qi(mut state, this, a.rdx, a.r8)))
+        1u32 => .Some(iml_add_ref(mut state, this).to_u64())
+        2u32 => .Some(iml_release(mut state, this).to_u64())
+        3u32 => {
+            let idx = image_list_add(mut state, this, a.rdx, a.r8)
+            if a.r9 != 0u64 && can_write_guest(a.r9, 4u64) { wr_i32(a.r9, idx) }
+            .Some(i32_to_rax(if idx >= 0 { S_OK } else { E_FAIL }))
+        }
+        4u32 => {
+            let idx = image_list_replace_icon(mut state, this, low_i32(a.rdx), a.r8)
+            if a.r9 != 0u64 && can_write_guest(a.r9, 4u64) { wr_i32(a.r9, idx) }
+            .Some(i32_to_rax(if idx >= 0 { S_OK } else { E_FAIL }))
+        }
+        5u32 => .Some(hr_bool(image_list_set_overlay_image(mut state, this, low_i32(a.rdx), low_i32(a.r8)), E_INVALIDARG))
+        6u32 => .Some(hr_bool(image_list_replace(mut state, this, low_i32(a.rdx), a.r8, a.r9), E_INVALIDARG))
+        7u32 => {
+            let idx = image_list_add_masked(mut state, this, a.rdx, low_u32(a.r8))
+            if a.r9 != 0u64 && can_write_guest(a.r9, 4u64) { wr_i32(a.r9, idx) }
+            .Some(i32_to_rax(if idx >= 0 { S_OK } else { E_FAIL }))
+        }
+        8u32 => .Some(hr_bool(image_list_draw_indirect(mut state, a.rdx), E_INVALIDARG))
+        9u32 => .Some(hr_bool(image_list_remove(mut state, this, low_i32(a.rdx)), E_INVALIDARG))
+        10u32 => {
+            if a.r9 == 0u64 { return .Some(i32_to_rax(E_FAIL)) }
+            if !can_write_guest(a.r9, 8u64) { return .Some(i32_to_rax(E_POINTER)) }
+            let h = image_list_get_icon(mut state, this, low_i32(a.rdx), low_u32(a.r8))
+            if h == 0u64 { return .Some(i32_to_rax(E_FAIL)) }
+            wr_u64(a.r9, h)
+            .Some(i32_to_rax(S_OK))
+        }
+        11u32 => .Some(hr_bool(image_list_get_image_info(state, this, low_i32(a.rdx), a.r8), E_INVALIDARG))
+        12u32 => {
+            let .Some(s0) = a.arg(4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(hr_bool(image_list_copy(mut state, this, low_i32(a.rdx), a.r8, low_i32(a.r9), low_u32(s0)), E_INVALIDARG))
+        }
+        13u32 => {
+            let .Some(dx) = a.arg(4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(dy) = a.arg(5u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(riid) = a.arg(6u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(ppv) = a.arg(7u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if ppv == 0u64 || !can_write_guest(ppv, 8u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_u64(ppv, 0u64)
+            let merged = image_list_merge(mut state, this, low_i32(a.rdx), a.r8, low_i32(a.r9), low_i32(dx), low_i32(dy))
+            if merged == 0u64 { return .Some(i32_to_rax(E_FAIL)) }
+            let hr = iml_qi(mut state, merged, riid, ppv)
+            let _ = image_list_destroy(mut state, merged)
+            .Some(i32_to_rax(hr))
+        }
+        14u32 => {
+            if a.r8 == 0u64 || !can_write_guest(a.r8, 8u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            let dup = image_list_duplicate(mut state, this)
+            if dup == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            let hr = iml_qi(mut state, dup, a.rdx, a.r8)
+            let _ = image_list_destroy(mut state, dup)
+            .Some(i32_to_rax(hr))
+        }
+        15u32 => .Some(hr_bool(image_list_get_image_rect(state, this, low_i32(a.rdx), a.r8), E_INVALIDARG))
+        16u32 => .Some(hr_bool(image_list_get_icon_size(state, this, a.rdx, a.r8), E_INVALIDARG))
+        17u32 => .Some(hr_bool(image_list_set_icon_size(mut state, this, low_i32(a.rdx), low_i32(a.r8)), E_INVALIDARG))
+        18u32 => {
+            if a.rdx == 0u64 || !can_write_guest(a.rdx, 4u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_i32(a.rdx, image_list_get_image_count(state, this))
+            .Some(i32_to_rax(S_OK))
+        }
+        19u32 => .Some(hr_bool(image_list_set_image_count(mut state, this, low_u32(a.rdx)), E_INVALIDARG))
+        20u32 => {
+            let old = image_list_set_bk_color(mut state, this, low_u32(a.rdx))
+            if a.r8 != 0u64 && can_write_guest(a.r8, 4u64) { wr_u32(a.r8, old) }
+            .Some(i32_to_rax(S_OK))
+        }
+        21u32 => {
+            if a.rdx == 0u64 || !can_write_guest(a.rdx, 4u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_u32(a.rdx, image_list_get_bk_color(state, this))
+            .Some(i32_to_rax(S_OK))
+        }
+        22u32 => .Some(hr_bool(image_list_begin_drag(mut state, this, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9)), E_FAIL))
+        23u32 => {
+            image_list_end_drag(mut state)
+            .Some(i32_to_rax(S_OK))
+        }
+        24u32 => .Some(hr_bool(image_list_drag_enter(mut state, a.rdx, low_i32(a.r8), low_i32(a.r9)), E_FAIL))
+        25u32 => .Some(hr_bool(image_list_drag_leave(mut state, a.rdx), E_FAIL))
+        26u32 => .Some(hr_bool(image_list_drag_move(mut state, low_i32(a.rdx), low_i32(a.r8)), E_FAIL))
+        27u32 => {
+            let .Some(dy) = a.arg(4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(hr_bool(image_list_set_drag_cursor_image(mut state, a.rdx, low_i32(a.r8), low_i32(a.r9), low_i32(dy)), E_FAIL))
+        }
+        28u32 => .Some(hr_bool(image_list_drag_show_nolock(mut state, low_i32(a.rdx)), E_FAIL))
+        29u32 => {
+            let .Some(ppv) = a.arg(4u64) else { return .Some(i32_to_rax(E_POINTER)) }
+            if ppv == 0u64 || !can_write_guest(ppv, 8u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_u64(ppv, 0u64)
+            let himl = image_list_get_drag_image(state, a.rdx, a.r8)
+            if himl == 0u64 { return .Some(i32_to_rax(E_FAIL)) }
+            .Some(i32_to_rax(iml_qi(mut state, himl, a.r9, ppv)))
+        }
+        30u32 => {
+            if a.r8 == 0u64 || !can_write_guest(a.r8, 4u64) { return .Some(i32_to_rax(E_POINTER)) }
+            let idx = low_i32(a.rdx)
+            if idx < 0 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let info: Option<(u32, i32, i32, u64)> = match state.image_lists.get_view(this) {
+                .Some(r) => if idx.cast_unsigned().to_u64() < r.images.len() {
+                    .Some((r.flags, r.cx, r.cy, r.images[idx.cast_unsigned().to_u64()].hbm_image))
+                } else { .None }
+                .None => .None
+            }
+            let .Some((fl, cx, cy, hbm)) = info else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let has_a = false
+            if (fl & 0xFEu32) == 32u32 {
+                let .Some(px) = iml_read_pixels(mut state, hbm, cx, cy) else { return .Some(i32_to_rax(E_FAIL)) }
+                for k in 0u64..(px.len() / 4u64) {
+                    if px[k * 4u64 + 3u64] != 0u8 {
+                        has_a = true
+                        break
+                    }
+                }
+            }
+            wr_u32(a.r8, if has_a { 1u32 } else { 0u32 })
+            .Some(i32_to_rax(S_OK))
+        }
+        31u32 => {
+            let ov = low_i32(a.rdx)
+            if a.r8 == 0u64 || ov < 1 || ov > 15 || !can_write_guest(a.r8, 4u64) {
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            let .Some(rec) = state.image_lists.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            wr_i32(a.r8, rec.overlays[(ov - 1).cast_unsigned().to_u64()])
+            .Some(i32_to_rax(S_OK))
+        }
+        32u32 => .Some(i32_to_rax(iml_resize(mut state, this, low_i32(a.rdx), low_i32(a.r8))))
+        33u32 => {
+            let .Some(pcy) = a.arg(4u64) else { return .Some(i32_to_rax(E_POINTER)) }
+            if a.r9 == 0u64 || pcy == 0u64 || !can_write_guest(a.r9, 4u64) || !can_write_guest(pcy, 4u64) {
+                return .Some(i32_to_rax(E_POINTER))
+            }
+            let idx = low_i32(a.rdx)
+            let .Some(rec) = state.image_lists.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if idx < 0 || idx.cast_unsigned().to_u64() >= rec.images.len() { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let s = rec.images[idx.cast_unsigned().to_u64()]
+            wr_i32(a.r9, if s.has_orig { s.orig_cx } else { rec.cx })
+            wr_i32(pcy, if s.has_orig { s.orig_cy } else { rec.cy })
+            .Some(i32_to_rax(S_OK))
+        }
+        34u32 => {
+            let idx = low_i32(a.rdx)
+            let cx = low_i32(a.r8)
+            let cy = low_i32(a.r9)
+            if idx < 0 || cx < 0 || cy < 0 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(rec) = state.image_lists.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if idx.cast_unsigned().to_u64() >= rec.images.len() {
+                state.image_lists.insert(this, move rec)
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            let u = idx.cast_unsigned().to_u64()
+            rec.images[u].has_orig = true
+            rec.images[u].orig_cx = cx
+            rec.images[u].orig_cy = cy
+            state.image_lists.insert(this, move rec)
+            .Some(i32_to_rax(S_OK))
+        }
+        35u32 => {
+            if !state.image_lists.contains(this) { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if a.rdx != 0u64 { let _ = com_call_slot(a.rdx, 1u64, 0u64, 0u64, 0u64) }
+            let .Some(rec) = state.image_lists.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let old = rec.callback
+            rec.callback = a.rdx
+            state.image_lists.insert(this, move rec)
+            if old != 0u64 { let _ = com_call_slot(old, 2u64, 0u64, 0u64, 0u64) }
+            .Some(i32_to_rax(S_OK))
+        }
+        36u32 => {
+            if a.r8 == 0u64 || !can_write_guest(a.r8, 8u64) { return .Some(i32_to_rax(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let cb = match state.image_lists.get_view(this) {
+                .Some(r) => r.callback
+                .None => return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            if cb == 0u64 { return .Some(i32_to_rax(E_NOINTERFACE)) }
+            let hr = match com_call_slot(cb, 0u64, a.rdx, a.r8, 0u64) {
+                .Some(v) => low_i32(v)
+                .None => E_NOINTERFACE
+            }
+            .Some(i32_to_rax(hr))
+        }
+        37u32 => {
+            let idx = low_i32(a.rdx)
+            let .Some(rec) = state.image_lists.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(if idx >= 0 && idx.cast_unsigned().to_u64() < rec.images.len() { S_OK } else { E_INVALIDARG }))
+        }
+        38u32 => {
+            if !state.image_lists.contains(this) { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let f = low_i32(a.rdx)
+            let l = low_i32(a.r8)
+            .Some(i32_to_rax(if f < 0 || (l != -1 && l < f) { E_INVALIDARG } else { S_OK }))
+        }
+        39u32 => {
+            if !state.image_lists.contains(this) { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            if !can_read_guest(a.rdx, 4u64) || rd_u32(a.rdx) < IML_DRAW_V3_SIZE {
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        40u32 => {
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            if !can_read_guest(a.rdx, 4u64) || !can_write_guest(a.rdx, 16u64) || rd_u32(a.rdx) != IML_STATS_SIZE {
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            let .Some(rec) = state.image_lists.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let n = rec.images.len().to_i32()
+            wr_u32(a.rdx, IML_STATS_SIZE)
+            wr_i32(a.rdx + 4u64, n)
+            wr_i32(a.rdx + 8u64, n)
+            wr_i32(a.rdx + 12u64, 0)
+            .Some(i32_to_rax(S_OK))
+        }
+        41u32 => {
+            let .Some(ci) = a.arg(4u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(cg) = a.arg(5u64) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(iml_initialize(mut state, this, low_i32(a.rdx), low_i32(a.r8), low_u32(a.r9), low_i32(ci), low_i32(cg))))
+        }
+        42u32 => .Some(hr_bool(image_list_replace(mut state, this, low_i32(a.rdx), a.r8, a.r9), E_INVALIDARG))
+        43u32 => .Some(hr_bool(image_list_copy(mut state, this, low_i32(a.rdx), a.r8, low_i32(a.r9), 0u32), E_INVALIDARG))
+        _ => .None
+    }
+}

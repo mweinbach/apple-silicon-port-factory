@@ -1,0 +1,1452 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{comctl32_v6.rs,uxtheme.rs,
+// comctl32/controls.rs,comctl32/draglist.rs,comctl32/reader.rs}.
+// Based on Wine 12.0-rc2 dlls/comctl32/{commctrl,draglist,flatsb,smoothscroll}.c
+// (LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun, 1998 Juergen Schmied, 1998 Alex Priem,
+// 1998-2000 Eric Kohl, 2000 Marcus Meissner, 2004 Robert Shearman,
+// 2014-2015 Michael Müller, and the Wine project authors.
+
+/// Window subclassing (`#410..#413`), `TaskDialog`/`TaskDialogIndirect`
+/// (`#344..#345`), `FlatSB_*`, MRU lists (`#151..#157`, `#167`, `#169`,
+/// `#400..#404`), status bar helpers, `MenuHelp`/`ShowHideMenuCtl`/
+/// `GetEffectiveClientRect`/`SendNotify`/`SendNotifyEx`/`SetPathWordBreakProc`,
+/// drag-list subclass (`MakeDragList`/`LBItemFromPt`/`DrawInsert`),
+/// `SmoothScrollWindow` (`#382`), and ordinal-only `#383` (`DoReaderMode`).
+namespace win32_comctl32_ext
+
+// ---------------------------------------------------------------------------
+// Window Subclassing (ordinals 410..413)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct SubclassNode {
+    seq: u64 = 0
+    pfn: u64 = 0
+    id: u64 = 0
+    ref_data: u64 = 0
+}
+
+priv struct SubclassHeader {
+    orig_wndproc: u64
+    next_seq: u64
+    nodes: Vec<SubclassNode>
+    active_calls: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SubclassFrame {
+    hwnd: u64 = 0
+    last_seq: u64 = 0
+    orig_wndproc: u64 = 0
+}
+
+pub fn set_window_subclass(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+    ref_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if state.destroyed || hwnd == 0u64 || !Comctl32ExtHost.is_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let master = internal_cb_va(state, CB_SLOT_SUBCLASS_MASTER)
+    Comctl32ExtHost.register_native_va(master)
+    let hdr = match state.subclasses.remove(hwnd) {
+        .Some(existing) => move existing
+        .None => {
+            let prev = Comctl32ExtHost.set_window_long_ptr_w(hwnd, GWLP_WNDPROC, master.cast_signed()).cast_unsigned()
+            SubclassHeader { orig_wndproc: prev, next_seq: 1u64, nodes: [], active_calls: 0u64 }
+        }
+    }
+    let updated = for i in 0u64..hdr.nodes.len() {
+        if hdr.nodes[i].pfn == pfn && hdr.nodes[i].id == id {
+            hdr.nodes[i].ref_data = ref_data
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        let seq = hdr.next_seq
+        if hdr.next_seq < std.u64.MAX { hdr.next_seq += 1u64 }
+        hdr.nodes.push(SubclassNode { seq, pfn, id, ref_data })
+    }
+    state.subclasses.insert(hwnd, move hdr)
+    WIN32_TRUE
+}
+
+pub fn get_window_subclass(
+    state: Comctl32ExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+    pdw_ref_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if pdw_ref_va != 0u64 && can_write_guest(pdw_ref_va, 8u64) {
+        wr_u64(pdw_ref_va, 0u64)
+    }
+    if state.destroyed || hwnd == 0u64 || !Comctl32ExtHost.is_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(hdr) = state.subclasses.get_view(hwnd) else { return WIN32_FALSE }
+    for i in 0u64..hdr.nodes.len() {
+        if hdr.nodes[i].pfn == pfn && hdr.nodes[i].id == id {
+            if pdw_ref_va != 0u64 && can_write_guest(pdw_ref_va, 8u64) {
+                wr_u64(pdw_ref_va, hdr.nodes[i].ref_data)
+            }
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+priv fn try_detach_subclass(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    move hdr: SubclassHeader,
+) -> Option<u64> {
+    if hdr.nodes.is_empty() && hdr.active_calls == 0u64 {
+        return .Some(hdr.orig_wndproc)
+    }
+    state.subclasses.insert(hwnd, move hdr)
+    .None
+}
+
+pub fn remove_window_subclass(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    pfn: u64,
+    id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if state.destroyed || hwnd == 0u64 || !Comctl32ExtHost.is_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if pfn == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(hdr) = state.subclasses.remove(hwnd) else { return WIN32_FALSE }
+    let pos: Option<u64> = .None
+    for i in 0u64..hdr.nodes.len() {
+        if hdr.nodes[i].pfn == pfn && hdr.nodes[i].id == id {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = pos else {
+        state.subclasses.insert(hwnd, move hdr)
+        return WIN32_FALSE
+    }
+    let j = idx
+    let n = hdr.nodes.len()
+    while j + 1u64 < n {
+        hdr.nodes[j] = hdr.nodes[j + 1u64]
+        j += 1u64
+    }
+    let _ = hdr.nodes.try_pop()
+    if try_detach_subclass(mut state, hwnd, move hdr) is .Some(orig) {
+        let master = internal_cb_va(state, CB_SLOT_SUBCLASS_MASTER)
+        if Comctl32ExtHost.get_window_long_ptr_w(hwnd, GWLP_WNDPROC).cast_unsigned() == master {
+            let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, GWLP_WNDPROC, orig.cast_signed())
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn invoke_subclass_node(
+    mut state: Comctl32ExtState,
+    node: SubclassNode,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if node.pfn == internal_cb_va(state, CB_SLOT_DRAG_PROC) {
+        return drag_proc(mut state, hwnd, msg, wp, lp, node.id)
+    }
+    if node.pfn == internal_cb_va(state, CB_SLOT_CONTROL_PROC) {
+        return control_proc(mut state, hwnd, msg, wp, lp, node.id)
+    }
+    Comctl32ExtHost.call_guest(node.pfn, hwnd, msg.to_u64(), wp, lp, node.id, node.ref_data, 0u64, 0u64) ?? 0u64
+}
+
+pub fn def_subclass_proc(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if hwnd == 0u64 || state.destroyed { return 0u64 }
+    let found: Option<(u64, u64, u64)> = .None
+    let k = state.subclass_stack.len()
+    while k > 0u64 {
+        let f = state.subclass_stack[k - 1u64]
+        if f.hwnd == hwnd {
+            found = .Some((k - 1u64, f.last_seq, f.orig_wndproc))
+            break
+        }
+        k -= 1u64
+    }
+    let .Some((fidx, saved_seq, orig)) = found else {
+        return Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    let next_node: Option<SubclassNode> = match state.subclasses.get_view(hwnd) {
+        .Some(hdr) => {
+            let pick: Option<SubclassNode> = .None
+            let m = hdr.nodes.len()
+            while m > 0u64 {
+                let nd = hdr.nodes[m - 1u64]
+                if nd.seq < saved_seq {
+                    pick = .Some(nd)
+                    break
+                }
+                m -= 1u64
+            }
+            pick
+        }
+        .None => .None
+    }
+    let next_seq = match next_node { .Some(nd) => nd.seq, .None => 0u64 }
+    state.subclass_stack[fidx].last_seq = next_seq
+    let res = match next_node {
+        .Some(nd) => invoke_subclass_node(mut state, nd, hwnd, msg, wp, lp)
+        .None => if orig != 0u64 {
+            Comctl32ExtHost.call_guest(orig, hwnd, msg.to_u64(), wp, lp, 0u64, 0u64, 0u64, 0u64)
+                ?? Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        } else {
+            Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+    }
+    if fidx < state.subclass_stack.len() {
+        state.subclass_stack[fidx].last_seq = saved_seq
+    }
+    res
+}
+
+/// Dispatch a message through the newest installed subclass for `hwnd`
+/// (also invoked by `CB_SLOT_SUBCLASS_MASTER`).
+pub fn dispatch_subclass_message(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if hwnd == 0u64 || state.destroyed { return 0u64 }
+    let .Some(hdr) = state.subclasses.remove(hwnd) else {
+        return Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    hdr.active_calls += 1u64
+    let orig = hdr.orig_wndproc
+    let top_opt: Option<SubclassNode> = if hdr.nodes.is_empty() {
+        .None
+    } else {
+        .Some(hdr.nodes[hdr.nodes.len() - 1u64])
+    }
+    state.subclasses.insert(hwnd, move hdr)
+    let res = match top_opt {
+        .Some(nd) => {
+            state.subclass_stack.push(SubclassFrame { hwnd, last_seq: nd.seq, orig_wndproc: orig })
+            let r = invoke_subclass_node(mut state, nd, hwnd, msg, wp, lp)
+            let _ = state.subclass_stack.try_pop()
+            r
+        }
+        .None => Comctl32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    if state.subclasses.remove(hwnd) is .Some(h2) {
+        if h2.active_calls > 0u64 { h2.active_calls -= 1u64 }
+        if try_detach_subclass(mut state, hwnd, move h2) is .Some(o2) {
+            let master = internal_cb_va(state, CB_SLOT_SUBCLASS_MASTER)
+            if Comctl32ExtHost.get_window_long_ptr_w(hwnd, GWLP_WNDPROC).cast_unsigned() == master {
+                let _ = Comctl32ExtHost.set_window_long_ptr_w(hwnd, GWLP_WNDPROC, o2.cast_signed())
+            }
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// TaskDialog & TaskDialogIndirect (ordinals 344..345)
+// ---------------------------------------------------------------------------
+
+priv const TASKDIALOGCONFIG_SIZE: u32 = 160u32
+
+pub fn task_dialog_indirect(
+    cfg_va: u64,
+    pn_button_va: u64,
+    pn_radio_va: u64,
+    pf_ver_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if pn_button_va != 0u64 && can_write_guest(pn_button_va, 4u64) { wr_i32(pn_button_va, 0) }
+    if pn_radio_va != 0u64 && can_write_guest(pn_radio_va, 4u64) { wr_i32(pn_radio_va, 0) }
+    if pf_ver_va != 0u64 && can_write_guest(pf_ver_va, 4u64) { wr_i32(pf_ver_va, WIN32_FALSE) }
+    if cfg_va == 0u64 || !can_read_guest(cfg_va, 160u64) { return E_INVALIDARG }
+    if rd_u32(cfg_va) != TASKDIALOGCONFIG_SIZE { return E_INVALIDARG }
+    // Packed x64 offsets: cButtons @60 (u32), pButtons @64 (u64), cRadioButtons @76 (u32), pRadioButtons @80 (u64).
+    let c_buttons = rd_u32(cfg_va + 60u64)
+    let p_buttons = rd_u64(cfg_va + 64u64)
+    let c_radios = rd_u32(cfg_va + 76u64)
+    let p_radios = rd_u64(cfg_va + 80u64)
+    if (c_buttons > 0u32 && p_buttons == 0u64) || (c_radios > 0u32 && p_radios == 0u64) {
+        return E_INVALIDARG
+    }
+    Comctl32ExtHost.present_task_dialog_indirect(cfg_va, pn_button_va, pn_radio_va, pf_ver_va) ?? E_NOTIMPL
+}
+
+pub fn task_dialog(
+    mut state: Comctl32ExtState,
+    hwnd_owner: u64,
+    hinst: u64,
+    title_va: u64,
+    main_inst_va: u64,
+    content_va: u64,
+    common_buttons: u32,
+    icon_va: u64,
+    pn_button_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let cfg_va = heap_alloc_zero(mut state, 160u64)
+    if cfg_va == 0u64 { return E_OUTOFMEMORY }
+    wr_u32(cfg_va, TASKDIALOGCONFIG_SIZE)
+    wr_u64(cfg_va + 4u64, hwnd_owner)
+    wr_u64(cfg_va + 12u64, hinst)
+    wr_u32(cfg_va + 24u64, common_buttons)
+    wr_u64(cfg_va + 28u64, title_va)
+    wr_u64(cfg_va + 36u64, icon_va)
+    wr_u64(cfg_va + 44u64, main_inst_va)
+    wr_u64(cfg_va + 52u64, content_va)
+    let hr = task_dialog_indirect(cfg_va, pn_button_va, 0u64, 0u64)
+    heap_free_ptr(mut state, cfg_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Flat Scroll Bars (FlatSB_*)
+// ---------------------------------------------------------------------------
+
+priv const SIF_RANGE: u32 = 0x0001u32
+priv const SIF_PAGE: u32 = 0x0002u32
+priv const SIF_POS: u32 = 0x0004u32
+priv const SIF_TRACKPOS: u32 = 0x0010u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct FlatSbBar {
+    min: i32 = 0
+    max: i32 = 0
+    page: u32 = 0
+    pos: i32 = 0
+    track_pos: i32 = 0
+    visible: bool = false
+    enable_flags: u32 = 0
+}
+
+priv struct FlatSbWindow {
+    horz: FlatSbBar
+    vert: FlatSbBar
+    props: Map<i32, i64>
+}
+
+pub fn initialize_flat_sb(mut state: Comctl32ExtState, hwnd: u64) -> i32 {
+    if hwnd == 0u64 { return WIN32_FALSE }
+    if !state.flat_sb.contains(hwnd) {
+        state.flat_sb.insert(hwnd, FlatSbWindow {
+            horz: FlatSbBar.default()
+            vert: FlatSbBar.default()
+            props: Map.new()
+        })
+    }
+    WIN32_TRUE
+}
+
+pub fn uninitialize_flat_sb(mut state: Comctl32ExtState, hwnd: u64) -> i32 {
+    if hwnd == 0u64 { return E_FAIL }
+    if state.flat_sb.remove(hwnd).is_some() { S_OK } else { S_FALSE }
+}
+
+pub fn flat_sb_enable_scroll_bar(mut state: Comctl32ExtState, hwnd: u64, sb_flags: i32, arrows: u32) -> i32 {
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return WIN32_FALSE }
+    let ok = true
+    match sb_flags {
+        0 => win.horz.enable_flags = arrows
+        1 => win.vert.enable_flags = arrows
+        3 => {
+            win.horz.enable_flags = arrows
+            win.vert.enable_flags = arrows
+        }
+        _ => ok = false
+    }
+    state.flat_sb.insert(hwnd, move win)
+    bool_to_win32(ok)
+}
+
+pub fn flat_sb_show_scroll_bar(mut state: Comctl32ExtState, hwnd: u64, code: i32, show: i32) -> i32 {
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return WIN32_FALSE }
+    let vis = show != 0
+    let ok = true
+    match code {
+        0 => win.horz.visible = vis
+        1 => win.vert.visible = vis
+        3 => {
+            win.horz.visible = vis
+            win.vert.visible = vis
+        }
+        _ => ok = false
+    }
+    state.flat_sb.insert(hwnd, move win)
+    bool_to_win32(ok)
+}
+
+pub fn flat_sb_get_scroll_info(
+    state: Comctl32ExtState,
+    hwnd: u64,
+    code: i32,
+    lpsi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if lpsi_va == 0u64 || !can_read_guest(lpsi_va, 28u64) || !can_write_guest(lpsi_va, 28u64) {
+        return WIN32_FALSE
+    }
+    let .Some(win) = state.flat_sb.get_view(hwnd) else { return WIN32_FALSE }
+    let bar = match code {
+        0 => win.horz
+        1 => win.vert
+        _ => return WIN32_FALSE
+    }
+    let mask = rd_u32(lpsi_va + 4u64)
+    if (mask & SIF_RANGE) != 0u32 {
+        wr_i32(lpsi_va + 8u64, bar.min)
+        wr_i32(lpsi_va + 12u64, bar.max)
+    }
+    if (mask & SIF_PAGE) != 0u32 { wr_u32(lpsi_va + 16u64, bar.page) }
+    if (mask & SIF_POS) != 0u32 { wr_i32(lpsi_va + 20u64, bar.pos) }
+    if (mask & SIF_TRACKPOS) != 0u32 { wr_i32(lpsi_va + 24u64, bar.track_pos) }
+    WIN32_TRUE
+}
+
+priv fn apply_scroll_info(bar_in: FlatSbBar, mask: u32, n_min: i32, n_max: i32, n_page: u32, n_pos: i32) -> FlatSbBar {
+    let b = bar_in
+    if (mask & SIF_RANGE) != 0u32 {
+        b.min = n_min
+        b.max = n_max
+    }
+    if (mask & SIF_PAGE) != 0u32 { b.page = n_page }
+    if (mask & SIF_POS) != 0u32 {
+        b.pos = clamp_i32(n_pos, b.min, max_i32(b.max, b.min))
+        b.track_pos = b.pos
+    }
+    b
+}
+
+pub fn flat_sb_set_scroll_info(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    code: i32,
+    lpsi_va: u64,
+    _redraw: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if lpsi_va == 0u64 || !can_read_guest(lpsi_va, 28u64) { return 0 }
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return 0 }
+    let mask = rd_u32(lpsi_va + 4u64)
+    let n_min = rd_i32(lpsi_va + 8u64)
+    let n_max = rd_i32(lpsi_va + 12u64)
+    let n_page = rd_u32(lpsi_va + 16u64)
+    let n_pos = rd_i32(lpsi_va + 20u64)
+    let pos = 0
+    if code == 0 {
+        win.horz = apply_scroll_info(win.horz, mask, n_min, n_max, n_page, n_pos)
+        pos = win.horz.pos
+    } else if code == 1 {
+        win.vert = apply_scroll_info(win.vert, mask, n_min, n_max, n_page, n_pos)
+        pos = win.vert.pos
+    }
+    state.flat_sb.insert(hwnd, move win)
+    pos
+}
+
+pub fn flat_sb_get_scroll_pos(state: Comctl32ExtState, hwnd: u64, code: i32) -> i32 {
+    let .Some(win) = state.flat_sb.get_view(hwnd) else { return 0 }
+    match code { 0 => win.horz.pos, 1 => win.vert.pos, _ => 0 }
+}
+
+pub fn flat_sb_set_scroll_pos(mut state: Comctl32ExtState, hwnd: u64, code: i32, pos: i32, _redraw: i32) -> i32 {
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return 0 }
+    let prev = 0
+    if code == 0 {
+        prev = win.horz.pos
+        win.horz.pos = clamp_i32(pos, win.horz.min, max_i32(win.horz.max, win.horz.min))
+        win.horz.track_pos = win.horz.pos
+    } else if code == 1 {
+        prev = win.vert.pos
+        win.vert.pos = clamp_i32(pos, win.vert.min, max_i32(win.vert.max, win.vert.min))
+        win.vert.track_pos = win.vert.pos
+    }
+    state.flat_sb.insert(hwnd, move win)
+    prev
+}
+
+pub fn flat_sb_get_scroll_range(
+    state: Comctl32ExtState,
+    hwnd: u64,
+    code: i32,
+    lp_min_va: u64,
+    lp_max_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(win) = state.flat_sb.get_view(hwnd) else { return WIN32_FALSE }
+    let bar = match code { 0 => win.horz, 1 => win.vert, _ => return WIN32_FALSE }
+    if lp_min_va != 0u64 && can_write_guest(lp_min_va, 4u64) { wr_i32(lp_min_va, bar.min) }
+    if lp_max_va != 0u64 && can_write_guest(lp_max_va, 4u64) { wr_i32(lp_max_va, bar.max) }
+    WIN32_TRUE
+}
+
+pub fn flat_sb_set_scroll_range(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    code: i32,
+    min: i32,
+    max: i32,
+    _redraw: i32,
+) -> i32 {
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return WIN32_FALSE }
+    let ok = true
+    if code == 0 {
+        win.horz.min = min
+        win.horz.max = max
+        win.horz.pos = clamp_i32(win.horz.pos, min, max_i32(max, min))
+    } else if code == 1 {
+        win.vert.min = min
+        win.vert.max = max
+        win.vert.pos = clamp_i32(win.vert.pos, min, max_i32(max, min))
+    } else {
+        ok = false
+    }
+    state.flat_sb.insert(hwnd, move win)
+    bool_to_win32(ok)
+}
+
+pub fn flat_sb_get_scroll_prop(
+    state: Comctl32ExtState,
+    hwnd: u64,
+    index: i32,
+    p_val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if p_val_va == 0u64 || !can_write_guest(p_val_va, 8u64) { return WIN32_FALSE }
+    let .Some(win) = state.flat_sb.get_view(hwnd) else { return WIN32_FALSE }
+    let val = win.props.lookup(index) ?? 0i64
+    wr_u64(p_val_va, val.cast_unsigned())
+    WIN32_TRUE
+}
+
+pub fn flat_sb_set_scroll_prop(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    index: u32,
+    new_val: i64,
+    _redraw: i32,
+) -> i32 {
+    let .Some(win) = state.flat_sb.remove(hwnd) else { return WIN32_FALSE }
+    win.props.insert(index.cast_signed(), new_val)
+    state.flat_sb.insert(hwnd, move win)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// MRU Lists (ordinals 151..157, 167, 169, 400..404)
+// ---------------------------------------------------------------------------
+
+priv struct MruList {
+    max_items: u64
+    items: Vec<Vec<u8>>
+}
+
+pub fn create_mru_list(
+    mut state: Comctl32ExtState,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if info_va == 0u64 || !can_read_guest(info_va, 8u64) { return 0u64 }
+    let n_max = clamp_i32(rd_u32(info_va + 4u64).cast_signed(), 1, 29).cast_unsigned().to_u64()
+    let .Ok(raw) = try state.mru_lists.insert(.Other, MruList { max_items: n_max, items: [] }) else {
+        return 0u64
+    }
+    if (raw & HANDLE_PREFIX_MASK) != 0u64 {
+        match try state.mru_lists.close(raw) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return 0u64
+    }
+    tag_handle(MRU_HANDLE_TAG, raw)
+}
+
+pub fn free_mru_list(mut state: Comctl32ExtState, h_list: u64) -> i32 {
+    if untag_handle(h_list, MRU_HANDLE_TAG) is .Some(raw) {
+        match try state.mru_lists.close(raw) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    0
+}
+
+priv fn add_mru_bytes(mut state: Comctl32ExtState, h_list: u64, move data: Vec<u8>) -> i32 {
+    let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
+    let ok = state.mru_lists.get_mut(raw) { mut mru =>
+        let pos: Option<u64> = .None
+        for i in 0u64..mru.items.len() {
+            if mru.items[i].view_of() == data.view_of() {
+                pos = .Some(i)
+                break
+            }
+        }
+        if pos is .Some(idx) {
+            let j = idx
+            while j > 0u64 {
+                mru.items[j] = mru.items[j - 1u64].clone()
+                j -= 1u64
+            }
+            mru.items[0] = data.clone()
+        } else {
+            mru.items.push(data.clone())
+            let j = mru.items.len() - 1u64
+            while j > 0u64 {
+                mru.items[j] = mru.items[j - 1u64].clone()
+                j -= 1u64
+            }
+            mru.items[0] = data.clone()
+            while mru.items.len() > mru.max_items {
+                let _ = mru.items.try_pop()
+            }
+        }
+        true
+    }
+    if ok.is_some() { 0 } else { -1 }
+}
+
+pub fn add_mru_data(
+    mut state: Comctl32ExtState,
+    h_list: u64,
+    data_va: u64,
+    cb_data: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if data_va == 0u64 || cb_data == 0u32 { return -1 }
+    let len = min_u64(cb_data.to_u64(), MAX_ALLOC_BYTES)
+    if !can_read_guest(data_va, len) { return -1 }
+    add_mru_bytes(mut state, h_list, read_bytes_vec(data_va, len))
+}
+
+pub fn add_mru_string_a(
+    mut state: Comctl32ExtState,
+    h_list: u64,
+    s_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return -1 }
+    let bytes = read_ansi_bytes_z(s_va, 65536u64)
+    bytes.push(0u8)
+    add_mru_bytes(mut state, h_list, move bytes)
+}
+
+pub fn add_mru_string_w(
+    mut state: Comctl32ExtState,
+    h_list: u64,
+    s_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 { return -1 }
+    let units = read_wide_units_z(s_va, 65536u64)
+    let raw = Vec.zeroed_u8((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() { put_le16(mut raw.view_of_mut(), i * 2u64, units[i]) }
+    add_mru_bytes(mut state, h_list, move raw)
+}
+
+pub fn enum_mru_list_a(
+    state: Comctl32ExtState,
+    h_list: u64,
+    pos: i32,
+    buf_va: u64,
+    buf_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
+    let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
+    if pos < 0 { return mru.items.len().to_i32() }
+    let idx = pos.cast_unsigned().to_u64()
+    if idx >= mru.items.len() { return -1 }
+    let len = mru.items[idx].len()
+    if buf_va == 0u64 || buf_size == 0u32 {
+        return (if len > 0u64 { len - 1u64 } else { 0u64 }).to_i32()
+    }
+    let copy_len = min_u64(len, buf_size.to_u64())
+    if !can_write_guest(buf_va, copy_len) { return -1 }
+    if copy_len > 0u64 { port_guest_mem.GuestMemSys.write_from(buf_va, mru.items[idx].view_of(), copy_len) }
+    (if copy_len > 0u64 { copy_len - 1u64 } else { 0u64 }).to_i32()
+}
+
+pub fn enum_mru_list_w(
+    state: Comctl32ExtState,
+    h_list: u64,
+    pos: i32,
+    buf_va: u64,
+    buf_chars: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
+    let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
+    if pos < 0 { return mru.items.len().to_i32() }
+    let idx = pos.cast_unsigned().to_u64()
+    if idx >= mru.items.len() { return -1 }
+    let chars = mru.items[idx].len() / 2u64
+    if buf_va == 0u64 || buf_chars == 0u32 {
+        return (if chars > 0u64 { chars - 1u64 } else { 0u64 }).to_i32()
+    }
+    let copy_chars = min_u64(chars, buf_chars.to_u64())
+    if !can_write_guest(buf_va, copy_chars * 2u64) { return -1 }
+    if copy_chars > 0u64 { port_guest_mem.GuestMemSys.write_from(buf_va, mru.items[idx].view_of(), copy_chars * 2u64) }
+    (if copy_chars > 0u64 { copy_chars - 1u64 } else { 0u64 }).to_i32()
+}
+
+priv fn find_mru_bytes(
+    state: Comctl32ExtState,
+    h_list: u64,
+    needle: [u8],
+    lp_reg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return -1 }
+    let .Some(mru) = state.mru_lists.get(raw) else { return -1 }
+    for i in 0u64..mru.items.len() {
+        if mru.items[i].view_of() == needle {
+            let p = i.to_i32()
+            if lp_reg_va != 0u64 && can_write_guest(lp_reg_va, 4u64) { wr_i32(lp_reg_va, p) }
+            return p
+        }
+    }
+    -1
+}
+
+pub fn find_mru_data(
+    state: Comctl32ExtState,
+    h_list: u64,
+    data_va: u64,
+    cb_data: u32,
+    lp_reg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if data_va == 0u64 || cb_data == 0u32 { return -1 }
+    let len = min_u64(cb_data.to_u64(), MAX_ALLOC_BYTES)
+    if !can_read_guest(data_va, len) { return -1 }
+    let needle = read_bytes_vec(data_va, len)
+    find_mru_bytes(state, h_list, needle.view_of(), lp_reg_va)
+}
+
+pub fn find_mru_string_a(
+    state: Comctl32ExtState,
+    h_list: u64,
+    s_va: u64,
+    lp_reg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if s_va == 0u64 { return -1 }
+    let bytes = read_ansi_bytes_z(s_va, 65536u64)
+    bytes.push(0u8)
+    find_mru_bytes(state, h_list, bytes.view_of(), lp_reg_va)
+}
+
+pub fn find_mru_string_w(
+    state: Comctl32ExtState,
+    h_list: u64,
+    s_va: u64,
+    lp_reg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if s_va == 0u64 { return -1 }
+    let units = read_wide_units_z(s_va, 65536u64)
+    let raw = Vec.zeroed_u8((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() { put_le16(mut raw.view_of_mut(), i * 2u64, units[i]) }
+    find_mru_bytes(state, h_list, raw.view_of(), lp_reg_va)
+}
+
+pub fn del_mru_string(mut state: Comctl32ExtState, h_list: u64, pos: i32) -> i32 {
+    if pos < 0 { return WIN32_FALSE }
+    let .Some(raw) = untag_handle(h_list, MRU_HANDLE_TAG) else { return WIN32_FALSE }
+    let idx = pos.cast_unsigned().to_u64()
+    let res = state.mru_lists.get_mut(raw) { mut mru =>
+        if idx >= mru.items.len() {
+            false
+        } else {
+            let j = idx
+            let n = mru.items.len()
+            while j + 1u64 < n {
+                mru.items[j] = mru.items[j + 1u64].clone()
+                j += 1u64
+            }
+            let _ = mru.items.try_pop()
+            true
+        }
+    }
+    bool_to_win32(res ?? false)
+}
+
+// ---------------------------------------------------------------------------
+// Status bar & commctrl helpers (ordinals 2..6, 341..342, 384)
+// ---------------------------------------------------------------------------
+
+pub fn create_status_window_w(
+    state: Comctl32ExtState,
+    style: i32,
+    text_va: u64,
+    parent: u64,
+    id: u32,
+) -> u64 needs { Comctl32ExtHost } {
+    init_common_controls_v6(state)
+    Comctl32ExtHost.create_window_ex_w("msctls_statusbar32", CreateWindowArgs {
+        ex_style: 0u32, text_va, style: style.cast_unsigned(),
+        x: 0, y: 0, w: 0, h: 24, parent, menu_or_id: id.to_u64(), hinst: 0u64, param: 0u64,
+    })
+}
+
+pub fn create_status_window_a(
+    mut state: Comctl32ExtState,
+    style: i32,
+    text_va: u64,
+    parent: u64,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if text_va == 0u64 {
+        return create_status_window_w(state, style, 0u64, parent, id)
+    }
+    let s = read_ansi_str_lossy(text_va, MAX_STR_SCAN)
+    let w_va = heap_alloc_wstr_z(mut state, s)
+    let hwnd = create_status_window_w(state, style, w_va, parent, id)
+    heap_free_ptr(mut state, w_va)
+    hwnd
+}
+
+pub fn draw_status_text_w(
+    mut state: Comctl32ExtState,
+    hdc: u64,
+    lprc_va: u64,
+    text_va: u64,
+    _flags: u32,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if hdc == 0u64 || lprc_va == 0u64 || text_va == 0u64 || !can_read_guest(lprc_va, 16u64) { return }
+    let r_va = heap_alloc_zero(mut state, 16u64)
+    if r_va == 0u64 { return }
+    wr_rect(r_va, rd_rect(lprc_va))
+    let _ = Comctl32ExtHost.draw_text_w(hdc, text_va, -1, r_va, 0x0024u32)
+    heap_free_ptr(mut state, r_va)
+}
+
+pub fn draw_status_text_a(
+    mut state: Comctl32ExtState,
+    hdc: u64,
+    lprc_va: u64,
+    text_va: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if text_va == 0u64 { return }
+    let s = read_ansi_str_lossy(text_va, MAX_STR_SCAN)
+    let w_va = heap_alloc_wstr_z(mut state, s)
+    if w_va == 0u64 { return }
+    draw_status_text_w(mut state, hdc, lprc_va, w_va, flags)
+    heap_free_ptr(mut state, w_va)
+}
+
+pub fn menu_help(
+    mut state: Comctl32ExtState,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    _menu: u64,
+    module: u64,
+    status: u64,
+    ids_va: u64,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if msg != WM_MENUSELECT || !Comctl32ExtHost.is_window(status) { return }
+    let flags = low_u16(wp >> 16u64)
+    if flags == 0xFFFFu16 && lp == 0u64 {
+        let _ = Comctl32ExtHost.send_message_w(status, WM_USER + 9u32, 0u64, 0u64)
+        return
+    }
+    let id = if (flags & 0x0010u16) != 0u16 {
+        if ids_va == 0u64 || !can_read_guest(ids_va + 4u64, 4u64) { return }
+        rd_u32(ids_va + 4u64)
+    } else {
+        low_u16(wp).to_u32()
+    }
+    if id != 0u32 {
+        let help_va = heap_alloc_zero(mut state, 512u64)
+        if help_va == 0u64 { return }
+        if Comctl32ExtHost.load_string_w(module, id, help_va, 256) == 0 {
+            wr_u16(help_va, 0u16)
+        }
+        let _ = Comctl32ExtHost.send_message_w(status, WM_USER + 11u32, 255u64 | 0x100u64, help_va)
+        let _ = Comctl32ExtHost.send_message_w(status, WM_USER + 9u32, 1u64, 0u64)
+        heap_free_ptr(mut state, help_va)
+    }
+}
+
+pub fn show_hide_menu_ctl(
+    hwnd: u64,
+    command: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if info_va == 0u64 || command == 0u64 || command > 0xFFFF_FFFFu64 || !can_read_guest(info_va, 8u64) {
+        return WIN32_FALSE
+    }
+    let menu = rd_u32(info_va).to_u64()
+    let state_menu = rd_u32(info_va + 4u64).to_u64()
+    if menu == 0u64 || state_menu == 0u64 { return WIN32_FALSE }
+    let cmd = command.to_u32()
+    let st = Comctl32ExtHost.get_menu_state(state_menu, cmd, 0u32)
+    if st == 0xFFFF_FFFFu32 { return WIN32_FALSE }
+    let pair = info_va + 8u64
+    let control = 0u64
+    for _ in 0u64..65536u64 {
+        if !can_read_guest(pair, 8u64) { return WIN32_FALSE }
+        let id = rd_u32(pair)
+        if id == 0u32 { return WIN32_FALSE }
+        if id == cmd {
+            control = Comctl32ExtHost.get_dlg_item(hwnd, rd_i32(pair + 4u64))
+            break
+        }
+        pair += 8u64
+    }
+    if control == 0u64 { return WIN32_FALSE }
+    let show = (st & 8u32) == 0u32
+    if Comctl32ExtHost.check_menu_item(menu, cmd, if show { 8u32 } else { 0u32 }) == 0xFFFF_FFFFu32 {
+        return WIN32_FALSE
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
+    bool_to_win32(Comctl32ExtHost.set_window_pos(control, 0u64, 0, 0, 0, 0, flags))
+}
+
+priv fn subtract_rect(a: Rect, b: Rect) -> Rect {
+    let il = max_i32(a.left, b.left)
+    let it = max_i32(a.top, b.top)
+    let ir = min_i32(a.right, b.right)
+    let ib = min_i32(a.bottom, b.bottom)
+    if il >= ir || it >= ib { return a }
+    let out = a
+    let span_x = il == a.left && ir == a.right
+    let span_y = it == a.top && ib == a.bottom
+    if span_x && span_y { return Rect.default() }
+    if span_x {
+        if it == a.top { out.top = ib } else if ib == a.bottom { out.bottom = it }
+    } else if span_y {
+        if il == a.left { out.left = ir } else if ir == a.right { out.right = il }
+    }
+    out
+}
+
+pub fn get_effective_client_rect(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    out_va: u64,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if out_va == 0u64 || !can_write_guest(out_va, 16u64) { return }
+    if !Comctl32ExtHost.get_client_rect(hwnd, out_va) || info_va == 0u64 { return }
+    let tmp_va = heap_alloc_zero(mut state, 16u64)
+    if tmp_va == 0u64 { return }
+    let pair = info_va + 8u64
+    for _ in 0u64..65536u64 {
+        if !can_read_guest(pair, 8u64) { break }
+        if rd_i32(pair) == 0 { break }
+        let child = Comctl32ExtHost.get_dlg_item(hwnd, rd_i32(pair + 4u64))
+        if child != 0u64 {
+            let style = Comctl32ExtHost.get_window_long_ptr_w(child, GWL_STYLE).cast_unsigned()
+            if (low_u32(style) & WS_VISIBLE) != 0u32 && Comctl32ExtHost.get_window_rect(child, tmp_va) {
+                let _ = Comctl32ExtHost.map_window_points(0u64, hwnd, tmp_va, 2u32)
+                wr_rect(out_va, subtract_rect(rd_rect(out_va), rd_rect(tmp_va)))
+            }
+        }
+        pair += 8u64
+    }
+    heap_free_ptr(mut state, tmp_va)
+}
+
+pub fn send_notify(
+    mut state: Comctl32ExtState,
+    to: u64,
+    from: u64,
+    code: u32,
+    header_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if to == 0u64 { return 0u64 }
+    if from == std.u64.MAX {
+        if header_va == 0u64 || !can_read_guest(header_va + 8u64, 8u64) { return 0u64 }
+        let id = low_u32(rd_u64(header_va + 8u64))
+        return Comctl32ExtHost.send_message_w(to, WM_NOTIFY, id.to_u64(), header_va)
+    }
+    let id = if from == 0u64 { 0u32 } else { Comctl32ExtHost.get_dlg_ctrl_id(from).cast_unsigned() }
+    let local_va = 0u64
+    let hdr = if header_va == 0u64 {
+        local_va = heap_alloc_zero(mut state, 24u64)
+        if local_va == 0u64 { return 0u64 }
+        local_va
+    } else {
+        if !can_write_guest(header_va, 20u64) { return 0u64 }
+        header_va
+    }
+    wr_u64(hdr, from)
+    wr_u64(hdr + 8u64, id.to_u64())
+    wr_u32(hdr + 16u64, code)
+    let res = Comctl32ExtHost.send_message_w(to, WM_NOTIFY, id.to_u64(), hdr)
+    if local_va != 0u64 { heap_free_ptr(mut state, local_va) }
+    res
+}
+
+pub fn send_notify_ex(
+    mut state: Comctl32ExtState,
+    to: u64,
+    from: u64,
+    code: u32,
+    header_va: u64,
+    _reserved: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let target = if to == 0u64 && Comctl32ExtHost.is_window(from) {
+        Comctl32ExtHost.get_parent(from)
+    } else {
+        to
+    }
+    send_notify(mut state, target, from, code, header_va)
+}
+
+priv fn is_path_delim(text_va: u64, len: i32, pos: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if text_va == 0u64 || pos < 0 || pos >= len { return false }
+    let c = rd_u16(text_va + pos.cast_unsigned().to_u64() * 2u64)
+    c == 0x2Fu16 || c == 0x5Cu16 || c == 0x2Eu16 || c == 0x20u16
+}
+
+pub fn path_word_break_proc(
+    text_va: u64,
+    current_in: i32,
+    len: i32,
+    op: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if op == 2 { return if is_path_delim(text_va, len, current_in) { 1 } else { 0 } }
+    let cur = current_in
+    while cur >= 0 && cur < len && !is_path_delim(text_va, len, cur) {
+        cur += if op == 0 { -1 } else { 1 }
+    }
+    cur
+}
+
+pub fn set_path_word_break_proc(
+    state: Comctl32ExtState,
+    hwnd: u64,
+    set: i32,
+) -> u64 needs { Comctl32ExtHost } {
+    let proc_va = if set != WIN32_FALSE {
+        let p = internal_cb_va(state, CB_SLOT_PATH_WORD_BREAK)
+        Comctl32ExtHost.register_native_va(p)
+        p
+    } else {
+        0u64
+    }
+    Comctl32ExtHost.send_message_w(hwnd, 0x00D0u32, 0u64, proc_va)
+}
+
+// ---------------------------------------------------------------------------
+// Drag list (#13..#15) & SmoothScrollWindow (#382)
+// ---------------------------------------------------------------------------
+
+priv const DRAG_TIMER_ID: u64 = 666u64
+priv const DRAG_SCROLL_MS: u32 = 200u32
+priv const DL_BEGINDRAG: u32 = WM_USER + 133u32
+priv const DL_DRAGGING: u32 = WM_USER + 134u32
+priv const DL_DROPPED: u32 = WM_USER + 135u32
+priv const DL_CANCELDRAG: u32 = WM_USER + 136u32
+priv const LB_GETCOUNT: u32 = 0x018Bu32
+priv const LB_GETTOPINDEX: u32 = 0x018Eu32
+priv const LB_SETTOPINDEX: u32 = 0x0197u32
+priv const LB_GETITEMRECT: u32 = 0x0198u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct DragListData {
+    dragging: bool = false
+    cursor_response: i64 = 0
+    marker: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+priv fn ensure_drag_message(mut state: Comctl32ExtState) -> u32 needs { Comctl32ExtHost } {
+    if state.drag_msg == 0u32 {
+        state.drag_msg = Comctl32ExtHost.register_window_message_w("commctrl_DragListMsg")
+    }
+    state.drag_msg
+}
+
+priv fn drag_notify(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    code: u32,
+) -> i64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let parent = Comctl32ExtHost.get_parent(hwnd)
+    if parent == 0u64 { return 0 }
+    let info_va = heap_alloc_zero(mut state, 24u64)
+    if info_va == 0u64 { return 0 }
+    wr_u32(info_va, code)
+    wr_u64(info_va + 8u64, hwnd)
+    let _ = Comctl32ExtHost.get_cursor_pos(info_va + 16u64)
+    let msg = ensure_drag_message(mut state)
+    let cid = Comctl32ExtHost.get_dlg_ctrl_id(hwnd).cast_unsigned().to_u64()
+    let res = Comctl32ExtHost.send_message_w(parent, msg, cid, info_va).cast_signed()
+    heap_free_ptr(mut state, info_va)
+    res
+}
+
+priv fn drag_end(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    mut d: DragListData,
+) -> DragListData needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    d.dragging = false
+    d.cursor_response = 0
+    let _ = Comctl32ExtHost.kill_timer(hwnd, DRAG_TIMER_ID)
+    if Comctl32ExtHost.get_capture() == hwnd { let _ = Comctl32ExtHost.release_capture() }
+    let old = d.marker
+    d.marker = Rect.default()
+    let parent = Comctl32ExtHost.get_parent(hwnd)
+    if parent != 0u64 && !old.is_empty() {
+        let r_va = heap_alloc_zero(mut state, 16u64)
+        if r_va != 0u64 {
+            wr_rect(r_va, old)
+            let _ = Comctl32ExtHost.invalidate_rect(parent, r_va, true)
+            heap_free_ptr(mut state, r_va)
+        }
+    }
+    d
+}
+
+priv fn drag_update_cursor(response: i64) needs { Comctl32ExtHost } {
+    let (inst, id) = match response {
+        1 => (0u64, 32648u64)
+        2 => (Comctl32ExtHost.get_module_handle_w("comctl32.dll"), 104u64)
+        3 => (0u64, 32512u64)
+        _ => return
+    }
+    if response == 2 && inst == 0u64 { return }
+    let h = Comctl32ExtHost.load_cursor_w(inst, id)
+    if h != 0u64 { let _ = Comctl32ExtHost.set_cursor(h) }
+}
+
+pub fn drag_proc(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(d0) = state.drag_lists.lookup(hwnd) else {
+        return def_subclass_proc(mut state, hwnd, msg, wp, lp)
+    }
+    let d = d0
+    if msg == WM_LBUTTONDOWN {
+        let _ = Comctl32ExtHost.set_focus(hwnd)
+        if drag_notify(mut state, hwnd, DL_BEGINDRAG) != 0 && Comctl32ExtHost.is_window(hwnd) {
+            d.dragging = true
+            state.drag_lists.insert(hwnd, d)
+            let _ = Comctl32ExtHost.set_capture(hwnd)
+            let cur = state.drag_lists.lookup(hwnd) ?? d
+            if Comctl32ExtHost.get_capture() == hwnd && cur.dragging {
+                let _ = Comctl32ExtHost.set_timer(hwnd, DRAG_TIMER_ID, DRAG_SCROLL_MS)
+            } else {
+                let c2 = cur
+                c2.dragging = false
+                state.drag_lists.insert(hwnd, c2)
+            }
+        }
+    } else if d.dragging && (msg == WM_RBUTTONDOWN || (msg == WM_KEYDOWN && wp == 27u64)) {
+        let d2 = drag_end(mut state, hwnd, mut d)
+        state.drag_lists.insert(hwnd, d2)
+        let _ = drag_notify(mut state, hwnd, DL_CANCELDRAG)
+        return 0u64
+    } else if d.dragging && (msg == WM_MOUSEMOVE || msg == WM_TIMER) {
+        let cursor = drag_notify(mut state, hwnd, DL_DRAGGING)
+        if state.drag_lists.lookup(hwnd) is .Some(cur) {
+            if cur.dragging && cur.cursor_response != cursor {
+                let c2 = cur
+                c2.cursor_response = cursor
+                state.drag_lists.insert(hwnd, c2)
+                drag_update_cursor(cursor)
+            }
+        }
+        return 0u64
+    } else if d.dragging && msg == WM_LBUTTONUP {
+        let d2 = drag_end(mut state, hwnd, mut d)
+        state.drag_lists.insert(hwnd, d2)
+        let _ = drag_notify(mut state, hwnd, DL_DROPPED)
+    } else if d.dragging && msg == WM_GETDLGCODE {
+        return 4u64
+    } else if msg == WM_NCDESTROY {
+        let _ = remove_window_subclass(mut state, hwnd, internal_cb_va(state, CB_SLOT_DRAG_PROC), id)
+        let _ = state.drag_lists.remove(hwnd)
+        if d.dragging { let _ = drag_end(mut state, hwnd, mut d) }
+    }
+    def_subclass_proc(mut state, hwnd, msg, wp, lp)
+}
+
+pub fn make_drag_list(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if hwnd == 0u64 || Comctl32ExtHost.get_window_thread_id(hwnd) != current_tid_u32() {
+        return WIN32_FALSE
+    }
+    if ensure_drag_message(mut state) == 0u32 { return WIN32_FALSE }
+    let proc_va = internal_cb_va(state, CB_SLOT_DRAG_PROC)
+    Comctl32ExtHost.register_native_va(proc_va)
+    if set_window_subclass(mut state, hwnd, proc_va, 0u64, 0u64) == WIN32_FALSE {
+        return WIN32_FALSE
+    }
+    if !state.drag_lists.contains(hwnd) {
+        state.drag_lists.insert(hwnd, DragListData.default())
+    }
+    WIN32_TRUE
+}
+
+priv fn lb_item_rect(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    index: i32,
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let r_va = heap_alloc_zero(mut state, 16u64)
+    if r_va == 0u64 { return .None }
+    let res = Comctl32ExtHost.send_message_w(hwnd, LB_GETITEMRECT, index.cast_unsigned().to_u64(), r_va).cast_signed()
+    let r = rd_rect(r_va)
+    heap_free_ptr(mut state, r_va)
+    if res != -1 && r.bottom > r.top && r.right > r.left { .Some(r) } else { .None }
+}
+
+pub fn lb_item_from_pt(
+    mut state: Comctl32ExtState,
+    hwnd: u64,
+    packed: u64,
+    auto_scroll: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let scratch = heap_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return -1 }
+    wr_i32(scratch, low_i32(packed))
+    wr_i32(scratch + 4u64, low_i32(packed >> 32u64))
+    let ok = Comctl32ExtHost.screen_to_client(hwnd, scratch)
+        && Comctl32ExtHost.get_client_rect(hwnd, scratch + 8u64)
+    let px = rd_i32(scratch)
+    let py = rd_i32(scratch + 4u64)
+    let client = rd_rect(scratch + 8u64)
+    heap_free_ptr(mut state, scratch)
+    if !ok { return -1 }
+    let top = low_i32(Comctl32ExtHost.send_message_w(hwnd, LB_GETTOPINDEX, 0u64, 0u64))
+    if top < 0 { return -1 }
+    if client.contains(px, py) {
+        let count = low_i32(Comctl32ExtHost.send_message_w(hwnd, LB_GETCOUNT, 0u64, 0u64))
+        let idx = top
+        while idx < count {
+            let .Some(r) = lb_item_rect(mut state, hwnd, idx) else { break }
+            if r.contains(px, py) { return idx }
+            idx += 1
+        }
+    } else if auto_scroll != WIN32_FALSE && px >= client.left && px <= client.right {
+        let now = Comctl32ExtHost.get_tick_count()
+        if wrap_sub_u32(now, state.last_scroll_tick) >= DRAG_SCROLL_MS {
+            state.last_scroll_tick = now
+            let next = if py < 0 { top - 1 } else { sat_add_i32(top, 1) }
+            let _ = Comctl32ExtHost.send_message_w(hwnd, LB_SETTOPINDEX, next.cast_unsigned().to_u64(), 0u64)
+        }
+    }
+    -1
+}
+
+pub fn draw_insert(
+    mut state: Comctl32ExtState,
+    parent: u64,
+    hwnd: u64,
+    item: i32,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    let .Some(d0) = state.drag_lists.lookup(hwnd) else { return }
+    let next = if item < 0 {
+        Rect.default()
+    } else {
+        let .Some(rect) = lb_item_rect(mut state, hwnd, item) else { return }
+        let scratch = heap_alloc_zero(mut state, 32u64)
+        if scratch == 0u64 { return }
+        let ok = Comctl32ExtHost.get_window_rect(hwnd, scratch)
+        if ok {
+            wr_i32(scratch + 16u64, rd_i32(scratch))
+            wr_i32(scratch + 20u64, rd_i32(scratch + 4u64))
+            wr_i32(scratch + 24u64, rect.left)
+            wr_i32(scratch + 28u64, rect.top)
+            ok = Comctl32ExtHost.screen_to_client(parent, scratch + 16u64)
+                && Comctl32ExtHost.client_to_screen(hwnd, scratch + 24u64)
+                && Comctl32ExtHost.screen_to_client(parent, scratch + 24u64)
+        }
+        let ex = rd_i32(scratch + 16u64)
+        let ry = rd_i32(scratch + 28u64)
+        heap_free_ptr(mut state, scratch)
+        if !ok { return }
+        let top = sat_sub_i32(ry, 7)
+        Rect.new(sat_sub_i32(ex, 17), top, ex, sat_add_i32(top, 32))
+    }
+    let d = d0
+    let old = d.marker
+    d.marker = next
+    state.drag_lists.insert(hwnd, d)
+    if next == old { return }
+    if !old.is_empty() {
+        let r_va = heap_alloc_zero(mut state, 16u64)
+        if r_va != 0u64 {
+            wr_rect(r_va, old)
+            let _ = Comctl32ExtHost.redraw_window(parent, r_va, 0u64, 0x107u32)
+            heap_free_ptr(mut state, r_va)
+        }
+    }
+    if item >= 0 {
+        let dc = Comctl32ExtHost.get_dc(parent)
+        let color = Comctl32ExtHost.get_sys_color(8)
+        let dy: i32 = -7
+        while dy <= 7 {
+            let ady = if dy < 0 { 0 - dy } else { dy }
+            let left = if ady <= 1 { 0 } else { 9 }
+            let x = left
+            while x <= 16 - ady {
+                let _ = Comctl32ExtHost.set_pixel(dc, sat_add_i32(next.left, x), sat_add_i32(next.top, 7 + dy), color)
+                x += 1
+            }
+            dy += 1
+        }
+        let _ = Comctl32ExtHost.release_dc(parent, dc)
+    }
+}
+
+pub fn smooth_scroll_window(
+    mut state: Comctl32ExtState,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if src_va == 0u64 || !can_read_guest(src_va, 4u64) { return WIN32_FALSE }
+    if rd_u32(src_va) != 80u32 || !can_read_guest(src_va, 80u64) { return WIN32_FALSE }
+    let selector = rd_u32(src_va + 4u64)
+    let hwnd = rd_u64(src_va + 8u64)
+    let dx = rd_u32(src_va + 16u64)
+    let dy = rd_u32(src_va + 20u64)
+    let scroll = rd_u64(src_va + 24u64)
+    let clip = rd_u64(src_va + 32u64)
+    let hrgn = rd_u64(src_va + 40u64)
+    let update_in = rd_u64(src_va + 48u64)
+    let flags = rd_u32(src_va + 56u64)
+    let proc_va = rd_u64(src_va + 72u64)
+    let tmp_va = 0u64
+    let update = if update_in == 0u64 {
+        tmp_va = heap_alloc_zero(mut state, 16u64)
+        if tmp_va == 0u64 { return WIN32_FALSE }
+        tmp_va
+    } else {
+        if !can_write_guest(update_in, 16u64) { return WIN32_FALSE }
+        update_in
+    }
+    wr_rect(update, Rect.default())
+    if (selector & 1u32) == 0u32 || proc_va == 0u64 {
+        if tmp_va != 0u64 { heap_free_ptr(mut state, tmp_va) }
+        return WIN32_FALSE
+    }
+    let res = Comctl32ExtHost.call_guest(
+        proc_va, hwnd, dx.to_u64(), dy.to_u64(), scroll, clip, hrgn, update, (flags & 0xFFFFu32).to_u64(),
+    )
+    if tmp_va != 0u64 { heap_free_ptr(mut state, tmp_va) }
+    match res {
+        .Some(v) => low_i32(v)
+        .None => WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal #383: DoReaderMode
+// ---------------------------------------------------------------------------
+
+priv const RMF_VERTICALONLY: u32 = 0x0000_0002u32
+priv const RMF_HORIZONTALONLY: u32 = 0x0000_0004u32
+
+pub fn do_reader_mode(
+    mut state: Comctl32ExtState,
+    prmi_va: u64,
+) needs { port_guest_mem.GuestMemSys, Comctl32ExtHost } {
+    if prmi_va == 0u64 || !can_read_guest(prmi_va, 56u64) { return }
+    if rd_u32(prmi_va) != 56u32 { return }
+    let hwnd = rd_u64(prmi_va + 8u64)
+    let flags = rd_u32(prmi_va + 16u64)
+    let prc_va = rd_u64(prmi_va + 24u64)
+    let pfn_scroll = rd_u64(prmi_va + 32u64)
+    let pfn_td = rd_u64(prmi_va + 40u64)
+    if hwnd == 0u64 || !Comctl32ExtHost.is_window(hwnd) { return }
+    if pfn_scroll == 0u64 || !Comctl32ExtHost.is_valid_callback(pfn_scroll) { return }
+    if pfn_td != 0u64 && !Comctl32ExtHost.is_valid_callback(pfn_td) { return }
+    if Comctl32ExtHost.get_window_thread_id(hwnd) != current_tid_u32() { return }
+    let origin_x = 0
+    let origin_y = 0
+    if prc_va != 0u64 {
+        if !can_read_guest(prc_va, 16u64) { return }
+        let r = rd_rect(prc_va)
+        origin_x = wrap_add_i32(r.left, r.right) / 2
+        origin_y = wrap_add_i32(r.top, r.bottom) / 2
+    } else {
+        let r_va = heap_alloc_zero(mut state, 16u64)
+        if r_va != 0u64 {
+            if Comctl32ExtHost.get_client_rect(hwnd, r_va) {
+                let r = rd_rect(r_va)
+                origin_x = wrap_add_i32(r.left, r.right) / 2
+                origin_y = wrap_add_i32(r.top, r.bottom) / 2
+            }
+            heap_free_ptr(mut state, r_va)
+        }
+    }
+    let msg_va = heap_alloc_zero(mut state, 48u64)
+    if msg_va == 0u64 { return }
+    let _ = Comctl32ExtHost.set_capture(hwnd)
+    let moved = false
+    loop {
+        if !Comctl32ExtHost.is_window(hwnd) || Comctl32ExtHost.get_capture() != hwnd { break }
+        if !Comctl32ExtHost.peek_message_w(msg_va, 0u64, 0u32, 0u32, PM_REMOVE) { break }
+        let m = rd_u32(msg_va + 8u64)
+        let wp = rd_u64(msg_va + 16u64)
+        let lp = rd_u64(msg_va + 24u64)
+        if m == WM_QUIT {
+            Comctl32ExtHost.post_quit_message(low_i32(wp))
+            break
+        }
+        if pfn_td != 0u64 {
+            let handled = Comctl32ExtHost.call_guest(pfn_td, msg_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            if handled is .Some(hv) && low_i32(hv) != WIN32_FALSE { continue }
+        }
+        if m == WM_MOUSEMOVE {
+            let x = low_i16(lp).to_i32()
+            let y = low_i16(lp >> 16u64).to_i32()
+            let dx = if (flags & RMF_VERTICALONLY) != 0u32 { 0 } else { sat_sub_i32(x, origin_x) }
+            let dy = if (flags & RMF_HORIZONTALONLY) != 0u32 { 0 } else { sat_sub_i32(y, origin_y) }
+            if dx != 0 || dy != 0 { moved = true }
+            let keep = Comctl32ExtHost.call_guest(
+                pfn_scroll, prmi_va, dx.cast_unsigned().to_u64(), dy.cast_unsigned().to_u64(),
+                0u64, 0u64, 0u64, 0u64, 0u64,
+            )
+            match keep {
+                .Some(kv) => if low_i32(kv) == WIN32_FALSE { break }
+                .None => break
+            }
+        } else if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN
+            || m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MOUSEWHEEL
+            || m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_CANCELMODE || m == WM_CAPTURECHANGED
+        {
+            break
+        } else if m == WM_MBUTTONUP {
+            if moved { break }
+        } else {
+            let _ = Comctl32ExtHost.translate_message(msg_va)
+            let _ = Comctl32ExtHost.dispatch_message_w(msg_va)
+        }
+    }
+    if Comctl32ExtHost.get_capture() == hwnd { let _ = Comctl32ExtHost.release_capture() }
+    heap_free_ptr(mut state, msg_va)
+}
