@@ -169,7 +169,7 @@ test "abi constants, status bit patterns, vtable slot counts, and struct sizes" 
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_4750_5600_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert DISPATCH_END == DISPATCH_BASE + 0x1800u64
+    assert DISPATCH_END == DISPATCH_BASE + 0x2000u64
     assert TOTAL_EXPORT_COUNT == 120u64
 
     assert IDSTORAGE_FACTORY_VTABLE_SLOTS == 8u32
@@ -305,7 +305,7 @@ test "register_exports matches all 120 db/win32_apis.tsv symbols and rejects inv
         let st = GpuVendorState.new()
         assert dispatch_va(mut st, DISPATCH_BASE - 16u64, Win64Args.default()).is_none()
         assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args.default()).is_none()
-        assert dispatch_va(mut st, DISPATCH_BASE + 120u64 * 16u64, Win64Args.default()).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + ALL_EXPORT_COUNT * 16u64, Win64Args.default()).is_none()
         assert dispatch_va(mut st, DISPATCH_BASE + 0x0F00u64, Win64Args.default()).is_none()
         st.destroy()
     }
@@ -409,11 +409,16 @@ test "DirectStorage uncompressed VFS file read, status array, mem copy, and +1 u
         let queue = guest_rd_u64(out_va) ?? 0u64
         assert queue != 0u64
 
-        // `GetCompressionSupport` honestly reports `NONE`
-        assert call_vtbl(mut st, queue, 13u32, Win64Args.from_host_call(queue, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE.to_u64(), 0, 0, 0)) == DSTORAGE_COMPRESSION_SUPPORT_NONE.to_u64()
+        // `GetCompressionSupport` reports built-in CPU fallback for GDeflate, `NONE` for reserved format `2`
+        assert call_vtbl(mut st, queue, 13u32, Win64Args.from_host_call(queue, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE.to_u64(), 0, 0, 0)) == DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK.to_u64()
+        assert call_vtbl(mut st, queue, 13u32, Win64Args.from_host_call(queue, 2u64, 0, 0, 0)) == DSTORAGE_COMPRESSION_SUPPORT_NONE.to_u64()
         assert call_exp(mut st, DLL_DSTORAGE, "DStorageCreateCompressionCodec", Win64Args.from_host_call(0, 1, 0, out_va, 0)) == hresult_to_rax(E_INVALIDARG)
-        assert call_exp(mut st, DLL_DSTORAGE, "DStorageCreateCompressionCodec", Win64Args.from_host_call(1, 1, 0, out_va, 0)) == hresult_to_rax(E_NOTIMPL)
+        assert call_exp(mut st, DLL_DSTORAGE, "DStorageCreateCompressionCodec", Win64Args.from_host_call(2, 1, 0, out_va, 0)) == hresult_to_rax(E_NOTIMPL)
         assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+        assert call_exp(mut st, DLL_DSTORAGE, "DStorageCreateCompressionCodec", Win64Args.from_host_call(1, 1, 0, out_va, 0)) == hresult_to_rax(S_OK)
+        let builtin_codec = guest_rd_u64(out_va) ?? 0u64
+        assert builtin_codec != 0u64
+        assert call_vtbl(mut st, builtin_codec, 2u32, Win64Args.from_host_call(builtin_codec, 0, 0, 0, 0)) == 0u64
 
         // Create status array (5th arg `ppv` at `[rsp + 0x20]`)
         assert guest_wr_u64(rsp_va + 0x20u64, out_va)
@@ -477,7 +482,7 @@ test "DirectStorage uncompressed VFS file read, status array, mem copy, and +1 u
         assert call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 1, 0, 0, 0)) == hresult_to_rax(S_OK)
         assert (guest_rd_u32(dst_va) ?? 0u32) == 0x1122_3344u32
 
-        // GDeflate request must fail with `E_NOTIMPL` and leave sentinel untouched!
+        // Corrupt GDeflate request must fail with `E_DSTORAGE_DECOMPRESSION_ERROR` and leave sentinel untouched!
         let err_ev = call_vtbl(mut st, queue, 9u32, Win64Args.from_host_call(queue, 0, 0, 0, 0))
         assert err_ev != 0u64 && !st.is_error_event_signaled(err_ev)
         assert guest_wr_u32(dst_va, 0xAAAA_BBBBu32)
@@ -492,13 +497,13 @@ test "DirectStorage uncompressed VFS file read, status array, mem copy, and +1 u
         let _ = call_vtbl(mut st, queue, 3u32, Win64Args.from_host_call(queue, req_va, 0, 0, 0))
         let _ = call_vtbl(mut st, queue, 4u32, Win64Args.from_host_call(queue, status, 2, 0, 0))
         let _ = call_vtbl(mut st, queue, 6u32, Win64Args.from_host_call(queue, 0, 0, 0, 0))
-        assert call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 2, 0, 0, 0)) == hresult_to_rax(E_NOTIMPL)
+        assert call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 2, 0, 0, 0)) == hresult_to_rax(E_DSTORAGE_DECOMPRESSION_ERROR)
         assert (guest_rd_u32(dst_va) ?? 0u32) == 0xAAAA_BBBBu32
         assert st.is_error_event_signaled(err_ev)
 
         let _ = call_vtbl(mut st, queue, 10u32, Win64Args.from_host_call(queue, err_va, 0, 0, 0))
         assert (guest_rd_u32(err_va + 0u64) ?? 0u32) == 1u32
-        assert (guest_rd_u32(err_va + 8u64) ?? 0u32).cast_signed() == E_NOTIMPL
+        assert (guest_rd_u32(err_va + 8u64) ?? 0u32).cast_signed() == E_DSTORAGE_DECOMPRESSION_ERROR
         assert (guest_rd_u32(err_va + 12u64) ?? 0u32).cast_signed() == DSTORAGE_COMMAND_TYPE_REQUEST
         assert guest_read_cstr_lossy(err_va + 0x218u64, 64u64) == .Some("bad_gdeflate")
         assert !st.is_error_event_signaled(err_ev)
@@ -547,7 +552,7 @@ test "DirectStorage uncompressed VFS file read, status array, mem copy, and +1 u
         assert call_vtbl(mut st, file, 2u32, Win64Args.from_host_call(file, 0, 0, 0, 0)) == 0u64
         let .Some(file_info_thunk) = vtable_slot_va(.DStorageFile, 4u32) else { assert false; return }
         assert dispatch_va(mut st, file_info_thunk, Win64Args.from_host_call(file, info_va, 0, 0, 0)) == .Some(hresult_to_rax(E_INVALIDARG))
-        assert st.retired_va_count() == 1u64
+        assert st.retired_va_count() == 2u64
 
         st.destroy()
         assert st.is_destroyed()
@@ -653,41 +658,55 @@ test "DirectML device creation, validation, and honest E_NOTIMPL on CompileOpera
         assert call_vtbl(mut st, dev, 0u32, Win64Args.from_host_call(dev, iid_va, out2_va, 0, 0)) == hresult_to_rax(E_NOINTERFACE)
         assert (guest_rd_u64(out2_va) ?? 1u64) == 0u64
 
-        // `CheckFeatureSupport`: `TENSOR_DATA_TYPE_SUPPORT` -> `FALSE`
+        // `CheckFeatureSupport`: `TENSOR_DATA_TYPE_SUPPORT` -> `TRUE` for `FLOAT32`, `FALSE` for `UINT4`
         assert guest_wr_u32(q_va, DML_TENSOR_DATA_TYPE_FLOAT32)
         assert guest_wr_u32(res_va, 99u32)
         assert guest_wr_u64(rsp_va + 0x20u64, 4u64)
         assert guest_wr_u64(rsp_va + 0x28u64, res_va)
         assert call_vtbl(mut st, dev, 7u32, Win64Args.from_host_call(dev, DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT.to_u64(), 4u64, q_va, rsp_va)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(res_va) ?? 0u32) == 1u32
+        assert guest_wr_u32(q_va, DML_TENSOR_DATA_TYPE_UINT4)
+        assert call_vtbl(mut st, dev, 7u32, Win64Args.from_host_call(dev, DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT.to_u64(), 4u64, q_va, rsp_va)) == hresult_to_rax(S_OK)
         assert (guest_rd_u32(res_va) ?? 1u32) == 0u32
 
-        // `CheckFeatureSupport`: `FEATURE_LEVELS` -> `DXGI_ERROR_UNSUPPORTED`, max = 0
+        // `CheckFeatureSupport`: `FEATURE_LEVELS` -> `S_OK` (1.0) for FL 1.0, `DXGI_ERROR_UNSUPPORTED` for FL 2.0 only
         assert guest_wr_u32(lvls_va, DML_FEATURE_LEVEL_1_0)
         assert guest_wr_u32(q_va, 1u32)
         assert guest_wr_u64(q_va + 8u64, lvls_va)
-        assert guest_wr_u32(res_va, 0x1000u32)
+        assert guest_wr_u32(res_va, 0u32)
+        assert call_vtbl(mut st, dev, 7u32, Win64Args.from_host_call(dev, DML_FEATURE_FEATURE_LEVELS.to_u64(), 16u64, q_va, rsp_va)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(res_va) ?? 0u32) == DML_FEATURE_LEVEL_1_0
+        assert guest_wr_u32(lvls_va, DML_FEATURE_LEVEL_2_0)
         assert call_vtbl(mut st, dev, 7u32, Win64Args.from_host_call(dev, DML_FEATURE_FEATURE_LEVELS.to_u64(), 16u64, q_va, rsp_va)) == hresult_to_rax(DXGI_ERROR_UNSUPPORTED)
         assert (guest_rd_u32(res_va) ?? 1u32) == 0u32
 
-        // `CreateOperator` (8), `CompileOperator` (9), `CreateCommandRecorder` (11), `CreateBindingTable` (12), `CompileGraph` (17)
+        // `CreateOperator` (8) rejects unsupported op (`CONVOLUTION = 53`) with `E_NOTIMPL`,
+        // `CompileOperator` (9) rejects invalid/null op, `CreateCommandRecorder` (11) &
+        // `CreateBindingTable` (12) succeed, `CompileGraph` (17) returns `E_NOTIMPL`.
         assert guest_write_guid(iid_va, IID_IUNKNOWN)
+        assert guest_wr_u32(q_va, 53u32)
+        assert guest_wr_u64(q_va + 8u64, 0x1000u64)
         assert guest_wr_u64(out2_va, 0x1111u64)
         assert call_vtbl(mut st, dev, 8u32, Win64Args.from_host_call(dev, q_va, iid_va, out2_va, 0)) == hresult_to_rax(E_NOTIMPL)
         assert (guest_rd_u64(out2_va) ?? 1u64) == 0u64
 
         assert guest_wr_u64(out2_va, 0x2222u64)
         assert guest_wr_u64(rsp_va + 0x20u64, out2_va)
-        assert call_vtbl(mut st, dev, 9u32, Win64Args.from_host_call(dev, 0x5555u64, 0u64, iid_va, rsp_va)) == hresult_to_rax(E_NOTIMPL)
+        assert call_vtbl(mut st, dev, 9u32, Win64Args.from_host_call(dev, 0x5555u64, 0u64, iid_va, rsp_va)) == hresult_to_rax(E_INVALIDARG)
         assert (guest_rd_u64(out2_va) ?? 1u64) == 0u64
         assert call_vtbl(mut st, dev, 9u32, Win64Args.from_host_call(dev, 0u64, 0u64, iid_va, rsp_va)) == hresult_to_rax(E_INVALIDARG)
 
         assert guest_wr_u64(out2_va, 0x3333u64)
-        assert call_vtbl(mut st, dev, 11u32, Win64Args.from_host_call(dev, iid_va, out2_va, 0, 0)) == hresult_to_rax(E_NOTIMPL)
-        assert (guest_rd_u64(out2_va) ?? 1u64) == 0u64
+        assert call_vtbl(mut st, dev, 11u32, Win64Args.from_host_call(dev, iid_va, out2_va, 0, 0)) == hresult_to_rax(S_OK)
+        let rec = guest_rd_u64(out2_va) ?? 0u64
+        assert rec != 0u64
+        assert call_vtbl(mut st, rec, 2u32, Win64Args.from_host_call(rec, 0, 0, 0, 0)) == 0u64
 
         assert guest_wr_u64(out2_va, 0x4444u64)
-        assert call_vtbl(mut st, dev, 12u32, Win64Args.from_host_call(dev, 0u64, iid_va, out2_va, 0)) == hresult_to_rax(E_NOTIMPL)
-        assert (guest_rd_u64(out2_va) ?? 1u64) == 0u64
+        assert call_vtbl(mut st, dev, 12u32, Win64Args.from_host_call(dev, 0u64, iid_va, out2_va, 0)) == hresult_to_rax(S_OK)
+        let bt = guest_rd_u64(out2_va) ?? 0u64
+        assert bt != 0u64
+        assert call_vtbl(mut st, bt, 2u32, Win64Args.from_host_call(bt, 0, 0, 0, 0)) == 0u64
 
         assert guest_wr_u64(out2_va, 0x5555u64)
         assert call_vtbl(mut st, dev, 17u32, Win64Args.from_host_call(dev, q_va, 0u64, iid_va, rsp_va)) == hresult_to_rax(E_NOTIMPL)

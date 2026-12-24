@@ -28,6 +28,9 @@ pub const DLL_LIBXESS_DX11: str = "libxess_dx11.dll"
 pub const DLL_NVNGX_DLSS: str = "nvngx_dlss.dll"
 pub const DLL_NRD: str = "nrd.dll"
 pub const DLL_NRI: str = "nri.dll"
+pub const DLL_FFX: str = "amd_fidelityfx_loader_dx12.dll"
+pub const DLL_STREAMLINE: str = "sl.interposer.dll"
+pub const DLL_NVAPI: str = "nvapi64.dll"
 
 pub const DSTORAGE_EXPORT_COUNT: u64 = 4
 pub const DIRECTML_EXPORT_COUNT: u64 = 3
@@ -37,6 +40,9 @@ pub const LIBXESS_DX11_EXPORT_COUNT: u64 = 51
 pub const NVNGX_DLSS_EXPORT_COUNT: u64 = 20
 pub const NRD_EXPORT_COUNT: u64 = 9
 pub const NRI_EXPORT_COUNT: u64 = 4
+pub const FFX_EXPORT_COUNT: u64 = 5
+pub const STREAMLINE_EXPORT_COUNT: u64 = 28
+pub const NVAPI_EXPORT_COUNT: u64 = 19
 
 pub const DSTORAGE_FIRST_SLOT: u64 = 0
 pub const DIRECTML_FIRST_SLOT: u64 = 4
@@ -47,6 +53,11 @@ pub const NVNGX_DLSS_FIRST_SLOT: u64 = 87
 pub const NRD_FIRST_SLOT: u64 = 107
 pub const NRI_FIRST_SLOT: u64 = 116
 pub const TOTAL_EXPORT_COUNT: u64 = 120
+pub const FFX_FIRST_SLOT: u64 = 120
+pub const STREAMLINE_FIRST_SLOT: u64 = 125
+pub const NVAPI_FIRST_SLOT: u64 = 153
+pub const EXTRA_EXPORT_COUNT: u64 = 52
+pub const ALL_EXPORT_COUNT: u64 = 172
 
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
@@ -194,6 +205,67 @@ pub const NRI_EXPORT_NAMES: [str; 4] = [
     "nriGetInterface"
 ]
 
+pub const FFX_EXPORT_NAMES: [str; 5] = [
+    "ffxConfigure"
+    "ffxCreateContext"
+    "ffxDestroyContext"
+    "ffxDispatch"
+    "ffxQuery"
+]
+
+pub const STREAMLINE_EXPORT_NAMES: [str; 28] = [
+    "CreateDXGIFactory"
+    "CreateDXGIFactory1"
+    "CreateDXGIFactory2"
+    "D3D12CreateDevice"
+    "D3D12CreateRootSignatureDeserializer"
+    "D3D12CreateVersionedRootSignatureDeserializer"
+    "D3D12EnableExperimentalFeatures"
+    "D3D12GetDebugInterface"
+    "D3D12SerializeRootSignature"
+    "D3D12SerializeVersionedRootSignature"
+    "DXGIGetDebugInterface1"
+    "slAllocateResources"
+    "slEvaluateFeature"
+    "slFreeResources"
+    "slGetFeatureFunction"
+    "slGetFeatureRequirements"
+    "slGetFeatureVersion"
+    "slGetNativeInterface"
+    "slGetNewFrameToken"
+    "slInit"
+    "slIsFeatureLoaded"
+    "slIsFeatureSupported"
+    "slSetConstants"
+    "slSetD3DDevice"
+    "slSetFeatureLoaded"
+    "slSetTag"
+    "slShutdown"
+    "slUpgradeInterface"
+]
+
+pub const NVAPI_EXPORT_NAMES: [str; 19] = [
+    "NvAPI_D3D12_GetRaytracingCaps"
+    "NvAPI_D3D12_IsNvShaderExtnOpCodeSupported"
+    "NvAPI_D3D12_SetAsyncFrameMarker"
+    "NvAPI_D3D12_SetNvShaderExtnSlotSpace"
+    "NvAPI_D3D_GetLatency"
+    "NvAPI_D3D_SetLatencyMarker"
+    "NvAPI_D3D_SetSleepMode"
+    "NvAPI_D3D_Sleep"
+    "NvAPI_EnumPhysicalGPUs"
+    "NvAPI_GPU_GetArchInfo"
+    "NvAPI_GPU_GetFullName"
+    "NvAPI_GPU_GetMemoryInfo"
+    "NvAPI_GetErrorMessage"
+    "NvAPI_GetInterfaceVersionString"
+    "NvAPI_Initialize"
+    "NvAPI_SYS_GetDriverAndBranchVersion"
+    "NvAPI_Unload"
+    "nvapi_Direct_GetMethod"
+    "nvapi_QueryInterface"
+]
+
 priv fn find_in_slice(names: [str], first_slot: u64, name: str) -> Option<u64> {
     for i in 0u64..names.len() {
         if names[i] == name {
@@ -229,6 +301,15 @@ pub fn export_va_for_dll(dll: str, name: str) -> Option<u64> {
     if win32_rt_base.ascii_eq_ignore_case(dll, DLL_NRI) {
         return find_in_slice(NRI_EXPORT_NAMES, NRI_FIRST_SLOT, name)
     }
+    if win32_rt_base.ascii_eq_ignore_case(dll, DLL_FFX) {
+        return find_in_slice(FFX_EXPORT_NAMES, FFX_FIRST_SLOT, name)
+    }
+    if win32_rt_base.ascii_eq_ignore_case(dll, DLL_STREAMLINE) {
+        return find_in_slice(STREAMLINE_EXPORT_NAMES, STREAMLINE_FIRST_SLOT, name)
+    }
+    if win32_rt_base.ascii_eq_ignore_case(dll, DLL_NVAPI) {
+        return find_in_slice(NVAPI_EXPORT_NAMES, NVAPI_FIRST_SLOT, name)
+    }
     .None
 }
 
@@ -241,7 +322,10 @@ pub fn export_va(name: str) -> Option<u64> {
     if find_in_slice(LIBXESS_DX11_EXPORT_NAMES, LIBXESS_DX11_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
     if find_in_slice(NVNGX_DLSS_EXPORT_NAMES, NVNGX_DLSS_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
     if find_in_slice(NRD_EXPORT_NAMES, NRD_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
-    find_in_slice(NRI_EXPORT_NAMES, NRI_FIRST_SLOT, name)
+    if find_in_slice(NRI_EXPORT_NAMES, NRI_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
+    if find_in_slice(FFX_EXPORT_NAMES, FFX_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
+    if find_in_slice(STREAMLINE_EXPORT_NAMES, STREAMLINE_FIRST_SLOT, name) is .Some(v) { return .Some(v) }
+    find_in_slice(NVAPI_EXPORT_NAMES, NVAPI_FIRST_SLOT, name)
 }
 
 /// Return the synthetic thunk VA for COM interface `kind` vtable `slot`.
@@ -252,7 +336,15 @@ pub fn vtable_slot_va(kind: ComKind, slot: u32) -> Option<u64> {
         .DStorageStatusArray => (VTBL_DSTORAGE_STATUS_BASE, IDSTORAGE_STATUS_ARRAY_VTABLE_SLOTS)
         .DStorageQueue => (VTBL_DSTORAGE_QUEUE_BASE, IDSTORAGE_QUEUE2_VTABLE_SLOTS)
         .DStorageCompressionCodec => (VTBL_DSTORAGE_CODEC_BASE, IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS)
+        .DStorageCustomDecompressionQueue => (VTBL_DSTORAGE_CUSTOM_DECOMP_BASE, IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1_VTABLE_SLOTS)
         .DmlDevice => (VTBL_DML_DEVICE_BASE, IDML_DEVICE1_VTABLE_SLOTS)
+        .DmlOperator => (VTBL_DML_OPERATOR_BASE, IDML_OPERATOR_VTABLE_SLOTS)
+        .DmlCompiledOperator => (VTBL_DML_COMPILED_OPERATOR_BASE, IDML_COMPILED_OPERATOR_VTABLE_SLOTS)
+        .DmlOperatorInitializer => (VTBL_DML_OPERATOR_INITIALIZER_BASE, IDML_OPERATOR_INITIALIZER_VTABLE_SLOTS)
+        .DmlBindingTable => (VTBL_DML_BINDING_TABLE_BASE, IDML_BINDING_TABLE_VTABLE_SLOTS)
+        .DmlCommandRecorder => (VTBL_DML_COMMAND_RECORDER_BASE, IDML_COMMAND_RECORDER_VTABLE_SLOTS)
+        .NgxParameter => (VTBL_NGX_PARAMETER_BASE, NVSDK_NGX_PARAMETER_VTABLE_SLOTS)
+        .SlFrameToken => (VTBL_SL_FRAME_TOKEN_BASE, SL_FRAME_TOKEN_VTABLE_SLOTS)
     }
     if slot >= count {
         return .None
@@ -309,6 +401,35 @@ pub fn register_exports_at(
 /// Register all 120 exports using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register the 52 additive vendor exports (`amd_fidelityfx_loader_dx12.dll` 5,
+/// `sl.interposer.dll` 28, `nvapi64.dll` 19) starting at `base + 120 * stride`.
+pub fn register_extra_vendor_dlls_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { port_bytes.BytesError } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidAlignment
+    }
+    let span = port_bytes.checked_mul_u64(ALL_EXPORT_COUNT - 1u64, stride)?
+    let _ = port_bytes.checked_add_u64(base, span)?
+    let idx = FFX_FIRST_SLOT
+    register_slice(mut reg, DLL_FFX, FFX_EXPORT_NAMES, base, stride, mut idx)
+    register_slice(mut reg, DLL_STREAMLINE, STREAMLINE_EXPORT_NAMES, base, stride, mut idx)
+    register_slice(mut reg, DLL_NVAPI, NVAPI_EXPORT_NAMES, base, stride, mut idx)
+}
+
+/// Register the 52 additive vendor exports using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_extra_vendor_dlls(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_extra_vendor_dlls_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 172 exports across all 11 DLLs using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_all_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_exports(mut reg)
+    register_extra_vendor_dlls(mut reg)
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +547,11 @@ priv fn reject_invalid_this(kind: ComKind, slot: u32, args: Win64Args) -> u64 ne
             return 0u64
         }
         .DStorageCompressionCodec => if slot == 5u32 { return 0u64 }
+        .DStorageCustomDecompressionQueue => {
+            if slot == 3u32 { return 0u64 }
+            if slot == 4u32 { zero_out_u32(args.r9) }
+            if slot == 6u32 { zero_out_u32(read_stack_arg(args.rsp, 0u64)) }
+        }
         .DmlDevice => {
             if slot == 8u32 || slot == 12u32 { zero_out_ptr(args.r9) }
             if slot == 11u32 || slot == 16u32 { zero_out_ptr(args.r8) }
@@ -433,6 +559,13 @@ priv fn reject_invalid_this(kind: ComKind, slot: u32, args: Win64Args) -> u64 ne
                 zero_out_ptr(read_stack_arg(args.rsp, 0u64))
             }
         }
+        .DmlOperator | .DmlCompiledOperator | .DmlOperatorInitializer | .DmlBindingTable | .DmlCommandRecorder => {
+            if slot == 7u32 { zero_out_ptr(args.r8) }
+            if (kind == .DmlCompiledOperator || kind == .DmlOperatorInitializer) && slot == 8u32 {
+                return write_binding_props(args.rdx, 0u32)
+            }
+        }
+        .NgxParameter | .SlFrameToken => return 0u64
     }
     hresult_to_rax(E_INVALIDARG)
 }
@@ -442,7 +575,20 @@ priv fn dispatch_com(
     kind: ComKind,
     slot: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    DmlBufferHook,
+} {
+    if kind == .SlFrameToken {
+        return sl_frame_token_value(args.rcx).to_u64()
+    }
+    if kind == .NgxParameter {
+        return dispatch_ngx_parameter(mut state, slot, args)
+    }
     if !handle_accepts_vtable(state, args.rcx, kind) {
         return reject_invalid_this(kind, slot, args)
     }
@@ -474,7 +620,7 @@ priv fn dispatch_com(
             3u32 => { dstorage_queue_enqueue_request(mut state, args.rcx, args.rdx); 0u64 }
             4u32 => { dstorage_queue_enqueue_status(mut state, args.rcx, args.rdx, low_u32(args.r8)); 0u64 }
             5u32 => { dstorage_queue_enqueue_signal(mut state, args.rcx, args.rdx, args.r8); 0u64 }
-            6u32 => { dstorage_queue_submit(mut state, args.rcx); 0u64 }
+            6u32 => { dstorage_queue_submit_with_sync(mut state, args.rcx); 0u64 }
             7u32 => { dstorage_queue_cancel_requests(mut state, args.rcx, args.rdx, args.r8); 0u64 }
             8u32 => { dstorage_queue_close(mut state, args.rcx); 0u64 }
             9u32 => dstorage_queue_get_error_event(state, args.rcx)
@@ -507,6 +653,19 @@ priv fn dispatch_com(
             5u32 => dstorage_codec_compress_bound(state, args.rcx, args.rdx)
             _ => hresult_to_rax(E_NOTIMPL)
         }
+        .DStorageCustomDecompressionQueue => match slot {
+            3u32 => dstorage_custom_decomp_get_event(mut state, args.rcx)
+            4u32 => hresult_to_rax(dstorage_custom_decomp_get_requests(
+                mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9,
+            ))
+            5u32 => hresult_to_rax(dstorage_custom_decomp_set_results(
+                mut state, args.rcx, low_u32(args.rdx), args.r8,
+            ))
+            6u32 => hresult_to_rax(dstorage_custom_decomp_get_requests1(
+                mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64),
+            ))
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
         .DmlDevice => {
             let hr = match slot {
                 3u32 => dml_get_private_data(state, args.rcx, args.rdx, args.r8, args.r9)
@@ -522,16 +681,16 @@ priv fn dispatch_com(
                     low_u32(read_stack_arg(args.rsp, 0u64)),
                     read_stack_arg(args.rsp, 1u64),
                 )
-                8u32 => dml_create_operator(state, args.rcx, args.rdx, args.r8, args.r9)
-                9u32 => dml_compile_operator(
-                    state, args.rcx, args.rdx, low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64),
+                8u32 => dml_create_operator_mut(mut state, args.rcx, args.rdx, args.r8, args.r9)
+                9u32 => dml_compile_operator_mut(
+                    mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64),
                 )
-                10u32 => dml_create_operator_initializer(
-                    state, args.rcx, low_u32(args.rdx), args.r8, args.r9, read_stack_arg(args.rsp, 0u64),
+                10u32 => dml_create_operator_initializer_mut(
+                    mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9, read_stack_arg(args.rsp, 0u64),
                 )
-                11u32 => dml_create_command_recorder(state, args.rcx, args.rdx, args.r8)
-                12u32 => dml_create_binding_table(
-                    state, args.rcx, args.rdx, args.r8, args.r9,
+                11u32 => dml_create_command_recorder_mut(mut state, args.rcx, args.rdx, args.r8)
+                12u32 => dml_create_binding_table_mut(
+                    mut state, args.rcx, args.rdx, args.r8, args.r9,
                 )
                 13u32 => dml_evict(state, args.rcx, low_u32(args.rdx), args.r8)
                 14u32 => dml_make_resident(state, args.rcx, low_u32(args.rdx), args.r8)
@@ -544,98 +703,125 @@ priv fn dispatch_com(
             }
             hresult_to_rax(hr)
         }
+        .DmlOperator | .DmlCompiledOperator | .DmlOperatorInitializer | .DmlBindingTable | .DmlCommandRecorder => {
+            dispatch_dml_child(mut state, kind, slot, args)
+        }
+        .NgxParameter | .SlFrameToken => 0u64
     }
 }
 
-priv fn dispatch_libxess_slot(sub: u32, args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn dispatch_libxess_slot(
+    mut state: GpuVendorState,
+    sub: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
     let rc = match sub {
-        0u32 => xess_create_context(args.rcx, args.rdx)
-        1u32 => xess_d3d12_execute(args.rcx, args.rdx, args.r8)
-        2u32 => xess_get_init_params(args.rcx, args.rdx, XESS_D3D12_INIT_PARAMS_SIZE)
-        3u32 => xess_init(args.rcx, args.rdx)
-        4u32 => xess_destroy_context(args.rcx)
-        5u32 => xess_get_exposure_multiplier(args.rcx, args.rdx)
-        6u32 => xess_get_input_resolution(args.rcx, args.rdx, low_u32(args.r8), args.r9)
-        7u32 => xess_get_pair_f32(args.rcx, args.rdx, args.r8)
-        8u32 => xess_get_optimal_input_resolution(
-            args.rcx, args.rdx, low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64), read_stack_arg(args.rsp, 1u64),
-        )
-        9u32 => xess_get_pair_f32(args.rcx, args.rdx, args.r8)
         10u32 => xess_get_version(args.rcx)
-        11u32 => xess_is_optimal_driver(args.rcx)
-        12u32 => xess_set_exposure_multiplier(args.rcx, low_u32(args.xmm1))
-        13u32 => xess_set_pair_f32(args.rcx, low_u32(args.xmm1), low_u32(args.xmm2))
-        14u32 => xess_set_logging_callback(args.rcx, low_u32(args.rdx).cast_signed(), args.r8)
-        15u32 => xess_set_pair_f32(args.rcx, low_u32(args.xmm1), low_u32(args.xmm2))
+        s if s <= 15u32 => dispatch_xess_common(
+            mut state, args.rcx, sub, args.rdx, args.r8, args.r9,
+            read_stack_arg(args.rsp, 0u64), read_stack_arg(args.rsp, 1u64),
+            low_u32(args.xmm1), low_u32(args.xmm2), XESS_D3D12_INIT_PARAMS_SIZE,
+        )
         _ => XESS_RESULT_ERROR_UNSUPPORTED
     }
     i32_to_rax(rc)
 }
 
-priv fn dispatch_libxess_dx11_slot(sub: u32, args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn dispatch_libxess_dx11_slot(
+    mut state: GpuVendorState,
+    sub: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
     if sub >= 21u32 && sub <= 25u32 {
         return 0u64
     }
+    let s0 = read_stack_arg(args.rsp, 0u64)
+    let s1 = read_stack_arg(args.rsp, 1u64)
+    let s2 = read_stack_arg(args.rsp, 2u64)
+    let sz = XESS_D3D11_INIT_PARAMS_SIZE
     let rc = match sub {
-        // `INTC_D3D11_Xess*` (arg 0 is `ext_ctx`)
-        0u32 => xess_create_context(args.rcx, args.rdx)
-        1u32 => xess_destroy_context(args.rdx)
-        2u32 => xess_d3d11_execute(args.rdx, args.r8)
-        3u32 => xess_force_legacy_scale_factors(args.rdx, low_u8(args.r8))
-        4u32 => xess_get_exposure_multiplier(args.rdx, args.r8)
-        5u32 => xess_get_init_params(args.rdx, args.r8, XESS_D3D11_INIT_PARAMS_SIZE)
-        6u32 => xess_get_input_resolution(args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0u64))
-        7u32 => xess_get_intel_xefx_version(args.rdx, args.r8)
-        8u32 => xess_get_pair_f32(args.rdx, args.r8, args.r9)
-        9u32 => xess_get_optimal_input_resolution(
-            args.rdx,
-            args.r8,
-            low_u32(args.r9),
-            read_stack_arg(args.rsp, 0u64),
-            read_stack_arg(args.rsp, 1u64),
-            read_stack_arg(args.rsp, 2u64),
-        )
-        10u32 => xess_get_profiling_data(args.rdx, args.r8)
-        11u32 => xess_get_pair_f32(args.rdx, args.r8, args.r9)
+        0u32 => dispatch_xess_common(mut state, args.rcx, 0u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        1u32 => dispatch_xess_common(mut state, args.rdx, 4u32, 0, 0, 0, 0, 0, 0, 0, sz)
+        2u32 => dispatch_xess_common(mut state, args.rdx, 16u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        3u32 => dispatch_xess_common(mut state, args.rdx, 17u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        4u32 => dispatch_xess_common(mut state, args.rdx, 5u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        5u32 => dispatch_xess_common(mut state, args.rdx, 2u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        6u32 => dispatch_xess_common(mut state, args.rdx, 6u32, args.r8, args.r9, s0, 0, 0, 0, 0, sz)
+        7u32 => dispatch_xess_common(mut state, args.rdx, 18u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        8u32 => dispatch_xess_common(mut state, args.rdx, 7u32, args.r8, args.r9, 0, 0, 0, 0, 0, sz)
+        9u32 => dispatch_xess_common(mut state, args.rdx, 8u32, args.r8, args.r9, s0, s1, s2, 0, 0, sz)
+        10u32 => dispatch_xess_common(mut state, args.rdx, 19u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        11u32 => dispatch_xess_common(mut state, args.rdx, 9u32, args.r8, args.r9, 0, 0, 0, 0, 0, sz)
         12u32 => xess_get_version(args.rdx)
-        13u32 => xess_init(args.rdx, args.r8)
-        14u32 => xess_is_optimal_driver(args.rdx)
-        15u32 => xess_select_network_model(args.rdx, low_u32(args.r8))
-        16u32 => xess_set_exposure_multiplier(args.rdx, low_u32(args.xmm2))
-        17u32 => xess_set_pair_f32(args.rdx, low_u32(args.xmm2), low_u32(args.xmm3))
-        18u32 => xess_set_logging_callback(args.rdx, low_u32(args.r8).cast_signed(), args.r9)
-        19u32 => xess_set_pair_f32(args.rdx, low_u32(args.xmm2), low_u32(args.xmm3))
-        // `INTC_D3D12_GetApplicationInfo`
+        13u32 => dispatch_xess_common(mut state, args.rdx, 3u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        14u32 => dispatch_xess_common(mut state, args.rdx, 11u32, 0, 0, 0, 0, 0, 0, 0, sz)
+        15u32 => dispatch_xess_common(mut state, args.rdx, 20u32, args.r8, 0, 0, 0, 0, 0, 0, sz)
+        16u32 => dispatch_xess_common(mut state, args.rdx, 12u32, 0, 0, 0, 0, 0, low_u32(args.xmm2), 0, sz)
+        17u32 => dispatch_xess_common(mut state, args.rdx, 13u32, 0, 0, 0, 0, 0, low_u32(args.xmm2), low_u32(args.xmm3), sz)
+        18u32 => dispatch_xess_common(mut state, args.rdx, 14u32, args.r8, args.r9, 0, 0, 0, 0, 0, sz)
+        19u32 => dispatch_xess_common(mut state, args.rdx, 15u32, 0, 0, 0, 0, 0, low_u32(args.xmm2), low_u32(args.xmm3), sz)
         20u32 => intc_d3d12_get_application_info(args.rcx, args.rdx)
-        // `xess*` (DX11)
-        26u32 => xess_create_context(args.rcx, args.rdx)
-        27u32 => xess_d3d11_execute(args.rcx, args.rdx)
-        28u32 => xess_get_init_params(args.rcx, args.rdx, XESS_D3D11_INIT_PARAMS_SIZE)
-        29u32 => xess_init(args.rcx, args.rdx)
-        30u32 => xess_destroy_context(args.rcx)
-        31u32 => xess_force_legacy_scale_factors(args.rcx, low_u8(args.rdx))
+        26u32 => dispatch_xess_common(mut state, args.rcx, 0u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        27u32 => dispatch_xess_common(mut state, args.rcx, 16u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        28u32 => dispatch_xess_common(mut state, args.rcx, 2u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        29u32 => dispatch_xess_common(mut state, args.rcx, 3u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        30u32 => dispatch_xess_common(mut state, args.rcx, 4u32, 0, 0, 0, 0, 0, 0, 0, sz)
+        31u32 => dispatch_xess_common(mut state, args.rcx, 17u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
         32u32 => xess_get_context_parameter_p(args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)
-        33u32 => xess_get_exposure_multiplier(args.rcx, args.rdx)
-        34u32 => xess_get_input_resolution(args.rcx, args.rdx, low_u32(args.r8), args.r9)
-        35u32 => xess_get_intel_xefx_version(args.rcx, args.rdx)
-        36u32 => xess_get_pair_f32(args.rcx, args.rdx, args.r8)
-        37u32 => xess_get_optimal_input_resolution(
-            args.rcx, args.rdx, low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64), read_stack_arg(args.rsp, 1u64),
-        )
-        38u32 => xess_get_pipeline_build_status(args.rcx)
-        39u32 => xess_get_profiling_data(args.rcx, args.rdx)
-        40u32 => xess_get_properties(args.rcx, args.rdx, args.r8)
-        41u32 => xess_get_pair_f32(args.rcx, args.rdx, args.r8)
+        33u32 => dispatch_xess_common(mut state, args.rcx, 5u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        34u32 => dispatch_xess_common(mut state, args.rcx, 6u32, args.rdx, args.r8, args.r9, 0, 0, 0, 0, sz)
+        35u32 => dispatch_xess_common(mut state, args.rcx, 18u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        36u32 => dispatch_xess_common(mut state, args.rcx, 7u32, args.rdx, args.r8, 0, 0, 0, 0, 0, sz)
+        37u32 => dispatch_xess_common(mut state, args.rcx, 8u32, args.rdx, args.r8, args.r9, s0, s1, 0, 0, sz)
+        38u32 => dispatch_xess_common(mut state, args.rcx, 21u32, 0, 0, 0, 0, 0, 0, 0, sz)
+        39u32 => dispatch_xess_common(mut state, args.rcx, 19u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
+        40u32 => dispatch_xess_common(mut state, args.rcx, 22u32, args.rdx, args.r8, 0, 0, 0, 0, 0, sz)
+        41u32 => dispatch_xess_common(mut state, args.rcx, 9u32, args.rdx, args.r8, 0, 0, 0, 0, 0, sz)
         42u32 => xess_get_version(args.rcx)
-        43u32 => xess_is_optimal_driver(args.rcx)
-        44u32 => xess_select_network_model(args.rcx, low_u32(args.rdx))
+        43u32 => dispatch_xess_common(mut state, args.rcx, 11u32, 0, 0, 0, 0, 0, 0, 0, sz)
+        44u32 => dispatch_xess_common(mut state, args.rcx, 20u32, args.rdx, 0, 0, 0, 0, 0, 0, sz)
         45u32 => xess_set_context_parameter_f(args.rcx, low_u32(args.rdx), low_u32(args.xmm2))
-        46u32 => xess_set_exposure_multiplier(args.rcx, low_u32(args.xmm1))
-        47u32 => xess_set_pair_f32(args.rcx, low_u32(args.xmm1), low_u32(args.xmm2))
-        48u32 => xess_set_logging_callback(args.rcx, low_u32(args.rdx).cast_signed(), args.r8)
-        49u32 => xess_set_pair_f32(args.rcx, low_u32(args.xmm1), low_u32(args.xmm2))
+        46u32 => dispatch_xess_common(mut state, args.rcx, 12u32, 0, 0, 0, 0, 0, low_u32(args.xmm1), 0, sz)
+        47u32 => dispatch_xess_common(mut state, args.rcx, 13u32, 0, 0, 0, 0, 0, low_u32(args.xmm1), low_u32(args.xmm2), sz)
+        48u32 => dispatch_xess_common(mut state, args.rcx, 14u32, args.rdx, args.r8, 0, 0, 0, 0, 0, sz)
+        49u32 => dispatch_xess_common(mut state, args.rcx, 15u32, 0, 0, 0, 0, 0, low_u32(args.xmm1), low_u32(args.xmm2), sz)
         50u32 => xess_start_dump(args.rcx, args.rdx)
         _ => XESS_RESULT_ERROR_UNSUPPORTED
+    }
+    i32_to_rax(rc)
+}
+
+priv fn dispatch_streamline_slot(
+    mut state: GpuVendorState,
+    sub: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, D3dForwardHook } {
+    if sub <= 10u32 {
+        let name = STREAMLINE_EXPORT_NAMES[sub.to_u64()]
+        let dll = if sub <= 2u32 || sub == 10u32 { "dxgi.dll" } else { "d3d12.dll" }
+        return sl_forward_d3d(dll, name, args)
+    }
+    let rc: i32 = match sub {
+        11u32 => sl_allocate_resources(state, args.rcx, low_u32(args.rdx), args.r8)
+        12u32 => sl_evaluate_feature(
+            mut state, low_u32(args.rcx), args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0u64),
+        )
+        13u32 => sl_free_resources(mut state, low_u32(args.rcx), args.rdx)
+        14u32 => sl_get_feature_function(state, low_u32(args.rcx), args.rdx, args.r8)
+        15u32 => sl_get_feature_requirements(mut state, low_u32(args.rcx), args.rdx)
+        16u32 => sl_get_feature_version(state, low_u32(args.rcx), args.rdx)
+        17u32 => sl_get_native_interface(args.rcx, args.rdx)
+        18u32 => sl_get_new_frame_token(mut state, args.rcx, args.rdx)
+        19u32 => sl_init(mut state, args.rcx, args.rdx)
+        20u32 => sl_is_feature_loaded(state, low_u32(args.rcx), args.rdx)
+        21u32 => sl_is_feature_supported(state, low_u32(args.rcx), args.rdx)
+        22u32 => sl_set_constants(mut state, args.rcx, args.rdx, args.r8)
+        23u32 => sl_set_d3d_device(mut state, args.rcx)
+        24u32 => sl_set_feature_loaded(mut state, low_u32(args.rcx), low_u8(args.rdx) != 0u8)
+        25u32 => sl_set_tag(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9)
+        26u32 => sl_shutdown(mut state)
+        27u32 => sl_upgrade_interface(args.rcx)
+        _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     i32_to_rax(rc)
 }
@@ -644,13 +830,33 @@ priv fn dispatch_export_slot(
     mut state: GpuVendorState,
     exp: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DStorageCodecHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DStorageCodecHook, UpscalerBackendHook, D3dForwardHook } {
     let e = exp.to_u64()
     if e >= LIBXESS_FIRST_SLOT && e < LIBXESS_DX11_FIRST_SLOT {
-        return dispatch_libxess_slot((e - LIBXESS_FIRST_SLOT).to_u32(), args)
+        return dispatch_libxess_slot(mut state, (e - LIBXESS_FIRST_SLOT).to_u32(), args)
     }
     if e >= LIBXESS_DX11_FIRST_SLOT && e < NVNGX_DLSS_FIRST_SLOT {
-        return dispatch_libxess_dx11_slot((e - LIBXESS_DX11_FIRST_SLOT).to_u32(), args)
+        return dispatch_libxess_dx11_slot(mut state, (e - LIBXESS_DX11_FIRST_SLOT).to_u32(), args)
+    }
+    if e >= NVNGX_DLSS_FIRST_SLOT && e < NRD_FIRST_SLOT {
+        return i32_to_rax(dispatch_ngx_export(mut state, (e - NVNGX_DLSS_FIRST_SLOT).to_u32(), args))
+    }
+    if e >= FFX_FIRST_SLOT && e < STREAMLINE_FIRST_SLOT {
+        let rc: u32 = match (e - FFX_FIRST_SLOT).to_u32() {
+            0u32 => ffx_configure(state, args.rcx, args.rdx)
+            1u32 => ffx_create_context(mut state, args.rcx, args.rdx, args.r8)
+            2u32 => ffx_destroy_context(mut state, args.rcx, args.rdx)
+            3u32 => ffx_dispatch(mut state, args.rcx, args.rdx)
+            4u32 => ffx_query(mut state, args.rcx, args.rdx)
+            _ => FFX_API_RETURN_NO_PROVIDER
+        }
+        return rc.to_u64()
+    }
+    if e >= STREAMLINE_FIRST_SLOT && e < NVAPI_FIRST_SLOT {
+        return dispatch_streamline_slot(mut state, (e - STREAMLINE_FIRST_SLOT).to_u32(), args)
+    }
+    if e >= NVAPI_FIRST_SLOT && e < ALL_EXPORT_COUNT {
+        return dispatch_nvapi_export(mut state, (e - NVAPI_FIRST_SLOT).to_u32(), args)
     }
     match exp {
         // `dstorage.dll` (0..4)
@@ -665,7 +871,8 @@ priv fn dispatch_export_slot(
         5u32 => hresult_to_rax(dml_create_device1(
             mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9, read_stack_arg(args.rsp, 0u64),
         ))
-        6u32 => hresult_to_rax(dml_create_device_and_d3d12_device(
+        6u32 => hresult_to_rax(dml_create_device_and_d3d12_device_with_hook(
+            mut state,
             args.rcx,
             low_u32(args.rdx),
             low_u32(args.r8),
@@ -677,25 +884,18 @@ priv fn dispatch_export_slot(
         ))
         // `amd_ags_x64.dll` (7..20)
         7u32 => i32_to_rax(ags_check_driver_version(args.rcx, low_u32(args.rdx)))
-        8u32 => i32_to_rax(ags_deinitialize(args.rcx))
-        9u32 => i32_to_rax(ags_dx11_create_device(args.rcx, args.rdx, args.r8, args.r9))
+        8u32 => i32_to_rax(ags_deinitialize_with_state(mut state, args.rcx))
+        9u32 => i32_to_rax(ags_dx11_create_device_with_hook(state, args.rcx, args.rdx, args.r8, args.r9))
         10u32 => i32_to_rax(ags_dx11_set_disk_shader_cache_enabled(args.rcx, low_u32(args.rdx).cast_signed()))
         11u32 => i32_to_rax(ags_dx11_set_max_async_compile_thread_count(args.rcx, low_u32(args.rdx)))
-        12u32 => i32_to_rax(ags_dx12_create_device(args.rcx, args.rdx, args.r8, args.r9))
-        13u32 => i32_to_rax(ags_dx12_destroy_device(args.rcx, args.rdx, args.r8))
+        12u32 => i32_to_rax(ags_dx12_create_device_with_hook(state, args.rcx, args.rdx, args.r8, args.r9))
+        13u32 => i32_to_rax(ags_dx12_destroy_device_with_hook(state, args.rcx, args.rdx, args.r8))
         14u32 => i32_to_rax(ags_dx12_pop_marker(args.rcx, args.rdx))
         15u32 => i32_to_rax(ags_dx12_push_marker(args.rcx, args.rdx, args.r8))
         16u32 => i32_to_rax(ags_dx12_set_marker(args.rcx, args.rdx, args.r8))
-        17u32 => i32_to_rax(ags_get_gpu_info(mut state, args.rcx, args.rdx))
+        17u32 => i32_to_rax(ags_get_gpu_info_with_state(mut state, args.rcx, args.rdx))
         18u32 => i32_to_rax(ags_get_version_number())
-        19u32 => i32_to_rax(ags_initialize(mut state, low_u32(args.rcx).cast_signed(), args.rdx, args.r8, args.r9))
-        // `nvngx_dlss.dll` (87..107)
-        87u32 | 91u32 | 99u32 | 102u32 => i32_to_rax(ngx_unsupported_with_out_ptr(args.rcx))
-        88u32 | 100u32 => i32_to_rax(ngx_unsupported_with_out_ptr(args.r9))
-        92u32 => i32_to_rax(ngx_d3d12_get_feature_requirements(args.rcx, args.rdx, args.r8))
-        89u32 | 90u32 | 93u32 | 94u32 | 95u32 | 96u32 | 97u32 | 98u32 | 101u32 | 103u32 | 104u32 | 105u32 | 106u32 => {
-            i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
-        }
+        19u32 => i32_to_rax(ags_initialize_with_hook(mut state, low_u32(args.rcx).cast_signed(), args.rdx, args.r8, args.r9))
         // `nrd.dll` (107..116)
         107u32 => nrd_create_instance(args.rcx, args.rdx).to_u64()
         108u32 => 0u64
@@ -717,19 +917,34 @@ priv fn dispatch_export_slot(
     }
 }
 
-/// Dispatch a synthetic `win32_gpu_vendor` export VA or COM vtable thunk VA
-/// under the Win64 `HostCall` convention. Returns `.None` if `va` is outside
-/// this package or unaligned/unmapped.
-pub fn dispatch_va(
+/// Dispatch a synthetic `win32_gpu_vendor` export VA, dynamic callback VA, or
+/// COM vtable thunk VA with full decoupling hooks (`DStorageSyncHook`,
+/// `UpscalerBackendHook`, `D3dForwardHook`, `DmlBufferHook`).
+pub fn dispatch_va_with_hooks(
     mut state: GpuVendorState,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
     if va < DISPATCH_BASE || va >= DISPATCH_END {
         return .None
     }
-    if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT.to_u32()) is .Some(exp) {
+    if decode_slot(va, DISPATCH_BASE, ALL_EXPORT_COUNT.to_u32()) is .Some(exp) {
         return .Some(dispatch_export_slot(mut state, exp, args))
+    }
+    if decode_slot(va, SL_FUNC_BASE, SL_FUNC_COUNT) is .Some(slot) {
+        return .Some(dispatch_sl_feature_fn(mut state, slot, args))
+    }
+    if decode_slot(va, NVAPI_QI_BASE, NVAPI_QI_EXTRA_COUNT) is .Some(slot) {
+        return .Some(dispatch_nvapi_qi_extra(mut state, slot, args))
     }
     if decode_slot(va, VTBL_DSTORAGE_FACTORY_BASE, IDSTORAGE_FACTORY_VTABLE_SLOTS) is .Some(slot) {
         return .Some(dispatch_com(mut state, .DStorageFactory, slot, args))
@@ -746,10 +961,53 @@ pub fn dispatch_va(
     if decode_slot(va, VTBL_DSTORAGE_CODEC_BASE, IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS) is .Some(slot) {
         return .Some(dispatch_com(mut state, .DStorageCompressionCodec, slot, args))
     }
+    if decode_slot(va, VTBL_DSTORAGE_CUSTOM_DECOMP_BASE, IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DStorageCustomDecompressionQueue, slot, args))
+    }
     if decode_slot(va, VTBL_DML_DEVICE_BASE, IDML_DEVICE1_VTABLE_SLOTS) is .Some(slot) {
         return .Some(dispatch_com(mut state, .DmlDevice, slot, args))
     }
+    if decode_slot(va, VTBL_DML_OPERATOR_BASE, IDML_OPERATOR_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DmlOperator, slot, args))
+    }
+    if decode_slot(va, VTBL_DML_COMPILED_OPERATOR_BASE, IDML_COMPILED_OPERATOR_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DmlCompiledOperator, slot, args))
+    }
+    if decode_slot(va, VTBL_DML_OPERATOR_INITIALIZER_BASE, IDML_OPERATOR_INITIALIZER_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DmlOperatorInitializer, slot, args))
+    }
+    if decode_slot(va, VTBL_DML_BINDING_TABLE_BASE, IDML_BINDING_TABLE_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DmlBindingTable, slot, args))
+    }
+    if decode_slot(va, VTBL_DML_COMMAND_RECORDER_BASE, IDML_COMMAND_RECORDER_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .DmlCommandRecorder, slot, args))
+    }
+    if decode_slot(va, VTBL_NGX_PARAMETER_BASE, NVSDK_NGX_PARAMETER_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .NgxParameter, slot, args))
+    }
+    if decode_slot(va, VTBL_SL_FRAME_TOKEN_BASE, SL_FRAME_TOKEN_VTABLE_SLOTS) is .Some(slot) {
+        return .Some(dispatch_com(mut state, .SlFrameToken, slot, args))
+    }
     .None
+}
+
+/// Dispatch a synthetic `win32_gpu_vendor` export VA or COM vtable thunk VA
+/// under the Win64 `HostCall` convention (preserves original `needs` row,
+/// defaulting new hooks to `.Unsupported`). Returns `.None` if `va` is outside
+/// this package or unaligned/unmapped.
+pub fn dispatch_va(
+    mut state: GpuVendorState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+    provide {
+        DStorageSyncHook.Unsupported,
+        UpscalerBackendHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        dispatch_va_with_hooks(mut state, va, args)
+    }
 }
 
 /// Dispatch `va` directly from a `win32_abi_core.Context` snapshot (including `xmm0..xmm3`).
@@ -759,4 +1017,22 @@ pub fn dispatch_context(
     ctx: win32_abi_core.Context,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
     dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch `va` from a `win32_abi_core.Context` snapshot with full decoupling hooks.
+pub fn dispatch_context_with_hooks(
+    mut state: GpuVendorState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    dispatch_va_with_hooks(mut state, va, Win64Args.from_context(ctx))
 }

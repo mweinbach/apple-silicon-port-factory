@@ -1,0 +1,486 @@
+/// Clean-room MIT/Apache-2.0 AMD FidelityFX API loader
+/// (`amd_fidelityfx_loader_dx12.dll`, 5 canonical exports matching
+/// `db/win32_apis.tsv`: `ffxConfigure`, `ffxCreateContext`,
+/// `ffxDestroyContext`, `ffxDispatch`, `ffxQuery`).
+///
+/// Delegates temporal/spatial upscaling and reactive-mask generation strictly
+/// through `UpscalerBackendHook`. When no backend upscaler is attached,
+/// context creation and provider queries return honest
+/// `FFX_API_RETURN_NO_PROVIDER` (`4`) without faking GPU execution.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// `ffxReturnCode_t` & `ffxApiHeader` descriptor types (`ffx_api_types.h`)
+// ---------------------------------------------------------------------------
+
+pub const FFX_API_RETURN_OK: u32 = 0
+pub const FFX_API_RETURN_ERROR_RUNTIME_ERROR: u32 = 3
+pub const FFX_API_RETURN_NO_PROVIDER: u32 = 4
+pub const FFX_API_RETURN_ERROR_PARAMETER: u32 = 6
+
+pub const FFX_API_EFFECT_MASK: u64 = 0x00FF_0000
+pub const FFX_API_EFFECT_ID_UPSCALE: u64 = 0x0001_0000
+pub const FFX_API_EFFECT_ID_FRAMEGENERATION: u64 = 0x0002_0000
+pub const FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN: u64 = 0x0003_0000
+
+pub const FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1: u64 = 1
+pub const FFX_API_QUERY_DESC_TYPE_GET_VERSIONS: u64 = 4
+pub const FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION: u64 = 6
+pub const FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG: u64 = 7
+
+pub const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = 0x0001_0000
+pub const FFX_API_DISPATCH_DESC_TYPE_UPSCALE: u64 = 0x0001_0001
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE: u64 = 0x0001_0002
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE: u64 = 0x0001_0003
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT: u64 = 0x0001_0004
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: u64 = 0x0001_0005
+pub const FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK: u64 = 0x0001_0006
+pub const FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE: u64 = 0x0001_0007
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE: u64 = 0x0001_0008
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2: u64 = 0x0001_0009
+pub const FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS: u64 = 0x0001_000A
+
+pub const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION: u64 = 0x0002_0001
+
+pub const FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE: u32 = 1u32 << 0
+pub const FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1u32 << 1
+pub const FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1u32 << 2
+pub const FFX_UPSCALE_ENABLE_DEPTH_INVERTED: u32 = 1u32 << 3
+pub const FFX_UPSCALE_ENABLE_AUTO_EXPOSURE: u32 = 1u32 << 5
+pub const FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION: u32 = 1u32 << 6
+
+pub const FFX_PROVIDER_VERSION_ID: u64 = 0x0003_0001_0004
+pub const FFX_PROVIDER_VERSION_STR: str = "3.1.4"
+
+/// Opaque handle base (top byte `0x00`, non-handle-tag).
+priv const FFX_CTX_HANDLE_BASE: u64 = 0x0046_4658_0000_0000
+
+@derive(Copy, Default, Eq)
+priv struct FfxContextBody {
+    alive: bool = false
+    gen: u32 = 1
+    upscale_flags: u32 = 0
+    max_render_w: u32 = 0
+    max_render_h: u32 = 0
+    max_upscale_w: u32 = 0
+    max_upscale_h: u32 = 0
+    backend_handle: u64 = 0
+    backend_temporal: bool = false
+    first_dispatch: bool = true
+    saw_dynamic_res: bool = false
+}
+
+priv fn make_ffx_handle(slot: u32, gen: u32) -> u64 {
+    FFX_CTX_HANDLE_BASE | ((gen & 0xFFFFu32).to_u64() << 16) | (slot & 0xFFFFu32).to_u64()
+}
+
+priv fn resolve_ffx_slot(state: GpuVendorState, handle: u64) -> Option<u64> {
+    if (handle & 0xFFFF_FFFF_0000_0000u64) != FFX_CTX_HANDLE_BASE {
+        return .None
+    }
+    let idx = handle & 0xFFFFu64
+    let gen = ((handle >> 16) & 0xFFFFu64).to_u32()
+    if idx >= state.ffx_contexts.len() {
+        return .None
+    }
+    let ctx = state.ffx_contexts[idx]
+    if !ctx.alive || (ctx.gen & 0xFFFFu32) != gen {
+        return .None
+    }
+    .Some(idx)
+}
+
+/// Return the FidelityFX FSR 3 upscale ratio for `quality_mode` (`0..=4`).
+pub fn ffx_quality_mode_ratio(mode: u32) -> f32 {
+    match mode {
+        0u32 => 1.0f32
+        1u32 => 1.5f32
+        2u32 => 1.7f32
+        3u32 => 2.0f32
+        4u32 => 3.0f32
+        _ => 1.0f32
+    }
+}
+
+priv fn ffx_ensure_backend_scaler(
+    mut ctx: FfxContextBody,
+    want_temporal: bool,
+    render_w: u32,
+    render_h: u32,
+    upscale_w: u32,
+    upscale_h: u32,
+    dynamic_res: bool,
+) -> bool needs { UpscalerBackendHook } {
+    if ctx.backend_handle != 0u64 && ctx.backend_temporal == want_temporal {
+        return true
+    }
+    if ctx.backend_handle != 0u64 {
+        UpscalerBackendHook.destroy(ctx.backend_handle)
+        ctx.backend_handle = 0u64
+    }
+    let in_w = if ctx.max_render_w != 0u32 { ctx.max_render_w } else { render_w }
+    let in_h = if ctx.max_render_h != 0u32 { ctx.max_render_h } else { render_h }
+    let out_w = if ctx.max_upscale_w != 0u32 { ctx.max_upscale_w } else { upscale_w }
+    let out_h = if ctx.max_upscale_h != 0u32 { ctx.max_upscale_h } else { upscale_h }
+    let uflags = 0u32
+    if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
+    if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
+    if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
+    if dynamic_res { uflags = uflags | UPSCALER_FLAG_DYNAMIC_RES }
+    if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0u32 {
+        uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV
+    }
+    if (ctx.upscale_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0u32 {
+        uflags = uflags | UPSCALER_FLAG_JITTERED_MV
+    }
+    let desc = UpscalerCreateDesc {
+        input_width: in_w
+        input_height: in_h
+        output_width: out_w
+        output_height: out_h
+        flags: uflags
+        min_input_width: if dynamic_res && in_w >= 3u32 { in_w / 3u32 } else { in_w }
+        min_input_height: if dynamic_res && in_h >= 3u32 { in_h / 3u32 } else { in_h }
+        ..UpscalerCreateDesc.default()
+    }
+    let created: Result<u64, i32> = if want_temporal && UpscalerBackendHook.is_available(.Temporal) {
+        UpscalerBackendHook.create_temporal(desc)
+    } else if UpscalerBackendHook.is_available(.Spatial) {
+        UpscalerBackendHook.create_spatial(desc)
+    } else {
+        .Err(E_NOTIMPL)
+    }
+    match created {
+        .Ok(h) => {
+            ctx.backend_handle = h
+            ctx.backend_temporal = want_temporal && UpscalerBackendHook.is_available(.Temporal)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// `ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memCb)`.
+pub fn ffx_create_context(
+    mut state: GpuVendorState,
+    ctx_out_va: u64,
+    desc_va: u64,
+    _mem_cb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    zero_out_ptr(ctx_out_va)
+    if state.destroyed || ctx_out_va == 0u64 || desc_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(ty) = guest_rd_u64(desc_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    if ty == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE {
+        if !any_upscaler_available() {
+            return FFX_API_RETURN_NO_PROVIDER
+        }
+        let .Some(flags) = guest_rd_u32(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+        let .Some(mrw) = guest_rd_u32(desc_va + 0x14u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+        let .Some(mrh) = guest_rd_u32(desc_va + 0x18u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+        let .Some(muw) = guest_rd_u32(desc_va + 0x1Cu64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+        let .Some(muh) = guest_rd_u32(desc_va + 0x20u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+        let body = FfxContextBody {
+            alive: true
+            gen: 1u32
+            upscale_flags: flags
+            max_render_w: mrw
+            max_render_h: mrh
+            max_upscale_w: muw
+            max_upscale_h: muh
+            backend_handle: 0u64
+            backend_temporal: false
+            first_dispatch: true
+            saw_dynamic_res: (flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0u32
+        }
+        let (slot, gen) = match state.free_ffx_contexts.try_pop() {
+            .Some(idx) => {
+                let g = next_gen(state.ffx_contexts[idx.to_u64()].gen)
+                body.gen = g
+                state.ffx_contexts[idx.to_u64()] = body
+                (idx, g)
+            }
+            .None => {
+                if state.ffx_contexts.len() >= 65_535u64 {
+                    return FFX_API_RETURN_ERROR_RUNTIME_ERROR
+                }
+                let idx = state.ffx_contexts.len().to_u32()
+                state.ffx_contexts.push(body)
+                (idx, 1u32)
+            }
+        }
+        let handle = make_ffx_handle(slot, gen)
+        if !guest_wr_u64(ctx_out_va, handle) {
+            state.ffx_contexts[slot.to_u64()].alive = false
+            state.free_ffx_contexts.push(slot)
+            return FFX_API_RETURN_ERROR_PARAMETER
+        }
+        return FFX_API_RETURN_OK
+    }
+    FFX_API_RETURN_NO_PROVIDER
+}
+
+/// `ffxDestroyContext(ffxContext* context, const ffxAllocationCallbacks* memCb)`.
+pub fn ffx_destroy_context(
+    mut state: GpuVendorState,
+    ctx_ptr_va: u64,
+    _mem_cb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    if ctx_ptr_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(handle) = guest_rd_u64(ctx_ptr_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    let .Some(idx) = resolve_ffx_slot(state, handle) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    let ctx = state.ffx_contexts[idx]
+    if ctx.backend_handle != 0u64 {
+        UpscalerBackendHook.destroy(ctx.backend_handle)
+    }
+    ctx.alive = false
+    ctx.backend_handle = 0u64
+    state.ffx_contexts[idx] = ctx
+    state.free_ffx_contexts.push(idx.to_u32())
+    let _ = guest_wr_u64(ctx_ptr_va, 0u64)
+    FFX_API_RETURN_OK
+}
+
+/// `ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc)`.
+pub fn ffx_configure(
+    state: GpuVendorState,
+    ctx_ptr_va: u64,
+    desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if desc_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(ty) = guest_rd_u64(desc_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    if ty == FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG
+        || ty == FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1
+        || ty == FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE
+    {
+        return FFX_API_RETURN_OK
+    }
+    if ctx_ptr_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(handle) = guest_rd_u64(ctx_ptr_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    if resolve_ffx_slot(state, handle).is_none() {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    if (ty & FFX_API_EFFECT_MASK) == FFX_API_EFFECT_ID_UPSCALE {
+        return FFX_API_RETURN_OK
+    }
+    FFX_API_RETURN_NO_PROVIDER
+}
+
+/// `ffxQuery(ffxContext* context, ffxQueryDescHeader* desc)`.
+pub fn ffx_query(
+    mut state: GpuVendorState,
+    ctx_ptr_va: u64,
+    desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    if desc_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(ty) = guest_rd_u64(desc_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    match ty {
+        FFX_API_QUERY_DESC_TYPE_GET_VERSIONS => {
+            let .Some(create_ty) = guest_rd_u64(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let out_count_va = guest_rd_u64(desc_va + 0x20u64) ?? 0u64
+            let ids_va = guest_rd_u64(desc_va + 0x28u64) ?? 0u64
+            let names_va = guest_rd_u64(desc_va + 0x30u64) ?? 0u64
+            if (create_ty & FFX_API_EFFECT_MASK) != FFX_API_EFFECT_ID_UPSCALE || !any_upscaler_available() {
+                if out_count_va != 0u64 { let _ = guest_wr_u64(out_count_va, 0u64) }
+                return FFX_API_RETURN_NO_PROVIDER
+            }
+            if out_count_va != 0u64 {
+                let cap = guest_rd_u64(out_count_va) ?? 0u64
+                if ids_va != 0u64 && cap >= 1u64 {
+                    let _ = guest_wr_u64(ids_va, FFX_PROVIDER_VERSION_ID)
+                }
+                if names_va != 0u64 && cap >= 1u64 {
+                    let ver_va = ro_ffx_version_cstr_va(mut state)
+                    let _ = guest_wr_u64(names_va, ver_va)
+                }
+                let _ = guest_wr_u64(out_count_va, 1u64)
+            }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION => {
+            if ctx_ptr_va == 0u64 { return FFX_API_RETURN_ERROR_PARAMETER }
+            let .Some(handle) = guest_rd_u64(ctx_ptr_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            if resolve_ffx_slot(state, handle).is_none() { return FFX_API_RETURN_NO_PROVIDER }
+            let ver_va = ro_ffx_version_cstr_va(mut state)
+            let _ = guest_wr_u64(desc_va + 0x10u64, FFX_PROVIDER_VERSION_ID)
+            let _ = guest_wr_u64(desc_va + 0x18u64, ver_va)
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE => {
+            let .Some(mode) = guest_rd_u32(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let out_ratio_va = guest_rd_u64(desc_va + 0x18u64) ?? 0u64
+            if out_ratio_va != 0u64 {
+                let _ = guest_wr_u32(out_ratio_va, std.f32.to_bits(ffx_quality_mode_ratio(mode)))
+            }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE => {
+            let .Some(dw) = guest_rd_u32(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let .Some(dh) = guest_rd_u32(desc_va + 0x14u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let .Some(mode) = guest_rd_u32(desc_va + 0x18u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let out_w_va = guest_rd_u64(desc_va + 0x20u64) ?? 0u64
+            let out_h_va = guest_rd_u64(desc_va + 0x28u64) ?? 0u64
+            let ratio = ffx_quality_mode_ratio(mode)
+            let rw = std.f32.floor(dw.to_f32() / ratio).to_u32()
+            let rh = std.f32.floor(dh.to_f32() / ratio).to_u32()
+            if out_w_va != 0u64 { let _ = guest_wr_u32(out_w_va, rw) }
+            if out_h_va != 0u64 { let _ = guest_wr_u32(out_h_va, rh) }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT => {
+            let .Some(rw) = guest_rd_u32(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let .Some(dw) = guest_rd_u32(desc_va + 0x14u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let out_va = guest_rd_u64(desc_va + 0x18u64) ?? 0u64
+            if out_va != 0u64 {
+                let phases = jitter_phase_count(rw, dw)
+                let _ = guest_wr_i32(out_va, phases)
+            }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET => {
+            let .Some(idx_u) = guest_rd_u32(desc_va + 0x10u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let .Some(pc_u) = guest_rd_u32(desc_va + 0x14u64) else { return FFX_API_RETURN_ERROR_PARAMETER }
+            let out_x_va = guest_rd_u64(desc_va + 0x18u64) ?? 0u64
+            let out_y_va = guest_rd_u64(desc_va + 0x20u64) ?? 0u64
+            let (jx, jy) = jitter_offset(idx_u.cast_signed(), pc_u.cast_signed())
+            if out_x_va != 0u64 { let _ = guest_wr_u32(out_x_va, std.f32.to_bits(jx)) }
+            if out_y_va != 0u64 { let _ = guest_wr_u32(out_y_va, std.f32.to_bits(jy)) }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE => {
+            let out_va = guest_rd_u64(desc_va + 0x10u64) ?? 0u64
+            if out_va != 0u64 { let _ = guest_zero(out_va, 16u64) }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2 => {
+            let out_va = guest_rd_u64(desc_va + 0x30u64) ?? 0u64
+            if out_va != 0u64 { let _ = guest_zero(out_va, 16u64) }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS => {
+            let _ = guest_wr_u64(desc_va + 0x10u64, 0x0Fu64)
+            let _ = guest_wr_u64(desc_va + 0x18u64, 0x30u64)
+            FFX_API_RETURN_OK
+        }
+        _ => FFX_API_RETURN_NO_PROVIDER
+    }
+}
+
+/// `ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc)`.
+pub fn ffx_dispatch(
+    mut state: GpuVendorState,
+    ctx_ptr_va: u64,
+    desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    if ctx_ptr_va == 0u64 || desc_va == 0u64 {
+        return FFX_API_RETURN_ERROR_PARAMETER
+    }
+    let .Some(handle) = guest_rd_u64(ctx_ptr_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    let .Some(idx) = resolve_ffx_slot(state, handle) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    let .Some(ty) = guest_rd_u64(desc_va) else { return FFX_API_RETURN_ERROR_PARAMETER }
+    match ty {
+        FFX_API_DISPATCH_DESC_TYPE_UPSCALE => {
+            let cmd_list = guest_rd_u64(desc_va + 0x10u64) ?? 0u64
+            let color_in = guest_rd_u64(desc_va + 0x18u64) ?? 0u64
+            let depth_in = guest_rd_u64(desc_va + 0x48u64) ?? 0u64
+            let motion_in = guest_rd_u64(desc_va + 0x78u64) ?? 0u64
+            let exposure_in = guest_rd_u64(desc_va + 0xA8u64) ?? 0u64
+            let reactive_in = guest_rd_u64(desc_va + 0xD8u64) ?? 0u64
+            let color_out = guest_rd_u64(desc_va + 0x138u64) ?? 0u64
+            if cmd_list == 0u64 || color_in == 0u64 || color_out == 0u64 {
+                return FFX_API_RETURN_ERROR_PARAMETER
+            }
+            let jx = guest_rd_u32(desc_va + 0x168u64) ?? 0u32
+            let jy = guest_rd_u32(desc_va + 0x16Cu64) ?? 0u32
+            let mvx_raw = guest_rd_u32(desc_va + 0x170u64) ?? 0x3F80_0000u32
+            let mvy_raw = guest_rd_u32(desc_va + 0x174u64) ?? 0x3F80_0000u32
+            let rw = guest_rd_u32(desc_va + 0x178u64) ?? 0u32
+            let rh = guest_rd_u32(desc_va + 0x17Cu64) ?? 0u32
+            let uw_raw = guest_rd_u32(desc_va + 0x180u64) ?? 0u32
+            let uh_raw = guest_rd_u32(desc_va + 0x184u64) ?? 0u32
+            let pre_exp_raw = guest_rd_u32(desc_va + 0x194u64) ?? 0x3F80_0000u32
+            let desc_reset = (guest_rd_u8(desc_va + 0x198u64) ?? 0u8) != 0u8
+
+            let ctx = state.ffx_contexts[idx]
+            let uw = if uw_raw != 0u32 { uw_raw } else { ctx.max_upscale_w }
+            let uh = if uh_raw != 0u32 { uh_raw } else { ctx.max_upscale_h }
+            if (rw != 0u32 || rh != 0u32) && (ctx.max_render_w != 0u32 || ctx.max_render_h != 0u32)
+                && (rw != ctx.max_render_w || rh != ctx.max_render_h)
+            {
+                ctx.saw_dynamic_res = true
+            }
+            let want_temporal = UpscalerBackendHook.is_available(.Temporal) && depth_in != 0u64 && motion_in != 0u64
+            if !ffx_ensure_backend_scaler(mut ctx, want_temporal, rw, rh, uw, uh, ctx.saw_dynamic_res) {
+                state.ffx_contexts[idx] = ctx
+                return FFX_API_RETURN_NO_PROVIDER
+            }
+            let is_hdr = (ctx.upscale_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0u32
+            let pre_f = std.f32.from_bits(pre_exp_raw)
+            let pre_bits = if std.f32.is_finite(pre_f) && pre_f > 0.0f32 { pre_exp_raw } else { 0x3F80_0000u32 }
+            let mvx_bits = if std.f32.is_finite(std.f32.from_bits(mvx_raw)) { mvx_raw } else { 0x3F80_0000u32 }
+            let mvy_bits = if std.f32.is_finite(std.f32.from_bits(mvy_raw)) { mvy_raw } else { 0x3F80_0000u32 }
+            let reset = desc_reset || ctx.first_dispatch
+            ctx.first_dispatch = false
+            let eval = UpscalerEvalDesc {
+                context_id: handle
+                cmd_list_va: cmd_list
+                color_va: color_in
+                depth_va: depth_in
+                motion_va: motion_in
+                exposure_va: exposure_in
+                reactive_va: reactive_in
+                output_va: color_out
+                render_width: rw
+                render_height: rh
+                output_width: uw
+                output_height: uh
+                jitter_x_bits: jx
+                jitter_y_bits: jy
+                mv_scale_x_bits: mvx_bits
+                mv_scale_y_bits: mvy_bits
+                pre_exposure_bits: pre_bits
+                reset
+                depth_reversed: (ctx.upscale_flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0u32
+                is_hdr
+                auto_exposure: (ctx.upscale_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0u32
+                dynamic_res: ctx.saw_dynamic_res
+                output_res_mv: (ctx.upscale_flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0u32
+                jittered_mv: (ctx.upscale_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0u32
+                ..UpscalerEvalDesc.default()
+            }
+            let bh = ctx.backend_handle
+            state.ffx_contexts[idx] = ctx
+            let hr = UpscalerBackendHook.evaluate(bh, eval)
+            if hr >= 0i32 { FFX_API_RETURN_OK } else { FFX_API_RETURN_ERROR_RUNTIME_ERROR }
+        }
+        FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK => {
+            let rm = UpscalerReactiveMaskDesc {
+                cmd_list_va: guest_rd_u64(desc_va + 0x10u64) ?? 0u64
+                opaque_color_va: guest_rd_u64(desc_va + 0x18u64) ?? 0u64
+                pre_upscale_color_va: guest_rd_u64(desc_va + 0x48u64) ?? 0u64
+                out_reactive_va: guest_rd_u64(desc_va + 0x78u64) ?? 0u64
+                render_width: guest_rd_u32(desc_va + 0xA8u64) ?? 0u32
+                render_height: guest_rd_u32(desc_va + 0xACu64) ?? 0u32
+                scale_bits: guest_rd_u32(desc_va + 0xB0u64) ?? 0u32
+                cutoff_bits: guest_rd_u32(desc_va + 0xB4u64) ?? 0u32
+                binary_value_bits: guest_rd_u32(desc_va + 0xB8u64) ?? 0u32
+                flags: guest_rd_u32(desc_va + 0xBCu64) ?? 0u32
+            }
+            if rm.cmd_list_va == 0u64 || rm.out_reactive_va == 0u64 {
+                return FFX_API_RETURN_ERROR_PARAMETER
+            }
+            let hr = UpscalerBackendHook.generate_reactive_mask(rm)
+            if hr >= 0i32 { FFX_API_RETURN_OK } else { FFX_API_RETURN_NO_PROVIDER }
+        }
+        _ => FFX_API_RETURN_NO_PROVIDER
+    }
+}

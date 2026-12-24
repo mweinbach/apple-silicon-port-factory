@@ -19,16 +19,31 @@ pub const DISPATCH_BASE: u64 = 0xFFFF_4750_5600_0000
 pub const DISPATCH_STRIDE: u64 = 16
 
 /// Non-overlapping COM vtable thunk VA bases within `[DISPATCH_BASE, DISPATCH_END)`.
-/// Direct DLL exports occupy `[DISPATCH_BASE, DISPATCH_BASE + 120 * 16)` (`+0x0780`).
+/// Direct DLL exports occupy:
+/// - `[+0x0000, +0x0780)`: original 120 exports (slots `0..120`, 8 DLLs)
+/// - `[+0x0780, +0x07D0)`: `amd_fidelityfx_loader_dx12.dll` (5 exports, `120..125`)
+/// - `[+0x07D0, +0x0990)`: `sl.interposer.dll` (28 exports, `125..153`)
+/// - `[+0x0990, +0x0AC0)`: `nvapi64.dll` (19 exports, `153..172`)
+pub const SL_FUNC_BASE: u64 = DISPATCH_BASE + 0x0B00
+pub const NVAPI_QI_BASE: u64 = DISPATCH_BASE + 0x0C00
+
 pub const VTBL_DSTORAGE_FACTORY_BASE: u64 = DISPATCH_BASE + 0x1000
 pub const VTBL_DSTORAGE_FILE_BASE: u64 = DISPATCH_BASE + 0x1100
 pub const VTBL_DSTORAGE_STATUS_BASE: u64 = DISPATCH_BASE + 0x1200
 pub const VTBL_DSTORAGE_QUEUE_BASE: u64 = DISPATCH_BASE + 0x1300
 pub const VTBL_DSTORAGE_CODEC_BASE: u64 = DISPATCH_BASE + 0x1400
 pub const VTBL_DML_DEVICE_BASE: u64 = DISPATCH_BASE + 0x1500
+pub const VTBL_DSTORAGE_CUSTOM_DECOMP_BASE: u64 = DISPATCH_BASE + 0x1700
+pub const VTBL_DML_OPERATOR_BASE: u64 = DISPATCH_BASE + 0x1800
+pub const VTBL_DML_COMPILED_OPERATOR_BASE: u64 = DISPATCH_BASE + 0x1900
+pub const VTBL_DML_OPERATOR_INITIALIZER_BASE: u64 = DISPATCH_BASE + 0x1A00
+pub const VTBL_DML_BINDING_TABLE_BASE: u64 = DISPATCH_BASE + 0x1B00
+pub const VTBL_DML_COMMAND_RECORDER_BASE: u64 = DISPATCH_BASE + 0x1C00
+pub const VTBL_NGX_PARAMETER_BASE: u64 = DISPATCH_BASE + 0x1D00
+pub const VTBL_SL_FRAME_TOKEN_BASE: u64 = DISPATCH_BASE + 0x1F00
 
-/// Exclusive upper bound of the default synthetic dispatch VA range.
-pub const DISPATCH_END: u64 = DISPATCH_BASE + 0x1800
+/// Exclusive upper bound of the default synthetic dispatch VA range (512 aligned slots).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + 0x2000
 
 // ---------------------------------------------------------------------------
 // Verified Win64 COM vtable slot counts (`dstorage.h` & `DirectML.h`)
@@ -54,9 +69,26 @@ pub const IDSTORAGE_QUEUE2_VTABLE_SLOTS: u32 = 14
 /// `IDStorageCompressionCodec` (`0..=5`): `IUnknown` + `CompressBuffer`,
 /// `DecompressBuffer`, `CompressBufferBound`.
 pub const IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS: u32 = 6
+/// `IDStorageCustomDecompressionQueue` (`0..=5`): `IUnknown` + `GetEvent`,
+/// `GetRequests`, `SetRequestResults`.
+pub const IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE_VTABLE_SLOTS: u32 = 6
+/// `IDStorageCustomDecompressionQueue1` (`0..=6`): `IDStorageCustomDecompressionQueue` + `GetRequests1`.
+pub const IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1_VTABLE_SLOTS: u32 = 7
 /// `IDMLObject` (`0..=6`): `IUnknown` + `GetPrivateData`, `SetPrivateData`,
 /// `SetPrivateDataInterface`, `SetName`.
 pub const IDML_OBJECT_VTABLE_SLOTS: u32 = 7
+/// `IDMLOperator` (`0..=7`): `IDMLDeviceChild`.
+pub const IDML_OPERATOR_VTABLE_SLOTS: u32 = 8
+/// `IDMLCompiledOperator` (`0..=8`): `IDMLDispatchable` (`GetBindingProperties`).
+pub const IDML_COMPILED_OPERATOR_VTABLE_SLOTS: u32 = 9
+/// `IDMLOperatorInitializer` (`0..=9`): `IDMLDispatchable` + `Reset`.
+pub const IDML_OPERATOR_INITIALIZER_VTABLE_SLOTS: u32 = 10
+/// `IDMLBindingTable` (`0..=12`): `IDMLDeviceChild` + `Bind{Inputs,Outputs,TemporaryResource,PersistentResource}` + `Reset`.
+pub const IDML_BINDING_TABLE_VTABLE_SLOTS: u32 = 13
+/// `IDMLCommandRecorder` (`0..=8`): `IDMLDeviceChild` + `RecordDispatch`.
+pub const IDML_COMMAND_RECORDER_VTABLE_SLOTS: u32 = 9
+/// `NVSDK_NGX_Parameter` (`0..=16`): MSVC reverse-overload `Set` (`0..=7`), `Get` (`8..=15`), `Reset` (`16`).
+pub const NVSDK_NGX_PARAMETER_VTABLE_SLOTS: u32 = 17
 /// `IDMLDevice` (`0..=16`): `IDMLObject` + `CheckFeatureSupport`,
 /// `CreateOperator`, `CompileOperator`, `CreateOperatorInitializer`,
 /// `CreateCommandRecorder`, `CreateBindingTable`, `Evict`, `MakeResident`,
@@ -210,6 +242,18 @@ pub const IID_IDSTORAGE_COMPRESSION_CODEC: port_bytes.Guid = port_bytes.Guid {
     data4: [0xB5, 0xC1, 0xCC, 0x34, 0x60, 0x6B, 0x26, 0x2D],
 }
 
+/// `97179b2f-2c21-49ca-8291-4e1bf4a160df`
+pub const IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9717_9B2F, data2: 0x2C21, data3: 0x49CA,
+    data4: [0x82, 0x91, 0x4E, 0x1B, 0xF4, 0xA1, 0x60, 0xDF],
+}
+
+/// `0d47c6c9-e61a-4706-93b4-68bfe3f4aa4a`
+pub const IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0D47_C6C9, data2: 0xE61A, data3: 0x4706,
+    data4: [0x93, 0xB4, 0x68, 0xBF, 0xE3, 0xF4, 0xAA, 0x4A],
+}
+
 /// `c8263aac-9e0c-4a2d-9b8e-007521a3317c`
 pub const IID_IDML_OBJECT: port_bytes.Guid = port_bytes.Guid {
     data1: 0xC826_3AAC, data2: 0x9E0C, data3: 0x4A2D,
@@ -226,6 +270,54 @@ pub const IID_IDML_DEVICE: port_bytes.Guid = port_bytes.Guid {
 pub const IID_IDML_DEVICE1: port_bytes.Guid = port_bytes.Guid {
     data1: 0xA088_4F9A, data2: 0xD2BE, data3: 0x4355,
     data4: [0xAA, 0x5D, 0x59, 0x01, 0x28, 0x1A, 0xD1, 0xD2],
+}
+
+/// `27e83142-8165-49e3-974e-2fd66e4cb69d`
+pub const IID_IDML_DEVICE_CHILD: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x27E8_3142, data2: 0x8165, data3: 0x49E3,
+    data4: [0x97, 0x4E, 0x2F, 0xD6, 0x6E, 0x4C, 0xB6, 0x9D],
+}
+
+/// `b1ab0825-4542-4a4b-8617-6dde6e8f6201`
+pub const IID_IDML_PAGEABLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB1AB_0825, data2: 0x4542, data3: 0x4A4B,
+    data4: [0x86, 0x17, 0x6D, 0xDE, 0x6E, 0x8F, 0x62, 0x01],
+}
+
+/// `dcb821a8-1039-441e-9f1c-b1759c2f3cec`
+pub const IID_IDML_DISPATCHABLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDCB8_21A8, data2: 0x1039, data3: 0x441E,
+    data4: [0x9F, 0x1C, 0xB1, 0x75, 0x9C, 0x2F, 0x3C, 0xEC],
+}
+
+/// `26caae7a-3081-4633-9581-226fbe57695d`
+pub const IID_IDML_OPERATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x26CA_AE7A, data2: 0x3081, data3: 0x4633,
+    data4: [0x95, 0x81, 0x22, 0x6F, 0xBE, 0x57, 0x69, 0x5D],
+}
+
+/// `6b15e56a-bf5c-4902-92d8-da3a650afea4`
+pub const IID_IDML_COMPILED_OPERATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6B15_E56A, data2: 0xBF5C, data3: 0x4902,
+    data4: [0x92, 0xD8, 0xDA, 0x3A, 0x65, 0x0A, 0xFE, 0xA4],
+}
+
+/// `427c1113-435c-469c-8676-4d5dd072f813`
+pub const IID_IDML_OPERATOR_INITIALIZER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x427C_1113, data2: 0x435C, data3: 0x469C,
+    data4: [0x86, 0x76, 0x4D, 0x5D, 0xD0, 0x72, 0xF8, 0x13],
+}
+
+/// `29c687dc-de74-4e3b-ab00-1168f2fc3cfc`
+pub const IID_IDML_BINDING_TABLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x29C6_87DC, data2: 0xDE74, data3: 0x4E3B,
+    data4: [0xAB, 0x00, 0x11, 0x68, 0xF2, 0xFC, 0x3C, 0xFC],
+}
+
+/// `e6857a76-2e3e-4fdd-bff4-5d2ba10fb453`
+pub const IID_IDML_COMMAND_RECORDER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE685_7A76, data2: 0x2E3E, data3: 0x4FDD,
+    data4: [0xBF, 0xF4, 0x5D, 0x2B, 0xA1, 0x0F, 0xB4, 0x53],
 }
 
 // ---------------------------------------------------------------------------

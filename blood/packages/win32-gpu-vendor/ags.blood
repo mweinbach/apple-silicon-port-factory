@@ -54,7 +54,56 @@ pub const AGS_VERSION_NUMBER: i32 = ((AGS_VERSION_MAJOR << 22) | (AGS_VERSION_MI
 
 /// Exact Win64 byte sizes (`amd_ags.h`).
 pub const AGS_GPU_INFO_SIZE: u64 = 32
+pub const AGS_DEVICE_INFO_SIZE: u64 = 120
 pub const AGS_DX12_RETURNED_PARAMS_SIZE: u64 = 16
+pub const AGS_DX11_RETURNED_PARAMS_SIZE: u64 = 32
+pub const AGS_ASIC_FAMILY_UNKNOWN: u32 = 0
+
+/// Opaque AGS context handle base (top byte `0x00`).
+priv const AGS_CTX_HANDLE_BASE: u64 = 0x0041_4753_0000_0000
+
+@derive(Copy, Default, Eq)
+priv struct AgsContextBody {
+    alive: bool = false
+    gen: u32 = 1
+    page_va: u64 = 0
+    page_len: u64 = 0
+    drv_str_va: u64 = 0
+    rad_str_va: u64 = 0
+    devices_va: u64 = 0
+    num_devices: i32 = 0
+}
+
+priv fn make_ags_handle(slot: u32, gen: u32) -> u64 {
+    AGS_CTX_HANDLE_BASE | ((gen & 0xFFFFu32).to_u64() << 16) | (slot & 0xFFFFu32).to_u64()
+}
+
+priv fn resolve_ags_slot(state: GpuVendorState, ctx_va: u64) -> Option<u64> {
+    if (ctx_va & 0xFFFF_FFFF_0000_0000u64) != AGS_CTX_HANDLE_BASE {
+        return .None
+    }
+    let idx = ctx_va & 0xFFFFu64
+    let gen = ((ctx_va >> 16) & 0xFFFFu64).to_u32()
+    if idx >= state.ags_contexts.len() {
+        return .None
+    }
+    let c = state.ags_contexts[idx]
+    if !c.alive || (c.gen & 0xFFFFu32) != gen {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn write_ags_gpu_info_from(ctx: AgsContextBody, gpu_info_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if gpu_info_va == 0u64 || !check_guest_span(gpu_info_va, AGS_GPU_INFO_SIZE) {
+        return
+    }
+    let _ = guest_wr_u64(gpu_info_va + 0x00u64, ctx.drv_str_va)
+    let _ = guest_wr_u64(gpu_info_va + 0x08u64, ctx.rad_str_va)
+    let _ = guest_wr_i32(gpu_info_va + 0x10u64, ctx.num_devices)
+    let _ = guest_wr_u32(gpu_info_va + 0x14u64, 0u32)
+    let _ = guest_wr_u64(gpu_info_va + 0x18u64, ctx.devices_va)
+}
 
 priv fn write_empty_gpu_info(mut state: GpuVendorState, gpu_info_va: u64) needs { port_guest_mem.GuestMemSys } {
     if gpu_info_va == 0u64 || !check_guest_span(gpu_info_va, AGS_GPU_INFO_SIZE) {
@@ -236,4 +285,264 @@ pub fn ags_dx12_set_marker(context_va: u64, cmd_list_va: u64, data_va: u64) -> i
         return AGS_INVALID_ARGS
     }
     AGS_EXTENSION_NOT_SUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// Stateful / hook-backed AGS entry points (called by `dispatch.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn ags_initialize_with_hook(
+    mut state: GpuVendorState,
+    ags_version: i32,
+    config_va: u64,
+    context_out_va: u64,
+    gpu_info_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    zero_out_ptr(context_out_va)
+    write_empty_gpu_info(mut state, gpu_info_out_va)
+    let _ = config_va
+    if state.destroyed || context_out_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    let major = ags_version.cast_unsigned() >> 22
+    if ags_version <= 0i32 || major != AGS_VERSION_MAJOR {
+        return AGS_INVALID_ARGS
+    }
+    if !D3dForwardHook.is_available() {
+        return AGS_NO_AMD_DRIVER_INSTALLED
+    }
+    let info = D3dForwardHook.adapter_info()
+    if !info.available {
+        return AGS_NO_AMD_DRIVER_INSTALLED
+    }
+    let .Some((page_va, page_len)) = alloc_rw_page(4096u64) else {
+        return AGS_OUT_OF_MEMORY
+    }
+    if !guest_zero(page_va, page_len) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        return AGS_OUT_OF_MEMORY
+    }
+    // Page layout:
+    //   +0x000: AGSDeviceInfo (120 B)
+    //   +0x100: adapterString (256 B max)
+    //   +0x200: driverVersion (128 B max)
+    //   +0x280: radeonSoftwareVersion (128 B max)
+    let dev_va = page_va
+    let name_va = page_va + 0x100u64
+    let drv_va = page_va + 0x200u64
+    let rad_va = page_va + 0x280u64
+    let label = if info.name.is_empty() { "Apple Silicon GPU" } else { info.name }
+    let _ = guest_write_cstr_truncated(name_va, 256u64, label)
+    let _ = guest_write_cstr_truncated(drv_va, 128u64, info.driver_version)
+    let _ = guest_write_cstr_truncated(rad_va, 128u64, info.radeon_version)
+    let flags = (if info.is_apu { 1u32 } else { 0u32 }) | (1u32 << 1)
+    let _ = guest_wr_u64(dev_va + 0x00u64, name_va)
+    let _ = guest_wr_u32(dev_va + 0x08u64, AGS_ASIC_FAMILY_UNKNOWN)
+    let _ = guest_wr_u32(dev_va + 0x0Cu64, flags)
+    let _ = guest_wr_u32(dev_va + 0x10u64, info.vendor_id)
+    let _ = guest_wr_u32(dev_va + 0x14u64, info.device_id)
+    let _ = guest_wr_u32(dev_va + 0x18u64, info.revision_id)
+    let _ = guest_wr_u64(dev_va + 0x38u64, info.local_memory_bytes)
+    let _ = guest_wr_u64(dev_va + 0x40u64, info.shared_memory_bytes)
+    let num_disp = if info.num_displays > 0u32 { info.num_displays } else { 1u32 }
+    let _ = guest_wr_u32(dev_va + 0x48u64, num_disp)
+    let _ = guest_wr_u64(dev_va + 0x50u64, 0u64)
+    let _ = guest_wr_i32(dev_va + 0x70u64, -1i32)
+
+    let body = AgsContextBody {
+        alive: true
+        gen: 1u32
+        page_va
+        page_len
+        drv_str_va: drv_va
+        rad_str_va: rad_va
+        devices_va: dev_va
+        num_devices: 1i32
+    }
+    let (slot, gen) = match state.free_ags_contexts.try_pop() {
+        .Some(idx) => {
+            let g = next_gen(state.ags_contexts[idx.to_u64()].gen)
+            body.gen = g
+            state.ags_contexts[idx.to_u64()] = body
+            (idx, g)
+        }
+        .None => {
+            if state.ags_contexts.len() >= 65_535u64 {
+                let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+                return AGS_OUT_OF_MEMORY
+            }
+            let idx = state.ags_contexts.len().to_u32()
+            state.ags_contexts.push(body)
+            (idx, 1u32)
+        }
+    }
+    let handle = make_ags_handle(slot, gen)
+    if !guest_wr_u64(context_out_va, handle) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        state.ags_contexts[slot.to_u64()] = AgsContextBody.default()
+        state.free_ags_contexts.push(slot)
+        return AGS_INVALID_ARGS
+    }
+    write_ags_gpu_info_from(body, gpu_info_out_va)
+    AGS_SUCCESS
+}
+
+pub fn ags_deinitialize_with_state(mut state: GpuVendorState, context_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = resolve_ags_slot(state, context_va) else {
+        return AGS_INVALID_ARGS
+    }
+    let body = state.ags_contexts[idx]
+    if body.page_va != 0u64 && body.page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(body.page_va, body.page_len)).is_ok()
+    }
+    state.ags_contexts[idx] = AgsContextBody { alive: false, gen: body.gen, ..AgsContextBody.default() }
+    state.free_ags_contexts.push(idx.to_u32())
+    AGS_SUCCESS
+}
+
+pub fn ags_get_gpu_info_with_state(
+    mut state: GpuVendorState,
+    context_va: u64,
+    gpu_info_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_empty_gpu_info(mut state, gpu_info_out_va)
+    let .Some(idx) = resolve_ags_slot(state, context_va) else {
+        return AGS_INVALID_ARGS
+    }
+    if gpu_info_out_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    write_ags_gpu_info_from(state.ags_contexts[idx], gpu_info_out_va)
+    AGS_SUCCESS
+}
+
+pub fn ags_dx12_create_device_with_hook(
+    state: GpuVendorState,
+    context_va: u64,
+    creation_params_va: u64,
+    _ext_params_va: u64,
+    returned_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    if returned_params_va != 0u64 {
+        let _ = guest_zero(returned_params_va, AGS_DX12_RETURNED_PARAMS_SIZE)
+    }
+    if context_va == 0u64 || creation_params_va == 0u64 || returned_params_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    if resolve_ags_slot(state, context_va).is_none() || !D3dForwardHook.is_available() {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    let .Some(adapter_va) = guest_rd_u64(creation_params_va + 0x00u64) else { return AGS_INVALID_ARGS }
+    let iid_va = creation_params_va + 0x08u64
+    let .Some(fl) = guest_rd_u32(creation_params_va + 0x18u64) else { return AGS_INVALID_ARGS }
+    let fwd = Win64Args.from_host_call(adapter_va, fl.to_u64(), iid_va, returned_params_va, 0u64)
+    let .Some(rax) = D3dForwardHook.forward_export("d3d12.dll", "D3D12CreateDevice", fwd) else {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    let hr = low_u32(rax).cast_signed()
+    if hr < 0i32 {
+        let _ = guest_zero(returned_params_va, AGS_DX12_RETURNED_PARAMS_SIZE)
+        return AGS_DX_FAILURE
+    }
+    let _ = guest_wr_u32(returned_params_va + 0x08u64, 0u32)
+    AGS_SUCCESS
+}
+
+pub fn ags_dx12_destroy_device_with_hook(
+    state: GpuVendorState,
+    context_va: u64,
+    device_va: u64,
+    device_refs_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    zero_out_u32(device_refs_out_va)
+    if context_va == 0u64 || device_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    if resolve_ags_slot(state, context_va).is_none() || !D3dForwardHook.is_available() {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    let .Some(refs) = D3dForwardHook.release_com(device_va) else {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    if device_refs_out_va != 0u64 {
+        let _ = guest_wr_u32(device_refs_out_va, refs)
+    }
+    AGS_SUCCESS
+}
+
+pub fn ags_dx11_create_device_with_hook(
+    state: GpuVendorState,
+    context_va: u64,
+    creation_params_va: u64,
+    _ext_params_va: u64,
+    returned_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    if returned_params_va != 0u64 {
+        let _ = guest_zero(returned_params_va, AGS_DX11_RETURNED_PARAMS_SIZE)
+    }
+    if context_va == 0u64 || creation_params_va == 0u64 || returned_params_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    if resolve_ags_slot(state, context_va).is_none() || !D3dForwardHook.is_available() {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    // `AGSDX11DeviceCreationParams`:
+    //   +0x00 pAdapter, +0x08 DriverType, +0x10 Software, +0x18 Flags,
+    //   +0x20 pFeatureLevels, +0x28 FeatureLevels, +0x2C SDKVersion
+    let .Some(adapter_va) = guest_rd_u64(creation_params_va + 0x00u64) else { return AGS_INVALID_ARGS }
+    let .Some(driver_ty) = guest_rd_u32(creation_params_va + 0x08u64) else { return AGS_INVALID_ARGS }
+    let .Some(software) = guest_rd_u64(creation_params_va + 0x10u64) else { return AGS_INVALID_ARGS }
+    let .Some(flags) = guest_rd_u32(creation_params_va + 0x18u64) else { return AGS_INVALID_ARGS }
+    let p_fl = guest_rd_u64(creation_params_va + 0x20u64) ?? 0u64
+    let n_fl = guest_rd_u32(creation_params_va + 0x28u64) ?? 0u32
+    let sdk_ver = guest_rd_u32(creation_params_va + 0x2Cu64) ?? 7u32
+    let .Some((stk_va, stk_len)) = alloc_rw_page(4096u64) else { return AGS_OUT_OF_MEMORY }
+    let _ = guest_zero(stk_va, 0x80u64)
+    let _ = guest_wr_u64(stk_va + 0x20u64, p_fl)
+    let _ = guest_wr_u64(stk_va + 0x28u64, n_fl.to_u64())
+    let _ = guest_wr_u64(stk_va + 0x30u64, sdk_ver.to_u64())
+    let _ = guest_wr_u64(stk_va + 0x38u64, returned_params_va + 0x00u64)
+    let _ = guest_wr_u64(stk_va + 0x40u64, returned_params_va + 0x18u64)
+    let _ = guest_wr_u64(stk_va + 0x48u64, returned_params_va + 0x08u64)
+    let fwd = Win64Args.from_host_call(adapter_va, driver_ty.to_u64(), software, flags.to_u64(), stk_va)
+    let res = D3dForwardHook.forward_export("d3d11.dll", "D3D11CreateDevice", fwd)
+    let _ = (try port_guest_mem.vm_free(stk_va, stk_len)).is_ok()
+    let .Some(rax) = res else { return AGS_EXTENSION_NOT_SUPPORTED }
+    if low_u32(rax).cast_signed() < 0i32 {
+        let _ = guest_zero(returned_params_va, AGS_DX11_RETURNED_PARAMS_SIZE)
+        return AGS_DX_FAILURE
+    }
+    let _ = guest_wr_u32(returned_params_va + 0x1Cu64, 0u32)
+    AGS_SUCCESS
+}
+
+/// Helper for `agsDriverExtensionsDX11_DestroyDevice` (not in `db/win32_apis.tsv`).
+pub fn ags_dx11_destroy_device_with_hook(
+    state: GpuVendorState,
+    context_va: u64,
+    device_va: u64,
+    device_refs_out_va: u64,
+    immediate_ctx_va: u64,
+    ctx_refs_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    zero_out_u32(device_refs_out_va)
+    zero_out_u32(ctx_refs_out_va)
+    if context_va == 0u64 || device_va == 0u64 {
+        return AGS_INVALID_ARGS
+    }
+    if resolve_ags_slot(state, context_va).is_none() || !D3dForwardHook.is_available() {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    if immediate_ctx_va != 0u64 {
+        if D3dForwardHook.release_com(immediate_ctx_va) is .Some(cr) && ctx_refs_out_va != 0u64 {
+            let _ = guest_wr_u32(ctx_refs_out_va, cr)
+        }
+    }
+    let .Some(dr) = D3dForwardHook.release_com(device_va) else {
+        return AGS_EXTENSION_NOT_SUPPORTED
+    }
+    if device_refs_out_va != 0u64 {
+        let _ = guest_wr_u32(device_refs_out_va, dr)
+    }
+    AGS_SUCCESS
 }

@@ -1,5 +1,8 @@
-/// `win32_gpu_vendor`: clean-room MIT/Apache-2.0 DirectStorage (`dstorage.dll`),
-/// DirectML (`directml.dll`), and honest GPU vendor probe/bridge shims
+/// `win32_gpu_vendor`: clean-room MIT/Apache-2.0 DirectStorage (`dstorage.dll`,
+/// including GDeflate v1 and `IDStorageCustomDecompressionQueue{,1}`), DirectML
+/// (`directml.dll`, core CPU-reference operators), FidelityFX loader
+/// (`amd_fidelityfx_loader_dx12.dll`), Streamline interposer
+/// (`sl.interposer.dll`), NVAPI64 (`nvapi64.dll`), and GPU vendor shims
 /// (`amd_ags_x64.dll`, `libxess.dll`, `libxess_dx11.dll`, `nvngx_dlss.dll`,
 /// `nrd.dll`, `nri.dll`) over `port_guest_mem`, `win32_rt_base`, `win32_abi_core`,
 /// and `port_bytes`.
@@ -12,15 +15,21 @@
 ///
 /// Honesty contract:
 /// - Never claims proprietary AMD, Intel, or NVIDIA hardware features exist.
-/// - DirectStorage performs real uncompressed file/memory-to-memory reads
-///   strictly through an optional `win32_rt_base.Vfs` +
+/// - DirectStorage performs uncompressed and built-in GDeflate v1 file/memory
+///   reads strictly through an optional `win32_rt_base.Vfs` +
 ///   `std.sys.Fs.read_regular_bounded_nofollow` (fail-closed `E_ACCESSDENIED`
-///   when no VFS is attached). Compressed formats (GDeflate, reserved, custom)
-///   and GPU resource destinations without a registered `DStorageCodecHook` or
-///   `DStorageGpuCopyHook` record `E_NOTIMPL` without touching destination bytes.
-/// - DirectML, AGS, XeSS, NGX, NRD, and NRI return documented SDK unsupported
-///   codes after zeroing output pointers; they never fabricate ML execution or
-///   upscaled frames.
+///   when no VFS is attached), and routes custom formats (`>= 0x80`) to
+///   `IDStorageCustomDecompressionQueue{,1}` when acquired. Reserved formats,
+///   unhooked custom formats, and GPU resource destinations without a
+///   registered `DStorageCodecHook` or `DStorageGpuCopyHook` record `E_NOTIMPL`
+///   without touching destination bytes.
+/// - DirectML executes 23 core CPU-reference operators when a `DmlBufferHook`
+///   is supplied (returning `E_NOTIMPL` otherwise and for unsupported ops /
+///   `CompileGraph`). FidelityFX, Streamline, NGX DLSS, and XeSS delegate
+///   upscaling through `UpscalerBackendHook`; AGS, Streamline forwarding, and
+///   opt-in NVAPI64 delegate through `D3dForwardHook`. Unhooked paths, NRD,
+///   and NRI return documented SDK unsupported codes after zeroing output
+///   pointers and never fabricate GPU execution.
 Package {
     name: "win32_gpu_vendor"
     version: "0.1.0"

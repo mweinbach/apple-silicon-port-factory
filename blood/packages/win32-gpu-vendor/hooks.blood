@@ -1,0 +1,345 @@
+/// Clean-room MIT/Apache-2.0 decoupling service hooks and shared upscaler math
+/// helpers for `win32_gpu_vendor`.
+///
+/// Every service defaults to an honest fail-closed `.Unsupported` layer so
+/// `win32_gpu_vendor` stays strictly pure Blood with zero platform graphics
+/// framework dependencies and zero fabricated GPU execution.
+///
+/// Structs larger than 64 bytes intentionally omit `@derive(Copy)`.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// DirectStorage external synchronization hook
+// ---------------------------------------------------------------------------
+
+/// Optional host hook for DirectStorage `EnqueueSignal`, `EnqueueSetEvent`,
+/// and custom decompression queue event transitions. Returning `.None` falls
+/// back to `DStorageGpuCopyHook.signal_fence` / `DStorageGpuCopyHook.set_event`.
+pub service DStorageSyncHook default DStorageSyncHook.Unsupported {
+    fn signal_fence(fence_va: u64, value: u64) -> Option<i32>
+    fn set_event(event_handle: u64) -> Option<i32>
+    fn custom_decomp_event_changed(signaled: bool)
+}
+
+/// Default fail-closed `DStorageSyncHook`: returns `.None` so existing
+/// `DStorageGpuCopyHook` handlers remain active.
+pub layer DStorageSyncHook.Unsupported: DStorageSyncHook {
+    fn signal_fence(_fence_va: u64, _value: u64) -> Option<i32> { .None }
+    fn set_event(_event_handle: u64) -> Option<i32> { .None }
+    fn custom_decomp_event_changed(_signaled: bool) {}
+}
+
+// ---------------------------------------------------------------------------
+// Shared upscaler backend hook (backed externally by `d3d12_extras` in runner)
+// ---------------------------------------------------------------------------
+
+/// Upscaler / frame-interpolation mode requested through `UpscalerBackendHook`.
+@derive(Copy, Eq, Show)
+pub enum UpscalerMode {
+    Spatial
+    Temporal
+    TemporalDenoised
+    FrameInterp
+}
+
+/// Feature creation flags for `UpscalerCreateDesc.flags`.
+pub const UPSCALER_FLAG_HDR: u32 = 1u32 << 0
+pub const UPSCALER_FLAG_AUTO_EXPOSURE: u32 = 1u32 << 1
+pub const UPSCALER_FLAG_DEPTH_REVERSED: u32 = 1u32 << 2
+pub const UPSCALER_FLAG_DYNAMIC_RES: u32 = 1u32 << 3
+pub const UPSCALER_FLAG_OUTPUT_RES_MV: u32 = 1u32 << 4
+pub const UPSCALER_FLAG_JITTERED_MV: u32 = 1u32 << 5
+pub const UPSCALER_FLAG_REACTIVE_MASK: u32 = 1u32 << 6
+
+/// Creation parameters for `UpscalerBackendHook` (56 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct UpscalerCreateDesc {
+    pub input_width: u32 = 0
+    pub input_height: u32 = 0
+    pub output_width: u32 = 0
+    pub output_height: u32 = 0
+    pub color_format: u32 = 0
+    pub depth_format: u32 = 0
+    pub motion_format: u32 = 0
+    pub output_format: u32 = 0
+    pub flags: u32 = 0
+    pub min_input_width: u32 = 0
+    pub min_input_height: u32 = 0
+    pub _pad: u32 = 0
+    pub device_va: u64 = 0
+}
+
+/// Per-frame evaluation descriptor for `UpscalerBackendHook` (> 64 B, non-`Copy`).
+@derive(Default, Eq, Show)
+pub struct UpscalerEvalDesc {
+    pub context_id: u64 = 0
+    pub cmd_list_va: u64 = 0
+    pub color_va: u64 = 0
+    pub depth_va: u64 = 0
+    pub motion_va: u64 = 0
+    pub exposure_va: u64 = 0
+    pub reactive_va: u64 = 0
+    pub output_va: u64 = 0
+    pub diffuse_albedo_va: u64 = 0
+    pub specular_albedo_va: u64 = 0
+    pub normal_va: u64 = 0
+    pub roughness_va: u64 = 0
+    pub prev_color_va: u64 = 0
+    pub ui_color_va: u64 = 0
+    pub render_width: u32 = 0
+    pub render_height: u32 = 0
+    pub output_width: u32 = 0
+    pub output_height: u32 = 0
+    pub jitter_x_bits: u32 = 0
+    pub jitter_y_bits: u32 = 0
+    pub mv_scale_x_bits: u32 = 0x3F80_0000
+    pub mv_scale_y_bits: u32 = 0x3F80_0000
+    pub pre_exposure_bits: u32 = 0x3F80_0000
+    pub exposure_scale_bits: u32 = 0x3F80_0000
+    pub sharpness_bits: u32 = 0
+    pub reset: bool = false
+    pub depth_reversed: bool = false
+    pub is_hdr: bool = false
+    pub auto_exposure: bool = false
+    pub dynamic_res: bool = false
+    pub output_res_mv: bool = false
+    pub jittered_mv: bool = false
+}
+
+/// Reactive mask generation descriptor for FidelityFX (56 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct UpscalerReactiveMaskDesc {
+    pub cmd_list_va: u64 = 0
+    pub opaque_color_va: u64 = 0
+    pub pre_upscale_color_va: u64 = 0
+    pub out_reactive_va: u64 = 0
+    pub render_width: u32 = 0
+    pub render_height: u32 = 0
+    pub scale_bits: u32 = 0
+    pub cutoff_bits: u32 = 0
+    pub binary_value_bits: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// Decoupling hook for FFX, Streamline, NGX DLSS, and Intel XeSS upscaling.
+/// Wired by `port_runner` to `d3d12_extras` temporal/spatial scalers and frame
+/// interpolators without importing any graphics framework in `win32_gpu_vendor`.
+pub service UpscalerBackendHook default UpscalerBackendHook.Unsupported {
+    fn is_available(mode: UpscalerMode) -> bool
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32>
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32>
+    fn create_temporal_denoised(desc: UpscalerCreateDesc) -> Result<u64, i32>
+    fn create_frame_interp(desc: UpscalerCreateDesc) -> Result<u64, i32>
+    fn destroy(handle: u64)
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32
+    fn generate_reactive_mask(desc: UpscalerReactiveMaskDesc) -> i32
+}
+
+/// Default fail-closed `UpscalerBackendHook`.
+pub layer UpscalerBackendHook.Unsupported: UpscalerBackendHook {
+    fn is_available(_mode: UpscalerMode) -> bool { false }
+    fn create_spatial(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_temporal(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_temporal_denoised(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn destroy(_handle: u64) {}
+    fn evaluate(_handle: u64, _desc: UpscalerEvalDesc) -> i32 { E_NOTIMPL }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+}
+
+// ---------------------------------------------------------------------------
+// D3D12 / DXGI / D3D11 forwarding & adapter metadata hook
+// ---------------------------------------------------------------------------
+
+/// Honest adapter description supplied by `D3dForwardHook` (non-`Copy`).
+pub struct GpuAdapterInfo {
+    pub available: bool = false
+    pub name: str = ""
+    pub driver_version: str = ""
+    pub radeon_version: str = ""
+    pub vendor_id: u32 = 0
+    pub device_id: u32 = 0
+    pub revision_id: u32 = 0
+    pub is_apu: bool = false
+    pub num_displays: u32 = 0
+    pub local_memory_bytes: u64 = 0
+    pub shared_memory_bytes: u64 = 0
+    pub luid: u64 = 0
+    pub nvapi_enabled: bool = false
+    pub driver_version_num: u32 = 57216
+    pub driver_branch: str = "r572_00"
+}
+
+/// Construct an unavailable `GpuAdapterInfo`.
+pub fn GpuAdapterInfo.unavailable() -> GpuAdapterInfo {
+    GpuAdapterInfo {
+        available: false
+        name: ""
+        driver_version: ""
+        radeon_version: ""
+        vendor_id: 0u32
+        device_id: 0u32
+        revision_id: 0u32
+        is_apu: false
+        num_displays: 0u32
+        local_memory_bytes: 0u64
+        shared_memory_bytes: 0u64
+        luid: 0u64
+        nvapi_enabled: false
+        driver_version_num: 57216u32
+        driver_branch: "r572_00"
+    }
+}
+
+/// Optional host hook forwarding `sl.interposer.dll` D3D12/DXGI exports,
+/// `amd_ags_x64.dll` device creation/destruction, and `nvapi64.dll` / AGS
+/// adapter queries without coupling `win32_gpu_vendor` to `win32_d3d12_com`
+/// or `win32_dxgi`.
+pub service D3dForwardHook default D3dForwardHook.Unsupported {
+    fn is_available() -> bool
+    fn adapter_info() -> GpuAdapterInfo
+    fn forward_export(dll: str, name: str, args: Win64Args) -> Option<u64>
+    fn add_ref_com(obj_va: u64) -> Option<u32>
+    fn release_com(obj_va: u64) -> Option<u32>
+}
+
+/// Default fail-closed `D3dForwardHook`.
+pub layer D3dForwardHook.Unsupported: D3dForwardHook {
+    fn is_available() -> bool { false }
+    fn adapter_info() -> GpuAdapterInfo { GpuAdapterInfo.unavailable() }
+    fn forward_export(_dll: str, _name: str, _args: Win64Args) -> Option<u64> { .None }
+    fn add_ref_com(_obj_va: u64) -> Option<u32> { .None }
+    fn release_com(_obj_va: u64) -> Option<u32> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// DirectML buffer read/write hook
+// ---------------------------------------------------------------------------
+
+/// Optional host hook mapping `DML_BUFFER_BINDING.Buffer` (`ID3D12Resource*`)
+/// byte ranges for CPU-reference DirectML operator dispatch.
+pub service DmlBufferHook default DmlBufferHook.Unsupported {
+    fn is_available() -> bool
+    fn read_buffer(resource_va: u64, offset: u64, size: u64) -> Result<Vec<u8>, i32>
+    fn write_buffer(resource_va: u64, offset: u64, data: [u8]) -> i32
+}
+
+/// Default fail-closed `DmlBufferHook`.
+pub layer DmlBufferHook.Unsupported: DmlBufferHook {
+    fn is_available() -> bool { false }
+    fn read_buffer(_resource_va: u64, _offset: u64, _size: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn write_buffer(_resource_va: u64, _offset: u64, _data: [u8]) -> i32 { E_NOTIMPL }
+}
+
+/// Direct guest-memory `DmlBufferHook` treating `resource_va` as a raw guest
+/// buffer pointer (useful for offline CPU-reference DirectML tests).
+pub layer DmlBufferHook.GuestMem: DmlBufferHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn read_buffer(resource_va: u64, offset: u64, size: u64) -> Result<Vec<u8>, i32> {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(resource_va, offset)) else {
+            return .Err(E_INVALIDARG)
+        }
+        match guest_read_bytes(addr, size) {
+            .Some(b) => .Ok(move b)
+            .None => .Err(E_INVALIDARG)
+        }
+    }
+    fn write_buffer(resource_va: u64, offset: u64, data: [u8]) -> i32 {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(resource_va, offset)) else {
+            return E_INVALIDARG
+        }
+        if guest_write_bytes(addr, data) { S_OK } else { E_INVALIDARG }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Halton(2, 3) jitter & quality-mode resolution math
+// ---------------------------------------------------------------------------
+
+/// Return the 1-based `index`-th element of the radical-inverse Halton sequence
+/// in integer `base` (`base >= 2`), in `[0.0, 1.0)`.
+pub fn halton_sequence(index: i32, base: i32) -> f32 {
+    if index <= 0i32 || base < 2i32 {
+        return 0.0f32
+    }
+    let f = 1.0f32
+    let result = 0.0f32
+    let b = base.to_f32()
+    let cur = index
+    while cur > 0i32 {
+        f = f / b
+        result = result + f * (cur % base).to_f32()
+        cur = cur / base
+    }
+    result
+}
+
+/// Canonical temporal upscaler jitter phase count:
+/// `max(1, floor(8 * (display_width / render_width)^2))`.
+pub fn jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0u32 || display_width == 0u32 {
+        return 8i32
+    }
+    let ratio = display_width.to_f32() / render_width.to_f32()
+    let raw = std.f32.floor(8.0f32 * ratio * ratio)
+    if !std.f32.is_finite(raw) || raw < 1.0f32 {
+        return 1i32
+    }
+    if raw > 1_000_000.0f32 {
+        return 1_000_000i32
+    }
+    raw.to_i32()
+}
+
+/// Canonical Halton `(2, 3)` subpixel jitter offset in `[-0.5, 0.5]`.
+pub fn jitter_offset(index: i32, phase_count: i32) -> (f32, f32) {
+    if phase_count <= 0i32 {
+        return (0.0f32, 0.0f32)
+    }
+    let rem = index % phase_count
+    let wrapped = if rem < 0i32 { rem + phase_count } else { rem }
+    let idx = wrapped + 1i32
+    (halton_sequence(idx, 2i32) - 0.5f32, halton_sequence(idx, 3i32) - 0.5f32)
+}
+
+/// Round-to-nearest integer render dimension for `dim / scale`, clamped to `[1, dim]`.
+pub fn scale_dim_f32_round(dim: u32, scale: f32) -> u32 {
+    if dim == 0u32 {
+        return 0u32
+    }
+    if !std.f32.is_finite(scale) || scale <= 1.0f32 {
+        return dim
+    }
+    let r = std.f32.round(dim.to_f32() / scale)
+    if r < 1.0f32 {
+        return 1u32
+    }
+    let v = r.to_u32()
+    if v > dim { dim } else { v }
+}
+
+/// Return `true` iff any temporal or spatial upscaler mode is active.
+pub fn any_upscaler_available() -> bool needs { UpscalerBackendHook } {
+    UpscalerBackendHook.is_available(.Temporal) || UpscalerBackendHook.is_available(.Spatial)
+}
+
+/// Copy a UTF-8 string into guest memory as a NUL-terminated fixed-capacity C
+/// string (always writing the trailing NUL when `cap > 0`).
+pub fn guest_write_cstr_truncated(va: u64, cap: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || cap == 0u64 || !check_guest_span(va, cap) {
+        return false
+    }
+    let max_chars = cap - 1u64
+    let n = if text.len() < max_chars { text.len() } else { max_chars }
+    let buf = std.bytes.Bytes.with_capacity(n + 1u64)
+    for i in 0u64..n {
+        let b = text.byte(i)
+        if b == 0u8 {
+            break
+        }
+        buf.push_byte(b)
+    }
+    buf.push_byte(0u8)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    guest_write_bytes(va, raw.view_of())
+}

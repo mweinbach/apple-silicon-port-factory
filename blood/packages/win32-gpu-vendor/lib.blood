@@ -9,13 +9,21 @@
 /// via the idempotent `GpuVendorState.destroy()`.
 namespace win32_gpu_vendor
 
-// Single `PROT_RW` vtable page layout (56 total pointers = 448 B < 4096 B).
+// Single `PROT_RW` vtable page layout (1288 B < 4096 B).
 priv const VTABLE_OFF_DSTORAGE_FACTORY: u64 = 0x000
 priv const VTABLE_OFF_DSTORAGE_FILE: u64 = 0x040
 priv const VTABLE_OFF_DSTORAGE_STATUS: u64 = 0x080
 priv const VTABLE_OFF_DSTORAGE_QUEUE: u64 = 0x0C0
 priv const VTABLE_OFF_DSTORAGE_CODEC: u64 = 0x140
 priv const VTABLE_OFF_DML_DEVICE: u64 = 0x180
+priv const VTABLE_OFF_DSTORAGE_CUSTOM_DECOMP: u64 = 0x240
+priv const VTABLE_OFF_DML_OPERATOR: u64 = 0x280
+priv const VTABLE_OFF_DML_COMPILED_OPERATOR: u64 = 0x2C0
+priv const VTABLE_OFF_DML_OPERATOR_INITIALIZER: u64 = 0x320
+priv const VTABLE_OFF_DML_BINDING_TABLE: u64 = 0x380
+priv const VTABLE_OFF_DML_COMMAND_RECORDER: u64 = 0x400
+priv const VTABLE_OFF_NGX_PARAMETER: u64 = 0x460
+priv const VTABLE_OFF_SL_FRAME_TOKEN: u64 = 0x500
 priv const VTABLE_PAGE_MIN_BYTES: u64 = 4096
 
 // Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
@@ -143,6 +151,14 @@ pub enum ComKind {
     DStorageQueue
     DStorageCompressionCodec
     DmlDevice
+    DStorageCustomDecompressionQueue
+    DmlOperator
+    DmlCompiledOperator
+    DmlOperatorInitializer
+    DmlBindingTable
+    DmlCommandRecorder
+    NgxParameter
+    SlFrameToken
 }
 
 priv fn ComKind.tag(k: ComKind) -> u32 {
@@ -153,6 +169,14 @@ priv fn ComKind.tag(k: ComKind) -> u32 {
         .DStorageQueue => 4u32
         .DStorageCompressionCodec => 5u32
         .DmlDevice => 6u32
+        .DStorageCustomDecompressionQueue => 7u32
+        .DmlOperator => 8u32
+        .DmlCompiledOperator => 9u32
+        .DmlOperatorInitializer => 10u32
+        .DmlBindingTable => 11u32
+        .DmlCommandRecorder => 12u32
+        .NgxParameter => 13u32
+        .SlFrameToken => 14u32
     }
 }
 
@@ -194,6 +218,10 @@ pub struct GpuVendorState {
     priv ro_page_len: u64
     priv nrd_denoiser_vas: Vec<u64>
     priv nrd_resource_vas: Vec<u64>
+    priv ro_ffx_version_va: u64
+    priv ro_sl_dlss_tags_va: u64
+    priv ro_sl_dlss_rr_tags_va: u64
+    priv ro_sl_dlss_g_tags_va: u64
     priv rw_pages: Vec<(u64, u64)>
     priv slab_va: u64
     priv slab_len: u64
@@ -205,6 +233,16 @@ pub struct GpuVendorState {
     priv free_slots: Vec<u32>
     priv ds_config: DStorageConfig
     priv ds_factory_va: u64
+    priv ds_custom_decomp_va: u64
+    priv ds_custom_decomp_active: bool
+    priv ds_custom_decomp_event: u64
+    priv ds_custom_decomp_next_id: u64
+    priv ds_custom_decomp_pending: Vec<DStorageCustomDecompJob>
+    priv ds_custom_decomp_inflight: Vec<DStorageCustomDecompJob>
+    priv ds_async_mode: bool
+    priv ds_async_next_id: u64
+    priv ds_async_queue: Vec<DStorageWorkItem>
+    priv ds_async_dests: Map<u64, DStorageAsyncDest>
     priv ds_debug_flags: u32
     priv ds_staging_buffer_size: u32
     priv ds_next_file_index: u64
@@ -219,6 +257,31 @@ pub struct GpuVendorState {
     priv ds_error_events: win32_rt_base.HandleTable<bool>
     priv dml_devices: Vec<DmlDeviceBody>
     priv free_dml_devices: Vec<u32>
+    priv dml_ops: Vec<DmlOpSpec>
+    priv free_dml_ops: Vec<u32>
+    priv dml_compiled: Vec<DmlOpSpec>
+    priv free_dml_compiled: Vec<u32>
+    priv dml_initializers: Vec<DmlInitializerBody>
+    priv free_dml_initializers: Vec<u32>
+    priv dml_binding_tables: Vec<DmlBindingTableBody>
+    priv free_dml_binding_tables: Vec<u32>
+    priv dml_recorders: Vec<DmlRecorderBody>
+    priv free_dml_recorders: Vec<u32>
+    priv dml_last_dispatch_hr: i32
+    priv ffx_contexts: Vec<FfxContextBody>
+    priv free_ffx_contexts: Vec<u32>
+    priv sl: StreamlineState
+    priv nvapi: NvapiState
+    priv ags_contexts: Vec<AgsContextBody>
+    priv free_ags_contexts: Vec<u32>
+    priv xess_contexts: Vec<XessContextBody>
+    priv free_xess_contexts: Vec<u32>
+    priv ngx_initialized: bool
+    priv ngx_device_va: u64
+    priv ngx_next_feature_id: u32
+    priv ngx_params: Vec<NgxParamBody>
+    priv free_ngx_params: Vec<u32>
+    priv ngx_features: Vec<NgxFeatureBody>
     priv live_objects: u32
 }
 
@@ -233,6 +296,10 @@ pub fn GpuVendorState.new() -> GpuVendorState {
         ro_page_len: 0u64
         nrd_denoiser_vas: Vec.new()
         nrd_resource_vas: Vec.new()
+        ro_ffx_version_va: 0u64
+        ro_sl_dlss_tags_va: 0u64
+        ro_sl_dlss_rr_tags_va: 0u64
+        ro_sl_dlss_g_tags_va: 0u64
         rw_pages: Vec.new()
         slab_va: 0u64
         slab_len: 0u64
@@ -244,6 +311,16 @@ pub fn GpuVendorState.new() -> GpuVendorState {
         free_slots: Vec.new()
         ds_config: DStorageConfig.default()
         ds_factory_va: 0u64
+        ds_custom_decomp_va: 0u64
+        ds_custom_decomp_active: false
+        ds_custom_decomp_event: 0u64
+        ds_custom_decomp_next_id: 1u64
+        ds_custom_decomp_pending: Vec.new()
+        ds_custom_decomp_inflight: Vec.new()
+        ds_async_mode: false
+        ds_async_next_id: 1u64
+        ds_async_queue: Vec.new()
+        ds_async_dests: Map.new()
         ds_debug_flags: 0u32
         ds_staging_buffer_size: DEFAULT_DSTORAGE_STAGING_BYTES
         ds_next_file_index: 1u64
@@ -258,6 +335,31 @@ pub fn GpuVendorState.new() -> GpuVendorState {
         ds_error_events: win32_rt_base.HandleTable.new()
         dml_devices: Vec.new()
         free_dml_devices: Vec.new()
+        dml_ops: Vec.new()
+        free_dml_ops: Vec.new()
+        dml_compiled: Vec.new()
+        free_dml_compiled: Vec.new()
+        dml_initializers: Vec.new()
+        free_dml_initializers: Vec.new()
+        dml_binding_tables: Vec.new()
+        free_dml_binding_tables: Vec.new()
+        dml_recorders: Vec.new()
+        free_dml_recorders: Vec.new()
+        dml_last_dispatch_hr: S_OK
+        ffx_contexts: Vec.new()
+        free_ffx_contexts: Vec.new()
+        sl: new_streamline_state()
+        nvapi: NvapiState.default()
+        ags_contexts: Vec.new()
+        free_ags_contexts: Vec.new()
+        xess_contexts: Vec.new()
+        free_xess_contexts: Vec.new()
+        ngx_initialized: false
+        ngx_device_va: 0u64
+        ngx_next_feature_id: 1u32
+        ngx_params: Vec.new()
+        free_ngx_params: Vec.new()
+        ngx_features: Vec.new()
         live_objects: 0u32
     }
 }
@@ -329,6 +431,12 @@ pub fn GpuVendorState.is_error_event_signaled(state: GpuVendorState, handle: u64
     false
 }
 
+/// Return `true` iff `handle` is a live, currently signaled DirectStorage event
+/// handle (from `IDStorageQueue::GetErrorEvent` or `IDStorageCustomDecompressionQueue::GetEvent`).
+pub fn GpuVendorState.is_ds_event_signaled(state: GpuVendorState, handle: u64) -> bool {
+    state.is_error_event_signaled(handle)
+}
+
 /// Return the guest VA of the `PROT_RW` vtable for `kind` (`0` before allocation or after destroy).
 pub fn GpuVendorState.vtable_va(state: GpuVendorState, kind: ComKind) -> u64 {
     if state.vtable_page_va == 0u64 {
@@ -341,6 +449,14 @@ pub fn GpuVendorState.vtable_va(state: GpuVendorState, kind: ComKind) -> u64 {
         .DStorageQueue => VTABLE_OFF_DSTORAGE_QUEUE
         .DStorageCompressionCodec => VTABLE_OFF_DSTORAGE_CODEC
         .DmlDevice => VTABLE_OFF_DML_DEVICE
+        .DStorageCustomDecompressionQueue => VTABLE_OFF_DSTORAGE_CUSTOM_DECOMP
+        .DmlOperator => VTABLE_OFF_DML_OPERATOR
+        .DmlCompiledOperator => VTABLE_OFF_DML_COMPILED_OPERATOR
+        .DmlOperatorInitializer => VTABLE_OFF_DML_OPERATOR_INITIALIZER
+        .DmlBindingTable => VTABLE_OFF_DML_BINDING_TABLE
+        .DmlCommandRecorder => VTABLE_OFF_DML_COMMAND_RECORDER
+        .NgxParameter => VTABLE_OFF_NGX_PARAMETER
+        .SlFrameToken => VTABLE_OFF_SL_FRAME_TOKEN
     }
     state.vtable_page_va + off
 }
@@ -381,6 +497,19 @@ pub fn GpuVendorState.destroy(mut state: GpuVendorState) needs { port_guest_mem.
     state.slots.clear()
     state.free_slots.clear()
     state.ds_factory_va = 0u64
+    state.ds_custom_decomp_va = 0u64
+    state.ds_custom_decomp_active = false
+    state.ds_custom_decomp_event = 0u64
+    for i in 0u64..state.ds_custom_decomp_pending.len() {
+        free_custom_decomp_staging(state.ds_custom_decomp_pending[i])
+    }
+    state.ds_custom_decomp_pending.clear()
+    for i in 0u64..state.ds_custom_decomp_inflight.len() {
+        free_custom_decomp_staging(state.ds_custom_decomp_inflight[i])
+    }
+    state.ds_custom_decomp_inflight.clear()
+    state.ds_async_queue.clear()
+    state.ds_async_dests.clear()
     state.ds_files.clear()
     state.free_ds_files.clear()
     state.ds_statuses.clear()
@@ -392,6 +521,39 @@ pub fn GpuVendorState.destroy(mut state: GpuVendorState) needs { port_guest_mem.
     state.ds_error_events = win32_rt_base.HandleTable.new()
     state.dml_devices.clear()
     state.free_dml_devices.clear()
+    state.dml_ops.clear()
+    state.free_dml_ops.clear()
+    state.dml_compiled.clear()
+    state.free_dml_compiled.clear()
+    state.dml_initializers.clear()
+    state.free_dml_initializers.clear()
+    state.dml_binding_tables.clear()
+    state.free_dml_binding_tables.clear()
+    state.dml_recorders.clear()
+    state.free_dml_recorders.clear()
+    state.ffx_contexts.clear()
+    state.free_ffx_contexts.clear()
+    state.sl = new_streamline_state()
+    state.nvapi = NvapiState.default()
+    for i in 0u64..state.ags_contexts.len() {
+        let ac = state.ags_contexts[i]
+        if ac.alive && ac.page_va != 0u64 && ac.page_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(ac.page_va, ac.page_len)).is_ok()
+        }
+    }
+    state.ags_contexts.clear()
+    state.free_ags_contexts.clear()
+    state.xess_contexts.clear()
+    state.free_xess_contexts.clear()
+    state.ngx_initialized = false
+    state.ngx_device_va = 0u64
+    state.ngx_params.clear()
+    state.free_ngx_params.clear()
+    state.ngx_features.clear()
+    state.ro_ffx_version_va = 0u64
+    state.ro_sl_dlss_tags_va = 0u64
+    state.ro_sl_dlss_rr_tags_va = 0u64
+    state.ro_sl_dlss_g_tags_va = 0u64
     state.live_objects = 0u32
 }
 
@@ -471,6 +633,14 @@ priv fn ensure_vtable_page(mut state: GpuVendorState) -> bool needs { port_guest
         && populate_vtable(va + VTABLE_OFF_DSTORAGE_QUEUE, VTBL_DSTORAGE_QUEUE_BASE, IDSTORAGE_QUEUE2_VTABLE_SLOTS)
         && populate_vtable(va + VTABLE_OFF_DSTORAGE_CODEC, VTBL_DSTORAGE_CODEC_BASE, IDSTORAGE_COMPRESSION_CODEC_VTABLE_SLOTS)
         && populate_vtable(va + VTABLE_OFF_DML_DEVICE, VTBL_DML_DEVICE_BASE, IDML_DEVICE1_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DSTORAGE_CUSTOM_DECOMP, VTBL_DSTORAGE_CUSTOM_DECOMP_BASE, IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_OPERATOR, VTBL_DML_OPERATOR_BASE, IDML_OPERATOR_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_COMPILED_OPERATOR, VTBL_DML_COMPILED_OPERATOR_BASE, IDML_COMPILED_OPERATOR_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_OPERATOR_INITIALIZER, VTBL_DML_OPERATOR_INITIALIZER_BASE, IDML_OPERATOR_INITIALIZER_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_BINDING_TABLE, VTBL_DML_BINDING_TABLE_BASE, IDML_BINDING_TABLE_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_DML_COMMAND_RECORDER, VTBL_DML_COMMAND_RECORDER_BASE, IDML_COMMAND_RECORDER_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_NGX_PARAMETER, VTBL_NGX_PARAMETER_BASE, NVSDK_NGX_PARAMETER_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_SL_FRAME_TOKEN, VTBL_SL_FRAME_TOKEN_BASE, SL_FRAME_TOKEN_VTABLE_SLOTS)
     if !ok {
         let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
         return false
@@ -544,11 +714,55 @@ priv fn ensure_ro_page(mut state: GpuVendorState) -> bool needs { port_guest_mem
         }
         res_vas.push(s_va)
     }
+    let .Some(ffx_ver_va) = write_ro_cstr(va, len, mut cursor, FFX_PROVIDER_VERSION_STR) else {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    cursor = (cursor + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let dlss_tags_va = va + cursor
+    let dlss_tags: [u32; 4] = [SL_BUF_DEPTH, SL_BUF_MOTION_VECTORS, SL_BUF_SCALING_INPUT_COLOR, SL_BUF_SCALING_OUTPUT_COLOR]
+    for i in 0u64..4u64 {
+        let _ = guest_wr_u32(dlss_tags_va + i * 4u64, dlss_tags[i])
+    }
+    cursor += 16u64
+    let dlss_rr_tags_va = va + cursor
+    let rr_tags: [u32; 8] = [
+        SL_BUF_DEPTH, SL_BUF_MOTION_VECTORS, SL_BUF_SCALING_INPUT_COLOR, SL_BUF_SCALING_OUTPUT_COLOR,
+        SL_BUF_ALBEDO, SL_BUF_SPECULAR_ALBEDO, SL_BUF_NORMALS, SL_BUF_ROUGHNESS,
+    ]
+    for i in 0u64..8u64 {
+        let _ = guest_wr_u32(dlss_rr_tags_va + i * 4u64, rr_tags[i])
+    }
+    cursor += 32u64
+    let dlss_g_tags_va = va + cursor
+    let _ = guest_wr_u32(dlss_g_tags_va + 0u64, SL_BUF_DEPTH)
+    let _ = guest_wr_u32(dlss_g_tags_va + 4u64, SL_BUF_MOTION_VECTORS)
+    cursor += 8u64
+
     state.ro_page_va = va
     state.ro_page_len = len
     state.nrd_denoiser_vas = move den_vas
     state.nrd_resource_vas = move res_vas
+    state.ro_ffx_version_va = ffx_ver_va
+    state.ro_sl_dlss_tags_va = dlss_tags_va
+    state.ro_sl_dlss_rr_tags_va = dlss_rr_tags_va
+    state.ro_sl_dlss_g_tags_va = dlss_g_tags_va
     true
+}
+
+priv fn ro_ffx_version_cstr_va(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    state.ro_ffx_version_va
+}
+
+priv fn ro_sl_required_tags_va(mut state: GpuVendorState, feature: u32) -> (u64, u32) needs { port_guest_mem.GuestMemSys } {
+    if !ensure_ro_page(mut state) { return (0u64, 0u32) }
+    match feature {
+        SL_FEATURE_DLSS => (state.ro_sl_dlss_tags_va, 4u32)
+        SL_FEATURE_DLSS_RR => (state.ro_sl_dlss_rr_tags_va, 8u32)
+        SL_FEATURE_DLSS_G => (state.ro_sl_dlss_g_tags_va, 2u32)
+        _ => (0u64, 0u32)
+    }
 }
 
 priv fn ro_empty_cstr_va(mut state: GpuVendorState) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -689,9 +903,31 @@ priv fn kind_matches_iid(kind: ComKind, iid: port_bytes.Guid) -> bool {
             || iid == IID_IDSTORAGE_QUEUE1
             || iid == IID_IDSTORAGE_QUEUE2
         .DStorageCompressionCodec => iid == IID_IDSTORAGE_COMPRESSION_CODEC
+        .DStorageCustomDecompressionQueue => iid == IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE
+            || iid == IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1
         .DmlDevice => iid == IID_IDML_OBJECT
             || iid == IID_IDML_DEVICE
             || iid == IID_IDML_DEVICE1
+        .DmlOperator => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE_CHILD
+            || iid == IID_IDML_OPERATOR
+        .DmlCompiledOperator => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE_CHILD
+            || iid == IID_IDML_PAGEABLE
+            || iid == IID_IDML_DISPATCHABLE
+            || iid == IID_IDML_COMPILED_OPERATOR
+        .DmlOperatorInitializer => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE_CHILD
+            || iid == IID_IDML_PAGEABLE
+            || iid == IID_IDML_DISPATCHABLE
+            || iid == IID_IDML_OPERATOR_INITIALIZER
+        .DmlBindingTable => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE_CHILD
+            || iid == IID_IDML_BINDING_TABLE
+        .DmlCommandRecorder => iid == IID_IDML_OBJECT
+            || iid == IID_IDML_DEVICE_CHILD
+            || iid == IID_IDML_COMMAND_RECORDER
+        .NgxParameter | .SlFrameToken => false
     }
 }
 
@@ -708,6 +944,15 @@ pub fn com_query_interface(
     }
     let .Some((slot_idx, slot)) = resolve_slot(state, this_va) else { return E_INVALIDARG }
     let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    // Cross-interface QI between `IDStorageFactory` and `IDStorageCustomDecompressionQueue{,1}`.
+    if slot.kind == .DStorageFactory
+        && (iid == IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE || iid == IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1)
+    {
+        return dstorage_get_custom_decomp_singleton(mut state, ppv_va)
+    }
+    if slot.kind == .DStorageCustomDecompressionQueue && iid == IID_IDSTORAGE_FACTORY {
+        return dstorage_get_factory(mut state, riid_va, ppv_va)
+    }
     if !kind_matches_iid(slot.kind, iid) {
         return E_NOINTERFACE
     }
@@ -769,7 +1014,19 @@ pub fn com_release(mut state: GpuVendorState, this_va: u64) -> u32 needs { port_
             .DStorageStatusArray => drop_ds_status_body(mut state, slot.body_idx)
             .DStorageQueue => drop_ds_queue_body(mut state, slot.body_idx, mut work)
             .DStorageCompressionCodec => drop_ds_codec_body(mut state, slot.body_idx)
+            .DStorageCustomDecompressionQueue => {
+                if state.ds_custom_decomp_va == va {
+                    state.ds_custom_decomp_va = 0u64
+                }
+            }
             .DmlDevice => drop_dml_device_body(mut state, slot.body_idx)
+            .DmlOperator => drop_dml_op_body(mut state, slot.body_idx)
+            .DmlCompiledOperator => drop_dml_compiled_body(mut state, slot.body_idx)
+            .DmlOperatorInitializer => drop_dml_init_body(mut state, slot.body_idx)
+            .DmlBindingTable => drop_dml_bt_body(mut state, slot.body_idx)
+            .DmlCommandRecorder => drop_dml_recorder_body(mut state, slot.body_idx)
+            .NgxParameter => drop_ngx_param_body(mut state, slot.body_idx)
+            .SlFrameToken => {}
         }
     }
     0u32

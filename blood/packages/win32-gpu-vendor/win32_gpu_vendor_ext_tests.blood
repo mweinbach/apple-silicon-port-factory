@@ -1,0 +1,1513 @@
+/// Extended unit and integration tests for Wave G3 GPU vendor bridges:
+/// - Microsoft GDeflate v1 (empty, stored, static Huffman + LZ77, multi-tile,
+///   exact 64 KiB boundary, dynamic Huffman, codec COM vtable, sync & async
+///   `IDStorageQueue` submission, and corrupt stream rejection).
+/// - `IDStorageCustomDecompressionQueue` / `1` (6/7-slot vtable, QI round-trip,
+///   event transitions, `GetRequests` vs `GetRequests1`, FIFO sync barriers,
+///   GPU staging copy, failure propagation, and `Close` aborting waiting barriers).
+/// - `register_extra_vendor_dlls` (52 exports) & `register_all_exports` (172
+///   exports across 11 DLLs) plus `DllRegistry` alias resolution.
+/// - `amd_fidelityfx_loader_dx12.dll` (5 exports) unhooked & via mock upscaler.
+/// - `sl.interposer.dll` (28 exports), frame tokens, callbacks, and 11 forwards.
+/// - `nvngx_dlss.dll` (`NVSDK_NGX_Parameter` 17-slot MSVC vtable + DLSS/RR/FG),
+///   `libxess.dll`, `libxess_dx11.dll` (`INTC_D3D11_Xess*`), and `amd_ags_x64.dll`.
+/// - `nvapi64.dll` (19 exports + `nvapi_QueryInterface`) disabled, enabled, & Reflex.
+/// - DirectML child COM interfaces, all 23 core CPU-reference operators, `CAST`,
+///   broadcasting, `GEMM`, and `DmlBufferHook.Unsupported` honesty.
+namespace win32_gpu_vendor
+
+priv const MOCK_HANDLE_SPATIAL: u64 = 0x0000_0000_AA00_0001
+priv const MOCK_HANDLE_TEMPORAL: u64 = 0x0000_0000_AA00_0002
+priv const MOCK_HANDLE_DENOISED: u64 = 0x0000_0000_AA00_0003
+priv const MOCK_HANDLE_FRAME_INTERP: u64 = 0x0000_0000_AA00_0004
+priv const MOCK_D3D12_DEV_VA: u64 = 0x0000_0000_D312_0001
+priv const MOCK_D3D11_DEV_VA: u64 = 0x0000_0000_D311_0001
+priv const MOCK_D3D11_CTX_VA: u64 = 0x0000_0000_D311_0002
+priv const MOCK_ADAPTER_LUID: u64 = 0x0000_0001_0000_ABCD
+
+priv layer MockSyncHook: DStorageSyncHook {
+    fn signal_fence(fence_va: u64, value: u64) -> Option<i32> {
+        if fence_va == 0xF00Du64 && value == 77u64 {
+            .Some(S_OK)
+        } else if fence_va == 0xBADu64 {
+            .Some(E_FAIL)
+        } else {
+            .None
+        }
+    }
+    fn set_event(event_handle: u64) -> Option<i32> {
+        if event_handle == 0xE001u64 { .Some(S_OK) } else { .None }
+    }
+    fn custom_decomp_event_changed(_signaled: bool) {}
+}
+
+priv layer MockFullUpscaler: UpscalerBackendHook {
+    fn is_available(_mode: UpscalerMode) -> bool { true }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        if desc.output_width > 0u32 && desc.output_height > 0u32 { .Ok(MOCK_HANDLE_SPATIAL) } else { .Err(E_INVALIDARG) }
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        if desc.output_width > 0u32 && desc.output_height > 0u32 { .Ok(MOCK_HANDLE_TEMPORAL) } else { .Err(E_INVALIDARG) }
+    }
+    fn create_temporal_denoised(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        if desc.output_width > 0u32 && desc.output_height > 0u32 { .Ok(MOCK_HANDLE_DENOISED) } else { .Err(E_INVALIDARG) }
+    }
+    fn create_frame_interp(_desc: UpscalerCreateDesc) -> Result<u64, i32> { .Ok(MOCK_HANDLE_FRAME_INTERP) }
+    fn destroy(_handle: u64) {}
+    fn evaluate(handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        if handle == MOCK_HANDLE_FRAME_INTERP {
+            return if desc.cmd_list_va != 0u64 { S_OK } else { E_INVALIDARG }
+        }
+        if (handle == MOCK_HANDLE_SPATIAL || handle == MOCK_HANDLE_TEMPORAL || handle == MOCK_HANDLE_DENOISED)
+            && desc.color_va != 0u64
+            && desc.output_va != 0u64
+        {
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+    fn generate_reactive_mask(desc: UpscalerReactiveMaskDesc) -> i32 {
+        if desc.cmd_list_va != 0u64 && desc.out_reactive_va != 0u64 { S_OK } else { E_INVALIDARG }
+    }
+}
+
+priv layer MockD3dForward: D3dForwardHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn adapter_info() -> GpuAdapterInfo {
+        GpuAdapterInfo {
+            available: true
+            name: "Apple M4 Max Test"
+            driver_version: "24.10.1"
+            radeon_version: "24.10.1"
+            vendor_id: 0x106Bu32
+            device_id: 0x0042u32
+            revision_id: 3u32
+            is_apu: true
+            num_displays: 2u32
+            local_memory_bytes: 32u64 * 1024u64 * 1024u64 * 1024u64
+            shared_memory_bytes: 16u64 * 1024u64 * 1024u64 * 1024u64
+            luid: MOCK_ADAPTER_LUID
+            nvapi_enabled: true
+            driver_version_num: 57216u32
+            driver_branch: "r572_test"
+        }
+    }
+    fn forward_export(dll: str, name: str, args: Win64Args) -> Option<u64> {
+        if dll == "d3d12.dll" && name == "D3D12CreateDevice" {
+            if args.r9 != 0u64 {
+                let _ = guest_wr_u64(args.r9, MOCK_D3D12_DEV_VA)
+            }
+            return .Some(hresult_to_rax(S_OK))
+        }
+        if dll == "d3d11.dll" && name == "D3D11CreateDevice" {
+            let pp_dev = read_stack_arg(args.rsp, 3u64)
+            let p_fl = read_stack_arg(args.rsp, 4u64)
+            let pp_ctx = read_stack_arg(args.rsp, 5u64)
+            if pp_dev != 0u64 { let _ = guest_wr_u64(pp_dev, MOCK_D3D11_DEV_VA) }
+            if p_fl != 0u64 { let _ = guest_wr_u32(p_fl, 0xB100u32) }
+            if pp_ctx != 0u64 { let _ = guest_wr_u64(pp_ctx, MOCK_D3D11_CTX_VA) }
+            return .Some(hresult_to_rax(S_OK))
+        }
+        if dll == "dxgi.dll" {
+            return .Some(0x0000_0000_0000_0111u64)
+        }
+        if dll == "d3d12.dll" {
+            return .Some(0x0000_0000_0000_0222u64)
+        }
+        .None
+    }
+    fn add_ref_com(_obj_va: u64) -> Option<u32> { .Some(2u32) }
+    fn release_com(obj_va: u64) -> Option<u32> {
+        if obj_va == MOCK_D3D12_DEV_VA { .Some(0u32) }
+        else if obj_va == MOCK_D3D11_DEV_VA { .Some(0u32) }
+        else if obj_va == MOCK_D3D11_CTX_VA { .Some(1u32) }
+        else { .None }
+    }
+}
+
+priv fn ext_call_vtbl(
+    mut state: GpuVendorState,
+    obj_va: u64,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    let .Some(vtbl_va) = guest_rd_u64(obj_va) else { assert false; return 0u64 }
+    let .Some(thunk_va) = guest_rd_u64(vtbl_va + slot.to_u64() * 8u64) else { assert false; return 0u64 }
+    let .Some(rax) = dispatch_va_with_hooks(mut state, thunk_va, args) else { assert false; return 0u64 }
+    rax
+}
+
+priv fn ext_call_exp(
+    mut state: GpuVendorState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    let .Some(va) = export_va_for_dll(dll, name) else { assert false; return 0u64 }
+    let .Some(rax) = dispatch_va_with_hooks(mut state, va, args) else { assert false; return 0u64 }
+    rax
+}
+
+priv fn ext_call_va(
+    mut state: GpuVendorState,
+    va: u64,
+    args: Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    let .Some(rax) = dispatch_va_with_hooks(mut state, va, args) else { assert false; return 0u64 }
+    rax
+}
+
+priv fn ext_wr_u32_le_vec(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off + 0u64] = (val & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 8) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 16) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((val >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn ext_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ext_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    ad <= eps
+}
+
+@overflow(wrap)
+priv fn ext_make_pattern(len: u64, repetitive: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        if repetitive {
+            let phase = (i % 48u64).to_u8()
+            out.push(if phase < 26u8 { 65u8 + phase } else { 48u8 + (phase - 26u8) % 10u8 })
+        } else {
+            let v = (i * 0x9E37_79B9u64) ^ (i >> 5)
+            out.push((v & 0xFFu64).to_u8())
+        }
+    }
+    move out
+}
+
+// Push `nbits` (<= 32) LSB-first into lane `lane` of a single-packet 32-stream buffer.
+priv fn ext_push_lane(mut words: [u32; 32], mut bits: [u32; 32], lane: u64, val: u32, nbits: u32) {
+    words[lane] = words[lane] | (val << bits[lane])
+    bits[lane] = bits[lane] + nbits
+}
+
+// Build a valid minimal GDeflate v1 stream using a single dynamic-Huffman
+// (`btype = 2`) 32-stream block encoding `"AAA"`.
+priv fn ext_build_dynamic_aaa_stream() -> Vec<u8> {
+    let words: [u32; 32] = [0u32; 32]
+    let bits: [u32; 32] = [0u32; 32]
+    // Block header on lane 0: bfinal=1, btype=2, hlit=0 (257), hdist=0 (1), hclen=14 (18 precodes).
+    ext_push_lane(mut words, mut bits, 0u64, 1u32, 1u32)
+    ext_push_lane(mut words, mut bits, 0u64, 2u32, 2u32)
+    ext_push_lane(mut words, mut bits, 0u64, 0u32, 5u32)
+    ext_push_lane(mut words, mut bits, 0u64, 0u32, 5u32)
+    ext_push_lane(mut words, mut bits, 0u64, 14u32, 4u32)
+    // Precode order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1]
+    // Assign lens: sym 18 (k=2) -> 1 (code 0), sym 0 (k=3) -> 2 (code 10 rev=1), sym 1 (k=17) -> 2 (code 11 rev=3).
+    for k in 0u64..18u64 {
+        let pl: u32 = if k == 2u64 { 1u32 } else if k == 3u64 || k == 17u64 { 2u32 } else { 0u32 }
+        ext_push_lane(mut words, mut bits, k, pl, 3u32)
+    }
+    // Reset to lane 0; encode 258 code lengths (lens[65]=1, lens[256]=1, rest 0).
+    ext_push_lane(mut words, mut bits, 0u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 0u64, 54u32, 7u32)  // 65 zeros -> i=65
+    ext_push_lane(mut words, mut bits, 1u64, 3u32, 2u32)   // len 1 ('A') -> i=66
+    ext_push_lane(mut words, mut bits, 2u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 2u64, 127u32, 7u32) // 138 zeros -> i=204
+    ext_push_lane(mut words, mut bits, 3u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 3u64, 41u32, 7u32)  // 52 zeros -> i=256
+    ext_push_lane(mut words, mut bits, 4u64, 3u32, 2u32)   // len 1 (EOB) -> i=257
+    ext_push_lane(mut words, mut bits, 5u64, 1u32, 2u32)   // len 0 (off 0) -> i=258
+    // `decode_huffman_loop` resets to lane 0. Litlen canonical: 'A' (65) -> 0 (1b), EOB (256) -> 1 (1b).
+    ext_push_lane(mut words, mut bits, 0u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 1u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 2u64, 0u32, 1u32)
+    ext_push_lane(mut words, mut bits, 3u64, 1u32, 1u32)
+
+    let out = std.bytes.Bytes.with_capacity(8u64 + 4u64 + 128u64)
+    out.push_byte(GDEFLATE_ID)
+    out.push_byte(GDEFLATE_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u32_le(GDEFLATE_TILE_SIZE_IDX_64K | (3u32 << 2))
+    out.push_u32_le(128u32)
+    for i in 0u64..32u64 {
+        out.push_u32_le(words[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. GDeflate v1 decompressor/compressor, codec COM, async & sync queue
+// ---------------------------------------------------------------------------
+
+test "GDeflate v1 round-trip, multi-tile, dynamic Huffman, async queue, and corrupt rejection" {
+    // Empty stream
+    let .Ok(empty_c) = gdeflate_compress([], DSTORAGE_COMPRESSION_DEFAULT) else { assert false; return }
+    assert empty_c.len() == GDEFLATE_HEADER_SIZE
+    assert empty_c[0] == 0x04u8 && empty_c[1] == 0xFBu8
+    assert gdeflate_decompress(empty_c.view_of(), .Some(0u32)) is .Ok(empty_d) && empty_d.is_empty()
+
+    // Uncompressed stored tiles: small, exact 64 KiB (`last_field == 0`), and 3-tile 160_000 B
+    let small = ext_make_pattern(137u64, false)
+    let .Ok(small_c) = gdeflate_compress(small.view_of(), -99i32) else { assert false; return }
+    assert gdeflate_decompress(small_c.view_of(), .Some(137u32)) is .Ok(small_d) && ext_bytes_eq(small.view_of(), small_d.view_of())
+
+    let exact64 = ext_make_pattern(GDEFLATE_TILE_SIZE, false)
+    let .Ok(exact64_c) = gdeflate_compress(exact64.view_of(), -99i32) else { assert false; return }
+    let bf64 = std.bytes.load_u32_le(exact64_c.view_of(), 4u64)
+    assert ((bf64 >> 2) & 0x3_FFFFu32) == 0u32
+    assert gdeflate_decompress(exact64_c.view_of(), .Some(65_536u32)) is .Ok(exact64_d) && ext_bytes_eq(exact64.view_of(), exact64_d.view_of())
+
+    let multi_raw = ext_make_pattern(160_000u64, false)
+    let .Ok(multi_rc) = gdeflate_compress(multi_raw.view_of(), -99i32) else { assert false; return }
+    assert std.bytes.load_u16_le(multi_rc.view_of(), 2u64) == 3u16
+    assert gdeflate_decompress(multi_rc.view_of(), .Some(160_000u32)) is .Ok(multi_rd) && ext_bytes_eq(multi_raw.view_of(), multi_rd.view_of())
+
+    // Static Huffman + 32-stream LZ77 across all compression levels + multi-tile repetitive
+    let rep = ext_make_pattern(8192u64, true)
+    let .Ok(rep_fast) = gdeflate_compress(rep.view_of(), DSTORAGE_COMPRESSION_FASTEST) else { assert false; return }
+    let .Ok(rep_def) = gdeflate_compress(rep.view_of(), DSTORAGE_COMPRESSION_DEFAULT) else { assert false; return }
+    let .Ok(rep_best) = gdeflate_compress(rep.view_of(), DSTORAGE_COMPRESSION_BEST_RATIO) else { assert false; return }
+    assert rep_fast.len() < rep.len() && rep_def.len() < rep.len() && rep_best.len() < rep.len()
+    assert gdeflate_decompress(rep_fast.view_of(), .Some(8192u32)) is .Ok(d1) && ext_bytes_eq(rep.view_of(), d1.view_of())
+    assert gdeflate_decompress(rep_def.view_of(), .Some(8192u32)) is .Ok(d2) && ext_bytes_eq(rep.view_of(), d2.view_of())
+    assert gdeflate_decompress(rep_best.view_of(), .Some(8192u32)) is .Ok(d3) && ext_bytes_eq(rep.view_of(), d3.view_of())
+
+    let multi_rep = ext_make_pattern(163_840u64, true)
+    let .Ok(multi_hc) = gdeflate_compress(multi_rep.view_of(), DSTORAGE_COMPRESSION_DEFAULT) else { assert false; return }
+    assert multi_hc.len() < multi_rep.len()
+    assert gdeflate_decompress(multi_hc.view_of(), .Some(163_840u32)) is .Ok(multi_hd) && ext_bytes_eq(multi_rep.view_of(), multi_hd.view_of())
+
+    // Hand-built dynamic Huffman (`btype = 2`) stream -> "AAA"
+    let dyn_c = ext_build_dynamic_aaa_stream()
+    assert gdeflate_decompress(dyn_c.view_of(), .Some(3u32)) is .Ok(dyn_d)
+        && dyn_d.len() == 3u64 && dyn_d[0] == 'A' && dyn_d[1] == 'A' && dyn_d[2] == 'A'
+
+    // Corrupt header & bitstream rejection
+    assert gdeflate_decompress([0x04u8, 0xFBu8], .None).is_err()
+    let bad_id = empty_c.clone(); bad_id[0] = 0x05u8
+    assert gdeflate_decompress(bad_id.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    let bad_magic = empty_c.clone(); bad_magic[1] = 0xFAu8
+    assert gdeflate_decompress(bad_magic.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    let bad_tidx = empty_c.clone(); bad_tidx[4] = 0x02u8
+    assert gdeflate_decompress(bad_tidx.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    let bad_res = empty_c.clone(); bad_res[7] = 0x10u8
+    assert gdeflate_decompress(bad_res.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    let bad_zero_last = empty_c.clone(); bad_zero_last[4] = 0x05u8
+    assert gdeflate_decompress(bad_zero_last.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    let bad_last_big = small_c.clone()
+    ext_wr_u32_le_vec(mut bad_last_big, 4u64, 1u32 | (65_536u32 << 2))
+    assert gdeflate_decompress(bad_last_big.view_of(), .None) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    // Truncated offset table & size mismatch
+    assert gdeflate_decompress([0x04u8, 0xFBu8, 0x02u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8], .None).is_err()
+    assert gdeflate_decompress(small_c.view_of(), .Some(138u32)) == .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    // Non-monotonic tile offsets & OOB tile end
+    let bad_mono = multi_rc.clone()
+    ext_wr_u32_le_vec(mut bad_mono, 12u64, 500u32)
+    ext_wr_u32_le_vec(mut bad_mono, 16u64, 400u32)
+    assert gdeflate_decompress(bad_mono.view_of(), .None).is_err()
+    let bad_oob = small_c.clone()
+    ext_wr_u32_le_vec(mut bad_oob, 8u64, 0x00FF_0000u32)
+    assert gdeflate_decompress(bad_oob.view_of(), .None).is_err()
+    // Invalid `btype = 3` (bits 0..=2 = 0b111 = 7) and empty tile
+    let bad_btype = dyn_c.clone(); bad_btype[12] = 0x07u8
+    assert gdeflate_decompress(bad_btype.view_of(), .Some(3u32)).is_err()
+    assert gdeflate_decompress(dyn_c.slice(0u64, 16u64).view_of(), .Some(3u32)).is_err()
+
+    // `IDStorageCompressionCodec` COM vtable + sync & async `IDStorageQueue` round-trip
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.BuiltinGDeflate,
+        DStorageSyncHook.Unsupported,
+        UpscalerBackendHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(8u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let out_va = base + 0x10u64
+        let sz_va = base + 0x20u64
+        let desc_va = base + 0x40u64
+        let req_va = base + 0x80u64
+        let src_va = base + 0x200u64
+        let cmp_va = base + 0x3000u64
+        let dst_va = base + 0x5000u64
+        let rsp_va = base + 0x7000u64
+
+        assert guest_write_bytes(src_va, rep.view_of())
+        assert ext_call_exp(mut st, DLL_DSTORAGE, "DStorageCreateCompressionCodec", Win64Args.from_host_call(1, 1, 0, out_va, 0)) == hresult_to_rax(S_OK)
+        let codec = guest_rd_u64(out_va) ?? 0u64
+        let bound = ext_call_vtbl(mut st, codec, 5u32, Win64Args.from_host_call(codec, 8192u64, 0, 0, 0))
+        assert bound >= 8192u64
+        assert guest_wr_u64(rsp_va + 0x20u64, cmp_va)
+        assert guest_wr_u64(rsp_va + 0x28u64, 8192u64)
+        assert guest_wr_u64(rsp_va + 0x30u64, sz_va)
+        assert ext_call_vtbl(mut st, codec, 3u32, Win64Args.from_host_call(codec, src_va, 8192u64, 0, rsp_va)) == hresult_to_rax(S_OK)
+        let comp_len = guest_rd_u64(sz_va) ?? 0u64
+        assert comp_len > 0u64 && comp_len < 8192u64
+        assert guest_wr_u64(rsp_va + 0x20u64, 8192u64)
+        assert guest_wr_u64(rsp_va + 0x28u64, sz_va)
+        assert ext_call_vtbl(mut st, codec, 4u32, Win64Args.from_host_call(codec, cmp_va, comp_len, dst_va, rsp_va)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u64(sz_va) ?? 0u64) == 8192u64
+        let .Some(cdec) = guest_read_bytes(dst_va, 8192u64) else { assert false; return }
+        assert ext_bytes_eq(rep.view_of(), cdec.view_of())
+
+        // Factory + memory queue + status array
+        assert ext_call_exp(mut st, DLL_DSTORAGE, "DStorageGetFactory", Win64Args.from_host_call(0, out_va, 0, 0, 0)) == hresult_to_rax(S_OK)
+        let factory = guest_rd_u64(out_va) ?? 0u64
+        assert guest_zero(desc_va, DSTORAGE_QUEUE_DESC_SIZE)
+        assert guest_wr_u64(desc_va, DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64())
+        assert guest_wr_u16(desc_va + 8u64, DSTORAGE_MIN_QUEUE_CAPACITY)
+        assert ext_call_vtbl(mut st, factory, 3u32, Win64Args.from_host_call(factory, desc_va, 0, out_va, 0)) == hresult_to_rax(S_OK)
+        let q = guest_rd_u64(out_va) ?? 0u64
+        assert guest_wr_u64(rsp_va + 0x20u64, out_va)
+        assert ext_call_vtbl(mut st, factory, 5u32, Win64Args.from_host_call(factory, 2u64, 0, 0, rsp_va)) == hresult_to_rax(S_OK)
+        let status = guest_rd_u64(out_va) ?? 0u64
+
+        // Synchronous GDeflate Submit
+        assert guest_zero(dst_va, 8192u64)
+        write_ds_request_header(req_va, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, DSTORAGE_REQUEST_SOURCE_MEMORY, DSTORAGE_REQUEST_DESTINATION_MEMORY, 8192u32, 0u64, 0u64)
+        assert guest_wr_u64(req_va + 0x10u64, cmp_va)
+        assert guest_wr_u32(req_va + 0x18u64, comp_len.to_u32())
+        assert guest_wr_u64(req_va + 0x28u64, dst_va)
+        assert guest_wr_u32(req_va + 0x30u64, 8192u32)
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 6u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 0, 0, 0, 0)) == hresult_to_rax(S_OK)
+        let .Some(sdec) = guest_read_bytes(dst_va, 8192u64) else { assert false; return }
+        assert ext_bytes_eq(rep.view_of(), sdec.view_of())
+
+        // Async mode: Submit enqueues work item; status stays E_PENDING until complete
+        assert guest_zero(dst_va, 8192u64)
+        st.set_dstorage_async_mode(true)
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 1, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 6u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert st.dstorage_pending_work_count() == 1u64
+        assert ext_call_vtbl(mut st, status, 3u32, Win64Args.from_host_call(status, 1, 0, 0, 0)) == 0u64
+        let items = st.dstorage_drain_pending_work()
+        assert items.len() == 1u64 && st.dstorage_pending_work_count() == 0u64
+        for item in move items {
+            let res = dstorage_run_work_item(move item)
+            st.dstorage_complete_work_item(move res)
+        }
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 1, 0, 0, 0)) == hresult_to_rax(S_OK)
+        let .Some(adec) = guest_read_bytes(dst_va, 8192u64) else { assert false; return }
+        assert ext_bytes_eq(rep.view_of(), adec.view_of())
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `IDStorageCustomDecompressionQueue1` round-trip & FIFO sync barriers
+// ---------------------------------------------------------------------------
+
+test "IDStorageCustomDecompressionQueue1 round-trip, barriers, GPU staging, and Close abort" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        TestAcceptGpuCopyHook,
+        DStorageCodecHook.Unsupported,
+        MockSyncHook,
+        UpscalerBackendHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let iid_va = base + 0x10u64
+        let out_va = base + 0x20u64
+        let desc_va = base + 0x40u64
+        let req_va = base + 0x80u64
+        let src_va = base + 0x100u64
+        let dst_va = base + 0x120u64
+        let creq_va = base + 0x200u64
+        let cres_va = base + 0x300u64
+        let cnt_va = base + 0x340u64
+        let rsp_va = base + 0x800u64
+
+        assert ext_call_exp(mut st, DLL_DSTORAGE, "DStorageGetFactory", Win64Args.from_host_call(0, out_va, 0, 0, 0)) == hresult_to_rax(S_OK)
+        let factory = guest_rd_u64(out_va) ?? 0u64
+        assert guest_write_guid(iid_va, IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1)
+        assert ext_call_vtbl(mut st, factory, 0u32, Win64Args.from_host_call(factory, iid_va, out_va, 0, 0)) == hresult_to_rax(S_OK)
+        let cdq = guest_rd_u64(out_va) ?? 0u64
+        assert cdq != 0u64
+        // Direct `DStorageGetFactory(IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE)` yields the same singleton.
+        assert guest_write_guid(iid_va, IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE)
+        assert ext_call_exp(mut st, DLL_DSTORAGE, "DStorageGetFactory", Win64Args.from_host_call(iid_va, out_va, 0, 0, 0)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u64(out_va) ?? 0u64) == cdq
+        // Cross-QI back to `IDStorageFactory`
+        assert guest_write_guid(iid_va, IID_IDSTORAGE_FACTORY)
+        assert ext_call_vtbl(mut st, cdq, 0u32, Win64Args.from_host_call(cdq, iid_va, out_va, 0, 0)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u64(out_va) ?? 0u64) == factory
+
+        let ev = ext_call_vtbl(mut st, cdq, 3u32, Win64Args.from_host_call(cdq, 0, 0, 0, 0))
+        assert ev != 0u64 && !st.is_ds_event_signaled(ev)
+
+        assert guest_zero(desc_va, DSTORAGE_QUEUE_DESC_SIZE)
+        assert guest_wr_u64(desc_va, DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64())
+        assert guest_wr_u16(desc_va + 8u64, DSTORAGE_MIN_QUEUE_CAPACITY)
+        assert ext_call_vtbl(mut st, factory, 3u32, Win64Args.from_host_call(factory, desc_va, 0, out_va, 0)) == hresult_to_rax(S_OK)
+        let q = guest_rd_u64(out_va) ?? 0u64
+        assert guest_wr_u64(rsp_va + 0x20u64, out_va)
+        assert ext_call_vtbl(mut st, factory, 5u32, Win64Args.from_host_call(factory, 4u64, 0, 0, rsp_va)) == hresult_to_rax(S_OK)
+        let status = guest_rd_u64(out_va) ?? 0u64
+
+        // Memory-dest custom format 0x80 + EnqueueSignal + EnqueueSetEvent + EnqueueStatus(0)
+        assert guest_wr_u32(src_va, 0x1234_5678u32)
+        assert guest_wr_u32(dst_va, 0u32)
+        write_ds_request_header(req_va, DSTORAGE_CUSTOM_COMPRESSION_0, DSTORAGE_REQUEST_SOURCE_MEMORY, DSTORAGE_REQUEST_DESTINATION_MEMORY, 4u32, 0u64, 0u64)
+        assert guest_wr_u64(req_va + 0x10u64, src_va)
+        assert guest_wr_u32(req_va + 0x18u64, 4u32)
+        assert guest_wr_u64(req_va + 0x28u64, dst_va)
+        assert guest_wr_u32(req_va + 0x30u64, 4u32)
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 5u32, Win64Args.from_host_call(q, 0xF00Du64, 77u64, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 12u32, Win64Args.from_host_call(q, 0xE001u64, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 6u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert st.is_ds_event_signaled(ev)
+        assert ext_call_vtbl(mut st, status, 3u32, Win64Args.from_host_call(status, 0, 0, 0, 0)) == 0u64
+
+        // `GetRequests1(SELECT_BUILTIN)` returns 0; `GetRequests` returns 1
+        assert guest_wr_u64(rsp_va + 0x20u64, cnt_va)
+        assert ext_call_vtbl(mut st, cdq, 6u32, Win64Args.from_host_call(cdq, DSTORAGE_GET_REQUEST_FLAG_SELECT_BUILTIN.to_u64(), 4, creq_va, rsp_va)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(cnt_va) ?? 9u32) == 0u32
+        assert ext_call_vtbl(mut st, cdq, 4u32, Win64Args.from_host_call(cdq, 4, creq_va, cnt_va, 0)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(cnt_va) ?? 0u32) == 1u32
+        assert !st.is_ds_event_signaled(ev)
+        let job_id = guest_rd_u64(creq_va + 0x00u64) ?? 0u64
+        assert (guest_rd_u8(creq_va + 0x08u64) ?? 0u8) == DSTORAGE_CUSTOM_COMPRESSION_0
+        let job_dst = guest_rd_u64(creq_va + 0x28u64) ?? 0u64
+        assert guest_wr_u32(job_dst, 0xCAFE_BABEu32)
+        assert guest_wr_u64(cres_va + 0x00u64, job_id)
+        assert guest_wr_u32(cres_va + 0x08u64, S_OK.cast_unsigned())
+        assert ext_call_vtbl(mut st, cdq, 5u32, Win64Args.from_host_call(cdq, 1, cres_va, 0, 0)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(dst_va) ?? 0u32) == 0xCAFE_BABEu32
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 0, 0, 0, 0)) == hresult_to_rax(S_OK)
+
+        // GPU-dest (`BUFFER`) staging + failure result propagation
+        write_ds_request_header(req_va, DSTORAGE_CUSTOM_COMPRESSION_0, DSTORAGE_REQUEST_SOURCE_MEMORY, DSTORAGE_REQUEST_DESTINATION_BUFFER, 4u32, 0u64, 0u64)
+        assert guest_wr_u64(req_va + 0x10u64, src_va)
+        assert guest_wr_u32(req_va + 0x18u64, 4u32)
+        assert guest_wr_u64(req_va + 0x28u64, 0xCAFEu64)
+        assert guest_wr_u32(req_va + 0x38u64, 4u32)
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 1, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 2, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 6u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert ext_call_vtbl(mut st, cdq, 6u32, Win64Args.from_host_call(cdq, DSTORAGE_GET_REQUEST_FLAG_SELECT_ALL.to_u64(), 4, creq_va, rsp_va)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u32(cnt_va) ?? 0u32) == 2u32
+        let id1 = guest_rd_u64(creq_va + 0x00u64) ?? 0u64
+        let id2 = guest_rd_u64(creq_va + DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST_SIZE) ?? 0u64
+        assert guest_wr_u64(cres_va + 0x00u64, id1)
+        assert guest_wr_u32(cres_va + 0x08u64, S_OK.cast_unsigned())
+        assert guest_wr_u64(cres_va + 0x10u64, id2)
+        assert guest_wr_u32(cres_va + 0x18u64, E_FAIL.cast_unsigned())
+        assert ext_call_vtbl(mut st, cdq, 5u32, Win64Args.from_host_call(cdq, 2, cres_va, 0, 0)) == hresult_to_rax(S_OK)
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 1, 0, 0, 0)) == hresult_to_rax(S_OK)
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 2, 0, 0, 0)) == hresult_to_rax(E_FAIL)
+
+        // `Close` aborts waiting-barrier status with `E_ABORT`
+        let _ = ext_call_vtbl(mut st, q, 3u32, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 4u32, Win64Args.from_host_call(q, status, 3, 0, 0))
+        let _ = ext_call_vtbl(mut st, q, 6u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert ext_call_vtbl(mut st, status, 3u32, Win64Args.from_host_call(status, 3, 0, 0, 0)) == 0u64
+        let _ = ext_call_vtbl(mut st, q, 8u32, Win64Args.from_host_call(q, 0, 0, 0, 0))
+        assert ext_call_vtbl(mut st, status, 3u32, Win64Args.from_host_call(status, 3, 0, 0, 0)) == 1u64
+        assert ext_call_vtbl(mut st, status, 4u32, Win64Args.from_host_call(status, 3, 0, 0, 0)) == hresult_to_rax(E_ABORT)
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `register_extra_vendor_dlls` (52) & `register_all_exports` (172)
+// ---------------------------------------------------------------------------
+
+test "register_extra_vendor_dlls registers 52 exports and register_all_exports registers 172" {
+    assert EXTRA_EXPORT_COUNT == 52u64
+    assert ALL_EXPORT_COUNT == 172u64
+    assert FFX_EXPORT_COUNT == 5u64 && STREAMLINE_EXPORT_COUNT == 28u64 && NVAPI_EXPORT_COUNT == 19u64
+
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_extra_vendor_dlls_at(mut bad, 0u64, 16u64)).is_err()
+    assert (try register_extra_vendor_dlls_at(mut bad, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_extra_vendor_dlls_at(mut bad, std.u64.MAX - 16u64, 16u64)).is_err()
+    assert bad.builtin_count() == 0u64
+
+    let extra = win32_abi_core.DllRegistry.new()
+    register_extra_vendor_dlls(mut extra)
+    assert extra.builtin_count() == 52u64
+
+    let all = win32_abi_core.DllRegistry.new()
+    register_all_exports(mut all)
+    assert all.builtin_count() == 172u64
+
+    for i in 0u64..FFX_EXPORT_COUNT {
+        let va = DISPATCH_BASE + (FFX_FIRST_SLOT + i) * DISPATCH_STRIDE
+        assert (try all.resolve_name(DLL_FFX, FFX_EXPORT_NAMES[i])) is .Ok(.FnPtr(v)) && v == va
+        assert export_va_for_dll(DLL_FFX, FFX_EXPORT_NAMES[i]) == .Some(va)
+    }
+    for i in 0u64..STREAMLINE_EXPORT_COUNT {
+        let va = DISPATCH_BASE + (STREAMLINE_FIRST_SLOT + i) * DISPATCH_STRIDE
+        assert (try all.resolve_name(DLL_STREAMLINE, STREAMLINE_EXPORT_NAMES[i])) is .Ok(.FnPtr(v)) && v == va
+    }
+    for i in 0u64..NVAPI_EXPORT_COUNT {
+        let va = DISPATCH_BASE + (NVAPI_FIRST_SLOT + i) * DISPATCH_STRIDE
+        assert (try all.resolve_name(DLL_NVAPI, NVAPI_EXPORT_NAMES[i])) is .Ok(.FnPtr(v)) && v == va
+    }
+
+    // Aliases wired in `port_manifest.dll_map`
+    assert (try all.resolve_name("ffx_fsr3_x64.dll", "ffxCreateContext")) is .Ok(.FnPtr(vf))
+        && export_va_for_dll(DLL_FFX, "ffxCreateContext") == .Some(vf)
+    assert (try all.resolve_name("nvapi.dll", "nvapi_QueryInterface")) is .Ok(.FnPtr(vn))
+        && export_va_for_dll(DLL_NVAPI, "nvapi_QueryInterface") == .Some(vn)
+
+    assert vtable_slot_va(.DStorageCustomDecompressionQueue, 6u32).is_some()
+    assert vtable_slot_va(.DStorageCustomDecompressionQueue, 7u32).is_none()
+    assert vtable_slot_va(.DmlOperator, 7u32).is_some() && vtable_slot_va(.DmlOperator, 8u32).is_none()
+    assert vtable_slot_va(.DmlCompiledOperator, 8u32).is_some() && vtable_slot_va(.DmlCompiledOperator, 9u32).is_none()
+    assert vtable_slot_va(.DmlOperatorInitializer, 9u32).is_some() && vtable_slot_va(.DmlOperatorInitializer, 10u32).is_none()
+    assert vtable_slot_va(.DmlBindingTable, 12u32).is_some() && vtable_slot_va(.DmlBindingTable, 13u32).is_none()
+    assert vtable_slot_va(.DmlCommandRecorder, 8u32).is_some() && vtable_slot_va(.DmlCommandRecorder, 9u32).is_none()
+    assert vtable_slot_va(.NgxParameter, 16u32).is_some() && vtable_slot_va(.NgxParameter, 17u32).is_none()
+    assert vtable_slot_va(.SlFrameToken, 0u32).is_some() && vtable_slot_va(.SlFrameToken, 1u32).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 4. `amd_fidelityfx_loader_dx12.dll` (5 exports)
+// ---------------------------------------------------------------------------
+
+test "amd_fidelityfx_loader_dx12 query, create, configure, dispatch, and reactive mask" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let ctx_va = base + 0x10u64
+        let desc_va = base + 0x40u64
+        let cnt_va = base + 0x90u64
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_GET_VERSIONS)
+        assert guest_wr_u64(desc_va + 0x10u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert guest_wr_u64(desc_va + 0x20u64, cnt_va)
+        assert guest_wr_u64(cnt_va, 4u64)
+        assert call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        assert (guest_rd_u64(cnt_va) ?? 1u64) == 0u64
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+        st.destroy()
+        free_scratch(base, len)
+    }
+
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        MockFullUpscaler,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let ctx_va = base + 0x10u64
+        let desc_va = base + 0x100u64
+        let out_a = base + 0x300u64
+        let out_b = base + 0x320u64
+        let out_c = base + 0x340u64
+
+        // `GET_VERSIONS`
+        assert guest_zero(desc_va, 0x40u64)
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_GET_VERSIONS)
+        assert guest_wr_u64(desc_va + 0x10u64, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert guest_wr_u64(desc_va + 0x20u64, out_a)
+        assert guest_wr_u64(desc_va + 0x28u64, out_b)
+        assert guest_wr_u64(desc_va + 0x30u64, out_c)
+        assert guest_wr_u64(out_a, 2u64)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == FFX_API_RETURN_OK.to_u64()
+        assert (guest_rd_u64(out_a) ?? 0u64) == 1u64
+        assert (guest_rd_u64(out_b) ?? 0u64) == FFX_PROVIDER_VERSION_ID
+        assert guest_read_cstr_lossy(guest_rd_u64(out_c) ?? 0u64, 32u64) == .Some("3.1.4")
+
+        // Ratio, render resolution, jitter phase count & offset
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+        assert guest_wr_u32(desc_va + 0x10u64, 1u32)
+        assert guest_wr_u64(desc_va + 0x18u64, out_a)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == 0u64
+        assert ext_approx(std.f32.from_bits(guest_rd_u32(out_a) ?? 0u32), 1.5f32, 0.001f32)
+
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+        assert guest_wr_u32(desc_va + 0x10u64, 1920u32)
+        assert guest_wr_u32(desc_va + 0x14u64, 1080u32)
+        assert guest_wr_u32(desc_va + 0x18u64, 1u32)
+        assert guest_wr_u64(desc_va + 0x20u64, out_a)
+        assert guest_wr_u64(desc_va + 0x28u64, out_b)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(out_a) ?? 0u32) == 1280u32 && (guest_rd_u32(out_b) ?? 0u32) == 720u32
+
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT)
+        assert guest_wr_u32(desc_va + 0x10u64, 1280u32)
+        assert guest_wr_u32(desc_va + 0x14u64, 1920u32)
+        assert guest_wr_u64(desc_va + 0x18u64, out_a)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(out_a) ?? 0u32) == 18u32
+
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET)
+        assert guest_wr_u32(desc_va + 0x10u64, 0u32)
+        assert guest_wr_u32(desc_va + 0x14u64, 18u32)
+        assert guest_wr_u64(desc_va + 0x18u64, out_a)
+        assert guest_wr_u64(desc_va + 0x20u64, out_b)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(0, desc_va, 0, 0, 0)) == 0u64
+        assert ext_approx(std.f32.from_bits(guest_rd_u32(out_a) ?? 0u32), 0.0f32, 0.001f32)
+        assert ext_approx(std.f32.from_bits(guest_rd_u32(out_b) ?? 0u32), -0.1666667f32, 0.001f32)
+
+        // Frame generation honestly returns NO_PROVIDER; Upscale succeeds
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == FFX_API_RETURN_NO_PROVIDER.to_u64()
+
+        assert guest_zero(desc_va, 0x30u64)
+        assert guest_wr_u64(desc_va, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+        assert guest_wr_u32(desc_va + 0x10u64, FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED)
+        assert guest_wr_u32(desc_va + 0x14u64, 1280u32)
+        assert guest_wr_u32(desc_va + 0x18u64, 720u32)
+        assert guest_wr_u32(desc_va + 0x1Cu64, 1920u32)
+        assert guest_wr_u32(desc_va + 0x20u64, 1080u32)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxCreateContext", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u64(ctx_va) ?? 0u64) != 0u64
+
+        assert guest_wr_u64(desc_va, FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxQuery", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u64(desc_va + 0x10u64) ?? 0u64) == FFX_PROVIDER_VERSION_ID
+
+        assert guest_wr_u64(desc_va, FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxConfigure", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == 0u64
+
+        // Dispatch upscale (temporal)
+        assert guest_zero(desc_va, 0x1B0u64)
+        assert guest_wr_u64(desc_va, FFX_API_DISPATCH_DESC_TYPE_UPSCALE)
+        assert guest_wr_u64(desc_va + 0x10u64, 0x1111u64)
+        assert guest_wr_u64(desc_va + 0x18u64, 0x2222u64)
+        assert guest_wr_u64(desc_va + 0x48u64, 0x3333u64)
+        assert guest_wr_u64(desc_va + 0x78u64, 0x4444u64)
+        assert guest_wr_u64(desc_va + 0x138u64, 0x5555u64)
+        assert guest_wr_u32(desc_va + 0x178u64, 1280u32)
+        assert guest_wr_u32(desc_va + 0x17Cu64, 720u32)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDispatch", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == 0u64
+
+        // Dispatch reactive mask
+        assert guest_zero(desc_va, 0xC0u64)
+        assert guest_wr_u64(desc_va, FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK)
+        assert guest_wr_u64(desc_va + 0x10u64, 0x1111u64)
+        assert guest_wr_u64(desc_va + 0x78u64, 0x6666u64)
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDispatch", Win64Args.from_host_call(ctx_va, desc_va, 0, 0, 0)) == 0u64
+
+        // Destroy + double-destroy rejected
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDestroyContext", Win64Args.from_host_call(ctx_va, 0, 0, 0, 0)) == 0u64
+        assert (guest_rd_u64(ctx_va) ?? 1u64) == 0u64
+        assert ext_call_exp(mut st, DLL_FFX, "ffxDestroyContext", Win64Args.from_host_call(ctx_va, 0, 0, 0, 0)) == FFX_API_RETURN_ERROR_PARAMETER.to_u64()
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `sl.interposer.dll` (28 exports)
+// ---------------------------------------------------------------------------
+
+test "sl.interposer init, feature query, frame token, callbacks, evaluate, and D3D forwards" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
+        let st = GpuVendorState.new()
+        assert call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+        assert call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_OK)
+        assert call_exp(mut st, DLL_STREAMLINE, "CreateDXGIFactory", Win64Args.default()) == hresult_to_rax(E_NOTIMPL)
+        assert call_exp(mut st, DLL_STREAMLINE, "D3D12CreateDevice", Win64Args.default()) == hresult_to_rax(E_NOTIMPL)
+        st.destroy()
+    }
+
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        MockFullUpscaler,
+        MockD3dForward,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let out_va = base + 0x10u64
+        let str_va = base + 0x20u64
+        let pref_va = base + 0x100u64
+        let req_va = base + 0x200u64
+        let opts_va = base + 0x300u64
+        let res_in_va = base + 0x380u64
+        let res_out_va = base + 0x400u64
+        let tags_va = base + 0x480u64
+        let consts_va = base + 0x600u64
+        let rsp_va = base + 0x900u64
+
+        // Init with Vulkan -> unsupported; re-init D3D12 -> supported
+        assert guest_zero(pref_va, 0xA0u64)
+        assert guest_wr_u32(pref_va + 0x88u64, SL_RENDER_API_VULKAN)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slInit", Win64Args.from_host_call(pref_va, 2, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+        assert guest_wr_u32(pref_va + 0x88u64, SL_RENDER_API_D3D12)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slInit", Win64Args.from_host_call(pref_va, 2, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS_RR.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(9999u64, 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+
+        // Loaded flag toggle, requirements, version
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slSetFeatureLoaded", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureLoaded", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), out_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u8(out_va) ?? 1u8) == 0u8
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slSetFeatureLoaded", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 1, 0, 0, 0)) == 0u64
+
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureRequirements", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), req_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(req_va + 0x20u64) ?? 0u32) == SL_FEATURE_REQ_D3D12_SUPPORTED
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureVersion", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), req_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(req_va + 0x20u64) ?? 0u32) == 2u32 && (guest_rd_u32(req_va + 0x24u64) ?? 0u32) == 7u32
+
+        // FrameToken ring + vtable slot 0 `operator uint32_t()`
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetNewFrameToken", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+        let tok1 = guest_rd_u64(out_va) ?? 0u64
+        assert tok1 != 0u64 && ext_call_vtbl(mut st, tok1, 0u32, Win64Args.from_host_call(tok1, 0, 0, 0, 0)) == 1u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetNewFrameToken", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+        let tok2 = guest_rd_u64(out_va) ?? 0u64
+        assert ext_call_vtbl(mut st, tok2, 0u32, Win64Args.from_host_call(tok2, 0, 0, 0, 0)) == 2u64
+        assert guest_wr_u32(req_va, 77u32)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetNewFrameToken", Win64Args.from_host_call(out_va, req_va, 0, 0, 0)) == 0u64
+        let tok77 = guest_rd_u64(out_va) ?? 0u64
+        assert ext_call_vtbl(mut st, tok77, 0u32, Win64Args.from_host_call(tok77, 0, 0, 0, 0)) == 77u64
+
+        // `slSetD3DDevice`, `slUpgradeInterface`, `slGetNativeInterface`
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slSetD3DDevice", Win64Args.from_host_call(0x1000u64, 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slUpgradeInterface", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetNativeInterface", Win64Args.from_host_call(0x2000u64, out_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u64(out_va) ?? 0u64) == 0x2000u64
+
+        // `slGetFeatureFunction` + optimal settings + options + PCL marker + missing fn
+        write_cstr(str_va, "slDLSSGetOptimalSettings")
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), str_va, out_va, 0, 0)) == 0u64
+        let fn_opt = guest_rd_u64(out_va) ?? 0u64
+        assert guest_zero(opts_va, 0x40u64)
+        assert guest_wr_u32(opts_va + 0x20u64, 3u32)
+        assert guest_wr_u32(opts_va + 0x24u64, 1920u32)
+        assert guest_wr_u32(opts_va + 0x28u64, 1080u32)
+        assert ext_call_va(mut st, fn_opt, Win64Args.from_host_call(opts_va, req_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(req_va + 0x20u64) ?? 0u32) > 0u32
+
+        write_cstr(str_va, "slDLSSSetOptions")
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), str_va, out_va, 0, 0)) == 0u64
+        let fn_set = guest_rd_u64(out_va) ?? 0u64
+        assert ext_call_va(mut st, fn_set, Win64Args.from_host_call(0, opts_va, 0, 0, 0)) == 0u64
+
+        write_cstr(str_va, "slPCLSetMarker")
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), str_va, out_va, 0, 0)) == 0u64
+        let fn_pcl = guest_rd_u64(out_va) ?? 0u64
+        assert ext_call_va(mut st, fn_pcl, Win64Args.from_host_call(2, tok77, 0, 0, 0)) == 0u64
+
+        write_cstr(str_va, "slDoesNotExist")
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), str_va, out_va, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_MISSING)
+
+        // Tag input & output resources, set constants, evaluate DLSS / RR / G
+        assert guest_zero(res_in_va, 0x50u64)
+        assert guest_wr_u64(res_in_va + 0x28u64, 0xAAAAu64)
+        assert guest_wr_u32(res_in_va + 0x44u64, 1280u32)
+        assert guest_wr_u32(res_in_va + 0x48u64, 720u32)
+        assert guest_zero(res_out_va, 0x50u64)
+        assert guest_wr_u64(res_out_va + 0x28u64, 0xBBBBu64)
+        assert guest_wr_u32(res_out_va + 0x44u64, 1920u32)
+        assert guest_wr_u32(res_out_va + 0x48u64, 1080u32)
+        assert guest_zero(tags_va, 0x80u64)
+        assert guest_wr_u64(tags_va + 0x20u64, res_in_va)
+        assert guest_wr_u32(tags_va + 0x28u64, SL_BUF_SCALING_INPUT_COLOR)
+        assert guest_wr_u64(tags_va + 0x60u64, res_out_va)
+        assert guest_wr_u32(tags_va + 0x68u64, SL_BUF_SCALING_OUTPUT_COLOR)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slSetTag", Win64Args.from_host_call(0, tags_va, 2, 0x1000u64, 0)) == 0u64
+        assert guest_zero(consts_va, 0x1D0u64)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slSetConstants", Win64Args.from_host_call(consts_va, tok77, 0, 0, 0)) == 0u64
+        assert guest_wr_u64(rsp_va + 0x20u64, 0x9000u64)
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slAllocateResources", Win64Args.from_host_call(0x9000u64, SL_FEATURE_DLSS.to_u64(), 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), tok77, 0, 0, rsp_va)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS_RR.to_u64(), tok77, 0, 0, rsp_va)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), tok77, 0, 0, rsp_va)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slFreeResources", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slShutdown", Win64Args.default()) == 0u64
+
+        // All 11 D3D12/DXGI forward exports
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12CreateDevice", Win64Args.from_host_call(0, 0, 0, out_va, 0)) == hresult_to_rax(S_OK)
+        assert (guest_rd_u64(out_va) ?? 0u64) == MOCK_D3D12_DEV_VA
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "CreateDXGIFactory", Win64Args.default()) == 0x111u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "CreateDXGIFactory1", Win64Args.default()) == 0x111u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "CreateDXGIFactory2", Win64Args.default()) == 0x111u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "DXGIGetDebugInterface1", Win64Args.default()) == 0x111u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12GetDebugInterface", Win64Args.default()) == 0x222u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12SerializeRootSignature", Win64Args.default()) == 0x222u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12SerializeVersionedRootSignature", Win64Args.default()) == 0x222u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12CreateRootSignatureDeserializer", Win64Args.default()) == 0x222u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12CreateVersionedRootSignatureDeserializer", Win64Args.default()) == 0x222u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "D3D12EnableExperimentalFeatures", Win64Args.default()) == 0x222u64
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `nvngx_dlss`, `libxess`, `libxess_dx11`, and `amd_ags_x64` via hooks
+// ---------------------------------------------------------------------------
+
+test "NGX parameter vtable, DLSS, XeSS DX12/DX11, and AMD AGS via mock hooks" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        MockFullUpscaler,
+        MockD3dForward,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let out_va = base + 0x10u64
+        let out2_va = base + 0x20u64
+        let key_va = base + 0x40u64
+        let val_va = base + 0x100u64
+        let buf_va = base + 0x200u64
+        let ret_va = base + 0x300u64
+        let gpu_va = base + 0x380u64
+
+        // NGX: Init + GetCapabilityParameters + AllocateParameters + 17-slot vtable
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init", Win64Args.from_host_call(1, 0, 0xD000u64, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_GetCapabilityParameters", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 1u64
+        let cap = guest_rd_u64(out_va) ?? 0u64
+        write_cstr(key_va, "DLSS.GetOptimalSettingsCallback")
+        assert ext_call_vtbl(mut st, cap, 8u32, Win64Args.from_host_call(cap, key_va, val_va, 0, 0)) == 1u64
+        let cb_va = guest_rd_u64(val_va) ?? 0u64
+        assert cb_va != 0u64
+
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_AllocateParameters", Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 1u64
+        let p = guest_rd_u64(out_va) ?? 0u64
+        // ptr (0->8), int (3->11), uint (4->12), double (5->13), float (6->14), ull (7->15), Reset (16)
+        write_cstr(key_va, "Color")
+        let _ = ext_call_vtbl(mut st, p, 0u32, Win64Args.from_host_call(p, key_va, 0x1010u64, 0, 0))
+        assert ext_call_vtbl(mut st, p, 8u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert (guest_rd_u64(val_va) ?? 0u64) == 0x1010u64
+        write_cstr(key_va, "NegInt")
+        let _ = ext_call_vtbl(mut st, p, 3u32, Win64Args.from_host_call(p, key_va, (-7i32).cast_unsigned().to_u64(), 0, 0))
+        assert ext_call_vtbl(mut st, p, 11u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert (guest_rd_u32(val_va) ?? 0u32).cast_signed() == -7i32
+        write_cstr(key_va, "Dbl")
+        let dargs = Win64Args { rcx: p, rdx: key_va, r8: 0, r9: 0, rsp: 0, xmm0: 0, xmm1: 0, xmm2: std.f64.to_bits(2.5f64), xmm3: 0 }
+        let _ = ext_call_vtbl(mut st, p, 5u32, dargs)
+        assert ext_call_vtbl(mut st, p, 13u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert std.f64.from_bits(guest_rd_u64(val_va) ?? 0u64) == 2.5f64
+        write_cstr(key_va, "Flt")
+        let fargs = Win64Args { rcx: p, rdx: key_va, r8: 0, r9: 0, rsp: 0, xmm0: 0, xmm1: 0, xmm2: std.f32.to_bits(0.25f32).to_u64(), xmm3: 0 }
+        let _ = ext_call_vtbl(mut st, p, 6u32, fargs)
+        assert ext_call_vtbl(mut st, p, 14u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert ext_approx(std.f32.from_bits(guest_rd_u32(val_va) ?? 0u32), 0.25f32, 0.0001f32)
+        write_cstr(key_va, "Ull")
+        let _ = ext_call_vtbl(mut st, p, 7u32, Win64Args.from_host_call(p, key_va, 0x1122_3344_5566_7788u64, 0, 0))
+        assert ext_call_vtbl(mut st, p, 15u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert (guest_rd_u64(val_va) ?? 0u64) == 0x1122_3344_5566_7788u64
+        let _ = ext_call_vtbl(mut st, p, 16u32, Win64Args.from_host_call(p, 0, 0, 0, 0))
+        assert ext_call_vtbl(mut st, p, 15u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_FOUND)
+
+        // Optimal settings callback + CreateFeature + EvaluateFeature + ReleaseFeature
+        write_cstr(key_va, "Width"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 1920, 0, 0))
+        write_cstr(key_va, "Height"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 1080, 0, 0))
+        write_cstr(key_va, "PerfQualityValue"); let _ = ext_call_vtbl(mut st, p, 3u32, Win64Args.from_host_call(p, key_va, 2, 0, 0))
+        assert ext_call_va(mut st, cb_va, Win64Args.from_host_call(p, 0, 0, 0, 0)) == 1u64
+        write_cstr(key_va, "OutWidth")
+        assert ext_call_vtbl(mut st, p, 12u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert (guest_rd_u32(val_va) ?? 0u32) == 1280u32
+        write_cstr(key_va, "DLSS.JitterPhaseCount")
+        assert ext_call_vtbl(mut st, p, 11u32, Win64Args.from_host_call(p, key_va, val_va, 0, 0)) == 1u64
+        assert (guest_rd_u32(val_va) ?? 0u32) == 18u32
+
+        write_cstr(key_va, "Width"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 1280, 0, 0))
+        write_cstr(key_va, "Height"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 720, 0, 0))
+        write_cstr(key_va, "OutWidth"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 1920, 0, 0))
+        write_cstr(key_va, "OutHeight"); let _ = ext_call_vtbl(mut st, p, 4u32, Win64Args.from_host_call(p, key_va, 1080, 0, 0))
+        write_cstr(key_va, "Color"); let _ = ext_call_vtbl(mut st, p, 1u32, Win64Args.from_host_call(p, key_va, 0xAAAAu64, 0, 0))
+        write_cstr(key_va, "Output"); let _ = ext_call_vtbl(mut st, p, 2u32, Win64Args.from_host_call(p, key_va, 0xBBBBu64, 0, 0))
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x9000u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), p, out_va, 0)) == 1u64
+        let feat = guest_rd_u64(out_va) ?? 0u64
+        assert feat != 0u64
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x9000u64, feat, p, 0, 0)) == 1u64
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(feat, 0, 0, 0, 0)) == 1u64
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_DestroyParameters", Win64Args.from_host_call(p, 0, 0, 0, 0)) == 1u64
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_DestroyParameters", Win64Args.from_host_call(cap, 0, 0, 0, 0)) == 1u64
+        assert ext_call_exp(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Shutdown", Win64Args.default()) == 1u64
+
+        // XeSS DX12 & DX11
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12CreateContext", Win64Args.from_host_call(0xD000u64, out_va, 0, 0, 0)) == 0u64
+        let x12 = guest_rd_u64(out_va) ?? 0u64
+        assert guest_zero(buf_va, XESS_D3D12_INIT_PARAMS_SIZE)
+        assert guest_wr_u32(buf_va + 0u64, 1920u32)
+        assert guest_wr_u32(buf_va + 4u64, 1080u32)
+        assert guest_wr_u32(buf_va + 8u64, XESS_QUALITY_SETTING_QUALITY)
+        assert guest_wr_u32(buf_va + 12u64, XESS_INIT_FLAG_INVERTED_DEPTH)
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Init", Win64Args.from_host_call(x12, buf_va, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12GetInitParams", Win64Args.from_host_call(x12, ret_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(ret_va + 0u64) ?? 0u32) == 1920u32 && (guest_rd_u32(ret_va + 4u64) ?? 0u32) == 1080u32
+        let jargs = Win64Args {
+            rcx: x12, rdx: 0, r8: 0, r9: 0, rsp: 0,
+            xmm0: 0, xmm1: std.f32.to_bits(-1.0f32).to_u64(), xmm2: std.f32.to_bits(1.0f32).to_u64(), xmm3: 0,
+        }
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessSetJitterScale", jargs) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessGetJitterScale", Win64Args.from_host_call(x12, val_va, val_va + 4u64, 0, 0)) == 0u64
+        assert ext_approx(std.f32.from_bits(guest_rd_u32(val_va) ?? 0u32), -1.0f32, 0.001f32)
+        assert guest_zero(buf_va, 0x50u64)
+        assert guest_wr_u64(buf_va + 0x00u64, 0x1111u64)
+        assert guest_wr_u64(buf_va + 0x28u64, 0x2222u64)
+        assert guest_wr_u32(buf_va + 0x40u64, 1129u32)
+        assert guest_wr_u32(buf_va + 0x44u64, 635u32)
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessD3D12Execute", Win64Args.from_host_call(x12, 0x9000u64, buf_va, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS, "xessDestroyContext", Win64Args.from_host_call(x12, 0, 0, 0, 0)) == 0u64
+
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "xessD3D11CreateContext", Win64Args.from_host_call(0xD001u64, out_va, 0, 0, 0)) == 0u64
+        let x11 = guest_rd_u64(out_va) ?? 0u64
+        assert guest_zero(ret_va, XESS_D3D11_INIT_PARAMS_SIZE)
+        assert guest_wr_u32(ret_va + 0u64, 1920u32)
+        assert guest_wr_u32(ret_va + 4u64, 1080u32)
+        assert guest_wr_u32(ret_va + 8u64, XESS_QUALITY_SETTING_QUALITY)
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "xessD3D11Init", Win64Args.from_host_call(x11, ret_va, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "xessD3D11Execute", Win64Args.from_host_call(x11, buf_va, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "xessDestroyContext", Win64Args.from_host_call(x11, 0, 0, 0, 0)) == 0u64
+
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "INTC_D3D11_XessCreateContext", Win64Args.from_host_call(0xD002u64, out_va, 0, 0, 0)) == 0u64
+        let ix11 = guest_rd_u64(out_va) ?? 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "INTC_D3D11_XessInit", Win64Args.from_host_call(1u64, ix11, ret_va, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "INTC_D3D11_XessExecute", Win64Args.from_host_call(1u64, ix11, buf_va, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_LIBXESS_DX11, "INTC_D3D11_XessDestroyContext", Win64Args.from_host_call(1u64, ix11, 0, 0, 0)) == 0u64
+
+        // AMD AGS
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsInitialize", Win64Args.from_host_call(AGS_VERSION_NUMBER.cast_unsigned().to_u64(), 0, out_va, gpu_va, 0)) == 0u64
+        let ags = guest_rd_u64(out_va) ?? 0u64
+        assert ags != 0u64
+        assert (guest_rd_u32(gpu_va + 0x10u64) ?? 0u32) == 1u32
+        let dev_info = guest_rd_u64(gpu_va + 0x18u64) ?? 0u64
+        assert guest_read_cstr_lossy(guest_rd_u64(dev_info) ?? 0u64, 64u64) == .Some("Apple M4 Max Test")
+        assert (guest_rd_u32(dev_info + 0x08u64) ?? 99u32) == AGS_ASIC_FAMILY_UNKNOWN
+        assert (guest_rd_u32(dev_info + 0x0Cu64) ?? 0u32) == 3u32
+        assert (guest_rd_u32(dev_info + 0x48u64) ?? 0u32) == 2u32
+        assert (guest_rd_u32(dev_info + 0x70u64) ?? 0u32).cast_signed() == -1i32
+
+        assert guest_zero(buf_va, 0x30u64)
+        assert guest_wr_u32(buf_va + 0x18u64, 0xC100u32)
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsDriverExtensionsDX12_CreateDevice", Win64Args.from_host_call(ags, buf_va, 0, ret_va, 0)) == 0u64
+        assert (guest_rd_u64(ret_va) ?? 0u64) == MOCK_D3D12_DEV_VA
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsDriverExtensionsDX12_DestroyDevice", Win64Args.from_host_call(ags, MOCK_D3D12_DEV_VA, out2_va, 0, 0)) == 0u64
+        assert (guest_rd_u32(out2_va) ?? 9u32) == 0u32
+
+        assert guest_zero(buf_va, 0x30u64)
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsDriverExtensionsDX11_CreateDevice", Win64Args.from_host_call(ags, buf_va, 0, ret_va, 0)) == 0u64
+        assert (guest_rd_u64(ret_va) ?? 0u64) == MOCK_D3D11_DEV_VA
+        assert (guest_rd_u64(ret_va + 0x08u64) ?? 0u64) == MOCK_D3D11_CTX_VA
+        assert ags_dx11_destroy_device_with_hook(st, ags, MOCK_D3D11_DEV_VA, out2_va, MOCK_D3D11_CTX_VA, val_va) == AGS_SUCCESS
+        assert (guest_rd_u32(out2_va) ?? 9u32) == 0u32 && (guest_rd_u32(val_va) ?? 9u32) == 1u32
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsDeInitialize", Win64Args.from_host_call(ags, 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_AMD_AGS, "agsDeInitialize", Win64Args.from_host_call(ags, 0, 0, 0, 0)) == i32_to_rax(AGS_INVALID_ARGS)
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `nvapi64.dll` (19 exports + `nvapi_QueryInterface`)
+// ---------------------------------------------------------------------------
+
+test "nvapi64 disabled honesty, enabled QueryInterface, GPU info, and Reflex markers" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
+        let .Ok((base, len)) = try alloc_scratch(1u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        assert call_exp(mut st, DLL_NVAPI, "NvAPI_Initialize", Win64Args.default()) == i32_to_rax(NVAPI_NVIDIA_DEVICE_NOT_FOUND)
+        assert call_exp(mut st, DLL_NVAPI, "NvAPI_EnumPhysicalGPUs", Win64Args.from_host_call(base + 0x10u64, base + 0x20u64, 0, 0, 0)) == i32_to_rax(NVAPI_NVIDIA_DEVICE_NOT_FOUND)
+        assert call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_ENUM_PHYSICAL_GPUS.to_u64(), 0, 0, 0, 0)) == 0u64
+        let init_va = call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_INITIALIZE.to_u64(), 0, 0, 0, 0))
+        assert init_va != 0u64 && dispatch_va(mut st, init_va, Win64Args.default()) == .Some(i32_to_rax(NVAPI_NVIDIA_DEVICE_NOT_FOUND))
+        assert call_exp(mut st, DLL_NVAPI, "nvapi_Direct_GetMethod", Win64Args.default()) == 0u64
+        assert call_exp(mut st, DLL_NVAPI, "NvAPI_GetErrorMessage", Win64Args.from_host_call(NVAPI_NO_IMPLEMENTATION.cast_unsigned().to_u64(), base + 0x40u64, 0, 0, 0)) == 0u64
+        assert guest_read_cstr_lossy(base + 0x40u64, 64u64) == .Some("NVAPI_NO_IMPLEMENTATION")
+        st.destroy()
+        free_scratch(base, len)
+    }
+
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        UpscalerBackendHook.Unsupported,
+        MockD3dForward,
+        DmlBufferHook.Unsupported,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(6u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let out_va = base + 0x10u64
+        let cnt_va = base + 0x20u64
+        let str_va = base + 0x40u64
+        let mem_va = base + 0x100u64
+        let slp_va = base + 0x200u64
+        let luid_va = base + 0x300u64
+        let lg_va = base + 0x320u64
+        let lat_va = base + 0x1000u64
+
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_Initialize", Win64Args.default()) == 0u64
+        assert ext_call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(0xDEAD_BEEFu64, 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_EnumPhysicalGPUs", Win64Args.from_host_call(out_va, cnt_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(cnt_va) ?? 0u32) == 1u32
+        let gpu = guest_rd_u64(out_va) ?? 0u64
+        assert gpu == NVAPI_PHYS_GPU_HANDLE
+
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_GPU_GetFullName", Win64Args.from_host_call(gpu, str_va, 0, 0, 0)) == 0u64
+        assert guest_read_cstr_lossy(str_va, 64u64) == .Some("Apple M4 Max Test")
+
+        // Memory info V1, V2, V3, and bad version
+        assert guest_wr_u32(mem_va, 0x9999u32)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_GPU_GetMemoryInfo", Win64Args.from_host_call(gpu, mem_va, 0, 0, 0)) == i32_to_rax(NVAPI_INCOMPATIBLE_STRUCT_VERSION)
+        assert guest_wr_u32(mem_va, (3u32 << 16) | 32u32)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_GPU_GetMemoryInfo", Win64Args.from_host_call(gpu, mem_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(mem_va + 4u64) ?? 0u32) == 32u32 * 1024u32 * 1024u32
+        assert (guest_rd_u32(mem_va + 16u64) ?? 0u32) == 16u32 * 1024u32 * 1024u32
+
+        // Driver/branch version & LUID via `GPU_GetLogicalGpuInfo`
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_SYS_GetDriverAndBranchVersion", Win64Args.from_host_call(cnt_va, str_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(cnt_va) ?? 0u32) == 57216u32
+        assert guest_read_cstr_lossy(str_va, 64u64) == .Some("r572_test")
+        let qi_lfromp = ext_call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_GET_LOGICAL_GPU_FROM_PHYSICAL_GPU.to_u64(), 0, 0, 0, 0))
+        let qi_linfo = ext_call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_GPU_GET_LOGICAL_GPU_INFO.to_u64(), 0, 0, 0, 0))
+        assert ext_call_va(mut st, qi_lfromp, Win64Args.from_host_call(gpu, out_va, 0, 0, 0)) == 0u64
+        let lgpu = guest_rd_u64(out_va) ?? 0u64
+        assert guest_zero(lg_va, 0x30u64)
+        assert guest_wr_u64(lg_va + 8u64, luid_va)
+        assert ext_call_va(mut st, qi_linfo, Win64Args.from_host_call(lgpu, lg_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u64(luid_va) ?? 0u64) == MOCK_ADAPTER_LUID
+
+        // Shader extension opcode -> false; DXR caps -> zeroed
+        assert guest_wr_u8(out_va, 1u8)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D12_IsNvShaderExtnOpCodeSupported", Win64Args.from_host_call(0x1000, 1, out_va, 0, 0)) == 0u64
+        assert (guest_rd_u8(out_va) ?? 1u8) == 0u8
+        assert guest_wr_u32(out_va, 0xFFFFu32)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D12_GetRaytracingCaps", Win64Args.from_host_call(0x1000, 0, out_va, 4, 0)) == 0u64
+        assert (guest_rd_u32(out_va) ?? 1u32) == 0u32
+
+        // Reflex sleep/status/latency/markers
+        assert guest_zero(slp_va, 0xA0u64)
+        assert guest_wr_u8(slp_va + 4u64, 1u8)
+        assert guest_wr_u32(slp_va + 8u64, 8333u32)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D_SetSleepMode", Win64Args.from_host_call(0x1000, slp_va, 0, 0, 0)) == 0u64
+        assert st.nvapi_low_latency_mode()
+        let qi_ss = ext_call_exp(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_D3D_GET_SLEEP_STATUS.to_u64(), 0, 0, 0, 0))
+        assert guest_wr_u32(slp_va, (1u32 << 16) | 136u32)
+        assert ext_call_va(mut st, qi_ss, Win64Args.from_host_call(0x1000, slp_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u8(slp_va + 4u64) ?? 0u8) == 1u8 && (guest_rd_u32(slp_va + 8u64) ?? 0u32) == 8333u32
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D_Sleep", Win64Args.from_host_call(0x1000, 0, 0, 0, 0)) == 0u64
+        assert st.nvapi_sleep_count() == 1u64
+        assert guest_wr_u64(slp_va + 8u64, 42u64)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D_SetLatencyMarker", Win64Args.from_host_call(0x1000, slp_va, 0, 0, 0)) == 0u64
+        assert st.nvapi_last_marker_frame() == 42u64
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D12_SetAsyncFrameMarker", Win64Args.from_host_call(0x1000, slp_va, 0, 0, 0)) == 0u64
+        assert guest_wr_u32(lat_va, (1u32 << 16) | 15_400u32)
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_D3D_GetLatency", Win64Args.from_host_call(0x1000, lat_va, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_NVAPI, "NvAPI_Unload", Win64Args.default()) == 0u64
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. DirectML child COM interfaces & all 23 core operators
+// ---------------------------------------------------------------------------
+
+priv fn ext_write_tensor_desc(
+    td_va: u64,
+    btd_va: u64,
+    sizes_va: u64,
+    dt: u32,
+    sizes: [u32],
+    elem_bytes: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let total = elem_bytes
+    for i in 0u64..sizes.len() {
+        assert guest_wr_u32(sizes_va + i * 4u64, sizes[i])
+        total = total * sizes[i].to_u64()
+    }
+    let aligned = (total + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    assert guest_zero(btd_va, 0x38u64)
+    assert guest_wr_u32(btd_va + 0x00u64, dt)
+    assert guest_wr_u32(btd_va + 0x08u64, sizes.len().to_u32())
+    assert guest_wr_u64(btd_va + 0x10u64, sizes_va)
+    assert guest_wr_u64(btd_va + 0x20u64, aligned)
+    assert guest_wr_u32(td_va + 0u64, DML_TENSOR_TYPE_BUFFER)
+    assert guest_wr_u64(td_va + 8u64, btd_va)
+}
+
+priv fn ext_write_f32s(va: u64, vals: [f32]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        assert guest_wr_u32(va + i * 4u64, std.f32.to_bits(vals[i]))
+    }
+}
+
+priv fn ext_read_f32(va: u64, idx: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(guest_rd_u32(va + idx * 4u64) ?? 0u32)
+}
+
+priv fn ext_dml_exec_desc(
+    mut st: GpuVendorState,
+    dev: u64,
+    rec: u64,
+    bt: u64,
+    work_va: u64,
+    op_desc_va: u64,
+    in_bufs: [u64],
+    in_sizes: [u64],
+    out_buf: u64,
+    out_size: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    let iid_va = work_va
+    let out_va = work_va + 0x10u64
+    let props_va = work_va + 0x20u64
+    let rsp_va = work_va + 0x40u64
+    let bb_va = work_va + 0x100u64
+    let bd_va = work_va + 0x200u64
+
+    assert guest_write_guid(iid_va, IID_IDML_OPERATOR)
+    assert ext_call_vtbl(mut st, dev, 8u32, Win64Args.from_host_call(dev, op_desc_va, iid_va, out_va, 0)) == hresult_to_rax(S_OK)
+    let op = guest_rd_u64(out_va) ?? 0u64
+    assert guest_write_guid(iid_va, IID_IDML_COMPILED_OPERATOR)
+    assert guest_wr_u64(rsp_va + 0x20u64, out_va)
+    assert ext_call_vtbl(mut st, dev, 9u32, Win64Args.from_host_call(dev, op, 0, iid_va, rsp_va)) == hresult_to_rax(S_OK)
+    let comp = guest_rd_u64(out_va) ?? 0u64
+
+    // Win64 hidden sret `GetBindingProperties` (slot 8) returns `props_va`
+    assert ext_call_vtbl(mut st, comp, 8u32, Win64Args.from_host_call(comp, props_va, 0, 0, 0)) == props_va
+    assert (guest_rd_u32(props_va) ?? 0u32) == (in_bufs.len() + 1u64).to_u32()
+
+    for i in 0u64..in_bufs.len() {
+        let bb = bb_va + i * 24u64
+        let bd = bd_va + i * 16u64
+        assert guest_wr_u64(bb + 0u64, in_bufs[i])
+        assert guest_wr_u64(bb + 8u64, 0u64)
+        assert guest_wr_u64(bb + 16u64, in_sizes[i])
+        assert guest_wr_u32(bd + 0u64, DML_BINDING_TYPE_BUFFER)
+        assert guest_wr_u64(bd + 8u64, bb)
+    }
+    let obb = bb_va + in_bufs.len() * 24u64
+    let obd = bd_va + in_bufs.len() * 16u64
+    assert guest_wr_u64(obb + 0u64, out_buf)
+    assert guest_wr_u64(obb + 8u64, 0u64)
+    assert guest_wr_u64(obb + 16u64, out_size)
+    assert guest_wr_u32(obd + 0u64, DML_BINDING_TYPE_BUFFER)
+    assert guest_wr_u64(obd + 8u64, obb)
+
+    let _ = ext_call_vtbl(mut st, bt, 8u32, Win64Args.from_host_call(bt, in_bufs.len(), bd_va, 0, 0))
+    let _ = ext_call_vtbl(mut st, bt, 9u32, Win64Args.from_host_call(bt, 1u64, obd, 0, 0))
+    let _ = ext_call_vtbl(mut st, rec, 8u32, Win64Args.from_host_call(rec, 0x9000u64, comp, bt, 0))
+    let hr = st.dml_last_dispatch_hr()
+    let _ = ext_call_vtbl(mut st, comp, 2u32, Win64Args.from_host_call(comp, 0, 0, 0, 0))
+    let _ = ext_call_vtbl(mut st, op, 2u32, Win64Args.from_host_call(op, 0, 0, 0, 0))
+    hr
+}
+
+test "DirectML executes all 23 core operators, broadcasting, CAST, GEMM, and respects Unsupported" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.MemFs,
+        DStorageGpuCopyHook.Unsupported,
+        DStorageCodecHook.Unsupported,
+        DStorageSyncHook.Unsupported,
+        UpscalerBackendHook.Unsupported,
+        D3dForwardHook.Unsupported,
+        DmlBufferHook.GuestMem,
+    } {
+        let .Ok((base, len)) = try alloc_scratch(4u64) else { assert false; return }
+        let st = GpuVendorState.new()
+        let iid_va = base + 0x10u64
+        let out_va = base + 0x20u64
+        let desc_va = base + 0x40u64
+        let inner_va = base + 0x60u64
+        let sb_va = base + 0xC0u64
+        let fa_va = base + 0xD0u64
+        let td0 = base + 0x100u64; let btd0 = base + 0x120u64; let sz0 = base + 0x160u64
+        let td1 = base + 0x180u64; let btd1 = base + 0x1A0u64; let sz1 = base + 0x1E0u64
+        let td2 = base + 0x200u64; let btd2 = base + 0x220u64; let sz2 = base + 0x260u64
+        let td3 = base + 0x280u64; let btd3 = base + 0x2A0u64; let sz3 = base + 0x2E0u64
+        let work_va = base + 0x400u64
+        let buf_a = base + 0x800u64
+        let buf_b = base + 0x900u64
+        let buf_c = base + 0xA00u64
+        let buf_o = base + 0xB00u64
+        let rsp_va = base + 0xC00u64
+
+        assert guest_write_guid(iid_va, IID_IDML_DEVICE)
+        assert ext_call_exp(mut st, DLL_DIRECTML, "DMLCreateDevice", Win64Args.from_host_call(0x1000, 0, iid_va, out_va, 0)) == 0u64
+        let dev = guest_rd_u64(out_va) ?? 0u64
+        assert guest_write_guid(iid_va, IID_IDML_COMMAND_RECORDER)
+        assert ext_call_vtbl(mut st, dev, 11u32, Win64Args.from_host_call(dev, iid_va, out_va, 0, 0)) == 0u64
+        let rec = guest_rd_u64(out_va) ?? 0u64
+        assert guest_write_guid(iid_va, IID_IDML_BINDING_TABLE)
+        assert ext_call_vtbl(mut st, dev, 12u32, Win64Args.from_host_call(dev, 0, iid_va, out_va, 0)) == 0u64
+        let bt = guest_rd_u64(out_va) ?? 0u64
+        // `CreateOperatorInitializer` + `GetDevice` + `RecordDispatch`
+        assert guest_write_guid(iid_va, IID_IDML_OPERATOR_INITIALIZER)
+        assert guest_wr_u64(rsp_va + 0x20u64, out_va)
+        assert ext_call_vtbl(mut st, dev, 10u32, Win64Args.from_host_call(dev, 0, 0, iid_va, rsp_va)) == 0u64
+        let initer = guest_rd_u64(out_va) ?? 0u64
+        assert guest_write_guid(iid_va, IID_IDML_DEVICE)
+        assert ext_call_vtbl(mut st, initer, 7u32, Win64Args.from_host_call(initer, iid_va, out_va, 0, 0)) == 0u64
+        assert (guest_rd_u64(out_va) ?? 0u64) == dev
+        let _ = ext_call_vtbl(mut st, rec, 8u32, Win64Args.from_host_call(rec, 0x9000u64, initer, bt, 0))
+        assert st.dml_last_dispatch_hr() == S_OK
+
+        // ADD with `[2, 3] + [1, 3]` broadcasting
+        ext_write_tensor_desc(td0, btd0, sz0, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32, 3u32], 4u64)
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_FLOAT32, [1u32, 3u32], 4u64)
+        ext_write_tensor_desc(td2, btd2, sz2, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32, 3u32], 4u64)
+        ext_write_f32s(buf_a, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+        ext_write_f32s(buf_b, [10.0f32, 20.0f32, 30.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_ADD)
+        assert guest_wr_u64(desc_va + 8u64, inner_va)
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert guest_wr_u64(inner_va + 16u64, td2)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a, buf_b], [24u64, 12u64], buf_o, 24u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 11.0f32, 0.001f32)
+        assert ext_approx(ext_read_f32(buf_o, 5), 36.0f32, 0.001f32)
+
+        // Binary ops: SUB, MUL, DIV, MAX, MIN, POW (+ ScaleBias)
+        ext_write_tensor_desc(td0, btd0, sz0, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32], 4u64)
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32], 4u64)
+        ext_write_tensor_desc(td2, btd2, sz2, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32], 4u64)
+        ext_write_f32s(buf_a, [9.0f32, 2.0f32])
+        ext_write_f32s(buf_b, [3.0f32, 4.0f32])
+        let bin_ops: [(u32, f32, f32); 6] = [
+            (DML_OPERATOR_ELEMENT_WISE_SUBTRACT, 6.0f32, -2.0f32)
+            (DML_OPERATOR_ELEMENT_WISE_MULTIPLY, 27.0f32, 8.0f32)
+            (DML_OPERATOR_ELEMENT_WISE_DIVIDE, 3.0f32, 0.5f32)
+            (DML_OPERATOR_ELEMENT_WISE_MAX, 9.0f32, 4.0f32)
+            (DML_OPERATOR_ELEMENT_WISE_MIN, 3.0f32, 2.0f32)
+            (DML_OPERATOR_ELEMENT_WISE_POW, 729.0f32, 16.0f32)
+        ]
+        assert guest_wr_u64(inner_va + 24u64, 0u64)
+        for i in 0u64..6u64 {
+            assert guest_wr_u32(desc_va, bin_ops[i].0)
+            assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a, buf_b], [8u64, 8u64], buf_o, 8u64) == S_OK
+            assert ext_approx(ext_read_f32(buf_o, 0), bin_ops[i].1, 0.01f32)
+            assert ext_approx(ext_read_f32(buf_o, 1), bin_ops[i].2, 0.01f32)
+        }
+
+        // Unary ops: IDENTITY (with ScaleBias 2x + 1), ABS, NEGATE, EXP, LOG, SQRT, CLIP, SIGN
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert guest_wr_u32(sb_va + 0u64, std.f32.to_bits(2.0f32))
+        assert guest_wr_u32(sb_va + 4u64, std.f32.to_bits(1.0f32))
+        ext_write_f32s(buf_a, [-4.0f32, 3.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_IDENTITY)
+        assert guest_wr_u64(inner_va + 16u64, sb_va)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -7.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 7.0f32, 0.001f32)
+
+        assert guest_wr_u64(inner_va + 16u64, 0u64)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_ABS)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 4.0f32, 0.001f32)
+
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_NEGATE)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 4.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), -3.0f32, 0.001f32)
+
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_SIGN)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -1.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 1.0f32, 0.001f32)
+
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_CLIP)
+        assert guest_wr_u32(inner_va + 24u64, std.f32.to_bits(-1.0f32))
+        assert guest_wr_u32(inner_va + 28u64, std.f32.to_bits(2.0f32))
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -1.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 2.0f32, 0.001f32)
+
+        ext_write_f32s(buf_a, [0.0f32, 1.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_EXP)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 1.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 2.71828f32, 0.001f32)
+
+        ext_write_f32s(buf_a, [1.0f32, 9.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_LOG)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.0f32, 0.001f32)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ELEMENT_WISE_SQRT)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 1), 3.0f32, 0.001f32)
+
+        // Activations: RELU, LEAKY_RELU, SIGMOID, TANH, SOFTMAX, GELU
+        ext_write_f32s(buf_a, [-2.0f32, 2.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_RELU)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 2.0f32, 0.001f32)
+
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_LEAKY_RELU)
+        assert guest_wr_u32(inner_va + 16u64, std.f32.to_bits(0.1f32))
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -0.2f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 2.0f32, 0.001f32)
+
+        ext_write_f32s(buf_a, [0.0f32, 1.0f32])
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_SIGMOID)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.5f32, 0.001f32)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_TANH)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 0.76159f32, 0.001f32)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_SOFTMAX)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0) + ext_read_f32(buf_o, 1), 1.0f32, 0.001f32)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_ACTIVATION_GELU)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 0.84134f32, 0.002f32)
+
+        // CAST: F32 -> F16 -> F32 and F32 -> INT8 -> F32 and F32 -> INT16 -> F32
+        ext_write_f32s(buf_a, [-1.5f32, 3.25f32])
+        ext_write_tensor_desc(td0, btd0, sz0, DML_TENSOR_DATA_TYPE_FLOAT32, [2u32], 4u64)
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_FLOAT16, [2u32], 2u64)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_CAST)
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_b, 4u64) == S_OK
+        assert guest_wr_u64(inner_va + 0u64, td1)
+        assert guest_wr_u64(inner_va + 8u64, td0)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_b], [4u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -1.5f32, 0.01f32) && ext_approx(ext_read_f32(buf_o, 1), 3.25f32, 0.01f32)
+
+        ext_write_f32s(buf_a, [-120.0f32, 42.0f32])
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_INT8, [2u32], 1u64)
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_b, 4u64) == S_OK
+        assert guest_wr_u64(inner_va + 0u64, td1)
+        assert guest_wr_u64(inner_va + 8u64, td0)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_b], [4u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -120.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 42.0f32, 0.001f32)
+
+        ext_write_f32s(buf_a, [-3000.0f32, 1234.0f32])
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_INT16, [2u32], 2u64)
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a], [8u64], buf_b, 4u64) == S_OK
+        assert guest_wr_u64(inner_va + 0u64, td1)
+        assert guest_wr_u64(inner_va + 8u64, td0)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_b], [4u64], buf_o, 8u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), -3000.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 1), 1234.0f32, 0.001f32)
+
+        // GEMM: `alpha * A^T * B + beta * C` with fused ReLU on `[1, 2, 2]`
+        // A = [[1, 3], [2, 4]] -> A^T = [[1, 2], [3, 4]], B = [[1, -1], [0, 2]]
+        // A^T * B = [[1, 3], [3, 5]]; alpha=2, beta=1, C=[[-5, 0], [-1, -12]] -> ReLU([[-3, 6], [5, -2]]) = [[0, 6], [5, 0]]
+        ext_write_tensor_desc(td0, btd0, sz0, DML_TENSOR_DATA_TYPE_FLOAT32, [1u32, 2u32, 2u32], 4u64)
+        ext_write_tensor_desc(td1, btd1, sz1, DML_TENSOR_DATA_TYPE_FLOAT32, [1u32, 2u32, 2u32], 4u64)
+        ext_write_tensor_desc(td2, btd2, sz2, DML_TENSOR_DATA_TYPE_FLOAT32, [1u32, 2u32, 2u32], 4u64)
+        ext_write_tensor_desc(td3, btd3, sz3, DML_TENSOR_DATA_TYPE_FLOAT32, [1u32, 2u32, 2u32], 4u64)
+        ext_write_f32s(buf_a, [1.0f32, 3.0f32, 2.0f32, 4.0f32])
+        ext_write_f32s(buf_b, [1.0f32, -1.0f32, 0.0f32, 2.0f32])
+        ext_write_f32s(buf_c, [-5.0f32, 0.0f32, -1.0f32, -12.0f32])
+        assert guest_wr_u32(fa_va, DML_OPERATOR_ACTIVATION_RELU)
+        assert guest_wr_u64(fa_va + 8u64, 0u64)
+        assert guest_wr_u32(desc_va, DML_OPERATOR_GEMM)
+        assert guest_wr_u64(inner_va + 0u64, td0)
+        assert guest_wr_u64(inner_va + 8u64, td1)
+        assert guest_wr_u64(inner_va + 16u64, td2)
+        assert guest_wr_u64(inner_va + 24u64, td3)
+        assert guest_wr_u32(inner_va + 32u64, DML_MATRIX_TRANSFORM_TRANSPOSE)
+        assert guest_wr_u32(inner_va + 36u64, DML_MATRIX_TRANSFORM_NONE)
+        assert guest_wr_u32(inner_va + 40u64, std.f32.to_bits(2.0f32))
+        assert guest_wr_u32(inner_va + 44u64, std.f32.to_bits(1.0f32))
+        assert guest_wr_u64(inner_va + 48u64, fa_va)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a, buf_b, buf_c], [16u64, 16u64, 16u64], buf_o, 16u64) == S_OK
+        assert ext_approx(ext_read_f32(buf_o, 0), 0.0f32, 0.001f32)
+        assert ext_approx(ext_read_f32(buf_o, 1), 6.0f32, 0.001f32)
+        assert ext_approx(ext_read_f32(buf_o, 2), 5.0f32, 0.001f32)
+        assert ext_approx(ext_read_f32(buf_o, 3), 0.0f32, 0.001f32)
+
+        // Plain `GEMM` without optional `C`
+        assert guest_wr_u64(inner_va + 16u64, 0u64)
+        assert guest_wr_u32(inner_va + 32u64, DML_MATRIX_TRANSFORM_NONE)
+        assert guest_wr_u32(inner_va + 40u64, std.f32.to_bits(1.0f32))
+        assert guest_wr_u32(inner_va + 44u64, std.f32.to_bits(0.0f32))
+        assert guest_wr_u64(inner_va + 48u64, 0u64)
+        assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a, buf_b], [16u64, 16u64], buf_o, 16u64) == S_OK
+        // [[1,3],[2,4]] * [[1,-1],[0,2]] = [[1,5],[2,6]]
+        assert ext_approx(ext_read_f32(buf_o, 0), 1.0f32, 0.001f32) && ext_approx(ext_read_f32(buf_o, 3), 6.0f32, 0.001f32)
+
+        // `DmlBufferHook.Unsupported` leaves sentinel untouched and records `E_NOTIMPL`
+        assert guest_wr_u32(buf_o, 0xDEAD_BEEFu32)
+        provide { DmlBufferHook.Unsupported } {
+            assert ext_dml_exec_desc(mut st, dev, rec, bt, work_va, desc_va, [buf_a, buf_b], [16u64, 16u64], buf_o, 16u64) == E_NOTIMPL
+        }
+        assert (guest_rd_u32(buf_o) ?? 0u32) == 0xDEAD_BEEFu32
+
+        st.destroy()
+        free_scratch(base, len)
+    }
+}

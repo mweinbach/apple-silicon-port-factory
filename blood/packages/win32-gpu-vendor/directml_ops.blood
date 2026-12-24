@@ -1,0 +1,1175 @@
+/// Clean-room MIT/Apache-2.0 DirectML core operator descriptors, 5 child COM
+/// interfaces (`IDMLOperator`, `IDMLCompiledOperator`, `IDMLOperatorInitializer`,
+/// `IDMLBindingTable`, `IDMLCommandRecorder`), and CPU-reference execution for
+/// 23 core inference/upscaler operators via `DmlBufferHook`.
+///
+/// Unsupported operators (and `CompileGraph`) return honest `E_NOTIMPL`.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// DirectML operator type constants (`DirectML.h`)
+// ---------------------------------------------------------------------------
+
+pub const DML_OPERATOR_INVALID: u32 = 0
+pub const DML_OPERATOR_ELEMENT_WISE_IDENTITY: u32 = 1
+pub const DML_OPERATOR_ELEMENT_WISE_ABS: u32 = 2
+pub const DML_OPERATOR_ELEMENT_WISE_ADD: u32 = 4
+pub const DML_OPERATOR_ELEMENT_WISE_CLIP: u32 = 8
+pub const DML_OPERATOR_ELEMENT_WISE_DIVIDE: u32 = 10
+pub const DML_OPERATOR_ELEMENT_WISE_EXP: u32 = 11
+pub const DML_OPERATOR_ELEMENT_WISE_LOG: u32 = 13
+pub const DML_OPERATOR_ELEMENT_WISE_MAX: u32 = 21
+pub const DML_OPERATOR_ELEMENT_WISE_MIN: u32 = 23
+pub const DML_OPERATOR_ELEMENT_WISE_MULTIPLY: u32 = 24
+pub const DML_OPERATOR_ELEMENT_WISE_POW: u32 = 25
+pub const DML_OPERATOR_ELEMENT_WISE_SQRT: u32 = 29
+pub const DML_OPERATOR_ELEMENT_WISE_SUBTRACT: u32 = 30
+pub const DML_OPERATOR_ACTIVATION_LEAKY_RELU: u32 = 39
+pub const DML_OPERATOR_ACTIVATION_RELU: u32 = 44
+pub const DML_OPERATOR_ACTIVATION_SIGMOID: u32 = 47
+pub const DML_OPERATOR_ACTIVATION_SOFTMAX: u32 = 48
+pub const DML_OPERATOR_ACTIVATION_TANH: u32 = 51
+pub const DML_OPERATOR_GEMM: u32 = 54
+pub const DML_OPERATOR_CAST: u32 = 61
+pub const DML_OPERATOR_ELEMENT_WISE_SIGN: u32 = 79
+pub const DML_OPERATOR_ELEMENT_WISE_NEGATE: u32 = 156
+pub const DML_OPERATOR_ACTIVATION_GELU: u32 = 157
+
+pub const DML_TENSOR_TYPE_BUFFER: u32 = 1
+pub const DML_BINDING_TYPE_NONE: u32 = 0
+pub const DML_BINDING_TYPE_BUFFER: u32 = 1
+pub const DML_MATRIX_TRANSFORM_NONE: u32 = 0
+pub const DML_MATRIX_TRANSFORM_TRANSPOSE: u32 = 1
+pub const DML_MAX_TENSOR_DIMS: u64 = 8
+pub const DML_MAX_EXEC_ELEMS: u64 = 4_194_304
+
+// ---------------------------------------------------------------------------
+// Internal descriptor & COM body types
+// ---------------------------------------------------------------------------
+
+priv struct DmlTensorSpec {
+    data_type: u32
+    sizes: Vec<u32>
+    strides: Vec<u32>
+    total_bytes: u64
+    elem_count: u64
+}
+
+priv fn DmlTensorSpec.empty() -> DmlTensorSpec {
+    DmlTensorSpec {
+        data_type: DML_TENSOR_DATA_TYPE_UNKNOWN
+        sizes: Vec.new()
+        strides: Vec.new()
+        total_bytes: 0u64
+        elem_count: 0u64
+    }
+}
+
+priv fn DmlTensorSpec.clone_spec(t: DmlTensorSpec) -> DmlTensorSpec {
+    let sz: Vec<u32> = Vec.with_capacity(t.sizes.len())
+    for i in 0u64..t.sizes.len() { sz.push(t.sizes[i]) }
+    let st: Vec<u32> = Vec.with_capacity(t.strides.len())
+    for i in 0u64..t.strides.len() { st.push(t.strides[i]) }
+    DmlTensorSpec { data_type: t.data_type, sizes: move sz, strides: move st, total_bytes: t.total_bytes, elem_count: t.elem_count }
+}
+
+@derive(Copy, Default, Eq)
+priv struct DmlScaleBias {
+    present: bool = false
+    scale_bits: u32 = 0x3F80_0000
+    bias_bits: u32 = 0
+}
+
+@derive(Copy, Default, Eq)
+priv struct DmlFusedAct {
+    op_type: u32 = 0
+    alpha_bits: u32 = 0
+}
+
+priv struct DmlOpSpec {
+    alive: bool
+    device_va: u64
+    op_type: u32
+    inputs: Vec<DmlTensorSpec>
+    has_optional_c: bool
+    output: DmlTensorSpec
+    scale_bias: DmlScaleBias
+    clip_min_bits: u32
+    clip_max_bits: u32
+    alpha_bits: u32
+    beta_bits: u32
+    trans_a: bool
+    trans_b: bool
+    fused: DmlFusedAct
+}
+
+priv fn DmlOpSpec.empty() -> DmlOpSpec {
+    DmlOpSpec {
+        alive: false
+        device_va: 0u64
+        op_type: DML_OPERATOR_INVALID
+        inputs: Vec.new()
+        has_optional_c: false
+        output: DmlTensorSpec.empty()
+        scale_bias: DmlScaleBias.default()
+        clip_min_bits: 0u32
+        clip_max_bits: 0u32
+        alpha_bits: 0x3F80_0000u32
+        beta_bits: 0u32
+        trans_a: false
+        trans_b: false
+        fused: DmlFusedAct.default()
+    }
+}
+
+priv fn DmlOpSpec.clone_op(o: DmlOpSpec) -> DmlOpSpec {
+    let ins: Vec<DmlTensorSpec> = Vec.with_capacity(o.inputs.len())
+    for i in 0u64..o.inputs.len() {
+        ins.push(o.inputs[i].clone_spec())
+    }
+    DmlOpSpec {
+        alive: o.alive
+        device_va: o.device_va
+        op_type: o.op_type
+        inputs: move ins
+        has_optional_c: o.has_optional_c
+        output: o.output.clone_spec()
+        scale_bias: o.scale_bias
+        clip_min_bits: o.clip_min_bits
+        clip_max_bits: o.clip_max_bits
+        alpha_bits: o.alpha_bits
+        beta_bits: o.beta_bits
+        trans_a: o.trans_a
+        trans_b: o.trans_b
+        fused: o.fused
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DmlInitializerBody {
+    alive: bool
+    device_va: u64
+    required_descriptors: u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct DmlBufBinding {
+    kind: u32 = 0
+    buffer_va: u64 = 0
+    offset: u64 = 0
+    size: u64 = 0
+}
+
+priv struct DmlBindingTableBody {
+    alive: bool
+    device_va: u64
+    dispatchable_va: u64
+    inputs: Vec<DmlBufBinding>
+    outputs: Vec<DmlBufBinding>
+    temp: DmlBufBinding
+    persistent: DmlBufBinding
+}
+
+priv fn DmlBindingTableBody.empty() -> DmlBindingTableBody {
+    DmlBindingTableBody {
+        alive: false
+        device_va: 0u64
+        dispatchable_va: 0u64
+        inputs: Vec.new()
+        outputs: Vec.new()
+        temp: DmlBufBinding.default()
+        persistent: DmlBufBinding.default()
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct DmlRecorderBody {
+    alive: bool = false
+    device_va: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Take / put / drop helpers
+// ---------------------------------------------------------------------------
+
+priv fn take_dml_op(mut state: GpuVendorState, idx: u32) -> DmlOpSpec {
+    try { state.dml_ops.replace(idx.to_u64(), DmlOpSpec.empty())? } catch { NotFound => DmlOpSpec.empty() }
+}
+
+priv fn put_dml_op(mut state: GpuVendorState, idx: u32, move body: DmlOpSpec) {
+    let _ = try { state.dml_ops.replace(idx.to_u64(), move body)? } catch { NotFound => DmlOpSpec.empty() }
+}
+
+priv fn drop_dml_op_body(mut state: GpuVendorState, idx: u32) {
+    put_dml_op(mut state, idx, DmlOpSpec.empty())
+    state.free_dml_ops.push(idx)
+}
+
+priv fn take_dml_compiled(mut state: GpuVendorState, idx: u32) -> DmlOpSpec {
+    try { state.dml_compiled.replace(idx.to_u64(), DmlOpSpec.empty())? } catch { NotFound => DmlOpSpec.empty() }
+}
+
+priv fn put_dml_compiled(mut state: GpuVendorState, idx: u32, move body: DmlOpSpec) {
+    let _ = try { state.dml_compiled.replace(idx.to_u64(), move body)? } catch { NotFound => DmlOpSpec.empty() }
+}
+
+priv fn drop_dml_compiled_body(mut state: GpuVendorState, idx: u32) {
+    put_dml_compiled(mut state, idx, DmlOpSpec.empty())
+    state.free_dml_compiled.push(idx)
+}
+
+priv fn take_dml_bt(mut state: GpuVendorState, idx: u32) -> DmlBindingTableBody {
+    try { state.dml_binding_tables.replace(idx.to_u64(), DmlBindingTableBody.empty())? } catch { NotFound => DmlBindingTableBody.empty() }
+}
+
+priv fn put_dml_bt(mut state: GpuVendorState, idx: u32, move body: DmlBindingTableBody) {
+    let _ = try { state.dml_binding_tables.replace(idx.to_u64(), move body)? } catch { NotFound => DmlBindingTableBody.empty() }
+}
+
+priv fn drop_dml_bt_body(mut state: GpuVendorState, idx: u32) {
+    put_dml_bt(mut state, idx, DmlBindingTableBody.empty())
+    state.free_dml_binding_tables.push(idx)
+}
+
+priv fn drop_dml_init_body(mut state: GpuVendorState, idx: u32) {
+    if idx.to_u64() < state.dml_initializers.len() {
+        state.dml_initializers[idx.to_u64()] = DmlInitializerBody { alive: false, device_va: 0u64, required_descriptors: 0u32 }
+    }
+    state.free_dml_initializers.push(idx)
+}
+
+priv fn drop_dml_recorder_body(mut state: GpuVendorState, idx: u32) {
+    if idx.to_u64() < state.dml_recorders.len() {
+        state.dml_recorders[idx.to_u64()] = DmlRecorderBody.default()
+    }
+    state.free_dml_recorders.push(idx)
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 binary16 <-> f32 & element codec helpers
+// ---------------------------------------------------------------------------
+
+priv fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1u16).to_u32() << 31
+    let exp = ((h >> 10) & 0x1Fu16).to_u32()
+    let mant = (h & 0x3FFu16).to_u32()
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let m = mant
+        let e = 127i32 - 14i32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1
+            e -= 1i32
+        }
+        m = m & 0x3FFu32
+        return std.f32.from_bits(sign | (e.cast_unsigned() << 23) | (m << 13))
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | 0x7F80_0000u32 | (mant << 13))
+    }
+    let e32 = (exp + (127u32 - 15u32)) << 23
+    std.f32.from_bits(sign | e32 | (mant << 13))
+}
+
+priv fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let sign = ((bits >> 16) & 0x8000u32).to_u16()
+    let exp = ((bits >> 23) & 0xFFu32).cast_signed() - 127i32
+    let mant = bits & 0x7F_FFFFu32
+    if exp == 128i32 {
+        if mant == 0u32 { return sign | 0x7C00u16 }
+        return sign | 0x7E00u16 | (mant >> 13).to_u16()
+    }
+    if exp > 15i32 {
+        return sign | 0x7C00u16
+    }
+    if exp < -14i32 {
+        if exp < -24i32 { return sign }
+        let shift = (-14i32 - exp + 13i32).cast_unsigned()
+        let full = mant | 0x80_0000u32
+        return sign | (full >> shift).to_u16()
+    }
+    let e16 = (exp + 15i32).cast_unsigned().to_u16() << 10
+    let m16 = ((mant + 0x1000u32) >> 13).to_u16()
+    sign | (e16 + m16)
+}
+
+priv fn dml_is_supported_dtype(dt: u32) -> bool {
+    match dt {
+        DML_TENSOR_DATA_TYPE_FLOAT32
+        | DML_TENSOR_DATA_TYPE_FLOAT16
+        | DML_TENSOR_DATA_TYPE_FLOAT64
+        | DML_TENSOR_DATA_TYPE_INT32
+        | DML_TENSOR_DATA_TYPE_UINT32
+        | DML_TENSOR_DATA_TYPE_INT16
+        | DML_TENSOR_DATA_TYPE_UINT16
+        | DML_TENSOR_DATA_TYPE_INT8
+        | DML_TENSOR_DATA_TYPE_UINT8
+        | DML_TENSOR_DATA_TYPE_INT64
+        | DML_TENSOR_DATA_TYPE_UINT64 => true
+        _ => false
+    }
+}
+
+priv fn dml_dtype_bytes(dt: u32) -> u64 {
+    match dml_tensor_data_type_bits(dt) {
+        .Some(b) => if b >= 8u32 { (b / 8u32).to_u64() } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn dml_read_elem_f64(buf: [u8], dt: u32, elem_idx: u64) -> Option<f64> {
+    let es = dml_dtype_bytes(dt)
+    if es == 0u64 { return .None }
+    let off = elem_idx * es
+    if off + es > buf.len() { return .None }
+    match dt {
+        DML_TENSOR_DATA_TYPE_FLOAT32 => .Some(std.f32.from_bits(std.bytes.load_u32_le(buf, off)).to_f64())
+        DML_TENSOR_DATA_TYPE_FLOAT16 => .Some(f16_bits_to_f32(std.bytes.load_u16_le(buf, off)).to_f64())
+        DML_TENSOR_DATA_TYPE_FLOAT64 => .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, off)))
+        DML_TENSOR_DATA_TYPE_INT32 => .Some(std.bytes.load_u32_le(buf, off).cast_signed().to_f64())
+        DML_TENSOR_DATA_TYPE_UINT32 => .Some(std.bytes.load_u32_le(buf, off).to_f64())
+        DML_TENSOR_DATA_TYPE_INT16 => {
+            let raw = std.bytes.load_u16_le(buf, off)
+            .Some((if raw >= 0x8000u16 { raw.to_i32() - 0x1_0000i32 } else { raw.to_i32() }).to_f64())
+        }
+        DML_TENSOR_DATA_TYPE_UINT16 => .Some(std.bytes.load_u16_le(buf, off).to_f64())
+        DML_TENSOR_DATA_TYPE_INT8 => {
+            let raw = buf[off]
+            .Some((if raw >= 0x80u8 { raw.to_i32() - 0x100i32 } else { raw.to_i32() }).to_f64())
+        }
+        DML_TENSOR_DATA_TYPE_UINT8 => .Some(buf[off].to_f64())
+        DML_TENSOR_DATA_TYPE_INT64 => .Some(std.bytes.load_u64_le(buf, off).cast_signed().to_f64())
+        DML_TENSOR_DATA_TYPE_UINT64 => .Some(std.bytes.load_u64_le(buf, off).to_f64())
+        _ => .None
+    }
+}
+
+priv fn dml_write_elem_f64(mut buf: [u8], dt: u32, elem_idx: u64, val: f64) -> bool {
+    let es = dml_dtype_bytes(dt)
+    if es == 0u64 { return false }
+    let off = elem_idx * es
+    if off + es > buf.len() { return false }
+    match dt {
+        DML_TENSOR_DATA_TYPE_FLOAT32 => std.bytes.store_u32_le_slice(mut buf, off, std.f32.to_bits(val.to_f32()))
+        DML_TENSOR_DATA_TYPE_FLOAT16 => std.bytes.store_u16_le_slice(mut buf, off, f32_to_f16_bits(val.to_f32()))
+        DML_TENSOR_DATA_TYPE_FLOAT64 => std.bytes.store_u64_le_slice(mut buf, off, std.f64.to_bits(val))
+        DML_TENSOR_DATA_TYPE_INT32 => std.bytes.store_u32_le_slice(mut buf, off, val.to_i32().cast_unsigned())
+        DML_TENSOR_DATA_TYPE_UINT32 => std.bytes.store_u32_le_slice(mut buf, off, val.to_u32())
+        DML_TENSOR_DATA_TYPE_INT16 => std.bytes.store_u16_le_slice(mut buf, off, (val.to_i16().to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+        DML_TENSOR_DATA_TYPE_UINT16 => std.bytes.store_u16_le_slice(mut buf, off, val.to_u16())
+        DML_TENSOR_DATA_TYPE_INT8 => buf[off] = (val.to_i8().to_i32().cast_unsigned() & 0xFFu32).to_u8()
+        DML_TENSOR_DATA_TYPE_UINT8 => buf[off] = val.to_u8()
+        DML_TENSOR_DATA_TYPE_INT64 => std.bytes.store_u64_le_slice(mut buf, off, val.to_i64().cast_unsigned())
+        DML_TENSOR_DATA_TYPE_UINT64 => std.bytes.store_u64_le_slice(mut buf, off, val.to_u64())
+        _ => return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Guest descriptor parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_tensor_desc(td_va: u64) -> Option<DmlTensorSpec> needs { port_guest_mem.GuestMemSys } {
+    if td_va == 0u64 { return .None }
+    let .Some(ty) = guest_rd_u32(td_va) else { return .None }
+    if ty != DML_TENSOR_TYPE_BUFFER { return .None }
+    let .Some(btd_va) = guest_rd_u64(td_va + 8u64) else { return .None }
+    if btd_va == 0u64 { return .None }
+    let .Some(dt) = guest_rd_u32(btd_va + 0x00u64) else { return .None }
+    let .Some(dims_u32) = guest_rd_u32(btd_va + 0x08u64) else { return .None }
+    let dims = dims_u32.to_u64()
+    if !dml_is_supported_dtype(dt) || dims == 0u64 || dims > DML_MAX_TENSOR_DIMS {
+        return .None
+    }
+    let .Some(sizes_va) = guest_rd_u64(btd_va + 0x10u64) else { return .None }
+    if sizes_va == 0u64 { return .None }
+    let strides_va = guest_rd_u64(btd_va + 0x18u64) ?? 0u64
+    let .Some(total_bytes) = guest_rd_u64(btd_va + 0x20u64) else { return .None }
+    let sizes: Vec<u32> = Vec.with_capacity(dims)
+    let elem_count = 1u64
+    for i in 0u64..dims {
+        let .Some(d) = guest_rd_u32(sizes_va + i * 4u64) else { return .None }
+        if d == 0u32 { return .None }
+        let .Ok(next) = (try port_bytes.checked_mul_u64(elem_count, d.to_u64())) else { return .None }
+        elem_count = next
+        sizes.push(d)
+    }
+    let strides: Vec<u32> = Vec.with_capacity(dims)
+    if strides_va != 0u64 {
+        for i in 0u64..dims {
+            let .Some(s) = guest_rd_u32(strides_va + i * 4u64) else { return .None }
+            strides.push(s)
+        }
+    } else {
+        for _ in 0u64..dims { strides.push(0u32) }
+        let acc = 1u64
+        let i = dims
+        while i > 0u64 {
+            i -= 1u64
+            strides[i] = acc.to_u32()
+            let .Ok(next) = (try port_bytes.checked_mul_u64(acc, sizes[i].to_u64())) else { return .None }
+            acc = next
+        }
+    }
+    .Some(DmlTensorSpec { data_type: dt, sizes: move sizes, strides: move strides, total_bytes, elem_count })
+}
+
+priv fn parse_scale_bias(sb_va: u64) -> DmlScaleBias needs { port_guest_mem.GuestMemSys } {
+    if sb_va == 0u64 { return DmlScaleBias.default() }
+    DmlScaleBias {
+        present: true
+        scale_bits: guest_rd_u32(sb_va + 0u64) ?? 0x3F80_0000u32
+        bias_bits: guest_rd_u32(sb_va + 4u64) ?? 0u32
+    }
+}
+
+priv fn parse_fused_activation(fa_va: u64) -> Option<DmlFusedAct> needs { port_guest_mem.GuestMemSys } {
+    if fa_va == 0u64 { return .Some(DmlFusedAct.default()) }
+    let .Some(ty) = guest_rd_u32(fa_va) else { return .None }
+    let d_va = guest_rd_u64(fa_va + 8u64) ?? 0u64
+    match ty {
+        DML_OPERATOR_ELEMENT_WISE_IDENTITY
+        | DML_OPERATOR_ACTIVATION_RELU
+        | DML_OPERATOR_ACTIVATION_SIGMOID
+        | DML_OPERATOR_ACTIVATION_TANH
+        | DML_OPERATOR_ACTIVATION_GELU => .Some(DmlFusedAct { op_type: ty, alpha_bits: 0u32 })
+        DML_OPERATOR_ACTIVATION_LEAKY_RELU => {
+            if d_va == 0u64 { return .None }
+            let alpha = guest_rd_u32(d_va + 16u64) ?? 0u32
+            .Some(DmlFusedAct { op_type: ty, alpha_bits: alpha })
+        }
+        _ => .None
+    }
+}
+
+/// Return `true` iff `op_type` is one of the 23 core supported DirectML operators.
+pub fn dml_is_supported_op(op_type: u32) -> bool {
+    match op_type {
+        DML_OPERATOR_ELEMENT_WISE_IDENTITY
+        | DML_OPERATOR_ELEMENT_WISE_ABS
+        | DML_OPERATOR_ELEMENT_WISE_ADD
+        | DML_OPERATOR_ELEMENT_WISE_CLIP
+        | DML_OPERATOR_ELEMENT_WISE_DIVIDE
+        | DML_OPERATOR_ELEMENT_WISE_EXP
+        | DML_OPERATOR_ELEMENT_WISE_LOG
+        | DML_OPERATOR_ELEMENT_WISE_MAX
+        | DML_OPERATOR_ELEMENT_WISE_MIN
+        | DML_OPERATOR_ELEMENT_WISE_MULTIPLY
+        | DML_OPERATOR_ELEMENT_WISE_POW
+        | DML_OPERATOR_ELEMENT_WISE_SQRT
+        | DML_OPERATOR_ELEMENT_WISE_SUBTRACT
+        | DML_OPERATOR_ACTIVATION_LEAKY_RELU
+        | DML_OPERATOR_ACTIVATION_RELU
+        | DML_OPERATOR_ACTIVATION_SIGMOID
+        | DML_OPERATOR_ACTIVATION_SOFTMAX
+        | DML_OPERATOR_ACTIVATION_TANH
+        | DML_OPERATOR_GEMM
+        | DML_OPERATOR_CAST
+        | DML_OPERATOR_ELEMENT_WISE_SIGN
+        | DML_OPERATOR_ELEMENT_WISE_NEGATE
+        | DML_OPERATOR_ACTIVATION_GELU => true
+        _ => false
+    }
+}
+
+priv fn parse_operator_desc(device_va: u64, desc_va: u64) -> Result<DmlOpSpec, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(op_type) = guest_rd_u32(desc_va) else { return .Err(E_INVALIDARG) }
+    if op_type == DML_OPERATOR_INVALID { return .Err(E_INVALIDARG) }
+    if !dml_is_supported_op(op_type) { return .Err(E_NOTIMPL) }
+    let .Some(inner_va) = guest_rd_u64(desc_va + 8u64) else { return .Err(E_INVALIDARG) }
+    if inner_va == 0u64 { return .Err(E_INVALIDARG) }
+    let spec = DmlOpSpec.empty()
+    spec.alive = true
+    spec.device_va = device_va
+    spec.op_type = op_type
+    match op_type {
+        DML_OPERATOR_ELEMENT_WISE_IDENTITY
+        | DML_OPERATOR_ELEMENT_WISE_ABS
+        | DML_OPERATOR_ELEMENT_WISE_EXP
+        | DML_OPERATOR_ELEMENT_WISE_LOG
+        | DML_OPERATOR_ELEMENT_WISE_SQRT => {
+            let .Some(inp) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move inp)
+            spec.output = move out
+            spec.scale_bias = parse_scale_bias(guest_rd_u64(inner_va + 16u64) ?? 0u64)
+        }
+        DML_OPERATOR_ELEMENT_WISE_CLIP => {
+            let .Some(inp) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move inp)
+            spec.output = move out
+            spec.scale_bias = parse_scale_bias(guest_rd_u64(inner_va + 16u64) ?? 0u64)
+            spec.clip_min_bits = guest_rd_u32(inner_va + 24u64) ?? 0u32
+            spec.clip_max_bits = guest_rd_u32(inner_va + 28u64) ?? 0u32
+        }
+        DML_OPERATOR_ELEMENT_WISE_SIGN
+        | DML_OPERATOR_ELEMENT_WISE_NEGATE
+        | DML_OPERATOR_ACTIVATION_RELU
+        | DML_OPERATOR_ACTIVATION_SIGMOID
+        | DML_OPERATOR_ACTIVATION_TANH
+        | DML_OPERATOR_ACTIVATION_SOFTMAX
+        | DML_OPERATOR_ACTIVATION_GELU
+        | DML_OPERATOR_CAST => {
+            let .Some(inp) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move inp)
+            spec.output = move out
+        }
+        DML_OPERATOR_ACTIVATION_LEAKY_RELU => {
+            let .Some(inp) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move inp)
+            spec.output = move out
+            spec.alpha_bits = guest_rd_u32(inner_va + 16u64) ?? 0u32
+        }
+        DML_OPERATOR_ELEMENT_WISE_ADD
+        | DML_OPERATOR_ELEMENT_WISE_SUBTRACT
+        | DML_OPERATOR_ELEMENT_WISE_MULTIPLY
+        | DML_OPERATOR_ELEMENT_WISE_DIVIDE
+        | DML_OPERATOR_ELEMENT_WISE_MAX
+        | DML_OPERATOR_ELEMENT_WISE_MIN => {
+            let .Some(a) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(b) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 16u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move a)
+            spec.inputs.push(move b)
+            spec.output = move out
+        }
+        DML_OPERATOR_ELEMENT_WISE_POW => {
+            let .Some(a) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(b) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 16u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            spec.inputs.push(move a)
+            spec.inputs.push(move b)
+            spec.output = move out
+            spec.scale_bias = parse_scale_bias(guest_rd_u64(inner_va + 24u64) ?? 0u64)
+        }
+        DML_OPERATOR_GEMM => {
+            let .Some(a) = parse_tensor_desc(guest_rd_u64(inner_va + 0u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let .Some(b) = parse_tensor_desc(guest_rd_u64(inner_va + 8u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            let c_va = guest_rd_u64(inner_va + 16u64) ?? 0u64
+            let .Some(out) = parse_tensor_desc(guest_rd_u64(inner_va + 24u64) ?? 0u64) else { return .Err(E_INVALIDARG) }
+            if a.sizes.len() < 2u64 || b.sizes.len() < 2u64 || out.sizes.len() < 2u64 {
+                return .Err(E_INVALIDARG)
+            }
+            spec.inputs.push(move a)
+            spec.inputs.push(move b)
+            if c_va != 0u64 {
+                let .Some(c) = parse_tensor_desc(c_va) else { return .Err(E_INVALIDARG) }
+                spec.inputs.push(move c)
+                spec.has_optional_c = true
+            }
+            spec.output = move out
+            spec.trans_a = (guest_rd_u32(inner_va + 32u64) ?? 0u32) == DML_MATRIX_TRANSFORM_TRANSPOSE
+            spec.trans_b = (guest_rd_u32(inner_va + 36u64) ?? 0u32) == DML_MATRIX_TRANSFORM_TRANSPOSE
+            spec.alpha_bits = guest_rd_u32(inner_va + 40u64) ?? 0x3F80_0000u32
+            spec.beta_bits = guest_rd_u32(inner_va + 44u64) ?? 0u32
+            let .Some(fa) = parse_fused_activation(guest_rd_u64(inner_va + 48u64) ?? 0u64) else {
+                return .Err(E_NOTIMPL)
+            }
+            spec.fused = fa
+        }
+        _ => return .Err(E_NOTIMPL)
+    }
+    .Ok(move spec)
+}
+
+// ---------------------------------------------------------------------------
+// CPU-reference operator execution
+// ---------------------------------------------------------------------------
+
+priv fn apply_scale_bias(x: f32, sb: DmlScaleBias) -> f32 {
+    if !sb.present { return x }
+    x * std.f32.from_bits(sb.scale_bits) + std.f32.from_bits(sb.bias_bits)
+}
+
+priv fn apply_gelu(x: f32) -> f32 {
+    0.5f32 * x * (1.0f32 + std.f32.erf(x * 0.70710678f32))
+}
+
+priv fn apply_sigmoid(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        let e = std.f32.exp(-x)
+        1.0f32 / (1.0f32 + e)
+    } else {
+        let e = std.f32.exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+priv fn apply_fused(x: f32, fa: DmlFusedAct) -> f32 {
+    match fa.op_type {
+        DML_OPERATOR_ACTIVATION_RELU => if x > 0.0f32 { x } else { 0.0f32 }
+        DML_OPERATOR_ACTIVATION_LEAKY_RELU => if x >= 0.0f32 { x } else { x * std.f32.from_bits(fa.alpha_bits) }
+        DML_OPERATOR_ACTIVATION_SIGMOID => apply_sigmoid(x)
+        DML_OPERATOR_ACTIVATION_TANH => std.f32.tanh(x)
+        DML_OPERATOR_ACTIVATION_GELU => apply_gelu(x)
+        _ => x
+    }
+}
+
+priv fn broadcast_offset(linear_idx: u64, out_sizes: [u32], in_spec: DmlTensorSpec) -> u64 {
+    let rem = linear_idx
+    let off = 0u64
+    let nd = out_sizes.len()
+    let ind = in_spec.sizes.len()
+    let i = nd
+    while i > 0u64 {
+        i -= 1u64
+        let od = out_sizes[i].to_u64()
+        let coord = rem % od
+        rem = rem / od
+        let from_right = nd - 1u64 - i
+        if from_right < ind {
+            let ii = ind - 1u64 - from_right
+            let id = in_spec.sizes[ii].to_u64()
+            let ic = if id == 1u64 { 0u64 } else if coord < id { coord } else { coord % id }
+            off += ic * in_spec.strides[ii].to_u64()
+        }
+    }
+    off
+}
+
+priv fn linear_to_strided(linear_idx: u64, spec: DmlTensorSpec) -> u64 {
+    let rem = linear_idx
+    let off = 0u64
+    let nd = spec.sizes.len()
+    let i = nd
+    while i > 0u64 {
+        i -= 1u64
+        let d = spec.sizes[i].to_u64()
+        let coord = rem % d
+        rem = rem / d
+        off += coord * spec.strides[i].to_u64()
+    }
+    off
+}
+
+priv fn read_bound_tensor(b: DmlBufBinding, spec: DmlTensorSpec) -> Result<Vec<u8>, i32> needs { DmlBufferHook } {
+    if b.kind != DML_BINDING_TYPE_BUFFER || b.buffer_va == 0u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let sz = if b.size != 0u64 { b.size } else { spec.total_bytes }
+    DmlBufferHook.read_buffer(b.buffer_va, b.offset, sz)
+}
+
+priv fn dml_execute_op(
+    spec: DmlOpSpec,
+    in_bindings: [DmlBufBinding],
+    out_bindings: [DmlBufBinding],
+) -> i32 needs { DmlBufferHook } {
+    if !DmlBufferHook.is_available() {
+        return E_NOTIMPL
+    }
+    if out_bindings.is_empty() || out_bindings[0].kind != DML_BINDING_TYPE_BUFFER {
+        return E_INVALIDARG
+    }
+    if spec.output.elem_count > DML_MAX_EXEC_ELEMS {
+        return E_INVALIDARG
+    }
+    let out_b = out_bindings[0]
+    let out_sz = if out_b.size != 0u64 { out_b.size } else { spec.output.total_bytes }
+    let out_buf = Vec.zeroed_u8(out_sz)
+    let out_n = spec.output.elem_count
+    let out_dt = spec.output.data_type
+    let out_sizes = spec.output.sizes.view_of()
+
+    if spec.op_type == DML_OPERATOR_GEMM {
+        if in_bindings.len() < 2u64 || spec.inputs.len() < 2u64 { return E_INVALIDARG }
+        let a_bytes = match read_bound_tensor(in_bindings[0], spec.inputs[0]) { .Ok(v) => move v, .Err(e) => return e }
+        let b_bytes = match read_bound_tensor(in_bindings[1], spec.inputs[1]) { .Ok(v) => move v, .Err(e) => return e }
+        let c_opt: Option<Vec<u8>> = if spec.has_optional_c && in_bindings.len() >= 3u64 && in_bindings[2].kind == DML_BINDING_TYPE_BUFFER {
+            match read_bound_tensor(in_bindings[2], spec.inputs[2]) { .Ok(v) => .Some(move v), .Err(e) => return e }
+        } else {
+            .None
+        }
+        let a_sp = spec.inputs[0]
+        let b_sp = spec.inputs[1]
+        let and = a_sp.sizes.len()
+        let bnd = b_sp.sizes.len()
+        let ond = spec.output.sizes.len()
+        let m = spec.output.sizes[ond - 2u64].to_u64()
+        let n = spec.output.sizes[ond - 1u64].to_u64()
+        let k_dim = if spec.trans_a { a_sp.sizes[and - 2u64].to_u64() } else { a_sp.sizes[and - 1u64].to_u64() }
+        let b_k = if spec.trans_b { b_sp.sizes[bnd - 1u64].to_u64() } else { b_sp.sizes[bnd - 2u64].to_u64() }
+        if k_dim != b_k { return E_INVALIDARG }
+        let batches = out_n / (m * n)
+        let alpha = std.f32.from_bits(spec.alpha_bits)
+        let beta = std.f32.from_bits(spec.beta_bits)
+        for batch in 0u64..batches {
+            let a_b_cnt = a_sp.elem_count / (a_sp.sizes[and - 2u64].to_u64() * a_sp.sizes[and - 1u64].to_u64())
+            let b_b_cnt = b_sp.elem_count / (b_sp.sizes[bnd - 2u64].to_u64() * b_sp.sizes[bnd - 1u64].to_u64())
+            let ab = if a_b_cnt == 0u64 { 0u64 } else { batch % a_b_cnt }
+            let bb = if b_b_cnt == 0u64 { 0u64 } else { batch % b_b_cnt }
+            let a_base = ab * a_sp.sizes[and - 2u64].to_u64() * a_sp.sizes[and - 1u64].to_u64()
+            let b_base = bb * b_sp.sizes[bnd - 2u64].to_u64() * b_sp.sizes[bnd - 1u64].to_u64()
+            for r in 0u64..m {
+                for c in 0u64..n {
+                    let acc = 0.0f32
+                    for k in 0u64..k_dim {
+                        let a_lin = if spec.trans_a { a_base + k * m + r } else { a_base + r * k_dim + k }
+                        let b_lin = if spec.trans_b { b_base + c * k_dim + k } else { b_base + k * n + c }
+                        let av = (dml_read_elem_f64(a_bytes.view_of(), a_sp.data_type, linear_to_strided(a_lin, a_sp)) ?? 0.0f64).to_f32()
+                        let bv = (dml_read_elem_f64(b_bytes.view_of(), b_sp.data_type, linear_to_strided(b_lin, b_sp)) ?? 0.0f64).to_f32()
+                        acc = acc + av * bv
+                    }
+                    let y = alpha * acc
+                    let o_lin = (batch * m + r) * n + c
+                    if c_opt is .Some(cb) && spec.has_optional_c && spec.inputs.len() >= 3u64 {
+                        let c_off = broadcast_offset(o_lin, out_sizes, spec.inputs[2])
+                        let cv = (dml_read_elem_f64(cb.view_of(), spec.inputs[2].data_type, c_off) ?? 0.0f64).to_f32()
+                        y = y + beta * cv
+                    }
+                    y = apply_fused(y, spec.fused)
+                    let _ = dml_write_elem_f64(mut out_buf.view_of_mut(), out_dt, linear_to_strided(o_lin, spec.output), y.to_f64())
+                }
+            }
+        }
+        return DmlBufferHook.write_buffer(out_b.buffer_va, out_b.offset, out_buf.view_of())
+    }
+
+    if spec.op_type == DML_OPERATOR_ACTIVATION_SOFTMAX {
+        if in_bindings.is_empty() || spec.inputs.is_empty() { return E_INVALIDARG }
+        let a_sp = spec.inputs[0]
+        let a_bytes = match read_bound_tensor(in_bindings[0], a_sp) { .Ok(v) => move v, .Err(e) => return e }
+        let inner = out_sizes[out_sizes.len() - 1u64].to_u64()
+        let rows = out_n / inner
+        let tmp: Vec<f32> = Vec.with_capacity(inner)
+        for _ in 0u64..inner { tmp.push(0.0f32) }
+        for r in 0u64..rows {
+            let max_v = std.f32.NEG_INFINITY
+            for c in 0u64..inner {
+                let lin = r * inner + c
+                let v = (dml_read_elem_f64(a_bytes.view_of(), a_sp.data_type, broadcast_offset(lin, out_sizes, a_sp)) ?? 0.0f64).to_f32()
+                if v > max_v { max_v = v }
+                tmp[c] = v
+            }
+            let sum = 0.0f32
+            for c in 0u64..inner {
+                let e = std.f32.exp(tmp[c] - max_v)
+                tmp[c] = e
+                sum = sum + e
+            }
+            let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+            for c in 0u64..inner {
+                let lin = r * inner + c
+                let _ = dml_write_elem_f64(mut out_buf.view_of_mut(), out_dt, linear_to_strided(lin, spec.output), (tmp[c] * inv).to_f64())
+            }
+        }
+        return DmlBufferHook.write_buffer(out_b.buffer_va, out_b.offset, out_buf.view_of())
+    }
+
+    if spec.inputs.len() == 1u64 {
+        if in_bindings.is_empty() { return E_INVALIDARG }
+        let a_sp = spec.inputs[0]
+        let a_bytes = match read_bound_tensor(in_bindings[0], a_sp) { .Ok(v) => move v, .Err(e) => return e }
+        let cmin = std.f32.from_bits(spec.clip_min_bits)
+        let cmax = std.f32.from_bits(spec.clip_max_bits)
+        let lalpha = std.f32.from_bits(spec.alpha_bits)
+        for i in 0u64..out_n {
+            let av64 = dml_read_elem_f64(a_bytes.view_of(), a_sp.data_type, broadcast_offset(i, out_sizes, a_sp)) ?? 0.0f64
+            let x = apply_scale_bias(av64.to_f32(), spec.scale_bias)
+            let out_v: f64 = match spec.op_type {
+                DML_OPERATOR_ELEMENT_WISE_IDENTITY => x.to_f64()
+                DML_OPERATOR_CAST => av64
+                DML_OPERATOR_ELEMENT_WISE_ABS => std.f32.abs(x).to_f64()
+                DML_OPERATOR_ELEMENT_WISE_NEGATE => (-x).to_f64()
+                DML_OPERATOR_ELEMENT_WISE_EXP => std.f32.exp(x).to_f64()
+                DML_OPERATOR_ELEMENT_WISE_LOG => std.f32.ln(x).to_f64()
+                DML_OPERATOR_ELEMENT_WISE_SQRT => std.f32.sqrt(x).to_f64()
+                DML_OPERATOR_ELEMENT_WISE_CLIP => {
+                    let lo = if x < cmin { cmin } else { x }
+                    (if lo > cmax { cmax } else { lo }).to_f64()
+                }
+                DML_OPERATOR_ELEMENT_WISE_SIGN => if x > 0.0f32 { 1.0f64 } else if x < 0.0f32 { -1.0f64 } else { 0.0f64 }
+                DML_OPERATOR_ACTIVATION_RELU => (if x > 0.0f32 { x } else { 0.0f32 }).to_f64()
+                DML_OPERATOR_ACTIVATION_LEAKY_RELU => (if x >= 0.0f32 { x } else { x * lalpha }).to_f64()
+                DML_OPERATOR_ACTIVATION_SIGMOID => apply_sigmoid(x).to_f64()
+                DML_OPERATOR_ACTIVATION_TANH => std.f32.tanh(x).to_f64()
+                DML_OPERATOR_ACTIVATION_GELU => apply_gelu(x).to_f64()
+                _ => return E_NOTIMPL
+            }
+            let _ = dml_write_elem_f64(mut out_buf.view_of_mut(), out_dt, linear_to_strided(i, spec.output), out_v)
+        }
+        return DmlBufferHook.write_buffer(out_b.buffer_va, out_b.offset, out_buf.view_of())
+    }
+
+    if spec.inputs.len() == 2u64 {
+        if in_bindings.len() < 2u64 { return E_INVALIDARG }
+        let a_sp = spec.inputs[0]
+        let b_sp = spec.inputs[1]
+        let a_bytes = match read_bound_tensor(in_bindings[0], a_sp) { .Ok(v) => move v, .Err(e) => return e }
+        let b_bytes = match read_bound_tensor(in_bindings[1], b_sp) { .Ok(v) => move v, .Err(e) => return e }
+        for i in 0u64..out_n {
+            let av = (dml_read_elem_f64(a_bytes.view_of(), a_sp.data_type, broadcast_offset(i, out_sizes, a_sp)) ?? 0.0f64).to_f32()
+            let bv = (dml_read_elem_f64(b_bytes.view_of(), b_sp.data_type, broadcast_offset(i, out_sizes, b_sp)) ?? 0.0f64).to_f32()
+            let res: f32 = match spec.op_type {
+                DML_OPERATOR_ELEMENT_WISE_ADD => av + bv
+                DML_OPERATOR_ELEMENT_WISE_SUBTRACT => av - bv
+                DML_OPERATOR_ELEMENT_WISE_MULTIPLY => av * bv
+                DML_OPERATOR_ELEMENT_WISE_DIVIDE => av / bv
+                DML_OPERATOR_ELEMENT_WISE_MAX => std.f32.max(av, bv)
+                DML_OPERATOR_ELEMENT_WISE_MIN => std.f32.min(av, bv)
+                DML_OPERATOR_ELEMENT_WISE_POW => apply_scale_bias(std.f32.pow(av, bv), spec.scale_bias)
+                _ => return E_NOTIMPL
+            }
+            let _ = dml_write_elem_f64(mut out_buf.view_of_mut(), out_dt, linear_to_strided(i, spec.output), res.to_f64())
+        }
+        return DmlBufferHook.write_buffer(out_b.buffer_va, out_b.offset, out_buf.view_of())
+    }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `IDMLDevice` factory methods (mutating, called by `dispatch.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn dml_create_operator_mut(
+    mut state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) { return E_POINTER }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || desc_va == 0u64 || riid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !kind_matches_iid(.DmlOperator, iid) { return E_NOINTERFACE }
+    let spec = match parse_operator_desc(this_va, desc_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let bidx = match state.free_dml_ops.try_pop() {
+        .Some(idx) => { put_dml_op(mut state, idx, move spec); idx }
+        .None => { let idx = state.dml_ops.len().to_u32(); state.dml_ops.push(move spec); idx }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlOperator, bidx) else {
+        drop_dml_op_body(mut state, bidx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dml_compile_operator_mut(
+    mut state: GpuVendorState,
+    this_va: u64,
+    op_va: u64,
+    _flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) { return E_POINTER }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || op_va == 0u64 || riid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(oslot) = resolve_kind(state, op_va, .DmlOperator) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !kind_matches_iid(.DmlCompiledOperator, iid) { return E_NOINTERFACE }
+    let cloned = state.dml_ops[oslot.body_idx.to_u64()].clone_op()
+    let bidx = match state.free_dml_compiled.try_pop() {
+        .Some(idx) => { put_dml_compiled(mut state, idx, move cloned); idx }
+        .None => { let idx = state.dml_compiled.len().to_u32(); state.dml_compiled.push(move cloned); idx }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlCompiledOperator, bidx) else {
+        drop_dml_compiled_body(mut state, bidx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dml_create_operator_initializer_mut(
+    mut state: GpuVendorState,
+    this_va: u64,
+    op_count: u32,
+    ops_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) { return E_POINTER }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || (op_count > 0u32 && ops_va == 0u64) || riid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !kind_matches_iid(.DmlOperatorInitializer, iid) { return E_NOINTERFACE }
+    for i in 0u32..op_count {
+        let ova = guest_rd_u64(ops_va + i.to_u64() * 8u64) ?? 0u64
+        if resolve_kind(state, ova, .DmlCompiledOperator).is_none() { return E_INVALIDARG }
+    }
+    let body = DmlInitializerBody { alive: true, device_va: this_va, required_descriptors: 1u32 }
+    let bidx = match state.free_dml_initializers.try_pop() {
+        .Some(idx) => { state.dml_initializers[idx.to_u64()] = body; idx }
+        .None => { let idx = state.dml_initializers.len().to_u32(); state.dml_initializers.push(body); idx }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlOperatorInitializer, bidx) else {
+        drop_dml_init_body(mut state, bidx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dml_create_command_recorder_mut(
+    mut state: GpuVendorState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) { return E_POINTER }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || riid_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !kind_matches_iid(.DmlCommandRecorder, iid) { return E_NOINTERFACE }
+    let body = DmlRecorderBody { alive: true, device_va: this_va }
+    let bidx = match state.free_dml_recorders.try_pop() {
+        .Some(idx) => { state.dml_recorders[idx.to_u64()] = body; idx }
+        .None => { let idx = state.dml_recorders.len().to_u32(); state.dml_recorders.push(body); idx }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlCommandRecorder, bidx) else {
+        drop_dml_recorder_body(mut state, bidx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dml_create_binding_table_mut(
+    mut state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) { return E_POINTER }
+    if resolve_kind(state, this_va, .DmlDevice).is_none() || riid_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !kind_matches_iid(.DmlBindingTable, iid) { return E_NOINTERFACE }
+    let disp_va = if desc_va != 0u64 { guest_rd_u64(desc_va) ?? 0u64 } else { 0u64 }
+    let body = DmlBindingTableBody {
+        alive: true
+        device_va: this_va
+        dispatchable_va: disp_va
+        inputs: Vec.new()
+        outputs: Vec.new()
+        temp: DmlBufBinding.default()
+        persistent: DmlBufBinding.default()
+    }
+    let bidx = match state.free_dml_binding_tables.try_pop() {
+        .Some(idx) => { put_dml_bt(mut state, idx, move body); idx }
+        .None => { let idx = state.dml_binding_tables.len().to_u32(); state.dml_binding_tables.push(move body); idx }
+    }
+    let .Some((_, _, va)) = alloc_com_slot(mut state, .DmlBindingTable, bidx) else {
+        drop_dml_bt_body(mut state, bidx)
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppv_va, va) {
+        let _ = com_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// DirectML child COM method dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dml_child_get_device(
+    mut state: GpuVendorState,
+    dev_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_va)
+    if ppv_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    if resolve_kind(state, dev_va, .DmlDevice).is_none() { return E_INVALIDARG }
+    com_query_interface(mut state, dev_va, riid_va, ppv_va)
+}
+
+priv fn write_binding_props(ret_va: u64, req_descs: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0u64 {
+        let _ = guest_wr_u32(ret_va + 0u64, req_descs)
+        let _ = guest_wr_u32(ret_va + 4u64, 0u32)
+        let _ = guest_wr_u64(ret_va + 8u64, 0u64)
+        let _ = guest_wr_u64(ret_va + 16u64, 0u64)
+    }
+    ret_va
+}
+
+priv fn parse_binding_desc(bd_va: u64) -> DmlBufBinding needs { port_guest_mem.GuestMemSys } {
+    if bd_va == 0u64 { return DmlBufBinding.default() }
+    let ty = guest_rd_u32(bd_va) ?? 0u32
+    if ty != DML_BINDING_TYPE_BUFFER { return DmlBufBinding.default() }
+    let inner = guest_rd_u64(bd_va + 8u64) ?? 0u64
+    if inner == 0u64 { return DmlBufBinding.default() }
+    DmlBufBinding {
+        kind: DML_BINDING_TYPE_BUFFER
+        buffer_va: guest_rd_u64(inner + 0u64) ?? 0u64
+        offset: guest_rd_u64(inner + 8u64) ?? 0u64
+        size: guest_rd_u64(inner + 16u64) ?? 0u64
+    }
+}
+
+priv fn parse_binding_list(count: u32, arr_va: u64) -> Vec<DmlBufBinding> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<DmlBufBinding> = Vec.with_capacity(count.to_u64())
+    if arr_va == 0u64 { return move out }
+    let cap = if count <= 256u32 { count } else { 256u32 }
+    for i in 0u32..cap {
+        out.push(parse_binding_desc(arr_va + i.to_u64() * 16u64))
+    }
+    move out
+}
+
+priv fn dispatch_dml_child(
+    mut state: GpuVendorState,
+    kind: ComKind,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DmlBufferHook } {
+    let .Some(cslot) = resolve_kind(state, args.rcx, kind) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let bidx = cslot.body_idx
+    // `IDMLObject` slots 3..=6
+    if slot == 3u32 {
+        if args.r8 != 0u64 { let _ = guest_wr_u32(args.r8, 0u32) }
+        return hresult_to_rax(DXGI_ERROR_NOT_FOUND)
+    }
+    if slot == 4u32 || slot == 5u32 { return hresult_to_rax(E_NOTIMPL) }
+    if slot == 6u32 { return hresult_to_rax(if args.rdx == 0u64 { E_INVALIDARG } else { S_OK }) }
+
+    match kind {
+        .DmlOperator => if slot == 7u32 {
+            let dev = state.dml_ops[bidx.to_u64()].device_va
+            hresult_to_rax(dml_child_get_device(mut state, dev, args.rdx, args.r8))
+        } else {
+            hresult_to_rax(E_NOTIMPL)
+        }
+        .DmlCompiledOperator => match slot {
+            7u32 => {
+                let dev = state.dml_compiled[bidx.to_u64()].device_va
+                hresult_to_rax(dml_child_get_device(mut state, dev, args.rdx, args.r8))
+            }
+            8u32 => {
+                // Hidden sret `rdx` (`DML_BINDING_PROPERTIES` is 24 B > 8 B).
+                let req = (state.dml_compiled[bidx.to_u64()].inputs.len() + 1u64).to_u32()
+                write_binding_props(args.rdx, req)
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+        .DmlOperatorInitializer => match slot {
+            7u32 => {
+                let dev = state.dml_initializers[bidx.to_u64()].device_va
+                hresult_to_rax(dml_child_get_device(mut state, dev, args.rdx, args.r8))
+            }
+            8u32 => write_binding_props(args.rdx, state.dml_initializers[bidx.to_u64()].required_descriptors)
+            9u32 => hresult_to_rax(S_OK)
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+        .DmlBindingTable => match slot {
+            7u32 => {
+                let dev = state.dml_binding_tables[bidx.to_u64()].device_va
+                hresult_to_rax(dml_child_get_device(mut state, dev, args.rdx, args.r8))
+            }
+            8u32 => {
+                let list = parse_binding_list(low_u32(args.rdx), args.r8)
+                let bt = take_dml_bt(mut state, bidx)
+                bt.inputs = move list
+                put_dml_bt(mut state, bidx, move bt)
+                0u64
+            }
+            9u32 => {
+                let list = parse_binding_list(low_u32(args.rdx), args.r8)
+                let bt = take_dml_bt(mut state, bidx)
+                bt.outputs = move list
+                put_dml_bt(mut state, bidx, move bt)
+                0u64
+            }
+            10u32 => {
+                let b = parse_binding_desc(args.rdx)
+                let bt = take_dml_bt(mut state, bidx)
+                bt.temp = b
+                put_dml_bt(mut state, bidx, move bt)
+                0u64
+            }
+            11u32 => {
+                let b = parse_binding_desc(args.rdx)
+                let bt = take_dml_bt(mut state, bidx)
+                bt.persistent = b
+                put_dml_bt(mut state, bidx, move bt)
+                0u64
+            }
+            12u32 => {
+                let disp_va = if args.rdx != 0u64 { guest_rd_u64(args.rdx) ?? 0u64 } else { 0u64 }
+                let bt = take_dml_bt(mut state, bidx)
+                bt.dispatchable_va = disp_va
+                bt.inputs.clear()
+                bt.outputs.clear()
+                bt.temp = DmlBufBinding.default()
+                bt.persistent = DmlBufBinding.default()
+                put_dml_bt(mut state, bidx, move bt)
+                hresult_to_rax(S_OK)
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+        .DmlCommandRecorder => match slot {
+            7u32 => {
+                let dev = state.dml_recorders[bidx.to_u64()].device_va
+                hresult_to_rax(dml_child_get_device(mut state, dev, args.rdx, args.r8))
+            }
+            8u32 => {
+                // `RecordDispatch(ID3D12CommandList*, IDMLDispatchable*, IDMLBindingTable*)`
+                let disp_va = args.r8
+                let bt_va = args.r9
+                if resolve_kind(state, disp_va, .DmlOperatorInitializer).is_some() {
+                    state.dml_last_dispatch_hr = S_OK
+                    return 0u64
+                }
+                let .Some(comp_slot) = resolve_kind(state, disp_va, .DmlCompiledOperator) else {
+                    state.dml_last_dispatch_hr = E_INVALIDARG
+                    return 0u64
+                }
+                let .Some(bt_slot) = resolve_kind(state, bt_va, .DmlBindingTable) else {
+                    state.dml_last_dispatch_hr = E_INVALIDARG
+                    return 0u64
+                }
+                let spec = state.dml_compiled[comp_slot.body_idx.to_u64()].clone_op()
+                let bt = take_dml_bt(mut state, bt_slot.body_idx)
+                let hr = dml_execute_op(spec, bt.inputs.view_of(), bt.outputs.view_of())
+                put_dml_bt(mut state, bt_slot.body_idx, move bt)
+                state.dml_last_dispatch_hr = hr
+                0u64
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Return the `HRESULT` produced by the most recent `IDMLCommandRecorder::RecordDispatch`.
+pub fn GpuVendorState.dml_last_dispatch_hr(state: GpuVendorState) -> i32 {
+    state.dml_last_dispatch_hr
+}

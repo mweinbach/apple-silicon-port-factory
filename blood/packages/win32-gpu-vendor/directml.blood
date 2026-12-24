@@ -273,6 +273,54 @@ pub fn dml_create_device_and_d3d12_device(
     DXGI_ERROR_UNSUPPORTED
 }
 
+/// Hook-backed `DMLCreateDeviceAndDirect3D12Device` delegating D3D12 creation
+/// through `D3dForwardHook` when attached.
+pub fn dml_create_device_and_d3d12_device_with_hook(
+    mut state: GpuVendorState,
+    adapter_va: u64,
+    min_d3d_fl: u32,
+    dml_flags: u32,
+    min_dml_fl: u32,
+    d3d12_riid_va: u64,
+    pp_d3d12_va: u64,
+    dml_riid_va: u64,
+    pp_dml_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    zero_out_ptr(pp_d3d12_va)
+    zero_out_ptr(pp_dml_va)
+    if pp_dml_va == 0u64 {
+        return E_POINTER
+    }
+    if !are_valid_dml_flags(dml_flags) {
+        return E_INVALIDARG
+    }
+    if !D3dForwardHook.is_available() {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    let tmp_out = if pp_d3d12_va != 0u64 { pp_d3d12_va } else {
+        let .Some((va, _)) = alloc_rw_page(4096u64) else { return E_OUTOFMEMORY }
+        state.rw_pages.push((va, 4096u64))
+        va
+    }
+    let fwd = Win64Args.from_host_call(adapter_va, min_d3d_fl.to_u64(), d3d12_riid_va, tmp_out, 0u64)
+    let .Some(rax) = D3dForwardHook.forward_export("d3d12.dll", "D3D12CreateDevice", fwd) else {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    let hr = low_u32(rax).cast_signed()
+    if hr < 0i32 {
+        return hr
+    }
+    let d3d_dev = guest_rd_u64(tmp_out) ?? 0u64
+    let dml_hr = dml_create_device1(mut state, d3d_dev, dml_flags, min_dml_fl, dml_riid_va, pp_dml_va)
+    if dml_hr < 0i32 {
+        let _ = D3dForwardHook.release_com(d3d_dev)
+        zero_out_ptr(pp_d3d12_va)
+    } else if pp_d3d12_va == 0u64 {
+        let _ = D3dForwardHook.release_com(d3d_dev)
+    }
+    dml_hr
+}
+
 // ---------------------------------------------------------------------------
 // `IDMLObject` / `IDMLDevice` / `IDMLDevice1` COM methods (slots `3..=17`)
 // ---------------------------------------------------------------------------
@@ -355,10 +403,9 @@ pub fn dml_check_feature_support(
             if query_size < 4u32 || data_size < 4u32 {
                 return E_INVALIDARG
             }
-            if guest_rd_u32(query_data_va).is_none() {
-                return E_INVALIDARG
-            }
-            let _ = guest_wr_i32(feature_data_va, WIN32_FALSE)
+            let .Some(dt) = guest_rd_u32(query_data_va) else { return E_INVALIDARG }
+            let supported = if dml_is_supported_dtype(dt) { WIN32_TRUE } else { WIN32_FALSE }
+            let _ = guest_wr_i32(feature_data_va, supported)
             S_OK
         }
         DML_FEATURE_FEATURE_LEVELS => {
@@ -374,9 +421,20 @@ pub fn dml_check_feature_support(
             if !check_guest_span(levels_va, byte_len) {
                 return E_INVALIDARG
             }
-            // Honestly report no supported DirectML execution feature level.
-            let _ = guest_wr_u32(feature_data_va, 0u32)
-            DXGI_ERROR_UNSUPPORTED
+            let has_1_0 = false
+            for i in 0u32..count {
+                let lv = guest_rd_u32(levels_va + i.to_u64() * 4u64) ?? 0u32
+                if lv == DML_FEATURE_LEVEL_1_0 {
+                    has_1_0 = true
+                }
+            }
+            if has_1_0 {
+                let _ = guest_wr_u32(feature_data_va, DML_FEATURE_LEVEL_1_0)
+                S_OK
+            } else {
+                let _ = guest_wr_u32(feature_data_va, 0u32)
+                DXGI_ERROR_UNSUPPORTED
+            }
         }
         _ => E_INVALIDARG
     }

@@ -1,0 +1,1208 @@
+/// Clean-room MIT/Apache-2.0 Microsoft GDeflate v1 `TileStream` decompressor
+/// and compressor (`TileStreamHeader` + `tileOffsets[]` + 32-way interleaved
+/// Deflate64 bitstreams per 64 KiB tile).
+///
+/// Follows the public Microsoft DirectStorage / GDeflate 1.0 specification:
+/// - 8-byte header: `id = 0x04`, `magic = 0xFB` (`0x04 ^ 0xFF`), `num_tiles: u16`,
+///   `bitfield: u32` (`bits 0..=1`: `tile_size_idx = 1` for 64 KiB,
+///   `bits 2..=19`: `last_tile_size` where `0` denotes a full 64 KiB tile,
+///   `bits 20..=31`: `reserved = 0`).
+/// - Followed by `num_tiles` little-endian `u32` `tileOffsets`:
+///   `tileOffsets[0]` holds the compressed byte length of the LAST tile;
+///   `tileOffsets[i]` (`i >= 1`) holds the byte offset of tile `i` relative to
+///   `data_start = 8 + num_tiles * 4`.
+/// - Each tile encodes 1 or more DEFLATE/Deflate64 blocks across 32 round-robin
+///   32-bit-packet bitstreams (refilled when `bitsleft < 32`), with deferred
+///   distance decoding on the next pass of the issuing lane.
+///
+/// Pure Blood: zero C/FFI, zero `thread_local`, zero `static mut`, zero
+/// `@derive(Copy)` structs over 64 bytes.
+namespace win32_gpu_vendor
+
+pub const GDEFLATE_ID: u8 = 0x04
+pub const GDEFLATE_MAGIC: u8 = 0xFB
+pub const GDEFLATE_TILE_SIZE_IDX_64K: u32 = 1
+pub const GDEFLATE_TILE_SIZE: u64 = 65_536
+pub const GDEFLATE_HEADER_SIZE: u64 = 8
+
+pub const DSTORAGE_COMPRESSION_FASTEST: i32 = -1
+pub const DSTORAGE_COMPRESSION_DEFAULT: i32 = 0
+pub const DSTORAGE_COMPRESSION_BEST_RATIO: i32 = 1
+
+priv const GD_NUM_STREAMS: u64 = 32
+priv const GD_LOW_WATERMARK: u32 = 32
+priv const GD_PACKET_BITS: u32 = 32
+
+priv const GD_BTYPE_UNCOMPRESSED: u32 = 0
+priv const GD_BTYPE_STATIC: u32 = 1
+priv const GD_BTYPE_DYNAMIC: u32 = 2
+
+priv const GD_NUM_PRECODE: u64 = 19
+priv const GD_NUM_LITLEN: u64 = 288
+priv const GD_NUM_OFFSET: u64 = 32
+priv const GD_MAX_SYMS: u64 = 288
+priv const GD_EOB: u64 = 256
+priv const GD_MAX_PRE_LEN: u64 = 7
+priv const GD_MAX_LEN: u64 = 15
+
+priv const GD_PRE_TABLEBITS: u32 = 7
+priv const GD_PRE_ENOUGH: u64 = 128
+priv const GD_LIT_TABLEBITS: u32 = 10
+priv const GD_LIT_ENOUGH: u64 = 1334
+priv const GD_OFF_TABLEBITS: u32 = 8
+priv const GD_OFF_ENOUGH: u64 = 402
+
+priv const GD_LEN_MASK: u32 = 0xFF
+priv const GD_RES_SHIFT: u32 = 8
+priv const GD_INVALID: u32 = 1u32 << 29
+priv const GD_LITERAL: u32 = 1u32 << 30
+priv const GD_SUBTABLE: u32 = 1u32 << 31
+
+priv const GD_EXTRA_LEN_MASK: u32 = 0xFF
+priv const GD_LEN_BASE_SHIFT: u32 = 8
+priv const GD_EXTRA_OFF_SHIFT: u32 = 16
+priv const GD_OFF_BASE_MASK: u32 = 0xFFFF
+
+priv const GD_PRECODE_ORDER: [u64; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]
+
+priv const GD_LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 3,
+]
+
+priv const GD_LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16,
+]
+
+priv const GD_OFFSET_BASE: [u32; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+]
+
+priv const GD_OFFSET_EXTRA: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 14, 14,
+]
+
+@derive(Copy, Default, Eq)
+priv struct GdHeader {
+    num_tiles: u64 = 0
+    last_tile_uncomp: u64 = 0
+    total_uncomp: u64 = 0
+    data_start: u64 = 0
+}
+
+@derive(Copy, Default, Eq)
+priv struct GdDeferredCopy {
+    length: u64 = 0
+    out_pos: u64 = 0
+}
+
+priv struct GdScratch {
+    precode_res: [u32; 19]
+    litlen_res: [u32; 288]
+    offset_res: [u32; 32]
+    precode_tab: Vec<u32>
+    litlen_tab: Vec<u32>
+    offset_tab: Vec<u32>
+    static_built: bool
+    static_litlen: Vec<u32>
+    static_offset: Vec<u32>
+}
+
+priv fn make_vec_u32(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(0u32)
+    }
+    move v
+}
+
+priv fn GdScratch.new() -> GdScratch {
+    let pre: [u32; 19] = [0u32; 19]
+    for i in 0u64..GD_NUM_PRECODE {
+        pre[i] = i.to_u32() << GD_RES_SHIFT
+    }
+    let lit: [u32; 288] = [0u32; 288]
+    for i in 0u64..256u64 {
+        lit[i] = GD_LITERAL | (i.to_u32() << GD_RES_SHIFT)
+    }
+    lit[256] = 0u32
+    for s in 0u64..29u64 {
+        let base = GD_LENGTH_BASE[s].to_u32()
+        let extra = GD_LENGTH_EXTRA[s].to_u32()
+        lit[257u64 + s] = ((base << GD_LEN_BASE_SHIFT) | extra) << GD_RES_SHIFT
+    }
+    lit[286] = GD_INVALID
+    lit[287] = GD_INVALID
+
+    let off: [u32; 32] = [0u32; 32]
+    for s in 0u64..GD_NUM_OFFSET {
+        let base = GD_OFFSET_BASE[s]
+        let extra = GD_OFFSET_EXTRA[s].to_u32()
+        off[s] = ((extra << GD_EXTRA_OFF_SHIFT) | base) << GD_RES_SHIFT
+    }
+    GdScratch {
+        precode_res: pre
+        litlen_res: lit
+        offset_res: off
+        precode_tab: make_vec_u32(GD_PRE_ENOUGH)
+        litlen_tab: make_vec_u32(GD_LIT_ENOUGH)
+        offset_tab: make_vec_u32(GD_OFF_ENOUGH)
+        static_built: false
+        static_litlen: Vec.new()
+        static_offset: Vec.new()
+    }
+}
+
+priv fn copy_within_u32(mut tab: [u32], src_start: u64, len: u64, dst_start: u64) {
+    for k in 0u64..len {
+        tab[dst_start + k] = tab[src_start + k]
+    }
+}
+
+priv fn build_decode_table(
+    mut tab: [u32],
+    lens: [u8],
+    results: [u32],
+    table_bits: u32,
+    max_cw_len: u64,
+    allow_empty: bool,
+) -> bool {
+    let num_syms = lens.len()
+    if num_syms > GD_MAX_SYMS || max_cw_len > GD_MAX_LEN || max_cw_len == 0u64 {
+        return false
+    }
+    let tb = table_bits.to_u64()
+    let len_counts: [u64; 16] = [0u64; 16]
+    for i in 0u64..num_syms {
+        let lu = lens[i].to_u64()
+        if lu > max_cw_len {
+            return false
+        }
+        len_counts[lu] += 1u64
+    }
+    let offsets: [u64; 16] = [0u64; 16]
+    offsets[0] = 0u64
+    offsets[1] = len_counts[0]
+    let used_space = 0u32
+    for l in 1u64..max_cw_len {
+        offsets[l + 1u64] = offsets[l] + len_counts[l]
+        used_space = (used_space << 1) + len_counts[l].to_u32()
+    }
+    used_space = (used_space << 1) + len_counts[max_cw_len].to_u32()
+
+    let sorted: [u16; 288] = [0u16; 288]
+    for sym in 0u64..num_syms {
+        let lu = lens[sym].to_u64()
+        let pos = offsets[lu]
+        sorted[pos] = sym.to_u16()
+        offsets[lu] = pos + 1u64
+    }
+    let used_start = offsets[0]
+    let full_space = 1u32 << max_cw_len.to_u32()
+    if used_space > full_space {
+        return false
+    }
+    let main_size = 1u64 << tb
+    if tab.len() < main_size {
+        return false
+    }
+    if used_space < full_space {
+        let entry: u32 = if used_space == 0u32 {
+            if !allow_empty {
+                return false
+            }
+            GD_INVALID | 1u32
+        } else {
+            if used_space != (1u32 << (max_cw_len - 1u64).to_u32()) || len_counts[1] != 1u64 {
+                return false
+            }
+            results[sorted[used_start].to_u64()] | 1u32
+        }
+        for i in 0u64..main_size {
+            tab[i] = entry
+        }
+        return true
+    }
+
+    let sym_idx = used_start
+    let codeword = 0u64
+    let cur_len = 1u64
+    while len_counts[cur_len] == 0u64 {
+        cur_len += 1u64
+    }
+    let count = len_counts[cur_len]
+    let cur_end = 1u64 << cur_len
+
+    while cur_len <= tb {
+        loop {
+            tab[codeword] = results[sorted[sym_idx].to_u64()] | cur_len.to_u32()
+            sym_idx += 1u64
+            if codeword == cur_end - 1u64 {
+                while cur_len < tb {
+                    copy_within_u32(mut tab, 0u64, cur_end, cur_end)
+                    cur_end = cur_end << 1
+                    cur_len += 1u64
+                }
+                return true
+            }
+            let diff = (codeword ^ (cur_end - 1u64)).to_u32()
+            let bit = 1u64 << (31u32 - std.u32.leading_zeros(diff))
+            codeword = (codeword & (bit - 1u64)) | bit
+            count -= 1u64
+            if count == 0u64 {
+                break
+            }
+        }
+        loop {
+            cur_len += 1u64
+            if cur_len <= tb {
+                copy_within_u32(mut tab, 0u64, cur_end, cur_end)
+                cur_end = cur_end << 1
+            }
+            count = len_counts[cur_len]
+            if count != 0u64 {
+                break
+            }
+        }
+    }
+
+    cur_end = main_size
+    let sub_prefix = std.u64.MAX
+    let sub_start = 0u64
+    let main_mask = main_size - 1u64
+
+    loop {
+        if (codeword & main_mask) != sub_prefix {
+            sub_prefix = codeword & main_mask
+            sub_start = cur_end
+            let sub_bits = cur_len - tb
+            let sub_used = count
+            while sub_used < (1u64 << sub_bits) {
+                sub_bits += 1u64
+                if tb + sub_bits > max_cw_len {
+                    return false
+                }
+                sub_used = (sub_used << 1) + len_counts[tb + sub_bits]
+            }
+            cur_end = sub_start + (1u64 << sub_bits)
+            if cur_end > tab.len() {
+                return false
+            }
+            tab[sub_prefix] = GD_SUBTABLE | (sub_start.to_u32() << GD_RES_SHIFT) | sub_bits.to_u32()
+        }
+        let shift_len = cur_len - tb
+        let entry = results[sorted[sym_idx].to_u64()] | shift_len.to_u32()
+        sym_idx += 1u64
+        let i = sub_start + (codeword >> tb)
+        let stride = 1u64 << shift_len
+        while i < cur_end {
+            tab[i] = entry
+            i += stride
+        }
+        let limit = (1u64 << cur_len) - 1u64
+        if codeword == limit {
+            return true
+        }
+        let diff = (codeword ^ limit).to_u32()
+        let bit = 1u64 << (31u32 - std.u32.leading_zeros(diff))
+        codeword = (codeword & (bit - 1u64)) | bit
+        count -= 1u64
+        while count == 0u64 {
+            cur_len += 1u64
+            count = len_counts[cur_len]
+        }
+    }
+    true
+}
+
+priv fn ensure_static_tables(mut sc: GdScratch) -> bool {
+    if sc.static_built {
+        return true
+    }
+    let lit_lens: [u8; 288] = [0u8; 288]
+    for i in 0u64..144u64 { lit_lens[i] = 8u8 }
+    for i in 144u64..256u64 { lit_lens[i] = 9u8 }
+    for i in 256u64..280u64 { lit_lens[i] = 7u8 }
+    for i in 280u64..288u64 { lit_lens[i] = 8u8 }
+    let off_lens: [u8; 32] = [5u8; 32]
+    let st_lit = make_vec_u32(GD_LIT_ENOUGH)
+    let st_off = make_vec_u32(GD_OFF_ENOUGH)
+    let ok_l = build_decode_table(mut st_lit.view_of_mut(), lit_lens, sc.litlen_res, GD_LIT_TABLEBITS, GD_MAX_LEN, false)
+    let ok_o = build_decode_table(mut st_off.view_of_mut(), off_lens, sc.offset_res, GD_OFF_TABLEBITS, GD_MAX_LEN, true)
+    if !ok_l || !ok_o {
+        return false
+    }
+    sc.static_litlen = move st_lit
+    sc.static_offset = move st_off
+    sc.static_built = true
+    true
+}
+
+priv struct GdReader {
+    in_pos: u64
+    bitbuf: [u64; 32]
+    bitsleft: [u32; 32]
+    overrun_bits: [u32; 32]
+    copies: [GdDeferredCopy; 32]
+    idx: u64
+    is_copy: u32
+    has_overrun: bool
+}
+
+priv fn GdReader.new(src: [u8]) -> GdReader {
+    let r = GdReader {
+        in_pos: 0u64
+        bitbuf: [0u64; 32]
+        bitsleft: [0u32; 32]
+        overrun_bits: [0u32; 32]
+        copies: [GdDeferredCopy.default(); 32]
+        idx: 0u64
+        is_copy: 0u32
+        has_overrun: false
+    }
+    for _ in 0u64..GD_NUM_STREAMS {
+        r.advance(src)
+    }
+    move r
+}
+
+priv fn GdReader.reset(mut r: GdReader) {
+    r.idx = 0u64
+}
+
+priv fn GdReader.ensure_bits(mut r: GdReader, src: [u8]) {
+    let i = r.idx
+    if r.bitsleft[i] >= GD_LOW_WATERMARK {
+        return
+    }
+    let p = r.in_pos
+    if p + 4u64 <= src.len() {
+        let word = std.bytes.load_u32_le(src, p)
+        r.in_pos = p + 4u64
+        r.bitbuf[i] = r.bitbuf[i] | (word.to_u64() << r.bitsleft[i])
+        r.bitsleft[i] += GD_PACKET_BITS
+        return
+    }
+    let avail = src.len() - p
+    let w = 0u32
+    for b in 0u64..avail {
+        w = w | (src[p + b].to_u32() << (b.to_u32() * 8u32))
+    }
+    r.in_pos = src.len()
+    r.bitbuf[i] = r.bitbuf[i] | (w.to_u64() << r.bitsleft[i])
+    r.bitsleft[i] += GD_PACKET_BITS
+    r.overrun_bits[i] += (4u64 - avail).to_u32() * 8u32
+    r.has_overrun = true
+}
+
+priv fn GdReader.advance(mut r: GdReader, src: [u8]) {
+    r.ensure_bits(src)
+    r.idx = (r.idx + 1u64) & 31u64
+    r.is_copy = std.u32.rotate_right(r.is_copy, 1u32)
+}
+
+priv fn GdReader.peek(r: GdReader, n: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32
+    }
+    let mask = if n == 32u32 { std.u32.MAX } else { (1u32 << n) - 1u32 }
+    low_u32(r.bitbuf[r.idx]) & mask
+}
+
+priv fn GdReader.drop_bits(mut r: GdReader, n: u32) -> bool {
+    let i = r.idx
+    let left = r.bitsleft[i]
+    if n > left {
+        return false
+    }
+    let rem = left - n
+    if r.has_overrun && rem < r.overrun_bits[i] {
+        return false
+    }
+    if n < 64u32 {
+        r.bitbuf[i] = r.bitbuf[i] >> n
+    } else {
+        r.bitbuf[i] = 0u64
+    }
+    r.bitsleft[i] = rem
+    true
+}
+
+priv fn GdReader.pop(mut r: GdReader, n: u32) -> Option<u32> {
+    let v = r.peek(n)
+    if !r.drop_bits(n) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn GdReader.copy_active(r: GdReader) -> bool {
+    (r.is_copy & 1u32) != 0u32
+}
+
+priv fn GdReader.store_copy(mut r: GdReader, length: u64, out_pos: u64) {
+    r.copies[r.idx] = GdDeferredCopy { length, out_pos }
+    r.is_copy = r.is_copy | 1u32
+}
+
+priv fn GdReader.finish_copy(mut r: GdReader) {
+    r.is_copy = r.is_copy & 0xFFFF_FFFEu32
+}
+
+priv fn do_deferred_copy(mut r: GdReader, off_tab: [u32], mut dst: [u8]) -> bool {
+    let copy = r.copies[r.idx]
+    let entry = off_tab[r.peek(GD_OFF_TABLEBITS).to_u64()]
+    if (entry & GD_SUBTABLE) != 0u32 {
+        if !r.drop_bits(GD_OFF_TABLEBITS) { return false }
+        let sub_start = ((entry >> GD_RES_SHIFT) & 0xFFFFu32).to_u64()
+        let sub_bits = entry & GD_LEN_MASK
+        let sub_idx = sub_start + r.peek(sub_bits).to_u64()
+        if sub_idx >= off_tab.len() { return false }
+        entry = off_tab[sub_idx]
+    }
+    if (entry & GD_INVALID) != 0u32 {
+        return false
+    }
+    if !r.drop_bits(entry & GD_LEN_MASK) {
+        return false
+    }
+    let res = entry >> GD_RES_SHIFT
+    let base = res & GD_OFF_BASE_MASK
+    let extra_bits = res >> GD_EXTRA_OFF_SHIFT
+    let .Some(extra) = r.pop(extra_bits) else { return false }
+    let offset = (base + extra).to_u64()
+    if offset == 0u64 || offset > copy.out_pos || copy.out_pos + copy.length > dst.len() {
+        return false
+    }
+    let src_pos = copy.out_pos - offset
+    let dst_pos = copy.out_pos
+    for k in 0u64..copy.length {
+        dst[dst_pos + k] = dst[src_pos + k]
+    }
+    true
+}
+
+priv fn decode_huffman_loop(
+    mut r: GdReader,
+    tile_src: [u8],
+    lit_tab: [u32],
+    off_tab: [u32],
+    mut dst: [u8],
+    mut out_pos: u64,
+) -> bool {
+    r.reset()
+    loop {
+        if !r.copy_active() {
+            let entry = lit_tab[r.peek(GD_LIT_TABLEBITS).to_u64()]
+            if (entry & GD_SUBTABLE) != 0u32 {
+                if !r.drop_bits(GD_LIT_TABLEBITS) { return false }
+                let sub_start = ((entry >> GD_RES_SHIFT) & 0xFFFFu32).to_u64()
+                let sub_bits = entry & GD_LEN_MASK
+                let sub_idx = sub_start + r.peek(sub_bits).to_u64()
+                if sub_idx >= lit_tab.len() { return false }
+                entry = lit_tab[sub_idx]
+            }
+            if (entry & GD_INVALID) != 0u32 {
+                return false
+            }
+            if !r.drop_bits(entry & GD_LEN_MASK) {
+                return false
+            }
+            if (entry & GD_LITERAL) != 0u32 {
+                if out_pos == dst.len() {
+                    return false
+                }
+                dst[out_pos] = ((entry >> GD_RES_SHIFT) & 0xFFu32).to_u8()
+                out_pos += 1u64
+                r.advance(tile_src)
+                continue
+            }
+            let res = entry >> GD_RES_SHIFT
+            let base = (res >> GD_LEN_BASE_SHIFT).to_u64()
+            if base == 0u64 {
+                break
+            }
+            let extra_bits = res & GD_EXTRA_LEN_MASK
+            let .Some(extra) = r.pop(extra_bits) else { return false }
+            let length = base + extra.to_u64()
+            if length > dst.len() - out_pos {
+                return false
+            }
+            r.store_copy(length, out_pos)
+            out_pos += length
+        } else {
+            if !do_deferred_copy(mut r, off_tab, mut dst) {
+                return false
+            }
+            r.finish_copy()
+        }
+        r.advance(tile_src)
+    }
+    for _ in 0u64..GD_NUM_STREAMS {
+        if r.copy_active() {
+            if !do_deferred_copy(mut r, off_tab, mut dst) {
+                return false
+            }
+            r.finish_copy()
+        }
+        r.advance(tile_src)
+    }
+    r.is_copy == 0u32
+}
+
+priv fn decompress_tile(tile_src: [u8], mut dst: [u8], mut sc: GdScratch) -> bool {
+    if tile_src.is_empty() {
+        return false
+    }
+    let r = GdReader.new(tile_src)
+    let out_pos = 0u64
+    loop {
+        r.reset()
+        let .Some(bfinal) = r.pop(1u32) else { return false }
+        let .Some(btype) = r.pop(2u32) else { return false }
+        r.ensure_bits(tile_src)
+        if btype == GD_BTYPE_UNCOMPRESSED {
+            let .Some(len_u32) = r.pop(16u32) else { return false }
+            let len = len_u32.to_u64()
+            if len > dst.len() - out_pos {
+                return false
+            }
+            for _ in 0u64..len {
+                let .Some(b) = r.pop(8u32) else { return false }
+                dst[out_pos] = b.to_u8()
+                out_pos += 1u64
+                r.advance(tile_src)
+            }
+            for _ in 0u64..GD_NUM_STREAMS {
+                r.advance(tile_src)
+            }
+        } else if btype == GD_BTYPE_STATIC {
+            if !ensure_static_tables(mut sc) {
+                return false
+            }
+            if !decode_huffman_loop(mut r, tile_src, sc.static_litlen.view_of(), sc.static_offset.view_of(), mut dst, mut out_pos) {
+                return false
+            }
+        } else if btype == GD_BTYPE_DYNAMIC {
+            let .Some(hlit) = r.pop(5u32) else { return false }
+            let .Some(hdist) = r.pop(5u32) else { return false }
+            let .Some(hclen) = r.pop(4u32) else { return false }
+            let num_litlen = hlit.to_u64() + 257u64
+            let num_offset = hdist.to_u64() + 1u64
+            let num_precode = hclen.to_u64() + 4u64
+            r.ensure_bits(tile_src)
+            let pre_lens: [u8; 19] = [0u8; 19]
+            for k in 0u64..num_precode {
+                let .Some(pl) = r.pop(3u32) else { return false }
+                pre_lens[GD_PRECODE_ORDER[k]] = pl.to_u8()
+                r.advance(tile_src)
+            }
+            if !build_decode_table(mut sc.precode_tab.view_of_mut(), pre_lens, sc.precode_res, GD_PRE_TABLEBITS, GD_MAX_PRE_LEN, false) {
+                return false
+            }
+            r.reset()
+            let total_lens = num_litlen + num_offset
+            let lens: [u8; 320] = [0u8; 320]
+            let i = 0u64
+            while i < total_lens {
+                let entry = sc.precode_tab[r.peek(GD_PRE_TABLEBITS).to_u64()]
+                if !r.drop_bits(entry & GD_LEN_MASK) { return false }
+                let presym = entry >> GD_RES_SHIFT
+                if presym < 16u32 {
+                    lens[i] = presym.to_u8()
+                    i += 1u64
+                } else if presym == 16u32 {
+                    if i == 0u64 { return false }
+                    let rep_val = lens[i - 1u64]
+                    let .Some(ex) = r.pop(2u32) else { return false }
+                    let rep = 3u64 + ex.to_u64()
+                    if i + rep > total_lens { return false }
+                    for _ in 0u64..rep {
+                        lens[i] = rep_val
+                        i += 1u64
+                    }
+                } else if presym == 17u32 {
+                    let .Some(ex) = r.pop(3u32) else { return false }
+                    let rep = 3u64 + ex.to_u64()
+                    if i + rep > total_lens { return false }
+                    for _ in 0u64..rep {
+                        lens[i] = 0u8
+                        i += 1u64
+                    }
+                } else if presym == 18u32 {
+                    let .Some(ex) = r.pop(7u32) else { return false }
+                    let rep = 11u64 + ex.to_u64()
+                    if i + rep > total_lens { return false }
+                    for _ in 0u64..rep {
+                        lens[i] = 0u8
+                        i += 1u64
+                    }
+                } else {
+                    return false
+                }
+                r.advance(tile_src)
+            }
+            if lens[GD_EOB] == 0u8 {
+                return false
+            }
+            let lit_slice = Vec.zeroed_u8(num_litlen)
+            for k in 0u64..num_litlen { lit_slice[k] = lens[k] }
+            let off_slice = Vec.zeroed_u8(num_offset)
+            for k in 0u64..num_offset { off_slice[k] = lens[num_litlen + k] }
+            if !build_decode_table(mut sc.offset_tab.view_of_mut(), off_slice.view_of(), sc.offset_res, GD_OFF_TABLEBITS, GD_MAX_LEN, true) {
+                return false
+            }
+            if !build_decode_table(mut sc.litlen_tab.view_of_mut(), lit_slice.view_of(), sc.litlen_res, GD_LIT_TABLEBITS, GD_MAX_LEN, false) {
+                return false
+            }
+            if !decode_huffman_loop(mut r, tile_src, sc.litlen_tab.view_of(), sc.offset_tab.view_of(), mut dst, mut out_pos) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if bfinal != 0u32 {
+            break
+        }
+    }
+    out_pos == dst.len()
+}
+
+// ---------------------------------------------------------------------------
+// GDeflate v1 container header & public decompression API
+// ---------------------------------------------------------------------------
+
+priv fn parse_header(src: [u8]) -> Result<GdHeader, i32> {
+    if src.len() < GDEFLATE_HEADER_SIZE {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    if src[0] != GDEFLATE_ID || src[1] != GDEFLATE_MAGIC {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    let num_tiles = std.bytes.load_u16_le(src, 2u64).to_u64()
+    let bitfield = std.bytes.load_u32_le(src, 4u64)
+    let tile_size_idx = bitfield & 0x3u32
+    let last_field = ((bitfield >> 2) & 0x3_FFFFu32).to_u64()
+    let reserved = bitfield >> 20
+    if reserved != 0u32 || tile_size_idx != GDEFLATE_TILE_SIZE_IDX_64K || last_field >= GDEFLATE_TILE_SIZE {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    if num_tiles == 0u64 {
+        if last_field != 0u64 {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        return .Ok(GdHeader { num_tiles: 0u64, last_tile_uncomp: 0u64, total_uncomp: 0u64, data_start: GDEFLATE_HEADER_SIZE })
+    }
+    let .Ok(table_bytes) = (try port_bytes.checked_mul_u64(num_tiles, 4u64)) else {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    let .Ok(data_start) = (try port_bytes.checked_add_u64(GDEFLATE_HEADER_SIZE, table_bytes)) else {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    if src.len() < data_start {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    let last_tile_uncomp = if last_field == 0u64 { GDEFLATE_TILE_SIZE } else { last_field }
+    let .Ok(prefix_bytes) = (try port_bytes.checked_mul_u64(num_tiles - 1u64, GDEFLATE_TILE_SIZE)) else {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    let .Ok(total_uncomp) = (try port_bytes.checked_add_u64(prefix_bytes, last_tile_uncomp)) else {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    .Ok(GdHeader { num_tiles, last_tile_uncomp, total_uncomp, data_start })
+}
+
+/// Return the declared uncompressed byte length of a GDeflate v1 stream header.
+pub fn gdeflate_uncompressed_size(src: [u8]) -> Result<u64, i32> {
+    match parse_header(src) {
+        .Ok(h) => .Ok(h.total_uncomp)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+/// Decompress a GDeflate v1 `TileStream` into `dst`. Returns exact bytes written.
+pub fn gdeflate_decompress_into(src: [u8], mut dst: [u8]) -> Result<u64, i32> {
+    let hdr = match parse_header(src) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if hdr.total_uncomp > dst.len() {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    if hdr.num_tiles == 0u64 {
+        return .Ok(0u64)
+    }
+    let last_comp_size = std.bytes.load_u32_le(src, GDEFLATE_HEADER_SIZE).to_u64()
+    let ranges: Vec<(u64, u64, u64)> = Vec.with_capacity(hdr.num_tiles)
+    for i in 0u64..hdr.num_tiles {
+        let rel_start = if i == 0u64 {
+            0u64
+        } else {
+            std.bytes.load_u32_le(src, GDEFLATE_HEADER_SIZE + i * 4u64).to_u64()
+        }
+        let rel_end = if i + 1u64 < hdr.num_tiles {
+            std.bytes.load_u32_le(src, GDEFLATE_HEADER_SIZE + (i + 1u64) * 4u64).to_u64()
+        } else {
+            let .Ok(e) = (try port_bytes.checked_add_u64(rel_start, last_comp_size)) else {
+                return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+            }
+            e
+        }
+        if rel_start >= rel_end {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        let .Ok(abs_start) = (try port_bytes.checked_add_u64(hdr.data_start, rel_start)) else {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        let .Ok(abs_end) = (try port_bytes.checked_add_u64(hdr.data_start, rel_end)) else {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        if abs_end > src.len() {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        let tile_uncomp = if i + 1u64 < hdr.num_tiles { GDEFLATE_TILE_SIZE } else { hdr.last_tile_uncomp }
+        ranges.push((abs_start, abs_end, tile_uncomp))
+    }
+    let sc = GdScratch.new()
+    let tile_buf = Vec.zeroed_u8(GDEFLATE_TILE_SIZE)
+    for i in 0u64..hdr.num_tiles {
+        let seg = ranges[i]
+        let t_src = Vec.zeroed_u8(seg.1 - seg.0)
+        for k in 0u64..t_src.len() {
+            t_src[k] = src[seg.0 + k]
+        }
+        let t_len = seg.2
+        if !decompress_tile(t_src.view_of(), mut tile_buf.items.slice_mut(0u64, t_len), mut sc) {
+            return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+        }
+        let out_off = i * GDEFLATE_TILE_SIZE
+        for k in 0u64..t_len {
+            dst[out_off + k] = tile_buf[k]
+        }
+    }
+    .Ok(hdr.total_uncomp)
+}
+
+/// Decompress a GDeflate v1 `TileStream`. When `expected_uncompressed` is
+/// `.Some(n)`, verifies the declared output fits within `n` (rejecting exact
+/// mismatch or oversized headers).
+pub fn gdeflate_decompress(src: [u8], expected_uncompressed: Option<u32>) -> Result<Vec<u8>, i32> {
+    let hdr = match parse_header(src) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if hdr.total_uncomp > MAX_DSTORAGE_FILE_BYTES {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    if expected_uncompressed is .Some(exp) && exp != 0u32 && hdr.total_uncomp != exp.to_u64() {
+        return .Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    }
+    let out = Vec.zeroed_u8(hdr.total_uncomp)
+    match gdeflate_decompress_into(src, mut out.view_of_mut()) {
+        .Ok(_) => .Ok(move out)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GDeflate v1 32-stream encoder (Uncompressed + Static Huffman / LZ77)
+// ---------------------------------------------------------------------------
+
+priv struct GdWriter {
+    out: Vec<u8>
+    bitbuf: [u64; 32]
+    bitcount: [u32; 32]
+    write_off: [u64; 32]
+    next_off: [Option<u64>; 32]
+    input_bitcount: [u32; 32]
+    idx: u64
+}
+
+priv fn GdWriter.new(cap: u64) -> GdWriter {
+    let init_cap = if cap < 128u64 { 128u64 } else { cap }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
+    let write_off: [u64; 32] = [0u64; 32]
+    for n in 0u64..GD_NUM_STREAMS {
+        write_off[n] = n * 4u64
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+    }
+    GdWriter {
+        out: move out
+        bitbuf: [0u64; 32]
+        bitcount: [0u32; 32]
+        write_off
+        next_off: [.None; 32]
+        input_bitcount: [GD_PACKET_BITS; 32]
+        idx: 0u64
+    }
+}
+
+priv fn GdWriter.reset(mut w: GdWriter) {
+    w.idx = 0u64
+}
+
+priv fn GdWriter.advance(mut w: GdWriter) -> u32 {
+    w.idx = (w.idx + 1u64) & 31u64
+    if w.idx == 0u64 { 1u32 } else { 0u32 }
+}
+
+priv fn GdWriter.flush_packet(mut w: GdWriter) {
+    let i = w.idx
+    let off = w.write_off[i]
+    let word = low_u32(w.bitbuf[i])
+    w.out[off + 0u64] = (word & 0xFFu32).to_u8()
+    w.out[off + 1u64] = ((word >> 8) & 0xFFu32).to_u8()
+    w.out[off + 2u64] = ((word >> 16) & 0xFFu32).to_u8()
+    w.out[off + 3u64] = ((word >> 24) & 0xFFu32).to_u8()
+    w.bitbuf[i] = w.bitbuf[i] >> GD_PACKET_BITS
+    w.bitcount[i] = if w.bitcount[i] > GD_PACKET_BITS { w.bitcount[i] - GD_PACKET_BITS } else { 0u32 }
+    if w.next_off[i] is .Some(next) {
+        w.write_off[i] = next
+        w.next_off[i] = .None
+    }
+}
+
+priv fn GdWriter.add_bits(mut w: GdWriter, bits: u64, num_bits: u32) {
+    if num_bits == 0u32 {
+        return
+    }
+    let i = w.idx
+    w.bitbuf[i] = w.bitbuf[i] | (bits << w.bitcount[i])
+    w.bitcount[i] += num_bits
+    w.input_bitcount[i] -= num_bits
+    if w.bitcount[i] >= GD_LOW_WATERMARK {
+        w.flush_packet()
+    }
+    if w.input_bitcount[i] < GD_LOW_WATERMARK && w.next_off[i].is_none() {
+        let off = w.out.len()
+        w.out.push(0u8)
+        w.out.push(0u8)
+        w.out.push(0u8)
+        w.out.push(0u8)
+        w.next_off[i] = .Some(off)
+        w.input_bitcount[i] += GD_PACKET_BITS
+    }
+}
+
+priv fn GdWriter.finish(mut w: GdWriter) -> Vec<u8> {
+    for _ in 0u64..GD_NUM_STREAMS {
+        w.flush_packet()
+        let _ = w.advance()
+    }
+    std.mem.replace(mut w.out, Vec.new())
+}
+
+@derive(Copy, Default, Eq)
+priv struct GdPendingCopy {
+    round: u32 = 0
+    offset_bits: u32 = 0
+    offset_bitcount: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum GdToken {
+    Lit(u8)
+    Match { len: u16, dist: u32 }
+}
+
+priv fn bit_reverse_u16(val: u16, bits: u8) -> u16 {
+    let v = val
+    let r = 0u16
+    for _ in 0u8..bits {
+        r = (r << 1) | (v & 1u16)
+        v = v >> 1
+    }
+    r
+}
+
+priv fn length_to_slot(len: u64) -> u64 {
+    if len <= 10u64 {
+        return len - 3u64
+    }
+    if len <= 258u64 {
+        for s in 8u64..28u64 {
+            let base = GD_LENGTH_BASE[s].to_u64()
+            let span = 1u64 << GD_LENGTH_EXTRA[s].to_u64()
+            if len < base + span {
+                return s
+            }
+        }
+    }
+    28u64
+}
+
+priv fn offset_to_slot(offset: u64) -> u64 {
+    if offset <= 4u64 {
+        return offset - 1u64
+    }
+    let v = (offset - 1u64).to_u32()
+    let msb = 31u32 - std.u32.leading_zeros(v)
+    ((msb << 1) + ((v >> (msb - 1u32)) & 1u32)).to_u64()
+}
+
+@overflow(wrap)
+priv fn gd_hash3(b0: u8, b1: u8, b2: u8) -> u64 {
+    let v = b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
+    ((v * 0x1E35_A7BDu32) >> 18).to_u64()
+}
+
+priv fn lz77_tokenize(src: [u8], max_chain: u64) -> Vec<GdToken> {
+    let n = src.len()
+    let head: Vec<u32> = Vec.with_capacity(16_384u64)
+    for _ in 0u64..16_384u64 { head.push(std.u32.MAX) }
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { prev.push(std.u32.MAX) }
+    let tokens: Vec<GdToken> = Vec.with_capacity(n / 2u64 + 16u64)
+    let pos = 0u64
+    while pos < n {
+        let best_len = 0u64
+        let best_dist = 0u64
+        if pos + 3u64 <= n && max_chain > 0u64 {
+            let h = gd_hash3(src[pos], src[pos + 1u64], src[pos + 2u64])
+            let cur = head[h]
+            prev[pos] = cur
+            head[h] = pos.to_u32()
+            let rem = n - pos
+            let max_len = if rem < 65_535u64 { rem } else { 65_535u64 }
+            let steps = 0u64
+            while cur != std.u32.MAX && steps < max_chain {
+                let cand = cur.to_u64()
+                let dist = pos - cand
+                if dist == 0u64 || dist > GDEFLATE_TILE_SIZE {
+                    break
+                }
+                if best_len < 3u64 || (cand + best_len < n && src[cand + best_len] == src[pos + best_len] && src[cand] == src[pos]) {
+                    let mlen = 0u64
+                    while mlen < max_len && src[cand + mlen] == src[pos + mlen] {
+                        mlen += 1u64
+                    }
+                    if mlen >= 3u64 && mlen > best_len {
+                        best_len = mlen
+                        best_dist = dist
+                        if best_len >= 128u64 || best_len == max_len {
+                            break
+                        }
+                    }
+                }
+                cur = prev[cand]
+                steps += 1u64
+            }
+        }
+        if best_len >= 3u64 {
+            tokens.push(.Match { len: best_len.to_u16(), dist: best_dist.to_u32() })
+            pos += best_len
+        } else {
+            tokens.push(.Lit(src[pos]))
+            pos += 1u64
+        }
+    }
+    move tokens
+}
+
+priv fn encode_tile_uncompressed(src: [u8]) -> Vec<u8> {
+    let w = GdWriter.new(src.len() + 256u64)
+    let off = 0u64
+    loop {
+        let rem = src.len() - off
+        let chunk_len = if rem < 65_535u64 { rem } else { 65_535u64 }
+        let is_final = off + chunk_len == src.len()
+        w.reset()
+        w.add_bits(if is_final { 1u64 } else { 0u64 }, 1u32)
+        w.add_bits(GD_BTYPE_UNCOMPRESSED.to_u64(), 2u32)
+        w.add_bits(chunk_len, 16u32)
+        for k in 0u64..chunk_len {
+            w.add_bits(src[off + k].to_u64(), 8u32)
+            let _ = w.advance()
+        }
+        off += chunk_len
+        if is_final {
+            break
+        }
+    }
+    w.finish()
+}
+
+priv fn flush_prev_round_copies(mut w: GdWriter, mut copies: [GdPendingCopy; 32], mut round: u32) {
+    while round > 1u32 && copies[w.idx].round == round - 1u32 {
+        let c = copies[w.idx]
+        copies[w.idx].round = 0u32
+        w.add_bits(c.offset_bits.to_u64(), c.offset_bitcount)
+        round += w.advance()
+    }
+}
+
+priv fn encode_tile_static(src: [u8], tokens: [GdToken]) -> Vec<u8> {
+    let lit_len: [u8; 288] = [0u8; 288]
+    for i in 0u64..144u64 { lit_len[i] = 8u8 }
+    for i in 144u64..256u64 { lit_len[i] = 9u8 }
+    for i in 256u64..280u64 { lit_len[i] = 7u8 }
+    for i in 280u64..288u64 { lit_len[i] = 8u8 }
+    let bl_count: [u16; 16] = [0u16; 16]
+    for i in 0u64..GD_NUM_LITLEN {
+        bl_count[lit_len[i].to_u64()] += 1u16
+    }
+    let next_code: [u16; 16] = [0u16; 16]
+    let code = 0u16
+    for bits in 1u64..=15u64 {
+        code = (code + bl_count[bits - 1u64]) << 1
+        next_code[bits] = code
+    }
+    let lit_code: [u16; 288] = [0u16; 288]
+    for sym in 0u64..GD_NUM_LITLEN {
+        let l = lit_len[sym]
+        let lu = l.to_u64()
+        lit_code[sym] = bit_reverse_u16(next_code[lu], l)
+        next_code[lu] += 1u16
+    }
+    let off_code: [u16; 32] = [0u16; 32]
+    for sym in 0u64..GD_NUM_OFFSET {
+        off_code[sym] = bit_reverse_u16(sym.to_u16(), 5u8)
+    }
+
+    let w = GdWriter.new(src.len() + 256u64)
+    w.reset()
+    w.add_bits(1u64, 1u32)
+    w.add_bits(GD_BTYPE_STATIC.to_u64(), 2u32)
+
+    let copies: [GdPendingCopy; 32] = [GdPendingCopy.default(); 32]
+    let round = 1u32
+    w.reset()
+    for i in 0u64..tokens.len() {
+        flush_prev_round_copies(mut w, mut copies, mut round)
+        match tokens[i] {
+            .Lit(b) => {
+                let sym = b.to_u64()
+                w.add_bits(lit_code[sym].to_u64(), lit_len[sym].to_u32())
+                round += w.advance()
+            }
+            .Match { len, dist } => {
+                let lslot = length_to_slot(len.to_u64())
+                let lsym = 257u64 + lslot
+                w.add_bits(lit_code[lsym].to_u64(), lit_len[lsym].to_u32())
+                let lextra = GD_LENGTH_EXTRA[lslot].to_u32()
+                if lextra > 0u32 {
+                    w.add_bits((len - GD_LENGTH_BASE[lslot]).to_u64(), lextra)
+                }
+                let oslot = offset_to_slot(dist.to_u64())
+                let ocode = off_code[oslot].to_u32()
+                let oextra = GD_OFFSET_EXTRA[oslot].to_u32()
+                let obits = ocode | ((dist - GD_OFFSET_BASE[oslot]) << 5)
+                copies[w.idx] = GdPendingCopy { round, offset_bits: obits, offset_bitcount: 5u32 + oextra }
+                round += w.advance()
+            }
+        }
+    }
+    flush_prev_round_copies(mut w, mut copies, mut round)
+    w.add_bits(lit_code[GD_EOB].to_u64(), lit_len[GD_EOB].to_u32())
+    round += w.advance()
+
+    let split = w.idx
+    for n in split..GD_NUM_STREAMS {
+        let c = copies[n]
+        if round > 1u32 && c.round == round - 1u32 {
+            w.idx = n
+            w.add_bits(c.offset_bits.to_u64(), c.offset_bitcount)
+        }
+    }
+    for n in 0u64..split {
+        let c = copies[n]
+        if c.round == round {
+            w.idx = n
+            w.add_bits(c.offset_bits.to_u64(), c.offset_bitcount)
+        }
+    }
+    w.finish()
+}
+
+/// Conservative upper bound on the compressed byte length of a GDeflate v1 stream.
+pub fn gdeflate_compress_bound(uncompressed_size: u64) -> u64 {
+    if uncompressed_size == 0u64 {
+        return GDEFLATE_HEADER_SIZE
+    }
+    let num_tiles = (uncompressed_size + (GDEFLATE_TILE_SIZE - 1u64)) / GDEFLATE_TILE_SIZE
+    let overhead = num_tiles * (4u64 + 512u64)
+    GDEFLATE_HEADER_SIZE + overhead + uncompressed_size
+}
+
+/// Compress `src` into a GDeflate v1 `TileStream` using 64 KiB tiles.
+/// Uses uncompressed stored tiles when `setting == -99` (internal helper) or
+/// when a tile does not shrink under static Huffman + LZ77.
+pub fn gdeflate_compress(src: [u8], setting: i32) -> Result<Vec<u8>, i32> {
+    if src.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(GDEFLATE_HEADER_SIZE)
+        out.push_byte(GDEFLATE_ID)
+        out.push_byte(GDEFLATE_MAGIC)
+        out.push_u16_le(0u16)
+        out.push_u32_le(GDEFLATE_TILE_SIZE_IDX_64K)
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    let num_tiles = (src.len() + (GDEFLATE_TILE_SIZE - 1u64)) / GDEFLATE_TILE_SIZE
+    if num_tiles > 65_535u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let tile_offsets = make_vec_u32(num_tiles)
+    let tile_data = std.bytes.Bytes.with_capacity(src.len() + num_tiles * 256u64)
+    let max_chain: u64 = if setting == -99i32 {
+        0u64
+    } else if setting == DSTORAGE_COMPRESSION_FASTEST {
+        4u64
+    } else if setting == DSTORAGE_COMPRESSION_BEST_RATIO {
+        32u64
+    } else {
+        12u64
+    }
+    for i in 0u64..num_tiles {
+        let start = i * GDEFLATE_TILE_SIZE
+        let rem = src.len() - start
+        let clen = if rem < GDEFLATE_TILE_SIZE { rem } else { GDEFLATE_TILE_SIZE }
+        let chunk = Vec.zeroed_u8(clen)
+        for k in 0u64..clen { chunk[k] = src[start + k] }
+        let rel_off = tile_data.len()
+        if rel_off > std.u32.MAX.to_u64() {
+            return .Err(E_INVALIDARG)
+        }
+        let comp: Vec<u8> = if setting == -99i32 {
+            encode_tile_uncompressed(chunk.view_of())
+        } else {
+            let toks = lz77_tokenize(chunk.view_of(), max_chain)
+            let huff = encode_tile_static(chunk.view_of(), toks.view_of())
+            if huff.len() <= clen + 140u64 {
+                move huff
+            } else {
+                let stored = encode_tile_uncompressed(chunk.view_of())
+                if stored.len() < huff.len() { move stored } else { move huff }
+            }
+        }
+        if i > 0u64 {
+            tile_offsets[i] = rel_off.to_u32()
+        }
+        if i + 1u64 == num_tiles {
+            if comp.len() > std.u32.MAX.to_u64() {
+                return .Err(E_INVALIDARG)
+            }
+            tile_offsets[0] = comp.len().to_u32()
+        }
+        tile_data.push_bytes(comp.view_of())
+    }
+    let last_len = src.len() - (num_tiles - 1u64) * GDEFLATE_TILE_SIZE
+    let last_field = if last_len == GDEFLATE_TILE_SIZE { 0u32 } else { last_len.to_u32() }
+    let bitfield = (GDEFLATE_TILE_SIZE_IDX_64K & 0x3u32) | ((last_field & 0x3_FFFFu32) << 2)
+    let out = std.bytes.Bytes.with_capacity(GDEFLATE_HEADER_SIZE + num_tiles * 4u64 + tile_data.len())
+    out.push_byte(GDEFLATE_ID)
+    out.push_byte(GDEFLATE_MAGIC)
+    out.push_u16_le(num_tiles.to_u16())
+    out.push_u32_le(bitfield)
+    for i in 0u64..num_tiles {
+        out.push_u32_le(tile_offsets[i])
+    }
+    let td = std.bytes.Bytes.into_vec(move tile_data)
+    out.push_bytes(td.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

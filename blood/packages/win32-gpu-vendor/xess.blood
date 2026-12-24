@@ -360,3 +360,432 @@ pub fn xess_start_dump(ctx: u64, dump_params_va: u64) -> i32 {
 pub fn intc_d3d12_get_application_info(_ext_ctx: u64, _app_info_va: u64) -> i32 {
     E_NOINTERFACE
 }
+
+// ---------------------------------------------------------------------------
+// Stateful / `UpscalerBackendHook`-backed XeSS runtime (called by `dispatch.blood`)
+// ---------------------------------------------------------------------------
+
+pub const XESS_INIT_FLAG_HIGH_RES_MV: u32 = 1u32 << 0
+pub const XESS_INIT_FLAG_INVERTED_DEPTH: u32 = 1u32 << 1
+pub const XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK: u32 = 1u32 << 3
+pub const XESS_INIT_FLAG_LDR_INPUT_COLOR: u32 = 1u32 << 6
+pub const XESS_INIT_FLAG_JITTERED_MV: u32 = 1u32 << 7
+pub const XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE: u32 = 1u32 << 8
+
+priv const XESS_CTX_HANDLE_BASE: u64 = 0x0058_4553_0000_0000
+
+priv struct XessContextBody {
+    alive: bool
+    gen: u32
+    device_va: u64
+    initialized: bool
+    legacy_scale: bool
+    out_w: u32
+    out_h: u32
+    quality: u32
+    init_flags: u32
+    network_model: u32
+    jitter_scale_x: u32
+    jitter_scale_y: u32
+    vel_scale_x: u32
+    vel_scale_y: u32
+    exposure_mult: u32
+    backend_handle: u64
+    raw_init_params: Vec<u8>
+}
+
+priv fn XessContextBody.empty(gen: u32) -> XessContextBody {
+    XessContextBody {
+        alive: false
+        gen
+        device_va: 0u64
+        initialized: false
+        legacy_scale: false
+        out_w: 0u32
+        out_h: 0u32
+        quality: XESS_QUALITY_SETTING_QUALITY
+        init_flags: 0u32
+        network_model: 0u32
+        jitter_scale_x: 0x3F80_0000u32
+        jitter_scale_y: 0x3F80_0000u32
+        vel_scale_x: 0x3F80_0000u32
+        vel_scale_y: 0x3F80_0000u32
+        exposure_mult: 0x3F80_0000u32
+        backend_handle: 0u64
+        raw_init_params: Vec.new()
+    }
+}
+
+priv fn make_xess_handle(slot: u32, gen: u32) -> u64 {
+    XESS_CTX_HANDLE_BASE | ((gen & 0xFFFFu32).to_u64() << 16) | (slot & 0xFFFFu32).to_u64()
+}
+
+priv fn resolve_xess_slot(state: GpuVendorState, handle: u64) -> Option<u64> {
+    if (handle & 0xFFFF_FFFF_0000_0000u64) != XESS_CTX_HANDLE_BASE {
+        return .None
+    }
+    let idx = handle & 0xFFFFu64
+    let gen = ((handle >> 16) & 0xFFFFu64).to_u32()
+    if idx >= state.xess_contexts.len() {
+        return .None
+    }
+    let c = state.xess_contexts[idx]
+    if !c.alive || (c.gen & 0xFFFFu32) != gen {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn take_xess_ctx(mut state: GpuVendorState, idx: u64) -> XessContextBody {
+    try { state.xess_contexts.replace(idx, XessContextBody.empty(1u32))? } catch { NotFound => XessContextBody.empty(1u32) }
+}
+
+priv fn put_xess_ctx(mut state: GpuVendorState, idx: u64, move body: XessContextBody) {
+    let _ = try { state.xess_contexts.replace(idx, move body)? } catch { NotFound => XessContextBody.empty(1u32) }
+}
+
+pub fn xess_create_context_with_hook(
+    mut state: GpuVendorState,
+    device_va: u64,
+    out_ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    zero_out_ptr(out_ctx_va)
+    if state.destroyed || device_va == 0u64 || out_ctx_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if !any_upscaler_available() {
+        return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+    }
+    let body = XessContextBody.empty(1u32)
+    body.alive = true
+    body.device_va = device_va
+    let (slot, gen) = match state.free_xess_contexts.try_pop() {
+        .Some(idx) => {
+            let g = next_gen(state.xess_contexts[idx.to_u64()].gen)
+            body.gen = g
+            put_xess_ctx(mut state, idx.to_u64(), move body)
+            (idx, g)
+        }
+        .None => {
+            if state.xess_contexts.len() >= 65_535u64 {
+                return XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY
+            }
+            let idx = state.xess_contexts.len().to_u32()
+            state.xess_contexts.push(move body)
+            (idx, 1u32)
+        }
+    }
+    let h = make_xess_handle(slot, gen)
+    if !guest_wr_u64(out_ctx_va, h) {
+        put_xess_ctx(mut state, slot.to_u64(), XessContextBody.empty(gen))
+        state.free_xess_contexts.push(slot)
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    XESS_RESULT_SUCCESS
+}
+
+pub fn xess_destroy_context_with_hook(
+    mut state: GpuVendorState,
+    ctx: u64,
+) -> i32 needs { UpscalerBackendHook } {
+    let .Some(idx) = resolve_xess_slot(state, ctx) else {
+        return XESS_RESULT_ERROR_INVALID_CONTEXT
+    }
+    let body = take_xess_ctx(mut state, idx)
+    if body.backend_handle != 0u64 {
+        UpscalerBackendHook.destroy(body.backend_handle)
+    }
+    put_xess_ctx(mut state, idx, XessContextBody.empty(body.gen))
+    state.free_xess_contexts.push(idx.to_u32())
+    XESS_RESULT_SUCCESS
+}
+
+pub fn xess_init_with_hook(
+    mut state: GpuVendorState,
+    ctx: u64,
+    params_va: u64,
+    byte_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    if params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if !any_upscaler_available() {
+        return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+    }
+    let .Some(idx) = resolve_xess_slot(state, ctx) else {
+        return XESS_RESULT_ERROR_INVALID_CONTEXT
+    }
+    let .Some(raw) = guest_read_bytes(params_va, byte_size) else {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    let v = raw.view_of()
+    let ow = std.bytes.load_u32_le(v, 0u64)
+    let oh = std.bytes.load_u32_le(v, 4u64)
+    let quality = std.bytes.load_u32_le(v, 8u64)
+    let flags = std.bytes.load_u32_le(v, 12u64)
+    let body = take_xess_ctx(mut state, idx)
+    let .Some((opt_in, _, _)) = xess_compute_optimal_input_resolutions(Xess2d { x: ow, y: oh }, quality, body.legacy_scale) else {
+        put_xess_ctx(mut state, idx, move body)
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if body.backend_handle != 0u64 {
+        UpscalerBackendHook.destroy(body.backend_handle)
+        body.backend_handle = 0u64
+    }
+    let uflags = 0u32
+    if (flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
+    if (flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
+    if (flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
+    if (flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV }
+    if (flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32 { uflags = uflags | UPSCALER_FLAG_JITTERED_MV }
+    if (flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) != 0u32 { uflags = uflags | UPSCALER_FLAG_REACTIVE_MASK }
+    let cdesc = UpscalerCreateDesc {
+        input_width: opt_in.x
+        input_height: opt_in.y
+        output_width: ow
+        output_height: oh
+        flags: uflags
+        device_va: body.device_va
+        ..UpscalerCreateDesc.default()
+    }
+    let created: Result<u64, i32> = if UpscalerBackendHook.is_available(.Temporal) {
+        UpscalerBackendHook.create_temporal(cdesc)
+    } else if UpscalerBackendHook.is_available(.Spatial) {
+        UpscalerBackendHook.create_spatial(cdesc)
+    } else {
+        .Err(E_NOTIMPL)
+    }
+    let .Ok(bh) = created else {
+        put_xess_ctx(mut state, idx, move body)
+        return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+    }
+    body.initialized = true
+    body.out_w = ow
+    body.out_h = oh
+    body.quality = quality
+    body.init_flags = flags
+    body.backend_handle = bh
+    body.raw_init_params = move raw
+    put_xess_ctx(mut state, idx, move body)
+    XESS_RESULT_SUCCESS
+}
+
+pub fn xess_execute_with_hook(
+    state: GpuVendorState,
+    ctx: u64,
+    cmd_list_va: u64,
+    params_va: u64,
+    require_cmd_list: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    if (require_cmd_list && cmd_list_va == 0u64) || params_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    if !any_upscaler_available() {
+        return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+    }
+    let .Some(idx) = resolve_xess_slot(state, ctx) else {
+        return XESS_RESULT_ERROR_INVALID_CONTEXT
+    }
+    let body = state.xess_contexts[idx]
+    if !body.initialized || body.backend_handle == 0u64 {
+        return XESS_RESULT_ERROR_UNINITIALIZED
+    }
+    let color_va = guest_rd_u64(params_va + 0x00u64) ?? 0u64
+    let vel_va = guest_rd_u64(params_va + 0x08u64) ?? 0u64
+    let depth_va = guest_rd_u64(params_va + 0x10u64) ?? 0u64
+    let exp_va = guest_rd_u64(params_va + 0x18u64) ?? 0u64
+    let resp_va = guest_rd_u64(params_va + 0x20u64) ?? 0u64
+    let out_va = guest_rd_u64(params_va + 0x28u64) ?? 0u64
+    if color_va == 0u64 || out_va == 0u64 {
+        return XESS_RESULT_ERROR_INVALID_ARGUMENT
+    }
+    let jx = std.f32.from_bits(guest_rd_u32(params_va + 0x30u64) ?? 0u32) * std.f32.from_bits(body.jitter_scale_x)
+    let jy = std.f32.from_bits(guest_rd_u32(params_va + 0x34u64) ?? 0u32) * std.f32.from_bits(body.jitter_scale_y)
+    let exp_s = std.f32.from_bits(guest_rd_u32(params_va + 0x38u64) ?? 0x3F80_0000u32) * std.f32.from_bits(body.exposure_mult)
+    let reset = (guest_rd_u32(params_va + 0x3Cu64) ?? 0u32) != 0u32
+    let in_w = guest_rd_u32(params_va + 0x40u64) ?? 0u32
+    let in_h = guest_rd_u32(params_va + 0x44u64) ?? 0u32
+    let eval = UpscalerEvalDesc {
+        context_id: ctx
+        cmd_list_va
+        color_va
+        depth_va
+        motion_va: vel_va
+        exposure_va: exp_va
+        reactive_va: resp_va
+        output_va: out_va
+        render_width: in_w
+        render_height: in_h
+        output_width: body.out_w
+        output_height: body.out_h
+        jitter_x_bits: std.f32.to_bits(jx)
+        jitter_y_bits: std.f32.to_bits(jy)
+        mv_scale_x_bits: body.vel_scale_x
+        mv_scale_y_bits: body.vel_scale_y
+        exposure_scale_bits: std.f32.to_bits(exp_s)
+        reset
+        depth_reversed: (body.init_flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0u32
+        is_hdr: (body.init_flags & XESS_INIT_FLAG_LDR_INPUT_COLOR) == 0u32
+        auto_exposure: (body.init_flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) != 0u32
+        output_res_mv: (body.init_flags & XESS_INIT_FLAG_HIGH_RES_MV) != 0u32
+        jittered_mv: (body.init_flags & XESS_INIT_FLAG_JITTERED_MV) != 0u32
+        ..UpscalerEvalDesc.default()
+    }
+    if UpscalerBackendHook.evaluate(body.backend_handle, eval) >= 0i32 {
+        XESS_RESULT_SUCCESS
+    } else {
+        XESS_RESULT_ERROR_DEVICE
+    }
+}
+
+priv fn dispatch_xess_common(
+    mut state: GpuVendorState,
+    ctx: u64,
+    op: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    f0: u32,
+    f1: u32,
+    init_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    // op: 0=create, 1=exec12, 2=get_init, 3=init, 4=destroy, 5=get_exp, 6=get_in,
+    //     7=get_jit, 8=get_opt, 9=get_vel, 10=get_ver, 11=is_opt_drv, 12=set_exp,
+    //     13=set_jit, 14=set_log, 15=set_vel, 16=exec11, 17=force_legacy, 18=get_xefx,
+    //     19=get_prof, 20=select_net, 21=get_build_status, 22=get_props
+    match op {
+        0u32 => xess_create_context_with_hook(mut state, ctx, a0)
+        1u32 => xess_execute_with_hook(state, ctx, a0, a1, true)
+        2u32 => {
+            if a0 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            let _ = guest_zero(a0, init_size)
+            let .Some(idx) = resolve_xess_slot(state, ctx) else {
+                return if ctx == 0u64 { XESS_RESULT_ERROR_INVALID_CONTEXT } else { XESS_RESULT_ERROR_UNSUPPORTED_DEVICE }
+            }
+            let raw = state.xess_contexts[idx].raw_init_params.view_of()
+            if !state.xess_contexts[idx].initialized || raw.is_empty() {
+                return XESS_RESULT_ERROR_UNINITIALIZED
+            }
+            let n = if raw.len() < init_size { raw.len() } else { init_size }
+            let copied = state.xess_contexts[idx].raw_init_params.slice(0u64, n)
+            let _ = guest_write_bytes(a0, copied.view_of())
+            XESS_RESULT_SUCCESS
+        }
+        3u32 => xess_init_with_hook(mut state, ctx, a0, init_size)
+        4u32 => xess_destroy_context_with_hook(mut state, ctx)
+        5u32 => {
+            zero_out_u32(a0)
+            if a0 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let _ = guest_wr_u32(a0, state.xess_contexts[idx].exposure_mult)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_get_exposure_multiplier(ctx, a0)
+        }
+        6u32 => xess_get_input_resolution(ctx, a0, low_u32(a1), a2)
+        7u32 => {
+            zero_out_u32(a0)
+            zero_out_u32(a1)
+            if a0 == 0u64 || a1 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let _ = guest_wr_u32(a0, state.xess_contexts[idx].jitter_scale_x)
+                let _ = guest_wr_u32(a1, state.xess_contexts[idx].jitter_scale_y)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_get_pair_f32(ctx, a0, a1)
+        }
+        8u32 => xess_get_optimal_input_resolution(ctx, a0, low_u32(a1), a2, a3, a4)
+        9u32 => {
+            zero_out_u32(a0)
+            zero_out_u32(a1)
+            if a0 == 0u64 || a1 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let _ = guest_wr_u32(a0, state.xess_contexts[idx].vel_scale_x)
+                let _ = guest_wr_u32(a1, state.xess_contexts[idx].vel_scale_y)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_get_pair_f32(ctx, a0, a1)
+        }
+        10u32 => xess_get_version(a0)
+        11u32 => if resolve_xess_slot(state, ctx).is_some() { XESS_RESULT_SUCCESS } else { xess_is_optimal_driver(ctx) }
+        12u32 => {
+            let scale = std.f32.from_bits(f0)
+            if !std.f32.is_finite(scale) || scale <= 0.0f32 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let b = take_xess_ctx(mut state, idx)
+                b.exposure_mult = f0
+                put_xess_ctx(mut state, idx, move b)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_set_exposure_multiplier(ctx, f0)
+        }
+        13u32 => {
+            if !is_finite_f32_bits(f0) || !is_finite_f32_bits(f1) { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let b = take_xess_ctx(mut state, idx)
+                b.jitter_scale_x = f0
+                b.jitter_scale_y = f1
+                put_xess_ctx(mut state, idx, move b)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_set_pair_f32(ctx, f0, f1)
+        }
+        14u32 => if resolve_xess_slot(state, ctx).is_some() { XESS_RESULT_SUCCESS } else { xess_set_logging_callback(ctx, low_u32(a0).cast_signed(), a1) }
+        15u32 => {
+            if !is_finite_f32_bits(f0) || !is_finite_f32_bits(f1) { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let b = take_xess_ctx(mut state, idx)
+                b.vel_scale_x = f0
+                b.vel_scale_y = f1
+                put_xess_ctx(mut state, idx, move b)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_set_pair_f32(ctx, f0, f1)
+        }
+        16u32 => xess_execute_with_hook(state, ctx, 0u64, a0, false)
+        17u32 => {
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let b = take_xess_ctx(mut state, idx)
+                b.legacy_scale = low_u8(a0) != 0u8
+                put_xess_ctx(mut state, idx, move b)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_force_legacy_scale_factors(ctx, low_u8(a0))
+        }
+        18u32 => {
+            if a0 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx).is_some() {
+                return xess_get_version(a0)
+            }
+            xess_get_intel_xefx_version(ctx, a0)
+        }
+        19u32 => xess_get_profiling_data(ctx, a0)
+        20u32 => {
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                let b = take_xess_ctx(mut state, idx)
+                b.network_model = low_u32(a0)
+                put_xess_ctx(mut state, idx, move b)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_select_network_model(ctx, low_u32(a0))
+        }
+        21u32 => {
+            if resolve_xess_slot(state, ctx) is .Some(idx) {
+                return if state.xess_contexts[idx].initialized { XESS_RESULT_SUCCESS } else { XESS_RESULT_ERROR_UNINITIALIZED }
+            }
+            xess_get_pipeline_build_status(ctx)
+        }
+        22u32 => {
+            if a1 != 0u64 { let _ = guest_zero(a1, XESS_PROPERTIES_SIZE) }
+            if a0 == 0u64 || a1 == 0u64 { return XESS_RESULT_ERROR_INVALID_ARGUMENT }
+            if resolve_xess_slot(state, ctx).is_some() {
+                let _ = guest_wr_u32(a1 + 0u64, 0x3F80_0000u32)
+                return XESS_RESULT_SUCCESS
+            }
+            xess_get_properties(ctx, a0, a1)
+        }
+        _ => XESS_RESULT_ERROR_UNSUPPORTED
+    }
+}
