@@ -156,6 +156,8 @@ priv fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) 
             enc.open_vis_type = port_metal4.VISIBILITY_TYPE_RESET
             enc.cached_scissors_empty = false
             enc.gfx_arg_table_bound = false
+            enc.mesh_arg_table_bound = false
+            enc.mesh_pso_dirty = enc.active_mesh_pso.is_some()
             // If pending_barrier had a render-pass break, that break has now occurred.
             enc.pending_barrier.needs_render_pass_break = false
         }
@@ -230,14 +232,14 @@ priv fn retain_aux_once(mut cl: GraphicsCommandList, h: port_metal4.MtlHandle) n
     }
 }
 
-priv fn alloc_cmd_upload(
+priv fn alloc_cmd_scratch(
     mut rt: CmdRuntime,
     mut cl: GraphicsCommandList,
-    bytes: [u8],
+    need_bytes: u64,
     align_req: u64,
-) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+) -> (port_metal4.Buffer, u64) needs { port_metal4.Metal4Ffi } fails { CmdError } {
     let align = std.num.max(align_req, 16u64)
-    let need = std.num.max(bytes.len(), 16u64)
+    let need = std.num.max(need_bytes, 16u64)
     let fits = if cl.upload_buffers.is_empty() {
         false
     } else {
@@ -266,10 +268,20 @@ priv fn alloc_cmd_upload(
     let off = align_up_u64(cl.enc.cur_upload_pos, align, "command upload offset")?
     let end = checked_add_u64(off, need, "command upload end")?
     let buf = cl.upload_buffers[cl.upload_buffers.len() - 1u64]
+    cl.enc.cur_upload_pos = end
+    (buf, off)
+}
+
+priv fn alloc_cmd_upload(
+    mut rt: CmdRuntime,
+    mut cl: GraphicsCommandList,
+    bytes: [u8],
+    align_req: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let (buf, off) = alloc_cmd_scratch(mut rt, mut cl, bytes.len(), align_req)?
     if !bytes.is_empty() {
         try { buf.write(off, bytes)? } catch { e => fail err_from_metal(e) }
     }
-    cl.enc.cur_upload_pos = end
     checked_add_u64(buf.gpu_address(), off, "command upload GPU address")?
 }
 
@@ -960,9 +972,12 @@ priv fn ensure_compute_encoder(
                 )
             }
             // Metal 4 has NO automatic intra-encoder hazard tracking between
-            // dependent compute and blit/copy commands in the same encoder.
-            let need_intra = (consumer_stage == port_metal4.STAGE_BLIT && cl.enc.enc_written_stages != 0u64)
-                || (consumer_stage == port_metal4.STAGE_DISPATCH && (cl.enc.enc_written_stages & port_metal4.STAGE_BLIT) != 0u64)
+            // dependent compute, blit/copy, and acceleration-structure commands
+            // in the same encoder.
+            let need_intra = ((consumer_stage & port_metal4.STAGE_BLIT) != 0u64 && cl.enc.enc_written_stages != 0u64)
+                || ((consumer_stage & port_metal4.STAGE_DISPATCH) != 0u64
+                    && (cl.enc.enc_written_stages & (port_metal4.STAGE_BLIT | STAGE_AS)) != 0u64)
+                || ((consumer_stage & STAGE_AS) != 0u64 && cl.enc.enc_written_stages != 0u64)
             if need_intra {
                 let after = cl.enc.enc_written_stages & STAGE_MASK_COMPUTE
                 if after != 0u64 {
@@ -1231,6 +1246,8 @@ priv fn ensure_render_encoder(
     cl.enc.open_vis_type = vis_type
     cl.enc.cached_scissors_empty = false
     cl.enc.gfx_arg_table_bound = false
+    cl.enc.mesh_arg_table_bound = false
+    cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
     cl.enc.enc_written_stages = 0u64
     cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
     cl.enc.render_pass_count += 1u64
@@ -1266,10 +1283,14 @@ pub fn CmdRuntime.set_pipeline_state_graphics(
         if !pso_id.is_valid() {
             fail .InvalidArg { message: "invalid GraphicsPsoId" }
         }
-        if cl.state.active_pso != .Graphics(pso_id) {
+        let was_mesh = cl.enc.active_mesh_pso.is_some()
+        cl.enc.active_mesh_pso = .None
+        cl.enc.mesh_pso_dirty = false
+        if was_mesh || cl.state.active_pso != .Graphics(pso_id) {
             cl.state.active_pso = .Graphics(pso_id)
             cl.state.pipeline_kind = .Graphics
             cl.state.dirty |= DIRTY_GFX_PSO | DIRTY_GFX_RASTER | DIRTY_GFX_VBS
+            cl.enc.gfx_arg_table_bound = false
         }
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
@@ -1289,6 +1310,8 @@ pub fn CmdRuntime.set_pipeline_state_compute(
         if !pso_id.is_valid() {
             fail .InvalidArg { message: "invalid ComputePsoId" }
         }
+        cl.enc.active_mesh_pso = .None
+        cl.enc.mesh_pso_dirty = false
         if cl.state.active_pso != .Compute(pso_id) {
             cl.state.active_pso = .Compute(pso_id)
             cl.state.pipeline_kind = .Compute
@@ -2048,6 +2071,10 @@ pub fn CmdRuntime.clear_state(
         st.active_pso = initial_pso
         st.pipeline_kind = initial_pso.kind()
         cl.state = st
+        cl.enc.active_mesh_pso = .None
+        cl.enc.mesh_pso_dirty = false
+        cl.enc.mesh_arg_table_bound = false
+        cl.enc.active_state_object_id = 0u64
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
 }
@@ -4660,4 +4687,733 @@ pub fn CmdRuntime.end_query(mut rt: CmdRuntime, cmd_id: CmdListId) fails { CmdEr
 /// Deferred: `ID3D12GraphicsCommandList::ResolveQueryData` (`E_NOTIMPL`).
 pub fn CmdRuntime.resolve_query_data(mut rt: CmdRuntime, cmd_id: CmdListId) fails { CmdError } {
     rt.record_not_implemented(cmd_id, false, false, "ResolveQueryData")?
+}
+
+// ---------------------------------------------------------------------------
+// Live Metal 4 v4 mesh shaders, DXR 1.0/1.1 AS/DispatchRays, GPU-count
+// indirect execution, and extension command-buffer helpers
+// ---------------------------------------------------------------------------
+
+/// `D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_TOTAL` (`2^22`).
+pub const MAX_MESH_DISPATCH_GROUPS: u64 = 1u64 << 22
+
+priv struct MeshPsoSnapshot {
+    pso: port_metal4.RenderPipeline
+    dss: port_metal4.DepthStencilState
+    raster: d3d12_pipeline.RasterState
+    sample_count: u32
+    has_amplification: bool
+    object_threads: [u32; 3]
+    mesh_threads: [u32; 3]
+    object_tg_mem_len: u32
+}
+
+priv fn fetch_mesh_pso_snapshot(
+    psos: d3d12_pipeline.PipelineStore,
+    pso_id: d3d12_pipeline.MeshPsoId,
+) -> MeshPsoSnapshot fails { CmdError } {
+    let .Some(snap) = psos.with_mesh_pso(pso_id) { p =>
+        MeshPsoSnapshot {
+            pso: p.pso
+            dss: p.depth_stencil_state
+            raster: p.raster
+            sample_count: p.sample_count
+            has_amplification: p.has_amplification
+            object_threads: p.object_threads
+            mesh_threads: p.mesh_threads
+            object_tg_mem_len: p.object_threadgroup_memory_length
+        }
+    } else {
+        fail .StaleHandle { kind: "MeshPsoId", raw: (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64() }
+    }
+    snap
+}
+
+/// Bind a mesh/amplification pipeline state object (`SetPipelineState` with `MeshPsoId`).
+pub fn CmdRuntime.set_pipeline_state_mesh(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    pso_id: d3d12_pipeline.MeshPsoId,
+) fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_direct(cl, "set_pipeline_state_mesh")?
+        if !pso_id.is_valid() {
+            fail .InvalidArg { message: "invalid MeshPsoId" }
+        }
+        let same = cl.enc.active_mesh_pso is .Some(cur) && cur == pso_id
+        cl.state.active_pso = .None
+        cl.state.pipeline_kind = .None
+        if !same {
+            cl.enc.active_mesh_pso = .Some(pso_id)
+            cl.enc.mesh_pso_dirty = true
+            cl.enc.mesh_arg_table_bound = false
+            cl.state.dirty |= DIRTY_GFX_RASTER | DIRTY_GFX_ROOT | DIRTY_GFX_HEAPS
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Return the currently bound `MeshPsoId` on `cmd_id`, if any.
+pub fn CmdRuntime.active_mesh_pso(
+    rt: CmdRuntime,
+    cmd_id: CmdListId,
+) -> Option<d3d12_pipeline.MeshPsoId> fails { CmdError } {
+    rt.require_alive()?
+    rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.enc.active_mesh_pso
+}
+
+priv fn validate_mesh_dispatch_dims(x: u32, y: u32, z: u32) fails { CmdError } {
+    if x > MAX_DISPATCH_GROUPS_PER_DIM
+        || y > MAX_DISPATCH_GROUPS_PER_DIM
+        || z > MAX_DISPATCH_GROUPS_PER_DIM
+    {
+        fail .InvalidArg { message: "DispatchMesh dimension exceeds $MAX_DISPATCH_GROUPS_PER_DIM" }
+    }
+    let xy = checked_mul_u64(x.to_u64(), y.to_u64(), "DispatchMesh threadgroups")?
+    let total = checked_mul_u64(xy, z.to_u64(), "DispatchMesh threadgroups")?
+    if total > MAX_MESH_DISPATCH_GROUPS {
+        fail .InvalidArg { message: "DispatchMesh total threadgroups ($total) exceeds $MAX_MESH_DISPATCH_GROUPS" }
+    }
+}
+
+priv fn apply_mesh_render_state(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    pso: port_metal4.RenderPipeline,
+    dss: port_metal4.DepthStencilState,
+    raster_opt: Option<d3d12_pipeline.RasterState>,
+    sample_count: u32,
+    has_amplification: bool,
+    obj_tg_mem_len: u32,
+    force_bind_pso: bool,
+) -> Option<port_metal4.RenderEncoder> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if obj_tg_mem_len > 0u32 && (obj_tg_mem_len & 15u32) != 0u32 {
+        fail .InvalidArg { message: "object_threadgroup_memory_length ($obj_tg_mem_len) must be 16-byte aligned" }
+    }
+    let re = ensure_render_encoder(dev, mut cl, sample_count)?
+    let pass_w = cl.enc.pass_width
+    let pass_h = cl.enc.pass_height
+    let dirty = cl.state.dirty
+    if (dirty & DIRTY_GFX_SCISSORS) != 0u32 {
+        let sn = cl.state.scissors.len()
+        if sn == 0u64 {
+            cl.enc.cached_scissors_empty = false
+        } else {
+            let clamped: [port_metal4.ScissorRect; 16] = [port_metal4.ScissorRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 }; 16]
+            let any_non_empty = false
+            for i in 0u64..sn {
+                let sr = clamp_scissor(cl.state.scissors[i], pass_w, pass_h)
+                if sr.w > 0u32 && sr.h > 0u32 {
+                    any_non_empty = true
+                }
+                clamped[i] = sr
+            }
+            cl.enc.cached_scissors_empty = !any_non_empty
+            if any_non_empty {
+                try { re.set_scissors(clamped[0u64..sn])? } catch { e => fail err_from_metal(e) }
+            }
+        }
+        cl.state.dirty &= std.u32.MAX ^ DIRTY_GFX_SCISSORS
+    }
+    if cl.enc.cached_scissors_empty {
+        return .None
+    }
+    let tbl = cl.gfx_arg_table
+    let arg_changed = (dirty & DIRTY_GFX_HEAPS) != 0u32
+    if (dirty & DIRTY_GFX_HEAPS) != 0u32 {
+        d3d12_pipeline.bind_descriptor_heaps(tbl, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
+    }
+    if cl.state.graphics_root.slot_plan.is_some()
+        && (cl.state.graphics_root.dirty || cl.state.graphics_root_va == 0u64)
+    {
+        let va = upload_graphics_root_args(mut rt, mut cl)?
+        cl.state.graphics_root_va = va
+        d3d12_pipeline.bind_argument_buffer(tbl, va)
+        arg_changed = true
+    } else if cl.state.graphics_root_va != 0u64 && (dirty & DIRTY_GFX_ROOT) != 0u32 {
+        d3d12_pipeline.bind_argument_buffer(tbl, cl.state.graphics_root_va)
+        arg_changed = true
+    }
+    if arg_changed || !cl.enc.mesh_arg_table_bound {
+        let stages = if has_amplification {
+            port_metal4.RENDER_STAGE_OBJECT | port_metal4.RENDER_STAGE_MESH | port_metal4.RENDER_STAGE_FRAGMENT
+        } else {
+            port_metal4.RENDER_STAGE_MESH | port_metal4.RENDER_STAGE_FRAGMENT
+        }
+        re.set_arg_table(tbl, stages)
+        cl.enc.mesh_arg_table_bound = true
+    }
+    if force_bind_pso || cl.enc.mesh_pso_dirty {
+        re.set_pso(pso)
+        retain_aux_once(mut cl, pso.handle())
+        if !dss.is_null() {
+            re.set_depth_stencil(dss)
+            retain_aux_once(mut cl, dss.handle())
+        }
+        cl.enc.mesh_pso_dirty = false
+    }
+    if has_amplification && obj_tg_mem_len > 0u32 {
+        try { re.set_object_threadgroup_memory_length(obj_tg_mem_len, 0u32)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    if (dirty & DIRTY_GFX_RASTER) != 0u32 {
+        if raster_opt is .Some(r) {
+            r.apply(re)
+        }
+    }
+    if (dirty & DIRTY_GFX_VIEWPORTS) != 0u32 && !cl.state.viewports.is_empty() {
+        let vn = cl.state.viewports.len()
+        let vps: [port_metal4.Viewport; 16] = [port_metal4.Viewport {
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, znear: 0.0, zfar: 1.0,
+        }; 16]
+        for i in 0u64..vn {
+            let v = cl.state.viewports[i]
+            vps[i] = port_metal4.Viewport {
+                x: v.x.to_f64()
+                y: v.y.to_f64()
+                w: v.w.to_f64()
+                h: v.h.to_f64()
+                znear: v.min_depth.to_f64()
+                zfar: v.max_depth.to_f64()
+            }
+        }
+        try { re.set_viewports(vps[0u64..vn])? } catch { e => fail err_from_metal(e) }
+    }
+    if (dirty & DIRTY_GFX_BLEND_FACTOR) != 0u32 {
+        let bf = cl.state.blend_factor
+        re.set_blend_color(bf[0], bf[1], bf[2], bf[3])
+    }
+    if (dirty & DIRTY_GFX_STENCIL_REF) != 0u32 {
+        if cl.state.separate_stencil_ref {
+            re.set_stencil_ref_sep(cl.state.stencil_ref, cl.state.back_stencil_ref)
+        } else {
+            re.set_stencil_ref(cl.state.stencil_ref)
+        }
+    }
+    if cl.state.depth_bounds_set && (dirty & DIRTY_GFX_DEPTH_BOUNDS) != 0u32 {
+        re.set_depth_bounds(cl.state.depth_bounds_min, cl.state.depth_bounds_max)
+    }
+    let cleared = DIRTY_GFX_ALL ^ DIRTY_GFX_VBS
+    cl.state.dirty &= std.u32.MAX ^ cleared
+    .Some(re)
+}
+
+/// Live `ID3D12GraphicsCommandList6::DispatchMesh(x, y, z)` using the currently
+/// bound `MeshPsoId`.
+pub fn CmdRuntime.dispatch_mesh_live(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    thread_group_count_x: u32,
+    thread_group_count_y: u32,
+    thread_group_count_z: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_direct(cl, "dispatch_mesh_live")?
+        let _ = rt.ensure_device(dev)?
+        validate_mesh_dispatch_dims(thread_group_count_x, thread_group_count_y, thread_group_count_z)?
+        let .Some(pso_id) = cl.enc.active_mesh_pso else {
+            fail .InvalidCall { message: "DispatchMesh requires a bound mesh pipeline state" }
+        }
+        let snap = fetch_mesh_pso_snapshot(psos, pso_id)?
+        if !cl.state.predication.cpu_skip
+            && thread_group_count_x > 0u32
+            && thread_group_count_y > 0u32
+            && thread_group_count_z > 0u32
+        {
+            if apply_mesh_render_state(
+                mut rt, dev, mut cl,
+                snap.pso, snap.dss, .Some(snap.raster), snap.sample_count,
+                snap.has_amplification, snap.object_tg_mem_len, false,
+            )? is .Some(re) {
+                let grid = port_metal4.Size3 { x: thread_group_count_x, y: thread_group_count_y, z: thread_group_count_z }
+                let obj_tg = if snap.has_amplification {
+                    port_metal4.Size3 { x: snap.object_threads[0], y: snap.object_threads[1], z: snap.object_threads[2] }
+                } else {
+                    port_metal4.Size3 { x: 1u32, y: 1u32, z: 1u32 }
+                }
+                let mesh_tg = port_metal4.Size3 { x: snap.mesh_threads[0], y: snap.mesh_threads[1], z: snap.mesh_threads[2] }
+                try { re.draw_mesh_threadgroups(grid, obj_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
+                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+                cl.enc.has_unreplayable_ext = true
+            }
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Live `drawMeshThreadgroups` using an explicit raw `RenderPipeline` handle.
+pub fn CmdRuntime.dispatch_mesh_raw(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    pso: port_metal4.RenderPipeline,
+    dss: port_metal4.DepthStencilState,
+    sample_count: u32,
+    has_amplification: bool,
+    grid: port_metal4.Size3,
+    object_tg: port_metal4.Size3,
+    mesh_tg: port_metal4.Size3,
+    object_tg_mem_len: u32,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_direct(cl, "dispatch_mesh_raw")?
+        let _ = rt.ensure_device(dev)?
+        if pso.is_null() {
+            fail .InvalidArg { message: "dispatch_mesh_raw requires a non-null RenderPipeline" }
+        }
+        validate_mesh_dispatch_dims(grid.x, grid.y, grid.z)?
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        if !cl.state.predication.cpu_skip && grid.x > 0u32 && grid.y > 0u32 && grid.z > 0u32 {
+            if apply_mesh_render_state(
+                mut rt, dev, mut cl,
+                pso, dss, .None, std.num.max(sample_count, 1u32),
+                has_amplification, object_tg_mem_len, true,
+            )? is .Some(re) {
+                try { re.draw_mesh_threadgroups(grid, object_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
+                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+                cl.enc.has_unreplayable_ext = true
+                cl.state.dirty |= DIRTY_GFX_PSO
+                cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
+            }
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Live `ID3D12GraphicsCommandList4::SetPipelineState1` (binds a DXR state object ID; `0` clears).
+pub fn CmdRuntime.set_pipeline_state1(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    state_object_id: u64,
+) fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "set_pipeline_state1")?
+        cl.enc.active_state_object_id = state_object_id
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Return the currently bound DXR state object ID on `cmd_id` (`0` if none).
+pub fn CmdRuntime.active_state_object_id(rt: CmdRuntime, cmd_id: CmdListId) -> u64 fails { CmdError } {
+    rt.require_alive()?
+    rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.enc.active_state_object_id
+}
+
+/// Encode a live `buildAccelerationStructure` or `refitAccelerationStructure` on `cmd_id`.
+pub fn CmdRuntime.build_rt_as(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    dst: port_metal4.AccelerationStructure,
+    src_for_refit: port_metal4.AccelerationStructure,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+    scratch_addr: u64,
+    scratch_len: u64,
+    is_update: bool,
+    refit_options: u32,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "build_rt_as")?
+        let _ = rt.ensure_device(dev)?
+        if dst.is_null() {
+            fail .InvalidArg { message: "build_rt_as requires a non-null destination AccelerationStructure" }
+        }
+        let ce = ensure_compute_encoder(dev, mut cl, STAGE_AS)?
+        retain_aux_once(mut cl, dst.handle())
+        if !src_for_refit.is_null() {
+            retain_aux_once(mut cl, src_for_refit.handle())
+        }
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        if is_update {
+            if src_for_refit.is_null() {
+                fail .InvalidArg { message: "build_rt_as update requires a non-null source AccelerationStructure" }
+            }
+            try {
+                ce.refit_acceleration_structure(
+                    src_for_refit, dst, usage, geometries, instance, scratch_addr, scratch_len, refit_options,
+                )?
+            } catch { e => fail err_from_metal(e) }
+        } else {
+            try {
+                ce.build_acceleration_structure(dst, usage, geometries, instance, scratch_addr, scratch_len)?
+            } catch { e => fail err_from_metal(e) }
+        }
+        cl.enc.enc_written_stages |= STAGE_AS
+        cl.enc.has_unreplayable_ext = true
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Encode a live `copyAccelerationStructure` (or `copyAndCompactAccelerationStructure`) on `cmd_id`.
+pub fn CmdRuntime.copy_rt_as(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    src: port_metal4.AccelerationStructure,
+    dst: port_metal4.AccelerationStructure,
+    compact: bool,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "copy_rt_as")?
+        let _ = rt.ensure_device(dev)?
+        if src.is_null() || dst.is_null() {
+            fail .InvalidArg { message: "copy_rt_as requires non-null source and destination AccelerationStructures" }
+        }
+        let ce = ensure_compute_encoder(dev, mut cl, STAGE_AS)?
+        retain_aux_once(mut cl, src.handle())
+        retain_aux_once(mut cl, dst.handle())
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        if compact {
+            try { ce.copy_and_compact_acceleration_structure(src, dst)? } catch { e => fail err_from_metal(e) }
+        } else {
+            try { ce.copy_acceleration_structure(src, dst)? } catch { e => fail err_from_metal(e) }
+        }
+        cl.enc.enc_written_stages |= STAGE_AS
+        cl.enc.has_unreplayable_ext = true
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Encode a live `writeCompactedAccelerationStructureSize` on `cmd_id`.
+pub fn CmdRuntime.emit_rt_as_postbuild_info(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    src: port_metal4.AccelerationStructure,
+    dst_gpu_addr: u64,
+    dst_len: u64,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "emit_rt_as_postbuild_info")?
+        let _ = rt.ensure_device(dev)?
+        if src.is_null() || dst_gpu_addr == 0u64 || dst_len < 4u64 {
+            fail .InvalidArg { message: "emit_rt_as_postbuild_info requires valid source AS and destination address/length" }
+        }
+        let ce = ensure_compute_encoder(dev, mut cl, STAGE_AS)?
+        retain_aux_once(mut cl, src.handle())
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        try { ce.write_compacted_acceleration_structure_size(src, dst_gpu_addr, dst_len)? } catch {
+            e => fail err_from_metal(e)
+        }
+        cl.enc.enc_written_stages |= STAGE_AS
+        cl.enc.has_unreplayable_ext = true
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Encode a live compute-backed `dispatch_rays` onto `cmd_id`.
+/// If `arg_table` is null, uses `cmd_id`'s compute argument table after flushing
+/// bound descriptor heaps and compute root arguments.
+pub fn CmdRuntime.dispatch_rays_live(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    pso: port_metal4.ComputePipeline,
+    arg_table: port_metal4.ArgumentTable,
+    desc: port_metal4.DispatchRaysDesc,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "dispatch_rays_live")?
+        let mtl = rt.ensure_device(dev)?
+        if !mtl.supports_raytracing() {
+            fail .Unsupported { message: "device does not support ray tracing" }
+        }
+        if pso.is_null() {
+            fail .InvalidArg { message: "dispatch_rays_live requires a non-null ComputePipeline" }
+        }
+        if !cl.state.predication.cpu_skip && desc.width > 0u32 && desc.height > 0u32 && desc.depth > 0u32 {
+            let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+            let tbl = if arg_table.is_null() {
+                let ct = cl.cs_arg_table
+                d3d12_pipeline.bind_descriptor_heaps(ct, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
+                if cl.state.compute_root.slot_plan.is_some()
+                    && (cl.state.compute_root.dirty || cl.state.compute_root_va == 0u64)
+                {
+                    let va = upload_compute_root_args(mut rt, mut cl)?
+                    cl.state.compute_root_va = va
+                }
+                if cl.state.compute_root_va != 0u64 {
+                    d3d12_pipeline.bind_argument_buffer(ct, cl.state.compute_root_va)
+                }
+                ct
+            } else {
+                retain_aux_once(mut cl, arg_table.handle())
+                arg_table
+            }
+            retain_aux_once(mut cl, pso.handle())
+            for i in 0u64..keep.len() {
+                retain_aux_once(mut cl, keep[i])
+            }
+            try { ce.dispatch_rays(pso, tbl, desc)? } catch { e => fail err_from_metal(e) }
+            cl.state.dirty |= DIRTY_CS_ALL
+            cl.enc.cs_arg_table_bound = false
+            cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            cl.enc.has_unreplayable_ext = true
+        }
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Stage `bytes` into `cmd_id`'s scratch upload ring and return its GPU VA.
+pub fn CmdRuntime.stage_upload_bytes(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    bytes: [u8],
+    align: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let out_res: Result<u64, CmdError> = try {
+        require_open(cl)?
+        let _ = rt.ensure_device(dev)?
+        alloc_cmd_upload(mut rt, mut cl, bytes, align)?
+    }
+    match out_res {
+        .Ok(va) => {
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            va
+        }
+        .Err(e) => {
+            if was_open {
+                record_error(mut cl, e)
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
+}
+
+/// Flush pending clears, end any active encoder, and return the raw
+/// `MTL4CommandBuffer` for an external encoder (e.g. MetalFX). Pair with
+/// `finish_ext_command_buffer`.
+pub fn CmdRuntime.begin_ext_command_buffer(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+) -> port_metal4.CommandBuffer needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let out_res: Result<port_metal4.CommandBuffer, CmdError> = try {
+        require_open(cl)?
+        let _ = rt.ensure_device(dev)?
+        flush_all_pending_clears(dev, mut cl)?
+        end_active_encoder_raw(mut cl.state, mut cl.enc)
+        cl.cb
+    }
+    match out_res {
+        .Ok(cb) => {
+            cl.enc.has_unreplayable_ext = true
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            cb
+        }
+        .Err(e) => {
+            if was_open {
+                record_error(mut cl, e)
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
+}
+
+/// Complete an external command-buffer encoding pass started by
+/// `begin_ext_command_buffer`, retaining `keep` and inserting a full barrier.
+pub fn CmdRuntime.finish_ext_command_buffer(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        cl.enc.has_unreplayable_ext = true
+        cl.enc.pending_barrier.merge(PendingBarrier {
+            after_stages: STAGE_MASK_ALL
+            before_stages: STAGE_MASK_ALL
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: true
+        })
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Execute an `IndirectCommandBuffer` using a GPU-resident
+/// `MTLIndirectCommandBufferExecutionRange` (`{ uint32 location; uint32 length; }`)
+/// via `port_metal4` v4 `execute_commands_indirect`.
+pub fn CmdRuntime.execute_indirect_with_count_buffer(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    icb: port_metal4.IndirectCommandBuffer,
+    indirect_range_gpu_addr: u64,
+    is_compute: bool,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if icb.is_null() {
+        fail .InvalidArg { message: "execute_indirect_with_count_buffer requires a non-null IndirectCommandBuffer" }
+    }
+    if indirect_range_gpu_addr == 0u64 || (indirect_range_gpu_addr & 3u64) != 0u64 {
+        fail .InvalidArg { message: "indirect_range_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    let all_keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keep.len() + 1u64)
+    all_keep.push(icb.handle())
+    for i in 0u64..keep.len() {
+        all_keep.push(keep[i])
+    }
+    if is_compute {
+        let .Some(pd) = rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? else { return }
+        try { pd.encoder.execute_commands_indirect(icb, indirect_range_gpu_addr)? } catch {
+            e => fail err_from_metal(e)
+        }
+        rt.finish_ext_compute_encoder(cmd_id, all_keep.view_of())?
+    } else {
+        let .Some(pd) = rt.begin_ext_render_encoder(dev, psos, cmd_id)? else { return }
+        try { pd.encoder.execute_commands_indirect(icb, indirect_range_gpu_addr)? } catch {
+            e => fail err_from_metal(e)
+        }
+        rt.finish_ext_render_encoder(cmd_id, all_keep.view_of(), true)?
+    }
+}
+
+/// Dispatch a tiny GPU compute kernel copying `min(*count_va, max_count)`
+/// indirect command payloads (`copy_bytes` each from `stride_bytes`-spaced
+/// entries at `src_va`) into a tightly packed scratch GPU buffer and zeroing
+/// entries `>= active_count`. Returns the scratch buffer's GPU VA.
+pub fn CmdRuntime.clamp_indirect_args_gpu(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    src_va: u64,
+    stride_bytes: u64,
+    copy_bytes: u64,
+    max_count: u32,
+    count_va: u64,
+    keep: [port_metal4.MtlHandle],
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if src_va == 0u64 || count_va == 0u64 || (src_va & 3u64) != 0u64 || (count_va & 3u64) != 0u64 {
+        fail .InvalidArg { message: "clamp_indirect_args_gpu addresses must be non-zero and 4-byte aligned" }
+    }
+    if copy_bytes == 0u64 || (copy_bytes & 3u64) != 0u64 || (stride_bytes & 3u64) != 0u64 || stride_bytes < copy_bytes {
+        fail .InvalidArg { message: "clamp_indirect_args_gpu copy_bytes/stride_bytes must be 4-byte aligned with stride >= copy" }
+    }
+    let stride_dw = stride_bytes / 4u64
+    let copy_dw = copy_bytes / 4u64
+    if stride_dw > std.u32.MAX.to_u64() || copy_dw > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "clamp_indirect_args_gpu stride exceeds u32 dwords" }
+    }
+    let total_dw = checked_mul_u64(max_count.to_u64(), copy_dw, "clamp_indirect_args_gpu dwords")?
+    if total_dw == 0u64 {
+        return 0u64
+    }
+    if total_dw > std.u32.MAX.to_u64() {
+        fail .NotImplemented { message: "clamp_indirect_args_gpu argument buffer exceeds u32 dword limit" }
+    }
+    let groups = div_ceil_u64(total_dw, 64u64, "clamp_indirect_args_gpu groups")?
+    if groups > MAX_DISPATCH_GROUPS_PER_DIM.to_u64() {
+        fail .NotImplemented { message: "clamp_indirect_args_gpu exceeds single-dispatch limit" }
+    }
+    let out_bytes = checked_mul_u64(total_dw, 4u64, "clamp_indirect_args_gpu output bytes")?
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let out_res: Result<u64, CmdError> = try {
+        require_open(cl)?
+        require_compute_capable(cl, "clamp_indirect_args_gpu")?
+        let mtl = rt.ensure_device(dev)?
+        let pso = rt.indirect_clamp_cache.pipeline(mtl)?
+        let (dst_buf, dst_off) = alloc_cmd_scratch(mut rt, mut cl, out_bytes, 16u64)?
+        let dst_va = checked_add_u64(dst_buf.gpu_address(), dst_off, "clamp_indirect_args_gpu dst VA")?
+        let params: [u8; 16] = [0u8; 16]
+        std.bytes.store_u32_le_slice(mut params, 0u64, max_count)
+        std.bytes.store_u32_le_slice(mut params, 4u64, stride_dw.to_u32())
+        std.bytes.store_u32_le_slice(mut params, 8u64, copy_dw.to_u32())
+        std.bytes.store_u32_le_slice(mut params, 12u64, 0u32)
+        let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
+        let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+        let tbl = cl.cs_arg_table
+        tbl.set_address(count_va, 0u32)
+        tbl.set_address(src_va, 1u32)
+        tbl.set_address(dst_va, 2u32)
+        tbl.set_address(params_va, 3u32)
+        ce.set_pso(pso)
+        ce.set_arg_table(tbl)
+        ce.dispatch_threadgroups(groups.to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32)
+        retain_aux_once(mut cl, pso.handle())
+        for i in 0u64..keep.len() {
+            retain_aux_once(mut cl, keep[i])
+        }
+        cl.state.dirty |= DIRTY_CS_ALL
+        cl.enc.cs_arg_table_bound = false
+        cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+        cl.enc.has_unreplayable_ext = true
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+        )
+        cl.enc.barrier_emit_count += 1u64
+        dst_va
+    }
+    match out_res {
+        .Ok(va) => {
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            va
+        }
+        .Err(e) => {
+            if was_open {
+                record_error(mut cl, e)
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
 }

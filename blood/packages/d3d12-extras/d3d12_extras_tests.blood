@@ -261,19 +261,22 @@ test "abi sizes error hresults and bridge selector inventory" {
         }
     }
     assert saw_dispatch_rays_note
-    assert inv.len() == 51u64
-    assert live_n == 49u64
-    assert miss_n == 2u64
+    assert inv.len() == 80u64
+    assert live_n == 79u64
+    assert miss_n == 1u64
     let sum = bridge_inventory_summary()
-    assert sum.total == 51u32
-    assert sum.live == 49u32
-    assert sum.unsupported_bridge == 2u32
+    assert sum.total == 80u32
+    assert sum.live == 79u32
+    assert sum.unsupported_bridge == 1u32
     assert sum.port_metal4_v3_total == 36u32
     assert sum.port_metal4_v3_live == 35u32
     assert sum.port_metal4_v3_unsupported == 1u32
-    assert sum.sibling_cmdlist_unsupported == 1u32
+    assert sum.sibling_cmdlist_unsupported == 0u32
+    let (v4_live, v4_unsup) = bridge_v4_counts()
+    assert v4_live == 29u32 && v4_unsup == 0u32
     let gaps = remaining_bridge_gaps()
-    assert gaps.len() == 2u64
+    assert gaps.len() == 1u64
+    assert gaps[0].selector == "port_metal4::CounterHeap.pipeline_statistics"
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,4 +1863,244 @@ kernel void cs_gpu_ind(constant Root &r [[buffer(2)]], uint tid [[thread_positio
         // Raw extension-encoded committed list honestly rejects re-execution without crashing.
         assert (try rt.execute_command_lists(mut dev, q, [cmd])) is .Err(.NotImplemented { .. })
     }
+}
+
+
+priv fn v4_buf_desc(w: u64) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_BUFFER
+        width: w, height: 1u32, depth_or_array_size: 1u16, mip_levels: 1u16
+        sample_count: 1u32, layout: 1u32
+    }
+}
+
+test "live metal4 v4 linking vft ift timestamps metalfx offsets indirect gpu-count and state object" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        run_v4_extras_test_body()?
+    }
+}
+
+priv fn run_v4_extras_test_body() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        if !mtl.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        // 1. Device caps & calibrated timestamps.
+        let gc = probe_gpu_device_caps(dev)?
+        assert gc.apple_gpu_family >= 7u32
+        assert gc.mesh_shaders_enabled
+        assert gc.argument_buffers_support == device_argument_buffers_support(dev)?
+        assert gc.read_write_texture_support == device_read_write_texture_support(dev)?
+        assert gc.max_arg_buffer_sampler_count == device_max_arg_buffer_sampler_count(dev)?
+        let (cpu_ts, gpu_ts) = device_sample_timestamps(dev)?
+        assert cpu_ts > 0u64 && gpu_ts > 0u64
+
+        // 2. FunctionConstants, FunctionDescriptor, StaticLinking, create_compute_pipeline_v4,
+        //    function_handle_by_name, VFT/IFT set_function / set_buffer / set_vft / set_opaque_curve.
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint kMul [[function_constant(0)]];\n[[visible]] uint mul_fn(uint x) { return x * kMul; }\nstruct BboxRes { bool accept [[accept_intersection]]; float dist [[distance]]; };\n[[intersection(bounding_box)]] BboxRes bbox_isect(float3 o [[origin]], float3 d [[direction]], float tmin [[min_distance]], float tmax [[max_distance]], const device uint *buf [[buffer(0)]]) { return { buf != nullptr, tmin }; }\nkernel void rt_v4_cs(device uint *out [[buffer(0)]], visible_function_table<uint(uint)> vt [[buffer(1)]]) { out[0] = vt[0](3u); }\n"
+        let lib = try {
+            comp.library_from_source("extras-v4", msl, port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false)?
+        } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(lib.handle())
+        let fc = FunctionConstants.create()?
+        defer fc.destroy()
+        fc.set_u32(0u32, 10u32)?
+        let kfd = FunctionDescriptor.specialized(lib, "rt_v4_cs", "rt_v4_cs_10", .Some(fc))?
+        let vfd = FunctionDescriptor.specialized(lib, "mul_fn", "mul_fn_10", .Some(fc))?
+        let ifd = FunctionDescriptor.library(lib, "bbox_isect")?
+        defer kfd.destroy()
+        defer vfd.destroy()
+        defer ifd.destroy()
+        let link = StaticLinking.create([vfd, ifd], [])?
+        defer link.destroy()
+        let pso = create_compute_pipeline_v4(
+            comp, [], port_metal4.PipelineSerializer.null(), kfd, .Some(link),
+            port_metal4.ComputePipelineOpts.defaults(), "extras-v4-pso",
+        )?
+        defer port_metal4.release(pso.handle())
+        let vfh = compute_function_handle_by_name(pso, "mul_fn_10")?
+        let ifh = compute_function_handle_by_name(pso, "bbox_isect")?
+        defer vfh.destroy()
+        defer ifh.destroy()
+        assert vfh.name() == "mul_fn_10"
+        let vft = VisibleFunctionTable.create(pso, 1u32, "extras-vft")?
+        defer vft.destroy()
+        vft.set_function(vfh, 0u32)?
+        let ift = IntersectionFunctionTable.create(pso, 2u32, "extras-ift")?
+        defer ift.destroy()
+        ift.set_function(ifh, 0u32)?
+        ift.set_opaque_curve(0u32, 1u32)?
+        let sbuf = try {
+            port_metal4.Buffer.new(mtl, 256u64, port_metal4.RESOURCE_STORAGE_SHARED, "extras-ift-buf")?
+        } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(sbuf.handle())
+        ift.set_buffer(sbuf, 0u64, 0u32)?
+        ift.set_visible_function_table(vft, 1u32)?
+
+        // 3. set_object_threadgroup_memory_length validation.
+        assert (try set_object_threadgroup_memory_length(port_metal4.RenderEncoder.null(), 16u32, 0u32)) is .Err(.InvalidArg { .. })
+
+        // 4. MetalFX v4 scale bounds, TemporalScaler.set_offsets & unified create_metalfx_scaler.
+        let min_s = temporal_scaler_min_scale(dev)?
+        let max_s = temporal_scaler_max_scale(dev)?
+        assert min_s >= 0.0f32 && max_s >= min_s
+        let sp = create_metalfx_scaler(mut dev, comp, .Spatial(d3d12_resources.SpatialScalerDesc {
+            input_width: 32u32, input_height: 32u32,
+            output_width: 64u32, output_height: 64u32,
+            color_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+            output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        }))?
+        assert sp.kind() == .Spatial
+        assert (try sp.set_offsets(port_metal4.TemporalScalerOffsets.zero())) is .Err(.InvalidCall { .. })
+        sp.destroy(mut dev)
+        if device_supports_temporal_scaler(dev)? {
+            let td = TemporalScalerDesc {
+                input_width: 64u32, input_height: 64u32,
+                output_width: 128u32, output_height: 128u32,
+                color_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+                depth_format: port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT,
+                motion_format: port_metal4.PIXEL_FORMAT_RG16_FLOAT,
+                output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+            }
+            let ts = create_metalfx_scaler(mut dev, comp, .Temporal(td))?
+            assert ts.kind() == .Temporal
+            let off = port_metal4.TemporalScalerOffsets.zero()
+            let _ = (try ts.set_offsets(off)).is_ok()
+            ts.destroy(mut dev)
+        }
+
+        // 5. dispatch_threads_indirect & execute_commands_indirect validation.
+        assert (try dispatch_threads_indirect(port_metal4.ComputeEncoder.null(), 16u64)) is .Err(.InvalidArg { .. })
+        let icb_desc = port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_DRAW)
+        let icb = IndirectCommandBuffer.create(dev, icb_desc, 2u32, port_metal4.RESOURCE_STORAGE_SHARED, "extras-icb-v4")?
+        defer icb.destroy(dev)
+        assert (try icb.execute_commands_indirect_render(port_metal4.RenderEncoder.null(), 16u64)) is .Err(.InvalidArg { .. })
+        assert (try icb.execute_commands_indirect_compute(port_metal4.ComputeEncoder.null(), 16u64)) is .Err(.InvalidArg { .. })
+
+        // 6. Live ExecuteIndirect with private DEFAULT-heap count buffer (count=2, max=4).
+        let inc_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct RootArgs { ulong out_va; };\nkernel void inc_cs(constant RootArgs &r [[buffer(2)]]) {\n    device atomic_uint *ctr = (device atomic_uint *)r.out_va;\n    atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed);\n}\n"
+        let psos = try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail err_from_pipeline(e) }
+        defer psos.destroy()
+        let rt = d3d12_cmdlist.CmdRuntime.new()
+        defer rt.destroy()
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_0
+            parameters: [dxbc_core.RootParameter {
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                visibility: 0u32
+            }]
+            static_samplers: []
+            flags: 0u32
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+        let cs_id = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: inc_msl, entry: "inc_cs" }
+                root_signature: .Some(rs_desc)
+                threadgroup_size: .Some([1u32, 1u32, 1u32])
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+        let out_res = try {
+            dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 1u32 }, 0u32, v4_buf_desc(16u64), 0u32, .None, "ind-out")?
+        } catch { e => fail err_from_resource(e) }
+        let out_va = try { dev.get_resource(out_res)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+        let out_rb = try {
+            dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 3u32 }, 0u32, v4_buf_desc(16u64), 0u32, .None, "ind-out-rb")?
+        } catch { e => fail err_from_resource(e) }
+        let zero_up = mk_upload_buf(mut dev, pack_u32s([0u32, 0u32, 0u32, 0u32]).view_of(), "ind-zero")?
+        let args_up = mk_upload_buf(mut dev, pack_u32s([1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]).view_of(), "ind-args")?
+        let cnt_up = mk_upload_buf(mut dev, pack_u32s([2u32]).view_of(), "ind-cnt-up")?
+        let cnt_priv = try {
+            dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 1u32 }, 0u32, v4_buf_desc(16u64), 0u32, .None, "ind-cnt-priv")?
+        } catch { e => fail err_from_resource(e) }
+        let range_up = mk_upload_buf(mut dev, pack_u32s([0u32, 0u32]).view_of(), "ind-range")?
+        let dti_up = mk_upload_buf(mut dev, pack_u32s([1u32, 1u32, 1u32, 1u32, 1u32, 1u32]).view_of(), "ind-dti")?
+        let c_icb = IndirectCommandBuffer.create(
+            dev, port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_CONCURRENT_DISPATCH),
+            2u32, port_metal4.RESOURCE_STORAGE_PRIVATE, "extras-cicb-v4",
+        )?
+        defer c_icb.destroy(dev)
+        let nop_lib = try {
+            comp.library_from_source("extras-nop", "#include <metal_stdlib>\nusing namespace metal;\nkernel void nop_cs() {}\n", port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false)?
+        } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(nop_lib.handle())
+        let nfd = FunctionDescriptor.library(nop_lib, "nop_cs")?
+        defer nfd.destroy()
+        let nop_pso = create_compute_pipeline_v4(
+            comp, [], port_metal4.PipelineSerializer.null(), nfd, .None,
+            port_metal4.ComputePipelineOpts.defaults(), "extras-nop-pso",
+        )?
+        defer port_metal4.release(nop_pso.handle())
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "ind-q")? } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cl = try { rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        try { rt.copy_buffer_region(dev, cl, out_res, 0u64, zero_up.0, 0u64, 16u64)? } catch { e => fail err_from_cmd(e) }
+        try { rt.copy_buffer_region(dev, cl, cnt_priv, 0u64, cnt_up.0, 0u64, 4u64)? } catch { e => fail err_from_cmd(e) }
+        try { rt.set_compute_root_signature(psos, cl, rs_id)? } catch { e => fail err_from_cmd(e) }
+        try { rt.set_compute_root_uav(cl, 0u32, out_va)? } catch { e => fail err_from_cmd(e) }
+        try { rt.set_pipeline_state_compute(cl, cs_id)? } catch { e => fail err_from_cmd(e) }
+        let sig = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 12u32
+            arguments: [IndirectArgumentDesc.of(.Dispatch)]
+        })?
+        let rep = execute_indirect(
+            mut rt, dev, psos, cl, sig, 4u32, args_up.0, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt_priv, byte_offset: 0u64 }),
+        )?
+        assert rep.used_native_indirect
+        try { rt.copy_buffer_region(dev, cl, out_rb, 0u64, out_res, 0u64, 4u64)? } catch { e => fail err_from_cmd(e) }
+        c_icb.reset_on_cmdlist(mut rt, dev, cl, 0u32, 2u32)?
+        c_icb.execute_commands_indirect_on_cmdlist_compute(mut rt, dev, psos, cl, range_up.1, [])?
+        let ce = try { rt.begin_ext_compute_encoder(dev, cl)? } catch { e => fail err_from_cmd(e) }
+        ce.set_pso(nop_pso)
+        dispatch_threads_indirect(ce, dti_up.1)?
+        try { rt.finish_ext_compute_encoder(cl, [nop_pso.handle()])? } catch { e => fail err_from_cmd(e) }
+        try { rt.close_command_list(dev, cl)? } catch { e => fail err_from_cmd(e) }
+        let f = try { dev.create_fence(0u64, 0u32)? } catch { e => fail err_from_resource(e) }
+        try { rt.execute_command_lists(mut dev, q, [cl])? } catch { e => fail err_from_cmd(e) }
+        try { rt.queue_signal(dev, q, f, 1u64)? } catch { e => fail err_from_cmd(e) }
+        try { dev.fence_wait_forever(f, 1u64)? } catch { e => fail err_from_resource(e) }
+        let got = read_u32s(dev, out_rb, 1u64)?
+        assert got[0] == 2u32
+
+        // 7. StateObject creation, collection merge, add_to_state_object, and duplicate rejection.
+        let coll = create_state_object(StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_COLLECTION
+            state_object_flags: STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS
+            libraries: [DxilLibrarySubobject {
+                bytecode: [1u8, 2u8, 3u8, 4u8]
+                exports: [ExportDesc { name: "RayGen" }, ExportDesc { name: "Miss" }]
+            }]
+        })?
+        let pdesc = StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            state_object_flags: STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS
+            hit_groups: [HitGroupSubobject { export_name: "HG", closest_hit: "CH" }]
+            shader_config: .Some(ShaderConfigSubobject { max_payload_size_in_bytes: 16u32, max_attribute_size_in_bytes: 8u32 })
+            pipeline_config: .Some(PipelineConfigSubobject { max_trace_recursion_depth: 1u32 })
+        }
+        merge_collection_into_desc(mut pdesc, coll)?
+        let so1 = create_state_object(pdesc)?
+        let rg_id = so1.shader_identifier("RayGen")
+        assert rg_id.is_some()
+        assert so1.shader_identifier("HG").is_some()
+        let so2 = add_to_state_object(so1, StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            hit_groups: [HitGroupSubobject { export_name: "HG2" }]
+        })?
+        assert so2.shader_identifier("RayGen") == rg_id
+        assert so2.shader_identifier("HG2").is_some()
+        assert (try add_to_state_object(so2, StateObjectDesc {
+            object_type: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+            hit_groups: [HitGroupSubobject { export_name: "HG2" }]
+        })) is .Err(.InvalidArg { .. })
+        coll.destroy()
+        so1.destroy()
+        so2.destroy()
 }

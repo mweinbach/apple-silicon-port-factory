@@ -173,9 +173,8 @@ pub fn queue_get_timestamp_frequency(
     S_OK
 }
 
-/// `ID3D12CommandQueue::GetClockCalibration` (slot 17).
-/// Returns honest `E_NOTIMPL` (synchronized GPU/CPU timestamp sampling is not
-/// exposed by `d3d12_resources`).
+/// `ID3D12CommandQueue::GetClockCalibration` (slot 17, legacy device-less signature).
+/// Use `queue_get_clock_calibration_live` (wired on vtable slot 17) for live sampling.
 pub fn queue_get_clock_calibration(
     st: D3d12ComState,
     this_va: u64,
@@ -186,6 +185,31 @@ pub fn queue_get_clock_calibration(
         return E_INVALIDARG
     }
     E_NOTIMPL
+}
+
+/// Live `ID3D12CommandQueue::GetClockCalibration` (slot 17) backed by the Metal 4
+/// v4 `Device.sample_timestamps` query (via `d3d12_extras`). Note: Metal returns `(cpu_ts, gpu_ts)`, whereas
+/// D3D12 writes `(pGpuTimestamp, pCpuTimestamp)`.
+pub fn queue_get_clock_calibration_live(
+    mut st: D3d12ComState,
+    this_va: u64,
+    gpu_va: u64,
+    cpu_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if lookup_queue(st, this_va).is_none() || gpu_va == 0 || cpu_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let res = try d3d12_extras.device_sample_timestamps(be.dev)
+    put_backend(mut st, move be)
+    let (cpu_ts, gpu_ts) = match res {
+        .Ok(pair) => pair
+        .Err(e) => return e.to_hresult()
+    }
+    if !write_guest_u64(gpu_va, gpu_ts) || !write_guest_u64(cpu_va, cpu_ts) {
+        return E_INVALIDARG
+    }
+    S_OK
 }
 
 /// `ID3D12CommandQueue::GetDesc` (slot 18, MSVC hidden-`RDX` sret).
@@ -219,8 +243,9 @@ priv fn dispatch_queue_slots(
         14 => queue_signal(mut st, args.rcx, args.rdx, args.r8).to_u64()
         15 => queue_wait(mut st, args.rcx, args.rdx, args.r8).to_u64()
         16 => queue_get_timestamp_frequency(mut st, args.rcx, args.rdx).to_u64()
-        17 => queue_get_clock_calibration(st, args.rcx, args.rdx, args.r8).to_u64()
+        17 => queue_get_clock_calibration_live(mut st, args.rcx, args.rdx, args.r8).to_u64()
         18 => queue_get_desc(st, args.rcx, args.rdx)
+        // ID3D12CommandQueue1 slots 19..=22 (Set/GetProcessPriority, Set/GetGlobalPriority)
         _ => E_NOTIMPL.to_u64()
     }
 }
@@ -803,6 +828,13 @@ priv fn dispatch_pso_slots(
     match slot {
         8 => {
             zero_out_ptr(args.rdx) // GetCachedBlob
+            if st.resolve_handle(args.rcx).is_none() {
+                return E_INVALIDARG.to_u64()
+            }
+            E_NOTIMPL.to_u64()
+        }
+        9 => {
+            zero_out_ptr(args.r8) // ID3D12PipelineState1::GetRootSignature
             if st.resolve_handle(args.rcx).is_none() {
                 return E_INVALIDARG.to_u64()
             }

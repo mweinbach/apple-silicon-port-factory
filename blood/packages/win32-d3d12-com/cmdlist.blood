@@ -848,6 +848,12 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
+            if resolve_mesh_pso_id(st, args.rdx) is .Some(mid) {
+                let .Some(be) = take_backend(mut st) else { return 0 }
+                let res = try be.cmd.set_pipeline_state_mesh(cl.id, mid)
+                put_backend(mut st, move be)
+                return finish_void_cmd(mut st, h, res)
+            }
             let .Some(pso_id) = resolve_pso_id(st, args.rdx) else {
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
@@ -1162,27 +1168,12 @@ priv fn dispatch_cmdlist_slots(
             put_backend(mut st, move be)
             finish_void_cmd(mut st, h, res)
         }
-        72 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.build_raytracing_acceleration_structure(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
-        76 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.dispatch_rays(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
-        79 => {
-            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
-            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
-            let res = try be.cmd.dispatch_mesh(cl.id)
-            put_backend(mut st, move be)
-            finish_void_cmd(mut st, h, res)
-        }
+        72 => cmdlist_build_rt_as(mut st, args.rcx, args.rdx, args.u32(2), args.r9)
+        73 => cmdlist_emit_rt_as_postbuild_info(mut st, args.rcx, args.rdx, args.u32(2), args.r9)
+        74 => cmdlist_copy_rt_as(mut st, args.rcx, args.rdx, args.r8, args.u32(3))
+        75 => cmdlist_set_pipeline_state1(mut st, args.rcx, args.rdx)
+        76 => cmdlist_dispatch_rays(mut st, args.rcx, args.rdx)
+        79 => cmdlist_dispatch_mesh(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3))
         81 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
             let .Some(be) = take_backend(mut st) else { return 0 }

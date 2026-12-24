@@ -170,19 +170,20 @@ test "object iids copy struct sizes and vtable counts" {
     assert std.mem.size_of<DescHeapData>() <= 64
     assert std.mem.size_of<BlobData>() <= 64
     assert std.mem.size_of<MaterializedDesc>() <= 64
-    assert std.mem.size_of<VtableAddresses>() == 168
+    assert std.mem.size_of<VtableAddresses>() == 184
     assert iid_id3d12_query_heap().to_string() == "0d9658ae-ed45-469e-a61d-970ec583cab4"
     assert iid_id3d12_command_signature().to_string() == "c36a797c-ec80-4f0a-8985-a7b2475082d1"
     assert QUERY_HEAP_VTABLE_LEN == 8 && COMMAND_SIG_VTABLE_LEN == 8
+    assert STATE_OBJECT_VTABLE_LEN == 8 && STATE_OBJECT_PROPS_VTABLE_LEN == 8
 
-    assert DEVICE_CORE_VTABLE_LEN == 44 && DEVICE_VTABLE_LEN == 79
-    assert QUEUE_VTABLE_LEN == 19 && ALLOCATOR_VTABLE_LEN == 9
-    assert CMDLIST_CORE_VTABLE_LEN == 60 && CMDLIST_VTABLE_LEN == 82
+    assert DEVICE_CORE_VTABLE_LEN == 44 && DEVICE_VTABLE_LEN == 83
+    assert QUEUE_VTABLE_LEN == 23 && ALLOCATOR_VTABLE_LEN == 9
+    assert CMDLIST_CORE_VTABLE_LEN == 60 && CMDLIST_VTABLE_LEN == 86
     assert RESOURCE_CORE_VTABLE_LEN == 15 && RESOURCE_VTABLE_LEN == 17
     assert HEAP_CORE_VTABLE_LEN == 9 && HEAP_VTABLE_LEN == 10
     assert DESC_HEAP_VTABLE_LEN == 11
     assert FENCE_CORE_VTABLE_LEN == 11 && FENCE_VTABLE_LEN == 12
-    assert PSO_VTABLE_LEN == 9 && ROOT_SIG_VTABLE_LEN == 8
+    assert PSO_VTABLE_LEN == 10 && ROOT_SIG_VTABLE_LEN == 8
     assert BLOB_VTABLE_LEN == 5
     assert ROOT_SIG_DESER_VTABLE_LEN == 4 && VERSIONED_ROOT_SIG_DESER_VTABLE_LEN == 5
 }
@@ -508,7 +509,9 @@ test "live gpu com end to end upload default readback copy and fence" {
         assert port_guest_mem.GuestMemSys.rd_u32(sret + 12) == 1
         assert call_vtbl(mut st, queue, 16, base + 0x420, 0, 0, rsp) == S_OK.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(base + 0x420) > 0
-        assert call_vtbl(mut st, queue, 17, base + 0x420, base + 0x428, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, queue, 17, base + 0x420, base + 0x428, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(base + 0x420) > 0
+        assert port_guest_mem.GuestMemSys.rd_u64(base + 0x428) > 0
         assert call_vtbl(mut st, queue, 8, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, queue, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
 
@@ -803,10 +806,11 @@ test "live gpu com private data set name and retired va quarantine" {
         assert com_query_interface(mut st, f_tmp, iid_va, out_va) == E_INVALIDARG
         assert fence_get_completed_value(mut st, f_tmp) == std.u64.MAX
 
+        // COM header freelist recycling reuses the zeroed 16-byte header VA.
         set_stack_args(rsp, [out_va])
         assert call_vtbl(mut st, dev, 36, 9, 0, iid_va, rsp) == S_OK.to_u64()
         let f_new = port_guest_mem.GuestMemSys.rd_u64(out_va)
-        assert f_new != f_tmp
+        assert f_new == f_tmp
     }
 }
 
@@ -1029,7 +1033,7 @@ test "live gpu com query heaps command signatures stream pso and device4_9" {
         let _ = write_guest_u64(stream + 8, base + 0x700)
         let _ = write_guest_u64(stream + 16, 16)
         let _ = write_guest_u64(sdesc, 24)
-        assert call_vtbl(mut st, dev, 47, sdesc, iid_va, out_va, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, dev, 47, sdesc, iid_va, out_va, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
 
         // PipelineStatistics BeginQuery still returns honest E_NOTIMPL without poisoning Close().
         assert call_vtbl(mut st, alloc, 8, 0, 0, 0, rsp) == S_OK.to_u64()
@@ -1312,5 +1316,388 @@ test "live gpu com list8 stencil ref barriers over 16 and multi-range CopyDescri
             assert e.gpu_va == 0x2000u64 * (k + 1u64)
         }
         st.backend = .Some(move be)
+    }
+}
+
+
+priv fn write_guest_wstr_test(addr: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = std.bytes.of_str(s)
+    for i in 0u64..bytes.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, bytes[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + bytes.len() * 2u64, 0u16)
+    addr + (bytes.len() + 1u64) * 2u64
+}
+
+priv fn total_arena_used(st: D3d12ComState) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..st.object_arenas.len() {
+        sum += st.object_arenas[i].used
+    }
+    sum
+}
+
+test "live gpu com real device caps clock calibration and higher iids" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(16)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let iid_va = base + 0x400
+        let out_va = base + 0x420
+        let dev = create_test_device(mut st, base, rsp)
+
+        // 1. Real DeviceCaps probed live from hardware (M3 Ultra: ROVs, RT Tier 1.1, Mesh Tier 1).
+        let feat_va = base + 0x500
+        let _ = zero_guest_range(feat_va, 64)
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS.to_u64(), feat_va, 60, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 16) == 3u32 // ResourceBindingTier 3
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 24) == 1u32 // TypedUAVLoadAdditionalFormats
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 28) == 1u32 // ROVsSupported
+
+        let _ = zero_guest_range(feat_va, 16)
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS5.to_u64(), feat_va, 12, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == d3d12_types.RAYTRACING_TIER_1_1
+
+        let _ = zero_guest_range(feat_va, 16)
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS7.to_u64(), feat_va, 8, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) == d3d12_types.MESH_SHADER_TIER_1
+
+        // Explicit opt-in override is preserved.
+        st.set_device_caps(d3d12_types.DeviceCaps {
+            supports_raster_order_groups: false
+            supports_programmable_sample_positions: false
+            raytracing_tier: 0u32
+            mesh_shaders_enabled: false
+        })
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS5.to_u64(), feat_va, 12, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == 0u32
+
+        // 2. IID recognition for Device11..14, CommandQueue1, GraphicsCommandList8..10, and higher slots.
+        let dev_iids = [iid_id3d12_device11(), iid_id3d12_device12(), iid_id3d12_device13(), iid_id3d12_device14()]
+        for i in 0u64..dev_iids.len() {
+            assert dev_iids[i].write_guest(iid_va)
+            assert call_vtbl(mut st, dev, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+            let qi_dev = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert qi_dev == dev
+            let _ = call_vtbl(mut st, qi_dev, 2, 0, 0, 0, rsp)
+        }
+        assert call_vtbl(mut st, dev, 79, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, dev, 80, feat_va, 0, 0, rsp) == feat_va
+        assert port_guest_mem.GuestMemSys.rd_u64(feat_va) == d3d12_resources.ALLOCATION_INFO_INVALID_SIZE
+
+        // 3. Create queue, allocator, command list; verify GetClockCalibration (slot 17) & higher IIDs.
+        let qdesc_va = base + 0x600
+        let _ = zero_guest_range(qdesc_va, 16)
+        assert iid_id3d12_command_queue1().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 8, qdesc_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let queue = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, queue, 17, 0, feat_va, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, queue, 17, feat_va, feat_va + 8, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(feat_va) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(feat_va + 8) > 0u64
+        assert call_vtbl(mut st, queue, 19, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        assert iid_id3d12_graphics_command_list10().write_guest(iid_va)
+        set_stack_args(rsp, [0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0, 0, alloc, rsp) == S_OK.to_u64()
+        let cl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list9().write_guest(iid_va)
+        assert call_vtbl(mut st, cl, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, port_guest_mem.GuestMemSys.rd_u64(out_va), 2, 0, 0, 0, rsp)
+        // Higher List9/10 slots return honest E_NOTIMPL without poisoning Close().
+        assert call_vtbl(mut st, cl, 82, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, cl, 85, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, cl, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+    }
+}
+
+test "live gpu com dxr state object prebuild info rt as and dispatch mesh" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(16)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let iid_va = base + 0x400
+        let out_va = base + 0x420
+        let feat_va = base + 0x500
+        let dev = create_test_device(mut st, base, rsp)
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list10().write_guest(iid_va)
+        set_stack_args(rsp, [0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0, 0, alloc, rsp) == S_OK.to_u64()
+        let cl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // 4. GetRaytracingAccelerationStructurePrebuildInfo (slot 63) returns non-zero sizes.
+        let geom_va = base + 0x700
+        let _ = zero_guest_range(geom_va, 64)
+        let _ = write_guest_u32(geom_va + 4, 1u32)  // OPAQUE
+        let _ = write_guest_u32(geom_va + 20, 6u32) // R32G32B32_FLOAT
+        let _ = write_guest_u32(geom_va + 28, 3u32) // 3 vertices
+        let _ = write_guest_u64(geom_va + 48, 12u64)
+        let inp_va = base + 0x780
+        let _ = zero_guest_range(inp_va, 32)
+        let _ = write_guest_u32(inp_va, 1u32) // BOTTOM_LEVEL
+        let _ = write_guest_u32(inp_va + 8, 1u32)
+        let _ = write_guest_u64(inp_va + 16, geom_va)
+        let pre_va = base + 0x7C0
+        let _ = call_vtbl(mut st, dev, 63, inp_va, pre_va, 0, rsp)
+        let blas_size = port_guest_mem.GuestMemSys.rd_u64(pre_va)
+        let blas_scratch = port_guest_mem.GuestMemSys.rd_u64(pre_va + 8)
+        assert blas_size > 0u64 && blas_scratch > 0u64
+
+        // 5. CreateStateObject (62) + AddToStateObject (66) + ID3D12StateObjectProperties1.
+        let str_cur = base + 0x1000
+        let rg_w = str_cur
+        str_cur = write_guest_wstr_test(str_cur, "RayGen")
+        let miss_w = str_cur
+        str_cur = write_guest_wstr_test(str_cur, "Miss")
+        let hg_w = str_cur
+        str_cur = write_guest_wstr_test(str_cur, "HitGroup")
+        let ch_w = str_cur
+        str_cur = write_guest_wstr_test(str_cur, "ClosestHit")
+        let add_w = str_cur
+        let _ = write_guest_wstr_test(str_cur, "Miss2")
+        let dummy_bc = base + 0x1200
+        let _ = write_guest_u64(dummy_bc, 0x4342_5844_0000_0001u64)
+
+        let exps_va = base + 0x1300
+        let _ = zero_guest_range(exps_va, 72)
+        let _ = write_guest_u64(exps_va, rg_w)
+        let _ = write_guest_u64(exps_va + 24, miss_w)
+        let _ = write_guest_u64(exps_va + 48, ch_w)
+        let lib_desc_va = base + 0x1380
+        let _ = write_guest_u64(lib_desc_va, dummy_bc)
+        let _ = write_guest_u64(lib_desc_va + 8, 8u64)
+        let _ = write_guest_u32(lib_desc_va + 16, 3u32)
+        let _ = write_guest_u64(lib_desc_va + 24, exps_va)
+        let hg_desc_va = base + 0x13C0
+        let _ = zero_guest_range(hg_desc_va, 40)
+        let _ = write_guest_u64(hg_desc_va, hg_w)
+        let _ = write_guest_u64(hg_desc_va + 24, ch_w)
+        let sc_va = base + 0x1400
+        let _ = write_guest_u32(sc_va, 16u32)
+        let _ = write_guest_u32(sc_va + 4, 8u32)
+        let pc_va = base + 0x1410
+        let _ = write_guest_u32(pc_va, 2u32)
+        let cfg_va = base + 0x1420
+        let _ = write_guest_u32(cfg_va, 4u32) // ALLOW_STATE_OBJECT_ADDITIONS
+        let assoc_exps = base + 0x1430
+        let _ = write_guest_u64(assoc_exps, rg_w)
+        let subs_va = base + 0x1500
+        let _ = zero_guest_range(subs_va, 6u64 * 16u64)
+        let _ = write_guest_u32(subs_va, 0u32)
+        let _ = write_guest_u64(subs_va + 8, cfg_va)
+        let _ = write_guest_u32(subs_va + 16, 5u32)
+        let _ = write_guest_u64(subs_va + 24, lib_desc_va)
+        let _ = write_guest_u32(subs_va + 32, 11u32)
+        let _ = write_guest_u64(subs_va + 40, hg_desc_va)
+        let _ = write_guest_u32(subs_va + 48, 9u32)
+        let _ = write_guest_u64(subs_va + 56, sc_va)
+        let _ = write_guest_u32(subs_va + 64, 10u32)
+        let _ = write_guest_u64(subs_va + 72, pc_va)
+        let assoc_va = base + 0x1440
+        let _ = write_guest_u64(assoc_va, subs_va + 48)
+        let _ = write_guest_u32(assoc_va + 8, 1u32)
+        let _ = write_guest_u64(assoc_va + 16, assoc_exps)
+        let _ = write_guest_u32(subs_va + 80, 7u32)
+        let _ = write_guest_u64(subs_va + 88, assoc_va)
+        let so_desc_va = base + 0x1600
+        let _ = write_guest_u32(so_desc_va, 3u32) // RAYTRACING_PIPELINE
+        let _ = write_guest_u32(so_desc_va + 4, 6u32)
+        let _ = write_guest_u64(so_desc_va + 8, subs_va)
+
+        assert iid_id3d12_state_object().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 62, so_desc_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let so_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert so_va != 0
+        assert iid_id3d12_state_object_properties1().write_guest(iid_va)
+        assert call_vtbl(mut st, so_va, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let props_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert props_va != 0 && props_va != so_va
+        assert st.ref_count(so_va) == 2
+
+        let rg_id1 = call_vtbl(mut st, props_va, 3, rg_w, 0, 0, rsp)
+        let rg_id2 = call_vtbl(mut st, props_va, 3, rg_w, 0, 0, rsp)
+        let hg_id = call_vtbl(mut st, props_va, 3, hg_w, 0, 0, rsp)
+        assert rg_id1 != 0 && rg_id1 == rg_id2 && hg_id != 0
+        assert call_vtbl(mut st, props_va, 3, add_w, 0, 0, rsp) == 0
+        let id_w0 = port_guest_mem.GuestMemSys.rd_u64(rg_id1)
+        let id_w1 = port_guest_mem.GuestMemSys.rd_u64(rg_id1 + 8)
+        let id_w2 = port_guest_mem.GuestMemSys.rd_u64(rg_id1 + 16)
+        let id_w3 = port_guest_mem.GuestMemSys.rd_u64(rg_id1 + 24)
+        assert (id_w0 | id_w1 | id_w2 | id_w3) != 0u64
+        let _ = call_vtbl(mut st, props_va, 6, 4096u64, 0, 0, rsp)
+        assert call_vtbl(mut st, props_va, 5, 0, 0, 0, rsp) == 4096u64
+        assert call_vtbl(mut st, props_va, 7, feat_va, rg_w, 0, rsp) == feat_va
+        assert port_guest_mem.GuestMemSys.rd_u64(feat_va) == id_w0
+
+        // AddToStateObject (slot 66) preserves existing 32-byte shader IDs and adds Miss2.
+        let add_exp_va = base + 0x1700
+        let _ = zero_guest_range(add_exp_va, 24)
+        let _ = write_guest_u64(add_exp_va, add_w)
+        let add_lib_va = base + 0x1720
+        let _ = write_guest_u64(add_lib_va, dummy_bc)
+        let _ = write_guest_u64(add_lib_va + 8, 8u64)
+        let _ = write_guest_u32(add_lib_va + 16, 1u32)
+        let _ = write_guest_u64(add_lib_va + 24, add_exp_va)
+        let add_sub_va = base + 0x1750
+        let _ = write_guest_u32(add_sub_va, 5u32)
+        let _ = write_guest_u64(add_sub_va + 8, add_lib_va)
+        let add_desc_va = base + 0x1770
+        let _ = write_guest_u32(add_desc_va, 3u32)
+        let _ = write_guest_u32(add_desc_va + 4, 1u32)
+        let _ = write_guest_u64(add_desc_va + 8, add_sub_va)
+        assert iid_id3d12_state_object_properties().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 66, add_desc_va, so_va, iid_va, rsp) == S_OK.to_u64()
+        let props2_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let rg_id3 = call_vtbl(mut st, props2_va, 3, rg_w, 0, 0, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(rg_id3) == id_w0
+        assert port_guest_mem.GuestMemSys.rd_u64(rg_id3 + 8) == id_w1
+        assert port_guest_mem.GuestMemSys.rd_u64(rg_id3 + 16) == id_w2
+        assert port_guest_mem.GuestMemSys.rd_u64(rg_id3 + 24) == id_w3
+        assert call_vtbl(mut st, props2_va, 3, add_w, 0, 0, rsp) != 0
+
+        // 6. Live BuildRaytracingAS + CopyAS + EmitPostbuildInfo + SetPipelineState1 + DispatchRays + DispatchMesh.
+        let vb = create_test_buffer(mut st, dev, base, rsp, 2, 256, 0)
+        let scr = create_test_buffer(mut st, dev, base, rsp, 1, std.num.max(blas_scratch, 256u64), 0)
+        let pb = create_test_buffer(mut st, dev, base, rsp, 3, 256, 0)
+        let vb_gpu = call_vtbl(mut st, vb, 11, 0, 0, 0, rsp)
+        let scr_gpu = call_vtbl(mut st, scr, 11, 0, 0, 0, rsp)
+        let pb_gpu = call_vtbl(mut st, pb, 11, 0, 0, 0, rsp)
+        let _ = write_guest_u64(geom_va + 40, vb_gpu)
+        let bdesc_va = base + 0x1800
+        let _ = zero_guest_range(bdesc_va, 48)
+        let _ = write_guest_u64(bdesc_va, 0x10000u64) // 256-byte aligned dest VA
+        let _ = write_guest_u32(bdesc_va + 8, 1u32)   // BOTTOM_LEVEL
+        let _ = write_guest_u32(bdesc_va + 16, 1u32)
+        let _ = write_guest_u64(bdesc_va + 24, geom_va)
+        let _ = write_guest_u64(bdesc_va + 40, scr_gpu)
+        let _ = call_vtbl(mut st, cl, 72, bdesc_va, 0, 0, rsp)
+        let pbd_va = base + 0x1840
+        let _ = write_guest_u64(pbd_va, pb_gpu)
+        let _ = write_guest_u32(pbd_va + 8, 0u32) // COMPACTED_SIZE
+        let src_arr = base + 0x1860
+        let _ = write_guest_u64(src_arr, 0x10000u64)
+        let _ = call_vtbl(mut st, cl, 73, pbd_va, 1, src_arr, rsp)
+        let _ = call_vtbl(mut st, cl, 74, 0x20000u64, 0x10000u64, 0, rsp)
+
+        let _ = call_vtbl(mut st, cl, 75, so_va, 0, 0, rsp)
+        let dr_va = base + 0x1900
+        let _ = zero_guest_range(dr_va, 104)
+        let _ = write_guest_u64(dr_va, 0x1000u64)
+        let _ = write_guest_u64(dr_va + 8, 32u64)
+        let _ = call_vtbl(mut st, cl, 76, dr_va, 0, 0, rsp) // 0x0x0 valid no-op
+        let _ = write_guest_u32(dr_va + 88, 1u32)
+        let _ = write_guest_u32(dr_va + 92, 1u32)
+        let _ = write_guest_u32(dr_va + 96, 1u32)
+        let _ = call_vtbl(mut st, cl, 76, dr_va, 0, 0, rsp) // uncompiled -> non-fatal unsupported
+
+        // CreatePipelineState AS without MS -> E_INVALIDARG; MS non-DXIL -> honest DXGI_ERROR_UNSUPPORTED.
+        let pso_stream_va = base + 0x1A00
+        let _ = write_guest_u32(pso_stream_va, 24u32)
+        let _ = write_guest_u64(pso_stream_va + 8, dummy_bc)
+        let _ = write_guest_u64(pso_stream_va + 16, 8u64)
+        let pso_sdesc_va = base + 0x1A30
+        let _ = write_guest_u64(pso_sdesc_va, 24u64)
+        let _ = write_guest_u64(pso_sdesc_va + 8, pso_stream_va)
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 47, pso_sdesc_va, iid_va, out_va, rsp) == E_INVALIDARG.to_u64()
+        let _ = write_guest_u32(pso_stream_va, 25u32)
+        assert call_vtbl(mut st, dev, 47, pso_sdesc_va, iid_va, out_va, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
+
+        // DispatchMesh live with wrapped MeshPso (and QI for ID3D12PipelineState1 + slot 9).
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void c_ms(TriMesh m) { m.set_primitive_count(0); }\n"
+        let mid_opt: Option<d3d12_pipeline.MeshPsoId> = match take_backend(mut st) {
+            .Some(be) => {
+                let r = (try be.psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
+                    mesh: .Msl { source: msrc, entry: "c_ms" }
+                    mesh_threads: [1u32, 1u32, 1u32]
+                })).ok()
+                put_backend(mut st, move be)
+                r
+            }
+            .None => .None
+        }
+        let .Some(mid) = mid_opt else { fail port_guest_mem.MemError.InvalidArgument }
+        let mpso_va = st.wrap_mesh_pso(mid)
+        assert mpso_va != 0
+        assert iid_id3d12_pipeline_state1().write_guest(iid_va)
+        assert call_vtbl(mut st, mpso_va, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, port_guest_mem.GuestMemSys.rd_u64(out_va), 2, 0, 0, 0, rsp)
+        assert call_vtbl(mut st, mpso_va, 9, iid_va, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        let _ = call_vtbl(mut st, cl, 25, mpso_va, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 79, 1, 1, 1, rsp)
+        assert call_vtbl(mut st, cl, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, props_va, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, props2_va, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, so_va, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, mpso_va, 2, 0, 0, 0, rsp)
+    }
+}
+
+test "live gpu com evict enqueue make resident and header freelist recycling" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(16)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let iid_va = base + 0x400
+        let out_va = base + 0x420
+        let dev = create_test_device(mut st, base, rsp)
+        let scr = create_test_buffer(mut st, dev, base, rsp, 1, 256, 0)
+
+        // 7. Evict removes residency, SetResidencyPriority validates, EnqueueMakeResident restores + signals fence.
+        let obj_arr = base + 0x1B00
+        let _ = write_guest_u64(obj_arr, scr)
+        assert call_vtbl(mut st, dev, 34, 1, obj_arr, 0, rsp) == S_OK.to_u64()
+        assert st.is_resource_resident(scr)
+        assert call_vtbl(mut st, dev, 35, 1, obj_arr, 0, rsp) == S_OK.to_u64()
+        assert !st.is_resource_resident(scr)
+        let prio_va = base + 0x1B10
+        let _ = write_guest_u32(prio_va, 0x1234u32)
+        assert call_vtbl(mut st, dev, 46, 1, obj_arr, prio_va, rsp) == E_INVALIDARG.to_u64()
+        let _ = write_guest_u32(prio_va, 0x7800_0000u32)
+        assert call_vtbl(mut st, dev, 46, 1, obj_arr, prio_va, rsp) == S_OK.to_u64()
+        assert iid_id3d12_fence().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 0, 0, iid_va, rsp) == S_OK.to_u64()
+        let res_fence = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        set_stack_args(rsp, [res_fence, 42u64])
+        assert call_vtbl(mut st, dev, 50, 0, 1, obj_arr, rsp) == S_OK.to_u64()
+        assert st.is_resource_resident(scr)
+        assert fence_get_completed_value(mut st, res_fence) == 42u64
+
+        // 8. COM header freelist recycling: alloc 100, release 100, alloc 100 -> zero slab growth!
+        let f_vas: Vec<u64> = Vec.with_capacity(100)
+        for _ in 0u64..100u64 {
+            set_stack_args(rsp, [out_va])
+            assert call_vtbl(mut st, dev, 36, 0, 0, iid_va, rsp) == S_OK.to_u64()
+            f_vas.push(port_guest_mem.GuestMemSys.rd_u64(out_va))
+        }
+        let arenas_after_first = st.object_arenas.len()
+        let used_after_first = total_arena_used(st)
+        for i in 0u64..100u64 {
+            assert call_vtbl(mut st, f_vas[i], 2, 0, 0, 0, rsp) == 0
+        }
+        assert st.free_headers.len() >= 100u64
+        for _ in 0u64..100u64 {
+            set_stack_args(rsp, [out_va])
+            assert call_vtbl(mut st, dev, 36, 0, 0, iid_va, rsp) == S_OK.to_u64()
+            let va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert va != 0
+        }
+        assert st.object_arenas.len() == arenas_after_first
+        assert total_arena_used(st) == used_after_first
     }
 }

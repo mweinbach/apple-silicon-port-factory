@@ -53,11 +53,11 @@ pub const IUNKNOWN_VTABLE_LEN: u64 = 3
 pub const D3D12_OBJECT_VTABLE_LEN: u64 = 7
 pub const D3D12_DEVICE_CHILD_VTABLE_LEN: u64 = 8
 pub const DEVICE_CORE_VTABLE_LEN: u64 = 44
-pub const DEVICE_VTABLE_LEN: u64 = 79
-pub const QUEUE_VTABLE_LEN: u64 = 19
+pub const DEVICE_VTABLE_LEN: u64 = 83
+pub const QUEUE_VTABLE_LEN: u64 = 23
 pub const ALLOCATOR_VTABLE_LEN: u64 = 9
 pub const CMDLIST_CORE_VTABLE_LEN: u64 = 60
-pub const CMDLIST_VTABLE_LEN: u64 = 82
+pub const CMDLIST_VTABLE_LEN: u64 = 86
 pub const RESOURCE_CORE_VTABLE_LEN: u64 = 15
 pub const RESOURCE_VTABLE_LEN: u64 = 17
 pub const HEAP_CORE_VTABLE_LEN: u64 = 9
@@ -65,10 +65,16 @@ pub const HEAP_VTABLE_LEN: u64 = 10
 pub const DESC_HEAP_VTABLE_LEN: u64 = 11
 pub const FENCE_CORE_VTABLE_LEN: u64 = 11
 pub const FENCE_VTABLE_LEN: u64 = 12
-pub const PSO_VTABLE_LEN: u64 = 9
+pub const PSO_VTABLE_LEN: u64 = 10
 pub const ROOT_SIG_VTABLE_LEN: u64 = 8
 pub const QUERY_HEAP_VTABLE_LEN: u64 = 8
 pub const COMMAND_SIG_VTABLE_LEN: u64 = 8
+pub const STATE_OBJECT_VTABLE_LEN: u64 = 8
+/// `ID3D12StateObjectProperties` / `Properties1` inherit `IUnknown` (3 slots),
+/// not `ID3D12Object`: `0..2` IUnknown, `3` GetShaderIdentifier,
+/// `4` GetShaderStackSize, `5` GetPipelineStackSize, `6` SetPipelineStackSize,
+/// `7` GetProgramIdentifier (8 slots total per Windows SDK `d3d12.h`).
+pub const STATE_OBJECT_PROPS_VTABLE_LEN: u64 = 8
 pub const BLOB_VTABLE_LEN: u64 = 5
 pub const ROOT_SIG_DESER_VTABLE_LEN: u64 = 4
 pub const VERSIONED_ROOT_SIG_DESER_VTABLE_LEN: u64 = 5
@@ -102,7 +108,9 @@ pub const METHOD_APP_IDENTITY_BASE: u64 = METHOD_DRED_SETTINGS_BASE + DRED_SETTI
 pub const METHOD_DEVICE_FACTORY_BASE: u64 = METHOD_APP_IDENTITY_BASE + APP_IDENTITY_VTABLE_LEN
 pub const METHOD_DEVICE_CONFIG_BASE: u64 = METHOD_DEVICE_FACTORY_BASE + DEVICE_FACTORY_VTABLE_LEN
 pub const METHOD_SDK_CONFIG_BASE: u64 = METHOD_DEVICE_CONFIG_BASE + DEVICE_CONFIG_VTABLE_LEN
-pub const TOTAL_METHOD_COUNT: u64 = METHOD_SDK_CONFIG_BASE + SDK_CONFIG_VTABLE_LEN
+pub const METHOD_STATE_OBJECT_BASE: u64 = METHOD_SDK_CONFIG_BASE + SDK_CONFIG_VTABLE_LEN
+pub const METHOD_STATE_OBJECT_PROPS_BASE: u64 = METHOD_STATE_OBJECT_BASE + STATE_OBJECT_VTABLE_LEN
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_STATE_OBJECT_PROPS_BASE + STATE_OBJECT_PROPS_VTABLE_LEN
 
 /// Exclusive upper bound of the default dispatch range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_METHOD_COUNT * DISPATCH_STRIDE)
@@ -153,9 +161,12 @@ pub enum ComKind {
     Fence
     GraphicsPso
     ComputePso
+    MeshPso
     RootSig
     QueryHeap
     CommandSignature
+    StateObject
+    StateObjectProperties
     Blob
     RootSigDeserializer
     VersionedRootSigDeserializer
@@ -178,10 +189,12 @@ pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
         .Heap => HEAP_VTABLE_LEN
         .DescHeap => DESC_HEAP_VTABLE_LEN
         .Fence => FENCE_VTABLE_LEN
-        .GraphicsPso | .ComputePso => PSO_VTABLE_LEN
+        .GraphicsPso | .ComputePso | .MeshPso => PSO_VTABLE_LEN
         .RootSig => ROOT_SIG_VTABLE_LEN
         .QueryHeap => QUERY_HEAP_VTABLE_LEN
         .CommandSignature => COMMAND_SIG_VTABLE_LEN
+        .StateObject => STATE_OBJECT_VTABLE_LEN
+        .StateObjectProperties => STATE_OBJECT_PROPS_VTABLE_LEN
         .Blob => BLOB_VTABLE_LEN
         .RootSigDeserializer => ROOT_SIG_DESER_VTABLE_LEN
         .VersionedRootSigDeserializer => VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
@@ -205,10 +218,12 @@ pub fn ComKind.method_base(kind: ComKind) -> u64 {
         .Heap => METHOD_HEAP_BASE
         .DescHeap => METHOD_DESC_HEAP_BASE
         .Fence => METHOD_FENCE_BASE
-        .GraphicsPso | .ComputePso => METHOD_PSO_BASE
+        .GraphicsPso | .ComputePso | .MeshPso => METHOD_PSO_BASE
         .RootSig => METHOD_ROOT_SIG_BASE
         .QueryHeap => METHOD_QUERY_HEAP_BASE
         .CommandSignature => METHOD_COMMAND_SIG_BASE
+        .StateObject => METHOD_STATE_OBJECT_BASE
+        .StateObjectProperties => METHOD_STATE_OBJECT_PROPS_BASE
         .Blob => METHOD_BLOB_BASE
         .RootSigDeserializer => METHOD_ROOT_SIG_DESER_BASE
         .VersionedRootSigDeserializer => METHOD_VERSIONED_ROOT_SIG_DESER_BASE
@@ -233,7 +248,8 @@ pub fn ComKind.is_device_child(kind: ComKind) -> bool {
             | .ApplicationIdentity
             | .DeviceFactory
             | .DeviceConfiguration
-            | .SdkConfiguration => false
+            | .SdkConfiguration
+            | .StateObjectProperties => false
         _ => true
     }
 }
@@ -249,8 +265,10 @@ pub fn ComKind.is_pageable(kind: ComKind) -> bool {
             | .Fence
             | .GraphicsPso
             | .ComputePso
+            | .MeshPso
             | .QueryHeap
-            | .CommandSignature => true
+            | .CommandSignature
+            | .StateObject => true
         _ => false
     }
 }
@@ -274,11 +292,16 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_id3d12_device8())
                 || Guid.eq(iid, iid_id3d12_device9())
                 || Guid.eq(iid, iid_id3d12_device10())
+                || Guid.eq(iid, iid_id3d12_device11())
+                || Guid.eq(iid, iid_id3d12_device12())
+                || Guid.eq(iid, iid_id3d12_device13())
+                || Guid.eq(iid, iid_id3d12_device14())
         .Queue =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
                 || Guid.eq(iid, iid_id3d12_pageable())
                 || Guid.eq(iid, iid_id3d12_command_queue())
+                || Guid.eq(iid, iid_id3d12_command_queue1())
         .Allocator =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
@@ -297,6 +320,8 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_id3d12_graphics_command_list6())
                 || Guid.eq(iid, iid_id3d12_graphics_command_list7())
                 || Guid.eq(iid, iid_id3d12_graphics_command_list8())
+                || Guid.eq(iid, iid_id3d12_graphics_command_list9())
+                || Guid.eq(iid, iid_id3d12_graphics_command_list10())
         .Resource =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
@@ -321,11 +346,12 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_id3d12_pageable())
                 || Guid.eq(iid, iid_id3d12_fence())
                 || Guid.eq(iid, iid_id3d12_fence1())
-        .GraphicsPso | .ComputePso =>
+        .GraphicsPso | .ComputePso | .MeshPso =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
                 || Guid.eq(iid, iid_id3d12_pageable())
                 || Guid.eq(iid, iid_id3d12_pipeline_state())
+                || Guid.eq(iid, iid_id3d12_pipeline_state1())
         .RootSig =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
@@ -340,6 +366,16 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_id3d12_device_child())
                 || Guid.eq(iid, iid_id3d12_pageable())
                 || Guid.eq(iid, iid_id3d12_command_signature())
+        .StateObject =>
+            Guid.eq(iid, iid_id3d12_object())
+                || Guid.eq(iid, iid_id3d12_device_child())
+                || Guid.eq(iid, iid_id3d12_pageable())
+                || Guid.eq(iid, iid_id3d12_state_object())
+                || Guid.eq(iid, iid_id3d12_state_object_properties())
+                || Guid.eq(iid, iid_id3d12_state_object_properties1())
+        .StateObjectProperties =>
+            Guid.eq(iid, iid_id3d12_state_object_properties())
+                || Guid.eq(iid, iid_id3d12_state_object_properties1())
         .Blob =>
             Guid.eq(iid, iid_id3d10_blob())
         .RootSigDeserializer =>
@@ -450,6 +486,20 @@ pub struct ComputePsoData {
 }
 
 @derive(Copy, Eq)
+pub struct MeshPsoData {
+    pub id: d3d12_pipeline.MeshPsoId
+}
+
+/// Backing state for `ID3D12StateObject` and its paired
+/// `ID3D12StateObjectProperties` / `Properties1` header (`aux_va`).
+pub struct StateObjectData {
+    pub id: u64
+    pub so: d3d12_extras.StateObject
+    pub id_chunk: ArenaChunk
+    pub id_va_map: Map<str, u64>
+}
+
+@derive(Copy, Eq)
 pub struct RootSigData {
     pub id: d3d12_pipeline.RootSigId
 }
@@ -500,9 +550,11 @@ pub enum ComPayload {
     Fence(FenceData)
     GraphicsPso(GraphicsPsoData)
     ComputePso(ComputePsoData)
+    MeshPso(MeshPsoData)
     RootSig(RootSigData)
     QueryHeap(d3d12_extras.QueryHeap)
     CommandSignature(d3d12_extras.CommandSignature)
+    StateObject(StateObjectData)
     Blob(BlobData)
     RootSigDeserializer(RootSigDeserData)
     VersionedRootSigDeserializer(VersionedRootSigDeserData)
@@ -525,9 +577,11 @@ pub fn ComPayload.kind(p: ComPayload) -> ComKind {
         .Fence(_) => .Fence
         .GraphicsPso(_) => .GraphicsPso
         .ComputePso(_) => .ComputePso
+        .MeshPso(_) => .MeshPso
         .RootSig(_) => .RootSig
         .QueryHeap(_) => .QueryHeap
         .CommandSignature(_) => .CommandSignature
+        .StateObject(_) => .StateObject
         .Blob(_) => .Blob
         .RootSigDeserializer(_) => .RootSigDeserializer
         .VersionedRootSigDeserializer(_) => .VersionedRootSigDeserializer
@@ -584,6 +638,8 @@ pub struct VtableAddresses {
     pub device_factory: u64 = 0
     pub device_configuration: u64 = 0
     pub sdk_configuration: u64 = 0
+    pub state_object: u64 = 0
+    pub state_object_props: u64 = 0
 }
 
 pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
@@ -596,10 +652,12 @@ pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
         .Heap => v.heap
         .DescHeap => v.desc_heap
         .Fence => v.fence
-        .GraphicsPso | .ComputePso => v.pso
+        .GraphicsPso | .ComputePso | .MeshPso => v.pso
         .RootSig => v.root_sig
         .QueryHeap => v.query_heap
         .CommandSignature => v.command_sig
+        .StateObject => v.state_object
+        .StateObjectProperties => v.state_object_props
         .Blob => v.blob
         .RootSigDeserializer => v.root_sig_deser
         .VersionedRootSigDeserializer => v.versioned_root_sig_deser
@@ -650,8 +708,15 @@ pub struct D3d12ComState {
     pub object_arenas: Vec<ArenaChunk>
     pub slots: Vec<ComSlot>
     pub free_slots: Vec<u32>
+    /// Recycled 16-byte COM header VAs (zeroed on release and reused before bumping arenas).
+    pub free_headers: Vec<u64>
     pub va_to_slot: Map<u64, u32>
     pub external_res_va: Map<u64, u64>
+    pub gpu_caps: Option<d3d12_extras.GpuDeviceCaps>
+    pub caps_probed: bool
+    pub caps_overridden: bool
+    pub next_state_object_id: u64
+    pub rt_accels: d3d12_extras.RtAccelRegistry
     pub backend: Option<D3d12Backend>
 }
 
@@ -718,6 +783,8 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, u
         + DEVICE_FACTORY_VTABLE_LEN
         + DEVICE_CONFIG_VTABLE_LEN
         + SDK_CONFIG_VTABLE_LEN
+        + STATE_OBJECT_VTABLE_LEN
+        + STATE_OBJECT_PROPS_VTABLE_LEN
     let needed = total_slots * 8 + 8
     let alloc_len = try { port_bytes.align_up_u64(needed, page_sz)? } catch {
         _ => fail .InvalidLength
@@ -810,6 +877,14 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, u
     write_vtable_slots(sdk_configuration, dispatch_base, METHOD_SDK_CONFIG_BASE, SDK_CONFIG_VTABLE_LEN)
     off += SDK_CONFIG_VTABLE_LEN * 8
 
+    let state_object = base + off
+    write_vtable_slots(state_object, dispatch_base, METHOD_STATE_OBJECT_BASE, STATE_OBJECT_VTABLE_LEN)
+    off += STATE_OBJECT_VTABLE_LEN * 8
+
+    let state_object_props = base + off
+    write_vtable_slots(state_object_props, dispatch_base, METHOD_STATE_OBJECT_PROPS_BASE, STATE_OBJECT_PROPS_VTABLE_LEN)
+    off += STATE_OBJECT_PROPS_VTABLE_LEN * 8
+
     let sdk_version_va = base + off
     port_guest_mem.GuestMemSys.wr_u32(sdk_version_va, D3D12_SDK_VERSION)
     off += 8
@@ -841,6 +916,8 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, u
         device_factory
         device_configuration
         sdk_configuration
+        state_object
+        state_object_props
     }
     (chunk, addrs, sdk_version_va, sealed)
 }
@@ -915,8 +992,14 @@ pub fn D3d12ComState.new_at(
         object_arenas: []
         slots: []
         free_slots: []
+        free_headers: []
         va_to_slot: Map.new()
         external_res_va: Map.new()
+        gpu_caps: .None
+        caps_probed: false
+        caps_overridden: false
+        next_state_object_id: 1u64
+        rt_accels: d3d12_extras.RtAccelRegistry.new()
         backend: .None
     }
 }
@@ -931,10 +1014,49 @@ pub fn D3d12ComState.new_with_backend(
 ) -> D3d12ComState needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let st = D3d12ComState.new()?
     let luid = if adapter_luid == 0 { derive_adapter_luid(dev) } else { adapter_luid }
-    let caps = default_device_caps()
+    let caps = d3d12_extras.device_caps_from_core(dev)
     st.backend = .Some(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
     st.external_backend = true
     st
+}
+
+/// Probe live hardware capabilities from `dev` (requires `GpuSys`).
+pub fn probe_device_caps(
+    dev: d3d12_resources.D3d12Device,
+) -> Option<(d3d12_extras.GpuDeviceCaps, d3d12_types.DeviceCaps)> needs { d3d12_resources.GpuSys } {
+    match (try d3d12_extras.probe_gpu_device_caps(dev)) {
+        .Ok(gc) => .Some((gc, gc.to_d3d12_caps()))
+        .Err(_) => .None
+    }
+}
+
+/// Refresh `st.gpu_caps` and `backend.caps` from the live GPU (no-op if overridden or no backend).
+pub fn D3d12ComState.refresh_device_caps(
+    mut st: D3d12ComState,
+) needs { d3d12_resources.GpuSys } {
+    if st.caps_overridden { return }
+    let .Some(be) = take_backend(mut st) else { return }
+    if probe_device_caps(be.dev) is .Some((gc, dc)) {
+        be.caps = dc
+        st.gpu_caps = .Some(gc)
+        st.caps_probed = true
+    }
+    put_backend(mut st, move be)
+}
+
+/// Explicitly override `DeviceCaps` (e.g. for deterministic unit tests);
+/// disables automatic overwriting by `refresh_device_caps`.
+pub fn D3d12ComState.set_device_caps(mut st: D3d12ComState, caps: d3d12_types.DeviceCaps) {
+    st.caps_overridden = true
+    if take_backend(mut st) is .Some(be) {
+        be.caps = caps
+        put_backend(mut st, move be)
+    }
+}
+
+/// Return the last probed `GpuDeviceCaps`, if any.
+pub fn D3d12ComState.gpu_caps(st: D3d12ComState) -> Option<d3d12_extras.GpuDeviceCaps> {
+    st.gpu_caps
 }
 
 /// Override the `LUID` returned by `ID3D12Device::GetAdapterLuid` when non-zero.
@@ -1001,6 +1123,7 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
         return
     }
     if take_backend(mut st) is .Some(be) {
+        st.rt_accels.destroy(be.dev)
         destroy_backend(move be)
     }
 }
@@ -1084,11 +1207,16 @@ pub fn D3d12ComState.is_live_kind(st: D3d12ComState, this_va: u64, kind: ComKind
 // Object allocation, lookup & retired-VA quarantine
 // ---------------------------------------------------------------------------
 
-/// Allocate a fresh 16-byte COM header from `st`'s non-executable `PROT_RW` arenas.
-/// Never recycles previously allocated guest VAs.
+/// Allocate a 16-byte COM header from `st`'s non-executable `PROT_RW` arenas,
+/// recycling zeroed headers from `free_headers` before bumping the arena slab.
 priv fn com_alloc_header(mut st: D3d12ComState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if st.destroyed {
         return .None
+    }
+    if (try st.free_headers.pop()) is .Ok(va) {
+        port_guest_mem.GuestMemSys.wr_u64(va, 0)
+        port_guest_mem.GuestMemSys.wr_u64(va + 8, 0)
+        return .Some(va)
     }
     let n = st.object_arenas.len()
     if n > 0 {
@@ -1181,6 +1309,7 @@ priv fn com_alloc_object_res(
             if len >= std.u32.MAX.to_u64() {
                 port_guest_mem.GuestMemSys.wr_u64(guest_va, 0)
                 port_guest_mem.GuestMemSys.wr_u64(guest_va + 8, 0)
+                st.free_headers.push(guest_va)
                 return .Err(move payload)
             }
             let new_idx = len.to_u32()
@@ -1235,7 +1364,10 @@ priv fn com_attach_aux_header(
         return .None
     }
     let .Some(aux_va) = com_alloc_header(mut st) else { return .None }
-    let .Some(entry) = com_take_entry(mut st, h) else { return .None }
+    let .Some(entry) = com_take_entry(mut st, h) else {
+        st.free_headers.push(aux_va)
+        return .None
+    }
     entry.aux_va = aux_va
     com_put_entry(mut st, h, move entry)
     port_guest_mem.GuestMemSys.wr_u64(aux_va, vtbl_va)
@@ -1297,14 +1429,16 @@ priv fn com_remove_slot_on_zero(mut st: D3d12ComState, h: ComHandle) -> Option<C
     let i = h.index.to_u64()
     let .Some(entry) = std.mem.replace(mut st.slots[i].entry, .None) else { return .None }
     let _ = st.va_to_slot.remove(entry.guest_va)
-    // Zero header in place and quarantine its VA permanently (never recycled).
+    // Zero header in place and push its VA onto `free_headers` for reuse.
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0)
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8, 0)
+    st.free_headers.push(entry.guest_va)
     st.retired_va_count += 1
     if entry.aux_va != 0 {
         let _ = st.va_to_slot.remove(entry.aux_va)
         port_guest_mem.GuestMemSys.wr_u64(entry.aux_va, 0)
         port_guest_mem.GuestMemSys.wr_u64(entry.aux_va + 8, 0)
+        st.free_headers.push(entry.aux_va)
         st.retired_va_count += 1
     }
     let gen = st.slots[i].generation
@@ -1334,6 +1468,7 @@ priv fn release_private_interfaces(pd: Vec<PrivateDataEntry>, mut queue: Vec<u64
 priv fn free_payload_guest_chunks(payload: ComPayload) needs { port_guest_mem.GuestMemSys } {
     match payload {
         .Blob(b) => free_arena_chunk(b.chunk)
+        .StateObject(sd) => free_arena_chunk(sd.id_chunk)
         .RootSigDeserializer(d) => free_arena_chunk(d.v10.chunk)
         .VersionedRootSigDeserializer(d) => {
             free_arena_chunk(d.unconverted.chunk)
@@ -1420,6 +1555,12 @@ priv fn com_finalize_payload(
                 put_backend(mut st, move be)
             }
         }
+        .MeshPso(p) => {
+            if take_backend(mut st) is .Some(be) {
+                let _ = be.psos.release_mesh_pso(p.id)
+                put_backend(mut st, move be)
+            }
+        }
         .RootSig(rs) => {
             if take_backend(mut st) is .Some(be) {
                 let _ = be.psos.release_root_signature(rs.id)
@@ -1431,6 +1572,11 @@ priv fn com_finalize_payload(
                 qh.destroy(mut be.dev)
                 put_backend(mut st, move be)
             }
+        }
+        .StateObject(sd) => {
+            let tmp = move sd
+            tmp.so.destroy()
+            free_arena_chunk(tmp.id_chunk)
         }
         .CommandSignature(_) | .Tools | .DredSettings | .ApplicationIdentity | .DeviceFactory(_) | .SdkConfiguration => {}
         .Blob(b) => free_arena_chunk(b.chunk)
@@ -1559,6 +1705,14 @@ pub fn com_query_interface(
             } else if kind == .DeviceFactory && Guid.eq(riid, iid_id3d12_device_configuration()) && e.aux_va != 0 {
                 .Some(e.aux_va)
             } else if kind == .DeviceFactory {
+                .Some(e.guest_va)
+            } else if kind == .StateObject
+                && (Guid.eq(riid, iid_id3d12_state_object_properties())
+                    || Guid.eq(riid, iid_id3d12_state_object_properties1()))
+                && e.aux_va != 0
+            {
+                .Some(e.aux_va)
+            } else if kind == .StateObject {
                 .Some(e.guest_va)
             } else {
                 .Some(this_va)
@@ -1882,10 +2036,16 @@ pub fn D3d12ComState.destroy(
     if move be_opt is .Some(be) {
         be.cmd.destroy()
         be.psos.destroy()
+        st.rt_accels.destroy(be.dev)
         for slot in mut taken_slots {
             if std.mem.replace(mut slot.entry, .None) is .Some(entry) {
                 match move entry.payload {
                     .QueryHeap(qh) => qh.destroy(mut be.dev)
+                    .StateObject(sd) => {
+                        let tmp = move sd
+                        tmp.so.destroy()
+                        free_arena_chunk(tmp.id_chunk)
+                    }
                     other => free_payload_guest_chunks(other)
                 }
             }
@@ -1894,12 +2054,21 @@ pub fn D3d12ComState.destroy(
     } else {
         for slot in move taken_slots {
             if slot.entry is .Some(entry) {
-                free_payload_guest_chunks(entry.payload)
+                match move entry.payload {
+                    .StateObject(sd) => {
+                        let tmp = move sd
+                        tmp.so.destroy()
+                        free_arena_chunk(tmp.id_chunk)
+                    }
+                    other => free_payload_guest_chunks(other)
+                }
             }
         }
     }
     let empty_free: Vec<u32> = []
     st.free_slots = move empty_free
+    let empty_hdrs: Vec<u64> = []
+    st.free_headers = move empty_hdrs
     let empty_va: Map<u64, u32> = Map.new()
     st.va_to_slot = move empty_va
     let empty_ext: Map<u64, u64> = Map.new()

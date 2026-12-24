@@ -1980,3 +1980,145 @@ test "resolve_subresource_live partial clears discard clear_state and stencil re
         assert rt.cmdlist_info(cmd)?.status == .Failed
     }
 }
+
+
+priv fn v4_buf_desc(w: u64) -> d3d12_types.ResourceDesc {
+    d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_BUFFER
+        width: w, height: 1u32, depth_or_array_size: 1u16, mip_levels: 1u16
+        sample_count: 1u32, layout: 1u32
+    }
+}
+
+test "live metal4 v4 barrier stages mesh dispatch state_object_id rt_as and indirect icb" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        // Barrier stage flags include OBJECT, MESH, and ACCELERATION_STRUCTURE.
+        assert (STAGE_MASK_RENDER & STAGE_OBJECT) != 0u64
+        assert (STAGE_MASK_RENDER & STAGE_MESH) != 0u64
+        assert (STAGE_MASK_COMPUTE & STAGE_AS) != 0u64
+        assert (STAGE_MASK_ALL & (STAGE_OBJECT | STAGE_MESH | STAGE_AS)) == (STAGE_OBJECT | STAGE_MESH | STAGE_AS)
+        assert (d3d12_state_to_metal_stages(0x400000u32) & STAGE_AS) != 0u64 // RAYTRACING_ACCELERATION_STRUCTURE
+        assert (d3d12_state_to_metal_stages(0x8u32) & STAGE_AS) != 0u64      // UNORDERED_ACCESS
+
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail CmdError.from_resource(e) }
+        defer dev.destroy()
+        let mtl = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+        let psos = try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail CmdError.from_pipeline(e) }
+        defer psos.destroy()
+        let rt = CmdRuntime.new()
+        defer rt.destroy()
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "v4-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cl = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // SetPipelineState1 / clear_state tracking.
+        assert rt.active_state_object_id(cl)? == 0u64
+        rt.set_pipeline_state1(cl, 77u64)?
+        assert rt.active_state_object_id(cl)? == 77u64
+        rt.clear_state(dev, cl, .None)?
+        assert rt.active_state_object_id(cl)? == 0u64
+
+        // Live AS + MS + PS mesh dispatch with 16 B object threadgroup memory into RGBA8 RTV.
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct Payload { float4 c; };\nstruct VOut { float4 pos [[position]]; float4 c; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[object]] void cl_obj(object_data Payload &p [[payload]], mesh_grid_properties mgp, threadgroup uint *tg [[threadgroup(0)]], uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) { tg[0] = 3u; p.c = float4(0.0, 0.0, 1.0, 1.0); mgp.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n}\n[[mesh]] void cl_ms(const object_data Payload &p [[payload]], TriMesh m, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) {\n        m.set_primitive_count(1);\n        VOut v0 = { float4(-1, -1, 0, 1), p.c };\n        VOut v1 = { float4( 3, -1, 0, 1), p.c };\n        VOut v2 = { float4(-1,  3, 0, 1), p.c };\n        m.set_vertex(0, v0); m.set_vertex(1, v1); m.set_vertex(2, v2);\n        m.set_index(0, 0); m.set_index(1, 1); m.set_index(2, 2);\n    }\n}\nfragment float4 cl_fs(VOut in [[stage_in]]) { return in.c; }\n"
+        let mrast = d3d12_pipeline.RasterizerDesc.default()
+        mrast.cull_mode = 1u32 // D3D12_CULL_MODE_NONE
+        let mpso = try {
+            psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
+                amplification: .Some(.Msl { source: msrc.clone(), entry: "cl_obj" })
+                mesh: .Msl { source: msrc.clone(), entry: "cl_ms" }
+                pixel: .Some(.Msl { source: msrc, entry: "cl_fs" })
+                object_threads: .Some([1u32, 1u32, 1u32])
+                mesh_threads: [1u32, 1u32, 1u32]
+                payload_memory_length: 16u32
+                object_threadgroup_memory_length: 16u32
+                rtv_formats: [28u32]
+                rasterizer: mrast
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let tex_desc = d3d12_types.ResourceDesc {
+            dimension: d3d12_types.DIM_TEXTURE2D
+            width: 4u64, height: 4u32, depth_or_array_size: 1u16, mip_levels: 1u16
+            format: 28u32, sample_count: 1u32, sample_quality: 0u32
+            flags: 1u32 // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        }
+        let rtv_res = try {
+            dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 1u32 }, 0u32, tex_desc, 0u32, .None, "mesh-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: 2u32, num_descriptors: 1u32, flags: 0u32, node_mask: 0u32 }, "mesh-rtv-h")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_descriptor_handle_for_heap_start() } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rtv_res), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        let rb_desc = v4_buf_desc(256u64 * 4u64)
+        let rb_res = try {
+            dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 3u32 }, 0u32, rb_desc, 0u32, .None, "mesh-rb")?
+        } catch { e => fail CmdError.from_resource(e) }
+        try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+
+        rt.om_set_render_targets(dev, cl, [rtv_cpu], .None)?
+        rt.clear_render_target_view(dev, cl, rtv_cpu, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.rs_set_viewports(cl, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cl, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 4 }])?
+        rt.set_pipeline_state_mesh(cl, mpso)?
+        assert rt.active_mesh_pso(cl)? == .Some(mpso)
+        rt.dispatch_mesh_live(dev, psos, cl, 1u32, 1u32, 1u32)?
+        let fp = d3d12_types.PlacedFootprint { offset: 0u64, format: 28u32, width: 4u32, height: 4u32, depth: 1u32, row_pitch: 256u32 }
+        rt.copy_texture_region(dev, cl, TextureCopyLocation.footprint(rb_res, fp), 0u32, 0u32, 0u32, TextureCopyLocation.subresource(rtv_res, 0u32), .None)?
+        rt.close_command_list(dev, cl)?
+        let f = try { dev.create_fence(0u64, 0u32)? } catch { e => fail CmdError.from_resource(e) }
+        rt.execute_command_lists(mut dev, q, [cl])?
+        rt.queue_signal(dev, q, f, 1u64)?
+        try { dev.fence_wait_forever(f, 1u64)? } catch { e => fail CmdError.from_resource(e) }
+        let px: [u8; 4] = [0u8; 4]
+        try { dev.read_buffer(rb_res, 0u64, mut px)? } catch { e => fail CmdError.from_resource(e) }
+        assert px[0] == 0u8 && px[1] == 0u8 && px[2] == 255u8 && px[3] == 255u8
+
+        // Live build_rt_as + emit_rt_as_postbuild_info + copy_rt_as + execute_indirect_with_count_buffer.
+        if mtl.supports_raytracing() {
+            rt.reap_completed()
+            rt.reset_command_allocator(dev, alloc)?
+            rt.reset_command_list(dev, cl, alloc, .None)?
+            let verts: [u8; 36] = [0u8; 36]
+            std.bytes.store_u32_le_slice(mut verts, 12u64, std.f32.to_bits(1.0f32))
+            std.bytes.store_u32_le_slice(mut verts, 28u64, std.f32.to_bits(1.0f32))
+            let vb_va = rt.stage_upload_bytes(dev, cl, verts, 16u64)?
+            let g = port_metal4.AccelGeometryDesc.triangles(vb_va, 36u64, 12u64, 1u32)
+            let g2 = port_metal4.AccelGeometryDesc.triangles(vb_va, 36u64, 12u64, 1u32)
+            let sz = try { mtl.acceleration_structure_sizes(port_metal4.AS_USAGE_NONE, [g], .None)? } catch { e => fail err_from_metal(e) }
+            let as1 = try { port_metal4.AccelerationStructure.new(mtl, sz.acceleration_structure_size, "cl-as1")? } catch { e => fail err_from_metal(e) }
+            let as2 = try { port_metal4.AccelerationStructure.new(mtl, sz.acceleration_structure_size, "cl-as2")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(as1.handle())
+            defer port_metal4.release(as2.handle())
+            let scr = try {
+                dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 1u32 }, 0u32, v4_buf_desc(std.num.max(sz.build_scratch_size, 256u64)), 0u32, .None, "as-scr")?
+            } catch { e => fail CmdError.from_resource(e) }
+            let csz = try {
+                dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 3u32 }, 0u32, v4_buf_desc(64u64), 0u32, .None, "as-csz")?
+            } catch { e => fail CmdError.from_resource(e) }
+            try { dev.add_resident(as1.handle())? } catch { e => fail CmdError.from_resource(e) }
+            try { dev.add_resident(as2.handle())? } catch { e => fail CmdError.from_resource(e) }
+            try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
+            let scr_va = try { dev.get_resource(scr)?.gpu_virtual_address() } catch { e => fail CmdError.from_resource(e) }
+            let csz_va = try { dev.get_resource(csz)?.gpu_virtual_address() } catch { e => fail CmdError.from_resource(e) }
+            rt.build_rt_as(dev, cl, as1, port_metal4.AccelerationStructure.null(), port_metal4.AS_USAGE_NONE, [g2], .None, scr_va, sz.build_scratch_size, false, 0u32, [])?
+            rt.emit_rt_as_postbuild_info(dev, cl, as1, csz_va, 8u64, [])?
+            rt.copy_rt_as(dev, cl, as1, as2, false, [])?
+            rt.close_command_list(dev, cl)?
+            rt.execute_command_lists(mut dev, q, [cl])?
+            rt.queue_signal(dev, q, f, 2u64)?
+            try { dev.fence_wait_forever(f, 2u64)? } catch { e => fail CmdError.from_resource(e) }
+            let cb_out: [u8; 8] = [0u8; 8]
+            try { dev.read_buffer(csz, 0u64, mut cb_out)? } catch { e => fail CmdError.from_resource(e) }
+            assert std.bytes.load_u64_le(cb_out, 0u64) > 0u64
+            let _ = try dev.remove_resident(as1.handle())
+            let _ = try dev.remove_resident(as2.handle())
+        }
+
+        // Validation for execute_indirect_with_count_buffer (null ICB / unaligned range).
+        assert (try rt.execute_indirect_with_count_buffer(dev, psos, cl, port_metal4.IndirectCommandBuffer.null(), 16u64, true, [])) is .Err(.InvalidArg { .. })
+    }
+}

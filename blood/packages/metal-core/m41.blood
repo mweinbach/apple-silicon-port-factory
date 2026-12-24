@@ -517,3 +517,76 @@ pub fn supports_texture_view_min_lod(d: metal_core.device.Device) -> bool needs 
 pub fn supports_rgb32_texture_buffer(d: metal_core.device.Device) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env } {
     d.apple10 && resolve_with_probe(ENV_METAL41_RGB32_TBUF, d.apple10)
 }
+
+// ---------------------------------------------------------------------------
+// MetalFX temporal scaler v4 scale bounds & content/output offsets
+// ---------------------------------------------------------------------------
+
+/// Minimum supported `MTL4FXTemporalScaler` input-content scale factor on `dev`
+/// (`0.0` when unavailable).
+pub fn temporal_scaler_min_scale(dev: port_metal4.Device) -> f32 needs { port_metal4.Metal4Ffi } {
+    if dev.is_null() { return 0.0f32 }
+    port_metal4.temporal_scaler_min_scale(dev)
+}
+
+/// Maximum supported `MTL4FXTemporalScaler` input-content scale factor on `dev`
+/// (`0.0` when unavailable).
+pub fn temporal_scaler_max_scale(dev: port_metal4.Device) -> f32 needs { port_metal4.Metal4Ffi } {
+    if dev.is_null() { return 0.0f32 }
+    port_metal4.temporal_scaler_max_scale(dev)
+}
+
+/// Supported `(min_scale, max_scale)` input-content scale bounds for `MTL4FXTemporalScaler`
+/// on `dev`.
+pub fn temporal_scaler_scale_bounds(dev: port_metal4.Device) -> (f32, f32) needs { port_metal4.Metal4Ffi } {
+    (temporal_scaler_min_scale(dev), temporal_scaler_max_scale(dev))
+}
+
+/// Return `true` iff every content and output subrect offset in `o` is zero.
+pub fn temporal_offsets_are_zero(o: port_metal4.TemporalScalerOffsets) -> bool {
+    o.color_x == 0u32 && o.color_y == 0u32
+        && o.depth_x == 0u32 && o.depth_y == 0u32
+        && o.motion_x == 0u32 && o.motion_y == 0u32
+        && o.reactive_x == 0u32 && o.reactive_y == 0u32
+        && o.output_x == 0u32 && o.output_y == 0u32
+}
+
+/// Apply `MTL4FXTemporalScaler` content/output subrect offsets when
+/// `PORT_METAL41_METALFX_OFFSETS` (or `PORT_METAL41`) is enabled.
+/// Returns `true` when applied, or `false` when disabled, `scaler` is null, or
+/// the OS selector is unavailable so callers can fall back to full-texture copies.
+pub fn apply_temporal_scaler_offsets(
+    scaler: port_metal4.TemporalScaler,
+    offsets: port_metal4.TemporalScalerOffsets,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } {
+    if scaler.is_null() || !metalfx_offsets_enabled() {
+        return false
+    }
+    (try scaler.set_offsets(offsets)).is_ok()
+}
+
+/// Reset all `MTL4FXTemporalScaler` content/output offsets to zero after encoding
+/// when `PORT_METAL41_METALFX_OFFSETS` is enabled.
+pub fn reset_temporal_scaler_offsets(
+    scaler: port_metal4.TemporalScaler,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } {
+    apply_temporal_scaler_offsets(scaler, port_metal4.TemporalScalerOffsets.zero())
+}
+
+/// Apply `MTL4FXTemporalScaler` offsets, failing with `CoreError.Unavailable`
+/// when disabled by `PORT_METAL41_METALFX_OFFSETS=0` (or `PORT_METAL41=0`) and
+/// propagating any Metal 4 error.
+pub fn set_temporal_scaler_offsets(
+    scaler: port_metal4.TemporalScaler,
+    offsets: port_metal4.TemporalScalerOffsets,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { metal_core.CoreError } {
+    if scaler.is_null() {
+        fail .InvalidArgument { message: "TemporalScaler handle is null" }
+    }
+    if !metalfx_offsets_enabled() {
+        fail .Unavailable { message: "MetalFX temporal scaler offsets disabled by $ENV_METAL41_METALFX_OFFSETS" }
+    }
+    try { scaler.set_offsets(offsets)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}

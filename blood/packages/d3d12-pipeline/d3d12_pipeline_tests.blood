@@ -1479,20 +1479,19 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
             }
         }
 
-        // SM 6.8 vertex shader returns Unsupported when passed as VS.
+        // SM 6.8 vertex shader (`native_graphics_system.vs.dxil`) now translates cleanly in
+        // `native-dxil` (both via `.Dxil` and DXBC-wrapped `.Dxbc`) when paired with a rasterized target.
         let vs68 = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
-        match (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+        let vs68_pso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
             vs: .Dxil { bytes: vs68.clone() }
-        })) {
-            .Err(e) => {
-                assert e is .Unsupported { .. }
-                assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
-            }
-            .Ok(p) => { p.close(); assert false }
-        }
-        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            rtv_formats: [28u32]
+        })?
+        vs68_pso.close()
+        let vs68_dxbc_pso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
             vs: .Dxbc { bytes: vs68 }
-        })) is .Err(.Unsupported { .. })
+            rtv_formats: [28u32]
+        })?
+        vs68_dxbc_pso.close()
 
         // Patched Amplification (14) and RayGeneration (7) also return Unsupported.
         let cs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
@@ -1908,5 +1907,122 @@ test "stage_cache single_flight dedup and create_with_cache pins threadgroup siz
             assert rw.is_some()
         }
         c3.close()
+    }
+}
+
+
+test "live metal4 v4 mesh pipeline compute/graphics create_v4 and m41 metalfx offsets" {
+    provide { std.sys.SystemEnv, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { port_metal4.create_default_device()? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        // Unaligned object_threadgroup_memory_length is rejected.
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct Payload { float4 color; };\nstruct VOut { float4 pos [[position]]; float4 color; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[object]] void obj_main(object_data Payload &p [[payload]], mesh_grid_properties mgp, threadgroup uint *tg [[threadgroup(0)]], uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) { tg[0] = 1u; p.color = float4(0.0, 1.0, 0.0, 1.0); mgp.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n}\n[[mesh]] void mesh_main(const object_data Payload &p [[payload]], TriMesh out_m, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) {\n        out_m.set_primitive_count(1);\n        VOut v0 = { float4(-1, -1, 0, 1), p.color };\n        VOut v1 = { float4( 3, -1, 0, 1), p.color };\n        VOut v2 = { float4(-1,  3, 0, 1), p.color };\n        out_m.set_vertex(0, v0); out_m.set_vertex(1, v1); out_m.set_vertex(2, v2);\n        out_m.set_index(0, 0); out_m.set_index(1, 1); out_m.set_index(2, 2);\n    }\n}\nfragment float4 fs_main(VOut in [[stage_in]]) { return in.color; }\n"
+        assert (try MeshPipeline.create(dev, comp, MeshPipelineDesc {
+            amplification: .Some(.Msl { source: msrc.clone(), entry: "obj_main" })
+            mesh: .Msl { source: msrc.clone(), entry: "mesh_main" }
+            pixel: .Some(.Msl { source: msrc.clone(), entry: "fs_main" })
+            object_threads: .Some([1u32, 1u32, 1u32])
+            mesh_threads: [1u32, 1u32, 1u32]
+            payload_memory_length: 16u32
+            object_threadgroup_memory_length: 12u32
+            rtv_formats: [28u32]
+        })) is .Err(.InvalidArgument { .. })
+
+        // PipelineStore dedup & refcount for MeshPipeline (AS + MS + PS + 16 B object TG mem).
+        let store = PipelineStore.new(dev)?
+        defer store.destroy()
+        let desc = MeshPipelineDesc {
+            amplification: .Some(.Msl { source: msrc.clone(), entry: "obj_main" })
+            mesh: .Msl { source: msrc.clone(), entry: "mesh_main" }
+            pixel: .Some(.Msl { source: msrc.clone(), entry: "fs_main" })
+            object_threads: .Some([1u32, 1u32, 1u32])
+            mesh_threads: [1u32, 1u32, 1u32]
+            payload_memory_length: 16u32
+            object_threadgroup_memory_length: 16u32
+            rtv_formats: [28u32]
+            label: "v4-mesh-dedup"
+        }
+        let desc2 = MeshPipelineDesc {
+            amplification: .Some(.Msl { source: msrc.clone(), entry: "obj_main" })
+            mesh: .Msl { source: msrc.clone(), entry: "mesh_main" }
+            pixel: .Some(.Msl { source: msrc, entry: "fs_main" })
+            object_threads: .Some([1u32, 1u32, 1u32])
+            mesh_threads: [1u32, 1u32, 1u32]
+            payload_memory_length: 16u32
+            object_threadgroup_memory_length: 16u32
+            rtv_formats: [28u32]
+            label: "v4-mesh-dedup-2"
+        }
+        let id1 = store.create_mesh_pso(desc)?
+        let id2 = store.create_mesh_pso(desc2)?
+        assert id1 == id2
+        assert store.mesh_pso_count() == 1u64
+        assert store.mesh_pso_hits() == 1u64
+        assert store.mesh_pso_ref_count(id1) == 2u64
+        assert store.release_mesh_pso(id1)
+        assert store.contains_mesh_pso(id2)
+        assert store.release_mesh_pso(id2)
+        assert !store.contains_mesh_pso(id2)
+        assert store.mesh_pso_count() == 0u64
+
+        // ComputePipeline.create_v4 with function constants, static linking & function_handle_by_name.
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint kBias [[function_constant(0)]];\n[[visible]] uint add_bias(uint x) { return x + kBias; }\nkernel void cs_v4(device uint *out [[buffer(0)]], visible_function_table<uint(uint)> t [[buffer(1)]]) { out[0] = t[0](5u); }\n"
+        let clib = try {
+            comp.library_from_source("cs-v4-lib", csrc, port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false)?
+        } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(clib.handle())
+        let fc = try { port_metal4.FunctionConstants.new()? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(fc.handle())
+        try { fc.set_u32(0u32, 7u32)? } catch { e => fail err_from_metal(e) }
+        let vfd = try { port_metal4.FunctionDescriptor.specialized(clib, "add_bias", "add_bias_7", fc)? } catch {
+            e => fail err_from_metal(e)
+        }
+        defer port_metal4.release(vfd.handle())
+        let link = try { port_metal4.StaticLinkingDescriptor.new([vfd], [])? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(link.handle())
+        let cp = ComputePipeline.create_v4(
+            dev, comp, [], port_metal4.PipelineSerializer.null(), link, fc, "cs_v4_7",
+            ComputePipelineDesc { shader: .Msl { source: csrc, entry: "cs_v4" }, threadgroup_size: .Some([1u32, 1u32, 1u32]) },
+        )?
+        let fh = cp.function_handle_by_name("add_bias_7")?
+        assert fh.name() == "add_bias_7"
+        port_metal4.release(fh.handle())
+        cp.close()
+
+        // GraphicsPipeline.create_v4 with function constants.
+        let gsrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint kGreen [[function_constant(0)]];\nvertex float4 g_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 g_fs() { return float4(0, float(kGreen), 0, 1); }\n"
+        let gfc = try { port_metal4.FunctionConstants.new()? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(gfc.handle())
+        try { gfc.set_u32(0u32, 1u32)? } catch { e => fail err_from_metal(e) }
+        let gp = GraphicsPipeline.create_v4(
+            dev, comp, [], port_metal4.PipelineSerializer.null(), .None,
+            port_metal4.StageLinkingV4.none(), port_metal4.FunctionConstants.null(), gfc,
+            GraphicsPipelineDesc {
+                vs: .Msl { source: gsrc.clone(), entry: "g_vs" }
+                ps: .Some(.Msl { source: gsrc, entry: "g_fs" })
+                rtv_formats: [28u32]
+            },
+        )?
+        gp.close()
+
+        // metal_core.m41 MetalFX v4 scale bounds & PORT_METAL41_METALFX_OFFSETS helpers.
+        let (min_s, max_s) = metal_core.m41.temporal_scaler_scale_bounds(dev)
+        assert min_s == metal_core.m41.temporal_scaler_min_scale(dev)
+        assert max_s == metal_core.m41.temporal_scaler_max_scale(dev)
+        assert min_s >= 0.0f32 && max_s >= min_s
+        let z = port_metal4.TemporalScalerOffsets.zero()
+        assert metal_core.m41.temporal_offsets_are_zero(z)
+        let nz = z
+        nz.color_x = 8u32
+        assert !metal_core.m41.temporal_offsets_are_zero(nz)
+        assert !metal_core.m41.apply_temporal_scaler_offsets(port_metal4.TemporalScaler.null(), z)
+        assert !metal_core.m41.reset_temporal_scaler_offsets(port_metal4.TemporalScaler.null())
+        assert (try metal_core.m41.set_temporal_scaler_offsets(port_metal4.TemporalScaler.null(), z)) is .Err(.InvalidArgument { .. })
     }
 }

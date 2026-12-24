@@ -2133,3 +2133,1806 @@ pub fn FrameInterpolator.destroy(mut fi: FrameInterpolator) needs { port_metal4.
 pub fn FrameInterpolator.release(mut fi: FrameInterpolator) needs { port_metal4.Metal4Ffi } {
     fi.destroy()
 }
+
+
+// ---------------------------------------------------------------------------
+// 4. Metal 4 v4 selectors: device caps/timestamps, residency helpers,
+//    static linking, function constants, VFT/IFT population, unified MetalFX
+//    scaler, and DXR 1.0/1.1 StateObject + live AS/DispatchRays
+// ---------------------------------------------------------------------------
+
+pub const BRIDGE_EXEC_ICB_INDIRECT_RENDER: str = "port_metal4::RenderEncoder.execute_commands_indirect"
+pub const BRIDGE_EXEC_ICB_INDIRECT_COMPUTE: str = "port_metal4::ComputeEncoder.execute_commands_indirect"
+pub const BRIDGE_DISPATCH_THREADS_INDIRECT: str = "port_metal4::ComputeEncoder.dispatch_threads_indirect"
+pub const BRIDGE_SAMPLE_TIMESTAMPS: str = "port_metal4::Device.sample_timestamps"
+pub const BRIDGE_ARG_BUFFERS_SUPPORT: str = "port_metal4::Device.argument_buffers_support"
+pub const BRIDGE_RW_TEXTURE_SUPPORT: str = "port_metal4::Device.read_write_texture_support"
+pub const BRIDGE_MAX_ARG_BUFFER_SAMPLER_COUNT: str = "port_metal4::Device.max_arg_buffer_sampler_count"
+pub const BRIDGE_FN_CONSTANTS_NEW: str = "port_metal4::FunctionConstants.new"
+pub const BRIDGE_FN_CONSTANTS_SET_INDEX: str = "port_metal4::FunctionConstants.set_at_index"
+pub const BRIDGE_FN_CONSTANTS_SET_NAME: str = "port_metal4::FunctionConstants.set_named"
+pub const BRIDGE_FN_DESC_LIBRARY: str = "port_metal4::FunctionDescriptor.library"
+pub const BRIDGE_FN_DESC_SPECIALIZED: str = "port_metal4::FunctionDescriptor.specialized"
+pub const BRIDGE_STATIC_LINKING_NEW: str = "port_metal4::StaticLinkingDescriptor.new"
+pub const BRIDGE_COMPUTE_PSO_NEW_V4: str = "port_metal4::ComputePipeline.new_v4"
+pub const BRIDGE_RENDER_PSO_NEW_V4: str = "port_metal4::RenderPipeline.new_v4"
+pub const BRIDGE_MESH_PSO_NEW_V4: str = "port_metal4::MeshRenderPipeline.new_v4"
+pub const BRIDGE_COMPUTE_FN_HANDLE_NAME: str = "port_metal4::ComputePipeline.function_handle_by_name"
+pub const BRIDGE_COMPUTE_FN_HANDLE_BINARY: str = "port_metal4::ComputePipeline.function_handle_by_binary"
+pub const BRIDGE_RENDER_FN_HANDLE_NAME: str = "port_metal4::RenderPipeline.function_handle_by_name"
+pub const BRIDGE_RENDER_FN_HANDLE_BINARY: str = "port_metal4::RenderPipeline.function_handle_by_binary"
+pub const BRIDGE_VFT_SET_FUNCTION: str = "port_metal4::VisibleFunctionTable.set_function"
+pub const BRIDGE_IFT_SET_FUNCTION: str = "port_metal4::IntersectionFunctionTable.set_function"
+pub const BRIDGE_IFT_SET_BUFFER: str = "port_metal4::IntersectionFunctionTable.set_buffer"
+pub const BRIDGE_IFT_SET_VFT: str = "port_metal4::IntersectionFunctionTable.set_visible_function_table"
+pub const BRIDGE_IFT_SET_OPAQUE_CURVE: str = "port_metal4::IntersectionFunctionTable.set_opaque_curve"
+pub const BRIDGE_SET_OBJECT_TG_MEM: str = "port_metal4::RenderEncoder.set_object_threadgroup_memory_length"
+pub const BRIDGE_TEMPORAL_MIN_SCALE: str = "port_metal4::temporal_scaler_min_scale"
+pub const BRIDGE_TEMPORAL_MAX_SCALE: str = "port_metal4::temporal_scaler_max_scale"
+pub const BRIDGE_TEMPORAL_SET_OFFSETS: str = "port_metal4::TemporalScaler.set_offsets"
+
+/// Live hardware capability snapshot probed from `MTLDevice` (32 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct GpuDeviceCaps {
+    pub apple_gpu_family: u32
+    pub supports_raytracing: bool
+    pub supports_raytracing_from_render: bool
+    pub supports_raster_order_groups: bool
+    pub supports_programmable_sample_positions: bool
+    pub mesh_shaders_enabled: bool
+    pub argument_buffers_support: u32
+    pub read_write_texture_support: u32
+    pub max_arg_buffer_sampler_count: u64
+}
+
+/// Convert `GpuDeviceCaps` into `d3d12_types.DeviceCaps`.
+pub fn GpuDeviceCaps.to_d3d12_caps(c: GpuDeviceCaps) -> d3d12_types.DeviceCaps {
+    d3d12_types.DeviceCaps {
+        supports_raster_order_groups: c.supports_raster_order_groups
+        supports_programmable_sample_positions: c.supports_programmable_sample_positions
+        raytracing_tier: if c.supports_raytracing {
+            d3d12_types.RAYTRACING_TIER_1_1
+        } else {
+            d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        }
+        mesh_shaders_enabled: c.mesh_shaders_enabled
+    }
+}
+
+/// Derive `d3d12_types.DeviceCaps` from `dev`'s cached `metal_core` profile
+/// without requiring `Metal4Ffi`.
+pub fn device_caps_from_core(dev: d3d12_resources.D3d12Device) -> d3d12_types.DeviceCaps {
+    match (try dev.core()) {
+        .Ok(c) => d3d12_types.DeviceCaps {
+            supports_raster_order_groups: c.raster_order_groups
+            supports_programmable_sample_positions: false
+            raytracing_tier: if c.profile.hardware_ray_tracing {
+                d3d12_types.RAYTRACING_TIER_1_1
+            } else {
+                d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+            }
+            mesh_shaders_enabled: c.apple_gpu_family >= 7u32
+        }
+        .Err(_) => d3d12_types.DeviceCaps {
+            supports_raster_order_groups: false
+            supports_programmable_sample_positions: false
+            raytracing_tier: d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+            mesh_shaders_enabled: false
+        }
+    }
+}
+
+/// Probe live `MTLDevice` capabilities (including `port_metal4` v4 tier queries).
+pub fn probe_gpu_device_caps(
+    dev: d3d12_resources.D3d12Device,
+) -> GpuDeviceCaps needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let (mtl, family) = try {
+        let c = dev.core()?
+        (c.dev, c.apple_gpu_family)
+    } catch { e => fail err_from_resource(e) }
+    GpuDeviceCaps {
+        apple_gpu_family: family
+        supports_raytracing: mtl.supports_raytracing()
+        supports_raytracing_from_render: mtl.supports_raytracing_from_render()
+        supports_raster_order_groups: mtl.supports_raster_order_groups()
+        supports_programmable_sample_positions: mtl.supports_prog_sample_pos()
+        mesh_shaders_enabled: family >= 7u32
+        argument_buffers_support: mtl.argument_buffers_support()
+        read_write_texture_support: mtl.read_write_texture_support()
+        max_arg_buffer_sampler_count: mtl.max_arg_buffer_sampler_count()
+    }
+}
+
+/// Probe live `d3d12_types.DeviceCaps` from `dev`.
+pub fn probe_device_caps(
+    dev: d3d12_resources.D3d12Device,
+) -> d3d12_types.DeviceCaps needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    probe_gpu_device_caps(dev)?.to_d3d12_caps()
+}
+
+/// Sample correlated `(cpu_timestamp, gpu_timestamp)` on `dev` via `port_metal4` v4.
+/// Note: Metal returns `(cpu, gpu)`, opposite D3D12 `GetClockCalibration(gpu, cpu)`.
+pub fn device_sample_timestamps(
+    dev: d3d12_resources.D3d12Device,
+) -> (u64, u64) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    try { mtl.sample_timestamps()? } catch { e => fail err_from_metal(e) }
+}
+
+/// Query `MTLDevice.argumentBuffersSupport` (`0` = Tier 1, `1` = Tier 2).
+pub fn device_argument_buffers_support(
+    dev: d3d12_resources.D3d12Device,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.argument_buffers_support()
+}
+
+/// Query `MTLDevice.readWriteTextureSupport` (`0` = None, `1` = Tier 1, `2` = Tier 2).
+pub fn device_read_write_texture_support(
+    dev: d3d12_resources.D3d12Device,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.read_write_texture_support()
+}
+
+/// Query `MTLDevice.maxArgumentBufferSamplerCount`.
+pub fn device_max_arg_buffer_sampler_count(
+    dev: d3d12_resources.D3d12Device,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.max_arg_buffer_sampler_count()
+}
+
+// --- Residency helpers (keeps `port_metal4` out of `win32_d3d12_com`) ---
+
+priv fn resource_resident_handle(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+) -> Option<port_metal4.MtlHandle> fails { ExtrasError } {
+    try {
+        let r = dev.get_resource(id)?
+        if r.is_placed() {
+            return .None
+        }
+        match r.mtl_buffer() {
+            .Some(b) => .Some(b.handle())
+            .None => match r.mtl_texture() {
+                .Some(t) => .Some(t.handle())
+                .None => .None
+            }
+        }
+    } catch { e => fail err_from_resource(e) }
+}
+
+/// Remove a committed resource's allocation from `dev`'s residency set (stages
+/// removal; caller must call `dev.commit_residency()`). Placed resources are skipped.
+pub fn evict_resource(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let .Some(h) = resource_resident_handle(dev, id)? else { return false }
+    if h.is_null() { return false }
+    try { dev.remove_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+/// Add a committed resource's allocation back to `dev`'s residency set (stages
+/// addition; caller must call `dev.commit_residency()`). Placed resources are skipped.
+pub fn make_resident_resource(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let .Some(h) = resource_resident_handle(dev, id)? else { return false }
+    if h.is_null() { return false }
+    try { dev.add_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+/// Return `true` iff a committed resource's Metal allocation is currently in `dev`'s residency set.
+pub fn is_resource_resident(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let .Some(h) = resource_resident_handle(dev, id)? else { return false }
+    if h.is_null() { return false }
+    let rset = try { dev.core()?.residency } catch { e => fail err_from_resource(e) }
+    !rset.is_null() && rset.contains(h)
+}
+
+/// Remove a heap's allocation from `dev`'s residency set (caller commits).
+pub fn evict_heap(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.HeapId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let h = try { dev.get_heap(id)?.mtl_heap().handle() } catch { e => fail err_from_resource(e) }
+    if h.is_null() { return false }
+    try { dev.remove_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+/// Add a heap's allocation back to `dev`'s residency set (caller commits).
+pub fn make_resident_heap(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.HeapId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let h = try { dev.get_heap(id)?.mtl_heap().handle() } catch { e => fail err_from_resource(e) }
+    if h.is_null() { return false }
+    try { dev.add_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+/// Return `true` iff a heap's Metal allocation is currently in `dev`'s residency set.
+pub fn is_heap_resident(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.HeapId,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let h = try { dev.get_heap(id)?.mtl_heap().handle() } catch { e => fail err_from_resource(e) }
+    if h.is_null() { return false }
+    let rset = try { dev.core()?.residency } catch { e => fail err_from_resource(e) }
+    !rset.is_null() && rset.contains(h)
+}
+
+priv fn desc_heap_resident_handle(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.DescHeapId,
+) -> Option<port_metal4.MtlHandle> fails { ExtrasError } {
+    try {
+        let dh = dev.get_desc_heap(id)?
+        if !dh.is_shader_visible() { return .None }
+        match dh.mtl_buffer() {
+            .Some(b) => .Some(b.handle())
+            .None => .None
+        }
+    } catch { e => fail err_from_resource(e) }
+}
+
+/// Remove a shader-visible descriptor heap's GPU buffer from `dev`'s residency set (caller commits).
+pub fn evict_desc_heap(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.DescHeapId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let .Some(h) = desc_heap_resident_handle(dev, id)? else { return false }
+    if h.is_null() { return false }
+    try { dev.remove_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+/// Add a shader-visible descriptor heap's GPU buffer back to `dev`'s residency set (caller commits).
+pub fn make_resident_desc_heap(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.DescHeapId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let .Some(h) = desc_heap_resident_handle(dev, id)? else { return false }
+    if h.is_null() { return false }
+    try { dev.add_resident(h)? } catch { e => fail err_from_resource(e) }
+    true
+}
+
+// --- Function constants, specialization, static linking & handles ---
+
+/// Owned `MTLFunctionConstantValues` wrapper (16 B; call `.destroy()` once).
+@derive(Copy, Eq)
+pub struct FunctionConstants {
+    priv mtl: port_metal4.FunctionConstants
+    priv destroyed: bool
+}
+
+pub fn FunctionConstants.create() -> FunctionConstants needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { port_metal4.FunctionConstants.new()? } catch { e => fail err_from_metal(e) }
+    FunctionConstants { mtl: raw, destroyed: false }
+}
+
+pub fn FunctionConstants.set_at_index(
+    fc: FunctionConstants, bytes: [u8], data_type: u32, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fc.destroyed || fc.mtl.is_null() { fail .InvalidCall { message: "FunctionConstants has been destroyed" } }
+    try { fc.mtl.set_at_index(bytes, data_type, index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn FunctionConstants.set_named(
+    fc: FunctionConstants, bytes: [u8], data_type: u32, name: str,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fc.destroyed || fc.mtl.is_null() { fail .InvalidCall { message: "FunctionConstants has been destroyed" } }
+    try { fc.mtl.set_named(bytes, data_type, name)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn FunctionConstants.set_u32(
+    fc: FunctionConstants, index: u32, value: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fc.destroyed || fc.mtl.is_null() { fail .InvalidCall { message: "FunctionConstants has been destroyed" } }
+    try { fc.mtl.set_u32(index, value)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn FunctionConstants.set_bool(
+    fc: FunctionConstants, index: u32, value: bool,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fc.destroyed || fc.mtl.is_null() { fail .InvalidCall { message: "FunctionConstants has been destroyed" } }
+    try { fc.mtl.set_bool(index, value)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn FunctionConstants.reset(fc: FunctionConstants) needs { port_metal4.Metal4Ffi } {
+    if !fc.destroyed && !fc.mtl.is_null() { fc.mtl.reset() }
+}
+
+pub fn FunctionConstants.mtl(fc: FunctionConstants) -> port_metal4.FunctionConstants { fc.mtl }
+pub fn FunctionConstants.handle(fc: FunctionConstants) -> port_metal4.MtlHandle { fc.mtl.handle() }
+pub fn FunctionConstants.is_destroyed(fc: FunctionConstants) -> bool { fc.destroyed }
+
+pub fn FunctionConstants.destroy(mut fc: FunctionConstants) needs { port_metal4.Metal4Ffi } {
+    if fc.destroyed { return }
+    fc.destroyed = true
+    if !fc.mtl.is_null() {
+        port_metal4.release(fc.mtl.handle())
+        fc.mtl = port_metal4.FunctionConstants.null()
+    }
+}
+
+/// Owned `MTL4FunctionDescriptor` wrapper (16 B; call `.destroy()` once).
+@derive(Copy, Eq)
+pub struct FunctionDescriptor {
+    priv mtl: port_metal4.FunctionDescriptor
+    priv destroyed: bool
+}
+
+pub fn FunctionDescriptor.library(
+    lib: port_metal4.Library, fn_name: str,
+) -> FunctionDescriptor needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { port_metal4.FunctionDescriptor.library(lib, fn_name)? } catch { e => fail err_from_metal(e) }
+    FunctionDescriptor { mtl: raw, destroyed: false }
+}
+
+pub fn FunctionDescriptor.specialized(
+    lib: port_metal4.Library,
+    fn_name: str,
+    specialized_name: str,
+    constants: Option<FunctionConstants>,
+) -> FunctionDescriptor needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw_fc = match constants {
+        .Some(fc) => fc.mtl
+        .None => port_metal4.FunctionConstants.null()
+    }
+    let raw = try {
+        port_metal4.FunctionDescriptor.specialized(lib, fn_name, specialized_name, raw_fc)?
+    } catch { e => fail err_from_metal(e) }
+    FunctionDescriptor { mtl: raw, destroyed: false }
+}
+
+pub fn FunctionDescriptor.mtl(fd: FunctionDescriptor) -> port_metal4.FunctionDescriptor { fd.mtl }
+pub fn FunctionDescriptor.handle(fd: FunctionDescriptor) -> port_metal4.MtlHandle { fd.mtl.handle() }
+pub fn FunctionDescriptor.is_destroyed(fd: FunctionDescriptor) -> bool { fd.destroyed }
+
+pub fn FunctionDescriptor.destroy(mut fd: FunctionDescriptor) needs { port_metal4.Metal4Ffi } {
+    if fd.destroyed { return }
+    fd.destroyed = true
+    if !fd.mtl.is_null() {
+        port_metal4.release(fd.mtl.handle())
+        fd.mtl = port_metal4.FunctionDescriptor.null()
+    }
+}
+
+/// Owned `MTL4StaticLinkingDescriptor` wrapper (16 B; call `.destroy()` once).
+@derive(Copy, Eq)
+pub struct StaticLinking {
+    priv mtl: port_metal4.StaticLinkingDescriptor
+    priv destroyed: bool
+}
+
+pub fn StaticLinking.create(
+    functions: [FunctionDescriptor],
+    private_functions: [FunctionDescriptor],
+) -> StaticLinking needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let pub_raw: Vec<port_metal4.FunctionDescriptor> = Vec.with_capacity(functions.len())
+    for i in 0u64..functions.len() {
+        pub_raw.push(functions[i].mtl)
+    }
+    let priv_raw: Vec<port_metal4.FunctionDescriptor> = Vec.with_capacity(private_functions.len())
+    for i in 0u64..private_functions.len() {
+        priv_raw.push(private_functions[i].mtl)
+    }
+    let raw = try {
+        port_metal4.StaticLinkingDescriptor.new(pub_raw.view_of(), priv_raw.view_of())?
+    } catch { e => fail err_from_metal(e) }
+    StaticLinking { mtl: raw, destroyed: false }
+}
+
+pub fn StaticLinking.mtl(sl: StaticLinking) -> port_metal4.StaticLinkingDescriptor { sl.mtl }
+pub fn StaticLinking.handle(sl: StaticLinking) -> port_metal4.MtlHandle { sl.mtl.handle() }
+pub fn StaticLinking.is_destroyed(sl: StaticLinking) -> bool { sl.destroyed }
+
+pub fn StaticLinking.destroy(mut sl: StaticLinking) needs { port_metal4.Metal4Ffi } {
+    if sl.destroyed { return }
+    sl.destroyed = true
+    if !sl.mtl.is_null() {
+        port_metal4.release(sl.mtl.handle())
+        sl.mtl = port_metal4.StaticLinkingDescriptor.null()
+    }
+}
+
+/// Owned `MTLFunctionHandle` wrapper (16 B; call `.destroy()` once).
+@derive(Copy, Eq)
+pub struct FunctionHandle {
+    priv mtl: port_metal4.FunctionHandle
+    priv destroyed: bool
+}
+
+pub fn FunctionHandle.from_raw(raw: port_metal4.FunctionHandle) -> FunctionHandle {
+    FunctionHandle { mtl: raw, destroyed: raw.is_null() }
+}
+
+pub fn FunctionHandle.function_type(fh: FunctionHandle) -> u32 needs { port_metal4.Metal4Ffi } {
+    if fh.destroyed || fh.mtl.is_null() { return 0u32 }
+    fh.mtl.function_type()
+}
+
+pub fn FunctionHandle.name(fh: FunctionHandle) -> str needs { port_metal4.Metal4Ffi } {
+    if fh.destroyed || fh.mtl.is_null() { return "" }
+    fh.mtl.name()
+}
+
+pub fn FunctionHandle.mtl(fh: FunctionHandle) -> port_metal4.FunctionHandle { fh.mtl }
+pub fn FunctionHandle.handle(fh: FunctionHandle) -> port_metal4.MtlHandle { fh.mtl.handle() }
+pub fn FunctionHandle.is_destroyed(fh: FunctionHandle) -> bool { fh.destroyed }
+
+pub fn FunctionHandle.destroy(mut fh: FunctionHandle) needs { port_metal4.Metal4Ffi } {
+    if fh.destroyed { return }
+    fh.destroyed = true
+    if !fh.mtl.is_null() {
+        port_metal4.release(fh.mtl.handle())
+        fh.mtl = port_metal4.FunctionHandle.null()
+    }
+}
+
+/// Compile a compute pipeline via `port_metal4.ComputePipeline.new_v4`.
+pub fn create_compute_pipeline_v4(
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    fn_desc: FunctionDescriptor,
+    static_linking: Option<StaticLinking>,
+    opts: port_metal4.ComputePipelineOpts,
+    label: str,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let link_raw = match static_linking {
+        .Some(sl) => sl.mtl
+        .None => port_metal4.StaticLinkingDescriptor.null()
+    }
+    let lbl = non_empty_label(label, "d3d12-cs-v4")
+    try {
+        port_metal4.ComputePipeline.new_v4(compiler, archives, serializer, fn_desc.mtl, link_raw, opts, lbl)?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Compile a render pipeline via `port_metal4.RenderPipeline.new_v4`.
+pub fn create_render_pipeline_v4(
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    vs_desc: FunctionDescriptor,
+    fs_desc: Option<FunctionDescriptor>,
+    linking: port_metal4.StageLinkingV4,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let fs_raw = match fs_desc {
+        .Some(fd) => fd.mtl
+        .None => port_metal4.FunctionDescriptor.null()
+    }
+    let lbl = non_empty_label(label, "d3d12-gfx-v4")
+    try {
+        port_metal4.RenderPipeline.new_v4(
+            compiler, archives, serializer, vs_desc.mtl, fs_raw, linking, attrs, layouts, colors, opts, lbl,
+        )?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Compile a mesh render pipeline via `port_metal4.MeshRenderPipeline.new_v4`.
+pub fn MeshRenderPipeline.create_v4(
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    obj_desc: Option<FunctionDescriptor>,
+    mesh_desc: FunctionDescriptor,
+    fs_desc: Option<FunctionDescriptor>,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> MeshRenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let obj_raw = match obj_desc {
+        .Some(fd) => fd.mtl
+        .None => port_metal4.FunctionDescriptor.null()
+    }
+    let fs_raw = match fs_desc {
+        .Some(fd) => fd.mtl
+        .None => port_metal4.FunctionDescriptor.null()
+    }
+    let lbl = non_empty_label(label, "d3d12-mesh-pso-v4")
+    let raw = try {
+        port_metal4.MeshRenderPipeline.new_v4(
+            compiler, archives, serializer, obj_raw, mesh_desc.mtl, fs_raw, linking, colors, opts, lbl,
+        )?
+    } catch { e => fail err_from_metal(e) }
+    MeshRenderPipeline { mtl: raw, destroyed: false }
+}
+
+priv fn clone_shader_source(src: d3d12_pipeline.ShaderSource) -> d3d12_pipeline.ShaderSource {
+    match src {
+        .Msl { source, entry } => .Msl { source: source.clone(), entry: entry.clone() }
+        .Metallib { bytes, entry } => .Metallib { bytes: bytes.clone(), entry: entry.clone() }
+        .Dxil { bytes } => .Dxil { bytes: bytes.clone() }
+        .Dxbc { bytes } => .Dxbc { bytes: bytes.clone() }
+    }
+}
+
+/// Compile a `MeshPipelineDesc` via `port_metal4.MeshRenderPipeline.new_v4` with
+/// multi-archive `lookupArchives` and optional per-stage static linking.
+pub fn MeshRenderPipeline.create_from_desc_v4(
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    linking: port_metal4.MeshLinkingV4,
+    desc: MeshPipelineDesc,
+) -> MeshRenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let pdesc = d3d12_pipeline.MeshPipelineDesc {
+        amplification: match desc.amplification {
+            .Some(a) => .Some(clone_shader_source(a))
+            .None => .None
+        }
+        mesh: clone_shader_source(desc.mesh)
+        pixel: match desc.pixel {
+            .Some(p) => .Some(clone_shader_source(p))
+            .None => .None
+        }
+        object_threads: desc.object_threads
+        mesh_threads: desc.mesh_threads
+        payload_memory_length: desc.payload_bytes
+        max_mesh_grid_per_object_tg: desc.max_mesh_grid_per_object_tg
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        sample_count: desc.sample_count
+        sample_mask: desc.sample_mask
+        topology_type: desc.topology_type
+        blend: desc.blend.clone()
+        rasterizer: desc.rasterizer
+        depth_stencil: desc.depth_stencil
+        support_icb: desc.support_icb
+        linking
+        label: desc.label.clone()
+    }
+    let mp = try {
+        d3d12_pipeline.MeshPipeline.create_v4(mtl_dev, compiler, archives, serializer, .None, pdesc)?
+    } catch { e => fail err_from_pipeline(e) }
+    let raw = mp.pso.retain()
+    mp.close()
+    MeshRenderPipeline { mtl: raw, destroyed: false }
+}
+
+pub fn compute_function_handle_by_name(
+    pso: port_metal4.ComputePipeline, name: str,
+) -> FunctionHandle needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { pso.function_handle_by_name(name)? } catch { e => fail err_from_metal(e) }
+    FunctionHandle.from_raw(raw)
+}
+
+pub fn compute_function_handle_by_binary(
+    pso: port_metal4.ComputePipeline, bfn: port_metal4.BinaryFunction,
+) -> FunctionHandle needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { pso.function_handle_by_binary(bfn)? } catch { e => fail err_from_metal(e) }
+    FunctionHandle.from_raw(raw)
+}
+
+pub fn render_function_handle_by_name(
+    pso: port_metal4.RenderPipeline, name: str, stage: u32,
+) -> FunctionHandle needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { pso.function_handle_by_name(name, stage)? } catch { e => fail err_from_metal(e) }
+    FunctionHandle.from_raw(raw)
+}
+
+pub fn render_function_handle_by_binary(
+    pso: port_metal4.RenderPipeline, bfn: port_metal4.BinaryFunction, stage: u32,
+) -> FunctionHandle needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = try { pso.function_handle_by_binary(bfn, stage)? } catch { e => fail err_from_metal(e) }
+    FunctionHandle.from_raw(raw)
+}
+
+// --- VFT / IFT v4 population & object threadgroup memory ---
+
+pub fn VisibleFunctionTable.set_function(
+    t: VisibleFunctionTable, fh: FunctionHandle, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() { fail .InvalidCall { message: "VisibleFunctionTable has been destroyed" } }
+    if fh.destroyed || fh.mtl.is_null() { fail .InvalidArg { message: "FunctionHandle is null or destroyed" } }
+    try { t.mtl.set_function(fh.mtl, index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn IntersectionFunctionTable.set_function(
+    t: IntersectionFunctionTable, fh: FunctionHandle, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() { fail .InvalidCall { message: "IntersectionFunctionTable has been destroyed" } }
+    if fh.destroyed || fh.mtl.is_null() { fail .InvalidArg { message: "FunctionHandle is null or destroyed" } }
+    try { t.mtl.set_function(fh.mtl, index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn IntersectionFunctionTable.set_buffer(
+    t: IntersectionFunctionTable, buf: port_metal4.Buffer, offset: u64, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() { fail .InvalidCall { message: "IntersectionFunctionTable has been destroyed" } }
+    try { t.mtl.set_buffer(buf, offset, index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn IntersectionFunctionTable.set_visible_function_table(
+    t: IntersectionFunctionTable, vft: VisibleFunctionTable, buffer_index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() { fail .InvalidCall { message: "IntersectionFunctionTable has been destroyed" } }
+    if vft.destroyed || vft.mtl.is_null() { fail .InvalidArg { message: "VisibleFunctionTable is null or destroyed" } }
+    try { t.mtl.set_visible_function_table(vft.mtl, buffer_index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn IntersectionFunctionTable.set_opaque_curve(
+    t: IntersectionFunctionTable, signature: u32, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() { fail .InvalidCall { message: "IntersectionFunctionTable has been destroyed" } }
+    try { t.mtl.set_opaque_curve(signature, index)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Set object-stage threadgroup memory length on `enc` (`length` must be 16-byte aligned).
+pub fn set_object_threadgroup_memory_length(
+    enc: port_metal4.RenderEncoder, length: u32, index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() { fail .InvalidArg { message: "RenderEncoder handle is null" } }
+    if (length & 15u32) != 0u32 {
+        fail .InvalidArg { message: "object threadgroup memory length ($length) must be 16-byte aligned" }
+    }
+    try { enc.set_object_threadgroup_memory_length(length, index)? } catch { e => fail err_from_metal(e) }
+}
+
+// --- MetalFX v4 scale bounds, offsets & unified scaler wrapper ---
+
+pub fn temporal_scaler_min_scale(
+    dev: d3d12_resources.D3d12Device,
+) -> f32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    port_metal4.temporal_scaler_min_scale(mtl)
+}
+
+pub fn temporal_scaler_max_scale(
+    dev: d3d12_resources.D3d12Device,
+) -> f32 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    port_metal4.temporal_scaler_max_scale(mtl)
+}
+
+pub fn TemporalScaler.set_offsets(
+    s: TemporalScaler, offsets: port_metal4.TemporalScalerOffsets,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if s.destroyed || s.mtl.is_null() { fail .InvalidCall { message: "TemporalScaler has been destroyed" } }
+    try { s.mtl.set_offsets(offsets)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Kind tag for the unified `MetalFxScaler` helper.
+@derive(Copy, Eq, Hash, Show)
+pub enum MetalFxScalerKind {
+    Spatial
+    Temporal
+    TemporalDenoised
+    FrameInterpolator
+}
+
+/// Descriptor union accepted by `create_metalfx_scaler`.
+pub enum MetalFxScalerDesc {
+    Spatial(d3d12_resources.SpatialScalerDesc)
+    Temporal(TemporalScalerDesc)
+    TemporalDenoised(TemporalDenoisedScalerDesc)
+    FrameInterpolator { desc: FrameInterpolatorDesc, scaler: port_metal4.MtlHandle }
+}
+
+/// Unified MetalFX scaler handle covering Spatial, Temporal, TemporalDenoised,
+/// and FrameInterpolator (24 B, `Copy`; call `.destroy(mut dev)` once).
+@derive(Copy, Eq)
+pub enum MetalFxScaler {
+    Spatial(d3d12_resources.ScalerId)
+    Temporal(TemporalScaler)
+    TemporalDenoised(TemporalDenoisedScaler)
+    FrameInterpolator(FrameInterpolator)
+}
+
+/// Create any supported MetalFX scaler (`Spatial`, `Temporal`, `TemporalDenoised`,
+/// or `FrameInterpolator`).
+pub fn create_metalfx_scaler(
+    mut dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: MetalFxScalerDesc,
+) -> MetalFxScaler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    match desc {
+        .Spatial(d) => .Spatial(create_spatial_scaler(mut dev, d)?)
+        .Temporal(d) => .Temporal(TemporalScaler.create(dev, compiler, d)?)
+        .TemporalDenoised(d) => .TemporalDenoised(TemporalDenoisedScaler.create(dev, compiler, d)?)
+        .FrameInterpolator { desc: d, scaler } => .FrameInterpolator(FrameInterpolator.create(dev, compiler, d, scaler)?)
+    }
+}
+
+pub fn MetalFxScaler.kind(s: MetalFxScaler) -> MetalFxScalerKind {
+    match s {
+        .Spatial(_) => .Spatial
+        .Temporal(_) => .Temporal
+        .TemporalDenoised(_) => .TemporalDenoised
+        .FrameInterpolator(_) => .FrameInterpolator
+    }
+}
+
+pub fn MetalFxScaler.set_offsets(
+    s: MetalFxScaler, offsets: port_metal4.TemporalScalerOffsets,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    match s {
+        .Temporal(ts) => ts.set_offsets(offsets)?
+        _ => fail .InvalidCall { message: "set_offsets is only supported on Temporal MetalFX scalers" }
+    }
+}
+
+pub fn MetalFxScaler.encode_spatial(
+    s: MetalFxScaler,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    color: d3d12_resources.ResourceId,
+    output: d3d12_resources.ResourceId,
+    fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    match s {
+        .Spatial(id) => encode_spatial_scaler(mut rt, mut dev, cmd_id, id, color, output, fence)?
+        _ => fail .InvalidCall { message: "encode_spatial requires a Spatial MetalFX scaler" }
+    }
+}
+
+pub fn MetalFxScaler.encode_temporal(
+    s: MetalFxScaler,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    params: port_metal4.TemporalScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let .Temporal(ts) = s else {
+        fail .InvalidCall { message: "encode_temporal requires a Temporal MetalFX scaler" }
+    }
+    let cb = try { rt.begin_ext_command_buffer(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    ts.encode(cb, params)?
+    try { rt.finish_ext_command_buffer(cmd_id, [ts.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+pub fn MetalFxScaler.encode_temporal_denoised(
+    s: MetalFxScaler,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    params: port_metal4.TemporalDenoisedScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let .TemporalDenoised(ts) = s else {
+        fail .InvalidCall { message: "encode_temporal_denoised requires a TemporalDenoised MetalFX scaler" }
+    }
+    let cb = try { rt.begin_ext_command_buffer(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    ts.encode(cb, params)?
+    try { rt.finish_ext_command_buffer(cmd_id, [ts.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+pub fn MetalFxScaler.encode_frame_interpolator(
+    s: MetalFxScaler,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    params: port_metal4.FrameInterpolatorEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let .FrameInterpolator(fi) = s else {
+        fail .InvalidCall { message: "encode_frame_interpolator requires a FrameInterpolator MetalFX scaler" }
+    }
+    let cb = try { rt.begin_ext_command_buffer(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    fi.encode(cb, params)?
+    try { rt.finish_ext_command_buffer(cmd_id, [fi.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+pub fn MetalFxScaler.destroy(
+    mut s: MetalFxScaler,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi } {
+    match s {
+        .Spatial(id) => {
+            if !dev.is_destroyed() {
+                let _ = (try dev.destroy_spatial_scaler(id)).is_ok()
+            }
+            s = .Spatial(d3d12_resources.ScalerId.null())
+        }
+        .Temporal(ts) => {
+            let tmp = ts
+            tmp.destroy()
+            s = .Temporal(tmp)
+        }
+        .TemporalDenoised(ts) => {
+            let tmp = ts
+            tmp.destroy()
+            s = .TemporalDenoised(tmp)
+        }
+        .FrameInterpolator(fi) => {
+            let tmp = fi
+            tmp.destroy()
+            s = .FrameInterpolator(tmp)
+        }
+    }
+}
+
+// --- DXR 1.0/1.1 StateObject & live AS/DispatchRays registry ---
+
+pub const STATE_OBJECT_TYPE_COLLECTION: u32 = 0
+pub const STATE_OBJECT_TYPE_RAYTRACING_PIPELINE: u32 = 3
+
+pub const STATE_OBJECT_FLAG_NONE: u32 = 0x0
+pub const STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPS_EXTERNAL: u32 = 0x1
+pub const STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPS_LOCAL: u32 = 0x2
+pub const STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS: u32 = 0x4
+pub const STATE_OBJECT_FLAG_KNOWN_MASK: u32 = 0x7
+
+pub const HIT_GROUP_TYPE_TRIANGLES: u32 = 0
+pub const HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE: u32 = 1
+
+pub const RT_SHADER_KIND_UNKNOWN: u32 = 0
+pub const RT_SHADER_KIND_RAYGEN: u32 = 1
+pub const RT_SHADER_KIND_MISS: u32 = 2
+pub const RT_SHADER_KIND_CLOSEST_HIT: u32 = 3
+pub const RT_SHADER_KIND_ANY_HIT: u32 = 4
+pub const RT_SHADER_KIND_INTERSECTION: u32 = 5
+pub const RT_SHADER_KIND_CALLABLE: u32 = 6
+pub const RT_SHADER_KIND_HIT_GROUP: u32 = 7
+
+pub const RT_AS_COPY_MODE_CLONE: u32 = 0
+pub const RT_AS_COPY_MODE_COMPACT: u32 = 1
+
+pub const RT_POSTBUILD_INFO_COMPACTED_SIZE: u32 = 0
+pub const RT_POSTBUILD_INFO_TOOLS_VISUALIZATION: u32 = 1
+pub const RT_POSTBUILD_INFO_SERIALIZATION: u32 = 2
+pub const RT_POSTBUILD_INFO_CURRENT_SIZE: u32 = 3
+
+/// `D3D12_EXPORT_DESC` (non-`Copy`).
+@derive(Eq, Show)
+pub struct ExportDesc {
+    pub name: str
+    pub export_to_rename: str = ""
+    pub flags: u32 = 0
+}
+
+/// `D3D12_DXIL_LIBRARY_DESC` (non-`Copy`).
+@derive(Eq, Show)
+pub struct DxilLibrarySubobject {
+    pub bytecode: Vec<u8>
+    pub exports: Vec<ExportDesc> = []
+}
+
+/// `D3D12_HIT_GROUP_DESC` (non-`Copy`).
+@derive(Eq, Show)
+pub struct HitGroupSubobject {
+    pub export_name: str
+    pub hit_group_type: u32 = HIT_GROUP_TYPE_TRIANGLES
+    pub any_hit: str = ""
+    pub closest_hit: str = ""
+    pub intersection: str = ""
+}
+
+/// `D3D12_RAYTRACING_SHADER_CONFIG` (8 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ShaderConfigSubobject {
+    pub max_payload_size_in_bytes: u32 = 0
+    pub max_attribute_size_in_bytes: u32 = 0
+}
+
+/// `D3D12_RAYTRACING_PIPELINE_CONFIG` / `CONFIG1` (8 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PipelineConfigSubobject {
+    pub max_trace_recursion_depth: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// Parsed `D3D12_STATE_OBJECT_DESC` (non-`Copy`).
+pub struct StateObjectDesc {
+    pub object_type: u32 = STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+    pub state_object_flags: u32 = 0
+    pub node_mask: u32 = 0
+    pub has_global_root_sig: bool = false
+    pub global_root_sig_hash: shader_types.Hash128 = shader_types.Hash128.zero()
+    pub libraries: Vec<DxilLibrarySubobject> = []
+    pub hit_groups: Vec<HitGroupSubobject> = []
+    pub shader_config: Option<ShaderConfigSubobject> = .None
+    pub pipeline_config: Option<PipelineConfigSubobject> = .None
+    pub inherited_exports: Vec<ShaderExportEntry> = []
+}
+
+/// Resolved shader or hit-group export inside a `StateObject` (non-`Copy`).
+@derive(Eq, Show)
+pub struct ShaderExportEntry {
+    pub name: str
+    pub kind: u32
+    pub identifier: [u8; 32]
+    pub stack_size: u64
+    pub any_hit: str = ""
+    pub closest_hit: str = ""
+    pub intersection: str = ""
+    pub hit_group_type: u32 = HIT_GROUP_TYPE_TRIANGLES
+}
+
+/// Optional live compiled Metal 4 pipeline attached to a `StateObject` (56 B, `Copy`).
+@derive(Copy, Eq)
+pub struct CompiledRtPipeline {
+    pub pso: port_metal4.ComputePipeline
+    pub vft: port_metal4.VisibleFunctionTable
+    pub ift: port_metal4.IntersectionFunctionTable
+    pub accel_index: u32
+    pub vft_index: u32
+    pub ift_index: u32
+    pub tg_x: u32
+    pub tg_y: u32
+    pub tg_z: u32
+}
+
+/// Validated DXR 1.0/1.1 `ID3D12StateObject` backing store (non-`Copy`).
+pub struct StateObject {
+    priv object_type: u32
+    priv state_object_flags: u32
+    priv node_mask: u32
+    priv has_global_root_sig: bool
+    priv max_payload_size: u32
+    priv max_attribute_size: u32
+    priv max_trace_recursion_depth: u32
+    priv pipeline_flags: u32
+    priv pipeline_stack_size: u64
+    priv custom_stack_size: bool
+    priv exports: Vec<ShaderExportEntry>
+    priv export_index: Map<str, u64>
+    priv compiled: Option<CompiledRtPipeline>
+}
+
+priv fn program_kind_to_rt_kind(k: dxbc_core.ProgramKind) -> u32 {
+    match k {
+        .RayGeneration => RT_SHADER_KIND_RAYGEN
+        .Miss => RT_SHADER_KIND_MISS
+        .ClosestHit => RT_SHADER_KIND_CLOSEST_HIT
+        .AnyHit => RT_SHADER_KIND_ANY_HIT
+        .Intersection => RT_SHADER_KIND_INTERSECTION
+        .Callable => RT_SHADER_KIND_CALLABLE
+        _ => RT_SHADER_KIND_UNKNOWN
+    }
+}
+
+priv fn compute_shader_identifier(
+    domain_lo: str,
+    domain_hi: str,
+    name: str,
+    kind: u32,
+    tag_hash: shader_types.Hash128,
+) -> [u8; 32] {
+    let kl = shader_types.KeyHasher.new(domain_lo)
+    kl.str(name)
+    kl.u32(kind)
+    kl.hash128(tag_hash)
+    let lo = kl.finish().to_le_bytes()
+    let kh = shader_types.KeyHasher.new(domain_hi)
+    kh.str(name)
+    kh.u32(kind)
+    kh.hash128(tag_hash)
+    let hi = kh.finish().to_le_bytes()
+    let out: [u8; 32] = [0u8; 32]
+    let any_nz = false
+    for i in 0u64..16u64 {
+        out[i] = lo[i]
+        out[i + 16u64] = hi[i]
+        if lo[i] != 0u8 || hi[i] != 0u8 {
+            any_nz = true
+        }
+    }
+    if !any_nz {
+        out[0] = 0x52u8 // 'R'
+        out[1] = 0x54u8 // 'T'
+    }
+    out
+}
+
+priv fn default_shader_stack_size(kind: u32, payload: u32, attr: u32) -> u64 {
+    let base: u64 = match kind {
+        RT_SHADER_KIND_RAYGEN => 256u64
+        RT_SHADER_KIND_CALLABLE => 256u64
+        RT_SHADER_KIND_MISS | RT_SHADER_KIND_CLOSEST_HIT | RT_SHADER_KIND_ANY_HIT | RT_SHADER_KIND_INTERSECTION => 128u64
+        RT_SHADER_KIND_HIT_GROUP => 256u64
+        _ => 128u64
+    }
+    base + payload.to_u64() + attr.to_u64()
+}
+
+priv fn compute_default_pipeline_stack_size(exports: [ShaderExportEntry], recursion: u32) -> u64 {
+    let max_rg: u64 = 0u64
+    let max_is: u64 = 0u64
+    let max_ah: u64 = 0u64
+    let max_ch: u64 = 0u64
+    let max_ms: u64 = 0u64
+    let max_cs: u64 = 0u64
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        match e.kind {
+            RT_SHADER_KIND_RAYGEN => { max_rg = std.num.max(max_rg, e.stack_size) }
+            RT_SHADER_KIND_INTERSECTION => { max_is = std.num.max(max_is, e.stack_size) }
+            RT_SHADER_KIND_ANY_HIT => { max_ah = std.num.max(max_ah, e.stack_size) }
+            RT_SHADER_KIND_CLOSEST_HIT => { max_ch = std.num.max(max_ch, e.stack_size) }
+            RT_SHADER_KIND_MISS => { max_ms = std.num.max(max_ms, e.stack_size) }
+            RT_SHADER_KIND_CALLABLE => { max_cs = std.num.max(max_cs, e.stack_size) }
+            RT_SHADER_KIND_HIT_GROUP => { max_ch = std.num.max(max_ch, e.stack_size) }
+            _ => {}
+        }
+    }
+    let rec = recursion.to_u64()
+    if rec == 0u64 {
+        return max_rg + 2u64 * max_cs
+    }
+    let inner = std.num.max(std.num.max(max_ch, max_ms), max_is + max_ah)
+    let leaf = std.num.max(std.num.max(max_ch, max_ms), max_is + max_ah)
+    max_rg + (rec - 1u64) * inner + leaf + 2u64 * max_cs
+}
+
+priv fn insert_state_object_export(
+    mut exports: Vec<ShaderExportEntry>,
+    mut index: Map<str, u64>,
+    move entry: ShaderExportEntry,
+) fails { ExtrasError } {
+    if entry.name.is_empty() {
+        fail .InvalidArg { message: "state object export name must be non-empty" }
+    }
+    if index.contains(entry.name) {
+        fail .InvalidArg { message: "duplicate state object export '${entry.name}'" }
+    }
+    let slot = exports.len()
+    let key = entry.name.clone()
+    exports.push(move entry)
+    index.insert(key, slot)
+}
+
+/// Merge all resolved exports and configuration from a collection `StateObject` into `desc`.
+pub fn merge_collection_into_desc(mut desc: StateObjectDesc, coll: StateObject) fails { ExtrasError } {
+    if coll.object_type != STATE_OBJECT_TYPE_COLLECTION {
+        fail .InvalidArg { message: "EXISTING_COLLECTION subobject must reference a COLLECTION state object" }
+    }
+    for i in 0u64..coll.exports.len() {
+        let e = coll.exports[i]
+        desc.inherited_exports.push(ShaderExportEntry {
+            name: e.name.clone()
+            kind: e.kind
+            identifier: e.identifier
+            stack_size: e.stack_size
+            any_hit: e.any_hit.clone()
+            closest_hit: e.closest_hit.clone()
+            intersection: e.intersection.clone()
+            hit_group_type: e.hit_group_type
+        })
+    }
+    if desc.shader_config.is_none() && (coll.max_payload_size > 0u32 || coll.max_attribute_size > 0u32) {
+        desc.shader_config = .Some(ShaderConfigSubobject {
+            max_payload_size_in_bytes: coll.max_payload_size
+            max_attribute_size_in_bytes: coll.max_attribute_size
+        })
+    }
+    if desc.pipeline_config.is_none() && coll.max_trace_recursion_depth > 0u32 {
+        desc.pipeline_config = .Some(PipelineConfigSubobject {
+            max_trace_recursion_depth: coll.max_trace_recursion_depth
+            flags: coll.pipeline_flags
+        })
+    }
+}
+
+/// Validate `desc` and construct a DXR 1.0/1.1 `StateObject` with stable 32-byte
+/// shader identifiers.
+pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasError } {
+    if desc.object_type != STATE_OBJECT_TYPE_COLLECTION
+        && desc.object_type != STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
+    {
+        fail .InvalidArg { message: "unsupported D3D12_STATE_OBJECT_TYPE ${desc.object_type}" }
+    }
+    if (desc.state_object_flags & (std.u32.MAX ^ STATE_OBJECT_FLAG_KNOWN_MASK)) != 0u32 {
+        fail .InvalidArg { message: "unknown D3D12_STATE_OBJECT_FLAGS ${desc.state_object_flags}" }
+    }
+    if desc.node_mask > 1u32 {
+        fail .InvalidArg { message: "state object node_mask must be 0 or 1 (got ${desc.node_mask})" }
+    }
+    let max_payload: u32 = 0u32
+    let max_attr: u32 = 0u32
+    if desc.shader_config is .Some(sc) {
+        if sc.max_attribute_size_in_bytes > RT_MAX_ATTRIBUTE_SIZE {
+            fail .InvalidArg {
+                message: "MaxAttributeSizeInBytes (${sc.max_attribute_size_in_bytes}) exceeds $RT_MAX_ATTRIBUTE_SIZE"
+            }
+        }
+        max_payload = sc.max_payload_size_in_bytes
+        max_attr = sc.max_attribute_size_in_bytes
+    }
+    let max_rec: u32 = 0u32
+    let pipe_flags: u32 = 0u32
+    if desc.pipeline_config is .Some(pc) {
+        if pc.max_trace_recursion_depth > RT_MAX_TRACE_RECURSION_DEPTH {
+            fail .InvalidArg {
+                message: "MaxTraceRecursionDepth (${pc.max_trace_recursion_depth}) exceeds $RT_MAX_TRACE_RECURSION_DEPTH"
+            }
+        }
+        max_rec = pc.max_trace_recursion_depth
+        pipe_flags = pc.flags
+    }
+
+    let exports: Vec<ShaderExportEntry> = []
+    let index: Map<str, u64> = Map.new()
+
+    for i in 0u64..desc.inherited_exports.len() {
+        let ie = desc.inherited_exports[i]
+        insert_state_object_export(mut exports, mut index, ShaderExportEntry {
+            name: ie.name.clone()
+            kind: ie.kind
+            identifier: ie.identifier
+            stack_size: ie.stack_size
+            any_hit: ie.any_hit.clone()
+            closest_hit: ie.closest_hit.clone()
+            intersection: ie.intersection.clone()
+            hit_group_type: ie.hit_group_type
+        })?
+    }
+
+    for i in 0u64..desc.libraries.len() {
+        let lib = desc.libraries[i]
+        if lib.bytecode.is_empty() {
+            fail .InvalidArg { message: "DXIL library subobject $i has empty bytecode" }
+        }
+        let kh = shader_types.KeyHasher.new("d3d12-dxr/dxil-lib/v1")
+        kh.bytes(lib.bytecode.view_of())
+        let lib_hash = kh.finish()
+        let rdat_fns: Vec<dxbc_core.LibraryFunction> = match (try dxbc_core.Container.parse(lib.bytecode.view_of())) {
+            .Ok(c) => c.library_functions()
+            .Err(_) => []
+        }
+        if lib.exports.is_empty() {
+            for f_idx in 0u64..rdat_fns.len() {
+                let lf = rdat_fns[f_idx]
+                let ename = if !lf.unmangled_name.is_empty() { lf.unmangled_name.clone() } else { lf.name.clone() }
+                let kind = program_kind_to_rt_kind(lf.kind)
+                let id = compute_shader_identifier("d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", ename, kind, lib_hash)
+                let ss = default_shader_stack_size(kind, std.num.max(max_payload, lf.payload_size), std.num.max(max_attr, lf.attribute_size))
+                insert_state_object_export(mut exports, mut index, ShaderExportEntry {
+                    name: ename
+                    kind
+                    identifier: id
+                    stack_size: ss
+                })?
+            }
+        } else {
+            for e_idx in 0u64..lib.exports.len() {
+                let ed = lib.exports[e_idx]
+                let lookup_name = if ed.export_to_rename.is_empty() { ed.name.clone() } else { ed.export_to_rename.clone() }
+                let kind: u32 = RT_SHADER_KIND_UNKNOWN
+                let ep = max_payload
+                let ea = max_attr
+                for f_idx in 0u64..rdat_fns.len() {
+                    let lf = rdat_fns[f_idx]
+                    if lf.unmangled_name == lookup_name || lf.name == lookup_name {
+                        kind = program_kind_to_rt_kind(lf.kind)
+                        ep = std.num.max(ep, lf.payload_size)
+                        ea = std.num.max(ea, lf.attribute_size)
+                    }
+                }
+                let id = compute_shader_identifier("d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", ed.name, kind, lib_hash)
+                let ss = default_shader_stack_size(kind, ep, ea)
+                insert_state_object_export(mut exports, mut index, ShaderExportEntry {
+                    name: ed.name.clone()
+                    kind
+                    identifier: id
+                    stack_size: ss
+                })?
+            }
+        }
+    }
+
+    for i in 0u64..desc.hit_groups.len() {
+        let hg = desc.hit_groups[i]
+        if hg.hit_group_type != HIT_GROUP_TYPE_TRIANGLES
+            && hg.hit_group_type != HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE
+        {
+            fail .InvalidArg { message: "unknown D3D12_HIT_GROUP_TYPE ${hg.hit_group_type}" }
+        }
+        if hg.hit_group_type == HIT_GROUP_TYPE_TRIANGLES && !hg.intersection.is_empty() {
+            fail .InvalidArg { message: "triangles hit group '${hg.export_name}' cannot specify an intersection shader" }
+        }
+        let hkh = shader_types.KeyHasher.new("d3d12-dxr/hit-group/v1")
+        hkh.u32(hg.hit_group_type)
+        hkh.str(hg.any_hit)
+        hkh.str(hg.closest_hit)
+        hkh.str(hg.intersection)
+        let hg_hash = hkh.finish()
+        let id = compute_shader_identifier(
+            "d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", hg.export_name, RT_SHADER_KIND_HIT_GROUP, hg_hash,
+        )
+        let ss = default_shader_stack_size(RT_SHADER_KIND_HIT_GROUP, max_payload, max_attr)
+        insert_state_object_export(mut exports, mut index, ShaderExportEntry {
+            name: hg.export_name.clone()
+            kind: RT_SHADER_KIND_HIT_GROUP
+            identifier: id
+            stack_size: ss
+            any_hit: hg.any_hit.clone()
+            closest_hit: hg.closest_hit.clone()
+            intersection: hg.intersection.clone()
+            hit_group_type: hg.hit_group_type
+        })?
+    }
+
+    let pstack = compute_default_pipeline_stack_size(exports.view_of(), max_rec)
+    StateObject {
+        object_type: desc.object_type
+        state_object_flags: desc.state_object_flags
+        node_mask: desc.node_mask
+        has_global_root_sig: desc.has_global_root_sig
+        max_payload_size: max_payload
+        max_attribute_size: max_attr
+        max_trace_recursion_depth: max_rec
+        pipeline_flags: pipe_flags
+        pipeline_stack_size: pstack
+        custom_stack_size: false
+        exports
+        export_index: index
+        compiled: .None
+    }
+}
+
+/// `ID3D12Device7::AddToStateObject`: clone `base` (preserving every existing
+/// 32-byte shader identifier) and add the subobjects in `additions`.
+pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> StateObject fails { ExtrasError } {
+    if (base.state_object_flags & STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS) == 0u32 {
+        fail .InvalidArg {
+            message: "AddToStateObject requires STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS on base state object"
+        }
+    }
+    if additions.object_type != base.object_type {
+        fail .InvalidArg { message: "AddToStateObject additions type must match base state object type" }
+    }
+    let combined = StateObjectDesc {
+        object_type: base.object_type
+        state_object_flags: base.state_object_flags | additions.state_object_flags
+        node_mask: base.node_mask
+        has_global_root_sig: base.has_global_root_sig || additions.has_global_root_sig
+        global_root_sig_hash: additions.global_root_sig_hash
+        libraries: []
+        hit_groups: []
+        shader_config: match additions.shader_config {
+            .Some(sc) => .Some(sc)
+            .None => .Some(ShaderConfigSubobject {
+                max_payload_size_in_bytes: base.max_payload_size
+                max_attribute_size_in_bytes: base.max_attribute_size
+            })
+        }
+        pipeline_config: match additions.pipeline_config {
+            .Some(pc) => .Some(pc)
+            .None => .Some(PipelineConfigSubobject {
+                max_trace_recursion_depth: base.max_trace_recursion_depth
+                flags: base.pipeline_flags
+            })
+        }
+        inherited_exports: []
+    }
+    for i in 0u64..base.exports.len() {
+        let e = base.exports[i]
+        combined.inherited_exports.push(ShaderExportEntry {
+            name: e.name.clone()
+            kind: e.kind
+            identifier: e.identifier
+            stack_size: e.stack_size
+            any_hit: e.any_hit.clone()
+            closest_hit: e.closest_hit.clone()
+            intersection: e.intersection.clone()
+            hit_group_type: e.hit_group_type
+        })
+    }
+    for i in 0u64..additions.inherited_exports.len() {
+        let e = additions.inherited_exports[i]
+        combined.inherited_exports.push(ShaderExportEntry {
+            name: e.name.clone()
+            kind: e.kind
+            identifier: e.identifier
+            stack_size: e.stack_size
+            any_hit: e.any_hit.clone()
+            closest_hit: e.closest_hit.clone()
+            intersection: e.intersection.clone()
+            hit_group_type: e.hit_group_type
+        })
+    }
+    for i in 0u64..additions.libraries.len() {
+        let l = additions.libraries[i]
+        let exs: Vec<ExportDesc> = Vec.with_capacity(l.exports.len())
+        for j in 0u64..l.exports.len() {
+            exs.push(ExportDesc {
+                name: l.exports[j].name.clone()
+                export_to_rename: l.exports[j].export_to_rename.clone()
+                flags: l.exports[j].flags
+            })
+        }
+        combined.libraries.push(DxilLibrarySubobject {
+            bytecode: l.bytecode.clone()
+            exports: exs
+        })
+    }
+    for i in 0u64..additions.hit_groups.len() {
+        let h = additions.hit_groups[i]
+        combined.hit_groups.push(HitGroupSubobject {
+            export_name: h.export_name.clone()
+            hit_group_type: h.hit_group_type
+            any_hit: h.any_hit.clone()
+            closest_hit: h.closest_hit.clone()
+            intersection: h.intersection.clone()
+        })
+    }
+    let out = create_state_object(combined)?
+    if base.custom_stack_size {
+        out.pipeline_stack_size = base.pipeline_stack_size
+        out.custom_stack_size = true
+    }
+    out
+}
+
+pub fn StateObject.object_type(so: StateObject) -> u32 { so.object_type }
+pub fn StateObject.flags(so: StateObject) -> u32 { so.state_object_flags }
+pub fn StateObject.max_payload_size(so: StateObject) -> u32 { so.max_payload_size }
+pub fn StateObject.max_attribute_size(so: StateObject) -> u32 { so.max_attribute_size }
+pub fn StateObject.max_trace_recursion_depth(so: StateObject) -> u32 { so.max_trace_recursion_depth }
+pub fn StateObject.export_count(so: StateObject) -> u64 { so.exports.len() }
+
+pub fn StateObject.export_names(so: StateObject) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(so.exports.len())
+    for i in 0u64..so.exports.len() {
+        out.push(so.exports[i].name.clone())
+    }
+    out
+}
+
+pub fn StateObject.shader_identifier(so: StateObject, export_name: str) -> Option<[u8; 32]> {
+    let .Some(idx) = so.export_index.lookup(export_name) else { return .None }
+    .Some(so.exports[idx].identifier)
+}
+
+pub fn StateObject.shader_stack_size(so: StateObject, export_name: str) -> u64 {
+    let .Some(idx) = so.export_index.lookup(export_name) else { return 0u64 }
+    so.exports[idx].stack_size
+}
+
+pub fn StateObject.pipeline_stack_size(so: StateObject) -> u64 { so.pipeline_stack_size }
+
+pub fn StateObject.set_pipeline_stack_size(mut so: StateObject, size_in_bytes: u64) {
+    so.pipeline_stack_size = size_in_bytes
+    so.custom_stack_size = true
+}
+
+pub fn StateObject.program_identifier(so: StateObject, program_name: str) -> [u8; 32] {
+    if so.shader_identifier(program_name) is .Some(id) {
+        return id
+    }
+    let zero: [u8; 32] = [0u8; 32]
+    zero
+}
+
+pub fn StateObject.attach_compiled_pipeline(
+    mut so: StateObject,
+    pipe: CompiledRtPipeline,
+) needs { port_metal4.Metal4Ffi } {
+    if so.compiled is .Some(old) {
+        if !old.pso.is_null() { port_metal4.release(old.pso.handle()) }
+        if !old.vft.is_null() { port_metal4.release(old.vft.handle()) }
+        if !old.ift.is_null() { port_metal4.release(old.ift.handle()) }
+    }
+    let retained = CompiledRtPipeline {
+        pso: if pipe.pso.is_null() { port_metal4.ComputePipeline.null() } else { pipe.pso.retain() }
+        vft: if pipe.vft.is_null() { port_metal4.VisibleFunctionTable.null() } else { pipe.vft.retain() }
+        ift: if pipe.ift.is_null() { port_metal4.IntersectionFunctionTable.null() } else { pipe.ift.retain() }
+        accel_index: pipe.accel_index
+        vft_index: pipe.vft_index
+        ift_index: pipe.ift_index
+        tg_x: std.num.max(pipe.tg_x, 1u32)
+        tg_y: std.num.max(pipe.tg_y, 1u32)
+        tg_z: std.num.max(pipe.tg_z, 1u32)
+    }
+    so.compiled = .Some(retained)
+}
+
+pub fn StateObject.has_compiled_pipeline(so: StateObject) -> bool { so.compiled.is_some() }
+
+pub fn StateObject.destroy(mut so: StateObject) needs { port_metal4.Metal4Ffi } {
+    if so.compiled is .Some(old) {
+        if !old.pso.is_null() { port_metal4.release(old.pso.handle()) }
+        if !old.vft.is_null() { port_metal4.release(old.vft.handle()) }
+        if !old.ift.is_null() { port_metal4.release(old.ift.handle()) }
+        so.compiled = .None
+    }
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC` (16 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct RtPostbuildInfoDesc {
+    pub dest_va: u64
+    pub info_type: u32
+}
+
+/// Side-table mapping D3D12 256-byte-aligned AS destination GPU VAs to live
+/// Metal 4 `AccelerationStructure` objects (non-`Copy`).
+pub struct RtAccelRegistry {
+    priv entries: Map<u64, AccelerationStructure>
+}
+
+pub fn RtAccelRegistry.new() -> RtAccelRegistry {
+    RtAccelRegistry { entries: Map.new() }
+}
+
+pub fn RtAccelRegistry.len(reg: RtAccelRegistry) -> u64 { reg.entries.len() }
+pub fn RtAccelRegistry.contains(reg: RtAccelRegistry, dest_va: u64) -> bool { reg.entries.contains(dest_va) }
+
+pub fn RtAccelRegistry.get_mtl(reg: RtAccelRegistry, dest_va: u64) -> Option<port_metal4.AccelerationStructure> {
+    match reg.entries.get_view(dest_va) {
+        .Some(a) => if a.is_destroyed() { .None } else { .Some(a.mtl()) }
+        .None => .None
+    }
+}
+
+pub fn RtAccelRegistry.get_gpu_resource_id(
+    reg: RtAccelRegistry, dest_va: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    match reg.entries.get_view(dest_va) {
+        .Some(a) => a.gpu_resource_id()
+        .None => 0u64
+    }
+}
+
+pub fn RtAccelRegistry.destroy(
+    mut reg: RtAccelRegistry,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let kv = reg.entries.keys_view()
+    let keys: Vec<u64> = Vec.with_capacity(kv.len())
+    for i in 0u64..kv.len() {
+        keys.push(kv[i])
+    }
+    for i in 0u64..keys.len() {
+        if reg.entries.remove(keys[i]) is .Some(a) {
+            a.destroy(dev)
+        }
+    }
+}
+
+priv fn pack_metal_indirect_instance(
+    d: RaytracingInstanceDesc,
+    blas_res_id: u64,
+) -> [u8; 72] {
+    let out: [u8; 72] = [0u8; 72]
+    for i in 0u64..12u64 {
+        std.bytes.store_u32_le_slice(mut out, i * 4u64, std.f32.to_bits(d.transform[i]))
+    }
+    std.bytes.store_u32_le_slice(mut out, 48u64, d.flags().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 52u64, d.instance_mask().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 56u64, d.contribution())
+    std.bytes.store_u32_le_slice(mut out, 60u64, d.instance_id())
+    std.bytes.store_u64_le_slice(mut out, 64u64, blas_res_id)
+    out
+}
+
+/// Alias for `get_raytracing_prebuild_info_live` querying real Metal 4 AS sizes.
+pub fn get_as_prebuild_info(
+    dev: d3d12_resources.D3d12Device,
+    inputs: RaytracingBuildInputs,
+) -> RaytracingPrebuildInfo needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    get_raytracing_prebuild_info_live(dev, inputs)?
+}
+
+/// Live DXR `BuildRaytracingAccelerationStructure` routed through `CmdRuntime.build_rt_as`
+/// and tracked in `reg` by `desc.dest_va`.
+pub fn build_as(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    desc: RaytracingBuildDesc,
+    postbuild: [RtPostbuildInfoDesc],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    desc.validate()?
+    let pre = get_raytracing_prebuild_info_live(dev, desc.inputs)?
+    let usage = rt_build_flags_to_mtl_usage(desc.inputs.flags())?
+    let is_update = (desc.inputs.flags() & RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32
+    let need_scratch = if is_update { pre.update_scratch_data_size_in_bytes } else { pre.scratch_data_size_in_bytes }
+    let scratch_rem = resolve_d3d_va_remaining(dev, desc.scratch_va)
+    if scratch_rem < need_scratch {
+        fail .OutOfBounds {
+            message: "AS scratch buffer remaining ($scratch_rem B) < required ($need_scratch B)"
+        }
+    }
+    let keep: Vec<port_metal4.MtlHandle> = []
+    let scratch_hits = dev.resolve_buffer_va(desc.scratch_va)
+    if !scratch_hits.is_empty() {
+        if (try dev.get_resource(scratch_hits[0].resource)) is .Ok(r) {
+            if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+        }
+    }
+    let geoms: Vec<port_metal4.AccelGeometryDesc> = []
+    let inst_opt: Option<port_metal4.AccelInstanceDesc> = .None
+    match desc.inputs {
+        .TopLevel { instance_count, instance_descs_va, array_of_pointers, .. } => {
+            if instance_count == 0u32 {
+                inst_opt = .Some(port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, 0u32))
+            } else {
+                if array_of_pointers {
+                    fail .Unsupported { message: "TLAS ARRAY_OF_POINTERS instance layout is not yet supported" }
+                }
+                let ihits = dev.resolve_buffer_va(instance_descs_va)
+                if ihits.is_empty() {
+                    fail .InvalidArg { message: "TLAS instance_descs_va does not resolve to a live buffer" }
+                }
+                let ih = ihits[0]
+                let ioff = instance_descs_va - ih.start
+                let in_bytes = checked_mul_u64(instance_count.to_u64(), RT_INSTANCE_DESC_SIZE, "TLAS input bytes")?
+                let (iwidth, icpu) = try {
+                    let r = dev.get_resource(ih.resource)?
+                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+                    (r.desc().width, r.is_cpu_accessible())
+                } catch { e => fail err_from_resource(e) }
+                let _ = checked_range_u64(ioff, in_bytes, iwidth, "TLAS instance_descs")?
+                if !icpu {
+                    fail .Unsupported { message: "TLAS build from non-CPU-accessible instance buffer is not yet supported" }
+                }
+                let raw_in = make_zero_vec(in_bytes)
+                try { dev.read_buffer(ih.resource, ioff, mut raw_in)? } catch { e => fail err_from_resource(e) }
+                let out_bytes = checked_mul_u64(instance_count.to_u64(), RT_METAL_INSTANCE_STRIDE, "TLAS Metal instance bytes")?
+                let staged: Vec<u8> = Vec.with_capacity(out_bytes)
+                for idx in 0u64..instance_count.to_u64() {
+                    let d = RaytracingInstanceDesc.unpack(raw_in.view_of(), idx * RT_INSTANCE_DESC_SIZE)?
+                    d.validate()?
+                    let blas_id = if d.acceleration_structure == 0u64 {
+                        0u64
+                    } else {
+                        let gid = reg.get_gpu_resource_id(d.acceleration_structure)
+                        if gid == 0u64 { d.acceleration_structure } else { gid }
+                    }
+                    let packed = pack_metal_indirect_instance(d, blas_id)
+                    for b in 0u64..RT_METAL_INSTANCE_STRIDE {
+                        staged.push(packed[b])
+                    }
+                }
+                let gpu_va = try { rt.stage_upload_bytes(dev, cmd_id, staged.view_of(), 16u64)? } catch {
+                    e => fail err_from_cmd(e)
+                }
+                let idesc = port_metal4.AccelInstanceDesc.indirect(gpu_va, out_bytes, instance_count)
+                idesc.instance_stride = RT_METAL_INSTANCE_STRIDE
+                idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                inst_opt = .Some(idesc)
+            }
+        }
+        .BottomLevel { geometries, .. } => {
+            for i in 0u64..geometries.len() {
+                match geometries[i] {
+                    .Triangles { flags, desc: td } => {
+                        let .Some(vfmt) = d3d12_types.vertex_format(td.vertex_format) else {
+                            fail .InvalidArg { message: "unsupported DXR vertex format ${td.vertex_format}" }
+                        }
+                        let prim_count = if td.index_format != 0u32 { td.index_count / 3u32 } else { td.vertex_count / 3u32 }
+                        let itype = if td.index_format == 57u32 { port_metal4.INDEX_TYPE_UINT16 } else { port_metal4.INDEX_TYPE_UINT32 }
+                        let gflags: u32 = 0u32
+                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                        if (flags & RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT) == 0u32 {
+                            gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
+                        }
+                        let vlen = resolve_d3d_va_remaining(dev, td.vertex_buffer_start)
+                        let g = port_metal4.AccelGeometryDesc.triangles(
+                            td.vertex_buffer_start, vlen, td.vertex_buffer_stride, prim_count,
+                        )
+                        g.flags = gflags
+                        g.vertex_format = vfmt
+                        g.index_type = itype
+                        g.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                        if td.vertex_buffer_start != 0u64 {
+                            let vh = dev.resolve_buffer_va(td.vertex_buffer_start)
+                            if !vh.is_empty() {
+                                if (try dev.get_resource(vh[0].resource)) is .Ok(r) {
+                                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+                                }
+                            }
+                        }
+                        if td.index_format != 0u32 && td.index_buffer != 0u64 {
+                            g.index_addr = td.index_buffer
+                            g.index_len = resolve_d3d_va_remaining(dev, td.index_buffer)
+                            let ih = dev.resolve_buffer_va(td.index_buffer)
+                            if !ih.is_empty() {
+                                if (try dev.get_resource(ih[0].resource)) is .Ok(r) {
+                                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+                                }
+                            }
+                        }
+                        if td.transform_3x4 != 0u64 {
+                            g.transform_addr = td.transform_3x4
+                            g.transform_len = resolve_d3d_va_remaining(dev, td.transform_3x4)
+                        }
+                        geoms.push(g)
+                    }
+                    .Aabbs { flags, desc: ad } => {
+                        let alen = resolve_d3d_va_remaining(dev, ad.start)
+                        let g = port_metal4.AccelGeometryDesc.bounding_boxes(ad.start, alen, ad.stride, ad.aabb_count.to_u32())
+                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { g.flags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                        geoms.push(g)
+                    }
+                }
+            }
+        }
+    }
+
+    let need_size = std.num.max(pre.result_data_max_size_in_bytes, 256u64)
+    let src_mtl = if is_update {
+        let .Some(sm) = reg.get_mtl(desc.source_va) else {
+            fail .InvalidArg { message: "AS update source_va does not refer to a built acceleration structure" }
+        }
+        sm
+    } else {
+        port_metal4.AccelerationStructure.null()
+    }
+    let reuse_ok = match reg.entries.get_view(desc.dest_va) {
+        .Some(a) => !a.is_destroyed() && a.size() >= need_size
+        .None => false
+    }
+    if !reuse_ok {
+        let created = AccelerationStructure.create(dev, need_size, "d3d12-dxr-as")?
+        if reg.entries.remove(desc.dest_va) is .Some(old) {
+            old.destroy(dev)
+        }
+        reg.entries.insert(desc.dest_va, move created)
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+    }
+    let .Some(dst_mtl) = reg.get_mtl(desc.dest_va) else {
+        fail .Failed { message: "failed to retrieve destination acceleration structure" }
+    }
+    try {
+        rt.build_rt_as(
+            dev, cmd_id, dst_mtl, src_mtl, usage, geoms.view_of(), inst_opt,
+            desc.scratch_va, need_scratch, is_update, 0u32, keep.view_of(),
+        )?
+    } catch { e => fail err_from_cmd(e) }
+
+    for i in 0u64..postbuild.len() {
+        emit_as_postbuild_info(mut rt, dev, cmd_id, reg, postbuild[i], [desc.dest_va])?
+    }
+}
+
+/// Live DXR `CopyRaytracingAccelerationStructure` (`CLONE` or `COMPACT`).
+pub fn copy_as(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    dest_va: u64,
+    source_va: u64,
+    mode: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if dest_va == 0u64 || (dest_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "copy_as dest_va must be non-zero and 256-byte aligned" }
+    }
+    if source_va == 0u64 || (source_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "copy_as source_va must be non-zero and 256-byte aligned" }
+    }
+    if mode != RT_AS_COPY_MODE_CLONE && mode != RT_AS_COPY_MODE_COMPACT {
+        fail .Unsupported { message: "unsupported D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE $mode" }
+    }
+    let (src_mtl, src_size) = match reg.entries.get_view(source_va) {
+        .Some(a) if !a.is_destroyed() => (a.mtl(), a.size())
+        _ => fail .InvalidArg { message: "copy_as source_va does not refer to a built acceleration structure" }
+    }
+    let dst_size = std.num.max(src_size, 256u64)
+    let reuse_ok = match reg.entries.get_view(dest_va) {
+        .Some(a) => !a.is_destroyed() && a.size() >= dst_size
+        .None => false
+    }
+    if !reuse_ok {
+        let created = AccelerationStructure.create(dev, dst_size, "d3d12-dxr-as-copy")?
+        if reg.entries.remove(dest_va) is .Some(old) {
+            old.destroy(dev)
+        }
+        reg.entries.insert(dest_va, move created)
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+    }
+    let .Some(dst_mtl) = reg.get_mtl(dest_va) else {
+        fail .Failed { message: "failed to retrieve destination acceleration structure" }
+    }
+    let compact = mode == RT_AS_COPY_MODE_COMPACT
+    try { rt.copy_rt_as(dev, cmd_id, src_mtl, dst_mtl, compact, [])? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Live DXR `EmitRaytracingAccelerationStructurePostbuildInfo`.
+pub fn emit_as_postbuild_info(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: RtAccelRegistry,
+    desc: RtPostbuildInfoDesc,
+    source_vas: [u64],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if source_vas.is_empty() { return }
+    if desc.info_type != RT_POSTBUILD_INFO_COMPACTED_SIZE {
+        fail .Unsupported { message: "only D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE is supported (got ${desc.info_type})" }
+    }
+    if desc.dest_va == 0u64 || (desc.dest_va & 7u64) != 0u64 {
+        fail .InvalidArg { message: "postbuild info dest_va must be non-zero and 8-byte aligned" }
+    }
+    let need = checked_mul_u64(source_vas.len(), 8u64, "postbuild info output bytes")?
+    let rem = resolve_d3d_va_remaining(dev, desc.dest_va)
+    if rem < need {
+        fail .OutOfBounds { message: "postbuild info destination remaining ($rem B) < required ($need B)" }
+    }
+    for i in 0u64..source_vas.len() {
+        let .Some(src_mtl) = reg.get_mtl(source_vas[i]) else {
+            fail .InvalidArg { message: "postbuild info source_vas[$i] does not refer to a built acceleration structure" }
+        }
+        let dst_va = desc.dest_va + i * 8u64
+        try { rt.emit_rt_as_postbuild_info(dev, cmd_id, src_mtl, dst_va, 8u64, [])? } catch {
+            e => fail err_from_cmd(e)
+        }
+    }
+}
+
+/// Dispatch rays for a validated `StateObject` onto `cmd_id`.
+/// When `so` has a compiled Metal 4 pipeline attached, executes `CmdRuntime.dispatch_rays_live`;
+/// zero-sized grids return cleanly after validation; otherwise fails honestly with `.Unsupported`.
+pub fn dispatch_rays_state_object(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    so: StateObject,
+    desc: DispatchRaysDesc,
+    accel: port_metal4.AccelerationStructure,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    desc.validate()?
+    if desc.width == 0u32 || desc.height == 0u32 || desc.depth == 0u32 {
+        return
+    }
+    let .Some(cp) = so.compiled else {
+        fail .Unsupported {
+            message: "DispatchRays requires a compiled raytracing pipeline attached to the active StateObject"
+        }
+    }
+    let dr = port_metal4.DispatchRaysDesc {
+        accel
+        vft: cp.vft
+        ift: cp.ift
+        accel_index: cp.accel_index
+        vft_index: cp.vft_index
+        ift_index: cp.ift_index
+        width: desc.width
+        height: desc.height
+        depth: desc.depth
+        tg_x: cp.tg_x
+        tg_y: cp.tg_y
+        tg_z: cp.tg_z
+        _pad: 0u32
+    }
+    let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle()]
+    if !cp.vft.is_null() { keep.push(cp.vft.handle()) }
+    if !cp.ift.is_null() { keep.push(cp.ift.handle()) }
+    if !accel.is_null() { keep.push(accel.handle()) }
+    try {
+        rt.dispatch_rays_live(dev, cmd_id, cp.pso, port_metal4.ArgumentTable.null(), dr, keep.view_of())?
+    } catch { e => fail err_from_cmd(e) }
+}
+
+/// Dispatch rays for a validated `StateObject` without requiring callers to import `port_metal4`.
+pub fn dispatch_rays_state_object_with_registry(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    so: StateObject,
+    desc: DispatchRaysDesc,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let accel = if tlas_va == 0u64 {
+        port_metal4.AccelerationStructure.null()
+    } else {
+        reg.get_mtl(tlas_va) ?? port_metal4.AccelerationStructure.null()
+    }
+    dispatch_rays_state_object(mut rt, dev, cmd_id, so, desc, accel)?
+}

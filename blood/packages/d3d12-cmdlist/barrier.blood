@@ -17,11 +17,22 @@ pub const BARRIER_FLAG_NONE: u32 = 0x0
 pub const BARRIER_FLAG_BEGIN_ONLY: u32 = 0x1
 pub const BARRIER_FLAG_END_ONLY: u32 = 0x2
 
-/// Valid `MTLStages` on a Metal 4 `MTL4RenderCommandEncoder` in this backend.
-pub const STAGE_MASK_RENDER: u64 = port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
-/// Valid `MTLStages` on a Metal 4 `MTL4ComputeCommandEncoder` in this backend.
-pub const STAGE_MASK_COMPUTE: u64 = port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
-/// Union of active graphics, compute, and blit stages.
+/// Individual Metal 4 amplification (object), mesh, and acceleration-structure stage flags.
+pub const STAGE_OBJECT: u64 = port_metal4.STAGE_OBJECT
+pub const STAGE_MESH: u64 = port_metal4.STAGE_MESH
+pub const STAGE_AS: u64 = port_metal4.STAGE_ACCELERATION_STRUCTURE
+/// Union of amplification (object) and mesh shader stages.
+pub const STAGE_MASK_MESH_SHADERS: u64 = STAGE_OBJECT | STAGE_MESH
+
+/// Valid `MTLStages` on a Metal 4 `MTL4RenderCommandEncoder` in this backend
+/// (vertex, object/amplification, mesh, and fragment).
+pub const STAGE_MASK_RENDER: u64 =
+    port_metal4.STAGE_VERTEX | port_metal4.STAGE_OBJECT | port_metal4.STAGE_MESH | port_metal4.STAGE_FRAGMENT
+/// Valid `MTLStages` on a Metal 4 `MTL4ComputeCommandEncoder` in this backend
+/// (dispatch, blit, and acceleration-structure build/copy/refit).
+pub const STAGE_MASK_COMPUTE: u64 =
+    port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT | port_metal4.STAGE_ACCELERATION_STRUCTURE
+/// Union of active graphics, mesh, compute, blit, and acceleration-structure stages.
 pub const STAGE_MASK_ALL: u64 = STAGE_MASK_RENDER | STAGE_MASK_COMPUTE
 
 /// Union of purely read-only `D3D12_RESOURCE_STATES` bits (excluding
@@ -346,22 +357,22 @@ pub fn d3d12_state_to_metal_stages(state: u32) -> u64 {
     }
     let stages: u64 = 0u64
     if (state & d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER) != 0u32 {
-        stages |= port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT | port_metal4.STAGE_DISPATCH
+        stages |= port_metal4.STAGE_VERTEX | STAGE_MASK_MESH_SHADERS | port_metal4.STAGE_FRAGMENT | port_metal4.STAGE_DISPATCH
     }
     if (state & d3d12_resources.STATE_INDEX_BUFFER) != 0u32 {
-        stages |= port_metal4.STAGE_VERTEX
+        stages |= port_metal4.STAGE_VERTEX | STAGE_MASK_MESH_SHADERS
     }
     if (state & d3d12_resources.STATE_RENDER_TARGET) != 0u32 {
         stages |= port_metal4.STAGE_FRAGMENT
     }
     if (state & d3d12_resources.STATE_UNORDERED_ACCESS) != 0u32 {
-        stages |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT
+        stages |= port_metal4.STAGE_DISPATCH | STAGE_AS | STAGE_MASK_RENDER
     }
     if (state & (d3d12_resources.STATE_DEPTH_WRITE | d3d12_resources.STATE_DEPTH_READ)) != 0u32 {
         stages |= port_metal4.STAGE_FRAGMENT
     }
     if (state & d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE) != 0u32 {
-        stages |= port_metal4.STAGE_VERTEX | port_metal4.STAGE_DISPATCH
+        stages |= port_metal4.STAGE_VERTEX | STAGE_MASK_MESH_SHADERS | port_metal4.STAGE_DISPATCH | STAGE_AS
     }
     if (state & d3d12_resources.STATE_PIXEL_SHADER_RESOURCE) != 0u32 {
         stages |= port_metal4.STAGE_FRAGMENT
@@ -420,8 +431,8 @@ pub fn translate_barrier(barrier: ResourceBarrier) -> PendingBarrier fails { Cmd
             needs_render_pass_break: true
         }
         .Uav { .. } => PendingBarrier {
-            after_stages: port_metal4.STAGE_DISPATCH | STAGE_MASK_RENDER
-            before_stages: port_metal4.STAGE_DISPATCH | STAGE_MASK_RENDER
+            after_stages: port_metal4.STAGE_DISPATCH | STAGE_AS | STAGE_MASK_RENDER
+            before_stages: port_metal4.STAGE_DISPATCH | STAGE_AS | STAGE_MASK_RENDER
             visibility: port_metal4.VISIBILITY_DEVICE
             needs_render_pass_break: false
         }

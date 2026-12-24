@@ -792,6 +792,14 @@ pub fn device_check_feature_support(
     }
     match (try d3d12_types.check_feature_support(caps, feature, mut buf.view_of_mut())) {
         .Ok(_) => {
+            if feature == d3d12_types.FEATURE_D3D12_OPTIONS && sz == 60 {
+                if st.gpu_caps is .Some(gc) {
+                    let rb_tier: u32 = if gc.argument_buffers_support == 0u32 { 2u32 } else { 3u32 }
+                    let rw_uav: u32 = if gc.read_write_texture_support == 0u32 { 0u32 } else { 1u32 }
+                    let _ = (try port_bytes.write_u32_le(mut buf.view_of_mut(), 16, rb_tier)).is_ok()
+                    let _ = (try port_bytes.write_u32_le(mut buf.view_of_mut(), 24, rw_uav)).is_ok()
+                }
+            }
             let _ = write_guest_bytes(data_va, buf.view_of())
             S_OK
         }
@@ -1813,7 +1821,8 @@ pub fn device_prepare_pipeline_state(
     let hs: Option<d3d12_pipeline.ShaderSource> = .None
     let gs: Option<d3d12_pipeline.ShaderSource> = .None
     let cs: Option<d3d12_pipeline.ShaderSource> = .None
-    let has_mesh_or_amp = false
+    let amp: Option<d3d12_pipeline.ShaderSource> = .None
+    let ms: Option<d3d12_pipeline.ShaderSource> = .None
     let has_view_instancing = false
     let has_stream_output = false
     let blend = d3d12_pipeline.BlendDesc.default()
@@ -1863,10 +1872,13 @@ pub fn device_prepare_pipeline_state(
                 .Ok(s) => cs = move s
                 .Err(hr) => return .Done(hr)
             }
-            24 | 25 => {
-                if port_guest_mem.GuestMemSys.rd_u64(q) != 0 && port_guest_mem.GuestMemSys.rd_u64(q + 8) != 0 {
-                    has_mesh_or_amp = true
-                }
+            24 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => amp = move s
+                .Err(hr) => return .Done(hr)
+            }
+            25 => match read_shader_bytecode_opt(q) {
+                .Ok(s) => ms = move s
+                .Err(hr) => return .Done(hr)
             }
             7 => has_stream_output = port_guest_mem.GuestMemSys.rd_u32(q + 8) != 0
             8 => blend = read_blend_desc(q)
@@ -1974,8 +1986,46 @@ pub fn device_prepare_pipeline_state(
         }
     }
 
-    if has_mesh_or_amp || has_view_instancing {
+    if has_view_instancing {
         return .Done(E_NOTIMPL)
+    }
+    if amp.is_some() || ms.is_some() {
+        let .Some(ms_src) = move ms else { return .Done(E_INVALIDARG) }
+        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK {
+            put_backend(mut st, move be)
+            return .Done(rem)
+        }
+        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+            .Ok(d) => move d
+            .Err(hr) => {
+                put_backend(mut st, move be)
+                return .Done(hr)
+            }
+        }
+        let mdesc = d3d12_pipeline.MeshPipelineDesc {
+            amplification: move amp
+            mesh: move ms_src
+            pixel: move ps
+            root_signature: move rs_desc
+            blend: move blend
+            sample_mask
+            rasterizer
+            depth_stencil
+            rtv_formats: move rtv_formats
+            dsv_format
+            topology_type
+            sample_count
+        }
+        return match (try be.psos.create_mesh_pso(mdesc)) {
+            .Ok(mid) => .Done(finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid))
+            .Err(e) => {
+                st.last_error_msg = e.message()
+                put_backend(mut st, move be)
+                .Done(e.to_hresult())
+            }
+        }
     }
     let .Some(vs_src) = move vs else { return .Done(E_INVALIDARG) }
     let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
@@ -2175,7 +2225,23 @@ priv fn dispatch_device_slots(
         12 => device_create_command_list(
             mut st, args.rcx, args.u32(1), args.u32(2), args.r9, args.arg(4), args.arg(5), args.arg(6),
         ).to_u64()
-        13 => device_check_feature_support(mut st, args.rcx, args.u32(1), args.r8, args.u32(3)).to_u64()
+        13 => {
+            if !st.caps_probed && !st.caps_overridden {
+                let should_probe = match take_backend(mut st) {
+                    .Some(be) => {
+                        let is_def = be.caps == default_device_caps()
+                            || be.caps == d3d12_extras.device_caps_from_core(be.dev)
+                        put_backend(mut st, move be)
+                        is_def
+                    }
+                    .None => false
+                }
+                if should_probe {
+                    st.refresh_device_caps()
+                }
+            }
+            device_check_feature_support(mut st, args.rcx, args.u32(1), args.r8, args.u32(3)).to_u64()
+        }
         14 => device_create_descriptor_heap(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         15 => device_get_descriptor_increment_size(st, args.rcx, args.u32(1)).to_u64()
         16 => device_create_root_signature(
@@ -2231,7 +2297,8 @@ priv fn dispatch_device_slots(
         31 => device_not_impl_out(args.arg(5)) // CreateSharedHandle
         32 => device_not_impl_out(args.r9)     // OpenSharedHandle
         33 => device_not_impl_out(args.r9)     // OpenSharedHandleByName
-        34 | 35 => device_commit_residency_batch(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        34 => device_make_resident(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        35 => device_evict(mut st, args.rcx, args.u32(1), args.r8).to_u64()
         36 => device_create_fence(mut st, args.rcx, args.rdx, args.u32(2), args.r9, args.arg(4)).to_u64()
         37 => device_get_device_removed_reason(mut st, args.rcx).to_u64()
         38 => {
@@ -2250,9 +2317,13 @@ priv fn dispatch_device_slots(
         43 => device_get_adapter_luid(mut st, args.rcx, args.rdx)
         // Extended ID3D12Device1..10 slots (44..=78)
         44 => device_not_impl_out(args.r9)     // CreatePipelineLibrary
+        46 => device_set_residency_priority(st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
         47 => device_create_pipeline_state(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         48 => device_not_impl_out(args.r9)     // OpenExistingHeapFromAddress
         49 => device_not_impl_out(args.r9)     // OpenExistingHeapFromFileMapping
+        50 => device_enqueue_make_resident(
+            mut st, args.rcx, args.u32(1), args.u32(2), args.r9, args.arg(4), args.arg(5),
+        ).to_u64()
         51 => device_create_command_list1(
             mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.arg(4), args.arg(5),
         ).to_u64()
@@ -2280,15 +2351,12 @@ priv fn dispatch_device_slots(
         )
         57 => device_not_impl_out(args.r9)     // CreateLifetimeTracker
         61 => device_not_impl_out(args.arg(6)) // CreateMetaCommand
-        62 => device_not_impl_out(args.r9)     // CreateStateObject
+        62 => device_create_state_object(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         63 => {
-            // GetRaytracingAccelerationStructurePrebuildInfo(this, pDesc, pInfo)
-            if args.r8 != 0 {
-                let _ = zero_guest_range(args.r8, 24)
-            }
-            E_NOTIMPL.to_u64()
+            device_get_raytracing_as_prebuild_info(mut st, args.rcx, args.rdx, args.r8)
+            0
         }
-        66 => device_not_impl_out(args.arg(4)) // AddToStateObject
+        66 => device_add_to_state_object(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4)).to_u64()
         67 => device_not_impl_out(args.r9)     // CreateProtectedResourceSession1
         68 => device_get_resource_allocation_info2(
             mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.arg(4), args.arg(5),
@@ -2333,6 +2401,17 @@ priv fn dispatch_device_slots(
         76 => device_not_impl_out(args.arg(10)) // CreateCommittedResource3
         77 => device_not_impl_out(args.arg(9))  // CreatePlacedResource2
         78 => device_not_impl_out(args.arg(8))  // CreateReservedResource2
+        // ID3D12Device11..14 slots (79..=82)
+        79 => E_NOTIMPL.to_u64()                // CreateSampler2
+        80 => {
+            // GetResourceAllocationInfo3 (MSVC hidden-RDX sret)
+            if args.rdx != 0 {
+                let _ = write_alloc_info(args.rdx, d3d12_resources.ALLOCATION_INFO_INVALID_SIZE, 0u64)
+            }
+            args.rdx
+        }
+        81 => device_not_impl_out(args.arg(4))  // OpenExistingHeapFromAddress1
+        82 => device_not_impl_out(args.arg(6))  // CreateRootSignatureFromSubobjectInLibrary
         _ => E_NOTIMPL.to_u64()
     }
 }

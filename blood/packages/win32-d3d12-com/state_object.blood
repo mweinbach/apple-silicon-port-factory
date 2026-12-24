@@ -1,0 +1,1053 @@
+/// Clean-room DXR 1.0/1.1 `ID3D12StateObject` / `ID3D12StateObjectProperties1`,
+/// acceleration-structure & `DispatchRays` guest-memory parsers, `DispatchMesh`,
+/// and residency management (`MakeResident`, `Evict`, `SetResidencyPriority`,
+/// `EnqueueMakeResident`) per public Windows SDK `d3d12.h` specifications.
+///
+/// Zero direct Metal bridge imports (Hard Repo Rule 2).
+namespace win32_d3d12_com
+
+priv const MAX_STATE_SUBOBJECTS: u64 = 4096
+priv const MAX_STATE_EXPORTS: u64 = 16384
+priv const MAX_RT_GEOMETRIES: u64 = 65536
+priv const MAX_RT_POSTBUILD: u64 = 1024
+priv const STATE_OBJECT_DESC_SIZE: u64 = 24
+priv const STATE_SUBOBJECT_SIZE: u64 = 16
+priv const EXPORT_DESC_SIZE: u64 = 24
+priv const DXIL_LIBRARY_DESC_SIZE: u64 = 32
+priv const EXISTING_COLLECTION_DESC_SIZE: u64 = 24
+priv const HIT_GROUP_DESC_SIZE: u64 = 40
+priv const RT_BUILD_INPUTS_SIZE: u64 = 24
+priv const RT_BUILD_DESC_SIZE: u64 = 48
+priv const RT_POSTBUILD_DESC_SIZE: u64 = 16
+priv const RT_PREBUILD_INFO_SIZE: u64 = 24
+priv const RT_DISPATCH_RAYS_DESC_SIZE: u64 = 100
+priv const RT_SHADER_ID_BYTES: u64 = 32
+priv const MAX_EXPORT_NAME_UNITS: u64 = 4096
+
+priv const RESIDENCY_PRIORITY_MINIMUM: u32 = 0x2800_0000
+priv const RESIDENCY_PRIORITY_LOW: u32 = 0x5000_0000
+priv const RESIDENCY_PRIORITY_NORMAL: u32 = 0x7800_0000
+priv const RESIDENCY_PRIORITY_HIGH: u32 = 0xA001_0000
+priv const RESIDENCY_PRIORITY_MAXIMUM: u32 = 0xC800_0000
+priv const RESIDENCY_FLAG_DENY_OVERBUDGET: u32 = 0x1
+
+// ---------------------------------------------------------------------------
+// Residency management (ID3D12Device slots 34, 35, 46, 50)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12Device::MakeResident` (slot 34).
+pub fn device_make_resident(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_objects: u32,
+    objs_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if resolve_device(st, this_va).is_none() {
+        return E_INVALIDARG
+    }
+    if !validate_pageable_array(st, num_objects, objs_va) {
+        return E_INVALIDARG
+    }
+    let n = num_objects.to_u64()
+    let res_ids: Vec<d3d12_resources.ResourceId> = []
+    let heap_ids: Vec<d3d12_resources.HeapId> = []
+    let dh_ids: Vec<d3d12_resources.DescHeapId> = []
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(objs_va, i, 8) else { return E_INVALIDARG }
+        let p = port_guest_mem.GuestMemSys.rd_u64(ea)
+        let .Some(h) = st.resolve_handle(p) else { return E_INVALIDARG }
+        if st.slots[h.index().to_u64()].entry is .Some(e) {
+            match e.payload {
+                .Resource(r) => res_ids.push(r.id)
+                .Heap(hp) => heap_ids.push(hp.id)
+                .DescHeap(dh) => dh_ids.push(dh.id)
+                _ => {}
+            }
+        }
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = S_OK
+    for i in 0u64..res_ids.len() {
+        if (try d3d12_extras.make_resident_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    for i in 0u64..heap_ids.len() {
+        if (try d3d12_extras.make_resident_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    for i in 0u64..dh_ids.len() {
+        if (try d3d12_extras.make_resident_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    if hr == S_OK {
+        if (try be.dev.commit_residency()) is .Err(e) {
+            hr = e.to_hresult()
+        }
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Device::Evict` (slot 35). Removes committed resources, heaps, and
+/// shader-visible descriptor heaps from the device's Metal residency set and commits.
+pub fn device_evict(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_objects: u32,
+    objs_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if resolve_device(st, this_va).is_none() {
+        return E_INVALIDARG
+    }
+    if !validate_pageable_array(st, num_objects, objs_va) {
+        return E_INVALIDARG
+    }
+    let n = num_objects.to_u64()
+    let res_ids: Vec<d3d12_resources.ResourceId> = []
+    let heap_ids: Vec<d3d12_resources.HeapId> = []
+    let dh_ids: Vec<d3d12_resources.DescHeapId> = []
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(objs_va, i, 8) else { return E_INVALIDARG }
+        let p = port_guest_mem.GuestMemSys.rd_u64(ea)
+        let .Some(h) = st.resolve_handle(p) else { return E_INVALIDARG }
+        if st.slots[h.index().to_u64()].entry is .Some(e) {
+            match e.payload {
+                .Resource(r) => res_ids.push(r.id)
+                .Heap(hp) => heap_ids.push(hp.id)
+                .DescHeap(dh) => dh_ids.push(dh.id)
+                _ => {}
+            }
+        }
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = S_OK
+    for i in 0u64..res_ids.len() {
+        if (try d3d12_extras.evict_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    for i in 0u64..heap_ids.len() {
+        if (try d3d12_extras.evict_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    for i in 0u64..dh_ids.len() {
+        if (try d3d12_extras.evict_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
+            hr = e.to_hresult()
+        }
+    }
+    if hr == S_OK {
+        if (try be.dev.commit_residency()) is .Err(e) {
+            hr = e.to_hresult()
+        }
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Device1::SetResidencyPriority` (slot 46).
+/// Validates the pageable object array and documented `D3D12_RESIDENCY_PRIORITY`
+/// values; Metal 4 residency sets do not expose per-allocation priority hints,
+/// so validated calls succeed honestly as no-ops on UMA.
+pub fn device_set_residency_priority(
+    st: D3d12ComState,
+    this_va: u64,
+    num_objects: u32,
+    objs_va: u64,
+    priorities_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_device(st, this_va).is_none() {
+        return E_INVALIDARG
+    }
+    if !validate_pageable_array(st, num_objects, objs_va) {
+        return E_INVALIDARG
+    }
+    let n = num_objects.to_u64()
+    if n == 0 {
+        return S_OK
+    }
+    if priorities_va == 0 || guest_array_ok(priorities_va, n, 4).is_none() {
+        return E_INVALIDARG
+    }
+    for i in 0u64..n {
+        let .Some(pa) = checked_elem_addr(priorities_va, i, 4) else { return E_INVALIDARG }
+        let prio = port_guest_mem.GuestMemSys.rd_u32(pa)
+        if prio != RESIDENCY_PRIORITY_MINIMUM
+            && prio != RESIDENCY_PRIORITY_LOW
+            && prio != RESIDENCY_PRIORITY_NORMAL
+            && prio != RESIDENCY_PRIORITY_HIGH
+            && prio != RESIDENCY_PRIORITY_MAXIMUM
+        {
+            return E_INVALIDARG
+        }
+    }
+    S_OK
+}
+
+/// `ID3D12Device3::EnqueueMakeResident` (slot 50).
+/// Validates flags, pageables, and optional fence, performs `MakeResident`,
+/// and signals `fence_va` to `fence_value` upon success.
+pub fn device_enqueue_make_resident(
+    mut st: D3d12ComState,
+    this_va: u64,
+    flags: u32,
+    num_objects: u32,
+    objs_va: u64,
+    fence_va: u64,
+    fence_value: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if resolve_device(st, this_va).is_none() {
+        return E_INVALIDARG
+    }
+    if (flags & (std.u32.MAX ^ RESIDENCY_FLAG_DENY_OVERBUDGET)) != 0u32 {
+        return E_INVALIDARG
+    }
+    if !validate_pageable_array(st, num_objects, objs_va) {
+        return E_INVALIDARG
+    }
+    let fence_opt: Option<d3d12_resources.FenceId> = if fence_va == 0 {
+        .None
+    } else {
+        let .Some(fid) = st.fence_id(fence_va) else { return E_INVALIDARG }
+        .Some(fid)
+    }
+    let hr = device_make_resident(mut st, this_va, num_objects, objs_va)
+    if hr != S_OK {
+        return hr
+    }
+    if fence_opt is .Some(fid) {
+        let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+        let shr = match (try be.dev.fence_signal_cpu(fid, fence_value)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        put_backend(mut st, move be)
+        return shr
+    }
+    S_OK
+}
+
+/// Return `true` iff a guest `ID3D12Resource*` is currently in the device residency set.
+pub fn D3d12ComState.is_resource_resident(
+    mut st: D3d12ComState,
+    res_va: u64,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(rid) = st.resource_id(res_va) else { return false }
+    let .Some(be) = take_backend(mut st) else { return false }
+    let ok = (try d3d12_extras.is_resource_resident(be.dev, rid)).ok() ?? false
+    put_backend(mut st, move be)
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Mesh PSO helper
+// ---------------------------------------------------------------------------
+
+priv fn finish_mesh_pso_id(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dh: ComHandle,
+    riid_va: u64,
+    pp_va: u64,
+    move be: D3d12Backend,
+    mid: d3d12_pipeline.MeshPsoId,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if pp_va == 0 {
+        let _ = be.psos.release_mesh_pso(mid)
+        put_backend(mut st, move be)
+        return S_FALSE
+    }
+    put_backend(mut st, move be)
+    com_finish_create(mut st, this_va, dh, .MeshPso(MeshPsoData { id: mid }), riid_va, pp_va)
+}
+
+priv fn resolve_mesh_pso_id(
+    st: D3d12ComState,
+    pso_va: u64,
+) -> Option<d3d12_pipeline.MeshPsoId> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(pso_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .MeshPso(mp) => .Some(mp.id)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12StateObject & ID3D12StateObjectProperties1
+// ---------------------------------------------------------------------------
+
+priv fn read_guest_wstr_opt(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return .Some("")
+    }
+    match (try win32_rt_base.read_wstr_u16_lossy(va, MAX_EXPORT_NAME_UNITS)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_guest_exports(
+    count_u32: u32,
+    arr_va: u64,
+) -> Option<Vec<d3d12_extras.ExportDesc>> needs { port_guest_mem.GuestMemSys } {
+    let n = count_u32.to_u64()
+    if n == 0 {
+        return .Some([])
+    }
+    if n > MAX_STATE_EXPORTS || arr_va == 0 || guest_array_ok(arr_va, n, EXPORT_DESC_SIZE).is_none() {
+        return .None
+    }
+    let out: Vec<d3d12_extras.ExportDesc> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(arr_va, i, EXPORT_DESC_SIZE) else { return .None }
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(ea)
+        let rename_va = port_guest_mem.GuestMemSys.rd_u64(ea + 8)
+        let flags = port_guest_mem.GuestMemSys.rd_u32(ea + 16)
+        if name_va == 0 { return .None }
+        let .Some(name) = read_guest_wstr_opt(name_va) else { return .None }
+        let .Some(export_to_rename) = read_guest_wstr_opt(rename_va) else { return .None }
+        out.push(d3d12_extras.ExportDesc { name, export_to_rename, flags })
+    }
+    .Some(out)
+}
+
+priv fn parse_state_object_desc(
+    mut st: D3d12ComState,
+    desc_va: u64,
+) -> Result<d3d12_extras.StateObjectDesc, u32> needs { port_guest_mem.GuestMemSys } {
+    if desc_va == 0 || !guest_range_ok(desc_va, STATE_OBJECT_DESC_SIZE) {
+        return .Err(E_INVALIDARG)
+    }
+    let obj_type = port_guest_mem.GuestMemSys.rd_u32(desc_va)
+    let num_sub = port_guest_mem.GuestMemSys.rd_u32(desc_va + 4).to_u64()
+    let subs_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
+    if num_sub > MAX_STATE_SUBOBJECTS {
+        return .Err(E_INVALIDARG)
+    }
+    if num_sub > 0 && (subs_va == 0 || guest_array_ok(subs_va, num_sub, STATE_SUBOBJECT_SIZE).is_none()) {
+        return .Err(E_INVALIDARG)
+    }
+    let subs_end = subs_va + num_sub * STATE_SUBOBJECT_SIZE
+    let out = d3d12_extras.StateObjectDesc { object_type: obj_type }
+
+    // Pass 1: parse value subobjects, libraries, hit groups, and existing collections.
+    for i in 0u64..num_sub {
+        let .Some(sa) = checked_elem_addr(subs_va, i, STATE_SUBOBJECT_SIZE) else { return .Err(E_INVALIDARG) }
+        let sty = port_guest_mem.GuestMemSys.rd_u32(sa)
+        let pdesc = port_guest_mem.GuestMemSys.rd_u64(sa + 8)
+        if pdesc == 0 {
+            return .Err(E_INVALIDARG)
+        }
+        match sty {
+            // STATE_OBJECT_CONFIG
+            0 => {
+                if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
+                out.state_object_flags |= port_guest_mem.GuestMemSys.rd_u32(pdesc)
+            }
+            // GLOBAL_ROOT_SIGNATURE
+            1 => {
+                if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+                if rs_va != 0 && !st.is_live_kind(rs_va, .RootSig) {
+                    return .Err(E_INVALIDARG)
+                }
+                if rs_va != 0 {
+                    out.has_global_root_sig = true
+                }
+            }
+            // LOCAL_ROOT_SIGNATURE
+            2 => {
+                if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+                if rs_va != 0 && !st.is_live_kind(rs_va, .RootSig) {
+                    return .Err(E_INVALIDARG)
+                }
+            }
+            // NODE_MASK
+            3 => {
+                if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
+                out.node_mask = port_guest_mem.GuestMemSys.rd_u32(pdesc)
+            }
+            // DXIL_LIBRARY
+            5 => {
+                if !guest_range_ok(pdesc, DXIL_LIBRARY_DESC_SIZE) { return .Err(E_INVALIDARG) }
+                let bc_ptr = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+                let bc_len = port_guest_mem.GuestMemSys.rd_u64(pdesc + 8)
+                let num_exp = port_guest_mem.GuestMemSys.rd_u32(pdesc + 16)
+                let exp_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 24)
+                if bc_ptr == 0 || bc_len == 0 || bc_len > MAX_SHADER_BYTECODE_SIZE {
+                    return .Err(E_INVALIDARG)
+                }
+                let .Some(bc) = read_guest_bytes(bc_ptr, bc_len) else { return .Err(E_INVALIDARG) }
+                let .Some(exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
+                out.libraries.push(d3d12_extras.DxilLibrarySubobject {
+                    bytecode: move bc
+                    exports: move exports
+                })
+            }
+            // EXISTING_COLLECTION
+            6 => {
+                if !guest_range_ok(pdesc, EXISTING_COLLECTION_DESC_SIZE) { return .Err(E_INVALIDARG) }
+                let coll_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+                let num_exp = port_guest_mem.GuestMemSys.rd_u32(pdesc + 8)
+                let exp_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 16)
+                let .Some(_exports) = read_guest_exports(num_exp, exp_va) else { return .Err(E_INVALIDARG) }
+                let .Some(ch) = st.resolve_handle(coll_va) else { return .Err(E_INVALIDARG) }
+                let .Some(centry) = com_take_entry(mut st, ch) else { return .Err(E_INVALIDARG) }
+                let mres: Result<(), u32> = match centry.payload {
+                    .StateObject(sd) => match (try d3d12_extras.merge_collection_into_desc(mut out, sd.so)) {
+                        .Ok(_) => .Ok(())
+                        .Err(e) => .Err(e.to_hresult())
+                    }
+                    _ => .Err(E_INVALIDARG)
+                }
+                com_put_entry(mut st, ch, move centry)
+                if mres is .Err(hr) { return .Err(hr) }
+            }
+            // SUBOBJECT_TO_EXPORTS_ASSOCIATION (validated in pass 2)
+            7 | 8 => {}
+            // RAYTRACING_SHADER_CONFIG
+            9 => {
+                if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                out.shader_config = .Some(d3d12_extras.ShaderConfigSubobject {
+                    max_payload_size_in_bytes: port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                    max_attribute_size_in_bytes: port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
+                })
+            }
+            // RAYTRACING_PIPELINE_CONFIG
+            10 => {
+                if !guest_range_ok(pdesc, 4) { return .Err(E_INVALIDARG) }
+                out.pipeline_config = .Some(d3d12_extras.PipelineConfigSubobject {
+                    max_trace_recursion_depth: port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                    flags: 0u32
+                })
+            }
+            // HIT_GROUP
+            11 => {
+                if !guest_range_ok(pdesc, HIT_GROUP_DESC_SIZE) { return .Err(E_INVALIDARG) }
+                let exp_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+                let hg_type = port_guest_mem.GuestMemSys.rd_u32(pdesc + 8)
+                let ah_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 16)
+                let ch_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 24)
+                let is_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 32)
+                if exp_va == 0 { return .Err(E_INVALIDARG) }
+                let .Some(export_name) = read_guest_wstr_opt(exp_va) else { return .Err(E_INVALIDARG) }
+                let .Some(any_hit) = read_guest_wstr_opt(ah_va) else { return .Err(E_INVALIDARG) }
+                let .Some(closest_hit) = read_guest_wstr_opt(ch_va) else { return .Err(E_INVALIDARG) }
+                let .Some(intersection) = read_guest_wstr_opt(is_va) else { return .Err(E_INVALIDARG) }
+                out.hit_groups.push(d3d12_extras.HitGroupSubobject {
+                    export_name
+                    hit_group_type: hg_type
+                    any_hit
+                    closest_hit
+                    intersection
+                })
+            }
+            // RAYTRACING_PIPELINE_CONFIG1
+            12 => {
+                if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
+                out.pipeline_config = .Some(d3d12_extras.PipelineConfigSubobject {
+                    max_trace_recursion_depth: port_guest_mem.GuestMemSys.rd_u32(pdesc)
+                    flags: port_guest_mem.GuestMemSys.rd_u32(pdesc + 4)
+                })
+            }
+            _ => return .Err(E_NOTIMPL)
+        }
+    }
+
+    // Pass 2: validate export association pointers & strings.
+    for i in 0u64..num_sub {
+        let .Some(sa) = checked_elem_addr(subs_va, i, STATE_SUBOBJECT_SIZE) else { return .Err(E_INVALIDARG) }
+        let sty = port_guest_mem.GuestMemSys.rd_u32(sa)
+        let pdesc = port_guest_mem.GuestMemSys.rd_u64(sa + 8)
+        if sty == 7 || sty == 8 {
+            if !guest_range_ok(pdesc, 24) { return .Err(E_INVALIDARG) }
+            let target = port_guest_mem.GuestMemSys.rd_u64(pdesc)
+            let num_exp = port_guest_mem.GuestMemSys.rd_u32(pdesc + 8).to_u64()
+            let exps_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 16)
+            if sty == 7 {
+                if target < subs_va || target >= subs_end || ((target - subs_va) % STATE_SUBOBJECT_SIZE) != 0 {
+                    return .Err(E_INVALIDARG)
+                }
+            } else if target == 0 || read_guest_wstr_opt(target).is_none() {
+                return .Err(E_INVALIDARG)
+            }
+            if num_exp > MAX_STATE_EXPORTS { return .Err(E_INVALIDARG) }
+            if num_exp > 0 && (exps_va == 0 || guest_array_ok(exps_va, num_exp, 8).is_none()) {
+                return .Err(E_INVALIDARG)
+            }
+            for e in 0u64..num_exp {
+                let .Some(ea) = checked_elem_addr(exps_va, e, 8) else { return .Err(E_INVALIDARG) }
+                let s_va = port_guest_mem.GuestMemSys.rd_u64(ea)
+                if s_va == 0 || read_guest_wstr_opt(s_va).is_none() {
+                    return .Err(E_INVALIDARG)
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn materialize_shader_identifiers(
+    so: d3d12_extras.StateObject,
+) -> Option<(ArenaChunk, Map<str, u64>)> needs { port_guest_mem.GuestMemSys } {
+    let names = so.export_names()
+    let id_map: Map<str, u64> = Map.new()
+    if names.is_empty() {
+        return .Some((ArenaChunk {}, id_map))
+    }
+    let total = match (try port_bytes.checked_mul_u64(names.len(), RT_SHADER_ID_BYTES)) {
+        .Ok(n) => n
+        .Err(_) => return .None
+    }
+    let .Some(chunk) = alloc_rw_chunk(total) else { return .None }
+    for i in 0u64..names.len() {
+        let name = names[i]
+        if so.shader_identifier(name) is .Some(id_bytes) {
+            let va = chunk.base + i * RT_SHADER_ID_BYTES
+            let _ = write_guest_bytes(va, id_bytes)
+            id_map.insert(name.clone(), va)
+        }
+    }
+    .Some((chunk, id_map))
+}
+
+priv fn finish_create_state_object(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    dh: ComHandle,
+    move so: d3d12_extras.StateObject,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if pp_va == 0 {
+        let tmp = move so
+        tmp.destroy()
+        return S_FALSE
+    }
+    let .Some((id_chunk, id_va_map)) = materialize_shader_identifiers(so) else {
+        let tmp = move so
+        tmp.destroy()
+        return E_OUTOFMEMORY
+    }
+    let so_id = st.next_state_object_id
+    st.next_state_object_id += 1u64
+    let data = StateObjectData { id: so_id, so: move so, id_chunk, id_va_map }
+    let (h, obj_va) = match com_alloc_object_res(mut st, dev_va, dh, .StateObject(move data)) {
+        .Ok(pair) => pair
+        .Err(unused) => {
+            com_finalize_payload(mut st, 0, move unused)
+            return E_OUTOFMEMORY
+        }
+    }
+    if com_attach_aux_header(mut st, h, .StateObjectProperties).is_none() {
+        let _ = com_release(mut st, obj_va)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_query_interface(mut st, obj_va, riid_va, pp_va)
+    let _ = com_release(mut st, obj_va)
+    hr
+}
+
+/// `ID3D12Device5::CreateStateObject` (slot 62).
+pub fn device_create_state_object(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    let desc = match parse_state_object_desc(mut st, desc_va) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let so = match (try d3d12_extras.create_state_object(desc)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            return e.to_hresult()
+        }
+    }
+    finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+}
+
+/// `ID3D12Device7::AddToStateObject` (slot 66).
+pub fn device_add_to_state_object(
+    mut st: D3d12ComState,
+    this_va: u64,
+    addition_va: u64,
+    base_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
+    let .Some(bh) = st.resolve_handle(base_va) else { return E_INVALIDARG }
+    let additions = match parse_state_object_desc(mut st, addition_va) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let .Some(bentry) = com_take_entry(mut st, bh) else { return E_INVALIDARG }
+    let built: Result<d3d12_extras.StateObject, u32> = match bentry.payload {
+        .StateObject(sd) => match (try d3d12_extras.add_to_state_object(sd.so, additions)) {
+            .Ok(s) => .Ok(move s)
+            .Err(e) => {
+                st.last_error_msg = e.message()
+                .Err(e.to_hresult())
+            }
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+    com_put_entry(mut st, bh, move bentry)
+    let so = match move built {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+}
+
+/// Dispatch `ID3D12StateObjectProperties` / `Properties1` slots `0..=7`.
+priv fn dispatch_state_object_props_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if slot < IUNKNOWN_VTABLE_LEN {
+        return dispatch_iunknown(mut st, slot, args)
+    }
+    let .Some(h) = st.resolve_handle(args.rcx) else { return 0 }
+    match slot {
+        // 3: GetShaderIdentifier(this, pExportName) -> void*
+        3 => {
+            if args.rdx == 0 { return 0 }
+            let .Some(name) = read_guest_wstr_opt(args.rdx) else { return 0 }
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .StateObject(sd) => sd.id_va_map.lookup(name) ?? 0u64
+                    _ => 0u64
+                }
+                .None => 0u64
+            }
+        }
+        // 4: GetShaderStackSize(this, pExportName) -> UINT64
+        4 => {
+            if args.rdx == 0 { return 0 }
+            let .Some(name) = read_guest_wstr_opt(args.rdx) else { return 0 }
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .StateObject(sd) => sd.so.shader_stack_size(name)
+                    _ => 0u64
+                }
+                .None => 0u64
+            }
+        }
+        // 5: GetPipelineStackSize(this) -> UINT64
+        5 => match st.slots[h.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .StateObject(sd) => sd.so.pipeline_stack_size()
+                _ => 0u64
+            }
+            .None => 0u64
+        }
+        // 6: SetPipelineStackSize(this, PipelineStackSizeInBytes) -> void
+        6 => {
+            if com_take_entry(mut st, h) is .Some(entry) {
+                let next = match move entry.payload {
+                    .StateObject(sd) => {
+                        let tmp = move sd
+                        tmp.so.set_pipeline_stack_size(args.rdx)
+                        ComPayload.StateObject(move tmp)
+                    }
+                    other => move other
+                }
+                entry.payload = move next
+                com_put_entry(mut st, h, move entry)
+            }
+            0
+        }
+        // 7: GetProgramIdentifier(this, ret_va=rdx, pProgramName=r8) -> ret_va (MSVC sret)
+        7 => {
+            let ret_va = args.rdx
+            if ret_va != 0 && guest_range_ok(ret_va, RT_SHADER_ID_BYTES) {
+                let zero: [u8; 32] = [0u8; 32]
+                let _ = write_guest_bytes(ret_va, zero)
+                if args.r8 != 0 {
+                    if read_guest_wstr_opt(args.r8) is .Some(name) {
+                        if st.slots[h.index().to_u64()].entry is .Some(e) {
+                            if e.payload is .StateObject(sd) {
+                                let pid = sd.so.program_identifier(name)
+                                let _ = write_guest_bytes(ret_va, pid)
+                            }
+                        }
+                    }
+                }
+            }
+            ret_va
+        }
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DXR AS prebuild info & command-list slots 72..=76, 79
+// ---------------------------------------------------------------------------
+
+priv fn read_rt_geometry_desc(addr: u64) -> Option<d3d12_extras.RaytracingGeometry> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, d3d12_extras.RT_GEOMETRY_DESC_SIZE) {
+        return .None
+    }
+    let gty = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+    match gty {
+        0 => .Some(.Triangles {
+            flags
+            desc: d3d12_extras.RaytracingTrianglesDesc {
+                transform_3x4: port_guest_mem.GuestMemSys.rd_u64(addr + 8)
+                index_format: port_guest_mem.GuestMemSys.rd_u32(addr + 16)
+                vertex_format: port_guest_mem.GuestMemSys.rd_u32(addr + 20)
+                index_count: port_guest_mem.GuestMemSys.rd_u32(addr + 24)
+                vertex_count: port_guest_mem.GuestMemSys.rd_u32(addr + 28)
+                index_buffer: port_guest_mem.GuestMemSys.rd_u64(addr + 32)
+                vertex_buffer_start: port_guest_mem.GuestMemSys.rd_u64(addr + 40)
+                vertex_buffer_stride: port_guest_mem.GuestMemSys.rd_u64(addr + 48)
+            }
+        })
+        1 => .Some(.Aabbs {
+            flags
+            desc: d3d12_extras.RaytracingAabbsDesc {
+                aabb_count: port_guest_mem.GuestMemSys.rd_u64(addr + 8)
+                start: port_guest_mem.GuestMemSys.rd_u64(addr + 16)
+                stride: port_guest_mem.GuestMemSys.rd_u64(addr + 24)
+            }
+        })
+        _ => .None
+    }
+}
+
+priv fn read_rt_build_inputs(addr: u64) -> Option<d3d12_extras.RaytracingBuildInputs> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, RT_BUILD_INPUTS_SIZE) {
+        return .None
+    }
+    let ity = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 4)
+    let num_descs = port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+    let layout = port_guest_mem.GuestMemSys.rd_u32(addr + 12)
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(addr + 16)
+    if layout != 0u32 && layout != 1u32 {
+        return .None
+    }
+    let aop = layout == 1u32
+    match ity {
+        0 => .Some(.TopLevel {
+            flags
+            instance_count: num_descs
+            instance_descs_va: ptr
+            array_of_pointers: aop
+        })
+        1 => {
+            let n = num_descs.to_u64()
+            if n > MAX_RT_GEOMETRIES { return .None }
+            let geoms: Vec<d3d12_extras.RaytracingGeometry> = Vec.with_capacity(n)
+            if n > 0 {
+                if ptr == 0 { return .None }
+                if aop {
+                    if guest_array_ok(ptr, n, 8).is_none() { return .None }
+                    for i in 0u64..n {
+                        let .Some(pa) = checked_elem_addr(ptr, i, 8) else { return .None }
+                        let ga = port_guest_mem.GuestMemSys.rd_u64(pa)
+                        let .Some(g) = read_rt_geometry_desc(ga) else { return .None }
+                        geoms.push(g)
+                    }
+                } else {
+                    if guest_array_ok(ptr, n, d3d12_extras.RT_GEOMETRY_DESC_SIZE).is_none() { return .None }
+                    for i in 0u64..n {
+                        let .Some(ga) = checked_elem_addr(ptr, i, d3d12_extras.RT_GEOMETRY_DESC_SIZE) else { return .None }
+                        let .Some(g) = read_rt_geometry_desc(ga) else { return .None }
+                        geoms.push(g)
+                    }
+                }
+            }
+            .Some(.BottomLevel { flags, geometries: geoms })
+        }
+        _ => .None
+    }
+}
+
+/// `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` (slot 63).
+pub fn device_get_raytracing_as_prebuild_info(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    info_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if info_va == 0 || !guest_range_ok(info_va, RT_PREBUILD_INFO_SIZE) {
+        return
+    }
+    let _ = zero_guest_range(info_va, RT_PREBUILD_INFO_SIZE)
+    if resolve_device(st, this_va).is_none() {
+        return
+    }
+    let .Some(inputs) = read_rt_build_inputs(desc_va) else { return }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try d3d12_extras.get_as_prebuild_info(be.dev, inputs)
+    put_backend(mut st, move be)
+    match res {
+        .Ok(info) => {
+            let _ = write_guest_u64(info_va, info.result_data_max_size_in_bytes)
+            let _ = write_guest_u64(info_va + 8, info.scratch_data_size_in_bytes)
+            let _ = write_guest_u64(info_va + 16, info.update_scratch_data_size_in_bytes)
+        }
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            note_void_hr(mut st, e.to_hresult())
+        }
+    }
+}
+
+/// `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure` (slot 72).
+priv fn cmdlist_build_rt_as(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    num_post_u32: u32,
+    post_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    if desc_va == 0 || !guest_range_ok(desc_va, RT_BUILD_DESC_SIZE) {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let dest_va = port_guest_mem.GuestMemSys.rd_u64(desc_va)
+    let .Some(inputs) = read_rt_build_inputs(desc_va + 8) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let source_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 32)
+    let scratch_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 40)
+    let np = num_post_u32.to_u64()
+    if np > MAX_RT_POSTBUILD || (np > 0 && (post_va == 0 || guest_array_ok(post_va, np, RT_POSTBUILD_DESC_SIZE).is_none())) {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let post: Vec<d3d12_extras.RtPostbuildInfoDesc> = Vec.with_capacity(np)
+    for i in 0u64..np {
+        let .Some(pa) = checked_elem_addr(post_va, i, RT_POSTBUILD_DESC_SIZE) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return 0
+        }
+        post.push(d3d12_extras.RtPostbuildInfoDesc {
+            dest_va: port_guest_mem.GuestMemSys.rd_u64(pa)
+            info_type: port_guest_mem.GuestMemSys.rd_u32(pa + 8)
+        })
+    }
+    let desc = d3d12_extras.RaytracingBuildDesc { dest_va, inputs: move inputs, source_va, scratch_va }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
+    let res = try d3d12_extras.build_as(mut be.cmd, be.dev, cl.id, mut reg, desc, post.view_of())
+    st.rt_accels = move reg
+    put_backend(mut st, move be)
+    finish_void_extras(mut st, h, res)
+}
+
+/// `ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo` (slot 73).
+priv fn cmdlist_emit_rt_as_postbuild_info(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    num_src_u32: u32,
+    srcs_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    if desc_va == 0 || !guest_range_ok(desc_va, RT_POSTBUILD_DESC_SIZE) {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let ns = num_src_u32.to_u64()
+    if ns == 0 { return 0 }
+    if ns > MAX_RT_POSTBUILD || srcs_va == 0 || guest_array_ok(srcs_va, ns, 8).is_none() {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let srcs: Vec<u64> = Vec.with_capacity(ns)
+    for i in 0u64..ns {
+        let .Some(ea) = checked_elem_addr(srcs_va, i, 8) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return 0
+        }
+        srcs.push(port_guest_mem.GuestMemSys.rd_u64(ea))
+    }
+    let desc = d3d12_extras.RtPostbuildInfoDesc {
+        dest_va: port_guest_mem.GuestMemSys.rd_u64(desc_va)
+        info_type: port_guest_mem.GuestMemSys.rd_u32(desc_va + 8)
+    }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let res = try d3d12_extras.emit_as_postbuild_info(mut be.cmd, be.dev, cl.id, st.rt_accels, desc, srcs.view_of())
+    put_backend(mut st, move be)
+    finish_void_extras(mut st, h, res)
+}
+
+/// `ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure` (slot 74).
+priv fn cmdlist_copy_rt_as(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dest_va: u64,
+    source_va: u64,
+    mode: u32,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
+    let res = try d3d12_extras.copy_as(mut be.cmd, be.dev, cl.id, mut reg, dest_va, source_va, mode)
+    st.rt_accels = move reg
+    put_backend(mut st, move be)
+    finish_void_extras(mut st, h, res)
+}
+
+/// `ID3D12GraphicsCommandList4::SetPipelineState1` (slot 75).
+priv fn cmdlist_set_pipeline_state1(
+    mut st: D3d12ComState,
+    this_va: u64,
+    so_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let so_id: u64 = if so_va == 0 {
+        0u64
+    } else {
+        let .Some(sh) = st.resolve_handle(so_va) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return 0
+        }
+        match st.slots[sh.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .StateObject(sd) => sd.id
+                _ => {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+            }
+            .None => {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+        }
+    }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let res = try be.cmd.set_pipeline_state1(cl.id, so_id)
+    put_backend(mut st, move be)
+    finish_void_cmd(mut st, h, res)
+}
+
+priv fn find_state_object_handle_by_id(st: D3d12ComState, so_id: u64) -> Option<ComHandle> {
+    if so_id == 0u64 { return .None }
+    for i in 0u64..st.slots.len() {
+        let gen = st.slots[i].generation
+        if gen == 0u32 { continue }
+        if st.slots[i].entry is .Some(e) {
+            if e.payload is .StateObject(sd) && sd.id == so_id {
+                return .Some(ComHandle.from_raw((gen.to_u64() << 32) | i))
+            }
+        }
+    }
+    .None
+}
+
+/// `ID3D12GraphicsCommandList4::DispatchRays` (slot 76).
+priv fn cmdlist_dispatch_rays(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    if desc_va == 0 || !guest_range_ok(desc_va, RT_DISPATCH_RAYS_DESC_SIZE) {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return 0
+    }
+    let desc = d3d12_extras.DispatchRaysDesc {
+        ray_generation: d3d12_extras.ShaderRecordRange {
+            start_address: port_guest_mem.GuestMemSys.rd_u64(desc_va)
+            size_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
+        }
+        miss_shader_table: d3d12_extras.ShaderTableRange {
+            start_address: port_guest_mem.GuestMemSys.rd_u64(desc_va + 16)
+            size_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 24)
+            stride_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 32)
+        }
+        hit_group_table: d3d12_extras.ShaderTableRange {
+            start_address: port_guest_mem.GuestMemSys.rd_u64(desc_va + 40)
+            size_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 48)
+            stride_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 56)
+        }
+        callable_shader_table: d3d12_extras.ShaderTableRange {
+            start_address: port_guest_mem.GuestMemSys.rd_u64(desc_va + 64)
+            size_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 72)
+            stride_in_bytes: port_guest_mem.GuestMemSys.rd_u64(desc_va + 80)
+        }
+        width: port_guest_mem.GuestMemSys.rd_u32(desc_va + 88)
+        height: port_guest_mem.GuestMemSys.rd_u32(desc_va + 92)
+        depth: port_guest_mem.GuestMemSys.rd_u32(desc_va + 96)
+    }
+    if (try desc.validate()) is .Err(e) {
+        return finish_void_extras(mut st, h, .Err(e))
+    }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let so_id = (try be.cmd.active_state_object_id(cl.id)).ok() ?? 0u64
+    if so_id == 0u64 {
+        put_backend(mut st, move be)
+        latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
+        return 0
+    }
+    let .Some(sh) = find_state_object_handle_by_id(st, so_id) else {
+        put_backend(mut st, move be)
+        latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
+        return 0
+    }
+    let .Some(sentry) = com_take_entry(mut st, sh) else {
+        put_backend(mut st, move be)
+        return 0
+    }
+    let res: Result<(), d3d12_extras.ExtrasError> = match sentry.payload {
+        .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_with_registry(
+            mut be.cmd, be.dev, cl.id, sd.so, desc, st.rt_accels, 0u64,
+        )
+        _ => .Err(.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
+    }
+    com_put_entry(mut st, sh, move sentry)
+    put_backend(mut st, move be)
+    finish_void_extras(mut st, h, res)
+}
+
+/// `ID3D12GraphicsCommandList6::DispatchMesh` (slot 79).
+priv fn cmdlist_dispatch_mesh(
+    mut st: D3d12ComState,
+    this_va: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let res = try be.cmd.dispatch_mesh_live(be.dev, be.psos, cl.id, x, y, z)
+    put_backend(mut st, move be)
+    finish_void_cmd(mut st, h, res)
+}
+
+/// Helper allowing unit tests / callers to wrap a live `d3d12_pipeline.MeshPsoId`
+/// as a guest `ID3D12PipelineState*` (returns `0` on failure).
+pub fn D3d12ComState.wrap_mesh_pso(
+    mut st: D3d12ComState,
+    id: d3d12_pipeline.MeshPsoId,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || !id.is_valid() { return 0 }
+    match com_alloc_object(mut st, st.device_va, st.device_handle, .MeshPso(MeshPsoData { id })) {
+        .Some((_h, va)) => va
+        .None => 0
+    }
+}

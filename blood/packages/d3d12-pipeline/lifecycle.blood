@@ -38,6 +38,16 @@ pub struct ComputePsoId {
 pub fn ComputePsoId.invalid() -> ComputePsoId { ComputePsoId { index: 0, generation: 0 } }
 pub fn ComputePsoId.is_valid(id: ComputePsoId) -> bool { id.generation != 0 }
 
+/// Generational handle to a `MeshPipeline` inside a `PipelineStore`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct MeshPsoId {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn MeshPsoId.invalid() -> MeshPsoId { MeshPsoId { index: 0, generation: 0 } }
+pub fn MeshPsoId.is_valid(id: MeshPsoId) -> bool { id.generation != 0 }
+
 priv fn next_generation(g: u32) -> Option<u32> {
     if g == 0u32 || g == std.u32.MAX {
         .None
@@ -65,6 +75,13 @@ priv struct ComputePsoSlot {
     ref_count: u32
     key: shader_types.Hash128
     value: Option<ComputePipeline>
+}
+
+priv struct MeshPsoSlot {
+    generation: u32
+    ref_count: u32
+    key: shader_types.Hash128
+    value: Option<MeshPipeline>
 }
 
 /// Live counts and deduplication-hit counters for a `PipelineStore` (64 bytes).
@@ -95,6 +112,11 @@ pub struct PipelineStore {
     priv compute_psos: Vec<ComputePsoSlot>
     priv compute_by_hash: Map<shader_types.Hash128, u32>
     priv compute_free: Vec<u32>
+    priv mesh_psos: Vec<MeshPsoSlot>
+    priv mesh_by_hash: Map<shader_types.Hash128, u32>
+    priv mesh_free: Vec<u32>
+    priv mesh_pso_count: u64
+    priv mesh_pso_hits: u64
     priv depth_stencils: Map<shader_types.Hash128, port_metal4.DepthStencilState>
     priv stats: PipelineStoreStats
     priv destroyed: bool
@@ -118,6 +140,11 @@ priv fn make_empty_store(
         compute_psos: []
         compute_by_hash: Map.new()
         compute_free: []
+        mesh_psos: []
+        mesh_by_hash: Map.new()
+        mesh_free: []
+        mesh_pso_count: 0u64
+        mesh_pso_hits: 0u64
         depth_stencils: Map.new()
         stats: PipelineStoreStats {}
         destroyed: false
@@ -160,6 +187,8 @@ priv fn ensure_alive(s: PipelineStore) fails { PipelineError } {
 
 pub fn PipelineStore.is_destroyed(s: PipelineStore) -> bool { s.destroyed }
 pub fn PipelineStore.stats(s: PipelineStore) -> PipelineStoreStats { s.stats }
+pub fn PipelineStore.mesh_pso_count(s: PipelineStore) -> u64 { s.mesh_pso_count }
+pub fn PipelineStore.mesh_pso_hits(s: PipelineStore) -> u64 { s.mesh_pso_hits }
 pub fn PipelineStore.cache(s: PipelineStore) -> Option<metal_core.pipeline.PipelineCache> { s.cache }
 pub fn PipelineStore.compiler(s: PipelineStore) -> port_metal4.Compiler { s.compiler }
 pub fn PipelineStore.device(s: PipelineStore) -> port_metal4.Device { s.dev }
@@ -727,6 +756,184 @@ pub fn PipelineStore.release_compute_pso(
 }
 
 // ---------------------------------------------------------------------------
+// Mesh pipelines
+// ---------------------------------------------------------------------------
+
+priv fn insert_mesh_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: MeshPipeline,
+) -> MeshPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let id = match (try s.mesh_free.pop()) {
+        .Ok(idx_u32) => {
+            let idx = idx_u32.to_u64()
+            let gen = s.mesh_psos[idx].generation
+            s.mesh_psos[idx] = MeshPsoSlot {
+                generation: gen
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            }
+            MeshPsoId { index: idx_u32, generation: gen }
+        }
+        .Err(_) => {
+            let len = s.mesh_psos.len()
+            if len >= std.u32.MAX.to_u64() {
+                pso.close()
+                fail .Overflow { message: "MeshPipeline table full" }
+            }
+            let idx_u32 = len.to_u32()
+            s.mesh_psos.push(MeshPsoSlot {
+                generation: 1
+                ref_count: 1
+                key
+                value: .Some(move pso)
+            })
+            MeshPsoId { index: idx_u32, generation: 1 }
+        }
+    }
+    s.mesh_by_hash.insert(key, id.index)
+    s.mesh_pso_count += 1
+    id
+}
+
+priv fn try_hit_mesh(mut s: PipelineStore, key: shader_types.Hash128) -> Option<MeshPsoId> fails { PipelineError } {
+    let .Some(idx_u32) = s.mesh_by_hash.lookup(key) else { return .None }
+    let idx = idx_u32.to_u64()
+    if s.mesh_psos[idx].ref_count == std.u32.MAX {
+        fail .Overflow { message: "MeshPipeline ref_count overflow" }
+    }
+    s.mesh_psos[idx].ref_count += 1
+    s.mesh_pso_hits += 1
+    .Some(MeshPsoId { index: idx_u32, generation: s.mesh_psos[idx].generation })
+}
+
+/// Look up and retain an existing `MeshPipeline` matching `key` without compiling.
+pub fn PipelineStore.try_retain_mesh_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+) -> Option<MeshPsoId> fails { PipelineError } {
+    ensure_alive(s)?
+    try_hit_mesh(mut s, key)?
+}
+
+/// Insert a `MeshPipeline` compiled outside the store lock, deduplicating on `key`.
+pub fn PipelineStore.adopt_mesh_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: MeshPipeline,
+) -> MeshPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if s.destroyed {
+        pso.close()
+        fail .Unavailable { message: "PipelineStore has been destroyed" }
+    }
+    match (try try_hit_mesh(mut s, key)) {
+        .Ok(.Some(existing)) => {
+            pso.close()
+            existing
+        }
+        .Ok(.None) => insert_mesh_pso(mut s, key, move pso)?
+        .Err(e) => {
+            let msg = e.message()
+            pso.close()
+            fail .Overflow { message: msg }
+        }
+    }
+}
+
+/// Create or deduplicate a `MeshPipeline` (and its cached `MTLDepthStencilState`).
+pub fn PipelineStore.create_mesh_pso(
+    mut s: PipelineStore,
+    desc: MeshPipelineDesc,
+) -> MeshPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_mesh(mut s, key)? is .Some(id) {
+        return id
+    }
+    let ds_desc = resolve_mesh_depth_stencil(desc)?
+    let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
+    let pso = MeshPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
+    insert_mesh_pso(mut s, key, move pso)?
+}
+
+pub fn PipelineStore.contains_mesh_pso(s: PipelineStore, id: MeshPsoId) -> bool {
+    if !id.is_valid() { return false }
+    let idx = id.index.to_u64()
+    idx < s.mesh_psos.len()
+        && s.mesh_psos[idx].generation == id.generation
+        && s.mesh_psos[idx].value.is_some()
+}
+
+pub fn PipelineStore.mesh_pso_ref_count(s: PipelineStore, id: MeshPsoId) -> u32 {
+    if !s.contains_mesh_pso(id) { return 0 }
+    s.mesh_psos[id.index.to_u64()].ref_count
+}
+
+/// Borrow the live `MeshPipeline` for `id` inside `f`.
+pub fn PipelineStore.with_mesh_pso<R>(
+    s: PipelineStore,
+    id: MeshPsoId,
+    f: (MeshPipeline) -> R from { f },
+) -> Option<R> {
+    if !s.contains_mesh_pso(id) { return .None }
+    match s.mesh_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(f(p))
+        .None => .None
+    }
+}
+
+/// Borrow the raw `port_metal4.RenderPipeline` handle for mesh PSO `id`.
+pub fn PipelineStore.get_mesh_handle(s: PipelineStore, id: MeshPsoId) -> Option<port_metal4.RenderPipeline> {
+    if !s.contains_mesh_pso(id) { return .None }
+    match s.mesh_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(p.pso)
+        .None => .None
+    }
+}
+
+/// Borrow the raw `port_metal4.DepthStencilState` handle for mesh PSO `id`.
+pub fn PipelineStore.get_mesh_depth_stencil(s: PipelineStore, id: MeshPsoId) -> Option<port_metal4.DepthStencilState> {
+    if !s.contains_mesh_pso(id) { return .None }
+    match s.mesh_psos[id.index.to_u64()].value {
+        .Some(p) => .Some(p.depth_stencil_state)
+        .None => .None
+    }
+}
+
+/// Release one reference to mesh PSO `id`. Returns `true` if the handle was live.
+pub fn PipelineStore.release_mesh_pso(
+    mut s: PipelineStore,
+    id: MeshPsoId,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if !s.contains_mesh_pso(id) { return false }
+    let idx = id.index.to_u64()
+    if s.mesh_psos[idx].ref_count > 1 {
+        s.mesh_psos[idx].ref_count -= 1
+        return true
+    }
+    let empty: Option<MeshPipeline> = .None
+    let old = std.mem.replace(mut s.mesh_psos[idx].value, move empty)
+    let key = s.mesh_psos[idx].key
+    let _ = s.mesh_by_hash.remove(key)
+    s.mesh_psos[idx].ref_count = 0
+    match next_generation(s.mesh_psos[idx].generation) {
+        .Some(ng) => {
+            s.mesh_psos[idx].generation = ng
+            s.mesh_free.push(id.index)
+        }
+        .None => {
+            s.mesh_psos[idx].generation = 0u32
+        }
+    }
+    s.mesh_pso_count -= 1
+    if old is .Some(p) {
+        p.close()
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Explicit teardown
 // ---------------------------------------------------------------------------
 
@@ -752,6 +959,14 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
         slot.ref_count = 0
         slot.generation = next_generation(slot.generation) ?? 0u32
     }
+    for slot in mut s.mesh_psos {
+        let empty: Option<MeshPipeline> = .None
+        if std.mem.replace(mut slot.value, move empty) is .Some(p) {
+            p.close()
+        }
+        slot.ref_count = 0
+        slot.generation = next_generation(slot.generation) ?? 0u32
+    }
     for slot in mut s.root_sigs {
         let empty: Option<RootSignature> = .None
         if std.mem.replace(mut slot.value, move empty) is .Some(rs) {
@@ -770,9 +985,12 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
     s.root_sig_by_hash = Map.new()
     s.graphics_by_hash = Map.new()
     s.compute_by_hash = Map.new()
+    s.mesh_by_hash = Map.new()
     s.root_sig_free = []
     s.graphics_free = []
     s.compute_free = []
+    s.mesh_free = []
+    s.mesh_pso_count = 0
     s.stats.root_sig_count = 0
     s.stats.graphics_pso_count = 0
     s.stats.compute_pso_count = 0

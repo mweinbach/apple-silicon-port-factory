@@ -1,0 +1,757 @@
+/// Mesh / amplification shader pipeline (`AS + MS + PS`) and Metal 4 v4
+/// multi-archive / static-linking / function-constant pipeline constructors.
+namespace d3d12_pipeline
+
+pub const MESH_MAX_THREADS_PER_GROUP: u32 = 128
+pub const MESH_MAX_PAYLOAD_BYTES: u32 = 16384
+pub const MESH_MAX_GRID_PER_OBJECT_TG: u32 = 1024
+pub const MESH_OBJECT_TG_MEM_ALIGN: u32 = 16
+
+/// D3D12 amplification + mesh + pixel pipeline state descriptor (non-`Copy`).
+pub struct MeshPipelineDesc {
+    pub amplification: Option<ShaderSource> = .None
+    pub mesh: ShaderSource
+    pub pixel: Option<ShaderSource> = .None
+    pub root_signature: Option<dxbc_core.RootSignatureDesc> = .None
+    pub root_signature_hash: shader_types.Hash128 = shader_types.Hash128.zero()
+    pub object_threads: Option<[u32; 3]> = .None
+    pub mesh_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    pub payload_memory_length: u32 = 0
+    pub object_threadgroup_memory_length: u32 = 0
+    pub max_mesh_grid_per_object_tg: u32 = 0
+    pub rtv_formats: Vec<u32> = []
+    pub dsv_format: u32 = 0
+    pub sample_count: u32 = 1
+    pub sample_mask: u32 = 0xFFFF_FFFF
+    pub topology_type: u32 = d3d12_types.TOPO_TYPE_TRIANGLE
+    pub blend: BlendDesc = BlendDesc.default()
+    pub rasterizer: RasterizerDesc = RasterizerDesc.default()
+    pub depth_stencil: D3dDepthStencilDesc = D3dDepthStencilDesc.default()
+    pub support_icb: bool = false
+    pub linking: port_metal4.MeshLinkingV4 = port_metal4.MeshLinkingV4.none()
+    pub compile_opts: ShaderCompileOptions = ShaderCompileOptions.defaults()
+    pub label: str = ""
+}
+
+priv fn validate_mesh_tg_dims(stage: str, tg: [u32; 3]) fails { PipelineError } {
+    if tg[0] == 0u32 || tg[1] == 0u32 || tg[2] == 0u32 {
+        fail .InvalidArgument {
+            message: "$stage threadgroup dimensions must be non-zero (got [${tg[0]}, ${tg[1]}, ${tg[2]}])"
+        }
+    }
+    let xy = try { port_bytes.checked_mul_u32(tg[0], tg[1])? } catch {
+        e => fail err_from_bytes(e, "$stage threadgroup size")
+    }
+    let total = try { port_bytes.checked_mul_u32(xy, tg[2])? } catch {
+        e => fail err_from_bytes(e, "$stage threadgroup size")
+    }
+    if total > MESH_MAX_THREADS_PER_GROUP {
+        fail .InvalidArgument {
+            message: "$stage threadgroup total threads ($total) exceeds $MESH_MAX_THREADS_PER_GROUP"
+        }
+    }
+}
+
+/// Compute the deterministic 128-bit deduplication key for `d`.
+pub fn MeshPipelineDesc.cache_key(d: MeshPipelineDesc) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/mesh-pso/v1")
+    match d.amplification {
+        .Some(a) => {
+            k.u32(1u32)
+            a.hash_into(mut k)
+        }
+        .None => k.u32(0u32)
+    }
+    d.mesh.hash_into(mut k)
+    match d.pixel {
+        .Some(p) => {
+            k.u32(1u32)
+            p.hash_into(mut k)
+        }
+        .None => k.u32(0u32)
+    }
+    let rsh = hash_root_signature_desc_opt(d.root_signature, d.root_signature_hash)
+    k.hash128(rsh)
+    match d.object_threads {
+        .Some(ot) => {
+            k.u32(1u32)
+            k.u32(ot[0])
+            k.u32(ot[1])
+            k.u32(ot[2])
+        }
+        .None => k.u32(0u32)
+    }
+    k.u32(d.mesh_threads[0])
+    k.u32(d.mesh_threads[1])
+    k.u32(d.mesh_threads[2])
+    k.u32(d.payload_memory_length)
+    k.u32(d.object_threadgroup_memory_length)
+    k.u32(d.max_mesh_grid_per_object_tg)
+    k.u32(d.rtv_formats.len().to_u32())
+    for i in 0u64..d.rtv_formats.len() {
+        k.u32(d.rtv_formats[i])
+    }
+    k.u32(d.dsv_format)
+    k.u32(d.sample_count)
+    k.u32(d.sample_mask)
+    k.u32(d.topology_type)
+    k.u32(if d.support_icb { 1u32 } else { 0u32 })
+    k.u32(d.blend.alpha_to_coverage_enable.to_u32())
+    k.u32(d.blend.independent_blend_enable.to_u32())
+    for i in 0u64..8u64 {
+        let rt = d.blend.render_target[i]
+        k.u32(rt.blend_enable.to_u32())
+        k.u32(rt.logic_op_enable.to_u32())
+        k.u32(rt.src_blend)
+        k.u32(rt.dest_blend)
+        k.u32(rt.blend_op)
+        k.u32(rt.src_blend_alpha)
+        k.u32(rt.dest_blend_alpha)
+        k.u32(rt.blend_op_alpha)
+        k.u32(rt.logic_op)
+        k.u32(rt.render_target_write_mask.to_u32())
+    }
+    k.u32(d.rasterizer.fill_mode)
+    k.u32(d.rasterizer.cull_mode)
+    k.u32(d.rasterizer.front_counter_clockwise.to_u32())
+    k.u32(d.rasterizer.depth_bias.to_u32())
+    k.u32(std.f32.to_bits(d.rasterizer.depth_bias_clamp))
+    k.u32(std.f32.to_bits(d.rasterizer.slope_scaled_depth_bias))
+    k.u32(d.rasterizer.depth_clip_enable.to_u32())
+    k.u32(d.rasterizer.multisample_enable.to_u32())
+    k.u32(d.rasterizer.antialiased_line_enable.to_u32())
+    k.u32(d.rasterizer.forced_sample_count)
+    k.u32(d.rasterizer.conservative_raster)
+    k.u32(d.depth_stencil.depth_enable.to_u32())
+    k.u32(d.depth_stencil.depth_write_mask)
+    k.u32(d.depth_stencil.depth_func)
+    k.u32(d.depth_stencil.stencil_enable.to_u32())
+    k.u32(d.depth_stencil.stencil_read_mask.to_u32())
+    k.u32(d.depth_stencil.stencil_write_mask.to_u32())
+    k.u32(d.depth_stencil.front_face.stencil_fail_op)
+    k.u32(d.depth_stencil.front_face.stencil_depth_fail_op)
+    k.u32(d.depth_stencil.front_face.stencil_pass_op)
+    k.u32(d.depth_stencil.front_face.stencil_func)
+    k.u32(d.depth_stencil.back_face.stencil_fail_op)
+    k.u32(d.depth_stencil.back_face.stencil_depth_fail_op)
+    k.u32(d.depth_stencil.back_face.stencil_pass_op)
+    k.u32(d.depth_stencil.back_face.stencil_func)
+    k.u64(d.linking.object.handle().bits())
+    k.u64(d.linking.mesh.handle().bits())
+    k.u64(d.linking.fragment.handle().bits())
+    hash_shader_compile_opts(d.compile_opts, mut k)
+    k.finish()
+}
+
+/// Compiled Metal 4 mesh render pipeline owning its retained
+/// `MTLRenderPipelineState`, `MTLDepthStencilState`, and stage `MTLLibrary`
+/// handles (release explicitly via `MeshPipeline.close`).
+pub struct MeshPipeline {
+    pub pso: port_metal4.RenderPipeline
+    pub depth_stencil_state: port_metal4.DepthStencilState
+    pub depth_stencil_desc: port_metal4.DepthStencilDesc
+    pub object_library: Option<port_metal4.Library>
+    pub mesh_library: port_metal4.Library
+    pub ps_library: Option<port_metal4.Library>
+    pub object_entry: Option<str>
+    pub mesh_entry: str
+    pub ps_entry: Option<str>
+    pub raster: RasterState
+    pub blend: BlendState
+    pub topology_type: u32
+    pub sample_count: u32
+    pub rasterization_enabled: bool
+    pub rtv_formats: Vec<u32>
+    pub dsv_format: u32
+    pub dsv_mtl_format: u32
+    pub has_amplification: bool
+    pub object_threads: [u32; 3]
+    pub mesh_threads: [u32; 3]
+    pub payload_memory_length: u32
+    pub object_threadgroup_memory_length: u32
+    pub root_sig_hash: shader_types.Hash128
+    pub slot_plan: SlotPlan
+    pub cache_key: shader_types.Hash128
+}
+
+/// Translate `d.depth_stencil` into a Metal `DepthStencilDesc` (disabled when
+/// `d.dsv_format == 0`).
+pub fn resolve_mesh_depth_stencil(d: MeshPipelineDesc) -> port_metal4.DepthStencilDesc fails { PipelineError } {
+    if d.dsv_format == 0u32 {
+        return depth_stencil_disabled()
+    }
+    translate_depth_stencil(d.depth_stencil)?
+}
+
+priv fn validate_mesh_desc(desc: MeshPipelineDesc) fails { PipelineError } {
+    if desc.mesh.is_empty() {
+        fail .InvalidArgument { message: "mesh pipeline requires a non-empty mesh shader" }
+    }
+    if desc.object_threadgroup_memory_length > 0u32
+        && (desc.object_threadgroup_memory_length % MESH_OBJECT_TG_MEM_ALIGN) != 0u32
+    {
+        fail .InvalidArgument {
+            message: "object_threadgroup_memory_length (${desc.object_threadgroup_memory_length}) must be 16-byte aligned"
+        }
+    }
+    match desc.amplification {
+        .Some(amp) => {
+            if amp.is_empty() {
+                fail .InvalidArgument { message: "mesh pipeline amplification shader is empty" }
+            }
+            if desc.payload_memory_length > MESH_MAX_PAYLOAD_BYTES {
+                fail .InvalidArgument {
+                    message: "payload_memory_length (${desc.payload_memory_length}) exceeds $MESH_MAX_PAYLOAD_BYTES"
+                }
+            }
+            if desc.object_threads is .Some(ot) {
+                validate_mesh_tg_dims("amplification", ot)?
+            }
+            if desc.max_mesh_grid_per_object_tg > MESH_MAX_GRID_PER_OBJECT_TG {
+                fail .InvalidArgument {
+                    message: "max_mesh_grid_per_object_tg (${desc.max_mesh_grid_per_object_tg}) exceeds $MESH_MAX_GRID_PER_OBJECT_TG"
+                }
+            }
+        }
+        .None => {
+            if desc.payload_memory_length != 0u32 {
+                fail .InvalidArgument { message: "payload_memory_length must be 0 without an amplification shader" }
+            }
+            if desc.object_threads.is_some() {
+                fail .InvalidArgument { message: "object_threads must be None without an amplification shader" }
+            }
+        }
+    }
+    if desc.pixel is .Some(ps) && ps.is_empty() {
+        fail .InvalidArgument { message: "mesh pipeline pixel shader is empty" }
+    }
+    validate_mesh_tg_dims("mesh", desc.mesh_threads)?
+    validate_color_count(desc.rtv_formats.len())?
+    for i in 0u64..desc.rtv_formats.len() {
+        let fmt = desc.rtv_formats[i]
+        if fmt != 0u32 && !d3d12_types.is_render_target_format(fmt) {
+            fail .InvalidArgument { message: "mesh pipeline RTV[$i] format $fmt is not a render-target format" }
+        }
+    }
+    if desc.dsv_format != 0u32 && !d3d12_types.format_info(desc.dsv_format).is_depth_stencil() {
+        fail .InvalidArgument { message: "mesh pipeline DSV format ${desc.dsv_format} is not a depth-stencil format" }
+    }
+    let sc = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
+    if !(sc is 1u32 | 2u32 | 4u32 | 8u32) {
+        fail .InvalidArgument { message: "mesh pipeline sample_count ($sc) must be 1, 2, 4, or 8" }
+    }
+    if !(desc.topology_type is d3d12_types.TOPO_TYPE_POINT | d3d12_types.TOPO_TYPE_LINE | d3d12_types.TOPO_TYPE_TRIANGLE) {
+        fail .InvalidArgument { message: "mesh pipeline topology_type (${desc.topology_type}) must be Point, Line, or Triangle" }
+    }
+}
+
+priv fn compile_mesh_stage_src(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    src: ShaderSource,
+    stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+) -> (port_metal4.Library, str, Option<[u32; 3]>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if stage == .Fragment {
+        let cs = compile_shader_stage(
+            dev, compiler, src, .Fragment, root_signature, lower_opts, compile_opts, label,
+        )?
+        return (cs.lib, cs.entry, .None)
+    }
+    match src {
+        .Msl { source, entry } => {
+            let lib = compile_msl_library(
+                compiler, label, source, compile_opts.lang_version, compile_opts.math_mode, compile_opts.round_to_zero,
+            )?
+            (lib, entry.clone(), .None)
+        }
+        .Metallib { bytes, entry } => {
+            let lib = try { port_metal4.Library.from_data(dev, bytes.view_of())? } catch {
+                e => fail err_from_metal(e)
+            }
+            (lib, entry.clone(), .None)
+        }
+        .Dxil { bytes } => {
+            let target = resolve_dxil_target(compile_opts.lang_version)
+            let tr = lower_dxil_stage(
+                bytes.view_of(), stage, root_signature, lower_opts, compile_opts.dxbc_profile, target, compile_opts.round_to_zero,
+            )?
+            let mm = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+            let lib = compile_msl_library(
+                compiler, label, tr.msl, compile_opts.lang_version, mm, compile_opts.round_to_zero,
+            )?
+            (lib, tr.entry_name.clone(), .Some(tr.numthreads))
+        }
+        .Dxbc { bytes } => {
+            if (try dxbc_core.Container.parse(bytes.view_of())) is .Ok(c) {
+                if c.shdr().is_none() && c.shex().is_none() && c.dxil().is_some() {
+                    let target = resolve_dxil_target(compile_opts.lang_version)
+                    let tr = lower_dxil_stage(
+                        bytes.view_of(), stage, root_signature, lower_opts, compile_opts.dxbc_profile, target, compile_opts.round_to_zero,
+                    )?
+                    let mm = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+                    let lib = compile_msl_library(
+                        compiler, label, tr.msl, compile_opts.lang_version, mm, compile_opts.round_to_zero,
+                    )?
+                    return (lib, tr.entry_name.clone(), .Some(tr.numthreads))
+                }
+            }
+            fail .Unsupported { message: "mesh/amplification pipelines require DXIL (SM 6.5+), MSL, or metallib" }
+        }
+    }
+}
+
+/// Compile a `MeshPipeline` via `port_metal4.MeshRenderPipeline.new_v4` with
+/// multi-archive `lookupArchives` and optional per-stage static linking.
+pub fn MeshPipeline.create_v4(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if dev.is_null() || compiler.is_null() {
+        fail .InvalidArgument { message: "null Metal device or compiler" }
+    }
+    validate_mesh_desc(desc)?
+    let blend = translate_blend_state(desc.blend)?
+    let a2c = desc.blend.alpha_to_coverage_enable != 0i32
+    let raster = translate_raster_state(desc.rasterizer, a2c)?
+    let ds_desc = resolve_mesh_depth_stencil(desc)?
+    let dsv_mtl = if desc.dsv_format == 0u32 {
+        port_metal4.PIXEL_FORMAT_INVALID
+    } else {
+        d3d12_types.format_info(desc.dsv_format).mtl
+    }
+    let sample_count = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
+    let active_colors: u64 = 0u64
+    for i in 0u64..desc.rtv_formats.len() {
+        if desc.rtv_formats[i] != 0u32 { active_colors += 1u64 }
+    }
+    let raster_enabled = resolve_rasterization_enabled(
+        desc.pixel.is_some(), active_colors, desc.dsv_format, .None,
+    )
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(desc.rtv_formats.len())
+    for i in 0u64..desc.rtv_formats.len() {
+        let dxgi = desc.rtv_formats[i]
+        let mtl_fmt = if dxgi == 0u32 { port_metal4.PIXEL_FORMAT_INVALID } else { d3d12_types.format_info(dxgi).mtl }
+        let att_idx = if desc.blend.independent_blend_enable != 0i32 { i } else { 0u64 }
+        colors.push(blend.attachments[att_idx].to_color_attachment(mtl_fmt, true))
+    }
+    let (slot_plan, rs_hash): (SlotPlan, shader_types.Hash128) = match desc.root_signature {
+        .Some(rs) => (
+            SlotPlan.from_desc(rs)?,
+            hash_root_signature_desc_opt(desc.root_signature, desc.root_signature_hash),
+        )
+        .None => (SlotPlan.empty(), desc.root_signature_hash)
+    }
+
+    let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
+    let (mesh_lib, mesh_entry, mesh_tg_opt) = compile_mesh_stage_src(
+        dev, compiler, desc.mesh, .Mesh, desc.root_signature,
+        shader_types.CompileOptions.default(), desc.compile_opts, "$base_lbl-ms",
+    )?
+    let obj_lib = port_metal4.Library.null()
+    let obj_entry = ""
+    let obj_tg_opt: Option<[u32; 3]> = .None
+    if desc.amplification is .Some(amp) {
+        match (try compile_mesh_stage_src(
+            dev, compiler, amp, .Amplification, desc.root_signature,
+            shader_types.CompileOptions.default(), desc.compile_opts, "$base_lbl-as",
+        )) {
+            .Ok((ol, oe, otg)) => {
+                obj_lib = ol
+                obj_entry = oe
+                obj_tg_opt = otg
+            }
+            .Err(e) => {
+                port_metal4.release(mesh_lib.handle())
+                fail e
+            }
+        }
+    }
+    let fs_lib = port_metal4.Library.null()
+    let fs_entry = ""
+    if desc.pixel is .Some(ps) {
+        let ps_opts = pixel_compile_options(blend, desc.rtv_formats.view_of())
+        match (try compile_mesh_stage_src(
+            dev, compiler, ps, .Fragment, desc.root_signature,
+            ps_opts, desc.compile_opts, "$base_lbl-ps",
+        )) {
+            .Ok((fl, fe, _)) => {
+                fs_lib = fl
+                fs_entry = fe
+            }
+            .Err(e) => {
+                port_metal4.release(mesh_lib.handle())
+                if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+                fail e
+            }
+        }
+    }
+
+    let mesh_fd = match (try port_metal4.FunctionDescriptor.library(mesh_lib, mesh_entry)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            port_metal4.release(mesh_lib.handle())
+            if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+            if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+            fail err_from_metal(e)
+        }
+    }
+    defer port_metal4.release(mesh_fd.handle())
+    let obj_fd = port_metal4.FunctionDescriptor.null()
+    if !obj_lib.is_null() {
+        obj_fd = match (try port_metal4.FunctionDescriptor.library(obj_lib, obj_entry)) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                port_metal4.release(mesh_lib.handle())
+                port_metal4.release(obj_lib.handle())
+                if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+                fail err_from_metal(e)
+            }
+        }
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+    }
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if !fs_lib.is_null() {
+        fs_fd = match (try port_metal4.FunctionDescriptor.library(fs_lib, fs_entry)) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                port_metal4.release(mesh_lib.handle())
+                if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+                port_metal4.release(fs_lib.handle())
+                fail err_from_metal(e)
+            }
+        }
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+
+    let resolved_mesh_tg = mesh_tg_opt ?? desc.mesh_threads
+    let resolved_obj_tg = obj_tg_opt ?? (desc.object_threads ?? [1u32, 1u32, 1u32])
+    let opts = port_metal4.MeshRenderPipelineOpts.defaults()
+    opts.raster_sample_count = sample_count
+    opts.rasterization_enabled = if raster_enabled { 1u32 } else { 0u32 }
+    opts.alpha_to_coverage = if blend.alpha_to_coverage {
+        port_metal4.ALPHA_TO_COVERAGE_ENABLED
+    } else {
+        port_metal4.ALPHA_TO_COVERAGE_DISABLED
+    }
+    opts.support_icb = if desc.support_icb {
+        port_metal4.ICB_SUPPORT_ENABLED
+    } else {
+        port_metal4.ICB_SUPPORT_DISABLED
+    }
+    opts.payload_memory_length = desc.payload_memory_length
+    opts.max_total_tgs_per_mesh_grid = desc.max_mesh_grid_per_object_tg
+    opts.req_mesh_tg_x = resolved_mesh_tg[0]
+    opts.req_mesh_tg_y = resolved_mesh_tg[1]
+    opts.req_mesh_tg_z = resolved_mesh_tg[2]
+    if !obj_lib.is_null() {
+        opts.req_object_tg_x = resolved_obj_tg[0]
+        opts.req_object_tg_y = resolved_obj_tg[1]
+        opts.req_object_tg_z = resolved_obj_tg[2]
+    }
+    if !desc.linking.object.is_null() { opts.flags |= port_metal4.MESH_PSO_FLAG_SUPPORT_OBJECT_BINARY_LINK }
+    if !desc.linking.mesh.is_null() { opts.flags |= port_metal4.MESH_PSO_FLAG_SUPPORT_MESH_BINARY_LINK }
+    if !desc.linking.fragment.is_null() { opts.flags |= port_metal4.MESH_PSO_FLAG_SUPPORT_FRAGMENT_BINARY_LINK }
+
+    let pso = match (try port_metal4.MeshRenderPipeline.new_v4(
+        compiler, archives, serializer,
+        obj_fd, mesh_fd, fs_fd, desc.linking,
+        colors.view_of(), opts, base_lbl,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            port_metal4.release(mesh_lib.handle())
+            if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+            if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+            fail err_from_metal(e)
+        }
+    }
+    let dss = match dss_opt {
+        .Some(existing) => existing.retain()
+        .None => match (try port_metal4.DepthStencilState.new(dev, ds_desc, "$base_lbl-dss")) {
+            .Ok(st) => st
+            .Err(e) => {
+                port_metal4.release(pso.handle())
+                port_metal4.release(mesh_lib.handle())
+                if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+                if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+                fail err_from_metal(e)
+            }
+        }
+    }
+    MeshPipeline {
+        pso
+        depth_stencil_state: dss
+        depth_stencil_desc: ds_desc
+        object_library: if obj_lib.is_null() { .None } else { .Some(obj_lib) }
+        mesh_library: mesh_lib
+        ps_library: if fs_lib.is_null() { .None } else { .Some(fs_lib) }
+        object_entry: if obj_lib.is_null() { .None } else { .Some(obj_entry) }
+        mesh_entry
+        ps_entry: if fs_lib.is_null() { .None } else { .Some(fs_entry) }
+        raster
+        blend
+        topology_type: desc.topology_type
+        sample_count
+        rasterization_enabled: raster_enabled
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        dsv_mtl_format: dsv_mtl
+        has_amplification: !obj_lib.is_null()
+        object_threads: resolved_obj_tg
+        mesh_threads: resolved_mesh_tg
+        payload_memory_length: desc.payload_memory_length
+        object_threadgroup_memory_length: desc.object_threadgroup_memory_length
+        root_sig_hash: rs_hash
+        slot_plan
+        cache_key: desc.cache_key()
+    }
+}
+
+/// Compile a `MeshPipeline` optionally sharing a cached `DepthStencilState`.
+pub fn MeshPipeline.create_with_dss(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    MeshPipeline.create_v4(
+        dev, compiler, [], port_metal4.PipelineSerializer.null(), dss_opt, desc,
+    )?
+}
+
+/// Compile a `MeshPipeline` using `port_metal4.MeshRenderPipeline.new_v4`.
+pub fn MeshPipeline.create(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    MeshPipeline.create_with_dss(dev, compiler, .None, desc)?
+}
+
+/// Clone `p`, retaining all owned Metal 4 handles.
+pub fn MeshPipeline.clone_retained(p: MeshPipeline) -> MeshPipeline needs { port_metal4.Metal4Ffi } {
+    MeshPipeline {
+        pso: p.pso.retain()
+        depth_stencil_state: p.depth_stencil_state.retain()
+        depth_stencil_desc: p.depth_stencil_desc
+        object_library: match p.object_library {
+            .Some(l) => .Some(l.retain())
+            .None => .None
+        }
+        mesh_library: p.mesh_library.retain()
+        ps_library: match p.ps_library {
+            .Some(l) => .Some(l.retain())
+            .None => .None
+        }
+        object_entry: p.object_entry.clone()
+        mesh_entry: p.mesh_entry.clone()
+        ps_entry: p.ps_entry.clone()
+        raster: p.raster
+        blend: p.blend.clone()
+        topology_type: p.topology_type
+        sample_count: p.sample_count
+        rasterization_enabled: p.rasterization_enabled
+        rtv_formats: p.rtv_formats.clone()
+        dsv_format: p.dsv_format
+        dsv_mtl_format: p.dsv_mtl_format
+        has_amplification: p.has_amplification
+        object_threads: p.object_threads
+        mesh_threads: p.mesh_threads
+        payload_memory_length: p.payload_memory_length
+        object_threadgroup_memory_length: p.object_threadgroup_memory_length
+        root_sig_hash: p.root_sig_hash
+        slot_plan: p.slot_plan.clone()
+        cache_key: p.cache_key
+    }
+}
+
+/// Release all Metal 4 handles owned by `p`.
+pub fn MeshPipeline.close(move p: MeshPipeline) needs { port_metal4.Metal4Ffi } {
+    if p.ps_library is .Some(l) { port_metal4.release(l.handle()) }
+    port_metal4.release(p.mesh_library.handle())
+    if p.object_library is .Some(l) { port_metal4.release(l.handle()) }
+    port_metal4.release(p.depth_stencil_state.handle())
+    port_metal4.release(p.pso.handle())
+}
+
+/// Look up a linked `MTLFunctionHandle` by `name` and `MTLRenderStages` on `p`.
+pub fn MeshPipeline.function_handle_by_name(
+    p: MeshPipeline,
+    name: str,
+    stage: u32,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_name(name, stage)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Look up a linked `MTLFunctionHandle` by `BinaryFunction` and `MTLRenderStages` on `p`.
+pub fn MeshPipeline.function_handle_by_binary(
+    p: MeshPipeline,
+    bfn: port_metal4.BinaryFunction,
+    stage: u32,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_binary(bfn, stage)? } catch { e => fail err_from_metal(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Metal 4 v4 ComputePipeline / GraphicsPipeline constructors & function handles
+// ---------------------------------------------------------------------------
+
+priv fn make_fn_desc(
+    lib: port_metal4.Library,
+    entry: str,
+    specialized_name: str,
+    constants: port_metal4.FunctionConstants,
+) -> port_metal4.FunctionDescriptor needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if !constants.is_null() || !specialized_name.is_empty() {
+        try { port_metal4.FunctionDescriptor.specialized(lib, entry, specialized_name, constants)? } catch {
+            e => fail err_from_metal(e)
+        }
+    } else {
+        try { port_metal4.FunctionDescriptor.library(lib, entry)? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+}
+
+/// Compile a `ComputePipeline` via `port_metal4.ComputePipeline.new_v4` with
+/// multi-archive `lookupArchives`, optional `MTL4StaticLinkingDescriptor`, and
+/// optional `MTLFunctionConstantValues` specialization.
+pub fn ComputePipeline.create_v4(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    static_linking: port_metal4.StaticLinkingDescriptor,
+    constants: port_metal4.FunctionConstants,
+    specialized_name: str,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let prep = prepare_compute(dev, compiler, desc)?
+    let fd = match (try make_fn_desc(prep.stage.lib, prep.stage.entry, specialized_name, constants)) {
+        .Ok(f) => f
+        .Err(e) => {
+            port_metal4.release(prep.stage.lib.handle())
+            fail e
+        }
+    }
+    defer port_metal4.release(fd.handle())
+    let lbl = non_empty_label(desc.label, "d3d12-cs-v4")
+    let pso = match (try port_metal4.ComputePipeline.new_v4(
+        compiler, archives, serializer, fd, static_linking, prep.opts, lbl,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            port_metal4.release(prep.stage.lib.handle())
+            fail err_from_metal(e)
+        }
+    }
+    finalize_compute(prep, pso)
+}
+
+/// Look up a linked `MTLFunctionHandle` by `name` on a `ComputePipeline`.
+pub fn ComputePipeline.function_handle_by_name(
+    p: ComputePipeline,
+    name: str,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_name(name)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Look up a linked `MTLFunctionHandle` by `BinaryFunction` on a `ComputePipeline`.
+pub fn ComputePipeline.function_handle_by_binary(
+    p: ComputePipeline,
+    bfn: port_metal4.BinaryFunction,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_binary(bfn)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v4` with
+/// multi-archive `lookupArchives`, optional per-stage static linking, and
+/// optional shared `MTLFunctionConstantValues`.
+pub fn GraphicsPipeline.create_v4(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    linking: port_metal4.StageLinkingV4,
+    vs_constants: port_metal4.FunctionConstants,
+    fs_constants: port_metal4.FunctionConstants,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let prep = prepare_graphics(dev, compiler, desc)?
+    let vs_fd = match (try make_fn_desc(prep.vs_stage.lib, prep.vs_stage.entry, "", vs_constants)) {
+        .Ok(f) => f
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail e
+        }
+    }
+    defer port_metal4.release(vs_fd.handle())
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if prep.ps_stage is .Some(ps) {
+        fs_fd = match (try make_fn_desc(ps.lib, ps.entry, "", fs_constants)) {
+            .Ok(f) => f
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail e
+            }
+        }
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let layouts_v3: Vec<port_metal4.VertexLayoutDescV3> = Vec.with_capacity(prep.input_layout.layouts.len())
+    for i in 0u64..prep.input_layout.layouts.len() {
+        let l = prep.input_layout.layouts[i]
+        layouts_v3.push(port_metal4.VertexLayoutDescV3.fixed(
+            l.buffer_index, l.stride.to_u64(), l.step_function, l.step_rate,
+        ))
+    }
+    let lbl = non_empty_label(desc.label, "d3d12-gfx-v4")
+    let pso = match (try port_metal4.RenderPipeline.new_v4(
+        compiler, archives, serializer,
+        vs_fd, fs_fd, linking,
+        prep.input_layout.attributes.view_of(),
+        layouts_v3.view_of(),
+        prep.colors.view_of(),
+        prep.opts,
+        lbl,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail err_from_metal(e)
+        }
+    }
+    finalize_graphics(dev, prep, pso, dss_opt, desc)?
+}
+
+/// Look up a linked `MTLFunctionHandle` by `name` and `MTLRenderStages` on a `GraphicsPipeline`.
+pub fn GraphicsPipeline.function_handle_by_name(
+    p: GraphicsPipeline,
+    name: str,
+    stage: u32,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_name(name, stage)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Look up a linked `MTLFunctionHandle` by `BinaryFunction` and `MTLRenderStages` on a `GraphicsPipeline`.
+pub fn GraphicsPipeline.function_handle_by_binary(
+    p: GraphicsPipeline,
+    bfn: port_metal4.BinaryFunction,
+    stage: u32,
+) -> port_metal4.FunctionHandle needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { p.pso.function_handle_by_binary(bfn, stage)? } catch { e => fail err_from_metal(e) }
+}

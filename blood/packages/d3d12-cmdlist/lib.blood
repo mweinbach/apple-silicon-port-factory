@@ -865,6 +865,88 @@ fn RectClearCache.dsv_pipeline(
     (pso, dss, c.arg_table)
 }
 
+priv const INDIRECT_CLAMP_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct ClampParams {
+    uint max_count;
+    uint stride_dwords;
+    uint copy_dwords;
+    uint pad0;
+};
+kernel void clamp_indirect_args(
+    device const uint *count_buf [[buffer(0)]],
+    device const uint *src [[buffer(1)]],
+    device uint *dst [[buffer(2)]],
+    constant ClampParams &p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    uint total = p.max_count * p.copy_dwords;
+    if (tid >= total) { return; }
+    uint cmd_idx = tid / p.copy_dwords;
+    uint dword_idx = tid - cmd_idx * p.copy_dwords;
+    uint active = min(count_buf[0], p.max_count);
+    dst[tid] = (cmd_idx < active) ? src[cmd_idx * p.stride_dwords + dword_idx] : 0u;
+}
+"""
+
+@derive(Copy)
+struct IndirectClampCache {
+    initialized: bool
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    pso: port_metal4.ComputePipeline
+}
+
+fn IndirectClampCache.empty() -> IndirectClampCache {
+    IndirectClampCache {
+        initialized: false
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        pso: port_metal4.ComputePipeline.null()
+    }
+}
+
+fn IndirectClampCache.release(mut c: IndirectClampCache) needs { port_metal4.Metal4Ffi } {
+    if !c.initialized { return }
+    c.initialized = false
+    port_metal4.release(c.pso.handle())
+    port_metal4.release(c.library.handle())
+    port_metal4.release(c.compiler.handle())
+    c.pso = port_metal4.ComputePipeline.null()
+    c.library = port_metal4.Library.null()
+    c.compiler = port_metal4.Compiler.null()
+}
+
+fn IndirectClampCache.pipeline(
+    mut c: IndirectClampCache,
+    mtl: port_metal4.Device,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if c.initialized { return c.pso }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        comp.library_from_source("d3d12-indirect-clamp", INDIRECT_CLAMP_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "clamp_indirect_args", opts, "d3d12-indirect-clamp-pso",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    c.compiler = comp
+    c.library = lib
+    c.pso = pso
+    c.initialized = true
+    pso
+}
+
 // ---------------------------------------------------------------------------
 // CmdRuntime
 // ---------------------------------------------------------------------------
@@ -917,6 +999,7 @@ pub struct CmdRuntime {
     priv clear_cache: ClearPipelineCache
     priv present_cache: PresentBlitCache
     priv rect_clear_cache: RectClearCache
+    priv indirect_clamp_cache: IndirectClampCache
 }
 
 /// Construct an empty `CmdRuntime`.
@@ -935,6 +1018,7 @@ pub fn CmdRuntime.new() -> CmdRuntime {
         clear_cache: ClearPipelineCache.empty()
         present_cache: PresentBlitCache.empty()
         rect_clear_cache: RectClearCache.empty()
+        indirect_clamp_cache: IndirectClampCache.empty()
     }
 }
 
@@ -1145,6 +1229,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     rt.clear_cache.release()
     rt.present_cache.release()
     rt.rect_clear_cache.release()
+    rt.indirect_clamp_cache.release()
     if !rt.scratch_residency.is_null() {
         let keys = rt.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())
