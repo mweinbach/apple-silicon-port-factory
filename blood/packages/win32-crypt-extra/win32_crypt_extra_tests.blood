@@ -1318,3 +1318,70 @@ test "schannel tls clienthello stream sizes errors and lifecycle" {
         }
     }
 }
+
+test "shared crypt32 routes Schannel remote peer cert into external Crypt32State" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let page = alloc_scratch()
+            let st = CryptExtraState.new_shared()
+            let shared_c32 = win32_crypt32.Crypt32State.new()
+            defer {
+                if !shared_c32.is_destroyed() {
+                    shared_c32.destroy()
+                }
+                free_scratch(page)
+            }
+            assert st.uses_shared_crypt32()
+            let qca_a = export_va(SECUR32_DLL, "QueryContextAttributesA") ?? 0u64
+            let qca_w = export_va(SECUR32_DLL, "QueryContextAttributesW") ?? 0u64
+            let free_va = export_va(SECUR32_DLL, "FreeContextBuffer") ?? 0u64
+            assert qca_a != 0u64 && qca_w != 0u64 && free_va != 0u64
+            assert va_needs_crypt32(qca_a)
+            assert va_needs_crypt32(qca_w)
+            assert !va_needs_crypt32(free_va)
+            let tbl_a = init_security_interface_a(mut st)
+            let tbl_w = init_security_interface_w(mut st)
+            assert va_needs_crypt32(guest_read_u64(tbl_a + 8 + 10 * 8) ?? 0u64)
+            assert va_needs_crypt32(guest_read_u64(tbl_w + 8 + 10 * 8) ?? 0u64)
+
+            let inner = st.sspi_ctxs.insert(.Other, SchannelCtxEntry {
+                native_handle: 0u64
+                manual_verify: false
+                established: false
+                shutdown_requested: false
+            })?
+            let ctx_va = page + 0x100
+            let out_va = page + 0x200
+            assert write_sec_handle(ctx_va, HSSPI_CTX_TAG, inner, SCH_CTX_UPPER_MAGIC)
+
+            // Dispatch via `dispatch_name_with_crypt32` / `dispatch_va_with_crypt32`.
+            assert dispatch_name_with_crypt32(
+                mut st,
+                mut shared_c32,
+                SECUR32_DLL,
+                "QueryContextAttributesW",
+                Win64Args.from_regs(ctx_va, SECPKG_ATTR_STREAM_SIZES.to_u64(), out_va, 0, 0),
+            ) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(out_va) == .Some(SCHANNEL_STREAM_HEADER)
+            assert dispatch_va_with_crypt32(
+                mut st,
+                mut shared_c32,
+                qca_a,
+                Win64Args.from_regs(ctx_va, SECPKG_ATTR_REMOTE_CERT_CONTEXT.to_u64(), out_va, 0, 0),
+            ) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+
+            // Remote peer cert installation allocates inside `shared_c32` (not `st.crypt32`) via real Apple Security.framework.
+            assert install_remote_peer_cert_context(mut shared_c32, SAMPLE_X509_DER, out_va) == SEC_E_OK
+            let cert_ctx = guest_read_u64(out_va) ?? 0u64
+            assert cert_ctx != 0u64
+            assert shared_c32.live_cert_count() == 1u64
+            assert st.crypt32.live_cert_count() == 0u64
+            assert win32_crypt32.cert_free_certificate_context(mut shared_c32, cert_ctx) == 1i32
+            assert shared_c32.live_cert_count() == 0u64
+
+            let _ = (try st.sspi_ctxs.close(inner)).is_ok()
+            st.destroy()
+            assert !shared_c32.is_destroyed()
+        }
+    }
+}

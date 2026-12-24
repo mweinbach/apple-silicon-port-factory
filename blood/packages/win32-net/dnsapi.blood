@@ -16,6 +16,7 @@ pub const DNS_TYPE_A: u16 = 1
 pub const DNS_TYPE_CNAME: u16 = 5
 pub const DNS_TYPE_TXT: u16 = 16
 pub const DNS_TYPE_AAAA: u16 = 28
+pub const DNS_TYPE_SRV: u16 = 33
 pub const DNS_TYPE_ANY: u16 = 255
 
 pub const DNS_FREE_FLAT: u32 = 0
@@ -60,6 +61,7 @@ pub const DNS_A_DATA_SIZE: u16 = 4
 pub const DNS_AAAA_DATA_SIZE: u16 = 16
 pub const DNS_PTR_DATA_SIZE: u16 = 8
 pub const DNS_TXT_DATA_SIZE: u16 = 16
+pub const DNS_SRV_DATA_SIZE: u16 = 16
 
 priv const DNS_NODE_ALIGN: u64 = 8
 
@@ -98,6 +100,9 @@ priv struct PlannedNode {
     ttl: u32
     ipv4: [u8; 4]
     ipv6: [u8; 16]
+    srv_priority: u16
+    srv_weight: u16
+    srv_port: u16
 }
 
 priv fn alloc_dns_record_list(
@@ -127,6 +132,9 @@ priv fn alloc_dns_record_list(
         let txt_str_count: u64 = 0
         let ipv4: [u8; 4] = [0u8; 4]
         let ipv6: [u8; 16] = [0u8; 16]
+        let srv_priority: u16 = 0u16
+        let srv_weight: u16 = 0u16
+        let srv_port: u16 = 0u16
 
         match rec.data {
             .A(addr) => {
@@ -144,6 +152,15 @@ priv fn alloc_dns_record_list(
                 w_data_len = DNS_PTR_DATA_SIZE
                 cname_str_idx = .Some(strings.len())
                 strings.push(encode_dns_str(target, charset))
+            }
+            .Srv { target, priority, weight, port } => {
+                w_type = DNS_TYPE_SRV
+                w_data_len = DNS_SRV_DATA_SIZE
+                cname_str_idx = .Some(strings.len())
+                strings.push(encode_dns_str(target, charset))
+                srv_priority = priority
+                srv_weight = weight
+                srv_port = port
             }
             .Txt(items) => {
                 w_type = DNS_TYPE_TXT
@@ -185,6 +202,9 @@ priv fn alloc_dns_record_list(
             ttl: rec.ttl
             ipv4
             ipv6
+            srv_priority
+            srv_weight
+            srv_port
         })
     }
 
@@ -258,6 +278,14 @@ priv fn alloc_dns_record_list(
                     let target_va = base_va + str_offs[ci]
                     port_bytes.write_u64_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA, target_va)?
                 }
+            } else if node.w_type == DNS_TYPE_SRV {
+                if node.cname_str_idx is .Some(ci) {
+                    let target_va = base_va + str_offs[ci]
+                    port_bytes.write_u64_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA, target_va)?
+                }
+                port_bytes.write_u16_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA + 8u64, node.srv_priority)?
+                port_bytes.write_u16_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA + 10u64, node.srv_weight)?
+                port_bytes.write_u16_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA + 12u64, node.srv_port)?
             } else if node.w_type == DNS_TYPE_TXT {
                 port_bytes.write_u32_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_TXT_COUNT, node.txt_str_count.to_u32())?
                 for j in 0u64..node.txt_str_count {

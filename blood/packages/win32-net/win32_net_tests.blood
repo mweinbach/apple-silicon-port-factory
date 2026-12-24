@@ -135,6 +135,15 @@ priv layer MockDnsResolver: DnsResolver {
             })
             return out
         }
+        if eq_ascii_ci(name, "_https._tcp.example.invalid") && record_type == DNS_TYPE_SRV {
+            let out: Vec<DnsRecord> = Vec.new()
+            out.push(DnsRecord {
+                name: "_https._tcp.example.invalid"
+                ttl: 45
+                data: .Srv { target: "svc.example.invalid", priority: 10u16, weight: 20u16, port: 8443u16 }
+            })
+            return out
+        }
         fail .NameError
     }
 }
@@ -1032,5 +1041,88 @@ test "dll registry registration, Win64 stack dispatch, stale handles, and destro
         assert winhttp_open(mut state, 0, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0) == 0
         assert last_err() == ERROR_WINHTTP_SHUTDOWN
         state.destroy()
+    }
+}
+
+test "apple net shim abi version, loopback/offline system transport, and DNS SRV layout" {
+    provide { port_guest_mem.GuestMemSys, NetAppleFfi, HttpTransport.System, DnsResolver.System } {
+        assert NetAppleFfi.abi_version() == NET_APPLE_ABI_VERSION
+        assert NetAppleFfi.http_free(0u64) == NET_FFI_ERR_INVALID
+        let d0: [u8; 4] = [0u8; 4]
+        let d1: [u8; 4] = [0u8; 4]
+        let d2: [u8; 4] = [0u8; 4]
+        assert NetAppleFfi.http_copy(0u64, mut d0, 0u32, mut d1, 0u32, mut d2, 0u32) == NET_FFI_ERR_INVALID
+
+        let bad_req = HttpRequest {
+            method: "GET"
+            url: "file:///etc/passwd"
+            version: "HTTP/1.1"
+            headers: Vec.new()
+            body: Vec.new()
+            timeouts: HttpTimeouts { resolve_ms: 500, connect_ms: 500, send_ms: 500, receive_ms: 500 }
+            secure: false
+            security_flags: 0u32
+            redirect_policy: 0u32
+            disable_redirects: false
+        }
+        match (try HttpTransport.send(bad_req)) {
+            .Err(.InvalidUrl) => ()
+            _ => assert false
+        }
+
+        let local_req = HttpRequest {
+            method: "GET"
+            url: "http://127.0.0.1:1/"
+            version: "HTTP/1.1"
+            headers: Vec.new()
+            body: Vec.new()
+            timeouts: HttpTimeouts { resolve_ms: 500, connect_ms: 500, send_ms: 500, receive_ms: 500 }
+            secure: false
+            security_flags: 0u32
+            redirect_policy: 0u32
+            disable_redirects: true
+        }
+        match (try HttpTransport.send(local_req)) {
+            .Err(.CannotConnect) | .Err(.Timeout) | .Err(.ConnectionError) => ()
+            _ => assert false
+        }
+
+        let v4 = DnsResolver.query("127.0.0.1", DNS_TYPE_A, 0u32)?
+        assert v4.len() >= 1u64
+        assert v4[0].data == .A([127u8, 0u8, 0u8, 1u8])
+        let v6 = DnsResolver.query("::1", DNS_TYPE_AAAA, 0u32)?
+        assert v6.len() >= 1u64
+        assert v6[0].data == .AAAA([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+        match (try DnsResolver.query("", DNS_TYPE_A, 0u32)) {
+            .Err(.InvalidName) => ()
+            _ => assert false
+        }
+        match (try DnsResolver.query("127.0.0.1", 999u16, 0u32)) {
+            .Err(.InvalidType) => ()
+            _ => assert false
+        }
+    }
+
+    // Default transports stay Offline; SRV record serializes Win64 DNS_SRV_DATA at +32/+40/+42/+44.
+    provide { port_guest_mem.GuestMemSys, MockDnsResolver } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+        let state = NetState.new()
+        defer { state.destroy() }
+        let name_va = base + 0x10
+        let out_va = base + 0x100
+        put_w(name_va, "_https._tcp.example.invalid")
+        assert dns_query_w(mut state, name_va, DNS_TYPE_SRV, 0u32, 0u64, out_va, 0u64) == 0u32
+        let rec_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert rec_va != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u16(rec_va + 16) == DNS_TYPE_SRV
+        assert port_guest_mem.GuestMemSys.rd_u16(rec_va + 18) == DNS_SRV_DATA_SIZE
+        let tgt_va = port_guest_mem.GuestMemSys.rd_u64(rec_va + 32)
+        assert get_w(tgt_va)? == "svc.example.invalid"
+        assert port_guest_mem.GuestMemSys.rd_u16(rec_va + 40) == 10u16
+        assert port_guest_mem.GuestMemSys.rd_u16(rec_va + 42) == 20u16
+        assert port_guest_mem.GuestMemSys.rd_u16(rec_va + 44) == 8443u16
+        dns_record_list_free(mut state, rec_va, 1u32)
+        assert state.live_dns_list_count() == 0u64
     }
 }

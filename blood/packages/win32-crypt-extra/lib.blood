@@ -351,12 +351,11 @@ pub struct CryptExtraState {
     priv dpapi_machine_kdf: u64
     priv dpapi_mem_kdf: u64
     priv cancel_retrieval: Option<CancelRetrievalRecord>
+    priv uses_external_crypt32: bool
     priv destroyed: bool
 }
 
-/// Create a fresh, empty `CryptExtraState` (pure; heap pages and ephemeral
-/// DPAPI KDF handles are allocated lazily on first use).
-pub fn CryptExtraState.new() -> CryptExtraState {
+priv fn new_crypt_extra_state(uses_external_crypt32: bool) -> CryptExtraState {
     CryptExtraState {
         bcrypt: win32_bcrypt.BcryptState.new()
         crypt32: win32_crypt32.Crypt32State.new()
@@ -389,8 +388,29 @@ pub fn CryptExtraState.new() -> CryptExtraState {
         dpapi_machine_kdf: 0
         dpapi_mem_kdf: 0
         cancel_retrieval: .None
+        uses_external_crypt32
         destroyed: false
     }
+}
+
+/// Create a fresh, empty `CryptExtraState` (pure; heap pages and ephemeral
+/// DPAPI KDF handles are allocated lazily on first use).
+pub fn CryptExtraState.new() -> CryptExtraState {
+    new_crypt_extra_state(false)
+}
+
+/// Create a fresh `CryptExtraState` intended to share an external caller-owned
+/// `win32_crypt32.Crypt32State` passed via `dispatch_va_with_crypt32` /
+/// `dispatch_with_crypt32` / `schannel_query_context_attributes_with_crypt32`.
+/// The embedded `crypt32` placeholder remains unused and is not destroyed by
+/// `CryptExtraState.destroy()`.
+pub fn CryptExtraState.new_shared() -> CryptExtraState {
+    new_crypt_extra_state(true)
+}
+
+/// Return `true` iff `state` was created with `CryptExtraState.new_shared()`.
+pub fn CryptExtraState.uses_shared_crypt32(state: CryptExtraState) -> bool {
+    state.uses_external_crypt32
 }
 
 /// Return `true` iff `destroy()` has already been called on `state`.
@@ -555,7 +575,9 @@ pub fn CryptExtraState.destroy(
     state.cancel_retrieval = .None
 
     state.bcrypt.destroy()
-    state.crypt32.destroy()
+    if !state.uses_external_crypt32 {
+        state.crypt32.destroy()
+    }
 }
 
 // ---------------------------------------------------------------------------

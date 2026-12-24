@@ -1,17 +1,24 @@
 /// `win32_net`: clean-room MIT/Apache-2.0 WinHTTP (`winhttp.dll`), WinINet
-/// (`wininet.dll`), and DNSAPI (`dnsapi.dll`) HTTP/URL/DNS state machine and
-/// Win64 ABI dispatcher.
+/// (`wininet.dll`), and DNSAPI (`dnsapi.dll`) HTTP, URL, and DNS client state
+/// machine, Win64 ABI dispatcher, and optional Apple OS `NSURLSession` /
+/// `getaddrinfo` / `res_nquery` transport shim.
 ///
-/// Completely pure, deterministic, and zero-network:
-/// - `caps: []`, zero C/Objective-C sources, zero native libraries/frameworks.
-/// - Declares `ffi: Ffi { symbols: [] }` with `allow_ffi: true` on
-///   `port_guest_mem` and `win32_rt_base` (plus pure `port_bytes` and
-///   `win32_abi_core`) so non-root workspace dependents and tests can wire
-///   `port_guest_mem.GuestMemSys` under Blood `0.0.19` while staying
-///   `--emit staticlib`-safe.
-/// - All outbound HTTP and DNS I/O goes through decoupled `HttpTransport` and
-///   `DnsResolver` services whose default `.Offline` layers return honest
-///   Windows failure codes (`12029` and `9003`).
+/// - `caps: []` (zero Blood ambient capabilities; all host network I/O is gated
+///   behind the explicit `NetAppleFfi` extern service and opt-in
+///   `HttpTransport.System` / `DnsResolver.System` layers).
+/// - Default service layers remain `HttpTransport.Offline` (`12029`) and
+///   `DnsResolver.Offline` (`9003`), so offline callers and tests never touch
+///   the network unless they explicitly provide `.System`.
+/// - Zero `std.crypto`, zero `pkg/tls`, zero `Metal`/`objc2` crate imports.
+///   Uses Apple `Foundation` (`NSURLSession` with strict TLS validation ON by
+///   default) and `Security` (`SecTrustEvaluateWithError` for explicit
+///   `SECURITY_FLAG_IGNORE_*` opt-ins) plus POSIX `getaddrinfo` / `libresolv`
+///   via the thin ARC Objective-C bridge `native/net_apple.m`.
+/// - Blood `0.0.20` `Ffi` accepts `common`, `macos`, `linux`, and `windows`
+///   `Link` blocks (no separate `ios` field); `native/net_apple.m` uses only
+///   iOS-17+/macOS-15+ `Foundation`/`Security`/`libresolv` APIs, so all link
+///   entries live in `common: Link` (no macOS-only frameworks) and are
+///   verified against both `macosx` and `iphoneos` SDKs.
 /// - All mutable state lives inside an owned `NetState` (zero new TLS or
 ///   global slots; reuses `win32_rt_base.tls_set_last_error` slot `3` only).
 Package {
@@ -25,5 +32,14 @@ Package {
         Dep { name: "win32_abi_core" }
         Dep { name: "win32_rt_base", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["aspf_net_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/net_apple.m"]
+            c_flags: ["-O2", "-fobjc-arc", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Wno-unused-parameter"]
+            frameworks: ["Foundation", "Security"]
+            libs: ["resolv"]
+        }
+    }
 }

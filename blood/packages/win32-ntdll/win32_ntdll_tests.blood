@@ -634,7 +634,7 @@ test "register exports and dispatch round trip with host call stack args" {
         let stride: u64 = 16
         let n = register_exports_table(mut reg, base_thunk, stride)
         assert n == NTDLL_EXPORT_COUNT.to_u64()
-        assert n == 101
+        assert n == 117
 
         // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
         for i in 0u64..n {
@@ -1973,5 +1973,250 @@ test "vm handle_access_fault page_guard oneshot write_watch sibling emulate and 
         assert get_write_watch(mut state.vm, 0u32, ww, ww_size, addrs_va, count_va, gran_va) == STATUS_INVALID_PARAMETER
 
         restore_tls(tls)
+    }
+}
+
+test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2, Nt parity, and VFS cache" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_ntdll_g2_")?
+        defer { tmp.close_quiet() }
+        let state = NtdllState.with_drive_c(tmp.path())?
+        let scratch = alloc_scratch_page(16_384)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 16_384)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // 1. Direct export of the 5 kernel32<->ntdll peer-fallback symbols + Zw* aliases for every Nt* export.
+        let reg = win32_abi_core.DllRegistry.new()
+        let base_thunk: u64 = 0x0000_0001_8100_0000
+        let stride: u64 = 16
+        assert register_exports_table(mut reg, base_thunk, stride) == NTDLL_EXPORT_COUNT.to_u64()
+        for peer in [
+            "RtlCaptureStackBackTrace",
+            "RtlRestoreContext",
+            "RtlUnwind",
+            "VerSetConditionMask",
+            "__C_specific_handler",
+        ] {
+            let .Some(id) = export_id_by_name(peer) else { assert false; return }
+            assert reg.resolve_name("ntdll.dll", peer)? == .FnPtr(base_thunk + id.to_u64() * stride)
+        }
+        let zw_seen: u64 = 0
+        for i in 0u64..NTDLL_EXPORT_COUNT.to_u64() {
+            let name = NTDLL_EXPORT_NAMES[i]
+            if zw_alias_for_name(name) is .Some(zw) {
+                zw_seen += 1
+                assert export_id_by_name(zw) == .Some(i.to_u32())
+                assert reg.resolve_name("ntdll.dll", zw)? == .FnPtr(base_thunk + i * stride)
+            }
+        }
+        assert zw_seen == ntdll_zw_alias_count()
+        assert zw_seen >= 35
+        assert dispatch_ntdll(mut state, "VerSetConditionMask", Win64Args.from_host_call(0, 0x2, 3, 0, 0))
+            == .Return64(3u64 << 3u64)
+
+        // 2. rtl_restore_context_checked reports Unwind, Consolidate (0x80000029), and Invalid.
+        assert rtl_restore_context_checked(0, 0) == .Invalid
+        let ctx_va = scratch + 0x1000
+        let rec_va = scratch + 0x1800
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.rip = 0x0000_0001_4000_5555u64
+        ctx.gpr[win32_abi_core.RAX] = 0x42u64
+        ctx.gpr[win32_abi_core.RSP] = 0x0000_0000_0020_F000u64
+        ctx.gpr[win32_abi_core.RBP] = 0x0000_0000_0020_F080u64
+        x86_eh.write_context_raw(ctx_va, ctx)?
+        assert rtl_restore_context_checked(ctx_va, 0) == .Unwind(UnwindTarget {
+            rip: ctx.rip
+            rsp: 0x0000_0000_0020_F000u64
+            return_value: 0x42u64
+            target_frame: 0x0000_0000_0020_F080u64
+            context_va: ctx_va
+        })
+        let cons = win32_abi_core.ExceptionRecord.zeroed()
+        cons.code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+        cons.number_parameters = 1u32
+        cons.information[0] = 0x0000_0001_4000_8888u64
+        x86_eh.write_exception_record_raw(rec_va, cons)?
+        assert rtl_restore_context_checked(ctx_va, rec_va) == .Consolidate(RestoreContextConsolidate {
+            context_va: ctx_va
+            exception_record_va: rec_va
+            callback_va: 0x0000_0001_4000_8888u64
+            target_frame: 0x0000_0000_0020_F000u64
+            rip: ctx.rip
+            return_value: 0x42u64
+        })
+        assert dispatch_ntdll(mut state, "RtlRestoreContext", Win64Args.from_host_call(ctx_va, rec_va, 0, 0, 0))
+            == .Unimplemented
+
+        // 3. NtDuplicateObject for -1 and -2 (DUPLICATE_CLOSE_SOURCE is a no-op on pseudo-handles).
+        let out_p = scratch + 0x10
+        let out_t = scratch + 0x18
+        assert nt_duplicate_object(
+            mut state, CURRENT_PROCESS_HANDLE, CURRENT_PROCESS_HANDLE, CURRENT_PROCESS_HANDLE,
+            out_p, 0, 0, DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS,
+        ) == STATUS_SUCCESS
+        let dup_proc = guest_read_u64(out_p) ?? 0
+        assert dup_proc != 0 && dup_proc != CURRENT_PROCESS_HANDLE
+        assert is_current_process_handle(state, dup_proc)
+        assert nt_duplicate_object(
+            mut state, dup_proc, CURRENT_THREAD_HANDLE, dup_proc,
+            out_t, 0, 0, DUPLICATE_CLOSE_SOURCE,
+        ) == STATUS_SUCCESS
+        let dup_thr = guest_read_u64(out_t) ?? 0
+        assert dup_thr != 0 && dup_thr != CURRENT_THREAD_HANDLE
+        assert dispatch_ntdll(mut state, "ZwClose", Win64Args.from_host_call(dup_thr, 0, 0, 0, 0)) == .Return(0u32)
+        assert dispatch_ntdll(mut state, "ZwClose", Win64Args.from_host_call(dup_thr, 0, 0, 0, 0))
+            == .Return(status_to_u32(STATUS_INVALID_HANDLE))
+        assert nt_close(mut state, dup_proc) == STATUS_SUCCESS
+        assert !is_current_process_handle(state, dup_proc)
+
+        // 4. New Nt* syscall parity (LUID, OpenProcess, OpenProcessToken, GetCurrentProcessorNumber, SetInfo*).
+        let luid_va = scratch + 0x20
+        assert nt_allocate_locally_unique_id(mut state, luid_va) == STATUS_SUCCESS
+        let l1 = guest_read_u64(luid_va) ?? 0
+        assert dispatch_ntdll(mut state, "ZwAllocateLocallyUniqueId", Win64Args.from_host_call(luid_va, 0, 0, 0, 0))
+            == .Return(0u32)
+        let l2 = guest_read_u64(luid_va) ?? 0
+        assert l1 >= 0x1000 && l2 == l1 + 1
+
+        let cid_va = scratch + 0x30
+        let _ = guest_write_u64(cid_va, 9999u64)
+        let _ = guest_write_u64(cid_va + 8, 0u64)
+        assert nt_open_process(mut state, out_p, 0, 0, cid_va) == STATUS_INVALID_CID
+        let _ = guest_write_u64(cid_va, state.config.pid.to_u64())
+        assert nt_open_process(mut state, out_p, 0, 0, cid_va) == STATUS_SUCCESS
+        let opened_p = guest_read_u64(out_p) ?? 0
+        let tok_va = scratch + 0x40
+        assert nt_open_process_token(state, opened_p, 0, tok_va) == STATUS_SUCCESS
+        assert (guest_read_u64(tok_va) ?? 0) == CURRENT_PROCESS_TOKEN
+        assert nt_get_current_processor_number() == 0u32
+
+        let val32_va = scratch + 0x48
+        let _ = guest_write_u32(val32_va, 1u32)
+        assert nt_set_information_thread(state, CURRENT_THREAD_HANDLE, THREAD_PRIORITY_CLASS, val32_va, 4u32)
+            == STATUS_SUCCESS
+        assert nt_set_information_thread(state, CURRENT_THREAD_HANDLE, 999u32, val32_va, 4u32)
+            == STATUS_INVALID_INFO_CLASS
+        assert nt_set_information_process(mut state, opened_p, PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS, val32_va, 4u32)
+            == STATUS_SUCCESS
+        assert nt_set_information_process(mut state, opened_p, 999u32, val32_va, 4u32)
+            == STATUS_INVALID_INFO_CLASS
+        assert nt_close(mut state, opened_p) == STATUS_SUCCESS
+
+        // 5. NtCreateSection / NtMapViewOfSection / NtUnmapViewOfSection (anonymous + duplicate refcount).
+        let sec_h_va = scratch + 0x50
+        let max_sz_va = scratch + 0x58
+        let view_base_va = scratch + 0x60
+        let view_sz_va = scratch + 0x68
+        let _ = guest_write_u64(max_sz_va, 4096u64)
+        assert nt_create_section(
+            mut state, sec_h_va, 0, 0, max_sz_va, PAGE_READWRITE, SEC_COMMIT, 0,
+        ) == STATUS_SUCCESS
+        let sec_h = guest_read_u64(sec_h_va) ?? 0
+        assert sec_h != 0
+        let sec_dup_va = scratch + 0x70
+        assert nt_duplicate_object(
+            mut state, CURRENT_PROCESS_HANDLE, sec_h, CURRENT_PROCESS_HANDLE, sec_dup_va, 0, 0, DUPLICATE_SAME_ACCESS,
+        ) == STATUS_SUCCESS
+        let sec_dup = guest_read_u64(sec_dup_va) ?? 0
+        let _ = guest_write_u64(view_base_va, 0u64)
+        let _ = guest_write_u64(view_sz_va, 0u64)
+        assert nt_map_view_of_section(
+            mut state, sec_dup, CURRENT_PROCESS_HANDLE, view_base_va, 0, 0, 0, view_sz_va, 1, 0, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let mapped_va = guest_read_u64(view_base_va) ?? 0
+        assert mapped_va != 0 && (guest_read_u64(view_sz_va) ?? 0) == 4096u64
+        assert guest_write_u32(mapped_va + 3, 0x1122_3344u32)
+        assert guest_read_u32(mapped_va + 3) == .Some(0x1122_3344u32)
+        assert nt_close(mut state, sec_h) == STATUS_SUCCESS
+        assert nt_unmap_view_of_section(mut state, CURRENT_PROCESS_HANDLE, mapped_va) == STATUS_SUCCESS
+        assert nt_unmap_view_of_section(mut state, CURRENT_PROCESS_HANDLE, mapped_va) == STATUS_NOT_MAPPED_VIEW
+        assert nt_close(mut state, sec_dup) == STATUS_SUCCESS
+
+        // 6. VFS cache population + invalidation across NtCreateFile (create & FILE_DELETE_ON_CLOSE),
+        //    NtQueryDirectoryFile, and NtDeleteFile.
+        let dir_host = std.path.join(tmp.path(), "SubDir")
+        std.sys.Fs.create_dir_mode(dir_host, 0o755)?
+        let oa_va = scratch + 0x100
+        let us_va = scratch + 0x140
+        let str_va = scratch + 0x180
+        let iosb_va = scratch + 0x300
+        let fh_va = scratch + 0x320
+
+        // Query nonexistent file with case-insensitive lookup -> populates cache for root/SubDir.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\subdir\\Alpha.txt")
+        assert nt_create_file(
+            mut state, fh_va, 0xC000_0000u32, oa_va, iosb_va, 0, 0x80u32, 0x7u32,
+            FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_OBJECT_NAME_NOT_FOUND
+        assert state.vfs.dir_cache_len() > 0u64
+
+        // Create file -> succeeds and invalidates dir cache so different-case open immediately finds it.
+        assert nt_create_file(
+            mut state, fh_va, 0xC000_0000u32, oa_va, iosb_va, 0, 0x80u32, 0x7u32,
+            FILE_CREATE, FILE_NON_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u64(iosb_va + 8) ?? 0) == FILE_CREATED
+        let fh = guest_read_u64(fh_va) ?? 0
+        assert nt_close(mut state, fh) == STATUS_SUCCESS
+
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\SUBDIR\\ALPHA.TXT")
+        assert nt_create_file(
+            mut state, fh_va, 0x8000_0000u32, oa_va, iosb_va, 0, 0x80u32, 0x7u32,
+            FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_SUCCESS
+        assert nt_close(mut state, guest_read_u64(fh_va) ?? 0) == STATUS_SUCCESS
+        assert state.vfs.dir_cache_len() > 0u64
+
+        // NtQueryDirectoryFile lists Alpha.txt then returns STATUS_NO_MORE_FILES.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\subdir")
+        assert nt_create_file(
+            mut state, fh_va, 0x8000_0000u32, oa_va, iosb_va, 0, 0x10u32, 0x7u32,
+            FILE_OPEN, FILE_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_SUCCESS
+        let dh = guest_read_u64(fh_va) ?? 0
+        let qbuf = scratch + 0x2000
+        assert nt_query_directory_file(
+            mut state, dh, 0, 0, 0, iosb_va, qbuf, 512u32, 999u32, 1u8, 0, 1u8,
+        ) == STATUS_INVALID_INFO_CLASS
+        assert nt_query_directory_file(
+            mut state, dh, 0, 0, 0, iosb_va, qbuf, 512u32, FILE_NAMES_INFORMATION_CLASS, 1u8, 0, 1u8,
+        ) == STATUS_SUCCESS
+        assert (guest_read_u32(qbuf + 8) ?? 0) == 18u32
+        assert nt_query_directory_file(
+            mut state, dh, 0, 0, 0, iosb_va, qbuf, 512u32, FILE_NAMES_INFORMATION_CLASS, 1u8, 0, 0u8,
+        ) == STATUS_NO_MORE_FILES
+        assert nt_close(mut state, dh) == STATUS_SUCCESS
+
+        // NtDeleteFile deletes and invalidates dir cache; reopening fails with NOT_FOUND.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\subdir\\alpha.txt")
+        assert nt_delete_file(mut state, oa_va) == STATUS_SUCCESS
+        assert nt_create_file(
+            mut state, fh_va, 0x8000_0000u32, oa_va, iosb_va, 0, 0x80u32, 0x7u32,
+            FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0, 0,
+        ) == STATUS_OBJECT_NAME_NOT_FOUND
+
+        // FILE_DELETE_ON_CLOSE removes file on NtClose and invalidates cache.
+        write_test_object_attrs(oa_va, us_va, str_va, 0, OBJ_CASE_INSENSITIVE, "\\??\\C:\\subdir\\ephem.bin")
+        assert nt_create_file(
+            mut state, fh_va, 0xC000_0000u32, oa_va, iosb_va, 0, 0x80u32, 0x7u32,
+            FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE, 0, 0,
+        ) == STATUS_SUCCESS
+        let eh = guest_read_u64(fh_va) ?? 0
+        assert nt_close(mut state, eh) == STATUS_SUCCESS
+        assert !std.sys.Fs.exists(std.path.join(dir_host, "ephem.bin"))?
     }
 }

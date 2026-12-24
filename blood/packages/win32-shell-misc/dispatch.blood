@@ -2,14 +2,12 @@
 /// - `comctl32.dll` (19 exports: 18 named + 12 dual ordinals + 1 ordinal-only #414)
 /// - `shcore.dll`   (21 named exports)
 /// - `userenv.dll`  (15 named exports; intentionally omits `RegOpenKeyExW`)
-/// - `uxtheme.dll`  (16 `FnPtr` exports: 12 named + dual ordinal #61 +
-///                   4 ordinal-only dark-mode #132/#133/#135/#136, plus
-///                   1 ordinal-only `WineStub` at #17)
+/// - `uxtheme.dll`  (17 `FnPtr` exports: 12 named + dual ordinal #61 +
+///                   5 ordinal-only #17/#132/#133/#135/#136)
 /// - `dwmapi.dll`   (8 named exports)
 /// - `iphlpapi.dll` (14 named exports)
 /// - `psapi.dll`    (14 named exports)
-/// Total: `107` unique dispatched `FnPtr` exports (`0..107`) plus `1`
-/// ordinal-only `WineStub` (`uxtheme.dll!#17`).
+/// Total: `108` unique dispatched `FnPtr` exports (`0..108`).
 ///
 /// # Win64 `x86_interp.HostCall` stack-argument convention
 /// Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9`. Because
@@ -26,13 +24,13 @@ pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 pub const COMCTL32_EXPORT_COUNT: u64 = 19
 pub const SHCORE_EXPORT_COUNT: u64 = 21
 pub const USERENV_EXPORT_COUNT: u64 = 15
-pub const UXTHEME_EXPORT_COUNT: u64 = 16
+pub const UXTHEME_EXPORT_COUNT: u64 = 17
 pub const DWMAPI_EXPORT_COUNT: u64 = 8
 pub const IPHLPAPI_EXPORT_COUNT: u64 = 14
 pub const PSAPI_EXPORT_COUNT: u64 = 14
 
-/// Total unique dispatched `FnPtr` export IDs (`0..107`).
-pub const TOTAL_EXPORT_COUNT: u64 = 107
+/// Total unique dispatched `FnPtr` export IDs (`0..108`).
+pub const TOTAL_EXPORT_COUNT: u64 = 108
 
 /// Exclusive upper bound of the default public export dispatch range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
@@ -58,6 +56,8 @@ pub const ORD_DEF_SUBCLASS_PROC: u16 = 413
 pub const ORD_MIRROR_ICON: u16 = 414
 
 pub const ORD_UXTHEME_NONAME_17: u16 = 17
+/// Ordinal-only `uxtheme.dll` export `OpenThemeFileFromData` (alias of `ORD_UXTHEME_NONAME_17`).
+pub const ORD_OPEN_THEME_FILE_FROM_DATA: u16 = 17
 pub const ORD_OPEN_THEME_DATA_EX: u16 = 61
 pub const ORD_SHOULD_APPS_USE_DARK_MODE: u16 = 132
 pub const ORD_ALLOW_DARK_MODE_FOR_WINDOW: u16 = 133
@@ -185,6 +185,8 @@ pub const EXP_GET_PROCESS_IMAGE_FILE_NAME_W: u32 = 103
 pub const EXP_QUERY_WORKING_SET_EX: u32 = 104
 pub const EXP_EMPTY_WORKING_SET: u32 = 105
 pub const EXP_GET_PERFORMANCE_INFO: u32 = 106
+// uxtheme.dll additive ordinal-only export (107)
+pub const EXP_OPEN_THEME_FILE_FROM_DATA: u32 = 107
 
 /// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
 @derive(Copy, Eq, Show)
@@ -194,11 +196,11 @@ pub enum RegisterError {
     AddressOverflow
 }
 
-/// Exact export symbol names indexed by `EXP_*` (`0..107`).
-/// Note: `MirrorIcon` (#414) and `uxtheme` #132/#133/#135/#136 are registered
+/// Exact export symbol names indexed by `EXP_*` (`0..108`).
+/// Note: `MirrorIcon` (#414) and `uxtheme` #17/#132/#133/#135/#136 are registered
 /// in `DllRegistry` **by ordinal only**, matching the real Windows PE32+
 /// export tables.
-pub const EXPORT_NAMES: [str; 107] = [
+pub const EXPORT_NAMES: [str; 108] = [
     // comctl32.dll (0..19)
     "InitCommonControls"
     "InitCommonControlsEx"
@@ -313,6 +315,8 @@ pub const EXPORT_NAMES: [str; 107] = [
     "QueryWorkingSetEx"
     "EmptyWorkingSet"
     "GetPerformanceInfo"
+    // uxtheme.dll (ordinal-only #17)
+    "OpenThemeFileFromData"
 ]
 
 /// Return the canonical DLL name owning export `id`, or `.None` if out of range.
@@ -324,6 +328,7 @@ pub fn dll_for_export_id(id: u32) -> Option<str> {
     if id < 79u32 { return .Some(DLL_DWMAPI) }
     if id < 93u32 { return .Some(DLL_IPHLPAPI) }
     if id < 107u32 { return .Some(DLL_PSAPI) }
+    if id == EXP_OPEN_THEME_FILE_FROM_DATA { return .Some(DLL_UXTHEME) }
     .None
 }
 
@@ -348,6 +353,7 @@ pub fn ordinal_for_export_id(id: u32) -> Option<u16> {
         EXP_ALLOW_DARK_MODE_FOR_WINDOW => .Some(ORD_ALLOW_DARK_MODE_FOR_WINDOW)
         EXP_SET_PREFERRED_APP_MODE => .Some(ORD_SET_PREFERRED_APP_MODE)
         EXP_FLUSH_MENU_THEMES => .Some(ORD_FLUSH_MENU_THEMES)
+        EXP_OPEN_THEME_FILE_FROM_DATA => .Some(ORD_OPEN_THEME_FILE_FROM_DATA)
         _ => .None
     }
 }
@@ -355,6 +361,7 @@ pub fn ordinal_for_export_id(id: u32) -> Option<u16> {
 /// True iff `id` is exported by ordinal only (no PE32+ name entry).
 pub fn is_ordinal_only_export(id: u32) -> bool {
     id == EXP_MIRROR_ICON
+        || id == EXP_OPEN_THEME_FILE_FROM_DATA
         || id == EXP_SHOULD_APPS_USE_DARK_MODE
         || id == EXP_ALLOW_DARK_MODE_FOR_WINDOW
         || id == EXP_SET_PREFERRED_APP_MODE
@@ -394,6 +401,7 @@ pub fn export_id_by_ordinal(dll: str, ordinal: u16) -> Option<u32> {
     }
     if norm == "uxtheme" || norm == DLL_UXTHEME {
         return match ordinal {
+            ORD_OPEN_THEME_FILE_FROM_DATA => .Some(EXP_OPEN_THEME_FILE_FROM_DATA)
             ORD_OPEN_THEME_DATA_EX => .Some(EXP_OPEN_THEME_DATA_EX)
             ORD_SHOULD_APPS_USE_DARK_MODE => .Some(EXP_SHOULD_APPS_USE_DARK_MODE)
             ORD_ALLOW_DARK_MODE_FOR_WINDOW => .Some(EXP_ALLOW_DARK_MODE_FOR_WINDOW)
@@ -427,8 +435,8 @@ pub fn export_token(id: u32) -> u64 {
 }
 
 /// Register all exports across all 7 DLLs into `reg` at `base + id * stride`
-/// (plus the ordinal-only noname stub `uxtheme.dll!#17`). Validates the thunk
-/// address range atomically before mutating `reg`.
+/// (including ordinal-only `uxtheme.dll!#17` `OpenThemeFileFromData`).
+/// Validates the thunk address range atomically before mutating `reg`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
@@ -451,16 +459,6 @@ pub fn register_exports_at(
             reg.register_export(dll, .Ordinal(ord), .FnPtr(fn_va))
         }
     }
-    // Noname ordinal 17 on `uxtheme.dll`: reachable only by ordinal, never by name.
-    reg.register_export(
-        DLL_UXTHEME,
-        .Ordinal(ORD_UXTHEME_NONAME_17),
-        .WineStub {
-            module: DLL_UXTHEME.clone()
-            key: .Ordinal(ORD_UXTHEME_NONAME_17)
-            syscall: false
-        },
-    )
 }
 
 /// Register all exports using the default `DISPATCH_BASE` and `DISPATCH_STRIDE`.
@@ -733,6 +731,9 @@ pub fn dispatch_shell_misc_id(
             .Some(open_theme_data_for_dpi(mut state, a.rcx, a.rdx, low_u32(a.r8)))
         }
         EXP_CLOSE_THEME_DATA => .Some(i32_to_rax(close_theme_data(mut state, a.rcx)))
+        EXP_OPEN_THEME_FILE_FROM_DATA => {
+            .Some(i32_to_rax(open_theme_file_from_data(state, a.rcx, a.rdx)))
+        }
         EXP_IS_COMPOSITION_ACTIVE => .Some(i32_to_rax(is_composition_active(state)))
         EXP_SHOULD_APPS_USE_DARK_MODE => .Some(should_apps_use_dark_mode(state).to_u64())
         EXP_ALLOW_DARK_MODE_FOR_WINDOW => {

@@ -220,6 +220,38 @@ pub fn close_theme_data(mut state: ShellMiscState, h_theme: u64) -> i32 {
     }
 }
 
+/// `OpenThemeFileFromData(HTHEME hTheme, PVOID *phThemeFile) -> HRESULT`
+/// (`uxtheme.dll` ordinal `17`, exported by ordinal only).
+///
+/// Validates `phThemeFile` (returning `E_POINTER` when null/overflowing and
+/// zeroing the unaligned output slot first) and verifies `hTheme` is a live
+/// `'X'`-tagged `HTHEME` handle (returning `E_HANDLE` otherwise). Because
+/// `.msstyles` `HTHEMEFILE` containers are not yet implemented, returns
+/// `E_NOTIMPL` honestly for live synthetic `HTHEME` handles without fabricating
+/// an uncloseable theme-file handle.
+pub fn open_theme_file_from_data(
+    state: ShellMiscState,
+    h_theme: u64,
+    ph_theme_file_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_theme_file_va == 0 || !checked_va_span(ph_theme_file_va, 8) {
+        return E_POINTER
+    }
+    if !guest_write_u64(ph_theme_file_va, 0u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_HANDLE
+    }
+    let .Some(raw) = untag_handle(h_theme, THEME_HANDLE_TAG) else {
+        return E_HANDLE
+    }
+    if state.theme_handles.get(raw).is_none() {
+        return E_HANDLE
+    }
+    E_NOTIMPL
+}
+
 /// `IsCompositionActive() -> BOOL`.
 pub fn is_composition_active(state: ShellMiscState) -> i32 {
     if state.composition_enabled { WIN32_TRUE } else { WIN32_FALSE }

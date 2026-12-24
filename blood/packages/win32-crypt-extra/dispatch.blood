@@ -768,3 +768,71 @@ pub fn dispatch_name(
     let .Some(va) = export_va(dll, name) else { return .None }
     dispatch_va(mut state, va, args)
 }
+
+/// Return `true` iff `va` maps to `QueryContextAttributes{A,W}` (either the
+/// direct export slot `141`/`142` or `SecurityFunctionTable{A,W}` slot `10`),
+/// the only entrypoints that allocate into a shared `win32_crypt32.Crypt32State`.
+pub fn va_needs_crypt32(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT) is .Some(idx) {
+        return idx == 141u64 || idx == 142u64
+    }
+    if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        return s == 10u64
+    }
+    if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+        return s == 10u64
+    }
+    false
+}
+
+/// Dispatch `va` like `dispatch_va`, routing Schannel `QueryContextAttributes{A,W}`
+/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT` allocations into the caller-owned `crypt32`
+/// state instead of `state.crypt32`.
+pub fn dispatch_va_with_crypt32(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    if va_needs_crypt32(va) {
+        return .Some(status_to_rax(schannel_query_context_attributes_with_crypt32(
+            state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8,
+        )))
+    }
+    dispatch_va(mut state, va, args)
+}
+
+/// Convenience alias of `dispatch_va_with_crypt32`.
+pub fn dispatch_with_crypt32(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    dispatch_va_with_crypt32(mut state, mut crypt32, va, args)
+}
+
+/// Dispatch `va` from a `win32_abi_core.Context` using a shared `Crypt32State`.
+pub fn dispatch_context_with_crypt32(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    dispatch_va_with_crypt32(mut state, mut crypt32, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch `(dll, exact_symbol_name)` using a shared `Crypt32State`.
+pub fn dispatch_name_with_crypt32(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    let .Some(va) = export_va(dll, name) else { return .None }
+    dispatch_va_with_crypt32(mut state, mut crypt32, va, args)
+}

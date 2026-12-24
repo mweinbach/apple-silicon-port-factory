@@ -32,6 +32,8 @@ pub struct EhScratch {
     priv static_cache: Map<StaticRfKey, u64>
     priv unwind_buf: u64
     priv unwind_depth: u64
+    priv exc_ptrs_buf: u64
+    priv exc_ptrs_depth: u64
 }
 
 pub fn EhScratch.new() -> EhScratch {
@@ -41,6 +43,8 @@ pub fn EhScratch.new() -> EhScratch {
         static_cache: Map.new()
         unwind_buf: 0
         unwind_depth: 0
+        exc_ptrs_buf: 0
+        exc_ptrs_depth: 0
     }
 }
 
@@ -119,6 +123,27 @@ priv fn eh_pop_unwind_buf(mut s: EhScratch) {
     }
 }
 
+priv fn eh_push_exc_ptrs(mut s: EhScratch) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if s.exc_ptrs_depth >= EH_MAX_UNWIND_DEPTH {
+        return .None
+    }
+    if s.exc_ptrs_buf == 0 {
+        let .Some(va) = s.alloc_bytes(16 * EH_MAX_UNWIND_DEPTH, 8) else {
+            return .None
+        }
+        s.exc_ptrs_buf = va
+    }
+    let va = s.exc_ptrs_buf + s.exc_ptrs_depth * 16
+    s.exc_ptrs_depth += 1
+    .Some(va)
+}
+
+priv fn eh_pop_exc_ptrs(mut s: EhScratch) {
+    if s.exc_ptrs_depth > 0 {
+        s.exc_ptrs_depth -= 1
+    }
+}
+
 /// Unmap all scratch slabs. Safe to call more than once.
 pub fn EhScratch.destroy(mut s: EhScratch) needs { port_guest_mem.GuestMemSys } {
     for slab in s.slabs {
@@ -129,6 +154,8 @@ pub fn EhScratch.destroy(mut s: EhScratch) needs { port_guest_mem.GuestMemSys } 
     s.cursor = 0
     s.unwind_buf = 0
     s.unwind_depth = 0
+    s.exc_ptrs_buf = 0
+    s.exc_ptrs_depth = 0
 }
 
 /// `RtlCaptureContext(ContextRecord)`.
@@ -463,4 +490,186 @@ pub fn rtl_delete_growable_function_table(
     dynamic_table: u64,
 ) {
     let _ = state.fn_tables.delete_growable_function_table(dynamic_table)
+}
+
+/// Payload reported by `rtl_restore_context_checked` when `ExceptionRecord`
+/// requests `STATUS_UNWIND_CONSOLIDATE` (`0x8000_0029`, 48 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct RestoreContextConsolidate {
+    pub context_va: u64 = 0
+    pub exception_record_va: u64 = 0
+    pub callback_va: u64 = 0
+    pub target_frame: u64 = 0
+    pub rip: u64 = 0
+    pub return_value: u64 = 0
+}
+
+/// Additive outcome returned by `rtl_restore_context_checked` so embedding
+/// runners can invoke `runner_rtl_unwind_ex` on `STATUS_UNWIND_CONSOLIDATE`
+/// without altering `NtdllCallOutcome` / `K32CallOutcome` exhaustive matches.
+@derive(Copy, Eq, Show)
+pub enum RestoreContextOutcome {
+    /// Direct non-consolidating restore carrying `UnwindTarget`.
+    Unwind(UnwindTarget)
+    /// `STATUS_UNWIND_CONSOLIDATE` (`0x8000_0029`) with a non-null callback in
+    /// `ExceptionInformation[0]`.
+    Consolidate(RestoreContextConsolidate)
+    /// Null or unreadable `ContextRecord` / `ExceptionRecord`.
+    Invalid
+}
+
+/// Inspect `ContextRecord` and optional `ExceptionRecord` for `RtlRestoreContext`.
+/// Distinguishes direct restores, `STATUS_UNWIND_CONSOLIDATE` (`0x8000_0029`),
+/// and invalid/null pointers.
+pub fn rtl_restore_context_checked(
+    ctx_va: u64,
+    exc_rec_va: u64,
+) -> RestoreContextOutcome needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 {
+        return .Invalid
+    }
+    let .Ok(ctx) = (try x86_eh.read_context_raw(ctx_va)) else {
+        return .Invalid
+    }
+    if exc_rec_va != 0 {
+        let .Ok(exc) = (try x86_eh.read_exception_record_raw(exc_rec_va)) else {
+            return .Invalid
+        }
+        let consolidate_code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+        if exc.code == consolidate_code && exc.number_parameters >= 1u32 && exc.information[0] != 0u64 {
+            return .Consolidate(RestoreContextConsolidate {
+                context_va: ctx_va
+                exception_record_va: exc_rec_va
+                callback_va: exc.information[0]
+                target_frame: ctx.gpr[win32_abi_core.RSP]
+                rip: ctx.rip
+                return_value: ctx.gpr[win32_abi_core.RAX]
+            })
+        }
+    }
+    .Unwind(UnwindTarget {
+        rip: ctx.rip
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        return_value: ctx.gpr[win32_abi_core.RAX]
+        target_frame: ctx.gpr[win32_abi_core.RBP]
+        context_va: ctx_va
+    })
+}
+
+/// `RtlRestoreContext(ContextRecord, ExceptionRecord)`.
+/// Returns `.Unwind` for direct restores and `.Unimplemented` when
+/// `STATUS_UNWIND_CONSOLIDATE` requires runner-level bridge execution outside
+/// `NtdllState` locks (call `rtl_restore_context_checked` to inspect).
+pub fn rtl_restore_context(
+    ctx_va: u64,
+    exc_rec_va: u64,
+) -> NtdllCallOutcome needs { port_guest_mem.GuestMemSys } {
+    match rtl_restore_context_checked(ctx_va, exc_rec_va) {
+        .Unwind(target) => .Unwind(target)
+        .Consolidate(_) | .Invalid => .Unimplemented
+    }
+}
+
+/// `RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue)`.
+/// Delegates to `RtlUnwindEx` with null `OriginalContext` and `HistoryTable`.
+pub fn rtl_unwind(
+    mut state: NtdllState,
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec_va: u64,
+    return_value: u64,
+) -> NtdllCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    rtl_unwind_ex(mut state, target_frame, target_ip, exc_rec_va, return_value, 0u64, 0u64)
+}
+
+/// `RtlCaptureStackBackTrace(FramesToSkip, FramesToCapture, BackTrace, BackTraceHash)`.
+/// Matches `kernel32!RtlCaptureStackBackTrace`, returning `0` frames captured.
+pub fn rtl_capture_stack_back_trace(
+    _frames_to_skip: u32,
+    _frames_to_capture: u32,
+    _backtrace_va: u64,
+    _hash_va: u64,
+) -> u32 {
+    0u32
+}
+
+/// Win64 C-SEH `__C_specific_handler(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext)`.
+/// Delegates `SCOPE_TABLE` parsing, `__finally` collection, and filter dispatch
+/// to `x86_eh`, returning `.Unwind` via `rtl_unwind_ex` when an `__except`
+/// handler claims the exception.
+pub fn c_specific_handler(
+    mut state: NtdllState,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> NtdllCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let cont_search = win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP
+    if exc_rec_va == 0 || disp_ctx_va == 0 {
+        return .Return(cont_search)
+    }
+    let .Ok(exc) = (try x86_eh.read_exception_record_raw(exc_rec_va)) else {
+        return .Return(cont_search)
+    }
+    let .Ok(dc) = (try x86_eh.read_dispatcher_context_raw(disp_ctx_va)) else {
+        return .Return(cont_search)
+    }
+    if dc.handler_data == 0 {
+        return .Return(cont_search)
+    }
+    let .Ok(table) = (try x86_eh.parse_scope_table_raw(dc.handler_data)) else {
+        return .Return(cont_search)
+    }
+    let .Ok(rel_pc) = (try x86_eh.rel_pc_for_frame(dc.control_pc, dc.image_base, false)) else {
+        return .Return(cont_search)
+    }
+    if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
+        let target_rva: Option<u32> = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32
+            && dc.target_ip >= dc.image_base
+        {
+            (try x86_eh.rel_pc_for_frame(dc.target_ip, dc.image_base, false)).ok()
+        } else {
+            .None
+        }
+        let .Ok(steps) = (try x86_eh.c_specific_collect_finally(
+            table,
+            dc.image_base,
+            rel_pc,
+            target_rva,
+            dc.scope_index,
+        )) else {
+            return .Return(cont_search)
+        }
+        for step in steps {
+            let _ = guest_write_u32(disp_ctx_va + 0x48, std.u32.wrapping_add(step.scope_index, 1u32))
+            if (try x86_eh.GuestDispatch.call_guest4(step.handler_va, 1u64, establisher_frame, 0u64, 0u64)).is_err() {
+                break
+            }
+        }
+        return .Return(cont_search)
+    }
+    let .Some(exc_ptrs_va) = eh_push_exc_ptrs(mut state.eh_scratch) else {
+        return .Return(cont_search)
+    }
+    defer eh_pop_exc_ptrs(mut state.eh_scratch)
+    if !guest_write_u64(exc_ptrs_va, exc_rec_va) || !guest_write_u64(exc_ptrs_va + 8, ctx_va) {
+        return .Return(cont_search)
+    }
+    let .Ok(action) = (try x86_eh.c_specific_search_dispatch(
+        table,
+        dc.image_base,
+        rel_pc,
+        dc.scope_index,
+        exc_ptrs_va,
+        establisher_frame,
+    )) else {
+        return .Return(cont_search)
+    }
+    match action {
+        .ContinueSearch => .Return(cont_search)
+        .ContinueExecution => .Return(win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP)
+        .ExecuteHandler { scope_index: _, target_va, jump_target_rva: _ } => {
+            rtl_unwind_ex(mut state, establisher_frame, target_va, exc_rec_va, exc.code.to_u64(), ctx_va, dc.history_table)
+        }
+    }
 }

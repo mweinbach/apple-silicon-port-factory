@@ -198,13 +198,30 @@ priv fn fs_write_at_raw(
     out
 }
 
+pub fn is_current_process_handle(state: NtdllState, h: u64) -> bool {
+    if h == CURRENT_PROCESS_HANDLE {
+        return true
+    }
+    lookup_extra_object(state, h) is .Some(.Process(_))
+}
+
+priv fn is_current_thread_handle(state: NtdllState, h: u64) -> bool {
+    if h == CURRENT_THREAD_HANDLE {
+        return true
+    }
+    lookup_extra_object(state, h) is .Some(.Thread(_))
+}
+
 priv fn close_file_object(mut state: NtdllState, file: FileObject) needs { std.sys.Fs } {
     if file.raw_fd >= 0 {
+        let _ = state.dir_cursors.remove(file.raw_fd)
         untrack_open_fd(mut state, file.raw_fd)
         let _ = close_raw_fd_best_effort(file.raw_fd)
     }
     if file.delete_pending && !file.host_path.is_empty() {
-        let _ = (try std.sys.Fs.remove(file.host_path)).is_ok()
+        if (try std.sys.Fs.remove(file.host_path)).is_ok() {
+            state.vfs.invalidate_path(file.host_path)
+        }
     }
 }
 
@@ -224,6 +241,12 @@ pub fn nt_close(
     if outcome is .Destroyed { value, .. } {
         if value is .File(file) {
             close_file_object(mut state, file)
+        } else if value is .Section(sec) && sec.extra_id != 0u64 {
+            if state.extra_objects.remove(sec.extra_id) is .Some(.SectionMapped(mapped)) {
+                if close_raw_fd_best_effort(mapped.fd) {
+                    let _ = state.section_fds.remove(mapped.fd)
+                }
+            }
         }
     }
     STATUS_SUCCESS
@@ -247,12 +270,39 @@ pub fn nt_duplicate_object(
     if (options & (std.u32.MAX ^ valid_opts)) != 0 {
         return STATUS_INVALID_PARAMETER
     }
-    if source_process != CURRENT_PROCESS_HANDLE {
+    if !is_current_process_handle(state, source_process) {
         return STATUS_INVALID_HANDLE
     }
     let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0
-    if target_process != 0 && target_process != CURRENT_PROCESS_HANDLE {
+    if target_process != 0 && !is_current_process_handle(state, target_process) {
         return STATUS_NOT_SUPPORTED
+    }
+    // Pseudo-handles `-1` (`CURRENT_PROCESS_HANDLE`) and `-2` (`CURRENT_THREAD_HANDLE`)
+    // duplicate into real, closeable process/thread handles per MSDN; `DUPLICATE_CLOSE_SOURCE`
+    // is a no-op on pseudo-handles.
+    if source_handle == CURRENT_PROCESS_HANDLE || source_handle == CURRENT_THREAD_HANDLE {
+        let new_flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+            0u32
+        } else {
+            handle_flags_from_obj_attrs(handle_attributes)
+        }
+        if target_process != 0 && target_handle_va != 0 {
+            let extra = if source_handle == CURRENT_PROCESS_HANDLE {
+                ExtraKernelObject.Process(state.config.pid)
+            } else {
+                ExtraKernelObject.Thread(current_tid_u64())
+            }
+            let dup = try {
+                insert_extra_object(mut state, new_flags, 0u64, 0u32, extra)?
+            } catch {
+                e => return map_handle_err(e)
+            }
+            if !guest_write_u64(target_handle_va, dup) {
+                let _ = nt_close(mut state, dup)
+                return STATUS_ACCESS_VIOLATION
+            }
+        }
+        return STATUS_SUCCESS
     }
     let .Some(src_flags) = state.handles.flags(source_handle) else {
         return STATUS_INVALID_HANDLE
@@ -292,7 +342,7 @@ pub fn nt_duplicate_object(
 
 /// Resolve `OBJECT_ATTRIBUTES` into `(normalized_win_path, host_path)`.
 priv fn resolve_file_object_path(
-    state: NtdllState,
+    mut state: NtdllState,
     oa: ObjectAttributes,
 ) -> Result<(str, str), i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if oa.object_name_va == 0 {
@@ -337,7 +387,7 @@ priv fn resolve_file_object_path(
     let norm_win = try { state.vfs.normalize(combined)? } catch { e => return .Err(map_vfs_err(e)) }
     let case_insensitive = (oa.attributes & OBJ_CASE_INSENSITIVE) != 0
     let host_path = if case_insensitive {
-        try { state.vfs.resolve_case_insensitive(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
+        try { state.vfs.resolve_case_insensitive_cached(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
     } else {
         try { state.vfs.resolve(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
     }
@@ -420,6 +470,7 @@ priv fn open_host_regular_file(
 }
 
 priv fn open_host_directory(
+    mut vfs: win32_rt_base.Vfs,
     host_path: str,
     disposition: u32,
 ) -> Result<(i32, u64), i32> needs { std.sys.Fs } {
@@ -428,12 +479,16 @@ priv fn open_host_directory(
         FILE_OPEN => {}
         FILE_CREATE => {
             let _ = try { std.sys.Fs.create_dir_mode(host_path, 0o755)? } catch { e => return .Err(map_io_err(e)) }
+            vfs.invalidate_path(host_path)
             info = FILE_CREATED
         }
         FILE_OPEN_IF => {
             let mk = try std.sys.Fs.create_dir_mode(host_path, 0o755)
             match mk {
-                .Ok(()) => info = FILE_CREATED
+                .Ok(()) => {
+                    vfs.invalidate_path(host_path)
+                    info = FILE_CREATED
+                }
                 .Err(e) => {
                     if !(e.kind is .Exists) {
                         return .Err(map_io_err(e))
@@ -501,14 +556,14 @@ pub fn nt_create_file(
     } else {
         0u64
     }
-    let (norm_win, host_path) = match resolve_file_object_path(state, oa) {
+    let (norm_win, host_path) = match resolve_file_object_path(mut state, oa) {
         .Ok(pair) => pair
         .Err(st) => return st
     }
     let want_dir = (create_options & FILE_DIRECTORY_FILE) != 0
     let want_nondir = (create_options & FILE_NON_DIRECTORY_FILE) != 0
     let open_res = if want_dir {
-        open_host_directory(host_path, create_disposition)
+        open_host_directory(mut state.vfs, host_path, create_disposition)
     } else {
         // When neither `FILE_DIRECTORY_FILE` nor `FILE_NON_DIRECTORY_FILE` is specified,
         // `FILE_OPEN` / `FILE_OPEN_IF` on an existing directory should open it read-only.
@@ -522,7 +577,7 @@ pub fn nt_create_file(
             false
         }
         if existing_is_dir {
-            open_host_directory(host_path, FILE_OPEN)
+            open_host_directory(mut state.vfs, host_path, FILE_OPEN)
         } else {
             open_host_regular_file(host_path, desired_access, create_disposition)
         }
@@ -530,6 +585,9 @@ pub fn nt_create_file(
     let (raw_fd, info) = match open_res {
         .Ok(pair) => pair
         .Err(st) => return st
+    }
+    if info == FILE_CREATED || info == FILE_OVERWRITTEN || info == FILE_SUPERSEDED {
+        state.vfs.invalidate_path(host_path)
     }
     let is_dir = match fs_stat_raw(raw_fd) {
         .Ok(meta) => meta.kind is .Dir
@@ -1000,4 +1058,229 @@ pub fn nt_set_information_file(
         }
         _ => STATUS_NOT_IMPLEMENTED
     }
+}
+
+/// `NtDeleteFile(ObjectAttributes)`.
+/// Resolves via `resolve_file_object_path` (using the cached VFS lookup when
+/// `OBJ_CASE_INSENSITIVE` is set), removes the entry, and invalidates its VFS
+/// directory cache entry.
+pub fn nt_delete_file(
+    mut state: NtdllState,
+    obj_attrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let oa = match read_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let (_, host_path) = match resolve_file_object_path(mut state, oa) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    match (try std.sys.Fs.remove(host_path)) {
+        .Ok(()) => {
+            state.vfs.invalidate_path(host_path)
+            STATUS_SUCCESS
+        }
+        .Err(e) => map_io_err(e)
+    }
+}
+
+priv fn dir_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn dir_wildcard_match_ci(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: u64 = std.u64.MAX
+    let star_t: u64 = 0u64
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == '?' || dir_ascii_lower(pat[pi]) == dir_ascii_lower(text[ti])) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_p = pi
+            star_t = ti
+            pi += 1u64
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1u64
+    }
+    pi == pat.len()
+}
+
+priv fn dir_info_header_size(info_class: u32) -> Option<u64> {
+    match info_class {
+        FILE_DIRECTORY_INFORMATION_CLASS => .Some(64u64)
+        FILE_FULL_DIR_INFORMATION_CLASS => .Some(68u64)
+        FILE_BOTH_DIR_INFORMATION_CLASS => .Some(94u64)
+        FILE_NAMES_INFORMATION_CLASS => .Some(12u64)
+        _ => .None
+    }
+}
+
+priv fn dir_put_u32_le(mut out: Vec<u8>, off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn dir_put_u64_le(mut out: Vec<u8>, off: u64, v: u64) {
+    dir_put_u32_le(mut out, off, (v & 0xFFFF_FFFFu64).to_u32())
+    dir_put_u32_le(mut out, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// `NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length, FileInformationClass, ReturnSingleEntry, FileName, RestartScan)`.
+/// Supports synchronous enumeration for `FileDirectoryInformation` (`1`),
+/// `FileFullDirectoryInformation` (`2`), `FileBothDirectoryInformation` (`3`),
+/// and `FileNamesInformation` (`12`). Returns `STATUS_NOT_IMPLEMENTED` for
+/// async parameters and `STATUS_INVALID_INFO_CLASS` for unsupported classes.
+pub fn nt_query_directory_file(
+    mut state: NtdllState,
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_va: u64,
+    info_va: u64,
+    length: u32,
+    info_class: u32,
+    return_single: u8,
+    file_name_va: u64,
+    restart_scan: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if event != 0 || apc_routine != 0 || apc_context != 0 {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    if io_status_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(hdr_size) = dir_info_header_size(info_class) else {
+        return STATUS_INVALID_INFO_CLASS
+    }
+    let (raw_fd, is_dir, host_dir) = match state.handles.get(file_handle) {
+        .Some(.File(f)) => (f.raw_fd, f.is_dir, f.host_path.clone())
+        .Some(_) => return STATUS_OBJECT_TYPE_MISMATCH
+        .None => return STATUS_INVALID_HANDLE
+    }
+    if !is_dir {
+        return STATUS_INVALID_PARAMETER
+    }
+    let len64 = length.to_u64()
+    if info_va == 0 || (len64 > 0 && checked_add64(info_va, len64).is_none()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let mask_opt: Option<str> = if file_name_va != 0 {
+        let s = match (try win32_rt_base.read_unicode_string(file_name_va, MAX_OBJECT_NAME_UNITS)) {
+            .Ok(v) => v.clone()
+            .Err(.NullPointer) | .Err(.InvalidUtf16) => return STATUS_OBJECT_NAME_INVALID
+            .Err(.Unterminated) | .Err(.Overflow) => return STATUS_NAME_TOO_LONG
+            .Err(_) => return STATUS_ACCESS_VIOLATION
+        }
+        if s.is_empty() { .None } else { .Some(move s) }
+    } else {
+        .None
+    }
+    let listed = match (try std.sys.Fs.list(host_dir)) {
+        .Ok(v) => move v
+        .Err(e) => return map_io_err(e)
+    }
+    let names: Vec<str> = Vec.with_capacity(listed.len())
+    for i in 0u64..listed.len() {
+        let nm = listed[i].name.clone()
+        if mask_opt is .Some(pat) {
+            let pb = std.bytes.of_str(pat)
+            let nb = std.bytes.of_str(nm)
+            if !dir_wildcard_match_ci(pb.view_of(), nb.view_of()) {
+                continue
+            }
+        }
+        names.push(move nm)
+    }
+    names.sort()
+    let is_first = restart_scan != 0u8 || !state.dir_cursors.contains(raw_fd)
+    let cursor: u64 = if is_first { 0u64 } else { state.dir_cursors.get_cloned(raw_fd) ?? 0u64 }
+    if cursor >= names.len() {
+        state.dir_cursors.insert(raw_fd, names.len())
+        let st = if is_first { STATUS_NO_SUCH_FILE } else { STATUS_NO_MORE_FILES }
+        let _ = write_io_status_block(io_status_va, st, 0)
+        return st
+    }
+    let out = Vec.zeroed_u8(len64)
+    let write_off: u64 = 0u64
+    let last_end: u64 = 0u64
+    let prev_off: Option<u64> = .None
+    let written_count: u64 = 0u64
+    let idx = cursor
+    while idx < names.len() {
+        let nm = names[idx].clone()
+        let utf16_z = win32_rt_base.utf8_to_utf16le_z(nm)
+        let name_bytes = if utf16_z.len() >= 2u64 { utf16_z.len() - 2u64 } else { 0u64 }
+        let rec_bytes = hdr_size + name_bytes
+        if write_off > len64 || rec_bytes > len64 - write_off {
+            break
+        }
+        if prev_off is .Some(po) {
+            dir_put_u32_le(mut out, po, (write_off - po).to_u32())
+        }
+        dir_put_u32_le(mut out, write_off, 0u32)
+        dir_put_u32_le(mut out, write_off + 4u64, idx.to_u32())
+        if info_class == FILE_NAMES_INFORMATION_CLASS {
+            dir_put_u32_le(mut out, write_off + 8u64, name_bytes.to_u32())
+        } else {
+            let full_host = std.path.join(host_dir, nm)
+            let attrs = FILE_ATTRIBUTE_NORMAL
+            let ctime: u64 = 0u64
+            let mtime: u64 = 0u64
+            let eof: u64 = 0u64
+            if (try std.sys.Fs.stat(full_host)) is .Ok(meta) {
+                mtime = timestamp_to_filetime(meta.modified)
+                ctime = if meta.changed.ns != 0 { timestamp_to_filetime(meta.changed) } else { mtime }
+                if meta.kind is .Dir {
+                    attrs = FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    eof = meta.len
+                }
+            }
+            let alloc_sz = if eof == 0u64 { 0u64 } else { align_up64(eof, GUEST_PAGE_SIZE) ?? eof }
+            dir_put_u64_le(mut out, write_off + 8u64, ctime)
+            dir_put_u64_le(mut out, write_off + 16u64, mtime)
+            dir_put_u64_le(mut out, write_off + 24u64, mtime)
+            dir_put_u64_le(mut out, write_off + 32u64, ctime)
+            dir_put_u64_le(mut out, write_off + 40u64, eof)
+            dir_put_u64_le(mut out, write_off + 48u64, alloc_sz)
+            dir_put_u32_le(mut out, write_off + 56u64, attrs)
+            dir_put_u32_le(mut out, write_off + 60u64, name_bytes.to_u32())
+        }
+        for k in 0u64..name_bytes {
+            out[write_off + hdr_size + k] = utf16_z[k]
+        }
+        prev_off = .Some(write_off)
+        last_end = write_off + rec_bytes
+        written_count += 1u64
+        idx += 1u64
+        if return_single != 0u8 {
+            break
+        }
+        write_off = align_up64(last_end, 8u64) ?? len64
+    }
+    if written_count == 0u64 {
+        let _ = write_io_status_block(io_status_va, STATUS_BUFFER_OVERFLOW, 0)
+        return STATUS_BUFFER_OVERFLOW
+    }
+    let total_written = last_end
+    if !guest_write_bytes(info_va, out.view_of()[0..total_written]) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    state.dir_cursors.insert(raw_fd, idx)
+    let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, total_written)
+    STATUS_SUCCESS
 }

@@ -1,0 +1,243 @@
+/// Clean-room Windows NT section object routines (`NtCreateSection`,
+/// `NtMapViewOfSection`, `NtUnmapViewOfSection`) backed by `port_guest_mem`
+/// anonymous shared-memory descriptors (`shm_create`) or duplicated file
+/// descriptors (`fd_dup`) and tracked in `VmTable` as `MEM_MAPPED` with strict
+/// W^X non-executable host protections.
+namespace win32_ntdll
+
+priv fn section_protect_valid(prot: u32) -> Option<(u32, bool)> {
+    let base = prot & 0xFFu32
+    match base {
+        PAGE_READONLY | PAGE_EXECUTE_READ => .Some((port_guest_mem.PROT_READ, false))
+        PAGE_READWRITE | PAGE_EXECUTE_READWRITE => .Some((port_guest_mem.PROT_RW, true))
+        PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY => .Some((port_guest_mem.PROT_RW, false))
+        PAGE_NOACCESS => .Some((port_guest_mem.PROT_NONE, false))
+        _ => .None
+    }
+}
+
+priv fn section_protect_is_copy(prot: u32) -> bool {
+    let base = prot & 0xFFu32
+    base == PAGE_WRITECOPY || base == PAGE_EXECUTE_WRITECOPY
+}
+
+/// `NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize, SectionPageProtection, AllocationAttributes, FileHandle)`.
+/// Supports anonymous pagefile-backed sections (`FileHandle == 0` or `-1`) and
+/// regular file-backed sections with `SEC_COMMIT` / `SEC_RESERVE`. Rejects
+/// `SEC_IMAGE` with `STATUS_NOT_SUPPORTED`.
+pub fn nt_create_section(
+    mut state: NtdllState,
+    section_handle_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    max_size_va: u64,
+    page_protect: u32,
+    alloc_attrs: u32,
+    file_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if section_handle_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let oa_opt = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let valid_alloc = SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_NOCACHE
+    if (alloc_attrs & (std.u32.MAX ^ valid_alloc)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (alloc_attrs & SEC_IMAGE) != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let .Some((_, writable)) = section_protect_valid(page_protect) else {
+        return STATUS_INVALID_PAGE_PROTECTION
+    }
+    let req_size: u64 = if max_size_va != 0 {
+        let .Some(raw) = guest_read_u64(max_size_va) else { return STATUS_ACCESS_VIOLATION }
+        if raw.cast_signed() < 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+        raw
+    } else {
+        0u64
+    }
+    let fd: i32 = -1
+    let size: u64 = 0u64
+    if file_handle == 0 || file_handle == INVALID_HANDLE_VALUE {
+        if req_size == 0u64 {
+            return STATUS_INVALID_PARAMETER
+        }
+        let host_ps = state.vm.host_page_size()
+        let .Some(backing) = align_up64(req_size, host_ps) else {
+            return STATUS_SECTION_TOO_BIG
+        }
+        match (try port_guest_mem.shm_create(backing)) {
+            .Ok(new_fd) => {
+                fd = new_fd
+                size = req_size
+            }
+            .Err(_) => return STATUS_NO_MEMORY
+        }
+    } else {
+        let raw_fd: i32 = match state.handles.get(file_handle) {
+            .Some(.File(f)) if !f.is_dir => f.raw_fd
+            .Some(_) => return STATUS_OBJECT_TYPE_MISMATCH
+            .None => return STATUS_INVALID_HANDLE
+        }
+        let dup_fd = match (try port_guest_mem.fd_dup(raw_fd)) {
+            .Ok(d) => d
+            .Err(_) => return STATUS_INVALID_HANDLE
+        }
+        let cur_sz = match (try port_guest_mem.fd_size(dup_fd)) {
+            .Ok(s) => s
+            .Err(_) => {
+                let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                return STATUS_FILE_INVALID
+            }
+        }
+        if req_size == 0u64 {
+            if cur_sz == 0u64 {
+                let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                return STATUS_MAPPED_FILE_SIZE_ZERO
+            }
+            size = cur_sz
+        } else {
+            if req_size > cur_sz {
+                if !writable {
+                    let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                    return STATUS_ACCESS_DENIED
+                }
+                if (try port_guest_mem.fd_truncate(dup_fd, req_size)) is .Err(_) {
+                    let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                    return STATUS_SECTION_TOO_BIG
+                }
+            }
+            size = req_size
+        }
+        fd = dup_fd
+    }
+    let flags = match oa_opt {
+        .Some(oa) => handle_flags_from_obj_attrs(oa.attributes)
+        .None => 0u32
+    }
+    let sec = SectionMapped { max_size: size, page_protect, fd }
+    let handle = try {
+        insert_extra_object(mut state, flags, size, page_protect, .SectionMapped(sec))?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+            return map_handle_err(e)
+        }
+    }
+    let _ = state.section_fds.insert(fd)
+    if !guest_write_u64(section_handle_va, handle) {
+        rollback_extra_object(mut state, handle)
+        let _ = state.section_fds.remove(fd)
+        let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtMapViewOfSection(SectionHandle, ProcessHandle, BaseAddress, ZeroBits, CommitSize, SectionOffset, ViewSize, InheritDisposition, AllocationType, Win32Protect)`.
+pub fn nt_map_view_of_section(
+    mut state: NtdllState,
+    section_handle: u64,
+    process_handle: u64,
+    base_addr_va: u64,
+    _zero_bits: u64,
+    _commit_size: u64,
+    section_offset_va: u64,
+    view_size_va: u64,
+    _inherit_disposition: u32,
+    _alloc_type: u32,
+    win32_protect: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_current_process_handle(state, process_handle) {
+        return STATUS_INVALID_HANDLE
+    }
+    if base_addr_va == 0 || view_size_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let sec = match lookup_extra_object(state, section_handle) {
+        .Some(.SectionMapped(s)) => s
+        .Some(_) => return STATUS_OBJECT_TYPE_MISMATCH
+        .None => match state.handles.get(section_handle) {
+            .Some(.Section(_)) => return STATUS_NOT_IMPLEMENTED
+            .Some(_) => return STATUS_OBJECT_TYPE_MISMATCH
+            .None => return STATUS_INVALID_HANDLE
+        }
+    }
+    let .Some((host_prot, want_write)) = section_protect_valid(win32_protect) else {
+        return STATUS_INVALID_PAGE_PROTECTION
+    }
+    let .Some((_, sec_writable)) = section_protect_valid(sec.page_protect) else {
+        return STATUS_INVALID_PAGE_PROTECTION
+    }
+    let is_copy = section_protect_is_copy(win32_protect)
+    if want_write && !is_copy && !sec_writable {
+        return STATUS_ACCESS_DENIED
+    }
+    let .Some(req_base) = guest_read_u64(base_addr_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(req_view) = guest_read_u64(view_size_va) else { return STATUS_ACCESS_VIOLATION }
+    let offset: u64 = if section_offset_va != 0 {
+        let .Some(raw) = guest_read_u64(section_offset_va) else { return STATUS_ACCESS_VIOLATION }
+        if raw.cast_signed() < 0 {
+            return STATUS_INVALID_PARAMETER
+        }
+        raw
+    } else {
+        0u64
+    }
+    if offset >= sec.max_size {
+        return STATUS_INVALID_VIEW_SIZE_OR_PARAM
+    }
+    let host_ps = state.vm.host_page_size()
+    if (offset % host_ps) != 0u64 || (req_base != 0u64 && (req_base % host_ps) != 0u64) {
+        return STATUS_MAPPED_ALIGNMENT
+    }
+    let avail = sec.max_size - offset
+    let logical_len = if req_view == 0u64 { avail } else { req_view }
+    if logical_len == 0u64 || logical_len > avail {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(host_len) = align_up64(logical_len, host_ps) else {
+        return STATUS_SECTION_TOO_BIG
+    }
+    let sharing = if is_copy { port_guest_mem.MapSharing.Private } else { port_guest_mem.MapSharing.Shared }
+    let va = match (try port_guest_mem.vm_map_fd(sec.fd, offset, host_len, host_prot, req_base, req_base != 0u64, sharing)) {
+        .Ok(p) => p
+        .Err(_) => return if req_base != 0u64 { STATUS_CONFLICTING_ADDRESSES } else { STATUS_NO_MEMORY }
+    }
+    if !state.vm.register_mapped(va, logical_len, host_len, sec.page_protect, win32_protect) {
+        let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
+        return STATUS_CONFLICTING_ADDRESSES
+    }
+    if !guest_write_u64(base_addr_va, va) || !guest_write_u64(view_size_va, logical_len) {
+        let _ = state.vm.unregister_mapped(va)
+        let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv const STATUS_INVALID_VIEW_SIZE_OR_PARAM: i32 = STATUS_INVALID_PARAMETER
+
+/// `NtUnmapViewOfSection(ProcessHandle, BaseAddress)`.
+pub fn nt_unmap_view_of_section(
+    mut state: NtdllState,
+    process_handle: u64,
+    base_addr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_current_process_handle(state, process_handle) {
+        return STATUS_INVALID_HANDLE
+    }
+    if base_addr == 0u64 {
+        return STATUS_NOT_MAPPED_VIEW
+    }
+    let .Some(host_len) = state.vm.unregister_mapped(base_addr) else {
+        return STATUS_NOT_MAPPED_VIEW
+    }
+    let _ = (try port_guest_mem.vm_free(base_addr, host_len)).is_ok()
+    STATUS_SUCCESS
+}

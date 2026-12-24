@@ -1,0 +1,113 @@
+/// Raw flat C-ABI bindings, constants, and zero-padding `@repr(C, nopad)`
+/// descriptors for `native/net_apple.m` (`NSURLSession` + `getaddrinfo` /
+/// `res_nquery`).
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_net` dependency and wire `provide { NetAppleFfi } { ... }` when
+/// activating `HttpTransport.System` or `DnsResolver.System`.
+namespace win32_net
+
+/// Expected ABI contract version returned by `NetAppleFfi.abi_version()`.
+pub const NET_APPLE_ABI_VERSION: u32 = 1
+
+/// Default maximum HTTP response body size enforced by `HttpTransport.System` (64 MiB).
+pub const NET_DEFAULT_MAX_BODY_BYTES: u32 = 64 * 1024 * 1024
+/// Hard cap on DNS response wire buffer (64 KiB).
+pub const NET_DNS_WIRE_BUF_BYTES: u64 = 65_536
+
+// Status codes mirroring `ASPF_NET_*` in `native/net_apple.h`.
+pub const NET_FFI_OK: i32 = 0
+pub const NET_FFI_ERR_INVALID: i32 = -1
+pub const NET_FFI_ERR_INVALID_URL: i32 = -2
+pub const NET_FFI_ERR_NAME_NOT_RESOLVED: i32 = -3
+pub const NET_FFI_ERR_CANNOT_CONNECT: i32 = -4
+pub const NET_FFI_ERR_TIMEOUT: i32 = -5
+pub const NET_FFI_ERR_CONNECTION: i32 = -6
+pub const NET_FFI_ERR_SECURE: i32 = -7
+pub const NET_FFI_ERR_CERT_DATE: i32 = -8
+pub const NET_FFI_ERR_CERT_CN: i32 = -9
+pub const NET_FFI_ERR_CERT_CA: i32 = -10
+pub const NET_FFI_ERR_CERT_INVALID: i32 = -11
+pub const NET_FFI_ERR_REDIRECT: i32 = -12
+pub const NET_FFI_ERR_CANCELLED: i32 = -13
+pub const NET_FFI_ERR_BAD_RESPONSE: i32 = -14
+pub const NET_FFI_ERR_TOO_LARGE: i32 = -15
+pub const NET_FFI_ERR_NOMEM: i32 = -16
+pub const NET_FFI_ERR_INTERNAL: i32 = -17
+pub const NET_FFI_ERR_BUFFER_TOO_SMALL: i32 = -18
+pub const NET_FFI_ERR_UNSUPPORTED: i32 = -19
+pub const NET_FFI_DNS_NAME_ERROR: i32 = -20
+pub const NET_FFI_DNS_NO_RECORDS: i32 = -21
+pub const NET_FFI_DNS_SERVER_FAIL: i32 = -22
+pub const NET_FFI_DNS_REFUSED: i32 = -23
+pub const NET_FFI_DNS_FORMAT: i32 = -24
+pub const NET_FFI_DNS_TRY_AGAIN: i32 = -25
+pub const NET_FFI_DNS_INVALID_TYPE: i32 = -26
+pub const NET_FFI_DNS_INVALID_NAME: i32 = -27
+
+// Opt-in TLS ignore flag bits mirroring `ASPF_NET_TLS_IGNORE_*`.
+pub const NET_TLS_IGNORE_UNKNOWN_CA: u32 = 1u32 << 0
+pub const NET_TLS_IGNORE_WRONG_USAGE: u32 = 1u32 << 1
+pub const NET_TLS_IGNORE_CERT_CN: u32 = 1u32 << 2
+pub const NET_TLS_IGNORE_CERT_DATE: u32 = 1u32 << 3
+
+/// HTTP request options (`AspfNetHttpOpts`, 16 B, align 4, zero padding).
+@repr(C, nopad) @derive(Copy, Default, Eq, Show)
+pub struct NetHttpOpts {
+    pub timeout_ms: u32 = 0
+    pub max_body_bytes: u32 = 0
+    pub redirect_policy: u32 = 0
+    pub tls_ignore_flags: u32 = 0
+}
+
+/// Completed HTTP response metadata (`AspfNetHttpMeta`, 24 B, align 8, zero padding).
+@repr(C, nopad) @derive(Copy, Default, Eq, Show)
+pub struct NetHttpMeta {
+    pub resp_id: u64 = 0
+    pub status_code: u32 = 0
+    pub url_len: u32 = 0
+    pub headers_len: u32 = 0
+    pub body_len: u32 = 0
+}
+
+/// Thread-safe flat C-ABI service wrapping `native/net_apple.m`.
+/// Every call runs its `NSURLSession` delegate on a dedicated serial background
+/// queue and guards the transient response slot table with a mutex.
+pub shareable extern service NetAppleFfi {
+    fn abi_version() -> u32 = "aspf_net_abi_version"
+
+    fn http_request(
+        @ptr method: [u8],
+        method_len: u32,
+        @ptr url: [u8],
+        url_len: u32,
+        @ptr headers_blob: [u8],
+        headers_len: u32,
+        @ptr body: [u8],
+        body_len: u32,
+        opts: NetHttpOpts,
+        mut out_meta: NetHttpMeta,
+    ) -> i32 = "aspf_net_http_request"
+
+    fn http_copy(
+        resp_id: u64,
+        @ptr mut url_buf: [u8],
+        url_cap: u32,
+        @ptr mut headers_buf: [u8],
+        headers_cap: u32,
+        @ptr mut body_buf: [u8],
+        body_cap: u32,
+    ) -> i32 = "aspf_net_http_copy"
+
+    fn http_free(resp_id: u64) -> i32 = "aspf_net_http_free"
+
+    fn dns_query(
+        @ptr name: [u8],
+        name_len: u32,
+        record_type: u16,
+        options: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_net_dns_query"
+}

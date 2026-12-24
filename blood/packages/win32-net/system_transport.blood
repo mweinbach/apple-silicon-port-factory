@@ -1,0 +1,361 @@
+/// Opt-in Apple OS `HttpTransport.System` and `DnsResolver.System` layers
+/// backed by `NetAppleFfi` (`native/net_apple.m`).
+///
+/// The default layers on `HttpTransport` and `DnsResolver` remain `.Offline` so
+/// offline callers and tests never perform host network I/O unless they
+/// explicitly `provide { NetAppleFfi, HttpTransport.System, DnsResolver.System }`.
+namespace win32_net
+
+priv const MAX_REQ_TIMEOUT_MS: u64 = 300_000
+priv const MIN_REQ_TIMEOUT_MS: u64 = 50
+priv const DEFAULT_UNBOUNDED_TIMEOUT_MS: u64 = 120_000
+
+priv fn compute_timeout_ms(t: HttpTimeouts) -> u32 {
+    if t.resolve_ms == 0u32 && t.connect_ms == 0u32 && t.send_ms == 0u32 && t.receive_ms == 0u32 {
+        return DEFAULT_UNBOUNDED_TIMEOUT_MS.to_u32()
+    }
+    let total = std.u64.saturating_add(
+        std.u64.saturating_add(t.resolve_ms.to_u64(), t.connect_ms.to_u64()),
+        std.u64.saturating_add(t.send_ms.to_u64(), t.receive_ms.to_u64()),
+    )
+    let clamped = if total < MIN_REQ_TIMEOUT_MS {
+        MIN_REQ_TIMEOUT_MS
+    } else if total > MAX_REQ_TIMEOUT_MS {
+        MAX_REQ_TIMEOUT_MS
+    } else {
+        total
+    }
+    clamped.to_u32()
+}
+
+priv fn map_security_flags(sec: u32) -> u32 {
+    let out: u32 = 0u32
+    if (sec & SECURITY_FLAG_IGNORE_UNKNOWN_CA) != 0u32 {
+        out = out | NET_TLS_IGNORE_UNKNOWN_CA
+    }
+    if (sec & SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE) != 0u32 {
+        out = out | NET_TLS_IGNORE_WRONG_USAGE
+    }
+    if (sec & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) != 0u32 {
+        out = out | NET_TLS_IGNORE_CERT_CN
+    }
+    if (sec & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) != 0u32 {
+        out = out | NET_TLS_IGNORE_CERT_DATE
+    }
+    out
+}
+
+priv fn map_http_ffi_error(rc: i32) -> HttpError {
+    match rc {
+        NET_FFI_ERR_INVALID_URL | NET_FFI_ERR_UNSUPPORTED => .InvalidUrl
+        NET_FFI_ERR_NAME_NOT_RESOLVED => .NameNotResolved
+        NET_FFI_ERR_CANNOT_CONNECT => .CannotConnect
+        NET_FFI_ERR_TIMEOUT => .Timeout
+        NET_FFI_ERR_CONNECTION => .ConnectionError
+        NET_FFI_ERR_SECURE => .SecureFailure
+        NET_FFI_ERR_CERT_DATE => .Win32 { code: ERROR_WINHTTP_SECURE_CERT_DATE_INVALID }
+        NET_FFI_ERR_CERT_CN => .Win32 { code: ERROR_WINHTTP_SECURE_CERT_CN_INVALID }
+        NET_FFI_ERR_CERT_CA => .Win32 { code: ERROR_WINHTTP_SECURE_INVALID_CA }
+        NET_FFI_ERR_CERT_INVALID => .Win32 { code: ERROR_WINHTTP_SECURE_INVALID_CERT }
+        NET_FFI_ERR_REDIRECT => .RedirectFailed
+        NET_FFI_ERR_CANCELLED => .OperationCancelled
+        NET_FFI_ERR_BAD_RESPONSE => .InvalidServerResponse
+        NET_FFI_ERR_TOO_LARGE => .Win32 { code: ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW }
+        _ => .InternalError
+    }
+}
+
+priv fn map_dns_ffi_error(rc: i32) -> DnsError {
+    match rc {
+        NET_FFI_DNS_NAME_ERROR => .NameError
+        NET_FFI_DNS_NO_RECORDS => .NoRecords
+        NET_FFI_DNS_SERVER_FAIL => .ServerFailure
+        NET_FFI_DNS_REFUSED => .Refused
+        NET_FFI_DNS_FORMAT => .FormatError
+        NET_FFI_DNS_TRY_AGAIN => .TryAgainLater
+        NET_FFI_DNS_INVALID_TYPE => .InvalidType
+        NET_FFI_DNS_INVALID_NAME => .InvalidName
+        NET_FFI_ERR_TIMEOUT => .Timeout
+        NET_FFI_ERR_BUFFER_TOO_SMALL => .ServerFailure
+        _ => .ServerFailure
+    }
+}
+
+priv fn encode_headers_wire(headers: Vec<HttpHeader>) -> Vec<u8> fails { HttpError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..headers.len() {
+        let .Some(h) = headers.get_view(i) else { continue }
+        if h.name.len() > std.u32.MAX.to_u64() || h.value.len() > std.u32.MAX.to_u64() {
+            fail .Win32 { code: ERROR_WINHTTP_HEADER_SIZE_OVERFLOW }
+        }
+        out.push_u32_le(h.name.len().to_u32())
+        out.push_str(h.name)
+        out.push_u32_le(h.value.len().to_u32())
+        out.push_str(h.value)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_headers_wire(buf: [u8]) -> Vec<HttpHeader> fails { HttpError } {
+    let out: Vec<HttpHeader> = Vec.new()
+    let n = buf.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < 4u64 {
+            fail .InvalidServerResponse
+        }
+        let nlen = std.bytes.load_u32_le(buf, pos).to_u64()
+        pos += 4u64
+        if n - pos < nlen {
+            fail .InvalidServerResponse
+        }
+        let name = std.text.from_utf8_lossy(buf[pos..pos + nlen])
+        pos += nlen
+        if n - pos < 4u64 {
+            fail .InvalidServerResponse
+        }
+        let vlen = std.bytes.load_u32_le(buf, pos).to_u64()
+        pos += 4u64
+        if n - pos < vlen {
+            fail .InvalidServerResponse
+        }
+        let val = std.text.from_utf8_lossy(buf[pos..pos + vlen])
+        pos += vlen
+        out.push(HttpHeader { name: move name, value: move val })
+    }
+    out
+}
+
+priv fn decode_dns_wire(buf: [u8]) -> Vec<DnsRecord> fails { DnsError } {
+    let n = buf.len()
+    if n < 4u64 {
+        fail .FormatError
+    }
+    let count = std.bytes.load_u32_le(buf, 0u64).to_u64()
+    let out: Vec<DnsRecord> = Vec.with_capacity(std.num.min(count, 256u64))
+    let pos: u64 = 4u64
+    for _ in 0u64..count {
+        if n - pos < 10u64 {
+            fail .FormatError
+        }
+        let rtype = std.bytes.load_u16_le(buf, pos)
+        let ttl = std.bytes.load_u32_le(buf, pos + 4u64)
+        let name_len = std.bytes.load_u16_le(buf, pos + 8u64).to_u64()
+        pos += 10u64
+        if n - pos < name_len {
+            fail .FormatError
+        }
+        let name = std.text.from_utf8_lossy(buf[pos..pos + name_len])
+        pos += name_len
+        if n - pos < 2u64 {
+            fail .FormatError
+        }
+        let rdata_len = std.bytes.load_u16_le(buf, pos).to_u64()
+        pos += 2u64
+        if n - pos < rdata_len {
+            fail .FormatError
+        }
+        let rdata = buf[pos..pos + rdata_len]
+        pos += rdata_len
+        match rtype {
+            DNS_TYPE_A => {
+                if rdata_len == 4u64 {
+                    let ip: [u8; 4] = [rdata[0], rdata[1], rdata[2], rdata[3]]
+                    out.push(DnsRecord { name: move name, ttl, data: .A(ip) })
+                }
+            }
+            DNS_TYPE_AAAA => {
+                if rdata_len == 16u64 {
+                    let ip: [u8; 16] = [0u8; 16]
+                    for k in 0u64..16u64 {
+                        ip[k] = rdata[k]
+                    }
+                    out.push(DnsRecord { name: move name, ttl, data: .AAAA(ip) })
+                }
+            }
+            DNS_TYPE_CNAME => {
+                let target = std.text.from_utf8_lossy(rdata)
+                out.push(DnsRecord { name: move name, ttl, data: .Cname(move target) })
+            }
+            DNS_TYPE_TXT => {
+                if rdata_len < 2u64 {
+                    fail .FormatError
+                }
+                let scount = std.bytes.load_u16_le(rdata, 0u64).to_u64()
+                let items: Vec<str> = Vec.with_capacity(std.num.min(scount, 64u64))
+                let tp: u64 = 2u64
+                for _ in 0u64..scount {
+                    if tp >= rdata_len {
+                        fail .FormatError
+                    }
+                    let slen = rdata[tp].to_u64()
+                    tp += 1u64
+                    if rdata_len - tp < slen {
+                        fail .FormatError
+                    }
+                    items.push(std.text.from_utf8_lossy(rdata[tp..tp + slen]))
+                    tp += slen
+                }
+                out.push(DnsRecord { name: move name, ttl, data: .Txt(move items) })
+            }
+            DNS_TYPE_SRV => {
+                if rdata_len < 6u64 {
+                    fail .FormatError
+                }
+                let priority = std.bytes.load_u16_le(rdata, 0u64)
+                let weight = std.bytes.load_u16_le(rdata, 2u64)
+                let port = std.bytes.load_u16_le(rdata, 4u64)
+                let target = std.text.from_utf8_lossy(rdata[6u64..rdata_len])
+                out.push(DnsRecord {
+                    name: move name
+                    ttl
+                    data: .Srv { target: move target, priority, weight, port }
+                })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Real Apple OS `HttpTransport` layer backed by `NSURLSession` via `NetAppleFfi`.
+/// Keeps strict TLS validation enabled by default; passes `SECURITY_FLAG_IGNORE_*`
+/// opt-ins only when explicitly set by the caller on the request handle.
+pub layer HttpTransport.System: HttpTransport needs { NetAppleFfi } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        if NetAppleFfi.abi_version() != NET_APPLE_ABI_VERSION {
+            fail .InternalError
+        }
+        let method_bytes = std.bytes.of_str(req.method)
+        let url_bytes = std.bytes.of_str(req.url)
+        let hdr_wire = encode_headers_wire(req.headers)?
+        let body_len = req.body.len()
+        if method_bytes.len() > std.u32.MAX.to_u64()
+            || url_bytes.len() > std.u32.MAX.to_u64()
+            || hdr_wire.len() > std.u32.MAX.to_u64()
+            || body_len > std.u32.MAX.to_u64()
+        {
+            fail .InternalError
+        }
+        let redirect_policy = if req.disable_redirects {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        } else if req.redirect_policy <= WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS {
+            req.redirect_policy
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        }
+        let opts = NetHttpOpts {
+            timeout_ms: compute_timeout_ms(req.timeouts)
+            max_body_bytes: NET_DEFAULT_MAX_BODY_BYTES
+            redirect_policy
+            tls_ignore_flags: map_security_flags(req.security_flags)
+        }
+        let dummy: [u8; 1] = [0u8; 1]
+        let m_slice: [u8] = if method_bytes.is_empty() { dummy } else { method_bytes.view_of() }
+        let u_slice: [u8] = if url_bytes.is_empty() { dummy } else { url_bytes.view_of() }
+        let h_slice: [u8] = if hdr_wire.is_empty() { dummy } else { hdr_wire.view_of() }
+        let b_slice: [u8] = if body_len == 0u64 { dummy } else { req.body.view_of() }
+        let meta = NetHttpMeta {}
+        let rc = NetAppleFfi.http_request(
+            m_slice,
+            method_bytes.len().to_u32(),
+            u_slice,
+            url_bytes.len().to_u32(),
+            h_slice,
+            hdr_wire.len().to_u32(),
+            b_slice,
+            body_len.to_u32(),
+            opts,
+            mut meta,
+        )
+        if rc != NET_FFI_OK {
+            fail map_http_ffi_error(rc)
+        }
+        let resp_id = meta.resp_id
+        defer {
+            let _ = NetAppleFfi.http_free(resp_id)
+        }
+        if meta.status_code > 999u32 || meta.resp_id == 0u64 {
+            fail .InvalidServerResponse
+        }
+        let url_out = Vec.zeroed_u8(if meta.url_len == 0u32 { 1u64 } else { meta.url_len.to_u64() })
+        let hdr_out = Vec.zeroed_u8(if meta.headers_len == 0u32 { 1u64 } else { meta.headers_len.to_u64() })
+        let body_out = Vec.zeroed_u8(meta.body_len.to_u64())
+        let body_dummy: [u8; 1] = [0u8; 1]
+        let copy_rc = if meta.body_len == 0u32 {
+            NetAppleFfi.http_copy(
+                resp_id,
+                mut url_out.view_of_mut(),
+                meta.url_len,
+                mut hdr_out.view_of_mut(),
+                meta.headers_len,
+                mut body_dummy,
+                0u32,
+            )
+        } else {
+            NetAppleFfi.http_copy(
+                resp_id,
+                mut url_out.view_of_mut(),
+                meta.url_len,
+                mut hdr_out.view_of_mut(),
+                meta.headers_len,
+                mut body_out.view_of_mut(),
+                meta.body_len,
+            )
+        }
+        if copy_rc != NET_FFI_OK {
+            fail map_http_ffi_error(copy_rc)
+        }
+        let final_url = if meta.url_len == 0u32 {
+            req.url.clone()
+        } else {
+            std.text.from_utf8_lossy(url_out.view_of()[0..meta.url_len.to_u64()])
+        }
+        let headers = if meta.headers_len == 0u32 {
+            Vec.new()
+        } else {
+            decode_headers_wire(hdr_out.view_of()[0..meta.headers_len.to_u64()])?
+        }
+        let status_code = meta.status_code.to_u16()
+        HttpResponse {
+            status_code
+            status_text: default_reason_phrase(status_code)
+            version: "HTTP/1.1"
+            headers: move headers
+            body: move body_out
+            final_url: move final_url
+        }
+    }
+}
+
+/// Real Apple OS `DnsResolver` layer backed by POSIX `getaddrinfo` (`A`, `AAAA`,
+/// `ANY`) and `libresolv` `res_nquery` (`CNAME`, `TXT`, `SRV`) via `NetAppleFfi`.
+pub layer DnsResolver.System: DnsResolver needs { NetAppleFfi } {
+    fn query(name: str, record_type: u16, options: u32) -> Vec<DnsRecord> fails { DnsError } {
+        if NetAppleFfi.abi_version() != NET_APPLE_ABI_VERSION {
+            fail .ServerFailure
+        }
+        let name_bytes = std.bytes.of_str(name)
+        if name_bytes.is_empty() || name_bytes.len() > 255u64 {
+            fail .InvalidName
+        }
+        let wire = Vec.zeroed_u8(NET_DNS_WIRE_BUF_BYTES)
+        let out_len: u32 = 0u32
+        let rc = NetAppleFfi.dns_query(
+            name_bytes.view_of(),
+            name_bytes.len().to_u32(),
+            record_type,
+            options,
+            mut wire.view_of_mut(),
+            NET_DNS_WIRE_BUF_BYTES.to_u32(),
+            mut out_len,
+        )
+        if rc != NET_FFI_OK {
+            fail map_dns_ffi_error(rc)
+        }
+        if out_len.to_u64() > NET_DNS_WIRE_BUF_BYTES {
+            fail .FormatError
+        }
+        decode_dns_wire(wire.view_of()[0..out_len.to_u64()])?
+    }
+}

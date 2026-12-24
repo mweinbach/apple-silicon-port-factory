@@ -202,7 +202,7 @@ pub fn nt_query_information_process(
     length: u32,
     ret_len_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
-    if process_handle != CURRENT_PROCESS_HANDLE {
+    if !is_current_process_handle(state, process_handle) {
         return STATUS_INVALID_HANDLE
     }
     let len64 = length.to_u64()
@@ -251,7 +251,7 @@ pub fn nt_query_information_thread(
     length: u32,
     ret_len_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
-    if thread_handle != CURRENT_THREAD_HANDLE {
+    if !is_current_thread_handle(state, thread_handle) {
         return STATUS_INVALID_HANDLE
     }
     let len64 = length.to_u64()
@@ -546,6 +546,10 @@ pub fn rtl_nt_status_to_dos_error_no_teb(status: i32) -> u32 {
     if status == STATUS_INFO_LENGTH_MISMATCH { return ERROR_BAD_LENGTH }
     if status == STATUS_ACCESS_VIOLATION { return ERROR_NOACCESS }
     if status == STATUS_INVALID_HANDLE { return ERROR_INVALID_HANDLE }
+    if status == STATUS_INVALID_CID { return ERROR_INVALID_PARAMETER }
+    if status == STATUS_SECTION_TOO_BIG { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == STATUS_MAPPED_FILE_SIZE_ZERO { return ERROR_INVALID_DATA }
+    if status == STATUS_MAPPED_ALIGNMENT { return 1132u32 }
     if status == STATUS_INVALID_PARAMETER
         || status == STATUS_INVALID_PARAMETER_1
         || status == STATUS_INVALID_PARAMETER_2
@@ -686,7 +690,7 @@ pub fn nt_terminate_process(
     process_handle: u64,
     exit_status: u32,
 ) -> NtdllCallOutcome {
-    if process_handle == CURRENT_PROCESS_HANDLE {
+    if is_current_process_handle(state, process_handle) {
         state.exit_code = .Some(exit_status)
         return .TerminateProcess(exit_status)
     }
@@ -707,4 +711,197 @@ pub fn nt_terminate_thread(
         return .TerminateThread(exit_status)
     }
     .Return(status_to_u32(STATUS_INVALID_HANDLE))
+}
+
+/// `VerSetConditionMask(ConditionMask, TypeMask, Condition)`.
+/// Packs the 3-bit comparison operator `cond & 0x7` into the bitfield slot
+/// corresponding to `type_bit` (`VER_MINORVERSION`..`VER_PRODUCT_TYPE`).
+pub fn ver_set_condition_mask(mask: u64, type_bit: u32, cond: u8) -> u64 {
+    let c = (cond & 0x7u8).to_u64()
+    let shift: u64 = match type_bit {
+        0x0000_0001u32 => 0u64  // VER_MINORVERSION
+        0x0000_0002u32 => 3u64  // VER_MAJORVERSION
+        0x0000_0004u32 => 6u64  // VER_BUILDNUMBER
+        0x0000_0008u32 => 9u64  // VER_PLATFORMID
+        0x0000_0010u32 => 12u64 // VER_SERVICEPACKMINOR
+        0x0000_0020u32 => 15u64 // VER_SERVICEPACKMAJOR
+        0x0000_0040u32 => 18u64 // VER_SUITENAME
+        0x0000_0080u32 => 21u64 // VER_PRODUCT_TYPE
+        _ => return mask
+    }
+    (mask & (std.u64.MAX ^ (0x7u64 << shift))) | (c << shift)
+}
+
+/// `NtAllocateLocallyUniqueId(Luid)`.
+/// Writes a strictly monotonic, non-zero 64-bit `LUID` above reserved well-known
+/// Windows LUID values (`>= 0x1000`).
+pub fn nt_allocate_locally_unique_id(
+    mut state: NtdllState,
+    luid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if luid_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let val = if state.next_luid < 0x1000u64 { 0x1000u64 } else { state.next_luid }
+    if !guest_write_u64(luid_va, val) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    state.next_luid = if val == std.u64.MAX { 0x1000u64 } else { val + 1u64 }
+    STATUS_SUCCESS
+}
+
+/// `NtOpenProcess(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId)`.
+/// Opens a closeable handle to the current process when `ClientId->UniqueProcess`
+/// matches `state.config.pid` (with `UniqueThread == 0`). Rejects unknown PIDs
+/// honestly with `STATUS_INVALID_CID`.
+pub fn nt_open_process(
+    mut state: NtdllState,
+    handle_out_va: u64,
+    _desired_access: u32,
+    obj_attrs_va: u64,
+    client_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let oa_opt = match read_opt_object_attributes(obj_attrs_va) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    if client_id_va == 0 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(uniq_proc) = guest_read_u64(client_id_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(uniq_thr) = guest_read_u64(client_id_va + 8u64) else { return STATUS_ACCESS_VIOLATION }
+    if uniq_proc != state.config.pid.to_u64() || uniq_thr != 0u64 {
+        return STATUS_INVALID_CID
+    }
+    let flags = match oa_opt {
+        .Some(oa) => handle_flags_from_obj_attrs(oa.attributes)
+        .None => 0u32
+    }
+    let h = try {
+        insert_extra_object(mut state, flags, 0u64, 0u32, .Process(state.config.pid))?
+    } catch {
+        e => return map_handle_err(e)
+    }
+    if !guest_write_u64(handle_out_va, h) {
+        rollback_extra_object(mut state, h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle)`.
+/// Accepts `CURRENT_PROCESS_HANDLE` (or a duplicated process handle) and writes
+/// `CURRENT_PROCESS_TOKEN` (`-4`), matching `win32_kernel32.open_process_token`.
+pub fn nt_open_process_token(
+    state: NtdllState,
+    process_handle: u64,
+    _desired_access: u32,
+    token_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if token_handle_va == 0 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !is_current_process_handle(state, process_handle) {
+        return STATUS_INVALID_HANDLE
+    }
+    if !guest_write_u64(token_handle_va, CURRENT_PROCESS_TOKEN) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtGetCurrentProcessorNumber()`. Returns logical processor `0` in group `0`.
+pub fn nt_get_current_processor_number() -> u32 {
+    0u32
+}
+
+/// `NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength)`.
+/// Validates `ThreadHandle` (current thread or duplicate) and supports
+/// `ThreadPriority` (`2`), `ThreadBasePriority` (`3`), `ThreadAffinityMask` (`4`),
+/// `ThreadIdealProcessor` (`13`), `ThreadGroupInformation` (`30`), and
+/// `ThreadNameInformation` (`38`); returns `STATUS_INVALID_INFO_CLASS` otherwise.
+pub fn nt_set_information_thread(
+    state: NtdllState,
+    thread_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_current_thread_handle(state, thread_handle) {
+        return STATUS_INVALID_HANDLE
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        THREAD_PRIORITY_CLASS | THREAD_BASE_PRIORITY_CLASS | THREAD_IDEAL_PROCESSOR_CLASS => {
+            if len64 != 4u64 { return STATUS_INFO_LENGTH_MISMATCH }
+            if guest_read_u32(info_va).is_none() { return STATUS_ACCESS_VIOLATION }
+            STATUS_SUCCESS
+        }
+        THREAD_AFFINITY_MASK_CLASS => {
+            if len64 != 8u64 { return STATUS_INFO_LENGTH_MISMATCH }
+            let .Some(mask) = guest_read_u64(info_va) else { return STATUS_ACCESS_VIOLATION }
+            if (mask & active_processor_mask(state.config.processor_count)) == 0u64 {
+                return STATUS_INVALID_PARAMETER
+            }
+            STATUS_SUCCESS
+        }
+        THREAD_GROUP_INFORMATION_CLASS => {
+            if len64 != GROUP_AFFINITY_SIZE { return STATUS_INFO_LENGTH_MISMATCH }
+            let .Some(mask) = guest_read_u64(info_va) else { return STATUS_ACCESS_VIOLATION }
+            if (mask & active_processor_mask(state.config.processor_count)) == 0u64 {
+                return STATUS_INVALID_PARAMETER
+            }
+            STATUS_SUCCESS
+        }
+        THREAD_NAME_INFORMATION_CLASS => {
+            if len64 != win32_abi_core.UNICODE_STRING_SIZE { return STATUS_INFO_LENGTH_MISMATCH }
+            if read_unicode_string_hdr(info_va).is_none() { return STATUS_ACCESS_VIOLATION }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS
+    }
+}
+
+/// `NtSetInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength)`.
+/// Validates `ProcessHandle` (current process or duplicate) and supports
+/// `ProcessDefaultHardErrorMode` (`12`), `ProcessPriorityClass` (`18`), and
+/// `ProcessAffinityMask` (`21`); returns `STATUS_INVALID_INFO_CLASS` otherwise.
+pub fn nt_set_information_process(
+    mut state: NtdllState,
+    process_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_current_process_handle(state, process_handle) {
+        return STATUS_INVALID_HANDLE
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
+            if len64 != 4u64 { return STATUS_INFO_LENGTH_MISMATCH }
+            let .Some(mode) = guest_read_u32(info_va) else { return STATUS_ACCESS_VIOLATION }
+            state.hard_error_mode = mode
+            STATUS_SUCCESS
+        }
+        PROCESS_PRIORITY_CLASS_INFO => {
+            if len64 != 2u64 { return STATUS_INFO_LENGTH_MISMATCH }
+            let .Some(b0) = guest_read_u8(info_va) else { return STATUS_ACCESS_VIOLATION }
+            let .Some(b1) = guest_read_u8(info_va + 1u64) else { return STATUS_ACCESS_VIOLATION }
+            state.priority_class = b0.to_u16() | (b1.to_u16() << 8u16)
+            STATUS_SUCCESS
+        }
+        PROCESS_AFFINITY_MASK_CLASS => {
+            if len64 != 8u64 { return STATUS_INFO_LENGTH_MISMATCH }
+            let .Some(mask) = guest_read_u64(info_va) else { return STATUS_ACCESS_VIOLATION }
+            if (mask & active_processor_mask(state.config.processor_count)) == 0u64 {
+                return STATUS_INVALID_PARAMETER
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS
+    }
 }

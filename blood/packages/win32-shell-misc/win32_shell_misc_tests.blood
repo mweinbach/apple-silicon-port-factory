@@ -321,7 +321,7 @@ test "registry covers all seven dlls ordinals and api sets" {
     assert COMCTL32_EXPORT_COUNT + SHCORE_EXPORT_COUNT + USERENV_EXPORT_COUNT
         + UXTHEME_EXPORT_COUNT + DWMAPI_EXPORT_COUNT + IPHLPAPI_EXPORT_COUNT
         + PSAPI_EXPORT_COUNT == TOTAL_EXPORT_COUNT
-    assert TOTAL_EXPORT_COUNT == 107
+    assert TOTAL_EXPORT_COUNT == 108
 
     let bad_reg = win32_abi_core.DllRegistry.new()
     assert (try register_exports_at(mut bad_reg, 0, 16)) is .Err(.NullBase)
@@ -363,20 +363,15 @@ test "registry covers all seven dlls ordinals and api sets" {
     // win32_services.c: userenv.dll must not export RegOpenKeyExW.
     assert_not_found_export(reg, "userenv.dll", .Name("RegOpenKeyExW"))
 
-    // win32_services.c: uxtheme.dll ordinal 61 == OpenThemeDataEx; #17 is noname stub only.
+    // win32_services.c: uxtheme.dll ordinal 61 == OpenThemeDataEx; #17 is ordinal-only FnPtr.
     let open_ex = assert_resolve_fn(reg, "uxtheme.dll", .Name("OpenThemeDataEx"))
     assert assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(61)) == open_ex
     assert_not_found_export(reg, "uxtheme.dll", .Ordinal(2521))
     assert_not_found_export(reg, "uxtheme.dll", .Name("OpenThemeFileFromData"))
     assert_not_found_export(reg, "uxtheme.dll", .Name("#17"))
-    match (try reg.resolve_ordinal("uxtheme.dll", 17)) {
-        .Ok(.WineStub { module, key, syscall }) => {
-            assert module == "uxtheme.dll"
-            assert key == .Ordinal(17)
-            assert !syscall
-        }
-        _ => assert false
-    }
+    let o17 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(17))
+    assert o17 == DISPATCH_BASE + (EXP_OPEN_THEME_FILE_FROM_DATA.to_u64() * DISPATCH_STRIDE)
+    assert o17 != open_ex
 
     // Dark-mode ordinals 132/133/135/136 are ordinal-only and distinct.
     let o132 = assert_resolve_fn(reg, "uxtheme.dll", .Ordinal(132))
@@ -996,6 +991,26 @@ test "uxtheme classic and enabled handles plus dark mode ordinals" {
         assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(135), mode_args2) == .Some(2)
         assert dispatch_shell_misc_export(mut st, "uxtheme.dll", .Ordinal(136), z) == .Some(0)
         assert st.menu_theme_flush_count == 1
+
+        // Ordinal #17 (`OpenThemeFileFromData`): E_POINTER on null out, E_HANDLE on bad/closed HTHEME
+        // (zeroing unaligned out pointer), and honest E_NOTIMPL on a live synthetic HTHEME.
+        let tf_out = base + 0x503u64
+        assert guest_write_u64(tf_out, 0xDEAD_BEEF_CAFE_BABEu64)
+        assert dispatch_shell_misc_export(
+            mut st, "uxtheme.dll", .Ordinal(17), Win64Args.from_host_call(0, 0, 0, 0, 0),
+        ) == .Some(i32_to_rax(E_POINTER))
+        assert dispatch_shell_misc_export(
+            mut st, "uxtheme.dll", .Ordinal(17), Win64Args.from_host_call(0, tf_out, 0, 0, 0),
+        ) == .Some(i32_to_rax(E_HANDLE))
+        assert guest_read_u64(tf_out) == .Some(0u64)
+        assert guest_write_u64(tf_out, 0x1111_2222_3333_4444u64)
+        assert open_theme_file_from_data(st, h1, tf_out) == E_HANDLE
+        assert guest_read_u64(tf_out) == .Some(0u64)
+        assert guest_write_u64(tf_out, 0x5555_6666_7777_8888u64)
+        assert dispatch_shell_misc_export(
+            mut st, "uxtheme.dll", .Ordinal(17), Win64Args.from_host_call(h2, tf_out, 0, 0, 0),
+        ) == .Some(i32_to_rax(E_NOTIMPL))
+        assert guest_read_u64(tf_out) == .Some(0u64)
 
         st.destroy()
         free_test_region(base, len)

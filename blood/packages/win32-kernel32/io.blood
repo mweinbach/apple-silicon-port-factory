@@ -47,6 +47,96 @@ pub fn close_handle(
     1
 }
 
+/// Additive outcome returned by `duplicate_handle_checked` so embedding runners
+/// can intercept external tagged handles (such as runner-owned `0x39` thread
+/// handles) without altering `duplicate_handle` or `K32CallOutcome` (<= 64 B).
+@derive(Copy, Eq, Show)
+pub enum DuplicateHandleOutcome {
+    /// Fully handled by `win32-kernel32` / `win32-ntdll`; carries the Win32 `BOOL` (`0`/`1`).
+    Handled(u32)
+    /// `source_handle` carries a non-zero top-byte tag not owned by `kernel32` or `ntdll`.
+    ExternalSource {
+        pub source_handle: u64
+        pub target_process: u64
+        pub target_handle_va: u64
+        pub inherit_handle: bool
+        pub close_source: bool
+        pub same_access: bool
+    }
+}
+
+/// Checked variant of `DuplicateHandle` that validates options and process
+/// handles, routes `K32_EXT_HANDLE_TAG` handles to `duplicate_k32_ext_handle`,
+/// reports unowned tagged handles (e.g. `0x39` runner thread handles) as
+/// `.ExternalSource`, and otherwise delegates to `duplicate_handle` (including
+/// pseudo-handles `-1` and `-2`).
+pub fn duplicate_handle_checked(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    src_process: u64,
+    src_handle: u64,
+    dst_process: u64,
+    dst_handle_va: u64,
+    desired_access: u32,
+    inherit_handle: u32,
+    options: u32,
+) -> DuplicateHandleOutcome needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if (options & (std.u32.MAX ^ DUP_VALID_WIN32_OPTIONS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .Handled(0)
+    }
+    if !win32_ntdll.is_current_process_handle(nt, src_process) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .Handled(0)
+    }
+    if dst_process != 0 && !win32_ntdll.is_current_process_handle(nt, dst_process) {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return .Handled(0)
+    }
+    if is_k32_ext_handle(src_handle) {
+        return .Handled(duplicate_k32_ext_handle(
+            mut state,
+            src_process,
+            src_handle,
+            dst_process,
+            dst_handle_va,
+            desired_access,
+            inherit_handle,
+            options,
+        ))
+    }
+    let top = src_handle & TP_HANDLE_TAG_MASK
+    let is_pseudo = src_handle == CURRENT_PROCESS_HANDLE
+        || src_handle == CURRENT_THREAD_HANDLE
+        || src_handle == CURRENT_PROCESS_TOKEN
+        || src_handle == INVALID_HANDLE_VALUE
+        || is_default_std_handle(src_handle)
+    let is_k32_local = is_k32_owned_handle(src_handle)
+        || is_find_handle(src_handle)
+        || top == TP_HANDLE_TAG
+        || top == HGLOBAL_HANDLE_TAG
+    if top != 0u64 && !is_pseudo && !is_k32_local && nt.handles.flags(src_handle).is_none() {
+        return .ExternalSource {
+            source_handle: src_handle
+            target_process: dst_process
+            target_handle_va: dst_handle_va
+            inherit_handle: inherit_handle != 0u32
+            close_source: (options & win32_ntdll.DUPLICATE_CLOSE_SOURCE) != 0u32
+            same_access: (options & win32_ntdll.DUPLICATE_SAME_ACCESS) != 0u32
+        }
+    }
+    .Handled(duplicate_handle(
+        mut nt,
+        src_process,
+        src_handle,
+        dst_process,
+        dst_handle_va,
+        desired_access,
+        inherit_handle,
+        options,
+    ))
+}
+
 /// `DuplicateHandle(hSourceProcessHandle, hSourceHandle, hTargetProcessHandle, lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions)`.
 pub fn duplicate_handle(
     mut nt: win32_ntdll.NtdllState,
@@ -928,18 +1018,35 @@ priv fn file_attrs_from_stat(meta: std.sys.Stat) -> u32 {
     win32_ntdll.FILE_ATTRIBUTE_NORMAL
 }
 
-priv fn get_file_attributes_str(
+priv fn resolve_ci_imm(
     nt: win32_ntdll.NtdllState,
     path: str,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let host = try {
-        nt.vfs.resolve_case_insensitive(path)?
-    } catch {
-        e => {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    match (try nt.vfs.resolve_case_insensitive(path)) {
+        .Ok(host) => .Some(move host)
+        .Err(e) => {
             fail_vfs(e)
-            return INVALID_FILE_ATTRIBUTES
+            .None
         }
     }
+}
+
+priv fn resolve_ci_cached(
+    mut nt: win32_ntdll.NtdllState,
+    path: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    match (try nt.vfs.resolve_case_insensitive_cached(path)) {
+        .Ok(host) => .Some(move host)
+        .Err(e) => {
+            fail_vfs(e)
+            .None
+        }
+    }
+}
+
+priv fn get_file_attributes_host(
+    host: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
         std.sys.Fs.stat(host)?
     } catch {
@@ -959,7 +1066,20 @@ pub fn get_file_attributes_a(
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
         return INVALID_FILE_ATTRIBUTES
     }
-    get_file_attributes_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host(host)
+}
+
+/// `GetFileAttributesA(lpFileName)` using `Vfs.resolve_case_insensitive_cached`.
+pub fn get_file_attributes_a_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host(host)
 }
 
 /// `GetFileAttributesW(lpFileName)`.
@@ -970,27 +1090,26 @@ pub fn get_file_attributes_w(
     let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
         return INVALID_FILE_ATTRIBUTES
     }
-    get_file_attributes_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host(host)
 }
 
-priv fn get_file_attributes_ex_str(
-    nt: win32_ntdll.NtdllState,
-    path: str,
-    info_level: u32,
+/// `GetFileAttributesW(lpFileName)` using `Vfs.resolve_case_insensitive_cached`.
+pub fn get_file_attributes_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host(host)
+}
+
+priv fn get_file_attributes_ex_host(
+    host: str,
     info_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    let host = try {
-        nt.vfs.resolve_case_insensitive(path)?
-    } catch {
-        e => {
-            fail_vfs(e)
-            return 0
-        }
-    }
     let meta = try {
         std.sys.Fs.stat(host)?
     } catch {
@@ -1025,7 +1144,28 @@ pub fn get_file_attributes_ex_a(
     info_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    get_file_attributes_ex_str(nt, path, info_level, info_va)
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    get_file_attributes_ex_host(host, info_va)
+}
+
+/// `GetFileAttributesExA` using `Vfs.resolve_case_insensitive_cached`.
+pub fn get_file_attributes_ex_a_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    get_file_attributes_ex_host(host, info_va)
 }
 
 /// `GetFileAttributesExW(lpFileName, fInfoLevelId, lpFileInformation)`.
@@ -1036,21 +1176,33 @@ pub fn get_file_attributes_ex_w(
     info_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    get_file_attributes_ex_str(nt, path, info_level, info_va)
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    get_file_attributes_ex_host(host, info_va)
 }
 
-priv fn delete_file_str(
-    nt: win32_ntdll.NtdllState,
-    path: str,
+/// `GetFileAttributesExW` using `Vfs.resolve_case_insensitive_cached`.
+pub fn get_file_attributes_ex_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let host = try {
-        nt.vfs.resolve_case_insensitive(path)?
-    } catch {
-        e => {
-            fail_vfs(e)
-            return 0
-        }
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
     }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    get_file_attributes_ex_host(host, info_va)
+}
+
+priv fn delete_file_host(
+    host: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
         std.sys.Fs.stat(host)?
     } catch {
@@ -1079,7 +1231,22 @@ pub fn delete_file_a(
     lp_file_name: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    delete_file_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    delete_file_host(host)
+}
+
+/// `DeleteFileA(lpFileName)` with cached VFS lookup and invalidation on delete.
+pub fn delete_file_a_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    let ok = delete_file_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_path(host)
+    }
+    ok
 }
 
 /// `DeleteFileW(lpFileName)`.
@@ -1088,21 +1255,27 @@ pub fn delete_file_w(
     lp_file_name: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    delete_file_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    delete_file_host(host)
 }
 
-priv fn create_directory_str(
-    nt: win32_ntdll.NtdllState,
-    path: str,
+/// `DeleteFileW(lpFileName)` with cached VFS lookup and invalidation on delete.
+pub fn delete_file_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let host = try {
-        nt.vfs.resolve_case_insensitive(path)?
-    } catch {
-        e => {
-            fail_vfs(e)
-            return 0
-        }
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    let ok = delete_file_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_path(host)
     }
+    ok
+}
+
+priv fn create_directory_host(
+    host: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let res = try std.sys.Fs.create_dir_mode(host, 0o755)
     match res {
         .Ok(()) => 1
@@ -1124,7 +1297,23 @@ pub fn create_directory_a(
     _security_attrs_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    create_directory_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    create_directory_host(host)
+}
+
+/// `CreateDirectoryA` with cached VFS lookup and invalidation on creation.
+pub fn create_directory_a_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    _security_attrs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    let ok = create_directory_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_path(host)
+    }
+    ok
 }
 
 /// `CreateDirectoryW(lpPathName, lpSecurityAttributes)`.
@@ -1134,34 +1323,48 @@ pub fn create_directory_w(
     _security_attrs_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    create_directory_str(nt, path)
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    create_directory_host(host)
 }
 
-priv fn remove_directory_str(
+/// `CreateDirectoryW` with cached VFS lookup and invalidation on creation.
+pub fn create_directory_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    _security_attrs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
+    let ok = create_directory_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_path(host)
+    }
+    ok
+}
+
+priv fn normalize_non_root_dir(
     nt: win32_ntdll.NtdllState,
     path: str,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
     let norm = try {
         nt.vfs.normalize(path)?
     } catch {
         e => {
             fail_vfs(e)
-            return 0
+            return .None
         }
     }
     // Never allow removing a virtual drive root (e.g. `C:\`).
     if norm.len() <= 3 && norm.ends_with("\\") {
         set_last_error_raw(ERROR_ACCESS_DENIED)
-        return 0
+        return .None
     }
-    let host = try {
-        nt.vfs.resolve_case_insensitive(norm)?
-    } catch {
-        e => {
-            fail_vfs(e)
-            return 0
-        }
-    }
+    .Some(move norm)
+}
+
+priv fn remove_directory_host(
+    host: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
         std.sys.Fs.stat(host)?
     } catch {
@@ -1212,7 +1415,25 @@ pub fn remove_directory_a(
     lp_path_name: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    remove_directory_str(nt, path)
+    let .Some(norm) = normalize_non_root_dir(nt, path) else { return 0 }
+    let .Some(host) = resolve_ci_imm(nt, norm) else { return 0 }
+    remove_directory_host(host)
+}
+
+/// `RemoveDirectoryA` with cached VFS lookup and invalidation on removal.
+pub fn remove_directory_a_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(norm) = normalize_non_root_dir(nt, path) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, norm) else { return 0 }
+    let ok = remove_directory_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_dir(host)
+        nt.vfs.invalidate_path(host)
+    }
+    ok
 }
 
 /// `RemoveDirectoryW(lpPathName)`.
@@ -1221,7 +1442,25 @@ pub fn remove_directory_w(
     lp_path_name: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
-    remove_directory_str(nt, path)
+    let .Some(norm) = normalize_non_root_dir(nt, path) else { return 0 }
+    let .Some(host) = resolve_ci_imm(nt, norm) else { return 0 }
+    remove_directory_host(host)
+}
+
+/// `RemoveDirectoryW` with cached VFS lookup and invalidation on removal.
+pub fn remove_directory_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(norm) = normalize_non_root_dir(nt, path) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, norm) else { return 0 }
+    let ok = remove_directory_host(host)
+    if ok != 0 {
+        nt.vfs.invalidate_dir(host)
+        nt.vfs.invalidate_path(host)
+    }
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,7 +1708,7 @@ priv fn set_current_directory_str(
         }
     }
     let host = try {
-        nt.vfs.resolve_case_insensitive(norm)?
+        nt.vfs.resolve_case_insensitive_cached(norm)?
     } catch {
         e => {
             fail_vfs(e)
@@ -1724,29 +1963,26 @@ priv fn write_temp_file_name_out(
     }
 }
 
-priv fn get_temp_file_name_common(
-    mut state: Kernel32State,
+priv fn get_temp_file_name_prepare(
     nt: win32_ntdll.NtdllState,
     dir_raw: str,
     prefix_raw: str,
-    u_unique: u32,
     out_va: u64,
-    is_wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> Option<(str, str)> needs { port_guest_mem.GuestMemSys } {
     if dir_raw.is_empty() || out_va == 0 {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
+        return .None
     }
     let .Some(prefix) = sanitize_temp_prefix(prefix_raw) else {
         set_last_error_raw(ERROR_INVALID_NAME)
-        return 0
+        return .None
     }
     let norm = try {
         nt.vfs.normalize(dir_raw)?
     } catch {
         e => {
             fail_vfs(e)
-            return 0
+            return .None
         }
     }
     let dir_norm = if norm.ends_with("\\") {
@@ -1756,64 +1992,115 @@ priv fn get_temp_file_name_common(
         d.push("\\")
         d
     }
-    let unique16 = (u_unique & 0xFFFFu32).to_u16()
-    if unique16 != 0u16 {
-        let win_path = build_temp_win_path(dir_norm, prefix, unique16)
-        if !write_temp_file_name_out(out_va, win_path, is_wide) {
-            return 0
-        }
-        return unique16.to_u32()
-    }
-    // `uUnique == 0` (or low 16 bits zero): verify directory exists and create an exclusive file.
-    let dir_host = try {
-        nt.vfs.resolve_case_insensitive(dir_norm)?
-    } catch {
-        e => {
-            fail_vfs(e)
-            return 0
-        }
-    }
+    .Some((move dir_norm, move prefix))
+}
+
+priv fn check_temp_dir_exists(dir_host: str) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
         std.sys.Fs.stat(dir_host)?
     } catch {
         e => {
             let _ = e.kind
             set_last_error_raw(ERROR_DIRECTORY)
-            return 0
+            return false
         }
     }
     if !(meta.kind is .Dir) {
         set_last_error_raw(ERROR_DIRECTORY)
-        return 0
+        return false
     }
+    true
+}
+
+priv fn temp_path_fits(win_path: str, is_wide: bool) -> bool {
+    if is_wide {
+        win32_rt_base.utf16_code_unit_len(win_path) + 1 <= MAX_PATH
+    } else {
+        win_path.len() + 1 <= MAX_PATH
+    }
+}
+
+priv fn get_temp_file_name_common(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    dir_raw: str,
+    prefix_raw: str,
+    u_unique: u32,
+    out_va: u64,
+    is_wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some((dir_norm, prefix)) = get_temp_file_name_prepare(nt, dir_raw, prefix_raw, out_va) else { return 0 }
+    let unique16 = (u_unique & 0xFFFFu32).to_u16()
+    if unique16 != 0u16 {
+        let win_path = build_temp_win_path(dir_norm, prefix, unique16)
+        if !write_temp_file_name_out(out_va, win_path, is_wide) { return 0 }
+        return unique16.to_u32()
+    }
+    let .Some(dir_host) = resolve_ci_imm(nt, dir_norm) else { return 0 }
+    if !check_temp_dir_exists(dir_host) { return 0 }
     let start_id = if state.next_temp_file_id == 0u16 { 1u16 } else { state.next_temp_file_id }
     let cand = start_id
     for _ in 0u32..65_535u32 {
         let win_path = build_temp_win_path(dir_norm, prefix, cand)
-        let fits = if is_wide {
-            win32_rt_base.utf16_code_unit_len(win_path) + 1 <= MAX_PATH
-        } else {
-            win_path.len() + 1 <= MAX_PATH
-        }
-        if !fits {
+        if !temp_path_fits(win_path, is_wide) {
             set_last_error_raw(ERROR_BUFFER_OVERFLOW)
             return 0
         }
-        let host_path = try {
-            nt.vfs.resolve_case_insensitive(win_path)?
-        } catch {
-            e => {
-                fail_vfs(e)
-                return 0
-            }
-        }
+        let .Some(host_path) = resolve_ci_imm(nt, win_path) else { return 0 }
         match (try std.sys.Fs.open(host_path, .ReadWriteCreateNew)) {
             .Ok(fd) => {
                 std.sys.Fs.close_quiet(move fd)
                 state.next_temp_file_id = if cand == 0xFFFFu16 { 1u16 } else { cand + 1u16 }
-                if !write_temp_file_name_out(out_va, win_path, is_wide) {
+                if !write_temp_file_name_out(out_va, win_path, is_wide) { return 0 }
+                set_last_error_raw(ERROR_SUCCESS)
+                return cand.to_u32()
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    set_last_error_raw(map_io_error(e))
                     return 0
                 }
+            }
+        }
+        cand = if cand == 0xFFFFu16 { 1u16 } else { cand + 1u16 }
+    }
+    set_last_error_raw(ERROR_FILE_EXISTS)
+    0
+}
+
+priv fn get_temp_file_name_common_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    dir_raw: str,
+    prefix_raw: str,
+    u_unique: u32,
+    out_va: u64,
+    is_wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some((dir_norm, prefix)) = get_temp_file_name_prepare(nt, dir_raw, prefix_raw, out_va) else { return 0 }
+    let unique16 = (u_unique & 0xFFFFu32).to_u16()
+    if unique16 != 0u16 {
+        let win_path = build_temp_win_path(dir_norm, prefix, unique16)
+        if !write_temp_file_name_out(out_va, win_path, is_wide) { return 0 }
+        return unique16.to_u32()
+    }
+    let .Some(dir_host) = resolve_ci_cached(mut nt, dir_norm) else { return 0 }
+    if !check_temp_dir_exists(dir_host) { return 0 }
+    let start_id = if state.next_temp_file_id == 0u16 { 1u16 } else { state.next_temp_file_id }
+    let cand = start_id
+    for _ in 0u32..65_535u32 {
+        let win_path = build_temp_win_path(dir_norm, prefix, cand)
+        if !temp_path_fits(win_path, is_wide) {
+            set_last_error_raw(ERROR_BUFFER_OVERFLOW)
+            return 0
+        }
+        let .Some(host_path) = resolve_ci_cached(mut nt, win_path) else { return 0 }
+        match (try std.sys.Fs.open(host_path, .ReadWriteCreateNew)) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                nt.vfs.invalidate_path(host_path)
+                state.next_temp_file_id = if cand == 0xFFFFu16 { 1u16 } else { cand + 1u16 }
+                if !write_temp_file_name_out(out_va, win_path, is_wide) { return 0 }
                 set_last_error_raw(ERROR_SUCCESS)
                 return cand.to_u32()
             }
@@ -1844,6 +2131,20 @@ pub fn get_temp_file_name_a(
     get_temp_file_name_common(mut state, nt, dir, prefix, u_unique, lp_temp_file_name, false)
 }
 
+/// `GetTempFileNameA` with cached VFS lookup and invalidation on exclusive create.
+pub fn get_temp_file_name_a_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    lp_prefix: u64,
+    u_unique: u32,
+    lp_temp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(dir) = read_guest_cstr(lp_path_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    let .Some(prefix) = read_guest_cstr(lp_prefix, ERROR_INVALID_PARAMETER) else { return 0 }
+    get_temp_file_name_common_cached(mut state, mut nt, dir, prefix, u_unique, lp_temp_file_name, false)
+}
+
 /// `GetTempFileNameW(lpPathName, lpPrefixString, uUnique, lpTempFileName)`.
 pub fn get_temp_file_name_w(
     mut state: Kernel32State,
@@ -1856,6 +2157,20 @@ pub fn get_temp_file_name_w(
     let .Some(dir) = read_guest_wstr(lp_path_name, ERROR_INVALID_PARAMETER) else { return 0 }
     let .Some(prefix) = read_guest_wstr(lp_prefix, ERROR_INVALID_PARAMETER) else { return 0 }
     get_temp_file_name_common(mut state, nt, dir, prefix, u_unique, lp_temp_file_name, true)
+}
+
+/// `GetTempFileNameW` with cached VFS lookup and invalidation on exclusive create.
+pub fn get_temp_file_name_w_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    lp_prefix: u64,
+    u_unique: u32,
+    lp_temp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(dir) = read_guest_wstr(lp_path_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    let .Some(prefix) = read_guest_wstr(lp_prefix, ERROR_INVALID_PARAMETER) else { return 0 }
+    get_temp_file_name_common_cached(mut state, mut nt, dir, prefix, u_unique, lp_temp_file_name, true)
 }
 
 // ---------------------------------------------------------------------------

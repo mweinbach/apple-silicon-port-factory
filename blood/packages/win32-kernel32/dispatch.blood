@@ -485,12 +485,15 @@ pub const EXP_GET_CURRENT_PROCESSOR_NUMBER_EX: u32 = 445
 pub const EXP_OPEN_PROCESS_TOKEN: u32 = 446
 pub const EXP_GET_THREAD_ID: u32 = 447
 pub const EXP_RTL_RESTORE_CONTEXT: u32 = 448
+pub const EXP_RTL_ADD_GROWABLE_FUNCTION_TABLE: u32 = 449
+pub const EXP_RTL_DELETE_GROWABLE_FUNCTION_TABLE: u32 = 450
+pub const EXP_RTL_GROW_FUNCTION_TABLE: u32 = 451
 
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 449
+pub const KERNEL32_EXPORT_COUNT: u32 = 452
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 449] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 452] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -940,6 +943,9 @@ pub const KERNEL32_EXPORT_NAMES: [str; 449] = [
     "OpenProcessToken",
     "GetThreadId",
     "RtlRestoreContext",
+    "RtlAddGrowableFunctionTable",
+    "RtlDeleteGrowableFunctionTable",
+    "RtlGrowFunctionTable",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -1102,20 +1108,20 @@ pub fn dispatch_kernel32_by_id(
         EXP_GET_FILE_SIZE_EX => ret32(get_file_size_ex(mut state, nt, args.arg(0), args.arg(1)))
         EXP_SET_END_OF_FILE => ret32(set_end_of_file(mut state, mut nt, args.arg(0)))
         EXP_GET_FILE_TYPE => ret32(get_file_type_with_state(state, nt, args.arg(0)))
-        EXP_GET_FILE_ATTRIBUTES_A => ret32(get_file_attributes_a(nt, args.arg(0)))
-        EXP_GET_FILE_ATTRIBUTES_W => ret32(get_file_attributes_w(nt, args.arg(0)))
-        EXP_GET_FILE_ATTRIBUTES_EX_A => ret32(get_file_attributes_ex_a(
-            nt, args.arg(0), args.u32(1), args.arg(2),
+        EXP_GET_FILE_ATTRIBUTES_A => ret32(get_file_attributes_a_cached(mut nt, args.arg(0)))
+        EXP_GET_FILE_ATTRIBUTES_W => ret32(get_file_attributes_w_cached(mut nt, args.arg(0)))
+        EXP_GET_FILE_ATTRIBUTES_EX_A => ret32(get_file_attributes_ex_a_cached(
+            mut nt, args.arg(0), args.u32(1), args.arg(2),
         ))
-        EXP_GET_FILE_ATTRIBUTES_EX_W => ret32(get_file_attributes_ex_w(
-            nt, args.arg(0), args.u32(1), args.arg(2),
+        EXP_GET_FILE_ATTRIBUTES_EX_W => ret32(get_file_attributes_ex_w_cached(
+            mut nt, args.arg(0), args.u32(1), args.arg(2),
         ))
-        EXP_DELETE_FILE_A => ret32(delete_file_a(nt, args.arg(0)))
-        EXP_DELETE_FILE_W => ret32(delete_file_w(nt, args.arg(0)))
-        EXP_CREATE_DIRECTORY_A => ret32(create_directory_a(nt, args.arg(0), args.arg(1)))
-        EXP_CREATE_DIRECTORY_W => ret32(create_directory_w(nt, args.arg(0), args.arg(1)))
-        EXP_REMOVE_DIRECTORY_A => ret32(remove_directory_a(nt, args.arg(0)))
-        EXP_REMOVE_DIRECTORY_W => ret32(remove_directory_w(nt, args.arg(0)))
+        EXP_DELETE_FILE_A => ret32(delete_file_a_cached(mut nt, args.arg(0)))
+        EXP_DELETE_FILE_W => ret32(delete_file_w_cached(mut nt, args.arg(0)))
+        EXP_CREATE_DIRECTORY_A => ret32(create_directory_a_cached(mut nt, args.arg(0), args.arg(1)))
+        EXP_CREATE_DIRECTORY_W => ret32(create_directory_w_cached(mut nt, args.arg(0), args.arg(1)))
+        EXP_REMOVE_DIRECTORY_A => ret32(remove_directory_a_cached(mut nt, args.arg(0)))
+        EXP_REMOVE_DIRECTORY_W => ret32(remove_directory_w_cached(mut nt, args.arg(0)))
         EXP_FLUSH_FILE_BUFFERS => {
             let h = args.arg(0)
             if is_k32_ext_handle(h) {
@@ -1554,11 +1560,11 @@ pub fn dispatch_kernel32_by_id(
         EXP_SET_THREAD_AFFINITY_MASK => .Return64(set_thread_affinity_mask(
             mut state, nt, args.arg(0), args.arg(1),
         ))
-        EXP_GET_TEMP_FILE_NAME_A => ret32(get_temp_file_name_a(
-            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        EXP_GET_TEMP_FILE_NAME_A => ret32(get_temp_file_name_a_cached(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
         ))
-        EXP_GET_TEMP_FILE_NAME_W => ret32(get_temp_file_name_w(
-            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        EXP_GET_TEMP_FILE_NAME_W => ret32(get_temp_file_name_w_cached(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
         ))
         EXP_GET_FILE_INFORMATION_BY_HANDLE_EX => ret32(get_file_information_by_handle_ex(
             mut state, nt, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
@@ -1621,9 +1627,9 @@ pub fn dispatch_kernel32_by_id(
         EXP_GET_CURRENT_PROCESSOR_NUMBER => ret32(get_current_processor_number())
         EXP_RTL_CAPTURE_STACK_BACK_TRACE | EXP_FREE_LIBRARY_WHEN_CALLBACK_RETURNS | EXP_GET_LARGE_PAGE_MINIMUM => .Return64(0)
         EXP_RTL_UNWIND => rtl_unwind_ex(mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), 0, 0)
-        EXP_FIND_FIRST_FILE_A => .Return64(find_first_file_a(mut state, nt, args.arg(0), args.arg(1)))
-        EXP_FIND_FIRST_FILE_W => .Return64(find_first_file_w(mut state, nt, args.arg(0), args.arg(1)))
-        EXP_FIND_FIRST_FILE_EX_W => .Return64(find_first_file_w(mut state, nt, args.arg(0), args.arg(2)))
+        EXP_FIND_FIRST_FILE_A => .Return64(find_first_file_a_cached(mut state, mut nt, args.arg(0), args.arg(1)))
+        EXP_FIND_FIRST_FILE_W => .Return64(find_first_file_w_cached(mut state, mut nt, args.arg(0), args.arg(1)))
+        EXP_FIND_FIRST_FILE_EX_W => .Return64(find_first_file_w_cached(mut state, mut nt, args.arg(0), args.arg(2)))
         EXP_FIND_NEXT_FILE_A => ret32(find_next_file_a(mut state, args.arg(0), args.arg(1)))
         EXP_FIND_NEXT_FILE_W => ret32(find_next_file_w(mut state, args.arg(0), args.arg(1)))
         EXP_FIND_CLOSE => ret32(find_close(mut state, args.arg(0)))
@@ -1636,9 +1642,9 @@ pub fn dispatch_kernel32_by_id(
         EXP_GET_DISK_FREE_SPACE_EX_W => ret32(get_disk_free_space_ex_w(args.arg(1), args.arg(2), args.arg(3)))
         EXP_GET_FILE_INFORMATION_BY_HANDLE => ret32(get_file_information_by_handle(mut state, nt, args.arg(0), args.arg(1)))
         EXP_SET_FILE_TIME => ret32(set_file_time(nt, args.arg(0)))
-        EXP_SET_FILE_ATTRIBUTES_W => ret32(set_file_attributes_w(nt, args.arg(0), args.u32(1)))
-        EXP_COPY_FILE_W => ret32(copy_file_w(nt, args.arg(0), args.arg(1), args.u32(2)))
-        EXP_MOVE_FILE_EX_W => ret32(move_file_ex_w(nt, args.arg(0), args.arg(1), args.u32(2)))
+        EXP_SET_FILE_ATTRIBUTES_W => ret32(set_file_attributes_w_cached(mut nt, args.arg(0), args.u32(1)))
+        EXP_COPY_FILE_W => ret32(copy_file_w_cached(mut nt, args.arg(0), args.arg(1), args.u32(2)))
+        EXP_MOVE_FILE_EX_W => ret32(move_file_ex_w_cached(mut nt, args.arg(0), args.arg(1), args.u32(2)))
         EXP_CREATE_SYMBOLIC_LINK_W => ret32(create_symbolic_link_w())
         EXP_CREATE_HARD_LINK_W => ret32(create_hard_link_w())
         EXP_SET_ERROR_MODE => ret32(set_error_mode(mut state, args.u32(0)))
@@ -1732,7 +1738,7 @@ pub fn dispatch_kernel32_by_id(
         EXP_COMPARE_STRING_W => .Return64(compare_string_ex(0, args.u32(1), args.arg(2), args.i32(3), args.arg(4), args.i32(5)).cast_unsigned().to_u64())
         EXP_LCMAP_STRING_W => .Return64(lcmap_string_ex(0, args.u32(1), args.arg(2), args.i32(3), args.arg(4), args.i32(5)).cast_unsigned().to_u64())
         EXP_GET_LOCALE_INFO_W => .Return64(get_locale_info_ex(0, args.u32(1), args.arg(2), args.i32(3)).cast_unsigned().to_u64())
-        EXP_MOVE_FILE_W => ret32(move_file_ex_w(nt, args.arg(0), args.arg(1), 0u32))
+        EXP_MOVE_FILE_W => ret32(move_file_ex_w_cached(mut nt, args.arg(0), args.arg(1), 0u32))
         EXP_VERIFY_VERSION_INFO_A => ret32(verify_version_info_w(args.arg(0), args.u32(1), args.arg(2)))
         EXP_GET_PROCESS_TIMES | EXP_GET_THREAD_TIMES => {
             guest_write_opt_u64(args.arg(1), 0u64)
@@ -1961,6 +1967,17 @@ pub fn dispatch_kernel32_by_id(
         ))
         EXP_GET_THREAD_ID => ret32(get_thread_id(state, args.arg(0)))
         EXP_RTL_RESTORE_CONTEXT => rtl_restore_context(args.arg(0), args.arg(1))
+        EXP_RTL_ADD_GROWABLE_FUNCTION_TABLE => ret32(rtl_add_growable_function_table(
+            mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4), args.arg(5),
+        ).cast_unsigned())
+        EXP_RTL_DELETE_GROWABLE_FUNCTION_TABLE => {
+            rtl_delete_growable_function_table(mut nt, args.arg(0))
+            .Return64(0)
+        }
+        EXP_RTL_GROW_FUNCTION_TABLE => {
+            rtl_grow_function_table(mut nt, args.arg(0), args.u32(1))
+            .Return64(0)
+        }
         _ => .Unimplemented
     }
 }

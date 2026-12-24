@@ -828,7 +828,7 @@ test "modules register exports on both dlls and dispatch round trip" {
             let stride: u64 = 16
             let count = register_exports_table(mut reg, base_va, stride)
             assert count == KERNEL32_EXPORT_COUNT.to_u64()
-            assert count == 449
+            assert count == 452
             assert reg.builtin_count() == count * 2
             for i in 0u64..count {
                 let name = KERNEL32_EXPORT_NAMES[i]
@@ -1471,5 +1471,185 @@ test "thread priorities, GetThreadId, and RtlRestoreContext" {
         cons_rec.information[0] = 0x0000_0001_4000_9999u64
         x86_eh.write_exception_record_raw(rec_va, cons_rec)?
         assert rtl_restore_context(ctx_va, rec_va) == .Unimplemented
+    }
+}
+
+test "growable fn tables, restore-context consolidate, dup -2/external, and VFS cache invalidation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_k32_g2_")?
+        defer { tmp.close_quiet() }
+        let nt = win32_ntdll.NtdllState.with_drive_c(tmp.path())?
+        let state = Kernel32State.with_cmdline("k32-g2.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // 1. Direct export of the 3 growable function table symbols on both kernel32 & kernelbase.
+        let reg = win32_abi_core.DllRegistry.new()
+        let base_va: u64 = 0x0000_0001_9100_0000
+        let stride: u64 = 16
+        assert register_exports_table(mut reg, base_va, stride) == KERNEL32_EXPORT_COUNT.to_u64()
+        for sym in [
+            "RtlAddGrowableFunctionTable",
+            "RtlDeleteGrowableFunctionTable",
+            "RtlGrowFunctionTable",
+        ] {
+            let .Some(id) = export_id_by_name(sym) else { assert false; return }
+            let exp = win32_abi_core.ExportTarget.FnPtr(base_va + id.to_u64() * stride)
+            assert reg.resolve_name("kernel32.dll", sym)? == exp
+            assert reg.resolve_name("kernelbase.dll", sym)? == exp
+        }
+        let dyn_out = buf + 0x10
+        let fake_tbl = buf + 0x200
+        let rsp = buf + 0x1000
+        let _ = guest_write_u64(rsp + 0x20, 0x0000_0001_4000_0000u64)
+        let _ = guest_write_u64(rsp + 0x28, 0x0000_0001_4001_0000u64)
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_RTL_ADD_GROWABLE_FUNCTION_TABLE,
+            win32_ntdll.Win64Args.from_regs(dyn_out, fake_tbl, 0, 4, rsp),
+        ) == .Return64(0u64)
+        let dyn_h = guest_read_u64(dyn_out) ?? 0
+        assert dyn_h == fake_tbl
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_RTL_GROW_FUNCTION_TABLE,
+            win32_ntdll.Win64Args.from_regs(dyn_h, 2, 0, 0, 0),
+        ) == .Return64(0u64)
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_RTL_DELETE_GROWABLE_FUNCTION_TABLE,
+            win32_ntdll.Win64Args.from_regs(dyn_h, 0, 0, 0, 0),
+        ) == .Return64(0u64)
+
+        // 2. rtl_restore_context_checked and rtl_restore_context_consolidate_info.
+        let ctx_va = buf + 0x400
+        let rec_va = buf + 0xB00
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.rip = 0x14000_2000u64
+        ctx.gpr[win32_abi_core.RAX] = 7u64
+        ctx.gpr[win32_abi_core.RSP] = 0x30_0000u64
+        x86_eh.write_context_raw(ctx_va, ctx)?
+        assert rtl_restore_context_consolidate_info(ctx_va, 0).is_none()
+        let crec = win32_abi_core.ExceptionRecord.zeroed()
+        crec.code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+        crec.number_parameters = 1u32
+        crec.information[0] = 0x14000_7777u64
+        x86_eh.write_exception_record_raw(rec_va, crec)?
+        let .Some(cinfo) = rtl_restore_context_consolidate_info(ctx_va, rec_va) else { assert false; return }
+        assert cinfo.callback_va == 0x14000_7777u64 && cinfo.target_frame == 0x30_0000u64
+        assert rtl_restore_context_checked(ctx_va, rec_va) == .Consolidate(cinfo)
+
+        // 3. DuplicateHandle with -2 and duplicate_handle_checked for 0x39 external thread handle.
+        let dup_out = buf + 0x20
+        assert duplicate_handle(
+            mut nt, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, CURRENT_PROCESS_HANDLE,
+            dup_out, 0, 1, win32_ntdll.DUPLICATE_SAME_ACCESS,
+        ) == 1u32
+        let dup_thr = guest_read_u64(dup_out) ?? 0
+        assert dup_thr != 0 && dup_thr != CURRENT_THREAD_HANDLE
+        assert close_handle(mut nt, dup_thr) == 1u32
+
+        let ext_thr: u64 = 0x3900_0000_0000_0001u64
+        assert duplicate_handle_checked(
+            mut state, mut nt, CURRENT_PROCESS_HANDLE, ext_thr, CURRENT_PROCESS_HANDLE,
+            dup_out, 0, 1, win32_ntdll.DUPLICATE_SAME_ACCESS,
+        ) == .ExternalSource {
+            source_handle: ext_thr
+            target_process: CURRENT_PROCESS_HANDLE
+            target_handle_va: dup_out
+            inherit_handle: true
+            close_source: false
+            same_access: true
+        }
+        assert duplicate_handle_checked(
+            mut state, mut nt, CURRENT_PROCESS_HANDLE, ext_thr, CURRENT_PROCESS_HANDLE,
+            dup_out, 0, 0, 0x8000_0000u32,
+        ) == .Handled(0u32)
+
+        // 4. VFS dir cache population + invalidation across create/mkdir/copy/move/delete/rmdir/temp.
+        let p_dir = buf + 0x1200
+        let p_dir2 = buf + 0x1300
+        let p_file = buf + 0x1400
+        let p_file_ci = buf + 0x1500
+        let p_copy = buf + 0x1600
+        let p_moved = buf + 0x1700
+        let p_pfx = buf + 0x1800
+        let p_tmp_out = buf + 0x1900
+
+        write_wstr(p_dir, "C:\\Assets")
+        write_wstr(p_dir2, "C:\\AssetsRenamed")
+        write_wstr(p_file, "C:\\assets\\Mesh.bin")
+        write_wstr(p_file_ci, "C:\\ASSETS\\MESH.BIN")
+        write_wstr(p_copy, "C:\\assets\\Copy.bin")
+        write_wstr(p_moved, "C:\\assets\\Moved.bin")
+        write_wstr(p_pfx, "pf")
+
+        // Warm cache on nonexistent directory via dispatched GetFileAttributesW.
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_GET_FILE_ATTRIBUTES_W, win32_ntdll.Win64Args.from_regs(p_dir, 0, 0, 0, 0),
+        ) == .Return64(INVALID_FILE_ATTRIBUTES.to_u64())
+        assert nt.vfs.dir_cache_len() > 0u64
+
+        // CreateDirectoryW invalidates so different-case lookup sees it.
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_CREATE_DIRECTORY_W, win32_ntdll.Win64Args.from_regs(p_dir, 0, 0, 0, 0),
+        ) == .Return64(1u64)
+        assert (get_file_attributes_w_cached(mut nt, p_dir) & win32_ntdll.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+
+        // CreateFileW + GetFileAttributesW (mixed case).
+        let fh = create_file_w(
+            mut state, mut nt, p_file, 0xC000_0000u32, 0x7u32, 0, CREATE_NEW, win32_ntdll.FILE_ATTRIBUTE_NORMAL, 0,
+        )
+        assert fh != INVALID_HANDLE_VALUE
+        assert close_handle(mut nt, fh) == 1u32
+        assert get_file_attributes_w_cached(mut nt, p_file_ci) != INVALID_FILE_ATTRIBUTES
+        assert nt.vfs.dir_cache_len() > 0u64
+
+        // CopyFileW & MoveFileExW (file) & DeleteFileW invalidate properly.
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_COPY_FILE_W, win32_ntdll.Win64Args.from_regs(p_file_ci, p_copy, 1, 0, 0),
+        ) == .Return64(1u64)
+        assert get_file_attributes_w_cached(mut nt, p_copy) != INVALID_FILE_ATTRIBUTES
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_MOVE_FILE_EX_W, win32_ntdll.Win64Args.from_regs(p_copy, p_moved, 0, 0, 0),
+        ) == .Return64(1u64)
+        assert get_file_attributes_w_cached(mut nt, p_copy) == INVALID_FILE_ATTRIBUTES
+        assert get_file_attributes_w_cached(mut nt, p_moved) != INVALID_FILE_ATTRIBUTES
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_DELETE_FILE_W, win32_ntdll.Win64Args.from_regs(p_moved, 0, 0, 0, 0),
+        ) == .Return64(1u64)
+        assert get_file_attributes_w_cached(mut nt, p_moved) == INVALID_FILE_ATTRIBUTES
+
+        // GetTempFileNameW invalidates on exclusive create.
+        let t_id = get_temp_file_name_w_cached(mut state, mut nt, p_dir, p_pfx, 0u32, p_tmp_out)
+        assert t_id != 0u32
+        assert get_file_attributes_w_cached(mut nt, p_tmp_out) != INVALID_FILE_ATTRIBUTES
+        assert delete_file_w_cached(mut nt, p_tmp_out) == 1u32
+        assert delete_file_w_cached(mut nt, p_file) == 1u32
+
+        // MoveFileExW on directory clears dir cache, then RemoveDirectoryW removes & invalidates.
+        assert get_file_attributes_w_cached(mut nt, p_file_ci) == INVALID_FILE_ATTRIBUTES
+        assert nt.vfs.dir_cache_len() > 0u64
+        assert move_file_ex_w_cached(mut nt, p_dir, p_dir2, 0u32) == 1u32
+        assert nt.vfs.dir_cache_len() == 0u64
+        assert (get_file_attributes_w_cached(mut nt, p_dir2) & win32_ntdll.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_REMOVE_DIRECTORY_W, win32_ntdll.Win64Args.from_regs(p_dir2, 0, 0, 0, 0),
+        ) == .Return64(1u64)
+        assert get_file_attributes_w_cached(mut nt, p_dir2) == INVALID_FILE_ATTRIBUTES
     }
 }

@@ -232,32 +232,13 @@ priv fn write_find_data_w(out_va: u64, ent: FindEntry) -> bool needs { port_gues
     true
 }
 
-priv fn find_first_common(
+priv fn find_first_with_dir_host(
     mut state: Kernel32State,
-    nt: win32_ntdll.NtdllState,
-    pattern_in: str,
+    dir_host: str,
+    pat: str,
     out_va: u64,
     wide: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    if state.destroyed || out_va == 0 {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return INVALID_HANDLE_VALUE
-    }
-    let norm = match (try nt.vfs.normalize(pattern_in)) {
-        .Ok(n) => n
-        .Err(e) => {
-            fail_vfs(e)
-            return INVALID_HANDLE_VALUE
-        }
-    }
-    let (dir_win, pat) = split_win_dir_pattern(norm)
-    let dir_host = match (try nt.vfs.resolve_case_insensitive(dir_win)) {
-        .Ok(h) => h
-        .Err(e) => {
-            fail_vfs(e)
-            return INVALID_HANDLE_VALUE
-        }
-    }
     let listed = match (try std.sys.Fs.list(dir_host)) {
         .Ok(v) => v
         .Err(e) => {
@@ -312,6 +293,52 @@ priv fn find_first_common(
     FIND_HANDLE_TAG | (raw_h & (std.u64.MAX ^ TP_HANDLE_TAG_MASK))
 }
 
+priv fn find_first_common(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    pattern_in: str,
+    out_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let norm = match (try nt.vfs.normalize(pattern_in)) {
+        .Ok(n) => n
+        .Err(e) => {
+            fail_vfs(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let (dir_win, pat) = split_win_dir_pattern(norm)
+    let .Some(dir_host) = resolve_ci_imm(nt, dir_win) else { return INVALID_HANDLE_VALUE }
+    find_first_with_dir_host(mut state, dir_host, pat, out_va, wide)
+}
+
+priv fn find_first_common_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pattern_in: str,
+    out_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let norm = match (try nt.vfs.normalize(pattern_in)) {
+        .Ok(n) => n
+        .Err(e) => {
+            fail_vfs(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let (dir_win, pat) = split_win_dir_pattern(norm)
+    let .Some(dir_host) = resolve_ci_cached(mut nt, dir_win) else { return INVALID_HANDLE_VALUE }
+    find_first_with_dir_host(mut state, dir_host, pat, out_va, wide)
+}
+
 pub fn find_first_file_a(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
@@ -322,6 +349,17 @@ pub fn find_first_file_a(
     find_first_common(mut state, nt, pat, out_va, false)
 }
 
+/// `FindFirstFileA` using `Vfs.resolve_case_insensitive_cached`.
+pub fn find_first_file_a_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pat_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(pat) = read_guest_cstr(pat_va, ERROR_PATH_NOT_FOUND) else { return INVALID_HANDLE_VALUE }
+    find_first_common_cached(mut state, mut nt, pat, out_va, false)
+}
+
 pub fn find_first_file_w(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
@@ -330,6 +368,17 @@ pub fn find_first_file_w(
 ) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(pat) = read_guest_wstr(pat_va, ERROR_PATH_NOT_FOUND) else { return INVALID_HANDLE_VALUE }
     find_first_common(mut state, nt, pat, out_va, true)
+}
+
+/// `FindFirstFileW` using `Vfs.resolve_case_insensitive_cached`.
+pub fn find_first_file_w_cached(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    pat_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(pat) = read_guest_wstr(pat_va, ERROR_PATH_NOT_FOUND) else { return INVALID_HANDLE_VALUE }
+    find_first_common_cached(mut state, mut nt, pat, out_va, true)
 }
 
 priv fn find_next_common(
@@ -742,22 +791,11 @@ pub fn get_disk_free_space_ex_w(
     0
 }
 
-pub fn copy_file_w(
-    nt: win32_ntdll.NtdllState,
-    src_va: u64,
-    dst_va: u64,
+priv fn copy_file_hosts(
+    src_host: str,
+    dst_host: str,
     fail_if_exists: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
-    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
-    let src_host = match (try nt.vfs.resolve_case_insensitive(src)) {
-        .Ok(h) => h
-        .Err(e) => { fail_vfs(e); return 0 }
-    }
-    let dst_host = match (try nt.vfs.resolve_case_insensitive(dst)) {
-        .Ok(h) => h
-        .Err(e) => { fail_vfs(e); return 0 }
-    }
     if fail_if_exists != 0u32 && (try std.sys.Fs.stat(dst_host)).is_ok() {
         set_last_error_raw(ERROR_FILE_EXISTS)
         return 0
@@ -768,22 +806,42 @@ pub fn copy_file_w(
     }
 }
 
-pub fn move_file_ex_w(
+pub fn copy_file_w(
     nt: win32_ntdll.NtdllState,
     src_va: u64,
     dst_va: u64,
-    flags: u32,
+    fail_if_exists: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
-    let src_host = match (try nt.vfs.resolve_case_insensitive(src)) {
-        .Ok(h) => h
-        .Err(e) => { fail_vfs(e); return 0 }
+    let .Some(src_host) = resolve_ci_imm(nt, src) else { return 0 }
+    let .Some(dst_host) = resolve_ci_imm(nt, dst) else { return 0 }
+    copy_file_hosts(src_host, dst_host, fail_if_exists)
+}
+
+/// `CopyFileW` with cached VFS lookup and destination cache invalidation.
+pub fn copy_file_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    fail_if_exists: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(src_host) = resolve_ci_cached(mut nt, src) else { return 0 }
+    let .Some(dst_host) = resolve_ci_cached(mut nt, dst) else { return 0 }
+    let ok = copy_file_hosts(src_host, dst_host, fail_if_exists)
+    if ok != 0 {
+        nt.vfs.invalidate_path(dst_host)
     }
-    let dst_host = match (try nt.vfs.resolve_case_insensitive(dst)) {
-        .Ok(h) => h
-        .Err(e) => { fail_vfs(e); return 0 }
-    }
+    ok
+}
+
+priv fn move_file_hosts(
+    src_host: str,
+    dst_host: str,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let replace = (flags & MOVEFILE_REPLACE_EXISTING) != 0u32
     if !replace && (try std.sys.Fs.stat(dst_host)).is_ok() {
         set_last_error_raw(ERROR_ALREADY_EXISTS)
@@ -804,16 +862,69 @@ pub fn move_file_ex_w(
     }
 }
 
+pub fn move_file_ex_w(
+    nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(src_host) = resolve_ci_imm(nt, src) else { return 0 }
+    let .Some(dst_host) = resolve_ci_imm(nt, dst) else { return 0 }
+    move_file_hosts(src_host, dst_host, flags)
+}
+
+/// `MoveFileExW` with cached VFS lookup and invalidation on rename/move.
+/// Clears the VFS directory cache when moving a directory so nested cached
+/// subtree entries cannot go stale.
+pub fn move_file_ex_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(src) = read_guest_wstr(src_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(src_host) = resolve_ci_cached(mut nt, src) else { return 0 }
+    let .Some(dst_host) = resolve_ci_cached(mut nt, dst) else { return 0 }
+    let src_is_dir = match (try std.sys.Fs.lstat(src_host)) {
+        .Ok(meta) => meta.kind is .Dir
+        .Err(_) => false
+    }
+    let ok = move_file_hosts(src_host, dst_host, flags)
+    if ok != 0 {
+        if src_is_dir {
+            nt.vfs.clear_dir_cache()
+        } else {
+            nt.vfs.invalidate_path(src_host)
+            nt.vfs.invalidate_path(dst_host)
+        }
+    }
+    ok
+}
+
 pub fn set_file_attributes_w(
     nt: win32_ntdll.NtdllState,
     path_va: u64,
     _attrs: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0 }
-    let host = match (try nt.vfs.resolve_case_insensitive(path)) {
-        .Ok(h) => h
-        .Err(e) => { fail_vfs(e); return 0 }
+    let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
+    match (try std.sys.Fs.stat(host)) {
+        .Ok(_) => 1
+        .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
     }
+}
+
+/// `SetFileAttributesW` using `Vfs.resolve_case_insensitive_cached`.
+pub fn set_file_attributes_w_cached(
+    mut nt: win32_ntdll.NtdllState,
+    path_va: u64,
+    _attrs: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
     match (try std.sys.Fs.stat(host)) {
         .Ok(_) => 1
         .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
@@ -913,19 +1024,7 @@ pub fn get_final_path_name_by_handle_w(
 }
 
 pub fn ver_set_condition_mask(mask: u64, type_bit: u32, cond: u8) -> u64 {
-    let c = (cond & 0x7u8).to_u64()
-    let shift: u64 = match type_bit {
-        0x0000_0001u32 => 0u64  // VER_MINORVERSION
-        0x0000_0002u32 => 3u64  // VER_MAJORVERSION
-        0x0000_0004u32 => 6u64  // VER_BUILDNUMBER
-        0x0000_0008u32 => 9u64  // VER_PLATFORMID
-        0x0000_0010u32 => 12u64 // VER_SERVICEPACKMINOR
-        0x0000_0020u32 => 15u64 // VER_SERVICEPACKMAJOR
-        0x0000_0040u32 => 18u64 // VER_SUITENAME
-        0x0000_0080u32 => 21u64 // VER_PRODUCT_TYPE
-        _ => return mask
-    }
-    (mask & (std.u64.MAX ^ (0x7u64 << shift))) | (c << shift)
+    win32_ntdll.ver_set_condition_mask(mask, type_bit, cond)
 }
 
 priv fn cmp_ver_cond(actual: u32, want: u32, cond: u64) -> bool {

@@ -1211,23 +1211,13 @@ pub fn schannel_decrypt_message(
     SEC_E_OK
 }
 
-/// `QueryContextAttributes{A,W}` supporting `SECPKG_ATTR_SIZES`,
-/// `SECPKG_ATTR_STREAM_SIZES`, `SECPKG_ATTR_CONNECTION_INFO`,
-/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT`, and `SECPKG_ATTR_ISSUER_LIST_EX`.
-pub fn schannel_query_context_attributes(
-    mut state: CryptExtraState,
-    ph_context: u64,
+priv fn schannel_query_context_attributes_inner(
+    native_h: u64,
+    established: bool,
+    mut crypt32: win32_crypt32.Crypt32State,
     ul_attribute: u32,
     p_buffer: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
-    let .Some(inner) = read_sec_handle_inner(ph_context, HSSPI_CTX_TAG, SCH_CTX_UPPER_MAGIC) else {
-        return SEC_E_INVALID_HANDLE
-    }
-    let .Some(ctx) = state.sspi_ctxs.get(inner) else {
-        return SEC_E_INVALID_HANDLE
-    }
-    let native_h = ctx.native_handle
-    let established = ctx.established
     if p_buffer == 0 {
         return SEC_E_INVALID_TOKEN
     }
@@ -1307,22 +1297,76 @@ pub fn schannel_query_context_attributes(
             if crc != win32_crypt32.C32_OK || der_len == 0u32 {
                 return SEC_E_NO_CREDENTIALS
             }
-            let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(
-                mut state.crypt32,
-                win32_crypt32.X509_ASN_ENCODING,
-                der.view_range(0, der_len.to_u64()),
-            )
-            if cert_ctx == 0 {
-                return SEC_E_INSUFFICIENT_MEMORY
-            }
-            if !guest_write_u64(p_buffer, cert_ctx) {
-                let _ = win32_crypt32.cert_free_certificate_context(mut state.crypt32, cert_ctx)
-                return SEC_E_INTERNAL_ERROR
-            }
-            SEC_E_OK
+            install_remote_peer_cert_context(mut crypt32, der.view_range(0, der_len.to_u64()), p_buffer)
         }
         _ => SEC_E_UNSUPPORTED_FUNCTION
     }
+}
+
+priv fn install_remote_peer_cert_context(
+    mut crypt32: win32_crypt32.Crypt32State,
+    der: [u8],
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(
+        mut crypt32,
+        win32_crypt32.X509_ASN_ENCODING,
+        der,
+    )
+    if cert_ctx == 0 {
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    if !guest_write_u64(p_buffer, cert_ctx) {
+        let _ = win32_crypt32.cert_free_certificate_context(mut crypt32, cert_ctx)
+        return SEC_E_INTERNAL_ERROR
+    }
+    SEC_E_OK
+}
+
+priv fn lookup_schannel_ctx(
+    state: CryptExtraState,
+    ph_context: u64,
+) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(inner) = read_sec_handle_inner(ph_context, HSSPI_CTX_TAG, SCH_CTX_UPPER_MAGIC) else {
+        return .None
+    }
+    let .Some(ctx) = state.sspi_ctxs.get(inner) else {
+        return .None
+    }
+    .Some((ctx.native_handle, ctx.established))
+}
+
+/// `QueryContextAttributes{A,W}` supporting `SECPKG_ATTR_SIZES`,
+/// `SECPKG_ATTR_STREAM_SIZES`, `SECPKG_ATTR_CONNECTION_INFO`,
+/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT`, and `SECPKG_ATTR_ISSUER_LIST_EX`.
+/// Allocates `SECPKG_ATTR_REMOTE_CERT_CONTEXT` handles inside `state.crypt32`.
+pub fn schannel_query_context_attributes(
+    mut state: CryptExtraState,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let .Some((native_h, established)) = lookup_schannel_ctx(state, ph_context) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    schannel_query_context_attributes_inner(native_h, established, mut state.crypt32, ul_attribute, p_buffer)
+}
+
+/// Shared-`Crypt32State` variant of `schannel_query_context_attributes` so
+/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT` allocates `PCCERT_CONTEXT` records inside
+/// the caller-owned `crypt32` instance (visible to `crypt32.dll!CertFreeCertificateContext`
+/// and `CertGetCertificateChain`).
+pub fn schannel_query_context_attributes_with_crypt32(
+    state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let .Some((native_h, established)) = lookup_schannel_ctx(state, ph_context) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    schannel_query_context_attributes_inner(native_h, established, mut crypt32, ul_attribute, p_buffer)
 }
 
 /// `QueryCredentialsAttributes{A,W}`.

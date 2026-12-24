@@ -198,12 +198,30 @@ pub const EXP_NT_CREATE_TRANSACTION: u32 = 97
 pub const EXP_NT_COMMIT_TRANSACTION: u32 = 98
 pub const EXP_NT_GET_WRITE_WATCH: u32 = 99
 pub const EXP_NT_RESET_WRITE_WATCH: u32 = 100
+pub const EXP_RTL_CAPTURE_STACK_BACK_TRACE: u32 = 101
+pub const EXP_RTL_RESTORE_CONTEXT: u32 = 102
+pub const EXP_RTL_UNWIND: u32 = 103
+pub const EXP_VER_SET_CONDITION_MASK: u32 = 104
+pub const EXP_C_SPECIFIC_HANDLER: u32 = 105
+pub const EXP_NT_ALLOCATE_LOCALLY_UNIQUE_ID: u32 = 106
+pub const EXP_NT_OPEN_PROCESS: u32 = 107
+pub const EXP_NT_OPEN_PROCESS_TOKEN: u32 = 108
+pub const EXP_NT_GET_CURRENT_PROCESSOR_NUMBER: u32 = 109
+pub const EXP_NT_SET_INFO_THREAD: u32 = 110
+pub const EXP_NT_SET_INFO_PROCESS: u32 = 111
+pub const EXP_NT_DELETE_FILE: u32 = 112
+pub const EXP_NT_QUERY_DIRECTORY_FILE: u32 = 113
+pub const EXP_NT_CREATE_SECTION: u32 = 114
+pub const EXP_NT_MAP_VIEW_OF_SECTION: u32 = 115
+pub const EXP_NT_UNMAP_VIEW_OF_SECTION: u32 = 116
 
-/// Total number of implemented `ntdll.dll` exports registered by `register_exports`.
-pub const NTDLL_EXPORT_COUNT: u32 = 101
+/// Total number of canonical distinct `ntdll.dll` export IDs registered by
+/// `register_exports` (every `Nt*` export also registers a matching `Zw*`
+/// alias bound to the exact same handler ID and VA).
+pub const NTDLL_EXPORT_COUNT: u32 = 117
 
 /// Canonical ordered export names indexed by export ID (`0..NTDLL_EXPORT_COUNT`).
-pub const NTDLL_EXPORT_NAMES: [str; 101] = [
+pub const NTDLL_EXPORT_NAMES: [str; 117] = [
     "NtAllocateVirtualMemory",
     "NtFreeVirtualMemory",
     "NtProtectVirtualMemory",
@@ -305,6 +323,22 @@ pub const NTDLL_EXPORT_NAMES: [str; 101] = [
     "NtCommitTransaction",
     "NtGetWriteWatch",
     "NtResetWriteWatch",
+    "RtlCaptureStackBackTrace",
+    "RtlRestoreContext",
+    "RtlUnwind",
+    "VerSetConditionMask",
+    "__C_specific_handler",
+    "NtAllocateLocallyUniqueId",
+    "NtOpenProcess",
+    "NtOpenProcessToken",
+    "NtGetCurrentProcessorNumber",
+    "NtSetInformationThread",
+    "NtSetInformationProcess",
+    "NtDeleteFile",
+    "NtQueryDirectoryFile",
+    "NtCreateSection",
+    "NtMapViewOfSection",
+    "NtUnmapViewOfSection",
 ]
 
 /// Return verified Windows 10/11 x64 (Build 19045) System Service Numbers (SSNs)
@@ -351,10 +385,46 @@ pub fn standard_win10_ssns() -> Map<str, u32> {
     m
 }
 
-/// Look up the numeric export ID for an `ntdll.dll` symbol name.
-pub fn export_id_by_name(name: str) -> Option<u32> {
+/// Return the matching `"Zw*"` alias name when `name` starts with `"Nt"`
+/// followed by at least one byte (e.g. `"NtClose"` -> `.Some("ZwClose")`).
+pub fn zw_alias_for_name(name: str) -> Option<str> {
+    if name.len() <= 2u64 || name.byte(0u64) != 'N' || name.byte(1u64) != 't' {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    out.push_byte('Z')
+    out.push_byte('w')
+    out.push_str_range(name, 2u64, name.len() - 2u64)
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+/// Return the count of `Zw*` alias symbols paired with `Nt*` exports in `NTDLL_EXPORT_NAMES`.
+pub fn ntdll_zw_alias_count() -> u64 {
+    let total: u64 = 0u64
     for i in 0u64..NTDLL_EXPORT_COUNT.to_u64() {
-        if NTDLL_EXPORT_NAMES[i] == name {
+        let nm = NTDLL_EXPORT_NAMES[i]
+        if nm.len() > 2u64 && nm.byte(0u64) == 'N' && nm.byte(1u64) == 't' {
+            total += 1u64
+        }
+    }
+    total
+}
+
+/// Look up the numeric export ID for an `ntdll.dll` symbol name.
+/// Accepts both `"Nt*"` and matching `"Zw*"` aliases (mapping to the exact same ID).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let is_zw = name.len() > 2u64 && name.byte(0u64) == 'Z' && name.byte(1u64) == 'w'
+    for i in 0u64..NTDLL_EXPORT_COUNT.to_u64() {
+        let cand = NTDLL_EXPORT_NAMES[i]
+        if cand == name {
+            return .Some(i.to_u32())
+        }
+        if is_zw
+            && cand.len() == name.len()
+            && cand.byte(0u64) == 'N'
+            && cand.byte(1u64) == 't'
+            && cand[2u64..cand.len()] == name[2u64..name.len()]
+        {
             return .Some(i.to_u32())
         }
     }
@@ -369,8 +439,9 @@ pub fn export_name_by_id(id: u32) -> Option<str> {
     .Some(NTDLL_EXPORT_NAMES[id.to_u64()].clone())
 }
 
-/// Register every implemented `ntdll.dll` export into `reg` using `stub_va_for(id)`.
-/// Returns the number of registered exports (`NTDLL_EXPORT_COUNT`).
+/// Register every implemented `ntdll.dll` export into `reg` using `stub_va_for(id)`,
+/// plus a matching `Zw*` alias pointing to the exact same VA for every `Nt*` export.
+/// Returns the count of distinct canonical export IDs (`NTDLL_EXPORT_COUNT`).
 pub fn register_exports(
     mut reg: win32_abi_core.DllRegistry,
     stub_va_for: u32 -> u64,
@@ -378,8 +449,12 @@ pub fn register_exports(
     let count = NTDLL_EXPORT_COUNT.to_u64()
     for i in 0u64..count {
         let id = i.to_u32()
-        let name = NTDLL_EXPORT_NAMES[i].clone()
-        reg.register_export(NTDLL_DLL_NAME, .Name(name), .FnPtr(stub_va_for(id)))
+        let name = NTDLL_EXPORT_NAMES[i]
+        let va = stub_va_for(id)
+        reg.register_export(NTDLL_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+        if zw_alias_for_name(name) is .Some(zw) {
+            reg.register_export(NTDLL_DLL_NAME, .Name(move zw), .FnPtr(va))
+        }
     }
     count
 }
@@ -674,6 +749,52 @@ pub fn dispatch_ntdll_by_id(
         ))
         EXP_NT_RESET_WRITE_WATCH => ret_st(nt_reset_write_watch(
             mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_RTL_CAPTURE_STACK_BACK_TRACE => .Return(rtl_capture_stack_back_trace(
+            args.u32(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_RTL_RESTORE_CONTEXT => rtl_restore_context(args.arg(0), args.arg(1))
+        EXP_RTL_UNWIND => rtl_unwind(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        )
+        EXP_VER_SET_CONDITION_MASK => .Return64(ver_set_condition_mask(
+            args.arg(0), args.u32(1), args.u8(2),
+        ))
+        EXP_C_SPECIFIC_HANDLER => c_specific_handler(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        )
+        EXP_NT_ALLOCATE_LOCALLY_UNIQUE_ID => ret_st(nt_allocate_locally_unique_id(
+            mut state, args.arg(0),
+        ))
+        EXP_NT_OPEN_PROCESS => ret_st(nt_open_process(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_NT_OPEN_PROCESS_TOKEN => ret_st(nt_open_process_token(
+            state, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_NT_GET_CURRENT_PROCESSOR_NUMBER => .Return(nt_get_current_processor_number())
+        EXP_NT_SET_INFO_THREAD => ret_st(nt_set_information_thread(
+            state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_NT_SET_INFO_PROCESS => ret_st(nt_set_information_process(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_NT_DELETE_FILE => ret_st(nt_delete_file(mut state, args.arg(0)))
+        EXP_NT_QUERY_DIRECTORY_FILE => ret_st(nt_query_directory_file(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6), args.u32(7),
+            args.u8(8), args.arg(9), args.u8(10),
+        ))
+        EXP_NT_CREATE_SECTION => ret_st(nt_create_section(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6),
+        ))
+        EXP_NT_MAP_VIEW_OF_SECTION => ret_st(nt_map_view_of_section(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.u32(7), args.u32(8), args.u32(9),
+        ))
+        EXP_NT_UNMAP_VIEW_OF_SECTION => ret_st(nt_unmap_view_of_section(
+            mut state, args.arg(0), args.arg(1),
         ))
         _ => .Unimplemented
     }

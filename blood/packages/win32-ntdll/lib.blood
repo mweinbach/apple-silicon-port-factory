@@ -48,6 +48,7 @@ pub const STATUS_INVALID_INFO_CLASS: i32 = win32_abi_core.STATUS_INVALID_INFO_CL
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = win32_abi_core.STATUS_INFO_LENGTH_MISMATCH
 pub const STATUS_ACCESS_VIOLATION: i32 = win32_abi_core.STATUS_ACCESS_VIOLATION
 pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE
+pub const STATUS_INVALID_CID: i32 = -0x3FFF_FFF5 // 0xC000_000B
 pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
 pub const STATUS_NO_SUCH_FILE: i32 = win32_abi_core.STATUS_NO_SUCH_FILE
 pub const STATUS_INVALID_DEVICE_REQUEST: i32 = win32_abi_core.STATUS_INVALID_DEVICE_REQUEST
@@ -69,6 +70,7 @@ pub const STATUS_OBJECT_NAME_COLLISION: i32 = win32_abi_core.STATUS_OBJECT_NAME_
 pub const STATUS_OBJECT_PATH_INVALID: i32 = -0x3FFF_FFC7 // 0xC000_0039
 pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = win32_abi_core.STATUS_OBJECT_PATH_NOT_FOUND
 pub const STATUS_OBJECT_PATH_SYNTAX_BAD: i32 = -0x3FFF_FFC5 // 0xC000_003B
+pub const STATUS_SECTION_TOO_BIG: i32 = -0x3FFF_FFC0 // 0xC000_0040
 pub const STATUS_SHARING_VIOLATION: i32 = -0x3FFF_FFBD // 0xC000_0043
 pub const STATUS_QUOTA_EXCEEDED: i32 = -0x3FFF_FFBC // 0xC000_0044
 pub const STATUS_INVALID_PAGE_PROTECTION: i32 = win32_abi_core.STATUS_INVALID_PAGE_PROTECTION
@@ -85,6 +87,7 @@ pub const STATUS_NOT_SAME_DEVICE: i32 = -0x3FFF_FF2C // 0xC000_00D4
 pub const STATUS_FILE_IS_A_DIRECTORY: i32 = -0x3FFF_FF46 // 0xC000_00BA
 pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
 pub const STATUS_TOO_MANY_OPENED_FILES: i32 = -0x3FFF_FEE7 // 0xC000_0119
+pub const STATUS_MAPPED_FILE_SIZE_ZERO: i32 = -0x3FFF_FEE2 // 0xC000_011E
 pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0 // 0xC000_0120
 pub const STATUS_CANNOT_DELETE: i32 = -0x3FFF_FEDF // 0xC000_0121
 pub const STATUS_FILE_CLOSED: i32 = -0x3FFF_FED8 // 0xC000_0128
@@ -98,6 +101,7 @@ pub const STATUS_ORDINAL_NOT_FOUND: i32 = win32_abi_core.STATUS_ORDINAL_NOT_FOUN
 pub const STATUS_ENTRYPOINT_NOT_FOUND: i32 = win32_abi_core.STATUS_ENTRYPOINT_NOT_FOUND
 pub const STATUS_DLL_INIT_FAILED: i32 = win32_abi_core.STATUS_DLL_INIT_FAILED
 pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB // 0xC000_0225
+pub const STATUS_MAPPED_ALIGNMENT: i32 = -0x3FFF_FDE0 // 0xC000_0220
 pub const STATUS_HANDLE_NOT_CLOSABLE: i32 = -0x3FFF_FDCB // 0xC000_0235
 pub const STATUS_IO_TIMEOUT: i32 = -0x3FFF_FF4B // 0xC000_00B5
 pub const STATUS_INVALID_PARAMETER_1: i32 = -0x3FFF_FF11 // 0xC000_00EF
@@ -216,6 +220,8 @@ pub const ALLOCATION_GRANULARITY: u64 = 0x10000
 
 pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
 pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+/// Win32/NT pseudo-handle for the current process token (`-4`).
+pub const CURRENT_PROCESS_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFC
 pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
 pub const HANDLE_FLAG_INHERIT: u32 = win32_rt_base.HANDLE_FLAG_INHERIT
 pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE
@@ -286,11 +292,20 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080
 
+pub const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1
+pub const FILE_FULL_DIR_INFORMATION_CLASS: u32 = 2
+pub const FILE_BOTH_DIR_INFORMATION_CLASS: u32 = 3
 pub const FILE_BASIC_INFORMATION_CLASS: u32 = 4
 pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5
+pub const FILE_NAMES_INFORMATION_CLASS: u32 = 12
 pub const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13
 pub const FILE_POSITION_INFORMATION_CLASS: u32 = 14
 pub const FILE_END_OF_FILE_INFORMATION_CLASS: u32 = 20
+
+pub const SEC_IMAGE: u32 = 0x0100_0000
+pub const SEC_RESERVE: u32 = 0x0400_0000
+pub const SEC_COMMIT: u32 = 0x0800_0000
+pub const SEC_NOCACHE: u32 = 0x1000_0000
 
 pub const FILE_BASIC_INFORMATION_SIZE: u64 = 40
 pub const FILE_STANDARD_INFORMATION_SIZE: u64 = 24
@@ -343,9 +358,17 @@ pub const SYSTEM_TIME_OF_DAY_INFORMATION_SIZE: u64 = 48
 pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE: u64 = 32
 
 pub const PROCESS_TIMES_CLASS: u32 = 4
+pub const PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS: u32 = 12
+pub const PROCESS_PRIORITY_CLASS_INFO: u32 = 18
+pub const PROCESS_AFFINITY_MASK_CLASS: u32 = 21
 pub const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60
 pub const THREAD_TIMES_CLASS: u32 = 1
+pub const THREAD_PRIORITY_CLASS: u32 = 2
+pub const THREAD_BASE_PRIORITY_CLASS: u32 = 3
+pub const THREAD_AFFINITY_MASK_CLASS: u32 = 4
+pub const THREAD_IDEAL_PROCESSOR_CLASS: u32 = 13
 pub const THREAD_GROUP_INFORMATION_CLASS: u32 = 30
+pub const THREAD_NAME_INFORMATION_CLASS: u32 = 38
 
 pub const KERNEL_USER_TIMES_SIZE: u64 = 32
 pub const GROUP_AFFINITY_SIZE: u64 = 16
@@ -455,11 +478,31 @@ pub struct TimerObject {
     pub period_ticks: u64
 }
 
-/// Placeholder variant for NT section objects (full section/view mapping is deferred to Wave 5).
+/// Internal payload for non-waitable kernel objects stored alongside
+/// `KernelObject.Section` without altering `KernelObject`'s public variant set.
+@derive(Copy, Eq, Show)
+priv enum ExtraKernelObject {
+    SectionMapped(SectionMapped)
+    Process(u32)
+    Thread(u64)
+}
+
+/// Placeholder variant for NT section objects (full section/view mapping is backed
+/// internally via `NtdllState.extra_objects` when `extra_id != 0`).
 @derive(Copy, Eq, Show)
 pub struct SectionObject {
     pub max_size: u64
     pub page_protect: u32
+    priv extra_id: u64 = 0u64
+}
+
+/// Fd-backed NT section object created by `NtCreateSection` (shared anonymous
+/// shm fd or duplicated file fd, closed via `port_guest_mem.fd_close` on final close).
+@derive(Copy, Eq, Show)
+pub struct SectionMapped {
+    pub max_size: u64
+    pub page_protect: u32
+    pub fd: i32
 }
 
 /// Kernel object variants stored in `NtdllState.handles`.
@@ -490,6 +533,8 @@ pub struct NtdllConfig {
     pub initial_sync_bytes: u64
     /// Process command line (UTF-8) reported by `NtQueryInformationProcess(ProcessCommandLineInformation)`.
     pub command_line: str = ""
+    /// Guest process identifier accepted by `NtOpenProcess` (default `1000`).
+    pub pid: u32 = 1000u32
 }
 
 /// Default 16 GiB reported guest physical memory.
@@ -523,6 +568,20 @@ pub struct NtdllState {
     pub exit_code: Option<u32>
     /// Tracks open raw host descriptors (`raw_fd -> host_path`) for leak-free `destroy()`.
     priv open_fds: Map<i32, str>
+    /// Tracks POSIX descriptors owned by `SectionMapped` handles (closed via `port_guest_mem.fd_close`).
+    priv section_fds: Set<i32>
+    /// Refcount-coupled payloads for `SectionMapped`, duplicated `Process`, and `Thread` handles.
+    priv extra_objects: Map<u64, ExtraKernelObject>
+    /// Next non-zero identifier for `extra_objects`.
+    priv next_extra_id: u64
+    /// Per-directory-fd enumeration cursor for `NtQueryDirectoryFile`.
+    priv dir_cursors: Map<i32, u64>
+    /// Monotonic local unique identifier counter for `NtAllocateLocallyUniqueId` (starts at `0x1000`).
+    priv next_luid: u64
+    /// Process hard-error mode stored by `NtSetInformationProcess(ProcessDefaultHardErrorMode)`.
+    priv hard_error_mode: u32
+    /// Process priority class stored by `NtSetInformationProcess(ProcessPriorityClass)`.
+    priv priority_class: u16
     /// Monotonic counter snapshot captured when `NtdllState` was constructed.
     pub boot_cntvct: u64
     priv destroyed: bool
@@ -557,6 +616,7 @@ pub fn NtdllState.new(
         physical_memory_bytes: phys
         initial_sync_bytes: sync_bytes
         command_line: config.command_line.clone()
+        pid: if config.pid == 0u32 { 1000u32 } else { config.pid }
     }
     let vfs = try { win32_rt_base.Vfs.new(move config.vfs)? } catch { e => fail .Vfs(e) }
     let heaps = try { HeapTable.new()? } catch { e => fail .Heap(e) }
@@ -581,6 +641,13 @@ pub fn NtdllState.new(
         dll_notifications: DllNotificationTable.new()
         exit_code: .None
         open_fds: Map.new()
+        section_fds: Set.new()
+        extra_objects: Map.new()
+        next_extra_id: 1u64
+        dir_cursors: Map.new()
+        next_luid: 0x1000u64
+        hard_error_mode: 0u32
+        priority_class: 0x0002u16
         boot_cntvct
         destroyed: false
     }
@@ -645,6 +712,18 @@ pub fn NtdllState.destroy(
         }
     }
     s.open_fds.clear()
+    let sfds: Vec<i32> = Vec.new()
+    for sfd in s.section_fds.items_view() {
+        sfds.push(sfd)
+    }
+    s.section_fds.clear()
+    s.extra_objects.clear()
+    for sfd in sfds {
+        if sfd >= 0 {
+            let _ = (try port_guest_mem.fd_close(sfd)).is_ok()
+        }
+    }
+    s.dir_cursors.clear()
     s.handles = win32_rt_base.HandleTable.new()
     s.dll_notifications.clear()
     s.fn_tables.clear()
@@ -652,6 +731,40 @@ pub fn NtdllState.destroy(
     s.sync_pool.destroy()
     s.heaps.destroy()
     s.vm.destroy()
+}
+
+priv fn insert_extra_object(
+    mut state: NtdllState,
+    flags: u32,
+    max_size: u64,
+    page_protect: u32,
+    extra: ExtraKernelObject,
+) -> u64 fails { win32_rt_base.HandleError } {
+    let id = state.next_extra_id
+    state.next_extra_id += 1u64
+    state.extra_objects.insert(id, extra)
+    let sec = SectionObject { max_size, page_protect, extra_id: id }
+    try {
+        state.handles.insert_with_flags(.Other, flags, .Section(sec))?
+    } catch {
+        e => {
+            let _ = state.extra_objects.remove(id)
+            fail e
+        }
+    }
+}
+
+priv fn lookup_extra_object(state: NtdllState, h: u64) -> Option<ExtraKernelObject> {
+    if state.handles.get(h) is .Some(.Section(sec)) && sec.extra_id != 0u64 {
+        return state.extra_objects.get_cloned(sec.extra_id)
+    }
+    .None
+}
+
+priv fn rollback_extra_object(mut state: NtdllState, h: u64) {
+    if (try state.handles.close(h)) is .Ok(.Destroyed { value: .Section(sec), .. }) && sec.extra_id != 0u64 {
+        let _ = state.extra_objects.remove(sec.extra_id)
+    }
 }
 
 /// Unaligned-safe `u64` read from guest memory returning `.None` on `0` or overflow.
