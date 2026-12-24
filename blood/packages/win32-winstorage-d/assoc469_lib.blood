@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/assoc469/library.rs,
+// with portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+
+/// `ValidatedPathCache` 128-entry FIFO denial cache, direct-folder capability
+/// access check, `is_library_file_with_host`, and
+/// `DataAccessCaches_InvalidateForLibrary` (Win11 `#170`, RVA `0x2785d0`).
+namespace win32_winstorage_d
+
+priv const DENIAL_CACHE_CAP: u64 = 128u64
+
+priv fn direct_manifested_capability(idx: u64) -> str {
+    match idx {
+        0u64 => "documentsLibrary"
+        1u64 => "oemPublicDirectory"
+        2u64 => "enterpriseDeviceLockdown"
+        3u64 => "objects3D"
+        4u64 => "videosLibrary"
+        5u64 => "recordedCallsFolder"
+        _ => "picturesLibrary"
+    }
+}
+
+priv fn denial_cache_contains(cache: DenialCache, units: [u16]) -> bool {
+    for i in 0u64..cache.paths.len() {
+        if units_eq(cache.paths[i].view_of(), units) { return true }
+    }
+    false
+}
+
+priv fn denial_cache_push_fifo(mut cache: DenialCache, units: [u16]) {
+    if cache.paths.len() >= DENIAL_CACHE_CAP {
+        let trimmed: Vec<Vec<u16>> = Vec.with_capacity(DENIAL_CACHE_CAP)
+        for i in 1u64..cache.paths.len() {
+            trimmed.push(cache.paths[i].clone())
+        }
+        cache.paths = move trimmed
+    }
+    let copy: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() { copy.push(units[i]) }
+    cache.paths.push(move copy)
+}
+
+priv fn check_direct_folder(
+    mut state: WinstorageDState,
+    token: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if denial_cache_contains(state.denial_cache, units) {
+        return false
+    }
+    let generation = state.denial_cache.generation
+    let granted = accessible_folder(token, units)
+    state.denial_cache.initialized = true
+    if !granted
+        && state.denial_cache.generation == generation
+        && !denial_cache_contains(state.denial_cache, units)
+    {
+        denial_cache_push_fifo(mut state.denial_cache, units)
+    }
+    granted
+}
+
+priv fn path_has_trailing_space_or_dot_part(path: str) -> bool {
+    let parts = path.split("\\")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.ends_with(" ") || p.ends_with(".") { return true }
+    }
+    false
+}
+
+priv fn check_single_folder_grant(
+    token: u64,
+    folder_id: Guid,
+    cap: Option<str>,
+    query_units: [u16],
+    host_path: str,
+) -> bool needs { WinstorageDHost } {
+    let .Some(root) = resolve_known_folder_dos_string(folder_id) else { return false }
+    let root_units = win32_rt_base.utf8_to_utf16_units(root)
+    if !path_is_equal_or_subfolder_units(root_units.view_of(), query_units) { return false }
+    let .Ok { host_path: base_host, .. } = WinstorageDHost.vfs_checked_host_info(root) else {
+        return false
+    }
+    if !WinstorageDHost.vfs_host_starts_with(host_path, base_host) { return false }
+    if verified_folder_nt_segments(root).is_none() { return false }
+    let .Some(capability) = cap else { return true }
+    WinstorageDHost.capability_check(token, capability)
+}
+
+priv fn accessible_folder(token: u64, units: [u16]) -> bool needs { WinstorageDHost } {
+    let .Some(path) = units_to_str_strict(units) else { return false }
+    if !is_clean_local_drive_path(path) || path_has_trailing_space_or_dot_part(path) {
+        return false
+    }
+    let host_path: str = match WinstorageDHost.vfs_checked_host_info(path) {
+        .Ok { host_path: hp, is_file, is_dir, missing } => {
+            if !is_file && !is_dir && !missing { return false }
+            hp
+        }
+        .Invalid => return false
+    }
+    let app_data: [Guid; 2] = [FOLDERID_LOCAL_APPDATA, FOLDERID_LOCAL_APPDATA_LOW]
+    for i in 0u64..2u64 {
+        if check_single_folder_grant(token, app_data[i], .None, units, host_path) {
+            return true
+        }
+    }
+    let direct = direct_manifested_folders()
+    for i in 0u64..7u64 {
+        if check_single_folder_grant(
+            token,
+            direct[i],
+            .Some(direct_manifested_capability(i)),
+            units,
+            host_path,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+/// Cross-slice helper mirroring `assoc469::is_library_file` (called by `shell32`).
+pub fn is_library_file_with_host(path: str) -> bool needs { WinstorageDHost } {
+    let .Some(slash) = str_rfind_byte(path, '\\') else { return false }
+    let file = str_slice_owned(path, slash + 1u64, path.len())
+    let matched: Option<str> = .None
+    for i in 0u64..4u64 {
+        let name = library_filename(i)
+        if ascii_eq_ci(file, name) {
+            matched = .Some(name)
+            break
+        }
+    }
+    let .Some(name) = matched else { return false }
+    let .Some(roaming) = resolve_known_folder_dos_string(FOLDERID_ROAMING_APPDATA) else {
+        return false
+    }
+    let expected = "${roaming}\\Microsoft\\Windows\\Libraries\\${name}"
+    if !ascii_eq_ci(path, expected) { return false }
+    match parse_library_ms_urls(name) {
+        .Urls(urls) => !urls.is_empty()
+        _ => false
+    }
+}
+
+priv fn is_library_item(mut state: WinstorageDState, item: u64) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let s0: [u64; 1] = [0u64]
+    let watch = method_watch_capture(state, item, s0)?
+    let out_s: [u64; 1] = [2u64]
+    let .Some(iface) = assoc_guarded_qi(mut state, watch, IID_ISHELL_ITEM2, out_s)? else {
+        return .Ok(false)
+    }
+    if method_watch_target(state, watch, 0u64) is .Err(e) {
+        safe_release_watched(mut state, iface)
+        return .Err(e)
+    }
+    let s14: [u64; 1] = [14u64]
+    let method = match method_watch_capture(state, iface.ptr, s14) {
+        .Ok(m) => m
+        .Err(e) => {
+            safe_release_watched(mut state, iface)
+            return .Err(e)
+        }
+    }
+    let stage = priv_alloc_zero(mut state, 36u64)
+    if stage == 0u64 {
+        safe_release_watched(mut state, iface)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(stage, FMTID_NAMESPACE_CLSID)
+    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 6u32)
+    let args: [u64; 2] = [stage, stage + 20u64]
+    let hr_res = invoke_watch_hr(mut state, method, 14u64, args)
+    let clsid = guest_read_guid_raw(stage + 20u64)
+    priv_free(mut state, stage)
+    let ok_m = method_watch_target(state, method, 14u64).is_ok()
+    let ok_w = method_watch_target(state, watch, 0u64).is_ok()
+    safe_release_watched(mut state, iface)
+    let hr = hr_res?
+    if !ok_m || !ok_w { return .Err(E_POINTER) }
+    .Ok(hr >= 0i32 && clsid == LIBRARY_FOLDER)
+}
+
+priv fn data_access_caches_invalidate_for_library(mut state: WinstorageDState, item: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if !state.denial_cache.initialized { return }
+    if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return }
+    state.assoc_depth += 1u32
+    let res = is_library_item(mut state, item)
+    state.assoc_depth = sat_sub32(state.assoc_depth, 1u32)
+    if res is .Ok(true) {
+        state.denial_cache.paths.clear()
+        state.denial_cache.generation = wrap_add64(state.denial_cache.generation, 1u64)
+    }
+}

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/cache269.rs, with
+// portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+
+/// `GetCachedFileUpdateInformation` (`windows_storage.dll` Win11 `#938`,
+/// Wine 12 `#938` + named, RVA `0x3ea3a0`).
+namespace win32_winstorage_d
+
+priv const IDLHID_FILE_UPDATE_INFORMATION: u32 = 0xBEEF_0023u32
+priv const HIDDEN_ID_SIG_HI: u32 = 0xBEEFu32
+priv const PROPSTORE_VERSION: u32 = 0x5350_5331u32 // "1SPS"
+
+priv const CACHE_MAX_CALLBACK_DEPTH: u32 = 16u32
+priv const CACHE_MAX_RELEASE_DEPTH: u32 = 20u32
+
+priv fn cache_release_com(mut state: WinstorageDState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if ptr == 0u64 { return }
+    if state.cache_depth >= CACHE_MAX_RELEASE_DEPTH { return }
+    state.cache_depth += 1u32
+    safe_release_com(mut state, ptr)
+    state.cache_depth = sat_sub32(state.cache_depth, 1u32)
+}
+
+priv fn cache_query_persisted_pidl(
+    mut state: WinstorageDState,
+    obj: u64,
+    iid: Guid,
+    null_means_file_not_found: bool,
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let persist = match checked_qi_raw(mut state, obj, iid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == E_NOINTERFACE { return .Ok(.None) }
+            return .Err(hr)
+        }
+    }
+    let stage = priv_alloc_zero(mut state, 8u64)
+    if stage == 0u64 {
+        cache_release_com(mut state, persist)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let a: [u64; 1] = [stage]
+    let hr_res = invoke_com_hr(mut state, persist, 5u64, a)
+    let pidl = port_guest_mem.GuestMemSys.rd_u64(stage)
+    priv_free(mut state, stage)
+    cache_release_com(mut state, persist)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(e) => {
+            if pidl != 0u64 { task_free(mut state, pidl) }
+            return .Err(e)
+        }
+    }
+    if hr < 0i32 {
+        if pidl != 0u64 { task_free(mut state, pidl) }
+        return .Err(hr)
+    }
+    if pidl == 0u64 && null_means_file_not_found {
+        return .Err(HRESULT_FILE_NOT_FOUND)
+    }
+    .Ok(.Some(pidl))
+}
+
+priv fn cache_get_idlist_from_object(
+    mut state: WinstorageDState,
+    psi: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if psi == 0u64 { return .Err(E_NOINTERFACE) }
+    let _ = checked_com_method(state, psi, 0u64)?
+    if cache_query_persisted_pidl(mut state, psi, IID_IPERSIST_IDLIST, false)? is .Some(p) {
+        return .Ok(p)
+    }
+    if cache_query_persisted_pidl(mut state, psi, IID_IPERSIST_FOLDER2, true)? is .Some(p) {
+        return .Ok(p)
+    }
+    if checked_qi_raw(mut state, psi, IID_IFOLDER_VIEW) is .Ok(view) {
+        let stage = priv_alloc_zero(mut state, 24u64)
+        if stage == 0u64 {
+            cache_release_com(mut state, view)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_guid_raw(stage, IID_ISHELL_FOLDER)
+        let a: [u64; 2] = [stage, stage + 16u64]
+        let hr_res = invoke_com_hr(mut state, view, 5u64, a)
+        let folder = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+        priv_free(mut state, stage)
+        cache_release_com(mut state, view)
+        let hr = hr_res?
+        if hr < 0i32 { return .Err(hr) }
+        if folder == 0u64 { return .Err(E_NOINTERFACE) }
+        let r1 = cache_query_persisted_pidl(mut state, folder, IID_IPERSIST_IDLIST, false)
+        match r1 {
+            .Ok(.Some(p)) => {
+                cache_release_com(mut state, folder)
+                return .Ok(p)
+            }
+            .Err(e) => {
+                cache_release_com(mut state, folder)
+                return .Err(e)
+            }
+            .Ok(.None) => {}
+        }
+        let r2 = cache_query_persisted_pidl(mut state, folder, IID_IPERSIST_FOLDER2, true)
+        cache_release_com(mut state, folder)
+        if r2? is .Some(p) { return .Ok(p) }
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn snapshot_last_shitemid(pidl: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if pidl == 0u64 { return .Err(HRESULT_NOT_FOUND) }
+    if !readable_range(pidl, 2u64) { return .Err(E_POINTER) }
+    let first_cb = port_guest_mem.GuestMemSys.rd_u16(pidl).to_u64()
+    if first_cb == 0u64 { return .Err(HRESULT_NOT_FOUND) }
+
+    let cur = pidl
+    let total: u64 = 0u64
+    let last_ptr: u64 = 0u64
+    let last_cb: u64 = 0u64
+    loop {
+        if !readable_range(cur, 2u64) { return .Err(E_POINTER) }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        if cb == 0u64 { break }
+        if cb < 2u64 { return .Err(HRESULT_NOT_FOUND) }
+        let .Some(next_total) = checked_add64(total, cb) else { return .Err(HRESULT_NOT_FOUND) }
+        if next_total > MAX_PIDL_BYTES { return .Err(HRESULT_NOT_FOUND) }
+        if !readable_range(cur, cb) { return .Err(E_POINTER) }
+        last_ptr = cur
+        last_cb = cb
+        total = next_total
+        let .Some(next_cur) = checked_add64(cur, cb) else { return .Err(E_POINTER) }
+        cur = next_cur
+    }
+    if last_ptr == 0u64 || last_cb < 2u64 { return .Err(HRESULT_NOT_FOUND) }
+    .Ok(guest_read_bytes_raw(last_ptr, last_cb))
+}
+
+@derive(Eq, Show)
+priv struct HiddenPayload {
+    bytes: Vec<u8>
+    first_off: u16
+}
+
+priv fn find_beef0023_payload(last_item: [u8]) -> Option<HiddenPayload> {
+    let item_cb = last_item.len()
+    if item_cb < 2u64 { return .None }
+    let first_off_u16 = rd_u16_le(last_item, item_cb - 2u64)
+    let first_off = first_off_u16.to_u64()
+    if first_off == 0u64 { return .None }
+    let .Some(fo8) = checked_add64(first_off, 8u64) else { return .None }
+    if fo8 >= item_cb { return .None }
+    let first_cb = rd_u16_le(last_item, first_off).to_u64()
+    if first_cb < 8u64 { return .None }
+    let first_id = rd_u32_le(last_item, first_off + 4u64)
+    if (first_id >> 16u32) != HIDDEN_ID_SIG_HI { return .None }
+    let .Some(fend) = checked_add64(first_off, first_cb) else { return .None }
+    if fend > item_cb { return .None }
+
+    let off = first_off
+    loop {
+        let hid_cb = rd_u16_le(last_item, off).to_u64()
+        let hid_id = rd_u32_le(last_item, off + 4u64)
+        if hid_id == IDLHID_FILE_UPDATE_INFORMATION {
+            let .Some(payload_end) = checked_add64(off, hid_cb) else { return .None }
+            if payload_end > item_cb || hid_cb < 8u64 { return .None }
+            let out: Vec<u8> = Vec.with_capacity(payload_end - (off + 8u64))
+            for i in (off + 8u64)..payload_end {
+                out.push(last_item[i])
+            }
+            return .Some(HiddenPayload { bytes: move out, first_off: first_off_u16 })
+        }
+        let .Some(min_next) = checked_add64(off, 8u64) else { return .None }
+        if min_next > item_cb { return .None }
+        let .Some(next) = checked_add64(off, hid_cb) else { return .None }
+        if next >= item_cb { return .None }
+        let .Some(next8) = checked_add64(next, 8u64) else { return .None }
+        if next8 > item_cb { return .None }
+        let next_id = rd_u32_le(last_item, next + 4u64)
+        if (next_id >> 16u32) != HIDDEN_ID_SIG_HI { return .None }
+        let next_cb = rd_u16_le(last_item, next).to_u64()
+        let .Some(nend) = checked_add64(next, next_cb) else { return .None }
+        if nend > item_cb || next < min_next { return .None }
+        off = next
+    }
+}
+
+priv fn strip_hidden_id_trailer(payload: [u8], first_off: u16) -> Vec<u8> {
+    let full: Vec<u8> = Vec.with_capacity(payload.len())
+    for i in 0u64..payload.len() { full.push(payload[i]) }
+    if payload.len() < 2u64 { return full }
+    let lo = (first_off & 0xFFu16).to_u8()
+    let hi = ((first_off >> 8u16) & 0xFFu16).to_u8()
+    if payload[payload.len() - 2u64] != lo || payload[payload.len() - 1u64] != hi {
+        return full
+    }
+    let body_len = payload.len() - 2u64
+    if body_len == 0u64 { return [] }
+
+    let pos: u64 = 0u64
+    if body_len >= 8u64 {
+        let first_dw = rd_u32_le(payload, 0u64).to_u64()
+        let second_dw = rd_u32_le(payload, 4u64)
+        if first_dw == body_len - 4u64 && second_dw != PROPSTORE_VERSION {
+            pos = 4u64
+        }
+    }
+    while pos + 4u64 <= body_len {
+        let sz = rd_u32_le(payload, pos).to_u64()
+        if sz == 0u64 {
+            if pos + 4u64 == body_len {
+                let body: Vec<u8> = Vec.with_capacity(body_len)
+                for i in 0u64..body_len { body.push(payload[i]) }
+                return body
+            }
+            return full
+        }
+        if sz < 4u64 { return full }
+        let .Some(next) = checked_add64(pos, sz) else { return full }
+        if next > body_len { return full }
+        pos = next
+    }
+    full
+}
+
+priv fn read_named_hstring(
+    mut state: WinstorageDState,
+    named_store: u64,
+    name: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let name_va = priv_alloc_wide_z(mut state, name)
+    let pv_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
+    if name_va == 0u64 || pv_va == 0u64 {
+        priv_free(mut state, name_va)
+        priv_free(mut state, pv_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let a: [u64; 2] = [name_va, pv_va]
+    let hr_res = invoke_com_hr(mut state, named_store, 3u64, a)
+    priv_free(mut state, name_va)
+    let hr = match hr_res {
+        .Ok(v) => v
+        .Err(e) => {
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            return .Err(e)
+        }
+    }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let pwsz = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+    if hr < 0i32 || vt != VT_LPWSTR || pwsz == 0u64 {
+        prop_variant_clear(mut state, pv_va)
+        priv_free(mut state, pv_va)
+        return .Err(E_FAIL)
+    }
+    let units = match checked_wide_units(pwsz, MAX_HSTRING_UNITS) {
+        .Ok(u) => u
+        .Err(_) => {
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            return .Err(E_FAIL)
+        }
+    }
+    prop_variant_clear(mut state, pv_va)
+    priv_free(mut state, pv_va)
+    if units.is_empty() { return .Err(E_INVALIDARG) }
+    WinstorageDHost.windows_create_string(units.view_of())
+}
+
+priv fn get_cached_file_update_info_inner(
+    mut state: WinstorageDState,
+    psi: u64,
+    content_id: u64,
+    app_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if content_id != 0u64 {
+        if !writable_range(content_id, 8u64) || spans_overlap(content_id, 8u64, psi, 8u64) {
+            return E_POINTER
+        }
+    }
+    if app_id != 0u64 {
+        if !writable_range(app_id, 8u64) || spans_overlap(app_id, 8u64, psi, 8u64) {
+            return E_POINTER
+        }
+    }
+    if content_id != 0u64 && app_id != 0u64 && spans_overlap(content_id, 8u64, app_id, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64)
+        return E_INVALIDARG
+    }
+    if content_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(content_id, 0u64) }
+    if app_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(app_id, 0u64) }
+
+    let pidl = match cache_get_idlist_from_object(mut state, psi) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let last_res = snapshot_last_shitemid(pidl)
+    if pidl != 0u64 { task_free(mut state, pidl) }
+    let last_item = match last_res {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let .Some(hp) = find_beef0023_payload(last_item.view_of()) else {
+        return HRESULT_NOT_FOUND
+    }
+    let store_bytes = strip_hidden_id_trailer(hp.bytes.view_of(), hp.first_off)
+
+    let persist = match WinstorageDHost.ps_create_memory_property_store(IID_IPERSIST_SERIALIZED_PROP_STORAGE) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if persist == 0u64 { return E_FAIL }
+
+    let buf_va: u64 = if store_bytes.is_empty() {
+        0u64
+    } else {
+        let p = priv_alloc(mut state, store_bytes.len())
+        if p == 0u64 {
+            cache_release_com(mut state, persist)
+            return E_OUTOFMEMORY
+        }
+        guest_write_bytes_raw(p, store_bytes.view_of())
+        p
+    }
+    let set_args: [u64; 2] = [buf_va, store_bytes.len()]
+    let set_res = invoke_com_hr(mut state, persist, 4u64, set_args)
+    if buf_va != 0u64 { priv_free(mut state, buf_va) }
+    let set_hr = match set_res {
+        .Ok(v) => v
+        .Err(e) => {
+            cache_release_com(mut state, persist)
+            return e
+        }
+    }
+    if set_hr < 0i32 {
+        cache_release_com(mut state, persist)
+        return set_hr
+    }
+
+    let named = match checked_qi_raw(mut state, persist, IID_INAMED_PROPERTY_STORE) {
+        .Ok(n) => n
+        .Err(hr) => {
+            cache_release_com(mut state, persist)
+            return hr
+        }
+    }
+    cache_release_com(mut state, persist)
+
+    let out_content: u64 = 0u64
+    let has_content = false
+    if content_id != 0u64 {
+        match read_named_hstring(mut state, named, "ContentId") {
+            .Ok(h) => {
+                out_content = h
+                has_content = true
+            }
+            .Err(hr) => {
+                cache_release_com(mut state, named)
+                return hr
+            }
+        }
+    }
+    let out_app: u64 = 0u64
+    let has_app = false
+    if app_id != 0u64 {
+        match read_named_hstring(mut state, named, "AppId") {
+            .Ok(h) => {
+                out_app = h
+                has_app = true
+            }
+            .Err(hr) => {
+                if has_content && out_content != 0u64 {
+                    WinstorageDHost.windows_delete_string(out_content)
+                }
+                cache_release_com(mut state, named)
+                return hr
+            }
+        }
+    }
+    cache_release_com(mut state, named)
+
+    if (content_id != 0u64 && !writable_range(content_id, 8u64))
+        || (app_id != 0u64 && !writable_range(app_id, 8u64))
+    {
+        if has_content && out_content != 0u64 { WinstorageDHost.windows_delete_string(out_content) }
+        if has_app && out_app != 0u64 { WinstorageDHost.windows_delete_string(out_app) }
+        return E_POINTER
+    }
+    if has_content { port_guest_mem.GuestMemSys.wr_u64(content_id, out_content) }
+    if has_app { port_guest_mem.GuestMemSys.wr_u64(app_id, out_app) }
+    S_OK
+}
+
+priv fn get_cached_file_update_information(
+    mut state: WinstorageDState,
+    psi: u64,
+    content_id: u64,
+    app_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if state.cache_depth >= CACHE_MAX_CALLBACK_DEPTH { return E_FAIL }
+    state.cache_depth += 1u32
+    let hr = get_cached_file_update_info_inner(mut state, psi, content_id, app_id)
+    state.cache_depth = sat_sub32(state.cache_depth, 1u32)
+    hr
+}

@@ -1,0 +1,1086 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/profile498.rs and
+// crates/win32-rt/src/misc/windows_storage/profile498/disk.rs (with INI
+// section parsing adapted from crates/win32-rt/src/kernel32/profile.rs,
+// Wine 12.0-rc2 dlls/kernel32/profile.c).
+// Copyright 1993 Miguel de Icaza, 1996 Alexandre Julliard,
+// 2003 Stefan Leichter, and the Wine project authors.
+
+/// Explorer profile snapshot cache and `CPrivateProfileCache_Save`
+/// (`windows_storage.dll` `#127`, RVA `0x334830`).
+namespace win32_winstorage_d
+
+priv const PROFILE_HEADER: u64 = 0x20u64
+priv const PROFILE_ITEM: u64 = 0x20u64
+priv const PROFILE_DATA: u64 = 0x7D0u64
+priv const PROFILE_MAX_INI_BYTES: u64 = 1998u64
+priv const PROFILE_MAX_ENTRIES: u64 = 32u64
+priv const PROFILE_TTL_NANOS: u64 = 60_000_000_000u64
+priv const PROFILE_TTL_FILETIME_TICKS: u64 = 0x23C3_4600u64
+priv const COUNTER_PROFILE_CACHE: u32 = 0x2Fu32
+priv const COUNTER_PROFILE_CACHE_MACHINE: u32 = 0x33u32
+
+// ---------------------------------------------------------------------------
+// Bounded `desktop.ini` snapshot cache (`profile498/disk.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct VerifiedProfile {
+    win: str
+    mount_root: str
+    canon_mount_root: str
+    host: str
+    dir_id: DirId
+}
+
+priv struct VerifiedTarget {
+    canonical_win: str
+    key: str
+    profile_root: str
+    mount_root: str
+    canon_mount_root: str
+    parent_host: str
+    parent_id: DirId
+    dir_chain: Vec<DirId>
+}
+
+priv fn is_reserved_dos_stem(stem: str) -> bool {
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" { return true }
+    let rest: Option<str> = if stem.starts_with("COM") {
+        .Some(str_slice_owned(stem, 3u64, stem.len()))
+    } else if stem.starts_with("LPT") {
+        .Some(str_slice_owned(stem, 3u64, stem.len()))
+    } else {
+        .None
+    }
+    let .Some(digit) = rest else { return false }
+    if digit.len() == 1u64 && digit.byte(0u64) >= '1' && digit.byte(0u64) <= '9' { return true }
+    digit.len() == 2u64
+        && digit.byte(0u64) == 0xC2u8
+        && (digit.byte(1u64) == 0xB9u8 || digit.byte(1u64) == 0xB2u8 || digit.byte(1u64) == 0xB3u8)
+}
+
+priv fn is_valid_profile_component(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." || part.ends_with(" ") || part.ends_with(".") {
+        return false
+    }
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if b < 0x20u8 || b == ':' || b == '"' || b == '<' || b == '>' || b == '|'
+            || b == '?' || b == '*' || b == '\\' || b == '/' || b == '%'
+        {
+            return false
+        }
+    }
+    let dot_idx = str_find_byte(part, 0u64, '.') ?? part.len()
+    let stem_raw = str_slice_owned(part, 0u64, dot_idx)
+    let end = stem_raw.len()
+    while end > 0u64 && stem_raw.byte(end - 1u64) == ' ' { end -= 1u64 }
+    let stem = ascii_to_upper(str_slice_owned(stem_raw, 0u64, end))
+    !is_reserved_dos_stem(stem)
+}
+
+priv fn canonical_profile_local_path(raw: str) -> Option<str> needs { WinstorageDHost } {
+    if raw.is_empty()
+        || win32_rt_base.utf16_code_unit_len(raw) >= MAX_PATH_CHARS
+        || str_contains_byte(raw, 0u8)
+        || str_contains_byte(raw, '/')
+        || str_contains_byte(raw, '%')
+        || raw.ends_with("\\")
+        || raw.starts_with("\\\\")
+    {
+        return .None
+    }
+    if raw.len() < 4u64 || !ascii_is_alpha(raw.byte(0u64))
+        || raw.byte(1u64) != ':' || raw.byte(2u64) != '\\'
+    {
+        return .None
+    }
+    let tail = str_slice_owned(raw, 3u64, raw.len())
+    let parts = tail.split("\\")
+    for i in 0u64..parts.len() {
+        if !is_valid_profile_component(parts[i]) { return .None }
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_byte(ascii_upper_byte(raw.byte(0u64)))
+    for i in 1u64..raw.len() { b.push_byte(raw.byte(i)) }
+    let .Ok(out) = (try b.to_str()) else { return .None }
+    if WinstorageDHost.vfs_absolute_path(out) is .Some(abs_p) {
+        if abs_p != out { return .None }
+    } else {
+        return .None
+    }
+    if WinstorageDHost.vfs_guest_dos_target(out) is .Some(dos_p) {
+        if dos_p != out { return .None }
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn canonical_desktop_ini_path(raw: str) -> Option<str> needs { WinstorageDHost } {
+    let out = canonical_profile_local_path(raw)?
+    let .Some(slash) = str_rfind_byte(out, '\\') else { return .None }
+    let leaf = str_slice_owned(out, slash + 1u64, out.len())
+    if ascii_eq_ci(leaf, "desktop.ini") { .Some(out) } else { .None }
+}
+
+priv fn profile_under_dir(dir: str, file: str) -> Option<Vec<str>> {
+    let dir_parts = trim_end_backslashes(dir).split("\\")
+    let file_parts = file.split("\\")
+    if file_parts.len() <= dir_parts.len() { return .None }
+    for i in 0u64..dir_parts.len() {
+        if !ascii_eq_ci(dir_parts[i], file_parts[i]) { return .None }
+    }
+    let rest: Vec<str> = []
+    for i in dir_parts.len()..file_parts.len() {
+        rest.push(file_parts[i].clone())
+    }
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+priv fn is_allowed_ascii_ini(bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > PROFILE_MAX_INI_BYTES { return false }
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        return false
+    }
+    if bytes.len() >= 2u64 && ((bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8)
+        || (bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8))
+    {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b != '\t' && b != '\n' && b != '\r' && (b < 0x20u8 || b > 0x7Eu8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ini_space(b: u8) -> bool {
+    (b >= '\t' && b <= '\r') || b == 0x1Au8 || b == ' '
+}
+
+priv fn trim_ini_slice(bytes: [u8], start_in: u64, end_in: u64) -> (u64, u64) {
+    let s = start_in
+    let e = end_in
+    while s < e && is_ini_space(bytes[s]) { s += 1u64 }
+    while e > s && is_ini_space(bytes[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+/// Exact mirror of `kernel32::profile::section_from_bytes` on verified ASCII
+/// `desktop.ini` bytes for `".ShellClassInfo"`.
+priv fn ascii_ini_section_u16(bytes: [u8], target_section: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let found = false
+    let in_target = false
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    while pos <= n {
+        let line_start = pos
+        while pos < n && bytes[pos] != '\r' && bytes[pos] != '\n' { pos += 1u64 }
+        let (ls, le) = trim_ini_slice(bytes, line_start, pos)
+        pos += 1u64
+        if ls >= le { continue }
+        if bytes[ls] == '[' {
+            let rbr: Option<u64> = .None
+            let k = le
+            while k > ls + 1u64 {
+                k -= 1u64
+                if bytes[k] == ']' {
+                    rbr = .Some(k)
+                    break
+                }
+            }
+            if rbr is .Some(end_b) {
+                if in_target { break }
+                if !found {
+                    let (ns, ne) = trim_ini_slice(bytes, ls + 1u64, end_b)
+                    let matches = (ne - ns) == target_section.len()
+                    if matches {
+                        for j in 0u64..target_section.len() {
+                            if ascii_lower_byte(bytes[ns + j]) != ascii_lower_byte(target_section.byte(j)) {
+                                matches = false
+                                break
+                            }
+                        }
+                    }
+                    if matches {
+                        found = true
+                        in_target = true
+                    }
+                }
+                continue
+            }
+        }
+        if !in_target { continue }
+        let eq: Option<u64> = .None
+        for k in ls..le {
+            if bytes[k] == '=' {
+                eq = .Some(k)
+                break
+            }
+        }
+        match eq {
+            .Some(eq_pos) => {
+                let ke = eq_pos
+                while ke > ls && is_ini_space(bytes[ke - 1u64]) { ke -= 1u64 }
+                if ke > ls && bytes[ls] == ';' { continue }
+                let vs = eq_pos + 1u64
+                while vs < le && is_ini_space(bytes[vs]) { vs += 1u64 }
+                for k in ls..ke { out.push(bytes[k].to_u16()) }
+                out.push(61u16)
+                for k in vs..le { out.push(bytes[k].to_u16()) }
+                out.push(0u16)
+            }
+            .None => {
+                if bytes[ls] == ';' { continue }
+                for k in ls..le { out.push(bytes[k].to_u16()) }
+                out.push(0u16)
+            }
+        }
+    }
+    out
+}
+
+priv fn read_profile_counters() -> Option<(i32, i32)> needs { WinstorageDHost } {
+    let c1 = WinstorageDHost.sh_global_counter_get_value(COUNTER_PROFILE_CACHE)?
+    let c2 = WinstorageDHost.sh_global_counter_get_value(COUNTER_PROFILE_CACHE_MACHINE)?
+    .Some((c1, c2))
+}
+
+priv fn verified_profile() -> Option<VerifiedProfile> needs { WinstorageDHost } {
+    let raw = resolve_known_folder_dos_string(FOLDERID_PROFILE)?
+    let win = canonical_profile_local_path(raw)?
+    let info = WinstorageDHost.profile_verify_dir(win)?
+    .Some(VerifiedProfile {
+        win
+        mount_root: info.mount_root
+        canon_mount_root: info.canon_mount_root
+        host: info.host_path
+        dir_id: DirId { dev: info.dev, ino: info.ino }
+    })
+}
+
+priv fn verify_target_with_profile(
+    canonical_win: str,
+    profile: VerifiedProfile,
+) -> Option<VerifiedTarget> needs { WinstorageDHost } {
+    let dos_chk = WinstorageDHost.vfs_guest_dos_target(canonical_win)?
+    if dos_chk != canonical_win { return .None }
+    let rest = profile_under_dir(profile.win, canonical_win)?
+    let dir_chain: Vec<DirId> = [profile.dir_id]
+    let cur_win = profile.win.clone()
+    let cur_mount = profile.mount_root.clone()
+    let cur_canon_mount = profile.canon_mount_root.clone()
+    let cur_host = profile.host.clone()
+    let cur_id = profile.dir_id
+
+    for i in 0u64..(rest.len() - 1u64) {
+        let base_t = trim_end_backslashes(cur_win)
+        cur_win = "${base_t}\\${rest[i]}"
+        let cdos = WinstorageDHost.vfs_guest_dos_target(cur_win)?
+        if cdos != cur_win { return .None }
+        let info = WinstorageDHost.profile_verify_dir(cur_win)?
+        let id = DirId { dev: info.dev, ino: info.ino }
+        dir_chain.push(id)
+        cur_mount = info.mount_root
+        cur_canon_mount = info.canon_mount_root
+        cur_host = info.host_path
+        cur_id = id
+    }
+    if !WinstorageDHost.profile_verify_file_parent(canonical_win, cur_mount, cur_host) {
+        return .None
+    }
+    .Some(VerifiedTarget {
+        canonical_win: canonical_win.clone()
+        key: ascii_to_lower(canonical_win)
+        profile_root: profile.win.clone()
+        mount_root: cur_mount
+        canon_mount_root: cur_canon_mount
+        parent_host: cur_host
+        parent_id: cur_id
+        dir_chain: move dir_chain
+    })
+}
+
+priv fn dir_chain_eq(a: [DirId], b: [DirId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn profile_entry_expired(e: ProfileEntry, now_ns: u64, now_ft: u64, c2f: i32, c33: i32) -> bool {
+    sat_sub64(now_ns, e.recorded_ns) > PROFILE_TTL_NANOS
+        || wrap_sub64(now_ft, e.recorded_filetime) > PROFILE_TTL_FILETIME_TICKS
+        || c2f != e.counter_2f
+        || c33 != e.counter_33
+}
+
+priv fn profile_entry_matches_live(e: ProfileEntry, profile: VerifiedProfile) -> bool needs { WinstorageDHost } {
+    if !ascii_eq_ci(profile.win, e.profile_root) { return false }
+    let .Some(target) = verify_target_with_profile(e.path, profile) else { return false }
+    if target.mount_root != e.mount_root || !dir_chain_eq(target.dir_chain.view_of(), e.dir_chain.view_of()) {
+        return false
+    }
+    let .Some(live) = WinstorageDHost.profile_read_pinned_snapshot(
+        target.canonical_win,
+        target.mount_root,
+        target.canon_mount_root,
+        target.parent_host,
+        target.parent_id.dev,
+        target.parent_id.ino,
+    ) else {
+        return false
+    }
+    live.child_stamp_lo == e.child_stamp_lo
+        && live.child_stamp_hi == e.child_stamp_hi
+        && live.dev == e.file_id.dev
+        && live.ino == e.file_id.ino
+        && live.has_birth == e.has_birth
+        && live.birth_sec == e.birth_sec
+        && live.birth_nsec == e.birth_nsec
+        && live.mtime_sec == e.mtime_sec
+        && live.mtime_nsec == e.mtime_nsec
+        && live.modified == e.modified
+        && bytes_eq(live.bytes.view_of(), e.bytes.view_of())
+        && is_allowed_ascii_ini(live.bytes.view_of())
+}
+
+priv fn profile_prune_ids(mut state: WinstorageDState, stale_ids: [u64]) {
+    if stale_ids.is_empty() { return }
+    let kept: Vec<ProfileEntry> = []
+    for i in 0u64..state.profile_entries.len() {
+        let id = state.profile_entries[i].id
+        let is_stale = for j in 0u64..stale_ids.len() {
+            if stale_ids[j] == id {
+                break true
+            }
+        } else { false }
+        if !is_stale { kept.push(state.profile_entries[i].clone()) }
+    }
+    state.profile_entries = move kept
+}
+
+priv fn profile_all_present(state: WinstorageDState, entries: [ProfileEntry]) -> bool {
+    for i in 0u64..entries.len() {
+        let id = entries[i].id
+        let found = for j in 0u64..state.profile_entries.len() {
+            if state.profile_entries[j].id == id {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Record a `desktop.ini` snapshot observed during `SHGetSetFolderCustomSettings(FCS_READ)`.
+/// Cross-slice helper matching `profile498::record` (called by `shell32`).
+pub fn profile_cache_record_with_host(
+    mut state: WinstorageDState,
+    path: str,
+    section: [u16],
+) needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if state.destroyed || section.len() >= PROFILE_DATA { return }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    if canonical_desktop_ini_path(path) is .Some(canonical) {
+        if verified_profile() is .Some(profile) {
+            if profile_under_dir(profile.win, canonical).is_some() {
+                let key = ascii_to_lower(canonical)
+                let built: Option<ProfileEntry> = if section.is_empty() {
+                    .None
+                } else {
+                    match read_profile_counters() {
+                        .Some((c2f, c33)) => {
+                            let rec_ns = WinstorageDHost.monotonic_nanos()
+                            let rec_ft = WinstorageDHost.system_time_as_filetime()
+                            match verify_target_with_profile(canonical, profile) {
+                                .Some(target) => {
+                                    match WinstorageDHost.profile_read_pinned_snapshot(
+                                        target.canonical_win,
+                                        target.mount_root,
+                                        target.canon_mount_root,
+                                        target.parent_host,
+                                        target.parent_id.dev,
+                                        target.parent_id.ino,
+                                    ) {
+                                        .Some(snap) => {
+                                            if is_allowed_ascii_ini(snap.bytes.view_of()) {
+                                                let parsed = ascii_ini_section_u16(snap.bytes.view_of(), ".ShellClassInfo")
+                                                let after_c = read_profile_counters()
+                                                let c_same = match after_c {
+                                                    .Some((a1, a2)) => a1 == c2f && a2 == c33
+                                                    .None => false
+                                                }
+                                                if !parsed.is_empty() && units_eq(parsed.view_of(), section) && c_same {
+                                                    let eid = state.next_profile_id
+                                                    state.next_profile_id = wrap_add64(eid, 1u64)
+                                                    .Some(ProfileEntry {
+                                                        id: eid
+                                                        path: target.canonical_win
+                                                        bytes: snap.bytes
+                                                        modified: snap.modified
+                                                        key: target.key
+                                                        profile_root: target.profile_root
+                                                        mount_root: target.mount_root
+                                                        dir_chain: target.dir_chain
+                                                        child_stamp_lo: snap.child_stamp_lo
+                                                        child_stamp_hi: snap.child_stamp_hi
+                                                        file_id: DirId { dev: snap.dev, ino: snap.ino }
+                                                        has_birth: snap.has_birth
+                                                        birth_sec: snap.birth_sec
+                                                        birth_nsec: snap.birth_nsec
+                                                        mtime_sec: snap.mtime_sec
+                                                        mtime_nsec: snap.mtime_nsec
+                                                        recorded_ns: rec_ns
+                                                        recorded_filetime: rec_ft
+                                                        counter_2f: c2f
+                                                        counter_33: c33
+                                                    })
+                                                } else {
+                                                    .None
+                                                }
+                                            } else {
+                                                .None
+                                            }
+                                        }
+                                        .None => .None
+                                    }
+                                }
+                                .None => .None
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+                match built {
+                    .Some(entry) => {
+                        let kept: Vec<ProfileEntry> = []
+                        for i in 0u64..state.profile_entries.len() {
+                            let cur = state.profile_entries[i]
+                            if cur.key != entry.key && !profile_entry_expired(
+                                cur, entry.recorded_ns, entry.recorded_filetime, entry.counter_2f, entry.counter_33,
+                            ) {
+                                kept.push(cur.clone())
+                            }
+                        }
+                        let start: u64 = if kept.len() >= PROFILE_MAX_ENTRIES {
+                            kept.len() - PROFILE_MAX_ENTRIES + 1u64
+                        } else {
+                            0u64
+                        }
+                        let final_list: Vec<ProfileEntry> = []
+                        for i in start..kept.len() { final_list.push(kept[i].clone()) }
+                        final_list.push(move entry)
+                        state.profile_entries = move final_list
+                    }
+                    .None => {
+                        let kept: Vec<ProfileEntry> = []
+                        for i in 0u64..state.profile_entries.len() {
+                            if state.profile_entries[i].key != key {
+                                kept.push(state.profile_entries[i].clone())
+                            }
+                        }
+                        state.profile_entries = move kept
+                    }
+                }
+            }
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved_err)
+}
+
+/// Remove any cached `desktop.ini` snapshot matching `path` or its containing folder.
+/// Cross-slice helper matching `profile498::invalidate` (called by `shell32`).
+pub fn profile_cache_invalidate_with_host(
+    mut state: WinstorageDState,
+    path: str,
+) needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if state.destroyed || path.is_empty() || str_contains_byte(path, 0u8) { return }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let norm_opt: Option<str> = if str_contains_byte(path, '%') {
+        normalize_win_path_host(path)
+    } else {
+        match WinstorageDHost.vfs_absolute_path(path) {
+            .Some(a) => .Some(a)
+            .None => normalize_win_path_host(path)
+        }
+    }
+    if norm_opt is .Some(norm) {
+        let trimmed = trim_end_backslashes(norm)
+        if !trimmed.is_empty() {
+            let key = ascii_to_lower(trimmed)
+            let child_key: Option<str> = if key.ends_with("\\desktop.ini") {
+                .None
+            } else {
+                .Some("${key}\\desktop.ini")
+            }
+            let kept: Vec<ProfileEntry> = []
+            for i in 0u64..state.profile_entries.len() {
+                let ek = state.profile_entries[i].key
+                let drop_it = ek == key || (match child_key { .Some(ck) => ek == ck, .None => false })
+                if !drop_it { kept.push(state.profile_entries[i].clone()) }
+            }
+            state.profile_entries = move kept
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved_err)
+}
+
+priv fn disk_snapshots(mut state: WinstorageDState) -> Vec<ProfileEntry> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let saved_err = win32_rt_base.tls_get_last_error()
+    if state.profile_entries.is_empty() {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return []
+    }
+    let now_ns = WinstorageDHost.monotonic_nanos()
+    let now_ft = WinstorageDHost.system_time_as_filetime()
+    let counters = read_profile_counters()
+    let profile = verified_profile()
+    let live: Vec<ProfileEntry> = []
+    let stale_ids: Vec<u64> = []
+    for i in 0u64..state.profile_entries.len() {
+        let e = state.profile_entries[i]
+        let not_exp = match counters {
+            .Some((c1, c2)) => !profile_entry_expired(e, now_ns, now_ft, c1, c2)
+            .None => false
+        }
+        let ok = not_exp && (match profile {
+            .Some(p) => profile_entry_matches_live(e, p)
+            .None => false
+        })
+        if ok && live.len() < PROFILE_MAX_ENTRIES {
+            live.push(e.clone())
+        } else {
+            stale_ids.push(e.id)
+        }
+    }
+    profile_prune_ids(mut state, stale_ids.view_of())
+    win32_rt_base.tls_set_last_error(saved_err)
+    live
+}
+
+priv fn disk_valid(mut state: WinstorageDState, entries: [ProfileEntry]) -> bool needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let saved_err = win32_rt_base.tls_get_last_error()
+    if entries.is_empty() || entries.len() > PROFILE_MAX_ENTRIES {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return false
+    }
+    for i in 0u64..entries.len() {
+        for j in (i + 1u64)..entries.len() {
+            if entries[i].id == entries[j].id || entries[i].key == entries[j].key {
+                win32_rt_base.tls_set_last_error(saved_err)
+                return false
+            }
+        }
+    }
+    if !profile_all_present(state, entries) {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return false
+    }
+    let now_ns = WinstorageDHost.monotonic_nanos()
+    let now_ft = WinstorageDHost.system_time_as_filetime()
+    let .Some((c1, c2)) = read_profile_counters() else {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return false
+    }
+    let .Some(profile) = verified_profile() else {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return false
+    }
+    let failed: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        if profile_entry_expired(entries[i], now_ns, now_ft, c1, c2)
+            || !profile_entry_matches_live(entries[i], profile)
+        {
+            failed.push(entries[i].id)
+        }
+    }
+    if !failed.is_empty() {
+        profile_prune_ids(mut state, failed.view_of())
+        win32_rt_base.tls_set_last_error(saved_err)
+        return false
+    }
+    let ok = profile_all_present(state, entries)
+    win32_rt_base.tls_set_last_error(saved_err)
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Shared-memory cache serialization (`profile498.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn profile_parsed_bytes(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() + 2u64 > PROFILE_DATA { return .None }
+    let data: Vec<u8> = Vec.with_capacity(bytes.len() + 2u64)
+    for i in 0u64..bytes.len() { data.push(bytes[i]) }
+    let pos: u64 = 0u64
+    let section = false
+    while pos < bytes.len() {
+        let end = pos
+        while end < bytes.len() && bytes[end] != '\r' && bytes[end] != '\n' { end += 1u64 }
+        if end == pos { return .None }
+        for k in pos..end {
+            let b = bytes[k]
+            if b < 0x20u8 || b > 0x7Eu8 { return .None }
+        }
+        if bytes[pos] == ' ' || bytes[end - 1u64] == ' ' { return .None }
+        let first = bytes[pos]
+        if first == '[' {
+            if end - pos < 3u64 || bytes[end - 1u64] != ']' { return .None }
+            if bytes[pos + 1u64] == ' ' || bytes[end - 2u64] == ' ' { return .None }
+            for k in (pos + 1u64)..(end - 1u64) {
+                if bytes[k] == ']' { return .None }
+            }
+            section = true
+            data[end - 1u64] = 0u8
+        } else if first == ';' {
+            // Comment line
+        } else if section {
+            let eq: Option<u64> = .None
+            for k in pos..end {
+                if bytes[k] == '=' {
+                    eq = .Some(k)
+                    break
+                }
+            }
+            let .Some(eq_pos) = eq else { return .None }
+            if eq_pos == pos || bytes[eq_pos - 1u64] == ' ' { return .None }
+            if eq_pos + 1u64 >= end || bytes[eq_pos + 1u64] == ' ' { return .None }
+            data[eq_pos] = 0u8
+        } else {
+            return .None
+        }
+        if end == bytes.len() { break }
+        data[end] = 0u8
+        pos = if end + 1u64 < bytes.len() && bytes[end] == '\r' && bytes[end + 1u64] == '\n' {
+            end + 2u64
+        } else {
+            end + 1u64
+        }
+    }
+    if !section { return .None }
+    data.push(0u8)
+    data.push(0u8)
+    .Some(move data)
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProfileSession {
+    apartment: u64
+    reg_token_id: u64
+    reg_ptr: u64
+}
+
+priv fn profile_session_live(s: ProfileSession) -> bool needs { WinstorageDHost } {
+    if !WinstorageDHost.explorer_server_mode() { return false }
+    let .Some(apt) = WinstorageDHost.current_apartment_id() else { return false }
+    if apt != s.apartment { return false }
+    let .Some(found) = WinstorageDHost.find_registered_class_object_inproc(CLSID_SHARED_MEM_CACHE_MGR) else {
+        return false
+    }
+    let same = found.token_id == s.reg_token_id
+    WinstorageDHost.release_registered_class_object(found.token_id)
+    same
+}
+
+priv fn profile_adopt(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    ptr: u64,
+    slots: [u64],
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let s2: [u64; 1] = [2u64]
+    let rel_w = method_watch_capture(state, ptr, s2)?
+    let w = match method_watch_capture(state, ptr, slots) {
+        .Ok(v) => v
+        .Err(e) => {
+            safe_release_watched(mut state, rel_w)
+            return .Err(e)
+        }
+    }
+    if !profile_session_live(sess) {
+        safe_release_watched(mut state, w)
+        return .Err(E_FAIL)
+    }
+    .Ok(w)
+}
+
+priv fn profile_call(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    w: MethodWatch,
+    slot: u64,
+    args: [u64],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if !profile_session_live(sess) { return .Err(E_FAIL) }
+    let hr = invoke_watch_hr(mut state, w, slot, args)?
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+priv fn profile_read_base(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    w: MethodWatch,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let out = priv_alloc_zero(mut state, 8u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let a: [u64; 1] = [out]
+    let r = profile_call(mut state, sess, w, 5u64, a)
+    let val = port_guest_mem.GuestMemSys.rd_u64(out)
+    priv_free(mut state, out)
+    r?
+    .Ok(val)
+}
+
+priv fn profile_suballoc(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    w: MethodWatch,
+    size: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let out = priv_alloc_zero(mut state, 4u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u32(out, std.u32.MAX)
+    let a: [u64; 2] = [size, out]
+    let r = profile_call(mut state, sess, w, 3u64, a)
+    let off = port_guest_mem.GuestMemSys.rd_u32(out).to_u64()
+    priv_free(mut state, out)
+    r?
+    .Ok(off)
+}
+
+priv fn profile_child(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    w: MethodWatch,
+    slot: u64,
+    arg: u64,
+    slots: [u64],
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let out = priv_alloc_zero(mut state, 8u64)
+    if out == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let a: [u64; 2] = [arg, out]
+    let r = profile_call(mut state, sess, w, slot, a)
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(out)
+    priv_free(mut state, out)
+    r?
+    profile_adopt(mut state, sess, ptr, slots)
+}
+
+@derive(Copy, Eq, Show)
+priv struct LayoutClaim {
+    start: u64
+    end: u64
+}
+
+priv struct StagedWrite {
+    off: u64
+    bytes: Vec<u8>
+}
+
+priv fn layout_claim(size: u64, mut ranges: Vec<LayoutClaim>, start: u64, len: u64) -> Result<u64, i32> {
+    let .Some(end) = checked_add64(start, len) else { return .Err(E_POINTER) }
+    if (start % 8u64) != 0u64 || len == 0u64 || end > size { return .Err(E_POINTER) }
+    for i in 0u64..ranges.len() {
+        if start < ranges[i].end && ranges[i].start < end { return .Err(E_POINTER) }
+    }
+    ranges.push(LayoutClaim { start, end })
+    .Ok(start)
+}
+
+priv fn profile_save_with_objects(
+    mut state: WinstorageDState,
+    sess: ProfileSession,
+    registered: MethodWatch,
+    manager: MethodWatch,
+    total_count: u64,
+    selected: [ProfileEntry],
+    payloads: [Vec<u8>],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let args = priv_alloc_zero(mut state, 32u64)
+    if args == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(args, GUID_PROFILE_CACHE_KEY)
+    let am: [u64; 6] = [args, 1u64, 0xAu64, 0u64, args + 16u64, args + 24u64]
+    let r_open = profile_call(mut state, sess, manager, 3u64, am)
+    let cache_ptr = port_guest_mem.GuestMemSys.rd_u64(args + 24u64)
+    priv_free(mut state, args)
+    if r_open is .Err(e) { return e }
+
+    let s_cache: [u64; 3] = [2u64, 5u64, 6u64]
+    let cache = match profile_adopt(mut state, sess, cache_ptr, s_cache) { .Ok(w) => w, .Err(e) => return e }
+    let size = PROFILE_HEADER + total_count * 0x9F8u64
+    let s_main: [u64; 4] = [2u64, 3u64, 5u64, 7u64]
+    let main = match profile_child(mut state, sess, cache, 5u64, size, s_main) {
+        .Ok(w) => w
+        .Err(e) => {
+            safe_release_watched(mut state, cache)
+            return e
+        }
+    }
+    let base = match profile_read_base(mut state, sess, main) {
+        .Ok(b) => b
+        .Err(e) => {
+            safe_release_watched(mut state, main)
+            safe_release_watched(mut state, cache)
+            return e
+        }
+    }
+    if base == 0u64 || checked_add64(base, size).is_none()
+        || !WinstorageDHost.is_unborrowed_process_heap_exact(base, size)
+    {
+        safe_release_watched(mut state, main)
+        safe_release_watched(mut state, cache)
+        return E_POINTER
+    }
+    let span_gen = WinstorageDHost.span_generation(base, size)
+    let ranges: Vec<LayoutClaim> = []
+    let b2 = profile_read_base(mut state, sess, main)
+    let hdr_off = profile_suballoc(mut state, sess, main, PROFILE_HEADER)
+    let b3 = profile_read_base(mut state, sess, main)
+    let hdr_ok = match (b2, hdr_off, b3) {
+        (.Ok(v2), .Ok(ho), .Ok(v3)) => v2 == base && v3 == base && layout_claim(size, mut ranges, ho, PROFILE_HEADER) is .Ok(0u64)
+        _ => false
+    }
+    if !hdr_ok {
+        safe_release_watched(mut state, main)
+        safe_release_watched(mut state, cache)
+        return E_POINTER
+    }
+    let items_off_r = profile_suballoc(mut state, sess, main, PROFILE_ITEM * total_count)
+    let items = match items_off_r {
+        .Ok(io) => match layout_claim(size, mut ranges, io, PROFILE_ITEM * total_count) {
+            .Ok(v) => v
+            .Err(e) => {
+                safe_release_watched(mut state, main)
+                safe_release_watched(mut state, cache)
+                return e
+            }
+        }
+        .Err(e) => {
+            safe_release_watched(mut state, main)
+            safe_release_watched(mut state, cache)
+            return e
+        }
+    }
+    let s_sub: [u64; 3] = [2u64, 3u64, 5u64]
+    let sub = match profile_child(mut state, sess, main, 7u64, PROFILE_DATA * total_count, s_sub) {
+        .Ok(w) => w
+        .Err(e) => {
+            safe_release_watched(mut state, main)
+            safe_release_watched(mut state, cache)
+            return e
+        }
+    }
+
+    let writes: Vec<StagedWrite> = []
+    let hdr_bytes: Vec<u8> = []
+    push_u32_le(mut hdr_bytes, 1u32)
+    push_u32_le(mut hdr_bytes, selected.len().to_u32())
+    push_u32_le(mut hdr_bytes, items.to_u32())
+    push_u32_le(mut hdr_bytes, total_count.to_u32())
+    writes.push(StagedWrite { off: 0u64, bytes: move hdr_bytes })
+
+    let build_err: i32 = S_OK
+    for i in 0u64..selected.len() {
+        let entry = selected[i]
+        let data = payloads[i]
+        let path_bytes = win32_rt_base.utf8_to_utf16le_z(entry.path)
+        let po = match profile_suballoc(mut state, sess, main, path_bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let path_off = match layout_claim(size, mut ranges, po, path_bytes.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let mb = profile_read_base(mut state, sess, main)
+        let sb = profile_read_base(mut state, sess, sub)
+        if !(match mb { .Ok(v) => v == base, .Err(_) => false })
+            || !(match sb { .Ok(v) => v == base, .Err(_) => false })
+        {
+            build_err = E_POINTER
+            break
+        }
+        let doff_r = profile_suballoc(mut state, sess, sub, data.len())
+        let doff = match doff_r {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let data_off = match layout_claim(size, mut ranges, doff, data.len()) {
+            .Ok(v) => v
+            .Err(e) => {
+                build_err = e
+                break
+            }
+        }
+        let item: Vec<u8> = Vec.with_capacity(28u64)
+        push_u32_le(mut item, path_off.to_u32())
+        push_u64_le(mut item, entry.modified)
+        push_u32_le(mut item, entry.bytes.len().to_u32())
+        push_u32_le(mut item, 0u32)
+        push_u32_le(mut item, data.len().to_u32())
+        push_u32_le(mut item, data_off.to_u32())
+        writes.push(StagedWrite { off: items + PROFILE_ITEM * i, bytes: move item })
+        writes.push(StagedWrite { off: path_off, bytes: move path_bytes })
+        writes.push(StagedWrite { off: data_off, bytes: data.clone() })
+    }
+
+    let final_hr: i32 = if build_err < 0i32 {
+        build_err
+    } else if !disk_valid(mut state, selected) || !profile_session_live(sess) {
+        E_FAIL
+    } else if method_watch_overlaps(registered, base, size)
+        || method_watch_overlaps(manager, base, size)
+        || method_watch_overlaps(cache, base, size)
+        || method_watch_overlaps(main, base, size)
+        || method_watch_overlaps(sub, base, size)
+    {
+        E_POINTER
+    } else if method_watch_target(state, registered, 2u64).is_err()
+        || method_watch_target(state, manager, 2u64).is_err()
+        || method_watch_target(state, main, 2u64).is_err()
+        || method_watch_target(state, sub, 2u64).is_err()
+        || method_watch_target(state, cache, 6u64).is_err()
+    {
+        E_POINTER
+    } else if WinstorageDHost.span_generation(base, size) != span_gen
+        || !WinstorageDHost.is_unborrowed_process_heap_exact(base, size)
+    {
+        E_FAIL
+    } else {
+        for i in 0u64..writes.len() {
+            guest_write_bytes_raw(base + writes[i].off, writes[i].bytes.view_of())
+        }
+        let ac: [u64; 1] = [main.ptr]
+        match profile_call(mut state, sess, cache, 6u64, ac) {
+            .Ok(()) => S_OK
+            .Err(e) => e
+        }
+    }
+    safe_release_watched(mut state, sub)
+    safe_release_watched(mut state, main)
+    safe_release_watched(mut state, cache)
+    final_hr
+}
+
+priv fn profile_save_entries(mut state: WinstorageDState, entries: [ProfileEntry]) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let selected: Vec<ProfileEntry> = []
+    let payloads: Vec<Vec<u8>> = []
+    for i in 0u64..entries.len() {
+        if profile_parsed_bytes(entries[i].bytes.view_of()) is .Some(p) {
+            selected.push(entries[i].clone())
+            payloads.push(move p)
+        }
+    }
+    if selected.is_empty() { return S_OK }
+    let .Some(apartment) = WinstorageDHost.current_apartment_id() else { return E_FAIL }
+    match WinstorageDHost.activation_resolve_unspecified(CLSID_SHARED_MEM_CACHE_MGR) {
+        .Ok(resolved) => if resolved != CLSID_SHARED_MEM_CACHE_MGR { return E_FAIL }
+        .Err(hr) => return hr
+    }
+    let .Some(reg_obj) = WinstorageDHost.find_registered_class_object_inproc(CLSID_SHARED_MEM_CACHE_MGR) else {
+        return E_FAIL
+    }
+    let s02: [u64; 2] = [0u64, 2u64]
+    let registered = match method_watch_capture(state, reg_obj.ptr, s02) {
+        .Ok(w) => w
+        .Err(e) => {
+            WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+            return e
+        }
+    }
+    let sess = ProfileSession { apartment, reg_token_id: reg_obj.token_id, reg_ptr: reg_obj.ptr }
+    if !profile_session_live(sess) {
+        WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+        return E_FAIL
+    }
+
+    // Activate IClassFactory -> IID_SHARED_MEM_CACHE_MGR
+    let stage = priv_alloc_zero(mut state, 24u64)
+    if stage == 0u64 {
+        WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(stage, IID_ICLASS_FACTORY)
+    let aqi: [u64; 2] = [stage, stage + 16u64]
+    let qi_res = invoke_watch_hr(mut state, registered, 0u64, aqi)
+    let fac_ptr = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    let qi_hr = match qi_res {
+        .Ok(v) => v
+        .Err(e) => {
+            priv_free(mut state, stage)
+            WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+            return e
+        }
+    }
+    if qi_hr < 0i32 {
+        priv_free(mut state, stage)
+        WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+        return qi_hr
+    }
+    let s23: [u64; 2] = [2u64, 3u64]
+    let factory = match profile_adopt(mut state, sess, fac_ptr, s23) {
+        .Ok(w) => w
+        .Err(e) => {
+            priv_free(mut state, stage)
+            WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+            return e
+        }
+    }
+    guest_write_guid_raw(stage, IID_SHARED_MEM_CACHE_MGR)
+    port_guest_mem.GuestMemSys.wr_u64(stage + 16u64, 0u64)
+    let aci: [u64; 3] = [0u64, stage, stage + 16u64]
+    let ci_res = profile_call(mut state, sess, factory, 3u64, aci)
+    let mgr_ptr = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    priv_free(mut state, stage)
+    safe_release_watched(mut state, factory)
+    if ci_res is .Err(e) {
+        WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+        return e
+    }
+    let manager = match profile_adopt(mut state, sess, mgr_ptr, s23) {
+        .Ok(w) => w
+        .Err(e) => {
+            WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+            return e
+        }
+    }
+    let hr = profile_save_with_objects(
+        mut state, sess, registered, manager, entries.len(), selected.view_of(), payloads.view_of(),
+    )
+    safe_release_watched(mut state, manager)
+    WinstorageDHost.release_registered_class_object(reg_obj.token_id)
+    hr
+}
+
+priv fn cprivate_profile_cache_save(mut state: WinstorageDState) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if !WinstorageDHost.explorer_server_mode() || state.profile_saving { return }
+    state.profile_saving = true
+    let entries = disk_snapshots(mut state)
+    if !entries.is_empty() {
+        let _ = profile_save_entries(mut state, entries.view_of())
+    }
+    state.profile_saving = false
+}

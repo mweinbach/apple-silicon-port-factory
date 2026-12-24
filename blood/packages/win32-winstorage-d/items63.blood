@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/items63.rs (and
+// `storage_items::parse_local_storage_path`), with portions adapted from
+// Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+
+/// The 11 `StorageItem` conversion and validation exports from `items63.rs`.
+namespace win32_winstorage_d
+
+priv const SCF_ALLOW_STREAM_FOLDERS: u32 = 0x0002u32
+priv const SCF_ALLOW_NON_FOLDER_OR_FORCE: u32 = 0x0004u32
+priv const SCF_USE_SIMPLE_PARSE: u32 = 0x0020u32
+priv const SCF_UNPACKAGED: u32 = 0x2000u32
+priv const SCF_SUPPORTED_LOCAL_MASK: u32 =
+    SCF_ALLOW_STREAM_FOLDERS | SCF_ALLOW_NON_FOLDER_OR_FORCE | SCF_USE_SIMPLE_PARSE | SCF_UNPACKAGED
+
+priv const COMBND_SERVER_LOCALITY: u64 = 2u64
+priv const GPS_HANDLERPROPERTIESONLY: u64 = 4u64
+priv const STORAGE_ITEM_OPTS_SIZE: u64 = 32u64
+
+priv const FMTID_STORAGE_ITEM_CREATION_FLAGS: Guid = Guid { d1: 0x4D61FD0Au32, d2: 0x0DC9u16, d3: 0x4462u16, d4: [0x9Cu8, 0x3Au8, 0xBDu8, 0x21u8, 0x57u8, 0xE4u8, 0xAFu8, 0xABu8] }
+priv const FMTID_APPUSERMODEL_PFN: Guid = Guid { d1: 0x9F4C2855u32, d2: 0x9F79u16, d3: 0x4B39u16, d4: [0xA8u8, 0xD0u8, 0xE1u8, 0xD4u8, 0x2Du8, 0xE1u8, 0xD5u8, 0xF3u8] }
+
+priv fn parse_local_storage_path(raw: str) -> Result<str, i32> needs { WinstorageDHost } {
+    if raw.is_empty() { return .Err(E_INVALIDARG) }
+    let stripped: str = if raw.starts_with("\\\\?\\") {
+        let rest = str_slice_owned(raw, 4u64, raw.len())
+        if !is_drive_rooted(rest) { return .Err(E_INVALIDARG) }
+        rest
+    } else if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return .Err(E_INVALIDARG)
+    } else {
+        raw.clone()
+    }
+    if !is_drive_rooted(stripped) { return .Err(E_INVALIDARG) }
+    let tail = str_slice_owned(stripped, 2u64, stripped.len())
+    for ch in tail.chars() {
+        if ch < 0x20u32 || ch == 42u32 || ch == 63u32 || ch == 34u32
+            || ch == 60u32 || ch == 62u32 || ch == 124u32 || ch == 58u32
+        {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    let .Some(norm_raw) = normalize_win_path_host(stripped) else { return .Err(E_INVALIDARG) }
+    let end = norm_raw.len()
+    while end > 3u64 && norm_raw.byte(end - 1u64) == '\\' {
+        end -= 1u64
+    }
+    let norm = str_slice_owned(norm_raw, 0u64, end)
+    if !is_drive_rooted(norm) { return .Err(E_INVALIDARG) }
+    .Ok(norm)
+}
+
+priv fn check_optional_empty_wstr(ptr: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if ptr == 0u64 { return .Ok(()) }
+    if !readable_range(ptr, 2u64) { return .Err(E_INVALIDARG) }
+    let .Ok(text) = read_terminated_text_lossy(ptr, MAX_OPTION_TEXT_WCHARS) else {
+        return .Err(E_INVALIDARG)
+    }
+    if text.is_empty() { .Ok(()) } else { .Err(E_NOTIMPL) }
+}
+
+priv fn check_local_process_handle(handle: u64) -> Result<(), i32> {
+    if handle == 0u64 || handle == CURRENT_PROCESS_HANDLE {
+        .Ok(())
+    } else {
+        .Err(E_ACCESSDENIED)
+    }
+}
+
+priv fn create_storage_item_from_shell_item_core(
+    mut state: WinstorageDState,
+    psi: u64,
+    creation_flags: u32,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if (creation_flags & (std.u32.MAX ^ SCF_SUPPORTED_LOCAL_MASK)) != 0u32 {
+        return E_NOTIMPL
+    }
+    if psi == 0u64 || !readable_iface_slots(state, psi, 3u64) {
+        return E_INVALIDARG
+    }
+    let sh_item = match checked_qi_raw(mut state, psi, IID_ISHELL_ITEM) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !readable_iface_slots(state, sh_item, 7u64) {
+        if readable_iface_slots(state, sh_item, 3u64) {
+            safe_release_com(mut state, sh_item)
+        }
+        return E_INVALIDARG
+    }
+    let stage = priv_alloc_zero(mut state, 16u64)
+    if stage == 0u64 {
+        safe_release_com(mut state, sh_item)
+        return E_OUTOFMEMORY
+    }
+    let a_name: [u64; 2] = [SIGDN_FILESYSPATH, stage]
+    let hr_name_res = invoke_com_hr(mut state, sh_item, 5u64, a_name)
+    let raw_name = port_guest_mem.GuestMemSys.rd_u64(stage)
+    let hr_name = match hr_name_res {
+        .Ok(v) => v
+        .Err(e) => {
+            priv_free(mut state, stage)
+            safe_release_com(mut state, sh_item)
+            return e
+        }
+    }
+    if hr_name < 0i32 {
+        priv_free(mut state, stage)
+        safe_release_com(mut state, sh_item)
+        return hr_name
+    }
+    if raw_name == 0u64 {
+        priv_free(mut state, stage)
+        safe_release_com(mut state, sh_item)
+        return E_FAIL
+    }
+    let raw_res: Result<str, i32> = if readable_range(raw_name, 2u64) {
+        match read_terminated_text_lossy(raw_name, MAX_WIDE_INPUT) {
+            .Ok(s) => .Ok(s)
+            .Err(_) => .Err(E_INVALIDARG)
+        }
+    } else {
+        .Err(E_INVALIDARG)
+    }
+    task_free(mut state, raw_name)
+
+    port_guest_mem.GuestMemSys.wr_u32(stage + 8u64, 0u32)
+    let a_attr: [u64; 2] = [(SFGAO_FOLDER | SFGAO_STREAM).to_u64(), stage + 8u64]
+    let hr_attr = match invoke_com_hr(mut state, sh_item, 6u64, a_attr) {
+        .Ok(v) => v
+        .Err(_) => E_FAIL
+    }
+    let sfgao = port_guest_mem.GuestMemSys.rd_u32(stage + 8u64)
+    priv_free(mut state, stage)
+    safe_release_com(mut state, sh_item)
+
+    let raw_path = match raw_res {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let win_path = match parse_local_storage_path(raw_path) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+
+    let attr_is_folder: Option<bool> = if hr_attr >= 0i32 {
+        if (creation_flags & SCF_ALLOW_STREAM_FOLDERS) == 0u32 && (sfgao & SFGAO_STREAM) != 0u32 {
+            .Some(false)
+        } else {
+            .Some((sfgao & SFGAO_FOLDER) != 0u32)
+        }
+    } else {
+        .None
+    }
+
+    let (is_file, simple) = match WinstorageDHost.vfs_stat(win_path) {
+        .File { .. } => (!(attr_is_folder ?? false), false)
+        .Dir => (!(attr_is_folder ?? true), false)
+        .Missing { parent_missing } => {
+            if (creation_flags & SCF_USE_SIMPLE_PARSE) != 0u32 {
+                (!(attr_is_folder ?? false), true)
+            } else if parent_missing {
+                return HRESULT_PATH_NOT_FOUND
+            } else {
+                return HRESULT_FILE_NOT_FOUND
+            }
+        }
+        .Unmapped => return HRESULT_PATH_NOT_FOUND
+        .Error => return E_FAIL
+    }
+
+    if !writable_range(ppv, 8u64) { return E_POINTER }
+    let out_obj = match WinstorageDHost.create_storage_object(win_path, is_file, simple, iid) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if out_obj == 0u64 { return E_NOINTERFACE }
+    if !writable_range(ppv, 8u64) {
+        safe_release_com(mut state, out_obj)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, out_obj)
+    S_OK
+}
+
+priv fn is_in_process_object(mut state: WinstorageDState, obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let rpc_opts: u64 = 0u64
+    let hr: i32 = match checked_qi_raw(mut state, obj, IID_IRPC_OPTIONS) {
+        .Ok(p) => {
+            rpc_opts = p
+            S_OK
+        }
+        .Err(e) => e
+    }
+    if hr == E_NOINTERFACE {
+        if checked_qi_raw(mut state, obj, IID_IINTERNAL_UNKNOWN) is .Ok(internal_unk) {
+            if readable_iface_slots(state, internal_unk, 4u64) {
+                let stage = priv_alloc_zero(mut state, 24u64)
+                if stage != 0u64 {
+                    guest_write_guid_raw(stage, IID_IRPC_OPTIONS)
+                    let a: [u64; 2] = [stage, stage + 16u64]
+                    hr = match invoke_com_hr(mut state, internal_unk, 3u64, a) {
+                        .Ok(v) => v
+                        .Err(e) => e
+                    }
+                    rpc_opts = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+                    priv_free(mut state, stage)
+                }
+            }
+            if readable_iface_slots(state, internal_unk, 3u64) {
+                safe_release_com(mut state, internal_unk)
+            }
+        }
+    }
+    if hr < 0i32 { return hr == E_NOINTERFACE }
+    if rpc_opts == 0u64 || !readable_iface_slots(state, rpc_opts, 5u64) {
+        if rpc_opts != 0u64 && readable_iface_slots(state, rpc_opts, 3u64) {
+            safe_release_com(mut state, rpc_opts)
+        }
+        return false
+    }
+    let loc_va = priv_alloc(mut state, 8u64)
+    if loc_va == 0u64 {
+        safe_release_com(mut state, rpc_opts)
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(loc_va, std.u64.MAX)
+    let aq: [u64; 3] = [obj, COMBND_SERVER_LOCALITY, loc_va]
+    let hr_q = match invoke_com_hr(mut state, rpc_opts, 4u64, aq) {
+        .Ok(v) => v
+        .Err(_) => E_FAIL
+    }
+    let locality = port_guest_mem.GuestMemSys.rd_u64(loc_va)
+    priv_free(mut state, loc_va)
+    safe_release_com(mut state, rpc_opts)
+    hr_q >= 0i32 && locality == 0u64
+}
+
+priv fn create_storage_item_with_opts(
+    mut state: WinstorageDState,
+    psi: u64,
+    creation_flags: u32,
+    pfn_va: u64,
+    proc_handle: u64,
+    stream_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if check_optional_empty_wstr(pfn_va) is .Err(hr) { return hr }
+    if check_local_process_handle(proc_handle) is .Err(hr) { return hr }
+    if check_optional_empty_wstr(stream_va) is .Err(hr) { return hr }
+    create_storage_item_from_shell_item_core(mut state, psi, creation_flags, iid, ppv)
+}
+
+priv fn create_storage_item_from_shell_item(
+    mut state: WinstorageDState,
+    psi: u64,
+    options: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if options == 0u64 || !readable_range(options, STORAGE_ITEM_OPTS_SIZE) {
+        return E_POINTER
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(options)
+    let pfn = port_guest_mem.GuestMemSys.rd_u64(options + 8u64)
+    let proc_h = port_guest_mem.GuestMemSys.rd_u64(options + 16u64)
+    let stream = port_guest_mem.GuestMemSys.rd_u64(options + 24u64)
+    if check_optional_empty_wstr(pfn) is .Err(hr) { return hr }
+    if check_local_process_handle(proc_h) is .Err(hr) { return hr }
+    if check_optional_empty_wstr(stream) is .Err(hr) { return hr }
+    create_storage_item_from_shell_item_core(mut state, psi, flags, iid, ppv)
+}
+
+priv fn create_storage_item_from_shell_item_full_trust(
+    mut state: WinstorageDState,
+    psi: u64,
+    creation_flags: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    create_storage_item_with_opts(mut state, psi, creation_flags, 0u64, 0u64, 0u64, riid, ppv)
+}
+
+priv fn create_storage_item_from_shell_item_for_pkg(
+    mut state: WinstorageDState,
+    psi: u64,
+    creation_flags: u32,
+    pfn_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    create_storage_item_with_opts(mut state, psi, creation_flags, pfn_va, 0u64, 0u64, riid, ppv)
+}
+
+priv fn create_storage_item_from_shell_item_for_pkg_proc(
+    mut state: WinstorageDState,
+    psi: u64,
+    creation_flags: u32,
+    pfn_va: u64,
+    proc_handle: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    create_storage_item_with_opts(mut state, psi, creation_flags, pfn_va, proc_handle, 0u64, riid, ppv)
+}
+
+priv fn create_storage_item_from_shell_item_implicit(
+    mut state: WinstorageDState,
+    psi: u64,
+    extra_creation_flags: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if psi == 0u64 || !readable_iface_slots(state, psi, 3u64) { return E_INVALIDARG }
+
+    let item2 = match checked_qi_raw(mut state, psi, IID_ISHELL_ITEM2) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !readable_iface_slots(state, item2, 9u64) {
+        if readable_iface_slots(state, item2, 3u64) { safe_release_com(mut state, item2) }
+        return E_INVALIDARG
+    }
+    let stage = priv_alloc_zero(mut state, 48u64)
+    if stage == 0u64 {
+        safe_release_com(mut state, item2)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(stage, IID_IPROPERTY_STORE)
+    let aps: [u64; 3] = [GPS_HANDLERPROPERTIESONLY, stage, stage + 16u64]
+    let hr_ps_res = invoke_com_hr(mut state, item2, 8u64, aps)
+    let prop_store = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    safe_release_com(mut state, item2)
+    let hr_ps = match hr_ps_res {
+        .Ok(v) => v
+        .Err(e) => {
+            priv_free(mut state, stage)
+            return e
+        }
+    }
+    if hr_ps < 0i32 || prop_store == 0u64 {
+        priv_free(mut state, stage)
+        return if hr_ps < 0i32 { hr_ps } else { E_FAIL }
+    }
+    if !readable_iface_slots(state, prop_store, 6u64) {
+        priv_free(mut state, stage)
+        if readable_iface_slots(state, prop_store, 3u64) { safe_release_com(mut state, prop_store) }
+        return E_INVALIDARG
+    }
+
+    // Read PKEY_STORAGE_ITEM_CREATION_FLAGS (VT_UI4)
+    let _ = guest_zero(stage, 48u64)
+    guest_write_guid_raw(stage, FMTID_STORAGE_ITEM_CREATION_FLAGS)
+    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 100u32)
+    let pv_va = stage + 24u64
+    let af: [u64; 2] = [stage, pv_va]
+    let hr_flags = match invoke_com_hr(mut state, prop_store, 5u64, af) {
+        .Ok(v) => v
+        .Err(e) => e
+    }
+    let vt_flags = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let implicit_flags = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)
+    prop_variant_clear(mut state, pv_va)
+    if hr_flags < 0i32 {
+        priv_free(mut state, stage)
+        safe_release_com(mut state, prop_store)
+        return hr_flags
+    }
+    if vt_flags == VT_EMPTY {
+        priv_free(mut state, stage)
+        safe_release_com(mut state, prop_store)
+        return HRESULT_NOT_FOUND
+    }
+    if vt_flags != VT_UI4 {
+        priv_free(mut state, stage)
+        safe_release_com(mut state, prop_store)
+        return DISP_E_TYPEMISMATCH
+    }
+
+    // Read optional PKEY_APPUSERMODEL_PACKAGE_FAMILY_NAME (VT_LPWSTR)
+    let _ = guest_zero(stage, 48u64)
+    guest_write_guid_raw(stage, FMTID_APPUSERMODEL_PFN)
+    port_guest_mem.GuestMemSys.wr_u32(stage + 16u64, 17u32)
+    let hr_pfn = match invoke_com_hr(mut state, prop_store, 5u64, af) {
+        .Ok(v) => v
+        .Err(e) => e
+    }
+    let pfn_hr: i32 = if hr_pfn < 0i32 && hr_pfn != HRESULT_NOT_FOUND {
+        hr_pfn
+    } else if hr_pfn >= 0i32 {
+        let vt_pfn = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        if vt_pfn == VT_LPWSTR {
+            let pfn_ptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            match check_optional_empty_wstr(pfn_ptr) {
+                .Ok(()) => S_OK
+                .Err(e) => e
+            }
+        } else if vt_pfn != VT_EMPTY {
+            DISP_E_TYPEMISMATCH
+        } else {
+            S_OK
+        }
+    } else {
+        S_OK
+    }
+    prop_variant_clear(mut state, pv_va)
+    priv_free(mut state, stage)
+    safe_release_com(mut state, prop_store)
+    if pfn_hr < 0i32 { return pfn_hr }
+
+    let combined_flags = implicit_flags | extra_creation_flags
+    if (combined_flags & (std.u32.MAX ^ SCF_SUPPORTED_LOCAL_MASK)) != 0u32 {
+        return E_NOTIMPL
+    }
+
+    let pidl = match WinstorageDHost.sh_get_id_list_from_object(psi) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if pidl == 0u64 { return E_FAIL }
+    let clean_res = WinstorageDHost.sh_create_item_from_id_list(pidl, IID_ISHELL_ITEM)
+    il_free_or_task(mut state, pidl)
+    let clean_psi = match clean_res {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if clean_psi == 0u64 { return E_FAIL }
+    let hr = create_storage_item_from_shell_item_core(mut state, clean_psi, combined_flags, iid, ppv)
+    safe_release_com(mut state, clean_psi)
+    hr
+}
+
+priv fn create_storage_item_from_path_for_pkg(
+    mut state: WinstorageDState,
+    path: u64,
+    creation_flags: u32,
+    pfn_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if path == 0u64 || !readable_range(path, 2u64) { return E_INVALIDARG }
+    if check_optional_empty_wstr(pfn_va) is .Err(hr) { return hr }
+    if (creation_flags & (std.u32.MAX ^ SCF_SUPPORTED_LOCAL_MASK)) != 0u32 {
+        return E_NOTIMPL
+    }
+    let out_obj = match WinstorageDHost.create_storage_item_from_path_full_trust(
+        path,
+        creation_flags & SCF_USE_SIMPLE_PARSE,
+        iid,
+    ) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if out_obj == 0u64 { return E_FAIL }
+    if !writable_range(ppv, 8u64) {
+        safe_release_com(mut state, out_obj)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, out_obj)
+    S_OK
+}
+
+priv fn storage_cstorage_item_get_validated_storage_item(
+    mut state: WinstorageDState,
+    storage_item: u64,
+    caller_pfn: u64,
+    validated_item: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(validated_item) is .Err(hr) { return hr }
+    if storage_item == 0u64 || !readable_iface_slots(state, storage_item, 3u64) {
+        return E_POINTER
+    }
+    if is_in_process_object(mut state, storage_item) {
+        let local = match checked_qi_raw(mut state, storage_item, IID_ISTORAGE_ITEM) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        if local == 0u64 { return E_NOINTERFACE }
+        if !writable_range(validated_item, 8u64) {
+            if readable_iface_slots(state, local, 3u64) { safe_release_com(mut state, local) }
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(validated_item, local)
+        return S_OK
+    }
+    if caller_pfn != 0u64 {
+        if !readable_range(caller_pfn, 2u64) { return E_INVALIDARG }
+        if read_terminated_text_lossy(caller_pfn, MAX_OPTION_TEXT_WCHARS) is .Err(_) {
+            return E_INVALIDARG
+        }
+    }
+    let internal = match checked_qi_raw(mut state, storage_item, IID_STORAGE_ITEM_INTERNAL_CROSS_PROCESS) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if internal != 0u64 && readable_iface_slots(state, internal, 3u64) {
+        safe_release_com(mut state, internal)
+    }
+    E_ACCESSDENIED
+}
+
+priv fn cstorage_item_get_validated_storage_item_object(
+    mut state: WinstorageDState,
+    storage_item: u64,
+    caller_pfn: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let stage = priv_alloc_zero(mut state, 8u64)
+    if stage == 0u64 { return E_OUTOFMEMORY }
+    let hr = storage_cstorage_item_get_validated_storage_item(mut state, storage_item, caller_pfn, stage)
+    let validated = port_guest_mem.GuestMemSys.rd_u64(stage)
+    priv_free(mut state, stage)
+    if hr < 0i32 || validated == 0u64 {
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    if !readable_iface_slots(state, validated, 3u64) { return E_FAIL }
+    let out_res = checked_qi_raw(mut state, validated, iid)
+    safe_release_com(mut state, validated)
+    let out = match out_res {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if out == 0u64 { return E_NOINTERFACE }
+    if !writable_range(ppv, 8u64) {
+        if readable_iface_slots(state, out, 3u64) { safe_release_com(mut state, out) }
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, out)
+    S_OK
+}

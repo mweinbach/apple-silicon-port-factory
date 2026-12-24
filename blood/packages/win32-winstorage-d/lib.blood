@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{assoc469,assoc469/library,
+// cache269,element226,items63,profile498,profile498/disk,storage_cached,
+// storage_files}.rs, with portions adapted from Wine 11.23 / 12.0-rc2
+// dlls/windows.storage/ and windows.storage.spec.
+// Copyright (C) The Wine project authors.
+
+/// Core state (`WinstorageDState`), `Win64Args`, `RegisterError`,
+/// `WinstorageDDataExport`, internal COM object records, bounded denial and
+/// `desktop.ini` snapshot caches, and `new()` / `is_destroyed()` /
+/// `destroy()` / `destroy_with_host()` / `data_exports()`.
+namespace win32_winstorage_d
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global PE data export descriptor (empty for `win32_winstorage_d`).
+@derive(Eq, Show)
+pub struct WinstorageDDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg at `HostCall`).
+/// None of the 33 exports or 101 COM vtable methods accept XMM parameters.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Internal watch, cache, and COM object records (owned by `WinstorageDState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WatchedSlot {
+    slot: u64
+    target: u64
+    gen: u64
+}
+
+@derive(Eq, Show)
+priv struct MethodWatch {
+    ptr: u64
+    obj_gen: u64
+    vtbl: u64
+    vtbl_bytes: u64
+    vtbl_gen: u64
+    slots: Vec<WatchedSlot>
+}
+
+@derive(Copy, Eq, Show)
+priv struct InputWatch {
+    addr: u64
+    len: u64
+    gen: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OutputSpan {
+    addr: u64
+    len: u64
+    gen: u64
+}
+
+/// 128-entry FIFO denied-path cache for `assoc469::library::check_direct_folder`.
+priv struct DenialCache {
+    initialized: bool = false
+    generation: u64 = 0u64
+    paths: Vec<Vec<u16>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DirId {
+    dev: u64
+    ino: u64
+}
+
+/// Immutable `desktop.ini` snapshot stored in `profile498` bounded cache (`<= 32`).
+@derive(Eq, Show)
+priv struct ProfileEntry {
+    id: u64
+    path: str
+    bytes: Vec<u8>
+    modified: u64
+    key: str
+    profile_root: str
+    mount_root: str
+    dir_chain: Vec<DirId>
+    child_stamp_lo: u64
+    child_stamp_hi: u64
+    file_id: DirId
+    has_birth: bool
+    birth_sec: i64
+    birth_nsec: i64
+    mtime_sec: i64
+    mtime_nsec: i64
+    recorded_ns: u64
+    recorded_filetime: u64
+    counter_2f: i32
+    counter_33: i32
+}
+
+/// `CCachedShellItem` (`storage_cached.rs`): 4 adjacent interface pointers (`32` B).
+@derive(Eq, Show)
+priv struct CachedShellItemObj {
+    refs: u32
+    pins: u32
+    inner_item: u64
+    psf_parent: u64
+    child_id: u64
+    child_pidl: Vec<u8>
+    cache_store: u64
+    extra: u64
+}
+
+/// `CCollectionFactory` (`storage_cached.rs`): 1 interface pointer (`8` B).
+@derive(Copy, Eq, Show)
+priv struct CollectionFactoryObj {
+    refs: u32
+    pins: u32
+    punk_item: u64
+    punk_service: u64
+    punk_shape: u64
+    arg4: u32
+    arg5: u32
+    arg6: u32
+    arg7: u32
+    arg8: u32
+}
+
+/// `CEnumFiles` (`storage_cached.rs`): 2 adjacent interface pointers (`16` B).
+@derive(Eq, Show)
+priv struct EnumFilesObj {
+    refs: u32
+    pins: u32
+    handle: u64
+    info_class: u32
+    base_dir: str
+    site: u64
+}
+
+/// 19 retail `CLSID_Assoc*Element` kinds (`element226.rs`).
+@derive(Copy, Eq, Show)
+priv enum ElementKind {
+    Shell
+    Progid { options: u32 }
+    Clsid
+    SystemExt
+    Perceived
+    Application
+    Folder
+    Star
+    Client
+    Extension
+    UnknownProgid
+    Kind
+    Location
+    SyncRootShell
+}
+
+/// `CAssocShellElement` family (`element226.rs`): 5 adjacent vtable slots (`40` B).
+@derive(Eq, Show)
+priv struct ElementObj {
+    refs: u32
+    pins: u32
+    kind: ElementKind
+    source: u64
+    ext_source: u64
+    key: Option<str>
+    progid: Option<str>
+    flags: u32
+    perceived_meta: bool
+    is_user_default: bool
+    is_machine_default: bool
+    is_custom_progid: bool
+    sync_root_data: u64
+}
+
+/// `CAssocShellVerbElement` (`element226.rs`): 2 adjacent vtable slots (`16` B).
+@derive(Eq, Show)
+priv struct VerbObj {
+    refs: u32
+    pins: u32
+    parent_base: u64
+    owns_parent_ref: bool
+    verb_name: str
+    source: u64
+    app_delegate: u64
+}
+
+priv struct ComVtables {
+    initialized: bool = false
+    page_va: u64 = 0u64
+    page_len: u64 = 0u64
+    cached_prov: u64 = 0u64
+    cached_item: u64 = 0u64
+    cached_persist: u64 = 0u64
+    cached_parent: u64 = 0u64
+    coll_factory: u64 = 0u64
+    enum_files: u64 = 0u64
+    enum_site: u64 = 0u64
+    elem_owqs: u64 = 0u64
+    elem_assoc: u64 = 0u64
+    elem_persist: u64 = 0u64
+    elem_init: u64 = 0u64
+    elem_sync: u64 = 0u64
+    verb_owqs: u64 = 0u64
+    verb_assoc: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_winstorage_d`. Zero new TLS or global slots.
+pub struct WinstorageDState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv live_headers: Map<u64, u64>
+    priv elem_verb_headers: Map<u64, u64>
+    priv vtables: ComVtables
+    priv cached_items: Map<u64, CachedShellItemObj>
+    priv coll_factories: Map<u64, CollectionFactoryObj>
+    priv enum_files: Map<u64, EnumFilesObj>
+    priv elements: Map<u64, ElementObj>
+    priv verbs: Map<u64, VerbObj>
+    priv denial_cache: DenialCache
+    priv profile_entries: Vec<ProfileEntry>
+    priv next_profile_id: u64
+    priv assoc_depth: u32
+    priv cache_depth: u32
+    priv elem_depth: u32
+    priv profile_saving: bool
+    priv destroyed: bool
+}
+
+/// Construct a fresh, empty `WinstorageDState` (lazy guest heap, zero globals).
+pub fn WinstorageDState.new() -> WinstorageDState {
+    WinstorageDState {
+        heaps: []
+        task_ptrs: Map.new()
+        live_headers: Map.new()
+        elem_verb_headers: Map.new()
+        vtables: ComVtables {}
+        cached_items: Map.new()
+        coll_factories: Map.new()
+        enum_files: Map.new()
+        elements: Map.new()
+        verbs: Map.new()
+        denial_cache: DenialCache { initialized: false, generation: 0u64, paths: [] }
+        profile_entries: []
+        next_profile_id: 1u64
+        assoc_depth: 0u32
+        cache_depth: 0u32
+        elem_depth: 0u32
+        profile_saving: false
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor matching the uniform package contract.
+pub fn new() -> WinstorageDState {
+    WinstorageDState.new()
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has completed.
+pub fn WinstorageDState.is_destroyed(state: WinstorageDState) -> bool {
+    state.destroyed
+}
+
+/// Close open `CEnumFiles` find handles via `WinstorageDHost`, release the
+/// sealed vtable page and owned `GuestHeap`, and clear all tables. Safe to
+/// call repeatedly. Does not invoke guest COM `Release` callbacks on teardown.
+pub fn WinstorageDState.destroy_with_host(mut state: WinstorageDState) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    for obj in state.enum_files.values_view() {
+        if obj.handle != INVALID_HANDLE_VAL && obj.handle != 0u64 {
+            WinstorageDHost.find_close(obj.handle)
+        }
+    }
+    state.task_ptrs.clear()
+    state.live_headers.clear()
+    state.elem_verb_headers.clear()
+    let vpage = state.vtables.page_va
+    let vlen = state.vtables.page_len
+    state.vtables = ComVtables {}
+    if vpage != 0u64 && vlen > 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(vpage, vlen)
+    }
+    state.cached_items.clear()
+    state.coll_factories.clear()
+    state.enum_files.clear()
+    state.elements.clear()
+    state.verbs.clear()
+    state.denial_cache = DenialCache { initialized: false, generation: 0u64, paths: [] }
+    state.profile_entries.clear()
+    state.assoc_depth = 0u32
+    state.cache_depth = 0u32
+    state.elem_depth = 0u32
+    state.profile_saving = false
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Release the sealed vtable page, owned `GuestHeap`, and all tables under
+/// `WinstorageDHost.Unavailable`. Idempotent.
+pub fn WinstorageDState.destroy(mut state: WinstorageDState) needs { port_guest_mem.GuestMemSys } {
+    provide { WinstorageDHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Free a fallback `CoTaskMem` pointer allocated by this state when no host
+/// allocator was wired. Returns `true` iff `ptr` was owned by this state.
+pub fn WinstorageDState.task_mem_free(mut state: WinstorageDState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return `true` iff `ptr` lies inside a live COM object header owned by this state.
+pub fn WinstorageDState.owns_com_ptr(state: WinstorageDState, ptr: u64) -> bool {
+    if ptr == 0u64 || state.destroyed { return false }
+    overlaps_own_com_header(state, ptr, 1u64)
+}
+
+/// Return global `DataPtr` exports (`windows_storage.dll` has none).
+pub fn data_exports(_state: WinstorageDState) -> Vec<WinstorageDDataExport> {
+    []
+}

@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/windows_storage.rs
+// (Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec; locked 6-way split
+// slot 0x75).
+// Copyright (C) The Wine project authors.
+
+/// Exact 33 `windows_storage.dll` exports owned by `win32_winstorage_d`
+/// (`31` ASCII-sorted named exports at IDs `0..31`, incl. `6` with fixed
+/// ordinals `6, 9, 127, 925, 938, 942`; plus `2` ordinal-only `-noname`
+/// exports `#764` and `#765` at IDs `31..33`, registered strictly under
+/// `.Ordinal(N)` and never `.Name("#N")`). All 33 are `partial`; `0` `DataPtr`,
+/// `0` forwards.
+namespace win32_winstorage_d
+
+/// Fixed-ordinal export entry for synthetic EAT construction.
+@derive(Copy, Eq, Show)
+pub struct OrdinalExport {
+    pub id: u32
+    pub ordinal: u16
+    pub ordinal_only: bool
+}
+
+/// ASCII-sorted export names aligned with dense IDs `0..31` (named only).
+pub const EXPORT_NAMES: [str; 31] = [
+    "CCachedShellItem_CreateInstance"                                                  // 0: storage_cached
+    "CCollectionFactory_CreateInstance"                                                // 1: storage_cached
+    "CDesktopFolder_CreateInstanceWithBindContext"                                     // 2: storage_cached
+    "CFSFolder_CreateFolder"                                                           // 3: storage_cached
+    "CPrivateProfileCache_Save"                                                        // 4: profile498 (@127)
+    "CStorageItem_GetValidatedStorageItemObject"                                       // 5: items63
+    "CheckSmartScreenWithAltFile"                                                      // 6: assoc469
+    "CreateStorageItemFromPath_FullTrustCaller_ForPackage"                             // 7: items63 (@6)
+    "CreateStorageItemFromShellItem"                                                   // 8: items63 (@942)
+    "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage"                        // 9: items63 (@925)
+    "DataAccessCaches_InvalidateForLibrary"                                            // 10: assoc469/library
+    "GetCachedFileUpdateInformation"                                                   // 11: cache269 (@938)
+    "PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage"                  // 12: assoc469 (@9)
+    "QueryStorageAccess_FullTrustCaller_ForToken"                                      // 13: assoc469
+    "RebaseOnDriveLetter"                                                              // 14: storage_files
+    "RebaseOnVolumeID"                                                                 // 15: storage_files
+    "SHFileOperationWithAdditionalFlags"                                               // 16: storage_files
+    "SHGetKnownFolderIDList_Internal"                                                  // 17: storage_files
+    "STORAGE_CEnumFiles_CreateInstance"                                                // 18: storage_cached
+    "STORAGE_CStorageItem_GetValidatedStorageItem"                                     // 19: items63
+    "STORAGE_CStorageItem_GetValidatedStorageItemObject"                               // 20: items63
+    "STORAGE_CreateStorageItemFromPath_FullTrustCaller_ForPackage"                     // 21: items63
+    "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller"                           // 22: items63
+    "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage"                // 23: items63
+    "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle" // 24: items63
+    "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage" // 25: items63
+    "STORAGE_PathIsEqualOrSubFolderOfKnownFolders"                                     // 26: storage_files
+    "STORAGE_SHCreateDirectoryExWWorker"                                               // 27: storage_files
+    "STORAGE_SHFileOperation"                                                          // 28: storage_files
+    "STORAGE_SHGetPathFromMsUri"                                                       // 29: storage_files
+    "STORAGE_SHValidateMSUri"                                                          // 30: storage_files
+]
+
+/// Fixed PE32+ ordinal aligned with dense IDs `0..33` (`0` = no fixed ordinal).
+pub const EXPORT_ORDINALS: [u16; 33] = [
+    0u16, 0u16, 0u16, 0u16, 127u16, 0u16, 0u16, 6u16, 942u16, 925u16,
+    0u16, 938u16, 9u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16,
+    764u16, // 31: element226 (ordinal-only -noname: AssocCreateElement)
+    765u16, // 32: element226 (ordinal-only -noname: AssocElemCreateForKey)
+]
+
+/// Return the exact symbol name for dense slot `id` (`0..31`), or `.None` for
+/// ordinal-only (`31..33`) and out-of-range IDs so `#N` never leaks as a name.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Return a diagnostic label (`"Name"` or `"#N"`) for dense slot `id` (`0..33`).
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < NAMED_EXPORT_COUNT {
+        return .Some(EXPORT_NAMES[idx].clone())
+    }
+    let s: str = "#"
+    std.text.push_u64(mut s, EXPORT_ORDINALS[idx].to_u64())
+    .Some(s)
+}
+
+/// True iff dense slot `id` is an ordinal-only `-noname` export (`31..33`).
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Return the fixed ordinal for dense slot `id` (`0..33`), if assigned.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Return all 8 fixed-ordinal bindings owned by this package.
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = []
+    for i in 0u64..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            out.push(OrdinalExport {
+                id: i.to_u32()
+                ordinal: ord
+                ordinal_only: i >= NAMED_EXPORT_COUNT
+            })
+        }
+    }
+    out
+}
+
+/// Look up the dense slot `id` (`0..31`) for an exact case-sensitive symbol name.
+/// Rejects ordinal-only `"#764"` / `"#765"`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the dense slot `id` (`0..33`) for a fixed PE32+ ordinal.
+pub fn export_id_by_ordinal(ordinal: u16) -> Option<u32> {
+    if ordinal == 0u16 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ORDINALS[i] == ordinal {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..33`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` back into its dense ID (`0..33`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` lies on a primary export token or an internal COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+}
+
+/// Return `true` iff `(WINDOWS_STORAGE_DLL, key)` has a direct concrete binding
+/// (`.FnPtr`, `.DataPtr`, `.Forward`, or an override) that must not be replaced.
+/// A direct 0-hop `.WineStub` returns `false` so it is upgraded cleanly.
+priv fn should_skip_direct_key(
+    reg: win32_abi_core.DllRegistry,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(WINDOWS_STORAGE_DLL, key) {
+        return false
+    }
+    match try reg.resolve_detailed(WINDOWS_STORAGE_DLL, key) {
+        .Ok(res) => {
+            if res.hops == 0u64 && res.target is .WineStub { .. } {
+                false
+            } else {
+                true
+            }
+        }
+        _ => true
+    }
+}
+
+/// Register all 33 `windows_storage.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Returns the number of newly registered (or `.WineStub`-upgraded) registry keys
+/// (`39` on a clean registry: `31` `.Name` + `8` `.Ordinal`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+}
+
+/// Register all 33 `windows_storage.dll` exports at `(base, stride)`.
+/// Ordinal-only exports (`#764`, `#765`) are registered strictly under
+/// `.Ordinal(N)` and never under `.Name("#N")`. Existing concrete `.FnPtr`,
+/// `.DataPtr`, and `.Forward` entries are preserved; 0-hop `.WineStub` rows
+/// are upgraded.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        if i < NAMED_EXPORT_COUNT {
+            let name = EXPORT_NAMES[i]
+            if !should_skip_direct_key(reg, .Name(name.clone())) {
+                reg.register_export(WINDOWS_STORAGE_DLL, .Name(name), .FnPtr(va))
+                added += 1u64
+            }
+        }
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            if !should_skip_direct_key(reg, .Ordinal(ord)) {
+                reg.register_export(WINDOWS_STORAGE_DLL, .Ordinal(ord), .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    added
+}

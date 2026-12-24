@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{assoc469,assoc469/library,
+// cache269,element226,items63,profile498,profile498/disk,storage_cached,
+// storage_files}.rs, with portions adapted from Wine 11.23 / 12.0-rc2
+// dlls/windows.storage/ and windows.storage.spec.
+// Copyright (C) The Wine project authors.
+
+/// Decoupled fail-closed host service contract (`WinstorageDHost`, default
+/// `WinstorageDHost.Unavailable`) bridging `win32_winstorage_d` to `port-runner`,
+/// sibling `windows_storage` (`0x72`), `shell32`, `propsys`, `ole32`, `combase`,
+/// `shlwapi`, `shdocvw`, `shcore`, `wldp`, `sechost`, `advapi32`, `kernel32`,
+/// the guest VFS, and Win64 guest COM invocation (up to 11 `u64` arguments).
+namespace win32_winstorage_d
+
+/// Distinguishes a host-handled `CoTaskMemAlloc` (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result of `GetTokenInformation` into a caller-provided guest buffer.
+@derive(Copy, Eq, Show)
+pub struct TokenInfoResult {
+    pub ok: bool
+    pub returned_len: u32
+    pub win32_err: u32
+}
+
+/// Result of `shlwapi!ZoneCheckUrlExW` (`#231`).
+@derive(Copy, Eq, Show)
+pub struct ZoneCheckResult {
+    pub hr: i32
+    pub policy: u32
+    pub written: bool
+}
+
+/// Result of `shlwapi!AssocGetPerceivedType`.
+@derive(Eq, Show)
+pub struct PerceivedTypeInfo {
+    pub ptype: i32
+    pub pflag: u32
+    pub name: str
+}
+
+/// Registered in-proc class object returned by `ole32::find_registered_class_object`.
+/// `token_id` is an opaque host identity cookie (mirrors `Arc::ptr_eq` across re-queries)
+/// retained until `release_registered_class_object(token_id)`.
+@derive(Copy, Eq, Show)
+pub struct RegisteredClassObj {
+    pub token_id: u64
+    pub ptr: u64
+}
+
+/// Result of `FindFirstFileW` (`find_data` holds the 592-byte `WIN32_FIND_DATAW`).
+@derive(Eq, Show)
+pub struct FindFirstResult {
+    pub handle: u64
+    pub find_data: Vec<u8>
+}
+
+/// Metadata summary for a guest Windows path (`items63`, `storage_files`, `storage_cached`).
+@derive(Copy, Eq, Show)
+pub enum VfsStatResult {
+    Missing { pub parent_missing: bool }
+    File { pub size: u64 }
+    Dir
+    Unmapped
+    Error
+}
+
+/// Result of `checked_host` + `symlink_metadata` (`assoc469`, `assoc469/library`).
+@derive(Eq, Show)
+pub enum CheckedHostResult {
+    Invalid
+    Ok { pub host_path: str, pub is_file: bool, pub is_dir: bool, pub missing: bool }
+}
+
+/// Result of bounded `O_NOFOLLOW | O_NONBLOCK` read of a `.library-ms` file (`assoc469`).
+@derive(Eq, Show)
+pub enum LibraryXmlReadResult {
+    Absent
+    Invalid
+    Ok(Vec<u8>)
+}
+
+/// Verified directory record returned by `profile_verify_dir` (`profile498/disk`).
+@derive(Eq, Show)
+pub struct VerifiedDirInfo {
+    pub mount_root: str
+    pub canon_mount_root: str
+    pub host_path: str
+    pub dev: u64
+    pub ino: u64
+}
+
+/// Pinned `desktop.ini` snapshot captured by `Slot::source` (`profile498/disk`).
+@derive(Eq, Show)
+pub struct PinnedSnapshot {
+    pub bytes: Vec<u8>
+    pub modified: u64
+    pub child_stamp_lo: u64
+    pub child_stamp_hi: u64
+    pub dev: u64
+    pub ino: u64
+    pub has_birth: bool
+    pub birth_sec: i64
+    pub birth_nsec: i64
+    pub mtime_sec: i64
+    pub mtime_nsec: i64
+}
+
+/// Host hook service for `win32_winstorage_d`. Defaults to `WinstorageDHost.Unavailable`.
+pub service WinstorageDHost default WinstorageDHost.Unavailable {
+    // 1. Guest memory safety, generations & Win64 callback invocation (up to 11 args)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn span_generation(addr: u64, len: u64) -> u64
+    fn callback_generation(fn_va: u64) -> u64
+    fn heap_alloc_size(ptr: u64) -> Option<u64>
+    /// True iff `base` is an unborrowed `process_heap()` allocation of exact `size`
+    /// and is writable by guest I/O (`profile498`).
+    fn is_unborrowed_process_heap_exact(base: u64, size: u64) -> bool
+    /// Invoke a Win64 guest function with up to 11 integer/pointer args (`args[0]` = `rcx`/`this`).
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // 2. Allocators (`ole32` CoTaskMem) & `PropVariantClear`
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn prop_variant_clear(pv_va: u64) -> Option<i32>
+
+    // 3. `combase` (`HSTRING`, WinRT activation, apartments, class objects)
+    fn windows_create_string(units: [u16]) -> Result<u64, i32>
+    fn windows_delete_string(hstr: u64)
+    fn hstring_to_str(hstr: u64) -> Option<str>
+    fn ro_get_activation_factory(class_name: str, iid: Guid) -> Result<u64, i32>
+    fn current_apartment_id() -> Option<u64>
+    fn activation_resolve_unspecified(clsid: Guid) -> Result<Guid, i32>
+    fn find_registered_class_object_inproc(clsid: Guid) -> Option<RegisteredClassObj>
+    fn release_registered_class_object(token_id: u64)
+
+    // 4. Sibling `windows_storage` (`0x72` `globals`, `storage_items`, `windows_storage`)
+    fn explorer_server_mode() -> bool
+    fn create_storage_item_from_path_full_trust(path_va: u64, flags: u32, iid: Guid) -> Result<u64, i32>
+    fn create_storage_object(win_path: str, is_file: bool, simple: bool, iid: Guid) -> Result<u64, i32>
+
+    // 5. `shell32` & `propsys`
+    fn ps_create_memory_property_store(iid: Guid) -> Result<u64, i32>
+    fn sh_get_id_list_from_object(psi_va: u64) -> Result<u64, i32>
+    fn sh_create_item_from_id_list(pidl_va: u64, iid: Guid) -> Result<u64, i32>
+    fn sh_create_item_with_parent(psf_parent: u64, child_pidl: [u8], iid: Guid) -> Result<u64, i32>
+    fn sh_create_instance(clsid: Guid, iid: Guid) -> Result<u64, i32>
+    fn sh_get_known_folder_path(folder_id: Guid, flags: u32, token: u64) -> Result<str, i32>
+    fn sh_get_known_folder_id_list(folder_id: Guid, flags: u32, token: u64) -> Result<u64, i32>
+    fn sh_create_directory_ex_w(hwnd: u64, path: str, psa_va: u64) -> i32
+    fn sh_file_operation_w(op_va: u64) -> i32
+    fn sh_free_name_mappings(h_mappings: u64)
+    fn sh_parse_display_name(path: str) -> Result<u64, i32>
+    fn sh_evaluate_system_command_template(cmd: str) -> Result<str, i32>
+    fn il_free(pidl_va: u64)
+
+    // 6. `shlwapi`, `shdocvw`, `shcore`, `wldp`, `sechost`
+    fn assoc_is_dangerous(ext: str) -> bool
+    fn assoc_get_perceived_type(ext: str) -> Result<PerceivedTypeInfo, i32>
+    fn query_source_create_from_key_ex(root: u64, subkey: Option<str>, sam: u32) -> Result<u64, i32>
+    fn sh_load_indirect_string(src: str) -> Result<str, i32>
+    fn url_unescape_inplace(units: [u16]) -> Result<Vec<u16>, i32>
+    fn zone_check_url_ex_w(url_z: [u16], action: u32, flags: u32) -> Option<ZoneCheckResult>
+    fn safe_open_prompt_for_shell_exec(
+        hwnd: u64,
+        path_z: [u16],
+        has_source: bool,
+        source_z: [u16],
+        dw_flags: u32,
+    ) -> Option<u32>
+    fn sh_global_counter_get_value(id: u32) -> Option<i32>
+    fn wldp_query_policy_setting_enabled2(name: str) -> bool
+    fn capability_check(token: u64, capability: str) -> bool
+
+    // 7. `advapi32` (registry & tokens)
+    fn reg_open_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_query_value_sz(hkey: u64, value: Option<str>) -> Option<str>
+    fn reg_close_key(hkey: u64)
+    fn open_thread_token(thread: u64, access: u32, open_as_self: bool) -> Result<u64, u32>
+    fn open_process_token(process: u64, access: u32) -> Result<u64, u32>
+    fn get_token_information(token: u64, info_class: u32, buf_va: u64, buf_len: u32) -> TokenInfoResult
+    fn duplicate_token_impersonation(
+        token: u64,
+        required_access: u32,
+        imp_level: u32,
+        token_type: u32,
+    ) -> Result<u64, u32>
+    fn close_handle(handle: u64)
+
+    // 8. `kernel32`, clocks & VFS
+    fn get_environment_variable_w(name: str) -> Option<str>
+    fn get_package_path_by_full_name(full_name: str) -> Result<str, u32>
+    fn get_volume_name_for_volume_mount_point_w(root: str) -> Result<str, u32>
+    fn get_volume_path_names_for_volume_name_w(vol_root: str) -> Result<Vec<str>, u32>
+    fn get_file_attributes_w(win_path: str) -> Result<u32, u32>
+    fn find_first_file_w(pattern: str) -> Result<FindFirstResult, u32>
+    fn find_next_file_w(handle: u64) -> Result<Vec<u8>, u32>
+    fn find_close(handle: u64)
+    fn vfs_normalize_path(raw: str) -> Option<str>
+    fn vfs_absolute_path(raw: str) -> Option<str>
+    fn vfs_guest_dos_target(raw: str) -> Option<str>
+    fn vfs_is_protected_host_write(win_path: str) -> bool
+    fn vfs_stat(win_path: str) -> VfsStatResult
+    fn vfs_file_inode(win_path: str) -> u64
+    fn vfs_checked_host_info(win_path: str) -> CheckedHostResult
+    fn vfs_read_library_ms_xml(win_path: str, max_bytes: u64) -> LibraryXmlReadResult
+    fn vfs_verified_folder_nt_path(dos_path: str) -> Option<str>
+    fn vfs_host_starts_with(host_path: str, base_host: str) -> bool
+    fn profile_verify_dir(win_path: str) -> Option<VerifiedDirInfo>
+    fn profile_verify_file_parent(win_path: str, mount_root: str, parent_host: str) -> bool
+    fn profile_read_pinned_snapshot(
+        win_path: str,
+        mount_root: str,
+        canon_mount_root: str,
+        parent_host: str,
+        parent_dev: u64,
+        parent_ino: u64,
+    ) -> Option<PinnedSnapshot>
+    fn monotonic_nanos() -> u64
+    fn system_time_as_filetime() -> u64
+}
+
+/// Fail-closed default `WinstorageDHost` layer when no external host is wired.
+pub layer WinstorageDHost.Unavailable: WinstorageDHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn heap_alloc_size(_ptr: u64) -> Option<u64> { .None }
+    fn is_unborrowed_process_heap_exact(_base: u64, _size: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn prop_variant_clear(_pv_va: u64) -> Option<i32> { .None }
+
+    fn windows_create_string(_units: [u16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn windows_delete_string(_hstr: u64) {}
+    fn hstring_to_str(_hstr: u64) -> Option<str> { .None }
+    fn ro_get_activation_factory(_class_name: str, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn current_apartment_id() -> Option<u64> { .None }
+    fn activation_resolve_unspecified(_clsid: Guid) -> Result<Guid, i32> { .Err(E_NOTIMPL) }
+    fn find_registered_class_object_inproc(_clsid: Guid) -> Option<RegisteredClassObj> { .None }
+    fn release_registered_class_object(_token_id: u64) {}
+
+    fn explorer_server_mode() -> bool { false }
+    fn create_storage_item_from_path_full_trust(_path_va: u64, _flags: u32, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn create_storage_object(_win_path: str, _is_file: bool, _simple: bool, _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+
+    fn ps_create_memory_property_store(_iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_id_list_from_object(_psi_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_item_from_id_list(_pidl_va: u64, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_item_with_parent(_psf_parent: u64, _child_pidl: [u8], _iid: Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_instance(_clsid: Guid, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_known_folder_path(_folder_id: Guid, _flags: u32, _token: u64) -> Result<str, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_known_folder_id_list(_folder_id: Guid, _flags: u32, _token: u64) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_directory_ex_w(_hwnd: u64, _path: str, _psa_va: u64) -> i32 {
+        ERROR_CALL_NOT_IMPLEMENTED.cast_signed()
+    }
+    fn sh_file_operation_w(_op_va: u64) -> i32 { ERROR_CALL_NOT_IMPLEMENTED.cast_signed() }
+    fn sh_free_name_mappings(_h_mappings: u64) {}
+    fn sh_parse_display_name(_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_evaluate_system_command_template(_cmd: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn il_free(_pidl_va: u64) {}
+
+    fn assoc_is_dangerous(_ext: str) -> bool { true }
+    fn assoc_get_perceived_type(_ext: str) -> Result<PerceivedTypeInfo, i32> { .Err(E_NOTIMPL) }
+    fn query_source_create_from_key_ex(_root: u64, _subkey: Option<str>, _sam: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_load_indirect_string(_src: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn url_unescape_inplace(_units: [u16]) -> Result<Vec<u16>, i32> { .Err(E_NOTIMPL) }
+    fn zone_check_url_ex_w(_url_z: [u16], _action: u32, _flags: u32) -> Option<ZoneCheckResult> { .None }
+    fn safe_open_prompt_for_shell_exec(
+        _hwnd: u64,
+        _path_z: [u16],
+        _has_source: bool,
+        _source_z: [u16],
+        _dw_flags: u32,
+    ) -> Option<u32> { .None }
+    fn sh_global_counter_get_value(_id: u32) -> Option<i32> { .None }
+    fn wldp_query_policy_setting_enabled2(_name: str) -> bool { false }
+    fn capability_check(_token: u64, _capability: str) -> bool { false }
+
+    fn reg_open_key_ex_w(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_query_value_sz(_hkey: u64, _value: Option<str>) -> Option<str> { .None }
+    fn reg_close_key(_hkey: u64) {}
+    fn open_thread_token(_thread: u64, _access: u32, _open_as_self: bool) -> Result<u64, u32> {
+        .Err(ERROR_NO_TOKEN)
+    }
+    fn open_process_token(_process: u64, _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_token_information(_token: u64, _info_class: u32, _buf_va: u64, _buf_len: u32) -> TokenInfoResult {
+        TokenInfoResult { ok: false, returned_len: 0u32, win32_err: ERROR_CALL_NOT_IMPLEMENTED }
+    }
+    fn duplicate_token_impersonation(
+        _token: u64,
+        _required_access: u32,
+        _imp_level: u32,
+        _token_type: u32,
+    ) -> Result<u64, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn close_handle(_handle: u64) {}
+
+    fn get_environment_variable_w(_name: str) -> Option<str> { .None }
+    fn get_package_path_by_full_name(_full_name: str) -> Result<str, u32> {
+        .Err(APPMODEL_ERROR_NO_PACKAGE)
+    }
+    fn get_volume_name_for_volume_mount_point_w(_root: str) -> Result<str, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_volume_path_names_for_volume_name_w(_vol_root: str) -> Result<Vec<str>, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn get_file_attributes_w(_win_path: str) -> Result<u32, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_first_file_w(_pattern: str) -> Result<FindFirstResult, u32> {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn find_next_file_w(_handle: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_close(_handle: u64) {}
+    fn vfs_normalize_path(_raw: str) -> Option<str> { .None }
+    fn vfs_absolute_path(_raw: str) -> Option<str> { .None }
+    fn vfs_guest_dos_target(_raw: str) -> Option<str> { .None }
+    fn vfs_is_protected_host_write(_win_path: str) -> bool { false }
+    fn vfs_stat(_win_path: str) -> VfsStatResult { .Unmapped }
+    fn vfs_file_inode(_win_path: str) -> u64 { 0u64 }
+    fn vfs_checked_host_info(_win_path: str) -> CheckedHostResult { .Invalid }
+    fn vfs_read_library_ms_xml(_win_path: str, _max_bytes: u64) -> LibraryXmlReadResult { .Invalid }
+    fn vfs_verified_folder_nt_path(_dos_path: str) -> Option<str> { .None }
+    fn vfs_host_starts_with(host_path: str, base_host: str) -> bool {
+        if base_host.is_empty() { return false }
+        if host_path == base_host { return true }
+        if !host_path.starts_with(base_host) { return false }
+        base_host.ends_with("/") || host_path.byte(base_host.len()) == '/'
+    }
+    fn profile_verify_dir(_win_path: str) -> Option<VerifiedDirInfo> { .None }
+    fn profile_verify_file_parent(_win_path: str, _mount_root: str, _parent_host: str) -> bool { false }
+    fn profile_read_pinned_snapshot(
+        _win_path: str,
+        _mount_root: str,
+        _canon_mount_root: str,
+        _parent_host: str,
+        _parent_dev: u64,
+        _parent_ino: u64,
+    ) -> Option<PinnedSnapshot> { .None }
+    fn monotonic_nanos() -> u64 { 0u64 }
+    fn system_time_as_filetime() -> u64 { 0u64 }
+}

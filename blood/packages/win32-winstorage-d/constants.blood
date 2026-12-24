@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{assoc469,assoc469/library,
+// cache269,element226,items63,profile498,profile498/disk,storage_cached,
+// storage_files}.rs, with portions adapted from Wine 11.23 / 12.0-rc2
+// dlls/windows.storage/ and windows.storage.spec.
+// Copyright (C) The Wine project authors.
+
+/// Dispatch band constants (slot `0x75`), HRESULTs, Win32 error codes,
+/// `Guid` / `PropertyKey`, retail CLSIDs/IIDs, `ASSOCQUERY` masks, and
+/// internal COM vtable slot offsets for `win32_winstorage_d`.
+namespace win32_winstorage_d
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL key registered in `win32_abi_core.DllRegistry`
+/// (matches `port_manifest.dll_map.canonical_dll("windows.storage.dll")`,
+/// `db/win32_apis.tsv`, and `win32-shell32-core` forwards).
+pub const WINDOWS_STORAGE_DLL: str = "windows_storage.dll"
+/// On-disk PE DLL name (`DllRegistry` canonicalizes this to `WINDOWS_STORAGE_DLL`).
+pub const WINDOWS_STORAGE_PE_NAME: str = "windows.storage.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_7500_0000, 0xFFFF_4000_7600_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7600_0000u64
+/// Number of named `windows_storage.dll` exports owned by this package (IDs `0..31`).
+pub const NAMED_EXPORT_COUNT: u64 = 31u64
+/// Number of ordinal-only `-noname` exports owned by this package (IDs `31..33`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 2u64
+/// Total number of primary `FnPtr` exports owned by this package.
+pub const EXPORT_COUNT: u64 = 33u64
+/// Total number of fixed ordinals registered (6 named+ordinal + 2 ordinal-only).
+pub const ORDINAL_COUNT: u64 = 8u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of PE `DataPtr` exports (`windows_storage.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Base VA of internal COM vtable dispatch tokens (`101` slots, stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable dispatch token slots.
+pub const COM_VTABLE_COUNT: u64 = 101u64
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable slot offsets (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_CACHED_PROV_BASE: u64 = 0u64    // 6: IPropertyValueProvider
+priv const VT_CACHED_ITEM_BASE: u64 = 6u64    // 21: IShellItem / IShellItem2
+priv const VT_CACHED_PERSIST_BASE: u64 = 27u64 // 6: IPersist / IPersistIDList
+priv const VT_CACHED_PARENT_BASE: u64 = 33u64 // 5: IParentAndItem
+priv const VT_COLL_FACTORY_BASE: u64 = 38u64  // 4: ICollectionFactory
+priv const VT_ENUM_FILES_BASE: u64 = 42u64    // 9: IEnumFiles
+priv const VT_ENUM_SITE_BASE: u64 = 51u64     // 5: IObjectWithSite
+priv const VT_ELEM_OWQS_BASE: u64 = 56u64     // 5: IObjectWithQuerySource
+priv const VT_ELEM_ASSOC_BASE: u64 = 61u64    // 9: IAssociationElement
+priv const VT_ELEM_PERSIST_BASE: u64 = 70u64  // 6: IPersistString2 / IPersist
+priv const VT_ELEM_INIT_BASE: u64 = 76u64     // 6: IInitializeAssociations
+priv const VT_ELEM_SYNC_BASE: u64 = 82u64     // 5: ISyncRootStorageProviderData
+priv const VT_VERB_OWQS_BASE: u64 = 87u64     // 5: Verb IObjectWithQuerySource
+priv const VT_VERB_ASSOC_BASE: u64 = 92u64    // 9: Verb IAssociationElement
+
+// ---------------------------------------------------------------------------
+// HRESULTs and Win32 error constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB          // 0x8002_0005
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB           // 0x8003_0005
+pub const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE       // 0x8007_0002
+pub const HRESULT_PATH_NOT_FOUND: i32 = -0x7FF8_FFFD       // 0x8007_0003
+pub const HRESULT_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86  // 0x8007_007A
+pub const HRESULT_BAD_PATHNAME: i32 = -0x7FF8_FF5F         // 0x8007_00A1
+pub const HRESULT_FILENAME_EXCED_RANGE: i32 = -0x7FF8_FF32 // 0x8007_00CE
+pub const HRESULT_NO_ASSOCIATION: i32 = -0x7FF8_FB7D       // 0x8007_0483
+pub const HRESULT_NOT_FOUND: i32 = -0x7FF8_FB70            // 0x8007_0490
+pub const HRESULT_ERROR_CANCELLED: i32 = -0x7FF8_FB39      // 0x8007_04C7
+pub const HRESULT_ERROR_CONTENT_BLOCKED: i32 = -0x7FF8_EE32 // 0x8007_11CE
+pub const HRESULT_ZONE_BLOCKED: i32 = -2i32                // 0xFFFF_FFFE
+
+pub const TRUE_BOOL: i32 = win32_abi_core.TRUE
+pub const FALSE_BOOL: i32 = win32_abi_core.FALSE
+pub const INVALID_HANDLE_VAL: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_CANCELLED: u32 = 0x04C7u32
+pub const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346u32
+pub const ERROR_BAD_TOKEN_TYPE: u32 = 1349u32
+pub const ERROR_CONTENT_BLOCKED: u32 = 0x11CEu32
+pub const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700u32
+
+// ---------------------------------------------------------------------------
+// Struct & limit constants
+// ---------------------------------------------------------------------------
+
+pub const GUID_SIZE: u64 = 16u64
+pub const PROPERTYKEY_SIZE: u64 = 20u64
+pub const PROPVARIANT_SIZE: u64 = 24u64
+priv const MAX_WIDE_INPUT: u64 = 32_768u64
+priv const MAX_PATH_CHARS: u64 = 260u64
+priv const MAX_HSTRING_UNITS: u64 = 65_536u64
+priv const MAX_OPTION_TEXT_WCHARS: u64 = 1024u64
+priv const MAX_PIDL_BYTES: u64 = 0x0010_0000u64
+priv const MAX_COM_TABLE_ENTRIES: u64 = 4096u64
+
+// Registry predefined keys & access flags
+priv const HKCR: u64 = 0x8000_0000u64
+priv const HKCU: u64 = 0x8000_0001u64
+priv const HKLM: u64 = 0x8000_0002u64
+priv const KEY_READ: u32 = 0x0002_0019u32
+priv const KEY_WOW64_32KEY: u32 = 0x0200u32
+
+// PROPVARIANT VARTYPE tags (16-bit Win32 enum, never a handle tag)
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_I4: u16 = 3u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_UI8: u16 = 21u16
+priv const VT_LPWSTR: u16 = 31u16
+priv const VT_FILETIME: u16 = 64u16
+priv const VT_CLSID: u16 = 72u16
+
+// File & shell attributes
+priv const FILE_ATTR_DIRECTORY: u32 = 0x0000_0010u32
+priv const FILE_ATTR_ARCHIVE_U16: u16 = 0x0020u16
+priv const FILE_ATTR_DIRECTORY_U16: u16 = 0x0010u16
+priv const SFGAO_STREAM: u32 = 0x0040_0000u32
+priv const SFGAO_FOLDER: u32 = 0x2000_0000u32
+priv const SFGAO_FILESYSTEM: u32 = 0x4000_0000u32
+priv const SIGDN_FILESYSPATH: u64 = 0x8005_8000u64
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Guid & PropertyKey
+// ---------------------------------------------------------------------------
+
+/// 128-bit Windows GUID in mixed-endian field layout (`d1`/`d2`/`d3` LE, `d4` BE).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub fn Guid.zero() -> Guid {
+    Guid {}
+}
+
+pub fn Guid.to_bytes(g: Guid) -> [u8; 16] {
+    [
+        (g.d1 & 0xFFu32).to_u8()
+        ((g.d1 >> 8u32) & 0xFFu32).to_u8()
+        ((g.d1 >> 16u32) & 0xFFu32).to_u8()
+        ((g.d1 >> 24u32) & 0xFFu32).to_u8()
+        (g.d2 & 0xFFu16).to_u8()
+        ((g.d2 >> 8u16) & 0xFFu16).to_u8()
+        (g.d3 & 0xFFu16).to_u8()
+        ((g.d3 >> 8u16) & 0xFFu16).to_u8()
+        g.d4[0u64]
+        g.d4[1u64]
+        g.d4[2u64]
+        g.d4[3u64]
+        g.d4[4u64]
+        g.d4[5u64]
+        g.d4[6u64]
+        g.d4[7u64]
+    ]
+}
+
+/// 20-byte Win32 `PROPERTYKEY` (`fmtid` + `pid`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: Guid = Guid {}
+    pub pid: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Core COM / Shell / WinRT IIDs and CLSIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0x00000000u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASS_FACTORY: Guid = Guid { d1: 0x00000001u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IBIND_CTX: Guid = Guid { d1: 0x0000000Eu32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IINTERNAL_UNKNOWN: Guid = Guid { d1: 0x00000021u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST: Guid = Guid { d1: 0x0000010Cu32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_WINDOW: Guid = Guid { d1: 0x00000114u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IRPC_OPTIONS: Guid = Guid { d1: 0x00000144u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+
+pub const CLSID_SHELL_DESKTOP: Guid = Guid { d1: 0x00021400u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISHELL_VIEW: Guid = Guid { d1: 0x000214E3u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISHELL_FOLDER: Guid = Guid { d1: 0x000214E6u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST_IDLIST: Guid = Guid { d1: 0x1079ACFCu32, d2: 0x29BDu16, d3: 0x11D3u16, d4: [0x8Eu8, 0x0Du8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xD5u8] }
+pub const IID_IPERSIST_FOLDER2: Guid = Guid { d1: 0x1AC3D9F0u32, d2: 0x175Cu16, d3: 0x11D1u16, d4: [0x95u8, 0xBEu8, 0x00u8, 0x60u8, 0x97u8, 0x97u8, 0xEAu8, 0x4Fu8] }
+pub const IID_IPERSIST_FOLDER3: Guid = Guid { d1: 0xCEF04FDFu32, d2: 0xFE72u16, d3: 0x11D2u16, d4: [0x87u8, 0xA5u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xCFu8] }
+pub const CLSID_FS_FOLDER: Guid = Guid { d1: 0xF3364BA0u32, d2: 0x65B9u16, d3: 0x11CEu16, d4: [0xA9u8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x4Au8, 0xE8u8, 0x37u8] }
+pub const IID_ISHELL_ITEM: Guid = Guid { d1: 0x43826D1Eu32, d2: 0xE718u16, d3: 0x42EEu16, d4: [0xBCu8, 0x55u8, 0xA1u8, 0xE2u8, 0x61u8, 0xC3u8, 0x7Bu8, 0xFEu8] }
+pub const IID_ISHELL_ITEM2: Guid = Guid { d1: 0x7E9FB0D3u32, d2: 0x919Fu16, d3: 0x4307u16, d4: [0xABu8, 0x2Eu8, 0x9Bu8, 0x18u8, 0x60u8, 0x31u8, 0x0Cu8, 0x93u8] }
+pub const IID_ISTORAGE_ITEM: Guid = Guid { d1: 0x4207A996u32, d2: 0xCA2Fu16, d3: 0x42F7u16, d4: [0xBDu8, 0xE8u8, 0x8Bu8, 0x10u8, 0x45u8, 0x7Au8, 0x7Fu8, 0x30u8] }
+pub const IID_STORAGE_ITEM_INTERNAL_CROSS_PROCESS: Guid = Guid { d1: 0xD75C13BBu32, d2: 0x3883u16, d3: 0x4BD2u16, d4: [0x9Bu8, 0x7Au8, 0x33u8, 0x4Fu8, 0xF6u8, 0xD8u8, 0x30u8, 0x66u8] }
+pub const IID_IURI_RUNTIME_CLASS_FACTORY: Guid = Guid { d1: 0x44A9796Fu32, d2: 0x723Eu16, d3: 0x4FDFu16, d4: [0xA2u8, 0x18u8, 0x03u8, 0x3Eu8, 0x75u8, 0xB0u8, 0xC0u8, 0x84u8] }
+pub const IID_IFOLDER_VIEW: Guid = Guid { d1: 0xCDE725B0u32, d2: 0xCCC9u16, d3: 0x4519u16, d4: [0x91u8, 0x7Eu8, 0x32u8, 0x5Du8, 0x72u8, 0xFAu8, 0xB4u8, 0xCEu8] }
+pub const IID_IPROPERTY_STORE: Guid = Guid { d1: 0x886D8EEBu32, d2: 0x8CF2u16, d3: 0x4446u16, d4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8] }
+pub const IID_IPROPERTY_STORE_CACHE: Guid = Guid { d1: 0x3017056Du32, d2: 0x9A91u16, d3: 0x4E90u16, d4: [0x93u8, 0x7Du8, 0x74u8, 0x6Cu8, 0x72u8, 0xABu8, 0xBFu8, 0x4Fu8] }
+pub const IID_INAMED_PROPERTY_STORE: Guid = Guid { d1: 0x71604B0Fu32, d2: 0x97B0u16, d3: 0x4764u16, d4: [0x85u8, 0x77u8, 0x2Fu8, 0x13u8, 0xE9u8, 0x8Au8, 0x14u8, 0x22u8] }
+pub const IID_IPERSIST_SERIALIZED_PROP_STORAGE: Guid = Guid { d1: 0xE318AD57u32, d2: 0x0AA0u16, d3: 0x450Fu16, d4: [0xACu8, 0xA5u8, 0x6Fu8, 0xABu8, 0x71u8, 0x03u8, 0xD9u8, 0x17u8] }
+pub const IID_IPARENT_AND_ITEM: Guid = Guid { d1: 0xB3A4B685u32, d2: 0xB685u16, d3: 0x4805u16, d4: [0x99u8, 0xD9u8, 0x5Du8, 0xEAu8, 0xD2u8, 0x87u8, 0x32u8, 0x36u8] }
+pub const IID_IPROPERTY_VALUE_PROVIDER: Guid = Guid { d1: 0x2AD6C81Cu32, d2: 0x42DCu16, d3: 0x46B8u16, d4: [0x93u8, 0x1Bu8, 0xEEu8, 0x0Du8, 0xB2u8, 0xA2u8, 0x0Du8, 0x1Bu8] }
+pub const IID_ICOLLECTION_FACTORY: Guid = Guid { d1: 0x56028B02u32, d2: 0x396Du16, d3: 0x4BF4u16, d4: [0xADu8, 0x8Du8, 0x03u8, 0x49u8, 0x48u8, 0x90u8, 0xAEu8, 0xE0u8] }
+pub const IID_IITEM_COLLECTION_INIT: Guid = Guid { d1: 0x1F074B83u32, d2: 0x6468u16, d3: 0x453Bu16, d4: [0x82u8, 0xABu8, 0x1Fu8, 0x48u8, 0x89u8, 0x93u8, 0x44u8, 0x37u8] }
+pub const IID_IENUM_FILES: Guid = Guid { d1: 0x4E31E71Du32, d2: 0x945Bu16, d3: 0x471Du16, d4: [0x88u8, 0xA9u8, 0x06u8, 0x1Bu8, 0x20u8, 0x7Fu8, 0xACu8, 0xAAu8] }
+pub const IID_IOBJECT_WITH_SITE: Guid = Guid { d1: 0xFC4801A3u32, d2: 0x2BA9u16, d3: 0x11CFu16, d4: [0xA2u8, 0x29u8, 0x00u8, 0xAAu8, 0x00u8, 0x3Du8, 0x73u8, 0x52u8] }
+pub const IID_ISERVICE_PROVIDER: Guid = Guid { d1: 0x6D5140C1u32, d2: 0x7436u16, d3: 0x11CEu16, d4: [0x80u8, 0x34u8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0x09u8, 0xFAu8] }
+pub const IID_IINTERNET_SECURITY_MGR_SITE: Guid = Guid { d1: 0x79EAC9EDu32, d2: 0xBAF9u16, d3: 0x11CEu16, d4: [0x8Cu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xA9u8, 0x0Bu8] }
+pub const IID_PROCESS_CREATION_PROPERTIES: Guid = Guid { d1: 0xA8CFDC36u32, d2: 0x0812u16, d3: 0x41E8u16, d4: [0x82u8, 0x2Au8, 0x0Bu8, 0x69u8, 0xE4u8, 0x30u8, 0xA4u8, 0x12u8] }
+pub const SID_EXECUTE_NO_ZONE_CHECKS: Guid = Guid { d1: 0xD9FD6033u32, d2: 0x72F7u16, d3: 0x4763u16, d4: [0xBCu8, 0x7Du8, 0xC0u8, 0x37u8, 0x13u8, 0xD7u8, 0xD1u8, 0xC5u8] }
+
+/// `CLSID_LibraryFolder` (`assoc469::LIBRARY_FOLDER`, shared with `shell32`).
+pub const LIBRARY_FOLDER: Guid = Guid { d1: 0xA5A3563Au32, d2: 0x5755u16, d3: 0x4A6Fu16, d4: [0x85u8, 0x4Eu8, 0xAFu8, 0xA3u8, 0x23u8, 0x0Bu8, 0x19u8, 0x9Fu8] }
+pub const FMTID_NAMESPACE_CLSID: Guid = Guid { d1: 0x28636AA6u32, d2: 0x953Du16, d3: 0x11D2u16, d4: [0xB5u8, 0xD6u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x18u8, 0xD0u8] }
+
+// 19 retail CLSID_Assoc*Element classes (element226)
+pub const CLSID_ASSOC_SHELL_ELEMENT: Guid = Guid { d1: 0xC461837Fu32, d2: 0xEA59u16, d3: 0x494Au16, d4: [0xB7u8, 0xC6u8, 0xCDu8, 0x04u8, 0x0Eu8, 0x37u8, 0x18u8, 0x5Eu8] }
+pub const CLSID_ASSOC_PROGID_ELEMENT: Guid = Guid { d1: 0x9016D0DDu32, d2: 0x7C41u16, d3: 0x46CCu16, d4: [0xA6u8, 0x64u8, 0xBFu8, 0x22u8, 0xF7u8, 0xCBu8, 0x18u8, 0x6Au8] }
+pub const CLSID_ASSOC_PROGID_ELEMENT_IGNORE_UNKNOWN: Guid = Guid { d1: 0x503167C9u32, d2: 0x0060u16, d3: 0x471Du16, d4: [0x9Du8, 0xEAu8, 0xC1u8, 0xE3u8, 0x30u8, 0x6Eu8, 0xC3u8, 0x47u8] }
+pub const CLSID_ASSOC_FIXED_PROGID_ELEMENT: Guid = Guid { d1: 0xE88C538Au32, d2: 0xC610u16, d3: 0x46D5u16, d4: [0xAAu8, 0x52u8, 0xD7u8, 0x6Bu8, 0xF6u8, 0xADu8, 0xB1u8, 0xFCu8] }
+pub const CLSID_ASSOC_PROTOCOL_ELEMENT: Guid = Guid { d1: 0x5E9B1783u32, d2: 0x9D2Du16, d3: 0x449Cu16, d4: [0xA5u8, 0xB2u8, 0x12u8, 0x3Du8, 0x05u8, 0x22u8, 0x8Cu8, 0x46u8] }
+pub const CLSID_ASSOC_PROTOCOL_ELEMENT_IGNORE_UNKNOWN: Guid = Guid { d1: 0xA94F0EF7u32, d2: 0x639Bu16, d3: 0x416Bu16, d4: [0xB2u8, 0xB1u8, 0x10u8, 0xAEu8, 0xEEu8, 0x64u8, 0xA5u8, 0x14u8] }
+pub const CLSID_ASSOC_CLSID_ELEMENT: Guid = Guid { d1: 0x57AEA081u32, d2: 0x5EE9u16, d3: 0x4C27u16, d4: [0xB2u8, 0x18u8, 0xC4u8, 0xB7u8, 0x02u8, 0x96u8, 0x4Cu8, 0x54u8] }
+pub const CLSID_ASSOC_SYSTEM_ELEMENT: Guid = Guid { d1: 0xA6C4BAADu32, d2: 0x4AF5u16, d3: 0x4191u16, d4: [0x86u8, 0x85u8, 0xC2u8, 0xC8u8, 0x95u8, 0x3Au8, 0x14u8, 0x8Cu8] }
+pub const CLSID_ASSOC_PERCEIVED_ELEMENT: Guid = Guid { d1: 0x0DC5FB21u32, d2: 0xB93Du16, d3: 0x4E3Du16, d4: [0xBBu8, 0x2Fu8, 0xCEu8, 0x4Eu8, 0x36u8, 0xA7u8, 0x06u8, 0x01u8] }
+pub const CLSID_ASSOC_APPLICATION_ELEMENT: Guid = Guid { d1: 0x0C2BF91Bu32, d2: 0x8746u16, d3: 0x4FB1u16, d4: [0xB4u8, 0xD7u8, 0x7Cu8, 0x03u8, 0xF8u8, 0x90u8, 0xB1u8, 0x68u8] }
+pub const CLSID_ASSOC_FOLDER_ELEMENT: Guid = Guid { d1: 0x7566DF7Au32, d2: 0x42CCu16, d3: 0x475Du16, d4: [0xA0u8, 0x25u8, 0x12u8, 0x05u8, 0xDDu8, 0xF4u8, 0x91u8, 0x1Fu8] }
+pub const CLSID_ASSOC_STAR_ELEMENT: Guid = Guid { d1: 0x0633B720u32, d2: 0x6926u16, d3: 0x404Cu16, d4: [0xB6u8, 0xB3u8, 0x92u8, 0x3Bu8, 0x1Au8, 0x50u8, 0x17u8, 0x43u8] }
+pub const CLSID_ASSOC_CLIENT_ELEMENT: Guid = Guid { d1: 0x3C81E7FAu32, d2: 0x1F3Bu16, d3: 0x464Au16, d4: [0xA3u8, 0x50u8, 0x11u8, 0x4Au8, 0x25u8, 0xBEu8, 0xB2u8, 0xA2u8] }
+pub const CLSID_ASSOC_EXTENSION_ELEMENT: Guid = Guid { d1: 0x039A5DEAu32, d2: 0x159Cu16, d3: 0x48B8u16, d4: [0x9Du8, 0xD3u8, 0x56u8, 0x41u8, 0x3Au8, 0x78u8, 0xFDu8, 0xE2u8] }
+pub const CLSID_ASSOC_UNKNOWN_PROGID_ELEMENT: Guid = Guid { d1: 0xE337427Cu32, d2: 0xC96Du16, d3: 0x4183u16, d4: [0x9Cu8, 0x00u8, 0xB7u8, 0xB8u8, 0x67u8, 0x1Du8, 0xF7u8, 0xB5u8] }
+pub const CLSID_ASSOC_KIND_ELEMENT: Guid = Guid { d1: 0xCDB9B0ECu32, d2: 0xFE14u16, d3: 0x4303u16, d4: [0x84u8, 0xA4u8, 0xDEu8, 0xFDu8, 0xC0u8, 0x4Au8, 0x0Du8, 0x6Fu8] }
+pub const CLSID_ASSOC_LOCATION_ELEMENT: Guid = Guid { d1: 0xF7DCD9CFu32, d2: 0xDD0Bu16, d3: 0x4691u16, d4: [0xA7u8, 0xB3u8, 0x67u8, 0xF0u8, 0x17u8, 0xA4u8, 0x76u8, 0x1Eu8] }
+pub const CLSID_ASSOC_FIXED_PROGID_FOR_FILE_ELEMENT: Guid = Guid { d1: 0xA4917C8Eu32, d2: 0x34DEu16, d3: 0x4728u16, d4: [0xA6u8, 0xE5u8, 0xC2u8, 0xEBu8, 0x34u8, 0xEFu8, 0x20u8, 0x25u8] }
+pub const CLSID_ASSOC_SYNC_ROOT_SHELL_ELEMENT: Guid = Guid { d1: 0x62896085u32, d2: 0x4E56u16, d3: 0x4EDAu16, d4: [0x81u8, 0x27u8, 0xE4u8, 0xA2u8, 0x45u8, 0xAFu8, 0xF6u8, 0xF7u8] }
+
+pub const IID_IASSOCIATION_ELEMENT: Guid = Guid { d1: 0xD8F6AD5Bu32, d2: 0xB44Fu16, d3: 0x4BCCu16, d4: [0x88u8, 0xFDu8, 0xEBu8, 0x34u8, 0x73u8, 0xDBu8, 0x75u8, 0x02u8] }
+pub const IID_IOBJECT_WITH_QUERY_SOURCE: Guid = Guid { d1: 0xB3DCB623u32, d2: 0x4280u16, d3: 0x4EB1u16, d4: [0x84u8, 0xB3u8, 0x8Du8, 0x07u8, 0xE8u8, 0x4Fu8, 0x29u8, 0x9Au8] }
+pub const IID_IPERSIST_STRING2: Guid = Guid { d1: 0x3C44BA76u32, d2: 0xDE0Eu16, d3: 0x4049u16, d4: [0xB6u8, 0xE4u8, 0x6Bu8, 0x31u8, 0xA5u8, 0x26u8, 0x27u8, 0x07u8] }
+pub const IID_IINITIALIZE_ASSOCIATIONS: Guid = Guid { d1: 0x1BEE549Bu32, d2: 0x0BF4u16, d3: 0x4C81u16, d4: [0x88u8, 0xB3u8, 0xADu8, 0x5Bu8, 0xF3u8, 0xABu8, 0x0Au8, 0xC4u8] }
+pub const IID_ISYNC_ROOT_STORAGE_PROVIDER_DATA: Guid = Guid { d1: 0xF2DE7931u32, d2: 0x44DDu16, d3: 0x46D7u16, d4: [0x82u8, 0x45u8, 0x0Cu8, 0xB9u8, 0xDEu8, 0x20u8, 0x00u8, 0x34u8] }
+pub const IID_IQUERY_SOURCE: Guid = Guid { d1: 0x7BC28AC2u32, d2: 0x0D9Cu16, d3: 0x4941u16, d4: [0xBBu8, 0x9Au8, 0x72u8, 0xBEu8, 0xCBu8, 0x18u8, 0x4Fu8, 0xACu8] }
+pub const IID_IOBJECT_WITH_REGISTRY_KEY: Guid = Guid { d1: 0xD960050Cu32, d2: 0xF4E1u16, d3: 0x4294u16, d4: [0xACu8, 0x4Bu8, 0x59u8, 0x89u8, 0x13u8, 0x60u8, 0x59u8, 0x23u8] }
+
+// ASSOCQUERY shared constants
+priv const AQ_DIRECT: u32 = 0x010F_0000u32
+priv const AQ_INDIRECT: u32 = 0x0117_0001u32
+
+// profile498 CLSIDs & cache keys
+priv const CLSID_SHARED_MEM_CACHE_MGR: Guid = Guid { d1: 0x1F486A52u32, d2: 0x3CB1u16, d3: 0x48FDu16, d4: [0x8Fu8, 0x50u8, 0xB8u8, 0xDCu8, 0x30u8, 0x0Du8, 0x9Fu8, 0x9Du8] }
+priv const IID_SHARED_MEM_CACHE_MGR: Guid = Guid { d1: 0xECF31D61u32, d2: 0xE474u16, d3: 0x453Cu16, d4: [0xBEu8, 0xE7u8, 0xDEu8, 0x68u8, 0xE4u8, 0x41u8, 0xC6u8, 0xD0u8] }
+priv const GUID_PROFILE_CACHE_KEY: Guid = Guid { d1: 0xAFBF9F1Au32, d2: 0x8EE8u16, d3: 0x4C77u16, d4: [0xAFu8, 0x34u8, 0xC6u8, 0x47u8, 0xE3u8, 0x7Cu8, 0xA0u8, 0xD9u8] }
+
+// Known folder GUIDs (assoc469, assoc469/library, profile498)
+priv const FOLDERID_PROFILE: Guid = Guid { d1: 0x5E6C858Fu32, d2: 0x0E22u16, d3: 0x4760u16, d4: [0x9Au8, 0xFEu8, 0xEAu8, 0x33u8, 0x17u8, 0xB6u8, 0x71u8, 0x73u8] }
+priv const FOLDERID_ROAMING_APPDATA: Guid = Guid { d1: 0x3EB685DBu32, d2: 0x65F9u16, d3: 0x4CF6u16, d4: [0xA0u8, 0x3Au8, 0xE3u8, 0xEFu8, 0x65u8, 0x72u8, 0x9Fu8, 0x3Du8] }
+priv const FOLDERID_LOCAL_APPDATA: Guid = Guid { d1: 0xF1B32785u32, d2: 0x6FBAu16, d3: 0x4FCFu16, d4: [0x9Du8, 0x55u8, 0x7Bu8, 0x8Eu8, 0x7Fu8, 0x15u8, 0x70u8, 0x91u8] }
+priv const FOLDERID_LOCAL_APPDATA_LOW: Guid = Guid { d1: 0xA520A1A4u32, d2: 0x1780u16, d3: 0x4FF6u16, d4: [0xBDu8, 0x18u8, 0x16u8, 0x73u8, 0x43u8, 0xC5u8, 0xAFu8, 0x16u8] }
+priv const FOLDERID_SKYDRIVE: Guid = Guid { d1: 0xA52BBA46u32, d2: 0xE9E1u16, d3: 0x435Fu16, d4: [0xB3u8, 0xD9u8, 0x28u8, 0xDAu8, 0xA6u8, 0x48u8, 0xC0u8, 0xF6u8] }
+priv const FOLDERID_OEM_PUBLIC: Guid = Guid { d1: 0xDA270BAAu32, d2: 0x3484u16, d3: 0x479Cu16, d4: [0xA4u8, 0x34u8, 0x04u8, 0x98u8, 0x8Bu8, 0xDFu8, 0x08u8, 0x53u8] }
+priv const FOLDERID_ENTERPRISE_DATA: Guid = Guid { d1: 0x746780AEu32, d2: 0x10FCu16, d3: 0x488Fu16, d4: [0x89u8, 0xF6u8, 0x88u8, 0xB7u8, 0x50u8, 0x12u8, 0x13u8, 0x75u8] }
+priv const FOLDERID_OBJECTS3D: Guid = Guid { d1: 0x31C0DD25u32, d2: 0x9439u16, d3: 0x4F12u16, d4: [0xBFu8, 0x41u8, 0x7Fu8, 0xF4u8, 0xEDu8, 0xA3u8, 0x87u8, 0x22u8] }
+priv const FOLDERID_APP_CAPTURES: Guid = Guid { d1: 0xEDC0FE71u32, d2: 0x98D8u16, d3: 0x4F4Au16, d4: [0xB9u8, 0x20u8, 0xC8u8, 0xDCu8, 0x13u8, 0x3Cu8, 0xB1u8, 0x65u8] }
+priv const FOLDERID_RECORDED_CALLS: Guid = Guid { d1: 0x2F8B40C2u32, d2: 0x83EDu16, d3: 0x48EEu16, d4: [0xB3u8, 0x83u8, 0xA1u8, 0xF1u8, 0x57u8, 0xECu8, 0x6Fu8, 0x9Au8] }
+priv const FOLDERID_SCREENSHOTS: Guid = Guid { d1: 0xB7BEDE81u32, d2: 0xDF94u16, d3: 0x4682u16, d4: [0xA7u8, 0xD8u8, 0x57u8, 0xA5u8, 0x26u8, 0x20u8, 0xB8u8, 0x6Fu8] }
+priv const FOLDERID_PICTURES: Guid = Guid { d1: 0x33E28130u32, d2: 0x4E1Eu16, d3: 0x4676u16, d4: [0x83u8, 0x5Au8, 0x98u8, 0x39u8, 0x5Cu8, 0x3Bu8, 0xC3u8, 0xBBu8] }
+priv const FOLDERID_PUBLIC_PICTURES: Guid = Guid { d1: 0xB6EBFB86u32, d2: 0x6907u16, d3: 0x413Cu16, d4: [0x9Au8, 0xF7u8, 0x4Fu8, 0xC2u8, 0xABu8, 0xF0u8, 0x7Cu8, 0xC5u8] }
+priv const FOLDERID_MUSIC: Guid = Guid { d1: 0x4BD8D571u32, d2: 0x6D19u16, d3: 0x48D3u16, d4: [0xBEu8, 0x97u8, 0x42u8, 0x22u8, 0x20u8, 0x08u8, 0x0Eu8, 0x43u8] }
+priv const FOLDERID_PUBLIC_MUSIC: Guid = Guid { d1: 0x3214FAB5u32, d2: 0x9757u16, d3: 0x4298u16, d4: [0xBBu8, 0x61u8, 0x92u8, 0xA9u8, 0xDEu8, 0xAAu8, 0x44u8, 0xFFu8] }
+priv const FOLDERID_VIDEOS: Guid = Guid { d1: 0x18989B1Du32, d2: 0x99B5u16, d3: 0x455Bu16, d4: [0x84u8, 0x1Cu8, 0xABu8, 0x7Cu8, 0x74u8, 0xE4u8, 0xDDu8, 0xFCu8] }
+priv const FOLDERID_PUBLIC_VIDEOS: Guid = Guid { d1: 0x2400183Au32, d2: 0x6185u16, d3: 0x49FBu16, d4: [0xA2u8, 0xD8u8, 0x4Au8, 0x39u8, 0x2Au8, 0x60u8, 0x2Bu8, 0xA3u8] }
+priv const FOLDERID_DOCUMENTS: Guid = Guid { d1: 0xFDD39AD0u32, d2: 0x238Fu16, d3: 0x46AFu16, d4: [0xADu8, 0xB4u8, 0x6Cu8, 0x85u8, 0x48u8, 0x03u8, 0x69u8, 0xC7u8] }
+priv const FOLDERID_PUBLIC_DOCUMENTS: Guid = Guid { d1: 0xED4824AFu32, d2: 0xDCE4u16, d3: 0x45A8u16, d4: [0x81u8, 0xE2u8, 0xFCu8, 0x79u8, 0x65u8, 0x08u8, 0x36u8, 0x34u8] }

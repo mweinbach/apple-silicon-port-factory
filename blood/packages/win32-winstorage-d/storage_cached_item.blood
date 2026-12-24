@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/storage_cached.rs
+// (`CCachedShellItem_CreateInstance`), with portions adapted from Wine 11.23 /
+// 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+
+/// `CCachedShellItem_CreateInstance` (`windows_storage.dll` `#99`, RVA `0x1e9ce0`)
+/// and its 4 COM interfaces: `IPropertyValueProvider` (6 slots), `IShellItem2`
+/// (21 slots), `IPersistIDList` (6 slots), and `IParentAndItem` (5 slots).
+namespace win32_winstorage_d
+
+priv const PSC_NORMAL: u32 = 0u32
+priv const PSC_NOTINSOURCE: u32 = 2u32
+
+priv fn sc_guarded_qi(mut state: WinstorageDState, obj: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let _ = checked_com_method(state, obj, 0u64)?
+    let out = checked_qi_raw(mut state, obj, iid)?
+    let _ = checked_com_method(state, out, 2u64)?
+    .Ok(out)
+}
+
+priv fn validate_bind_ctx(mut state: WinstorageDState, pbc: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let ctx = sc_guarded_qi(mut state, pbc, IID_IBIND_CTX)?
+    let bo = priv_alloc_zero(mut state, 16u64)
+    if bo == 0u64 {
+        safe_release_com(mut state, ctx)
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(bo, 16u32)
+    let a: [u64; 1] = [bo]
+    let hr_res = invoke_com_hr(mut state, ctx, 7u64, a)
+    priv_free(mut state, bo)
+    safe_release_com(mut state, ctx)
+    let hr = hr_res?
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+priv fn cached_base_from_iface(iface: u64, slot_off: u64) -> Option<u64> {
+    checked_sub64(iface, slot_off * 8u64)
+}
+
+priv fn cached_pin(mut state: WinstorageDState, base: u64) -> bool {
+    let .Some(obj) = state.cached_items.remove(base) else { return false }
+    if obj.refs == 0u32 {
+        state.cached_items.insert(base, move obj)
+        return false
+    }
+    obj.pins += 1u32
+    state.cached_items.insert(base, move obj)
+    true
+}
+
+priv fn cached_unpin(mut state: WinstorageDState, base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.cached_items.remove(base) else { return }
+    obj.pins = sat_sub32(obj.pins, 1u32)
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        safe_release_com(mut state, obj.inner_item)
+        safe_release_com(mut state, obj.psf_parent)
+        safe_release_com(mut state, obj.child_id)
+        safe_release_com(mut state, obj.cache_store)
+        if obj.extra != 0u64 { safe_release_com(mut state, obj.extra) }
+        return
+    }
+    state.cached_items.insert(base, move obj)
+}
+
+priv fn cached_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
+    let .Some(obj) = state.cached_items.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.cached_items.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.cached_items.insert(base, move obj)
+    r
+}
+
+priv fn cached_release(mut state: WinstorageDState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.cached_items.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.cached_items.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    if r == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        safe_release_com(mut state, obj.inner_item)
+        safe_release_com(mut state, obj.psf_parent)
+        safe_release_com(mut state, obj.child_id)
+        safe_release_com(mut state, obj.cache_store)
+        if obj.extra != 0u64 { safe_release_com(mut state, obj.extra) }
+        return 0u32
+    }
+    state.cached_items.insert(base, move obj)
+    r
+}
+
+priv fn cached_qi_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_VALUE_PROVIDER {
+        0u64
+    } else if iid == IID_ISHELL_ITEM || iid == IID_ISHELL_ITEM2 {
+        8u64
+    } else if iid == IID_IPERSIST || iid == IID_IPERSIST_IDLIST {
+        16u64
+    } else if iid == IID_IPARENT_AND_ITEM {
+        24u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if cached_add_ref(mut state, base) == 0u32 { return E_POINTER }
+    if !writable_guest_bytes(state, ppv, 8u64) {
+        let _ = cached_release(mut state, base)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, base + off)
+    S_OK
+}
+
+priv fn cached_qi(mut state: WinstorageDState, base: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+    cached_qi_iid(mut state, base, iid, ppv)
+}
+
+priv fn cached_get_ptrs(state: WinstorageDState, base: u64) -> Option<(u64, u64, u64)> {
+    let .Some(obj) = state.cached_items.get_view(base) else { return .None }
+    .Some((obj.inner_item, obj.cache_store, obj.psf_parent))
+}
+
+priv fn cached_get_property_value_impl(
+    mut state: WinstorageDState,
+    base: u64,
+    key: u64,
+    flags: u32,
+    ppropvar: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if ppropvar == 0u64 || !writable_range(ppropvar, PROPVARIANT_SIZE) { return E_POINTER }
+    let _ = guest_zero(ppropvar, PROPVARIANT_SIZE)
+    if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) { return E_POINTER }
+    let .Some((inner, cache, _)) = cached_get_ptrs(state, base) else { return E_POINTER }
+
+    let cache_only = (flags & 1u32) != 0u32
+    let force_refresh = !cache_only && (flags & 2u32) != 0u32
+    if !force_refresh {
+        let st_va = priv_alloc_zero(mut state, 4u64)
+        if st_va == 0u64 { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.wr_u32(st_va, PSC_NORMAL)
+        let ast: [u64; 2] = [key, st_va]
+        let hr_state_res = invoke_com_hr(mut state, cache, 8u64, ast)
+        let psc = port_guest_mem.GuestMemSys.rd_u32(st_va)
+        priv_free(mut state, st_va)
+        let hr_state = match hr_state_res { .Ok(v) => v, .Err(e) => return e }
+        if hr_state >= 0i32 && (cache_only || psc != PSC_NOTINSOURCE) {
+            let agv: [u64; 2] = [key, ppropvar]
+            return match invoke_com_hr(mut state, cache, 5u64, agv) { .Ok(v) => v, .Err(e) => e }
+        }
+        if cache_only {
+            return if hr_state < 0i32 { hr_state } else { E_FAIL }
+        }
+    }
+    let agp: [u64; 2] = [key, ppropvar]
+    let hr = match invoke_com_hr(mut state, inner, 13u64, agp) { .Ok(v) => v, .Err(e) => return e }
+    if hr >= 0i32 {
+        let asv: [u64; 3] = [key, ppropvar, PSC_NORMAL.to_u64()]
+        let _ = invoke_com_hr(mut state, cache, 11u64, asv)
+    }
+    hr
+}
+
+priv fn cached_try_read_pv(mut state: WinstorageDState, base: u64, key: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let pv_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
+    if pv_va == 0u64 { return .None }
+    let hr = cached_get_property_value_impl(mut state, base, key, 1u32, pv_va)
+    if hr >= 0i32 && port_guest_mem.GuestMemSys.rd_u16(pv_va) != VT_EMPTY {
+        return .Some(pv_va)
+    }
+    prop_variant_clear(mut state, pv_va)
+    priv_free(mut state, pv_va)
+    .None
+}
+
+priv fn cached_item_get_typed(
+    mut state: WinstorageDState,
+    base: u64,
+    slot: u64,
+    key: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some((inner, _, _)) = cached_get_ptrs(state, base) else { return E_POINTER }
+    let out_len: u64 = match slot {
+        14u64 => 16u64
+        15u64 => 8u64
+        17u64 => 8u64
+        19u64 => 8u64
+        _ => 4u64
+    }
+    if slot == 17u64 {
+        if prepare_out_ptr(out) is .Err(hr) { return hr }
+    } else if out == 0u64 || !writable_range(out, out_len) {
+        return E_POINTER
+    }
+    if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) { return E_POINTER }
+
+    if cached_try_read_pv(mut state, base, key) is .Some(pv_va) {
+        let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+        if slot == 14u64 && vt == VT_CLSID {
+            let gp = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            let gres = read_guest_guid(gp)
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            if gres is .Ok(g) {
+                guest_write_guid_raw(out, g)
+                return S_OK
+            }
+            return E_FAIL
+        } else if (slot == 15u64 && vt == VT_FILETIME) || (slot == 19u64 && vt == VT_UI8) {
+            let v = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            port_guest_mem.GuestMemSys.wr_u64(out, v)
+            return S_OK
+        } else if (slot == 16u64 && vt == VT_I4) || (slot == 18u64 && vt == VT_UI4) {
+            let v = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            port_guest_mem.GuestMemSys.wr_u32(out, v)
+            return S_OK
+        } else if slot == 17u64 && vt == VT_LPWSTR {
+            let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            if p != 0u64 {
+                priv_free(mut state, pv_va)
+                port_guest_mem.GuestMemSys.wr_u64(out, p)
+                return S_OK
+            }
+        } else if slot == 20u64 && vt == VT_BOOL {
+            let vb = port_guest_mem.GuestMemSys.rd_u16(pv_va + 8u64)
+            prop_variant_clear(mut state, pv_va)
+            priv_free(mut state, pv_va)
+            port_guest_mem.GuestMemSys.wr_u32(out, if vb != 0u16 { 1u32 } else { 0u32 })
+            return S_OK
+        }
+        prop_variant_clear(mut state, pv_va)
+        priv_free(mut state, pv_va)
+    }
+
+    let local = priv_alloc_zero(mut state, out_len)
+    if local == 0u64 { return E_OUTOFMEMORY }
+    let a: [u64; 2] = [key, local]
+    let hr = match invoke_com_hr(mut state, inner, slot, a) { .Ok(v) => v, .Err(e) => e }
+    if hr >= 0i32 && writable_range(out, out_len) {
+        let bytes = guest_read_bytes_raw(local, out_len)
+        guest_write_bytes_raw(out, bytes.view_of())
+    }
+    priv_free(mut state, local)
+    hr
+}
+
+priv fn dispatch_cached_item_slot(
+    mut state: WinstorageDState,
+    base: u64,
+    m: u64,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some((inner, cache, _)) = cached_get_ptrs(state, base) else { return E_POINTER }
+    match m {
+        3u64 => {
+            let pbc = arg_at(args, 1u64)
+            let bhid = arg_at(args, 2u64)
+            let riid = arg_at(args, 3u64)
+            let ppv = arg_at(args, 4u64)
+            if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+            let gb = match read_guest_guid(bhid) { .Ok(g) => g, .Err(hr) => return hr }
+            let gi = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+            if pbc != 0u64 {
+                if validate_bind_ctx(mut state, pbc) is .Err(hr) { return hr }
+            }
+            let st = priv_alloc_zero(mut state, 40u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(st, gb)
+            guest_write_guid_raw(st + 16u64, gi)
+            let a: [u64; 4] = [pbc, st, st + 16u64, st + 32u64]
+            let hr = match invoke_com_hr(mut state, inner, 3u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st + 32u64)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            hr
+        }
+        4u64 => {
+            let ppsi = arg_at(args, 1u64)
+            if prepare_out_ptr(ppsi) is .Err(hr) { return hr }
+            let st = priv_alloc_zero(mut state, 8u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            let a: [u64; 1] = [st]
+            let hr = match invoke_com_hr(mut state, inner, 4u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppsi, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppsi, local) }
+            hr
+        }
+        5u64 => {
+            let sigdn = arg_u32(args, 1u64).to_u64()
+            let ppsz = arg_at(args, 2u64)
+            if prepare_out_ptr(ppsz) is .Err(hr) { return hr }
+            let st = priv_alloc_zero(mut state, 8u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            let a: [u64; 2] = [sigdn, st]
+            let hr = match invoke_com_hr(mut state, inner, 5u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppsz, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppsz, local) }
+            hr
+        }
+        6u64 => {
+            let mask = arg_u32(args, 1u64).to_u64()
+            let out = arg_at(args, 2u64)
+            if out == 0u64 || !writable_range(out, 4u64) { return E_POINTER }
+            let st = priv_alloc_zero(mut state, 4u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            let a: [u64; 2] = [mask, st]
+            let hr = match invoke_com_hr(mut state, inner, 6u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u32(st)
+            priv_free(mut state, st)
+            if writable_range(out, 4u64) { port_guest_mem.GuestMemSys.wr_u32(out, local) }
+            hr
+        }
+        7u64 => {
+            let other = arg_at(args, 1u64)
+            let hint = arg_u32(args, 2u64).to_u64()
+            let order = arg_at(args, 3u64)
+            if order == 0u64 || !writable_range(order, 4u64) { return E_POINTER }
+            if other == 0u64 { return E_INVALIDARG }
+            let st = priv_alloc_zero(mut state, 4u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            let a: [u64; 3] = [other, hint, st]
+            let hr = match invoke_com_hr(mut state, inner, 7u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u32(st)
+            priv_free(mut state, st)
+            if writable_range(order, 4u64) { port_guest_mem.GuestMemSys.wr_u32(order, local) }
+            hr
+        }
+        8u64 => {
+            let flags = arg_u32(args, 1u64).to_u64()
+            let riid = arg_at(args, 2u64)
+            let ppv = arg_at(args, 3u64)
+            if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+            let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+            if iid == IID_IPROPERTY_STORE || iid == IID_IPROPERTY_STORE_CACHE || iid == IID_IUNKNOWN {
+                if sc_guarded_qi(mut state, cache, iid) is .Ok(store) {
+                    port_guest_mem.GuestMemSys.wr_u64(ppv, store)
+                    return S_OK
+                }
+            }
+            let st = priv_alloc_zero(mut state, 24u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(st, iid)
+            let a: [u64; 3] = [flags, st, st + 16u64]
+            let hr = match invoke_com_hr(mut state, inner, 8u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            hr
+        }
+        9u64 => {
+            let flags = arg_u32(args, 1u64).to_u64()
+            let punk = arg_at(args, 2u64)
+            let riid = arg_at(args, 3u64)
+            let ppv = arg_at(args, 4u64)
+            if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+            let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+            let st = priv_alloc_zero(mut state, 24u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(st, iid)
+            let a: [u64; 4] = [flags, punk, st, st + 16u64]
+            let hr = match invoke_com_hr(mut state, inner, 9u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            hr
+        }
+        10u64 => {
+            let keys = arg_at(args, 1u64)
+            let count = arg_u32(args, 2u64).to_u64()
+            let flags = arg_u32(args, 3u64).to_u64()
+            let riid = arg_at(args, 4u64)
+            let ppv = arg_at(args, 5u64)
+            if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+            let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+            if count > 0u64 {
+                let .Some(kb) = checked_mul64(count, PROPERTYKEY_SIZE) else { return E_POINTER }
+                if !readable_range(keys, kb) { return E_POINTER }
+            }
+            if iid == IID_IPROPERTY_STORE || iid == IID_IPROPERTY_STORE_CACHE || iid == IID_IUNKNOWN {
+                if sc_guarded_qi(mut state, cache, iid) is .Ok(store) {
+                    port_guest_mem.GuestMemSys.wr_u64(ppv, store)
+                    return S_OK
+                }
+            }
+            let st = priv_alloc_zero(mut state, 24u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(st, iid)
+            let a: [u64; 5] = [keys, count, flags, st, st + 16u64]
+            let hr = match invoke_com_hr(mut state, inner, 10u64, a) { .Ok(v) => v, .Err(_) => E_FAIL }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            hr
+        }
+        11u64 => {
+            let key = arg_at(args, 1u64)
+            let riid = arg_at(args, 2u64)
+            let ppv = arg_at(args, 3u64)
+            if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+            if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) { return E_POINTER }
+            let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+            let st = priv_alloc_zero(mut state, 24u64)
+            if st == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(st, iid)
+            let a: [u64; 3] = [key, st, st + 16u64]
+            let hr = match invoke_com_hr(mut state, inner, 11u64, a) { .Ok(v) => v, .Err(e) => e }
+            let local = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+            priv_free(mut state, st)
+            if hr >= 0i32 && writable_range(ppv, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppv, local) }
+            hr
+        }
+        12u64 => {
+            let pbc = arg_at(args, 1u64)
+            if pbc != 0u64 {
+                if validate_bind_ctx(mut state, pbc) is .Err(hr) { return hr }
+            }
+            let a: [u64; 1] = [pbc]
+            match invoke_com_hr(mut state, inner, 12u64, a) { .Ok(v) => v, .Err(e) => e }
+        }
+        13u64 => cached_get_property_value_impl(mut state, base, arg_at(args, 1u64), 0u32, arg_at(args, 2u64))
+        _ => cached_item_get_typed(mut state, base, m, arg_at(args, 1u64), arg_at(args, 2u64))
+    }
+}
+
+priv fn dispatch_cached_item_vtable(
+    mut state: WinstorageDState,
+    slot: u64,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let this = arg_at(args, 0u64)
+    let (slot_off, m): (u64, u64) = if slot < 6u64 {
+        (0u64, slot)
+    } else if slot < 27u64 {
+        (1u64, slot - 6u64)
+    } else if slot < 33u64 {
+        (2u64, slot - 27u64)
+    } else {
+        (3u64, slot - 33u64)
+    }
+    let .Some(base) = cached_base_from_iface(this, slot_off) else { return hr_rax(E_POINTER) }
+    if m == 0u64 { return hr_rax(cached_qi(mut state, base, arg_at(args, 1u64), arg_at(args, 2u64))) }
+    if m == 1u64 { return cached_add_ref(mut state, base).to_u64() }
+    if m == 2u64 { return cached_release(mut state, base).to_u64() }
+    if !cached_pin(mut state, base) { return hr_rax(E_POINTER) }
+
+    let hr: i32 = if slot_off == 0u64 {
+        // IPropertyValueProvider
+        if m == 3u64 {
+            cached_get_property_value_impl(mut state, base, arg_at(args, 1u64), arg_u32(args, 2u64), arg_at(args, 3u64))
+        } else if m == 4u64 {
+            let key = arg_at(args, 1u64)
+            let flags = arg_u32(args, 2u64)
+            let pv = arg_at(args, 3u64)
+            if !readable_range(key, PROPERTYKEY_SIZE) || !readable_range(pv, PROPVARIANT_SIZE) || key == 0u64 || pv == 0u64 {
+                E_POINTER
+            } else if (flags & 1u32) == 0u32 {
+                STG_E_ACCESSDENIED
+            } else {
+                let .Some((_, cache, _)) = cached_get_ptrs(state, base) else {
+                    cached_unpin(mut state, base)
+                    return hr_rax(E_POINTER)
+                }
+                let a: [u64; 2] = [key, pv]
+                match invoke_com_hr(mut state, cache, 6u64, a) { .Ok(v) => v, .Err(e) => e }
+            }
+        } else {
+            let key = arg_at(args, 1u64)
+            if key == 0u64 || !readable_range(key, PROPERTYKEY_SIZE) {
+                E_POINTER
+            } else {
+                let .Some((_, cache, _)) = cached_get_ptrs(state, base) else {
+                    cached_unpin(mut state, base)
+                    return hr_rax(E_POINTER)
+                }
+                let st = priv_alloc_zero(mut state, 4u64)
+                if st == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    let a: [u64; 2] = [key, st]
+                    let h = match invoke_com_hr(mut state, cache, 8u64, a) { .Ok(v) => v, .Err(e) => e }
+                    let psc = port_guest_mem.GuestMemSys.rd_u32(st)
+                    priv_free(mut state, st)
+                    if h >= 0i32 && psc == PSC_NOTINSOURCE { E_FAIL } else { h }
+                }
+            }
+        }
+    } else if slot_off == 1u64 {
+        dispatch_cached_item_slot(mut state, base, m, args)
+    } else if slot_off == 2u64 {
+        // IPersistIDList
+        if m == 3u64 {
+            let out = arg_at(args, 1u64)
+            if out == 0u64 || !writable_range(out, 16u64) {
+                E_POINTER
+            } else {
+                let .Some((inner, _, _)) = cached_get_ptrs(state, base) else {
+                    cached_unpin(mut state, base)
+                    return hr_rax(E_POINTER)
+                }
+                match sc_guarded_qi(mut state, inner, IID_IPERSIST_IDLIST) {
+                    .Ok(persist) => {
+                        let st = priv_alloc_zero(mut state, 16u64)
+                        let h: i32 = if st == 0u64 {
+                            E_OUTOFMEMORY
+                        } else {
+                            let a: [u64; 1] = [st]
+                            let r = match invoke_com_hr(mut state, persist, 3u64, a) { .Ok(v) => v, .Err(e) => e }
+                            let g = guest_read_guid_raw(st)
+                            priv_free(mut state, st)
+                            if r >= 0i32 && writable_range(out, 16u64) { guest_write_guid_raw(out, g) }
+                            r
+                        }
+                        safe_release_com(mut state, persist)
+                        h
+                    }
+                    .Err(_) => E_FAIL
+                }
+            }
+        } else if m == 4u64 {
+            E_NOTIMPL
+        } else {
+            let ppidl = arg_at(args, 1u64)
+            if prepare_out_ptr(ppidl) is .Err(h) {
+                h
+            } else {
+                let .Some((inner, _, _)) = cached_get_ptrs(state, base) else {
+                    cached_unpin(mut state, base)
+                    return hr_rax(E_POINTER)
+                }
+                match sc_guarded_qi(mut state, inner, IID_IPERSIST_IDLIST) {
+                    .Ok(persist) => {
+                        let st = priv_alloc_zero(mut state, 8u64)
+                        let h: i32 = if st == 0u64 {
+                            E_OUTOFMEMORY
+                        } else {
+                            let a: [u64; 1] = [st]
+                            let r = match invoke_com_hr(mut state, persist, 5u64, a) { .Ok(v) => v, .Err(e) => e }
+                            let local = port_guest_mem.GuestMemSys.rd_u64(st)
+                            priv_free(mut state, st)
+                            if r >= 0i32 && writable_range(ppidl, 8u64) { port_guest_mem.GuestMemSys.wr_u64(ppidl, local) }
+                            r
+                        }
+                        safe_release_com(mut state, persist)
+                        h
+                    }
+                    .Err(_) => E_FAIL
+                }
+            }
+        }
+    } else {
+        // IParentAndItem
+        if m == 3u64 {
+            E_NOTIMPL
+        } else {
+            cached_parent_get(mut state, base, arg_at(args, 1u64), arg_at(args, 2u64), arg_at(args, 3u64))
+        }
+    }
+    cached_unpin(mut state, base)
+    hr_rax(hr)
+}
+
+priv fn cached_parent_get(
+    mut state: WinstorageDState,
+    base: u64,
+    ppidl_parent: u64,
+    ppsf: u64,
+    ppidl_child: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if ppidl_parent != 0u64 { if prepare_out_ptr(ppidl_parent) is .Err(h) { return h } }
+    if ppsf != 0u64 { if prepare_out_ptr(ppsf) is .Err(h) { return h } }
+    if ppidl_child != 0u64 { if prepare_out_ptr(ppidl_child) is .Err(h) { return h } }
+    let .Some((_, _, psf_parent)) = cached_get_ptrs(state, base) else { return E_POINTER }
+    let parent_pidl: u64 = 0u64
+    if ppidl_parent != 0u64 {
+        let .Ok(pf2) = sc_guarded_qi(mut state, psf_parent, IID_IPERSIST_FOLDER2) else { return E_FAIL }
+        let st = priv_alloc_zero(mut state, 8u64)
+        if st == 0u64 {
+            safe_release_com(mut state, pf2)
+            return E_OUTOFMEMORY
+        }
+        let a: [u64; 1] = [st]
+        let r = invoke_com_hr(mut state, pf2, 5u64, a)
+        parent_pidl = port_guest_mem.GuestMemSys.rd_u64(st)
+        priv_free(mut state, st)
+        safe_release_com(mut state, pf2)
+        match r {
+            .Ok(h) => if h < 0i32 { return h }
+            .Err(e) => return e
+        }
+    }
+    let child_copy: u64 = 0u64
+    if ppidl_child != 0u64 {
+        let child_bytes: Vec<u8> = match state.cached_items.get_view(base) {
+            .Some(o) => o.child_pidl.clone()
+            .None => []
+        }
+        child_copy = alloc_cotask_bytes(mut state, child_bytes.view_of())
+        if child_copy == 0u64 {
+            if parent_pidl != 0u64 { il_free_or_task(mut state, parent_pidl) }
+            return E_OUTOFMEMORY
+        }
+    }
+    if ppsf != 0u64 {
+        if safe_retain_com(mut state, psf_parent) is .Err(_) {
+            if parent_pidl != 0u64 { il_free_or_task(mut state, parent_pidl) }
+            if child_copy != 0u64 { il_free_or_task(mut state, child_copy) }
+            return E_FAIL
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppsf, psf_parent)
+    }
+    if ppidl_parent != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppidl_parent, parent_pidl) }
+    if ppidl_child != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppidl_child, child_copy) }
+    S_OK
+}
+
+priv fn ccached_shell_item_create_instance(
+    mut state: WinstorageDState,
+    psf_parent: u64,
+    child_id: u64,
+    punk_store: u64,
+    punk_extra: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if prepare_out_ptr(ppv) is .Err(hr) { return hr }
+    let iid = match read_guest_guid(riid) { .Ok(g) => g, .Err(hr) => return hr }
+    if psf_parent == 0u64 || child_id == 0u64 || punk_store == 0u64 { return E_INVALIDARG }
+    let s012: [u64; 3] = [0u64, 1u64, 2u64]
+    let s0123: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+    let s0: [u64; 1] = [0u64]
+    if validate_com_slots(state, psf_parent, s012) is .Err(hr) { return hr }
+    if validate_com_slots(state, child_id, s0123) is .Err(hr) { return hr }
+    if validate_com_slots(state, punk_store, s0) is .Err(hr) { return hr }
+
+    let extra: u64 = 0u64
+    if punk_extra != 0u64 {
+        extra = match safe_retain_com(mut state, punk_extra) { .Ok(p) => p, .Err(hr) => return hr }
+    }
+    let ret_parent = match safe_retain_com(mut state, psf_parent) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if extra != 0u64 { safe_release_com(mut state, extra) }
+            return hr
+        }
+    }
+    let ret_child = match safe_retain_com(mut state, child_id) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_release_com(mut state, ret_parent)
+            if extra != 0u64 { safe_release_com(mut state, extra) }
+            return hr
+        }
+    }
+    let empty_a: [u64; 0] = []
+    let raw_pidl = match invoke_com_raw(mut state, child_id, 3u64, empty_a) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_release_com(mut state, ret_child)
+            safe_release_com(mut state, ret_parent)
+            if extra != 0u64 { safe_release_com(mut state, extra) }
+            return hr
+        }
+    }
+    let .Some(child_pidl) = read_pidl_bytes_bounded(raw_pidl, 65_536u64) else {
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return E_INVALIDARG
+    }
+    if child_pidl.len() <= 2u64 {
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return E_INVALIDARG
+    }
+    let cache_store = match sc_guarded_qi(mut state, punk_store, IID_IPROPERTY_STORE_CACHE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_release_com(mut state, ret_child)
+            safe_release_com(mut state, ret_parent)
+            if extra != 0u64 { safe_release_com(mut state, extra) }
+            return hr
+        }
+    }
+    let scache: [u64; 6] = [0u64, 1u64, 2u64, 5u64, 6u64, 8u64]
+    if validate_com_slots(state, cache_store, scache) is .Err(hr) {
+        safe_release_com(mut state, cache_store)
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return hr
+    }
+    let inner = match WinstorageDHost.sh_create_item_with_parent(psf_parent, child_pidl.view_of(), IID_ISHELL_ITEM2) {
+        .Ok(p) => p
+        .Err(hr) => {
+            safe_release_com(mut state, cache_store)
+            safe_release_com(mut state, ret_child)
+            safe_release_com(mut state, ret_parent)
+            if extra != 0u64 { safe_release_com(mut state, extra) }
+            return hr
+        }
+    }
+    if inner == 0u64 || checked_com_method(state, inner, 2u64).is_err() {
+        safe_release_com(mut state, cache_store)
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return if inner == 0u64 { E_FAIL } else { E_POINTER }
+    }
+    if !ensure_vtables(mut state) {
+        safe_release_com(mut state, inner)
+        safe_release_com(mut state, cache_store)
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 4] = [
+        state.vtables.cached_prov
+        state.vtables.cached_item
+        state.vtables.cached_persist
+        state.vtables.cached_parent
+    ]
+    let base = alloc_com_header(mut state, vts, false)
+    if base == 0u64 {
+        safe_release_com(mut state, inner)
+        safe_release_com(mut state, cache_store)
+        safe_release_com(mut state, ret_child)
+        safe_release_com(mut state, ret_parent)
+        if extra != 0u64 { safe_release_com(mut state, extra) }
+        return E_OUTOFMEMORY
+    }
+    state.cached_items.insert(base, CachedShellItemObj {
+        refs: 1u32
+        pins: 0u32
+        inner_item: inner
+        psf_parent: ret_parent
+        child_id: ret_child
+        child_pidl: move child_pidl
+        cache_store: cache_store
+        extra: extra
+    })
+    let hr = cached_qi_iid(mut state, base, iid, ppv)
+    let _ = cached_release(mut state, base)
+    hr
+}

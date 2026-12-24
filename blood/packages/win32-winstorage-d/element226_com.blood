@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/element226.rs, with
+// portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/ and
+// windows.storage.spec.
+// Copyright (C) The Wine project authors.
+
+/// `CAssocShellElement` (5 COM interfaces, 31 slots), `CAssocShellVerbElement`
+/// (2 COM interfaces, 14 slots), and ordinal-only exports `#764`
+/// (`AssocCreateElement`) and `#765` (`AssocElemCreateForKey`).
+namespace win32_winstorage_d
+
+// ---------------------------------------------------------------------------
+// ElementObj & VerbObj lifetime (4096-entry private tables, pin-safe release)
+// ---------------------------------------------------------------------------
+
+priv fn elem_base_at(this: u64, slot: u64) -> Option<u64> {
+    checked_sub64(this, slot * 8u64)
+}
+
+priv fn elem_pin_at(mut state: WinstorageDState, this: u64, slot: u64) -> Option<u64> {
+    let .Some(base) = elem_base_at(this, slot) else { return .None }
+    let .Some(obj) = state.elements.remove(base) else { return .None }
+    if obj.refs == 0u32 || (slot == 4u64 && !(obj.kind is .SyncRootShell)) {
+        state.elements.insert(base, move obj)
+        return .None
+    }
+    obj.pins += 1u32
+    state.elements.insert(base, move obj)
+    .Some(base)
+}
+
+priv fn elem_unpin(mut state: WinstorageDState, base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.elements.remove(base) else { return }
+    obj.pins = sat_sub32(obj.pins, 1u32)
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        if obj.source != 0u64 { safe_release_com(mut state, obj.source) }
+        if obj.ext_source != 0u64 { safe_release_com(mut state, obj.ext_source) }
+        return
+    }
+    state.elements.insert(base, move obj)
+}
+
+priv fn elem_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
+    let .Some(obj) = state.elements.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.elements.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.elements.insert(base, move obj)
+    r
+}
+
+priv fn elem_release(mut state: WinstorageDState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.elements.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.elements.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    if r == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        if obj.source != 0u64 { safe_release_com(mut state, obj.source) }
+        if obj.ext_source != 0u64 { safe_release_com(mut state, obj.ext_source) }
+        return 0u32
+    }
+    state.elements.insert(base, move obj)
+    r
+}
+
+priv fn elem_qi_internal(mut state: WinstorageDState, base: u64, iid: Guid) -> Result<u64, i32> {
+    let .Some(kind) = (match state.elements.get_view(base) {
+        .Some(o) => if o.refs > 0u32 { .Some(o.kind) } else { .None }
+        .None => .None
+    }) else {
+        return .Err(E_POINTER)
+    }
+    let slot: u64 = if iid == IID_IUNKNOWN || iid == IID_IOBJECT_WITH_QUERY_SOURCE {
+        0u64
+    } else if iid == IID_IASSOCIATION_ELEMENT {
+        1u64
+    } else if iid == IID_IPERSIST_STRING2 || iid == IID_IPERSIST {
+        2u64
+    } else if iid == IID_IINITIALIZE_ASSOCIATIONS {
+        3u64
+    } else if iid == IID_ISYNC_ROOT_STORAGE_PROVIDER_DATA && (kind is .SyncRootShell) {
+        4u64
+    } else {
+        return .Err(E_NOINTERFACE)
+    }
+    if elem_add_ref(mut state, base) == 0u32 { return .Err(E_POINTER) }
+    .Ok(base + slot * 8u64)
+}
+
+priv fn elem_qi_with_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if !valid_elem_out(state, ppv, 8u64) { return E_POINTER }
+    let iface = match elem_qi_internal(mut state, base, iid) { .Ok(p) => p, .Err(hr) => return hr }
+    if !valid_elem_out(state, ppv, 8u64) {
+        let _ = elem_release(mut state, base)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, iface)
+    S_OK
+}
+
+priv fn verb_pin_at(mut state: WinstorageDState, this: u64, slot: u64) -> Option<u64> {
+    let .Some(base) = elem_base_at(this, slot) else { return .None }
+    let .Some(obj) = state.verbs.remove(base) else { return .None }
+    if obj.refs == 0u32 {
+        state.verbs.insert(base, move obj)
+        return .None
+    }
+    obj.pins += 1u32
+    state.verbs.insert(base, move obj)
+    .Some(base)
+}
+
+priv fn verb_unpin(mut state: WinstorageDState, base: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.verbs.remove(base) else { return }
+    obj.pins = sat_sub32(obj.pins, 1u32)
+    if obj.refs == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        if obj.source != 0u64 { safe_release_com(mut state, obj.source) }
+        if obj.app_delegate != 0u64 { let _ = elem_release(mut state, obj.app_delegate) }
+        if obj.owns_parent_ref { let _ = elem_release(mut state, obj.parent_base) }
+        return
+    }
+    state.verbs.insert(base, move obj)
+}
+
+priv fn verb_add_ref(mut state: WinstorageDState, base: u64) -> u32 {
+    let .Some(obj) = state.verbs.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.verbs.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.verbs.insert(base, move obj)
+    r
+}
+
+priv fn verb_release(mut state: WinstorageDState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let .Some(obj) = state.verbs.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.verbs.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    if r == 0u32 && obj.pins == 0u32 {
+        free_com_header(mut state, base)
+        if obj.source != 0u64 { safe_release_com(mut state, obj.source) }
+        if obj.app_delegate != 0u64 { let _ = elem_release(mut state, obj.app_delegate) }
+        if obj.owns_parent_ref { let _ = elem_release(mut state, obj.parent_base) }
+        return 0u32
+    }
+    state.verbs.insert(base, move obj)
+    r
+}
+
+priv fn verb_qi_with_iid(mut state: WinstorageDState, base: u64, iid: Guid, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let alive = match state.verbs.get_view(base) { .Some(o) => o.refs > 0u32, .None => false }
+    if !alive { return E_POINTER }
+    let slot: u64 = if iid == IID_IUNKNOWN || iid == IID_IOBJECT_WITH_QUERY_SOURCE {
+        0u64
+    } else if iid == IID_IASSOCIATION_ELEMENT {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if !valid_elem_out(state, ppv, 8u64) { return E_POINTER }
+    if verb_add_ref(mut state, base) == 0u32 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, base + slot * 8u64)
+    S_OK
+}
+
+priv fn alloc_element(mut state: WinstorageDState, clsid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(kind) = elem_kind_from_clsid(clsid) else { return .Err(CLASS_E_CLASSNOTAVAILABLE) }
+    if state.elements.len() >= MAX_COM_TABLE_ENTRIES { return .Err(E_OUTOFMEMORY) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let sync_vt: u64 = if kind is .SyncRootShell { state.vtables.elem_sync } else { 0u64 }
+    let vts: [u64; 5] = [
+        state.vtables.elem_owqs
+        state.vtables.elem_assoc
+        state.vtables.elem_persist
+        state.vtables.elem_init
+        sync_vt
+    ]
+    let base = alloc_com_header(mut state, vts, true)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    state.elements.insert(base, ElementObj {
+        refs: 1u32
+        pins: 0u32
+        kind: kind
+        source: 0u64
+        ext_source: 0u64
+        key: .None
+        progid: .None
+        flags: 0u32
+        perceived_meta: false
+        is_user_default: false
+        is_machine_default: false
+        is_custom_progid: false
+        sync_root_data: 0u64
+    })
+    .Ok(base)
+}
+
+priv fn elem_qkv_kind(state: WinstorageDState, base: u64) -> u32 {
+    let .Some(o) = state.elements.get_view(base) else { return QKV_KIND_SHELL }
+    match o.kind {
+        .Application => QKV_KIND_APP
+        .Perceived => if o.perceived_meta { QKV_KIND_PERCEIVED_META } else { QKV_KIND_SHELL }
+        _ => QKV_KIND_SHELL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verb query logic (shared between live VerbObj and temporary verb lookups)
+// ---------------------------------------------------------------------------
+
+priv fn verb_build_app_delegate(
+    mut state: WinstorageDState,
+    parent_base: u64,
+    verb_name: str,
+    verb_src: u64,
+    cached_verb_base: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if cached_verb_base != 0u64 {
+        if state.verbs.get_view(cached_verb_base) is .Some(v) {
+            if v.app_delegate != 0u64 { return .Ok(v.app_delegate) }
+        }
+    }
+    let exe_raw = verb_query_string_core(mut state, parent_base, verb_name, verb_src, cached_verb_base, AQVS_HANDLER_MODULE, .None)?
+    let exe_res = elem_read_owned_wide(exe_raw)
+    task_free(mut state, exe_raw)
+    let exe = match exe_res {
+        .Ok(s) => if s.is_empty() { return .Err(HRESULT_NO_ASSOCIATION) } else { s }
+        .Err(e) => return .Err(e)
+    }
+    let app_base = alloc_element(mut state, CLSID_ASSOC_APPLICATION_ELEMENT)?
+    if state.elements.remove(app_base) is .Some(o) {
+        o.key = .Some(exe.clone())
+        o.pins += 1u32
+        state.elements.insert(app_base, move o)
+    }
+    let set_hr = init_source_for_kind(mut state, app_base, exe)
+    elem_unpin(mut state, app_base)
+    if set_hr < 0i32 {
+        let _ = elem_release(mut state, app_base)
+        return .Err(set_hr)
+    }
+    if cached_verb_base != 0u64 {
+        let old: u64 = 0u64
+        if state.verbs.remove(cached_verb_base) is .Some(v) {
+            old = v.app_delegate
+            v.app_delegate = app_base
+            state.verbs.insert(cached_verb_base, move v)
+        } else {
+            let _ = elem_release(mut state, app_base)
+            return .Err(E_POINTER)
+        }
+        if old != 0u64 { let _ = elem_release(mut state, old) }
+    }
+    .Ok(app_base)
+}
+
+priv fn verb_query_exists_core(
+    mut state: WinstorageDState,
+    verb_name: str,
+    verb_src: u64,
+    aq: u32,
+    extra: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if verb_src == 0u64 { return HRESULT_NO_ASSOCIATION }
+    let hr = base_query_exists(mut state, verb_src, QKV_KIND_VERB, aq, extra)
+    if hr >= 0i32 { return hr }
+    if aq == AQVS_ELEVATE && ascii_eq_ci(verb_name, "runas") { return S_OK }
+    hr
+}
+
+priv fn verb_query_string_core(
+    mut state: WinstorageDState,
+    parent_base: u64,
+    verb_name: str,
+    verb_src: u64,
+    cached_verb_base: u64,
+    aq: u32,
+    extra: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if verb_src == 0u64 { return .Err(HRESULT_NO_ASSOCIATION) }
+    if base_query_string(mut state, verb_src, QKV_KIND_VERB, aq, opt_str_clone(extra)) is .Ok(ptr) {
+        return .Ok(ptr)
+    }
+    let parent_kind_opt: Option<(ElementKind, u64)> = match state.elements.get_view(parent_base) {
+        .Some(o) => .Some((o.kind, o.source))
+        .None => .None
+    }
+    if parent_kind_opt is .Some((pk, psrc)) {
+        let is_pf = elem_kind_is_progid_like(pk) || (pk is .Folder)
+        if is_pf && (aq == AQVS_APPLICATION_ICON || aq == AQNS_APPUSERMODELID
+            || aq == AQVS_APPLICATION_FRIENDLYNAME || aq == AQVS_APPLICATION_COMPANY)
+        {
+            if psrc != 0u64 {
+                let tbl = elem_qkv_kind(state, parent_base)
+                if base_query_string(mut state, psrc, tbl, aq, opt_str_clone(extra)) is .Ok(ptr) {
+                    return .Ok(ptr)
+                }
+            }
+        }
+    }
+    if aq == AQVS_VERB { return alloc_cotask_wide(mut state, verb_name) }
+    if aq == AQVS_DDETOPIC { return alloc_cotask_wide(mut state, "System") }
+    if aq == AQVS_APPLICATION_PATH || aq == AQVS_APPLICATION_ICON || aq == AQVS_HANDLER_MODULE {
+        let cmd_ptr = base_query_string(mut state, verb_src, QKV_KIND_VERB, AQVS_COMMAND, .None)?
+        let cmd_res = elem_read_owned_wide(cmd_ptr)
+        task_free(mut state, cmd_ptr)
+        let cmd = cmd_res?
+        return exe_from_cmd(mut state, cmd, aq == AQVS_APPLICATION_ICON)
+    }
+    if aq == AQVS_DDEAPPLICATION {
+        let exe_raw = verb_query_string_core(mut state, parent_base, verb_name, verb_src, cached_verb_base, AQVS_APPLICATION_PATH, .None)?
+        let exe_res = elem_read_owned_wide(exe_raw)
+        task_free(mut state, exe_raw)
+        let exe = exe_res?
+        let (fname, _) = path_file_name(exe)
+        let stem = match str_rfind_byte(fname, '.') {
+            .Some(idx) => if idx > 0u64 { str_slice_owned(fname, 0u64, idx) } else { fname }
+            .None => fname
+        }
+        return alloc_cotask_wide(mut state, stem)
+    }
+    if aq == AQVS_ISOLATED_COMMAND {
+        if verb_query_exists_core(mut state, verb_name, verb_src, AQVS_ELEVATE, opt_str_clone(extra)) < 0i32 {
+            return .Err(HRESULT_NO_ASSOCIATION)
+        }
+        return verb_query_string_core(mut state, parent_base, verb_name, verb_src, cached_verb_base, AQVS_COMMAND, extra)
+    }
+    if aq == AQVS_APPLICATION_FRIENDLYNAME || aq == AQVS_APPLICATION_COMPANY {
+        let parent_is_app = match parent_kind_opt { .Some((pk, _)) => pk is .Application, .None => false }
+        if !parent_is_app {
+            let app_base = verb_build_app_delegate(mut state, parent_base, verb_name, verb_src, cached_verb_base)?
+            let is_temp = cached_verb_base == 0u64
+            if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                if is_temp { let _ = elem_release(mut state, app_base) }
+                return .Err(E_FAIL)
+            }
+            if state.elements.remove(app_base) is .Some(o) {
+                o.pins += 1u32
+                state.elements.insert(app_base, move o)
+            }
+            state.elem_depth += 1u32
+            let res = elem_query_string_owned(mut state, app_base, aq, .None)
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            elem_unpin(mut state, app_base)
+            if is_temp { let _ = elem_release(mut state, app_base) }
+            return res
+        }
+    }
+    .Err(HRESULT_NO_ASSOCIATION)
+}
+
+// ---------------------------------------------------------------------------
+// Element query logic
+// ---------------------------------------------------------------------------
+
+priv fn elem_query_string_shell(
+    mut state: WinstorageDState,
+    base: u64,
+    aq: u32,
+    extra: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if (aq & AQF_VERB_BIT) != 0u32 {
+        let (vsrc, vname) = open_verb_source(mut state, base, extra)?
+        let res = verb_query_string_core(mut state, base, vname, vsrc, 0u64, aq, .None)
+        safe_release_com(mut state, vsrc)
+        return res
+    }
+    let src: u64 = match state.elements.get_view(base) { .Some(o) => o.source, .None => 0u64 }
+    if src == 0u64 { return .Err(HRESULT_NO_ASSOCIATION) }
+    base_query_string(mut state, src, elem_qkv_kind(state, base), aq, extra)
+}
+
+priv fn elem_query_string_owned(
+    mut state: WinstorageDState,
+    base: u64,
+    aq: u32,
+    extra: Option<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some(kind) = (match state.elements.get_view(base) { .Some(o) => .Some(o.kind), .None => .None }) else {
+        return .Err(E_POINTER)
+    }
+    if (kind is .Folder) && aq == AQNS_FRIENDLYTYPENAME {
+        if elem_query_string_shell(mut state, base, aq, opt_str_clone(extra)) is .Ok(p) { return .Ok(p) }
+        return alloc_cotask_wide(mut state, "File folder")
+    }
+    if (kind is .Star) && aq == AQNS_FRIENDLYTYPENAME {
+        let key_opt: Option<str> = match state.elements.get_view(base) {
+            .Some(o) => opt_str_clone(o.key)
+            .None => .None
+        }
+        let label: str = match key_opt {
+            .Some(k) => if k.starts_with(".") && k.len() > 1u64 {
+                let ext_u = ascii_to_upper(str_slice_owned(k, 1u64, k.len()))
+                "${ext_u} File"
+            } else {
+                "File"
+            }
+            .None => "File"
+        }
+        return alloc_cotask_wide(mut state, label)
+    }
+    if (kind is .Client) && aq == AQNS_FRIENDLYTYPENAME {
+        if elem_query_string_shell(mut state, base, AQ_INDIRECT, .Some("LocalizedString")) is .Ok(p) {
+            return .Ok(p)
+        }
+        return elem_query_string_shell(mut state, base, AQ_DIRECT, .None)
+    }
+    if (kind is .Client) && aq == AQNS_DEFAULTICON {
+        if elem_query_string_shell(mut state, base, AQNS_DEFAULTICON, opt_str_clone(extra)) is .Ok(p) {
+            return .Ok(p)
+        }
+        return elem_query_string_shell(mut state, base, AQVS_APPLICATION_PATH, .Some("open"))
+    }
+
+    let err_hr: i32 = match elem_query_string_shell(mut state, base, aq, opt_str_clone(extra)) {
+        .Ok(p) => return .Ok(p)
+        .Err(hr) => hr
+    }
+
+    if (kind is .Application) && (aq == AQVS_APPLICATION_FRIENDLYNAME || aq == AQVS_APPLICATION_COMPANY) {
+        let src: u64 = match state.elements.get_view(base) { .Some(o) => o.source, .None => 0u64 }
+        if src != 0u64 {
+            let vname = if aq == AQVS_APPLICATION_FRIENDLYNAME { "FriendlyAppName" } else { "ApplicationCompany" }
+            if qs_query_mui_string(mut state, src, aq, .None, .Some(vname)) is .Ok(p) { return .Ok(p) }
+        }
+    }
+
+    if elem_kind_is_progid_like(kind) {
+        let (src, ext_src, progid_opt, key_opt): (u64, u64, Option<str>, Option<str>) = match state.elements.get_view(base) {
+            .Some(o) => (o.source, o.ext_source, opt_str_clone(o.progid), opt_str_clone(o.key))
+            .None => (0u64, 0u64, .None, .None)
+        }
+        if aq == AQVS_APPLICATION_FRIENDLYNAME || aq == AQVS_APPLICATION_COMPANY || aq == AQVS_APPLICATION_ICON {
+            if src != 0u64 {
+                if base_query_string(mut state, src, QKV_KIND_SHELL, aq, opt_str_clone(extra)) is .Ok(p) {
+                    return .Ok(p)
+                }
+            }
+        }
+        if (aq & AQF_EXT_FALLBACK_BIT) != 0u32 && ext_src != 0u64 {
+            let tbl = elem_qkv_kind(state, base)
+            if base_query_string(mut state, ext_src, tbl, aq, extra) is .Ok(p) { return .Ok(p) }
+        }
+        if src != 0u64 {
+            if aq == AQNS_FRIENDLYTYPENAME {
+                if qs_query_string(mut state, src, .None, .None) is .Ok(p) { return .Ok(p) }
+            } else if aq == AQNS_PROGID {
+                if progid_opt is .Some(pg) {
+                    if !pg.is_empty() { return alloc_cotask_wide(mut state, pg) }
+                }
+            } else if aq == AQNS_APPUSERMODELID {
+                if qs_query_string(mut state, src, .Some("Application"), .Some("AppUserModelID")) is .Ok(p) {
+                    return .Ok(p)
+                }
+            } else if aq == AQNS_DEFAULTICON {
+                let is_undec = match progid_opt { .Some(pg) => ascii_eq_ci(pg, "Undecided"), .None => false }
+                if !is_undec {
+                    if elem_query_string_shell(mut state, base, AQVS_APPLICATION_PATH, .Some("open")) is .Ok(p) {
+                        return .Ok(p)
+                    }
+                }
+            } else if aq == AQVS_PROTOCOL {
+                if kind is .Progid { options } {
+                    if (options & 8u32) != 0u32 { return alloc_cotask_wide(mut state, "file:") }
+                    if (options & 4u32) != 0u32 {
+                        if key_opt is .Some(k) {
+                            let low = ascii_to_lower(k)
+                            return alloc_cotask_wide(mut state, "${low}:")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Err(err_hr)
+}
+
+priv fn elem_set_key_internal(mut state: WinstorageDState, base: u64, key_ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let key = match elem_read_wide_opt(key_ptr, MAX_WIDE_INPUT) {
+        .Ok(.Some(s)) => if s.is_empty() { return E_INVALIDARG } else { s }
+        .Ok(.None) => return E_INVALIDARG
+        .Err(hr) => return hr
+    }
+    let has_src: bool = match state.elements.remove(base) {
+        .Some(o) => {
+            o.key = .Some(key.clone())
+            let hs = o.source != 0u64
+            state.elements.insert(base, move o)
+            hs
+        }
+        .None => return E_POINTER
+    }
+    if has_src { S_OK } else { init_source_for_kind(mut state, base, key) }
+}
+
+priv fn commit_elem_ptr(mut state: WinstorageDState, out: u64, val: u64, is_com: bool, ok_hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if !valid_elem_out(state, out, 8u64) {
+        if is_com { safe_release_com(mut state, val) } else { task_free(mut state, val) }
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out, val)
+    ok_hr
+}
+
+// ---------------------------------------------------------------------------
+// VerbObj & ElementObj vtable dispatchers (relative slots 0..45)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_verb_vtable(
+    mut state: WinstorageDState,
+    rel: u64,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let this = arg_at(args, 0u64)
+    let is_assoc = rel >= 5u64
+    let iface_slot: u64 = if is_assoc { 1u64 } else { 0u64 }
+    let m: u64 = if is_assoc { rel - 5u64 } else { rel }
+    if m == 0u64 {
+        let ppv = arg_at(args, 2u64)
+        if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+        let iid_res = read_guest_guid(arg_at(args, 1u64))
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let .Some(base) = verb_pin_at(mut state, this, iface_slot) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match iid_res {
+            .Ok(iid) => verb_qi_with_iid(mut state, base, iid, ppv)
+            .Err(e) => e
+        }
+        verb_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+    if m == 1u64 {
+        let .Some(base) = elem_base_at(this, iface_slot) else { return 0u64 }
+        return verb_add_ref(mut state, base).to_u64()
+    }
+    if m == 2u64 {
+        let .Some(base) = elem_base_at(this, iface_slot) else { return 0u64 }
+        return verb_release(mut state, base).to_u64()
+    }
+    if !is_assoc {
+        if m == 3u64 {
+            let .Some(base) = verb_pin_at(mut state, this, 0u64) else { return hr_rax(E_POINTER) }
+            if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                verb_unpin(mut state, base)
+                return hr_rax(E_FAIL)
+            }
+            state.elem_depth += 1u32
+            let already = match state.verbs.get_view(base) { .Some(v) => v.source != 0u64, .None => true }
+            let hr: i32 = if already {
+                E_UNEXPECTED
+            } else {
+                match retain_external_com(mut state, arg_at(args, 1u64)) {
+                    .Err(e) => e
+                    .Ok(owned) => match state.verbs.remove(base) {
+                        .Some(v) => if v.source != 0u64 {
+                            state.verbs.insert(base, move v)
+                            safe_release_com(mut state, owned)
+                            E_UNEXPECTED
+                        } else {
+                            v.source = owned
+                            state.verbs.insert(base, move v)
+                            S_OK
+                        }
+                        .None => {
+                            safe_release_com(mut state, owned)
+                            E_POINTER
+                        }
+                    }
+                }
+            }
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            verb_unpin(mut state, base)
+            return hr_rax(hr)
+        }
+        // GetSource
+        let ppv = arg_at(args, 2u64)
+        if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+        let iid_res = read_guest_guid(arg_at(args, 1u64))
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let .Some(base) = verb_pin_at(mut state, this, 0u64) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match iid_res {
+            .Err(e) => e
+            .Ok(iid) => {
+                if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                    E_FAIL
+                } else {
+                    state.elem_depth += 1u32
+                    let src: u64 = match state.verbs.get_view(base) { .Some(v) => v.source, .None => 0u64 }
+                    let r: i32 = if src == 0u64 {
+                        E_NOINTERFACE
+                    } else {
+                        match checked_qi_raw(mut state, src, iid) {
+                            .Ok(out_raw) => commit_elem_ptr(mut state, ppv, out_raw, true, S_OK)
+                            .Err(e) => e
+                        }
+                    }
+                    state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                    r
+                }
+            }
+        }
+        verb_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    // Verb IAssociationElement (m = 3..9)
+    let aq = arg_u32(args, 1u64)
+    let extra_va = arg_at(args, 2u64)
+    if m == 6u64 {
+        let .Some(base) = verb_pin_at(mut state, this, 1u64) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match elem_read_wide_opt(extra_va, MAX_WIDE_INPUT) {
+            .Err(e) => e
+            .Ok(extra) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                E_FAIL
+            } else {
+                state.elem_depth += 1u32
+                let (vname, vsrc) = match state.verbs.get_view(base) {
+                    .Some(v) => (v.verb_name.clone(), v.source)
+                    .None => ("", 0u64)
+                }
+                let r = verb_query_exists_core(mut state, vname, vsrc, aq, extra)
+                state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                r
+            }
+        }
+        verb_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+    if m == 8u64 {
+        let ppv = arg_at(args, 4u64)
+        if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+        let iid_res = read_guest_guid(arg_at(args, 3u64))
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let .Some(base) = verb_pin_at(mut state, this, 1u64) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match iid_res {
+            .Err(e) => e
+            .Ok(iid) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                E_FAIL
+            } else {
+                state.elem_depth += 1u32
+                let r: i32 = if aq == AQVO_SHELLVERB_DELEGATE {
+                    verb_qi_with_iid(mut state, base, iid, ppv)
+                } else if aq == AQVO_APPLICATION_DELEGATE {
+                    let (pb, vn, vs) = match state.verbs.get_view(base) {
+                        .Some(v) => (v.parent_base, v.verb_name.clone(), v.source)
+                        .None => (0u64, "", 0u64)
+                    }
+                    match verb_build_app_delegate(mut state, pb, vn, vs, base) {
+                        .Ok(app_base) => elem_qi_with_iid(mut state, app_base, iid, ppv)
+                        .Err(e) => e
+                    }
+                } else if aq == AQVO_PARENT {
+                    let (pb, owns) = match state.verbs.get_view(base) {
+                        .Some(v) => (v.parent_base, v.owns_parent_ref)
+                        .None => (0u64, false)
+                    }
+                    if owns { elem_qi_with_iid(mut state, pb, iid, ppv) } else { E_POINTER }
+                } else {
+                    E_INVALIDARG
+                }
+                state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                r
+            }
+        }
+        verb_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    let out = arg_at(args, 3u64)
+    let out_len: u64 = if m == 4u64 { 4u64 } else if m == 5u64 { 16u64 } else { 8u64 }
+    if !valid_elem_out(state, out, out_len) { return hr_rax(E_POINTER) }
+    let extra_res = elem_read_wide_opt(extra_va, MAX_WIDE_INPUT)
+    let _ = guest_zero(out, out_len)
+    let .Some(base) = verb_pin_at(mut state, this, 1u64) else { return hr_rax(E_POINTER) }
+    let hr: i32 = match extra_res {
+        .Err(e) => e
+        .Ok(extra) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+            E_FAIL
+        } else {
+            state.elem_depth += 1u32
+            let (pb, vn, vs) = match state.verbs.get_view(base) {
+                .Some(v) => (v.parent_base, v.verb_name.clone(), v.source)
+                .None => (0u64, "", 0u64)
+            }
+            let r: i32 = if m == 3u64 {
+                match verb_query_string_core(mut state, pb, vn, vs, base, aq, extra) {
+                    .Ok(p) => commit_elem_ptr(mut state, out, p, false, S_OK)
+                    .Err(e) => e
+                }
+            } else if vs == 0u64 {
+                HRESULT_NO_ASSOCIATION
+            } else if m == 4u64 {
+                match base_query_dword(mut state, vs, QKV_KIND_VERB, aq, extra) {
+                    .Ok(v) => if valid_elem_out(state, out, 4u64) {
+                        port_guest_mem.GuestMemSys.wr_u32(out, v)
+                        S_OK
+                    } else { E_POINTER }
+                    .Err(e) => e
+                }
+            } else if m == 5u64 {
+                match base_query_guid(mut state, vs, QKV_KIND_VERB, aq, extra) {
+                    .Ok(g) => if valid_elem_out(state, out, 16u64) {
+                        guest_write_guid_raw(out, g)
+                        S_OK
+                    } else { E_POINTER }
+                    .Err(e) => e
+                }
+            } else {
+                match base_query_direct(mut state, vs, QKV_KIND_VERB, aq, extra) {
+                    .Ok(p) => commit_elem_ptr(mut state, out, p, false, S_OK)
+                    .Err(e) => e
+                }
+            }
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            r
+        }
+    }
+    verb_unpin(mut state, base)
+    hr_rax(hr)
+}
+
+priv fn dispatch_elem_assoc_object(
+    mut state: WinstorageDState,
+    base: u64,
+    aq: u32,
+    iid: Guid,
+    extra: Option<str>,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some(kind) = (match state.elements.get_view(base) {
+        .Some(o) => .Some(o.kind)
+        .None => .None
+    }) else {
+        return E_POINTER
+    }
+    if (kind is .Application) && aq == AQVO_APPLICATION_DELEGATE {
+        return elem_qi_with_iid(mut state, base, iid, ppv)
+    }
+    if (aq & AQF_VERB_BIT) == 0u32 { return E_INVALIDARG }
+    if aq == AQVO_SHELLVERB_DELEGATE {
+        let (vsrc, vname) = match open_verb_source(mut state, base, extra) { .Ok(p) => p, .Err(e) => return e }
+        if state.verbs.len() >= MAX_COM_TABLE_ENTRIES {
+            safe_release_com(mut state, vsrc)
+            return E_OUTOFMEMORY
+        }
+        if !ensure_vtables(mut state) {
+            safe_release_com(mut state, vsrc)
+            return E_OUTOFMEMORY
+        }
+        if elem_add_ref(mut state, base) == 0u32 {
+            safe_release_com(mut state, vsrc)
+            return E_POINTER
+        }
+        let vts: [u64; 2] = [state.vtables.verb_owqs, state.vtables.verb_assoc]
+        let vb = alloc_com_header(mut state, vts, true)
+        if vb == 0u64 {
+            let _ = elem_release(mut state, base)
+            safe_release_com(mut state, vsrc)
+            return E_OUTOFMEMORY
+        }
+        state.verbs.insert(vb, VerbObj {
+            refs: 1u32
+            pins: 0u32
+            parent_base: base
+            owns_parent_ref: true
+            verb_name: vname
+            source: vsrc
+            app_delegate: 0u64
+        })
+        let hr = verb_qi_with_iid(mut state, vb, iid, ppv)
+        let _ = verb_release(mut state, vb)
+        return hr
+    }
+    if aq == AQVO_APPLICATION_DELEGATE {
+        let (vsrc, vname) = match open_verb_source(mut state, base, extra) { .Ok(p) => p, .Err(e) => return e }
+        let app_res = verb_build_app_delegate(mut state, base, vname, vsrc, 0u64)
+        safe_release_com(mut state, vsrc)
+        let app_base = match app_res { .Ok(p) => p, .Err(e) => return e }
+        let hr = elem_qi_with_iid(mut state, app_base, iid, ppv)
+        let _ = elem_release(mut state, app_base)
+        return hr
+    }
+    if aq == AQVO_PARENT {
+        let (vsrc, _) = match open_verb_source(mut state, base, extra) { .Ok(p) => p, .Err(e) => return e }
+        safe_release_com(mut state, vsrc)
+        return elem_qi_with_iid(mut state, base, iid, ppv)
+    }
+    E_INVALIDARG
+}
+
+priv fn dispatch_elem_assoc_val(
+    mut state: WinstorageDState,
+    base: u64,
+    m: u64,
+    aq: u32,
+    extra: Option<str>,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some((kind, src, ext_src, is_ud, is_md, is_cp)) = (match state.elements.get_view(base) {
+        .Some(o) => .Some((o.kind, o.source, o.ext_source, o.is_user_default, o.is_machine_default, o.is_custom_progid))
+        .None => .None
+    }) else {
+        return E_POINTER
+    }
+    let tbl = elem_qkv_kind(state, base)
+
+    if m == 6u64 {
+        if elem_kind_is_progid_like(kind) {
+            if aq == AQE_ISUSERDEFAULT { return if is_ud { S_OK } else { S_FALSE } }
+            if aq == AQE_ISDEFAULT { return if is_ud || is_md { S_OK } else { S_FALSE } }
+            if aq == AQE_ISCUSTOM { return if is_cp { S_OK } else { S_FALSE } }
+        }
+        if (aq & AQF_VERB_BIT) != 0u32 {
+            let (vsrc, vname) = match open_verb_source(mut state, base, extra) { .Ok(p) => p, .Err(e) => return e }
+            let r = verb_query_exists_core(mut state, vname, vsrc, aq, .None)
+            safe_release_com(mut state, vsrc)
+            return r
+        }
+        if src == 0u64 { return HRESULT_NO_ASSOCIATION }
+        return base_query_exists(mut state, src, tbl, aq, extra)
+    }
+
+    if m == 3u64 {
+        return match elem_query_string_owned(mut state, base, aq, extra) {
+            .Ok(p) => commit_elem_ptr(mut state, out, p, false, S_OK)
+            .Err(e) => e
+        }
+    }
+    if (aq & AQF_VERB_BIT) != 0u32 {
+        let (vsrc, _) = match open_verb_source(mut state, base, extra) { .Ok(p) => p, .Err(e) => return e }
+        let r: i32 = if m == 4u64 {
+            match base_query_dword(mut state, vsrc, QKV_KIND_VERB, aq, .None) {
+                .Ok(v) => if valid_elem_out(state, out, 4u64) {
+                    port_guest_mem.GuestMemSys.wr_u32(out, v)
+                    S_OK
+                } else { E_POINTER }
+                .Err(e) => e
+            }
+        } else if m == 5u64 {
+            match base_query_guid(mut state, vsrc, QKV_KIND_VERB, aq, .None) {
+                .Ok(g) => if valid_elem_out(state, out, 16u64) {
+                    guest_write_guid_raw(out, g)
+                    S_OK
+                } else { E_POINTER }
+                .Err(e) => e
+            }
+        } else {
+            match base_query_direct(mut state, vsrc, QKV_KIND_VERB, aq, .None) {
+                .Ok(p) => commit_elem_ptr(mut state, out, p, false, S_OK)
+                .Err(e) => e
+            }
+        }
+        safe_release_com(mut state, vsrc)
+        return r
+    }
+    if src == 0u64 { return HRESULT_NO_ASSOCIATION }
+    if m == 4u64 {
+        return match base_query_dword(mut state, src, tbl, aq, extra) {
+            .Ok(v) => if valid_elem_out(state, out, 4u64) {
+                port_guest_mem.GuestMemSys.wr_u32(out, v)
+                S_OK
+            } else { E_POINTER }
+            .Err(e) => e
+        }
+    }
+    if m == 5u64 {
+        let res = base_query_guid(mut state, src, tbl, aq, opt_str_clone(extra))
+        return match res {
+            .Ok(g) => if valid_elem_out(state, out, 16u64) {
+                guest_write_guid_raw(out, g)
+                S_OK
+            } else { E_POINTER }
+            .Err(e) => {
+                if elem_kind_is_progid_like(kind) && (aq & AQF_EXT_FALLBACK_BIT) != 0u32 && ext_src != 0u64 {
+                    if base_query_guid(mut state, ext_src, tbl, aq, extra) is .Ok(g2) {
+                        if valid_elem_out(state, out, 16u64) {
+                            guest_write_guid_raw(out, g2)
+                            return S_OK
+                        }
+                        return E_POINTER
+                    }
+                }
+                e
+            }
+        }
+    }
+    match base_query_direct(mut state, src, tbl, aq, extra) {
+        .Ok(p) => commit_elem_ptr(mut state, out, p, false, S_OK)
+        .Err(e) => e
+    }
+}
+
+priv fn dispatch_element_vtable(
+    mut state: WinstorageDState,
+    rel_slot: u64,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if rel_slot >= 31u64 {
+        return dispatch_verb_vtable(mut state, rel_slot - 31u64, args)
+    }
+    let this = arg_at(args, 0u64)
+    let (iface_slot, m): (u64, u64) = if rel_slot < 5u64 {
+        (0u64, rel_slot)
+    } else if rel_slot < 14u64 {
+        (1u64, rel_slot - 5u64)
+    } else if rel_slot < 20u64 {
+        (2u64, rel_slot - 14u64)
+    } else if rel_slot < 26u64 {
+        (3u64, rel_slot - 20u64)
+    } else {
+        (4u64, rel_slot - 26u64)
+    }
+    if m == 0u64 {
+        let ppv = arg_at(args, 2u64)
+        if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+        let iid_res = read_guest_guid(arg_at(args, 1u64))
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let .Some(base) = elem_pin_at(mut state, this, iface_slot) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match iid_res {
+            .Ok(iid) => elem_qi_with_iid(mut state, base, iid, ppv)
+            .Err(e) => e
+        }
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+    if m == 1u64 {
+        let .Some(base) = elem_pin_at(mut state, this, iface_slot) else { return 0u64 }
+        let r = elem_add_ref(mut state, base)
+        elem_unpin(mut state, base)
+        return r.to_u64()
+    }
+    if m == 2u64 {
+        let .Some(base) = elem_pin_at(mut state, this, iface_slot) else { return 0u64 }
+        let r = elem_release(mut state, base)
+        elem_unpin(mut state, base)
+        return r.to_u64()
+    }
+
+    if iface_slot == 0u64 {
+        // IObjectWithQuerySource
+        if m == 3u64 {
+            let .Some(base) = elem_pin_at(mut state, this, 0u64) else { return hr_rax(E_POINTER) }
+            if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                elem_unpin(mut state, base)
+                return hr_rax(E_FAIL)
+            }
+            state.elem_depth += 1u32
+            let already = match state.elements.get_view(base) { .Some(o) => o.source != 0u64, .None => true }
+            let hr: i32 = if already {
+                E_UNEXPECTED
+            } else {
+                match retain_external_com(mut state, arg_at(args, 1u64)) {
+                    .Err(e) => e
+                    .Ok(owned) => match state.elements.remove(base) {
+                        .Some(o) => if o.source != 0u64 {
+                            state.elements.insert(base, move o)
+                            safe_release_com(mut state, owned)
+                            E_UNEXPECTED
+                        } else {
+                            o.source = owned
+                            state.elements.insert(base, move o)
+                            S_OK
+                        }
+                        .None => {
+                            safe_release_com(mut state, owned)
+                            E_POINTER
+                        }
+                    }
+                }
+            }
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            elem_unpin(mut state, base)
+            return hr_rax(hr)
+        }
+        let ppv = arg_at(args, 2u64)
+        if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+        let iid_res = read_guest_guid(arg_at(args, 1u64))
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        let .Some(base) = elem_pin_at(mut state, this, 0u64) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match iid_res {
+            .Err(e) => e
+            .Ok(iid) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                E_FAIL
+            } else {
+                state.elem_depth += 1u32
+                let src: u64 = match state.elements.get_view(base) { .Some(o) => o.source, .None => 0u64 }
+                let r: i32 = if src == 0u64 {
+                    E_NOINTERFACE
+                } else {
+                    match checked_qi_raw(mut state, src, iid) {
+                        .Ok(out_raw) => commit_elem_ptr(mut state, ppv, out_raw, true, S_OK)
+                        .Err(e) => e
+                    }
+                }
+                state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                r
+            }
+        }
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    if iface_slot == 1u64 {
+        // IAssociationElement: validate output, read extra/iid before zeroing out
+        // (matching Rust overlap behavior), then zero out before pinning.
+        let aq = arg_u32(args, 1u64)
+        let extra_va = arg_at(args, 2u64)
+        let pre_extra: Result<Option<str>, i32> = if m == 8u64 {
+            let ppv = arg_at(args, 4u64)
+            if !valid_elem_out(state, ppv, 8u64) { return hr_rax(E_POINTER) }
+            let iid_r = read_guest_guid(arg_at(args, 3u64))
+            let ex_r = elem_read_wide_opt(extra_va, MAX_WIDE_INPUT)
+            port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+            let .Ok(iid) = iid_r else {
+                let .Err(e) = iid_r else { return hr_rax(E_POINTER) }
+                return hr_rax(e)
+            }
+            let .Some(base) = elem_pin_at(mut state, this, 1u64) else { return hr_rax(E_POINTER) }
+            let hr: i32 = match ex_r {
+                .Err(e) => e
+                .Ok(extra) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                    E_FAIL
+                } else {
+                    state.elem_depth += 1u32
+                    let r = dispatch_elem_assoc_object(mut state, base, aq, iid, extra, ppv)
+                    state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                    r
+                }
+            }
+            elem_unpin(mut state, base)
+            return hr_rax(hr)
+        } else if m == 6u64 {
+            elem_read_wide_opt(extra_va, MAX_WIDE_INPUT)
+        } else {
+            let out = arg_at(args, 3u64)
+            let out_len: u64 = if m == 4u64 { 4u64 } else if m == 5u64 { 16u64 } else { 8u64 }
+            if !valid_elem_out(state, out, out_len) { return hr_rax(E_POINTER) }
+            let ex_r = elem_read_wide_opt(extra_va, MAX_WIDE_INPUT)
+            let _ = guest_zero(out, out_len)
+            ex_r
+        }
+        let .Some(base) = elem_pin_at(mut state, this, 1u64) else { return hr_rax(E_POINTER) }
+        let hr: i32 = match pre_extra {
+            .Err(e) => e
+            .Ok(extra) => if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                E_FAIL
+            } else {
+                state.elem_depth += 1u32
+                let r = dispatch_elem_assoc_val(mut state, base, m, aq, extra, arg_at(args, 3u64))
+                state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+                r
+            }
+        }
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    if iface_slot == 2u64 {
+        // IPersistString2 / IPersist
+        if m == 3u64 {
+            let pclsid = arg_at(args, 1u64)
+            if !valid_elem_out(state, pclsid, 16u64) { return hr_rax(E_POINTER) }
+            let .Some(base) = elem_pin_at(mut state, this, 2u64) else { return hr_rax(E_POINTER) }
+            let cid = match state.elements.get_view(base) {
+                .Some(o) => elem_kind_class_id(o.kind)
+                .None => Guid.zero()
+            }
+            guest_write_guid_raw(pclsid, cid)
+            elem_unpin(mut state, base)
+            return hr_rax(S_OK)
+        }
+        if m == 4u64 {
+            let .Some(base) = elem_pin_at(mut state, this, 2u64) else { return hr_rax(E_POINTER) }
+            if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+                elem_unpin(mut state, base)
+                return hr_rax(E_FAIL)
+            }
+            state.elem_depth += 1u32
+            let hr = elem_set_key_internal(mut state, base, arg_at(args, 1u64))
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            elem_unpin(mut state, base)
+            return hr_rax(hr)
+        }
+        let ppsz = arg_at(args, 1u64)
+        if !valid_elem_out(state, ppsz, 8u64) { return hr_rax(E_POINTER) }
+        port_guest_mem.GuestMemSys.wr_u64(ppsz, 0u64)
+        let .Some(base) = elem_pin_at(mut state, this, 2u64) else { return hr_rax(E_POINTER) }
+        let key_opt: Option<str> = match state.elements.get_view(base) {
+            .Some(o) => opt_str_clone(o.key)
+            .None => .None
+        }
+        let hr: i32 = match key_opt {
+            .Some(k) => match alloc_cotask_wide(mut state, k) {
+                .Ok(p) => commit_elem_ptr(mut state, ppsz, p, false, S_OK)
+                .Err(e) => e
+            }
+            .None => HRESULT_NOT_FOUND
+        }
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    if iface_slot == 3u64 {
+        // IInitializeAssociations
+        if m == 3u64 {
+            let .Some(base) = elem_pin_at(mut state, this, 3u64) else { return hr_rax(E_POINTER) }
+            if state.elements.remove(base) is .Some(o) {
+                o.flags = arg_u32(args, 1u64)
+                state.elements.insert(base, move o)
+            }
+            elem_unpin(mut state, base)
+            return hr_rax(S_OK)
+        }
+        if m == 4u64 {
+            let pflags = arg_at(args, 1u64)
+            if !valid_elem_out(state, pflags, 4u64) { return hr_rax(E_POINTER) }
+            let .Some(base) = elem_pin_at(mut state, this, 3u64) else { return hr_rax(E_POINTER) }
+            let f = match state.elements.get_view(base) { .Some(o) => o.flags, .None => 0u32 }
+            port_guest_mem.GuestMemSys.wr_u32(pflags, f)
+            elem_unpin(mut state, base)
+            return hr_rax(S_OK)
+        }
+        let .Some(base) = elem_pin_at(mut state, this, 3u64) else { return hr_rax(E_POINTER) }
+        if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH {
+            elem_unpin(mut state, base)
+            return hr_rax(E_FAIL)
+        }
+        state.elem_depth += 1u32
+        let hr = elem_set_key_internal(mut state, base, arg_at(args, 1u64))
+        state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+
+    // ISyncRootStorageProviderData (SyncRootShell only)
+    if m == 3u64 {
+        let .Some(base) = elem_pin_at(mut state, this, 4u64) else { return hr_rax(E_POINTER) }
+        let pdata = arg_at(args, 1u64)
+        let hr: i32 = if pdata == 0u64 || !readable_range(pdata, 8u64) {
+            E_POINTER
+        } else {
+            let val = port_guest_mem.GuestMemSys.rd_u64(pdata)
+            if state.elements.remove(base) is .Some(o) {
+                o.sync_root_data = val
+                state.elements.insert(base, move o)
+            }
+            S_OK
+        }
+        elem_unpin(mut state, base)
+        return hr_rax(hr)
+    }
+    let pdata = arg_at(args, 1u64)
+    if !valid_elem_out(state, pdata, 8u64) { return hr_rax(E_POINTER) }
+    let .Some(base) = elem_pin_at(mut state, this, 4u64) else { return hr_rax(E_POINTER) }
+    let val = match state.elements.get_view(base) { .Some(o) => o.sync_root_data, .None => 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(pdata, val)
+    elem_unpin(mut state, base)
+    hr_rax(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal-only exports #764 (AssocCreateElement) & #765 (AssocElemCreateForKey)
+// ---------------------------------------------------------------------------
+
+priv fn assoc_create_element(
+    mut state: WinstorageDState,
+    clsid_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if !valid_elem_out(state, ppv, 8u64) { return E_POINTER }
+    let clsid_res = read_guest_guid(clsid_va)
+    let iid_res = read_guest_guid(riid_va)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let clsid = match clsid_res { .Ok(g) => g, .Err(hr) => return hr }
+    let iid = match iid_res { .Ok(g) => g, .Err(hr) => return hr }
+    let base = match alloc_element(mut state, clsid) { .Ok(p) => p, .Err(hr) => return hr }
+    let hr = elem_qi_with_iid(mut state, base, iid, ppv)
+    let _ = elem_release(mut state, base)
+    hr
+}
+
+priv fn assoc_elem_create_for_key(
+    mut state: WinstorageDState,
+    clsid_va: u64,
+    hkey: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if !valid_elem_out(state, ppv, 8u64) { return E_POINTER }
+    let clsid_res = read_guest_guid(clsid_va)
+    let iid_res = read_guest_guid(riid_va)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let clsid = match clsid_res { .Ok(g) => g, .Err(hr) => return hr }
+    let iid = match iid_res { .Ok(g) => g, .Err(hr) => return hr }
+    if state.elem_depth >= ELEM_MAX_RECURSION_DEPTH { return E_FAIL }
+    state.elem_depth += 1u32
+    let base = match alloc_element(mut state, clsid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            return hr
+        }
+    }
+    let qs_raw = match WinstorageDHost.query_source_create_from_key_ex(hkey, .None, 0u32) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = elem_release(mut state, base)
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            return hr
+        }
+    }
+    if qs_raw == 0u64 {
+        let _ = elem_release(mut state, base)
+        state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+        return E_FAIL
+    }
+    let qs = match adopt_external_com(state, qs_raw) {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = elem_release(mut state, base)
+            state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+            return e
+        }
+    }
+    let set_args: [u64; 1] = [qs]
+    let set_hr = match invoke_com_hr(mut state, base, 3u64, set_args) {
+        .Ok(h) => h
+        .Err(e) => e
+    }
+    safe_release_com(mut state, qs)
+    let hr: i32 = if set_hr < 0i32 {
+        set_hr
+    } else {
+        elem_qi_with_iid(mut state, base, iid, ppv)
+    }
+    let _ = elem_release(mut state, base)
+    state.elem_depth = sat_sub32(state.elem_depth, 1u32)
+    hr
+}

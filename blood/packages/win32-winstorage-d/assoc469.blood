@@ -1,0 +1,1135 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/assoc469.rs, with
+// portions adapted from Wine 11.23 / 12.0-rc2 dlls/windows.storage/.
+// Copyright (C) The Wine project authors.
+
+/// `CheckSmartScreenWithAltFile` (`#146`),
+/// `PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage` (`#9`),
+/// and `QueryStorageAccess_FullTrustCaller_ForToken` (`#371`).
+namespace win32_winstorage_d
+
+priv const TOKEN_DUPLICATE: u32 = 0x0002u32
+priv const TOKEN_IMPERSONATE: u32 = 0x0004u32
+priv const TOKEN_QUERY: u32 = 0x0008u32
+priv const TOKEN_ACCESS_DUP_IMP_QUERY: u32 = TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY
+
+priv const TOKEN_USER_CLASS: u32 = 1u32
+priv const TOKEN_TYPE_CLASS: u32 = 8u32
+priv const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9u32
+priv const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25u32
+priv const TOKEN_IS_APP_CONTAINER_CLASS: u32 = 29u32
+priv const TOKEN_IS_RESTRICTED_CLASS: u32 = 40u32
+
+priv const TOKEN_PRIMARY: u32 = 1u32
+priv const TOKEN_IMPERSONATION: u32 = 2u32
+priv const SECURITY_IMPERSONATION: u32 = 2u32
+
+priv const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010u32
+priv const SE_GROUP_INTEGRITY: u32 = 0x0000_0020u32
+
+priv const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000u32
+priv const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000u32
+priv const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000u32
+priv const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000u32
+priv const SECURITY_MANDATORY_PROTECTED_PROCESS_RID: u32 = 0x5000u32
+
+priv const SFGAO_FILE_OR_SYMLINK_MASK: u32 = SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM
+
+priv const URLACTION_SHELL_EXECUTE_HIGHRISK: u32 = 0x1806u32
+priv const ZONE_CHECK_FLAGS: u32 = 0x1403u32
+priv const URLPOLICY_ALLOW: u32 = 0u32
+priv const URLPOLICY_QUERY: u32 = 1u32
+priv const URLPOLICY_DISALLOW: u32 = 3u32
+
+priv const SAFE_OPEN_FLAG_CHECK_PROMPT: u32 = 0x2u32
+priv const ORIGIN_CLAIM_FLAG_BASE: u32 = 0x1u32
+priv const ORIGIN_CLAIM_FLAG_DANGEROUS_FALLBACK: u32 = 0x4u32
+priv const ORIGIN_CLAIM_FLAG_CHECKED: u32 = 0x80u32
+priv const PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM: u64 = 0x0002_0011u64
+priv const ORIGIN_CLAIM_PATH_CHARS: u64 = 260u64
+priv const ORIGIN_CLAIM_BYTES: u64 = 0x20Cu64
+
+priv const TRYRESULT_NONE: u32 = 0u32
+priv const TRYRESULT_PROMPT: u32 = 1u32
+priv const TRYRESULT_ALLOW: u32 = 2u32
+
+priv const MAX_SITE_CHAIN: u64 = 16u64
+priv const ASSOC_MAX_REENTRANCY_DEPTH: u32 = 8u32
+priv const MAX_TOKEN_INFO_BYTES: u64 = 4096u64
+priv const MAX_LIBRARY_XML_BYTES: u64 = 65_536u64
+priv const MAX_LIBRARY_URLS: u64 = 64u64
+
+priv fn direct_manifested_folders() -> [Guid; 7] {
+    [
+        FOLDERID_SKYDRIVE
+        FOLDERID_OEM_PUBLIC
+        FOLDERID_ENTERPRISE_DATA
+        FOLDERID_OBJECTS3D
+        FOLDERID_APP_CAPTURES
+        FOLDERID_RECORDED_CALLS
+        FOLDERID_SCREENSHOTS
+    ]
+}
+
+priv fn library_filename(idx: u64) -> str {
+    match idx {
+        0u64 => "Pictures.library-ms"
+        1u64 => "Music.library-ms"
+        2u64 => "Videos.library-ms"
+        _ => "Documents.library-ms"
+    }
+}
+
+priv fn library_backing_pair(idx: u64) -> [Guid; 2] {
+    match idx {
+        0u64 => [FOLDERID_PICTURES, FOLDERID_PUBLIC_PICTURES]
+        1u64 => [FOLDERID_MUSIC, FOLDERID_PUBLIC_MUSIC]
+        2u64 => [FOLDERID_VIDEOS, FOLDERID_PUBLIC_VIDEOS]
+        _ => [FOLDERID_DOCUMENTS, FOLDERID_PUBLIC_DOCUMENTS]
+    }
+}
+
+priv struct WatchedWide {
+    units: Vec<u16>
+    watch: InputWatch
+}
+
+priv fn read_wide_watched_inner(
+    ptr: u64,
+    with_nul: bool,
+) -> Result<Option<WatchedWide>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if ptr == 0u64 { return .Ok(.None) }
+    let heap_limit: Option<u64> = match WinstorageDHost.heap_alloc_size(ptr) {
+        .Some(n) => .Some(n / 2u64)
+        .None => .None
+    }
+    let max_units: u64 = match heap_limit {
+        .Some(u) => if u < MAX_WIDE_INPUT { u } else { MAX_WIDE_INPUT }
+        .None => MAX_WIDE_INPUT
+    }
+    if max_units == 0u64 { return .Err(E_POINTER) }
+    match checked_wide_units(ptr, max_units) {
+        .Ok(units) => {
+            let total_units = units.len() + 1u64
+            let .Some(total_bytes) = checked_mul64(total_units, 2u64) else {
+                return .Err(E_INVALIDARG)
+            }
+            let watch = input_watch_capture(ptr, total_bytes)?
+            if with_nul { units.push(0u16) }
+            .Ok(.Some(WatchedWide { units: move units, watch }))
+        }
+        .Err(code) => {
+            if code == ERROR_INSUFFICIENT_BUFFER {
+                let small_heap = match heap_limit {
+                    .Some(u) => u < MAX_WIDE_INPUT
+                    .None => false
+                }
+                .Err(if small_heap { E_POINTER } else { E_INVALIDARG })
+            } else {
+                .Err(E_POINTER)
+            }
+        }
+    }
+}
+
+priv fn assoc_guarded_qi(
+    mut state: WinstorageDState,
+    obj_watch: MethodWatch,
+    iid: Guid,
+    out_slots: [u64],
+) -> Result<Option<MethodWatch>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let qi = method_watch_target(state, obj_watch, 0u64)?
+    let stage = priv_alloc_zero(mut state, 24u64)
+    if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(stage, iid)
+    let args: [u64; 3] = [obj_watch.ptr, stage, stage + 16u64]
+    let ret_opt = invoke_fn(mut state, qi, args)
+    let iface = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
+    priv_free(mut state, stage)
+    let .Some(ret) = ret_opt else { return .Err(E_FAIL) }
+    let hr = (ret & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 || iface == 0u64 { return .Ok(.None) }
+    let adopted = method_watch_capture(state, iface, out_slots)?
+    .Ok(.Some(adopted))
+}
+
+// ---------------------------------------------------------------------------
+// Token identity verification
+// ---------------------------------------------------------------------------
+
+priv struct TokenIdentity {
+    integrity_bucket: u32
+    is_app_container: bool
+    is_restricted: bool
+    user_sid: Vec<u8>
+    user_deny_only: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum StorageTarget {
+    FullTrust
+    Low(u64)
+    Denied
+}
+
+priv fn query_token_u32(mut state: WinstorageDState, token: u64, cls: u32) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let buf = priv_alloc_zero(mut state, 4u64)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let res = WinstorageDHost.get_token_information(token, cls, buf, 4u32)
+    let val = port_guest_mem.GuestMemSys.rd_u32(buf)
+    priv_free(mut state, buf)
+    if !res.ok {
+        return .Err(if res.win32_err != 0u32 { win32_hr(res.win32_err) } else { E_FAIL })
+    }
+    if res.returned_len != 4u32 { return .Err(E_FAIL) }
+    .Ok(val)
+}
+
+priv struct SidAndAttrs {
+    sid: Vec<u8>
+    attrs: u32
+}
+
+priv fn query_token_sid_and_attrs(
+    mut state: WinstorageDState,
+    token: u64,
+    cls: u32,
+    min_bytes: u64,
+) -> Result<SidAndAttrs, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let probe = WinstorageDHost.get_token_information(token, cls, 0u64, 0u32)
+    let needed = probe.returned_len.to_u64()
+    if probe.ok || probe.win32_err != ERROR_INSUFFICIENT_BUFFER
+        || needed < min_bytes || needed > MAX_TOKEN_INFO_BYTES
+    {
+        let err = probe.win32_err
+        return .Err(if err != 0u32 && err != ERROR_INSUFFICIENT_BUFFER { win32_hr(err) } else { E_FAIL })
+    }
+    let buf_va = priv_alloc_zero(mut state, needed)
+    if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let res = WinstorageDHost.get_token_information(token, cls, buf_va, needed.to_u32())
+    let ret_len = res.returned_len.to_u64()
+    if !res.ok || ret_len < min_bytes || ret_len > needed || ret_len < 24u64 {
+        priv_free(mut state, buf_va)
+        if !res.ok && res.win32_err != 0u32 { return .Err(win32_hr(res.win32_err)) }
+        return .Err(E_FAIL)
+    }
+    let sid_addr = port_guest_mem.GuestMemSys.rd_u64(buf_va)
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(buf_va + 8u64)
+    let end = sat_add64(buf_va, ret_len)
+    if sid_addr == 0u64 || sid_addr < buf_va || sat_add64(sid_addr, 12u64) > end {
+        priv_free(mut state, buf_va)
+        return .Err(E_FAIL)
+    }
+    let rev = port_guest_mem.GuestMemSys.rd_u8(sid_addr)
+    let sub_count = port_guest_mem.GuestMemSys.rd_u8(sid_addr + 1u64).to_u64()
+    if rev != 1u8 || sub_count == 0u64 || sub_count > 15u64 {
+        priv_free(mut state, buf_va)
+        return .Err(E_ACCESSDENIED)
+    }
+    let sid_len = 8u64 + sub_count * 4u64
+    if sat_add64(sid_addr, sid_len) > end {
+        priv_free(mut state, buf_va)
+        return .Err(E_FAIL)
+    }
+    let sid = guest_read_bytes_raw(sid_addr, sid_len)
+    priv_free(mut state, buf_va)
+    .Ok(SidAndAttrs { sid: move sid, attrs })
+}
+
+priv fn token_integrity_bucket(mut state: WinstorageDState, token: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let sa = query_token_sid_and_attrs(mut state, token, TOKEN_INTEGRITY_LEVEL_CLASS, 28u64)?
+    if (sa.attrs & SE_GROUP_INTEGRITY) == 0u32
+        || sa.sid.len() < 12u64
+        || sa.sid[1u64] != 1u8
+        || sa.sid[2u64] != 0u8 || sa.sid[3u64] != 0u8 || sa.sid[4u64] != 0u8
+        || sa.sid[5u64] != 0u8 || sa.sid[6u64] != 0u8 || sa.sid[7u64] != 16u8
+    {
+        return .Err(E_ACCESSDENIED)
+    }
+    let rid = rd_u32_le(sa.sid.view_of(), 8u64)
+    let level: u32 = if rid < SECURITY_MANDATORY_LOW_RID {
+        0u32
+    } else if rid < SECURITY_MANDATORY_MEDIUM_RID {
+        1u32
+    } else if rid < SECURITY_MANDATORY_HIGH_RID {
+        2u32
+    } else if rid < SECURITY_MANDATORY_SYSTEM_RID {
+        3u32
+    } else if rid < SECURITY_MANDATORY_PROTECTED_PROCESS_RID {
+        4u32
+    } else {
+        5u32
+    }
+    .Ok(level)
+}
+
+priv fn inspect_token_identity(mut state: WinstorageDState, token: u64) -> Result<TokenIdentity, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let bucket = token_integrity_bucket(mut state, token)?
+    let app_c = query_token_u32(mut state, token, TOKEN_IS_APP_CONTAINER_CLASS)? != 0u32
+    let restr = query_token_u32(mut state, token, TOKEN_IS_RESTRICTED_CLASS)? != 0u32
+    let user = query_token_sid_and_attrs(mut state, token, TOKEN_USER_CLASS, 28u64)?
+    .Ok(TokenIdentity {
+        integrity_bucket: bucket
+        is_app_container: app_c
+        is_restricted: restr
+        user_sid: move user.sid
+        user_deny_only: (user.attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32
+    })
+}
+
+priv fn open_caller_effective_token() -> Result<u64, i32> needs { WinstorageDHost } {
+    match WinstorageDHost.open_thread_token(CURRENT_THREAD_HANDLE, TOKEN_ACCESS_DUP_IMP_QUERY, true) {
+        .Ok(tok) => return .Ok(tok)
+        .Err(code) => {
+            if code != ERROR_NO_TOKEN {
+                return .Err(if code != 0u32 { win32_hr(code) } else { E_FAIL })
+            }
+        }
+    }
+    match WinstorageDHost.open_process_token(CURRENT_PROCESS_HANDLE, TOKEN_ACCESS_DUP_IMP_QUERY) {
+        .Ok(tok) => .Ok(tok)
+        .Err(code) => .Err(if code != 0u32 { win32_hr(code) } else { E_FAIL })
+    }
+}
+
+priv fn dupe_as_impersonation_token(mut state: WinstorageDState, h_token: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if h_token == 0u64 { return .Err(win32_hr(ERROR_INVALID_HANDLE)) }
+    let tok_type = query_token_u32(mut state, h_token, TOKEN_TYPE_CLASS)?
+    let req_access: u32 = if tok_type == TOKEN_IMPERSONATION {
+        let imp = query_token_u32(mut state, h_token, TOKEN_IMPERSONATION_LEVEL_CLASS)?
+        if imp < SECURITY_IMPERSONATION {
+            return .Err(win32_hr(ERROR_BAD_IMPERSONATION_LEVEL))
+        }
+        TOKEN_ACCESS_DUP_IMP_QUERY
+    } else if tok_type == TOKEN_PRIMARY {
+        TOKEN_DUPLICATE | TOKEN_QUERY
+    } else {
+        return .Err(win32_hr(ERROR_BAD_TOKEN_TYPE))
+    }
+    match WinstorageDHost.duplicate_token_impersonation(h_token, req_access, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION) {
+        .Ok(dup) => .Ok(dup)
+        .Err(code) => .Err(win32_hr(code))
+    }
+}
+
+priv fn capture_full_trust_token_context(
+    mut state: WinstorageDState,
+    h_token: u64,
+) -> Result<StorageTarget, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let caller_tok = open_caller_effective_token()?
+    let caller_dup_res = dupe_as_impersonation_token(mut state, caller_tok)
+    WinstorageDHost.close_handle(caller_tok)
+    let caller_dup = caller_dup_res?
+    let caller_id_res = inspect_token_identity(mut state, caller_dup)
+    WinstorageDHost.close_handle(caller_dup)
+    let caller_id = caller_id_res?
+    if caller_id.integrity_bucket < 2u32
+        || caller_id.is_app_container
+        || caller_id.is_restricted
+        || caller_id.user_deny_only
+    {
+        return .Err(E_ACCESSDENIED)
+    }
+
+    let target_dup = dupe_as_impersonation_token(mut state, h_token)?
+    let target_id_res = inspect_token_identity(mut state, target_dup)
+    let target_id = match target_id_res {
+        .Ok(id) => id
+        .Err(e) => {
+            WinstorageDHost.close_handle(target_dup)
+            return .Err(e)
+        }
+    }
+    if target_id.is_app_container || target_id.is_restricted || target_id.user_deny_only
+        || !bytes_eq(target_id.user_sid.view_of(), caller_id.user_sid.view_of())
+    {
+        WinstorageDHost.close_handle(target_dup)
+        return .Ok(.Denied)
+    }
+    if target_id.integrity_bucket == 0u32 {
+        WinstorageDHost.close_handle(target_dup)
+        .Ok(.Denied)
+    } else if target_id.integrity_bucket == 1u32 {
+        .Ok(.Low(target_dup))
+    } else {
+        WinstorageDHost.close_handle(target_dup)
+        .Ok(.FullTrust)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CheckSmartScreenWithAltFile (Win11 #146, RVA 0x1b75c0)
+// ---------------------------------------------------------------------------
+
+priv fn should_invoke_smart_screen(
+    mut state: WinstorageDState,
+    site_watch: Option<MethodWatch>,
+    pae: u64,
+    pae_watch: Option<MethodWatch>,
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if site_watch is .Some(sw) {
+        let s23: [u64; 2] = [2u64, 3u64]
+        if assoc_guarded_qi(mut state, sw, IID_ISERVICE_PROVIDER, s23)? is .Some(provider) {
+            let stage = priv_alloc_zero(mut state, 40u64)
+            if stage == 0u64 {
+                safe_release_watched(mut state, provider)
+                return .Err(E_OUTOFMEMORY)
+            }
+            guest_write_guid_raw(stage, SID_EXECUTE_NO_ZONE_CHECKS)
+            guest_write_guid_raw(stage + 16u64, IID_IUNKNOWN)
+            let a: [u64; 3] = [stage, stage + 16u64, stage + 32u64]
+            let hr_res = invoke_watch_hr(mut state, provider, 3u64, a)
+            let svc = port_guest_mem.GuestMemSys.rd_u64(stage + 32u64)
+            priv_free(mut state, stage)
+            safe_release_watched(mut state, provider)
+            let hr = hr_res?
+            if hr >= 0i32 && svc != 0u64 {
+                let s2: [u64; 1] = [2u64]
+                let svc_w = method_watch_capture(state, svc, s2)?
+                safe_release_watched(mut state, svc_w)
+                return .Ok(false)
+            }
+        }
+    }
+
+    if WinstorageDHost.get_environment_variable_w("SEE_MASK_NOZONECHECKS") is .Some(val) {
+        if val == "1" { return .Ok(false) }
+    }
+
+    if pae_watch is .Some(pw) {
+        let qe = method_watch_target(state, pw, 6u64)?
+        let stage = priv_alloc_wide_z(mut state, "NoSmartScreen")
+        if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let args: [u64; 3] = [pae, AQ_DIRECT.to_u64(), stage]
+        let ret_opt = invoke_fn(mut state, qe, args)
+        priv_free(mut state, stage)
+        if ret_opt is .Some(ret) {
+            if (ret & 0xFFFF_FFFFu64).to_u32().cast_signed() >= 0i32 { return .Ok(false) }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn assoc_get_parent_window(
+    mut state: WinstorageDState,
+    punk_site: u64,
+    site_watch: Option<MethodWatch>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if punk_site == 0u64 { return .Ok(0u64) }
+    let .Some(root_w) = site_watch else { return .Err(E_POINTER) }
+    let stage = priv_alloc_zero(mut state, 32u64)
+    if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
+
+    let owned_cur: Option<MethodWatch> = .None
+    let visited: Vec<u64> = []
+    let win_iids: [Guid; 3] = [IID_IOLE_WINDOW, IID_ISHELL_VIEW, IID_IINTERNET_SECURITY_MGR_SITE]
+
+    for _ in 0u64..MAX_SITE_CHAIN {
+        let cur_ptr: u64 = match owned_cur {
+            .Some(g) => g.ptr
+            .None => root_w.ptr
+        }
+        if visited.contains(cur_ptr) { break }
+        visited.push(cur_ptr)
+
+        let s23: [u64; 2] = [2u64, 3u64]
+        for wi in 0u64..3u64 {
+            let qi_res = match owned_cur {
+                .Some(g) => assoc_guarded_qi(mut state, g, win_iids[wi], s23)
+                .None => assoc_guarded_qi(mut state, root_w, win_iids[wi], s23)
+            }
+            let win_opt = match qi_res {
+                .Ok(v) => v
+                .Err(e) => {
+                    if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                    priv_free(mut state, stage)
+                    return .Err(e)
+                }
+            }
+            if win_opt is .Some(win_iface) {
+                port_guest_mem.GuestMemSys.wr_u64(stage, 0u64)
+                let a: [u64; 1] = [stage]
+                let hr_res = invoke_watch_hr(mut state, win_iface, 3u64, a)
+                let hwnd = port_guest_mem.GuestMemSys.rd_u64(stage)
+                safe_release_watched(mut state, win_iface)
+                let hr = match hr_res {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                        priv_free(mut state, stage)
+                        return .Err(e)
+                    }
+                }
+                if hr >= 0i32 {
+                    if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                    priv_free(mut state, stage)
+                    return .Ok(hwnd)
+                }
+            }
+        }
+
+        let s24: [u64; 2] = [2u64, 4u64]
+        let ows_res = match owned_cur {
+            .Some(g) => assoc_guarded_qi(mut state, g, IID_IOBJECT_WITH_SITE, s24)
+            .None => assoc_guarded_qi(mut state, root_w, IID_IOBJECT_WITH_SITE, s24)
+        }
+        let ows_opt = match ows_res {
+            .Ok(v) => v
+            .Err(e) => {
+                if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                priv_free(mut state, stage)
+                return .Err(e)
+            }
+        }
+        let .Some(ows) = ows_opt else { break }
+        guest_write_guid_raw(stage + 8u64, IID_IUNKNOWN)
+        port_guest_mem.GuestMemSys.wr_u64(stage + 24u64, 0u64)
+        let ag: [u64; 2] = [stage + 8u64, stage + 24u64]
+        let hr_res = invoke_watch_hr(mut state, ows, 4u64, ag)
+        let next = port_guest_mem.GuestMemSys.rd_u64(stage + 24u64)
+        safe_release_watched(mut state, ows)
+        let hr = match hr_res {
+            .Ok(v) => v
+            .Err(e) => {
+                if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                priv_free(mut state, stage)
+                return .Err(e)
+            }
+        }
+        if hr < 0i32 || next == 0u64 { break }
+        let s02: [u64; 2] = [0u64, 2u64]
+        let next_w = match method_watch_capture(state, next, s02) {
+            .Ok(w) => w
+            .Err(e) => {
+                if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+                priv_free(mut state, stage)
+                return .Err(e)
+            }
+        }
+        if owned_cur is .Some(prev) { safe_release_watched(mut state, prev) }
+        owned_cur = .Some(move next_w)
+    }
+    if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
+    priv_free(mut state, stage)
+    .Ok(0u64)
+}
+
+priv fn deliver_origin_claim(
+    mut state: WinstorageDState,
+    punk_site: u64,
+    site_watch: Option<MethodWatch>,
+    dw_flags: u32,
+    path_z: [u16],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if punk_site == 0u64 { return .Ok(()) }
+    let .Some(sw) = site_watch else { return .Err(E_POINTER) }
+    let s210: [u64; 2] = [2u64, 10u64]
+    let .Some(p_attr) = assoc_guarded_qi(mut state, sw, IID_PROCESS_CREATION_PROPERTIES, s210)? else {
+        return .Ok(())
+    }
+    let claim_flags = ORIGIN_CLAIM_FLAG_BASE
+    if (dw_flags & SAFE_OPEN_FLAG_CHECK_PROMPT) != 0u32 {
+        let ext = path_find_extension_units(path_z)
+        if !ext.is_empty() && WinstorageDHost.assoc_is_dangerous(ext) {
+            claim_flags = claim_flags | ORIGIN_CLAIM_FLAG_DANGEROUS_FALLBACK
+        }
+        claim_flags = claim_flags | ORIGIN_CLAIM_FLAG_CHECKED
+    }
+    let claim_va = priv_alloc_zero(mut state, ORIGIN_CLAIM_BYTES)
+    if claim_va == 0u64 {
+        safe_release_watched(mut state, p_attr)
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(claim_va, claim_flags)
+    let raw_len = if !path_z.is_empty() && path_z[path_z.len() - 1u64] == 0u16 {
+        path_z.len() - 1u64
+    } else {
+        path_z.len()
+    }
+    let copy_len = if raw_len < ORIGIN_CLAIM_PATH_CHARS - 1u64 { raw_len } else { ORIGIN_CLAIM_PATH_CHARS - 1u64 }
+    for i in 0u64..copy_len {
+        port_guest_mem.GuestMemSys.wr_u16(claim_va + 4u64 + i * 2u64, path_z[i])
+    }
+    let au: [u64; 3] = [PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM, claim_va, ORIGIN_CLAIM_BYTES]
+    let _ = invoke_watch_hr(mut state, p_attr, 10u64, au)
+    priv_free(mut state, claim_va)
+    safe_release_watched(mut state, p_attr)
+    .Ok(())
+}
+
+priv fn invoke_zone_check(path_z: [u16]) -> Result<u32, i32> needs { WinstorageDHost } {
+    if path_z.len() <= 1u64 { return .Err(E_INVALIDARG) }
+    let .Some(res) = WinstorageDHost.zone_check_url_ex_w(path_z, URLACTION_SHELL_EXECUTE_HIGHRISK, ZONE_CHECK_FLAGS) else {
+        return .Err(E_FAIL)
+    }
+    if !res.written {
+        return .Err(if res.hr < 0i32 { res.hr } else { E_FAIL })
+    }
+    if res.policy == URLPOLICY_ALLOW && res.hr == S_OK { return .Ok(URLPOLICY_ALLOW) }
+    if res.policy == URLPOLICY_DISALLOW && (res.hr == S_FALSE || res.hr == S_OK) { return .Ok(URLPOLICY_DISALLOW) }
+    if res.policy == URLPOLICY_QUERY && (res.hr == E_FAIL || res.hr >= 0i32) { return .Ok(URLPOLICY_QUERY) }
+    .Err(if res.hr < 0i32 { res.hr } else { E_FAIL })
+}
+
+priv fn zone_check_file(
+    mut state: WinstorageDState,
+    punk_site: u64,
+    site_watch: Option<MethodWatch>,
+    path_z: [u16],
+    has_source: bool,
+    source_z: [u16],
+    in_flags: u32,
+) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let dw_flags = in_flags
+    let policy = invoke_zone_check(path_z)?
+    if policy == URLPOLICY_QUERY {
+        dw_flags = dw_flags | SAFE_OPEN_FLAG_CHECK_PROMPT
+    } else if WinstorageDHost.wldp_query_policy_setting_enabled2("WindowsLockdownDangerousExtensionValidation") {
+        policy = URLPOLICY_QUERY
+    }
+    if policy == URLPOLICY_ALLOW {
+        return .Ok((TRYRESULT_ALLOW, S_OK))
+    }
+    if policy == URLPOLICY_DISALLOW {
+        let ext = path_find_extension_units(path_z)
+        if !ext.is_empty() && WinstorageDHost.assoc_is_dangerous(ext) {
+            return .Ok((TRYRESULT_NONE, HRESULT_ZONE_BLOCKED))
+        }
+        return .Ok((TRYRESULT_PROMPT, S_OK))
+    }
+    if policy == URLPOLICY_QUERY {
+        let hwnd = assoc_get_parent_window(mut state, punk_site, site_watch)?
+        let .Some(win_err) = WinstorageDHost.safe_open_prompt_for_shell_exec(
+            hwnd, path_z, has_source, source_z, dw_flags,
+        ) else {
+            return .Err(E_FAIL)
+        }
+        if win_err == 0u32 {
+            let _ = deliver_origin_claim(mut state, punk_site, site_watch, dw_flags, path_z)?
+            return .Ok((TRYRESULT_PROMPT, S_OK))
+        }
+        if win_err == ERROR_CANCELLED { return .Ok((TRYRESULT_NONE, HRESULT_ERROR_CANCELLED)) }
+        if win_err == ERROR_CONTENT_BLOCKED { return .Ok((TRYRESULT_NONE, HRESULT_ERROR_CONTENT_BLOCKED)) }
+        return .Ok((TRYRESULT_NONE, HRESULT_ZONE_BLOCKED))
+    }
+    .Err(E_FAIL)
+}
+
+priv fn check_smart_screen_inner(
+    mut state: WinstorageDState,
+    psi: u64,
+    psz_alt_file: u64,
+    psz_source: u64,
+    punk_site: u64,
+    pae: u64,
+    f_force_prompt: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let alt_file = match read_wide_watched_inner(psz_alt_file, true) { .Ok(v) => v, .Err(hr) => return hr }
+    let source = match read_wide_watched_inner(psz_source, true) { .Ok(v) => v, .Err(hr) => return hr }
+    let s0: [u64; 1] = [0u64]
+    let site_watch: Option<MethodWatch> = if punk_site == 0u64 {
+        .None
+    } else {
+        match method_watch_capture(state, punk_site, s0) { .Ok(w) => .Some(w), .Err(hr) => return hr }
+    }
+    let s6: [u64; 1] = [6u64]
+    let pae_watch: Option<MethodWatch> = if pae == 0u64 {
+        .None
+    } else {
+        match method_watch_capture(state, pae, s6) { .Ok(w) => .Some(w), .Err(hr) => return hr }
+    }
+    let s56: [u64; 2] = [5u64, 6u64]
+    let psi_watch: Option<MethodWatch> = if psi == 0u64 {
+        .None
+    } else {
+        match method_watch_capture(state, psi, s56) { .Ok(w) => .Some(w), .Err(hr) => return hr }
+    }
+
+    match should_invoke_smart_screen(mut state, site_watch, pae, pae_watch) {
+        .Ok(false) => return S_OK
+        .Ok(true) => {}
+        .Err(hr) => return hr
+    }
+
+    let .Some(pw) = psi_watch else { return E_POINTER }
+    let stage = priv_alloc_zero(mut state, 16u64)
+    if stage == 0u64 { return E_OUTOFMEMORY }
+    let get_attrs = match method_watch_target(state, pw, 6u64) {
+        .Ok(t) => t
+        .Err(hr) => {
+            priv_free(mut state, stage)
+            return hr
+        }
+    }
+    let aa: [u64; 3] = [psi, SFGAO_FILE_OR_SYMLINK_MASK.to_u64(), stage]
+    let attrs_ret = invoke_fn(mut state, get_attrs, aa)
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(stage)
+    let attrs_hr: i32 = match attrs_ret {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+    if attrs_hr < 0i32 || (attrs & SFGAO_FILESYSTEM) == 0u32
+        || ((attrs & SFGAO_FOLDER) != 0u32 && (attrs & SFGAO_STREAM) == 0u32)
+    {
+        priv_free(mut state, stage)
+        return S_OK
+    }
+
+    let get_name = match method_watch_target(state, pw, 5u64) {
+        .Ok(t) => t
+        .Err(hr) => {
+            priv_free(mut state, stage)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(stage + 8u64, 0u64)
+    let an: [u64; 3] = [psi, SIGDN_FILESYSPATH, stage + 8u64]
+    let name_ret = invoke_fn(mut state, get_name, an)
+    let raw_file = port_guest_mem.GuestMemSys.rd_u64(stage + 8u64)
+    priv_free(mut state, stage)
+    let name_hr: i32 = match name_ret {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+    if name_hr < 0i32 { return name_hr }
+    if raw_file == 0u64 { return E_POINTER }
+    let file_z = match read_wide_watched_inner(raw_file, true) {
+        .Ok(.Some(ww)) => {
+            task_free(mut state, raw_file)
+            ww.units
+        }
+        .Ok(.None) => {
+            task_free(mut state, raw_file)
+            return E_POINTER
+        }
+        .Err(hr) => {
+            task_free(mut state, raw_file)
+            return hr
+        }
+    }
+    if file_z.len() <= 1u64 { return E_INVALIDARG }
+
+    if source is .Some(s) { if !input_watch_live(s.watch) { return E_POINTER } }
+    if alt_file is .Some(a) { if !input_watch_live(a.watch) { return E_POINTER } }
+
+    let (has_src, src_watch, src_units): (bool, Option<InputWatch>, Vec<u16>) = match source {
+        .Some(s) => (true, .Some(s.watch), s.units.clone())
+        .None => (false, .None, [])
+    }
+    let base_flags: u32 = if f_force_prompt != FALSE_BOOL { 1u32 } else { 0u32 }
+    let (try_result, hr) = match zone_check_file(
+        mut state, punk_site, site_watch, file_z.view_of(), has_src, src_units.view_of(), base_flags,
+    ) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    if alt_file is .Some(af) {
+        if !input_watch_live(af.watch) { return E_POINTER }
+        if src_watch is .Some(sw) { if !input_watch_live(sw) { return E_POINTER } }
+        let val_on = WinstorageDHost.wldp_query_policy_setting_enabled2("WindowsLockdownDangerousExtensionValidation")
+        if try_result == TRYRESULT_ALLOW || (hr >= 0i32 && val_on) {
+            let alt_flags = base_flags
+            if WinstorageDHost.wldp_query_policy_setting_enabled2("WindowsLockdownDangerousExtensionEnforcement") {
+                let ext = path_find_extension_units(af.units.view_of())
+                if !ext.is_empty() && WinstorageDHost.assoc_is_dangerous(ext) {
+                    alt_flags = alt_flags | 4u32
+                }
+            }
+            match zone_check_file(mut state, punk_site, site_watch, af.units.view_of(), has_src, src_units.view_of(), alt_flags) {
+                .Ok((_, alt_hr)) => hr = alt_hr
+                .Err(e) => return e
+            }
+        }
+    }
+    hr
+}
+
+priv fn check_smart_screen_with_alt_file(
+    mut state: WinstorageDState,
+    psi: u64,
+    psz_alt_file: u64,
+    psz_source: u64,
+    punk_site: u64,
+    pae: u64,
+    f_force_prompt: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return E_UNEXPECTED }
+    state.assoc_depth += 1u32
+    let hr = check_smart_screen_inner(mut state, psi, psz_alt_file, psz_source, punk_site, pae, f_force_prompt)
+    state.assoc_depth = sat_sub32(state.assoc_depth, 1u32)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// 2. PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage (#9)
+// ---------------------------------------------------------------------------
+
+priv fn is_clean_local_drive_path(path: str) -> bool {
+    if path.len() < 4u64 || !ascii_is_alpha(path.byte(0u64))
+        || path.byte(1u64) != ':' || path.byte(2u64) != '\\'
+    {
+        return false
+    }
+    if str_has_control_char(path) { return false }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '%' || b == '?' || b == '*' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    let rest = str_slice_owned(path, 3u64, path.len())
+    if str_contains_byte(rest, ':') { return false }
+    let trimmed = if rest.ends_with("\\") {
+        str_slice_owned(rest, 0u64, rest.len() - 1u64)
+    } else {
+        rest
+    }
+    if trimmed.is_empty() { return false }
+    let parts = trimmed.split("\\")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." || p == ".." { return false }
+    }
+    true
+}
+
+priv fn parse_nt_device_segments_str(text: str) -> Option<Vec<str>> {
+    if text.is_empty() || str_has_control_char(text) || str_contains_byte(text, '/') {
+        return .None
+    }
+    if !text.starts_with("\\") { return .None }
+    let rest = str_slice_owned(text, 1u64, text.len())
+    let trimmed = if rest.ends_with("\\") {
+        str_slice_owned(rest, 0u64, rest.len() - 1u64)
+    } else {
+        rest
+    }
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split("\\")
+    let segs: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." || p == ".." { return .None }
+        segs.push(ascii_to_lower(p))
+    }
+    if segs.len() < 2u64 || segs[0u64] != "device" { return .None }
+    .Some(segs)
+}
+
+priv fn nt_path_within_folder(query_segs: [str], folder_segs: [str]) -> bool {
+    if folder_segs.len() < 3u64 || query_segs.len() < folder_segs.len() { return false }
+    for i in 0u64..folder_segs.len() {
+        if query_segs[i] != folder_segs[i] { return false }
+    }
+    true
+}
+
+priv fn resolve_known_folder_dos_string(folder_id: Guid) -> Option<str> needs { WinstorageDHost } {
+    match WinstorageDHost.sh_get_known_folder_path(folder_id, 0u32, 0u64) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn verified_folder_nt_segments(dos_path: str) -> Option<Vec<str>> needs { WinstorageDHost } {
+    if !is_clean_local_drive_path(dos_path) { return .None }
+    let .Some(nt_path) = WinstorageDHost.vfs_verified_folder_nt_path(dos_path) else { return .None }
+    let segs = parse_nt_device_segments_str(nt_path)?
+    if segs.len() >= 3u64 { .Some(segs) } else { .None }
+}
+
+priv enum LibrarySpec {
+    Absent
+    Invalid
+    Urls(Vec<str>)
+}
+
+priv fn strip_xml_comments(input: str) -> Option<str> {
+    let out: str = ""
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let .Some(start) = str_find_sub(input, pos, "<!--") else {
+            let tail = str_slice_owned(input, pos, input.len())
+            if str_find_sub(tail, 0u64, "-->").is_some() { return .None }
+            out.push(tail)
+            return .Some(out)
+        }
+        let before = str_slice_owned(input, pos, start)
+        if str_find_sub(before, 0u64, "-->").is_some() { return .None }
+        out.push(before)
+        let .Some(end) = str_find_sub(input, start + 4u64, "-->") else { return .None }
+        pos = end + 3u64
+    }
+    .Some(out)
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn parse_library_ms_urls(lib_filename: str) -> LibrarySpec needs { WinstorageDHost } {
+    let .Some(roaming) = resolve_known_folder_dos_string(FOLDERID_ROAMING_APPDATA) else {
+        return .Absent
+    }
+    if !is_clean_local_drive_path(roaming) { return .Absent }
+    let win_lib_path = "${roaming}\\Microsoft\\Windows\\Libraries\\${lib_filename}"
+    let bytes = match WinstorageDHost.vfs_read_library_ms_xml(win_lib_path, MAX_LIBRARY_XML_BYTES) {
+        .Absent => return .Absent
+        .Invalid => return .Invalid
+        .Ok(b) => b
+    }
+    if bytes.is_empty() || bytes.len() > MAX_LIBRARY_XML_BYTES { return .Invalid }
+    let text: str = if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+        if bytes.len() < 4u64 || (bytes.len() & 1u64) != 0u64 { return .Invalid }
+        let body: Vec<u8> = []
+        for i in 2u64..bytes.len() { body.push(bytes[i]) }
+        match try win32_rt_base.utf16le_to_utf8(body.view_of()) {
+            .Ok(s) => s
+            .Err(_) => return .Invalid
+        }
+    } else if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        let body: Vec<u8> = []
+        for i in 3u64..bytes.len() { body.push(bytes[i]) }
+        match try std.text.from_utf8(body) {
+            .Ok(s) => s
+            .Err(_) => return .Invalid
+        }
+    } else {
+        match try std.text.from_utf8(bytes) {
+            .Ok(s) => s
+            .Err(_) => return .Invalid
+        }
+    }
+
+    if str_contains_byte(text, 0u8)
+        || str_find_sub(text, 0u64, "<!DOCTYPE").is_some()
+        || str_find_sub(text, 0u64, "<!ENTITY").is_some()
+    {
+        return .Invalid
+    }
+    let .Some(cleaned) = strip_xml_comments(text) else { return .Invalid }
+    let .Some(open_pos) = str_find_sub(cleaned, 0u64, "<libraryDescription") else { return .Invalid }
+    let after_name = open_pos + 19u64
+    if after_name >= cleaned.len() { return .Invalid }
+    let next_ch = cleaned.byte(after_name)
+    if !is_xml_ws(next_ch) && next_ch != '>' { return .Invalid }
+    let .Some(open_end) = str_find_byte(cleaned, after_name, '>') else { return .Invalid }
+    if str_slice_owned(cleaned, open_pos, open_end).trim().ends_with("/") { return .Invalid }
+    let .Some(close_pos) = str_find_sub(cleaned, open_end + 1u64, "</libraryDescription>") else {
+        return .Invalid
+    }
+    let body = str_slice_owned(cleaned, open_end + 1u64, close_pos)
+    if str_find_sub(body, 0u64, "<libraryDescription").is_some() { return .Invalid }
+
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        if out.len() >= MAX_LIBRARY_URLS { break }
+        let .Some(loc_start) = str_find_sub(body, pos, "<simpleLocation") else { break }
+        let after_loc = loc_start + 15u64
+        if after_loc >= body.len() { return .Invalid }
+        let ch = body.byte(after_loc)
+        if !is_xml_ws(ch) && ch != '>' && ch != '/' {
+            pos = after_loc
+            continue
+        }
+        let .Some(loc_open_end) = str_find_byte(body, after_loc, '>') else { return .Invalid }
+        if str_slice_owned(body, loc_start, loc_open_end).trim().ends_with("/") {
+            pos = loc_open_end + 1u64
+            continue
+        }
+        let .Some(loc_close) = str_find_sub(body, loc_open_end + 1u64, "</simpleLocation>") else {
+            return .Invalid
+        }
+        let loc_body = str_slice_owned(body, loc_open_end + 1u64, loc_close)
+        if str_find_sub(loc_body, 0u64, "<url>") is .Some(url_start) {
+            let .Some(url_end) = str_find_sub(loc_body, url_start + 5u64, "</url>") else {
+                return .Invalid
+            }
+            let raw_url = str_slice_owned(loc_body, url_start + 5u64, url_end).trim()
+            if str_contains_byte(raw_url, '<') || str_contains_byte(raw_url, '>') {
+                return .Invalid
+            }
+            if ascii_starts_with_ci(raw_url, "knownfolder:") {
+                let gpart = str_slice_owned(raw_url, 12u64, raw_url.len())
+                if parse_braced_guid(gpart) is .Some(kf_guid) {
+                    if resolve_known_folder_dos_string(kf_guid) is .Some(dos) {
+                        out.push(move dos)
+                    }
+                }
+            } else if is_clean_local_drive_path(raw_url) {
+                out.push(move raw_url)
+            }
+        }
+        pos = loc_close + 17u64
+    }
+    .Urls(move out)
+}
+
+priv fn publish_two_bools(
+    s1: OutputSpan,
+    s2: OutputSpan,
+    pf_contained: u64,
+    pf_out2: u64,
+    val1: i32,
+    val2: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if !output_span_live(s1) || !output_span_live(s2) { return false }
+    if pf_contained != pf_out2 {
+        port_guest_mem.GuestMemSys.wr_u32(pf_out2, val2.cast_unsigned())
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pf_contained, val1.cast_unsigned())
+    true
+}
+
+priv fn path_contained_inner(
+    mut state: WinstorageDState,
+    psz_nt_path: u64,
+    h_token: u64,
+    pf_contained: u64,
+    pf_out2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some(s1) = output_span_capture(pf_contained, 4u64) else { return E_POINTER }
+    let .Some(s2) = output_span_capture(pf_out2, 4u64) else { return E_POINTER }
+    if !publish_two_bools(s1, s2, pf_contained, pf_out2, FALSE_BOOL, FALSE_BOOL) {
+        return E_POINTER
+    }
+    let query_watched = match read_wide_watched_inner(psz_nt_path, false) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let target = match capture_full_trust_token_context(mut state, h_token) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    match target {
+        .FullTrust => {}
+        .Low(tok) => {
+            WinstorageDHost.close_handle(tok)
+            return S_OK
+        }
+        .Denied => return S_OK
+    }
+    let .Some(qw) = query_watched else { return S_OK }
+    let .Some(qstr) = units_to_str_strict(qw.units.view_of()) else { return S_OK }
+    let .Some(query_segs) = parse_nt_device_segments_str(qstr) else { return S_OK }
+
+    for li in 0u64..4u64 {
+        let lib_file = library_filename(li)
+        match parse_library_ms_urls(lib_file) {
+            .Absent => {
+                let pair = library_backing_pair(li)
+                for gi in 0u64..2u64 {
+                    if resolve_known_folder_dos_string(pair[gi]) is .Some(dos) {
+                        if verified_folder_nt_segments(dos) is .Some(fsegs) {
+                            if nt_path_within_folder(query_segs.view_of(), fsegs.view_of()) {
+                                if !input_watch_live(qw.watch) { return E_POINTER }
+                                return if publish_two_bools(s1, s2, pf_contained, pf_out2, TRUE_BOOL, FALSE_BOOL) {
+                                    S_OK
+                                } else {
+                                    E_POINTER
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Invalid => {}
+            .Urls(urls) => {
+                for ui in 0u64..urls.len() {
+                    if verified_folder_nt_segments(urls[ui]) is .Some(fsegs) {
+                        if nt_path_within_folder(query_segs.view_of(), fsegs.view_of()) {
+                            if !input_watch_live(qw.watch) { return E_POINTER }
+                            return if publish_two_bools(s1, s2, pf_contained, pf_out2, TRUE_BOOL, FALSE_BOOL) {
+                                S_OK
+                            } else {
+                                E_POINTER
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let direct = direct_manifested_folders()
+    for di in 0u64..7u64 {
+        if resolve_known_folder_dos_string(direct[di]) is .Some(dos) {
+            if verified_folder_nt_segments(dos) is .Some(fsegs) {
+                if nt_path_within_folder(query_segs.view_of(), fsegs.view_of()) {
+                    if !input_watch_live(qw.watch) { return E_POINTER }
+                    return if publish_two_bools(s1, s2, pf_contained, pf_out2, TRUE_BOOL, FALSE_BOOL) {
+                        S_OK
+                    } else {
+                        E_POINTER
+                    }
+                }
+            }
+        }
+    }
+    if !input_watch_live(qw.watch) { return E_POINTER }
+    S_OK
+}
+
+priv fn path_contained_by_manifested_known_folder(
+    mut state: WinstorageDState,
+    psz_nt_path: u64,
+    h_token: u64,
+    pf_contained: u64,
+    pf_out2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    if state.assoc_depth >= ASSOC_MAX_REENTRANCY_DEPTH { return E_UNEXPECTED }
+    state.assoc_depth += 1u32
+    let hr = path_contained_inner(mut state, psz_nt_path, h_token, pf_contained, pf_out2)
+    state.assoc_depth = sat_sub32(state.assoc_depth, 1u32)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// 3. QueryStorageAccess_FullTrustCaller_ForToken (#371, RVA 0x338990)
+// ---------------------------------------------------------------------------
+
+priv fn query_storage_access_for_token(
+    mut state: WinstorageDState,
+    h_token: u64,
+    psz_path: u64,
+    pf_has_access: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
+    let .Some(out_span) = output_span_capture(pf_has_access, 4u64) else { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(pf_has_access, FALSE_BOOL.cast_unsigned())
+
+    let path_watched = match read_wide_watched_inner(psz_path, false) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let has_access: bool = match capture_full_trust_token_context(mut state, h_token) {
+        .Ok(.FullTrust) => true
+        .Ok(.Low(tok)) => {
+            let g = match path_watched {
+                .Some(pw) => check_direct_folder(mut state, tok, pw.units.view_of())
+                .None => false
+            }
+            WinstorageDHost.close_handle(tok)
+            g
+        }
+        .Ok(.Denied) => false
+        .Err(hr) => return hr
+    }
+    if path_watched is .Some(pw) {
+        if !input_watch_live(pw.watch) { return E_POINTER }
+    }
+    if !output_span_live(out_span) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(
+        pf_has_access,
+        if has_access { TRUE_BOOL.cast_unsigned() } else { FALSE_BOOL.cast_unsigned() },
+    )
+    S_OK
+}
