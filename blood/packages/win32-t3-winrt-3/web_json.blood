@@ -1,0 +1,930 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_web.rs
+// (Ported from Wine 11.23 dlls/windows.web/).
+// Copyright the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `windows_web.dll` (`Windows.Data.Json`): `JsonValue`, `JsonArray`,
+/// `JsonObject`, `IMapView`, `IIterator<IKeyValuePair>`, `IKeyValuePair`,
+/// factories, and `DllGetActivationFactory`.
+namespace win32_t3_winrt_3
+
+priv fn alloc_json_prim(mut st: Winrt3State, move rec: JsonPrimData) -> u32 {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.json_prims.len() {
+        if !st.json_prims[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    match free_idx {
+        .Some(i) => {
+            st.json_prims[i] = move rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.json_prims.len())
+            st.json_prims.push(move rec)
+            n
+        }
+    }
+}
+
+priv fn create_json_null(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_prim(mut st, JsonPrimData { live: true, value_type: JSON_VALUE_NULL, bool_val: false, num_val: 0.0f64, str_val: "" })
+    alloc_com_obj(mut st, .JsonVal, did, DLL_GRP_WEB, false, 1u32, [IFACE_JV, IFACE_STRINGABLE])
+}
+
+priv fn create_json_bool(mut st: Winrt3State, v: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_prim(mut st, JsonPrimData { live: true, value_type: JSON_VALUE_BOOLEAN, bool_val: v, num_val: 0.0f64, str_val: "" })
+    alloc_com_obj(mut st, .JsonVal, did, DLL_GRP_WEB, false, 1u32, [IFACE_JV, IFACE_STRINGABLE])
+}
+
+priv fn create_json_num(mut st: Winrt3State, v: f64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_prim(mut st, JsonPrimData { live: true, value_type: JSON_VALUE_NUMBER, bool_val: false, num_val: v, str_val: "" })
+    alloc_com_obj(mut st, .JsonVal, did, DLL_GRP_WEB, false, 1u32, [IFACE_JV, IFACE_STRINGABLE])
+}
+
+priv fn create_json_str(mut st: Winrt3State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_prim(mut st, JsonPrimData { live: true, value_type: JSON_VALUE_STRING, bool_val: false, num_val: 0.0f64, str_val: s.clone() })
+    alloc_com_obj(mut st, .JsonVal, did, DLL_GRP_WEB, false, 1u32, [IFACE_JV, IFACE_STRINGABLE])
+}
+
+/// Transfers ownership of every `IJsonValue*` in `items` into the new `JsonArray`
+/// and returns its `IJsonArray*` (slot 0).
+priv fn create_json_array_with(
+    mut st: Winrt3State,
+    move items: Vec<u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.json_arrs.len() {
+        if !st.json_arrs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.json_arrs[i] = JsonArrData { live: true, items: move items }
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.json_arrs.len())
+            st.json_arrs.push(JsonArrData { live: true, items: move items })
+            n
+        }
+    }
+    alloc_com_obj(
+        mut st,
+        .JsonArr,
+        did,
+        DLL_GRP_WEB,
+        false,
+        1u32,
+        [IFACE_JA, IFACE_JV, IFACE_JVEC, IFACE_ITERABLE, IFACE_STRINGABLE],
+    )
+}
+
+priv fn alloc_json_obj_data(mut st: Winrt3State, move entries: Map<str, u64>) -> u32 {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.json_objs.len() {
+        if !st.json_objs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    match free_idx {
+        .Some(i) => {
+            st.json_objs[i] = JsonObjData { live: true, entries: move entries }
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.json_objs.len())
+            st.json_objs.push(JsonObjData { live: true, entries: move entries })
+            n
+        }
+    }
+}
+
+/// Transfers ownership of every `IJsonValue*` in `entries` into the new `JsonObject`
+/// and returns its `IJsonObject*` (slot 0).
+priv fn create_json_object_with(
+    mut st: Winrt3State,
+    move entries: Map<str, u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_obj_data(mut st, move entries)
+    alloc_com_obj(
+        mut st,
+        .JsonObj,
+        did,
+        DLL_GRP_WEB,
+        false,
+        1u32,
+        [IFACE_JO, IFACE_JV, IFACE_JMAP, IFACE_ITERABLE, IFACE_STRINGABLE],
+    )
+}
+
+priv fn create_json_map_view(
+    mut st: Winrt3State,
+    move entries: Map<str, u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_json_obj_data(mut st, move entries)
+    alloc_com_obj(mut st, .JsonMapView, did, DLL_GRP_WEB, false, 1u32, [IFACE_JMV, IFACE_ITERABLE])
+}
+
+priv fn create_json_kvp(
+    mut st: Winrt3State,
+    key: str,
+    value_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if value_va != 0u64 { let _ = com_add_ref(mut st, value_va) }
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.json_kvps.len() {
+        if !st.json_kvps[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.json_kvps[i] = JsonKvpData { live: true, key: key.clone(), value_va }
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.json_kvps.len())
+            st.json_kvps.push(JsonKvpData { live: true, key: key.clone(), value_va })
+            n
+        }
+    }
+    alloc_com_obj(mut st, .JsonKvp, did, DLL_GRP_WEB, false, 1u32, [IFACE_JKVP])
+}
+
+/// Build an `IJsonValue*` (slot 1 for `JsonArr`/`JsonObj`) from parsed arena node `idx`.
+priv fn build_json_value(
+    mut st: Winrt3State,
+    arena: [JsonNode],
+    idx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let i = idx.to_u64()
+    let k = arena[i].kind
+    if k == JN_NULL { return create_json_null(mut st) }
+    if k == JN_BOOL { return create_json_bool(mut st, arena[i].bool_val) }
+    if k == JN_NUMBER { return create_json_num(mut st, arena[i].num_val) }
+    if k == JN_STRING { return create_json_str(mut st, arena[i].str_val.clone()) }
+    if k == JN_ARRAY {
+        let vals: Vec<u64> = Vec.with_capacity(arena[i].items.len())
+        for m in 0u64..arena[i].items.len() {
+            vals.push(build_json_value(mut st, arena, arena[i].items[m]))
+        }
+        let arr = create_json_array_with(mut st, move vals)
+        return if arr == 0u64 { 0u64 } else { arr + 8u64 }
+    }
+    let map: Map<str, u64> = Map.new()
+    for m in 0u64..arena[i].entries.len() {
+        let ek = arena[i].entries[m].0.clone()
+        let ev = build_json_value(mut st, arena, arena[i].entries[m].1)
+        if map.lookup(ek) is .Some(old) && old != 0u64 {
+            com_release(mut st, old)
+        }
+        map.insert(move ek, ev)
+    }
+    let obj = create_json_object_with(mut st, move map)
+    if obj == 0u64 { 0u64 } else { obj + 8u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal-or-external `IJsonValue` helpers (never route internal COM to host)
+// ---------------------------------------------------------------------------
+
+priv fn ijson_ext_slot1(
+    st: Winrt3State,
+    val_va: u64,
+    slot: u64,
+    arg0: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(raw) = com_invoke_slot(st, val_va, slot, arg0, 0u64) else { return E_FAIL }
+    low_u32(raw).cast_signed()
+}
+
+priv fn ijson_value_type(
+    mut st: Winrt3State,
+    val_va: u64,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(r) {
+        let slot = st.objs[r.obj_id.to_u64()]
+        match slot.kind {
+            .JsonVal => return .Ok(st.json_prims[slot.data_id.to_u64()].value_type)
+            .JsonArr => return .Ok(JSON_VALUE_ARRAY)
+            .JsonObj => return .Ok(JSON_VALUE_OBJECT)
+            _ => return .Err(E_NOINTERFACE)
+        }
+    }
+    let .Ok(scratch) = (try st.heap.alloc(0u32, 4u64)) else { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_i32(scratch, 0i32)
+    let hr = ijson_ext_slot1(st, val_va, 6u64, scratch)
+    let ty = (guest_rd_u32(scratch) ?? 0u32).cast_signed()
+    let _ = (try st.heap.free(scratch)).is_ok()
+    if hr < 0i32 { .Err(hr) } else { .Ok(ty) }
+}
+
+priv fn json_prim_stringify_str(st: Winrt3State, did: u32) -> str {
+    let i = did.to_u64()
+    let vt = st.json_prims[i].value_type
+    if vt == JSON_VALUE_NULL { return "null" }
+    if vt == JSON_VALUE_BOOLEAN {
+        return if st.json_prims[i].bool_val { "true" } else { "false" }
+    }
+    if vt == JSON_VALUE_NUMBER {
+        return format_json_number(st.json_prims[i].num_val)
+    }
+    let buf = std.bytes.Bytes.new()
+    escape_json_string(st.json_prims[i].str_val, mut buf)
+    (try buf.to_str()).ok() ?? "\"\""
+}
+
+priv fn ijson_stringify(
+    mut st: Winrt3State,
+    val_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if val_va == 0u64 { return .Ok("null") }
+    if resolve_this(st, val_va) is .Some(r) {
+        let slot = st.objs[r.obj_id.to_u64()]
+        match slot.kind {
+            .JsonVal => return .Ok(json_prim_stringify_str(st, slot.data_id))
+            .JsonArr => return json_arr_stringify_str(mut st, slot.data_id)
+            .JsonObj => return json_obj_stringify_str(mut st, slot.data_id)
+            _ => return .Err(E_NOINTERFACE)
+        }
+    }
+    let .Ok(scratch) = (try st.heap.alloc(0u32, 8u64)) else { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(scratch, 0u64)
+    let hr = ijson_ext_slot1(st, val_va, 7u64, scratch)
+    let hs = guest_rd_u64(scratch) ?? 0u64
+    let _ = (try st.heap.free(scratch)).is_ok()
+    if hr < 0i32 {
+        if hs != 0u64 { let _ = hstring_delete(mut st, hs) }
+        return .Err(hr)
+    }
+    let text = hstring_to_str(hs)
+    if hs != 0u64 { let _ = hstring_delete(mut st, hs) }
+    .Ok(text)
+}
+
+priv fn json_arr_stringify_str(
+    mut st: Winrt3State,
+    did: u32,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let snap = st.json_arrs[did.to_u64()].items.clone()
+    for p in snap {
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5Bu8)
+    let err_hr = S_OK
+    for i in 0u64..snap.len() {
+        if i > 0u64 { out.push_byte(0x2Cu8) }
+        match ijson_stringify(mut st, snap[i]) {
+            .Ok(part) => out.push_str(part)
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+    }
+    for p in snap {
+        if p != 0u64 { com_release(mut st, p) }
+    }
+    if err_hr < 0i32 { return .Err(err_hr) }
+    out.push_byte(0x5Du8)
+    .Ok((try out.to_str()).ok() ?? "[]")
+}
+
+priv fn json_obj_sorted_keys(st: Winrt3State, did: u32) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in st.json_objs[did.to_u64()].entries.keys_view() {
+        keys.push(k.clone())
+    }
+    sort_strings_asc(mut keys)
+    move keys
+}
+
+priv fn json_obj_stringify_str(
+    mut st: Winrt3State,
+    did: u32,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let keys = json_obj_sorted_keys(st, did)
+    let vals: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let p = st.json_objs[did.to_u64()].entries.lookup(k) ?? 0u64
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+        vals.push(p)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x7Bu8)
+    let err_hr = S_OK
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push_byte(0x2Cu8) }
+        escape_json_string(keys[i], mut out)
+        out.push_byte(0x3Au8)
+        match ijson_stringify(mut st, vals[i]) {
+            .Ok(part) => out.push_str(part)
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+    }
+    for p in vals {
+        if p != 0u64 { com_release(mut st, p) }
+    }
+    if err_hr < 0i32 { return .Err(err_hr) }
+    out.push_byte(0x7Du8)
+    .Ok((try out.to_str()).ok() ?? "{}")
+}
+
+priv fn json_val_stringify(mut st: Winrt3State, did: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_hstring_out(mut st, out, json_prim_stringify_str(st, did))
+}
+
+priv fn json_arr_stringify_out(mut st: Winrt3State, did: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    match json_arr_stringify_str(mut st, did) {
+        .Ok(s) => write_hstring_out(mut st, out, s)
+        .Err(hr) => hr
+    }
+}
+
+priv fn json_obj_stringify_out(mut st: Winrt3State, did: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    match json_obj_stringify_str(mut st, did) {
+        .Ok(s) => write_hstring_out(mut st, out, s)
+        .Err(hr) => hr
+    }
+}
+
+priv fn ijson_get_string(mut st: Winrt3State, val_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(_) {
+        return vt_jv_get_str(mut st, val_va, out)
+    }
+    ijson_ext_slot1(st, val_va, 8u64, out)
+}
+
+priv fn ijson_get_number(st: Winrt3State, val_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(_) {
+        return vt_jv_get_num(st, val_va, out)
+    }
+    ijson_ext_slot1(st, val_va, 9u64, out)
+}
+
+priv fn ijson_get_boolean(st: Winrt3State, val_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(_) {
+        return vt_jv_get_bool(st, val_va, out)
+    }
+    ijson_ext_slot1(st, val_va, 10u64, out)
+}
+
+priv fn ijson_get_array(mut st: Winrt3State, val_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(_) {
+        return vt_jv_get_arr(mut st, val_va, out)
+    }
+    ijson_ext_slot1(st, val_va, 11u64, out)
+}
+
+priv fn ijson_get_object(mut st: Winrt3State, val_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, val_va) is .Some(_) {
+        return vt_jv_get_obj(mut st, val_va, out)
+    }
+    ijson_ext_slot1(st, val_va, 12u64, out)
+}
+
+priv fn coerce_json_value(
+    mut st: Winrt3State,
+    raw_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if raw_va == 0u64 { return .Ok(create_json_null(mut st)) }
+    com_qi_external(mut st, raw_va, iid_ijson_value())
+}
+
+// ---------------------------------------------------------------------------
+// `IJsonValue` vtable methods (shared across `JsonVal`, `JsonArr`, `JsonObj`)
+// ---------------------------------------------------------------------------
+
+priv fn vt_jv_type(st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    let ty = match slot.kind {
+        .JsonVal => st.json_prims[slot.data_id.to_u64()].value_type
+        .JsonArr => JSON_VALUE_ARRAY
+        .JsonObj => JSON_VALUE_OBJECT
+        _ => return E_POINTER
+    }
+    let _ = guest_wr_i32(out, ty)
+    S_OK
+}
+
+priv fn vt_jv_get_str(mut st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .JsonVal { return E_ILLEGAL_METHOD_CALL }
+    let i = slot.data_id.to_u64()
+    if st.json_prims[i].value_type != JSON_VALUE_STRING { return E_ILLEGAL_METHOD_CALL }
+    let s = st.json_prims[i].str_val.clone()
+    write_hstring_out(mut st, out, s)
+}
+
+priv fn vt_jv_get_num(st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .JsonVal { return E_ILLEGAL_METHOD_CALL }
+    let i = slot.data_id.to_u64()
+    if st.json_prims[i].value_type != JSON_VALUE_NUMBER { return E_ILLEGAL_METHOD_CALL }
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_f64(out, st.json_prims[i].num_val)
+    S_OK
+}
+
+priv fn vt_jv_get_bool(st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .JsonVal { return E_ILLEGAL_METHOD_CALL }
+    let i = slot.data_id.to_u64()
+    if st.json_prims[i].value_type != JSON_VALUE_BOOLEAN { return E_ILLEGAL_METHOD_CALL }
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u8(out, if st.json_prims[i].bool_val { 1u8 } else { 0u8 })
+    S_OK
+}
+
+priv fn vt_jv_get_arr(mut st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind == .JsonArr {
+        let _ = obj_add_ref(mut st, r.obj_id)
+        let _ = guest_wr_u64(out, slot.base_va)
+        return S_OK
+    }
+    write_null_out(out)
+    E_ILLEGAL_METHOD_CALL
+}
+
+priv fn vt_jv_get_obj(mut st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind == .JsonObj {
+        let _ = obj_add_ref(mut st, r.obj_id)
+        let _ = guest_wr_u64(out, slot.base_va)
+        return S_OK
+    }
+    write_null_out(out)
+    E_ILLEGAL_METHOD_CALL
+}
+
+// ---------------------------------------------------------------------------
+// `IJsonArray` & `IVector<IJsonValue*>`
+// ---------------------------------------------------------------------------
+
+priv fn jarr_clone_item(mut st: Winrt3State, did: u32, index: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let i = did.to_u64()
+    if index.to_u64() >= st.json_arrs[i].items.len() { return .Err(E_BOUNDS) }
+    let p = st.json_arrs[i].items[index.to_u64()]
+    if p != 0u64 { let _ = com_add_ref(mut st, p) }
+    .Ok(p)
+}
+
+priv fn jarr_get_typed_at(
+    mut st: Winrt3State,
+    this_va: u64,
+    index: u32,
+    mode: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_INVALIDARG }
+    if mode <= 2u32 { write_null_out(out) }
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let item = match jarr_clone_item(mut st, did, index) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let hr = if item == 0u64 {
+        E_ILLEGAL_METHOD_CALL
+    } else if mode == 0u32 {
+        ijson_get_object(mut st, item, out)
+    } else if mode == 1u32 {
+        ijson_get_array(mut st, item, out)
+    } else if mode == 2u32 {
+        ijson_get_string(mut st, item, out)
+    } else if mode == 3u32 {
+        ijson_get_number(st, item, out)
+    } else {
+        ijson_get_boolean(st, item, out)
+    }
+    if item != 0u64 { com_release(mut st, item) }
+    hr
+}
+
+priv fn jvec_get_view(mut st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let snap = st.json_arrs[did.to_u64()].items.clone()
+    for p in snap {
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+    }
+    let _ = guest_wr_u64(out, create_obj_vector_view(mut st, VEC_KIND_JSON_VAL, move snap))
+    S_OK
+}
+
+priv fn jvec_set_at(mut st: Winrt3State, this_va: u64, index: u32, raw_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let item = match coerce_json_value(mut st, raw_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let i = did.to_u64()
+    if index.to_u64() >= st.json_arrs[i].items.len() {
+        com_release(mut st, item)
+        return E_BOUNDS
+    }
+    let old = st.json_arrs[i].items[index.to_u64()]
+    st.json_arrs[i].items[index.to_u64()] = item
+    if old != 0u64 { com_release(mut st, old) }
+    S_OK
+}
+
+priv fn jvec_insert_at(mut st: Winrt3State, this_va: u64, index: u32, raw_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let item = match coerce_json_value(mut st, raw_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let i = did.to_u64()
+    let idx = index.to_u64()
+    let len = st.json_arrs[i].items.len()
+    if idx > len {
+        com_release(mut st, item)
+        return E_BOUNDS
+    }
+    let next: Vec<u64> = Vec.with_capacity(len + 1u64)
+    for k in 0u64..idx { next.push(st.json_arrs[i].items[k]) }
+    next.push(item)
+    for k in idx..len { next.push(st.json_arrs[i].items[k]) }
+    st.json_arrs[i].items = move next
+    S_OK
+}
+
+priv fn jvec_remove_at(mut st: Winrt3State, this_va: u64, index: u32) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let i = did.to_u64()
+    let idx = index.to_u64()
+    let len = st.json_arrs[i].items.len()
+    if idx >= len { return E_BOUNDS }
+    let removed = st.json_arrs[i].items[idx]
+    let next: Vec<u64> = Vec.with_capacity(len - 1u64)
+    for k in 0u64..idx { next.push(st.json_arrs[i].items[k]) }
+    for k in (idx + 1u64)..len { next.push(st.json_arrs[i].items[k]) }
+    st.json_arrs[i].items = move next
+    if removed != 0u64 { com_release(mut st, removed) }
+    S_OK
+}
+
+priv fn jvec_append(mut st: Winrt3State, this_va: u64, raw_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let item = match coerce_json_value(mut st, raw_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    st.json_arrs[did.to_u64()].items.push(item)
+    S_OK
+}
+
+priv fn jvec_remove_end(mut st: Winrt3State, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let i = did.to_u64()
+    let .Ok(old) = try st.json_arrs[i].items.pop() else { return E_BOUNDS }
+    if old != 0u64 { com_release(mut st, old) }
+    S_OK
+}
+
+priv fn jvec_clear(mut st: Winrt3State, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let i = did.to_u64()
+    let old = st.json_arrs[i].items.clone()
+    st.json_arrs[i].items.clear()
+    for p in old {
+        if p != 0u64 { com_release(mut st, p) }
+    }
+    S_OK
+}
+
+priv fn jvec_get_many(
+    mut st: Winrt3State,
+    this_va: u64,
+    start: u32,
+    cap: u32,
+    items_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 || (cap != 0u32 && items_va == 0u64) { return E_POINTER }
+    let _ = guest_wr_u32(out, 0u32)
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let i = did.to_u64()
+    let s64 = start.to_u64()
+    let len = st.json_arrs[i].items.len()
+    if s64 >= len || cap == 0u32 { return S_OK }
+    let cnt = min64(len - s64, cap.to_u64())
+    for k in 0u64..cnt {
+        let p = st.json_arrs[i].items[s64 + k]
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+        let _ = guest_wr_u64(items_va + k * 8u64, p)
+    }
+    let _ = guest_wr_u32(out, low_u32(cnt))
+    S_OK
+}
+
+priv fn jvec_replace_all(
+    mut st: Winrt3State,
+    this_va: u64,
+    count: u32,
+    items_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if count > 0u32 && items_va == 0u64 { return E_INVALIDARG }
+    let .Some(did) = resolve_kind(st, this_va, .JsonArr) else { return E_POINTER }
+    let next: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for k in 0u64..count.to_u64() {
+        let raw = guest_rd_u64(items_va + k * 8u64) ?? 0u64
+        match coerce_json_value(mut st, raw) {
+            .Ok(v) => next.push(v)
+            .Err(hr) => {
+                for x in next {
+                    if x != 0u64 { com_release(mut st, x) }
+                }
+                return hr
+            }
+        }
+    }
+    let i = did.to_u64()
+    let old = st.json_arrs[i].items.clone()
+    st.json_arrs[i].items = move next
+    for p in old {
+        if p != 0u64 { com_release(mut st, p) }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IJsonObject`, `IMap`, `IMapView`, `IIterator`, `IKeyValuePair`
+// ---------------------------------------------------------------------------
+
+priv fn jobj_get_named(
+    mut st: Winrt3State,
+    this_va: u64,
+    name_hs: u64,
+    expected_ty: i32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    if expected_ty < 0i32 || expected_ty == JSON_VALUE_OBJECT || expected_ty == JSON_VALUE_ARRAY || expected_ty == JSON_VALUE_STRING {
+        write_null_out(out)
+    }
+    let .Some(did) = resolve_kind(st, this_va, .JsonObj) else { return E_POINTER }
+    let k = hstring_to_str(name_hs)
+    let .Some(raw_p) = st.json_objs[did.to_u64()].entries.lookup(k) else {
+        return WEB_E_JSON_VALUE_NOT_FOUND
+    }
+    if raw_p != 0u64 { let _ = com_add_ref(mut st, raw_p) }
+    if expected_ty < 0i32 {
+        let _ = guest_wr_u64(out, raw_p)
+        return S_OK
+    }
+    let ty = match ijson_value_type(mut st, raw_p) {
+        .Ok(t) => t
+        .Err(hr) => {
+            if raw_p != 0u64 { com_release(mut st, raw_p) }
+            return hr
+        }
+    }
+    let hr = if ty != expected_ty {
+        E_ILLEGAL_METHOD_CALL
+    } else if expected_ty == JSON_VALUE_OBJECT {
+        ijson_get_object(mut st, raw_p, out)
+    } else if expected_ty == JSON_VALUE_ARRAY {
+        ijson_get_array(mut st, raw_p, out)
+    } else if expected_ty == JSON_VALUE_STRING {
+        ijson_get_string(mut st, raw_p, out)
+    } else if expected_ty == JSON_VALUE_NUMBER {
+        ijson_get_number(st, raw_p, out)
+    } else {
+        ijson_get_boolean(st, raw_p, out)
+    }
+    if raw_p != 0u64 { com_release(mut st, raw_p) }
+    hr
+}
+
+priv fn jobj_insert_inner(
+    mut st: Winrt3State,
+    did: u32,
+    key_hs: u64,
+    raw_va: u64,
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let k = hstring_to_str(key_hs)
+    let item = match coerce_json_value(mut st, raw_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let i = did.to_u64()
+    let prev = st.json_objs[i].entries.lookup(k)
+    st.json_objs[i].entries.insert(move k, item)
+    match prev {
+        .Some(old) => {
+            if old != 0u64 { com_release(mut st, old) }
+            .Ok(true)
+        }
+        .None => .Ok(false)
+    }
+}
+
+priv fn jmap_resolve_did(st: Winrt3State, this_va: u64) -> Option<u32> {
+    let .Some(r) = resolve_this(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind == .JsonObj || slot.kind == .JsonMapView { .Some(slot.data_id) } else { .None }
+}
+
+priv fn jmap_lookup(mut st: Winrt3State, this_va: u64, key_hs: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let .Some(did) = jmap_resolve_did(st, this_va) else { return E_POINTER }
+    let k = hstring_to_str(key_hs)
+    let .Some(p) = st.json_objs[did.to_u64()].entries.lookup(k) else { return E_BOUNDS }
+    if p != 0u64 { let _ = com_add_ref(mut st, p) }
+    let _ = guest_wr_u64(out, p)
+    S_OK
+}
+
+priv fn jmap_get_view(mut st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .JsonObj) else { return E_POINTER }
+    let keys = json_obj_sorted_keys(st, did)
+    let snap: Map<str, u64> = Map.new()
+    for k in keys {
+        let p = st.json_objs[did.to_u64()].entries.lookup(k) ?? 0u64
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+        snap.insert(k.clone(), p)
+    }
+    let _ = guest_wr_u64(out, create_json_map_view(mut st, move snap))
+    S_OK
+}
+
+priv fn json_map_first(mut st: Winrt3State, did: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let keys = json_obj_sorted_keys(st, did)
+    let entries: Vec<(str, u64)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let p = st.json_objs[did.to_u64()].entries.lookup(k) ?? 0u64
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+        entries.push((k.clone(), p))
+    }
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.json_map_iters.len() {
+        if !st.json_map_iters[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let id = match free_idx {
+        .Some(i) => {
+            st.json_map_iters[i] = JsonMapIterData { live: true, entries: move entries, index: 0u32 }
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.json_map_iters.len())
+            st.json_map_iters.push(JsonMapIterData { live: true, entries: move entries, index: 0u32 })
+            n
+        }
+    }
+    let _ = guest_wr_u64(out, alloc_com_obj(mut st, .JsonMapIter, id, DLL_GRP_WEB, false, 1u32, [IFACE_ITERATOR]))
+    S_OK
+}
+
+priv fn json_map_iter_current(mut st: Winrt3State, did: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let i = did.to_u64()
+    let idx = st.json_map_iters[i].index.to_u64()
+    if idx >= st.json_map_iters[i].entries.len() { return E_BOUNDS }
+    let k = st.json_map_iters[i].entries[idx].0.clone()
+    let v = st.json_map_iters[i].entries[idx].1
+    let _ = guest_wr_u64(out, create_json_kvp(mut st, k, v))
+    S_OK
+}
+
+priv fn json_map_iter_get_many(
+    mut st: Winrt3State,
+    did: u32,
+    cap: u32,
+    items_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let _ = guest_wr_u32(out, 0u32)
+    let i = did.to_u64()
+    let cur = st.json_map_iters[i].index.to_u64()
+    let len = st.json_map_iters[i].entries.len()
+    if cur >= len || cap == 0u32 { return S_OK }
+    if items_va == 0u64 { return E_POINTER }
+    let cnt = min64(len - cur, cap.to_u64())
+    for k in 0u64..cnt {
+        let ek = st.json_map_iters[i].entries[cur + k].0.clone()
+        let ev = st.json_map_iters[i].entries[cur + k].1
+        let _ = guest_wr_u64(items_va + k * 8u64, create_json_kvp(mut st, ek, ev))
+    }
+    st.json_map_iters[i].index = low_u32(cur + cnt)
+    let _ = guest_wr_u32(out, low_u32(cnt))
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Static parse/create helpers & activation factory
+// ---------------------------------------------------------------------------
+
+priv fn json_parse_kind(
+    mut st: Winrt3State,
+    input_hs: u64,
+    req_kind: u8,
+    try_mode: bool,
+    out_val: u64,
+    out_ok: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out_val == 0u64 || (try_mode && out_ok == 0u64) { return E_POINTER }
+    write_null_out(out_val)
+    if try_mode { let _ = guest_wr_u8(out_ok, 0u8) }
+    if input_hs == 0u64 {
+        return if try_mode { S_OK } else { WEB_E_INVALID_JSON_STRING }
+    }
+    let text = hstring_to_str(input_hs)
+    let parsed = parse_json_root(text)
+    let (arena, root) = match parsed {
+        .Ok(v) => v
+        .Err(hr) => return if try_mode { S_OK } else { hr }
+    }
+    let rk = arena[root.to_u64()].kind
+    if req_kind != 0xFFu8 && rk != req_kind {
+        return if try_mode { S_OK } else { WEB_E_INVALID_JSON_STRING }
+    }
+    let ptr = if req_kind == JN_ARRAY {
+        let vals: Vec<u64> = []
+        for m in 0u64..arena[root.to_u64()].items.len() {
+            vals.push(build_json_value(mut st, arena.view_of(), arena[root.to_u64()].items[m]))
+        }
+        create_json_array_with(mut st, move vals)
+    } else if req_kind == JN_OBJECT {
+        let map: Map<str, u64> = Map.new()
+        for m in 0u64..arena[root.to_u64()].entries.len() {
+            let ek = arena[root.to_u64()].entries[m].0.clone()
+            let ev = build_json_value(mut st, arena.view_of(), arena[root.to_u64()].entries[m].1)
+            if map.lookup(ek) is .Some(old) && old != 0u64 {
+                com_release(mut st, old)
+            }
+            map.insert(move ek, ev)
+        }
+        create_json_object_with(mut st, move map)
+    } else {
+        build_json_value(mut st, arena.view_of(), root)
+    }
+    let _ = guest_wr_u64(out_val, ptr)
+    if try_mode { let _ = guest_wr_u8(out_ok, 1u8) }
+    S_OK
+}
+
+priv fn web_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match class_name {
+        "Windows.Data.Json.JsonValue" => {
+            let f = alloc_com_obj(mut st, .JsonValFac, 0u32, DLL_GRP_WEB, false, 1u32, [IFACE_ACT_FAC, IFACE_JVS, IFACE_JVS2])
+            .Some(qi_fresh_out(mut st, f, iid, out))
+        }
+        "Windows.Data.Json.JsonArray" => {
+            let f = alloc_com_obj(mut st, .JsonArrFac, 0u32, DLL_GRP_WEB, false, 1u32, [IFACE_ACT_FAC, IFACE_JAS])
+            .Some(qi_fresh_out(mut st, f, iid, out))
+        }
+        "Windows.Data.Json.JsonObject" => {
+            let f = alloc_com_obj(mut st, .JsonObjFac, 0u32, DLL_GRP_WEB, false, 1u32, [IFACE_ACT_FAC, IFACE_JOS])
+            .Some(qi_fresh_out(mut st, f, iid, out))
+        }
+        _ => .None
+    }
+}
+
+priv fn web_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    if class_id == 0u64 { return E_INVALIDARG }
+    web_try_factory(mut st, hstring_to_str(class_id), iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}

@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/threadpoolwinrt.rs
+// (adapted from Wine 11.23 dlls/threadpoolwinrt/).
+// Copyright the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `threadpoolwinrt.dll`: `Windows.System.Threading.ThreadPool`
+/// (`IThreadPoolStatics`: `RunAsync`, `RunWithPriorityAsync`,
+/// `RunWithPriorityAndOptionsAsync`) and `IAsyncAction` + `IAsyncInfo`.
+/// Worker-thread spawning delegates to `Winrt3Host.spawn_async_action`
+/// (fail-closed `E_NOTIMPL` when `.Unavailable`, `E_OUTOFMEMORY` on spawn failure).
+namespace win32_t3_winrt_3
+
+priv const RC_THREAD_POOL: str = "Windows.System.Threading.ThreadPool"
+
+priv fn act_put_completed(
+    mut st: Winrt3State,
+    did: u32,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let i = did.to_u64()
+    if handler_va != 0u64 { let _ = com_add_ref(mut st, handler_va) }
+    let status = st.async_actions[i].status
+    if status == ASYNC_STATUS_CLOSED {
+        if handler_va != 0u64 { com_release(mut st, handler_va) }
+        return E_ILLEGAL_METHOD_CALL
+    }
+    if st.async_actions[i].completed_set {
+        if handler_va != 0u64 { com_release(mut st, handler_va) }
+        return E_ILLEGAL_DELEGATE_ASSIGNMENT
+    }
+    st.async_actions[i].completed_set = true
+    if handler_va != 0u64 {
+        st.async_actions[i].completed_handler_va = handler_va
+        if status != ASYNC_STATUS_STARTED {
+            st.async_actions[i].completed_invoked = true
+            let action_va = st.async_actions[i].action_iface_va
+            let _ = com_add_ref(mut st, handler_va)
+            let _ = com_invoke_slot(st, handler_va, 3u64, action_va, status.cast_unsigned().to_u64())
+            com_release(mut st, handler_va)
+        }
+    }
+    S_OK
+}
+
+priv fn act_get_completed(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let i = did.to_u64()
+    if st.async_actions[i].status == ASYNC_STATUS_CLOSED { return E_ILLEGAL_METHOD_CALL }
+    let h = st.async_actions[i].completed_handler_va
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        let _ = guest_wr_u64(out, h)
+    }
+    S_OK
+}
+
+priv fn act_get_results(st: Winrt3State, did: u32) -> i32 {
+    let i = did.to_u64()
+    let status = st.async_actions[i].status
+    if status == ASYNC_STATUS_COMPLETED { return S_OK }
+    if status == ASYNC_STATUS_ERROR { return st.async_actions[i].error_code }
+    if status == ASYNC_STATUS_CANCELED { return HRESULT_ERROR_CANCELLED }
+    E_ILLEGAL_METHOD_CALL
+}
+
+priv fn spawn_async_action(
+    mut st: Winrt3State,
+    work_handler_va: u64,
+    priority: i32,
+    options: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    if work_handler_va == 0u64 { return E_INVALIDARG }
+
+    let id = next_async_id(mut st)
+    let rec = AsyncActionData {
+        live: true
+        id
+        action_iface_va: 0u64
+        work_handler_va: 0u64
+        status: ASYNC_STATUS_STARTED
+        error_code: S_OK
+        completed_set: false
+        completed_handler_va: 0u64
+        completed_invoked: false
+    }
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.async_actions.len() {
+        if !st.async_actions[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.async_actions[i] = rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.async_actions.len())
+            st.async_actions.push(rec)
+            n
+        }
+    }
+    // Refcount starts at 2: one for caller, one for background worker completion.
+    let va = alloc_com_obj(mut st, .AsyncAction, did, DLL_GRP_STATIC, false, 2u32, [IFACE_ASYNC_OP, IFACE_ASYNC_INFO])
+    if va == 0u64 {
+        st.async_actions[did.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, work_handler_va)
+    st.async_actions[did.to_u64()].action_iface_va = va
+    st.async_actions[did.to_u64()].work_handler_va = work_handler_va
+
+    match Winrt3Host.spawn_async_action(id, va, work_handler_va, priority, options) {
+        .Some(true) => {
+            let _ = guest_wr_u64(out, va)
+            S_OK
+        }
+        .Some(false) => {
+            com_release(mut st, va)
+            com_release(mut st, va)
+            E_OUTOFMEMORY
+        }
+        .None => {
+            com_release(mut st, va)
+            com_release(mut st, va)
+            E_NOTIMPL
+        }
+    }
+}
+
+/// Complete a previously spawned `IAsyncAction` (`action_id`) from the host worker,
+/// transitioning `Started` -> `Completed`/`Error`, releasing `work_handler_va`,
+/// invoking any registered completion handler once, and dropping the worker's ref.
+pub fn complete_async_action(
+    mut st: Winrt3State,
+    action_id: u32,
+    hr: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return false }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.async_actions.len() {
+        if st.async_actions[i].live && st.async_actions[i].id == action_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = found_idx else { return false }
+    let work_h = st.async_actions[i].work_handler_va
+    st.async_actions[i].work_handler_va = 0u64
+    let action_va = st.async_actions[i].action_iface_va
+    if work_h != 0u64 { com_release(mut st, work_h) }
+    if st.async_actions[i].status == ASYNC_STATUS_STARTED {
+        if hr < 0i32 {
+            st.async_actions[i].status = ASYNC_STATUS_ERROR
+            st.async_actions[i].error_code = hr
+        } else {
+            st.async_actions[i].status = ASYNC_STATUS_COMPLETED
+        }
+    }
+    let cb = if !st.async_actions[i].completed_invoked && st.async_actions[i].completed_handler_va != 0u64 {
+        st.async_actions[i].completed_invoked = true
+        st.async_actions[i].completed_handler_va
+    } else {
+        0u64
+    }
+    let final_status = st.async_actions[i].status.cast_unsigned().to_u64()
+    if cb != 0u64 {
+        let _ = com_add_ref(mut st, cb)
+        let _ = com_invoke_slot(st, cb, 3u64, action_va, final_status)
+        com_release(mut st, cb)
+    }
+    if action_va != 0u64 { com_release(mut st, action_va) }
+    true
+}
+
+priv fn tp_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if class_name == RC_THREAD_POOL {
+        let fac = get_or_create_singleton(mut st, SF_THREADPOOL, .ThreadPoolFac, [IFACE_ACT_FAC, IFACE_TP_STATICS])
+        .Some(qi_singleton_out(mut st, fac, iid, out))
+    } else {
+        .None
+    }
+}
+
+priv fn tp_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    tp_try_factory(mut st, name, iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn dll_get_class_object_none(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out)
+    CLASS_E_CLASSNOTAVAILABLE
+}

@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_networking.rs
+// (Ported from Wine 11.23 dlls/windows.networking/) and
+// crates/win32-rt/src/misc/windows_networking/retail.rs
+// (Microsoft x64 Windows.Networking.dll ordinal #1 factual ABI).
+// Copyright the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `windows_networking.dll`: core DLL exports plus ordinal `#1`
+/// (`make_stream_socket_with_socket_handle`) wrapping a connected loopback
+/// IPv4/IPv6 TCP WinSock handle in `StreamSocket`, `StreamSocketControl`,
+/// `StreamSocketInformation`, `IInputStream`, `IOutputStream`, and completed
+/// `IAsyncOperation` / `IAsyncOperationWithProgress` objects.
+namespace win32_t3_winrt_3
+
+priv fn net_dll_get_activation_factory(
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    let host = Winrt3Host.hostname_get_activation_factory(name, iid_iactivation_factory())
+    if host.handled {
+        if host.hr >= 0i32 {
+            let _ = guest_wr_u64(out, host.value)
+        }
+        return host.hr
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn net_set_socket_media_streaming_mode(mut st: Winrt3State, value: i32) -> i32 {
+    st.socket_media_streaming = value != WIN32_FALSE
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Shared `SocketCoreData` refcounting and lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn add_ref_socket_core(mut st: Winrt3State, core_id: u32) {
+    let i = core_id.to_u64()
+    if i < st.socket_cores.len() && st.socket_cores[i].live {
+        if st.socket_cores[i].refs < std.u32.MAX {
+            st.socket_cores[i].refs += 1u32
+        }
+    }
+}
+
+priv fn close_socket_core(mut st: Winrt3State, core_id: u32) needs { Winrt3Host } {
+    let i = core_id.to_u64()
+    if i >= st.socket_cores.len() || !st.socket_cores[i].live { return }
+    st.socket_cores[i].closed = true
+    let s = st.socket_cores[i].socket
+    if s != INVALID_SOCKET_HANDLE {
+        st.socket_cores[i].socket = INVALID_SOCKET_HANDLE
+        let _ = Winrt3Host.ws2_closesocket(s)
+    }
+}
+
+priv fn release_socket_core(
+    mut st: Winrt3State,
+    core_id: u32,
+    mut to_release: Vec<u64>,
+) needs { Winrt3Host } {
+    let i = core_id.to_u64()
+    if i >= st.socket_cores.len() || !st.socket_cores[i].live { return }
+    if st.socket_cores[i].refs > 1u32 {
+        st.socket_cores[i].refs -= 1u32
+        return
+    }
+    close_socket_core(mut st, core_id)
+    st.socket_cores[i].live = false
+    st.socket_cores[i].refs = 0u32
+    let la = st.socket_cores[i].local_address_va
+    let ra = st.socket_cores[i].remote_address_va
+    let rh = st.socket_cores[i].remote_host_name_va
+    st.socket_cores[i].local_address_va = 0u64
+    st.socket_cores[i].remote_address_va = 0u64
+    st.socket_cores[i].remote_host_name_va = 0u64
+    st.socket_cores[i].session_key.clear()
+    if la != 0u64 { to_release.push(la) }
+    if ra != 0u64 { to_release.push(ra) }
+    if rh != 0u64 { to_release.push(rh) }
+}
+
+priv fn socket_core_current(st: Winrt3State, core_id: u32) -> Option<u64> {
+    let i = core_id.to_u64()
+    if i >= st.socket_cores.len() || !st.socket_cores[i].live { return .None }
+    if st.socket_cores[i].closed { return .None }
+    let s = st.socket_cores[i].socket
+    if s == INVALID_SOCKET_HANDLE { .None } else { .Some(s) }
+}
+
+priv fn socket_core_is_closed(st: Winrt3State, core_id: u32) -> bool {
+    let i = core_id.to_u64()
+    if i >= st.socket_cores.len() || !st.socket_cores[i].live { return true }
+    st.socket_cores[i].closed
+}
+
+// ---------------------------------------------------------------------------
+// `SocketAsyncOp` (`IAsyncOperation` / `IAsyncOperationWithProgress` + `IAsyncInfo`)
+// ---------------------------------------------------------------------------
+
+priv fn create_socket_async_op(
+    mut st: Winrt3State,
+    op_iid: Guid,
+    with_progress: bool,
+    hr: i32,
+    payload: SocketAsyncPayload,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = next_async_id(mut st)
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.socket_asyncs.len() {
+        if !st.socket_asyncs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let rec = SocketAsyncData {
+        live: true
+        op_iid
+        id
+        hr
+        payload
+        completed_va: 0u64
+        progress_va: 0u64
+        closed: false
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.socket_asyncs[i] = rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.socket_asyncs.len())
+            st.socket_asyncs.push(rec)
+            n
+        }
+    }
+    let primary = if with_progress { IFACE_ASYNC_OP_PROG } else { IFACE_ASYNC_OP }
+    alloc_com_obj(mut st, .SocketAsyncOp, did, DLL_GRP_STATIC, false, 1u32, [primary, IFACE_ASYNC_INFO])
+}
+
+priv fn retain_validated_handler(
+    mut st: Winrt3State,
+    handler_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if handler_va == 0u64 { return .Ok(0u64) }
+    if validated_com_method(handler_va, 1u64) is .Err(hr) { return .Err(hr) }
+    if validated_com_method(handler_va, 2u64) is .Err(hr) { return .Err(hr) }
+    if validated_com_method(handler_va, 3u64) is .Err(hr) { return .Err(hr) }
+    if !com_add_ref(mut st, handler_va) { return .Err(E_POINTER) }
+    .Ok(handler_va)
+}
+
+priv fn write_retained_com_out(
+    mut st: Winrt3State,
+    ptr_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let zhr = checked_write_null_out(out)
+    if zhr < 0i32 { return zhr }
+    if ptr_va != 0u64 {
+        if !com_add_ref(mut st, ptr_va) { return E_POINTER }
+        let whr = checked_write_u64(out, ptr_va)
+        if whr < 0i32 {
+            com_release(mut st, ptr_va)
+            return whr
+        }
+    }
+    S_OK
+}
+
+priv fn sock_ao_put_progress(
+    mut st: Winrt3State,
+    did: u32,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let retained = match retain_validated_handler(mut st, handler_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let i = did.to_u64()
+    let prev = st.socket_asyncs[i].progress_va
+    st.socket_asyncs[i].progress_va = retained
+    if prev != 0u64 { com_release(mut st, prev) }
+    S_OK
+}
+
+priv fn sock_ao_get_progress(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let h = st.socket_asyncs[did.to_u64()].progress_va
+    write_retained_com_out(mut st, h, out)
+}
+
+priv fn sock_ao_put_completed(
+    mut st: Winrt3State,
+    obj_id: u32,
+    base_va: u64,
+    did: u32,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let retained = match retain_validated_handler(mut st, handler_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let i = did.to_u64()
+    let prev = st.socket_asyncs[i].completed_va
+    st.socket_asyncs[i].completed_va = retained
+    if prev != 0u64 { com_release(mut st, prev) }
+    if retained != 0u64 {
+        let _ = obj_add_ref(mut st, obj_id)
+        let _ = com_add_ref(mut st, retained)
+        let status = if st.socket_asyncs[i].hr >= 0i32 {
+            ASYNC_STATUS_COMPLETED.cast_unsigned().to_u64()
+        } else {
+            ASYNC_STATUS_ERROR.cast_unsigned().to_u64()
+        }
+        if validated_com_method(retained, 3u64) is .Ok(invoke) {
+            let _ = Winrt3Host.call_guest4(invoke, retained, base_va, status, 0u64)
+        }
+        com_release(mut st, retained)
+        let _ = obj_release(mut st, obj_id)
+    }
+    S_OK
+}
+
+priv fn sock_ao_get_completed(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let h = st.socket_asyncs[did.to_u64()].completed_va
+    write_retained_com_out(mut st, h, out)
+}
+
+priv fn sock_ao_get_results(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let i = did.to_u64()
+    let payload = st.socket_asyncs[i].payload
+    let needed = match payload {
+        .Bool(_) => 1u64
+        .U32(_) => 4u64
+        .Buffer(_) => 8u64
+    }
+    if out == 0u64 || !is_accessible(out, needed, true) { return E_POINTER }
+    if st.socket_asyncs[i].closed { return RO_E_CLOSED }
+    let op_hr = st.socket_asyncs[i].hr
+    if op_hr < 0i32 { return op_hr }
+    match payload {
+        .Bool(b) => checked_write_u8(out, b)
+        .U32(v) => checked_write_u32(out, v)
+        .Buffer(p) => {
+            if p != 0u64 {
+                let ar = Winrt3Host.storage_buffer_add_ref(p)
+                if !ar.handled { return E_NOTIMPL }
+                if ar.hr < 0i32 { return ar.hr }
+            }
+            let whr = checked_write_u64(out, p)
+            if whr < 0i32 && p != 0u64 { com_release(mut st, p) }
+            whr
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `StreamSocketControl`, `StreamSocketInformation`, `InputStream`, `OutputStream`
+// ---------------------------------------------------------------------------
+
+priv fn ssc_get_u8(st: Winrt3State, this_va: u64, field: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocketCtrl) else { return E_POINTER }
+    let i = cid.to_u64()
+    let v = match field {
+        0u32 => if st.socket_cores[i].no_delay { 1u8 } else { 0u8 }
+        1u32 => if st.socket_cores[i].keep_alive { 1u8 } else { 0u8 }
+        _ => st.socket_cores[i].outbound_unicast_hop_limit
+    }
+    checked_write_u8(out, v)
+}
+
+priv fn ssc_put_readonly(st: Winrt3State, this_va: u64) -> i32 {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocketCtrl) else { return E_POINTER }
+    if socket_core_is_closed(st, cid) { RO_E_CLOSED } else { E_ILLEGAL_METHOD_CALL }
+}
+
+priv fn ssi_get_addr(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
+    let i = cid.to_u64()
+    let p = match which {
+        0u32 => st.socket_cores[i].local_address_va
+        1u32 => st.socket_cores[i].remote_host_name_va
+        _ => st.socket_cores[i].remote_address_va
+    }
+    write_retained_com_out(mut st, p, out)
+}
+
+priv fn ssi_get_str(mut st: Winrt3State, this_va: u64, which: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
+    let i = cid.to_u64()
+    let s = match which {
+        0u32 => st.socket_cores[i].local_port.clone()
+        1u32 => st.socket_cores[i].remote_service_name.clone()
+        _ => st.socket_cores[i].remote_port.clone()
+    }
+    write_hstring_out(mut st, out, s)
+}
+
+priv fn ssi_get_session_key(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocketInfo) else { return E_POINTER }
+    let zhr = checked_write_null_out(out)
+    if zhr < 0i32 { return zhr }
+    let key = st.socket_cores[cid.to_u64()].session_key.clone()
+    if key.is_empty() { return S_OK }
+    let res = Winrt3Host.storage_create_buffer(key.view_of())
+    if !res.handled { return E_NOTIMPL }
+    if res.hr < 0i32 { return res.hr }
+    let whr = checked_write_u64(out, res.value)
+    if whr < 0i32 && res.value != 0u64 { com_release(mut st, res.value) }
+    whr
+}
+
+priv fn sin_read_async(
+    mut st: Winrt3State,
+    this_va: u64,
+    buf_va: u64,
+    count: u32,
+    options: u32,
+    op_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .SocketInputStream) else { return E_POINTER }
+    let zhr = checked_write_null_out(op_out)
+    if zhr < 0i32 { return zhr }
+    if (options & (0xFFFF_FFFFu32 ^ INPUT_STREAM_OPTIONS_VALID_MASK)) != 0u32 {
+        return E_INVALIDARG
+    }
+    let .Some(sock) = socket_core_current(st, cid) else { return RO_E_CLOSED }
+    let info = Winrt3Host.storage_buffer_info(buf_va)
+    if !info.handled { return E_NOTIMPL }
+    if info.hr < 0i32 { return info.hr }
+    let target = count.to_u64()
+    if target > MAX_STREAM_IO_BYTES || count > info.capacity { return E_INVALIDARG }
+
+    if target == 0u64 {
+        let wr = Winrt3Host.storage_buffer_write(buf_va, [], 0u32)
+        if !wr.handled { return E_NOTIMPL }
+        if wr.hr < 0i32 { return wr.hr }
+        let ar = Winrt3Host.storage_buffer_add_ref(buf_va)
+        if !ar.handled { return E_NOTIMPL }
+        if ar.hr < 0i32 { return ar.hr }
+        let op = create_socket_async_op(
+            mut st,
+            iid_iasync_op_prog_buf_u32(),
+            true,
+            S_OK,
+            .Buffer(buf_va),
+        )
+        let whr = checked_write_u64(op_out, op)
+        if whr < 0i32 { com_release(mut st, op) }
+        return whr
+    }
+
+    let partial = (options & INPUT_STREAM_OPTIONS_PARTIAL) != 0u32
+    let accum = std.bytes.Bytes.new()
+    let read_hr = S_OK
+    while accum.len() < target {
+        let rem = target - accum.len()
+        let chunk = Winrt3Host.ws2_try_recv_nonblocking(sock, rem)
+        if !chunk.handled {
+            if accum.len() == 0u64 { read_hr = HRESULT_ERROR_NOT_SUPPORTED }
+            break
+        }
+        if chunk.wsa_err != 0i32 {
+            if accum.len() == 0u64 { read_hr = hresult_from_win32_i32(chunk.wsa_err) }
+            break
+        }
+        if chunk.bytes.is_empty() { break }
+        let take = min64(chunk.bytes.len(), rem)
+        for k in 0u64..take { accum.push_byte(chunk.bytes[k]) }
+        if partial { break }
+    }
+
+    if read_hr < 0i32 {
+        let op = create_socket_async_op(
+            mut st,
+            iid_iasync_op_prog_buf_u32(),
+            true,
+            read_hr,
+            .Buffer(0u64),
+        )
+        let whr = checked_write_u64(op_out, op)
+        if whr < 0i32 { com_release(mut st, op) }
+        return whr
+    }
+
+    let total_u32 = low_u32(accum.len())
+    let wr = Winrt3Host.storage_buffer_write(buf_va, accum.view_of(), total_u32)
+    if !wr.handled { return E_NOTIMPL }
+    if wr.hr < 0i32 { return wr.hr }
+    let ar = Winrt3Host.storage_buffer_add_ref(buf_va)
+    if !ar.handled { return E_NOTIMPL }
+    if ar.hr < 0i32 { return ar.hr }
+    let op = create_socket_async_op(
+        mut st,
+        iid_iasync_op_prog_buf_u32(),
+        true,
+        S_OK,
+        .Buffer(buf_va),
+    )
+    let whr = checked_write_u64(op_out, op)
+    if whr < 0i32 { com_release(mut st, op) }
+    whr
+}
+
+priv fn sout_write_async(
+    mut st: Winrt3State,
+    this_va: u64,
+    buf_va: u64,
+    op_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .SocketOutputStream) else { return E_POINTER }
+    let zhr = checked_write_null_out(op_out)
+    if zhr < 0i32 { return zhr }
+    let .Some(sock) = socket_core_current(st, cid) else { return RO_E_CLOSED }
+    let rd = Winrt3Host.storage_buffer_read(buf_va, MAX_STREAM_IO_BYTES)
+    if !rd.handled { return E_NOTIMPL }
+    if rd.hr < 0i32 { return rd.hr }
+    if rd.bytes.len() > MAX_STREAM_IO_BYTES { return E_INVALIDARG }
+
+    let total_len = rd.bytes.len()
+    let sent: u64 = 0u64
+    let send_hr = S_OK
+    while sent < total_len {
+        let slice = rd.bytes.slice(sent, total_len)
+        let res = Winrt3Host.ws2_try_send_nonblocking(sock, slice.view_of())
+        if !res.handled {
+            if sent == 0u64 { send_hr = HRESULT_ERROR_NOT_SUPPORTED }
+            break
+        }
+        if res.wsa_err != 0i32 {
+            if sent == 0u64 { send_hr = hresult_from_win32_i32(res.wsa_err) }
+            break
+        }
+        let n = res.count.to_u64()
+        if n == 0u64 {
+            if sent == 0u64 { send_hr = hresult_from_win32_i32(WSAEWOULDBLOCK) }
+            break
+        }
+        sent += min64(n, total_len - sent)
+    }
+
+    let op = create_socket_async_op(
+        mut st,
+        iid_iasync_op_prog_u32_u32(),
+        true,
+        send_hr,
+        .U32(low_u32(sent)),
+    )
+    let whr = checked_write_u64(op_out, op)
+    if whr < 0i32 { com_release(mut st, op) }
+    whr
+}
+
+priv fn sout_flush_async(
+    mut st: Winrt3State,
+    this_va: u64,
+    op_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .SocketOutputStream) else { return E_POINTER }
+    let zhr = checked_write_null_out(op_out)
+    if zhr < 0i32 { return zhr }
+    if socket_core_is_closed(st, cid) { return RO_E_CLOSED }
+    let op = create_socket_async_op(mut st, iid_iasync_op_bool(), false, S_OK, .Bool(1u8))
+    let whr = checked_write_u64(op_out, op)
+    if whr < 0i32 { com_release(mut st, op) }
+    whr
+}
+
+priv fn ss_get_sub_obj(
+    mut st: Winrt3State,
+    this_va: u64,
+    kind: ObjKind,
+    ifaces: [u64],
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocket) else { return E_POINTER }
+    let zhr = checked_write_null_out(out)
+    if zhr < 0i32 { return zhr }
+    add_ref_socket_core(mut st, cid)
+    let obj = alloc_com_obj(mut st, kind, cid, DLL_GRP_STATIC, false, 1u32, ifaces)
+    if obj == 0u64 {
+        let q: Vec<u64> = []
+        release_socket_core(mut st, cid, mut q)
+        drain_releases(mut st, mut q)
+        return E_OUTOFMEMORY
+    }
+    let whr = checked_write_u64(out, obj)
+    if whr < 0i32 { com_release(mut st, obj) }
+    whr
+}
+
+priv fn ss_reject_connect(
+    st: Winrt3State,
+    this_va: u64,
+    op_out: u64,
+    is_ssl: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(cid) = resolve_kind(st, this_va, .StreamSocket) else { return E_POINTER }
+    let zhr = checked_write_null_out(op_out)
+    if zhr < 0i32 { return zhr }
+    if socket_core_is_closed(st, cid) { return RO_E_CLOSED }
+    if is_ssl { E_NOTIMPL } else { E_ILLEGAL_METHOD_CALL }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal `#1`: `make_stream_socket_with_socket_handle`
+// ---------------------------------------------------------------------------
+
+priv fn host_create_hostname(
+    host: str,
+) -> Result<(u64, i32), i32> needs { Winrt3Host } {
+    let r = Winrt3Host.create_host_name(host, 0u64)
+    if !r.handled { return .Err(E_NOTIMPL) }
+    if r.hr < 0i32 || r.ptr == 0u64 {
+        return .Err(if r.hr < 0i32 { r.hr } else { E_OUTOFMEMORY })
+    }
+    .Ok((r.ptr, r.host_name_type))
+}
+
+priv fn check_hostname_not_bluetooth(
+    mut st: Winrt3State,
+    host_ptr: u64,
+    known_type: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let kind = if known_type >= 0i32 {
+        known_type
+    } else {
+        let .Ok(scratch) = (try st.heap.alloc(0u32, 4u64)) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_i32(scratch, 0i32)
+        let call_res = com_invoke_slot(st, host_ptr, 10u64, scratch, 0u64)
+        let val = (guest_rd_u32(scratch) ?? 0u32).cast_signed()
+        let _ = (try st.heap.free(scratch)).is_ok()
+        let .Some(raw) = call_res else { return E_POINTER }
+        let hr = low_u32(raw).cast_signed()
+        if hr < 0i32 { return hr }
+        val
+    }
+    if kind == HOST_NAME_TYPE_BLUETOOTH { HRESULT_ERROR_NOT_SUPPORTED } else { S_OK }
+}
+
+priv fn cleanup_make_socket(
+    mut st: Winrt3State,
+    socket: u64,
+    h0: u64,
+    h1: u64,
+    h2: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if h2 != 0u64 { com_release(mut st, h2) }
+    if h1 != 0u64 { com_release(mut st, h1) }
+    if h0 != 0u64 { com_release(mut st, h0) }
+    if socket != INVALID_SOCKET_HANDLE {
+        let _ = Winrt3Host.ws2_closesocket(socket)
+    }
+}
+
+priv fn make_stream_socket_with_socket_handle(
+    mut st: Winrt3State,
+    socket: u64,
+    key_len: u32,
+    key_ptr: u64,
+    remote_host_ptr: u64,
+    remote_svc_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    // Validate core arguments BEFORE zeroing `*out_ptr`.
+    if out_ptr == 0u64
+        || socket == INVALID_SOCKET_HANDLE
+        || (key_len != 0u32 && key_ptr == 0u64)
+    {
+        return E_INVALIDARG
+    }
+    let zhr = checked_write_null_out(out_ptr)
+    if zhr < 0i32 { return zhr }
+
+    // Validate/copy optional SessionKey BEFORE taking ownership of `socket`.
+    let copied_key: Vec<u8> = []
+    if key_len > 0u32 {
+        let klen = key_len.to_u64()
+        if klen > MAX_SESSION_KEY_BYTES { return E_INVALIDARG }
+        if !is_accessible(key_ptr, klen, false) { return E_POINTER }
+        let .Some(kv) = guest_read_vec(key_ptr, klen) else { return E_POINTER }
+        copied_key = move kv
+    }
+
+    // Parse optional remoteHostNameString BEFORE taking ownership of `socket`.
+    let explicit_host_va: u64 = 0u64
+    if remote_host_ptr != 0u64 {
+        let host_str = match read_guest_wide_bounded(remote_host_ptr, MAX_HOST_NAME_UNITS) {
+            .Ok(s) => s
+            .Err(hr) => return hr
+        }
+        let (hp, htype) = match host_create_hostname(host_str) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let bt_hr = check_hostname_not_bluetooth(mut st, hp, htype)
+        if bt_hr < 0i32 {
+            com_release(mut st, hp)
+            return bt_hr
+        }
+        explicit_host_va = hp
+    }
+
+    let explicit_svc: Option<str> = if remote_svc_ptr != 0u64 {
+        match read_guest_wide_bounded(remote_svc_ptr, MAX_SERVICE_NAME_UNITS) {
+            .Ok(s) => .Some(s)
+            .Err(hr) => {
+                if explicit_host_va != 0u64 { com_release(mut st, explicit_host_va) }
+                return hr
+            }
+        }
+    } else {
+        .None
+    }
+
+    // Socket ownership is now taken; every failure path below calls `cleanup_make_socket`.
+    let proto = Winrt3Host.ws2_getsockopt_protocol_info(socket)
+    if !proto.handled {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    if proto.wsa_err != 0i32 {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return hresult_from_win32_i32(proto.wsa_err)
+    }
+    if proto.bytes.len() < WSAPROTOCOL_INFOW_BYTES {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    let family = read_le_i32(proto.bytes.view_of(), WSAPROTOCOL_INFO_FAMILY_OFF)
+    let sock_type = read_le_i32(proto.bytes.view_of(), WSAPROTOCOL_INFO_TYPE_OFF)
+    let protocol = read_le_i32(proto.bytes.view_of(), WSAPROTOCOL_INFO_PROTOCOL_OFF)
+    if (family != AF_INET_WIN && family != AF_INET6_WIN)
+        || sock_type != SOCK_STREAM_WIN
+        || protocol != IPPROTO_TCP_WIN
+    {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+
+    let lsa = Winrt3Host.ws2_getsockname(socket)
+    if !lsa.handled {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    if lsa.wsa_err != 0i32 {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return hresult_from_win32_i32(lsa.wsa_err)
+    }
+    let rsa = Winrt3Host.ws2_getpeername(socket)
+    if !rsa.handled {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    if rsa.wsa_err != 0i32 {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return hresult_from_win32_i32(rsa.wsa_err)
+    }
+    let (local_ip, local_port_num) = match parse_loopback_sockaddr(lsa.bytes.view_of(), family) {
+        .Ok(v) => v
+        .Err(hr) => {
+            cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+            return hr
+        }
+    }
+    let (remote_ip, remote_port_num) = match parse_loopback_sockaddr(rsa.bytes.view_of(), family) {
+        .Ok(v) => v
+        .Err(hr) => {
+            cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+            return hr
+        }
+    }
+
+    // Apply TCP_NODELAY = 1 ONLY after confirming connected IPv4/IPv6 TCP loopback.
+    let nd = Winrt3Host.ws2_set_tcp_nodelay(socket, 1u32)
+    if !nd.handled {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return HRESULT_ERROR_NOT_SUPPORTED
+    }
+    if nd.wsa_err != 0i32 {
+        cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+        return hresult_from_win32_i32(nd.wsa_err)
+    }
+
+    let (local_host, _) = match host_create_hostname(local_ip) {
+        .Ok(v) => v
+        .Err(hr) => {
+            cleanup_make_socket(mut st, socket, explicit_host_va, 0u64, 0u64)
+            return hr
+        }
+    }
+    let (remote_addr_host, _) = match host_create_hostname(remote_ip) {
+        .Ok(v) => v
+        .Err(hr) => {
+            cleanup_make_socket(mut st, socket, explicit_host_va, local_host, 0u64)
+            return hr
+        }
+    }
+    let remote_host = if explicit_host_va != 0u64 {
+        explicit_host_va
+    } else {
+        if !com_add_ref(mut st, remote_addr_host) {
+            cleanup_make_socket(mut st, socket, 0u64, local_host, remote_addr_host)
+            return E_POINTER
+        }
+        remote_addr_host
+    }
+
+    let local_port = u64_to_str(local_port_num.to_u64())
+    let remote_port = u64_to_str(remote_port_num.to_u64())
+    let remote_service_name = match explicit_svc {
+        .Some(s) => s
+        .None => remote_port.clone()
+    }
+    let core_rec = SocketCoreData {
+        live: true
+        refs: 1u32
+        socket
+        closed: false
+        no_delay: true
+        keep_alive: false
+        outbound_buffer_size: 0u32
+        quality_of_service: 0i32
+        outbound_unicast_hop_limit: 0x80u8
+        local_address_va: local_host
+        local_port
+        remote_address_va: remote_addr_host
+        remote_port
+        remote_host_name_va: remote_host
+        remote_service_name
+        protection_level: 0i32
+        session_key: move copied_key
+    }
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.socket_cores.len() {
+        if !st.socket_cores[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let cid = match free_idx {
+        .Some(i) => {
+            st.socket_cores[i] = move core_rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.socket_cores.len())
+            st.socket_cores.push(move core_rec)
+            n
+        }
+    }
+    let obj = alloc_com_obj(mut st, .StreamSocket, cid, DLL_GRP_STATIC, false, 1u32, [IFACE_SS, IFACE_CLOSABLE])
+    if obj == 0u64 {
+        let q: Vec<u64> = []
+        release_socket_core(mut st, cid, mut q)
+        drain_releases(mut st, mut q)
+        return E_OUTOFMEMORY
+    }
+    let whr = checked_write_u64(out_ptr, obj)
+    if whr < 0i32 { com_release(mut st, obj) }
+    whr
+}

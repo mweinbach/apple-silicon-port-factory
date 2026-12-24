@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{threadpoolwinrt,windows_applicationmodel,
+// windows_globalization,windows_media_playback_mediaplayer,windows_networking,
+// windows_networking/retail,windows_networking_connectivity}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Decoupled `Winrt3Host` service contract and fail-closed `.Unavailable`
+/// default layer for `win32_t3_winrt_3`. Keeps the package a strict `caps: []`
+/// leaf with zero circular dependencies on sibling `win32-*` packages.
+namespace win32_t3_winrt_3
+
+/// Result of an optional host call returning an `HRESULT`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHresult {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+}
+
+/// Result of an optional host call returning `(HRESULT, u64)`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHresultU64 {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+    pub value: u64 = 0u64
+}
+
+/// Result of `create_host_name`: optional `host_name_type` (`-1` if unknown,
+/// prompting `get_Type` slot-10 invocation via `call_guest4`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostNameResult {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+    pub ptr: u64 = 0u64
+    pub host_name_type: i32 = -1i32
+}
+
+/// Snapshot of one active host network interface (POSIX `getifaddrs`).
+@derive(Default, Eq, Show)
+pub struct HostIfAddr {
+    pub if_name: str = ""
+    pub addr_str: str = ""
+    pub prefix_len: u8 = 0u8
+    pub is_loopback: bool = false
+    pub iana_type: u32 = IANA_ETHERNET
+}
+
+/// Result of `ws2_getsockopt_protocol_info` (`SO_PROTOCOL_INFOW`, 628 bytes).
+@derive(Default, Eq, Show)
+pub struct HostProtoInfoResult {
+    pub handled: bool = false
+    pub wsa_err: i32 = 0i32
+    pub bytes: Vec<u8> = []
+}
+
+/// Result of `ws2_getsockname` / `ws2_getpeername`.
+@derive(Default, Eq, Show)
+pub struct HostSockAddrResult {
+    pub handled: bool = false
+    pub wsa_err: i32 = 0i32
+    pub bytes: Vec<u8> = []
+}
+
+/// Result of a WinSock call returning `0` or a WSA error code.
+@derive(Copy, Default, Eq, Show)
+pub struct HostWsaResult {
+    pub handled: bool = false
+    pub wsa_err: i32 = 0i32
+}
+
+/// Result of `ws2_try_recv_nonblocking`.
+@derive(Default, Eq, Show)
+pub struct HostBytesWsaResult {
+    pub handled: bool = false
+    pub wsa_err: i32 = 0i32
+    pub bytes: Vec<u8> = []
+}
+
+/// Result of `ws2_try_send_nonblocking`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU32WsaResult {
+    pub handled: bool = false
+    pub wsa_err: i32 = 0i32
+    pub count: u32 = 0u32
+}
+
+/// Result of probing a genuine runtime `Windows.Storage.Streams.Buffer`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostBufferInfoResult {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+    pub capacity: u32 = 0u32
+    pub length: u32 = 0u32
+}
+
+/// Result of reading bytes from a genuine runtime `Windows.Storage.Streams.Buffer`.
+@derive(Default, Eq, Show)
+pub struct HostBufferBytesResult {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+    pub bytes: Vec<u8> = []
+}
+
+/// Optional host bridge wired by `port_runner` (or test layers).
+/// Default `Winrt3Host.Unavailable` is strictly fail-closed.
+pub service Winrt3Host default Winrt3Host.Unavailable {
+    // Guest memory probing & external Win64 COM callback dispatch.
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>>
+    fn is_unregistered_host_text(addr: u64) -> Option<bool>
+    fn call_guest4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+
+    // Optional `combase` HSTRING & `ole32` CoTaskMem sharing.
+    fn hstring_create(src_va: u64, length: u32) -> HostHresultU64
+    fn hstring_delete(h: u64) -> HostHresult
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64>
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // `threadpoolwinrt`: spawn an OS worker executing `handler_va` (`WorkItemHandler::Invoke`)
+    // and completing via `complete_async_action(mut st, action_id, hr)`.
+    // Returns `.None` if unavailable (`E_NOTIMPL`), `.Some(false)` on spawn failure (`E_OUTOFMEMORY`).
+    fn spawn_async_action(
+        action_id: u32,
+        action_iface_va: u64,
+        handler_va: u64,
+        priority: i32,
+        options: u32,
+    ) -> Option<bool>
+
+    // `windows_applicationmodel`: current working directory & `windows_storage::create_storage_folder`.
+    fn cwd_win_path() -> Option<str>
+    fn create_storage_folder(win_path: str) -> Option<u64>
+
+    // `windows_globalization`: environment, GeoID/GeoInfo, and `GetLocaleInfoEx`.
+    fn get_env(key: str) -> Option<str>
+    fn get_user_default_geo_name() -> Option<str>
+    fn geo_id_for_region_code(code: str) -> Option<i32>
+    fn get_geo_info(geo_id: i32, field: u32) -> Option<str>
+    fn get_locale_info(locale: str, field: u32) -> Option<str>
+
+    // `windows_media_playback_mediaplayer`: `windows_media_mediacontrol::create_smtc`.
+    fn create_smtc() -> Option<u64>
+
+    // `windows_networking` & `windows_networking_connectivity`: `HostName` interop.
+    fn hostname_get_activation_factory(class_name: str, iid: Guid) -> HostHresultU64
+    fn create_host_name(host: str, ip_info_va: u64) -> HostNameResult
+
+    // `windows_networking` ordinal `#1`: loopback WinSock + genuine `Buffer` interop.
+    fn ws2_getsockopt_protocol_info(socket: u64) -> HostProtoInfoResult
+    fn ws2_getsockname(socket: u64) -> HostSockAddrResult
+    fn ws2_getpeername(socket: u64) -> HostSockAddrResult
+    fn ws2_set_tcp_nodelay(socket: u64, nodelay: u32) -> HostWsaResult
+    fn ws2_closesocket(socket: u64) -> bool
+    fn ws2_try_recv_nonblocking(socket: u64, max_len: u64) -> HostBytesWsaResult
+    fn ws2_try_send_nonblocking(socket: u64, data: [u8]) -> HostU32WsaResult
+    fn storage_create_buffer(data: [u8]) -> HostHresultU64
+    fn storage_buffer_info(buf_va: u64) -> HostBufferInfoResult
+    fn storage_buffer_read(buf_va: u64, max_len: u64) -> HostBufferBytesResult
+    fn storage_buffer_write(buf_va: u64, data: [u8], new_len: u32) -> HostHresult
+    fn storage_buffer_add_ref(buf_va: u64) -> HostHresult
+
+    // `windows_networking_connectivity`: POSIX `getifaddrs` & `gethostname`.
+    fn enumerate_host_interfaces() -> Option<Vec<HostIfAddr>>
+    fn local_machine_hostname() -> Option<str>
+}
+
+/// Fail-closed default `Winrt3Host` layer used by `dispatch_va`.
+pub layer Winrt3Host.Unavailable: Winrt3Host {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
+    fn call_guest4(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
+    fn hstring_create(_s: u64, _l: u32) -> HostHresultU64 { HostHresultU64 { handled: false, hr: E_NOTIMPL, value: 0u64 } }
+    fn hstring_delete(_h: u64) -> HostHresult { HostHresult { handled: false, hr: E_NOTIMPL } }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn spawn_async_action(_id: u32, _a: u64, _h: u64, _p: i32, _o: u32) -> Option<bool> { .None }
+    fn cwd_win_path() -> Option<str> { .None }
+    fn create_storage_folder(_p: str) -> Option<u64> { .None }
+    fn get_env(_k: str) -> Option<str> { .None }
+    fn get_user_default_geo_name() -> Option<str> { .None }
+    fn geo_id_for_region_code(_c: str) -> Option<i32> { .None }
+    fn get_geo_info(_id: i32, _f: u32) -> Option<str> { .None }
+    fn get_locale_info(_l: str, _f: u32) -> Option<str> { .None }
+    fn create_smtc() -> Option<u64> { .None }
+    fn hostname_get_activation_factory(_c: str, _i: Guid) -> HostHresultU64 { HostHresultU64 { handled: false, hr: CLASS_E_CLASSNOTAVAILABLE, value: 0u64 } }
+    fn create_host_name(_h: str, _ip: u64) -> HostNameResult { HostNameResult { handled: false, hr: E_NOTIMPL, ptr: 0u64, host_name_type: -1i32 } }
+    fn ws2_getsockopt_protocol_info(_s: u64) -> HostProtoInfoResult { HostProtoInfoResult { handled: false, wsa_err: 0i32, bytes: [] } }
+    fn ws2_getsockname(_s: u64) -> HostSockAddrResult { HostSockAddrResult { handled: false, wsa_err: 0i32, bytes: [] } }
+    fn ws2_getpeername(_s: u64) -> HostSockAddrResult { HostSockAddrResult { handled: false, wsa_err: 0i32, bytes: [] } }
+    fn ws2_set_tcp_nodelay(_s: u64, _n: u32) -> HostWsaResult { HostWsaResult { handled: false, wsa_err: 0i32 } }
+    fn ws2_closesocket(_s: u64) -> bool { false }
+    fn ws2_try_recv_nonblocking(_s: u64, _m: u64) -> HostBytesWsaResult { HostBytesWsaResult { handled: false, wsa_err: 0i32, bytes: [] } }
+    fn ws2_try_send_nonblocking(_s: u64, _d: [u8]) -> HostU32WsaResult { HostU32WsaResult { handled: false, wsa_err: 0i32, count: 0u32 } }
+    fn storage_create_buffer(_d: [u8]) -> HostHresultU64 { HostHresultU64 { handled: false, hr: E_NOTIMPL, value: 0u64 } }
+    fn storage_buffer_info(_b: u64) -> HostBufferInfoResult { HostBufferInfoResult { handled: false, hr: E_NOTIMPL, capacity: 0u32, length: 0u32 } }
+    fn storage_buffer_read(_b: u64, _m: u64) -> HostBufferBytesResult { HostBufferBytesResult { handled: false, hr: E_NOTIMPL, bytes: [] } }
+    fn storage_buffer_write(_b: u64, _d: [u8], _n: u32) -> HostHresult { HostHresult { handled: false, hr: E_NOTIMPL } }
+    fn storage_buffer_add_ref(_b: u64) -> HostHresult { HostHresult { handled: false, hr: E_NOTIMPL } }
+    fn enumerate_host_interfaces() -> Option<Vec<HostIfAddr>> { .None }
+    fn local_machine_hostname() -> Option<str> { .None }
+}

@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{threadpoolwinrt,windows_applicationmodel,
+// windows_globalization,windows_graphics,windows_media_playback_backgroundmediaplayer,
+// windows_media_playback_mediaplayer,windows_networking,windows_networking/retail,
+// windows_networking_connectivity,windows_security_authentication_onlineid,
+// windows_ui,windows_ui_xaml,windows_web}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Internal COM/WinRT object allocation, lookup, refcounting with iterative
+/// deferred release, event-token registry, `IUnknown`/`IInspectable` dispatch,
+/// singleton factory cache, and cross-DLL `try_get_activation_factory`.
+namespace win32_t3_winrt_3
+
+// ---------------------------------------------------------------------------
+// Internal object allocation, lookup, refcounting, and COM dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn next_async_id(mut st: Winrt3State) -> u32 {
+    let id = st.next_async_id
+    st.next_async_id = wrap_add32(id, 1u32)
+    id
+}
+
+priv fn alloc_com_obj(
+    mut st: Winrt3State,
+    kind: ObjKind,
+    data_id: u32,
+    dll_grp: u8,
+    singleton: bool,
+    initial_refs: u32,
+    ifaces: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ifaces.len() == 0u64 { return 0u64 }
+    let bytes = ifaces.len() * 8u64
+    let .Ok(base_va) = (try st.heap.alloc(0u32, bytes)) else { return 0u64 }
+    let free_slot: Option<u64> = for i in 0u64..st.objs.len() {
+        if !st.objs[i].live { break .Some(i) }
+    } else {
+        .None
+    }
+    let found = free_slot.is_some()
+    let slot_idx = free_slot ?? st.objs.len()
+    let gen = if found { wrap_add32(st.objs[slot_idx].gen, 1u32) } else { 1u32 }
+    let obj_id = low_u32(slot_idx)
+    for k in 0u64..ifaces.len() {
+        let iface_id = ifaces[k]
+        let vtbl_va = st.vtbls[iface_id]
+        let ptr = base_va + k * 8u64
+        let _ = guest_wr_u64(ptr, vtbl_va)
+        st.iface_map.insert(ptr, ObjRef { obj_id, iface_id: low_u16(iface_id) })
+    }
+    let entry = ObjSlot {
+        live: true
+        gen
+        refs: initial_refs
+        singleton
+        dll_grp
+        kind
+        data_id
+        base_va
+        iface_count: low_u8(ifaces.len())
+    }
+    if found {
+        st.objs[slot_idx] = entry
+    } else {
+        st.objs.push(entry)
+    }
+    if dll_grp != DLL_GRP_STATIC && (dll_grp.to_u64() < 6u64) {
+        st.live_counts[dll_grp.to_u64()] = wrap_add32(st.live_counts[dll_grp.to_u64()], 1u32)
+    }
+    base_va
+}
+
+priv fn resolve_this(st: Winrt3State, this_va: u64) -> Option<ObjRef> {
+    if st.destroyed || this_va == 0u64 { return .None }
+    let .Some(r) = st.iface_map.lookup(this_va) else { return .None }
+    let idx = r.obj_id.to_u64()
+    if idx >= st.objs.len() || !st.objs[idx].live { return .None }
+    .Some(r)
+}
+
+priv fn resolve_kind(st: Winrt3State, this_va: u64, expected: ObjKind) -> Option<u32> {
+    let .Some(r) = resolve_this(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != expected { return .None }
+    .Some(slot.data_id)
+}
+
+priv fn obj_add_ref(mut st: Winrt3State, obj_id: u32) -> u32 {
+    let idx = obj_id.to_u64()
+    if st.destroyed || idx >= st.objs.len() || !st.objs[idx].live { return 0u32 }
+    let next = if st.objs[idx].refs == std.u32.MAX { std.u32.MAX } else { st.objs[idx].refs + 1u32 }
+    st.objs[idx].refs = next
+    next
+}
+
+priv fn collect_events_for_obj(mut st: Winrt3State, obj_id: u32, mut out: Vec<u64>) {
+    let to_del: Vec<i64> = []
+    for tok in st.events.keys_view() {
+        if st.events.lookup(tok) is .Some(sub) && sub.obj_id == obj_id {
+            to_del.push(tok)
+            if sub.handler_va != 0u64 { out.push(sub.handler_va) }
+        }
+    }
+    for tok in to_del {
+        let _ = st.events.remove(tok)
+    }
+}
+
+priv fn drop_obj_payload(
+    mut st: Winrt3State,
+    kind: ObjKind,
+    data_id: u32,
+    mut to_release: Vec<u64>,
+) needs { Winrt3Host } {
+    let idx = data_id.to_u64()
+    match kind {
+        .HStringVec | .HStringIter => {
+            if idx < st.hs_vecs.len() {
+                st.hs_vecs[idx].live = false
+                st.hs_vecs[idx].items.clear()
+            }
+        }
+        .ObjVec | .ObjIter => {
+            if idx < st.obj_vecs.len() {
+                st.obj_vecs[idx].live = false
+                for p in st.obj_vecs[idx].items {
+                    if p != 0u64 { to_release.push(p) }
+                }
+                st.obj_vecs[idx].items.clear()
+            }
+        }
+        .CompletedAsync => {
+            if idx < st.comp_asyncs.len() {
+                st.comp_asyncs[idx].live = false
+                if st.comp_asyncs[idx].handler_va != 0u64 { to_release.push(st.comp_asyncs[idx].handler_va) }
+                if st.comp_asyncs[idx].result_va != 0u64 { to_release.push(st.comp_asyncs[idx].result_va) }
+                st.comp_asyncs[idx].handler_va = 0u64
+                st.comp_asyncs[idx].result_va = 0u64
+            }
+        }
+        .WeakRef => {
+            if idx < st.weak_refs.len() { st.weak_refs[idx].live = false }
+        }
+        .AsyncAction => {
+            if idx < st.async_actions.len() {
+                st.async_actions[idx].live = false
+                if st.async_actions[idx].completed_handler_va != 0u64 {
+                    to_release.push(st.async_actions[idx].completed_handler_va)
+                }
+                if st.async_actions[idx].work_handler_va != 0u64 {
+                    to_release.push(st.async_actions[idx].work_handler_va)
+                }
+                st.async_actions[idx].completed_handler_va = 0u64
+                st.async_actions[idx].work_handler_va = 0u64
+            }
+        }
+        .Language => {
+            if idx < st.langs.len() { st.langs[idx].live = false
+                st.langs[idx].tag = "" }
+        }
+        .GeoRegion => {
+            if idx < st.geos.len() { st.geos[idx].live = false }
+        }
+        .MediaPlayer => {
+            if idx < st.media_players.len() {
+                st.media_players[idx].live = false
+                if st.media_players[idx].smtc_va != 0u64 {
+                    to_release.push(st.media_players[idx].smtc_va)
+                    st.media_players[idx].smtc_va = 0u64
+                }
+            }
+        }
+        .OnlineIdReq => {
+            if idx < st.oid_reqs.len() { st.oid_reqs[idx].live = false }
+        }
+        .OnlineIdRes => {
+            if idx < st.oid_ress.len() { st.oid_ress[idx].live = false }
+        }
+        .OnlineIdAuth => {
+            if idx < st.oid_auths.len() {
+                st.oid_auths[idx].live = false
+                if st.oid_auths[idx].user_va != 0u64 {
+                    to_release.push(st.oid_auths[idx].user_va)
+                    st.oid_auths[idx].user_va = 0u64
+                }
+            }
+        }
+        .ConnProfile | .NetItem | .NetAdapter | .IpInfo => {
+            if idx < st.conns.len() {
+                st.conns[idx].live = false
+                if st.conns[idx].adapter_va != 0u64 {
+                    to_release.push(st.conns[idx].adapter_va)
+                    st.conns[idx].adapter_va = 0u64
+                }
+            }
+        }
+        .StreamSocket | .StreamSocketCtrl | .StreamSocketInfo | .SocketInputStream | .SocketOutputStream => {
+            release_socket_core(mut st, data_id, mut to_release)
+        }
+        .SocketAsyncOp => {
+            if idx < st.socket_asyncs.len() {
+                st.socket_asyncs[idx].live = false
+                if st.socket_asyncs[idx].payload is .Buffer(p) && p != 0u64 {
+                    to_release.push(p)
+                }
+                if st.socket_asyncs[idx].completed_va != 0u64 {
+                    to_release.push(st.socket_asyncs[idx].completed_va)
+                }
+                if st.socket_asyncs[idx].progress_va != 0u64 {
+                    to_release.push(st.socket_asyncs[idx].progress_va)
+                }
+                st.socket_asyncs[idx].completed_va = 0u64
+                st.socket_asyncs[idx].progress_va = 0u64
+            }
+        }
+        .JsonVal => {
+            if idx < st.json_prims.len() { st.json_prims[idx].live = false
+                st.json_prims[idx].str_val = "" }
+        }
+        .JsonArr => {
+            if idx < st.json_arrs.len() {
+                st.json_arrs[idx].live = false
+                for p in st.json_arrs[idx].items {
+                    if p != 0u64 { to_release.push(p) }
+                }
+                st.json_arrs[idx].items.clear()
+            }
+        }
+        .JsonObj | .JsonMapView => {
+            if idx < st.json_objs.len() {
+                st.json_objs[idx].live = false
+                for k in st.json_objs[idx].entries.keys_view() {
+                    if st.json_objs[idx].entries.lookup(k) is .Some(v) && v != 0u64 { to_release.push(v) }
+                }
+                st.json_objs[idx].entries.clear()
+            }
+        }
+        .JsonMapIter => {
+            if idx < st.json_map_iters.len() {
+                st.json_map_iters[idx].live = false
+                for i in 0u64..st.json_map_iters[idx].entries.len() {
+                    let p = st.json_map_iters[idx].entries[i].1
+                    if p != 0u64 { to_release.push(p) }
+                }
+                st.json_map_iters[idx].entries.clear()
+            }
+        }
+        .JsonKvp => {
+            if idx < st.json_kvps.len() {
+                st.json_kvps[idx].live = false
+                if st.json_kvps[idx].value_va != 0u64 {
+                    to_release.push(st.json_kvps[idx].value_va)
+                    st.json_kvps[idx].value_va = 0u64
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn release_single_obj(
+    mut st: Winrt3State,
+    obj_id: u32,
+    mut to_release: Vec<u64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let idx = obj_id.to_u64()
+    if st.destroyed || idx >= st.objs.len() || !st.objs[idx].live { return 0u32 }
+    if st.objs[idx].singleton {
+        let cur = st.objs[idx].refs
+        let next = if cur > 1u32 { cur - 1u32 } else { 1u32 }
+        st.objs[idx].refs = next
+        return next
+    }
+    let prev = st.objs[idx].refs
+    if prev > 1u32 {
+        st.objs[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let kind = st.objs[idx].kind
+    let data_id = st.objs[idx].data_id
+    let dll_grp = st.objs[idx].dll_grp
+    let base_va = st.objs[idx].base_va
+    let cnt = st.objs[idx].iface_count.to_u64()
+    st.objs[idx].live = false
+    st.objs[idx].refs = 0u32
+    st.objs[idx].kind = .Dead
+    for k in 0u64..cnt {
+        let _ = st.iface_map.remove(base_va + k * 8u64)
+    }
+    if base_va != 0u64 {
+        let _ = (try st.heap.free(base_va)).is_ok()
+    }
+    if dll_grp != DLL_GRP_STATIC && dll_grp.to_u64() < 6u64 && st.live_counts[dll_grp.to_u64()] > 0u32 {
+        st.live_counts[dll_grp.to_u64()] -= 1u32
+    }
+    collect_events_for_obj(mut st, obj_id, mut to_release)
+    drop_obj_payload(mut st, kind, data_id, mut to_release)
+    0u32
+}
+
+priv fn drain_releases(
+    mut st: Winrt3State,
+    mut queue: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    while !queue.is_empty() {
+        let .Ok(ptr) = try queue.pop() else { break }
+        if ptr == 0u64 { continue }
+        if resolve_this(st, ptr) is .Some(r) {
+            let _ = release_single_obj(mut st, r.obj_id, mut queue)
+        } else {
+            if validated_com_method(ptr, 2u64) is .Ok(fn_va) {
+                let _ = Winrt3Host.call_guest4(fn_va, ptr, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn obj_release(
+    mut st: Winrt3State,
+    obj_id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let queue: Vec<u64> = []
+    let rem = release_single_obj(mut st, obj_id, mut queue)
+    drain_releases(mut st, mut queue)
+    rem
+}
+
+priv fn com_add_ref(
+    mut st: Winrt3State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ptr == 0u64 { return false }
+    if resolve_this(st, ptr) is .Some(r) {
+        let _ = obj_add_ref(mut st, r.obj_id)
+        return true
+    }
+    if validated_com_method(ptr, 1u64) is .Ok(fn_va) {
+        let _ = Winrt3Host.call_guest4(fn_va, ptr, 0u64, 0u64, 0u64)
+        return true
+    }
+    false
+}
+
+priv fn com_release(
+    mut st: Winrt3State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ptr == 0u64 { return }
+    let queue: Vec<u64> = [ptr]
+    drain_releases(mut st, mut queue)
+}
+
+priv fn com_qi_external(
+    mut st: Winrt3State,
+    ptr: u64,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    if resolve_this(st, ptr) is .Some(r) {
+        let .Some(slot_off) = obj_find_iface_slot(st, r.obj_id, iid) else { return .Err(E_NOINTERFACE) }
+        let _ = obj_add_ref(mut st, r.obj_id)
+        return .Ok(st.objs[r.obj_id.to_u64()].base_va + slot_off * 8u64)
+    }
+    let fn_va = match validated_com_method(ptr, 0u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Ok(scratch) = (try st.heap.alloc(0u32, 24u64)) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let ret = Winrt3Host.call_guest4(fn_va, ptr, scratch, scratch + 16u64, 0u64)
+    let out_ptr = guest_rd_u64(scratch + 16u64) ?? 0u64
+    let _ = (try st.heap.free(scratch)).is_ok()
+    let .Some(raw) = ret else { return .Err(E_NOINTERFACE) }
+    let hr = low_u32(raw).cast_signed()
+    if hr < 0i32 || out_ptr == 0u64 {
+        .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    } else {
+        .Ok(out_ptr)
+    }
+}
+
+priv fn com_invoke_slot(
+    st: Winrt3State,
+    ptr: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ptr == 0u64 { return .None }
+    let _ = st
+    let .Ok(fn_va) = validated_com_method(ptr, slot) else { return .None }
+    Winrt3Host.call_guest4(fn_va, ptr, a1, a2, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Event token registry (shared per-object, per-channel)
+// ---------------------------------------------------------------------------
+
+priv fn event_add(
+    mut st: Winrt3State,
+    this_va: u64,
+    channel: u8,
+    handler_va: u64,
+    out_token: u64,
+    zero_out_first: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out_token == 0u64 { return E_POINTER }
+    if zero_out_first { let _ = guest_wr_i64(out_token, 0i64) }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    if handler_va == 0u64 { return E_INVALIDARG }
+    let _ = com_add_ref(mut st, handler_va)
+    let tok = st.next_event_token
+    st.next_event_token = tok + 1i64
+    st.events.insert(tok, EventSub { obj_id: r.obj_id, channel, handler_va })
+    let _ = guest_wr_i64(out_token, tok)
+    S_OK
+}
+
+priv fn event_remove(
+    mut st: Winrt3State,
+    this_va: u64,
+    channel: u8,
+    token: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    if st.events.lookup(token) is .Some(sub) && sub.obj_id == r.obj_id && sub.channel == channel {
+        let _ = st.events.remove(token)
+        if sub.handler_va != 0u64 { com_release(mut st, sub.handler_va) }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IUnknown` & `IInspectable` dispatch
+// ---------------------------------------------------------------------------
+
+priv fn is_base_winrt_iid(iid: Guid, has_inspectable: bool) -> bool {
+    if iid == iid_iunknown() || iid == iid_iagile_object() { return true }
+    has_inspectable && iid == iid_iinspectable()
+}
+
+priv fn obj_find_iface_slot(st: Winrt3State, obj_id: u32, iid: Guid) -> Option<u64> {
+    let slot = st.objs[obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ivector_view_hstring() { .Some(0u64) }
+            else if iid == iid_iiterable_hstring() { .Some(1u64) }
+            else { .None }
+        }
+        .HStringIter => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iiterator_hstring() { .Some(0u64) } else { .None }
+        }
+        .ObjVec => {
+            let vk = st.obj_vecs[slot.data_id.to_u64()].vec_kind
+            let (viid, itiid, _) = obj_vec_iids(vk)
+            if is_base_winrt_iid(iid, true) || iid == viid { .Some(0u64) }
+            else if iid == itiid { .Some(1u64) }
+            else { .None }
+        }
+        .ObjIter => {
+            let vk = st.obj_vecs[slot.data_id.to_u64()].vec_kind
+            let (_, _, iter_iid) = obj_vec_iids(vk)
+            if is_base_winrt_iid(iid, true) || iid == iter_iid { .Some(0u64) } else { .None }
+        }
+        .CompletedAsync => {
+            let op_iid = st.comp_asyncs[slot.data_id.to_u64()].op_iid
+            if is_base_winrt_iid(iid, true) || iid == op_iid { .Some(0u64) }
+            else if iid == iid_iasync_info() { .Some(1u64) }
+            else { .None }
+        }
+        .RefU8 => if is_base_winrt_iid(iid, true) || iid == iid_ireference_u8() { .Some(0u64) } else { .None }
+        .WeakRef => if is_base_winrt_iid(iid, false) || iid == iid_iweak_reference() { .Some(0u64) } else { .None }
+        .ThreadPoolFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ithread_pool_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .AsyncAction => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iasync_action() { .Some(0u64) }
+            else if iid == iid_iasync_info() { .Some(1u64) }
+            else { .None }
+        }
+        .PackageFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ipackage_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .Package => if is_base_winrt_iid(iid, true) || iid == iid_ipackage() { .Some(0u64) } else { .None }
+        .PackageId => if is_base_winrt_iid(iid, true) || iid == iid_ipackage_id() { .Some(0u64) } else { .None }
+        .DesignModeFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_idesign_mode_statics() { .Some(1u64) }
+            else if iid == iid_idesign_mode_statics2() { .Some(2u64) }
+            else { .None }
+        }
+        .LangFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ilanguage_factory() { .Some(1u64) }
+            else if iid == iid_ilanguage_statics() { .Some(2u64) }
+            else { .None }
+        }
+        .Language => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ilanguage() { .Some(0u64) }
+            else if iid == iid_ilanguage2() { .Some(1u64) }
+            else if iid == iid_ilanguage3() { .Some(2u64) }
+            else if iid == iid_ilanguage_ext_subtags() { .Some(3u64) }
+            else { .None }
+        }
+        .GlobPrefFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_iglob_prefs_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .GeoFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_igeo_region_factory() { .Some(1u64) }
+            else if iid == iid_igeo_region_statics() { .Some(2u64) }
+            else { .None }
+        }
+        .GeoRegion => if is_base_winrt_iid(iid, true) || iid == iid_igeo_region() { .Some(0u64) } else { .None }
+        .AppLangFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_iapp_langs_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .DisplayInfoFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_idisplay_info_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .DisplayInfo => {
+            if is_base_winrt_iid(iid, true) || iid == iid_idisplay_info() { .Some(0u64) }
+            else if iid == iid_idisplay_info4() { .Some(1u64) }
+            else if iid == iid_idisplay_info5() { .Some(2u64) }
+            else { .None }
+        }
+        .AdvancedColorInfo => if is_base_winrt_iid(iid, true) || iid == iid_iadvanced_color_info() { .Some(0u64) } else { .None }
+        .MediaPlayerFac => if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) } else { .None }
+        .MediaPlayer => {
+            if is_base_winrt_iid(iid, true) || iid == iid_imedia_player() { .Some(0u64) }
+            else if iid == iid_imedia_player2() { .Some(1u64) }
+            else if iid == iid_iclosable() { .Some(2u64) }
+            else { .None }
+        }
+        .BgMediaPlayerFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ibg_media_player_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .OnlineIdAuthFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ionlineid_auth_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .OnlineIdAuth => if is_base_winrt_iid(iid, true) || iid == iid_ionlineid_auth_for_user() { .Some(0u64) } else { .None }
+        .OnlineIdReqFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ionlineid_ticket_req_fac() { .Some(1u64) }
+            else { .None }
+        }
+        .OnlineIdReq => if is_base_winrt_iid(iid, true) || iid == iid_ionlineid_ticket_req() { .Some(0u64) } else { .None }
+        .OnlineIdRes => if is_base_winrt_iid(iid, true) || iid == iid_ionlineid_ticket_result() { .Some(0u64) } else { .None }
+        .UiSettingsFac | .AccSettingsFac => if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) } else { .None }
+        .UiSettings => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iui_settings() { .Some(0u64) }
+            else if iid == iid_iui_settings2() { .Some(1u64) }
+            else if iid == iid_iui_settings3() { .Some(2u64) }
+            else if iid == iid_iui_settings4() { .Some(3u64) }
+            else if iid == iid_iui_settings5() { .Some(4u64) }
+            else if iid == iid_iweak_reference_source() { .Some(5u64) }
+            else { .None }
+        }
+        .AccSettings => if is_base_winrt_iid(iid, true) || iid == iid_iaccessibility_settings() { .Some(0u64) } else { .None }
+        .UiViewSettingsFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_iui_view_settings_statics() { .Some(1u64) }
+            else if iid == iid_iui_view_settings_interop() { .Some(2u64) }
+            else { .None }
+        }
+        .UiViewSettings => if is_base_winrt_iid(iid, true) || iid == iid_iui_view_settings() { .Some(0u64) } else { .None }
+        .InputPaneFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_iinput_pane_statics() { .Some(1u64) }
+            else if iid == iid_iinput_pane_statics2() { .Some(2u64) }
+            else if iid == iid_iinput_pane_interop() { .Some(3u64) }
+            else { .None }
+        }
+        .InputPane => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iinput_pane() { .Some(0u64) }
+            else if iid == iid_iinput_pane2() { .Some(1u64) }
+            else { .None }
+        }
+        .CoreWindowFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_icore_window_static() { .Some(1u64) }
+            else { .None }
+        }
+        .ColorHelperFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_icolor_helper_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .NetInfoFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_inet_info_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .ConnProfile => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iconn_profile() { .Some(0u64) }
+            else if iid == iid_iconn_profile2() { .Some(1u64) }
+            else { .None }
+        }
+        .ConnCost => if is_base_winrt_iid(iid, true) || iid == iid_iconn_cost() { .Some(0u64) } else { .None }
+        .SecSettings => if is_base_winrt_iid(iid, true) || iid == iid_inet_sec_settings() { .Some(0u64) } else { .None }
+        .NetItem => if is_base_winrt_iid(iid, true) || iid == iid_inet_item() { .Some(0u64) } else { .None }
+        .NetAdapter => if is_base_winrt_iid(iid, true) || iid == iid_inet_adapter() { .Some(0u64) } else { .None }
+        .IpInfo => if is_base_winrt_iid(iid, true) || iid == iid_iip_info() { .Some(0u64) } else { .None }
+        .StreamSocket => {
+            if is_base_winrt_iid(iid, true) || iid == iid_istream_socket() { .Some(0u64) }
+            else if iid == iid_iclosable() { .Some(1u64) }
+            else { .None }
+        }
+        .StreamSocketCtrl => if is_base_winrt_iid(iid, true) || iid == iid_istream_socket_control() { .Some(0u64) } else { .None }
+        .StreamSocketInfo => if is_base_winrt_iid(iid, true) || iid == iid_istream_socket_info() { .Some(0u64) } else { .None }
+        .SocketInputStream => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iinput_stream() { .Some(0u64) }
+            else if iid == iid_iclosable() { .Some(1u64) }
+            else { .None }
+        }
+        .SocketOutputStream => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ioutput_stream() { .Some(0u64) }
+            else if iid == iid_iclosable() { .Some(1u64) }
+            else { .None }
+        }
+        .SocketAsyncOp => {
+            let op_iid = st.socket_asyncs[slot.data_id.to_u64()].op_iid
+            if is_base_winrt_iid(iid, true) || iid == op_iid { .Some(0u64) }
+            else if iid == iid_iasync_info() { .Some(1u64) }
+            else { .None }
+        }
+        .JsonValFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ijson_value_statics() { .Some(1u64) }
+            else if iid == iid_ijson_value_statics2() { .Some(2u64) }
+            else { .None }
+        }
+        .JsonVal => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ijson_value() { .Some(0u64) }
+            else if iid == iid_istringable() { .Some(1u64) }
+            else { .None }
+        }
+        .JsonArrFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ijson_array_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .JsonArr => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ijson_array() { .Some(0u64) }
+            else if iid == iid_ijson_value() { .Some(1u64) }
+            else if iid == iid_ivector_json_val() { .Some(2u64) }
+            else if iid == iid_iiterable_json_val() { .Some(3u64) }
+            else if iid == iid_istringable() { .Some(4u64) }
+            else { .None }
+        }
+        .JsonObjFac => {
+            if is_base_winrt_iid(iid, true) || iid == iid_iactivation_factory() { .Some(0u64) }
+            else if iid == iid_ijson_object_statics() { .Some(1u64) }
+            else { .None }
+        }
+        .JsonObj => {
+            if is_base_winrt_iid(iid, true) || iid == iid_ijson_object() { .Some(0u64) }
+            else if iid == iid_ijson_value() { .Some(1u64) }
+            else if iid == iid_imap_json() { .Some(2u64) }
+            else if iid == iid_iiterable_kvp_json() { .Some(3u64) }
+            else if iid == iid_istringable() { .Some(4u64) }
+            else { .None }
+        }
+        .JsonMapView => {
+            if is_base_winrt_iid(iid, true) || iid == iid_imap_view_json() { .Some(0u64) }
+            else if iid == iid_iiterable_kvp_json() { .Some(1u64) }
+            else { .None }
+        }
+        .JsonMapIter => if is_base_winrt_iid(iid, true) || iid == iid_iiterator_kvp_json() { .Some(0u64) } else { .None }
+        .JsonKvp => if is_base_winrt_iid(iid, true) || iid == iid_ikvp_json() { .Some(0u64) } else { .None }
+        .Dead => .None
+    }
+}
+
+priv fn obj_query_interface_guid(
+    mut st: Winrt3State,
+    obj_id: u32,
+    iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if checked_write_null_out(ppv) < 0i32 { return E_POINTER }
+    let .Some(slot_off) = obj_find_iface_slot(st, obj_id, iid) else { return E_NOINTERFACE }
+    let _ = obj_add_ref(mut st, obj_id)
+    let iface = st.objs[obj_id.to_u64()].base_va + slot_off * 8u64
+    let hr = checked_write_u64(ppv, iface)
+    if hr < 0i32 {
+        let _ = obj_release(mut st, obj_id)
+    }
+    hr
+}
+
+priv fn vt_qi(
+    mut st: Winrt3State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    if checked_write_null_out(ppv) < 0i32 { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    let .Some(iid) = read_guid(riid_va) else {
+        if slot.dll_grp == DLL_GRP_ONLINEID || slot.dll_grp == DLL_GRP_WEB {
+            return E_INVALIDARG
+        }
+        return E_POINTER
+    }
+    let .Some(slot_off) = obj_find_iface_slot(st, r.obj_id, iid) else { return E_NOINTERFACE }
+    let _ = obj_add_ref(mut st, r.obj_id)
+    let iface = slot.base_va + slot_off * 8u64
+    let hr = checked_write_u64(ppv, iface)
+    if hr < 0i32 {
+        let _ = obj_release(mut st, r.obj_id)
+    }
+    hr
+}
+
+priv fn vt_add_ref(mut st: Winrt3State, this_va: u64) -> u32 {
+    let .Some(r) = resolve_this(st, this_va) else { return 0u32 }
+    obj_add_ref(mut st, r.obj_id)
+}
+
+priv fn vt_release(
+    mut st: Winrt3State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return 0u32 }
+    obj_release(mut st, r.obj_id)
+}
+
+priv fn obj_iids_list(st: Winrt3State, slot: ObjSlot) -> Vec<Guid> {
+    match slot.kind {
+        .HStringVec => [iid_ivector_view_hstring(), iid_iiterable_hstring()]
+        .HStringIter => [iid_iiterator_hstring()]
+        .ObjVec => {
+            let (v, it, _) = obj_vec_iids(st.obj_vecs[slot.data_id.to_u64()].vec_kind)
+            [v, it]
+        }
+        .ObjIter => {
+            let (_, _, iter) = obj_vec_iids(st.obj_vecs[slot.data_id.to_u64()].vec_kind)
+            [iter]
+        }
+        .CompletedAsync => [st.comp_asyncs[slot.data_id.to_u64()].op_iid, iid_iasync_info()]
+        .RefU8 => [iid_ireference_u8()]
+        .ThreadPoolFac => [iid_iactivation_factory(), iid_ithread_pool_statics()]
+        .AsyncAction => [iid_iasync_action(), iid_iasync_info()]
+        .PackageFac => [iid_iactivation_factory(), iid_ipackage_statics()]
+        .Package => [iid_ipackage()]
+        .PackageId => [iid_ipackage_id()]
+        .DesignModeFac => [iid_iactivation_factory(), iid_idesign_mode_statics(), iid_idesign_mode_statics2()]
+        .LangFac => [iid_iactivation_factory(), iid_ilanguage_factory(), iid_ilanguage_statics()]
+        .Language => [iid_ilanguage(), iid_ilanguage2(), iid_ilanguage3(), iid_ilanguage_ext_subtags()]
+        .GlobPrefFac => [iid_iactivation_factory(), iid_iglob_prefs_statics()]
+        .GeoFac => [iid_iactivation_factory(), iid_igeo_region_factory(), iid_igeo_region_statics()]
+        .GeoRegion => [iid_igeo_region()]
+        .AppLangFac => [iid_iactivation_factory(), iid_iapp_langs_statics()]
+        .DisplayInfoFac => [iid_iactivation_factory(), iid_idisplay_info_statics()]
+        .DisplayInfo => [iid_idisplay_info(), iid_idisplay_info4(), iid_idisplay_info5()]
+        .AdvancedColorInfo => [iid_iadvanced_color_info()]
+        .MediaPlayerFac => [iid_iactivation_factory()]
+        .MediaPlayer => [iid_imedia_player(), iid_imedia_player2(), iid_iclosable()]
+        .BgMediaPlayerFac => [iid_iactivation_factory(), iid_ibg_media_player_statics()]
+        .OnlineIdAuthFac => [iid_iactivation_factory(), iid_ionlineid_auth_statics()]
+        .OnlineIdAuth => [iid_ionlineid_auth_for_user()]
+        .OnlineIdReqFac => [iid_iactivation_factory(), iid_ionlineid_ticket_req_fac()]
+        .OnlineIdReq => [iid_ionlineid_ticket_req()]
+        .OnlineIdRes => [iid_ionlineid_ticket_result()]
+        .UiSettingsFac | .AccSettingsFac => [iid_iactivation_factory()]
+        .UiSettings => [iid_iui_settings(), iid_iui_settings2(), iid_iui_settings3(), iid_iui_settings4(), iid_iui_settings5()]
+        .AccSettings => [iid_iaccessibility_settings()]
+        .UiViewSettingsFac => [iid_iactivation_factory(), iid_iui_view_settings_statics(), iid_iui_view_settings_interop()]
+        .UiViewSettings => [iid_iui_view_settings()]
+        .InputPaneFac => [iid_iactivation_factory(), iid_iinput_pane_statics(), iid_iinput_pane_statics2(), iid_iinput_pane_interop()]
+        .InputPane => [iid_iinput_pane(), iid_iinput_pane2()]
+        .CoreWindowFac => [iid_iactivation_factory(), iid_icore_window_static()]
+        .ColorHelperFac => [iid_iactivation_factory(), iid_icolor_helper_statics()]
+        .NetInfoFac => [iid_iactivation_factory(), iid_inet_info_statics()]
+        .ConnProfile => [iid_iconn_profile(), iid_iconn_profile2()]
+        .ConnCost => [iid_iconn_cost()]
+        .SecSettings => [iid_inet_sec_settings()]
+        .NetItem => [iid_inet_item()]
+        .NetAdapter => [iid_inet_adapter()]
+        .IpInfo => [iid_iip_info()]
+        .StreamSocket => [iid_istream_socket(), iid_iclosable()]
+        .StreamSocketCtrl => [iid_istream_socket_control()]
+        .StreamSocketInfo => [iid_istream_socket_info()]
+        .SocketInputStream => [iid_iinput_stream(), iid_iclosable()]
+        .SocketOutputStream => [iid_ioutput_stream(), iid_iclosable()]
+        .SocketAsyncOp => [st.socket_asyncs[slot.data_id.to_u64()].op_iid, iid_iasync_info()]
+        .JsonValFac => [iid_iactivation_factory(), iid_ijson_value_statics(), iid_ijson_value_statics2()]
+        .JsonVal => [iid_ijson_value(), iid_istringable()]
+        .JsonArrFac => [iid_iactivation_factory(), iid_ijson_array_statics()]
+        .JsonArr => [iid_ijson_array(), iid_ijson_value(), iid_ivector_json_val(), iid_iiterable_json_val(), iid_istringable()]
+        .JsonObjFac => [iid_iactivation_factory(), iid_ijson_object_statics()]
+        .JsonObj => [iid_ijson_object(), iid_ijson_value(), iid_imap_json(), iid_iiterable_kvp_json(), iid_istringable()]
+        .JsonMapView => [iid_imap_view_json(), iid_iiterable_kvp_json()]
+        .JsonMapIter => [iid_iiterator_kvp_json()]
+        .JsonKvp => [iid_ikvp_json()]
+        _ => []
+    }
+}
+
+priv fn vt_get_iids(
+    mut st: Winrt3State,
+    this_va: u64,
+    out_count: u64,
+    out_iids: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    let list = obj_iids_list(st, slot)
+    let ptr_on_null = slot.kind is (.StreamSocket | .StreamSocketCtrl | .StreamSocketInfo | .SocketInputStream | .SocketOutputStream | .SocketAsyncOp)
+    write_iids_out(mut st, out_count, out_iids, list.view_of(), ptr_on_null)
+}
+
+priv fn obj_runtime_class_name(st: Winrt3State, slot: ObjSlot) -> Option<str> {
+    match slot.kind {
+        .HStringVec => .Some("Windows.Foundation.Collections.IVectorView`1<String>")
+        .HStringIter => .Some("Windows.Foundation.Collections.IIterator`1<String>")
+        .ObjVec => .Some(obj_vec_class_name(st.obj_vecs[slot.data_id.to_u64()].vec_kind, false))
+        .ObjIter => .Some(obj_vec_class_name(st.obj_vecs[slot.data_id.to_u64()].vec_kind, true))
+        .CompletedAsync => .Some(st.comp_asyncs[slot.data_id.to_u64()].class_name.clone())
+        .RefU8 => .Some("Windows.Foundation.IReference`1<UInt8>")
+        .ThreadPoolFac => .Some("Windows.System.Threading.ThreadPool")
+        .AsyncAction => .Some("Windows.Foundation.IAsyncAction")
+        .PackageFac | .Package => .Some("Windows.ApplicationModel.Package")
+        .PackageId => .Some("Windows.ApplicationModel.PackageId")
+        .DesignModeFac => .Some("Windows.ApplicationModel.DesignMode")
+        .LangFac | .Language => .Some("Windows.Globalization.Language")
+        .GlobPrefFac => .Some("Windows.System.UserProfile.GlobalizationPreferences")
+        .GeoFac | .GeoRegion => .Some("Windows.Globalization.GeographicRegion")
+        .AppLangFac => .Some("Windows.Globalization.ApplicationLanguages")
+        .DisplayInfoFac | .DisplayInfo => .Some("Windows.Graphics.Display.DisplayInformation")
+        .AdvancedColorInfo => .Some("Windows.Graphics.Display.AdvancedColorInfo")
+        .MediaPlayerFac | .MediaPlayer => .Some("Windows.Media.Playback.MediaPlayer")
+        .BgMediaPlayerFac => .Some("Windows.Media.Playback.BackgroundMediaPlayer")
+        .OnlineIdAuthFac => .Some("Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator")
+        .OnlineIdAuth => .Some("Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticatorForUser")
+        .OnlineIdReqFac | .OnlineIdReq => .Some("Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest")
+        .OnlineIdRes => .Some("Windows.Security.Authentication.OnlineId.OnlineIdSystemTicketResult")
+        .UiSettingsFac | .UiSettings => .Some("Windows.UI.ViewManagement.UISettings")
+        .AccSettingsFac | .AccSettings => .Some("Windows.UI.ViewManagement.AccessibilitySettings")
+        .UiViewSettingsFac | .UiViewSettings => .Some("Windows.UI.ViewManagement.UIViewSettings")
+        .InputPaneFac | .InputPane => .Some("Windows.UI.ViewManagement.InputPane")
+        .CoreWindowFac => .Some("Windows.UI.Core.CoreWindow")
+        .ColorHelperFac => .Some("Windows.UI.ColorHelper")
+        .NetInfoFac => .Some("Windows.Networking.Connectivity.NetworkInformation")
+        .ConnProfile => .Some("Windows.Networking.Connectivity.ConnectionProfile")
+        .ConnCost => .Some("Windows.Networking.Connectivity.ConnectionCost")
+        .SecSettings => .Some("Windows.Networking.Connectivity.NetworkSecuritySettings")
+        .NetItem => .Some("Windows.Networking.Connectivity.NetworkItem")
+        .NetAdapter => .Some("Windows.Networking.Connectivity.NetworkAdapter")
+        .IpInfo => .Some("Windows.Networking.Connectivity.IPInformation")
+        .StreamSocket => .Some("Windows.Networking.Sockets.StreamSocket")
+        .StreamSocketCtrl => .Some("Windows.Networking.Sockets.StreamSocketControl")
+        .StreamSocketInfo => .Some("Windows.Networking.Sockets.StreamSocketInformation")
+        .SocketInputStream => .Some("Windows.Storage.Streams.IInputStream")
+        .SocketOutputStream => .Some("Windows.Storage.Streams.IOutputStream")
+        .SocketAsyncOp => .None
+        .JsonValFac | .JsonVal => .Some("Windows.Data.Json.JsonValue")
+        .JsonArrFac | .JsonArr => .Some("Windows.Data.Json.JsonArray")
+        .JsonObjFac | .JsonObj => .Some("Windows.Data.Json.JsonObject")
+        .JsonMapView => .Some("Windows.Foundation.Collections.IMapView`2<String, Windows.Data.Json.IJsonValue>")
+        .JsonMapIter => .Some("Windows.Foundation.Collections.IIterator`1<Windows.Foundation.Collections.IKeyValuePair`2<String, Windows.Data.Json.IJsonValue>>")
+        .JsonKvp => .Some("Windows.Foundation.Collections.IKeyValuePair`2<String, Windows.Data.Json.IJsonValue>")
+        _ => .None
+    }
+}
+
+priv fn vt_get_rcn(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match obj_runtime_class_name(st, slot) {
+        .Some(name) => write_hstring_out(mut st, out, name)
+        .None => {
+            if checked_write_u64(out, 0u64) < 0i32 { return E_POINTER }
+            E_NOTIMPL
+        }
+    }
+}
+
+priv fn vt_get_trust(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if resolve_this(st, this_va).is_none() { return E_POINTER }
+    write_trust_level(out)
+}
+
+priv fn vt_activate(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let kind = st.objs[r.obj_id.to_u64()].kind
+    match kind {
+        .GeoFac => {
+            if out == 0u64 { return E_POINTER }
+            let code = system_region_code()
+            match create_geo_region(mut st, code) {
+                .Ok(p) => {
+                    let _ = guest_wr_u64(out, p)
+                    S_OK
+                }
+                .Err(hr) => hr
+            }
+        }
+        .MediaPlayerFac => {
+            if out == 0u64 { return E_POINTER }
+            let p = create_media_player(mut st)
+            let _ = guest_wr_u64(out, p)
+            S_OK
+        }
+        .UiSettingsFac => {
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(out, create_ui_settings(mut st))
+            S_OK
+        }
+        .AccSettingsFac => {
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(out, create_accessibility_settings(mut st))
+            S_OK
+        }
+        .JsonArrFac => {
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(out, create_json_array_with(mut st, []))
+            S_OK
+        }
+        .JsonObjFac => {
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(out, create_json_object_with(mut st, Map.new()))
+            S_OK
+        }
+        _ => {
+            write_null_out(out)
+            E_NOTIMPL
+        }
+    }
+}
+
+priv fn vt_close(
+    mut st: Winrt3State,
+    this_va: u64,
+) -> i32 needs { Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .MediaPlayer => {
+            st.media_players[slot.data_id.to_u64()].current_state = MP_STATE_CLOSED
+            S_OK
+        }
+        .StreamSocket | .SocketInputStream | .SocketOutputStream => {
+            close_socket_core(mut st, slot.data_id)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_to_string(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .JsonVal => json_val_stringify(mut st, slot.data_id, out)
+        .JsonArr => json_arr_stringify_out(mut st, slot.data_id, out)
+        .JsonObj => json_obj_stringify_out(mut st, slot.data_id, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dll_can_unload_now_grp(st: Winrt3State, grp: u8) -> i32 {
+    if st.live_count_for_group(grp) == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn get_or_create_singleton(
+    mut st: Winrt3State,
+    sf_idx: u64,
+    kind: ObjKind,
+    ifaces: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let cur = st.singletons[sf_idx]
+    if cur != 0u64 { return cur }
+    let va = alloc_com_obj(mut st, kind, 0u32, DLL_GRP_STATIC, true, 1u32, ifaces)
+    st.singletons[sf_idx] = va
+    va
+}
+
+priv fn qi_singleton_out(
+    mut st: Winrt3State,
+    fac_va: u64,
+    iid: Guid,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, fac_va) else { return E_OUTOFMEMORY }
+    obj_query_interface_guid(mut st, r.obj_id, iid, out)
+}
+
+priv fn qi_fresh_out(
+    mut st: Winrt3State,
+    fac_va: u64,
+    iid: Guid,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, fac_va) else { return E_OUTOFMEMORY }
+    let hr = obj_query_interface_guid(mut st, r.obj_id, iid, out)
+    let _ = obj_release(mut st, r.obj_id)
+    hr
+}
+
+/// Cross-DLL helper for `RoGetActivationFactory` dispatch (`port_runner` wiring).
+/// Returns `.Some(hr)` when `class_name` belongs to one of the 12 DLLs in slot `0x8D`.
+pub fn try_get_activation_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return .None }
+    match class_name {
+        "Windows.System.Threading.ThreadPool" => .Some(tp_try_factory(mut st, class_name, iid, out) ?? CLASS_E_CLASSNOTAVAILABLE)
+        "Windows.ApplicationModel.Package" | "Windows.ApplicationModel.DesignMode" => {
+            appmodel_try_factory(mut st, class_name, iid, out)
+        }
+        "Windows.System.UserProfile.GlobalizationPreferences"
+        | "Windows.Globalization.Language"
+        | "Windows.Globalization.GeographicRegion"
+        | "Windows.Globalization.ApplicationLanguages" => {
+            glob_try_factory(mut st, class_name, iid, out)
+        }
+        "Windows.Graphics.Display.DisplayInformation" => graphics_try_factory(mut st, class_name, iid, out)
+        "Windows.Media.Playback.MediaPlayer" => mp_try_factory(mut st, class_name, iid, out)
+        "Windows.Media.Playback.BackgroundMediaPlayer" => bgmp_try_factory(mut st, class_name, iid, out)
+        "Windows.Networking.Connectivity.NetworkInformation" => conn_try_factory(mut st, class_name, iid, out)
+        "Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator"
+        | "Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest" => {
+            onlineid_try_factory(mut st, class_name, iid, out)
+        }
+        "Windows.UI.ViewManagement.UISettings"
+        | "Windows.UI.ViewManagement.AccessibilitySettings"
+        | "Windows.UI.ViewManagement.UIViewSettings"
+        | "Windows.UI.ViewManagement.InputPane"
+        | "Windows.UI.Core.CoreWindow" => ui_try_factory(mut st, class_name, iid, out)
+        "Windows.UI.ColorHelper" => xaml_try_factory(mut st, class_name, iid, out)
+        "Windows.Data.Json.JsonValue"
+        | "Windows.Data.Json.JsonArray"
+        | "Windows.Data.Json.JsonObject" => web_try_factory(mut st, class_name, iid, out)
+        _ => .None
+    }
+}

@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{threadpoolwinrt,windows_applicationmodel,
+// windows_globalization,windows_graphics,windows_media_playback_backgroundmediaplayer,
+// windows_media_playback_mediaplayer,windows_networking,windows_networking/retail,
+// windows_networking_connectivity,windows_security_authentication_onlineid,
+// windows_ui,windows_ui_xaml,windows_web}.rs (Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Primary export dispatcher (`0..EXPORT_COUNT`) and internal COM/WinRT vtable
+/// method dispatcher (`0..VTABLE_SLOT_COUNT`) for `win32_t3_winrt_3` (slot `0x8D`).
+/// Every `match` has strictly `<= 68` arms.
+namespace win32_t3_winrt_3
+
+priv fn hr_some(hr: i32) -> Option<u64> { .Some(i32_to_rax(hr)) }
+
+priv fn null_notimpl(out: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out)
+    hr_some(E_NOTIMPL)
+}
+
+/// Dispatch one of the 68 primary DLL export IDs with active `Winrt3Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Winrt3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return .None }
+    match id {
+        // threadpoolwinrt.dll
+        0u32 => hr_some(S_FALSE)
+        1u32 => hr_some(tp_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        2u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_applicationmodel.dll
+        3u32 => hr_some(S_FALSE)
+        4u32 => hr_some(appmodel_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        5u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_globalization.dll (ordinals 1, 2, 3)
+        6u32 => hr_some(S_FALSE)
+        7u32 => hr_some(glob_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        8u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_graphics.dll
+        9u32 => hr_some(S_FALSE)
+        10u32 => hr_some(graphics_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        11u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_media_playback_backgroundmediaplayer.dll
+        12u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_BGMP))
+        13u32 => hr_some(bgmp_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        14u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_media_playback_mediaplayer.dll
+        15u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_MP))
+        16u32 => hr_some(mp_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        17u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_networking.dll
+        18u32 => hr_some(make_stream_socket_with_socket_handle(
+            mut st,
+            a.rcx,
+            a.u32(1u64),
+            a.r8,
+            a.r9,
+            a.arg(4u64),
+            a.arg(5u64),
+        ))
+        19u32 => hr_some(S_FALSE)
+        20u32 => hr_some(net_dll_get_activation_factory(a.rcx, a.rdx))
+        21u32 => hr_some(dll_get_class_object_none(a.r8))
+        22u32 => hr_some(WIN32_TRUE)
+        23u32 => hr_some(S_OK)
+        24u32 => hr_some(S_OK)
+        25u32 => hr_some(net_set_socket_media_streaming_mode(mut st, a.i32(0u64)))
+        // windows_networking_connectivity.dll
+        26u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_CONN))
+        27u32 => hr_some(conn_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        28u32 => hr_some(dll_get_class_object_none(a.r8))
+        29u32 => hr_some(S_OK)
+        30u32 => hr_some(S_OK)
+        31u32 => hr_some(E_NOTIMPL)
+        32u32 => hr_some(E_NOTIMPL)
+        33u32 => {
+            st.hostname_media_streaming = a.i32(0u64) != WIN32_FALSE
+            hr_some(S_OK)
+        }
+        34u32 => null_notimpl(a.rcx)
+        35u32 => hr_some(E_NOTIMPL)
+        // windows_security_authentication_onlineid.dll
+        36u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_ONLINEID))
+        37u32 => hr_some(onlineid_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        38u32 => hr_some(dll_get_class_object_none(a.r8))
+        // windows_ui.dll
+        39u32 => null_notimpl(a.rdx)
+        40u32 => null_notimpl(a.r8)
+        41u32 => hr_some(S_FALSE)
+        42u32 => hr_some(ui_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        43u32 => hr_some(dll_get_class_object_none(a.r8))
+        44u32 => hr_some(S_OK)
+        45u32 => hr_some(S_OK)
+        // windows_ui_xaml.dll
+        46u32 => hr_some(xaml_create_string(mut st, a.rcx, a.u32(1u64), a.r8))
+        47u32 => null_notimpl(a.rdx)
+        48u32 => hr_some(hstring_delete(mut st, a.rcx))
+        49u32 => hr_some(E_NOTIMPL)
+        50u32 => hr_some(S_FALSE)
+        51u32 => hr_some(xaml_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        52u32 => hr_some(dll_get_class_object_none(a.r8))
+        53u32 => hr_some(WIN32_TRUE)
+        54u32 => .Some(0u64)
+        55u32 => .Some(0u64)
+        56u32 => hr_some(E_NOTIMPL)
+        57u32 => .Some(hstring_len(a.rcx).to_u64())
+        58u32 => .Some(hstring_raw_buffer(st, a.rcx, a.rdx))
+        59u32 => hr_some(E_NOTIMPL)
+        60u32 => hr_some(E_NOTIMPL)
+        61u32 => hr_some(E_NOTIMPL)
+        // windows_web.dll
+        62u32 => hr_some(dll_can_unload_now_grp(st, DLL_GRP_WEB))
+        63u32 => hr_some(web_dll_get_activation_factory(mut st, a.rcx, a.rdx))
+        64u32 => hr_some(dll_get_class_object_none(a.r8))
+        65u32 => hr_some(WIN32_TRUE)
+        66u32 => hr_some(S_OK)
+        67u32 => hr_some(S_OK)
+        _ => .None
+    }
+}
+
+/// Dispatch a primary DLL export ID using fail-closed `Winrt3Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Winrt3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt3Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM/WinRT vtable method dispatch (`0..307`, 5 buckets <= 64 arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vt_0(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match slot {
+        0u32 => hr_some(vt_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => .Some(vt_add_ref(mut st, a.rcx).to_u64())
+        2u32 => .Some(vt_release(mut st, a.rcx).to_u64())
+        3u32 => hr_some(vt_get_iids(mut st, a.rcx, a.rdx, a.r8))
+        4u32 => hr_some(vt_get_rcn(mut st, a.rcx, a.rdx))
+        5u32 => hr_some(vt_get_trust(st, a.rcx, a.rdx))
+        6u32 => hr_some(vt_activate(mut st, a.rcx, a.rdx))
+        7u32 => hr_some(vt_close(mut st, a.rcx))
+        8u32 => hr_some(vt_to_string(mut st, a.rcx, a.rdx))
+        9u32 => hr_some(vt_ai_get_id(st, a.rcx, a.rdx))
+        10u32 => hr_some(vt_ai_get_status(st, a.rcx, a.rdx))
+        11u32 => hr_some(vt_ai_get_error(st, a.rcx, a.rdx))
+        12u32 => hr_some(vt_ai_cancel(mut st, a.rcx))
+        13u32 => hr_some(vt_ai_close(mut st, a.rcx))
+        14u32 => hr_some(vt_iterable_first(mut st, a.rcx, a.rdx))
+        15u32 => hr_some(vt_iter_current(mut st, a.rcx, a.rdx))
+        16u32 => hr_some(vt_iter_has_current(st, a.rcx, a.rdx))
+        17u32 => hr_some(vt_iter_move_next(mut st, a.rcx, a.rdx))
+        18u32 => hr_some(vt_iter_get_many(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))
+        19u32 => hr_some(vt_vv_get_at(mut st, a.rcx, a.u32(1u64), a.r8))
+        20u32 => hr_some(vt_vv_get_size(st, a.rcx, a.rdx))
+        21u32 => hr_some(vt_vv_index_of(st, a.rcx, a.rdx, a.r8, a.r9))
+        22u32 => hr_some(vt_vv_get_many(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))
+        23u32 => hr_some(vt_ao_put_completed(mut st, a.rcx, a.rdx))
+        24u32 => hr_some(vt_ao_get_completed(mut st, a.rcx, a.rdx))
+        25u32 => hr_some(vt_ao_get_results(mut st, a.rcx, a.rdx))
+        26u32 => hr_some(vt_ao_put_progress(mut st, a.rcx, a.rdx))
+        27u32 => hr_some(vt_ao_get_progress(mut st, a.rcx, a.rdx))
+        28u32 => hr_some(vt_ref_u8_get_value(st, a.rcx, a.rdx))
+        29u32 => hr_some(vt_weak_resolve(mut st, a.rcx, a.rdx, a.r8))
+        30u32 => hr_some(vt_weak_src_get(mut st, a.rcx, a.rdx))
+        31u32 => hr_some(spawn_async_action(mut st, a.rdx, 0i32, 0u32, a.r8))
+        32u32 => hr_some(spawn_async_action(mut st, a.rdx, a.i32(2u64), 0u32, a.r9))
+        33u32 => hr_some(spawn_async_action(mut st, a.rdx, a.i32(2u64), a.u32(3u64), a.arg(4u64)))
+        34u32 => hr_some(write_hstring_out(mut st, a.rdx, "Application"))
+        35u32 => hr_some(pkg_id_get_version(a.rdx))
+        36u32 => hr_some(write_out_i32(a.rdx, PROCESSOR_ARCHITECTURE_X64))
+        37u32 => hr_some(write_hstring_out(mut st, a.rdx, ""))
+        38u32 => hr_some(write_hstring_out(mut st, a.rdx, "CN=Publisher"))
+        39u32 => hr_some(write_hstring_out(mut st, a.rdx, "0000000000000"))
+        40u32 => hr_some(write_hstring_out(mut st, a.rdx, "Application_1.0.0.0_x64__0000000000000"))
+        41u32 => hr_some(write_hstring_out(mut st, a.rdx, "Application_0000000000000"))
+        42u32 => hr_some(pkg_get_id(mut st, a.rdx))
+        43u32 => hr_some(pkg_get_installed_location(mut st, a.rdx))
+        44u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        45u32 => hr_some(pkg_get_dependencies(mut st, a.rdx))
+        46u32 => hr_some(pkg_statics_get_current(mut st, a.rdx))
+        47u32 | 48u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        49u32 => hr_some(lang_get_str(mut st, a.rcx, 0u32, a.rdx))
+        50u32 => hr_some(lang_get_str(mut st, a.rcx, 1u32, a.rdx))
+        51u32 => hr_some(lang_get_str(mut st, a.rcx, 2u32, a.rdx))
+        52u32 => hr_some(lang_get_str(mut st, a.rcx, 3u32, a.rdx))
+        53u32 => hr_some(lang2_get_layout(st, a.rcx, a.rdx))
+        54u32 => hr_some(lang_get_str(mut st, a.rcx, 4u32, a.rdx))
+        55u32 => hr_some(lang_get_ext_subtags(mut st, a.rcx, a.rdx, a.r8))
+        56u32 => hr_some(lf_create_language(mut st, a.rdx, a.r8))
+        57u32 => hr_some(lf_is_well_formed(a.rdx, a.r8))
+        58u32 => hr_some(write_hstring_out(mut st, a.rdx, system_locale_tag()))
+        59u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_hstring_vector_view(mut st, ["GregorianCalendar"]))
+            hr_some(S_OK)
+        }
+        60u32 => hr_some(gp_get_clocks(mut st, a.rdx))
+        61u32 => hr_some(gp_get_currencies(mut st, a.rdx))
+        62u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let tag = system_locale_tag()
+            let _ = guest_wr_u64(a.rdx, create_hstring_vector_view(mut st, [tag]))
+            hr_some(S_OK)
+        }
+        63u32 => hr_some(write_hstring_out(mut st, a.rdx, system_region_code()))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_1(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if slot >= VT_EV_ADD_BASE && slot < VT_EV_REM_BASE {
+        let ch = low_u8((slot - VT_EV_ADD_BASE).to_u64())
+        let zero_first = if resolve_this(st, a.rcx) is .Some(r) {
+            let k = st.objs[r.obj_id.to_u64()].kind
+            k == .MediaPlayer || k == .BgMediaPlayerFac || k == .NetInfoFac
+        } else {
+            false
+        }
+        return hr_some(event_add(mut st, a.rcx, ch, a.rdx, a.r8, zero_first))
+    }
+    if slot >= VT_EV_REM_BASE && slot < 110u32 {
+        let ch = low_u8((slot - VT_EV_REM_BASE).to_u64())
+        return hr_some(event_remove(mut st, a.rcx, ch, a.rdx.cast_signed()))
+    }
+    match slot {
+        64u32 => hr_some(gp_get_week_starts_on(a.rdx))
+        65u32 => hr_some(geo_get_str(mut st, a.rcx, 0u32, a.rdx))
+        66u32 => hr_some(geo_get_str(mut st, a.rcx, 1u32, a.rdx))
+        67u32 => hr_some(geo_get_str(mut st, a.rcx, 2u32, a.rdx))
+        68u32 => hr_some(geo_get_str(mut st, a.rcx, 3u32, a.rdx))
+        69u32 | 70u32 => hr_some(geo_get_str(mut st, a.rcx, 4u32, a.rdx))
+        71u32 => hr_some(geo_get_currencies(mut st, a.rcx, a.rdx))
+        72u32 => hr_some(geo_create_region_call(mut st, a.rdx, a.r8))
+        73u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let sup = Winrt3Host.geo_id_for_region_code(hstring_to_str(a.rdx)).is_some()
+            let _ = guest_wr_u8(a.r8, if sup { 1u8 } else { 0u8 })
+            hr_some(S_OK)
+        }
+        74u32 => {
+            let ov = st.primary_lang_override.clone()
+            hr_some(write_hstring_out(mut st, a.rdx, ov))
+        }
+        75u32 => hr_some(al_put_primary_override(mut st, a.rdx))
+        76u32 => hr_some(al_get_languages(mut st, a.rdx))
+        77u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let tag = system_locale_tag()
+            let _ = guest_wr_u64(a.rdx, create_hstring_vector_view(mut st, [tag]))
+            hr_some(S_OK)
+        }
+        78u32 => hr_some(write_out_i32(a.rdx, ADVANCED_COLOR_KIND_SDR))
+        79u32 => hr_some(write_point_f32(a.rdx, 0.64f32, 0.33f32))
+        80u32 => hr_some(write_point_f32(a.rdx, 0.30f32, 0.60f32))
+        81u32 => hr_some(write_point_f32(a.rdx, 0.15f32, 0.06f32))
+        82u32 => hr_some(write_point_f32(a.rdx, 0.3127f32, 0.3290f32))
+        83u32 => hr_some(write_out_f32(a.rdx, 270.0f32))
+        84u32 => hr_some(write_out_f32(a.rdx, 0.05f32))
+        85u32 => hr_some(write_out_f32(a.rdx, 270.0f32))
+        86u32 => hr_some(write_out_f32(a.rdx, 80.0f32))
+        87u32 => hr_some(write_out_u8(a.r8, 0u8))
+        88u32 => hr_some(write_out_u8(a.r8, if a.i32(1u64) == ADVANCED_COLOR_KIND_SDR { 1u8 } else { 0u8 }))
+        89u32 => hr_some(E_NOTIMPL)
+        110u32 => hr_some(write_out_u32(a.rdx, DISPLAY_ORIENTATION_LANDSCAPE))
+        111u32 => hr_some(write_out_i32(a.rdx, RESOLUTION_SCALE_100_PERCENT))
+        112u32 => hr_some(write_out_f32(a.rdx, 96.0f32))
+        113u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        114u32 => null_notimpl(a.rdx)
+        115u32 => hr_some(write_out_u32(a.rdx, 1920u32))
+        116u32 => hr_some(write_out_u32(a.rdx, 1080u32))
+        117u32 => hr_some(di5_get_advanced_color_info(mut st, a.rdx))
+        118u32 => hr_some(dis_get_for_current_view(mut st, a.rdx))
+        119u32 => hr_some(write_out_u32(a.rdx, st.display_auto_rotation))
+        120u32 => {
+            st.display_auto_rotation = a.u32(1u64)
+            hr_some(S_OK)
+        }
+        121u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u8(a.rdx, if st.media_players[did.to_u64()].auto_play { 1u8 } else { 0u8 }))
+        }
+        122u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].auto_play = a.u8(1u64) != 0u8
+            hr_some(S_OK)
+        }
+        123u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            let _ = guest_wr_i64(a.rdx, st.media_players[did.to_u64()].natural_duration)
+            hr_some(S_OK)
+        }
+        124u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            let _ = guest_wr_i64(a.rdx, st.media_players[did.to_u64()].position)
+            hr_some(S_OK)
+        }
+        125u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].position = a.rdx.cast_signed()
+            hr_some(S_OK)
+        }
+        126u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            let _ = guest_wr_f64(a.rdx, st.media_players[did.to_u64()].buffering_progress)
+            hr_some(S_OK)
+        }
+        127u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.media_players[did.to_u64()].current_state))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_2(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match slot {
+        128u32 => hr_some(write_out_u8(a.rdx, 1u8))
+        129u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u8(a.rdx, if st.media_players[did.to_u64()].is_looping { 1u8 } else { 0u8 }))
+        }
+        130u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].is_looping = a.u8(1u64) != 0u8
+            hr_some(S_OK)
+        }
+        131u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        132u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u8(a.rdx, if st.media_players[did.to_u64()].is_muted { 1u8 } else { 0u8 }))
+        }
+        133u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].is_muted = a.u8(1u64) != 0u8
+            hr_some(S_OK)
+        }
+        134u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            let _ = guest_wr_f64(a.rdx, st.media_players[did.to_u64()].playback_rate)
+            hr_some(S_OK)
+        }
+        135u32 => hr_some(mp_put_rate(mut st, a.rcx, a.xmm1_f64()))
+        136u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            let _ = guest_wr_f64(a.rdx, st.media_players[did.to_u64()].volume)
+            hr_some(S_OK)
+        }
+        137u32 => hr_some(mp_put_volume(mut st, a.rcx, a.xmm1_f64()))
+        138u32 => null_notimpl(a.rdx)
+        139u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].current_state = MP_STATE_PLAYING
+            hr_some(S_OK)
+        }
+        140u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].current_state = MP_STATE_PAUSED
+            hr_some(S_OK)
+        }
+        141u32 => hr_some(mp_set_uri(mut st, a.rcx, a.rdx))
+        142u32 => hr_some(mp2_get_smtc(mut st, a.rcx, a.rdx))
+        143u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.media_players[did.to_u64()].audio_category))
+        }
+        144u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].audio_category = a.i32(1u64)
+            hr_some(S_OK)
+        }
+        145u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.media_players[did.to_u64()].audio_device_type))
+        }
+        146u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .MediaPlayer) else { return hr_some(E_POINTER) }
+            st.media_players[did.to_u64()].audio_device_type = a.i32(1u64)
+            hr_some(S_OK)
+        }
+        147u32 => hr_some(bg_get_current(mut st, a.rdx))
+        148u32 => hr_some(S_OK)
+        149u32 => hr_some(bg_is_playing(st, a.rdx))
+        150u32 => hr_some(bg_shutdown(mut st))
+        151u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .OnlineIdReq) else { return hr_some(E_POINTER) }
+            let s = st.oid_reqs[did.to_u64()].service.clone()
+            hr_some(write_hstring_out(mut st, a.rdx, s))
+        }
+        152u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .OnlineIdReq) else { return hr_some(E_POINTER) }
+            let s = st.oid_reqs[did.to_u64()].policy.clone()
+            hr_some(write_hstring_out(mut st, a.rdx, s))
+        }
+        153u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            hr_some(S_OK)
+        }
+        154u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .OnlineIdRes) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.oid_ress[did.to_u64()].status))
+        }
+        155u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .OnlineIdRes) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.oid_ress[did.to_u64()].extended_error))
+        }
+        156u32 => hr_some(oid_get_ticket_async(mut st, a.rdx, a.r8))
+        157u32 => hr_some(oid_put_app_id(mut st, a.rcx, a.rdx))
+        158u32 => hr_some(oid_get_app_id(st, a.rcx, a.rdx))
+        159u32 => hr_some(oid_get_user(mut st, a.rcx, a.rdx))
+        160u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_authenticator_for_user(mut st, 0u64))
+            hr_some(S_OK)
+        }
+        161u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 {
+                write_null_out(a.r8)
+                return hr_some(E_INVALIDARG)
+            }
+            let _ = guest_wr_u64(a.r8, create_authenticator_for_user(mut st, a.rdx))
+            hr_some(S_OK)
+        }
+        162u32 => hr_some(oid_create_req(mut st, a.rdx, a.r8, true, a.r9))
+        163u32 => hr_some(oid_create_req(mut st, a.rdx, 0u64, false, a.r8))
+        164u32 => hr_some(write_out_i32(a.rdx, 1i32))
+        165u32 => hr_some(write_point_f32(a.rdx, 32.0f32, 32.0f32))
+        166u32 => hr_some(write_point_f32(a.rdx, 17.0f32, 17.0f32))
+        167u32 => hr_some(write_out_u32(a.rdx, 5u32))
+        168u32 => hr_some(write_out_u8(a.rdx, 1u8))
+        169u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        170u32 => hr_some(write_out_u32(a.rdx, 530u32))
+        171u32 => hr_some(write_out_u32(a.rdx, 1u32))
+        172u32 => hr_some(write_out_u32(a.rdx, 500u32))
+        173u32 => hr_some(write_out_u32(a.rdx, 400u32))
+        174u32 => hr_some(uis1_ui_element_color(a.i32(1u64), a.r8))
+        175u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_f64(a.rdx, 1.0f64)
+            hr_some(S_OK)
+        }
+        176u32 => hr_some(uis3_get_color_value(a.i32(1u64), a.r8))
+        177u32 => hr_some(write_out_u8(a.rdx, 1u8))
+        178u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        179u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        180u32 => hr_some(write_hstring_out(mut st, a.rdx, ""))
+        181u32 => hr_some(write_out_i32(a.rdx, 0i32))
+        182u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_ui_view_settings(mut st))
+            hr_some(S_OK)
+        }
+        183u32 => hr_some(uivs_get_for_window(mut st, a.r8, a.r9))
+        184u32 => hr_some(ip_get_occluded_rect(a.rdx))
+        185u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        186u32 => hr_some(write_out_u8(a.rdx, 1u8))
+        187u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_input_pane(mut st))
+            hr_some(S_OK)
+        }
+        188u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, create_input_pane(mut st))
+            hr_some(S_OK)
+        }
+        189u32 => hr_some(ip_get_for_window(mut st, a.r8, a.r9))
+        190u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            hr_some(S_OK)
+        }
+        191u32 => hr_some(ch_from_argb(a.u8(1u64), a.u8(2u64), a.u8(3u64), a.u8(4u64), a.arg(5u64)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_3(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match slot {
+        192u32 => hr_some(write_out_i32(a.rdx, NET_COST_UNRESTRICTED))
+        193u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        194u32 => hr_some(write_out_i32(a.rdx, 0i32))
+        195u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .NetItem) else { return hr_some(E_POINTER) }
+            let _ = write_guid(a.rdx, st.conns[did.to_u64()].guid_val)
+            hr_some(S_OK)
+        }
+        196u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .NetItem) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u32(a.rdx, st.conns[did.to_u64()].network_types))
+        }
+        197u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 1_000_000_000u64)
+            hr_some(S_OK)
+        }
+        198u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .NetAdapter) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u32(a.rdx, st.conns[did.to_u64()].iana_type))
+        }
+        199u32 => hr_some(na_get_item(mut st, a.rcx, a.rdx))
+        200u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .NetAdapter) else { return hr_some(E_POINTER) }
+            let _ = write_guid(a.rdx, st.conns[did.to_u64()].guid_val)
+            hr_some(S_OK)
+        }
+        201u32 => hr_some(na_get_profile_async(mut st, a.rcx, a.rdx))
+        202u32 => hr_some(ipi_get_adapter(mut st, a.rcx, a.rdx))
+        203u32 => hr_some(ipi_get_prefix(mut st, a.rcx, a.rdx))
+        204u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .ConnProfile) else { return hr_some(E_POINTER) }
+            let nm = st.conns[did.to_u64()].name.clone()
+            hr_some(write_hstring_out(mut st, a.rdx, nm))
+        }
+        205u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .ConnProfile) else { return hr_some(E_POINTER) }
+            hr_some(write_out_i32(a.rdx, st.conns[did.to_u64()].connectivity))
+        }
+        206u32 => hr_some(cp_get_network_names(mut st, a.rcx, a.rdx))
+        207u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_conn_cost(mut st))
+            hr_some(S_OK)
+        }
+        208u32 => null_notimpl(a.rdx)
+        209u32 => hr_some(cp_get_adapter(mut st, a.rcx, a.rdx))
+        210u32 => null_notimpl(a.r9)
+        211u32 => null_notimpl(a.arg(4u64))
+        212u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_sec_settings(mut st))
+            hr_some(S_OK)
+        }
+        213u32 => hr_some(write_out_u8(a.rdx, 0u8))
+        214u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .ConnProfile) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u8(a.rdx, if st.conns[did.to_u64()].iana_type == IANA_WIFI { 1u8 } else { 0u8 }))
+        }
+        215u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            hr_some(S_OK)
+        }
+        216u32 => hr_some(cp2_get_signal_bars(mut st, a.rcx, a.rdx))
+        217u32 => hr_some(write_out_i32(a.rdx, 0i32))
+        218u32 => null_notimpl(a.arg(5u64))
+        219u32 => null_notimpl(a.arg(4u64))
+        220u32 => hr_some(nis_get_profiles(mut st, a.rdx))
+        221u32 => hr_some(nis_get_internet_profile(mut st, a.rdx))
+        222u32 => hr_some(nis_get_lan_ids(mut st, a.rdx))
+        223u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, build_host_names_vector_view(mut st))
+            hr_some(S_OK)
+        }
+        224u32 => null_notimpl(a.r8)
+        225u32 => null_notimpl(a.r9)
+        226u32 => hr_some(ssc_get_u8(st, a.rcx, 0u32, a.rdx))
+        227u32 => hr_some(ssc_put_readonly(st, a.rcx))
+        228u32 => hr_some(ssc_get_u8(st, a.rcx, 1u32, a.rdx))
+        229u32 => {
+            let .Some(cid) = resolve_kind(st, a.rcx, .StreamSocketCtrl) else { return hr_some(E_POINTER) }
+            hr_some(checked_write_u32(a.rdx, st.socket_cores[cid.to_u64()].outbound_buffer_size))
+        }
+        230u32 => {
+            let .Some(cid) = resolve_kind(st, a.rcx, .StreamSocketCtrl) else { return hr_some(E_POINTER) }
+            hr_some(checked_write_i32(a.rdx, st.socket_cores[cid.to_u64()].quality_of_service))
+        }
+        231u32 => hr_some(ssc_get_u8(st, a.rcx, 2u32, a.rdx))
+        232u32 => hr_some(ssi_get_addr(mut st, a.rcx, 0u32, a.rdx))
+        233u32 => hr_some(ssi_get_str(mut st, a.rcx, 0u32, a.rdx))
+        234u32 => hr_some(ssi_get_addr(mut st, a.rcx, 1u32, a.rdx))
+        235u32 => hr_some(ssi_get_addr(mut st, a.rcx, 2u32, a.rdx))
+        236u32 => hr_some(ssi_get_str(mut st, a.rcx, 1u32, a.rdx))
+        237u32 => hr_some(ssi_get_str(mut st, a.rcx, 2u32, a.rdx))
+        238u32 => {
+            if resolve_kind(st, a.rcx, .StreamSocketInfo).is_none() { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 || !is_accessible(a.rdx, RTT_STATISTICS_BYTES, true) { return hr_some(E_POINTER) }
+            hr_some(E_NOTIMPL)
+        }
+        239u32 => {
+            if resolve_kind(st, a.rcx, .StreamSocketInfo).is_none() { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 || !is_accessible(a.rdx, BANDWIDTH_STATISTICS_BYTES, true) { return hr_some(E_POINTER) }
+            hr_some(E_NOTIMPL)
+        }
+        240u32 => {
+            let .Some(cid) = resolve_kind(st, a.rcx, .StreamSocketInfo) else { return hr_some(E_POINTER) }
+            hr_some(checked_write_i32(a.rdx, st.socket_cores[cid.to_u64()].protection_level))
+        }
+        241u32 => hr_some(ssi_get_session_key(mut st, a.rcx, a.rdx))
+        242u32 => hr_some(sin_read_async(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64)))
+        243u32 => hr_some(sout_write_async(mut st, a.rcx, a.rdx, a.r8))
+        244u32 => hr_some(sout_flush_async(mut st, a.rcx, a.rdx))
+        245u32 => hr_some(ss_get_sub_obj(mut st, a.rcx, .StreamSocketCtrl, [IFACE_SSC], a.rdx))
+        246u32 => hr_some(ss_get_sub_obj(mut st, a.rcx, .StreamSocketInfo, [IFACE_SSI], a.rdx))
+        247u32 => hr_some(ss_get_sub_obj(mut st, a.rcx, .SocketInputStream, [IFACE_SIN, IFACE_CLOSABLE], a.rdx))
+        248u32 => hr_some(ss_get_sub_obj(mut st, a.rcx, .SocketOutputStream, [IFACE_SOUT, IFACE_CLOSABLE], a.rdx))
+        249u32 => hr_some(ss_reject_connect(st, a.rcx, a.r8, false))
+        250u32 => hr_some(ss_reject_connect(st, a.rcx, a.r9, false))
+        251u32 => hr_some(ss_reject_connect(st, a.rcx, a.arg(4u64), false))
+        252u32 => hr_some(ss_reject_connect(st, a.rcx, a.r9, true))
+        253u32 => hr_some(vt_jv_type(st, a.rcx, a.rdx))
+        254u32 => hr_some(vt_to_string(mut st, a.rcx, a.rdx))
+        255u32 => hr_some(vt_jv_get_str(mut st, a.rcx, a.rdx))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_4(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match slot {
+        256u32 => hr_some(vt_jv_get_num(st, a.rcx, a.rdx))
+        257u32 => hr_some(vt_jv_get_bool(st, a.rcx, a.rdx))
+        258u32 => hr_some(vt_jv_get_arr(mut st, a.rcx, a.rdx))
+        259u32 => hr_some(vt_jv_get_obj(mut st, a.rcx, a.rdx))
+        260u32 => hr_some(jarr_get_typed_at(mut st, a.rcx, a.u32(1u64), 0u32, a.r8))
+        261u32 => hr_some(jarr_get_typed_at(mut st, a.rcx, a.u32(1u64), 1u32, a.r8))
+        262u32 => hr_some(jarr_get_typed_at(mut st, a.rcx, a.u32(1u64), 2u32, a.r8))
+        263u32 => hr_some(jarr_get_typed_at(mut st, a.rcx, a.u32(1u64), 3u32, a.r8))
+        264u32 => hr_some(jarr_get_typed_at(mut st, a.rcx, a.u32(1u64), 4u32, a.r8))
+        265u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonArr) else { return hr_some(E_POINTER) }
+            match jarr_clone_item(mut st, did, a.u32(1u64)) {
+                .Ok(p) => {
+                    let _ = guest_wr_u64(a.r8, p)
+                    hr_some(S_OK)
+                }
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        266u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonArr) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u32(a.rdx, low_u32(st.json_arrs[did.to_u64()].items.len())))
+        }
+        267u32 => hr_some(jvec_get_view(mut st, a.rcx, a.rdx))
+        268u32 => {
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonArr) else { return hr_some(E_POINTER) }
+            let i = did.to_u64()
+            for k in 0u64..st.json_arrs[i].items.len() {
+                if st.json_arrs[i].items[k] == a.rdx {
+                    let _ = guest_wr_u32(a.r8, low_u32(k))
+                    let _ = guest_wr_u8(a.r9, 1u8)
+                    return hr_some(S_OK)
+                }
+            }
+            let _ = guest_wr_u32(a.r8, 0u32)
+            let _ = guest_wr_u8(a.r9, 0u8)
+            hr_some(S_OK)
+        }
+        269u32 => hr_some(jvec_set_at(mut st, a.rcx, a.u32(1u64), a.r8))
+        270u32 => hr_some(jvec_insert_at(mut st, a.rcx, a.u32(1u64), a.r8))
+        271u32 => hr_some(jvec_remove_at(mut st, a.rcx, a.u32(1u64)))
+        272u32 => hr_some(jvec_append(mut st, a.rcx, a.rdx))
+        273u32 => hr_some(jvec_remove_end(mut st, a.rcx))
+        274u32 => hr_some(jvec_clear(mut st, a.rcx))
+        275u32 => hr_some(jvec_get_many(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))
+        276u32 => hr_some(jvec_replace_all(mut st, a.rcx, a.u32(1u64), a.r8))
+        277u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, -1i32, a.r8))
+        278u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonObj) else { return hr_some(E_POINTER) }
+            match jobj_insert_inner(mut st, did, a.rdx, a.r8) {
+                .Ok(_) => hr_some(S_OK)
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        279u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, JSON_VALUE_OBJECT, a.r8))
+        280u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, JSON_VALUE_ARRAY, a.r8))
+        281u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, JSON_VALUE_STRING, a.r8))
+        282u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, JSON_VALUE_NUMBER, a.r8))
+        283u32 => hr_some(jobj_get_named(mut st, a.rcx, a.rdx, JSON_VALUE_BOOLEAN, a.r8))
+        284u32 | 291u32 => hr_some(jmap_lookup(mut st, a.rcx, a.rdx, a.r8))
+        285u32 | 292u32 => {
+            let .Some(did) = jmap_resolve_did(st, a.rcx) else { return hr_some(E_POINTER) }
+            hr_some(write_out_u32(a.rdx, low_u32(st.json_objs[did.to_u64()].entries.len())))
+        }
+        286u32 | 293u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = jmap_resolve_did(st, a.rcx) else { return hr_some(E_POINTER) }
+            let has = st.json_objs[did.to_u64()].entries.contains(hstring_to_str(a.rdx))
+            hr_some(write_out_u8(a.r8, if has { 1u8 } else { 0u8 }))
+        }
+        287u32 => hr_some(jmap_get_view(mut st, a.rcx, a.rdx))
+        288u32 => {
+            if a.r9 == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonObj) else { return hr_some(E_POINTER) }
+            match jobj_insert_inner(mut st, did, a.rdx, a.r8) {
+                .Ok(rep) => hr_some(write_out_u8(a.r9, if rep { 1u8 } else { 0u8 }))
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        289u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonObj) else { return hr_some(E_POINTER) }
+            let k = hstring_to_str(a.rdx)
+            match st.json_objs[did.to_u64()].entries.remove(k) {
+                .Some(old) => {
+                    if old != 0u64 { com_release(mut st, old) }
+                    hr_some(S_OK)
+                }
+                .None => hr_some(E_BOUNDS)
+            }
+        }
+        290u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonObj) else { return hr_some(E_POINTER) }
+            let keys = json_obj_sorted_keys(st, did)
+            let old_vals: Vec<u64> = Vec.with_capacity(keys.len())
+            for k in keys {
+                if st.json_objs[did.to_u64()].entries.lookup(k) is .Some(p) && p != 0u64 {
+                    old_vals.push(p)
+                }
+            }
+            st.json_objs[did.to_u64()].entries.clear()
+            for p in old_vals { com_release(mut st, p) }
+            hr_some(S_OK)
+        }
+        294u32 => {
+            write_null_out(a.rdx)
+            write_null_out(a.r8)
+            hr_some(S_OK)
+        }
+        295u32 => {
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonKvp) else { return hr_some(E_POINTER) }
+            let k = st.json_kvps[did.to_u64()].key.clone()
+            hr_some(write_hstring_out(mut st, a.rdx, k))
+        }
+        296u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(did) = resolve_kind(st, a.rcx, .JsonKvp) else { return hr_some(E_POINTER) }
+            let v = st.json_kvps[did.to_u64()].value_va
+            if v != 0u64 { let _ = com_add_ref(mut st, v) }
+            let _ = guest_wr_u64(a.rdx, v)
+            hr_some(S_OK)
+        }
+        297u32 => hr_some(json_parse_kind(mut st, a.rdx, 0xFFu8, false, a.r8, 0u64))
+        298u32 => hr_some(json_parse_kind(mut st, a.rdx, 0xFFu8, true, a.r8, a.r9))
+        299u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, create_json_bool(mut st, a.u8(1u64) != 0u8))
+            hr_some(S_OK)
+        }
+        300u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            let v = a.xmm1_f64()
+            if !std.f64.is_finite(v) { return hr_some(E_INVALIDARG) }
+            let _ = guest_wr_u64(a.r8, create_json_num(mut st, v))
+            hr_some(S_OK)
+        }
+        301u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, create_json_str(mut st, hstring_to_str(a.rdx)))
+            hr_some(S_OK)
+        }
+        302u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, create_json_null(mut st))
+            hr_some(S_OK)
+        }
+        303u32 => hr_some(json_parse_kind(mut st, a.rdx, JN_ARRAY, false, a.r8, 0u64))
+        304u32 => hr_some(json_parse_kind(mut st, a.rdx, JN_ARRAY, true, a.r8, a.r9))
+        305u32 => hr_some(json_parse_kind(mut st, a.rdx, JN_OBJECT, false, a.r8, 0u64))
+        306u32 => hr_some(json_parse_kind(mut st, a.rdx, JN_OBJECT, true, a.r8, a.r9))
+        _ => .None
+    }
+}
+
+/// Dispatch an internal COM/WinRT vtable method token (`0..VTABLE_SLOT_COUNT`)
+/// with active `Winrt3Host`.
+pub fn dispatch_vtable_slot_with_host(
+    mut st: Winrt3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return .None }
+    if slot < 64u32 {
+        dispatch_vt_0(mut st, slot, a)
+    } else if slot < 128u32 {
+        dispatch_vt_1(mut st, slot, a)
+    } else if slot < 192u32 {
+        dispatch_vt_2(mut st, slot, a)
+    } else if slot < 256u32 {
+        dispatch_vt_3(mut st, slot, a)
+    } else if slot.to_u64() < VTABLE_SLOT_COUNT {
+        dispatch_vt_4(mut st, slot, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch a primary export or internal COM/WinRT vtable VA relative to
+/// `(base, stride)` with active `Winrt3Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Winrt3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a primary export or internal COM/WinRT vtable VA relative to
+/// `(base, stride)` using fail-closed `Winrt3Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Winrt3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt3Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a primary export or internal COM/WinRT vtable VA using `st`'s own
+/// `(dispatch_base, dispatch_stride)` with active `Winrt3Host`.
+pub fn dispatch_va_with_host(
+    mut st: Winrt3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host(mut st, base, stride, va, a)
+}
+
+/// Dispatch a primary export or internal COM/WinRT vtable VA using `st`'s own
+/// `(dispatch_base, dispatch_stride)` and fail-closed `Winrt3Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Winrt3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt3Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: Winrt3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: Winrt3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an exact named export `(dll, name)` with active `Winrt3Host`.
+pub fn dispatch_by_name(
+    mut st: Winrt3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

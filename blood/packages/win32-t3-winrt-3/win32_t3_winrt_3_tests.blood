@@ -1,0 +1,891 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_t3_winrt_3` (Wave W5 slot `0x8D`): dispatch table and
+// registry invariants, fixed ordinals (incl. ordinal-only `#1`), fail-closed
+// behavior under `Winrt3Host.Unavailable`, and end-to-end WinRT COM coverage
+// across all 12 DLLs.
+// Derived from crates/win32-rt/src/misc/{threadpoolwinrt,windows_applicationmodel,
+// windows_globalization,windows_graphics,windows_media_playback_backgroundmediaplayer,
+// windows_media_playback_mediaplayer,windows_networking,windows_networking/retail,
+// windows_networking_connectivity,windows_security_authentication_onlineid,
+// windows_ui,windows_ui_xaml,windows_web}.rs (Wine 11.23 / 12.0-rc2).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_t3_winrt_3
+
+priv const CFG_SPAWN_MODE: u64 = 0x00u64
+priv const CFG_LAST_SPAWN_ID: u64 = 0x04u64
+priv const CFG_SPAWN_COUNT: u64 = 0x08u64
+priv const CFG_CALL_COUNT: u64 = 0x0Cu64
+priv const CFG_LAST_CALL_A2: u64 = 0x20u64
+priv const CFG_SOCK_MODE: u64 = 0x28u64
+priv const CFG_NODELAY_COUNT: u64 = 0x2Cu64
+priv const CFG_CLOSE_COUNT: u64 = 0x30u64
+priv const CFG_RECV_STEP: u64 = 0x34u64
+priv const CFG_RECV_ERR: u64 = 0x38u64
+priv const CFG_SEND_MAX: u64 = 0x3Cu64
+priv const CFG_SEND_TOTAL: u64 = 0x40u64
+priv const CFG_BUF_CAP: u64 = 0x48u64
+priv const CFG_BUF_LEN: u64 = 0x4Cu64
+priv const CFG_BUF_ADDREF: u64 = 0x50u64
+priv const CFG_BUF_CREATE: u64 = 0x54u64
+priv const CFG_NET_MODE: u64 = 0x58u64
+priv const CFG_HN_TYPE: u64 = 0x5Cu64
+priv const CFG_FAKE_OBJ: u64 = 0x68u64
+priv const CFG_FAKE_BUF: u64 = 0x70u64
+priv const CFG_ENV_DE: u64 = 0x78u64
+priv const CFG_BUF_DATA: u64 = 0x100u64
+priv const CFG_SENT_DATA: u64 = 0x200u64
+
+priv fn cfg_r32(cfg: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(cfg + off)).ok() ?? 0u32
+}
+
+priv fn cfg_w32(cfg: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u32(cfg + off, v)).is_ok()
+}
+
+priv fn cfg_r64(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(cfg + off)).ok() ?? 0u64
+}
+
+priv fn cfg_w64(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u64(cfg + off, v)).is_ok()
+}
+
+priv fn cfg_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    cfg_w32(cfg, off, cfg_r32(cfg, off) + 1u32)
+}
+
+priv fn make_sockaddr_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Vec<u8> {
+    let v = alloc_zero_vec_u8(16u64)
+    v[0u64] = 2u8
+    v[1u64] = 0u8
+    v[2u64] = (port >> 8u16).to_u8()
+    v[3u64] = (port & 0xFFu16).to_u8()
+    v[4u64] = a
+    v[5u64] = b
+    v[6u64] = c
+    v[7u64] = d
+    move v
+}
+
+priv fn make_sockaddr_v6_loopback(port: u16) -> Vec<u8> {
+    let v = alloc_zero_vec_u8(28u64)
+    v[0u64] = 23u8
+    v[1u64] = 0u8
+    v[2u64] = (port >> 8u16).to_u8()
+    v[3u64] = (port & 0xFFu16).to_u8()
+    v[23u64] = 1u8
+    move v
+}
+
+priv layer MockWinrt3Host(cfg: u64): Winrt3Host needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .Some(.None) }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
+    fn call_guest4(fn_va: u64, _a0: u64, _a1: u64, a2: u64, _a3: u64) -> Option<u64> {
+        cfg_inc(cfg, CFG_CALL_COUNT)
+        if fn_va == 0x10030u64 {
+            cfg_w64(cfg, CFG_LAST_CALL_A2, a2)
+        }
+        .Some(0u64)
+    }
+    fn hstring_create(_s: u64, _l: u32) -> HostHresultU64 { HostHresultU64 { handled: false, hr: E_NOTIMPL, value: 0u64 } }
+    fn hstring_delete(_h: u64) -> HostHresult { HostHresult { handled: false, hr: E_NOTIMPL } }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn spawn_async_action(action_id: u32, _a: u64, _h: u64, _p: i32, _o: u32) -> Option<bool> {
+        let mode = cfg_r32(cfg, CFG_SPAWN_MODE)
+        if mode == 0u32 { return .None }
+        cfg_w32(cfg, CFG_LAST_SPAWN_ID, action_id)
+        cfg_inc(cfg, CFG_SPAWN_COUNT)
+        .Some(mode == 1u32)
+    }
+    fn cwd_win_path() -> Option<str> { .Some("C:\\Games\\Demo") }
+    fn create_storage_folder(_p: str) -> Option<u64> { .None }
+    fn get_env(key: str) -> Option<str> {
+        if key == "LANG" && cfg_r32(cfg, CFG_ENV_DE) != 0u32 { .Some("de_DE.UTF-8") } else { .None }
+    }
+    fn get_user_default_geo_name() -> Option<str> { .Some("US") }
+    fn geo_id_for_region_code(code: str) -> Option<i32> {
+        if code == "US" { .Some(244i32) } else { .None }
+    }
+    fn get_geo_info(geo_id: i32, field: u32) -> Option<str> {
+        if geo_id != 244i32 { return .None }
+        match field {
+            4u32 => .Some("US")
+            5u32 => .Some("USA")
+            8u32 => .Some("United States")
+            12u32 => .Some("840")
+            15u32 => .Some("USD")
+            17u32 => .Some("US")
+            _ => .None
+        }
+    }
+    fn get_locale_info(locale: str, field: u32) -> Option<str> {
+        if locale == "de-DE" && field == 0x23u32 { return .Some("1") }
+        if locale == "de-DE" && field == 0x100Cu32 { return .Some("0") }
+        .None
+    }
+    fn create_smtc() -> Option<u64> { .None }
+    fn hostname_get_activation_factory(_c: str, _i: Guid) -> HostHresultU64 {
+        HostHresultU64 { handled: false, hr: CLASS_E_CLASSNOTAVAILABLE, value: 0u64 }
+    }
+    fn create_host_name(_h: str, _ip: u64) -> HostNameResult {
+        let ht = cfg_r32(cfg, CFG_HN_TYPE).cast_signed()
+        let obj = cfg_r64(cfg, CFG_FAKE_OBJ)
+        HostNameResult { handled: true, hr: S_OK, ptr: obj, host_name_type: ht }
+    }
+    fn ws2_getsockopt_protocol_info(_s: u64) -> HostProtoInfoResult {
+        let mode = cfg_r32(cfg, CFG_SOCK_MODE)
+        if mode == 0u32 { return HostProtoInfoResult { handled: false, wsa_err: 0i32, bytes: [] } }
+        let b = alloc_zero_vec_u8(WSAPROTOCOL_INFOW_BYTES)
+        let fam: u8 = if mode == 2u32 { 23u8 } else { 2u8 }
+        let stype: u8 = if mode == 4u32 { 2u8 } else { 1u8 }
+        let proto: u8 = if mode == 4u32 { 17u8 } else { 6u8 }
+        b[WSAPROTOCOL_INFO_FAMILY_OFF] = fam
+        b[WSAPROTOCOL_INFO_TYPE_OFF] = stype
+        b[WSAPROTOCOL_INFO_PROTOCOL_OFF] = proto
+        HostProtoInfoResult { handled: true, wsa_err: 0i32, bytes: move b }
+    }
+    fn ws2_getsockname(_s: u64) -> HostSockAddrResult {
+        let mode = cfg_r32(cfg, CFG_SOCK_MODE)
+        if mode == 2u32 {
+            return HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: make_sockaddr_v6_loopback(50001u16) }
+        }
+        HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: make_sockaddr_v4(127u8, 0u8, 0u8, 1u8, 50001u16) }
+    }
+    fn ws2_getpeername(_s: u64) -> HostSockAddrResult {
+        let mode = cfg_r32(cfg, CFG_SOCK_MODE)
+        if mode == 2u32 {
+            return HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: make_sockaddr_v6_loopback(8080u16) }
+        }
+        if mode == 3u32 {
+            return HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: make_sockaddr_v4(8u8, 8u8, 8u8, 8u8, 8080u16) }
+        }
+        HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: make_sockaddr_v4(127u8, 0u8, 0u8, 1u8, 8080u16) }
+    }
+    fn ws2_set_tcp_nodelay(_s: u64, _n: u32) -> HostWsaResult {
+        cfg_inc(cfg, CFG_NODELAY_COUNT)
+        HostWsaResult { handled: true, wsa_err: 0i32 }
+    }
+    fn ws2_closesocket(_s: u64) -> bool {
+        cfg_inc(cfg, CFG_CLOSE_COUNT)
+        true
+    }
+    fn ws2_try_recv_nonblocking(_s: u64, _max_len: u64) -> HostBytesWsaResult {
+        let err = cfg_r32(cfg, CFG_RECV_ERR).cast_signed()
+        if err != 0i32 { return HostBytesWsaResult { handled: true, wsa_err: err, bytes: [] } }
+        let step = cfg_r32(cfg, CFG_RECV_STEP)
+        cfg_w32(cfg, CFG_RECV_STEP, step + 1u32)
+        if step == 0u32 {
+            return HostBytesWsaResult { handled: true, wsa_err: 0i32, bytes: [0x68u8, 0x65u8] }
+        }
+        if step == 1u32 {
+            return HostBytesWsaResult { handled: true, wsa_err: 0i32, bytes: [0x6Cu8, 0x6Cu8, 0x6Fu8] }
+        }
+        HostBytesWsaResult { handled: true, wsa_err: 0i32, bytes: [] }
+    }
+    fn ws2_try_send_nonblocking(_s: u64, data: [u8]) -> HostU32WsaResult {
+        let mx = cfg_r32(cfg, CFG_SEND_MAX).to_u64()
+        let take = if mx == 0u64 || mx > data.len() { data.len() } else { mx }
+        let off = cfg_r32(cfg, CFG_SEND_TOTAL).to_u64()
+        for i in 0u64..take {
+            let _ = (try port_guest_mem.wr_u8(cfg + CFG_SENT_DATA + off + i, data[i])).is_ok()
+        }
+        cfg_w32(cfg, CFG_SEND_TOTAL, low_u32(off + take))
+        HostU32WsaResult { handled: true, wsa_err: 0i32, count: low_u32(take) }
+    }
+    fn storage_create_buffer(data: [u8]) -> HostHresultU64 {
+        cfg_inc(cfg, CFG_BUF_CREATE)
+        cfg_w32(cfg, CFG_BUF_LEN, low_u32(data.len()))
+        HostHresultU64 { handled: true, hr: S_OK, value: cfg_r64(cfg, CFG_FAKE_BUF) }
+    }
+    fn storage_buffer_info(buf_va: u64) -> HostBufferInfoResult {
+        if buf_va != cfg_r64(cfg, CFG_FAKE_BUF) {
+            return HostBufferInfoResult { handled: true, hr: E_INVALIDARG, capacity: 0u32, length: 0u32 }
+        }
+        HostBufferInfoResult { handled: true, hr: S_OK, capacity: cfg_r32(cfg, CFG_BUF_CAP), length: cfg_r32(cfg, CFG_BUF_LEN) }
+    }
+    fn storage_buffer_read(buf_va: u64, _max_len: u64) -> HostBufferBytesResult {
+        if buf_va != cfg_r64(cfg, CFG_FAKE_BUF) {
+            return HostBufferBytesResult { handled: true, hr: E_INVALIDARG, bytes: [] }
+        }
+        let n = cfg_r32(cfg, CFG_BUF_LEN).to_u64()
+        let out = alloc_zero_vec_u8(n)
+        for i in 0u64..n {
+            out[i] = (try port_guest_mem.rd_u8(cfg + CFG_BUF_DATA + i)).ok() ?? 0u8
+        }
+        HostBufferBytesResult { handled: true, hr: S_OK, bytes: move out }
+    }
+    fn storage_buffer_write(buf_va: u64, data: [u8], new_len: u32) -> HostHresult {
+        if buf_va != cfg_r64(cfg, CFG_FAKE_BUF) {
+            return HostHresult { handled: true, hr: E_INVALIDARG }
+        }
+        for i in 0u64..data.len() {
+            let _ = (try port_guest_mem.wr_u8(cfg + CFG_BUF_DATA + i, data[i])).is_ok()
+        }
+        cfg_w32(cfg, CFG_BUF_LEN, new_len)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn storage_buffer_add_ref(buf_va: u64) -> HostHresult {
+        if buf_va != cfg_r64(cfg, CFG_FAKE_BUF) {
+            return HostHresult { handled: true, hr: E_INVALIDARG }
+        }
+        cfg_inc(cfg, CFG_BUF_ADDREF)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn enumerate_host_interfaces() -> Option<Vec<HostIfAddr>> {
+        if cfg_r32(cfg, CFG_NET_MODE) == 0u32 { return .None }
+        .Some([
+            HostIfAddr { if_name: "en0", addr_str: "192.168.1.10", prefix_len: 24u8, is_loopback: false, iana_type: IANA_WIFI },
+            HostIfAddr { if_name: "lo0", addr_str: "127.0.0.1", prefix_len: 8u8, is_loopback: true, iana_type: 24u32 },
+        ])
+    }
+    fn local_machine_hostname() -> Option<str> { .Some("mac-host") }
+}
+
+priv fn t_call_vt(
+    mut st: Winrt3State,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let vtbl = (try port_guest_mem.rd_u64(obj_va)).ok() ?? 0u64
+    let fn_va = (try port_guest_mem.rd_u64(vtbl + slot * 8u64)).ok() ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_qi(
+    mut st: Winrt3State,
+    obj_va: u64,
+    iid: Guid,
+    scratch: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let _ = write_guid(scratch, iid)
+    cfg_w64(scratch, 16u64, 0u64)
+    let hr = low_u32(t_call_vt(mut st, obj_va, 0u64, Win64Args { rcx: obj_va, rdx: scratch, r8: scratch + 16u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64 })).cast_signed()
+    (hr, cfg_r64(scratch, 16u64))
+}
+
+priv fn t_rel(mut st: Winrt3State, obj_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    low_u32(t_call_vt(mut st, obj_va, 2u64, Win64Args { rcx: obj_va, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64 }))
+}
+
+priv fn t_args(rcx: u64, rdx: u64, r8: u64, r9: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64 }
+}
+
+priv fn t_alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false) else {
+        assert false
+        return 0u64
+    }
+    let _ = (try port_guest_mem.zero(va, 4096u64)).is_ok()
+    va
+}
+
+priv fn t_free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, 4096u64)).is_ok()
+}
+
+test "dispatch contract, 68 exports, ordinals, registry preserve/upgrade, destroy" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8D00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_8E00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 68u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 4u64
+    assert TOTAL_REGISTRY_BINDINGS == 71u64
+    assert DISPATCH_END == DISPATCH_BASE + 68u64 * 16u64
+    assert VTABLE_BASE == DISPATCH_BASE + 0x100u64 * 16u64
+    assert VTABLE_END < DISPATCH_BAND_LIMIT
+    assert SLICE_DLL_NAMES.len() == 12u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 12u64
+    assert NEW_BUILTIN_DOTTED_ALIASES.len() == 11u64
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 4u64
+
+    // Exact 3 XMM1-taking vtable tokens
+    let xmm_cnt: u64 = 0u64
+    for s in 0u64..VTABLE_SLOT_COUNT {
+        if vtable_slot_uses_xmm1(low_u32(s)) { xmm_cnt += 1u64 }
+    }
+    assert xmm_cnt == 3u64
+    assert vtable_slot_uses_xmm1(VT_MP_PUT_RATE)
+    assert vtable_slot_uses_xmm1(VT_MP_PUT_VOL)
+    assert vtable_slot_uses_xmm1(VT_JVS_NUM)
+    assert all_internal_dispatch_vas(DISPATCH_BASE, DISPATCH_STRIDE).len() == VTABLE_SLOT_COUNT
+
+    // Ordinal-only #1 on windows_networking.dll
+    assert is_ordinal_only(18u32)
+    assert export_name_by_id(18u32).is_none()
+    assert export_label_by_id(18u32) == .Some("#1")
+    assert ordinal_for_id(18u32) == .Some(1u16)
+    assert export_id_by_name(DLL_NETWORKING, "#1").is_none()
+    assert export_id_by_ordinal(DLL_NETWORKING, 1u16) == .Some(18u32)
+    assert export_id_by_ordinal("windows.networking.dll", 1u16) == .Some(18u32)
+    assert export_id_by_ordinal(DLL_GLOBALIZATION, 1u16) == .Some(6u32)
+    assert export_id_by_ordinal(DLL_GLOBALIZATION, 2u16) == .Some(7u32)
+    assert export_id_by_ordinal(DLL_GLOBALIZATION, 3u16) == .Some(8u32)
+
+    // Register on empty registry -> 71 bindings; #1 strictly .Ordinal(1), never .Name("#1")
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+
+    let n = register_exports(mut reg)
+    assert n == 71u64
+    assert !reg.contains_direct(DLL_NETWORKING, .Name("#1"))
+    assert reg.contains_direct(DLL_NETWORKING, .Ordinal(1u16))
+    // Dotted alias resolution via DllRegistry
+    assert (try reg.resolve_ordinal("windows.networking.dll", 1u16)) == .Ok(.FnPtr(DISPATCH_BASE + 18u64 * 16u64))
+    assert (try reg.resolve_name("windows.web.dll", "DllMain")) == .Ok(.FnPtr(DISPATCH_BASE + 65u64 * 16u64))
+    // Re-registering preserves all 71 concrete entries
+    assert register_exports(mut reg) == 0u64
+
+    // Preserve .FnPtr and .DataPtr; upgrade .WineStub and .Forward
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_WEB, .Name("DllMain"), .FnPtr(0x1234u64))
+    reg2.register_export(DLL_UI, .Name("DllRegisterServer"), .DataPtr(0x5678u64))
+    reg2.register_export(DLL_NETWORKING, .Ordinal(1u16), .WineStub { module: DLL_NETWORKING, key: .Ordinal(1u16), syscall: false })
+    reg2.register_forward(DLL_UI_XAML, .Name("CreateString"), "combase.dll", .Name("WindowsCreateString"))
+    let n2 = register_exports(mut reg2)
+    assert n2 == 69u64
+    assert (try reg2.resolve_name(DLL_WEB, "DllMain")) == .Ok(.FnPtr(0x1234u64))
+    assert (try reg2.resolve_name(DLL_UI, "DllRegisterServer")) == .Ok(.DataPtr(0x5678u64))
+    assert (try reg2.resolve_ordinal(DLL_NETWORKING, 1u16)) == .Ok(.FnPtr(DISPATCH_BASE + 18u64 * 16u64))
+    assert (try reg2.resolve_name(DLL_UI_XAML, "CreateString")) == .Ok(.FnPtr(DISPATCH_BASE + 46u64 * 16u64))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Winrt3State.new() else {
+            assert false
+            return
+        }
+        assert !st.is_destroyed()
+        assert st.empty_wstr_va() != 0u64
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, t_args(0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}
+
+test "fail-closed defaults, ThreadPool, AppModel, Graphics, UI, XAML, OnlineId, MediaPlayer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_page()
+        let sc = t_alloc_page()
+        let fake_vtbl = cfg + 0x300u64
+        let fake_obj = cfg + 0x380u64
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        cfg_w64(fake_obj, 0u64, fake_vtbl)
+        cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)
+
+        let .Ok(st) = try Winrt3State.new() else {
+            assert false
+            return
+        }
+
+        // Fail-closed under Unavailable
+        assert dispatch_va(mut st, DISPATCH_BASE + 22u64 * 16u64, t_args(0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        assert dispatch_va(mut st, DISPATCH_BASE + 31u64 * 16u64, t_args(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(E_NOTIMPL))
+        assert dispatch_va(mut st, DISPATCH_BASE + 37u64 * 16u64, t_args(0u64, sc, 0u64, 0u64)) == .Some(i32_to_rax(E_INVALIDARG))
+        assert dispatch_va(mut st, DISPATCH_BASE + 63u64 * 16u64, t_args(0u64, sc, 0u64, 0u64)) == .Some(i32_to_rax(E_INVALIDARG))
+        assert dispatch_va(mut st, DISPATCH_BASE + 0u64 * 16u64, t_args(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(S_FALSE))
+        assert dispatch_va(mut st, DISPATCH_BASE + 62u64 * 16u64, t_args(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(S_OK))
+
+        // XAML HSTRING round-trip (CreateString / GetStringLen / GetStringRawBuffer / DeleteString)
+        let _ = guest_wr_u16(sc + 0x100u64, 0x0041u16)
+        let _ = guest_wr_u16(sc + 0x102u64, 0x0042u16)
+        assert dispatch_va(mut st, DISPATCH_BASE + 46u64 * 16u64, t_args(sc + 0x100u64, 2u64, sc, 0u64)) == .Some(i32_to_rax(S_OK))
+        let hs = cfg_r64(sc, 0u64)
+        assert st.owns_hstring(hs)
+        assert dispatch_va(mut st, DISPATCH_BASE + 57u64 * 16u64, t_args(hs, 0u64, 0u64, 0u64)) == .Some(2u64)
+        let raw_buf = dispatch_va(mut st, DISPATCH_BASE + 58u64 * 16u64, t_args(hs, sc + 8u64, 0u64, 0u64)) ?? 0u64
+        assert raw_buf != 0u64
+        assert cfg_r32(sc, 8u64) == 2u32
+        assert dispatch_va(mut st, DISPATCH_BASE + 48u64 * 16u64, t_args(hs, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(S_OK))
+        assert !st.owns_hstring(hs)
+
+        provide { MockWinrt3Host(cfg) } {
+            // ColorHelper.FromArgb (6-arg Win64 call: stack_args_va holds 5th & 6th args)
+            let .Ok(ch_hs) = str_to_hstring(mut st, "Windows.UI.ColorHelper") else {
+            assert false
+            return
+        }
+            assert dispatch_by_id_with_host(mut st, 51u32, t_args(ch_hs, sc, 0u64, 0u64)) == .Some(i32_to_rax(S_OK))
+            let _ = hstring_delete(mut st, ch_hs)
+            let (qhr, chs) = t_qi(mut st, cfg_r64(sc, 0u64), iid_icolor_helper_statics(), sc + 0x40u64)
+            assert qhr == S_OK
+            cfg_w64(sc, 0x80u64, 0x44u64)
+            cfg_w64(sc, 0x88u64, sc + 0x90u64)
+            let c_args = Win64Args { rcx: chs, rdx: 0xAAu64, r8: 0x11u64, r9: 0x22u64, stack_args_va: sc + 0x80u64, xmm0: 0u64, xmm1: 0u64 }
+            assert low_u32(t_call_vt(mut st, chs, 6u64, c_args)).cast_signed() == S_OK
+            assert cfg_r32(sc, 0x90u64) == 0x4422_11AAu32
+            let _ = t_rel(mut st, chs)
+            let _ = t_rel(mut st, cfg_r64(sc, 0u64))
+
+            // ThreadPool: spawn_mode=0 -> E_NOTIMPL, spawn_mode=1 -> S_OK + complete_async_action
+            assert try_get_activation_factory(mut st, "Windows.System.Threading.ThreadPool", iid_ithread_pool_statics(), sc) == .Some(S_OK)
+            let tps = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, tps, 6u64, t_args(tps, fake_obj, sc + 8u64, 0u64))).cast_signed() == E_NOTIMPL
+            cfg_w32(cfg, CFG_SPAWN_MODE, 1u32)
+            assert low_u32(t_call_vt(mut st, tps, 6u64, t_args(tps, fake_obj, sc + 8u64, 0u64))).cast_signed() == S_OK
+            let act = cfg_r64(sc, 8u64)
+            let aid = cfg_r32(cfg, CFG_LAST_SPAWN_ID)
+            assert complete_async_action(mut st, aid, S_OK)
+            assert low_u32(t_call_vt(mut st, act, 8u64, t_args(act, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            let _ = t_rel(mut st, act)
+            let _ = t_rel(mut st, tps)
+
+            // MediaPlayer + xmm1 volume clamping / NaN rejection + BackgroundMediaPlayer singleton
+            assert try_get_activation_factory(mut st, "Windows.Media.Playback.BackgroundMediaPlayer", iid_ibg_media_player_statics(), sc) == .Some(S_OK)
+            let bgs = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, bgs, 6u64, t_args(bgs, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let mp = cfg_r64(sc, 8u64)
+            // put_Volume is slot 23 on IMediaPlayer (6 + 17); get_Volume is slot 22 (6 + 16)
+            assert low_u32(t_call_vt(mut st, mp, 23u64, t_args(mp, 0u64, 0u64, 0u64).with_xmm1(std.f64.to_bits(std.f64.NAN)))).cast_signed() == E_INVALIDARG
+            assert low_u32(t_call_vt(mut st, mp, 23u64, t_args(mp, 0u64, 0u64, 0u64).with_xmm1(std.f64.to_bits(2.5f64)))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, mp, 22u64, t_args(mp, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert std.f64.from_bits(cfg_r64(sc, 16u64)) == 1.0f64
+            // put_PlaybackRate is slot 21 (6 + 15); get_PlaybackRate is slot 20 (6 + 14)
+            assert low_u32(t_call_vt(mut st, mp, 21u64, t_args(mp, 0u64, 0u64, 0u64).with_xmm1(std.f64.to_bits(1.5f64)))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, mp, 20u64, t_args(mp, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert std.f64.from_bits(cfg_r64(sc, 16u64)) == 1.5f64
+            let _ = t_call_vt(mut st, bgs, 14u64, t_args(bgs, 0u64, 0u64, 0u64))
+            let _ = t_rel(mut st, mp)
+            let _ = t_rel(mut st, bgs)
+            assert st.live_count_for_group(DLL_GRP_MP) == 0u32
+            assert st.live_count_for_group(DLL_GRP_BGMP) == 0u32
+
+            // UISettings + IWeakReference live -> resolve OK, released -> resolve NULL
+            assert try_get_activation_factory(mut st, "Windows.UI.ViewManagement.UISettings", iid_iactivation_factory(), sc) == .Some(S_OK)
+            let uisf = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, uisf, 6u64, t_args(uisf, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let uis = cfg_r64(sc, 8u64)
+            let (whr, wsrc) = t_qi(mut st, uis, iid_iweak_reference_source(), sc + 0x40u64)
+            assert whr == S_OK
+            assert low_u32(t_call_vt(mut st, wsrc, 3u64, t_args(wsrc, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            let wref = cfg_r64(sc, 16u64)
+            let _ = t_rel(mut st, wsrc)
+            let _ = write_guid(sc + 0x40u64, iid_iui_settings())
+            assert low_u32(t_call_vt(mut st, wref, 3u64, t_args(wref, sc + 0x40u64, sc + 24u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r64(sc, 24u64) == uis
+            let _ = t_rel(mut st, uis)
+            let _ = t_rel(mut st, uis)
+            assert low_u32(t_call_vt(mut st, wref, 3u64, t_args(wref, sc + 0x40u64, sc + 24u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r64(sc, 24u64) == 0u64
+            let _ = t_rel(mut st, wref)
+
+            // OnlineIdSystemAuthenticator put/get ApplicationId + GetTicketAsync
+            assert try_get_activation_factory(mut st, "Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator", iid_ionlineid_auth_statics(), sc) == .Some(S_OK)
+            let oas = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, oas, 6u64, t_args(oas, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let auth = cfg_r64(sc, 8u64)
+            let _ = write_guid(sc + 0x40u64, iid_iui_settings())
+            assert low_u32(t_call_vt(mut st, auth, 7u64, t_args(auth, sc + 0x40u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, auth, 8u64, t_args(auth, sc + 0x50u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert read_guid(sc + 0x50u64) == .Some(iid_iui_settings())
+            assert low_u32(t_call_vt(mut st, auth, 6u64, t_args(auth, fake_obj, sc + 16u64, 0u64))).cast_signed() == S_OK
+            let _ = t_rel(mut st, cfg_r64(sc, 16u64))
+            let _ = t_rel(mut st, auth)
+            let _ = t_rel(mut st, oas)
+        }
+
+        st.destroy()
+        t_free_page(sc)
+        t_free_page(cfg)
+    }
+}
+
+test "Globalization, Connectivity, Networking ordinal #1, and Web.Json" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_page()
+        let sc = t_alloc_page()
+        let fake_vtbl = cfg + 0x300u64
+        let fake_obj = cfg + 0x380u64
+        let fake_buf = cfg + 0x390u64
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        cfg_w64(fake_obj, 0u64, fake_vtbl)
+        cfg_w64(fake_buf, 0u64, fake_vtbl)
+        cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)
+        cfg_w64(cfg, CFG_FAKE_BUF, fake_buf)
+        cfg_w32(cfg, CFG_HN_TYPE, 0u32)
+        cfg_w32(cfg, CFG_ENV_DE, 1u32)
+        cfg_w32(cfg, CFG_NET_MODE, 1u32)
+
+        assert is_well_formed_bcp47("en-US")
+        assert is_well_formed_bcp47("zh-hans-cn-u-ca-gregory-x-priv")
+        assert is_well_formed_bcp47("i-klingon")
+        assert !is_well_formed_bcp47("")
+        assert !is_well_formed_bcp47("en--US")
+        assert !is_well_formed_bcp47("en-u-ca-u-nu")
+        assert deterministic_adapter_guid("en0") == deterministic_adapter_guid("en0")
+        assert deterministic_adapter_guid("en0") != deterministic_adapter_guid("en1")
+
+        let .Ok(st) = try Winrt3State.new() else {
+            assert false
+            return
+        }
+        provide { MockWinrt3Host(cfg) } {
+            // Globalization: GeographicRegion + Language extension subtags
+            assert try_get_activation_factory(mut st, "Windows.Globalization.GeographicRegion", iid_igeo_region_factory(), sc) == .Some(S_OK)
+            let gf = cfg_r64(sc, 0u64)
+            let .Ok(us_hs) = str_to_hstring(mut st, "US") else {
+            assert false
+            return
+        }
+            assert low_u32(t_call_vt(mut st, gf, 6u64, t_args(gf, us_hs, sc + 8u64, 0u64))).cast_signed() == S_OK
+            let _ = hstring_delete(mut st, us_hs)
+            let geo = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, geo, 8u64, t_args(geo, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            let c3 = cfg_r64(sc, 16u64)
+            assert hstring_to_str(c3) == "USA"
+            let _ = hstring_delete(mut st, c3)
+            let _ = t_rel(mut st, geo)
+
+            assert try_get_activation_factory(mut st, "Windows.Globalization.Language", iid_ilanguage_factory(), sc) == .Some(S_OK)
+            let lf = cfg_r64(sc, 0u64)
+            let .Ok(lt_hs) = str_to_hstring(mut st, "de-DE-u-ca-gregory-co-phonebk") else {
+            assert false
+            return
+        }
+            assert low_u32(t_call_vt(mut st, lf, 6u64, t_args(lf, lt_hs, sc + 8u64, 0u64))).cast_signed() == S_OK
+            let _ = hstring_delete(mut st, lt_hs)
+            let (ehr, lext) = t_qi(mut st, cfg_r64(sc, 8u64), iid_ilanguage_ext_subtags(), sc + 0x40u64)
+            assert ehr == S_OK
+            let .Ok(u_hs) = str_to_hstring(mut st, "u") else {
+            assert false
+            return
+        }
+            assert low_u32(t_call_vt(mut st, lext, 6u64, t_args(lext, u_hs, sc + 16u64, 0u64))).cast_signed() == S_OK
+            let _ = hstring_delete(mut st, u_hs)
+            let vv = cfg_r64(sc, 16u64)
+            assert low_u32(t_call_vt(mut st, vv, 7u64, t_args(vv, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 24u64) == 2u32
+            let _ = t_rel(mut st, vv)
+            let _ = t_rel(mut st, lext)
+            let _ = t_rel(mut st, cfg_r64(sc, 8u64))
+
+            // Connectivity: internet profile & WiFi signal bars
+            assert try_get_activation_factory(mut st, "Windows.Networking.Connectivity.NetworkInformation", iid_inet_info_statics(), sc) == .Some(S_OK)
+            let nis = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, nis, 7u64, t_args(nis, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let cp = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, cp, 7u64, t_args(cp, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 16u64).cast_signed() == NET_CONN_INTERNET_ACCESS
+            let _ = t_rel(mut st, cp)
+            let _ = t_rel(mut st, nis)
+
+            // Networking ordinal #1: validate before zeroing *out
+            cfg_w64(sc, 0x100u64, 0xDEAD_BEEFu64)
+            cfg_w64(sc, 0x80u64, 0u64)
+            cfg_w64(sc, 0x88u64, sc + 0x100u64)
+            let bad = Win64Args { rcx: INVALID_SOCKET_HANDLE, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: sc + 0x80u64, xmm0: 0u64, xmm1: 0u64 }
+            assert dispatch_by_id_with_host(mut st, 18u32, bad) == .Some(i32_to_rax(E_INVALIDARG))
+            assert cfg_r64(sc, 0x100u64) == 0xDEAD_BEEFu64
+
+            // Non-loopback peer (8.8.8.8) rejected BEFORE TCP_NODELAY; socket closed
+            cfg_w32(cfg, CFG_SOCK_MODE, 3u32)
+            let good_args = Win64Args { rcx: 42u64, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: sc + 0x80u64, xmm0: 0u64, xmm1: 0u64 }
+            assert dispatch_by_id_with_host(mut st, 18u32, good_args) == .Some(i32_to_rax(HRESULT_ERROR_NOT_SUPPORTED))
+            assert cfg_r32(cfg, CFG_NODELAY_COUNT) == 0u32
+            assert cfg_r32(cfg, CFG_CLOSE_COUNT) == 1u32
+
+            // IPv4 loopback accepted, TCP_NODELAY=1 applied, ReadAsync (partial + full), WriteAsync, FlushAsync, Close
+            cfg_w32(cfg, CFG_SOCK_MODE, 1u32)
+            assert dispatch_by_id_with_host(mut st, 18u32, good_args) == .Some(i32_to_rax(S_OK))
+            assert cfg_r32(cfg, CFG_NODELAY_COUNT) == 1u32
+            let ss = cfg_r64(sc, 0x100u64)
+            assert ss != 0u64
+            // Control default NoDelay == 1, put rejected with E_ILLEGAL_METHOD_CALL
+            assert low_u32(t_call_vt(mut st, ss, 6u64, t_args(ss, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let ctrl = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, ctrl, 6u64, t_args(ctrl, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert ((try port_guest_mem.rd_u8(sc + 16u64)).ok() ?? 0u8) == 1u8
+            assert low_u32(t_call_vt(mut st, ctrl, 7u64, t_args(ctrl, 0u64, 0u64, 0u64))).cast_signed() == E_ILLEGAL_METHOD_CALL
+            // ReadAsync full (combines "he" + "llo" -> 5 bytes)
+            cfg_w32(cfg, CFG_BUF_CAP, 16u32)
+            assert low_u32(t_call_vt(mut st, ss, 8u64, t_args(ss, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let sin = cfg_r64(sc, 24u64)
+            cfg_w64(sc, 0xA0u64, sc + 32u64)
+            let r_args = Win64Args { rcx: sin, rdx: fake_buf, r8: 5u64, r9: 0u64, stack_args_va: sc + 0xA0u64, xmm0: 0u64, xmm1: 0u64 }
+            assert low_u32(t_call_vt(mut st, sin, 6u64, r_args)).cast_signed() == S_OK
+            assert cfg_r32(cfg, CFG_BUF_LEN) == 5u32
+            let rop = cfg_r64(sc, 32u64)
+            assert low_u32(t_call_vt(mut st, rop, 8u64, t_args(rop, fake_obj, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(cfg, CFG_CALL_COUNT) >= 1u32
+            assert cfg_r64(cfg, CFG_LAST_CALL_A2) == 1u64
+            let _ = t_rel(mut st, rop)
+            // WriteAsync chunked (2 bytes per call)
+            cfg_w32(cfg, CFG_SEND_MAX, 2u32)
+            assert low_u32(t_call_vt(mut st, ss, 9u64, t_args(ss, sc + 40u64, 0u64, 0u64))).cast_signed() == S_OK
+            let sout = cfg_r64(sc, 40u64)
+            assert low_u32(t_call_vt(mut st, sout, 6u64, t_args(sout, fake_buf, sc + 48u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(cfg, CFG_SEND_TOTAL) == 5u32
+            let _ = t_rel(mut st, cfg_r64(sc, 48u64))
+            // Close -> control setter now RO_E_CLOSED
+            let (clhr, cl) = t_qi(mut st, ss, iid_iclosable(), sc + 0x40u64)
+            assert clhr == S_OK
+            assert low_u32(t_call_vt(mut st, cl, 6u64, t_args(cl, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, ctrl, 7u64, t_args(ctrl, 0u64, 0u64, 0u64))).cast_signed() == RO_E_CLOSED
+            let _ = t_rel(mut st, cl)
+            let _ = t_rel(mut st, sout)
+            let _ = t_rel(mut st, sin)
+            let _ = t_rel(mut st, ctrl)
+            let _ = t_rel(mut st, ss)
+
+            // IPv6 loopback accepted
+            cfg_w32(cfg, CFG_SOCK_MODE, 2u32)
+            assert dispatch_by_id_with_host(mut st, 18u32, good_args) == .Some(i32_to_rax(S_OK))
+            let _ = t_rel(mut st, cfg_r64(sc, 0x100u64))
+
+            // Web.Json: RFC 8259 parse, sorted stringify, surrogate pair, errors, xmm1 CreateNumberValue
+            assert try_get_activation_factory(mut st, "Windows.Data.Json.JsonObject", iid_ijson_object_statics(), sc) == .Some(S_OK)
+            let jos = cfg_r64(sc, 0u64)
+            let .Ok(j_hs) = str_to_hstring(mut st, "{\"b\":[1,true,null],\"a\":\"hi\\uD83D\\uDE00\"}") else {
+            assert false
+            return
+        }
+            assert low_u32(t_call_vt(mut st, jos, 6u64, t_args(jos, j_hs, sc + 8u64, 0u64))).cast_signed() == S_OK
+            let _ = hstring_delete(mut st, j_hs)
+            let jo = cfg_r64(sc, 8u64)
+            let (jvhr, jov) = t_qi(mut st, jo, iid_ijson_value(), sc + 0x40u64)
+            assert jvhr == S_OK
+            assert low_u32(t_call_vt(mut st, jov, 7u64, t_args(jov, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            let s_out = cfg_r64(sc, 16u64)
+            let s_txt = hstring_to_str(s_out)
+            assert s_txt.starts_with("{\"a\":\"hi")
+            assert s_txt.ends_with(",\"b\":[1,true,null]}")
+            let _ = hstring_delete(mut st, s_out)
+            // Missing named key -> WEB_E_JSON_VALUE_NOT_FOUND
+            let .Ok(miss_hs) = str_to_hstring(mut st, "nope") else {
+            assert false
+            return
+        }
+            assert low_u32(t_call_vt(mut st, jo, 6u64, t_args(jo, miss_hs, sc + 24u64, 0u64))).cast_signed() == WEB_E_JSON_VALUE_NOT_FOUND
+            let _ = hstring_delete(mut st, miss_hs)
+            let _ = t_rel(mut st, jov)
+            let _ = t_rel(mut st, jo)
+            let _ = t_rel(mut st, jos)
+
+            // Reject lone surrogate & leading zero & non-finite CreateNumberValue
+            assert parse_json_root("\"\\uD800\"") is .Err(e1) && e1 == WEB_E_INVALID_JSON_STRING
+            assert parse_json_root("01") is .Err(e2) && e2 == WEB_E_INVALID_JSON_STRING
+            assert try_get_activation_factory(mut st, "Windows.Data.Json.JsonValue", iid_ijson_value_statics(), sc) == .Some(S_OK)
+            let jvs = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, jvs, 9u64, t_args(jvs, 0u64, sc + 8u64, 0u64).with_xmm1(std.f64.to_bits(std.f64.INFINITY)))).cast_signed() == E_INVALIDARG
+            assert low_u32(t_call_vt(mut st, jvs, 9u64, t_args(jvs, 0u64, sc + 8u64, 0u64).with_xmm1(std.f64.to_bits(42.5f64)))).cast_signed() == S_OK
+            let jn = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, jn, 9u64, t_args(jn, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert std.f64.from_bits(cfg_r64(sc, 16u64)) == 42.5f64
+            let _ = t_rel(mut st, jn)
+            let _ = t_rel(mut st, jvs)
+            assert st.live_count_for_group(DLL_GRP_WEB) == 0u32
+            st.destroy_with_host()
+        }
+
+        t_free_page(sc)
+        t_free_page(cfg)
+    }
+}
+
+test "AppModel, Graphics, UI helpers, GlobPrefs, Socket edge cases, and JSON IVector/IMap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_page()
+        let sc = t_alloc_page()
+        let fake_vtbl = cfg + 0x300u64
+        let fake_obj = cfg + 0x380u64
+        let fake_buf = cfg + 0x390u64
+        for s in 0u64..12u64 { cfg_w64(fake_vtbl, s * 8u64, 0x10000u64 + s * 16u64) }
+        cfg_w64(fake_obj, 0u64, fake_vtbl)
+        cfg_w64(fake_buf, 0u64, fake_vtbl)
+        cfg_w64(cfg, CFG_FAKE_OBJ, fake_obj)
+        cfg_w64(cfg, CFG_FAKE_BUF, fake_buf)
+        cfg_w32(cfg, CFG_ENV_DE, 1u32)
+
+        let .Ok(st) = try Winrt3State.new() else {
+            assert false
+            return
+        }
+        provide { MockWinrt3Host(cfg) } {
+            // Package + PackageId + empty Dependencies + InstalledLocation fail-closed
+            assert try_get_activation_factory(mut st, "Windows.ApplicationModel.Package", iid_ipackage_statics(), sc) == .Some(S_OK)
+            let ps = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, ps, 6u64, t_args(ps, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let pkg = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, pkg, 6u64, t_args(pkg, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            let pid = cfg_r64(sc, 16u64)
+            assert low_u32(t_call_vt(mut st, pid, 13u64, t_args(pid, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let fam = cfg_r64(sc, 24u64)
+            assert hstring_to_str(fam) == "Application_0000000000000"
+            let _ = hstring_delete(mut st, fam)
+            assert low_u32(t_call_vt(mut st, pkg, 7u64, t_args(pkg, sc + 24u64, 0u64, 0u64))).cast_signed() == E_NOTIMPL
+            assert low_u32(t_call_vt(mut st, pkg, 9u64, t_args(pkg, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let deps = cfg_r64(sc, 24u64)
+            assert low_u32(t_call_vt(mut st, deps, 7u64, t_args(deps, sc + 32u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 32u64) == 0u32
+            let _ = t_rel(mut st, deps)
+            let _ = t_rel(mut st, pid)
+            let _ = t_rel(mut st, pkg)
+
+            // DisplayInformation 1 / 4 / 5 + AdvancedColorInfo
+            assert try_get_activation_factory(mut st, "Windows.Graphics.Display.DisplayInformation", iid_idisplay_info_statics(), sc) == .Some(S_OK)
+            let dis = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, dis, 6u64, t_args(dis, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let di = cfg_r64(sc, 8u64)
+            let (d4hr, di4) = t_qi(mut st, di, iid_idisplay_info4(), sc + 0x40u64)
+            assert d4hr == S_OK
+            assert low_u32(t_call_vt(mut st, di4, 6u64, t_args(di4, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 16u64) == 1920u32
+            let (d5hr, di5) = t_qi(mut st, di, iid_idisplay_info5(), sc + 0x40u64)
+            assert d5hr == S_OK
+            assert low_u32(t_call_vt(mut st, di5, 6u64, t_args(di5, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let aci = cfg_r64(sc, 24u64)
+            assert low_u32(t_call_vt(mut st, aci, 16u64, t_args(aci, ADVANCED_COLOR_KIND_SDR.cast_unsigned().to_u64(), sc + 32u64, 0u64))).cast_signed() == S_OK
+            assert ((try port_guest_mem.rd_u8(sc + 32u64)).ok() ?? 0u8) == 1u8
+            let _ = t_rel(mut st, aci)
+            let _ = t_rel(mut st, di5)
+            let _ = t_rel(mut st, di4)
+            let _ = t_rel(mut st, di)
+
+            // Networking: Bluetooth host rejected before taking socket ownership
+            cfg_w32(cfg, CFG_HN_TYPE, HOST_NAME_TYPE_BLUETOOTH.cast_unsigned())
+            let _ = guest_wr_u16(sc + 0x200u64, 0x0041u16)
+            let _ = guest_wr_u16(sc + 0x202u64, 0u16)
+            cfg_w64(sc, 0x80u64, 0u64)
+            cfg_w64(sc, 0x88u64, sc + 0x100u64)
+            let bt_args = Win64Args { rcx: 99u64, rdx: 0u64, r8: 0u64, r9: sc + 0x200u64, stack_args_va: sc + 0x80u64, xmm0: 0u64, xmm1: 0u64 }
+            assert dispatch_by_id_with_host(mut st, 18u32, bt_args) == .Some(i32_to_rax(HRESULT_ERROR_NOT_SUPPORTED))
+            assert cfg_r32(cfg, CFG_CLOSE_COUNT) == 0u32
+
+            // Networking: partial ReadAsync, WSAEWOULDBLOCK, FlushAsync, SessionKey
+            cfg_w32(cfg, CFG_HN_TYPE, 0u32)
+            cfg_w32(cfg, CFG_SOCK_MODE, 1u32)
+            let _ = guest_wr_u32(sc + 0x220u64, 0x0403_0201u32)
+            let sk_args = Win64Args { rcx: 77u64, rdx: 4u64, r8: sc + 0x220u64, r9: 0u64, stack_args_va: sc + 0x80u64, xmm0: 0u64, xmm1: 0u64 }
+            assert dispatch_by_id_with_host(mut st, 18u32, sk_args) == .Some(i32_to_rax(S_OK))
+            let ss = cfg_r64(sc, 0x100u64)
+            assert low_u32(t_call_vt(mut st, ss, 7u64, t_args(ss, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let ssi = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, ssi, 15u64, t_args(ssi, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(cfg, CFG_BUF_CREATE) == 1u32
+            assert cfg_r64(sc, 16u64) == fake_buf
+            assert low_u32(t_call_vt(mut st, ss, 8u64, t_args(ss, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let sin = cfg_r64(sc, 24u64)
+            cfg_w32(cfg, CFG_BUF_CAP, 16u32)
+            cfg_w32(cfg, CFG_RECV_STEP, 0u32)
+            cfg_w64(sc, 0xA0u64, sc + 32u64)
+            let p_args = Win64Args { rcx: sin, rdx: fake_buf, r8: 5u64, r9: INPUT_STREAM_OPTIONS_PARTIAL.to_u64(), stack_args_va: sc + 0xA0u64, xmm0: 0u64, xmm1: 0u64 }
+            assert low_u32(t_call_vt(mut st, sin, 6u64, p_args)).cast_signed() == S_OK
+            assert cfg_r32(cfg, CFG_BUF_LEN) == 2u32
+            let _ = t_rel(mut st, cfg_r64(sc, 32u64))
+            cfg_w32(cfg, CFG_RECV_ERR, WSAEWOULDBLOCK.cast_unsigned())
+            assert low_u32(t_call_vt(mut st, sin, 6u64, p_args)).cast_signed() == S_OK
+            let wop = cfg_r64(sc, 32u64)
+            assert low_u32(t_call_vt(mut st, wop, 10u64, t_args(wop, sc + 40u64, 0u64, 0u64))).cast_signed() == hresult_from_win32_i32(WSAEWOULDBLOCK)
+            let _ = t_rel(mut st, wop)
+            assert low_u32(t_call_vt(mut st, ss, 9u64, t_args(ss, sc + 48u64, 0u64, 0u64))).cast_signed() == S_OK
+            let sout = cfg_r64(sc, 48u64)
+            assert low_u32(t_call_vt(mut st, sout, 7u64, t_args(sout, sc + 56u64, 0u64, 0u64))).cast_signed() == S_OK
+            let fop = cfg_r64(sc, 56u64)
+            assert low_u32(t_call_vt(mut st, fop, 8u64, t_args(fop, sc + 64u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert ((try port_guest_mem.rd_u8(sc + 64u64)).ok() ?? 0u8) == 1u8
+            let _ = t_rel(mut st, fop)
+            let _ = t_rel(mut st, sout)
+            let _ = t_rel(mut st, sin)
+            let _ = t_rel(mut st, ssi)
+            let _ = t_rel(mut st, ss)
+
+            // GlobalizationPreferences (de-DE -> 24HourClock, weekStartsOn=1 Monday) + ApplicationLanguages
+            assert try_get_activation_factory(mut st, "Windows.System.UserProfile.GlobalizationPreferences", iid_iglob_prefs_statics(), sc) == .Some(S_OK)
+            let gps = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, gps, 11u64, t_args(gps, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 8u64) == 1u32
+            assert try_get_activation_factory(mut st, "Windows.Globalization.ApplicationLanguages", iid_iapp_langs_statics(), sc) == .Some(S_OK)
+            let als = cfg_r64(sc, 0u64)
+            let .Ok(fr_hs) = str_to_hstring(mut st, "fr-fr") else {
+                assert false
+                return
+            }
+            assert low_u32(t_call_vt(mut st, als, 7u64, t_args(als, fr_hs, 0u64, 0u64))).cast_signed() == S_OK
+            let _ = hstring_delete(mut st, fr_hs)
+            assert low_u32(t_call_vt(mut st, als, 6u64, t_args(als, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert hstring_to_str(cfg_r64(sc, 8u64)) == "fr-FR"
+            let _ = hstring_delete(mut st, cfg_r64(sc, 8u64))
+
+            // JSON depth > 128 rejected; JsonArray IVector & JsonObject IMap/IMapView/IIterator/KVP
+            let deep = std.bytes.Bytes.new()
+            for _ in 0u64..130u64 { deep.push_byte(0x5Bu8) }
+            for _ in 0u64..130u64 { deep.push_byte(0x5Du8) }
+            let deep_s = (try deep.to_str()).ok() ?? ""
+            assert parse_json_root(deep_s) is .Err(ed) && ed == WEB_E_INVALID_JSON_STRING
+
+            assert try_get_activation_factory(mut st, "Windows.Data.Json.JsonArray", iid_iactivation_factory(), sc) == .Some(S_OK)
+            let jaf = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, jaf, 6u64, t_args(jaf, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let ja = cfg_r64(sc, 8u64)
+            assert low_u32(t_call_vt(mut st, ja, 6u64, t_args(ja, 0u64, 0u64, 0u64))).cast_signed() == E_INVALIDARG
+            let (_, jvec) = t_qi(mut st, ja, iid_ivector_json_val(), sc + 0x40u64)
+            // Append NULL -> JsonVal::Null (slot 13 = 6 + 7)
+            assert low_u32(t_call_vt(mut st, jvec, 13u64, t_args(jvec, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            // Size (slot 7)
+            assert low_u32(t_call_vt(mut st, jvec, 7u64, t_args(jvec, sc + 16u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert cfg_r32(sc, 16u64) == 1u32
+            // InsertAt 0, RemoveAt 1, RemoveAtEnd
+            assert low_u32(t_call_vt(mut st, jvec, 11u64, t_args(jvec, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, jvec, 12u64, t_args(jvec, 1u64, 0u64, 0u64))).cast_signed() == S_OK
+            let (_, jstr) = t_qi(mut st, ja, iid_istringable(), sc + 0x40u64)
+            assert low_u32(t_call_vt(mut st, jstr, 6u64, t_args(jstr, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert hstring_to_str(cfg_r64(sc, 24u64)) == "[null]"
+            let _ = hstring_delete(mut st, cfg_r64(sc, 24u64))
+            let _ = t_rel(mut st, jstr)
+            let _ = t_rel(mut st, jvec)
+            let _ = t_rel(mut st, ja)
+            let _ = t_rel(mut st, jaf)
+
+            assert try_get_activation_factory(mut st, "Windows.Data.Json.JsonObject", iid_iactivation_factory(), sc) == .Some(S_OK)
+            let jof = cfg_r64(sc, 0u64)
+            assert low_u32(t_call_vt(mut st, jof, 6u64, t_args(jof, sc + 8u64, 0u64, 0u64))).cast_signed() == S_OK
+            let jo = cfg_r64(sc, 8u64)
+            let (_, jmap) = t_qi(mut st, jo, iid_imap_json(), sc + 0x40u64)
+            let .Ok(ka) = str_to_hstring(mut st, "k1") else {
+                assert false
+                return
+            }
+            assert low_u32(t_call_vt(mut st, jmap, 10u64, t_args(jmap, ka, 0u64, sc + 16u64))).cast_signed() == S_OK
+            assert ((try port_guest_mem.rd_u8(sc + 16u64)).ok() ?? 1u8) == 0u8
+            assert low_u32(t_call_vt(mut st, jmap, 10u64, t_args(jmap, ka, 0u64, sc + 16u64))).cast_signed() == S_OK
+            assert ((try port_guest_mem.rd_u8(sc + 16u64)).ok() ?? 0u8) == 1u8
+            let (_, jitbl) = t_qi(mut st, jo, iid_iiterable_kvp_json(), sc + 0x40u64)
+            assert low_u32(t_call_vt(mut st, jitbl, 6u64, t_args(jitbl, sc + 24u64, 0u64, 0u64))).cast_signed() == S_OK
+            let jiter = cfg_r64(sc, 24u64)
+            assert low_u32(t_call_vt(mut st, jiter, 6u64, t_args(jiter, sc + 32u64, 0u64, 0u64))).cast_signed() == S_OK
+            let kvp = cfg_r64(sc, 32u64)
+            assert low_u32(t_call_vt(mut st, kvp, 6u64, t_args(kvp, sc + 40u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert hstring_to_str(cfg_r64(sc, 40u64)) == "k1"
+            let _ = hstring_delete(mut st, cfg_r64(sc, 40u64))
+            assert low_u32(t_call_vt(mut st, jmap, 11u64, t_args(jmap, ka, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, jmap, 11u64, t_args(jmap, ka, 0u64, 0u64))).cast_signed() == E_BOUNDS
+            let _ = hstring_delete(mut st, ka)
+            let _ = t_rel(mut st, kvp)
+            let _ = t_rel(mut st, jiter)
+            let _ = t_rel(mut st, jitbl)
+            let _ = t_rel(mut st, jmap)
+            let _ = t_rel(mut st, jo)
+            let _ = t_rel(mut st, jof)
+            assert st.live_count_for_group(DLL_GRP_WEB) == 0u32
+            st.destroy_with_host()
+        }
+        t_free_page(sc)
+        t_free_page(cfg)
+    }
+}

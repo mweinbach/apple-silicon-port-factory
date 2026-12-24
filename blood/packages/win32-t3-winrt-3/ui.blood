@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_ui.rs
+// (adapted from Wine 11.23 dlls/windows.ui/).
+// Copyright the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `windows_ui.dll`: `Windows.UI.ViewManagement` (`UISettings`,
+/// `AccessibilitySettings`, `UIViewSettings`, `InputPane`),
+/// `Windows.UI.Core.CoreWindow`, `IWeakReferenceSource`, and DLL exports.
+namespace win32_t3_winrt_3
+
+priv fn write_rgb_dword_color(out: u64, c: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ch_from_argb(0xFFu8, (c & 0xFFu32).to_u8(), ((c >> 8u32) & 0xFFu32).to_u8(), ((c >> 16u32) & 0xFFu32).to_u8(), out)
+}
+
+priv fn uis1_ui_element_color(element: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    match element {
+        0i32 => ch_from_argb(255u8, 153u8, 180u8, 209u8, out)
+        1i32 | 3i32 | 4i32 | 10i32 | 12i32 | 1001i32 => ch_from_argb(255u8, 0u8, 0u8, 0u8, out)
+        2i32 => ch_from_argb(255u8, 240u8, 240u8, 240u8, out)
+        5i32 => ch_from_argb(255u8, 109u8, 109u8, 109u8, out)
+        6i32 => ch_from_argb(255u8, 0u8, 120u8, 215u8, out)
+        7i32 | 11i32 | 1004i32 | 1010i32 | 1011i32 => ch_from_argb(255u8, 255u8, 255u8, 255u8, out)
+        8i32 => ch_from_argb(255u8, 0u8, 102u8, 204u8, out)
+        9i32 => ch_from_argb(255u8, 191u8, 205u8, 219u8, out)
+        1000i32 => write_rgb_dword_color(out, ACCENT_PALETTE[3u64])
+        1002i32 => ch_from_argb(255u8, 102u8, 102u8, 102u8, out)
+        1003i32 => ch_from_argb(255u8, 153u8, 153u8, 153u8, out)
+        _ => ch_from_argb(0u8, 0u8, 0u8, 0u8, out)
+    }
+}
+
+priv fn uis3_get_color_value(color_type: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    match color_type {
+        0i32 => ch_from_argb(255u8, 255u8, 255u8, 255u8, out)
+        1i32 => ch_from_argb(255u8, 0u8, 0u8, 0u8, out)
+        2i32 => write_rgb_dword_color(out, ACCENT_PALETTE[6u64])
+        3i32 => write_rgb_dword_color(out, ACCENT_PALETTE[5u64])
+        4i32 => write_rgb_dword_color(out, ACCENT_PALETTE[4u64])
+        5i32 => write_rgb_dword_color(out, ACCENT_PALETTE[3u64])
+        6i32 => write_rgb_dword_color(out, ACCENT_PALETTE[2u64])
+        7i32 => write_rgb_dword_color(out, ACCENT_PALETTE[1u64])
+        8i32 => write_rgb_dword_color(out, ACCENT_PALETTE[0u64])
+        9i32 => ch_from_argb(255u8, 215u8, 95u8, 0u8, out)
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn create_ui_settings(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(
+        mut st,
+        .UiSettings,
+        0u32,
+        DLL_GRP_STATIC,
+        false,
+        1u32,
+        [IFACE_UIS, IFACE_UIS2, IFACE_UIS3, IFACE_UIS4, IFACE_UIS5, IFACE_WEAK_SRC],
+    )
+}
+
+priv fn create_accessibility_settings(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .AccSettings, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_ACC])
+}
+
+priv fn create_ui_view_settings(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .UiViewSettings, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_UIVS])
+}
+
+priv fn create_input_pane(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .InputPane, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_IP, IFACE_IP2])
+}
+
+priv fn uivs_get_for_window(
+    mut st: Winrt3State,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let obj = create_ui_view_settings(mut st)
+    qi_fresh_out(mut st, obj, iid, ppv)
+}
+
+priv fn ip_get_for_window(
+    mut st: Winrt3State,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let obj = create_input_pane(mut st)
+    qi_fresh_out(mut st, obj, iid, ppv)
+}
+
+priv fn ip_get_occluded_rect(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_f32(out + 0u64, 0.0f32)
+    let _ = guest_wr_f32(out + 4u64, 0.0f32)
+    let _ = guest_wr_f32(out + 8u64, 0.0f32)
+    let _ = guest_wr_f32(out + 12u64, 0.0f32)
+    S_OK
+}
+
+priv fn ui_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match class_name {
+        "Windows.UI.ViewManagement.UISettings" => {
+            let f = get_or_create_singleton(mut st, SF_UI_SETTINGS, .UiSettingsFac, [IFACE_ACT_FAC])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.UI.ViewManagement.AccessibilitySettings" => {
+            let f = get_or_create_singleton(mut st, SF_ACC_SETTINGS, .AccSettingsFac, [IFACE_ACT_FAC])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.UI.ViewManagement.UIViewSettings" => {
+            let f = get_or_create_singleton(mut st, SF_UI_VIEW_SETTINGS, .UiViewSettingsFac, [IFACE_ACT_FAC, IFACE_UIVS_STAT, IFACE_UIVS_INTEROP])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.UI.ViewManagement.InputPane" => {
+            let f = get_or_create_singleton(mut st, SF_INPUT_PANE, .InputPaneFac, [IFACE_ACT_FAC, IFACE_IP_STAT, IFACE_IP_STAT2, IFACE_IP_INTEROP])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.UI.Core.CoreWindow" => {
+            let f = get_or_create_singleton(mut st, SF_CORE_WINDOW, .CoreWindowFac, [IFACE_ACT_FAC, IFACE_CW_STAT])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        _ => .None
+    }
+}
+
+priv fn ui_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    ui_try_factory(mut st, hstring_to_str(class_id), iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}

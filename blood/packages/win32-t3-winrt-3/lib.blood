@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{threadpoolwinrt,windows_applicationmodel,
+// windows_globalization,windows_graphics,windows_media_playback_backgroundmediaplayer,
+// windows_media_playback_mediaplayer,windows_networking,windows_networking/retail,
+// windows_networking_connectivity,windows_security_authentication_onlineid,
+// windows_ui,windows_ui_xaml,windows_web}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free runtime state (`Winrt3State`), sealed `PROT_READ` static
+/// vtable page builder, unified COM/WinRT object table, reference counting with
+/// deferred iterative release, `IUnknown`/`IInspectable` dispatch, event-token
+/// registry, singleton factory cache, and idempotent `.destroy()`.
+namespace win32_t3_winrt_3
+
+// ---------------------------------------------------------------------------
+// Static interface vtable table indices (`0..82`)
+// ---------------------------------------------------------------------------
+
+priv const IFACE_ACT_FAC: u64 = 0u64
+priv const IFACE_CLOSABLE: u64 = 1u64
+priv const IFACE_STRINGABLE: u64 = 2u64
+priv const IFACE_ASYNC_INFO: u64 = 3u64
+priv const IFACE_ITERABLE: u64 = 4u64
+priv const IFACE_ITERATOR: u64 = 5u64
+priv const IFACE_VECTOR_VIEW: u64 = 6u64
+priv const IFACE_ASYNC_OP: u64 = 7u64
+priv const IFACE_ASYNC_OP_PROG: u64 = 8u64
+priv const IFACE_REF_U8: u64 = 9u64
+priv const IFACE_WEAK_REF: u64 = 10u64
+priv const IFACE_WEAK_SRC: u64 = 11u64
+priv const IFACE_TP_STATICS: u64 = 12u64
+priv const IFACE_PKG_ID: u64 = 13u64
+priv const IFACE_PKG: u64 = 14u64
+priv const IFACE_PKG_STATICS: u64 = 15u64
+priv const IFACE_DM_STATICS: u64 = 16u64
+priv const IFACE_DM_STATICS2: u64 = 17u64
+priv const IFACE_LANG: u64 = 18u64
+priv const IFACE_LANG2: u64 = 19u64
+priv const IFACE_LANG3: u64 = 20u64
+priv const IFACE_LANG_EXT: u64 = 21u64
+priv const IFACE_LANG_FAC: u64 = 22u64
+priv const IFACE_LANG_STATICS: u64 = 23u64
+priv const IFACE_GP_STATICS: u64 = 24u64
+priv const IFACE_GEO: u64 = 25u64
+priv const IFACE_GEO_FAC: u64 = 26u64
+priv const IFACE_GEO_STATICS: u64 = 27u64
+priv const IFACE_AL_STATICS: u64 = 28u64
+priv const IFACE_ACI: u64 = 29u64
+priv const IFACE_DI: u64 = 30u64
+priv const IFACE_DI4: u64 = 31u64
+priv const IFACE_DI5: u64 = 32u64
+priv const IFACE_DI_STATICS: u64 = 33u64
+priv const IFACE_MP: u64 = 34u64
+priv const IFACE_MP2: u64 = 35u64
+priv const IFACE_BG_STATICS: u64 = 36u64
+priv const IFACE_OID_REQ: u64 = 37u64
+priv const IFACE_OID_RES: u64 = 38u64
+priv const IFACE_OID_AUTH: u64 = 39u64
+priv const IFACE_OID_AUTH_STAT: u64 = 40u64
+priv const IFACE_OID_REQ_FAC: u64 = 41u64
+priv const IFACE_UIS: u64 = 42u64
+priv const IFACE_UIS2: u64 = 43u64
+priv const IFACE_UIS3: u64 = 44u64
+priv const IFACE_UIS4: u64 = 45u64
+priv const IFACE_UIS5: u64 = 46u64
+priv const IFACE_ACC: u64 = 47u64
+priv const IFACE_UIVS: u64 = 48u64
+priv const IFACE_UIVS_STAT: u64 = 49u64
+priv const IFACE_UIVS_INTEROP: u64 = 50u64
+priv const IFACE_IP: u64 = 51u64
+priv const IFACE_IP2: u64 = 52u64
+priv const IFACE_IP_STAT: u64 = 53u64
+priv const IFACE_IP_STAT2: u64 = 54u64
+priv const IFACE_IP_INTEROP: u64 = 55u64
+priv const IFACE_CW_STAT: u64 = 56u64
+priv const IFACE_CH_STAT: u64 = 57u64
+priv const IFACE_CC: u64 = 58u64
+priv const IFACE_SEC_SET: u64 = 59u64
+priv const IFACE_NET_ITEM: u64 = 60u64
+priv const IFACE_NET_ADAPTER: u64 = 61u64
+priv const IFACE_IP_INFO: u64 = 62u64
+priv const IFACE_CP: u64 = 63u64
+priv const IFACE_CP2: u64 = 64u64
+priv const IFACE_NI_STAT: u64 = 65u64
+priv const IFACE_SSC: u64 = 66u64
+priv const IFACE_SSI: u64 = 67u64
+priv const IFACE_SIN: u64 = 68u64
+priv const IFACE_SOUT: u64 = 69u64
+priv const IFACE_SS: u64 = 70u64
+priv const IFACE_JV: u64 = 71u64
+priv const IFACE_JA: u64 = 72u64
+priv const IFACE_JVEC: u64 = 73u64
+priv const IFACE_JO: u64 = 74u64
+priv const IFACE_JMAP: u64 = 75u64
+priv const IFACE_JMV: u64 = 76u64
+priv const IFACE_JKVP: u64 = 77u64
+priv const IFACE_JVS: u64 = 78u64
+priv const IFACE_JVS2: u64 = 79u64
+priv const IFACE_JAS: u64 = 80u64
+priv const IFACE_JOS: u64 = 81u64
+priv const IFACE_COUNT: u64 = 82u64
+
+// ---------------------------------------------------------------------------
+// Object table types & side-table records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ObjKind {
+    Dead
+    HStringVec
+    HStringIter
+    ObjVec
+    ObjIter
+    CompletedAsync
+    RefU8
+    WeakRef
+    ThreadPoolFac
+    AsyncAction
+    PackageFac
+    Package
+    PackageId
+    DesignModeFac
+    LangFac
+    Language
+    GlobPrefFac
+    GeoFac
+    GeoRegion
+    AppLangFac
+    DisplayInfoFac
+    DisplayInfo
+    AdvancedColorInfo
+    MediaPlayerFac
+    MediaPlayer
+    BgMediaPlayerFac
+    OnlineIdAuthFac
+    OnlineIdAuth
+    OnlineIdReqFac
+    OnlineIdReq
+    OnlineIdRes
+    UiSettingsFac
+    UiSettings
+    AccSettingsFac
+    AccSettings
+    UiViewSettingsFac
+    UiViewSettings
+    InputPaneFac
+    InputPane
+    CoreWindowFac
+    ColorHelperFac
+    NetInfoFac
+    ConnProfile
+    ConnCost
+    SecSettings
+    NetItem
+    NetAdapter
+    IpInfo
+    StreamSocket
+    StreamSocketCtrl
+    StreamSocketInfo
+    SocketInputStream
+    SocketOutputStream
+    SocketAsyncOp
+    JsonValFac
+    JsonVal
+    JsonArrFac
+    JsonArr
+    JsonObjFac
+    JsonObj
+    JsonMapView
+    JsonMapIter
+    JsonKvp
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjRef {
+    obj_id: u32
+    iface_id: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjSlot {
+    live: bool
+    gen: u32
+    refs: u32
+    singleton: bool
+    dll_grp: u8
+    kind: ObjKind
+    data_id: u32
+    base_va: u64
+    iface_count: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct EventSub {
+    obj_id: u32
+    channel: u8
+    handler_va: u64
+}
+
+priv struct HStringVecData {
+    live: bool
+    items: Vec<str>
+    index: u32
+}
+
+priv struct ObjVecData {
+    live: bool
+    vec_kind: u8
+    items: Vec<u64>
+    index: u32
+}
+
+priv struct CompletedAsyncData {
+    live: bool
+    op_iid: Guid
+    class_name: str
+    id: u32
+    status: i32
+    error_code: i32
+    closed: bool
+    handler_set: bool
+    handler_va: u64
+    result_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WeakRefData {
+    live: bool
+    target_obj_id: u32
+    target_gen: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsyncActionData {
+    live: bool
+    id: u32
+    action_iface_va: u64
+    work_handler_va: u64
+    status: i32
+    error_code: i32
+    completed_set: bool
+    completed_handler_va: u64
+    completed_invoked: bool
+}
+
+priv struct LangData {
+    live: bool
+    tag: str
+}
+
+priv struct GeoData {
+    live: bool
+    code: str
+    code2: str
+    code3: str
+    num: str
+    display_name: str
+    currency: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MediaPlayerData {
+    live: bool
+    auto_play: bool
+    natural_duration: i64
+    position: i64
+    buffering_progress: f64
+    current_state: i32
+    is_looping: bool
+    is_muted: bool
+    playback_rate: f64
+    volume: f64
+    audio_category: i32
+    audio_device_type: i32
+    smtc_va: u64
+}
+
+priv struct OnlineIdReqData {
+    live: bool
+    service: str
+    policy: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct OnlineIdResData {
+    live: bool
+    status: i32
+    extended_error: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct OnlineIdAuthData {
+    live: bool
+    app_id: Guid
+    user_va: u64
+}
+
+priv struct ConnData {
+    live: bool
+    name: str
+    guid_val: Guid
+    iana_type: u32
+    connectivity: i32
+    network_types: u32
+    adapter_va: u64
+    prefix_len: u8
+}
+
+priv struct SocketCoreData {
+    live: bool
+    refs: u32
+    socket: u64
+    closed: bool
+    no_delay: bool
+    keep_alive: bool
+    outbound_buffer_size: u32
+    quality_of_service: i32
+    outbound_unicast_hop_limit: u8
+    local_address_va: u64
+    local_port: str
+    remote_address_va: u64
+    remote_port: str
+    remote_host_name_va: u64
+    remote_service_name: str
+    protection_level: i32
+    session_key: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv enum SocketAsyncPayload {
+    Bool(u8)
+    U32(u32)
+    Buffer(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SocketAsyncData {
+    live: bool
+    op_iid: Guid
+    id: u32
+    hr: i32
+    payload: SocketAsyncPayload
+    completed_va: u64
+    progress_va: u64
+    closed: bool
+}
+
+priv struct JsonPrimData {
+    live: bool
+    value_type: i32
+    bool_val: bool
+    num_val: f64
+    str_val: str
+}
+
+priv struct JsonArrData {
+    live: bool
+    items: Vec<u64>
+}
+
+priv struct JsonObjData {
+    live: bool
+    entries: Map<str, u64>
+}
+
+priv struct JsonMapIterData {
+    live: bool
+    entries: Vec<(str, u64)>
+    index: u32
+}
+
+priv struct JsonKvpData {
+    live: bool
+    key: str
+    value_va: u64
+}
+
+// Singleton factory slot indices (0..14).
+priv const SF_THREADPOOL: u64 = 0u64
+priv const SF_PACKAGE: u64 = 1u64
+priv const SF_DESIGN_MODE: u64 = 2u64
+priv const SF_LANG: u64 = 3u64
+priv const SF_GLOB_PREF: u64 = 4u64
+priv const SF_GEO: u64 = 5u64
+priv const SF_APP_LANG: u64 = 6u64
+priv const SF_DISPLAY_INFO: u64 = 7u64
+priv const SF_UI_SETTINGS: u64 = 8u64
+priv const SF_ACC_SETTINGS: u64 = 9u64
+priv const SF_UI_VIEW_SETTINGS: u64 = 10u64
+priv const SF_INPUT_PANE: u64 = 11u64
+priv const SF_CORE_WINDOW: u64 = 12u64
+priv const SF_COLOR_HELPER: u64 = 13u64
+priv const SF_COUNT: u64 = 14u64
+
+/// Owned, global-free runtime state for `win32_t3_winrt_3`.
+/// Call `.destroy()` when tearing down the guest process (idempotent).
+pub struct Winrt3State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv vtbls: Vec<u64>
+    priv heap: win32_rt_base.GuestHeap
+    priv hstrings: Set<u64>
+    priv task_mem: Set<u64>
+    priv objs: Vec<ObjSlot>
+    priv iface_map: Map<u64, ObjRef>
+    priv events: Map<i64, EventSub>
+    priv singletons: Vec<u64>
+    priv live_counts: [u32; 6]
+    priv next_async_id: u32
+    priv next_event_token: i64
+    priv primary_lang_override: str
+    priv display_auto_rotation: u32
+    priv bg_singleton_player: u64
+    priv socket_media_streaming: bool
+    priv hostname_media_streaming: bool
+    priv hs_vecs: Vec<HStringVecData>
+    priv obj_vecs: Vec<ObjVecData>
+    priv comp_asyncs: Vec<CompletedAsyncData>
+    priv weak_refs: Vec<WeakRefData>
+    priv async_actions: Vec<AsyncActionData>
+    priv langs: Vec<LangData>
+    priv geos: Vec<GeoData>
+    priv media_players: Vec<MediaPlayerData>
+    priv oid_reqs: Vec<OnlineIdReqData>
+    priv oid_ress: Vec<OnlineIdResData>
+    priv oid_auths: Vec<OnlineIdAuthData>
+    priv conns: Vec<ConnData>
+    priv socket_cores: Vec<SocketCoreData>
+    priv socket_asyncs: Vec<SocketAsyncData>
+    priv json_prims: Vec<JsonPrimData>
+    priv json_arrs: Vec<JsonArrData>
+    priv json_objs: Vec<JsonObjData>
+    priv json_map_iters: Vec<JsonMapIterData>
+    priv json_kvps: Vec<JsonKvpData>
+    priv destroyed: bool
+}
+
+priv fn write_vtbl_raw(
+    base: u64,
+    stride: u64,
+    mut cursor: u64,
+    limit: u64,
+    tokens: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let start = cursor
+    let need = tokens.len() * 8u64
+    if start + need > limit {
+        fail port_guest_mem.MemError.InvalidLength
+    }
+    for i in 0u64..tokens.len() {
+        let va = base + (VTABLE_BASE_INDEX + tokens[i].to_u64()) * stride
+        port_guest_mem.wr_u64(cursor, va)?
+        cursor += 8u64
+    }
+    start
+}
+
+priv fn write_vtbl_insp(
+    base: u64,
+    stride: u64,
+    mut cursor: u64,
+    limit: u64,
+    extra: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let all: Vec<u32> = Vec.with_capacity(6u64 + extra.len())
+    all.push(VT_QI)
+    all.push(VT_ADD_REF)
+    all.push(VT_RELEASE)
+    all.push(VT_GET_IIDS)
+    all.push(VT_GET_RCN)
+    all.push(VT_GET_TRUST)
+    for t in extra { all.push(t) }
+    write_vtbl_raw(base, stride, mut cursor, limit, all.view_of())?
+}
+
+priv fn populate_vtables(
+    base: u64,
+    stride: u64,
+    page_va: u64,
+    page_len: u64,
+) -> Result<Vec<u64>, port_guest_mem.MemError> needs { port_guest_mem.GuestMemSys } {
+    let vt: Vec<u64> = Vec.with_capacity(IFACE_COUNT)
+    for _ in 0u64..IFACE_COUNT { vt.push(0u64) }
+    let cur = page_va + STATIC_OFF_VTABLES
+    let lim = page_va + page_len
+    let e0a = VT_EV_ADD_BASE
+    let e0r = VT_EV_REM_BASE
+    let e1a = VT_EV_ADD_BASE + 1u32
+    let e1r = VT_EV_REM_BASE + 1u32
+
+    let res: Result<(), port_guest_mem.MemError> = try {
+        vt[IFACE_ACT_FAC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_ACTIVATE])?
+        vt[IFACE_CLOSABLE] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CLOSE])?
+        vt[IFACE_STRINGABLE] = write_vtbl_insp(base, stride, mut cur, lim, [VT_TO_STRING])?
+        vt[IFACE_ASYNC_INFO] = write_vtbl_insp(base, stride, mut cur, lim, [VT_AI_GET_ID, VT_AI_GET_STATUS, VT_AI_GET_ERROR, VT_AI_CANCEL, VT_AI_CLOSE])?
+        vt[IFACE_ITERABLE] = write_vtbl_insp(base, stride, mut cur, lim, [VT_ITERABLE_FIRST])?
+        vt[IFACE_ITERATOR] = write_vtbl_insp(base, stride, mut cur, lim, [VT_ITER_CURRENT, VT_ITER_HAS_CURRENT, VT_ITER_MOVE_NEXT, VT_ITER_GET_MANY])?
+        vt[IFACE_VECTOR_VIEW] = write_vtbl_insp(base, stride, mut cur, lim, [VT_VV_GET_AT, VT_VV_GET_SIZE, VT_VV_INDEX_OF, VT_VV_GET_MANY])?
+        vt[IFACE_ASYNC_OP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_AO_PUT_COMPLETED, VT_AO_GET_COMPLETED, VT_AO_GET_RESULTS])?
+        vt[IFACE_ASYNC_OP_PROG] = write_vtbl_insp(base, stride, mut cur, lim, [VT_AO_PUT_PROGRESS, VT_AO_GET_PROGRESS, VT_AO_PUT_COMPLETED, VT_AO_GET_COMPLETED, VT_AO_GET_RESULTS])?
+        vt[IFACE_REF_U8] = write_vtbl_insp(base, stride, mut cur, lim, [VT_REF_U8_GET_VALUE])?
+        vt[IFACE_WEAK_REF] = write_vtbl_raw(base, stride, mut cur, lim, [VT_QI, VT_ADD_REF, VT_RELEASE, VT_WEAK_RESOLVE])?
+        vt[IFACE_WEAK_SRC] = write_vtbl_raw(base, stride, mut cur, lim, [VT_QI, VT_ADD_REF, VT_RELEASE, VT_WEAK_SRC_GET])?
+        vt[IFACE_TP_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_TP_RUN, VT_TP_RUN_PRIO, VT_TP_RUN_PRIO_OPTS])?
+        vt[IFACE_PKG_ID] = write_vtbl_insp(base, stride, mut cur, lim, [VT_PKGID_NAME, VT_PKGID_VERSION, VT_PKGID_ARCH, VT_PKGID_RESID, VT_PKGID_PUB, VT_PKGID_PUBID, VT_PKGID_FULL, VT_PKGID_FAMILY])?
+        vt[IFACE_PKG] = write_vtbl_insp(base, stride, mut cur, lim, [VT_PKG_ID, VT_PKG_INST_LOC, VT_PKG_IS_FW, VT_PKG_DEPS])?
+        vt[IFACE_PKG_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_PKG_CURRENT])?
+        vt[IFACE_DM_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DM_ENABLED])?
+        vt[IFACE_DM_STATICS2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DM_ENABLED2])?
+        vt[IFACE_LANG] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG_TAG, VT_LANG_DISPLAY, VT_LANG_NATIVE, VT_LANG_SCRIPT])?
+        vt[IFACE_LANG2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG2_LAYOUT])?
+        vt[IFACE_LANG3] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG3_ABBREV])?
+        vt[IFACE_LANG_EXT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG_EXT_SUBTAGS])?
+        vt[IFACE_LANG_FAC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG_CREATE])?
+        vt[IFACE_LANG_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_LANG_IS_WELL_FORMED, VT_LANG_CUR_INPUT])?
+        vt[IFACE_GP_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_GP_CALENDARS, VT_GP_CLOCKS, VT_GP_CURRENCIES, VT_GP_LANGUAGES, VT_GP_HOME_REGION, VT_GP_WEEK_START])?
+        vt[IFACE_GEO] = write_vtbl_insp(base, stride, mut cur, lim, [VT_GEO_CODE, VT_GEO_CODE2, VT_GEO_CODE3, VT_GEO_NUM, VT_GEO_DISPLAY, VT_GEO_NATIVE, VT_GEO_CURRENCIES])?
+        vt[IFACE_GEO_FAC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_GEO_CREATE])?
+        vt[IFACE_GEO_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_GEO_IS_SUPPORTED])?
+        vt[IFACE_AL_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_AL_GET_PRIMARY, VT_AL_PUT_PRIMARY, VT_AL_GET_LANGS, VT_AL_GET_MANIFEST])?
+        vt[IFACE_ACI] = write_vtbl_insp(base, stride, mut cur, lim, [VT_ACI_KIND, VT_ACI_RED, VT_ACI_GREEN, VT_ACI_BLUE, VT_ACI_WHITE, VT_ACI_MAX_LUM, VT_ACI_MIN_LUM, VT_ACI_MAX_AVG, VT_ACI_SDR_WHITE, VT_ACI_HDR_SUP, VT_ACI_KIND_AVAIL])?
+        vt[IFACE_DI] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DI_ORIENT, VT_DI_ORIENT, e0a, e0r, VT_DI_RES_SCALE, VT_DI_DPI, VT_DI_DPI, VT_DI_DPI, e0a, e0r, VT_DI_STEREO, e0a, e0r, VT_DI_COLOR_PROFILE, e0a, e0r])?
+        vt[IFACE_DI4] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DI4_WIDTH, VT_DI4_HEIGHT])?
+        vt[IFACE_DI5] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DI5_ACI, e0a, e0r])?
+        vt[IFACE_DI_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_DIS_FOR_VIEW, VT_DIS_GET_AUTOROT, VT_DIS_PUT_AUTOROT, e0a, e0r])?
+
+        let mp_extra: Vec<u32> = [
+            VT_MP_GET_AUTOPLAY, VT_MP_PUT_AUTOPLAY, VT_MP_GET_NATDUR, VT_MP_GET_POS,
+            VT_MP_PUT_POS, VT_MP_GET_BUF, VT_MP_GET_STATE, VT_MP_GET_TRUE,
+            VT_MP_GET_TRUE, VT_MP_GET_LOOP, VT_MP_PUT_LOOP, VT_MP_GET_FALSE,
+            VT_MP_GET_MUTED, VT_MP_PUT_MUTED, VT_MP_GET_RATE, VT_MP_PUT_RATE,
+            VT_MP_GET_VOL, VT_MP_PUT_VOL, VT_MP_GET_MARKERS,
+        ]
+        for ch in 0u32..10u32 {
+            mp_extra.push(VT_EV_ADD_BASE + ch)
+            mp_extra.push(VT_EV_REM_BASE + ch)
+        }
+        mp_extra.push(VT_MP_PLAY)
+        mp_extra.push(VT_MP_PAUSE)
+        mp_extra.push(VT_MP_SET_URI)
+        vt[IFACE_MP] = write_vtbl_insp(base, stride, mut cur, lim, mp_extra.view_of())?
+
+        vt[IFACE_MP2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_MP2_SMTC, VT_MP2_GET_CAT, VT_MP2_PUT_CAT, VT_MP2_GET_DEV, VT_MP2_PUT_DEV])?
+        vt[IFACE_BG_STATICS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_BG_CURRENT, e0a, e0r, e1a, e1r, VT_BG_SEND, VT_BG_SEND, VT_BG_IS_PLAYING, VT_BG_SHUTDOWN])?
+        vt[IFACE_OID_REQ] = write_vtbl_insp(base, stride, mut cur, lim, [VT_OID_REQ_SVC, VT_OID_REQ_POL])?
+        vt[IFACE_OID_RES] = write_vtbl_insp(base, stride, mut cur, lim, [VT_OID_RES_IDENT, VT_OID_RES_STATUS, VT_OID_RES_ERR])?
+        vt[IFACE_OID_AUTH] = write_vtbl_insp(base, stride, mut cur, lim, [VT_OID_GET_TICKET, VT_OID_PUT_APPID, VT_OID_GET_APPID, VT_OID_GET_USER])?
+        vt[IFACE_OID_AUTH_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_OID_GET_DEFAULT, VT_OID_GET_FOR_USER])?
+        vt[IFACE_OID_REQ_FAC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_OID_CREATE_REQ, VT_OID_CREATE_REQ_ADV])?
+        vt[IFACE_UIS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIS_HAND, VT_UIS_CURSOR, VT_UIS_SCROLL, VT_UIS_SCROLL, VT_UIS_SCROLL, VT_UIS_MSGDUR, VT_UIS_ANIM, VT_UIS_CARETBROWSE, VT_UIS_CARETBLINK, VT_UIS_CARETW, VT_UIS_DBLCLK, VT_UIS_HOVER, VT_UIS_ELEMCOLOR])?
+        vt[IFACE_UIS2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIS2_SCALE, e0a, e0r])?
+        vt[IFACE_UIS3] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIS3_COLOR, e0a, e0r])?
+        vt[IFACE_UIS4] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIS4_ADVFX, e0a, e0r])?
+        vt[IFACE_UIS5] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIS5_AUTOHIDE, e0a, e0r])?
+        vt[IFACE_ACC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_ACC_HC, VT_ACC_SCHEME, e0a, e0r])?
+        vt[IFACE_UIVS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIVS_MODE])?
+        vt[IFACE_UIVS_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIVS_FOR_VIEW])?
+        vt[IFACE_UIVS_INTEROP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_UIVS_FOR_WIN])?
+        vt[IFACE_IP] = write_vtbl_insp(base, stride, mut cur, lim, [e0a, e0r, e0a, e0r, VT_IP_RECT])?
+        vt[IFACE_IP2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_IP2_SHOW, VT_IP2_HIDE])?
+        vt[IFACE_IP_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_IP_FOR_VIEW])?
+        vt[IFACE_IP_STAT2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_IP_FOR_CTX])?
+        vt[IFACE_IP_INTEROP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_IP_FOR_WIN])?
+        vt[IFACE_CW_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CW_FOR_THREAD])?
+        vt[IFACE_CH_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CH_FROM_ARGB])?
+        vt[IFACE_CC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CC_TYPE, VT_CC_FALSE, VT_CC_FALSE, VT_CC_FALSE])?
+        vt[IFACE_SEC_SET] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SS_ZERO, VT_SS_ZERO])?
+        vt[IFACE_NET_ITEM] = write_vtbl_insp(base, stride, mut cur, lim, [VT_NI_ID, VT_NI_TYPES])?
+        vt[IFACE_NET_ADAPTER] = write_vtbl_insp(base, stride, mut cur, lim, [VT_NA_BPS, VT_NA_BPS, VT_NA_IANA, VT_NA_ITEM, VT_NA_ID, VT_NA_PROF_ASYNC])?
+        vt[IFACE_IP_INFO] = write_vtbl_insp(base, stride, mut cur, lim, [VT_IPI_ADAPTER, VT_IPI_PREFIX])?
+        vt[IFACE_CP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CP_NAME, VT_CP_CONN, VT_CP_NETNAMES, VT_CP_COST, VT_CP_NOTIMPL1, VT_CP_ADAPTER, VT_CP_NOTIMPL3, VT_CP_NOTIMPL4, VT_CP_SEC])?
+        vt[IFACE_CP2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_CP2_WWAN, VT_CP2_WLAN, VT_CP2_NULL, VT_CP2_NULL, VT_CP2_NULL, VT_CP2_SIGBARS, VT_CP2_DOMAIN, VT_CP2_USAGE_ASYNC, VT_CP2_INTERVALS_ASYNC])?
+        vt[IFACE_NI_STAT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_NIS_PROFILES, VT_NIS_INET, VT_NIS_LANIDS, VT_NIS_HOSTNAMES, VT_NIS_PROXY, VT_NIS_SORTED, e0a, e0r])?
+        vt[IFACE_SSC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SSC_GET_NODELAY, VT_SSC_PUT, VT_SSC_GET_KEEPALIVE, VT_SSC_PUT, VT_SSC_GET_OUTBUF, VT_SSC_PUT, VT_SSC_GET_QOS, VT_SSC_PUT, VT_SSC_GET_HOP, VT_SSC_PUT])?
+        vt[IFACE_SSI] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SSI_LOCAL_ADDR, VT_SSI_LOCAL_PORT, VT_SSI_REMOTE_HOST, VT_SSI_REMOTE_ADDR, VT_SSI_REMOTE_SVC, VT_SSI_REMOTE_PORT, VT_SSI_RTT, VT_SSI_BW, VT_SSI_PROT, VT_SSI_SESSKEY])?
+        vt[IFACE_SIN] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SIN_READ_ASYNC])?
+        vt[IFACE_SOUT] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SOUT_WRITE_ASYNC, VT_SOUT_FLUSH_ASYNC])?
+        vt[IFACE_SS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_SS_CONTROL, VT_SS_INFO, VT_SS_IN, VT_SS_OUT, VT_SS_CONN2, VT_SS_CONN3, VT_SS_CONN3, VT_SS_CONN4, VT_SS_UPGRADE_SSL])?
+        vt[IFACE_JV] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JV_TYPE, VT_JV_STRINGIFY, VT_JV_GET_STR, VT_JV_GET_NUM, VT_JV_GET_BOOL, VT_JV_GET_ARR, VT_JV_GET_OBJ])?
+        vt[IFACE_JA] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JA_OBJ_AT, VT_JA_ARR_AT, VT_JA_STR_AT, VT_JA_NUM_AT, VT_JA_BOOL_AT])?
+        vt[IFACE_JVEC] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JVEC_GET_AT, VT_JVEC_SIZE, VT_JVEC_VIEW, VT_JVEC_INDEX_OF, VT_JVEC_SET_AT, VT_JVEC_INSERT_AT, VT_JVEC_REMOVE_AT, VT_JVEC_APPEND, VT_JVEC_REMOVE_END, VT_JVEC_CLEAR, VT_JVEC_GET_MANY, VT_JVEC_REPLACE_ALL])?
+        vt[IFACE_JO] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JO_GET_VAL, VT_JO_SET_VAL, VT_JO_GET_OBJ, VT_JO_GET_ARR, VT_JO_GET_STR, VT_JO_GET_NUM, VT_JO_GET_BOOL])?
+        vt[IFACE_JMAP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JMAP_LOOKUP, VT_JMAP_SIZE, VT_JMAP_HAS_KEY, VT_JMAP_VIEW, VT_JMAP_INSERT, VT_JMAP_REMOVE, VT_JMAP_CLEAR])?
+        vt[IFACE_JMV] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JMV_LOOKUP, VT_JMV_SIZE, VT_JMV_HAS_KEY, VT_JMV_SPLIT])?
+        vt[IFACE_JKVP] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JKVP_KEY, VT_JKVP_VAL])?
+        vt[IFACE_JVS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JVS_PARSE, VT_JVS_TRY_PARSE, VT_JVS_BOOL, VT_JVS_NUM, VT_JVS_STR])?
+        vt[IFACE_JVS2] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JVS2_NULL])?
+        vt[IFACE_JAS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JAS_PARSE, VT_JAS_TRY_PARSE])?
+        vt[IFACE_JOS] = write_vtbl_insp(base, stride, mut cur, lim, [VT_JOS_PARSE, VT_JOS_TRY_PARSE])?
+    }
+    match res {
+        .Ok(_) => .Ok(move vt)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Construct a `Winrt3State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Winrt3State.new() -> Winrt3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Winrt3State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `Winrt3State` rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Winrt3State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Winrt3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX, dispatch_stride) else { fail .DispatchOverflow }
+    if checked_add64(dispatch_base, span).is_none() { fail .DispatchOverflow }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+    let _ = guest_zero(page_va, page_len)
+    let vtbls = match populate_vtables(dispatch_base, dispatch_stride, page_va, page_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    let singletons: Vec<u64> = Vec.with_capacity(SF_COUNT)
+    for _ in 0u64..SF_COUNT { singletons.push(0u64) }
+
+    Winrt3State {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        vtbls: move vtbls
+        heap: move heap
+        hstrings: Set.new()
+        task_mem: Set.new()
+        objs: []
+        iface_map: Map.new()
+        events: Map.new()
+        singletons: move singletons
+        live_counts: [0u32; 6]
+        next_async_id: 1u32
+        next_event_token: 1i64
+        primary_lang_override: ""
+        display_auto_rotation: 0u32
+        bg_singleton_player: 0u64
+        socket_media_streaming: false
+        hostname_media_streaming: false
+        hs_vecs: []
+        obj_vecs: []
+        comp_asyncs: []
+        weak_refs: []
+        async_actions: []
+        langs: []
+        geos: []
+        media_players: []
+        oid_reqs: []
+        oid_ress: []
+        oid_auths: []
+        conns: []
+        socket_cores: []
+        socket_asyncs: []
+        json_prims: []
+        json_arrs: []
+        json_objs: []
+        json_map_iters: []
+        json_kvps: []
+        destroyed: false
+    }
+}
+
+/// Return `true` after `Winrt3State.destroy()` has run.
+pub fn Winrt3State.is_destroyed(st: Winrt3State) -> bool { st.destroyed }
+
+/// Return the sealed read-only empty NUL `WCHAR` address (0 after destroy).
+pub fn Winrt3State.empty_wstr_va(st: Winrt3State) -> u64 {
+    if st.destroyed || st.static_page_va == 0u64 { 0u64 } else { st.static_page_va + STATIC_OFF_EMPTY_WSTR }
+}
+
+/// Return the live object count tracked for one `DLL_GRP_*` (`0..=5`).
+pub fn Winrt3State.live_count_for_group(st: Winrt3State, grp: u8) -> u32 {
+    if grp.to_u64() >= 6u64 { 0u32 } else { st.live_counts[grp.to_u64()] }
+}
+
+/// Return `true` iff `va` is a guest COM interface pointer owned by `st`.
+pub fn Winrt3State.owns_object_va(st: Winrt3State, va: u64) -> bool {
+    !st.destroyed && st.iface_map.contains(va)
+}
+
+/// Return `true` iff `h` is a locally allocated fallback `HSTRING` owned by `st`.
+pub fn Winrt3State.owns_hstring(st: Winrt3State, h: u64) -> bool {
+    !st.destroyed && st.hstrings.contains(h)
+}
+
+/// Delete a locally allocated fallback `HSTRING` owned by `st`.
+pub fn Winrt3State.delete_local_hstring(
+    mut st: Winrt3State,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt3Host.Unavailable } {
+        hstring_delete(mut st, h)
+    }
+}
+
+/// Return `true` iff `ptr` is a locally allocated fallback `CoTaskMem` block owned by `st`.
+pub fn Winrt3State.owns_task_mem(st: Winrt3State, ptr: u64) -> bool {
+    !st.destroyed && st.task_mem.contains(ptr)
+}
+
+/// Free a locally allocated fallback `CoTaskMem` block owned by `st`.
+pub fn Winrt3State.free_task_mem(
+    mut st: Winrt3State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 || !st.task_mem.remove(ptr) { return false }
+    (try st.heap.free(ptr)).is_ok()
+}
+
+/// Current `SetSocketMediaStreamingMode` flag (`windows_networking.dll`).
+pub fn Winrt3State.socket_media_streaming_mode(st: Winrt3State) -> bool { st.socket_media_streaming }
+
+/// Current `SetHostNameMediaStreamingMode` flag (`windows_networking_connectivity.dll`).
+pub fn Winrt3State.hostname_media_streaming_mode(st: Winrt3State) -> bool { st.hostname_media_streaming }
+
+/// Unmap the sealed static vtable page, destroy the owned `GuestHeap`, and release
+/// all tracked state. Idempotent.
+pub fn Winrt3State.destroy(mut st: Winrt3State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.vtbls.clear()
+    st.hstrings.clear()
+    st.task_mem.clear()
+    st.objs.clear()
+    st.iface_map.clear()
+    st.events.clear()
+    st.singletons.clear()
+    st.live_counts = [0u32; 6]
+    st.bg_singleton_player = 0u64
+    st.hs_vecs.clear()
+    st.obj_vecs.clear()
+    st.comp_asyncs.clear()
+    st.weak_refs.clear()
+    st.async_actions.clear()
+    st.langs.clear()
+    st.geos.clear()
+    st.media_players.clear()
+    st.oid_reqs.clear()
+    st.oid_ress.clear()
+    st.oid_auths.clear()
+    st.conns.clear()
+    st.socket_cores.clear()
+    st.socket_asyncs.clear()
+    st.json_prims.clear()
+    st.json_arrs.clear()
+    st.json_objs.clear()
+    st.json_map_iters.clear()
+    st.json_kvps.clear()
+    if st.static_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+        st.static_page_va = 0u64
+        st.static_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Tear down `Winrt3State`, also closing any live owned `StreamSocket` handles
+/// and releasing external COM delegates via `Winrt3Host`. Idempotent.
+pub fn Winrt3State.destroy_with_host(
+    mut st: Winrt3State,
+) needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if st.destroyed { return }
+    for i in 0u64..st.socket_cores.len() {
+        if st.socket_cores[i].live && st.socket_cores[i].socket != INVALID_SOCKET_HANDLE {
+            let s = st.socket_cores[i].socket
+            st.socket_cores[i].socket = INVALID_SOCKET_HANDLE
+            st.socket_cores[i].closed = true
+            let _ = Winrt3Host.ws2_closesocket(s)
+        }
+    }
+    st.destroy()
+}

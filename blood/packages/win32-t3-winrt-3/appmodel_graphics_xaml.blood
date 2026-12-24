@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{windows_applicationmodel,
+// windows_graphics,windows_ui_xaml}.rs
+// (adapted from Wine 11.23 dlls/{windows.applicationmodel,windows.graphics,
+// windows.ui.xaml}/).
+// Copyright the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// WinRT implementations for:
+/// - `windows_applicationmodel.dll` (`Package`, `PackageId`, `DesignMode`)
+/// - `windows_graphics.dll` (`DisplayInformation`, `AdvancedColorInfo`)
+/// - `windows_ui_xaml.dll` (`ColorHelper` + all 16 DLL exports)
+namespace win32_t3_winrt_3
+
+// ===========================================================================
+// `windows_applicationmodel.dll`
+// ===========================================================================
+
+priv const RC_PACKAGE: str = "Windows.ApplicationModel.Package"
+priv const RC_DESIGN_MODE: str = "Windows.ApplicationModel.DesignMode"
+
+priv fn create_package_id(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .PackageId, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_PKG_ID])
+}
+
+priv fn create_package(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .Package, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_PKG])
+}
+
+priv fn pkg_get_installed_location(
+    mut st: Winrt3State,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let cwd = match Winrt3Host.cwd_win_path() {
+        .Some(p) => if p.is_empty() { "C:\\" } else { p }
+        .None => "C:\\"
+    }
+    let .Some(folder) = Winrt3Host.create_storage_folder(cwd) else {
+        write_null_out(out)
+        return E_NOTIMPL
+    }
+    if folder == 0u64 {
+        write_null_out(out)
+        return E_OUTOFMEMORY
+    }
+    let res = com_qi_external(mut st, folder, iid_istorage_folder())
+    com_release(mut st, folder)
+    match res {
+        .Ok(iface) => {
+            let _ = guest_wr_u64(out, iface)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn pkg_id_get_version(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u16(out + 0u64, 1u16)
+    let _ = guest_wr_u16(out + 2u64, 0u16)
+    let _ = guest_wr_u16(out + 4u64, 0u16)
+    let _ = guest_wr_u16(out + 6u64, 0u16)
+    S_OK
+}
+
+priv fn pkg_statics_get_current(
+    mut st: Winrt3State,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u64(out, create_package(mut st))
+    S_OK
+}
+
+priv fn pkg_get_id(mut st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out, create_package_id(mut st))
+    S_OK
+}
+
+priv fn pkg_get_dependencies(mut st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out, create_obj_vector_view(mut st, VEC_KIND_PACKAGE, []))
+    S_OK
+}
+
+priv fn appmodel_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if class_name == RC_PACKAGE {
+        let fac = get_or_create_singleton(mut st, SF_PACKAGE, .PackageFac, [IFACE_ACT_FAC, IFACE_PKG_STATICS])
+        return .Some(qi_singleton_out(mut st, fac, iid, out))
+    }
+    if class_name == RC_DESIGN_MODE {
+        let fac = get_or_create_singleton(mut st, SF_DESIGN_MODE, .DesignModeFac, [IFACE_ACT_FAC, IFACE_DM_STATICS, IFACE_DM_STATICS2])
+        return .Some(qi_singleton_out(mut st, fac, iid, out))
+    }
+    .None
+}
+
+priv fn appmodel_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    appmodel_try_factory(mut st, name, iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ===========================================================================
+// `windows_graphics.dll`
+// ===========================================================================
+
+priv const RC_DISPLAY_INFORMATION: str = "Windows.Graphics.Display.DisplayInformation"
+
+priv fn write_point_f32(out: u64, x: f32, y: f32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_f32(out + 0u64, x)
+    let _ = guest_wr_f32(out + 4u64, y)
+    S_OK
+}
+
+priv fn write_out_f32(out: u64, v: f32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_f32(out, v)
+    S_OK
+}
+
+priv fn write_out_u8(out: u64, v: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u8(out, v)
+    S_OK
+}
+
+priv fn write_out_u32(out: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(out, v)
+    S_OK
+}
+
+priv fn write_out_i32(out: u64, v: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_i32(out, v)
+    S_OK
+}
+
+priv fn create_advanced_color_info(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .AdvancedColorInfo, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_ACI])
+}
+
+priv fn create_display_info(mut st: Winrt3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .DisplayInfo, 0u32, DLL_GRP_STATIC, false, 1u32, [IFACE_DI, IFACE_DI4, IFACE_DI5])
+}
+
+priv fn di5_get_advanced_color_info(
+    mut st: Winrt3State,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out, create_advanced_color_info(mut st))
+    S_OK
+}
+
+priv fn dis_get_for_current_view(
+    mut st: Winrt3State,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out, create_display_info(mut st))
+    S_OK
+}
+
+priv fn graphics_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if class_name == RC_DISPLAY_INFORMATION {
+        let fac = get_or_create_singleton(mut st, SF_DISPLAY_INFO, .DisplayInfoFac, [IFACE_ACT_FAC, IFACE_DI_STATICS])
+        return .Some(qi_singleton_out(mut st, fac, iid, out))
+    }
+    .None
+}
+
+priv fn graphics_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    graphics_try_factory(mut st, name, iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ===========================================================================
+// `windows_ui_xaml.dll`
+// ===========================================================================
+
+priv const RC_COLOR_HELPER: str = "Windows.UI.ColorHelper"
+
+priv fn ch_from_argb(
+    a: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u8(out + 0u64, a)
+    let _ = guest_wr_u8(out + 1u64, r)
+    let _ = guest_wr_u8(out + 2u64, g)
+    let _ = guest_wr_u8(out + 3u64, b)
+    S_OK
+}
+
+priv fn xaml_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if class_name == RC_COLOR_HELPER {
+        let fac = get_or_create_singleton(mut st, SF_COLOR_HELPER, .ColorHelperFac, [IFACE_ACT_FAC, IFACE_CH_STAT])
+        return .Some(qi_singleton_out(mut st, fac, iid, out))
+    }
+    .None
+}
+
+priv fn xaml_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    xaml_try_factory(mut st, name, iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn xaml_create_string(
+    mut st: Winrt3State,
+    src_va: u64,
+    length: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out_va == 0u64 || !is_valid_span(out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if src_va == 0u64 && length != 0u32 { return E_POINTER }
+    if length == 0u32 { return S_OK }
+    match hstring_create_from_guest(mut st, src_va, length) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}

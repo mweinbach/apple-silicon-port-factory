@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{windows_applicationmodel,
+// windows_globalization,windows_ui,windows_devices_enumeration/rt}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 2021 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Shared internal WinRT collection, completed async operation, `IReference<u8>`,
+/// and `IWeakReference` implementations backing `win32_t3_winrt_3`.
+namespace win32_t3_winrt_3
+
+priv const VEC_KIND_PACKAGE: u8 = 0u8
+priv const VEC_KIND_HOSTNAME: u8 = 1u8
+priv const VEC_KIND_CONN_PROFILE: u8 = 2u8
+priv const VEC_KIND_LAN_ID: u8 = 3u8
+priv const VEC_KIND_JSON_VAL: u8 = 4u8
+
+priv fn obj_vec_iids(vk: u8) -> (Guid, Guid, Guid) {
+    match vk {
+        0u8 => (iid_ivector_view_package(), iid_iiterable_package(), iid_iiterator_package())
+        1u8 => (iid_ivector_view_hostname(), iid_iiterable_hostname(), iid_iiterator_hostname())
+        2u8 => (iid_ivector_view_conn_profile(), iid_iiterable_conn_profile(), iid_iiterator_conn_profile())
+        3u8 => (iid_ivector_view_lan_id(), iid_iiterable_lan_id(), iid_iiterator_lan_id())
+        _ => (iid_ivector_view_json_val(), iid_iiterable_json_val(), iid_iiterator_json_val())
+    }
+}
+
+priv fn obj_vec_class_name(vk: u8, is_iter: bool) -> str {
+    if vk == VEC_KIND_PACKAGE {
+        return if is_iter {
+            "Windows.Foundation.Collections.IIterator`1<Package>"
+        } else {
+            "Windows.Foundation.Collections.IVectorView`1<Package>"
+        }
+    }
+    match vk {
+        1u8 => "Windows.Foundation.Collections.IVectorView`1<Windows.Networking.HostName>"
+        2u8 => "Windows.Foundation.Collections.IVectorView`1<Windows.Networking.Connectivity.ConnectionProfile>"
+        3u8 => "Windows.Foundation.Collections.IVectorView`1<Windows.Networking.Connectivity.LanIdentifier>"
+        _ => "Windows.Foundation.Collections.IVectorView`1<Windows.Data.Json.IJsonValue>"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IVectorView<HSTRING>` / `IIterable<HSTRING>` / `IIterator<HSTRING>`
+// ---------------------------------------------------------------------------
+
+priv fn alloc_hs_vec_data(mut st: Winrt3State, move items: Vec<str>) -> u32 {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.hs_vecs.len() {
+        if !st.hs_vecs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    match free_idx {
+        .Some(i) => {
+            st.hs_vecs[i] = HStringVecData { live: true, items: move items, index: 0u32 }
+            low_u32(i)
+        }
+        .None => {
+            let id = low_u32(st.hs_vecs.len())
+            st.hs_vecs.push(HStringVecData { live: true, items: move items, index: 0u32 })
+            id
+        }
+    }
+}
+
+priv fn create_hstring_vector_view(
+    mut st: Winrt3State,
+    move items: Vec<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_hs_vec_data(mut st, move items)
+    alloc_com_obj(mut st, .HStringVec, did, DLL_GRP_STATIC, false, 1u32, [IFACE_VECTOR_VIEW, IFACE_ITERABLE])
+}
+
+priv fn create_hstring_iterator(
+    mut st: Winrt3State,
+    move items: Vec<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_hs_vec_data(mut st, move items)
+    alloc_com_obj(mut st, .HStringIter, did, DLL_GRP_STATIC, false, 1u32, [IFACE_ITERATOR])
+}
+
+// ---------------------------------------------------------------------------
+// `IVectorView<T*>` / `IIterable<T*>` / `IIterator<T*>`
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_vec_data(mut st: Winrt3State, vec_kind: u8, move items: Vec<u64>) -> u32 {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.obj_vecs.len() {
+        if !st.obj_vecs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    match free_idx {
+        .Some(i) => {
+            st.obj_vecs[i] = ObjVecData { live: true, vec_kind, items: move items, index: 0u32 }
+            low_u32(i)
+        }
+        .None => {
+            let id = low_u32(st.obj_vecs.len())
+            st.obj_vecs.push(ObjVecData { live: true, vec_kind, items: move items, index: 0u32 })
+            id
+        }
+    }
+}
+
+/// Transfers ownership of each pointer in `items` to the created vector view.
+priv fn create_obj_vector_view(
+    mut st: Winrt3State,
+    vec_kind: u8,
+    move items: Vec<u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = alloc_obj_vec_data(mut st, vec_kind, move items)
+    alloc_com_obj(mut st, .ObjVec, did, DLL_GRP_STATIC, false, 1u32, [IFACE_VECTOR_VIEW, IFACE_ITERABLE])
+}
+
+priv fn create_obj_iterator(
+    mut st: Winrt3State,
+    vec_kind: u8,
+    src_items: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let cloned: Vec<u64> = Vec.with_capacity(src_items.len())
+    for p in src_items {
+        if p != 0u64 { let _ = com_add_ref(mut st, p) }
+        cloned.push(p)
+    }
+    let did = alloc_obj_vec_data(mut st, vec_kind, move cloned)
+    alloc_com_obj(mut st, .ObjIter, did, DLL_GRP_STATIC, false, 1u32, [IFACE_ITERATOR])
+}
+
+// ---------------------------------------------------------------------------
+// Generic `IIterable` / `IIterator` / `IVectorView` dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn vt_iterable_first(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            let items = st.hs_vecs[slot.data_id.to_u64()].items.clone()
+            let _ = guest_wr_u64(out, create_hstring_iterator(mut st, move items))
+            S_OK
+        }
+        .ObjVec => {
+            let vk = st.obj_vecs[slot.data_id.to_u64()].vec_kind
+            let items = st.obj_vecs[slot.data_id.to_u64()].items.clone()
+            let _ = guest_wr_u64(out, create_obj_iterator(mut st, vk, items.view_of()))
+            S_OK
+        }
+        .JsonArr => {
+            let items = st.json_arrs[slot.data_id.to_u64()].items.clone()
+            let _ = guest_wr_u64(out, create_obj_iterator(mut st, VEC_KIND_JSON_VAL, items.view_of()))
+            S_OK
+        }
+        .JsonObj | .JsonMapView => json_map_first(mut st, slot.data_id, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_iter_current(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else {
+        if out != 0u64 { write_null_out(out) }
+        return E_POINTER
+    }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringIter => {
+            if out == 0u64 { return E_POINTER }
+            let d = st.hs_vecs[slot.data_id.to_u64()].index.to_u64()
+            if d >= st.hs_vecs[slot.data_id.to_u64()].items.len() {
+                let _ = guest_wr_u64(out, 0u64)
+                return E_BOUNDS
+            }
+            let s = st.hs_vecs[slot.data_id.to_u64()].items[d].clone()
+            write_hstring_out(mut st, out, s)
+        }
+        .ObjIter => {
+            let vk = st.obj_vecs[slot.data_id.to_u64()].vec_kind
+            if out == 0u64 {
+                return if vk == VEC_KIND_PACKAGE { E_BOUNDS } else { E_POINTER }
+            }
+            write_null_out(out)
+            let d = st.obj_vecs[slot.data_id.to_u64()].index.to_u64()
+            if d >= st.obj_vecs[slot.data_id.to_u64()].items.len() { return E_BOUNDS }
+            let p = st.obj_vecs[slot.data_id.to_u64()].items[d]
+            if p != 0u64 { let _ = com_add_ref(mut st, p) }
+            let _ = guest_wr_u64(out, p)
+            S_OK
+        }
+        .JsonMapIter => json_map_iter_current(mut st, slot.data_id, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_iter_has_current(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringIter => {
+            let has = st.hs_vecs[slot.data_id.to_u64()].index.to_u64() < st.hs_vecs[slot.data_id.to_u64()].items.len()
+            let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+            S_OK
+        }
+        .ObjIter => {
+            let has = st.obj_vecs[slot.data_id.to_u64()].index.to_u64() < st.obj_vecs[slot.data_id.to_u64()].items.len()
+            let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+            S_OK
+        }
+        .JsonMapIter => {
+            let has = st.json_map_iters[slot.data_id.to_u64()].index.to_u64() < st.json_map_iters[slot.data_id.to_u64()].entries.len()
+            let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_iter_move_next(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringIter => {
+            let i = slot.data_id.to_u64()
+            let cur = st.hs_vecs[i].index.to_u64()
+            let len = st.hs_vecs[i].items.len()
+            let next = if cur < len { cur + 1u64 } else { len }
+            st.hs_vecs[i].index = low_u32(next)
+            let _ = guest_wr_u8(out, if next < len { 1u8 } else { 0u8 })
+            S_OK
+        }
+        .ObjIter => {
+            let i = slot.data_id.to_u64()
+            let cur = st.obj_vecs[i].index.to_u64()
+            let len = st.obj_vecs[i].items.len()
+            let next = if cur < len { cur + 1u64 } else { len }
+            st.obj_vecs[i].index = low_u32(next)
+            let _ = guest_wr_u8(out, if next < len { 1u8 } else { 0u8 })
+            S_OK
+        }
+        .JsonMapIter => {
+            let i = slot.data_id.to_u64()
+            let cur = st.json_map_iters[i].index.to_u64()
+            let len = st.json_map_iters[i].entries.len()
+            let next = if cur < len { cur + 1u64 } else { len }
+            st.json_map_iters[i].index = low_u32(next)
+            let _ = guest_wr_u8(out, if next < len { 1u8 } else { 0u8 })
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_iter_get_many(
+    mut st: Winrt3State,
+    this_va: u64,
+    cap: u32,
+    items_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringIter => {
+            let i = slot.data_id.to_u64()
+            let start = st.hs_vecs[i].index.to_u64()
+            let items = st.hs_vecs[i].items.clone()
+            let hr = copy_hstrings_out(mut st, items.view_of(), start, cap, items_va, out)
+            if hr == S_OK {
+                let got = guest_rd_u32(out) ?? 0u32
+                st.hs_vecs[i].index = low_u32(start + got.to_u64())
+            }
+            hr
+        }
+        .ObjIter => {
+            let _ = guest_wr_u32(out, 0u32)
+            let i = slot.data_id.to_u64()
+            let cur = st.obj_vecs[i].index.to_u64()
+            let len = st.obj_vecs[i].items.len()
+            if cur >= len || cap == 0u32 { return S_OK }
+            if items_va == 0u64 { return E_POINTER }
+            let count = min64(len - cur, cap.to_u64())
+            for k in 0u64..count {
+                let p = st.obj_vecs[i].items[cur + k]
+                if p != 0u64 { let _ = com_add_ref(mut st, p) }
+                let _ = guest_wr_u64(items_va + k * 8u64, p)
+            }
+            st.obj_vecs[i].index = low_u32(cur + count)
+            let _ = guest_wr_u32(out, low_u32(count))
+            S_OK
+        }
+        .JsonMapIter => json_map_iter_get_many(mut st, slot.data_id, cap, items_va, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_vv_get_at(
+    mut st: Winrt3State,
+    this_va: u64,
+    index: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            if out == 0u64 { return E_POINTER }
+            let i = slot.data_id.to_u64()
+            if index.to_u64() >= st.hs_vecs[i].items.len() {
+                let _ = guest_wr_u64(out, 0u64)
+                return E_BOUNDS
+            }
+            let s = st.hs_vecs[i].items[index.to_u64()].clone()
+            write_hstring_out(mut st, out, s)
+        }
+        .ObjVec => {
+            let i = slot.data_id.to_u64()
+            if out == 0u64 {
+                return if st.obj_vecs[i].vec_kind == VEC_KIND_PACKAGE { E_BOUNDS } else { E_POINTER }
+            }
+            write_null_out(out)
+            if index.to_u64() >= st.obj_vecs[i].items.len() { return E_BOUNDS }
+            let p = st.obj_vecs[i].items[index.to_u64()]
+            if p != 0u64 { let _ = com_add_ref(mut st, p) }
+            let _ = guest_wr_u64(out, p)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_vv_get_size(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            let _ = guest_wr_u32(out, low_u32(st.hs_vecs[slot.data_id.to_u64()].items.len()))
+            S_OK
+        }
+        .ObjVec => {
+            let _ = guest_wr_u32(out, low_u32(st.obj_vecs[slot.data_id.to_u64()].items.len()))
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_vv_index_of(
+    st: Winrt3State,
+    this_va: u64,
+    value: u64,
+    out_idx: u64,
+    out_found: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            if out_idx == 0u64 || out_found == 0u64 { return E_POINTER }
+            let needle = hstring_to_str(value)
+            let i = slot.data_id.to_u64()
+            for k in 0u64..st.hs_vecs[i].items.len() {
+                if st.hs_vecs[i].items[k] == needle {
+                    let _ = guest_wr_u32(out_idx, low_u32(k))
+                    let _ = guest_wr_u8(out_found, 1u8)
+                    return S_OK
+                }
+            }
+            let _ = guest_wr_u32(out_idx, 0u32)
+            let _ = guest_wr_u8(out_found, 0u8)
+            S_OK
+        }
+        .ObjVec => {
+            let i = slot.data_id.to_u64()
+            if st.obj_vecs[i].vec_kind == VEC_KIND_PACKAGE {
+                if out_idx != 0u64 { let _ = guest_wr_u32(out_idx, 0u32) }
+                if out_found != 0u64 { let _ = guest_wr_u8(out_found, 0u8) }
+                return S_OK
+            }
+            if out_idx == 0u64 || out_found == 0u64 { return E_POINTER }
+            for k in 0u64..st.obj_vecs[i].items.len() {
+                if st.obj_vecs[i].items[k] == value {
+                    let _ = guest_wr_u32(out_idx, low_u32(k))
+                    let _ = guest_wr_u8(out_found, 1u8)
+                    return S_OK
+                }
+            }
+            let _ = guest_wr_u32(out_idx, 0u32)
+            let _ = guest_wr_u8(out_found, 0u8)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_vv_get_many(
+    mut st: Winrt3State,
+    this_va: u64,
+    start: u32,
+    cap: u32,
+    items_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .HStringVec => {
+            let i = slot.data_id.to_u64()
+            if start.to_u64() > st.hs_vecs[i].items.len() {
+                let _ = guest_wr_u32(out, 0u32)
+                return E_BOUNDS
+            }
+            let items = st.hs_vecs[i].items.clone()
+            copy_hstrings_out(mut st, items.view_of(), start.to_u64(), cap, items_va, out)
+        }
+        .ObjVec => {
+            let _ = guest_wr_u32(out, 0u32)
+            let i = slot.data_id.to_u64()
+            let s64 = start.to_u64()
+            let len = st.obj_vecs[i].items.len()
+            if s64 >= len || cap == 0u32 { return S_OK }
+            if items_va == 0u64 { return E_POINTER }
+            let count = min64(len - s64, cap.to_u64())
+            for k in 0u64..count {
+                let p = st.obj_vecs[i].items[s64 + k]
+                if p != 0u64 { let _ = com_add_ref(mut st, p) }
+                let _ = guest_wr_u64(items_va + k * 8u64, p)
+            }
+            let _ = guest_wr_u32(out, low_u32(count))
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `CompletedAsyncOp` (`IAsyncOperation<T*>` + `IAsyncInfo`)
+// ---------------------------------------------------------------------------
+
+/// Transfers caller's ref on `result_va` into the completed `IAsyncOperation<T*>`.
+priv fn create_completed_async_obj(
+    mut st: Winrt3State,
+    op_iid: Guid,
+    class_name: str,
+    result_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = next_async_id(mut st)
+    let rec = CompletedAsyncData {
+        live: true
+        op_iid
+        class_name: class_name.clone()
+        id
+        status: ASYNC_STATUS_COMPLETED
+        error_code: S_OK
+        closed: false
+        handler_set: false
+        handler_va: 0u64
+        result_va
+    }
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.comp_asyncs.len() {
+        if !st.comp_asyncs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.comp_asyncs[i] = move rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.comp_asyncs.len())
+            st.comp_asyncs.push(move rec)
+            n
+        }
+    }
+    alloc_com_obj(mut st, .CompletedAsync, did, DLL_GRP_STATIC, false, 1u32, [IFACE_ASYNC_OP, IFACE_ASYNC_INFO])
+}
+
+priv fn comp_async_put_completed(
+    mut st: Winrt3State,
+    this_va: u64,
+    did: u32,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let i = did.to_u64()
+    if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+    if st.comp_asyncs[i].handler_set { return E_ILLEGAL_DELEGATE_ASSIGNMENT }
+    st.comp_asyncs[i].handler_set = true
+    if handler_va != 0u64 {
+        let _ = com_add_ref(mut st, handler_va)
+        st.comp_asyncs[i].handler_va = handler_va
+        let status = st.comp_asyncs[i].status.cast_unsigned().to_u64()
+        let _ = com_invoke_slot(st, handler_va, 3u64, this_va, status)
+    }
+    S_OK
+}
+
+priv fn comp_async_get_completed(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let i = did.to_u64()
+    if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+    let h = st.comp_asyncs[i].handler_va
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        let _ = guest_wr_u64(out, h)
+    }
+    S_OK
+}
+
+priv fn comp_async_get_results(
+    mut st: Winrt3State,
+    did: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let i = did.to_u64()
+    if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+    let status = st.comp_asyncs[i].status
+    if status == ASYNC_STATUS_COMPLETED {
+        let res = st.comp_asyncs[i].result_va
+        if res != 0u64 {
+            let _ = com_add_ref(mut st, res)
+            let _ = guest_wr_u64(out, res)
+        }
+        return S_OK
+    }
+    if status == ASYNC_STATUS_ERROR { return st.comp_asyncs[i].error_code }
+    E_ILLEGAL_METHOD_CALL
+}
+
+// ---------------------------------------------------------------------------
+// `IReference<u8>` & `IWeakReference`
+// ---------------------------------------------------------------------------
+
+priv fn create_reference_u8(
+    mut st: Winrt3State,
+    value: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_com_obj(mut st, .RefU8, value.to_u32(), DLL_GRP_STATIC, false, 1u32, [IFACE_REF_U8])
+}
+
+priv fn vt_ref_u8_get_value(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(val) = resolve_kind(st, this_va, .RefU8) else { return E_POINTER }
+    let _ = guest_wr_u8(out, low_u8(val.to_u64()))
+    S_OK
+}
+
+priv fn create_weak_ref(
+    mut st: Winrt3State,
+    target_obj_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let gen = st.objs[target_obj_id.to_u64()].gen
+    let rec = WeakRefData { live: true, target_obj_id, target_gen: gen }
+    let free_idx: Option<u64> = for i in 0u64..st.weak_refs.len() {
+        if !st.weak_refs[i].live { break .Some(i) }
+    } else {
+        .None
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.weak_refs[i] = rec
+            low_u32(i)
+        }
+        .None => {
+            let n = low_u32(st.weak_refs.len())
+            st.weak_refs.push(rec)
+            n
+        }
+    }
+    alloc_com_obj(mut st, .WeakRef, did, DLL_GRP_STATIC, false, 1u32, [IFACE_WEAK_REF])
+}
+
+priv fn vt_weak_src_get(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let _ = guest_wr_u64(out, create_weak_ref(mut st, r.obj_id))
+    S_OK
+}
+
+priv fn vt_weak_resolve(
+    mut st: Winrt3State,
+    this_va: u64,
+    riid_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .WeakRef) else { return E_POINTER }
+    let wr = st.weak_refs[did.to_u64()]
+    let tidx = wr.target_obj_id.to_u64()
+    if tidx >= st.objs.len() { return S_OK }
+    let target = st.objs[tidx]
+    if !target.live || target.gen != wr.target_gen || target.refs == 0u32 {
+        return S_OK
+    }
+    obj_query_interface_guid(mut st, wr.target_obj_id, iid, out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified `IAsyncInfo` / `IAsyncAction` / `IAsyncOperation` / Progress routers
+// ---------------------------------------------------------------------------
+
+priv fn vt_ai_get_id(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => {
+            let d = st.async_actions[slot.data_id.to_u64()]
+            if d.status == ASYNC_STATUS_CLOSED { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_u32(out, d.id)
+            S_OK
+        }
+        .CompletedAsync => {
+            let i = slot.data_id.to_u64()
+            if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_u32(out, st.comp_asyncs[i].id)
+            S_OK
+        }
+        .SocketAsyncOp => checked_write_u32(out, st.socket_asyncs[slot.data_id.to_u64()].id)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ai_get_status(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => {
+            let d = st.async_actions[slot.data_id.to_u64()]
+            if d.status == ASYNC_STATUS_CLOSED { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_i32(out, d.status)
+            S_OK
+        }
+        .CompletedAsync => {
+            let i = slot.data_id.to_u64()
+            if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_i32(out, st.comp_asyncs[i].status)
+            S_OK
+        }
+        .SocketAsyncOp => {
+            let hr = st.socket_asyncs[slot.data_id.to_u64()].hr
+            checked_write_i32(out, if hr >= 0i32 { ASYNC_STATUS_COMPLETED } else { ASYNC_STATUS_ERROR })
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ai_get_error(
+    st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => {
+            let d = st.async_actions[slot.data_id.to_u64()]
+            if d.status == ASYNC_STATUS_CLOSED { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_i32(out, d.error_code)
+            S_OK
+        }
+        .CompletedAsync => {
+            let i = slot.data_id.to_u64()
+            if st.comp_asyncs[i].closed { return E_ILLEGAL_METHOD_CALL }
+            let _ = guest_wr_i32(out, st.comp_asyncs[i].error_code)
+            S_OK
+        }
+        .SocketAsyncOp => {
+            let hr = st.socket_asyncs[slot.data_id.to_u64()].hr
+            checked_write_i32(out, if hr >= 0i32 { S_OK } else { hr })
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ai_cancel(mut st: Winrt3State, this_va: u64) -> i32 {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => {
+            let i = slot.data_id.to_u64()
+            if st.async_actions[i].status == ASYNC_STATUS_CLOSED { return E_ILLEGAL_METHOD_CALL }
+            if st.async_actions[i].status == ASYNC_STATUS_STARTED {
+                st.async_actions[i].status = ASYNC_STATUS_CANCELED
+            }
+            S_OK
+        }
+        .CompletedAsync => {
+            if st.comp_asyncs[slot.data_id.to_u64()].closed { E_ILLEGAL_METHOD_CALL } else { S_OK }
+        }
+        .SocketAsyncOp => S_OK
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ai_close(
+    mut st: Winrt3State,
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => {
+            let i = slot.data_id.to_u64()
+            st.async_actions[i].status = ASYNC_STATUS_CLOSED
+            let old = st.async_actions[i].completed_handler_va
+            st.async_actions[i].completed_handler_va = 0u64
+            if old != 0u64 { com_release(mut st, old) }
+            S_OK
+        }
+        .CompletedAsync => {
+            let i = slot.data_id.to_u64()
+            st.comp_asyncs[i].closed = true
+            let old_h = st.comp_asyncs[i].handler_va
+            st.comp_asyncs[i].handler_va = 0u64
+            if old_h != 0u64 { com_release(mut st, old_h) }
+            S_OK
+        }
+        .SocketAsyncOp => {
+            st.socket_asyncs[slot.data_id.to_u64()].closed = true
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ao_put_completed(
+    mut st: Winrt3State,
+    this_va: u64,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => act_put_completed(mut st, slot.data_id, handler_va)
+        .CompletedAsync => comp_async_put_completed(mut st, this_va, slot.data_id, handler_va)
+        .SocketAsyncOp => sock_ao_put_completed(mut st, r.obj_id, slot.base_va, slot.data_id, handler_va)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ao_get_completed(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => act_get_completed(mut st, slot.data_id, out)
+        .CompletedAsync => comp_async_get_completed(mut st, slot.data_id, out)
+        .SocketAsyncOp => sock_ao_get_completed(mut st, slot.data_id, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ao_get_results(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(r) = resolve_this(st, this_va) else { return E_POINTER }
+    let slot = st.objs[r.obj_id.to_u64()]
+    match slot.kind {
+        .AsyncAction => act_get_results(st, slot.data_id)
+        .CompletedAsync => comp_async_get_results(mut st, slot.data_id, out)
+        .SocketAsyncOp => sock_ao_get_results(mut st, slot.data_id, out)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn vt_ao_put_progress(
+    mut st: Winrt3State,
+    this_va: u64,
+    handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .SocketAsyncOp) else { return E_POINTER }
+    sock_ao_put_progress(mut st, did, handler_va)
+}
+
+priv fn vt_ao_get_progress(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .SocketAsyncOp) else { return E_POINTER }
+    sock_ao_get_progress(mut st, did, out)
+}

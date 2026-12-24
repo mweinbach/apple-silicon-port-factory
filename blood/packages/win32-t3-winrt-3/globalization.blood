@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_globalization.rs and
+// crates/win32-rt/src/misc/windows_globalization/language.rs
+// (WinRT ABI and class identities from Wine 12.0-rc2
+// include/windows.globalization.idl and
+// dlls/windows.globalization/geographic_region.c).
+// Copyright 2021 Rémi Bernon for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `windows_globalization.dll`: `Language` (`ILanguage`..`ILanguage3`,
+/// `ILanguageExtensionSubtags`), `GeographicRegion` (incl. `Statics`),
+/// `GlobalizationPreferences`, and `ApplicationLanguages`, with RFC 5646
+/// BCP-47 tag validation and Unicode TR35 extension-subtag grouping.
+namespace win32_t3_winrt_3
+
+priv const RC_GLOB_PREFS: str = "Windows.System.UserProfile.GlobalizationPreferences"
+priv const RC_LANGUAGE: str = "Windows.Globalization.Language"
+priv const RC_GEO_REGION: str = "Windows.Globalization.GeographicRegion"
+priv const RC_APP_LANGS: str = "Windows.Globalization.ApplicationLanguages"
+
+/// Validate a BCP-47 language tag per RFC 5646 sections 2.1 and 2.2 (max 85 bytes).
+pub fn is_well_formed_bcp47(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 85u64 { return false }
+    let lower = to_ascii_lower_str(tag)
+    match lower {
+        "en-gb-oed"
+        | "i-ami"
+        | "i-bnn"
+        | "i-default"
+        | "i-enochian"
+        | "i-hak"
+        | "i-klingon"
+        | "i-lux"
+        | "i-mingo"
+        | "i-navajo"
+        | "i-pwn"
+        | "i-tao"
+        | "i-tay"
+        | "i-tsu"
+        | "sgn-be-fr"
+        | "sgn-be-nl"
+        | "sgn-ch-de" => return true
+        _ => {}
+    }
+    let parts = lower.split("-")
+    for p in parts {
+        if p.len() < 1u64 || p.len() > 8u64 || !all_ascii_alnum(p) {
+            return false
+        }
+    }
+    if parts[0u64] == "x" { return parts.len() > 1u64 }
+    if parts[0u64].len() < 2u64 || !all_ascii_alpha(parts[0u64]) { return false }
+    let i: u64 = 1u64
+    if parts[0u64].len() <= 3u64 {
+        while i <= 3u64 && i < parts.len() && parts[i].len() == 3u64 && all_ascii_alpha(parts[i]) {
+            i += 1u64
+        }
+    }
+    if i < parts.len() && parts[i].len() == 4u64 && all_ascii_alpha(parts[i]) {
+        i += 1u64
+    }
+    if i < parts.len()
+        && ((parts[i].len() == 2u64 && all_ascii_alpha(parts[i]))
+            || (parts[i].len() == 3u64 && all_ascii_digit(parts[i])))
+    {
+        i += 1u64
+    }
+    let variants = i
+    while i < parts.len()
+        && (parts[i].len() >= 5u64 || (parts[i].len() == 4u64 && is_ascii_digit(parts[i].byte(0u64))))
+    {
+        for v in variants..i {
+            if parts[v] == parts[i] { return false }
+        }
+        i += 1u64
+    }
+    let used: [bool; 128] = [false; 128]
+    while i < parts.len() {
+        let singleton = parts[i]
+        if singleton.len() != 1u64 || i + 1u64 == parts.len() { return false }
+        if singleton == "x" { return true }
+        let key = singleton.byte(0u64).to_u64()
+        if key >= 128u64 || used[key] || parts[i + 1u64].len() < 2u64 { return false }
+        used[key] = true
+        i += 1u64
+        while i < parts.len() && parts[i].len() > 1u64 {
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn canonicalize_bcp47(tag: str) -> str {
+    let parts = tag.split("-")
+    let out: Vec<str> = Vec.with_capacity(parts.len())
+    let in_ext = parts.len() > 0u64 && std.text.eq_ignore_ascii_case(parts[0u64], "x")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if i == 0u64 {
+            out.push(to_ascii_lower_str(p))
+        } else if p.len() == 1u64 {
+            in_ext = true
+            out.push(to_ascii_lower_str(p))
+        } else if !in_ext && p.len() == 4u64 && all_ascii_alpha(p) {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            let b0 = p.byte(0u64)
+            b.push_byte(if b0 >= 0x61u8 && b0 <= 0x7Au8 { b0 - 32u8 } else { b0 })
+            for k in 1u64..4u64 {
+                let bk = p.byte(k)
+                b.push_byte(if bk >= 0x41u8 && bk <= 0x5Au8 { bk + 32u8 } else { bk })
+            }
+            out.push((try b.to_str()).ok() ?? "")
+        } else if !in_ext && p.len() == 2u64 && all_ascii_alpha(p) {
+            out.push(to_ascii_upper_str(p))
+        } else {
+            out.push(to_ascii_lower_str(p))
+        }
+    }
+    std.text.join(out, "-")
+}
+
+priv fn script_for_language(tag: str) -> str {
+    let lower = to_ascii_lower_str(tag)
+    let parts = lower.split("-")
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.len() <= 1u64 { break }
+        match p {
+            "latn" => return "Latn"
+            "cyrl" => return "Cyrl"
+            "arab" => return "Arab"
+            "hebr" => return "Hebr"
+            "hans" => return "Hans"
+            "hant" => return "Hant"
+            "jpan" => return "Jpan"
+            "kore" => return "Kore"
+            "grek" => return "Grek"
+            "deva" => return "Deva"
+            "thai" => return "Thai"
+            _ => {}
+        }
+    }
+    let primary = if parts.len() > 0u64 { parts[0u64] } else { "en" }
+    match primary {
+        "ru" | "uk" | "bg" | "sr" | "be" => "Cyrl"
+        "ar" | "fa" | "ur" => "Arab"
+        "he" | "iw" => "Hebr"
+        "ja" => "Jpan"
+        "ko" => "Kore"
+        "zh" => {
+            if lower.contains("-tw") || lower.contains("-hk") || lower.contains("-mo") {
+                "Hant"
+            } else {
+                "Hans"
+            }
+        }
+        "el" => "Grek"
+        "hi" | "mr" => "Deva"
+        "th" => "Thai"
+        _ => "Latn"
+    }
+}
+
+priv fn is_rtl_language(tag: str) -> bool {
+    let parts = tag.split("-")
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.len() == 1u64 { break }
+        if p.len() == 4u64 && all_ascii_alpha(p) {
+            return match p {
+                "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Rohg" => true
+                _ => false
+            }
+        }
+    }
+    let primary = if parts.len() > 0u64 { to_ascii_lower_str(parts[0u64]) } else { "" }
+    match primary {
+        "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "dv" | "ps" => true
+        _ => false
+    }
+}
+
+priv fn language_display_name(tag: str) -> str {
+    let parts = tag.split("-")
+    let primary = if parts.len() > 0u64 { to_ascii_lower_str(parts[0u64]) } else { "" }
+    match primary {
+        "en" => "English"
+        "de" => "German"
+        "fr" => "French"
+        "es" => "Spanish"
+        "it" => "Italian"
+        "pt" => "Portuguese"
+        "ja" => "Japanese"
+        "ko" => "Korean"
+        "zh" => "Chinese"
+        "ru" => "Russian"
+        "pl" => "Polish"
+        "nl" => "Dutch"
+        "sv" => "Swedish"
+        "ar" => "Arabic"
+        "he" => "Hebrew"
+        _ => tag.clone()
+    }
+}
+
+priv fn extension_subtags(tag: str, singleton: str) -> Vec<str> {
+    let parts = tag.split("-")
+    let i: u64 = 0u64
+    let is_u = std.text.eq_ignore_ascii_case(singleton, "u")
+    while i < parts.len() {
+        let p = parts[i]
+        i += 1u64
+        if p.len() != 1u64 { continue }
+        if std.text.eq_ignore_ascii_case(p, "x") {
+            let out: Vec<str> = []
+            if std.text.eq_ignore_ascii_case(singleton, "x") {
+                while i < parts.len() {
+                    out.push(parts[i].clone())
+                    i += 1u64
+                }
+            }
+            return move out
+        }
+        if !std.text.eq_ignore_ascii_case(p, singleton) { continue }
+        let items: Vec<str> = []
+        while i < parts.len() && parts[i].len() > 1u64 {
+            let item = parts[i].clone()
+            let sub_len = parts[i].len()
+            i += 1u64
+            if is_u && sub_len == 2u64 {
+                while i < parts.len() && parts[i].len() > 2u64 {
+                    item.push("-")
+                    item.push(parts[i])
+                    i += 1u64
+                }
+            }
+            items.push(move item)
+        }
+        return move items
+    }
+    []
+}
+
+priv fn locale_value(tag: str, field: u32) -> Option<str> needs { Winrt3Host } {
+    let parts = tag.split("-")
+    let base_parts: Vec<str> = []
+    for p in parts {
+        if p.len() == 1u64 { break }
+        base_parts.push(p.clone())
+    }
+    if base_parts.is_empty() { return .None }
+    let base = std.text.join(base_parts, "-")
+    Winrt3Host.get_locale_info(base, field)
+}
+
+priv fn system_locale_tag() -> str needs { Winrt3Host } {
+    let vars: [str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    for v in vars {
+        if Winrt3Host.get_env(v) is .Some(val) {
+            let dot_parts = val.split(".")
+            let head = if dot_parts.len() > 0u64 { dot_parts[0u64] } else { "" }
+            let at_parts = head.split("@")
+            let trimmed = if at_parts.len() > 0u64 { at_parts[0u64] } else { "" }
+            if trimmed.is_empty() || trimmed == "C" || trimmed == "POSIX" { continue }
+            let normalized = trimmed.replace("_", "-")
+            if is_well_formed_bcp47(normalized) {
+                return canonicalize_bcp47(normalized)
+            }
+        }
+    }
+    "en-US"
+}
+
+priv fn system_region_code() -> str needs { Winrt3Host } {
+    if Winrt3Host.get_user_default_geo_name() is .Some(geo) && !geo.is_empty() {
+        return geo
+    }
+    let tag = system_locale_tag()
+    let parts = tag.split("-")
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.len() == 1u64 { break }
+        if p.len() == 2u64 && all_ascii_alpha(p) {
+            return to_ascii_upper_str(p)
+        }
+    }
+    "US"
+}
+
+priv fn region_currency(geo_id: i32) -> Option<str> needs { Winrt3Host } {
+    let .Some(iso2) = Winrt3Host.get_geo_info(geo_id, 4u32) else { return .None }
+    if iso2 == "XX" { return .None }
+    let .Some(code) = Winrt3Host.get_geo_info(geo_id, 15u32) else { return .None }
+    if code == "XXX" || code == "XDR" { .None } else { .Some(code) }
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & method handlers
+// ---------------------------------------------------------------------------
+
+priv fn create_language(
+    mut st: Winrt3State,
+    tag: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let canon = canonicalize_bcp47(tag)
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.langs.len() {
+        if !st.langs[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.langs[i] = LangData { live: true, tag: move canon }
+            low_u32(i)
+        }
+        .None => {
+            let id = low_u32(st.langs.len())
+            st.langs.push(LangData { live: true, tag: move canon })
+            id
+        }
+    }
+    alloc_com_obj(mut st, .Language, did, DLL_GRP_STATIC, false, 1u32, [IFACE_LANG, IFACE_LANG2, IFACE_LANG3, IFACE_LANG_EXT])
+}
+
+priv fn create_geo_region(
+    mut st: Winrt3State,
+    code: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(id) = Winrt3Host.geo_id_for_region_code(code) else { return .Err(E_INVALIDARG) }
+    let .Some(canonical) = Winrt3Host.get_geo_info(id, 17u32) else { return .Err(E_INVALIDARG) }
+    let code2 = match Winrt3Host.get_geo_info(id, 4u32) {
+        .Some(s) => if s == "XX" { "" } else { s }
+        .None => ""
+    }
+    let code3 = match Winrt3Host.get_geo_info(id, 5u32) {
+        .Some(s) => if s == "XX" { "" } else { s }
+        .None => ""
+    }
+    let num = match Winrt3Host.get_geo_info(id, 12u32) {
+        .Some(s) => if s == "000" { "" } else { s }
+        .None => ""
+    }
+    let display_name = Winrt3Host.get_geo_info(id, 8u32) ?? canonical.clone()
+    let currency = region_currency(id)
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.geos.len() {
+        if !st.geos[i].live {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let did = match free_idx {
+        .Some(i) => {
+            st.geos[i] = GeoData { live: true, code: canonical, code2, code3, num, display_name, currency }
+            low_u32(i)
+        }
+        .None => {
+            let gid = low_u32(st.geos.len())
+            st.geos.push(GeoData { live: true, code: canonical, code2, code3, num, display_name, currency })
+            gid
+        }
+    }
+    .Ok(alloc_com_obj(mut st, .GeoRegion, did, DLL_GRP_STATIC, false, 1u32, [IFACE_GEO]))
+}
+
+priv fn lang_get_str(
+    mut st: Winrt3State,
+    this_va: u64,
+    mode: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .Language) else { return E_POINTER }
+    let tag = st.langs[did.to_u64()].tag.clone()
+    let text = match mode {
+        0u32 => tag
+        1u32 => locale_value(tag, 0x02u32) ?? language_display_name(tag)
+        2u32 => locale_value(tag, 0x73u32) ?? language_display_name(tag)
+        3u32 => script_for_language(tag)
+        _ => {
+            match locale_value(tag, 0x03u32) {
+                .Some(s) => if s.len() == 3u64 && all_ascii_alpha(s) { s } else { "" }
+                .None => ""
+            }
+        }
+    }
+    write_hstring_out(mut st, out, text)
+}
+
+priv fn lang2_get_layout(st: Winrt3State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .Language) else { return E_POINTER }
+    let dir = if is_rtl_language(st.langs[did.to_u64()].tag) { 1i32 } else { 0i32 }
+    let _ = guest_wr_i32(out, dir)
+    S_OK
+}
+
+priv fn lang_get_ext_subtags(
+    mut st: Winrt3State,
+    this_va: u64,
+    singleton_hs: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let .Some(did) = resolve_kind(st, this_va, .Language) else { return E_POINTER }
+    let key = hstring_to_str(singleton_hs)
+    if key.len() != 1u64 || !is_ascii_alnum(key.byte(0u64)) { return E_INVALIDARG }
+    let items = extension_subtags(st.langs[did.to_u64()].tag, key)
+    let _ = guest_wr_u64(out, create_hstring_vector_view(mut st, move items))
+    S_OK
+}
+
+priv fn lf_create_language(
+    mut st: Winrt3State,
+    tag_hs: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let s = hstring_to_str(tag_hs)
+    if !is_well_formed_bcp47(s) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out, create_language(mut st, s))
+    S_OK
+}
+
+priv fn lf_is_well_formed(tag_hs: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let s = hstring_to_str(tag_hs)
+    let _ = guest_wr_u8(out, if is_well_formed_bcp47(s) { 1u8 } else { 0u8 })
+    S_OK
+}
+
+priv fn gp_get_clocks(mut st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let clock = match locale_value(system_locale_tag(), 0x23u32) {
+        .Some(v) => if v == "1" { "24HourClock" } else { "12HourClock" }
+        .None => "12HourClock"
+    }
+    let _ = guest_wr_u64(out, create_hstring_vector_view(mut st, [clock]))
+    S_OK
+}
+
+priv fn gp_get_currencies(mut st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let items: Vec<str> = []
+    if Winrt3Host.geo_id_for_region_code(system_region_code()) is .Some(gid) {
+        if region_currency(gid) is .Some(c) { items.push(move c) }
+    }
+    let _ = guest_wr_u64(out, create_hstring_vector_view(mut st, move items))
+    S_OK
+}
+
+priv fn gp_get_week_starts_on(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let day = match locale_value(system_locale_tag(), 0x100Cu32) {
+        .Some(s) => {
+            let parsed = (try std.num.parse_i64(s)).ok() ?? 6i64
+            if parsed >= 0i64 && parsed <= 6i64 { parsed.to_i32() } else { 6i32 }
+        }
+        .None => 6i32
+    }
+    let _ = guest_wr_i32(out, (day + 1i32) % 7i32)
+    S_OK
+}
+
+priv fn geo_get_str(
+    mut st: Winrt3State,
+    this_va: u64,
+    mode: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    let .Some(did) = resolve_kind(st, this_va, .GeoRegion) else { return E_POINTER }
+    let i = did.to_u64()
+    let text = match mode {
+        0u32 => st.geos[i].code.clone()
+        1u32 => st.geos[i].code2.clone()
+        2u32 => st.geos[i].code3.clone()
+        3u32 => st.geos[i].num.clone()
+        _ => st.geos[i].display_name.clone()
+    }
+    write_hstring_out(mut st, out, text)
+}
+
+priv fn geo_get_currencies(
+    mut st: Winrt3State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = resolve_kind(st, this_va, .GeoRegion) else { return E_POINTER }
+    let items: Vec<str> = []
+    if st.geos[did.to_u64()].currency is .Some(c) { items.push(c.clone()) }
+    let _ = guest_wr_u64(out, create_hstring_vector_view(mut st, move items))
+    S_OK
+}
+
+priv fn geo_create_region_call(
+    mut st: Winrt3State,
+    code_hs: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    match create_geo_region(mut st, hstring_to_str(code_hs)) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(out, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn al_put_primary_override(
+    mut st: Winrt3State,
+    val_hs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let s = hstring_to_str(val_hs)
+    if !s.is_empty() && !is_well_formed_bcp47(s) { return E_INVALIDARG }
+    st.primary_lang_override = if s.is_empty() { "" } else { canonicalize_bcp47(s) }
+    S_OK
+}
+
+priv fn al_get_languages(mut st: Winrt3State, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    let langs: Vec<str> = []
+    let ov = st.primary_lang_override.clone()
+    let sys = system_locale_tag()
+    if !ov.is_empty() { langs.push(ov.clone()) }
+    if ov.is_empty() || !std.text.eq_ignore_ascii_case(ov, sys) {
+        langs.push(sys)
+    }
+    let _ = guest_wr_u64(out, create_hstring_vector_view(mut st, move langs))
+    S_OK
+}
+
+priv fn glob_try_factory(
+    mut st: Winrt3State,
+    class_name: str,
+    iid: Guid,
+    out: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    match class_name {
+        "Windows.System.UserProfile.GlobalizationPreferences" => {
+            let f = get_or_create_singleton(mut st, SF_GLOB_PREF, .GlobPrefFac, [IFACE_ACT_FAC, IFACE_GP_STATICS])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.Globalization.Language" => {
+            let f = get_or_create_singleton(mut st, SF_LANG, .LangFac, [IFACE_ACT_FAC, IFACE_LANG_FAC, IFACE_LANG_STATICS])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.Globalization.GeographicRegion" => {
+            let f = get_or_create_singleton(mut st, SF_GEO, .GeoFac, [IFACE_ACT_FAC, IFACE_GEO_FAC, IFACE_GEO_STATICS])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        "Windows.Globalization.ApplicationLanguages" => {
+            let f = get_or_create_singleton(mut st, SF_APP_LANG, .AppLangFac, [IFACE_ACT_FAC, IFACE_AL_STATICS])
+            .Some(qi_singleton_out(mut st, f, iid, out))
+        }
+        _ => .None
+    }
+}
+
+priv fn glob_dll_get_activation_factory(
+    mut st: Winrt3State,
+    class_id: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt3Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let name = hstring_to_str(class_id)
+    glob_try_factory(mut st, name, iid_iactivation_factory(), out) ?? CLASS_E_CLASSNOTAVAILABLE
+}
