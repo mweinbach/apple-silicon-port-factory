@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_winstorage_e (slot 0x76), covering export catalog
+// integrity, strict .Ordinal(N) registration, fail-closed
+// WinStorageEHost.Unavailable behavior, unaligned guest pointers, aliasing and
+// overlap rejection, vtable tamper checks, and idempotent destroy().
+// Copyright (C) 1993-2026 the Wine project authors.
+
+namespace win32_winstorage_e
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn t_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match (try h.alloc(0u32, bytes)) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+}
+
+priv fn t_destroy_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_write_wide(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+priv fn t_read_wide(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    utf16_units_to_str_lossy(units.view_of())
+}
+
+priv fn t_call_com(
+    mut s: WinStorageEState,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEADu64
+}
+
+priv fn t_call_com_h(
+    mut s: WinStorageEState,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, stack_va)) ?? 0xDEADu64
+}
+
+priv fn t_call_id(mut s: WinStorageEState, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_id(mut s, id, a) ?? 0xDEADu64
+}
+
+priv fn t_call_id_h(mut s: WinStorageEState, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    dispatch_by_id_with_host(mut s, id, a) ?? 0xDEADu64
+}
+
+priv fn t_call_name(mut s: WinStorageEState, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_name(mut s, name, a) ?? 0xDEADu64
+}
+
+priv fn t_call_name_h(mut s: WinStorageEState, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    dispatch_by_name_with_host(mut s, name, a) ?? 0xDEADu64
+}
+
+// ---------------------------------------------------------------------------
+// 1. Export catalog, band layout, ordinals & idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "export catalog integrity and band layout" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(WINDOWS_STORAGE_DLL, "windows_storage.dll")
+    t_eq(CANONICAL_DLL, "windows_storage.dll")
+    t_eq(PE_DLL_NAME, "windows.storage.dll")
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_7600_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(DISPATCH_BAND_END, 0xFFFF_4000_7700_0000u64)
+    t_eq(EXPORT_COUNT, 21u64)
+    t_eq(NAMED_EXPORT_COUNT, 12u64)
+    t_eq(ORDINAL_ONLY_COUNT, 9u64)
+    t_eq(FIXED_ORDINAL_COUNT, 12u64)
+    t_eq(DATA_EXPORT_COUNT, 0u64)
+    t_eq(FORWARD_COUNT, 0u64)
+    t_eq(DISPATCH_END, 0xFFFF_4000_7600_0150u64)
+    t_eq(COM_VTABLE_BASE, 0xFFFF_4000_7601_0000u64)
+    t_eq(COM_VTABLE_COUNT, 170u64)
+    t_eq(COM_VTABLE_END, 0xFFFF_4000_7601_0AA0u64)
+    assert(COM_VTABLE_BASE >= DISPATCH_END)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let id = i.to_u32()
+        assert(!is_ordinal_only(id))
+        let .Some(name) = export_name_by_id(id) else { assert(false); return }
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id((i - 1u64).to_u32()) else { assert(false); return }
+            assert(prev < name)
+        }
+        t_eq(export_id_by_name(name), .Some(id))
+        let .Some(va) = export_va(name) else { assert(false); return }
+        t_eq(va, DISPATCH_BASE + i * DISPATCH_STRIDE)
+        assert(is_dispatch_va(va))
+        assert(!is_dispatch_va(va + 1u64))
+        assert(!is_dispatch_va(va + 8u64))
+        t_eq(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va), .Some(id))
+        assert(!export_uses_xmm(id))
+    }
+
+    let expected_ord_only: [u16; 9] = [823u16, 850u16, 851u16, 911u16, 913u16, 928u16, 2001u16, 2005u16, 2008u16]
+    let expected_labels: [str; 9] = ["#823", "#850", "#851", "#911", "#913", "#928", "#2001", "#2005", "#2008"]
+    for k in 0u64..ORDINAL_ONLY_COUNT {
+        let id = (NAMED_EXPORT_COUNT + k).to_u32()
+        assert(is_ordinal_only(id))
+        t_eq(export_name_by_id(id), .Some(expected_labels[k].clone()))
+        t_eq(export_id_by_name(expected_labels[k]), .None)
+        t_eq(ordinal_for_id(id), .Some(expected_ord_only[k]))
+        t_eq(export_id_by_ordinal(expected_ord_only[k]), .Some(id))
+        let .Some(tok) = export_token(id) else { assert(false); return }
+        t_eq(tok, DISPATCH_BASE + (NAMED_EXPORT_COUNT + k) * DISPATCH_STRIDE)
+        assert(is_dispatch_va(tok))
+        assert(!export_uses_xmm(id))
+    }
+
+    // 3 dual named+ordinal exports
+    t_eq(ordinal_for_id(1u32), .Some(140u16))
+    t_eq(ordinal_for_id(2u32), .Some(947u16))
+    t_eq(ordinal_for_id(10u32), .Some(553u16))
+    t_eq(export_id_by_ordinal(140u16), .Some(1u32))
+    t_eq(export_id_by_ordinal(947u16), .Some(2u32))
+    t_eq(export_id_by_ordinal(553u16), .Some(10u32))
+    t_eq(export_id_by_ordinal(1u16), .None)
+
+    let all_ords = ordinal_exports()
+    t_eq(all_ords.len(), 12u64)
+
+    t_eq(export_name_by_id(21u32), .None)
+    t_eq(export_token(21u32), .None)
+    t_eq(export_id_by_name("DllGetClassObject"), .None)
+    t_eq(export_id_from_va(0u64, 16u64, DISPATCH_BASE), .None)
+    t_eq(export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE), .None)
+    t_eq(export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_END), .None)
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(!is_dispatch_va(COM_VTABLE_BASE + 8u64))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        assert(!s.is_destroyed())
+        t_eq(get_thread_flags_tls_slot(s), TLS_OUT_OF_INDEXES)
+        set_thread_flags_tls_slot(mut s, 19u32)
+        t_eq(get_thread_flags_tls_slot(s), 19u32)
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Registration: strict .Ordinal(N), no .Name("#N"), WineStub upgrade
+// ---------------------------------------------------------------------------
+
+test "register_exports inserts 24 keys strictly via Ordinal and preserves FnPtr" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(WINDOWS_STORAGE_DLL, .Name("GetThreadFlags"), .FnPtr(0x1111_2222u64))
+    reg.register_export(
+        WINDOWS_STORAGE_DLL,
+        .Name("SetThreadFlags"),
+        .WineStub { module: WINDOWS_STORAGE_DLL, key: .Name("SetThreadFlags"), syscall: false },
+    )
+    reg.register_export(
+        WINDOWS_STORAGE_DLL,
+        .Ordinal(823u16),
+        .WineStub { module: WINDOWS_STORAGE_DLL, key: .Ordinal(823u16), syscall: false },
+    )
+
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err())
+
+    // 24 total minus 1 preserved existing .FnPtr = 23 inserted/upgraded.
+    t_eq(register_exports(mut reg), 23u64)
+    t_eq(register_exports(mut reg), 0u64)
+
+    let .Ok(r_gtf) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("GetThreadFlags"))) else {
+        assert(false)
+        return
+    }
+    assert(r_gtf.target is .FnPtr(0x1111_2222u64))
+
+    let .Ok(r_stf) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Name("SetThreadFlags"))) else {
+        assert(false)
+        return
+    }
+    let exp_stf = export_va("SetThreadFlags") ?? 0u64
+    assert(r_stf.target is .FnPtr(v) && v == exp_stf)
+
+    // Dual named + ordinal point to identical VA
+    let dual_names: [str; 3] = ["CTaskAddDoc_Create", "CreateStorageProviderPropertyStore", "STORAGE_MakeDestinationItem"]
+    let dual_ords: [u16; 3] = [140u16, 947u16, 553u16]
+    for i in 0u64..3u64 {
+        let .Ok(rn) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Name(dual_names[i].clone()))) else {
+            assert(false)
+            return
+        }
+        let .Ok(ro) = (try reg.resolve_detailed(WINDOWS_STORAGE_DLL, .Ordinal(dual_ords[i]))) else {
+            assert(false)
+            return
+        }
+        let want = export_va(dual_names[i]) ?? 0u64
+        assert(rn.target is .FnPtr(vn) && vn == want)
+        assert(ro.target is .FnPtr(vo) && vo == want)
+    }
+
+    // Ordinal-only strictly bound via .Ordinal(N), NEVER .Name("#N")
+    let ord_only: [u16; 9] = [823u16, 850u16, 851u16, 911u16, 913u16, 928u16, 2001u16, 2005u16, 2008u16]
+    let ord_labels: [str; 9] = ["#823", "#850", "#851", "#911", "#913", "#928", "#2001", "#2005", "#2008"]
+    for i in 0u64..9u64 {
+        assert(reg.contains_direct(WINDOWS_STORAGE_DLL, .Ordinal(ord_only[i])))
+        assert(!reg.contains_direct(WINDOWS_STORAGE_DLL, .Name(ord_labels[i].clone())))
+    }
+
+    // Clean registry gets exact 24 keys.
+    let clean = win32_abi_core.DllRegistry.new()
+    t_eq(register_exports(mut clean), 24u64)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-closed Unavailable across all 21 exports & post-destroy None
+// ---------------------------------------------------------------------------
+
+test "fail-closed Unavailable across all 21 exports and post-destroy" {
+    provide { port_guest_mem.GuestMemSys, WinStorageEHost.Unavailable } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let out = t_alloc(mut h, 64u64)
+        let u32_out = t_alloc(mut h, 16u64)
+        let z = Win64Args.default()
+
+        // Null args across all exports
+        t_eq(t_hr(t_call_id(mut s, 0u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 1u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 2u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 3u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 4u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 5u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 6u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 7u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 8u32, z)), E_INVALIDARG)
+        t_eq(t_call_id(mut s, 9u32, z), 0u64)
+        t_eq(t_hr(t_call_id(mut s, 10u32, z)), E_INVALIDARG)
+        t_eq(t_hr(t_call_id(mut s, 11u32, z)), E_FAIL)
+        t_eq(t_hr(t_call_id(mut s, 12u32, z)), E_POINTER)
+        t_eq(t_call_id(mut s, 13u32, z), PCP_FAIL.to_u64())
+        t_eq(t_hr(t_call_id(mut s, 14u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 15u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 16u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 17u32, z)), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 18u32, z)), E_POINTER)
+        t_eq(t_call_id(mut s, 19u32, z), 0u64)
+        t_eq(t_call_id(mut s, 20u32, z), 0u64)
+
+        // GetThreadFlags on unallocated TLS returns S_OK and 0
+        port_guest_mem.GuestMemSys.wr_u32(u32_out, 0xCAFEu32)
+        t_eq(t_hr(t_call_name(mut s, "GetThreadFlags", Win64Args.from_regs(0xFFu64, u32_out, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(u32_out), 0u32)
+
+        // CTaskAddDoc_Create: hShared == 0 -> E_FAIL, non-zero -> E_INVALIDARG (protected handle)
+        t_eq(t_hr(t_call_name(mut s, "CTaskAddDoc_Create", Win64Args.from_regs(0u64, 0u64, out, 0u64, 0u64))), E_FAIL)
+        t_eq(t_hr(t_call_name(mut s, "CTaskAddDoc_Create", Win64Args.from_regs(0x40u64, 0u64, out, 0u64, 0u64))), E_INVALIDARG)
+
+        // TestHook_QueryFeatureState
+        t_eq(t_call_id(mut s, 19u32, Win64Args.from_regs(0x1234u64, u32_out, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(u32_out), 1u32)
+        t_eq(t_call_id(mut s, 19u32, Win64Args.from_regs(FEATURE_POWERSHELL_REPLACE_CMD_A.to_u64(), u32_out, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(u32_out), 1u32)
+        t_eq(t_call_id(mut s, 19u32, Win64Args.from_regs(FEATURE_POWERSHELL_REPLACE_CMD_B.to_u64(), u32_out, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(u32_out), 1u32)
+
+        // PathComparePaths pure string semantics
+        let p1 = t_alloc(mut h, 128u64)
+        let p2 = t_alloc(mut h, 128u64)
+        t_write_wide(p1, "C:\\Users\\Alice\\")
+        t_write_wide(p2, "c:\\users\\alice")
+        t_eq(t_call_id(mut s, 13u32, Win64Args.from_regs(p1, p2, 0u64, 0u64, 0u64)), PCP_EQUAL.to_u64())
+        t_write_wide(p2, "C:\\Users\\Alice\\Docs")
+        t_eq(t_call_id(mut s, 13u32, Win64Args.from_regs(p1, p2, 0u64, 0u64, 0u64)), (PCP_CHILD | PCP_DESCENDANT).to_u64())
+        t_write_wide(p2, "C:\\Users\\Alice\\Docs\\a.txt")
+        t_eq(t_call_id(mut s, 13u32, Win64Args.from_regs(p1, p2, 0u64, 0u64, 0u64)), PCP_DESCENDANT.to_u64())
+        t_write_wide(p2, "C:\\Users\\Alice2")
+        t_eq(t_call_id(mut s, 13u32, Win64Args.from_regs(p1, p2, 0u64, 0u64, 0u64)), PCP_FAIL.to_u64())
+
+        // STORAGE_MakeDestinationItem Explorer fast-path
+        t_write_wide(p1, EXPLORER_APP_ID)
+        port_guest_mem.GuestMemSys.wr_u64(out, 0x999u64)
+        let stk = t_alloc(mut h, 32u64)
+        port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, out)
+        t_eq(t_hr(t_call_id(mut s, 10u32, Win64Args.from_regs(0u64, 0u64, p1, 0u64, stk))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(out), 0u64)
+
+        // Win64Args helper offsets
+        let raw_rsp = t_alloc(mut h, 0x40u64)
+        port_guest_mem.GuestMemSys.wr_u64(raw_rsp + 0x20u64, 0x1111u64)
+        port_guest_mem.GuestMemSys.wr_u64(raw_rsp + 0x28u64, 0x2222u64)
+        t_eq(Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, raw_rsp).arg(4u64), 0x1111u64)
+        t_eq(Win64Args.from_callee_entry(1u64, 2u64, 3u64, 4u64, raw_rsp).arg(4u64), 0x2222u64)
+
+        // Post-destroy returns .None across all dispatch entry points
+        s.destroy()
+        assert(dispatch_va(mut s, DISPATCH_BASE, z).is_none())
+        assert(dispatch_by_id(mut s, 0u32, z).is_none())
+        assert(dispatch_by_name(mut s, "GetThreadFlags", z).is_none())
+        assert(dispatch_token(mut s, COM_VTABLE_BASE, z).is_none())
+        let ctx = win32_abi_core.Context.zeroed()
+        assert(dispatch_context(mut s, DISPATCH_BASE, ctx).is_none())
+        assert(mru_get_class_object(mut s, out, out, out).is_none())
+        assert(!try_free_alloc(mut s, out))
+        assert(owns_task_alloc(s, out).is_none())
+
+        t_destroy_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Standalone COM objects under Unavailable + tamper, overlap & unaligned
+// ---------------------------------------------------------------------------
+
+test "MRU, CSPD, SPPS, FTD and security checks under Unavailable" {
+    provide { port_guest_mem.GuestMemSys, WinStorageEHost.Unavailable } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let raw = t_alloc(mut h, 256u64)
+        // Intentionally odd (unaligned) pointer to exercise align-1 GuestMemSys
+        let riid = raw + 1u64
+        let ppv = raw + 35u64
+        let clsid = raw + 51u64
+        let scratch = raw + 83u64
+
+        // CMruLongList_CreateInstance + QI + uninitialized FindData + tamper
+        guest_write_guid_raw(riid, IID_IMRU_DATA_LIST)
+        t_eq(t_hr(t_call_name(mut s, "CMruLongList_CreateInstance", Win64Args.from_regs(0u64, riid, ppv, 0u64, 0u64))), S_OK)
+        let mru = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert(mru != 0u64)
+
+        // is_valid_out_span rejects overlapping own COM header and sealed vtable page
+        assert(!is_valid_out_span(s, mru, 8u64))
+        assert(!is_valid_out_span(s, s.vtbl_page_va, 8u64))
+        assert(is_valid_out_span(s, scratch, 8u64))
+
+        // Uninitialized FindData -> E_FAIL
+        port_guest_mem.GuestMemSys.wr_u32(scratch, 0x1234u32)
+        t_eq(t_hr(t_call_com(mut s, mru, 6u64, scratch, 4u64, 0u64)), E_FAIL)
+
+        // QI IMruDataList2 & unknown IID
+        guest_write_guid_raw(riid, IID_IMRU_DATA_LIST2)
+        t_eq(t_hr(t_call_com(mut s, mru, 0u64, riid, scratch, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(scratch), mru)
+        t_eq(t_call_com(mut s, mru, 2u64, 0u64, 0u64, 0u64), 1u64)
+        guest_write_guid_raw(riid, IID_ISTORAGE)
+        t_eq(t_hr(t_call_com(mut s, mru, 0u64, riid, scratch, 0u64)), E_NOINTERFACE)
+
+        // CMruLongList_CreateInstance ignores pUnkOuter (matching mru115.rs); factory rejects aggregation
+        guest_write_guid_raw(riid, IID_IUNKNOWN)
+        t_eq(t_hr(t_call_name(mut s, "CMruLongList_CreateInstance", Win64Args.from_regs(scratch, riid, scratch, 0u64, 0u64))), S_OK)
+        let mru_ign = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        t_eq(t_call_com(mut s, mru_ign, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // Tamper vtable pointer -> AddRef returns 0, restore & Release
+        let saved_vtbl = port_guest_mem.GuestMemSys.rd_u64(mru)
+        port_guest_mem.GuestMemSys.wr_u64(mru, 0xBAD0u64)
+        let addref_fn = port_guest_mem.GuestMemSys.rd_u64(saved_vtbl + 8u64)
+        t_eq(dispatch_va(mut s, addref_fn, Win64Args.from_regs(mru, 0u64, 0u64, 0u64, 0u64)) ?? 9u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(mru, saved_vtbl)
+        t_eq(t_call_com(mut s, mru, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // mru_get_class_object: unknown -> None, known -> IClassFactory
+        guest_write_guid_raw(clsid, IID_ISTORAGE)
+        guest_write_guid_raw(riid, IID_ICLASS_FACTORY)
+        assert(mru_get_class_object(mut s, clsid, riid, ppv).is_none())
+        guest_write_guid_raw(clsid, CLSID_MRU_LONG_LIST)
+        t_eq(mru_get_class_object(mut s, clsid, riid, ppv), .Some(S_OK))
+        let fac = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        guest_write_guid_raw(riid, IID_IMRU_DATA_LIST)
+        t_eq(t_hr(t_call_com(mut s, fac, 3u64, scratch, riid, scratch)), CLASS_E_NOAGGREGATION)
+        t_eq(t_hr(t_call_com(mut s, fac, 3u64, 0u64, riid, scratch)), S_OK)
+        let mru2 = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        t_eq(t_call_com(mut s, mru2, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(t_call_com(mut s, fac, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // CustomStatePropertyDescription_CreateWithStateIdentifier
+        t_write_wide(scratch, "OneDrive!Personal")
+        guest_write_guid_raw(riid, IID_IPROPERTY_DESCRIPTION2)
+        t_eq(t_hr(t_call_id(mut s, 4u32, Win64Args.from_regs(scratch, 7u64, riid, ppv, 0u64))), S_OK)
+        let cspd = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        // Overlap rejection with own header
+        t_eq(t_hr(t_call_com(mut s, cspd, 0u64, riid, cspd, 0u64)), E_INVALIDARG)
+        // GetPropertyKey (slot 3) & GetPropertyType (slot 5) & width/type/state (10/11/12)
+        let pk_buf = raw + 161u64
+        t_eq(t_hr(t_call_com(mut s, cspd, 3u64, pk_buf, 0u64, 0u64)), S_OK)
+        t_eq(guest_read_pkey_raw(pk_buf), PropertyKey { fmtid: FMTID_STORAGE_PROVIDER_CUSTOM_STATE, pid: 7u32 })
+        t_eq(t_hr(t_call_com(mut s, cspd, 5u64, pk_buf, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(pk_buf), VT_LPWSTR)
+        t_eq(t_hr(t_call_com(mut s, cspd, 10u64, pk_buf, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(pk_buf), 20u32)
+        // FormatForDisplay (22) & GetImageReferenceForValue (24) without cached text -> E_UNEXPECTED
+        let pv = raw + 193u64
+        let _ = guest_zero(pv, 24u64)
+        t_eq(t_hr(t_call_com(mut s, cspd, 22u64, pv, 0u64, pk_buf)), E_UNEXPECTED)
+        t_eq(t_hr(t_call_com(mut s, cspd, 24u64, pv, pk_buf, 0u64)), E_UNEXPECTED)
+        t_eq(t_call_com(mut s, cspd, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // CreateStorageProviderPropertyStore + uninitialized GetCount -> E_UNEXPECTED
+        guest_write_guid_raw(riid, IID_IPROPERTY_STORE)
+        t_eq(t_hr(t_call_id(mut s, 2u32, Win64Args.from_regs(riid, ppv, 0u64, 0u64, 0u64))), S_OK)
+        let spps = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_call_com(mut s, spps, 3u64, pk_buf, 0u64, 0u64)), E_UNEXPECTED)
+        guest_write_guid_raw(riid, IID_IINITIALIZE_WITH_FILE)
+        t_eq(t_hr(t_call_com(mut s, spps, 0u64, riid, pk_buf, 0u64)), S_OK)
+        let spps_f = port_guest_mem.GuestMemSys.rd_u64(pk_buf)
+        t_eq(spps_f, spps + 8u64)
+        t_eq(t_call_com(mut s, spps_f, 2u64, 0u64, 0u64, 0u64), 1u64)
+        t_eq(t_call_com(mut s, spps, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // Aliasing riid == ppv on #823, #851, #928 and pkey == ppropvar on #2001
+        let ftid = raw + 129u64
+        let sample_ftid = port_bytes.Guid { data1: 0x1111_1111u32, data2: 0x2222u16, data3: 0x3333u16, data4: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] }
+        guest_write_guid_raw(ftid, sample_ftid)
+        guest_write_guid_raw(riid, IID_IFOLDER_TYPE_DESCRIPTION)
+        t_eq(t_hr(t_call_id(mut s, 12u32, Win64Args.from_regs(ftid, riid, ppv, 0u64, 0u64))), S_OK)
+        let ftd1 = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert(ftd1 != 0u64)
+        // Cached hit returns identical pointer
+        t_eq(t_hr(t_call_id(mut s, 12u32, Win64Args.from_regs(ftid, riid, pk_buf, 0u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(pk_buf), ftd1)
+        // Loading registry fails closed under Unavailable
+        t_eq(t_hr(t_call_com(mut s, ftd1, 3u64, pk_buf, 0u64, 0u64)), HRESULT_FILE_NOT_FOUND)
+        t_eq(t_call_com(mut s, ftd1, 2u64, 0u64, 0u64, 0u64), 1u64)
+        t_eq(t_call_com(mut s, ftd1, 2u64, 0u64, 0u64, 0u64), 0u64)
+        // Aliasing riid == ppv on #823, #851, #928
+        guest_write_guid_raw(riid, IID_IFOLDER_TYPE_DESCRIPTION)
+        t_eq(t_hr(t_call_id(mut s, 12u32, Win64Args.from_regs(ftid, riid, riid, 0u64, 0u64))), S_OK)
+        let ftd_a = port_guest_mem.GuestMemSys.rd_u64(riid)
+        t_eq(t_call_com(mut s, ftd_a, 2u64, 0u64, 0u64, 0u64), 0u64)
+        // #928 reads riid before zeroing ppv; #928 rejects ppv overlapping psi; #2001 reads pkey before zeroing ppropvar
+        guest_write_guid_raw(riid, IID_ITRANSFER_SOURCE)
+        t_eq(t_hr(t_call_id(mut s, 17u32, Win64Args.from_regs(scratch, riid, scratch, 0u64, 0u64))), E_POINTER)
+        t_eq(t_hr(t_call_id(mut s, 17u32, Win64Args.from_regs(0u64, riid, riid, 0u64, 0u64))), E_INVALIDARG)
+        t_eq(t_hr(t_call_id(mut s, 18u32, Win64Args.from_regs(0u64, pk_buf, pk_buf, 0u64, 0u64))), E_INVALIDARG)
+
+        // try_free_alloc & owns_task_alloc
+        let tp = task_alloc(mut s, 40u64)
+        assert(tp != 0u64)
+        t_eq(owns_task_alloc(s, tp), .Some(40u64))
+        assert(try_free_alloc(mut s, tp))
+        assert(!try_free_alloc(mut s, tp))
+        t_eq(owns_task_alloc(s, tp), .None)
+
+        s.destroy()
+        t_destroy_heap(mut h)
+    }
+}

@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{list244,mru115,
+// persist171,prop171,storage_path,transfer256,views226}.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/windows.storage/).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Band constants, COM vtable slot layout, Win32/COM error codes, verified
+/// GUIDs/PROPERTYKEYs, ABI structures, and `Win64Args` for
+/// `win32_winstorage_e` (slot `0x76`).
+namespace win32_winstorage_e
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0x76, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+pub const WINDOWS_STORAGE_DLL: str = "windows_storage.dll"
+pub const CANONICAL_DLL: str = "windows_storage.dll"
+pub const PE_DLL_NAME: str = "windows.storage.dll"
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7600_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_7700_0000u64
+
+pub const EXPORT_COUNT: u64 = 21u64
+pub const NAMED_EXPORT_COUNT: u64 = 12u64
+pub const ORDINAL_ONLY_COUNT: u64 = 9u64
+pub const FIXED_ORDINAL_COUNT: u64 = 12u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable dispatch token slots across all 18 interface vtables.
+pub const COM_VTABLE_COUNT: u64 = 170u64
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token slot offsets (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_TRANSFER_SRC_BASE: u64 = 0u64 // 16 slots (ITransferSource)
+priv const VT_TRANSFER_SRC_SLOTS: u64 = 16u64
+priv const VT_TRANSFER_DST_BASE: u64 = 16u64 // 6 slots (ITransferDestination)
+priv const VT_TRANSFER_DST_SLOTS: u64 = 6u64
+priv const VT_MRU_LIST_BASE: u64 = 22u64 // 11 slots (IMruDataList2)
+priv const VT_MRU_LIST_SLOTS: u64 = 11u64
+priv const VT_MRU_FACTORY_BASE: u64 = 33u64 // 5 slots (IClassFactory)
+priv const VT_MRU_FACTORY_SLOTS: u64 = 5u64
+priv const VT_TASK_RUNNABLE_BASE: u64 = 38u64 // 8 slots (IRunnableTask)
+priv const VT_TASK_RUNNABLE_SLOTS: u64 = 8u64
+priv const VT_TASK_SP_BASE: u64 = 46u64 // 4 slots (IServiceProvider)
+priv const VT_TASK_SP_SLOTS: u64 = 4u64
+priv const VT_TASK_QC_BASE: u64 = 50u64 // 4 slots (IQueryContinue)
+priv const VT_TASK_QC_SLOTS: u64 = 4u64
+priv const VT_TASK_CANCEL_BASE: u64 = 54u64 // 4 slots (IObjectWithCancelEvent)
+priv const VT_TASK_CANCEL_SLOTS: u64 = 4u64
+priv const VT_TASK_TEST_BASE: u64 = 58u64 // 4 slots (ITestRunnableTask)
+priv const VT_TASK_TEST_SLOTS: u64 = 4u64
+priv const VT_CSPD_BASE: u64 = 62u64 // 25 slots (IPropertyDescription2)
+priv const VT_CSPD_SLOTS: u64 = 25u64
+priv const VT_SPPS_STORE_BASE: u64 = 87u64 // 8 slots (IPropertyStore)
+priv const VT_SPPS_STORE_SLOTS: u64 = 8u64
+priv const VT_SPPS_INIT_FILE_BASE: u64 = 95u64 // 4 slots (IInitializeWithFile)
+priv const VT_SPPS_INIT_FILE_SLOTS: u64 = 4u64
+priv const VT_SPPS_INIT_KEYS_BASE: u64 = 99u64 // 4 slots (IInitializeWithFileAndPropertyKeys)
+priv const VT_SPPS_INIT_KEYS_SLOTS: u64 = 4u64
+priv const VT_TVD_MAIN_BASE: u64 = 103u64 // 33 slots (ITopViewDescription)
+priv const VT_TVD_MAIN_SLOTS: u64 = 33u64
+priv const VT_TVD_PRIV_BASE: u64 = 136u64 // 4 slots (ITopViewDescriptionPriv)
+priv const VT_TVD_PRIV_SLOTS: u64 = 4u64
+priv const VT_TVD_USER_BASE: u64 = 140u64 // 4 slots (IObjectWithUserSettings)
+priv const VT_TVD_USER_SLOTS: u64 = 4u64
+priv const VT_FTD_MAIN_BASE: u64 = 144u64 // 22 slots (IFolderTypeDescription)
+priv const VT_FTD_MAIN_SLOTS: u64 = 22u64
+priv const VT_FTD_CACHED_BASE: u64 = 166u64 // 4 slots (IObjectWithCachedState)
+priv const VT_FTD_CACHED_SLOTS: u64 = 4u64
+
+// Sealed PROT_READ page size holding all 170 8-byte vtable entries (1,360 B <= 16 KiB).
+priv const VTBL_PAGE_BYTES: u64 = 0x4000u64
+
+// ---------------------------------------------------------------------------
+// Standard HRESULTs & Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_HANDLE: i32 = -0x7FF8_FFFA // 0x8007_0006
+pub const E_BOUNDS: i32 = -0x7FFF_FFF5 // 0x8000_000B
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB // 0x8002_0005
+pub const TYPE_E_ELEMENTNOTFOUND: i32 = -0x7FFD_7FD5 // 0x8002_802B
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x8003_0005
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const DESTS_E_NO_MATCHING_ASSOC_HANDLER: i32 = -0x7FFB_F0FD // 0x8004_0F03
+pub const DESTS_E_NORECDOCS: i32 = -0x7FFB_F0FC // 0x8004_0F04
+pub const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+pub const HRESULT_PATH_NOT_FOUND: i32 = -0x7FF8_FFFD // 0x8007_0003
+pub const HRESULT_ACCESS_DENIED: i32 = -0x7FF8_FFFB // 0x8007_0005
+pub const HRESULT_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007_007A
+pub const HRESULT_FILENAME_EXCED_RANGE: i32 = -0x7FF8_FF32 // 0x8007_00CE
+pub const INTSAFE_E_ARITHMETIC_OVERFLOW: i32 = -0x7FF8_FDEA // 0x8007_0216
+pub const HRESULT_ERROR_NOT_FOUND: i32 = -0x7FF8_FB70 // 0x8007_0490
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_NOACCESS: u32 = 998u32
+
+pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFFu32
+pub const TLS_INIT_FAILED: u32 = 0xFFFF_FFFEu32
+
+// Predefined registry root handles
+pub const HKCR: u64 = 0x8000_0000u64
+pub const HKCU: u64 = 0x8000_0001u64
+pub const HKLM: u64 = 0x8000_0002u64
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+
+// PROPVARIANT / VARIANT constants
+pub const PROPVARIANT_BYTES: u64 = 24u64
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_CF: u16 = 71u16
+pub const VT_BSTR_BLOB: u16 = 0x0FFFu16
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_ARRAY: u16 = 0x2000u16
+pub const VT_BYREF: u16 = 0x4000u16
+pub const VT_VECTOR_LPWSTR: u16 = 0x101Fu16
+pub const VARIANT_TRUE: i16 = -1i16
+
+pub const CLSCTX_INPROC_SERVER: u32 = 1u32
+pub const CLSCTX_INPROC_AND_LOCAL: u32 = 3u32
+pub const AGILEREFERENCE_DEFAULT: u32 = 0u32
+
+pub const CSTR_EQUAL: i32 = 2i32
+
+// Common bounded limits
+pub const MAX_LIVE_OBJECTS: u64 = 4096u64
+pub const MAX_WIDE_INPUT: u64 = 32_768u64
+pub const MAX_REG_STR_BYTES: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// Verified GUIDs (from retail windows.storage.dll + Wine 12 IDLs)
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] }
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASS_FACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IMARSHAL: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0003u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISTORAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Bu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IAGILE_OBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x94EA_2B94u32, data2: 0xE9CCu16, data3: 0x49E0u16, data4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8] }
+pub const IID_ISHELL_ITEM: port_bytes.Guid = port_bytes.Guid { data1: 0x4382_6D1Eu32, data2: 0xE718u16, data3: 0x42EEu16, data4: [0xBCu8, 0x55u8, 0xA1u8, 0xE2u8, 0x61u8, 0xC3u8, 0x7Bu8, 0xFEu8] }
+pub const IID_ISHELL_ITEM2: port_bytes.Guid = port_bytes.Guid { data1: 0x7E9F_B0D3u32, data2: 0x919Fu16, data3: 0x4307u16, data4: [0xABu8, 0x2Eu8, 0x9Bu8, 0x18u8, 0x60u8, 0x31u8, 0x0Cu8, 0x93u8] }
+
+// transfer256
+pub const IID_ITRANSFER_SOURCE: port_bytes.Guid = port_bytes.Guid { data1: 0x00AD_B003u32, data2: 0xBDE9u16, data3: 0x45C6u16, data4: [0x8Eu8, 0x29u8, 0xD0u8, 0x9Fu8, 0x93u8, 0x53u8, 0xE1u8, 0x08u8] }
+pub const IID_ITRANSFER_DESTINATION: port_bytes.Guid = port_bytes.Guid { data1: 0x48AD_DD32u32, data2: 0x3CA5u16, data3: 0x4124u16, data4: [0xABu8, 0xE3u8, 0xB5u8, 0xA7u8, 0x25u8, 0x31u8, 0xB2u8, 0x07u8] }
+pub const BHID_STORAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x3981_E227u32, data2: 0xF559u16, data3: 0x11D3u16, data4: [0x8Eu8, 0x3Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xD5u8] }
+
+// list244
+pub const TOPVIEWID_BY_FOLDER: port_bytes.Guid = port_bytes.Guid { data1: 0x82BA_0782u32, data2: 0x5B7Au16, data3: 0x4569u16, data4: [0xB5u8, 0xD7u8, 0xECu8, 0x83u8, 0x08u8, 0x5Fu8, 0x08u8, 0xCCu8] }
+pub const BHID_SFOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x3981_E224u32, data2: 0xF559u16, data3: 0x11D3u16, data4: [0x8Eu8, 0x3Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x37u8, 0xD5u8] }
+pub const IID_ILIBRARY_DESCRIPTION: port_bytes.Guid = port_bytes.Guid { data1: 0x8618_7C37u32, data2: 0xE662u16, data3: 0x4D1Eu16, data4: [0xA1u8, 0x22u8, 0x74u8, 0x78u8, 0x67u8, 0x6Du8, 0x7Eu8, 0x6Eu8] }
+pub const IID_INAMED_PROPERTY_STORE: port_bytes.Guid = port_bytes.Guid { data1: 0x7160_4B0Fu32, data2: 0x97B0u16, data3: 0x4764u16, data4: [0x85u8, 0x77u8, 0x2Fu8, 0x13u8, 0xE9u8, 0x8Au8, 0x14u8, 0x22u8] }
+pub const FMTID_ITEM_SEARCH_LOCATION: port_bytes.Guid = port_bytes.Guid { data1: 0x2362_0678u32, data2: 0xCCD4u16, data3: 0x47C0u16, data4: [0x99u8, 0x63u8, 0x95u8, 0xA8u8, 0x40u8, 0x56u8, 0x78u8, 0xA3u8] }
+
+// storage_path
+pub const BHID_UNIQUE_NAME: port_bytes.Guid = port_bytes.Guid { data1: 0xD5E3_46A1u32, data2: 0xF753u16, data3: 0x4932u16, data4: [0xB4u8, 0x03u8, 0x45u8, 0x74u8, 0x80u8, 0x0Eu8, 0x24u8, 0x98u8] }
+pub const IID_UNIQUE_NAME: port_bytes.Guid = port_bytes.Guid { data1: 0x4233_9A50u32, data2: 0x7A91u16, data3: 0x44F9u16, data4: [0x87u8, 0xACu8, 0x37u8, 0xE6u8, 0xECu8, 0x1Bu8, 0x1Au8, 0x88u8] }
+
+// mru115
+pub const CLSID_MRU_LONG_LIST: port_bytes.Guid = port_bytes.Guid { data1: 0x53BD_6B4Eu32, data2: 0x3780u16, data3: 0x4693u16, data4: [0xAFu8, 0xC3u8, 0x71u8, 0x61u8, 0xC2u8, 0xF3u8, 0xEEu8, 0x9Cu8] }
+pub const IID_IMRU_DATA_LIST: port_bytes.Guid = port_bytes.Guid { data1: 0xD2C2_2919u32, data2: 0x91F5u16, data3: 0x4284u16, data4: [0x88u8, 0x07u8, 0x58u8, 0xA2u8, 0xD6u8, 0x4Eu8, 0x56u8, 0x1Cu8] }
+pub const IID_IMRU_DATA_LIST2: port_bytes.Guid = port_bytes.Guid { data1: 0x7146_29E5u32, data2: 0xDA8Fu16, data3: 0x49CDu16, data4: [0xADu8, 0x14u8, 0x60u8, 0x5Bu8, 0x09u8, 0x74u8, 0x4Cu8, 0x4Au8] }
+
+// persist171
+pub const IID_IRUNNABLE_TASK: port_bytes.Guid = port_bytes.Guid { data1: 0x8578_8D00u32, data2: 0x6807u16, data3: 0x11D0u16, data4: [0xB8u8, 0x10u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0x06u8, 0xECu8] }
+pub const IID_ISERVICE_PROVIDER: port_bytes.Guid = port_bytes.Guid { data1: 0x6D51_40C1u32, data2: 0x7436u16, data3: 0x11CEu16, data4: [0x80u8, 0x34u8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0x09u8, 0xFAu8] }
+pub const IID_IQUERY_CONTINUE: port_bytes.Guid = port_bytes.Guid { data1: 0x7307_055Cu32, data2: 0xB24Au16, data3: 0x486Bu16, data4: [0x9Fu8, 0x25u8, 0x16u8, 0x3Eu8, 0x59u8, 0x7Au8, 0x28u8, 0xA9u8] }
+pub const IID_IOBJECT_WITH_CANCEL_EVENT: port_bytes.Guid = port_bytes.Guid { data1: 0xF279_B885u32, data2: 0x0AE9u16, data3: 0x4B85u16, data4: [0xACu8, 0x06u8, 0xDDu8, 0xECu8, 0xF9u8, 0x40u8, 0x89u8, 0x41u8] }
+pub const IID_ITEST_RUNNABLE_TASK: port_bytes.Guid = port_bytes.Guid { data1: 0xACBA_1158u32, data2: 0x6622u16, data3: 0x4EF0u16, data4: [0x9Bu8, 0x2Eu8, 0x99u8, 0x62u8, 0xFFu8, 0x72u8, 0xDAu8, 0x8Cu8] }
+pub const IID_IPROPERTY_STORE: port_bytes.Guid = port_bytes.Guid { data1: 0x886D_8EEBu32, data2: 0x8CF2u16, data3: 0x4446u16, data4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8] }
+pub const IID_IPROPERTY_BAG: port_bytes.Guid = port_bytes.Guid { data1: 0x5527_2A00u32, data2: 0x42CBu16, data3: 0x11CEu16, data4: [0x81u8, 0x35u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8] }
+pub const IID_IENUM_ASSOC_HANDLERS: port_bytes.Guid = port_bytes.Guid { data1: 0x9738_10AEu32, data2: 0x9599u16, data3: 0x4B88u16, data4: [0x9Eu8, 0x4Du8, 0x6Eu8, 0xE9u8, 0x8Cu8, 0x95u8, 0x52u8, 0xDAu8] }
+pub const IID_IOBJECT_WITH_APP_USER_MODEL_ID: port_bytes.Guid = port_bytes.Guid { data1: 0x36DB_0196u32, data2: 0x9665u16, data3: 0x46D1u16, data4: [0x9Bu8, 0xA7u8, 0xD3u8, 0x70u8, 0x9Eu8, 0xECu8, 0xF9u8, 0xEDu8] }
+pub const IID_IOBJECT_WITH_PROG_ID: port_bytes.Guid = port_bytes.Guid { data1: 0x71E8_06FBu32, data2: 0x8DEEu16, data3: 0x46FCu16, data4: [0xBFu8, 0x8Cu8, 0x77u8, 0x48u8, 0xA8u8, 0xA1u8, 0xAEu8, 0x13u8] }
+pub const IID_IQUERY_ASSOCIATIONS: port_bytes.Guid = port_bytes.Guid { data1: 0xC46C_A590u32, data2: 0x3C3Fu16, data3: 0x11D2u16, data4: [0xBEu8, 0xE6u8, 0x00u8, 0x00u8, 0xF8u8, 0x05u8, 0xCAu8, 0x57u8] }
+pub const IID_IAPPLICATION_RESOLVER: port_bytes.Guid = port_bytes.Guid { data1: 0xDE25_675Au32, data2: 0x72DEu16, data3: 0x44B4u16, data4: [0x93u8, 0x73u8, 0x05u8, 0x17u8, 0x04u8, 0x50u8, 0xC1u8, 0x40u8] }
+pub const CLSID_START_MENU_CACHE_AND_APP_RESOLVER: port_bytes.Guid = port_bytes.Guid { data1: 0x660B_90C8u32, data2: 0x73A9u16, data3: 0x4B58u16, data4: [0x8Cu8, 0xAEu8, 0x35u8, 0x5Bu8, 0x7Fu8, 0x55u8, 0x34u8, 0x1Bu8] }
+pub const BHID_ENUM_ASSOC_HANDLERS: port_bytes.Guid = port_bytes.Guid { data1: 0xB8AB_0B9Cu32, data2: 0xC2ECu16, data3: 0x4F7Au16, data4: [0x91u8, 0x8Du8, 0x31u8, 0x49u8, 0x00u8, 0xE6u8, 0x28u8, 0x0Au8] }
+pub const BHID_ENUM_ASSOC_HANDLERS_ALL: port_bytes.Guid = port_bytes.Guid { data1: 0xA4F4_4537u32, data2: 0x5D1Cu16, data3: 0x466Bu16, data4: [0xA7u8, 0x4Au8, 0x62u8, 0x93u8, 0x7Cu8, 0x38u8, 0xFAu8, 0x0Cu8] }
+pub const BHID_ASSOCIATION_ARRAY: port_bytes.Guid = port_bytes.Guid { data1: 0xBEA9_EF17u32, data2: 0x82F1u16, data3: 0x4F60u16, data4: [0x92u8, 0x84u8, 0x4Fu8, 0x8Du8, 0xB7u8, 0x5Cu8, 0x3Bu8, 0xE9u8] }
+
+// prop171
+pub const IID_IINITIALIZE_WITH_FILE: port_bytes.Guid = port_bytes.Guid { data1: 0xB7D1_4566u32, data2: 0x0509u16, data3: 0x4CCEu16, data4: [0xA7u8, 0x1Fu8, 0x0Au8, 0x55u8, 0x42u8, 0x33u8, 0xBDu8, 0x9Bu8] }
+pub const IID_IINITIALIZE_WITH_FILE_AND_PROPERTY_KEYS: port_bytes.Guid = port_bytes.Guid { data1: 0xA591_EDCDu32, data2: 0x2213u16, data3: 0x4C11u16, data4: [0x9Eu8, 0xE2u8, 0x90u8, 0xFCu8, 0xDDu8, 0xBAu8, 0x6Cu8, 0xE6u8] }
+pub const IID_IPROPERTY_DESCRIPTION: port_bytes.Guid = port_bytes.Guid { data1: 0x6F79_D558u32, data2: 0x3E96u16, data3: 0x4549u16, data4: [0xA1u8, 0xD1u8, 0x7Du8, 0x75u8, 0xD2u8, 0x28u8, 0x88u8, 0x14u8] }
+pub const IID_IPROPERTY_DESCRIPTION2: port_bytes.Guid = port_bytes.Guid { data1: 0x57D2_EDEDu32, data2: 0x5062u16, data3: 0x400Eu16, data4: [0xB1u8, 0x07u8, 0x5Du8, 0xAEu8, 0x79u8, 0xFEu8, 0x57u8, 0xA6u8] }
+pub const CLSID_SYNC_ROOT_MANAGER: port_bytes.Guid = port_bytes.Guid { data1: 0xF324_E4F9u32, data2: 0x8496u16, data3: 0x40B2u16, data4: [0xA1u8, 0xFFu8, 0x96u8, 0x17u8, 0xC1u8, 0xC9u8, 0xAFu8, 0xFEu8] }
+pub const IID_ISYNC_ROOT_MANAGER: port_bytes.Guid = port_bytes.Guid { data1: 0x692D_40A4u32, data2: 0xEFA1u16, data3: 0x4089u16, data4: [0x88u8, 0xF8u8, 0x15u8, 0xFDu8, 0x6Fu8, 0x5Fu8, 0x8Bu8, 0x64u8] }
+pub const IID_ISTORAGE_PROVIDER_HANDLER: port_bytes.Guid = port_bytes.Guid { data1: 0x162C_6FB5u32, data2: 0x44D3u16, data3: 0x435Bu16, data4: [0x90u8, 0x3Du8, 0xE6u8, 0x13u8, 0xFAu8, 0x09u8, 0x3Fu8, 0xB5u8] }
+pub const IID_ISTORAGE_PROVIDER_PROPERTY_HANDLER: port_bytes.Guid = port_bytes.Guid { data1: 0x301D_FBE5u32, data2: 0x524Cu16, data3: 0x4B0Fu16, data4: [0x8Bu8, 0x2Du8, 0x21u8, 0xC4u8, 0x0Bu8, 0x3Au8, 0x29u8, 0x88u8] }
+pub const FMTID_STORAGE_PROVIDER_CUSTOM_STATE: port_bytes.Guid = port_bytes.Guid { data1: 0x0E6B_2B12u32, data2: 0x2EE4u16, data3: 0x43EBu16, data4: [0xBAu8, 0x9Du8, 0x7Cu8, 0xEDu8, 0xFEu8, 0x74u8, 0x3Eu8, 0x6Fu8] }
+pub const FMTID_STORAGE_PROVIDER: port_bytes.Guid = port_bytes.Guid { data1: 0xFCEF_F153u32, data2: 0xE839u16, data3: 0x4CF3u16, data4: [0xA9u8, 0xE7u8, 0xEAu8, 0x22u8, 0x83u8, 0x20u8, 0x94u8, 0xB8u8] }
+
+// views226
+pub const IID_IFOLDER_TYPE_DESCRIPTION: port_bytes.Guid = port_bytes.Guid { data1: 0xE2BA_9629u32, data2: 0xB18Fu16, data3: 0x4E3Au16, data4: [0xABu8, 0xA5u8, 0x42u8, 0xD8u8, 0x79u8, 0xE7u8, 0x9Cu8, 0x80u8] }
+pub const IID_IOBJECT_WITH_CACHED_STATE: port_bytes.Guid = port_bytes.Guid { data1: 0xCD17_328Bu32, data2: 0xE4EFu16, data3: 0x4215u16, data4: [0xA9u8, 0x2Du8, 0x62u8, 0xA9u8, 0x14u8, 0x65u8, 0x8Fu8, 0x82u8] }
+pub const IID_IVIEW_DESCRIPTION: port_bytes.Guid = port_bytes.Guid { data1: 0xAE8C_987Du32, data2: 0x8797u16, data3: 0x4ED3u16, data4: [0xBEu8, 0x72u8, 0x2Au8, 0x47u8, 0xDDu8, 0x93u8, 0x8Du8, 0xB0u8] }
+pub const IID_ITOP_VIEW_DESCRIPTION: port_bytes.Guid = port_bytes.Guid { data1: 0xFE81_2157u32, data2: 0x522Cu16, data3: 0x46CBu16, data4: [0x8Du8, 0x53u8, 0x6Eu8, 0xFEu8, 0x3Du8, 0xCEu8, 0x2Cu8, 0x46u8] }
+pub const IID_ITOP_VIEW_DESCRIPTION_PRIV: port_bytes.Guid = port_bytes.Guid { data1: 0xF0DC_6529u32, data2: 0xF1A4u16, data3: 0x4D8Cu16, data4: [0xB1u8, 0x99u8, 0x5Cu8, 0xABu8, 0xBCu8, 0x70u8, 0xADu8, 0x64u8] }
+pub const IID_IOBJECT_WITH_USER_SETTINGS: port_bytes.Guid = port_bytes.Guid { data1: 0x0FAC_B8D2u32, data2: 0x6BA0u16, data3: 0x487Du16, data4: [0x97u8, 0xB1u8, 0x4Du8, 0x75u8, 0x0Du8, 0x5Cu8, 0xF3u8, 0x95u8] }
+pub const IID_IPROPERTY_DESCRIPTION_LIST: port_bytes.Guid = port_bytes.Guid { data1: 0x1F9F_C1D0u32, data2: 0xC39Bu16, data3: 0x4B26u16, data4: [0x81u8, 0x7Fu8, 0x01u8, 0x19u8, 0x67u8, 0xD3u8, 0x44u8, 0x0Eu8] }
+pub const IID_IPROPERTY_DESCRIPTION_LIST_INIT: port_bytes.Guid = port_bytes.Guid { data1: 0x1C94_3EB9u32, data2: 0x337Cu16, data3: 0x46DEu16, data4: [0xA8u8, 0x5Au8, 0x77u8, 0x94u8, 0x2Bu8, 0x03u8, 0x90u8, 0x99u8] }
+pub const FOLDERTYPEID_INVALID: port_bytes.Guid = port_bytes.Guid { data1: 0x5780_7898u32, data2: 0x8C4Fu16, data3: 0x4462u16, data4: [0xBBu8, 0x63u8, 0x71u8, 0x04u8, 0x23u8, 0x80u8, 0xB1u8, 0x09u8] }
+
+// ---------------------------------------------------------------------------
+// ABI structures: PROPERTYKEY (20 B), SORTCOLUMN (24 B), TOPVIEWKEY (32 B)
+// ---------------------------------------------------------------------------
+
+pub const PROPERTY_KEY_SIZE: u64 = 20u64
+pub const SORT_COLUMN_SIZE: u64 = 24u64
+pub const TOP_VIEW_KEY_SIZE: u64 = 32u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+pub fn PropertyKey.zero() -> PropertyKey {
+    PropertyKey { fmtid: GUID_ZERO, pid: 0u32 }
+}
+
+pub fn PropertyKey.is_null(pk: PropertyKey) -> bool {
+    pk.fmtid == GUID_ZERO && pk.pid == 0u32
+}
+
+pub const PKEY_ITEM_SEARCH_LOCATION: PropertyKey = PropertyKey { fmtid: FMTID_ITEM_SEARCH_LOCATION, pid: 100u32 }
+pub const PKEY_STORAGE_PROVIDER_FULLY_QUALIFIED_ID: PropertyKey = PropertyKey { fmtid: FMTID_STORAGE_PROVIDER, pid: 119u32 }
+pub const PKEY_ITEM_CUSTOM_STATE_STATE_LIST: PropertyKey = PropertyKey { fmtid: FMTID_STORAGE_PROVIDER, pid: 121u32 }
+pub const PKEY_ITEM_CUSTOM_STATE_VALUES: PropertyKey = PropertyKey { fmtid: FMTID_STORAGE_PROVIDER, pid: 122u32 }
+pub const PKEY_ITEM_CUSTOM_STATE_ICON_REFERENCES: PropertyKey = PropertyKey { fmtid: FMTID_STORAGE_PROVIDER, pid: 123u32 }
+
+@derive(Copy, Eq, Show)
+pub struct SortColumn {
+    pub propkey: PropertyKey
+    pub direction: i32
+}
+
+pub fn SortColumn.zero() -> SortColumn {
+    SortColumn { propkey: PropertyKey.zero(), direction: 0i32 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TopViewKey {
+    pub ftid: port_bytes.Guid
+    pub tvid: port_bytes.Guid
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, data exports, and Win64 integer/pointer argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct WinStorageEDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments (40 bytes; no exports in slice `0x76` use XMM).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}

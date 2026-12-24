@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{list244,mru115,
+// persist171,prop171,storage_path,transfer256,views226}.rs (adapted from Wine
+// 11.23 / 12.0-rc2 dlls/windows.storage/).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Caller-owned package state (`WinStorageEState`) with idempotent `destroy()`
+/// / `destroy_with_host()`, zero global/TLS slots, sealed `PROT_READ` COM
+/// vtable table (`ComVtables`), `data_exports()`, `CoTaskMem` fallback bridge,
+/// and cross-slice `pub fn` helpers.
+namespace win32_winstorage_e
+
+priv struct ComVtables {
+    initialized: bool
+    transfer_src: u64
+    transfer_dst: u64
+    mru_list: u64
+    mru_factory: u64
+    task_runnable: u64
+    task_sp: u64
+    task_qc: u64
+    task_cancel: u64
+    task_test: u64
+    cspd: u64
+    spps_store: u64
+    spps_init_file: u64
+    spps_init_keys: u64
+    tvd_main: u64
+    tvd_priv: u64
+    tvd_user: u64
+    ftd_main: u64
+    ftd_cached: u64
+}
+
+priv fn empty_vtables() -> ComVtables {
+    ComVtables {
+        initialized: false
+        transfer_src: 0u64
+        transfer_dst: 0u64
+        mru_list: 0u64
+        mru_factory: 0u64
+        task_runnable: 0u64
+        task_sp: 0u64
+        task_qc: 0u64
+        task_cancel: 0u64
+        task_test: 0u64
+        cspd: 0u64
+        spps_store: 0u64
+        spps_init_file: 0u64
+        spps_init_keys: 0u64
+        tvd_main: 0u64
+        tvd_priv: 0u64
+        tvd_user: 0u64
+        ftd_main: 0u64
+        ftd_cached: 0u64
+    }
+}
+
+/// Caller-owned state for `win32_winstorage_e` (slot `0x76`). Holds all live
+/// COM object tables, lazy private `GuestHeap`, sealed vtable page, fallback
+/// `CoTaskMem` allocations, `GetThreadFlags`/`SetThreadFlags` guest TLS index,
+/// and per-call reentrancy guards.
+pub struct WinStorageEState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv vtables: ComVtables
+    priv own_headers: Map<u64, u64>
+    priv task_ptrs: Map<u64, u64>
+    priv thread_flags_tls: u32
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Reentrancy guards
+    priv transfer_cb_depth: u32
+    priv active_list_palis: Vec<u64>
+    priv views_cb_depth: u32
+    priv ftd_load_depth: u64
+
+    // Live COM tables (dense indices, 0x00 top byte, zero *_TAG constants)
+    priv transfers: Vec<TransferEntry>
+    priv transfer_by_va: Map<u64, u64>
+    priv transfer_live: u64
+
+    priv mrus: Vec<MruEntry>
+    priv mru_by_va: Map<u64, u64>
+
+    priv mru_factories: Vec<MruFactoryEntry>
+    priv mru_factory_by_va: Map<u64, u64>
+
+    priv tasks: Vec<TaskAddDocEntry>
+    priv task_by_va: Map<u64, u64>
+    priv task_live: u64
+
+    priv cspds: Vec<CspdEntry>
+    priv cspd_by_va: Map<u64, u64>
+    priv cspd_live: u64
+
+    priv spps: Vec<SppsEntry>
+    priv spps_by_va: Map<u64, u64>
+    priv spps_live: u64
+
+    priv tvds: Vec<TvdEntry>
+    priv tvd_by_va: Map<u64, u64>
+    priv tvd_live: u64
+
+    priv ftds: Vec<FtdEntry>
+    priv ftd_by_va: Map<u64, u64>
+    priv ftd_cache: Map<port_bytes.Guid, u64>
+    priv ftd_live: u64
+}
+
+/// Construct a fresh, infallible `WinStorageEState` (allocates lazily).
+pub fn WinStorageEState.new() -> WinStorageEState {
+    WinStorageEState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `WinStorageEState` bound to custom `(base, stride)`.
+pub fn WinStorageEState.with_dispatch_base(base: u64, stride: u64) -> WinStorageEState {
+    WinStorageEState {
+        heaps: []
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtables: empty_vtables()
+        own_headers: Map.new()
+        task_ptrs: Map.new()
+        thread_flags_tls: TLS_OUT_OF_INDEXES
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        transfer_cb_depth: 0u32
+        active_list_palis: []
+        views_cb_depth: 0u32
+        ftd_load_depth: 0u64
+        transfers: []
+        transfer_by_va: Map.new()
+        transfer_live: 0u64
+        mrus: []
+        mru_by_va: Map.new()
+        mru_factories: []
+        mru_factory_by_va: Map.new()
+        tasks: []
+        task_by_va: Map.new()
+        task_live: 0u64
+        cspds: []
+        cspd_by_va: Map.new()
+        cspd_live: 0u64
+        spps: []
+        spps_by_va: Map.new()
+        spps_live: 0u64
+        tvds: []
+        tvd_by_va: Map.new()
+        tvd_live: 0u64
+        ftds: []
+        ftd_by_va: Map.new()
+        ftd_cache: Map.new()
+        ftd_live: 0u64
+    }
+}
+
+/// Package-level constructor alias for `WinStorageEState.new()`.
+pub fn new() -> WinStorageEState {
+    WinStorageEState.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn WinStorageEState.is_destroyed(state: WinStorageEState) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `WinStorageEHost.Unavailable` layer.
+pub fn WinStorageEState.destroy(mut state: WinStorageEState) needs { port_guest_mem.GuestMemSys } {
+    provide { WinStorageEHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently close live host-owned handles (MRU registry keys, cancel events,
+/// guest TLS slot), unmap the sealed `PROT_READ` vtable page, clear all tables,
+/// and destroy the private `GuestHeap`. Does not re-enter guest COM `Release`
+/// callbacks during teardown.
+pub fn WinStorageEState.destroy_with_host(mut state: WinStorageEState) needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    for i in 0u64..state.mrus.len() {
+        let hk = state.mrus[i].hkey
+        if hk != 0u64 {
+            if state.mrus[i].dirty {
+                mru_save_slots_raw(hk, state.mrus[i].order.view_of())
+                state.mrus[i].dirty = false
+            }
+            state.mrus[i].hkey = 0u64
+            WinStorageEHost.reg_close_key(hk)
+        }
+    }
+    for i in 0u64..state.tasks.len() {
+        let ev = state.tasks[i].cancel_event
+        if ev != 0u64 {
+            state.tasks[i].cancel_event = 0u64
+            WinStorageEHost.set_event(ev)
+            WinStorageEHost.close_handle(ev)
+        }
+    }
+    let tls_slot = state.thread_flags_tls
+    state.thread_flags_tls = TLS_OUT_OF_INDEXES
+    if tls_slot != TLS_OUT_OF_INDEXES && tls_slot != TLS_INIT_FAILED {
+        let _ = WinStorageEHost.tls_free(tls_slot)
+    }
+
+    state.own_headers.clear()
+    state.task_ptrs.clear()
+    state.vtables = empty_vtables()
+    state.transfer_cb_depth = 0u32
+    state.active_list_palis.clear()
+    state.views_cb_depth = 0u32
+    state.ftd_load_depth = 0u64
+
+    state.transfers.clear()
+    state.transfer_by_va.clear()
+    state.transfer_live = 0u64
+    state.mrus.clear()
+    state.mru_by_va.clear()
+    state.mru_factories.clear()
+    state.mru_factory_by_va.clear()
+    state.tasks.clear()
+    state.task_by_va.clear()
+    state.task_live = 0u64
+    state.cspds.clear()
+    state.cspd_by_va.clear()
+    state.cspd_live = 0u64
+    state.spps.clear()
+    state.spps_by_va.clear()
+    state.spps_live = 0u64
+    state.tvds.clear()
+    state.tvd_by_va.clear()
+    state.tvd_live = 0u64
+    state.ftds.clear()
+    state.ftd_by_va.clear()
+    state.ftd_cache.clear()
+    state.ftd_live = 0u64
+
+    if state.vtbl_page_va != 0u64 {
+        let p = state.vtbl_page_va
+        let len = state.vtbl_page_len
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Global `DataPtr` exports published by this package (always empty).
+pub fn data_exports(_state: WinStorageEState) -> Vec<WinStorageEDataExport> {
+    []
+}
+
+/// Free a pointer previously returned by the private `CoTaskMem` fallback when
+/// `WinStorageEHost.co_task_mem_alloc` returned `.Unavailable`. Returns `true`
+/// if owned and freed here.
+pub fn try_free_alloc(mut state: WinStorageEState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the byte size of `ptr` if allocated from the private `CoTaskMem` fallback.
+pub fn owns_task_alloc(state: WinStorageEState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}
+
+/// Read the guest TLS index used by `GetThreadFlags` / `SetThreadFlags`
+/// (for wiring `0x72` `Global_WindowsStorage_tlsThreadFlags`).
+pub fn get_thread_flags_tls_slot(state: WinStorageEState) -> u32 {
+    state.thread_flags_tls
+}
+
+/// Set the guest TLS index used by `GetThreadFlags` / `SetThreadFlags`.
+pub fn set_thread_flags_tls_slot(mut state: WinStorageEState, slot: u32) {
+    state.thread_flags_tls = slot
+}
+
+/// Cross-slice helper for `0x72` `DllGetClassObject`: returns `.Some(hr)` when
+/// `rclsid` is `CLSID_MruLongList`, or `.None` otherwise.
+pub fn mru_get_class_object(
+    mut state: WinStorageEState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if state.destroyed { return .None }
+    mru_get_class_object_impl(mut state, rclsid_va, riid_va, ppv_va)
+}
+
+/// Cross-slice helper for `0x72` `parser256` / callers checking output span safety
+/// against this package's live COM headers and sealed vtable page.
+pub fn is_valid_out_span(state: WinStorageEState, addr: u64, len: u64) -> bool needs {
+    WinStorageEHost
+} {
+    writable_guest(state, addr, len)
+}

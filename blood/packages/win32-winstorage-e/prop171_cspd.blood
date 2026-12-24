@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/prop171.rs
+// (CustomStatePropertyDescription_CreateWithItemPropertyStore,
+// CustomStatePropertyDescription_CreateWithStateIdentifier, and shared
+// prop171 helpers; Wine 12 windows.storage.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `CustomStatePropertyDescription` (`IPropertyDescription` /
+/// `IPropertyDescription2`) and shared property-store helpers from `prop171`.
+namespace win32_winstorage_e
+
+priv const CSPD_HEADER_BYTES: u64 = 8u64
+priv const PDDT_STRING: u32 = 0u32
+priv const SHCOLSTATE_TYPE_STR: u32 = 1u32
+priv const CUSTOM_STATE_COLUMN_WIDTH: u32 = 20u32
+priv const PROP_MAX_KEYS: u64 = 4096u64
+priv const INDIRECT_BUF_LEN: u32 = 1024u32
+
+priv struct CspdEntry {
+    alive: bool
+    retired: bool
+    base_va: u64
+    refs: u32
+    pins: u32
+    state_id: u32
+    provider_id: Vec<u16>
+    has_display: bool
+    display_value: Vec<u16>
+    has_icon: bool
+    icon_ref: Vec<u16>
+}
+
+@overflow(wrap)
+priv fn wrap_mul_add_i32(acc: i32, digit: i32) -> i32 {
+    acc * 10i32 + digit
+}
+
+@overflow(wrap)
+priv fn wrap_neg_i32(v: i32) -> i32 {
+    0i32 - v
+}
+
+/// Matches MSVC `_wtoi`: skip leading ASCII whitespace, optional sign + decimal
+/// digits, wrap to `i32` then `u32`.
+priv fn parse_wtoi(units: [u16]) -> u32 {
+    let idx: u64 = 0u64
+    while idx < units.len() {
+        let c = units[idx]
+        if (c >= 0x09u16 && c <= 0x0Du16) || c == 0x20u16 {
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let neg = false
+    if idx < units.len() {
+        if units[idx] == 45u16 {
+            neg = true
+            idx += 1u64
+        } else if units[idx] == 43u16 {
+            idx += 1u64
+        }
+    }
+    let acc: i32 = 0i32
+    while idx < units.len() {
+        let c = units[idx]
+        if c >= 48u16 && c <= 57u16 {
+            acc = wrap_mul_add_i32(acc, (c - 48u16).to_u32().cast_signed())
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    if neg { wrap_neg_i32(acc).cast_unsigned() } else { acc.cast_unsigned() }
+}
+
+priv fn prop_create_memory_store(mut state: WinStorageEState) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    let (hr, raw) = WinStorageEHost.ps_create_memory_property_store(IID_IPROPERTY_STORE)
+    if hr < 0i32 { return .Err(hr) }
+    let req: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    com_adopt_checked(mut state, raw, req, E_OUTOFMEMORY)
+}
+
+priv fn prop_co_create_sync_root_manager(
+    mut state: WinStorageEState,
+    req_slots: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let (hr, raw) = WinStorageEHost.co_create_instance(
+        CLSID_SYNC_ROOT_MANAGER,
+        CLSCTX_INPROC_SERVER,
+        IID_ISYNC_ROOT_MANAGER,
+    )
+    if hr < 0i32 { return .Err(hr) }
+    com_adopt_checked(mut state, raw, req_slots, E_NOINTERFACE)
+}
+
+priv fn prop_store_get_string(
+    mut state: WinStorageEState,
+    store_va: u64,
+    key: PropertyKey,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let k_va = priv_alloc_zero(mut state, 24u64)
+    let pv_va = priv_alloc_zero(mut state, PROPVARIANT_BYTES)
+    if k_va == 0u64 || pv_va == 0u64 {
+        priv_free(mut state, k_va)
+        priv_free(mut state, pv_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_pkey_raw(k_va, key)
+    let ga: [u64; 2] = [k_va, pv_va]
+    let hr = com_call_hr_flat(mut state, store_va, 5u64, ga)
+    priv_free(mut state, k_va)
+    if hr < 0i32 {
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(hr)
+    }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    if vt == VT_EMPTY {
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(HRESULT_ERROR_NOT_FOUND)
+    }
+    if vt != VT_LPWSTR {
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    let str_ptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+    if str_ptr == 0u64 {
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    let res = read_wide_units_bounded(str_ptr, MAX_WIDE_INPUT)
+    safe_clear_and_free_pv(mut state, pv_va)
+    match res {
+        .Ok(u) => .Ok(move u)
+        .Err(_) => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn prop_store_get_string_vector_elem(
+    mut state: WinStorageEState,
+    store_va: u64,
+    key: PropertyKey,
+    index: u32,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let k_va = priv_alloc_zero(mut state, 24u64)
+    let pv_va = priv_alloc_zero(mut state, PROPVARIANT_BYTES)
+    let coerced_va = priv_alloc_zero(mut state, PROPVARIANT_BYTES)
+    if k_va == 0u64 || pv_va == 0u64 || coerced_va == 0u64 {
+        priv_free(mut state, k_va)
+        priv_free(mut state, pv_va)
+        priv_free(mut state, coerced_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_pkey_raw(k_va, key)
+    let ga: [u64; 2] = [k_va, pv_va]
+    let hr = com_call_hr_flat(mut state, store_va, 5u64, ga)
+    priv_free(mut state, k_va)
+    if hr < 0i32 {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(hr)
+    }
+    let active_va = pv_va
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    if vt != VT_VECTOR_LPWSTR {
+        if vt == VT_LPWSTR {
+            let sp = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+            if read_wide_units_bounded(sp, MAX_WIDE_INPUT) is .Err(_) {
+                safe_clear_and_free_pv(mut state, coerced_va)
+                safe_clear_and_free_pv(mut state, pv_va)
+                return .Err(E_INVALIDARG)
+            }
+        }
+        let hr_ct = WinStorageEHost.prop_variant_change_type(coerced_va, pv_va, 0u16, VT_VECTOR_LPWSTR)
+        if hr_ct < 0i32 {
+            safe_clear_and_free_pv(mut state, coerced_va)
+            safe_clear_and_free_pv(mut state, pv_va)
+            return .Err(hr_ct)
+        }
+        active_va = coerced_va
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(active_va + 8u64)
+    let elems = port_guest_mem.GuestMemSys.rd_u64(active_va + 16u64)
+    if index >= count {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(E_BOUNDS)
+    }
+    if elems == 0u64 {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(boff) = checked_mul64(index.to_u64(), 8u64) else {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(slot_addr) = checked_add64(elems, boff) else {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(E_INVALIDARG)
+    }
+    if !readable_range(slot_addr, 8u64) {
+        safe_clear_and_free_pv(mut state, coerced_va)
+        safe_clear_and_free_pv(mut state, pv_va)
+        return .Err(E_INVALIDARG)
+    }
+    let elem_ptr = port_guest_mem.GuestMemSys.rd_u64(slot_addr)
+    let res = read_wide_units_bounded(elem_ptr, MAX_WIDE_INPUT)
+    safe_clear_and_free_pv(mut state, coerced_va)
+    safe_clear_and_free_pv(mut state, pv_va)
+    match res {
+        .Ok(u) => .Ok(move u)
+        .Err(_) => .Err(E_INVALIDARG)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CustomStatePropertyDescription COM lifecycle & vtable (25 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cspd_pin(mut state: WinStorageEState, this: u64) -> Option<u64> {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.cspd_by_va.lookup(this) else { return .None }
+    if !state.cspds[idx].alive || state.cspds[idx].retired || state.cspds[idx].refs == 0u32 {
+        return .None
+    }
+    state.cspds[idx].pins = sat_add32(state.cspds[idx].pins, 1u32)
+    .Some(idx)
+}
+
+priv fn cspd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    state.cspds[idx].pins = sat_sub32(state.cspds[idx].pins, 1u32)
+    if state.cspds[idx].retired && state.cspds[idx].pins == 0u32 && state.cspds[idx].alive {
+        state.cspds[idx].alive = false
+        let base = state.cspds[idx].base_va
+        state.cspds[idx].base_va = 0u64
+        state.cspds[idx].provider_id.clear()
+        state.cspds[idx].display_value.clear()
+        state.cspds[idx].icon_ref.clear()
+        free_com_header(mut state, base)
+    }
+}
+
+priv fn cspd_add_ref(mut state: WinStorageEState, this: u64) -> u32 {
+    let .Some(idx) = state.cspd_by_va.lookup(this) else { return 0u32 }
+    if !state.cspds[idx].alive || state.cspds[idx].retired || state.cspds[idx].refs == 0u32 {
+        return 0u32
+    }
+    state.cspds[idx].refs = sat_add32(state.cspds[idx].refs, 1u32)
+    state.cspds[idx].refs
+}
+
+priv fn cspd_release(mut state: WinStorageEState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = state.cspd_by_va.lookup(this) else { return 0u32 }
+    if !state.cspds[idx].alive || state.cspds[idx].retired || state.cspds[idx].refs == 0u32 {
+        return 0u32
+    }
+    if state.cspds[idx].refs > 1u32 {
+        state.cspds[idx].refs -= 1u32
+        return state.cspds[idx].refs
+    }
+    state.cspds[idx].refs = 0u32
+    state.cspds[idx].retired = true
+    let _ = state.cspd_by_va.remove(this)
+    state.cspd_live = sat_sub64(state.cspd_live, 1u64)
+    if state.cspds[idx].pins == 0u32 {
+        state.cspds[idx].alive = false
+        state.cspds[idx].base_va = 0u64
+        state.cspds[idx].provider_id.clear()
+        state.cspds[idx].display_value.clear()
+        state.cspds[idx].icon_ref.clear()
+        free_com_header(mut state, this)
+    }
+    0u32
+}
+
+priv fn cspd_qi(mut state: WinStorageEState, this: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        return E_POINTER
+    }
+    if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) { return E_INVALIDARG }
+    let pinned = cspd_pin(mut state, this)
+    if pinned is .Some(idx) {
+        if spans_overlap(ppv_va, 8u64, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+            cspd_unpin(mut state, idx)
+            return E_INVALIDARG
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let .Some(idx) = pinned else { return E_INVALIDARG }
+    let .Ok(iid) = read_guid_checked(riid_va) else {
+        cspd_unpin(mut state, idx)
+        return E_POINTER
+    }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_DESCRIPTION || iid == IID_IPROPERTY_DESCRIPTION2 {
+        state.cspds[idx].refs = sat_add32(state.cspds[idx].refs, 1u32)
+        let base = state.cspds[idx].base_va
+        if !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+            let _ = cspd_release(mut state, base)
+            cspd_unpin(mut state, idx)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, base)
+        cspd_unpin(mut state, idx)
+        return S_OK
+    }
+    cspd_unpin(mut state, idx)
+    E_NOINTERFACE
+}
+
+priv fn cspd_check_out_u32(
+    mut state: WinStorageEState,
+    this: u64,
+    out_va: u64,
+    val: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if out_va == 0u64 || checked_add64(out_va, 4u64).is_none() || !WinStorageEHost.is_accessible(out_va, 4u64, true) {
+        return E_POINTER
+    }
+    let .Some(idx) = cspd_pin(mut state, this) else { return E_INVALIDARG }
+    if spans_overlap(out_va, 4u64, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+        cspd_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, val)
+    cspd_unpin(mut state, idx)
+    S_OK
+}
+
+priv fn cspd_get_display_name(mut state: WinStorageEState, this: u64, ppsz_name: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if ppsz_name == 0u64 || checked_add64(ppsz_name, 8u64).is_none() || !WinStorageEHost.is_accessible(ppsz_name, 8u64, true) {
+        return E_POINTER
+    }
+    let pinned = cspd_pin(mut state, this)
+    if pinned is .Some(idx) {
+        if spans_overlap(ppsz_name, 8u64, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+            cspd_unpin(mut state, idx)
+            return E_INVALIDARG
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, 0u64)
+    let .Some(idx) = pinned else { return E_INVALIDARG }
+    let base = state.cspds[idx].base_va
+    let sid = state.cspds[idx].state_id
+    let prov = state.cspds[idx].provider_id.clone()
+
+    let req3: [u64; 1] = [3u64]
+    let mgr = match prop_co_create_sync_root_manager(mut state, req3) {
+        .Ok(m) => m
+        .Err(hr) => { cspd_unpin(mut state, idx); return hr }
+    }
+    let prov_va = alloc_scratch_wide_z(mut state, prov.view_of())
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if prov_va == 0u64 || sc == 0u64 {
+        priv_free(mut state, prov_va)
+        priv_free(mut state, sc)
+        com_release_quiet(mut state, mgr)
+        cspd_unpin(mut state, idx)
+        return E_OUTOFMEMORY
+    }
+    let ga: [u64; 2] = [prov_va, sc]
+    let hr_info = com_call_hr_flat(mut state, mgr, 3u64, ga)
+    let raw_info = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, prov_va)
+    if hr_info < 0i32 {
+        priv_free(mut state, sc)
+        com_release_quiet(mut state, mgr)
+        cspd_unpin(mut state, idx)
+        return hr_info
+    }
+    let req_info: [u64; 4] = [0u64, 1u64, 2u64, 24u64]
+    let info = match com_adopt_checked(mut state, raw_info, req_info, E_FAIL) {
+        .Ok(i) => i
+        .Err(hr) => {
+            priv_free(mut state, sc)
+            com_release_quiet(mut state, mgr)
+            cspd_unpin(mut state, idx)
+            return hr
+        }
+    }
+    let na: [u64; 2] = [sid.to_u64(), sc + 8u64]
+    let hr_name = com_call_hr_flat(mut state, info, 24u64, na)
+    let out_str = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    priv_free(mut state, sc)
+    com_release_quiet(mut state, info)
+    com_release_quiet(mut state, mgr)
+    if hr_name < 0i32 {
+        cspd_unpin(mut state, idx)
+        return hr_name
+    }
+    if !WinStorageEHost.is_accessible(ppsz_name, 8u64, true) {
+        task_free(mut state, out_str)
+        cspd_unpin(mut state, idx)
+        return E_POINTER
+    }
+    if spans_overlap(ppsz_name, 8u64, base, CSPD_HEADER_BYTES)
+        || (out_str != 0u64 && spans_overlap(ppsz_name, 8u64, out_str, 2u64))
+    {
+        task_free(mut state, out_str)
+        cspd_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppsz_name, out_str)
+    cspd_unpin(mut state, idx)
+    S_OK
+}
+
+priv fn cspd_copy_cached_str(
+    mut state: WinStorageEState,
+    this: u64,
+    propvar_va: u64,
+    out_va: u64,
+    want_icon: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if out_va == 0u64 || checked_add64(out_va, 8u64).is_none() || !WinStorageEHost.is_accessible(out_va, 8u64, true) {
+        return E_POINTER
+    }
+    if propvar_va != 0u64 && spans_overlap(out_va, 8u64, propvar_va, PROPVARIANT_BYTES) {
+        return E_INVALIDARG
+    }
+    let pinned = cspd_pin(mut state, this)
+    if pinned is .Some(idx) {
+        if spans_overlap(out_va, 8u64, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+            cspd_unpin(mut state, idx)
+            return E_INVALIDARG
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let .Some(idx) = pinned else { return E_INVALIDARG }
+    let has = if want_icon { state.cspds[idx].has_icon } else { state.cspds[idx].has_display }
+    if !has {
+        cspd_unpin(mut state, idx)
+        return E_UNEXPECTED
+    }
+    let text = if want_icon { state.cspds[idx].icon_ref.clone() } else { state.cspds[idx].display_value.clone() }
+    let mem = match alloc_cotask_wide_units(mut state, text.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => { cspd_unpin(mut state, idx); return hr }
+    }
+    let bytes = sat_add64(text.len(), 1u64) * 2u64
+    if !WinStorageEHost.is_accessible(out_va, 8u64, true) {
+        task_free(mut state, mem)
+        cspd_unpin(mut state, idx)
+        return E_POINTER
+    }
+    if spans_overlap(out_va, 8u64, mem, bytes) {
+        task_free(mut state, mem)
+        cspd_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    cspd_unpin(mut state, idx)
+    S_OK
+}
+
+priv fn dispatch_cspd(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(cspd_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => cspd_add_ref(mut state, a.rcx).to_u64()
+        2u64 => cspd_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            let pkey = a.rdx
+            if pkey == 0u64 || checked_add64(pkey, PROPERTY_KEY_SIZE).is_none() || !WinStorageEHost.is_accessible(pkey, PROPERTY_KEY_SIZE, true) {
+                return hresult_to_rax(E_POINTER)
+            }
+            let .Some(idx) = cspd_pin(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if spans_overlap(pkey, PROPERTY_KEY_SIZE, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+                cspd_unpin(mut state, idx)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            guest_write_pkey_raw(pkey, PropertyKey { fmtid: FMTID_STORAGE_PROVIDER_CUSTOM_STATE, pid: state.cspds[idx].state_id })
+            cspd_unpin(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        5u64 => {
+            let pvt = a.rdx
+            if pvt == 0u64 || checked_add64(pvt, 2u64).is_none() || !WinStorageEHost.is_accessible(pvt, 2u64, true) {
+                return hresult_to_rax(E_POINTER)
+            }
+            let .Some(idx) = cspd_pin(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if spans_overlap(pvt, 2u64, state.cspds[idx].base_va, CSPD_HEADER_BYTES) {
+                cspd_unpin(mut state, idx)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u16(pvt, VT_LPWSTR)
+            cspd_unpin(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => hresult_to_rax(cspd_get_display_name(mut state, a.rcx, a.rdx))
+        10u64 => hresult_to_rax(cspd_check_out_u32(mut state, a.rcx, a.rdx, CUSTOM_STATE_COLUMN_WIDTH))
+        11u64 => hresult_to_rax(cspd_check_out_u32(mut state, a.rcx, a.rdx, PDDT_STRING))
+        12u64 => hresult_to_rax(cspd_check_out_u32(mut state, a.rcx, a.rdx, SHCOLSTATE_TYPE_STR))
+        22u64 => hresult_to_rax(cspd_copy_cached_str(mut state, a.rcx, a.rdx, a.r9, false))
+        24u64 => hresult_to_rax(cspd_copy_cached_str(mut state, a.rcx, a.rdx, a.r8, true))
+        _ => {
+            let .Some(idx) = cspd_pin(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            cspd_unpin(mut state, idx)
+            hresult_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn finalize_cspd(
+    mut state: WinStorageEState,
+    state_id: u32,
+    move provider_id: Vec<u16>,
+    has_display: bool,
+    move display_value: Vec<u16>,
+    has_icon: bool,
+    move icon_ref: Vec<u16>,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_DESCRIPTION && iid != IID_IPROPERTY_DESCRIPTION2 {
+        return E_NOINTERFACE
+    }
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        return E_POINTER
+    }
+    if state.cspd_live >= MAX_LIVE_OBJECTS || !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let vt: [u64; 1] = [state.vtables.cspd]
+    let base = alloc_com_header(mut state, vt)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let idx = state.cspds.len()
+    state.cspds.push(CspdEntry {
+        alive: true
+        retired: false
+        base_va: base
+        refs: 1u32
+        pins: 0u32
+        state_id: state_id
+        provider_id: move provider_id
+        has_display: has_display
+        display_value: move display_value
+        has_icon: has_icon
+        icon_ref: move icon_ref
+    })
+    state.cspd_by_va.insert(base, idx)
+    state.cspd_live += 1u64
+    if spans_overlap(ppv_va, 8u64, base, CSPD_HEADER_BYTES) {
+        let _ = cspd_release(mut state, base)
+        return E_INVALIDARG
+    }
+    if !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        let _ = cspd_release(mut state, base)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn cspd_create_with_item_property_store(
+    mut state: WinStorageEState,
+    item_property_store: u64,
+    index: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        return E_POINTER
+    }
+    if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) { return E_INVALIDARG }
+    if item_property_store != 0u64 && spans_overlap(ppv_va, 8u64, item_property_store, 8u64) {
+        return E_INVALIDARG
+    }
+    let .Ok(iid) = read_guid_checked(riid_va) else {
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let req: [u64; 2] = [0u64, 5u64]
+    let .Ok(store) = com_retain_checked(mut state, item_property_store, req) else {
+        return E_INVALIDARG
+    }
+    let provider_id = match prop_store_get_string(mut state, store, PKEY_STORAGE_PROVIDER_FULLY_QUALIFIED_ID) {
+        .Ok(v) => v
+        .Err(hr) => { com_release_quiet(mut state, store); return hr }
+    }
+    let state_text = match prop_store_get_string_vector_elem(mut state, store, PKEY_ITEM_CUSTOM_STATE_STATE_LIST, index) {
+        .Ok(v) => v
+        .Err(hr) => { com_release_quiet(mut state, store); return hr }
+    }
+    let state_id = parse_wtoi(state_text.view_of())
+    let val_raw = match prop_store_get_string_vector_elem(mut state, store, PKEY_ITEM_CUSTOM_STATE_VALUES, index) {
+        .Ok(v) => v
+        .Err(hr) => { com_release_quiet(mut state, store); return hr }
+    }
+    let val_str = utf16_units_to_str_lossy(val_raw.view_of())
+    let loaded = match WinStorageEHost.sh_load_indirect_string(val_str, INDIRECT_BUF_LEN) {
+        .Ok(s) => s
+        .Err(hr) => { com_release_quiet(mut state, store); return hr }
+    }
+    let disp_all = win32_rt_base.utf8_to_utf16_units(loaded)
+    let disp_max = (INDIRECT_BUF_LEN - 1u32).to_u64()
+    let display_value = if disp_all.len() > disp_max { disp_all.slice(0u64, disp_max) } else { move disp_all }
+    let icon_ref = match prop_store_get_string_vector_elem(mut state, store, PKEY_ITEM_CUSTOM_STATE_ICON_REFERENCES, index) {
+        .Ok(v) => v
+        .Err(hr) => { com_release_quiet(mut state, store); return hr }
+    }
+    com_release_quiet(mut state, store)
+    finalize_cspd(mut state, state_id, move provider_id, true, move display_value, true, move icon_ref, iid, ppv_va)
+}
+
+priv fn cspd_create_with_state_identifier(
+    mut state: WinStorageEState,
+    provider_id_va: u64,
+    state_id: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if ppv_va == 0u64 || checked_add64(ppv_va, 8u64).is_none() || !WinStorageEHost.is_accessible(ppv_va, 8u64, true) {
+        return E_POINTER
+    }
+    if riid_va != 0u64 && spans_overlap(ppv_va, 8u64, riid_va, 16u64) { return E_INVALIDARG }
+    let .Ok(iid) = read_guid_checked(riid_va) else {
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        return E_POINTER
+    }
+    let .Ok(provider_id) = read_wide_units_bounded(provider_id_va, MAX_WIDE_INPUT) else {
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+        return E_INVALIDARG
+    }
+    let prov_bytes = sat_add64(provider_id.len(), 1u64) * 2u64
+    if spans_overlap(ppv_va, 8u64, provider_id_va, prov_bytes) { return E_INVALIDARG }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    finalize_cspd(mut state, state_id, move provider_id, false, [], false, [], iid, ppv_va)
+}

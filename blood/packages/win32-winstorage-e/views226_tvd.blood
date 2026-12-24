@@ -1,0 +1,1073 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/views226.rs
+// (CTopViewDescription and property-description-list helpers for #823/#851;
+// Wine 12 windows.storage.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `CTopViewDescription` (`ITopViewDescription` / `IViewDescription` +
+/// `ITopViewDescriptionPriv` + `IObjectWithUserSettings`) and shared `views226`
+/// property-description-list serialization helpers.
+namespace win32_winstorage_e
+
+priv const FOLDER_TYPES_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes"
+priv const FWF_HIDEFILENAMES: u32 = 0x0002_0000u32
+priv const VIEWS_MAX_PARENT_HOPS: u64 = 16u64
+priv const VIEWS_MAX_RELATED_FTIDS: u64 = 256u64
+priv const VIEWS_MAX_PROP_LIST_ITEMS: u64 = 512u64
+priv const VIEWS_MAX_SORT_COLUMNS: u64 = 64u64
+priv const VIEWS_MAX_INDIRECT_CCH: u32 = 260u32
+priv const VIEWS_MAX_CB_DEPTH: u32 = 8u32
+
+priv struct TvdEntry {
+    alive: bool
+    retired: bool
+    base_va: u64
+    refs: u32
+    pins: u32
+    ftid: port_bytes.Guid
+    persisted_ftid: port_bytes.Guid
+    tvid: port_bytes.Guid
+    raw_name: str
+    display_name: str
+    version: u32
+    view_mode: u32
+    icon_size: u32
+    query_type: u32
+    top_view_state: u32
+    hide_file_names: u32
+    date_categorizer_info: u32
+    child_view_id: port_bytes.Guid
+    group_by: PropertyKey
+    group_ascending: i32
+    stack_by: PropertyKey
+    primary_property: PropertyKey
+    primary_settings: u32
+    column_list: Option<str>
+    sort_by_list: Option<str>
+    related_folder_types: Vec<port_bytes.Guid>
+}
+
+priv fn views_alloc_sh_str_dup(mut state: WinStorageEState, text: str, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if !writable_guest(state, out_va, 8u64) { return E_POINTER }
+    let mem = match alloc_cotask_wide_str(mut state, text) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_guest(state, out_va, 8u64) {
+        task_free(mut state, mem)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn views_load_indirect_display_name(raw_name: str) -> str needs { WinStorageEHost } {
+    if raw_name.is_empty() { return "" }
+    match WinStorageEHost.sh_load_indirect_string(raw_name, VIEWS_MAX_INDIRECT_CCH) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn views_create_prop_desc_list_from_string(
+    mut state: WinStorageEState,
+    proplist: str,
+    riid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
+    if WinStorageEHost.ps_create_property_description_list(IID_IPROPERTY_DESCRIPTION_LIST_INIT) is .Some((hr, init_raw)) {
+        if hr < 0i32 { return hr }
+        let empty_req: [u64; 0] = []
+        let .Ok(init_obj) = com_adopt_checked(mut state, init_raw, empty_req, E_FAIL) else {
+            return E_FAIL
+        }
+        let text_va = alloc_scratch_wide_str(mut state, proplist)
+        if text_va == 0u64 {
+            com_release_quiet(mut state, init_obj)
+            return E_OUTOFMEMORY
+        }
+        let ia: [u64; 1] = [text_va]
+        let r_init = invoke_com_hr(mut state, init_obj, 4u64, ia)
+        priv_free(mut state, text_va)
+        let hr_init = match r_init {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, init_obj); return h }
+        }
+        if hr_init < 0i32 {
+            com_release_quiet(mut state, init_obj)
+            return hr_init
+        }
+        let sc = priv_alloc_zero(mut state, 24u64)
+        if sc == 0u64 {
+            com_release_quiet(mut state, init_obj)
+            return E_OUTOFMEMORY
+        }
+        guest_write_guid_raw(sc, riid)
+        let qa: [u64; 2] = [sc, sc + 16u64]
+        let r_qi = invoke_com_hr(mut state, init_obj, 0u64, qa)
+        let out_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        priv_free(mut state, sc)
+        com_release_quiet(mut state, init_obj)
+        let hr_qi = match r_qi {
+            .Ok(h) => h
+            .Err(h) => return h
+        }
+        if hr_qi < 0i32 { return hr_qi }
+        if out_raw == 0u64 { return E_NOINTERFACE }
+        if !writable_guest(state, ppv_va, 8u64) {
+            com_release_quiet(mut state, out_raw)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_raw)
+        return S_OK
+    }
+    let (hr, out_raw) = WinStorageEHost.ps_get_property_description_list_from_string(proplist, riid)
+    if hr < 0i32 { return hr }
+    if out_raw == 0u64 { return E_NOINTERFACE }
+    if !writable_guest(state, ppv_va, 8u64) {
+        com_release_quiet(mut state, out_raw)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, out_raw)
+    S_OK
+}
+
+priv fn views_pkey_from_name(name: str) -> PropertyKey needs { WinStorageEHost } {
+    if name.is_empty() { return PropertyKey.zero() }
+    WinStorageEHost.ps_get_property_key_from_name(name) ?? PropertyKey.zero()
+}
+
+priv fn views_name_from_pkey(pk: PropertyKey) -> Option<str> needs { WinStorageEHost } {
+    if pk.is_null() { return .None }
+    WinStorageEHost.ps_get_name_from_property_key(pk)
+}
+
+priv fn views_string_from_pdl(mut state: WinStorageEState, pdl: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if pdl == 0u64 { return .Err(E_POINTER) }
+    if state.views_cb_depth >= VIEWS_MAX_CB_DEPTH { return .Err(E_FAIL) }
+    state.views_cb_depth += 1u32
+    let res = views_string_from_pdl_body(mut state, pdl)
+    state.views_cb_depth = sat_sub32(state.views_cb_depth, 1u32)
+    res
+}
+
+priv fn views_string_from_pdl_body(mut state: WinStorageEState, pdl: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    let sc = priv_alloc_zero(mut state, 32u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let ca: [u64; 1] = [sc]
+    let hr_cnt = match invoke_com_hr(mut state, pdl, 3u64, ca) {
+        .Ok(h) => h
+        .Err(h) => { priv_free(mut state, sc); return .Err(h) }
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    if hr_cnt < 0i32 { priv_free(mut state, sc); return .Err(hr_cnt) }
+    if count.to_u64() > VIEWS_MAX_PROP_LIST_ITEMS { priv_free(mut state, sc); return .Err(E_OUTOFMEMORY) }
+
+    let out: str = "prop:"
+    guest_write_guid_raw(sc, IID_IPROPERTY_DESCRIPTION)
+    let empty_req: [u64; 0] = []
+    for i in 0u64..count.to_u64() {
+        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let aa: [u64; 3] = [i, sc, sc + 16u64]
+        let hr_at = match invoke_com_hr(mut state, pdl, 4u64, aa) {
+            .Ok(h) => h
+            .Err(h) => { priv_free(mut state, sc); return .Err(h) }
+        }
+        let desc_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        if hr_at < 0i32 { priv_free(mut state, sc); return .Err(hr_at) }
+        let desc = match com_adopt_checked(mut state, desc_raw, empty_req, E_NOINTERFACE) {
+            .Ok(d) => d
+            .Err(h) => { priv_free(mut state, sc); return .Err(h) }
+        }
+        if i > 0u64 { out.push(";") }
+
+        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 0u32)
+        let va: [u64; 1] = [sc + 24u64]
+        let hr_vf = match invoke_com_hr(mut state, desc, 9u64, va) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
+        }
+        if hr_vf < 0i32 { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(hr_vf) }
+        let vflags = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64)
+        if (vflags & 0x0040u32) != 0u32 { out.push("0") }
+        else if (vflags & 0x0080u32) != 0u32 { out.push("1") }
+        else if (vflags & 0x0100u32) != 0u32 { out.push("2") }
+        if (vflags & 0x0020u32) != 0u32 { out.push("*") }
+        if (vflags & 0x0010u32) != 0u32 { out.push("-") } else { out.push("+") }
+        if (vflags & 0x0004u32) != 0u32 { out.push("^") }
+        if (vflags & 0x0002u32) != 0u32 { out.push("/") }
+        if (vflags & 0x0001u32) != 0u32 { out.push("|") }
+        if (vflags & 0x0200u32) != 0u32 { out.push("~") }
+        if (vflags & 0x0008u32) != 0u32 { out.push("#") }
+        if (vflags & 0x0800u32) != 0u32 { out.push("3") }
+        if (vflags & 0x1000u32) != 0u32 { out.push("!") }
+
+        port_guest_mem.GuestMemSys.wr_u32(sc + 24u64, 0u32)
+        let hr_w = match invoke_com_hr(mut state, desc, 10u64, va) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
+        }
+        if hr_w < 0i32 { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(hr_w) }
+        let width = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64).cast_signed()
+        out.push("(${width})")
+
+        port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+        let hr_n = match invoke_com_hr(mut state, desc, 4u64, va) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, desc); priv_free(mut state, sc); return .Err(h) }
+        }
+        let name_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        com_release_quiet(mut state, desc)
+        if hr_n < 0i32 { priv_free(mut state, sc); return .Err(hr_n) }
+        if name_raw == 0u64 { priv_free(mut state, sc); return .Err(E_FAIL) }
+        let u_res = read_wide_units_checked(name_raw, MAX_WIDE_INPUT)
+        task_free(mut state, name_raw)
+        let units = match u_res {
+            .Ok(u) => u
+            .Err(h) => { priv_free(mut state, sc); return .Err(h) }
+        }
+        if units.len() == MAX_WIDE_INPUT { priv_free(mut state, sc); return .Err(E_INVALIDARG) }
+        let .Some(canonical) = utf16_units_to_str_strict(units.view_of()) else {
+            priv_free(mut state, sc)
+            return .Err(E_INVALIDARG)
+        }
+        out.push(canonical)
+        if out.len() > MAX_REG_STR_BYTES { priv_free(mut state, sc); return .Err(E_OUTOFMEMORY) }
+    }
+    priv_free(mut state, sc)
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// CTopViewDescription lifecycle & persistence
+// ---------------------------------------------------------------------------
+
+priv fn tvd_persistence_ftid(state: WinStorageEState, idx: u64) -> port_bytes.Guid {
+    let p = state.tvds[idx].persisted_ftid
+    if p != GUID_ZERO { p } else { state.tvds[idx].ftid }
+}
+
+priv fn tvd_persistence_key(state: WinStorageEState, idx: u64) -> str {
+    let pf = format_guid_braced(tvd_persistence_ftid(state, idx))
+    let tv = format_guid_braced(state.tvds[idx].tvid)
+    "${FOLDER_TYPES_SUBKEY}\\${pf}\\TopViews\\${tv}"
+}
+
+priv fn tvd_persistence_bag_name(state: WinStorageEState, idx: u64) -> str {
+    let pf = format_guid_braced(tvd_persistence_ftid(state, idx))
+    let tv = format_guid_braced(state.tvds[idx].tvid)
+    "${pf}\\${tv}"
+}
+
+priv fn tvd_header_intact(state: WinStorageEState, base: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    state.vtables.initialized
+        && header_vtbl_intact(base, state.vtables.tvd_main)
+        && header_vtbl_intact(base + 8u64, state.vtables.tvd_priv)
+        && header_vtbl_intact(base + 16u64, state.vtables.tvd_user)
+}
+
+priv fn tvd_pin_base(mut state: WinStorageEState, base: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if base == 0u64 { return .None }
+    let .Some(idx) = state.tvd_by_va.lookup(base) else { return .None }
+    if !state.tvds[idx].alive || state.tvds[idx].retired || state.tvds[idx].refs == 0u32 {
+        return .None
+    }
+    if !tvd_header_intact(state, base) { return .None }
+    state.tvds[idx].pins = sat_add32(state.tvds[idx].pins, 1u32)
+    .Some(idx)
+}
+
+priv fn tvd_unpin(mut state: WinStorageEState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    state.tvds[idx].pins = sat_sub32(state.tvds[idx].pins, 1u32)
+    if state.tvds[idx].retired && state.tvds[idx].pins == 0u32 && state.tvds[idx].alive {
+        state.tvds[idx].alive = false
+        let base = state.tvds[idx].base_va
+        state.tvds[idx].base_va = 0u64
+        state.tvds[idx].related_folder_types.clear()
+        free_com_header(mut state, base)
+    }
+}
+
+priv fn tvd_add_ref_base(mut state: WinStorageEState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if base == 0u64 { return 0u32 }
+    let .Some(idx) = state.tvd_by_va.lookup(base) else { return 0u32 }
+    if !state.tvds[idx].alive || state.tvds[idx].retired || state.tvds[idx].refs == 0u32 {
+        return 0u32
+    }
+    if !tvd_header_intact(state, base) { return 0u32 }
+    let .Some(next) = checked_add32(state.tvds[idx].refs, 1u32) else { return 0u32 }
+    state.tvds[idx].refs = next
+    next
+}
+
+priv fn tvd_release_base(mut state: WinStorageEState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if base == 0u64 { return 0u32 }
+    let .Some(idx) = state.tvd_by_va.lookup(base) else { return 0u32 }
+    if !state.tvds[idx].alive || state.tvds[idx].retired || state.tvds[idx].refs == 0u32 {
+        return 0u32
+    }
+    if state.tvds[idx].refs > 1u32 {
+        state.tvds[idx].refs -= 1u32
+        return state.tvds[idx].refs
+    }
+    state.tvds[idx].refs = 0u32
+    state.tvds[idx].retired = true
+    let _ = state.tvd_by_va.remove(base)
+    state.tvd_live = sat_sub64(state.tvd_live, 1u64)
+    if state.tvds[idx].pins == 0u32 {
+        state.tvds[idx].alive = false
+        state.tvds[idx].base_va = 0u64
+        state.tvds[idx].related_folder_types.clear()
+        free_com_header(mut state, base)
+    }
+    0u32
+}
+
+priv fn tvd_qi_iid(
+    mut state: WinStorageEState,
+    base: u64,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let .Some(idx) = tvd_pin_base(mut state, base) else { return E_INVALIDARG }
+    let off: u64 = if iid == IID_IUNKNOWN || iid == IID_ITOP_VIEW_DESCRIPTION || iid == IID_IVIEW_DESCRIPTION {
+        0u64
+    } else if iid == IID_ITOP_VIEW_DESCRIPTION_PRIV {
+        8u64
+    } else if iid == IID_IOBJECT_WITH_USER_SETTINGS {
+        16u64
+    } else {
+        tvd_unpin(mut state, idx)
+        return E_NOINTERFACE
+    }
+    let .Some(next) = checked_add32(state.tvds[idx].refs, 1u32) else {
+        tvd_unpin(mut state, idx)
+        return E_OUTOFMEMORY
+    }
+    state.tvds[idx].refs = next
+    if !writable_guest(state, ppv_va, 8u64) {
+        let _ = tvd_release_base(mut state, base)
+        tvd_unpin(mut state, idx)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, base + off)
+    tvd_unpin(mut state, idx)
+    S_OK
+}
+
+priv fn tvd_qi_common(
+    mut state: WinStorageEState,
+    base_opt: Option<u64>,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if !writable_guest(state, ppv_va, 8u64) { return E_POINTER }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => {
+            port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let .Some(base) = base_opt else { return E_INVALIDARG }
+    tvd_qi_iid(mut state, base, iid, ppv_va)
+}
+
+priv fn tvd_create(
+    mut state: WinStorageEState,
+    ftid: port_bytes.Guid,
+    persisted_ftid: port_bytes.Guid,
+    tvid: port_bytes.Guid,
+    registered_ftid: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let p_ftid = if persisted_ftid != GUID_ZERO { persisted_ftid } else { ftid }
+    let pf_str = format_guid_braced(p_ftid)
+    let tv_str = format_guid_braced(tvid)
+    let persist_key = "${FOLDER_TYPES_SUBKEY}\\${pf_str}\\TopViews\\${tv_str}"
+    let def_key = "${FOLDER_TYPES_SUBKEY}\\${registered_ftid}\\TopViews\\${tv_str}"
+
+    let machine = match WinStorageEHost.reg_open_key(HKLM, .Some(def_key), KEY_READ) {
+        .Ok(h) => h
+        .Err(rc) => return .Err(hresult_from_win32(rc))
+    }
+    let .Some(machine_name) = reg_query_str_val(machine, .Some("Name"), true) else {
+        WinStorageEHost.reg_close_key(machine)
+        return .Err(E_FAIL)
+    }
+    let hkey = machine
+    let tv_state: u32 = 0u32
+    if WinStorageEHost.reg_open_key(HKCU, .Some(persist_key), KEY_READ) is .Ok(hkcu_k) {
+        WinStorageEHost.reg_close_key(machine)
+        hkey = hkcu_k
+        tv_state = 1u32
+    }
+    let raw_name = if tv_state == 0u32 {
+        move machine_name
+    } else {
+        let .Some(rn) = reg_query_str_val(hkey, .Some("Name"), true) else {
+            WinStorageEHost.reg_close_key(hkey)
+            return .Err(E_FAIL)
+        }
+        move rn
+    }
+    let display_name = views_load_indirect_display_name(raw_name)
+    let version = reg_query_dword_val(hkey, "Version") ?? 0u32
+    let view_mode = reg_query_dword_val(hkey, "LogicalViewMode") ?? 0xFFFF_FFFFu32
+    let icon_size = reg_query_dword_val(hkey, "IconSize") ?? 0xFFFF_FFFFu32
+    let query_type = reg_query_dword_val(hkey, "QueryType") ?? 0u32
+    let hide_file_names = reg_query_dword_val(hkey, "HideFileNames") ?? 0u32
+    let date_cat = reg_query_dword_val(hkey, "DateCategorizerInfo") ?? 0xFFFF_FFFFu32
+    let child_view_id = match reg_query_str_val(hkey, .Some("ChildViewID"), true) {
+        .Some(s) => parse_guid_braced(s) ?? GUID_ZERO
+        .None => GUID_ZERO
+    }
+    let group_by = match reg_query_str_val(hkey, .Some("GroupBy"), true) {
+        .Some(s) => views_pkey_from_name(s)
+        .None => PropertyKey.zero()
+    }
+    let group_asc: i32 = match reg_query_dword_val(hkey, "GroupAscending") {
+        .Some(v) => if v != 0u32 { 1i32 } else { 0i32 }
+        .None => 1i32
+    }
+    let stack_by = match reg_query_str_val(hkey, .Some("StackBy"), true) {
+        .Some(s) => views_pkey_from_name(s)
+        .None => PropertyKey.zero()
+    }
+    let primary_prop = match reg_query_str_val(hkey, .Some("PrimaryProperty"), true) {
+        .Some(s) => views_pkey_from_name(s)
+        .None => PropertyKey.zero()
+    }
+    let primary_settings = reg_query_dword_val(hkey, "PrimarySettings") ?? 0u32
+    let column_list = reg_query_str_val(hkey, .Some("ColumnList"), true)
+    let sort_by_list = reg_query_str_val(hkey, .Some("SortByList"), true)
+    WinStorageEHost.reg_close_key(hkey)
+
+    if state.tvd_live >= MAX_LIVE_OBJECTS || !ensure_vtables(mut state) {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vt: [u64; 3] = [state.vtables.tvd_main, state.vtables.tvd_priv, state.vtables.tvd_user]
+    let base = alloc_com_header(mut state, vt)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let idx = state.tvds.len()
+    state.tvds.push(TvdEntry {
+        alive: true
+        retired: false
+        base_va: base
+        refs: 1u32
+        pins: 0u32
+        ftid: ftid
+        persisted_ftid: persisted_ftid
+        tvid: tvid
+        raw_name: move raw_name
+        display_name: move display_name
+        version: version
+        view_mode: view_mode
+        icon_size: icon_size
+        query_type: query_type
+        top_view_state: tv_state
+        hide_file_names: hide_file_names
+        date_categorizer_info: date_cat
+        child_view_id: child_view_id
+        group_by: group_by
+        group_ascending: group_asc
+        stack_by: stack_by
+        primary_property: primary_prop
+        primary_settings: primary_settings
+        column_list: move column_list
+        sort_by_list: move sort_by_list
+        related_folder_types: []
+    })
+    state.tvd_by_va.insert(base, idx)
+    state.tvd_live += 1u64
+    .Ok(base)
+}
+
+priv fn tvd_update_related_folder_types(mut state: WinStorageEState, idx: u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let targets: Vec<port_bytes.Guid> = [state.tvds[idx].ftid]
+    for g in state.tvds[idx].related_folder_types { targets.push(g) }
+    let visited: Set<port_bytes.Guid> = Set.new()
+    for ftid in targets {
+        ftd_invalidate_cached_by_guid(mut state, ftid, mut visited)
+    }
+}
+
+priv fn tvd_write_back(mut state: WinStorageEState, idx: u64, mark_customized: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if mark_customized { state.tvds[idx].top_view_state = 1u32 }
+    let key_path = tvd_persistence_key(state, idx)
+    let raw_name = state.tvds[idx].raw_name.clone()
+    let version = state.tvds[idx].version
+    let view_mode = state.tvds[idx].view_mode
+    let icon_size = state.tvds[idx].icon_size
+    let query_type = state.tvds[idx].query_type
+    let hide = state.tvds[idx].hide_file_names
+    let date_cat = state.tvds[idx].date_categorizer_info
+    let child_id = state.tvds[idx].child_view_id
+    let group_by = state.tvds[idx].group_by
+    let group_asc = state.tvds[idx].group_ascending
+    let stack_by = state.tvds[idx].stack_by
+    let primary_prop = state.tvds[idx].primary_property
+    let primary_settings = state.tvds[idx].primary_settings
+    let col_list: Option<str> = match state.tvds[idx].column_list {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let sort_list: Option<str> = match state.tvds[idx].sort_by_list {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+
+    let hr = match WinStorageEHost.reg_create_key(HKCU, key_path, KEY_WRITE) {
+        .Ok(hkey) => {
+            let _ = reg_set_str_val(hkey, "Name", raw_name)
+            let _ = reg_set_dword_val(hkey, "Version", version)
+            let _ = reg_set_dword_val(hkey, "LogicalViewMode", view_mode)
+            let _ = reg_set_dword_val(hkey, "IconSize", icon_size)
+            let _ = reg_set_dword_val(hkey, "QueryType", query_type)
+            let _ = reg_set_dword_val(hkey, "HideFileNames", hide)
+            let _ = reg_set_dword_val(hkey, "DateCategorizerInfo", date_cat)
+            let _ = reg_set_str_val(hkey, "ChildViewID", format_guid_braced(child_id))
+            let _ = reg_set_str_val(hkey, "GroupBy", views_name_from_pkey(group_by) ?? "")
+            let _ = reg_set_dword_val(hkey, "GroupAscending", if group_asc != 0i32 { 1u32 } else { 0u32 })
+            let _ = reg_set_str_val(hkey, "StackBy", views_name_from_pkey(stack_by) ?? "")
+            let _ = reg_set_str_val(hkey, "PrimaryProperty", views_name_from_pkey(primary_prop) ?? "")
+            let _ = reg_set_dword_val(hkey, "PrimarySettings", primary_settings)
+            if col_list is .Some(cs) { let _ = reg_set_str_val(hkey, "ColumnList", cs) }
+            if sort_list is .Some(ss) { let _ = reg_set_str_val(hkey, "SortByList", ss) }
+            WinStorageEHost.reg_close_key(hkey)
+            S_OK
+        }
+        .Err(rc) => hresult_from_win32(rc)
+    }
+    tvd_update_related_folder_types(mut state, idx)
+    hr
+}
+
+priv fn tvd_get_sort_columns(
+    mut state: WinStorageEState,
+    this: u64,
+    rg_cols_va: u64,
+    c_cols_in: u32,
+    pc_cols_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    if !writable_guest(state, pc_cols_out, 4u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(pc_cols_out, 0u32)
+    let cap = c_cols_in.to_u64()
+    if cap > VIEWS_MAX_SORT_COLUMNS { return E_INVALIDARG }
+    if cap > 0u64 {
+        let .Some(bytes) = checked_mul64(cap, SORT_COLUMN_SIZE) else { return E_POINTER }
+        if !writable_guest(state, rg_cols_va, bytes) { return E_POINTER }
+        let _ = guest_zero(rg_cols_va, bytes)
+    }
+    let .Some(idx) = tvd_pin_base(mut state, this) else { return E_INVALIDARG }
+    let .Some(sort_text) = (match state.tvds[idx].sort_by_list {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }) else {
+        tvd_unpin(mut state, idx)
+        return E_INVALIDARG
+    }
+    let sc = priv_alloc_zero(mut state, 64u64)
+    if sc == 0u64 { tvd_unpin(mut state, idx); return E_OUTOFMEMORY }
+    let hr = views_create_prop_desc_list_from_string(mut state, sort_text, IID_IPROPERTY_DESCRIPTION_LIST, sc)
+    let pdl_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    if hr < 0i32 { priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr }
+    let empty_req: [u64; 0] = []
+    let .Ok(pdl) = com_adopt_checked(mut state, pdl_raw, empty_req, E_FAIL) else {
+        priv_free(mut state, sc)
+        tvd_unpin(mut state, idx)
+        return E_FAIL
+    }
+    let ca: [u64; 1] = [sc + 8u64]
+    let hr_cnt = match invoke_com_hr(mut state, pdl, 3u64, ca) {
+        .Ok(h) => h
+        .Err(h) => { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
+    }
+    let total = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+    if hr_cnt < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_cnt }
+    if total == 0u32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_FAIL }
+    if total.to_u64() > VIEWS_MAX_PROP_LIST_ITEMS { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_OUTOFMEMORY }
+
+    let to_copy = if total.to_u64() < cap { total.to_u64() } else { cap }
+    let cols: Vec<SortColumn> = Vec.with_capacity(to_copy)
+    guest_write_guid_raw(sc, IID_IPROPERTY_DESCRIPTION)
+    for i in 0u64..to_copy {
+        port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+        let aa: [u64; 3] = [i, sc, sc + 16u64]
+        let hr_at = match invoke_com_hr(mut state, pdl, 4u64, aa) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
+        }
+        let desc_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        if hr_at < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_at }
+        let .Ok(desc) = com_adopt_checked(mut state, desc_raw, empty_req, E_FAIL) else {
+            com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return E_FAIL
+        }
+        let _ = guest_zero(sc + 24u64, 24u64)
+        let pka: [u64; 1] = [sc + 24u64]
+        let hr_pk = match invoke_com_hr(mut state, desc, 3u64, pka) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, desc); com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
+        }
+        if hr_pk < 0i32 { com_release_quiet(mut state, desc); com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_pk }
+        let pk = guest_read_pkey_raw(sc + 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 48u64, 0u32)
+        let vfa: [u64; 1] = [sc + 48u64]
+        let hr_vf = match invoke_com_hr(mut state, desc, 9u64, vfa) {
+            .Ok(h) => h
+            .Err(h) => { com_release_quiet(mut state, desc); com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return h }
+        }
+        let vflags = port_guest_mem.GuestMemSys.rd_u32(sc + 48u64)
+        com_release_quiet(mut state, desc)
+        if hr_vf < 0i32 { com_release_quiet(mut state, pdl); priv_free(mut state, sc); tvd_unpin(mut state, idx); return hr_vf }
+        let dir: i32 = if (vflags & 0x0010u32) != 0u32 { -1i32 } else { 1i32 }
+        cols.push(SortColumn { propkey: pk, direction: dir })
+    }
+    com_release_quiet(mut state, pdl)
+    priv_free(mut state, sc)
+    tvd_unpin(mut state, idx)
+    if !writable_guest(state, pc_cols_out, 4u64)
+        || (cols.len() > 0u64 && !writable_guest(state, rg_cols_va, cols.len() * SORT_COLUMN_SIZE))
+    {
+        return E_POINTER
+    }
+    for i in 0u64..cols.len() {
+        guest_write_sortcol_raw(rg_cols_va + i * SORT_COLUMN_SIZE, cols[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pc_cols_out, cols.len().to_u32())
+    S_OK
+}
+
+priv fn tvd_is_other_stacked_differently(
+    mut state: WinStorageEState,
+    ftid: port_bytes.Guid,
+    my_stack: PropertyKey,
+    other_tvid: port_bytes.Guid,
+) -> bool needs { port_guest_mem.GuestMemSys, WinStorageEHost } {
+    let sc = priv_alloc_zero(mut state, 64u64)
+    if sc == 0u64 { return true }
+    guest_write_guid_raw(sc, ftid)
+    guest_write_guid_raw(sc + 16u64, other_tvid)
+    guest_write_guid_raw(sc + 32u64, IID_ITOP_VIEW_DESCRIPTION)
+    let hr = sh_get_top_view_description_impl(mut state, sc, sc + 32u64, sc + 48u64)
+    let other_raw = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+    if hr < 0i32 || other_raw == 0u64 { priv_free(mut state, sc); return true }
+    let empty_req: [u64; 0] = []
+    let .Ok(other) = com_adopt_checked(mut state, other_raw, empty_req, E_FAIL) else {
+        priv_free(mut state, sc)
+        return true
+    }
+    let _ = guest_zero(sc, PROPERTY_KEY_SIZE)
+    let sa: [u64; 1] = [sc]
+    let hr_s = com_call_hr_flat(mut state, other, 19u64, sa)
+    let other_stack = guest_read_pkey_raw(sc)
+    com_release_quiet(mut state, other)
+    priv_free(mut state, sc)
+    if hr_s < 0i32 { true } else { other_stack != my_stack }
+}
+
+priv fn tvd_get_child_top_view_id(mut state: WinStorageEState, this: u64, ptvid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    if !writable_guest(state, ptvid, 16u64) { return E_POINTER }
+    let .Some(idx) = tvd_pin_base(mut state, this) else { return E_INVALIDARG }
+    let result = state.tvds[idx].child_view_id
+    let stack_by = state.tvds[idx].stack_by
+    let ftid = state.tvds[idx].ftid
+    guest_write_guid_raw(ptvid, result)
+    if result == GUID_ZERO && !stack_by.is_null() {
+        if ftd_get_or_create_base(mut state, ftid) is .Ok((ftd_base, ftd_idx)) {
+            if ftd_ensure_info(mut state, ftd_idx) is .Ok(()) {
+                let def_id = state.ftds[ftd_idx].default_view
+                let has_def = false
+                let all_ids: Vec<port_bytes.Guid> = []
+                for e in state.ftds[ftd_idx].top_views {
+                    if def_id != GUID_ZERO && e.tvid == def_id { has_def = true }
+                    all_ids.push(e.tvid)
+                }
+                let def_opt: Option<port_bytes.Guid> = if def_id != GUID_ZERO {
+                    if has_def { .Some(def_id) } else { .None }
+                } else if all_ids.len() > 0u64 {
+                    .Some(all_ids[0u64])
+                } else {
+                    .None
+                }
+                if def_opt is .Some(d) {
+                    if tvd_is_other_stacked_differently(mut state, ftid, stack_by, d) {
+                        result = d
+                    }
+                }
+                if result == GUID_ZERO {
+                    for cand in all_ids {
+                        if tvd_is_other_stacked_differently(mut state, ftid, stack_by, cand) {
+                            result = cand
+                            break
+                        }
+                    }
+                }
+            }
+            let _ = ftd_release_base(mut state, ftd_base)
+        }
+    }
+    tvd_unpin(mut state, idx)
+    if !writable_guest(state, ptvid, 16u64) { return E_POINTER }
+    guest_write_guid_raw(ptvid, result)
+    if result == GUID_ZERO { E_FAIL } else { S_OK }
+}
+
+priv fn dispatch_tvd_main(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(tvd_qi_common(mut state, .Some(a.rcx), a.rdx, a.r8))
+        1u64 => tvd_add_ref_base(mut state, a.rcx).to_u64()
+        2u64 => tvd_release_base(mut state, a.rcx).to_u64()
+        3u64 => {
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let col_opt: Option<str> = match state.tvds[idx].column_list {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            tvd_unpin(mut state, idx)
+            let .Some(text) = col_opt else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(views_create_prop_desc_list_from_string(mut state, text, iid, a.r8))
+        }
+        4u64 => {
+            if !writable_guest(state, a.rdx, PROPERTY_KEY_SIZE) || !writable_guest(state, a.r8, 4u64) {
+                return hresult_to_rax(E_POINTER)
+            }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let pk = state.tvds[idx].group_by
+            let asc = state.tvds[idx].group_ascending
+            tvd_unpin(mut state, idx)
+            guest_write_pkey_raw(a.rdx, pk)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8, asc.cast_unsigned())
+            hresult_to_rax(if pk.is_null() { E_FAIL } else { S_OK })
+        }
+        5u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let vm = state.tvds[idx].view_mode
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, vm)
+            hresult_to_rax(if vm == 0xFFFF_FFFFu32 { E_FAIL } else { S_OK })
+        }
+        6u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let sz = state.tvds[idx].icon_size
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, sz)
+            hresult_to_rax(if sz == 0xFFFF_FFFFu32 { E_FAIL } else { S_OK })
+        }
+        7u64 => {
+            if !writable_guest(state, a.rdx, 4u64) || !writable_guest(state, a.r8, 4u64) {
+                return hresult_to_rax(E_POINTER)
+            }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let hide = state.tvds[idx].hide_file_names
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, FWF_HIDEFILENAMES)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8, if hide != 0u32 { FWF_HIDEFILENAMES } else { 0u32 })
+            hresult_to_rax(S_OK)
+        }
+        8u64 => hresult_to_rax(tvd_get_sort_columns(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        10u64 => {
+            if prepare_out_ptr(state, a.rdx) is .Err(hr) { return hresult_to_rax(hr) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let nm = state.tvds[idx].display_name.clone()
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(views_alloc_sh_str_dup(mut state, nm, a.rdx))
+        }
+        11u64 => {
+            if !writable_guest(state, a.rdx, 16u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let g = state.tvds[idx].tvid
+            tvd_unpin(mut state, idx)
+            guest_write_guid_raw(a.rdx, g)
+            hresult_to_rax(S_OK)
+        }
+        12u64 => {
+            if !writable_guest(state, a.rdx, 16u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let g = state.tvds[idx].ftid
+            tvd_unpin(mut state, idx)
+            guest_write_guid_raw(a.rdx, g)
+            hresult_to_rax(S_OK)
+        }
+        13u64 => {
+            if prepare_out_ptr(state, a.rdx) is .Err(hr) { return hresult_to_rax(hr) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let bag = tvd_persistence_bag_name(state, idx)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(views_alloc_sh_str_dup(mut state, bag, a.rdx))
+        }
+        14u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let st = state.tvds[idx].top_view_state
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, st)
+            hresult_to_rax(S_OK)
+        }
+        15u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let qt = state.tvds[idx].query_type
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, qt)
+            hresult_to_rax(S_OK)
+        }
+        18u64 => hresult_to_rax(tvd_get_child_top_view_id(mut state, a.rcx, a.rdx))
+        19u64 => {
+            if !writable_guest(state, a.rdx, PROPERTY_KEY_SIZE) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let pk = state.tvds[idx].stack_by
+            tvd_unpin(mut state, idx)
+            guest_write_pkey_raw(a.rdx, pk)
+            hresult_to_rax(if pk.is_null() { E_FAIL } else { S_OK })
+        }
+        20u64 => {
+            let pk = match read_pkey_checked(a.rdx) {
+                .Ok(k) => k
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.tvds[idx].stack_by = pk
+            if !pk.is_null() {
+                state.tvds[idx].primary_property = pk
+                state.tvds[idx].group_by = PropertyKey.zero()
+            }
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        21u64 => {
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hresult_to_rax(hr) }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let raw_unit = state.tvds[idx].date_categorizer_info
+            tvd_unpin(mut state, idx)
+            if raw_unit == 0xFFFF_FFFFu32 { return hresult_to_rax(E_FAIL) }
+            let unit = if raw_unit == 2u32 { 8u32 } else { raw_unit }
+            let (hr, out_raw) = WinStorageEHost.create_date_group_description(unit, iid)
+            if hr < 0i32 { return hresult_to_rax(hr) }
+            if !writable_guest(state, a.r8, 8u64) {
+                com_release_quiet(mut state, out_raw)
+                return hresult_to_rax(E_POINTER)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, out_raw)
+            hresult_to_rax(hr)
+        }
+        22u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = state.tvds[idx].version
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, v)
+            hresult_to_rax(S_OK)
+        }
+        23u64 => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.tvds[idx].version = a.u32(1u64)
+            let hr = tvd_write_back(mut state, idx, false)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        24u64 => {
+            if !writable_guest(state, a.rdx, PROPERTY_KEY_SIZE) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let pk = state.tvds[idx].primary_property
+            tvd_unpin(mut state, idx)
+            guest_write_pkey_raw(a.rdx, pk)
+            hresult_to_rax(if pk.is_null() { E_FAIL } else { S_OK })
+        }
+        25u64 => {
+            if !writable_guest(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let ps = state.tvds[idx].primary_settings
+            tvd_unpin(mut state, idx)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, ps)
+            hresult_to_rax(S_OK)
+        }
+        26u64 => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let ser = match views_string_from_pdl(mut state, a.rdx) {
+                .Ok(s) => s
+                .Err(hr) => { tvd_unpin(mut state, idx); return hresult_to_rax(hr) }
+            }
+            state.tvds[idx].column_list = .Some(move ser)
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        27u64 => {
+            let pk = match read_pkey_checked(a.rdx) {
+                .Ok(k) => k
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.tvds[idx].group_by = pk
+            state.tvds[idx].group_ascending = a.i32(2u64)
+            if !pk.is_null() {
+                state.tvds[idx].primary_property = pk
+                state.tvds[idx].stack_by = PropertyKey.zero()
+            }
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        28u64 => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.tvds[idx].view_mode = a.u32(1u64)
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        29u64 => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.tvds[idx].icon_size = a.u32(1u64)
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        30u64 => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if (a.u32(1u64) & FWF_HIDEFILENAMES) != 0u32 {
+                state.tvds[idx].hide_file_names = (a.u32(2u64) >> 17) & 1u32
+            }
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        31u64 => {
+            let count = a.u32(2u64).to_u64()
+            if count > VIEWS_MAX_SORT_COLUMNS { return hresult_to_rax(E_INVALIDARG) }
+            if count > 0u64 {
+                let .Some(bytes) = checked_mul64(count, SORT_COLUMN_SIZE) else { return hresult_to_rax(E_POINTER) }
+                if !readable_range_nonzero(a.rdx, bytes) { return hresult_to_rax(E_POINTER) }
+            }
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let cols: Vec<SortColumn> = Vec.with_capacity(count)
+            for i in 0u64..count { cols.push(guest_read_sortcol_raw(a.rdx + i * SORT_COLUMN_SIZE)) }
+            let out: str = "prop:"
+            for i in 0u64..cols.len() {
+                let .Some(nm) = views_name_from_pkey(cols[i].propkey) else {
+                    tvd_unpin(mut state, idx)
+                    return hresult_to_rax(TYPE_E_ELEMENTNOTFOUND)
+                }
+                if i > 0u64 { out.push(";") }
+                if cols[i].direction == -1i32 { out.push("-") } else { out.push("+") }
+                out.push(nm)
+                if out.len() > MAX_REG_STR_BYTES { tvd_unpin(mut state, idx); return hresult_to_rax(E_OUTOFMEMORY) }
+            }
+            state.tvds[idx].sort_by_list = .Some(move out)
+            let hr = tvd_write_back(mut state, idx, true)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        _ => {
+            let .Some(idx) = tvd_pin_base(mut state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_tvd_priv(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    let base_opt: Option<u64> = if a.rcx >= 8u64 { .Some(a.rcx - 8u64) } else { .None }
+    match slot {
+        0u64 => hresult_to_rax(tvd_qi_common(mut state, base_opt, a.rdx, a.r8))
+        1u64 => match base_opt {
+            .Some(b) => tvd_add_ref_base(mut state, b).to_u64()
+            .None => 0u64
+        }
+        2u64 => match base_opt {
+            .Some(b) => tvd_release_base(mut state, b).to_u64()
+            .None => 0u64
+        }
+        3u64 => {
+            let ftid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(base) = base_opt else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = tvd_pin_base(mut state, base) else { return hresult_to_rax(E_INVALIDARG) }
+            let exists = for g in state.tvds[idx].related_folder_types {
+                if g == ftid { break true }
+            } else {
+                false
+            }
+            if !exists {
+                if state.tvds[idx].related_folder_types.len() >= VIEWS_MAX_RELATED_FTIDS {
+                    tvd_unpin(mut state, idx)
+                    return hresult_to_rax(E_OUTOFMEMORY)
+                }
+                state.tvds[idx].related_folder_types.push(ftid)
+            }
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_tvd_user(mut state: WinStorageEState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageEHost
+} {
+    let base_opt: Option<u64> = if a.rcx >= 16u64 { .Some(a.rcx - 16u64) } else { .None }
+    match slot {
+        0u64 => hresult_to_rax(tvd_qi_common(mut state, base_opt, a.rdx, a.r8))
+        1u64 => match base_opt {
+            .Some(b) => tvd_add_ref_base(mut state, b).to_u64()
+            .None => 0u64
+        }
+        2u64 => match base_opt {
+            .Some(b) => tvd_release_base(mut state, b).to_u64()
+            .None => 0u64
+        }
+        3u64 => {
+            let .Some(base) = base_opt else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = tvd_pin_base(mut state, base) else { return hresult_to_rax(E_INVALIDARG) }
+            let kp = tvd_persistence_key(state, idx)
+            let _ = WinStorageEHost.reg_delete_tree(HKCU, kp)
+            tvd_update_related_folder_types(mut state, idx)
+            tvd_unpin(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
