@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/paint.rs and gdi32.rs
+// (adapted from Wine 12.0-rc2 dlls/win32u/painting.c and
+// dlls/win32u/dibdrv/{bitblt,primitives}.c). Copyright 1993-1994 Alexandre
+// Julliard, 1997 Bertho A. Stultiens, 1999 Huw D M Davies, 2011 Huw Davies,
+// and 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Pixel, ROP2/ROP3, hatch/brush sampling, region fills, clipped cosmetic
+/// lines, geometric pen handoff, polygon/polyline/bezier drawing, `Rectangle`,
+/// and `GdiGradientFill` for `win32_gdi32_a`.
+namespace win32_gdi32_a
+
+priv const PAINT_MAX_POINTS: u64 = 1_048_576u64
+
+@derive(Copy, Default)
+priv struct TriVertex {
+    pt: GdiPoint = GdiPoint {}
+    r: u16 = 0u16
+    g: u16 = 0u16
+    b: u16 = 0u16
+    a: u16 = 0u16
+}
+
+// ---------------------------------------------------------------------------
+// ICM, ROP, hatch, brush, and pixel-write helpers
+// ---------------------------------------------------------------------------
+
+pub fn dc_icm_color(hdc: u64, color: u32) -> u32 needs { Gdi32AHost } {
+    if Gdi32AHost.icm_enabled(hdc) {
+        Gdi32AHost.icm_translate_color(hdc, color & RGB_MASK) & RGB_MASK
+    } else {
+        color & RGB_MASK
+    }
+}
+
+pub fn dc_icm_pixel(hdc: u64, rgba: [u8; 4]) -> [u8; 4] needs { Gdi32AHost } {
+    if Gdi32AHost.icm_enabled(hdc) {
+        let mapped = Gdi32AHost.icm_translate_color(hdc, rgba_to_colorref(rgba))
+        let out = colorref_to_rgba(mapped)
+        [out[0], out[1], out[2], rgba[3]]
+    } else {
+        rgba
+    }
+}
+
+pub fn is_pattern_only_rop(rop: u32) -> bool {
+    let op = (rop >> 16u32) & 0xFFu32
+    ((op ^ (op >> 2u32)) & 0x33u32) == 0u32
+}
+
+pub fn hatch_pixel_on(hatch: u64, x: i32, y: i32) -> bool {
+    let hx = rem_euclid_i64(x.to_i64(), 8i64)
+    let hy = rem_euclid_i64(y.to_i64(), 8i64)
+    match hatch {
+        0u64 => hy == 4i64
+        1u64 => hx == 4i64
+        2u64 => hx == hy
+        3u64 => hx + hy == 7i64
+        4u64 => hx == 4i64 || hy == 4i64
+        5u64 => hx == hy || hx + hy == 7i64
+        _ => true
+    }
+}
+
+pub fn dc_hatch_on(dc: DcState, hatch: u64, x: i32, y: i32) -> bool {
+    hatch_pixel_on(hatch, wrap_sub_i32(x, dc.brush_org.x), wrap_sub_i32(y, dc.brush_org.y))
+}
+
+/// Sample `brush` at device coordinate `(x, y)` for `hdc` / `dc`.
+pub fn brush_at(
+    hdc: u64,
+    dc: DcState,
+    brush: BrushData,
+    x: i32,
+    y: i32,
+) -> Option<[u8; 4]> needs { Gdi32AHost } {
+    if brush.pattern is .Some(pat) {
+        let .Some(value) = pattern_pixel_at(pat, dc, x, y) else { return .None }
+        if brush.style == BS_DIBPATTERN || brush.style == BS_DIBPATTERNPT {
+            return .Some(dc_icm_pixel(hdc, value))
+        }
+        return .Some(value)
+    }
+    if brush.style == BS_NULL {
+        return .None
+    }
+    if brush.style == BS_HATCHED && !dc_hatch_on(dc, brush.hatch, x, y) {
+        if dc.bk_mode == 1i32 {
+            return .None
+        }
+        return .Some(colorref_to_rgba(dc_icm_color(hdc, dc.bk_color)))
+    }
+    .Some(colorref_to_rgba(brush.color))
+}
+
+/// Evaluate a Win32 ternary ROP3 truth table indexed by `(pattern, source, dest)`.
+pub fn raster_pixel(
+    hdc: u64,
+    dc: DcState,
+    brush: BrushData,
+    x: i32,
+    y: i32,
+    dst: [u8; 4],
+    src: [u8; 4],
+    rop: u32,
+) -> Option<[u8; 4]> needs { Gdi32AHost } {
+    match rop {
+        0x0000_0042u32 => .Some([0u8, 0u8, 0u8, 0xFFu8]) // BLACKNESS
+        0x00FF_0062u32 => .Some([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]) // WHITENESS
+        0x0055_0009u32 => .Some([dst[0] ^ 0xFFu8, dst[1] ^ 0xFFu8, dst[2] ^ 0xFFu8, dst[3]]) // DSTINVERT
+        0x00F0_0021u32 => brush_at(hdc, dc, brush, x, y) // PATCOPY
+        0x005A_0049u32 => { // PATINVERT
+            let .Some(p) = brush_at(hdc, dc, brush, x, y) else { return .None }
+            .Some([dst[0] ^ p[0], dst[1] ^ p[1], dst[2] ^ p[2], dst[3]])
+        }
+        0x00CC_0020u32 => .Some(src) // SRCCOPY
+        0x0066_0046u32 => .Some([dst[0] ^ src[0], dst[1] ^ src[1], dst[2] ^ src[2], dst[3]]) // SRCINVERT
+        0x00EE_0086u32 => .Some([dst[0] | src[0], dst[1] | src[1], dst[2] | src[2], dst[3]]) // SRCPAINT
+        0x0088_00C6u32 => .Some([dst[0] & src[0], dst[1] & src[1], dst[2] & src[2], dst[3]]) // SRCAND
+        0x0033_0008u32 => .Some([src[0] ^ 0xFFu8, src[1] ^ 0xFFu8, src[2] ^ 0xFFu8, src[3]]) // NOTSRCCOPY
+        _ => {
+            let code = (rop >> 16u32) & 0xFFu32
+            let p = if ((code ^ (code >> 4u32)) & 0xFu32) != 0u32 {
+                let .Some(pb) = brush_at(hdc, dc, brush, x, y) else { return .None }
+                rgba_to_u32(pb)
+            } else {
+                0u32
+            }
+            let s = rgba_to_u32(src)
+            let d = rgba_to_u32(dst)
+            let mut_res: u32 = 0u32
+            let mask_all: u32 = 0xFFFF_FFFFu32
+            for n in 0u32..8u32 {
+                if (code & (1u32 << n)) == 0u32 { continue }
+                let pat = if (n & 4u32) == 0u32 { p ^ mask_all } else { p }
+                let sv = if (n & 2u32) == 0u32 { s ^ mask_all } else { s }
+                let dv = if (n & 1u32) == 0u32 { d ^ mask_all } else { d }
+                mut_res |= pat & sv & dv
+            }
+            let out = u32_to_rgba(mut_res)
+            .Some([out[0], out[1], out[2], dst[3]])
+        }
+    }
+}
+
+pub fn bm_bounds(bm: BitmapData) -> GdiRect {
+    GdiRect {
+        left: 0i32
+        top: 0i32
+        right: bm.width.to_i32()
+        bottom: bm.height.to_i32()
+    }
+}
+
+pub fn write_dc_pixel(
+    mut state: Gdi32AState,
+    dc: DcState,
+    mut bm: BitmapData,
+    x: i32,
+    y: i32,
+    rgba: [u8; 4],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !bm_set_rgba(mut bm, x, y, rgba) { return false }
+    record_bounds_point(mut state, dc, x, y)
+    true
+}
+
+pub fn apply_pat_rop(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    brush: BrushData,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !bm_valid_pixels(bm, true) { return WIN32_FALSE }
+    if w == 0i32 || h == 0i32 { return WIN32_TRUE }
+    let x0 = if w >= 0i32 { x } else { sat_add_i32(x, w) }
+    let x1 = if w >= 0i32 { sat_add_i32(x, w) } else { x }
+    let y0 = if h >= 0i32 { y } else { sat_add_i32(y, h) }
+    let y1 = if h >= 0i32 { sat_add_i32(y, h) } else { y }
+    let bw = bm.width.to_i32()
+    let bh = bm.height.to_i32()
+    let cx0 = clamp_i32(x0, 0i32, bw)
+    let cx1 = std.num.min(x1, bw)
+    let cy0 = clamp_i32(y0, 0i32, bh)
+    let cy1 = std.num.min(y1, bh)
+    if cx0 >= cx1 || cy0 >= cy1 { return WIN32_TRUE }
+    let zero = [0u8, 0u8, 0u8, 0u8]
+    for py in cy0..cy1 {
+        for px in cx0..cx1 {
+            if !dc_accepts(dc, px, py) { continue }
+            let .Some(dst) = bm_get_rgba(bm, px, py) else { continue }
+            if raster_pixel(hdc, dc, brush, px, py, dst, zero, rop) is .Some(val) {
+                let _ = write_dc_pixel(mut state, dc, mut bm, px, py, val)
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+/// Apply binary ROP2 truth table indexed by pen and destination bits.
+pub fn plot_pixel(
+    mut state: Gdi32AState,
+    dc: DcState,
+    mut bm: BitmapData,
+    x: i32,
+    y: i32,
+    src: [u8; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    if !dc_accepts(dc, x, y) || dc.rop2 == 11i32 { return }
+    if dc.rop2 == 13i32 {
+        let _ = write_dc_pixel(mut state, dc, mut bm, x, y, src)
+        return
+    }
+    let .Some(d0) = bm_get_rgba(bm, x, y) else { return }
+    let d = d0
+    let truth = (dc.rop2 - 1i32).cast_unsigned()
+    for i in 0u64..3u64 {
+        let a = src[i]
+        let b = d[i]
+        let na = a ^ 0xFFu8
+        let nb = b ^ 0xFFu8
+        let c: u8 = 0u8
+        if (truth & 1u32) != 0u32 { c |= na & nb }
+        if (truth & 2u32) != 0u32 { c |= na & b }
+        if (truth & 4u32) != 0u32 { c |= a & nb }
+        if (truth & 8u32) != 0u32 { c |= a & b }
+        d[i] = c
+    }
+    let _ = write_dc_pixel(mut state, dc, mut bm, x, y, d)
+}
+
+pub fn fill_region(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    r: RegionData,
+    brush: BrushData,
+    invert: bool,
+) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let bw = bm.width.to_i32()
+    let bh = bm.height.to_i32()
+    for i in 0u64..r.rects.len() {
+        let rc = r.rects[i]
+        let y0 = std.num.max(rc.top, 0i32)
+        let y1 = std.num.min(rc.bottom, bh)
+        let x0 = std.num.max(rc.left, 0i32)
+        let x1 = std.num.min(rc.right, bw)
+        if x0 >= x1 || y0 >= y1 { continue }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if invert {
+                    if dc_accepts(dc, x, y) {
+                        if bm_get_rgba(bm, x, y) is .Some(p) {
+                            let inv = [p[0] ^ 0xFFu8, p[1] ^ 0xFFu8, p[2] ^ 0xFFu8, p[3]]
+                            let _ = write_dc_pixel(mut state, dc, mut bm, x, y, inv)
+                        }
+                    }
+                } else if brush_at(hdc, dc, brush, x, y) is .Some(color) {
+                    plot_pixel(mut state, dc, mut bm, x, y, color)
+                }
+            }
+        }
+    }
+}
+
+pub fn fill_logical_region(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    r: RegionData,
+    brush: BrushData,
+    invert: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if dc.world_to_vport.is_identity() {
+        fill_region(mut state, hdc, dc, mut bm, r, brush, invert)
+        return WIN32_TRUE
+    }
+    let pts: Vec<GdiPoint> = Vec.with_capacity(r.rects.len() * 4u64)
+    let counts: Vec<u32> = Vec.with_capacity(r.rects.len())
+    for i in 0u64..r.rects.len() {
+        let rc = r.rects[i]
+        pts.push(dc_device_point(dc, GdiPoint { x: rc.left, y: rc.top }))
+        pts.push(dc_device_point(dc, GdiPoint { x: rc.right, y: rc.top }))
+        pts.push(dc_device_point(dc, GdiPoint { x: rc.right, y: rc.bottom }))
+        pts.push(dc_device_point(dc, GdiPoint { x: rc.left, y: rc.bottom }))
+        counts.push(4u32)
+    }
+    let .Some(mapped) = region_from_contours_flat(pts.view_of(), counts.view_of(), true, .Some(bm_bounds(bm))) else {
+        return WIN32_FALSE
+    }
+    fill_region(mut state, hdc, dc, mut bm, mapped, brush, invert)
+    WIN32_TRUE
+}
+
+priv fn region_from_rects(rects: [GdiRect]) -> Option<RegionData> {
+    let acc = region_empty()
+    for i in 0u64..rects.len() {
+        let rc = rects[i]
+        let .Some(u) = region_union(acc, region_from_rect(rc.left, rc.top, rc.right, rc.bottom)) else {
+            return .None
+        }
+        acc = move u
+    }
+    .Some(move acc)
+}
+
+priv fn signum_i64(v: i64) -> i64 {
+    if v < 0i64 { -1i64 } else if v > 0i64 { 1i64 } else { 0i64 }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+/// Rasterize one segment, excluding its final pixel, returning the next dash phase.
+pub fn draw_line_segment(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    pen: PenData,
+    a: GdiPoint,
+    b: GdiPoint,
+    phase: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if pen.style == PS_NULL { return phase }
+    let dx = b.x.to_i64() - a.x.to_i64()
+    let dy = b.y.to_i64() - a.y.to_i64()
+    let steep = abs_i64(dy) > abs_i64(dx)
+    let major = if steep { dy } else { dx }
+    let minor = if steep { dx } else { dy }
+    let start = if steep { a.y.to_i64() } else { a.x.to_i64() }
+    let base = if steep { a.x.to_i64() } else { a.y.to_i64() }
+    let limit = if steep { bm.height.to_i64() } else { bm.width.to_i64() }
+    let len = abs_i64(major)
+    if len == 0i64 { return phase }
+    let first = if major > 0i64 {
+        std.num.max(-start, 0i64)
+    } else {
+        std.num.max(start - limit + 1i64, 0i64)
+    }
+    let end = if major > 0i64 {
+        std.num.min(limit - start, len)
+    } else {
+        std.num.min(start + 1i64, len)
+    }
+    let width = std.num.max(abs_i64(pen.width.to_i64()), 1i64)
+    let extent = if steep { bm.width.to_i64() } else { bm.height.to_i64() }
+    let maj_s = signum_i64(major)
+    let min_s = signum_i64(minor)
+    let min_a = abs_i64(minor)
+    let half_len = i128_from_i64(len / 2i64)
+    let len_w = i128_from_i64(len)
+    if first < end {
+        let i = first
+        while i < end {
+            let u = start + maj_s * i
+            let num = i128_add(i128_mul_i64(i, min_a), half_len)
+            let off = i128_to_i64(i128_div_trunc(num, len_w))
+            let v = base + min_s * off
+            let on = pen_ink(pen, wrap_add_i64(phase, i))
+            let lo = v - width / 2i64
+            let t0 = std.num.max(lo, 0i64)
+            let t1 = std.num.min(lo + width, extent)
+            if t0 < t1 {
+                let t = t0
+                while t < t1 {
+                    let px = if steep { t.to_i32() } else { u.to_i32() }
+                    let py = if steep { u.to_i32() } else { t.to_i32() }
+                    if pen_sample(hdc, pen, dc, px, py, on) is .Some(c) {
+                        plot_pixel(mut state, dc, mut bm, px, py, c)
+                    }
+                    t += 1i64
+                }
+            }
+            i += 1i64
+        }
+    }
+    record_bounds_line_end(mut state, dc, bm.width, bm.height, b)
+    wrap_add_i64(phase, len)
+}
+
+pub fn flatten_points_xy(pts: [GdiPoint]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(pts.len() * 2u64)
+    for i in 0u64..pts.len() {
+        out.push(pts[i].x)
+        out.push(pts[i].y)
+    }
+    move out
+}
+
+/// Prepare a geometric pen stroke (via `Gdi32AHost.path_stroke_region`) before
+/// committing any fill so XOR is never applied twice at joints.
+pub fn paint_figures_flat(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    has_pen: bool,
+    pen: PenData,
+    pts: [GdiPoint],
+    counts: [u32],
+    closed: [u8],
+    has_fill: bool,
+    brush: BrushData,
+    fill_rgn: RegionData,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if has_pen && pen_is_geometric(pen) {
+        let dashes = pen_geometric_dashes(pen)
+        let xy = flatten_points_xy(pts)
+        let .Some(srects) = Gdi32AHost.path_stroke_region(
+            hdc, pen.width, pen.style, dc.miter_limit,
+            dashes.view_of(), xy.view_of(), counts, closed, bm_bounds(bm),
+        ) else {
+            return WIN32_FALSE
+        }
+        let .Some(stroke) = region_from_rects(srects.view_of()) else { return WIN32_FALSE }
+        let .Some(ext) = pen.extended else { return WIN32_FALSE }
+        if has_fill {
+            let .Some(interior) = region_subtract(fill_rgn, stroke) else { return WIN32_FALSE }
+            fill_region(mut state, hdc, dc, mut bm, interior, brush, false)
+        }
+        fill_region(mut state, hdc, dc, mut bm, stroke, ext.brush, false)
+        return WIN32_TRUE
+    }
+    if has_fill {
+        fill_region(mut state, hdc, dc, mut bm, fill_rgn, brush, false)
+    }
+    if has_pen && pen.style != PS_NULL {
+        let base: u64 = 0u64
+        for fi in 0u64..counts.len() {
+            let n = counts[fi].to_u64()
+            let phase: i64 = 0i64
+            if n >= 2u64 {
+                for j in 0u64..(n - 1u64) {
+                    phase = draw_line_segment(
+                        mut state, hdc, dc, mut bm, pen,
+                        pts[base + j], pts[base + j + 1u64], phase,
+                    )
+                }
+                if fi < closed.len() && closed[fi] != 0u8 {
+                    let _ = draw_line_segment(
+                        mut state, hdc, dc, mut bm, pen,
+                        pts[base + n - 1u64], pts[base], phase,
+                    )
+                }
+            }
+            base += n
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn set_dc_current_pos(mut state: Gdi32AState, hdc: u64, pt: GdiPoint) {
+    if move state.dcs.remove(hdc) is .Some(dc) {
+        dc.state.current_pos = pt
+        state.dcs.insert(hdc, move dc)
+    }
+}
+
+pub fn snapshot_dc_state(state: Gdi32AState, hdc: u64) -> Option<DcState> {
+    if state.dcs.get_view(hdc) is .Some(dc) {
+        .Some(clone_dc_state(dc.state))
+    } else {
+        .None
+    }
+}
+
+priv fn draw_figures_flat(
+    mut state: Gdi32AState,
+    hdc: u64,
+    pts_in: [GdiPoint],
+    counts_in: [u32],
+    closed: bool,
+    from_current: bool,
+    update: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
+    if pts_in.len() == 0u64 || counts_in.len() == 0u64 { return WIN32_FALSE }
+    let last = pts_in[pts_in.len() - 1u64]
+    let recording = Gdi32AHost.path_is_recording(hdc)
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        let xy = flatten_points_xy(pts_in)
+        let ok = Gdi32AHost.meta_record_figures(hdc, xy.view_of(), counts_in, closed, from_current, false)
+        if !ok || !recording {
+            if ok && update { set_dc_current_pos(mut state, hdc, last) }
+            return if ok { WIN32_TRUE } else { WIN32_FALSE }
+        }
+    }
+    if recording {
+        let xy = flatten_points_xy(pts_in)
+        let ok = Gdi32AHost.path_record_figures(hdc, xy.view_of(), counts_in, closed, from_current, false)
+        if ok && update { set_dc_current_pos(mut state, hdc, last) }
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return WIN32_FALSE }
+    let pen = resolve_dc_pen(state, dc)
+    let brush = resolve_dc_brush(state, dc, dc.brush)
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return WIN32_FALSE }
+    if !bm_valid_pixels(lease.bm, true) {
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_FALSE
+    }
+    let pts: Vec<GdiPoint> = Vec.with_capacity(pts_in.len() + 1u64)
+    let counts: Vec<u32> = Vec.with_capacity(counts_in.len())
+    if from_current {
+        pts.push(dc_device_point(dc, dc.current_pos))
+    }
+    for i in 0u64..pts_in.len() {
+        pts.push(dc_device_point(dc, pts_in[i]))
+    }
+    for i in 0u64..counts_in.len() {
+        let c = counts_in[i]
+        counts.push(if i == 0u64 && from_current { c + 1u32 } else { c })
+    }
+    let closed_flags: Vec<u8> = Vec.with_capacity(counts.len())
+    for _ in 0u64..counts.len() {
+        closed_flags.push(if closed { 1u8 } else { 0u8 })
+    }
+    let has_fill = closed && brush.style != BS_NULL
+    let fill_rgn = if has_fill {
+        let .Some(rg) = region_from_contours_flat(
+            pts.view_of(), counts.view_of(), dc.poly_fill == 2i32, .Some(bm_bounds(lease.bm)),
+        ) else {
+            checkin_bitmap(mut state, move lease, false)
+            return WIN32_FALSE
+        }
+        move rg
+    } else {
+        region_empty()
+    }
+    let ok = paint_figures_flat(
+        mut state, hdc, dc, mut lease.bm, true, pen,
+        pts.view_of(), counts.view_of(), closed_flags.view_of(),
+        has_fill, brush, fill_rgn,
+    )
+    checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+    if ok != WIN32_FALSE && update {
+        set_dc_current_pos(mut state, hdc, last)
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Gradient fill helpers
+// ---------------------------------------------------------------------------
+
+priv fn grad_det(a: GdiPoint, b: GdiPoint, p: GdiPoint) -> I128 {
+    let dx = a.x.to_i64() - p.x.to_i64()
+    let dy = a.y.to_i64() - p.y.to_i64()
+    let t0 = i128_mul_i64(dx, b.y.to_i64() - p.y.to_i64())
+    let t1 = i128_mul_i64(dy, b.x.to_i64() - p.x.to_i64())
+    i128_sub(t0, t1)
+}
+
+priv fn grad_edge(a: GdiPoint, b: GdiPoint, y: i32) -> i32 {
+    let p = if a.x >= b.x { a } else { b }
+    let q = if a.x >= b.x { b } else { a }
+    let num = i128_mul_i64(y.to_i64() - p.y.to_i64(), q.x.to_i64() - p.x.to_i64())
+    let den = i128_from_i64(q.y.to_i64() - p.y.to_i64())
+    wrap_add_i32(p.x, i128_to_i64(i128_div_trunc(num, den)).to_i32())
+}
+
+priv fn grad_chan_rect(ca: u16, cb: u16, t: i64, len: i64) -> u8 {
+    let v = (ca.to_i64() * (len - t) + cb.to_i64() * t) / len / 256i64
+    clamp_i64(v, 0i64, 255i64).to_u64().to_u8()
+}
+
+priv fn gradient_rect(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    a: TriVertex,
+    b: TriVertex,
+    vertical: bool,
+) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let start = if vertical { a.pt.y } else { a.pt.x }
+    let end = if vertical { b.pt.y } else { b.pt.x }
+    let len = end.to_i64() - start.to_i64()
+    if len == 0i64 { return }
+    let y0 = std.num.max(std.num.min(a.pt.y, b.pt.y), 0i32)
+    let y1 = std.num.min(std.num.max(a.pt.y, b.pt.y), bm.height.to_i32())
+    let x0 = std.num.max(std.num.min(a.pt.x, b.pt.x), 0i32)
+    let x1 = std.num.min(std.num.max(a.pt.x, b.pt.x), bm.width.to_i32())
+    if x0 >= x1 || y0 >= y1 { return }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if !dc_accepts(dc, x, y) { continue }
+            let coord = if vertical { y } else { x }
+            let t = coord.to_i64() - start.to_i64()
+            let c = [
+                grad_chan_rect(a.r, b.r, t, len)
+                grad_chan_rect(a.g, b.g, t, len)
+                grad_chan_rect(a.b, b.b, t, len)
+                grad_chan_rect(a.a, b.a, t, len)
+            ]
+            let _ = write_dc_pixel(mut state, dc, mut bm, x, y, dc_icm_pixel(hdc, c))
+        }
+    }
+}
+
+priv fn grad_chan_tri(c0: u16, c1: u16, c2: u16, wa: I128, wb: I128, wc: I128, area: I128) -> u8 {
+    let s0 = i128_mul(i128_from_u64(c0.to_u64()), wa)
+    let s1 = i128_mul(i128_from_u64(c1.to_u64()), wb)
+    let s2 = i128_mul(i128_from_u64(c2.to_u64()), wc)
+    let sum = i128_add(i128_add(s0, s1), s2)
+    let q = i128_div_trunc(i128_div_trunc(sum, area), i128_from_i64(256i64))
+    clamp_i64(i128_to_i64_clamped(q), 0i64, 255i64).to_u64().to_u8()
+}
+
+priv fn gradient_triangle(
+    mut state: Gdi32AState,
+    hdc: u64,
+    dc: DcState,
+    mut bm: BitmapData,
+    v0_in: TriVertex,
+    v1_in: TriVertex,
+    v2_in: TriVertex,
+) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let v0 = v0_in
+    let v1 = v1_in
+    let v2 = v2_in
+    if v1.pt.y < v0.pt.y {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v2.pt.y < v1.pt.y {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v1.pt.y < v0.pt.y {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    let area = grad_det(v0.pt, v1.pt, v2.pt)
+    if i128_is_zero(area) { return }
+    let y0 = std.num.max(v0.pt.y, 0i32)
+    let y1 = std.num.min(v2.pt.y, bm.height.to_i32())
+    if y0 >= y1 { return }
+    let bw = bm.width.to_i32()
+    for y in y0..y1 {
+        let xe0 = grad_edge(v0.pt, v2.pt, y)
+        let xe1 = if y < v1.pt.y { grad_edge(v0.pt, v1.pt, y) } else { grad_edge(v1.pt, v2.pt, y) }
+        let x0 = std.num.max(std.num.min(xe0, xe1), 0i32)
+        let x1 = std.num.min(std.num.max(xe0, xe1), bw)
+        if x0 >= x1 { continue }
+        for x in x0..x1 {
+            if !dc_accepts(dc, x, y) { continue }
+            let p = GdiPoint { x, y }
+            let wa = grad_det(v1.pt, v2.pt, p)
+            let wb = grad_det(v2.pt, v0.pt, p)
+            let wc = i128_sub(i128_sub(area, wa), wb)
+            let c = [
+                grad_chan_tri(v0.r, v1.r, v2.r, wa, wb, wc, area)
+                grad_chan_tri(v0.g, v1.g, v2.g, wa, wb, wc, area)
+                grad_chan_tri(v0.b, v1.b, v2.b, wa, wb, wc, area)
+                grad_chan_tri(v0.a, v1.a, v2.a, wa, wb, wc, area)
+            ]
+            let _ = write_dc_pixel(mut state, dc, mut bm, x, y, dc_icm_pixel(hdc, c))
+        }
+    }
+}
+
+priv fn cubic_bend(ux: f64, uy: f64, vx: f64, vy: f64, wx: f64, wy: f64) -> f64 {
+    std.num.max(std.f64.abs(ux - 2.0 * vx + wx), std.f64.abs(uy - 2.0 * vy + wy))
+}
+
+priv fn cubic_flatten(
+    mut points: Vec<GdiPoint>,
+    ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64,
+    depth: u32,
+) -> bool {
+    if depth == 0u32 || std.num.max(cubic_bend(ax, ay, bx, by, cx, cy), cubic_bend(bx, by, cx, cy, dx, dy)) <= 0.75 {
+        if points.len() >= PAINT_MAX_POINTS { return false }
+        points.push(GdiPoint { x: gdi_round(dx), y: gdi_round(dy) })
+        return true
+    }
+    let abx = (ax + bx) * 0.5
+    let aby = (ay + by) * 0.5
+    let bcx = (bx + cx) * 0.5
+    let bcy = (by + cy) * 0.5
+    let cdx = (cx + dx) * 0.5
+    let cdy = (cy + dy) * 0.5
+    let abcx = (abx + bcx) * 0.5
+    let abcy = (aby + bcy) * 0.5
+    let bcdx = (bcx + cdx) * 0.5
+    let bcdy = (bcy + cdy) * 0.5
+    let sx = (abcx + bcdx) * 0.5
+    let sy = (abcy + bcdy) * 0.5
+    cubic_flatten(mut points, ax, ay, abx, aby, abcx, abcy, sx, sy, depth - 1u32)
+        && cubic_flatten(mut points, sx, sy, bcdx, bcdy, cdx, cdy, dx, dy, depth - 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 painting exports (16)
+// ---------------------------------------------------------------------------
+
+pub fn gdi_set_pixel(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32, color: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return CLR_INVALID }
+    let is_info = if state.dcs.get_view(hdc) is .Some(d) { d.info_dc } else { true }
+    if is_info { return CLR_INVALID }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return CLR_INVALID }
+    let pt = dc_device_point(dc, GdiPoint { x, y })
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        let rc = GdiRect { left: pt.x, top: pt.y, right: pt.x, bottom: pt.y }
+        let ok = Gdi32AHost.meta_record_words(hdc, 15u32, [x.cast_unsigned(), y.cast_unsigned(), color], rc, false)
+        return if ok { color } else { CLR_INVALID }
+    }
+    let rgb = dc_icm_color(hdc, resolve_color(state, dc, color))
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return CLR_INVALID }
+    if !bm_valid_pixels(lease.bm, true) || !dc_accepts(dc, pt.x, pt.y) {
+        checkin_bitmap(mut state, move lease, false)
+        return CLR_INVALID
+    }
+    if (color >> 16u32) == 0x10FFu32 && lease.bm.colors.len() > 0u64 {
+        let i = (color & 0xFFFFu32).to_u64()
+        let idx = if i < lease.bm.colors.len() { i } else { 0u64 }
+        let out_c = lease.bm.colors[idx]
+        let wrote = pt.x >= 0i32 && pt.y >= 0i32
+            && bm_set_index(mut lease.bm, pt.x.to_u64(), pt.y.to_u64(), idx.to_u8())
+        if wrote { record_bounds_point(mut state, dc, pt.x, pt.y) }
+        checkin_bitmap(mut state, move lease, wrote)
+        return if wrote { out_c } else { CLR_INVALID }
+    }
+    if !write_dc_pixel(mut state, dc, mut lease.bm, pt.x, pt.y, colorref_to_rgba(rgb)) {
+        checkin_bitmap(mut state, move lease, false)
+        return CLR_INVALID
+    }
+    let res = if lease.bm.bpp <= 16u16 {
+        if bm_get_rgba(lease.bm, pt.x, pt.y) is .Some(q) { rgba_to_colorref(q) } else { CLR_INVALID }
+    } else {
+        rgb
+    }
+    checkin_bitmap(mut state, move lease, true)
+    res
+}
+
+pub fn gdi_set_pixel_v(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32, color: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if batch_enqueue_pixel(mut state, hdc, x, y, color) { return WIN32_TRUE }
+    if gdi_set_pixel(mut state, hdc, x, y, color) != CLR_INVALID { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_get_pixel(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return CLR_INVALID }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return CLR_INVALID }
+    let pt = dc_device_point(dc, GdiPoint { x, y })
+    if !dc_accepts(dc, pt.x, pt.y) { return CLR_INVALID }
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return CLR_INVALID }
+    let res = if bm_valid_pixels(lease.bm, false) {
+        if bm_get_rgba(lease.bm, pt.x, pt.y) is .Some(q) { rgba_to_colorref(q) } else { CLR_INVALID }
+    } else {
+        CLR_INVALID
+    }
+    checkin_bitmap(mut state, move lease, false)
+    res
+}
+
+pub fn gdi_rectangle(
+    mut state: Gdi32AState,
+    hdc: u64, l: i32, t: i32, r: i32, b: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
+    let recording = Gdi32AHost.path_is_recording(hdc)
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        let ok = Gdi32AHost.meta_record_shape(hdc, 43u32, [l, t, r, b])
+        if !ok || !recording { return if ok { WIN32_TRUE } else { WIN32_FALSE } }
+    }
+    if recording {
+        let rc = GdiRect { left: l, top: t, right: r, bottom: b }
+        return if Gdi32AHost.path_record_box(hdc, rc, true, 0i32, 0i32) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let has_disp = if state.dcs.get_view(hdc) is .Some(d) { d.display_source.is_some() } else { true }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return WIN32_FALSE }
+    let brush = resolve_dc_brush(state, dc, dc.brush)
+    let pen = resolve_dc_pen(state, dc)
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else {
+        return if !has_disp { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if !bm_valid_pixels(lease.bm, true) {
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_FALSE
+    }
+    let a = dc_device_edge(dc, GdiPoint { x: l, y: t })
+    let z = dc_device_edge(dc, GdiPoint { x: r, y: b })
+    let x0 = std.num.min(a.x, z.x)
+    let x1 = std.num.max(a.x, z.x)
+    let y0 = std.num.min(a.y, z.y)
+    let y1 = std.num.max(a.y, z.y)
+    if x0 >= x1 || y0 >= y1 {
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_TRUE
+    }
+    if pen_is_geometric(pen) && (pen.style & 0xFu32) != PS_INSIDEFRAME {
+        let outline: [GdiPoint; 4] = [
+            GdiPoint { x: x1 - 1i32, y: y0 }
+            GdiPoint { x: x0, y: y0 }
+            GdiPoint { x: x0, y: y1 - 1i32 }
+            GdiPoint { x: x1 - 1i32, y: y1 - 1i32 }
+        ]
+        let has_fill = brush.style != BS_NULL
+        let fill_rgn = if has_fill { region_from_rect(x0, y0, x1, y1) } else { region_empty() }
+        let ok = paint_figures_flat(
+            mut state, hdc, dc, mut lease.bm, true, pen,
+            outline, [4u32], [1u8], has_fill, brush, fill_rgn,
+        )
+        checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+        return ok
+    }
+    if pen.style != PS_NULL || brush.style != BS_NULL {
+        let pw = std.num.max(pen.width, 1i32)
+        let cx0 = clamp_i32(x0, 0i32, lease.bm.width.to_i32())
+        let cx1 = std.num.min(x1, lease.bm.width.to_i32())
+        let cy0 = clamp_i32(y0, 0i32, lease.bm.height.to_i32())
+        let cy1 = std.num.min(y1, lease.bm.height.to_i32())
+        let rw = x1.to_i64() - x0.to_i64() - 1i64
+        let rh = y1.to_i64() - y0.to_i64() - 1i64
+        for py in cy0..cy1 {
+            let on_y = py < sat_add_i32(y0, pw) || py >= sat_sub_i32(y1, pw)
+            for px in cx0..cx1 {
+                let on_x = px < sat_add_i32(x0, pw) || px >= sat_sub_i32(x1, pw)
+                if pen.style != PS_NULL && (on_y || on_x) {
+                    let dx = px.to_i64() - x0.to_i64()
+                    let dy = py.to_i64() - y0.to_i64()
+                    let phase = if dy == 0i64 { dx }
+                        else if dx == rw { rw + dy }
+                        else if dy == rh { rw + rh + (rw - dx) }
+                        else { 2i64 * (rw + rh) - dy }
+                    if pen_sample(hdc, pen, dc, px, py, pen_ink(pen, phase)) is .Some(c) {
+                        plot_pixel(mut state, dc, mut lease.bm, px, py, c)
+                    }
+                } else if brush_at(hdc, dc, brush, px, py) is .Some(c) {
+                    plot_pixel(mut state, dc, mut lease.bm, px, py, c)
+                }
+            }
+        }
+    }
+    checkin_bitmap(mut state, move lease, true)
+    WIN32_TRUE
+}
+
+priv fn region_blt(
+    mut state: Gdi32AState,
+    hdc: u64, hrgn: u64, hbrush: u64, use_brush: bool, invert: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
+    let .Some(rgn) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return WIN32_FALSE }
+    let bh = if use_brush { hbrush } else { dc.brush }
+    if !is_valid_brush(state, bh) { return WIN32_FALSE }
+    let brush = resolve_dc_brush(state, dc, bh)
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return WIN32_FALSE }
+    if !bm_valid_pixels(lease.bm, true) {
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_FALSE
+    }
+    let ok = fill_logical_region(mut state, hdc, dc, mut lease.bm, rgn, brush, invert)
+    checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+    ok
+}
+
+pub fn gdi_fill_rgn(
+    mut state: Gdi32AState, hdc: u64, hrgn: u64, hbrush: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    region_blt(mut state, hdc, hrgn, hbrush, true, false)
+}
+
+pub fn gdi_paint_rgn(
+    mut state: Gdi32AState, hdc: u64, hrgn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    region_blt(mut state, hdc, hrgn, 0u64, false, false)
+}
+
+pub fn gdi_invert_rgn(
+    mut state: Gdi32AState, hdc: u64, hrgn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    region_blt(mut state, hdc, hrgn, 0u64, false, true)
+}
+
+pub fn gdi_line_to(
+    mut state: Gdi32AState, hdc: u64, x: i32, y: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    draw_figures_flat(mut state, hdc, [GdiPoint { x, y }], [1u32], false, true, true)
+}
+
+priv fn read_points_vec(pts_va: u64, count: u64) -> Option<Vec<GdiPoint>> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if count > PAINT_MAX_POINTS || !guest_array(pts_va, 8u64, count, false) { return .None }
+    let out: Vec<GdiPoint> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(pt) = rd_point(pts_va + i * 8u64) else { return .None }
+        out.push(pt)
+    }
+    .Some(move out)
+}
+
+pub fn gdi_polyline(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if count < 2i32 { return WIN32_FALSE }
+    let .Some(pts) = read_points_vec(pts_va, count.to_u64()) else { return WIN32_FALSE }
+    draw_figures_flat(mut state, hdc, pts.view_of(), [count.cast_unsigned()], false, false, false)
+}
+
+pub fn gdi_polyline_to(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if count == 0u32 || count.to_u64() >= PAINT_MAX_POINTS { return WIN32_FALSE }
+    let .Some(pts) = read_points_vec(pts_va, count.to_u64()) else { return WIN32_FALSE }
+    draw_figures_flat(mut state, hdc, pts.view_of(), [count], false, true, true)
+}
+
+pub fn gdi_poly_polyline(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, counts_va: u64, lines: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(figs) = read_guest_figures_flat(pts_va, counts_va, lines) else { return WIN32_FALSE }
+    draw_figures_flat(mut state, hdc, figs.0.view_of(), figs.1.view_of(), false, false, false)
+}
+
+pub fn gdi_polygon(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if count < 2i32 { return WIN32_FALSE }
+    let .Some(pts) = read_points_vec(pts_va, count.to_u64()) else { return WIN32_FALSE }
+    draw_figures_flat(mut state, hdc, pts.view_of(), [count.cast_unsigned()], true, false, false)
+}
+
+pub fn gdi_poly_polygon(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, counts_va: u64, n: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if n <= 0i32 { return WIN32_FALSE }
+    let .Some(figs) = read_guest_figures_flat(pts_va, counts_va, n.cast_unsigned()) else { return WIN32_FALSE }
+    draw_figures_flat(mut state, hdc, figs.0.view_of(), figs.1.view_of(), true, false, false)
+}
+
+priv fn bezier_impl(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: u32, from_current: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let offset: u64 = if from_current { 0u64 } else { 1u64 }
+    let n = count.to_u64()
+    if n < 3u64 + offset || n > PAINT_MAX_POINTS || ((n - offset) % 3u64) != 0u64 {
+        return WIN32_FALSE
+    }
+    if !guest_array(pts_va, 8u64, n, false) { return WIN32_FALSE }
+    if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
+    let mk = Gdi32AHost.meta_kind(hdc)
+    let recording = Gdi32AHost.path_is_recording(hdc)
+    if recording || (mk != 0u32 && mk != OBJ_METADC) {
+        let .Some(ctrl) = read_points_vec(pts_va, n) else { return WIN32_FALSE }
+        let xy = flatten_points_xy(ctrl.view_of())
+        let counts: [u32; 1] = [count]
+        let last = ctrl[n - 1u64]
+        if mk != 0u32 && mk != OBJ_METADC {
+            let ok = Gdi32AHost.meta_record_figures(hdc, xy.view_of(), counts, false, from_current, true)
+            if !ok || !recording {
+                if ok { set_dc_current_pos(mut state, hdc, last) }
+                return if ok { WIN32_TRUE } else { WIN32_FALSE }
+            }
+        }
+        let ok = Gdi32AHost.path_record_figures(hdc, xy.view_of(), counts, false, from_current, true)
+        if ok && from_current { set_dc_current_pos(mut state, hdc, last) }
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return WIN32_FALSE }
+    let first = if from_current {
+        dc.current_pos
+    } else {
+        let .Some(p0) = rd_point(pts_va) else { return WIN32_FALSE }
+        p0
+    }
+    let flat: Vec<GdiPoint> = []
+    flat.push(first)
+    let i = offset
+    while i < n {
+        let p0 = flat[flat.len() - 1u64]
+        let .Some(p1) = rd_point(pts_va + i * 8u64) else { return WIN32_FALSE }
+        let .Some(p2) = rd_point(pts_va + (i + 1u64) * 8u64) else { return WIN32_FALSE }
+        let .Some(p3) = rd_point(pts_va + (i + 2u64) * 8u64) else { return WIN32_FALSE }
+        if !cubic_flatten(
+            mut flat,
+            p0.x.to_f64(), p0.y.to_f64(),
+            p1.x.to_f64(), p1.y.to_f64(),
+            p2.x.to_f64(), p2.y.to_f64(),
+            p3.x.to_f64(), p3.y.to_f64(),
+            12u32,
+        ) {
+            return WIN32_FALSE
+        }
+        i += 3u64
+    }
+    let flen = low_u32(flat.len())
+    draw_figures_flat(mut state, hdc, flat.view_of(), [flen], false, false, true)
+}
+
+pub fn gdi_poly_bezier(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    bezier_impl(mut state, hdc, pts_va, count, false)
+}
+
+pub fn gdi_poly_bezier_to(
+    mut state: Gdi32AState, hdc: u64, pts_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    bezier_impl(mut state, hdc, pts_va, count, true)
+}
+
+priv fn rd_trivertex(va: u64) -> Option<TriVertex> needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_i32(va) else { return .None }
+    let .Some(y) = rd_i32(va + 4u64) else { return .None }
+    let .Some(r) = rd_u16(va + 8u64) else { return .None }
+    let .Some(g) = rd_u16(va + 10u64) else { return .None }
+    let .Some(b) = rd_u16(va + 12u64) else { return .None }
+    let .Some(a) = rd_u16(va + 14u64) else { return .None }
+    .Some(TriVertex { pt: GdiPoint { x, y }, r, g, b, a })
+}
+
+pub fn gdi_gradient_fill(
+    mut state: Gdi32AState,
+    hdc: u64, vertices_va: u64, vertex_count: u32,
+    mesh_va: u64, primitive_count: u32, mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if vertices_va == 0u64 || mesh_va == 0u64 || vertex_count == 0u32 || primitive_count == 0u32 || mode > 2u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let stride: u64 = if mode == 2u32 { 3u64 } else { 2u64 }
+    let .Some(count) = checked_mul64(primitive_count.to_u64(), stride) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if count > PAINT_MAX_POINTS
+        || count > std.u32.MAX.to_u64()
+        || !guest_array(vertices_va, 16u64, vertex_count.to_u64(), false)
+        || !guest_array(mesh_va, 4u64, count, false)
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if Gdi32AHost.meta_kind(hdc) != 0u32 {
+        if vertex_count.to_u64() > PAINT_MAX_POINTS {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        let .Some(vb) = rd_bytes(vertices_va, vertex_count.to_u64() * 16u64) else { return WIN32_FALSE }
+        let .Some(mb) = rd_bytes(mesh_va, count * 4u64) else { return WIN32_FALSE }
+        let ok = Gdi32AHost.meta_record_gradient(hdc, vb.view_of(), mb.view_of(), primitive_count, mode)
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(lease) = checkout_bitmap(mut state, dc.bitmap, true) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if !bm_valid_pixels(lease.bm, true) {
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_FALSE
+    }
+    let transformed: Vec<TriVertex> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(index) = rd_u32(mesh_va + i * 4u64) else {
+            checkin_bitmap(mut state, move lease, false)
+            return WIN32_FALSE
+        }
+        if index >= vertex_count {
+            checkin_bitmap(mut state, move lease, false)
+            return WIN32_FALSE
+        }
+        let .Some(v) = rd_trivertex(vertices_va + index.to_u64() * 16u64) else {
+            checkin_bitmap(mut state, move lease, false)
+            return WIN32_FALSE
+        }
+        transformed.push(TriVertex {
+            pt: dc_device_point(dc, v.pt)
+            r: v.r, g: v.g, b: v.b, a: v.a
+        })
+    }
+    let p: u64 = 0u64
+    while p < count {
+        if mode == 2u32 {
+            gradient_triangle(
+                mut state, hdc, dc, mut lease.bm,
+                transformed[p], transformed[p + 1u64], transformed[p + 2u64],
+            )
+        } else {
+            gradient_rect(
+                mut state, hdc, dc, mut lease.bm,
+                transformed[p], transformed[p + 1u64], mode == 1u32,
+            )
+        }
+        p += stride
+    }
+    checkin_bitmap(mut state, move lease, true)
+    WIN32_TRUE
+}

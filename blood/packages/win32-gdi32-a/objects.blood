@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/{pattern,pen}.rs and gdi32.rs
+// (adapted from Wine 12.0-rc2 dlls/gdi32/{objects,text}.c and
+// dlls/win32u/{brush,pen,dibdrv/objects}.c). Copyright 1993, 1994 Alexandre
+// Julliard, 2011 Huw Davies for CodeWeavers, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Pattern and hatch brushes, extended pens, `EnumObjects`, fonts & text
+/// metrics/extents/output entry points, `GetObjectType`, and `GetObject`
+/// serialization helpers for `0xA4`-tagged `win32_gdi32_a` objects.
+namespace win32_gdi32_a
+
+// ---------------------------------------------------------------------------
+// Pattern brushes (`pattern.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn pattern_snapshot(bm: BitmapData) -> Option<PatternData> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !bm_is_valid_bpp(bm.bpp) || bm.planes != 1u16 || !bm_valid_pixels(bm, false) { return .None }
+    let .Some(bits_per_row) = checked_mul64(bm.width, bm.bpp.to_u64()) else { return .None }
+    let stride = div_ceil64(bits_per_row, 8u64)
+    let .Some(len) = checked_mul64(stride, bm.height) else { return .None }
+    if len > MAX_IMAGE_BYTES { return .None }
+    let data: Vec<u8> = Vec.with_capacity(len)
+    for y in 0u64..bm.height {
+        let .Some(off) = bm_row_offset(bm, y) else { return .None }
+        let .Some(row) = bm_read_row(bm, off, stride) else { return .None }
+        for i in 0u64..stride { data.push(row[i]) }
+    }
+    .Some(PatternData {
+        width: bm.width, height: bm.height, bpp: bm.bpp, stride, top_down: true,
+        masks: bm.masks, colors: clone_u32_vec(bm.colors.view_of()), bits: move data,
+        has_indices: false, indices: [], mono: bm.bpp == 1u16 && !bm.is_dib,
+        usage: 0u32, res_x: 0u32, res_y: 0u32, important: 0u32,
+    })
+}
+
+priv fn pattern_from_packed_dib(
+    state: Gdi32AState,
+    ptr_va: u64, usage: u32, max_size: u32,
+) -> Option<PatternData> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some((len, layout)) = packed_dib_size(ptr_va, usage, max_size) else { return .None }
+    let .Some(rows) = checked_mul64(layout.stride, layout.height) else { return .None }
+    if layout.info_len + rows > len { return .None }
+    let (colors, has_indices, indices): (Vec<u32>, bool, Vec<u16>) = if layout.bpp <= 8u16 && usage == 1u32 {
+        let count = (layout.info_len - layout.header) / 2u64
+        let idxs: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count { idxs.push(rd_u16(ptr_va + layout.header + i * 2u64) ?? 0u16) }
+        ([], true, move idxs)
+    } else {
+        let .Some(tbl) = read_color_table(state, 0u64, ptr_va, layout.header, layout.bpp, usage) else { return .None }
+        (move tbl, false, [])
+    }
+    let res_x = if layout.header >= 40u64 { rd_u32(ptr_va + 24u64) ?? 0u32 } else { 0u32 }
+    let res_y = if layout.header >= 40u64 { rd_u32(ptr_va + 28u64) ?? 0u32 } else { 0u32 }
+    let important = if layout.header >= 40u64 { rd_u32(ptr_va + 36u64) ?? 0u32 } else { 0u32 }
+    let .Some(bits) = rd_bytes(ptr_va + layout.info_len, rows) else { return .None }
+    .Some(PatternData {
+        width: layout.width, height: layout.height, bpp: layout.bpp, stride: layout.stride,
+        top_down: layout.top_down, masks: layout.masks, colors: move colors, bits: move bits,
+        has_indices, indices: move indices, mono: false, usage, res_x, res_y, important,
+    })
+}
+
+pub fn resolve_pattern_colors(
+    state: Gdi32AState, dc: DcState, move pat: PatternData,
+) -> PatternData {
+    if pat.mono {
+        let c: Vec<u32> = []
+        c.push(resolve_color(state, dc, dc.text_color))
+        c.push(resolve_color(state, dc, dc.bk_color))
+        pat.colors = move c
+    } else if pat.has_indices {
+        let full = 1u64 << pat.bpp.to_u64()
+        let c: Vec<u32> = Vec.with_capacity(full)
+        for _ in 0u64..full { c.push(0u32) }
+        if move palette_mapped_copy(state, dc.palette) is .Some(entries) && !entries.is_empty() {
+            let n = std.num.min(full, pat.indices.len())
+            for i in 0u64..n {
+                c[i] = entries[pat.indices[i].to_u64() % entries.len()] & RGB_MASK
+            }
+        }
+        pat.colors = move c
+    }
+    move pat
+}
+
+pub fn pattern_pixel_at(pat: PatternData, dc: DcState, x: i32, y: i32) -> Option<[u8; 4]> {
+    if pat.width == 0u64 || pat.height == 0u64 { return .None }
+    let sx = rem_euclid_i64(x.to_i64() - dc.brush_org.x.to_i64(), pat.width.to_i64()).to_u64()
+    let sy = rem_euclid_i64(y.to_i64() - dc.brush_org.y.to_i64(), pat.height.to_i64()).to_u64()
+    let phys = if pat.top_down { sy } else { pat.height - 1u64 - sy }
+    let row = phys * pat.stride
+    if pat.masks is .Some(ms) {
+        let step = (pat.bpp / 8u16).to_u64()
+        let off = row + sx * step
+        if off + step > pat.bits.len() { return .None }
+        let raw = if pat.bpp == 16u16 {
+            pat.bits[off].to_u32() | (pat.bits[off + 1u64].to_u32() << 8u32)
+        } else {
+            pat.bits[off].to_u32()
+                | (pat.bits[off + 1u64].to_u32() << 8u32)
+                | (pat.bits[off + 2u64].to_u32() << 16u32)
+                | (pat.bits[off + 3u64].to_u32() << 24u32)
+        }
+        return .Some(masks_unpack(ms, raw))
+    }
+    match pat.bpp {
+        32u16 => {
+            let off = row + sx * 4u64
+            if off + 4u64 > pat.bits.len() { return .None }
+            .Some([pat.bits[off + 2u64], pat.bits[off + 1u64], pat.bits[off], pat.bits[off + 3u64]])
+        }
+        24u16 => {
+            let off = row + sx * 3u64
+            if off + 3u64 > pat.bits.len() { return .None }
+            .Some([pat.bits[off + 2u64], pat.bits[off + 1u64], pat.bits[off], 0xFFu8])
+        }
+        16u16 => {
+            let off = row + sx * 2u64
+            if off + 2u64 > pat.bits.len() { return .None }
+            let v = pat.bits[off].to_u32() | (pat.bits[off + 1u64].to_u32() << 8u32)
+            .Some([
+                ((((v >> 10u32) & 0x1Fu32) * 255u32) / 31u32).to_u8(),
+                ((((v >> 5u32) & 0x1Fu32) * 255u32) / 31u32).to_u8(),
+                (((v & 0x1Fu32) * 255u32) / 31u32).to_u8(),
+                0xFFu8,
+            ])
+        }
+        1u16 | 4u16 | 8u16 => {
+            let bpp = pat.bpp.to_u64()
+            let off = row + (sx * bpp) / 8u64
+            if off >= pat.bits.len() { return .None }
+            let shift = (8u64 - bpp - ((sx * bpp) & 7u64)).to_u8()
+            let mask = (0xFFu32 >> (8u64 - bpp).to_u32()).to_u8()
+            let idx = ((pat.bits[off] >> shift) & mask).to_u64()
+            if idx >= pat.colors.len() { return .None }
+            .Some(colorref_to_rgba(pat.colors[idx]))
+        }
+        _ => .None
+    }
+}
+
+priv fn insert_brush(mut state: Gdi32AState, move brush: BrushData) -> u64 {
+    let h = alloc_handle(mut state, GDI32A_BRUSH_TAG)
+    state.brushes.insert(h, move brush)
+    h
+}
+
+pub fn gdi_create_hatch_brush(mut state: Gdi32AState, hatch: i32, color: u32) -> u64 {
+    if state.destroyed || hatch < 0i32 || hatch > 5i32 { return 0u64 }
+    insert_brush(mut state, BrushData { style: BS_HATCHED, color, hatch: hatch.to_u64(), pattern: .None })
+}
+
+pub fn gdi_create_pattern_brush(
+    mut state: Gdi32AState,
+    hbm: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if state.destroyed { return 0u64 }
+    let .Some(lease) = checkout_bitmap(mut state, hbm, true) else { return 0u64 }
+    let snap = pattern_snapshot(lease.bm)
+    checkin_bitmap(mut state, move lease, false)
+    let .Some(pat) = move snap else { return 0u64 }
+    insert_brush(mut state, BrushData { style: BS_PATTERN, color: 0u32, hatch: hbm, pattern: .Some(move pat) })
+}
+
+priv fn create_dib_brush_internal(
+    mut state: Gdi32AState,
+    info_va: u64, usage: u32, max_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed { return 0u64 }
+    let .Some(pat) = pattern_from_packed_dib(state, info_va, usage, max_size) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    insert_brush(mut state, BrushData { style: BS_DIBPATTERN, color: 0u32, hatch: info_va, pattern: .Some(move pat) })
+}
+
+pub fn gdi_create_dib_pattern_brush_pt(
+    mut state: Gdi32AState,
+    info_va: u64, usage: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    create_dib_brush_internal(mut state, info_va, usage, 0u32)
+}
+
+pub fn gdi_create_dib_pattern_brush(
+    mut state: Gdi32AState,
+    hmem: u64, usage: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some((ptr, size)) = Gdi32AHost.global_lock_info(hmem) else { return 0u64 }
+    let brush = if ptr == 0u64 || size == 0u64 {
+        0u64
+    } else {
+        let cap = if size > 0xFFFF_FFFFu64 { std.u32.MAX } else { size.to_u32() }
+        create_dib_brush_internal(mut state, ptr, usage, cap)
+    }
+    Gdi32AHost.global_unlock(hmem)
+    brush
+}
+
+pub fn gdi_create_brush_indirect(
+    mut state: Gdi32AState,
+    brush_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(brush_va, 16u64, false) { return 0u64 }
+    let .Some(style) = rd_u32(brush_va) else { return 0u64 }
+    let .Some(color) = rd_u32(brush_va + 4u64) else { return 0u64 }
+    let .Some(hatch) = rd_u64(brush_va + 8u64) else { return 0u64 }
+    match style {
+        0u32 => insert_brush(mut state, BrushData { style: BS_SOLID, color, hatch: 0u64, pattern: .None })
+        1u32 => stock_handle(NULL_BRUSH)
+        2u32 => gdi_create_hatch_brush(mut state, low_u32(hatch).cast_signed(), color)
+        3u32 | 7u32 => gdi_create_pattern_brush(mut state, hatch)
+        5u32 => gdi_create_dib_pattern_brush(mut state, hatch, color)
+        6u32 => gdi_create_dib_pattern_brush_pt(mut state, hatch, color)
+        _ => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pens, `ExtCreatePen`, and `EnumObjects` (`pen.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn insert_simple_pen(mut state: Gdi32AState, style_in: i32, width_in: i32, color_in: u32) -> u64 {
+    let style = if style_in >= 0i32 && style_in <= 6i32 { style_in.cast_unsigned() } else { PS_SOLID }
+    let (w, c) = if style == PS_NULL {
+        (1i32, 0u32)
+    } else {
+        let .Some(aw) = checked_abs_i32(width_in) else { return 0u64 }
+        (aw, color_in)
+    }
+    let h = alloc_handle(mut state, GDI32A_PEN_TAG)
+    state.pens.insert(h, PenData { style, width: w, color: c, extended: .None })
+    h
+}
+
+pub fn gdi_create_pen_indirect(
+    mut state: Gdi32AState,
+    pen_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(pen_va, 16u64, false) { return 0u64 }
+    let .Some(style) = rd_i32(pen_va) else { return 0u64 }
+    let .Some(width) = rd_i32(pen_va + 4u64) else { return 0u64 }
+    let .Some(color) = rd_u32(pen_va + 12u64) else { return 0u64 }
+    insert_simple_pen(mut state, style, width, color)
+}
+
+pub fn pen_is_geometric(p: PenData) -> bool {
+    p.extended.is_some() && (p.style & PS_GEOMETRIC) != 0u32
+}
+
+pub fn pen_geometric_dashes(p: PenData) -> Vec<f64> {
+    let kind = p.style & 0xFu32
+    if kind == PS_USERSTYLE {
+        let out: Vec<f64> = []
+        if p.extended is .Some(ext) {
+            for i in 0u64..ext.dashes.len() { out.push(ext.dashes[i].to_f64()) }
+        }
+        return move out
+    }
+    let entries: Vec<u32> = match kind {
+        1u32 => [3u32, 1u32]
+        2u32 => [1u32, 1u32]
+        3u32 => [3u32, 1u32, 1u32, 1u32]
+        4u32 => [3u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+        _ => return []
+    }
+    let w = std.num.max(1i32, p.width).to_f64()
+    let trim = p.width > 1i32 && (p.style & 0x300u32) != 0x200u32
+    let out: Vec<f64> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let delta = if !trim { 0.0 } else if (i & 1u64) == 0u64 { -1.0 } else { 1.0 }
+        out.push((entries[i].to_f64() + delta) * w)
+    }
+    move out
+}
+
+pub fn pen_ink(p: PenData, phase: i64) -> bool {
+    let geom = pen_is_geometric(p)
+    let kind = p.style & 0xFu32
+    if !geom && kind >= 1u32 && kind <= 4u32 && p.width > 1i32 { return true }
+    let units: Vec<u32> = []
+    if kind == PS_USERSTYLE {
+        if p.extended is .Some(ext) {
+            for i in 0u64..ext.dashes.len() { units.push(ext.dashes[i]) }
+        }
+    } else if kind == 1u32 && geom {
+        units.push(3u32)
+        units.push(1u32)
+    } else if (kind == 2u32 && geom) || kind == PS_ALTERNATE {
+        units.push(1u32)
+        units.push(1u32)
+    } else if kind == 3u32 && geom {
+        units.push(3u32)
+        units.push(1u32)
+        units.push(1u32)
+        units.push(1u32)
+    } else if kind == 4u32 && geom {
+        units.push(3u32)
+        units.push(1u32)
+        units.push(1u32)
+        units.push(1u32)
+        units.push(1u32)
+        units.push(1u32)
+    } else if kind == 1u32 {
+        units.push(18u32)
+        units.push(6u32)
+    } else if kind == 2u32 {
+        units.push(3u32)
+        units.push(3u32)
+    } else if kind == 3u32 {
+        units.push(9u32)
+        units.push(6u32)
+        units.push(3u32)
+        units.push(6u32)
+    } else if kind == 4u32 {
+        units.push(9u32)
+        units.push(3u32)
+        units.push(3u32)
+        units.push(3u32)
+        units.push(3u32)
+        units.push(3u32)
+    } else {
+        return true
+    }
+    let scale: i64 = if kind == PS_USERSTYLE && !geom {
+        3i64
+    } else if geom && kind >= 1u32 && kind <= 4u32 {
+        std.num.max(1i32, p.width).to_i64()
+    } else { 1i64 }
+    let total: i64 = 0i64
+    for i in 0u64..units.len() { total += units[i].to_i64() }
+    if total == 0i64 { return false }
+    let at = phase / scale
+    let rem = rem_euclid_i64(at, total)
+    let on = (units.len() & 1u64) == 0u64 || (div_euclid_i64(at, total) & 1i64) == 0i64
+    for i in 0u64..units.len() {
+        rem -= units[i].to_i64()
+        if rem < 0i64 { return on }
+        on = !on
+    }
+    false
+}
+
+pub fn pen_sample(hdc: u64, p: PenData, dc: DcState, x: i32, y: i32, on: bool) -> Option<[u8; 4]> needs { Gdi32AHost } {
+    if !on {
+        if p.extended.is_none() && dc.bk_mode != 1i32 {
+            return .Some(colorref_to_rgba(Gdi32AHost.icm_translate_color(hdc, dc.bk_color)))
+        }
+        return .None
+    }
+    if p.extended is .Some(ext) {
+        return brush_at(hdc, dc, ext.brush, x, y)
+    }
+    .Some(colorref_to_rgba(p.color))
+}
+
+priv fn ext_create_pen_inner(
+    mut state: Gdi32AState,
+    style: u32, width_u: u32, brush_style: u32, color: u32,
+    client_hatch: u64, hatch: u64, style_count: u32, style_bits_va: u64, dib_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let kind = style & 0xFu32
+    let geom = (style & PS_GEOMETRIC) != 0u32
+    if kind != PS_USERSTYLE && (style_count != 0u32 || style_bits_va != 0u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if kind == PS_NULL { return insert_simple_pen(mut state, PS_NULL.cast_signed(), 0i32, 0u32) }
+    if (style & (0x1330Fu32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || (style & 0x300u32) == 0x300u32
+        || (style & 0x3000u32) == 0x3000u32
+        || kind > PS_ALTERNATE
+        || (kind == PS_INSIDEFRAME && !geom)
+        || (kind == PS_ALTERNATE && geom)
+        || (!geom && (width_u != 1u32 || brush_style != BS_SOLID))
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(width) = checked_abs_i32(width_u.cast_signed()) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let dashes: Vec<u32> = []
+    if kind == PS_USERSTYLE {
+        if style_count.cast_signed() <= 0i32 { return 0u64 }
+        if style_count > 16u32 || !guest_array(style_bits_va, 4u64, style_count.to_u64(), false) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let all_zero = true
+        for i in 0u64..style_count.to_u64() {
+            let v = rd_u32(style_bits_va + i * 4u64) ?? 0u32
+            if geom && v > 0x7FFF_FFFFu32 {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return 0u64
+            }
+            if v != 0u32 { all_zero = false }
+            dashes.push(v)
+        }
+        if geom && all_zero {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    let brush = BrushData { style: brush_style, color, hatch, pattern: .None }
+    if brush_style == BS_SOLID {
+        // nothing extra
+    } else if brush_style == BS_NULL {
+        return insert_simple_pen(mut state, PS_NULL.cast_signed(), 0i32, 0u32)
+    } else if brush_style == BS_HATCHED && hatch <= HS_DIAGCROSS {
+        // nothing extra
+    } else if brush_style == BS_PATTERN || brush_style == BS_PATTERN8X8 {
+        batch_flush_all(mut state)
+        let .Some(lease) = checkout_bitmap(mut state, hatch, true) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let snap = pattern_snapshot(lease.bm)
+        checkin_bitmap(mut state, move lease, false)
+        let .Some(pat) = move snap else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        brush.style = BS_PATTERN
+        brush.color = 0u32
+        brush.pattern = .Some(move pat)
+    } else if brush_style == BS_DIBPATTERNPT {
+        let .Some(pat) = pattern_from_packed_dib(state, hatch, color, dib_size) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        brush.color = 0u32
+        brush.pattern = .Some(move pat)
+    } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let pen_color = brush.color
+    let pen = PenData {
+        style, width, color: pen_color,
+        extended: .Some(ExtendedPen { brush: move brush, client_hatch, dashes: move dashes }),
+    }
+    let h = alloc_handle(mut state, GDI32A_PEN_TAG)
+    state.pens.insert(h, move pen)
+    h
+}
+
+pub fn gdi_ext_create_pen(
+    mut state: Gdi32AState,
+    style: u32, width: u32, brush_va: u64, style_count: u32, style_bits_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(brush_va, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(kind) = rd_u32(brush_va) else { return 0u64 }
+    let .Some(color) = rd_u32(brush_va + 4u64) else { return 0u64 }
+    let .Some(hatch) = rd_u64(brush_va + 8u64) else { return 0u64 }
+    if kind != BS_DIBPATTERN {
+        return ext_create_pen_inner(mut state, style, width, kind, color, hatch, hatch, style_count, style_bits_va, 0u32)
+    }
+    let .Some((ptr, len)) = Gdi32AHost.global_lock_info(hatch) else { return 0u64 }
+    let pen = if ptr == 0u64 || len == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        0u64
+    } else {
+        let cap = if len > 0xFFFF_FFFFu64 { std.u32.MAX } else { len.to_u32() }
+        ext_create_pen_inner(mut state, style, width, BS_DIBPATTERNPT, color, hatch, ptr, style_count, style_bits_va, cap)
+    }
+    Gdi32AHost.global_unlock(hatch)
+    pen
+}
+
+priv const SOLID_ENUM_COLORS: [u32; 16] = [
+    0x000000u32, 0xFFFFFFu32, 0x0000FFu32, 0x00FF00u32,
+    0xFF0000u32, 0x00FFFFu32, 0xFF00FFu32, 0xFFFF00u32,
+    0x000080u32, 0x008000u32, 0x008080u32, 0x800000u32,
+    0x800080u32, 0x808000u32, 0x808080u32, 0xC0C0C0u32,
+]
+
+pub fn gdi_enum_objects(
+    mut state: Gdi32AState,
+    _hdc: u64, kind_i: i32, callback: u64, param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if callback == 0u64 || state.data_page == 0u64 || state.enum_scratch_depth >= ENUM_SCRATCH_MAX_DEPTH {
+        return 0i32
+    }
+    let kind = kind_i.cast_unsigned()
+    if kind != OBJ_PEN && kind != OBJ_BRUSH { return 0i32 }
+    let slot = state.data_page + ENUM_SCRATCH_BASE_OFF + state.enum_scratch_depth * ENUM_SCRATCH_SLOT_BYTES
+    state.enum_scratch_depth += 1u64
+    let result: i32 = 0i32
+    let stopped = for i in 0u64..16u64 {
+        let color = SOLID_ENUM_COLORS[i]
+        if kind == OBJ_PEN {
+            let _ = wr_u32(slot, PS_SOLID)
+            let _ = wr_u32(slot + 4u64, 1u32)
+            let _ = wr_u32(slot + 8u64, 0u32)
+            let _ = wr_u32(slot + 12u64, color)
+        } else {
+            let _ = wr_u32(slot, BS_SOLID)
+            let _ = wr_u32(slot + 4u64, color)
+            let _ = wr_u64(slot + 8u64, 0u64)
+        }
+        let .Some(rv) = Gdi32AHost.call_guest_callback(callback, slot, param, 0u64, 0u64) else {
+            set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+            result = 0i32
+            break true
+        }
+        result = low_u32(rv).cast_signed()
+        if result == 0i32 {
+            break true
+        }
+    } else { false }
+    if !stopped && kind == OBJ_BRUSH {
+        for hatch in 0u64..=HS_DIAGCROSS {
+            let _ = wr_u32(slot, BS_HATCHED)
+            let _ = wr_u32(slot + 4u64, 0u32)
+            let _ = wr_u64(slot + 8u64, hatch)
+            let .Some(rv) = Gdi32AHost.call_guest_callback(callback, slot, param, 0u64, 0u64) else {
+                set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+                result = 0i32
+                break
+            }
+            result = low_u32(rv).cast_signed()
+            if result == 0i32 { break }
+        }
+    }
+    state.enum_scratch_depth -= 1u64
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Fonts & text (`gdi32.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn gdi_create_font_w(
+    mut state: Gdi32AState,
+    height: i32, width: i32, esc: i32, orient: i32, weight: i32,
+    italic: u32, underline: u32, strike: u32, charset: u64,
+    out_prec: u64, clip_prec: u64, quality: u64, pitch: u64, face_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let face = if face_va != 0u64 {
+        (try win32_rt_base.read_wstr_u16_lossy(face_va, 256u64)).ok() ?? ""
+    } else { "" }
+    let f = FontData {
+        height, width, escapement: esc, orientation: orient, weight,
+        italic: if italic != 0u32 { 1u8 } else { 0u8 },
+        underline: if underline != 0u32 { 1u8 } else { 0u8 },
+        strike_out: if strike != 0u32 { 1u8 } else { 0u8 },
+        charset: low_u8(charset), out_precision: low_u8(out_prec),
+        clip_precision: low_u8(clip_prec), quality: low_u8(quality),
+        pitch_and_family: low_u8(pitch), face: move face,
+    }
+    let h = alloc_handle(mut state, GDI32A_FONT_TAG)
+    state.fonts.insert(h, move f)
+    h
+}
+
+pub fn gdi_create_font_indirect_w(
+    mut state: Gdi32AState,
+    lf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(lf_va, 92u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let raw = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let u = rd_u16(lf_va + 28u64 + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        raw.push_u16_le(u)
+    }
+    let face = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+    let f = FontData {
+        height: rd_i32(lf_va) ?? 0i32
+        width: rd_i32(lf_va + 4u64) ?? 0i32
+        escapement: rd_i32(lf_va + 8u64) ?? 0i32
+        orientation: rd_i32(lf_va + 12u64) ?? 0i32
+        weight: rd_i32(lf_va + 16u64) ?? 0i32
+        italic: rd_u8(lf_va + 20u64) ?? 0u8
+        underline: rd_u8(lf_va + 21u64) ?? 0u8
+        strike_out: rd_u8(lf_va + 22u64) ?? 0u8
+        charset: rd_u8(lf_va + 23u64) ?? 0u8
+        out_precision: rd_u8(lf_va + 24u64) ?? 0u8
+        clip_precision: rd_u8(lf_va + 25u64) ?? 0u8
+        quality: rd_u8(lf_va + 26u64) ?? 0u8
+        pitch_and_family: rd_u8(lf_va + 27u64) ?? 0u8
+        face: move face
+    }
+    let h = alloc_handle(mut state, GDI32A_FONT_TAG)
+    state.fonts.insert(h, move f)
+    h
+}
+
+pub fn gdi_add_font_mem_resource_ex(
+    file_view_va: u64, size: u32, reserved_va: u64, num_fonts_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let h = Gdi32AHost.font_add_mem_resource(file_view_va, size, reserved_va, num_fonts_va)
+    if h == 0u64 && get_last_error() == 0u32 {
+        set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+    }
+    h
+}
+
+pub fn gdi_remove_font_mem_resource_ex(handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if Gdi32AHost.font_remove_mem_resource(handle) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn font_is_mono(f: FontData) -> bool {
+    if (f.pitch_and_family & 3u8) == FIXED_PITCH { return true }
+    let lo = ascii_lower_str(f.face)
+    lo.contains("courier") || lo.contains("consolas") || lo.contains("mono")
+        || lo.contains("fixed") || lo.contains("terminal") || lo.contains("menlo")
+}
+
+priv fn font_cell_height(f: FontData) -> i32 {
+    if f.height == 0i32 { 16i32 } else { std.num.max(1i32, sat_abs_i32(f.height)) }
+}
+
+priv fn write_fallback_tmw(f: FontData, dpi: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let h = font_cell_height(f)
+    let ascent = std.num.max(1i32, (h * 4i32 + 2i32) / 5i32)
+    let descent = h - ascent
+    let ave = if f.width != 0i32 { sat_abs_i32(f.width) } else { std.num.max(1i32, h / 2i32) }
+    let max_w = if font_is_mono(f) { ave } else { std.num.max(ave, (ave * 3i32 + 1i32) / 2i32) }
+    let weight = if f.weight <= 0i32 { 400i32 } else { clamp_i32(f.weight, 1i32, 1000i32) }
+    let _ = wr_i32(out_va + 0u64, h)
+    let _ = wr_i32(out_va + 4u64, ascent)
+    let _ = wr_i32(out_va + 8u64, descent)
+    let _ = wr_i32(out_va + 12u64, 0i32)
+    let _ = wr_i32(out_va + 16u64, 0i32)
+    let _ = wr_i32(out_va + 20u64, ave)
+    let _ = wr_i32(out_va + 24u64, max_w)
+    let _ = wr_i32(out_va + 28u64, weight)
+    let _ = wr_i32(out_va + 32u64, 0i32)
+    let _ = wr_i32(out_va + 36u64, dpi)
+    let _ = wr_i32(out_va + 40u64, dpi)
+    let _ = wr_u16(out_va + 44u64, 32u16)
+    let _ = wr_u16(out_va + 46u64, 0x00FFu16)
+    let _ = wr_u16(out_va + 48u64, 31u16)
+    let _ = wr_u16(out_va + 50u64, 32u16)
+    let _ = wr_u8(out_va + 52u64, if f.italic != 0u8 { 1u8 } else { 0u8 })
+    let _ = wr_u8(out_va + 53u64, f.underline)
+    let _ = wr_u8(out_va + 54u64, f.strike_out)
+    let _ = wr_u8(out_va + 55u64, f.pitch_and_family)
+    let _ = wr_u8(out_va + 56u64, f.charset)
+    let _ = wr_u8(out_va + 57u64, 0u8)
+    let _ = wr_u8(out_va + 58u64, 0u8)
+    let _ = wr_u8(out_va + 59u64, 0u8)
+}
+
+pub fn gdi_get_text_metrics_w(
+    mut state: Gdi32AState,
+    hdc: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(out_va, 60u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (hfont, src) = if state.dcs.get_view(hdc) is .Some(dc) {
+        (dc.state.font, dc.display_source)
+    } else { return WIN32_FALSE }
+    let r = Gdi32AHost.font_get_metrics_w(hdc, hfont, out_va)
+    if r >= 0i32 { return r }
+    let f = resolve_font_data(state, hfont)
+    let dpi = std.num.max(1i32, Gdi32AHost.display_metrics(src).dpi)
+    write_fallback_tmw(f, dpi, out_va)
+    WIN32_TRUE
+}
+
+pub fn gdi_get_text_metrics_a(
+    mut state: Gdi32AState,
+    hdc: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(out_va, 56u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if state.data_page == 0u64 || state.enum_scratch_depth + 4u64 > ENUM_SCRATCH_MAX_DEPTH {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let tmp = state.data_page + ENUM_SCRATCH_BASE_OFF + state.enum_scratch_depth * ENUM_SCRATCH_SLOT_BYTES
+    state.enum_scratch_depth += 4u64
+    let ok = gdi_get_text_metrics_w(mut state, hdc, tmp)
+    if ok != WIN32_FALSE {
+        for i in 0u64..11u64 {
+            let _ = wr_i32(out_va + i * 4u64, rd_i32(tmp + i * 4u64) ?? 0i32)
+        }
+        let fc = rd_u16(tmp + 44u64) ?? 0u16
+        let dc_ch = rd_u16(tmp + 48u64) ?? 0u16
+        let bc = rd_u16(tmp + 50u64) ?? 0u16
+        let _ = wr_u8(out_va + 44u64, std.num.min(fc, 0xFFu16).to_u8())
+        let _ = wr_u8(out_va + 45u64, 0xFFu8)
+        let _ = wr_u8(out_va + 46u64, std.num.min(dc_ch, 0xFFu16).to_u8())
+        let _ = wr_u8(out_va + 47u64, std.num.min(bc, 0xFFu16).to_u8())
+        let _ = wr_u8(out_va + 48u64, rd_u8(tmp + 52u64) ?? 0u8)
+        let _ = wr_u8(out_va + 49u64, rd_u8(tmp + 53u64) ?? 0u8)
+        let _ = wr_u8(out_va + 50u64, rd_u8(tmp + 54u64) ?? 0u8)
+        let _ = wr_u8(out_va + 51u64, rd_u8(tmp + 55u64) ?? 0u8)
+        let _ = wr_u8(out_va + 52u64, rd_u8(tmp + 56u64) ?? 0u8)
+        let _ = wr_u8(out_va + 53u64, 0u8)
+        let _ = wr_u8(out_va + 54u64, 0u8)
+        let _ = wr_u8(out_va + 55u64, 0u8)
+    }
+    state.enum_scratch_depth -= 4u64
+    ok
+}
+
+priv fn get_text_extent_common(
+    mut state: Gdi32AState,
+    hdc: u64, s_va: u64, n: i32, wide: bool, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(out_va, 8u64, true) || n < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if n > 0i32 {
+        let elem: u64 = if wide { 2u64 } else { 1u64 }
+        if !guest_array(s_va, elem, n.to_u64(), false) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let hfont = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.font } else { return WIN32_FALSE }
+    let r = Gdi32AHost.font_get_text_extent(hdc, hfont, s_va, n, wide, out_va)
+    if r >= 0i32 { return r }
+    let f = resolve_font_data(state, hfont)
+    let h = font_cell_height(f)
+    let ave = if f.width != 0i32 { sat_abs_i32(f.width) } else { std.num.max(1i32, h / 2i32) }
+    let cx = clamp_i64_i32(n.to_i64() * ave.to_i64())
+    let _ = wr_size(out_va, GdiSize { cx, cy: h })
+    WIN32_TRUE
+}
+
+pub fn gdi_get_text_extent_point_w(mut state: Gdi32AState, hdc: u64, s: u64, n: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    get_text_extent_common(mut state, hdc, s, n, true, out)
+}
+
+pub fn gdi_get_text_extent_point_a(mut state: Gdi32AState, hdc: u64, s: u64, n: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    get_text_extent_common(mut state, hdc, s, n, false, out)
+}
+
+pub fn gdi_get_char_dimensions(
+    mut state: Gdi32AState,
+    hdc: u64, metrics_va: u64, height_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if metrics_va != 0u64 && gdi_get_text_metrics_w(mut state, hdc, metrics_va) == WIN32_FALSE {
+        return 0i32
+    }
+    if state.data_page == 0u64 || state.enum_scratch_depth + 5u64 > ENUM_SCRATCH_MAX_DEPTH {
+        return 0i32
+    }
+    let buf = state.data_page + ENUM_SCRATCH_BASE_OFF + state.enum_scratch_depth * ENUM_SCRATCH_SLOT_BYTES
+    let sz_va = buf + 64u64
+    state.enum_scratch_depth += 5u64
+    let alpha = std.bytes.of_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    let _ = wr_bytes(buf, alpha.view_of())
+    let ok = gdi_get_text_extent_point_a(mut state, hdc, buf, 52i32, sz_va)
+    let cx = rd_i32(sz_va) ?? 0i32
+    let cy = rd_i32(sz_va + 4u64) ?? 0i32
+    state.enum_scratch_depth -= 5u64
+    if ok == WIN32_FALSE { return 0i32 }
+    if height_va != 0u64 && guest_buffer(height_va, 4u64, true) {
+        let _ = wr_i32(height_va, cy)
+    }
+    (cx / 26i32 + 1i32) / 2i32
+}
+
+pub fn gdi_text_out_a(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32, s_va: u64, count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let r = Gdi32AHost.font_text_out(hdc, x, y, s_va, count, false)
+    if r >= 0i32 { return r }
+    set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+    WIN32_FALSE
+}
+
+pub fn gdi_text_out_w(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32, s_va: u64, count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let r = Gdi32AHost.font_text_out(hdc, x, y, s_va, count, true)
+    if r >= 0i32 { return r }
+    set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// `GetObjectType` & `GetObject` serialization for owned `0xA4` objects
+// ---------------------------------------------------------------------------
+
+pub fn gdi_get_object_type(
+    mut state: Gdi32AState,
+    h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if stock_index(h) is .Some(idx) {
+        let ty = stock_object_type(idx)
+        if ty == 0u32 { set_last_error(ERR_INVALID_HANDLE) }
+        return ty
+    }
+    let ty = if state.dcs.get_view(h) is .Some(dc) {
+        let mk = Gdi32AHost.meta_kind(h)
+        if mk != 0u32 { mk }
+        else if dc.external_dc { if dc.external_is_mem { OBJ_MEMDC } else { OBJ_DC } }
+        else if dc.window == 0u64 && dc.display_source.is_none() { OBJ_MEMDC }
+        else { OBJ_DC }
+    } else if state.fonts.contains(h) { OBJ_FONT }
+    else if state.brushes.contains(h) { OBJ_BRUSH }
+    else if state.pens.get_view(h) is .Some(p) { if p.extended.is_some() { OBJ_EXTPEN } else { OBJ_PEN } }
+    else if state.bitmaps.contains(h) { OBJ_BITMAP }
+    else if state.regions.contains(h) { OBJ_REGION }
+    else if state.palettes.contains(h) { OBJ_PAL }
+    else if state.client_slots.handles.lookup(h) is .Some(ct) { ct }
+    else { Gdi32AHost.external_object_type(h) }
+    if ty == 0u32 { set_last_error(ERR_INVALID_HANDLE) }
+    ty
+}
+
+/// Serialize an owned `0xA4` object (or `DEFAULT_PALETTE`) for `GetObject{A,W}` bridging.
+pub fn get_object_bytes(state: Gdi32AState, h: u64, cb: i32, query: bool, wide: bool) -> Option<Vec<u8>> {
+    if state.brushes.get_view(h) is .Some(b) {
+        let out: Vec<u8> = Vec.with_capacity(16u64)
+        push_u32_le(mut out, b.style)
+        push_u32_le(mut out, b.color)
+        push_u64_le(mut out, b.hatch)
+        return .Some(move out)
+    }
+    if state.pens.get_view(h) is .Some(p) {
+        if !query && cb < 16i32 { return .None }
+        if p.extended is .Some(ext) {
+            let len = 28u64 + 4u64 * ext.dashes.len()
+            if !query && cb.to_u64() < len { return .None }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            push_u32_le(mut out, p.style)
+            push_i32_le(mut out, p.width)
+            push_u32_le(mut out, ext.brush.style)
+            push_u32_le(mut out, p.color)
+            push_u64_le(mut out, ext.client_hatch)
+            push_u32_le(mut out, low_u32(ext.dashes.len()))
+            for i in 0u64..ext.dashes.len() { push_u32_le(mut out, ext.dashes[i]) }
+            return .Some(move out)
+        }
+        if p.style == PS_NULL && !query && cb == 32i32 {
+            let out = zero_bytes(32u64)
+            out[0u64] = PS_NULL.to_u8()
+            return .Some(move out)
+        }
+        let out: Vec<u8> = Vec.with_capacity(16u64)
+        push_u32_le(mut out, p.style)
+        push_i32_le(mut out, p.width)
+        push_i32_le(mut out, 0i32)
+        push_u32_le(mut out, p.color)
+        return .Some(move out)
+    }
+    if state.fonts.get_view(h) is .Some(f) {
+        let len: u64 = if wide { 92u64 } else { 60u64 }
+        let out = zero_bytes(len)
+        let hdr = std.bytes.Bytes.with_capacity(28u64)
+        hdr.push_u32_le(f.height.cast_unsigned())
+        hdr.push_u32_le(f.width.cast_unsigned())
+        hdr.push_u32_le(f.escapement.cast_unsigned())
+        hdr.push_u32_le(f.orientation.cast_unsigned())
+        hdr.push_u32_le(f.weight.cast_unsigned())
+        hdr.push_byte(f.italic)
+        hdr.push_byte(f.underline)
+        hdr.push_byte(f.strike_out)
+        hdr.push_byte(f.charset)
+        hdr.push_byte(f.out_precision)
+        hdr.push_byte(f.clip_precision)
+        hdr.push_byte(f.quality)
+        hdr.push_byte(f.pitch_and_family)
+        let hv = hdr.view_of()
+        for i in 0u64..28u64 { out[i] = hv[i] }
+        if wide {
+            let units = win32_rt_base.utf8_to_utf16_units(f.face)
+            let n = std.num.min(units.len(), 31u64)
+            for i in 0u64..n {
+                out[28u64 + i * 2u64] = (units[i] & 0xFFu16).to_u8()
+                out[29u64 + i * 2u64] = ((units[i] >> 8u16) & 0xFFu16).to_u8()
+            }
+        } else {
+            let bs = std.bytes.of_str(f.face)
+            let n = std.num.min(bs.len(), 31u64)
+            for i in 0u64..n { out[28u64 + i] = bs[i] }
+        }
+        return .Some(move out)
+    }
+    if state.palettes.get_view(h) is .Some(pal) {
+        let out: Vec<u8> = []
+        push_u16_le(mut out, low_u16(pal.entries.len()))
+        return .Some(move out)
+    }
+    if h == stock_handle(DEFAULT_PALETTE) {
+        let out: Vec<u8> = []
+        push_u16_le(mut out, 20u16)
+        return .Some(move out)
+    }
+    if state.bitmaps.get_view(h) is .Some(bm) {
+        let want_ds = cb >= 104i32 && bm.is_dib
+        let out: Vec<u8> = Vec.with_capacity(if want_ds { 104u64 } else { 32u64 })
+        let pub_stride = if bm.is_dib { dib_stride(bm.width, bm.bpp) ?? bm.stride } else { bm.stride }
+        let exposed = if bm.is_dib && bm.external { bm.guest_ptr } else { 0u64 }
+        push_i32_le(mut out, 0i32)
+        push_i32_le(mut out, bm.width.to_i32())
+        push_i32_le(mut out, bm.height.to_i32())
+        push_i32_le(mut out, pub_stride.to_i32())
+        push_u16_le(mut out, bm.planes)
+        push_u16_le(mut out, bm.bpp)
+        push_u32_le(mut out, 0u32)
+        push_u64_le(mut out, exposed)
+        if want_ds {
+            push_u32_le(mut out, 40u32)
+            push_i32_le(mut out, bm.width.to_i32())
+            push_i32_le(mut out, bm.height.to_i32())
+            push_u16_le(mut out, bm.planes)
+            push_u16_le(mut out, bm.bpp)
+            let comp = if bm.masks.is_some() { BI_BITFIELDS } else { BI_RGB }
+            push_u32_le(mut out, comp)
+            let img_sz = if bm.borrowed_hdc != 0u64 { 0u32 } else { low_u32(bm.stride * bm.height) }
+            push_u32_le(mut out, img_sz)
+            push_u32_le(mut out, 0u32)
+            push_u32_le(mut out, 0u32)
+            push_u32_le(mut out, low_u32(bm.colors.len()))
+            let imp = if bm.borrowed_hdc != 0u64 { low_u32(bm.colors.len()) } else { 0u32 }
+            push_u32_le(mut out, imp)
+            let (mr, mg, mb) = if bm.masks is .Some(ms) { (ms.r, ms.g, ms.b) } else { (0u32, 0u32, 0u32) }
+            push_u32_le(mut out, mr)
+            push_u32_le(mut out, mg)
+            push_u32_le(mut out, mb)
+            push_u32_le(mut out, 0u32)
+            push_u64_le(mut out, bm.section_handle)
+            push_u32_le(mut out, bm.section_offset)
+            push_u32_le(mut out, 0u32)
+        }
+        return .Some(move out)
+    }
+    .None
+}

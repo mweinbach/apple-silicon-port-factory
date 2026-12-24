@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32.rs (adapted from Wine 12.0-rc2,
+// dlls/gdi32/{dc,objects}.c and dlls/win32u/{dc,bitmap,bitblt,region,mapping}.c).
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998, 1999 Huw D M Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared constants, geometry/transform structs, exact signed 128-bit integer
+/// arithmetic (no primitive `i128` in Blood 0.0.21), Win64 ABI argument
+/// readers, and unaligned-safe (`align 1`) `port_guest_mem` helpers for
+/// `win32_gdi32_a`.
+namespace win32_gdi32_a
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const GDI32_DLL: str = "gdi32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`0xFFFF_4000_0400_0000`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0400_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `FnPtr` slots in the default dispatch band (`207` named + `4` ordinal-only).
+pub const EXPORT_COUNT: u64 = 211u64
+/// Number of named `FnPtr` exports (`0..207`).
+pub const NAMED_EXPORT_COUNT: u64 = 207u64
+/// Number of ordinal-only `FnPtr` exports (`207..211`: `#1004`, `#1005`, `#1015`, `#1016`).
+pub const ORDINAL_ONLY_COUNT: u64 = 4u64
+/// Number of `DataPtr` exports (`pfnSelectPalette`, `pfnRealizePalette`).
+pub const DATA_EXPORT_COUNT: u64 = 2u64
+/// Number of `.Forward` exports (`8` WGL + `38` Uniscribe + `46` D3DKMT).
+pub const FORWARD_COUNT: u64 = 92u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from Win64 `HostCall` entry `rsp` to the 5th argument (32-byte shadow area).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Handle tags (exclusive top byte `0xA4`, subdivided by unique 32-bit prefix)
+// ---------------------------------------------------------------------------
+
+pub const GDI32A_TAG_BYTE: u8 = 0xA4u8
+pub const GDI32A_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const GDI32A_DC_TAG: u64 = 0xA444_4300_0000_0000u64
+pub const GDI32A_BITMAP_TAG: u64 = 0xA442_4D00_0000_0000u64
+pub const GDI32A_BRUSH_TAG: u64 = 0xA442_5200_0000_0000u64
+pub const GDI32A_PEN_TAG: u64 = 0xA450_4E00_0000_0000u64
+pub const GDI32A_FONT_TAG: u64 = 0xA446_4E00_0000_0000u64
+pub const GDI32A_REGION_TAG: u64 = 0xA452_4700_0000_0000u64
+pub const GDI32A_PALETTE_TAG: u64 = 0xA450_4C00_0000_0000u64
+pub const GDI32A_CLIENT_TAG: u64 = 0xA443_4C00_0000_0000u64
+
+/// Stock handle base matching `win32_user_gdi_advapi.HGDIOBJ_STOCK_BASE`.
+pub const STOCK_BASE: u64 = 0x0001_0100u64
+pub const WINDOW_DC_DESKTOP_HANDLE: u64 = 0x0001_0000u64
+
+// Stock object indices (`wingdi.h`).
+pub const WHITE_BRUSH: u32 = 0u32
+pub const LTGRAY_BRUSH: u32 = 1u32
+pub const GRAY_BRUSH: u32 = 2u32
+pub const DKGRAY_BRUSH: u32 = 3u32
+pub const BLACK_BRUSH: u32 = 4u32
+pub const NULL_BRUSH: u32 = 5u32
+pub const WHITE_PEN: u32 = 6u32
+pub const BLACK_PEN: u32 = 7u32
+pub const NULL_PEN: u32 = 8u32
+pub const OEM_FIXED_FONT: u32 = 10u32
+pub const ANSI_FIXED_FONT: u32 = 11u32
+pub const ANSI_VAR_FONT: u32 = 12u32
+pub const SYSTEM_FONT: u32 = 13u32
+pub const DEVICE_DEFAULT_FONT: u32 = 14u32
+pub const DEFAULT_PALETTE: u32 = 15u32
+pub const SYSTEM_FIXED_FONT: u32 = 16u32
+pub const DEFAULT_GUI_FONT: u32 = 17u32
+pub const DC_BRUSH: u32 = 18u32
+pub const DC_PEN: u32 = 19u32
+pub const DEFAULT_COLORSPACE: u32 = 20u32
+/// Matches `win32_user_gdi_advapi.HGDIOBJ_DEFAULT_BITMAP` (`STOCK_BASE + 21`).
+pub const DEFAULT_STOCK_BITMAP: u32 = 21u32
+
+// Win32 & NTSTATUS codes.
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const NTSTATUS_SUCCESS: i32 = 0i32
+pub const NTSTATUS_UNSUCCESSFUL: i32 = -1073741823i32 // 0xC000_0001
+pub const NTSTATUS_INVALID_PARAMETER: i32 = -1073741811i32 // 0xC000_000D
+pub const CLR_INVALID: u32 = 0xFFFF_FFFFu32
+pub const RGB_MASK: u32 = 0x00FF_FFFFu32
+
+// DIB compression modes & flags.
+pub const BI_RGB: u32 = 0u32
+pub const BI_RLE8: u32 = 1u32
+pub const BI_RLE4: u32 = 2u32
+pub const BI_BITFIELDS: u32 = 3u32
+pub const CBM_INIT: u32 = 4u32
+pub const DIB_RGB_COLORS: u32 = 0u32
+pub const DIB_PAL_COLORS: u32 = 1u32
+pub const MAX_IMAGE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+// Brush / Pen / Hatch styles.
+pub const BS_SOLID: u32 = 0u32
+pub const BS_NULL: u32 = 1u32
+pub const BS_HATCHED: u32 = 2u32
+pub const BS_PATTERN: u32 = 3u32
+pub const BS_DIBPATTERN: u32 = 5u32
+pub const BS_DIBPATTERNPT: u32 = 6u32
+pub const BS_PATTERN8X8: u32 = 7u32
+
+pub const PS_SOLID: u32 = 0u32
+pub const PS_NULL: u32 = 5u32
+pub const PS_INSIDEFRAME: u32 = 6u32
+pub const PS_USERSTYLE: u32 = 7u32
+pub const PS_ALTERNATE: u32 = 8u32
+pub const PS_GEOMETRIC: u32 = 0x10000u32
+
+pub const HS_HORIZONTAL: u64 = 0u64
+pub const HS_VERTICAL: u64 = 1u64
+pub const HS_FDIAGONAL: u64 = 2u64
+pub const HS_BDIAGONAL: u64 = 3u64
+pub const HS_CROSS: u64 = 4u64
+pub const HS_DIAGCROSS: u64 = 5u64
+pub const FIXED_PITCH: u8 = 1u8
+
+// Blend & stretch modes.
+pub const AC_SRC_OVER: u8 = 0x00u8
+pub const AC_SRC_ALPHA: u8 = 0x01u8
+pub const BLACKONWHITE: i32 = 1i32
+pub const WHITEONBLACK: i32 = 2i32
+pub const COLORONCOLOR: i32 = 3i32
+pub const HALFTONE: i32 = 4i32
+
+// ROP3 codes.
+pub const BLACKNESS: u32 = 0x0000_0042u32
+pub const NOTSRCCOPY: u32 = 0x0033_0008u32
+pub const DSTINVERT: u32 = 0x0055_0009u32
+pub const PATINVERT: u32 = 0x005A_0049u32
+pub const SRCINVERT: u32 = 0x0066_0046u32
+pub const SRCAND: u32 = 0x0088_00C6u32
+pub const DSTCOPY: u32 = 0x00AA_0029u32
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+pub const SRCPAINT: u32 = 0x00EE_0086u32
+pub const PATCOPY: u32 = 0x00F0_0021u32
+pub const WHITENESS: u32 = 0x00FF_0062u32
+
+// GDI object types.
+pub const OBJ_PEN: u32 = 1u32
+pub const OBJ_BRUSH: u32 = 2u32
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_METADC: u32 = 4u32
+pub const OBJ_PAL: u32 = 5u32
+pub const OBJ_FONT: u32 = 6u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_REGION: u32 = 8u32
+pub const OBJ_METAFILE: u32 = 9u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const OBJ_EXTPEN: u32 = 11u32
+pub const OBJ_ENHMETADC: u32 = 12u32
+pub const OBJ_ENHMETAFILE: u32 = 13u32
+pub const OBJ_COLORSPACE: u32 = 14u32
+
+// Region complexity & combine modes.
+pub const RGN_ERROR: i32 = 0i32
+pub const NULLREGION: i32 = 1i32
+pub const SIMPLEREGION: i32 = 2i32
+pub const COMPLEXREGION: i32 = 3i32
+pub const RGN_AND: i32 = 1i32
+pub const RGN_OR: i32 = 2i32
+pub const RGN_XOR: i32 = 3i32
+pub const RGN_DIFF: i32 = 4i32
+pub const RGN_COPY: i32 = 5i32
+pub const MAX_REGION_RECTS: u64 = 1_048_576u64 // 1 << 20
+
+// Graphics mode / world transform / mapping modes.
+pub const GM_COMPATIBLE: i32 = 1i32
+pub const GM_ADVANCED: i32 = 2i32
+pub const MWT_IDENTITY: u32 = 1u32
+pub const MWT_LEFTMULTIPLY: u32 = 2u32
+pub const MWT_RIGHTMULTIPLY: u32 = 3u32
+pub const MWT_SET: u32 = 4u32
+pub const MM_TEXT: i32 = 1i32
+pub const MM_LOMETRIC: i32 = 2i32
+pub const MM_HIMETRIC: i32 = 3i32
+pub const MM_LOENGLISH: i32 = 4i32
+pub const MM_HIENGLISH: i32 = 5i32
+pub const MM_TWIPS: i32 = 6i32
+pub const MM_ISOTROPIC: i32 = 7i32
+pub const MM_ANISOTROPIC: i32 = 8i32
+
+// Bounds rect flags.
+pub const DCB_RESET: u32 = 1u32
+pub const DCB_ACCUMULATE: u32 = 2u32
+pub const DCB_SET: u32 = 3u32
+pub const DCB_ENABLE: u32 = 4u32
+pub const DCB_DISABLE: u32 = 8u32
+
+// Color adjustment flags & palette flags.
+pub const CA_NEGATIVE: u16 = 1u16
+pub const CA_LOG_FILTER: u16 = 2u16
+pub const ILLUMINANT_D65: u16 = 6u16
+pub const PC_RESERVED: u32 = 0x0100_0000u32
+pub const PC_EXPLICIT: u32 = 0x0200_0000u32
+pub const SYSPAL_STATIC: u32 = 1u32
+
+// Arc kinds.
+pub const ARC_KIND_ARC: u8 = 0u8
+pub const ARC_KIND_ARCTO: u8 = 1u8
+pub const ARC_KIND_CHORD: u8 = 2u8
+pub const ARC_KIND_PIE: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Errors and export descriptors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `Gdi32AState.new` / `with_dispatch_band`.
+@derive(Copy, Eq, Show)
+pub enum Gdi32AError {
+    OutOfMemory
+    InvalidBand
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global `DataPtr` export descriptor (`pfnSelectPalette`, `pfnRealizePalette`).
+@derive(Eq, Show)
+pub struct Gdi32ADataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder descriptor (`gdi32.dll!name` -> `target_dll!target_name`).
+@derive(Eq, Show)
+pub struct Gdi32AForward {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument helpers
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer arguments for an inbound `HostCall` (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state (`rsp + 0x20` = 5th arg).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from an explicit pointer to the 5th argument slot.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    let rsp = if stack_args_va >= WIN64_HOST_CALL_STACK_OFFSET {
+        stack_args_va - WIN64_HOST_CALL_STACK_OFFSET
+    } else {
+        0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read zero-based Win64 argument `index` (`4 + k` reads `[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.arg_i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+/// Low 64 bits of Win64 volatile XMM argument registers (`SetMiterLimit` uses `xmm1`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+// ---------------------------------------------------------------------------
+// Basic geometry & affine XFORM
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (16 bytes, `left, top, right, bottom`).
+@derive(Copy, Default, Eq, Show)
+pub struct GdiRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Win32 `POINT` (8 bytes, `x, y`).
+@derive(Copy, Default, Eq, Show)
+pub struct GdiPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Win32 `SIZE` (8 bytes, `cx, cy`).
+@derive(Copy, Default, Eq, Show)
+pub struct GdiSize {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// Win32 `XFORM` (24 bytes, six `f32` scalars).
+@derive(Copy, Default)
+pub struct XForm {
+    pub m11: f32 = 1.0
+    pub m12: f32 = 0.0
+    pub m21: f32 = 0.0
+    pub m22: f32 = 1.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+}
+
+pub fn xform_identity() -> XForm {
+    XForm { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+}
+
+pub fn XForm.is_identity(x: XForm) -> bool {
+    x.m11 == 1.0 && x.m12 == 0.0 && x.m21 == 0.0 && x.m22 == 1.0 && x.dx == 0.0 && x.dy == 0.0
+}
+
+pub fn XForm.is_finite(x: XForm) -> bool {
+    std.f32.is_finite(x.m11)
+        && std.f32.is_finite(x.m12)
+        && std.f32.is_finite(x.m21)
+        && std.f32.is_finite(x.m22)
+        && std.f32.is_finite(x.dx)
+        && std.f32.is_finite(x.dy)
+}
+
+pub fn xform_combine(lhs: XForm, rhs: XForm) -> Option<XForm> {
+    let out = XForm {
+        m11: lhs.m11 * rhs.m11 + lhs.m12 * rhs.m21
+        m12: lhs.m11 * rhs.m12 + lhs.m12 * rhs.m22
+        m21: lhs.m21 * rhs.m11 + lhs.m22 * rhs.m21
+        m22: lhs.m21 * rhs.m12 + lhs.m22 * rhs.m22
+        dx: lhs.dx * rhs.m11 + lhs.dy * rhs.m21 + rhs.dx
+        dy: lhs.dx * rhs.m12 + lhs.dy * rhs.m22 + rhs.dy
+    }
+    if out.is_finite() { .Some(out) } else { .None }
+}
+
+pub fn XForm.invert(x: XForm) -> Option<XForm> {
+    let det = x.m11.to_f64() * x.m22.to_f64() - x.m12.to_f64() * x.m21.to_f64()
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1.0e-12 {
+        return .None
+    }
+    let m11 = x.m22.to_f64() / det
+    let m12 = -(x.m12.to_f64()) / det
+    let m21 = -(x.m21.to_f64()) / det
+    let m22 = x.m11.to_f64() / det
+    let dx = -(x.dx.to_f64()) * m11 - x.dy.to_f64() * m21
+    let dy = -(x.dx.to_f64()) * m12 - x.dy.to_f64() * m22
+    let inv = XForm {
+        m11: m11.to_f32()
+        m12: m12.to_f32()
+        m21: m21.to_f32()
+        m22: m22.to_f32()
+        dx: dx.to_f32()
+        dy: dy.to_f32()
+    }
+    if inv.is_finite() { .Some(inv) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, rounding, wrapping, and color helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn i32_to_u64(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+pub fn u16_to_i16(v: u16) -> i16 {
+    let w = v.to_u32()
+    if w >= 0x8000u32 { (w.cast_signed() - 0x1_0000i32).to_i16() } else { w.cast_signed().to_i16() }
+}
+
+pub fn i16_to_u16(v: i16) -> u16 {
+    let w = v.to_i32()
+    (w.cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+pub fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() - b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn checked_abs_i32(a: i32) -> Option<i32> {
+    if a == std.i32.MIN { .None } else if a < 0i32 { .Some(-a) } else { .Some(a) }
+}
+
+pub fn uabs_i32(a: i32) -> u32 {
+    if a >= 0i32 { a.cast_unsigned() } else { std.u32.wrapping_neg(a.cast_unsigned()) }
+}
+
+pub fn abs_diff_i32(a: i32, b: i32) -> u32 {
+    let d = a.to_i64() - b.to_i64()
+    if d >= 0i64 { d.to_u64().to_u32() } else { (-d).to_u64().to_u32() }
+}
+
+pub fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    clamp_i64_i32(s)
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    clamp_i64_i32(s)
+}
+
+pub fn sat_abs_i32(a: i32) -> i32 {
+    if a == std.i32.MIN { std.i32.MAX } else if a < 0i32 { -a } else { a }
+}
+
+@overflow(wrap)
+pub fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_i32(a: i32, b: i32) -> i32 { a * b }
+
+@overflow(wrap)
+pub fn wrap_neg_i32(a: i32) -> i32 { -a }
+
+@overflow(wrap)
+pub fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+pub fn clamp_i64_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { return std.i32.MIN }
+    if v > 2147483647i64 { return std.i32.MAX }
+    v.to_i32()
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f64_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    v.to_i64().to_u8()
+}
+
+pub fn sat_add_u8(a: u8, b: u32) -> u8 {
+    let s = a.to_u32() + b
+    if s > 255u32 { 255u8 } else { s.to_u8() }
+}
+
+pub fn rem_euclid_i64(a: i64, m: i64) -> i64 {
+    let r = a % m
+    if r < 0i64 { r + m } else { r }
+}
+
+pub fn div_euclid_i64(a: i64, m: i64) -> i64 {
+    let q = a / m
+    let r = a % m
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+pub fn gdi_round(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    let f = std.f64.floor(v + 0.5)
+    if f <= -2147483648.0 { return std.i32.MIN }
+    if f >= 2147483647.0 { return std.i32.MAX }
+    f.to_i64().to_i32()
+}
+
+pub fn gdi_muldiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0i32 { return -1i32 }
+    let aa: i64 = if c < 0i32 { -(a.to_i64()) } else { a.to_i64() }
+    let cc: i64 = if c < 0i32 { -(c.to_i64()) } else { c.to_i64() }
+    let bb: i64 = b.to_i64()
+    let prod = aa * bb
+    let res = if (aa < 0i64 && bb < 0i64) || (aa >= 0i64 && bb >= 0i64) {
+        (prod + cc / 2i64) / cc
+    } else {
+        (prod - cc / 2i64) / cc
+    }
+    clamp_i64_i32(res)
+}
+
+pub fn x_add(base: i32, delta: i64) -> i32 {
+    clamp_i64_i32(base.to_i64() + delta)
+}
+
+pub fn colorref_to_rgba(c: u32) -> [u8; 4] {
+    [(c & 0xFFu32).to_u8(), ((c >> 8u32) & 0xFFu32).to_u8(), ((c >> 16u32) & 0xFFu32).to_u8(), 0xFFu8]
+}
+
+pub fn rgba_to_colorref(rgba: [u8; 4]) -> u32 {
+    rgba[0].to_u32() | (rgba[1].to_u32() << 8u32) | (rgba[2].to_u32() << 16u32)
+}
+
+pub fn rgba_to_u32(rgba: [u8; 4]) -> u32 {
+    rgba[0].to_u32()
+        | (rgba[1].to_u32() << 8u32)
+        | (rgba[2].to_u32() << 16u32)
+        | (rgba[3].to_u32() << 24u32)
+}
+
+pub fn u32_to_rgba(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn div_ceil64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+}
+
+pub fn dib_stride(width: u64, bpp: u16) -> Option<u64> {
+    let bits = checked_mul64(width, bpp.to_u64())?
+    let padded = checked_add64(bits, 31u64)?
+    .Some((padded & (0xFFFF_FFFF_FFFF_FFE0u64)) / 8u64)
+}
+
+pub fn ddb_stride(width: u64, bpp: u16) -> Option<u64> {
+    let bits = checked_mul64(width, bpp.to_u64())?
+    .Some(div_ceil64(bits, 16u64) * 2u64)
+}
+
+pub fn rect_is_empty(r: GdiRect) -> bool {
+    r.left >= r.right || r.top >= r.bottom
+}
+
+pub fn rect_include(r: GdiRect, add: GdiRect) -> GdiRect {
+    if rect_is_empty(add) { return r }
+    if rect_is_empty(r) { return add }
+    GdiRect {
+        left: std.num.min(r.left, add.left)
+        top: std.num.min(r.top, add.top)
+        right: std.num.max(r.right, add.right)
+        bottom: std.num.max(r.bottom, add.bottom)
+    }
+}
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+// ---------------------------------------------------------------------------
+// Exact signed 128-bit integer (two's complement: `hi` upper 64, `lo` lower 64)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+pub struct I128 {
+    pub hi: u64 = 0u64
+    pub lo: u64 = 0u64
+}
+
+pub fn i128_from_i64(v: i64) -> I128 {
+    let lo = v.cast_unsigned()
+    let hi = if v < 0i64 { std.u64.MAX } else { 0u64 }
+    I128 { hi, lo }
+}
+
+pub fn i128_from_u64(v: u64) -> I128 {
+    I128 { hi: 0u64, lo: v }
+}
+
+pub fn i128_is_zero(a: I128) -> bool { a.hi == 0u64 && a.lo == 0u64 }
+pub fn i128_is_neg(a: I128) -> bool { (a.hi >> 63u64) != 0u64 }
+
+@overflow(wrap)
+pub fn i128_add(a: I128, b: I128) -> I128 {
+    let lo = a.lo + b.lo
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    I128 { hi: a.hi + b.hi + carry, lo }
+}
+
+@overflow(wrap)
+pub fn i128_neg(a: I128) -> I128 {
+    let nlo = (a.lo ^ std.u64.MAX) + 1u64
+    let carry = if nlo == 0u64 { 1u64 } else { 0u64 }
+    I128 { hi: (a.hi ^ std.u64.MAX) + carry, lo: nlo }
+}
+
+pub fn i128_sub(a: I128, b: I128) -> I128 {
+    i128_add(a, i128_neg(b))
+}
+
+pub fn i128_abs(a: I128) -> I128 {
+    if i128_is_neg(a) { i128_neg(a) } else { a }
+}
+
+pub fn i128_cmp(a: I128, b: I128) -> i32 {
+    let an = i128_is_neg(a)
+    let bn = i128_is_neg(b)
+    if an && !bn { return -1i32 }
+    if !an && bn { return 1i32 }
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    0i32
+}
+
+pub fn u128_cmp(a: I128, b: I128) -> i32 {
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    0i32
+}
+
+pub fn i128_mul_i64(a: i64, b: i64) -> I128 {
+    let neg = (a < 0i64) != (b < 0i64)
+    let ua = if a < 0i64 { std.u64.wrapping_neg(a.cast_unsigned()) } else { a.cast_unsigned() }
+    let ub = if b < 0i64 { std.u64.wrapping_neg(b.cast_unsigned()) } else { b.cast_unsigned() }
+    let w = std.u64.mul_wide(ua, ub)
+    let r = I128 { hi: w.hi, lo: w.lo }
+    if neg { i128_neg(r) } else { r }
+}
+
+@overflow(wrap)
+pub fn i128_mul(a: I128, b: I128) -> I128 {
+    let neg = i128_is_neg(a) != i128_is_neg(b)
+    let ua = i128_abs(a)
+    let ub = i128_abs(b)
+    let p0 = std.u64.mul_wide(ua.lo, ub.lo)
+    let hi = p0.hi + ua.lo * ub.hi + ua.hi * ub.lo
+    let r = I128 { hi, lo: p0.lo }
+    if neg { i128_neg(r) } else { r }
+}
+
+@overflow(wrap)
+pub fn u128_shl1(a: I128) -> I128 {
+    I128 { hi: (a.hi << 1u64) | (a.lo >> 63u64), lo: a.lo << 1u64 }
+}
+
+/// Unsigned 128-by-128 truncating quotient via restoring binary long division.
+@overflow(wrap)
+pub fn u128_div(n: I128, d: I128) -> I128 {
+    if i128_is_zero(d) || u128_cmp(n, d) < 0i32 { return I128 { hi: 0u64, lo: 0u64 } }
+    if d.hi == 0u64 && n.hi < d.lo {
+        let w = std.u64.Wide { hi: n.hi, lo: n.lo }
+        let (q, _) = std.u64.div_rem_wide(w, d.lo) catch { std.DivByZero | std.Overflow => (0u64, 0u64) }
+        return I128 { hi: 0u64, lo: q }
+    }
+    let q = I128 { hi: 0u64, lo: 0u64 }
+    let r = I128 { hi: 0u64, lo: 0u64 }
+    let bit: u64 = 128u64
+    while bit > 0u64 {
+        bit = bit - 1u64
+        r = u128_shl1(r)
+        let nb = if bit >= 64u64 { (n.hi >> (bit - 64u64)) & 1u64 } else { (n.lo >> bit) & 1u64 }
+        r.lo = r.lo | nb
+        if u128_cmp(r, d) >= 0i32 {
+            r = i128_sub(r, d)
+            if bit >= 64u64 { q.hi = q.hi | (1u64 << (bit - 64u64)) } else { q.lo = q.lo | (1u64 << bit) }
+        }
+    }
+    q
+}
+
+pub fn i128_div_trunc(n: I128, d: I128) -> I128 {
+    let neg = i128_is_neg(n) != i128_is_neg(d)
+    let q = u128_div(i128_abs(n), i128_abs(d))
+    if neg { i128_neg(q) } else { q }
+}
+
+pub fn i128_to_i64(a: I128) -> i64 {
+    a.lo.cast_signed()
+}
+
+pub fn i128_to_i64_clamped(a: I128) -> i64 {
+    if i128_cmp(a, i128_from_i64(std.i64.MIN)) <= 0i32 { return std.i64.MIN }
+    if i128_cmp(a, i128_from_i64(std.i64.MAX)) >= 0i32 { return std.i64.MAX }
+    a.lo.cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe (`align 1`) guest memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn guest_buffer(addr: u64, bytes: u64, write: bool) -> bool needs { Gdi32AHost } {
+    if bytes == 0u64 { return true }
+    if addr == 0u64 { return false }
+    if checked_add64(addr, bytes).is_none() { return false }
+    Gdi32AHost.probe_guest_buffer(addr, bytes, write)
+}
+
+pub fn guest_array(addr: u64, elem_size: u64, count: u64, write: bool) -> bool needs { Gdi32AHost } {
+    if count == 0u64 { return true }
+    let .Some(total) = checked_mul64(elem_size, count) else { return false }
+    guest_buffer(addr, total, write)
+}
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(bits) { .Some(std.f32.from_bits(bits)) } else { .None }
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.to_bits())
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 { return .Some(move out) }
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return true }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn rd_point(addr: u64) -> Option<GdiPoint> needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_i32(addr) else { return .None }
+    let .Some(y) = rd_i32(addr + 4u64) else { return .None }
+    .Some(GdiPoint { x, y })
+}
+
+pub fn wr_point(addr: u64, pt: GdiPoint) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_i32(addr, pt.x) && wr_i32(addr + 4u64, pt.y)
+}
+
+pub fn rd_rect(addr: u64) -> Option<GdiRect> needs { port_guest_mem.GuestMemSys } {
+    let .Some(left) = rd_i32(addr) else { return .None }
+    let .Some(top) = rd_i32(addr + 4u64) else { return .None }
+    let .Some(right) = rd_i32(addr + 8u64) else { return .None }
+    let .Some(bottom) = rd_i32(addr + 12u64) else { return .None }
+    .Some(GdiRect { left, top, right, bottom })
+}
+
+pub fn wr_rect(addr: u64, r: GdiRect) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_i32(addr, r.left)
+        && wr_i32(addr + 4u64, r.top)
+        && wr_i32(addr + 8u64, r.right)
+        && wr_i32(addr + 12u64, r.bottom)
+}
+
+pub fn wr_size(addr: u64, s: GdiSize) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_i32(addr, s.cx) && wr_i32(addr + 4u64, s.cy)
+}
+
+pub fn rd_xform(addr: u64) -> Option<XForm> needs { port_guest_mem.GuestMemSys } {
+    let .Some(m11) = rd_f32(addr) else { return .None }
+    let .Some(m12) = rd_f32(addr + 4u64) else { return .None }
+    let .Some(m21) = rd_f32(addr + 8u64) else { return .None }
+    let .Some(m22) = rd_f32(addr + 12u64) else { return .None }
+    let .Some(dx) = rd_f32(addr + 16u64) else { return .None }
+    let .Some(dy) = rd_f32(addr + 20u64) else { return .None }
+    .Some(XForm { m11, m12, m21, m22, dx, dy })
+}
+
+pub fn wr_xform(addr: u64, x: XForm) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_f32(addr, x.m11)
+        && wr_f32(addr + 4u64, x.m12)
+        && wr_f32(addr + 8u64, x.m21)
+        && wr_f32(addr + 12u64, x.m22)
+        && wr_f32(addr + 16u64, x.dx)
+        && wr_f32(addr + 20u64, x.dy)
+}
+
+pub fn zero_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    move out
+}
+
+pub fn zero_u64s(len: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u64) }
+    move out
+}
+
+pub fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn eq_u32_slices(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.cast_unsigned())
+}
+
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 97u8 && ch <= 122u8 {
+            b.push_byte(ch - 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn cmp_ascii(a: str, b: str) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+/// Format an unsigned 32-bit value as lowercase hex without prefix (e.g. `1a`).
+pub fn fmt_hex_u32(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0u32 { return "0" }
+    let rev: Vec<u8> = []
+    let cur = v
+    while cur > 0u32 {
+        rev.push(digits.byte((cur & 0xFu32).to_u64()))
+        cur = cur >> 4u32
+    }
+    let b = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(rev[i])
+    }
+    b.to_str() catch { std.Malformed { .. } => "0" }
+}

@@ -1,0 +1,1018 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_gdi32_a` covering export/ordinal/forward/data-ptr
+// registration, non-overlap with `win32-user-gdi-advapi`, idempotent
+// lifecycle, regions & clipping, DC transforms & `SetMiterLimit` (`xmm1`),
+// gamma ramps, color adjustment, bounds tracking, batching, DIB/DDB/RLE/
+// D3DKMT, palettes & RW hook cells, brushes/pens/fonts/`EnumObjects`,
+// painting/gradients/shapes/`AngleArc`/`LineDDA`/`ExtFloodFill`, blitting &
+// `GdiDrawStream`, and local/legacy/retail/DWM compatibility.
+
+namespace win32_gdi32_a
+
+priv fn alloc_zero(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    let _ = (try port_guest_mem.zero(va, bytes)).is_ok()
+    va
+}
+
+priv fn free_page(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok()
+    }
+}
+
+priv fn make_dc_bm32(mut st: Gdi32AState, w: u32, h: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let dc = create_internal_compatible_dc(mut st, 0u64)
+    assert dc != 0u64
+    assert is_owned_handle(dc)
+    let bm = create_internal_bitmap(mut st, w.cast_signed(), h.cast_signed(), 1u32, 32u32, 0u64)
+    assert bm != 0u64
+    assert is_owned_handle(bm)
+    let old = select_internal_object(mut st, dc, bm)
+    assert old == stock_handle(DEFAULT_STOCK_BITMAP)
+    (dc, bm)
+}
+
+priv fn destroy_dc_bm(mut st: Gdi32AState, dc: u64, bm: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let _ = select_internal_object(mut st, dc, stock_handle(DEFAULT_STOCK_BITMAP))
+    assert delete_internal_object(mut st, bm) == WIN32_TRUE
+    assert delete_internal_dc(mut st, dc) == WIN32_TRUE
+}
+
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = wr_u8(va + i, s.byte(i))
+    }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn wr_wstr_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = wr_u16(va + i * 2u64, s.byte(i).to_u16())
+    }
+    let _ = wr_u16(va + s.len() * 2u64, 0u16)
+}
+
+priv fn wr_bmi32(va: u64, w: i32, h: i32, bpp: u16, comp: u32, size_img: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, 40u32)
+    let _ = wr_i32(va + 4u64, w)
+    let _ = wr_i32(va + 8u64, h)
+    let _ = wr_u16(va + 12u64, 1u16)
+    let _ = wr_u16(va + 14u64, bpp)
+    let _ = wr_u32(va + 16u64, comp)
+    let _ = wr_u32(va + 20u64, size_img)
+    let _ = wr_u32(va + 24u64, 0u32)
+    let _ = wr_u32(va + 28u64, 0u32)
+    let _ = wr_u32(va + 32u64, 0u32)
+    let _ = wr_u32(va + 36u64, 0u32)
+}
+
+/// Configurable test host backed by guest memory cells (zero `mut` borrow capture in `layer`).
+@derive(Copy)
+priv struct ProbeHostCfg {
+    pub log_va: u64
+    pub global_va: u64
+    pub global_len: u64
+    pub dwm_enabled: bool
+    pub dwm_collide_once: bool
+    pub mirror_width: i32
+    pub icm_on: bool
+    pub digest_va: u64
+}
+
+priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_guest_buffer(va: u64, bytes: u64, _write: bool) -> bool {
+        bytes == 0u64 || (va != 0u64 && checked_add64(va, bytes).is_some())
+    }
+    fn is_valid_callback(fn_va: u64) -> bool { fn_va != 0u64 }
+    fn call_guest_callback(fn_va: u64, a0: u64, a1: u64, a2: u64, _a3: u64) -> Option<u64> {
+        if cfg.log_va == 0u64 { return .Some(1u64) }
+        let cnt = rd_u64(cfg.log_va) ?? 0u64
+        let slot = cfg.log_va + 8u64 + cnt * 32u64
+        if cnt < 64u64 {
+            let _ = wr_u64(slot, fn_va)
+            let _ = wr_u64(slot + 8u64, a0)
+            let _ = wr_u64(slot + 16u64, a1)
+            let _ = wr_u64(slot + 24u64, a2)
+            let _ = wr_u64(cfg.log_va, cnt + 1u64)
+        }
+        .Some(0xA444_1234u64)
+    }
+    fn current_process_id() -> u32 { 44u32 }
+    fn external_object_type(_handle: u64) -> u32 { 0u32 }
+    fn external_dc_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 }
+    fn external_dc_is_outer(_hdc: u64) -> bool { false }
+    fn external_bitmap_info(_hbm: u64) -> Option<ExternalBitmapInfo> { .None }
+    fn external_bitmap_read(_hbm: u64) -> Option<Vec<u8>> { .None }
+    fn external_bitmap_write(_hbm: u64, _bits: [u8]) -> bool { false }
+    fn external_brush_info(_hbr: u64) -> Option<HostBrushInfo> { .None }
+    fn external_pen_info(_hpen: u64) -> Option<HostPenInfo> { .None }
+    fn external_font_info(_hfont: u64) -> Option<HostFontInfo> { .None }
+    fn forget_dc_pixel_format(_hdc: u64) {}
+    fn display_metrics(source: Option<u32>) -> HostDisplayMetrics {
+        if source is .Some(s) && s != 0u32 { return HostDisplayMetrics { exists: false } }
+        HostDisplayMetrics { width: 1024i32, height: 768i32, width_mm: 271i32, height_mm: 203i32 }
+    }
+    fn display_source_by_name(name: Option<str>) -> Option<u32> {
+        match name {
+            .None => .Some(0u32)
+            .Some(n) => if n == "DISPLAY" || n == "\\\\.\\DISPLAY1" { .Some(0u32) } else { .None }
+        }
+    }
+    fn display_topology_digest() -> u64 {
+        if cfg.digest_va == 0u64 { return 1u64 }
+        rd_u64(cfg.digest_va) ?? 1u64
+    }
+    fn window_rect(hwnd: u64) -> Option<GdiRect> {
+        if hwnd == 0x5555u64 && cfg.mirror_width > 0i32 {
+            .Some(GdiRect { left: 0i32, top: 0i32, right: cfg.mirror_width, bottom: 50i32 })
+        } else { .None }
+    }
+    fn client_rect(_hwnd: u64) -> Option<GdiRect> { .None }
+    fn client_origin_screen(_hwnd: u64) -> Option<GdiPoint> { .None }
+    fn window_shape_rects(_hwnd: u64) -> Option<Vec<GdiRect>> { .None }
+    fn window_from_dc(_hdc: u64) -> u64 { 0u64 }
+    fn invalidate_rect(_hwnd: u64, _rect: Option<GdiRect>, _erase: bool) -> bool { false }
+    fn window_display_source(_hwnd: u64) -> Option<u32> { .None }
+    fn global_lock_info(hmem: u64) -> Option<(u64, u64)> {
+        if hmem == 0x7777u64 && cfg.global_va != 0u64 { .Some((cfg.global_va, cfg.global_len)) } else { .None }
+    }
+    fn global_unlock(_hmem: u64) {}
+    fn create_printer_dc(_d: str, _dev: str, _o: str, _dm: u64, _w: bool, _i: bool) -> u64 { 0u64 }
+    fn font_get_metrics_w(_hdc: u64, _hfont: u64, _out: u64) -> i32 { -1i32 }
+    fn font_get_text_extent(_hdc: u64, _hfont: u64, _t: u64, _c: i32, _w: bool, _o: u64) -> i32 { -1i32 }
+    fn font_text_out(_hdc: u64, _x: i32, _y: i32, _t: u64, _c: i32, _w: bool) -> i32 { -1i32 }
+    fn font_add_mem_resource(_fv: u64, _sz: u32, _r: u64, _n: u64) -> u64 { 0u64 }
+    fn font_remove_mem_resource(_h: u64) -> bool { false }
+    fn font_set_eudc_enabled(_enable: bool) -> bool { true }
+    fn font_release(_hfont: u64) {}
+    fn path_is_recording(_hdc: u64) -> bool { false }
+    fn path_move_to(_hdc: u64, _x: i32, _y: i32) {}
+    fn path_record_box(_hdc: u64, _r: GdiRect, _hc: bool, _cw: i32, _ch: i32) -> bool { false }
+    fn path_record_arc(_hdc: u64, _r: GdiRect, _s: GdiPoint, _e: GdiPoint, _cw: bool, _k: u8) -> bool { false }
+    fn path_record_figures(_hdc: u64, _xy: [i32], _c: [u32], _cl: bool, _fc: bool, _bz: bool) -> bool { false }
+    fn path_stroke_region(_h: u64, _w: i32, _s: u32, _m: f32, _d: [f64], _xy: [i32], _c: [u32], _cl: [u8], _cp: GdiRect) -> Option<Vec<GdiRect>> { .None }
+    fn meta_kind(_hdc: u64) -> u32 { 0u32 }
+    fn meta_record_attr(_hdc: u64, _tag: u32, _words: [u32]) -> bool { false }
+    fn meta_start_page(_hdc: u64) -> bool { false }
+    fn meta_select_palette(_hdc: u64, _hpal: u64, _entries: [u32]) -> bool { false }
+    fn meta_select_dc_color(_hdc: u64, _idx: u32, _c: u32) -> bool { false }
+    fn meta_record_clip(_hdc: u64, _rects: [GdiRect], _mode: i32) -> bool { false }
+    fn meta_record_words(_hdc: u64, _tag: u32, _words: [u32], _b: GdiRect, _sb: bool) -> bool { false }
+    fn meta_record_shape(_hdc: u64, _tag: u32, _coords: [i32]) -> bool { false }
+    fn meta_record_figures(_hdc: u64, _xy: [i32], _c: [u32], _cl: bool, _fc: bool, _bz: bool) -> bool { false }
+    fn meta_record_gradient(_hdc: u64, _v: [u8], _m: [u8], _pc: u32, _mode: u32) -> bool { false }
+    fn meta_record_pat_blt(_hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false }
+    fn meta_record_bitmap(_d: u64, _s: u64, _k: u32, _dx: i32, _dy: i32, _dw: i32, _dh: i32, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _r: u32) -> bool { false }
+    fn icm_enabled(_hdc: u64) -> bool { cfg.icm_on }
+    fn icm_translate_color(_hdc: u64, color: u32) -> u32 {
+        if cfg.icm_on { (color ^ 0x00FF_FFFFu32) & RGB_MASK } else { color & RGB_MASK }
+    }
+    fn icm_correct_palette(_hdc: u64, _hpal: u64, entries: [u32], first: u32, count: u32) -> Option<Vec<u32>> {
+        if !cfg.icm_on { return .None }
+        let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for i in first.to_u64()..(first + count).to_u64() {
+            let v = entries[i]
+            out.push((v & 0xFF00_0000u32) | ((v ^ 0x00FF_FFFFu32) & RGB_MASK))
+        }
+        .Some(move out)
+    }
+    fn adapter_population_digest() -> (u64, u64) {
+        if cfg.digest_va == 0u64 { return (0u64, 0u64) }
+        (rd_u64(cfg.digest_va + 8u64) ?? 0u64, 0u64)
+    }
+    fn display_change_digest() -> u64 {
+        if cfg.digest_va == 0u64 { return 1u64 }
+        rd_u64(cfg.digest_va + 16u64) ?? 1u64
+    }
+    fn monitor_set_digest() -> u64 {
+        if cfg.digest_va == 0u64 { return 1u64 }
+        rd_u64(cfg.digest_va + 24u64) ?? 1u64
+    }
+    fn dwm_composition_enabled() -> bool { cfg.dwm_enabled }
+    fn dwm_ensure_composed_event(name: str, _initial_signaled: bool) -> i32 {
+        if !cfg.dwm_enabled { return -1i32 }
+        if cfg.dwm_collide_once && name == "DwmComposedEvent_1" { return 0i32 }
+        1i32
+    }
+    fn dwm_signal_composed_event(_name: str) {
+        if cfg.digest_va != 0u64 {
+            let c = rd_u64(cfg.digest_va + 32u64) ?? 0u64
+            let _ = wr_u64(cfg.digest_va + 32u64, c + 1u64)
+        }
+    }
+    fn kmt_gamma_for_source(_source: u32) -> Option<Vec<u16>> { .None }
+    fn d3dkmt_open_adapter_from_gdi_display_name(_desc_va: u64) -> i32 { NTSTATUS_UNSUCCESSFUL }
+}
+
+priv fn default_probe_cfg() -> ProbeHostCfg {
+    ProbeHostCfg {
+        log_va: 0u64, global_va: 0u64, global_len: 0u64,
+        dwm_enabled: false, dwm_collide_once: false, mirror_width: 0i32,
+        icm_on: false, digest_va: 0u64,
+    }
+}
+
+test "registration contract matches 305 exports without overlap" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_0400_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 211u64
+        assert NAMED_EXPORT_COUNT == 207u64
+        assert ORDINAL_ONLY_COUNT == 4u64
+        assert DATA_EXPORT_COUNT == 2u64
+        assert FORWARD_COUNT == 92u64
+        assert DISPATCH_END == DISPATCH_BASE + 211u64 * 16u64
+
+        let st = Gdi32AState.new()?
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
+
+        let total = register_exports_with_state(st, mut reg)?
+        assert total == 305u64
+        assert reg.builtin_count() == 305u64
+
+        // Strict ASCII ordering & round-trip for all 207 named FnPtr exports.
+        for i in 0u64..NAMED_EXPORT_COUNT {
+            let id = low_u32(i)
+            let .Some(name) = export_name_by_id(id) else { assert false }
+            if i > 0u64 {
+                assert cmp_ascii(EXPORT_NAMES[i - 1u64], name) < 0i32
+            }
+            assert export_id_by_name(name) == .Some(id)
+            let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+            assert is_dispatch_va(va)
+            assert !is_dispatch_va(va + 1u64)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+            let tgt = reg.resolve_name(GDI32_DLL, name)?
+            assert tgt == .FnPtr(va)
+            assert export_uses_xmm(id) == (i == EXP_SET_MITER_LIMIT)
+        }
+        assert export_name_by_id(211u32).is_none()
+        assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+        assert !is_dispatch_va(DISPATCH_END)
+
+        // 4 ordinal-only exports: registered strictly by .Ordinal, never as "#N".
+        let ords: [(u16, u64, str); 4] = [
+            (1004u16, 207u64, "#1004")
+            (1005u16, 208u64, "#1005")
+            (1015u16, 209u64, "#1015")
+            (1016u16, 210u64, "#1016")
+        ]
+        for o in ords {
+            let id = low_u32(o.1)
+            assert is_ordinal_only(id)
+            assert ordinal_for_id(id) == .Some(o.0)
+            assert export_id_by_ordinal(o.0) == .Some(id)
+            assert export_id_by_name(o.2).is_none()
+            assert !reg.contains_direct(GDI32_DLL, .Name(o.2.clone()))
+            assert reg.resolve_ordinal(GDI32_DLL, o.0)? == .FnPtr(DISPATCH_BASE + o.1 * 16u64)
+        }
+
+        // 2 writable DataPtr exports initialized to SelectPalette / RealizePalette VAs.
+        let dexps = data_exports(st)
+        assert dexps.len() == 2u64
+        let sel_va = DISPATCH_BASE + EXP_SELECT_PALETTE * 16u64
+        let real_va = DISPATCH_BASE + EXP_REALIZE_PALETTE * 16u64
+        assert reg.resolve_name(GDI32_DLL, "pfnSelectPalette")? == .DataPtr(st.data_page)
+        assert reg.resolve_name(GDI32_DLL, "pfnRealizePalette")? == .DataPtr(st.data_page + 8u64)
+        assert rd_u64(st.data_page) == .Some(sel_va)
+        assert rd_u64(st.data_page + 8u64) == .Some(real_va)
+
+        // 92 forwards (8 WGL + 38 usp10 + 46 win32u).
+        let fwds = forward_exports()
+        assert fwds.len() == 92u64
+        let n_wgl: u64 = 0u64
+        let n_usp: u64 = 0u64
+        let n_w32u: u64 = 0u64
+        for f in fwds {
+            assert reg.contains_direct(GDI32_DLL, .Name(f.name.clone()))
+            if f.target_dll == "opengl32.dll" { n_wgl += 1u64 }
+            else if f.target_dll == "usp10.dll" { n_usp += 1u64 }
+            else if f.target_dll == "win32u.dll" { n_w32u += 1u64 }
+        }
+        assert n_wgl == 8u64
+        assert n_usp == 38u64
+        assert n_w32u == 46u64
+        reg.register_export("opengl32.dll", .Name("wglSwapBuffers"), .FnPtr(0x1234_0000u64))
+        let res_sb = reg.resolve_detailed(GDI32_DLL, .Name("SwapBuffers"))?
+        assert res_sb.hops == 1u64
+        assert res_sb.target == .FnPtr(0x1234_0000u64)
+
+        // Zero overlap with the 22 exports owned by win32-user-gdi-advapi.
+        let uga: [str; 22] = [
+            "BitBlt", "CreateBitmap", "CreateCompatibleBitmap", "CreateCompatibleDC",
+            "CreateDIBSection", "CreateFontA", "CreateFontIndirectA", "CreatePen",
+            "CreateSolidBrush", "DeleteDC", "DeleteObject", "GetBitmapBits",
+            "GetCurrentObject", "GetDeviceCaps", "GetObjectA", "GetObjectW",
+            "GetStockObject", "GetTextExtentPoint32W", "PatBlt", "SelectObject",
+            "SetDIBitsToDevice", "StretchDIBits"
+        ]
+        for u in uga {
+            assert !reg.contains_direct(GDI32_DLL, .Name(u.clone()))
+            assert export_id_by_name(u).is_none()
+        }
+
+        // Out-of-band & post-destroy dispatch return .None; destroy is idempotent.
+        assert dispatch_va(mut st, DISPATCH_BASE - 16u64, Win64Args.default()).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args.default()).is_none()
+        st.destroy()
+        st.destroy()
+        assert st.destroyed
+        assert data_exports(st).len() == 0u64
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+test "region operations clipping and mirror rgn work" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = default_probe_cfg()
+        cfg.mirror_width = 100i32
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let r1 = gdi_create_rect_rgn(mut st, 0i32, 0i32, 20i32, 20i32)
+            let r2 = gdi_create_rect_rgn(mut st, 10i32, 10i32, 30i32, 30i32)
+            let dst = gdi_create_rect_rgn(mut st, 0i32, 0i32, 0i32, 0i32)
+            assert gdi_combine_rgn(mut st, dst, r1, r2, RGN_AND) == SIMPLEREGION
+            assert gdi_get_rgn_box(mut st, dst, pg + 1u64) == SIMPLEREGION
+            assert rd_rect(pg + 1u64) == .Some(GdiRect { left: 10i32, top: 10i32, right: 20i32, bottom: 20i32 })
+            assert gdi_pt_in_region(mut st, dst, 15i32, 15i32) == WIN32_TRUE
+            assert gdi_pt_in_region(mut st, dst, 5i32, 5i32) == WIN32_FALSE
+            assert gdi_combine_rgn(mut st, dst, r1, r2, RGN_XOR) == COMPLEXREGION
+            assert gdi_offset_rgn(mut st, r1, 5i32, 5i32) == SIMPLEREGION
+            assert gdi_set_rect_rgn(mut st, r2, 5i32, 5i32, 25i32, 25i32) == WIN32_TRUE
+            assert gdi_equal_rgn(mut st, r1, r2) == WIN32_TRUE
+
+            let needed = gdi_get_region_data(mut st, r1, 0u32, 0u64)
+            assert needed == 48u32
+            assert gdi_get_region_data(mut st, r1, needed, pg + 64u64) == 48u32
+            let _ = wr_xform(pg + 256u64, XForm { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 2.0, dy: 3.0 })
+            let ext = gdi_ext_create_region(mut st, pg + 256u64, needed, pg + 64u64)
+            assert ext != 0u64
+            assert gdi_get_rgn_box(mut st, ext, pg) == SIMPLEREGION
+            assert rd_rect(pg) == .Some(GdiRect { left: 7i32, top: 8i32, right: 27i32, bottom: 28i32 })
+
+            // MirrorRgn flips horizontally against window width 100.
+            assert gdi_mirror_rgn(mut st, 0x5555u64, r1) == WIN32_TRUE
+            assert gdi_get_rgn_box(mut st, r1, pg) == SIMPLEREGION
+            assert rd_rect(pg) == .Some(GdiRect { left: 75i32, top: 5i32, right: 95i32, bottom: 25i32 })
+
+            // Polygon & elliptic & round-rect regions.
+            let _ = wr_point(pg + 512u64, GdiPoint { x: 0i32, y: 0i32 })
+            let _ = wr_point(pg + 520u64, GdiPoint { x: 10i32, y: 0i32 })
+            let _ = wr_point(pg + 528u64, GdiPoint { x: 0i32, y: 10i32 })
+            let pr = gdi_create_polygon_rgn(mut st, pg + 512u64, 3i32, 1i32)
+            assert pr != 0u64
+            assert gdi_pt_in_region(mut st, pr, 2i32, 2i32) == WIN32_TRUE
+            assert gdi_pt_in_region(mut st, pr, 9i32, 9i32) == WIN32_FALSE
+            let er = gdi_create_elliptic_rgn(mut st, 0i32, 0i32, 20i32, 20i32)
+            let rr = gdi_create_round_rect_rgn(mut st, 0i32, 0i32, 20i32, 20i32, 6i32, 6i32)
+            assert er != 0u64 && rr != 0u64
+
+            // DC clipping, SaveDC/RestoreDC, MetaRgn, GetRandomRgn, PtVisible/RectVisible.
+            let (dc, bm) = make_dc_bm32(mut st, 50i32.cast_unsigned(), 50i32.cast_unsigned())
+            let saved = gdi_save_dc(mut st, dc)
+            assert saved == 1i32
+            assert gdi_intersect_clip_rect(mut st, dc, 5i32, 5i32, 25i32, 25i32) == SIMPLEREGION
+            assert gdi_exclude_clip_rect(mut st, dc, 10i32, 10i32, 20i32, 20i32) == COMPLEXREGION
+            assert gdi_pt_visible(mut st, dc, 6i32, 6i32) == WIN32_TRUE
+            assert gdi_pt_visible(mut st, dc, 15i32, 15i32) == WIN32_FALSE
+            let _ = wr_rect(pg + 600u64, GdiRect { left: 11i32, top: 11i32, right: 19i32, bottom: 19i32 })
+            assert gdi_rect_visible(mut st, dc, pg + 600u64) == WIN32_FALSE
+            assert gdi_offset_clip_rgn(mut st, dc, 2i32, 3i32) == COMPLEXREGION
+            assert gdi_get_clip_box(mut st, dc, pg) == COMPLEXREGION
+            assert rd_rect(pg) == .Some(GdiRect { left: 7i32, top: 8i32, right: 27i32, bottom: 28i32 })
+            assert gdi_set_meta_rgn(mut st, dc) == COMPLEXREGION
+            assert gdi_get_random_rgn(mut st, dc, dst, 2i32) == 1i32
+            assert gdi_restore_dc(mut st, dc, -1i32) == WIN32_TRUE
+            assert gdi_pt_visible(mut st, dc, 15i32, 15i32) == WIN32_TRUE
+
+            destroy_dc_bm(mut st, dc, bm)
+            let _ = delete_internal_object(mut st, r1)
+            let _ = delete_internal_object(mut st, r2)
+            let _ = delete_internal_object(mut st, dst)
+            let _ = delete_internal_object(mut st, ext)
+            let _ = delete_internal_object(mut st, pr)
+            let _ = delete_internal_object(mut st, er)
+            let _ = delete_internal_object(mut st, rr)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+    }
+}
+
+test "dc transforms rtl layout and set miter limit xmm1" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Gdi32AHost.Unavailable } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (dc, bm) = make_dc_bm32(mut st, 100u32, 80u32)
+
+            wr_cstr(pg, "DISPLAY")
+            let ddc = gdi_create_dc_a(mut st, pg, 0u64, 0u64, 0u64)
+            assert ddc != 0u64
+            wr_wstr_ascii(pg + 64u64, "DISPLAY")
+            let ic = gdi_create_ic_w(mut st, pg + 64u64, 0u64, 0u64, 0u64)
+            assert ic != 0u64
+            assert gdi_set_pixel(mut st, ic, 0i32, 0i32, 0xFFu32) == CLR_INVALID
+
+            // SetMiterLimit reads f32 from xmm1 low 32 bits, not rdx.
+            let .Some(ml_id) = export_id_by_name("SetMiterLimit") else { assert false }
+            let ml_va = DISPATCH_BASE + ml_id.to_u64() * 16u64
+            let f35_bits: u32 = 0x4060_0000u32 // 3.5f32
+            let f10_bits: u32 = 0x4120_0000u32 // 10.0f32
+            let args = Win64Args.from_host_call(dc, 0u64, pg + 128u64, 0u64, 0u64)
+            let xmm = Win64XmmArgs.new(0u64, f35_bits.to_u64(), 0u64, 0u64)
+            assert dispatch_va_xmm_with_host(mut st, ml_va, args, xmm) == .Some(1u64)
+            assert rd_u32(pg + 128u64) == .Some(f10_bits)
+            assert gdi_get_miter_limit(mut st, dc, pg + 132u64) == WIN32_TRUE
+            assert rd_u32(pg + 132u64) == .Some(f35_bits)
+            // Reject < 1.0 and NaN.
+            assert gdi_set_miter_limit(mut st, dc, 0x3F00_0000u32, 0u64) == WIN32_FALSE
+            assert gdi_set_miter_limit(mut st, dc, 0x7FC0_0000u32, 0u64) == WIN32_FALSE
+
+            // Mapping modes & LPtoDP / DPtoLP.
+            assert gdi_get_graphics_mode(mut st, dc) == GM_COMPATIBLE
+            assert gdi_set_graphics_mode(mut st, dc, GM_ADVANCED) == GM_COMPATIBLE
+            let _ = wr_xform(pg + 200u64, XForm { m11: 2.0, m12: 0.0, m21: 0.0, m22: 3.0, dx: 5.0, dy: 7.0 })
+            assert gdi_set_world_transform(mut st, dc, pg + 200u64) == WIN32_TRUE
+            let _ = wr_point(pg + 240u64, GdiPoint { x: 4i32, y: 6i32 })
+            assert gdi_lp_to_dp(mut st, dc, pg + 240u64, 1i32) == WIN32_TRUE
+            assert rd_point(pg + 240u64) == .Some(GdiPoint { x: 13i32, y: 25i32 })
+            assert gdi_dp_to_lp(mut st, dc, pg + 240u64, 1i32) == WIN32_TRUE
+            assert rd_point(pg + 240u64) == .Some(GdiPoint { x: 4i32, y: 6i32 })
+
+            assert gdi_set_map_mode(mut st, dc, MM_ANISOTROPIC) == MM_TEXT
+            assert gdi_set_viewport_ext_ex(mut st, dc, 2i32, 2i32, 0u64) == WIN32_TRUE
+            assert gdi_scale_viewport_ext_ex(mut st, dc, 3i32, 2i32, 1i32, 1i32, pg + 248u64) == WIN32_TRUE
+            assert gdi_set_layout(mut st, dc, 1u32) == 0u32
+            assert gdi_get_layout(mut st, dc) == 1u32
+            assert gdi_set_bk_color(mut st, dc, 0x0011_2233u32) == 0x00FF_FFFFu32
+            assert gdi_get_bk_color(mut st, dc) == 0x0011_2233u32
+            assert gdi_set_text_color(mut st, dc, 0x0044_5566u32) == 0u32
+            assert gdi_set_bk_mode(mut st, dc, 1i32) == 2i32
+            assert gdi_set_stretch_blt_mode(mut st, dc, HALFTONE) == BLACKONWHITE
+            assert gdi_set_dc_brush_color(mut st, dc, 0x00AA_BBCCu32) == 0x00FF_FFFFu32
+            assert gdi_set_dc_pen_color(mut st, dc, 0x0001_0203u32) == 0u32
+            assert gdi_set_arc_direction(mut st, dc, 2i32) == 1i32
+            assert gdi_set_rop2(mut st, dc, 7i32) == 13i32
+            assert gdi_set_poly_fill_mode(mut st, dc, 2i32) == 1i32
+            assert gdi_set_text_align(mut st, dc, 6u32) == 0u32
+            assert gdi_set_mapper_flags(mut st, dc, 1u32) == 0u32
+            assert gdi_set_rel_abs(mut st, dc, 2i32) == 1i32
+            assert gdi_set_virtual_resolution(mut st, dc, 640u32, 480u32, 160u32, 120u32) == WIN32_TRUE
+
+            destroy_dc_bm(mut st, dc, bm)
+            assert delete_internal_dc(mut st, ddc) == WIN32_TRUE
+            assert delete_internal_dc(mut st, ic) == WIN32_TRUE
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+    }
+}
+
+test "gamma ramp color adjustment bounds rect and batching" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Gdi32AHost.Unavailable } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (dc, bm) = make_dc_bm32(mut st, 32u32, 32u32)
+
+            // Gamma ramp default identity & monotonic check.
+            assert gdi_get_device_gamma_ramp(mut st, dc, pg) == WIN32_TRUE
+            assert rd_u16(pg) == .Some(0u16)
+            assert rd_u16(pg + 2u64) == .Some(256u16)
+            // Make a steep dip -> rejected.
+            for i in 0u64..768u64 { let _ = wr_u16(pg + i * 2u64, 0u16) }
+            let _ = wr_u16(pg + 20u64, 0xFFFFu16)
+            assert gdi_set_device_gamma_ramp(mut st, dc, pg) == WIN32_FALSE
+            // Identity ramp scaled slightly -> accepted.
+            for c in 0u64..3u64 {
+                for i in 0u64..256u64 {
+                    let v = low_u16((i * 256u64 * 9u64) / 10u64)
+                    let _ = wr_u16(pg + (c * 256u64 + i) * 2u64, v)
+                }
+            }
+            assert gdi_set_device_gamma_ramp(mut st, dc, pg) == WIN32_TRUE
+
+            // ColorAdjustment validation & round-trip.
+            let ca_va = pg + 2048u64
+            assert gdi_get_color_adjustment(mut st, dc, ca_va) == WIN32_TRUE
+            assert rd_u16(ca_va) == .Some(24u16)
+            let _ = wr_u16(ca_va + 2u64, CA_NEGATIVE)
+            assert gdi_set_color_adjustment(mut st, dc, ca_va) == WIN32_TRUE
+            let _ = wr_u16(ca_va, 16u16)
+            assert gdi_set_color_adjustment(mut st, dc, ca_va) == WIN32_FALSE
+
+            // BoundsRect shared across SaveDC/RestoreDC + LineTo terminal point.
+            assert gdi_save_dc(mut st, dc) == 1i32
+            assert gdi_set_bounds_rect(mut st, dc, 0u64, DCB_RESET | DCB_ENABLE) == (DCB_DISABLE | DCB_RESET)
+            assert gdi_move_to_ex(mut st, dc, 4i32, 5i32, 0u64) == WIN32_TRUE
+            assert gdi_line_to(mut st, dc, 10i32, 12i32) == WIN32_TRUE
+            assert gdi_restore_dc(mut st, dc, -1i32) == WIN32_TRUE
+            assert gdi_get_bounds_rect(mut st, dc, pg + 3001u64, DCB_RESET) == DCB_SET
+            assert rd_rect(pg + 3001u64) == .Some(GdiRect { left: 4i32, top: 5i32, right: 11i32, bottom: 13i32 })
+            assert gdi_get_bounds_rect(mut st, dc, pg + 3001u64, 0u32) == DCB_RESET
+
+            // SetPixelV batching & flush.
+            assert gdi_get_batch_limit(mut st) == 1u32
+            assert gdi_set_batch_limit(mut st, 4u32) == 1u32
+            assert gdi_set_pixel_v(mut st, dc, 1i32, 1i32, 0x0012_3456u32) == WIN32_TRUE
+            assert gdi_set_pixel_v(mut st, dc, 2i32, 2i32, 0x0065_4321u32) == WIN32_TRUE
+            assert st.batch_pixels.len() == 2u64
+            assert gdi_flush(mut st) == WIN32_TRUE
+            assert st.batch_pixels.len() == 0u64
+            assert gdi_get_pixel(mut st, dc, 1i32, 1i32) == 0x0012_3456u32
+            assert gdi_get_pixel(mut st, dc, 2i32, 2i32) == 0x0065_4321u32
+
+            destroy_dc_bm(mut st, dc, bm)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+    }
+}
+
+test "bitmaps dibs rle8 bitfields and d3dkmt memory dc" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Gdi32AHost.Unavailable } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(8192u64)
+            let dc = create_internal_compatible_dc(mut st, 0u64)
+            let bm = gdi_create_discardable_bitmap(mut st, dc, 4i32, 2i32)
+            assert bm != 0u64
+            assert gdi_set_bitmap_dimension_ex(mut st, bm, 12i32, 34i32, 0u64) == WIN32_TRUE
+            assert gdi_get_bitmap_dimension_ex(mut st, bm, pg) == WIN32_TRUE
+            assert rd_i32(pg) == .Some(12i32)
+            assert rd_i32(pg + 4u64) == .Some(34i32)
+
+            // CreateBitmapIndirect with 4x2 32bpp bits.
+            let bits_va = pg + 1024u64
+            let _ = wr_u32(bits_va, 0xFF00_00FFu32) // BGRA -> red
+            let _ = wr_u32(bits_va + 4u64, 0xFF00_FF00u32) // green
+            let bmp_hdr = pg + 256u64
+            let _ = wr_i32(bmp_hdr, 0i32)
+            let _ = wr_i32(bmp_hdr + 4u64, 2i32)
+            let _ = wr_i32(bmp_hdr + 8u64, 1i32)
+            let _ = wr_i32(bmp_hdr + 12u64, 8i32)
+            let _ = wr_u16(bmp_hdr + 16u64, 1u16)
+            let _ = wr_u16(bmp_hdr + 18u64, 32u16)
+            let _ = wr_u64(bmp_hdr + 24u64, bits_va)
+            let b32 = gdi_create_bitmap_indirect(mut st, bmp_hdr)
+            assert b32 != 0u64
+            let _ = select_internal_object(mut st, dc, b32)
+            assert gdi_get_pixel(mut st, dc, 0i32, 0i32) == 0x00FF_0000u32
+            assert gdi_get_pixel(mut st, dc, 1i32, 0i32) == 0x0000_FF00u32
+
+            // GetDIBits query + readback.
+            let bmi_va = pg + 2048u64
+            wr_bmi32(bmi_va, 0i32, 0i32, 0u16, BI_RGB, 0u32)
+            assert gdi_get_dibits(mut st, dc, b32, 0u32, 1u32, 0u64, bmi_va, DIB_RGB_COLORS) != 0i32
+            assert rd_i32(bmi_va + 4u64) == .Some(2i32)
+            wr_bmi32(bmi_va, 2i32, -1i32, 32u16, BI_RGB, 0u32)
+            let out_va = pg + 2560u64
+            assert gdi_get_dibits(mut st, dc, b32, 0u32, 1u32, out_va, bmi_va, DIB_RGB_COLORS) == 1i32
+            assert rd_u32(out_va) == .Some(0xFF00_00FFu32)
+
+            // SetDIBits BI_RLE8 with delta skip (leaves pixel 0 untouched).
+            let rle_bmi = pg + 3072u64
+            wr_bmi32(rle_bmi, 2i32, 1i32, 8u16, BI_RLE8, 8u32)
+            let _ = wr_u32(rle_bmi + 32u64, 2u32) // biClrUsed
+            let _ = wr_u32(rle_bmi + 40u64, 0x0000_0000u32) // idx 0 black
+            let _ = wr_u32(rle_bmi + 44u64, 0x00FF_0000u32) // idx 1 BGR = blue (COLORREF 0x00FF0000)
+            let rle_bits = pg + 3584u64
+            let _ = wr_bytes(rle_bits, [0u8, 2u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8])
+            assert gdi_set_dibits(mut st, dc, b32, 0u32, 1u32, rle_bits, rle_bmi, DIB_RGB_COLORS) == 1i32
+            assert gdi_get_pixel(mut st, dc, 0i32, 0i32) == 0x00FF_0000u32 // unchanged!
+
+            // SetBitmapBits.
+            let _ = wr_u32(bits_va, 0xFF11_2233u32)
+            assert gdi_set_bitmap_bits(mut st, b32, 8u32, bits_va) == 8i32
+
+            // CreateDIBitmap with BI_BITFIELDS RGB565.
+            let bf_bmi = pg + 4096u64
+            wr_bmi32(bf_bmi, 1i32, -1i32, 16u16, BI_BITFIELDS, 4u32)
+            let _ = wr_u32(bf_bmi + 40u64, 0xF800u32)
+            let _ = wr_u32(bf_bmi + 44u64, 0x07E0u32)
+            let _ = wr_u32(bf_bmi + 48u64, 0x001Fu32)
+            let _ = wr_u16(pg + 4608u64, 0xF800u16) // pure red
+            let b16 = gdi_create_dibitmap(mut st, dc, bf_bmi, CBM_INIT, pg + 4608u64, bf_bmi, DIB_RGB_COLORS)
+            assert b16 != 0u64
+
+            // D3DKMTCreateDCFromMemory & DestroyDCFromMemory (A8R8G8B8 = 21).
+            let kmt_bits = pg + 5120u64
+            let kmt_desc = pg + 5632u64
+            let _ = wr_u64(kmt_desc, kmt_bits) // pMemory
+            let _ = wr_u32(kmt_desc + 8u64, 21u32) // Format D3DDDIFMT_A8R8G8B8
+            let _ = wr_u32(kmt_desc + 12u64, 2u32) // Width
+            let _ = wr_u32(kmt_desc + 16u64, 2u32) // Height
+            let _ = wr_u32(kmt_desc + 20u64, 8u32) // Pitch
+            let _ = wr_u64(kmt_desc + 24u64, dc) // hDeviceDc
+            assert gdi_d3dkmt_create_dc_from_memory(mut st, kmt_desc) == NTSTATUS_SUCCESS
+            let kmt_dc = rd_u64(kmt_desc + 40u64) ?? 0u64
+            let kmt_bm = rd_u64(kmt_desc + 48u64) ?? 0u64
+            assert kmt_dc != 0u64 && kmt_bm != 0u64
+            assert delete_internal_dc(mut st, kmt_dc) == WIN32_FALSE
+            assert gdi_set_pixel(mut st, kmt_dc, 0i32, 0i32, 0x0033_2211u32) == 0x0033_2211u32
+            assert (rd_u32(kmt_bits) ?? 0u32) != 0u32
+            let ddesc = pg + 5800u64
+            let _ = wr_u64(ddesc, kmt_dc)
+            let _ = wr_u64(ddesc + 8u64, kmt_bm)
+            assert gdi_d3dkmt_destroy_dc_from_memory(mut st, ddesc) == NTSTATUS_SUCCESS
+            assert gdi_d3dkmt_open_adapter_from_gdi_display_name(0u64) == NTSTATUS_UNSUCCESSFUL
+
+            let _ = select_internal_object(mut st, dc, stock_handle(DEFAULT_STOCK_BITMAP))
+            let _ = delete_internal_object(mut st, bm)
+            let _ = delete_internal_object(mut st, b32)
+            let _ = delete_internal_object(mut st, b16)
+            let _ = delete_internal_dc(mut st, dc)
+            free_page(pg, 8192u64)
+            st.destroy()
+        }
+    }
+}
+
+test "palettes rw hook cells and reentrancy guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let log_va = alloc_zero(4096u64)
+        let cfg = default_probe_cfg()
+        cfg.log_va = log_va
+        cfg.icm_on = true
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (dc, bm) = make_dc_bm32(mut st, 8u32, 8u32)
+
+            // Build LOGPALETTE with 2 entries (second PC_RESERVED).
+            let _ = wr_u16(pg, 0x0300u16)
+            let _ = wr_u16(pg + 2u64, 2u16)
+            let _ = wr_u32(pg + 4u64, 0x0010_2030u32)
+            let _ = wr_u32(pg + 8u64, PC_RESERVED | 0x0040_5060u32)
+            let pal = gdi_create_palette(mut st, pg)
+            assert pal != 0u64
+            let ht = gdi_create_halftone_palette(mut st, dc)
+            assert ht != 0u64
+            assert gdi_get_palette_entries(mut st, ht, 0u32, 0u32, 0u64) == 256u32
+            assert gdi_get_system_palette_entries(dc, 0u32, 2u32, pg + 256u64) == 0u32
+            assert rd_u32(pg + 256u64) == .Some(0u32)
+            assert rd_u32(pg + 260u64) == .Some(0x0000_0080u32)
+
+            assert gdi_select_palette(mut st, dc, pal, 0i32) == stock_handle(DEFAULT_PALETTE)
+            assert gdi_realize_palette(mut st, dc) == 0u32
+            assert palette_mapped_copy(st, pal).is_some()
+            assert gdi_unrealize_object(mut st, pal) == WIN32_TRUE
+            assert gdi_get_nearest_palette_index(mut st, pal, 0x0040_5061u32) == 1u32
+
+            // AnimatePalette updates only PC_RESERVED slot 1.
+            let _ = wr_u32(pg + 64u64, 0x00AA_BBCCu32)
+            let _ = wr_u32(pg + 68u64, 0x0001_0203u32)
+            assert gdi_animate_palette(mut st, pal, 0u32, 2u32, pg + 64u64) == WIN32_TRUE
+            assert gdi_get_palette_entries(mut st, pal, 0u32, 2u32, pg + 128u64) == 2u32
+            assert (rd_u32(pg + 128u64) ?? 0u32) == 0x0010_2030u32
+            assert ((rd_u32(pg + 132u64) ?? 0u32) & RGB_MASK) == 0x0001_0203u32
+
+            assert gdi_resize_palette(mut st, pal, 4u32) == WIN32_TRUE
+            assert gdi_get_palette_entries(mut st, pal, 0u32, 0u32, 0u64) == 4u32
+            assert gdi_color_correct_palette(mut st, dc, pal, 0u32, 1u32) == WIN32_TRUE
+
+            // Patch pfnSelectPalette cell -> invokes guest callback; initialize_palette_exports preserves patch.
+            let hook_va: u64 = 0x0000_7FF7_CAFE_BABEu64
+            let _ = wr_u64(st.data_page, hook_va)
+            initialize_palette_exports(mut st, 0x1111_0000u64, 0x2222_0000u64)
+            assert rd_u64(st.data_page) == .Some(hook_va)
+            assert rd_u64(st.data_page + 8u64) == .Some(0x2222_0000u64)
+            let hooked_ret = gdi_select_palette(mut st, dc, stock_handle(DEFAULT_PALETTE), 1i32)
+            assert hooked_ret == 0xA444_1234u64
+            assert rd_u64(log_va) == .Some(1u64)
+
+            // Re-entrancy guard skips hook when already active on current thread.
+            st.palette_hook_active.insert(current_tid(), 1u8)
+            let prev = gdi_select_palette(mut st, dc, stock_handle(DEFAULT_PALETTE), 0i32)
+            assert prev == pal
+            let _ = st.palette_hook_active.remove(current_tid())
+
+            destroy_dc_bm(mut st, dc, bm)
+            let _ = delete_internal_object(mut st, pal)
+            let _ = delete_internal_object(mut st, ht)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+        free_page(log_va, 4096u64)
+    }
+}
+
+test "brushes pens enum objects fonts and fail closed text" {
+    provide { port_guest_mem.GuestMemSys } {
+        let log_va = alloc_zero(4096u64)
+        let cfg = default_probe_cfg()
+        cfg.log_va = log_va
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (dc, bm) = make_dc_bm32(mut st, 16u32, 16u32)
+
+            let hb = gdi_create_hatch_brush(mut st, 0i32, 0x00FF_0000u32)
+            assert hb != 0u64
+            assert gdi_get_object_type(mut st, hb) == OBJ_BRUSH
+            assert gdi_get_object_type(mut st, stock_handle(WHITE_BRUSH)) == OBJ_BRUSH
+            assert gdi_get_object_type(mut st, stock_handle(BLACK_PEN)) == OBJ_PEN
+            assert gdi_get_object_type(mut st, stock_handle(DEFAULT_PALETTE)) == OBJ_PAL
+            assert gdi_get_object_type(mut st, stock_handle(DEFAULT_STOCK_BITMAP)) == OBJ_BITMAP
+
+            let _ = wr_u32(pg, BS_SOLID)
+            let _ = wr_u32(pg + 4u64, 0x0000_FF00u32)
+            let _ = wr_u64(pg + 8u64, 0u64)
+            let ep = gdi_ext_create_pen(mut st, PS_GEOMETRIC | PS_USERSTYLE, 3u32, pg, 2u32, pg + 32u64)
+            // Dash array of zeros is invalid; provide positive dashes.
+            assert ep == 0u64
+            let _ = wr_u32(pg + 32u64, 4u32)
+            let _ = wr_u32(pg + 36u64, 2u32)
+            let ep2 = gdi_ext_create_pen(mut st, PS_GEOMETRIC | PS_USERSTYLE, 3u32, pg, 2u32, pg + 32u64)
+            assert ep2 != 0u64
+            assert gdi_get_object_type(mut st, ep2) == OBJ_EXTPEN
+            assert get_object_bytes(st, ep2, 0i32, true, false).is_some()
+
+            // EnumObjects invokes callback with scratch LOGBRUSH.
+            assert gdi_enum_objects(mut st, dc, OBJ_BRUSH.cast_signed(), 0x8000u64, 99u64) != 0i32
+            assert (rd_u64(log_va) ?? 0u64) >= 1u64
+
+            // CreateFontW with all 14 arguments via dispatch_va_with_host.
+            wr_wstr_ascii(pg + 1024u64, "Consolas")
+            let stk = pg + 2048u64
+            let _ = wr_u64(stk + 0u64, 700u64) // weight (arg 4)
+            let _ = wr_u64(stk + 8u64, 1u64) // italic (arg 5)
+            let _ = wr_u64(stk + 16u64, 0u64) // underline (arg 6)
+            let _ = wr_u64(stk + 24u64, 0u64) // strike (arg 7)
+            let _ = wr_u64(stk + 32u64, 0u64) // charset (arg 8)
+            let _ = wr_u64(stk + 40u64, 0u64) // out_prec (arg 9)
+            let _ = wr_u64(stk + 48u64, 0u64) // clip_prec (arg 10)
+            let _ = wr_u64(stk + 56u64, 0u64) // quality (arg 11)
+            let _ = wr_u64(stk + 64u64, 1u64) // pitch (arg 12)
+            let _ = wr_u64(stk + 72u64, pg + 1024u64) // face (arg 13)
+            let .Some(cf_id) = export_id_by_name("CreateFontW") else { assert false }
+            let f_args = Win64Args.from_regs(i32_to_u64(-20i32), 0u64, 0u64, 0u64, stk)
+            let .Some(hf) = dispatch_va_with_host(mut st, DISPATCH_BASE + cf_id.to_u64() * 16u64, f_args) else { assert false }
+            assert hf != 0u64
+            assert gdi_get_object_type(mut st, hf) == OBJ_FONT
+            let .Some(fi) = get_font_info(st, hf) else { assert false }
+            assert fi.weight == 700i32 && fi.italic == 1u8 && fi.face == "Consolas"
+
+            let _ = select_internal_object(mut st, dc, hf)
+            assert gdi_get_text_metrics_w(mut st, dc, pg + 512u64) == WIN32_TRUE
+            assert gdi_get_text_metrics_a(mut st, dc, pg + 640u64) == WIN32_TRUE
+            wr_cstr(pg + 768u64, "Hello")
+            assert gdi_get_text_extent_point_a(mut st, dc, pg + 768u64, 5i32, pg + 800u64) == WIN32_TRUE
+            assert (rd_i32(pg + 800u64) ?? 0i32) > 0i32
+            assert gdi_get_char_dimensions(mut st, dc, 0u64, pg + 808u64) > 0i32
+
+            // Fail-closed under unavailable font host hooks.
+            assert gdi_text_out_a(mut st, dc, 0i32, 0i32, pg + 768u64, 5i32) == WIN32_FALSE
+            assert gdi_text_out_w(mut st, dc, 0i32, 0i32, pg + 1024u64, 4i32) == WIN32_FALSE
+            assert gdi_add_font_mem_resource_ex(pg, 16u32, 0u64, pg + 816u64) == 0u64
+            assert gdi_remove_font_mem_resource_ex(0x1234u64) == WIN32_FALSE
+
+            destroy_dc_bm(mut st, dc, bm)
+            let _ = delete_internal_object(mut st, hb)
+            let _ = delete_internal_object(mut st, ep2)
+            let _ = delete_internal_object(mut st, hf)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+        free_page(log_va, 4096u64)
+    }
+}
+
+test "painting gradients shapes linedda floodfill and anglearc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let log_va = alloc_zero(4096u64)
+        let cfg = default_probe_cfg()
+        cfg.log_va = log_va
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (dc, bm) = make_dc_bm32(mut st, 32u32, 32u32)
+
+            // LineDDA tie-break test.
+            assert gdi_line_dda(10i32, 20i32, 13i32, 26i32, 0x4000u64, 7u64) == WIN32_TRUE
+            assert rd_u64(log_va) == .Some(6u64)
+            assert rd_u64(log_va + 8u64 + 8u64) == .Some(10u64)
+            assert rd_u64(log_va + 8u64 + 16u64) == .Some(20u64)
+            assert rd_u64(log_va + 8u64 + 32u64 + 8u64) == .Some(10u64)
+            assert rd_u64(log_va + 8u64 + 32u64 + 16u64) == .Some(21u64)
+            assert rd_u64(log_va + 8u64 + 5u64 * 32u64 + 8u64) == .Some(12u64)
+            assert rd_u64(log_va + 8u64 + 5u64 * 32u64 + 16u64) == .Some(25u64)
+            assert gdi_line_dda(0i32, 0i32, 5i32, 5i32, 0u64, 0u64) == WIN32_FALSE
+
+            // Rectangle, InvertRgn, FrameRgn, FloodFill.
+            let _ = select_internal_object(mut st, dc, stock_handle(WHITE_BRUSH))
+            assert gdi_rectangle(mut st, dc, 2i32, 2i32, 12i32, 12i32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dc, 2i32, 2i32) == 0u32 // black pen border
+            assert gdi_get_pixel(mut st, dc, 5i32, 5i32) == 0x00FF_FFFFu32 // white interior
+            let rgn = gdi_create_rect_rgn(mut st, 4i32, 4i32, 8i32, 8i32)
+            assert gdi_invert_rgn(mut st, dc, rgn) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dc, 5i32, 5i32) == 0u32
+            assert gdi_frame_rgn(mut st, dc, rgn, stock_handle(WHITE_BRUSH), 1i32, 1i32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dc, 4i32, 4i32) == 0x00FF_FFFFu32
+            assert gdi_get_pixel(mut st, dc, 5i32, 5i32) == 0u32
+            let _ = select_internal_object(mut st, dc, stock_handle(DC_BRUSH))
+            let _ = gdi_set_dc_brush_color(mut st, dc, 0x0000_00FFu32)
+            assert gdi_ext_flood_fill(mut st, dc, 5i32, 5i32, 0u32, 1u32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dc, 5i32, 5i32) == 0x0000_00FFu32
+
+            // GdiGradientFill horizontal rect + out-of-range mesh validation.
+            let _ = wr_i32(pg, 0i32)
+            let _ = wr_i32(pg + 4u64, 20i32)
+            let _ = wr_u16(pg + 8u64, 0u16)
+            let _ = wr_u16(pg + 10u64, 0u16)
+            let _ = wr_u16(pg + 12u64, 0u16)
+            let _ = wr_u16(pg + 14u64, 0xFF00u16)
+            let _ = wr_i32(pg + 16u64, 16i32)
+            let _ = wr_i32(pg + 20u64, 24i32)
+            let _ = wr_u16(pg + 24u64, 0xFF00u16)
+            let _ = wr_u16(pg + 26u64, 0u16)
+            let _ = wr_u16(pg + 28u64, 0u16)
+            let _ = wr_u16(pg + 30u64, 0xFF00u16)
+            let _ = wr_u32(pg + 64u64, 0u32)
+            let _ = wr_u32(pg + 68u64, 9u32) // invalid index
+            assert gdi_gradient_fill(mut st, dc, pg, 2u32, pg + 64u64, 1u32, 0u32) == WIN32_FALSE
+            let _ = wr_u32(pg + 68u64, 1u32)
+            assert gdi_gradient_fill(mut st, dc, pg, 2u32, pg + 64u64, 1u32, 0u32) == WIN32_TRUE
+            assert (gdi_get_pixel(mut st, dc, 8i32, 21i32) & 0xFFu32) > 100u32
+
+            // Ellipse, RoundRect, Arc, ArcTo, Chord, Pie, PolyBezier, and AngleArc stack f32 args.
+            assert gdi_ellipse(mut st, dc, 14i32, 2i32, 28i32, 16i32) == WIN32_TRUE
+            assert gdi_round_rect(mut st, dc, 14i32, 18i32, 28i32, 30i32, 6i32, 6i32) == WIN32_TRUE
+            assert gdi_arc(mut st, dc, 0i32, 0i32, 10i32, 10i32, 10i32, 5i32, 5i32, 0i32) == WIN32_TRUE
+            assert gdi_arc_to(mut st, dc, 0i32, 0i32, 10i32, 10i32, 10i32, 5i32, 5i32, 0i32) == WIN32_TRUE
+            assert gdi_chord(mut st, dc, 0i32, 0i32, 10i32, 10i32, 10i32, 5i32, 5i32, 0i32) == WIN32_TRUE
+            assert gdi_pie(mut st, dc, 0i32, 0i32, 10i32, 10i32, 10i32, 5i32, 5i32, 0i32) == WIN32_TRUE
+            let stk = pg + 512u64
+            let _ = wr_u64(stk, 0x0000_0000u64) // start = 0.0f32
+            let _ = wr_u64(stk + 8u64, 0x42B4_0000u64) // sweep = 90.0f32
+            let aa_args = Win64Args.from_regs(dc, 16u64, 16u64, 5u64, stk)
+            assert dispatch_va_with_host(mut st, DISPATCH_BASE + EXP_ANGLE_ARC * 16u64, aa_args) == .Some(1u64)
+            let _ = wr_u64(stk, 0x7FC0_0000u64) // NaN
+            assert dispatch_va_with_host(mut st, DISPATCH_BASE + EXP_ANGLE_ARC * 16u64, aa_args) == .Some(0u64)
+
+            destroy_dc_bm(mut st, dc, bm)
+            let _ = delete_internal_object(mut st, rgn)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+        free_page(log_va, 4096u64)
+    }
+}
+
+test "blitting stretch transparent alpha mask plg and draw stream" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Gdi32AHost.Unavailable } {
+            let st = Gdi32AState.new()?
+            let pg = alloc_zero(4096u64)
+            let (src, sbm) = make_dc_bm32(mut st, 4u32, 4u32)
+            let (dst, dbm) = make_dc_bm32(mut st, 12u32, 12u32)
+
+            let _ = gdi_set_pixel(mut st, src, 0i32, 0i32, 0x0000_00FFu32) // red
+            let _ = gdi_set_pixel(mut st, src, 1i32, 0i32, 0x0000_FF00u32) // green (key)
+            // StretchBlt HALFTONE with CA_NEGATIVE.
+            let _ = gdi_set_stretch_blt_mode(mut st, dst, HALFTONE)
+            assert gdi_get_color_adjustment(mut st, dst, pg) == WIN32_TRUE
+            let _ = wr_u16(pg + 2u64, CA_NEGATIVE)
+            assert gdi_set_color_adjustment(mut st, dst, pg) == WIN32_TRUE
+            assert gdi_stretch_blt(mut st, dst, 0i32, 0i32, 2i32, 1i32, src, 0i32, 0i32, 1i32, 1i32, SRCCOPY) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 0i32, 0i32) == 0x00FF_FF00u32
+
+            // GdiTransparentBlt skips green key, rejects negative extents.
+            assert gdi_transparent_blt(mut st, dst, 0i32, 2i32, -1i32, 1i32, src, 0i32, 0i32, 1i32, 1i32, 0u32) == WIN32_FALSE
+            let _ = gdi_set_pixel(mut st, dst, 1i32, 2i32, 0x00AA_AAAAu32)
+            assert gdi_transparent_blt(mut st, dst, 0i32, 2i32, 2i32, 1i32, src, 0i32, 0i32, 2i32, 1i32, 0x0000_FF00u32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 0i32, 2i32) == 0x0000_00FFu32
+            assert gdi_get_pixel(mut st, dst, 1i32, 2i32) == 0x00AA_AAAAu32
+
+            // GdiAlphaBlend rejects overlapping same-bitmap rect; blends SCA=128 otherwise.
+            assert gdi_alpha_blend(mut st, src, 1i32, 0i32, 2i32, 1i32, src, 0i32, 0i32, 2i32, 1i32, 0x0080_0000u32) == WIN32_FALSE
+            let _ = gdi_set_pixel(mut st, dst, 0i32, 4i32, 0x0000_0000u32)
+            assert gdi_alpha_blend(mut st, dst, 0i32, 4i32, 1i32, 1i32, src, 0i32, 0i32, 1i32, 1i32, 0x0080_0000u32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 0i32, 4i32) == 0x0000_0080u32
+
+            // MaskBlt overlap-safe with 1bpp mask (0x58 = 0101_1000, offset 1 -> 1,0,1,1).
+            let _ = wr_bytes(pg + 128u64, [0x58u8, 0u8])
+            let mask = create_internal_bitmap(mut st, 6i32, 1i32, 1u32, 1u32, pg + 128u64)
+            for i in 0i32..8i32 { let _ = gdi_set_pixel(mut st, dst, i, 6i32, (i + 1i32).cast_unsigned()) }
+            assert gdi_mask_blt(mut st, dst, 2i32, 6i32, 4i32, 1i32, dst, 0i32, 6i32, mask, 1i32, 0i32, 0xAACC_0020u32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 2i32, 6i32) == 1u32
+            assert gdi_get_pixel(mut st, dst, 3i32, 6i32) == 4u32
+            assert gdi_get_pixel(mut st, dst, 4i32, 6i32) == 3u32
+            assert gdi_get_pixel(mut st, dst, 5i32, 6i32) == 4u32
+            // Non-1bpp mask rejected.
+            assert gdi_mask_blt(mut st, dst, 0i32, 6i32, 2i32, 1i32, dst, 0i32, 6i32, dbm, 0i32, 0i32, 0xAACC_0020u32) == WIN32_FALSE
+
+            // PlgBlt with unaligned POINT[3] and degenerate rejection.
+            let pts = pg + 257u64
+            let _ = wr_point(pts, GdiPoint { x: 0i32, y: 8i32 })
+            let _ = wr_point(pts + 8u64, GdiPoint { x: 2i32, y: 8i32 })
+            let _ = wr_point(pts + 16u64, GdiPoint { x: 0i32, y: 10i32 })
+            assert gdi_plg_blt(mut st, dst, pts, src, 0i32, 0i32, 1i32, 1i32, 0u64, 0i32, 0i32) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 0i32, 8i32) == 0x0000_00FFu32
+            let _ = wr_point(pts + 16u64, GdiPoint { x: 2i32, y: 8i32 }) // collinear
+            assert gdi_plg_blt(mut st, dst, pts, src, 0i32, 0i32, 1i32, 1i32, 0u64, 0i32, 0i32) == WIN32_FALSE
+
+            // GdiDrawStream unaligned +1 112-byte command (TILE | KEY).
+            let _ = gdi_set_pixel(mut st, src, 2i32, 0i32, 0x00FF_0000u32)
+            let _ = gdi_set_pixel(mut st, src, 3i32, 0i32, 0x00FF_FFFFu32)
+            let cmd = pg + 513u64
+            let _ = wr_u32(cmd, 0x4472_7753u32) // signature
+            let _ = wr_u64(cmd + 8u64, dst) // dc
+            let _ = wr_rect(cmd + 16u64, GdiRect { left: 0i32, top: 10i32, right: 7i32, bottom: 11i32 }) // dst
+            let _ = wr_u32(cmd + 32u64, 1u32) // version
+            let _ = wr_u64(cmd + 40u64, sbm) // image
+            let _ = wr_u32(cmd + 48u64, 9u32) // operation
+            let _ = wr_rect(cmd + 68u64, GdiRect { left: 0i32, top: 0i32, right: 4i32, bottom: 1i32 }) // src
+            let _ = wr_u32(cmd + 84u64, 10u32) // TILE | KEY
+            let _ = wr_u32(cmd + 88u64, 1u32) // left margin
+            let _ = wr_u32(cmd + 92u64, 1u32) // right margin
+            let _ = wr_u32(cmd + 104u64, 0x0000_FF00u32) // key = green
+            assert gdi_draw_stream(mut st, dst, 111u32, cmd) == WIN32_FALSE
+            assert gdi_draw_stream(mut st, dst, 112u32, cmd) == WIN32_TRUE
+            assert gdi_get_pixel(mut st, dst, 0i32, 10i32) == 0x0000_00FFu32
+            assert gdi_get_pixel(mut st, dst, 1i32, 10i32) == 0u32
+            assert gdi_get_pixel(mut st, dst, 2i32, 10i32) == 0x00FF_0000u32
+            assert gdi_get_pixel(mut st, dst, 3i32, 10i32) == 0u32
+            assert gdi_get_pixel(mut st, dst, 4i32, 10i32) == 0x00FF_0000u32
+            assert gdi_get_pixel(mut st, dst, 6i32, 10i32) == 0x00FF_FFFFu32
+            let _ = wr_u32(cmd + 88u64, 5u32) // invalid margin
+            assert gdi_draw_stream(mut st, dst, 112u32, cmd) == WIN32_FALSE
+
+            destroy_dc_bm(mut st, src, sbm)
+            destroy_dc_bm(mut st, dst, dbm)
+            let _ = delete_internal_object(mut st, mask)
+            free_page(pg, 4096u64)
+            st.destroy()
+        }
+    }
+}
+
+test "local legacy retail ordinals and dwm composition id" {
+    provide { port_guest_mem.GuestMemSys } {
+        let dig_va = alloc_zero(4096u64)
+        let _ = wr_u64(dig_va, 10u64)
+        let _ = wr_u64(dig_va + 8u64, 20u64)
+        let _ = wr_u64(dig_va + 16u64, 30u64)
+        let _ = wr_u64(dig_va + 24u64, 40u64)
+
+        // Default unavailable: #1005 returns 0.
+        provide { Gdi32AHost.Unavailable } {
+            let st0 = Gdi32AState.new()?
+            assert gdi_ord_1005_dwm_composition_id(mut st0) == 0u32
+            st0.destroy()
+        }
+
+        let cfg = default_probe_cfg()
+        cfg.dwm_enabled = true
+        cfg.dwm_collide_once = true
+        cfg.digest_va = dig_va
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let dc = create_internal_compatible_dc(mut st, 0u64)
+            set_last_error(7331u32)
+            assert dispatch_by_name_with_host(mut st, "GdiConvertDC", Win64Args.from_host_call(0xDEADu64, 0u64, 0u64, 0u64, 0u64), Win64XmmArgs.default()) == .Some(0xDEADu64)
+            assert dispatch_by_name_with_host(mut st, "SelectBrushLocal", Win64Args.from_host_call(1u64, 2u64, 0u64, 0u64, 0u64), Win64XmmArgs.default()) == .Some(2u64)
+            assert gdi_clean_cache_dc(mut st, dc) == WIN32_TRUE
+            assert gdi_convert_and_check_dc(mut st, dc) == dc
+            assert gdi_release_local_dc(mut st, 999u64) == WIN32_TRUE
+            assert gdi_set_attrs(mut st, 999u64) == WIN32_TRUE
+            gdi_set_server_attr(mut st, 999u64, 1u32)
+            assert gdi_fix_brush_org_ex(dc, 1i32, 2i32, 0u64) == WIN32_FALSE
+            gdi_set_object_owner(mut st, 0xBADu64, 0u64)
+            assert get_last_error() == 7331u32
+
+            assert gdi_dll_initialize(mut st, 0u64, 1u32, 0u64) == WIN32_TRUE
+            assert gdi_dll_initialize(mut st, 0u64, 9u32, 0u64) == WIN32_FALSE
+            assert gdi_enable_eudc(mut st, 1i32) == WIN32_TRUE
+            assert st.eudc_enabled
+            assert gdi_initialize_language_pack(0u32) == 0u32
+            assert get_last_error() == ERR_NOT_SUPPORTED
+
+            set_last_error(42u32)
+            let g0 = gdi_entry_13(mut st)
+            assert g0 == 1u32
+            let _ = wr_u64(dig_va, 11u64)
+            assert gdi_entry_13(mut st) == 2u32
+            assert gdi_ord_1004_adapter_uniqueness(mut st) == 1u32
+            assert gdi_ord_1015_display_change_uniqueness(mut st) == 1u32
+            assert gdi_ord_1016_monitor_uniqueness(mut st) == 1u32
+            // #1005 collides on id 1 and allocates id 2; on_composed_frame signals.
+            assert gdi_ord_1005_dwm_composition_id(mut st) == 2u32
+            assert get_last_error() == 42u32
+            on_composed_frame(mut st)
+            assert rd_u64(dig_va + 32u64) == .Some(1u64)
+
+            assert delete_internal_dc(mut st, dc) == WIN32_TRUE
+            st.destroy()
+        }
+        free_page(dig_va, 4096u64)
+    }
+}

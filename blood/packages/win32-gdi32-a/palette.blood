@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/palette.rs and
+// gdi32/palette/exports.rs (adapted from Wine 12.0-rc2 dlls/gdi32/{dc,objects}.c
+// and dlls/win32u/{palette,dib,gdiobj,dibdrv/objects}.c).
+// Copyright 1993-1994 Alexandre Julliard, 1996 Alex Korobka,
+// 2011 Huw Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Logical palettes, indexed DIB color tables, halftone palette, re-entrancy-safe
+/// `pfnSelectPalette`/`pfnRealizePalette` writable cell hook dispatch, and all
+/// 19 palette `gdi32.dll` exports.
+namespace win32_gdi32_a
+
+pub const STOCK_PALETTE: [u32; 20] = [
+    0x000000u32, 0x000080u32, 0x008000u32, 0x008080u32,
+    0x800000u32, 0x800080u32, 0x808000u32, 0xC0C0C0u32,
+    0xC0DCC0u32, 0xF0CAA6u32, 0xF0FBFFu32, 0xA4A0A0u32,
+    0x808080u32, 0x0000FFu32, 0x00FF00u32, 0x00FFFFu32,
+    0xFF0000u32, 0xFF00FFu32, 0xFFFF00u32, 0xFFFFFFu32,
+]
+
+pub fn halftone_color(index: u64) -> u32 {
+    if index < 10u64 { return STOCK_PALETTE[index] }
+    if index >= 246u64 && index <= 255u64 { return STOCK_PALETTE[index - 236u64] }
+    let i = index.to_u32()
+    ((i & 7u32) << 5u32) | ((i & 56u32) << 10u32) | ((i & 192u32) << 16u32)
+}
+
+pub fn default_color_table(bpp: u16) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if bpp == 1u16 {
+        out.push(0u32)
+        out.push(RGB_MASK)
+    } else if bpp == 4u16 {
+        let tbl: [u32; 16] = [
+            0x000000u32, 0x000080u32, 0x008000u32, 0x008080u32,
+            0x800000u32, 0x800080u32, 0x808000u32, 0x808080u32,
+            0xC0C0C0u32, 0x0000FFu32, 0x00FF00u32, 0x00FFFFu32,
+            0xFF0000u32, 0xFF00FFu32, 0xFFFF00u32, 0xFFFFFFu32,
+        ]
+        for i in 0u64..16u64 { out.push(tbl[i]) }
+    } else if bpp == 8u16 {
+        for i in 0u64..256u64 { out.push(halftone_color(i)) }
+    }
+    move out
+}
+
+priv fn insert_palette(mut state: Gdi32AState, move entries: Vec<u32>) -> u64 {
+    let h = alloc_handle(mut state, GDI32A_PALETTE_TAG)
+    state.palettes.insert(h, LogicalPalette { entries: move entries, has_mapped: false, mapped: [] })
+    h
+}
+
+pub fn palette_entries_copy(state: Gdi32AState, hpal: u64) -> Option<Vec<u32>> {
+    if hpal == stock_handle(DEFAULT_PALETTE) {
+        let out: Vec<u32> = Vec.with_capacity(20u64)
+        for i in 0u64..20u64 { out.push(STOCK_PALETTE[i]) }
+        return .Some(move out)
+    }
+    let .Some(pal) = state.palettes.get_view(hpal) else { return .None }
+    .Some(clone_u32_vec(pal.entries.view_of()))
+}
+
+pub fn palette_mapped_copy(state: Gdi32AState, hpal: u64) -> Option<Vec<u32>> {
+    if hpal == stock_handle(DEFAULT_PALETTE) {
+        let out: Vec<u32> = Vec.with_capacity(20u64)
+        for i in 0u64..20u64 { out.push(STOCK_PALETTE[i]) }
+        return .Some(move out)
+    }
+    let .Some(pal) = state.palettes.get_view(hpal) else { return .None }
+    if pal.has_mapped {
+        .Some(clone_u32_vec(pal.mapped.view_of()))
+    } else {
+        .Some(clone_u32_vec(pal.entries.view_of()))
+    }
+}
+
+pub fn dc_mapped_palette_entries(state: Gdi32AState, hdc: u64) -> Option<Vec<u32>> {
+    let .Some(dc) = state.dcs.get_view(hdc) else { return .None }
+    palette_mapped_copy(state, dc.state.palette)
+}
+
+pub fn nearest_index(colors: [u32], rgb: u32) -> u64 {
+    let best: u32 = std.u32.MAX
+    let result: u64 = 0u64
+    let r = (rgb & 0xFFu32).to_u8()
+    let g = ((rgb >> 8u32) & 0xFFu32).to_u8()
+    let b = ((rgb >> 16u32) & 0xFFu32).to_u8()
+    for i in 0u64..colors.len() {
+        let c = colors[i]
+        let dr = abs_diff_u8((c & 0xFFu32).to_u8(), r)
+        let dg = abs_diff_u8(((c >> 8u32) & 0xFFu32).to_u8(), g)
+        let db = abs_diff_u8(((c >> 16u32) & 0xFFu32).to_u8(), b)
+        let dist = dr * dr + dg * dg + db * db
+        if dist < best {
+            result = i
+            if dist == 0u32 { break }
+            best = dist
+        }
+    }
+    result
+}
+
+pub fn resolve_color(state: Gdi32AState, dc: DcState, color: u32) -> u32 {
+    if (color & 0x0100_0000u32) != 0u32 {
+        let .Some(colors) = palette_mapped_copy(state, dc.palette) else { return 0u32 }
+        let idx = (color & 0xFFFFu32).to_u64()
+        let raw = if idx < colors.len() {
+            colors[idx]
+        } else if !colors.is_empty() {
+            colors[0u64]
+        } else { 0u32 }
+        return raw & RGB_MASK
+    }
+    if (color >> 16u32) == 0x10FFu32 {
+        if state.bitmaps.get_view(dc.bitmap) is .Some(bm) {
+            let idx = (color & 0xFFFFu32).to_u64()
+            if idx < bm.colors.len() { return bm.colors[idx] }
+            if !bm.colors.is_empty() { return bm.colors[0u64] }
+        }
+        return 0u32
+    }
+    color & RGB_MASK
+}
+
+pub fn read_color_table(
+    state: Gdi32AState,
+    hdc: u64, info_va: u64, header_size: u64, bpp: u16, usage: u32,
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if bpp != 1u16 && bpp != 4u16 && bpp != 8u16 {
+        let empty: Vec<u32> = []
+        return .Some(move empty)
+    }
+    if usage > 1u32 || !guest_buffer(info_va, header_size, false) || (header_size != 12u64 && header_size < 40u64) {
+        return .None
+    }
+    let full = 1u64 << bpp.to_u64()
+    let count = if header_size == 12u64 {
+        full
+    } else {
+        let n = (rd_u32(info_va + 32u64) ?? 0u32).to_u64()
+        if n == 0u64 { full } else { std.num.min(n, full) }
+    }
+    let stride: u64 = if usage == 1u32 { 2u64 } else if header_size == 12u64 { 3u64 } else { 4u64 }
+    let .Some(total) = checked_add64(header_size, stride * count) else { return .None }
+    if !guest_buffer(info_va, total, false) { return .None }
+    let data = info_va + header_size
+    let colors: Vec<u32> = Vec.with_capacity(full)
+    for _ in 0u64..full { colors.push(0u32) }
+    if usage == 1u32 {
+        let .Some(entries) = dc_mapped_palette_entries(state, hdc) else { return .None }
+        let avail = std.num.min(entries.len(), count)
+        if avail == 0u64 { return .None }
+        for i in 0u64..count {
+            let idx = (rd_u16(data + i * 2u64) ?? 0u16).to_u64()
+            colors[i] = entries[idx % avail] & RGB_MASK
+        }
+    } else {
+        for i in 0u64..count {
+            let p = data + i * stride
+            let b = (rd_u8(p) ?? 0u8).to_u32()
+            let g = (rd_u8(p + 1u64) ?? 0u8).to_u32()
+            let r = (rd_u8(p + 2u64) ?? 0u8).to_u32()
+            colors[i] = r | (g << 8u32) | (b << 16u32)
+        }
+    }
+    .Some(move colors)
+}
+
+// ---------------------------------------------------------------------------
+// Re-entrancy-safe `pfnSelectPalette` / `pfnRealizePalette` hook dispatch
+// ---------------------------------------------------------------------------
+
+priv fn try_palette_hook(
+    mut state: Gdi32AState,
+    is_select: bool,
+    hdc: u64,
+    hpal: u64,
+    bg: u16,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.data_page == 0u64 { return .None }
+    let cell_va = if is_select { state.data_page } else { state.data_page + 8u64 }
+    let entry_va = if is_select { state.select_palette_entry_va } else { state.realize_palette_entry_va }
+    let mask: u8 = if is_select { 1u8 } else { 2u8 }
+    let ptr = rd_u64(cell_va) ?? 0u64
+    if ptr == entry_va { return .None }
+    let tid = current_tid()
+    let active = state.palette_hook_active.lookup(tid) ?? 0u8
+    if (active & mask) != 0u8 { return .None }
+    if !Gdi32AHost.is_valid_callback(ptr) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Some(0u64)
+    }
+    state.palette_hook_active.insert(tid, active | mask)
+    let res = Gdi32AHost.call_guest_callback(ptr, hdc, hpal, bg.to_u64(), 0u64)
+    let after = (state.palette_hook_active.lookup(tid) ?? 0u8) & (mask ^ 0xFFu8)
+    if after == 0u8 {
+        let _ = state.palette_hook_active.remove(tid)
+    } else {
+        state.palette_hook_active.insert(tid, after)
+    }
+    if res is .Some(v) {
+        .Some(v)
+    } else {
+        set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+        .Some(0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19 exported Palette Win32 APIs
+// ---------------------------------------------------------------------------
+
+pub fn gdi_create_palette(
+    mut state: Gdi32AState,
+    pal_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(pal_va, 4u64, false) { return 0u64 }
+    let count = (rd_u16(pal_va + 2u64) ?? 0u16).to_u64()
+    if count == 0u64 || count > 0xFFFFu64 || !guest_buffer(pal_va, 4u64 + count * 4u64, false) {
+        return 0u64
+    }
+    let colors: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        colors.push(rd_u32(pal_va + 4u64 + i * 4u64) ?? 0u32)
+    }
+    insert_palette(mut state, move colors)
+}
+
+pub fn gdi_create_halftone_palette(mut state: Gdi32AState, _hdc: u64) -> u64 {
+    if state.destroyed { return 0u64 }
+    let colors: Vec<u32> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 { colors.push(halftone_color(i)) }
+    insert_palette(mut state, move colors)
+}
+
+pub fn gdi_select_palette(
+    mut state: Gdi32AState,
+    hdc: u64, hpal: u64, background: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if try_palette_hook(mut state, true, hdc, hpal, low_u16(background.cast_unsigned().to_u64())) is .Some(v) {
+        return v
+    }
+    batch_flush_all(mut state)
+    let .Some(colors) = palette_entries_copy(state, hpal) else { return 0u64 }
+    if !ensure_dc(mut state, hdc) { return 0u64 }
+    if Gdi32AHost.meta_kind(hdc) != 0u32 && !Gdi32AHost.meta_select_palette(hdc, hpal, colors.view_of()) {
+        return 0u64
+    }
+    let .Some(dc) = state.dcs.remove(hdc) else { return 0u64 }
+    let prev = dc.state.palette
+    dc.state.palette = hpal
+    state.dcs.insert(hdc, move dc)
+    prev
+}
+
+pub fn gdi_realize_palette(
+    mut state: Gdi32AState,
+    hdc: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if try_palette_hook(mut state, false, hdc, 0u64, 0u16) is .Some(v) {
+        return low_u32(v)
+    }
+    if !ensure_dc(mut state, hdc) { return 0u32 }
+    let hpal = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.palette } else { return 0u32 }
+    if hpal != stock_handle(DEFAULT_PALETTE) && !meta_emit_attr(hdc, 52u32, []) {
+        return std.u32.MAX
+    }
+    if move state.palettes.remove(hpal) is .Some(pal) {
+        if !pal.has_mapped {
+            let mapped: Vec<u32> = Vec.with_capacity(pal.entries.len())
+            for i in 0u64..pal.entries.len() { mapped.push(pal.entries[i] & RGB_MASK) }
+            pal.mapped = move mapped
+            pal.has_mapped = true
+        }
+        state.palettes.insert(hpal, move pal)
+    }
+    0u32
+}
+
+pub fn gdi_unrealize_object(
+    mut state: Gdi32AState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if is_stock(handle) {
+        return if gdi_get_object_type(mut state, handle) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if move state.palettes.remove(handle) is .Some(pal) {
+        pal.has_mapped = false
+        pal.mapped.clear()
+        state.palettes.insert(handle, move pal)
+        return WIN32_TRUE
+    }
+    if state.dcs.contains(handle)
+        || state.bitmaps.contains(handle)
+        || state.brushes.contains(handle)
+        || state.pens.contains(handle)
+        || state.fonts.contains(handle)
+        || state.regions.contains(handle)
+        || state.client_slots.handles.contains(handle)
+        || Gdi32AHost.external_object_type(handle) != 0u32
+    {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+pub fn gdi_get_palette_entries(
+    mut state: Gdi32AState,
+    hpal: u64, start: u32, count: u32, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let .Some(colors) = palette_entries_copy(state, hpal) else { return 0u32 }
+    if count == 0u32 { return low_u32(colors.len()) }
+    let s = start.to_u64()
+    if s > colors.len() { return 0u32 }
+    let n = std.num.min(colors.len() - s, count.to_u64())
+    if out_va != 0u64 {
+        if !guest_buffer(out_va, n * 4u64, true) { return 0u32 }
+        for i in 0u64..n {
+            let _ = wr_u32(out_va + i * 4u64, colors[s + i])
+        }
+    }
+    low_u32(n)
+}
+
+priv fn change_palette_entries(
+    mut state: Gdi32AState,
+    hpal: u64, start: u32, count: u32, data_va: u64, animate: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let .Some(pal) = state.palettes.remove(hpal) else { return 0u32 }
+    let s = start.to_u64()
+    if s >= pal.entries.len() {
+        state.palettes.insert(hpal, move pal)
+        return 0u32
+    }
+    let n = std.num.min(pal.entries.len() - s, count.to_u64())
+    if !guest_buffer(data_va, n * 4u64, false) {
+        state.palettes.insert(hpal, move pal)
+        return 0u32
+    }
+    for i in 0u64..n {
+        let cur = pal.entries[s + i]
+        if !animate || (cur & PC_RESERVED) != 0u32 {
+            pal.entries[s + i] = rd_u32(data_va + i * 4u64) ?? 0u32
+        }
+    }
+    pal.has_mapped = false
+    pal.mapped.clear()
+    state.palettes.insert(hpal, move pal)
+    if animate { 1u32 } else { low_u32(n) }
+}
+
+pub fn gdi_set_palette_entries(
+    mut state: Gdi32AState,
+    hpal: u64, start: u32, count: u32, data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    change_palette_entries(mut state, hpal, start, count, data_va, false)
+}
+
+pub fn gdi_animate_palette(
+    mut state: Gdi32AState,
+    hpal: u64, start: u32, count: u32, data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if hpal == stock_handle(DEFAULT_PALETTE) { return WIN32_TRUE }
+    change_palette_entries(mut state, hpal, start, count, data_va, true).cast_signed()
+}
+
+pub fn gdi_resize_palette(
+    mut state: Gdi32AState,
+    hpal: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if count == 0u32 || count > 0xFFFFu32 { return WIN32_FALSE }
+    let .Some(pal) = state.palettes.remove(hpal) else { return WIN32_FALSE }
+    let n = count.to_u64()
+    if pal.entries.len() < n {
+        pal.entries.reserve(n - pal.entries.len())
+        while pal.entries.len() < n { pal.entries.push(0u32) }
+    }
+    while pal.entries.len() > n { let _ = (try pal.entries.pop()).is_ok() }
+    pal.has_mapped = false
+    pal.mapped.clear()
+    state.palettes.insert(hpal, move pal)
+    WIN32_TRUE
+}
+
+pub fn gdi_color_correct_palette(
+    mut state: Gdi32AState,
+    hdc: u64, hpal: u64, first: u32, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let end = first.to_u64() + count.to_u64()
+    if count == 0u32 || end > 0xFFFF_FFFFu64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(pal) = state.palettes.remove(hpal) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if end > pal.entries.len() {
+        state.palettes.insert(hpal, move pal)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(corrected) = Gdi32AHost.icm_correct_palette(hdc, hpal, pal.entries.view_of(), first, count) else {
+        state.palettes.insert(hpal, move pal)
+        return WIN32_FALSE
+    }
+    if corrected.len() != count.to_u64() {
+        state.palettes.insert(hpal, move pal)
+        return WIN32_FALSE
+    }
+    for i in 0u64..count.to_u64() {
+        let cur = pal.entries[first.to_u64() + i]
+        if (cur & PC_EXPLICIT) == 0u32 {
+            pal.entries[first.to_u64() + i] = (cur & (RGB_MASK ^ 0xFFFF_FFFFu32)) | (corrected[i] & RGB_MASK)
+        }
+    }
+    pal.has_mapped = false
+    pal.mapped.clear()
+    state.palettes.insert(hpal, move pal)
+    WIN32_TRUE
+}
+
+pub fn gdi_get_nearest_palette_index(
+    mut state: Gdi32AState,
+    hpal: u64, color: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let .Some(pal) = palette_entries_copy(state, hpal) else { return 0u32 }
+    if pal.is_empty() { return 0u32 }
+    low_u32(nearest_index(pal.view_of(), color))
+}
+
+pub fn gdi_get_nearest_color(
+    mut state: Gdi32AState,
+    hdc: u64, color: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return CLR_INVALID }
+    let .Some(dc) = state.dcs.remove(hdc) else { return CLR_INVALID }
+    let rgb = resolve_color(state, dc.state, color)
+    let rgb = Gdi32AHost.icm_translate_color(hdc, rgb)
+    let out = if state.bitmaps.get_view(dc.state.bitmap) is .Some(bm) {
+        if !bm.colors.is_empty() {
+            bm.colors[nearest_index(bm.colors.view_of(), rgb)]
+        } else if bm.masks is .Some(ms) {
+            rgba_to_colorref(masks_unpack(ms, masks_pack(ms, colorref_to_rgba(rgb))))
+        } else if bm.bpp == 16u16 {
+            let r = ((((rgb & 0xFFu32) >> 3u32) * 255u32) / 31u32)
+            let g = (((((rgb >> 8u32) & 0xFFu32) >> 3u32) * 255u32) / 31u32)
+            let b = (((((rgb >> 16u32) & 0xFFu32) >> 3u32) * 255u32) / 31u32)
+            r | (g << 8u32) | (b << 16u32)
+        } else { rgb }
+    } else if dc.window == 0u64 && dc.display_source.is_none() && dc.state.bitmap == stock_handle(DEFAULT_STOCK_BITMAP) {
+        let bw = [0u32, RGB_MASK]
+        bw[nearest_index(bw, rgb)]
+    } else {
+        rgb
+    }
+    state.dcs.insert(hdc, move dc)
+    out
+}
+
+pub fn gdi_get_system_palette_entries(
+    _hdc: u64, start: u32, count: u32, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let rem = if start >= 256u32 { 0u32 } else { 256u32 - start }
+    let n = std.num.min(count, rem).to_u64()
+    if !guest_buffer(out_va, n * 4u64, true) { return 0u32 }
+    for i in 0u64..n {
+        let k = start.to_u64() + i
+        let entry = if k < 10u64 { STOCK_PALETTE[k] }
+            else if k >= 246u64 && k <= 255u64 { STOCK_PALETTE[k - 236u64] }
+            else { 0u32 }
+        let _ = wr_u32(out_va + i * 4u64, entry)
+    }
+    0u32
+}
+
+pub fn gdi_get_system_palette_use(
+    mut state: Gdi32AState,
+    hdc: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    state.system_palette_use
+}
+
+pub fn gdi_set_system_palette_use(
+    mut state: Gdi32AState,
+    hdc: u64, mode: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if mode < 1u32 || mode > 3u32 || !ensure_dc(mut state, hdc) { return 0u32 }
+    let src: Option<u32> = if state.dcs.get_view(hdc) is .Some(dc) { dc.display_source } else { .None }
+    let dm = Gdi32AHost.display_metrics(src)
+    if !dm.has_palette { return 0u32 }
+    let prev = state.system_palette_use
+    state.system_palette_use = mode
+    prev
+}
+
+pub fn gdi_get_dib_color_table(
+    mut state: Gdi32AState,
+    hdc: u64, start: u32, count: u32, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return 0u32 }
+    let hbm = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bitmap } else { return 0u32 }
+    let .Some(bm) = state.bitmaps.get_view(hbm) else { return 0u32 }
+    if !bm.is_dib { return 0u32 }
+    let s = start.to_u64()
+    if s > bm.colors.len() { return 0u32 }
+    let n = std.num.min(bm.colors.len() - s, count.to_u64())
+    if !guest_buffer(out_va, n * 4u64, true) { return 0u32 }
+    for i in 0u64..n {
+        let c = bm.colors[s + i]
+        let p = out_va + i * 4u64
+        let _ = wr_u8(p, ((c >> 16u32) & 0xFFu32).to_u8())
+        let _ = wr_u8(p + 1u64, ((c >> 8u32) & 0xFFu32).to_u8())
+        let _ = wr_u8(p + 2u64, (c & 0xFFu32).to_u8())
+        let _ = wr_u8(p + 3u64, 0u8)
+    }
+    low_u32(n)
+}
+
+pub fn gdi_set_dib_color_table(
+    mut state: Gdi32AState,
+    hdc: u64, start: u32, count: u32, data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return 0u32 }
+    let hbm = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bitmap } else { return 0u32 }
+    let .Some(bm) = state.bitmaps.remove(hbm) else { return 0u32 }
+    let s = start.to_u64()
+    if !bm.is_dib || s >= bm.colors.len() {
+        state.bitmaps.insert(hbm, move bm)
+        return 0u32
+    }
+    let n = std.num.min(bm.colors.len() - s, count.to_u64())
+    if !guest_buffer(data_va, n * 4u64, false) {
+        state.bitmaps.insert(hbm, move bm)
+        return 0u32
+    }
+    for i in 0u64..n {
+        let p = data_va + i * 4u64
+        let b = (rd_u8(p) ?? 0u8).to_u32()
+        let g = (rd_u8(p + 1u64) ?? 0u8).to_u32()
+        let r = (rd_u8(p + 2u64) ?? 0u8).to_u32()
+        bm.colors[s + i] = r | (g << 8u32) | (b << 16u32)
+    }
+    state.bitmaps.insert(hbm, move bm)
+    low_u32(n)
+}
+
+pub fn gdi_update_colors(
+    mut state: Gdi32AState,
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let ty = gdi_get_object_type(mut state, hdc)
+    if ty != OBJ_DC && ty != OBJ_MEMDC { return WIN32_FALSE }
+    let src: Option<u32> = if state.dcs.get_view(hdc) is .Some(dc) { dc.display_source } else { .None }
+    if Gdi32AHost.display_metrics(src).size_palette <= 0i32 { return WIN32_FALSE }
+    let hwnd = Gdi32AHost.window_from_dc(hdc)
+    if hwnd == 0u64 { return WIN32_FALSE }
+    if Gdi32AHost.invalidate_rect(hwnd, .None, false) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_set_magic_colors(
+    mut state: Gdi32AState,
+    hdc: u64, _entry: u32, index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let ty = gdi_get_object_type(mut state, hdc)
+    if ty != OBJ_DC && ty != OBJ_MEMDC {
+        set_last_error(ERR_INVALID_HANDLE)
+    } else if index > 255u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+    } else {
+        set_last_error(ERR_NOT_SUPPORTED)
+    }
+    WIN32_FALSE
+}

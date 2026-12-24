@@ -1,0 +1,967 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32.rs, gdi32/affine.rs, and
+// gdi32/draw_stream.rs (adapted from Wine 12.0-rc2 dlls/win32u/bitblt.c and
+// include/ntgdi.h; GDI_DRAW_STREAM ABI checked against ReactOS
+// sdk/include/reactos/undocgdi.h). Copyright 1993, 1994 Alexandre Julliard,
+// 1997 Bertho A. Stultiens, 1998, 1999 Huw D M Davies, 2021 Jacek Caban
+// for CodeWeavers. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Overlap-safe filtered stretching, `StretchBlt`, `GdiTransparentBlt`,
+/// `GdiAlphaBlend`, `MaskBlt`, `PlgBlt`, and nine-slice `GdiDrawStream` for
+/// `win32_gdi32_a`.
+namespace win32_gdi32_a
+
+priv const DS_TILE: u32 = 2u32
+priv const DS_ALPHA: u32 = 4u32
+priv const DS_KEY: u32 = 8u32
+priv const DS_TRUE_SIZE: u32 = 32u32
+priv const DS_SIGNATURE: u32 = 0x4472_7753u32
+priv const DS_CMD_SIZE: u32 = 112u32
+
+priv const MAX_BLIT_PIXELS: u64 = 67_108_864u64 // 1 << 26
+priv const MAX_AFFINE_PIXELS: u64 = 33_554_432u64 // 1 << 25
+priv const MAX_STREAM_PIXELS: u64 = 16_777_216u64 // 1 << 24
+
+pub const COPY_MODE_DEVICE: u8 = 0u8
+pub const COPY_MODE_STRETCH: u8 = 1u8
+pub const COPY_MODE_DIB: u8 = 2u8
+pub const COPY_MODE_STRETCH_DIB: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Filtered source sampler
+// ---------------------------------------------------------------------------
+
+priv fn sample_one(
+    src_bm: BitmapData,
+    x: i32,
+    y: i32,
+    adj: Option<ColorAdjustment>,
+    icm_hdc: u64,
+    cov: Option<RleCoverage>,
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if cov is .Some(c) && !coverage_contains(c, x, y) { return .None }
+    let .Some(raw) = bm_get_rgba(src_bm, x, y) else { return .None }
+    let val = if icm_hdc != 0u64 { dc_icm_pixel(icm_hdc, raw) } else { raw }
+    if adj is .Some(a) { .Some(apply_color_adjustment(a, val)) } else { .Some(val) }
+}
+
+pub fn sample_stretch_pixel(
+    src_bm: BitmapData,
+    sx_start: i32, sy_start: i32,
+    src_w: i64, src_h: i64,
+    dst_w: i64, dst_h: i64,
+    sample_x: i64, sample_y: i64,
+    mode: i32,
+    adj: Option<ColorAdjustment>,
+    icm_hdc: u64,
+    cov: Option<RleCoverage>,
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if mode == BLACKONWHITE || mode == WHITEONBLACK {
+        let bw = src_bm.width.to_i64()
+        let bh = src_bm.height.to_i64()
+        let sxs = sx_start.to_i64()
+        let sys = sy_start.to_i64()
+        let x0 = std.num.max((sample_x * src_w) / dst_w, -sxs)
+        let x1 = std.num.min(std.num.min(std.num.max(((sample_x + 1i64) * src_w) / dst_w, (sample_x * src_w) / dst_w + 1i64), src_w), bw - sxs)
+        let y0 = std.num.max((sample_y * src_h) / dst_h, -sys)
+        let y1 = std.num.min(std.num.min(std.num.max(((sample_y + 1i64) * src_h) / dst_h, (sample_y * src_h) / dst_h + 1i64), src_h), bh - sys)
+        if x0 >= x1 || y0 >= y1 { return .None }
+        let has_acc = false
+        let acc: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let ry = y0
+        while ry < y1 {
+            let sy = sat_add_i32(sy_start, ry.to_i32())
+            let rx = x0
+            while rx < x1 {
+                let sx = sat_add_i32(sx_start, rx.to_i32())
+                if sample_one(src_bm, sx, sy, adj, icm_hdc, cov) is .Some(px) {
+                    if !has_acc {
+                        acc = px
+                        has_acc = true
+                    } else if mode == BLACKONWHITE {
+                        acc = [acc[0] & px[0], acc[1] & px[1], acc[2] & px[2], acc[3] & px[3]]
+                    } else {
+                        acc = [acc[0] | px[0], acc[1] | px[1], acc[2] | px[2], acc[3] | px[3]]
+                    }
+                }
+                rx += 1i64
+            }
+            ry += 1i64
+        }
+        return if has_acc { .Some(acc) } else { .None }
+    }
+    if mode == HALFTONE {
+        let s0: f64 = 0.0
+        let s1: f64 = 0.0
+        let s2: f64 = 0.0
+        let s3: f64 = 0.0
+        let wsum: f64 = 0.0
+        if src_w > dst_w || src_h > dst_h {
+            let u0 = sample_x.to_f64() * src_w.to_f64() / dst_w.to_f64()
+            let u1 = (sample_x + 1i64).to_f64() * src_w.to_f64() / dst_w.to_f64()
+            let v0 = sample_y.to_f64() * src_h.to_f64() / dst_h.to_f64()
+            let v1 = (sample_y + 1i64).to_f64() * src_h.to_f64() / dst_h.to_f64()
+            let raw_x0 = std.num.max(std.f64.floor(u0).to_i64(), 0i64)
+            let raw_x1 = std.num.min(std.num.max(std.f64.ceil(u1).to_i64(), raw_x0 + 1i64), src_w)
+            let raw_y0 = std.num.max(std.f64.floor(v0).to_i64(), 0i64)
+            let raw_y1 = std.num.min(std.num.max(std.f64.ceil(v1).to_i64(), raw_y0 + 1i64), src_h)
+            let ix0 = std.num.max(raw_x0, -sx_start.to_i64())
+            let ix1 = std.num.min(raw_x1, src_bm.width.to_i64() - sx_start.to_i64())
+            let iy0 = std.num.max(raw_y0, -sy_start.to_i64())
+            let iy1 = std.num.min(raw_y1, src_bm.height.to_i64() - sy_start.to_i64())
+            if ix0 >= ix1 || iy0 >= iy1 { return .None }
+            let ry = iy0
+            while ry < iy1 {
+                let wy = std.num.max(std.num.min(v1, (ry + 1i64).to_f64()) - std.num.max(v0, ry.to_f64()), 0.0)
+                if wy > 0.0 {
+                    let sy = sat_add_i32(sy_start, ry.to_i32())
+                    let rx = ix0
+                    while rx < ix1 {
+                        let wx = std.num.max(std.num.min(u1, (rx + 1i64).to_f64()) - std.num.max(u0, rx.to_f64()), 0.0)
+                        let w = wx * wy
+                        if w > 0.0 {
+                            let sx = sat_add_i32(sx_start, rx.to_i32())
+                            if sample_one(src_bm, sx, sy, adj, icm_hdc, cov) is .Some(px) {
+                                s0 += px[0].to_f64() * w
+                                s1 += px[1].to_f64() * w
+                                s2 += px[2].to_f64() * w
+                                s3 += px[3].to_f64() * w
+                                wsum += w
+                            }
+                        }
+                        rx += 1i64
+                    }
+                }
+                ry += 1i64
+            }
+        } else {
+            let fx = std.num.clamp((sample_x.to_f64() + 0.5) * (src_w.to_f64() / dst_w.to_f64()) - 0.5, 0.0, (src_w - 1i64).to_f64())
+            let fy = std.num.clamp((sample_y.to_f64() + 0.5) * (src_h.to_f64() / dst_h.to_f64()) - 0.5, 0.0, (src_h - 1i64).to_f64())
+            let x0 = std.f64.floor(fx).to_i64()
+            let y0 = std.f64.floor(fy).to_i64()
+            let x1 = std.num.min(x0 + 1i64, src_w - 1i64)
+            let y1 = std.num.min(y0 + 1i64, src_h - 1i64)
+            let tx = fx - x0.to_f64()
+            let ty = fy - y0.to_f64()
+            let rxs: [i64; 4] = [x0, x1, x0, x1]
+            let rys: [i64; 4] = [y0, y0, y1, y1]
+            let ws: [f64; 4] = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+            for k in 0u64..4u64 {
+                let w = ws[k]
+                if w <= 0.0 { continue }
+                let sx = sat_add_i32(sx_start, rxs[k].to_i32())
+                let sy = sat_add_i32(sy_start, rys[k].to_i32())
+                if sample_one(src_bm, sx, sy, adj, icm_hdc, cov) is .Some(px) {
+                    s0 += px[0].to_f64() * w
+                    s1 += px[1].to_f64() * w
+                    s2 += px[2].to_f64() * w
+                    s3 += px[3].to_f64() * w
+                    wsum += w
+                }
+            }
+        }
+        if wsum > 0.0 {
+            return .Some([
+                clamp_f64_u8(std.f64.round(s0 / wsum))
+                clamp_f64_u8(std.f64.round(s1 / wsum))
+                clamp_f64_u8(std.f64.round(s2 / wsum))
+                clamp_f64_u8(std.f64.round(s3 / wsum))
+            ])
+        }
+        return .None
+    }
+    let sx = sat_add_i32(sx_start, ((sample_x * src_w) / dst_w).to_i32())
+    let sy = sat_add_i32(sy_start, ((sample_y * src_h) / dst_h).to_i32())
+    sample_one(src_bm, sx, sy, adj, icm_hdc, cov)
+}
+
+// ---------------------------------------------------------------------------
+// `StretchBlt` & `GdiTransparentBlt`
+// ---------------------------------------------------------------------------
+
+priv fn copy_pixels_impl(
+    mut state: Gdi32AState,
+    dst_hdc: u64,
+    dst_dc: DcState,
+    mut dst_bm: BitmapData,
+    x: i32, y: i32, cx: i32, cy: i32,
+    src_bm: BitmapData,
+    x1_in: i32, y1_in: i32, w1: i32, h1: i32,
+    rop: u32,
+    has_key: bool,
+    key: u32,
+    brush: BrushData,
+    mode: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !bm_valid_pixels(dst_bm, true) || !bm_valid_pixels(src_bm, false)
+        || !bm_is_valid_bpp(dst_bm.bpp) || !bm_is_valid_bpp(src_bm.bpp)
+    {
+        return WIN32_FALSE
+    }
+    if cx == 0i32 || cy == 0i32 || w1 == 0i32 || h1 == 0i32 { return WIN32_TRUE }
+    let stretch_mode = if has_key { COLORONCOLOR } else { dst_dc.stretch_blt_mode }
+    let dst_w = uabs_i32(cx).to_i64()
+    let dst_h = uabs_i32(cy).to_i64()
+    let src_w = uabs_i32(w1).to_i64()
+    let src_h = uabs_i32(h1).to_i64()
+    let flip_x = (cx < 0i32) != (w1 < 0i32)
+    let flip_y = (cy < 0i32) != (h1 < 0i32)
+    let dx_start = if cx >= 0i32 { x } else { sat_add_i32(x, cx) }
+    let dy_start = if cy >= 0i32 { y } else { sat_add_i32(y, cy) }
+    let sx_start = if w1 >= 0i32 { x1_in } else { sat_add_i32(x1_in, w1) }
+    let sy_start = if h1 >= 0i32 { y1_in } else { sat_add_i32(y1_in, h1) }
+
+    let x0 = std.num.max(-(dx_start.to_i64()), 0i64)
+    let x2 = std.num.min(dst_bm.width.to_i64() - dx_start.to_i64(), dst_w)
+    let y0 = std.num.max(-(dy_start.to_i64()), 0i64)
+    let y2 = std.num.min(dst_bm.height.to_i64() - dy_start.to_i64(), dst_h)
+    if x0 >= x2 || y0 >= y2 { return WIN32_TRUE }
+    let tw = (x2 - x0).to_u64()
+    let th = (y2 - y0).to_u64()
+    let .Some(total) = checked_mul64(tw, th) else { return WIN32_FALSE }
+    if total > MAX_BLIT_PIXELS { return WIN32_FALSE }
+
+    let use_adj = (mode == COPY_MODE_STRETCH || mode == COPY_MODE_STRETCH_DIB) && stretch_mode == HALFTONE
+    let adj: Option<ColorAdjustment> = if use_adj && dst_dc.adjustment is .Some(a) {
+        .Some(clone_adjustment(a))
+    } else {
+        .None
+    }
+    let icm_hdc = if (mode == COPY_MODE_DIB || mode == COPY_MODE_STRETCH_DIB) && Gdi32AHost.icm_enabled(dst_hdc) {
+        dst_hdc
+    } else {
+        0u64
+    }
+
+    let tmp_px: Vec<u32> = Vec.with_capacity(total)
+    let tmp_ok: Vec<u8> = Vec.with_capacity(total)
+    let row = y0
+    while row < y2 {
+        let sy = if flip_y { dst_h - 1i64 - row } else { row }
+        let col = x0
+        while col < x2 {
+            let sx = if flip_x { dst_w - 1i64 - col } else { col }
+            if sample_stretch_pixel(src_bm, sx_start, sy_start, src_w, src_h, dst_w, dst_h, sx, sy, stretch_mode, adj, icm_hdc, .None) is .Some(sp) {
+                tmp_px.push(rgba_to_u32(sp))
+                tmp_ok.push(1u8)
+            } else {
+                tmp_px.push(0u32)
+                tmp_ok.push(0u8)
+            }
+            col += 1i64
+        }
+        row += 1i64
+    }
+
+    for r in 0u64..th {
+        let dy = x_add(dy_start, y0 + r.to_i64())
+        let row_off = r * tw
+        for c in 0u64..tw {
+            if tmp_ok[row_off + c] == 0u8 { continue }
+            let dx = x_add(dx_start, x0 + c.to_i64())
+            let sp = u32_to_rgba(tmp_px[row_off + c])
+            if !dc_accepts(dst_dc, dx, dy) || (has_key && rgba_to_colorref(sp) == key) { continue }
+            let .Some(dp) = bm_get_rgba(dst_bm, dx, dy) else { return WIN32_FALSE }
+            if raster_pixel(dst_hdc, dst_dc, brush, dx, dy, dp, sp, rop) is .Some(val) {
+                let _ = write_dc_pixel(mut state, dst_dc, mut dst_bm, dx, dy, val)
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn transfer_impl(
+    mut state: Gdi32AState,
+    dst: u64, x_in: i32, y_in: i32, cx_in: i32, cy_in: i32,
+    src: u64, x1_in: i32, y1_in: i32, w1_in: i32, h1_in: i32,
+    rop: u32, has_key: bool, key: u32, mode: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, dst) { return WIN32_FALSE }
+    if Gdi32AHost.meta_kind(dst) != 0u32 {
+        if is_pattern_only_rop(rop) {
+            return if Gdi32AHost.meta_record_pat_blt(dst, x_in, y_in, cx_in, cy_in, rop) { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        let kind: u32 = if has_key { 116u32 } else if mode == COPY_MODE_DEVICE { 76u32 } else { 77u32 }
+        let ok = Gdi32AHost.meta_record_bitmap(
+            dst, src, kind, x_in, y_in, cx_in, cy_in, x1_in, y1_in, w1_in, h1_in,
+            if has_key { key } else { rop },
+        )
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let .Some(dst_dc) = snapshot_dc_state(state, dst) else { return WIN32_FALSE }
+    let brush = resolve_dc_brush(state, dst_dc, dst_dc.brush)
+    let .Some((x, y, cx, cy)) = dc_device_transfer_rop(dst_dc, x_in, y_in, cx_in, cy_in, rop) else { return WIN32_FALSE }
+    if is_pattern_only_rop(rop) {
+        let .Some(lease) = checkout_bitmap(mut state, dst_dc.bitmap, true) else {
+            set_last_error(ERR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+        let ok = apply_pat_rop(mut state, dst, dst_dc, mut lease.bm, brush, x, y, cx, cy, rop)
+        checkin_bitmap(mut state, move lease, ok != WIN32_FALSE)
+        return ok
+    }
+    if cx == 0i32 || cy == 0i32 || w1_in == 0i32 || h1_in == 0i32 {
+        // Still verify destination has bitmap backing (matching gdi32.rs order).
+        let .Some(lease) = checkout_bitmap(mut state, dst_dc.bitmap, false) else {
+            set_last_error(ERR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+        checkin_bitmap(mut state, move lease, false)
+        return WIN32_TRUE
+    }
+    if !ensure_dc(mut state, src) { return WIN32_FALSE }
+    let .Some(src_dc) = snapshot_dc_state(state, src) else { return WIN32_FALSE }
+    let .Some(src_snap) = clone_bitmap_snapshot(mut state, src_dc.bitmap) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let .Some((x1, y1, w1, h1)) = dc_device_transfer_rop(src_dc, x1_in, y1_in, w1_in, h1_in, rop) else { return WIN32_FALSE }
+    if w1 == 0i32 || h1 == 0i32 { return WIN32_TRUE }
+    let .Some(dst_lease) = checkout_bitmap(mut state, dst_dc.bitmap, true) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let ok = copy_pixels_impl(
+        mut state, dst, dst_dc, mut dst_lease.bm, x, y, cx, cy,
+        src_snap, x1, y1, w1, h1, rop, has_key, key, brush, mode,
+    )
+    checkin_bitmap(mut state, move dst_lease, ok != WIN32_FALSE)
+    ok
+}
+
+pub fn gdi_stretch_blt(
+    mut state: Gdi32AState,
+    dst: u64, x: i32, y: i32, cx: i32, cy: i32,
+    src: u64, x1: i32, y1: i32, w1: i32, h1: i32, rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    transfer_impl(mut state, dst, x, y, cx, cy, src, x1, y1, w1, h1, rop, false, 0u32, COPY_MODE_STRETCH)
+}
+
+pub fn gdi_transparent_blt(
+    mut state: Gdi32AState,
+    dst: u64, x: i32, y: i32, cx: i32, cy: i32,
+    src: u64, x1: i32, y1: i32, w1: i32, h1: i32, key: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if cx < 0i32 || cy < 0i32 || w1 < 0i32 || h1 < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    transfer_impl(mut state, dst, x, y, cx, cy, src, x1, y1, w1, h1, SRCCOPY, true, key & RGB_MASK, COPY_MODE_DEVICE)
+}
+
+// ---------------------------------------------------------------------------
+// `GdiAlphaBlend`
+// ---------------------------------------------------------------------------
+
+pub fn gdi_alpha_blend(
+    mut state: Gdi32AState,
+    hdc_dest: u64, x_d: i32, y_d: i32, w_d: i32, h_d: i32,
+    hdc_src: u64, x_s: i32, y_s: i32, w_s: i32, h_s: i32, ftn: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let blend_op = (ftn & 0xFFu32).to_u8()
+    let blend_flags = ((ftn >> 8u32) & 0xFFu32).to_u8()
+    let sca = (ftn >> 16u32) & 0xFFu32
+    let alpha_fmt = ((ftn >> 24u32) & 0xFFu32).to_u8()
+    if blend_op != AC_SRC_OVER || blend_flags != 0u8
+        || (alpha_fmt != 0u8 && alpha_fmt != AC_SRC_ALPHA)
+        || w_d < 0i32 || h_d < 0i32 || w_s < 0i32 || h_s < 0i32
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !ensure_dc(mut state, hdc_dest) || !ensure_dc(mut state, hdc_src) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if Gdi32AHost.meta_kind(hdc_dest) != 0u32 {
+        let ok = Gdi32AHost.meta_record_bitmap(hdc_dest, hdc_src, 114u32, x_d, y_d, w_d, h_d, x_s, y_s, w_s, h_s, ftn)
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let .Some(dst_dc) = snapshot_dc_state(state, hdc_dest) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(src_dc) = snapshot_dc_state(state, hdc_src) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(src_snap) = clone_bitmap_snapshot(mut state, src_dc.bitmap) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let .Some(dst_lease) = checkout_bitmap(mut state, dst_dc.bitmap, true) else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let .Some((x_dest0, y_dest0, w_dest, h_dest)) = dc_device_transfer(dst_dc, x_d, y_d, w_d, h_d) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    let .Some((x_src, y_src, w_src, h_src)) = dc_device_transfer(src_dc, x_s, y_s, w_s, h_s) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    if w_src < 0i32 || h_src < 0i32 || !bm_valid_pixels(dst_lease.bm, true) || !bm_valid_pixels(src_snap, false) {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if w_dest == 0i32 || h_dest == 0i32 || w_src == 0i32 || h_src == 0i32 {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_TRUE
+    }
+    if x_src < 0i32 || y_src < 0i32
+        || x_src.to_i64() + w_src.to_i64() > src_snap.width.to_i64()
+        || y_src.to_i64() + h_src.to_i64() > src_snap.height.to_i64()
+        || (alpha_fmt == AC_SRC_ALPHA && src_snap.bpp != 32u16)
+    {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let flip_x = w_dest < 0i32
+    let flip_y = h_dest < 0i32
+    let .Some(x_dest) = checked_add_i32(x_dest0, std.num.min(w_dest, 0i32)) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(y_dest) = checked_add_i32(y_dest0, std.num.min(h_dest, 0i32)) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let dst_w = uabs_i32(w_dest).to_i64()
+    let dst_h = uabs_i32(h_dest).to_i64()
+    let src_w = w_src.to_i64()
+    let src_h = h_src.to_i64()
+    if dst_dc.bitmap == src_dc.bitmap {
+        let dx0 = x_dest.to_i64()
+        let dy0 = y_dest.to_i64()
+        let sx0 = x_src.to_i64()
+        let sy0 = y_src.to_i64()
+        if dx0 < sx0 + src_w && sx0 < dx0 + dst_w && dy0 < sy0 + src_h && sy0 < dy0 + dst_h {
+            checkin_bitmap(mut state, move dst_lease, false)
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let col_lo = clamp_i64(-(x_dest.to_i64()), 0i64, dst_w)
+    let col_hi = clamp_i64(dst_lease.bm.width.to_i64() - x_dest.to_i64(), 0i64, dst_w)
+    let row_lo = clamp_i64(-(y_dest.to_i64()), 0i64, dst_h)
+    let row_hi = clamp_i64(dst_lease.bm.height.to_i64() - y_dest.to_i64(), 0i64, dst_h)
+    if col_lo >= col_hi || row_lo >= row_hi {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_TRUE
+    }
+    let tw = (col_hi - col_lo).to_u64()
+    let th = (row_hi - row_lo).to_u64()
+    let .Some(total) = checked_mul64(tw, th) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if total > MAX_BLIT_PIXELS {
+        checkin_bitmap(mut state, move dst_lease, false)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let per_pixel = alpha_fmt == AC_SRC_ALPHA
+    for r in 0u64..th {
+        let row = row_lo + r.to_i64()
+        let dy = x_add(y_dest, row)
+        let sy = if flip_y { dst_h - row - 1i64 } else { row }
+        for c in 0u64..tw {
+            let col = col_lo + c.to_i64()
+            let dx = x_add(x_dest, col)
+            if !dc_accepts(dst_dc, dx, dy) { continue }
+            let sx = if flip_x { dst_w - col - 1i64 } else { col }
+            let .Some(sp) = sample_stretch_pixel(src_snap, x_src, y_src, src_w, src_h, dst_w, dst_h, sx, sy, COLORONCOLOR, .None, 0u64, .None) else { continue }
+            let dp = bm_get_rgba(dst_lease.bm, dx, dy) ?? [0u8, 0u8, 0u8, 0xFFu8]
+            let blended = if per_pixel {
+                let sr = (sp[0].to_u32() * sca + 127u32) / 255u32
+                let sg = (sp[1].to_u32() * sca + 127u32) / 255u32
+                let sb = (sp[2].to_u32() * sca + 127u32) / 255u32
+                let sa = (sp[3].to_u32() * sca + 127u32) / 255u32
+                let inv = 255u32 - sa
+                [
+                    std.num.min(sr + (dp[0].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    std.num.min(sg + (dp[1].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    std.num.min(sb + (dp[2].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    std.num.min(sa + (dp[3].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                ]
+            } else {
+                let inv = 255u32 - sca
+                [
+                    ((sp[0].to_u32() * sca + dp[0].to_u32() * inv + 127u32) / 255u32).to_u8()
+                    ((sp[1].to_u32() * sca + dp[1].to_u32() * inv + 127u32) / 255u32).to_u8()
+                    ((sp[2].to_u32() * sca + dp[2].to_u32() * inv + 127u32) / 255u32).to_u8()
+                    ((255u32 * sca + dp[3].to_u32() * inv + 127u32) / 255u32).to_u8()
+                ]
+            }
+            let _ = write_dc_pixel(mut state, dst_dc, mut dst_lease.bm, dx, dy, blended)
+        }
+    }
+    checkin_bitmap(mut state, move dst_lease, true)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `MaskBlt` & `PlgBlt`
+// ---------------------------------------------------------------------------
+
+priv fn canonical_rop(code: u32) -> u32 {
+    match code & 0xFFu32 {
+        0x00u32 => BLACKNESS
+        0xFFu32 => WHITENESS
+        0x55u32 => DSTINVERT
+        0xAAu32 => DSTCOPY
+        0xF0u32 => PATCOPY
+        0x5Au32 => PATINVERT
+        0xCCu32 => SRCCOPY
+        0x66u32 => SRCINVERT
+        0xEEu32 => SRCPAINT
+        0x88u32 => SRCAND
+        0x33u32 => NOTSRCCOPY
+        c => c << 16u32
+    }
+}
+
+priv struct AffineSource {
+    bm: BitmapData
+    x: i32
+    y: i32
+    width: i64
+    height: i64
+    flip_x: bool
+    flip_y: bool
+    background: u32
+}
+
+priv fn build_affine_source(
+    mut state: Gdi32AState, src_hdc: u64, x_in: i32, y_in: i32, w_in: i32, h_in: i32, dest: DcState,
+) -> Option<AffineSource> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, src_hdc) { return .None }
+    let .Some(dc) = snapshot_dc_state(state, src_hdc) else { return .None }
+    let .Some(bm) = clone_bitmap_snapshot(mut state, dc.bitmap) else { return .None }
+    if !bm_is_valid_bpp(bm.bpp) { return .None }
+    let .Some((x0, y0, w, h)) = dc_device_transfer(dc, x_in, y_in, w_in, h_in) else { return .None }
+    let width = uabs_i32(w).to_i64()
+    let height = uabs_i32(h).to_i64()
+    if width == 0i64 || height == 0i64 { return .None }
+    let x = if w < 0i32 {
+        let .Some(v) = checked_add_i32(x0, w) else { return .None }
+        v
+    } else { x0 }
+    let y = if h < 0i32 {
+        let .Some(v) = checked_add_i32(y0, h) else { return .None }
+        v
+    } else { y0 }
+    if bm.bpp == 1u16 && !bm.is_dib {
+        let c0 = resolve_color(state, dest, dest.text_color)
+        let c1 = resolve_color(state, dest, dest.bk_color)
+        bm.colors = [c0, c1]
+    }
+    let background = resolve_color(state, dc, dc.bk_color)
+    .Some(AffineSource { bm: move bm, x, y, width, height, flip_x: w < 0i32, flip_y: h < 0i32, background })
+}
+
+priv fn affine_source_at(
+    src: AffineSource, u: I128, v: I128, det: I128, dw: i64, dh: i64, mode: i32,
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if mode == COLORONCOLOR || (mode != HALFTONE && dw >= src.width && dh >= src.height) {
+        let rx0 = i128_to_i64(u128_div(i128_mul(u, i128_from_i64(src.width)), det))
+        let ry0 = i128_to_i64(u128_div(i128_mul(v, i128_from_i64(src.height)), det))
+        let rx = if src.flip_x { src.width - 1i64 - rx0 } else { rx0 }
+        let ry = if src.flip_y { src.height - 1i64 - ry0 } else { ry0 }
+        let .Some(sx) = checked_add_i32(src.x, rx.to_i32()) else { return .None }
+        let .Some(sy) = checked_add_i32(src.y, ry.to_i32()) else { return .None }
+        return bm_get_rgba(src.bm, sx, sy)
+    }
+    let px0 = i128_to_i64(u128_div(i128_mul(u, i128_from_i64(dw)), det))
+    let py0 = i128_to_i64(u128_div(i128_mul(v, i128_from_i64(dh)), det))
+    let px = if src.flip_x { dw - 1i64 - px0 } else { px0 }
+    let py = if src.flip_y { dh - 1i64 - py0 } else { py0 }
+    sample_stretch_pixel(src.bm, src.x, src.y, src.width, src.height, dw, dh, px, py, mode, .None, 0u64, .None)
+}
+
+priv fn affine_transfer(
+    mut state: Gdi32AState,
+    dst_hdc: u64,
+    dc: DcState,
+    origin: GdiPoint,
+    ax: i64, ay: i64, bx: i64, by: i64,
+    source: Option<AffineSource>,
+    mask_h: u64,
+    x_mask: i32, y_mask: i32,
+    size_w: i64, size_h: i64,
+    repeat: bool,
+    fg: u32, bg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if Gdi32AHost.path_is_recording(dst_hdc) { return WIN32_FALSE }
+    let mask_snap: Option<BitmapData> = if mask_h == 0u64 {
+        .None
+    } else {
+        let .Some(ms) = clone_bitmap_snapshot(mut state, mask_h) else { return WIN32_FALSE }
+        if ms.bpp != 1u16 || ms.planes != 1u16 { return WIN32_FALSE }
+        if !repeat && (x_mask < 0i32 || y_mask < 0i32
+            || x_mask.to_i64() + size_w > ms.width.to_i64()
+            || y_mask.to_i64() + size_h > ms.height.to_i64())
+        {
+            return WIN32_FALSE
+        }
+        .Some(move ms)
+    }
+    let det_raw = i128_sub(i128_mul_i64(ax, by), i128_mul_i64(ay, bx))
+    let det_2 = i128_add(det_raw, det_raw)
+    if i128_is_zero(det_2) { return WIN32_FALSE }
+    let neg_det = i128_is_neg(det_2)
+    let det = i128_abs(det_2)
+    let dw = std.num.clamp(std.f64.round(std.f64.hypot(ax.to_f64(), ay.to_f64())), 1.0, std.i32.MAX.to_f64()).to_i64()
+    let dh = std.num.clamp(std.f64.round(std.f64.hypot(bx.to_f64(), by.to_f64())), 1.0, std.i32.MAX.to_f64()).to_i64()
+    let brush = resolve_dc_brush(state, dc, dc.brush)
+    let .Some(dst_lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return WIN32_FALSE }
+    if !bm_is_valid_bpp(dst_lease.bm.bpp) || !bm_valid_pixels(dst_lease.bm, true) {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    let ox = origin.x.to_i64()
+    let oy = origin.y.to_i64()
+    let left = std.num.max(std.num.min(std.num.min(ox, ox + ax), std.num.min(ox + bx, ox + ax + bx)), 0i64)
+    let top = std.num.max(std.num.min(std.num.min(oy, oy + ay), std.num.min(oy + by, oy + ay + by)), 0i64)
+    let right = std.num.min(std.num.max(std.num.max(ox, ox + ax), std.num.max(ox + bx, ox + ax + bx)), dst_lease.bm.width.to_i64())
+    let bottom = std.num.min(std.num.max(std.num.max(oy, oy + ay), std.num.max(oy + by, oy + ay + by)), dst_lease.bm.height.to_i64())
+    if left >= right || top >= bottom {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_TRUE
+    }
+    let cols = (right - left).to_u64()
+    let rows = (bottom - top).to_u64()
+    let .Some(area) = checked_mul64(cols, rows) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    if area > MAX_AFFINE_PIXELS {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    let out_px: Vec<u32> = Vec.with_capacity(area)
+    let out_ok: Vec<u8> = Vec.with_capacity(area)
+    let y = top.to_i32()
+    let y_end = bottom.to_i32()
+    let x_start = left.to_i32()
+    let x_end = right.to_i32()
+    while y < y_end {
+        let ry = (y.to_i64() - oy) * 2i64 + 1i64
+        let x = x_start
+        while x < x_end {
+            let sampled: Option<[u8; 4]> = if dc_accepts(dc, x, y) {
+                let rx = (x.to_i64() - ox) * 2i64 + 1i64
+                let u0 = i128_sub(i128_mul_i64(rx, by), i128_mul_i64(ry, bx))
+                let v0 = i128_sub(i128_mul_i64(ry, ax), i128_mul_i64(rx, ay))
+                let u = if neg_det { i128_neg(u0) } else { u0 }
+                let v = if neg_det { i128_neg(v0) } else { v0 }
+                if !i128_is_neg(u) && u128_cmp(u, det) < 0i32 && !i128_is_neg(v) && u128_cmp(v, det) < 0i32 {
+                    let rop_opt: Option<u32> = if mask_snap is .Some(ms) {
+                        let mx = rem_euclid_i64(x_mask.to_i64() + i128_to_i64(u128_div(i128_mul(u, i128_from_i64(size_w)), det)), ms.width.to_i64())
+                        let my = rem_euclid_i64(y_mask.to_i64() + i128_to_i64(u128_div(i128_mul(v, i128_from_i64(size_h)), det)), ms.height.to_i64())
+                        if bm_index_at(ms, mx.to_u64(), my.to_u64()) is .Some(bit) {
+                            .Some(if bit == 0u8 { bg } else { fg })
+                        } else { .None }
+                    } else { .Some(fg) }
+                    if rop_opt is .Some(rop) && rop != DSTCOPY {
+                        let rgba_opt: Option<[u8; 4]> = if is_pattern_only_rop(rop) {
+                            .Some([0u8, 0u8, 0u8, 0u8])
+                        } else if source is .Some(src) {
+                            if affine_source_at(src, u, v, det, dw, dh, dc.stretch_blt_mode) is .Some(pixel) {
+                                if !dst_lease.bm.is_dib && dst_lease.bm.bpp == 1u16 && src.bm.bpp != 1u16 {
+                                    let bv: u8 = if rgba_to_colorref(pixel) == src.background { 255u8 } else { 0u8 }
+                                    .Some([bv, bv, bv, 255u8])
+                                } else { .Some(pixel) }
+                            } else { .None }
+                        } else { .None }
+                        if rgba_opt is .Some(rgba) {
+                            if bm_get_rgba(dst_lease.bm, x, y) is .Some(old) {
+                                raster_pixel(dst_hdc, dc, brush, x, y, old, rgba, rop)
+                            } else { .None }
+                        } else { .None }
+                    } else { .None }
+                } else { .None }
+            } else { .None }
+            if sampled is .Some(px) {
+                out_px.push(rgba_to_u32(px))
+                out_ok.push(1u8)
+            } else {
+                out_px.push(0u32)
+                out_ok.push(0u8)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    for r in 0u64..rows {
+        let dy = top.to_i32() + r.to_i32()
+        let row_off = r * cols
+        for c in 0u64..cols {
+            if out_ok[row_off + c] != 0u8 {
+                let _ = write_dc_pixel(mut state, dc, mut dst_lease.bm, x_start + c.to_i32(), dy, u32_to_rgba(out_px[row_off + c]))
+            }
+        }
+    }
+    checkin_bitmap(mut state, move dst_lease, true)
+    WIN32_TRUE
+}
+
+pub fn gdi_mask_blt(
+    mut state: Gdi32AState,
+    dst: u64, x_in: i32, y_in: i32, w: i32, h: i32,
+    src: u64, sx: i32, sy: i32, mask: u64, mx: i32, my: i32, rop4: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, dst) { return WIN32_FALSE }
+    let .Some(dc) = snapshot_dc_state(state, dst) else { return WIN32_FALSE }
+    let .Some((x, y, dw, dh)) = dc_device_transfer(dc, x_in, y_in, w, h) else { return WIN32_FALSE }
+    let fg = canonical_rop(rop4 >> 16u32)
+    let bg = canonical_rop(rop4 >> 24u32)
+    let source: Option<AffineSource> = if !is_pattern_only_rop(fg) || (mask != 0u64 && !is_pattern_only_rop(bg)) {
+        let .Some(s) = build_affine_source(mut state, src, sx, sy, w, h, dc) else { return WIN32_FALSE }
+        .Some(move s)
+    } else {
+        .None
+    }
+    affine_transfer(
+        mut state, dst, dc, GdiPoint { x, y },
+        dw.to_i64(), 0i64, 0i64, dh.to_i64(),
+        source, mask, mx, my,
+        uabs_i32(w).to_i64(), uabs_i32(h).to_i64(),
+        false, fg, bg,
+    )
+}
+
+pub fn gdi_plg_blt(
+    mut state: Gdi32AState,
+    dst: u64, pts_va: u64, src: u64, x: i32, y: i32, w: i32, h: i32,
+    mask: u64, mx: i32, my: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_array(pts_va, 8u64, 3u64, false) { return WIN32_FALSE }
+    if !ensure_dc(mut state, dst) { return WIN32_FALSE }
+    let .Some(dc) = snapshot_dc_state(state, dst) else { return WIN32_FALSE }
+    let .Some(source) = build_affine_source(mut state, src, x, y, w, h, dc) else { return WIN32_FALSE }
+    let .Some(pa0) = rd_point(pts_va) else { return WIN32_FALSE }
+    let .Some(pb0) = rd_point(pts_va + 8u64) else { return WIN32_FALSE }
+    let .Some(pc0) = rd_point(pts_va + 16u64) else { return WIN32_FALSE }
+    let a = dc_device_point(dc, pa0)
+    let b = dc_device_point(dc, pb0)
+    let c = dc_device_point(dc, pc0)
+    affine_transfer(
+        mut state, dst, dc, a,
+        b.x.to_i64() - a.x.to_i64(), b.y.to_i64() - a.y.to_i64(),
+        c.x.to_i64() - a.x.to_i64(), c.y.to_i64() - a.y.to_i64(),
+        .Some(move source), mask, mx, my,
+        uabs_i32(w).to_i64(), uabs_i32(h).to_i64(),
+        true, SRCCOPY, DSTCOPY,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `GdiDrawStream` (nine-slice theme bitmap command, 112-byte Win64 struct)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SliceAxis {
+    src: i64
+    dst: i64
+    start: i64
+    end: i64
+    tile: bool
+}
+
+priv fn slice_axis_new(src_i: i32, dst_i: i32, start_u: u32, end_u: u32, flags: u32) -> Option<SliceAxis> {
+    let src = src_i.to_i64()
+    let dst = dst_i.to_i64()
+    let start = start_u.to_i64()
+    let end = end_u.to_i64()
+    if src <= 0i64 || dst <= 0i64 || start + end > src || (start + end == src && dst > src) {
+        return .None
+    }
+    .Some(SliceAxis { src, dst, start, end, tile: (flags & DS_TILE) != 0u32 })
+}
+
+priv fn slice_axis_at(a: SliceAxis, pos: i64) -> i32 {
+    if a.start + a.end > a.dst {
+        let cut = a.start * a.dst / (a.start + a.end)
+        if pos < cut { return (pos * a.start / cut).to_i32() }
+        return (a.src - a.end + (pos - cut) * a.end / (a.dst - cut)).to_i32()
+    }
+    if pos < a.start { return pos.to_i32() }
+    if pos >= a.dst - a.end { return (a.src - (a.dst - pos)).to_i32() }
+    let center = a.src - a.start - a.end
+    let off = if a.tile { (pos - a.start) % center } else { (pos - a.start) * center / (a.dst - a.start - a.end) }
+    (a.start + off).to_i32()
+}
+
+priv fn ds_reject(err: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(err)
+    WIN32_FALSE
+}
+
+pub fn gdi_draw_stream(
+    mut state: Gdi32AState, hdc: u64, size: u32, stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if size != DS_CMD_SIZE || !guest_buffer(stream_va, DS_CMD_SIZE.to_u64(), false) {
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let .Some(sig) = rd_u32(stream_va) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(reserved) = rd_u32(stream_va + 4u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(cmd_dc) = rd_u64(stream_va + 8u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(dst_rc) = rd_rect(stream_va + 16u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(version) = rd_u32(stream_va + 32u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(image) = rd_u64(stream_va + 40u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(operation) = rd_u32(stream_va + 48u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(clip_rc) = rd_rect(stream_va + 52u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(src_rc) = rd_rect(stream_va + 68u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(flags) = rd_u32(stream_va + 84u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(m_left) = rd_u32(stream_va + 88u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(m_right) = rd_u32(stream_va + 92u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(m_top) = rd_u32(stream_va + 96u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(m_bottom) = rd_u32(stream_va + 100u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+    let .Some(transparent) = rd_u32(stream_va + 104u64) else { return ds_reject(ERR_INVALID_PARAMETER) }
+
+    let known = DS_TILE | DS_ALPHA | DS_KEY | DS_TRUE_SIZE
+    if sig != DS_SIGNATURE || version != 1u32 || operation != 9u32 || reserved != 0u32
+        || cmd_dc != hdc || (flags & (known ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags & (DS_ALPHA | DS_KEY)) == (DS_ALPHA | DS_KEY)
+    {
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    if !ensure_dc(mut state, hdc) { return ds_reject(ERR_INVALID_HANDLE) }
+    let .Some(dc) = snapshot_dc_state(state, hdc) else { return ds_reject(ERR_INVALID_HANDLE) }
+    let .Some(src_snap) = clone_bitmap_snapshot(mut state, image) else { return ds_reject(ERR_INVALID_HANDLE) }
+    let .Some(dst_lease) = checkout_bitmap(mut state, dc.bitmap, true) else { return ds_reject(ERR_NOT_SUPPORTED) }
+    if !bm_valid_pixels(src_snap, false) || !bm_valid_pixels(dst_lease.bm, true)
+        || ((flags & DS_ALPHA) != 0u32 && src_snap.bpp != 32u16)
+        || src_rc.left < 0i32 || src_rc.top < 0i32
+        || src_rc.right <= src_rc.left || src_rc.bottom <= src_rc.top
+        || src_rc.right.to_u64() > src_snap.width || src_rc.bottom.to_u64() > src_snap.height
+    {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let .Some(w0) = checked_sub_i32(dst_rc.right, dst_rc.left) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let .Some(h0) = checked_sub_i32(dst_rc.bottom, dst_rc.top) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let sw = src_rc.right - src_rc.left
+    let sh = src_rc.bottom - src_rc.top
+    let w = if (flags & DS_TRUE_SIZE) != 0u32 { sw } else { w0 }
+    let h = if (flags & DS_TRUE_SIZE) != 0u32 { sh } else { h0 }
+    let .Some(ax) = slice_axis_new(sw, w, m_left, m_right, flags) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let .Some(ay) = slice_axis_new(sh, h, m_top, m_bottom, flags) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_INVALID_PARAMETER)
+    }
+    let .Some((x0, y0, dw, dh)) = dc_device_transfer(dc, dst_rc.left, dst_rc.top, w, h) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_FALSE
+    }
+    let left = x0.to_i64() + std.num.min(dw, 0i32).to_i64()
+    let top = y0.to_i64() + std.num.min(dh, 0i32).to_i64()
+    let width = uabs_i32(dw).to_i64()
+    let height = uabs_i32(dh).to_i64()
+    let l = std.num.max(left, 0i64)
+    let t = std.num.max(top, 0i64)
+    let r = std.num.min(left + width, dst_lease.bm.width.to_i64())
+    let b = std.num.min(top + height, dst_lease.bm.height.to_i64())
+    if clip_rc.right > clip_rc.left && clip_rc.bottom > clip_rc.top {
+        let ca = dc_device_edge(dc, GdiPoint { x: clip_rc.left, y: clip_rc.top })
+        let cz = dc_device_edge(dc, GdiPoint { x: clip_rc.right, y: clip_rc.bottom })
+        l = std.num.max(l, std.num.min(ca.x, cz.x).to_i64())
+        t = std.num.max(t, std.num.min(ca.y, cz.y).to_i64())
+        r = std.num.min(r, std.num.max(ca.x, cz.x).to_i64())
+        b = std.num.min(b, std.num.max(ca.y, cz.y).to_i64())
+    }
+    if l >= r || t >= b {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return WIN32_TRUE
+    }
+    let .Some(count) = checked_mul64((r - l).to_u64(), (b - t).to_u64()) else {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if count > MAX_STREAM_PIXELS {
+        checkin_bitmap(mut state, move dst_lease, false)
+        return ds_reject(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let out_px: Vec<u32> = Vec.with_capacity(count)
+    let out_ok: Vec<u8> = Vec.with_capacity(count)
+    let row = t
+    while row < b {
+        let v = if dh < 0i32 { height - 1i64 - (row - top) } else { row - top }
+        let sy = src_rc.top + slice_axis_at(ay, v * h.to_i64() / height)
+        let col = l
+        while col < r {
+            let dx = col.to_i32()
+            let dy = row.to_i32()
+            if !dc_accepts(dc, dx, dy) {
+                out_px.push(0u32)
+                out_ok.push(0u8)
+                col += 1i64
+                continue
+            }
+            let u = if dw < 0i32 { width - 1i64 - (col - left) } else { col - left }
+            let sx = src_rc.left + slice_axis_at(ax, u * w.to_i64() / width)
+            let .Some(px0) = bm_get_rgba(src_snap, sx, sy) else {
+                checkin_bitmap(mut state, move dst_lease, false)
+                return ds_reject(ERR_INVALID_PARAMETER)
+            }
+            if (flags & DS_KEY) != 0u32 && rgba_to_colorref(px0) == (transparent & RGB_MASK) {
+                out_px.push(0u32)
+                out_ok.push(0u8)
+                col += 1i64
+                continue
+            }
+            let px = px0
+            if (flags & DS_ALPHA) != 0u32 {
+                let .Some(old) = bm_get_rgba(dst_lease.bm, dx, dy) else {
+                    checkin_bitmap(mut state, move dst_lease, false)
+                    return ds_reject(ERR_INVALID_PARAMETER)
+                }
+                let inv = 255u32 - px[3].to_u32()
+                px = [
+                    sat_add_u8(px[0], (old[0].to_u32() * inv + 127u32) / 255u32)
+                    sat_add_u8(px[1], (old[1].to_u32() * inv + 127u32) / 255u32)
+                    sat_add_u8(px[2], (old[2].to_u32() * inv + 127u32) / 255u32)
+                    sat_add_u8(px[3], (old[3].to_u32() * inv + 127u32) / 255u32)
+                ]
+            }
+            out_px.push(rgba_to_u32(px))
+            out_ok.push(1u8)
+            col += 1i64
+        }
+        row += 1i64
+    }
+    let idx: u64 = 0u64
+    let r2 = t
+    while r2 < b {
+        let c2 = l
+        while c2 < r {
+            if out_ok[idx] != 0u8 {
+                if !write_dc_pixel(mut state, dc, mut dst_lease.bm, c2.to_i32(), r2.to_i32(), u32_to_rgba(out_px[idx])) {
+                    checkin_bitmap(mut state, move dst_lease, true)
+                    return ds_reject(ERR_INVALID_PARAMETER)
+                }
+            }
+            idx += 1u64
+            c2 += 1i64
+        }
+        r2 += 1i64
+    }
+    checkin_bitmap(mut state, move dst_lease, true)
+    WIN32_TRUE
+}

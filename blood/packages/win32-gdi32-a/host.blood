@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled host callback service for `win32_gdi32_a`.
+
+/// Decoupled host service contract bridging `win32_gdi32_a` to sibling
+/// packages (`win32-user-gdi-advapi`, `win32-gdi32-b`, `win32-kernel32`,
+/// `win32-opengl32`, `win32-dxgi`, `win32u`, `port-runner` guest callbacks).
+///
+/// The default `Gdi32AHost.Unavailable` layer is strictly fail-closed and
+/// never fabricates success for unimplemented cross-package operations.
+namespace win32_gdi32_a
+
+/// Display monitor metrics returned by `Gdi32AHost.display_metrics`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostDisplayMetrics {
+    pub origin_x: i32 = 0i32
+    pub origin_y: i32 = 0i32
+    pub width: i32 = 1280i32
+    pub height: i32 = 720i32
+    pub width_mm: i32 = 339i32
+    pub height_mm: i32 = 191i32
+    pub dpi: i32 = 96i32
+    pub refresh_hz: i32 = 60i32
+    pub has_palette: bool = false
+    pub size_palette: i32 = 0i32
+    pub exists: bool = true
+}
+
+/// Snapshot metadata for an `HBITMAP` owned by another package (e.g. `win32-user-gdi-advapi`).
+@derive(Copy, Default, Eq, Show)
+pub struct ExternalBitmapInfo {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub bpp: u16 = 32u16
+    pub stride: u64 = 0u64
+    pub byte_len: u64 = 0u64
+    pub top_down: bool = true
+    pub is_dib: bool = false
+    /// Non-zero when backed directly by a RW guest VA (e.g. `CreateDIBSection`).
+    pub guest_bits_va: u64 = 0u64
+}
+
+/// Snapshot metadata for an external `HBRUSH`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostBrushInfo {
+    pub style: u32 = 0u32
+    pub color: u32 = 0u32
+    pub hatch: u64 = 0u64
+}
+
+/// Snapshot metadata for an external `HPEN`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostPenInfo {
+    pub style: u32 = 0u32
+    pub width: i32 = 1i32
+    pub color: u32 = 0u32
+}
+
+/// Snapshot metadata for an external `HFONT`.
+@derive(Eq, Show)
+pub struct HostFontInfo {
+    pub height: i32 = 16i32
+    pub width: i32 = 0i32
+    pub weight: i32 = 400i32
+    pub italic: u8 = 0u8
+    pub underline: u8 = 0u8
+    pub strike_out: u8 = 0u8
+    pub charset: u8 = 0u8
+    pub pitch_and_family: u8 = 0u8
+    pub face: str = "System"
+}
+
+/// Public client-table entry matching Windows 11 `_ENTRY` layout (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ClientEntry {
+    pub index: u64 = 0u64
+    pub owner: u32 = 0u32
+    pub unique: u16 = 0u16
+    pub object_type: u8 = 0u8
+    pub flags: u8 = 0u8
+    pub user: u64 = 0u64
+}
+
+/// Decoupled host service for cross-package GDI, DC, user32, kernel32, font,
+/// path, metafile, ICM, DWM, DXGI/D3DKMT, and guest callback operations.
+pub service Gdi32AHost default Gdi32AHost.Unavailable {
+    // Guest VM span probe & callback validation
+    fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool
+    fn is_valid_callback(fn_va: u64) -> bool
+    fn call_guest_callback(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+    fn current_process_id() -> u32
+
+    // External GDI object bridge (`win32-user-gdi-advapi` / `win32-gdi32-b`)
+    fn external_object_type(handle: u64) -> u32
+    fn external_dc_current_object(hdc: u64, obj_type: u32) -> u64
+    fn external_dc_hwnd(hdc: u64) -> u64
+    fn external_dc_is_outer(hdc: u64) -> bool
+    fn external_bitmap_info(hbm: u64) -> Option<ExternalBitmapInfo>
+    fn external_bitmap_read(hbm: u64) -> Option<Vec<u8>>
+    fn external_bitmap_write(hbm: u64, bits: [u8]) -> bool
+    fn external_brush_info(hbr: u64) -> Option<HostBrushInfo>
+    fn external_pen_info(hpen: u64) -> Option<HostPenInfo>
+    fn external_font_info(hfont: u64) -> Option<HostFontInfo>
+    fn forget_dc_pixel_format(hdc: u64)
+
+    // Display & user32 window geometry
+    fn display_metrics(source: Option<u32>) -> HostDisplayMetrics
+    fn display_source_by_name(name: Option<str>) -> Option<u32>
+    fn display_topology_digest() -> u64
+    fn window_rect(hwnd: u64) -> Option<GdiRect>
+    fn client_rect(hwnd: u64) -> Option<GdiRect>
+    fn client_origin_screen(hwnd: u64) -> Option<GdiPoint>
+    fn window_shape_rects(hwnd: u64) -> Option<Vec<GdiRect>>
+    fn window_from_dc(hdc: u64) -> u64
+    fn invalidate_rect(hwnd: u64, rect: Option<GdiRect>, erase: bool) -> bool
+    fn window_display_source(hwnd: u64) -> Option<u32>
+
+    // Kernel32 global memory (for `CreateDIBPatternBrush` / `ExtCreatePen` `BS_DIBPATTERN`)
+    fn global_lock_info(hmem: u64) -> Option<(u64, u64)>
+    fn global_unlock(hmem: u64)
+
+    // Printer / `win32-gdi32-b` font, text, path, metafile, and ICM hooks
+    fn create_printer_dc(driver: str, device: str, output: str, devmode_va: u64, wide: bool, info_dc: bool) -> u64
+    /// `-1` = unavailable (use logical font fallback), `0` = failed, `1` = wrote `TEXTMETRICW`.
+    fn font_get_metrics_w(hdc: u64, hfont: u64, out_tmw_va: u64) -> i32
+    /// `-1` = unavailable (use logical font fallback), `0` = failed, `1` = wrote `SIZE`.
+    fn font_get_text_extent(hdc: u64, hfont: u64, text_va: u64, count: i32, wide: bool, out_size_va: u64) -> i32
+    /// `-1` = unavailable (fail honestly), `0` = failed, `1` = succeeded.
+    fn font_text_out(hdc: u64, x: i32, y: i32, text_va: u64, count: i32, wide: bool) -> i32
+    fn font_add_mem_resource(file_view_va: u64, size: u32, reserved_va: u64, num_fonts_va: u64) -> u64
+    fn font_remove_mem_resource(handle: u64) -> bool
+    fn font_set_eudc_enabled(enable: bool) -> bool
+    fn font_release(hfont: u64)
+
+    fn path_is_recording(hdc: u64) -> bool
+    fn path_move_to(hdc: u64, x: i32, y: i32)
+    fn path_record_box(hdc: u64, rect: GdiRect, has_corner: bool, cw: i32, ch: i32) -> bool
+    fn path_record_arc(hdc: u64, rect: GdiRect, start: GdiPoint, end: GdiPoint, clockwise: bool, kind: u8) -> bool
+    fn path_record_figures(hdc: u64, pts_xy: [i32], counts: [u32], closed: bool, from_current: bool, bezier: bool) -> bool
+    /// Expand a geometric pen stroke into device-space horizontal band rects (`.None` if unavailable/failed).
+    fn path_stroke_region(
+        hdc: u64,
+        width: i32,
+        style: u32,
+        miter_limit: f32,
+        dashes: [f64],
+        pts_xy: [i32],
+        counts: [u32],
+        closed: [u8],
+        clip: GdiRect,
+    ) -> Option<Vec<GdiRect>>
+
+    /// `0` = not recording, `4` = `OBJ_METADC`, `12` = `OBJ_ENHMETADC`.
+    fn meta_kind(hdc: u64) -> u32
+    fn meta_record_attr(hdc: u64, tag: u32, words: [u32]) -> bool
+    fn meta_start_page(hdc: u64) -> bool
+    fn meta_select_palette(hdc: u64, hpal: u64, entries: [u32]) -> bool
+    fn meta_select_dc_color(hdc: u64, stock_idx: u32, color: u32) -> bool
+    fn meta_record_clip(hdc: u64, rects: [GdiRect], mode: i32) -> bool
+    fn meta_record_words(hdc: u64, tag: u32, words: [u32], bounds: GdiRect, skip_bounds: bool) -> bool
+    fn meta_record_shape(hdc: u64, tag: u32, coords: [i32]) -> bool
+    fn meta_record_figures(hdc: u64, pts_xy: [i32], counts: [u32], closed: bool, from_current: bool, bezier: bool) -> bool
+    fn meta_record_gradient(hdc: u64, vertices: [u8], mesh: [u8], primitive_count: u32, mode: u32) -> bool
+    fn meta_record_pat_blt(hdc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool
+    fn meta_record_bitmap(
+        hdc_dst: u64,
+        hdc_src: u64,
+        kind: u32,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        rop_or_key: u32,
+    ) -> bool
+
+    fn icm_enabled(hdc: u64) -> bool
+    fn icm_translate_color(hdc: u64, color: u32) -> u32
+    /// Returns `count` corrected `PALETTEENTRY` words for `entries[first..first + count]`.
+    fn icm_correct_palette(hdc: u64, hpal: u64, entries: [u32], first: u32, count: u32) -> Option<Vec<u32>>
+
+    // Retail uniqueness counters (`#1004`, `#1015`, `#1016`), DWM (`#1005`), KMT gamma & adapter
+    fn adapter_population_digest() -> (u64, u64)
+    fn display_change_digest() -> u64
+    fn monitor_set_digest() -> u64
+    fn dwm_composition_enabled() -> bool
+    /// `1` = created & pinned, `0` = name collision (retry), `-1` = unavailable/error.
+    fn dwm_ensure_composed_event(name: str, initial_signaled: bool) -> i32
+    fn dwm_signal_composed_event(name: str)
+    fn kmt_gamma_for_source(source: u32) -> Option<Vec<u16>>
+    fn d3dkmt_open_adapter_from_gdi_display_name(desc_va: u64) -> i32
+}
+
+/// Honest fail-closed default `Gdi32AHost` when no host layer is wired.
+pub layer Gdi32AHost.Unavailable: Gdi32AHost {
+    fn probe_guest_buffer(va: u64, bytes: u64, _write: bool) -> bool {
+        bytes == 0u64 || (va != 0u64 && checked_add64(va, bytes).is_some())
+    }
+    fn is_valid_callback(fn_va: u64) -> bool { fn_va != 0u64 }
+    fn call_guest_callback(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
+    fn current_process_id() -> u32 { 4u32 }
+
+    fn external_object_type(_handle: u64) -> u32 { 0u32 }
+    fn external_dc_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 }
+    fn external_dc_is_outer(_hdc: u64) -> bool { false }
+    fn external_bitmap_info(_hbm: u64) -> Option<ExternalBitmapInfo> { .None }
+    fn external_bitmap_read(_hbm: u64) -> Option<Vec<u8>> { .None }
+    fn external_bitmap_write(_hbm: u64, _bits: [u8]) -> bool { false }
+    fn external_brush_info(_hbr: u64) -> Option<HostBrushInfo> { .None }
+    fn external_pen_info(_hpen: u64) -> Option<HostPenInfo> { .None }
+    fn external_font_info(_hfont: u64) -> Option<HostFontInfo> { .None }
+    fn forget_dc_pixel_format(_hdc: u64) {}
+
+    fn display_metrics(source: Option<u32>) -> HostDisplayMetrics {
+        if source is .Some(s) && s != 0u32 {
+            return HostDisplayMetrics { exists: false }
+        }
+        HostDisplayMetrics {}
+    }
+    fn display_source_by_name(name: Option<str>) -> Option<u32> {
+        match name {
+            .None => .Some(0u32)
+            .Some(n) => {
+                if n == "\\\\.\\DISPLAY1" || n == "DISPLAY" { .Some(0u32) } else { .None }
+            }
+        }
+    }
+    fn display_topology_digest() -> u64 { 1u64 }
+    fn window_rect(_hwnd: u64) -> Option<GdiRect> { .None }
+    fn client_rect(_hwnd: u64) -> Option<GdiRect> { .None }
+    fn client_origin_screen(_hwnd: u64) -> Option<GdiPoint> { .None }
+    fn window_shape_rects(_hwnd: u64) -> Option<Vec<GdiRect>> { .None }
+    fn window_from_dc(_hdc: u64) -> u64 { 0u64 }
+    fn invalidate_rect(_hwnd: u64, _rect: Option<GdiRect>, _erase: bool) -> bool { false }
+    fn window_display_source(_hwnd: u64) -> Option<u32> { .None }
+
+    fn global_lock_info(_hmem: u64) -> Option<(u64, u64)> { .None }
+    fn global_unlock(_hmem: u64) {}
+
+    fn create_printer_dc(_driver: str, _device: str, _output: str, _devmode_va: u64, _wide: bool, _info_dc: bool) -> u64 { 0u64 }
+    fn font_get_metrics_w(_hdc: u64, _hfont: u64, _out_tmw_va: u64) -> i32 { -1i32 }
+    fn font_get_text_extent(_hdc: u64, _hfont: u64, _text_va: u64, _count: i32, _wide: bool, _out_size_va: u64) -> i32 { -1i32 }
+    fn font_text_out(_hdc: u64, _x: i32, _y: i32, _text_va: u64, _count: i32, _wide: bool) -> i32 { -1i32 }
+    fn font_add_mem_resource(_file_view_va: u64, _size: u32, _reserved_va: u64, _num_fonts_va: u64) -> u64 { 0u64 }
+    fn font_remove_mem_resource(_handle: u64) -> bool { false }
+    fn font_set_eudc_enabled(_enable: bool) -> bool { false }
+    fn font_release(_hfont: u64) {}
+
+    fn path_is_recording(_hdc: u64) -> bool { false }
+    fn path_move_to(_hdc: u64, _x: i32, _y: i32) {}
+    fn path_record_box(_hdc: u64, _rect: GdiRect, _has_corner: bool, _cw: i32, _ch: i32) -> bool { false }
+    fn path_record_arc(_hdc: u64, _rect: GdiRect, _start: GdiPoint, _end: GdiPoint, _clockwise: bool, _kind: u8) -> bool { false }
+    fn path_record_figures(_hdc: u64, _pts_xy: [i32], _counts: [u32], _closed: bool, _from_current: bool, _bezier: bool) -> bool { false }
+    fn path_stroke_region(
+        _hdc: u64,
+        _width: i32,
+        _style: u32,
+        _miter_limit: f32,
+        _dashes: [f64],
+        _pts_xy: [i32],
+        _counts: [u32],
+        _closed: [u8],
+        _clip: GdiRect,
+    ) -> Option<Vec<GdiRect>> { .None }
+
+    fn meta_kind(_hdc: u64) -> u32 { 0u32 }
+    fn meta_record_attr(_hdc: u64, _tag: u32, _words: [u32]) -> bool { false }
+    fn meta_start_page(_hdc: u64) -> bool { false }
+    fn meta_select_palette(_hdc: u64, _hpal: u64, _entries: [u32]) -> bool { false }
+    fn meta_select_dc_color(_hdc: u64, _stock_idx: u32, _color: u32) -> bool { false }
+    fn meta_record_clip(_hdc: u64, _rects: [GdiRect], _mode: i32) -> bool { false }
+    fn meta_record_words(_hdc: u64, _tag: u32, _words: [u32], _bounds: GdiRect, _skip_bounds: bool) -> bool { false }
+    fn meta_record_shape(_hdc: u64, _tag: u32, _coords: [i32]) -> bool { false }
+    fn meta_record_figures(_hdc: u64, _pts_xy: [i32], _counts: [u32], _closed: bool, _from_current: bool, _bezier: bool) -> bool { false }
+    fn meta_record_gradient(_hdc: u64, _vertices: [u8], _mesh: [u8], _primitive_count: u32, _mode: u32) -> bool { false }
+    fn meta_record_pat_blt(_hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false }
+    fn meta_record_bitmap(
+        _hdc_dst: u64,
+        _hdc_src: u64,
+        _kind: u32,
+        _dx: i32,
+        _dy: i32,
+        _dw: i32,
+        _dh: i32,
+        _sx: i32,
+        _sy: i32,
+        _sw: i32,
+        _sh: i32,
+        _rop_or_key: u32,
+    ) -> bool { false }
+
+    fn icm_enabled(_hdc: u64) -> bool { false }
+    fn icm_translate_color(_hdc: u64, color: u32) -> u32 { color }
+    fn icm_correct_palette(_hdc: u64, _hpal: u64, _entries: [u32], _first: u32, _count: u32) -> Option<Vec<u32>> { .None }
+
+    fn adapter_population_digest() -> (u64, u64) { (0u64, 0u64) }
+    fn display_change_digest() -> u64 { 1u64 }
+    fn monitor_set_digest() -> u64 { 1u64 }
+    fn dwm_composition_enabled() -> bool { false }
+    fn dwm_ensure_composed_event(_name: str, _initial_signaled: bool) -> i32 { -1i32 }
+    fn dwm_signal_composed_event(_name: str) {}
+    fn kmt_gamma_for_source(_source: u32) -> Option<Vec<u16>> { .None }
+    fn d3dkmt_open_adapter_from_gdi_display_name(_desc_va: u64) -> i32 { NTSTATUS_UNSUCCESSFUL }
+}

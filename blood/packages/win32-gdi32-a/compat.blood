@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/{local,legacy,retail,local296,client}.rs.
+// Compatibility entry points from Wine 12.0-rc2 dlls/gdi32/{dc,objects,text}.c,
+// include/ntgdi.h, and dlls/win32u/gdiobj.c. Copyright 1993, 1994 Alexandre
+// Julliard, 1994 David W. Metcalfe, 1996 Niels de Carpentier, 1997 Bertho A.
+// Stultiens, 1997 Alex Korobka, 1999 Huw D M Davies, 2002, 2003 Shachar Shemesh,
+// 2007 Maarten Lankhorst, 2010 CodeWeavers, Aric Stewart, 2021 Jacek Caban for
+// CodeWeavers. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historical client/server GDI compatibility (`local.rs`, 17 exports), legacy
+/// entry points (`legacy.rs`, 6 exports), ordinal-only retail uniqueness
+/// counters (`#1004`, `#1015`, `#1016`), ordinal-only DWM composition session
+/// ID (`#1005`), and internal client-slot helpers (`client.rs`).
+namespace win32_gdi32_a
+
+priv const MAX_DWM_COLLISION_PROBES: u32 = 4096u32
+priv const NTGDI_OBJ_DC: u32 = 0x01_0000u32
+priv const NTGDI_OBJ_REGION: u32 = 0x04_0000u32
+priv const NTGDI_OBJ_METAFILE: u32 = 0x26_0000u32
+priv const NTGDI_OBJ_ENHMETAFILE: u32 = 0x46_0000u32
+priv const NTGDI_OBJ_METADC: u32 = 0x66_0000u32
+priv const CLIENT_SLOTS_MAX: u32 = 65535u32
+
+// ---------------------------------------------------------------------------
+// `local.rs` compatibility exports (17)
+// ---------------------------------------------------------------------------
+
+pub fn gdi_convert_identity(handle: u64) -> u64 { handle }
+pub fn gdi_select_local(_old: u64, next: u64) -> u64 { next }
+
+pub fn gdi_clean_cache_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if ensure_dc(mut state, hdc) && Gdi32AHost.meta_kind(hdc) == 0u32 {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERR_INVALID_HANDLE)
+        WIN32_FALSE
+    }
+}
+
+pub fn gdi_convert_and_check_dc(mut state: Gdi32AState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    if Gdi32AHost.meta_kind(hdc) != 0u32 && !Gdi32AHost.meta_start_page(hdc) {
+        return 0u64
+    }
+    hdc
+}
+
+pub fn gdi_release_local_dc(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    WIN32_TRUE
+}
+
+pub fn gdi_set_attrs(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    WIN32_TRUE
+}
+
+pub fn gdi_set_server_attr(mut state: Gdi32AState, _hdc: u64, _attr: u32) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// `legacy.rs` compatibility exports (6)
+// ---------------------------------------------------------------------------
+
+pub fn gdi_fix_brush_org_ex(_hdc: u64, _x: i32, _y: i32, _old: u64) -> i32 {
+    WIN32_FALSE
+}
+
+pub fn gdi_set_object_owner(mut state: Gdi32AState, handle: u64, _owner: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let saved = get_last_error()
+    let _ = gdi_get_object_type(mut state, handle)
+    set_last_error(saved)
+}
+
+pub fn gdi_dll_initialize(
+    mut state: Gdi32AState,
+    _instance: u64, reason: u32, _reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    match reason {
+        1u32 | 2u32 => {
+            if gdi_get_batch_limit(mut state) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        0u32 | 3u32 => gdi_flush(mut state)
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `GdiEntry13` (`DdQueryDisplaySettingsUniqueness`).
+pub fn gdi_entry_13(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let saved = get_last_error()
+    let digest = Gdi32AHost.display_topology_digest()
+    let gen = state.stamp_display.observe(digest, 0u64)
+    set_last_error(saved)
+    gen
+}
+
+pub fn gdi_enable_eudc(mut state: Gdi32AState, enable: i32) -> i32 needs { Gdi32AHost } {
+    let on = enable != 0i32
+    state.eudc_enabled = on
+    let _ = Gdi32AHost.font_set_eudc_enabled(on)
+    WIN32_TRUE
+}
+
+pub fn gdi_initialize_language_pack(_flags: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERR_NOT_SUPPORTED)
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Retail ordinal-only uniqueness counters (`#1004`, `#1015`, `#1016`)
+// ---------------------------------------------------------------------------
+
+/// `#1004` (`DrvQueryAdapterPopulationUniqueness`, ordinal-only).
+pub fn gdi_ord_1004_adapter_uniqueness(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let saved = get_last_error()
+    let (luid, umd) = Gdi32AHost.adapter_population_digest()
+    let gen = state.stamp_adapter.observe(luid, umd)
+    set_last_error(saved)
+    gen
+}
+
+/// `#1015` (`DrvQueryPrivateDisplayChangeUniqueness`, ordinal-only).
+pub fn gdi_ord_1015_display_change_uniqueness(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let saved = get_last_error()
+    let digest = Gdi32AHost.display_change_digest()
+    let gen = state.stamp_display_change.observe(digest, 0u64)
+    set_last_error(saved)
+    gen
+}
+
+/// `#1016` (`DrvQueryMonitorUniqueness`, ordinal-only).
+pub fn gdi_ord_1016_monitor_uniqueness(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let saved = get_last_error()
+    let digest = Gdi32AHost.monitor_set_digest()
+    let gen = state.stamp_monitor.observe(digest, 0u64)
+    set_last_error(saved)
+    gen
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal-only `#1005` (`DwmQueryCompositionId`, `local296.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_dwm_session(mut state: Gdi32AState, initial_signaled: bool) -> u32 needs { Gdi32AHost } {
+    if state.dwm_comp_id != 0u32 { return state.dwm_comp_id }
+    if !Gdi32AHost.dwm_composition_enabled() { return 0u32 }
+    let cand: u32 = 1u32
+    for _ in 0u32..MAX_DWM_COLLISION_PROBES {
+        let hex = fmt_hex_u32(cand)
+        let name = "DwmComposedEvent_$hex"
+        let rc = Gdi32AHost.dwm_ensure_composed_event(name, initial_signaled)
+        if rc == 1i32 {
+            state.dwm_comp_id = cand
+            state.dwm_comp_event = move name
+            return cand
+        }
+        if rc < 0i32 { return 0u32 }
+        let next = wrap_add_u32(cand, 1u32)
+        cand = if next == 0u32 { 1u32 } else { next }
+    }
+    0u32
+}
+
+/// Notify `#1005` that a guest DirectComposition commit recorded a composed frame.
+pub fn on_composed_frame(mut state: Gdi32AState) needs { Gdi32AHost } {
+    if state.dwm_comp_id != 0u32 {
+        Gdi32AHost.dwm_signal_composed_event(state.dwm_comp_event)
+        return
+    }
+    let id = ensure_dwm_session(mut state, true)
+    if id != 0u32 {
+        Gdi32AHost.dwm_signal_composed_event(state.dwm_comp_event)
+    }
+}
+
+/// `#1005` (`DwmQueryCompositionId`, ordinal-only).
+pub fn gdi_ord_1005_dwm_composition_id(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.dwm_comp_id != 0u32 { return state.dwm_comp_id }
+    let saved = get_last_error()
+    let id = ensure_dwm_session(mut state, false)
+    set_last_error(saved)
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Internal client-slot helpers (`client.rs`, for future `win32u` bridge)
+// ---------------------------------------------------------------------------
+
+pub fn client_init_cookie(mut state: Gdi32AState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.init_cookie == 0u64 {
+        let c = port_guest_mem.random_u64()
+        state.init_cookie = if c == 0u64 { 1u64 } else { c }
+    }
+    state.init_cookie
+}
+
+pub fn client_create_object(mut state: Gdi32AState, kind: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj_type = if kind == NTGDI_OBJ_METAFILE {
+        OBJ_METAFILE
+    } else if kind == NTGDI_OBJ_METADC {
+        OBJ_METADC
+    } else if kind == NTGDI_OBJ_ENHMETAFILE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let h = alloc_handle(mut state, GDI32A_CLIENT_TAG)
+    state.client_slots.handles.insert(h, obj_type)
+    let _ = CLIENT_SLOTS_MAX
+    let _ = NTGDI_OBJ_DC
+    let _ = NTGDI_OBJ_REGION
+    h
+}
+
+pub fn client_delete_object(mut state: Gdi32AState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.client_slots.handles.remove(handle).is_some() {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERR_INVALID_HANDLE)
+        WIN32_FALSE
+    }
+}
+
+pub fn client_set_dc_transfer(
+    mut state: Gdi32AState,
+    handle: u64, target: Option<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let self_pid = Gdi32AHost.current_process_id() & (3u32 ^ 0xFFFF_FFFFu32)
+    if target is .Some(t) && t == self_pid { return WIN32_FALSE }
+    let .Some(dc) = state.dcs.remove(handle) else { return WIN32_FALSE }
+    dc.transfer_target = target
+    state.dcs.insert(handle, move dc)
+    WIN32_TRUE
+}

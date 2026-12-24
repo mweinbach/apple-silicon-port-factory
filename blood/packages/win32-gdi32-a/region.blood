@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32.rs, gdi32/dc_ext.rs, gdi32/paint.rs,
+// and gdi32/client.rs (adapted from Wine 12.0-rc2 dlls/win32u/{region,clipping,dc}.c).
+// Copyright 1993-1995 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998-1999 Huw D M Davies, 1999 Alex Korobka, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Y-X-banded GDI region engine, lazy guest `RGNATTR` sync, scanline polygon
+/// contour builder, and region/clipping Win32 exports.
+namespace win32_gdi32_a
+
+priv const ATTR_CACHED: u32 = 0x01u32
+priv const ATTR_RGN_VALID: u32 = 0x10u32
+priv const ATTR_RGN_DIRTY: u32 = 0x20u32
+pub const MAX_CONTOUR_POINTS: u64 = 1_048_576u64
+priv const MAX_EDGE_VISITS: u64 = 67_108_864u64
+priv const REGION_OP_BUDGET: u64 = 33_554_432u64
+
+priv const OP_AND: u8 = 0u8
+priv const OP_OR: u8 = 1u8
+priv const OP_SUB: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Core `RegionData` construction & queries
+// ---------------------------------------------------------------------------
+
+pub fn region_empty() -> RegionData {
+    RegionData { rects: [], extents: GdiRect {} }
+}
+
+pub fn region_from_rect(l: i32, t: i32, r: i32, b: i32) -> RegionData {
+    let left = std.num.min(l, r)
+    let right = std.num.max(l, r)
+    let top = std.num.min(t, b)
+    let bottom = std.num.max(t, b)
+    if left == right || top == bottom {
+        return region_empty()
+    }
+    let rc = GdiRect { left, top, right, bottom }
+    let rects: Vec<GdiRect> = []
+    rects.push(rc)
+    RegionData { rects: move rects, extents: rc }
+}
+
+pub fn region_complexity(r: RegionData) -> i32 {
+    let n = r.rects.len()
+    if n == 0u64 { return NULLREGION }
+    if n == 1u64 { return SIMPLEREGION }
+    COMPLEXREGION
+}
+
+pub fn region_recompute_extents(mut r: RegionData) {
+    let n = r.rects.len()
+    if n == 0u64 {
+        r.extents = GdiRect {}
+        return
+    }
+    let left = std.i32.MAX
+    let right = std.i32.MIN
+    let top = r.rects[0u64].top
+    let bottom = r.rects[n - 1u64].bottom
+    for i in 0u64..n {
+        let rc = r.rects[i]
+        if rc.left < left { left = rc.left }
+        if rc.right > right { right = rc.right }
+    }
+    r.extents = GdiRect { left, top, right, bottom }
+}
+
+pub fn region_offset_checked(mut r: RegionData, dx: i32, dy: i32) -> bool {
+    let rc = r.extents
+    if checked_add_i32(rc.left, dx).is_none()
+        || checked_add_i32(rc.top, dy).is_none()
+        || checked_add_i32(rc.right, dx).is_none()
+        || checked_add_i32(rc.bottom, dy).is_none()
+    {
+        return false
+    }
+    if r.rects.is_empty() || (dx == 0i32 && dy == 0i32) { return true }
+    for cur in mut r.rects {
+        cur.left = wrap_add_i32(cur.left, dx)
+        cur.top = wrap_add_i32(cur.top, dy)
+        cur.right = wrap_add_i32(cur.right, dx)
+        cur.bottom = wrap_add_i32(cur.bottom, dy)
+    }
+    r.extents = GdiRect {
+        left: wrap_add_i32(rc.left, dx)
+        top: wrap_add_i32(rc.top, dy)
+        right: wrap_add_i32(rc.right, dx)
+        bottom: wrap_add_i32(rc.bottom, dy)
+    }
+    true
+}
+
+pub fn region_mirror(mut r: RegionData, width: i32) -> bool {
+    if checked_sub_i32(width, r.extents.right).is_none()
+        || checked_sub_i32(width, r.extents.left).is_none()
+    {
+        return false
+    }
+    let n = r.rects.len()
+    let i: u64 = 0u64
+    while i < n {
+        let band_top = r.rects[i].top
+        let end = i + 1u64
+        while end < n && r.rects[end].top == band_top {
+            end += 1u64
+        }
+        // Reverse band in place and reflect X.
+        let lo = i
+        let hi = end - 1u64
+        while lo < hi {
+            let a = r.rects[lo]
+            let b = r.rects[hi]
+            r.rects[lo] = b
+            r.rects[hi] = a
+            lo += 1u64
+            hi -= 1u64
+        }
+        for k in i..end {
+            let cur = r.rects[k]
+            let .Some(nl) = checked_sub_i32(width, cur.right) else { return false }
+            let .Some(nr) = checked_sub_i32(width, cur.left) else { return false }
+            r.rects[k] = GdiRect { left: nl, top: cur.top, right: nr, bottom: cur.bottom }
+        }
+        i = end
+    }
+    region_recompute_extents(mut r)
+    true
+}
+
+pub fn region_pt_in(r: RegionData, x: i32, y: i32) -> bool {
+    let n = r.rects.len()
+    if n == 0u64
+        || x < r.extents.left
+        || x >= r.extents.right
+        || y < r.extents.top
+        || y >= r.extents.bottom
+    {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let rc = r.rects[mid]
+        if rc.bottom <= y || (rc.top <= y && rc.right <= x) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n { return false }
+    let rc = r.rects[lo]
+    rc.top <= y && rc.left <= x
+}
+
+pub fn region_rect_in(r: RegionData, rc: GdiRect) -> bool {
+    let left = std.num.min(rc.left, rc.right)
+    let right = std.num.max(rc.left, rc.right)
+    let top = std.num.min(rc.top, rc.bottom)
+    let bottom = std.num.max(rc.top, rc.bottom)
+    if left >= right || top >= bottom || r.rects.is_empty() { return false }
+    if right <= r.extents.left
+        || left >= r.extents.right
+        || bottom <= r.extents.top
+        || top >= r.extents.bottom
+    {
+        return false
+    }
+    for i in 0u64..r.rects.len() {
+        let band = r.rects[i]
+        if band.top >= bottom { break }
+        if band.bottom > top && band.left < right && band.right > left {
+            return true
+        }
+    }
+    false
+}
+
+pub fn region_equals(a: RegionData, b: RegionData) -> bool {
+    if a.extents != b.extents || a.rects.len() != b.rects.len() { return false }
+    for i in 0u64..a.rects.len() {
+        if a.rects[i] != b.rects[i] { return false }
+    }
+    true
+}
+
+pub fn region_coalesce(mut rects: Vec<GdiRect>, prev_start: u64, cur_start: u64) -> u64 {
+    let n = rects.len()
+    if cur_start <= prev_start || cur_start >= n { return cur_start }
+    let prev_len = cur_start - prev_start
+    let band_top = rects[cur_start].top
+    let cur_len: u64 = 0u64
+    while cur_start + cur_len < n && rects[cur_start + cur_len].top == band_top {
+        cur_len += 1u64
+    }
+    if cur_len == prev_len && cur_len > 0u64 && rects[prev_start].bottom == rects[cur_start].top {
+        let same = for i in 0u64..prev_len {
+            if rects[prev_start + i].left != rects[cur_start + i].left
+                || rects[prev_start + i].right != rects[cur_start + i].right
+            {
+                break false
+            }
+        } else { true }
+        if same {
+            let new_bot = rects[cur_start].bottom
+            for i in 0u64..prev_len {
+                let old = rects[prev_start + i]
+                rects[prev_start + i] = GdiRect { left: old.left, top: old.top, right: old.right, bottom: new_bot }
+            }
+            for _ in 0u64..cur_len {
+                let _ = (try rects.pop()).is_ok()
+            }
+            return prev_start
+        }
+    }
+    cur_start
+}
+
+pub fn region_from_ellipse(l: i32, t: i32, r: i32, b: i32) -> Option<RegionData> {
+    let left = std.num.min(l, r)
+    let right = std.num.max(l, r)
+    let top = std.num.min(t, b)
+    let bottom = std.num.max(t, b)
+    let .Some(dw) = checked_sub_i32(right, left) else { return .None }
+    let .Some(dh) = checked_sub_i32(bottom, top) else { return .None }
+    let w = if dw > 0i32 { dw - 1i32 } else { 0i32 }
+    let h = if dh > 0i32 { dh - 1i32 } else { 0i32 }
+    if w <= 0i32 || h <= 0i32 { return .Some(region_empty()) }
+    if h > 4_194_304i32 { return .None }
+    let rx = w.to_f64() * 0.5
+    let ry = h.to_f64() * 0.5
+    let cx = left.to_f64() + rx
+    let cy = top.to_f64() + ry
+    let rects: Vec<GdiRect> = []
+    let prev_band: u64 = 0u64
+    let y = top
+    while y < top + h {
+        let dy = (y.to_f64() + 0.5) - cy
+        let norm = 1.0 - (dy * dy) / (ry * ry)
+        if norm > 0.0 {
+            let dx = rx * std.f64.sqrt(norm)
+            let x0 = std.f64.round(cx - dx).to_i64().to_i32()
+            let x1 = std.f64.round(cx + dx).to_i64().to_i32()
+            if x0 < x1 {
+                let cur_band = rects.len()
+                if cur_band >= MAX_REGION_RECTS { return .None }
+                rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1i32 })
+                prev_band = region_coalesce(mut rects, prev_band, cur_band)
+            }
+        }
+        y += 1i32
+    }
+    let reg = RegionData { rects: move rects, extents: GdiRect {} }
+    region_recompute_extents(mut reg)
+    .Some(move reg)
+}
+
+pub fn region_from_round_rect(l: i32, t: i32, r: i32, b: i32, cw: i32, ch: i32) -> Option<RegionData> {
+    let left = std.num.min(l, r)
+    let right = std.num.max(l, r)
+    let top = std.num.min(t, b)
+    let bottom = std.num.max(t, b)
+    let .Some(dw) = checked_sub_i32(right, left) else { return .None }
+    let .Some(dh) = checked_sub_i32(bottom, top) else { return .None }
+    let w = if dw > 0i32 { dw - 1i32 } else { 0i32 }
+    let h = if dh > 0i32 { dh - 1i32 } else { 0i32 }
+    if w <= 0i32 || h <= 0i32 { return .Some(region_empty()) }
+    let ew = std.num.min(sat_abs_i32(cw), w)
+    let eh = std.num.min(sat_abs_i32(ch), h)
+    if ew <= 1i32 || eh <= 1i32 {
+        return .Some(region_from_rect(left, top, left + w, top + h))
+    }
+    if h > 4_194_304i32 { return .None }
+    let rx = ew.to_f64() * 0.5
+    let ry = eh.to_f64() * 0.5
+    let rects: Vec<GdiRect> = []
+    let prev_band: u64 = 0u64
+    let y = top
+    while y < top + h {
+        let ym = y.to_f64() + 0.5
+        let inset = if ym < top.to_f64() + ry {
+            let dy = (top.to_f64() + ry) - ym
+            let t2 = std.f64.max(0.0, 1.0 - (dy * dy) / (ry * ry))
+            rx - rx * std.f64.sqrt(t2)
+        } else if ym > (top + h).to_f64() - ry {
+            let dy = ym - ((top + h).to_f64() - ry)
+            let t2 = std.f64.max(0.0, 1.0 - (dy * dy) / (ry * ry))
+            rx - rx * std.f64.sqrt(t2)
+        } else {
+            0.0
+        }
+        let x0 = std.f64.round(left.to_f64() + inset).to_i64().to_i32()
+        let x1 = std.f64.round((left + w).to_f64() - inset).to_i64().to_i32()
+        if x0 < x1 {
+            let cur_band = rects.len()
+            if cur_band >= MAX_REGION_RECTS { return .None }
+            rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1i32 })
+            prev_band = region_coalesce(mut rects, prev_band, cur_band)
+        }
+        y += 1i32
+    }
+    let reg = RegionData { rects: move rects, extents: GdiRect {} }
+    region_recompute_extents(mut reg)
+    .Some(move reg)
+}
+
+// ---------------------------------------------------------------------------
+// Band-sweep boolean operations (`AND`, `OR`, `DIFF`, `XOR`)
+// ---------------------------------------------------------------------------
+
+priv fn copy_band(mut out: Vec<GdiRect>, src: [GdiRect], start: u64, end: u64, top: i32, bottom: i32) {
+    for i in start..end {
+        out.push(GdiRect { left: src[i].left, top, right: src[i].right, bottom })
+    }
+}
+
+priv fn intersect_band(
+    mut out: Vec<GdiRect>,
+    r1: [GdiRect], s1: u64, e1: u64,
+    r2: [GdiRect], s2: u64, e2: u64,
+    top: i32, bottom: i32,
+) {
+    let i1 = s1
+    let i2 = s2
+    while i1 < e1 && i2 < e2 {
+        let l = std.num.max(r1[i1].left, r2[i2].left)
+        let r = std.num.min(r1[i1].right, r2[i2].right)
+        if l < r {
+            out.push(GdiRect { left: l, top, right: r, bottom })
+        }
+        if r1[i1].right < r2[i2].right {
+            i1 += 1u64
+        } else if r2[i2].right < r1[i1].right {
+            i2 += 1u64
+        } else {
+            i1 += 1u64
+            i2 += 1u64
+        }
+    }
+}
+
+priv fn merge_rect(mut out: Vec<GdiRect>, left: i32, right: i32, top: i32, bottom: i32) {
+    let n = out.len()
+    if n > 0u64 {
+        let last = out[n - 1u64]
+        if last.top == top && last.bottom == bottom && last.right >= left {
+            if last.right < right {
+                out[n - 1u64] = GdiRect { left: last.left, top, right, bottom }
+            }
+            return
+        }
+    }
+    out.push(GdiRect { left, top, right, bottom })
+}
+
+priv fn union_band(
+    mut out: Vec<GdiRect>,
+    r1: [GdiRect], s1: u64, e1: u64,
+    r2: [GdiRect], s2: u64, e2: u64,
+    top: i32, bottom: i32,
+) {
+    let i1 = s1
+    let i2 = s2
+    while i1 < e1 && i2 < e2 {
+        if r1[i1].left < r2[i2].left {
+            merge_rect(mut out, r1[i1].left, r1[i1].right, top, bottom)
+            i1 += 1u64
+        } else {
+            merge_rect(mut out, r2[i2].left, r2[i2].right, top, bottom)
+            i2 += 1u64
+        }
+    }
+    while i1 < e1 {
+        merge_rect(mut out, r1[i1].left, r1[i1].right, top, bottom)
+        i1 += 1u64
+    }
+    while i2 < e2 {
+        merge_rect(mut out, r2[i2].left, r2[i2].right, top, bottom)
+        i2 += 1u64
+    }
+}
+
+priv fn subtract_band(
+    mut out: Vec<GdiRect>,
+    r1: [GdiRect], s1: u64, e1: u64,
+    r2: [GdiRect], s2: u64, e2: u64,
+    top: i32, bottom: i32,
+) {
+    if s1 >= e1 { return }
+    let i1 = s1
+    let i2 = s2
+    let left = r1[s1].left
+    while i1 < e1 && i2 < e2 {
+        if r2[i2].right <= left {
+            i2 += 1u64
+        } else if r2[i2].left <= left {
+            left = r2[i2].right
+            if left >= r1[i1].right {
+                i1 += 1u64
+                if i1 < e1 { left = r1[i1].left }
+            } else {
+                i2 += 1u64
+            }
+        } else if r2[i2].left < r1[i1].right {
+            out.push(GdiRect { left, top, right: r2[i2].left, bottom })
+            left = r2[i2].right
+            if left >= r1[i1].right {
+                i1 += 1u64
+                if i1 < e1 { left = r1[i1].left }
+            } else {
+                i2 += 1u64
+            }
+        } else {
+            if r1[i1].right > left {
+                out.push(GdiRect { left, top, right: r1[i1].right, bottom })
+            }
+            i1 += 1u64
+            if i1 < e1 { left = r1[i1].left }
+        }
+    }
+    while i1 < e1 {
+        if r1[i1].right > left {
+            out.push(GdiRect { left, top, right: r1[i1].right, bottom })
+        }
+        i1 += 1u64
+        if i1 < e1 { left = r1[i1].left }
+    }
+}
+
+priv fn region_op(reg1: RegionData, reg2: RegionData, op: u8) -> Option<RegionData> {
+    let r1 = reg1.rects.view_of()
+    let r2 = reg2.rects.view_of()
+    let keep1 = op == OP_OR || op == OP_SUB
+    let keep2 = op == OP_OR
+    let out: Vec<GdiRect> = []
+    let remaining: u64 = REGION_OP_BUDGET
+    let i1: u64 = 0u64
+    let i2: u64 = 0u64
+    let ybot = std.num.min(reg1.extents.top, reg2.extents.top)
+    let prev_band: u64 = 0u64
+
+    while i1 < r1.len() && i2 < r2.len() {
+        let b1_end = i1 + 1u64
+        while b1_end < r1.len() && r1[b1_end].top == r1[i1].top { b1_end += 1u64 }
+        let b2_end = i2 + 1u64
+        while b2_end < r2.len() && r2[b2_end].top == r2[i2].top { b2_end += 1u64 }
+
+        let cur_band = out.len()
+        let ytop = if r1[i1].top < r2[i2].top {
+            let top = std.num.max(r1[i1].top, ybot)
+            let bot = std.num.min(r1[i1].bottom, r2[i2].top)
+            if top < bot && keep1 {
+                let need = b1_end - i1
+                if need > remaining || out.len() > MAX_REGION_RECTS { return .None }
+                remaining -= need
+                copy_band(mut out, r1, i1, b1_end, top, bot)
+            }
+            r2[i2].top
+        } else if r2[i2].top < r1[i1].top {
+            let top = std.num.max(r2[i2].top, ybot)
+            let bot = std.num.min(r2[i2].bottom, r1[i1].top)
+            if top < bot && keep2 {
+                let need = b2_end - i2
+                if need > remaining || out.len() > MAX_REGION_RECTS { return .None }
+                remaining -= need
+                copy_band(mut out, r2, i2, b2_end, top, bot)
+            }
+            r1[i1].top
+        } else {
+            r1[i1].top
+        }
+        if out.len() != cur_band {
+            prev_band = region_coalesce(mut out, prev_band, cur_band)
+        }
+
+        ybot = std.num.min(r1[i1].bottom, r2[i2].bottom)
+        let cur_band2 = out.len()
+        if ybot > ytop {
+            let need = (b1_end - i1) + (b2_end - i2)
+            if need > remaining || out.len() > MAX_REGION_RECTS { return .None }
+            remaining -= need
+            if op == OP_AND {
+                intersect_band(mut out, r1, i1, b1_end, r2, i2, b2_end, ytop, ybot)
+            } else if op == OP_OR {
+                union_band(mut out, r1, i1, b1_end, r2, i2, b2_end, ytop, ybot)
+            } else {
+                subtract_band(mut out, r1, i1, b1_end, r2, i2, b2_end, ytop, ybot)
+            }
+        }
+        if out.len() != cur_band2 {
+            prev_band = region_coalesce(mut out, prev_band, cur_band2)
+        }
+        if r1[i1].bottom == ybot { i1 = b1_end }
+        if r2[i2].bottom == ybot { i2 = b2_end }
+    }
+
+    if i1 < r1.len() && keep1 {
+        while i1 < r1.len() {
+            let b1_end = i1 + 1u64
+            while b1_end < r1.len() && r1[b1_end].top == r1[i1].top { b1_end += 1u64 }
+            let cur_band = out.len()
+            let top = std.num.max(r1[i1].top, ybot)
+            if top < r1[i1].bottom {
+                let need = b1_end - i1
+                if need > remaining || out.len() > MAX_REGION_RECTS { return .None }
+                remaining -= need
+                copy_band(mut out, r1, i1, b1_end, top, r1[i1].bottom)
+            }
+            if out.len() != cur_band {
+                prev_band = region_coalesce(mut out, prev_band, cur_band)
+            }
+            i1 = b1_end
+        }
+    } else if i2 < r2.len() && keep2 {
+        while i2 < r2.len() {
+            let b2_end = i2 + 1u64
+            while b2_end < r2.len() && r2[b2_end].top == r2[i2].top { b2_end += 1u64 }
+            let cur_band = out.len()
+            let top = std.num.max(r2[i2].top, ybot)
+            if top < r2[i2].bottom {
+                let need = b2_end - i2
+                if need > remaining || out.len() > MAX_REGION_RECTS { return .None }
+                remaining -= need
+                copy_band(mut out, r2, i2, b2_end, top, r2[i2].bottom)
+            }
+            if out.len() != cur_band {
+                prev_band = region_coalesce(mut out, prev_band, cur_band)
+            }
+            i2 = b2_end
+        }
+    }
+
+    if out.len() > MAX_REGION_RECTS { return .None }
+    let res = RegionData { rects: move out, extents: GdiRect {} }
+    region_recompute_extents(mut res)
+    .Some(move res)
+}
+
+pub fn region_intersect(a: RegionData, b: RegionData) -> Option<RegionData> {
+    if a.rects.is_empty()
+        || b.rects.is_empty()
+        || a.extents.right <= b.extents.left
+        || b.extents.right <= a.extents.left
+        || a.extents.bottom <= b.extents.top
+        || b.extents.bottom <= a.extents.top
+    {
+        return .Some(region_empty())
+    }
+    region_op(a, b, OP_AND)
+}
+
+pub fn region_union(a: RegionData, b: RegionData) -> Option<RegionData> {
+    if a.rects.is_empty() { return .Some(clone_region(b)) }
+    if b.rects.is_empty() { return .Some(clone_region(a)) }
+    region_op(a, b, OP_OR)
+}
+
+pub fn region_subtract(a: RegionData, b: RegionData) -> Option<RegionData> {
+    if a.rects.is_empty() { return .Some(region_empty()) }
+    if b.rects.is_empty()
+        || a.extents.right <= b.extents.left
+        || b.extents.right <= a.extents.left
+        || a.extents.bottom <= b.extents.top
+        || b.extents.bottom <= a.extents.top
+    {
+        return .Some(clone_region(a))
+    }
+    region_op(a, b, OP_SUB)
+}
+
+pub fn region_xor(a: RegionData, b: RegionData) -> Option<RegionData> {
+    let .Some(ab) = region_subtract(a, b) else { return .None }
+    let .Some(ba) = region_subtract(b, a) else { return .None }
+    region_union(ab, ba)
+}
+
+// ---------------------------------------------------------------------------
+// Polygon scanline contour rasterizer (`RegionData::contours`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct PolyEdge {
+    a: GdiPoint
+    b: GdiPoint
+    ymin: i32
+    ymax: i32
+}
+
+@derive(Copy, Eq)
+priv struct ScanHit {
+    x: i32
+    dir: i32
+}
+
+pub fn edge_x_at(a: GdiPoint, b: GdiPoint, y: i32) -> i32 {
+    let (p, q) = if a.x >= b.x { (a, b) } else { (b, a) }
+    let num = i128_mul_i64(y.to_i64() - p.y.to_i64(), q.x.to_i64() - p.x.to_i64())
+    let den = i128_from_i64(q.y.to_i64() - p.y.to_i64())
+    let quot = i128_div_trunc(num, den)
+    let sum = i128_add(i128_from_i64(p.x.to_i64()), quot)
+    clamp_i64_i32(i128_to_i64_clamped(sum))
+}
+
+priv fn sort_edges(mut edges: Vec<PolyEdge>) {
+    edges.sort_by { a, b =>
+        if a.ymin < b.ymin { .Less }
+        else if a.ymin > b.ymin { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn sort_hits(mut hits: Vec<ScanHit>) {
+    hits.sort_by { a, b =>
+        if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else if a.dir < b.dir { .Less }
+        else if a.dir > b.dir { .Greater }
+        else { .Equal }
+    }
+}
+
+/// Convert flat `(pts, counts)` polygon contours into a Y-X-banded `RegionData`.
+pub fn region_from_contours_flat(
+    pts: [GdiPoint],
+    counts: [u32],
+    winding: bool,
+    clip: Option<GdiRect>,
+) -> Option<RegionData> {
+    let edges: Vec<PolyEdge> = []
+    let remaining: u64 = MAX_CONTOUR_POINTS
+    let cursor: u64 = 0u64
+    let has_edge = false
+    let y0: i32 = std.i32.MAX
+    let y1: i32 = std.i32.MIN
+    for f in 0u64..counts.len() {
+        let cnt = counts[f].to_u64()
+        if cnt >= 3u64 {
+            if cnt > remaining { return .None }
+            remaining -= cnt
+            for i in 0u64..cnt {
+                let a = pts[cursor + i]
+                let b = pts[cursor + ((i + 1u64) % cnt)]
+                if a.y != b.y {
+                    let mn = std.num.min(a.y, b.y)
+                    let mx = std.num.max(a.y, b.y)
+                    edges.push(PolyEdge { a, b, ymin: mn, ymax: mx })
+                    if !has_edge || mn < y0 { y0 = mn }
+                    if !has_edge || mx > y1 { y1 = mx }
+                    has_edge = true
+                }
+            }
+        }
+        cursor += cnt
+    }
+    if !has_edge { return .Some(region_empty()) }
+    if clip is .Some(rc) {
+        y0 = std.num.max(y0, rc.top)
+        y1 = std.num.min(y1, rc.bottom)
+    }
+    if y0 >= y1 { return .Some(region_empty()) }
+
+    // Fast path for a single axis-aligned rectangle.
+    if edges.len() == 2u64 {
+        let e0 = edges[0u64]
+        let e1 = edges[1u64]
+        if e0.a.x == e0.b.x && e1.a.x == e1.b.x && e0.ymin <= y0 && e0.ymax >= y1 && e1.ymin <= y0 && e1.ymax >= y1 {
+            let left = std.num.min(e0.a.x, e1.a.x)
+            let right = std.num.max(e0.a.x, e1.a.x)
+            if clip is .Some(rc) {
+                left = std.num.max(left, rc.left)
+                right = std.num.min(right, rc.right)
+            }
+            return .Some(if left < right { region_from_rect(left, y0, right, y1) } else { region_empty() })
+        }
+    }
+    if (y1.to_i64() - y0.to_i64()) > 4_194_304i64 { return .None }
+    sort_edges(mut edges)
+
+    let visits: u64 = MAX_EDGE_VISITS
+    let active: Vec<PolyEdge> = Vec.with_capacity(edges.len())
+    let hits: Vec<ScanHit> = Vec.with_capacity(edges.len())
+    let rects: Vec<GdiRect> = []
+    let next: u64 = 0u64
+    let previous: u64 = 0u64
+    let y = y0
+    while y < y1 {
+        let write_i: u64 = 0u64
+        for read_i in 0u64..active.len() {
+            let ae = active[read_i]
+            if ae.ymax > y {
+                active[write_i] = ae
+                write_i += 1u64
+            }
+        }
+        while active.len() > write_i {
+            let _ = (try active.pop()).is_ok()
+        }
+        while next < edges.len() {
+            let e = edges[next]
+            if e.ymin > y { break }
+            if e.ymax > y { active.push(e) }
+            next += 1u64
+        }
+        if active.len() > visits { return .None }
+        visits -= active.len()
+        hits.clear()
+        for k in 0u64..active.len() {
+            let e = active[k]
+            hits.push(ScanHit { x: edge_x_at(e.a, e.b, y), dir: if e.a.y < e.b.y { 1i32 } else { -1i32 } })
+        }
+        sort_hits(mut hits)
+        let cur = rects.len()
+        let level: i32 = 0i32
+        let start: i32 = 0i32
+        for k in 0u64..hits.len() {
+            let h = hits[k]
+            let inside = if winding { level != 0i32 } else { (level & 1i32) != 0i32 }
+            if inside && h.x > start {
+                let l = start
+                let r = h.x
+                if clip is .Some(rc) {
+                    l = std.num.max(l, rc.left)
+                    r = std.num.min(r, rc.right)
+                }
+                if l < r {
+                    if rects.len() > cur && rects[rects.len() - 1u64].right == l {
+                        let last = rects[rects.len() - 1u64]
+                        rects[rects.len() - 1u64] = GdiRect { left: last.left, top: last.top, right: r, bottom: last.bottom }
+                    } else {
+                        if rects.len() >= MAX_REGION_RECTS { return .None }
+                        rects.push(GdiRect { left: l, top: y, right: r, bottom: y + 1i32 })
+                    }
+                }
+            }
+            level += h.dir
+            start = h.x
+        }
+        if rects.len() > cur {
+            previous = region_coalesce(mut rects, previous, cur)
+        }
+        y += 1i32
+    }
+    let reg = RegionData { rects: move rects, extents: GdiRect {} }
+    region_recompute_extents(mut reg)
+    .Some(move reg)
+}
+
+// ---------------------------------------------------------------------------
+// `RegionObj` + lazy guest `RGNATTR` synchronization
+// ---------------------------------------------------------------------------
+
+priv fn valid_rgn_coord(v: i32) -> bool {
+    let hi = v.cast_unsigned() & 0xF800_0000u32
+    hi == 0u32 || hi == 0xF800_0000u32
+}
+
+priv fn valid_rgn_rect(r: GdiRect) -> bool {
+    valid_rgn_coord(r.left) && valid_rgn_coord(r.top) && valid_rgn_coord(r.right) && valid_rgn_coord(r.bottom)
+}
+
+pub fn region_obj_sync_from_guest(mut obj: RegionObj) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if obj.attr_va == 0u64 { return true }
+    if !guest_buffer(obj.attr_va, RGNATTR_BYTES, false) { return false }
+    let .Some(flags) = rd_u32(obj.attr_va) else { return false }
+    let .Some(complexity) = rd_i32(obj.attr_va + 4u64) else { return false }
+    let .Some(rc) = rd_rect(obj.attr_va + 8u64) else { return false }
+    if (flags & (ATTR_RGN_VALID | ATTR_CACHED)) != ATTR_RGN_VALID { return false }
+    if (flags & ATTR_RGN_DIRTY) == 0u32 { return true }
+    let next = if complexity == NULLREGION {
+        region_empty()
+    } else if complexity == SIMPLEREGION {
+        if !valid_rgn_rect(rc) { return false }
+        region_from_rect(rc.left, rc.top, rc.right, rc.bottom)
+    } else {
+        return true
+    }
+    if !guest_buffer(obj.attr_va, 4u64, true) { return false }
+    obj.data = move next
+    wr_u32(obj.attr_va, flags & (ATTR_RGN_DIRTY ^ 0xFFFF_FFFFu32))
+}
+
+pub fn region_obj_sync_to_guest(obj: RegionObj) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if obj.attr_va == 0u64 { return }
+    if !guest_buffer(obj.attr_va, RGNATTR_BYTES, false) { return }
+    let .Some(flags) = rd_u32(obj.attr_va) else { return }
+    if (flags & ATTR_RGN_VALID) == 0u32 { return }
+    if !guest_buffer(obj.attr_va, RGNATTR_BYTES, true) { return }
+    let _ = wr_u32(obj.attr_va + 4u64, region_complexity(obj.data).cast_unsigned())
+    let _ = wr_rect(obj.attr_va + 8u64, obj.data.extents)
+}
+
+pub fn alloc_region(mut state: Gdi32AState, move data: RegionData) -> u64 {
+    let h = alloc_handle(mut state, GDI32A_REGION_TAG)
+    state.regions.insert(h, RegionObj { data: move data, attr_va: 0u64, attr_len: 0u64 })
+    h
+}
+
+pub fn snapshot_region(
+    mut state: Gdi32AState,
+    hrgn: u64,
+) -> Option<RegionData> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(obj) = state.regions.remove(hrgn) else { return .None }
+    let ok = region_obj_sync_from_guest(mut obj)
+    let res: Option<RegionData> = if ok { .Some(clone_region(obj.data)) } else { .None }
+    state.regions.insert(hrgn, move obj)
+    move res
+}
+
+pub fn replace_region(
+    mut state: Gdi32AState,
+    hrgn: u64,
+    move next: RegionData,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(obj) = state.regions.remove(hrgn) else { return RGN_ERROR }
+    let out = if region_obj_sync_from_guest(mut obj) {
+        let c = region_complexity(next)
+        obj.data = move next
+        region_obj_sync_to_guest(obj)
+        c
+    } else {
+        RGN_ERROR
+    }
+    state.regions.insert(hrgn, move obj)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exported Region & Clipping Win32 APIs
+// ---------------------------------------------------------------------------
+
+pub fn gdi_create_rect_rgn(mut state: Gdi32AState, l: i32, t: i32, r: i32, b: i32) -> u64 {
+    if state.destroyed { return 0u64 }
+    alloc_region(mut state, region_from_rect(l, t, r, b))
+}
+
+pub fn gdi_create_rect_rgn_indirect(
+    mut state: Gdi32AState,
+    rc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(rc_va, 16u64, false) { return 0u64 }
+    let .Some(rc) = rd_rect(rc_va) else { return 0u64 }
+    alloc_region(mut state, region_from_rect(rc.left, rc.top, rc.right, rc.bottom))
+}
+
+pub fn gdi_set_rect_rgn(
+    mut state: Gdi32AState,
+    hrgn: u64, l: i32, t: i32, r: i32, b: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if replace_region(mut state, hrgn, region_from_rect(l, t, r, b)) == RGN_ERROR {
+        WIN32_FALSE
+    } else {
+        WIN32_TRUE
+    }
+}
+
+pub fn gdi_create_elliptic_rgn(mut state: Gdi32AState, l: i32, t: i32, r: i32, b: i32) -> u64 {
+    if state.destroyed { return 0u64 }
+    if move region_from_ellipse(l, t, r, b) is .Some(reg) { alloc_region(mut state, move reg) } else { 0u64 }
+}
+
+pub fn gdi_create_elliptic_rgn_indirect(
+    mut state: Gdi32AState,
+    rc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed || !guest_buffer(rc_va, 16u64, false) { return 0u64 }
+    let .Some(rc) = rd_rect(rc_va) else { return 0u64 }
+    gdi_create_elliptic_rgn(mut state, rc.left, rc.top, rc.right, rc.bottom)
+}
+
+pub fn gdi_create_round_rect_rgn(
+    mut state: Gdi32AState,
+    l: i32, t: i32, r: i32, b: i32, w: i32, h: i32,
+) -> u64 {
+    if state.destroyed { return 0u64 }
+    if move region_from_round_rect(l, t, r, b, w, h) is .Some(reg) { alloc_region(mut state, move reg) } else { 0u64 }
+}
+
+pub fn gdi_combine_rgn(
+    mut state: Gdi32AState,
+    dst: u64, s1: u64, s2: u64, mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !state.regions.contains(dst) { return RGN_ERROR }
+    let .Some(r1) = snapshot_region(mut state, s1) else { return RGN_ERROR }
+    let res: Option<RegionData> = if mode == RGN_COPY {
+        .Some(move r1)
+    } else if mode == RGN_AND || mode == RGN_OR || mode == RGN_XOR || mode == RGN_DIFF {
+        let .Some(r2) = snapshot_region(mut state, s2) else { return RGN_ERROR }
+        if mode == RGN_AND { region_intersect(r1, r2) }
+        else if mode == RGN_OR { region_union(r1, r2) }
+        else if mode == RGN_XOR { region_xor(r1, r2) }
+        else { region_subtract(r1, r2) }
+    } else {
+        return RGN_ERROR
+    }
+    let .Some(out) = move res else { return RGN_ERROR }
+    replace_region(mut state, dst, move out)
+}
+
+pub fn gdi_get_rgn_box(
+    mut state: Gdi32AState,
+    hrgn: u64,
+    rc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(rc_va, 16u64, true) { return RGN_ERROR }
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return RGN_ERROR }
+    let _ = wr_rect(rc_va, r.extents)
+    region_complexity(r)
+}
+
+pub fn gdi_offset_rgn(
+    mut state: Gdi32AState,
+    hrgn: u64, dx: i32, dy: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return RGN_ERROR }
+    if !region_offset_checked(mut r, dx, dy) { return RGN_ERROR }
+    replace_region(mut state, hrgn, move r)
+}
+
+pub fn gdi_pt_in_region(
+    mut state: Gdi32AState,
+    hrgn: u64, x: i32, y: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
+    if region_pt_in(r, x, y) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_rect_in_region(
+    mut state: Gdi32AState,
+    hrgn: u64,
+    rc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(rc_va, 16u64, false) { return WIN32_FALSE }
+    let .Some(rc) = rd_rect(rc_va) else { return WIN32_FALSE }
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
+    if region_rect_in(r, rc) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_equal_rgn(
+    mut state: Gdi32AState,
+    h1: u64, h2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(r1) = snapshot_region(mut state, h1) else { return WIN32_FALSE }
+    if h1 == h2 { return WIN32_TRUE }
+    let .Some(r2) = snapshot_region(mut state, h2) else { return WIN32_FALSE }
+    if region_equals(r1, r2) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_get_region_data(
+    mut state: Gdi32AState,
+    hrgn: u64, count: u32, data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return 0u32 }
+    let n_rects = r.rects.len()
+    let rgn_size = n_rects * 16u64
+    let total = 32u64 + rgn_size
+    if data_va == 0u64 { return low_u32(total) }
+    if count.to_u64() < total || !guest_buffer(data_va, total, true) { return 0u32 }
+    let _ = wr_u32(data_va, 32u32)
+    let _ = wr_u32(data_va + 4u64, 1u32)
+    let _ = wr_u32(data_va + 8u64, low_u32(n_rects))
+    let _ = wr_u32(data_va + 12u64, low_u32(rgn_size))
+    let _ = wr_rect(data_va + 16u64, r.extents)
+    for i in 0u64..n_rects {
+        let _ = wr_rect(data_va + 32u64 + i * 16u64, r.rects[i])
+    }
+    low_u32(total)
+}
+

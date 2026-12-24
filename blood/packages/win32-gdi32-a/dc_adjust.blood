@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/{adjust,bounds,batch}.rs
+// (adapted from Wine 12.0-rc2 dlls/win32u/dc.c, dibdrv/dc.c, and include/wingdi.h).
+// Copyright 1993 Alexandre Julliard, 2011 Huw Davies for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `HALFTONE` `COLORADJUSTMENT` (CIE 1931 Bradford chromatic adaptation + gamma
+/// LUT), shared DC bounds rectangle tracking (`SetBoundsRect`/`GetBoundsRect`),
+/// and per-thread `SetPixelV` batching (`GdiFlush`/`GdiGetBatchLimit`/
+/// `GdiSetBatchLimit`).
+namespace win32_gdi32_a
+
+// ---------------------------------------------------------------------------
+// `COLORADJUSTMENT`
+// ---------------------------------------------------------------------------
+
+pub fn default_color_adj() -> ColorAdjSettings {
+    ColorAdjSettings {}
+}
+
+priv fn color_adj_valid(s: ColorAdjSettings) -> bool {
+    s.size == 24u16
+        && (s.flags & ((CA_NEGATIVE | CA_LOG_FILTER) ^ 0xFFFFu16)) == 0u16
+        && s.illuminant <= 8u16
+        && s.gamma_r >= 2500u16 && s.gamma_r <= 65000u16
+        && s.gamma_g >= 2500u16 && s.gamma_g <= 65000u16
+        && s.gamma_b >= 2500u16 && s.gamma_b <= 65000u16
+        && s.ref_black <= 4000u16
+        && s.ref_white >= 6000u16 && s.ref_white <= 10000u16
+        && s.contrast >= -100i16 && s.contrast <= 100i16
+        && s.brightness >= -100i16 && s.brightness <= 100i16
+        && s.colorfulness >= -100i16 && s.colorfulness <= 100i16
+        && s.tint >= -100i16 && s.tint <= 100i16
+}
+
+priv fn mul3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+priv fn illuminant_white(idx: u16) -> (f64, f64) {
+    match idx {
+        1u16 => (0.44758, 0.40745)
+        2u16 => (0.34842, 0.35161)
+        3u16 => (0.31006, 0.31616)
+        4u16 => (0.34570, 0.35850)
+        5u16 => (0.33243, 0.34744)
+        7u16 => (0.29903, 0.31488)
+        8u16 => (0.37210, 0.37510)
+        _ => (0.31270, 0.32900)
+    }
+}
+
+priv fn build_curve(gamma: u16, min_v: f64, span: f64, linearize: bool) -> [f64; 256] {
+    let out: [f64; 256] = [0.0; 256]
+    let g = gamma.to_f64() / 10000.0
+    for i in 0u64..256u64 {
+        let raw = (i.to_f64() * 10000.0 / 255.0 - min_v) / span
+        let clamped = std.f64.clamp(raw, 0.0, 1.0)
+        let val = std.f64.pow(clamped, g)
+        out[i] = if !linearize {
+            val
+        } else if val <= 0.04045 {
+            val / 12.92
+        } else {
+            std.f64.pow((val + 0.055) / 1.055, 2.4)
+        }
+    }
+    out
+}
+
+pub fn build_color_adjustment(s: ColorAdjSettings) -> ColorAdjustment {
+    let min_v = s.ref_black.to_f64()
+    let span = (s.ref_white - s.ref_black).to_f64()
+    let has_matrix = s.illuminant != 0u16 && s.illuminant != ILLUMINANT_D65
+    let cr = build_curve(s.gamma_r, min_v, span, has_matrix)
+    let cg = build_curve(s.gamma_g, min_v, span, has_matrix)
+    let cb = build_curve(s.gamma_b, min_v, span, has_matrix)
+    let m00 = 1.0
+    let m01 = 0.0
+    let m02 = 0.0
+    let m10 = 0.0
+    let m11 = 1.0
+    let m12 = 0.0
+    let m20 = 0.0
+    let m21 = 0.0
+    let m22 = 1.0
+    if has_matrix {
+        let to_xyz: [[f64; 3]; 3] = [
+            [0.4124564, 0.3575761, 0.1804375],
+            [0.2126729, 0.7151522, 0.0721750],
+            [0.0193339, 0.1191920, 0.9503041],
+        ]
+        let from_xyz: [[f64; 3]; 3] = [
+            [3.2404542, -1.5371385, -0.4985314],
+            [-0.9692660, 1.8760108, 0.0415560],
+            [0.0556434, -0.2040259, 1.0572252],
+        ]
+        let brad: [[f64; 3]; 3] = [
+            [0.8951, 0.2664, -0.1614],
+            [-0.7502, 1.7135, 0.0367],
+            [0.0389, -0.0685, 1.0296],
+        ]
+        let inv: [[f64; 3]; 3] = [
+            [0.9869929, -0.1470543, 0.1599627],
+            [0.4323053, 0.5183603, 0.0492912],
+            [-0.0085287, 0.0400428, 0.9684867],
+        ]
+        let (sx, sy) = illuminant_white(ILLUMINANT_D65)
+        let (tx, ty) = illuminant_white(s.illuminant)
+        let src = mul3(brad, [sx / sy, 1.0, (1.0 - sx - sy) / sy])
+        let dst = mul3(brad, [tx / ty, 1.0, (1.0 - tx - ty) / ty])
+        let cols: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for axis in 0u64..3u64 {
+            let xyz = [to_xyz[0][axis], to_xyz[1][axis], to_xyz[2][axis]]
+            let cones = mul3(brad, xyz)
+            let adapted = [
+                cones[0] * dst[0] / src[0],
+                cones[1] * dst[1] / src[1],
+                cones[2] * dst[2] / src[2],
+            ]
+            cols[axis] = mul3(from_xyz, mul3(inv, adapted))
+        }
+        m00 = cols[0][0]
+        m10 = cols[0][1]
+        m20 = cols[0][2]
+        m01 = cols[1][0]
+        m11 = cols[1][1]
+        m21 = cols[1][2]
+        m02 = cols[2][0]
+        m12 = cols[2][1]
+        m22 = cols[2][2]
+    }
+    ColorAdjustment {
+        settings: s, curve_r: cr, curve_g: cg, curve_b: cb, has_matrix,
+        m00, m01, m02, m10, m11, m12, m20, m21, m22,
+    }
+}
+
+priv fn delinearize_srgb(v: f64) -> f64 {
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+pub fn apply_color_adjustment(adj: ColorAdjustment, pixel: [u8; 4]) -> [u8; 4] {
+    let s = adj.settings
+    let c0 = adj.curve_r[pixel[0].to_u64()]
+    let c1 = adj.curve_g[pixel[1].to_u64()]
+    let c2 = adj.curve_b[pixel[2].to_u64()]
+    if adj.has_matrix {
+        let r0 = adj.m00 * c0 + adj.m01 * c1 + adj.m02 * c2
+        let r1 = adj.m10 * c0 + adj.m11 * c1 + adj.m12 * c2
+        let r2 = adj.m20 * c0 + adj.m21 * c1 + adj.m22 * c2
+        c0 = delinearize_srgb(r0)
+        c1 = delinearize_srgb(r1)
+        c2 = delinearize_srgb(r2)
+    }
+    let grey = c0 * 0.2126 + c1 * 0.7152 + c2 * 0.0722
+    let tint = s.tint.to_f64() / 100.0
+    let c_arr = [c0, c1, c2]
+    let t_arr = [tint, -tint, 0.0]
+    let out = pixel
+    let cf = s.colorfulness.to_f64() / 100.0
+    let ct = 1.0 + s.contrast.to_f64() / 100.0
+    let br = s.brightness.to_f64() / 100.0
+    for i in 0u64..3u64 {
+        let val = c_arr[i] + (c_arr[i] - grey) * cf + t_arr[i]
+        val = std.f64.clamp((val - 0.5) * ct + 0.5 + br, 0.0, 1.0)
+        if (s.flags & CA_LOG_FILTER) != 0u16 {
+            val = std.f64.log2(1.0 + val * 255.0) / 8.0
+        }
+        if (s.flags & CA_NEGATIVE) != 0u16 {
+            val = 1.0 - val
+        }
+        out[i] = clamp_f64_u8(std.f64.round(val * 255.0))
+    }
+    out
+}
+
+pub fn gdi_get_color_adjustment(
+    mut state: Gdi32AState,
+    hdc: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(out_va, 24u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let s = if state.dcs.get_view(hdc) is .Some(dc) {
+        if dc.state.adjustment is .Some(a) { a.settings } else { default_color_adj() }
+    } else { return WIN32_FALSE }
+    let _ = wr_u16(out_va, s.size)
+    let _ = wr_u16(out_va + 2u64, s.flags)
+    let _ = wr_u16(out_va + 4u64, s.illuminant)
+    let _ = wr_u16(out_va + 6u64, s.gamma_r)
+    let _ = wr_u16(out_va + 8u64, s.gamma_g)
+    let _ = wr_u16(out_va + 10u64, s.gamma_b)
+    let _ = wr_u16(out_va + 12u64, s.ref_black)
+    let _ = wr_u16(out_va + 14u64, s.ref_white)
+    let _ = wr_u16(out_va + 16u64, i16_to_u16(s.contrast))
+    let _ = wr_u16(out_va + 18u64, i16_to_u16(s.brightness))
+    let _ = wr_u16(out_va + 20u64, i16_to_u16(s.colorfulness))
+    let _ = wr_u16(out_va + 22u64, i16_to_u16(s.tint))
+    WIN32_TRUE
+}
+
+pub fn gdi_set_color_adjustment(
+    mut state: Gdi32AState,
+    hdc: u64, in_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !guest_buffer(in_va, 24u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let s = ColorAdjSettings {
+        size: rd_u16(in_va) ?? 0u16
+        flags: rd_u16(in_va + 2u64) ?? 0u16
+        illuminant: rd_u16(in_va + 4u64) ?? 0u16
+        gamma_r: rd_u16(in_va + 6u64) ?? 0u16
+        gamma_g: rd_u16(in_va + 8u64) ?? 0u16
+        gamma_b: rd_u16(in_va + 10u64) ?? 0u16
+        ref_black: rd_u16(in_va + 12u64) ?? 0u16
+        ref_white: rd_u16(in_va + 14u64) ?? 0u16
+        contrast: u16_to_i16(rd_u16(in_va + 16u64) ?? 0u16)
+        brightness: u16_to_i16(rd_u16(in_va + 18u64) ?? 0u16)
+        colorfulness: u16_to_i16(rd_u16(in_va + 20u64) ?? 0u16)
+        tint: u16_to_i16(rd_u16(in_va + 22u64) ?? 0u16)
+    }
+    if !color_adj_valid(s) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let next: Option<ColorAdjustment> = if s == default_color_adj() { .None } else { .Some(build_color_adjustment(s)) }
+    let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
+    dc.state.adjustment = move next
+    state.dcs.insert(hdc, move dc)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `SetBoundsRect` / `GetBoundsRect`
+// ---------------------------------------------------------------------------
+
+priv fn map_rect_xform(xf: XForm, r: GdiRect) -> GdiRect {
+    let p = map_point_xform(xf, GdiPoint { x: r.left, y: r.top })
+    let q = map_point_xform(xf, GdiPoint { x: r.right, y: r.bottom })
+    GdiRect { left: p.x, top: p.y, right: q.x, bottom: q.y }
+}
+
+pub fn gdi_set_bounds_rect(
+    mut state: Gdi32AState,
+    hdc: u64, input_va: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if (flags & (DCB_ENABLE | DCB_DISABLE)) == (DCB_ENABLE | DCB_DISABLE) { return 0u32 }
+    let input_rc: Option<GdiRect> = if (flags & DCB_ACCUMULATE) != 0u32 && input_va != 0u64 {
+        if !guest_buffer(input_va, 16u64, false) { return 0u32 }
+        rd_rect(input_va)
+    } else { .None }
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(dc) = state.dcs.remove(hdc) else { return 0u32 }
+    if dc.state.bounds_id == 0u64 {
+        let bid = state.bounds_next_id
+        state.bounds_next_id += 1u64
+        dc.state.bounds_id = bid
+        state.bounds_rects.insert(bid, GdiRect {})
+    }
+    let bid = dc.state.bounds_id
+    let area = state.bounds_rects.lookup(bid) ?? GdiRect {}
+    let prev = (if dc.state.bounds_enabled { DCB_ENABLE } else { DCB_DISABLE })
+        | (if rect_is_empty(area) { DCB_RESET } else { DCB_SET })
+    if (flags & DCB_RESET) != 0u32 { area = GdiRect {} }
+    if input_rc is .Some(rc) {
+        area = rect_include(area, map_rect_xform(dc.state.world_to_vport, rc))
+    }
+    if (flags & DCB_ENABLE) != 0u32 { dc.state.bounds_enabled = true }
+    if (flags & DCB_DISABLE) != 0u32 { dc.state.bounds_enabled = false }
+    state.bounds_rects.insert(bid, area)
+    state.dcs.insert(hdc, move dc)
+    prev
+}
+
+pub fn gdi_get_bounds_rect(
+    mut state: Gdi32AState,
+    hdc: u64, out_va: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if out_va != 0u64 && !guest_buffer(out_va, 16u64, true) { return 0u32 }
+    if !ensure_dc(mut state, hdc) { return 0u32 }
+    let .Some(dc) = state.dcs.remove(hdc) else { return 0u32 }
+    let rect = if dc.state.bounds_id != 0u64 {
+        let cur = state.bounds_rects.lookup(dc.state.bounds_id) ?? GdiRect {}
+        if (flags & DCB_RESET) != 0u32 {
+            state.bounds_rects.insert(dc.state.bounds_id, GdiRect {})
+        }
+        cur
+    } else { GdiRect {} }
+    if out_va == 0u64 || !dc.state.vport_to_world_valid {
+        state.dcs.insert(hdc, move dc)
+        return 0u32
+    }
+    let result = if rect_is_empty(rect) {
+        rect = GdiRect {}
+        DCB_RESET
+    } else {
+        let bounds = dc_device_bounds(state, dc)
+        rect = GdiRect {
+            left: std.num.max(rect.left, bounds.left)
+            top: std.num.max(rect.top, bounds.top)
+            right: std.num.min(rect.right, bounds.right)
+            bottom: std.num.min(rect.bottom, bounds.bottom)
+        }
+        DCB_SET
+    }
+    let mapped = map_rect_xform(dc.state.vport_to_world, rect)
+    state.dcs.insert(hdc, move dc)
+    let _ = wr_rect(out_va, mapped)
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread `SetPixelV` batch queue
+// ---------------------------------------------------------------------------
+
+priv fn batch_eligible(bm: BitmapData) -> bool {
+    bm.bpp == 32u16 && !bm.is_dib && !bm.external && bm.borrowed_hdc == 0u64 && bm.masks.is_none()
+}
+
+pub fn batch_flush_all(mut state: Gdi32AState) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let _ = batch_flush_for(mut state, 0u64)
+}
+
+pub fn batch_flush_for(mut state: Gdi32AState, only_tid: u64) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.batch_pixels.is_empty() { return true }
+    if only_tid != 0u64 && state.batch_owner != only_tid { return true }
+    let ok = true
+    let queued = std.mem.take(mut state.batch_pixels)
+    state.batch_owner = 0u64
+    for i in 0u64..queued.len() {
+        let px = queued[i]
+        let .Some(bm) = state.bitmaps.remove(px.bitmap) else {
+            ok = false
+            continue
+        }
+        if !batch_eligible(bm) || !bm_valid_pixels(bm, true) {
+            state.bitmaps.insert(px.bitmap, move bm)
+            ok = false
+            continue
+        }
+        if !bm_set_rgba(mut bm, px.x, px.y, px.rgba) { ok = false }
+        state.bitmaps.insert(px.bitmap, move bm)
+    }
+    ok
+}
+
+pub fn batch_enqueue_pixel(
+    mut state: Gdi32AState,
+    hdc: u64, x: i32, y: i32, color: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let tid = current_tid()
+    let limit = state.batch_limits.lookup(tid) ?? DEFAULT_BATCH_LIMIT
+    if limit <= 1u32 { return false }
+    let .Some(dc) = state.dcs.remove(hdc) else { return false }
+    if dc.window != 0u64 || dc.display_source.is_some() || Gdi32AHost.meta_kind(hdc) != 0u32 {
+        state.dcs.insert(hdc, move dc)
+        return false
+    }
+    let hbm = dc.state.bitmap
+    let (elig, bw, bh) = if state.bitmaps.get_view(hbm) is .Some(bm) {
+        (batch_eligible(bm) && bm_valid_pixels(bm, true), bm.width, bm.height)
+    } else { (false, 0u64, 0u64) }
+    if !elig {
+        state.dcs.insert(hdc, move dc)
+        return false
+    }
+    let pt = dc_device_point(dc.state, GdiPoint { x, y })
+    if pt.x < 0i32 || pt.y < 0i32 || pt.x.to_u64() >= bw || pt.y.to_u64() >= bh || !dc_accepts(dc.state, pt.x, pt.y) {
+        state.dcs.insert(hdc, move dc)
+        return false
+    }
+    let rgb = Gdi32AHost.icm_translate_color(hdc, resolve_color(state, dc.state, color))
+    let rgba = colorref_to_rgba(rgb)
+    record_bounds_point(mut state, dc.state, pt.x, pt.y)
+    state.dcs.insert(hdc, move dc)
+    if state.batch_owner != 0u64 && state.batch_owner != tid {
+        let _ = batch_flush_for(mut state, 0u64)
+    }
+    state.batch_owner = tid
+    state.batch_pixels.push(BatchedPixel { bitmap: hbm, x: pt.x, y: pt.y, rgba })
+    let cap = std.num.min(limit.to_u64(), BATCH_BUFFER_CAP)
+    if state.batch_pixels.len() >= cap {
+        let _ = batch_flush_for(mut state, 0u64)
+    }
+    true
+}
+
+pub fn gdi_flush(mut state: Gdi32AState) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if batch_flush_for(mut state, current_tid()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn gdi_get_batch_limit(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    state.batch_limits.lookup(current_tid()) ?? DEFAULT_BATCH_LIMIT
+}
+
+pub fn gdi_set_batch_limit(mut state: Gdi32AState, limit_in: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let tid = current_tid()
+    let prev = state.batch_limits.lookup(tid) ?? DEFAULT_BATCH_LIMIT
+    let next = if limit_in == 0u32 { DEFAULT_BATCH_LIMIT } else { limit_in }
+    state.batch_limits.insert(tid, next)
+    prev
+}

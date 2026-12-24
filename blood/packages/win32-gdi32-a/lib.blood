@@ -1,0 +1,1103 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32.rs (adapted from Wine 12.0-rc2,
+// dlls/gdi32/{dc,objects}.c and dlls/win32u/{dc,bitmap,bitblt}.c).
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998, 1999 Huw D M Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `Gdi32AState`, GDI object records (`DcData`, `DcState`, `BitmapData`,
+/// `BrushData`, `PenData`, `FontData`, `RegionObj`, `LogicalPalette`,
+/// `PatternData`, `ColorAdjustment`), RW `pfnSelectPalette`/`pfnRealizePalette`
+/// guest data page lifecycle, stock object lookup, and cross-package interop
+/// entry points for `win32_gdi32_a`.
+namespace win32_gdi32_a
+
+priv const DATA_PAGE_BYTES: u64 = 4096u64
+pub const ENUM_SCRATCH_BASE_OFF: u64 = 16u64
+pub const ENUM_SCRATCH_SLOT_BYTES: u64 = 16u64
+pub const ENUM_SCRATCH_MAX_DEPTH: u64 = 250u64
+pub const RGNATTR_BYTES: u64 = 24u64
+pub const DEFAULT_BATCH_LIMIT: u32 = 1u32
+pub const BATCH_BUFFER_CAP: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// Core object record definitions
+// ---------------------------------------------------------------------------
+
+/// `BI_BITFIELDS` non-overlapping channel masks (`[r, g, b]`).
+@derive(Copy, Default, Eq)
+pub struct ChannelMasks {
+    pub r: u32 = 0u32
+    pub g: u32 = 0u32
+    pub b: u32 = 0u32
+}
+
+/// Y-X-banded sorted non-overlapping GDI region.
+pub struct RegionData {
+    pub rects: Vec<GdiRect>
+    pub extents: GdiRect
+}
+
+/// Region object with optional lazy guest `RGNATTR` view (24 bytes on its own page or slot).
+pub struct RegionObj {
+    pub data: RegionData
+    pub attr_va: u64
+    pub attr_len: u64
+}
+
+/// Owned or guest-borrowed bitmap buffer.
+pub struct BitmapData {
+    pub dim_x: i32
+    pub dim_y: i32
+    pub width: u64
+    pub height: u64
+    pub bpp: u16
+    pub planes: u16
+    pub top_down: bool
+    pub is_dib: bool
+    pub masks: Option<ChannelMasks>
+    /// `COLORREF` (`0x00BBGGRR`) palette snapshot for 1/4/8 bpp bitmaps.
+    pub colors: Vec<u32>
+    pub stride: u64
+    pub byte_len: u64
+    /// `true` when `guest_ptr` points to caller/external guest memory (`D3DKMTCreateDCFromMemory` or mapped view).
+    pub external: bool
+    pub guest_ptr: u64
+    /// Owned pixel storage when `external == false`.
+    pub owned_bits: Vec<u8>
+    /// Non-zero when created via `D3DKMTCreateDCFromMemory` (stores owning `HDC`).
+    pub borrowed_hdc: u64
+    /// Optional section handle/offset for `DIBSECTION` reporting.
+    pub section_handle: u64
+    pub section_offset: u32
+}
+
+/// Captured pattern bitmap snapshot for `CreatePatternBrush` / `CreateDIBPatternBrush*`.
+pub struct PatternData {
+    pub width: u64
+    pub height: u64
+    pub bpp: u16
+    pub stride: u64
+    pub top_down: bool
+    pub masks: Option<ChannelMasks>
+    pub colors: Vec<u32>
+    pub bits: Vec<u8>
+    pub has_indices: bool
+    pub indices: Vec<u16>
+    pub mono: bool
+    pub usage: u32
+    pub res_x: u32
+    pub res_y: u32
+    pub important: u32
+}
+
+/// Logical brush object.
+pub struct BrushData {
+    pub style: u32
+    pub color: u32
+    pub hatch: u64
+    pub pattern: Option<PatternData>
+}
+
+/// Extended pen payload (`ExtCreatePen`).
+pub struct ExtendedPen {
+    pub brush: BrushData
+    pub client_hatch: u64
+    pub dashes: Vec<u32>
+}
+
+/// Logical pen object.
+pub struct PenData {
+    pub style: u32
+    pub width: i32
+    pub color: u32
+    pub extended: Option<ExtendedPen>
+}
+
+/// Logical font object.
+pub struct FontData {
+    pub height: i32
+    pub width: i32
+    pub escapement: i32
+    pub orientation: i32
+    pub weight: i32
+    pub italic: u8
+    pub underline: u8
+    pub strike_out: u8
+    pub charset: u8
+    pub out_precision: u8
+    pub clip_precision: u8
+    pub quality: u8
+    pub pitch_and_family: u8
+    pub face: str
+}
+
+/// Logical palette object.
+pub struct LogicalPalette {
+    /// Packed `PALETTEENTRY` words (`RR GG BB flags`, low 24 bits == `COLORREF`).
+    pub entries: Vec<u32>
+    pub has_mapped: bool
+    pub mapped: Vec<u32>
+}
+
+/// `COLORADJUSTMENT` settings (24 bytes, `wingdi.h`).
+@derive(Copy, Eq)
+pub struct ColorAdjSettings {
+    pub size: u16 = 24u16
+    pub flags: u16 = 0u16
+    pub illuminant: u16 = 0u16
+    pub gamma_r: u16 = 10000u16
+    pub gamma_g: u16 = 10000u16
+    pub gamma_b: u16 = 10000u16
+    pub ref_black: u16 = 0u16
+    pub ref_white: u16 = 10000u16
+    pub contrast: i16 = 0i16
+    pub brightness: i16 = 0i16
+    pub colorfulness: i16 = 0i16
+    pub tint: i16 = 0i16
+}
+
+/// Precomputed color adjustment LUT + optional 3x3 Bradford chromatic adaptation matrix.
+pub struct ColorAdjustment {
+    pub settings: ColorAdjSettings
+    pub curve_r: [f64; 256]
+    pub curve_g: [f64; 256]
+    pub curve_b: [f64; 256]
+    pub has_matrix: bool
+    pub m00: f64
+    pub m01: f64
+    pub m02: f64
+    pub m10: f64
+    pub m11: f64
+    pub m12: f64
+    pub m20: f64
+    pub m21: f64
+    pub m22: f64
+}
+
+/// Restorable logical DC state (`SaveDC` / `RestoreDC`).
+pub struct DcState {
+    pub current_pos: GdiPoint
+    pub brush_org: GdiPoint
+    pub brush_color: u32
+    pub pen_color: u32
+    pub arc_direction: i32
+    pub rop2: i32
+    pub poly_fill: i32
+    pub text_align: u32
+    pub mapper_flags: u32
+    pub rel_abs_mode: i32
+    pub miter_limit: f32
+    pub layout: u32
+    pub layout_width: i32
+    pub bounds_enabled: bool
+    /// Shared ID into `Gdi32AState.bounds_rects` so saved DC levels share the accumulator.
+    pub bounds_id: u64
+    pub has_virt_res: bool
+    pub virt_px_x: i32
+    pub virt_px_y: i32
+    pub virt_mm_x: i32
+    pub virt_mm_y: i32
+    pub font: u64
+    pub bitmap: u64
+    pub palette: u64
+    pub brush: u64
+    pub pen: u64
+    pub text_color: u32
+    pub bk_color: u32
+    pub bk_mode: i32
+    pub stretch_blt_mode: i32
+    pub adjustment: Option<ColorAdjustment>
+    pub clip_rgn: Option<RegionData>
+    pub meta_rgn: Option<RegionData>
+    pub combined_clip: Option<RegionData>
+    pub drawing_locked: bool
+    pub drawing_lock_bypass: bool
+    pub paint_clip: Option<RegionData>
+    pub acquisition_clip: Option<RegionData>
+    pub visible_clip: Option<RegionData>
+    pub visible_intersection: Option<RegionData>
+    pub graphics_mode: i32
+    pub map_mode: i32
+    pub wnd_org_x: i32
+    pub wnd_org_y: i32
+    pub wnd_ext_x: i32
+    pub wnd_ext_y: i32
+    pub vport_org_x: i32
+    pub vport_org_y: i32
+    pub vport_ext_x: i32
+    pub vport_ext_y: i32
+    pub world_xform: XForm
+    pub world_to_vport: XForm
+    pub vport_to_world: XForm
+    pub vport_to_world_valid: bool
+}
+
+/// Device context record (device-level fields + current/saved logical state).
+pub struct DcData {
+    pub window: u64
+    pub is_outer: bool
+    pub external_dc: bool
+    pub external_is_mem: bool
+    pub transfer_target: Option<u32>
+    pub display_source: Option<u32>
+    pub info_dc: bool
+    pub gamma_ramp: Option<Vec<u16>>
+    pub private_gamma_ramp: Option<Vec<u16>>
+    pub state: DcState
+    pub saved: Vec<DcState>
+}
+
+/// Queued `SetPixelV` pixel write when `GdiSetBatchLimit > 1`.
+@derive(Copy, Eq)
+pub struct BatchedPixel {
+    pub bitmap: u64
+    pub x: i32
+    pub y: i32
+    pub rgba: [u8; 4]
+}
+
+/// Monotonic non-zero uniqueness counter tracking a `u64` digest.
+@derive(Copy, Default, Eq)
+pub struct DigestStamp {
+    pub generation: u32 = 0u32
+    pub has_last: bool = false
+    pub last_lo: u64 = 0u64
+    pub last_hi: u64 = 0u64
+}
+
+pub fn DigestStamp.observe(mut st: DigestStamp, lo: u64, hi: u64) -> u32 {
+    if st.generation == 0u32 || !st.has_last || st.last_lo != lo || st.last_hi != hi {
+        let next = wrap_add_u32(st.generation, 1u32)
+        st.generation = if next == 0u32 { 1u32 } else { next }
+        st.has_last = true
+        st.last_lo = lo
+        st.last_hi = hi
+    }
+    st.generation
+}
+
+/// Owned client-slot allocator for `client.rs` (`NtGdiCreateClientObj` / `NtGdiGetEntry`).
+pub struct ClientSlotTable {
+    pub cursor: u32
+    pub generations: Vec<u64>
+    pub handles: Map<u64, u32>
+}
+
+/// All mutable state owned by `win32_gdi32_a`. Zero process-global or TLS slots.
+pub struct Gdi32AState {
+    pub dcs: Map<u64, DcData>
+    pub bitmaps: Map<u64, BitmapData>
+    pub brushes: Map<u64, BrushData>
+    pub pens: Map<u64, PenData>
+    pub fonts: Map<u64, FontData>
+    pub regions: Map<u64, RegionObj>
+    pub palettes: Map<u64, LogicalPalette>
+    pub bounds_rects: Map<u64, GdiRect>
+    pub bounds_next_id: u64
+    pub batch_limits: Map<u64, u32>
+    pub batch_owner: u64
+    pub batch_pixels: Vec<BatchedPixel>
+    pub system_objects: Set<u64>
+    pub system_palette_use: u32
+    pub palette_hook_active: Map<u64, u8>
+    pub display_gamma: Map<u32, Vec<u16>>
+    pub bitmap_color_spaces: Map<u64, u64>
+    pub eudc_enabled: bool
+    pub client_slots: ClientSlotTable
+    pub init_cookie: u64
+    pub dwm_comp_id: u32
+    pub dwm_comp_event: str
+    pub stamp_display: DigestStamp
+    pub stamp_adapter: DigestStamp
+    pub stamp_display_change: DigestStamp
+    pub stamp_monitor: DigestStamp
+    /// RW guest page holding `pfnSelectPalette` (`+0`), `pfnRealizePalette` (`+8`),
+    /// and re-entrant `EnumObjects` 16-byte scratch slots (`+16..`).
+    pub data_page: u64
+    pub data_page_len: u64
+    pub select_palette_entry_va: u64
+    pub realize_palette_entry_va: u64
+    pub enum_scratch_depth: u64
+    pub next_id: u64
+    pub destroyed: bool
+}
+
+// ---------------------------------------------------------------------------
+// State lifecycle (`new`, `with_dispatch_band`, `destroy`, `data_exports`)
+// ---------------------------------------------------------------------------
+
+/// Allocate a new `Gdi32AState` anchored at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Gdi32AState.new() -> Gdi32AState needs { port_guest_mem.GuestMemSys } fails { Gdi32AError } {
+    Gdi32AState.with_dispatch_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Allocate a new `Gdi32AState` with `pfnSelectPalette` / `pfnRealizePalette`
+/// initialized to the `SelectPalette` / `RealizePalette` slots of `(base, stride)`.
+pub fn Gdi32AState.with_dispatch_band(
+    base: u64,
+    stride: u64,
+) -> Gdi32AState needs { port_guest_mem.GuestMemSys } fails { Gdi32AError } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidBand
+    }
+    let .Some(sel_off) = checked_mul64(EXP_SELECT_PALETTE, stride) else { fail .InvalidBand }
+    let .Some(sel_va) = checked_add64(base, sel_off) else { fail .InvalidBand }
+    let .Some(real_off) = checked_mul64(EXP_REALIZE_PALETTE, stride) else { fail .InvalidBand }
+    let .Some(real_va) = checked_add64(base, real_off) else { fail .InvalidBand }
+
+    let page = port_guest_mem.vm_alloc(0u64, DATA_PAGE_BYTES, port_guest_mem.PROT_RW, false) catch {
+        _ => fail .OutOfMemory
+    }
+    let _ = (try port_guest_mem.zero(page, DATA_PAGE_BYTES)).is_ok()
+    let _ = wr_u64(page, sel_va)
+    let _ = wr_u64(page + 8u64, real_va)
+
+    Gdi32AState {
+        dcs: Map.new()
+        bitmaps: Map.new()
+        brushes: Map.new()
+        pens: Map.new()
+        fonts: Map.new()
+        regions: Map.new()
+        palettes: Map.new()
+        bounds_rects: Map.new()
+        bounds_next_id: 1u64
+        batch_limits: Map.new()
+        batch_owner: 0u64
+        batch_pixels: []
+        system_objects: Set.new()
+        system_palette_use: SYSPAL_STATIC
+        palette_hook_active: Map.new()
+        display_gamma: Map.new()
+        bitmap_color_spaces: Map.new()
+        eudc_enabled: false
+        client_slots: ClientSlotTable { cursor: 0u32, generations: zero_u64s(1024u64), handles: Map.new() }
+        init_cookie: 0u64
+        dwm_comp_id: 0u32
+        dwm_comp_event: ""
+        stamp_display: DigestStamp {}
+        stamp_adapter: DigestStamp {}
+        stamp_display_change: DigestStamp {}
+        stamp_monitor: DigestStamp {}
+        data_page: page
+        data_page_len: DATA_PAGE_BYTES
+        select_palette_entry_va: sel_va
+        realize_palette_entry_va: real_va
+        enum_scratch_depth: 0u64
+        next_id: 0x100u64
+        destroyed: false
+    }
+}
+
+/// Idempotently release all guest VM allocations and GDI tables owned by `state`.
+pub fn Gdi32AState.destroy(mut state: Gdi32AState) needs { port_guest_mem.GuestMemSys } {
+    if state.data_page != 0u64 && state.data_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.data_page, state.data_page_len)).is_ok()
+        state.data_page = 0u64
+        state.data_page_len = 0u64
+    }
+    let rkeys: Vec<u64> = []
+    for k in state.regions.keys_view() { rkeys.push(k) }
+    for k in rkeys {
+        if move state.regions.remove(k) is .Some(r) {
+            if r.attr_va != 0u64 && r.attr_len != 0u64 {
+                let _ = (try port_guest_mem.vm_free(r.attr_va, r.attr_len)).is_ok()
+            }
+        }
+    }
+    state.dcs.clear()
+    state.bitmaps.clear()
+    state.brushes.clear()
+    state.pens.clear()
+    state.fonts.clear()
+    state.regions.clear()
+    state.palettes.clear()
+    state.bounds_rects.clear()
+    state.batch_limits.clear()
+    state.batch_pixels.clear()
+    state.batch_owner = 0u64
+    state.system_objects.clear()
+    state.palette_hook_active.clear()
+    state.display_gamma.clear()
+    state.bitmap_color_spaces.clear()
+    state.client_slots.handles.clear()
+    state.enum_scratch_depth = 0u64
+    state.destroyed = true
+}
+
+/// Return the two writable `DataPtr` exports (`pfnRealizePalette`, `pfnSelectPalette`).
+pub fn data_exports(state: Gdi32AState) -> Vec<Gdi32ADataExport> {
+    let out: Vec<Gdi32ADataExport> = []
+    if state.destroyed || state.data_page == 0u64 {
+        return move out
+    }
+    out.push(Gdi32ADataExport {
+        dll: GDI32_DLL
+        name: "pfnRealizePalette"
+        va: state.data_page + 8u64
+        size: 8u64
+    })
+    out.push(Gdi32ADataExport {
+        dll: GDI32_DLL
+        name: "pfnSelectPalette"
+        va: state.data_page
+        size: 8u64
+    })
+    move out
+}
+
+/// Update `pfnSelectPalette` and `pfnRealizePalette` baseline entry addresses
+/// (matching `palette/exports.rs:initialize_palette_exports`).
+pub fn initialize_palette_exports(
+    mut state: Gdi32AState,
+    select_va: u64,
+    realize_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || state.data_page == 0u64 { return }
+    if select_va != 0u64 {
+        let old = state.select_palette_entry_va
+        state.select_palette_entry_va = select_va
+        let cur = rd_u64(state.data_page) ?? 0u64
+        if cur == old {
+            let _ = wr_u64(state.data_page, select_va)
+        }
+    }
+    if realize_va != 0u64 {
+        let old = state.realize_palette_entry_va
+        state.realize_palette_entry_va = realize_va
+        let cur = rd_u64(state.data_page + 8u64) ?? 0u64
+        if cur == old {
+            let _ = wr_u64(state.data_page + 8u64, realize_va)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle & stock object helpers
+// ---------------------------------------------------------------------------
+
+pub fn alloc_handle(mut state: Gdi32AState, tag: u64) -> u64 {
+    let id = state.next_id
+    state.next_id = wrap_add_u64_id(id)
+    tag | (id & 0xFFFF_FFFFu64)
+}
+
+priv fn wrap_add_u64_id(id: u64) -> u64 {
+    let n = (id + 4u64) & 0xFFFF_FFFCu64
+    if n == 0u64 { 0x100u64 } else { n }
+}
+
+/// True iff `h` carries `win32_gdi32_a`'s exclusive top byte `0xA4`.
+pub fn is_owned_handle(h: u64) -> bool {
+    (h >> 56u64) == GDI32A_TAG_BYTE.to_u64()
+}
+
+pub fn stock_handle(idx: u32) -> u64 {
+    STOCK_BASE + idx.to_u64()
+}
+
+pub fn is_stock(h: u64) -> bool {
+    h >= STOCK_BASE && h < STOCK_BASE + 32u64
+}
+
+pub fn stock_index(h: u64) -> Option<u32> {
+    if is_stock(h) { .Some((h - STOCK_BASE).to_u32()) } else { .None }
+}
+
+pub fn stock_brush(idx: u32) -> Option<BrushData> {
+    match idx {
+        0u32 | 18u32 => .Some(BrushData { style: BS_SOLID, color: 0x00FF_FFFFu32, hatch: 0u64, pattern: .None })
+        1u32 => .Some(BrushData { style: BS_SOLID, color: 0x00C0_C0C0u32, hatch: 0u64, pattern: .None })
+        2u32 => .Some(BrushData { style: BS_SOLID, color: 0x0080_8080u32, hatch: 0u64, pattern: .None })
+        3u32 => .Some(BrushData { style: BS_SOLID, color: 0x0040_4040u32, hatch: 0u64, pattern: .None })
+        4u32 => .Some(BrushData { style: BS_SOLID, color: 0x0000_0000u32, hatch: 0u64, pattern: .None })
+        5u32 => .Some(BrushData { style: BS_NULL, color: 0x0000_0000u32, hatch: 0u64, pattern: .None })
+        _ => .None
+    }
+}
+
+pub fn stock_pen(idx: u32) -> Option<PenData> {
+    match idx {
+        6u32 => .Some(PenData { style: PS_SOLID, width: 1i32, color: 0x00FF_FFFFu32, extended: .None })
+        7u32 | 19u32 => .Some(PenData { style: PS_SOLID, width: 1i32, color: 0x0000_0000u32, extended: .None })
+        8u32 => .Some(PenData { style: PS_NULL, width: 0i32, color: 0x0000_0000u32, extended: .None })
+        _ => .None
+    }
+}
+
+pub fn stock_font(idx: u32) -> Option<FontData> {
+    let (height, pitch, face) = match idx {
+        10u32 => (12i32, FIXED_PITCH, "Terminal")
+        11u32 => (12i32, FIXED_PITCH, "Courier")
+        12u32 => (12i32, 2u8, "MS Sans Serif")
+        13u32 | 14u32 => (16i32, 2u8, "System")
+        16u32 => (16i32, FIXED_PITCH, "Fixedsys")
+        17u32 => (12i32, 2u8, "Segoe UI")
+        _ => return .None
+    }
+    .Some(FontData {
+        height, width: 0i32, escapement: 0i32, orientation: 0i32, weight: 400i32,
+        italic: 0u8, underline: 0u8, strike_out: 0u8, charset: 0u8,
+        out_precision: 0u8, clip_precision: 0u8, quality: 0u8,
+        pitch_and_family: pitch, face: face.clone(),
+    })
+}
+
+pub fn stock_object_type(idx: u32) -> u32 {
+    if idx <= 5u32 || idx == 18u32 { return OBJ_BRUSH }
+    if idx == 6u32 || idx == 7u32 || idx == 8u32 || idx == 19u32 { return OBJ_PEN }
+    if (idx >= 10u32 && idx <= 14u32) || idx == 16u32 || idx == 17u32 { return OBJ_FONT }
+    if idx == DEFAULT_PALETTE { return OBJ_PAL }
+    if idx == DEFAULT_COLORSPACE { return OBJ_COLORSPACE }
+    if idx == DEFAULT_STOCK_BITMAP { return OBJ_BITMAP }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Explicit deep-clone helpers for affine GDI records
+// ---------------------------------------------------------------------------
+
+pub fn clone_region(r: RegionData) -> RegionData {
+    let rects: Vec<GdiRect> = Vec.with_capacity(r.rects.len())
+    for i in 0u64..r.rects.len() { rects.push(r.rects[i]) }
+    RegionData { rects: move rects, extents: r.extents }
+}
+
+pub fn clone_opt_region(r: Option<RegionData>) -> Option<RegionData> {
+    if r is .Some(v) { .Some(clone_region(v)) } else { .None }
+}
+
+pub fn clone_pattern(p: PatternData) -> PatternData {
+    PatternData {
+        width: p.width, height: p.height, bpp: p.bpp, stride: p.stride,
+        top_down: p.top_down, masks: p.masks,
+        colors: clone_u32_vec(p.colors.view_of()),
+        bits: clone_u8_vec(p.bits.view_of()),
+        has_indices: p.has_indices,
+        indices: clone_u16_vec(p.indices.view_of()),
+        mono: p.mono, usage: p.usage, res_x: p.res_x, res_y: p.res_y, important: p.important,
+    }
+}
+
+pub fn clone_brush(b: BrushData) -> BrushData {
+    let pat: Option<PatternData> = if b.pattern is .Some(p) { .Some(clone_pattern(p)) } else { .None }
+    BrushData { style: b.style, color: b.color, hatch: b.hatch, pattern: move pat }
+}
+
+pub fn clone_pen(p: PenData) -> PenData {
+    let ext: Option<ExtendedPen> = if p.extended is .Some(e) {
+        .Some(ExtendedPen {
+            brush: clone_brush(e.brush)
+            client_hatch: e.client_hatch
+            dashes: clone_u32_vec(e.dashes.view_of())
+        })
+    } else { .None }
+    PenData { style: p.style, width: p.width, color: p.color, extended: move ext }
+}
+
+pub fn clone_font(f: FontData) -> FontData {
+    FontData {
+        height: f.height, width: f.width, escapement: f.escapement, orientation: f.orientation,
+        weight: f.weight, italic: f.italic, underline: f.underline, strike_out: f.strike_out,
+        charset: f.charset, out_precision: f.out_precision, clip_precision: f.clip_precision,
+        quality: f.quality, pitch_and_family: f.pitch_and_family, face: f.face.clone(),
+    }
+}
+
+pub fn clone_adjustment(a: ColorAdjustment) -> ColorAdjustment {
+    ColorAdjustment {
+        settings: a.settings, curve_r: a.curve_r, curve_g: a.curve_g, curve_b: a.curve_b,
+        has_matrix: a.has_matrix,
+        m00: a.m00, m01: a.m01, m02: a.m02,
+        m10: a.m10, m11: a.m11, m12: a.m12,
+        m20: a.m20, m21: a.m21, m22: a.m22,
+    }
+}
+
+pub fn clone_dc_state(s: DcState) -> DcState {
+    let adj: Option<ColorAdjustment> = if s.adjustment is .Some(a) { .Some(clone_adjustment(a)) } else { .None }
+    DcState {
+        current_pos: s.current_pos, brush_org: s.brush_org,
+        brush_color: s.brush_color, pen_color: s.pen_color,
+        arc_direction: s.arc_direction, rop2: s.rop2, poly_fill: s.poly_fill,
+        text_align: s.text_align, mapper_flags: s.mapper_flags, rel_abs_mode: s.rel_abs_mode,
+        miter_limit: s.miter_limit, layout: s.layout, layout_width: s.layout_width,
+        bounds_enabled: s.bounds_enabled, bounds_id: s.bounds_id,
+        has_virt_res: s.has_virt_res, virt_px_x: s.virt_px_x, virt_px_y: s.virt_px_y,
+        virt_mm_x: s.virt_mm_x, virt_mm_y: s.virt_mm_y,
+        font: s.font, bitmap: s.bitmap, palette: s.palette, brush: s.brush, pen: s.pen,
+        text_color: s.text_color, bk_color: s.bk_color, bk_mode: s.bk_mode,
+        stretch_blt_mode: s.stretch_blt_mode, adjustment: move adj,
+        clip_rgn: clone_opt_region(s.clip_rgn), meta_rgn: clone_opt_region(s.meta_rgn),
+        combined_clip: clone_opt_region(s.combined_clip),
+        drawing_locked: s.drawing_locked, drawing_lock_bypass: s.drawing_lock_bypass,
+        paint_clip: clone_opt_region(s.paint_clip), acquisition_clip: clone_opt_region(s.acquisition_clip),
+        visible_clip: clone_opt_region(s.visible_clip),
+        visible_intersection: clone_opt_region(s.visible_intersection),
+        graphics_mode: s.graphics_mode, map_mode: s.map_mode,
+        wnd_org_x: s.wnd_org_x, wnd_org_y: s.wnd_org_y,
+        wnd_ext_x: s.wnd_ext_x, wnd_ext_y: s.wnd_ext_y,
+        vport_org_x: s.vport_org_x, vport_org_y: s.vport_org_y,
+        vport_ext_x: s.vport_ext_x, vport_ext_y: s.vport_ext_y,
+        world_xform: s.world_xform, world_to_vport: s.world_to_vport,
+        vport_to_world: s.vport_to_world, vport_to_world_valid: s.vport_to_world_valid,
+    }
+}
+
+pub fn default_dc_state() -> DcState {
+    DcState {
+        current_pos: GdiPoint {}, brush_org: GdiPoint {},
+        brush_color: 0x00FF_FFFFu32, pen_color: 0u32,
+        arc_direction: 1i32, rop2: 13i32, poly_fill: 1i32,
+        text_align: 0u32, mapper_flags: 0u32, rel_abs_mode: 1i32,
+        miter_limit: 10.0, layout: 0u32, layout_width: 1i32,
+        bounds_enabled: false, bounds_id: 0u64,
+        has_virt_res: false, virt_px_x: 0i32, virt_px_y: 0i32, virt_mm_x: 0i32, virt_mm_y: 0i32,
+        font: stock_handle(SYSTEM_FONT),
+        bitmap: stock_handle(DEFAULT_STOCK_BITMAP),
+        palette: stock_handle(DEFAULT_PALETTE),
+        brush: stock_handle(WHITE_BRUSH),
+        pen: stock_handle(BLACK_PEN),
+        text_color: 0u32, bk_color: 0x00FF_FFFFu32, bk_mode: 2i32,
+        stretch_blt_mode: BLACKONWHITE, adjustment: .None,
+        clip_rgn: .None, meta_rgn: .None, combined_clip: .None,
+        drawing_locked: false, drawing_lock_bypass: false,
+        paint_clip: .None, acquisition_clip: .None,
+        visible_clip: .None, visible_intersection: .None,
+        graphics_mode: GM_COMPATIBLE, map_mode: MM_TEXT,
+        wnd_org_x: 0i32, wnd_org_y: 0i32, wnd_ext_x: 1i32, wnd_ext_y: 1i32,
+        vport_org_x: 0i32, vport_org_y: 0i32, vport_ext_x: 1i32, vport_ext_y: 1i32,
+        world_xform: xform_identity(), world_to_vport: xform_identity(),
+        vport_to_world: xform_identity(), vport_to_world_valid: true,
+    }
+}
+
+pub fn new_dc_data(window: u64) -> DcData {
+    DcData {
+        window, is_outer: false, external_dc: false, external_is_mem: window == 0u64,
+        transfer_target: .None, display_source: .None, info_dc: false,
+        gamma_ramp: .None, private_gamma_ramp: .None,
+        state: default_dc_state(), saved: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External DC shadow adoption & cross-package interop helpers
+// ---------------------------------------------------------------------------
+
+/// Ensure `hdc` has a live `DcData` entry (adopting an external `win32-user-gdi-advapi`
+/// DC lazily on first touch). Returns `true` if `hdc` is live.
+pub fn ensure_dc(mut state: Gdi32AState, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if hdc == 0u64 || state.destroyed { return false }
+    let existing_ext: i32 = if state.dcs.get_view(hdc) is .Some(d) {
+        if d.external_dc { 1i32 } else { 0i32 }
+    } else { -1i32 }
+    if existing_ext >= 0i32 {
+        if existing_ext == 1i32 {
+            sync_external_dc_selections(mut state, hdc)
+        }
+        return true
+    }
+    let ext_ty = Gdi32AHost.external_object_type(hdc)
+    if ext_ty != OBJ_DC && ext_ty != OBJ_MEMDC && ext_ty != OBJ_METADC && ext_ty != OBJ_ENHMETADC {
+        return false
+    }
+    let hwnd = Gdi32AHost.external_dc_hwnd(hdc)
+    let dc = new_dc_data(hwnd)
+    dc.external_dc = true
+    dc.external_is_mem = ext_ty == OBJ_MEMDC
+    dc.is_outer = Gdi32AHost.external_dc_is_outer(hdc)
+    state.dcs.insert(hdc, move dc)
+    sync_external_dc_selections(mut state, hdc)
+    true
+}
+
+priv fn sync_external_dc_selections(mut state: Gdi32AState, hdc: u64) needs { Gdi32AHost } {
+    let bm = Gdi32AHost.external_dc_current_object(hdc, OBJ_BITMAP)
+    let br = Gdi32AHost.external_dc_current_object(hdc, OBJ_BRUSH)
+    let pn = Gdi32AHost.external_dc_current_object(hdc, OBJ_PEN)
+    let fn_h = Gdi32AHost.external_dc_current_object(hdc, OBJ_FONT)
+    if move state.dcs.remove(hdc) is .Some(dc) {
+        if bm != 0u64 { dc.state.bitmap = bm }
+        if br != 0u64 { dc.state.brush = br }
+        if pn != 0u64 { dc.state.pen = pn }
+        if fn_h != 0u64 { dc.state.font = fn_h }
+        state.dcs.insert(hdc, move dc)
+    }
+}
+
+/// Remove any shadow `DcData` when `win32-user-gdi-advapi` deletes an external DC.
+pub fn on_external_dc_deleted(mut state: Gdi32AState, hdc: u64) {
+    if state.dcs.get_view(hdc) is .Some(dc) && dc.external_dc {
+        let _ = state.dcs.remove(hdc)
+    }
+}
+
+/// Keep a shadow `DcData` selection in sync when `win32-user-gdi-advapi` selects an object.
+pub fn on_external_dc_selected(mut state: Gdi32AState, hdc: u64, obj_type: u32, obj: u64) {
+    if move state.dcs.remove(hdc) is .Some(dc) {
+        match obj_type {
+            7u32 => dc.state.bitmap = obj
+            2u32 => dc.state.brush = obj
+            1u32 | 11u32 => dc.state.pen = obj
+            6u32 => dc.state.font = obj
+            _ => {}
+        }
+        state.dcs.insert(hdc, move dc)
+    }
+}
+
+/// Create a memory DC owned by `Gdi32AState` (for standalone tests and `port-runner` bridging).
+pub fn create_internal_compatible_dc(
+    mut state: Gdi32AState,
+    src_hdc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if state.destroyed { return 0u64 }
+    if src_hdc != 0u64 && !ensure_dc(mut state, src_hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let hdc = alloc_handle(mut state, GDI32A_DC_TAG)
+    state.dcs.insert(hdc, new_dc_data(0u64))
+    hdc
+}
+
+/// Delete a DC owned by `Gdi32AState` (returns `TRUE` on success, `FALSE` otherwise).
+pub fn delete_internal_dc(
+    mut state: Gdi32AState,
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    let can_del = if state.dcs.get_view(hdc) is .Some(dc) {
+        let owns_borrowed = if state.bitmaps.get_view(dc.state.bitmap) is .Some(bm) {
+            bm.borrowed_hdc == hdc
+        } else { false }
+        !dc.external_dc && dc.window == 0u64 && !owns_borrowed
+    } else { false }
+    if !can_del { return WIN32_FALSE }
+    let _ = state.dcs.remove(hdc)
+    Gdi32AHost.forget_dc_pixel_format(hdc)
+    WIN32_TRUE
+}
+
+/// Select an object (owned, stock, or region) into a `Gdi32AState` DC.
+pub fn select_internal_object(
+    mut state: Gdi32AState,
+    hdc: u64,
+    obj: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let kind = if stock_index(obj) is .Some(idx) {
+        let t = stock_object_type(idx)
+        if t == OBJ_PAL || t == OBJ_COLORSPACE { 0u32 } else { t }
+    } else if state.fonts.contains(obj) { OBJ_FONT }
+    else if state.brushes.contains(obj) { OBJ_BRUSH }
+    else if state.pens.contains(obj) { OBJ_PEN }
+    else if state.bitmaps.contains(obj) { OBJ_BITMAP }
+    else if state.regions.contains(obj) { OBJ_REGION }
+    else { 0u32 }
+    if kind == 0u32 { return 0u64 }
+    if kind == OBJ_REGION {
+        return i32_to_u64(ext_select_clip_rgn_impl(mut state, hdc, obj, RGN_COPY))
+    }
+    if kind == OBJ_BITMAP {
+        let locked = if state.dcs.get_view(hdc) is .Some(dc) {
+            let owns_borrowed = if state.bitmaps.get_view(dc.state.bitmap) is .Some(bm) {
+                bm.borrowed_hdc == hdc
+            } else { false }
+            dc.window != 0u64 || dc.display_source.is_some() || Gdi32AHost.meta_kind(hdc) != 0u32 || owns_borrowed
+        } else { true }
+        if locked { return 0u64 }
+        if !is_stock(obj) && is_bitmap_selected_elsewhere(state, hdc, obj) { return 0u64 }
+    }
+    let new_w = if state.bitmaps.get_view(obj) is .Some(bm) { bm.width.to_i32() } else { 1i32 }
+    if move state.dcs.remove(hdc) is .Some(dc) {
+        let prev = match kind {
+            6u32 => {
+                let p = dc.state.font
+                dc.state.font = obj
+                p
+            }
+            2u32 => {
+                let p = dc.state.brush
+                dc.state.brush = obj
+                p
+            }
+            1u32 => {
+                let p = dc.state.pen
+                dc.state.pen = obj
+                p
+            }
+            7u32 => {
+                dc_set_layout_width(mut dc.state, new_w)
+                let p = dc.state.bitmap
+                dc.state.bitmap = obj
+                p
+            }
+            _ => 0u64
+        }
+        state.dcs.insert(hdc, move dc)
+        return prev
+    }
+    0u64
+}
+
+priv fn is_bitmap_selected_elsewhere(state: Gdi32AState, skip_hdc: u64, hbm: u64) -> bool {
+    for k in state.dcs.keys_view() {
+        if k == skip_hdc { continue }
+        if state.dcs.get_view(k) is .Some(dc) {
+            if dc.state.bitmap == hbm { return true }
+            for i in 0u64..dc.saved.len() {
+                if dc.saved[i].bitmap == hbm { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Delete a GDI object owned by `Gdi32AState` (for `port-runner` bridging & tests).
+pub fn delete_internal_object(
+    mut state: Gdi32AState,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    batch_flush_all(mut state)
+    if is_stock(h) || state.system_objects.contains(h) { return WIN32_TRUE }
+    for k in state.dcs.keys_view() {
+        if state.dcs.get_view(k) is .Some(dc) {
+            if dc.state.bitmap == h || dc.state.palette == h { return WIN32_FALSE }
+            for i in 0u64..dc.saved.len() {
+                let s = dc.saved[i]
+                if s.bitmap == h || s.font == h || s.pen == h || s.brush == h || s.palette == h {
+                    return WIN32_FALSE
+                }
+            }
+        }
+    }
+    if state.fonts.remove(h).is_some() {
+        Gdi32AHost.font_release(h)
+        return WIN32_TRUE
+    }
+    if state.brushes.remove(h).is_some() { return WIN32_TRUE }
+    if state.pens.remove(h).is_some() { return WIN32_TRUE }
+    if state.palettes.remove(h).is_some() { return WIN32_TRUE }
+    if move state.regions.remove(h) is .Some(r) {
+        if r.attr_va != 0u64 && r.attr_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(r.attr_va, r.attr_len)).is_ok()
+        }
+        return WIN32_TRUE
+    }
+    if state.bitmaps.remove(h).is_some() {
+        let _ = state.bitmap_color_spaces.remove(h)
+        return WIN32_TRUE
+    }
+    WIN32_FALSE
+}
+
+/// Query currently selected object of `kind` in a `Gdi32AState` DC.
+pub fn get_current_internal_object(state: Gdi32AState, hdc: u64, kind: u32) -> u64 {
+    if state.dcs.get_view(hdc) is .Some(dc) {
+        return match kind {
+            6u32 => dc.state.font
+            1u32 | 11u32 => dc.state.pen
+            7u32 => dc.state.bitmap
+            2u32 => dc.state.brush
+            5u32 => dc.state.palette
+            _ => 0u64
+        }
+    }
+    0u64
+}
+
+/// Resolve a brush handle (stock, owned, or external via `Gdi32AHost`) with DC colors.
+pub fn resolve_dc_brush(state: Gdi32AState, dc: DcState, handle: u64) -> BrushData needs { Gdi32AHost } {
+    let b = if stock_index(handle) is .Some(idx) {
+        stock_brush(idx) ?? BrushData { style: BS_SOLID, color: 0x00FF_FFFFu32, hatch: 0u64, pattern: .None }
+    } else if state.brushes.get_view(handle) is .Some(owned) {
+        clone_brush(owned)
+    } else if Gdi32AHost.external_brush_info(handle) is .Some(ext) {
+        BrushData { style: ext.style, color: ext.color, hatch: ext.hatch, pattern: .None }
+    } else {
+        BrushData { style: BS_SOLID, color: 0x00FF_FFFFu32, hatch: 0u64, pattern: .None }
+    }
+    if handle == stock_handle(DC_BRUSH) {
+        b.color = dc.brush_color
+    }
+    b.color = resolve_color(state, dc, b.color)
+    if b.pattern is .Some(pat) {
+        let resolved = resolve_pattern_colors(state, dc, clone_pattern(pat))
+        b.pattern = .Some(move resolved)
+    }
+    move b
+}
+
+/// True if `handle` is a valid brush handle (stock, owned, or external).
+pub fn is_valid_brush(state: Gdi32AState, handle: u64) -> bool needs { Gdi32AHost } {
+    if state.brushes.contains(handle) { return true }
+    if stock_index(handle) is .Some(idx) { return stock_brush(idx).is_some() }
+    Gdi32AHost.external_object_type(handle) == OBJ_BRUSH
+}
+
+/// Resolve a pen handle (stock, owned, or external via `Gdi32AHost`) with DC colors/scale.
+pub fn resolve_dc_pen(state: Gdi32AState, dc: DcState) -> PenData needs { Gdi32AHost } {
+    let h = dc.pen
+    let p = if stock_index(h) is .Some(idx) {
+        stock_pen(idx) ?? PenData { style: PS_SOLID, width: 1i32, color: 0u32, extended: .None }
+    } else if state.pens.get_view(h) is .Some(owned) {
+        clone_pen(owned)
+    } else if Gdi32AHost.external_pen_info(h) is .Some(ext) {
+        PenData { style: ext.style, width: ext.width, color: ext.color, extended: .None }
+    } else {
+        PenData { style: PS_SOLID, width: 1i32, color: 0u32, extended: .None }
+    }
+    if h == stock_handle(DC_PEN) {
+        p.color = dc.pen_color
+    }
+    p.color = resolve_color(state, dc, p.color)
+    if p.extended.is_some() && (p.style & PS_GEOMETRIC) != 0u32 {
+        let m = dc.world_to_vport
+        let scale = std.f64.hypot(m.m11.to_f64(), m.m12.to_f64())
+        p.width = std.num.max(1i32, gdi_round(scale * p.width.to_f64()))
+    }
+    if p.extended is .Some(ext0) {
+        let ext = ExtendedPen {
+            brush: BrushData {
+                style: ext0.brush.style
+                color: p.color
+                hatch: ext0.brush.hatch
+                pattern: if ext0.brush.pattern is .Some(pat) {
+                    .Some(resolve_pattern_colors(state, dc, clone_pattern(pat)))
+                } else { .None }
+            }
+            client_hatch: ext0.client_hatch
+            dashes: clone_u32_vec(ext0.dashes.view_of())
+        }
+        p.extended = .Some(move ext)
+    }
+    move p
+}
+
+/// Resolve a font handle (stock, owned, or external via `Gdi32AHost`).
+pub fn resolve_font_data(state: Gdi32AState, h: u64) -> FontData needs { Gdi32AHost } {
+    if stock_index(h) is .Some(idx) {
+        if stock_font(idx) is .Some(f) { return move f }
+    }
+    if state.fonts.get_view(h) is .Some(owned) {
+        return clone_font(owned)
+    }
+    if Gdi32AHost.external_font_info(h) is .Some(ext) {
+        return FontData {
+            height: ext.height, width: ext.width, escapement: 0i32, orientation: 0i32,
+            weight: ext.weight, italic: ext.italic, underline: ext.underline,
+            strike_out: ext.strike_out, charset: ext.charset, out_precision: 0u8,
+            clip_precision: 0u8, quality: 0u8, pitch_and_family: ext.pitch_and_family,
+            face: ext.face.clone(),
+        }
+    }
+    stock_font(SYSTEM_FONT) ?? FontData {
+        height: 16i32, width: 0i32, escapement: 0i32, orientation: 0i32, weight: 400i32,
+        italic: 0u8, underline: 0u8, strike_out: 0u8, charset: 0u8, out_precision: 0u8,
+        clip_precision: 0u8, quality: 0u8, pitch_and_family: 2u8, face: "System",
+    }
+}
+
+/// Public snapshot of an owned font for cross-package callers.
+pub fn get_font_info(state: Gdi32AState, hfont: u64) -> Option<HostFontInfo> {
+    if state.fonts.get_view(hfont) is .Some(f) {
+        return .Some(HostFontInfo {
+            height: f.height, width: f.width, weight: f.weight,
+            italic: f.italic, underline: f.underline, strike_out: f.strike_out,
+            charset: f.charset, pitch_and_family: f.pitch_and_family, face: f.face.clone(),
+        })
+    }
+    .None
+}
+
+/// Public snapshot of an owned region's band rectangles for cross-package callers.
+pub fn snapshot_region_rects(
+    mut state: Gdi32AState,
+    hrgn: u64,
+) -> Option<Vec<GdiRect>> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let .Some(r) = snapshot_region(mut state, hrgn) else { return .None }
+    .Some(move r.rects)
+}
+
+/// Public replacement of an owned region from horizontal band rectangles.
+pub fn replace_region_from_rects(
+    mut state: Gdi32AState,
+    hrgn: u64,
+    rects: [GdiRect],
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    let acc = region_empty()
+    for i in 0u64..rects.len() {
+        let rc = rects[i]
+        let single = region_from_rect(rc.left, rc.top, rc.right, rc.bottom)
+        let .Some(u) = region_union(acc, single) else { return RGN_ERROR }
+        acc = move u
+    }
+    replace_region(mut state, hrgn, move acc)
+}
+
+/// Return device bounds rectangle for `dc`.
+pub fn dc_device_bounds(state: Gdi32AState, dc: DcData) -> GdiRect needs { Gdi32AHost } {
+    if state.bitmaps.get_view(dc.state.bitmap) is .Some(bm) {
+        return GdiRect { left: 0i32, top: 0i32, right: bm.width.to_i32(), bottom: bm.height.to_i32() }
+    }
+    if Gdi32AHost.external_bitmap_info(dc.state.bitmap) is .Some(ext) {
+        return GdiRect { left: 0i32, top: 0i32, right: ext.width.to_i32(), bottom: ext.height.to_i32() }
+    }
+    let dm = Gdi32AHost.display_metrics(dc.display_source)
+    GdiRect {
+        left: 0i32
+        top: 0i32
+        right: std.num.max(1i32, dm.width)
+        bottom: std.num.max(1i32, dm.height)
+    }
+}
+
+/// Return `(res_x, res_y, mm_x, mm_y)` device metrics for `dc`.
+pub fn dc_device_metrics(dc: DcData) -> (i32, i32, i32, i32) needs { Gdi32AHost } {
+    if dc.state.has_virt_res {
+        return (dc.state.virt_px_x, dc.state.virt_px_y, dc.state.virt_mm_x, dc.state.virt_mm_y)
+    }
+    let dm = Gdi32AHost.display_metrics(dc.display_source)
+    let w = std.num.max(1i32, dm.width)
+    let h = std.num.max(1i32, dm.height)
+    let wm = std.num.max(1i32, dm.width_mm)
+    let hm = std.num.max(1i32, dm.height_mm)
+    (w, h, wm, hm)
+}
+
+/// Record a drawn device pixel `(x, y)` into `dc`'s shared bounds rectangle if enabled.
+pub fn record_bounds_point(mut state: Gdi32AState, dc: DcState, x: i32, y: i32) {
+    if !dc.bounds_enabled || dc.bounds_id == 0u64 { return }
+    let cur = state.bounds_rects.lookup(dc.bounds_id) ?? GdiRect {}
+    let next = rect_include(cur, GdiRect {
+        left: x, top: y, right: sat_add_i32(x, 1i32), bottom: sat_add_i32(y, 1i32),
+    })
+    state.bounds_rects.insert(dc.bounds_id, next)
+}
+
+/// Record the terminal point of a cosmetic line in the bounds accumulator.
+pub fn record_bounds_line_end(mut state: Gdi32AState, dc: DcState, w: u64, h: u64, pt: GdiPoint) {
+    if dc.bounds_enabled
+        && pt.x >= 0i32
+        && pt.y >= 0i32
+        && pt.x.to_u64() < w
+        && pt.y.to_u64() < h
+        && dc_accepts(dc, pt.x, pt.y)
+    {
+        record_bounds_point(mut state, dc, pt.x, pt.y)
+    }
+}
+
+/// Record an inclusive/exclusive rectangle of device pixels into `dc`'s shared bounds.
+pub fn record_bounds_rect(mut state: Gdi32AState, dc: DcState, r: GdiRect) {
+    if !dc.bounds_enabled || dc.bounds_id == 0u64 || rect_is_empty(r) { return }
+    let cur = state.bounds_rects.lookup(dc.bounds_id) ?? GdiRect {}
+    state.bounds_rects.insert(dc.bounds_id, rect_include(cur, r))
+}
