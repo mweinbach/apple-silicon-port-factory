@@ -1,0 +1,831 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/batch132.rs (data model,
+// `WireSlots`, `UndoOp`, graph helpers, rollback, and cross-slice hooks).
+
+/// DirectComposition batch visual/interaction graph model, undo log, and
+/// cross-slice resource/deletion-tag/capture hooks (`batch132.rs`, part 1/2).
+namespace win32_win32u_f
+
+priv const MAX_TRACKED_CHANNELS: u64 = 4096u64
+priv const MAX_VISUALS_PER_CHANNEL: u64 = 4096u64
+priv const MAX_INTERACTIONS_PER_CHANNEL: u64 = 4096u64
+priv const MAX_PENDING_CAPTURES_PER_INTERACTION: u64 = 1024u64
+priv const MAX_CHILDREN_PER_VISUAL: u64 = 4096u64
+priv const MAX_CROSS_LINKS: u64 = 16384u64
+priv const MAX_DELETED_NOTIFS_PER_CHANNEL: u64 = 4096u64
+
+priv struct InteractionUpdate {
+    pub wire: WireResource
+    pub pointers: Vec<u32>
+    pub manipulations: Vec<(u32, u64)>
+}
+
+priv enum UndoOp {
+    RemoveBinding(u32, u32)
+    RestoreBinding(u32, u32, SharedBinding)
+    ResetTrigger(u32, u32)
+    RemoveVisual(u32, u32)
+    RestoreVisual(u32, u32, VisualNode)
+    RemoveInteraction(u32, u32)
+    RestoreInteraction(u32, u32, InteractionNode)
+    SetParent(u32, u32, ParentLink)
+    RemoveChildAt(u32, u32, u64)
+    InsertChildAt(u32, u32, u64, ChildRef)
+    RestoreChildren(u32, u32, Vec<ChildRef>)
+    InsertCrossLink(u32, CrossChannelLink)
+    ClearVisualTag(u32, u32)
+    ClearInteractionTag(u32, u32)
+    PopStagedPointer(u32, u32)
+    PopStagedManipulation(u32, u32)
+    ClearSharedSectionTag(u32, u32)
+    RestoreSharedSectionTag(u32, u32, u64)
+    PopDeletedTag(u32)
+}
+
+priv fn empty_channel_resources() -> ChannelResources {
+    ChannelResources {
+        visuals: Map.new()
+        interactions: Map.new()
+        bindings: Map.new()
+        shared_section_tags: Map.new()
+        deleted_tags: []
+        reserved_deleted_slots: 0u64
+    }
+}
+
+priv fn channel_res_empty(ch: ChannelResources) -> bool {
+    ch.visuals.len() == 0u64 && ch.interactions.len() == 0u64
+        && ch.bindings.len() == 0u64 && ch.shared_section_tags.len() == 0u64
+        && ch.deleted_tags.is_empty() && ch.reserved_deleted_slots == 0u64
+}
+
+priv fn wire_slots_insert(move w: WireSlots, handle: u32) -> (WireSlots, Option<WireResource>) {
+    let .Some(gen) = checked_add64(w.generation, 1u64) else { return (move w, .None) }
+    w.generation = gen
+    let high = w.handles.len()
+    let found = high
+    for i in 0u64..high {
+        let idx = (w.cursor + i) % high
+        if w.handles[idx] == 0u32 {
+            found = idx
+            break
+        }
+    }
+    if found < high {
+        w.cursor = (found + 1u64) % high
+        w.handles[found] = handle
+        return (move w, .Some(WireResource { id: found.to_u32() + 1u32, generation: gen }))
+    }
+    if high < 64u64 {
+        w.handles.push(handle)
+        return (move w, .Some(WireResource { id: high.to_u32() + 1u32, generation: gen }))
+    }
+    (move w, .None)
+}
+
+priv fn wire_slots_release(move w: WireSlots, handle: u32) -> WireSlots {
+    for i in 0u64..w.handles.len() {
+        if w.handles[i] == handle {
+            w.handles[i] = 0u32
+            break
+        }
+    }
+    move w
+}
+
+priv fn batch_occupied(state: Win32uFState, channel: u32, id: u32) -> bool {
+    match state.batch_channels.get_view(channel) {
+        .Some(c) => c.visuals.contains(id) || c.interactions.contains(id) || c.bindings.contains(id)
+        .None => false
+    }
+}
+
+priv fn batch_has_visual(state: Win32uFState, channel: u32, id: u32) -> bool {
+    match state.batch_channels.get_view(channel) {
+        .Some(c) => c.visuals.contains(id)
+        .None => false
+    }
+}
+
+priv fn batch_has_interaction(state: Win32uFState, channel: u32, id: u32) -> bool {
+    match state.batch_channels.get_view(channel) {
+        .Some(c) => c.interactions.contains(id)
+        .None => false
+    }
+}
+
+priv fn batch_visual_parent(state: Win32uFState, channel: u32, id: u32) -> Option<ParentLink> {
+    let .Some(ch) = state.batch_channels.get_view(channel) else { return .None }
+    match ch.visuals.get_view(id) {
+        .Some(v) => .Some(v.parent)
+        .None => .None
+    }
+}
+
+priv fn batch_set_visual_parent(mut state: Win32uFState, channel: u32, id: u32, p: ParentLink) -> ParentLink {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return .None }
+    let .Some(v) = ch.visuals.remove(id) else {
+        state.batch_channels.insert(channel, move ch)
+        return .None
+    }
+    let prev = v.parent
+    let vn = v
+    vn.parent = p
+    ch.visuals.insert(id, move vn)
+    state.batch_channels.insert(channel, move ch)
+    prev
+}
+
+priv fn batch_alloc_sys_visual_id(mut state: Win32uFState) -> Option<u32> {
+    for _ in 0u64..1_000_000u64 {
+        let cand = wrap_add_u32(state.next_sys_visual_id, 1u32)
+        state.next_sys_visual_id = cand
+        if cand != 0u32 && !state.cross_links.contains(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn batch_would_create_cycle(state: Win32uFState, p_ch: u32, p_v: u32, c_ch: u32, c_v: u32) -> bool {
+    let cur_ch = p_ch
+    let cur_v = p_v
+    let max_hops: u64 = 1u64
+    let keys = state.batch_channels.keys_view()
+    for i in 0u64..keys.len() {
+        if state.batch_channels.get_view(keys[i]) is .Some(c) {
+            max_hops = sat_add_u64(max_hops, c.visuals.len())
+        }
+    }
+    for _ in 0u64..max_hops {
+        if cur_ch == c_ch && cur_v == c_v { return true }
+        let .Some(pl) = batch_visual_parent(state, cur_ch, cur_v) else { return false }
+        match pl {
+            .None => { return false }
+            .Local(p) => { cur_v = p }
+            .CrossHost(sys_id) => {
+                let .Some(link) = state.cross_links.lookup(sys_id) else { return false }
+                cur_ch = link.parent_channel
+                cur_v = link.parent_visual
+            }
+        }
+    }
+    true
+}
+
+priv fn compute_child_insert_index(
+    children: [ChildRef],
+    insert_above: bool,
+    ref_child: Option<ChildRef>,
+) -> Option<u64> {
+    match ref_child {
+        .None => .Some(if insert_above { 0u64 } else { children.len() })
+        .Some(target) => {
+            for i in 0u64..children.len() {
+                if children[i] == target {
+                    return .Some(if insert_above { i + 1u64 } else { i })
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn find_child_ref(children: [ChildRef], target: ChildRef) -> Option<u64> {
+    for i in 0u64..children.len() {
+        if children[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn batch_insert_child(
+    mut state: Win32uFState,
+    channel: u32,
+    parent: u32,
+    idx: u64,
+    child_ref: ChildRef,
+) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    if ch.visuals.remove(parent) is .Some(pv) {
+        let p = pv
+        p.children = vec_insert_child(p.children, idx, child_ref)
+        ch.visuals.insert(parent, move p)
+    }
+    state.batch_channels.insert(channel, move ch)
+}
+
+priv fn batch_remove_child_at(mut state: Win32uFState, channel: u32, parent: u32, idx: u64) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    if ch.visuals.remove(parent) is .Some(pv) {
+        let p = pv
+        if idx < p.children.len() {
+            p.children = vec_remove_child(p.children, idx)
+        }
+        ch.visuals.insert(parent, move p)
+    }
+    state.batch_channels.insert(channel, move ch)
+}
+
+priv fn batch_remove_child_matching(
+    mut state: Win32uFState,
+    channel: u32,
+    parent: u32,
+    target: ChildRef,
+) -> Option<u64> {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return .None }
+    let found: Option<u64> = .None
+    if ch.visuals.remove(parent) is .Some(pv) {
+        let p = pv
+        if find_child_ref(p.children.view_of(), target) is .Some(idx) {
+            p.children = vec_remove_child(p.children, idx)
+            found = .Some(idx)
+        }
+        ch.visuals.insert(parent, move p)
+    }
+    state.batch_channels.insert(channel, move ch)
+    found
+}
+
+priv fn add_local_child_undo(
+    mut state: Win32uFState,
+    channel: u32,
+    parent: u32,
+    child: u32,
+    insert_above: bool,
+    ref_vis: Option<u32>,
+    mut undo: Vec<UndoOp>,
+) -> i32 {
+    let .Some(c_par) = batch_visual_parent(state, channel, child) else { return ST_INVALID_PARAMETER }
+    if !(c_par is .None) { return ST_INVALID_PARAMETER }
+    if batch_would_create_cycle(state, channel, parent, channel, child) { return ST_INVALID_PARAMETER }
+    let idx: u64 = 0u64
+    let chk: i32 = match state.batch_channels.get_view(channel) {
+        .Some(ch) => {
+            match ch.visuals.get_view(parent) {
+                .Some(pv) => {
+                    if pv.children.len() >= MAX_CHILDREN_PER_VISUAL {
+                        ST_NO_MEMORY
+                    } else {
+                        let rr: Option<ChildRef> = match ref_vis {
+                            .Some(rv) => .Some(.Local(rv))
+                            .None => .None
+                        }
+                        match compute_child_insert_index(pv.children.view_of(), insert_above, rr) {
+                            .Some(pos) => {
+                                idx = pos
+                                ST_SUCCESS
+                            }
+                            .None => ST_INVALID_PARAMETER
+                        }
+                    }
+                }
+                .None => ST_ACCESS_DENIED
+            }
+        }
+        .None => ST_ACCESS_DENIED
+    }
+    if chk != ST_SUCCESS { return chk }
+    batch_insert_child(mut state, channel, parent, idx, .Local(child))
+    undo.push(.RemoveChildAt(channel, parent, idx))
+    let _ = batch_set_visual_parent(mut state, channel, child, .Local(parent))
+    undo.push(.SetParent(channel, child, .None))
+    ST_SUCCESS
+}
+
+priv fn remove_local_child_undo(
+    mut state: Win32uFState,
+    channel: u32,
+    parent: u32,
+    child: u32,
+    mut undo: Vec<UndoOp>,
+) -> i32 {
+    let .Some(c_par) = batch_visual_parent(state, channel, child) else { return ST_INVALID_PARAMETER }
+    let ok_par = match c_par {
+        .Local(p) => p == parent
+        _ => false
+    }
+    if !ok_par { return ST_INVALID_PARAMETER }
+    if !batch_has_visual(state, channel, parent) { return ST_ACCESS_DENIED }
+    let .Some(pos) = batch_remove_child_matching(mut state, channel, parent, .Local(child)) else {
+        return ST_INVALID_PARAMETER
+    }
+    undo.push(.InsertChildAt(channel, parent, pos, .Local(child)))
+    let _ = batch_set_visual_parent(mut state, channel, child, .None)
+    undo.push(.SetParent(channel, child, .Local(parent)))
+    ST_SUCCESS
+}
+
+priv fn remove_all_children_undo(
+    mut state: Win32uFState,
+    channel: u32,
+    parent: u32,
+    mut undo: Vec<UndoOp>,
+) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    let old_children: Vec<ChildRef> = []
+    if ch.visuals.remove(parent) is .Some(pv) {
+        let p = pv
+        old_children = std.mem.take(mut p.children)
+        ch.visuals.insert(parent, move p)
+    }
+    state.batch_channels.insert(channel, move ch)
+    if old_children.is_empty() { return }
+    undo.push(.RestoreChildren(channel, parent, clone_child_ref_vec(old_children.view_of())))
+    for i in 0u64..old_children.len() {
+        match old_children[i] {
+            .Local(cid) => {
+                if batch_has_visual(state, channel, cid) {
+                    let prev = batch_set_visual_parent(mut state, channel, cid, .None)
+                    undo.push(.SetParent(channel, cid, prev))
+                }
+            }
+            .Cross(sys_id) => {
+                if state.cross_links.remove(sys_id) is .Some(link) {
+                    undo.push(.InsertCrossLink(sys_id, link))
+                    if batch_has_visual(state, link.child_channel, link.child_visual) {
+                        let prev = batch_set_visual_parent(mut state, link.child_channel, link.child_visual, .None)
+                        undo.push(.SetParent(link.child_channel, link.child_visual, prev))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_visual_undo(
+    mut state: Win32uFState,
+    channel: u32,
+    id: u32,
+    mut undo: Vec<UndoOp>,
+) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    let .Some(node) = ch.visuals.remove(id) else {
+        state.batch_channels.insert(channel, move ch)
+        return
+    }
+    let had_tag = node.has_deleted_tag
+    if had_tag {
+        ch.deleted_tags.push(node.deleted_tag)
+        ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+    }
+    state.batch_channels.insert(channel, move ch)
+    let parent = node.parent
+    let children = clone_child_ref_vec(node.children.view_of())
+    undo.push(.RestoreVisual(channel, id, move node))
+    if had_tag { undo.push(.PopDeletedTag(channel)) }
+    match parent {
+        .None => {}
+        .Local(p) => {
+            if batch_remove_child_matching(mut state, channel, p, .Local(id)) is .Some(idx) {
+                undo.push(.InsertChildAt(channel, p, idx, .Local(id)))
+            }
+        }
+        .CrossHost(sys_id) => {
+            if state.cross_links.remove(sys_id) is .Some(link) {
+                undo.push(.InsertCrossLink(sys_id, link))
+                if batch_remove_child_matching(mut state, link.parent_channel, link.parent_visual, .Cross(sys_id)) is .Some(idx) {
+                    undo.push(.InsertChildAt(link.parent_channel, link.parent_visual, idx, .Cross(sys_id)))
+                }
+            }
+        }
+    }
+    for i in 0u64..children.len() {
+        match children[i] {
+            .Local(cid) => {
+                if batch_has_visual(state, channel, cid) {
+                    let prev = batch_set_visual_parent(mut state, channel, cid, .None)
+                    undo.push(.SetParent(channel, cid, prev))
+                }
+            }
+            .Cross(sys_id) => {
+                if state.cross_links.remove(sys_id) is .Some(link) {
+                    undo.push(.InsertCrossLink(sys_id, link))
+                    if batch_has_visual(state, link.child_channel, link.child_visual) {
+                        let prev = batch_set_visual_parent(mut state, link.child_channel, link.child_visual, .None)
+                        undo.push(.SetParent(link.child_channel, link.child_visual, prev))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_interaction_undo(
+    mut state: Win32uFState,
+    channel: u32,
+    id: u32,
+    mut undo: Vec<UndoOp>,
+) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    let .Some(node) = ch.interactions.remove(id) else {
+        state.batch_channels.insert(channel, move ch)
+        return
+    }
+    let had_tag = node.has_deleted_tag
+    if had_tag {
+        ch.deleted_tags.push(node.deleted_tag)
+        ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+    }
+    state.batch_channels.insert(channel, move ch)
+    undo.push(.RestoreInteraction(channel, id, move node))
+    if had_tag { undo.push(.PopDeletedTag(channel)) }
+}
+
+priv fn batch_rollback(mut state: Win32uFState, mut undo: Vec<UndoOp>) needs { Win32uFHost } {
+    let touched: Set<u32> = Set.new()
+    while !undo.is_empty() {
+        let .Ok(op) = try undo.pop() else { break }
+        match op {
+            .RemoveBinding(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.bindings.remove(id) is .Some(b) {
+                        if b.held {
+                            Win32uFHost.release_shared_resource_lease(b.obj_id, b.writer, true, b.previous_reader)
+                        }
+                        Win32uFHost.release_shared_resource_obj(b.obj_id)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .RestoreBinding(cid, id, b_in) => {
+                let b = b_in
+                if Win32uFHost.claim_shared_resource(b.obj_id, b.writer) is .Some(prev_r) {
+                    if !b.writer { b.previous_reader = prev_r }
+                    b.held = true
+                }
+                let ch = state.batch_channels.remove(cid) ?? empty_channel_resources()
+                ch.bindings.insert(id, b)
+                state.batch_channels.insert(cid, move ch)
+            }
+            .ResetTrigger(cid, id) => {
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.bindings.lookup(id) is .Some(b) {
+                        let nb = b
+                        nb.triggered = false
+                        ch.bindings.insert(id, nb)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .RemoveVisual(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    let _ = ch.visuals.remove(id)
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .RestoreVisual(cid, id, node) => {
+                let _ = touched.insert(cid)
+                let ch = state.batch_channels.remove(cid) ?? empty_channel_resources()
+                ch.visuals.insert(id, move node)
+                state.batch_channels.insert(cid, move ch)
+            }
+            .RemoveInteraction(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    let _ = ch.interactions.remove(id)
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .RestoreInteraction(cid, id, node) => {
+                let _ = touched.insert(cid)
+                let ch = state.batch_channels.remove(cid) ?? empty_channel_resources()
+                ch.interactions.insert(id, move node)
+                state.batch_channels.insert(cid, move ch)
+            }
+            .SetParent(cid, id, prev) => {
+                let _ = batch_set_visual_parent(mut state, cid, id, prev)
+            }
+            .RemoveChildAt(cid, parent, idx) => {
+                batch_remove_child_at(mut state, cid, parent, idx)
+            }
+            .InsertChildAt(cid, parent, idx, cref) => {
+                batch_insert_child(mut state, cid, parent, idx, cref)
+            }
+            .RestoreChildren(cid, parent, children) => {
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.visuals.remove(parent) is .Some(pv) {
+                        let p = pv
+                        p.children = move children
+                        ch.visuals.insert(parent, move p)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .InsertCrossLink(sys_id, link) => {
+                state.cross_links.insert(sys_id, link)
+            }
+            .ClearVisualTag(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.visuals.remove(id) is .Some(v) {
+                        let vn = v
+                        vn.has_deleted_tag = false
+                        vn.deleted_tag = 0u64
+                        ch.visuals.insert(id, move vn)
+                    }
+                    ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .ClearInteractionTag(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.interactions.remove(id) is .Some(n) {
+                        let nn = n
+                        nn.has_deleted_tag = false
+                        nn.deleted_tag = 0u64
+                        ch.interactions.insert(id, move nn)
+                    }
+                    ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .PopStagedPointer(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.interactions.remove(id) is .Some(n) {
+                        let nn = n
+                        let _ = (try nn.staged_pointers.pop()).is_ok()
+                        ch.interactions.insert(id, move nn)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .PopStagedManipulation(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if ch.interactions.remove(id) is .Some(n) {
+                        let nn = n
+                        let _ = (try nn.staged_manipulations.pop()).is_ok()
+                        ch.interactions.insert(id, move nn)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .ClearSharedSectionTag(cid, id) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    let _ = ch.shared_section_tags.remove(id)
+                    ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+            .RestoreSharedSectionTag(cid, id, tag) => {
+                let _ = touched.insert(cid)
+                let ch = state.batch_channels.remove(cid) ?? empty_channel_resources()
+                ch.shared_section_tags.insert(id, tag)
+                state.batch_channels.insert(cid, move ch)
+            }
+            .PopDeletedTag(cid) => {
+                let _ = touched.insert(cid)
+                if state.batch_channels.remove(cid) is .Some(ch) {
+                    if (try ch.deleted_tags.pop()).is_ok() {
+                        ch.reserved_deleted_slots = sat_add_u64(ch.reserved_deleted_slots, 1u64)
+                    }
+                    state.batch_channels.insert(cid, move ch)
+                }
+            }
+        }
+    }
+    let tkeys = clone_u32_vec(touched.items_view())
+    for i in 0u64..tkeys.len() {
+        let cid = tkeys[i]
+        let prune = match state.batch_channels.get_view(cid) {
+            .Some(c) => channel_res_empty(c)
+            .None => false
+        }
+        if prune { let _ = state.batch_channels.remove(cid) }
+    }
+}
+
+priv fn detach_visuals_cross_links(mut state: Win32uFState, mut visuals: Map<u32, VisualNode>) {
+    let vkeys = clone_u32_vec(visuals.keys_view())
+    for i in 0u64..vkeys.len() {
+        if visuals.remove(vkeys[i]) is .Some(node) {
+            if node.parent is .CrossHost(sys_id) {
+                if state.cross_links.remove(sys_id) is .Some(link) {
+                    let _ = batch_remove_child_matching(mut state, link.parent_channel, link.parent_visual, .Cross(sys_id))
+                }
+            }
+            for j in 0u64..node.children.len() {
+                if node.children[j] is .Cross(sys_id) {
+                    if state.cross_links.remove(sys_id) is .Some(link) {
+                        if batch_visual_parent(state, link.child_channel, link.child_visual) is .Some(.CrossHost(ps)) {
+                            if ps == sys_id {
+                                let _ = batch_set_visual_parent(mut state, link.child_channel, link.child_visual, .None)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn release_bindings_map(bindings: Map<u32, SharedBinding>) needs { Win32uFHost } {
+    let keys = bindings.keys_view()
+    for i in 0u64..keys.len() {
+        if bindings.lookup(keys[i]) is .Some(b) {
+            if b.held {
+                Win32uFHost.release_shared_resource_lease(b.obj_id, b.writer, false, b.previous_reader)
+            }
+            Win32uFHost.release_shared_resource_obj(b.obj_id)
+        }
+    }
+}
+
+priv fn release_all_batch_bindings(mut state: Win32uFState) needs { Win32uFHost } {
+    let keys = clone_u32_vec(state.batch_channels.keys_view())
+    for i in 0u64..keys.len() {
+        if state.batch_channels.remove(keys[i]) is .Some(ch) {
+            release_bindings_map(ch.bindings)
+        }
+    }
+}
+
+priv fn retire_batch_channel(mut state: Win32uFState, channel: u32) needs { Win32uFHost } {
+    if channel == 0u32 { return }
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    release_bindings_map(ch.bindings)
+    let vis = ch.visuals
+    detach_visuals_cross_links(mut state, mut vis)
+}
+
+priv fn release_all_batch_channel_resources(
+    mut state: Win32uFState,
+    channel: u32,
+) -> bool needs { Win32uFHost } {
+    if channel == 0u32 { return false }
+    let .Some(ch) = state.batch_channels.remove(channel) else { return false }
+    release_bindings_map(ch.bindings)
+    let ordered: Vec<u32> = []
+    let vk = ch.visuals.keys_view()
+    for i in 0u64..vk.len() { ordered.push(vk[i]) }
+    let ik = ch.interactions.keys_view()
+    for i in 0u64..ik.len() { ordered.push(ik[i]) }
+    let sk = ch.shared_section_tags.keys_view()
+    for i in 0u64..sk.len() { ordered.push(sk[i]) }
+    ordered.sort()
+    let prev_id: u32 = 0u32
+    for i in 0u64..ordered.len() {
+        let id = ordered[i]
+        if i > 0u64 && id == prev_id { continue }
+        prev_id = id
+        if ch.visuals.get_view(id) is .Some(vn) {
+            if vn.has_deleted_tag {
+                ch.deleted_tags.push(vn.deleted_tag)
+                ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+            }
+        } else if ch.interactions.get_view(id) is .Some(inn) {
+            if inn.has_deleted_tag {
+                ch.deleted_tags.push(inn.deleted_tag)
+                ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+            }
+        } else if ch.shared_section_tags.lookup(id) is .Some(tag) {
+            ch.deleted_tags.push(tag)
+            ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+        }
+    }
+    let vis = std.mem.take(mut ch.visuals)
+    let has_del = !ch.deleted_tags.is_empty()
+    let kept = ChannelResources {
+        visuals: Map.new()
+        interactions: Map.new()
+        bindings: Map.new()
+        shared_section_tags: Map.new()
+        deleted_tags: move ch.deleted_tags
+        reserved_deleted_slots: ch.reserved_deleted_slots
+    }
+    if !channel_res_empty(kept) {
+        state.batch_channels.insert(channel, move kept)
+    }
+    detach_visuals_cross_links(mut state, mut vis)
+    has_del
+}
+
+priv fn batch_has_deleted_resources(state: Win32uFState, channel: u32) -> bool {
+    match state.batch_channels.get_view(channel) {
+        .Some(c) => !c.deleted_tags.is_empty()
+        .None => false
+    }
+}
+
+/// Cross-slice hook for `deleted278` (`NtDCompositionGetDeletedResources`).
+pub fn has_deleted_resources(state: Win32uFState, channel: u32) -> bool {
+    !state.destroyed && channel != 0u32 && batch_has_deleted_resources(state, channel)
+}
+
+/// Cross-slice hook: dequeues up to `max_count` (`<= 8`) FIFO deletion tags.
+pub fn dequeue_deleted_resources(mut state: Win32uFState, channel: u32, max_count: u64) -> Vec<u64> {
+    if state.destroyed || channel == 0u32 || max_count == 0u64 { return [] }
+    let .Some(ch) = state.batch_channels.remove(channel) else { return [] }
+    let n = min_u64(ch.deleted_tags.len(), min_u64(max_count, 8u64))
+    let out: Vec<u64> = []
+    for i in 0u64..n { out.push(ch.deleted_tags[i]) }
+    let rem: Vec<u64> = []
+    for i in n..ch.deleted_tags.len() { rem.push(ch.deleted_tags[i]) }
+    let c = ch
+    c.deleted_tags = move rem
+    if !channel_res_empty(c) {
+        state.batch_channels.insert(channel, move c)
+    }
+    move out
+}
+
+/// Cross-slice hook: restores dequeued tags to the front on copyout fault.
+pub fn restore_deleted_resources_front(mut state: Win32uFState, channel: u32, tags: [u64]) {
+    if state.destroyed || channel == 0u32 || tags.len() == 0u64 { return }
+    let ch = state.batch_channels.remove(channel) ?? empty_channel_resources()
+    let combined: Vec<u64> = []
+    for i in 0u64..tags.len() { combined.push(tags[i]) }
+    for i in 0u64..ch.deleted_tags.len() { combined.push(ch.deleted_tags[i]) }
+    let c = ch
+    c.deleted_tags = move combined
+    state.batch_channels.insert(channel, move c)
+}
+
+/// Cross-slice hook checking whether `resource_id` is occupied in `channel`.
+pub fn has_channel_resource(state: Win32uFState, channel: u32, resource_id: u32) -> bool {
+    !state.destroyed && channel != 0u32 && resource_id != 0u32 && batch_occupied(state, channel, resource_id)
+}
+
+/// Cross-slice hook checking whether `resource_id` is a live visual in `channel`.
+pub fn has_channel_visual(state: Win32uFState, channel: u32, resource_id: u32) -> bool {
+    !state.destroyed && channel != 0u32 && resource_id != 0u32 && batch_has_visual(state, channel, resource_id)
+}
+
+priv fn compute_interaction_update(
+    state: Win32uFState,
+    channel: u32,
+    eligible: bool,
+) -> Result<Option<InteractionUpdate>, i32> {
+    if !eligible { return .Err(ST_NOT_SUPPORTED) }
+    let .Some(ch) = state.batch_channels.get_view(channel) else { return .Ok(.None) }
+    if ch.interactions.len() > 1u64 || ch.visuals.len() != 0u64 || ch.bindings.len() != 0u64 {
+        return .Err(ST_NOT_SUPPORTED)
+    }
+    let ik = ch.interactions.keys_view()
+    if ik.len() == 0u64 { return .Ok(.None) }
+    let .Some(node) = ch.interactions.get_view(ik[0u64]) else { return .Ok(.None) }
+    if !node.has_wire { return .Err(ST_NOT_SUPPORTED) }
+    .Ok(.Some(InteractionUpdate {
+        wire: node.wire
+        pointers: clone_u32_vec(node.pending_pointers.view_of())
+        manipulations: clone_u32_u64_vec(node.pending_manipulations.view_of())
+    }))
+}
+
+priv fn batch_has_pending_captures(state: Win32uFState, channel: u32) -> bool {
+    let .Some(ch) = state.batch_channels.get_view(channel) else { return false }
+    let ik = ch.interactions.keys_view()
+    for i in 0u64..ik.len() {
+        if ch.interactions.get_view(ik[i]) is .Some(n) {
+            if !n.pending_pointers.is_empty() || !n.pending_manipulations.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn take_batch_captures(
+    mut state: Win32uFState,
+    channel: u32,
+) -> Vec<(u32, Vec<u32>, Vec<(u32, u64)>)> {
+    if channel == 0u32 { return [] }
+    let .Some(ch) = state.batch_channels.remove(channel) else { return [] }
+    let ik = clone_u32_vec(ch.interactions.keys_view())
+    ik.sort()
+    let out: Vec<(u32, Vec<u32>, Vec<(u32, u64)>)> = []
+    for i in 0u64..ik.len() {
+        let id = ik[i]
+        if ch.interactions.remove(id) is .Some(n) {
+            let nn = n
+            if !nn.pending_pointers.is_empty() || !nn.pending_manipulations.is_empty() {
+                let p = std.mem.take(mut nn.pending_pointers)
+                let m = std.mem.take(mut nn.pending_manipulations)
+                out.push((id, move p, move m))
+            }
+            ch.interactions.insert(id, move nn)
+        }
+    }
+    state.batch_channels.insert(channel, move ch)
+    move out
+}
+
+priv fn commit_staged_captures(mut state: Win32uFState, channel: u32) {
+    let .Some(ch) = state.batch_channels.remove(channel) else { return }
+    let ik = clone_u32_vec(ch.interactions.keys_view())
+    for i in 0u64..ik.len() {
+        let id = ik[i]
+        if ch.interactions.remove(id) is .Some(n) {
+            let nn = n
+            for j in 0u64..nn.staged_pointers.len() { nn.pending_pointers.push(nn.staged_pointers[j]) }
+            nn.staged_pointers = []
+            for j in 0u64..nn.staged_manipulations.len() {
+                nn.pending_manipulations.push(nn.staged_manipulations[j])
+            }
+            nn.staged_manipulations = []
+            ch.interactions.insert(id, move nn)
+        }
+    }
+    state.batch_channels.insert(channel, move ch)
+}

@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{kmt52,kmtpresent}.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec and include/ntstatus.h (LGPL-2.1-or-later).
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDDM clock calibration (`kmt52.rs`, 1 export) and display power, multiplane
+/// overlay, post-composition, scanline, and remote VidPN source queries
+/// (`kmtpresent.rs`, 8 exports).
+namespace win32_win32u_f
+
+priv const KMT_CLOCK_CAL_SIZE: u64 = 40u64
+priv const KMT_CLOCK_DATA_OFF: u64 = 12u64
+priv const KMT_MAX_MPO_PLANES: u32 = 16u32
+priv const KMT_MAX_DIRTY_RECTS: u32 = 65536u32
+priv const KMT_MPO_PLANE1_SIZE: u64 = 120u64
+priv const KMT_MPO_PLANE2_SIZE: u64 = 128u64
+priv const KMT_MPO_PLANE3_SIZE: u64 = 32u64
+priv const KMT_MPO_ATTRS3_MIN_SIZE: u64 = 80u64
+priv const KMT_POST_COMP_SRC_SIZE: u64 = 44u64
+priv const KMT_POST_COMP_KNOWN_FLAGS: u32 = 0x3u32
+priv const F32_ONE_BITS: u32 = 0x3F80_0000u32
+
+priv fn kmt_packet(va: u64, size: u64, write: bool) -> bool needs { Win32uFHost } {
+    if !valid_guest(va, size, false) { return false }
+    if write && !valid_guest(va, size, true) { return false }
+    true
+}
+
+priv fn in_mach_bracket(m: u64, before: u64, after: u64) -> bool {
+    m >= sat_sub_u64(before, 2u64) && m <= sat_add_u64(after, 2u64)
+}
+
+priv fn decode_clock_pair(
+    freq: u64,
+    gpu: u64,
+    cpu: u64,
+    mach_before: u64,
+    mach_after: u64,
+) -> Option<(u64, u64)> needs { Win32uFHost } {
+    if freq == 0u64 || gpu == 0u64 || cpu == 0u64 || mach_after < mach_before {
+        return .None
+    }
+    let cpu_ns_100 = cpu / 100u64
+    if in_mach_bracket(cpu_ns_100, mach_before, mach_after) {
+        if cpu == gpu || in_mach_bracket(gpu / 100u64, mach_before, mach_after) {
+            let ticks = mul_div_u64(gpu, freq, 1_000_000_000u64)?
+            if ticks != 0u64 { return .Some((ticks, cpu_ns_100)) }
+            return .None
+        }
+        if freq == 1_000_000_000u64 {
+            return .Some((gpu, cpu_ns_100))
+        }
+        let gpu_as_100ns = mul_div_u64(gpu, 10_000_000u64, freq)?
+        if in_mach_bracket(gpu_as_100ns, mach_before, mach_after) {
+            return .Some((gpu, cpu_ns_100))
+        }
+        return .None
+    }
+    let cpu_mach_100ns = Win32uFHost.mach_abs_to_100ns(cpu)
+    if in_mach_bracket(cpu_mach_100ns, mach_before, mach_after) {
+        .Some((gpu, cpu_mach_100ns))
+    } else {
+        .None
+    }
+}
+
+priv fn qpc_minus_mach_100ns() -> Option<(bool, u64)> needs { Win32uFHost } {
+    let best_span = std.u64.MAX
+    let best_neg = false
+    let best_mag: u64 = 0u64
+    for _ in 0u64..8u64 {
+        let q0 = Win32uFHost.interrupt_time_100ns()
+        let m = Win32uFHost.mach_now_100ns()
+        let q1 = Win32uFHost.interrupt_time_100ns()
+        if Win32uFHost.is_qpc_frozen() { return .None }
+        if q1 < q0 { continue }
+        let span = q1 - q0
+        if span < best_span {
+            best_span = span
+            let q_mid = sat_add_u64(q0, span / 2u64)
+            if q_mid >= m {
+                best_neg = false
+                best_mag = q_mid - m
+            } else {
+                best_neg = true
+                best_mag = m - q_mid
+            }
+            if span <= 1u64 { break }
+        }
+    }
+    if best_span != std.u64.MAX { .Some((best_neg, best_mag)) } else { .None }
+}
+
+priv fn sample_hardware_clock_calibration() -> Option<(u64, u64, u64)> needs { Win32uFHost } {
+    if Win32uFHost.is_qpc_frozen() { return .None }
+    let mach_before = Win32uFHost.mach_now_100ns()
+    let (freq, gpu, cpu) = Win32uFHost.hardware_clock_pair()?
+    let mach_after = Win32uFHost.mach_now_100ns()
+    let (gpu_ticks, cpu_mach_100ns) = decode_clock_pair(freq, gpu, cpu, mach_before, mach_after)?
+    let (neg, mag) = qpc_minus_mach_100ns()?
+    let cpu_qpc: u64 = if neg {
+        if cpu_mach_100ns < mag { return .None }
+        cpu_mach_100ns - mag
+    } else {
+        checked_add64(cpu_mach_100ns, mag)?
+    }
+    if gpu_ticks != 0u64 && cpu_qpc != 0u64 {
+        .Some((freq, gpu_ticks, cpu_qpc))
+    } else {
+        .None
+    }
+}
+
+/// `NtGdiDdDDIQueryClockCalibration` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_query_clock_calibration(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, KMT_CLOCK_CAL_SIZE, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(node_ord) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(phys_idx) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    if Win32uFHost.kmt_adapter_luid(h_adapter) is .Err(st) { return st }
+    if node_ord != 0u32 || phys_idx != 0u32 { return ST_INVALID_PARAMETER }
+    let .Some((gpu_freq, gpu_ticks, cpu_qpc)) = sample_hardware_clock_calibration() else {
+        return ST_NOT_SUPPORTED
+    }
+    let _ = wr_u64(p + KMT_CLOCK_DATA_OFF, gpu_freq)
+    let _ = wr_u64(p + KMT_CLOCK_DATA_OFF + 8u64, gpu_ticks)
+    let _ = wr_u64(p + KMT_CLOCK_DATA_OFF + 16u64, cpu_qpc)
+    let _ = wr_u32(p + KMT_CLOCK_DATA_OFF + 24u64, 0u32)
+    ST_SUCCESS
+}
+
+priv fn validate_dirty_rects(count: u32, ptr: u64) -> bool needs { Win32uFHost } {
+    if count > KMT_MAX_DIRTY_RECTS { return false }
+    if count != 0u32 {
+        if ptr == 0u64 { return false }
+        let .Some(bytes) = checked_mul64(count.to_u64(), 16u64) else { return false }
+        if !kmt_packet(ptr, bytes, false) { return false }
+    }
+    true
+}
+
+/// `NtGdiDdDDICheckMonitorPowerState` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_check_monitor_power_state(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 8u64, false) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if Win32uFHost.kmt_adapter_luid(h_adapter) is .Err(st) { return st }
+    let .Some(mon_id) = Win32uFHost.monitor_id_at(source.to_u64()) else {
+        return ST_GRAPHICS_INVALID_SOURCE
+    }
+    if mon_id <= 1u32 || Win32uFHost.display_is_powered_on(mon_id) {
+        ST_SUCCESS
+    } else {
+        ST_DEVICE_POWERED_OFF
+    }
+}
+
+/// `NtGdiDdDDIGetScanLine` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_get_scan_line(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 16u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if Win32uFHost.kmt_adapter_luid(handle) is .Err(st) { return st }
+    let .Some(mon_id) = Win32uFHost.monitor_id_at(source.to_u64()) else {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some((height, phase, period)) = Win32uFHost.headless_raster(mon_id) else {
+        return ST_NOT_SUPPORTED
+    }
+    if period == 0u64 { return ST_NOT_SUPPORTED }
+    let first = (height / 25u32).to_u64()
+    let last = first + height.to_u64()
+    let lines = last + (height / 200u32).to_u64()
+    let line = (mul_div_u64(phase, lines, period) ?? 0u64)
+    let blank: u8 = if line < first || line > last { 1u8 } else { 0u8 }
+    let _ = wr_u8(p + 8u64, blank)
+    let _ = wr_u32(p + 12u64, (line & 0xFFFF_FFFFu64).to_u32())
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDIGetMultiPlaneOverlayCaps` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_get_mpo_caps(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 32u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if Win32uFHost.kmt_adapter_luid(h_adapter) is .Err(st) { return st }
+    if source.to_u64() >= Win32uFHost.monitor_count() { return ST_GRAPHICS_INVALID_SOURCE }
+    let _ = wr_u32(p + 8u64, 1u32)
+    let _ = wr_u32(p + 12u64, 1u32)
+    let _ = wr_u32(p + 16u64, 0u32)
+    let _ = wr_u32(p + 20u64, 0u32)
+    let _ = wr_u32(p + 24u64, F32_ONE_BITS)
+    let _ = wr_u32(p + 28u64, F32_ONE_BITS)
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDIGetPostCompositionCaps` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_get_post_comp_caps(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 16u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if Win32uFHost.kmt_adapter_luid(h_adapter) is .Err(st) { return st }
+    if source.to_u64() >= Win32uFHost.monitor_count() { return ST_GRAPHICS_INVALID_SOURCE }
+    let _ = wr_u32(p + 8u64, F32_ONE_BITS)
+    let _ = wr_u32(p + 12u64, F32_ONE_BITS)
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDICheckMultiPlaneOverlaySupport` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_check_mpo_support(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 24u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(plane_count) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(planes_ptr) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    if plane_count == 0u32 || plane_count > KMT_MAX_MPO_PLANES || planes_ptr == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    if Win32uFHost.kmt_device_luid(h_device) is .Err(st) { return st }
+    let .Some(plane_bytes) = checked_mul64(plane_count.to_u64(), KMT_MPO_PLANE1_SIZE) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !kmt_packet(planes_ptr, plane_bytes, false) { return ST_INVALID_PARAMETER }
+    let num_sources = Win32uFHost.monitor_count()
+    for i in 0u64..plane_count.to_u64() {
+        let plane = planes_ptr + (i * KMT_MPO_PLANE1_SIZE)
+        let .Some(source) = rd_u32(plane + 12u64) else { return ST_INVALID_PARAMETER }
+        if source.to_u64() >= num_sources { return ST_GRAPHICS_INVALID_SOURCE }
+        let .Some(dirty_count) = rd_u32(plane + 76u64) else { return ST_INVALID_PARAMETER }
+        let .Some(dirty_ptr) = rd_u64(plane + 80u64) else { return ST_INVALID_PARAMETER }
+        if !validate_dirty_rects(dirty_count, dirty_ptr) { return ST_INVALID_PARAMETER }
+    }
+    let _ = wr_u32(p + 16u64, 0u32)
+    let _ = wr_u32(p + 20u64, 0u32)
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDICheckMultiPlaneOverlaySupport2` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_check_mpo_support2(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 32u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(h_device) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(plane_count) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(planes_ptr) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    if plane_count == 0u32 || plane_count > KMT_MAX_MPO_PLANES || planes_ptr == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    let adapter_luid = match Win32uFHost.kmt_adapter_luid(h_adapter) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let dev_luid = match Win32uFHost.kmt_device_luid(h_device) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    if dev_luid != adapter_luid { return ST_INVALID_PARAMETER }
+    let .Some(plane_bytes) = checked_mul64(plane_count.to_u64(), KMT_MPO_PLANE2_SIZE) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !kmt_packet(planes_ptr, plane_bytes, false) { return ST_INVALID_PARAMETER }
+    let num_sources = Win32uFHost.monitor_count()
+    for i in 0u64..plane_count.to_u64() {
+        let plane = planes_ptr + (i * KMT_MPO_PLANE2_SIZE)
+        let .Some(source) = rd_u32(plane + 16u64) else { return ST_INVALID_PARAMETER }
+        if source.to_u64() >= num_sources { return ST_GRAPHICS_INVALID_SOURCE }
+        let .Some(dirty_count) = rd_u32(plane + 84u64) else { return ST_INVALID_PARAMETER }
+        let .Some(dirty_ptr) = rd_u64(plane + 88u64) else { return ST_INVALID_PARAMETER }
+        if !validate_dirty_rects(dirty_count, dirty_ptr) { return ST_INVALID_PARAMETER }
+    }
+    let _ = wr_u32(p + 24u64, 0u32)
+    let _ = wr_u32(p + 28u64, 0u32)
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDICheckMultiPlaneOverlaySupport3` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_check_mpo_support3(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 48u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(h_device) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(plane_count) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(pp_planes) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    let .Some(post_comp_count) = rd_u32(p + 24u64) else { return ST_INVALID_PARAMETER }
+    let .Some(pp_post_comp) = rd_u64(p + 32u64) else { return ST_INVALID_PARAMETER }
+    if plane_count == 0u32
+        || plane_count > KMT_MAX_MPO_PLANES
+        || pp_planes == 0u64
+        || post_comp_count > KMT_MAX_MPO_PLANES
+        || (post_comp_count != 0u32 && pp_post_comp == 0u64)
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let adapter_luid = match Win32uFHost.kmt_adapter_luid(h_adapter) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let dev_luid = match Win32uFHost.kmt_device_luid(h_device) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    if dev_luid != adapter_luid { return ST_INVALID_PARAMETER }
+    let .Some(ptr_bytes) = checked_mul64(plane_count.to_u64(), 8u64) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !kmt_packet(pp_planes, ptr_bytes, false) { return ST_INVALID_PARAMETER }
+    let num_sources = Win32uFHost.monitor_count()
+    for i in 0u64..plane_count.to_u64() {
+        let .Some(plane_ptr) = rd_u64(pp_planes + (i * 8u64)) else { return ST_INVALID_PARAMETER }
+        if plane_ptr == 0u64 || !kmt_packet(plane_ptr, KMT_MPO_PLANE3_SIZE, false) {
+            return ST_INVALID_PARAMETER
+        }
+        let .Some(source) = rd_u32(plane_ptr + 16u64) else { return ST_INVALID_PARAMETER }
+        if source.to_u64() >= num_sources { return ST_GRAPHICS_INVALID_SOURCE }
+        let .Some(attrs_ptr) = rd_u64(plane_ptr + 24u64) else { return ST_INVALID_PARAMETER }
+        if attrs_ptr == 0u64 || !kmt_packet(attrs_ptr, KMT_MPO_ATTRS3_MIN_SIZE, false) {
+            return ST_INVALID_PARAMETER
+        }
+        let .Some(dirty_count) = rd_u32(attrs_ptr + 60u64) else { return ST_INVALID_PARAMETER }
+        let .Some(dirty_ptr) = rd_u64(attrs_ptr + 64u64) else { return ST_INVALID_PARAMETER }
+        if !validate_dirty_rects(dirty_count, dirty_ptr) { return ST_INVALID_PARAMETER }
+    }
+    if post_comp_count != 0u32 {
+        let .Some(pc_bytes) = checked_mul64(post_comp_count.to_u64(), 8u64) else {
+            return ST_INVALID_PARAMETER
+        }
+        if !kmt_packet(pp_post_comp, pc_bytes, false) { return ST_INVALID_PARAMETER }
+        for i in 0u64..post_comp_count.to_u64() {
+            let .Some(pc_ptr) = rd_u64(pp_post_comp + (i * 8u64)) else { return ST_INVALID_PARAMETER }
+            if pc_ptr == 0u64 || !kmt_packet(pc_ptr, KMT_POST_COMP_SRC_SIZE, false) {
+                return ST_INVALID_PARAMETER
+            }
+            let .Some(source) = rd_u32(pc_ptr) else { return ST_INVALID_PARAMETER }
+            if source.to_u64() >= num_sources { return ST_GRAPHICS_INVALID_SOURCE }
+            let .Some(flags) = rd_u32(pc_ptr + 4u64) else { return ST_INVALID_PARAMETER }
+            if (flags & (0xFFFF_FFFFu32 ^ KMT_POST_COMP_KNOWN_FLAGS)) != 0u32 {
+                return ST_INVALID_PARAMETER
+            }
+        }
+    }
+    let _ = wr_u32(p + 40u64, 0u32)
+    let _ = wr_u32(p + 44u64, 0u32)
+    ST_SUCCESS
+}
+
+/// `NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_gdi_dddi_query_remote_vidpn_source(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !kmt_packet(p, 68u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(raw) = rd_bytes(p, 64u64) else { return ST_INVALID_PARAMETER }
+    let units: Vec<u16> = []
+    let found_nul = for i in 0u64..32u64 {
+        let u = le_u16(raw.view_of(), i * 2u64)
+        if u == 0u16 {
+            break true
+        }
+        units.push(u)
+    } else {
+        false
+    }
+    if !found_nul || units.is_empty() { return ST_INVALID_PARAMETER }
+    let .Some(name) = utf16_units_to_str(units.view_of()) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = Win32uFHost.monitor_display_source(name) else {
+        return ST_INVALID_PARAMETER
+    }
+    let _ = wr_u32(p + 64u64, source)
+    ST_SUCCESS
+}

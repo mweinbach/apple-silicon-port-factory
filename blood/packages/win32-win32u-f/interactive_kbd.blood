@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{interactive,kbd86}.rs;
+// `interactive.rs` drag loop adapted from Wine 12.0-rc2 dlls/user.exe16/user.c
+// (DRAG_QueryUpdate16, DragObject16) (LGPL-2.1-or-later).
+// Copyright 1993, 1996 Alexandre Julliard, 2002 Patrik Stridvall.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Touchpad capability, foreground boost, drag loop (`interactive.rs`, 4 exports),
+/// and keyboard layout loading (`kbd86.rs`, 1 export).
+namespace win32_win32u_f
+
+// ---------------------------------------------------------------------------
+// interactive.rs
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff the calling thread has an active `NtUserRegisterTouchPadCapable` count.
+pub fn touchpad_thread(state: Win32uFState, tid: u32) -> bool {
+    !state.destroyed && (state.touchpad_registrations.lookup(tid) ?? 0u32) != 0u32
+}
+
+/// `NtUserRegisterTouchPadCapable` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_register_touch_pad_capable(
+    mut state: Win32uFState,
+    capable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let tid = Win32uFHost.current_tid()
+    let old = state.touchpad_registrations.lookup(tid) ?? 0u32
+    if capable != WIN_FALSE {
+        let .Some(next) = checked_add32(old, 1u32) else {
+            return fail_bool(ERR_OUTOFMEMORY)
+        }
+        state.touchpad_registrations.insert(tid, next)
+    } else {
+        if old == 0u32 { return fail_bool(ERR_NOT_FOUND) }
+        if old == 1u32 {
+            let _ = state.touchpad_registrations.remove(tid)
+        } else {
+            state.touchpad_registrations.insert(tid, old - 1u32)
+        }
+    }
+    WIN_TRUE
+}
+
+/// `NtUserRegisterPrecisionTouchpadWindow` (2 args) -> `BOOL`.
+priv fn fn_nt_user_register_precision_touchpad_window(
+    hwnd: u64,
+    capable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.tid != Win32uFHost.current_tid() { return fail_bool(ERR_ACCESS_DENIED) }
+    let enable = capable != WIN_FALSE
+    if !Win32uFHost.set_window_touchpad_reg(hwnd, enable) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !enable {
+        Win32uFHost.on_window_touchpad_unregistered(hwnd)
+    }
+    WIN_TRUE
+}
+
+/// Cross-slice hook for `ptp298`: nearest live enabled registered touchpad ancestor.
+pub fn registered_touchpad_window(hwnd: u64) -> Option<u64> needs { Win32uFHost } {
+    let cur = hwnd
+    for _ in 0u64..64u64 {
+        if cur == 0u64 || cur == DESKTOP_HWND { break }
+        let w = Win32uFHost.window_snap(cur)?
+        if w.destroying || w.message_only { break }
+        if w.has_touchpad_reg && Win32uFHost.effective_child_enabled(w.hwnd) {
+            return .Some(w.hwnd)
+        }
+        if w.parent == cur { break }
+        cur = w.parent
+    }
+    .None
+}
+
+/// `NtUserSetAdditionalForegroundBoostProcesses` (3 args) -> `BOOL`.
+priv fn fn_nt_user_set_additional_foreground_boost_processes(
+    hwnd: u64,
+    count: u32,
+    processes_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if count > 32u32
+        || (count == 0u32) != (processes_va == 0u64)
+        || (count != 0u32 && !valid_guest(processes_va, count.to_u64() * 8u64, false))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if Win32uFHost.window_snap(hwnd).is_none() { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if Win32uFHost.get_ancestor_parent(hwnd) != DESKTOP_HWND {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    for i in 0u64..count.to_u64() {
+        let .Some(h) = rd_u64(processes_va + (i * 8u64)) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if h == CURRENT_PROCESS_HANDLE { continue }
+        if Win32uFHost.is_self_process_handle(h) || Win32uFHost.is_child_process_handle(h) {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.destroying || w.parent != 0u64 || w.message_only {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let _ = Win32uFHost.set_window_foreground_self(hwnd, count != 0u32)
+    WIN_TRUE
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DropInfo {
+    pub source: u64 = 0u64
+    pub sink: u64 = 0u64
+    pub format: u32 = 0u32
+    pub data: u64 = 0u64
+    pub point: Point = Point { x: 0i32, y: 0i32 }
+    pub control: u32 = 0u32
+}
+
+priv fn wr_drop_info(va: u64, d: DropInfo) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u64(va, d.source)
+        && wr_u64(va + 8u64, d.sink)
+        && wr_u32(va + 16u64, d.format)
+        && wr_u32(va + 20u64, 0u32)
+        && wr_u64(va + 24u64, d.data)
+        && wr_u32(va + 32u64, d.point.x.cast_unsigned())
+        && wr_u32(va + 36u64, d.point.y.cast_unsigned())
+        && wr_u32(va + 40u64, d.control)
+        && wr_u32(va + 44u64, 0u32)
+}
+
+priv fn rd_drop_info(va: u64, fallback: DropInfo) -> DropInfo needs { port_guest_mem.GuestMemSys } {
+    DropInfo {
+        source: rd_u64(va) ?? fallback.source
+        sink: rd_u64(va + 8u64) ?? fallback.sink
+        format: rd_u32(va + 16u64) ?? fallback.format
+        data: rd_u64(va + 24u64) ?? fallback.data
+        point: Point {
+            x: (rd_u32(va + 32u64) ?? fallback.point.x.cast_unsigned()).cast_signed()
+            y: (rd_u32(va + 36u64) ?? fallback.point.y.cast_unsigned()).cast_signed()
+        }
+        control: rd_u32(va + 40u64) ?? fallback.control
+    }
+}
+
+priv fn is_local_window(hwnd: u64) -> bool needs { Win32uFHost } {
+    match Win32uFHost.window_snap(hwnd) {
+        .Some(w) => w.tid == Win32uFHost.current_tid() && !w.destroying
+        .None => false
+    }
+}
+
+priv fn drag_notify(
+    info_va: u64,
+    hwnd: u64,
+    code: u32,
+    value: u64,
+    mut info: DropInfo,
+) -> (i64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !is_local_window(hwnd) { return (0i64, info) }
+    let _ = wr_drop_info(info_va, info)
+    let res = Win32uFHost.send_message(false, hwnd, code, value, info_va.cast_signed())
+    let updated = rd_drop_info(info_va, info)
+    (res, updated)
+}
+
+priv fn drag_query_target(
+    info_va: u64,
+    parent: u64,
+    screen: Point,
+    info_in: DropInfo,
+    depth: u32,
+) -> (u64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let info = info_in
+    if depth == 64u32 { return (0u64, info) }
+    let desktop = parent == DESKTOP_HWND
+    let client = screen
+    if !desktop {
+        if !is_local_window(parent) || !Win32uFHost.is_window_enabled(parent) {
+            return (0u64, info)
+        }
+        let .Some(c_pt) = Win32uFHost.screen_to_client(parent, screen) else {
+            return (0u64, info)
+        }
+        client = c_pt
+    }
+    let child = Win32uFHost.child_window_from_point_ex(parent, client, 1u32)
+    if child != 0u64 && child != parent {
+        let (target, next_info) = drag_query_target(info_va, child, screen, info, depth + 1u32)
+        info = next_info
+        if target != 0u64 { return (target, info) }
+    }
+    if desktop { return (0u64, info) }
+    let nonclient = child == 0u64
+    if nonclient {
+        let .Some(rc) = Win32uFHost.get_window_rect(parent) else { return (0u64, info) }
+        if !rc.contains(screen.x, screen.y) { return (0u64, info) }
+    }
+    info.point = client
+    info.sink = parent
+    let nc_val: u64 = if nonclient { 1u64 } else { 0u64 }
+    let (accepted, next_info) = drag_notify(info_va, parent, WM_QUERYDROPOBJECT, nc_val, mut info)
+    info = next_info
+    if accepted != 0i64 && is_local_window(parent) {
+        return (parent, info)
+    }
+    (0u64, info)
+}
+
+priv fn drag_active(source: u64) -> bool needs { Win32uFHost } {
+    Win32uFHost.capture_window() == source && is_local_window(source)
+}
+
+priv fn drag_cleanup(source: u64, original_cursor: u64) needs { Win32uFHost } {
+    if Win32uFHost.clear_capture_if_owner(source) != 0u64 && is_local_window(source) {
+        let _ = Win32uFHost.send_message(false, source, WM_CAPTURECHANGED, 0u64, 0i64)
+    }
+    let _ = Win32uFHost.show_cursor(WIN_FALSE)
+    Win32uFHost.set_cursor(original_cursor)
+}
+
+priv fn drag_next_msg(source: u64) -> Option<Msg> needs { Win32uFHost } {
+    while true {
+        if !drag_active(source) || Win32uFHost.async_key_down(0x1Bu8) { return .None }
+        if Win32uFHost.peek_message_w(0u64, WM_KEYDOWN, WM_SYSKEYDOWN, false) is .Some(km) {
+            if km.message == WM_QUIT
+                || ((km.message == WM_KEYDOWN || km.message == WM_SYSKEYDOWN) && km.wparam == 0x1Bu64)
+            {
+                return .None
+            }
+        }
+        if Win32uFHost.peek_message_w(source, WM_CANCELMODE, WM_CANCELMODE, false).is_some() {
+            return .None
+        }
+        let got: Option<Msg> = match Win32uFHost.peek_message_w(0u64, WM_MOUSEMOVE, WM_LBUTTONUP, true) {
+            .Some(m) => .Some(m)
+            .None => Win32uFHost.peek_message_w(0u64, WM_NCLBUTTONUP, WM_NCLBUTTONUP, true)
+        }
+        if got is .Some(m) {
+            if m.message == WM_QUIT {
+                Win32uFHost.post_quit_message((m.wparam & 0xFFFF_FFFFu64).to_u32().cast_signed())
+                return .None
+            }
+            if drag_active(source) { return .Some(m) }
+            return .None
+        }
+        if !Win32uFHost.async_key_down(1u8) || !drag_active(source) { return .None }
+        if Win32uFHost.msg_wait_drag_events(50u32) == WAIT_FAILED_VAL { return .None }
+    }
+    .None
+}
+
+/// `NtUserDragObject` (5 args) -> `u32`.
+priv fn fn_nt_user_drag_object(
+    mut state: Win32uFState,
+    parent_in: u64,
+    hwnd: u64,
+    format: u32,
+    data: u64,
+    cursor: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let parent = if parent_in == 0u64 { DESKTOP_HWND } else { parent_in }
+    if !is_local_window(hwnd) || (parent != DESKTOP_HWND && !is_local_window(parent)) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    let original = Win32uFHost.get_cursor()
+    let allowed = if cursor == 0u64 { original } else { cursor }
+    let denied = Win32uFHost.load_system_cursor(32648u32)
+    let info_va = scratch_alloc(mut state, 48u64, true)
+    if info_va == 0u64 { return 0u32 }
+    let info = DropInfo {
+        source: hwnd
+        sink: 0u64
+        format
+        data
+        point: Point { x: 0i32, y: 0i32 }
+        control: 0u32
+    }
+    Win32uFHost.set_capture(hwnd)
+    if Win32uFHost.capture_window() != hwnd {
+        scratch_free(mut state, info_va)
+        return 0u32
+    }
+    let _ = Win32uFHost.show_cursor(WIN_TRUE)
+    let selected: u64 = 0u64
+    let result: u32 = 0u32
+    let cleaned = false
+    let send_deselect = false
+    while true {
+        let .Some(msg) = drag_next_msg(hwnd) else {
+            send_deselect = true
+            break
+        }
+        let previous = info
+        let lp_u = msg.lparam.cast_unsigned()
+        let pt = Point {
+            x: u16_to_i32_sext((lp_u & 0xFFFFu64).to_u16())
+            y: u16_to_i32_sext(((lp_u >> 16u64) & 0xFFFFu64).to_u16())
+        }
+        if msg.message != WM_NCLBUTTONUP {
+            if msg.hwnd == 0u64 {
+                pt = msg.pt
+            } else {
+                match Win32uFHost.client_to_screen(msg.hwnd, pt) {
+                    .Some(s_pt) => { pt = s_pt }
+                    .None => { pt = msg.pt }
+                }
+            }
+        }
+        info.source = hwnd
+        let (target, q_info) = drag_query_target(info_va, parent, pt, info, 0u32)
+        info = q_info
+        if !drag_active(hwnd) { break }
+        info.sink = target
+        if target == 0u64 { info.point = pt }
+        Win32uFHost.set_cursor(if target == 0u64 { denied } else { allowed })
+        let has_t: u64 = if target != 0u64 { 1u64 } else { 0u64 }
+        let (_, l_info) = drag_notify(info_va, hwnd, WM_DRAGLOOP, has_t, mut info)
+        info = l_info
+        if !drag_active(hwnd) { break }
+        if selected != target {
+            if selected != 0u64 {
+                let _ = drag_notify(info_va, selected, WM_DRAGSELECT, 0u64, mut previous)
+            }
+            selected = target
+            if target != 0u64 && drag_active(hwnd) {
+                let (_, s_info) = drag_notify(info_va, target, WM_DRAGSELECT, 1u64, mut info)
+                info = s_info
+            }
+        } else if selected != 0u64 {
+            let (_, m_info) = drag_notify(info_va, target, WM_DRAGMOVE, 0u64, mut info)
+            info = m_info
+        }
+        if msg.message == WM_LBUTTONUP || msg.message == WM_NCLBUTTONUP {
+            if !drag_active(hwnd) || target == 0u64 { break }
+            drag_cleanup(hwnd, original)
+            cleaned = true
+            if is_local_window(hwnd) {
+                info.sink = target
+                let (drop_res, _) = drag_notify(info_va, target, WM_DROPOBJECT, hwnd, mut info)
+                result = (drop_res.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+            }
+            break
+        }
+    }
+    if !cleaned {
+        if send_deselect && selected != 0u64 {
+            let _ = drag_notify(info_va, selected, WM_DRAGSELECT, 0u64, mut info)
+        }
+        drag_cleanup(hwnd, original)
+    }
+    scratch_free(mut state, info_va)
+    result
+}
+
+// ---------------------------------------------------------------------------
+// kbd86.rs
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_US_HKL: u64 = 0x0409_0409u64
+priv const KLF_ACTIVATE: u32 = 0x0000_0001u32
+priv const KLF_UNLOADPREVIOUS: u32 = 0x0000_0004u32
+priv const KLF_FAILSAFE_ERR_MASK: u32 = 0x4000_0200u32
+priv const KLF_SHIFTLOCK: u32 = 0x2000_0000u32
+priv const KLF_RESET: u32 = 0x4000_0000u32
+priv const KLF_FORBIDDEN_MASK: u32 = 0x1F00_FC60u32
+priv const KLF_CORE_LOAD_MASK: u32 = 0x0000_018Bu32
+
+priv fn canonical_hkl(value: u64) -> Option<u32> {
+    let raw = (value & 0xFFFF_FFFFu64).to_u32()
+    let sext = raw.cast_signed().to_i64().cast_unsigned()
+    if value == raw.to_u64() || value == sext { .Some(raw) } else { .None }
+}
+
+priv fn capture_klid_name(
+    us_va: u64,
+) -> Result<Vec<u16>, Option<u32>> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if us_va == 0u64 || !valid_guest(us_va, 16u64, false) {
+        return .Err(.Some(ERR_NOACCESS))
+    }
+    let .Some(hdr) = rd_io_bytes(us_va, 16u64) else { return .Err(.Some(ERR_NOACCESS)) }
+    let len_bytes = le_u16(hdr.view_of(), 0u64).to_u64()
+    let max_bytes = le_u16(hdr.view_of(), 2u64).to_u64()
+    let buf_addr = le_u64(hdr.view_of(), 8u64)
+    if buf_addr == 0u64 || (buf_addr & 1u64) != 0u64 {
+        return .Err(.Some(ERR_NOACCESS))
+    }
+    let probe_len = len_bytes + 2u64
+    if checked_add64(buf_addr, probe_len).is_none()
+        || !valid_guest(buf_addr, probe_len, false)
+        || len_bytes > max_bytes
+        || (len_bytes & 1u64) != 0u64
+    {
+        return .Err(.Some(ERR_NOACCESS))
+    }
+    let .Some(raw) = rd_io_bytes(buf_addr, probe_len) else { return .Err(.Some(ERR_NOACCESS)) }
+    let cch = len_bytes / 2u64
+    let out = Vec.with_capacity<u16>(9u64)
+    for i in 0u64..cch {
+        let ch = le_u16(raw.view_of(), i * 2u64)
+        if ch == 0u16 { break }
+        if out.len() == 8u64 { return .Err(.None) }
+        out.push(ch)
+    }
+    out.push(0u16)
+    .Ok(move out)
+}
+
+priv fn validate_kbd_tables_ex(
+    va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if va == 0u64 { return .None }
+    if !valid_guest(va, 0x318u64, false) { return .Some(ERR_NOACCESS) }
+    let .Some(buf) = rd_io_bytes(va, 0x318u64) else { return .Some(ERR_NOACCESS) }
+    let aux_count = le_u32(buf.view_of(), 0u64)
+    if aux_count >= 8u32 { return .Some(ERR_INVALID_PARAMETER) }
+    .None
+}
+
+priv fn normalize_target_hkl(dw_klid: u32, loaded: [u64]) -> Option<u64> {
+    if dw_klid == 0x0409u32 || dw_klid == 0x0409_0409u32 {
+        return .Some(DEFAULT_US_HKL)
+    }
+    if (dw_klid >> 28u32) == 0xEu32 && (dw_klid & 0xFFFFu32) != 0u32 {
+        return .Some(dw_klid.to_u64())
+    }
+    for i in 0u64..loaded.len() {
+        if (loaded[i] & 0xFFFF_FFFFu64).to_u32() == dw_klid {
+            return .Some(loaded[i])
+        }
+    }
+    .None
+}
+
+/// `NtUserLoadKeyboardLayoutEx` (8 args) -> `HKL` (`u64`).
+priv fn fn_nt_user_load_keyboard_layout_ex(
+    hfile: u64,
+    _off_table: u32,
+    _off_nls_table: u32,
+    kbd_tables_ex: u64,
+    hkl: u64,
+    klid_name: u64,
+    dw_klid: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if (flags & KLF_FORBIDDEN_MASK) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return 0u64
+    }
+    let klid_wstr = match capture_klid_name(klid_name) {
+        .Ok(s) => s
+        .Err(.Some(code)) => {
+            set_last_error(code)
+            return 0u64
+        }
+        .Err(.None) => { return 0u64 }
+    }
+    if validate_kbd_tables_ex(kbd_tables_ex) is .Some(code) {
+        set_last_error(code)
+        return 0u64
+    }
+    if hfile == 0u64 || hfile == INVALID_HANDLE_VAL || !Win32uFHost.is_readable_disk_file(hfile) {
+        if (flags & KLF_FAILSAFE_ERR_MASK) == 0u32 { set_last_error(0u32) }
+        return 0u64
+    }
+    if dw_klid == 0u32 { return 0u64 }
+    let current_layouts = Win32uFHost.loaded_keyboard_layouts()
+    let has_old = false
+    let resolved_old: u64 = 0u64
+    if hkl != 0u64 {
+        let .Some(raw_old) = canonical_hkl(hkl) else { return 0u64 }
+        for i in 0u64..current_layouts.len() {
+            let entry = current_layouts[i]
+            if (entry & 0xFFFF_FFFFu64).to_u32() == raw_old {
+                has_old = true
+                resolved_old = entry
+                break
+            }
+        }
+        if !has_old { return 0u64 }
+        if raw_old == dw_klid || (resolved_old == DEFAULT_US_HKL && dw_klid == 0x0409u32) {
+            return resolved_old
+        }
+    }
+    if (flags & KLF_RESET) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return 0u64
+    }
+    if (flags & KLF_SHIFTLOCK) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let .Some(expected_hkl) = normalize_target_hkl(dw_klid, current_layouts.view_of()) else {
+        set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
+        return 0u64
+    }
+    let saved_err = get_last_error()
+    let prev_active = Win32uFHost.get_keyboard_layout(0u32)
+    let loaded = Win32uFHost.load_keyboard_layout_checked(
+        klid_wstr.view_of(), flags & KLF_CORE_LOAD_MASK, expected_hkl,
+    )
+    if loaded == 0u64 { return 0u64 }
+    if has_old {
+        if resolved_old != loaded {
+            Win32uFHost.unload_keyboard_layout(resolved_old)
+        }
+    } else if (flags & KLF_UNLOADPREVIOUS) != 0u32
+        && (flags & KLF_ACTIVATE) != 0u32
+        && prev_active != 0u64
+        && prev_active != loaded
+    {
+        Win32uFHost.unload_keyboard_layout(prev_active)
+    }
+    set_last_error(saved_err)
+    loaded
+}

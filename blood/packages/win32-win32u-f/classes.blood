@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/classes.rs, adapted from
+// Wine 12.0-rc2 dlls/win32u/class.c, dlls/user32/class.c, server/class.c,
+// dlls/win32u/window.c, and include/ntuser.h (LGPL-2.1-or-later).
+// Copyright 1993, 1994, 1996, 2001, 2003 Alexandre Julliard,
+// 1995 Martin von Loewis, 1998 Juergen Schmied, 2002 Mike McCormack.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Counted class-name syscalls (`classes.rs`, 8 exports including the 17-arg
+/// `NtUserCreateWindowEx`) plus `class_proc_for_window` and `unregister_class_ex`.
+namespace win32_win32u_f
+
+priv const BUILTIN_CLASS_NAMES: [str; 17] = [
+    "ScrollBar"
+    "Message"
+    "#32768"
+    "#32769"
+    ""
+    "#32772"
+    ""
+    "Button"
+    "ComboBox"
+    "ComboLBox"
+    "#32770"
+    "Edit"
+    "ListBox"
+    "MDIClient"
+    "Static"
+    "IME"
+    ""
+]
+
+priv fn read_counted_class_name(
+    us_va: u64,
+) -> Option<(str, u64)> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_guest_heap(us_va, 16u64, false) { return .None }
+    let length = rd_u16(us_va)?.to_u64()
+    let cap = rd_u16(us_va + 2u64)?.to_u64()
+    let buffer = rd_u64(us_va + 8u64)?
+    if length < 2u64 || length > 510u64 || (length & 1u64) != 0u64 || length > cap {
+        return .None
+    }
+    if !valid_guest_heap(buffer, length, false) { return .None }
+    let count = length / 2u64
+    let raw = rd_bytes(buffer, length)?
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let u = le_u16(raw.view_of(), i * 2u64)
+        if u == 0u16 { return .None }
+        units.push(u)
+    }
+    let text = utf16_units_to_str(units.view_of())?
+    .Some((move text, buffer))
+}
+
+priv fn resolve_user_module(state: Win32uFState) -> Option<u64> needs { Win32uFHost } {
+    if state.client_procs is .Some(cp) {
+        if cp.user_module != 0u64 { return .Some(cp.user_module) }
+    }
+    let h = Win32uFHost.get_module_handle(true, "user32.dll")
+    if h != 0u64 { .Some(h) } else { .None }
+}
+
+/// `NtUserInitializeClientPfnArrays` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_user_initialize_client_pfn_arrays(
+    mut state: Win32uFState,
+    ansi_va: u64,
+    wide_va: u64,
+    _workers_va: u64,
+    module: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let bytes = 17u64 * 8u64
+    if !valid_guest_heap(ansi_va, bytes, false) || !valid_guest_heap(wide_va, bytes, false) {
+        return ST_ACCESS_VIOLATION
+    }
+    let .Some(ansi_raw) = rd_bytes(ansi_va, bytes) else { return ST_ACCESS_VIOLATION }
+    let .Some(wide_raw) = rd_bytes(wide_va, bytes) else { return ST_ACCESS_VIOLATION }
+    let ansi: [u64; 17] = [0u64; 17]
+    let wide: [u64; 17] = [0u64; 17]
+    for i in 0u64..17u64 {
+        ansi[i] = le_u64(ansi_raw.view_of(), i * 8u64)
+        wide[i] = le_u64(wide_raw.view_of(), i * 8u64)
+    }
+    state.client_procs = .Some(ClientProcs { ansi, wide, user_module: module })
+    ST_SUCCESS
+}
+
+priv fn client_proc_for_class(state: Win32uFState, cls: ClassSnap, ansi: bool) -> Option<u64> {
+    if !cls.system || cls.wndproc < 0xFFFF_0001u64 || cls.wndproc > 0xFFFF_0008u64 {
+        return .None
+    }
+    let idx: u64 = 17u64
+    for i in 0u64..17u64 {
+        if eq_ascii_ignore_case(BUILTIN_CLASS_NAMES[i], cls.name) {
+            idx = i
+            break
+        }
+    }
+    if idx >= 17u64 { return .None }
+    let .Some(cp) = state.client_procs else { return .None }
+    let addr = if ansi { cp.ansi[idx] } else { cp.wide[idx] }
+    if addr != 0u64 { .Some(addr) } else { .None }
+}
+
+/// Cross-slice hook used by `win32u` core (`GetClassLongPtr` / `GetWindowLongPtr`).
+pub fn class_proc_for_window(
+    state: Win32uFState,
+    hwnd: u64,
+    ansi: bool,
+) -> Option<u64> needs { Win32uFHost } {
+    if state.destroyed { return .None }
+    let cls = Win32uFHost.window_class_snap(hwnd)?
+    client_proc_for_class(state, cls, ansi)
+}
+
+/// `NtUserSetWindowFNID` (2 args) -> `BOOL`.
+priv fn fn_nt_user_set_window_fnid(
+    hwnd: u64,
+    fnid: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let idx: u64 = if fnid == 0x029Bu16 {
+        5u64
+    } else if fnid == 0x029Fu16 {
+        1u64
+    } else if fnid >= 0x029Au16 && fnid <= 0x02AAu16 {
+        (fnid - 0x029Au16).to_u64()
+    } else if fnid >= 0x8000u16 && fnid <= 0x8010u16 {
+        (fnid & 0x7FFFu16).to_u64()
+    } else {
+        17u64
+    }
+    if idx >= 17u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let name = BUILTIN_CLASS_NAMES[idx]
+    if name.len() == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if hwnd == DESKTOP_HWND {
+        if name == "#32769" { return WIN_TRUE }
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if Win32uFHost.window_snap(hwnd).is_none() {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if Win32uFHost.window_class_snap(hwnd) is .Some(cls) {
+        if cls.system && !eq_ascii_ignore_case(cls.name, name) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    }
+    if !Win32uFHost.set_window_builtin_class(hwnd, name) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    WIN_TRUE
+}
+
+priv fn lookup_class_for_instance(name: str, instance: u64) -> Option<ClassSnap> needs { Win32uFHost } {
+    let c = Win32uFHost.find_class(name)?
+    let registered = c.instance
+    if instance != 0u64
+        && !c.system
+        && (c.style & CS_GLOBALCLASS) == 0u32
+        && registered != instance
+        && ((registered >> 16u64) == 0u64 || (registered >> 16u64) != (instance >> 16u64))
+    {
+        return .None
+    }
+    .Some(move c)
+}
+
+/// `NtUserGetWOWClass` (2 args) -> `*mut c_void` (`u64`).
+priv fn fn_nt_user_get_wow_class(
+    instance: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved = get_last_error()
+    if !valid_io(name_va, 16u64, false) {
+        set_last_error(saved)
+        return 0u64
+    }
+    let .Some(raw) = rd_io_bytes(name_va, 16u64) else {
+        set_last_error(saved)
+        return 0u64
+    }
+    let length = le_u16(raw.view_of(), 0u64).to_u64()
+    let capacity = le_u16(raw.view_of(), 2u64).to_u64()
+    let buffer = le_u64(raw.view_of(), 8u64)
+    let span_end = checked_add64(buffer, length + 2u64)
+    let bad_hdr = length > capacity
+        || (length & 1u64) != 0u64
+        || (buffer & 1u64) != 0u64
+        || match span_end {
+            .Some(end) => end >= USER_ADDR_LIMIT
+            .None => true
+        }
+    if bad_hdr {
+        set_last_error(saved)
+        return 0u64
+    }
+    let units: Vec<u16> = []
+    for i in 0u64..256u64 {
+        let .Some(addr) = checked_add64(buffer, i * 2u64) else {
+            set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+            return 0u64
+        }
+        if !valid_io(addr, 2u64, false) {
+            set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+            return 0u64
+        }
+        let .Some(ch) = rd_u16(addr) else {
+            set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+            return 0u64
+        }
+        if ch == 0u16 { break }
+        units.push(ch)
+    }
+    if units.is_empty() {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return 0u64
+    }
+    let .Some(text) = utf16_units_to_str(units.view_of()) else {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return 0u64
+    }
+    match Win32uFHost.project_wow_class(text, instance) {
+        .Ok(ptr) => {
+            set_last_error(saved)
+            ptr
+        }
+        .Err(code) => {
+            set_last_error(code)
+            0u64
+        }
+    }
+}
+
+/// `NtUserWOWModuleUnload` (1 arg) -> `isize` (`i64`).
+priv fn fn_nt_user_wow_module_unload(
+    selector: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if Win32uFHost.unload_class_module((selector & 0xFFFFu64).to_u16()) {
+        1i64
+    } else {
+        set_last_error(ERR_NOT_SUPPORTED)
+        0i64
+    }
+}
+
+/// `NtUserWOWCleanup` (2 args) -> `isize` (`i64`).
+priv fn fn_nt_user_wow_cleanup(
+    handle: u64,
+    task: u32,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if handle != 0u64 || task != 0u32 { return 1i64 }
+    if Win32uFHost.wow_cleanup_accelerators_only() {
+        return 1i64
+    }
+    set_last_error(ERR_NOT_SUPPORTED)
+    0i64
+}
+
+priv fn read_wndclassex(va: u64) -> Option<WndClassEx> needs { port_guest_mem.GuestMemSys } {
+    let raw = rd_bytes(va, 80u64)?
+    let b = raw.view_of()
+    .Some(WndClassEx {
+        cb_size: le_u32(b, 0u64)
+        style: le_u32(b, 4u64)
+        wndproc: le_u64(b, 8u64)
+        cls_extra: le_i32(b, 16u64)
+        wnd_extra: le_i32(b, 20u64)
+        instance: le_u64(b, 24u64)
+        icon: le_u64(b, 32u64)
+        cursor: le_u64(b, 40u64)
+        background: le_u64(b, 48u64)
+        menu_name: le_u64(b, 56u64)
+        class_name: le_u64(b, 64u64)
+        icon_sm: le_u64(b, 72u64)
+    })
+}
+
+/// `NtUserRegisterClassExWOW` (7 args) -> `ATOM` (`u16`).
+priv fn fn_nt_user_register_class_ex_wow(
+    state: Win32uFState,
+    wc_va: u64,
+    name_va: u64,
+    version_va: u64,
+    menu: u64,
+    fnid: u32,
+    flags: u32,
+    wow_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_guest_heap(wc_va, 80u64, false)
+        || (version_va != 0u64 && !valid_guest_heap(version_va, 16u64, false))
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let .Some(wc) = read_wndclassex(wc_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let is_user_mod = match resolve_user_module(state) {
+        .Some(um) => wc.instance != 0u64 && um == wc.instance
+        .None => false
+    }
+    if wc.cb_size != WNDCLASSEX_SIZE || is_user_mod {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let .Some((name, _)) = read_counted_class_name(name_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let ver_nonempty = if version_va != 0u64 { (rd_u16(version_va) ?? 1u16) != 0u16 } else { false }
+    if flags > 1u32 || fnid != 0u32 || wow_va != 0u64 || menu > 0xFFFFu64 || ver_nonempty {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u16
+    }
+    let instance = if wc.instance == 0u64 {
+        Win32uFHost.get_module_handle(false, "")
+    } else {
+        wc.instance
+    }
+    Win32uFHost.register_class(
+        name, wc.style, wc.wndproc, wc.cls_extra, wc.wnd_extra,
+        instance, wc.icon, wc.icon_sm, wc.cursor, wc.background,
+        menu, flags == 0u32,
+    )
+}
+
+/// `NtUserGetClassInfoEx` (5 args) -> `ATOM` (`u16`).
+priv fn fn_nt_user_get_class_info_ex(
+    state: Win32uFState,
+    instance: u64,
+    name_va: u64,
+    wc_va: u64,
+    menu_va: u64,
+    ansi: i32,
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some((name, pointer)) = read_counted_class_name(name_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let .Some(c) = lookup_class_for_instance(name, instance) else {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return 0u16
+    }
+    if wc_va == 0u64 { return c.atom }
+    if !valid_guest_heap(wc_va, 80u64, true)
+        || (menu_va != 0u64 && !valid_guest_heap(menu_va, 8u64, true))
+    {
+        set_last_error(ERR_NOACCESS)
+        return 0u16
+    }
+    if (!c.system && c.unicode != (ansi == WIN_FALSE)) || c.menu_name > 0xFFFFu64 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u16
+    }
+    let out_inst = match resolve_user_module(state) {
+        .Some(um) => if um == instance { 0u64 } else { instance }
+        .None => instance
+    }
+    let atom = c.atom
+    let menu_name = c.menu_name
+    Win32uFHost.fill_class_info(atom, wc_va)
+    if client_proc_for_class(state, c, ansi != WIN_FALSE) is .Some(proc_va) {
+        let _ = wr_u64(wc_va + 8u64, proc_va)
+    }
+    let _ = wr_u64(wc_va + 24u64, out_inst)
+    let _ = wr_u64(wc_va + 56u64, menu_name)
+    let _ = wr_u64(wc_va + 64u64, pointer)
+    if menu_va != 0u64 {
+        let _ = wr_u64(menu_va, menu_name)
+    }
+    atom
+}
+
+/// Cross-slice hook used by `win32u` core `NtUserUnregisterClass`.
+pub fn unregister_class_ex(
+    name_va: u64,
+    instance: u64,
+    menu_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if menu_va != 0u64 && !valid_guest_heap(menu_va, 8u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some((name, _)) = read_counted_class_name(name_va) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(c) = lookup_class_for_instance(name, instance) else {
+        return fail_bool(ERR_CLASS_DOES_NOT_EXIST)
+    }
+    let res = Win32uFHost.unregister_class_atom(c.atom, instance)
+    if res != WIN_FALSE && menu_va != 0u64 {
+        let _ = wr_u64(menu_va, c.menu_name)
+    }
+    res
+}
+
+priv fn read_window_title(
+    name_va: u64,
+) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if name_va == 0u64 { return .Ok(([], 0u64)) }
+    if !valid_guest_heap(name_va, 16u64, false) { return .Err(ERR_NOACCESS) }
+    let .Some(length_u) = rd_u16(name_va) else { return .Err(ERR_NOACCESS) }
+    let .Some(max_u) = rd_u16(name_va + 2u64) else { return .Err(ERR_NOACCESS) }
+    let .Some(buffer) = rd_u64(name_va + 8u64) else { return .Err(ERR_NOACCESS) }
+    let length = length_u.to_u64()
+    if (length & 1u64) != 0u64 || length > max_u.to_u64() {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if length == 0u64 { return .Ok(([], buffer)) }
+    if !valid_guest_heap(buffer, length, false) { return .Err(ERR_NOACCESS) }
+    let .Some(raw) = rd_bytes(buffer, length) else { return .Err(ERR_NOACCESS) }
+    let count = length / 2u64
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let u = le_u16(raw.view_of(), i * 2u64)
+        if u == 0u16 { return .Err(ERR_INVALID_PARAMETER) }
+        units.push(u)
+    }
+    .Ok((move units, buffer))
+}
+
+priv fn create_wnd_error(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
+
+/// `NtUserCreateWindowEx` (17 Win64 args: `rcx, rdx, r8, r9` + 13 stack slots) -> `HWND`.
+priv fn fn_nt_user_create_window_ex(
+    mut state: Win32uFState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if a.stack_args_va == 0u64 || !valid_guest_heap(a.stack_args_va, 13u64 * 8u64, false) {
+        return create_wnd_error(ERR_NOACCESS)
+    }
+    let exstyle = (a.rcx & 0xFFFF_FFFFu64).to_u32()
+    let class_name_va = a.rdx
+    let version_va = a.r8
+    let window_name_va = a.r9
+    let style = a.u32(4u64)
+    let x = a.i32(5u64)
+    let y = a.i32(6u64)
+    let w = a.i32(7u64)
+    let h = a.i32(8u64)
+    let parent = a.arg(9u64)
+    let menu = a.arg(10u64)
+    let class_instance = a.arg(11u64)
+    let param = a.arg(12u64)
+    let flags = a.u32(13u64)
+    let client_instance = a.arg(14u64)
+    let client_class = a.arg(15u64)
+    let ansi = a.u32(16u64)
+
+    if flags != 0u32 || ansi > 1u32 || (exstyle & WS_EX_MDICHILD) != 0u32 || version_va != 0u64 {
+        return create_wnd_error(ERR_NOT_SUPPORTED)
+    }
+    let .Some((name, _)) = read_counted_class_name(class_name_va) else {
+        return create_wnd_error(ERR_INVALID_PARAMETER)
+    }
+    let .Some(reg) = lookup_class_for_instance(name, class_instance) else {
+        return create_wnd_error(ERR_CANNOT_FIND_WND_CLASS)
+    }
+    if !reg.unicode && !reg.system {
+        return create_wnd_error(ERR_NOT_SUPPORTED)
+    }
+    let title_res = read_window_title(window_name_va)
+    let (title, name_ptr) = match title_res {
+        .Ok(pair) => pair
+        .Err(code) => { return create_wnd_error(code) }
+    }
+    if parent == 0u64 && (style & (WS_CHILD | WS_POPUP)) == WS_CHILD {
+        return create_wnd_error(ERR_TLW_WITH_WSCHILD)
+    }
+    if parent != 0u64 && parent != HWND_MESSAGE && parent != DESKTOP_HWND
+        && !Win32uFHost.window_exists(parent)
+    {
+        return create_wnd_error(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let scratch_cls: u64 = 0u64
+    let class_ptr: u64 = if client_class >= 1u64 && client_class <= 0xFFFFu64 {
+        if client_class != reg.atom.to_u64() {
+            return create_wnd_error(ERR_INVALID_PARAMETER)
+        }
+        client_class
+    } else {
+        let encoded = win32_rt_base.utf8_to_utf16le_z(reg.name)
+        let va = scratch_alloc(mut state, encoded.len(), false)
+        if va == 0u64 || !wr_bytes(va, encoded.view_of()) {
+            scratch_free(mut state, va)
+            return create_wnd_error(ERR_NOT_ENOUGH_MEMORY)
+        }
+        scratch_cls = va
+        va
+    }
+    let inst = if client_instance != 0u64 { client_instance } else { class_instance }
+    let hwnd = Win32uFHost.create_window_ex(CreateWindowReq {
+        exstyle
+        class_atom: reg.atom
+        title_units: move title
+        style
+        x
+        y
+        w
+        h
+        parent
+        menu
+        instance: inst
+        param
+        class_ptr
+        name_ptr
+    })
+    scratch_free(mut state, scratch_cls)
+    hwnd
+}

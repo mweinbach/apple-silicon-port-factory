@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/user_more/{window_props,oem_bitmaps}.rs,
+// referencing Wine 12.0-rc2 include/winuser.h and dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window property, feedback, dialog, DPI, band, desktop-affinity, min/max
+/// (`window_props.rs`, 14 exports) and OEM bitmap (`oem_bitmaps.rs`, 2 exports) syscalls.
+namespace win32_win32u_f
+
+priv const FEEDBACK_MIN: u32 = 1u32
+priv const FEEDBACK_MAX_VALID: u32 = 11u32
+priv const GWFS_INCLUDE_ANCESTORS: u32 = 0x0000_0001u32
+priv const DCDC_VALID_MASK: u32 = 0x0003u32
+priv const DLGWINDOWEXTRA: u64 = 30u64
+priv const SW_MAX_CMD: u32 = 11u32
+priv const DPI_MIN: u32 = 96u32
+priv const DPI_MAX: u32 = 480u32
+priv const OBI_CTYPES: u32 = 93u32
+
+priv fn is_zorder_sentinel_raw(h: u64) -> bool {
+    h == 0u64 || h == 1u64 || h == HWND_TOPMOST || h == HWND_NOTOPMOST
+}
+
+/// `NtUserGetWindowFeedbackSetting` (5 args) -> `BOOL`.
+priv fn fn_nt_user_get_window_feedback_setting(
+    hwnd: u64,
+    feedback: u32,
+    flags: u32,
+    p_size: u64,
+    config: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !Win32uFHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if feedback < FEEDBACK_MIN
+        || feedback > FEEDBACK_MAX_VALID
+        || (flags & (0xFFFF_FFFFu32 ^ GWFS_INCLUDE_ANCESTORS)) != 0u32
+        || p_size == 0u64
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(p_size, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let include_ancestors = (flags & GWFS_INCLUDE_ANCESTORS) != 0u32
+    let cur = hwnd
+    let found = false
+    let enabled = false
+    for _ in 0u64..64u64 {
+        let .Some(w) = Win32uFHost.window_snap(cur) else { break }
+        if Win32uFHost.get_window_feedback(cur, feedback) is .Some(v) {
+            found = true
+            enabled = v
+            break
+        }
+        if !include_ancestors || w.parent == 0u64 || w.parent == cur || w.parent == DESKTOP_HWND {
+            break
+        }
+        cur = w.parent
+    }
+    if !found { return WIN_FALSE }
+    if config == 0u64 {
+        let _ = wr_u32(p_size, 4u32)
+        return WIN_TRUE
+    }
+    let cap = rd_u32(p_size) ?? 0u32
+    let _ = wr_u32(p_size, 4u32)
+    if cap < 4u32 { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !valid_guest(config, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let out_val: u32 = if enabled { 1u32 } else { 0u32 }
+    let _ = wr_u32(config, out_val)
+    WIN_TRUE
+}
+
+/// `NtUserSetWindowFeedbackSetting` (5 args) -> `BOOL`.
+priv fn fn_nt_user_set_window_feedback_setting(
+    hwnd: u64,
+    feedback: u32,
+    flags: u32,
+    size: u32,
+    configuration: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if Win32uFHost.window_snap(hwnd).is_none() { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if feedback < FEEDBACK_MIN || feedback > FEEDBACK_MAX_VALID || flags != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if configuration == 0u64 {
+        if size != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+        let _ = Win32uFHost.set_window_feedback(hwnd, feedback, false, false)
+        return WIN_TRUE
+    }
+    if size != 4u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_guest(configuration, 4u64, false) { return fail_bool(ERR_NOACCESS) }
+    let val = rd_u32(configuration) ?? 0u32
+    let _ = Win32uFHost.set_window_feedback(hwnd, feedback, true, val != 0u32)
+    WIN_TRUE
+}
+
+/// `NtUserSetDialogControlDpiChangeBehavior` (3 args) -> `BOOL`.
+priv fn fn_nt_user_set_dialog_control_dpi_change_behavior(
+    hwnd: u64,
+    mask: u32,
+    values: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if Win32uFHost.window_snap(hwnd).is_none() { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if (mask & (0xFFFF_FFFFu32 ^ DCDC_VALID_MASK)) != 0u32
+        || (values & (0xFFFF_FFFFu32 ^ DCDC_VALID_MASK)) != 0u32
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let _ = Win32uFHost.set_window_dialog_dpi_behavior(hwnd, mask, values)
+    WIN_TRUE
+}
+
+/// `NtUserSetDialogPointer` (2 args) -> `BOOL`.
+priv fn fn_nt_user_set_dialog_pointer(
+    hwnd: u64,
+    ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.extra_len < DLGWINDOWEXTRA { return fail_bool(ERR_INVALID_PARAMETER) }
+    let _ = Win32uFHost.set_window_dialog_pointer(hwnd, ptr)
+    if ptr != 0u64 && !w.has_builtin_class {
+        let _ = Win32uFHost.set_window_builtin_class(hwnd, "#32770")
+    }
+    WIN_TRUE
+}
+
+/// `NtUserSetMsgBox` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_set_msg_box(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_ACCESS_DENIED) }
+    if Win32uFHost.window_snap(hwnd).is_none() { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let _ = Win32uFHost.set_window_msgbox(hwnd)
+    WIN_TRUE
+}
+
+/// `NtUserCheckWindowThreadDesktop` (2 args) -> `BOOL`.
+priv fn fn_nt_user_check_window_thread_desktop(
+    hwnd: u64,
+    thread_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if thread_id == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let caller_tid = Win32uFHost.current_tid()
+    let known = thread_id == caller_tid
+        || Win32uFHost.has_queue(thread_id)
+        || !Win32uFHost.windows_of_thread(thread_id).is_empty()
+    if !known { return fail_bool(ERR_INVALID_PARAMETER) }
+    if Win32uFHost.same_desktop(w.tid, thread_id) {
+        WIN_TRUE
+    } else {
+        fail_bool(ERR_ACCESS_DENIED)
+    }
+}
+
+/// `NtUserMinMaximize` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_user_min_maximize(
+    hwnd: u64,
+    show_command: u32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return ST_INVALID_HANDLE
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return ST_INVALID_HANDLE
+    }
+    if w.message_only || w.destroying {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return ST_INVALID_HANDLE
+    }
+    if show_command > SW_MAX_CMD {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return ST_INVALID_PARAMETER
+    }
+    let cmd = if flags != 0i32 && show_command == 6u32 { SW_HIDE } else { show_command.cast_signed() }
+    let _ = Win32uFHost.show_window(hwnd, cmd)
+    ST_SUCCESS
+}
+
+/// `NtUserSetWindowBand` (3 args) -> `BOOL`.
+priv fn fn_nt_user_set_window_band(
+    hwnd: u64,
+    insert_after: u64,
+    band: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if (w.style & WS_CHILD) != 0u32 || w.message_only || w.destroying {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let current = w.window_band
+    let tid = Win32uFHost.current_tid()
+    let has_desk_gen = false
+    let desk_gen: u64 = 0u64
+    if current != ZBID_DESKTOP || band == ZBID_UIACCESS {
+        let .Some(iam) = Win32uFHost.iam_access(tid) else { return fail_bool(ERR_ACCESS_DENIED) }
+        has_desk_gen = true
+        desk_gen = iam.desktop_gen
+    }
+    if band == 0u32 || band > ZBID_MAX { return fail_bool(ERR_INVALID_PARAMETER) }
+    if band != ZBID_DESKTOP && (band != ZBID_UIACCESS || !Win32uFHost.uiaccess_zorder_enabled()) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let has_after_win = false
+    let after_gen: u64 = 0u64
+    if !is_zorder_sentinel_raw(insert_after) {
+        let .Some(aw) = Win32uFHost.window_snap(insert_after) else {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        has_after_win = true
+        after_gen = aw.gen
+    }
+    if insert_after != 0u64 {
+        if current != band && w.tid != tid { return fail_bool(ERR_ACCESS_DENIED) }
+        if Win32uFHost.set_window_pos(
+            hwnd, insert_after, 0i32, 0i32, 0i32, 0i32,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE, false,
+        ) == WIN_FALSE {
+            return WIN_FALSE
+        }
+    }
+    let .Some(live) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_ACCESS_DENIED) }
+    if live.gen != w.gen
+        || live.window_band != current
+        || live.destroying
+        || live.message_only
+        || (live.style & WS_CHILD) != 0u32
+    {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if has_after_win && !Win32uFHost.window_same_gen(insert_after, after_gen) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if has_desk_gen {
+        let .Some(iam) = Win32uFHost.iam_access(tid) else { return fail_bool(ERR_ACCESS_DENIED) }
+        if iam.desktop_gen != desk_gen { return fail_bool(ERR_ACCESS_DENIED) }
+    }
+    if !Win32uFHost.set_window_band(hwnd, current, band) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    WIN_TRUE
+}
+
+/// `NtUserSetForegroundWindowForApplication` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_set_foreground_window_for_application(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND || !Win32uFHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    Win32uFHost.set_foreground_window(hwnd)
+}
+
+/// `NtUserForceWindowToDpiForTest` (2 args) -> `BOOL`.
+priv fn fn_nt_user_force_window_to_dpi_for_test(
+    hwnd: u64,
+    dpi: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND || Win32uFHost.window_snap(hwnd).is_none() {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if dpi < DPI_MIN || dpi > DPI_MAX { return fail_bool(ERR_INVALID_PARAMETER) }
+    Win32uFHost.set_window_override_dpi(hwnd, true, dpi)
+    WIN_TRUE
+}
+
+/// `NtUserSetDpiForWindow` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_user_set_dpi_for_window(
+    hwnd: u64,
+    dpi: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return ST_INVALID_HANDLE
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return ST_INVALID_HANDLE
+    }
+    if dpi < DPI_MIN || dpi > DPI_MAX {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return ST_INVALID_PARAMETER
+    }
+    let old_dpi = Win32uFHost.get_window_dpi(hwnd)
+    if w.dpi_changes_deferred {
+        Win32uFHost.set_window_dpi_defer(
+            hwnd, true, true, dpi, w.has_pre_defer_dpi, w.pre_defer_dpi,
+        )
+    } else {
+        Win32uFHost.set_window_override_dpi(hwnd, true, dpi)
+        if old_dpi != dpi {
+            Win32uFHost.apply_dpi_change(hwnd, old_dpi, dpi)
+        }
+    }
+    ST_SUCCESS
+}
+
+/// `NtUserDeferWindowDpiChanges` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_defer_window_dpi_changes(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if !w.dpi_changes_deferred {
+        Win32uFHost.set_window_dpi_defer(
+            hwnd, true, w.has_deferred_dpi, w.deferred_dpi, w.has_override_dpi, w.override_dpi,
+        )
+    }
+    WIN_TRUE
+}
+
+/// `NtUserRestoreWindowDpiChanges` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_restore_window_dpi_changes(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if !w.dpi_changes_deferred && !w.has_override_dpi {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let old_dpi = Win32uFHost.get_window_dpi(hwnd)
+    if w.has_deferred_dpi {
+        Win32uFHost.set_window_override_dpi(hwnd, true, w.deferred_dpi)
+        Win32uFHost.set_window_dpi_defer(
+            hwnd, false, false, 0u32, w.has_pre_defer_dpi, w.pre_defer_dpi,
+        )
+        if old_dpi != w.deferred_dpi {
+            Win32uFHost.apply_dpi_change(hwnd, old_dpi, w.deferred_dpi)
+        }
+    } else {
+        Win32uFHost.set_window_override_dpi(hwnd, w.has_pre_defer_dpi, w.pre_defer_dpi)
+        Win32uFHost.set_window_dpi_defer(hwnd, false, false, 0u32, false, 0u32)
+    }
+    WIN_TRUE
+}
+
+priv const PLATEAU_METRICS: [i32; 12] = [2i32, 3i32, 4i32, 11i32, 12i32, 15i32, 20i32, 21i32, 30i32, 31i32, 49i32, 50i32]
+
+/// `NtUserEnsureDpiDepSysMetCacheForPlateau` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_ensure_dpi_dep_sys_met_cache_for_plateau(
+    mut state: Win32uFState,
+    dpi: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if dpi < DPI_MIN || dpi > DPI_MAX || (dpi % 24u32) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let vals: [i32; 12] = [0i32; 12]
+    for i in 0u64..12u64 {
+        vals[i] = Win32uFHost.get_system_metrics_for_dpi(PLATEAU_METRICS[i], dpi)
+    }
+    state.dpi_plateau_cache.insert(dpi, vals)
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// oem_bitmaps.rs
+// ---------------------------------------------------------------------------
+
+priv fn current_dpi_for_oem() -> u32 needs { Win32uFHost } {
+    let ctx = Win32uFHost.get_thread_dpi_ctx()
+    let d = Win32uFHost.dpi_from_ctx(ctx)
+    if d >= 48u32 { d } else { max_u32(Win32uFHost.global_window_dpi(), 96u32) }
+}
+
+priv fn scale_96(base: i32, dpi: u32) -> i32 {
+    let v = (base.to_i64() * dpi.to_i64() + 48i64) / 96i64
+    if v < 1i64 { 1i32 } else { v.to_i32() }
+}
+
+priv fn oem_bitmap_dims(index: u32, dpi: u32) -> (i32, i32) needs { Win32uFHost } {
+    if index <= 27u32 {
+        (
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(30i32, dpi), scale_96(18i32, dpi)),
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(31i32, dpi), scale_96(18i32, dpi)),
+        )
+    } else if index <= 45u32 {
+        (
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(52i32, dpi), scale_96(15i32, dpi)),
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(53i32, dpi), scale_96(15i32, dpi)),
+        )
+    } else if index <= 61u32 {
+        (
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(2i32, dpi), scale_96(16i32, dpi)),
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(3i32, dpi), scale_96(16i32, dpi)),
+        )
+    } else if index <= 77u32 {
+        (
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(71i32, dpi), scale_96(13i32, dpi)),
+            max_i32(Win32uFHost.get_system_metrics_for_dpi(72i32, dpi), scale_96(13i32, dpi)),
+        )
+    } else {
+        (scale_96(16i32, dpi), scale_96(16i32, dpi))
+    }
+}
+
+priv fn put_bgra(mut bgra: [u8], w: u64, h: u64, x: u64, y: u64, c: [u8; 4]) {
+    if x < w && y < h {
+        let off = ((y * w) + x) * 4u64
+        bgra[off] = c[0u64]
+        bgra[off + 1u64] = c[1u64]
+        bgra[off + 2u64] = c[2u64]
+        bgra[off + 3u64] = c[3u64]
+    }
+}
+
+priv fn render_oem_glyph(index: u32, w: u64, h: u64, mut bgra: [u8]) {
+    let face: [u8; 4] = [0xC8u8, 0xD0u8, 0xD4u8, 0xFFu8]
+    let hi: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let sh: [u8; 4] = [0x80u8, 0x80u8, 0x80u8, 0xFFu8]
+    let ink: [u8; 4] = [0x10u8, 0x10u8, 0x10u8, 0xFFu8]
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let color = if x == 0u64 || y == 0u64 { hi } else if x + 1u64 == w || y + 1u64 == h { sh } else { face }
+            put_bgra(mut bgra, w, h, x, y, color)
+        }
+    }
+    let pad = max_u64(min_u64(w, h) / 4u64, 2u64)
+    let x0 = pad
+    let x1 = max_u64(sat_sub_u64(w, pad + 1u64), x0)
+    let y0 = pad
+    let y1 = max_u64(sat_sub_u64(h, pad + 1u64), y0)
+    let cx = w / 2u64
+    let cy = h / 2u64
+    // 0=Close, 1=Min, 2=Max/Box, 3=Up, 4=Down, 5=Right, 6=Left, 7=Check
+    let kind: u32 = if index <= 3u32 || (index >= 28u32 && index <= 31u32) { 0u32 }
+        else if (index >= 4u32 && index <= 7u32) || (index >= 32u32 && index <= 35u32) { 1u32 }
+        else if (index >= 8u32 && index <= 15u32) || (index >= 36u32 && index <= 45u32) { 2u32 }
+        else if index >= 46u32 && index <= 49u32 { 3u32 }
+        else if index >= 50u32 && index <= 53u32 { 4u32 }
+        else if (index >= 54u32 && index <= 57u32) || (index >= 62u32 && index <= 65u32) { 5u32 }
+        else if index >= 58u32 && index <= 61u32 { 6u32 }
+        else if index >= 66u32 && index <= 77u32 { 7u32 }
+        else { 2u32 }
+    match kind {
+        0u32 => {
+            let span = min_u64(x1 - x0, y1 - y0)
+            for i in 0u64..=span {
+                put_bgra(mut bgra, w, h, x0 + i, y0 + i, ink)
+                put_bgra(mut bgra, w, h, x0 + i + 1u64, y0 + i, ink)
+                put_bgra(mut bgra, w, h, x0 + span - i, y0 + i, ink)
+                put_bgra(mut bgra, w, h, sat_sub_u64(x0 + span - i, 1u64), y0 + i, ink)
+            }
+        }
+        1u32 => {
+            let row = sat_sub_u64(y1, 1u64)
+            for x in x0..=x1 {
+                put_bgra(mut bgra, w, h, x, row, ink)
+                put_bgra(mut bgra, w, h, x, row + 1u64, ink)
+            }
+        }
+        3u32 => {
+            let rows = max_u64(y1 - y0, 1u64)
+            for r in 0u64..=rows {
+                let half = (r * (x1 - x0)) / (2u64 * rows)
+                for x in sat_sub_u64(cx, half)..=min_u64(cx + half, x1) {
+                    put_bgra(mut bgra, w, h, x, y0 + r, ink)
+                }
+            }
+        }
+        4u32 => {
+            let rows = max_u64(y1 - y0, 1u64)
+            for r in 0u64..=rows {
+                let half = ((rows - r) * (x1 - x0)) / (2u64 * rows)
+                for x in sat_sub_u64(cx, half)..=min_u64(cx + half, x1) {
+                    put_bgra(mut bgra, w, h, x, y0 + r, ink)
+                }
+            }
+        }
+        5u32 => {
+            let cols = max_u64(x1 - x0, 1u64)
+            for c in 0u64..=cols {
+                let half = ((cols - c) * (y1 - y0)) / (2u64 * cols)
+                for y in sat_sub_u64(cy, half)..=min_u64(cy + half, y1) {
+                    put_bgra(mut bgra, w, h, x0 + c, y, ink)
+                }
+            }
+        }
+        6u32 => {
+            let cols = max_u64(x1 - x0, 1u64)
+            for c in 0u64..=cols {
+                let half = (c * (y1 - y0)) / (2u64 * cols)
+                for y in sat_sub_u64(cy, half)..=min_u64(cy + half, y1) {
+                    put_bgra(mut bgra, w, h, x0 + c, y, ink)
+                }
+            }
+        }
+        7u32 => {
+            let mid_x = x0 + ((x1 - x0) / 3u64)
+            for x in x0..=mid_x {
+                let y = min_u64(cy + (x - x0), y1)
+                put_bgra(mut bgra, w, h, x, y, ink)
+                put_bgra(mut bgra, w, h, x, sat_sub_u64(y, 1u64), ink)
+            }
+            for x in mid_x..=x1 {
+                let y = max_u64(sat_sub_u64(y1, x - mid_x), y0)
+                put_bgra(mut bgra, w, h, x, y, ink)
+                put_bgra(mut bgra, w, h, x, sat_sub_u64(y, 1u64), ink)
+            }
+        }
+        _ => {
+            for x in x0..=x1 {
+                put_bgra(mut bgra, w, h, x, y0, ink)
+                put_bgra(mut bgra, w, h, x, y0 + 1u64, ink)
+                put_bgra(mut bgra, w, h, x, y1, ink)
+            }
+            for y in y0..=y1 {
+                put_bgra(mut bgra, w, h, x0, y, ink)
+                put_bgra(mut bgra, w, h, x1, y, ink)
+            }
+        }
+    }
+}
+
+/// `NtUserGetOemBitmapSize` (2 args) -> `BOOL`.
+priv fn fn_nt_user_get_oem_bitmap_size(
+    index: u32,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if index >= OBI_CTYPES || size_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_guest(size_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+    let dpi = current_dpi_for_oem()
+    let (cx, cy) = oem_bitmap_dims(index, dpi)
+    let _ = wr_u32(size_va, cx.cast_unsigned())
+    let _ = wr_u32(size_va + 4u64, cy.cast_unsigned())
+    ret_bool(cx > 0i32 && cy > 0i32)
+}
+
+/// `NtUserBitBltSysBmp` (5 args) -> `BOOL`.
+priv fn fn_nt_user_bit_blt_sys_bmp(
+    hdc: u64,
+    x: i32,
+    y: i32,
+    index: u32,
+    rop: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if index >= OBI_CTYPES { return fail_bool(ERR_INVALID_PARAMETER) }
+    let ty = Win32uFHost.gdi_get_object_type(hdc)
+    if ty != OBJ_DC && ty != OBJ_MEMDC { return fail_bool(ERR_INVALID_HANDLE) }
+    let dpi = current_dpi_for_oem()
+    let (cx, cy) = oem_bitmap_dims(index, dpi)
+    if cx <= 0i32 || cy <= 0i32 { return WIN_FALSE }
+    let w = cx.to_u64()
+    let h = cy.to_u64()
+    let total = sat_mul_u64(sat_mul_u64(w, h), 4u64)
+    if total == 0u64 || total > (64u64 * 1024u64 * 1024u64) { return WIN_FALSE }
+    let bgra = Vec.zeroed_u8(total)
+    render_oem_glyph(index, w, h, mut bgra.view_of_mut())
+    Win32uFHost.gdi_blit_bgra(hdc, x, y, cx, cy, bgra.view_of(), rop.cast_unsigned())
+}

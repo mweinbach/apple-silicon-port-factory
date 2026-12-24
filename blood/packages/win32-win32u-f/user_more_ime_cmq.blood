@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/user_more/{ime_input,clipboard_menu_queue}.rs,
+// referencing Wine 12.0-rc2 include/winuser.h and dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// IME show-status, keyboard layout, numpad, mouse-in-pointer, cursor, and
+/// foreground unlock (`ime_input.rs`, 13 exports), plus clipboard token, menu,
+/// queue, pump-hook, handle/timer validation, DDE, theme, BSDR, auto-rotation,
+/// monitor paint, and thread-info syscalls (`clipboard_menu_queue.rs`, 21 exports).
+namespace win32_win32u_f
+
+priv const IMN_CLOSESTATUSWINDOW: u64 = 0x0001u64
+priv const IMN_OPENSTATUSWINDOW: u64 = 0x0002u64
+priv const DMLERR_NO_ERROR: u32 = 0u32
+priv const DMLERR_INVALIDPARAMETER: u32 = 0x4006u32
+priv const DMLERR_SYS_ERROR: u32 = 0x400Fu32
+priv const MF_ERRORS: u32 = 0x1000_0000u32
+priv const MAX_DDE_INSTANCES: u64 = 1024u64
+priv const USER_THREAD_FLAGS: u32 = 1u32
+priv const USER_THREAD_TASK_NAME: u32 = 2u32
+priv const USER_THREAD_HUNG_STATUS: u32 = 4u32
+priv const USER_THREAD_SET_CONVERTIBLE_STATE: u32 = 15u32
+priv const USER_THREAD_SET_DOCK_STATE: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// ime_input.rs (13 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_get_ime_show_status(state: Win32uFState) -> i32 {
+    ret_bool(state.ime_show_status)
+}
+
+priv fn fn_nt_user_broadcast_ime_show_status_change(
+    mut state: Win32uFState,
+    hwnd_ime: u64,
+    show: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd_ime == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd_ime) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let visible = show != WIN_FALSE
+    state.ime_show_status = visible
+    if w.destroying || !Win32uFHost.set_window_ime_notified(hwnd_ime, visible) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let wp = if visible { IMN_OPENSTATUSWINDOW } else { IMN_CLOSESTATUSWINDOW }
+    let _ = Win32uFHost.send_message(false, hwnd_ime, WM_IME_NOTIFY, wp, 0i64)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_check_ime_show_status_in_thread(
+    state: Win32uFState,
+    hwnd_ime: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd_ime == DESKTOP_HWND { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd_ime) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let visible = state.ime_show_status
+    let changed = !w.has_ime_notified || w.ime_show_notified != visible
+    if changed {
+        if !Win32uFHost.set_window_ime_notified(hwnd_ime, visible) {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        let wp = if visible { IMN_OPENSTATUSWINDOW } else { IMN_CLOSESTATUSWINDOW }
+        let _ = Win32uFHost.send_message(false, hwnd_ime, WM_IME_NOTIFY, wp, 0i64)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_nls_kbd_send_ime_notification(
+    ime_open: u32,
+    ime_conversion: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let himc = Win32uFHost.imm_default_context()
+    if himc == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    ret_bool(Win32uFHost.imm_set_open_and_conv(himc, ime_open != 0u32, ime_conversion))
+}
+
+priv fn fn_nt_user_set_thread_layout_handles(layout: u64, old_layout: u64) -> i32 needs { Win32uFHost } {
+    Win32uFHost.set_thread_layout_handles(layout, old_layout)
+}
+
+priv fn fn_nt_user_force_enable_numpad_translation(force: i32) -> u64 needs { Win32uFHost } {
+    Win32uFHost.force_enable_numpad_translation(force)
+}
+
+priv fn fn_nt_user_auto_promote_mouse_in_pointer(promote: u32) -> i32 needs { Win32uFHost } {
+    Win32uFHost.auto_promote_mouse_in_pointer(promote)
+}
+
+priv fn fn_nt_user_promote_mouse_in_pointer(_param: u32) -> i32 needs { Win32uFHost } {
+    Win32uFHost.promote_mouse_in_pointer()
+}
+
+priv fn fn_nt_user_show_system_cursor(show: u32) -> i32 needs { Win32uFHost } {
+    let _ = Win32uFHost.show_cursor(if show != 0u32 { WIN_TRUE } else { WIN_FALSE })
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_hide_cursor_no_capture() -> u64 needs { Win32uFHost } {
+    Win32uFHost.hide_cursor_no_capture()
+}
+
+priv fn fn_nt_user_lock_cursor(rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if rect_va == 0u64 {
+        return Win32uFHost.clip_cursor(false, Rect {})
+    }
+    if !valid_guest(rect_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(rc) = rd_rect(rect_va) else { return fail_bool(ERR_NOACCESS) }
+    Win32uFHost.clip_cursor(true, rc)
+}
+
+priv fn fn_nt_user_link_dpi_cursor(base_cursor: u64, dpi_cursor: u64, dpi: u32) -> i32 needs { Win32uFHost } {
+    Win32uFHost.link_dpi_cursor(base_cursor, dpi_cursor, dpi)
+}
+
+priv fn fn_nt_user_allow_foreground_activation() -> i32 needs { Win32uFHost } {
+    Win32uFHost.allow_foreground_activation()
+}
+
+// ---------------------------------------------------------------------------
+// clipboard_menu_queue.rs (21 exports + DDE cross-slice hooks)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_get_clipboard_access_token(
+    token_va: u64,
+    desired_access: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if token_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_guest(token_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+    if desired_access == 0u32 { return fail_bool(ERR_ACCESS_DENIED) }
+    if !Win32uFHost.clipboard_has_data_or_owner() { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(tok) = Win32uFHost.open_current_process_token(desired_access) else {
+        return WIN_FALSE
+    }
+    let _ = wr_u64(token_va, tok)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_enable_per_monitor_menu_scaling() -> i32 needs { Win32uFHost } {
+    Win32uFHost.enable_per_monitor_menu_scaling()
+}
+
+priv fn fn_nt_user_mn_drag_leave() -> i32 needs { Win32uFHost } {
+    Win32uFHost.mn_drag_leave()
+}
+
+priv fn fn_nt_user_is_queue_attached() -> i32 needs { Win32uFHost } {
+    Win32uFHost.is_thread_queue_attached(0u32)
+}
+
+priv fn fn_nt_user_do_init_message_pump_hook() -> i32 needs { Win32uFHost } {
+    Win32uFHost.do_init_message_pump_hook()
+}
+
+priv fn fn_nt_user_do_uninit_message_pump_hook() -> i32 needs { Win32uFHost } {
+    Win32uFHost.do_uninit_message_pump_hook()
+}
+
+priv fn fn_nt_user_set_thread_state(st: i32, mask: i32) -> u32 needs { Win32uFHost } {
+    Win32uFHost.set_thread_state(st, mask)
+}
+
+priv fn fn_nt_user_validate_handle_secure(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if handle == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    if handle == DESKTOP_HWND || Win32uFHost.window_exists(handle) || Win32uFHost.is_valid_user_handle(handle) {
+        WIN_TRUE
+    } else {
+        fail_bool(ERR_INVALID_HANDLE)
+    }
+}
+
+priv fn fn_nt_user_validate_timer_callback(timer_proc: i64) -> i32 needs { Win32uFHost } {
+    Win32uFHost.validate_timer_callback(timer_proc.cast_unsigned())
+}
+
+priv fn fn_nt_user_send_event_message(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == DESKTOP_HWND || !Win32uFHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let _ = Win32uFHost.send_message(false, hwnd, msg, wp, lp)
+    WIN_TRUE
+}
+
+priv fn dde_monitor_union(state: Win32uFState) -> u32 {
+    let keys = state.dde_instances.keys_view()
+    let mask: u32 = 0u32
+    for i in 0u64..keys.len() {
+        if state.dde_instances.lookup(keys[i]) is .Some(inst) {
+            mask = mask | inst.flags
+        }
+    }
+    mask & 0xFF18_0000u32
+}
+
+priv fn register_dde_entry(mut state: Win32uFState, entry: DdeKernelInst) -> Option<u64> {
+    if state.dde_instances.len() >= MAX_DDE_INSTANCES { return .None }
+    let h = state.next_dde_inst
+    let next = checked_add64(h, 4u64)?
+    state.next_dde_inst = next
+    state.dde_instances.insert(h, entry)
+    .Some(h)
+}
+
+/// Cross-slice DDE client registration hook.
+pub fn register_dde_client(
+    mut state: Win32uFState,
+    hwnd: u64,
+    id: u32,
+    flags: u32,
+) -> Option<u64> needs { Win32uFHost } {
+    if state.destroyed { return .None }
+    register_dde_entry(mut state, DdeKernelInst {
+        hwnd, tid: Win32uFHost.current_tid(), flags, has_client_id: true, client_id: id,
+    })
+}
+
+/// Cross-slice DDE client update hook.
+pub fn update_dde_client(mut state: Win32uFState, handle: u64, id: u32, flags: u32) -> bool {
+    if state.destroyed { return false }
+    let .Some(inst) = state.dde_instances.lookup(handle) else { return false }
+    if !inst.has_client_id || inst.client_id != id { return false }
+    let updated = DdeKernelInst { hwnd: inst.hwnd, tid: inst.tid, flags, has_client_id: true, client_id: id }
+    state.dde_instances.insert(handle, updated)
+    true
+}
+
+/// Cross-slice DDE error subscription query hook.
+pub fn dde_error_subscribed(
+    state: Win32uFState,
+    handle: u64,
+    id: u32,
+) -> bool needs { Win32uFHost } {
+    if state.destroyed { return false }
+    let .Some(inst) = state.dde_instances.lookup(handle) else { return false }
+    inst.has_client_id && inst.client_id == id
+        && inst.tid == Win32uFHost.current_tid()
+        && (inst.flags & MF_ERRORS) != 0u32
+}
+
+/// Cross-slice DDE error dispatch hook.
+pub fn dispatch_dde_error(state: Win32uFState, payload: [u8]) -> u32 needs { Win32uFHost } {
+    if state.destroyed { return DMLERR_SYS_ERROR }
+    let keys = state.dde_instances.keys_view()
+    let targets: Vec<u32> = []
+    for i in 0u64..keys.len() {
+        if state.dde_instances.lookup(keys[i]) is .Some(inst) {
+            if (inst.flags & MF_ERRORS) != 0u32 && inst.has_client_id {
+                targets.push(inst.client_id)
+            }
+        }
+    }
+    Win32uFHost.dde_monitor_error(targets.view_of(), payload)
+}
+
+/// Cross-slice DDE teardown hook for window destruction.
+pub fn retire_dde_window(mut state: Win32uFState, hwnd: u64) {
+    let keys = clone_u64_vec(state.dde_instances.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.dde_instances.lookup(k) is .Some(inst) {
+            if inst.hwnd == hwnd { let _ = state.dde_instances.remove(k) }
+        }
+    }
+}
+
+/// Cross-slice DDE teardown hook for thread exit.
+pub fn retire_dde_thread(mut state: Win32uFState, tid: u32) {
+    let keys = clone_u64_vec(state.dde_instances.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.dde_instances.lookup(k) is .Some(inst) {
+            if inst.tid == tid { let _ = state.dde_instances.remove(k) }
+        }
+    }
+}
+
+/// `NtUserEvent` (1 arg) -> `u32`.
+priv fn fn_nt_user_event(
+    state: Win32uFState,
+    packet: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if (packet & 3u64) != 0u64 || !valid_guest(packet, 8u64, false) {
+        return DMLERR_NO_ERROR
+    }
+    let .Some(kind) = rd_u32(packet) else { return DMLERR_NO_ERROR }
+    let .Some(desc) = rd_u32(packet + 4u64) else { return DMLERR_NO_ERROR }
+    if kind != MF_ERRORS || (desc & 0xFFFFu32) == 0u32 || (desc >> 16u32) != 24u32 {
+        return DMLERR_INVALIDPARAMETER
+    }
+    if !valid_guest(packet, 32u64, false) { return DMLERR_INVALIDPARAMETER }
+    let .Some(payload) = rd_bytes(packet + 8u64, 24u64) else { return DMLERR_INVALIDPARAMETER }
+    if le_u32(payload.view_of(), 0u64) != 24u32 { return DMLERR_INVALIDPARAMETER }
+    dispatch_dde_error(state, payload.view_of())
+}
+
+/// `NtUserUpdateInstance` (3 args) -> `u32`.
+priv fn fn_nt_user_update_instance(
+    mut state: Win32uFState,
+    instance: u64,
+    monitor_flags_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_guest(monitor_flags_va, 4u64, true) { return DMLERR_INVALIDPARAMETER }
+    let .Some(inst) = state.dde_instances.lookup(instance) else {
+        return DMLERR_INVALIDPARAMETER
+    }
+    let updated = DdeKernelInst {
+        hwnd: inst.hwnd
+        tid: inst.tid
+        flags
+        has_client_id: inst.has_client_id
+        client_id: inst.client_id
+    }
+    state.dde_instances.insert(instance, updated)
+    let _ = wr_u32(monitor_flags_va, dde_monitor_union(state))
+    DMLERR_NO_ERROR
+}
+
+/// `NtUserDdeInitialize` (5 args) -> `u32`.
+priv fn fn_nt_user_dde_initialize(
+    mut state: Win32uFState,
+    instance_va: u64,
+    inst_hwnd_va: u64,
+    mon_flags_va: u64,
+    flags: i32,
+    _client_ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if instance_va == 0u64 || inst_hwnd_va == 0u64 || mon_flags_va == 0u64 {
+        return DMLERR_INVALIDPARAMETER
+    }
+    if !valid_guest(instance_va, 8u64, true)
+        || !valid_guest(inst_hwnd_va, 8u64, true)
+        || !valid_guest(mon_flags_va, 4u64, true)
+    {
+        return DMLERR_SYS_ERROR
+    }
+    let hwnd = Win32uFHost.create_hidden_static_window()
+    if hwnd == 0u64 { return DMLERR_SYS_ERROR }
+    let res: u32 = match Win32uFHost.window_snap(hwnd) {
+        .Some(w) => {
+            if w.destroying || w.tid != Win32uFHost.current_tid() {
+                DMLERR_SYS_ERROR
+            } else if !valid_guest(instance_va, 8u64, true)
+                || !valid_guest(inst_hwnd_va, 8u64, true)
+                || !valid_guest(mon_flags_va, 4u64, true)
+            {
+                DMLERR_INVALIDPARAMETER
+            } else {
+                match register_dde_entry(mut state, DdeKernelInst {
+                    hwnd
+                    tid: w.tid
+                    flags: flags.cast_unsigned()
+                    has_client_id: false
+                    client_id: 0u32
+                }) {
+                    .Some(h) => {
+                        let _ = wr_u64(instance_va, h)
+                        let _ = wr_u64(inst_hwnd_va, hwnd)
+                        let _ = wr_u32(mon_flags_va, dde_monitor_union(state))
+                        DMLERR_NO_ERROR
+                    }
+                    .None => DMLERR_SYS_ERROR
+                }
+            }
+        }
+        .None => DMLERR_SYS_ERROR
+    }
+    if res != DMLERR_NO_ERROR && Win32uFHost.window_exists(hwnd) {
+        let _ = Win32uFHost.destroy_window(hwnd)
+    }
+    res
+}
+
+/// `NtUserCsDdeUninitialize` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_cs_dde_uninitialize(
+    mut state: Win32uFState,
+    inst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if inst == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    let .Some(cur) = state.dde_instances.lookup(inst) else { return fail_bool(ERR_INVALID_HANDLE) }
+    if cur.tid != Win32uFHost.current_tid() { return WIN_TRUE }
+    let _ = state.dde_instances.remove(inst)
+    if Win32uFHost.window_exists(cur.hwnd) {
+        let _ = Win32uFHost.destroy_window(cur.hwnd)
+    }
+    WIN_TRUE
+}
+
+/// `NtUserBroadcastThemeChangeEvent` (2 args) -> `BOOL`.
+priv fn fn_nt_user_broadcast_theme_change_event(wp: u64, lp: i64) -> i32 needs { Win32uFHost } {
+    let wins = Win32uFHost.top_level_windows()
+    for i in 0u64..wins.len() {
+        let h = wins[i]
+        if Win32uFHost.window_exists(h) {
+            Win32uFHost.post_message(h, WM_THEMECHANGED, wp, lp)
+        }
+    }
+    WIN_TRUE
+}
+
+/// `NtUserRegisterBSDRWindow` (2 args) -> `BOOL`.
+priv fn fn_nt_user_register_bsdr_window(
+    mut state: Win32uFState,
+    hwnd: u64,
+    notification_code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd != 0u64 {
+        if hwnd == DESKTOP_HWND || !Win32uFHost.window_exists(hwnd) {
+            return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        }
+        state.bsdr_window = hwnd
+    }
+    if notification_code != 0u32 {
+        let target = state.bsdr_window
+        if target != 0u64 && Win32uFHost.window_exists(target) {
+            Win32uFHost.post_message(target, WM_BSDR_NOTIFY, notification_code.to_u64(), -1i64)
+        }
+    }
+    WIN_TRUE
+}
+
+/// `NtUserQueryBSDRWindow` (0 args) -> `HWND`.
+priv fn fn_nt_user_query_bsdr_window(mut state: Win32uFState) -> u64 needs { Win32uFHost } {
+    let h = state.bsdr_window
+    if h != 0u64 && Win32uFHost.window_exists(h) {
+        h
+    } else {
+        if h != 0u64 { state.bsdr_window = 0u64 }
+        0u64
+    }
+}
+
+/// `NtUserSetAutoRotation` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_set_auto_rotation(enable: u32) -> i32 needs { Win32uFHost } {
+    Win32uFHost.set_auto_rotation(enable != 0u32)
+}
+
+/// `NtUserPaintMonitor` (3 args) -> `BOOL`.
+priv fn fn_nt_user_paint_monitor(
+    hmonitor: u64,
+    hdc: u64,
+    rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some((mon_rc, _)) = Win32uFHost.monitor_info(hmonitor) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let ty = Win32uFHost.gdi_get_object_type(hdc)
+    if ty != OBJ_DC && ty != OBJ_MEMDC { return fail_bool(ERR_INVALID_HANDLE) }
+    let paint_rc: Rect = if rect_va == 0u64 {
+        mon_rc
+    } else {
+        if !valid_guest(rect_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+        let .Some(rc) = rd_rect(rect_va) else { return fail_bool(ERR_NOACCESS) }
+        rc
+    }
+    let brush = Win32uFHost.gdi_get_sys_color_brush(COLOR_DESKTOP)
+    if brush == 0u64 { return WIN_FALSE }
+    ret_bool(Win32uFHost.gdi_fill_rect(hdc, paint_rc, brush) != 0i32)
+}
+
+priv fn resolve_thread_tid_handle(handle: u64) -> Option<u32> needs { Win32uFHost } {
+    if handle == CURRENT_THREAD_HANDLE { return .Some(Win32uFHost.current_tid()) }
+    if handle == 0u64 { return .None }
+    let tid = Win32uFHost.resolve_thread_id(handle)
+    if tid != 0u32 { .Some(tid) } else { .None }
+}
+
+priv fn basename_utf8(full: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..full.len() {
+        let b = full.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    if start < full.len() { full[start..full.len()].clone() } else { "guest" }
+}
+
+/// `NtUserQueryInformationThread` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_user_query_information_thread(
+    thread_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    info_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(tid) = resolve_thread_tid_handle(thread_handle) else { return ST_INVALID_HANDLE }
+    if info_va == 0u64 || info_len == 0u32 { return ST_INFO_LENGTH_MISMATCH }
+    if !valid_guest(info_va, info_len.to_u64(), true) { return ST_ACCESS_VIOLATION }
+    match info_class {
+        1u32 => {
+            if info_len != 4u32 { return ST_INFO_LENGTH_MISMATCH }
+            let _ = wr_u32(info_va, Win32uFHost.query_thread_user_flags(tid))
+            ST_SUCCESS
+        }
+        2u32 => {
+            if info_len < 2u32 || (info_len & 1u32) != 0u32 { return ST_INFO_LENGTH_MISMATCH }
+            let name = match Win32uFHost.get_exe_path() {
+                .Some(p) => basename_utf8(p)
+                .None => "guest"
+            }
+            let encoded = win32_rt_base.utf8_to_utf16le_z(name)
+            if info_len.to_u64() < encoded.len() { return ST_BUFFER_TOO_SMALL }
+            if !wr_bytes(info_va, encoded.view_of()) { return ST_ACCESS_VIOLATION }
+            ST_SUCCESS
+        }
+        4u32 => {
+            if info_len != 4u32 { return ST_INFO_LENGTH_MISMATCH }
+            let timeout_ms = rd_u32(info_va) ?? 0u32
+            let hung: u32 = if Win32uFHost.thread_is_hung(tid, timeout_ms) { 1u32 } else { 0u32 }
+            let _ = wr_u32(info_va, hung)
+            ST_SUCCESS
+        }
+        _ => ST_INVALID_INFO_CLASS
+    }
+}
+
+/// `NtUserSetInformationThread` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_user_set_information_thread(
+    thread_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    info_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(tid) = resolve_thread_tid_handle(thread_handle) else { return ST_INVALID_HANDLE }
+    if info_va == 0u64 || info_len == 0u32 { return ST_INFO_LENGTH_MISMATCH }
+    if !valid_guest(info_va, info_len.to_u64(), false) { return ST_ACCESS_VIOLATION }
+    match info_class {
+        1u32 => {
+            if info_len != 8u32 { return ST_INFO_LENGTH_MISMATCH }
+            let val = rd_u64(info_va) ?? 0u64
+            if !Win32uFHost.set_thread_user_flags(tid, val) { return ST_INVALID_PARAMETER }
+            ST_SUCCESS
+        }
+        15u32 => {
+            if info_len != 4u32 { return ST_INFO_LENGTH_MISMATCH }
+            let val = rd_u32(info_va) ?? 0u32
+            Win32uFHost.set_convertible_slate_override(if val != 0u32 { 1i32 } else { 0i32 })
+            ST_SUCCESS
+        }
+        16u32 => {
+            if info_len != 4u32 { return ST_INFO_LENGTH_MISMATCH }
+            let val = rd_u32(info_va) ?? 0u32
+            Win32uFHost.set_system_docked_override(if val != 0u32 { 1i32 } else { 0i32 })
+            ST_SUCCESS
+        }
+        _ => ST_INVALID_INFO_CLASS
+    }
+}

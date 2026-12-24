@@ -1,0 +1,1020 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/dconn/{transport,dwm,dwm/application}.rs.
+
+/// Explicit default-clock frame transport (`transport.rs`, 5 exports),
+/// historical `CDwmChannel` queue (`dwm.rs`, 3 exports), and private interaction
+/// application channel wire encoding (`dwm/application.rs`).
+namespace win32_win32u_f
+
+priv const DWM_MAX_CHANNELS: u64 = 32u64
+priv const DWM_MAX_BATCHES: u64 = 128u64
+priv const DWM_MAX_REFS: u64 = 64u64
+priv const DWM_MAX_CMD_BYTES: u64 = 4096u64 - 40u64
+
+priv fn is_dwm_channel(state: Win32uFState, id: u32) -> bool {
+    state.dwm.channels.contains(id)
+}
+
+priv fn dwm_has_waiting_groups(state: Win32uFState) -> bool {
+    for i in 0u64..state.dwm.waiting.len() {
+        if state.dwm.waiting.get_view(i) is .Some(b) {
+            if !b.is_app && b.sync_obj_id != 0u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn dwm_queue_used(state: Win32uFState, has_reuse: bool, reuse_id: u32) -> u64 {
+    let total = state.dwm.channels.len()
+        + state.dwm.applications.len()
+        + state.dwm.waiting.len()
+        + state.dwm.ready.len()
+        + state.dwm.retrieved.len()
+    let keys = state.dwm.channels.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if has_reuse && k == reuse_id { continue }
+        if state.dwm.channels.get_view(k) is .Some(ch) {
+            total += ch.returned.len()
+        }
+    }
+    total
+}
+
+priv fn dwm_queue_full(state: Win32uFState, has_reuse: bool, reuse_id: u32) -> bool {
+    dwm_queue_used(state, has_reuse, reuse_id) >= DWM_MAX_BATCHES
+}
+
+priv fn free_fragment(f: DwmFragment) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    free_ro_view(f.view)
+    for i in 0u64..f.pins.len() {
+        Win32uFHost.release_shared_resource_obj(f.pins[i])
+    }
+}
+
+priv fn free_all_dwm_views(mut state: Win32uFState) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    free_ro_view(state.dwm.sys_view_open)
+    free_ro_view(state.dwm.sys_view_desc)
+    state.dwm.sys_view_open = RoView {}
+    state.dwm.sys_view_desc = RoView {}
+    let ckeys = clone_u32_vec(state.dwm.channels.keys_view())
+    for i in 0u64..ckeys.len() {
+        if state.dwm.channels.remove(ckeys[i]) is .Some(ch) {
+            for j in 0u64..ch.pins.len() { Win32uFHost.release_shared_resource_obj(ch.pins[j]) }
+            let ret = ch.returned
+            while !ret.is_empty() {
+                if (try ret.pop()).ok() is .Some(frag) { free_fragment(frag) }
+            }
+        }
+    }
+    let akeys = clone_u32_vec(state.dwm.applications.keys_view())
+    for i in 0u64..akeys.len() {
+        if state.dwm.applications.remove(akeys[i]) is .Some(ac) {
+            if ac.notif_event_handle != 0u64 {
+                let _ = state.local_handles.remove(ac.notif_event_handle)
+                Win32uFHost.close_kernel_handle(ac.notif_event_handle)
+            }
+        }
+    }
+    let w = std.mem.take(mut state.dwm.waiting)
+    while !w.is_empty() {
+        if (try w.pop()).ok() is .Some(b) {
+            for j in 0u64..b.pins.len() { Win32uFHost.release_shared_resource_obj(b.pins[j]) }
+        }
+    }
+    let r = std.mem.take(mut state.dwm.ready)
+    while !r.is_empty() {
+        if (try r.pop()).ok() is .Some(b) {
+            for j in 0u64..b.pins.len() { Win32uFHost.release_shared_resource_obj(b.pins[j]) }
+        }
+    }
+    let d = std.mem.take(mut state.dwm.retrieved)
+    while !d.is_empty() {
+        if (try d.pop()).ok() is .Some(del) {
+            free_ro_view(del.connect)
+            free_fragment(del.fragment)
+        }
+    }
+}
+
+priv fn make_header_view(
+    kind: u32,
+    channel: u32,
+    next: u64,
+    value: u64,
+    event: u64,
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let total: u64 = if kind == 8u32 { 48u64 } else { 40u64 }
+    let view = alloc_ro_view(total)?
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_u32_le(kind)
+    buf.push_u32_le(40u32)
+    buf.push_u64_le(next)
+    buf.push_u32_le(channel)
+    if kind == 5u32 {
+        buf.push_u32_le(Win32uFHost.current_pid())
+    } else {
+        buf.push_u32_le(0u32)
+    }
+    buf.push_u64_le(value)
+    if kind == 5u32 {
+        buf.push_u64_le(event)
+    } else {
+        buf.push_u64_le(0u64)
+    }
+    if kind == 8u32 {
+        buf.push_u64_le(value)
+    }
+    if !seal_ro_view(view, buf.view_of()) { return .None }
+    .Some(view)
+}
+
+priv fn make_command_view(
+    channel: u32,
+    next: u64,
+    data: [u8],
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys } {
+    let total = 40u64 + data.len()
+    let view = alloc_ro_view(total)?
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_u32_le(7u32)
+    buf.push_u32_le(40u32)
+    buf.push_u64_le(next)
+    buf.push_u32_le(channel)
+    buf.push_u32_le((data.len() & 0xFFFF_FFFFu64).to_u32())
+    buf.push_u64_le(view.base + 40u64)
+    buf.push_u64_le(0u64)
+    buf.push_bytes(data)
+    if !seal_ro_view(view, buf.view_of()) { return .None }
+    .Some(view)
+}
+
+priv fn encode_app_packet(
+    has_old: bool,
+    old: WireResource,
+    has_update: bool,
+    update_wire: WireResource,
+    pointers: [u32],
+    manips: [(u32, u64)],
+    has_desc: bool,
+    desc: str,
+    pid: u32,
+) -> Result<Vec<u8>, i32> {
+    let data = std.bytes.Bytes.with_capacity(DWM_MAX_CMD_BYTES)
+    if has_desc {
+        if desc.len() == 0u64 || !str_is_ascii_no_nul(desc) { return .Err(ST_NOT_SUPPORTED) }
+        let len = min_u64(desc.len(), 15u64)
+        let size = (len + 16u64) & (std.u64.MAX ^ 3u64)
+        data.push_u32_le(size.to_u32())
+        data.push_u32_le(0x2Au32)
+        data.push_u32_le(len.to_u32())
+        for i in 0u64..len { data.push_byte(desc.byte(i)) }
+        while data.len() < size { data.push_byte(0u8) }
+    }
+    if has_old && (!has_update || update_wire != old) {
+        data.push_u32_le(12u32)
+        data.push_u32_le(0x26u32)
+        data.push_u32_le(old.id)
+    }
+    if has_update {
+        let id = update_wire.id
+        if !has_old || old != update_wire {
+            data.push_u32_le(16u32)
+            data.push_u32_le(0x25u32)
+            data.push_u32_le(id)
+            data.push_u32_le(0x57u32)
+            data.push_u32_le(16u32)
+            data.push_u32_le(0xAEu32)
+            data.push_u32_le(id)
+            data.push_u32_le(pid)
+        }
+        let need = data.len() + (pointers.len() * 16u64) + (manips.len() * 28u64)
+        if need > DWM_MAX_CMD_BYTES { return .Err(ST_NO_MEMORY) }
+        let pi = pointers.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            data.push_u32_le(16u32)
+            data.push_u32_le(0xA9u32)
+            data.push_u32_le(id)
+            data.push_u32_le(pointers[pi])
+        }
+        let mi = manips.len()
+        while mi > 0u64 {
+            mi -= 1u64
+            let (ptr_id, ts) = manips[mi]
+            data.push_u32_le(28u32)
+            data.push_u32_le(0xA8u32)
+            data.push_u32_le(id)
+            data.push_u32_le(ptr_id)
+            data.push_u32_le(0u32)
+            data.push_u32_le((ts & 0xFFFF_FFFFu64).to_u32())
+            data.push_u32_le((ts >> 32u64).to_u32())
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn make_system_description_view(
+    next: u64,
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let empty_p: Vec<u32> = []
+    let empty_m: Vec<(u32, u64)> = []
+    let data = match encode_app_packet(
+        false, WireResource {}, false, WireResource {},
+        empty_p.view_of(), empty_m.view_of(), true, "System", Win32uFHost.current_pid(),
+    ) {
+        .Ok(d) => d
+        .Err(_) => { return .None }
+    }
+    make_command_view(1u32, next, data.view_of())
+}
+
+priv fn open_application_channel(
+    mut state: Win32uFState,
+    channel: u32,
+    ch_va: u64,
+    size_va: u64,
+    base_va: u64,
+    aligned: u64,
+    sec_base: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let conn_id: u64 = if conn_is_connected(state) { state.active_conn_id } else { 0u64 }
+    let is_non_ext = if conn_id != 0u64 {
+        match state.conns.lookup(conn_id) {
+            .Some(c) => !c.extended
+            .None => false
+        }
+    } else {
+        false
+    }
+    if !is_non_ext {
+        if wr_io_u64(ch_va, channel.to_u64()) && wr_io_u64(size_va, aligned) && wr_io_u64(base_va, sec_base) {
+            return .Ok(conn_id)
+        }
+        return .Err(ST_ACCESS_VIOLATION)
+    }
+    if channel >= 0x10000u32
+        || state.dwm.applications.len() >= DWM_MAX_CHANNELS
+        || dwm_queue_used(state, false, 0u32) + 2u64 > DWM_MAX_BATCHES
+    {
+        return .Err(ST_NO_MEMORY)
+    }
+    let (ev_h, ev_id): (u64, u64) = match Win32uFHost.create_notification_event(true, false) {
+        .Some((h, oid)) => (h, oid)
+        .None => {
+            let .Some(lh) = alloc_tracked_handle(mut state, .DCompEvent, 0u64) else {
+                return .Err(ST_NO_MEMORY)
+            }
+            (lh, 0u64)
+        }
+    }
+    if !wr_io_u64(ch_va, channel.to_u64()) || !wr_io_u64(size_va, aligned) || !wr_io_u64(base_va, sec_base) {
+        let _ = state.local_handles.remove(ev_h)
+        Win32uFHost.close_kernel_handle(ev_h)
+        return .Err(ST_ACCESS_VIOLATION)
+    }
+    state.dwm.applications.insert(channel, DwmAppChannel {
+        explicit: false
+        has_resource: false
+        resource: WireResource {}
+        notif_event_handle: ev_h
+        notif_event_id: ev_id
+    })
+    state.dwm.waiting.push(DwmBatch {
+        is_app: true
+        app: DwmAppPacket { has_batch_id: false, batch_id: 0u32, notif_event_handle: ev_h, data: [] }
+        channel
+        first: true
+        has_value: false
+        value: 0u64
+        sync_obj_id: 0u64
+        pins: []
+    })
+    signal_conn_by_id(state, conn_id)
+    .Ok(conn_id)
+}
+
+priv fn prepare_app_submit(
+    state: Win32uFState,
+    channel: u32,
+    conn_id: u64,
+    first: bool,
+    update: Result<Option<InteractionUpdate>, i32>,
+) -> Result<(bool, Vec<u8>, bool, WireResource, u64, bool, u64), i32> needs { Win32uFHost } {
+    let peer_ok = conn_id != 0u64 && conn_is_connected(state) && state.active_conn_id == conn_id
+    let existing = state.dwm.applications.lookup(channel)
+    let has_some_upd = update is .Ok(.Some(_))
+    let start = first && has_some_upd && existing.is_some()
+    let is_exp = match existing {
+        .Some(ac) => ac.explicit
+        .None => false
+    }
+    if !start && !is_exp {
+        if update is .Ok(.Some(u)) {
+            if !u.pointers.is_empty() || !u.manipulations.is_empty() {
+                return .Err(ST_NOT_SUPPORTED)
+            }
+        }
+        return .Ok((false, [], false, WireResource {}, 0u64, peer_ok, conn_id))
+    }
+    if !peer_ok { return .Err(ST_NOT_SUPPORTED) }
+    let upd_opt = match update {
+        .Ok(o) => o
+        .Err(st) => { return .Err(st) }
+    }
+    if channel >= 0x10000u32 { return .Err(ST_NOT_SUPPORTED) }
+    let .Some(ac) = existing else { return .Err(ST_NOT_SUPPORTED) }
+    let has_desc = false
+    let desc: str = ""
+    if start {
+        let .Some(path_s) = Win32uFHost.get_exe_path() else { return .Err(ST_NOT_SUPPORTED) }
+        desc = basename_utf8(path_s)
+        has_desc = true
+    }
+    let has_u = false
+    let u_wire = WireResource {}
+    let ptrs: Vec<u32> = []
+    let manips: Vec<(u32, u64)> = []
+    if upd_opt is .Some(u) {
+        has_u = true
+        u_wire = u.wire
+        ptrs = clone_u32_vec(u.pointers.view_of())
+        manips = clone_u32_u64_vec(u.manipulations.view_of())
+    }
+    let data = match encode_app_packet(
+        ac.has_resource, ac.resource, has_u, u_wire,
+        ptrs.view_of(), manips.view_of(), has_desc, desc, Win32uFHost.current_pid(),
+    ) {
+        .Ok(d) => d
+        .Err(st) => { return .Err(st) }
+    }
+    if data.is_empty() { return .Err(ST_NOT_SUPPORTED) }
+    if dwm_queue_full(state, false, 0u32) { return .Err(ST_NO_MEMORY) }
+    .Ok((true, move data, has_u, u_wire, ac.notif_event_handle, true, conn_id))
+}
+
+priv fn finalize_app_submit(
+    mut state: Win32uFState,
+    channel: u32,
+    batch_id: u32,
+    has_wire: bool,
+    wire: WireResource,
+    notif_ev_h: u64,
+    sync_id: u64,
+    move data: Vec<u8>,
+) {
+    let ev_id = match state.dwm.applications.lookup(channel) {
+        .Some(ac) => ac.notif_event_id
+        .None => 0u64
+    }
+    state.dwm.applications.insert(channel, DwmAppChannel {
+        explicit: true
+        has_resource: has_wire
+        resource: wire
+        notif_event_handle: notif_ev_h
+        notif_event_id: ev_id
+    })
+    state.dwm.waiting.push(DwmBatch {
+        is_app: true
+        app: DwmAppPacket { has_batch_id: true, batch_id, notif_event_handle: notif_ev_h, data: move data }
+        channel
+        first: false
+        has_value: false
+        value: 0u64
+        sync_obj_id: sync_id
+        pins: []
+    })
+}
+
+priv fn dwm_cancel_blocked(
+    mut state: Win32uFState,
+    id: u32,
+) -> bool needs { Win32uFHost } {
+    let groups = compute_blocked_groups(state)
+    let blocked = false
+    let cancelled_open = false
+    let old = std.mem.take(mut state.dwm.waiting)
+    let kept: Vec<DwmBatch> = []
+    let rev: Vec<DwmBatch> = []
+    while !old.is_empty() {
+        if (try old.pop()).ok() is .Some(b) { rev.push(move b) }
+    }
+    while !rev.is_empty() {
+        let .Ok(b) = try rev.pop() else { break }
+        if b.channel != id {
+            kept.push(move b)
+        } else {
+            if b.sync_obj_id != 0u64 && groups.contains(b.sync_obj_id) {
+                blocked = true
+            }
+            if blocked && b.first { cancelled_open = true }
+            if blocked {
+                for j in 0u64..b.pins.len() {
+                    Win32uFHost.release_shared_resource_obj(b.pins[j])
+                }
+            } else {
+                kept.push(move b)
+            }
+        }
+    }
+    state.dwm.waiting = move kept
+    cancelled_open
+}
+
+priv fn close_application_channel(
+    mut state: Win32uFState,
+    channel: u32,
+) needs { Win32uFHost } {
+    let .Some(ac) = state.dwm.applications.remove(channel) else { return }
+    let _ = dwm_cancel_blocked(mut state, channel)
+    state.dwm.waiting.push(DwmBatch {
+        is_app: true
+        app: DwmAppPacket { has_batch_id: false, batch_id: 0u32, notif_event_handle: ac.notif_event_handle, data: [] }
+        channel
+        first: false
+        has_value: false
+        value: 0u64
+        sync_obj_id: 0u64
+        pins: []
+    })
+    if state.active_conn_id != 0u64 { signal_conn_by_id(state, state.active_conn_id) }
+}
+
+priv fn destroy_dwm_channel(mut state: Win32uFState, id: u32) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(ch) = state.dwm.channels.remove(id) else { return false }
+    for j in 0u64..ch.pins.len() { Win32uFHost.release_shared_resource_obj(ch.pins[j]) }
+    let ret = ch.returned
+    while !ret.is_empty() {
+        if (try ret.pop()).ok() is .Some(f) { free_fragment(f) }
+    }
+    if ch.submitted && !dwm_cancel_blocked(mut state, id) {
+        state.dwm.waiting.push(DwmBatch {
+            is_app: false
+            app: DwmAppPacket { has_batch_id: false, batch_id: 0u32, notif_event_handle: 0u64, data: [] }
+            channel: id
+            first: false
+            has_value: false
+            value: 0u64
+            sync_obj_id: 0u64
+            pins: []
+        })
+        if state.active_conn_id != 0u64 { signal_conn_by_id(state, state.active_conn_id) }
+    }
+    true
+}
+
+priv fn dwm_begin_frame(mut state: Win32uFState) -> bool {
+    let deferred = compute_blocked_groups(state)
+    let blocked_ch: Set<u32> = Set.new()
+    let old = std.mem.take(mut state.dwm.waiting)
+    let rev: Vec<DwmBatch> = []
+    while !old.is_empty() {
+        if (try old.pop()).ok() is .Some(b) { rev.push(move b) }
+    }
+    while !rev.is_empty() {
+        let .Ok(b) = try rev.pop() else { break }
+        if b.sync_obj_id != 0u64 && deferred.contains(b.sync_obj_id) {
+            let _ = blocked_ch.insert(b.channel)
+        }
+        if blocked_ch.contains(b.channel) {
+            state.dwm.waiting.push(move b)
+        } else {
+            state.dwm.ready.push(move b)
+        }
+    }
+    !state.dwm.waiting.is_empty()
+}
+
+priv fn dwm_discard_ready(mut state: Win32uFState) needs { Win32uFHost } {
+    let old_ready = std.mem.take(mut state.dwm.ready)
+    let rev: Vec<DwmBatch> = []
+    while !old_ready.is_empty() {
+        if (try old_ready.pop()).ok() is .Some(b) { rev.push(move b) }
+    }
+    let retry: Vec<DwmBatch> = []
+    while !rev.is_empty() {
+        let .Ok(b) = try rev.pop() else { break }
+        if b.is_app {
+            retry.push(move b)
+            continue
+        }
+        let cid = b.channel
+        let was_first = b.first
+        if state.dwm.channels.remove(cid) is .Some(ch) {
+            let c = ch
+            c.returned.push(DwmFragment { view: RoView {}, pins: move b.pins })
+            state.dwm.channels.insert(cid, move c)
+        } else {
+            for j in 0u64..b.pins.len() { Win32uFHost.release_shared_resource_obj(b.pins[j]) }
+        }
+        if was_first {
+            let found = false
+            let drop_ch = false
+            for j in 0u64..state.dwm.waiting.len() {
+                if state.dwm.waiting.get_view(j) is .Some(wb) {
+                    if wb.channel == cid {
+                        found = true
+                        if !wb.has_value { drop_ch = true }
+                        break
+                    }
+                }
+            }
+            if found && !drop_ch {
+                let w_old = std.mem.take(mut state.dwm.waiting)
+                let w_rev: Vec<DwmBatch> = []
+                while !w_old.is_empty() {
+                    if (try w_old.pop()).ok() is .Some(x) { w_rev.push(move x) }
+                }
+                let marked = false
+                while !w_rev.is_empty() {
+                    let .Ok(x) = try w_rev.pop() else { break }
+                    let xb = x
+                    if !marked && xb.channel == cid {
+                        xb.first = true
+                        marked = true
+                    }
+                    state.dwm.waiting.push(move xb)
+                }
+            } else if found && drop_ch {
+                let w_old = std.mem.take(mut state.dwm.waiting)
+                let w_rev: Vec<DwmBatch> = []
+                while !w_old.is_empty() {
+                    if (try w_old.pop()).ok() is .Some(x) { w_rev.push(move x) }
+                }
+                while !w_rev.is_empty() {
+                    let .Ok(x) = try w_rev.pop() else { break }
+                    if x.channel == cid {
+                        for j in 0u64..x.pins.len() { Win32uFHost.release_shared_resource_obj(x.pins[j]) }
+                    } else {
+                        state.dwm.waiting.push(move x)
+                    }
+                }
+            } else if state.dwm.channels.remove(cid) is .Some(ch) {
+                let c = ch
+                c.submitted = false
+                state.dwm.channels.insert(cid, move c)
+            }
+        }
+    }
+    let w_old = std.mem.take(mut state.dwm.waiting)
+    let w_rev: Vec<DwmBatch> = []
+    while !w_old.is_empty() {
+        if (try w_old.pop()).ok() is .Some(x) { w_rev.push(move x) }
+    }
+    while !w_rev.is_empty() {
+        if (try w_rev.pop()).ok() is .Some(x) { retry.push(move x) }
+    }
+    state.dwm.waiting = move retry
+}
+
+priv fn dwm_retrieve(
+    mut state: Win32uFState,
+    frame: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let next: u64 = 0u64
+    let count: u64 = if frame == 0u64 { 0u64 } else { state.dwm.ready.len() }
+    let views: Vec<(RoView, RoView)> = []
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(b) = state.dwm.ready.get_view(i) else { break }
+        let kind: u32 = if b.has_value { 8u32 } else { 6u32 }
+        let v_opt: Option<RoView> = if b.is_app {
+            if b.first {
+                make_header_view(5u32, b.channel, next, 1u64, b.app.notif_event_handle)
+            } else if !b.app.has_batch_id {
+                make_header_view(6u32, b.channel, next, 0u64, 0u64)
+            } else {
+                make_command_view(b.channel, next, b.app.data.view_of())
+            }
+        } else {
+            make_header_view(kind, b.channel, next, if b.has_value { b.value } else { 0u64 }, 0u64)
+        }
+        let .Some(view) = v_opt else {
+            for j in 0u64..views.len() {
+                free_ro_view(views[j].0)
+                free_ro_view(views[j].1)
+            }
+            return .None
+        }
+        next = view.base
+        let conn_v = RoView {}
+        if b.first && !b.is_app {
+            let .Some(open_v) = make_header_view(5u32, b.channel, next, 1u64, 0u64) else {
+                free_ro_view(view)
+                for j in 0u64..views.len() {
+                    free_ro_view(views[j].0)
+                    free_ro_view(views[j].1)
+                }
+                return .None
+            }
+            next = open_v.base
+            conn_v = open_v
+        }
+        views.push((view, conn_v))
+    }
+    if state.dwm.system_pending {
+        let .Some(desc) = make_system_description_view(next) else {
+            for j in 0u64..views.len() {
+                free_ro_view(views[j].0)
+                free_ro_view(views[j].1)
+            }
+            return .None
+        }
+        let .Some(open) = make_header_view(5u32, 1u32, desc.base, 1u64, 0u64) else {
+            free_ro_view(desc)
+            for j in 0u64..views.len() {
+                free_ro_view(views[j].0)
+                free_ro_view(views[j].1)
+            }
+            return .None
+        }
+        next = open.base
+        state.dwm.sys_view_open = open
+        state.dwm.sys_view_desc = desc
+        state.dwm.system_pending = false
+    }
+    if count > 0u64 {
+        let old_ready = std.mem.take(mut state.dwm.ready)
+        let rev: Vec<DwmBatch> = []
+        while !old_ready.is_empty() {
+            if (try old_ready.pop()).ok() is .Some(b) { rev.push(move b) }
+        }
+        while !rev.is_empty() {
+            let .Ok(b) = try rev.pop() else { break }
+            let .Ok((view, conn_v)) = try views.pop() else { break }
+            state.dwm.retrieved.push(DwmDelivery {
+                is_app: b.is_app
+                app_has_batch_id: b.app.has_batch_id
+                app_batch_id: b.app.batch_id
+                frame
+                connect: conn_v
+                channel: b.channel
+                fragment: DwmFragment { view, pins: move b.pins }
+            })
+        }
+    }
+    .Some(next)
+}
+
+priv fn dwm_confirm_frame(
+    mut state: Win32uFState,
+    frame: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let old = std.mem.take(mut state.dwm.retrieved)
+    let rev: Vec<DwmDelivery> = []
+    while !old.is_empty() {
+        if (try old.pop()).ok() is .Some(d) { rev.push(move d) }
+    }
+    let kept: Vec<DwmDelivery> = []
+    while !rev.is_empty() {
+        let .Ok(d) = try rev.pop() else { break }
+        if d.frame > frame {
+            kept.push(move d)
+        } else if d.is_app {
+            free_ro_view(d.connect)
+            free_fragment(d.fragment)
+            if d.app_has_batch_id && d.frame == frame {
+                confirm_explicit_channel(mut state, d.channel, d.app_batch_id, d.frame)
+            }
+        } else {
+            free_ro_view(d.connect)
+            if state.dwm.channels.remove(d.channel) is .Some(ch) {
+                let c = ch
+                c.returned.push(move d.fragment)
+                state.dwm.channels.insert(d.channel, move c)
+            } else {
+                free_fragment(d.fragment)
+            }
+        }
+    }
+    state.dwm.retrieved = move kept
+}
+
+// ---------------------------------------------------------------------------
+// dconn/dwm.rs exports (3)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_dcomp_create_dwm_channel(
+    mut state: Win32uFState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
+    if !conn_is_connected(state) { return ST_ACCESS_DENIED }
+    if state.dwm.channels.len() >= DWM_MAX_CHANNELS || dwm_queue_full(state, false, 0u32) {
+        return ST_NO_MEMORY
+    }
+    let .Some(id) = alloc_channel_id(mut state) else { return ST_NO_MEMORY }
+    if !wr_io_u32(out_va, id) { return ST_ACCESS_VIOLATION }
+    state.dwm.channels.insert(id, DwmChannel { submitted: false, pins: [], returned: [] })
+    ST_SUCCESS
+}
+
+priv fn fn_nt_dcomp_ref_shared_resource_on_dwm_channel(
+    mut state: Win32uFState,
+    id: u32,
+    handle: u64,
+    ty: u32,
+    sys_ch_va: u64,
+    res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !conn_is_connected(state) { return ST_ACCESS_DENIED }
+    if !state.dwm.channels.contains(id) {
+        if channel_batch_id(state, id).is_some() { return ST_INVALID_PARAMETER }
+        return ST_ACCESS_DENIED
+    }
+    let (obj_id, rtype) = match Win32uFHost.resolve_shared_resource(handle) {
+        .Ok { obj_id, resource_type, .. } => (obj_id, resource_type)
+        .ErrStatus(st) => { return st }
+    }
+    let compat = if rtype == MIL_RESOURCE_TYPE_VISUAL {
+        ty == 0xC3u32 || ty == 0x85u32 || ty == 0x70u32
+    } else if rtype == MIL_RESOURCE_TYPE_REGION_GEOMETRY {
+        ty == 0x8Eu32 || ty == 0x41u32 || ty == 0x85u32 || ty == 0x70u32
+    } else {
+        false
+    }
+    if !compat {
+        Win32uFHost.release_shared_resource_obj(obj_id)
+        return ST_ACCESS_DENIED
+    }
+    if obj_id > 0xFFFF_FFFFu64 {
+        Win32uFHost.release_shared_resource_obj(obj_id)
+        return ST_NO_MEMORY
+    }
+    let .Some(ch) = state.dwm.channels.remove(id) else {
+        Win32uFHost.release_shared_resource_obj(obj_id)
+        return ST_ACCESS_DENIED
+    }
+    if ch.pins.len() >= DWM_MAX_REFS {
+        state.dwm.channels.insert(id, move ch)
+        Win32uFHost.release_shared_resource_obj(obj_id)
+        return ST_NO_MEMORY
+    }
+    let c = ch
+    if c.pins.is_empty() {
+        let ret = std.mem.take(mut c.returned)
+        while !ret.is_empty() {
+            if (try ret.pop()).ok() is .Some(f) { free_fragment(f) }
+        }
+    }
+    c.pins.push(obj_id)
+    state.dwm.channels.insert(id, move c)
+    if !valid_io(sys_ch_va, 4u64, true) || !valid_io(res_va, 4u64, true)
+        || ranges_overlap(sys_ch_va, 4u64, res_va, 4u64)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    if wr_io_u32(sys_ch_va, 1u32) && wr_io_u32(res_va, obj_id.to_u32()) {
+        ST_SUCCESS
+    } else {
+        ST_ACCESS_VIOLATION
+    }
+}
+
+priv fn fn_nt_dcomp_submit_dwm_batch(
+    mut state: Win32uFState,
+    id: u32,
+    value: u64,
+    sync_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !conn_is_connected(state) { return ST_ACCESS_DENIED }
+    let full = dwm_queue_full(state, true, id)
+    if !state.dwm.channels.contains(id) {
+        if channel_batch_id(state, id).is_some() { return ST_INVALID_PARAMETER }
+        return ST_ACCESS_DENIED
+    }
+    let sync_id: u64 = 0u64
+    if sync_h != 0u64 {
+        let .Some(e) = state.local_handles.lookup(sync_h) else {
+            if Win32uFHost.is_any_kernel_handle(sync_h) { return ST_OBJECT_TYPE_MISMATCH }
+            return ST_INVALID_HANDLE
+        }
+        if e.kind != .DCompSync { return ST_OBJECT_TYPE_MISMATCH }
+        if !sync_is_committed(state, e.obj_id) { sync_id = e.obj_id }
+    }
+    if full { return ST_NO_MEMORY }
+    let .Some(ch) = state.dwm.channels.remove(id) else { return ST_ACCESS_DENIED }
+    let c = ch
+    let ret = std.mem.take(mut c.returned)
+    while !ret.is_empty() {
+        if (try ret.pop()).ok() is .Some(f) { free_fragment(f) }
+    }
+    let pins = std.mem.take(mut c.pins)
+    let is_first = !c.submitted
+    c.submitted = true
+    state.dwm.channels.insert(id, move c)
+    state.dwm.waiting.push(DwmBatch {
+        is_app: false
+        app: DwmAppPacket { has_batch_id: false, batch_id: 0u32, notif_event_handle: 0u64, data: [] }
+        channel: id
+        first: is_first
+        has_value: true
+        value
+        sync_obj_id: sync_id
+        pins: move pins
+    })
+    if state.active_conn_id != 0u64 { signal_conn_by_id(state, state.active_conn_id) }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// dconn/transport.rs exports (5)
+// ---------------------------------------------------------------------------
+
+priv fn transport_contains_frame(state: Win32uFState, id: u64) -> bool {
+    (state.has_ready_frame && state.ready_frame == id)
+        || vec_u64_contains(state.drained_frames.view_of(), id)
+}
+
+priv fn transport_session_idle(state: Win32uFState) -> bool {
+    if state.active_conn_id == 0u64 { return false }
+    let .Some(c) = state.conns.lookup(state.active_conn_id) else { return false }
+    c.waiters == 0u64
+        && c.clock_ticket <= c.completed
+        && !has_pending_channel_batches(state, c.id)
+}
+
+priv fn caps_supported(caps: [u32; 5]) -> bool {
+    let is_init = caps[0u64] == 0x9100u32 && caps[1u64] == 0x9100u32
+        && caps[2u64] == 1u32 && caps[3u64] == 0u32 && caps[4u64] == 0u32
+    let is_local = caps[0u64] == 0xB000u32 && caps[1u64] == 0xC000u32
+        && caps[2u64] == 0u32 && caps[3u64] == 1u32 && caps[4u64] == 0u32
+    is_init || is_local
+}
+
+priv fn fn_nt_dcomp_begin_frame(
+    mut state: Win32uFState,
+    conn_h: u64,
+    info_va: u64,
+    frame_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if frame_id_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(frame_id_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    if info_va == 0u64 {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_INVALID_PARAMETER } else { ST_ACCESS_VIOLATION }
+    }
+    let .Some(input) = rd_io_bytes(info_va, 0x88u64) else {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_ACCESS_VIOLATION } else { ST_ACCESS_VIOLATION }
+    }
+    let b = input.view_of()
+    let target = le_u64(b, 8u64)
+    let period = le_u64(b, 16u64)
+    let caps: [u32; 5] = [
+        le_u32(b, 0x70u64), le_u32(b, 0x74u64), le_u32(b, 0x78u64),
+        le_u32(b, 0x7Cu64), le_u32(b, 0x80u64),
+    ]
+    if !check_conn_handle(state, conn_h) {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_ACCESS_DENIED } else { ST_ACCESS_VIOLATION }
+    }
+    if state.has_ready_frame {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_RESOURCE_IN_USE } else { ST_ACCESS_VIOLATION }
+    }
+    if period == 0u64 || period > 0xFFFF_FFFFu64 || target > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_INVALID_PARAMETER } else { ST_ACCESS_VIOLATION }
+    }
+    let mid_nonzero = false
+    for i in 0x20u64..0x3Cu64 {
+        if b[i] != 0u8 { mid_nonzero = true }
+    }
+    if le_u64(b, 0u64) != 0u64 || mid_nonzero || !caps_supported(caps) || !transport_session_idle(state) {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_NOT_SUPPORTED } else { ST_ACCESS_VIOLATION }
+    }
+    if state.drained_frames.len() >= 64u64 {
+        return if wr_io_u64(frame_id_va, 0u64) { ST_NO_MEMORY } else { ST_ACCESS_VIOLATION }
+    }
+    let fid = Win32uFHost.begin_empty_frame(target.to_i64(), period.to_i64(), caps)
+    if fid == 0u64 || !wr_io_u64(frame_id_va, fid) {
+        return if fid == 0u64 { ST_NOT_SUPPORTED } else { ST_ACCESS_VIOLATION }
+    }
+    state.has_ready_frame = true
+    state.ready_frame = fid
+    let deferred = dwm_begin_frame(mut state)
+    if deferred || has_deferred_channel_work(state, state.active_conn_id) {
+        signal_conn_by_id(state, state.active_conn_id)
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_dcomp_get_connection_batch(
+    mut state: Win32uFState,
+    conn_h: u64,
+    frame_id_va: u64,
+    batches_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if frame_id_va == 0u64 || batches_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
+    let out_ok = valid_io(batches_va, 8u64, true)
+    if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
+    if id != 0u64 && (!state.has_ready_frame || state.ready_frame != id) {
+        if vec_u64_contains(state.drained_frames.view_of(), id) { return ST_RESOURCE_IN_USE }
+        return ST_NOT_FOUND
+    }
+    if (id == 0u64 && state.has_ready_frame) || !transport_session_idle(state) {
+        return ST_NOT_SUPPORTED
+    }
+    let .Some(head) = dwm_retrieve(mut state, id) else { return ST_NO_MEMORY }
+    if state.has_ready_frame {
+        let rf = state.ready_frame
+        state.has_ready_frame = false
+        state.ready_frame = 0u64
+        state.drained_frames.push(rf)
+    }
+    if out_ok && wr_io_u64(batches_va, head) { ST_SUCCESS } else { ST_ACCESS_VIOLATION }
+}
+
+priv fn fn_nt_dcomp_confirm_frame(
+    mut state: Win32uFState,
+    conn_h: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if info_va == 0u64 { return ST_INVALID_PARAMETER }
+    let .Some(input) = rd_io_bytes(info_va, 0x30u64) else { return ST_ACCESS_VIOLATION }
+    let b = input.view_of()
+    let id = le_u64(b, 0u64)
+    if id == 0u64 { return ST_INVALID_PARAMETER }
+    let count = min_u32(le_u32(b, 32u64), 256u32)
+    if count != 0u32 {
+        let addr = le_u64(b, 40u64)
+        return if valid_io(addr, count.to_u64() * 120u64, false) {
+            ST_NOT_SUPPORTED
+        } else {
+            ST_ACCESS_VIOLATION
+        }
+    }
+    if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
+    if state.drained_frames.is_empty() || state.drained_frames[0u64] != id {
+        if transport_contains_frame(state, id) { return ST_RESOURCE_IN_USE }
+        return ST_NOT_FOUND
+    }
+    Win32uFHost.confirm_empty_frame(id, CompositionFrameStats {
+        start_time: le_u64(b, 8u64)
+        target_time: le_u64(b, 16u64)
+        frame_period: le_u64(b, 24u64)
+    })
+    dwm_confirm_frame(mut state, id)
+    state.drained_frames = vec_remove_u64(state.drained_frames, 0u64)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_dcomp_discard_frame(
+    mut state: Win32uFState,
+    conn_h: u64,
+    frame_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if frame_id_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
+    if id == 0u64 { return ST_INVALID_PARAMETER }
+    if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
+    if state.has_ready_frame && state.ready_frame == id {
+        state.has_ready_frame = false
+        state.ready_frame = 0u64
+        dwm_discard_ready(mut state)
+        return ST_SUCCESS
+    }
+    for i in 0u64..state.drained_frames.len() {
+        if state.drained_frames[i] == id {
+            state.drained_frames = vec_remove_u64(state.drained_frames, i)
+            return ST_SUCCESS
+        }
+    }
+    ST_NOT_FOUND
+}
+
+priv fn fn_nt_dcomp_retire_frame(
+    mut state: Win32uFState,
+    conn_h: u64,
+    frame_id_va: u64,
+    stats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if frame_id_va == 0u64 || stats_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
+    if rd_io_bytes(stats_va, 32u64).is_none() { return ST_ACCESS_VIOLATION }
+    if id == 0u64 { return ST_INVALID_PARAMETER }
+    if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
+    let drop_n: u64 = 0u64
+    while drop_n < state.drained_frames.len() && state.drained_frames[drop_n] < id {
+        drop_n += 1u64
+    }
+    if drop_n > 0u64 {
+        let rem: Vec<u64> = []
+        for i in drop_n..state.drained_frames.len() { rem.push(state.drained_frames[i]) }
+        state.drained_frames = move rem
+    }
+    if state.has_ready_frame && state.ready_frame <= id {
+        let rf = state.ready_frame
+        state.has_ready_frame = false
+        state.ready_frame = 0u64
+        dwm_discard_ready(mut state)
+        return if rf == id { ST_SUCCESS } else { ST_NOT_FOUND }
+    }
+    if state.drained_frames.is_empty() || state.drained_frames[0u64] != id {
+        return ST_NOT_FOUND
+    }
+    state.drained_frames = vec_remove_u64(state.drained_frames, 0u64)
+    ST_SUCCESS
+}

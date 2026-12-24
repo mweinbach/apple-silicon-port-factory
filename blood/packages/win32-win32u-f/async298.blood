@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/async298.rs.
+
+/// Asynchronous window tracking info and custom dock-target registration syscalls
+/// (`async298.rs`, 2 exports: `NtUserGetWindowTrackInfoAsync` and
+/// `NtUserRegisterForCustomDockTargets`), plus `on_move_drag_motion` and
+/// `validate_custom_dock_drop`.
+namespace win32_win32u_f
+
+priv const SWMB_SIZING: u32 = 0x40u32
+priv const SWM_CALLOUT_ARRANGEMENT_INFO: u32 = 0u32
+priv const SWM_NOTIFY_WINDOW_TRACKING_INFO: u32 = 1u32
+priv const SWM_NOTIFY_RESET_ARRANGEMENT: u32 = 3u32
+priv const CALLOUT_TIMEOUT_MS: u32 = 2000u32
+priv const HUNG_TIMEOUT_MS: u32 = 5000u32
+
+priv fn live_pm_msg_only(
+    hwnd: u64,
+    gen: u64,
+    check_tid: bool,
+    expected_tid: u32,
+) -> Option<(WindowSnap, i64)> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let cur = live_same_snap(hwnd, gen)?
+    if cur.hwnd == 0u64 || cur.hwnd == DESKTOP_HWND
+        || !Win32uFHost.job_allows_session_handle(cur.hwnd)
+        || (check_tid && cur.tid != expected_tid)
+        || cur.destroying
+        || !cur.message_only
+    {
+        return .None
+    }
+    let saved = get_last_error()
+    let dpi_ctx = Win32uFHost.get_window_dpi_ctx(cur.hwnd)
+    let aw = Win32uFHost.awareness_from_ctx(dpi_ctx)
+    set_last_error(saved)
+    if aw != DPI_AWARENESS_PER_MONITOR_AWARE { return .None }
+    let cur2 = live_same_snap(hwnd, gen)?
+    if cur2.destroying { return .None }
+    .Some((cur2, dpi_ctx))
+}
+
+priv fn checked_scale_size(sz: Size, numer: u32, denom: u32) -> Option<Size> {
+    if numer == 0u32 || denom == 0u32 { return .None }
+    if numer == denom { return .Some(sz) }
+    let cx = checked_mul_div_round_i32(sz.cx, numer, denom)?
+    let cy = checked_mul_div_round_i32(sz.cy, numer, denom)?
+    .Some(Size { cx, cy })
+}
+
+priv fn checked_scale_rect(r: Rect, numer: u32, denom: u32) -> Option<Rect> {
+    if numer == 0u32 || denom == 0u32 { return .None }
+    if numer == denom { return .Some(r) }
+    let left = checked_mul_div_round_i32(r.left, numer, denom)?
+    let top = checked_mul_div_round_i32(r.top, numer, denom)?
+    let right = checked_mul_div_round_i32(r.right, numer, denom)?
+    let bottom = checked_mul_div_round_i32(r.bottom, numer, denom)?
+    .Some(Rect.new(left, top, right, bottom))
+}
+
+priv fn rect_contained_in(inner: Rect, outer: Rect) -> bool {
+    checked_rect_size(inner).is_some()
+        && checked_rect_size(outer).is_some()
+        && inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+priv fn pt_in_rect_checked(r: Rect, p: Point) -> bool {
+    checked_rect_size(r).is_some()
+        && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+priv fn is_tray_window_track_eligible(w: WindowSnap) -> bool {
+    if w.hwnd == DESKTOP_HWND
+        || w.destroying
+        || w.message_only
+        || (w.style & WS_CHILD) != 0u32
+        || (w.parent != 0u64 && w.parent != DESKTOP_HWND)
+        || (w.style & WS_MAXIMIZEBOX) == 0u32
+    {
+        return false
+    }
+    if (w.exstyle & WS_EX_APPWINDOW) != 0u32 { return true }
+    (w.exstyle & WS_EX_TOOLWINDOW) == 0u32
+        && (w.exstyle & WS_EX_NOACTIVATE) == 0u32
+        && w.owner == 0u64
+}
+
+priv fn overlap_coords_26100(work: Rect, rc: Rect) -> u32 {
+    if !rect_contained_in(rc, work) { return 0u32 }
+    let m: u32 = 0u32
+    if work.left == rc.left { m = m | 1u32 }
+    if work.top == rc.top { m = m | 2u32 }
+    if work.right == rc.right { m = m | 4u32 }
+    if work.bottom == rc.bottom { m = m | 8u32 }
+    m
+}
+
+priv fn arrangement_style_26100(overlap: u32) -> u32 {
+    let style: u32 = 0u32
+    if (overlap & 3u32) == 3u32 || (overlap & 9u32) == 9u32 { style = style | 1u32 }
+    if (overlap & 6u32) == 6u32 || (overlap & 12u32) == 12u32 { style = style | 2u32 }
+    if style == 0u32 && (overlap == 5u32 || overlap == 10u32) { style = 3u32 }
+    style
+}
+
+priv fn transform_shell_provided_rect(
+    hwnd: u64,
+    rect_in: Rect,
+    min_pt: Point,
+    max_pt: Point,
+    overlap: u32,
+) -> Option<Rect> needs { Win32uFHost } {
+    let rc = rect_in
+    let _ = checked_rect_size(rc)?
+    if min_pt.x <= 0i32 || min_pt.y <= 0i32 || max_pt.x < min_pt.x || max_pt.y < min_pt.y {
+        return .None
+    }
+    let w_dpi = Win32uFHost.get_window_dpi(hwnd)
+    let m_dpi = Win32uFHost.monitor_dpi_for_window(hwnd)
+    if w_dpi != 0u32 && m_dpi != 0u32 && w_dpi != m_dpi {
+        rc = checked_scale_rect(rc, w_dpi, m_dpi)?
+    }
+    let (w, h) = checked_rect_size(rc)?
+    if (overlap & 1u32) != 0u32 {
+        if w < min_pt.x { rc.right = checked_add_i32(rc.left, min_pt.x)? }
+        else if w > max_pt.x { rc.right = checked_add_i32(rc.left, max_pt.x)? }
+    } else if (overlap & 4u32) != 0u32 {
+        if w < min_pt.x { rc.left = checked_sub_i32(rc.right, min_pt.x)? }
+        else if w > max_pt.x { rc.left = checked_sub_i32(rc.right, max_pt.x)? }
+    } else if w < min_pt.x {
+        rc.right = checked_add_i32(rc.left, min_pt.x)?
+    } else if w > max_pt.x {
+        rc.right = checked_add_i32(rc.left, max_pt.x)?
+    }
+    if h < min_pt.y {
+        if (overlap & 2u32) != 0u32 { rc.bottom = checked_add_i32(rc.top, min_pt.y)? }
+        else { rc.top = checked_sub_i32(rc.bottom, min_pt.y)? }
+    } else if h > max_pt.y {
+        if (overlap & 2u32) != 0u32 { rc.bottom = checked_add_i32(rc.top, max_pt.y)? }
+        else { rc.top = checked_sub_i32(rc.bottom, max_pt.y)? }
+    }
+    let (fw, fh) = checked_rect_size(rc)?
+    if fw < min_pt.x || fw > max_pt.x || fh < min_pt.y || fh > max_pt.y { return .None }
+    .Some(rc)
+}
+
+priv fn enter_dpi_ctx(ctx: i64) -> i64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved = get_last_error()
+    let prev = Win32uFHost.set_thread_dpi_ctx(ctx)
+    set_last_error(saved)
+    prev
+}
+
+priv fn leave_dpi_ctx(prev: i64) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if prev == 0i64 { return }
+    let saved = get_last_error()
+    let _ = Win32uFHost.set_thread_dpi_ctx(prev)
+    set_last_error(saved)
+}
+
+priv fn post_swm_notify(
+    mut state: Win32uFState,
+    move job: QueuedSwmNotify,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let check_tid = job.is_custom_dock_reset
+    let .Some((rec, _)) = live_pm_msg_only(job.recipient_hwnd, job.recipient_gen, check_tid, job.tid) else {
+        return
+    }
+    if Win32uFHost.thread_is_hung(rec.tid, HUNG_TIMEOUT_MS) { return }
+    if !Win32uFHost.has_queue(rec.tid) { return }
+    let .Some(wid) = push_work(mut state, .SwmNotify(move job)) else { return }
+    if !Win32uFHost.post_thread_work(rec.tid, wid) {
+        let _ = state.queued_work.remove(wid)
+    }
+}
+
+priv fn deliver_swm_notify(
+    mut state: Win32uFState,
+    job: QueuedSwmNotify,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let cur_tid = Win32uFHost.current_tid()
+    let expected_rec_tid = cur_tid
+    let check_hwnd = false
+    if job.is_custom_dock_reset {
+        if cur_tid != job.tid
+            || !Win32uFHost.custom_dock_grant_valid(job.tid, job.desktop_gen, job.callout_gen)
+        {
+            return
+        }
+        let .Some(dw) = live_same_snap(job.subject_hwnd, job.subject_gen) else { return }
+        if dw.destroying { return }
+        expected_rec_tid = job.tid
+    } else {
+        if !Win32uFHost.same_track_callout_active(
+            job.tid, job.desktop_gen, job.callout_hwnd, job.callout_gen, SWMB_SIZING,
+        ) {
+            return
+        }
+        let .Some(tw) = live_same_snap(job.subject_hwnd, job.subject_gen) else { return }
+        if tw.destroying { return }
+        check_hwnd = true
+    }
+    let .Some((rec, dpi_ctx)) = live_pm_msg_only(job.recipient_hwnd, job.recipient_gen, true, expected_rec_tid) else {
+        return
+    }
+    if check_hwnd && rec.hwnd != job.callout_hwnd { return }
+    let va = scratch_alloc(mut state, 0x50u64, true)
+    if va == 0u64 { return }
+    let _ = wr_u64(va + 0x00u64, job.payload.hwnd)
+    let _ = wr_u32(va + 0x08u64, job.payload.notification_type)
+    let _ = wr_u32(va + 0x10u64, job.payload.min_track.cx.cast_unsigned())
+    let _ = wr_u32(va + 0x14u64, job.payload.min_track.cy.cast_unsigned())
+    let _ = wr_u32(va + 0x18u64, job.payload.max_track.cx.cast_unsigned())
+    let _ = wr_u32(va + 0x1Cu64, job.payload.max_track.cy.cast_unsigned())
+    let _ = wr_u16(va + 0x20u64, job.payload.dpi)
+    let prev = enter_dpi_ctx(dpi_ctx)
+    let _ = Win32uFHost.send_message(false, rec.hwnd, WM_SHELLWINDOWMANAGEMENTNOTIFY, 0u64, va.cast_signed())
+    leave_dpi_ctx(prev)
+    scratch_free(mut state, va)
+}
+
+priv fn run_end_get_window_track_info_async(
+    mut state: Win32uFState,
+    job: QueuedTrackInfo,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(w) = live_same_snap(job.target_hwnd, job.target_gen) else { return }
+    if w.tid != Win32uFHost.current_tid()
+        || !Win32uFHost.job_allows_session_handle(w.hwnd)
+        || !is_tray_window_track_eligible(w)
+    {
+        return
+    }
+    if !Win32uFHost.same_track_callout_active(
+        job.caller_tid, job.desktop_gen, job.callout_hwnd, job.callout_gen, SWMB_SIZING,
+    ) {
+        return
+    }
+    let .Some((cw, _)) = live_pm_msg_only(job.callout_hwnd, job.callout_gen_win, false, 0u32) else {
+        return
+    }
+    if cw.hwnd != job.callout_hwnd || w.destroying { return }
+    let mmi_va = scratch_alloc(mut state, 40u64, true)
+    if mmi_va == 0u64 { return }
+    let def_mmi = Win32uFHost.default_minmax(w.style, w.exstyle)
+    let _ = wr_u32(mmi_va + 24u64, def_mmi.min_track.x.cast_unsigned())
+    let _ = wr_u32(mmi_va + 28u64, def_mmi.min_track.y.cast_unsigned())
+    let _ = wr_u32(mmi_va + 32u64, def_mmi.max_track.x.cast_unsigned())
+    let _ = wr_u32(mmi_va + 36u64, def_mmi.max_track.y.cast_unsigned())
+    let _ = Win32uFHost.send_message(false, w.hwnd, WM_GETMINMAXINFO, 0u64, mmi_va.cast_signed())
+    let min_x = (rd_u32(mmi_va + 24u64) ?? 0u32).cast_signed()
+    let min_y = (rd_u32(mmi_va + 28u64) ?? 0u32).cast_signed()
+    let max_x = (rd_u32(mmi_va + 32u64) ?? 0u32).cast_signed()
+    let max_y = (rd_u32(mmi_va + 36u64) ?? 0u32).cast_signed()
+    scratch_free(mut state, mmi_va)
+
+    let .Some(w_after) = live_same_snap(job.target_hwnd, job.target_gen) else { return }
+    if w_after.tid != Win32uFHost.current_tid()
+        || !Win32uFHost.job_allows_session_handle(w_after.hwnd)
+        || !is_tray_window_track_eligible(w_after)
+    {
+        return
+    }
+    if !Win32uFHost.same_track_callout_active(
+        job.caller_tid, job.desktop_gen, job.callout_hwnd, job.callout_gen, SWMB_SIZING,
+    ) {
+        return
+    }
+    let .Some((cw2, _)) = live_pm_msg_only(job.callout_hwnd, job.callout_gen_win, false, 0u32) else {
+        return
+    }
+    if cw2.hwnd != job.callout_hwnd { return }
+    let min_track = Size { cx: max_i32(min_x, 2i32), cy: max_i32(min_y, 2i32) }
+    let max_track = Size { cx: max_x, cy: max_y }
+    let w_dpi = Win32uFHost.get_window_dpi(w.hwnd)
+    let m_dpi = Win32uFHost.monitor_dpi_for_window(w.hwnd)
+    if w_dpi != 0u32 && m_dpi != 0u32 && w_dpi != m_dpi {
+        let .Some(s_max) = checked_scale_size(max_track, m_dpi, w_dpi) else { return }
+        let .Some(s_min) = checked_scale_size(min_track, m_dpi, w_dpi) else { return }
+        max_track = s_max
+        min_track = s_min
+    }
+    let raw_dpi = if m_dpi != 0u32 { m_dpi } else { max_u32(w_dpi, 96u32) }
+    if raw_dpi > 0xFFFFu32 { return }
+    post_swm_notify(mut state, QueuedSwmNotify {
+        recipient_hwnd: job.callout_hwnd
+        recipient_gen: job.callout_gen_win
+        payload: ShellNotifyInfo {
+            hwnd: w.hwnd
+            notification_type: SWM_NOTIFY_WINDOW_TRACKING_INFO
+            min_track
+            max_track
+            dpi: raw_dpi.to_u16()
+        }
+        is_custom_dock_reset: false
+        subject_hwnd: job.target_hwnd
+        subject_gen: job.target_gen
+        tid: job.caller_tid
+        desktop_gen: job.desktop_gen
+        callout_hwnd: job.callout_hwnd
+        callout_gen: job.callout_gen
+    })
+}
+
+/// Nonclient hook called during mouse caption move drag motion (`async298.rs`).
+pub fn on_move_drag_motion(
+    mut state: Win32uFState,
+    drag_hwnd: u64,
+    drag_gen: u64,
+    drag_id: u64,
+    pt: Point,
+    min_pt: Point,
+    max_pt: Point,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed { return }
+    let .Some(session) = Win32uFHost.get_custom_dock_session(drag_hwnd, drag_id) else { return }
+    let .Some(drag_w) = live_same_snap(drag_hwnd, drag_gen) else { return }
+    let clear = !Win32uFHost.custom_dock_grant_valid(
+        session.registrar_tid, session.desktop_gen, session.callout_gen,
+    )
+    if clear {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    let .Some((custom_w, _)) = live_pm_msg_only(session.custom_hwnd, session.custom_gen, true, session.registrar_tid) else {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    if custom_w.hwnd != session.custom_hwnd || custom_w.tid == drag_w.tid {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    let prev = enter_dpi_ctx(DPI_CTX_PER_MONITOR_V2)
+    let hmon = Win32uFHost.monitor_from_point(pt, MONITOR_DEFAULTTONEAREST)
+    let rects_opt: Option<(Rect, Rect)> = if hmon != 0u64 { Win32uFHost.monitor_info(hmon) } else { .None }
+    leave_dpi_ctx(prev)
+    let .Some((mon_rect, work_rect)) = rects_opt else { return }
+    if checked_rect_size(mon_rect).is_none() || checked_rect_size(work_rect).is_none() { return }
+    let on_edge = match checked_sub_i32(mon_rect.right, 1i32) {
+        .Some(r_edge) => pt.x <= mon_rect.left || pt.x == r_edge
+        .None => false
+    }
+    if on_edge {
+        let was_called = session.called
+        let reset = CustomDockSession {
+            reg_seq: session.reg_seq
+            custom_hwnd: session.custom_hwnd
+            custom_gen: session.custom_gen
+            registrar_tid: session.registrar_tid
+            desktop_gen: session.desktop_gen
+            callout_gen: session.callout_gen
+            pending_query: false
+            called: false
+            has_hit_region: false
+            inside_hit_region: false
+            hit_rect: session.hit_rect
+            has_preview_rect: false
+            preview_rect: Rect {}
+        }
+        if Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, true, reset) && was_called {
+            let packed_u = ((pt.y.cast_unsigned() & 0xFFFFu32) << 16u32) | (pt.x.cast_unsigned() & 0xFFFFu32)
+            let packed_i = packed_u.cast_signed()
+            post_swm_notify(mut state, QueuedSwmNotify {
+                recipient_hwnd: session.custom_hwnd
+                recipient_gen: session.custom_gen
+                payload: ShellNotifyInfo {
+                    hwnd: drag_hwnd
+                    notification_type: SWM_NOTIFY_RESET_ARRANGEMENT
+                    min_track: Size { cx: 0i32, cy: 0i32 }
+                    max_track: Size { cx: packed_i, cy: if packed_i < 0i32 { -1i32 } else { 0i32 } }
+                    dpi: 0u16
+                }
+                is_custom_dock_reset: true
+                subject_hwnd: drag_hwnd
+                subject_gen: drag_gen
+                tid: session.registrar_tid
+                desktop_gen: session.desktop_gen
+                callout_hwnd: 0u64
+                callout_gen: session.callout_gen
+            })
+        }
+        return
+    }
+    let needs_callout = session.pending_query
+        || (session.has_hit_region && (pt_in_rect_checked(session.hit_rect, pt) != session.inside_hit_region))
+    if !needs_callout { return }
+    if custom_w.tid == Win32uFHost.current_tid() || Win32uFHost.thread_is_hung(custom_w.tid, HUNG_TIMEOUT_MS) {
+        return
+    }
+    let mods: u32 = 0u32
+    if Win32uFHost.async_key_down(0x10u8) { mods = mods | 1u32 }
+    if Win32uFHost.async_key_down(0x11u8) { mods = mods | 2u32 }
+    if Win32uFHost.async_key_down(0x12u8) { mods = mods | 4u32 }
+    let info = ShellCalloutInfo {
+        hwnd: drag_hwnd
+        message_type: SWM_CALLOUT_ARRANGEMENT_INFO
+        pt
+        modifiers: mods
+        input_device_type: 1u32
+    }
+    let reply_opt = Win32uFHost.send_swm_callout_timeout(
+        session.custom_hwnd, session.registrar_tid, session.desktop_gen, session.callout_gen,
+        drag_hwnd, drag_id, info, CALLOUT_TIMEOUT_MS,
+    )
+    let .Some(cur_drag) = live_same_snap(drag_hwnd, drag_gen) else { return }
+    if !Win32uFHost.is_active_move_drag(drag_hwnd, drag_id) { return }
+    if !Win32uFHost.custom_dock_grant_valid(session.registrar_tid, session.desktop_gen, session.callout_gen) {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    let .Some((cw_after, _)) = live_pm_msg_only(session.custom_hwnd, session.custom_gen, true, session.registrar_tid) else {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    if cw_after.hwnd != session.custom_hwnd || cw_after.tid == cur_drag.tid {
+        let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, false, CustomDockSession {})
+        return
+    }
+    let next_sess = CustomDockSession {
+        reg_seq: session.reg_seq
+        custom_hwnd: session.custom_hwnd
+        custom_gen: session.custom_gen
+        registrar_tid: session.registrar_tid
+        desktop_gen: session.desktop_gen
+        callout_gen: session.callout_gen
+        pending_query: false
+        called: session.called
+        has_hit_region: false
+        inside_hit_region: false
+        hit_rect: session.hit_rect
+        has_preview_rect: false
+        preview_rect: Rect {}
+    }
+    if reply_opt is .Some(reply) {
+        let p2 = enter_dpi_ctx(DPI_CTX_PER_MONITOR_V2)
+        let store_hit = false
+        if reply.out_result == 0u32 || reply.out_result == 2u32 {
+            store_hit = true
+        } else if reply.out_result == 1u32 && checked_rect_size(reply.out_rect).is_some() {
+            let tw = match monitor_work_for_rect(reply.out_rect, MONITOR_DEFAULTTONULL) {
+                .Some((_, w_rc)) => if checked_rect_size(w_rc).is_some() { w_rc } else { work_rect }
+                .None => work_rect
+            }
+            let overlap = overlap_coords_26100(tw, reply.out_rect)
+            if rect_contained_in(reply.out_rect, tw) && arrangement_style_26100(overlap) != 0u32 {
+                if transform_shell_provided_rect(drag_hwnd, reply.out_rect, min_pt, max_pt, overlap) is .Some(clamped) {
+                    next_sess.has_preview_rect = true
+                    next_sess.preview_rect = clamped
+                    store_hit = true
+                }
+            }
+        }
+        leave_dpi_ctx(p2)
+        if store_hit {
+            next_sess.called = true
+            if (reply.out_has_hit_region & 1u32) != 0u32 && checked_rect_size(reply.out_hit_rect).is_some() {
+                next_sess.has_hit_region = true
+                next_sess.hit_rect = reply.out_hit_rect
+                next_sess.inside_hit_region = pt_in_rect_checked(reply.out_hit_rect, pt)
+            }
+        }
+    }
+    let _ = Win32uFHost.set_custom_dock_session(drag_hwnd, drag_id, session.reg_seq, true, next_sess)
+}
+
+/// Nonclient hook called on drop accept (`async298.rs`).
+pub fn validate_custom_dock_drop(
+    drag_hwnd: u64,
+    drag_gen: u64,
+    session: CustomDockSession,
+    min_pt: Point,
+    max_pt: Point,
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !session.has_preview_rect { return .None }
+    let (w, h) = checked_rect_size(session.preview_rect)?
+    if min_pt.x <= 0i32 || min_pt.y <= 0i32 || max_pt.x < min_pt.x || max_pt.y < min_pt.y {
+        return .None
+    }
+    if w < min_pt.x || w > max_pt.x || h < min_pt.y || h > max_pt.y { return .None }
+    let cur_drag = live_same_snap(drag_hwnd, drag_gen)?
+    if cur_drag.destroying { return .None }
+    if !Win32uFHost.custom_dock_grant_valid(session.registrar_tid, session.desktop_gen, session.callout_gen) {
+        return .None
+    }
+    let (cw, _) = live_pm_msg_only(session.custom_hwnd, session.custom_gen, true, session.registrar_tid)?
+    if cw.hwnd != session.custom_hwnd || cw.tid == cur_drag.tid { return .None }
+    .Some(session.preview_rect)
+}
+
+/// `NtUserGetWindowTrackInfoAsync` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_get_window_track_info_async(
+    mut state: Win32uFState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let caller_tid = Win32uFHost.current_tid()
+    if hwnd == DESKTOP_HWND { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(iam) = Win32uFHost.iam_access(caller_tid) else { return fail_bool(ERR_ACCESS_DENIED) }
+    if w.tid == caller_tid || (iam.behavior_mask & SWMB_SIZING) == 0u32 || !is_tray_window_track_eligible(w) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let .Some(cw) = Win32uFHost.window_snap(iam.callout_hwnd) else { return fail_bool(ERR_ACCESS_DENIED) }
+    if live_pm_msg_only(cw.hwnd, cw.gen, false, 0u32).is_none() { return fail_bool(ERR_ACCESS_DENIED) }
+    if Win32uFHost.thread_is_hung(w.tid, HUNG_TIMEOUT_MS) || !Win32uFHost.has_queue(w.tid) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let .Some(wid) = push_work(mut state, .TrackInfo(QueuedTrackInfo {
+        target_hwnd: hwnd
+        target_gen: w.gen
+        caller_tid
+        desktop_gen: iam.desktop_gen
+        callout_hwnd: iam.callout_hwnd
+        callout_gen_win: cw.gen
+        callout_gen: iam.callout_gen
+    })) else {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !Win32uFHost.post_thread_work(w.tid, wid) {
+        let _ = state.queued_work.remove(wid)
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    WIN_TRUE
+}
+
+/// `NtUserRegisterForCustomDockTargets` (1 arg) -> `BOOL`.
+priv fn fn_nt_user_register_for_custom_dock_targets(
+    mut state: Win32uFState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let caller_tid = Win32uFHost.current_tid()
+    if Win32uFHost.iam_access(caller_tid).is_none() { return fail_bool(ERR_ACCESS_DENIED) }
+    if hwnd == 0u64 || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let is_desktop = hwnd == DESKTOP_HWND
+    let custom_gen: u64 = 0u64
+    if !is_desktop {
+        let .Some(cw) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        if cw.destroying { return fail_bool(ERR_INVALID_PARAMETER) }
+        custom_gen = cw.gen
+    }
+    let fg = Win32uFHost.get_foreground_window()
+    let .Some(fg_w) = Win32uFHost.window_snap(fg) else { return fail_bool(ERR_INVALID_STATE) }
+    if fg_w.destroying { return fail_bool(ERR_INVALID_STATE) }
+    let .Some(drag) = Win32uFHost.active_move_drag_for_thread(fg_w.tid) else {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if is_desktop { return fail_bool(ERR_INVALID_STATE) }
+    if live_pm_msg_only(hwnd, custom_gen, true, caller_tid).is_none()
+        || drag.tid == caller_tid
+        || !drag.is_mouse_move
+        || !drag.move_with_arrangement
+    {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let has_prev = false
+    let prev_hwnd: u64 = 0u64
+    let prev_gen: u64 = 0u64
+    if drag.has_custom_dock {
+        let p = drag.custom_dock
+        if p.custom_hwnd != hwnd || p.custom_gen != custom_gen {
+            let prev_live = live_pm_msg_only(p.custom_hwnd, p.custom_gen, true, p.registrar_tid).is_some()
+                && Win32uFHost.custom_dock_grant_valid(p.registrar_tid, p.desktop_gen, p.callout_gen)
+            if prev_live { return fail_bool(ERR_INVALID_STATE) }
+            has_prev = true
+            prev_hwnd = p.custom_hwnd
+            prev_gen = p.custom_gen
+        }
+    }
+    if live_pm_msg_only(hwnd, custom_gen, true, caller_tid).is_none() {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if !Win32uFHost.window_same_gen(drag.hwnd, drag.win_gen) {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    let .Some(iam) = Win32uFHost.iam_access(caller_tid) else { return fail_bool(ERR_ACCESS_DENIED) }
+    let reg_seq = state.next_dock_reg_seq
+    state.next_dock_reg_seq = wrap_add_u64(reg_seq, 1u64)
+    let session = CustomDockSession {
+        reg_seq
+        custom_hwnd: hwnd
+        custom_gen
+        registrar_tid: caller_tid
+        desktop_gen: iam.desktop_gen
+        callout_gen: iam.callout_gen
+        pending_query: true
+        called: false
+        has_hit_region: false
+        inside_hit_region: false
+        hit_rect: Rect {}
+        has_preview_rect: false
+        preview_rect: Rect {}
+    }
+    if Win32uFHost.bind_custom_dock(drag.hwnd, drag.drag_id, session, has_prev, prev_hwnd, prev_gen) {
+        WIN_TRUE
+    } else {
+        fail_bool(ERR_INVALID_STATE)
+    }
+}

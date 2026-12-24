@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/batch132.rs (3 syscall exports).
+
+/// DirectComposition batch-buffer parser and cross-channel visual hierarchy
+/// syscalls (`batch132.rs`, part 2/2, 3 exports).
+namespace win32_win32u_f
+
+priv const MAX_BATCH_CMD_ID: u32 = 0x17u32
+priv const CMD_CREATE_RESOURCE: u32 = 2u32
+priv const CMD_OPEN_SHARED: u32 = 3u32
+priv const CMD_RELEASE_RESOURCE: u32 = 4u32
+priv const CMD_CAPTURE_POINTER: u32 = 7u32
+priv const CMD_EXPORT_SHARED: u32 = 9u32
+priv const CMD_SET_BUFFER: u32 = 15u32
+priv const CMD_SET_DELETED_TAG: u32 = 19u32
+priv const CMD_ADD_VISUAL_CHILD: u32 = 20u32
+priv const CMD_REMOVE_VISUAL_CHILD: u32 = 23u32
+
+priv fn write_batch_error_outputs(
+    out_cmds: u64,
+    out_del: u64,
+    processed: u32,
+    has_deleted: u8,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_cmds == 0u64 || !wr_io_u32(out_cmds, processed) { return }
+    if out_del == 0u64 { return }
+    let _ = wr_io_u8(out_del, has_deleted)
+}
+
+priv fn get_channel_batch_snap(
+    state: Win32uFState,
+    channel: u32,
+) -> Option<(bool, WireSlots, u64, u64, u64, u64, Set<u32>)> {
+    let ch = state.channels.get_view(channel)?
+    let ss: Set<u32> = Set.new()
+    let sk = ch.shared_sections.keys_view()
+    for i in 0u64..sk.len() { let _ = ss.insert(sk[i]) }
+    let ws = clone_wire_slots(ch.wire_slots)
+    .Some((ch.has_wire_slots, move ws, ch.section_base, ch.section_size, ch.section_gen, ch.connection_id, move ss))
+}
+
+/// `NtDCompositionProcessChannelBatchBuffer` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_process_channel_batch_buffer(
+    mut state: Win32uFState,
+    channel: u32,
+    batch_buffer_size: u32,
+    out_cmds: u64,
+    out_del: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if channel == 0u32 {
+        write_batch_error_outputs(out_cmds, out_del, 0u32, 0u8)
+        return ST_ACCESS_DENIED
+    }
+    let .Some((has_slots_in, slots_in, sec_base, sec_size, sec_gen, _conn_id, shared_secs)) =
+        get_channel_batch_snap(state, channel)
+    else {
+        write_batch_error_outputs(out_cmds, out_del, 0u32, 0u8)
+        if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+        return ST_ACCESS_DENIED
+    }
+    let batch_len = batch_buffer_size.to_u64()
+    if batch_len > sec_size {
+        let hd: u8 = if batch_has_deleted_resources(state, channel) { 1u8 } else { 0u8 }
+        write_batch_error_outputs(out_cmds, out_del, 0u32, hd)
+        return ST_INVALID_PARAMETER
+    }
+    if out_del != 0u64 && wrap_sub_u64(out_del, out_cmds) < 4u64 {
+        return ST_INVALID_PARAMETER
+    }
+    let outputs_ok = out_cmds != 0u64 && out_del != 0u64
+        && valid_io(out_cmds, 4u64, true) && valid_io(out_del, 1u64, true)
+    if !Win32uFHost.section_gen_matches(sec_base, sec_gen) {
+        return ST_ACCESS_VIOLATION
+    }
+    let .Some(snapshot) = rd_io_bytes(sec_base, batch_len) else {
+        return ST_ACCESS_VIOLATION
+    }
+    let snap = snapshot.view_of()
+    let has_slots = has_slots_in
+    let slots = move slots_in
+    let exports: Vec<(u64, u64)> = []
+    let times: Vec<(u64, bool, i64)> = []
+    let released_shared: Vec<u32> = []
+    let undo: Vec<UndoOp> = []
+    let has_staged_captures = false
+    let offset: u64 = 0u64
+    let processed: u32 = 0u32
+    let status = ST_SUCCESS
+
+    while status == ST_SUCCESS && (batch_len - offset) >= 4u64 {
+        if processed >= 65536u32 {
+            status = ST_NO_MEMORY
+            break
+        }
+        processed = wrap_add_u32(processed, 1u32)
+        let cmd_id = le_u32(snap, offset)
+        let rem = batch_len - offset
+        match cmd_id {
+            2u32 | 3u32 => {
+                let is_open = cmd_id == CMD_OPEN_SHARED
+                let len: u64 = if is_open { 24u64 } else { 16u64 }
+                if rem < len { status = ST_INVALID_PARAMETER; break }
+                let handle = le_u32(snap, offset + 4u64)
+                let res_type = le_u32(snap, offset + len - 8u64)
+                let flag = le_u32(snap, offset + len - 4u64)
+                let source = le_u64(snap, offset + 8u64)
+                offset += len
+                if res_type == 0u32 || res_type > MAX_MIL_RESOURCE_TYPE {
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                if !is_open && flag == 0u32
+                    && res_type != MIL_RESOURCE_TYPE_VISUAL
+                    && res_type != MIL_RESOURCE_TYPE_INTERACTION
+                {
+                    status = ST_NOT_SUPPORTED
+                    break
+                }
+                if handle == 0u32 { status = ST_INVALID_PARAMETER; break }
+                if shared_secs.contains(handle) || batch_occupied(state, channel, handle) {
+                    status = ST_ACCESS_DENIED
+                    break
+                }
+                if !state.batch_channels.contains(channel)
+                    && state.batch_channels.len() >= MAX_TRACKED_CHANNELS
+                {
+                    status = ST_NO_MEMORY
+                    break
+                }
+                let over_cap = match state.batch_channels.get_view(channel) {
+                    .Some(c) => {
+                        ((is_open || flag != 0u32) && c.bindings.len() >= MAX_VISUALS_PER_CHANNEL)
+                            || (res_type == MIL_RESOURCE_TYPE_VISUAL && (!is_open || flag != 0u32) && c.visuals.len() >= MAX_VISUALS_PER_CHANNEL)
+                            || (res_type == MIL_RESOURCE_TYPE_INTERACTION && !is_open && flag == 0u32 && c.interactions.len() >= MAX_INTERACTIONS_PER_CHANNEL)
+                    }
+                    .None => false
+                }
+                if over_cap { status = ST_NO_MEMORY; break }
+                if is_open || flag != 0u32 {
+                    let b_res: Result<SharedBinding, i32> = if is_open {
+                        let writer = flag != 0u32
+                        match Win32uFHost.open_shared_resource(source, res_type, writer) {
+                            .ErrStatus(st) => .Err(st)
+                            .Ok { obj_id, resource_type: rt, source_access, has_trigger } => {
+                                if rt != res_type {
+                                    Win32uFHost.release_shared_resource_obj(obj_id)
+                                    .Err(ST_INVALID_PARAMETER)
+                                } else {
+                                    match Win32uFHost.claim_shared_resource(obj_id, writer) {
+                                        .Some(prev_r) => .Ok(SharedBinding {
+                                            obj_id, resource_type: rt, writer, source_access,
+                                            triggered: false, previous_reader: prev_r, held: true, has_trigger,
+                                        })
+                                        .None => {
+                                            Win32uFHost.release_shared_resource_obj(obj_id)
+                                            .Err(ST_ACCESS_DENIED)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match Win32uFHost.create_shared_resource(res_type) {
+                            .Ok((obj_id, has_trigger)) => .Ok(SharedBinding {
+                                obj_id, resource_type: res_type, writer: true, source_access: 3u32,
+                                triggered: false, previous_reader: 0u32, held: true, has_trigger,
+                            })
+                            .Err(st) => .Err(st)
+                        }
+                    }
+                    let binding = match b_res {
+                        .Ok(b) => b
+                        .Err(code) => { status = code; break }
+                    }
+                    let ch = state.batch_channels.remove(channel) ?? empty_channel_resources()
+                    ch.bindings.insert(handle, binding)
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.RemoveBinding(channel, handle))
+                }
+                let has_wire = false
+                let wire = WireResource {}
+                if has_slots {
+                    let (ns, wopt) = wire_slots_insert(move slots, handle)
+                    slots = move ns
+                    if wopt is .Some(wr) {
+                        has_wire = true
+                        wire = wr
+                    } else {
+                        has_slots = false
+                    }
+                }
+                if res_type == MIL_RESOURCE_TYPE_VISUAL && (!is_open || flag != 0u32) {
+                    let ch = state.batch_channels.remove(channel) ?? empty_channel_resources()
+                    ch.visuals.insert(handle, VisualNode {
+                        parent: .None, children: [], has_deleted_tag: false, deleted_tag: 0u64,
+                    })
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.RemoveVisual(channel, handle))
+                } else if res_type == MIL_RESOURCE_TYPE_INTERACTION && !is_open && flag == 0u32 {
+                    let ch = state.batch_channels.remove(channel) ?? empty_channel_resources()
+                    ch.interactions.insert(handle, InteractionNode {
+                        has_wire, wire, has_deleted_tag: false, deleted_tag: 0u64,
+                        pending_pointers: [], pending_manipulations: [],
+                        staged_pointers: [], staged_manipulations: [],
+                    })
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.RemoveInteraction(channel, handle))
+                }
+            }
+            7u32 => {
+                if rem < 24u64 { status = ST_INVALID_PARAMETER; break }
+                let handle = le_u32(snap, offset + 4u64)
+                let cap_type = le_u32(snap, offset + 8u64)
+                let ptr_id = le_u32(snap, offset + 12u64)
+                let ts = le_u64(snap, offset + 16u64)
+                offset += 24u64
+                if !capture_owns_pointer(state, channel, ptr_id) {
+                    status = ST_ACCESS_DENIED
+                    break
+                }
+                if handle == 0u32 || !batch_has_interaction(state, channel, handle) {
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                let .Some(ch) = state.batch_channels.remove(channel) else { status = ST_INVALID_PARAMETER; break }
+                let .Some(node) = ch.interactions.remove(handle) else {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                let nn = node
+                if cap_type == 0u32 {
+                    if sat_add_u64(nn.pending_pointers.len(), nn.staged_pointers.len()) >= MAX_PENDING_CAPTURES_PER_INTERACTION {
+                        ch.interactions.insert(handle, move nn)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    nn.staged_pointers.push(ptr_id)
+                    undo.push(.PopStagedPointer(channel, handle))
+                } else if cap_type == 1u32 {
+                    if sat_add_u64(nn.pending_manipulations.len(), nn.staged_manipulations.len()) >= MAX_PENDING_CAPTURES_PER_INTERACTION {
+                        ch.interactions.insert(handle, move nn)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    nn.staged_manipulations.push((ptr_id, ts))
+                    undo.push(.PopStagedManipulation(channel, handle))
+                } else {
+                    ch.interactions.insert(handle, move nn)
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                ch.interactions.insert(handle, move nn)
+                state.batch_channels.insert(channel, move ch)
+                has_staged_captures = true
+            }
+            9u32 => {
+                if rem < 16u64 { status = ST_INVALID_PARAMETER; break }
+                let id = le_u32(snap, offset + 4u64)
+                let b_opt: Option<SharedBinding> = match state.batch_channels.get_view(channel) {
+                    .Some(c) => c.bindings.lookup(id)
+                    .None => .None
+                }
+                let .Some(b) = b_opt else {
+                    status = if batch_occupied(state, channel, id) || shared_secs.contains(id) {
+                        ST_NOT_SUPPORTED
+                    } else {
+                        ST_ACCESS_DENIED
+                    }
+                    break
+                }
+                let dest = sec_base + offset + 8u64
+                if ranges_overlap(out_cmds, 4u64, dest, 8u64) || wrap_sub_u64(out_del, dest) < 8u64 {
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                if exports.len() >= MAX_VISUALS_PER_CHANNEL {
+                    status = ST_NO_MEMORY
+                    break
+                }
+                match Win32uFHost.export_shared_resource(b.obj_id, b.source_access) {
+                    .Ok(h) => exports.push((offset + 8u64, h))
+                    .Err(code) => { status = code; break }
+                }
+                offset += 16u64
+            }
+            15u32 => {
+                if rem < 16u64 { status = ST_INVALID_PARAMETER; break }
+                let id = le_u32(snap, offset + 4u64)
+                let prop = le_u32(snap, offset + 8u64)
+                let len = le_u32(snap, offset + 12u64).to_u64()
+                if len > (rem - 16u64) { status = ST_INVALID_PARAMETER; break }
+                let .Some(ch) = state.batch_channels.remove(channel) else { status = ST_NOT_SUPPORTED; break }
+                let .Some(b) = ch.bindings.lookup(id) else {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_NOT_SUPPORTED
+                    break
+                }
+                if !b.writer || prop != 0u32 {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                if !b.has_trigger {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_NOT_SUPPORTED
+                    break
+                }
+                if b.triggered {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_ACCESS_DENIED
+                    break
+                }
+                let has_t = false
+                let t_val: i64 = 0i64
+                if len == 8u64 {
+                    has_t = true
+                    t_val = le_u64(snap, offset + 16u64).cast_signed()
+                } else if len != 0u64 {
+                    state.batch_channels.insert(channel, move ch)
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                let nb = b
+                nb.triggered = true
+                ch.bindings.insert(id, nb)
+                state.batch_channels.insert(channel, move ch)
+                undo.push(.ResetTrigger(channel, id))
+                times.push((b.obj_id, has_t, t_val))
+                offset += 16u64 + len
+            }
+            4u32 => {
+                if rem < 8u64 { status = ST_INVALID_PARAMETER; break }
+                let handle = le_u32(snap, offset + 4u64)
+                offset += 8u64
+                if handle == 0u32 { status = ST_ACCESS_DENIED; break }
+                let was_bound = false
+                if state.batch_channels.remove(channel) is .Some(ch) {
+                    if ch.bindings.remove(handle) is .Some(b_in) {
+                        was_bound = true
+                        let b = b_in
+                        if b.held {
+                            Win32uFHost.release_shared_resource_lease(b.obj_id, b.writer, false, b.previous_reader)
+                            b.held = false
+                        }
+                        undo.push(.RestoreBinding(channel, handle, b))
+                    }
+                    state.batch_channels.insert(channel, move ch)
+                }
+                if batch_has_visual(state, channel, handle) {
+                    remove_visual_undo(mut state, channel, handle, mut undo)
+                } else if batch_has_interaction(state, channel, handle) {
+                    remove_interaction_undo(mut state, channel, handle, mut undo)
+                } else if was_bound || shared_secs.remove(handle) {
+                    if !was_bound { released_shared.push(handle) }
+                    if state.batch_channels.remove(channel) is .Some(ch) {
+                        if ch.shared_section_tags.remove(handle) is .Some(tag) {
+                            ch.deleted_tags.push(tag)
+                            ch.reserved_deleted_slots = sat_sub_u64(ch.reserved_deleted_slots, 1u64)
+                            undo.push(.RestoreSharedSectionTag(channel, handle, tag))
+                            undo.push(.PopDeletedTag(channel))
+                        }
+                        state.batch_channels.insert(channel, move ch)
+                    }
+                } else {
+                    status = ST_ACCESS_DENIED
+                    break
+                }
+                if has_slots { slots = wire_slots_release(move slots, handle) }
+            }
+            19u32 => {
+                if rem < 16u64 { status = ST_INVALID_PARAMETER; break }
+                let handle = le_u32(snap, offset + 4u64)
+                let tag = le_u64(snap, offset + 8u64)
+                offset += 16u64
+                if handle == 0u32 { status = ST_ACCESS_DENIED; break }
+                if batch_has_visual(state, channel, handle) {
+                    let .Some(ch) = state.batch_channels.remove(channel) else { status = ST_ACCESS_DENIED; break }
+                    let .Some(v) = ch.visuals.remove(handle) else {
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_ACCESS_DENIED
+                        break
+                    }
+                    if v.has_deleted_tag {
+                        ch.visuals.insert(handle, move v)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_ACCESS_DENIED
+                        break
+                    }
+                    if tag == 0u64 {
+                        ch.visuals.insert(handle, move v)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_INVALID_PARAMETER
+                        break
+                    }
+                    if sat_add_u64(ch.deleted_tags.len(), ch.reserved_deleted_slots) >= MAX_DELETED_NOTIFS_PER_CHANNEL {
+                        ch.visuals.insert(handle, move v)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    let vn = v
+                    vn.has_deleted_tag = true
+                    vn.deleted_tag = tag
+                    ch.visuals.insert(handle, move vn)
+                    ch.reserved_deleted_slots += 1u64
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.ClearVisualTag(channel, handle))
+                } else if batch_has_interaction(state, channel, handle) {
+                    let .Some(ch) = state.batch_channels.remove(channel) else { status = ST_ACCESS_DENIED; break }
+                    let .Some(n) = ch.interactions.remove(handle) else {
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_ACCESS_DENIED
+                        break
+                    }
+                    if n.has_deleted_tag {
+                        ch.interactions.insert(handle, move n)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_ACCESS_DENIED
+                        break
+                    }
+                    if tag == 0u64 {
+                        ch.interactions.insert(handle, move n)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_INVALID_PARAMETER
+                        break
+                    }
+                    if sat_add_u64(ch.deleted_tags.len(), ch.reserved_deleted_slots) >= MAX_DELETED_NOTIFS_PER_CHANNEL {
+                        ch.interactions.insert(handle, move n)
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    let nn = n
+                    nn.has_deleted_tag = true
+                    nn.deleted_tag = tag
+                    ch.interactions.insert(handle, move nn)
+                    ch.reserved_deleted_slots += 1u64
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.ClearInteractionTag(channel, handle))
+                } else if shared_secs.contains(handle) || batch_occupied(state, channel, handle) {
+                    let already = match state.batch_channels.get_view(channel) {
+                        .Some(c) => c.shared_section_tags.contains(handle)
+                        .None => false
+                    }
+                    if already { status = ST_ACCESS_DENIED; break }
+                    if tag == 0u64 { status = ST_INVALID_PARAMETER; break }
+                    if !state.batch_channels.contains(channel) && state.batch_channels.len() >= MAX_TRACKED_CHANNELS {
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    let ch = state.batch_channels.remove(channel) ?? empty_channel_resources()
+                    if sat_add_u64(ch.deleted_tags.len(), ch.reserved_deleted_slots) >= MAX_DELETED_NOTIFS_PER_CHANNEL {
+                        state.batch_channels.insert(channel, move ch)
+                        status = ST_NO_MEMORY
+                        break
+                    }
+                    ch.reserved_deleted_slots += 1u64
+                    ch.shared_section_tags.insert(handle, tag)
+                    state.batch_channels.insert(channel, move ch)
+                    undo.push(.ClearSharedSectionTag(channel, handle))
+                } else {
+                    status = ST_ACCESS_DENIED
+                    break
+                }
+            }
+            20u32 => {
+                if rem < 20u64 { status = ST_INVALID_PARAMETER; break }
+                let parent = le_u32(snap, offset + 4u64)
+                let child = le_u32(snap, offset + 8u64)
+                let above = le_u32(snap, offset + 12u64) != 0u32
+                let ref_v = le_u32(snap, offset + 16u64)
+                offset += 20u64
+                if parent == 0u32 { status = ST_ACCESS_DENIED; break }
+                if !batch_has_visual(state, channel, parent) {
+                    status = if shared_secs.contains(parent) || batch_occupied(state, channel, parent) {
+                        ST_INVALID_PARAMETER
+                    } else {
+                        ST_ACCESS_DENIED
+                    }
+                    break
+                }
+                if child == 0u32 || !batch_has_visual(state, channel, child) {
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                if ref_v != 0u32 && !batch_has_visual(state, channel, ref_v) {
+                    status = ST_INVALID_PARAMETER
+                    break
+                }
+                let rv_opt: Option<u32> = if ref_v != 0u32 { .Some(ref_v) } else { .None }
+                let r = add_local_child_undo(mut state, channel, parent, child, above, rv_opt, mut undo)
+                if r != ST_SUCCESS { status = r; break }
+            }
+            23u32 => {
+                if rem < 12u64 { status = ST_INVALID_PARAMETER; break }
+                let parent = le_u32(snap, offset + 4u64)
+                let child = le_u32(snap, offset + 8u64)
+                offset += 12u64
+                if parent == 0u32 { status = ST_ACCESS_DENIED; break }
+                if !batch_has_visual(state, channel, parent) {
+                    status = if shared_secs.contains(parent) || batch_occupied(state, channel, parent) {
+                        ST_INVALID_PARAMETER
+                    } else {
+                        ST_ACCESS_DENIED
+                    }
+                    break
+                }
+                if child == 0u32 {
+                    remove_all_children_undo(mut state, channel, parent, mut undo)
+                } else if !batch_has_visual(state, channel, child) {
+                    status = ST_INVALID_PARAMETER
+                    break
+                } else {
+                    let r = remove_local_child_undo(mut state, channel, parent, child, mut undo)
+                    if r != ST_SUCCESS { status = r; break }
+                }
+            }
+            id if id <= MAX_BATCH_CMD_ID => { status = ST_NOT_SUPPORTED; break }
+            _ => { status = ST_INVALID_PARAMETER; break }
+        }
+    }
+
+    if status == ST_SUCCESS && offset < batch_len {
+        status = ST_INVALID_PARAMETER
+    }
+
+    if !outputs_ok {
+        batch_rollback(mut state, mut undo)
+        let hd: u8 = if batch_has_deleted_resources(state, channel) { 1u8 } else { 0u8 }
+        for i in 0u64..exports.len() { Win32uFHost.close_kernel_handle(exports[i].1) }
+        if status < 0i32 {
+            write_batch_error_outputs(out_cmds, out_del, processed, hd)
+            return status
+        }
+        return ST_ACCESS_VIOLATION
+    }
+
+    let hd: u8 = if batch_has_deleted_resources(state, channel) { 1u8 } else { 0u8 }
+    let pub_ok = Win32uFHost.section_gen_matches(sec_base, sec_gen)
+        && valid_io(out_cmds, 4u64, true)
+        && valid_io(out_del, 1u64, true)
+    if pub_ok {
+        for i in 0u64..exports.len() {
+            let (off, h) = exports[i]
+            if !wr_io_u64(sec_base + off, h) {
+                pub_ok = false
+                break
+            }
+        }
+    }
+    if !pub_ok || !wr_io_u32(out_cmds, processed) || !wr_io_u8(out_del, hd) {
+        batch_rollback(mut state, mut undo)
+        for i in 0u64..exports.len() { Win32uFHost.close_kernel_handle(exports[i].1) }
+        return ST_ACCESS_VIOLATION
+    }
+    // Release shared-resource objects for bindings that were committed-released (not rolled back).
+    for i in 0u64..undo.len() {
+        if undo.get_view(i) is .Some(.RestoreBinding(_, _, b)) {
+            Win32uFHost.release_shared_resource_obj(b.obj_id)
+        }
+    }
+    set_channel_wire_slots(mut state, channel, has_slots, move slots)
+    if has_staged_captures { commit_staged_captures(mut state, channel) }
+    for i in 0u64..times.len() {
+        let (oid, ht, tv) = times[i]
+        Win32uFHost.set_shared_trigger_time(oid, ht, tv)
+    }
+    for i in 0u64..released_shared.len() {
+        unbind_channel_shared_section(mut state, channel, released_shared[i])
+    }
+    status
+}
+
+priv fn channel_has_shared_section(state: Win32uFState, channel: u32, id: u32) -> bool {
+    match state.channels.get_view(channel) {
+        .Some(c) => c.shared_sections.contains(id)
+        .None => false
+    }
+}
+
+priv fn channel_conn_id(state: Win32uFState, channel: u32) -> Option<u64> {
+    let ch = state.channels.get_view(channel)?
+    .Some(ch.connection_id)
+}
+
+/// `NtDCompositionAddCrossDeviceVisualChild` (7 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_add_cross_device_visual_child(
+    mut state: Win32uFState,
+    parent_ch: u32,
+    parent_vis: u32,
+    child_ch: u32,
+    child_vis: u32,
+    insert_above: i32,
+    ref_ch: u32,
+    ref_vis: u32,
+) -> i32 {
+    let cross_ref = ref_ch != 0u32 && ref_ch != parent_ch
+    let cross_child = child_ch != parent_ch
+    let has_exp_conn = false
+    let exp_conn: u64 = 0u64
+    let has_ref_sys = false
+    let ref_sys: u32 = 0u32
+    if cross_ref {
+        let .Some(rc) = channel_conn_id(state, ref_ch) else { return ST_ACCESS_DENIED }
+        has_exp_conn = true
+        exp_conn = rc
+        if ref_vis == 0u32 { return ST_ACCESS_DENIED }
+        match batch_visual_parent(state, ref_ch, ref_vis) {
+            .Some(.CrossHost(sid)) => { has_ref_sys = true; ref_sys = sid }
+            .Some(_) => { return ST_INVALID_PARAMETER }
+            .None => {
+                if channel_has_shared_section(state, ref_ch, ref_vis) || batch_occupied(state, ref_ch, ref_vis) {
+                    return ST_INVALID_PARAMETER
+                }
+                return ST_ACCESS_DENIED
+            }
+        }
+    }
+    if cross_child {
+        if child_ch == 0u32 { return ST_ACCESS_DENIED }
+        let .Some(cc) = channel_conn_id(state, child_ch) else { return ST_ACCESS_DENIED }
+        if has_exp_conn && cc != exp_conn { return ST_INVALID_PARAMETER }
+        has_exp_conn = true
+        exp_conn = cc
+        if child_vis == 0u32 { return ST_ACCESS_DENIED }
+        match batch_visual_parent(state, child_ch, child_vis) {
+            .Some(.None) => {}
+            .Some(_) => { return ST_INVALID_PARAMETER }
+            .None => {
+                if channel_has_shared_section(state, child_ch, child_vis) || batch_occupied(state, child_ch, child_vis) {
+                    return ST_INVALID_PARAMETER
+                }
+                return ST_ACCESS_DENIED
+            }
+        }
+    }
+    if parent_ch == 0u32 { return ST_ACCESS_DENIED }
+    let .Some(pc) = channel_conn_id(state, parent_ch) else { return ST_ACCESS_DENIED }
+    if has_exp_conn && pc != exp_conn { return ST_INVALID_PARAMETER }
+    let local_ref = if cross_ref { 0u32 } else { ref_vis }
+    if parent_vis == 0u32 { return ST_ACCESS_DENIED }
+    if !batch_has_visual(state, parent_ch, parent_vis) {
+        if channel_has_shared_section(state, parent_ch, parent_vis) || batch_occupied(state, parent_ch, parent_vis) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_ACCESS_DENIED
+    }
+    let resolved_ref: Option<ChildRef> = if cross_ref {
+        if !has_ref_sys { return ST_INVALID_PARAMETER }
+        .Some(.Cross(ref_sys))
+    } else if local_ref != 0u32 {
+        if !batch_has_visual(state, parent_ch, local_ref) { return ST_INVALID_PARAMETER }
+        .Some(.Local(local_ref))
+    } else {
+        .None
+    }
+    if cross_child {
+        if batch_would_create_cycle(state, parent_ch, parent_vis, child_ch, child_vis) {
+            return ST_INVALID_PARAMETER
+        }
+        if state.cross_links.len() >= MAX_CROSS_LINKS { return ST_NO_MEMORY }
+        let idx: u64 = 0u64
+        let chk = match state.batch_channels.get_view(parent_ch) {
+            .Some(ch) => match ch.visuals.get_view(parent_vis) {
+                .Some(pv) => {
+                    if pv.children.len() >= MAX_CHILDREN_PER_VISUAL { ST_NO_MEMORY }
+                    else {
+                        match compute_child_insert_index(pv.children.view_of(), insert_above != WIN_FALSE, resolved_ref) {
+                            .Some(pos) => { idx = pos; ST_SUCCESS }
+                            .None => ST_INVALID_PARAMETER
+                        }
+                    }
+                }
+                .None => ST_ACCESS_DENIED
+            }
+            .None => ST_ACCESS_DENIED
+        }
+        if chk != ST_SUCCESS { return chk }
+        let .Some(sys_id) = batch_alloc_sys_visual_id(mut state) else { return ST_NO_MEMORY }
+        state.cross_links.insert(sys_id, CrossChannelLink {
+            connection_id: pc
+            parent_channel: parent_ch
+            parent_visual: parent_vis
+            child_channel: child_ch
+            child_visual: child_vis
+        })
+        batch_insert_child(mut state, parent_ch, parent_vis, idx, .Cross(sys_id))
+        let _ = batch_set_visual_parent(mut state, child_ch, child_vis, .CrossHost(sys_id))
+        ST_SUCCESS
+    } else {
+        if child_vis == 0u32 || !batch_has_visual(state, parent_ch, child_vis) {
+            return ST_INVALID_PARAMETER
+        }
+        let .Some(cp) = batch_visual_parent(state, parent_ch, child_vis) else { return ST_INVALID_PARAMETER }
+        if !(cp is .None) { return ST_INVALID_PARAMETER }
+        if batch_would_create_cycle(state, parent_ch, parent_vis, parent_ch, child_vis) {
+            return ST_INVALID_PARAMETER
+        }
+        let idx: u64 = 0u64
+        let chk = match state.batch_channels.get_view(parent_ch) {
+            .Some(ch) => match ch.visuals.get_view(parent_vis) {
+                .Some(pv) => {
+                    if pv.children.len() >= MAX_CHILDREN_PER_VISUAL { ST_NO_MEMORY }
+                    else {
+                        match compute_child_insert_index(pv.children.view_of(), insert_above != WIN_FALSE, resolved_ref) {
+                            .Some(pos) => { idx = pos; ST_SUCCESS }
+                            .None => ST_INVALID_PARAMETER
+                        }
+                    }
+                }
+                .None => ST_ACCESS_DENIED
+            }
+            .None => ST_ACCESS_DENIED
+        }
+        if chk != ST_SUCCESS { return chk }
+        batch_insert_child(mut state, parent_ch, parent_vis, idx, .Local(child_vis))
+        let _ = batch_set_visual_parent(mut state, parent_ch, child_vis, .Local(parent_vis))
+        ST_SUCCESS
+    }
+}
+
+/// `NtDCompositionRemoveCrossDeviceVisualChild` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_remove_cross_device_visual_child(
+    mut state: Win32uFState,
+    parent_ch: u32,
+    parent_vis: u32,
+    child_ch: u32,
+    child_vis: u32,
+) -> i32 {
+    let cross_child = child_ch != parent_ch
+    let has_exp_conn = false
+    let exp_conn: u64 = 0u64
+    let child_sys: u32 = 0u32
+    if cross_child {
+        if child_ch == 0u32 { return ST_ACCESS_DENIED }
+        let .Some(cc) = channel_conn_id(state, child_ch) else { return ST_ACCESS_DENIED }
+        has_exp_conn = true
+        exp_conn = cc
+        if child_vis == 0u32 { return ST_ACCESS_DENIED }
+        match batch_visual_parent(state, child_ch, child_vis) {
+            .Some(.CrossHost(sid)) => { child_sys = sid }
+            .Some(_) => { return ST_INVALID_PARAMETER }
+            .None => {
+                if channel_has_shared_section(state, child_ch, child_vis) || batch_occupied(state, child_ch, child_vis) {
+                    return ST_INVALID_PARAMETER
+                }
+                return ST_ACCESS_DENIED
+            }
+        }
+    }
+    if parent_ch == 0u32 { return ST_ACCESS_DENIED }
+    let .Some(pc) = channel_conn_id(state, parent_ch) else { return ST_ACCESS_DENIED }
+    if has_exp_conn && pc != exp_conn { return ST_INVALID_PARAMETER }
+    if parent_vis == 0u32 { return ST_ACCESS_DENIED }
+    if !batch_has_visual(state, parent_ch, parent_vis) {
+        if channel_has_shared_section(state, parent_ch, parent_vis) || batch_occupied(state, parent_ch, parent_vis) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_ACCESS_DENIED
+    }
+    if cross_child {
+        let .Some(link) = state.cross_links.lookup(child_sys) else { return ST_INVALID_PARAMETER }
+        if link.connection_id != pc
+            || link.parent_channel != parent_ch
+            || link.parent_visual != parent_vis
+            || link.child_channel != child_ch
+            || link.child_visual != child_vis
+        {
+            return ST_INVALID_PARAMETER
+        }
+        if batch_remove_child_matching(mut state, parent_ch, parent_vis, .Cross(child_sys)).is_none() {
+            return ST_INVALID_PARAMETER
+        }
+        let _ = state.cross_links.remove(child_sys)
+        if batch_visual_parent(state, child_ch, child_vis) is .Some(.CrossHost(ps)) {
+            if ps == child_sys {
+                let _ = batch_set_visual_parent(mut state, child_ch, child_vis, .None)
+            }
+        }
+        ST_SUCCESS
+    } else {
+        if child_vis == 0u32 { return ST_INVALID_PARAMETER }
+        let ok_par = match batch_visual_parent(state, parent_ch, child_vis) {
+            .Some(.Local(p)) => p == parent_vis
+            _ => false
+        }
+        if !ok_par { return ST_INVALID_PARAMETER }
+        if batch_remove_child_matching(mut state, parent_ch, parent_vis, .Local(child_vis)).is_none() {
+            return ST_INVALID_PARAMETER
+        }
+        let _ = batch_set_visual_parent(mut state, parent_ch, child_vis, .None)
+        ST_SUCCESS
+    }
+}

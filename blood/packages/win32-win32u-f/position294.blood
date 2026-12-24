@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/position294.rs.
+
+/// Shell window Z-order and asynchronous positioning syscalls (`position294.rs`,
+/// 2 exports: `NtUserRaiseLowerShellWindow` and `NtUserShellSetWindowPos`).
+namespace win32_win32u_f
+
+priv const SSWPS_NORMAL: u32 = 0u32
+priv const SSWPS_MAXIMIZE: u32 = 1u32
+priv const SSWPS_MINIMIZE: u32 = 2u32
+priv const SSWPS_ARRANGED: u32 = 3u32
+
+priv const SSWPO_NOACTIVATE: u32 = 0x01u32
+priv const SSWPO_NOZORDER: u32 = 0x02u32
+priv const SSWPO_MIGRATE_MONITOR: u32 = 0x04u32
+priv const SSWPO_SET_RESTORE_RECT: u32 = 0x08u32
+priv const SSWPO_ACTIVATE: u32 = 0x10u32
+priv const SSWPO_NO_NOTIFY: u32 = 0x20u32
+priv const SSWPO_VALID_MASK: u32 = 0x3Fu32
+
+priv fn is_top_level_snap(w: WindowSnap) -> bool {
+    !w.destroying
+        && !w.message_only
+        && (w.style & WS_CHILD) == 0u32
+        && (w.parent == 0u64 || w.parent == DESKTOP_HWND)
+}
+
+priv fn is_arranged_snap(w: WindowSnap) -> bool {
+    !w.destroying && !w.minimized && !w.maximized && w.has_arranged && w.arranged == w.rect
+}
+
+priv fn live_same_snap(hwnd: u64, gen: u64) -> Option<WindowSnap> needs { Win32uFHost } {
+    if hwnd == 0u64 { return .None }
+    let w = Win32uFHost.window_snap(hwnd)?
+    if w.gen == gen { .Some(w) } else { .None }
+}
+
+priv fn grant_is_live(caller_tid: u32, desk_gen: u64, shell_hwnd: u64, shell_gen: u64) -> bool needs { Win32uFHost } {
+    let cur_shell = Win32uFHost.get_shell_window()
+    if cur_shell == 0u64 || cur_shell != shell_hwnd { return false }
+    let .Some(sw) = live_same_snap(shell_hwnd, shell_gen) else { return false }
+    if sw.destroying { return false }
+    match Win32uFHost.iam_access(caller_tid) {
+        .Some(iam) => iam.desktop_gen == desk_gen
+        .None => false
+    }
+}
+
+priv fn live_eligible_pos_target(job: QueuedShellPos) -> Option<WindowSnap> needs { Win32uFHost } {
+    if !grant_is_live(job.caller_tid, job.desktop_gen, job.shell_hwnd, job.shell_gen) {
+        return .None
+    }
+    let cur = live_same_snap(job.target_hwnd, job.target_gen)?
+    if cur.hwnd == 0u64 || cur.hwnd == DESKTOP_HWND || cur.tid != Win32uFHost.current_tid() {
+        return .None
+    }
+    if !Win32uFHost.job_allows_session_handle(cur.hwnd) || !is_top_level_snap(cur) {
+        return .None
+    }
+    if Win32uFHost.is_hung_app_window(cur.hwnd) || Win32uFHost.hung_window_from_ghost(cur.hwnd) != 0u64 {
+        return .None
+    }
+    .Some(cur)
+}
+
+priv fn activate_pos_target_if_allowed(job: QueuedShellPos) needs { Win32uFHost } {
+    let .Some(cur) = live_eligible_pos_target(job) else { return }
+    if !cur.visible || !cur.enabled || cur.minimized || Win32uFHost.foreground_locked() {
+        return
+    }
+    let _ = Win32uFHost.set_foreground_window(cur.hwnd)
+}
+
+priv fn live_eligible_anchor(target: WindowSnap, after_hwnd: u64, after_gen: u64) -> Option<u64> needs { Win32uFHost } {
+    let aw = live_same_snap(after_hwnd, after_gen)?
+    if aw.hwnd == 0u64 || aw.hwnd == DESKTOP_HWND || aw.hwnd == target.hwnd
+        || !Win32uFHost.job_allows_session_handle(aw.hwnd)
+    {
+        return .None
+    }
+    if !is_top_level_snap(target) || !is_top_level_snap(aw) { return .None }
+    if aw.window_band == target.window_band && aw.topmost == target.topmost {
+        .Some(aw.hwnd)
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_zorder_pos(
+    target: WindowSnap,
+    job: QueuedShellPos,
+    no_zorder: bool,
+    force_fg: bool,
+    no_act: bool,
+) -> (bool, u64) needs { Win32uFHost } {
+    if no_zorder { return (false, HWND_TOP) }
+    if job.has_after {
+        match live_eligible_anchor(target, job.after_hwnd, job.after_gen) {
+            .Some(ah) => { return (true, ah) }
+            .None => { return (false, HWND_TOP) }
+        }
+    }
+    if force_fg || !no_act { (true, HWND_TOP) } else { (false, HWND_TOP) }
+}
+
+priv fn monitor_work_for_rect(rc: Rect, flags: u32) -> Option<(u64, Rect)> needs { Win32uFHost } {
+    let hmon = Win32uFHost.monitor_from_rect(rc, flags)
+    if hmon == 0u64 { return .None }
+    let (_, work) = Win32uFHost.monitor_info(hmon)?
+    .Some((hmon, work))
+}
+
+priv fn is_snap_rect_in_work_area(rc: Rect, work: Rect) -> bool {
+    if checked_rect_size(rc).is_none() || checked_rect_size(work).is_none() { return false }
+    if rc.left < work.left || rc.top < work.top || rc.right > work.right || rc.bottom > work.bottom {
+        return false
+    }
+    let overlap: u32 = 0u32
+    if rc.left == work.left { overlap = overlap | 1u32 }
+    if rc.top == work.top { overlap = overlap | 2u32 }
+    if rc.right == work.right { overlap = overlap | 4u32 }
+    if rc.bottom == work.bottom { overlap = overlap | 8u32 }
+    (overlap & 3u32) == 3u32 || (overlap & 9u32) == 9u32
+        || (overlap & 6u32) == 6u32 || (overlap & 12u32) == 12u32
+}
+
+priv fn read_pos_guest_rect(ptr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if ptr <= 0xFFFFu64 || checked_add64(ptr, 16u64).is_none() { return .None }
+    if !valid_guest(ptr, 16u64, false) || !valid_io(ptr, 16u64, false) { return .None }
+    let raw = rd_io_bytes(ptr, 16u64)?
+    let b = raw.view_of()
+    .Some(Rect.new(le_i32(b, 0u64), le_i32(b, 4u64), le_i32(b, 8u64), le_i32(b, 12u64)))
+}
+
+priv fn run_queued_raise_shell(job: QueuedRaiseShell) needs { Win32uFHost } {
+    let .Some(cur) = live_same_snap(job.hwnd, job.win_gen) else { return }
+    if !cur.destroying && Win32uFHost.get_shell_window() == job.hwnd {
+        Win32uFHost.set_active_window(job.hwnd, false)
+    }
+}
+
+/// `NtUserRaiseLowerShellWindow` (2 args) -> `BOOL`.
+priv fn fn_nt_user_raise_lower_shell_window(
+    mut state: Win32uFState,
+    hwnd: u64,
+    f_raise: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if hwnd == DESKTOP_HWND { return WIN_FALSE }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.message_only { return WIN_FALSE }
+    let shell = Win32uFHost.get_shell_window()
+    if shell == 0u64 { return fail_bool(ERR_ACCESS_DENIED) }
+    if hwnd != shell { return fail_bool(ERR_INVALID_PARAMETER) }
+    let swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    if f_raise != WIN_FALSE {
+        if w.tid == Win32uFHost.current_tid() {
+            Win32uFHost.set_active_window(hwnd, false)
+        } else {
+            let .Some(wid) = push_work(mut state, .RaiseShell(QueuedRaiseShell { hwnd, win_gen: w.gen })) else {
+                return WIN_FALSE
+            }
+            if !Win32uFHost.post_thread_work(w.tid, wid) {
+                let _ = state.queued_work.remove(wid)
+                return WIN_FALSE
+            }
+        }
+        let .Some(cur) = live_same_snap(hwnd, w.gen) else { return WIN_FALSE }
+        if cur.destroying || Win32uFHost.get_shell_window() != hwnd { return WIN_FALSE }
+        Win32uFHost.set_window_pos(hwnd, HWND_TOP, 0i32, 0i32, 0i32, 0i32, swp_flags, false)
+    } else {
+        Win32uFHost.set_window_pos(hwnd, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, swp_flags, false)
+    }
+}
+
+/// `NtUserShellSetWindowPos` (6 args) -> `BOOL`.
+priv fn fn_nt_user_shell_set_window_pos(
+    mut state: Win32uFState,
+    hwnd: u64,
+    insert_after: u64,
+    rect_va: u64,
+    st_in: u32,
+    options: u32,
+    _request_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let tid = Win32uFHost.current_tid()
+    let shell_hwnd = Win32uFHost.get_shell_window()
+    let shell_opt: Option<WindowSnap> = if shell_hwnd != 0u64 { Win32uFHost.window_snap(shell_hwnd) } else { .None }
+    let iam_opt = Win32uFHost.iam_access(tid)
+    let .Some(shell_w) = shell_opt else { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(iam) = iam_opt else { return fail_bool(ERR_ACCESS_DENIED) }
+    if shell_w.destroying { return fail_bool(ERR_ACCESS_DENIED) }
+    let desk_gen = iam.desktop_gen
+    if (options & (0xFFFF_FFFFu32 ^ SSWPO_VALID_MASK)) != 0u32 || st_in > SSWPS_ARRANGED {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let aw = Win32uFHost.awareness_from_ctx(Win32uFHost.get_thread_dpi_ctx())
+    if aw != DPI_AWARENESS_PER_MONITOR_AWARE { return fail_bool(ERR_ACCESS_DENIED) }
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !is_top_level_snap(w) || w.tid == tid { return fail_bool(ERR_INVALID_PARAMETER) }
+    let has_after = false
+    let after_gen: u64 = 0u64
+    if insert_after != 0u64 {
+        if insert_after == DESKTOP_HWND || insert_after == hwnd
+            || !Win32uFHost.job_allows_session_handle(insert_after)
+        {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let .Some(aw_snap) = Win32uFHost.window_snap(insert_after) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if !is_top_level_snap(aw_snap) { return fail_bool(ERR_INVALID_PARAMETER) }
+        if w.window_band != aw_snap.window_band { return fail_bool(ERR_ACCESS_DENIED) }
+        if w.topmost != aw_snap.topmost { return fail_bool(ERR_INVALID_PARAMETER) }
+        has_after = true
+        after_gen = aw_snap.gen
+    }
+    if Win32uFHost.is_hung_app_window(hwnd) || Win32uFHost.hung_window_from_ghost(hwnd) != 0u64 {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if (options & SSWPO_ACTIVATE) != 0u32 && insert_after != 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let eff_state = st_in
+    let has_rect = false
+    let parsed_rect = Rect {}
+    if rect_va != 0u64 {
+        let .Some(rc) = read_pos_guest_rect(rect_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        if checked_rect_size(rc).is_none() { return fail_bool(ERR_INVALID_PARAMETER) }
+        has_rect = true
+        parsed_rect = rc
+    } else {
+        if (options & (SSWPO_MIGRATE_MONITOR | SSWPO_SET_RESTORE_RECT)) != 0u32 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        if st_in == SSWPS_ARRANGED {
+            if (options & SSWPO_ACTIVATE) == 0u32 && insert_after == 0u64 {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if w.minimized {
+                eff_state = SSWPS_NORMAL
+            } else if !is_arranged_snap(w) {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+        }
+    }
+    if (options & SSWPO_NO_NOTIFY) != 0u32 { return fail_bool(ERR_NOT_SUPPORTED) }
+    if eff_state == SSWPS_ARRANGED && (options & SSWPO_SET_RESTORE_RECT) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if (options & SSWPO_MIGRATE_MONITOR) != 0u32
+        && eff_state != SSWPS_MAXIMIZE && eff_state != SSWPS_MINIMIZE
+    {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    let eff_opts = options
+    if (eff_opts & SSWPO_ACTIVATE) != 0u32 {
+        if Win32uFHost.foreground_locked() { return fail_bool(ERR_INVALID_STATE) }
+        eff_opts = eff_opts & (0xFFFF_FFFFu32 ^ (SSWPO_NOACTIVATE | SSWPO_NOZORDER))
+    }
+    if !grant_is_live(tid, desk_gen, shell_hwnd, shell_w.gen) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !Win32uFHost.has_queue(w.tid) { return fail_bool(ERR_OUTOFMEMORY) }
+    let .Some(wid) = push_work(mut state, .ShellPos(QueuedShellPos {
+        target_hwnd: hwnd
+        target_gen: w.gen
+        has_after
+        after_hwnd: insert_after
+        after_gen
+        caller_tid: tid
+        desktop_gen: desk_gen
+        shell_hwnd
+        shell_gen: shell_w.gen
+        has_rect
+        rect: parsed_rect
+        state: eff_state
+        options: eff_opts
+    })) else {
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    if !Win32uFHost.post_thread_work(w.tid, wid) {
+        let _ = state.queued_work.remove(wid)
+        return fail_bool(ERR_OUTOFMEMORY)
+    }
+    WIN_TRUE
+}
+
+priv fn apply_normal_rect_swp(
+    cur: WindowSnap,
+    job: QueuedShellPos,
+    rc: Rect,
+    rw: i32,
+    rh: i32,
+    eff_no_z: bool,
+    force_fg: bool,
+    no_act: bool,
+    update_normal: bool,
+) needs { Win32uFHost } {
+    let (has_z, z_hwnd) = resolve_zorder_pos(cur, job, eff_no_z, force_fg, no_act)
+    let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | (if has_z { 0u32 } else { SWP_NOZORDER })
+    if Win32uFHost.set_window_pos(job.target_hwnd, z_hwnd, rc.left, rc.top, rw, rh, flags, false) != WIN_FALSE {
+        if live_eligible_pos_target(job) is .Some(after_swp) {
+            if !after_swp.minimized && !after_swp.maximized && after_swp.rect == rc {
+                Win32uFHost.set_window_arranged_rect(job.target_hwnd, false, Rect {})
+                if update_normal {
+                    Win32uFHost.set_window_normal_rect(job.target_hwnd, rc)
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_shell_window_pos(job: QueuedShellPos) needs { Win32uFHost } {
+    let .Some(w) = live_eligible_pos_target(job) else { return }
+    let hwnd = job.target_hwnd
+    let force_fg = (job.options & SSWPO_ACTIVATE) != 0u32
+    let no_act = (job.options & SSWPO_NOACTIVATE) != 0u32
+    let no_z = (job.options & SSWPO_NOZORDER) != 0u32
+    let eff_no_z = !force_fg && no_act && no_z
+    let has_sz = false
+    let rw: i32 = 0i32
+    let rh: i32 = 0i32
+    if job.has_rect {
+        if checked_rect_size(job.rect) is .Some((cw, ch)) {
+            has_sz = true
+            rw = cw
+            rh = ch
+        }
+    }
+    let update_normal = (job.options & SSWPO_SET_RESTORE_RECT) != 0u32 && has_sz
+    match job.state {
+        0u32 => {
+            if w.minimized || w.maximized {
+                Win32uFHost.set_window_arranged_rect(hwnd, false, Rect {})
+                let _ = Win32uFHost.show_window(hwnd, SW_SHOWNOACTIVATE)
+                let .Some(cur) = live_eligible_pos_target(job) else { return }
+                if cur.minimized {
+                    if !cur.has_arranged && w.has_arranged {
+                        Win32uFHost.set_window_arranged_rect(hwnd, true, w.arranged)
+                    }
+                    return
+                }
+                if cur.maximized { return }
+                if has_sz {
+                    apply_normal_rect_swp(cur, job, job.rect, rw, rh, eff_no_z, force_fg, no_act, update_normal)
+                } else {
+                    let (has_z, z_hwnd) = resolve_zorder_pos(cur, job, eff_no_z, force_fg, no_act)
+                    if has_z {
+                        let _ = Win32uFHost.set_window_pos(
+                            hwnd, z_hwnd, 0i32, 0i32, 0i32, 0i32,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE, false,
+                        )
+                    }
+                }
+            } else if is_arranged_snap(w) {
+                if has_sz {
+                    apply_normal_rect_swp(w, job, job.rect, rw, rh, eff_no_z, force_fg, no_act, update_normal)
+                } else if checked_rect_size(w.normal) is .Some((nw, nh)) {
+                    apply_normal_rect_swp(w, job, w.normal, nw, nh, eff_no_z, force_fg, no_act, update_normal)
+                }
+            } else if has_sz {
+                apply_normal_rect_swp(w, job, job.rect, rw, rh, eff_no_z, force_fg, no_act, update_normal)
+            } else if job.has_after && !eff_no_z {
+                if live_eligible_anchor(w, job.after_hwnd, job.after_gen) is .Some(ah) {
+                    let _ = Win32uFHost.set_window_pos(
+                        hwnd, ah, 0i32, 0i32, 0i32, 0i32,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE, false,
+                    )
+                }
+            }
+            if force_fg || !no_act { activate_pos_target_if_allowed(job) }
+        }
+        1u32 => {
+            let was_visible = w.visible
+            if w.minimized {
+                if Win32uFHost.send_message(false, hwnd, WM_QUERYOPEN, 0u64, 0i64) == 0i64 { return }
+                let .Some(cur) = live_eligible_pos_target(job) else { return }
+                was_visible = cur.visible
+            }
+            if !was_visible {
+                let _ = Win32uFHost.send_message(false, hwnd, WM_SHOWWINDOW, 1u64, 0i64)
+                if live_eligible_pos_target(job).is_none() { return }
+            }
+            let set_inh = false
+            let prev_has_inh = false
+            let prev_inh: u64 = 0u64
+            if (job.options & SSWPO_MIGRATE_MONITOR) != 0u32 && has_sz {
+                if monitor_work_for_rect(job.rect, MONITOR_DEFAULTTONEAREST) is .Some((hmon, _)) {
+                    let .Some(cur) = live_eligible_pos_target(job) else { return }
+                    prev_has_inh = cur.has_inherited_monitor
+                    prev_inh = cur.inherited_monitor
+                    Win32uFHost.set_window_inherited_monitor(hwnd, true, hmon)
+                    set_inh = true
+                }
+            }
+            if live_eligible_pos_target(job).is_none() { return }
+            let bounds = match Win32uFHost.maximize_bounds_for(hwnd) {
+                .Some(b) => b
+                .None => {
+                    if set_inh && live_same_snap(hwnd, job.target_gen).is_some() {
+                        Win32uFHost.set_window_inherited_monitor(hwnd, prev_has_inh, prev_inh)
+                    }
+                    return
+                }
+            }
+            let .Some(cur) = live_eligible_pos_target(job) else { return }
+            let .Some((bw, bh)) = checked_rect_size(bounds) else {
+                if set_inh { Win32uFHost.set_window_inherited_monitor(hwnd, prev_has_inh, prev_inh) }
+                return
+            }
+            if update_normal {
+                Win32uFHost.set_window_normal_rect(hwnd, job.rect)
+            } else if !cur.maximized && !cur.minimized && !cur.has_arranged {
+                Win32uFHost.set_window_normal_rect(hwnd, cur.rect)
+            }
+            let new_style = (cur.style | WS_MAXIMIZE) & (0xFFFF_FFFFu32 ^ WS_MINIMIZE)
+            Win32uFHost.set_window_arranged_rect(hwnd, false, Rect {})
+            Win32uFHost.set_window_max_state(hwnd, cur.minimized, true, false, new_style)
+            if cur.minimized && cur.native {
+                Win32uFHost.native_window_minimize(hwnd, false)
+            }
+            let (has_z, z_after) = resolve_zorder_pos(cur, job, eff_no_z, force_fg, no_act)
+            let swp = SWP_FRAMECHANGED | SWP_STATECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+                | (if has_z { 0u32 } else { SWP_NOZORDER })
+            let _ = Win32uFHost.set_window_pos(hwnd, z_after, bounds.left, bounds.top, bw, bh, swp, true)
+            let .Some(after_swp) = live_eligible_pos_target(job) else { return }
+            if !after_swp.maximized { return }
+            if force_fg || !no_act { activate_pos_target_if_allowed(job) }
+        }
+        2u32 => {
+            if force_fg {
+                activate_pos_target_if_allowed(job)
+                if live_eligible_pos_target(job).is_none() { return }
+            }
+            let cmd = if no_act { SW_SHOWMINNOACTIVE } else { SW_MINIMIZE }
+            let _ = Win32uFHost.show_window(hwnd, cmd)
+            let .Some(cur) = live_eligible_pos_target(job) else { return }
+            if !cur.minimized { return }
+            if update_normal {
+                Win32uFHost.set_window_arranged_rect(hwnd, false, Rect {})
+                Win32uFHost.set_window_normal_rect(hwnd, job.rect)
+            }
+            if (job.options & SSWPO_MIGRATE_MONITOR) != 0u32 && has_sz {
+                if monitor_work_for_rect(job.rect, MONITOR_DEFAULTTONEAREST) is .Some((hmon, _)) {
+                    Win32uFHost.set_window_inherited_monitor(hwnd, true, hmon)
+                }
+            }
+            if job.has_after && !no_z {
+                if live_eligible_anchor(cur, job.after_hwnd, job.after_gen) is .Some(ah) {
+                    let _ = Win32uFHost.set_window_pos(
+                        hwnd, ah, 0i32, 0i32, 0i32, 0i32,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE, false,
+                    )
+                }
+            }
+        }
+        3u32 => {
+            if has_sz {
+                if !w.visible || (w.style & WS_THICKFRAME) == 0u32 { return }
+                let prev_normal = if !w.minimized && !w.maximized && !is_arranged_snap(w) { w.rect } else { w.normal }
+                let .Some((_, work)) = monitor_work_for_rect(job.rect, MONITOR_DEFAULTTONULL) else { return }
+                if !is_snap_rect_in_work_area(job.rect, work) { return }
+                if w.minimized || w.maximized {
+                    let _ = Win32uFHost.show_window(hwnd, SW_SHOWNOACTIVATE)
+                }
+                let .Some(cur) = live_eligible_pos_target(job) else { return }
+                if !cur.visible || cur.minimized || cur.maximized || (cur.style & WS_THICKFRAME) == 0u32 {
+                    return
+                }
+                let (has_z, z_hwnd) = resolve_zorder_pos(cur, job, eff_no_z, force_fg, no_act)
+                let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | (if has_z { 0u32 } else { SWP_NOZORDER })
+                if Win32uFHost.set_window_pos(hwnd, z_hwnd, job.rect.left, job.rect.top, rw, rh, flags, false) == WIN_FALSE {
+                    return
+                }
+                let .Some(after_swp) = live_eligible_pos_target(job) else { return }
+                if after_swp.visible && !after_swp.minimized && !after_swp.maximized
+                    && (after_swp.style & WS_THICKFRAME) != 0u32 && after_swp.rect == job.rect
+                {
+                    Win32uFHost.set_window_arranged_rect(hwnd, true, job.rect)
+                    Win32uFHost.set_window_normal_rect(hwnd, prev_normal)
+                    if force_fg || !no_act { activate_pos_target_if_allowed(job) }
+                }
+            } else {
+                if !is_arranged_snap(w) { return }
+                if job.has_after {
+                    if !eff_no_z {
+                        if live_eligible_anchor(w, job.after_hwnd, job.after_gen) is .Some(ah) {
+                            let _ = Win32uFHost.set_window_pos(
+                                hwnd, ah, 0i32, 0i32, 0i32, 0i32,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER, false,
+                            )
+                        }
+                    }
+                } else if force_fg {
+                    activate_pos_target_if_allowed(job)
+                }
+            }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,1438 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (slice 0x55) unit tests and
+// Wine 12.0-rc2 dlls/win32u/tests/ (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Comprehensive unit tests for `win32_win32u_f` (`win32u.dll` slot `0x55`).
+namespace win32_win32u_f
+
+// ---------------------------------------------------------------------------
+// Dispatch & scratch-page helpers
+// ---------------------------------------------------------------------------
+
+priv fn call_name(
+    mut state: Win32uFState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_host(
+    mut state: Win32uFState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_args_host(
+    mut state: Win32uFState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn as_i32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn as_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn as_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+priv fn sc_r32(sc: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    rd_u32(sc + off) ?? 0u32
+}
+
+priv fn sc_r64(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rd_u64(sc + off) ?? 0u64
+}
+
+priv fn sc_w32(sc: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(sc + off, v)
+}
+
+priv fn sc_w64(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u64(sc + off, v)
+}
+
+priv fn sc_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    sc_w32(sc, off, sc_r32(sc, off) + 1u32)
+}
+
+priv fn sc_flag(sc: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (sc_r32(sc, 0x008u64) & bit) != 0u32
+}
+
+priv fn write_ustr(us_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let byte_len = if raw.len() >= 2u64 { raw.len() - 2u64 } else { 0u64 }
+    let _ = wr_bytes(buf_va, raw.view_of())
+    let _ = wr_u16(us_va, byte_len.to_u16())
+    let _ = wr_u16(us_va + 2u64, raw.len().to_u16())
+    let _ = wr_u32(us_va + 4u64, 0u32)
+    let _ = wr_u64(us_va + 8u64, buf_va)
+}
+
+// Well-known test window/handle/flag constants (all `0x00` top byte, zero `*_TAG: u64`).
+priv const TEST_HWND_MAIN: u64 = 0x0002_0010u64
+priv const TEST_HWND_CHILD: u64 = 0x0002_0020u64
+priv const TEST_HWND_SHELL: u64 = 0x0002_0030u64
+priv const TEST_HWND_CALLOUT: u64 = 0x0002_0040u64
+priv const TEST_HWND_DRAG: u64 = 0x0002_0050u64
+priv const TEST_HWND_CUSTOM: u64 = 0x0002_0060u64
+priv const TEST_HWND_HIDDEN: u64 = 0x0002_0070u64
+priv const TEST_HWND_NOREDIR: u64 = 0x0002_0080u64
+priv const TEST_HMON_1: u64 = 0x0003_0001u64
+priv const TEST_HDC_1: u64 = 0x0004_0001u64
+priv const TEST_HBM_DIB: u64 = 0x0005_0001u64
+priv const TEST_HDEV_MOUSE: u64 = 0x0006_0001u64
+priv const TEST_HDEV_KBD: u64 = 0x0006_0002u64
+priv const TEST_HDEV_HID1: u64 = 0x0006_0011u64
+priv const TEST_HDEV_HID2: u64 = 0x0006_0012u64
+priv const TEST_HDEV_HID3: u64 = 0x0006_0013u64
+priv const TEST_EVT_HANDLE: u64 = 0x0007_0001u64
+priv const TEST_SURF_HANDLE: u64 = 0x0007_0010u64
+priv const TEST_OTHER_HANDLE: u64 = 0x0007_0020u64
+priv const TEST_DISK_HANDLE: u64 = 0x0007_0030u64
+
+priv const MF_JOB_ALLOWS: u32 = 1u32 << 0u32
+priv const MF_QPC_FROZEN: u32 = 1u32 << 1u32
+priv const MF_NO_INTERACTIVE: u32 = 1u32 << 2u32
+priv const MF_UIACCESS: u32 = 1u32 << 3u32
+priv const MF_COMP_CLOCK: u32 = 1u32 << 4u32
+priv const MF_DWM_COMP: u32 = 1u32 << 5u32
+priv const MF_DISPLAY_ON: u32 = 1u32 << 6u32
+priv const MF_ON_INPUT_DESK: u32 = 1u32 << 7u32
+priv const MF_SAME_DESK: u32 = 1u32 << 8u32
+priv const MF_IAM_ON: u32 = 1u32 << 9u32
+priv const MF_DRAG_ON: u32 = 1u32 << 10u32
+priv const MF_HAS_QUEUE: u32 = 1u32 << 11u32
+priv const MF_CLIP_DATA: u32 = 1u32 << 12u32
+priv const MF_ALL_OK: u32 = MF_JOB_ALLOWS | MF_COMP_CLOCK | MF_DWM_COMP | MF_DISPLAY_ON
+    | MF_ON_INPUT_DESK | MF_SAME_DESK | MF_HAS_QUEUE
+
+priv fn make_test_win(hwnd: u64, tid: u32, style: u32, exstyle: u32, msg_only: bool) -> WindowSnap {
+    let w = WindowSnap {
+        hwnd
+        gen: 1u64
+        tid
+        style
+        exstyle
+        visible: (style & WS_VISIBLE) != 0u32
+        enabled: true
+        message_only: msg_only
+        window_band: ZBID_DESKTOP
+        extra_len: 32u64
+        rect: Rect.new(10i32, 20i32, 310i32, 220i32)
+        client: Rect.new(0i32, 0i32, 300i32, 200i32)
+        normal: Rect.new(10i32, 20i32, 310i32, 220i32)
+    }
+    w
+}
+
+priv fn init_mock(sc: u64) needs { port_guest_mem.GuestMemSys } {
+    sc_w32(sc, 0x000u64, 42u32) // pid
+    sc_w32(sc, 0x004u64, 7u32) // tid
+    sc_w32(sc, 0x008u64, MF_ALL_OK)
+    sc_w64(sc, 0x090u64, 100u64) // next_frame_id
+    sc_w64(sc, 0x0D0u64, TEST_HBM_DIB)
+    sc_w64(sc, 0x148u64, TEST_HWND_SHELL)
+    sc_w32(sc, 0x150u64, ST_TIMEOUT.cast_unsigned())
+    sc_w32(sc, 0x170u64, 1u32) // monitor_count
+}
+
+priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < 0x1000u64 || checked_add64(addr, len).is_none() { return false }
+        let deny = sc_r64(sc, 0x010u64)
+        !(write && deny != 0u64 && ranges_overlap(addr, len, deny, 8u64))
+    }
+    fn guest_io_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < 0x1000u64 || checked_add64(addr, len).is_none() { return false }
+        let deny = sc_r64(sc, 0x010u64)
+        !(write && deny != 0u64 && ranges_overlap(addr, len, deny, 8u64))
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None }
+    fn release_guest_section(_base: u64, _len: u64) {}
+    fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
+
+    fn current_pid() -> u32 { sc_r32(sc, 0x000u64) }
+    fn current_tid() -> u32 { sc_r32(sc, 0x004u64) }
+    fn resolve_thread_id(handle: u64) -> u32 {
+        if handle == CURRENT_THREAD_HANDLE || handle == 0x99u64 { sc_r32(sc, 0x004u64) } else { 0u32 }
+    }
+    fn is_known_process_pid(pid: u32) -> bool { pid == 42u32 || pid == 99u32 }
+    fn is_self_process_handle(h: u64) -> bool { h == CURRENT_PROCESS_HANDLE }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn job_allows_session_handle(_h: u64) -> bool { sc_flag(sc, MF_JOB_ALLOWS) }
+    fn get_module_handle(has_name: bool, name: str) -> u64 {
+        if has_name && name == "user32.dll" { 0x0000_7FF0_1000_0000u64 } else { 0u64 }
+    }
+    fn get_exe_path() -> Option<str> { .Some("C:\\app.exe") }
+    fn query_no_interactive_services_dword() -> u32 { if sc_flag(sc, MF_NO_INTERACTIVE) { 1u32 } else { 0u32 } }
+    fn interrupt_time_100ns() -> u64 { sc_r64(sc, 0x0F8u64) }
+    fn mach_now_100ns() -> u64 { sc_r64(sc, 0x0F0u64) }
+    fn mach_abs_to_100ns(ticks: u64) -> u64 { ticks }
+    fn is_qpc_frozen() -> bool { sc_flag(sc, MF_QPC_FROZEN) }
+    fn hardware_clock_pair() -> Option<(u64, u64, u64)> {
+        let f = sc_r64(sc, 0x100u64)
+        if f == 0u64 { .None } else { .Some((f, sc_r64(sc, 0x108u64), sc_r64(sc, 0x110u64))) }
+    }
+    fn delay_execution(_rel_100ns: i64) -> i32 { ST_SUCCESS }
+    fn wait_multiple_objects(_count: u32, _objects_va: u64, _wait_any: bool, _rel_100ns: i64) -> i32 { ST_TIMEOUT }
+
+    fn alloc_kernel_handle(_kind: OwnedHandleKind, _obj_id: u64) -> u64 { 0u64 }
+    fn close_kernel_handle(_handle: u64) { sc_inc(sc, 0x174u64) }
+    fn is_any_kernel_handle(handle: u64) -> bool {
+        handle == TEST_EVT_HANDLE || handle == TEST_SURF_HANDLE || handle == TEST_OTHER_HANDLE || handle == TEST_DISK_HANDLE
+    }
+    fn resolve_event(handle: u64, _need_modify: bool) -> EventResolve {
+        if handle == TEST_EVT_HANDLE { .Ok { obj_id: 77u64 } }
+        else if handle == TEST_OTHER_HANDLE { .WrongType }
+        else { .InvalidHandle }
+    }
+    fn create_notification_event(_manual_reset: bool, _initial_signaled: bool) -> Option<(u64, u64)> {
+        let n = sc_r64(sc, 0x178u64) + 1u64
+        sc_w64(sc, 0x178u64, n)
+        .Some((0x0008_0000u64 + n, 500u64 + n))
+    }
+    fn signal_event(obj_id: u64) {
+        sc_inc(sc, 0x080u64)
+        sc_w64(sc, 0x088u64, obj_id)
+    }
+    fn wait_event_blocking(_obj_id: u64) -> bool { false }
+    fn wake_sync_object(_obj_id: u64) { sc_inc(sc, 0x0E8u64) }
+    fn open_current_process_token(_desired_access: u32) -> Option<u64> { .Some(0x0009_0001u64) }
+    fn create_pagefile_section(_aligned_size: u64) -> Result<(u64, u64), u32> { .Ok((0x0009_0010u64, 900u64)) }
+    fn create_token_section() -> Option<u64> { .Some(910u64) }
+    fn open_token_section_handle(_section_id: u64) -> u64 { 0x0009_0020u64 }
+    fn token_section_is_mapped(_section_id: u64) -> bool { true }
+    fn duplicate_object_to_self(source: u64) -> Result<u64, i32> {
+        if source == TEST_SURF_HANDLE { .Ok(0x0009_0030u64) }
+        else if source >= 0x0008_0001u64 && source <= 0x0008_00FFu64 { .Ok(source + 0x1000u64) }
+        else { .Err(ST_INVALID_HANDLE) }
+    }
+    fn can_duplicate_comp_handle(handle: u64) -> bool { handle == TEST_SURF_HANDLE }
+    fn is_readable_disk_file(handle: u64) -> bool { handle == TEST_DISK_HANDLE }
+
+    fn window_exists(hwnd: u64) -> bool {
+        hwnd == TEST_HWND_MAIN || hwnd == TEST_HWND_CHILD || hwnd == TEST_HWND_SHELL
+            || hwnd == TEST_HWND_CALLOUT || hwnd == TEST_HWND_DRAG || hwnd == TEST_HWND_CUSTOM
+            || hwnd == TEST_HWND_HIDDEN || hwnd == TEST_HWND_NOREDIR
+    }
+    fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        let tid = sc_r32(sc, 0x004u64)
+        if hwnd == TEST_HWND_MAIN {
+            let w = make_test_win(hwnd, tid, WS_VISIBLE | WS_THICKFRAME | WS_MAXIMIZEBOX, WS_EX_APPWINDOW, false)
+            w.window_band = if sc_r32(sc, 0x0A0u64) != 0u32 { sc_r32(sc, 0x0A0u64) } else { ZBID_DESKTOP }
+            w.dpi_changes_deferred = sc_r32(sc, 0x0B8u64) != 0u32
+            w.has_override_dpi = sc_r32(sc, 0x0BCu64) != 0u32
+            w.override_dpi = sc_r32(sc, 0x0BCu64)
+            .Some(move w)
+        } else if hwnd == TEST_HWND_CHILD {
+            let w = make_test_win(hwnd, tid, WS_VISIBLE | WS_CHILD, 0u32, false)
+            w.parent = TEST_HWND_MAIN
+            .Some(move w)
+        } else if hwnd == TEST_HWND_SHELL {
+            .Some(make_test_win(hwnd, 9u32, WS_VISIBLE, 0u32, false))
+        } else if hwnd == TEST_HWND_CALLOUT || hwnd == TEST_HWND_CUSTOM {
+            .Some(make_test_win(hwnd, 7u32, 0u32, 0u32, true))
+        } else if hwnd == TEST_HWND_DRAG {
+            .Some(make_test_win(hwnd, 11u32, WS_VISIBLE | WS_THICKFRAME | WS_MAXIMIZEBOX, WS_EX_APPWINDOW, false))
+        } else if hwnd == TEST_HWND_HIDDEN {
+            .Some(make_test_win(hwnd, tid, 0u32, 0u32, false))
+        } else if hwnd == TEST_HWND_NOREDIR {
+            .Some(make_test_win(hwnd, tid, WS_VISIBLE, WS_EX_NOREDIRECTIONBITMAP, false))
+        } else {
+            .None
+        }
+    }
+    fn window_same_gen(hwnd: u64, gen: u64) -> bool {
+        gen == 1u64 && (hwnd == TEST_HWND_MAIN || hwnd == TEST_HWND_SHELL || hwnd == TEST_HWND_CALLOUT
+            || hwnd == TEST_HWND_DRAG || hwnd == TEST_HWND_CUSTOM || hwnd == TEST_HWND_NOREDIR)
+    }
+    fn window_class_snap(hwnd: u64) -> Option<ClassSnap> {
+        if hwnd == TEST_HWND_MAIN {
+            .Some(ClassSnap { atom: 0xC001u16, name: "Button", system: true, unicode: true, style: 0u32, wndproc: 0xFFFF_0001u64, instance: 0x0000_7FF0_1000_0000u64, menu_name: 0u64 })
+        } else {
+            .None
+        }
+    }
+    fn is_child_of(child: u64, parent: u64) -> bool { child == TEST_HWND_CHILD && parent == TEST_HWND_MAIN }
+    fn top_level_windows() -> Vec<u64> { [TEST_HWND_MAIN] }
+    fn windows_of_thread(_tid: u32) -> Vec<u64> { [TEST_HWND_MAIN] }
+    fn get_shell_window() -> u64 { sc_r64(sc, 0x148u64) }
+    fn get_ancestor_parent(hwnd: u64) -> u64 { if hwnd == TEST_HWND_CHILD { TEST_HWND_MAIN } else { 0u64 } }
+    fn hung_window_from_ghost(_hwnd: u64) -> u64 { 0u64 }
+    fn set_window_builtin_class(_hwnd: u64, name: str) -> bool {
+        let code: u32 = if name == "Button" { 1u32 } else if name == "#32772" { 4u32 } else if name == "Message" { 5u32 } else { 9u32 }
+        sc_w32(sc, 0x078u64, code)
+        true
+    }
+    fn set_window_touchpad_reg(_hwnd: u64, _enabled: bool) -> bool { true }
+    fn on_window_touchpad_unregistered(_hwnd: u64) {}
+    fn set_window_foreground_self(_hwnd: u64, _enabled: bool) -> bool { true }
+    fn set_window_ime_notified(_hwnd: u64, visible: bool) -> bool {
+        sc_w32(sc, 0x0C0u64, if visible { 2u32 } else { 1u32 })
+        true
+    }
+    fn get_window_feedback(hwnd: u64, _slot: u32) -> Option<bool> {
+        let bits = sc_r32(sc, 0x0A4u64)
+        if hwnd == TEST_HWND_MAIN && (bits & 1u32) != 0u32 { .Some((bits & 2u32) != 0u32) } else { .None }
+    }
+    fn set_window_feedback(_hwnd: u64, _slot: u32, has_val: bool, val: bool) -> bool {
+        let b: u32 = if has_val { if val { 3u32 } else { 1u32 } } else { 0u32 }
+        sc_w32(sc, 0x0A4u64, b)
+        true
+    }
+    fn set_window_dialog_dpi_behavior(_hwnd: u64, _mask: u32, _values: u32) -> bool { true }
+    fn set_window_dialog_pointer(_hwnd: u64, ptr: u64) -> bool { sc_w64(sc, 0x0B0u64, ptr); true }
+    fn set_window_msgbox(_hwnd: u64) -> bool { true }
+    fn set_window_band(_hwnd: u64, _expected: u32, band: u32) -> bool { sc_w32(sc, 0x0A0u64, band); true }
+    fn uiaccess_zorder_enabled() -> bool { sc_flag(sc, MF_UIACCESS) }
+    fn set_window_override_dpi(_hwnd: u64, has_val: bool, dpi: u32) { sc_w32(sc, 0x0BCu64, if has_val { dpi } else { 0u32 }) }
+    fn set_window_dpi_defer(_hwnd: u64, deferred: bool, _has_def: bool, _def_dpi: u32, _has_pre: bool, _pre_dpi: u32) {
+        sc_w32(sc, 0x0B8u64, if deferred { 1u32 } else { 0u32 })
+    }
+    fn set_window_normal_rect(_hwnd: u64, _rect: Rect) {}
+    fn set_window_arranged_rect(_hwnd: u64, _has_val: bool, _rect: Rect) {}
+    fn set_window_inherited_monitor(_hwnd: u64, _has_val: bool, _hmon: u64) {}
+    fn set_window_max_state(_hwnd: u64, _restore_maximized: bool, _maximized: bool, _minimized: bool, _style: u32) {}
+    fn get_window_dpi(hwnd: u64) -> u32 {
+        let ov = sc_r32(sc, 0x0BCu64)
+        if hwnd == TEST_HWND_MAIN && ov != 0u32 { ov } else { 96u32 }
+    }
+    fn global_window_dpi() -> u32 { 96u32 }
+    fn apply_dpi_change(_hwnd: u64, _old_dpi: u32, _new_dpi: u32) {}
+    fn default_minmax(_style: u32, _exstyle: u32) -> MinMaxSnap {
+        MinMaxSnap { min_track: Point { x: 100i32, y: 80i32 }, max_track: Point { x: 1920i32, y: 1080i32 } }
+    }
+    fn maximize_bounds_for(_hwnd: u64) -> Option<Rect> { .Some(Rect.new(0i32, 0i32, 1920i32, 1040i32)) }
+    fn show_window(_hwnd: u64, _cmd: i32) -> i32 { WIN_TRUE }
+    fn set_window_pos(_hwnd: u64, _after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32, _sync_native: bool) -> i32 {
+        sc_inc(sc, 0x030u64)
+        sc_w32(sc, 0x034u64, flags)
+        sc_w32(sc, 0x038u64, x.cast_unsigned())
+        sc_w32(sc, 0x03Cu64, y.cast_unsigned())
+        sc_w32(sc, 0x040u64, cx.cast_unsigned())
+        sc_w32(sc, 0x044u64, cy.cast_unsigned())
+        WIN_TRUE
+    }
+    fn get_window_rect(hwnd: u64) -> Option<Rect> {
+        if hwnd == TEST_HWND_MAIN { .Some(Rect.new(10i32, 20i32, 310i32, 220i32)) } else { .None }
+    }
+    fn set_window_restore_to_maximized(_hwnd: u64) {}
+    fn is_window_visible(hwnd: u64) -> bool { hwnd == TEST_HWND_MAIN || hwnd == TEST_HWND_CHILD || hwnd == TEST_HWND_SHELL }
+    fn is_window_enabled(hwnd: u64) -> bool { hwnd == TEST_HWND_MAIN || hwnd == TEST_HWND_CHILD }
+    fn effective_child_enabled(_hwnd: u64) -> bool { true }
+    fn screen_to_client(_hwnd: u64, pt: Point) -> Option<Point> { .Some(pt) }
+    fn client_to_screen(_hwnd: u64, pt: Point) -> Option<Point> { .Some(pt) }
+    fn child_window_from_point_ex(_parent: u64, _pt: Point, _flags: u32) -> u64 { 0u64 }
+    fn create_window_ex(req: CreateWindowReq) -> u64 {
+        sc_w32(sc, 0x068u64, req.x.cast_unsigned())
+        sc_w32(sc, 0x06Cu64, req.y.cast_unsigned())
+        sc_w32(sc, 0x070u64, req.class_atom.to_u32())
+        sc_w32(sc, 0x074u64, req.title_units.len().to_u32())
+        sc_w64(sc, 0x158u64, req.instance)
+        sc_w64(sc, 0x160u64, req.param)
+        let h = 0x0002_1234u64
+        sc_w64(sc, 0x060u64, h)
+        h
+    }
+    fn create_hidden_static_window() -> u64 { TEST_HWND_HIDDEN }
+    fn destroy_window(_hwnd: u64) -> i32 { WIN_TRUE }
+    fn native_window_minimize(_hwnd: u64, _minimized: bool) {}
+
+    fn find_class(name: str) -> Option<ClassSnap> {
+        if eq_ascii_ignore_case(name, "MyClass") {
+            .Some(ClassSnap { atom: 0xC123u16, name: "MyClass", system: false, unicode: true, style: 0x20u32, wndproc: 0x1400_1000u64, instance: 0x1400_0000u64, menu_name: 0x0077u64 })
+        } else if eq_ascii_ignore_case(name, "Button") {
+            .Some(ClassSnap { atom: 0xC001u16, name: "Button", system: true, unicode: true, style: 0u32, wndproc: 0xFFFF_0001u64, instance: 0x0000_7FF0_1000_0000u64, menu_name: 0u64 })
+        } else {
+            .None
+        }
+    }
+    fn project_wow_class(name: str, _instance: u64) -> Result<u64, u32> {
+        if eq_ascii_ignore_case(name, "MyClass") { .Ok(0x000A_0010u64) } else { .Err(ERR_CLASS_DOES_NOT_EXIST) }
+    }
+    fn unload_class_module(selector: u16) -> bool { selector == 0x1234u16 }
+    fn wow_cleanup_accelerators_only() -> bool { true }
+    fn register_class(
+        _name: str, _style: u32, _wndproc: u64, _cls_extra: i32, _wnd_extra: i32,
+        _instance: u64, _icon: u64, _icon_sm: u64, _cursor: u64, _background: u64,
+        _menu_name: u64, _unicode: bool,
+    ) -> u16 { 0xC200u16 }
+    fn fill_class_info(_atom: u16, wc_va: u64) { let _ = wr_u64(wc_va + 8u64, 0x1400_1000u64) }
+    fn unregister_class_atom(atom: u16, _instance: u64) -> i32 { if atom == 0xC123u16 { WIN_TRUE } else { WIN_FALSE } }
+
+    fn has_queue(_tid: u32) -> bool { sc_flag(sc, MF_HAS_QUEUE) }
+    fn is_hung_app_window(_hwnd: u64) -> bool { false }
+    fn thread_is_hung(_tid: u32, _timeout_ms: u32) -> bool { false }
+    fn def_window_proc(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 11i64 }
+    fn send_message(_ansi: bool, _hwnd: u64, msg: u32, _wp: u64, _lp: i64) -> i64 {
+        sc_inc(sc, 0x0C8u64)
+        sc_w32(sc, 0x0CCu64, msg)
+        if msg == WM_IME_NOTIFY { sc_inc(sc, 0x0C4u64) }
+        if msg == WM_SHELLWINDOWMANAGEMENTNOTIFY { sc_inc(sc, 0x118u64) }
+        22i64
+    }
+    fn send_message_timeout(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _flags: u32, _timeout: u32) -> (i32, u64) {
+        (WIN_TRUE, 0xDEAD_BEEFu64)
+    }
+    fn send_notify_message(_ansi: bool, _hwnd: u64, msg: u32, _wp: u64, _lp: i64) -> i32 {
+        if msg == WM_SHELLWINDOWMANAGEMENTNOTIFY { sc_inc(sc, 0x118u64) }
+        WIN_TRUE
+    }
+    fn post_message(_hwnd: u64, msg: u32, _wp: u64, _lp: i64) { sc_w32(sc, 0x0CCu64, msg) }
+    fn notify_setting_change(spi_action: u32) {
+        sc_inc(sc, 0x018u64)
+        sc_w32(sc, 0x01Cu64, spi_action)
+    }
+    fn peek_message_w(_hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: bool) -> Option<Msg> { .None }
+    fn post_quit_message(_code: i32) {}
+    fn msg_wait_drag_events(_timeout_ms: u32) -> u32 { WAIT_FAILED_VAL }
+    fn do_init_message_pump_hook() -> i32 { WIN_TRUE }
+    fn do_uninit_message_pump_hook() -> i32 { WIN_TRUE }
+    fn set_thread_state(st: i32, _mask: i32) -> u32 { st.cast_unsigned() }
+    fn validate_timer_callback(proc_va: u64) -> i32 { if proc_va != 0u64 { WIN_TRUE } else { WIN_FALSE } }
+    fn query_thread_user_flags(_tid: u32) -> u32 { sc_r32(sc, 0x0E0u64) }
+    fn set_thread_user_flags(_tid: u32, val: u64) -> bool { sc_w32(sc, 0x0E0u64, as_u32(val)); true }
+    fn coremsg_init_or_get_iocp(create: bool) -> u64 { if create { 0x000B_0001u64 } else { 0x000B_0002u64 } }
+    fn coremsg_attach_window(hwnd: u64) -> u64 { hwnd | 1u64 }
+    fn coremsg_window_registered(hwnd: u64) -> bool { hwnd == TEST_HWND_MAIN }
+    fn coremsg_dispatcher_action(_action: DispatcherAction) -> bool { true }
+    fn post_thread_work(tid: u32, work_id: u64) -> bool {
+        sc_w32(sc, 0x048u64, tid)
+        sc_w64(sc, 0x050u64, work_id)
+        sc_inc(sc, 0x058u64)
+        true
+    }
+
+    fn async_key_down(_vk: u8) -> bool { false }
+    fn inject_keyboard(_vk: u16, _flags: u32) -> bool { sc_inc(sc, 0x028u64); true }
+    fn inject_mouse_wheel(delta_u32: u32) -> bool {
+        sc_inc(sc, 0x020u64)
+        sc_w32(sc, 0x024u64, delta_u32)
+        true
+    }
+    fn set_capture(_hwnd: u64) {}
+    fn capture_window() -> u64 { 0u64 }
+    fn clear_capture_if_owner(_owner: u64) -> u64 { 0u64 }
+    fn get_cursor() -> u64 { 0x000C_0001u64 }
+    fn set_cursor(_h: u64) {}
+    fn show_cursor(_show: i32) -> i32 { 0i32 }
+    fn load_system_cursor(_id: u32) -> u64 { 0x000C_0002u64 }
+    fn hide_cursor_no_capture() -> u64 { 0u64 }
+    fn clip_cursor(_has_rect: bool, _rect: Rect) -> i32 { WIN_TRUE }
+    fn link_dpi_cursor(_base_cursor: u64, _dpi_cursor: u64, _dpi: u32) -> i32 { WIN_TRUE }
+    fn get_keyboard_layout(_tid: u32) -> u64 { 0x0409_0409u64 }
+    fn loaded_keyboard_layouts() -> Vec<u64> { [0x0409_0409u64, 0x0407_0407u64] }
+    fn load_keyboard_layout_checked(_klid_wstr: [u16], _flags: u32, expected: u64) -> u64 {
+        if expected != 0u64 { expected } else { 0x040C_040Cu64 }
+    }
+    fn unload_keyboard_layout(_hkl: u64) {}
+    fn set_thread_layout_handles(_layout: u64, _old_layout: u64) -> i32 { WIN_TRUE }
+    fn force_enable_numpad_translation(_force: i32) -> u64 { 1u64 }
+    fn auto_promote_mouse_in_pointer(_promote: u32) -> i32 { WIN_TRUE }
+    fn promote_mouse_in_pointer() -> i32 { WIN_TRUE }
+    fn is_thread_queue_attached(_tid: u32) -> i32 { WIN_FALSE }
+    fn get_foreground_window() -> u64 { TEST_HWND_DRAG }
+    fn set_foreground_window(_hwnd: u64) -> i32 { WIN_TRUE }
+    fn set_active_window(_hwnd: u64, _allow_unlock: bool) { sc_inc(sc, 0x17Cu64) }
+    fn foreground_locked() -> bool { false }
+    fn allow_foreground_activation() -> i32 { WIN_TRUE }
+    fn clipboard_has_data_or_owner() -> bool { sc_flag(sc, MF_CLIP_DATA) }
+    fn enable_per_monitor_menu_scaling() -> i32 { WIN_TRUE }
+    fn mn_drag_leave() -> i32 { WIN_TRUE }
+    fn mn_drag_hit(pt: Point, _cy_drag: i32) -> Option<(u64, u64, u32, u32)> {
+        if pt.x == 50i32 && pt.y == 60i32 { .Some((TEST_HWND_MAIN, 0x000D_0001u64, 3u32, MNGOF_TOPGAP)) } else { .None }
+    }
+    fn is_valid_user_handle(h: u64) -> bool { h == TEST_HWND_MAIN }
+    fn dde_monitor_error(_targets: [u32], _payload: [u8]) -> u32 { sc_inc(sc, 0x11Cu64); 0u32 }
+    fn set_auto_rotation(_enable: bool) -> i32 { WIN_TRUE }
+    fn set_convertible_slate_override(_val: i32) {}
+    fn set_system_docked_override(_val: i32) {}
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { sc_flag(sc, MF_SAME_DESK) }
+    fn on_input_desktop() -> bool { sc_flag(sc, MF_ON_INPUT_DESK) }
+    fn input_desktop_id() -> Option<u64> { .Some(0x1111_2222u64) }
+    fn get_system_metrics(_index: i32) -> i32 { 4i32 }
+    fn get_system_metrics_for_dpi(_index: i32, _dpi: u32) -> i32 { 16i32 }
+    fn get_thread_dpi_ctx() -> i64 { DPI_CTX_PER_MONITOR_V2 }
+    fn set_thread_dpi_ctx(_ctx: i64) -> i64 { DPI_CTX_PER_MONITOR_V2 }
+    fn get_window_dpi_ctx(_hwnd: u64) -> i64 { DPI_CTX_PER_MONITOR_V2 }
+    fn dpi_from_ctx(_ctx: i64) -> u32 { 96u32 }
+    fn awareness_from_ctx(_ctx: i64) -> i32 { DPI_AWARENESS_PER_MONITOR_AWARE }
+    fn imm_default_context() -> u64 { 0x000E_0001u64 }
+    fn imm_set_open_and_conv(_himc: u64, _open: bool, _conv: u32) -> bool { true }
+
+    fn gdi_get_object_type(h: u64) -> u32 {
+        if h == TEST_HDC_1 { OBJ_DC } else if h == TEST_HBM_DIB { OBJ_BITMAP } else { 0u32 }
+    }
+    fn gdi_get_sys_color_brush(_idx: i32) -> u64 { 0x000F_0001u64 }
+    fn gdi_fill_rect(_hdc: u64, _rect: Rect, _brush: u64) -> i32 { WIN_TRUE }
+    fn gdi_window_dib(_hwnd: u64, _w: i32, _h: i32) -> u64 { sc_r64(sc, 0x0D0u64) }
+    fn gdi_forget_window_dc(_hwnd: u64) {}
+    fn gdi_blit_bgra(_hdc: u64, _x: i32, _y: i32, cx: i32, _cy: i32, _bgra: [u8], _rop: u32) -> i32 {
+        sc_inc(sc, 0x0D8u64)
+        sc_w32(sc, 0x0DCu64, cx.cast_unsigned())
+        WIN_TRUE
+    }
+    fn monitor_count() -> u64 { sc_r32(sc, 0x170u64).to_u64() }
+    fn monitor_id_at(index: u64) -> Option<u32> {
+        if index < sc_r32(sc, 0x170u64).to_u64() { .Some(2u32 + index.to_u32()) } else { .None }
+    }
+    fn display_is_powered_on(_monitor_id: u32) -> bool { sc_flag(sc, MF_DISPLAY_ON) }
+    fn headless_raster(_monitor_id: u32) -> Option<(u32, u64, u64)> { .Some((1080u32, 166_666u64, 16_000u64)) }
+    fn monitor_display_source(name: str) -> Option<u32> {
+        if name == "\\\\.\\DISPLAY1" { .Some(0u32) } else { .None }
+    }
+    fn monitor_info(hmon: u64) -> Option<(Rect, Rect)> {
+        if hmon == TEST_HMON_1 {
+            .Some((Rect.new(0i32, 0i32, 1920i32, 1080i32), Rect.new(0i32, 0i32, 1920i32, 1040i32)))
+        } else {
+            .None
+        }
+    }
+    fn monitor_from_point(_pt: Point, _flags: u32) -> u64 { TEST_HMON_1 }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { TEST_HMON_1 }
+    fn primary_work_area() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    fn work_area_for_window(_hwnd: u64) -> Rect { Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn ccd_adapter_luid() -> u64 { 0x0000_0001_0000_ABCDu64 }
+    fn kmt_adapter_luid(h_adapter: u32) -> Result<u64, i32> {
+        if h_adapter == 10u32 { .Ok(0x0000_0001_0000_ABCDu64) } else { .Err(ST_INVALID_HANDLE) }
+    }
+    fn kmt_device_luid(h_device: u32) -> Result<u64, i32> {
+        if h_device == 20u32 { .Ok(0x0000_0001_0000_ABCDu64) } else { .Err(ST_INVALID_HANDLE) }
+    }
+    fn vblank_disconnect() {}
+    fn dupl_set_software_cursor(enabled: bool) { sc_w32(sc, 0x02Cu64, if enabled { 2u32 } else { 1u32 }) }
+    fn resolve_raw_input_device(h: u64) -> Option<RawDeviceSnap> {
+        if h == TEST_HDEV_MOUSE { .Some(.Mouse) }
+        else if h == TEST_HDEV_KBD { .Some(.Keyboard) }
+        else if h == TEST_HDEV_HID1 { .Some(.Hid { id: 1u64, location: 5u32, vendor_id: 0x045Eu16, product_id: 0x02FFu16, bluetooth: false }) }
+        else if h == TEST_HDEV_HID2 { .Some(.Hid { id: 2u64, location: 5u32, vendor_id: 0x045Eu16, product_id: 0x02FFu16, bluetooth: false }) }
+        else if h == TEST_HDEV_HID3 { .Some(.Hid { id: 3u64, location: 9u32, vendor_id: 0x045Eu16, product_id: 0x02FFu16, bluetooth: false }) }
+        else { .None }
+    }
+    fn find_raw_input_device_by_path(path: str) -> Option<u64> {
+        if path == "\\\\?\\HID#TEST" { .Some(TEST_HDEV_HID1) } else { .None }
+    }
+    fn raw_hid_preparsed_bytes(_hid_id: u64) -> Vec<u8> { [0x48u8, 0x69u8, 0x64u8, 0x50u8, 0x01u8, 0x02u8] }
+
+    fn iam_access(_tid: u32) -> Option<IamAccessSnap> {
+        if sc_flag(sc, MF_IAM_ON) {
+            .Some(IamAccessSnap { desktop_gen: 1u64, callout_hwnd: TEST_HWND_CALLOUT, callout_gen: 1u64, behavior_mask: 0xFFFFu32 })
+        } else {
+            .None
+        }
+    }
+    fn same_track_callout_active(_tid: u32, desk_gen: u64, hwnd: u64, callout_gen: u64, _beh: u32) -> bool {
+        sc_flag(sc, MF_IAM_ON) && desk_gen == 1u64 && hwnd == TEST_HWND_CALLOUT && callout_gen == 1u64
+    }
+    fn custom_dock_grant_valid(_tid: u32, desk_gen: u64, callout_gen: u64) -> bool {
+        sc_flag(sc, MF_IAM_ON) && desk_gen == 1u64 && callout_gen == 1u64
+    }
+    fn active_move_drag_for_thread(tid: u32) -> Option<ActiveDragSnap> {
+        if sc_flag(sc, MF_DRAG_ON) && tid == 11u32 {
+            .Some(ActiveDragSnap {
+                hwnd: TEST_HWND_DRAG, win_gen: 1u64, tid: 11u32, drag_id: 55u64,
+                is_mouse_move: true, move_with_arrangement: true,
+                has_custom_dock: sc_r32(sc, 0x120u64) != 0u32,
+                custom_dock: CustomDockSession {
+                    reg_seq: sc_r64(sc, 0x128u64), custom_hwnd: sc_r64(sc, 0x130u64),
+                    custom_gen: 1u64, registrar_tid: 7u32, desktop_gen: 1u64, callout_gen: 1u64,
+                    pending_query: sc_r32(sc, 0x180u64) != 0u32,
+                    called: sc_r32(sc, 0x138u64) != 0u32,
+                    has_preview_rect: sc_r32(sc, 0x13Cu64) != 0u32,
+                    preview_rect: Rect.new(0i32, 0i32, 640i32, 1040i32),
+                },
+            })
+        } else {
+            .None
+        }
+    }
+    fn is_active_move_drag(hwnd: u64, drag_id: u64) -> bool { sc_flag(sc, MF_DRAG_ON) && hwnd == TEST_HWND_DRAG && drag_id == 55u64 }
+    fn get_custom_dock_session(hwnd: u64, drag_id: u64) -> Option<CustomDockSession> {
+        if hwnd == TEST_HWND_DRAG && drag_id == 55u64 && sc_r32(sc, 0x120u64) != 0u32 {
+            .Some(CustomDockSession {
+                reg_seq: sc_r64(sc, 0x128u64), custom_hwnd: sc_r64(sc, 0x130u64),
+                custom_gen: 1u64, registrar_tid: 7u32, desktop_gen: 1u64, callout_gen: 1u64,
+                pending_query: sc_r32(sc, 0x180u64) != 0u32,
+                called: sc_r32(sc, 0x138u64) != 0u32,
+                has_preview_rect: sc_r32(sc, 0x13Cu64) != 0u32,
+                preview_rect: Rect.new(0i32, 0i32, 640i32, 1040i32),
+            })
+        } else {
+            .None
+        }
+    }
+    fn set_custom_dock_session(_hwnd: u64, _drag_id: u64, _expected_seq: u64, has_val: bool, session: CustomDockSession) -> bool {
+        sc_w32(sc, 0x120u64, if has_val { 1u32 } else { 0u32 })
+        if has_val {
+            sc_w64(sc, 0x128u64, session.reg_seq)
+            sc_w64(sc, 0x130u64, session.custom_hwnd)
+            sc_w32(sc, 0x180u64, if session.pending_query { 1u32 } else { 0u32 })
+            sc_w32(sc, 0x138u64, if session.called { 1u32 } else { 0u32 })
+            sc_w32(sc, 0x13Cu64, if session.has_preview_rect { 1u32 } else { 0u32 })
+        }
+        true
+    }
+    fn bind_custom_dock(_hwnd: u64, _drag_id: u64, session: CustomDockSession, _has_prev: bool, _prev_hwnd: u64, _prev_gen: u64) -> bool {
+        sc_w32(sc, 0x120u64, 1u32)
+        sc_w64(sc, 0x128u64, session.reg_seq)
+        sc_w64(sc, 0x130u64, session.custom_hwnd)
+        sc_w32(sc, 0x180u64, if session.pending_query { 1u32 } else { 0u32 })
+        true
+    }
+    fn send_swm_callout_timeout(
+        _custom_hwnd: u64, _registrar_tid: u32, _desk_gen: u64, _callout_gen: u64,
+        _drag_hwnd: u64, _drag_id: u64, info: ShellCalloutInfo, _timeout_ms: u32,
+    ) -> Option<ShellCalloutInfo> {
+        sc_inc(sc, 0x0E4u64)
+        let out = info.clone()
+        out.out_result = 1u32
+        out.out_rect = Rect.new(0i32, 0i32, 640i32, 1040i32)
+        .Some(move out)
+    }
+    fn dwm_is_composition_enabled() -> bool { sc_flag(sc, MF_DWM_COMP) }
+    fn composition_clock() -> Option<(u64, u64)> {
+        if sc_flag(sc, MF_COMP_CLOCK) { .Some((1_000_000u64, 166_666u64)) } else { .None }
+    }
+    fn create_surface_handle(_desired_access: u32) -> (i32, u64) { (S_OK_VAL, TEST_SURF_HANDLE) }
+    fn latest_frame_id(frame_id_type: i32) -> Option<u64> {
+        if frame_id_type >= 0i32 && frame_id_type <= 2i32 { .Some(77u64) } else { .None }
+    }
+    fn kernel_frame_statistics() -> ([u8; 40], [u8; 20]) {
+        let t = [0u8; 40]
+        t[0u64] = 0x5Au8
+        let c = [0u8; 20]
+        c[0u64] = 0xA5u8
+        (t, c)
+    }
+    fn query_frame_statistics(fid: u64) -> Option<([u8; 24], Vec<u8>)> {
+        if fid == 77u64 {
+            let s = [0u8; 24]
+            s[0u64] = 7u8
+            let mut_t = Vec.with_capacity<u8>(28u64)
+            for _ in 0u64..28u64 { mut_t.push(0x11u8) }
+            .Some((s, move mut_t))
+        } else {
+            .None
+        }
+    }
+    fn query_target_statistics(fid: u64, _target_id_bytes: [u8]) -> Option<[u8; 72]> {
+        if fid == 77u64 {
+            let s = [0u8; 72]
+            s[0u64] = 0x33u8
+            .Some(s)
+        } else {
+            .None
+        }
+    }
+    fn begin_empty_frame(_target: i64, _period: i64, _caps: [u32; 5]) -> u64 {
+        let fid = sc_r64(sc, 0x090u64)
+        sc_w64(sc, 0x090u64, fid + 1u64)
+        fid
+    }
+    fn confirm_empty_frame(fid: u64, _stats: CompositionFrameStats) { sc_w64(sc, 0x098u64, fid) }
+    fn wait_connection_sync(_conn_id: u64, _deferred: bool, _ticket: u64, _timeout_ms: u32) -> i32 {
+        sc_r32(sc, 0x150u64).cast_signed()
+    }
+    fn wait_channel_completions(_channel: u32, _all: bool) -> i32 { ST_TIMEOUT }
+    fn on_channel_commit_cross(_channel: u32) {}
+    fn on_channel_retire_sibling(_channel: u32) {}
+    fn complete_visual_capture(_capture_id: u64, _cancelled: bool) {}
+    fn resolve_shared_resource(_handle: u64) -> SharedResResolve { .ErrStatus(ST_INVALID_HANDLE) }
+    fn create_shared_resource(_res_type: u32) -> Result<(u64, bool), i32> { .Err(ST_NOT_SUPPORTED) }
+    fn open_shared_resource(_handle: u64, _res_type: u32, _writer: bool) -> SharedResResolve { .ErrStatus(ST_INVALID_HANDLE) }
+    fn claim_shared_resource(_obj_id: u64, _writer: bool) -> Option<u32> { .None }
+    fn release_shared_resource_lease(_obj_id: u64, _writer: bool, _rollback: bool, _prev_reader: u32) {}
+    fn release_shared_resource_obj(_obj_id: u64) {}
+    fn export_shared_resource(_obj_id: u64, _access: u32) -> Result<u64, i32> { .Err(ST_NOT_SUPPORTED) }
+    fn set_shared_trigger_time(_obj_id: u64, _has_time: bool, _time: i64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "contract, registration, stub upgrade, preservation, and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_5500_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 144u64
+        assert NAMED_EXPORT_COUNT == 144u64
+        assert FIXED_ORDINAL_COUNT == 0u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FORWARD_EXPORT_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + (144u64 * 16u64)
+        assert BAND_END == 0xFFFF_4000_5600_0000u64
+        assert (LOCAL_DDE_INST_BASE >> 56u64) == 0u64
+        assert (LOCAL_DCONN_BASE >> 56u64) == 0u64
+        assert (LOCAL_DSYNC_BASE >> 56u64) == 0u64
+        assert (LOCAL_DTARGET_BASE >> 56u64) == 0u64
+        assert (LOCAL_DBITMAP_BASE >> 56u64) == 0u64
+        assert (LOCAL_DEVENT_BASE >> 56u64) == 0u64
+
+        for i in 1u64..EXPORT_COUNT {
+            assert WIN32U_F_NAMES[i - 1u64] < WIN32U_F_NAMES[i]
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        // Pre-seed 0-hop FnPtr (preserved), WineStub (upgraded), and Forward (upgraded).
+        reg.register_export(WIN32U_DLL, .Name("NtUserCreateWindowEx"), .FnPtr(0x1111_2222u64))
+        reg.register_export(
+            WIN32U_DLL,
+            .Name("NtUserMessageCall"),
+            .WineStub { module: "win32u.dll", key: .Name("NtUserMessageCall"), syscall: true },
+        )
+        reg.register_export(
+            WIN32U_DLL,
+            .Name("NtUserEvent"),
+            .Forward { dll: "user32.dll", key: .Name("NtUserEvent") },
+        )
+        let added = register_exports(mut reg)
+        assert added == 143u64
+        let .Ok(kept) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtUserCreateWindowEx")) else {
+            assert false
+            return
+        }
+        assert kept.target == .FnPtr(0x1111_2222u64)
+        let .Ok(upg1) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtUserMessageCall")) else {
+            assert false
+            return
+        }
+        assert upg1.target == .FnPtr(DISPATCH_BASE + (102u64 * 16u64))
+        let .Ok(upg2) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtUserEvent")) else {
+            assert false
+            return
+        }
+        assert upg2.target == .FnPtr(DISPATCH_BASE + (78u64 * 16u64))
+
+        let clean = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut clean) == 144u64
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(nm) = export_name_by_id(id) else { assert false; return }
+            assert ordinal_for_id(id).is_none()
+            assert export_id_by_name(nm) == .Some(id)
+            let .Some(tok) = export_token(id) else { assert false; return }
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+            assert clean.contains_direct(WIN32U_DLL, .Name(nm.clone()))
+        }
+        assert !clean.contains_direct("user32.dll", .Name("NtUserCreateWindowEx"))
+        assert !clean.contains_direct("d3d11.dll", .Name("NtGdiDdDDIGetScanLine"))
+        assert !is_dispatch_va(DISPATCH_END)
+        assert export_name_by_id(144u32).is_none()
+        assert export_id_by_name("NoSuchSyscall").is_none()
+
+        let state = Win32uFState.new()
+        assert data_exports(state).is_empty()
+        assert !state.is_destroyed()
+        assert dispatch_va(mut state, DISPATCH_END, Win64Args {}).is_none()
+        assert dispatch_by_name(mut state, "NoSuchSyscall", Win64Args {}).is_none()
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_by_name(mut state, "NtUserGetIMEShowStatus", Win64Args {}).is_none()
+    }
+}
+
+test "fail-closed defaults under Win32uFHost.Unavailable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        assert as_i32(call_name(mut state, "NtCreateCompositionSurfaceHandle", 0u64, 1u64, 0u64, 0u64)) == ST_ACCESS_VIOLATION
+        assert as_i32(call_name(mut state, "NtGdiDdDDIQueryClockCalibration", 0u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtGdiDdDDIGetScanLine", 0u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtRIMAreSiblingDevices", 1u64, 2u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtRIMQueryDevicePath", 0u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtRIMGetDevicePreparsedDataLockfree", 1u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert as_i32(call_name(mut state, "NtDCompositionSyncWait", 0u64, 0u64, 0u64, 0u64)) == ST_ACCESS_DENIED
+        assert as_i32(call_name(mut state, "NtDCompositionWaitForCompositorClock", 0u64, 0u64, 0u64, 0u64)) == ST_GRAPHICS_PRESENT_OCCLUDED
+        assert as_i32(call_name(mut state, "NtDCompositionGetFrameId", 0u64, 0u64, 0u64, 0u64)) == ST_INVALID_PARAMETER
+        assert call_name(mut state, "NtUserCreateWindowEx", 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert call_name(mut state, "NtUserGetQueueIocp", 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert as_u32(call_name(mut state, "NtUserRemoveQueueCompletion", 0u64, 0u64, 0u64, 0u64)) == 0u32
+        assert as_i32(call_name(mut state, "NtUserApplyWindowAction", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserRaiseLowerShellWindow", TEST_HWND_SHELL, 1u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserShellSetWindowPos", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserGetWindowTrackInfoAsync", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserRegisterForCustomDockTargets", TEST_HWND_CUSTOM, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserCreateDCompositionHwndTarget", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserNotifyOverlayWindow", TEST_HWND_MAIN, 1u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtUserDwmKernelStartup", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert as_i32(call_name(mut state, "NtDCompositionProcessChannelBatchBuffer", 0u64, 0u64, 0u64, 0u64)) == ST_ACCESS_DENIED
+        assert as_i32(call_name(mut state, "NtUserGetIMEShowStatus", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+        state.destroy()
+    }
+}
+
+test "classes, unaligned strings, FNID, and 17-arg NtUserCreateWindowEx" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        provide { MockHost(sc) } {
+            let ansi_va = buf + 0x001u64 // intentionally unaligned!
+            let wide_va = buf + 0x101u64
+            let _ = wr_u64(ansi_va + (7u64 * 8u64), 0x1111_0001u64)
+            let _ = wr_u64(wide_va + (7u64 * 8u64), 0x2222_0002u64)
+            assert as_i32(call_host(mut state, "NtUserInitializeClientPfnArrays", ansi_va, wide_va, 0u64, 0x7FF0_0000u64)) == ST_SUCCESS
+            assert class_proc_for_window(state, TEST_HWND_MAIN, true) == .Some(0x1111_0001u64)
+            assert class_proc_for_window(state, TEST_HWND_MAIN, false) == .Some(0x2222_0002u64)
+
+            assert as_i32(call_host(mut state, "NtUserSetWindowFNID", TEST_HWND_MAIN, 0x02A1u64, 0u64, 0u64)) == WIN_TRUE
+            assert sc_r32(sc, 0x078u64) == 1u32
+            assert as_i32(call_host(mut state, "NtUserSetWindowFNID", TEST_HWND_MAIN, 0x029Bu64, 0u64, 0u64)) == WIN_FALSE
+            assert as_i32(call_host(mut state, "NtUserSetWindowFNID", TEST_HWND_CHILD, 0x029Bu64, 0u64, 0u64)) == WIN_TRUE
+            assert sc_r32(sc, 0x078u64) == 4u32
+            assert as_i32(call_host(mut state, "NtUserSetWindowFNID", TEST_HWND_CHILD, 0x029Fu64, 0u64, 0u64)) == WIN_TRUE
+            assert sc_r32(sc, 0x078u64) == 5u32
+            assert as_i32(call_host(mut state, "NtUserSetWindowFNID", DESKTOP_HWND, 0x02A1u64, 0u64, 0u64)) == WIN_FALSE
+
+            // Unaligned header + 2-byte aligned buffer for NtUserGetWOWClass (odd buffer rejected preserving LastError).
+            let cls_us = buf + 0x203u64
+            write_ustr(cls_us, buf + 0x243u64, "MyClass")
+            set_last_error(9876u32)
+            assert call_host(mut state, "NtUserGetWOWClass", 0x1400_0000u64, cls_us, 0u64, 0u64) == 0u64
+            assert get_last_error() == 9876u32
+            write_ustr(cls_us, buf + 0x242u64, "MyClass")
+            assert call_host(mut state, "NtUserGetWOWClass", 0x1400_0000u64, cls_us, 0u64, 0u64) == 0x000A_0010u64
+            let bad_us = buf + 0x283u64
+            write_ustr(bad_us, buf + 0x2C2u64, "Missing")
+            assert call_host(mut state, "NtUserGetWOWClass", 0x1400_0000u64, bad_us, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_CLASS_DOES_NOT_EXIST
+            set_last_error(12345u32)
+            assert call_host(mut state, "NtUserGetWOWClass", 0u64, 0x10u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == 12345u32
+
+            // NtUserGetClassInfoEx + NtUserRegisterClassExWOW.
+            let wc_va = buf + 0x305u64 // unaligned
+            let menu_va = buf + 0x385u64
+            let _ = wr_u32(wc_va, WNDCLASSEX_SIZE)
+            let atom = as_u16(call_args_host(mut state, "NtUserGetClassInfoEx", Win64Args.from_regs(0x1400_0000u64, cls_us, wc_va, menu_va, 0u64)))
+            assert atom == 0xC123u16
+            assert (rd_u64(menu_va) ?? 0u64) == 0x0077u64
+            assert (rd_u64(wc_va + 8u64) ?? 0u64) == 0x1400_1000u64
+
+            let reg_stk = buf + 0x400u64
+            let _ = wr_u64(reg_stk, 0u64)
+            let _ = wr_u64(reg_stk + 8u64, 0u64)
+            let _ = wr_u64(reg_stk + 16u64, 0u64)
+            let _ = wr_u64(wc_va + 8u64, 0x1400_5555u64)
+            let reg_atom = as_u16(call_args_host(mut state, "NtUserRegisterClassExWOW", Win64Args.from_regs(wc_va, cls_us, 0u64, 0u64, reg_stk)))
+            assert reg_atom == 0xC200u16
+
+            // 17-arg NtUserCreateWindowEx via stack_args_va.
+            let title_us = buf + 0x501u64
+            write_ustr(title_us, buf + 0x541u64, "Hello")
+            let stk = buf + 0x601u64 // unaligned stack args
+            let _ = wr_u64(stk + 0u64, WS_VISIBLE.to_u64()) // arg 4: style
+            let _ = wr_u64(stk + 8u64, 15u64) // arg 5: x
+            let _ = wr_u64(stk + 16u64, 25u64) // arg 6: y
+            let _ = wr_u64(stk + 24u64, 300u64) // arg 7: w
+            let _ = wr_u64(stk + 32u64, 200u64) // arg 8: h
+            let _ = wr_u64(stk + 40u64, 0u64) // arg 9: parent
+            let _ = wr_u64(stk + 48u64, 0u64) // arg 10: menu
+            let _ = wr_u64(stk + 56u64, 0x1400_0000u64) // arg 11: class_instance
+            let _ = wr_u64(stk + 64u64, 0xCAFEu64) // arg 12: param
+            let _ = wr_u64(stk + 72u64, 0u64) // arg 13: flags
+            let _ = wr_u64(stk + 80u64, 0x1500_0000u64) // arg 14: client_instance
+            let _ = wr_u64(stk + 88u64, 0xC123u64) // arg 15: client_class atom
+            let _ = wr_u64(stk + 96u64, 0u64) // arg 16: ansi
+            let hwnd = call_args_host(mut state, "NtUserCreateWindowEx", Win64Args.from_regs(0u64, cls_us, 0u64, title_us, stk))
+            assert hwnd == 0x0002_1234u64
+            assert sc_r32(sc, 0x068u64) == 15u32
+            assert sc_r32(sc, 0x06Cu64) == 25u32
+            assert sc_r32(sc, 0x070u64) == 0xC123u32
+            assert sc_r32(sc, 0x074u64) == 5u32
+            assert sc_r64(sc, 0x158u64) == 0x1500_0000u64
+            assert sc_r64(sc, 0x160u64) == 0xCAFEu64
+        }
+        state.destroy()
+    }
+}
+
+test "messages, queue_port, and rim queries" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        provide { MockHost(sc) } {
+            let info = buf + 0x011u64
+            let _ = wr_u32(info, 0u32)
+            let _ = wr_u32(info + 4u64, 100u32)
+            let stk = buf + 0x040u64
+            let _ = wr_u64(stk, info) // arg 4: info_va
+            let _ = wr_u64(stk + 8u64, 0x02B3u64) // arg 5: SEND_MESSAGE_TIMEOUT
+            let _ = wr_u64(stk + 16u64, 0u64) // arg 6: ansi
+            let res = call_args_host(mut state, "NtUserMessageCall", Win64Args.from_regs(TEST_HWND_MAIN, 1u64, 0u64, 0u64, stk))
+            assert res == 0xDEAD_BEEFu64
+            assert (rd_u64(info + 8u64) ?? 0u64) == 1u64
+            let _ = wr_u64(stk + 8u64, 0x0999u64)
+            assert call_args_host(mut state, "NtUserMessageCall", Win64Args.from_regs(TEST_HWND_MAIN, 1u64, 0u64, 0u64, stk)) == 0u64
+            assert get_last_error() == ERR_NOT_SUPPORTED
+
+            assert call_host(mut state, "NtUserInitThreadCoreMessagingIocp", 0u64, 0u64, 0u64, 0u64) == 0x000B_0001u64
+            assert call_host(mut state, "NtUserGetQueueIocp", 0u64, 0u64, 0u64, 0u64) == 0x000B_0002u64
+            assert as_u32(call_host(mut state, "NtUserDrainThreadCoreMessagingCompletions2", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == 1u32
+
+            let out_sib = buf + 0x101u64
+            assert as_i32(call_host(mut state, "NtRIMAreSiblingDevices", TEST_HDEV_HID1, TEST_HDEV_HID2, out_sib, 0u64)) == ST_SUCCESS
+            assert (rd_u32(out_sib) ?? 0u32) == 1u32
+            assert as_i32(call_host(mut state, "NtRIMAreSiblingDevices", TEST_HDEV_HID1, TEST_HDEV_HID3, out_sib, 0u64)) == ST_SUCCESS
+            assert (rd_u32(out_sib) ?? 1u32) == 0u32
+            assert as_i32(call_host(mut state, "NtRIMAreSiblingDevices", TEST_HDEV_MOUSE, TEST_HDEV_KBD, out_sib, 0u64)) == ST_SUCCESS
+            assert (rd_u32(out_sib) ?? 1u32) == 0u32
+
+            let us = buf + 0x123u64
+            write_ustr(us, buf + 0x163u64, "\\\\?\\HID#TEST")
+            let h_out = buf + 0x1A3u64
+            assert as_i32(call_host(mut state, "NtRIMQueryDevicePath", us, h_out, 0u64, 0u64)) == ST_SUCCESS
+            assert (rd_u64(h_out) ?? 0u64) == TEST_HDEV_HID1
+
+            let sz_va = buf + 0x201u64
+            assert as_i32(call_host(mut state, "NtRIMGetDevicePreparsedDataLockfree", TEST_HDEV_HID1, 0u64, sz_va, 0u64)) == ST_SUCCESS
+            assert (rd_u32(sz_va) ?? 0u32) == 6u32
+            let _ = wr_u32(sz_va, 3u32)
+            let pp = buf + 0x211u64
+            let _ = wr_u64(pp, 0u64)
+            assert as_i32(call_host(mut state, "NtRIMGetDevicePreparsedDataLockfree", TEST_HDEV_HID1, pp, sz_va, 0u64)) == ST_SUCCESS
+            assert (rd_u32(pp) ?? 0u32) == 0x0064_6948u32
+        }
+        state.destroy()
+    }
+}
+
+test "kmt clock calibration, scanline, power state, and mpo support" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert mul_div_u64(1_000_000_000_000u64, 24_000_000u64, 1_000_000_000u64) == .Some(24_000_000_000u64)
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        sc_w64(sc, 0x0F0u64, 10_000_000_000u64) // mach_100ns = 1000s
+        sc_w64(sc, 0x0F8u64, 10_000_000_500u64) // qpc_100ns
+        sc_w64(sc, 0x100u64, 24_000_000u64) // freq
+        sc_w64(sc, 0x108u64, 1_000_000_000_000u64) // gpu ns (matches mach_100ns * 100)
+        sc_w64(sc, 0x110u64, 1_000_000_000_000u64) // cpu ns
+        provide { MockHost(sc) } {
+            let pkt = buf + 0x010u64
+            let _ = wr_u32(pkt, 10u32)
+            assert as_i32(call_host(mut state, "NtGdiDdDDIQueryClockCalibration", pkt, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert (rd_u64(pkt + 12u64) ?? 0u64) == 24_000_000u64
+            assert (rd_u64(pkt + 20u64) ?? 0u64) == 24_000_000_000u64
+            assert (rd_u64(pkt + 28u64) ?? 0u64) == 10_000_000_500u64
+
+            sc_w32(sc, 0x008u64, MF_ALL_OK | MF_QPC_FROZEN)
+            assert as_i32(call_host(mut state, "NtGdiDdDDIQueryClockCalibration", pkt, 0u64, 0u64, 0u64)) == ST_NOT_SUPPORTED
+            sc_w32(sc, 0x008u64, MF_ALL_OK)
+
+            let sl = buf + 0x080u64
+            let _ = wr_u32(sl, 10u32)
+            let _ = wr_u32(sl + 4u64, 0u32)
+            assert as_i32(call_host(mut state, "NtGdiDdDDIGetScanLine", sl, 0u64, 0u64, 0u64)) == ST_SUCCESS
+
+            let pw = buf + 0x0A0u64
+            let _ = wr_u32(pw, 10u32)
+            let _ = wr_u32(pw + 4u64, 0u32)
+            assert as_i32(call_host(mut state, "NtGdiDdDDICheckMonitorPowerState", pw, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            sc_w32(sc, 0x008u64, MF_ALL_OK ^ MF_DISPLAY_ON)
+            assert as_i32(call_host(mut state, "NtGdiDdDDICheckMonitorPowerState", pw, 0u64, 0u64, 0u64)) == ST_DEVICE_POWERED_OFF
+            sc_w32(sc, 0x008u64, MF_ALL_OK)
+
+            let caps = buf + 0x100u64
+            let _ = wr_u32(caps, 10u32)
+            assert as_i32(call_host(mut state, "NtGdiDdDDIGetMultiPlaneOverlayCaps", caps, 0u64, 0u64, 0u64)) == ST_SUCCESS
+
+            // MPO support 3 with 1 valid plane.
+            let mpo = buf + 0x200u64
+            let pp = buf + 0x240u64
+            let plane = buf + 0x280u64
+            let attrs = buf + 0x2C0u64
+            let _ = wr_u32(mpo, 10u32)
+            let _ = wr_u32(mpo + 4u64, 20u32)
+            let _ = wr_u32(mpo + 8u64, 1u32)
+            let _ = wr_u64(mpo + 16u64, pp)
+            let _ = wr_u64(pp, plane)
+            let _ = wr_u32(plane + 16u64, 0u32)
+            let _ = wr_u64(plane + 24u64, attrs)
+            let _ = wr_u32(mpo + 40u64, 0xFFFFu32)
+            assert as_i32(call_host(mut state, "NtGdiDdDDICheckMultiPlaneOverlaySupport3", mpo, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert (rd_u32(mpo + 40u64) ?? 1u32) == 0u32
+
+            let rem = buf + 0x400u64
+            let raw_d = win32_rt_base.utf8_to_utf16le_z("\\\\.\\DISPLAY1")
+            let _ = wr_bytes(rem, raw_d.view_of())
+            assert as_i32(call_host(mut state, "NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName", rem, 0u64, 0u64, 0u64)) == ST_SUCCESS
+        }
+        state.destroy()
+    }
+}
+
+test "imm463, interaction333, focus301, interactive, and kbd86" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        let teb = scratch_alloc(mut state, 0x2000u64, true)
+        let peb = scratch_alloc(mut state, 0x1000u64, true)
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let _ = wr_u64(teb + win32_abi_core.TEB_PEB, peb)
+        let _ = wr_u32(peb + win32_abi_core.PEB_SESSION_ID, 0u32)
+        win32_rt_base.tls_set_teb(teb)
+        provide { MockHost(sc) } {
+            set_last_error(777u32)
+            sc_w32(sc, 0x008u64, MF_ALL_OK | MF_NO_INTERACTIVE)
+            assert as_i32(call_host(mut state, "NtUserUpdatePerUserImmEnabling", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert !is_imm_enabled(state)
+            assert get_last_error() == 777u32
+            assert !require_imm(state)
+            assert get_last_error() == ERR_CALL_NOT_IMPLEMENTED
+
+            let _ = wr_u32(peb + win32_abi_core.PEB_SESSION_ID, 1u32)
+            assert as_i32(call_host(mut state, "NtUserUpdatePerUserImmEnabling", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert is_imm_enabled(state)
+
+            assert as_i32(call_host(mut state, "NtUserSetProcessInteractionFlags", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            dispatch_promoted_dial_rotation(state, 2u32, 1i32)
+            assert sc_r32(sc, 0x020u64) == 1u32
+            assert sc_r32(sc, 0x028u64) == 2u32 // Ctrl down + up
+
+            assert !has_active_overlays(state)
+            assert as_i32(call_host(mut state, "NtUserNotifyOverlayWindow", TEST_HWND_CHILD, 1u64, 0u64, 0u64)) == WIN_TRUE
+            assert has_active_overlays(state)
+            assert video_overlay_active(state, TEST_HWND_MAIN)
+            assert sc_r32(sc, 0x018u64) == 1u32
+            on_window_destroyed(mut state, TEST_HWND_CHILD)
+            assert !has_active_overlays(state)
+            assert sc_r32(sc, 0x018u64) == 2u32
+
+            let pt = buf + 0x010u64
+            let mn = buf + 0x020u64
+            let _ = wr_u32(pt, 50u32)
+            let _ = wr_u32(pt + 4u64, 60u32)
+            let _ = wr_u32(mn + 4u64, 0xDEADu32)
+            let _ = wr_u32(mn + 20u64, 0xBEEFu32)
+            assert as_i32(call_host(mut state, "NtUserMNDragOver", pt, mn, 0u64, 0u64)) == WIN_TRUE
+            assert (rd_u32(mn + 4u64) ?? 1u32) == 0u32
+            assert (rd_u32(mn + 20u64) ?? 1u32) == 0u32
+            assert (rd_u64(mn + 8u64) ?? 0u64) == 0x000D_0001u64
+
+            assert as_i32(call_host(mut state, "NtUserRegisterTouchPadCapable", 1u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert touchpad_thread(state, 7u32)
+            on_thread_exit(mut state, 7u32)
+            assert !touchpad_thread(state, 7u32)
+
+            // kbd86 forbidden mask (arg 7) & KLID overflow (arg 5).
+            let stk = buf + 0x100u64
+            let klid_us = buf + 0x140u64
+            write_ustr(klid_us, buf + 0x160u64, "123456789")
+            let _ = wr_u64(stk, 0u64) // arg 4: hkl
+            let _ = wr_u64(stk + 8u64, klid_us) // arg 5: klid_name
+            let _ = wr_u64(stk + 16u64, 0u64) // arg 6: dw_klid
+            let _ = wr_u64(stk + 24u64, 0x1000_0000u64) // arg 7: flags (forbidden mask)
+            assert call_args_host(mut state, "NtUserLoadKeyboardLayoutEx", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, stk)) == 0u64
+            assert get_last_error() == ERR_INVALID_FLAGS
+            set_last_error(42u32)
+            let _ = wr_u64(stk + 24u64, 0u64)
+            assert call_args_host(mut state, "NtUserLoadKeyboardLayoutEx", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, stk)) == 0u64
+            assert get_last_error() == 42u32
+        }
+        win32_rt_base.tls_set_teb(prev_teb)
+        state.destroy()
+    }
+}
+
+test "user_more props, oem, ime, dde, bsdr, and thread info" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        provide { MockHost(sc) } {
+            let cfg = buf + 0x010u64
+            let _ = wr_u32(cfg, 1u32)
+            let stk = buf + 0x020u64
+            let _ = wr_u64(stk, cfg)
+            assert as_i32(call_args_host(mut state, "NtUserSetWindowFeedbackSetting", Win64Args.from_regs(TEST_HWND_MAIN, 1u64, 0u64, 4u64, stk))) == WIN_TRUE
+            let sz = buf + 0x030u64
+            let out = buf + 0x034u64
+            let _ = wr_u32(sz, 4u32)
+            let _ = wr_u64(stk, out)
+            assert as_i32(call_args_host(mut state, "NtUserGetWindowFeedbackSetting", Win64Args.from_regs(TEST_HWND_CHILD, 1u64, 1u64, sz, stk))) == WIN_TRUE
+            assert (rd_u32(out) ?? 0u32) == 1u32
+
+            assert as_i32(call_host(mut state, "NtUserSetDialogPointer", TEST_HWND_MAIN, 0xABCDu64, 0u64, 0u64)) == WIN_TRUE
+            assert sc_r64(sc, 0x0B0u64) == 0xABCDu64
+
+            assert as_i32(call_host(mut state, "NtUserSetWindowBand", TEST_HWND_MAIN, 0u64, ZBID_UIACCESS.to_u64(), 0u64)) == WIN_FALSE
+            assert as_i32(call_host(mut state, "NtUserDeferWindowDpiChanges", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserRestoreWindowDpiChanges", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserEnsureDpiDepSysMetCacheForPlateau", 144u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+
+            let oem_sz = buf + 0x050u64
+            assert as_i32(call_host(mut state, "NtUserGetOemBitmapSize", 0u64, oem_sz, 0u64, 0u64)) == WIN_TRUE
+            assert (rd_u32(oem_sz) ?? 0u32) > 0u32
+
+            assert as_i32(call_host(mut state, "NtUserBroadcastImeShowStatusChange", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserGetIMEShowStatus", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+
+            // DDE lifecycle + NtUserEvent.
+            let inst_va = buf + 0x100u64
+            let hwnd_va = buf + 0x108u64
+            let mon_va = buf + 0x110u64
+            let _ = wr_u64(stk, 0u64)
+            assert as_u32(call_args_host(mut state, "NtUserDdeInitialize", Win64Args.from_regs(inst_va, hwnd_va, mon_va, 0x1000_0000u64, stk))) == 0u32
+            let inst_h = rd_u64(inst_va) ?? 0u64
+            assert is_owned_handle(state, inst_h)
+            assert owned_handle_kind(state, inst_h) == .Some(.DdeInstance)
+            assert as_u32(call_host(mut state, "NtUserUpdateInstance", inst_h, mon_va, 0x1000_0000u64, 0u64)) == 0u32
+            assert (rd_u32(mon_va) ?? 0u32) == 0x1000_0000u32
+            assert as_i32(call_host(mut state, "NtUserCsDdeUninitialize", inst_h, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert !is_owned_handle(state, inst_h)
+
+            // BSDR window.
+            assert as_i32(call_host(mut state, "NtUserRegisterBSDRWindow", TEST_HWND_MAIN, 1u64, 0u64, 0u64)) == WIN_TRUE
+            assert call_host(mut state, "NtUserQueryBSDRWindow", 0u64, 0u64, 0u64, 0u64) == TEST_HWND_MAIN
+            on_window_destroyed(mut state, TEST_HWND_MAIN)
+            assert call_host(mut state, "NtUserQueryBSDRWindow", 0u64, 0u64, 0u64, 0u64) == 0u64
+        }
+        state.destroy()
+    }
+}
+
+test "wndactions, position294, async298, and target86" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        let teb = scratch_alloc(mut state, 0x2000u64, true)
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(teb)
+        init_mock(sc)
+        sc_w32(sc, 0x008u64, MF_ALL_OK | MF_IAM_ON | MF_DRAG_ON)
+        provide { MockHost(sc) } {
+            let act = buf + 0x010u64
+            let _ = wr_u32(act, 0x0002u32 | 0x0004u32) // POSITION | SIZE
+            let _ = wr_u32(act + 0x0Cu64, 40u32)
+            let _ = wr_u32(act + 0x10u64, 50u32)
+            let _ = wr_u32(act + 0x14u64, 400u32)
+            let _ = wr_u32(act + 0x18u64, 300u32)
+            assert as_i32(call_host(mut state, "NtUserApplyWindowAction", TEST_HWND_MAIN, act, 0u64, 0u64)) == WIN_TRUE
+            assert sc_r32(sc, 0x038u64) == 40u32
+            assert sc_r32(sc, 0x040u64) == 400u32
+            let _ = wr_u32(act, 0x0400u32) // WAK_SYSTEM_OPERATION rejected
+            assert as_i32(call_host(mut state, "NtUserApplyWindowAction", TEST_HWND_MAIN, act, 0u64, 0u64)) == WIN_FALSE
+
+            // Raise shell window on another tid (9) -> queued work.
+            assert as_i32(call_host(mut state, "NtUserRaiseLowerShellWindow", TEST_HWND_SHELL, 1u64, 0u64, 0u64)) == WIN_TRUE
+            let wid = sc_r64(sc, 0x050u64)
+            assert wid != 0u64
+            assert run_queued_work(mut state, wid)
+            assert sc_r32(sc, 0x17Cu64) == 1u32
+
+            // Async track info (run on target tid 11) + SWM notify delivery (run back on callout tid 7).
+            assert as_i32(call_host(mut state, "NtUserGetWindowTrackInfoAsync", TEST_HWND_DRAG, 0u64, 0u64, 0u64)) == WIN_TRUE
+            let twid = sc_r64(sc, 0x050u64)
+            assert twid != wid
+            sc_w32(sc, 0x004u64, 11u32)
+            assert run_queued_work(mut state, twid)
+            let nwid = sc_r64(sc, 0x050u64)
+            assert nwid != twid
+            sc_w32(sc, 0x004u64, 7u32)
+            assert run_queued_work(mut state, nwid)
+            assert sc_r32(sc, 0x118u64) == 1u32
+
+            // Custom dock registration + interior motion (on drag tid 11) + drop validation.
+            assert as_i32(call_host(mut state, "NtUserRegisterForCustomDockTargets", TEST_HWND_CUSTOM, 0u64, 0u64, 0u64)) == WIN_TRUE
+            sc_w32(sc, 0x004u64, 11u32)
+            on_move_drag_motion(
+                mut state, TEST_HWND_DRAG, 1u64, 55u64,
+                Point { x: 500i32, y: 500i32 }, Point { x: 100i32, y: 80i32 }, Point { x: 1920i32, y: 1080i32 },
+            )
+            assert sc_r32(sc, 0x0E4u64) == 1u32
+            let .Some(sess) = Win32uFHost.get_custom_dock_session(TEST_HWND_DRAG, 55u64) else {
+                assert false
+                return
+            }
+            assert validate_custom_dock_drop(
+                TEST_HWND_DRAG, 1u64, sess,
+                Point { x: 100i32, y: 80i32 }, Point { x: 1920i32, y: 1080i32 },
+            ).is_some()
+            sc_w32(sc, 0x004u64, 7u32)
+
+            // target86 create/duplicate/destroy + TEB.LastStatusValue vs LastError preservation.
+            let th_va = buf + 0x200u64
+            assert as_i32(call_host(mut state, "NtUserCreateDCompositionHwndTarget", TEST_HWND_MAIN, 0u64, th_va, 0u64)) == WIN_TRUE
+            let th = rd_u64(th_va) ?? 0u64
+            assert is_owned_handle(state, th)
+            set_last_error(555u32)
+            assert as_i32(call_host(mut state, "NtUserCreateDCompositionHwndTarget", TEST_HWND_MAIN, 0u64, th_va, 0u64)) == WIN_FALSE
+            assert get_last_error() == 555u32
+            assert (rd_u32(teb + win32_abi_core.TEB_LAST_STATUS) ?? 0u32).cast_signed() == ST_DCOMP_ALREADY_COMPOSED
+
+            let bm_va = buf + 0x208u64
+            assert as_i32(call_host(mut state, "NtUserGetDCompositionHwndBitmap", TEST_HWND_MAIN, bm_va, 0u64, 0u64)) == WIN_TRUE
+            assert try_close_handle(mut state, rd_u64(bm_va) ?? 0u64)
+            assert try_close_handle(mut state, th)
+            assert as_i32(call_host(mut state, "NtUserDestroyDCompositionHwndTarget", TEST_HWND_MAIN, 0u64, 0u64, 0u64)) == WIN_TRUE
+
+            // Redirection info classes 0/1/2/3.
+            let r_out = buf + 0x240u64
+            let r_sz = buf + 0x280u64
+            let _ = wr_u32(r_sz, 32u32)
+            assert as_i32(call_host(mut state, "NtUserHwndQueryRedirectionInfo", TEST_HWND_MAIN, 0u64, r_out, r_sz)) == WIN_TRUE
+            let _ = wr_u32(r_sz, 16u32)
+            assert as_i32(call_host(mut state, "NtUserHwndQueryRedirectionInfo", TEST_HWND_MAIN, 1u64, r_out, r_sz)) == WIN_TRUE
+            assert (rd_u64(r_out) ?? 0u64) == 1u64
+            let _ = wr_u32(r_out, 0x1u32)
+            assert as_i32(call_host(mut state, "NtUserHwndSetRedirectionInfo", TEST_HWND_MAIN, 2u64, r_out, 4u64)) == WIN_TRUE
+        }
+        win32_rt_base.tls_set_teb(prev_teb)
+        state.destroy()
+    }
+}
+
+test "dconn, composition, sync deferral, and DWM frame transport" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        provide { MockHost(sc) } {
+            let conn_va = buf + 0x010u64
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, TEST_EVT_HANDLE, conn_va, 0u64)) == ST_SUCCESS
+            let conn_h = rd_u64(conn_va) ?? 0u64
+            assert connected_peer_id(state).is_some()
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_ACCESS_DENIED
+
+            // Identity, software cursor, redirection, token manager.
+            assert as_i32(call_host(mut state, "NtUserCheckProcessSession", 99u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserEnableSoftwareCursorForScreenCapture", 1u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert software_cursor_enabled(state)
+            assert as_i32(call_host(mut state, "NtUserDwmKernelStartup", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserWaitForRedirectionStartComplete", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            assert as_i32(call_host(mut state, "NtUserSignalRedirectionStartComplete", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert as_i32(call_host(mut state, "NtUserWaitForRedirectionStartComplete", 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+
+            assert as_i32(call_host(mut state, "NtTokenManagerOpenSectionAndEvents", buf + 0x020u64, buf + 0x028u64, buf + 0x030u64, buf + 0x038u64)) == ST_SUCCESS
+            assert (rd_u64(buf + 0x028u64) ?? 0u64) == 0x1000u64
+
+            // Channel + sync object deferral.
+            let ch_va = buf + 0x040u64
+            let sz_va = buf + 0x048u64
+            let base_va = buf + 0x050u64
+            let _ = wr_u64(sz_va, 0x1000u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateChannel", ch_va, sz_va, base_va, 0u64)) == ST_SUCCESS
+            let ch = rd_u64(ch_va) ?? 0u64
+            let sync_va = buf + 0x058u64
+            assert as_i32(call_host(mut state, "NtDCompositionCreateSynchronizationObject", sync_va, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            let sync_h = rd_u64(sync_va) ?? 0u64
+            assert !is_sync_handle_signaled(state, sync_h)
+
+            let out_b = buf + 0x060u64
+            let out_s = buf + 0x068u64
+            let stk = buf + 0x070u64
+            let _ = wr_u64(stk, sync_h)
+            assert as_i32(call_args_host(mut state, "NtDCompositionCommitChannel", Win64Args.from_regs(ch, out_b, out_s, 0u64, stk))) == ST_SUCCESS
+            assert as_i32(call_host(mut state, "NtDCompositionCommitSynchronizationObject", sync_h, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert is_sync_handle_signaled(state, sync_h)
+
+            // Statistics with fixed-size byte arrays.
+            let st40 = buf + 0x100u64
+            let st20 = buf + 0x140u64
+            assert as_i32(call_host(mut state, "NtDCompositionGetFrameStatistics", st40, st20, 0u64, 0u64)) == ST_SUCCESS
+            assert (rd_u32(st40) ?? 0u32) == 0x5Au32
+            assert (rd_u32(st20) ?? 0u32) == 0xA5u32
+
+            // DWM channel + BeginFrame -> GetConnectionBatch -> ConfirmFrame.
+            let dwm_va = buf + 0x180u64
+            assert as_i32(call_host(mut state, "NtDCompositionCreateDwmChannel", dwm_va, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            let dwm_ch = rd_u64(dwm_va) ?? 0u64
+            assert as_i32(call_host(mut state, "NtDCompositionSubmitDWMBatch", dwm_ch, 0x1234u64, 0u64, 0u64)) == ST_SUCCESS
+
+            let bf = buf + 0x200u64
+            let _ = wr_u64(bf + 8u64, 1_000_000u64)
+            let _ = wr_u64(bf + 16u64, 166_666u64)
+            let _ = wr_u32(bf + 0x70u64, 0x9100u32)
+            let _ = wr_u32(bf + 0x74u64, 0x9100u32)
+            let _ = wr_u32(bf + 0x78u64, 1u32)
+            let fid_va = buf + 0x2A0u64
+            // Pending implicit channel batch makes session non-idle until confirmed.
+            assert as_i32(call_host(mut state, "NtDCompositionBeginFrame", conn_h, bf, fid_va, 0u64)) == ST_NOT_SUPPORTED
+            confirm_channel_batches(mut state, 99u64)
+            assert confirmed_batch_frame(state, as_u32(ch), 1u32) == .Some(99u64)
+            assert as_i32(call_host(mut state, "NtDCompositionBeginFrame", conn_h, bf, fid_va, 0u64)) == ST_SUCCESS
+            let fid = rd_u64(fid_va) ?? 0u64
+            assert fid == 100u64
+            let head_va = buf + 0x2A8u64
+            assert as_i32(call_host(mut state, "NtDCompositionGetConnectionBatch", conn_h, fid_va, head_va, 0u64)) == ST_SUCCESS
+            assert (rd_u64(head_va) ?? 0u64) != 0u64
+            let cf = buf + 0x2C0u64
+            let _ = wr_u64(cf, fid)
+            assert as_i32(call_host(mut state, "NtDCompositionConfirmFrame", conn_h, cf, 0u64, 0u64)) == ST_SUCCESS
+            assert sc_r64(sc, 0x098u64) == fid
+
+            assert as_i32(call_host(mut state, "NtDCompositionDestroyChannel", ch, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert as_i32(call_host(mut state, "NtDCompositionDestroyConnection", conn_h, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            state.destroy_with_host()
+        }
+    }
+}
+
+test "batch132 visual graph, deletion tags, rollback, and cross-device children" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        provide { MockHost(sc) } {
+            let conn_va = buf + 0x010u64
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+
+            let ch1_va = buf + 0x020u64
+            let sz1_va = buf + 0x028u64
+            let b1_va = buf + 0x030u64
+            let _ = wr_u64(sz1_va, 0x1000u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateChannel", ch1_va, sz1_va, b1_va, 0u64)) == ST_SUCCESS
+            let ch1 = as_u32(rd_u64(ch1_va) ?? 0u64)
+            let sec1 = rd_u64(b1_va) ?? 0u64
+
+            let ch2_va = buf + 0x040u64
+            let sz2_va = buf + 0x048u64
+            let b2_va = buf + 0x050u64
+            let _ = wr_u64(sz2_va, 0x1000u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateChannel", ch2_va, sz2_va, b2_va, 0u64)) == ST_SUCCESS
+            let ch2 = as_u32(rd_u64(ch2_va) ?? 0u64)
+            let sec2 = rd_u64(b2_va) ?? 0u64
+
+            // Build batch on ch1: CreateVisual(1), CreateVisual(2), AddVisualChild(1, 2), SetDeletedTag(2, 0x99).
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(2u32)
+            b.push_u32_le(1u32)
+            b.push_u32_le(MIL_RESOURCE_TYPE_VISUAL)
+            b.push_u32_le(0u32)
+            b.push_u32_le(2u32)
+            b.push_u32_le(2u32)
+            b.push_u32_le(MIL_RESOURCE_TYPE_VISUAL)
+            b.push_u32_le(0u32)
+            b.push_u32_le(20u32)
+            b.push_u32_le(1u32)
+            b.push_u32_le(2u32)
+            b.push_u32_le(1u32)
+            b.push_u32_le(0u32)
+            b.push_u32_le(19u32)
+            b.push_u32_le(2u32)
+            b.push_u64_le(0x99u64)
+            let _ = wr_bytes(sec1, b.view_of())
+
+            let out_cmds = buf + 0x100u64
+            let out_del = buf + 0x108u64
+            // First test rollback on unwritable out_cmds.
+            sc_w64(sc, 0x010u64, out_cmds)
+            assert as_i32(call_host(mut state, "NtDCompositionProcessChannelBatchBuffer", ch1.to_u64(), b.len(), out_cmds, out_del)) == ST_ACCESS_VIOLATION
+            assert !has_channel_visual(state, ch1, 1u32)
+            sc_w64(sc, 0x010u64, 0u64)
+
+            // Now succeed.
+            assert as_i32(call_host(mut state, "NtDCompositionProcessChannelBatchBuffer", ch1.to_u64(), b.len(), out_cmds, out_del)) == ST_SUCCESS
+            assert (rd_u32(out_cmds) ?? 0u32) == 4u32
+            assert has_channel_visual(state, ch1, 1u32)
+            assert has_channel_visual(state, ch1, 2u32)
+
+            // Create visual 10 on ch2 and link cross-device ch1:2 -> ch2:10; reject cycle ch2:10 -> ch1:1.
+            let b2 = std.bytes.Bytes.new()
+            b2.push_u32_le(2u32)
+            b2.push_u32_le(10u32)
+            b2.push_u32_le(MIL_RESOURCE_TYPE_VISUAL)
+            b2.push_u32_le(0u32)
+            let _ = wr_bytes(sec2, b2.view_of())
+            assert as_i32(call_host(mut state, "NtDCompositionProcessChannelBatchBuffer", ch2.to_u64(), b2.len(), out_cmds, out_del)) == ST_SUCCESS
+
+            let stk = buf + 0x140u64
+            let _ = wr_u64(stk, 1u64) // insert_above
+            let _ = wr_u64(stk + 8u64, 0u64) // ref_ch
+            let _ = wr_u64(stk + 16u64, 0u64) // ref_v
+            assert as_i32(call_args_host(mut state, "NtDCompositionAddCrossDeviceVisualChild", Win64Args.from_regs(ch1.to_u64(), 2u64, ch2.to_u64(), 10u64, stk))) == ST_SUCCESS
+            assert as_i32(call_args_host(mut state, "NtDCompositionAddCrossDeviceVisualChild", Win64Args.from_regs(ch2.to_u64(), 10u64, ch1.to_u64(), 1u64, stk))) == ST_INVALID_PARAMETER
+            assert as_i32(call_host(mut state, "NtDCompositionRemoveCrossDeviceVisualChild", ch1.to_u64(), 2u64, ch2.to_u64(), 10u64)) == ST_SUCCESS
+
+            // Release visual 2 on ch1 -> deleted tag 0x99 queued; dequeue + restore roundtrip.
+            let b3 = std.bytes.Bytes.new()
+            b3.push_u32_le(4u32)
+            b3.push_u32_le(2u32)
+            let _ = wr_bytes(sec1, b3.view_of())
+            assert as_i32(call_host(mut state, "NtDCompositionProcessChannelBatchBuffer", ch1.to_u64(), b3.len(), out_cmds, out_del)) == ST_SUCCESS
+            assert has_deleted_resources(state, ch1)
+            let tags = dequeue_deleted_resources(mut state, ch1, 8u64)
+            assert tags.len() == 1u64
+            assert tags[0u64] == 0x99u64
+            restore_deleted_resources_front(mut state, ch1, tags.view_of())
+            assert has_deleted_resources(state, ch1)
+            assert !has_channel_visual(state, ch1, 2u32)
+            state.destroy_with_host()
+        }
+    }
+}

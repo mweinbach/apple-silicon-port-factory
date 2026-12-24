@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/rimquery.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Raw Input Manager query syscalls (`rimquery.rs`, 3 exports).
+namespace win32_win32u_f
+
+priv fn devices_share_ancestry(a: RawDeviceSnap, b: RawDeviceSnap) -> bool {
+    match a {
+        .Mouse => b is .Mouse
+        .Keyboard => b is .Keyboard
+        .Hid { id: id1, location: l1, vendor_id: v1, product_id: p1, bluetooth: bt1 } => {
+            match b {
+                .Hid { id: id2, location: l2, vendor_id: v2, product_id: p2, bluetooth: bt2 } => {
+                    id1 == id2
+                        || (l1 != 0u32 && l1 == l2 && v1 == v2 && p1 == p2 && bt1 == bt2)
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+/// `NtRIMAreSiblingDevices` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_rim_are_sibling_devices(
+    dev_h1: u64,
+    dev_h2: u64,
+    siblings_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if siblings_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_guest(siblings_va, 4u64, true) { return ST_ACCESS_VIOLATION }
+    let .Some(d1) = Win32uFHost.resolve_raw_input_device(dev_h1) else {
+        return ST_INVALID_HANDLE
+    }
+    let .Some(d2) = Win32uFHost.resolve_raw_input_device(dev_h2) else {
+        return ST_INVALID_HANDLE
+    }
+    let out: u32 = if devices_share_ancestry(d1, d2) { 1u32 } else { 0u32 }
+    if !wr_u32(siblings_va, out) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+/// `NtRIMQueryDevicePath` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_rim_query_device_path(
+    us_va: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if us_va == 0u64 || out_handle_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_guest(us_va, 16u64, false) || !valid_guest(out_handle_va, 8u64, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    let .Some(len_u) = rd_u16(us_va) else { return ST_ACCESS_VIOLATION }
+    let .Some(max_u) = rd_u16(us_va + 2u64) else { return ST_ACCESS_VIOLATION }
+    let .Some(buf_va) = rd_u64(us_va + 8u64) else { return ST_ACCESS_VIOLATION }
+    let length = len_u.to_u64()
+    if length == 0u64 || (length & 1u64) != 0u64 || length > max_u.to_u64() || buf_va == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    if !valid_guest(buf_va, length, false) { return ST_ACCESS_VIOLATION }
+    let .Some(raw) = rd_bytes(buf_va, length) else { return ST_ACCESS_VIOLATION }
+    let count = length / 2u64
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        units.push(le_u16(raw.view_of(), i * 2u64))
+    }
+    if !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+        let _ = (try units.pop()).is_ok()
+    }
+    if units.is_empty() { return ST_INVALID_PARAMETER }
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 { return ST_INVALID_PARAMETER }
+    }
+    let .Some(path_str) = utf16_units_to_str(units.view_of()) else {
+        return ST_OBJECT_NAME_NOT_FOUND
+    }
+    let .Some(h_dev) = Win32uFHost.find_raw_input_device_by_path(path_str) else {
+        return ST_OBJECT_NAME_NOT_FOUND
+    }
+    if !wr_u64(out_handle_va, h_dev) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+/// `NtRIMGetDevicePreparsedDataLockfree` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_rim_get_device_preparsed_data_lockfree(
+    h_rim_dev: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if size_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_guest(size_va, 4u64, true) { return ST_ACCESS_VIOLATION }
+    let hid_id: u64 = match Win32uFHost.resolve_raw_input_device(h_rim_dev) {
+        .Some(.Hid { id, .. }) => id
+        .Some(.Mouse) => { return ST_INVALID_PARAMETER }
+        .Some(.Keyboard) => { return ST_INVALID_PARAMETER }
+        .None => { return ST_INVALID_HANDLE }
+    }
+    let blob = Win32uFHost.raw_hid_preparsed_bytes(hid_id)
+    if buf_va == 0u64 {
+        if !wr_u32(size_va, (blob.len() & 0xFFFF_FFFFu64).to_u32()) {
+            return ST_ACCESS_VIOLATION
+        }
+        return ST_SUCCESS
+    }
+    let .Some(supplied) = rd_u32(size_va) else { return ST_ACCESS_VIOLATION }
+    let copy_len = min_u64(supplied.to_u64(), blob.len())
+    if copy_len > 0u64 {
+        if !valid_guest(buf_va, copy_len, true) { return ST_ACCESS_VIOLATION }
+        let chunk = blob.slice(0u64, copy_len)
+        if !wr_bytes(buf_va, chunk.view_of()) { return ST_ACCESS_VIOLATION }
+    }
+    ST_SUCCESS
+}

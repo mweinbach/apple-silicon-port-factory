@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/dconn.rs and
+// dconn/{capture668,duplicate671,identity,redirection,tokens}.rs, plus
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// DirectComposition connection, shared-section, sync object, commit event,
+/// pointer capture, swapchain duplication, identity, redirection, and token
+/// manager syscalls (`22` exports).
+namespace win32_win32u_f
+
+priv const SHARED_SECTION_PAGE: u64 = 0x1000u64
+priv const MAX_SHARED_SECTION_SIZE: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_POINTER_OWNERS: u64 = 4096u64
+
+priv fn conn_is_connected(state: Win32uFState) -> bool {
+    if state.active_conn_id == 0u64 { return false }
+    match state.conns.lookup(state.active_conn_id) {
+        .Some(c) => c.handles != 0u64 && !c.retired
+        .None => false
+    }
+}
+
+/// Cross-slice hook for `sink68`: returns the active connected peer generation ID, if any.
+pub fn connected_peer_id(state: Win32uFState) -> Option<u64> {
+    if !state.destroyed && conn_is_connected(state) { .Some(state.active_conn_id) } else { .None }
+}
+
+priv fn check_conn_handle(state: Win32uFState, handle: u64) -> bool {
+    if !conn_is_connected(state) { return false }
+    match state.local_handles.lookup(handle) {
+        .Some(e) => e.kind == .DCompConnection && e.obj_id == state.active_conn_id
+        .None => false
+    }
+}
+
+priv fn signal_conn_by_id(state: Win32uFState, conn_id: u64) needs { Win32uFHost } {
+    if state.conns.lookup(conn_id) is .Some(c) {
+        if c.event_handle != 0u64 && !c.retired {
+            Win32uFHost.signal_event(c.event_handle)
+        }
+    }
+}
+
+priv fn close_conn_obj_ref(
+    mut state: Win32uFState,
+    obj_id: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(c) = state.conns.lookup(obj_id) else { return }
+    if c.handles <= 1u64 {
+        let updated = c
+        updated.handles = 0u64
+        state.conns.insert(obj_id, updated)
+        release_active_connection(mut state, obj_id)
+        let _ = state.conns.remove(obj_id)
+    } else {
+        let updated = c
+        updated.handles = c.handles - 1u64
+        state.conns.insert(obj_id, updated)
+    }
+}
+
+priv fn close_sync_obj_ref(mut state: Win32uFState, obj_id: u64) {
+    let .Some(s) = state.syncs.lookup(obj_id) else { return }
+    if s.refs <= 1u64 {
+        let _ = state.syncs.remove(obj_id)
+    } else {
+        state.syncs.insert(obj_id, DCompSyncObj { id: s.id, committed: s.committed, refs: s.refs - 1u64 })
+    }
+}
+
+priv fn stop_redirection(mut state: Win32uFState) needs { Win32uFHost } {
+    if state.software_cursor_count != 0u32 {
+        Win32uFHost.dupl_set_software_cursor(false)
+    }
+    state.cursor_request = WIN_FALSE
+    state.software_cursor_count = 0u32
+    let ev = state.redirection_event_id
+    state.redirection_event_id = 0u64
+    state.redirection_event_signaled = false
+    if ev != 0u64 { Win32uFHost.signal_event(ev) }
+}
+
+priv fn release_active_connection(
+    mut state: Win32uFState,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.active_conn_id != id { return }
+    state.active_conn_id = 0u64
+    Win32uFHost.vblank_disconnect()
+    stop_redirection(mut state)
+    let rescan = dwm_has_waiting_groups(state)
+    state.has_ready_frame = false
+    state.ready_frame = 0u64
+    state.drained_frames = []
+    free_all_dwm_views(mut state)
+    state.dwm = empty_dwm_queue()
+    state.pointer_owners = Map.new()
+    state.boost_sent = false
+    if state.conns.lookup(id) is .Some(c) {
+        let updated = c
+        updated.retired = true
+        updated.event_handle = 0u64
+        state.conns.insert(id, updated)
+    }
+    if rescan {
+        release_deferred_channels(mut state)
+    }
+}
+
+/// Cross-slice hook for device-graph commit response acknowledgement.
+pub fn pending_composition_responses(state: Win32uFState) -> Option<(u64, u64)> {
+    if state.destroyed || state.active_conn_id == 0u64 { return .None }
+    let c = state.conns.lookup(state.active_conn_id)?
+    let sync_pending = c.waiters != 0u64 && c.previous != c.submitted
+    if c.retired || (!sync_pending && c.clock_ticket <= c.completed) { return .None }
+    .Some((c.id, c.submitted))
+}
+
+/// Cross-slice hook completing a response snapshot captured before device commit.
+pub fn complete_composition_responses(mut state: Win32uFState, conn_id: u64, ticket: u64) {
+    if state.destroyed { return }
+    let .Some(c) = state.conns.lookup(conn_id) else { return }
+    if c.retired { return }
+    let updated = c
+    updated.previous = max_u64(c.previous, min_u64(c.completed, ticket))
+    updated.completed = max_u64(c.completed, ticket)
+    state.conns.insert(conn_id, updated)
+}
+
+/// `NtDCompositionBoostCompositorClock` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_boost_compositor_clock(
+    mut state: Win32uFState,
+    enable: i32,
+) -> i32 needs { Win32uFHost } {
+    let old = state.boost_requests
+    let next: u32 = if enable != WIN_FALSE {
+        let .Some(n) = checked_add32(old, 1u32) else { return ST_UNSUCCESSFUL }
+        n
+    } else {
+        if old == 0u32 { return ST_UNSUCCESSFUL }
+        old - 1u32
+    }
+    if next != 0u32 || !state.boost_sent {
+        state.boost_requests = next
+        return ST_SUCCESS
+    }
+    if state.active_conn_id == 0u64 { return ST_ACCESS_DENIED }
+    let cid = state.active_conn_id
+    let .Some(c) = state.conns.lookup(cid) else { return ST_ACCESS_DENIED }
+    let .Some(ticket) = checked_add64(c.submitted, 1u64) else { return ST_UNSUCCESSFUL }
+    let updated = c
+    updated.submitted = ticket
+    updated.clock_ticket = ticket
+    state.conns.insert(cid, updated)
+    state.boost_requests = next
+    state.boost_sent = false
+    signal_conn_by_id(state, cid)
+    ST_SUCCESS
+}
+
+/// `NtDCompositionSyncWait` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_sync_wait(
+    mut state: Win32uFState,
+    deferred_raw: i32,
+) -> i32 needs { Win32uFHost } {
+    let cid = state.active_conn_id
+    if cid == 0u64 { return ST_ACCESS_DENIED }
+    let .Some(c) = state.conns.lookup(cid) else { return ST_ACCESS_DENIED }
+    if c.retired { return ST_ACCESS_DENIED }
+    if c.waiters >= 256u64 || c.submitted == std.u64.MAX { return ST_NO_MEMORY }
+    let ticket = c.submitted + 1u64
+    let updated = c
+    updated.submitted = ticket
+    updated.waiters = c.waiters + 1u64
+    state.conns.insert(cid, updated)
+    signal_conn_by_id(state, cid)
+    let deferred = deferred_raw != WIN_FALSE
+    let st = Win32uFHost.wait_connection_sync(cid, deferred, ticket, 2000u32)
+    if state.conns.lookup(cid) is .Some(after) {
+        let dec = after
+        dec.waiters = sat_sub_u64(after.waiters, 1u64)
+        state.conns.insert(cid, dec)
+    }
+    st
+}
+
+/// `NtDCompositionCreateConnection` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_create_connection(
+    mut state: Win32uFState,
+    connection_option: i32,
+    event_arg: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    let ev_obj_id: u64 = 0u64
+    if event_arg != 0u64 {
+        match Win32uFHost.resolve_event(event_arg, true) {
+            .Ok { obj_id } => { ev_obj_id = obj_id }
+            .AccessDenied => { return ST_ACCESS_DENIED }
+            .WrongType => { return ST_OBJECT_TYPE_MISMATCH }
+            .InvalidHandle => {
+                if state.local_handles.contains(event_arg) { return ST_OBJECT_TYPE_MISMATCH }
+                return ST_INVALID_HANDLE
+            }
+        }
+    }
+    if state.active_conn_id != 0u64 { return ST_ACCESS_DENIED }
+    let id = state.next_conn_id
+    state.next_conn_id = wrap_add_u64(id, 1u64)
+    if state.next_conn_id == 0u64 { state.next_conn_id = 1u64 }
+    let replay = state.boost_requests != 0u32
+    let first_ticket: u64 = if replay { 1u64 } else { 0u64 }
+    let extended = connection_option != WIN_FALSE
+    let .Some(handle) = alloc_tracked_handle(mut state, .DCompConnection, id) else {
+        return ST_NO_MEMORY
+    }
+    if !wr_io_u64(out_va, handle) {
+        let _ = state.local_handles.remove(handle)
+        Win32uFHost.close_kernel_handle(handle)
+        return ST_ACCESS_VIOLATION
+    }
+    state.conns.insert(id, DCompConnObj {
+        id
+        extended
+        handles: 1u64
+        event_handle: ev_obj_id
+        submitted: first_ticket
+        completed: 0u64
+        previous: 0u64
+        clock_ticket: first_ticket
+        waiters: 0u64
+        retired: false
+    })
+    state.has_ready_frame = false
+    state.ready_frame = 0u64
+    state.drained_frames = []
+    free_all_dwm_views(mut state)
+    state.dwm = empty_dwm_queue()
+    if !extended { state.dwm.system_pending = true }
+    state.active_conn_id = id
+    state.boost_sent = replay
+    if replay || !extended {
+        signal_conn_by_id(state, id)
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionDestroyConnection` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_destroy_connection(
+    mut state: Win32uFState,
+    connection: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(entry) = state.local_handles.lookup(connection) else {
+        if Win32uFHost.is_any_kernel_handle(connection) { return ST_OBJECT_TYPE_MISMATCH }
+        return ST_INVALID_HANDLE
+    }
+    if entry.kind != .DCompConnection { return ST_OBJECT_TYPE_MISMATCH }
+    let _ = state.local_handles.remove(connection)
+    Win32uFHost.close_kernel_handle(connection)
+    close_conn_obj_ref(mut state, entry.obj_id)
+    release_active_connection(mut state, entry.obj_id)
+    ST_SUCCESS
+}
+
+/// `NtDCompositionSetBlurredWallpaperSurface` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_set_blurred_wallpaper_surface(
+    mut state: Win32uFState,
+    surface: u64,
+    rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let rc: Rect = if rect_va == 0u64 && surface == 0u64 {
+        Rect {}
+    } else {
+        if !valid_io(rect_va, 16u64, false) { return ST_INVALID_PARAMETER }
+        let .Some(r) = rd_rect(rect_va) else { return ST_INVALID_PARAMETER }
+        r
+    }
+    let next_id: u64 = 0u64
+    if surface != 0u64 {
+        match Win32uFHost.resolve_shared_resource(surface) {
+            .Ok { obj_id, resource_type, .. } => {
+                if resource_type != MIL_RESOURCE_TYPE_VISUAL_SURFACE {
+                    Win32uFHost.release_shared_resource_obj(obj_id)
+                    return ST_INVALID_PARAMETER
+                }
+                next_id = obj_id
+            }
+            .ErrStatus(st) => { return st }
+        }
+    }
+    if state.wallpaper_rect != rc || state.wallpaper_surface_id != next_id {
+        if state.wallpaper_surface_id != 0u64 {
+            Win32uFHost.release_shared_resource_obj(state.wallpaper_surface_id)
+        }
+        state.wallpaper_surface_id = next_id
+        state.wallpaper_rect = rc
+    } else if next_id != 0u64 {
+        Win32uFHost.release_shared_resource_obj(next_id)
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionCreateAndBindSharedSection` (4 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_create_and_bind_shared_section(
+    mut state: Win32uFState,
+    channel: u32,
+    resource_id: u32,
+    section_size: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if channel == 0u32 { return ST_INVALID_HANDLE }
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    if resource_id == 0u32 || section_size == 0u64 || section_size > MAX_SHARED_SECTION_SIZE {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(aligned) = align_up_page(section_size, SHARED_SECTION_PAGE) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !valid_io(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    let slot_st = check_channel_resource_slot(state, channel, resource_id)
+    if slot_st != ST_SUCCESS { return slot_st }
+    let saved = get_last_error()
+    let created = Win32uFHost.create_pagefile_section(aligned)
+    set_last_error(saved)
+    let (handle, sec_obj_id) = match created {
+        .Ok(pair) => pair
+        .Err(err_code) => {
+            if err_code == ERR_NOT_ENOUGH_MEMORY { return ST_NO_MEMORY }
+            if err_code == ERR_ACCESS_DENIED { return ST_ACCESS_DENIED }
+            return ST_INVALID_PARAMETER
+        }
+    }
+    let bind_st = bind_channel_shared_section(mut state, channel, resource_id, sec_obj_id)
+    if bind_st != ST_SUCCESS {
+        Win32uFHost.close_kernel_handle(handle)
+        return bind_st
+    }
+    if !wr_io_u64(out_va, handle) {
+        unbind_channel_shared_section(mut state, channel, resource_id)
+        Win32uFHost.close_kernel_handle(handle)
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionCreateSynchronizationObject` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_create_sync_object(
+    mut state: Win32uFState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_io(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    let id = state.next_sync_id
+    state.next_sync_id = wrap_add_u64(id, 1u64)
+    if state.next_sync_id == 0u64 { state.next_sync_id = 1u64 }
+    let .Some(handle) = alloc_tracked_handle(mut state, .DCompSync, id) else {
+        return ST_NO_MEMORY
+    }
+    if !wr_io_u64(out_va, handle) {
+        let _ = state.local_handles.remove(handle)
+        Win32uFHost.close_kernel_handle(handle)
+        return ST_ACCESS_VIOLATION
+    }
+    state.syncs.insert(id, DCompSyncObj { id, committed: false, refs: 1u64 })
+    ST_SUCCESS
+}
+
+/// `NtDCompositionCommitSynchronizationObject` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_commit_sync_object(
+    mut state: Win32uFState,
+    sync_handle: u64,
+) -> i32 needs { Win32uFHost } {
+    let .Some(entry) = state.local_handles.lookup(sync_handle) else {
+        if Win32uFHost.is_any_kernel_handle(sync_handle) { return ST_OBJECT_TYPE_MISMATCH }
+        return ST_INVALID_HANDLE
+    }
+    if entry.kind != .DCompSync { return ST_OBJECT_TYPE_MISMATCH }
+    let .Some(obj) = state.syncs.lookup(entry.obj_id) else { return ST_INVALID_HANDLE }
+    if !obj.committed {
+        state.syncs.insert(obj.id, DCompSyncObj { id: obj.id, committed: true, refs: obj.refs })
+        release_deferred_channels(mut state)
+        Win32uFHost.wake_sync_object(obj.id)
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionSetChannelCommitCompletionEvent` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_set_channel_commit_completion_event(
+    mut state: Win32uFState,
+    channel: u32,
+    event_handle: u64,
+    flags: i32,
+) -> i32 needs { Win32uFHost } {
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    if channel == 0u32 { return ST_INVALID_HANDLE }
+    let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
+    if event_handle == 0u64 {
+        let c = ch
+        c.commit_event_id = 0u64
+        c.commit_event_handle = 0u64
+        state.channels.insert(channel, move c)
+        return ST_SUCCESS
+    }
+    let ev_id: u64 = match Win32uFHost.resolve_event(event_handle, false) {
+        .Ok { obj_id } => obj_id
+        .WrongType => {
+            state.channels.insert(channel, move ch)
+            return ST_OBJECT_TYPE_MISMATCH
+        }
+        _ => {
+            state.channels.insert(channel, move ch)
+            if state.local_handles.contains(event_handle) { return ST_OBJECT_TYPE_MISMATCH }
+            return ST_INVALID_HANDLE
+        }
+    }
+    let idle_def = ch.deferred.is_empty()
+    let c = ch
+    c.commit_event_id = ev_id
+    c.commit_event_handle = event_handle
+    state.channels.insert(channel, move c)
+    if idle_def && flags != 0i32 && ev_id != 0u64 {
+        Win32uFHost.signal_event(ev_id)
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionNotifySuperWetInkWork` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_notify_super_wet_ink_work(
+    state: Win32uFState,
+    channel: u32,
+) -> i32 needs { Win32uFHost } {
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    if channel == 0u32 || channel_batch_id(state, channel).is_none() {
+        return ST_ACCESS_DENIED
+    }
+    let cid = state.active_conn_id
+    if cid != 0u64 && channel_belongs_to_conn(state, channel, cid) {
+        signal_conn_by_id(state, cid)
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// dconn/capture668.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_dcomp_update_pointer_capture(
+    mut state: Win32uFState,
+    pid: u32,
+    pointer_id: u32,
+) -> i32 {
+    if !conn_is_connected(state) { return ST_ACCESS_DENIED }
+    if pid == 0u32 {
+        let _ = state.pointer_owners.remove(pointer_id)
+    } else if state.pointer_owners.contains(pointer_id) {
+        state.pointer_owners.insert(pointer_id, pid)
+    } else if state.pointer_owners.len() >= MAX_POINTER_OWNERS {
+        return ST_NO_MEMORY
+    } else {
+        state.pointer_owners.insert(pointer_id, pid)
+    }
+    ST_SUCCESS
+}
+
+/// Cross-slice hook checking whether the current guest owns `pointer_id` on `channel`.
+pub fn capture_owns_pointer(
+    state: Win32uFState,
+    channel: u32,
+    pointer_id: u32,
+) -> bool needs { Win32uFHost } {
+    if state.destroyed || !conn_is_connected(state) { return false }
+    let .Some(owner) = state.pointer_owners.lookup(pointer_id) else { return false }
+    owner == Win32uFHost.current_pid()
+        && channel_belongs_to_conn(state, channel, state.active_conn_id)
+}
+
+priv fn capture_shutdown(mut state: Win32uFState) needs { Win32uFHost } {
+    let pid = Win32uFHost.current_pid()
+    let keys = clone_u32_vec(state.pointer_owners.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.pointer_owners.lookup(k) is .Some(o) {
+            if o == pid { let _ = state.pointer_owners.remove(k) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dconn/duplicate671.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_dcomp_duplicate_swapchain_handle_to_dwm(
+    state: Win32uFState,
+    source: u64,
+    dest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if dest_va == 0u64 || !conn_is_connected(state) { return ST_INVALID_PARAMETER }
+    let peer_id = state.active_conn_id
+    if !valid_io(dest_va, 8u64, true) { return ST_INVALID_PARAMETER }
+    let dup = match Win32uFHost.duplicate_object_to_self(source) {
+        .Ok(h) => h
+        .Err(st) => {
+            if st == ST_INVALID_HANDLE { return ST_INVALID_HANDLE }
+            if st == ST_ACCESS_DENIED { return ST_ACCESS_DENIED }
+            return ST_INVALID_PARAMETER
+        }
+    }
+    if !conn_is_connected(state) || state.active_conn_id != peer_id || !wr_io_u64(dest_va, dup) {
+        Win32uFHost.close_kernel_handle(dup)
+        return ST_INVALID_PARAMETER
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// dconn/identity.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_check_process_session(
+    state: Win32uFState,
+    pid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !conn_is_connected(state) { return fail_bool(ERR_ACCESS_DENIED) }
+    let peer_id = state.active_conn_id
+    let found = pid == Win32uFHost.current_pid() || Win32uFHost.is_known_process_pid(pid)
+    if !conn_is_connected(state) || state.active_conn_id != peer_id {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !found { set_last_error(ERR_INVALID_PARAMETER) }
+    ret_bool(found)
+}
+
+priv fn fn_nt_user_get_desktop_id(
+    state: Win32uFState,
+    selector: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !conn_is_connected(state) { return fail_bool(ERR_ACCESS_DENIED) }
+    let peer_id = state.active_conn_id
+    if selector != 1u32 || !valid_io(out_va, 8u64, true) { return WIN_FALSE }
+    let .Some(id) = Win32uFHost.input_desktop_id() else { return WIN_FALSE }
+    if !conn_is_connected(state) || state.active_conn_id != peer_id {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    ret_bool(wr_io_u64(out_va, id))
+}
+
+// ---------------------------------------------------------------------------
+// dconn/redirection.rs (5 exports)
+// ---------------------------------------------------------------------------
+
+/// Cross-slice hook for `cap171`.
+pub fn software_cursor_enabled(state: Win32uFState) -> bool {
+    !state.destroyed && conn_is_connected(state) && state.software_cursor_count != 0u32
+}
+
+priv fn fn_nt_user_enable_software_cursor_for_screen_capture(
+    mut state: Win32uFState,
+    enable: i32,
+) -> i32 needs { Win32uFHost } {
+    if !conn_is_connected(state) { return WIN_FALSE }
+    if state.cursor_request != enable {
+        let was_en = state.software_cursor_count != 0u32
+        state.software_cursor_count = if enable != WIN_FALSE {
+            sat_add_u32(state.software_cursor_count, 1u32)
+        } else {
+            sat_sub_u32(state.software_cursor_count, 1u32)
+        }
+        state.cursor_request = enable
+        let now_en = state.software_cursor_count != 0u32
+        if was_en != now_en {
+            Win32uFHost.dupl_set_software_cursor(now_en)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn redirection_transition(
+    mut state: Win32uFState,
+    start: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let interactive = Win32uFHost.on_input_desktop()
+    if !conn_is_connected(state) { return fail_bool(ERR_ACCESS_DENIED) }
+    if !interactive { return fail_bool(ERR_INVALID_PARAMETER) }
+    if start {
+        if state.redirection_event_id == 0u64 {
+            let ev_id: u64 = match Win32uFHost.create_notification_event(true, false) {
+                .Some((_, oid)) => if oid != 0u64 { oid } else { 1u64 }
+                .None => 1u64
+            }
+            state.redirection_event_id = ev_id
+            state.redirection_event_signaled = false
+        }
+    } else {
+        stop_redirection(mut state)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_dwm_kernel_startup(
+    mut state: Win32uFState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    redirection_transition(mut state, true)
+}
+
+priv fn fn_nt_user_dwm_kernel_shutdown(
+    mut state: Win32uFState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    redirection_transition(mut state, false)
+}
+
+priv fn fn_nt_user_signal_redirection_start_complete(
+    mut state: Win32uFState,
+) -> i32 needs { Win32uFHost } {
+    if !conn_is_connected(state) || state.redirection_event_id == 0u64 { return WIN_FALSE }
+    state.redirection_event_signaled = true
+    Win32uFHost.signal_event(state.redirection_event_id)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_wait_for_redirection_start_complete(
+    state: Win32uFState,
+) -> i32 needs { Win32uFHost } {
+    if state.redirection_event_id == 0u64 || state.redirection_event_signaled { return WIN_TRUE }
+    ret_bool(Win32uFHost.wait_event_blocking(state.redirection_event_id))
+}
+
+// ---------------------------------------------------------------------------
+// dconn/tokens.rs (3 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_token_manager_open_section_and_events(
+    mut state: Win32uFState,
+    sec_va: u64,
+    size_va: u64,
+    ready_va: u64,
+    start_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if sec_va == 0u64 || size_va == 0u64 || ready_va == 0u64 || start_va == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    if !valid_io(sec_va, 8u64, true) || !valid_io(size_va, 8u64, true)
+        || !valid_io(ready_va, 8u64, true) || !valid_io(start_va, 8u64, true)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    let mgr_opt: Result<TokenManagerState, i32> = if !conn_is_connected(state) {
+        .Err(ST_ACCESS_DENIED)
+    } else if state.token_mgr is .Some(m) {
+        .Ok(m)
+    } else {
+        match Win32uFHost.create_token_section() {
+            .Some(sid) => {
+                let r_ev = match Win32uFHost.create_notification_event(true, false) {
+                    .Some((h, _)) => h
+                    .None => 0u64
+                }
+                let s_ev = match Win32uFHost.create_notification_event(false, false) {
+                    .Some((h, _)) => h
+                    .None => 0u64
+                }
+                if r_ev == 0u64 || s_ev == 0u64 {
+                    if r_ev != 0u64 { Win32uFHost.close_kernel_handle(r_ev) }
+                    if s_ev != 0u64 { Win32uFHost.close_kernel_handle(s_ev) }
+                    .Err(ST_NO_MEMORY)
+                } else {
+                    let m = TokenManagerState { section_id: sid, ready_event_id: r_ev, start_event_id: s_ev }
+                    state.token_mgr = .Some(m)
+                    .Ok(m)
+                }
+            }
+            .None => .Err(ST_NO_MEMORY)
+        }
+    }
+    let mgr = match mgr_opt {
+        .Ok(m) => m
+        .Err(code) => {
+            if wr_io_u64(sec_va, INVALID_HANDLE_VAL)
+                && wr_io_u64(size_va, 0u64)
+                && wr_io_u64(ready_va, INVALID_HANDLE_VAL)
+                && wr_io_u64(start_va, INVALID_HANDLE_VAL)
+            {
+                return code
+            }
+            return ST_ACCESS_VIOLATION
+        }
+    }
+    let h_sec = Win32uFHost.open_token_section_handle(mgr.section_id)
+    let h_r = Win32uFHost.duplicate_object_to_self(mgr.ready_event_id).ok() ?? mgr.ready_event_id
+    let h_s = Win32uFHost.duplicate_object_to_self(mgr.start_event_id).ok() ?? mgr.start_event_id
+    if h_sec == 0u64 {
+        return ST_NO_MEMORY
+    }
+    if wr_io_u64(sec_va, h_sec) && wr_io_u64(size_va, 0x1000u64)
+        && wr_io_u64(ready_va, h_r) && wr_io_u64(start_va, h_s)
+    {
+        return ST_SUCCESS
+    }
+    Win32uFHost.close_kernel_handle(h_sec)
+    if h_r != mgr.ready_event_id { Win32uFHost.close_kernel_handle(h_r) }
+    if h_s != mgr.start_event_id { Win32uFHost.close_kernel_handle(h_s) }
+    ST_ACCESS_VIOLATION
+}
+
+priv fn read_empty_token_list(
+    state: Win32uFState,
+    id_va: u64,
+    count_va: u64,
+    more_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_io(count_va, 4u64, true) || !valid_io(more_va, 4u64, true)
+        || ranges_overlap(count_va, 4u64, more_va, 4u64)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    let res: i32 = if id_va == 0u64 {
+        ST_INVALID_PARAMETER
+    } else if !valid_io(id_va, 8u64, false) {
+        ST_ACCESS_VIOLATION
+    } else {
+        let fid = rd_u64(id_va) ?? 0u64
+        if fid == 0u64 {
+            ST_INVALID_PARAMETER
+        } else if !conn_is_connected(state) {
+            ST_ACCESS_DENIED
+        } else if !transport_contains_frame(state, fid) {
+            ST_NOT_FOUND
+        } else {
+            match state.token_mgr {
+                .Some(m) => {
+                    if Win32uFHost.token_section_is_mapped(m.section_id) {
+                        ST_SUCCESS
+                    } else {
+                        ST_UNSUCCESSFUL
+                    }
+                }
+                .None => ST_UNSUCCESSFUL
+            }
+        }
+    }
+    if !wr_io_u32(count_va, 0u32) || !wr_io_u32(more_va, 0u32) {
+        return ST_ACCESS_VIOLATION
+    }
+    res
+}
+
+priv fn fn_nt_dcomp_get_frame_legacy_tokens(
+    state: Win32uFState,
+    id_va: u64,
+    count_va: u64,
+    more_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    read_empty_token_list(state, id_va, count_va, more_va)
+}
+
+priv fn fn_nt_dcomp_get_frame_surface_updates(
+    state: Win32uFState,
+    id_va: u64,
+    count_va: u64,
+    more_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    read_empty_token_list(state, id_va, count_va, more_va)
+}

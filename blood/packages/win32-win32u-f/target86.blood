@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/target86.rs.
+
+/// DirectComposition HWND target, HWND bitmap, and window redirection info
+/// syscalls (`target86.rs`, 5 exports) plus `retire_dcomp_target_window`.
+namespace win32_win32u_f
+
+priv const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+priv const REDIR_CLASS_DX_SHARED_SURFACE: u32 = 0u32
+priv const REDIR_CLASS_UPDATE_ID: u32 = 1u32
+priv const REDIR_CLASS_PRESENT_FLAGS: u32 = 2u32
+priv const REDIR_CLASS_DWM_PRIVATE: u32 = 3u32
+priv const REDIR_INPUT_FLAG_SYNC_LUID: u32 = 0x4u32
+priv const REDIR_PRESENT_FLAG_HIGH_BIT: u32 = 0x2u32
+priv const REDIR_PRESENT_FLAG_NO_SURFACE: u32 = 0x1u32
+
+priv fn alloc_comp_obj_id(mut state: Win32uFState) -> u64 {
+    let id = state.next_comp_obj_id
+    let next = wrap_add_u64(id, 1u64)
+    state.next_comp_obj_id = if next == 0u64 { 1u64 } else { next }
+    if id == 0u64 { 1u64 } else { id }
+}
+
+priv fn close_target_obj_ref(mut state: Win32uFState, obj_id: u64) {
+    let .Some(obj) = state.target_objs.lookup(obj_id) else { return }
+    if obj.refs <= 1u32 {
+        let _ = state.target_objs.remove(obj_id)
+    } else {
+        state.target_objs.insert(obj_id, DCompTargetObj {
+            id: obj.id, hwnd: obj.hwnd, target_type: obj.target_type, refs: obj.refs - 1u32,
+        })
+    }
+}
+
+priv fn close_bitmap_obj_ref(mut state: Win32uFState, obj_id: u64) {
+    let .Some(obj) = state.bitmap_objs.lookup(obj_id) else { return }
+    if obj.refs <= 1u32 {
+        let _ = state.bitmap_objs.remove(obj_id)
+    } else {
+        state.bitmap_objs.insert(obj_id, DCompBitmapObj {
+            id: obj.id, hwnd: obj.hwnd, dib_bitmap: obj.dib_bitmap, refs: obj.refs - 1u32,
+        })
+    }
+}
+
+priv fn target_slot_get(entry: WindowTargetState, slot: u32) -> u64 {
+    match slot {
+        0u32 => entry.slot0
+        1u32 => entry.slot1
+        2u32 => entry.slot2
+        _ => 0u64
+    }
+}
+
+priv fn target_slot_set(entry_in: WindowTargetState, slot: u32, val: u64) -> WindowTargetState {
+    let e = entry_in
+    match slot {
+        0u32 => { e.slot0 = val }
+        1u32 => { e.slot1 = val }
+        2u32 => { e.slot2 = val }
+        _ => {}
+    }
+    let flags: u32 = 0u32
+    if e.slot0 != 0u64 { flags = flags | 0x4u32 }
+    if e.slot1 != 0u64 { flags = flags | 0x8u32 }
+    e.dcomp_flags = flags
+    e
+}
+
+priv fn target_entry_empty(e: WindowTargetState) -> bool {
+    e.slot0 == 0u64 && e.slot1 == 0u64 && e.slot2 == 0u64
+        && e.dcomp_flags == 0u32 && e.bitmap_id == 0u64
+        && !e.redir_has_flags && e.redir_update_id == 0u64
+}
+
+priv fn prune_dead_window_targets(mut state: Win32uFState) needs { Win32uFHost } {
+    let keys = clone_u64_vec(state.window_targets.keys_view())
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if state.window_targets.lookup(h) is .Some(e) {
+            if !Win32uFHost.window_same_gen(h, e.win_gen) {
+                let _ = state.window_targets.remove(h)
+                if e.slot0 != 0u64 { close_target_obj_ref(mut state, e.slot0) }
+                if e.slot1 != 0u64 { close_target_obj_ref(mut state, e.slot1) }
+                if e.slot2 != 0u64 { close_target_obj_ref(mut state, e.slot2) }
+                if e.bitmap_id != 0u64 { close_bitmap_obj_ref(mut state, e.bitmap_id) }
+            }
+        }
+    }
+}
+
+priv fn get_or_init_target_entry(mut state: Win32uFState, w: WindowSnap) -> WindowTargetState {
+    if state.window_targets.lookup(w.hwnd) is .Some(e) {
+        if e.win_gen == w.gen { return e }
+        if e.slot0 != 0u64 { close_target_obj_ref(mut state, e.slot0) }
+        if e.slot1 != 0u64 { close_target_obj_ref(mut state, e.slot1) }
+        if e.slot2 != 0u64 { close_target_obj_ref(mut state, e.slot2) }
+        if e.bitmap_id != 0u64 { close_bitmap_obj_ref(mut state, e.bitmap_id) }
+    }
+    WindowTargetState { win_gen: w.gen }
+}
+
+/// Retires per-window DirectComposition target, bitmap, and redirection state.
+pub fn retire_dcomp_target_window(mut state: Win32uFState, hwnd: u64) {
+    if state.destroyed { return }
+    if state.window_targets.remove(hwnd) is .Some(e) {
+        if e.slot0 != 0u64 { close_target_obj_ref(mut state, e.slot0) }
+        if e.slot1 != 0u64 { close_target_obj_ref(mut state, e.slot1) }
+        if e.slot2 != 0u64 { close_target_obj_ref(mut state, e.slot2) }
+        if e.bitmap_id != 0u64 { close_bitmap_obj_ref(mut state, e.bitmap_id) }
+    }
+}
+
+@derive(Eq, Show)
+priv enum DCompWinLookup {
+    Valid(WindowSnap)
+    InvalidHandle
+    SpecialWindow
+}
+
+priv fn lookup_dcomp_window(hwnd: u64) -> DCompWinLookup needs { Win32uFHost } {
+    if hwnd == 0u64 { return .InvalidHandle }
+    if hwnd == DESKTOP_HWND { return .SpecialWindow }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else { return .InvalidHandle }
+    if w.destroying { return .InvalidHandle }
+    if w.message_only { return .SpecialWindow }
+    .Valid(w)
+}
+
+priv fn resolve_redirection_window(start: WindowSnap) -> Option<WindowSnap> needs { Win32uFHost } {
+    let cur = start
+    for _ in 0u64..64u64 {
+        if cur.hwnd == DESKTOP_HWND || cur.destroying || cur.message_only { return .None }
+        if (cur.exstyle & WS_EX_LAYERED) != 0u32 || (cur.style & WS_CHILD) == 0u32 {
+            return .Some(cur)
+        }
+        if cur.parent == 0u64 || cur.parent == DESKTOP_HWND || cur.parent == cur.hwnd {
+            return .None
+        }
+        cur = Win32uFHost.window_snap(cur.parent)?
+    }
+    .None
+}
+
+priv fn ensure_window_redirection_dib(
+    win: WindowSnap,
+) -> Option<(u64, i32, i32)> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if win.destroying || win.message_only || (win.exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0u32 {
+        return .None
+    }
+    let (w_px, h_px) = if win.client.width() > 0i32 && win.client.height() > 0i32 {
+        (win.client.width(), win.client.height())
+    } else {
+        (win.rect.width(), win.rect.height())
+    }
+    if w_px <= 0i32 || h_px <= 0i32 { return .None }
+    let saved = get_last_error()
+    let hbm = Win32uFHost.gdi_window_dib(win.hwnd, w_px, h_px)
+    set_last_error(saved)
+    if !Win32uFHost.window_exists(win.hwnd) {
+        Win32uFHost.gdi_forget_window_dc(win.hwnd)
+        return .None
+    }
+    if hbm == 0u64 { return .None }
+    .Some((hbm, w_px, h_px))
+}
+
+priv fn rd_target_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if va == 0u64 || !valid_io(va, 4u64, false) { return .None }
+    rd_u32(va)
+}
+
+/// `NtUserCreateDCompositionHwndTarget` (3 args) -> `BOOL`.
+priv fn fn_nt_user_create_dcomp_hwnd_target(
+    mut state: Win32uFState,
+    hwnd: u64,
+    target_type: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_va == 0u64 || target_type >= 3u32 {
+        set_last_nt_error(ST_INVALID_PARAMETER, false)
+        return WIN_FALSE
+    }
+    let win = match lookup_dcomp_window(hwnd) {
+        .Valid(w) => w
+        .InvalidHandle => {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            set_last_nt_error(ST_INVALID_PARAMETER, false)
+            return WIN_FALSE
+        }
+        .SpecialWindow => {
+            set_last_nt_error(ST_INVALID_PARAMETER, false)
+            return WIN_FALSE
+        }
+    }
+    prune_dead_window_targets(mut state)
+    let entry = get_or_init_target_entry(mut state, win)
+    if target_slot_get(entry, target_type) != 0u64 {
+        set_last_nt_error(ST_DCOMP_ALREADY_COMPOSED, false)
+        return WIN_FALSE
+    }
+    if !valid_io(out_va, 8u64, true) {
+        set_last_nt_error(ST_ACCESS_VIOLATION, false)
+        return WIN_FALSE
+    }
+    let obj_id = alloc_comp_obj_id(mut state)
+    let .Some(handle) = alloc_tracked_handle(mut state, .DCompHwndTarget, obj_id) else {
+        set_last_nt_error(ST_NO_MEMORY, false)
+        return WIN_FALSE
+    }
+    if !wr_io_u64(out_va, handle) {
+        let _ = state.local_handles.remove(handle)
+        Win32uFHost.close_kernel_handle(handle)
+        set_last_nt_error(ST_ACCESS_VIOLATION, false)
+        return WIN_FALSE
+    }
+    // 2 refs: one held by `window_targets` slot, one held by returned handle.
+    state.target_objs.insert(obj_id, DCompTargetObj {
+        id: obj_id, hwnd: win.hwnd, target_type, refs: 2u32,
+    })
+    let updated = target_slot_set(entry, target_type, obj_id)
+    state.window_targets.insert(win.hwnd, move updated)
+    WIN_TRUE
+}
+
+/// `NtUserDestroyDCompositionHwndTarget` (2 args) -> `BOOL`.
+priv fn fn_nt_user_destroy_dcomp_hwnd_target(
+    mut state: Win32uFState,
+    hwnd: u64,
+    target_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if target_type >= 3u32 {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    let win = match lookup_dcomp_window(hwnd) {
+        .Valid(w) => w
+        _ => {
+            set_last_nt_error(ST_UNSUCCESSFUL, true)
+            return WIN_FALSE
+        }
+    }
+    prune_dead_window_targets(mut state)
+    let .Some(entry) = state.window_targets.lookup(win.hwnd) else {
+        set_last_nt_error(ST_NOT_FOUND, true)
+        return WIN_FALSE
+    }
+    if entry.win_gen != win.gen {
+        let _ = state.window_targets.remove(win.hwnd)
+        set_last_nt_error(ST_NOT_FOUND, true)
+        return WIN_FALSE
+    }
+    let obj_id = target_slot_get(entry, target_type)
+    if obj_id == 0u64 {
+        set_last_nt_error(ST_NOT_FOUND, true)
+        return WIN_FALSE
+    }
+    let updated = target_slot_set(entry, target_type, 0u64)
+    if target_entry_empty(updated) {
+        let _ = state.window_targets.remove(win.hwnd)
+    } else {
+        state.window_targets.insert(win.hwnd, updated)
+    }
+    close_target_obj_ref(mut state, obj_id)
+    WIN_TRUE
+}
+
+/// `NtUserGetDCompositionHwndBitmap` (2 args) -> `BOOL`.
+priv fn fn_nt_user_get_dcomp_hwnd_bitmap(
+    mut state: Win32uFState,
+    hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_va == 0u64 { return WIN_FALSE }
+    let win = match lookup_dcomp_window(hwnd) {
+        .Valid(w) => w
+        .InvalidHandle => {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return WIN_FALSE
+        }
+        .SpecialWindow => { return WIN_FALSE }
+    }
+    if !valid_io(out_va, 8u64, true) { return WIN_FALSE }
+    let .Some((dib_hbm, _, _)) = ensure_window_redirection_dib(win) else {
+        set_last_nt_error(ST_GRAPHICS_REDIR_DISABLED, true)
+        return WIN_FALSE
+    }
+    prune_dead_window_targets(mut state)
+    let entry = get_or_init_target_entry(mut state, win)
+    let obj_id = entry.bitmap_id
+    if obj_id != 0u64 {
+        if state.bitmap_objs.lookup(obj_id) is .Some(bm) {
+            state.bitmap_objs.insert(obj_id, DCompBitmapObj {
+                id: bm.id, hwnd: bm.hwnd, dib_bitmap: dib_hbm, refs: bm.refs + 1u32,
+            })
+        } else {
+            obj_id = 0u64
+        }
+    }
+    if obj_id == 0u64 {
+        obj_id = alloc_comp_obj_id(mut state)
+        state.bitmap_objs.insert(obj_id, DCompBitmapObj {
+            id: obj_id, hwnd: win.hwnd, dib_bitmap: dib_hbm, refs: 2u32,
+        })
+        let updated = entry
+        updated.bitmap_id = obj_id
+        state.window_targets.insert(win.hwnd, updated)
+    }
+    let .Some(handle) = alloc_tracked_handle(mut state, .DCompHwndBitmap, obj_id) else {
+        close_bitmap_obj_ref(mut state, obj_id)
+        return WIN_FALSE
+    }
+    if !wr_io_u64(out_va, handle) {
+        let _ = state.local_handles.remove(handle)
+        Win32uFHost.close_kernel_handle(handle)
+        close_bitmap_obj_ref(mut state, obj_id)
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+/// `NtUserHwndQueryRedirectionInfo` (4 args) -> `BOOL`.
+priv fn fn_nt_user_hwnd_query_redirection_info(
+    mut state: Win32uFState,
+    hwnd: u64,
+    info_class: u32,
+    out_buf: u64,
+    inout_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(win) = Win32uFHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if win.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if info_class.cast_signed() >= 5i32 {
+        set_last_nt_error(ST_INVALID_INFO_CLASS, true)
+        return WIN_FALSE
+    }
+    let .Some(target) = resolve_redirection_window(win) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    let .Some(caller_size) = rd_target_u32(inout_size) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if info_class == REDIR_CLASS_DWM_PRIVATE {
+        set_last_nt_error(ST_ACCESS_DENIED, true)
+        return WIN_FALSE
+    }
+    let req_size: u64 = match info_class {
+        0u32 => 0x20u64
+        1u32 => 0x10u64
+        2u32 => 0x04u64
+        _ => {
+            set_last_nt_error(ST_INVALID_INFO_CLASS, true)
+            return WIN_FALSE
+        }
+    }
+    if out_buf == 0u64 {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if caller_size.to_u64() < req_size {
+        set_last_nt_error(ST_INVALID_BUFFER_SIZE, true)
+        return WIN_FALSE
+    }
+    let c0_flags: u32 = 0u32
+    let c0_luid: u64 = 0u64
+    if info_class == REDIR_CLASS_DX_SHARED_SURFACE {
+        let .Some(in_buf) = rd_io_bytes(out_buf, 0x20u64) else {
+            set_last_nt_error(ST_INVALID_PARAMETER, true)
+            return WIN_FALSE
+        }
+        c0_flags = le_u32(in_buf.view_of(), 4u64)
+        c0_luid = le_u64(in_buf.view_of(), 16u64)
+        if (c0_flags & (0xFFFF_FFFFu32 ^ REDIR_INPUT_FLAG_SYNC_LUID)) != 0u32 {
+            set_last_nt_error(ST_INVALID_PARAMETER, true)
+            return WIN_FALSE
+        }
+    }
+    if ranges_overlap(out_buf, req_size, inout_size, 4u64)
+        || !valid_io(out_buf, req_size, true)
+        || !valid_io(inout_size, 4u64, true)
+    {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if !Win32uFHost.dwm_is_composition_enabled() {
+        set_last_nt_error(ST_GRAPHICS_REDIR_DISABLED, true)
+        return WIN_FALSE
+    }
+    let .Some(target_cur) = Win32uFHost.window_snap(target.hwnd) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if (target_cur.exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0u32 {
+        set_last_nt_error(ST_GRAPHICS_REDIR_DISABLED, true)
+        return WIN_FALSE
+    }
+    let out = std.bytes.Bytes.with_capacity(0x20u64)
+    match ensure_window_redirection_dib(target_cur) {
+        .Some((hbm, w_px, h_px)) => {
+            let luid = Win32uFHost.ccd_adapter_luid()
+            prune_dead_window_targets(mut state)
+            let entry = get_or_init_target_entry(mut state, target_cur)
+            let sync_mis = info_class == REDIR_CLASS_DX_SHARED_SURFACE
+                && (c0_flags & REDIR_INPUT_FLAG_SYNC_LUID) != 0u32
+                && c0_luid != luid
+            let flags = entry.redir_present_flags
+            let uid = entry.redir_update_id
+            let rev = entry.redir_revision
+            if uid == 0u64
+                || entry.redir_dib_hbm != hbm
+                || entry.redir_dib_w != w_px
+                || entry.redir_dib_h != h_px
+                || sync_mis
+            {
+                let u_next = wrap_add_u64(uid, 1u64)
+                let r_next = wrap_add_u64(rev, 1u64)
+                uid = if u_next == 0u64 { 1u64 } else { u_next }
+                rev = if r_next == 0u64 { 1u64 } else { r_next }
+                entry.redir_update_id = uid
+                entry.redir_revision = rev
+                entry.redir_dib_hbm = hbm
+                entry.redir_dib_w = w_px
+                entry.redir_dib_h = h_px
+                state.window_targets.insert(target_cur.hwnd, move entry)
+            }
+            let eff_uid = if (flags & REDIR_PRESENT_FLAG_HIGH_BIT) != 0u32 {
+                uid | (1u64 << 63u64)
+            } else {
+                uid
+            }
+            if info_class == REDIR_CLASS_DX_SHARED_SURFACE {
+                out.push_u32_le(DXGI_FORMAT_B8G8R8A8_UNORM)
+                out.push_u32_le(flags)
+                out.push_u64_le(eff_uid)
+                out.push_u64_le(luid)
+                out.push_u64_le(0u64)
+            } else if info_class == REDIR_CLASS_UPDATE_ID {
+                out.push_u64_le(eff_uid)
+                out.push_u64_le(rev)
+            } else {
+                out.push_u32_le(flags)
+            }
+        }
+        .None => {
+            if info_class == REDIR_CLASS_DX_SHARED_SURFACE {
+                set_last_nt_error(ST_NOT_IMPLEMENTED, true)
+                return WIN_FALSE
+            } else if info_class == REDIR_CLASS_UPDATE_ID {
+                set_last_nt_error(ST_GRAPHICS_REDIR_DISABLED, true)
+                return WIN_FALSE
+            } else {
+                out.push_u32_le(REDIR_PRESENT_FLAG_NO_SURFACE)
+            }
+        }
+    }
+    if !wr_io_bytes(out_buf, out.view_of()) || !wr_io_u32(inout_size, req_size.to_u32()) {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+/// `NtUserHwndSetRedirectionInfo` (4 args) -> `BOOL`.
+priv fn fn_nt_user_hwnd_set_redirection_info(
+    mut state: Win32uFState,
+    hwnd: u64,
+    info_class: u32,
+    in_buf: u64,
+    in_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    let .Some(win) = Win32uFHost.window_snap(hwnd) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    let .Some(target) = resolve_redirection_window(win) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if info_class != REDIR_CLASS_PRESENT_FLAGS {
+        set_last_nt_error(ST_INVALID_INFO_CLASS, true)
+        return WIN_FALSE
+    }
+    if in_buf == 0u64 {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if in_size < 4u32 {
+        set_last_nt_error(ST_INVALID_BUFFER_SIZE, true)
+        return WIN_FALSE
+    }
+    let .Some(flags) = rd_target_u32(in_buf) else {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    if !Win32uFHost.dwm_is_composition_enabled() {
+        set_last_nt_error(ST_GRAPHICS_REDIR_DISABLED, true)
+        return WIN_FALSE
+    }
+    if (target.exstyle & WS_EX_NOREDIRECTIONBITMAP) != 0u32 {
+        set_last_nt_error(ST_INVALID_PARAMETER, true)
+        return WIN_FALSE
+    }
+    prune_dead_window_targets(mut state)
+    let entry = get_or_init_target_entry(mut state, target)
+    entry.redir_present_flags = flags
+    entry.redir_has_flags = true
+    state.window_targets.insert(target.hwnd, entry)
+    WIN_TRUE
+}

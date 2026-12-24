@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/messages.rs (adapted from
+// Wine 12.0-rc2 include/ntuser.h and dlls/win32u/message.c) and
+// crates/win32-rt/src/misc/win32u/queue_port.rs.
+// Copyright 2001 Alexandre Julliard, 2008 Maarten Lankhorst.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NtUserMessageCall` (`messages.rs`, 1 export) and CoreMessaging queue IOCP
+/// syscalls (`queue_port.rs`, 7 exports).
+namespace win32_win32u_f
+
+priv fn valid_timeout_params(info_va: u64) -> bool needs { Win32uFHost } {
+    if !valid_guest(info_va, 8u64, false) { return false }
+    let .Some(hi) = checked_add64(info_va, 8u64) else { return false }
+    if !valid_guest(hi, 8u64, true) { return false }
+    if Win32uFHost.heap_size(info_va) is .Some(n) {
+        if n < 16u64 { return false }
+    }
+    true
+}
+
+/// `NtUserMessageCall` (7 args) -> `LRESULT` (`i64`).
+priv fn fn_nt_user_message_call(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    info_va: u64,
+    kind: u32,
+    ansi: i32,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let is_ansi = ansi != WIN_FALSE
+    match kind {
+        0x029Eu32 => Win32uFHost.def_window_proc(is_ansi, hwnd, msg, wp, lp)
+        0x02B1u32 if info_va == 0u64 => Win32uFHost.send_message(is_ansi, hwnd, msg, wp, lp)
+        0x02B3u32 => {
+            if !valid_timeout_params(info_va) {
+                set_last_error(ERR_NOACCESS)
+                return 0i64
+            }
+            let .Some(flags) = rd_u32(info_va) else {
+                set_last_error(ERR_NOACCESS)
+                return 0i64
+            }
+            let .Some(timeout) = rd_u32(info_va + 4u64) else {
+                set_last_error(ERR_NOACCESS)
+                return 0i64
+            }
+            let (delivered, result) = Win32uFHost.send_message_timeout(
+                is_ansi, hwnd, msg, wp, lp, flags, timeout,
+            )
+            // NT reverses outputs relative to USER32: writes `delivered` to +8 and returns `result`.
+            if !valid_timeout_params(info_va) {
+                set_last_error(ERR_NOACCESS)
+                return 0i64
+            }
+            let _ = wr_u64(info_va + 8u64, delivered.cast_unsigned().to_u64())
+            result.cast_signed()
+        }
+        0x02B7u32 => Win32uFHost.send_notify_message(is_ansi, hwnd, msg, wp, lp).to_i64()
+        _ => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            0i64
+        }
+    }
+}
+
+/// `NtUserInitThreadCoreMessagingIocp` (1 arg) -> `HANDLE`.
+priv fn fn_nt_user_init_thread_core_messaging_iocp(hwnd: u64) -> u64 needs { Win32uFHost } {
+    if hwnd != 0u64 {
+        return Win32uFHost.coremsg_attach_window(hwnd)
+    }
+    Win32uFHost.coremsg_init_or_get_iocp(true)
+}
+
+/// `NtUserGetQueueIocp` (0 args) -> `HANDLE`.
+priv fn fn_nt_user_get_queue_iocp() -> u64 needs { Win32uFHost } {
+    Win32uFHost.coremsg_init_or_get_iocp(false)
+}
+
+/// `NtUserRemoveQueueCompletion` (0 args) -> `u32`.
+priv fn fn_nt_user_remove_queue_completion() -> u32 needs { Win32uFHost } {
+    if Win32uFHost.coremsg_dispatcher_action(.Remove) { 1u32 } else { 0u32 }
+}
+
+/// `NtUserCancelQueueEventCompletionPacket` (0 args) -> `u32`.
+priv fn fn_nt_user_cancel_queue_event_completion_packet() -> u32 needs { Win32uFHost } {
+    if Win32uFHost.coremsg_dispatcher_action(.Cancel) { 1u32 } else { 0u32 }
+}
+
+/// `NtUserReassociateQueueEventCompletionPacket` (0 args) -> `u32`.
+priv fn fn_nt_user_reassociate_queue_event_completion_packet() -> u32 needs { Win32uFHost } {
+    if Win32uFHost.coremsg_dispatcher_action(.Rearm) { 1u32 } else { 0u32 }
+}
+
+/// `NtUserDrainThreadCoreMessagingCompletions` (0 args) -> `u32`.
+priv fn fn_nt_user_drain_thread_core_messaging_completions() -> u32 needs { Win32uFHost } {
+    if Win32uFHost.coremsg_dispatcher_action(.Drain) { 1u32 } else { 0u32 }
+}
+
+/// `NtUserDrainThreadCoreMessagingCompletions2` (1 arg) -> `u32`.
+priv fn fn_nt_user_drain_thread_core_messaging_completions2(hwnd: u64) -> u32 needs { Win32uFHost } {
+    let .Some(win) = Win32uFHost.window_snap(hwnd) else { return 0u32 }
+    if win.tid != Win32uFHost.current_tid() || win.destroying { return 0u32 }
+    if Win32uFHost.coremsg_window_registered(hwnd)
+        && Win32uFHost.coremsg_dispatcher_action(.Drain)
+    {
+        1u32
+    } else {
+        0u32
+    }
+}

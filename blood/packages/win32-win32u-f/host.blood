@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (slice 0x55) and Wine 12.0-rc2
+// dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Win32uFHost`) routing cross-package window,
+/// class, message, input, monitor, GDI, DComp/DWM, KMT, RIM, registry, kernel
+/// handle, IAM, and cross-thread queue operations out of the pure-Blood
+/// `win32_win32u_f` package. Default `Win32uFHost.Unavailable` fails closed.
+namespace win32_win32u_f
+
+/// Snapshot of a live window's core metadata (`user32::window`).
+@derive(Default, Eq, Show)
+pub struct WindowSnap {
+    pub hwnd: u64 = 0u64
+    pub gen: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub parent: u64 = 0u64
+    pub owner: u64 = 0u64
+    pub visible: bool = false
+    pub enabled: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub topmost: bool = false
+    pub message_only: bool = false
+    pub destroying: bool = false
+    pub native: bool = false
+    pub window_band: u32 = 1u32
+    pub extra_len: u64 = 0u64
+    pub rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub client: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub normal: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub has_arranged: bool = false
+    pub arranged: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub has_inherited_monitor: bool = false
+    pub inherited_monitor: u64 = 0u64
+    pub has_override_dpi: bool = false
+    pub override_dpi: u32 = 0u32
+    pub dpi_changes_deferred: bool = false
+    pub has_deferred_dpi: bool = false
+    pub deferred_dpi: u32 = 0u32
+    pub has_pre_defer_dpi: bool = false
+    pub pre_defer_dpi: u32 = 0u32
+    pub dialog_ctrl_dpi_behavior: u32 = 0u32
+    pub has_touchpad_reg: bool = false
+    pub has_ime_notified: bool = false
+    pub ime_show_notified: bool = false
+    pub has_builtin_class: bool = false
+}
+
+/// Snapshot of a registered window class (`user32::class`).
+pub struct ClassSnap {
+    pub atom: u16
+    pub name: str
+    pub system: bool
+    pub unicode: bool
+    pub style: u32
+    pub wndproc: u64
+    pub instance: u64
+    pub menu_name: u64
+}
+
+/// Parameters for creating a window via `NtUserCreateWindowEx`.
+pub struct CreateWindowReq {
+    pub exstyle: u32
+    pub class_atom: u16
+    pub title_units: Vec<u16>
+    pub style: u32
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub parent: u64
+    pub menu: u64
+    pub instance: u64
+    pub param: u64
+    pub class_ptr: u64
+    pub name_ptr: u64
+}
+
+/// Active IAM access snapshot for a calling thread (`iam284`).
+@derive(Copy, Default, Eq, Show)
+pub struct IamAccessSnap {
+    pub desktop_gen: u64 = 0u64
+    pub callout_hwnd: u64 = 0u64
+    pub callout_gen: u64 = 0u64
+    pub behavior_mask: u32 = 0u32
+}
+
+/// Active mouse move/size drag snapshot for a thread (`async298`).
+@derive(Default, Eq, Show)
+pub struct ActiveDragSnap {
+    pub hwnd: u64 = 0u64
+    pub win_gen: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub drag_id: u64 = 0u64
+    pub is_mouse_move: bool = false
+    pub move_with_arrangement: bool = false
+    pub has_custom_dock: bool = false
+    pub custom_dock: CustomDockSession = CustomDockSession {}
+}
+
+/// Raw input device metadata (`rimquery`).
+@derive(Copy, Eq, Show)
+pub enum RawDeviceSnap {
+    Mouse
+    Keyboard
+    Hid { pub id: u64, pub location: u32, pub vendor_id: u16, pub product_id: u16, pub bluetooth: bool }
+}
+
+/// CoreMessaging dispatcher queue action (`queue_port`).
+@derive(Copy, Eq, Show)
+pub enum DispatcherAction {
+    Attach
+    Remove
+    Cancel
+    Rearm
+    Drain
+}
+
+/// Result of resolving an event handle (`dconn` / `composition`).
+@derive(Copy, Eq, Show)
+pub enum EventResolve {
+    InvalidHandle
+    WrongType
+    AccessDenied
+    Ok { pub obj_id: u64 }
+}
+
+/// Result of resolving a shared DComp resource handle (`share286`).
+@derive(Copy, Eq, Show)
+pub enum SharedResResolve {
+    ErrStatus(i32)
+    Ok { pub obj_id: u64, pub resource_type: u32, pub source_access: u32, pub has_trigger: bool }
+}
+
+/// Window placement and min/max defaults.
+@derive(Copy, Default, Eq, Show)
+pub struct MinMaxSnap {
+    pub min_track: Point = Point { x: 0i32, y: 0i32 }
+    pub max_track: Point = Point { x: 0i32, y: 0i32 }
+}
+
+/// Host service contract wired by `port-runner` (or test fixtures).
+/// Every method defaults to fail-closed behavior in `Win32uFHost.Unavailable`.
+pub service Win32uFHost default Win32uFHost.Unavailable {
+    // Memory probes & reservation generation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn guest_io_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn reserve_commit_guest_section(aligned_len: u64) -> Option<(u64, u64)>
+    fn release_guest_section(base: u64, len: u64)
+    fn section_gen_matches(base: u64, gen: u64) -> bool
+    fn ntstatus_to_dos_error(status: i32) -> u32
+
+    // Process / thread / module / registry / clock
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn resolve_thread_id(handle: u64) -> u32
+    fn is_known_process_pid(pid: u32) -> bool
+    fn is_self_process_handle(h: u64) -> bool
+    fn is_child_process_handle(h: u64) -> bool
+    fn job_allows_session_handle(h: u64) -> bool
+    fn get_module_handle(has_name: bool, name: str) -> u64
+    fn get_exe_path() -> Option<str>
+    fn query_no_interactive_services_dword() -> u32
+    fn interrupt_time_100ns() -> u64
+    fn mach_now_100ns() -> u64
+    fn mach_abs_to_100ns(ticks: u64) -> u64
+    fn is_qpc_frozen() -> bool
+    fn hardware_clock_pair() -> Option<(u64, u64, u64)>
+    fn delay_execution(rel_100ns: i64) -> i32
+    fn wait_multiple_objects(count: u32, objects_va: u64, wait_any: bool, rel_100ns: i64) -> i32
+
+    // Kernel handles / events / sections / tokens / files
+    fn alloc_kernel_handle(kind: OwnedHandleKind, obj_id: u64) -> u64
+    fn close_kernel_handle(handle: u64)
+    fn is_any_kernel_handle(handle: u64) -> bool
+    fn resolve_event(handle: u64, need_modify: bool) -> EventResolve
+    fn create_notification_event(manual_reset: bool, initial_signaled: bool) -> Option<(u64, u64)>
+    fn signal_event(obj_id: u64)
+    fn wait_event_blocking(obj_id: u64) -> bool
+    fn wake_sync_object(obj_id: u64)
+    fn open_current_process_token(desired_access: u32) -> Option<u64>
+    fn create_pagefile_section(aligned_size: u64) -> Result<(u64, u64), u32>
+    fn create_token_section() -> Option<u64>
+    fn open_token_section_handle(section_id: u64) -> u64
+    fn token_section_is_mapped(section_id: u64) -> bool
+    fn duplicate_object_to_self(source: u64) -> Result<u64, i32>
+    fn can_duplicate_comp_handle(handle: u64) -> bool
+    fn is_readable_disk_file(handle: u64) -> bool
+
+    // Window & class tables
+    fn window_exists(hwnd: u64) -> bool
+    fn window_snap(hwnd: u64) -> Option<WindowSnap>
+    fn window_same_gen(hwnd: u64, gen: u64) -> bool
+    fn window_class_snap(hwnd: u64) -> Option<ClassSnap>
+    fn is_child_of(child: u64, parent: u64) -> bool
+    fn top_level_windows() -> Vec<u64>
+    fn windows_of_thread(tid: u32) -> Vec<u64>
+    fn get_shell_window() -> u64
+    fn get_ancestor_parent(hwnd: u64) -> u64
+    fn hung_window_from_ghost(hwnd: u64) -> u64
+    fn set_window_builtin_class(hwnd: u64, name: str) -> bool
+    fn set_window_touchpad_reg(hwnd: u64, enabled: bool) -> bool
+    fn on_window_touchpad_unregistered(hwnd: u64)
+    fn set_window_foreground_self(hwnd: u64, enabled: bool) -> bool
+    fn set_window_ime_notified(hwnd: u64, visible: bool) -> bool
+    fn get_window_feedback(hwnd: u64, slot: u32) -> Option<bool>
+    fn set_window_feedback(hwnd: u64, slot: u32, has_val: bool, val: bool) -> bool
+    fn set_window_dialog_dpi_behavior(hwnd: u64, mask: u32, values: u32) -> bool
+    fn set_window_dialog_pointer(hwnd: u64, ptr: u64) -> bool
+    fn set_window_msgbox(hwnd: u64) -> bool
+    fn set_window_band(hwnd: u64, expected: u32, band: u32) -> bool
+    fn uiaccess_zorder_enabled() -> bool
+    fn set_window_override_dpi(hwnd: u64, has_val: bool, dpi: u32)
+    fn set_window_dpi_defer(hwnd: u64, deferred: bool, has_def: bool, def_dpi: u32, has_pre: bool, pre_dpi: u32)
+    fn set_window_normal_rect(hwnd: u64, rect: Rect)
+    fn set_window_arranged_rect(hwnd: u64, has_val: bool, rect: Rect)
+    fn set_window_inherited_monitor(hwnd: u64, has_val: bool, hmon: u64)
+    fn set_window_max_state(hwnd: u64, restore_maximized: bool, maximized: bool, minimized: bool, style: u32)
+    fn get_window_dpi(hwnd: u64) -> u32
+    fn global_window_dpi() -> u32
+    fn apply_dpi_change(hwnd: u64, old_dpi: u32, new_dpi: u32)
+    fn default_minmax(style: u32, exstyle: u32) -> MinMaxSnap
+    fn maximize_bounds_for(hwnd: u64) -> Option<Rect>
+    fn show_window(hwnd: u64, cmd: i32) -> i32
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32, sync_native: bool) -> i32
+    fn get_window_rect(hwnd: u64) -> Option<Rect>
+    fn set_window_restore_to_maximized(hwnd: u64)
+    fn is_window_visible(hwnd: u64) -> bool
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn effective_child_enabled(hwnd: u64) -> bool
+    fn screen_to_client(hwnd: u64, pt: Point) -> Option<Point>
+    fn client_to_screen(hwnd: u64, pt: Point) -> Option<Point>
+    fn child_window_from_point_ex(parent: u64, pt: Point, flags: u32) -> u64
+    fn create_window_ex(req: CreateWindowReq) -> u64
+    fn create_hidden_static_window() -> u64
+    fn destroy_window(hwnd: u64) -> i32
+    fn native_window_minimize(hwnd: u64, minimized: bool)
+
+    // Window classes
+    fn find_class(name: str) -> Option<ClassSnap>
+    fn project_wow_class(name: str, instance: u64) -> Result<u64, u32>
+    fn unload_class_module(selector: u16) -> bool
+    fn wow_cleanup_accelerators_only() -> bool
+    fn register_class(
+        name: str, style: u32, wndproc: u64, cls_extra: i32, wnd_extra: i32,
+        instance: u64, icon: u64, icon_sm: u64, cursor: u64, background: u64,
+        menu_name: u64, unicode: bool,
+    ) -> u16
+    fn fill_class_info(atom: u16, wc_va: u64)
+    fn unregister_class_atom(atom: u16, instance: u64) -> i32
+
+    // Messages, queues, hooks, timers, CoreMessaging
+    fn has_queue(tid: u32) -> bool
+    fn is_hung_app_window(hwnd: u64) -> bool
+    fn thread_is_hung(tid: u32, timeout_ms: u32) -> bool
+    fn def_window_proc(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message_timeout(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64, flags: u32, timeout: u32) -> (i32, u64)
+    fn send_notify_message(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64)
+    fn notify_setting_change(spi_action: u32)
+    fn peek_message_w(hwnd: u64, min_msg: u32, max_msg: u32, remove: bool) -> Option<Msg>
+    fn post_quit_message(code: i32)
+    fn msg_wait_drag_events(timeout_ms: u32) -> u32
+    fn do_init_message_pump_hook() -> i32
+    fn do_uninit_message_pump_hook() -> i32
+    fn set_thread_state(st: i32, mask: i32) -> u32
+    fn validate_timer_callback(proc_va: u64) -> i32
+    fn query_thread_user_flags(tid: u32) -> u32
+    fn set_thread_user_flags(tid: u32, val: u64) -> bool
+    fn coremsg_init_or_get_iocp(create: bool) -> u64
+    fn coremsg_attach_window(hwnd: u64) -> u64
+    fn coremsg_window_registered(hwnd: u64) -> bool
+    fn coremsg_dispatcher_action(action: DispatcherAction) -> bool
+    fn post_thread_work(tid: u32, work_id: u64) -> bool
+
+    // Input, cursor, IME, keyboard layout, foreground, clipboard, menu, station, misc
+    fn async_key_down(vk: u8) -> bool
+    fn inject_keyboard(vk: u16, flags: u32) -> bool
+    fn inject_mouse_wheel(delta_u32: u32) -> bool
+    fn set_capture(hwnd: u64)
+    fn capture_window() -> u64
+    fn clear_capture_if_owner(owner: u64) -> u64
+    fn get_cursor() -> u64
+    fn set_cursor(h: u64)
+    fn show_cursor(show: i32) -> i32
+    fn load_system_cursor(id: u32) -> u64
+    fn hide_cursor_no_capture() -> u64
+    fn clip_cursor(has_rect: bool, rect: Rect) -> i32
+    fn link_dpi_cursor(base_cursor: u64, dpi_cursor: u64, dpi: u32) -> i32
+    fn get_keyboard_layout(tid: u32) -> u64
+    fn loaded_keyboard_layouts() -> Vec<u64>
+    fn load_keyboard_layout_checked(klid_wstr: [u16], flags: u32, expected: u64) -> u64
+    fn unload_keyboard_layout(hkl: u64)
+    fn set_thread_layout_handles(layout: u64, old_layout: u64) -> i32
+    fn force_enable_numpad_translation(force: i32) -> u64
+    fn auto_promote_mouse_in_pointer(promote: u32) -> i32
+    fn promote_mouse_in_pointer() -> i32
+    fn is_thread_queue_attached(tid: u32) -> i32
+    fn get_foreground_window() -> u64
+    fn set_foreground_window(hwnd: u64) -> i32
+    fn set_active_window(hwnd: u64, allow_unlock: bool)
+    fn foreground_locked() -> bool
+    fn allow_foreground_activation() -> i32
+    fn clipboard_has_data_or_owner() -> bool
+    fn enable_per_monitor_menu_scaling() -> i32
+    fn mn_drag_leave() -> i32
+    fn mn_drag_hit(pt: Point, cy_drag: i32) -> Option<(u64, u64, u32, u32)>
+    fn is_valid_user_handle(h: u64) -> bool
+    fn dde_monitor_error(targets: [u32], payload: [u8]) -> u32
+    fn set_auto_rotation(enable: bool) -> i32
+    fn set_convertible_slate_override(val: i32)
+    fn set_system_docked_override(val: i32)
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool
+    fn on_input_desktop() -> bool
+    fn input_desktop_id() -> Option<u64>
+    fn get_system_metrics(index: i32) -> i32
+    fn get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32
+    fn get_thread_dpi_ctx() -> i64
+    fn set_thread_dpi_ctx(ctx: i64) -> i64
+    fn get_window_dpi_ctx(hwnd: u64) -> i64
+    fn dpi_from_ctx(ctx: i64) -> u32
+    fn awareness_from_ctx(ctx: i64) -> i32
+    fn imm_default_context() -> u64
+    fn imm_set_open_and_conv(himc: u64, open: bool, conv: u32) -> bool
+
+    // GDI & monitors & KMT & RIM
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_sys_color_brush(idx: i32) -> u64
+    fn gdi_fill_rect(hdc: u64, rect: Rect, brush: u64) -> i32
+    fn gdi_window_dib(hwnd: u64, w: i32, h: i32) -> u64
+    fn gdi_forget_window_dc(hwnd: u64)
+    fn gdi_blit_bgra(hdc: u64, x: i32, y: i32, cx: i32, cy: i32, bgra: [u8], rop: u32) -> i32
+    fn monitor_count() -> u64
+    fn monitor_id_at(index: u64) -> Option<u32>
+    fn display_is_powered_on(monitor_id: u32) -> bool
+    fn headless_raster(monitor_id: u32) -> Option<(u32, u64, u64)>
+    fn monitor_display_source(name: str) -> Option<u32>
+    fn monitor_info(hmon: u64) -> Option<(Rect, Rect)>
+    fn monitor_from_point(pt: Point, flags: u32) -> u64
+    fn monitor_from_rect(rect: Rect, flags: u32) -> u64
+    fn primary_work_area() -> Rect
+    fn work_area_for_window(hwnd: u64) -> Rect
+    fn monitor_dpi_for_window(hwnd: u64) -> u32
+    fn ccd_adapter_luid() -> u64
+    fn kmt_adapter_luid(h_adapter: u32) -> Result<u64, i32>
+    fn kmt_device_luid(h_device: u32) -> Result<u64, i32>
+    fn vblank_disconnect()
+    fn dupl_set_software_cursor(enabled: bool)
+    fn resolve_raw_input_device(h: u64) -> Option<RawDeviceSnap>
+    fn find_raw_input_device_by_path(path: str) -> Option<u64>
+    fn raw_hid_preparsed_bytes(hid_id: u64) -> Vec<u8>
+
+    // IAM / custom dock / SWM callout / cross-slice DComp hooks
+    fn iam_access(tid: u32) -> Option<IamAccessSnap>
+    fn same_track_callout_active(tid: u32, desk_gen: u64, hwnd: u64, callout_gen: u64, beh: u32) -> bool
+    fn custom_dock_grant_valid(tid: u32, desk_gen: u64, callout_gen: u64) -> bool
+    fn active_move_drag_for_thread(tid: u32) -> Option<ActiveDragSnap>
+    fn is_active_move_drag(hwnd: u64, drag_id: u64) -> bool
+    fn get_custom_dock_session(hwnd: u64, drag_id: u64) -> Option<CustomDockSession>
+    fn set_custom_dock_session(hwnd: u64, drag_id: u64, expected_seq: u64, has_val: bool, session: CustomDockSession) -> bool
+    fn bind_custom_dock(hwnd: u64, drag_id: u64, session: CustomDockSession, has_prev: bool, prev_hwnd: u64, prev_gen: u64) -> bool
+    fn send_swm_callout_timeout(
+        custom_hwnd: u64, registrar_tid: u32, desk_gen: u64, callout_gen: u64,
+        drag_hwnd: u64, drag_id: u64, info: ShellCalloutInfo, timeout_ms: u32,
+    ) -> Option<ShellCalloutInfo>
+    fn dwm_is_composition_enabled() -> bool
+    fn composition_clock() -> Option<(u64, u64)>
+    fn create_surface_handle(desired_access: u32) -> (i32, u64)
+    fn latest_frame_id(frame_id_type: i32) -> Option<u64>
+    fn kernel_frame_statistics() -> ([u8; 40], [u8; 20])
+    fn query_frame_statistics(fid: u64) -> Option<([u8; 24], Vec<u8>)>
+    fn query_target_statistics(fid: u64, target_id_bytes: [u8]) -> Option<[u8; 72]>
+    fn begin_empty_frame(target: i64, period: i64, caps: [u32; 5]) -> u64
+    fn confirm_empty_frame(fid: u64, stats: CompositionFrameStats)
+    fn wait_connection_sync(conn_id: u64, deferred: bool, ticket: u64, timeout_ms: u32) -> i32
+    fn wait_channel_completions(channel: u32, all: bool) -> i32
+    fn on_channel_commit_cross(channel: u32)
+    fn on_channel_retire_sibling(channel: u32)
+    fn complete_visual_capture(capture_id: u64, cancelled: bool)
+    fn resolve_shared_resource(handle: u64) -> SharedResResolve
+    fn create_shared_resource(res_type: u32) -> Result<(u64, bool), i32>
+    fn open_shared_resource(handle: u64, res_type: u32, writer: bool) -> SharedResResolve
+    fn claim_shared_resource(obj_id: u64, writer: bool) -> Option<u32>
+    fn release_shared_resource_lease(obj_id: u64, writer: bool, rollback: bool, prev_reader: u32)
+    fn release_shared_resource_obj(obj_id: u64)
+    fn export_shared_resource(obj_id: u64, access: u32) -> Result<u64, i32>
+    fn set_shared_trigger_time(obj_id: u64, has_time: bool, time: i64)
+}
+
+priv fn fallback_ntstatus_to_dos(status: i32) -> u32 {
+    match status {
+        0i32 => ERR_SUCCESS
+        -0x3FFF_FFF3i32 => ERR_INVALID_PARAMETER
+        -0x3FFF_FFF8i32 => ERR_INVALID_HANDLE
+        -0x3FFF_FFDEi32 => ERR_ACCESS_DENIED
+        -0x3FFF_FFFBi32 => ERR_NOACCESS
+        -0x3FFF_FFE9i32 => ERR_NOT_ENOUGH_MEMORY
+        -0x3FFF_FF45i32 => ERR_NOT_SUPPORTED
+        -0x3FFF_FDDBi32 => ERR_NOT_FOUND
+        -0x3FFF_FFFEi32 => 1u32
+        _ => 31u32
+    }
+}
+
+/// Fail-closed default layer used when no runtime host is wired.
+pub layer Win32uFHost.Unavailable: Win32uFHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < 0x1000u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn guest_io_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr < 0x1000u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None }
+    fn release_guest_section(_base: u64, _len: u64) {}
+    fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
+
+    fn current_pid() -> u32 { 1u32 }
+    fn current_tid() -> u32 { 1u32 }
+    fn resolve_thread_id(_handle: u64) -> u32 { 0u32 }
+    fn is_known_process_pid(_pid: u32) -> bool { false }
+    fn is_self_process_handle(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn job_allows_session_handle(_h: u64) -> bool { false }
+    fn get_module_handle(_has_name: bool, _name: str) -> u64 { 0u64 }
+    fn get_exe_path() -> Option<str> { .None }
+    fn query_no_interactive_services_dword() -> u32 { 0u32 }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn mach_now_100ns() -> u64 { 0u64 }
+    fn mach_abs_to_100ns(_ticks: u64) -> u64 { 0u64 }
+    fn is_qpc_frozen() -> bool { false }
+    fn hardware_clock_pair() -> Option<(u64, u64, u64)> { .None }
+    fn delay_execution(_rel_100ns: i64) -> i32 { ST_NOT_SUPPORTED }
+    fn wait_multiple_objects(_count: u32, _objects_va: u64, _wait_any: bool, _rel_100ns: i64) -> i32 { ST_NOT_SUPPORTED }
+
+    fn alloc_kernel_handle(_kind: OwnedHandleKind, _obj_id: u64) -> u64 { 0u64 }
+    fn close_kernel_handle(_handle: u64) {}
+    fn is_any_kernel_handle(_handle: u64) -> bool { false }
+    fn resolve_event(_handle: u64, _need_modify: bool) -> EventResolve { .InvalidHandle }
+    fn create_notification_event(_manual_reset: bool, _initial_signaled: bool) -> Option<(u64, u64)> { .None }
+    fn signal_event(_obj_id: u64) {}
+    fn wait_event_blocking(_obj_id: u64) -> bool { false }
+    fn wake_sync_object(_obj_id: u64) {}
+    fn open_current_process_token(_desired_access: u32) -> Option<u64> { .None }
+    fn create_pagefile_section(_aligned_size: u64) -> Result<(u64, u64), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn create_token_section() -> Option<u64> { .None }
+    fn open_token_section_handle(_section_id: u64) -> u64 { 0u64 }
+    fn token_section_is_mapped(_section_id: u64) -> bool { false }
+    fn duplicate_object_to_self(_source: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn can_duplicate_comp_handle(_handle: u64) -> bool { false }
+    fn is_readable_disk_file(_handle: u64) -> bool { false }
+
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowSnap> { .None }
+    fn window_same_gen(_hwnd: u64, _gen: u64) -> bool { false }
+    fn window_class_snap(_hwnd: u64) -> Option<ClassSnap> { .None }
+    fn is_child_of(_child: u64, _parent: u64) -> bool { false }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn windows_of_thread(_tid: u32) -> Vec<u64> { [] }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn get_ancestor_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn hung_window_from_ghost(_hwnd: u64) -> u64 { 0u64 }
+    fn set_window_builtin_class(_hwnd: u64, _name: str) -> bool { false }
+    fn set_window_touchpad_reg(_hwnd: u64, _enabled: bool) -> bool { false }
+    fn on_window_touchpad_unregistered(_hwnd: u64) {}
+    fn set_window_foreground_self(_hwnd: u64, _enabled: bool) -> bool { false }
+    fn set_window_ime_notified(_hwnd: u64, _visible: bool) -> bool { false }
+    fn get_window_feedback(_hwnd: u64, _slot: u32) -> Option<bool> { .None }
+    fn set_window_feedback(_hwnd: u64, _slot: u32, _has_val: bool, _val: bool) -> bool { false }
+    fn set_window_dialog_dpi_behavior(_hwnd: u64, _mask: u32, _values: u32) -> bool { false }
+    fn set_window_dialog_pointer(_hwnd: u64, _ptr: u64) -> bool { false }
+    fn set_window_msgbox(_hwnd: u64) -> bool { false }
+    fn set_window_band(_hwnd: u64, _expected: u32, _band: u32) -> bool { false }
+    fn uiaccess_zorder_enabled() -> bool { false }
+    fn set_window_override_dpi(_hwnd: u64, _has_val: bool, _dpi: u32) {}
+    fn set_window_dpi_defer(_hwnd: u64, _deferred: bool, _has_def: bool, _def_dpi: u32, _has_pre: bool, _pre_dpi: u32) {}
+    fn set_window_normal_rect(_hwnd: u64, _rect: Rect) {}
+    fn set_window_arranged_rect(_hwnd: u64, _has_val: bool, _rect: Rect) {}
+    fn set_window_inherited_monitor(_hwnd: u64, _has_val: bool, _hmon: u64) {}
+    fn set_window_max_state(_hwnd: u64, _restore_maximized: bool, _maximized: bool, _minimized: bool, _style: u32) {}
+    fn get_window_dpi(_hwnd: u64) -> u32 { 96u32 }
+    fn global_window_dpi() -> u32 { 96u32 }
+    fn apply_dpi_change(_hwnd: u64, _old_dpi: u32, _new_dpi: u32) {}
+    fn default_minmax(_style: u32, _exstyle: u32) -> MinMaxSnap { MinMaxSnap {} }
+    fn maximize_bounds_for(_hwnd: u64) -> Option<Rect> { .None }
+    fn show_window(_hwnd: u64, _cmd: i32) -> i32 { WIN_FALSE }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32, _sync_native: bool) -> i32 { WIN_FALSE }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn set_window_restore_to_maximized(_hwnd: u64) {}
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn effective_child_enabled(_hwnd: u64) -> bool { false }
+    fn screen_to_client(_hwnd: u64, _pt: Point) -> Option<Point> { .None }
+    fn client_to_screen(_hwnd: u64, _pt: Point) -> Option<Point> { .None }
+    fn child_window_from_point_ex(_parent: u64, _pt: Point, _flags: u32) -> u64 { 0u64 }
+    fn create_window_ex(_req: CreateWindowReq) -> u64 { 0u64 }
+    fn create_hidden_static_window() -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> i32 { WIN_FALSE }
+    fn native_window_minimize(_hwnd: u64, _minimized: bool) {}
+
+    fn find_class(_name: str) -> Option<ClassSnap> { .None }
+    fn project_wow_class(_name: str, _instance: u64) -> Result<u64, u32> { .Err(ERR_CLASS_DOES_NOT_EXIST) }
+    fn unload_class_module(_selector: u16) -> bool { false }
+    fn wow_cleanup_accelerators_only() -> bool { false }
+    fn register_class(
+        _name: str, _style: u32, _wndproc: u64, _cls_extra: i32, _wnd_extra: i32,
+        _instance: u64, _icon: u64, _icon_sm: u64, _cursor: u64, _background: u64,
+        _menu_name: u64, _unicode: bool,
+    ) -> u16 { 0u16 }
+    fn fill_class_info(_atom: u16, _wc_va: u64) {}
+    fn unregister_class_atom(_atom: u16, _instance: u64) -> i32 { WIN_FALSE }
+
+    fn has_queue(_tid: u32) -> bool { false }
+    fn is_hung_app_window(_hwnd: u64) -> bool { false }
+    fn thread_is_hung(_tid: u32, _timeout_ms: u32) -> bool { false }
+    fn def_window_proc(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_timeout(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _flags: u32, _timeout: u32) -> (i32, u64) { (WIN_FALSE, 0u64) }
+    fn send_notify_message(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i32 { WIN_FALSE }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {}
+    fn notify_setting_change(_spi_action: u32) {}
+    fn peek_message_w(_hwnd: u64, _min_msg: u32, _max_msg: u32, _remove: bool) -> Option<Msg> { .None }
+    fn post_quit_message(_code: i32) {}
+    fn msg_wait_drag_events(_timeout_ms: u32) -> u32 { WAIT_FAILED_VAL }
+    fn do_init_message_pump_hook() -> i32 { WIN_FALSE }
+    fn do_uninit_message_pump_hook() -> i32 { WIN_FALSE }
+    fn set_thread_state(_st: i32, _mask: i32) -> u32 { 0u32 }
+    fn validate_timer_callback(_proc_va: u64) -> i32 { WIN_FALSE }
+    fn query_thread_user_flags(_tid: u32) -> u32 { 0u32 }
+    fn set_thread_user_flags(_tid: u32, _val: u64) -> bool { false }
+    fn coremsg_init_or_get_iocp(_create: bool) -> u64 { 0u64 }
+    fn coremsg_attach_window(_hwnd: u64) -> u64 { 0u64 }
+    fn coremsg_window_registered(_hwnd: u64) -> bool { false }
+    fn coremsg_dispatcher_action(_action: DispatcherAction) -> bool { false }
+    fn post_thread_work(_tid: u32, _work_id: u64) -> bool { false }
+
+    fn async_key_down(_vk: u8) -> bool { false }
+    fn inject_keyboard(_vk: u16, _flags: u32) -> bool { false }
+    fn inject_mouse_wheel(_delta_u32: u32) -> bool { false }
+    fn set_capture(_hwnd: u64) {}
+    fn capture_window() -> u64 { 0u64 }
+    fn clear_capture_if_owner(_owner: u64) -> u64 { 0u64 }
+    fn get_cursor() -> u64 { 0u64 }
+    fn set_cursor(_h: u64) {}
+    fn show_cursor(_show: i32) -> i32 { 0i32 }
+    fn load_system_cursor(_id: u32) -> u64 { 0u64 }
+    fn hide_cursor_no_capture() -> u64 { 0u64 }
+    fn clip_cursor(_has_rect: bool, _rect: Rect) -> i32 { WIN_FALSE }
+    fn link_dpi_cursor(_base_cursor: u64, _dpi_cursor: u64, _dpi: u32) -> i32 { WIN_FALSE }
+    fn get_keyboard_layout(_tid: u32) -> u64 { 0u64 }
+    fn loaded_keyboard_layouts() -> Vec<u64> { [] }
+    fn load_keyboard_layout_checked(_klid_wstr: [u16], _flags: u32, _expected: u64) -> u64 { 0u64 }
+    fn unload_keyboard_layout(_hkl: u64) {}
+    fn set_thread_layout_handles(_layout: u64, _old_layout: u64) -> i32 { WIN_FALSE }
+    fn force_enable_numpad_translation(_force: i32) -> u64 { 0u64 }
+    fn auto_promote_mouse_in_pointer(_promote: u32) -> i32 { WIN_FALSE }
+    fn promote_mouse_in_pointer() -> i32 { WIN_FALSE }
+    fn is_thread_queue_attached(_tid: u32) -> i32 { WIN_FALSE }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_foreground_window(_hwnd: u64) -> i32 { WIN_FALSE }
+    fn set_active_window(_hwnd: u64, _allow_unlock: bool) {}
+    fn foreground_locked() -> bool { false }
+    fn allow_foreground_activation() -> i32 { WIN_FALSE }
+    fn clipboard_has_data_or_owner() -> bool { false }
+    fn enable_per_monitor_menu_scaling() -> i32 { WIN_FALSE }
+    fn mn_drag_leave() -> i32 { WIN_FALSE }
+    fn mn_drag_hit(_pt: Point, _cy_drag: i32) -> Option<(u64, u64, u32, u32)> { .None }
+    fn is_valid_user_handle(_h: u64) -> bool { false }
+    fn dde_monitor_error(_targets: [u32], _payload: [u8]) -> u32 { 0x400Fu32 }
+    fn set_auto_rotation(_enable: bool) -> i32 { WIN_FALSE }
+    fn set_convertible_slate_override(_val: i32) {}
+    fn set_system_docked_override(_val: i32) {}
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { false }
+    fn on_input_desktop() -> bool { false }
+    fn input_desktop_id() -> Option<u64> { .None }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_system_metrics_for_dpi(_index: i32, _dpi: u32) -> i32 { 0i32 }
+    fn get_thread_dpi_ctx() -> i64 { 0i64 }
+    fn set_thread_dpi_ctx(_ctx: i64) -> i64 { 0i64 }
+    fn get_window_dpi_ctx(_hwnd: u64) -> i64 { 0i64 }
+    fn dpi_from_ctx(_ctx: i64) -> u32 { 96u32 }
+    fn awareness_from_ctx(_ctx: i64) -> i32 { 0i32 }
+    fn imm_default_context() -> u64 { 0u64 }
+    fn imm_set_open_and_conv(_himc: u64, _open: bool, _conv: u32) -> bool { false }
+
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_sys_color_brush(_idx: i32) -> u64 { 0u64 }
+    fn gdi_fill_rect(_hdc: u64, _rect: Rect, _brush: u64) -> i32 { 0i32 }
+    fn gdi_window_dib(_hwnd: u64, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn gdi_forget_window_dc(_hwnd: u64) {}
+    fn gdi_blit_bgra(_hdc: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _bgra: [u8], _rop: u32) -> i32 { WIN_FALSE }
+    fn monitor_count() -> u64 { 0u64 }
+    fn monitor_id_at(_index: u64) -> Option<u32> { .None }
+    fn display_is_powered_on(_monitor_id: u32) -> bool { false }
+    fn headless_raster(_monitor_id: u32) -> Option<(u32, u64, u64)> { .None }
+    fn monitor_display_source(_name: str) -> Option<u32> { .None }
+    fn monitor_info(_hmon: u64) -> Option<(Rect, Rect)> { .None }
+    fn monitor_from_point(_pt: Point, _flags: u32) -> u64 { 0u64 }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { 0u64 }
+    fn primary_work_area() -> Rect { Rect {} }
+    fn work_area_for_window(_hwnd: u64) -> Rect { Rect {} }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn ccd_adapter_luid() -> u64 { 0u64 }
+    fn kmt_adapter_luid(_h_adapter: u32) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn kmt_device_luid(_h_device: u32) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn vblank_disconnect() {}
+    fn dupl_set_software_cursor(_enabled: bool) {}
+    fn resolve_raw_input_device(_h: u64) -> Option<RawDeviceSnap> { .None }
+    fn find_raw_input_device_by_path(_path: str) -> Option<u64> { .None }
+    fn raw_hid_preparsed_bytes(_hid_id: u64) -> Vec<u8> { [] }
+
+    fn iam_access(_tid: u32) -> Option<IamAccessSnap> { .None }
+    fn same_track_callout_active(_tid: u32, _desk_gen: u64, _hwnd: u64, _callout_gen: u64, _beh: u32) -> bool { false }
+    fn custom_dock_grant_valid(_tid: u32, _desk_gen: u64, _callout_gen: u64) -> bool { false }
+    fn active_move_drag_for_thread(_tid: u32) -> Option<ActiveDragSnap> { .None }
+    fn is_active_move_drag(_hwnd: u64, _drag_id: u64) -> bool { false }
+    fn get_custom_dock_session(_hwnd: u64, _drag_id: u64) -> Option<CustomDockSession> { .None }
+    fn set_custom_dock_session(_hwnd: u64, _drag_id: u64, _expected_seq: u64, _has_val: bool, _session: CustomDockSession) -> bool { false }
+    fn bind_custom_dock(_hwnd: u64, _drag_id: u64, _session: CustomDockSession, _has_prev: bool, _prev_hwnd: u64, _prev_gen: u64) -> bool { false }
+    fn send_swm_callout_timeout(
+        _custom_hwnd: u64, _registrar_tid: u32, _desk_gen: u64, _callout_gen: u64,
+        _drag_hwnd: u64, _drag_id: u64, _info: ShellCalloutInfo, _timeout_ms: u32,
+    ) -> Option<ShellCalloutInfo> { .None }
+    fn dwm_is_composition_enabled() -> bool { false }
+    fn composition_clock() -> Option<(u64, u64)> { .None }
+    fn create_surface_handle(_desired_access: u32) -> (i32, u64) { (-0x7FFF_BFFBi32, 0u64) }
+    fn latest_frame_id(_frame_id_type: i32) -> Option<u64> { .None }
+    fn kernel_frame_statistics() -> ([u8; 40], [u8; 20]) { ([0u8; 40], [0u8; 20]) }
+    fn query_frame_statistics(_fid: u64) -> Option<([u8; 24], Vec<u8>)> { .None }
+    fn query_target_statistics(_fid: u64, _target_id_bytes: [u8]) -> Option<[u8; 72]> { .None }
+    fn begin_empty_frame(_target: i64, _period: i64, _caps: [u32; 5]) -> u64 { 0u64 }
+    fn confirm_empty_frame(_fid: u64, _stats: CompositionFrameStats) {}
+    fn wait_connection_sync(_conn_id: u64, _deferred: bool, _ticket: u64, _timeout_ms: u32) -> i32 { ST_TIMEOUT }
+    fn wait_channel_completions(_channel: u32, _all: bool) -> i32 { ST_TIMEOUT }
+    fn on_channel_commit_cross(_channel: u32) {}
+    fn on_channel_retire_sibling(_channel: u32) {}
+    fn complete_visual_capture(_capture_id: u64, _cancelled: bool) {}
+    fn resolve_shared_resource(_handle: u64) -> SharedResResolve { .ErrStatus(ST_INVALID_HANDLE) }
+    fn create_shared_resource(_res_type: u32) -> Result<(u64, bool), i32> { .Err(ST_NOT_SUPPORTED) }
+    fn open_shared_resource(_handle: u64, _res_type: u32, _writer: bool) -> SharedResResolve { .ErrStatus(ST_INVALID_HANDLE) }
+    fn claim_shared_resource(_obj_id: u64, _writer: bool) -> Option<u32> { .None }
+    fn release_shared_resource_lease(_obj_id: u64, _writer: bool, _rollback: bool, _prev_reader: u32) {}
+    fn release_shared_resource_obj(_obj_id: u64) {}
+    fn export_shared_resource(_obj_id: u64, _access: u32) -> Result<u64, i32> { .Err(ST_NOT_SUPPORTED) }
+    fn set_shared_trigger_time(_obj_id: u64, _has_time: bool, _time: i64) {}
+}

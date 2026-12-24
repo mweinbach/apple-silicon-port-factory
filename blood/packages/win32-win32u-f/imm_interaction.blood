@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/win32u/{imm463,interaction333,focus301}.rs.
+
+/// Per-user IMM enabling (`imm463.rs`, 1 export), process interaction flags
+/// (`interaction333.rs`, 1 export), and overlay notification / menu drag-over
+/// (`focus301.rs`, 2 exports).
+namespace win32_win32u_f
+
+// ---------------------------------------------------------------------------
+// imm463
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `SRVIF_IME` (`0x4`) is latched in `state.srvi_flags`.
+pub fn is_imm_enabled(state: Win32uFState) -> bool {
+    !state.destroyed && (state.srvi_flags & SRVIF_IME) != 0u32
+}
+
+/// Require `SRVIF_IME` (`0x4`); otherwise sets `ERROR_CALL_NOT_IMPLEMENTED`.
+pub fn require_imm(state: Win32uFState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if is_imm_enabled(state) { return true }
+    set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+    false
+}
+
+/// `NtUserUpdatePerUserImmEnabling` (0 args) -> `BOOL`.
+priv fn fn_nt_user_update_per_user_imm_enabling(
+    mut state: Win32uFState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved = get_last_error()
+    let teb_va = win32_rt_base.tls_get_teb()
+    let session_id: u32 = if teb_va != 0u64 {
+        let peb_va = rd_u64(teb_va + win32_abi_core.TEB_PEB) ?? 0u64
+        if peb_va != 0u64 {
+            rd_u32(peb_va + win32_abi_core.PEB_SESSION_ID) ?? 1u32
+        } else {
+            1u32
+        }
+    } else {
+        1u32
+    }
+    let enabled = if session_id != 0u32 {
+        true
+    } else {
+        Win32uFHost.query_no_interactive_services_dword() == 0u32
+    }
+    if enabled {
+        state.srvi_flags = state.srvi_flags | SRVIF_IME
+    } else {
+        state.srvi_flags = state.srvi_flags & (0xFFFF_FFFFu32 ^ SRVIF_IME)
+    }
+    set_last_error(saved)
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// interaction333
+// ---------------------------------------------------------------------------
+
+priv const ZOOM_TYPE_WHEEL: u8 = 2u8
+priv const ZOOM_MOD_CONTROL: u8 = 0x01u8
+priv const ZOOM_MOD_ALT: u8 = 0x02u8
+priv const ZOOM_MOD_SHIFT: u8 = 0x04u8
+priv const ZOOM_MOD_MASK: u8 = 0x07u8
+priv const ZOOM_WHEEL_DELTA: u8 = 120u8
+priv const KEYEVENTF_KEYUP: u32 = 0x0002u32
+priv const VK_SHIFT: u16 = 0x10u16
+priv const VK_CONTROL: u16 = 0x11u16
+priv const VK_MENU: u16 = 0x12u16
+priv const VK_OEM_PLUS: u16 = 0xBBu16
+priv const VK_OEM_MINUS: u16 = 0xBDu16
+
+/// `NtUserSetProcessInteractionFlags` (3 args) -> `BOOL`.
+priv fn fn_nt_user_set_process_interaction_flags(
+    mut state: Win32uFState,
+    zoom_type: u32,
+    zoom_modifiers: u32,
+    min_wheel_delta: u32,
+) -> i32 {
+    let packed = (zoom_modifiers & 0xFFu32)
+        | ((zoom_type & 0xFFu32) << 8u32)
+        | ((min_wheel_delta & 0xFFu32) << 16u32)
+    state.process_interaction_flags = packed
+    WIN_TRUE
+}
+
+/// Cross-slice hook for `dial319`: dispatches promoted scroll (`1`) or zoom (`2`).
+pub fn dispatch_promoted_dial_rotation(
+    state: Win32uFState,
+    promotion_type: u32,
+    rotation_delta: i32,
+) needs { Win32uFHost } {
+    if state.destroyed || rotation_delta == 0i32 || (promotion_type != 1u32 && promotion_type != 2u32) {
+        return
+    }
+    let raw = state.process_interaction_flags
+    let zoom_modifiers = (raw & 0xFFu32).to_u8()
+    let zoom_type = ((raw >> 8u32) & 0xFFu32).to_u8()
+    let min_wheel_delta = ((raw >> 16u32) & 0xFFu32).to_u8()
+    let zoom = promotion_type == 2u32
+    let mag: i32 = if zoom {
+        if min_wheel_delta > ZOOM_WHEEL_DELTA { min_wheel_delta.to_i32() } else { 120i32 }
+    } else if min_wheel_delta != 0u8 {
+        min_wheel_delta.to_i32()
+    } else {
+        120i32
+    }
+    let wheel_delta: i32 = if zoom {
+        if rotation_delta > 0i32 { mag } else { 0i32 - mag }
+    } else if rotation_delta > 0i32 {
+        0i32 - mag
+    } else {
+        mag
+    }
+    let wheel_u32 = (wheel_delta.cast_unsigned() & 0xFFFFu32)
+    if !zoom {
+        let _ = Win32uFHost.inject_mouse_wheel(wheel_u32)
+        return
+    }
+    let eff_type = if zoom_type == 0u8 { ZOOM_TYPE_WHEEL } else { zoom_type }
+    let eff_mods = if zoom_type == 0u8 && zoom_modifiers == 0u8 {
+        ZOOM_MOD_CONTROL
+    } else {
+        zoom_modifiers
+    } & ZOOM_MOD_MASK
+    let mod_bits: [u8; 3] = [ZOOM_MOD_CONTROL, ZOOM_MOD_ALT, ZOOM_MOD_SHIFT]
+    let mod_vks: [u16; 3] = [VK_CONTROL, VK_MENU, VK_SHIFT]
+    let pushed: [u16; 3] = [0u16; 3]
+    let count: u64 = 0u64
+    for i in 0u64..3u64 {
+        if (eff_mods & mod_bits[i]) != 0u8 {
+            let vk = mod_vks[i]
+            if !Win32uFHost.async_key_down(vk.to_u8()) && Win32uFHost.inject_keyboard(vk, 0u32) {
+                pushed[count] = vk
+                count += 1u64
+            }
+        }
+    }
+    if eff_type == ZOOM_TYPE_WHEEL {
+        let _ = Win32uFHost.inject_mouse_wheel(wheel_u32)
+    } else {
+        let vk = if wheel_delta < 0i32 { VK_OEM_MINUS } else { VK_OEM_PLUS }
+        let _ = Win32uFHost.inject_keyboard(vk, 0u32)
+        let _ = Win32uFHost.inject_keyboard(vk, KEYEVENTF_KEYUP)
+    }
+    for i in 0u64..count {
+        let _ = Win32uFHost.inject_keyboard(pushed[i], KEYEVENTF_KEYUP)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// focus301
+// ---------------------------------------------------------------------------
+
+priv const SPI_SETDROPSHADOW: u32 = 0x1025u32
+priv const MAX_BROADCAST_DEPTH: u32 = 4u32
+priv const MAX_OVERLAY_WINDOWS: u64 = 4096u64
+priv const SM_CYDRAG: i32 = 69i32
+
+priv fn broadcast_drop_shadow_change(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let tid = Win32uFHost.current_tid()
+    let cur = state.overlay_broadcast_depth.lookup(tid) ?? 0u32
+    if cur >= MAX_BROADCAST_DEPTH { return }
+    state.overlay_broadcast_depth.insert(tid, cur + 1u32)
+    let saved = get_last_error()
+    Win32uFHost.notify_setting_change(SPI_SETDROPSHADOW)
+    set_last_error(saved)
+    let after = state.overlay_broadcast_depth.lookup(tid) ?? 0u32
+    if after <= 1u32 {
+        let _ = state.overlay_broadcast_depth.remove(tid)
+    } else {
+        state.overlay_broadcast_depth.insert(tid, after - 1u32)
+    }
+}
+
+/// Cross-slice hook for `SPI_GETDROPSHADOW`.
+pub fn has_active_overlays(state: Win32uFState) -> bool {
+    !state.destroyed && state.overlay_windows.len() > 0u64
+}
+
+/// Cross-slice hook for `WCA_VIDEO_OVERLAY_ACTIVE` (`14`).
+pub fn video_overlay_active(state: Win32uFState, hwnd: u64) -> bool needs { Win32uFHost } {
+    if state.destroyed || hwnd == 0u64 || hwnd == DESKTOP_HWND || state.overlay_windows.len() == 0u64 {
+        return false
+    }
+    let self_active = state.overlay_windows.contains(hwnd)
+    if !Win32uFHost.window_exists(hwnd) { return false }
+    if self_active { return true }
+    let items = clone_u64_vec(state.overlay_windows.items_view())
+    for i in 0u64..items.len() {
+        if Win32uFHost.is_child_of(items[i], hwnd) { return true }
+    }
+    false
+}
+
+/// Called on window teardown (`FreeWindow_Phase3`).
+pub fn on_overlay_window_destroyed(
+    mut state: Win32uFState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.overlay_windows.remove(hwnd) && state.overlay_windows.len() == 0u64 {
+        broadcast_drop_shadow_change(mut state)
+    }
+}
+
+/// `NtUserNotifyOverlayWindow` (2 args) -> `BOOL`.
+priv fn fn_nt_user_notify_overlay_window(
+    mut state: Win32uFState,
+    hwnd: u64,
+    enable_raw: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let enable = enable_raw != WIN_FALSE
+    let should_broadcast = false
+    if enable {
+        if !state.overlay_windows.contains(hwnd) {
+            if state.overlay_windows.len() >= MAX_OVERLAY_WINDOWS {
+                return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+            }
+            should_broadcast = state.overlay_windows.len() == 0u64
+            let _ = state.overlay_windows.insert(hwnd)
+        }
+    } else if state.overlay_windows.remove(hwnd) {
+        should_broadcast = state.overlay_windows.len() == 0u64
+    }
+    if should_broadcast {
+        broadcast_drop_shadow_change(mut state)
+    }
+    WIN_TRUE
+}
+
+/// `NtUserMNDragOver` (2 args) -> `BOOL`.
+priv fn fn_nt_user_mn_drag_over(
+    pt_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_guest(pt_va, 8u64, false) || !valid_guest(info_va, 32u64, true) {
+        return WIN_FALSE
+    }
+    let .Some(px) = rd_u32(pt_va) else { return WIN_FALSE }
+    let .Some(py) = rd_u32(pt_va + 4u64) else { return WIN_FALSE }
+    let pt = Point { x: px.cast_signed(), y: py.cast_signed() }
+    let cy_drag = max_i32(Win32uFHost.get_system_metrics(SM_CYDRAG), 1i32)
+    let .Some((owner, menu, index, flags)) = Win32uFHost.mn_drag_hit(pt, cy_drag) else {
+        return WIN_FALSE
+    }
+    let ok = wr_u32(info_va, flags)
+        && wr_u32(info_va + 4u64, 0u32)
+        && wr_u64(info_va + 8u64, menu)
+        && wr_u32(info_va + 16u64, index)
+        && wr_u32(info_va + 20u64, 0u32)
+        && wr_u64(info_va + 24u64, owner)
+    ret_bool(ok)
+}

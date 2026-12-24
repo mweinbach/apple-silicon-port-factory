@@ -1,0 +1,1041 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (32 owned files of slice 0x55)
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard, 1995 Martin von Loewis,
+// 1998 Juergen Schmied, 2002 Mike McCormack, 2002 Patrik Stridvall,
+// 2008 Maarten Lankhorst, 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2021-2022 Jacek Caban for CodeWeavers, 2024 Remi Bernon for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Win32uFState`), dispatch-band constants (`0xFFFF_4000_5500_0000`),
+/// Win32/NTSTATUS constants, `Win64Args` ABI argument reader, shared value types,
+/// and cross-slice lifecycle hooks for `win32_win32u_f` (`win32u.dll` slot `0x55`).
+namespace win32_win32u_f
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_5500_0000..0xFFFF_4000_5600_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `win32u.dll` part-F `FnPtr` export slots (`0..144`).
+pub const EXPORT_COUNT: u64 = 144u64
+/// Number of named public exports (`144`; `0` ordinal-only).
+pub const NAMED_EXPORT_COUNT: u64 = 144u64
+/// Number of fixed PE32+ ordinals owned by this package (`0`).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports owned by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Dense `0x00` top-byte local handle bases (zero top-byte tag constants; stride 4).
+pub const LOCAL_DDE_INST_BASE: u64 = 0x0055_0010_0010u64
+pub const LOCAL_DCONN_BASE: u64 = 0x0055_0020_0010u64
+pub const LOCAL_DSYNC_BASE: u64 = 0x0055_0030_0010u64
+pub const LOCAL_DTARGET_BASE: u64 = 0x0055_0040_0010u64
+pub const LOCAL_DBITMAP_BASE: u64 = 0x0055_0050_0010u64
+pub const LOCAL_DEVENT_BASE: u64 = 0x0055_0060_0010u64
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Builtin desktop and HWND sentinel handles matching `win32-rt` / Win32.
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+pub const HWND_TOP: u64 = 0u64
+pub const HWND_BOTTOM: u64 = 1u64
+pub const HWND_TOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const HWND_NOTOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+pub const INVALID_HANDLE_VAL: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const USER_ADDR_LIMIT: u64 = 0x0000_7FFF_FFFF_0000u64
+
+/// Win32 booleans and HRESULT/NTSTATUS/error codes.
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK_VAL: i32 = win32_abi_core.S_OK
+pub const E_INVALIDARG_VAL: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY_VAL: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const WAIT_FAILED_VAL: u32 = win32_abi_core.WAIT_FAILED
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_TLW_WITH_WSCHILD: u32 = 1406u32
+pub const ERR_CANNOT_FIND_WND_CLASS: u32 = 1407u32
+pub const ERR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERR_CLASS_DOES_NOT_EXIST: u32 = 1411u32
+pub const ERR_INVALID_KEYBOARD_HANDLE: u32 = 1457u32
+pub const ERR_INVALID_STATE: u32 = 5023u32
+
+pub const ST_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const ST_TIMEOUT: i32 = win32_abi_core.STATUS_TIMEOUT
+pub const ST_DEVICE_POWERED_OFF: i32 = -0x7FFF_FFF1i32 // 0x8000_000F
+pub const ST_DCOMP_ALREADY_COMPOSED: i32 = -0x7FC1_FFFAi32 // 0x803E_0006
+pub const ST_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL
+pub const ST_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED
+pub const ST_INVALID_INFO_CLASS: i32 = win32_abi_core.STATUS_INVALID_INFO_CLASS
+pub const ST_INFO_LENGTH_MISMATCH: i32 = win32_abi_core.STATUS_INFO_LENGTH_MISMATCH
+pub const ST_ACCESS_VIOLATION: i32 = win32_abi_core.STATUS_ACCESS_VIOLATION
+pub const ST_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE
+pub const ST_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const ST_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY
+pub const ST_ACCESS_DENIED: i32 = win32_abi_core.STATUS_ACCESS_DENIED
+pub const ST_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL
+pub const ST_OBJECT_TYPE_MISMATCH: i32 = win32_abi_core.STATUS_OBJECT_TYPE_MISMATCH
+pub const ST_OBJECT_NAME_NOT_FOUND: i32 = win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND
+pub const ST_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32 // 0xC000_00BB
+pub const ST_INVALID_BUFFER_SIZE: i32 = -0x3FFF_FDFAi32 // 0xC000_0206
+pub const ST_NOT_FOUND: i32 = -0x3FFF_FDDBi32 // 0xC000_0225
+pub const ST_RESOURCE_IN_USE: i32 = -0x3FFF_F8F8i32 // 0xC000_0708
+pub const ST_GRAPHICS_PRESENT_OCCLUDED: i32 = -0x3FE1_FFFAi32 // 0xC01E_0006
+pub const ST_GRAPHICS_REDIR_DISABLED: i32 = -0x3FE1_FFF5i32 // 0xC01E_000B
+pub const ST_GRAPHICS_INVALID_SOURCE: i32 = -0x3FE1_FCFCi32 // 0xC01E_0304
+
+/// Window style, SW_*, SWP_*, WM_*, GDI object, and composition constants.
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_MINIMIZE: u32 = 0x2000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_MAXIMIZE: u32 = 0x0100_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+pub const WS_EX_MDICHILD: u32 = 0x0000_0040u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_APPWINDOW: u32 = 0x0004_0000u32
+pub const WS_EX_LAYERED: u32 = 0x0008_0000u32
+pub const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SW_SHOWMINIMIZED: i32 = 2i32
+pub const SW_MAXIMIZE: i32 = 3i32
+pub const SW_SHOWNOACTIVATE: i32 = 4i32
+pub const SW_MINIMIZE: i32 = 6i32
+pub const SW_SHOWMINNOACTIVE: i32 = 7i32
+pub const SW_RESTORE: i32 = 9i32
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+pub const SWP_HIDEWINDOW: u32 = 0x0080u32
+pub const SWP_NOOWNERZORDER: u32 = 0x0200u32
+pub const SWP_STATECHANGED: u32 = 0x8000u32
+
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_QUERYOPEN: u32 = 0x0013u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+pub const WM_CANCELMODE: u32 = 0x001Fu32
+pub const WM_GETMINMAXINFO: u32 = 0x0024u32
+pub const WM_NCLBUTTONUP: u32 = 0x00A2u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_CAPTURECHANGED: u32 = 0x0215u32
+pub const WM_DROPOBJECT: u32 = 0x022Au32
+pub const WM_QUERYDROPOBJECT: u32 = 0x022Bu32
+pub const WM_DRAGLOOP: u32 = 0x022Du32
+pub const WM_DRAGSELECT: u32 = 0x022Eu32
+pub const WM_DRAGMOVE: u32 = 0x022Fu32
+pub const WM_IME_NOTIFY: u32 = 0x0282u32
+pub const WM_THEMECHANGED: u32 = 0x031Au32
+pub const WM_BSDR_NOTIFY: u32 = 0x0329u32
+pub const WM_SHELLWINDOWMANAGEMENTCALLOUT: u32 = 0x0341u32
+pub const WM_SHELLWINDOWMANAGEMENTNOTIFY: u32 = 0x0342u32
+
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const COLOR_DESKTOP: i32 = 1i32
+pub const CS_GLOBALCLASS: u32 = 0x4000u32
+pub const WNDCLASSEX_SIZE: u32 = 80u32
+pub const COMPOSITIONOBJECT_ALL_ACCESS: u32 = 0x0003u32
+pub const SRVIF_IME: u32 = 0x0000_0004u32
+pub const ZBID_DESKTOP: u32 = 1u32
+pub const ZBID_UIACCESS: u32 = 2u32
+pub const ZBID_MAX: u32 = 18u32
+pub const DPI_AWARENESS_PER_MONITOR_AWARE: i32 = 2i32
+pub const DPI_CTX_PER_MONITOR_V2: i64 = -4i64
+pub const MONITOR_DEFAULTTONULL: u32 = 0u32
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+pub const MIL_RESOURCE_TYPE_CAPTURE_CONTROLLER: u32 = 0x13u32
+pub const MIL_RESOURCE_TYPE_INTERACTION: u32 = 0x57u32
+pub const MIL_RESOURCE_TYPE_LEGACY_ANIMATION_TRIGGER: u32 = 0x5Cu32
+pub const MIL_RESOURCE_TYPE_REGION_GEOMETRY: u32 = 0x80u32
+pub const MIL_RESOURCE_TYPE_VISUAL: u32 = 0xB5u32
+pub const MIL_RESOURCE_TYPE_VISUAL_SURFACE: u32 = 0xBBu32
+pub const MAX_MIL_RESOURCE_TYPE: u32 = 0xBEu32
+
+/// `MNDRAGOVERINFO.dwFlags` bits (`focus301.rs`).
+pub const MNGOF_TOPGAP: u32 = 0x0000_0001u32
+pub const MNGOF_BOTTOMGAP: u32 = 0x0000_0002u32
+pub const MNGOF_CROSSBOUNDARY: u32 = 0x0000_0004u32
+
+/// Kernel-object kinds exposed via `Win32uFHost.alloc_kernel_handle` / `is_owned_handle`.
+@derive(Copy, Eq, Show)
+pub enum OwnedHandleKind {
+    DdeInstance
+    DCompConnection
+    DCompSync
+    DCompHwndTarget
+    DCompHwndBitmap
+    DCompEvent
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader and registration errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & shared ABI record types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Size {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    sat_sub_i32(r.right, r.left)
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    sat_sub_i32(r.bottom, r.top)
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: Point = Point { x: 0i32, y: 0i32 }
+    pub l_private: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct WndClassEx {
+    pub cb_size: u32 = 0u32
+    pub style: u32 = 0u32
+    pub wndproc: u64 = 0u64
+    pub cls_extra: i32 = 0i32
+    pub wnd_extra: i32 = 0i32
+    pub instance: u64 = 0u64
+    pub icon: u64 = 0u64
+    pub cursor: u64 = 0u64
+    pub background: u64 = 0u64
+    pub menu_name: u64 = 0u64
+    pub class_name: u64 = 0u64
+    pub icon_sm: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct CompositionFrameStats {
+    pub start_time: u64 = 0u64
+    pub target_time: u64 = 0u64
+    pub frame_period: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WireResource {
+    pub id: u32 = 0u32
+    pub generation: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BatchFrameSlot {
+    pub batch_id: u32 = 0u32
+    pub frame_id: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ShellNotifyInfo {
+    pub hwnd: u64 = 0u64
+    pub notification_type: u32 = 0u32
+    pub min_track: Size = Size { cx: 0i32, cy: 0i32 }
+    pub max_track: Size = Size { cx: 0i32, cy: 0i32 }
+    pub dpi: u16 = 0u16
+}
+
+@derive(Default, Eq, Show)
+pub struct ShellCalloutInfo {
+    pub hwnd: u64 = 0u64
+    pub message_type: u32 = 0u32
+    pub pt: Point = Point { x: 0i32, y: 0i32 }
+    pub modifiers: u32 = 0u32
+    pub input_device_type: u32 = 0u32
+    pub out_result: u32 = 0u32
+    pub out_rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub out_has_hit_region: u32 = 0u32
+    pub out_hit_rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub out_shrink_width: u32 = 0u32
+    pub out_insert_after: u64 = 0u64
+    pub out_arrange_flags: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct CustomDockSession {
+    pub reg_seq: u64 = 0u64
+    pub custom_hwnd: u64 = 0u64
+    pub custom_gen: u64 = 0u64
+    pub registrar_tid: u32 = 0u32
+    pub desktop_gen: u64 = 0u64
+    pub callout_gen: u64 = 0u64
+    pub pending_query: bool = false
+    pub called: bool = false
+    pub has_hit_region: bool = false
+    pub inside_hit_region: bool = false
+    pub hit_rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub has_preview_rect: bool = false
+    pub preview_rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structs (all owned inside `Win32uFState`)
+// ---------------------------------------------------------------------------
+
+priv struct ClientProcs {
+    pub ansi: [u64; 17]
+    pub wide: [u64; 17]
+    pub user_module: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct DdeKernelInst {
+    pub hwnd: u64
+    pub tid: u32
+    pub flags: u32
+    pub has_client_id: bool
+    pub client_id: u32
+}
+
+@derive(Default, Eq, Show)
+priv struct WindowTargetState {
+    pub win_gen: u64 = 0u64
+    pub slot0: u64 = 0u64
+    pub slot1: u64 = 0u64
+    pub slot2: u64 = 0u64
+    pub dcomp_flags: u32 = 0u32
+    pub bitmap_id: u64 = 0u64
+    pub redir_present_flags: u32 = 0u32
+    pub redir_has_flags: bool = false
+    pub redir_update_id: u64 = 0u64
+    pub redir_revision: u64 = 0u64
+    pub redir_dib_hbm: u64 = 0u64
+    pub redir_dib_w: i32 = 0i32
+    pub redir_dib_h: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DCompTargetObj {
+    pub id: u64 = 0u64
+    pub hwnd: u64 = 0u64
+    pub target_type: u32 = 0u32
+    pub refs: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DCompBitmapObj {
+    pub id: u64 = 0u64
+    pub hwnd: u64 = 0u64
+    pub dib_bitmap: u64 = 0u64
+    pub refs: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct RoView {
+    pub base: u64 = 0u64
+    pub len: u64 = 0u64
+    pub host_owned: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PendingCommit {
+    pub batch_id: u32 = 0u32
+    pub explicit: bool = false
+    pub sync_obj_id: u64 = 0u64
+    pub capture_id: u64 = 0u64
+}
+
+priv struct WireSlots {
+    pub handles: Vec<u32>
+    pub cursor: u64
+    pub generation: u64
+}
+
+priv struct LocalChannel {
+    pub has_wire_slots: bool
+    pub wire_slots: WireSlots
+    pub batch_id: u32
+    pub ready_batch_id: u32
+    pub batch_ring: [BatchFrameSlot; 128]
+    pub batch_pending: u64
+    pub completions_pending: u64
+    pub completions_finished: u64
+    pub deferred: Vec<PendingCommit>
+    pub section_base: u64
+    pub section_size: u64
+    pub section_gen: u64
+    pub section_host_owned: bool
+    pub connection_id: u64
+    pub conn_id_0: u64
+    pub conn_id_1: u64
+    pub shared_sections: Map<u32, u64>
+    pub capture_id: u64
+    pub commit_event_id: u64
+    pub commit_event_handle: u64
+}
+
+@derive(Default, Eq, Show)
+priv struct DCompConnObj {
+    pub id: u64 = 0u64
+    pub extended: bool = false
+    pub handles: u64 = 0u64
+    pub event_handle: u64 = 0u64
+    pub submitted: u64 = 0u64
+    pub completed: u64 = 0u64
+    pub previous: u64 = 0u64
+    pub clock_ticket: u64 = 0u64
+    pub waiters: u64 = 0u64
+    pub retired: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DCompSyncObj {
+    pub id: u64 = 0u64
+    pub committed: bool = false
+    pub refs: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct TokenManagerState {
+    pub section_id: u64 = 0u64
+    pub ready_event_id: u64 = 0u64
+    pub start_event_id: u64 = 0u64
+}
+
+priv struct DwmFragment {
+    pub view: RoView
+    pub pins: Vec<u64>
+}
+
+priv struct DwmChannel {
+    pub submitted: bool
+    pub pins: Vec<u64>
+    pub returned: Vec<DwmFragment>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DwmAppChannel {
+    pub explicit: bool = false
+    pub has_resource: bool = false
+    pub resource: WireResource = WireResource { id: 0u32, generation: 0u64 }
+    pub notif_event_handle: u64 = 0u64
+    pub notif_event_id: u64 = 0u64
+}
+
+priv struct DwmAppPacket {
+    pub has_batch_id: bool
+    pub batch_id: u32
+    pub notif_event_handle: u64
+    pub data: Vec<u8>
+}
+
+priv struct DwmBatch {
+    pub is_app: bool
+    pub app: DwmAppPacket
+    pub channel: u32
+    pub first: bool
+    pub has_value: bool
+    pub value: u64
+    pub sync_obj_id: u64
+    pub pins: Vec<u64>
+}
+
+priv struct DwmDelivery {
+    pub is_app: bool
+    pub app_has_batch_id: bool
+    pub app_batch_id: u32
+    pub frame: u64
+    pub connect: RoView
+    pub channel: u32
+    pub fragment: DwmFragment
+}
+
+priv struct DwmQueue {
+    pub system_pending: bool
+    pub sys_view_open: RoView
+    pub sys_view_desc: RoView
+    pub applications: Map<u32, DwmAppChannel>
+    pub channels: Map<u32, DwmChannel>
+    pub waiting: Vec<DwmBatch>
+    pub ready: Vec<DwmBatch>
+    pub retrieved: Vec<DwmDelivery>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LocalHandleEntry {
+    pub kind: OwnedHandleKind = .DdeInstance
+    pub obj_id: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChildRef {
+    Local(u32)
+    Cross(u32)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ParentLink {
+    None
+    Local(u32)
+    CrossHost(u32)
+}
+
+priv struct VisualNode {
+    pub parent: ParentLink
+    pub children: Vec<ChildRef>
+    pub has_deleted_tag: bool
+    pub deleted_tag: u64
+}
+
+priv struct InteractionNode {
+    pub has_wire: bool
+    pub wire: WireResource
+    pub has_deleted_tag: bool
+    pub deleted_tag: u64
+    pub pending_pointers: Vec<u32>
+    pub pending_manipulations: Vec<(u32, u64)>
+    pub staged_pointers: Vec<u32>
+    pub staged_manipulations: Vec<(u32, u64)>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SharedBinding {
+    pub obj_id: u64 = 0u64
+    pub resource_type: u32 = 0u32
+    pub writer: bool = false
+    pub source_access: u32 = 0u32
+    pub triggered: bool = false
+    pub previous_reader: u32 = 0u32
+    pub held: bool = false
+    pub has_trigger: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CrossChannelLink {
+    pub connection_id: u64 = 0u64
+    pub parent_channel: u32 = 0u32
+    pub parent_visual: u32 = 0u32
+    pub child_channel: u32 = 0u32
+    pub child_visual: u32 = 0u32
+}
+
+priv struct ChannelResources {
+    pub visuals: Map<u32, VisualNode>
+    pub interactions: Map<u32, InteractionNode>
+    pub bindings: Map<u32, SharedBinding>
+    pub shared_section_tags: Map<u32, u64>
+    pub deleted_tags: Vec<u64>
+    pub reserved_deleted_slots: u64
+}
+
+priv struct QueuedShellPos {
+    pub target_hwnd: u64
+    pub target_gen: u64
+    pub has_after: bool
+    pub after_hwnd: u64
+    pub after_gen: u64
+    pub caller_tid: u32
+    pub desktop_gen: u64
+    pub shell_hwnd: u64
+    pub shell_gen: u64
+    pub has_rect: bool
+    pub rect: Rect
+    pub state: u32
+    pub options: u32
+}
+
+@derive(Copy)
+priv struct QueuedTrackInfo {
+    pub target_hwnd: u64
+    pub target_gen: u64
+    pub caller_tid: u32
+    pub desktop_gen: u64
+    pub callout_hwnd: u64
+    pub callout_gen_win: u64
+    pub callout_gen: u64
+}
+
+priv struct QueuedSwmNotify {
+    pub recipient_hwnd: u64
+    pub recipient_gen: u64
+    pub payload: ShellNotifyInfo
+    pub is_custom_dock_reset: bool
+    pub subject_hwnd: u64
+    pub subject_gen: u64
+    pub tid: u32
+    pub desktop_gen: u64
+    pub callout_hwnd: u64
+    pub callout_gen: u64
+}
+
+@derive(Copy)
+priv struct QueuedRaiseShell {
+    pub hwnd: u64
+    pub win_gen: u64
+}
+
+priv enum QueuedWork {
+    ShellPos(QueuedShellPos)
+    TrackInfo(QueuedTrackInfo)
+    SwmNotify(QueuedSwmNotify)
+    RaiseShell(QueuedRaiseShell)
+}
+
+/// Owned mutable state for `win32_win32u_f` (slot `0x55`).
+/// Zero process-global state and zero new TLS slots; call `.destroy()` or
+/// `.destroy_with_host()` on teardown (idempotent).
+pub struct Win32uFState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    // `classes.rs`
+    priv client_procs: Option<ClientProcs>
+    // `imm463.rs` (`SRVIF_IME` = 0x4 defaults enabled)
+    pub srvi_flags: u32
+    // `interaction333.rs` (packed zoom_modifiers | zoom_type<<8 | min_wheel_delta<<16)
+    pub process_interaction_flags: u32
+    // `focus301.rs`
+    priv overlay_windows: Set<u64>
+    priv overlay_broadcast_depth: Map<u32, u32>
+    // `interactive.rs` (per-thread touchpad registration counts keyed by TID)
+    priv touchpad_registrations: Map<u32, u32>
+    // `user_more/ime_input.rs`
+    pub ime_show_status: bool
+    // `user_more/clipboard_menu_queue.rs`
+    priv dde_instances: Map<u64, DdeKernelInst>
+    priv next_dde_inst: u64
+    pub bsdr_window: u64
+    // `user_more/window_props.rs`
+    priv dpi_plateau_cache: Map<u32, [i32; 12]>
+    // `target86.rs`
+    priv next_comp_obj_id: u64
+    priv window_targets: Map<u64, WindowTargetState>
+    priv target_objs: Map<u64, DCompTargetObj>
+    priv bitmap_objs: Map<u64, DCompBitmapObj>
+    // `composition.rs`
+    priv channels: Map<u32, LocalChannel>
+    priv next_channel_id: u32
+    // `dconn.rs` + submodules
+    priv next_conn_id: u64
+    priv next_sync_id: u64
+    priv active_conn_id: u64
+    priv conns: Map<u64, DCompConnObj>
+    priv syncs: Map<u64, DCompSyncObj>
+    priv local_handles: Map<u64, LocalHandleEntry>
+    priv next_local_conn_h: u64
+    priv next_local_sync_h: u64
+    priv next_local_target_h: u64
+    priv next_local_bitmap_h: u64
+    priv next_local_event_h: u64
+    priv pointer_owners: Map<u32, u32>
+    priv token_mgr: Option<TokenManagerState>
+    priv redirection_event_id: u64
+    priv redirection_event_signaled: bool
+    priv cursor_request: i32
+    priv software_cursor_count: u32
+    priv boost_requests: u32
+    priv boost_sent: bool
+    priv wallpaper_surface_id: u64
+    priv wallpaper_rect: Rect
+    priv has_ready_frame: bool
+    priv ready_frame: u64
+    priv drained_frames: Vec<u64>
+    priv dwm: DwmQueue
+    // `batch132.rs`
+    priv next_sys_visual_id: u32
+    priv batch_channels: Map<u32, ChannelResources>
+    priv cross_links: Map<u32, CrossChannelLink>
+    // `position294.rs` & `async298.rs` queued cross-thread work
+    priv next_dock_reg_seq: u64
+    priv next_work_id: u64
+    priv queued_work: Map<u64, QueuedWork>
+}
+
+priv fn empty_dwm_queue() -> DwmQueue {
+    DwmQueue {
+        system_pending: false
+        sys_view_open: RoView { base: 0u64, len: 0u64, host_owned: false }
+        sys_view_desc: RoView { base: 0u64, len: 0u64, host_owned: false }
+        applications: Map.new()
+        channels: Map.new()
+        waiting: []
+        ready: []
+        retrieved: []
+    }
+}
+
+/// Construct a fresh `Win32uFState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uFState.new() -> Win32uFState {
+    Win32uFState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `Win32uFState` bound to an explicit `(base, stride)`.
+pub fn Win32uFState.with_dispatch(base: u64, stride: u64) -> Win32uFState {
+    Win32uFState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        client_procs: .None
+        srvi_flags: SRVIF_IME
+        process_interaction_flags: 0u32
+        overlay_windows: Set.new()
+        overlay_broadcast_depth: Map.new()
+        touchpad_registrations: Map.new()
+        ime_show_status: true
+        dde_instances: Map.new()
+        next_dde_inst: LOCAL_DDE_INST_BASE
+        bsdr_window: 0u64
+        dpi_plateau_cache: Map.new()
+        next_comp_obj_id: 1u64
+        window_targets: Map.new()
+        target_objs: Map.new()
+        bitmap_objs: Map.new()
+        channels: Map.new()
+        next_channel_id: 2u32
+        next_conn_id: 1u64
+        next_sync_id: 1u64
+        active_conn_id: 0u64
+        conns: Map.new()
+        syncs: Map.new()
+        local_handles: Map.new()
+        next_local_conn_h: LOCAL_DCONN_BASE
+        next_local_sync_h: LOCAL_DSYNC_BASE
+        next_local_target_h: LOCAL_DTARGET_BASE
+        next_local_bitmap_h: LOCAL_DBITMAP_BASE
+        next_local_event_h: LOCAL_DEVENT_BASE
+        pointer_owners: Map.new()
+        token_mgr: .None
+        redirection_event_id: 0u64
+        redirection_event_signaled: false
+        cursor_request: WIN_FALSE
+        software_cursor_count: 0u32
+        boost_requests: 0u32
+        boost_sent: false
+        wallpaper_surface_id: 0u64
+        wallpaper_rect: Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+        has_ready_frame: false
+        ready_frame: 0u64
+        drained_frames: []
+        dwm: empty_dwm_queue()
+        next_sys_visual_id: 0u32
+        batch_channels: Map.new()
+        cross_links: Map.new()
+        next_dock_reg_seq: 1u64
+        next_work_id: 1u64
+        queued_work: Map.new()
+    }
+}
+
+pub fn Win32uFState.is_destroyed(state: Win32uFState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables, mapped sections, read-only batch views, and the
+/// lazy guest scratch heap under `Win32uFHost` (idempotent).
+pub fn Win32uFState.destroy_with_host(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed { return }
+    state.destroyed = true
+    free_all_channel_sections(mut state)
+    free_all_dwm_views(mut state)
+    release_all_batch_bindings(mut state)
+    if state.wallpaper_surface_id != 0u64 {
+        Win32uFHost.release_shared_resource_obj(state.wallpaper_surface_id)
+        state.wallpaper_surface_id = 0u64
+    }
+    if state.software_cursor_count != 0u32 {
+        Win32uFHost.dupl_set_software_cursor(false)
+        state.software_cursor_count = 0u32
+    }
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.client_procs = .None
+    state.srvi_flags = 0u32
+    state.process_interaction_flags = 0u32
+    state.overlay_windows = Set.new()
+    state.overlay_broadcast_depth = Map.new()
+    state.touchpad_registrations = Map.new()
+    state.ime_show_status = false
+    state.dde_instances = Map.new()
+    state.bsdr_window = 0u64
+    state.dpi_plateau_cache = Map.new()
+    state.window_targets = Map.new()
+    state.target_objs = Map.new()
+    state.bitmap_objs = Map.new()
+    state.channels = Map.new()
+    state.active_conn_id = 0u64
+    state.conns = Map.new()
+    state.syncs = Map.new()
+    state.local_handles = Map.new()
+    state.pointer_owners = Map.new()
+    state.token_mgr = .None
+    state.redirection_event_id = 0u64
+    state.redirection_event_signaled = false
+    state.cursor_request = WIN_FALSE
+    state.boost_requests = 0u32
+    state.boost_sent = false
+    state.has_ready_frame = false
+    state.ready_frame = 0u64
+    state.drained_frames = []
+    state.dwm = empty_dwm_queue()
+    state.batch_channels = Map.new()
+    state.cross_links = Map.new()
+    state.queued_work = Map.new()
+}
+
+/// Release all owned state under the fail-closed `Win32uFHost.Unavailable` layer (idempotent).
+pub fn Win32uFState.destroy(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32uFHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Notify `win32_win32u_f` when `hwnd` is destroyed by `user32`.
+pub fn on_window_destroyed(
+    mut state: Win32uFState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    on_overlay_window_destroyed(mut state, hwnd)
+    retire_dde_window(mut state, hwnd)
+    retire_dcomp_target_window(mut state, hwnd)
+    if state.bsdr_window == hwnd {
+        state.bsdr_window = 0u64
+    }
+}
+
+/// Notify `win32_win32u_f` when guest thread `tid` exits.
+pub fn on_thread_exit(mut state: Win32uFState, tid: u32) {
+    if state.destroyed || tid == 0u32 { return }
+    retire_dde_thread(mut state, tid)
+    let _ = state.touchpad_registrations.remove(tid)
+    let _ = state.overlay_broadcast_depth.remove(tid)
+}
+
+/// Return `true` iff `handle` is currently tracked as a `win32_win32u_f`-owned handle.
+pub fn is_owned_handle(state: Win32uFState, handle: u64) -> bool {
+    if state.destroyed || handle == 0u64 { return false }
+    state.local_handles.contains(handle) || state.dde_instances.contains(handle)
+}
+
+/// Query the `OwnedHandleKind` of a tracked handle, if any.
+pub fn owned_handle_kind(state: Win32uFState, handle: u64) -> Option<OwnedHandleKind> {
+    if state.destroyed || handle == 0u64 { return .None }
+    if state.dde_instances.contains(handle) { return .Some(.DdeInstance) }
+    match state.local_handles.lookup(handle) {
+        .Some(e) => .Some(e.kind)
+        .None => .None
+    }
+}
+
+/// Notify `win32_win32u_f` that a tracked handle was closed (e.g. via `CloseHandle`/`NtClose`).
+/// Returns `true` if `handle` belonged to `win32_win32u_f` and was closed.
+pub fn try_close_handle(
+    mut state: Win32uFState,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed || handle == 0u64 { return false }
+    let .Some(entry) = state.local_handles.remove(handle) else { return false }
+    match entry.kind {
+        .DCompConnection => {
+            close_conn_obj_ref(mut state, entry.obj_id)
+            true
+        }
+        .DCompSync => {
+            close_sync_obj_ref(mut state, entry.obj_id)
+            true
+        }
+        .DCompHwndTarget => {
+            close_target_obj_ref(mut state, entry.obj_id)
+            true
+        }
+        .DCompHwndBitmap => {
+            close_bitmap_obj_ref(mut state, entry.obj_id)
+            true
+        }
+        _ => true
+    }
+}
+
+/// Return `true` iff `handle` is a tracked `DCompSynchronizationObject` that has been committed.
+pub fn is_sync_handle_signaled(state: Win32uFState, handle: u64) -> bool {
+    if state.destroyed || handle == 0u64 { return false }
+    let .Some(entry) = state.local_handles.lookup(handle) else { return false }
+    if entry.kind != .DCompSync { return false }
+    match state.syncs.lookup(entry.obj_id) {
+        .Some(obj) => obj.committed
+        .None => false
+    }
+}
+
+/// Execute a queued cross-thread work item previously posted via `Win32uFHost.post_thread_work`.
+pub fn run_queued_work(
+    mut state: Win32uFState,
+    work_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed || work_id == 0u64 { return false }
+    let .Some(item) = state.queued_work.remove(work_id) else { return false }
+    match item {
+        .ShellPos(job) => {
+            apply_shell_window_pos(job)
+            true
+        }
+        .TrackInfo(job) => {
+            run_end_get_window_track_info_async(mut state, job)
+            true
+        }
+        .SwmNotify(job) => {
+            deliver_swm_notify(mut state, job)
+            true
+        }
+        .RaiseShell(job) => {
+            run_queued_raise_shell(job)
+            true
+        }
+    }
+}
+
+/// Discard a queued cross-thread work item without running it (e.g. thread exit).
+pub fn cancel_queued_work(mut state: Win32uFState, work_id: u64) -> bool {
+    if state.destroyed || work_id == 0u64 { return false }
+    state.queued_work.remove(work_id).is_some()
+}

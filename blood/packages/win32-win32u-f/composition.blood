@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{composition,dcomp52}.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// DirectComposition channel lifecycle, surface handles, compositor clock,
+/// frame statistics (`composition.rs`, 11 exports), and synchronous channel
+/// commit/batch-id/release (`dcomp52.rs`, 3 exports), plus cross-slice hooks.
+namespace win32_win32u_f
+
+priv const CHANNEL_SECTION_PAGE: u64 = 0x1000u64
+priv const MAX_CHANNEL_SECTION_SIZE: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_DEFERRED_COMMITS: u64 = 4096u64
+priv const COMP_STATS_MAX_TARGETS: u32 = 256u32
+priv const BATCH_FRAME_RING_LEN: u64 = 128u64
+
+priv fn alloc_channel_id(mut state: Win32uFState) -> Option<u32> {
+    let id = state.next_channel_id
+    let next = checked_add32(id, 1u32)?
+    state.next_channel_id = next
+    .Some(id)
+}
+
+priv fn free_all_channel_sections(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let keys = clone_u32_vec(state.channels.keys_view())
+    for i in 0u64..keys.len() {
+        if state.channels.remove(keys[i]) is .Some(ch) {
+            if ch.section_base != 0u64 && ch.section_size != 0u64 {
+                if ch.section_host_owned {
+                    Win32uFHost.release_guest_section(ch.section_base, ch.section_size)
+                } else {
+                    let _ = (try port_guest_mem.vm_free(ch.section_base, ch.section_size)).is_ok()
+                }
+            }
+        }
+    }
+}
+
+priv fn batch_history_confirm(
+    ring_in: [BatchFrameSlot; 128],
+    pending: u64,
+    batch_id_in: u32,
+    frame_id: u64,
+) -> [BatchFrameSlot; 128] {
+    let ring = ring_in
+    let bid = batch_id_in
+    for _ in 0u64..pending {
+        let idx = bid.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)
+        ring[idx] = BatchFrameSlot { batch_id: bid, frame_id }
+        bid = if bid == 1u32 { 0xFFFF_FFFFu32 } else if bid == 0u32 { 0xFFFF_FFFFu32 } else { bid - 1u32 }
+    }
+    ring
+}
+
+priv fn batch_history_lookup(ring: [BatchFrameSlot; 128], batch_id_in: u32) -> u64 {
+    if batch_id_in == 0u32 { return 0u64 }
+    let bid = batch_id_in
+    for _ in 0u64..BATCH_FRAME_RING_LEN {
+        let slot = ring[bid.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)]
+        if slot.batch_id != bid { return 0u64 }
+        if slot.frame_id != 0u64 { return slot.frame_id }
+        if bid <= 1u32 { return 0u64 }
+        bid -= 1u32
+    }
+    0u64
+}
+
+priv fn channel_belongs_to_conn(state: Win32uFState, channel: u32, conn_id: u64) -> bool {
+    match state.channels.get_view(channel) {
+        .Some(ch) => ch.connection_id == conn_id
+        .None => false
+    }
+}
+
+priv fn channel_batch_id(state: Win32uFState, channel: u32) -> Option<u32> {
+    match state.channels.get_view(channel) {
+        .Some(ch) => .Some(ch.batch_id)
+        .None => .None
+    }
+}
+
+/// Cross-slice hook for `frame68` (`NtDCompositionGetFrameIdFromBatchId`).
+pub fn channel_frame_id(state: Win32uFState, channel: u32, batch_id: u32) -> Option<u64> {
+    if state.destroyed { return .None }
+    let ch = state.channels.get_view(channel)?
+    .Some(batch_history_lookup(ch.batch_ring, batch_id))
+}
+
+/// Cross-slice hook returning confirmed frame ID for `(channel, batch_id)`.
+pub fn confirmed_batch_frame(state: Win32uFState, channel: u32, batch_id: u32) -> Option<u64> {
+    if state.destroyed || batch_id == 0u32 { return .None }
+    let ch = state.channels.get_view(channel)?
+    let slot = ch.batch_ring[batch_id.to_u64() & (BATCH_FRAME_RING_LEN - 1u64)]
+    if slot.batch_id == batch_id && slot.frame_id != 0u64 { .Some(slot.frame_id) } else { .None }
+}
+
+priv fn has_pending_channel_batches(state: Win32uFState, conn_id: u64) -> bool {
+    let keys = state.channels.keys_view()
+    for i in 0u64..keys.len() {
+        if state.channels.get_view(keys[i]) is .Some(ch) {
+            if ch.connection_id == conn_id && ch.batch_pending != 0u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn has_deferred_channel_work(state: Win32uFState, conn_id: u64) -> bool {
+    let keys = state.channels.keys_view()
+    for i in 0u64..keys.len() {
+        if state.channels.get_view(keys[i]) is .Some(ch) {
+            if ch.connection_id == conn_id && !ch.deferred.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn confirm_explicit_channel(mut state: Win32uFState, channel: u32, batch_id: u32, frame_id: u64) {
+    let .Some(ch) = state.channels.remove(channel) else { return }
+    let next_pending = min_u64(ch.batch_pending + 1u64, BATCH_FRAME_RING_LEN)
+    let ring = batch_history_confirm(ch.batch_ring, next_pending, batch_id, frame_id)
+    let updated = LocalChannel {
+        has_wire_slots: ch.has_wire_slots
+        wire_slots: move ch.wire_slots
+        batch_id: ch.batch_id
+        ready_batch_id: ch.ready_batch_id
+        batch_ring: ring
+        batch_pending: 0u64
+        completions_pending: ch.completions_pending
+        completions_finished: ch.completions_finished
+        deferred: move ch.deferred
+        section_base: ch.section_base
+        section_size: ch.section_size
+        section_gen: ch.section_gen
+        section_host_owned: ch.section_host_owned
+        connection_id: ch.connection_id
+        conn_id_0: ch.conn_id_0
+        conn_id_1: ch.conn_id_1
+        shared_sections: move ch.shared_sections
+        capture_id: ch.capture_id
+        commit_event_id: ch.commit_event_id
+        commit_event_handle: ch.commit_event_handle
+    }
+    state.channels.insert(channel, move updated)
+}
+
+/// Cross-slice hook called by compositor frame confirmation.
+pub fn confirm_channel_batches(mut state: Win32uFState, frame_id: u64) {
+    if state.destroyed { return }
+    let keys = clone_u32_vec(state.channels.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.channels.remove(k) is .Some(ch) {
+            let c = ch
+            c.batch_ring = batch_history_confirm(c.batch_ring, c.batch_pending, c.ready_batch_id, frame_id)
+            c.batch_pending = 0u64
+            state.channels.insert(k, move c)
+        }
+    }
+}
+
+/// Cross-slice hook for `cap171` to queue a pending visual capture on `channel`.
+pub fn queue_channel_capture(
+    mut state: Win32uFState,
+    channel: u32,
+    capture_id: u64,
+) -> i32 needs { Win32uFHost } {
+    if state.destroyed { return ST_ACCESS_DENIED }
+    let cur_caps: u64 = 0u64
+    let keys = state.channels.keys_view()
+    for i in 0u64..keys.len() {
+        if state.channels.get_view(keys[i]) is .Some(ch) {
+            if ch.capture_id != 0u64 { cur_caps += 1u64 }
+        }
+    }
+    let .Some(ch) = state.channels.remove(channel) else { return ST_ACCESS_DENIED }
+    if ch.capture_id == 0u64 && cur_caps >= 4096u64 {
+        state.channels.insert(channel, move ch)
+        return ST_NO_MEMORY
+    }
+    let old = ch.capture_id
+    let updated = ch
+    updated.capture_id = capture_id
+    state.channels.insert(channel, move updated)
+    if old != 0u64 { Win32uFHost.complete_visual_capture(old, true) }
+    ST_SUCCESS
+}
+
+priv fn total_deferred_commits(state: Win32uFState) -> u64 {
+    let keys = state.channels.keys_view()
+    let total: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if state.channels.get_view(keys[i]) is .Some(ch) {
+            total = sat_add_u64(total, ch.deferred.len())
+        }
+    }
+    total
+}
+
+priv fn sync_is_committed(state: Win32uFState, sync_id: u64) -> bool {
+    if sync_id == 0u64 { return true }
+    match state.syncs.lookup(sync_id) {
+        .Some(s) => s.committed
+        .None => true
+    }
+}
+
+priv fn compute_blocked_groups(state: Win32uFState) -> Set<u64> {
+    let tail: Map<u32, u64> = Map.new()
+    let succ: Map<u64, Vec<u64>> = Map.new()
+    let blocked: Set<u64> = Set.new()
+    let work: Vec<u64> = []
+    for i in 0u64..state.dwm.waiting.len() {
+        let b = state.dwm.waiting.get_view(i)
+        if b is .Some(bv) {
+            if !bv.is_app && bv.sync_obj_id != 0u64 {
+                let sid = bv.sync_obj_id
+                if !sync_is_committed(state, sid) && blocked.insert(sid) {
+                    work.push(sid)
+                }
+                if tail.lookup(bv.channel) is .Some(prev) {
+                    let list = match succ.remove(prev) {
+                        .Some(l) => l
+                        .None => []
+                    }
+                    list.push(sid)
+                    succ.insert(prev, move list)
+                }
+                tail.insert(bv.channel, sid)
+            }
+        }
+    }
+    let ch_keys = state.channels.keys_view()
+    for i in 0u64..ch_keys.len() {
+        let cid = ch_keys[i]
+        if state.channels.get_view(cid) is .Some(ch) {
+            for j in 0u64..ch.deferred.len() {
+                let sid = ch.deferred[j].sync_obj_id
+                if sid != 0u64 {
+                    if !sync_is_committed(state, sid) && blocked.insert(sid) {
+                        work.push(sid)
+                    }
+                    if tail.lookup(cid) is .Some(prev) {
+                        let list = match succ.remove(prev) {
+                            .Some(l) => l
+                            .None => []
+                        }
+                        list.push(sid)
+                        succ.insert(prev, move list)
+                    }
+                    tail.insert(cid, sid)
+                }
+            }
+        }
+    }
+    while !work.is_empty() {
+        let .Ok(key) = try work.pop() else { break }
+        if succ.get_view(key) is .Some(list) {
+            for i in 0u64..list.len() {
+                let nxt = list[i]
+                if blocked.insert(nxt) { work.push(nxt) }
+            }
+        }
+    }
+    move blocked
+}
+
+priv fn finish_ready_commit(
+    mut state: Win32uFState,
+    channel: u32,
+    event_id: u64,
+    capture_id: u64,
+) needs { Win32uFHost } {
+    if capture_id != 0u64 { Win32uFHost.complete_visual_capture(capture_id, false) }
+    Win32uFHost.on_channel_commit_cross(channel)
+    if event_id != 0u64 { Win32uFHost.signal_event(event_id) }
+    if state.channels.remove(channel) is .Some(ch) {
+        let c = ch
+        c.completions_pending = sat_sub_u64(c.completions_pending, 1u64)
+        c.completions_finished = wrap_add_u64(c.completions_finished, 1u64)
+        state.channels.insert(channel, move c)
+    }
+}
+
+priv fn release_deferred_channels(mut state: Win32uFState) needs { Win32uFHost } {
+    let blocked = compute_blocked_groups(state)
+    let ready_events: Vec<(u32, u64, u64)> = []
+    let keys = clone_u32_vec(state.channels.keys_view())
+    for i in 0u64..keys.len() {
+        let cid = keys[i]
+        let .Some(ch) = state.channels.remove(cid) else { continue }
+        let c = ch
+        let drop_cnt: u64 = 0u64
+        while drop_cnt < c.deferred.len() {
+            let sid = c.deferred[drop_cnt].sync_obj_id
+            if sid != 0u64 && blocked.contains(sid) { break }
+            drop_cnt += 1u64
+        }
+        if drop_cnt > 0u64 {
+            for j in 0u64..drop_cnt {
+                let p = c.deferred[j]
+                if !p.explicit {
+                    c.ready_batch_id = p.batch_id
+                    c.batch_pending = min_u64(c.batch_pending + 1u64, BATCH_FRAME_RING_LEN)
+                }
+                ready_events.push((cid, c.commit_event_id, p.capture_id))
+            }
+            let rem: Vec<PendingCommit> = []
+            for j in drop_cnt..c.deferred.len() {
+                rem.push(c.deferred[j])
+            }
+            c.deferred = move rem
+        }
+        state.channels.insert(cid, move c)
+    }
+    for i in 0u64..ready_events.len() {
+        let (cid, ev, cap) = ready_events[i]
+        finish_ready_commit(mut state, cid, ev, cap)
+    }
+}
+
+priv fn commit_channel_impl(
+    mut state: Win32uFState,
+    channel: u32,
+    sync_id_in: u64,
+    out_batch_va: u64,
+    out_sync_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let (conn_id, first, eligible) = match state.channels.get_view(channel) {
+        .Some(ch) => (
+            ch.connection_id,
+            ch.batch_id == 0u32,
+            ch.has_wire_slots && ch.shared_sections.len() == 0u64
+                && ch.capture_id == 0u64 && ch.conn_id_0 == 0u64 && ch.conn_id_1 == 0u64,
+        )
+        .None => { return ST_INVALID_HANDLE }
+    }
+    let update = compute_interaction_update(state, channel, eligible)
+    if update is .Err(_) && batch_has_pending_captures(state, channel) {
+        return ST_NOT_SUPPORTED
+    }
+    let sync_id = if sync_id_in != 0u64 && !sync_is_committed(state, sync_id_in) {
+        sync_id_in
+    } else {
+        0u64
+    }
+    let (explicit, app_data, has_wire, wire, notif_ev_h, should_signal_peer, peer_id) =
+        match prepare_app_submit(state, channel, conn_id, first, update) {
+            .Ok(t) => t
+            .Err(st) => { return st }
+        }
+    let has_sync = sync_id != 0u64
+    let cur_def = total_deferred_commits(state)
+    let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
+    let defer_this = has_sync || !ch.deferred.is_empty()
+    if defer_this && cur_def >= MAX_DEFERRED_COMMITS {
+        state.channels.insert(channel, move ch)
+        return ST_NO_MEMORY
+    }
+    let raw_next = wrap_add_u32(ch.batch_id, 1u32)
+    let next_bid = if raw_next == 0u32 { 1u32 } else { raw_next }
+    // Verify writability & publish outputs before mutating channel/DWM state.
+    if (out_batch_va != 0u64 && !valid_io(out_batch_va, 4u64, true))
+        || !valid_io(out_sync_va, 1u64, true)
+    {
+        state.channels.insert(channel, move ch)
+        return ST_ACCESS_VIOLATION
+    }
+    if out_batch_va != 0u64 && !wr_io_u32(out_batch_va, next_bid) {
+        state.channels.insert(channel, move ch)
+        return ST_ACCESS_VIOLATION
+    }
+    if !wr_io_u8(out_sync_va, 0u8) {
+        state.channels.insert(channel, move ch)
+        return ST_ACCESS_VIOLATION
+    }
+    let c = ch
+    c.batch_id = next_bid
+    c.completions_pending += 1u64
+    let cap = c.capture_id
+    c.capture_id = 0u64
+    let ev_id = c.commit_event_id
+    let immediate = false
+    if defer_this {
+        c.deferred.push(PendingCommit { batch_id: next_bid, explicit, sync_obj_id: sync_id, capture_id: cap })
+    } else {
+        if !explicit {
+            c.ready_batch_id = next_bid
+            c.batch_pending = min_u64(c.batch_pending + 1u64, BATCH_FRAME_RING_LEN)
+        }
+        immediate = true
+    }
+    state.channels.insert(channel, move c)
+    if explicit {
+        finalize_app_submit(mut state, channel, next_bid, has_wire, wire, notif_ev_h, sync_id, move app_data)
+    }
+    if should_signal_peer && peer_id != 0u64 {
+        signal_conn_by_id(state, peer_id)
+    }
+    if explicit {
+        let _ = take_batch_captures(mut state, channel)
+    }
+    if immediate {
+        finish_ready_commit(mut state, channel, ev_id, cap)
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionWaitForChannel` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_wait_for_channel(
+    state: Win32uFState,
+    channel: u32,
+    all: i32,
+) -> i32 needs { Win32uFHost } {
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    let .Some(ch) = state.channels.get_view(channel) else { return ST_ACCESS_DENIED }
+    if ch.completions_pending == 0u64 { return ST_SUCCESS }
+    Win32uFHost.wait_channel_completions(channel, all != WIN_FALSE)
+}
+
+priv fn check_channel_resource_slot(state: Win32uFState, channel: u32, resource_id: u32) -> i32 {
+    if has_channel_resource(state, channel, resource_id) { return ST_INVALID_PARAMETER }
+    if channel == 0u32 { return ST_INVALID_HANDLE }
+    let .Some(ch) = state.channels.get_view(channel) else { return ST_INVALID_HANDLE }
+    if ch.shared_sections.contains(resource_id) { return ST_INVALID_PARAMETER }
+    ST_SUCCESS
+}
+
+priv fn bind_channel_shared_section(
+    mut state: Win32uFState,
+    channel: u32,
+    resource_id: u32,
+    sec_obj_id: u64,
+) -> i32 {
+    if has_channel_resource(state, channel, resource_id) { return ST_INVALID_PARAMETER }
+    if channel == 0u32 { return ST_INVALID_HANDLE }
+    let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
+    if ch.shared_sections.contains(resource_id) {
+        state.channels.insert(channel, move ch)
+        return ST_INVALID_PARAMETER
+    }
+    let c = ch
+    c.shared_sections.insert(resource_id, sec_obj_id)
+    state.channels.insert(channel, move c)
+    ST_SUCCESS
+}
+
+priv fn unbind_channel_shared_section(mut state: Win32uFState, channel: u32, resource_id: u32) {
+    if channel == 0u32 { return }
+    let .Some(ch) = state.channels.remove(channel) else { return }
+    let c = ch
+    let _ = c.shared_sections.remove(resource_id)
+    state.channels.insert(channel, move c)
+}
+
+priv fn set_channel_wire_slots(mut state: Win32uFState, channel: u32, has_slots: bool, move slots: WireSlots) {
+    let .Some(ch) = state.channels.remove(channel) else { return }
+    let c = ch
+    c.has_wire_slots = has_slots
+    c.wire_slots = move slots
+    state.channels.insert(channel, move c)
+}
+
+priv fn publish_host_handle(
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_io(out_va, 8u64, true) || !wr_io_u64(out_va, handle) {
+        Win32uFHost.close_kernel_handle(handle)
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+/// `NtCreateCompositionSurfaceHandle` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_create_composition_surface_handle(
+    reserved: i64,
+    desired_access: u32,
+    surface_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if reserved != 0i64 || (desired_access & (0xFFFF_FFFFu32 ^ COMPOSITIONOBJECT_ALL_ACCESS)) != 0u32 {
+        return ST_INVALID_PARAMETER
+    }
+    if desired_access == 0u32 { return ST_NOT_SUPPORTED }
+    if !valid_io(surface_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    let (hr, handle) = Win32uFHost.create_surface_handle(desired_access)
+    if hr == S_OK_VAL && handle != 0u64 {
+        publish_host_handle(handle, surface_va)
+    } else if hr == E_INVALIDARG_VAL {
+        ST_INVALID_PARAMETER
+    } else if hr == E_OUTOFMEMORY_VAL {
+        ST_NO_MEMORY
+    } else {
+        ST_UNSUCCESSFUL
+    }
+}
+
+/// `NtDCompositionDuplicateHandleToProcess` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_duplicate_handle_to_process(
+    state: Win32uFState,
+    resource: u64,
+    process_id: i32,
+    target_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if process_id.cast_unsigned() != Win32uFHost.current_pid() { return ST_ACCESS_DENIED }
+    if !valid_io(target_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    if state.local_handles.contains(resource) { return ST_OBJECT_TYPE_MISMATCH }
+    if !Win32uFHost.can_duplicate_comp_handle(resource) {
+        if Win32uFHost.is_any_kernel_handle(resource) { return ST_OBJECT_TYPE_MISMATCH }
+        return ST_INVALID_HANDLE
+    }
+    let dup = match Win32uFHost.duplicate_object_to_self(resource) {
+        .Ok(h) => h
+        .Err(st) => { return st }
+    }
+    publish_host_handle(dup, target_va)
+}
+
+priv fn clock_deadline(ticks: u64, timeout_ms: u32, count: u32) -> (i64, i32) {
+    let limit = timeout_ms.to_u64() * 10_000u64
+    if timeout_ms == 0u32 || (timeout_ms != 0xFFFF_FFFFu32 && limit < ticks) {
+        (0i64 - limit.to_i64(), ST_TIMEOUT)
+    } else {
+        (0i64 - ticks.to_i64(), count.cast_signed())
+    }
+}
+
+/// `NtDCompositionWaitForCompositorClock` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_wait_for_compositor_clock(
+    count: u32,
+    objects_va: u64,
+    timeout_ms: u32,
+) -> i32 needs { Win32uFHost } {
+    if count >= 64u32 || (count != 0u32 && objects_va == 0u64) { return ST_INVALID_PARAMETER }
+    let .Some((last, period)) = Win32uFHost.composition_clock() else {
+        return ST_GRAPHICS_PRESENT_OCCLUDED
+    }
+    let until_tick = sat_sub_u64(sat_add_u64(last, period), Win32uFHost.interrupt_time_100ns())
+    let (relative, elapsed_res) = clock_deadline(until_tick, timeout_ms, count)
+    if count == 0u32 {
+        if relative != 0i64 {
+            let st = Win32uFHost.delay_execution(relative)
+            if st != ST_SUCCESS { return st }
+        }
+    } else {
+        let st = Win32uFHost.wait_multiple_objects(count, objects_va, true, relative)
+        if st != ST_TIMEOUT { return st }
+    }
+    elapsed_res
+}
+
+/// `NtDCompositionCreateChannel` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_create_channel(
+    mut state: Win32uFState,
+    ch_va: u64,
+    size_va: u64,
+    base_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if ch_va == 0u64 || size_va == 0u64 || base_va == 0u64
+        || !valid_io(ch_va, 8u64, true)
+        || !valid_io(size_va, 8u64, true)
+        || !valid_io(base_va, 8u64, true)
+        || ranges_overlap(ch_va, 8u64, size_va, 8u64)
+        || ranges_overlap(ch_va, 8u64, base_va, 8u64)
+        || ranges_overlap(size_va, 8u64, base_va, 8u64)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    let .Some(requested) = rd_u64(size_va) else { return ST_ACCESS_VIOLATION }
+    if requested == 0u64 || requested > MAX_CHANNEL_SECTION_SIZE {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(aligned) = align_up_page(requested, CHANNEL_SECTION_PAGE) else {
+        return ST_INVALID_PARAMETER
+    }
+    let sec_base: u64 = 0u64
+    let sec_gen: u64 = 0u64
+    let sec_host = false
+    match Win32uFHost.reserve_commit_guest_section(aligned) {
+        .Some((b, g)) => {
+            sec_base = b
+            sec_gen = g
+            sec_host = true
+        }
+        .None => {
+            let .Ok(b) = try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false) else {
+                return ST_NO_MEMORY
+            }
+            sec_base = b
+        }
+    }
+    let .Some(id) = alloc_channel_id(mut state) else {
+        free_ro_view(RoView { base: sec_base, len: aligned, host_owned: sec_host })
+        return ST_NO_MEMORY
+    }
+    let conn_id = match open_application_channel(mut state, id, ch_va, size_va, base_va, aligned, sec_base) {
+        .Ok(cid) => cid
+        .Err(st) => {
+            free_ro_view(RoView { base: sec_base, len: aligned, host_owned: sec_host })
+            return st
+        }
+    }
+    state.channels.insert(id, LocalChannel {
+        has_wire_slots: true
+        wire_slots: WireSlots { handles: [], cursor: 0u64, generation: 0u64 }
+        batch_id: 0u32
+        ready_batch_id: 0u32
+        batch_ring: [BatchFrameSlot {}; 128]
+        batch_pending: 0u64
+        completions_pending: 0u64
+        completions_finished: 0u64
+        deferred: []
+        section_base: sec_base
+        section_size: aligned
+        section_gen: sec_gen
+        section_host_owned: sec_host
+        connection_id: conn_id
+        conn_id_0: 0u64
+        conn_id_1: 0u64
+        shared_sections: Map.new()
+        capture_id: 0u64
+        commit_event_id: 0u64
+        commit_event_handle: 0u64
+    })
+    ST_SUCCESS
+}
+
+/// `NtDCompositionDestroyChannel` (1 arg) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_destroy_channel(
+    mut state: Win32uFState,
+    channel: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if channel == 0u64 || channel > 0xFFFF_FFFFu64 { return ST_INVALID_HANDLE }
+    let id = channel.to_u32()
+    if destroy_dwm_channel(mut state, id) {
+        release_deferred_channels(mut state)
+        return ST_SUCCESS
+    }
+    close_application_channel(mut state, id)
+    let .Some(ch) = state.channels.remove(id) else { return ST_INVALID_HANDLE }
+    Win32uFHost.on_channel_retire_sibling(id)
+    retire_batch_channel(mut state, id)
+    capture_shutdown(mut state)
+    if !ch.deferred.is_empty() {
+        release_deferred_channels(mut state)
+    }
+    for i in 0u64..ch.deferred.len() {
+        let cap = ch.deferred[i].capture_id
+        if cap != 0u64 { Win32uFHost.complete_visual_capture(cap, true) }
+    }
+    if ch.capture_id != 0u64 { Win32uFHost.complete_visual_capture(ch.capture_id, true) }
+    let saved = get_last_error()
+    free_ro_view(RoView { base: ch.section_base, len: ch.section_size, host_owned: ch.section_host_owned })
+    set_last_error(saved)
+    ST_SUCCESS
+}
+
+/// `NtDCompositionSetChannelConnectionId` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_set_channel_connection_id(
+    mut state: Win32uFState,
+    channel: u32,
+    alt_conn: i32,
+    connection_id: u64,
+) -> i32 {
+    if channel == 0u32 { return ST_INVALID_HANDLE }
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
+    let cur = if alt_conn != WIN_FALSE { ch.conn_id_1 } else { ch.conn_id_0 }
+    if connection_id != 0u64 && cur != 0u64 {
+        state.channels.insert(channel, move ch)
+        return ST_INVALID_PARAMETER
+    }
+    let c = ch
+    if alt_conn != WIN_FALSE { c.conn_id_1 = connection_id } else { c.conn_id_0 = connection_id }
+    state.channels.insert(channel, move c)
+    ST_SUCCESS
+}
+
+/// `NtDCompositionGetFrameId` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_get_frame_id(
+    frame_id_type: i32,
+    frame_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let .Some(id) = Win32uFHost.latest_frame_id(frame_id_type) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !valid_io(frame_id_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    if Win32uFHost.composition_clock().is_none() { return ST_GRAPHICS_PRESENT_OCCLUDED }
+    if wr_io_u64(frame_id_va, id) { ST_SUCCESS } else { ST_ACCESS_VIOLATION }
+}
+
+/// `NtDCompositionGetFrameStatistics` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_get_frame_statistics(
+    stats_va: u64,
+    add_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if stats_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(stats_va, 40u64, true) { return ST_ACCESS_VIOLATION }
+    if add_va != 0u64 {
+        if !valid_io(add_va, 20u64, true) || ranges_overlap(stats_va, 40u64, add_va, 20u64) {
+            return ST_ACCESS_VIOLATION
+        }
+    }
+    let (timing, caps) = Win32uFHost.kernel_frame_statistics()
+    if !wr_io_bytes(stats_va, timing[0u64..40u64]) { return ST_ACCESS_VIOLATION }
+    if add_va != 0u64 && !wr_io_bytes(add_va, caps[0u64..20u64]) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionGetStatistics` (5 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_get_statistics(
+    frame_id_va: u64,
+    frame_stats_va: u64,
+    target_id_count: u32,
+    target_ids_va: u64,
+    actual_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if target_id_count > COMP_STATS_MAX_TARGETS { return ST_INVALID_PARAMETER }
+    if target_id_count != 0u32 && target_ids_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(fid) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
+    if !valid_io(frame_stats_va, 24u64, true) { return ST_ACCESS_VIOLATION }
+    if target_id_count != 0u32 {
+        let .Some(tb) = checked_mul64(target_id_count.to_u64(), 28u64) else { return ST_INVALID_PARAMETER }
+        if !valid_io(target_ids_va, tb, true) { return ST_ACCESS_VIOLATION }
+    }
+    if actual_count_va != 0u64 && !valid_io(actual_count_va, 4u64, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    if Win32uFHost.composition_clock().is_none() { return ST_GRAPHICS_PRESENT_OCCLUDED }
+    let .Some((stats, targets_raw)) = Win32uFHost.query_frame_statistics(fid) else {
+        return ST_NOT_FOUND
+    }
+    if !wr_io_bytes(frame_stats_va, stats[0u64..24u64]) { return ST_ACCESS_VIOLATION }
+    let total_targets = targets_raw.len() / 28u64
+    let copy_cnt = min_u64(target_id_count.to_u64(), total_targets)
+    if copy_cnt > 0u64 {
+        let chunk = targets_raw.slice(0u64, copy_cnt * 28u64)
+        if !wr_io_bytes(target_ids_va, chunk.view_of()) { return ST_ACCESS_VIOLATION }
+    }
+    if actual_count_va != 0u64 && !wr_io_u32(actual_count_va, total_targets.to_u32()) {
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+/// `NtDCompositionGetTargetStatistics` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_get_target_statistics(
+    frame_id_va: u64,
+    target_id_va: u64,
+    target_stats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(fid) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
+    let .Some(tid_buf) = rd_io_bytes(target_id_va, 28u64) else { return ST_ACCESS_VIOLATION }
+    if !valid_io(target_stats_va, 72u64, true) { return ST_ACCESS_VIOLATION }
+    if Win32uFHost.composition_clock().is_none() { return ST_GRAPHICS_PRESENT_OCCLUDED }
+    let .Some(stats) = Win32uFHost.query_target_statistics(fid, tid_buf.view_of()) else {
+        return ST_NOT_FOUND
+    }
+    if wr_io_bytes(target_stats_va, stats[0u64..72u64]) { ST_SUCCESS } else { ST_ACCESS_VIOLATION }
+}
+
+// ---------------------------------------------------------------------------
+// dcomp52.rs (3 exports)
+// ---------------------------------------------------------------------------
+
+/// `NtDCompositionGetBatchId` (3 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_get_batch_id(
+    state: Win32uFState,
+    channel: u32,
+    selector: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_va == 0u64 { return ST_INVALID_PARAMETER }
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    let .Some(batch) = channel_batch_id(state, channel) else { return ST_INVALID_HANDLE }
+    if selector != 2u32 { return ST_NOT_SUPPORTED }
+    if wr_io_u32(out_va, batch) { ST_SUCCESS } else { ST_ACCESS_VIOLATION }
+}
+
+/// `NtDCompositionReleaseAllResources` (2 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_release_all_resources(
+    mut state: Win32uFState,
+    channel: u32,
+    pending_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
+    if !valid_io(pending_va, 1u64, true) { return ST_ACCESS_VIOLATION }
+    let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
+    let c = ch
+    if c.has_wire_slots {
+        let len = c.wire_slots.handles.len()
+        let z = Vec.with_capacity<u32>(len)
+        for _ in 0u64..len { z.push(0u32) }
+        c.wire_slots.handles = move z
+    }
+    c.shared_sections = Map.new()
+    state.channels.insert(channel, move c)
+    let has_del = release_all_batch_channel_resources(mut state, channel)
+    let b: u8 = if has_del { 1u8 } else { 0u8 }
+    if wr_io_u8(pending_va, b) { ST_SUCCESS } else { ST_ACCESS_VIOLATION }
+}
+
+/// `NtDCompositionCommitChannel` (5 args) -> `NTSTATUS`.
+priv fn fn_nt_dcomp_commit_channel(
+    mut state: Win32uFState,
+    channel: u64,
+    out_batch_va: u64,
+    out_in_sync_va: u64,
+    _in_sync: u8,
+    sync_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if out_in_sync_va == 0u64 { return ST_INVALID_PARAMETER }
+    if channel == 0u64 || channel > 0xFFFF_FFFFu64 { return ST_INVALID_HANDLE }
+    let cid = channel.to_u32()
+    if is_dwm_channel(state, cid) { return ST_INVALID_PARAMETER }
+    if channel_batch_id(state, cid).is_none() { return ST_INVALID_HANDLE }
+    if out_batch_va != 0u64 && !valid_io(out_batch_va, 4u64, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    if !valid_io(out_in_sync_va, 1u64, true) { return ST_ACCESS_VIOLATION }
+    let sync_id: u64 = 0u64
+    if sync_object != 0u64 {
+        if state.local_handles.lookup(sync_object) is .Some(e) {
+            if e.kind == .DCompSync && !sync_is_committed(state, e.obj_id) {
+                sync_id = e.obj_id
+            }
+        }
+    }
+    if out_batch_va != 0u64 && wrap_sub_u64(out_in_sync_va, out_batch_va) < 4u64 {
+        return ST_INVALID_PARAMETER
+    }
+    commit_channel_impl(mut state, cid, sync_id, out_batch_va, out_in_sync_va)
+}
