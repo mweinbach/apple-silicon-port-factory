@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netprofm.rs and Wine 12.0-rc2 dlls/netprofm/
+// and include/netlistmgr.idl.
+// Copyright 2014 Hans Leidekker for CodeWeavers, 2015 Michael Müller, and the
+// Wine project authors.
+
+/// `netprofm.dll` (`4` exports, slots `56..60`): Network List Manager COM runtime.
+/// Reports real connectivity from `NetRas3Host.list_network_interfaces()`, failing
+/// closed to disconnected (`VARIANT_FALSE`, connectivity `0`, empty network list)
+/// under `NetRas3Host.Unavailable` without fabricating internet connectivity.
+namespace win32_t3_net_ras_3
+
+pub const NLM_CONNECTIVITY_IPV4_LOCALNETWORK: u32 = 0x0020u32
+pub const NLM_CONNECTIVITY_IPV4_INTERNET: u32 = 0x0040u32
+pub const NLM_CONNECTIVITY_IPV6_LOCALNETWORK: u32 = 0x0200u32
+pub const NLM_CONNECTIVITY_IPV6_INTERNET: u32 = 0x0400u32
+
+pub const NLM_ENUM_NETWORK_CONNECTED: u32 = 0x01u32
+pub const NLM_ENUM_NETWORK_DISCONNECTED: u32 = 0x02u32
+
+pub const NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK: u32 = 0x00u32
+pub const NLM_NETWORK_CATEGORY_PRIVATE: u32 = 0x01u32
+pub const NLM_CONNECTION_COST_UNRESTRICTED: u32 = 0x01u32
+priv const NLM_UNKNOWN_DATAPLAN_STATUS: u32 = 0xFFFF_FFFFu32
+
+priv fn clone_net_rec(r: view NetworkRecord) -> NetworkRecord {
+    NetworkRecord {
+        id: r.id, adapter_id: r.adapter_id, name: r.name.clone(),
+        description: r.description.clone(), category: r.category,
+        connectivity: r.connectivity, created_ft: r.created_ft,
+    }
+}
+
+priv fn write_dataplan_status(out_va: u64, adapter_id: Guid) needs { port_guest_mem.GuestMemSys } {
+    // NlmDataPlanStatus (56 B): Guid@0, usage_mb@16, last_sync@20..28, limit@28,
+    // in_kbps@32, out_kbps@36, next_billing@40..48, max_xfer@48, reserved@52.
+    wr_zero(out_va, 56u64)
+    wr_guid(out_va, adapter_id)
+    wr_u32(out_va + 16u64, NLM_UNKNOWN_DATAPLAN_STATUS)
+    wr_u32(out_va + 28u64, NLM_UNKNOWN_DATAPLAN_STATUS)
+    wr_u32(out_va + 32u64, NLM_UNKNOWN_DATAPLAN_STATUS)
+    wr_u32(out_va + 36u64, NLM_UNKNOWN_DATAPLAN_STATUS)
+    wr_u32(out_va + 48u64, NLM_UNKNOWN_DATAPLAN_STATUS)
+    wr_u32(out_va + 52u64, 0u32)
+}
+
+priv fn discover_networks() -> Vec<NetworkRecord> needs { NetRas3Host } {
+    let .Some(ifaces) = NetRas3Host.list_network_interfaces() else { return [] }
+    let has_v4 = false
+    let has_v6 = false
+    let primary = ""
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        if iface.is_up && !iface.is_loopback {
+            if !iface.ipv4.is_empty() {
+                has_v4 = true
+                if primary.is_empty() { primary = iface.name.clone() }
+            }
+            if !iface.ipv6.is_empty() {
+                has_v6 = true
+                if primary.is_empty() { primary = iface.name.clone() }
+            }
+        }
+    }
+    if !has_v4 && !has_v6 { return [] }
+    let iface_name = if primary.is_empty() { "Network" } else { primary }
+    let conn = 0u32
+    if has_v4 { conn |= NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV4_LOCALNETWORK }
+    if has_v6 { conn |= NLM_CONNECTIVITY_IPV6_INTERNET | NLM_CONNECTIVITY_IPV6_LOCALNETWORK }
+    let now = NetRas3Host.now_filetime()
+    [NetworkRecord {
+        id: deterministic_guid(iface_name, 0x4E45_5431u32)
+        adapter_id: deterministic_guid(iface_name, 0x4144_5031u32)
+        name: iface_name.clone()
+        description: "Connected network ($iface_name)"
+        category: NLM_NETWORK_CATEGORY_PRIVATE
+        connectivity: conn
+        created_ft: now
+    }]
+}
+
+priv fn create_net_conn(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_NET_CONN,
+        [IF_NET_CONN, IF_NET_CONN_COST],
+        [IID_INETWORK_CONNECTION, IID_INETWORK_CONNECTION_COST],
+        DLL_OWNER_NETPROFM,
+        true,
+        0i32,
+        false,
+    ) else { return 0u64 }
+    st.net_objs.insert(id, move rec)
+    va
+}
+
+priv fn create_network(mut st: Win32T3NetRas3State, move rec: NetworkRecord) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_NETWORK, [IF_NETWORK], [IID_INETWORK],
+        DLL_OWNER_NETPROFM, true, 0i32, false,
+    ) else { return 0u64 }
+    st.net_objs.insert(id, move rec)
+    va
+}
+
+priv fn create_enum_conns(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_ENUM_NET_CONNS, [IF_ENUM_NET_CONNS], [IID_IENUM_NETWORK_CONNECTIONS],
+        DLL_OWNER_NETPROFM, true, 0i32, false,
+    ) else { return 0u64 }
+    st.enum_nets.insert(id, EnumNetsData { items: move items, pos })
+    va
+}
+
+priv fn create_enum_nets(mut st: Win32T3NetRas3State, move items: Vec<NetworkRecord>, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_ENUM_NETS, [IF_ENUM_NETS], [IID_IENUM_NETWORKS],
+        DLL_OWNER_NETPROFM, true, 0i32, false,
+    ) else { return 0u64 }
+    st.enum_nets.insert(id, EnumNetsData { items: move items, pos })
+    va
+}
+
+pub fn nlm_create_list_manager(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let nets = discover_networks()
+    let .Some((id, va)) = alloc_com_obj(
+        mut st,
+        OBJ_NLM,
+        [IF_NLM, IF_NLM_COST, IF_CPC],
+        [IID_INETWORK_LIST_MANAGER, IID_INETWORK_COST_MANAGER, IID_ICONNECTION_POINT_CONTAINER],
+        DLL_OWNER_NETPROFM,
+        true,
+        0i32,
+        false,
+    ) else { return 0u64 }
+    st.nlm_nets.insert(id, move nets)
+    va
+}
+
+pub fn netprofm_dll_get_class_object(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let .Some(clsid) = read_checked_guid(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let .Some(riid) = read_checked_guid(a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if clsid != CLSID_NETWORK_LIST_MANAGER { return ret_i32(CLASS_E_CLASSNOTAVAILABLE) }
+    let cf = create_class_factory(mut st, CF_NLM)
+    if cf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    ret_i32(qi_new_obj(mut st, cf, riid, a.r8))
+}
+
+priv fn dispatch_enum_net_common(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    is_conns: bool,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match m {
+        7u16 => { write_null_out(a.rdx); ret_i32(E_NOTIMPL) }
+        8u16 => {
+            let celt = low_u32(a.rdx).to_u64()
+            if celt > 0u64 && !accessible_units(a.r8, celt, 8u64, true) { return ret_i32(E_POINTER) }
+            let .Some(en) = st.enum_nets.remove(obj_id) else { return ret_i32(E_FAIL) }
+            let avail = if en.items.len() > en.pos { en.items.len() - en.pos } else { 0u64 }
+            let n = if avail < celt { avail } else { celt }
+            let taken: Vec<NetworkRecord> = Vec.with_capacity(n)
+            for i in 0u64..n { taken.push(clone_net_rec(en.items[en.pos + i])) }
+            en.pos += n
+            st.enum_nets.insert(obj_id, move en)
+            let count = taken.len()
+            let i = 0u64
+            for rec in move taken {
+                let ptr = if is_conns { create_net_conn(mut st, move rec) } else { create_network(mut st, move rec) }
+                wr_u64(a.r8 + i * 8u64, ptr)
+                i += 1u64
+            }
+            if accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, low_u32(count)) }
+            if count == celt { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+        }
+        9u16 => {
+            let celt = low_u32(a.rdx).to_u64()
+            let .Some(en) = st.enum_nets.remove(obj_id) else { return ret_i32(E_FAIL) }
+            let avail = if en.items.len() > en.pos { en.items.len() - en.pos } else { 0u64 }
+            let n = if avail < celt { avail } else { celt }
+            en.pos += n
+            st.enum_nets.insert(obj_id, move en)
+            if n == celt { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+        }
+        10u16 => {
+            if st.enum_nets.remove(obj_id) is .Some(en) {
+                en.pos = 0u64
+                st.enum_nets.insert(obj_id, move en)
+            }
+            ret_i32(S_OK)
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let .Some(en) = st.enum_nets.get_view(obj_id) else { return ret_i32(E_FAIL) }
+            let copy: Vec<NetworkRecord> = Vec.with_capacity(en.items.len())
+            for i in 0u64..en.items.len() { copy.push(clone_net_rec(en.items[i])) }
+            let pos = en.pos
+            let va = if is_conns { create_enum_conns(mut st, move copy, pos) } else { create_enum_nets(mut st, move copy, pos) }
+            wr_u64(a.rdx, va)
+            ret_i32(S_OK)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_nlm_iface(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match m {
+        7u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            let flags = low_u32(a.rdx)
+            let filtered: Vec<NetworkRecord> = []
+            if flags != NLM_ENUM_NETWORK_DISCONNECTED && (flags & NLM_ENUM_NETWORK_CONNECTED) != 0u32 {
+                if st.nlm_nets.get_view(obj_id) is .Some(nets) {
+                    for i in 0u64..nets.len() { filtered.push(clone_net_rec(nets[i])) }
+                }
+            }
+            wr_u64(a.r8, create_enum_nets(mut st, move filtered, 0u64))
+            ret_i32(S_OK)
+        }
+        8u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let .Some(target) = read_checked_guid(a.rdx) else { return ret_i32(E_INVALIDARG) }
+            let found: Option<NetworkRecord> = .None
+            if st.nlm_nets.get_view(obj_id) is .Some(nets) {
+                for i in 0u64..nets.len() {
+                    if nets[i].id == target { found = .Some(clone_net_rec(nets[i])); break }
+                }
+            }
+            match move found {
+                .Some(rec) => { wr_u64(a.r8, create_network(mut st, move rec)); ret_i32(S_OK) }
+                .None => ret_i32(S_FALSE)
+            }
+        }
+        9u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let copy: Vec<NetworkRecord> = []
+            if st.nlm_nets.get_view(obj_id) is .Some(nets) {
+                for i in 0u64..nets.len() { copy.push(clone_net_rec(nets[i])) }
+            }
+            wr_u64(a.rdx, create_enum_conns(mut st, move copy, 0u64))
+            ret_i32(S_OK)
+        }
+        10u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let .Some(target) = read_checked_guid(a.rdx) else { return ret_i32(E_INVALIDARG) }
+            let found: Option<NetworkRecord> = .None
+            if st.nlm_nets.get_view(obj_id) is .Some(nets) {
+                for i in 0u64..nets.len() {
+                    if nets[i].id == target || nets[i].adapter_id == target {
+                        found = .Some(clone_net_rec(nets[i]))
+                        break
+                    }
+                }
+            }
+            match move found {
+                .Some(rec) => { wr_u64(a.r8, create_net_conn(mut st, move rec)); ret_i32(S_OK) }
+                .None => ret_i32(S_FALSE)
+            }
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 2u64, true) { return ret_i32(E_POINTER) }
+            let mask = nlm_total_connectivity(st, obj_id)
+            let inet = (mask & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0u32
+            wr_i16(a.rdx, if inet { VARIANT_TRUE } else { VARIANT_FALSE })
+            ret_i32(S_OK)
+        }
+        12u16 => {
+            if !accessible_bytes(a.rdx, 2u64, true) { return ret_i32(E_POINTER) }
+            let mask = nlm_total_connectivity(st, obj_id)
+            wr_i16(a.rdx, if mask != 0u32 { VARIANT_TRUE } else { VARIANT_FALSE })
+            ret_i32(S_OK)
+        }
+        13u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, nlm_total_connectivity(st, obj_id))
+            ret_i32(S_OK)
+        }
+        14u16 => {
+            if a.rdx == 0u64 { ret_i32(E_POINTER) } else { ret_i32(E_NOTIMPL) }
+        }
+        15u16 => ret_i32(S_OK)
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn nlm_total_connectivity(st: Win32T3NetRas3State, obj_id: u32) -> u32 {
+    let acc = 0u32
+    if st.nlm_nets.get_view(obj_id) is .Some(nets) {
+        for i in 0u64..nets.len() { acc |= nets[i].connectivity }
+    }
+    acc
+}
+
+pub fn dispatch_netprofm_com(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if iface_id == IF_NET_CONN {
+        let .Some(rec) = st.net_objs.get_view(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+        let copy = clone_net_rec(rec)
+        return .Some(match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, create_network(mut st, move copy))
+                ret_i32(S_OK)
+            }
+            8u16 => {
+                if !accessible_bytes(a.rdx, 2u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let ok = (copy.connectivity & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0u32
+                wr_i16(a.rdx, if ok { VARIANT_TRUE } else { VARIANT_FALSE })
+                ret_i32(S_OK)
+            }
+            9u16 => {
+                if !accessible_bytes(a.rdx, 2u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_i16(a.rdx, if copy.connectivity != 0u32 { VARIANT_TRUE } else { VARIANT_FALSE })
+                ret_i32(S_OK)
+            }
+            10u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u32(a.rdx, copy.connectivity)
+                ret_i32(S_OK)
+            }
+            11u16 => {
+                if !accessible_bytes(a.rdx, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_guid(a.rdx, copy.id)
+                ret_i32(S_OK)
+            }
+            12u16 => {
+                if !accessible_bytes(a.rdx, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_guid(a.rdx, copy.adapter_id)
+                ret_i32(S_OK)
+            }
+            13u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u32(a.rdx, NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK)
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    if iface_id == IF_NET_CONN_COST {
+        return .Some(match m {
+            3u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u32(a.rdx, NLM_CONNECTION_COST_UNRESTRICTED)
+                ret_i32(S_OK)
+            }
+            4u16 => {
+                if !accessible_bytes(a.rdx, 56u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let aid = if st.net_objs.get_view(obj_id) is .Some(r) { r.adapter_id } else { GUID_ZERO }
+                write_dataplan_status(a.rdx, aid)
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    if iface_id == IF_ENUM_NET_CONNS || iface_id == IF_ENUM_NETS {
+        return .Some(dispatch_enum_net_common(mut st, obj_id, iface_id == IF_ENUM_NET_CONNS, m, a))
+    }
+    if iface_id == IF_NETWORK {
+        let .Some(rec) = st.net_objs.remove(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+        let rc = match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { ret_i32(E_POINTER) }
+                else { wr_u64(a.rdx, alloc_bstr(mut st, rec.name)); ret_i32(S_OK) }
+            }
+            8u16 => { rec.name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+            9u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { ret_i32(E_POINTER) }
+                else { wr_u64(a.rdx, alloc_bstr(mut st, rec.description)); ret_i32(S_OK) }
+            }
+            10u16 => { rec.description = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+            11u16 => {
+                if !accessible_bytes(a.rdx, 16u64, true) { ret_i32(E_POINTER) }
+                else { wr_guid(a.rdx, rec.id); ret_i32(S_OK) }
+            }
+            12u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { ret_i32(E_POINTER) }
+                else { wr_u32(a.rdx, NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK); ret_i32(S_OK) }
+            }
+            13u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { ret_i32(E_POINTER) }
+                else {
+                    let c = NetworkRecord {
+                        id: rec.id, adapter_id: rec.adapter_id, name: rec.name.clone(),
+                        description: rec.description.clone(), category: rec.category,
+                        connectivity: rec.connectivity, created_ft: rec.created_ft,
+                    }
+                    wr_u64(a.rdx, create_enum_conns(mut st, [move c], 0u64))
+                    ret_i32(S_OK)
+                }
+            }
+            14u16 => {
+                let lo = low_u32(rec.created_ft)
+                let hi = low_u32(rec.created_ft >> 32u64)
+                if accessible_bytes(a.rdx, 4u64, true) { wr_u32(a.rdx, lo) }
+                if accessible_bytes(a.r8, 4u64, true) { wr_u32(a.r8, hi) }
+                if accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, lo) }
+                let hi_conn = a.arg(4u64)
+                if accessible_bytes(hi_conn, 4u64, true) { wr_u32(hi_conn, hi) }
+                ret_i32(S_OK)
+            }
+            15u16 => {
+                if !accessible_bytes(a.rdx, 2u64, true) { ret_i32(E_POINTER) }
+                else {
+                    let ok = (rec.connectivity & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0u32
+                    wr_i16(a.rdx, if ok { VARIANT_TRUE } else { VARIANT_FALSE })
+                    ret_i32(S_OK)
+                }
+            }
+            16u16 => {
+                if !accessible_bytes(a.rdx, 2u64, true) { ret_i32(E_POINTER) }
+                else { wr_i16(a.rdx, if rec.connectivity != 0u32 { VARIANT_TRUE } else { VARIANT_FALSE }); ret_i32(S_OK) }
+            }
+            17u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { ret_i32(E_POINTER) }
+                else { wr_u32(a.rdx, rec.connectivity); ret_i32(S_OK) }
+            }
+            18u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { ret_i32(E_POINTER) }
+                else { wr_u32(a.rdx, rec.category); ret_i32(S_OK) }
+            }
+            19u16 => { rec.category = low_u32(a.rdx); ret_i32(S_OK) }
+            _ => ret_i32(E_NOTIMPL)
+        }
+        st.net_objs.insert(obj_id, move rec)
+        return .Some(rc)
+    }
+    if iface_id == IF_CONN_POINT {
+        return .Some(match m {
+            3u16 => {
+                if !accessible_bytes(a.rdx, 16u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some(cp) = st.conn_points.get_view(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+                wr_guid(a.rdx, cp.iid)
+                ret_i32(S_OK)
+            }
+            4u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some(cp) = st.conn_points.get_view(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+                let c = cp.container_va
+                let _ = com_call_add_ref(mut st, c)
+                wr_u64(a.rdx, c)
+                ret_i32(S_OK)
+            }
+            5u16 => {
+                if a.rdx == 0u64 || !accessible_bytes(a.r8, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some(cp) = st.conn_points.get_view(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+                let iid = cp.iid
+                let tmp = state_heap_alloc(mut st, 8u64, true)
+                if tmp == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                let hr = com_call_qi(mut st, a.rdx, iid, tmp)
+                let queried = rd_u64(tmp)
+                state_heap_free(mut st, tmp)
+                if hr < 0i32 || queried == 0u64 { return .Some(ret_i32(CONNECT_E_CANNOTCONNECT)) }
+                let .Some(cp2) = st.conn_points.remove(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+                cp2.next_cookie = wrap_add32(cp2.next_cookie, 1u32)
+                if cp2.next_cookie == 0u32 { cp2.next_cookie = 1u32 }
+                let ck = cp2.next_cookie
+                cp2.sinks.push(SinkEntry { cookie: ck, sink_va: queried })
+                st.conn_points.insert(obj_id, move cp2)
+                wr_u32(a.r8, ck)
+                ret_i32(S_OK)
+            }
+            6u16 => {
+                let cookie = low_u32(a.rdx)
+                let .Some(cp) = st.conn_points.remove(obj_id) else { return .Some(ret_i32(E_FAIL)) }
+                let kept: Vec<SinkEntry> = []
+                let removed = 0u64
+                for s in cp.sinks.view_of() {
+                    if removed == 0u64 && s.cookie == cookie { removed = s.sink_va } else { kept.push(s) }
+                }
+                cp.sinks = move kept
+                st.conn_points.insert(obj_id, move cp)
+                if removed != 0u64 {
+                    let _ = com_call_release(mut st, removed)
+                    ret_i32(S_OK)
+                } else {
+                    ret_i32(CONNECT_E_NOCONNECTION)
+                }
+            }
+            7u16 => { write_null_out(a.rdx); ret_i32(E_NOTIMPL) }
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    if iface_id == IF_NLM {
+        return .Some(dispatch_nlm_iface(mut st, obj_id, m, a))
+    }
+    if iface_id == IF_NLM_COST {
+        return .Some(match m {
+            3u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u32(a.rdx, NLM_CONNECTION_COST_UNRESTRICTED)
+                ret_i32(S_OK)
+            }
+            4u16 => {
+                if !accessible_bytes(a.rdx, 56u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let aid = if st.nlm_nets.get_view(obj_id) is .Some(nets) && !nets.is_empty() {
+                    nets[0u64].adapter_id
+                } else {
+                    GUID_ZERO
+                }
+                write_dataplan_status(a.rdx, aid)
+                ret_i32(S_OK)
+            }
+            5u16 => ret_i32(S_OK)
+            _ => ret_i32(E_NOTIMPL)
+        })
+    }
+    // IF_CPC
+    .Some(match m {
+        3u16 => { write_null_out(a.rdx); ret_i32(E_NOTIMPL) }
+        4u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            let .Some(iid) = read_checked_guid(a.rdx) else { return .Some(ret_i32(E_INVALIDARG)) }
+            if iid == IID_INETWORK_LIST_MANAGER_EVENTS
+                || iid == IID_INETWORK_COST_MANAGER_EVENTS
+                || iid == IID_INETWORK_CONNECTION_EVENTS
+                || iid == IID_INETWORK_EVENTS
+            {
+                let _ = com_call_add_ref(mut st, a.rcx)
+                let .Some((cid, cva)) = alloc_com_obj(mut st, OBJ_CONN_POINT, [IF_CONN_POINT], [IID_ICONNECTION_POINT], DLL_OWNER_NETPROFM, false, 0i32, false) else {
+                    let _ = com_call_release(mut st, a.rcx)
+                    return .Some(ret_i32(E_OUTOFMEMORY))
+                }
+                st.conn_points.insert(cid, ConnPointData { iid, container_va: a.rcx, next_cookie: 0u32, sinks: [] })
+                wr_u64(a.r8, cva)
+                ret_i32(S_OK)
+            } else {
+                ret_i32(CONNECT_E_NOCONNECTION)
+            }
+        }
+        _ => ret_i32(E_NOTIMPL)
+    })
+}

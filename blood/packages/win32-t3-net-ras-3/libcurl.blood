@@ -1,0 +1,1333 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room pure-Blood libcurl.dll Win64 LLP64 frontend derived from
+// crates/win32-rt/src/misc/libcurl.rs and libcurl/{easy,multi,http}.rs
+// (excluding libcurl/tests.rs). Delegates actual HTTP/HTTPS transport to
+// `NetRas3Host` and fails closed with `CURLE_COULDNT_CONNECT` when unavailable.
+
+/// `libcurl.dll` (`33` exports, slots `23..56`): easy, multi, share, slist,
+/// escaping, version info, and callback dispatch.
+///
+/// Variadic note: `curl_easy_setopt`, `curl_easy_getinfo`, `curl_multi_setopt`,
+/// and `curl_share_setopt` read the 3rd Win64 argument from `r8`. All `CURLOPT_*`
+/// and `CURLINFO_*` slots pass integers, pointers, or out-pointers (including
+/// `double *` for `CURLINFO_*_TIME` / `SIZE_*`). `CURLOPT_PROGRESSFUNCTION`
+/// (deprecated `double` callback) is accepted as a tuning no-op; use
+/// `CURLOPT_XFERINFOFUNCTION` (`i64` GPR args).
+namespace win32_t3_net_ras_3
+
+priv enum ReadCbRes {
+    Ok(Vec<u8>)
+    Err(i32, str)
+}
+
+priv fn pull_read_cb(
+    mut st: Win32T3NetRas3State,
+    read_fn: u64,
+    readdata: u64,
+    infilesize: i64,
+) -> ReadCbRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let chunk_cap = 16384u64
+    let buf_va = state_heap_alloc(mut st, chunk_cap, false)
+    if buf_va == 0u64 { return .Err(CURLE_OUT_OF_MEMORY, "Out of memory") }
+    defer { state_heap_free(mut st, buf_va) }
+    let out: Vec<u8> = []
+    loop {
+        let cap = if infilesize >= 0i64 {
+            let total = infilesize.cast_unsigned()
+            if out.len() >= total { break }
+            let rem = total - out.len()
+            if rem < chunk_cap { rem } else { chunk_cap }
+        } else {
+            chunk_cap
+        }
+        let .Some(n) = NetRas3Host.call_guest(read_fn, [buf_va, 1u64, cap, readdata]) else {
+            return .Err(CURLE_READ_ERROR, "Read callback unavailable")
+        }
+        if n == 0u64 { break }
+        if n == CURL_READFUNC_ABORT {
+            return .Err(CURLE_ABORTED_BY_CALLBACK, "Operation aborted by read callback")
+        }
+        if n > cap {
+            return .Err(CURLE_READ_ERROR, "Read callback returned $n > buffer capacity $cap")
+        }
+        let chunk = rd_bytes(buf_va, n)
+        for i in 0u64..chunk.len() { out.push(chunk[i]) }
+    }
+    .Ok(move out)
+}
+
+priv fn invoke_buf_cb(
+    mut st: Win32T3NetRas3State,
+    fn_va: u64,
+    userdata: u64,
+    data: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let va = state_heap_alloc(mut st, data.len(), false)
+    if va == 0u64 { return false }
+    wr_bytes(va, data)
+    let res = NetRas3Host.call_guest(fn_va, [va, 1u64, data.len(), userdata])
+    state_heap_free(mut st, va)
+    match res {
+        .Some(w) => w == data.len()
+        .None => false
+    }
+}
+
+priv fn invoke_header_cb(
+    mut st: Win32T3NetRas3State,
+    cb: CurlCallbackConfig,
+    line: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if line.is_empty() { return CURLE_OK }
+    if cb.header_fn != 0u64 {
+        if !invoke_buf_cb(mut st, cb.header_fn, cb.headerdata, line) {
+            return CURLE_WRITE_ERROR
+        }
+    }
+    if cb.include_header_in_body && cb.write_fn != 0u64 {
+        if !invoke_buf_cb(mut st, cb.write_fn, cb.writedata, line) {
+            return CURLE_WRITE_ERROR
+        }
+    }
+    CURLE_OK
+}
+
+priv fn invoke_write_cb(
+    mut st: Win32T3NetRas3State,
+    cb: CurlCallbackConfig,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if data.is_empty() || cb.write_fn == 0u64 { return CURLE_OK }
+    if !invoke_buf_cb(mut st, cb.write_fn, cb.writedata, data) {
+        return CURLE_WRITE_ERROR
+    }
+    CURLE_OK
+}
+
+priv fn invoke_xferinfo_cb(
+    cb: CurlCallbackConfig,
+    dltotal: i64,
+    dlnow: i64,
+    ultotal: i64,
+    ulnow: i64,
+) -> i32 needs { NetRas3Host } {
+    if cb.noprogress || cb.xferinfo_fn == 0u64 { return CURLE_OK }
+    let .Some(rc) = NetRas3Host.call_guest(
+        cb.xferinfo_fn,
+        [cb.xferinfo_data, dltotal.cast_unsigned(), dlnow.cast_unsigned(), ultotal.cast_unsigned(), ulnow.cast_unsigned()],
+    ) else {
+        return CURLE_ABORTED_BY_CALLBACK
+    }
+    if low_u32(rc).cast_signed() != 0i32 { CURLE_ABORTED_BY_CALLBACK } else { CURLE_OK }
+}
+
+priv fn apply_head_meta_easy(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+    meta: CurlHeadMeta,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.curl_easy.remove(easy_id) else { return }
+    free_info_cstrs(mut st, e.info)
+    let eff_va = alloc_info_cstr(mut st, meta.effective_url)
+    let ct_va = alloc_info_opt_cstr(mut st, meta.content_type)
+    let redir_va = alloc_info_opt_cstr(mut st, meta.redirect_url)
+    let pip_va = alloc_info_opt_cstr(mut st, meta.primary_ip)
+    let lip_va = alloc_info_opt_cstr(mut st, meta.local_ip)
+    let sch_va = alloc_info_cstr(mut st, meta.scheme)
+    let meth_va = alloc_info_cstr(mut st, meta.effective_method)
+    let info = curl_info_default()
+    info.response_code = meta.response_code
+    info.header_size = meta.header_size
+    info.request_size = meta.request_size
+    info.redirect_count = meta.redirect_count
+    info.num_connects = meta.num_connects
+    info.primary_port = meta.primary_port
+    info.local_port = meta.local_port
+    info.protocol = meta.protocol
+    info.condition_unmet = meta.condition_unmet
+    info.httpauth_avail = meta.httpauth_avail
+    info.proxyauth_avail = meta.proxyauth_avail
+    info.retry_after = meta.retry_after
+    info.content_length_download = meta.content_length_download
+    info.namelookup_time = meta.namelookup_time
+    info.connect_time = meta.connect_time
+    info.appconnect_time = meta.appconnect_time
+    info.pretransfer_time = meta.pretransfer_time
+    info.starttransfer_time = meta.starttransfer_time
+    info.redirect_time = meta.redirect_time
+    info.effective_url_va = eff_va
+    info.content_type_va = ct_va
+    info.redirect_url_va = redir_va
+    info.primary_ip_va = pip_va
+    info.local_ip_va = lip_va
+    info.scheme_va = sch_va
+    info.effective_method_va = meth_va
+    e.info = move info
+    st.curl_easy.insert(easy_id, move e)
+}
+
+priv fn apply_outcome_easy(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+    err_buf: u64,
+    outcome: CurlTransferOutcome,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if st.curl_easy.remove(easy_id) is .Some(e) {
+        e.info.size_download = outcome.size_download
+        e.info.size_upload = outcome.size_upload
+        e.info.content_length_upload = outcome.content_length_upload
+        e.info.total_time = outcome.total_time
+        e.info.os_errno = outcome.os_errno
+        e.info.ssl_verifyresult = outcome.ssl_verifyresult
+        st.curl_easy.insert(easy_id, move e)
+    }
+    if outcome.code != CURLE_OK {
+        if outcome.error_msg is .Some(msg) {
+            curl_write_err(err_buf, msg)
+        }
+    }
+}
+
+priv enum PrepareRes {
+    Ready(CurlTransferReq, CurlCallbackConfig)
+    Failed(i32, str, CurlCallbackConfig)
+    BadHandle
+}
+
+priv fn prepare_curl_transfer(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+) -> PrepareRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(e) = st.curl_easy.remove(easy_id) else { return .BadHandle }
+    let opts = clone_curl_opts(e.opts)
+    free_info_cstrs(mut st, e.info)
+    let fresh = curl_info_default()
+    if opts.url is .Some(u) {
+        fresh.effective_url_va = alloc_info_cstr(mut st, u)
+    }
+    e.info = move fresh
+    st.curl_easy.insert(easy_id, move e)
+
+    let cb = CurlCallbackConfig {
+        write_fn: opts.write_fn
+        writedata: opts.writedata
+        header_fn: opts.header_fn
+        headerdata: opts.headerdata
+        xferinfo_fn: opts.xferinfo_fn
+        xferinfo_data: opts.xferinfo_data
+        noprogress: opts.noprogress
+        include_header_in_body: opts.include_header_in_body
+        error_buffer: opts.error_buffer
+    }
+    if cb.error_buffer != 0u64 && accessible_bytes(cb.error_buffer, 1u64, true) {
+        wr_u8(cb.error_buffer, 0u8)
+    }
+    let url = match opts.url {
+        .Some(u) if !u.is_empty() => move u
+        _ => return .Failed(CURLE_URL_MALFORMAT, "No URL set", move cb)
+    }
+    let custom_headers: Vec<str> = if opts.httpheader_ptr != 0u64 {
+        read_slist_strings(opts.httpheader_ptr)
+    } else {
+        []
+    }
+    let method = "GET"
+    let explicit_custom = false
+    if opts.custom_request is .Some(custom) {
+        if !custom.is_empty() {
+            method = custom.clone()
+            explicit_custom = true
+        }
+    }
+    if !explicit_custom {
+        if opts.nobody { method = "HEAD" }
+        else if opts.upload { method = "PUT" }
+        else if opts.post { method = "POST" }
+    }
+    let has_upload = opts.upload
+        || opts.post
+        || opts.postfields_copied.is_some()
+        || opts.postfields_ptr != 0u64
+        || std.text.eq_ignore_ascii_case(method, "PUT")
+        || std.text.eq_ignore_ascii_case(method, "POST")
+    if opts.resume_from > 0i64 && has_upload {
+        return .Failed(CURLE_BAD_FUNCTION_ARGUMENT, "HTTP upload/POST resume is not supported", move cb)
+    }
+    let body: Vec<u8> = []
+    if opts.postfields_copied is .Some(copied) {
+        body = clone_vec_u8(copied.view_of())
+    } else if opts.postfields_ptr != 0u64 {
+        if opts.postfieldsize >= 0i64 {
+            let blen = opts.postfieldsize.cast_unsigned()
+            if blen > 0u64 && accessible_bytes(opts.postfields_ptr, blen, false) {
+                body = rd_bytes(opts.postfields_ptr, blen)
+            }
+        } else if read_cstr_bytes_checked(opts.postfields_ptr, 16u64 * 1024u64 * 1024u64) is .Some(raw) {
+            body = move raw
+        }
+    } else if opts.read_fn != 0u64 && (opts.upload || opts.post || method == "PUT" || method == "POST" || method == "PATCH") {
+        match pull_read_cb(mut st, opts.read_fn, opts.readdata, opts.infilesize) {
+            .Ok(data) => { body = move data }
+            .Err(code, msg) => return .Failed(code, move msg, move cb)
+        }
+    }
+    let allow_basic = (opts.httpauth & CURLAUTH_BASIC) != 0i32
+    let allow_bearer = !opts.httpauth_explicit || (opts.httpauth & CURLAUTH_BEARER) != 0i32
+    let basic_auth: Option<str> = if !allow_basic {
+        .None
+    } else if opts.userpwd is .Some(up) {
+        .Some(up.clone())
+    } else if opts.username.is_some() || opts.password.is_some() {
+        let u = clone_opt_str(opts.username) ?? ""
+        let p = clone_opt_str(opts.password) ?? ""
+        .Some("$u:$p")
+    } else {
+        .None
+    }
+    let bearer_token: Option<str> = if allow_bearer { clone_opt_str(opts.bearer_token) } else { .None }
+    let resolve_entries: Vec<str> = if opts.resolve_ptr != 0u64 {
+        read_slist_strings(opts.resolve_ptr)
+    } else {
+        []
+    }
+    let effective_range: Option<str> = match opts.range {
+        .Some(r) => .Some(r.clone())
+        .None => if opts.resume_from > 0i64 { .Some("${opts.resume_from}-") } else { .None }
+    }
+    let bsz = if opts.buffer_size < 1024u64 {
+        1024u64
+    } else if opts.buffer_size > 524288u64 {
+        524288u64
+    } else {
+        opts.buffer_size
+    }
+    let req = CurlTransferReq {
+        url: move url
+        port_override: opts.port
+        method: move method
+        explicit_custom_method: explicit_custom
+        nobody: opts.nobody
+        body: move body
+        is_post_default_ct: opts.post && !opts.upload && !opts.nobody
+        custom_headers: move custom_headers
+        user_agent: move opts.user_agent
+        referer: move opts.referer
+        autoreferer: opts.autoreferer
+        cookie: move opts.cookie
+        range: move effective_range
+        resume_from: opts.resume_from
+        basic_auth: move basic_auth
+        bearer_token: move bearer_token
+        allow_basic_auth: allow_basic
+        unrestricted_auth: opts.unrestricted_auth
+        accept_encoding: move opts.accept_encoding
+        http_content_decoding: opts.http_content_decoding
+        follow_location: opts.follow_location
+        max_redirs: opts.max_redirs
+        postredir: opts.postredir
+        fail_on_error: opts.fail_on_error
+        timeout_ms: opts.timeout_ms
+        connect_timeout_ms: opts.connect_timeout_ms
+        ssl_verifypeer: opts.ssl_verifypeer
+        ssl_verifyhost: opts.ssl_verifyhost
+        tcp_nodelay: opts.tcp_nodelay
+        tcp_keepalive: opts.tcp_keepalive
+        tcp_keepidle: opts.tcp_keepidle
+        tcp_keepintvl: opts.tcp_keepintvl
+        ipresolve: opts.ipresolve
+        allowed_protocols: opts.allowed_protocols
+        redir_protocols: opts.redir_protocols
+        max_filesize: opts.max_filesize
+        default_protocol: move opts.default_protocol
+        request_target: move opts.request_target
+        resolve_entries: move resolve_entries
+        buffer_size: bsz
+    }
+    .Ready(move req, move cb)
+}
+
+priv fn make_fail_outcome(code: i32, msg: str, up_len: i64) -> CurlTransferOutcome {
+    CurlTransferOutcome {
+        code
+        error_msg: .Some(msg.clone())
+        size_download: 0i64
+        size_upload: 0i64
+        content_length_upload: up_len
+        total_time: 0.0
+        os_errno: 0i32
+        ssl_verifyresult: 0i32
+    }
+}
+
+priv fn preflight_transfer(req: CurlTransferReq) -> Option<CurlTransferOutcome> needs { NetRas3Host } {
+    let up_len = req.body.len().cast_signed()
+    if NetRas3Host.curl_is_offline() {
+        return .Some(make_fail_outcome(CURLE_COULDNT_CONNECT, "Offline mode (PORT_OFFLINE=1)", up_len))
+    }
+    if validate_url_and_proto(req.url, clone_opt_str(req.default_protocol), req.allowed_protocols) is .Some((code, msg)) {
+        return .Some(make_fail_outcome(code, msg, up_len))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Version & global APIs
+// ---------------------------------------------------------------------------
+
+pub fn curl_version(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if st.curl_ver_banner_va != 0u64 { return st.curl_ver_banner_va }
+    let banner = match NetRas3Host.curl_version_caps() {
+        .Some(caps) => caps.version_banner
+        .None => "libcurl/8.7.1"
+    }
+    let va = cached_cstr(mut st, banner)
+    st.curl_ver_banner_va = va
+    va
+}
+
+pub fn curl_version_info(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if st.curl_ver_info_va != 0u64 { return st.curl_ver_info_va }
+    let caps = NetRas3Host.curl_version_caps()
+    let ver_s = cached_cstr(mut st, "8.7.1")
+    let host_s = cached_cstr(mut st, "x86_64-pc-win32")
+    let features = CURL_VERSION_LARGEFILE
+    let ssl_va = 0u64
+    let libz_va = 0u64
+    let protos: Vec<u64> = []
+    let fnames: Vec<u64> = []
+    if caps is .Some(c) {
+        if c.has_ipv6 {
+            features = features | CURL_VERSION_IPV6
+            fnames.push(cached_cstr(mut st, "IPv6"))
+        }
+        if c.has_ssl {
+            features = features | CURL_VERSION_SSL
+            fnames.push(cached_cstr(mut st, "SSL"))
+        }
+        if c.has_libz {
+            features = features | CURL_VERSION_LIBZ
+            fnames.push(cached_cstr(mut st, "libz"))
+        }
+        if c.ssl_version is .Some(sv) { ssl_va = cached_cstr(mut st, sv) }
+        if c.libz_version is .Some(zv) { libz_va = cached_cstr(mut st, zv) }
+        if c.has_http { protos.push(cached_cstr(mut st, "http")) }
+        if c.has_ssl { protos.push(cached_cstr(mut st, "https")) }
+    }
+    fnames.push(cached_cstr(mut st, "Largefile"))
+
+    let p_arr = state_heap_alloc(mut st, (protos.len() + 1u64) * 8u64, true)
+    let f_arr = state_heap_alloc(mut st, (fnames.len() + 1u64) * 8u64, true)
+    let info_va = state_heap_alloc(mut st, CURL_VERSION_INFO_SIZE, true)
+    if p_arr == 0u64 || f_arr == 0u64 || info_va == 0u64 { return 0u64 }
+    for i in 0u64..protos.len() { wr_u64(p_arr + i * 8u64, protos[i]) }
+    for i in 0u64..fnames.len() { wr_u64(f_arr + i * 8u64, fnames[i]) }
+
+    wr_i32(info_va, 10i32) // CURLVERSION_ELEVENTH
+    wr_u64(info_va + 8u64, ver_s)
+    wr_u32(info_va + 16u64, 0x0008_0701u32)
+    wr_u64(info_va + 24u64, host_s)
+    wr_i32(info_va + 32u64, features)
+    wr_u64(info_va + 40u64, ssl_va)
+    wr_u64(info_va + 56u64, libz_va)
+    wr_u64(info_va + 64u64, p_arr)
+    wr_u64(info_va + 200u64, f_arr)
+
+    st.curl_ver_str_va = ver_s
+    st.curl_ver_protos_va = p_arr
+    st.curl_ver_feats_va = f_arr
+    st.curl_ver_ssl_va = ssl_va
+    st.curl_ver_zlib_va = libz_va
+    st.curl_ver_info_va = info_va
+    info_va
+}
+
+// ---------------------------------------------------------------------------
+// Easy handle APIs
+// ---------------------------------------------------------------------------
+
+pub fn curl_easy_init(mut st: Win32T3NetRas3State) -> u64 {
+    let id = next_curl_handle(mut st)
+    st.curl_easy.insert(id, CurlEasyData { opts: curl_opts_default(), info: curl_info_default(), attached_multi: .None })
+    id
+}
+
+pub fn curl_easy_duphandle(mut st: Win32T3NetRas3State, easy_id: u64) -> u64 {
+    let .Some(src) = st.curl_easy.get_view(easy_id) else { return 0u64 }
+    let opts = clone_curl_opts(src.opts)
+    let id = next_curl_handle(mut st)
+    st.curl_easy.insert(id, CurlEasyData { opts: move opts, info: curl_info_default(), attached_multi: .None })
+    id
+}
+
+priv fn detach_easy_from_multi(
+    mut st: Win32T3NetRas3State,
+    multi_id: u64,
+    easy_id: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(m) = st.curl_multi.remove(multi_id) else { return }
+    let kept: Vec<CurlMultiEntry> = []
+    for i in 0u64..m.entries.len() {
+        let ent = m.entries[i]
+        if ent.easy_id == easy_id {
+            if ent.state == MULTI_STATE_RUNNING && ent.host_transfer_id != 0u64 {
+                NetRas3Host.curl_async_cancel(ent.host_transfer_id)
+            }
+        } else {
+            kept.push(CurlMultiEntry {
+                easy_id: ent.easy_id
+                state: ent.state
+                host_transfer_id: ent.host_transfer_id
+                cb: clone_cb(ent.cb)
+            })
+        }
+    }
+    let kept_q: Vec<u64> = []
+    for i in m.done_head..m.done_queue.len() {
+        let va = m.done_queue[i]
+        if rd_u64(va + 8u64) == easy_id { state_heap_free(mut st, va) } else { kept_q.push(va) }
+    }
+    let kept_d: Vec<u64> = []
+    for i in 0u64..m.delivered_msgs.len() {
+        let va = m.delivered_msgs[i]
+        if rd_u64(va + 8u64) == easy_id { state_heap_free(mut st, va) } else { kept_d.push(va) }
+    }
+    m.entries = move kept
+    m.done_queue = move kept_q
+    m.done_head = 0u64
+    m.delivered_msgs = move kept_d
+    st.curl_multi.insert(multi_id, move m)
+}
+
+pub fn curl_easy_cleanup(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if easy_id == 0u64 { return }
+    let .Some(e) = st.curl_easy.remove(easy_id) else { return }
+    let attached = e.attached_multi
+    free_info_cstrs(mut st, e.info)
+    if attached is .Some(mid) {
+        detach_easy_from_multi(mut st, mid, easy_id)
+    }
+}
+
+pub fn curl_easy_reset(mut st: Win32T3NetRas3State, easy_id: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.curl_easy.remove(easy_id) else { return }
+    free_info_cstrs(mut st, e.info)
+    e.opts = curl_opts_default()
+    e.info = curl_info_default()
+    st.curl_easy.insert(easy_id, move e)
+}
+
+priv fn setopt_long(mut opts: CurlEasyOpts, option: i32, param: u64) -> i32 {
+    let lv = low_u32(param).cast_signed()
+    match option {
+        CURLOPT_PORT => { opts.port = if lv > 0i32 && lv <= 65535i32 { low_u16(lv.cast_unsigned().to_u64()) } else { 0u16 } }
+        CURLOPT_POST => {
+            opts.post = lv != 0i32
+            if opts.post { opts.nobody = false; opts.upload = false }
+        }
+        CURLOPT_POSTFIELDSIZE => { opts.postfieldsize = lv.to_i64() }
+        CURLOPT_NOBODY => { opts.nobody = lv != 0i32 }
+        CURLOPT_UPLOAD | CURLOPT_PUT => {
+            opts.upload = lv != 0i32
+            if opts.upload { opts.post = false; opts.nobody = false }
+        }
+        CURLOPT_HTTPGET => {
+            if lv != 0i32 { opts.post = false; opts.nobody = false; opts.upload = false; opts.custom_request = .None }
+        }
+        CURLOPT_INFILESIZE => { opts.infilesize = lv.to_i64() }
+        CURLOPT_FOLLOWLOCATION => { opts.follow_location = lv != 0i32 }
+        CURLOPT_MAXREDIRS => { opts.max_redirs = lv }
+        CURLOPT_POSTREDIR => { opts.postredir = lv }
+        CURLOPT_TIMEOUT => { opts.timeout_ms = if lv > 0i32 { std.u64.saturating_mul(lv.cast_unsigned().to_u64(), 1000u64) } else { 0u64 } }
+        CURLOPT_TIMEOUT_MS => { opts.timeout_ms = if lv > 0i32 { lv.cast_unsigned().to_u64() } else { 0u64 } }
+        CURLOPT_CONNECTTIMEOUT => { opts.connect_timeout_ms = if lv > 0i32 { std.u64.saturating_mul(lv.cast_unsigned().to_u64(), 1000u64) } else { 0u64 } }
+        CURLOPT_CONNECTTIMEOUT_MS => { opts.connect_timeout_ms = if lv > 0i32 { lv.cast_unsigned().to_u64() } else { 0u64 } }
+        CURLOPT_SSL_VERIFYPEER => { opts.ssl_verifypeer = lv != 0i32 }
+        CURLOPT_SSL_VERIFYHOST => { opts.ssl_verifyhost = lv != 0i32 }
+        CURLOPT_HTTP_CONTENT_DECODING => { opts.http_content_decoding = lv != 0i32 }
+        CURLOPT_HEADER => { opts.include_header_in_body = lv != 0i32 }
+        CURLOPT_FAILONERROR => { opts.fail_on_error = lv != 0i32 }
+        CURLOPT_VERBOSE => { opts.verbose = lv != 0i32 }
+        CURLOPT_AUTOREFERER => { opts.autoreferer = lv != 0i32 }
+        CURLOPT_TCP_NODELAY => { opts.tcp_nodelay = lv != 0i32 }
+        CURLOPT_TCP_KEEPALIVE => { opts.tcp_keepalive = lv != 0i32 }
+        CURLOPT_TCP_KEEPIDLE => { if lv > 0i32 { opts.tcp_keepidle = lv.cast_unsigned() } }
+        CURLOPT_TCP_KEEPINTVL => { if lv > 0i32 { opts.tcp_keepintvl = lv.cast_unsigned() } }
+        CURLOPT_IPRESOLVE => {
+            if lv != CURL_IPRESOLVE_WHATEVER && lv != CURL_IPRESOLVE_V4 && lv != CURL_IPRESOLVE_V6 {
+                return CURLE_BAD_FUNCTION_ARGUMENT
+            }
+            opts.ipresolve = lv
+        }
+        CURLOPT_PROTOCOLS => { opts.allowed_protocols = low_u32(param) }
+        CURLOPT_REDIR_PROTOCOLS => { opts.redir_protocols = low_u32(param) }
+        CURLOPT_UNRESTRICTED_AUTH => { opts.unrestricted_auth = lv != 0i32 }
+        CURLOPT_HTTPAUTH => {
+            let supported = CURLAUTH_BASIC | CURLAUTH_BEARER
+            if lv != 0i32 && (lv & supported) == 0i32 { return CURLE_NOT_BUILT_IN }
+            opts.httpauth = lv
+            opts.httpauth_explicit = true
+        }
+        CURLOPT_MAXFILESIZE => { opts.max_filesize = if lv > 0i32 { lv.to_i64() } else { 0i64 } }
+        CURLOPT_RESUME_FROM => { opts.resume_from = if lv > 0i32 { lv.to_i64() } else { 0i64 } }
+        CURLOPT_BUFFERSIZE => { if lv > 0i32 { opts.buffer_size = lv.cast_unsigned().to_u64() } }
+        CURLOPT_NOPROGRESS => { opts.noprogress = lv != 0i32 }
+        CURLOPT_SSH_AUTH_TYPES | CURLOPT_RTSP_REQUEST => return CURLE_NOT_BUILT_IN
+        CURLOPT_NOSIGNAL | CURLOPT_HTTP_VERSION | CURLOPT_DNS_CACHE_TIMEOUT
+        | CURLOPT_FRESH_CONNECT | CURLOPT_FORBID_REUSE | CURLOPT_MAXCONNECTS
+        | CURLOPT_LOW_SPEED_LIMIT | CURLOPT_LOW_SPEED_TIME | CURLOPT_SSLVERSION
+        | CURLOPT_SSL_OPTIONS | CURLOPT_SSL_SESSIONID_CACHE | CURLOPT_SSL_FALSESTART
+        | CURLOPT_EXPECT_100_TIMEOUT_MS | CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS
+        | CURLOPT_DNS_SHUFFLE_ADDRESSES | CURLOPT_TCP_FASTOPEN | CURLOPT_KEEP_SENDING_ON_ERROR
+        | CURLOPT_UPKEEP_INTERVAL_MS | CURLOPT_MAXAGE_CONN | CURLOPT_MAXLIFETIME_CONN
+        | CURLOPT_PIPEWAIT | CURLOPT_PATH_AS_IS | CURLOPT_HTTP_TRANSFER_DECODING
+        | CURLOPT_PROXYPORT | CURLOPT_HTTPPROXYTUNNEL => {}
+        _ => return CURLE_UNKNOWN_OPTION
+    }
+    CURLE_OK
+}
+
+priv fn setopt_obj_fn_off(
+    mut opts: CurlEasyOpts,
+    option: i32,
+    param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let ov = param.cast_signed()
+    match option {
+        CURLOPT_URL => { opts.url = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_USERAGENT => { opts.user_agent = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_HTTPHEADER => { opts.httpheader_ptr = param }
+        CURLOPT_POSTFIELDS => {
+            opts.postfields_copied = .None
+            opts.postfields_ptr = param
+            if param != 0u64 { opts.post = true; opts.nobody = false; opts.upload = false }
+        }
+        CURLOPT_COPYPOSTFIELDS => {
+            opts.postfields_ptr = 0u64
+            if param == 0u64 {
+                opts.postfields_copied = .None
+            } else {
+                let data: Vec<u8> = if opts.postfieldsize >= 0i64 {
+                    let blen = opts.postfieldsize.cast_unsigned()
+                    if blen > 0u64 && accessible_bytes(param, blen, false) { rd_bytes(param, blen) } else { [] }
+                } else {
+                    read_cstr_bytes_checked(param, 16u64 * 1024u64 * 1024u64) ?? []
+                }
+                opts.postfields_copied = .Some(move data)
+                opts.post = true; opts.nobody = false; opts.upload = false
+            }
+        }
+        CURLOPT_CUSTOMREQUEST => { opts.custom_request = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_WRITEDATA => { opts.writedata = param }
+        CURLOPT_HEADERDATA => { opts.headerdata = param }
+        CURLOPT_READDATA => { opts.readdata = param }
+        CURLOPT_ERRORBUFFER => { opts.error_buffer = param }
+        CURLOPT_PRIVATE => { opts.private_ptr = param }
+        CURLOPT_CAINFO => { opts.cainfo = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_ACCEPT_ENCODING => { opts.accept_encoding = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_REFERER => { opts.referer = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_COOKIE => { opts.cookie = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_RANGE => { opts.range = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_USERPWD => { opts.userpwd = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_USERNAME => { opts.username = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_PASSWORD => { opts.password = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_XOAUTH2_BEARER => { opts.bearer_token = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_DEFAULT_PROTOCOL => { opts.default_protocol = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_REQUEST_TARGET => { opts.request_target = read_cstr_opt(param, MAX_STR_UNITS) }
+        CURLOPT_RESOLVE => { opts.resolve_ptr = param }
+        CURLOPT_XFERINFODATA => { opts.xferinfo_data = param }
+        CURLOPT_PROTOCOLS_STR => {
+            opts.allowed_protocols = match read_cstr_opt(param, MAX_STR_UNITS) {
+                .Some(s) => parse_protocols_str(s)
+                .None => CURLPROTO_ALL
+            }
+        }
+        CURLOPT_REDIR_PROTOCOLS_STR => {
+            opts.redir_protocols = match read_cstr_opt(param, MAX_STR_UNITS) {
+                .Some(s) => parse_protocols_str(s)
+                .None => CURLPROTO_HTTP | CURLPROTO_HTTPS
+            }
+        }
+        CURLOPT_WRITEFUNCTION => { opts.write_fn = param }
+        CURLOPT_HEADERFUNCTION => { opts.header_fn = param }
+        CURLOPT_READFUNCTION => { opts.read_fn = param }
+        CURLOPT_XFERINFOFUNCTION => { opts.xferinfo_fn = param }
+        CURLOPT_POSTFIELDSIZE_LARGE => { opts.postfieldsize = ov }
+        CURLOPT_INFILESIZE_LARGE => { opts.infilesize = ov }
+        CURLOPT_MAXFILESIZE_LARGE => { opts.max_filesize = if ov > 0i64 { ov } else { 0i64 } }
+        CURLOPT_RESUME_FROM_LARGE => { opts.resume_from = if ov > 0i64 { ov } else { 0i64 } }
+        CURLOPT_SSL_CTX_FUNCTION | CURLOPT_FTPPORT | CURLOPT_TELNETOPTIONS
+        | CURLOPT_MAIL_FROM | CURLOPT_MAIL_RCPT => return CURLE_NOT_BUILT_IN
+        CURLOPT_SHARE | CURLOPT_CAPATH | CURLOPT_COOKIEFILE | CURLOPT_COOKIEJAR
+        | CURLOPT_PROXY | CURLOPT_PROXYUSERPWD | CURLOPT_NOPROXY
+        | CURLOPT_MAX_SEND_SPEED_LARGE | CURLOPT_MAX_RECV_SPEED_LARGE
+        | CURLOPT_DEBUGFUNCTION | CURLOPT_DEBUGDATA | CURLOPT_PROGRESSFUNCTION
+        | CURLOPT_SSL_CTX_DATA | CURLOPT_SOCKOPTFUNCTION | CURLOPT_SOCKOPTDATA
+        | CURLOPT_OPENSOCKETFUNCTION | CURLOPT_OPENSOCKETDATA
+        | CURLOPT_CLOSESOCKETFUNCTION | CURLOPT_CLOSESOCKETDATA
+        | CURLOPT_SEEKFUNCTION | CURLOPT_SEEKDATA => {}
+        _ => return CURLE_UNKNOWN_OPTION
+    }
+    CURLE_OK
+}
+
+pub fn curl_easy_setopt(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(e) = st.curl_easy.remove(a.rcx) else { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
+    let option = low_u32(a.rdx).cast_signed()
+    let rc = if option < 10000i32 {
+        setopt_long(mut e.opts, option, a.r8)
+    } else {
+        setopt_obj_fn_off(mut e.opts, option, a.r8)
+    }
+    st.curl_easy.insert(a.rcx, move e)
+    ret_i32(rc)
+}
+
+pub fn curl_easy_perform(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let (req, cb) = match prepare_curl_transfer(mut st, easy_id) {
+        .Ready(r, c) => (move r, move c)
+        .Failed(code, msg, c) => {
+            curl_write_err(c.error_buffer, msg)
+            return ret_i32(code)
+        }
+        .BadHandle => return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT)
+    }
+    if preflight_transfer(req) is .Some(out) {
+        let code = out.code
+        apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+        return ret_i32(code)
+    }
+    let up_len = req.body.len().cast_signed()
+    let .Some(sync_res) = NetRas3Host.curl_execute_sync(req) else {
+        let out = make_fail_outcome(CURLE_COULDNT_CONNECT, "HTTP transport unavailable", up_len)
+        apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+        return ret_i32(CURLE_COULDNT_CONNECT)
+    }
+    if sync_res.head is .Some(meta) {
+        apply_head_meta_easy(mut st, easy_id, meta)
+    }
+    let cb_err = CURLE_OK
+    for i in 0u64..sync_res.header_lines.len() {
+        if cb_err != CURLE_OK { break }
+        cb_err = invoke_header_cb(mut st, cb, sync_res.header_lines[i].view_of())
+    }
+    for i in 0u64..sync_res.body_chunks.len() {
+        if cb_err != CURLE_OK { break }
+        cb_err = invoke_write_cb(mut st, cb, sync_res.body_chunks[i].view_of())
+    }
+    let outcome = sync_res.outcome
+    if cb_err != CURLE_OK {
+        outcome.code = cb_err
+        outcome.error_msg = .Some("Write/header callback aborted transfer")
+    }
+    let code = outcome.code
+    apply_outcome_easy(mut st, easy_id, cb.error_buffer, outcome)
+    ret_i32(code)
+}
+
+pub fn curl_easy_getinfo(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let out_va = a.r8
+    if out_va == 0u64 { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
+    let info_id = low_u32(a.rdx).cast_signed()
+    let tag = info_id & 0x00F0_0000i32
+    let need = if tag == 0x20_0000i32 { 4u64 } else { 8u64 }
+    if !accessible_bytes(out_va, need, true) { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
+    let empty_va = cached_cstr(mut st, "")
+    let .Some(e) = st.curl_easy.get_view(a.rcx) else { return ret_i32(CURLE_BAD_FUNCTION_ARGUMENT) }
+    let inf = e.info
+    if tag == 0x10_0000i32 {
+        let p = match info_id {
+            CURLINFO_EFFECTIVE_URL => if inf.effective_url_va != 0u64 { inf.effective_url_va } else { empty_va }
+            CURLINFO_CONTENT_TYPE => inf.content_type_va
+            CURLINFO_PRIVATE => e.opts.private_ptr
+            CURLINFO_REDIRECT_URL => inf.redirect_url_va
+            CURLINFO_PRIMARY_IP => if inf.primary_ip_va != 0u64 { inf.primary_ip_va } else { empty_va }
+            CURLINFO_LOCAL_IP => if inf.local_ip_va != 0u64 { inf.local_ip_va } else { empty_va }
+            CURLINFO_SCHEME => inf.scheme_va
+            CURLINFO_EFFECTIVE_METHOD => inf.effective_method_va
+            _ => return ret_i32(CURLE_UNKNOWN_OPTION)
+        }
+        wr_u64(out_va, p)
+        return ret_i32(CURLE_OK)
+    }
+    if tag == 0x20_0000i32 {
+        let v = match info_id {
+            CURLINFO_RESPONSE_CODE => inf.response_code
+            CURLINFO_HEADER_SIZE => inf.header_size
+            CURLINFO_REQUEST_SIZE => inf.request_size
+            CURLINFO_SSL_VERIFYRESULT => inf.ssl_verifyresult
+            CURLINFO_FILETIME => low_u32(inf.filetime.cast_unsigned()).cast_signed()
+            CURLINFO_REDIRECT_COUNT => inf.redirect_count
+            CURLINFO_HTTP_CONNECTCODE => inf.http_connectcode
+            CURLINFO_HTTPAUTH_AVAIL => inf.httpauth_avail
+            CURLINFO_PROXYAUTH_AVAIL => inf.proxyauth_avail
+            CURLINFO_OS_ERRNO => inf.os_errno
+            CURLINFO_NUM_CONNECTS => inf.num_connects
+            CURLINFO_LASTSOCKET => -1i32
+            CURLINFO_CONDITION_UNMET => inf.condition_unmet
+            CURLINFO_PRIMARY_PORT => inf.primary_port
+            CURLINFO_LOCAL_PORT => inf.local_port
+            CURLINFO_PROTOCOL => inf.protocol
+            CURLINFO_HTTP_VERSION => if inf.response_code != 0i32 { CURL_HTTP_VERSION_1_1 } else { 0i32 }
+            _ => return ret_i32(CURLE_UNKNOWN_OPTION)
+        }
+        wr_i32(out_va, v)
+        return ret_i32(CURLE_OK)
+    }
+    if tag == 0x30_0000i32 {
+        let fv = match info_id {
+            CURLINFO_TOTAL_TIME => inf.total_time
+            CURLINFO_NAMELOOKUP_TIME => inf.namelookup_time
+            CURLINFO_CONNECT_TIME => inf.connect_time
+            CURLINFO_APPCONNECT_TIME => inf.appconnect_time
+            CURLINFO_PRETRANSFER_TIME => inf.pretransfer_time
+            CURLINFO_STARTTRANSFER_TIME => inf.starttransfer_time
+            CURLINFO_REDIRECT_TIME => inf.redirect_time
+            CURLINFO_SIZE_UPLOAD => inf.size_upload.to_f64()
+            CURLINFO_SIZE_DOWNLOAD => inf.size_download.to_f64()
+            CURLINFO_SPEED_DOWNLOAD => if inf.total_time > 0.0 { inf.size_download.to_f64() / inf.total_time } else { 0.0 }
+            CURLINFO_SPEED_UPLOAD => if inf.total_time > 0.0 { inf.size_upload.to_f64() / inf.total_time } else { 0.0 }
+            CURLINFO_CONTENT_LENGTH_DOWNLOAD => inf.content_length_download.to_f64()
+            CURLINFO_CONTENT_LENGTH_UPLOAD => inf.content_length_upload.to_f64()
+            _ => return ret_i32(CURLE_UNKNOWN_OPTION)
+        }
+        wr_f64(out_va, fv)
+        return ret_i32(CURLE_OK)
+    }
+    if info_id == CURLINFO_ACTIVESOCKET {
+        wr_u64(out_va, std.u64.MAX)
+        return ret_i32(CURLE_OK)
+    }
+    if tag == 0x60_0000i32 {
+        let iv = match info_id {
+            CURLINFO_SIZE_UPLOAD_T => inf.size_upload
+            CURLINFO_SIZE_DOWNLOAD_T => inf.size_download
+            CURLINFO_SPEED_DOWNLOAD_T => if inf.total_time > 0.0 { f64_to_i64_sat(inf.size_download.to_f64() / inf.total_time) } else { 0i64 }
+            CURLINFO_SPEED_UPLOAD_T => if inf.total_time > 0.0 { f64_to_i64_sat(inf.size_upload.to_f64() / inf.total_time) } else { 0i64 }
+            CURLINFO_FILETIME_T => inf.filetime
+            CURLINFO_CONTENT_LENGTH_DOWNLOAD_T => inf.content_length_download
+            CURLINFO_CONTENT_LENGTH_UPLOAD_T => inf.content_length_upload
+            CURLINFO_TOTAL_TIME_T => f64_to_i64_sat(inf.total_time * 1_000_000.0)
+            CURLINFO_NAMELOOKUP_TIME_T => f64_to_i64_sat(inf.namelookup_time * 1_000_000.0)
+            CURLINFO_CONNECT_TIME_T => f64_to_i64_sat(inf.connect_time * 1_000_000.0)
+            CURLINFO_PRETRANSFER_TIME_T => f64_to_i64_sat(inf.pretransfer_time * 1_000_000.0)
+            CURLINFO_STARTTRANSFER_TIME_T => f64_to_i64_sat(inf.starttransfer_time * 1_000_000.0)
+            CURLINFO_REDIRECT_TIME_T => f64_to_i64_sat(inf.redirect_time * 1_000_000.0)
+            CURLINFO_APPCONNECT_TIME_T => f64_to_i64_sat(inf.appconnect_time * 1_000_000.0)
+            CURLINFO_RETRY_AFTER => inf.retry_after
+            _ => return ret_i32(CURLE_UNKNOWN_OPTION)
+        }
+        wr_i64(out_va, iv)
+        return ret_i32(CURLE_OK)
+    }
+    ret_i32(CURLE_UNKNOWN_OPTION)
+}
+
+pub fn curl_easy_strerror(mut st: Win32T3NetRas3State, code: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let msg = match code {
+        CURLE_OK => "No error"
+        CURLE_UNSUPPORTED_PROTOCOL => "Unsupported protocol"
+        CURLE_FAILED_INIT => "Failed initialization"
+        CURLE_URL_MALFORMAT => "URL using bad/illegal format or missing URL"
+        CURLE_NOT_BUILT_IN => "A requested feature, protocol or option was not found built-in"
+        CURLE_COULDNT_RESOLVE_HOST => "Couldn't resolve host name"
+        CURLE_COULDNT_CONNECT => "Couldn't connect to server"
+        CURLE_WEIRD_SERVER_REPLY => "Weird server reply"
+        CURLE_PARTIAL_FILE => "Transferred a partial file"
+        CURLE_HTTP_RETURNED_ERROR => "HTTP response code said error"
+        CURLE_WRITE_ERROR => "Failed writing received data to disk/application"
+        CURLE_READ_ERROR => "Failed to open/read local data from file/application"
+        CURLE_OUT_OF_MEMORY => "Out of memory"
+        CURLE_OPERATION_TIMEDOUT => "Timeout was reached"
+        CURLE_RANGE_ERROR => "Requested range was not delivered by the server"
+        CURLE_SSL_CONNECT_ERROR => "SSL connect error"
+        CURLE_ABORTED_BY_CALLBACK => "Operation was aborted by an application callback"
+        CURLE_BAD_FUNCTION_ARGUMENT => "A libcurl function was given a bad argument"
+        CURLE_TOO_MANY_REDIRECTS => "Number of redirects hit maximum amount"
+        CURLE_UNKNOWN_OPTION => "An unknown option was passed in to libcurl"
+        CURLE_GOT_NOTHING => "Server returned nothing (no headers, no data)"
+        CURLE_SEND_ERROR => "Failed sending data to the peer"
+        CURLE_RECV_ERROR => "Failure when receiving data from the peer"
+        CURLE_PEER_FAILED_VERIFICATION => "SSL peer certificate or SSH remote key was not OK"
+        CURLE_BAD_CONTENT_ENCODING => "Unrecognized or bad HTTP Content or Transfer-Encoding"
+        CURLE_FILESIZE_EXCEEDED => "Maximum file size exceeded"
+        _ => "Unknown CURL error"
+    }
+    cached_cstr(mut st, msg)
+}
+
+priv fn is_unreserved_uri(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+pub fn curl_easy_escape(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let s_va = a.rdx
+    let length = low_u32(a.r8).cast_signed()
+    if s_va == 0u64 { return 0u64 }
+    let input: Vec<u8> = if length > 0i32 {
+        let n = length.cast_unsigned().to_u64()
+        if !accessible_bytes(s_va, n, false) { return 0u64 }
+        rd_bytes(s_va, n)
+    } else {
+        let .Some(raw) = read_cstr_bytes_checked(s_va, MAX_STR_UNITS) else { return 0u64 }
+        move raw
+    }
+    let hex = "0123456789ABCDEF"
+    let enc = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        let b = input[i]
+        if is_unreserved_uri(b) {
+            enc.push_byte(b)
+        } else {
+            enc.push_byte('%')
+            enc.push_byte(hex.byte((b >> 4u8).to_u64()))
+            enc.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    let mem = host_alloc_or_local(mut st, enc.len() + 1u64, true)
+    if mem == 0u64 { return 0u64 }
+    if enc.len() > 0u64 { wr_bytes(mem, enc.view_of()) }
+    mem
+}
+
+pub fn curl_easy_unescape(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let s_va = a.rdx
+    let length = low_u32(a.r8).cast_signed()
+    let outlen_va = a.r9
+    if s_va == 0u64 {
+        if accessible_bytes(outlen_va, 4u64, true) { wr_i32(outlen_va, 0i32) }
+        return 0u64
+    }
+    let input: Vec<u8> = if length > 0i32 {
+        let n = length.cast_unsigned().to_u64()
+        if !accessible_bytes(s_va, n, false) { return 0u64 }
+        rd_bytes(s_va, n)
+    } else {
+        let .Some(raw) = read_cstr_bytes_checked(s_va, MAX_STR_UNITS) else { return 0u64 }
+        move raw
+    }
+    let dec = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    while i < input.len() {
+        if input[i] == '%' && i + 2u64 < input.len() {
+            if hex_nibble(input[i + 1u64]) is .Some(hi) {
+                if hex_nibble(input[i + 2u64]) is .Some(lo) {
+                    dec.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        dec.push_byte(input[i])
+        i += 1u64
+    }
+    let mem = host_alloc_or_local(mut st, dec.len() + 1u64, true)
+    if mem == 0u64 {
+        if accessible_bytes(outlen_va, 4u64, true) { wr_i32(outlen_va, 0i32) }
+        return 0u64
+    }
+    if dec.len() > 0u64 { wr_bytes(mem, dec.view_of()) }
+    if accessible_bytes(outlen_va, 4u64, true) { wr_i32(outlen_va, low_u32(dec.len()).cast_signed()) }
+    mem
+}
+
+pub fn curl_slist_append(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let list_va = a.rcx
+    let s_va = a.rdx
+    let raw: Vec<u8> = if s_va == 0u64 {
+        []
+    } else {
+        let .Some(b) = read_cstr_bytes_checked(s_va, MAX_STR_UNITS) else { return 0u64 }
+        move b
+    }
+    let copy_va = host_alloc_or_local(mut st, raw.len() + 1u64, true)
+    if copy_va == 0u64 { return 0u64 }
+    if !raw.is_empty() { wr_bytes(copy_va, raw.view_of()) }
+    let node_va = host_alloc_or_local(mut st, 16u64, true)
+    if node_va == 0u64 {
+        host_free_or_local(mut st, copy_va)
+        return 0u64
+    }
+    wr_u64(node_va, copy_va)
+    wr_u64(node_va + 8u64, 0u64)
+    if list_va == 0u64 { return node_va }
+    let cur = list_va
+    let steps = 0u64
+    while steps < 65536u64 {
+        if !accessible_bytes(cur, 16u64, true) { return list_va }
+        let next = rd_u64(cur + 8u64)
+        if next == 0u64 {
+            wr_u64(cur + 8u64, node_va)
+            return list_va
+        }
+        cur = next
+        steps += 1u64
+    }
+    list_va
+}
+
+pub fn curl_slist_free_all(
+    mut st: Win32T3NetRas3State,
+    list_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let cur = list_va
+    let steps = 0u64
+    while cur != 0u64 && steps < 65536u64 {
+        if !accessible_bytes(cur, 16u64, false) { break }
+        let data = rd_u64(cur)
+        let next = rd_u64(cur + 8u64)
+        host_free_or_local(mut st, data)
+        host_free_or_local(mut st, cur)
+        cur = next
+        steps += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi handle APIs
+// ---------------------------------------------------------------------------
+
+priv fn alloc_curl_msg(
+    mut st: Win32T3NetRas3State,
+    easy_id: u64,
+    code: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 24u64, true)
+    if va == 0u64 { return 0u64 }
+    wr_i32(va, CURLMSG_DONE)
+    wr_u64(va + 8u64, easy_id)
+    wr_u64(va + 16u64, code.cast_unsigned().to_u64())
+    va
+}
+
+pub fn curl_multi_init(mut st: Win32T3NetRas3State) -> u64 {
+    let id = next_curl_handle(mut st)
+    st.curl_multi.insert(
+        id,
+        CurlMultiData { entries: [], done_queue: [], done_head: 0u64, delivered_msgs: [], woken: false },
+    )
+    id
+}
+
+pub fn curl_multi_cleanup(
+    mut st: Win32T3NetRas3State,
+    multi_id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(m) = st.curl_multi.remove(multi_id) else { return ret_i32(CURLM_BAD_HANDLE) }
+    for i in m.done_head..m.done_queue.len() { state_heap_free(mut st, m.done_queue[i]) }
+    for i in 0u64..m.delivered_msgs.len() { state_heap_free(mut st, m.delivered_msgs[i]) }
+    for i in 0u64..m.entries.len() {
+        let ent = m.entries[i]
+        if ent.state == MULTI_STATE_RUNNING && ent.host_transfer_id != 0u64 {
+            NetRas3Host.curl_async_cancel(ent.host_transfer_id)
+        }
+        if st.curl_easy.remove(ent.easy_id) is .Some(e) {
+            if e.attached_multi is .Some(mid) {
+                if mid == multi_id { e.attached_multi = .None }
+            }
+            st.curl_easy.insert(ent.easy_id, move e)
+        }
+    }
+    ret_i32(CURLM_OK)
+}
+
+pub fn curl_multi_add_handle(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 {
+    let multi_id = a.rcx
+    let easy_id = a.rdx
+    if !st.curl_multi.contains(multi_id) { return ret_i32(CURLM_BAD_HANDLE) }
+    let .Some(e) = st.curl_easy.remove(easy_id) else { return ret_i32(CURLM_BAD_EASY_HANDLE) }
+    if e.attached_multi.is_some() {
+        st.curl_easy.insert(easy_id, move e)
+        return ret_i32(CURLM_ADDED_ALREADY)
+    }
+    e.attached_multi = .Some(multi_id)
+    st.curl_easy.insert(easy_id, move e)
+    if st.curl_multi.remove(multi_id) is .Some(m) {
+        m.entries.push(CurlMultiEntry {
+            easy_id
+            state: MULTI_STATE_PENDING
+            host_transfer_id: 0u64
+            cb: CurlCallbackConfig.default()
+        })
+        st.curl_multi.insert(multi_id, move m)
+    }
+    ret_i32(CURLM_OK)
+}
+
+pub fn curl_multi_remove_handle(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let multi_id = a.rcx
+    let easy_id = a.rdx
+    if !st.curl_multi.contains(multi_id) { return ret_i32(CURLM_BAD_HANDLE) }
+    if !st.curl_easy.contains(easy_id) { return ret_i32(CURLM_BAD_EASY_HANDLE) }
+    detach_easy_from_multi(mut st, multi_id, easy_id)
+    if st.curl_easy.remove(easy_id) is .Some(e) {
+        if e.attached_multi is .Some(mid) {
+            if mid == multi_id { e.attached_multi = .None }
+        }
+        st.curl_easy.insert(easy_id, move e)
+    }
+    ret_i32(CURLM_OK)
+}
+
+priv fn multi_finish_entry(
+    mut st: Win32T3NetRas3State,
+    mut m: CurlMultiData,
+    idx: u64,
+    easy_id: u64,
+    code: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    m.entries[idx].state = MULTI_STATE_DONE
+    m.entries[idx].host_transfer_id = 0u64
+    let msg_va = alloc_curl_msg(mut st, easy_id, code)
+    if msg_va != 0u64 { m.done_queue.push(msg_va) }
+}
+
+pub fn curl_multi_perform(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let multi_id = a.rcx
+    let running_va = a.rdx
+    let .Some(m) = st.curl_multi.remove(multi_id) else {
+        if accessible_bytes(running_va, 4u64, true) { wr_i32(running_va, 0i32) }
+        return ret_i32(CURLM_BAD_HANDLE)
+    }
+    // Phase 1: start pending entries.
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].state != MULTI_STATE_PENDING { continue }
+        let easy_id = m.entries[i].easy_id
+        match prepare_curl_transfer(mut st, easy_id) {
+            .Ready(req, cb) => {
+                if preflight_transfer(req) is .Some(out) {
+                    let code = out.code
+                    apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+                    multi_finish_entry(mut st, mut m, i, easy_id, code)
+                } else {
+                    let up_len = req.body.len().cast_signed()
+                    match NetRas3Host.curl_async_start(req) {
+                        .Some(tid) => {
+                            m.entries[i].state = MULTI_STATE_RUNNING
+                            m.entries[i].host_transfer_id = tid
+                            m.entries[i].cb = move cb
+                        }
+                        .None => {
+                            let out = make_fail_outcome(CURLE_COULDNT_CONNECT, "HTTP transport unavailable", up_len)
+                            apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+                            multi_finish_entry(mut st, mut m, i, easy_id, CURLE_COULDNT_CONNECT)
+                        }
+                    }
+                }
+            }
+            .Failed(code, msg, cb) => {
+                curl_write_err(cb.error_buffer, msg)
+                multi_finish_entry(mut st, mut m, i, easy_id, code)
+            }
+            .BadHandle => {
+                multi_finish_entry(mut st, mut m, i, easy_id, CURLE_BAD_FUNCTION_ARGUMENT)
+            }
+        }
+    }
+    // Phase 2: poll running entries and dispatch guest callbacks on caller's thread.
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].state != MULTI_STATE_RUNNING { continue }
+        let easy_id = m.entries[i].easy_id
+        let tid = m.entries[i].host_transfer_id
+        let cb = clone_cb(m.entries[i].cb)
+        let .Some(poll) = NetRas3Host.curl_async_poll(tid) else {
+            let out = make_fail_outcome(CURLE_COULDNT_CONNECT, "HTTP transport unavailable", 0i64)
+            apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+            multi_finish_entry(mut st, mut m, i, easy_id, CURLE_COULDNT_CONNECT)
+            continue
+        }
+        let cb_err = CURLE_OK
+        for ev in poll.events {
+            match move ev {
+                .Head(meta) => apply_head_meta_easy(mut st, easy_id, meta)
+                .HeaderLine(line) => {
+                    if cb_err == CURLE_OK {
+                        cb_err = invoke_header_cb(mut st, cb, line.view_of())
+                        if cb_err != CURLE_OK { NetRas3Host.curl_async_cancel(tid) }
+                    }
+                }
+                .BodyChunk(data) => {
+                    if cb_err == CURLE_OK {
+                        cb_err = invoke_write_cb(mut st, cb, data.view_of())
+                        if cb_err != CURLE_OK { NetRas3Host.curl_async_cancel(tid) }
+                    }
+                }
+                .Progress { dltotal, dlnow, ultotal, ulnow } => {
+                    if cb_err == CURLE_OK {
+                        cb_err = invoke_xferinfo_cb(cb, dltotal, dlnow, ultotal, ulnow)
+                        if cb_err != CURLE_OK { NetRas3Host.curl_async_cancel(tid) }
+                    }
+                }
+            }
+        }
+        if cb_err != CURLE_OK {
+            let out = match move poll.finished {
+                .Some(o) => {
+                    o.code = cb_err
+                    o.error_msg = .Some("Write/header callback aborted transfer")
+                    move o
+                }
+                .None => make_fail_outcome(cb_err, "Write/header callback aborted transfer", 0i64)
+            }
+            apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+            multi_finish_entry(mut st, mut m, i, easy_id, cb_err)
+        } else if poll.finished is .Some(out) {
+            let code = out.code
+            apply_outcome_easy(mut st, easy_id, cb.error_buffer, out)
+            multi_finish_entry(mut st, mut m, i, easy_id, code)
+        }
+    }
+    let running = 0i32
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].state != MULTI_STATE_DONE { running += 1i32 }
+    }
+    st.curl_multi.insert(multi_id, move m)
+    if accessible_bytes(running_va, 4u64, true) { wr_i32(running_va, running) }
+    ret_i32(CURLM_OK)
+}
+
+pub fn curl_multi_wait_impl(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+    is_poll: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let multi_id = a.rcx
+    let extra_nfds = low_u32(a.r8)
+    let timeout_ms = low_u32(a.r9).cast_signed()
+    let numfds_va = a.arg(4u64)
+    let .Some(m) = st.curl_multi.remove(multi_id) else {
+        if accessible_bytes(numfds_va, 4u64, true) { wr_i32(numfds_va, 0i32) }
+        return ret_i32(CURLM_BAD_HANDLE)
+    }
+    let has_pending = false
+    let running_ids: Vec<u64> = []
+    for i in 0u64..m.entries.len() {
+        let s = m.entries[i].state
+        if s == MULTI_STATE_PENDING { has_pending = true }
+        else if s == MULTI_STATE_RUNNING { running_ids.push(m.entries[i].host_transfer_id) }
+    }
+    let woken = m.woken
+    m.woken = false
+    st.curl_multi.insert(multi_id, move m)
+    if has_pending || woken {
+        if accessible_bytes(numfds_va, 4u64, true) { wr_i32(numfds_va, 1i32) }
+        return ret_i32(CURLM_OK)
+    }
+    if !is_poll && running_ids.is_empty() && extra_nfds == 0u32 {
+        if accessible_bytes(numfds_va, 4u64, true) { wr_i32(numfds_va, 0i32) }
+        return ret_i32(CURLM_OK)
+    }
+    let act = NetRas3Host.curl_async_wait(running_ids.view_of(), timeout_ms)
+    if accessible_bytes(numfds_va, 4u64, true) { wr_i32(numfds_va, if act { 1i32 } else { 0i32 }) }
+    ret_i32(CURLM_OK)
+}
+
+pub fn curl_multi_wakeup(mut st: Win32T3NetRas3State, multi_id: u64) -> u64 {
+    let .Some(m) = st.curl_multi.remove(multi_id) else { return ret_i32(CURLM_BAD_HANDLE) }
+    m.woken = true
+    st.curl_multi.insert(multi_id, move m)
+    ret_i32(CURLM_OK)
+}
+
+pub fn curl_multi_info_read(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let multi_id = a.rcx
+    let rem_va = a.rdx
+    let .Some(m) = st.curl_multi.remove(multi_id) else {
+        if accessible_bytes(rem_va, 4u64, true) { wr_i32(rem_va, 0i32) }
+        return 0u64
+    }
+    let ptr = 0u64
+    if m.done_head < m.done_queue.len() {
+        ptr = m.done_queue[m.done_head]
+        m.done_head += 1u64
+        m.delivered_msgs.push(ptr)
+    }
+    let rem = if m.done_queue.len() > m.done_head {
+        low_u32(m.done_queue.len() - m.done_head).cast_signed()
+    } else {
+        0i32
+    }
+    st.curl_multi.insert(multi_id, move m)
+    if accessible_bytes(rem_va, 4u64, true) { wr_i32(rem_va, rem) }
+    ptr
+}
+
+pub fn curl_multi_setopt(st: Win32T3NetRas3State, multi_id: u64) -> u64 {
+    if st.curl_multi.contains(multi_id) { ret_i32(CURLM_OK) } else { ret_i32(CURLM_BAD_HANDLE) }
+}
+
+pub fn curl_multi_strerror(mut st: Win32T3NetRas3State, code: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let msg = match code {
+        CURLM_OK => "No error"
+        CURLM_BAD_HANDLE => "Invalid multi handle"
+        CURLM_BAD_EASY_HANDLE => "Invalid easy handle"
+        CURLM_OUT_OF_MEMORY => "Out of memory"
+        CURLM_INTERNAL_ERROR => "Internal error"
+        CURLM_BAD_SOCKET => "Invalid socket argument"
+        CURLM_UNKNOWN_OPTION => "Unknown option"
+        CURLM_ADDED_ALREADY => "The easy handle is already added to a multi handle"
+        CURLM_BAD_FUNCTION_ARGUMENT => "A libcurl function was given a bad argument"
+        _ => "Unknown CURLM error"
+    }
+    cached_cstr(mut st, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Share handle APIs
+// ---------------------------------------------------------------------------
+
+pub fn curl_share_init(mut st: Win32T3NetRas3State) -> u64 {
+    let id = next_curl_handle(mut st)
+    let _ = st.curl_share.insert(id)
+    id
+}
+
+pub fn curl_share_setopt(st: Win32T3NetRas3State, share_id: u64) -> u64 {
+    if st.curl_share.contains(share_id) { ret_i32(CURLSHE_OK) } else { ret_i32(CURLSHE_INVALID) }
+}
+
+pub fn curl_share_cleanup(mut st: Win32T3NetRas3State, share_id: u64) -> u64 {
+    if st.curl_share.remove(share_id) { ret_i32(CURLSHE_OK) } else { ret_i32(CURLSHE_INVALID) }
+}
+
+pub fn curl_share_strerror(mut st: Win32T3NetRas3State, code: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let msg = match code {
+        CURLSHE_OK => "No error"
+        CURLSHE_BAD_OPTION => "Unknown share option"
+        CURLSHE_INVALID => "Invalid share handle"
+        _ => "Unknown CURLSH error"
+    }
+    cached_cstr(mut st, msg)
+}

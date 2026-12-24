@@ -1,0 +1,988 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/hnetcfg.rs and Wine 12.0-rc2 dlls/hnetcfg/
+// and include/{netfw,icftypes,natupnp}.idl.
+// Copyright (C) 2007 Jeff Latimer, 2009 Hans Leidekker for CodeWeavers, and the
+// Wine project authors.
+
+/// `hnetcfg.dll` (`4` exports, slots `15..19`): Windows Firewall & UPnP NAT COM runtime.
+namespace win32_t3_net_ras_3
+
+priv const NET_FW_PROFILE_STANDARD: i32 = 1i32
+priv const NET_FW_PROFILE2_PRIVATE: i32 = 2i32
+priv const NET_FW_PROFILE2_ALL: i32 = 0x7FFF_FFFFi32
+priv const NET_FW_IP_VERSION_ANY: i32 = 2i32
+priv const NET_FW_SCOPE_ALL: i32 = 0i32
+priv const NET_FW_IP_PROTOCOL_TCP: i32 = 6i32
+priv const NET_FW_IP_PROTOCOL_ANY: i32 = 256i32
+priv const NET_FW_RULE_DIR_IN: i32 = 1i32
+priv const NET_FW_ACTION_ALLOW: i32 = 1i32
+priv const NET_FW_MODIFY_STATE_OK: i32 = 0i32
+
+priv fn FwAppData.default_new() -> FwAppData {
+    FwAppData {
+        name: ""
+        image_path: ""
+        ip_version: NET_FW_IP_VERSION_ANY
+        scope: NET_FW_SCOPE_ALL
+        remote_addresses: "*"
+        enabled: true
+    }
+}
+
+priv fn FwPortData.default_new() -> FwPortData {
+    FwPortData {
+        name: ""
+        ip_version: NET_FW_IP_VERSION_ANY
+        protocol: NET_FW_IP_PROTOCOL_TCP
+        port: 0i32
+        scope: NET_FW_SCOPE_ALL
+        remote_addresses: "*"
+        enabled: true
+        built_in: false
+    }
+}
+
+priv fn FwRuleData.default_new() -> FwRuleData {
+    FwRuleData {
+        name: ""
+        description: ""
+        app_name: ""
+        service_name: ""
+        protocol: NET_FW_IP_PROTOCOL_ANY
+        local_ports: "*"
+        remote_ports: "*"
+        local_addresses: "*"
+        remote_addresses: "*"
+        icmp_types: "*"
+        direction: NET_FW_RULE_DIR_IN
+        interface_types: "All"
+        enabled: false
+        grouping: ""
+        profiles: NET_FW_PROFILE2_ALL
+        edge_traversal: false
+        action: NET_FW_ACTION_ALLOW
+        edge_traversal_options: 0i32
+        local_app_package_id: ""
+        local_user_owner: ""
+        local_user_auth_list: ""
+        remote_user_auth_list: ""
+        remote_machine_auth_list: ""
+        secure_flags: 0i32
+    }
+}
+
+priv fn port_key(port: i32, proto: i32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(port.to_i64())
+    b.push_byte(':')
+    b.push_i64(proto.to_i64())
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn upnp_key(port: i32, proto: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(port.to_i64())
+    b.push_byte(':')
+    b.push_str(ascii_upper(proto))
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn put_bstr_out(
+    mut st: Win32T3NetRas3State,
+    out_va: u64,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, alloc_bstr(mut st, text))
+    ret_i32(S_OK)
+}
+
+priv fn put_vbool_out(out_va: u64, val: bool) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(out_va, 2u64, true) { return ret_i32(E_POINTER) }
+    wr_i16(out_va, if val { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(S_OK)
+}
+
+priv fn put_i32_out(out_va: u64, val: i32) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_i32(out_va, val)
+    ret_i32(S_OK)
+}
+
+priv fn call_get_bstr(
+    mut st: Win32T3NetRas3State,
+    obj_va: u64,
+    slot: u64,
+) -> str needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let tmp = state_heap_alloc(mut st, 8u64, true)
+    if tmp == 0u64 { return "" }
+    let _ = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
+    let bstr = rd_u64(tmp)
+    state_heap_free(mut st, tmp)
+    let s = read_wide_z(bstr, MAX_STR_UNITS)
+    free_bstr(mut st, bstr)
+    s
+}
+
+priv fn call_get_i32(
+    mut st: Win32T3NetRas3State,
+    obj_va: u64,
+    slot: u64,
+    fallback: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let tmp = state_heap_alloc(mut st, 4u64, true)
+    if tmp == 0u64 { return fallback }
+    wr_i32(tmp, fallback)
+    let _ = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
+    let v = rd_i32(tmp)
+    state_heap_free(mut st, tmp)
+    v
+}
+
+priv fn call_get_vbool(
+    mut st: Win32T3NetRas3State,
+    obj_va: u64,
+    slot: u64,
+    fallback: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let tmp = state_heap_alloc(mut st, 2u64, true)
+    if tmp == 0u64 { return fallback }
+    wr_i16(tmp, if fallback { VARIANT_TRUE } else { VARIANT_FALSE })
+    let _ = com_call_slot(mut st, obj_va, slot, tmp, 0u64, 0u64)
+    let v = rd_u16(tmp)
+    state_heap_free(mut st, tmp)
+    v != 0u16
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & DllGetClassObject
+// ---------------------------------------------------------------------------
+
+priv fn create_fw_app(mut st: Win32T3NetRas3State, move d: FwAppData) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_FW_APP, [IF_FW_APP], [IID_INET_FW_AUTHORIZED_APPLICATION],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    st.fw_apps.insert(id, move d)
+    va
+}
+
+priv fn create_fw_apps(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st, OBJ_FW_APPS, [IF_FW_APPS], [IID_INET_FW_AUTHORIZED_APPLICATIONS],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_fw_port(mut st: Win32T3NetRas3State, move d: FwPortData) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_FW_PORT, [IF_FW_PORT], [IID_INET_FW_OPEN_PORT],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    st.fw_ports.insert(id, move d)
+    va
+}
+
+priv fn create_fw_ports(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st, OBJ_FW_PORTS, [IF_FW_PORTS], [IID_INET_FW_OPEN_PORTS],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_fw_rule(mut st: Win32T3NetRas3State, move d: FwRuleData) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_FW_RULE, [IF_FW_RULE], [IID_INET_FW_RULE],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    st.fw_rules.insert(id, move d)
+    va
+}
+
+priv fn create_fw_rules(mut st: Win32T3NetRas3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st, OBJ_FW_RULES, [IF_FW_RULES], [IID_INET_FW_RULES],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_fw_profile(mut st: Win32T3NetRas3State, pt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((_, va)) = alloc_com_obj(
+        mut st, OBJ_FW_PROFILE, [IF_FW_PROFILE], [IID_INET_FW_PROFILE],
+        DLL_OWNER_HNETCFG, true, pt, false,
+    ) else { return 0u64 }
+    va
+}
+
+priv fn create_spm(mut st: Win32T3NetRas3State, move d: UpnpMappingData) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = alloc_com_obj(
+        mut st, OBJ_STATIC_MAPPING, [IF_STATIC_MAPPING], [IID_ISTATIC_PORT_MAPPING],
+        DLL_OWNER_HNETCFG, true, 0i32, false,
+    ) else { return 0u64 }
+    st.spm_objs.insert(id, move d)
+    va
+}
+
+pub fn hnet_create_for_factory(
+    mut st: Win32T3NetRas3State,
+    factory_kind: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match factory_kind {
+        CF_HNET_MGR => {
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_MGR, [IF_FW_MGR], [IID_INET_FW_MGR], DLL_OWNER_HNETCFG, true, 0i32, false) else { return 0u64 }
+            va
+        }
+        CF_HNET_POLICY2 => {
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_POLICY2, [IF_FW_POLICY2], [IID_INET_FW_POLICY2], DLL_OWNER_HNETCFG, true, 0i32, false) else { return 0u64 }
+            va
+        }
+        CF_HNET_APP => create_fw_app(mut st, FwAppData.default_new())
+        CF_HNET_PORT => create_fw_port(mut st, FwPortData.default_new())
+        CF_HNET_RULE => create_fw_rule(mut st, FwRuleData.default_new())
+        CF_HNET_UPNP => {
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_UPNP_NAT, [IF_UPNP_NAT], [IID_IUPNP_NAT], DLL_OWNER_HNETCFG, true, 0i32, false) else { return 0u64 }
+            va
+        }
+        _ => 0u64
+    }
+}
+
+pub fn hnetcfg_dll_get_class_object(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let .Some(clsid) = read_checked_guid(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let .Some(riid) = read_checked_guid(a.rdx) else { return ret_i32(E_INVALIDARG) }
+    let kind = if clsid == CLSID_NET_FW_MGR {
+        CF_HNET_MGR
+    } else if clsid == CLSID_NET_FW_POLICY2 {
+        CF_HNET_POLICY2
+    } else if clsid == CLSID_NET_FW_AUTHORIZED_APPLICATION {
+        CF_HNET_APP
+    } else if clsid == CLSID_NET_FW_OPEN_PORT {
+        CF_HNET_PORT
+    } else if clsid == CLSID_NET_FW_RULE {
+        CF_HNET_RULE
+    } else if clsid == CLSID_UPNP_NAT {
+        CF_HNET_UPNP
+    } else {
+        return ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    let cf = create_class_factory(mut st, kind)
+    if cf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    ret_i32(qi_new_obj(mut st, cf, riid, a.r8))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fw_app(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(d) = st.fw_apps.remove(obj_id) else { return ret_i32(E_FAIL) }
+    let rc = match m {
+        7u16 => put_bstr_out(mut st, a.rdx, d.name)
+        8u16 => { d.name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        9u16 => put_bstr_out(mut st, a.rdx, d.image_path)
+        10u16 => {
+            if a.rdx == 0u64 { ret_i32(E_INVALIDARG) }
+            else { d.image_path = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        }
+        11u16 => put_i32_out(a.rdx, d.ip_version)
+        12u16 => { d.ip_version = a.i32_arg(1u64); ret_i32(S_OK) }
+        13u16 => put_i32_out(a.rdx, d.scope)
+        14u16 => { d.scope = a.i32_arg(1u64); ret_i32(S_OK) }
+        15u16 => put_bstr_out(mut st, a.rdx, d.remote_addresses)
+        16u16 => { d.remote_addresses = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        17u16 => put_vbool_out(a.rdx, d.enabled)
+        18u16 => { d.enabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+        _ => ret_i32(E_NOTIMPL)
+    }
+    st.fw_apps.insert(obj_id, move d)
+    rc
+}
+
+priv fn dispatch_fw_apps(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match m {
+        7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.apps.len()).cast_signed())
+        8u16 => {
+            if a.rdx == 0u64 { return ret_i32(E_POINTER) }
+            let name = call_get_bstr(mut st, a.rdx, 7u64)
+            let image_path = call_get_bstr(mut st, a.rdx, 9u64)
+            let enabled = call_get_vbool(mut st, a.rdx, 17u64, true)
+            if image_path.is_empty() { return ret_i32(E_INVALIDARG) }
+            let d = FwAppData.default_new()
+            d.name = move name
+            let key = ascii_lower(image_path)
+            d.image_path = move image_path
+            d.enabled = enabled
+            st.fw_db.apps.insert(move key, move d)
+            ret_i32(S_OK)
+        }
+        9u16 => {
+            if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+            let key = ascii_lower(read_wide_z(a.rdx, MAX_STR_UNITS))
+            let _ = st.fw_db.apps.remove(key)
+            ret_i32(S_OK)
+        }
+        10u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+            let key = ascii_lower(read_wide_z(a.rdx, MAX_STR_UNITS))
+            let .Some(d) = st.fw_db.apps.get_view(key) else { return ret_i32(HRESULT_FILE_NOT_FOUND) }
+            let copy = FwAppData {
+                name: d.name.clone(), image_path: d.image_path.clone(),
+                ip_version: d.ip_version, scope: d.scope,
+                remote_addresses: d.remote_addresses.clone(), enabled: d.enabled,
+            }
+            wr_u64(a.r8, create_fw_app(mut st, move copy))
+            ret_i32(S_OK)
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let items: Vec<FwAppData> = []
+            for v in st.fw_db.apps.values_view() {
+                items.push(FwAppData {
+                    name: v.name.clone(), image_path: v.image_path.clone(),
+                    ip_version: v.ip_version, scope: v.scope,
+                    remote_addresses: v.remote_addresses.clone(), enabled: v.enabled,
+                })
+            }
+            let ptrs: Vec<u64> = Vec.with_capacity(items.len())
+            for d in move items { ptrs.push(create_fw_app(mut st, move d)) }
+            wr_u64(a.rdx, create_enum_variant(mut st, move ptrs, 0u64))
+            ret_i32(S_OK)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_fw_port(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(d) = st.fw_ports.remove(obj_id) else { return ret_i32(E_FAIL) }
+    let rc = match m {
+        7u16 => put_bstr_out(mut st, a.rdx, d.name)
+        8u16 => { d.name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        9u16 => put_i32_out(a.rdx, d.ip_version)
+        10u16 => { d.ip_version = a.i32_arg(1u64); ret_i32(S_OK) }
+        11u16 => put_i32_out(a.rdx, d.protocol)
+        12u16 => { d.protocol = a.i32_arg(1u64); ret_i32(S_OK) }
+        13u16 => put_i32_out(a.rdx, d.port)
+        14u16 => { d.port = a.i32_arg(1u64); ret_i32(S_OK) }
+        15u16 => put_i32_out(a.rdx, d.scope)
+        16u16 => { d.scope = a.i32_arg(1u64); ret_i32(S_OK) }
+        17u16 => put_bstr_out(mut st, a.rdx, d.remote_addresses)
+        18u16 => { d.remote_addresses = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        19u16 => put_vbool_out(a.rdx, d.enabled)
+        20u16 => { d.enabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+        21u16 => put_vbool_out(a.rdx, d.built_in)
+        _ => ret_i32(E_NOTIMPL)
+    }
+    st.fw_ports.insert(obj_id, move d)
+    rc
+}
+
+priv fn dispatch_fw_ports(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match m {
+        7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.ports.len()).cast_signed())
+        8u16 => {
+            if a.rdx == 0u64 { return ret_i32(E_POINTER) }
+            let name = call_get_bstr(mut st, a.rdx, 7u64)
+            let proto = call_get_i32(mut st, a.rdx, 11u64, NET_FW_IP_PROTOCOL_TCP)
+            let port = call_get_i32(mut st, a.rdx, 13u64, 0i32)
+            let enabled = call_get_vbool(mut st, a.rdx, 19u64, true)
+            let d = FwPortData.default_new()
+            d.name = move name
+            d.protocol = proto
+            d.port = port
+            d.enabled = enabled
+            st.fw_db.ports.insert(port_key(port, proto), move d)
+            ret_i32(S_OK)
+        }
+        9u16 => {
+            let _ = st.fw_db.ports.remove(port_key(a.i32_arg(1u64), a.i32_arg(2u64)))
+            ret_i32(S_OK)
+        }
+        10u16 => {
+            if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r9, 0u64)
+            let key = port_key(a.i32_arg(1u64), a.i32_arg(2u64))
+            let .Some(d) = st.fw_db.ports.get_view(key) else { return ret_i32(HRESULT_FILE_NOT_FOUND) }
+            let copy = FwPortData {
+                name: d.name.clone(), ip_version: d.ip_version, protocol: d.protocol,
+                port: d.port, scope: d.scope, remote_addresses: d.remote_addresses.clone(),
+                enabled: d.enabled, built_in: d.built_in,
+            }
+            wr_u64(a.r9, create_fw_port(mut st, move copy))
+            ret_i32(S_OK)
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let items: Vec<FwPortData> = []
+            for d in st.fw_db.ports.values_view() {
+                items.push(FwPortData {
+                    name: d.name.clone(), ip_version: d.ip_version, protocol: d.protocol,
+                    port: d.port, scope: d.scope, remote_addresses: d.remote_addresses.clone(),
+                    enabled: d.enabled, built_in: d.built_in,
+                })
+            }
+            let ptrs: Vec<u64> = Vec.with_capacity(items.len())
+            for d in move items { ptrs.push(create_fw_port(mut st, move d)) }
+            wr_u64(a.rdx, create_enum_variant(mut st, move ptrs, 0u64))
+            ret_i32(S_OK)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn clone_rule(d: view FwRuleData) -> FwRuleData {
+    FwRuleData {
+        name: d.name.clone(), description: d.description.clone(),
+        app_name: d.app_name.clone(), service_name: d.service_name.clone(),
+        protocol: d.protocol, local_ports: d.local_ports.clone(),
+        remote_ports: d.remote_ports.clone(), local_addresses: d.local_addresses.clone(),
+        remote_addresses: d.remote_addresses.clone(), icmp_types: d.icmp_types.clone(),
+        direction: d.direction, interface_types: d.interface_types.clone(),
+        enabled: d.enabled, grouping: d.grouping.clone(), profiles: d.profiles,
+        edge_traversal: d.edge_traversal, action: d.action,
+        edge_traversal_options: d.edge_traversal_options,
+        local_app_package_id: d.local_app_package_id.clone(),
+        local_user_owner: d.local_user_owner.clone(),
+        local_user_auth_list: d.local_user_auth_list.clone(),
+        remote_user_auth_list: d.remote_user_auth_list.clone(),
+        remote_machine_auth_list: d.remote_machine_auth_list.clone(),
+        secure_flags: d.secure_flags,
+    }
+}
+
+priv fn dispatch_fw_rule(mut st: Win32T3NetRas3State, obj_id: u32, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(d) = st.fw_rules.remove(obj_id) else { return ret_i32(E_FAIL) }
+    let rc = match m {
+        7u16 => put_bstr_out(mut st, a.rdx, d.name)
+        8u16 => { d.name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        9u16 => put_bstr_out(mut st, a.rdx, d.description)
+        10u16 => { d.description = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        11u16 => put_bstr_out(mut st, a.rdx, d.app_name)
+        12u16 => { d.app_name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        13u16 => put_bstr_out(mut st, a.rdx, d.service_name)
+        14u16 => { d.service_name = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        15u16 => put_i32_out(a.rdx, d.protocol)
+        16u16 => { d.protocol = a.i32_arg(1u64); ret_i32(S_OK) }
+        17u16 => put_bstr_out(mut st, a.rdx, d.local_ports)
+        18u16 => { d.local_ports = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        19u16 => put_bstr_out(mut st, a.rdx, d.remote_ports)
+        20u16 => { d.remote_ports = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        21u16 => put_bstr_out(mut st, a.rdx, d.local_addresses)
+        22u16 => { d.local_addresses = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        23u16 => put_bstr_out(mut st, a.rdx, d.remote_addresses)
+        24u16 => { d.remote_addresses = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        25u16 => put_bstr_out(mut st, a.rdx, d.icmp_types)
+        26u16 => { d.icmp_types = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        27u16 => put_i32_out(a.rdx, d.direction)
+        28u16 => { d.direction = a.i32_arg(1u64); ret_i32(S_OK) }
+        29u16 => {
+            if !accessible_bytes(a.rdx, 24u64, true) { ret_i32(E_POINTER) }
+            else { write_variant_empty(a.rdx); ret_i32(S_OK) }
+        }
+        30u16 => ret_i32(S_OK)
+        31u16 => put_bstr_out(mut st, a.rdx, d.interface_types)
+        32u16 => { d.interface_types = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        33u16 => put_vbool_out(a.rdx, d.enabled)
+        34u16 => { d.enabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+        35u16 => put_bstr_out(mut st, a.rdx, d.grouping)
+        36u16 => { d.grouping = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        37u16 => put_i32_out(a.rdx, d.profiles)
+        38u16 => { d.profiles = a.i32_arg(1u64); ret_i32(S_OK) }
+        39u16 => put_vbool_out(a.rdx, d.edge_traversal)
+        40u16 => { d.edge_traversal = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+        41u16 => put_i32_out(a.rdx, d.action)
+        42u16 => { d.action = a.i32_arg(1u64); ret_i32(S_OK) }
+        43u16 => put_i32_out(a.rdx, d.edge_traversal_options)
+        44u16 => { d.edge_traversal_options = a.i32_arg(1u64); ret_i32(S_OK) }
+        45u16 => put_bstr_out(mut st, a.rdx, d.local_app_package_id)
+        46u16 => { d.local_app_package_id = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        47u16 => put_bstr_out(mut st, a.rdx, d.local_user_owner)
+        48u16 => { d.local_user_owner = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        49u16 => put_bstr_out(mut st, a.rdx, d.local_user_auth_list)
+        50u16 => { d.local_user_auth_list = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        51u16 => put_bstr_out(mut st, a.rdx, d.remote_user_auth_list)
+        52u16 => { d.remote_user_auth_list = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        53u16 => put_bstr_out(mut st, a.rdx, d.remote_machine_auth_list)
+        54u16 => { d.remote_machine_auth_list = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+        55u16 => put_i32_out(a.rdx, d.secure_flags)
+        56u16 => { d.secure_flags = a.i32_arg(1u64); ret_i32(S_OK) }
+        _ => ret_i32(E_NOTIMPL)
+    }
+    st.fw_rules.insert(obj_id, move d)
+    rc
+}
+
+priv fn dispatch_fw_rules(mut st: Win32T3NetRas3State, m: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match m {
+        7u16 => put_i32_out(a.rdx, low_u32(st.fw_db.rules.len()).cast_signed())
+        8u16 => {
+            if a.rdx == 0u64 { return ret_i32(E_POINTER) }
+            let name = call_get_bstr(mut st, a.rdx, 7u64)
+            let app_name = call_get_bstr(mut st, a.rdx, 11u64)
+            let proto = call_get_i32(mut st, a.rdx, 15u64, NET_FW_IP_PROTOCOL_ANY)
+            let dir = call_get_i32(mut st, a.rdx, 27u64, NET_FW_RULE_DIR_IN)
+            let enabled = call_get_vbool(mut st, a.rdx, 33u64, false)
+            let grouping = call_get_bstr(mut st, a.rdx, 35u64)
+            let action = call_get_i32(mut st, a.rdx, 41u64, NET_FW_ACTION_ALLOW)
+            if name.is_empty() { return ret_i32(E_INVALIDARG) }
+            let key = ascii_lower(name)
+            let d = FwRuleData.default_new()
+            d.name = move name
+            d.app_name = move app_name
+            d.protocol = proto
+            d.direction = dir
+            d.enabled = enabled
+            d.grouping = move grouping
+            d.action = action
+            st.fw_db.rules.insert(move key, move d)
+            ret_i32(S_OK)
+        }
+        9u16 => {
+            if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+            let _ = st.fw_db.rules.remove(ascii_lower(read_wide_z(a.rdx, MAX_STR_UNITS)))
+            ret_i32(S_OK)
+        }
+        10u16 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+            let key = ascii_lower(read_wide_z(a.rdx, MAX_STR_UNITS))
+            let .Some(d) = st.fw_db.rules.get_view(key) else { return ret_i32(HRESULT_FILE_NOT_FOUND) }
+            let copy = clone_rule(d)
+            wr_u64(a.r8, create_fw_rule(mut st, move copy))
+            ret_i32(S_OK)
+        }
+        11u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let items: Vec<FwRuleData> = []
+            for d in st.fw_db.rules.values_view() { items.push(clone_rule(d)) }
+            let ptrs: Vec<u64> = Vec.with_capacity(items.len())
+            for d in move items { ptrs.push(create_fw_rule(mut st, move d)) }
+            wr_u64(a.rdx, create_enum_variant(mut st, move ptrs, 0u64))
+            ret_i32(S_OK)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_fw_service_and_misc(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if iface_id == IF_FW_SERVICE {
+        return match m {
+            7u16 => {
+                let nm = match obj.meta {
+                    0i32 => "File and Printer Sharing"
+                    1i32 => "UPnP Framework"
+                    2i32 => "Remote Desktop"
+                    _ => "Service"
+                }
+                put_bstr_out(mut st, a.rdx, nm)
+            }
+            8u16 => put_i32_out(a.rdx, obj.meta)
+            9u16 => put_vbool_out(a.rdx, false)
+            10u16 => put_i32_out(a.rdx, NET_FW_IP_VERSION_ANY)
+            11u16 | 13u16 | 15u16 => ret_i32(S_OK)
+            12u16 => put_i32_out(a.rdx, NET_FW_SCOPE_ALL)
+            14u16 => put_bstr_out(mut st, a.rdx, "*")
+            16u16 => put_vbool_out(a.rdx, obj.flag)
+            17u16 => {
+                if st.objects.remove(obj_id) is .Some(o) {
+                    let updated = o
+                    updated.flag = a.i16_arg(1u64) != 0i16
+                    st.objects.insert(obj_id, updated)
+                }
+                ret_i32(S_OK)
+            }
+            18u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, create_fw_ports(mut st))
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    if iface_id == IF_FW_SERVICES {
+        return match m {
+            7u16 => put_i32_out(a.rdx, 3i32)
+            8u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+                let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_SERVICE, [IF_FW_SERVICE], [IID_INET_FW_SERVICE], DLL_OWNER_HNETCFG, true, a.i32_arg(1u64), false) else {
+                    return ret_i32(E_OUTOFMEMORY)
+                }
+                wr_u64(a.r8, va)
+                ret_i32(S_OK)
+            }
+            9u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, create_enum_variant(mut st, [], 0u64))
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    if iface_id == IF_FW_REMOTE_ADMIN {
+        let .Some(d) = st.fw_radmins.remove(obj_id) else { return ret_i32(E_FAIL) }
+        let rc = match m {
+            7u16 => put_i32_out(a.rdx, d.ip_version)
+            8u16 => { d.ip_version = a.i32_arg(1u64); ret_i32(S_OK) }
+            9u16 => put_i32_out(a.rdx, d.scope)
+            10u16 => { d.scope = a.i32_arg(1u64); ret_i32(S_OK) }
+            11u16 => put_bstr_out(mut st, a.rdx, d.remote_addresses)
+            12u16 => { d.remote_addresses = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, MAX_STR_UNITS) }; ret_i32(S_OK) }
+            13u16 => put_vbool_out(a.rdx, d.enabled)
+            14u16 => { d.enabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+            _ => ret_i32(E_NOTIMPL)
+        }
+        st.fw_radmins.insert(obj_id, move d)
+        return rc
+    }
+    if iface_id == IF_FW_ICMP {
+        if m < 7u16 || m >= 27u16 { return ret_i32(E_NOTIMPL) }
+        let idx = ((m - 7u16) / 2u16).to_u64()
+        let is_put = ((m - 7u16) & 1u16) != 0u16
+        let .Some(flags) = st.fw_icmps.remove(obj_id) else { return ret_i32(E_FAIL) }
+        let rc = if is_put {
+            flags[idx] = a.i16_arg(1u64) != 0i16
+            ret_i32(S_OK)
+        } else {
+            put_vbool_out(a.rdx, flags[idx])
+        }
+        st.fw_icmps.insert(obj_id, flags)
+        return rc
+    }
+    // IF_FW_SVC_RESTR
+    match m {
+        7u16 => ret_i32(S_OK)
+        8u16 => put_vbool_out(a.r9, false)
+        9u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, create_fw_rules(mut st))
+            ret_i32(S_OK)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_fw_profile_mgr(
+    mut st: Win32T3NetRas3State,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if iface_id == IF_FW_PROFILE {
+        let pt = obj.meta
+        return match m {
+            7u16 => put_i32_out(a.rdx, pt)
+            8u16 => put_vbool_out(a.rdx, st.fw_db.firewall_enabled.get_cloned(pt) ?? false)
+            9u16 => { st.fw_db.firewall_enabled.insert(pt, a.i16_arg(1u64) != 0i16); ret_i32(S_OK) }
+            10u16 => put_vbool_out(a.rdx, st.fw_db.exceptions_not_allowed)
+            11u16 => { st.fw_db.exceptions_not_allowed = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+            12u16 => put_vbool_out(a.rdx, st.fw_db.notifications_disabled)
+            13u16 => { st.fw_db.notifications_disabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+            14u16 => put_vbool_out(a.rdx, st.fw_db.unicast_disabled)
+            15u16 => { st.fw_db.unicast_disabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+            16u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                let .Some((id, va)) = alloc_com_obj(mut st, OBJ_FW_REMOTE_ADMIN, [IF_FW_REMOTE_ADMIN], [IID_INET_FW_REMOTE_ADMIN_SETTINGS], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                    return ret_i32(E_OUTOFMEMORY)
+                }
+                st.fw_radmins.insert(id, FwRemoteAdminData { ip_version: NET_FW_IP_VERSION_ANY, scope: NET_FW_SCOPE_ALL, remote_addresses: "*", enabled: false })
+                wr_u64(a.rdx, va)
+                ret_i32(S_OK)
+            }
+            17u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                let .Some((id, va)) = alloc_com_obj(mut st, OBJ_FW_ICMP, [IF_FW_ICMP], [IID_INET_FW_ICMP_SETTINGS], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                    return ret_i32(E_OUTOFMEMORY)
+                }
+                st.fw_icmps.insert(id, [true; 10])
+                wr_u64(a.rdx, va)
+                ret_i32(S_OK)
+            }
+            18u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, create_fw_ports(mut st))
+                ret_i32(S_OK)
+            }
+            19u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_SERVICES, [IF_FW_SERVICES], [IID_INET_FW_SERVICES], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                    return ret_i32(E_OUTOFMEMORY)
+                }
+                wr_u64(a.rdx, va)
+                ret_i32(S_OK)
+            }
+            20u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, create_fw_apps(mut st))
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    if iface_id == IF_FW_POLICY {
+        return match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.rdx, create_fw_profile(mut st, NET_FW_PROFILE_STANDARD))
+                ret_i32(S_OK)
+            }
+            8u16 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+                let pt = a.i32_arg(1u64)
+                if pt < 0i32 || pt > 2i32 { return ret_i32(E_INVALIDARG) }
+                wr_u64(a.r8, create_fw_profile(mut st, pt))
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    if iface_id == IF_FW_MGR {
+        return match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_POLICY, [IF_FW_POLICY], [IID_INET_FW_POLICY], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                    return ret_i32(E_OUTOFMEMORY)
+                }
+                wr_u64(a.rdx, va)
+                ret_i32(S_OK)
+            }
+            8u16 => put_i32_out(a.rdx, NET_FW_PROFILE_STANDARD)
+            9u16 => { st.fw_db = FirewallDb.new(); ret_i32(S_OK) }
+            10u16 => {
+                let allowed = a.arg(6u64)
+                let restricted = a.arg(7u64)
+                if !accessible_bytes(allowed, 24u64, true) || !accessible_bytes(restricted, 24u64, true) {
+                    return ret_i32(E_POINTER)
+                }
+                write_variant_bool(allowed, true)
+                write_variant_bool(restricted, false)
+                ret_i32(S_OK)
+            }
+            11u16 => {
+                let allowed = a.arg(4u64)
+                let restricted = a.arg(5u64)
+                if !accessible_bytes(allowed, 24u64, true) || !accessible_bytes(restricted, 24u64, true) {
+                    return ret_i32(E_POINTER)
+                }
+                write_variant_bool(allowed, true)
+                write_variant_bool(restricted, false)
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    // IF_FW_POLICY2
+    let pt = a.i32_arg(1u64)
+    match m {
+        7u16 => put_i32_out(a.rdx, NET_FW_PROFILE2_PRIVATE)
+        8u16 => put_vbool_out(a.r8, st.fw_db.firewall_enabled.get_cloned(pt) ?? false)
+        9u16 => { st.fw_db.firewall_enabled.insert(pt, a.i16_arg(2u64) != 0i16); ret_i32(S_OK) }
+        10u16 => {
+            if !accessible_bytes(a.r8, 24u64, true) { return ret_i32(E_POINTER) }
+            write_variant_empty(a.r8)
+            ret_i32(S_OK)
+        }
+        11u16 => ret_i32(S_OK)
+        12u16 => put_vbool_out(a.r8, st.fw_db.block_all_inbound.get_cloned(pt) ?? false)
+        13u16 => { st.fw_db.block_all_inbound.insert(pt, a.i16_arg(2u64) != 0i16); ret_i32(S_OK) }
+        14u16 => put_vbool_out(a.r8, st.fw_db.notifications_disabled)
+        15u16 => { st.fw_db.notifications_disabled = a.i16_arg(2u64) != 0i16; ret_i32(S_OK) }
+        16u16 => put_vbool_out(a.r8, st.fw_db.unicast_disabled)
+        17u16 => { st.fw_db.unicast_disabled = a.i16_arg(2u64) != 0i16; ret_i32(S_OK) }
+        18u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, create_fw_rules(mut st))
+            ret_i32(S_OK)
+        }
+        19u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_FW_SVC_RESTR, [IF_FW_SVC_RESTR], [IID_INET_FW_SERVICE_RESTRICTION], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                return ret_i32(E_OUTOFMEMORY)
+            }
+            wr_u64(a.rdx, va)
+            ret_i32(S_OK)
+        }
+        20u16 => {
+            let g = read_wide_z(a.r8, MAX_STR_UNITS)
+            let en = a.i16_arg(3u64) != 0i16
+            let keys: Vec<str> = []
+            for k in st.fw_db.rules.keys_view() { keys.push(k.clone()) }
+            for k in move keys {
+                if st.fw_db.rules.remove(k) is .Some(r) {
+                    if std.text.eq_ignore_ascii_case(r.grouping, g) { r.enabled = en }
+                    st.fw_db.rules.insert(move k, move r)
+                }
+            }
+            ret_i32(S_OK)
+        }
+        21u16 => {
+            if !accessible_bytes(a.r9, 2u64, true) { return ret_i32(E_POINTER) }
+            let g = read_wide_z(a.r8, MAX_STR_UNITS)
+            let any_en = for r in st.fw_db.rules.values_view() {
+                if r.enabled && std.text.eq_ignore_ascii_case(r.grouping, g) { break true }
+            } else { false }
+            put_vbool_out(a.r9, any_en)
+        }
+        22u16 => { st.fw_db = FirewallDb.new(); ret_i32(S_OK) }
+        23u16 => put_i32_out(a.r8, st.fw_db.default_inbound.get_cloned(pt) ?? NET_FW_ACTION_ALLOW)
+        24u16 => { st.fw_db.default_inbound.insert(pt, a.i32_arg(2u64)); ret_i32(S_OK) }
+        25u16 => put_i32_out(a.r8, st.fw_db.default_outbound.get_cloned(pt) ?? NET_FW_ACTION_ALLOW)
+        26u16 => { st.fw_db.default_outbound.insert(pt, a.i32_arg(2u64)); ret_i32(S_OK) }
+        27u16 => {
+            if !accessible_bytes(a.r8, 2u64, true) { return ret_i32(E_POINTER) }
+            let g = read_wide_z(a.rdx, MAX_STR_UNITS)
+            let any_en = for r in st.fw_db.rules.values_view() {
+                if r.enabled && std.text.eq_ignore_ascii_case(r.grouping, g) { break true }
+            } else { false }
+            put_vbool_out(a.r8, any_en)
+        }
+        28u16 => put_i32_out(a.rdx, NET_FW_MODIFY_STATE_OK)
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn clone_upnp(d: view UpnpMappingData) -> UpnpMappingData {
+    UpnpMappingData {
+        external_ip: d.external_ip.clone(), external_port: d.external_port,
+        internal_port: d.internal_port, protocol: d.protocol.clone(),
+        internal_client: d.internal_client.clone(), enabled: d.enabled,
+        description: d.description.clone(),
+    }
+}
+
+priv fn dispatch_upnp(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if iface_id == IF_STATIC_MAPPING {
+        let .Some(d) = st.spm_objs.remove(obj_id) else { return ret_i32(E_FAIL) }
+        let rc = match m {
+            7u16 => put_bstr_out(mut st, a.rdx, d.external_ip)
+            8u16 => put_i32_out(a.rdx, d.external_port)
+            9u16 => put_i32_out(a.rdx, d.internal_port)
+            10u16 => put_bstr_out(mut st, a.rdx, d.protocol)
+            11u16 => put_bstr_out(mut st, a.rdx, d.internal_client)
+            12u16 => put_vbool_out(a.rdx, d.enabled)
+            13u16 => put_bstr_out(mut st, a.rdx, d.description)
+            14u16 => { d.internal_client = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+            15u16 => { d.enabled = a.i16_arg(1u64) != 0i16; ret_i32(S_OK) }
+            16u16 => { d.description = read_wide_z(a.rdx, MAX_STR_UNITS); ret_i32(S_OK) }
+            17u16 => { d.internal_port = a.i32_arg(1u64); ret_i32(S_OK) }
+            _ => ret_i32(E_NOTIMPL)
+        }
+        st.spm_objs.insert(obj_id, move d)
+        return rc
+    }
+    if iface_id == IF_STATIC_MAP_COLL {
+        return match m {
+            7u16 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+                let items: Vec<UpnpMappingData> = []
+                for d in st.fw_db.upnp_static.values_view() { items.push(clone_upnp(d)) }
+                let ptrs: Vec<u64> = Vec.with_capacity(items.len())
+                for d in move items { ptrs.push(create_spm(mut st, move d)) }
+                wr_u64(a.rdx, create_enum_variant(mut st, move ptrs, 0u64))
+                ret_i32(S_OK)
+            }
+            8u16 => {
+                if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+                wr_u64(a.r9, 0u64)
+                let key = upnp_key(a.i32_arg(1u64), read_wide_z(a.r8, 32u64))
+                let .Some(d) = st.fw_db.upnp_static.get_view(key) else { return ret_i32(HRESULT_FILE_NOT_FOUND) }
+                wr_u64(a.r9, create_spm(mut st, clone_upnp(d)))
+                ret_i32(S_OK)
+            }
+            9u16 => put_i32_out(a.rdx, low_u32(st.fw_db.upnp_static.len()).cast_signed())
+            10u16 => {
+                let _ = st.fw_db.upnp_static.remove(upnp_key(a.i32_arg(1u64), read_wide_z(a.r8, 32u64)))
+                ret_i32(S_OK)
+            }
+            11u16 => {
+                let ext_port = a.i32_arg(1u64)
+                let proto = ascii_upper(read_wide_z(a.r8, 32u64))
+                let int_port = a.i32_arg(3u64)
+                let client = read_wide_z(a.arg(4u64), 256u64)
+                let enabled = a.i16_arg(5u64) != 0i16
+                let desc = read_wide_z(a.arg(6u64), 256u64)
+                let out_va = a.arg(7u64)
+                let d = UpnpMappingData {
+                    external_ip: "127.0.0.1", external_port: ext_port, internal_port: int_port,
+                    protocol: proto.clone(), internal_client: move client, enabled, description: move desc,
+                }
+                let copy = UpnpMappingData {
+                    external_ip: "127.0.0.1", external_port: d.external_port, internal_port: d.internal_port,
+                    protocol: d.protocol.clone(), internal_client: d.internal_client.clone(),
+                    enabled: d.enabled, description: d.description.clone(),
+                }
+                st.fw_db.upnp_static.insert(upnp_key(ext_port, proto), move d)
+                if accessible_bytes(out_va, 8u64, true) {
+                    wr_u64(out_va, create_spm(mut st, move copy))
+                }
+                ret_i32(S_OK)
+            }
+            _ => ret_i32(E_NOTIMPL)
+        }
+    }
+    // IF_UPNP_NAT
+    match m {
+        7u16 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            let .Some((_, va)) = alloc_com_obj(mut st, OBJ_STATIC_MAP_COLL, [IF_STATIC_MAP_COLL], [IID_ISTATIC_PORT_MAPPING_COLLECTION], DLL_OWNER_HNETCFG, true, 0i32, false) else {
+                return ret_i32(E_OUTOFMEMORY)
+            }
+            wr_u64(a.rdx, va)
+            ret_i32(S_OK)
+        }
+        8u16 => { write_null_out(a.rdx); ret_i32(S_OK) }
+        9u16 => { write_null_out(a.rdx); ret_i32(E_NOTIMPL) }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_hnetcfg_com(
+    mut st: Win32T3NetRas3State,
+    obj_id: u32,
+    obj: ComObj,
+    iface_id: u16,
+    m: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    .Some(match iface_id {
+        IF_FW_APP => dispatch_fw_app(mut st, obj_id, m, a)
+        IF_FW_APPS => dispatch_fw_apps(mut st, m, a)
+        IF_FW_PORT => dispatch_fw_port(mut st, obj_id, m, a)
+        IF_FW_PORTS => dispatch_fw_ports(mut st, m, a)
+        IF_FW_RULE => dispatch_fw_rule(mut st, obj_id, m, a)
+        IF_FW_RULES => dispatch_fw_rules(mut st, m, a)
+        IF_FW_SERVICE | IF_FW_SERVICES | IF_FW_REMOTE_ADMIN | IF_FW_ICMP | IF_FW_SVC_RESTR => {
+            dispatch_fw_service_and_misc(mut st, obj_id, obj, iface_id, m, a)
+        }
+        IF_FW_PROFILE | IF_FW_POLICY | IF_FW_MGR | IF_FW_POLICY2 => {
+            dispatch_fw_profile_mgr(mut st, obj, iface_id, m, a)
+        }
+        IF_STATIC_MAPPING | IF_STATIC_MAP_COLL | IF_UPNP_NAT => {
+            dispatch_upnp(mut st, obj_id, iface_id, m, a)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    })
+}

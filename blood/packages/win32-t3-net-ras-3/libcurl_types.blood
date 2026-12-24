@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room pure-Blood libcurl.dll handle data structures and URL/protocol helpers
+// derived from crates/win32-rt/src/misc/libcurl/{easy,multi,http}.rs
+// (excluding libcurl/tests.rs).
+
+/// Handle structs, default constructors, cloning helpers, slist reader,
+/// and URL/protocol validation for `libcurl.dll`.
+namespace win32_t3_net_ras_3
+
+pub const MULTI_STATE_PENDING: u8 = 0u8
+pub const MULTI_STATE_RUNNING: u8 = 1u8
+pub const MULTI_STATE_DONE: u8 = 2u8
+
+@derive(Copy, Default, Eq, Show)
+pub struct CurlCallbackConfig {
+    pub write_fn: u64 = 0u64
+    pub writedata: u64 = 0u64
+    pub header_fn: u64 = 0u64
+    pub headerdata: u64 = 0u64
+    pub xferinfo_fn: u64 = 0u64
+    pub xferinfo_data: u64 = 0u64
+    pub noprogress: bool = true
+    pub include_header_in_body: bool = false
+    pub error_buffer: u64 = 0u64
+}
+
+pub fn clone_cb(c: CurlCallbackConfig) -> CurlCallbackConfig {
+    CurlCallbackConfig {
+        write_fn: c.write_fn
+        writedata: c.writedata
+        header_fn: c.header_fn
+        headerdata: c.headerdata
+        xferinfo_fn: c.xferinfo_fn
+        xferinfo_data: c.xferinfo_data
+        noprogress: c.noprogress
+        include_header_in_body: c.include_header_in_body
+        error_buffer: c.error_buffer
+    }
+}
+
+pub struct CurlEasyOpts {
+    pub url: Option<str>
+    pub port: u16
+    pub user_agent: Option<str>
+    pub httpheader_ptr: u64
+    pub post: bool
+    pub postfields_ptr: u64
+    pub postfields_copied: Option<Vec<u8>>
+    pub postfieldsize: i64
+    pub custom_request: Option<str>
+    pub nobody: bool
+    pub upload: bool
+    pub infilesize: i64
+    pub follow_location: bool
+    pub max_redirs: i32
+    pub postredir: i32
+    pub timeout_ms: u64
+    pub connect_timeout_ms: u64
+    pub write_fn: u64
+    pub writedata: u64
+    pub header_fn: u64
+    pub headerdata: u64
+    pub read_fn: u64
+    pub readdata: u64
+    pub error_buffer: u64
+    pub private_ptr: u64
+    pub ssl_verifypeer: bool
+    pub ssl_verifyhost: bool
+    pub cainfo: Option<str>
+    pub accept_encoding: Option<str>
+    pub http_content_decoding: bool
+    pub include_header_in_body: bool
+    pub fail_on_error: bool
+    pub verbose: bool
+    pub referer: Option<str>
+    pub autoreferer: bool
+    pub cookie: Option<str>
+    pub range: Option<str>
+    pub userpwd: Option<str>
+    pub username: Option<str>
+    pub password: Option<str>
+    pub bearer_token: Option<str>
+    pub unrestricted_auth: bool
+    pub httpauth: i32
+    pub httpauth_explicit: bool
+    pub tcp_nodelay: bool
+    pub tcp_keepalive: bool
+    pub tcp_keepidle: u32
+    pub tcp_keepintvl: u32
+    pub ipresolve: i32
+    pub allowed_protocols: u32
+    pub redir_protocols: u32
+    pub max_filesize: i64
+    pub resume_from: i64
+    pub default_protocol: Option<str>
+    pub request_target: Option<str>
+    pub resolve_ptr: u64
+    pub buffer_size: u64
+    pub noprogress: bool
+    pub xferinfo_fn: u64
+    pub xferinfo_data: u64
+}
+
+pub fn curl_opts_default() -> CurlEasyOpts {
+    CurlEasyOpts {
+        url: .None
+        port: 0u16
+        user_agent: .None
+        httpheader_ptr: 0u64
+        post: false
+        postfields_ptr: 0u64
+        postfields_copied: .None
+        postfieldsize: -1i64
+        custom_request: .None
+        nobody: false
+        upload: false
+        infilesize: -1i64
+        follow_location: false
+        max_redirs: -1i32
+        postredir: 0i32
+        timeout_ms: 0u64
+        connect_timeout_ms: 0u64
+        write_fn: 0u64
+        writedata: 0u64
+        header_fn: 0u64
+        headerdata: 0u64
+        read_fn: 0u64
+        readdata: 0u64
+        error_buffer: 0u64
+        private_ptr: 0u64
+        ssl_verifypeer: true
+        ssl_verifyhost: true
+        cainfo: .None
+        accept_encoding: .None
+        http_content_decoding: true
+        include_header_in_body: false
+        fail_on_error: false
+        verbose: false
+        referer: .None
+        autoreferer: false
+        cookie: .None
+        range: .None
+        userpwd: .None
+        username: .None
+        password: .None
+        bearer_token: .None
+        unrestricted_auth: false
+        httpauth: CURLAUTH_BASIC
+        httpauth_explicit: false
+        tcp_nodelay: true
+        tcp_keepalive: false
+        tcp_keepidle: 60u32
+        tcp_keepintvl: 60u32
+        ipresolve: CURL_IPRESOLVE_WHATEVER
+        allowed_protocols: CURLPROTO_ALL
+        redir_protocols: CURLPROTO_HTTP | CURLPROTO_HTTPS
+        max_filesize: 0i64
+        resume_from: 0i64
+        default_protocol: .None
+        request_target: .None
+        resolve_ptr: 0u64
+        buffer_size: 16384u64
+        noprogress: true
+        xferinfo_fn: 0u64
+        xferinfo_data: 0u64
+    }
+}
+
+pub fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn clone_vec_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_curl_opts(o: CurlEasyOpts) -> CurlEasyOpts {
+    let copied: Option<Vec<u8>> = match o.postfields_copied {
+        .Some(v) => .Some(clone_vec_u8(v.view_of()))
+        .None => .None
+    }
+    CurlEasyOpts {
+        url: clone_opt_str(o.url)
+        port: o.port
+        user_agent: clone_opt_str(o.user_agent)
+        httpheader_ptr: o.httpheader_ptr
+        post: o.post
+        postfields_ptr: o.postfields_ptr
+        postfields_copied: move copied
+        postfieldsize: o.postfieldsize
+        custom_request: clone_opt_str(o.custom_request)
+        nobody: o.nobody
+        upload: o.upload
+        infilesize: o.infilesize
+        follow_location: o.follow_location
+        max_redirs: o.max_redirs
+        postredir: o.postredir
+        timeout_ms: o.timeout_ms
+        connect_timeout_ms: o.connect_timeout_ms
+        write_fn: o.write_fn
+        writedata: o.writedata
+        header_fn: o.header_fn
+        headerdata: o.headerdata
+        read_fn: o.read_fn
+        readdata: o.readdata
+        error_buffer: o.error_buffer
+        private_ptr: o.private_ptr
+        ssl_verifypeer: o.ssl_verifypeer
+        ssl_verifyhost: o.ssl_verifyhost
+        cainfo: clone_opt_str(o.cainfo)
+        accept_encoding: clone_opt_str(o.accept_encoding)
+        http_content_decoding: o.http_content_decoding
+        include_header_in_body: o.include_header_in_body
+        fail_on_error: o.fail_on_error
+        verbose: o.verbose
+        referer: clone_opt_str(o.referer)
+        autoreferer: o.autoreferer
+        cookie: clone_opt_str(o.cookie)
+        range: clone_opt_str(o.range)
+        userpwd: clone_opt_str(o.userpwd)
+        username: clone_opt_str(o.username)
+        password: clone_opt_str(o.password)
+        bearer_token: clone_opt_str(o.bearer_token)
+        unrestricted_auth: o.unrestricted_auth
+        httpauth: o.httpauth
+        httpauth_explicit: o.httpauth_explicit
+        tcp_nodelay: o.tcp_nodelay
+        tcp_keepalive: o.tcp_keepalive
+        tcp_keepidle: o.tcp_keepidle
+        tcp_keepintvl: o.tcp_keepintvl
+        ipresolve: o.ipresolve
+        allowed_protocols: o.allowed_protocols
+        redir_protocols: o.redir_protocols
+        max_filesize: o.max_filesize
+        resume_from: o.resume_from
+        default_protocol: clone_opt_str(o.default_protocol)
+        request_target: clone_opt_str(o.request_target)
+        resolve_ptr: o.resolve_ptr
+        buffer_size: o.buffer_size
+        noprogress: o.noprogress
+        xferinfo_fn: o.xferinfo_fn
+        xferinfo_data: o.xferinfo_data
+    }
+}
+
+pub struct CurlEasyInfo {
+    pub response_code: i32
+    pub header_size: i32
+    pub request_size: i32
+    pub redirect_count: i32
+    pub http_connectcode: i32
+    pub httpauth_avail: i32
+    pub proxyauth_avail: i32
+    pub ssl_verifyresult: i32
+    pub os_errno: i32
+    pub num_connects: i32
+    pub primary_port: i32
+    pub local_port: i32
+    pub protocol: i32
+    pub condition_unmet: i32
+    pub filetime: i64
+    pub retry_after: i64
+    pub size_download: i64
+    pub size_upload: i64
+    pub content_length_download: i64
+    pub content_length_upload: i64
+    pub total_time: f64
+    pub namelookup_time: f64
+    pub connect_time: f64
+    pub appconnect_time: f64
+    pub pretransfer_time: f64
+    pub starttransfer_time: f64
+    pub redirect_time: f64
+    pub effective_url_va: u64
+    pub content_type_va: u64
+    pub redirect_url_va: u64
+    pub primary_ip_va: u64
+    pub local_ip_va: u64
+    pub scheme_va: u64
+    pub effective_method_va: u64
+}
+
+pub fn curl_info_default() -> CurlEasyInfo {
+    CurlEasyInfo {
+        response_code: 0i32
+        header_size: 0i32
+        request_size: 0i32
+        redirect_count: 0i32
+        http_connectcode: 0i32
+        httpauth_avail: 0i32
+        proxyauth_avail: 0i32
+        ssl_verifyresult: 0i32
+        os_errno: 0i32
+        num_connects: 0i32
+        primary_port: 0i32
+        local_port: 0i32
+        protocol: 0i32
+        condition_unmet: 0i32
+        filetime: -1i64
+        retry_after: 0i64
+        size_download: 0i64
+        size_upload: 0i64
+        content_length_download: -1i64
+        content_length_upload: -1i64
+        total_time: 0.0
+        namelookup_time: 0.0
+        connect_time: 0.0
+        appconnect_time: 0.0
+        pretransfer_time: 0.0
+        starttransfer_time: 0.0
+        redirect_time: 0.0
+        effective_url_va: 0u64
+        content_type_va: 0u64
+        redirect_url_va: 0u64
+        primary_ip_va: 0u64
+        local_ip_va: 0u64
+        scheme_va: 0u64
+        effective_method_va: 0u64
+    }
+}
+
+pub struct CurlEasyData {
+    pub opts: CurlEasyOpts
+    pub info: CurlEasyInfo
+    pub attached_multi: Option<u64>
+}
+
+pub struct CurlMultiEntry {
+    pub easy_id: u64
+    pub state: u8
+    pub host_transfer_id: u64
+    pub cb: CurlCallbackConfig
+}
+
+pub struct CurlMultiData {
+    pub entries: Vec<CurlMultiEntry>
+    pub done_queue: Vec<u64>
+    pub done_head: u64
+    pub delivered_msgs: Vec<u64>
+    pub woken: bool
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+pub fn free_info_cstrs(
+    mut st: Win32T3NetRas3State,
+    info: CurlEasyInfo,
+) needs { port_guest_mem.GuestMemSys } {
+    state_heap_free(mut st, info.effective_url_va)
+    state_heap_free(mut st, info.content_type_va)
+    state_heap_free(mut st, info.redirect_url_va)
+    state_heap_free(mut st, info.primary_ip_va)
+    state_heap_free(mut st, info.local_ip_va)
+    state_heap_free(mut st, info.scheme_va)
+    state_heap_free(mut st, info.effective_method_va)
+}
+
+pub fn alloc_info_cstr(mut st: Win32T3NetRas3State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_heap_cstr(mut st.heap, s) ?? 0u64
+}
+
+pub fn alloc_info_opt_cstr(
+    mut st: Win32T3NetRas3State,
+    o: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match o {
+        .Some(s) => alloc_info_cstr(mut st, s)
+        .None => 0u64
+    }
+}
+
+pub fn curl_write_err(buf: u64, msg: str) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if buf != 0u64 {
+        write_cstr_trunc(buf, CURL_ERROR_SIZE, msg)
+    }
+}
+
+pub fn f64_to_i64_sat(v: f64) -> i64 {
+    if v != v { return 0i64 }
+    if v >= 9223372036854774784.0 { return std.i64.MAX }
+    if v <= -9223372036854775808.0 { return std.i64.MIN }
+    v.to_i64()
+}
+
+pub fn read_slist_strings(list_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let out: Vec<str> = []
+    let cur = list_va
+    let steps = 0u64
+    while cur != 0u64 && steps < 4096u64 {
+        if !accessible_bytes(cur, 16u64, false) { break }
+        let data = rd_u64(cur)
+        let next = rd_u64(cur + 8u64)
+        if data != 0u64 {
+            out.push(read_cstr_z(data, MAX_STR_UNITS))
+        }
+        cur = next
+        steps += 1u64
+    }
+    out
+}
+
+pub fn parse_protocols_str(s: str) -> u32 {
+    let mask = 0u32
+    let parts = s.split(",")
+    for i in 0u64..parts.len() {
+        let t = parts[i].trim()
+        if t.is_empty() { continue }
+        let neg = t.starts_with("-")
+        let name = if neg || t.starts_with("+") { t[1u64..t.len()].trim() } else { t }
+        let bit = if std.text.eq_ignore_ascii_case(name, "all") {
+            CURLPROTO_ALL
+        } else if std.text.eq_ignore_ascii_case(name, "http") {
+            CURLPROTO_HTTP
+        } else if std.text.eq_ignore_ascii_case(name, "https") {
+            CURLPROTO_HTTPS
+        } else {
+            0u32
+        }
+        if neg { mask = mask & (0xFFFF_FFFFu32 ^ bit) } else { mask = mask | bit }
+    }
+    mask
+}
+
+/// Validate URL syntax, scheme, and `CURLOPT_PROTOCOLS` mask matching `http.rs`.
+pub fn validate_url_and_proto(
+    raw: str,
+    default_proto: Option<str>,
+    allowed_protocols: u32,
+) -> Option<(i32, str)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some((CURLE_URL_MALFORMAT, "Empty URL"))
+    }
+    let without_frag = match (try trimmed.find("#")) {
+        .Ok(idx) => trimmed[0u64..idx].clone()
+        .Err(_) => trimmed.clone()
+    }
+    let scheme = ""
+    let rest = ""
+    if (try without_frag.find("://")) is .Ok(sep) {
+        scheme = ascii_lower(without_frag[0u64..sep].clone())
+        rest = without_frag[sep + 3u64..without_frag.len()].clone()
+        if scheme != "http" && scheme != "https" {
+            return .Some((CURLE_UNSUPPORTED_PROTOCOL, "Unsupported protocol: $scheme"))
+        }
+    } else {
+        let def = match default_proto {
+            .Some(d) => {
+                let dl = ascii_lower(d.trim())
+                if dl.is_empty() { "http" } else { dl }
+            }
+            .None => "http"
+        }
+        if def != "http" && def != "https" {
+            return .Some((CURLE_UNSUPPORTED_PROTOCOL, "Unsupported default protocol: $def"))
+        }
+        scheme = move def
+        rest = move without_frag
+    }
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    if authority.is_empty() {
+        return .Some((CURLE_URL_MALFORMAT, "Missing host in URL: $raw"))
+    }
+    let at_pos: Option<u64> = .None
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == '@' { at_pos = .Some(i) }
+    }
+    let hostport = match at_pos {
+        .Some(idx) => authority[idx + 1u64..authority.len()].clone()
+        .None => authority.clone()
+    }
+    let host = ""
+    if hostport.starts_with("[") {
+        let after = hostport[1u64..hostport.len()].clone()
+        let .Ok(close_idx) = (try after.find("]")) else {
+            return .Some((CURLE_URL_MALFORMAT, "Unclosed IPv6 literal: $raw"))
+        }
+        host = after[0u64..close_idx].clone()
+        let tail = after[close_idx + 1u64..after.len()].clone()
+        if !tail.is_empty() {
+            let .Some(pstr) = strip_prefix_str(tail, ":") else {
+                return .Some((CURLE_URL_MALFORMAT, "Malformed IPv6 host: $raw"))
+            }
+            if parse_u16_dec(pstr).is_none() {
+                return .Some((CURLE_URL_MALFORMAT, "Invalid port in URL: $raw"))
+            }
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        for i in 0u64..hostport.len() {
+            if hostport.byte(i) == ':' { colon_pos = .Some(i) }
+        }
+        match colon_pos {
+            .Some(ci) => {
+                host = hostport[0u64..ci].clone()
+                let pstr = hostport[ci + 1u64..hostport.len()].clone()
+                if parse_u16_dec(pstr).is_none() {
+                    return .Some((CURLE_URL_MALFORMAT, "Invalid port in URL: $raw"))
+                }
+            }
+            .None => { host = hostport.clone() }
+        }
+    }
+    if host.is_empty() {
+        return .Some((CURLE_URL_MALFORMAT, "Empty host in URL: $raw"))
+    }
+    let bit = if scheme == "https" { CURLPROTO_HTTPS } else { CURLPROTO_HTTP }
+    if (allowed_protocols & bit) == 0u32 {
+        return .Some((CURLE_UNSUPPORTED_PROTOCOL, "Protocol '$scheme' not allowed"))
+    }
+    .None
+}
+

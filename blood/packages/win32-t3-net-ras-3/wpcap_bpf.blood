@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wpcap.rs and Wine 12.0-rc2 dlls/wpcap/
+// (Copyright 2011, 2014 André Hentschel, 2021-2022 Hans Leidekker for CodeWeavers,
+// and the Wine project authors).
+
+/// `wpcap.dll` constants, static `DataPtr` slab (`pcap_version`, `eproto_db`),
+/// classic cBPF validator & virtual machine, fallback BPF filter compiler,
+/// DLT/timestamp/status/errno lookup tables, and `bpf_*` entry points.
+namespace win32_t3_net_ras_3
+
+pub const PCAP_ERRBUF_SIZE: u64 = 256u64
+pub const PCAP_VERSION_TEXT: str = "1.10.4 (port-factory wpcap)"
+pub const PCAP_VERSION_SIZE: u64 = 28u64
+pub const PCAP_EPROTO_DB_SIZE: u64 = 112u64 // 7 * 16 B
+
+pub const PCAP_ERROR: i32 = -1i32
+pub const PCAP_ERROR_BREAK: i32 = -2i32
+pub const PCAP_ERROR_NOT_ACTIVATED: i32 = -3i32
+pub const PCAP_ERROR_ACTIVATED: i32 = -4i32
+pub const PCAP_ERROR_NO_SUCH_DEVICE: i32 = -5i32
+pub const PCAP_ERROR_RFMON_NOTSUP: i32 = -6i32
+pub const PCAP_ERROR_NOT_RFMON: i32 = -7i32
+pub const PCAP_ERROR_PERM_DENIED: i32 = -8i32
+pub const PCAP_ERROR_IFACE_NOT_UP: i32 = -9i32
+pub const PCAP_ERROR_CANTSET_TSTAMP_TYPE: i32 = -10i32
+pub const PCAP_ERROR_PROMISC_PERM_DENIED: i32 = -11i32
+pub const PCAP_ERROR_TSTAMP_PRECISION_NOTSUP: i32 = -12i32
+
+pub const PCAP_WARNING: i32 = 1i32
+pub const PCAP_WARNING_PROMISC_NOTSUP: i32 = 2i32
+pub const PCAP_WARNING_TSTAMP_TYPE_NOTSUP: i32 = 3i32
+
+pub const PCAP_TSTAMP_PRECISION_MICRO: i32 = 0i32
+pub const PCAP_TSTAMP_PRECISION_NANO: i32 = 1i32
+
+pub const PCAP_TSTAMP_HOST: i32 = 0i32
+pub const PCAP_TSTAMP_HOST_LOWPREC: i32 = 1i32
+pub const PCAP_TSTAMP_HOST_HIPREC: i32 = 2i32
+pub const PCAP_TSTAMP_ADAPTER: i32 = 3i32
+pub const PCAP_TSTAMP_ADAPTER_UNSYNCED: i32 = 4i32
+pub const PCAP_TSTAMP_HOST_HIPREC_UNSYNCED: i32 = 5i32
+
+pub const PCAP_IF_LOOPBACK: u32 = 0x0000_0001u32
+pub const PCAP_IF_UP: u32 = 0x0000_0002u32
+pub const PCAP_IF_RUNNING: u32 = 0x0000_0004u32
+pub const PCAP_IF_CONNECTION_STATUS_CONNECTED: u32 = 0x0000_0010u32
+
+pub const PCAP_SRC_FILE: i32 = 2i32
+pub const PCAP_SRC_IFLOCAL: i32 = 3i32
+pub const PCAP_SRC_IFREMOTE: i32 = 4i32
+pub const PCAP_OPENFLAG_PROMISCUOUS: i32 = 1i32
+
+pub const DLT_NULL: i32 = 0i32
+pub const DLT_EN10MB: i32 = 1i32
+pub const DLT_RAW: i32 = 12i32
+
+pub const WIN_AF_INET: u16 = 2u16
+pub const WIN_AF_INET6: u16 = 23u16
+
+pub const PCAP_MAGIC_MICRO: u32 = 0xA1B2_C3D4u32
+pub const PCAP_MAGIC_MICRO_SWAPPED: u32 = 0xD4C3_B2A1u32
+pub const PCAP_MAGIC_NANO: u32 = 0xA1B2_3C4Du32
+pub const PCAP_MAGIC_NANO_SWAPPED: u32 = 0x4D3C_B2A1u32
+
+priv const BPF_CLASS_MASK: u16 = 0x0007u16
+priv const BPF_LD: u16 = 0x0000u16
+priv const BPF_LDX: u16 = 0x0001u16
+priv const BPF_ST: u16 = 0x0002u16
+priv const BPF_STX: u16 = 0x0003u16
+priv const BPF_ALU: u16 = 0x0004u16
+priv const BPF_JMP: u16 = 0x0005u16
+priv const BPF_RET: u16 = 0x0006u16
+priv const BPF_MISC: u16 = 0x0007u16
+
+priv const BPF_SIZE_MASK: u16 = 0x0018u16
+priv const BPF_W: u16 = 0x0000u16
+priv const BPF_H: u16 = 0x0008u16
+priv const BPF_B: u16 = 0x0010u16
+
+priv const BPF_MODE_MASK: u16 = 0x00E0u16
+priv const BPF_IMM: u16 = 0x0000u16
+priv const BPF_ABS: u16 = 0x0020u16
+priv const BPF_IND: u16 = 0x0040u16
+priv const BPF_MEM: u16 = 0x0060u16
+priv const BPF_LEN: u16 = 0x0080u16
+priv const BPF_MSH: u16 = 0x00A0u16
+
+priv const BPF_OP_MASK: u16 = 0x00F0u16
+priv const BPF_ADD: u16 = 0x0000u16
+priv const BPF_SUB: u16 = 0x0010u16
+priv const BPF_MUL: u16 = 0x0020u16
+priv const BPF_DIV: u16 = 0x0030u16
+priv const BPF_OR: u16 = 0x0040u16
+priv const BPF_AND: u16 = 0x0050u16
+priv const BPF_LSH: u16 = 0x0060u16
+priv const BPF_RSH: u16 = 0x0070u16
+priv const BPF_NEG: u16 = 0x0080u16
+priv const BPF_MOD: u16 = 0x0090u16
+priv const BPF_XOR: u16 = 0x00A0u16
+
+priv const BPF_JA: u16 = 0x0000u16
+priv const BPF_JEQ: u16 = 0x0010u16
+priv const BPF_JGT: u16 = 0x0020u16
+priv const BPF_JGE: u16 = 0x0030u16
+priv const BPF_JSET: u16 = 0x0040u16
+
+priv const BPF_SRC_MASK: u16 = 0x0008u16
+priv const BPF_K: u16 = 0x0000u16
+priv const BPF_X: u16 = 0x0008u16
+
+priv const BPF_RVAL_MASK: u16 = 0x0018u16
+priv const BPF_A: u16 = 0x0010u16
+
+priv const BPF_MISCOP_MASK: u16 = 0x00F8u16
+priv const BPF_TAX: u16 = 0x0000u16
+priv const BPF_TXA: u16 = 0x0080u16
+
+priv const BPF_MEMWORDS: u64 = 16u64
+
+priv const DLT_TABLE: [(i32, str, str); 18] = [
+    (0i32, "NULL", "BSD loopback")
+    (1i32, "EN10MB", "Ethernet")
+    (2i32, "EN3MB", "3Mb Ethernet")
+    (3i32, "AX25", "AX.25")
+    (6i32, "IEEE802", "Token Ring")
+    (7i32, "ARCNET", "BSD ARCNET")
+    (8i32, "SLIP", "SLIP")
+    (9i32, "PPP", "PPP")
+    (10i32, "FDDI", "FDDI")
+    (12i32, "RAW", "Raw IP")
+    (101i32, "RAW", "Raw IP")
+    (105i32, "IEEE802_11", "802.11")
+    (108i32, "LOOP", "OpenBSD loopback")
+    (113i32, "LINUX_SLL", "Linux cooked v1")
+    (127i32, "IEEE802_11_RADIO", "802.11 plus radiotap header")
+    (228i32, "IPV4", "Raw IPv4")
+    (229i32, "IPV6", "Raw IPv6")
+    (276i32, "LINUX_SLL2", "Linux cooked v2")
+]
+
+priv const TSTAMP_TABLE: [(i32, str, str); 6] = [
+    (0i32, "host", "Host")
+    (1i32, "host_lowprec", "Host, low precision")
+    (2i32, "host_hiprec", "Host, high precision")
+    (3i32, "adapter", "Adapter")
+    (4i32, "adapter_unsynced", "Adapter, not synced with system time")
+    (5i32, "host_hiprec_unsynced", "Host, high precision, not synced with system time")
+]
+
+/// Allocate permanent `wpcap.dll` data globals (`pcap_version`, `eproto_db`)
+/// and per-state scratch buffers inside `heap`.
+pub fn init_pcap_static_slab(
+    mut heap: win32_rt_base.GuestHeap,
+) -> Option<(u64, u64, u64, u64, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ver_va) = alloc_heap_cstr(mut heap, PCAP_VERSION_TEXT) else { return .None }
+    let .Ok(ep_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, PCAP_EPROTO_DB_SIZE)) else { return .None }
+    let names: [(str, u16); 6] = [
+        ("ip", 0x0800u16)
+        ("arp", 0x0806u16)
+        ("rarp", 0x8035u16)
+        ("ip6", 0x86DDu16)
+        ("vlan", 0x8100u16)
+        ("mpls", 0x8847u16)
+    ]
+    for i in 0u64..6u64 {
+        let .Some(s_va) = alloc_heap_cstr(mut heap, names[i].0) else { return .None }
+        wr_u64(ep_va + i * 16u64, s_va)
+        wr_u16(ep_va + i * 16u64 + 8u64, names[i].1)
+    }
+    let .Ok(img_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 128u64)) else { return .None }
+    let .Ok(st_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 64u64)) else { return .None }
+    let .Ok(dlt_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 64u64)) else { return .None }
+    let .Ok(eth_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 6u64)) else { return .None }
+    .Some((ver_va, ep_va, img_va, st_va, dlt_va, eth_va))
+}
+
+// ---------------------------------------------------------------------------
+// Classic cBPF validator & virtual machine
+// ---------------------------------------------------------------------------
+
+priv fn mk_insn(code: u16, jt: u8, jf: u8, k: u32) -> BpfInsn {
+    BpfInsn { code, jt, jf, k }
+}
+
+pub fn validate_bpf_program(insns: [BpfInsn]) -> bool {
+    let len = insns.len()
+    if len == 0u64 || len > 4096u64 { return false }
+    for i in 0u64..len {
+        let ins = insns[i]
+        let code = ins.code
+        let class = code & BPF_CLASS_MASK
+        match class {
+            BPF_LD => {
+                let mode = code & BPF_MODE_MASK
+                let size = code & BPF_SIZE_MASK
+                match mode {
+                    BPF_IMM | BPF_LEN => { if size != BPF_W { return false } }
+                    BPF_MEM => { if size != BPF_W || ins.k.to_u64() >= BPF_MEMWORDS { return false } }
+                    BPF_ABS | BPF_IND => { if size != BPF_W && size != BPF_H && size != BPF_B { return false } }
+                    _ => return false
+                }
+            }
+            BPF_LDX => {
+                let mode = code & BPF_MODE_MASK
+                let size = code & BPF_SIZE_MASK
+                match mode {
+                    BPF_IMM | BPF_LEN => { if size != BPF_W { return false } }
+                    BPF_MEM => { if size != BPF_W || ins.k.to_u64() >= BPF_MEMWORDS { return false } }
+                    BPF_MSH => { if size != BPF_B { return false } }
+                    _ => return false
+                }
+            }
+            BPF_ST | BPF_STX => {
+                if (code & (0xFFFFu16 ^ BPF_CLASS_MASK)) != 0u16 || ins.k.to_u64() >= BPF_MEMWORDS {
+                    return false
+                }
+            }
+            BPF_ALU => {
+                let op = code & BPF_OP_MASK
+                let src = code & BPF_SRC_MASK
+                match op {
+                    BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_LSH | BPF_RSH | BPF_XOR => {}
+                    BPF_DIV | BPF_MOD => { if src == BPF_K && ins.k == 0u32 { return false } }
+                    BPF_NEG => { if src != BPF_K { return false } }
+                    _ => return false
+                }
+            }
+            BPF_JMP => {
+                let op = code & BPF_OP_MASK
+                let from = i + 1u64
+                match op {
+                    BPF_JA => {
+                        let .Some(t) = checked_add64(from, ins.k.to_u64()) else { return false }
+                        if t >= len { return false }
+                    }
+                    BPF_JEQ | BPF_JGT | BPF_JGE | BPF_JSET => {
+                        if from + ins.jt.to_u64() >= len || from + ins.jf.to_u64() >= len { return false }
+                    }
+                    _ => return false
+                }
+            }
+            BPF_RET => {
+                let rval = code & BPF_RVAL_MASK
+                if rval != BPF_K && rval != BPF_A && rval != BPF_X { return false }
+            }
+            BPF_MISC => {
+                let mop = code & BPF_MISCOP_MASK
+                if mop != BPF_TAX && mop != BPF_TXA { return false }
+            }
+            _ => return false
+        }
+    }
+    (insns[len - 1u64].code & BPF_CLASS_MASK) == BPF_RET
+}
+
+pub fn run_bpf_program(insns: [BpfInsn], pkt: [u8], wirelen: u32) -> u32 {
+    if insns.is_empty() { return std.u32.MAX }
+    let buflen = pkt.len()
+    let acc = 0u32
+    let idx_reg = 0u32
+    let mem = [0u32; 16]
+    let pc = 0u64
+    while pc < insns.len() {
+        let ins = insns[pc]
+        pc += 1u64
+        match ins.code & BPF_CLASS_MASK {
+            BPF_LD => {
+                let mode = ins.code & BPF_MODE_MASK
+                let size = ins.code & BPF_SIZE_MASK
+                match mode {
+                    BPF_IMM => { acc = ins.k }
+                    BPF_LEN => { acc = wirelen }
+                    BPF_MEM => {
+                        let mi = ins.k.to_u64()
+                        if mi >= BPF_MEMWORDS { return 0u32 }
+                        acc = mem[mi]
+                    }
+                    BPF_ABS | BPF_IND => {
+                        let off = if mode == BPF_ABS {
+                            ins.k.to_u64()
+                        } else {
+                            let .Some(o) = checked_add64(idx_reg.to_u64(), ins.k.to_u64()) else { return 0u32 }
+                            o
+                        }
+                        if size == BPF_W {
+                            let .Some(e) = checked_add64(off, 4u64) else { return 0u32 }
+                            if e > buflen { return 0u32 }
+                            acc = bytes_to_u32_be(pkt, off)
+                        } else if size == BPF_H {
+                            let .Some(e) = checked_add64(off, 2u64) else { return 0u32 }
+                            if e > buflen { return 0u32 }
+                            acc = bytes_to_u16_be(pkt, off).to_u32()
+                        } else if size == BPF_B {
+                            if off >= buflen { return 0u32 }
+                            acc = pkt[off].to_u32()
+                        } else {
+                            return 0u32
+                        }
+                    }
+                    _ => return 0u32
+                }
+            }
+            BPF_LDX => {
+                let mode = ins.code & BPF_MODE_MASK
+                match mode {
+                    BPF_IMM => { idx_reg = ins.k }
+                    BPF_LEN => { idx_reg = wirelen }
+                    BPF_MEM => {
+                        let mi = ins.k.to_u64()
+                        if mi >= BPF_MEMWORDS { return 0u32 }
+                        idx_reg = mem[mi]
+                    }
+                    BPF_MSH => {
+                        let off = ins.k.to_u64()
+                        if off >= buflen { return 0u32 }
+                        idx_reg = (pkt[off] & 0x0Fu8).to_u32() << 2u32
+                    }
+                    _ => return 0u32
+                }
+            }
+            BPF_ST => {
+                let mi = ins.k.to_u64()
+                if mi >= BPF_MEMWORDS { return 0u32 }
+                mem[mi] = acc
+            }
+            BPF_STX => {
+                let mi = ins.k.to_u64()
+                if mi >= BPF_MEMWORDS { return 0u32 }
+                mem[mi] = idx_reg
+            }
+            BPF_ALU => {
+                let op = ins.code & BPF_OP_MASK
+                let rhs = if (ins.code & BPF_SRC_MASK) == BPF_X { idx_reg } else { ins.k }
+                match op {
+                    BPF_ADD => { acc = wrap_add32(acc, rhs) }
+                    BPF_SUB => { acc = wrap_sub32(acc, rhs) }
+                    BPF_MUL => { acc = wrap_mul32(acc, rhs) }
+                    BPF_DIV => { if rhs == 0u32 { return 0u32 }; acc = acc / rhs }
+                    BPF_MOD => { if rhs == 0u32 { return 0u32 }; acc = acc % rhs }
+                    BPF_OR => { acc = acc | rhs }
+                    BPF_AND => { acc = acc & rhs }
+                    BPF_XOR => { acc = acc ^ rhs }
+                    BPF_LSH => { acc = shl32_checked(acc, rhs) }
+                    BPF_RSH => { acc = shr32_checked(acc, rhs) }
+                    BPF_NEG => { acc = wrap_neg32(acc) }
+                    _ => return 0u32
+                }
+            }
+            BPF_JMP => {
+                let op = ins.code & BPF_OP_MASK
+                if op == BPF_JA {
+                    let .Some(next) = checked_add64(pc, ins.k.to_u64()) else { return 0u32 }
+                    if next >= insns.len() { return 0u32 }
+                    pc = next
+                    continue
+                }
+                let rhs = if (ins.code & BPF_SRC_MASK) == BPF_X { idx_reg } else { ins.k }
+                let cond = match op {
+                    BPF_JEQ => acc == rhs
+                    BPF_JGT => acc > rhs
+                    BPF_JGE => acc >= rhs
+                    BPF_JSET => (acc & rhs) != 0u32
+                    _ => return 0u32
+                }
+                let delta = if cond { ins.jt.to_u64() } else { ins.jf.to_u64() }
+                let .Some(next) = checked_add64(pc, delta) else { return 0u32 }
+                if next >= insns.len() { return 0u32 }
+                pc = next
+            }
+            BPF_RET => {
+                return match ins.code & BPF_RVAL_MASK {
+                    BPF_K => ins.k
+                    BPF_A => acc
+                    BPF_X => idx_reg
+                    _ => 0u32
+                }
+            }
+            BPF_MISC => {
+                match ins.code & BPF_MISCOP_MASK {
+                    BPF_TAX => { idx_reg = acc }
+                    BPF_TXA => { acc = idx_reg }
+                    _ => return 0u32
+                }
+            }
+            _ => return 0u32
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Fallback BPF compiler
+// ---------------------------------------------------------------------------
+
+priv fn parse_ipv4_be(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let .Some(a) = parse_u8_dec(parts[0u64]) else { return .None }
+    let .Some(b) = parse_u8_dec(parts[1u64]) else { return .None }
+    let .Some(c) = parse_u8_dec(parts[2u64]) else { return .None }
+    let .Some(d) = parse_u8_dec(parts[3u64]) else { return .None }
+    .Some((a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32())
+}
+
+priv fn build_port_filter(
+    is_eth: bool,
+    proto: Option<u32>,
+    src_only: Option<bool>,
+    port: u16,
+    ret_true: u32,
+    ret_false: u32,
+) -> Vec<BpfInsn> {
+    let ip_off = if is_eth { 14u32 } else { 0u32 }
+    let body: Vec<BpfInsn> = []
+    body.push(mk_insn(BPF_LDX | BPF_B | BPF_MSH, 0u8, 0u8, ip_off))
+    match src_only {
+        .Some(true) => {
+            body.push(mk_insn(BPF_LD | BPF_H | BPF_IND, 0u8, 0u8, ip_off))
+            body.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, port.to_u32()))
+        }
+        .Some(false) => {
+            body.push(mk_insn(BPF_LD | BPF_H | BPF_IND, 0u8, 0u8, ip_off + 2u32))
+            body.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, port.to_u32()))
+        }
+        .None => {
+            body.push(mk_insn(BPF_LD | BPF_H | BPF_IND, 0u8, 0u8, ip_off))
+            body.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 2u8, 0u8, port.to_u32()))
+            body.push(mk_insn(BPF_LD | BPF_H | BPF_IND, 0u8, 0u8, ip_off + 2u32))
+            body.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, port.to_u32()))
+        }
+    }
+    body.push(mk_insn(BPF_RET | BPF_K, 0u8, 0u8, ret_true))
+    body.push(mk_insn(BPF_RET | BPF_K, 0u8, 0u8, ret_false))
+
+    let proto_checks: Vec<u32> = match proto {
+        .Some(p) => [p]
+        .None => [6u32, 17u32]
+    }
+    let total_prefix = (if is_eth { 2u64 } else { 0u64 }) + (1u64 + proto_checks.len()) + 2u64
+    let fail_pc = total_prefix + body.len() - 1u64
+    let out: Vec<BpfInsn> = []
+    if is_eth {
+        out.push(mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, 12u32))
+        let jf = low_u8(fail_pc - (out.len() + 1u64))
+        out.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, jf, 0x0800u32))
+    }
+    out.push(mk_insn(BPF_LD | BPF_B | BPF_ABS, 0u8, 0u8, ip_off + 9u32))
+    let frag_pc = out.len() + proto_checks.len()
+    for i in 0u64..proto_checks.len() {
+        let cur_next = out.len() + 1u64
+        let jt = low_u8(frag_pc - cur_next)
+        let jf = if i + 1u64 == proto_checks.len() { low_u8(fail_pc - cur_next) } else { 0u8 }
+        out.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, jt, jf, proto_checks[i]))
+    }
+    out.push(mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, ip_off + 6u32))
+    let jf_frag = low_u8(fail_pc - (out.len() + 1u64))
+    out.push(mk_insn(BPF_JMP | BPF_JSET | BPF_K, jf_frag, 0u8, 0x1FFFu32))
+    for i in 0u64..body.len() { out.push(body[i]) }
+    out
+}
+
+pub enum CompileRes {
+    Ok(Vec<BpfInsn>)
+    Err(str)
+}
+
+priv fn compile_bpf_fallback(linktype: i32, snaplen: u32, expr: str) -> CompileRes {
+    let trimmed = expr.trim()
+    let cap = if snaplen == 0u32 { 0x0004_0000u32 } else { snaplen }
+    if trimmed.is_empty() {
+        return .Ok([mk_insn(BPF_RET | BPF_K, 0u8, 0u8, cap)])
+    }
+    let negate = false
+    let body = trimmed.clone()
+    if strip_prefix_str(trimmed, "not ") is .Some(r) {
+        negate = true; body = r.trim()
+    } else if strip_prefix_str(trimmed, "!") is .Some(r) {
+        negate = true; body = r.trim()
+    }
+    let rt = if negate { 0u32 } else { cap }
+    let rf = if negate { cap } else { 0u32 }
+    let is_eth = linktype == DLT_EN10MB
+    let toks = split_whitespace_lower(body)
+    let n = toks.len()
+    if n == 1u64 {
+        let t = toks[0u64]
+        if t == "ip" || t == "ip6" {
+            let etype = if t == "ip" { 0x0800u32 } else { 0x86DDu32 }
+            let ver = if t == "ip" { 4u32 } else { 6u32 }
+            return .Ok(if is_eth {
+                [
+                    mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, 12u32)
+                    mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, etype)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf)
+                ]
+            } else {
+                [
+                    mk_insn(BPF_LD | BPF_B | BPF_ABS, 0u8, 0u8, 0u32)
+                    mk_insn(BPF_ALU | BPF_RSH | BPF_K, 0u8, 0u8, 4u32)
+                    mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, ver)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf)
+                ]
+            })
+        }
+        if t == "arp" && is_eth {
+            return .Ok([
+                mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, 12u32)
+                mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, 0x0806u32)
+                mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt)
+                mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf)
+            ])
+        }
+        if t == "tcp" || t == "udp" || t == "icmp" {
+            let proto = if t == "tcp" { 6u32 } else if t == "udp" { 17u32 } else { 1u32 }
+            return .Ok(if is_eth {
+                [
+                    mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, 12u32)
+                    mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 3u8, 0x0800u32)
+                    mk_insn(BPF_LD | BPF_B | BPF_ABS, 0u8, 0u8, 23u32)
+                    mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, proto)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf)
+                ]
+            } else {
+                [
+                    mk_insn(BPF_LD | BPF_B | BPF_ABS, 0u8, 0u8, 9u32)
+                    mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, proto)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt)
+                    mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf)
+                ]
+            })
+        }
+    } else if n == 2u64 && toks[0u64] == "port" {
+        let .Some(port) = parse_u16_dec(toks[1u64]) else { return .Err("invalid port '${toks[1u64]}'") }
+        return .Ok(build_port_filter(is_eth, .None, .None, port, rt, rf))
+    } else if n == 2u64 && toks[0u64] == "host" {
+        let .Some(ip) = parse_ipv4_be(toks[1u64]) else { return .Err("invalid IPv4 address '${toks[1u64]}'") }
+        let ip_off = if is_eth { 14u32 } else { 0u32 }
+        let v: Vec<BpfInsn> = []
+        if is_eth {
+            v.push(mk_insn(BPF_LD | BPF_H | BPF_ABS, 0u8, 0u8, 12u32))
+            v.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 5u8, 0x0800u32))
+        }
+        v.push(mk_insn(BPF_LD | BPF_W | BPF_ABS, 0u8, 0u8, ip_off + 12u32))
+        v.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 2u8, 0u8, ip))
+        v.push(mk_insn(BPF_LD | BPF_W | BPF_ABS, 0u8, 0u8, ip_off + 16u32))
+        v.push(mk_insn(BPF_JMP | BPF_JEQ | BPF_K, 0u8, 1u8, ip))
+        v.push(mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rt))
+        v.push(mk_insn(BPF_RET | BPF_K, 0u8, 0u8, rf))
+        return .Ok(move v)
+    } else if n == 3u64 && toks[1u64] == "port" {
+        let .Some(port) = parse_u16_dec(toks[2u64]) else { return .Err("invalid port '${toks[2u64]}'") }
+        if toks[0u64] == "tcp" || toks[0u64] == "udp" {
+            let p = if toks[0u64] == "tcp" { 6u32 } else { 17u32 }
+            return .Ok(build_port_filter(is_eth, .Some(p), .None, port, rt, rf))
+        }
+        if toks[0u64] == "src" || toks[0u64] == "dst" {
+            return .Ok(build_port_filter(is_eth, .None, .Some(toks[0u64] == "src"), port, rt, rf))
+        }
+    } else if n == 4u64 && (toks[0u64] == "tcp" || toks[0u64] == "udp")
+        && (toks[1u64] == "src" || toks[1u64] == "dst") && toks[2u64] == "port"
+    {
+        let .Some(port) = parse_u16_dec(toks[3u64]) else { return .Err("invalid port '${toks[3u64]}'") }
+        let p = if toks[0u64] == "tcp" { 6u32 } else { 17u32 }
+        return .Ok(build_port_filter(is_eth, .Some(p), .Some(toks[1u64] == "src"), port, rt, rf))
+    }
+    .Err("syntax error in filter expression: $expr")
+}
+
+pub fn compile_filter_expr(
+    linktype: i32,
+    snaplen: i32,
+    expr: str,
+    optimize: i32,
+    netmask: u32,
+) -> CompileRes needs { NetRas3Host } {
+    match NetRas3Host.pcap_compile_bpf(linktype, snaplen, expr, optimize, netmask) {
+        .Compiled(insns) => .Ok(move insns)
+        .SyntaxError(_) | .Unavailable => {
+            let snap = if snaplen > 0i32 { snaplen.cast_unsigned() } else { 0u32 }
+            compile_bpf_fallback(linktype, snap, expr)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported bpf_* & lookup table functions
+// ---------------------------------------------------------------------------
+
+pub fn rd_bpf_insn(addr: u64) -> BpfInsn needs { port_guest_mem.GuestMemSys } {
+    BpfInsn {
+        code: rd_u16(addr)
+        jt: rd_u8(addr + 2u64)
+        jf: rd_u8(addr + 3u64)
+        k: rd_u32(addr + 4u64)
+    }
+}
+
+pub fn wr_bpf_insn(addr: u64, ins: BpfInsn) needs { port_guest_mem.GuestMemSys } {
+    wr_u16(addr, ins.code)
+    wr_u8(addr + 2u64, ins.jt)
+    wr_u8(addr + 3u64, ins.jf)
+    wr_u32(addr + 4u64, ins.k)
+}
+
+pub fn bpf_validate(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let f_va = a.rcx
+    let len = low_u32(a.rdx).cast_signed()
+    if f_va == 0u64 || len <= 0i32 || len > 4096i32 { return 0u64 }
+    let n = len.cast_unsigned().to_u64()
+    if !accessible_units(f_va, n, 8u64, false) { return 0u64 }
+    let insns: Vec<BpfInsn> = Vec.with_capacity(n)
+    for i in 0u64..n { insns.push(rd_bpf_insn(f_va + i * 8u64)) }
+    if validate_bpf_program(insns.view_of()) { 1u64 } else { 0u64 }
+}
+
+pub fn bpf_filter_impl(
+    pc_va: u64,
+    p_va: u64,
+    wirelen: u32,
+    buflen: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if pc_va == 0u64 { return std.u32.MAX }
+    let insns: Vec<BpfInsn> = []
+    let max_insns = 4096u64
+    let farthest = 0u64
+    for i in 0u64..max_insns {
+        let .Some(addr) = checked_add64(pc_va, i * 8u64) else { break }
+        if !accessible_bytes(addr, 8u64, false) { break }
+        let cur = rd_bpf_insn(addr)
+        let class = cur.code & BPF_CLASS_MASK
+        if class == BPF_JMP {
+            let op = cur.code & BPF_OP_MASK
+            if op == BPF_JA {
+                let t = std.u64.saturating_add(i + 1u64, cur.k.to_u64())
+                if t > farthest && t < max_insns { farthest = t }
+            } else {
+                let tt = i + 1u64 + cur.jt.to_u64()
+                let ft = i + 1u64 + cur.jf.to_u64()
+                if tt > farthest && tt < max_insns { farthest = tt }
+                if ft > farthest && ft < max_insns { farthest = ft }
+            }
+        }
+        insns.push(cur)
+        if class == BPF_RET && i >= farthest { break }
+    }
+    let pkt: Vec<u8> = if p_va == 0u64 || buflen == 0u32 || !accessible_bytes(p_va, buflen.to_u64(), false) {
+        []
+    } else {
+        rd_bytes(p_va, buflen.to_u64())
+    }
+    run_bpf_program(insns.view_of(), pkt.view_of(), wirelen)
+}
+
+pub fn bpf_image(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(a.rcx, 8u64, false) { return cached_cstr(mut st, "(null)") }
+    let ins = rd_bpf_insn(a.rcx)
+    let n = low_u32(a.rdx).cast_signed()
+    let text = "(${format_dec3_i32(n)}) 0x${format_hex_u64(ins.code.to_u64(), 4u64, false)} jt=${ins.jt} jf=${ins.jf} k=0x${format_hex_u64(ins.k.to_u64(), 8u64, false)}"
+    write_cstr_trunc(st.pcap_bpf_img_va, 128u64, text)
+    st.pcap_bpf_img_va
+}
+
+pub fn pcap_datalink_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(s) = read_cstr_opt(a.rcx, 256u64) else { return ret_i32(PCAP_ERROR) }
+    let upper = ascii_upper(s)
+    let stripped = strip_prefix_str(upper, "DLT_") ?? upper
+    for i in 0u64..18u64 {
+        if std.text.eq_ignore_ascii_case(DLT_TABLE[i].1, stripped) {
+            return ret_i32(DLT_TABLE[i].0)
+        }
+    }
+    ret_i32(PCAP_ERROR)
+}
+
+pub fn pcap_datalink_val_to_name(mut st: Win32T3NetRas3State, dlt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..18u64 {
+        if DLT_TABLE[i].0 == dlt { return cached_cstr(mut st, DLT_TABLE[i].1) }
+    }
+    0u64
+}
+
+pub fn pcap_datalink_val_to_description(mut st: Win32T3NetRas3State, dlt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..18u64 {
+        if DLT_TABLE[i].0 == dlt { return cached_cstr(mut st, DLT_TABLE[i].2) }
+    }
+    0u64
+}
+
+pub fn pcap_datalink_val_to_description_or_dlt(
+    mut st: Win32T3NetRas3State,
+    dlt: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let p = pcap_datalink_val_to_description(mut st, dlt)
+    if p != 0u64 { return p }
+    write_cstr_trunc(st.pcap_dlt_desc_va, 64u64, "DLT $dlt")
+    st.pcap_dlt_desc_va
+}
+
+pub fn pcap_tstamp_type_name_to_val(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(s) = read_cstr_opt(a.rcx, 256u64) else { return ret_i32(PCAP_ERROR) }
+    for i in 0u64..6u64 {
+        if std.text.eq_ignore_ascii_case(TSTAMP_TABLE[i].1, s) {
+            return ret_i32(TSTAMP_TABLE[i].0)
+        }
+    }
+    ret_i32(PCAP_ERROR)
+}
+
+pub fn pcap_tstamp_type_val_to_name(mut st: Win32T3NetRas3State, tt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..6u64 {
+        if TSTAMP_TABLE[i].0 == tt { return cached_cstr(mut st, TSTAMP_TABLE[i].1) }
+    }
+    0u64
+}
+
+pub fn pcap_tstamp_type_val_to_description(mut st: Win32T3NetRas3State, tt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..6u64 {
+        if TSTAMP_TABLE[i].0 == tt { return cached_cstr(mut st, TSTAMP_TABLE[i].2) }
+    }
+    0u64
+}
+
+pub fn pcap_statustostr(
+    mut st: Win32T3NetRas3State,
+    status: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let msg: Option<str> = .Some(match status {
+        0i32 => "Success"
+        PCAP_WARNING => "Generic warning"
+        PCAP_WARNING_PROMISC_NOTSUP => "That device doesn't support promiscuous mode"
+        PCAP_WARNING_TSTAMP_TYPE_NOTSUP => "That type of time stamp is not supported by that device"
+        PCAP_ERROR => "Generic error"
+        PCAP_ERROR_BREAK => "Loop terminated by pcap_breakloop"
+        PCAP_ERROR_NOT_ACTIVATED => "The pcap_t has not been activated"
+        PCAP_ERROR_ACTIVATED => "The setting can't be changed after the pcap_t is activated"
+        PCAP_ERROR_NO_SUCH_DEVICE => "No such device exists"
+        PCAP_ERROR_RFMON_NOTSUP => "That device doesn't support monitor mode"
+        PCAP_ERROR_NOT_RFMON => "That operation is supported only in monitor mode"
+        PCAP_ERROR_PERM_DENIED => "You don't have permission to capture on that device"
+        PCAP_ERROR_IFACE_NOT_UP => "That device is not up"
+        PCAP_ERROR_CANTSET_TSTAMP_TYPE => "This device doesn't support setting the time stamp type"
+        PCAP_ERROR_PROMISC_PERM_DENIED => "You don't have permission to capture in promiscuous mode on that device"
+        PCAP_ERROR_TSTAMP_PRECISION_NOTSUP => "The requested time stamp precision is not supported"
+        _ => {
+            write_cstr_trunc(st.pcap_status_buf_va, 64u64, "Unknown error: $status")
+            return st.pcap_status_buf_va
+        }
+    })
+    cached_cstr(mut st, msg ?? "")
+}
+
+pub fn pcap_strerror(
+    mut st: Win32T3NetRas3State,
+    err: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let msg = match err {
+        0i32 => "Undefined error: 0"
+        1i32 => "Operation not permitted"
+        2i32 => "No such file or directory"
+        4i32 => "Interrupted system call"
+        5i32 => "Input/output error"
+        9i32 => "Bad file descriptor"
+        11i32 => "Resource temporarily unavailable"
+        12i32 => "Cannot allocate memory"
+        13i32 => "Permission denied"
+        14i32 => "Bad address"
+        16i32 => "Resource busy"
+        17i32 => "File exists"
+        19i32 => "Operation not supported by device"
+        20i32 => "Not a directory"
+        21i32 => "Is a directory"
+        22i32 => "Invalid argument"
+        24i32 => "Too many open files"
+        28i32 => "No space left on device"
+        32i32 => "Broken pipe"
+        35i32 => "Resource temporarily unavailable"
+        _ => {
+            write_cstr_trunc(st.pcap_status_buf_va, 64u64, "Unknown error: $err")
+            return st.pcap_status_buf_va
+        }
+    }
+    cached_cstr(mut st, msg)
+}

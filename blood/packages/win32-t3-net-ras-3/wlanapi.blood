@@ -1,0 +1,917 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wlanapi.rs and wlanapi/{config,interfaces,psd}.rs
+// (Wine 12.0-rc2 dlls/wlanapi/; Copyright 2010 Ričardas Barkauskas and the Wine project authors).
+
+/// `wlanapi.dll` (`39` exports, slots `72..111`): Native Wi-Fi handle lifecycle,
+/// memory allocation, interface enumeration, notifications, auto-config/filter/security
+/// settings (SDDL delegated to `NetRas3Host.wlan_eval_sddl`), adapter/profile queries,
+/// PSD IE encoding/extraction (HMAC-SHA256 delegated to `NetRas3Host.hmac_sha256_empty_key`),
+/// and reason code formatting.
+///
+/// ABI note: `WlanSetProfileEapUserData` takes 16-byte `EAP_METHOD_TYPE` by value,
+/// which Win64 passes as an indirect pointer in `r9` (slot 3).
+namespace win32_t3_net_ras_3
+
+priv const MAX_WLAN_HANDLES: u64 = 64u64
+priv const WLAN_IFACE_INFO_SIZE: u64 = 532u64 // 16 GUID + 256*2 WCHAR + 4 state
+priv const WLAN_OBJECTS: u64 = 17u64
+priv const WLAN_READ: u32 = 0x0002_0001u32
+priv const WLAN_WRITE: u32 = 0x0007_0023u32
+priv const WLAN_QUERY_ONLY: u32 = 0u32
+priv const WLAN_SET_BY_USER: u32 = 2u32
+priv const WLAN_USER_POLICY: str = "D:(A;;0x70023;;;SY)(A;;0x70023;;;BA)(A;;0x70023;;;AU)"
+priv const WLAN_ADMIN_POLICY: str = "D:(A;;0x70023;;;SY)(A;;0x70023;;;BA)(A;;0x20001;;;AU)"
+priv const PSD_MAX_ENTRIES: u64 = 5u64
+priv const PSD_MAX_DATA_SIZE: u64 = 240u64
+
+// ---------------------------------------------------------------------------
+// Memory allocation & handle lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn wlan_allocate_memory(
+    mut st: Win32T3NetRas3State,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if size == 0u32 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let p = host_alloc_or_local(mut st, size.to_u64(), false)
+    if p == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    p
+}
+
+pub fn wlan_free_memory(
+    mut st: Win32T3NetRas3State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    host_free_or_local(mut st, ptr)
+}
+
+priv fn wlan_alloc_checked(
+    mut st: Win32T3NetRas3State,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if size == 0u64 || size > std.u32.MAX.to_u64() { return .None }
+    let p = wlan_allocate_memory(mut st, low_u32(size))
+    if p == 0u64 { .None } else { .Some(p) }
+}
+
+priv fn wlan_validate(st: Win32T3NetRas3State, handle: u64, reserved: u64) -> u32 {
+    if handle == 0u64 || reserved != 0u64 { return ERROR_INVALID_PARAMETER }
+    if !st.wlan_clients.contains(handle) { return ERROR_INVALID_HANDLE }
+    ERROR_SUCCESS
+}
+
+pub fn wlan_open_handle(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let ver = low_u32(a.rcx)
+    let reserved = a.rdx
+    let neg_va = a.r8
+    let h_va = a.r9
+    if reserved != 0u64 || !accessible_bytes(neg_va, 4u64, true) || !accessible_bytes(h_va, 8u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if ver != 1u32 && ver != 2u32 { return ret_u32(ERROR_NOT_SUPPORTED) }
+    if st.wlan_clients.len() >= MAX_WLAN_HANDLES {
+        return ret_u32(ERROR_REMOTE_SESSION_LIMIT_EXCEEDED)
+    }
+    let h = st.next_wlan_id.to_u64()
+    st.next_wlan_id = wrap_add32(st.next_wlan_id, 1u32)
+    while h == 0u64 || st.wlan_clients.contains(h) {
+        h = st.next_wlan_id.to_u64()
+        st.next_wlan_id = wrap_add32(st.next_wlan_id, 1u32)
+    }
+    st.wlan_clients.insert(
+        h,
+        WlanClientData {
+            cli_version: ver
+            psd: Map.new()
+            notif_source: 0u32
+            ignore_dup: 0i32
+            callback: 0u64
+            context: 0u64
+        },
+    )
+    wr_u32(neg_va, ver)
+    wr_u64(h_va, h)
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_close_handle(mut st: Win32T3NetRas3State, a: Win64Args) -> u64 {
+    if a.rcx == 0u64 || a.rdx != 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
+    if st.wlan_clients.remove(a.rcx).is_some() {
+        ret_u32(ERROR_SUCCESS)
+    } else {
+        ret_u32(ERROR_INVALID_HANDLE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interface enumeration, notifications, queries & hosted network
+// ---------------------------------------------------------------------------
+
+pub fn wlan_enum_interfaces(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if a.rcx == 0u64 || a.rdx != 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(a.rcx) { return ret_u32(ERROR_INVALID_HANDLE) }
+    let items: Vec<WlanIfaceDesc> = NetRas3Host.wlan_enum_interfaces() ?? []
+    let slots = if items.is_empty() { 1u64 } else { items.len() }
+    let .Some(body) = checked_mul64(slots, WLAN_IFACE_INFO_SIZE) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(total) = checked_add64(8u64, body) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(mem) = wlan_alloc_checked(mut st, total) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_zero(mem, total)
+    wr_u32(mem, low_u32(items.len()))
+    for i in 0u64..items.len() {
+        let base = mem + 8u64 + i * WLAN_IFACE_INFO_SIZE
+        wr_guid(base, items[i].guid)
+        write_wide_trunc(base + 16u64, 256u64, items[i].description)
+        wr_u32(base + 528u64, items[i].state)
+    }
+    wr_u64(a.r8, mem)
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_register_notification(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let h = a.rcx
+    let notif_src = low_u32(a.rdx)
+    let ignore_dup = low_u32(a.r8).cast_signed()
+    let cb = a.r9
+    let ctx = a.arg(4u64)
+    let reserved = a.arg(5u64)
+    let prev_va = a.arg(6u64)
+    if h == 0u64 || reserved != 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
+    if notif_src != 0u32 && cb == 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let .Some(c) = st.wlan_clients.remove(h) else { return ret_u32(ERROR_INVALID_HANDLE) }
+    let prev = c.notif_source
+    c.notif_source = notif_src
+    c.ignore_dup = ignore_dup
+    c.callback = if notif_src == 0u32 { 0u64 } else { cb }
+    c.context = if notif_src == 0u32 { 0u64 } else { ctx }
+    st.wlan_clients.insert(h, move c)
+    if accessible_bytes(prev_va, 4u64, true) { wr_u32(prev_va, prev) }
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_query_interface(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let reserved = a.r9
+    let size_va = a.arg(4u64)
+    let data_va = a.arg(5u64)
+    if a.rcx == 0u64 || a.rdx == 0u64 || reserved != 0u64
+        || !accessible_bytes(size_va, 4u64, true) || !accessible_bytes(data_va, 8u64, true)
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(a.rcx) { return ret_u32(ERROR_INVALID_HANDLE) }
+    wr_u32(size_va, 0u32)
+    wr_u64(data_va, 0u64)
+    ret_u32(ERROR_NOT_FOUND)
+}
+
+pub fn wlan_query_list_not_found(
+    st: Win32T3NetRas3State,
+    h: u64,
+    guid_va: u64,
+    reserved: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if h == 0u64 || guid_va == 0u64 || reserved != 0u64 || !accessible_bytes(out_va, 8u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(h) { return ret_u32(ERROR_INVALID_HANDLE) }
+    wr_u64(out_va, 0u64)
+    ret_u32(ERROR_NOT_FOUND)
+}
+
+pub fn wlan_get_profile(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let xml_va = a.arg(4u64)
+    if a.rcx == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 != 0u64
+        || !accessible_bytes(xml_va, 8u64, true)
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(a.rcx) { return ret_u32(ERROR_INVALID_HANDLE) }
+    wr_u64(xml_va, 0u64)
+    ret_u32(ERROR_NOT_FOUND)
+}
+
+pub fn wlan_simple_not_found(st: Win32T3NetRas3State, h: u64, guid_va: u64, extra_req: bool, extra: u64, reserved: u64) -> u64 {
+    if h == 0u64 || guid_va == 0u64 || (extra_req && extra == 0u64) || reserved != 0u64 {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(h) { return ret_u32(ERROR_INVALID_HANDLE) }
+    ret_u32(ERROR_NOT_FOUND)
+}
+
+pub fn wlan_hosted_query_prop_or_key(
+    st: Win32T3NetRas3State,
+    h: u64,
+    p1: u64,
+    p2: u64,
+    reserved: u64,
+) -> u64 {
+    if h == 0u64 || reserved != 0u64 || p1 == 0u64 || p2 == 0u64 {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(h) { return ret_u32(ERROR_INVALID_HANDLE) }
+    ret_u32(ERROR_NOT_SUPPORTED)
+}
+
+pub fn wlan_hosted_query_status(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if a.rcx == 0u64 || a.r8 != 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(a.rcx) { return ret_u32(ERROR_INVALID_HANDLE) }
+    wr_u64(a.rdx, 0u64)
+    ret_u32(ERROR_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// Auto-config, filter lists & security settings (config.rs)
+// ---------------------------------------------------------------------------
+
+priv fn wlan_policy_text(st: Win32T3NetRas3State, obj: u64) -> str {
+    let custom = st.wlan_cfg.policies[obj]
+    if !custom.is_empty() { return custom.clone() }
+    if obj == 0u64 || obj == 1u64 || obj == 5u64 { WLAN_USER_POLICY } else { WLAN_ADMIN_POLICY }
+}
+
+priv fn wlan_sddl_syntax_ok(text: str) -> bool {
+    text.starts_with("D:") && !text.contains("S:") && !text.contains("G:") && !text.contains("O:")
+}
+
+@derive(Copy)
+priv enum PolicyEval {
+    Granted(u32)
+    Err(u32)
+}
+
+priv fn wlan_eval_policy(st: Win32T3NetRas3State, obj: u64) -> PolicyEval needs { NetRas3Host } {
+    if obj >= WLAN_OBJECTS { return .Err(ERROR_INVALID_PARAMETER) }
+    let text = wlan_policy_text(st, obj)
+    match NetRas3Host.wlan_eval_sddl(text) {
+        .Granted(mask) => .Granted(mask & WLAN_WRITE)
+        .Invalid(err) => .Err(if err != 0u32 { err } else { ERROR_INVALID_SECURITY_DESCR })
+        .Unavailable => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn wlan_authorize(st: Win32T3NetRas3State, obj: u64, required: u32) -> u32 needs { NetRas3Host } {
+    match wlan_eval_policy(st, obj) {
+        .Granted(mask) => if (mask & required) == required { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED }
+        .Err(e) => e
+    }
+}
+
+priv fn wlan_option_access(st: Win32T3NetRas3State, op: u32, required: u32) -> u32 needs { NetRas3Host } {
+    match op {
+        1u32 => wlan_authorize(st, 5u64, required)
+        6u32 => wlan_authorize(st, 15u64, required)
+        4u32 | 5u32 => ERROR_SUCCESS
+        2u32 | 3u32 => if required == WLAN_READ { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+        _ => ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn wlan_get_security_settings(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, 0u64)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let obj = low_u32(a.rdx).to_u64()
+    let kind_va = a.r8
+    let text_va = a.r9
+    let access_va = a.arg(4u64)
+    if !accessible_bytes(text_va, 8u64, true)
+        || !accessible_bytes(access_va, 4u64, true)
+        || (kind_va != 0u64 && !accessible_bytes(kind_va, 4u64, true))
+        || rd_u64(text_va) != 0u64
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    let granted = match wlan_eval_policy(st, obj) {
+        .Granted(m) => m
+        .Err(e) => return ret_u32(e)
+    }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(wlan_policy_text(st, obj))
+    let .Some(dst) = wlan_alloc_checked(mut st, encoded.len()) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_bytes(dst, encoded.view_of())
+    wr_u64(text_va, dst)
+    wr_u32(access_va, granted)
+    if kind_va != 0u64 { wr_u32(kind_va, WLAN_SET_BY_USER) }
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_set_security_settings(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, 0u64)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let obj = low_u32(a.rdx).to_u64()
+    if obj >= WLAN_OBJECTS || a.r8 == 0u64 { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let .Some(text) = read_wide_strict(a.r8, MAX_STR_UNITS) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+    if !wlan_sddl_syntax_ok(text) { return ret_u32(ERROR_INVALID_SECURITY_DESCR) }
+    match NetRas3Host.wlan_eval_sddl(text) {
+        .Granted(_) => {}
+        .Invalid(err) => return ret_u32(if err != 0u32 { err } else { ERROR_INVALID_SECURITY_DESCR })
+        .Unavailable => return ret_u32(ERROR_NOT_SUPPORTED)
+    }
+    let ac = wlan_authorize(st, obj, WLAN_WRITE)
+    if ac != ERROR_SUCCESS { return ret_u32(ac) }
+    let _ = (try st.wlan_cfg.policies.replace(obj, move text)).is_ok()
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_query_auto_config_parameter(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let op = low_u32(a.rdx)
+    let vc = wlan_validate(st, a.rcx, a.r8)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let size_va = a.r9
+    let data_va = a.arg(4u64)
+    let kind_va = a.arg(5u64)
+    if !accessible_bytes(size_va, 4u64, true)
+        || !accessible_bytes(data_va, 8u64, true)
+        || (kind_va != 0u64 && !accessible_bytes(kind_va, 4u64, true))
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    let ac = wlan_option_access(st, op, WLAN_READ)
+    if ac != ERROR_SUCCESS { return ret_u32(ac) }
+    let stored = st.wlan_cfg.settings[op.to_u64()]
+    let cur = if stored >= 0i64 { low_u32(stored.cast_unsigned()) } else if op == 6u32 { 1u32 } else { 0u32 }
+    let .Some(out) = wlan_alloc_checked(mut st, 4u64) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_u32(out, cur)
+    wr_u64(data_va, out)
+    wr_u32(size_va, 4u32)
+    if kind_va != 0u64 {
+        wr_u32(kind_va, if op == 2u32 || op == 3u32 { WLAN_QUERY_ONLY } else { WLAN_SET_BY_USER })
+    }
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_set_auto_config_parameter(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let op = low_u32(a.rdx)
+    let size = low_u32(a.r8)
+    let data_va = a.r9
+    let reserved = a.arg(4u64)
+    let vc = wlan_validate(st, a.rcx, reserved)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    if size != 4u32 || !accessible_bytes(data_va, 4u64, false) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let val = rd_u32(data_va)
+    let ac = wlan_option_access(st, op, WLAN_WRITE)
+    if ac != ERROR_SUCCESS { return ret_u32(ac) }
+    let norm = if op == 5u32 { val } else if val != 0u32 { 1u32 } else { 0u32 }
+    st.wlan_cfg.settings[op.to_u64()] = norm.to_i64()
+    ret_u32(ERROR_SUCCESS)
+}
+
+priv enum FilterReadRes {
+    Ok(Vec<Vec<u8>>)
+    Err(u32)
+}
+
+priv fn read_filter_list_entries(
+    input_va: u64,
+) -> FilterReadRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if input_va == 0u64 { return .Ok([]) }
+    if !accessible_bytes(input_va, 8u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
+    let count = rd_u32(input_va).to_u64()
+    let index = rd_u32(input_va + 4u64).to_u64()
+    if (count == 0u64 && index != 0u64) || (count != 0u64 && index >= count) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(body) = checked_mul64(count, 40u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(total) = checked_add64(8u64, body) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if count > 4096u64 || !accessible_bytes(input_va, total, false) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let entry = rd_bytes(input_va + 8u64 + i * 40u64, 40u64)
+        let len = bytes_to_u32_le(entry.view_of(), 0u64).to_u64()
+        let bss = bytes_to_u32_le(entry.view_of(), 36u64)
+        if len > 32u64 || bss < 1u32 || bss > 3u32 { return .Err(ERROR_INVALID_PARAMETER) }
+        for k in (4u64 + len)..36u64 { entry[k] = 0u8 }
+        out.push(move entry)
+    }
+    .Ok(move out)
+}
+
+pub fn wlan_set_filter_list(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, a.r9)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let kind = low_u32(a.rdx)
+    if kind != 2u32 && kind != 3u32 { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let idx = (kind - 2u32).to_u64()
+    let ac = wlan_authorize(st, idx, WLAN_WRITE)
+    if ac != ERROR_SUCCESS { return ret_u32(ac) }
+    match read_filter_list_entries(a.r8) {
+        .Ok(entries) => {
+            if idx == 0u64 { st.wlan_cfg.filters0 = move entries } else { st.wlan_cfg.filters1 = move entries }
+            ret_u32(ERROR_SUCCESS)
+        }
+        .Err(e) => ret_u32(e)
+    }
+}
+
+pub fn wlan_get_filter_list(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, a.r8)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let kind = low_u32(a.rdx)
+    if kind > 3u32 || !accessible_bytes(a.r9, 8u64, true) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let idx = (kind & 1u32).to_u64()
+    let ac = wlan_authorize(st, idx, WLAN_READ)
+    if ac != ERROR_SUCCESS { return ret_u32(ac) }
+    let count = if kind < 2u32 {
+        0u64
+    } else if idx == 0u64 {
+        st.wlan_cfg.filters0.len()
+    } else {
+        st.wlan_cfg.filters1.len()
+    }
+    let slots = if count == 0u64 { 1u64 } else { count }
+    let bytes = 8u64 + slots * 40u64
+    let .Some(dst) = wlan_alloc_checked(mut st, bytes) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_zero(dst, bytes)
+    wr_u32(dst, low_u32(count))
+    for i in 0u64..count {
+        if idx == 0u64 {
+            wr_bytes(dst + 8u64 + i * 40u64, st.wlan_cfg.filters0[i].view_of())
+        } else {
+            wr_bytes(dst + 8u64 + i * 40u64, st.wlan_cfg.filters1[i].view_of())
+        }
+    }
+    wr_u64(a.r9, dst)
+    ret_u32(ERROR_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Adapter/profile operations (interfaces.rs)
+// ---------------------------------------------------------------------------
+
+priv fn wlan_valid_name(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(units) = read_wide_units_strict(name_va, 256u64) else { return false }
+    !units.is_empty() && units.len() < 256u64
+}
+
+priv fn wlan_adapter_check(
+    st: Win32T3NetRas3State,
+    h: u64,
+    guid_va: u64,
+    reserved: u64,
+    missing: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(g) = read_checked_guid(guid_va) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let vc = wlan_validate(st, h, reserved)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    if NetRas3Host.wlan_enum_interfaces() is .Some(ifaces) {
+        for i in 0u64..ifaces.len() {
+            if ifaces[i].guid == g { return ret_u32(ERROR_NOT_SUPPORTED) }
+        }
+    }
+    ret_u32(missing)
+}
+
+pub fn wlan_delete_or_pos_profile(
+    st: Win32T3NetRas3State,
+    h: u64,
+    guid_va: u64,
+    name_va: u64,
+    reserved: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !wlan_valid_name(name_va) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    wlan_adapter_check(st, h, guid_va, reserved, ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_rename_profile(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !wlan_valid_name(a.r8) || !wlan_valid_name(a.r9) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(4u64), ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_set_profile(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let flags = low_u32(a.r8)
+    let xml = a.r9
+    let reserved = a.arg(6u64)
+    let reason_va = a.arg(7u64)
+    if flags > 2u32 || xml == 0u64 || !accessible_bytes(reason_va, 4u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, reserved, ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_save_temporary_profile(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let name_va = a.r8
+    let flags = low_u32(a.arg(4u64))
+    let reserved = a.arg(6u64)
+    let allowed = 0x0003_0002u32 // USER | SET_BY_CLIENT | AUTO
+    if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32
+        || ((flags & 0x0002_0000u32) != 0u32 && name_va == 0u64)
+        || (name_va != 0u64 && !wlan_valid_name(name_va))
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, reserved, ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_set_profile_list(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, a.arg(4u64))
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let count = low_u32(a.r8).to_u64()
+    let names_va = a.r9
+    if count == 0u64 || count > 4096u64 || !accessible_units(names_va, count, 8u64, false) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..count {
+        let item = rd_u64(names_va + i * 8u64)
+        let .Some(s) = read_wide_strict(item, 256u64) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+        if s.is_empty() || win32_rt_base.utf8_to_utf16_units(s).len() >= 256u64 {
+            return ret_u32(ERROR_INVALID_PARAMETER)
+        }
+        if !seen.insert(move s) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(4u64), ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_set_profile_custom_user_data(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let size = low_u32(a.r9).to_u64()
+    let data = a.arg(4u64)
+    if !wlan_valid_name(a.r8) || !accessible_bytes(data, size, false) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(5u64), ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_get_profile_custom_user_data(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !wlan_valid_name(a.r8)
+        || !accessible_bytes(a.arg(4u64), 4u64, true)
+        || !accessible_bytes(a.arg(5u64), 8u64, true)
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.r9, ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_set_profile_eap_user_data(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let flags = low_u32(a.arg(4u64))
+    let size = low_u32(a.arg(5u64))
+    let data = a.arg(6u64)
+    if !wlan_valid_name(a.r8)
+        || !accessible_bytes(a.r9, 16u64, false)
+        || (flags & 0xFFFF_FFFEu32) != 0u32
+        || (size != 0u32 && data == 0u64)
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(7u64), ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_set_profile_eap_xml_user_data(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let flags = low_u32(a.r9)
+    let xml = a.arg(4u64)
+    if !wlan_valid_name(a.r8) || xml == 0u64 || (flags & 0xFFFF_FFFEu32) != 0u32 {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(5u64), ERROR_INVALID_PARAMETER)
+}
+
+pub fn wlan_ihv_control(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let kind = low_u32(a.r8)
+    let in_sz = low_u32(a.r9).to_u64()
+    let in_va = a.arg(4u64)
+    let out_sz = low_u32(a.arg(5u64)).to_u64()
+    let out_va = a.arg(6u64)
+    let ret_va = a.arg(7u64)
+    if kind > 1u32
+        || !accessible_bytes(in_va, in_sz, false)
+        || (out_sz != 0u64 && !accessible_bytes(out_va, out_sz, true))
+        || !accessible_bytes(ret_va, 4u64, true)
+    {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, 0u64, ERROR_NOT_FOUND)
+}
+
+pub fn wlan_set_interface(
+    st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let opcode = low_u32(a.r8)
+    let size = low_u32(a.r9)
+    let expected = if (opcode >= 1u32 && opcode <= 3u32) || opcode == 5u32 || opcode == 12u32 || opcode == 18u32 {
+        4u32
+    } else if opcode == 4u32 {
+        12u32
+    } else if opcode >= 0x3000_0001u32 && opcode <= 0x3FFF_FFFEu32 && size != 0u32 {
+        size
+    } else {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if size != expected || !accessible_bytes(a.arg(4u64), size.to_u64(), false) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    wlan_adapter_check(st, a.rcx, a.rdx, a.arg(5u64), ERROR_NOT_FOUND)
+}
+
+// ---------------------------------------------------------------------------
+// PSD IE data list (psd.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum PsdHashRes {
+    Ok([u8; 4])
+    Err(u32)
+}
+
+priv fn psd_format_hash(format_va: u64) -> PsdHashRes needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(raw) = read_wide_raw_bytes_strict(format_va, MAX_STR_UNITS) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(digest) = NetRas3Host.hmac_sha256_empty_key(raw.view_of()) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok([digest[0u64], digest[1u64], digest[2u64], digest[3u64]])
+}
+
+pub fn wlan_extract_psd_ie_data_list(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let out_va = a.arg(5u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    wr_u64(out_va, 0u64)
+    let h = a.rcx
+    let size = low_u32(a.rdx).to_u64()
+    let data_va = a.r8
+    let fmt_va = a.r9
+    let reserved = a.arg(4u64)
+    if h == 0u64 || size == 0u64 || data_va == 0u64 || fmt_va == 0u64 || reserved != 0u64 {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    if !st.wlan_clients.contains(h) { return ret_u32(ERROR_INVALID_HANDLE) }
+    let hash = match psd_format_hash(fmt_va) {
+        .Ok(v) => v
+        .Err(e) => return ret_u32(e)
+    }
+    if !accessible_bytes(data_va, size, false) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let ies = rd_bytes(data_va, size)
+    let blobs: Vec<Vec<u8>> = []
+    let pos = 0u64
+    let payload_total = 0u64
+    while pos < ies.len() {
+        if pos + 2u64 > ies.len() { return ret_u32(ERROR_INVALID_PARAMETER) }
+        let tag = ies[pos]
+        let elen = ies[pos + 1u64].to_u64()
+        let body_start = pos + 2u64
+        if body_start + elen > ies.len() { return ret_u32(ERROR_INVALID_PARAMETER) }
+        pos = body_start + elen
+        if tag != 221u8 || elen < 4u64 { continue }
+        if ies[body_start] != 0x00u8 || ies[body_start + 1u64] != 0x50u8
+            || ies[body_start + 2u64] != 0xF2u8 || ies[body_start + 3u64] != 6u8
+        {
+            continue
+        }
+        if elen < 8u64 || elen - 8u64 > PSD_MAX_DATA_SIZE { return ret_u32(ERROR_INVALID_PARAMETER) }
+        if ies[body_start + 4u64] == hash[0u64]
+            && ies[body_start + 5u64] == hash[1u64]
+            && ies[body_start + 6u64] == hash[2u64]
+            && ies[body_start + 7u64] == hash[3u64]
+        {
+            if blobs.len() == PSD_MAX_ENTRIES { return ret_u32(ERROR_INVALID_PARAMETER) }
+            let dlen = elen - 8u64
+            let b: Vec<u8> = Vec.with_capacity(dlen)
+            for k in 0u64..dlen { b.push(ies[body_start + 8u64 + k]) }
+            payload_total += dlen
+            blobs.push(move b)
+        }
+    }
+    let write_pos = 8u64 + 8u64 * blobs.len()
+    let total = write_pos + payload_total
+    let .Some(list_va) = wlan_alloc_checked(mut st, total) else { return ret_u32(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_u32(list_va, low_u32(total))
+    wr_u32(list_va + 4u64, low_u32(blobs.len()))
+    for i in 0u64..blobs.len() {
+        let off = 8u64 + i * 8u64
+        let blen = blobs[i].len()
+        wr_u32(list_va + off, low_u32(write_pos - off))
+        wr_u32(list_va + off + 4u64, low_u32(blen))
+        if blen > 0u64 { wr_bytes(list_va + write_pos, blobs[i].view_of()) }
+        write_pos += blen
+    }
+    wr_u64(out_va, list_va)
+    ret_u32(ERROR_SUCCESS)
+}
+
+pub fn wlan_set_psd_ie_data_list(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let vc = wlan_validate(st, a.rcx, a.r9)
+    if vc != ERROR_SUCCESS { return ret_u32(vc) }
+    let .Some(uri) = read_wide_strict(a.rdx, MAX_STR_UNITS) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+    if uri.is_empty() { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let hash = match psd_format_hash(a.rdx) {
+        .Ok(v) => v
+        .Err(e) => return ret_u32(e)
+    }
+    let list_va = a.r8
+    if !accessible_bytes(list_va, 8u64, false) { return ret_u32(ERROR_INVALID_PARAMETER) }
+    let size = rd_u32(list_va).to_u64()
+    let count = rd_u32(list_va + 4u64).to_u64()
+    let table_end = 8u64 + count * 8u64
+    if count > PSD_MAX_ENTRIES || table_end > size || !accessible_bytes(list_va, size, false) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    let enc: Vec<u8> = []
+    for i in 0u64..count {
+        let pos = 8u64 + i * 8u64
+        let rel = rd_u32(list_va + pos).to_u64()
+        let len = rd_u32(list_va + pos + 4u64).to_u64()
+        let .Some(start) = checked_add64(pos, rel) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+        let .Some(end) = checked_add64(start, len) else { return ret_u32(ERROR_INVALID_PARAMETER) }
+        if start < table_end || end > size || len > PSD_MAX_DATA_SIZE {
+            return ret_u32(ERROR_INVALID_PARAMETER)
+        }
+        enc.push(221u8)
+        enc.push(low_u8(8u64 + len))
+        enc.push(0x00u8); enc.push(0x50u8); enc.push(0xF2u8); enc.push(6u8)
+        enc.push(hash[0u64]); enc.push(hash[1u64]); enc.push(hash[2u64]); enc.push(hash[3u64])
+        if len > 0u64 {
+            let chunk = rd_bytes(list_va + start, len)
+            for k in 0u64..chunk.len() { enc.push(chunk[k]) }
+        }
+    }
+    let .Some(client) = st.wlan_clients.remove(a.rcx) else { return ret_u32(ERROR_INVALID_HANDLE) }
+    if enc.is_empty() { let _ = client.psd.remove(uri) } else { client.psd.insert(move uri, move enc) }
+    st.wlan_clients.insert(a.rcx, move client)
+    ret_u32(ERROR_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Reason code formatting (75 codes split across two <= 40-arm matches)
+// ---------------------------------------------------------------------------
+
+priv fn reason_text_lo(code: u32) -> Option<str> {
+    .Some(match code {
+        0u32 => "The operation was successful."
+        0x10001u32 => "The reason for failure is unknown."
+        0x20001u32 => "The network is not compatible with the wireless adapter."
+        0x20002u32 => "The profile is not compatible with the wireless adapter."
+        0x28001u32 => "Automatic connection is disabled."
+        0x28002u32 => "The wireless network is not visible."
+        0x28003u32 => "Group Policy blocks this wireless network."
+        0x28004u32 => "The user blocked this wireless network."
+        0x28005u32 => "The network type is not allowed."
+        0x28006u32 => "The network is on the list of failed connections."
+        0x28007u32 => "The network is on the blocked list."
+        0x28008u32 => "The list contains too many SSIDs."
+        0x28009u32 => "The connection request failed."
+        0x2800Au32 => "The wireless scan request failed."
+        0x2800Bu32 => "The wireless network is not available."
+        0x2800Cu32 => "The wireless profile was changed or deleted."
+        0x2800Du32 => "The wireless security key does not match."
+        0x2800Eu32 => "The user did not respond."
+        0x2800Fu32 => "A client cannot use an access point profile."
+        0x28010u32 => "Access point profiles are not allowed."
+        0x28011u32 => "The Hotspot 2.0 profile was denied."
+        0x30001u32 => "The operating system does not support the security settings."
+        0x30002u32 => "The wireless adapter does not support the security settings."
+        0x30003u32 => "The network type does not match the profile."
+        0x30004u32 => "The physical layer type does not match the profile."
+        0x30005u32 => "The network data rates do not match."
+        0x38001u32 => "The user cancelled the connection."
+        0x38002u32 => "The wireless association failed."
+        0x38003u32 => "The wireless association timed out."
+        0x38004u32 => "The connection failed before security negotiation."
+        0x38005u32 => "Wireless security negotiation could not start."
+        0x38006u32 => "Wireless security negotiation failed."
+        0x38007u32 => "Wireless security negotiation timed out."
+        0x38008u32 => "Roaming to another access point failed."
+        0x38009u32 => "Security negotiation failed while roaming."
+        0x3800Au32 => "Security negotiation failed on the ad hoc network."
+        0x3800Bu32 => "The wireless driver disconnected."
+        _ => return .None
+    })
+}
+
+priv fn reason_text_hi(code: u32) -> Option<str> {
+    .Some(match code {
+        0x3800Cu32 => "The wireless driver failed to complete the operation."
+        0x3800Du32 => "The wireless vendor component is not available."
+        0x3800Eu32 => "The wireless vendor component is not responding."
+        0x3800Fu32 => "The disconnection timed out."
+        0x38010u32 => "An internal wireless error occurred."
+        0x38011u32 => "The request for user input timed out."
+        0x38012u32 => "There were too many wireless security attempts."
+        0x38013u32 => "The wireless access point could not start."
+        0x38014u32 => "No access point is visible."
+        0x40001u32 => "The profile specifies an invalid key index."
+        0x40002u32 => "The profile contains an unexpected pre-shared key."
+        0x40003u32 => "The profile specifies an invalid key length."
+        0x40004u32 => "The pre-shared key length is invalid."
+        0x40005u32 => "The profile does not specify authentication and cipher settings."
+        0x40006u32 => "The profile specifies too many authentication and cipher combinations."
+        0x40007u32 => "The profile repeats an authentication and cipher combination."
+        0x40008u32 => "The profile contains invalid raw security data."
+        0x40009u32 => "The authentication and cipher combination is invalid."
+        0x48001u32 => "The wireless security request for user input failed."
+        0x48002u32 => "Wireless authentication did not start in time."
+        0x48003u32 => "Wireless authentication did not finish in time."
+        0x48004u32 => "Key exchange did not start in time."
+        0x48005u32 => "Key exchange did not finish in time."
+        0x80001u32 => "The wireless profile XML schema is invalid."
+        0x80002u32 => "The wireless profile is missing."
+        0x80003u32 => "The wireless profile name is invalid."
+        0x80004u32 => "The wireless profile type is invalid."
+        0x80005u32 => "The physical layer type is invalid."
+        0x80006u32 => "The wireless profile is missing security settings."
+        0x8000Bu32 => "The wireless profile contains conflicting security settings."
+        0x8000Cu32 => "The wireless profile is missing required security information."
+        0x8000Du32 => "The wireless network type is invalid."
+        0x80013u32 => "The wireless profile SSID is invalid."
+        0x80014u32 => "The profile contains too many SSIDs."
+        0x80017u32 => "The wireless channel is invalid."
+        0x80018u32 => "The requested operation mode is not supported."
+        0x8001Au32 => "Automatic connection is not allowed."
+        _ => return .None
+    })
+}
+
+pub fn wlan_reason_code_to_string(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let code = low_u32(a.rcx)
+    let cap = low_u32(a.rdx).to_u64()
+    let buf_va = a.r8
+    if a.r9 != 0u64 || buf_va == 0u64 || cap == 0u64 || !accessible_units(buf_va, cap, 2u64, true) {
+        return ret_u32(ERROR_INVALID_PARAMETER)
+    }
+    let msg = match reason_text_lo(code) {
+        .Some(s) => s
+        .None => match reason_text_hi(code) {
+            .Some(s) => s
+            .None => "WLAN reason code 0x${format_hex_u64(code.to_u64(), 8u64, true)}"
+        }
+    }
+    write_wide_trunc(buf_va, cap, msg)
+    ret_u32(ERROR_SUCCESS)
+}

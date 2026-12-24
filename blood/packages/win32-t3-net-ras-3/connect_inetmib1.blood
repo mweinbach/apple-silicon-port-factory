@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{connect,inetmib1,snmpapi}.rs and Wine 12.0-rc2
+// dlls/{connect,inetmib1}/ (Copyright 2008 Juan Lang, 2015 Austin English, and the
+// Wine project authors).
+
+/// `connect.dll` (`15` exports) and `inetmib1.dll` (`4` exports, `#pragma pack(4)`
+/// MIB-II SNMP Extension Agent).
+namespace win32_t3_net_ras_3
+
+// ---------------------------------------------------------------------------
+// connect.dll (15 exports, slots 0..15)
+// ---------------------------------------------------------------------------
+
+priv fn has_active_network_interface() -> bool needs { NetRas3Host } {
+    let .Some(ifaces) = NetRas3Host.list_network_interfaces() else { return false }
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        if iface.is_up && !iface.is_loopback && (!iface.ipv4.is_empty() || !iface.ipv6.is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn connect_is_internet_connected() -> u64 needs { NetRas3Host } {
+    if has_active_network_interface() { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn connect_is_unique_connection_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if a.rcx == 0u64 || !accessible_bytes(a.rcx, 2u64, false) { return 0u64 }
+    let name = read_wide_z(a.rcx, MAX_STR_UNITS)
+    if name.trim().is_empty() { 0u64 } else { 1u64 }
+}
+
+pub fn connect_dll_get_class_object(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+// ---------------------------------------------------------------------------
+// inetmib1.dll (4 exports, slots 19..23)
+// `#pragma pack(push, 4)` Win64 layouts:
+//   AsnOctetString:      16 B (stream@0: u64, length@8: u32, dynamic@12: i32)
+//   AsnObjectIdentifier: 12 B (idLength@0: u32, ids@4: u64)
+//   AsnAny:              20 B (asnType@0: u8, pad@1..4, value@4..20)
+//   SnmpVarBind:         32 B (name@0..12, value@12..32)
+//   SnmpVarBindList:     12 B (list@0: u64, len@8: u32)
+// ---------------------------------------------------------------------------
+
+priv const SNMP_PDU_GET: u8 = 0xA0u8
+priv const SNMP_PDU_GETNEXT: u8 = 0xA1u8
+priv const SNMP_PDU_SET: u8 = 0xA3u8
+
+priv const SNMP_ERRORSTATUS_NOERROR: i32 = 0i32
+priv const SNMP_ERRORSTATUS_NOSUCHNAME: i32 = 2i32
+priv const SNMP_ERRORSTATUS_READONLY: i32 = 4i32
+
+priv const ASN_INTEGER: u8 = 0x02u8
+priv const ASN_OCTETSTRING: u8 = 0x04u8
+priv const ASN_NULL: u8 = 0x05u8
+priv const ASN_OBJECTIDENTIFIER: u8 = 0x06u8
+priv const ASN_IPADDRESS: u8 = 0x40u8
+priv const ASN_TIMETICKS: u8 = 0x43u8
+
+priv const MIB2_ROOT: [u32; 6] = [1u32, 3u32, 6u32, 1u32, 2u32, 1u32]
+priv const ENTERPRISE_OID: [u32; 12] = [1u32, 3u32, 6u32, 1u32, 4u32, 1u32, 311u32, 1u32, 1u32, 3u32, 1u32, 1u32]
+
+priv enum MibVal {
+    Int(i32)
+    Ticks(u32)
+    Octets(Vec<u8>)
+    IpAddr([u8; 4])
+    Oid(Vec<u32>)
+}
+
+priv struct MibEntry {
+    oid: Vec<u32>
+    val: MibVal
+}
+
+priv fn snmp_mem_alloc(
+    mut st: Win32T3NetRas3State,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let p = NetRas3Host.snmp_alloc(sz)
+    if p != 0u64 { return p }
+    let lp = state_heap_alloc(mut st, sz, true)
+    if lp != 0u64 { let _ = st.local_snmp_ptrs.insert(lp) }
+    lp
+}
+
+priv fn snmp_mem_free(
+    mut st: Win32T3NetRas3State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if ptr == 0u64 { return }
+    if st.local_snmp_ptrs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = NetRas3Host.snmp_free(ptr)
+}
+
+priv fn snmp_oid_free(
+    mut st: Win32T3NetRas3State,
+    oid_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let ids = rd_u64(oid_va + 4u64)
+    if ids != 0u64 { snmp_mem_free(mut st, ids) }
+    wr_u32(oid_va, 0u32)
+    wr_u64(oid_va + 4u64, 0u64)
+}
+
+priv fn snmp_oid_cpy(
+    mut st: Win32T3NetRas3State,
+    dst_va: u64,
+    src: [u32],
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if src.is_empty() {
+        wr_u32(dst_va, 0u32)
+        wr_u64(dst_va + 4u64, 0u64)
+        return true
+    }
+    let .Some(bytes) = checked_mul64(src.len(), 4u64) else { return false }
+    let mem = snmp_mem_alloc(mut st, bytes)
+    if mem == 0u64 { return false }
+    for i in 0u64..src.len() {
+        wr_u32(mem + i * 4u64, src[i])
+    }
+    wr_u32(dst_va, low_u32(src.len()))
+    wr_u64(dst_va + 4u64, mem)
+    true
+}
+
+priv fn snmp_write_octet_val(
+    mut st: Win32T3NetRas3State,
+    dst_any: u64,
+    asn_type: u8,
+    data: [u8],
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    wr_zero(dst_any, 20u64)
+    wr_u8(dst_any, asn_type)
+    if data.is_empty() {
+        wr_u64(dst_any + 4u64, 0u64)
+        wr_u32(dst_any + 12u64, 0u32)
+        wr_i32(dst_any + 16u64, 0i32)
+        return
+    }
+    let mem = snmp_mem_alloc(mut st, data.len())
+    if mem == 0u64 {
+        wr_u8(dst_any, ASN_NULL)
+        return
+    }
+    wr_bytes(mem, data)
+    wr_u64(dst_any + 4u64, mem)
+    wr_u32(dst_any + 12u64, low_u32(data.len()))
+    wr_i32(dst_any + 16u64, 1i32)
+}
+
+priv fn snmp_write_mib_val(
+    mut st: Win32T3NetRas3State,
+    dst_any: u64,
+    val: MibVal,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    wr_zero(dst_any, 20u64)
+    match val {
+        .Int(n) => {
+            wr_u8(dst_any, ASN_INTEGER)
+            wr_i32(dst_any + 4u64, n)
+        }
+        .Ticks(t) => {
+            wr_u8(dst_any, ASN_TIMETICKS)
+            wr_u32(dst_any + 4u64, t)
+        }
+        .Octets(bytes) => snmp_write_octet_val(mut st, dst_any, ASN_OCTETSTRING, bytes.view_of())
+        .IpAddr(ip) => {
+            let v: Vec<u8> = [ip[0], ip[1], ip[2], ip[3]]
+            snmp_write_octet_val(mut st, dst_any, ASN_IPADDRESS, v.view_of())
+        }
+        .Oid(ids) => {
+            wr_u8(dst_any, ASN_OBJECTIDENTIFIER)
+            let _ = snmp_oid_cpy(mut st, dst_any + 4u64, ids.view_of())
+        }
+    }
+}
+
+priv fn cmp_oid(a: [u32], b: [u32]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn oid_starts_with_mib2(a: [u32]) -> bool {
+    if a.len() < 6u64 { return false }
+    for i in 0u64..6u64 {
+        if a[i] != MIB2_ROOT[i] { return false }
+    }
+    true
+}
+
+priv fn build_mib2_entries(
+    st: Win32T3NetRas3State,
+) -> Vec<MibEntry> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let ifaces = NetRas3Host.list_network_interfaces() ?? []
+    let entries: Vec<MibEntry> = []
+
+    // system (1.3.6.1.2.1.1.*)
+    entries.push(MibEntry {
+        oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 1u32, 0u32]
+        val: .Octets(std.bytes.of_str("Apple Silicon Win32 Host"))
+    })
+    let ent: Vec<u32> = Vec.with_capacity(12u64)
+    for i in 0u64..12u64 { ent.push(ENTERPRISE_OID[i]) }
+    entries.push(MibEntry {
+        oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 2u32, 0u32]
+        val: .Oid(move ent)
+    })
+    entries.push(MibEntry {
+        oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 3u32, 0u32]
+        val: .Ticks(current_uptime_centisecs(st))
+    })
+    entries.push(MibEntry {
+        oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 5u32, 0u32]
+        val: .Octets(std.bytes.of_str("localhost"))
+    })
+
+    // ifNumber (1.3.6.1.2.1.2.1.0)
+    entries.push(MibEntry {
+        oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 1u32, 0u32]
+        val: .Int(low_u32(ifaces.len()).cast_signed())
+    })
+
+    // ifTable (1.3.6.1.2.1.2.2.1.<col>.<ifIndex>)
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        let idx = iface.index
+        let if_type = if iface.is_loopback { 24i32 } else { 6i32 }
+        let mtu = if iface.mtu > 0i32 { iface.mtu } else if iface.is_loopback { 16384i32 } else { 1500i32 }
+        let oper = if iface.is_up { 1i32 } else { 2i32 }
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 1u32, idx], val: .Int(idx.cast_signed()) })
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 2u32, idx], val: .Octets(std.bytes.of_str(iface.name)) })
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 3u32, idx], val: .Int(if_type) })
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 4u32, idx], val: .Int(mtu) })
+        let mac_copy: Vec<u8> = Vec.with_capacity(iface.mac.len())
+        for m in iface.mac.view_of() { mac_copy.push(m) }
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 6u32, idx], val: .Octets(move mac_copy) })
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 7u32, idx], val: .Int(oper) })
+        entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32, 8u32, idx], val: .Int(oper) })
+    }
+
+    // ipAddrTable (1.3.6.1.2.1.4.20.1.<col>.<a>.<b>.<c>.<d>)
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        for j in 0u64..iface.ipv4.len() {
+            let v4 = iface.ipv4[j]
+            let a0 = v4.addr[0].to_u32()
+            let a1 = v4.addr[1].to_u32()
+            let a2 = v4.addr[2].to_u32()
+            let a3 = v4.addr[3].to_u32()
+            let mask = if v4.has_mask { v4.mask } else { [255u8, 255u8, 255u8, 0u8] }
+            entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 4u32, 20u32, 1u32, 1u32, a0, a1, a2, a3], val: .IpAddr(v4.addr) })
+            entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 4u32, 20u32, 1u32, 2u32, a0, a1, a2, a3], val: .Int(iface.index.cast_signed()) })
+            entries.push(MibEntry { oid: [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 4u32, 20u32, 1u32, 3u32, a0, a1, a2, a3], val: .IpAddr(mask) })
+        }
+    }
+
+    entries.sort_by { x, y => cmp_oid(x.oid.view_of(), y.oid.view_of()) }
+    entries
+}
+
+pub fn snmp_extension_init(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if accessible_bytes(a.rdx, 8u64, true) {
+        wr_u64(a.rdx, 0u64)
+    }
+    if a.r8 != 0u64 {
+        if !accessible_bytes(a.r8, 12u64, true) { return 0u64 }
+        if !snmp_oid_cpy(mut st, a.r8, MIB2_ROOT) { return 0u64 }
+    }
+    1u64
+}
+
+pub fn snmp_extension_query(
+    mut st: Win32T3NetRas3State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let pdu = low_u8(a.rcx)
+    if !accessible_bytes(a.rdx, 12u64, false)
+        || !accessible_bytes(a.r8, 4u64, true)
+        || !accessible_bytes(a.r9, 4u64, true)
+    {
+        return 0u64
+    }
+    let list_va = rd_u64(a.rdx)
+    let len = rd_u32(a.rdx + 8u64).to_u64()
+    if len > 0u64 && !accessible_units(list_va, len, 32u64, true) { return 0u64 }
+    let mib = build_mib2_entries(st)
+    let err_status = SNMP_ERRORSTATUS_NOERROR
+    let err_index = 0i32
+
+    for i in 0u64..len {
+        if err_status != SNMP_ERRORSTATUS_NOERROR { break }
+        let vb_va = list_va + i * 32u64
+        let id_len = rd_u32(vb_va).to_u64()
+        let ids_va = rd_u64(vb_va + 4u64)
+        let req: Vec<u32> = []
+        if id_len > 0u64 && id_len <= 128u64 && accessible_units(ids_va, id_len, 4u64, false) {
+            for j in 0u64..id_len { req.push(rd_u32(ids_va + j * 4u64)) }
+        }
+        if !oid_starts_with_mib2(req.view_of()) && pdu != SNMP_PDU_GETNEXT { continue }
+        if pdu == SNMP_PDU_GET {
+            let found = for k in 0u64..mib.len() {
+                if cmp_oid(mib[k].oid.view_of(), req.view_of()) == .Equal {
+                    snmp_write_mib_val(mut st, vb_va + 12u64, mib[k].val)
+                    break true
+                }
+            } else { false }
+            if !found {
+                err_status = SNMP_ERRORSTATUS_NOSUCHNAME
+                err_index = low_u32(i + 1u64).cast_signed()
+            }
+        } else if pdu == SNMP_PDU_GETNEXT {
+            let found = for k in 0u64..mib.len() {
+                if cmp_oid(mib[k].oid.view_of(), req.view_of()) == .Greater {
+                    snmp_oid_free(mut st, vb_va)
+                    let _ = snmp_oid_cpy(mut st, vb_va, mib[k].oid.view_of())
+                    snmp_write_mib_val(mut st, vb_va + 12u64, mib[k].val)
+                    break true
+                }
+            } else { false }
+            if !found {
+                err_status = SNMP_ERRORSTATUS_NOSUCHNAME
+                err_index = low_u32(i + 1u64).cast_signed()
+            }
+        } else if pdu == SNMP_PDU_SET {
+            err_status = SNMP_ERRORSTATUS_READONLY
+            err_index = low_u32(i + 1u64).cast_signed()
+        } else {
+            err_status = SNMP_ERRORSTATUS_NOSUCHNAME
+            err_index = low_u32(i + 1u64).cast_signed()
+        }
+    }
+    wr_i32(a.r8, err_status)
+    wr_i32(a.r9, err_index)
+    1u64
+}

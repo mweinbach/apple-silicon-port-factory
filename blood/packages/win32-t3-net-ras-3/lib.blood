@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{connect,hnetcfg,inetmib1,libcurl,netprofm,
+// srvcli,wlanapi,wpcap}.rs (Wine 12.0-rc2; Copyright the Wine project authors).
+
+/// Core slot `0xA6` dispatch band bounds, `Win64Args`, uniform descriptor structs,
+/// COM interface & object IDs, subsystem record types, and caller-owned
+/// `Win32T3NetRas3State` with idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_net_ras_3
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0xA6`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A600_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA6` band.
+pub const BAND_END: u64 = 0xFFFF_4000_A700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` exports in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 220u64
+/// Total concrete `.DataPtr` exports (`wpcap.dll!eproto_db`, `wpcap.dll!pcap_version`).
+pub const DATA_EXPORT_COUNT: u64 = 2u64
+/// Total `.Forward` exports (`srvcli.dll -> netapi32.dll`: 15 new + 20 `wine12_exports.tsv`).
+pub const FORWARD_COUNT: u64 = 35u64
+/// Total fixed-ordinal exports (`0` across all 8 DLLs and Wine-12 `.spec` files).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of public export tokens (`0xFFFF_4000_A600_0DC0`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal COM vtable method tokens (`hnetcfg` + `netprofm`).
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM vtable method tokens (`0xFFFF_4000_A601_0000`).
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Number of distinct COM interface vtables (`hnetcfg` + `netprofm` + shared).
+pub const IFACE_COUNT: u64 = 29u64
+/// Total internal COM vtable method tokens (`3` `IUnknown` + `4` `IDispatch` + `257` unique).
+pub const COM_METHOD_COUNT: u64 = 264u64
+/// Exclusive upper bound of internal COM vtable tokens (`0xFFFF_4000_A601_1080`).
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all populated synthetic tokens in slot `0xA6`.
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack + XMM0..XMM3 low 64b)
+// ---------------------------------------------------------------------------
+
+/// Win64 argument frame supporting up to 16 arguments (stack through `rsp + 0x78`)
+/// and low 64 IEEE-754 bits of `xmm0..xmm3` (72 B; omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible_bytes(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16_arg(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64_arg(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL live-object owner indices (for DllCanUnloadNow)
+// ---------------------------------------------------------------------------
+
+pub const DLL_OWNER_NONE: u8 = 0u8
+pub const DLL_OWNER_HNETCFG: u8 = 1u8
+pub const DLL_OWNER_NETPROFM: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// COM interface IDs (`0..29`) and object kinds (`1..26`)
+// ---------------------------------------------------------------------------
+
+pub const IF_CLASS_FACTORY: u16 = 0u16
+pub const IF_ENUM_VARIANT: u16 = 1u16
+pub const IF_FW_APP: u16 = 2u16
+pub const IF_FW_APPS: u16 = 3u16
+pub const IF_FW_PORT: u16 = 4u16
+pub const IF_FW_PORTS: u16 = 5u16
+pub const IF_FW_SERVICE: u16 = 6u16
+pub const IF_FW_SERVICES: u16 = 7u16
+pub const IF_FW_REMOTE_ADMIN: u16 = 8u16
+pub const IF_FW_ICMP: u16 = 9u16
+pub const IF_FW_PROFILE: u16 = 10u16
+pub const IF_FW_POLICY: u16 = 11u16
+pub const IF_FW_MGR: u16 = 12u16
+pub const IF_FW_RULE: u16 = 13u16
+pub const IF_FW_RULES: u16 = 14u16
+pub const IF_FW_SVC_RESTR: u16 = 15u16
+pub const IF_FW_POLICY2: u16 = 16u16
+pub const IF_STATIC_MAPPING: u16 = 17u16
+pub const IF_STATIC_MAP_COLL: u16 = 18u16
+pub const IF_UPNP_NAT: u16 = 19u16
+pub const IF_NET_CONN: u16 = 20u16
+pub const IF_NET_CONN_COST: u16 = 21u16
+pub const IF_ENUM_NET_CONNS: u16 = 22u16
+pub const IF_ENUM_NETS: u16 = 23u16
+pub const IF_NETWORK: u16 = 24u16
+pub const IF_CONN_POINT: u16 = 25u16
+pub const IF_NLM: u16 = 26u16
+pub const IF_NLM_COST: u16 = 27u16
+pub const IF_CPC: u16 = 28u16
+
+pub const OBJ_CLASS_FACTORY: u16 = 1u16
+pub const OBJ_ENUM_VARIANT: u16 = 2u16
+pub const OBJ_FW_APP: u16 = 3u16
+pub const OBJ_FW_APPS: u16 = 4u16
+pub const OBJ_FW_PORT: u16 = 5u16
+pub const OBJ_FW_PORTS: u16 = 6u16
+pub const OBJ_FW_SERVICE: u16 = 7u16
+pub const OBJ_FW_SERVICES: u16 = 8u16
+pub const OBJ_FW_REMOTE_ADMIN: u16 = 9u16
+pub const OBJ_FW_ICMP: u16 = 10u16
+pub const OBJ_FW_PROFILE: u16 = 11u16
+pub const OBJ_FW_POLICY: u16 = 12u16
+pub const OBJ_FW_MGR: u16 = 13u16
+pub const OBJ_FW_RULE: u16 = 14u16
+pub const OBJ_FW_RULES: u16 = 15u16
+pub const OBJ_FW_SVC_RESTR: u16 = 16u16
+pub const OBJ_FW_POLICY2: u16 = 17u16
+pub const OBJ_STATIC_MAPPING: u16 = 18u16
+pub const OBJ_STATIC_MAP_COLL: u16 = 19u16
+pub const OBJ_UPNP_NAT: u16 = 20u16
+pub const OBJ_NET_CONN: u16 = 21u16
+pub const OBJ_ENUM_NET_CONNS: u16 = 22u16
+pub const OBJ_ENUM_NETS: u16 = 23u16
+pub const OBJ_NETWORK: u16 = 24u16
+pub const OBJ_CONN_POINT: u16 = 25u16
+pub const OBJ_NLM: u16 = 26u16
+
+// ---------------------------------------------------------------------------
+// Internal COM & subsystem record structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct IfaceEntry {
+    pub obj_id: u32 = 0u32
+    pub iface_id: u16 = 0u16
+    pub sub_idx: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ComObj {
+    pub kind: u16 = 0u16
+    pub iface_count: u16 = 0u16
+    pub refs: u32 = 1u32
+    pub base_va: u64 = 0u64
+    pub dll_owner: u8 = 0u8
+    pub is_dispatch: bool = false
+    pub meta: i32 = 0i32
+    pub flag: bool = false
+}
+
+pub struct EnumVariantData {
+    pub items: Vec<u64>
+    pub pos: u64
+}
+
+pub struct FwAppData {
+    pub name: str
+    pub image_path: str
+    pub ip_version: i32
+    pub scope: i32
+    pub remote_addresses: str
+    pub enabled: bool
+}
+
+pub struct FwPortData {
+    pub name: str
+    pub ip_version: i32
+    pub protocol: i32
+    pub port: i32
+    pub scope: i32
+    pub remote_addresses: str
+    pub enabled: bool
+    pub built_in: bool
+}
+
+pub struct FwRuleData {
+    pub name: str
+    pub description: str
+    pub app_name: str
+    pub service_name: str
+    pub protocol: i32
+    pub local_ports: str
+    pub remote_ports: str
+    pub local_addresses: str
+    pub remote_addresses: str
+    pub icmp_types: str
+    pub direction: i32
+    pub interface_types: str
+    pub enabled: bool
+    pub grouping: str
+    pub profiles: i32
+    pub edge_traversal: bool
+    pub action: i32
+    pub edge_traversal_options: i32
+    pub local_app_package_id: str
+    pub local_user_owner: str
+    pub local_user_auth_list: str
+    pub remote_user_auth_list: str
+    pub remote_machine_auth_list: str
+    pub secure_flags: i32
+}
+
+pub struct FwRemoteAdminData {
+    pub ip_version: i32
+    pub scope: i32
+    pub remote_addresses: str
+    pub enabled: bool
+}
+
+pub struct UpnpMappingData {
+    pub external_ip: str
+    pub external_port: i32
+    pub internal_port: i32
+    pub protocol: str
+    pub internal_client: str
+    pub enabled: bool
+    pub description: str
+}
+
+pub struct FirewallDb {
+    pub firewall_enabled: Map<i32, bool>
+    pub exceptions_not_allowed: bool
+    pub notifications_disabled: bool
+    pub unicast_disabled: bool
+    pub block_all_inbound: Map<i32, bool>
+    pub default_inbound: Map<i32, i32>
+    pub default_outbound: Map<i32, i32>
+    pub apps: Map<str, FwAppData>
+    pub ports: Map<str, FwPortData>
+    pub rules: Map<str, FwRuleData>
+    pub upnp_static: Map<str, UpnpMappingData>
+}
+
+pub fn FirewallDb.new() -> FirewallDb {
+    FirewallDb {
+        firewall_enabled: Map.new()
+        exceptions_not_allowed: false
+        notifications_disabled: false
+        unicast_disabled: false
+        block_all_inbound: Map.new()
+        default_inbound: Map.new()
+        default_outbound: Map.new()
+        apps: Map.new()
+        ports: Map.new()
+        rules: Map.new()
+        upnp_static: Map.new()
+    }
+}
+
+pub struct NetworkRecord {
+    pub id: Guid
+    pub adapter_id: Guid
+    pub name: str
+    pub description: str
+    pub category: u32
+    pub connectivity: u32
+    pub created_ft: u64
+}
+
+pub struct EnumNetsData {
+    pub items: Vec<NetworkRecord>
+    pub pos: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct SinkEntry {
+    pub cookie: u32 = 0u32
+    pub sink_va: u64 = 0u64
+}
+
+pub struct ConnPointData {
+    pub iid: Guid
+    pub container_va: u64
+    pub next_cookie: u32
+    pub sinks: Vec<SinkEntry>
+}
+
+pub struct ServerAliasRecord {
+    pub alias: str
+    pub target: str
+    pub is_default: bool
+}
+
+pub struct WlanClientData {
+    pub cli_version: u32
+    pub psd: Map<str, Vec<u8>>
+    pub notif_source: u32
+    pub ignore_dup: i32
+    pub callback: u64
+    pub context: u64
+}
+
+pub struct WlanConfigData {
+    pub settings: [i64; 7]   // -1 = unset, else u32 stored as non-negative i64
+    pub filters0: Vec<Vec<u8>>
+    pub filters1: Vec<Vec<u8>>
+    pub policies: Vec<str>   // 17 entries; empty = default policy
+}
+
+pub fn WlanConfigData.new() -> WlanConfigData {
+    let policies: Vec<str> = Vec.with_capacity(17u64)
+    for _ in 0u64..17u64 { policies.push("") }
+    WlanConfigData {
+        settings: [-1i64; 7]
+        filters0: []
+        filters1: []
+        policies: move policies
+    }
+}
+
+pub const PCAP_KIND_DEAD: u8 = 0u8
+pub const PCAP_KIND_UNACTIVATED: u8 = 1u8
+pub const PCAP_KIND_OFFLINE: u8 = 2u8
+pub const PCAP_KIND_LIVE: u8 = 3u8
+
+@derive(Copy, Default, Eq, Show)
+pub struct PcapStats {
+    pub ps_recv: u32 = 0u32
+    pub ps_drop: u32 = 0u32
+    pub ps_ifdrop: u32 = 0u32
+    pub ps_capt: u32 = 0u32
+    pub ps_sent: u32 = 0u32
+    pub ps_netdrop: u32 = 0u32
+}
+
+pub struct PcapHandleData {
+    pub kind: u8
+    pub source: str
+    pub host_id: u64         // file_id for Offline, live host_id for Live
+    pub swapped: bool
+    pub nano: bool
+    pub version_major: u16
+    pub version_minor: u16
+    pub break_loop: bool
+    pub linktype: i32
+    pub snaplen: i32
+    pub promisc: i32
+    pub timeout_ms: i32
+    pub bufsize: i32
+    pub rfmon: i32
+    pub immediate: i32
+    pub nonblock: i32
+    pub tstamp_type: i32
+    pub tstamp_precision: i32
+    pub has_filter: bool
+    pub filter: Vec<BpfInsn>
+    pub stats: PcapStats
+    pub errbuf_va: u64       // 256-byte guest buffer
+    pub last_hdr_va: u64     // 16-byte guest PcapPkthdrWin32
+    pub last_pkt_va: u64     // guest packet buffer
+    pub last_pkt_cap: u64
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned package state (zero globals, zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct Win32T3NetRas3State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub epoch_ticks: u64
+
+    // Cached C-strings and local fallback allocations (reclaimed on destroy)
+    pub cstr_cache: Map<str, u64>
+    pub local_bstrs: Set<u64>
+    pub local_heap_ptrs: Set<u64>
+    pub local_snmp_ptrs: Set<u64>
+
+    // Shared COM tables (hnetcfg + netprofm)
+    pub vtables_ready: bool
+    pub vtable_vas: Vec<u64>
+    pub com_slot_map: Vec<u32>
+    pub next_obj_id: u32
+    pub com_depth: u32
+    pub live_counts: [u32; 3]
+    pub server_locks: [u32; 3]
+    pub objects: Map<u32, ComObj>
+    pub iface_map: Map<u64, IfaceEntry>
+    pub obj_iids: Map<u32, Vec<Guid>>
+
+    // hnetcfg state
+    pub fw_db: FirewallDb
+    pub enum_vars: Map<u32, EnumVariantData>
+    pub fw_apps: Map<u32, FwAppData>
+    pub fw_ports: Map<u32, FwPortData>
+    pub fw_rules: Map<u32, FwRuleData>
+    pub fw_radmins: Map<u32, FwRemoteAdminData>
+    pub fw_icmps: Map<u32, [bool; 10]>
+    pub spm_objs: Map<u32, UpnpMappingData>
+
+    // netprofm state
+    pub net_objs: Map<u32, NetworkRecord>
+    pub enum_nets: Map<u32, EnumNetsData>
+    pub conn_points: Map<u32, ConnPointData>
+    pub nlm_nets: Map<u32, Vec<NetworkRecord>>
+
+    // libcurl state (dense 0x00-top-byte u32 IDs)
+    pub next_curl_id: u32
+    pub curl_easy: Map<u64, CurlEasyData>
+    pub curl_multi: Map<u64, CurlMultiData>
+    pub curl_share: Set<u64>
+    pub curl_ver_info_va: u64
+    pub curl_ver_str_va: u64
+    pub curl_ver_banner_va: u64
+    pub curl_ver_protos_va: u64
+    pub curl_ver_feats_va: u64
+    pub curl_ver_ssl_va: u64
+    pub curl_ver_zlib_va: u64
+
+    // srvcli state
+    pub server_aliases: Vec<ServerAliasRecord>
+    pub local_alloc_ptrs: Set<u64>
+
+    // wlanapi state
+    pub next_wlan_id: u32
+    pub wlan_clients: Map<u64, WlanClientData>
+    pub wlan_cfg: WlanConfigData
+
+    // wpcap state + permanent 2 DataPtr globals (`pcap_version`, `eproto_db`)
+    pub next_pcap_id: u32
+    pub pcap_handles: Map<u64, PcapHandleData>
+    pub pcap_dumpers: Map<u64, u64>   // dumper_id -> host file_id
+    pub pcap_version_va: u64          // 28 B DataPtr
+    pub pcap_eproto_db_va: u64        // 112 B DataPtr (7 * 16 B)
+    pub pcap_bpf_img_va: u64          // 128 B scratch
+    pub pcap_status_buf_va: u64       // 64 B scratch
+    pub pcap_dlt_desc_va: u64         // 64 B scratch
+    pub pcap_ether_va: u64            // 6 B scratch
+    pub pcap_lookupdev_va: u64        // cached first device C-string
+}
+
+pub fn Win32T3NetRas3State.new() -> Win32T3NetRas3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3NetRas3State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Package-level constructor matching the uniform Wave W5 slice contract.
+pub fn new() -> Win32T3NetRas3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3NetRas3State.new()?
+}
+
+pub fn Win32T3NetRas3State.with_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3NetRas3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let .Some((ver_va, ep_va, img_va, st_va, dlt_va, eth_va)) = init_pcap_static_slab(mut heap) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    Win32T3NetRas3State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        epoch_ticks: port_guest_mem.cntvct()
+        cstr_cache: Map.new()
+        local_bstrs: Set.new()
+        local_heap_ptrs: Set.new()
+        local_snmp_ptrs: Set.new()
+        vtables_ready: false
+        vtable_vas: []
+        com_slot_map: []
+        next_obj_id: 1u32
+        com_depth: 0u32
+        live_counts: [0u32; 3]
+        server_locks: [0u32; 3]
+        objects: Map.new()
+        iface_map: Map.new()
+        obj_iids: Map.new()
+        fw_db: FirewallDb.new()
+        enum_vars: Map.new()
+        fw_apps: Map.new()
+        fw_ports: Map.new()
+        fw_rules: Map.new()
+        fw_radmins: Map.new()
+        fw_icmps: Map.new()
+        spm_objs: Map.new()
+        net_objs: Map.new()
+        enum_nets: Map.new()
+        conn_points: Map.new()
+        nlm_nets: Map.new()
+        next_curl_id: 0x00C0_0004u32
+        curl_easy: Map.new()
+        curl_multi: Map.new()
+        curl_share: Set.new()
+        curl_ver_info_va: 0u64
+        curl_ver_str_va: 0u64
+        curl_ver_banner_va: 0u64
+        curl_ver_protos_va: 0u64
+        curl_ver_feats_va: 0u64
+        curl_ver_ssl_va: 0u64
+        curl_ver_zlib_va: 0u64
+        server_aliases: []
+        local_alloc_ptrs: Set.new()
+        next_wlan_id: 1u32
+        wlan_clients: Map.new()
+        wlan_cfg: WlanConfigData.new()
+        next_pcap_id: 0x0050_0010u32
+        pcap_handles: Map.new()
+        pcap_dumpers: Map.new()
+        pcap_version_va: ver_va
+        pcap_eproto_db_va: ep_va
+        pcap_bpf_img_va: img_va
+        pcap_status_buf_va: st_va
+        pcap_dlt_desc_va: dlt_va
+        pcap_ether_va: eth_va
+        pcap_lookupdev_va: 0u64
+    }
+}
+
+pub fn Win32T3NetRas3State.is_destroyed(st: Win32T3NetRas3State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, cancelling active host transfers, closing open
+/// host pcap capture/file handles, clearing all tables, and unmapping `st.heap`.
+pub fn Win32T3NetRas3State.destroy_with_host(
+    mut st: Win32T3NetRas3State,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    if st.destroyed { return }
+    let m_ids: Vec<u64> = []
+    for k in st.curl_multi.keys_view() { m_ids.push(k) }
+    for mid in m_ids.view_of() {
+        if st.curl_multi.remove(mid) is .Some(m) {
+            for e in m.entries.view_of() {
+                if e.state == MULTI_STATE_RUNNING && e.host_transfer_id != 0u64 {
+                    NetRas3Host.curl_async_cancel(e.host_transfer_id)
+                }
+            }
+        }
+    }
+    let p_ids: Vec<u64> = []
+    for k in st.pcap_handles.keys_view() { p_ids.push(k) }
+    for pid in p_ids.view_of() {
+        if st.pcap_handles.remove(pid) is .Some(ph) {
+            if ph.kind == PCAP_KIND_OFFLINE && ph.host_id != 0u64 {
+                NetRas3Host.pcap_file_close(ph.host_id)
+            } else if ph.kind == PCAP_KIND_LIVE && ph.host_id != 0u64 {
+                NetRas3Host.pcap_live_close(ph.host_id)
+            }
+        }
+    }
+    let d_ids: Vec<u64> = []
+    for k in st.pcap_dumpers.keys_view() { d_ids.push(k) }
+    for did in d_ids.view_of() {
+        if st.pcap_dumpers.remove(did) is .Some(fid) {
+            let _ = NetRas3Host.pcap_file_flush(fid)
+            NetRas3Host.pcap_file_close(fid)
+        }
+    }
+    st.cstr_cache.clear()
+    st.local_bstrs.clear()
+    st.local_heap_ptrs.clear()
+    st.local_snmp_ptrs.clear()
+    st.vtable_vas.clear()
+    st.com_slot_map.clear()
+    st.vtables_ready = false
+    st.live_counts = [0u32; 3]
+    st.server_locks = [0u32; 3]
+    st.objects.clear()
+    st.iface_map.clear()
+    st.obj_iids.clear()
+    st.fw_db = FirewallDb.new()
+    st.enum_vars.clear()
+    st.fw_apps.clear()
+    st.fw_ports.clear()
+    st.fw_rules.clear()
+    st.fw_radmins.clear()
+    st.fw_icmps.clear()
+    st.spm_objs.clear()
+    st.net_objs.clear()
+    st.enum_nets.clear()
+    st.conn_points.clear()
+    st.nlm_nets.clear()
+    st.curl_easy.clear()
+    st.curl_multi.clear()
+    st.curl_share.clear()
+    st.curl_ver_info_va = 0u64
+    st.curl_ver_str_va = 0u64
+    st.curl_ver_banner_va = 0u64
+    st.curl_ver_protos_va = 0u64
+    st.curl_ver_feats_va = 0u64
+    st.curl_ver_ssl_va = 0u64
+    st.curl_ver_zlib_va = 0u64
+    st.server_aliases.clear()
+    st.local_alloc_ptrs.clear()
+    st.wlan_clients.clear()
+    st.wlan_cfg = WlanConfigData.new()
+    st.pcap_handles.clear()
+    st.pcap_dumpers.clear()
+    st.pcap_version_va = 0u64
+    st.pcap_eproto_db_va = 0u64
+    st.pcap_bpf_img_va = 0u64
+    st.pcap_status_buf_va = 0u64
+    st.pcap_dlt_desc_va = 0u64
+    st.pcap_ether_va = 0u64
+    st.pcap_lookupdev_va = 0u64
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `NetRas3Host.Unavailable`.
+pub fn Win32T3NetRas3State.destroy(
+    mut st: Win32T3NetRas3State,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas3Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap helpers & dense 0x00-top-byte ID allocators
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: Win32T3NetRas3State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(
+    mut st: Win32T3NetRas3State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn next_curl_handle(mut st: Win32T3NetRas3State) -> u64 {
+    let v = st.next_curl_id
+    st.next_curl_id = wrap_add32(v, 4u32)
+    if st.next_curl_id == 0u32 { st.next_curl_id = 0x00C0_0004u32 }
+    v.to_u64()
+}
+
+pub fn next_pcap_handle(mut st: Win32T3NetRas3State) -> u64 {
+    let v = st.next_pcap_id
+    st.next_pcap_id = wrap_add32(v, 16u32)
+    if st.next_pcap_id == 0u32 { st.next_pcap_id = 0x0050_0010u32 }
+    v.to_u64()
+}

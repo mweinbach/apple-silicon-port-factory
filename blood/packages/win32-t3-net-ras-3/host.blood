@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{connect,hnetcfg,inetmib1,libcurl,netprofm,
+// srvcli,wlanapi,wpcap}.rs (Wine 12.0-rc2; Copyright the Wine project authors).
+
+/// Fail-closed host hook service `NetRas3Host` decoupling `win32_t3_net_ras_3` from:
+/// - Guest memory probing, guest Win64 callback invocation, process/local/BSTR/SNMP allocators
+/// - Network interface discovery (`getifaddrs` equivalent) for `connect`, `inetmib1`,
+///   `netprofm`, and `wpcap`
+/// - HTTP/HTTPS transfer execution (sync & async) for `libcurl.dll` (zero `std.crypto`,
+///   zero `pkg/tls`, zero `dlopen`/`libcurl.dylib`)
+/// - `netapi32` share catalog, SCM `LanmanServer` run state, and SD validation for `srvcli.dll`
+/// - `advapi32` SDDL evaluation, HMAC-SHA256 (empty key) for PSD IE tags, and WLAN
+///   interface enumeration for `wlanapi.dll`
+/// - Optional native BPF compilation, live packet capture, and VFS `.pcap` file I/O for `wpcap.dll`
+///
+/// The default `NetRas3Host.Unavailable` layer fails closed on every host operation
+/// without faking connectivity, HTTP/TLS transfers, authorization, or packet capture.
+namespace win32_t3_net_ras_3
+
+// ---------------------------------------------------------------------------
+// Network interface snapshot types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct NetIpv4Addr {
+    pub addr: [u8; 4] = [0u8; 4]
+    pub mask: [u8; 4] = [0u8; 4]
+    pub has_mask: bool = false
+    pub broad: [u8; 4] = [0u8; 4]
+    pub has_broad: bool = false
+    pub dst: [u8; 4] = [0u8; 4]
+    pub has_dst: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct NetIpv6Addr {
+    pub addr: [u8; 16] = [0u8; 16]
+    pub mask: [u8; 16] = [0u8; 16]
+    pub has_mask: bool = false
+    pub scope_id: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct NetIfaceInfo {
+    pub index: u32
+    pub name: str
+    pub is_up: bool
+    pub is_running: bool
+    pub is_loopback: bool
+    pub mtu: i32
+    pub mac: Vec<u8>
+    pub ipv4: Vec<NetIpv4Addr>
+    pub ipv6: Vec<NetIpv6Addr>
+}
+
+// ---------------------------------------------------------------------------
+// libcurl host transport & capability types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CurlVersionCaps {
+    pub version_banner: str
+    pub ssl_version: Option<str>
+    pub libz_version: Option<str>
+    pub has_ipv6: bool
+    pub has_ssl: bool
+    pub has_libz: bool
+    pub has_http: bool
+}
+
+@derive(Eq, Show)
+pub struct CurlTransferReq {
+    pub url: str
+    pub port_override: u16
+    pub method: str
+    pub explicit_custom_method: bool
+    pub nobody: bool
+    pub body: Vec<u8>
+    pub is_post_default_ct: bool
+    pub custom_headers: Vec<str>
+    pub user_agent: Option<str>
+    pub referer: Option<str>
+    pub autoreferer: bool
+    pub cookie: Option<str>
+    pub range: Option<str>
+    pub resume_from: i64
+    pub basic_auth: Option<str>
+    pub bearer_token: Option<str>
+    pub allow_basic_auth: bool
+    pub unrestricted_auth: bool
+    pub accept_encoding: Option<str>
+    pub http_content_decoding: bool
+    pub follow_location: bool
+    pub max_redirs: i32
+    pub postredir: i32
+    pub fail_on_error: bool
+    pub timeout_ms: u64
+    pub connect_timeout_ms: u64
+    pub ssl_verifypeer: bool
+    pub ssl_verifyhost: bool
+    pub tcp_nodelay: bool
+    pub tcp_keepalive: bool
+    pub tcp_keepidle: u32
+    pub tcp_keepintvl: u32
+    pub ipresolve: i32
+    pub allowed_protocols: u32
+    pub redir_protocols: u32
+    pub max_filesize: i64
+    pub default_protocol: Option<str>
+    pub request_target: Option<str>
+    pub resolve_entries: Vec<str>
+    pub buffer_size: u64
+}
+
+@derive(Default, Show)
+pub struct CurlHeadMeta {
+    pub response_code: i32 = 0i32
+    pub header_size: i32 = 0i32
+    pub request_size: i32 = 0i32
+    pub redirect_count: i32 = 0i32
+    pub num_connects: i32 = 0i32
+    pub primary_port: i32 = 0i32
+    pub local_port: i32 = 0i32
+    pub protocol: i32 = 0i32
+    pub condition_unmet: i32 = 0i32
+    pub httpauth_avail: i32 = 0i32
+    pub proxyauth_avail: i32 = 0i32
+    pub retry_after: i64 = 0i64
+    pub content_length_download: i64 = -1i64
+    pub effective_url: str = ""
+    pub content_type: Option<str> = .None
+    pub redirect_url: Option<str> = .None
+    pub primary_ip: Option<str> = .None
+    pub local_ip: Option<str> = .None
+    pub scheme: str = ""
+    pub effective_method: str = ""
+    pub namelookup_time: f64 = 0.0
+    pub connect_time: f64 = 0.0
+    pub appconnect_time: f64 = 0.0
+    pub pretransfer_time: f64 = 0.0
+    pub starttransfer_time: f64 = 0.0
+    pub redirect_time: f64 = 0.0
+}
+
+@derive(Default, Show)
+pub struct CurlTransferOutcome {
+    pub code: i32 = 0i32
+    pub error_msg: Option<str> = .None
+    pub size_download: i64 = 0i64
+    pub size_upload: i64 = 0i64
+    pub content_length_upload: i64 = 0i64
+    pub total_time: f64 = 0.0
+    pub os_errno: i32 = 0i32
+    pub ssl_verifyresult: i32 = 0i32
+}
+
+@derive(Show)
+pub struct CurlSyncResult {
+    pub head: Option<CurlHeadMeta>
+    pub header_lines: Vec<Vec<u8>>
+    pub body_chunks: Vec<Vec<u8>>
+    pub outcome: CurlTransferOutcome
+}
+
+@derive(Show)
+pub enum CurlTransferEvent {
+    Head(CurlHeadMeta)
+    HeaderLine(Vec<u8>)
+    BodyChunk(Vec<u8>)
+    Progress { dltotal: i64, dlnow: i64, ultotal: i64, ulnow: i64 }
+}
+
+@derive(Show)
+pub struct CurlPollResult {
+    pub events: Vec<CurlTransferEvent>
+    pub finished: Option<CurlTransferOutcome>
+}
+
+// ---------------------------------------------------------------------------
+// srvcli host catalog & validation types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SdValidateResult {
+    Valid(u32)
+    Invalid
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerStatsResult {
+    Running { start_secs: u32, perm_errors: u32 }
+    NotStarted
+    AccessDenied
+    ActiveUsesUnsupported
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct Share503Record {
+    pub netname: str
+    pub share_type: u32
+    pub remark: str
+    pub permissions: u32
+    pub max_uses: u32
+    pub current_uses: u32
+    pub path: Option<str>
+    pub passwd: Option<str>
+    pub servername: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ShareEnumResult {
+    pub status: u32
+    pub rows: Vec<Share503Record>
+    pub total_entries: u32
+    pub next_resume: u32
+}
+
+@derive(Eq, Show)
+pub struct ShareGetResult {
+    pub status: u32
+    pub row: Option<Share503Record>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ShareMutResult {
+    pub status: u32 = 0u32
+    pub parm_err: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// wlanapi host types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct WlanIfaceDesc {
+    pub guid: Guid
+    pub description: str
+    pub state: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SddlCheckResult {
+    Granted(u32)
+    Invalid(u32)
+    Unavailable
+}
+
+// ---------------------------------------------------------------------------
+// wpcap BPF, file, and live capture host types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct BpfInsn {
+    pub code: u16 = 0u16
+    pub jt: u8 = 0u8
+    pub jf: u8 = 0u8
+    pub k: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub enum PcapCompileResult {
+    Compiled(Vec<BpfInsn>)
+    SyntaxError(str)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum PcapLiveOpenResult {
+    Opened { host_id: u64, linktype: i32, snaplen: i32 }
+    Failed(str)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum PcapLiveReadResult {
+    Packet { tv_sec: i32, tv_usec: i32, caplen: u32, origlen: u32, data: Vec<u8> }
+    Timeout
+    Break
+    Error(str)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum PcapFileOpenResult {
+    Opened(u64)
+    Failed(str)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum PcapFileReadResult {
+    Bytes(Vec<u8>)
+    Eof
+    Error(str)
+    Unavailable
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host hook service
+// ---------------------------------------------------------------------------
+
+/// Host hook service for `win32_t3_net_ras_3`.
+pub service NetRas3Host default NetRas3Host.Unavailable {
+    // Memory probing, guest callbacks, and allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn local_alloc(bytes: u64) -> u64
+    fn local_free(ptr: u64) -> bool
+    fn net_buf_alloc(bytes: u64) -> u64
+    fn net_buf_free(ptr: u64) -> bool
+    fn snmp_alloc(bytes: u64) -> u64
+    fn snmp_free(ptr: u64) -> bool
+    fn sys_alloc_string(text: str) -> u64
+    fn sys_free_string(bstr: u64) -> bool
+
+    // Clock, identity, and network interfaces
+    fn now_filetime() -> u64
+    fn snmp_uptime_ticks() -> Option<u32>
+    fn computer_name() -> Option<str>
+    fn list_network_interfaces() -> Option<Vec<NetIfaceInfo>>
+
+    // libcurl HTTP/HTTPS transport (zero std.crypto / pkg/tls / dlopen here)
+    fn curl_is_offline() -> bool
+    fn curl_version_caps() -> Option<CurlVersionCaps>
+    fn curl_execute_sync(req: CurlTransferReq) -> Option<CurlSyncResult>
+    fn curl_async_start(req: CurlTransferReq) -> Option<u64>
+    fn curl_async_poll(transfer_id: u64) -> Option<CurlPollResult>
+    fn curl_async_cancel(transfer_id: u64)
+    fn curl_async_wait(transfer_ids: [u64], timeout_ms: i32) -> bool
+
+    // srvcli netapi32 share catalog, SCM state, and SD validation
+    fn validate_and_measure_sd(sd_va: u64) -> SdValidateResult
+    fn share_enum(resume: u32) -> ShareEnumResult
+    fn share_get_info(netname: str) -> ShareGetResult
+    fn share_add(rec: Share503Record) -> ShareMutResult
+    fn share_set_info(rec: Share503Record) -> ShareMutResult
+    fn share_del_ex(netname: str) -> u32
+    fn server_stats_query() -> ServerStatsResult
+
+    // wlanapi crypto/SDDL/interface hooks
+    fn wlan_enum_interfaces() -> Option<Vec<WlanIfaceDesc>>
+    fn wlan_eval_sddl(sddl: str) -> SddlCheckResult
+    fn hmac_sha256_empty_key(data: [u8]) -> Option<[u8; 32]>
+
+    // wpcap optional compiler, live capture, and VFS file I/O hooks
+    fn pcap_compile_bpf(linktype: i32, snaplen: i32, expr: str, optimize: i32, netmask: u32) -> PcapCompileResult
+    fn pcap_live_open(iface: str, snaplen: i32, promisc: i32, to_ms: i32) -> PcapLiveOpenResult
+    fn pcap_live_close(host_id: u64)
+    fn pcap_live_breakloop(host_id: u64)
+    fn pcap_live_setfilter(host_id: u64, insns: [BpfInsn]) -> i32
+    fn pcap_live_read(host_id: u64) -> PcapLiveReadResult
+    fn pcap_live_send(host_id: u64, data: [u8]) -> i32
+    fn pcap_live_setnonblock(host_id: u64, nonblock: i32) -> i32
+    fn pcap_live_getnonblock(host_id: u64) -> i32
+    fn pcap_file_open_read(win_path: str) -> PcapFileOpenResult
+    fn pcap_file_open_create(win_path: str) -> PcapFileOpenResult
+    fn pcap_file_open_append(win_path: str) -> PcapFileOpenResult
+    fn pcap_file_exists(win_path: str) -> bool
+    fn pcap_file_read_exact(file_id: u64, len: u64) -> PcapFileReadResult
+    fn pcap_file_write_all(file_id: u64, data: [u8]) -> bool
+    fn pcap_file_flush(file_id: u64) -> bool
+    fn pcap_file_tell(file_id: u64) -> i64
+    fn pcap_file_close(file_id: u64)
+}
+
+/// Fail-closed default `NetRas3Host` layer when no external host is wired.
+pub layer NetRas3Host.Unavailable: NetRas3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn net_buf_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn net_buf_free(_ptr: u64) -> bool { false }
+    fn snmp_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn snmp_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_text: str) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+
+    fn now_filetime() -> u64 { 0u64 }
+    fn snmp_uptime_ticks() -> Option<u32> { .None }
+    fn computer_name() -> Option<str> { .None }
+    fn list_network_interfaces() -> Option<Vec<NetIfaceInfo>> { .None }
+
+    fn curl_is_offline() -> bool { false }
+    fn curl_version_caps() -> Option<CurlVersionCaps> { .None }
+    fn curl_execute_sync(_req: CurlTransferReq) -> Option<CurlSyncResult> { .None }
+    fn curl_async_start(_req: CurlTransferReq) -> Option<u64> { .None }
+    fn curl_async_poll(_transfer_id: u64) -> Option<CurlPollResult> { .None }
+    fn curl_async_cancel(_transfer_id: u64) {}
+    fn curl_async_wait(_transfer_ids: [u64], _timeout_ms: i32) -> bool { false }
+
+    fn validate_and_measure_sd(_sd_va: u64) -> SdValidateResult { .Unavailable }
+    fn share_enum(_resume: u32) -> ShareEnumResult {
+        ShareEnumResult { status: ERROR_NOT_SUPPORTED, rows: [], total_entries: 0u32, next_resume: 0u32 }
+    }
+    fn share_get_info(_netname: str) -> ShareGetResult {
+        ShareGetResult { status: ERROR_NOT_SUPPORTED, row: .None }
+    }
+    fn share_add(_rec: Share503Record) -> ShareMutResult {
+        ShareMutResult { status: ERROR_NOT_SUPPORTED, parm_err: 0u32 }
+    }
+    fn share_set_info(_rec: Share503Record) -> ShareMutResult {
+        ShareMutResult { status: ERROR_NOT_SUPPORTED, parm_err: 0u32 }
+    }
+    fn share_del_ex(_netname: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn server_stats_query() -> ServerStatsResult { .Unavailable }
+
+    fn wlan_enum_interfaces() -> Option<Vec<WlanIfaceDesc>> { .None }
+    fn wlan_eval_sddl(_sddl: str) -> SddlCheckResult { .Unavailable }
+    fn hmac_sha256_empty_key(_data: [u8]) -> Option<[u8; 32]> { .None }
+
+    fn pcap_compile_bpf(_lt: i32, _snap: i32, _expr: str, _opt: i32, _mask: u32) -> PcapCompileResult { .Unavailable }
+    fn pcap_live_open(_iface: str, _snap: i32, _promisc: i32, _to_ms: i32) -> PcapLiveOpenResult { .Unavailable }
+    fn pcap_live_close(_host_id: u64) {}
+    fn pcap_live_breakloop(_host_id: u64) {}
+    fn pcap_live_setfilter(_host_id: u64, _insns: [BpfInsn]) -> i32 { -1i32 }
+    fn pcap_live_read(_host_id: u64) -> PcapLiveReadResult { .Unavailable }
+    fn pcap_live_send(_host_id: u64, _data: [u8]) -> i32 { -1i32 }
+    fn pcap_live_setnonblock(_host_id: u64, _nonblock: i32) -> i32 { -1i32 }
+    fn pcap_live_getnonblock(_host_id: u64) -> i32 { -1i32 }
+    fn pcap_file_open_read(_win_path: str) -> PcapFileOpenResult { .Unavailable }
+    fn pcap_file_open_create(_win_path: str) -> PcapFileOpenResult { .Unavailable }
+    fn pcap_file_open_append(_win_path: str) -> PcapFileOpenResult { .Unavailable }
+    fn pcap_file_exists(_win_path: str) -> bool { false }
+    fn pcap_file_read_exact(_file_id: u64, _len: u64) -> PcapFileReadResult { .Unavailable }
+    fn pcap_file_write_all(_file_id: u64, _data: [u8]) -> bool { false }
+    fn pcap_file_flush(_file_id: u64) -> bool { false }
+    fn pcap_file_tell(_file_id: u64) -> i64 { -1i64 }
+    fn pcap_file_close(_file_id: u64) {}
+}

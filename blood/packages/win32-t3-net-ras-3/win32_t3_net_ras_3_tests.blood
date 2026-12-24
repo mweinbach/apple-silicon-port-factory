@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/{connect,hnetcfg,inetmib1,libcurl,netprofm,
+// srvcli,wlanapi,wpcap}.rs test contracts (Wine 12.0-rc2; Copyright the Wine project authors).
+
+/// Unit tests for `win32_t3_net_ras_3` (Wave W5 slot `0xA6`, 8 DLLs).
+namespace win32_t3_net_ras_3
+
+priv const GFN_CURL_WRITE: u64 = 0x3A00_0010u64
+priv const GFN_CURL_HDR: u64 = 0x3A00_0020u64
+
+priv const SC_ONLINE: u64 = 0u64          // u32
+priv const SC_CURL_OFFLINE: u64 = 4u64    // u32
+priv const SC_CURL_MOCK: u64 = 8u64       // u32
+priv const SC_CURL_WRITTEN: u64 = 12u64   // u32
+priv const SC_CURL_HDRS: u64 = 16u64      // u32
+priv const SC_CURL_POLLS: u64 = 20u64     // u32
+priv const SC_SDDL_ON: u64 = 24u64        // u32
+priv const SC_SDDL_MASK: u64 = 28u64      // u32
+priv const SC_HMAC_ON: u64 = 32u64        // u32
+priv const SC_PCAP_FILE_LEN: u64 = 36u64  // u32
+priv const SC_PCAP_FILE_POS: u64 = 40u64  // u32
+priv const SC_SRV_ON: u64 = 44u64         // u32
+priv const SC_CURL_BUF: u64 = 64u64       // 128 B
+priv const SC_PCAP_FILE: u64 = 256u64     // 256 B
+
+priv layer MockNetRas3Host(sc: u64): NetRas3Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == GFN_CURL_WRITE && args.len() >= 3u64 {
+            let n = args[2u64]
+            let prev = rd_u32(sc + SC_CURL_WRITTEN).to_u64()
+            if prev + n <= 128u64 {
+                let b = rd_bytes(args[0u64], n)
+                wr_bytes(sc + SC_CURL_BUF + prev, b.view_of())
+            }
+            wr_u32(sc + SC_CURL_WRITTEN, low_u32(prev + n))
+            return .Some(n)
+        }
+        if fn_va == GFN_CURL_HDR && args.len() >= 3u64 {
+            wr_u32(sc + SC_CURL_HDRS, rd_u32(sc + SC_CURL_HDRS) + 1u32)
+            return .Some(args[2u64])
+        }
+        .None
+    }
+    fn heap_alloc(_b: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_free(_p: u64) -> bool { false }
+    fn local_alloc(_b: u64) -> u64 { 0u64 }
+    fn local_free(_p: u64) -> bool { false }
+    fn net_buf_alloc(_b: u64) -> u64 { 0u64 }
+    fn net_buf_free(_p: u64) -> bool { false }
+    fn snmp_alloc(_b: u64) -> u64 { 0u64 }
+    fn snmp_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> u64 { 0u64 }
+    fn sys_free_string(_b: u64) -> bool { false }
+
+    fn now_filetime() -> u64 { 133_000_000_000_000_000u64 }
+    fn snmp_uptime_ticks() -> Option<u32> { .Some(1234u32) }
+    fn computer_name() -> Option<str> { .Some("TESTHOST") }
+    fn list_network_interfaces() -> Option<Vec<NetIfaceInfo>> {
+        if rd_u32(sc + SC_ONLINE) == 0u32 { return .None }
+        let v4 = NetIpv4Addr {
+            addr: [192u8, 168u8, 1u8, 10u8]
+            mask: [255u8, 255u8, 255u8, 0u8]
+            has_mask: true
+            broad: [192u8, 168u8, 1u8, 255u8]
+            has_broad: true
+            dst: [0u8; 4]
+            has_dst: false
+        }
+        .Some([
+            NetIfaceInfo {
+                index: 1u32
+                name: "lo0"
+                is_up: true
+                is_running: true
+                is_loopback: true
+                mtu: 16384i32
+                mac: []
+                ipv4: []
+                ipv6: []
+            }
+            NetIfaceInfo {
+                index: 2u32
+                name: "en0"
+                is_up: true
+                is_running: true
+                is_loopback: false
+                mtu: 1500i32
+                mac: [0x02u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+                ipv4: [v4]
+                ipv6: []
+            }
+        ])
+    }
+
+    fn curl_is_offline() -> bool { rd_u32(sc + SC_CURL_OFFLINE) != 0u32 }
+    fn curl_version_caps() -> Option<CurlVersionCaps> {
+        if rd_u32(sc + SC_CURL_MOCK) == 0u32 { return .None }
+        .Some(CurlVersionCaps {
+            version_banner: "libcurl/8.7.1 host-tls/1.0"
+            ssl_version: .Some("host-tls/1.0")
+            libz_version: .Some("1.3.1")
+            has_ipv6: true
+            has_ssl: true
+            has_libz: true
+            has_http: true
+        })
+    }
+    fn curl_execute_sync(req: CurlTransferReq) -> Option<CurlSyncResult> {
+        if rd_u32(sc + SC_CURL_MOCK) == 0u32 { return .None }
+        let meta = CurlHeadMeta.default()
+        meta.response_code = 200i32
+        meta.effective_url = req.url.clone()
+        meta.content_type = .Some("text/plain")
+        meta.content_length_download = 5i64
+        meta.scheme = "https"
+        meta.effective_method = req.method.clone()
+        let out = CurlTransferOutcome.default()
+        out.code = CURLE_OK
+        out.size_download = 5i64
+        out.total_time = 0.25
+        .Some(CurlSyncResult {
+            head: .Some(move meta)
+            header_lines: [std.bytes.of_str("HTTP/1.1 200 OK\r\n")]
+            body_chunks: [std.bytes.of_str("hello")]
+            outcome: move out
+        })
+    }
+    fn curl_async_start(_req: CurlTransferReq) -> Option<u64> {
+        if rd_u32(sc + SC_CURL_MOCK) == 0u32 { return .None }
+        .Some(77u64)
+    }
+    fn curl_async_poll(_tid: u64) -> Option<CurlPollResult> {
+        let p = rd_u32(sc + SC_CURL_POLLS) + 1u32
+        wr_u32(sc + SC_CURL_POLLS, p)
+        if p == 1u32 {
+            return .Some(CurlPollResult { events: [.BodyChunk(std.bytes.of_str("ok"))], finished: .None })
+        }
+        let out = CurlTransferOutcome.default()
+        out.code = CURLE_OK
+        out.size_download = 2i64
+        .Some(CurlPollResult { events: [], finished: .Some(move out) })
+    }
+    fn curl_async_cancel(_tid: u64) {}
+    fn curl_async_wait(_ids: [u64], _timeout_ms: i32) -> bool { true }
+
+    fn validate_and_measure_sd(_sd_va: u64) -> SdValidateResult { .Unavailable }
+    fn share_enum(_resume: u32) -> ShareEnumResult {
+        if rd_u32(sc + SC_SRV_ON) == 0u32 {
+            return ShareEnumResult { status: ERROR_NOT_SUPPORTED, rows: [], total_entries: 0u32, next_resume: 0u32 }
+        }
+        ShareEnumResult {
+            status: NERR_SUCCESS
+            rows: [Share503Record {
+                netname: "Public"
+                share_type: 0u32
+                remark: "Shared"
+                permissions: 0u32
+                max_uses: std.u32.MAX
+                current_uses: 0u32
+                path: .Some("C:\\Public")
+                passwd: .None
+                servername: .None
+            }]
+            total_entries: 1u32
+            next_resume: 0u32
+        }
+    }
+    fn share_get_info(netname: str) -> ShareGetResult {
+        if rd_u32(sc + SC_SRV_ON) == 0u32 { return ShareGetResult { status: ERROR_NOT_SUPPORTED, row: .None } }
+        if std.text.eq_ignore_ascii_case(netname, "Public") {
+            return ShareGetResult {
+                status: NERR_SUCCESS
+                row: .Some(Share503Record {
+                    netname: "Public", share_type: 0u32, remark: "Shared", permissions: 0u32,
+                    max_uses: std.u32.MAX, current_uses: 0u32, path: .Some("C:\\Public"), passwd: .None, servername: .None,
+                })
+            }
+        }
+        ShareGetResult { status: NERR_NET_NAME_NOT_FOUND, row: .None }
+    }
+    fn share_add(_rec: Share503Record) -> ShareMutResult {
+        ShareMutResult { status: if rd_u32(sc + SC_SRV_ON) != 0u32 { NERR_SUCCESS } else { ERROR_NOT_SUPPORTED }, parm_err: 0u32 }
+    }
+    fn share_set_info(_rec: Share503Record) -> ShareMutResult {
+        ShareMutResult { status: if rd_u32(sc + SC_SRV_ON) != 0u32 { NERR_SUCCESS } else { ERROR_NOT_SUPPORTED }, parm_err: 0u32 }
+    }
+    fn share_del_ex(_netname: str) -> u32 {
+        if rd_u32(sc + SC_SRV_ON) != 0u32 { NERR_SUCCESS } else { ERROR_NOT_SUPPORTED }
+    }
+    fn server_stats_query() -> ServerStatsResult {
+        if rd_u32(sc + SC_SRV_ON) != 0u32 { .Running { start_secs: 42u32, perm_errors: 3u32 } } else { .Unavailable }
+    }
+
+    fn wlan_enum_interfaces() -> Option<Vec<WlanIfaceDesc>> { .None }
+    fn wlan_eval_sddl(_sddl: str) -> SddlCheckResult {
+        if rd_u32(sc + SC_SDDL_ON) == 0u32 { return .Unavailable }
+        .Granted(rd_u32(sc + SC_SDDL_MASK))
+    }
+    fn hmac_sha256_empty_key(_data: [u8]) -> Option<[u8; 32]> {
+        if rd_u32(sc + SC_HMAC_ON) == 0u32 { return .None }
+        let d = [0u8; 32]
+        d[0u64] = 0xF8u8
+        d[1u64] = 0xCBu8
+        d[2u64] = 0x35u8
+        d[3u64] = 0x15u8
+        .Some(d)
+    }
+
+    fn pcap_compile_bpf(_lt: i32, _snap: i32, _e: str, _o: i32, _m: u32) -> PcapCompileResult { .Unavailable }
+    fn pcap_live_open(_i: str, _s: i32, _p: i32, _t: i32) -> PcapLiveOpenResult { .Unavailable }
+    fn pcap_live_close(_h: u64) {}
+    fn pcap_live_breakloop(_h: u64) {}
+    fn pcap_live_setfilter(_h: u64, _ins: [BpfInsn]) -> i32 { -1i32 }
+    fn pcap_live_read(_h: u64) -> PcapLiveReadResult { .Unavailable }
+    fn pcap_live_send(_h: u64, _d: [u8]) -> i32 { -1i32 }
+    fn pcap_live_setnonblock(_h: u64, _nb: i32) -> i32 { -1i32 }
+    fn pcap_live_getnonblock(_h: u64) -> i32 { -1i32 }
+    fn pcap_file_open_read(_p: str) -> PcapFileOpenResult {
+        if rd_u32(sc + SC_PCAP_FILE_LEN) == 0u32 { return .Unavailable }
+        wr_u32(sc + SC_PCAP_FILE_POS, 0u32)
+        .Opened(11u64)
+    }
+    fn pcap_file_open_create(_p: str) -> PcapFileOpenResult {
+        wr_u32(sc + SC_PCAP_FILE_LEN, 0u32)
+        wr_u32(sc + SC_PCAP_FILE_POS, 0u32)
+        .Opened(12u64)
+    }
+    fn pcap_file_open_append(_p: str) -> PcapFileOpenResult { .Opened(12u64) }
+    fn pcap_file_exists(_p: str) -> bool { rd_u32(sc + SC_PCAP_FILE_LEN) > 0u32 }
+    fn pcap_file_read_exact(_fid: u64, len: u64) -> PcapFileReadResult {
+        let pos = rd_u32(sc + SC_PCAP_FILE_POS).to_u64()
+        let total = rd_u32(sc + SC_PCAP_FILE_LEN).to_u64()
+        if pos >= total { return .Eof }
+        if pos + len > total { return .Error("eof") }
+        let b = rd_bytes(sc + SC_PCAP_FILE + pos, len)
+        wr_u32(sc + SC_PCAP_FILE_POS, low_u32(pos + len))
+        .Bytes(move b)
+    }
+    fn pcap_file_write_all(_fid: u64, data: [u8]) -> bool {
+        let total = rd_u32(sc + SC_PCAP_FILE_LEN).to_u64()
+        if total + data.len() > 256u64 { return false }
+        wr_bytes(sc + SC_PCAP_FILE + total, data)
+        wr_u32(sc + SC_PCAP_FILE_LEN, low_u32(total + data.len()))
+        true
+    }
+    fn pcap_file_flush(_fid: u64) -> bool { true }
+    fn pcap_file_tell(_fid: u64) -> i64 { rd_u32(sc + SC_PCAP_FILE_LEN).to_i64() }
+    fn pcap_file_close(_fid: u64) {}
+}
+
+priv fn t_call_com(
+    mut st: Win32T3NetRas3State,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let tok = rd_u64(rd_u64(obj) + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, tok, Win64Args.from_host_call(obj, a1, a2, a3, 0u64)) else {
+        assert false
+        return E_FAIL
+    }
+    low_u32(r).cast_signed()
+}
+
+priv fn t_cstr(mut st: Win32T3NetRas3State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_heap_cstr(mut st.heap, s) ?? 0u64
+}
+
+priv fn t_wstr(mut st: Win32T3NetRas3State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = state_heap_alloc(mut st, enc.len(), false)
+    wr_bytes(p, enc.view_of())
+    p
+}
+
+priv fn t_disp(
+    mut st: Win32T3NetRas3State,
+    dll: str,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, name, Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+test "net_ras_3_band_tables_registration_and_destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_A600_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END <= BAND_END
+    assert EXPORT_COUNT == 220u64
+    assert DATA_EXPORT_COUNT == 2u64
+    assert FORWARD_COUNT == 35u64
+    assert ORDINAL_EXPORT_COUNT == 0u64
+    assert SLICE_DLL_NAMES.len() == 8u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 8u64
+    assert ordinal_exports().is_empty()
+    assert forward_exports().len() == 35u64
+
+    // Unique (dll, symbol) and round-trip lookup + VA decode.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert ordinal_for_id(id).is_none()
+        assert seen.insert("$dll!$name")
+        assert export_id_by_name(dll, name) == .Some(id)
+        let .Some(va) = export_va(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+    }
+    assert export_id_by_name("NPCAP.DLL", "pcap_lib_version") == export_id_by_name("wpcap.dll", "pcap_lib_version")
+
+    // Invalid registration base/stride/overflow.
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let dexps = data_exports(st)
+        assert dexps.len() == 2u64
+        assert dexps[0u64].name == "eproto_db"
+        assert dexps[1u64].name == "pcap_version"
+        assert dexps[1u64].va == st.pcap_version_va
+
+        // Preserve concrete FnPtr/DataPtr, upgrade WineStub/Forward for FnPtr, preserve Forward for Forward.
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("connect.dll", .Name("IsInternetConnected"), .FnPtr(0x1234_5678u64))
+        reg.register_export("connect.dll", .Name("HrIsInternetConnected"), .WineStub { module: "connect", key: .Name("HrIsInternetConnected"), syscall: false })
+        reg.register_forward("libcurl.dll", .Name("curl_version"), "other.dll", .Name("Missing"))
+        reg.register_export("wpcap.dll", .Name("eproto_db"), .DataPtr(0x9999_0000u64))
+        reg.register_forward("srvcli.dll", .Name("NetShareEnum"), "custom.dll", .Name("NetShareEnum"))
+
+        let stats = register_all_exports_with_stats(mut reg, st)
+        assert stats.fn_added == 219u64
+        assert stats.data_added == 1u64
+        assert stats.fwd_added == 34u64
+        assert stats.skipped_existing == 3u64
+        assert (try reg.resolve_name("connect.dll", "IsInternetConnected")) == .Ok(.FnPtr(0x1234_5678u64))
+        assert (try reg.resolve_name("connect.dll", "HrIsInternetConnected")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("libcurl.dll", "curl_version")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("wpcap.dll", "eproto_db")) == .Ok(.DataPtr(0x9999_0000u64))
+        assert (try reg.resolve_name("wpcap.dll", "pcap_version")) == .Ok(.DataPtr(st.pcap_version_va))
+
+        // Destroy idempotency & post-destroy rejection.
+        st.destroy()
+        assert st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_by_id(mut st, 0u32, Win64Args.default()).is_none()
+        st.destroy()
+    }
+}
+
+test "net_ras_3_connect_inetmib1_hnetcfg_netprofm" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let sc = state_heap_alloc(mut st, 1024u64, true)
+        provide { MockNetRas3Host(sc) } {
+            // connect.dll fails closed to S_FALSE when offline, S_OK when online.
+            assert t_disp(mut st, "connect.dll", "IsInternetConnected", 0u64, 0u64, 0u64, 0u64) == ret_i32(S_FALSE)
+            let nm = t_wstr(mut st, "MyVPN")
+            assert t_disp(mut st, "connect.dll", "IsUniqueConnectionName", nm, 0u64, 0u64, 0u64) == 1u64
+            wr_u32(sc + SC_ONLINE, 1u32)
+            assert t_disp(mut st, "connect.dll", "IsInternetConnected", 0u64, 0u64, 0u64, 0u64) == ret_i32(S_OK)
+
+            // inetmib1.dll SnmpExtensionInit + GETNEXT from root.
+            let ev = state_heap_alloc(mut st, 8u64, true)
+            let oid = state_heap_alloc(mut st, 12u64, true)
+            assert t_disp(mut st, "inetmib1.dll", "SnmpExtensionInit", 0u64, ev, oid, 0u64) == 1u64
+            assert rd_u32(oid) == 6u32
+            assert t_disp(mut st, "inetmib1.dll", "SnmpExtensionTrap", 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // hnetcfg.dll DllGetClassObject -> INetFwMgr + DllCanUnloadNow.
+            let clsid_va = state_heap_alloc(mut st, 16u64, true)
+            let iid_va = state_heap_alloc(mut st, 16u64, true)
+            let out_va = state_heap_alloc(mut st, 8u64, true)
+            wr_guid(clsid_va, CLSID_NET_FW_MGR)
+            wr_guid(iid_va, IID_ICLASSFACTORY)
+            assert t_disp(mut st, "hnetcfg.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64) == ret_i32(S_OK)
+            assert try_get_class_object(mut st, "", Win64Args.from_host_call(clsid_va, iid_va, out_va, 0u64, 0u64)) == .Some(S_OK)
+            let cf = rd_u64(out_va)
+            assert cf != 0u64
+            wr_guid(iid_va, IID_INET_FW_MGR)
+            let mgr_out = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, cf, 3u64, 0u64, iid_va, mgr_out) == S_OK
+            let mgr = rd_u64(mgr_out)
+            assert t_disp(mut st, "hnetcfg.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64) == ret_i32(S_FALSE)
+            let _ = t_call_com(mut st, mgr, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_com(mut st, cf, 2u64, 0u64, 0u64, 0u64)
+            assert t_disp(mut st, "hnetcfg.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64) == ret_i32(S_OK)
+
+            // netprofm.dll INetworkListManager connected check (online=1).
+            wr_guid(clsid_va, CLSID_NETWORK_LIST_MANAGER)
+            wr_guid(iid_va, IID_ICLASSFACTORY)
+            assert t_disp(mut st, "netprofm.dll", "DllGetClassObject", clsid_va, iid_va, out_va, 0u64) == ret_i32(S_OK)
+            let ncf = rd_u64(out_va)
+            wr_guid(iid_va, IID_INETWORK_LIST_MANAGER)
+            let nlm_out = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, ncf, 3u64, 0u64, iid_va, nlm_out) == S_OK
+            let nlm = rd_u64(nlm_out)
+            let flag_va = state_heap_alloc(mut st, 2u64, true)
+            assert t_call_com(mut st, nlm, 11u64, flag_va, 0u64, 0u64) == S_OK
+            assert u16_to_i16(rd_u16(flag_va)) == VARIANT_TRUE
+            let _ = t_call_com(mut st, nlm, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_com(mut st, ncf, 2u64, 0u64, 0u64, 0u64)
+        }
+        st.destroy()
+    }
+}
+
+test "net_ras_3_libcurl_fail_closed_and_mocked" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Fail-closed under NetRas3Host.Unavailable.
+        let .Ok(st0) = (try new()) else { assert false; return }
+        provide { NetRas3Host.Unavailable } {
+            let ver = t_disp(mut st0, "libcurl.dll", "curl_version", 0u64, 0u64, 0u64, 0u64)
+            assert read_cstr_z(ver, 64u64) == "libcurl/8.7.1"
+            let vi = t_disp(mut st0, "libcurl.dll", "curl_version_info", 10u64, 0u64, 0u64, 0u64)
+            assert rd_i32(vi + 32u64) == CURL_VERSION_LARGEFILE
+            assert rd_u64(vi + 40u64) == 0u64
+
+            let e = t_disp(mut st0, "libcurl.dll", "curl_easy_init", 0u64, 0u64, 0u64, 0u64)
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_perform", e, 0u64, 0u64, 0u64) == ret_i32(CURLE_URL_MALFORMAT)
+            let ftp = t_cstr(mut st0, "ftp://example.com")
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_URL.cast_unsigned().to_u64(), ftp, 0u64) == 0u64
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_perform", e, 0u64, 0u64, 0u64) == ret_i32(CURLE_UNSUPPORTED_PROTOCOL)
+            let url = t_cstr(mut st0, "https://example.com")
+            let _ = t_disp(mut st0, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_URL.cast_unsigned().to_u64(), url, 0u64)
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_perform", e, 0u64, 0u64, 0u64) == ret_i32(CURLE_COULDNT_CONNECT)
+            // Unknown option & unsupported auth.
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_setopt", e, 99999u64, 0u64, 0u64) == ret_i32(CURLE_UNKNOWN_OPTION)
+            assert t_disp(mut st0, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_HTTPAUTH.cast_unsigned().to_u64(), 2u64, 0u64) == ret_i32(CURLE_NOT_BUILT_IN)
+            // Escape / unescape round trip.
+            let raw = t_cstr(mut st0, "a b/c")
+            let esc = t_disp(mut st0, "libcurl.dll", "curl_easy_escape", 0u64, raw, 0u64, 0u64)
+            assert read_cstr_z(esc, 64u64) == "a%20b%2Fc"
+            let olen = state_heap_alloc(mut st0, 4u64, true)
+            let dec = t_disp(mut st0, "libcurl.dll", "curl_easy_unescape", 0u64, esc, 0u64, olen)
+            assert read_cstr_z(dec, 64u64) == "a b/c"
+            assert rd_i32(olen) == 5i32
+            let _ = t_disp(mut st0, "libcurl.dll", "curl_free", esc, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st0, "libcurl.dll", "curl_free", dec, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st0, "libcurl.dll", "curl_easy_cleanup", e, 0u64, 0u64, 0u64)
+        }
+        st0.destroy()
+
+        // Mocked sync + multi transfer with guest callbacks.
+        let .Ok(st) = (try new()) else { assert false; return }
+        let sc = state_heap_alloc(mut st, 1024u64, true)
+        wr_u32(sc + SC_CURL_MOCK, 1u32)
+        provide { MockNetRas3Host(sc) } {
+            let e = t_disp(mut st, "libcurl.dll", "curl_easy_init", 0u64, 0u64, 0u64, 0u64)
+            let url = t_cstr(mut st, "https://example.com/hi")
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_URL.cast_unsigned().to_u64(), url, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_WRITEFUNCTION.cast_unsigned().to_u64(), GFN_CURL_WRITE, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_HEADERFUNCTION.cast_unsigned().to_u64(), GFN_CURL_HDR, 0u64)
+            assert t_disp(mut st, "libcurl.dll", "curl_easy_perform", e, 0u64, 0u64, 0u64) == 0u64
+            assert rd_u32(sc + SC_CURL_WRITTEN) == 5u32
+            assert rd_u32(sc + SC_CURL_HDRS) == 1u32
+            let code_va = state_heap_alloc(mut st, 4u64, true)
+            assert t_disp(mut st, "libcurl.dll", "curl_easy_getinfo", e, CURLINFO_RESPONSE_CODE.cast_unsigned().to_u64(), code_va, 0u64) == 0u64
+            assert rd_i32(code_va) == 200i32
+            let tt_va = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "libcurl.dll", "curl_easy_getinfo", e, CURLINFO_TOTAL_TIME_T.cast_unsigned().to_u64(), tt_va, 0u64) == 0u64
+            assert rd_u64(tt_va).cast_signed() == 250000i64
+
+            // Multi lifecycle.
+            let m = t_disp(mut st, "libcurl.dll", "curl_multi_init", 0u64, 0u64, 0u64, 0u64)
+            assert t_disp(mut st, "libcurl.dll", "curl_multi_add_handle", m, e, 0u64, 0u64) == 0u64
+            assert t_disp(mut st, "libcurl.dll", "curl_multi_add_handle", m, e, 0u64, 0u64) == ret_i32(CURLM_ADDED_ALREADY)
+            let run_va = state_heap_alloc(mut st, 4u64, true)
+            assert t_disp(mut st, "libcurl.dll", "curl_multi_perform", m, run_va, 0u64, 0u64) == 0u64
+            assert rd_i32(run_va) == 1i32
+            assert t_disp(mut st, "libcurl.dll", "curl_multi_perform", m, run_va, 0u64, 0u64) == 0u64
+            assert rd_i32(run_va) == 0i32
+            let rem_va = state_heap_alloc(mut st, 4u64, true)
+            let msg = t_disp(mut st, "libcurl.dll", "curl_multi_info_read", m, rem_va, 0u64, 0u64)
+            assert msg != 0u64
+            assert rd_i32(msg) == CURLMSG_DONE
+            assert rd_u64(msg + 8u64) == e
+            assert rd_i32(rem_va) == 0i32
+            assert t_disp(mut st, "libcurl.dll", "curl_multi_cleanup", m, 0u64, 0u64, 0u64) == 0u64
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_cleanup", e, 0u64, 0u64, 0u64)
+        }
+        st.destroy()
+    }
+}
+
+test "net_ras_3_srvcli_wlanapi_wpcap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let sc = state_heap_alloc(mut st, 1024u64, true)
+        provide { MockNetRas3Host(sc) } {
+            // srvcli: fail-closed when SC_SRV_ON=0, works when SC_SRV_ON=1, preserves LastError.
+            win32_rt_base.tls_set_last_error(0xCAFEu32)
+            let bp = state_heap_alloc(mut st, 8u64, true)
+            let er = state_heap_alloc(mut st, 4u64, true)
+            let te = state_heap_alloc(mut st, 4u64, true)
+            assert t_disp(mut st, "srvcli.dll", "LocalShareEnum", bp, er, te, 0u64) == ret_u32(ERROR_NOT_SUPPORTED)
+            assert win32_rt_base.tls_get_last_error() == 0xCAFEu32
+            wr_u32(sc + SC_SRV_ON, 1u32)
+            assert t_disp(mut st, "srvcli.dll", "LocalShareEnum", bp, er, te, 0u64) == 0u64
+            assert rd_u32(er) == 1u32
+            assert rd_u64(bp) != 0u64
+            assert win32_rt_base.tls_get_last_error() == 0xCAFEu32
+
+            // wlanapi: open/enum/autocfg/reason + fail-closed SDDL/HMAC.
+            let neg = state_heap_alloc(mut st, 4u64, true)
+            let hv = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanOpenHandle", 2u64, 0u64, neg, hv) == 0u64
+            let wh = rd_u64(hv)
+            let lv = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanEnumInterfaces", wh, 0u64, lv, 0u64) == 0u64
+            let il = rd_u64(lv)
+            assert rd_u32(il) == 0u32
+            let _ = t_disp(mut st, "wlanapi.dll", "WlanFreeMemory", il, 0u64, 0u64, 0u64)
+            let rbuf = state_heap_alloc(mut st, 128u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanReasonCodeToString", 0u64, 64u64, rbuf, 0u64) == 0u64
+            assert read_wide_z(rbuf, 64u64) == "The operation was successful."
+            let sec_out = state_heap_alloc(mut st, 8u64, true)
+            let acc_out = state_heap_alloc(mut st, 4u64, true)
+            let stk = state_heap_alloc(mut st, 64u64, true)
+            wr_u64(stk + 0x20u64, acc_out)
+            let .Some(gs_rc) = dispatch_by_name_with_host(mut st, "wlanapi.dll", "WlanGetSecuritySettings", Win64Args.from_host_call(wh, 0u64, 0u64, sec_out, stk)) else { assert false; return }
+            assert gs_rc == ret_u32(ERROR_NOT_SUPPORTED)
+            wr_u32(sc + SC_SDDL_ON, 1u32)
+            wr_u32(sc + SC_SDDL_MASK, 0x0007_0023u32)
+            let .Some(gs_ok) = dispatch_by_name_with_host(mut st, "wlanapi.dll", "WlanGetSecuritySettings", Win64Args.from_host_call(wh, 0u64, 0u64, sec_out, stk)) else { assert false; return }
+            assert gs_ok == 0u64
+            assert rd_u32(acc_out) == 0x0007_0023u32
+            assert t_disp(mut st, "wlanapi.dll", "WlanCloseHandle", wh, 0u64, 0u64, 0u64) == 0u64
+
+            // wpcap: dead handle, BPF compile/filter, DLT, dump/offline round-trip.
+            assert t_disp(mut st, "wpcap.dll", "pcap_lib_version", 0u64, 0u64, 0u64, 0u64) == st.pcap_version_va
+            assert read_cstr_z(st.pcap_version_va, 64u64) == PCAP_VERSION_TEXT
+            let dlt_s = t_cstr(mut st, "DLT_EN10MB")
+            assert t_disp(mut st, "wpcap.dll", "pcap_datalink_name_to_val", dlt_s, 0u64, 0u64, 0u64) == 1u64
+            let dead = t_disp(mut st, "wpcap.dll", "pcap_open_dead", 1u64, 65535u64, 0u64, 0u64)
+            let fp = state_heap_alloc(mut st, 16u64, true)
+            let expr = t_cstr(mut st, "tcp port 443")
+            let .Some(crc) = dispatch_by_name_with_host(mut st, "wpcap.dll", "pcap_compile", Win64Args.from_host_call(dead, fp, expr, 1u64, stk)) else { assert false; return }
+            assert crc == 0u64
+            assert t_disp(mut st, "wpcap.dll", "bpf_validate", rd_u64(fp + 8u64), rd_u32(fp).to_u64(), 0u64, 0u64) == 1u64
+            // Build Ethernet+IPv4+TCP packet to dst port 443.
+            let pkt = state_heap_alloc(mut st, 54u64, true)
+            wr_u8(pkt + 12u64, 0x08u8)
+            wr_u8(pkt + 14u64, 0x45u8)
+            wr_u8(pkt + 23u64, 6u8)
+            wr_u8(pkt + 36u64, 0x01u8)
+            wr_u8(pkt + 37u64, 0xBBu8)
+            let phdr = state_heap_alloc(mut st, 16u64, true)
+            wr_pkthdr(phdr, 100i32, 200i32, 54u32, 54u32)
+            assert t_disp(mut st, "wpcap.dll", "pcap_offline_filter", fp, phdr, pkt, 0u64) == 65535u64
+            wr_u8(pkt + 37u64, 0x50u8)
+            assert t_disp(mut st, "wpcap.dll", "pcap_offline_filter", fp, phdr, pkt, 0u64) == 0u64
+
+            // Dump -> open_offline -> pcap_next_ex round-trip.
+            let fn_s = t_cstr(mut st, "C:\\cap.pcap")
+            let dmp = t_disp(mut st, "wpcap.dll", "pcap_dump_open", dead, fn_s, 0u64, 0u64)
+            assert dmp != 0u64
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_dump", dmp, phdr, pkt, 0u64)
+            assert t_disp(mut st, "wpcap.dll", "pcap_dump_flush", dmp, 0u64, 0u64, 0u64) == 0u64
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_dump_close", dmp, 0u64, 0u64, 0u64)
+            let eb = state_heap_alloc(mut st, 256u64, true)
+            let off = t_disp(mut st, "wpcap.dll", "pcap_open_offline", fn_s, eb, 0u64, 0u64)
+            assert off != 0u64
+            let hp = state_heap_alloc(mut st, 8u64, true)
+            let dp = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wpcap.dll", "pcap_next_ex", off, hp, dp, 0u64) == 1u64
+            assert rd_u32(rd_u64(hp) + 8u64) == 54u32
+            assert t_disp(mut st, "wpcap.dll", "pcap_next_ex", off, hp, dp, 0u64) == ret_i32(PCAP_ERROR_BREAK)
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_close", off, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_freecode", fp, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_close", dead, 0u64, 0u64, 0u64)
+        }
+        st.destroy()
+    }
+}
+
+test "net_ras_3_extended_coverage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let sc = state_heap_alloc(mut st, 1024u64, true)
+        provide { MockNetRas3Host(sc) } {
+            // inetmib1 GET 1.3.6.1.2.1.1.3.0 (sysUpTime == 1234).
+            let oids = state_heap_alloc(mut st, 36u64, true)
+            let parts: [u32; 9] = [1u32, 3u32, 6u32, 1u32, 2u32, 1u32, 1u32, 3u32, 0u32]
+            for i in 0u64..9u64 { wr_u32(oids + i * 4u64, parts[i]) }
+            let vb = state_heap_alloc(mut st, 32u64, true)
+            wr_u32(vb, 9u32)
+            wr_u64(vb + 4u64, oids)
+            let vbl = state_heap_alloc(mut st, 12u64, true)
+            wr_u64(vbl, vb)
+            wr_u32(vbl + 8u64, 1u32)
+            let es = state_heap_alloc(mut st, 4u64, true)
+            let ei = state_heap_alloc(mut st, 4u64, true)
+            assert t_disp(mut st, "inetmib1.dll", "SnmpExtensionQuery", 0xA0u64, vbl, es, ei) == 1u64
+            assert rd_i32(es) == 0i32
+            assert rd_u32(vb + 16u64) == 1234u32
+
+            // libcurl upload resume rejected before host call, offline rejected, slist + share + duphandle.
+            let e = t_disp(mut st, "libcurl.dll", "curl_easy_init", 0u64, 0u64, 0u64, 0u64)
+            let url = t_cstr(mut st, "https://example.com/up")
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_URL.cast_unsigned().to_u64(), url, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_POST.cast_unsigned().to_u64(), 1u64, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", e, CURLOPT_RESUME_FROM.cast_unsigned().to_u64(), 10u64, 0u64)
+            assert t_disp(mut st, "libcurl.dll", "curl_easy_perform", e, 0u64, 0u64, 0u64) == ret_i32(CURLE_BAD_FUNCTION_ARGUMENT)
+            let dup = t_disp(mut st, "libcurl.dll", "curl_easy_duphandle", e, 0u64, 0u64, 0u64)
+            assert dup != 0u64 && dup != e
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_reset", dup, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_setopt", dup, CURLOPT_URL.cast_unsigned().to_u64(), url, 0u64)
+            wr_u32(sc + SC_CURL_OFFLINE, 1u32)
+            wr_u32(sc + SC_CURL_MOCK, 1u32)
+            assert t_disp(mut st, "libcurl.dll", "curl_easy_perform", dup, 0u64, 0u64, 0u64) == ret_i32(CURLE_COULDNT_CONNECT)
+            wr_u32(sc + SC_CURL_OFFLINE, 0u32)
+            let h1 = t_cstr(mut st, "X-Test: 1")
+            let sl = t_disp(mut st, "libcurl.dll", "curl_slist_append", 0u64, h1, 0u64, 0u64)
+            assert sl != 0u64
+            let _ = t_disp(mut st, "libcurl.dll", "curl_slist_free_all", sl, 0u64, 0u64, 0u64)
+            let sh = t_disp(mut st, "libcurl.dll", "curl_share_init", 0u64, 0u64, 0u64, 0u64)
+            assert sh != 0u64
+            assert t_disp(mut st, "libcurl.dll", "curl_share_setopt", sh, 1u64, 0u64, 0u64) == 0u64
+            assert t_disp(mut st, "libcurl.dll", "curl_share_cleanup", sh, 0u64, 0u64, 0u64) == 0u64
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_cleanup", dup, 0u64, 0u64, 0u64)
+            let _ = t_disp(mut st, "libcurl.dll", "curl_easy_cleanup", e, 0u64, 0u64, 0u64)
+
+            // srvcli alias add/enum/local/del + stats.
+            let ai = state_heap_alloc(mut st, 24u64, true)
+            wr_u64(ai, t_wstr(mut st, "alias1"))
+            wr_u64(ai + 8u64, t_wstr(mut st, "target1"))
+            wr_u32(ai + 16u64, 1u32)
+            assert t_disp(mut st, "srvcli.dll", "NetServerAliasAdd", 0u64, 0u64, ai, 0u64) == 0u64
+            assert t_disp(mut st, "srvcli.dll", "NetServerAliasAdd", 0u64, 0u64, ai, 0u64) == ret_u32(ERROR_ALREADY_EXISTS)
+            let abuf = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "srvcli.dll", "LocalAliasGet", t_wstr(mut st, "alias1"), abuf, 0u64, 0u64) == 0u64
+            assert rd_u64(abuf) != 0u64
+            assert t_disp(mut st, "srvcli.dll", "NetServerAliasDel", 0u64, 0u64, ai, 0u64) == 0u64
+            wr_u32(sc + SC_SRV_ON, 1u32)
+            let sbuf = state_heap_alloc(mut st, 8u64, true)
+            let stk = state_heap_alloc(mut st, 80u64, true)
+            assert t_disp(mut st, "srvcli.dll", "NetServerStatisticsGet", 0u64, 0u64, 0u64, sbuf) == 0u64
+            assert rd_u32(rd_u64(sbuf)) == 42u32
+            assert rd_u32(rd_u64(sbuf) + 0x20u64) == 3u32
+
+            // wlanapi pure-Blood autocfg op 5 + PSD IE fail-closed then mocked HMAC.
+            let neg = state_heap_alloc(mut st, 4u64, true)
+            let hv = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanOpenHandle", 2u64, 0u64, neg, hv) == 0u64
+            let wh = rd_u64(hv)
+            let val = state_heap_alloc(mut st, 4u64, true)
+            wr_u32(val, 190u32)
+            wr_u64(stk + 0x20u64, 0u64)
+            let .Some(sa_rc) = dispatch_by_name_with_host(mut st, "wlanapi.dll", "WlanSetAutoConfigParameter", Win64Args.from_host_call(wh, 5u64, 4u64, val, stk)) else { assert false; return }
+            assert sa_rc == 0u64
+            let qsz = state_heap_alloc(mut st, 4u64, true)
+            let qptr = state_heap_alloc(mut st, 8u64, true)
+            wr_u64(stk + 0x20u64, qptr)
+            wr_u64(stk + 0x28u64, 0u64)
+            let .Some(qa_rc) = dispatch_by_name_with_host(mut st, "wlanapi.dll", "WlanQueryAutoConfigParameter", Win64Args.from_host_call(wh, 5u64, 0u64, qsz, stk)) else { assert false; return }
+            assert qa_rc == 0u64
+            assert rd_u32(rd_u64(qptr)) == 190u32
+            let uri = t_wstr(mut st, "http://schemas.xmlsoaps.org/ws/2004/10/discovery")
+            let psd_in = state_heap_alloc(mut st, 20u64, true)
+            wr_u32(psd_in, 19u32)
+            wr_u32(psd_in + 4u64, 1u32)
+            wr_u32(psd_in + 8u64, 8u32)
+            wr_u32(psd_in + 12u64, 3u32)
+            wr_u8(psd_in + 16u64, 1u8)
+            wr_u8(psd_in + 17u64, 2u8)
+            wr_u8(psd_in + 18u64, 3u8)
+            assert t_disp(mut st, "wlanapi.dll", "WlanSetPsdIEDataList", wh, uri, psd_in, 0u64) == ret_u32(ERROR_NOT_SUPPORTED)
+            wr_u32(sc + SC_HMAC_ON, 1u32)
+            assert t_disp(mut st, "wlanapi.dll", "WlanSetPsdIEDataList", wh, uri, psd_in, 0u64) == 0u64
+            let _ = t_disp(mut st, "wlanapi.dll", "WlanCloseHandle", wh, 0u64, 0u64, 0u64)
+
+            // wpcap eproto_db, findalldevs, ether_aton, sendqueue.
+            assert read_cstr_z(rd_u64(st.pcap_eproto_db_va), 16u64) == "ip"
+            assert rd_u16(st.pcap_eproto_db_va + 8u64) == 0x0800u16
+            assert rd_u64(st.pcap_eproto_db_va + 6u64 * 16u64) == 0u64
+            let devs = state_heap_alloc(mut st, 8u64, true)
+            let eb = state_heap_alloc(mut st, 256u64, true)
+            assert t_disp(mut st, "wpcap.dll", "pcap_findalldevs", devs, eb, 0u64, 0u64) == ret_i32(PCAP_ERROR)
+            wr_u32(sc + SC_ONLINE, 1u32)
+            assert t_disp(mut st, "wpcap.dll", "pcap_findalldevs", devs, eb, 0u64, 0u64) == 0u64
+            let dhead = rd_u64(devs)
+            assert dhead != 0u64
+            assert read_cstr_z(rd_u64(dhead + 8u64), 64u64) == "\\Device\\NPF_{lo0}"
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_freealldevs", dhead, 0u64, 0u64, 0u64)
+            let mac = t_disp(mut st, "wpcap.dll", "pcap_ether_aton", t_cstr(mut st, "aa:bb:cc:dd:ee:01"), 0u64, 0u64, 0u64)
+            assert mac != 0u64 && rd_u8(mac) == 0xAAu8 && rd_u8(mac + 5u64) == 0x01u8
+            let sq = t_disp(mut st, "wpcap.dll", "pcap_sendqueue_alloc", 64u64, 0u64, 0u64, 0u64)
+            assert sq != 0u64
+            let _ = t_disp(mut st, "wpcap.dll", "pcap_sendqueue_destroy", sq, 0u64, 0u64, 0u64)
+        }
+        st.destroy()
+    }
+}
