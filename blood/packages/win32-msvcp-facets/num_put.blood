@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h}.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{num_put.rs,num_put/early.rs,num_put/legacy_float.rs,num_put/vc6.rs}.
+
+/// `std::num_put<char / wchar_t / unsigned short>` across VC6/8/9/10/11/12/14,
+/// including `num_put::early`, `num_put::legacy_float` (`_Fput` / `_Fput60`),
+/// and `num_put::vc6` static helpers.
+namespace win32_msvcp_facets
+
+pub const NP_SLOT_PTR: u8 = 3u8
+pub const NP_SLOT_LONG_DOUBLE: u8 = 4u8
+pub const NP_SLOT_DOUBLE: u8 = 5u8
+pub const NP_SLOT_U64: u8 = 6u8
+pub const NP_SLOT_I64: u8 = 7u8
+pub const NP_SLOT_ULONG: u8 = 8u8
+pub const NP_SLOT_LONG: u8 = 9u8
+pub const NP_SLOT_BOOL: u8 = 10u8
+
+priv fn fmt_start(flags: i32, alt: i32) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(8u64)
+    r.push('%')
+    if (flags & FMT_SHOWPOS) != 0 { r.push('+') }
+    if (flags & alt) != 0 { r.push('#') }
+    move r
+}
+
+priv fn np_ifmt(dest_va: u64, spec_va: u64, flags: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 || spec_va == 0u64 { return 0u64 }
+    let s0 = rd_u8(spec_va)
+    if s0 == 0u8 { return 0u64 }
+    let fmt = fmt_start(flags, FMT_SHOWBASE)
+    let tail = spec_va + 1u64
+    if s0 == 'L' {
+        fmt.push('I')
+        fmt.push('6')
+        fmt.push('4')
+    } else {
+        fmt.push(s0)
+        if rd_u8(tail) == 'l' {
+            fmt.push('l')
+            tail += 1u64
+        }
+    }
+    let conv: u8 = match flags & FMT_BASE {
+        FMT_OCT => 'o'
+        FMT_HEX if (flags & FMT_UPPER) != 0 => 'X'
+        FMT_HEX => 'x'
+        _ => rd_u8(tail)
+    }
+    fmt.push(conv)
+    fmt.push(0u8)
+    wr_bytes(dest_va, fmt.view_of())
+    dest_va
+}
+
+priv fn np_vc6_ffmt(dest_va: u64, spec: u64, flags: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return 0u64 }
+    let fmt = fmt_start(flags, FMT_SHOWPOINT)
+    fmt.push('.')
+    fmt.push('*')
+    let sb = low_u8(spec)
+    if sb != 0u8 { fmt.push(sb) }
+    fmt.push(match flags & FMT_FLOATFIELD {
+        FMT_SCIENTIFIC => 'e'
+        FMT_FIXED => 'f'
+        _ => 'g'
+    })
+    fmt.push(0u8)
+    wr_bytes(dest_va, fmt.view_of())
+    dest_va
+}
+
+priv fn np_vc6_int_fmt(dest_va: u64, prefix: u8, spec: u8, flags: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return 0u64 }
+    let fmt = fmt_start(flags, FMT_SHOWBASE)
+    fmt.push(prefix)
+    fmt.push(match flags & FMT_BASE {
+        FMT_OCT => 'o'
+        FMT_HEX if (flags & FMT_UPPER) != 0 => 'X'
+        FMT_HEX => 'x'
+        _ => spec
+    })
+    fmt.push(0u8)
+    wr_bytes(dest_va, fmt.view_of())
+    dest_va
+}
+
+priv struct NpField {
+    units: Vec<u16>
+    prefix: u64
+    zero_at: u64
+    zero_count: u64
+    zero: u16
+}
+
+priv fn np_spell_int(slot: u8, word: u64, flags: i32) -> Vec<u8> {
+    if slot == NP_SLOT_PTR {
+        let out: Vec<u8> = Vec.with_capacity(16u64)
+        for i in 0u64..16u64 {
+            let d = ((word >> ((15u64 - i) * 4u64)) & 0xFu64).to_u8()
+            out.push(if d < 10u8 { '0' + d } else { 'A' + (d - 10u8) })
+        }
+        return move out
+    }
+    let unsigned: u64 = match slot {
+        NP_SLOT_LONG => low_u32(word).to_u64()
+        NP_SLOT_I64 | NP_SLOT_U64 => word
+        NP_SLOT_ULONG => low_u32(word).to_u64()
+        NP_SLOT_BOOL => if low_u8(word) != 0u8 { 1u64 } else { 0u64 }
+        _ => word
+    }
+    let is_signed = slot == NP_SLOT_LONG || slot == NP_SLOT_I64 || slot == NP_SLOT_BOOL
+    let signed_val: i64 = match slot {
+        NP_SLOT_LONG => low_i32(word).to_i64()
+        NP_SLOT_I64 => word.cast_signed()
+        NP_SLOT_BOOL => if low_u8(word) != 0u8 { 1 } else { 0 }
+        _ => 0
+    }
+    let alt = unsigned != 0u64 && (flags & FMT_SHOWBASE) != 0
+    match flags & FMT_BASE {
+        FMT_OCT => {
+            let digs = format_uint_base(unsigned, 8u64, false)
+            if !alt { return move digs }
+            let out: Vec<u8> = Vec.with_capacity(digs.len() + 1u64)
+            out.push('0')
+            for i in 0u64..digs.len() { out.push(digs[i]) }
+            move out
+        }
+        FMT_HEX => {
+            let upper = (flags & FMT_UPPER) != 0
+            let digs = format_uint_base(unsigned, 16u64, upper)
+            if !alt { return move digs }
+            let out: Vec<u8> = Vec.with_capacity(digs.len() + 2u64)
+            out.push('0')
+            out.push(if upper { 'X' } else { 'x' })
+            for i in 0u64..digs.len() { out.push(digs[i]) }
+            move out
+        }
+        _ => {
+            if is_signed { format_i64_dec(signed_val, (flags & FMT_SHOWPOS) != 0) }
+            else { format_uint_base(unsigned, 10u64, false) }
+        }
+    }
+}
+
+priv fn np_localize(
+    bytes: [u8],
+    move units: Vec<u16>,
+    zero: u16,
+    is_float: bool,
+    finite: bool,
+    extra_zeroes: u64,
+    punct: NumPunct,
+) -> NpField {
+    let prefix: u64 = if bytes.len() > 0u64 && (bytes[0] == '+' || bytes[0] == '-') { 1u64 } else { 0u64 }
+    let hex = prefix + 1u64 < bytes.len() && bytes[prefix] == '0' && (bytes[prefix + 1u64] == 'x' || bytes[prefix + 1u64] == 'X')
+    if hex { prefix += 2u64 }
+    let whole = bytes.len()
+    let zero_at = whole
+    if is_float {
+        let exp_ch = if hex { 'p' } else { 'e' }
+        for i in 0u64..bytes.len() {
+            if ascii_lower(bytes[i]) == exp_ch {
+                zero_at = i
+                whole = i
+                break
+            }
+        }
+        for i in 0u64..bytes.len() {
+            if bytes[i] == '.' {
+                units[i] = punct.decimal
+                whole = i
+                break
+            }
+        }
+    }
+    if finite && whole > prefix {
+        let group: u64 = 0u64
+        loop {
+            let .Some(n) = grouping_width(punct.grouping.view_of(), group) else { break }
+            if n >= whole - prefix { break }
+            whole -= n
+            let next: Vec<u16> = Vec.with_capacity(units.len() + 1u64)
+            for i in 0u64..whole { next.push(units[i]) }
+            next.push(punct.thousands)
+            for i in whole..units.len() { next.push(units[i]) }
+            units = move next
+            zero_at += 1u64
+            group += 1u64
+        }
+    }
+    NpField { units: move units, prefix, zero_at, zero_count: extra_zeroes, zero }
+}
+
+priv fn np_publish(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    result_va: u64,
+    first_va: u64,
+    kind: u8,
+    ios_va: u64,
+    fill_in: u16,
+    field_opt: Option<NpField>,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || first_va == 0u64 || ios_va == 0u64 { return 0u64 }
+    let width = ios_width(ver, ios_va)
+    let flags = ios_flags(ver, ios_va)
+    let fill = if kind == KIND_CHAR { (fill_in & 0xFFu16) } else { fill_in }
+    let out = output_iter_load(first_va, ver)
+    if out.buffer == 0u64 { out.failed = 1u8 }
+    match field_opt {
+        .Some(f) => {
+            let w: u64 = if width > 0 { width.cast_unsigned() } else { 0u64 }
+            let pad = if w > f.units.len() {
+                let rem = w - f.units.len()
+                if rem > f.zero_count { rem - f.zero_count } else { 0u64 }
+            } else {
+                0u64
+            }
+            let adjust = flags & FMT_ADJUST
+            let start = if adjust == FMT_INTERNAL { f.prefix } else { 0u64 }
+            for i in 0u64..start { output_iter_put(mut state, mut out, ver, kind, f.units[i]) }
+            if adjust != FMT_LEFT { output_iter_repeat(mut state, mut out, ver, kind, fill, pad) }
+            for i in start..f.zero_at { output_iter_put(mut state, mut out, ver, kind, f.units[i]) }
+            output_iter_repeat(mut state, mut out, ver, kind, f.zero, f.zero_count)
+            for i in f.zero_at..f.units.len() { output_iter_put(mut state, mut out, ver, kind, f.units[i]) }
+            if adjust == FMT_LEFT { output_iter_repeat(mut state, mut out, ver, kind, fill, pad) }
+        }
+        .None => { out.failed = 1u8 }
+    }
+    ios_set_width(ver, ios_va, 0)
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+priv fn np_dispatch_put(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    slot: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    ios_va: u64,
+    fill: u16,
+    word: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let vslot = if ver <= 100u8 { slot - 2u8 } else { slot }
+    let addr = vtable_slot(this_va, vslot.to_u64())
+    if addr == 0u64 || result_va == 0u64 || first_va == 0u64 || ios_va == 0u64 { return 0u64 }
+    let sz = if ver == 80u8 { 24u64 } else { 16u64 }
+    let .Some((tmp_va, saved)) = scratch_push(mut state, sz) else { return 0u64 }
+    copy_guest(tmp_va, first_va, sz)
+    let ret = invoke_virtual(mut state, addr, [
+        this_va, result_va, tmp_va, ios_va, fill.to_u64(), word, 0u64, 0u64, 0u64,
+    ])
+    scratch_pop(mut state, saved)
+    ret ?? 0u64
+}
+
+priv fn np_format_field(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+    slot: u8,
+    word: u64,
+    flags: i32,
+    precision: i64,
+) -> Option<NpField> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if slot == NP_SLOT_BOOL && (flags & FMT_BOOLALPHA) != 0 {
+        let p = read_numpunct(mut state, ver, imp, kind)?
+        let units = if low_u8(word) != 0u8 { move p.truename } else { move p.falsename }
+        let n = units.len()
+        return .Some(NpField { units: move units, prefix: 0u64, zero_at: n, zero_count: 0u64, zero: 0u16 })
+    }
+    let is_float = slot == NP_SLOT_DOUBLE || slot == NP_SLOT_LONG_DOUBLE
+    let finite = true
+    let extra_z: u64 = 0u64
+    let bytes: Vec<u8> = if is_float {
+        let fv = std.f64.from_bits(word)
+        finite = std.f64.is_finite(fv)
+        let (b, ez) = format_float_msvc(fv, flags, precision, ver < 140u8)?
+        extra_z = ez
+        move b
+    } else {
+        np_spell_int(slot, word, flags)
+    }
+    let units = ctype_widen_bytes(mut state, ver, imp, kind, bytes.view_of())?
+    let zero = if extra_z != 0u64 {
+        let zarr: [u8; 1] = ['0']
+        let zw = ctype_widen_bytes(mut state, ver, imp, kind, zarr)?
+        zw[0]
+    } else {
+        0u16
+    }
+    let punct = read_numpunct(mut state, ver, imp, kind)?
+    .Some(np_localize(bytes.view_of(), move units, zero, is_float, finite, extra_z, punct))
+}
+
+priv fn np_do_put(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    slot: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    ios_va: u64,
+    fill: u16,
+    word: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ios_va == 0u64 || first_va == 0u64 || result_va == 0u64 { return 0u64 }
+    let flags = ios_flags(ver, ios_va)
+    if slot == NP_SLOT_BOOL && (flags & FMT_BOOLALPHA) == 0 {
+        let bv = if low_u8(word) != 0u8 { 1u64 } else { 0u64 }
+        return np_dispatch_put(mut state, ver, NP_SLOT_LONG, this_va, result_va, first_va, ios_va, fill, bv)
+    }
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let prec = ios_precision(ver, ios_va)
+    let field = np_format_field(mut state, ver, imp, kind, slot, word, flags, prec)
+    release_locimp(mut state, ver, imp)
+    np_publish(mut state, ver, result_va, first_va, kind, ios_va, fill, field)
+}
+
+priv fn np_put_bytes(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    is_float: bool,
+    result_va: u64,
+    first_va: u64,
+    ios_va: u64,
+    fill: u16,
+    input_va: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ios_va == 0u64 || first_va == 0u64 || result_va == 0u64 { return 0u64 }
+    if (input_va == 0u64 && count != 0u64) || count > DEFAULT_MAX_STR_LEN {
+        if ver <= 100u8 {
+            return np_publish(mut state, ver, result_va, first_va, kind, ios_va, fill, .None)
+        }
+        return 0u64
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count { bytes.push(rd_u8(input_va + i)) }
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let field: Option<NpField> = match ctype_widen_bytes(mut state, ver, imp, kind, bytes.view_of()) {
+        .Some(units) => match read_numpunct(mut state, ver, imp, kind) {
+            .Some(punct) => .Some(np_localize(bytes.view_of(), move units, 0u16, is_float, true, 0u64, punct))
+            .None => .None
+        }
+        .None => .None
+    }
+    release_locimp(mut state, ver, imp)
+    np_publish(mut state, ver, result_va, first_va, kind, ios_va, fill, field)
+}
+
+/// Convert one byte via legacy VC8-10 8-byte `_Cvtvec` (`codepage` in high u32).
+pub fn decode_byte_cvt10(this_va: u64, b: u8) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let cvt = rd_u64(this_va + 16u64)
+    let cp = (cvt >> 32u64).to_u32()
+    let arr: [u8; 1] = [b]
+    let units = MsvcpFacetsHost.decode_cp(cp, arr)?
+    if units.len() == 1u64 { .Some(units[0]) } else { .None }
+}
+
+pub fn np_put_text_early(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    result_va: u64,
+    first_va: u64,
+    input_va: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || first_va == 0u64 { return 0u64 }
+    let wide = kind != KIND_CHAR
+    let max_c = if wide { DEFAULT_MAX_STR_LEN / 2u64 } else { DEFAULT_MAX_STR_LEN }
+    if (input_va == 0u64 && count != 0u64) || count > max_c {
+        if ver >= 110u8 {
+            let out = output_iter_load(first_va, ver)
+            out.failed = 1u8
+            output_iter_store(result_va, out, ver)
+            return result_va
+        }
+        return 0u64
+    }
+    let out = output_iter_load(first_va, ver)
+    if out.buffer == 0u64 && ver >= 110u8 { out.failed = 1u8 }
+    for i in 0u64..count {
+        if out.failed != 0u8 { break }
+        let u = if wide { rd_u16(input_va + i * 2u64) } else { rd_u8(input_va + i).to_u16() }
+        output_iter_put(mut state, mut out, ver, kind, u)
+    }
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+pub fn np_rep_early(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    result_va: u64,
+    first_va: u64,
+    unit_in: u16,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || first_va == 0u64 { return 0u64 }
+    let unit = if kind == KIND_CHAR { unit_in & 0xFFu16 } else { unit_in }
+    let out = output_iter_load(first_va, ver)
+    if out.buffer == 0u64 && ver >= 110u8 { out.failed = 1u8 }
+    output_iter_repeat(mut state, mut out, ver, kind, unit, count)
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+priv fn np_putc_early(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    input_va: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if kind == KIND_CHAR {
+        return np_put_text_early(mut state, ver, kind, result_va, first_va, input_va, count)
+    }
+    if this_va == 0u64 || result_va == 0u64 || first_va == 0u64 || (input_va == 0u64 && count != 0u64) || count > DEFAULT_MAX_STR_LEN {
+        return 0u64
+    }
+    let out = output_iter_load(first_va, ver)
+    for i in 0u64..count {
+        if out.failed != 0u8 { break }
+        if decode_byte_cvt10(this_va, rd_u8(input_va + i)) is .Some(wc) {
+            output_iter_put(mut state, mut out, ver, kind, wc)
+        }
+    }
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+priv fn np_grouped_early(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    input_va: u64,
+    count: u64,
+    sep_in: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let wide = kind != KIND_CHAR
+    if (wide && this_va == 0u64) || result_va == 0u64 || first_va == 0u64 || (input_va == 0u64 && count != 0u64) || count > DEFAULT_MAX_STR_LEN {
+        return 0u64
+    }
+    let sep = if wide { sep_in } else { sep_in & 0xFFu16 }
+    let out = output_iter_load(first_va, ver)
+    for i in 0u64..count {
+        if out.failed != 0u8 { break }
+        let b = rd_u8(input_va + i)
+        if b == 0u8 {
+            if sep != 0u16 { output_iter_put(mut state, mut out, ver, kind, sep) }
+        } else if !wide {
+            output_iter_put(mut state, mut out, ver, kind, b.to_u16())
+        } else if decode_byte_cvt10(this_va, b) is .Some(wc) {
+            output_iter_put(mut state, mut out, ver, kind, wc)
+        }
+    }
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+priv fn np_vc6_emit_put(
+    mut state: MsvcpFacetsState,
+    wide: bool,
+    narrow_in: bool,
+    result_va: u64,
+    first_va: u64,
+    src_va: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if (src_va == 0u64 && count != 0u64) || result_va == 0u64 || first_va == 0u64 || count > DEFAULT_MAX_STR_LEN {
+        return 0u64
+    }
+    let out = output_iter_load(first_va, 60u8)
+    if out.buffer == 0u64 {
+        if count != 0u64 { out.failed = 1u8 }
+    } else {
+        for i in 0u64..count {
+            let u = if !narrow_in { rd_u16(src_va + i * 2u64) } else { rd_u8(src_va + i).to_u16() }
+            if !sb_write_unit(mut state, 60u8, out.buffer, wide, u) { out.failed = 1u8 }
+        }
+    }
+    output_iter_store(result_va, out, 60u8)
+    result_va
+}
+
+priv fn np_vc6_emit_rep(
+    mut state: MsvcpFacetsState,
+    wide: bool,
+    result_va: u64,
+    first_va: u64,
+    unit_in: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || first_va == 0u64 { return 0u64 }
+    let u = if wide { low_u16(unit_in) } else { low_u8(unit_in).to_u16() }
+    let out = output_iter_load(first_va, 60u8)
+    if out.buffer == 0u64 {
+        if count != 0u64 { out.failed = 1u8 }
+    } else {
+        for _ in 0u64..count {
+            if !sb_write_unit(mut state, 60u8, out.buffer, wide, u) { out.failed = 1u8 }
+        }
+    }
+    output_iter_store(result_va, out, 60u8)
+    result_va
+}
+
+// ---------------------------------------------------------------------------
+// `num_put::legacy_float` (`_Fput` / `_Fput60`)
+// ---------------------------------------------------------------------------
+
+/// Compute `(separator_count, leading_group_len)` in O(`grouping.len()`).
+pub fn legacy_float_groups(digits_in: u64, grouping: [u8]) -> (u64, u64) {
+    let digits = digits_in
+    for idx in 0u64..grouping.len() {
+        let .Some(w) = grouping_width(grouping, idx) else { return (idx, digits) }
+        if digits <= w { return (idx, digits) }
+        if idx + 1u64 == grouping.len() {
+            let more = (digits - 1u64) / w
+            return (idx + more, digits - more * w)
+        }
+        digits -= w
+    }
+    (0u64, digits)
+}
+
+priv fn np_legacy_fput(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    ios_va: u64,
+    fill_raw: u64,
+    input_va: u64,
+    before_in: u64,
+    after_in: u64,
+    trailing_in: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || first_va == 0u64 || ios_va == 0u64
+        || (count != 0u64 && input_va == 0u64)
+        || (ver >= 80u8 && ver <= 100u8 && kind != KIND_CHAR && this_va == 0u64)
+    {
+        return 0u64
+    }
+    let fill = if kind == KIND_CHAR { low_u8(fill_raw).to_u16() } else { low_u16(fill_raw) }
+    let out = output_iter_load(first_va, ver)
+    let flags = ios_flags(ver, ios_va)
+    if count > DEFAULT_MAX_STR_LEN {
+        out.failed = 1u8
+        ios_set_width(ver, ios_va, 0)
+        output_iter_store(result_va, out, ver)
+        return result_va
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count { bytes.push(rd_u8(input_va + i)) }
+    let lc_va = MsvcpFacetsHost.localeconv_va()
+    let dp_ptr = if lc_va != 0u64 { rd_u64(lc_va) } else { 0u64 }
+    let radix_b = if dp_ptr != 0u64 {
+        let c = rd_u8(dp_ptr)
+        if c != 0u8 { c } else { '.' }
+    } else {
+        '.'
+    }
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let punct_opt = read_numpunct(mut state, ver, imp, kind)
+    let units_opt: Option<Vec<u16>> = if ver >= 110u8 {
+        ctype_widen_bytes(mut state, ver, imp, kind, bytes.view_of())
+    } else if kind == KIND_CHAR {
+        let u: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count { u.push(bytes[i].to_u16()) }
+        .Some(move u)
+    } else if ver == 60u8 {
+        ctype_widen_bytes(mut state, 60u8, imp, kind, bytes.view_of())
+    } else {
+        let u: Vec<u16> = Vec.with_capacity(count)
+        let ok = for i in 0u64..count {
+            if decode_byte_cvt10(this_va, bytes[i]) is .Some(wc) {
+                u.push(wc)
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { .Some(move u) } else { .None }
+    }
+    let zero_opt: Option<u16> = if ver >= 110u8 {
+        ctype_widen_ch(mut state, ver, imp, kind, '0')
+    } else {
+        .Some(c16('0'))
+    }
+    release_locimp(mut state, ver, imp)
+    if punct_opt is .Some(punct) {
+        if units_opt is .Some(units_in) {
+            if zero_opt is .Some(zero) {
+                let units = move units_in
+        let modern = ver >= 110u8
+        let prefix: u64 = if count > 0u64 && (bytes[0] == '+' || bytes[0] == '-') { 1u64 } else { 0u64 }
+        let hex = modern && (flags & FMT_FLOATFIELD) == FMT_FLOATFIELD
+        if hex && prefix + 1u64 < count && bytes[prefix] == '0' && (bytes[prefix + 1u64] == 'x' || bytes[prefix + 1u64] == 'X') {
+            prefix += 2u64
+        }
+        let marker = if hex { 'p' } else { 'e' }
+        let exponent = count
+        for i in 0u64..count {
+            if bytes[i] == marker || (modern && bytes[i] == ascii_upper(marker)) {
+                exponent = i
+                break
+            }
+        }
+        if !modern && exponent < count && (flags & FMT_UPPER) != 0 {
+            units[exponent] = c16('E')
+        }
+        let integral = exponent
+        for i in 0u64..exponent {
+            if bytes[i] == radix_b {
+                integral = i
+                break
+            }
+        }
+        let has_radix = integral < exponent
+        let fraction = integral + (if has_radix { 1u64 } else { 0u64 })
+        let grp: Vec<u8> = if ver == 60u8 { Vec.new() } else { punct.grouping.clone() }
+        let zb = before_in
+        let za = after_in
+        let zt = trailing_in
+        let omitted: u64 = 0u64
+        let overflow = false
+        if has_radix {
+            units[integral] = punct.decimal
+        } else if ver != 60u8 {
+            zt = 0u64
+            if !modern {
+                omitted = za
+                if grouping_width(grp.view_of(), 0u64).is_none() {
+                    if checked_add64(omitted, zb) is .Some(s) {
+                        omitted = s
+                        zb = 0u64
+                    } else {
+                        overflow = true
+                    }
+                }
+            }
+            za = 0u64
+        }
+        if !overflow && integral >= prefix {
+            let digits_opt = checked_add64(integral - prefix, zb)
+            if digits_opt is .Some(digits) {
+                let (seps, leading) = legacy_float_groups(digits, grp.view_of())
+                let len_ok = checked_add64(count, zb)
+                if len_ok is .Some(v1) { len_ok = checked_add64(v1, za) }
+                if len_ok is .Some(v2) { len_ok = checked_add64(v2, zt) }
+                if len_ok is .Some(v3) { len_ok = checked_add64(v3, seps) }
+                if len_ok is .Some(v4) { len_ok = checked_add64(v4, omitted) }
+                if len_ok is .Some(total_len) {
+                    let wi = ios_width(ver, ios_va)
+                    let wu: u64 = if wi > 0 { wi.cast_unsigned() } else { 0u64 }
+                    let pad = if wu > total_len { wu - total_len } else { 0u64 }
+                    let adjust = flags & FMT_ADJUST
+                    let start = if adjust == FMT_INTERNAL { prefix } else { 0u64 }
+                    for i in 0u64..start { output_iter_put(mut state, mut out, ver, kind, units[i]) }
+                    if adjust != FMT_LEFT { output_iter_repeat(mut state, mut out, ver, kind, fill, pad) }
+                    for i in start..prefix { output_iter_put(mut state, mut out, ver, kind, units[i]) }
+                    // Stream grouped integral digits + trailing `zb` zeroes.
+                    let left = leading
+                    let rem_seps = seps
+                    let di = prefix
+                    let zbi = zb
+                    while (di < integral || zbi > 0u64) && out.failed == 0u8 {
+                        if left == 0u64 && rem_seps > 0u64 {
+                            rem_seps -= 1u64
+                            left = grouping_width(grp.view_of(), rem_seps) ?? 0u64
+                            if modern || punct.thousands != 0u16 {
+                                output_iter_put(mut state, mut out, ver, kind, punct.thousands)
+                            }
+                            continue
+                        }
+                        if left == 0u64 { break }
+                        left -= 1u64
+                        let ch = if di < integral {
+                            let u = units[di]
+                            di += 1u64
+                            u
+                        } else {
+                            zbi -= 1u64
+                            zero
+                        }
+                        output_iter_put(mut state, mut out, ver, kind, ch)
+                    }
+                    for i in integral..fraction { output_iter_put(mut state, mut out, ver, kind, units[i]) }
+                    output_iter_repeat(mut state, mut out, ver, kind, zero, za)
+                    for i in fraction..exponent { output_iter_put(mut state, mut out, ver, kind, units[i]) }
+                    output_iter_repeat(mut state, mut out, ver, kind, zero, zt)
+                    for i in exponent..count { output_iter_put(mut state, mut out, ver, kind, units[i]) }
+                    if adjust == FMT_LEFT { output_iter_repeat(mut state, mut out, ver, kind, fill, pad) }
+                } else {
+                    out.failed = 1u8
+                }
+            } else {
+                out.failed = 1u8
+            }
+        } else {
+            out.failed = 1u8
+        }
+            } else {
+                out.failed = 1u8
+            }
+        } else {
+            out.failed = 1u8
+        }
+    } else {
+        out.failed = 1u8
+    }
+    ios_set_width(ver, ios_va, 0)
+    output_iter_store(result_va, out, ver)
+    result_va
+}
+
+pub fn dispatch_num_put(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    match op {
+        OP_NP_CTOR => res_rax(numeric_construct(state, ver, a.rcx, 0u64, vtable_np(state, ver, kind)))
+        OP_NP_CTOR_REFS => res_rax(numeric_construct(state, ver, a.rcx, a.rdx, vtable_np(state, ver, kind)))
+        OP_NP_CTOR_LOCINFO => res_rax(numeric_construct(state, ver, a.rcx, a.r8, vtable_np(state, ver, kind)))
+        OP_NP_GETCAT => res_rax(numeric_getcat(mut state, ver, kind, true, a.rcx, a.rdx))
+        OP_NP_GETCAT80 => res_rax(numeric_getcat(mut state, 80u8, kind, true, a.rcx, 0u64))
+        OP_NP_PUT => res_rax(np_dispatch_put(mut state, ver, aux, a.rcx, a.rdx, a.r8, a.r9, low_u16(a.arg(4u64)), a.arg(5u64)))
+        OP_NP_DO_PUT => res_rax(np_do_put(mut state, ver, kind, aux, a.rcx, a.rdx, a.r8, a.r9, low_u16(a.arg(4u64)), a.arg(5u64)))
+        OP_NP_IPUT => res_rax(np_put_bytes(mut state, ver, kind, false, a.rdx, a.r8, a.r9, low_u16(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        OP_NP_IPUT60 => res_rax(np_put_bytes(mut state, 60u8, kind, false, a.rcx, a.rdx, a.r8, low_u16(a.r9), a.arg(4u64), a.arg(5u64)))
+        OP_NP_FPUT => res_rax(np_put_bytes(mut state, 140u8, kind, true, a.rdx, a.r8, a.r9, low_u16(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        OP_NP_FPUT_LEGACY => res_rax(np_legacy_fput(
+            mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        ))
+        OP_NP_FPUT60 => res_rax(np_legacy_fput(
+            mut state, 60u8, kind, 0u64, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+            0u64, 0u64, a.arg(5u64), a.arg(6u64),
+        ))
+        OP_NP_FFMT => {
+            if a.rdx != 0u64 {
+                let fmt = build_float_fmt(low_i32(a.r9), low_u8(a.r8), aux != 0u8)
+                wr_bytes(a.rdx, fmt.view_of())
+            }
+            res_rax(a.rdx)
+        }
+        OP_NP_IFMT => res_rax(np_ifmt(a.rdx, a.r8, low_i32(a.r9)))
+        OP_NP_FFMT60 => res_rax(np_vc6_ffmt(a.rcx, a.rdx, low_i32(a.r8)))
+        OP_NP_IFMT60 => res_rax(np_vc6_int_fmt(a.rcx, 'l', low_u8(a.rdx), low_i32(a.r8)))
+        OP_NP_IFMT60_TEXT => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return res_rax(0u64) }
+            let fl = low_i32(a.r8)
+            let pfx = rd_u8(a.rdx)
+            let conv = if (fl & FMT_BASE) != FMT_OCT && (fl & FMT_BASE) != FMT_HEX { rd_u8(a.rdx + 1u64) } else { 0u8 }
+            res_rax(np_vc6_int_fmt(a.rcx, pfx, conv, fl))
+        }
+        OP_NP_PUT_TEXT => res_rax(np_put_text_early(mut state, ver, kind, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        OP_NP_PUTC => res_rax(np_putc_early(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        OP_NP_REP => res_rax(np_rep_early(mut state, ver, kind, a.rdx, a.r8, low_u16(a.r9), a.arg(4u64)))
+        OP_NP_GROUPED => res_rax(np_grouped_early(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u16(a.arg(5u64))))
+        OP_NP_VC6_PUT => res_rax(np_vc6_emit_put(mut state, kind != 0u8, aux != 0u8, a.rcx, a.rdx, a.r8, a.r9))
+        _ => res_rax(np_vc6_emit_rep(mut state, kind != 0u8, a.rcx, a.rdx, a.r8, a.r9))
+    }
+}
+
+/// Reusable helper for `basic_ostream` callers to insert a value via `num_put`.
+pub fn num_put_insert(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    ios_va: u64,
+    kind: u8,
+    slot: u8,
+    word: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ios_va == 0u64 { return false }
+    let buf = ios_rdbuf(ios_va)
+    if buf == 0u64 { return false }
+    let fill = ios_fill(ios_va, kind)
+    let sz = if ver == 80u8 { 24u64 } else { 16u64 }
+    let .Some((tmp_va, saved)) = scratch_push(mut state, sz * 2u64) else { return false }
+    let first_va = tmp_va
+    let res_va = tmp_va + sz
+    output_iter_store(first_va, OutputIter { container: 0u64, failed: 0u8, buffer: buf }, ver)
+    output_iter_store(res_va, OutputIter { container: 0u64, failed: 1u8, buffer: buf }, ver)
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let id_va = state.slab.facet_id_vas[3u64 + k.to_u64()]
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let facet = locimp_getfacet(imp, id_cell_value(id_va))
+    let ret = if facet != 0u64 {
+        np_dispatch_put(mut state, ver, slot, facet, res_va, first_va, ios_va, fill, word)
+    } else {
+        let flags = ios_flags(ver, ios_va)
+        let prec = ios_precision(ver, ios_va)
+        let field = np_format_field(mut state, ver, imp, kind, slot, word, flags, prec)
+        np_publish(mut state, ver, res_va, first_va, kind, ios_va, fill, field)
+    }
+    release_locimp(mut state, ver, imp)
+    let out = output_iter_load(res_va, ver)
+    scratch_pop(mut state, saved)
+    ret != 0u64 && out.failed == 0u8
+}

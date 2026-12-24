@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h}.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{num_get.rs,num_get/early.rs,numeric.rs}.
+
+/// `std::num_get<char / wchar_t / unsigned short>` across VC6/8/9/10/11/12/14,
+/// including `num_get::early` (`_Getifld`, `_Getffld`, `_Getffldx`, `_Hexdig`),
+/// bounded right-to-left grouping validation, hexfloat extraction, and
+/// `num_get_extract` helper.
+namespace win32_msvcp_facets
+
+pub const NG_SLOT_PTR: u8 = 3u8
+pub const NG_SLOT_LONG_DOUBLE: u8 = 4u8
+pub const NG_SLOT_DOUBLE: u8 = 5u8
+pub const NG_SLOT_FLOAT: u8 = 6u8
+pub const NG_SLOT_U64: u8 = 7u8
+pub const NG_SLOT_I64: u8 = 8u8
+pub const NG_SLOT_ULONG: u8 = 9u8
+pub const NG_SLOT_LONG: u8 = 10u8
+pub const NG_SLOT_UINT: u8 = 11u8
+pub const NG_SLOT_USHORT: u8 = 12u8
+pub const NG_SLOT_BOOL: u8 = 13u8
+
+priv const PFX_NONE: u8 = 0u8
+priv const PFX_ZERO: u8 = 1u8
+priv const PFX_HEX: u8 = 2u8
+
+/// Bounded right-to-left digit grouping validator matching `num_get.rs::Groups`.
+priv struct Groups {
+    has_first: bool
+    first: u8
+    tail: Vec<u8>
+    current: u8
+    bad: bool
+}
+
+priv fn groups_new() -> Groups {
+    Groups { has_first: false, first: 0u8, tail: Vec.new(), current: 0u8, bad: false }
+}
+
+priv fn groups_digit(mut g: Groups) {
+    if g.current < 255u8 { g.current += 1u8 }
+}
+
+priv fn groups_separator(mut g: Groups, pattern: [u8]) {
+    let size = g.current
+    g.current = 0u8
+    if !g.has_first {
+        g.has_first = true
+        g.first = size
+        return
+    }
+    if g.tail.len() == g.tail.cap() {
+        g.tail.reserve(if pattern.len() > 0u64 { pattern.len() + 1u64 } else { 4u64 })
+    }
+    g.tail.push(size)
+    if g.tail.len() > pattern.len() {
+        let oldest = g.tail[0]
+        let next: Vec<u8> = Vec.with_capacity(g.tail.len())
+        for i in 1u64..g.tail.len() { next.push(g.tail[i]) }
+        g.tail = move next
+        if grouping_width(pattern, pattern.len()) != .Some(oldest.to_u64()) {
+            g.bad = true
+        }
+    }
+}
+
+priv fn groups_valid(g: Groups, pattern: [u8]) -> bool {
+    if g.bad { return false }
+    if !g.has_first { return true }
+    if grouping_width(pattern, 0u64) != .Some(g.current.to_u64()) { return false }
+    let idx: u64 = 1u64
+    let tlen = g.tail.len()
+    for ri in 0u64..tlen {
+        let sz = g.tail[tlen - 1u64 - ri]
+        if grouping_width(pattern, idx) != .Some(sz.to_u64()) { return false }
+        idx += 1u64
+    }
+    match grouping_width(pattern, idx) {
+        .None => true
+        .Some(n) => g.first.to_u64() <= n
+    }
+}
+
+priv struct NgCursor {
+    ver: u8
+    current: InputIter
+    kind: u8
+    stop: bool
+    punct: NumPunct
+    atoms: Vec<u16>
+}
+
+priv fn ng_cursor_new(
+    mut state: MsvcpFacetsState,
+    first_va: u64,
+    last_va: u64,
+    ver: u8,
+    kind: u8,
+    imp: u64,
+) -> Option<NgCursor> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let current = input_iter_load(first_va, kind, false)
+    let end = input_iter_load(last_va, kind, false)
+    let stop = input_iter_peek(mut state, mut end, ver, kind).is_some()
+    let punct = read_numpunct(mut state, ver, imp, kind)?
+    let alpha = std.bytes.of_str(HEX_SOURCE_TEXT)
+    let atoms = ctype_widen_bytes(mut state, ver, imp, kind, alpha.view_of())?
+    .Some(NgCursor { ver, current, kind, stop, punct: move punct, atoms: move atoms })
+}
+
+priv fn ng_peek(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if c.stop { .None } else { input_iter_peek(mut state, mut c.current, c.ver, c.kind) }
+}
+
+priv fn ng_advance(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    input_iter_advance(mut state, mut c.current, c.ver, c.kind)
+}
+
+priv fn ng_atom(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) -> Option<u8> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let unit = ng_peek(mut state, mut c)?
+    let alpha = std.bytes.of_str(HEX_SOURCE_TEXT)
+    for i in 0u64..c.atoms.len() {
+        if c.atoms[i] == unit { return .Some(alpha[i]) }
+    }
+    .None
+}
+
+priv fn ng_take_sign(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    match ng_atom(mut state, mut c) {
+        .Some('+') => {
+            ng_advance(mut state, mut c)
+            '+'
+        }
+        .Some('-') => {
+            ng_advance(mut state, mut c)
+            '-'
+        }
+        _ => 0u8
+    }
+}
+
+priv fn ng_take_prefix(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+    allow_hex: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ng_atom(mut state, mut c) != .Some('0') { return PFX_NONE }
+    ng_advance(mut state, mut c)
+    if allow_hex {
+        match ng_atom(mut state, mut c) {
+            .Some('x') | .Some('X') => {
+                ng_advance(mut state, mut c)
+                return PFX_HEX
+            }
+            _ => {}
+        }
+    }
+    PFX_ZERO
+}
+
+priv fn ng_digit(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+    radix: i32,
+) -> Option<u8> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let ch = ng_atom(mut state, mut c)?
+    let dv = digit_val(ch)
+    if dv >= 0 && dv < radix { .Some(ch) } else { .None }
+}
+
+priv struct NgInt {
+    base: i32
+    text: Vec<u8>
+    grouped: bool
+}
+
+priv fn ng_scan_int(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+    flags: i32,
+    limit: u64,
+) -> NgInt needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let text: Vec<u8> = Vec.with_capacity(limit + 1u64)
+    let sign = ng_take_sign(mut state, mut c)
+    if sign != 0u8 { text.push(sign) }
+    let base: i32 = match flags & FMT_BASE {
+        0 => 0
+        FMT_OCT => 8
+        FMT_HEX => 16
+        _ => 10
+    }
+    let pfx = ng_take_prefix(mut state, mut c, base == 0 || base == 16)
+    if pfx == PFX_HEX { base = 16 }
+    else if pfx == PFX_ZERO && base == 0 { base = 8 }
+    let radix = if base == 0 { 10 } else { base }
+    let start = text.len()
+    let any = pfx == PFX_ZERO
+    let groups = groups_new()
+    let sep = if c.punct.grouping.is_empty() { 0u16 } else { c.punct.thousands }
+    if pfx == PFX_ZERO { groups_digit(mut groups) }
+    let step: u64 = 0u64
+    while step < DEFAULT_MAX_STR_LEN {
+        let .Some(unit) = ng_peek(mut state, mut c) else { break }
+        if ng_digit(mut state, mut c, radix) is .Some(ch) {
+            any = true
+            if (ch != '0' || text.len() != start) && text.len() < limit {
+                text.push(ch)
+            }
+            groups_digit(mut groups)
+        } else if unit == sep && sep != 0u16 {
+            if groups.current == 0u8 {
+                groups.bad = true
+                break
+            }
+            groups_separator(mut groups, c.punct.grouping.view_of())
+        } else {
+            break
+        }
+        ng_advance(mut state, mut c)
+        step += 1u64
+    }
+    let grouped = groups_valid(groups, c.punct.grouping.view_of())
+    if !any {
+        text.clear()
+    } else if text.len() == start {
+        text.push('0')
+    }
+    text.push(0u8)
+    NgInt { base, text: move text, grouped }
+}
+
+priv fn ng_store_int(ni: NgInt, slot: u8, target: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ni.text.len() <= 1u64 { return false }
+    let body = ni.text[0u64..(ni.text.len() - 1u64)]
+    let ok = ni.grouped && body.len() > 0u64
+    let used: u64 = 0u64
+    let err: i32 = 0
+    match slot {
+        NG_SLOT_PTR | NG_SLOT_U64 => {
+            let (n, u, e) = parse_u64_msvc(body, ni.base)
+            used = u
+            err = e
+            if slot == NG_SLOT_PTR {
+                wr_u64(target, if e == 0 { n } else { 0u64 })
+            } else {
+                wr_u64(target, n)
+            }
+        }
+        NG_SLOT_I64 => {
+            let (n, u, e) = parse_i64_msvc(body, ni.base)
+            used = u
+            err = e
+            wr_i64(target, n)
+        }
+        NG_SLOT_BOOL | NG_SLOT_LONG => {
+            let (n, u, e) = parse_i32_msvc(body, ni.base)
+            used = u
+            err = e
+            if slot == NG_SLOT_BOOL {
+                wr_u8(target, if n != 0 { 1u8 } else { 0u8 })
+                if n != 0 && n != 1 { ok = false }
+            } else {
+                wr_i32(target, n)
+            }
+        }
+        NG_SLOT_ULONG | NG_SLOT_UINT => {
+            let (n, u, e) = parse_u32_msvc(body, ni.base)
+            used = u
+            err = e
+            wr_u32(target, n)
+        }
+        NG_SLOT_USHORT => {
+            let minus = body[0] == '-'
+            let digits = if minus { body[1u64..body.len()] } else { body }
+            let (n, u, e) = parse_u32_msvc(digits, ni.base)
+            used = u + (if minus { 1u64 } else { 0u64 })
+            err = e
+            let val: u16 = if e != 0 || n > 65535u32 {
+                ok = false
+                65535u16
+            } else if minus {
+                wrap_neg_u16(n.to_u16())
+            } else {
+                n.to_u16()
+            }
+            wr_u16(target, val)
+        }
+        _ => return false
+    }
+    ok && err == 0 && used == body.len()
+}
+
+priv fn ng_scan_bool(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let m0 = true
+    let m1 = true
+    let pos: u64 = 0u64
+    loop {
+        let next = ng_peek(mut state, mut c)
+        let f0 = m0 && pos == c.punct.falsename.len()
+        let f1 = m1 && pos == c.punct.truename.len()
+        let ok0 = if next is .Some(u) { pos < c.punct.falsename.len() && c.punct.falsename[pos] == u } else { false }
+        let ok1 = if next is .Some(u) { pos < c.punct.truename.len() && c.punct.truename[pos] == u } else { false }
+        m0 = m0 && ok0
+        m1 = m1 && ok1
+        if !m0 && !m1 {
+            if f0 && !f1 { return .Some(false) }
+            if !f0 && f1 { return .Some(true) }
+            return .None
+        }
+        ng_advance(mut state, mut c)
+        pos += 1u64
+    }
+}
+
+priv struct NgFloat {
+    sign: u8
+    hex: bool
+    digits: Vec<u8>
+    exponent: i64
+    sticky: bool
+    valid: bool
+    grouped: bool
+}
+
+priv fn ng_float_append(mut f: NgFloat, ch: u8, frac: bool) {
+    let unit: i64 = if f.hex { 4 } else { 1 }
+    if frac { f.exponent = sat_add_i64(f.exponent, -unit) }
+    if ch == '0' && f.digits.is_empty() { return }
+    if f.digits.len() < 800u64 {
+        f.digits.push(ch)
+    } else {
+        f.exponent = sat_add_i64(f.exponent, unit)
+        if ch != '0' { f.sticky = true }
+    }
+}
+
+priv fn ng_scan_float(
+    mut state: MsvcpFacetsState,
+    mut c: NgCursor,
+) -> NgFloat needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let sign = ng_take_sign(mut state, mut c)
+    let pfx = ng_take_prefix(mut state, mut c, true)
+    let hex = pfx == PFX_HEX
+    let num = NgFloat {
+        sign
+        hex
+        digits: Vec.with_capacity(64u64)
+        exponent: 0
+        sticky: false
+        valid: false
+        grouped: false
+    }
+    let radix = if hex { 16 } else { 10 }
+    let any = pfx == PFX_ZERO
+    let groups = groups_new()
+    let sep = if c.punct.grouping.is_empty() { 0u16 } else { c.punct.thousands }
+    if pfx == PFX_ZERO { groups_digit(mut groups) }
+    let step: u64 = 0u64
+    while step < DEFAULT_MAX_STR_LEN {
+        let .Some(unit) = ng_peek(mut state, mut c) else { break }
+        if ng_digit(mut state, mut c, radix) is .Some(ch) {
+            any = true
+            ng_float_append(mut num, ch, false)
+            groups_digit(mut groups)
+        } else if unit == sep && sep != 0u16 {
+            if groups.current == 0u8 {
+                groups.bad = true
+                break
+            }
+            groups_separator(mut groups, c.punct.grouping.view_of())
+        } else {
+            break
+        }
+        ng_advance(mut state, mut c)
+        step += 1u64
+    }
+    let grouped = groups_valid(groups, c.punct.grouping.view_of())
+    if ng_peek(mut state, mut c) == .Some(c.punct.decimal) {
+        ng_advance(mut state, mut c)
+        while step < DEFAULT_MAX_STR_LEN {
+            let .Some(ch) = ng_digit(mut state, mut c, radix) else { break }
+            ng_float_append(mut num, ch, true)
+            any = true
+            ng_advance(mut state, mut c)
+            step += 1u64
+        }
+    }
+    let exp_ch = if hex { 'p' } else { 'e' }
+    let has_exp = match ng_atom(mut state, mut c) {
+        .Some(a) => any && ascii_lower(a) == exp_ch
+        .None => false
+    }
+    if has_exp {
+        ng_advance(mut state, mut c)
+        let eneg = ng_take_sign(mut state, mut c) == '-'
+        let exp: i64 = 0
+        any = false
+        while step < DEFAULT_MAX_STR_LEN {
+            let .Some(ch) = ng_digit(mut state, mut c, 10) else { break }
+            exp = sat_mul10_add_i64(exp, (ch - '0').to_i64())
+            any = true
+            ng_advance(mut state, mut c)
+            step += 1u64
+        }
+        num.exponent = sat_add_i64(num.exponent, if eneg { -exp } else { exp })
+    }
+    num.valid = any
+    num.grouped = grouped
+    move num
+}
+
+priv fn ng_float_text(f: NgFloat, max_digits: u64) -> Vec<u8> {
+    let text: Vec<u8> = Vec.with_capacity(32u64)
+    if !f.valid { return move text }
+    if f.sign != 0u8 { text.push(f.sign) }
+    if f.hex {
+        text.push('0')
+        text.push('x')
+    }
+    let unit: i64 = if f.hex { 4 } else { 1 }
+    let count = if f.digits.len() < max_digits { f.digits.len() } else { max_digits }
+    let exp = sat_add_i64(f.exponent, unit * (f.digits.len() - count).cast_signed())
+    for i in 0u64..count { text.push(f.digits[i]) }
+    if count == 0u64 {
+        text.push('0')
+        exp = 0
+    } else if f.sticky && count == f.digits.len() && count < max_digits {
+        text.push('1')
+        exp = sat_add_i64(exp, -unit)
+    }
+    if exp != 0 {
+        text.push(if f.hex { 'p' } else { 'e' })
+        let clamped = if exp < -100_000 { -100_000 } else if exp > 100_000 { 100_000 } else { exp }
+        push_i64_bytes(mut text, clamped)
+    }
+    move text
+}
+
+priv fn ng_add_state(state_va: u64, bits: i32) needs { port_guest_mem.GuestMemSys } {
+    if state_va != 0u64 && bits != 0 {
+        wr_i32(state_va, rd_i32(state_va) | bits)
+    }
+}
+
+pub fn ng_parse(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    slot: u8,
+    result_va: u64,
+    first_va: u64,
+    last_va: u64,
+    ios_va: u64,
+    iostate_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if result_va == 0u64 || ios_va == 0u64 || first_va == 0u64 || iostate_va == 0u64 || target_va == 0u64 {
+        ng_add_state(iostate_va, IO_FAILBIT)
+        return 0u64
+    }
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let cursor_opt = ng_cursor_new(mut state, first_va, last_va, ver, kind, imp)
+    let .Some(cursor) = move cursor_opt else {
+        release_locimp(mut state, ver, imp)
+        ng_add_state(iostate_va, IO_BADBIT)
+        let orig = input_iter_load(first_va, kind, false)
+        input_iter_store(result_va, orig, false)
+        return result_va
+    }
+    let flags = ios_flags(ver, ios_va)
+    let ok = match slot {
+        NG_SLOT_LONG_DOUBLE | NG_SLOT_DOUBLE | NG_SLOT_FLOAT => {
+            let flt = ng_scan_float(mut state, mut cursor)
+            let text = ng_float_text(flt, 801u64)
+            let (val, end, range) = scan_float_bytes(text.view_of())
+            let good = flt.valid && flt.grouped && end == text.len() && !range
+            if slot == NG_SLOT_FLOAT {
+                let narrowed = val.to_f32()
+                if std.f64.is_finite(val) && val != 0.0 && (std.f32.is_infinite(narrowed) || narrowed == 0.0f32) {
+                    good = false
+                    host_set_errno(mut state, ERRNO_ERANGE)
+                }
+                wr_u32(target_va, std.f32.to_bits(narrowed))
+            } else {
+                wr_u64(target_va, std.f64.to_bits(val))
+            }
+            if range { host_set_errno(mut state, ERRNO_ERANGE) }
+            good
+        }
+        NG_SLOT_BOOL if (flags & FMT_BOOLALPHA) != 0 => {
+            match ng_scan_bool(mut state, mut cursor) {
+                .Some(b) => {
+                    wr_u8(target_va, if b { 1u8 } else { 0u8 })
+                    true
+                }
+                .None => {
+                    wr_u8(target_va, 0u8)
+                    false
+                }
+            }
+        }
+        NG_SLOT_PTR => {
+            let ni = ng_scan_int(mut state, mut cursor, FMT_HEX, 24u64)
+            ng_store_int(ni, slot, target_va)
+        }
+        _ => {
+            let ni = ng_scan_int(mut state, mut cursor, flags, 24u64)
+            ng_store_int(ni, slot, target_va)
+        }
+    }
+    let bits: i32 = if ok { 0 } else { IO_FAILBIT }
+    if ng_peek(mut state, mut cursor).is_none() { bits = bits | IO_EOFBIT }
+    ng_add_state(iostate_va, bits)
+    input_iter_store(result_va, cursor.current, false)
+    release_locimp(mut state, ver, imp)
+    result_va
+}
+
+pub fn ng_dispatch_get(
+    mut state: MsvcpFacetsState,
+    slot: u8,
+    this_va: u64,
+    result_va: u64,
+    first_va: u64,
+    last_va: u64,
+    ios_va: u64,
+    iostate_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let addr = vtable_slot(this_va, slot.to_u64())
+    if addr == 0u64 || result_va == 0u64 || first_va == 0u64 || last_va == 0u64 {
+        ng_add_state(iostate_va, IO_BADBIT)
+        return 0u64
+    }
+    let .Some((tmp_va, saved)) = scratch_push(mut state, 32u64) else {
+        ng_add_state(iostate_va, IO_BADBIT)
+        return 0u64
+    }
+    copy_guest(tmp_va, first_va, 16u64)
+    copy_guest(tmp_va + 16u64, last_va, 16u64)
+    let ret = invoke_virtual(mut state, addr, [
+        this_va, result_va, tmp_va, tmp_va + 16u64, ios_va, iostate_va, target_va, 0u64, 0u64,
+    ])
+    scratch_pop(mut state, saved)
+    ret ?? 0u64
+}
+
+priv fn ng_store_float_field(flt: NgFloat, dest_va: u64, hex_exp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flt.hex && hex_exp_va != 0u64 { wr_i32(hex_exp_va, 0) }
+    if !flt.grouped {
+        wr_u8(dest_va, 0u8)
+        return 0
+    }
+    let text = ng_float_text(flt, 20u64)
+    wr_bytes(dest_va, text.view_of())
+    wr_u8(dest_va + text.len(), 0u8)
+    0
+}
+
+priv fn ng_getifld(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    dest_va: u64,
+    first_va: u64,
+    last_va: u64,
+    flags: i32,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if dest_va == 0u64 || first_va == 0u64 { return 0 }
+    let imp = loc_read_imp(ver, loc_va)
+    let .Some(cursor) = ng_cursor_new(mut state, first_va, last_va, ver, kind, imp) else {
+        wr_u8(dest_va, 0u8)
+        return 0
+    }
+    let limit = if ver == 60u8 { 31u64 } else { 24u64 }
+    let ni = ng_scan_int(mut state, mut cursor, flags, limit)
+    if ni.grouped { wr_bytes(dest_va, ni.text.view_of()) } else { wr_u8(dest_va, 0u8) }
+    input_iter_store(first_va, cursor.current, false)
+    ni.base
+}
+
+priv fn ng_getffld60(
+    mut state: MsvcpFacetsState,
+    kind: u8,
+    dest_va: u64,
+    first_va: u64,
+    last_va: u64,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if dest_va == 0u64 || first_va == 0u64 { return 0 }
+    let imp = loc_read_imp(60u8, loc_va)
+    let .Some(cursor) = ng_cursor_new(mut state, first_va, last_va, 60u8, kind, imp) else {
+        wr_u8(dest_va, 0u8)
+        return 0
+    }
+    let text: Vec<u8> = Vec.with_capacity(52u64)
+    let sign = ng_take_sign(mut state, mut cursor)
+    if sign != 0u8 { text.push(sign) }
+    let valid = false
+    while ng_atom(mut state, mut cursor) == .Some('0') {
+        valid = true
+        ng_advance(mut state, mut cursor)
+    }
+    if valid { text.push('0') }
+    let digits: u64 = 0u64
+    let scale: i32 = 0
+    loop {
+        let .Some(d) = ng_digit(mut state, mut cursor, 10) else { break }
+        valid = true
+        if digits < 36u64 {
+            text.push(d)
+            digits += 1u64
+        } else {
+            scale = wrap_add_i32(scale, 1)
+        }
+        ng_advance(mut state, mut cursor)
+    }
+    if ng_peek(mut state, mut cursor) == .Some(cursor.punct.decimal) {
+        let lc_va = MsvcpFacetsHost.localeconv_va()
+        let dp_ptr = if lc_va != 0u64 { rd_u64(lc_va) } else { 0u64 }
+        let dp = if dp_ptr != 0u64 { rd_u8(dp_ptr) } else { '.' }
+        text.push(dp)
+        ng_advance(mut state, mut cursor)
+        if digits == 0u64 {
+            while ng_atom(mut state, mut cursor) == .Some('0') {
+                valid = true
+                scale = wrap_sub_i32(scale, 1)
+                ng_advance(mut state, mut cursor)
+            }
+            if scale < 0 {
+                text.push('0')
+                scale += 1
+            }
+        }
+        loop {
+            let .Some(d) = ng_digit(mut state, mut cursor, 10) else { break }
+            valid = true
+            if digits < 36u64 {
+                text.push(d)
+                digits += 1u64
+            }
+            ng_advance(mut state, mut cursor)
+        }
+    }
+    let has_e = match ng_atom(mut state, mut cursor) {
+        .Some('e') | .Some('E') => valid
+        _ => false
+    }
+    if has_e {
+        ng_advance(mut state, mut cursor)
+        text.push('e')
+        let es = ng_take_sign(mut state, mut cursor)
+        if es != 0u8 { text.push(es) }
+        valid = false
+        while ng_atom(mut state, mut cursor) == .Some('0') {
+            valid = true
+            ng_advance(mut state, mut cursor)
+        }
+        if valid { text.push('0') }
+        let exp_d: u64 = 0u64
+        loop {
+            let .Some(d) = ng_digit(mut state, mut cursor, 10) else { break }
+            valid = true
+            if exp_d < 8u64 {
+                text.push(d)
+                exp_d += 1u64
+            }
+            ng_advance(mut state, mut cursor)
+        }
+    }
+    if !valid { text.clear() }
+    text.push(0u8)
+    wr_bytes(dest_va, text.view_of())
+    input_iter_store(first_va, cursor.current, false)
+    scale
+}
+
+priv fn sext_u8(v: u64) -> i32 {
+    let b = low_u8(v).to_i32()
+    if b >= 128 { b - 256 } else { b }
+}
+
+priv fn ng_hex_digit(wide: bool, input: u64, zero: u64, lower: u64, upper: u64) -> i32 {
+    let p_in: i32 = if wide { low_u16(input).to_i32() } else { sext_u8(input) }
+    let p_z: i32 = if wide { low_u16(zero).to_i32() } else { sext_u8(zero) }
+    let p_l: i32 = if wide { low_u16(lower).to_i32() } else { sext_u8(lower) }
+    let p_u: i32 = if wide { low_u16(upper).to_i32() } else { sext_u8(upper) }
+    let d0 = p_in - p_z
+    if d0 >= 0 && d0 < 10 { return d0 }
+    let d1 = p_in - p_l
+    if d1 >= 0 && d1 < 6 { return 10 + d1 }
+    let d2 = p_in - p_u
+    if d2 >= 0 && d2 < 6 { return 10 + d2 }
+    -1
+}
+
+/// Construct a `num_get` or `num_put` facet object (16 B VC11+, 24 B VC6..10).
+pub fn numeric_construct(
+    state: MsvcpFacetsState,
+    ver: u8,
+    this_va: u64,
+    refs: u64,
+    vt_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    if ver <= 100u8 {
+        facet_ctor_early(state, this_va, refs)
+        wr_u64(this_va, vt_va)
+        wr_u64(this_va + 16u64, read_cvtvec10())
+    } else {
+        facet_ctor_modern(state, this_va, refs)
+        wr_u64(this_va, vt_va)
+    }
+    this_va
+}
+
+/// Shared `_Getcat` factory for `num_get` (`is_put = false`) and `num_put` (`is_put = true`).
+pub fn numeric_getcat(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    is_put: bool,
+    out_va: u64,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if out_va != 0u64 && rd_u64(out_va) == 0u64 {
+        let vt_va = if is_put { vtable_np(state, ver, kind) } else { vtable_ng(state, ver, kind) }
+        if ver <= 100u8 {
+            let dst = alloc_guest(mut state, 24u64, false)
+            if dst == 0u64 { return std.u64.MAX }
+            let name_va = locimp_name_va(ver, loc_va, state.slab.c_name_a)
+            if !validate_locale_cstr(name_va) {
+                free_guest(mut state, dst)
+                record_bad_locale_name(mut state, ver)
+                return std.u64.MAX
+            }
+            wr_u64(out_va, numeric_construct(state, ver, dst, 0u64, vt_va))
+        } else {
+            let dst = alloc_guest(mut state, 16u64, false)
+            if dst != 0u64 {
+                wr_u64(out_va, numeric_construct(state, ver, dst, 0u64, vt_va))
+            }
+        }
+    }
+    CAT_NUMERIC
+}
+
+pub fn dispatch_num_get(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    match op {
+        OP_NG_CTOR => res_rax(numeric_construct(state, ver, a.rcx, 0u64, vtable_ng(state, ver, kind)))
+        OP_NG_CTOR_REFS => res_rax(numeric_construct(state, ver, a.rcx, a.rdx, vtable_ng(state, ver, kind)))
+        OP_NG_CTOR_LOCINFO => res_rax(numeric_construct(state, ver, a.rcx, a.r8, vtable_ng(state, ver, kind)))
+        OP_NG_GETCAT => {
+            let r = numeric_getcat(mut state, ver, kind, false, a.rcx, a.rdx)
+            res_rax(r)
+        }
+        OP_NG_GETCAT80 => res_rax(numeric_getcat(mut state, 80u8, kind, false, a.rcx, 0u64))
+        OP_NG_GET => res_rax(ng_dispatch_get(mut state, aux, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        OP_NG_DO_GET => res_rax(ng_parse(mut state, ver, kind, aux, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        OP_NG_GETIFLD => res_i32(ng_getifld(mut state, ver, kind, a.rdx, a.r8, a.r9, low_i32(a.arg(4u64)), a.arg(5u64)))
+        OP_NG_GETIFLD60 => res_i32(ng_getifld(mut state, 60u8, kind, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64)))
+        OP_NG_GETFFLD60 => res_i32(ng_getffld60(mut state, kind, a.rcx, a.rdx, a.r8, a.r9))
+        OP_NG_GETFFLD => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(0) }
+            let imp = loc_read_imp(ver, a.arg(4u64))
+            let .Some(cursor) = ng_cursor_new(mut state, a.r8, a.r9, ver, kind, imp) else {
+                wr_u8(a.rdx, 0u8)
+                return res_i32(0)
+            }
+            let flt = ng_scan_float(mut state, mut cursor)
+            input_iter_store(a.r8, cursor.current, false)
+            res_i32(ng_store_float_field(flt, a.rdx, 0u64))
+        }
+        OP_NG_GETFFLDX => {
+            let ios_va = a.arg(4u64)
+            let hex_exp_va = a.arg(5u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || ios_va == 0u64 { return res_i32(0) }
+            let imp = ios_hold_locimp(mut state, ver, ios_va)
+            let .Some(cursor) = ng_cursor_new(mut state, a.r8, a.r9, ver, kind, imp) else {
+                release_locimp(mut state, ver, imp)
+                wr_u8(a.rdx, 0u8)
+                return res_i32(0)
+            }
+            let flt = ng_scan_float(mut state, mut cursor)
+            input_iter_store(a.r8, cursor.current, false)
+            release_locimp(mut state, ver, imp)
+            res_i32(ng_store_float_field(flt, a.rdx, hex_exp_va))
+        }
+        _ => res_i32(ng_hex_digit(kind != 0u8, a.rdx, a.r8, a.r9, a.arg(4u64)))
+    }
+}
+
+/// Reusable helper for `basic_istream` callers to extract a value via `num_get`.
+pub fn num_get_extract(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    ios_va: u64,
+    kind: u8,
+    slot: u8,
+    target_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ios_va == 0u64 { return IO_BADBIT }
+    let .Some((tmp_va, saved)) = scratch_push(mut state, 56u64) else { return IO_BADBIT }
+    let first_va = tmp_va
+    let last_va = tmp_va + 16u64
+    let res_va = tmp_va + 32u64
+    let st_va = tmp_va + 48u64
+    wr_zero(tmp_va, 56u64)
+    wr_u64(first_va, ios_rdbuf(ios_va))
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let id_va = state.slab.facet_id_vas[k.to_u64()]
+    let imp = loc_read_imp(ver, ios_loc_ptr(ver, ios_va))
+    let facet = locimp_getfacet(imp, id_cell_value(id_va))
+    let ret = if facet == 0u64 {
+        ng_parse(mut state, ver, kind, slot, res_va, first_va, last_va, ios_va, st_va, target_va)
+    } else {
+        let vslot = if ver <= 100u8 { slot - 2u8 } else { slot }
+        ng_dispatch_get(mut state, vslot, facet, res_va, first_va, last_va, ios_va, st_va, target_va)
+    }
+    let out_state = rd_i32(st_va) | (if ret == 0u64 { IO_BADBIT } else { 0 })
+    scratch_pop(mut state, saved)
+    out_state
+}

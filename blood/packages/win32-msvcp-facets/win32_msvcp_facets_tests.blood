@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcp140/{num_get,num_put,money,time_get,numeric,complex,limits,multprec,wide_parse,input_iterator}.
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,80,90,100,110,120,140,_win}/ (LGPL-2.1-or-later).
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Copyright 2011 Alexandre Julliard.
+
+/// Focused unit tests for `win32_msvcp_facets`: registration across all 8 DLLs,
+/// runtime zero-overlap with `win32_msvcp` (including all 24 `multprec` exports),
+/// `numeric_limits`, `std::complex`, `wide_parse`, `num_get`, `num_put` (incl.
+/// `legacy_float`/`vc6`), `money_get`/`money_put`/`moneypunct`, `time_get`,
+/// and custom `MsvcpFacetsHost` virtual overrides.
+namespace win32_msvcp_facets
+
+priv const TEST_DEC_OVERRIDE_VA: u64 = 0x0000_7000_0000_1000u64
+priv const TEST_DIG_OVERRIDE_VA: u64 = 0x0000_7000_0000_1010u64
+priv const TEST_ORDER_OVERRIDE_VA: u64 = 0x0000_7000_0000_1020u64
+priv const TEST_TG_DOGET_OVERRIDE_VA: u64 = 0x0000_7000_0000_1030u64
+
+priv layer TestFacetsHost(lc_va: u64): MsvcpFacetsHost {
+    fn call_guest(fn_va: u64, args: [u64; 9]) -> Option<u64> {
+        if fn_va == TEST_DEC_OVERRIDE_VA {
+            // Dirty upper 48 bits must be masked down to ','.
+            return .Some(0xDEAD_BEEF_0000_002Cu64)
+        }
+        if fn_va == TEST_DIG_OVERRIDE_VA {
+            return .Some(17u64)
+        }
+        if fn_va == TEST_ORDER_OVERRIDE_VA {
+            // 3 = ymd
+            return .Some(3u64)
+        }
+        if fn_va == TEST_TG_DOGET_OVERRIDE_VA {
+            // Return `res_va` unchanged (proves virtual override ran instead of base).
+            return .Some(args[1])
+        }
+        .None
+    }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn try_get_errno() -> Option<i32> { .None }
+    fn try_set_errno(_code: i32) -> bool { false }
+    fn localeconv_va() -> u64 { lc_va }
+    fn lc_codepage() -> u32 { 0u32 }
+    fn get_days(_wide: bool) -> u64 { 0u64 }
+    fn get_months(_wide: bool) -> u64 { 0u64 }
+    fn get_dateorder() -> Option<i32> { .None }
+    fn global_locimp() -> u64 { 0u64 }
+    fn is_valid_locale_name(name: [u8]) -> bool {
+        if name.len() == 0u64 { return true }
+        if name.len() == 1u64 && name[0] == 'C' { return true }
+        name.len() == 5u64 && name[0] == 'e' && name[1] == 'n' && name[2] == '-' && name[3] == 'U' && name[4] == 'S'
+    }
+    fn decode_cp(_codepage: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        .Some(move out)
+    }
+}
+
+priv fn must_fn_va(dll_idx: u8, name: str) -> u64 {
+    let b = lookup_binding(dll_idx, name)
+    assert b.is_some()
+    let .Some(fb) = b else { return 0u64 }
+    assert !fb.is_data
+    DISPATCH_BASE + fb.target_id.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn must_data_va(state: MsvcpFacetsState, dll_idx: u8, name: str) -> (u64, u64) {
+    let b = lookup_binding(dll_idx, name)
+    assert b.is_some()
+    let .Some(fb) = b else { return (0u64, 0u64) }
+    assert fb.is_data
+    let res = data_target_va_size(state, fb.target_id)
+    assert res.is_some()
+    let .Some(pair) = res else { return (0u64, 0u64) }
+    pair
+}
+
+priv fn call_va(
+    mut state: MsvcpFacetsState,
+    va: u64,
+    stk: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if stk != 0u64 {
+        wr_u64(stk + 0x20u64, a4)
+        wr_u64(stk + 0x28u64, a5)
+        wr_u64(stk + 0x30u64, a6)
+        wr_u64(stk + 0x38u64, a7)
+        wr_u64(stk + 0x40u64, a8)
+    }
+    let a = Win64Args { rcx: a0, rdx: a1, r8: a2, r9: a3, rsp: stk }
+    let r = dispatch_va_xmm_with_hook(mut state, state.dispatch_base, state.dispatch_stride, va, a)
+    assert r.is_some()
+    let .Some(dr) = r else { return DispatchResult.default() }
+    dr
+}
+
+priv fn put_ascii(va: u64, s: str, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        if wide { wr_u16(va + i * 2u64, raw[i].to_u16()) } else { wr_u8(va + i, raw[i]) }
+    }
+    if wide { wr_u16(va + raw.len() * 2u64, 0u16) } else { wr_u8(va + raw.len(), 0u8) }
+}
+
+priv fn read_ascii(va: u64, len: u64, wide: bool) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let b = if wide { (rd_u16(va + i * 2u64) & 0xFFu16).to_u8() } else { rd_u8(va + i) }
+        out.push(b)
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn setup_sb_in(sb: u64, ptr_cell: u64, cnt_cell: u64, ver: u8, data_va: u64, len: i32) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(sb, 128u64)
+    let cells = if ver == 80u8 || ver == 90u8 || ver == 100u8 { sb + 8u64 } else { sb }
+    wr_u64(ptr_cell, data_va)
+    wr_i32(cnt_cell, len)
+    wr_u64(cells + 0x38u64, ptr_cell)
+    wr_u64(cells + 0x50u64, cnt_cell)
+}
+
+priv fn setup_sb_out(sb: u64, ptr_cell: u64, cnt_cell: u64, ver: u8, data_va: u64, cap: i32) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(sb, 128u64)
+    let cells = if ver == 80u8 || ver == 90u8 || ver == 100u8 { sb + 8u64 } else { sb }
+    wr_u64(ptr_cell, data_va)
+    wr_i32(cnt_cell, cap)
+    wr_u64(cells + 0x40u64, ptr_cell)
+    wr_u64(cells + 0x58u64, cnt_cell)
+}
+
+test "facets registration counts zero overlap with win32 msvcp and multprec" {
+    provide { port_guest_mem.GuestMemSys } {
+        let msvcp_opt = (try win32_msvcp.MsvcpState.default_new()).ok()
+        assert msvcp_opt.is_some()
+        let .Some(msvcp) = move msvcp_opt else { return }
+        defer msvcp.destroy()
+
+        let m_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let links = links_from_msvcp_data(m_data.view_of())
+        let st_opt = (try MsvcpFacetsState.with_links(links)).ok()
+        assert st_opt.is_some()
+        let .Some(st) = move st_opt else { return }
+
+        // Verify register_exports_at error validation before mutating.
+        let bad_reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut bad_reg, st, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut bad_reg, st, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut bad_reg, st, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+        assert bad_reg.builtin_count() == 0u64
+
+        // Register win32-msvcp first and confirm zero overlap with all 4,068 facet bindings.
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+        let before = reg.builtin_count()
+
+        for i in 0u64..TOTAL_REGISTRY_ENTRIES {
+            let packed = EXPORT_BINDINGS[i]
+            let did = ((packed >> 29u32) & 7u32).to_u8()
+            let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+            let dll = facets_dll_name(did)
+            let name = symbol_name_at(ni)
+            assert !reg.contains_direct(dll, .Name(name))
+        }
+
+        // Confirm all 24 multprec exports are already registered by win32-msvcp.
+        let mp_tr1: [str; 4] = [
+            "?_MP_Add@tr1@std@@YAXQEA_K_K@Z",
+            "?_MP_Get@tr1@std@@YA_KQEA_K@Z",
+            "?_MP_Mul@tr1@std@@YAXQEA_K_K1@Z",
+            "?_MP_Rem@tr1@std@@YAXQEA_K_K@Z",
+        ]
+        let mp_std: [str; 4] = [
+            "?_MP_Add@std@@YAXQEA_K_K@Z",
+            "?_MP_Get@std@@YA_KQEA_K@Z",
+            "?_MP_Mul@std@@YAXQEA_K_K1@Z",
+            "?_MP_Rem@std@@YAXQEA_K_K@Z",
+        ]
+        for k in 0u64..4u64 {
+            assert reg.contains_direct("msvcp90.dll", .Name(mp_tr1[k].clone()))
+            assert reg.contains_direct("msvcp100.dll", .Name(mp_tr1[k].clone()))
+            assert reg.contains_direct("msvcp110.dll", .Name(mp_std[k].clone()))
+            assert reg.contains_direct("msvcp120.dll", .Name(mp_std[k].clone()))
+            assert reg.contains_direct("msvcp140.dll", .Name(mp_std[k].clone()))
+            assert reg.contains_direct("msvcp_win.dll", .Name(mp_std[k].clone()))
+        }
+
+        register_exports(mut reg, st)
+        assert reg.builtin_count() == before + TOTAL_REGISTRY_ENTRIES
+        assert data_exports(st).len() == TOTAL_DATA_BINDINGS
+        assert TOTAL_REGISTRY_ENTRIES == 4068u64
+        assert TOTAL_FN_BINDINGS == 3635u64
+        assert TOTAL_DATA_BINDINGS == 433u64
+        assert DLL_BINDING_COUNT[0] == 275u64
+        assert DLL_BINDING_COUNT[1] == 283u64
+        assert DLL_BINDING_COUNT[2] == 749u64
+        assert DLL_BINDING_COUNT[3] == 838u64
+        assert DLL_BINDING_COUNT[4] == 848u64
+        assert DLL_BINDING_COUNT[5] == 537u64
+        assert DLL_BINDING_COUNT[6] == 269u64
+        assert DLL_BINDING_COUNT[7] == 269u64
+
+        // Token round-trips and per-DLL registration check.
+        assert DISPATCH_END == DISPATCH_BASE + EXPORT_COUNT * 16u64
+        assert is_dispatch_va(DISPATCH_BASE)
+        assert is_dispatch_va(VTHUNK_BASE)
+        assert !is_dispatch_va(DISPATCH_END)
+        let n0 = export_name_by_id(0u32)
+        assert n0.is_some()
+        if n0 is .Some(s) {
+            assert export_id_by_name(s) == .Some(0u32)
+        }
+        assert export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_BASE + 32u64) == .Some(2u32)
+        assert export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_BASE + 1u64).is_none()
+
+        // Exercise win32_msvcp multprec helpers at an odd guest address.
+        provide { MsvcpFacetsHost.Unavailable } {
+            let raw = alloc_guest(mut st, 48u64, true)
+            let arr = raw + 1u64
+            win32_msvcp.mp_mul(arr, 1000000000u64, 1000000000u64)
+            win32_msvcp.mp_add(arr, 7u64)
+            let _ = win32_msvcp.mp_rem(mut msvcp, arr, 97u64, 0u64)
+            let rem = win32_msvcp.mp_get(arr)
+            assert rem == ((1000000000000000000u64 + 7u64) % 97u64)
+        }
+
+        // Idempotent destroy.
+        st.destroy()
+        assert st.destroyed
+        st.destroy()
+        assert st.destroyed
+        assert data_exports(st).len() == 0u64
+        assert dispatch_token(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+test "numeric limits exact nan bits and data ptr records" {
+    provide { port_guest_mem.GuestMemSys, MsvcpFacetsHost.Unavailable } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+
+        let f_qnan = must_fn_va(FACETS_DLL_MSVCP90, r#"?quiet_NaN@?$numeric_limits@M@std@@SAMXZ"#)
+        let f_snan = must_fn_va(FACETS_DLL_MSVCP90, r#"?signaling_NaN@?$numeric_limits@M@std@@SAMXZ"#)
+        let d_qnan = must_fn_va(FACETS_DLL_MSVCP90, r#"?quiet_NaN@?$numeric_limits@N@std@@SANXZ"#)
+        let d_snan = must_fn_va(FACETS_DLL_MSVCP90, r#"?signaling_NaN@?$numeric_limits@N@std@@SANXZ"#)
+        let d_low = must_fn_va(FACETS_DLL_MSVCP100, r#"?lowest@?$numeric_limits@N@std@@SANXZ"#)
+        let i_min = must_fn_va(FACETS_DLL_MSVCP90, r#"?min@?$numeric_limits@H@std@@SAHXZ"#)
+
+        let r_fq = call_va(mut st, f_qnan, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_fq.returns_xmm0 && r_fq.is_f32 && r_fq.xmm0 == 0x7FC0_0000u64
+        let r_fs = call_va(mut st, f_snan, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_fs.xmm0 == 0x7F80_0001u64
+        let r_dq = call_va(mut st, d_qnan, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_dq.returns_xmm0 && !r_dq.is_f32 && r_dq.xmm0 == 0x7FF8_0000_0000_0000u64
+        let r_ds = call_va(mut st, d_snan, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_ds.xmm0 == 0x7FF0_0000_0000_0001u64
+        let r_dl = call_va(mut st, d_low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_dl.xmm0 == std.f64.to_bits(-std.f64.MAX)
+        let r_im = call_va(mut st, i_min, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_im.rax == 0x8000_0000u64
+
+        // DataPtr checks: digits of double = 53, bool::is_modulo = 0, int::is_signed = 1.
+        let (dg_va, dg_sz) = must_data_va(st, FACETS_DLL_MSVCP90, r#"?digits@?$numeric_limits@N@std@@2HB"#)
+        assert dg_sz == 4u64 && rd_i32(dg_va) == 53
+        let (bm_va, bm_sz) = must_data_va(st, FACETS_DLL_MSVCP90, r#"?is_modulo@?$numeric_limits@_N@std@@2_NB"#)
+        assert bm_sz == 1u64 && rd_u8(bm_va) == 0u8
+        let (is_va, _) = must_data_va(st, FACETS_DLL_MSVCP90, r#"?is_signed@?$numeric_limits@H@std@@2_NB"#)
+        assert rd_u8(is_va) == 1u8
+        let (fi_va, _) = must_data_va(st, FACETS_DLL_MSVCP90, "?is_iec559@_Num_float_base@std@@2_NB")
+        assert rd_u8(fi_va) == 1u8
+        let (fe_va, _) = must_data_va(st, FACETS_DLL_MSVCP90, "?is_exact@_Num_float_base@std@@2_NB")
+        assert rd_u8(fe_va) == 0u8
+        let lim_asgn = must_fn_va(FACETS_DLL_MSVCP60, r#"??4?$numeric_limits@H@std@@QEAAAEAV01@AEBV01@@Z"#)
+        let odd_dst = alloc_guest(mut st, 16u64, true) + 1u64
+        assert call_va(mut st, lim_asgn, 0, odd_dst, odd_dst + 4u64, 0, 0, 0, 0, 0, 0, 0).rax == odd_dst
+
+        // dispatch_frame writes xmm0.
+        let frame = port_guest_mem.CallFrame.zero()
+        let fr = dispatch_frame(mut st, d_snan, mut frame, 0u64)
+        assert fr.is_some()
+        assert frame.xmm[0] == 0x7FF0_0000_0000_0001u64
+        assert frame.xmm[1] == 0u64
+    }
+}
+
+test "complex arithmetic aliasing equality and pow int" {
+    provide { port_guest_mem.GuestMemSys, MsvcpFacetsHost.Unavailable } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        let mem = alloc_guest(mut st, 256u64, true)
+        let a = mem + 1u64
+        let b = mem + 33u64
+        let out = mem + 65u64
+        let sc = mem + 97u64
+
+        wr_u64(a, std.f64.to_bits(3.0))
+        wr_u64(a + 8u64, std.f64.to_bits(4.0))
+        wr_u64(b, std.f64.to_bits(1.0))
+        wr_u64(b + 8u64, std.f64.to_bits(-2.0))
+
+        let add_va = must_fn_va(FACETS_DLL_MSVCP90, r#"??$?HN@std@@YA?AV?$complex@N@0@AEBV10@0@Z"#)
+        let r_add = call_va(mut st, add_va, 0, out, a, b, 0, 0, 0, 0, 0, 0)
+        assert r_add.rax == out
+        assert std.f64.from_bits(rd_u64(out)) == 4.0
+        assert std.f64.from_bits(rd_u64(out + 8u64)) == 2.0
+
+        // norm(3 + 4i) == 25.0 in XMM0
+        let norm_va = must_fn_va(FACETS_DLL_MSVCP90, r#"??$norm@N@std@@YANAEBV?$complex@N@0@@Z"#)
+        let r_norm = call_va(mut st, norm_va, 0, a, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert r_norm.returns_xmm0 && std.f64.from_bits(r_norm.xmm0) == 25.0
+
+        // 2.0 + -0.0i == 2.0
+        wr_u64(out, std.f64.to_bits(2.0))
+        wr_u64(out + 8u64, std.f64.to_bits(-0.0))
+        wr_u64(sc, std.f64.to_bits(2.0))
+        let eq_sc = must_fn_va(FACETS_DLL_MSVCP90, r#"??$?8N@std@@YA_NAEBV?$complex@N@0@AEBN@Z"#)
+        assert call_va(mut st, eq_sc, 0, out, sc, 0, 0, 0, 0, 0, 0, 0).rax == 1u64
+
+        // conj(3 + 4i) = 3 - 4i
+        let conj_va = must_fn_va(FACETS_DLL_MSVCP90, r#"??$conj@N@std@@YA?AV?$complex@N@0@AEBV10@@Z"#)
+        let _ = call_va(mut st, conj_va, 0, out, a, 0, 0, 0, 0, 0, 0, 0)
+        assert std.f64.from_bits(rd_u64(out)) == 3.0
+        assert std.f64.from_bits(rd_u64(out + 8u64)) == -4.0
+
+        // exp(0 + pi*i) ≈ -1 + 0i
+        let exp_va = must_fn_va(FACETS_DLL_MSVCP90, r#"??$exp@N@std@@YA?AV?$complex@N@0@AEBV10@@Z"#)
+        wr_u64(b, std.f64.to_bits(0.0))
+        wr_u64(b + 8u64, std.f64.to_bits(3.141592653589793))
+        let _ = call_va(mut st, exp_va, 0, out, b, 0, 0, 0, 0, 0, 0, 0)
+        assert std.f64.from_bits(rd_u64(out)) < -0.999999
+
+        // pow_int(2 + 0i, i32::MIN) == 0 + 0i (no overflow panic)
+        let powi_va = must_fn_va(FACETS_DLL_MSVCP60, r#"??$pow@N@std@@YA?AV?$complex@N@1@AEBV21@H@Z"#)
+        wr_u64(b, std.f64.to_bits(2.0))
+        wr_u64(b + 8u64, std.f64.to_bits(0.0))
+        let _ = call_va(mut st, powi_va, 0, out, b, 0x8000_0000u64, 0, 0, 0, 0, 0, 0)
+        assert std.f64.from_bits(rd_u64(out)) == 0.0
+    }
+}
+
+test "wide parse preserves errno and records perr separately" {
+    provide { port_guest_mem.GuestMemSys, MsvcpFacetsHost.Unavailable } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        let mem = alloc_guest(mut st, 256u64, true)
+        let txt = mem + 1u64
+        let endp = mem + 101u64
+        let perr = mem + 111u64
+        put_ascii(txt, "1.25xyz", true)
+        st.errno = 7
+
+        let stodx = must_fn_va(FACETS_DLL_MSVCP140, "_WStodx")
+        let r = call_va(mut st, stodx, 0, txt, endp, 2u64, perr, 0, 0, 0, 0, 0)
+        assert r.returns_xmm0 && std.f64.from_bits(r.xmm0) == 125.0
+        assert rd_u64(endp) == txt + 8u64
+        assert rd_i32(perr) == 0
+        assert st.errno == 7
+
+        // Overflow via pten leaves perr=0 and sets caller errno=ERANGE.
+        let r2 = call_va(mut st, stodx, 0, txt, endp, 400u64, perr, 0, 0, 0, 0, 0)
+        assert std.f64.is_infinite(std.f64.from_bits(r2.xmm0))
+        assert rd_i32(perr) == 0
+        assert st.errno == ERRNO_ERANGE
+    }
+}
+
+test "num get and num put round trip integers hexfloat vc6 and vc8" {
+    provide { port_guest_mem.GuestMemSys, MsvcpFacetsHost.Unavailable } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        let mem = alloc_guest(mut st, 1024u64, true)
+        let stk = mem
+        let sb = mem + 0x80u64
+        let pcell = mem + 0x100u64
+        let ccell = mem + 0x108u64
+        let ios = mem + 0x120u64
+        let it1 = mem + 0x1A0u64
+        let it2 = mem + 0x1C0u64
+        let it_out = mem + 0x1E0u64
+        let st_va = mem + 0x200u64
+        let val_va = mem + 0x210u64
+        let buf = mem + 0x240u64
+        let facet = mem + 0x300u64
+
+        // VC14 num_get<char> hexfloat + boolalpha + integer.
+        let ng_ctor = must_fn_va(FACETS_DLL_MSVCP140, r#"??0?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+        assert call_va(mut st, ng_ctor, stk, facet, 1u64, 0, 0, 0, 0, 0, 0, 0).rax == facet
+
+        put_ascii(buf, "0x1.8p+1", false)
+        setup_sb_in(sb, pcell, ccell, 140u8, buf, 8)
+        wr_zero(ios, 96u64)
+        wr_zero(it1, 24u64)
+        wr_zero(it2, 24u64)
+        wr_u64(it1, sb)
+        wr_i32(st_va, 0)
+        let ng_dbl = must_fn_va(FACETS_DLL_MSVCP140, r#"?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z"#)
+        assert call_va(mut st, ng_dbl, stk, facet, it_out, it1, it2, ios, st_va, val_va, 0, 0).rax == it_out
+        assert std.f64.from_bits(rd_u64(val_va)) == 3.0
+        assert (rd_i32(st_va) & IO_FAILBIT) == 0
+
+        // boolalpha "true"
+        put_ascii(buf, "true", false)
+        setup_sb_in(sb, pcell, ccell, 140u8, buf, 4)
+        wr_i32(ios + 0x18u64, FMT_BOOLALPHA)
+        wr_zero(it1, 24u64)
+        wr_u64(it1, sb)
+        wr_i32(st_va, 0)
+        let ng_bool = must_fn_va(FACETS_DLL_MSVCP140, r#"?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z"#)
+        let _ = call_va(mut st, ng_bool, stk, facet, it_out, it1, it2, ios, st_va, val_va, 0, 0)
+        assert rd_u8(val_va) == 1u8
+
+        // VC8 num_put<char> preserves 8-byte container prefix and clears width.
+        let np8_ctor = must_fn_va(FACETS_DLL_MSVCP80, r#"??0?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+        assert call_va(mut st, np8_ctor, stk, facet, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == facet
+        wr_zero(buf, 32u64)
+        setup_sb_out(sb, pcell, ccell, 80u8, buf, 16)
+        wr_zero(ios, 96u64)
+        wr_i32(ios + 0x18u64, FMT_HEX | FMT_UPPER | FMT_SHOWBASE)
+        wr_i64(ios + 0x28u64, 6)
+        wr_zero(it1, 24u64)
+        wr_u64(it1, 0xCAFE_BABE_1234_5678u64)
+        wr_u64(it1 + 16u64, sb)
+        let np8_put_l = must_fn_va(FACETS_DLL_MSVCP80, r#"?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DJ@Z"#)
+        assert call_va(mut st, np8_put_l, stk, facet, it_out, it1, ios, 95u64, 0x2Au64, 0, 0, 0).rax == it_out
+        assert rd_u64(it_out) == 0xCAFE_BABE_1234_5678u64
+        assert rd_u8(it_out + 8u64) == 0u8
+        assert rd_i64(ios + 0x28u64) == 0
+        assert read_ascii(buf, (16 - rd_i32(ccell)).cast_unsigned().to_u64(), false) == "__0X2A"
+
+        // VC6 _Ffmt and num_get::HEX_SOURCE DataPtr.
+        let (hx_va, hx_sz) = must_data_va(st, FACETS_DLL_MSVCP140, r#"?_Src@?1??_Getffldx@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB"#)
+        assert hx_sz == 29u64 && read_ascii(hx_va, 10u64, false) == "0123456789"
+        let ffmt60 = must_fn_va(FACETS_DLL_MSVCP60, r#"?_Ffmt@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@KAPEADPEADDH@Z"#)
+        assert call_va(mut st, ffmt60, stk, buf, 76u64, (FMT_FIXED | FMT_SHOWPOS).cast_unsigned().to_u64(), 0, 0, 0, 0, 0, 0).rax == buf
+        assert read_ascii(buf, 6u64, false) == "%+.*Lf"
+
+        // VC9 legacy_float _Fput (before=2, after=1, trailing=2 zeroes)
+        let np9_ctor = must_fn_va(FACETS_DLL_MSVCP90, r#"??0?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+        assert call_va(mut st, np9_ctor, stk, facet, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == facet
+        let fput9 = must_fn_va(FACETS_DLL_MSVCP90, r#"?_Fput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBD_K333@Z"#)
+        let in_str = mem + 0x380u64
+        put_ascii(in_str, "1.5", false)
+        wr_zero(buf, 32u64)
+        setup_sb_out(sb, pcell, ccell, 90u8, buf, 16)
+        wr_zero(ios, 96u64)
+        wr_zero(it1, 16u64)
+        wr_u64(it1 + 8u64, sb)
+        wr_u64(stk + 0x48u64, 3u64)
+        assert call_va(mut st, fput9, stk, facet, it_out, it1, ios, 32u64, in_str, 2u64, 1u64, 2u64).rax == it_out
+        assert read_ascii(buf, (16 - rd_i32(ccell)).cast_unsigned().to_u64(), false) == "100.0500"
+    }
+}
+
+test "money punct patterns round trip and virtual override" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        let mem: u64 = 0u64
+        provide { MsvcpFacetsHost.Unavailable } {
+            mem = alloc_guest(mut st, 2048u64, true)
+        }
+        let stk = mem
+        let lc = mem + 0x80u64
+        let s_usd = mem + 0x180u64
+        let s_grp = mem + 0x190u64
+        let s_neg = mem + 0x1A0u64
+        let s_dot = mem + 0x1B0u64
+        let s_emp = mem + 0x1B8u64
+        let s_com = mem + 0x1C0u64
+        put_ascii(s_usd, "USD", false)
+        wr_u8(s_grp, 3u8)
+        wr_u8(s_grp + 1u64, 2u8)
+        put_ascii(s_neg, "()", false)
+        put_ascii(s_dot, ".", false)
+        put_ascii(s_emp, "", false)
+        put_ascii(s_com, ",", false)
+
+        wr_u64(lc + 0x00u64, s_dot)
+        wr_u64(lc + 0x18u64, s_usd)
+        wr_u64(lc + 0x20u64, s_usd)
+        wr_u64(lc + 0x28u64, s_dot)
+        wr_u64(lc + 0x30u64, s_com)
+        wr_u64(lc + 0x38u64, s_grp)
+        wr_u64(lc + 0x40u64, s_emp)
+        wr_u64(lc + 0x48u64, s_neg)
+        wr_u8(lc + 0x50u64, 3u8)
+        wr_u8(lc + 0x51u64, 2u8)
+        wr_u8(lc + 0x52u64, 1u8)
+        wr_u8(lc + 0x53u64, 1u8)
+        wr_u8(lc + 0x54u64, 1u8)
+        wr_u8(lc + 0x55u64, 1u8)
+        wr_u8(lc + 0x56u64, 1u8)
+        wr_u8(lc + 0x57u64, 0u8)
+
+        provide { TestFacetsHost(lc) } {
+            // VC6 vs VC8/9 _Makpat.
+            let p_obj = mem + 0x200u64 + 1u64
+            let pat = mem + 0x280u64
+            let mp9_by = must_fn_va(FACETS_DLL_MSVCP90, r#"??0?$moneypunct@D$0A@@std@@IEAA@PEBD_K@Z"#)
+            assert call_va(mut st, mp9_by, stk, p_obj, s_emp, 0u64, 0, 0, 0, 0, 0, 0).rax == p_obj
+            let mp6_mak = must_fn_va(FACETS_DLL_MSVCP60, r#"?_Makpat@?$_Mpunct@D@std@@AEAAXAEAUpattern@money_base@2@DDD@Z"#)
+            let _ = call_va(mut st, mp6_mak, stk, p_obj, pat, 0u64, 1u64, 1u64, 0, 0, 0, 0)
+            assert read_ascii(pat, 4u64, false) == r#"$vx+"#
+            let mp9_mak = must_fn_va(FACETS_DLL_MSVCP90, r#"?_Makpat@?$_Mpunct@D@std@@AEAAXAEAUpattern@money_base@2@III@Z"#)
+            let _ = call_va(mut st, mp9_mak, stk, p_obj, pat, 0u64, 1u64, 1u64, 0, 0, 0, 0)
+            assert read_ascii(pat, 4u64, false) == r#"+$vx"#
+
+            // Override slot 1 (do_decimal) and slot 7 (do_digits) via guest vtable copy.
+            let vt_orig = rd_u64(p_obj)
+            let vt_copy = mem + 0x300u64
+            copy_guest(vt_copy, vt_orig, 80u64)
+            wr_u64(vt_copy + 8u64, TEST_DEC_OVERRIDE_VA)
+            wr_u64(vt_copy + 56u64, TEST_DIG_OVERRIDE_VA)
+            wr_u64(p_obj, vt_copy)
+            let mp9_dec = must_fn_va(FACETS_DLL_MSVCP90, r#"?decimal_point@?$_Mpunct@D@std@@QEBADXZ"#)
+            let mp9_dig = must_fn_va(FACETS_DLL_MSVCP90, r#"?frac_digits@?$_Mpunct@D@std@@QEBAHXZ"#)
+            assert call_va(mut st, mp9_dec, stk, p_obj, 0, 0, 0, 0, 0, 0, 0, 0).rax == 0x2Cu64
+            assert call_va(mut st, mp9_dig, stk, p_obj, 0, 0, 0, 0, 0, 0, 0, 0).rax == 17u64
+            let mp9_dtor = must_fn_va(FACETS_DLL_MSVCP90, r#"??1?$_Mpunct@D@std@@MEAA@XZ"#)
+            let _ = call_va(mut st, mp9_dtor, stk, p_obj, 0, 0, 0, 0, 0, 0, 0, 0)
+
+            // msvcp_win moneypunct::intl DataPtrs.
+            let (fl0, _) = must_data_va(st, FACETS_DLL_MSVCP_WIN, r#"?intl@?$moneypunct@D$0A@@std@@2_NB"#)
+            let (fl1, _) = must_data_va(st, FACETS_DLL_MSVCP_WIN, r#"?intl@?$moneypunct@D$00@std@@2_NB"#)
+            assert rd_u8(fl0) == 0u8 && rd_u8(fl1) == 1u8
+
+            // VC9 money_put / money_get minor-unit round-trip.
+            let sb = mem + 0x400u64
+            let pc = mem + 0x480u64
+            let cc = mem + 0x488u64
+            let ios = mem + 0x4A0u64
+            let it1 = mem + 0x520u64
+            let it2 = mem + 0x540u64
+            let ito = mem + 0x560u64
+            let buf = mem + 0x580u64
+            let mf = mem + 0x600u64
+            let stv = mem + 0x640u64
+            let val = mem + 0x650u64
+
+            let mput_c = must_fn_va(FACETS_DLL_MSVCP90, r#"??0?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+            assert call_va(mut st, mput_c, stk, mf, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == mf
+            setup_sb_out(sb, pc, cc, 90u8, buf, 32)
+            wr_zero(ios, 96u64)
+            wr_i32(ios + 0x18u64, FMT_SHOWBASE)
+            wr_zero(it1, 16u64)
+            wr_u64(it1 + 8u64, sb)
+            let mput_n = must_fn_va(FACETS_DLL_MSVCP90, r#"?put@?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@_NAEAVios_base@2@DO@Z"#)
+            assert call_va(mut st, mput_n, stk, mf, ito, it1, 0u64, ios, 32u64, std.f64.to_bits(-12345.0), 0, 0).rax == ito
+            let written = (32 - rd_i32(cc)).cast_unsigned().to_u64()
+            assert read_ascii(buf, written, false) == "(USD 123.45)"
+
+            let mget_c = must_fn_va(FACETS_DLL_MSVCP90, r#"??0?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+            assert call_va(mut st, mget_c, stk, mf, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == mf
+            setup_sb_in(sb, pc, cc, 90u8, buf, written.to_i32())
+            wr_zero(it1, 16u64)
+            wr_zero(it2, 16u64)
+            wr_u64(it1, sb)
+            wr_i32(stv, 0x10)
+            let mget_n = must_fn_va(FACETS_DLL_MSVCP90, r#"?get@?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0_NAEAVios_base@2@AEAHAEAO@Z"#)
+            assert call_va(mut st, mget_n, stk, mf, ito, it1, it2, 0u64, ios, stv, val, 0).rax == ito
+            assert std.f64.from_bits(rd_u64(val)) == -12345.0
+            assert rd_i32(stv) == 0x11
+
+            // VC9 _Getmfld -> narrow basic_string "-12345", and _Putmfld destroys its by-value string.
+            let bstr_va = mem + 0x680u64
+            setup_sb_in(sb, pc, cc, 90u8, buf, written.to_i32())
+            wr_zero(it1, 16u64)
+            wr_u64(it1, sb)
+            let getmfld = must_fn_va(FACETS_DLL_MSVCP90, r#"?_Getmfld@?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@AEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@0_NAEAVios_base@2@@Z"#)
+            assert call_va(mut st, getmfld, stk, mf, bstr_va, it1, it2, 0u64, ios, 0, 0, 0).rax == bstr_va
+            if bstr_take_units(mut st, 90u8, bstr_va, 1u64) is .Some(du) {
+                assert du.len() == 6u64 && du[0] == c16('-') && du[1] == c16('1') && du[5] == c16('5')
+            } else {
+                assert false
+            }
+
+            // VC9 _Putmfld destroys its by-value basic_string after rendering.
+            let raw_digs: Vec<u16> = Vec.with_capacity(4u64)
+            raw_digs.push(c16('4'))
+            raw_digs.push(c16('2'))
+            raw_digs.push(c16('0'))
+            assert bstr_construct_units(mut st, 90u8, bstr_va, 1u64, raw_digs.view_of()) == bstr_va
+            assert call_va(mut st, mput_c, stk, mf, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == mf
+            setup_sb_out(sb, pc, cc, 90u8, buf, 32)
+            wr_zero(it1, 16u64)
+            wr_u64(it1 + 8u64, sb)
+            let putmfld = must_fn_va(FACETS_DLL_MSVCP90, r#"?_Putmfld@?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@_NAEAVios_base@2@D1V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z"#)
+            assert call_va(mut st, putmfld, stk, mf, ito, it1, 0u64, ios, 32u64, 1u64, bstr_va, 0).rax == ito
+            let w2 = (32 - rd_i32(cc)).cast_unsigned().to_u64()
+            assert read_ascii(buf, w2, false) == "(USD 4.20)"
+            assert rd_u64(bstr_va + 24u64) == 0u64
+        }
+    }
+}
+
+test "time base time get modern legacy and virtual override" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        provide { TestFacetsHost(0u64) } {
+            let mem = alloc_guest(mut st, 2048u64, true)
+            let stk = mem
+            let tb = mem + 0x80u64 + 1u64
+
+            // VC14 time_base preserves upper 4 pad bytes; VC10 writes full u64.
+            for i in 0u64..16u64 { wr_u8(tb + i, 0xACu8) }
+            let tb14_c = must_fn_va(FACETS_DLL_MSVCP140, "??0time_base@std@@QEAA@_K@Z")
+            let tb14_d = must_fn_va(FACETS_DLL_MSVCP140, "??1time_base@std@@UEAA@XZ")
+            assert call_va(mut st, tb14_c, stk, tb, 0x0000_0001_0000_0002u64, 0, 0, 0, 0, 0, 0, 0).rax == tb
+            assert rd_u64(tb + 8u64) == 0xACAC_ACAC_0000_0002u64
+            let _ = call_va(mut st, tb14_d, stk, tb, 0, 0, 0, 0, 0, 0, 0, 0)
+            assert rd_u64(tb) == st.slab.vt_facet140
+
+            let tb10_c = must_fn_va(FACETS_DLL_MSVCP100, "??0time_base@std@@QEAA@_K@Z")
+            assert call_va(mut st, tb10_c, stk, tb, 0x0000_0001_0000_0002u64, 0, 0, 0, 0, 0, 0, 0).rax == tb
+            assert rd_u64(tb + 8u64) == 0x0000_0001_0000_0002u64
+
+            // VC14 time_get<char> format range "%a %F %r %%".
+            let tg = mem + 0x100u64
+            let sb = mem + 0x180u64
+            let pc = mem + 0x200u64
+            let cc = mem + 0x208u64
+            let ios = mem + 0x220u64
+            let it1 = mem + 0x2A0u64
+            let it2 = mem + 0x2C0u64
+            let ito = mem + 0x2E0u64
+            let stv = mem + 0x300u64
+            let tm = mem + 0x320u64
+            let buf = mem + 0x380u64
+            let fmt = mem + 0x400u64
+
+            let tg14_c = must_fn_va(FACETS_DLL_MSVCP140, r#"??0?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+            let tg14_d = must_fn_va(FACETS_DLL_MSVCP140, r#"??1?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ"#)
+            assert call_va(mut st, tg14_c, stk, tg, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == tg
+            put_ascii(buf, "Wednesday 2025-04-16 03:07:09 PM %", false)
+            put_ascii(fmt, "%a %F %r %%", false)
+            setup_sb_in(sb, pc, cc, 140u8, buf, 34)
+            wr_zero(ios, 96u64)
+            wr_zero(it1, 16u64)
+            wr_zero(it2, 16u64)
+            wr_u64(it1, sb)
+            wr_zero(tm, 36u64)
+            let tg14_get_rng = must_fn_va(FACETS_DLL_MSVCP140, r#"?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z"#)
+            assert call_va(mut st, tg14_get_rng, stk, tg, ito, it1, it2, ios, stv, tm, fmt, fmt + 11u64).rax == ito
+            assert (rd_i32(stv) & IO_FAILBIT) == 0
+            assert rd_i32(tm + 24u64) == 3   // Wednesday
+            assert rd_i32(tm + 20u64) == 125 // 2025 - 1900
+            assert rd_i32(tm + 16u64) == 3   // April (0-based)
+            assert rd_i32(tm + 12u64) == 16
+            assert rd_i32(tm + 8u64) == 15   // 3 PM
+            assert rd_i32(tm + 4u64) == 7
+            assert rd_i32(tm + 0u64) == 9
+
+            // Month-name disambiguation under default mdy and ymd date_order override.
+            let vt_copy = mem + 0x480u64
+            copy_guest(vt_copy, rd_u64(tg), 80u64)
+            wr_u64(vt_copy + 24u64, TEST_ORDER_OVERRIDE_VA)
+            wr_u64(vt_copy + 72u64, TEST_TG_DOGET_OVERRIDE_VA)
+            wr_u64(tg, vt_copy)
+            put_ascii(buf, "2024/11/05", false)
+            setup_sb_in(sb, pc, cc, 140u8, buf, 10)
+            wr_zero(it1, 16u64)
+            wr_u64(it1, sb)
+            wr_i32(stv, 0)
+            wr_zero(tm, 36u64)
+            let tg14_date = must_fn_va(FACETS_DLL_MSVCP140, r#"?get_date@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z"#)
+            let _ = call_va(mut st, tg14_date, stk, tg, ito, it1, it2, ios, stv, tm, 0, 0)
+            assert (rd_i32(stv) & IO_FAILBIT) == 0
+            assert rd_i32(tm + 20u64) == 124
+            assert rd_i32(tm + 16u64) == 10
+            assert rd_i32(tm + 12u64) == 5
+
+            // Custom do_get override (slot 9) runs without setting FAILBIT on invalid specifier 'Z'.
+            wr_i32(stv, 0)
+            let tg14_get1 = must_fn_va(FACETS_DLL_MSVCP140, r#"?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z"#)
+            assert call_va(mut st, tg14_get1, stk, tg, ito, it1, it2, ios, stv, tm, 90u64, 0u64).rax == ito
+            assert rd_i32(stv) == 0
+            let _ = call_va(mut st, tg14_d, stk, tg, 0, 0, 0, 0, 0, 0, 0, 0)
+
+            // Legacy VC10 get_year rejects 500 and accepts 2030 -> 130.
+            let tg10_c = must_fn_va(FACETS_DLL_MSVCP100, r#"??0?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z"#)
+            let tg10_d = must_fn_va(FACETS_DLL_MSVCP100, r#"??1?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ"#)
+            let tg10_yr = must_fn_va(FACETS_DLL_MSVCP100, r#"?get_year@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z"#)
+            assert call_va(mut st, tg10_c, stk, tg, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == tg
+            put_ascii(buf, "2030", false)
+            setup_sb_in(sb, pc, cc, 100u8, buf, 4)
+            wr_zero(it1, 16u64)
+            wr_u64(it1, sb)
+            wr_i32(stv, 0)
+            let _ = call_va(mut st, tg10_yr, stk, tg, ito, it1, it2, ios, stv, tm, 0, 0)
+            assert rd_i32(tm + 20u64) == 130 && rd_i32(stv) == IO_EOFBIT
+            put_ascii(buf, "500", false)
+            setup_sb_in(sb, pc, cc, 100u8, buf, 3)
+            wr_zero(it1, 16u64)
+            wr_u64(it1, sb)
+            wr_i32(stv, 0)
+            let _ = call_va(mut st, tg10_yr, stk, tg, ito, it1, it2, ios, stv, tm, 0, 0)
+            assert (rd_i32(stv) & IO_FAILBIT) != 0
+            let _ = call_va(mut st, tg10_d, stk, tg, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+    }
+}

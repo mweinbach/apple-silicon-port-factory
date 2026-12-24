@@ -1,0 +1,938 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,80,90}/*.spec and msvcp90/msvcp90.h.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Behavior reference: Microsoft STL vs-2019-16.5 stl/inc/xlocmon.
+// Upstream: crates/win32-rt/src/misc/msvcp140/money/{io,get,put,legacy/facets}.rs.
+
+/// MSVC `money_get` and `money_put` facets across VC6, VC8, VC9, and VC14.
+///
+/// Works in minor units using the stream's `moneypunct<T, Intl>` virtual
+/// accessor (supporting guest overrides via `MsvcpFacetsHost`), including
+/// `_Getmfld`, `_Putmfld`, and VC8's 24-byte `istreambuf_iterator` /
+/// `ostreambuf_iterator` leading `container` word.
+namespace win32_msvcp_facets
+
+priv const MON_ATOMS_BYTES: [u8; 12] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', 0u8,
+]
+
+// ---------------------------------------------------------------------------
+// `MoneyPunct` virtual accessor (slots `3..11` in VC14, `1..9` in VC6..9)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MoneyPunct {
+    pub ver: u8
+    pub kind: u8
+    pub facet_va: u64
+    pub owned: bool
+}
+
+priv fn mp_id_va(state: MsvcpFacetsState, kind: u8, intl: bool) -> u64 {
+    if intl {
+        match kind {
+            KIND_CHAR => state.slab.aux_id_vas[AUX_ID_MPI_D]
+            KIND_WIDE => state.slab.aux_id_vas[AUX_ID_MPI_W]
+            _ => state.slab.aux_id_vas[AUX_ID_MPI_G]
+        }
+    } else {
+        match kind {
+            KIND_CHAR => state.slab.aux_id_vas[AUX_ID_MP_D]
+            KIND_WIDE => state.slab.aux_id_vas[AUX_ID_MP_W]
+            _ => state.slab.aux_id_vas[AUX_ID_MP_G]
+        }
+    }
+}
+
+priv fn mp_acquire(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    loc_va: u64,
+    imp: u64,
+    kind: u8,
+    intl: bool,
+) -> Option<MoneyPunct> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let facet = locimp_getfacet(imp, id_cell_value(mp_id_va(state, kind, intl)))
+    if facet != 0u64 {
+        return .Some(MoneyPunct { ver, kind, facet_va: facet, owned: false })
+    }
+    let obj = if ver <= 90u8 {
+        money_punct_create_legacy(mut state, ver, kind, intl, loc_va)
+    } else {
+        let name_va = locimp_name_va(140u8, loc_va, state.slab.c_name_a)
+        if loc_va != 0u64 && !validate_locale_cstr(name_va) {
+            record_bad_locale_name(mut state, 140u8)
+            0u64
+        } else {
+            money_punct_create14(mut state, kind, intl, loc_va != 0u64)
+        }
+    }
+    if obj == 0u64 { return .None }
+    .Some(MoneyPunct { ver, kind, facet_va: obj, owned: true })
+}
+
+priv fn mp_release(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if !mp.owned || mp.facet_va == 0u64 { return }
+    if mp.ver <= 90u8 {
+        let _ = money_punct_delete_legacy(mut state, mp.facet_va, 1u32)
+    } else {
+        let _ = money_punct_delete14(mut state, mp.facet_va, 1u32)
+    }
+}
+
+priv fn mp_call(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+    std_slot: u64,
+    out_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let idx = if mp.ver <= 100u8 { std_slot - 2u64 } else { std_slot }
+    let fn_va = vtable_slot(mp.facet_va, idx)
+    if fn_va == 0u64 { return .None }
+    invoke_virtual(mut state, fn_va, [mp.facet_va, out_va, 0, 0, 0, 0, 0, 0, 0])
+}
+
+priv fn mp_scalar(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+    slot: u64,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let w = mp_call(mut state, mp, slot, 0u64)?
+    .Some(if mp.kind == KIND_CHAR { low_u8(w).to_u16() } else { low_u16(w) })
+}
+
+priv fn mp_units(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+    slot: u64,
+    force_narrow: bool,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let width: u64 = if force_narrow || mp.kind == KIND_CHAR { 1u64 } else { 2u64 }
+    let sz = bstr_size(mp.ver)
+    let .Some((buf_va, saved)) = scratch_push(mut state, sz) else { return .None }
+    wr_zero(buf_va, sz)
+    let ret = mp_call(mut state, mp, slot, buf_va)
+    let res = if ret == .Some(buf_va) {
+        bstr_take_units(mut state, mp.ver, buf_va, width)
+    } else {
+        .None
+    }
+    scratch_pop(mut state, saved)
+    res
+}
+
+priv fn mp_grouping(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let u = mp_units(mut state, mp, 5u64, true)?
+    let out: Vec<u8> = Vec.with_capacity(u.len())
+    for i in 0u64..u.len() {
+        out.push((u[i] & 0xFFu16).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn mp_pattern(
+    mut state: MsvcpFacetsState,
+    mp: MoneyPunct,
+    neg: bool,
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let .Some((buf_va, saved)) = scratch_push(mut state, 8u64) else { return .None }
+    wr_zero(buf_va, 8u64)
+    let slot: u64 = if neg { 11u64 } else { 10u64 }
+    let ret = mp_call(mut state, mp, slot, buf_va)
+    let pat: [u8; 4] = [
+        rd_u8(buf_va + 0u64),
+        rd_u8(buf_va + 1u64),
+        rd_u8(buf_va + 2u64),
+        rd_u8(buf_va + 3u64),
+    ]
+    scratch_pop(mut state, saved)
+    if ret == .Some(buf_va) { .Some(pat) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// `money_get` parsing
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MoneyGetCursor {
+    pub ver: u8
+    pub kind: u8
+    pub current: InputIter
+    pub stop: bool
+}
+
+priv struct MoneyAmount {
+    pub digits: Vec<u8>
+    pub negative: bool
+}
+
+priv fn valid_money_groups(groups: [u64], grouping: [u8]) -> bool {
+    let n = groups.len()
+    if n <= 1u64 { return true }
+    if groups[n - 1u64] == 0u64 { return false }
+    for rev_i in 0u64..n {
+        let len = groups[n - 1u64 - rev_i]
+        let .Some(width) = grouping_width(grouping, rev_i) else { break }
+        if len > width || (rev_i + 1u64 < n && len != width) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mg_peek(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if cur.stop { return .None }
+    input_iter_peek(mut state, mut cur.current, cur.ver, cur.kind)
+}
+
+priv fn mg_advance(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    input_iter_advance(mut state, mut cur.current, cur.ver, cur.kind)
+}
+
+priv fn mg_expect(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    for i in 0u64..units.len() {
+        if mg_peek(mut state, mut cur) != .Some(units[i]) {
+            return false
+        }
+        mg_advance(mut state, mut cur)
+    }
+    true
+}
+
+priv fn mg_spaces(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+    imp: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let any = false
+    while true {
+        let .Some(u) = mg_peek(mut state, mut cur) else { break }
+        let ct = loc_ctype_facet(state, cur.ver, imp, cur.kind)
+        if !ctype_is_ch(mut state, cur.ver, cur.kind, ct, CT_SPACE, u) {
+            break
+        }
+        any = true
+        mg_advance(mut state, mut cur)
+    }
+    any
+}
+
+priv fn find_atom_digit(atoms: [u16], unit: u16) -> Option<u8> {
+    for d in 0u64..10u64 {
+        if atoms[d] == unit {
+            return .Some(('0' + d.to_u8()))
+        }
+    }
+    .None
+}
+
+priv fn mg_value(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+    mp: MoneyPunct,
+    atoms: [u16],
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let d_word = mp_call(mut state, mp, 9u64, 0u64)?
+    let d_i32 = low_i32(d_word)
+    let fraction: u64 = if d_i32 > 0 { d_i32.cast_unsigned().to_u64() } else { 0u64 }
+    if fraction > DEFAULT_MAX_STR_LEN { return .None }
+    let grouping = mp_grouping(mut state, mp)?
+    let sep: u16 = if grouping_width(grouping.view_of(), 0u64).is_some() {
+        mp_scalar(mut state, mp, 4u64)?
+    } else {
+        0u16
+    }
+    let value: Vec<u8> = Vec.with_capacity(32u64)
+    let groups: Vec<u64> = Vec.with_capacity(8u64)
+    let current: u64 = 0u64
+    while true {
+        let .Some(u) = mg_peek(mut state, mut cur) else { break }
+        if find_atom_digit(atoms, u) is .Some(b) {
+            if value.len() >= DEFAULT_MAX_STR_LEN { return .None }
+            if value.len() == value.cap() { value.reserve(64u64) }
+            value.push(b)
+            current += 1u64
+        } else if current > 0u64 && sep != 0u16 && u == sep {
+            if groups.len() == groups.cap() { groups.reserve(16u64) }
+            groups.push(current)
+            current = 0u64
+        } else {
+            break
+        }
+        mg_advance(mut state, mut cur)
+    }
+    if groups.len() > 0u64 {
+        groups.push(current)
+        if !valid_money_groups(groups.view_of(), grouping.view_of()) {
+            return .None
+        }
+    }
+    let decimal = mp_scalar(mut state, mp, 3u64)?
+    let .Some(total_cap) = checked_add64(value.len(), fraction) else { return .None }
+    if total_cap > DEFAULT_MAX_STR_LEN { return .None }
+    if total_cap > value.cap() { value.reserve(total_cap - value.cap()) }
+    if decimal != 0u16 && mg_peek(mut state, mut cur) == .Some(decimal) {
+        mg_advance(mut state, mut cur)
+        for _ in 0u64..fraction {
+            let u = mg_peek(mut state, mut cur)?
+            let b = find_atom_digit(atoms, u)?
+            value.push(b)
+            mg_advance(mut state, mut cur)
+        }
+    } else if value.len() > 0u64 {
+        for _ in 0u64..fraction {
+            value.push('0')
+        }
+    }
+    if value.len() == 0u64 { .None } else { .Some(move value) }
+}
+
+priv fn mg_parse(
+    mut state: MsvcpFacetsState,
+    mut cur: MoneyGetCursor,
+    mp: MoneyPunct,
+    imp: u64,
+    atoms: [u16],
+    flags: i32,
+) -> Option<MoneyAmount> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let pat = mp_pattern(mut state, mp, true)?
+    let negative = false
+    let sign: Vec<u16> = Vec.new()
+    let has_digits = false
+    let digits: Vec<u8> = Vec.new()
+    for i in 0u64..4u64 {
+        let part = pat[i]
+        if part == PAT_SYMBOL {
+            let symbol = mp_units(mut state, mp, 6u64, false)?
+            let peek_opt = mg_peek(mut state, mut cur)
+            let optional = ((flags & FMT_SHOWBASE) == 0 && peek_opt.is_some())
+                || (i == 3u64 && sign.len() <= 1u64)
+            let matches_first = symbol.len() > 0u64 && peek_opt == .Some(symbol[0])
+            if !optional || matches_first {
+                if !mg_expect(mut state, mut cur, symbol.view_of()) {
+                    return .None
+                }
+            }
+        } else if part == PAT_SIGN {
+            if mg_peek(mut state, mut cur) is .Some(unit) {
+                let plus = mp_units(mut state, mp, 7u64, false)?
+                if plus.len() > 0u64 && plus[0] == unit {
+                    sign = move plus
+                    mg_advance(mut state, mut cur)
+                } else {
+                    let minus = mp_units(mut state, mp, 8u64, false)?
+                    if minus.len() > 0u64 && minus[0] == unit {
+                        sign = move minus
+                        negative = true
+                        mg_advance(mut state, mut cur)
+                    } else if plus.len() > 0u64 && minus.len() == 0u64 {
+                        negative = true
+                    }
+                }
+            }
+        } else if part == PAT_VALUE {
+            digits = mg_value(mut state, mut cur, mp, atoms)?
+            has_digits = true
+        } else if (part == PAT_NONE || part == PAT_SPACE) && i != 3u64 {
+            let any = mg_spaces(mut state, mut cur, imp)
+            if !any && part == PAT_SPACE {
+                return .None
+            }
+        }
+    }
+    if sign.len() > 1u64 {
+        if !mg_expect(mut state, mut cur, sign[1u64..sign.len()]) {
+            return .None
+        }
+    }
+    if !has_digits { return .None }
+    .Some(MoneyAmount { digits: move digits, negative })
+}
+
+priv fn money_amount_to_f64(digits: [u8], negative: bool) -> Option<f64> {
+    let (val, used, range) = scan_float_bytes(digits)
+    if used != digits.len() || range || !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(if negative { -val } else { val })
+}
+
+priv fn money_get_read_impl(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    first_in: InputIter,
+    last_in: InputIter,
+    intl: bool,
+    ios_va: u64,
+    state_va: u64,
+    dst_va: u64,
+    mode: u8,
+) -> (InputIter, InputIter, bool) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    // mode: 0 = f64, 1 = text (assign/overwrite basic_string), 2 = _Getmfld (construct narrow basic_string)
+    let loc_va = ios_loc_ptr(ver, ios_va)
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let last_it = last_in
+    let stop = input_iter_peek(mut state, mut last_it, ver, kind).is_some()
+    let cur = MoneyGetCursor { ver, kind, current: first_in, stop }
+    let flags = ios_flags(ver, ios_va)
+    let mp_opt = mp_acquire(mut state, ver, loc_va, imp, kind, intl)
+    let atoms_opt = ctype_widen_bytes(mut state, ver, imp, kind, MON_ATOMS_BYTES)
+    let bits: i32 = 0
+    let amount_opt: Option<MoneyAmount> = .None
+    if mp_opt is .Some(mp) {
+        if atoms_opt is .Some(atoms_v) {
+            amount_opt = mg_parse(mut state, mut cur, mp, imp, atoms_v.view_of(), flags)
+        } else {
+            bits = IO_BADBIT
+        }
+        mp_release(mut state, mp)
+    } else {
+        bits = IO_BADBIT
+    }
+    if mode != 2u8 && mg_peek(mut state, mut cur).is_none() {
+        bits = bits | IO_EOFBIT
+    }
+    let assigned = false
+    if mode == 2u8 {
+        if amount_opt is .Some(amt) {
+            let neg_n: u64 = if amt.negative { 1u64 } else { 0u64 }
+            let out_u: Vec<u16> = Vec.with_capacity(amt.digits.len() + neg_n)
+            if amt.negative { out_u.push(c16('-')) }
+            for i in 0u64..amt.digits.len() { out_u.push(amt.digits[i].to_u16()) }
+            assigned = bstr_construct_units(mut state, ver, dst_va, 1u64, out_u.view_of()) != 0u64
+        } else {
+            let empty: Vec<u16> = Vec.new()
+            assigned = bstr_construct_units(mut state, ver, dst_va, 1u64, empty.view_of()) != 0u64
+        }
+    } else {
+        if amount_opt is .Some(amt) {
+            if mode == 1u8 {
+                if atoms_opt is .Some(atoms_v) {
+                    let neg_n: u64 = if amt.negative { 1u64 } else { 0u64 }
+                    let out_u: Vec<u16> = Vec.with_capacity(amt.digits.len() + neg_n)
+                    if amt.negative { out_u.push(atoms_v[10]) }
+                    for i in 0u64..amt.digits.len() {
+                        let di = (amt.digits[i] - '0').to_u64()
+                        out_u.push(atoms_v[di])
+                    }
+                    let w: u64 = if kind == KIND_CHAR { 1u64 } else { 2u64 }
+                    assigned = bstr_overwrite_units(mut state, ver, dst_va, w, out_u.view_of())
+                }
+            } else if dst_va != 0u64 {
+                if money_amount_to_f64(amt.digits.view_of(), amt.negative) is .Some(val) {
+                    wr_u64(dst_va, std.f64.to_bits(val))
+                    assigned = true
+                }
+            }
+        }
+        if !assigned && (bits & IO_BADBIT) == 0 {
+            bits = bits | IO_FAILBIT
+        }
+        if state_va != 0u64 {
+            wr_i32(state_va, rd_i32(state_va) | bits)
+        }
+    }
+    release_locimp(mut state, ver, imp)
+    (cur.current, last_it, assigned)
+}
+
+priv fn money_get_read14(
+    mut state: MsvcpFacetsState,
+    kind: u8,
+    is_text: bool,
+    out_va: u64,
+    first_va: u64,
+    last_va: u64,
+    intl: bool,
+    ios_va: u64,
+    state_va: u64,
+    dst_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if state_va == 0u64 || out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 {
+        if state_va != 0u64 {
+            wr_i32(state_va, rd_i32(state_va) | IO_FAILBIT)
+        }
+        return 0u64
+    }
+    let first_it = input_iter_load(first_va, kind, false)
+    let last_it = input_iter_load(last_va, kind, false)
+    let mode: u8 = if is_text { 1u8 } else { 0u8 }
+    let (res_it, _, _) = money_get_read_impl(
+        mut state, 140u8, kind, first_it, last_it, intl, ios_va, state_va, dst_va, mode,
+    )
+    input_iter_store(out_va, res_it, false)
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// `money_put` formatting
+// ---------------------------------------------------------------------------
+
+priv struct PutAmount {
+    pub negative: bool
+    pub zero: u16
+    pub digits: Vec<u16>
+}
+
+priv fn put_amount_from_units(units: [u16], atoms: [u16]) -> PutAmount {
+    let len = units.len()
+    let negative = len > 0u64 && units[0] == atoms[10]
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let digits: Vec<u16> = Vec.with_capacity(len - start + 1u64)
+    let pos = start
+    while pos < len {
+        let u = units[pos]
+        if find_atom_digit(atoms, u).is_none() { break }
+        digits.push(u)
+        pos += 1u64
+    }
+    if digits.len() == 0u64 {
+        digits.push(atoms[0])
+    }
+    PutAmount { negative, zero: atoms[0], digits: move digits }
+}
+
+priv fn put_amount_load(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+    mode: u8,
+    word: u64,
+    neg_flag: bool,
+) -> Option<PutAmount> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    // mode: 0 = f64, 1 = text basic_string, 2 = _Putmfld raw digits basic_string
+    let atoms = ctype_widen_bytes(mut state, ver, imp, kind, MON_ATOMS_BYTES)?
+    let zero = atoms[0]
+    if mode == 0u8 {
+        let (bytes, extra, neg) = format_money_number(std.f64.from_bits(word))?
+        let digits = ctype_widen_bytes(mut state, ver, imp, kind, bytes.view_of())?
+        for _ in 0u64..extra {
+            digits.push(zero)
+        }
+        return .Some(PutAmount { negative: neg, zero, digits: move digits })
+    }
+    if word == 0u64 { return .None }
+    let w: u64 = if kind == KIND_CHAR { 1u64 } else { 2u64 }
+    let units = bstr_read_units(ver, word, w)?
+    if mode == 2u8 {
+        return .Some(PutAmount { negative: neg_flag, zero, digits: move units })
+    }
+    .Some(put_amount_from_units(units.view_of(), atoms.view_of()))
+}
+
+priv fn money_group_integer(integer: [u16], grouping: [u8], sep: u16) -> Vec<u16> {
+    let n = integer.len()
+    let rev: Vec<u16> = Vec.with_capacity(n + 8u64)
+    let end = n
+    let idx: u64 = 0u64
+    while idx < n {
+        let .Some(width) = grouping_width(grouping, idx) else { break }
+        if width >= end { break }
+        if rev.len() + width + 1u64 > rev.cap() {
+            rev.reserve(width + 16u64)
+        }
+        let k: u64 = 0u64
+        while k < width {
+            rev.push(integer[end - 1u64 - k])
+            k += 1u64
+        }
+        rev.push(sep)
+        end -= width
+        idx += 1u64
+    }
+    let r: u64 = 0u64
+    while r < end {
+        if rev.len() == rev.cap() { rev.reserve(16u64) }
+        rev.push(integer[end - 1u64 - r])
+        r += 1u64
+    }
+    let out: Vec<u16> = Vec.with_capacity(rev.len())
+    let rl = rev.len()
+    for i in 0u64..rl {
+        out.push(rev[rl - 1u64 - i])
+    }
+    move out
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn output_iter_write_slice(
+    mut state: MsvcpFacetsState,
+    mut it: OutputIter,
+    ver: u8,
+    kind: u8,
+    units: [u16],
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    for i in 0u64..units.len() {
+        if it.failed != 0u8 { break }
+        output_iter_put(mut state, mut it, ver, kind, units[i])
+    }
+}
+
+priv fn abs_i32_u64(v: i32) -> u64 {
+    if v >= 0 {
+        v.cast_unsigned().to_u64()
+    } else if v == -2147483647 - 1 {
+        2147483648u64
+    } else {
+        (-v).cast_unsigned().to_u64()
+    }
+}
+
+priv fn money_put_write_impl(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+    first_va: u64,
+    intl: bool,
+    ios_va: u64,
+    fill_in: u16,
+    mode: u8,
+    word: u64,
+    neg_flag: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 { return 0u64 }
+    let dest = output_iter_load(first_va, ver)
+    let loc_va = ios_loc_ptr(ver, ios_va)
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let flags = ios_flags(ver, ios_va)
+    let amt_opt = put_amount_load(mut state, ver, imp, kind, mode, word, neg_flag)
+    let rendered = false
+    if amt_opt is .Some(amt) {
+        if mp_acquire(mut state, ver, loc_va, imp, kind, intl) is .Some(mp) {
+            let grp_opt = mp_grouping(mut state, mp)
+            let dig_opt = mp_call(mut state, mp, 9u64, 0u64)
+            let pat_opt = mp_pattern(mut state, mp, amt.negative)
+            let sign_opt = mp_units(mut state, mp, if amt.negative { 8u64 } else { 7u64 }, false)
+            let sym_opt: Option<Vec<u16>> = if (flags & FMT_SHOWBASE) != 0 {
+                mp_units(mut state, mp, 6u64, false)
+            } else {
+                .Some(Vec.new())
+            }
+            if grp_opt is .Some(grp) {
+                if dig_opt is .Some(dig_w) {
+                    if pat_opt is .Some(pat) {
+                        if sign_opt is .Some(sign) {
+                            if sym_opt is .Some(sym) {
+                                let fraction = abs_i32_u64(low_i32(dig_w))
+                                let dlen = amt.digits.len()
+                                let integral = sat_sub64(dlen, fraction)
+                                let sep_ok = true
+                                let sep: u16 = 0u16
+                                if integral > 0u64 && grouping_width(grp.view_of(), 0u64).is_some() {
+                                    if mp_scalar(mut state, mp, 4u64) is .Some(s) { sep = s } else { sep_ok = false }
+                                }
+                                let dec_ok = true
+                                let dec: u16 = 0u16
+                                if fraction != 0u64 {
+                                    if mp_scalar(mut state, mp, 3u64) is .Some(d) { dec = d } else { dec_ok = false }
+                                }
+                                if sep_ok && dec_ok {
+                                    let integer: Vec<u16> = if integral == 0u64 {
+                                        let z: Vec<u16> = Vec.with_capacity(1u64)
+                                        z.push(amt.zero)
+                                        move z
+                                    } else {
+                                        money_group_integer(amt.digits[0u64..integral], grp.view_of(), sep)
+                                    }
+                                    let wi = ios_width(ver, ios_va)
+                                    let pad: u64 = if wi > 0 { wi.cast_unsigned() } else { 0u64 }
+                                    let frac_extra: u64 = if fraction != 0u64 { 1u64 } else { 0u64 }
+                                    for i in 0u64..4u64 {
+                                        let p = pat[i]
+                                        let sz: u64 = if p == PAT_SYMBOL {
+                                            sym.len()
+                                        } else if p == PAT_SIGN {
+                                            sign.len()
+                                        } else if p == PAT_VALUE {
+                                            integer.len() + fraction + frac_extra
+                                        } else if p == PAT_SPACE {
+                                            1u64
+                                        } else {
+                                            0u64
+                                        }
+                                        pad = sat_sub64(pad, sz)
+                                    }
+                                    let adjust = flags & FMT_ADJUST
+                                    let has_int_slot = (pat[0] == PAT_NONE || pat[0] == PAT_SPACE)
+                                        || (pat[1] == PAT_NONE || pat[1] == PAT_SPACE)
+                                        || (pat[2] == PAT_NONE || pat[2] == PAT_SPACE)
+                                    let internal = adjust == FMT_INTERNAL && has_int_slot
+                                    let fill = if kind == KIND_CHAR { fill_in & 0xFFu16 } else { fill_in }
+                                    if adjust != FMT_LEFT && !internal {
+                                        output_iter_repeat(mut state, mut dest, ver, kind, fill, pad)
+                                        pad = 0u64
+                                    }
+                                    for i in 0u64..4u64 {
+                                        let p = pat[i]
+                                        if p == PAT_SYMBOL {
+                                            output_iter_write_slice(mut state, mut dest, ver, kind, sym.view_of())
+                                        } else if p == PAT_SIGN {
+                                            if sign.len() > 0u64 {
+                                                output_iter_put(mut state, mut dest, ver, kind, sign[0])
+                                            }
+                                        } else if p == PAT_VALUE {
+                                            output_iter_write_slice(mut state, mut dest, ver, kind, integer.view_of())
+                                            if fraction != 0u64 {
+                                                output_iter_put(mut state, mut dest, ver, kind, dec)
+                                                output_iter_repeat(mut state, mut dest, ver, kind, amt.zero, sat_sub64(fraction, dlen))
+                                                let tail_start = sat_sub64(dlen, fraction)
+                                                output_iter_write_slice(mut state, mut dest, ver, kind, amt.digits[tail_start..dlen])
+                                            }
+                                        } else if p == PAT_NONE || p == PAT_SPACE {
+                                            if p == PAT_SPACE {
+                                                output_iter_put(mut state, mut dest, ver, kind, fill)
+                                            }
+                                            if internal {
+                                                output_iter_repeat(mut state, mut dest, ver, kind, fill, pad)
+                                                pad = 0u64
+                                            }
+                                        }
+                                    }
+                                    if sign.len() > 1u64 {
+                                        output_iter_write_slice(mut state, mut dest, ver, kind, sign[1u64..sign.len()])
+                                    }
+                                    ios_set_width(ver, ios_va, 0)
+                                    output_iter_repeat(mut state, mut dest, ver, kind, fill, pad)
+                                    rendered = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            mp_release(mut state, mp)
+        }
+    }
+    if !rendered {
+        dest.failed = 1u8
+        ios_set_width(ver, ios_va, 0)
+    }
+    release_locimp(mut state, ver, imp)
+    output_iter_store(out_va, dest, ver)
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// `money_get` / `money_put` constructors, `_Getcat`, and VC6..9 dispatch
+// ---------------------------------------------------------------------------
+
+priv fn money_facet_construct(
+    state: MsvcpFacetsState,
+    ver: u8,
+    this_va: u64,
+    refs: u64,
+    kind: u8,
+    output: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    let vt = vtable_mon_f(state, ver, kind, output)
+    if ver == 60u8 {
+        facet_ctor_early(state, this_va, refs)
+        wr_u64(this_va, vt)
+        this_va
+    } else {
+        numeric_construct(state, ver, this_va, refs, vt)
+    }
+}
+
+priv fn money_facet_make(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    output: bool,
+    out_va: u64,
+    loc_va: u64,
+    active: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ver > 90u8 && ver < 140u8 { return std.u64.MAX }
+    if out_va != 0u64 && rd_u64(out_va) == 0u64 {
+        let sz: u64 = if ver == 60u8 || ver >= 140u8 { 16u64 } else { 24u64 }
+        let p = alloc_guest(mut state, sz, false)
+        if p != 0u64 {
+            let ok = true
+            if ver <= 90u8 && !active {
+                let name_va = locimp_name_va(ver, loc_va, state.slab.c_name_a)
+                if !validate_locale_cstr(name_va) {
+                    record_bad_locale_name(mut state, ver)
+                    ok = false
+                }
+            }
+            if ok {
+                let obj = money_facet_construct(state, ver, p, 0u64, kind, output)
+                wr_u64(out_va, obj)
+            } else {
+                free_guest(mut state, p)
+            }
+        }
+    }
+    CAT_MONETARY
+}
+
+/// Public `_Getcat` helper for `money_get<T>` across VC6..VC9 and VC14.
+pub fn money_get_getcat(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    money_facet_make(mut state, ver, kind, false, out_va, 0u64, true)
+}
+
+/// Public `_Getcat` helper for `money_put<T>` across VC6..VC9 and VC14.
+pub fn money_put_getcat(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    money_facet_make(mut state, ver, kind, true, out_va, 0u64, true)
+}
+
+/// Dispatch `money_get` / `money_put` legacy facet opcodes (`163..=173`).
+pub fn dispatch_money_facets(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let flag = aux != 0u8
+    let vc8 = ver == 80u8
+    let it_sz: u64 = if vc8 { 24u64 } else { 16u64 }
+    match op {
+        OP_MON_F_FROM_INFO => res_rax(money_facet_construct(state, ver, a.rcx, a.r8, kind, flag))
+        OP_MON_F_REFS => {
+            if ver != 60u8 && !validate_locale_cstr(state.slab.c_name_a) {
+                return res_rax(0u64)
+            }
+            res_rax(money_facet_construct(state, ver, a.rcx, a.rdx, kind, flag))
+        }
+        OP_MON_F_DEFAULT_CTOR => {
+            let _ = money_facet_construct(state, ver, a.rcx, 0u64, kind, flag)
+            res_rax(0u64)
+        }
+        OP_MON_F_GETCAT80 => res_rax(money_facet_make(mut state, 80u8, kind, flag, a.rcx, 0u64, false))
+        OP_MON_F_GETCAT90 => res_rax(money_facet_make(mut state, 90u8, kind, flag, a.rcx, a.rdx, false))
+        OP_MON_F_GET_PUBLIC => {
+            let this_va = a.rcx
+            let out_va = a.rdx
+            let first_va = a.r8
+            let last_va = a.r9
+            let intl = low_u8(a.arg(4u64)).to_u64()
+            let ios_va = a.arg(5u64)
+            let state_va = a.arg(6u64)
+            let val_va = a.arg(7u64)
+            let slot: u64 = if flag { 1u64 } else { 2u64 }
+            let fn_va = vtable_slot(this_va, slot)
+            if fn_va == 0u64 || out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 || state_va == 0u64 || val_va == 0u64 {
+                return res_rax(0u64)
+            }
+            let .Some((tmp, saved)) = scratch_push(mut state, it_sz * 2u64) else { return res_rax(0u64) }
+            let a_va = tmp
+            let b_va = tmp + it_sz
+            input_iter_store(a_va, input_iter_load(first_va, kind, vc8), vc8)
+            input_iter_store(b_va, input_iter_load(last_va, kind, vc8), vc8)
+            let _ = invoke_virtual(mut state, fn_va, [this_va, out_va, a_va, b_va, intl, ios_va, state_va, val_va, 0u64])
+            scratch_pop(mut state, saved)
+            res_rax(out_va)
+        }
+        OP_MON_F_DO_GET => {
+            let out_va = a.rdx
+            let first_va = a.r8
+            let last_va = a.r9
+            let intl = low_u8(a.arg(4u64)) != 0u8
+            let ios_va = a.arg(5u64)
+            let state_va = a.arg(6u64)
+            let val_va = a.arg(7u64)
+            if out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 || state_va == 0u64 || val_va == 0u64 {
+                return res_rax(0u64)
+            }
+            let fi = input_iter_load(first_va, kind, vc8)
+            let li = input_iter_load(last_va, kind, vc8)
+            let (res_it, _, _) = money_get_read_impl(
+                mut state, ver, kind, fi, li, intl, ios_va, state_va, val_va, if flag { 1u8 } else { 0u8 },
+            )
+            input_iter_store(out_va, res_it, vc8)
+            res_rax(out_va)
+        }
+        OP_MON_F_GET_FIELD => {
+            let out_va = a.rdx
+            let first_va = a.r8
+            let last_va = a.r9
+            let intl = low_u8(a.arg(4u64)) != 0u8
+            let ios_va = a.arg(5u64)
+            if out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 {
+                return res_rax(0u64)
+            }
+            let fi = input_iter_load(first_va, kind, vc8)
+            let li = input_iter_load(last_va, kind, vc8)
+            let (res_f, res_l, ok) = money_get_read_impl(
+                mut state, ver, kind, fi, li, intl, ios_va, 0u64, out_va, 2u8,
+            )
+            input_iter_store(first_va, res_f, vc8)
+            if last_va != 0u64 && last_va != first_va {
+                input_iter_store(last_va, res_l, vc8)
+            }
+            res_rax(if ok { out_va } else { 0u64 })
+        }
+        OP_MON_F_PUT_PUBLIC => {
+            let this_va = a.rcx
+            let out_va = a.rdx
+            let first_va = a.r8
+            let intl = low_u8(a.r9).to_u64()
+            let ios_va = a.arg(4u64)
+            let fill = if kind == KIND_CHAR { low_u8(a.arg(5u64)).to_u64() } else { low_u16(a.arg(5u64)).to_u64() }
+            let word = a.arg(6u64)
+            let slot: u64 = if flag { 1u64 } else { 2u64 }
+            let fn_va = vtable_slot(this_va, slot)
+            if fn_va == 0u64 || out_va == 0u64 || first_va == 0u64 || ios_va == 0u64 || (flag && word == 0u64) {
+                return res_rax(0u64)
+            }
+            let .Some((a_va, saved)) = scratch_push(mut state, it_sz) else { return res_rax(0u64) }
+            output_iter_store(a_va, output_iter_load(first_va, ver), ver)
+            let _ = invoke_virtual(mut state, fn_va, [this_va, out_va, a_va, intl, ios_va, fill, word, 0u64, 0u64])
+            scratch_pop(mut state, saved)
+            res_rax(out_va)
+        }
+        OP_MON_F_DO_PUT => {
+            res_rax(money_put_write_impl(
+                mut state, ver, kind, a.rdx, a.r8, low_u8(a.r9) != 0u8,
+                a.arg(4u64), low_u16(a.arg(5u64)), if flag { 1u8 } else { 0u8 }, a.arg(6u64), false,
+            ))
+        }
+        _ => {
+            // OP_MON_F_PUT_FIELD: destroys by-value `text` basic_string after writing.
+            let text_va = a.arg(7u64)
+            if text_va == 0u64 { return res_rax(0u64) }
+            let r = money_put_write_impl(
+                mut state, ver, kind, a.rdx, a.r8, low_u8(a.r9) != 0u8,
+                a.arg(4u64), low_u16(a.arg(5u64)), 2u8, text_va, low_u8(a.arg(6u64)) != 0u8,
+            )
+            bstr_destroy_units(mut state, ver, text_va, if kind == KIND_CHAR { 1u64 } else { 2u64 })
+            res_rax(r)
+        }
+    }
+}

@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{math.c,msvcp90.h},
+// dlls/msvcp60/msvcp.h and dlls/msvcp{60,80,90}/*.spec.
+// Copyright 2011 Alexandre Julliard.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{limits,complex,multprec}.rs.
+
+/// `std::numeric_limits` (VC6..VC10), `std::complex` (VC6/VC8/VC9), and
+/// `multprec` delegation notes.
+///
+/// Note on `multprec`: all 24 `?_MP_{Add,Get,Mul,Rem}` exports across
+/// `msvcp{90,100,110,120,140,_win}.dll` (both `std::tr1` and `std`) are already
+/// registered concretely by `win32-msvcp`, so `win32-msvcp-facets` registers
+/// zero duplicate `multprec` exports and preserves `win32-msvcp`'s tokens.
+namespace win32_msvcp_facets
+
+priv const LOG10_E: f64 = 0.434294481903251827651128918916605082
+
+// ---------------------------------------------------------------------------
+// `limits`
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_limits(op: u8, kind: u8, aux: u8, a: Win64Args) -> DispatchResult {
+    if op == OP_LIM_ASSIGN {
+        return res_rax(a.rcx)
+    }
+    if op == OP_LIM_INT {
+        if kind == 2u8 { return res_rax(0u64) }
+        let is_max = kind == 1u8
+        let v: u64 = match aux {
+            0u8 => if is_max { 0x7Fu64 } else { 0x80u64 }                      // i8
+            1u8 => if is_max { 0xFFu64 } else { 0u64 }                         // u8
+            2u8 => if is_max { 0x7FFFu64 } else { 0x8000u64 }                  // i16
+            3u8 => if is_max { 0xFFFFu64 } else { 0u64 }                       // u16
+            4u8 => if is_max { 0x7FFF_FFFFu64 } else { 0x8000_0000u64 }        // i32
+            5u8 => if is_max { 0xFFFF_FFFFu64 } else { 0u64 }                  // u32
+            6u8 => if is_max { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 0x8000_0000_0000_0000u64 } // i64
+            7u8 => if is_max { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }        // u64
+            _ => if is_max { 1u64 } else { 0u64 }                              // bool
+        }
+        return res_rax(v)
+    }
+    // OP_LIM_FP: preserve exact IEEE-754 qNaN/sNaN bit patterns without quieting.
+    if kind == 0u8 {
+        let bits: u32 = match aux {
+            0u8 => 0x0000_0001u32 // DENORM_MIN
+            1u8 => 0x3400_0000u32 // EPSILON
+            2u8 => 0x7F80_0000u32 // INFINITY
+            3u8 => 0xFF7F_FFFFu32 // LOWEST
+            4u8 => 0x7F7F_FFFFu32 // MAX
+            5u8 => 0x0080_0000u32 // MIN
+            6u8 => 0x7FC0_0000u32 // QUIET_NAN
+            7u8 => 0x3F00_0000u32 // ROUND_ERROR
+            _ => 0x7F80_0001u32   // SIGNALING_NAN
+        }
+        return res_f32_bits(bits)
+    }
+    let bits: u64 = match aux {
+        0u8 => 0x0000_0000_0000_0001u64 // DENORM_MIN
+        1u8 => 0x3CB0_0000_0000_0000u64 // EPSILON
+        2u8 => 0x7FF0_0000_0000_0000u64 // INFINITY
+        3u8 => 0xFFEF_FFFF_FFFF_FFFFu64 // LOWEST
+        4u8 => 0x7FEF_FFFF_FFFF_FFFFu64 // MAX
+        5u8 => 0x0010_0000_0000_0000u64 // MIN
+        6u8 => 0x7FF8_0000_0000_0000u64 // QUIET_NAN
+        7u8 => 0x3FE0_0000_0000_0000u64 // ROUND_ERROR
+        _ => 0x7FF0_0000_0000_0001u64   // SIGNALING_NAN
+    }
+    res_f64_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// `complex` (exact f32-rounded and f64 cartesian + double-intermediate trig)
+// ---------------------------------------------------------------------------
+
+priv fn rd_f32(va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(rd_u32(va))
+}
+priv fn wr_f32(va: u64, v: f32) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(va, std.f32.to_bits(v))
+}
+priv fn rd_f64(va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    std.f64.from_bits(rd_u64(va))
+}
+priv fn wr_f64(va: u64, v: f64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(va, std.f64.to_bits(v))
+}
+
+priv fn cpx_rd_pair_f32(va: u64) -> (f32, f32) needs { port_guest_mem.GuestMemSys } {
+    (rd_f32(va), rd_f32(va + 4u64))
+}
+priv fn cpx_wr_pair_f32(va: u64, r: f32, i: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_f32(va, r)
+    wr_f32(va + 4u64, i)
+    va
+}
+priv fn cpx_rd_pair_f64(va: u64) -> (f64, f64) needs { port_guest_mem.GuestMemSys } {
+    (rd_f64(va), rd_f64(va + 8u64))
+}
+priv fn cpx_wr_pair_f64(va: u64, r: f64, i: f64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_f64(va, r)
+    wr_f64(va + 8u64, i)
+    va
+}
+
+priv fn cpx_mul_f32(a: f32, b: f32, c: f32, d: f32) -> (f32, f32) {
+    (a * c - b * d, b * c + a * d)
+}
+priv fn cpx_mul_f64(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    (a * c - b * d, b * c + a * d)
+}
+
+priv fn cpx_div_f32(a: f32, b: f32, c: f32, d: f32) -> (f32, f32) {
+    if (c == 0.0f32 && d == 0.0f32)
+        || std.f32.is_nan(a) || std.f32.is_nan(b) || std.f32.is_nan(c) || std.f32.is_nan(d)
+    {
+        return (std.f32.NAN, std.f32.NAN)
+    }
+    if std.f32.abs(c) >= std.f32.abs(d) {
+        let r = d / c
+        let den = c + d * r
+        ((a + b * r) / den, (b - a * r) / den)
+    } else {
+        let r = c / d
+        let den = c * r + d
+        ((a * r + b) / den, (b * r - a) / den)
+    }
+}
+
+priv fn cpx_div_f64(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    if (c == 0.0 && d == 0.0)
+        || std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(c) || std.f64.is_nan(d)
+    {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    if std.f64.abs(c) >= std.f64.abs(d) {
+        let r = d / c
+        let den = c + d * r
+        ((a + b * r) / den, (b - a * r) / den)
+    } else {
+        let r = c / d
+        let den = c * r + d
+        ((a * r + b) / den, (b * r - a) / den)
+    }
+}
+
+priv fn cpx_hypot(x: f64, y: f64, is_f32: bool) -> f64 {
+    if is_f32 { std.f32.hypot(x.to_f32(), y.to_f32()).to_f64() } else { std.f64.hypot(x, y) }
+}
+priv fn cpx_round(x: f64, is_f32: bool) -> f64 {
+    if is_f32 { x.to_f32().to_f64() } else { x }
+}
+
+priv fn cpx_pow(zr: f64, zi: f64, pr: f64, pi: f64, is_f32: bool) -> (f64, f64) {
+    let mag = cpx_hypot(zr, zi, is_f32)
+    let angle = cpx_round(std.f64.atan2(zi, zr), is_f32)
+    let radius = cpx_round(std.f64.pow(mag, pr), is_f32)
+    let theta = cpx_round(pr * angle, is_f32)
+    if pi != 0.0 {
+        radius = cpx_round(radius * std.f64.exp((-pi) * angle), is_f32)
+        theta = cpx_round(theta + pi * std.f64.ln(mag), is_f32)
+    }
+    (cpx_round(radius * std.f64.cos(theta), is_f32), cpx_round(radius * std.f64.sin(theta), is_f32))
+}
+
+priv fn cpx_pow_int_f32(zr_in: f32, zi_in: f32, exp_in: i32) -> (f32, f32) {
+    let zr = zr_in
+    let zi = zi_in
+    let rr = 1.0f32
+    let ri = 0.0f32
+    let e: u32 = if exp_in < 0 {
+        let (qr, qi) = cpx_div_f32(1.0f32, 0.0f32, zr, zi)
+        zr = qr
+        zi = qi
+        (0i64 - exp_in.to_i64()).cast_unsigned().to_u32()
+    } else {
+        exp_in.cast_unsigned()
+    }
+    while e != 0u32 {
+        if (e & 1u32) != 0u32 {
+            let (nr, ni) = cpx_mul_f32(rr, ri, zr, zi)
+            rr = nr
+            ri = ni
+        }
+        e = e >> 1u32
+        if e != 0u32 {
+            let (nr, ni) = cpx_mul_f32(zr, zi, zr, zi)
+            zr = nr
+            zi = ni
+        }
+    }
+    (rr, ri)
+}
+
+priv fn cpx_pow_int_f64(zr_in: f64, zi_in: f64, exp_in: i32) -> (f64, f64) {
+    let zr = zr_in
+    let zi = zi_in
+    let rr = 1.0
+    let ri = 0.0
+    let e: u32 = if exp_in < 0 {
+        let (qr, qi) = cpx_div_f64(1.0, 0.0, zr, zi)
+        zr = qr
+        zi = qi
+        (0i64 - exp_in.to_i64()).cast_unsigned().to_u32()
+    } else {
+        exp_in.cast_unsigned()
+    }
+    while e != 0u32 {
+        if (e & 1u32) != 0u32 {
+            let (nr, ni) = cpx_mul_f64(rr, ri, zr, zi)
+            rr = nr
+            ri = ni
+        }
+        e = e >> 1u32
+        if e != 0u32 {
+            let (nr, ni) = cpx_mul_f64(zr, zi, zr, zi)
+            zr = nr
+            zi = ni
+        }
+    }
+    (rr, ri)
+}
+
+priv fn cpx_tan(x: f64, y: f64, is_f32: bool) -> (f64, f64) {
+    let x2 = cpx_round(x + x, is_f32)
+    let y2 = cpx_round(y + y, is_f32)
+    let den = std.f64.cos(x2) + std.f64.cosh(y2)
+    (cpx_round(std.f64.sin(x2) / den, is_f32), cpx_round(std.f64.sinh(y2) / den, is_f32))
+}
+
+priv fn cpx_wr(out: u64, r: f64, i: f64, is_f32: bool) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 { res_rax(cpx_wr_pair_f32(out, r.to_f32(), i.to_f32())) }
+    else { res_rax(cpx_wr_pair_f64(out, r, i)) }
+}
+
+priv fn cpx_rd(va: u64, is_f32: bool) -> (f64, f64) needs { port_guest_mem.GuestMemSys } {
+    if is_f32 {
+        let (r, i) = cpx_rd_pair_f32(va)
+        (r.to_f64(), i.to_f64())
+    } else {
+        cpx_rd_pair_f64(va)
+    }
+}
+
+priv fn cpx_rd_s(va: u64, is_f32: bool) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if is_f32 { rd_f32(va).to_f64() } else { rd_f64(va) }
+}
+
+priv fn cpx_ret_s(v: f64, is_f32: bool) -> DispatchResult {
+    if is_f32 { res_f32(v.to_f32()) } else { res_f64(v) }
+}
+
+priv fn cpx_bin_arith(
+    op: u8,
+    is_f32: bool,
+    out: u64,
+    lhs: u64,
+    rhs: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 {
+        let (ar, ai) = match op {
+            OP_CPX_SCALAR_ADD | OP_CPX_SCALAR_SUB | OP_CPX_SCALAR_MUL | OP_CPX_SCALAR_DIV => (rd_f32(lhs), 0.0f32)
+            _ => cpx_rd_pair_f32(lhs)
+        }
+        let (br, bi) = match op {
+            OP_CPX_ADD_SCALAR | OP_CPX_SUB_SCALAR | OP_CPX_MUL_SCALAR | OP_CPX_DIV_SCALAR
+            | OP_CPX_ADD_ASSIGN_SCALAR | OP_CPX_SUB_ASSIGN_SCALAR | OP_CPX_MUL_ASSIGN_SCALAR | OP_CPX_DIV_ASSIGN_SCALAR => (rd_f32(rhs), 0.0f32)
+            _ => cpx_rd_pair_f32(rhs)
+        }
+        let (rr, ri) = match op {
+            OP_CPX_ADD | OP_CPX_ADD_SCALAR | OP_CPX_SCALAR_ADD | OP_CPX_ADD_ASSIGN | OP_CPX_ADD_ASSIGN_SCALAR => (ar + br, ai + bi)
+            OP_CPX_SUB | OP_CPX_SUB_SCALAR | OP_CPX_SUB_ASSIGN | OP_CPX_SUB_ASSIGN_SCALAR => (ar - br, ai - bi)
+            OP_CPX_SCALAR_SUB => (ar - br, -bi)
+            OP_CPX_MUL | OP_CPX_MUL_ASSIGN => cpx_mul_f32(ar, ai, br, bi)
+            OP_CPX_MUL_SCALAR | OP_CPX_MUL_ASSIGN_SCALAR => (ar * br, ai * br)
+            OP_CPX_SCALAR_MUL => (ar * br, ar * bi)
+            OP_CPX_DIV_SCALAR | OP_CPX_DIV_ASSIGN_SCALAR => (ar / br, ai / br)
+            _ => cpx_div_f32(ar, ai, br, bi)
+        }
+        return res_rax(cpx_wr_pair_f32(out, rr, ri))
+    }
+    let (ar, ai) = match op {
+        OP_CPX_SCALAR_ADD | OP_CPX_SCALAR_SUB | OP_CPX_SCALAR_MUL | OP_CPX_SCALAR_DIV => (rd_f64(lhs), 0.0f64)
+        _ => cpx_rd_pair_f64(lhs)
+    }
+    let (br, bi) = match op {
+        OP_CPX_ADD_SCALAR | OP_CPX_SUB_SCALAR | OP_CPX_MUL_SCALAR | OP_CPX_DIV_SCALAR
+        | OP_CPX_ADD_ASSIGN_SCALAR | OP_CPX_SUB_ASSIGN_SCALAR | OP_CPX_MUL_ASSIGN_SCALAR | OP_CPX_DIV_ASSIGN_SCALAR => (rd_f64(rhs), 0.0f64)
+        _ => cpx_rd_pair_f64(rhs)
+    }
+    let (rr, ri) = match op {
+        OP_CPX_ADD | OP_CPX_ADD_SCALAR | OP_CPX_SCALAR_ADD | OP_CPX_ADD_ASSIGN | OP_CPX_ADD_ASSIGN_SCALAR => (ar + br, ai + bi)
+        OP_CPX_SUB | OP_CPX_SUB_SCALAR | OP_CPX_SUB_ASSIGN | OP_CPX_SUB_ASSIGN_SCALAR => (ar - br, ai - bi)
+        OP_CPX_SCALAR_SUB => (ar - br, -bi)
+        OP_CPX_MUL | OP_CPX_MUL_ASSIGN => cpx_mul_f64(ar, ai, br, bi)
+        OP_CPX_MUL_SCALAR | OP_CPX_MUL_ASSIGN_SCALAR => (ar * br, ai * br)
+        OP_CPX_SCALAR_MUL => (ar * br, ar * bi)
+        OP_CPX_DIV_SCALAR | OP_CPX_DIV_ASSIGN_SCALAR => (ar / br, ai / br)
+        _ => cpx_div_f64(ar, ai, br, bi)
+    }
+    res_rax(cpx_wr_pair_f64(out, rr, ri))
+}
+
+priv fn dispatch_complex_math(
+    op: u8,
+    is_f32: bool,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match op {
+        OP_CPX_ARG => {
+            let (x, y) = cpx_rd(a.rcx, is_f32)
+            cpx_ret_s(std.f64.atan2(y, x), is_f32)
+        }
+        OP_CPX_ABS => {
+            let (x, y) = cpx_rd(a.rcx, is_f32)
+            cpx_ret_s(cpx_hypot(x, y, is_f32), is_f32)
+        }
+        OP_CPX_SCALED_ABS => {
+            let (x, y) = cpx_rd(a.rcx, is_f32)
+            let r = cpx_hypot(x, y, is_f32)
+            let (val, exp): (f64, i32) = if r == 0.0 || std.f64.is_nan(r) {
+                (r, 0i32)
+            } else if r >= 1.0 {
+                (r / 4.0, 2i32)
+            } else {
+                (r * 4.0, -2i32)
+            }
+            if a.rdx != 0u64 { wr_i32(a.rdx, exp) }
+            cpx_ret_s(val, is_f32)
+        }
+        OP_CPX_NORM => {
+            if is_f32 {
+                let (x, y) = cpx_rd_pair_f32(a.rcx)
+                res_f32(x * x + y * y)
+            } else {
+                let (x, y) = cpx_rd_pair_f64(a.rcx)
+                res_f64(x * x + y * y)
+            }
+        }
+        OP_CPX_POLAR => {
+            let r = cpx_rd_s(a.rdx, is_f32)
+            let ang = cpx_rd_s(a.r8, is_f32)
+            cpx_wr(a.rcx, r * std.f64.cos(ang), r * std.f64.sin(ang), is_f32)
+        }
+        OP_CPX_POLAR_REAL => cpx_wr(a.rcx, cpx_rd_s(a.rdx, is_f32), 0.0, is_f32)
+        OP_CPX_POW => {
+            let (zr, zi) = cpx_rd(a.rdx, is_f32)
+            let (pr, pi) = cpx_rd(a.r8, is_f32)
+            let (rr, ri) = cpx_pow(zr, zi, pr, pi, is_f32)
+            cpx_wr(a.rcx, rr, ri, is_f32)
+        }
+        OP_CPX_POW_SCALAR => {
+            let (zr, zi) = cpx_rd(a.rdx, is_f32)
+            let p = cpx_rd_s(a.r8, is_f32)
+            let (rr, ri) = cpx_pow(zr, zi, p, 0.0, is_f32)
+            cpx_wr(a.rcx, rr, ri, is_f32)
+        }
+        OP_CPX_SCALAR_POW => {
+            let z = cpx_rd_s(a.rdx, is_f32)
+            let (pr, pi) = cpx_rd(a.r8, is_f32)
+            let (rr, ri) = cpx_pow(z, 0.0, pr, pi, is_f32)
+            cpx_wr(a.rcx, rr, ri, is_f32)
+        }
+        OP_CPX_POW_INT => {
+            let e = low_i32(a.r8)
+            if is_f32 {
+                let (zr, zi) = cpx_rd_pair_f32(a.rdx)
+                let (rr, ri) = cpx_pow_int_f32(zr, zi, e)
+                res_rax(cpx_wr_pair_f32(a.rcx, rr, ri))
+            } else {
+                let (zr, zi) = cpx_rd_pair_f64(a.rdx)
+                let (rr, ri) = cpx_pow_int_f64(zr, zi, e)
+                res_rax(cpx_wr_pair_f64(a.rcx, rr, ri))
+            }
+        }
+        OP_CPX_NEG => {
+            if is_f32 {
+                let (x, y) = cpx_rd_pair_f32(a.rdx)
+                res_rax(cpx_wr_pair_f32(a.rcx, -x, -y))
+            } else {
+                let (x, y) = cpx_rd_pair_f64(a.rdx)
+                res_rax(cpx_wr_pair_f64(a.rcx, -x, -y))
+            }
+        }
+        OP_CPX_CONJ => {
+            if is_f32 {
+                let (x, y) = cpx_rd_pair_f32(a.rdx)
+                res_rax(cpx_wr_pair_f32(a.rcx, x, -y))
+            } else {
+                let (x, y) = cpx_rd_pair_f64(a.rdx)
+                res_rax(cpx_wr_pair_f64(a.rcx, x, -y))
+            }
+        }
+        OP_CPX_LOG => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, std.f64.ln(cpx_hypot(x, y, is_f32)), cpx_round(std.f64.atan2(y, x), is_f32), is_f32)
+        }
+        OP_CPX_LOG10 => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            let lr = cpx_round(std.f64.ln(cpx_hypot(x, y, is_f32)), is_f32)
+            let li = cpx_round(std.f64.atan2(y, x), is_f32)
+            cpx_wr(a.rcx, lr * LOG10_E, li * LOG10_E, is_f32)
+        }
+        OP_CPX_SQRT => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            let (rr, ri) = cpx_pow(x, y, 0.5, 0.0, is_f32)
+            cpx_wr(a.rcx, rr, ri, is_f32)
+        }
+        OP_CPX_EXP => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            let r = cpx_round(std.f64.exp(x), is_f32)
+            cpx_wr(a.rcx, r * std.f64.cos(y), r * std.f64.sin(y), is_f32)
+        }
+        OP_CPX_TAN => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            let (rr, ri) = cpx_tan(x, y, is_f32)
+            cpx_wr(a.rcx, rr, ri, is_f32)
+        }
+        OP_CPX_TANH => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            let (tr, ti) = cpx_tan(-y, x, is_f32)
+            cpx_wr(a.rcx, ti, -tr, is_f32)
+        }
+        OP_CPX_COS => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, std.f64.cos(x) * std.f64.cosh(y), -std.f64.sin(x) * std.f64.sinh(y), is_f32)
+        }
+        OP_CPX_SIN => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, std.f64.sin(x) * std.f64.cosh(y), std.f64.cos(x) * std.f64.sinh(y), is_f32)
+        }
+        OP_CPX_COSH => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, std.f64.cosh(x) * std.f64.cos(y), std.f64.sinh(x) * std.f64.sin(y), is_f32)
+        }
+        _ => {
+            // OP_CPX_SINH
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, std.f64.sinh(x) * std.f64.cos(y), std.f64.cosh(x) * std.f64.sin(y), is_f32)
+        }
+    }
+}
+
+pub fn dispatch_complex(
+    op: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let is_f32 = kind == 0u8
+    if op >= OP_CPX_ARG {
+        return dispatch_complex_math(op, is_f32, a)
+    }
+    if op >= OP_CPX_ADD && op <= OP_CPX_DIV_ASSIGN_SCALAR {
+        if op >= OP_CPX_ADD_ASSIGN {
+            return cpx_bin_arith(op, is_f32, a.rcx, a.rcx, a.rdx)
+        }
+        return cpx_bin_arith(op, is_f32, a.rcx, a.rdx, a.r8)
+    }
+    match op {
+        OP_CPX_CTOR => cpx_wr(a.rcx, cpx_rd_s(a.rdx, is_f32), cpx_rd_s(a.r8, is_f32), is_f32)
+        OP_CPX_ZERO => cpx_wr(a.rcx, 0.0, 0.0, is_f32)
+        OP_CPX_CONVERT => {
+            let (x, y) = cpx_rd(a.rdx, aux == 0u8)
+            cpx_wr(a.rcx, x, y, is_f32)
+        }
+        OP_CPX_COPY => {
+            let (x, y) = cpx_rd(a.rdx, is_f32)
+            cpx_wr(a.rcx, x, y, is_f32)
+        }
+        OP_CPX_ASSIGN_SCALAR => cpx_wr(a.rcx, cpx_rd_s(a.rdx, is_f32), 0.0, is_f32)
+        OP_CPX_REAL => cpx_ret_s(cpx_rd(a.rcx, is_f32).0, is_f32)
+        OP_CPX_IMAG => cpx_ret_s(cpx_rd(a.rcx, is_f32).1, is_f32)
+        OP_CPX_SET_REAL => {
+            let x = cpx_rd_s(a.rdx, is_f32)
+            if is_f32 { wr_f32(a.rcx, x.to_f32()) } else { wr_f64(a.rcx, x) }
+            cpx_ret_s(x, is_f32)
+        }
+        OP_CPX_SET_IMAG => {
+            let y = cpx_rd_s(a.rdx, is_f32)
+            if is_f32 { wr_f32(a.rcx + 4u64, y.to_f32()) } else { wr_f64(a.rcx + 8u64, y) }
+            cpx_ret_s(y, is_f32)
+        }
+        OP_CPX_EQUAL => {
+            let (ar, ai) = cpx_rd(a.rcx, is_f32)
+            let (br, bi) = cpx_rd(a.rdx, is_f32)
+            let eq = ar == br && ai == bi
+            res_u8(if eq != (aux != 0u8) { 1u8 } else { 0u8 })
+        }
+        OP_CPX_EQUAL_SCALAR => {
+            let (ar, ai) = cpx_rd(a.rcx, is_f32)
+            let b = cpx_rd_s(a.rdx, is_f32)
+            let eq = ar == b && ai == 0.0
+            res_u8(if eq != (aux != 0u8) { 1u8 } else { 0u8 })
+        }
+        _ => {
+            // OP_CPX_SCALAR_EQUAL
+            let s = cpx_rd_s(a.rcx, is_f32)
+            let (br, bi) = cpx_rd(a.rdx, is_f32)
+            let eq = br == s && bi == 0.0
+            res_u8(if eq != (aux != 0u8) { 1u8 } else { 0u8 })
+        }
+    }
+}

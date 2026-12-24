@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcp{60,80,90,100,110,120,140,_win}.rs
+// and crates/win32-rt/src/misc/msvcp140/{num_get,num_put,money,time_get,numeric,complex,limits,wide_parse,input_iterator}.
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,80,90,100,110,120,140,_win}/ (LGPL-2.1-or-later).
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Copyright 2011 Alexandre Julliard.
+
+/// `DllRegistry` registration, token encoding/decoding, per-DLL lookup helpers,
+/// and Win64 GPR/XMM dispatch (including internal self-dispatched vtable thunks)
+/// for `win32_msvcp_facets`.
+///
+/// Follows `win32-d3d10` wiring conventions: `DISPATCH_BASE`, `DISPATCH_STRIDE`,
+/// `DISPATCH_END`, `EXPORT_COUNT`, `export_name_by_id`, `register_exports`,
+/// `dispatch_va`, and `MsvcpFacetsState.new()`/`.destroy()`.
+///
+/// Registers all 4,068 non-overlapping `(dll, name)` entries (`3,635` `FnPtr` +
+/// `433` `DataPtr`) directly across all 8 DLLs (`msvcp140`, `msvcp_win`,
+/// `msvcp60`, `msvcp80`, `msvcp90`, `msvcp100`, `msvcp110`, `msvcp120`).
+namespace win32_msvcp_facets
+
+/// Resolved `(is_data, target_id)` binding returned by `lookup_binding`.
+@derive(Copy, Eq, Show)
+pub struct FacetBinding {
+    pub dll_idx: u8
+    pub is_data: bool
+    pub target_id: u32
+}
+
+/// Return the canonical verbatim symbol name for dense `FnPtr` slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(symbol_name_at(FN_SLOT_NAME_IDX[idx].to_u64()))
+}
+
+/// Look up a dense `FnPtr` slot `id` (`0..EXPORT_COUNT`) for an exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if symbol_name_at(FN_SLOT_NAME_IDX[i].to_u64()) == name {
+            return .Some(i.to_u32())
+        }
+    }
+    for i in 0u64..TOTAL_REGISTRY_ENTRIES {
+        let packed = EXPORT_BINDINGS[i]
+        if ((packed >> 28u32) & 1u32) != 0u32 { continue }
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        if symbol_name_at(ni) == name {
+            return .Some(packed & 0xFFFFu32)
+        }
+    }
+    .None
+}
+
+/// Look up the exact binding for `(dll_idx, name)` across both `FnPtr` and `DataPtr` entries.
+pub fn lookup_binding(dll_idx: u8, name: str) -> Option<FacetBinding> {
+    let d = dll_idx.to_u64()
+    if d >= FACETS_DLL_COUNT { return .None }
+    let start = DLL_BINDING_START[d]
+    let count = DLL_BINDING_COUNT[d]
+    for off in 0u64..count {
+        let packed = EXPORT_BINDINGS[start + off]
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        if symbol_name_at(ni) == name {
+            return .Some(FacetBinding {
+                dll_idx
+                is_data: ((packed >> 28u32) & 1u32) != 0u32
+                target_id: packed & 0xFFFFu32
+            })
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the default synthetic vtable-thunk token for `vid` (`0..VTHUNK_COUNT`).
+pub fn vthunk_token(vid: u32) -> Option<u64> {
+    if vid.to_u64() >= VTHUNK_COUNT { return .None }
+    .Some(VTHUNK_BASE + vid.to_u64() * VTHUNK_STRIDE)
+}
+
+/// Decode a `FnPtr` VA relative to `(base, stride)` into its dense ID (`0..EXPORT_COUNT`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode an internal vtable-thunk VA relative to `(base, stride)` into its ID (`0..VTHUNK_COUNT`).
+pub fn vthunk_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= VTHUNK_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` falls in the default `FnPtr` or vtable-thunk dispatch range.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || vthunk_id_from_va(VTHUNK_BASE, VTHUNK_STRIDE, va).is_some()
+}
+
+/// True iff opcode `op` returns its scalar result in `XMM0`.
+priv fn op_returns_xmm0(op: u8) -> bool {
+    op <= OP_WP_STOFX
+        || op == OP_LIM_FP
+        || (op >= OP_CPX_REAL && op <= OP_CPX_SET_IMAG)
+        || (op >= OP_CPX_ARG && op <= OP_CPX_NORM)
+}
+
+/// True iff dense `FnPtr` slot `id` returns its result in `XMM0`.
+pub fn export_returns_xmm0(id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return false }
+    op_returns_xmm0((FN_SLOT_CODES[idx] & 0xFFu32).to_u8())
+}
+
+/// True iff dense `FnPtr` slot `id` returns a 32-bit `float` in `XMM0`.
+pub fn export_is_f32(id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return false }
+    let code = FN_SLOT_CODES[idx]
+    let op = (code & 0xFFu32).to_u8()
+    let kind = ((code >> 16u32) & 0xFFu32).to_u8()
+    if op == OP_WP_STOF || op == OP_WP_STOFX { return true }
+    if op == OP_LIM_FP || (op >= OP_CPX_REAL && op <= OP_CPX_SET_IMAG) || (op >= OP_CPX_ARG && op <= OP_CPX_NORM) {
+        return kind == 0u8
+    }
+    false
+}
+
+/// Register all 4,068 `FnPtr` and `DataPtr` entries across all 8 DLLs at default
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpFacetsState,
+) {
+    let _ = (try register_exports_at(mut reg, state, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 4,068 entries across all 8 DLLs at `(base, stride)`, validating
+/// bounds before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpFacetsState,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_reg_bounds(base, stride)?
+    let _ = register_fn_exports_at(mut reg, base, stride)
+    let _ = register_data_exports(mut reg, state)
+}
+
+priv fn validate_reg_bounds(base: u64, stride: u64) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+}
+
+/// Register only the 3,635 `FnPtr` entries across all 8 DLLs at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_fn_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    register_fn_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+priv fn register_fn_exports_at(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) -> u64 {
+    let added: u64 = 0u64
+    for i in 0u64..TOTAL_REGISTRY_ENTRIES {
+        let packed = EXPORT_BINDINGS[i]
+        if ((packed >> 28u32) & 1u32) != 0u32 { continue }
+        let did = ((packed >> 29u32) & 7u32).to_u8()
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        let tid = (packed & 0xFFFFu32).to_u64()
+        reg.register_export(facets_dll_name(did), .Name(symbol_name_at(ni)), .FnPtr(base + tid * stride))
+        added += 1u64
+    }
+    added
+}
+
+/// Register only the 433 `DataPtr` entries across all 8 DLLs using `state`'s slab VAs.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpFacetsState,
+) -> u64 {
+    if state.destroyed { return 0u64 }
+    let added: u64 = 0u64
+    for i in 0u64..TOTAL_REGISTRY_ENTRIES {
+        let packed = EXPORT_BINDINGS[i]
+        if ((packed >> 28u32) & 1u32) == 0u32 { continue }
+        let did = ((packed >> 29u32) & 7u32).to_u8()
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        let tid = packed & 0xFFFFu32
+        if data_target_va_size(state, tid) is .Some((va, _)) {
+            reg.register_export(facets_dll_name(did), .Name(symbol_name_at(ni)), .DataPtr(va))
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Register all `FnPtr` and `DataPtr` entries for a single local `FACETS_DLL_*` selector.
+pub fn register_exports_for_dll(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpFacetsState,
+    dll_idx: u8,
+) -> u64 {
+    let d = dll_idx.to_u64()
+    if d >= FACETS_DLL_COUNT { return 0u64 }
+    let dll = facets_dll_name(dll_idx)
+    let start = DLL_BINDING_START[d]
+    let count = DLL_BINDING_COUNT[d]
+    let added: u64 = 0u64
+    for off in 0u64..count {
+        let packed = EXPORT_BINDINGS[start + off]
+        let is_data = ((packed >> 28u32) & 1u32) != 0u32
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        let tid = packed & 0xFFFFu32
+        if is_data {
+            if data_target_va_size(state, tid) is .Some((va, _)) {
+                reg.register_export(dll, .Name(symbol_name_at(ni)), .DataPtr(va))
+                added += 1u64
+            }
+        } else {
+            let va = state.dispatch_base + tid.to_u64() * state.dispatch_stride
+            reg.register_export(dll, .Name(symbol_name_at(ni)), .FnPtr(va))
+            added += 1u64
+        }
+    }
+    added
+}
+
+// ---------------------------------------------------------------------------
+// Internal opcode dispatchers (every `match` <= 35 arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_wide_numeric(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    match op {
+        OP_WP_STOD => res_f64(wp_wstodx(mut state, a.rcx, a.rdx, low_i32(a.r8), 0u64))
+        OP_WP_STODX => res_f64(wp_wstodx(mut state, a.rcx, a.rdx, low_i32(a.r8), a.r9))
+        OP_WP_STOF => res_f32(wp_wstofx(mut state, a.rcx, a.rdx, low_i32(a.r8), 0u64))
+        OP_WP_STOFX => res_f32(wp_wstofx(mut state, a.rcx, a.rdx, low_i32(a.r8), a.r9))
+        OP_NUM_INIT => res_rax(0u64)
+        _ => {
+            // OP_NUM_INIT_EARLY
+            if a.rcx != 0u64 {
+                wr_u64(a.rcx + 16u64, read_cvtvec10())
+            }
+            res_rax(0u64)
+        }
+    }
+}
+
+priv fn dispatch_vthunk(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let this_va = a.rcx
+    let flags = low_u32(a.rdx)
+    let wide = kind != 0u8
+    match op {
+        OP_VT_FACET_DEL_DTOR => {
+            if this_va != 0u64 {
+                if ver <= 100u8 { facet_dtor_early(state, this_va) } else { facet_dtor_modern(state, this_va) }
+                if (flags & 1u32) != 0u32 { free_guest(mut state, this_va) }
+            }
+            res_rax(this_va)
+        }
+        OP_VT_FACET_INCREF => {
+            facet_incref_modern(this_va)
+            res_rax(0u64)
+        }
+        OP_VT_FACET_DECREF => res_rax(facet_decref_modern(this_va))
+        OP_VT_TB_DEL_DTOR => {
+            if this_va != 0u64 {
+                tb_dtor(state, ver, this_va)
+                if (flags & 1u32) != 0u32 { free_guest(mut state, this_va) }
+            }
+            res_rax(this_va)
+        }
+        OP_VT_TG_DEL_DTOR => {
+            if this_va != 0u64 {
+                tg_dtor(mut state, ver, this_va)
+                if (flags & 1u32) != 0u32 { free_guest(mut state, this_va) }
+            }
+            res_rax(this_va)
+        }
+        OP_VT_MON_BASE_DEL_DTOR => {
+            if this_va != 0u64 {
+                facet_dtor_early(state, this_va)
+                if (flags & 1u32) != 0u32 { free_guest(mut state, this_va) }
+            }
+            res_rax(this_va)
+        }
+        OP_VT_MON_P_DEL_DTOR => {
+            if ver >= 140u8 {
+                res_rax(money_punct_delete14(mut state, this_va, flags))
+            } else {
+                res_rax(money_punct_delete_legacy(mut state, this_va, flags))
+            }
+        }
+        OP_VT_MON_P14_DECIMAL => res_rax(money_punct_do_decimal(this_va, wide))
+        OP_VT_MON_P14_THOUSANDS => res_rax(money_punct_do_thousands(this_va, wide))
+        OP_VT_MON_P14_GROUPING => res_rax(money_punct_do_string(mut state, this_va, a.rdx, 140u8, false, 3u8))
+        OP_VT_MON_P14_CURRENCY => res_rax(money_punct_do_string(mut state, this_va, a.rdx, 140u8, wide, 4u8))
+        OP_VT_MON_P14_POS_SIGN => res_rax(money_punct_do_string(mut state, this_va, a.rdx, 140u8, wide, 5u8))
+        OP_VT_MON_P14_NEG_SIGN => res_rax(money_punct_do_string(mut state, this_va, a.rdx, 140u8, wide, 6u8))
+        OP_VT_MON_P14_DIGITS => res_i32(money_punct_do_digits(this_va))
+        OP_VT_MON_P14_POS_FMT => res_rax(money_punct_do_pattern(this_va, a.rdx, false))
+        OP_VT_MON_P14_NEG_FMT => res_rax(money_punct_do_pattern(this_va, a.rdx, true))
+        OP_VT_MON_F14_DO_GET => {
+            res_rax(money_get_read14(
+                mut state, kind, aux != 0u8, a.rdx, a.r8, a.r9,
+                low_u8(a.arg(4u64)) != 0u8, a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            ))
+        }
+        OP_VT_MON_F14_DO_PUT => {
+            res_rax(money_put_write_impl(
+                mut state, 140u8, kind, a.rdx, a.r8, low_u8(a.r9) != 0u8,
+                a.arg(4u64), low_u16(a.arg(5u64)), if aux != 0u8 { 1u8 } else { 0u8 }, a.arg(6u64), false,
+            ))
+        }
+        OP_VT_MON_F_DEL_DTOR => {
+            if this_va != 0u64 {
+                facet_dtor_early(state, this_va)
+                if (flags & 1u32) != 0u32 { free_guest(mut state, this_va) }
+            }
+            res_rax(this_va)
+        }
+        _ => {
+            if this_va != 0u64 && (flags & 1u32) != 0u32 {
+                free_guest(mut state, this_va)
+            }
+            res_rax(this_va)
+        }
+    }
+}
+
+priv fn dispatch_code(
+    mut state: MsvcpFacetsState,
+    code: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let op = (code & 0xFFu32).to_u8()
+    let ver = ((code >> 8u32) & 0xFFu32).to_u8()
+    let kind = ((code >> 16u32) & 0xFFu32).to_u8()
+    let aux = ((code >> 24u32) & 0xFFu32).to_u8()
+    let res = if op < OP_LIM_ASSIGN {
+        dispatch_wide_numeric(mut state, op, a)
+    } else if op < OP_CPX_CTOR {
+        dispatch_limits(op, kind, aux, a)
+    } else if op < OP_NG_CTOR {
+        dispatch_complex(op, kind, aux, a)
+    } else if op < OP_NP_CTOR {
+        dispatch_num_get(mut state, op, ver, kind, aux, a)
+    } else if op < OP_MON_BASE_REFS {
+        dispatch_num_put(mut state, op, ver, kind, aux, a)
+    } else if op < OP_MON_F_FROM_INFO {
+        dispatch_money_punct(mut state, op, ver, kind, aux, a)
+    } else if op < OP_TG_BASE_CTOR {
+        dispatch_money_facets(mut state, op, ver, kind, aux, a)
+    } else if op < OP_VT_FACET_DEL_DTOR {
+        dispatch_time_get(mut state, op, ver, kind, aux, a)
+    } else {
+        dispatch_vthunk(mut state, op, ver, kind, aux, a)
+    }
+    if state.pending_throw.is_some() {
+        res.has_throw = true
+    }
+    res
+}
+
+/// Dispatch a dense `FnPtr` slot `id` (`0..EXPORT_COUNT`) with active `MsvcpFacetsHost`.
+pub fn dispatch_by_id_xmm_with_hook(
+    mut state: MsvcpFacetsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let idx = id.to_u64()
+    if state.destroyed || idx >= EXPORT_COUNT { return .None }
+    state.pending_throw = .None
+    .Some(dispatch_code(mut state, FN_SLOT_CODES[idx], a))
+}
+
+/// Dispatch an export or internal vtable-thunk VA relative to `(base, stride)`
+/// (with `vthunk` range taken from `state`) using active `MsvcpFacetsHost`.
+pub fn dispatch_va_xmm_with_hook(
+    mut state: MsvcpFacetsState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_xmm_with_hook(mut state, id, a)
+    }
+    if vthunk_id_from_va(state.vthunk_base, state.vthunk_stride, va) is .Some(vid) {
+        state.pending_throw = .None
+        return .Some(dispatch_code(mut state, VTHUNK_CODES[vid.to_u64()], a))
+    }
+    if base != state.dispatch_base || stride != state.dispatch_stride {
+        if export_id_from_va(state.dispatch_base, state.dispatch_stride, va) is .Some(id) {
+            return dispatch_by_id_xmm_with_hook(mut state, id, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch using default fail-closed `MsvcpFacetsHost.Unavailable`, returning `DispatchResult`.
+pub fn dispatch_va_xmm(
+    mut state: MsvcpFacetsState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MsvcpFacetsHost.Unavailable } {
+        dispatch_va_xmm_with_hook(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a token at default `(DISPATCH_BASE, DISPATCH_STRIDE)`, returning `DispatchResult`.
+pub fn dispatch_token_xmm(
+    mut state: MsvcpFacetsState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_xmm(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export or vtable-thunk VA (`win32-d3d10` signature returning `Option<u64>`).
+pub fn dispatch_va(
+    mut state: MsvcpFacetsState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if dispatch_va_xmm(mut state, base, stride, va, a) is .Some(r) {
+        .Some(r.rax)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch a token at default `(DISPATCH_BASE, DISPATCH_STRIDE)`, returning `Option<u64>`.
+pub fn dispatch_token(
+    mut state: MsvcpFacetsState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch any `win32_msvcp_facets` token against a `port_guest_mem.CallFrame`,
+/// populating `frame.xmm[0..2]` / `frame.xmm[2..4]` when `returns_xmm0` / `returns_xmm1`.
+/// `stack_args_va` is the guest address of the 5th Win64 argument (`rsp + 0x20`).
+pub fn dispatch_frame(
+    mut state: MsvcpFacetsState,
+    va: u64,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let rsp = if stack_args_va >= WIN64_HOST_CALL_STACK_OFFSET {
+        stack_args_va - WIN64_HOST_CALL_STACK_OFFSET
+    } else {
+        0u64
+    }
+    let a = Win64Args {
+        rcx: frame.gpr[0]
+        rdx: frame.gpr[1]
+        r8: frame.gpr[2]
+        r9: frame.gpr[3]
+        rsp
+    }
+    let r = dispatch_va_xmm_with_hook(mut state, state.dispatch_base, state.dispatch_stride, va, a)?
+    if r.returns_xmm0 {
+        frame.xmm[0] = r.xmm0
+        frame.xmm[1] = 0u64
+    }
+    if r.returns_xmm1 {
+        frame.xmm[2] = r.xmm1
+        frame.xmm[3] = 0u64
+    }
+    .Some(r)
+}
+
+/// Invoke a virtual method pointer `fn_va` with up to 9 Win64 integer/pointer args.
+///
+/// Tokens owned by `state` (`dispatch_base..` or `vthunk_base..`) self-dispatch
+/// directly in-process (bounded by `MAX_CALL_DEPTH`) so standard facet calls
+/// work standalone without `MsvcpFacetsHost` wired. All other addresses forward
+/// to `MsvcpFacetsHost.call_guest`, failing closed with `.None` when unwired.
+pub fn invoke_virtual(
+    mut state: MsvcpFacetsState,
+    fn_va: u64,
+    args: [u64; 9],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if fn_va == 0u64 || state.destroyed { return .None }
+    let own_code: Option<u32> = if export_id_from_va(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(id) {
+        .Some(FN_SLOT_CODES[id.to_u64()])
+    } else if vthunk_id_from_va(state.vthunk_base, state.vthunk_stride, fn_va) is .Some(vid) {
+        .Some(VTHUNK_CODES[vid.to_u64()])
+    } else {
+        .None
+    }
+    if own_code is .Some(code) {
+        if state.call_depth >= MAX_CALL_DEPTH { return .None }
+        let .Some((stk_va, saved)) = scratch_push(mut state, 0x48u64) else { return .None }
+        for k in 0u64..5u64 {
+            wr_u64(stk_va + WIN64_HOST_CALL_STACK_OFFSET + k * 8u64, args[4u64 + k])
+        }
+        let a = Win64Args {
+            rcx: args[0]
+            rdx: args[1]
+            r8: args[2]
+            r9: args[3]
+            rsp: stk_va
+        }
+        state.call_depth += 1u32
+        let r = dispatch_code(mut state, code, a)
+        state.call_depth -= 1u32
+        scratch_pop(mut state, saved)
+        return .Some(r.rax)
+    }
+    MsvcpFacetsHost.call_guest(fn_va, args)
+}

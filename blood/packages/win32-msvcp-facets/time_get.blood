@@ -1,0 +1,1253 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h}.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// ABI references: Microsoft STL vs-2019-16.5 and vs-2022-17.14 stl/inc/xloctime.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{time_get.rs,time_get/base.rs,time_get/legacy.rs}.
+
+/// MSVC `time_base` and `time_get<char/wchar_t/unsigned short>` facets across
+/// VC6, VC8, VC9, VC10, VC11, VC12, and VC14 (`_Getint` / `_Getint_v2`,
+/// `date_order`, `get_time`, `get_date`, `get_weekday`, `get_monthname`,
+/// `get_year`, `get`, `_Getfmt`, and `_Getvals`).
+namespace win32_msvcp_facets
+
+// `TimeGet` (`0x58` B, VC11+) and `TimeGet100` (`0x30` B, VC6..10) offsets.
+priv const TG_OFF_DAYS: u64 = 0x10u64
+priv const TG_OFF_MONTHS: u64 = 0x18u64
+priv const TG_OFF_AMPM: u64 = 0x20u64
+priv const TG_OFF_ORDER14: u64 = 0x28u64
+priv const TG_OFF_CVT14: u64 = 0x2Cu64
+priv const TG_OFF_ORDER10: u64 = 0x20u64
+priv const TG_OFF_CVT10: u64 = 0x24u64
+priv const TG_SIZE_10: u64 = 0x30u64
+priv const TG_SIZE_14: u64 = 0x58u64
+
+// `Locinfo` `_Yarn` field offsets (each `_Yarn` is `{ ptr: *mut T, nul: T }`).
+priv const LOCINFO_OFF_DAYS: u64 = 0x08u64
+priv const LOCINFO_OFF_MONTHS: u64 = 0x18u64
+priv const LOCINFO_OFF_WDAYS: u64 = 0x28u64
+priv const LOCINFO_OFF_WMONTHS: u64 = 0x38u64
+
+// Standard `struct tm` offsets (`i32` fields).
+priv const TM_SEC: u64 = 0u64
+priv const TM_MIN: u64 = 4u64
+priv const TM_HOUR: u64 = 8u64
+priv const TM_MDAY: u64 = 12u64
+priv const TM_MON: u64 = 16u64
+priv const TM_YEAR: u64 = 20u64
+priv const TM_WDAY: u64 = 24u64
+priv const TM_YDAY: u64 = 28u64
+
+// Logical VC11+ vtable slot numbers (VC6..10 subtract 2).
+priv const TG_SLOT_ORDER: u64 = 3u64
+priv const TG_SLOT_TIME: u64 = 4u64
+priv const TG_SLOT_DATE: u64 = 5u64
+priv const TG_SLOT_WEEKDAY: u64 = 6u64
+priv const TG_SLOT_MONTH: u64 = 7u64
+priv const TG_SLOT_YEAR: u64 = 8u64
+priv const TG_SLOT_FIELD: u64 = 9u64
+
+// ---------------------------------------------------------------------------
+// `time_base`
+// ---------------------------------------------------------------------------
+
+pub fn tb_ctor(state: MsvcpFacetsState, ver: u8, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        if ver < 110u8 {
+            wr_u64(this_va + 8u64, refs)
+        } else {
+            // Preserve upper 4 pad bytes in VC11+.
+            wr_u32(this_va + 8u64, low_u32(refs))
+        }
+        wr_u64(this_va, vtable_tb(state, ver))
+    }
+    this_va
+}
+
+pub fn tb_dtor(state: MsvcpFacetsState, ver: u8, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let parent = if ver < 110u8 {
+        state.slab.vt_facet100
+    } else if ver < 140u8 {
+        state.slab.vt_facet110
+    } else {
+        state.slab.vt_facet140
+    }
+    wr_u64(this_va, parent)
+}
+
+// ---------------------------------------------------------------------------
+// `time_get` initialization, teardown, and `_Getcat`
+// ---------------------------------------------------------------------------
+
+priv fn tg_vindex(ver: u8, slot: u64) -> u64 {
+    if ver <= 100u8 { slot - 2u64 } else { slot }
+}
+
+priv fn tg_vt_len(ver: u8) -> u64 {
+    if ver <= 90u8 {
+        7u64
+    } else if ver == 100u8 {
+        8u64
+    } else {
+        10u64
+    }
+}
+
+priv fn tg_tidy(mut state: MsvcpFacetsState, ver: u8, this_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return }
+    let d = rd_u64(this_va + TG_OFF_DAYS)
+    wr_u64(this_va + TG_OFF_DAYS, 0u64)
+    free_guest(mut state, d)
+    let m = rd_u64(this_va + TG_OFF_MONTHS)
+    wr_u64(this_va + TG_OFF_MONTHS, 0u64)
+    free_guest(mut state, m)
+    if ver >= 110u8 {
+        let a = rd_u64(this_va + TG_OFF_AMPM)
+        wr_u64(this_va + TG_OFF_AMPM, 0u64)
+        free_guest(mut state, a)
+    }
+}
+
+pub fn tg_dtor(mut state: MsvcpFacetsState, ver: u8, this_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return }
+    tg_tidy(mut state, ver, this_va)
+    if ver <= 100u8 {
+        facet_dtor_early(state, this_va)
+    } else {
+        facet_dtor_modern(state, this_va)
+    }
+}
+
+priv fn read_yarn_nonempty_a(info_va: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return 0u64 }
+    let p = rd_u64(info_va + off)
+    if p != 0u64 && rd_u8(p) != 0u8 { p } else { 0u64 }
+}
+
+priv fn read_yarn_nonempty_w(info_va: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return 0u64 }
+    let p = rd_u64(info_va + off)
+    if p != 0u64 && rd_u16(p) != 0u16 { p } else { 0u64 }
+}
+
+priv fn dup_narrow_as_kind(
+    mut state: MsvcpFacetsState,
+    src_va: u64,
+    kind: u8,
+    cp: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if src_va == 0u64 { return 0u64 }
+    if kind == KIND_CHAR {
+        return strdup_guest(mut state, src_va)
+    }
+    let bytes = read_cstr(src_va, DEFAULT_MAX_STR_LEN)
+    let .Some(units) = MsvcpFacetsHost.decode_cp(cp, bytes.view_of()) else {
+        return 0u64
+    }
+    wcsdup_slice(mut state, units.view_of())
+}
+
+priv fn tg_borrowed_names(state: MsvcpFacetsState, info_va: u64, wide: bool, months: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if wide {
+        let yarn = read_yarn_nonempty_w(info_va, if months { LOCINFO_OFF_WMONTHS } else { LOCINFO_OFF_WDAYS })
+        if yarn != 0u64 { return yarn }
+        let host = if months { MsvcpFacetsHost.get_months(true) } else { MsvcpFacetsHost.get_days(true) }
+        if host != 0u64 && rd_u16(host) != 0u16 { return host }
+        return if months { state.slab.c_months_w } else { state.slab.c_days_w }
+    }
+    let yarn = read_yarn_nonempty_a(info_va, if months { LOCINFO_OFF_MONTHS } else { LOCINFO_OFF_DAYS })
+    if yarn != 0u64 { return yarn }
+    let host = if months { MsvcpFacetsHost.get_months(false) } else { MsvcpFacetsHost.get_days(false) }
+    if host != 0u64 && rd_u8(host) != 0u8 { return host }
+    if months { state.slab.c_months_a } else { state.slab.c_days_a }
+}
+
+priv fn tg_values14(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    info_va: u64,
+    kind: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return false }
+    write_cvtvec14(this_va + TG_OFF_CVT14)
+    let cp = rd_u32(this_va + TG_OFF_CVT14)
+    let days: u64 = 0u64
+    let months: u64 = 0u64
+    if kind == KIND_WIDE {
+        days = wcsdup_guest(mut state, tg_borrowed_names(state, info_va, true, false))
+        months = wcsdup_guest(mut state, tg_borrowed_names(state, info_va, true, true))
+    } else {
+        days = dup_narrow_as_kind(mut state, tg_borrowed_names(state, info_va, false, false), kind, cp)
+        months = dup_narrow_as_kind(mut state, tg_borrowed_names(state, info_va, false, true), kind, cp)
+    }
+    let ampm = if kind == KIND_CHAR {
+        strdup_guest(mut state, state.slab.c_ampm_a)
+    } else {
+        wcsdup_guest(mut state, state.slab.c_ampm_w)
+    }
+    wr_u64(this_va + TG_OFF_DAYS, days)
+    wr_u64(this_va + TG_OFF_MONTHS, months)
+    wr_u64(this_va + TG_OFF_AMPM, ampm)
+    if days == 0u64 || months == 0u64 || ampm == 0u64 {
+        tg_tidy(mut state, 140u8, this_va)
+        return false
+    }
+    true
+}
+
+priv fn tg_init(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    info_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return false }
+    let order = MsvcpFacetsHost.get_dateorder() ?? 0
+    if ver <= 100u8 {
+        let cvt = read_cvtvec10()
+        let cp = (cvt >> 32u64).to_u32()
+        let days = dup_narrow_as_kind(mut state, tg_borrowed_names(state, 0u64, false, false), kind, cp)
+        let months = dup_narrow_as_kind(mut state, tg_borrowed_names(state, 0u64, false, true), kind, cp)
+        wr_u64(this_va + TG_OFF_DAYS, days)
+        wr_u64(this_va + TG_OFF_MONTHS, months)
+        wr_i32(this_va + TG_OFF_ORDER10, order)
+        wr_u64(this_va + TG_OFF_CVT10, cvt)
+        if days == 0u64 || months == 0u64 {
+            tg_tidy(mut state, ver, this_va)
+            return false
+        }
+        return true
+    }
+    if !tg_values14(mut state, this_va, info_va, kind) { return false }
+    wr_i32(this_va + TG_OFF_ORDER14, order)
+    true
+}
+
+priv fn tg_construct(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    info_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    if ver <= 100u8 {
+        facet_ctor_early(state, this_va, refs)
+    } else {
+        facet_ctor_modern(state, this_va, refs)
+    }
+    wr_u64(this_va, vtable_tg(state, ver, kind))
+    if !tg_init(mut state, ver, kind, this_va, info_va) {
+        if ver <= 100u8 {
+            facet_dtor_early(state, this_va)
+        } else {
+            facet_dtor_modern(state, this_va)
+        }
+        return 0u64
+    }
+    this_va
+}
+
+priv fn tg_named(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    name_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 || name_va == 0u64 { return 0u64 }
+    if !validate_locale_cstr(name_va) {
+        record_bad_locale_name(mut state, ver)
+        return 0u64
+    }
+    tg_construct(mut state, ver, kind, this_va, 0u64, refs)
+}
+
+/// Public `_Getcat` helper for `time_get<T>` across VC6..VC14.
+pub fn time_get_getcat(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if out_va != 0u64 && rd_u64(out_va) == 0u64 {
+        let sz = if ver <= 100u8 { TG_SIZE_10 } else { TG_SIZE_14 }
+        let obj = alloc_guest(mut state, sz, true)
+        if obj != 0u64 {
+            let r = if loc_va == 0u64 {
+                tg_construct(mut state, ver, kind, obj, 0u64, 0u64)
+            } else {
+                let name_va = locimp_name_va(ver, loc_va, state.slab.c_name_a)
+                tg_named(mut state, ver, kind, obj, name_va, 0u64)
+            }
+            if r == 0u64 {
+                free_guest(mut state, obj)
+            } else {
+                wr_u64(out_va, obj)
+            }
+        }
+    }
+    CAT_TIME
+}
+
+priv fn tg_do_date_order(ver: u8, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0 }
+    rd_i32(this_va + (if ver <= 100u8 { TG_OFF_ORDER10 } else { TG_OFF_ORDER14 }))
+}
+
+priv fn tg_date_order(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let slot = tg_vindex(ver, TG_SLOT_ORDER)
+    let fn_va = vtable_slot(this_va, slot)
+    if fn_va == 0u64 { return tg_do_date_order(ver, this_va) }
+    // Fast-path when pointing at our own `do_date_order` slot code.
+    let .Some(r) = invoke_virtual(mut state, fn_va, [this_va, 0, 0, 0, 0, 0, 0, 0, 0]) else {
+        return tg_do_date_order(ver, this_va)
+    }
+    low_i32(r)
+}
+
+// ---------------------------------------------------------------------------
+// `_Getint` / `_Getint_v2` and `TimeParser`
+// ---------------------------------------------------------------------------
+
+priv fn tg_iter_peek(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    mut cur: InputIter,
+    mut end: InputIter,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if input_iter_peek(mut state, mut end, ver, kind).is_some() {
+        return .None
+    }
+    input_iter_peek(mut state, mut cur, ver, kind)
+}
+
+priv fn sat_mul10_add(acc: i64, d: i64) -> i64 {
+    let cap: i64 = (std.i64.MAX - d) / 10
+    if acc > cap { std.i64.MAX } else { acc * 10 + d }
+}
+
+priv fn tg_getint_narrow(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    facet_va: u64,
+    ch: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ver <= 100u8 { return ch }
+    ctype_narrow_ch(mut state, ver, kind, facet_va, ch, 0u8).to_u16()
+}
+
+priv fn tg_getint(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    mut first: InputIter,
+    mut end: InputIter,
+    lo: i32,
+    hi: i32,
+    facet_va: u64,
+) -> (Option<(i32, u64)>, i32) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let digits: u64 = 0u64
+    let limit: u64 = std.u64.MAX
+    if ver >= 140u8 && hi >= 0 && hi <= 9999 {
+        let max_d: u64 = if hi <= 9 {
+            1u64
+        } else if hi <= 99 {
+            2u64
+        } else if hi <= 999 {
+            3u64
+        } else {
+            4u64
+        }
+        while digits < max_d {
+            let .Some(ch) = tg_iter_peek(mut state, ver, kind, mut first, mut end) else { break }
+            if !ctype_is_ch(mut state, ver, kind, facet_va, CT_SPACE, ch) { break }
+            input_iter_advance(mut state, mut first, ver, kind)
+            digits += 1u64
+        }
+        limit = max_d
+    }
+    let sign: u16 = 0u16
+    if digits < limit {
+        if tg_iter_peek(mut state, ver, kind, mut first, mut end) is .Some(ch) {
+            sign = tg_getint_narrow(mut state, ver, kind, facet_va, ch)
+        }
+    }
+    if sign == c16('-') || sign == c16('+') {
+        input_iter_advance(mut state, mut first, ver, kind)
+    }
+    let val: i64 = 0
+    while digits < limit {
+        let .Some(raw_ch) = tg_iter_peek(mut state, ver, kind, mut first, mut end) else { break }
+        let ch = tg_getint_narrow(mut state, ver, kind, facet_va, raw_ch)
+        if ch < c16('0') || ch > c16('9') { break }
+        let d = (ch - c16('0')).to_i64()
+        val = sat_mul10_add(val, d)
+        digits += 1u64
+        input_iter_advance(mut state, mut first, ver, kind)
+    }
+    if sign == c16('-') {
+        val = -val
+    }
+    let st: i32 = if tg_iter_peek(mut state, ver, kind, mut first, mut end).is_none() { IO_EOFBIT } else { 0 }
+    if digits != 0u64 && val >= lo.to_i64() && val <= hi.to_i64() {
+        (.Some((val.to_i32(), digits)), st)
+    } else {
+        (.None, st | IO_FAILBIT)
+    }
+}
+
+priv fn tg_getint_ref(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    first_va: u64,
+    last_va: u64,
+    lo: i32,
+    hi: i32,
+    dst_va: u64,
+    facet_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if first_va == 0u64 || last_va == 0u64 || dst_va == 0u64 || (ver >= 110u8 && facet_va == 0u64) {
+        return IO_FAILBIT
+    }
+    if first_va == last_va { return IO_EOFBIT | IO_FAILBIT }
+    let cur = input_iter_load(first_va, kind, false)
+    let end = input_iter_load(last_va, kind, false)
+    let end_is_stream = end.buffer != 0u64 && ver >= 110u8
+    let (val_opt, st) = tg_getint(mut state, ver, kind, mut cur, mut end, lo, hi, facet_va)
+    input_iter_store(first_va, cur, false)
+    if end_is_stream {
+        input_iter_store(last_va, end, false)
+    }
+    if val_opt is .Some((n, _)) {
+        wr_i32(dst_va, n)
+    }
+    st
+}
+
+priv struct TimeParser {
+    pub ver: u8
+    pub kind: u8
+    pub this_va: u64
+    pub current: InputIter
+    pub end: InputIter
+    pub ios_va: u64
+    pub state_va: u64
+    pub tm_va: u64
+    pub imp: u64
+    pub ctype_va: u64
+    pub ctype_loaded: bool
+}
+
+priv fn tp_mark(p: TimeParser, mask: i32) needs { port_guest_mem.GuestMemSys } {
+    wr_i32(p.state_va, rd_i32(p.state_va) | mask)
+}
+
+priv fn tp_failed(p: TimeParser) -> bool needs { port_guest_mem.GuestMemSys } {
+    (rd_i32(p.state_va) & (IO_FAILBIT | IO_BADBIT)) != 0
+}
+
+priv fn tp_peek(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    tg_iter_peek(mut state, p.ver, p.kind, mut p.current, mut p.end)
+}
+
+priv fn tp_advance(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    input_iter_advance(mut state, mut p.current, p.ver, p.kind)
+}
+
+priv fn tp_eof(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if tp_peek(mut state, mut p).is_none() {
+        tp_mark(p, IO_EOFBIT)
+    }
+}
+
+priv fn tp_ctype(
+    state: MsvcpFacetsState,
+    mut p: TimeParser,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if !p.ctype_loaded {
+        p.ctype_va = loc_ctype_facet(state, p.ver, p.imp, p.kind)
+        p.ctype_loaded = true
+    }
+    p.ctype_va
+}
+
+priv fn tp_is(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    mask: u16,
+    ch: u16,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let ct = tp_ctype(state, mut p)
+    ctype_is_ch(mut state, p.ver, p.kind, ct, mask, ch)
+}
+
+priv fn tp_lower(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    ch: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let ct = tp_ctype(state, mut p)
+    ctype_tolower_ch(mut state, p.ver, p.kind, ct, ch)
+}
+
+priv fn tp_narrow(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    ch: u16,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let ct = tp_ctype(state, mut p)
+    ctype_narrow_ch(mut state, p.ver, p.kind, ct, ch, 0u8)
+}
+
+priv fn tp_skip_ws(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    while true {
+        let .Some(ch) = tp_peek(mut state, mut p) else { break }
+        if !tp_is(mut state, mut p, CT_SPACE, ch) { break }
+        tp_advance(mut state, mut p)
+    }
+}
+
+priv fn tp_literal(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    expected: u16,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if tp_peek(mut state, mut p) == .Some(expected) {
+        tp_advance(mut state, mut p)
+    } else {
+        tp_mark(p, IO_FAILBIT)
+    }
+}
+
+priv fn tp_number_w(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    lo: i32,
+    hi: i32,
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let ct: u64 = if p.ver <= 100u8 { 0u64 } else { tp_ctype(state, mut p) }
+    let (res, st) = tg_getint(mut state, p.ver, p.kind, mut p.current, mut p.end, lo, hi, ct)
+    tp_mark(p, st)
+    res
+}
+
+priv fn tp_number(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    lo: i32,
+    hi: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if tp_number_w(mut state, mut p, lo, hi) is .Some((n, _)) { .Some(n) } else { .None }
+}
+
+priv fn tp_numeric(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    tm_off: u64,
+    lo: i32,
+    hi: i32,
+    adj: i32,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if tp_number(mut state, mut p, lo, hi) is .Some(n) {
+        wr_i32(p.tm_va + tm_off, wrap_add_i32(n, adj))
+    }
+}
+
+priv fn tp_match_name(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    src_off: u64,
+    max_count: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let tbl_va = rd_u64(p.this_va + src_off)
+    if tbl_va == 0u64 { return .None }
+    let units: Vec<u16> = if p.kind == KIND_CHAR {
+        let bs = read_cstr(tbl_va, DEFAULT_MAX_STR_LEN)
+        let u: Vec<u16> = Vec.with_capacity(bs.len())
+        for i in 0u64..bs.len() { u.push(bs[i].to_u16()) }
+        move u
+    } else {
+        read_wstr(tbl_va, DEFAULT_MAX_STR_LEN)
+    }
+    let starts: Vec<u64> = Vec.with_capacity(max_count)
+    let lens: Vec<u64> = Vec.with_capacity(max_count)
+    let ids: Vec<u64> = Vec.with_capacity(max_count)
+    let alive: Vec<bool> = Vec.with_capacity(max_count)
+    let ulen = units.len()
+    let seg_start: u64 = 0u64
+    let seg_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= ulen {
+        let is_sep = i == ulen || units[i] == c16(':')
+        if is_sep {
+            if seg_idx >= 1u64 {
+                let entry_idx = seg_idx - 1u64
+                if entry_idx >= max_count { break }
+                let slen = i - seg_start
+                if slen > 0u64 {
+                    starts.push(seg_start)
+                    lens.push(slen)
+                    ids.push(entry_idx)
+                    alive.push(true)
+                }
+            }
+            seg_idx += 1u64
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let matched: Option<u64> = .None
+    let pos: u64 = 0u64
+    let nc = starts.len()
+    while true {
+        let .Some(ch) = tp_peek(mut state, mut p) else { break }
+        let folded = tp_lower(mut state, mut p, ch)
+        let any_alive = false
+        for ci in 0u64..nc {
+            if !alive[ci] { continue }
+            if pos < lens[ci] {
+                let tc = tp_lower(mut state, mut p, units[starts[ci] + pos])
+                if tc == folded {
+                    any_alive = true
+                } else {
+                    alive[ci] = false
+                }
+            } else {
+                alive[ci] = false
+            }
+        }
+        if !any_alive { break }
+        tp_advance(mut state, mut p)
+        pos += 1u64
+        let found: Option<u64> = .None
+        let all_exact = true
+        for ci in 0u64..nc {
+            if !alive[ci] { continue }
+            if lens[ci] == pos {
+                if found.is_none() { found = .Some(ids[ci] / 2u64) }
+            } else {
+                all_exact = false
+            }
+        }
+        matched = found
+        if all_exact { break }
+    }
+    matched
+}
+
+priv fn tp_year(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if p.ver >= 140u8 {
+        if tp_number_w(mut state, mut p, 0, 9999) is .Some((n, digits)) {
+            let yr = if digits > 2u64 {
+                n - 1900
+            } else if n < 69 {
+                n + 100
+            } else {
+                n
+            }
+            wr_i32(p.tm_va + TM_YEAR, yr)
+        }
+        return
+    }
+    if tp_number(mut state, mut p, 0, 2035) is .Some(n) {
+        if n >= 0 && n <= 135 {
+            wr_i32(p.tm_va + TM_YEAR, n)
+        } else if n >= 1900 && n <= 2035 {
+            wr_i32(p.tm_va + TM_YEAR, n - 1900)
+        } else {
+            tp_mark(p, IO_FAILBIT)
+        }
+    }
+}
+
+priv fn tp_time(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    tp_numeric(mut state, mut p, TM_HOUR, 0, 23, 0)
+    if tp_failed(p) { return }
+    let .Some(c1) = tp_peek(mut state, mut p) else {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    if tp_narrow(mut state, mut p, c1) != ':' {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    tp_advance(mut state, mut p)
+    tp_numeric(mut state, mut p, TM_MIN, 0, 59, 0)
+    if tp_failed(p) { return }
+    let .Some(c2) = tp_peek(mut state, mut p) else {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    if tp_narrow(mut state, mut p, c2) != ':' {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    tp_advance(mut state, mut p)
+    tp_numeric(mut state, mut p, TM_SEC, 0, if p.ver >= 140u8 { 60 } else { 59 }, 0)
+}
+
+priv fn tp_meridiem(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if p.ver >= 110u8 {
+        match tp_match_name(mut state, mut p, TG_OFF_AMPM, 4u64) {
+            .Some(0u64) => {}
+            .Some(1u64) => {
+                let h = rd_i32(p.tm_va + TM_HOUR)
+                wr_i32(p.tm_va + TM_HOUR, wrap_add_i32(h, 12))
+            }
+            _ => tp_mark(p, IO_FAILBIT)
+        }
+        return
+    }
+    let .Some(c1) = tp_peek(mut state, mut p) else {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    let l1 = tp_lower(mut state, mut p, c1)
+    let pm = l1 == c16('p')
+    if !pm && l1 != c16('a') {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    tp_advance(mut state, mut p)
+    let .Some(c2) = tp_peek(mut state, mut p) else {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    if tp_lower(mut state, mut p, c2) != c16('m') {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    tp_advance(mut state, mut p)
+    let h = rd_i32(p.tm_va + TM_HOUR)
+    let rem = ((h % 12) + 12) % 12
+    wr_i32(p.tm_va + TM_HOUR, rem + (if pm { 12 } else { 0 }))
+}
+
+priv fn tp_date(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let order = tg_date_order(mut state, p.ver, p.this_va)
+    let modern = p.ver >= 140u8
+    let f0: u8 = 'm'
+    let f1: u8 = 'd'
+    let f2: u8 = 'y'
+    if order == 0 || order == 2 {
+        f0 = 'm'
+        f1 = 'd'
+        f2 = 'y'
+    } else if order == 1 {
+        f0 = 'd'
+        f1 = 'm'
+        f2 = 'y'
+    } else if order == 3 {
+        f0 = 'y'
+        f1 = 'm'
+        f2 = 'd'
+    } else if order == 4 {
+        f0 = 'y'
+        f1 = 'd'
+        f2 = 'm'
+    } else {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    for i in 0u64..3u64 {
+        if i != 0u64 {
+            tp_skip_ws(mut state, mut p)
+            if tp_peek(mut state, mut p) is .Some(sc) {
+                let nb = tp_narrow(mut state, mut p, sc)
+                if nb == '/' || nb == ':' || (nb == ',' && modern) {
+                    tp_advance(mut state, mut p)
+                }
+            }
+            tp_skip_ws(mut state, mut p)
+        }
+        let .Some(ch) = tp_peek(mut state, mut p) else {
+            tp_mark(p, IO_FAILBIT)
+            break
+        }
+        let cur_f = if i == 0u64 { f0 } else if i == 1u64 { f1 } else { f2 }
+        let is_num = (!modern && cur_f != 'm') || tp_is(mut state, mut p, CT_DIGIT, ch)
+        if modern && !is_num {
+            if i == 0u64 {
+                f0 = 'm'
+                f1 = 'd'
+                f2 = 'y'
+                cur_f = 'm'
+            } else if i == 1u64 && f0 == 'y' && f1 == 'd' && f2 == 'm' {
+                f0 = 'y'
+                f1 = 'm'
+                f2 = 'd'
+                cur_f = 'm'
+            } else if cur_f != 'm' {
+                tp_mark(p, IO_FAILBIT)
+                break
+            }
+        }
+        if cur_f == 'd' {
+            tp_numeric(mut state, mut p, TM_MDAY, 1, 31, 0)
+        } else if cur_f == 'm' {
+            if is_num {
+                tp_numeric(mut state, mut p, TM_MON, 1, 12, -1)
+            } else {
+                tp_dispatch(mut state, mut p, TG_SLOT_MONTH, 0u8, 0u8)
+            }
+        } else {
+            tp_dispatch(mut state, mut p, TG_SLOT_YEAR, 0u8, 0u8)
+        }
+        if tp_failed(p) { break }
+    }
+}
+
+priv fn tp_template_str(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    s: str,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let raw = std.bytes.of_str(s)
+    tp_template(mut state, mut p, raw.view_of())
+}
+
+priv fn tp_template(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    fmt: [u8],
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let modern = p.ver >= 140u8
+    let i: u64 = 0u64
+    let n = fmt.len()
+    while i < n {
+        if tp_failed(p) { break }
+        let code = fmt[i]
+        i += 1u64
+        if !modern && code == ' ' {
+            tp_skip_ws(mut state, mut p)
+            continue
+        }
+        let .Some(inp) = tp_peek(mut state, mut p) else {
+            tp_mark(p, IO_FAILBIT)
+            break
+        }
+        if code == '%' {
+            if i >= n {
+                tp_mark(p, IO_FAILBIT)
+                break
+            }
+            let fld = fmt[i]
+            i += 1u64
+            tp_dispatch(mut state, mut p, TG_SLOT_FIELD, fld, 0u8)
+        } else if code == ' ' {
+            tp_skip_ws(mut state, mut p)
+        } else if modern {
+            if tp_narrow(mut state, mut p, inp) == code {
+                tp_advance(mut state, mut p)
+            } else {
+                tp_mark(p, IO_FAILBIT)
+            }
+        } else {
+            tp_literal(mut state, mut p, code.to_u16())
+        }
+    }
+    tp_eof(mut state, mut p)
+}
+
+priv fn tp_field(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    fmt: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let modern = p.ver >= 140u8
+    if modern {
+        wr_i32(p.state_va, 0)
+    }
+    match fmt {
+        'a' => tp_dispatch(mut state, mut p, TG_SLOT_WEEKDAY, 0u8, 0u8)
+        'A' => tp_dispatch(mut state, mut p, TG_SLOT_WEEKDAY, 0u8, 0u8)
+        'b' => tp_dispatch(mut state, mut p, TG_SLOT_MONTH, 0u8, 0u8)
+        'B' => tp_dispatch(mut state, mut p, TG_SLOT_MONTH, 0u8, 0u8)
+        'h' => tp_dispatch(mut state, mut p, TG_SLOT_MONTH, 0u8, 0u8)
+        'c' => tp_template_str(mut state, mut p, "%b %d %H : %M : %S %Y")
+        'C' => {
+            if tp_number(mut state, mut p, 0, 99) is .Some(n) {
+                wr_i32(p.tm_va + TM_YEAR, n * 100 - 1900)
+            }
+        }
+        'd' => tp_numeric(mut state, mut p, TM_MDAY, 1, 31, 0)
+        'e' => {
+            if !modern { tp_skip_ws(mut state, mut p) }
+            tp_numeric(mut state, mut p, TM_MDAY, 1, 31, 0)
+        }
+        'D' => tp_template_str(mut state, mut p, "%m / %d / %y")
+        'F' => tp_template_str(mut state, mut p, "%Y-%m-%d")
+        'H' => tp_numeric(mut state, mut p, TM_HOUR, 0, 23, 0)
+        'I' => {
+            if tp_number(mut state, mut p, 1, 12) is .Some(n) {
+                wr_i32(p.tm_va + TM_HOUR, n % 12)
+            }
+        }
+        'j' => tp_numeric(mut state, mut p, TM_YDAY, 1, 366, 0)
+        'm' => tp_numeric(mut state, mut p, TM_MON, 1, 12, -1)
+        'M' => tp_numeric(mut state, mut p, TM_MIN, 0, 59, 0)
+        'n' => {
+            if modern { tp_template_str(mut state, mut p, " ") } else { tp_skip_ws(mut state, mut p) }
+        }
+        't' => {
+            if modern { tp_template_str(mut state, mut p, " ") } else { tp_skip_ws(mut state, mut p) }
+        }
+        'p' => tp_meridiem(mut state, mut p)
+        'r' => tp_template_str(mut state, mut p, "%I : %M : %S %p")
+        'R' => tp_template_str(mut state, mut p, "%H : %M")
+        'S' => tp_numeric(mut state, mut p, TM_SEC, 0, if modern { 60 } else { 59 }, 0)
+        'T' => tp_template_str(mut state, mut p, "%H : %M : %S")
+        'X' => tp_template_str(mut state, mut p, "%H : %M : %S")
+        'u' => {
+            if tp_number(mut state, mut p, 1, 7) is .Some(n) {
+                wr_i32(p.tm_va + TM_WDAY, n % 7)
+            }
+        }
+        'U' => {
+            if modern { tp_numeric(mut state, mut p, TM_YDAY, 0, 53, 0) } else { tp_mark(p, IO_FAILBIT) }
+        }
+        'W' => {
+            if modern { tp_numeric(mut state, mut p, TM_YDAY, 0, 53, 0) } else { tp_mark(p, IO_FAILBIT) }
+        }
+        'w' => tp_numeric(mut state, mut p, TM_WDAY, 0, 6, 0)
+        'x' => {
+            if modern { tp_template_str(mut state, mut p, "%d / %m / %y") } else { tp_dispatch(mut state, mut p, TG_SLOT_DATE, 0u8, 0u8) }
+        }
+        'y' => {
+            if tp_number(mut state, mut p, 0, 99) is .Some(n) {
+                wr_i32(p.tm_va + TM_YEAR, if n < 69 { n + 100 } else { n })
+            }
+        }
+        'Y' => {
+            if modern { tp_numeric(mut state, mut p, TM_YEAR, 0, 9999, -1900) } else { tp_dispatch(mut state, mut p, TG_SLOT_YEAR, 0u8, 0u8) }
+        }
+        '%' => tp_literal(mut state, mut p, c16('%'))
+        _ => tp_mark(p, IO_FAILBIT)
+    }
+}
+
+priv fn tp_sequence(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    units: [u16],
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let modern = p.ver >= 140u8
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        if tp_failed(p) || (modern && rd_i32(p.state_va) != 0) { break }
+        let ch = units[i]
+        i += 1u64
+        if !modern && tp_is(mut state, mut p, CT_SPACE, ch) {
+            tp_skip_ws(mut state, mut p)
+            continue
+        }
+        let .Some(inp) = tp_peek(mut state, mut p) else {
+            tp_mark(p, IO_FAILBIT | IO_EOFBIT)
+            break
+        }
+        let percent = if modern { tp_narrow(mut state, mut p, ch) == '%' } else { ch == c16('%') }
+        if !percent {
+            if !modern {
+                tp_literal(mut state, mut p, ch)
+            } else if tp_is(mut state, mut p, CT_SPACE, ch) {
+                tp_skip_ws(mut state, mut p)
+            } else if tp_lower(mut state, mut p, inp) == tp_lower(mut state, mut p, ch) {
+                tp_advance(mut state, mut p)
+            } else {
+                tp_mark(p, IO_FAILBIT)
+            }
+            continue
+        }
+        if i >= n {
+            if modern { tp_mark(p, IO_FAILBIT) } else { tp_literal(mut state, mut p, ch) }
+            break
+        }
+        let code = units[i]
+        i += 1u64
+        if !modern && code == c16('%') {
+            tp_literal(mut state, mut p, code)
+            continue
+        }
+        let fld = tp_narrow(mut state, mut p, code)
+        let modifier: u8 = 0u8
+        let is_mod = fld == 'E' || fld == 'O' || (modern && (fld == 'Q' || fld == '#'))
+        if is_mod {
+            modifier = fld
+            if i >= n {
+                tp_mark(p, IO_FAILBIT)
+                break
+            }
+            let code2 = units[i]
+            i += 1u64
+            fld = tp_narrow(mut state, mut p, code2)
+        }
+        tp_dispatch(mut state, mut p, TG_SLOT_FIELD, fld, modifier)
+    }
+    if !modern {
+        tp_eof(mut state, mut p)
+    }
+}
+
+priv fn tp_format_range(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    start_va: u64,
+    end_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if p.ver >= 140u8 { wr_i32(p.state_va, 0) }
+    let w: u64 = if p.kind == KIND_CHAR { 1u64 } else { 2u64 }
+    if end_va < start_va {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    let bytes = end_va - start_va
+    if bytes > DEFAULT_MAX_STR_LEN * w || (bytes % w) != 0u64 || (start_va == 0u64 && bytes != 0u64) {
+        tp_mark(p, IO_FAILBIT)
+        return
+    }
+    let count = bytes / w
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let u = if w == 1u64 { rd_u8(start_va + i).to_u16() } else { rd_u16(start_va + i * 2u64) }
+        units.push(u)
+    }
+    tp_sequence(mut state, mut p, units.view_of())
+}
+
+priv fn tp_native(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    slot: u64,
+    fmt: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if slot == TG_SLOT_TIME {
+        tp_time(mut state, mut p)
+    } else if slot == TG_SLOT_DATE {
+        tp_date(mut state, mut p)
+    } else if slot == TG_SLOT_WEEKDAY || slot == TG_SLOT_MONTH {
+        let is_mon = slot == TG_SLOT_MONTH
+        if tp_match_name(mut state, mut p, if is_mon { TG_OFF_MONTHS } else { TG_OFF_DAYS }, if is_mon { 24u64 } else { 14u64 }) is .Some(idx) {
+            wr_i32(p.tm_va + (if is_mon { TM_MON } else { TM_WDAY }), idx.to_i32())
+        } else {
+            tp_mark(p, IO_FAILBIT)
+        }
+        return
+    } else if slot == TG_SLOT_YEAR {
+        tp_year(mut state, mut p)
+    } else if slot == TG_SLOT_FIELD {
+        tp_field(mut state, mut p, fmt)
+    } else {
+        tp_mark(p, IO_FAILBIT)
+    }
+    tp_eof(mut state, mut p)
+}
+
+priv fn tp_dispatch(
+    mut state: MsvcpFacetsState,
+    mut p: TimeParser,
+    slot: u64,
+    fmt: u8,
+    modifier: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let idx = tg_vindex(p.ver, slot)
+    if idx >= tg_vt_len(p.ver) {
+        tp_mark(p, IO_FAILBIT | IO_BADBIT)
+        return
+    }
+    let expected_vt = vtable_tg(state, p.ver, p.kind)
+    let expected = if expected_vt != 0u64 { rd_u64(expected_vt + idx * 8u64) } else { 0u64 }
+    let fn_va = vtable_slot(p.this_va, idx)
+    if fn_va == expected && expected != 0u64 {
+        tp_native(mut state, mut p, slot, fmt)
+        return
+    }
+    if fn_va == 0u64 {
+        tp_mark(p, IO_FAILBIT | IO_BADBIT)
+        return
+    }
+    let .Some((tmp, saved)) = scratch_push(mut state, 48u64) else {
+        tp_mark(p, IO_FAILBIT | IO_BADBIT)
+        return
+    }
+    let res_va = tmp
+    let f_va = tmp + 16u64
+    let l_va = tmp + 32u64
+    input_iter_store(res_va, p.current, false)
+    input_iter_store(f_va, p.current, false)
+    input_iter_store(l_va, p.end, false)
+    let ret = invoke_virtual(
+        mut state,
+        fn_va,
+        [p.this_va, res_va, f_va, l_va, p.ios_va, p.state_va, p.tm_va, fmt.to_u64(), modifier.to_u64()],
+    )
+    if ret == .Some(res_va) {
+        p.current = input_iter_load(res_va, p.kind, false)
+    } else {
+        tp_mark(p, IO_FAILBIT | IO_BADBIT)
+    }
+    scratch_pop(mut state, saved)
+}
+
+priv fn tg_run_parser(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    out_va: u64,
+    first_va: u64,
+    last_va: u64,
+    ios_va: u64,
+    state_va: u64,
+    tm_va: u64,
+    run_kind: u8,
+    slot: u64,
+    arg7: u64,
+    arg8: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    // run_kind: 0=dispatch(slot,0,0), 1=native(slot,0), 2=dispatch(FIELD,fmt,mod),
+    //           3=native(FIELD,fmt), 4=getfmt(cstr), 5=get_fmt(start,end)
+    let cur = input_iter_load(first_va, kind, false)
+    if out_va == 0u64 || this_va == 0u64 || first_va == 0u64 || last_va == 0u64 || state_va == 0u64 || tm_va == 0u64 {
+        if state_va != 0u64 {
+            wr_i32(state_va, rd_i32(state_va) | IO_FAILBIT)
+        }
+        if out_va != 0u64 {
+            input_iter_store(out_va, cur, false)
+        }
+        return out_va
+    }
+    let imp = ios_hold_locimp(mut state, ver, ios_va)
+    let p = TimeParser {
+        ver
+        kind
+        this_va
+        current: cur
+        end: input_iter_load(last_va, kind, false)
+        ios_va
+        state_va
+        tm_va
+        imp
+        ctype_va: 0u64
+        ctype_loaded: false
+    }
+    if run_kind == 0u8 {
+        tp_dispatch(mut state, mut p, slot, 0u8, 0u8)
+    } else if run_kind == 1u8 {
+        tp_native(mut state, mut p, slot, 0u8)
+    } else if run_kind == 2u8 {
+        tp_dispatch(mut state, mut p, TG_SLOT_FIELD, low_u8(arg7), low_u8(arg8))
+    } else if run_kind == 3u8 {
+        tp_native(mut state, mut p, TG_SLOT_FIELD, low_u8(arg7))
+    } else if run_kind == 4u8 {
+        if arg7 == 0u64 {
+            tp_mark(p, IO_FAILBIT)
+        } else {
+            let bs = read_cstr(arg7, DEFAULT_MAX_STR_LEN)
+            tp_template(mut state, mut p, bs.view_of())
+        }
+    } else {
+        tp_format_range(mut state, mut p, arg7, arg8)
+    }
+    release_locimp(mut state, ver, imp)
+    input_iter_store(out_va, p.current, false)
+    out_va
+}
+
+/// Dispatch all `time_base` and `time_get` opcodes (`180..=202`).
+pub fn dispatch_time_get(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    match op {
+        OP_TG_BASE_CTOR => res_rax(tb_ctor(state, ver, a.rcx, a.rdx))
+        OP_TG_BASE_INIT => {
+            let _ = tb_ctor(state, ver, a.rcx, 0u64)
+            res_rax(0u64)
+        }
+        OP_TG_BASE_DTOR => {
+            tb_dtor(state, ver, a.rcx)
+            res_rax(0u64)
+        }
+        OP_TG_CTOR => res_rax(tg_named(mut state, ver, kind, a.rcx, state.slab.c_name_a, 0u64))
+        OP_TG_CTOR_REFS => res_rax(tg_named(mut state, ver, kind, a.rcx, state.slab.c_name_a, a.rdx))
+        OP_TG_CTOR_LOCINFO => res_rax(tg_construct(mut state, ver, kind, a.rcx, a.rdx, a.r8))
+        OP_TG_CTOR_NAME => res_rax(tg_named(mut state, ver, kind, a.rcx, a.rdx, a.r8))
+        OP_TG_INIT => {
+            let _ = tg_init(mut state, ver, kind, a.rcx, a.rdx)
+            res_rax(0u64)
+        }
+        OP_TG_GETVALS_WIDE => {
+            let _ = tg_values14(mut state, a.rcx, a.r8, KIND_WIDE)
+            res_rax(0u64)
+        }
+        OP_TG_TIDY => {
+            tg_tidy(mut state, ver, a.rcx)
+            res_rax(0u64)
+        }
+        OP_TG_DTOR => {
+            tg_dtor(mut state, ver, a.rcx)
+            res_rax(0u64)
+        }
+        OP_TG_DATE_ORDER => res_i32(tg_date_order(mut state, ver, a.rcx))
+        OP_TG_DO_DATE_ORDER => res_i32(tg_do_date_order(ver, a.rcx))
+        OP_TG_GET_PART => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 0u8, aux.to_u64(), 0u64, 0u64))
+        OP_TG_DO_GET_PART => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 1u8, aux.to_u64(), 0u64, 0u64))
+        OP_TG_GET => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 2u8, TG_SLOT_FIELD, a.arg(7u64), a.arg(8u64)))
+        OP_TG_DO_GET => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 3u8, TG_SLOT_FIELD, a.arg(7u64), a.arg(8u64)))
+        OP_TG_GETFMT => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 4u8, TG_SLOT_FIELD, a.arg(7u64), 0u64))
+        OP_TG_GET_FMT => res_rax(tg_run_parser(mut state, ver, kind, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 5u8, TG_SLOT_FIELD, a.arg(7u64), a.arg(8u64)))
+        OP_TG_GETINT => {
+            if ver == 60u8 {
+                res_i32(tg_getint_ref(mut state, 60u8, kind, a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9), a.arg(4u64), 0u64))
+            } else if ver <= 100u8 {
+                res_i32(tg_getint_ref(mut state, ver, kind, a.rdx, a.r8, low_i32(a.r9), low_i32(a.arg(4u64)), a.arg(5u64), 0u64))
+            } else {
+                res_i32(tg_getint_ref(mut state, ver, kind, a.rdx, a.r8, low_i32(a.r9), low_i32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+            }
+        }
+        OP_TG_GETCAT => res_rax(time_get_getcat(mut state, ver, kind, a.rcx, a.rdx))
+        OP_TG_GETCAT80 => res_rax(time_get_getcat(mut state, 80u8, kind, a.rcx, 0u64))
+        _ => res_rax(CAT_TIME)
+    }
+}

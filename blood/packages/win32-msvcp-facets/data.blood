@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,math.c,msvcp90.h}.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// Copyright 2011 Alexandre Julliard.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{limits,money,num_get,num_put,time_get}.rs.
+
+/// Owned guest-memory `DataPtr` slab initialization (`numeric_limits` static
+/// constants, `moneypunct::intl` bytes, `num_get::_Src` alphabets, writable
+/// `locale::id` cells, all 107 facet/base vtables, C-locale `lconv` / `ctype` /
+/// day / month / AM-PM strings, and temporary scratch arena), plus `data_va`
+/// and `data_exports` lookup helpers.
+namespace win32_msvcp_facets
+
+/// Byte size of one `LimitsProps` record in the guest slab (9 `i32` + 13 `u8` + 3 pad = 52 B -> 64 B aligned).
+pub const LIMITS_RECORD_STRIDE: u64 = 64u64
+pub const LIMITS_TYPE_COUNT: u64 = 19u64
+pub const SCRATCH_BYTES: u64 = 4096u64
+
+pub const C_DAYS_TEXT: str = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"
+pub const C_MONTHS_TEXT: str = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"
+pub const C_AMPM_TEXT: str = ":AM:am:PM:pm"
+
+pub const HEX_SOURCE_TEXT: str = "0123456789ABCDEFabcdef-+XxPp"
+pub const INT_SOURCE_TEXT: str = "0123456789ABCDEFabcdef-+Xx"
+pub const DEC_SOURCE_TEXT: str = "0123456789-+Ee"
+
+// Indices inside `FacetsSlab.aux_id_vas`.
+pub const AUX_ID_NUMPUNCT_D: u64 = 0u64
+pub const AUX_ID_NUMPUNCT_W: u64 = 1u64
+pub const AUX_ID_NUMPUNCT_G: u64 = 2u64
+pub const AUX_ID_CTYPE_D: u64 = 3u64
+pub const AUX_ID_CTYPE_W: u64 = 4u64
+pub const AUX_ID_CTYPE_G: u64 = 5u64
+pub const AUX_ID_MP_D: u64 = 6u64
+pub const AUX_ID_MP_W: u64 = 7u64
+pub const AUX_ID_MP_G: u64 = 8u64
+pub const AUX_ID_MPI_D: u64 = 9u64
+pub const AUX_ID_MPI_W: u64 = 10u64
+pub const AUX_ID_MPI_G: u64 = 11u64
+
+priv fn slab_str_a(
+    mut heap: win32_rt_base.GuestHeap,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let raw = std.bytes.of_str(s)
+    let va = slab_alloc(mut heap, raw.len() + 1u64)?
+    wr_bytes(va, raw.view_of())
+    wr_u8(va + raw.len(), 0u8)
+    va
+}
+
+priv fn slab_str_w(
+    mut heap: win32_rt_base.GuestHeap,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let raw = std.bytes.of_str(s)
+    let va = slab_alloc(mut heap, (raw.len() + 1u64) * 2u64)?
+    for i in 0u64..raw.len() {
+        wr_u16(va + i * 2u64, raw[i].to_u16())
+    }
+    wr_u16(va + raw.len() * 2u64, 0u16)
+    va
+}
+
+priv fn write_limits_record(
+    base: u64,
+    idx: u64,
+    digits: i32,
+    digits10: i32,
+    min_exp: i32,
+    max_exp: i32,
+    min_exp10: i32,
+    max_exp10: i32,
+    radix: i32,
+    has_denorm: i32,
+    round_style: i32,
+    flags13: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let p = base + idx * LIMITS_RECORD_STRIDE
+    wr_i32(p + 0u64, digits)
+    wr_i32(p + 4u64, digits10)
+    wr_i32(p + 8u64, min_exp)
+    wr_i32(p + 12u64, max_exp)
+    wr_i32(p + 16u64, min_exp10)
+    wr_i32(p + 20u64, max_exp10)
+    wr_i32(p + 24u64, radix)
+    wr_i32(p + 28u64, has_denorm)
+    wr_i32(p + 32u64, round_style)
+    for b in 0u64..13u64 {
+        let bit = ((flags13 >> b.to_u32()) & 1u32).to_u8()
+        wr_u8(p + 36u64 + b, bit)
+    }
+}
+
+priv fn write_int_limits(
+    base: u64,
+    idx: u64,
+    digits: i32,
+    digits10: i32,
+    signed: bool,
+) needs {
+    port_guest_mem.GuestMemSys
+} {
+    // bits: 4=is_bounded, 5=is_exact, 7=is_integer, 8=is_modulo, 9=is_signed, 10=is_specialized
+    let f: u32 = (1u32 << 4u32) | (1u32 << 5u32) | (1u32 << 7u32) | (1u32 << 10u32)
+    if digits != 1i32 { f = f | (1u32 << 8u32) }
+    if signed { f = f | (1u32 << 9u32) }
+    write_limits_record(base, idx, digits, digits10, 0, 0, 0, 0, 2, 0, 0, f)
+}
+
+priv fn populate_limits_slab(base: u64) needs { port_guest_mem.GuestMemSys } {
+    // 0: BASE
+    write_limits_record(base, 0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0u32)
+    // 1: INTEGER
+    let int_f: u32 = (1u32 << 4u32) | (1u32 << 5u32) | (1u32 << 7u32) | (1u32 << 8u32) | (1u32 << 10u32)
+    write_limits_record(base, 1u64, 0, 0, 0, 0, 0, 0, 2, 0, 0, int_f)
+    // 2: FLOATING (all bits except 5=is_exact, 7=is_integer, 8=is_modulo)
+    let flt_f: u32 = 0x1E5Fu32
+    write_limits_record(base, 2u64, 0, 0, 0, 0, 0, 0, 2, 1, 1, flt_f)
+    // 3..15: integral specializations
+    write_int_limits(base, 3u64, 1, 0, false)   // BOOL
+    write_int_limits(base, 4u64, 7, 2, true)    // SIGNED_CHAR
+    write_int_limits(base, 5u64, 7, 2, true)    // CHAR
+    write_int_limits(base, 6u64, 8, 2, false)   // UCHAR
+    write_int_limits(base, 7u64, 15, 4, true)   // SHORT
+    write_int_limits(base, 8u64, 16, 4, false)  // USHORT
+    write_int_limits(base, 9u64, 16, 4, false)  // WCHAR
+    write_int_limits(base, 10u64, 31, 9, true)  // INT
+    write_int_limits(base, 11u64, 32, 9, false) // UINT
+    write_int_limits(base, 12u64, 31, 9, true)  // LONG
+    write_int_limits(base, 13u64, 32, 9, false) // ULONG
+    write_int_limits(base, 14u64, 63, 18, true) // INT64
+    write_int_limits(base, 15u64, 64, 18, false)// UINT64
+    // 16: FLOAT, 17: DOUBLE, 18: LONG_DOUBLE (binary64 on Win64)
+    write_limits_record(base, 16u64, 24, 6, -125, 128, -37, 38, 2, 1, 1, flt_f)
+    write_limits_record(base, 17u64, 53, 15, -1021, 1024, -307, 308, 2, 1, 1, flt_f)
+    write_limits_record(base, 18u64, 53, 15, -1021, 1024, -307, 308, 2, 1, 1, flt_f)
+}
+
+priv fn resolve_slot_entry(
+    entry: u32,
+    dispatch_base: u64,
+    dispatch_stride: u64,
+    vthunk_base: u64,
+    vthunk_stride: u64,
+) -> u64 {
+    if (entry & 0x8000_0000u32) != 0u32 {
+        let vid = (entry & 0x7FFF_FFFFu32).to_u64()
+        vthunk_base + vid * vthunk_stride
+    } else {
+        dispatch_base + entry.to_u64() * dispatch_stride
+    }
+}
+
+priv fn alloc_parent_vtable(
+    mut heap: win32_rt_base.GuestHeap,
+    linked: u64,
+    slots: u64,
+    dtor_tok: u64,
+    incref_tok: u64,
+    decref_tok: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if linked != 0u64 { return linked }
+    // Reserve 8-byte null RTTI CompleteObjectLocator immediately before slot 0.
+    let raw = slab_alloc(mut heap, (slots + 1u64) * 8u64)?
+    let vt = raw + 8u64
+    wr_u64(vt + 0u64, dtor_tok)
+    if slots >= 2u64 { wr_u64(vt + 8u64, incref_tok) }
+    if slots >= 3u64 { wr_u64(vt + 16u64, decref_tok) }
+    vt
+}
+
+priv fn find_vthunk_token(
+    op: u8,
+    vthunk_base: u64,
+    vthunk_stride: u64,
+) -> u64 {
+    for i in 0u64..VTHUNK_COUNT {
+        if (VTHUNK_CODES[i] & 0xFFu32).to_u8() == op {
+            return vthunk_base + i * vthunk_stride
+        }
+    }
+    vthunk_base + VTHUNK_NOOP_DTOR_ID.to_u64() * vthunk_stride
+}
+
+priv fn init_id_slot(
+    mut heap: win32_rt_base.GuestHeap,
+    linked: u64,
+    default_val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if linked != 0u64 { return linked }
+    let va = slab_alloc(mut heap, 16u64)?
+    wr_u64(va, default_val)
+    va
+}
+
+/// Allocate and populate all static `DataPtr` targets, vtables, and C-locale slabs.
+pub fn init_facets_slab(
+    mut heap: win32_rt_base.GuestHeap,
+    dispatch_base: u64,
+    dispatch_stride: u64,
+    vthunk_base: u64,
+    vthunk_stride: u64,
+    links: FacetsDataLinks,
+) -> FacetsSlab needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let limits_base = slab_alloc(mut heap, LIMITS_TYPE_COUNT * LIMITS_RECORD_STRIDE)?
+    populate_limits_slab(limits_base)
+
+    let money_flags_base = slab_alloc(mut heap, 16u64)?
+    // [LOCAL_D, LOCAL_W, LOCAL_G, INTL_D, INTL_W, INTL_G]
+    wr_u8(money_flags_base + 0u64, 0u8)
+    wr_u8(money_flags_base + 1u64, 0u8)
+    wr_u8(money_flags_base + 2u64, 0u8)
+    wr_u8(money_flags_base + 3u64, 1u8)
+    wr_u8(money_flags_base + 4u64, 1u8)
+    wr_u8(money_flags_base + 5u64, 1u8)
+
+    let hex_source_va = slab_str_a(mut heap, HEX_SOURCE_TEXT)?
+    let int_source_va = slab_str_a(mut heap, INT_SOURCE_TEXT)?
+    let dec_source_va = slab_str_a(mut heap, DEC_SOURCE_TEXT)?
+
+    // Default numeric IDs align with `win32-msvcp/rtti_meta.blood` (indices 9..15 -> 10..15).
+    let facet_id_vas: [u64; 6] = [
+        init_id_slot(mut heap, links.id_num_get_d, 10u64)?,
+        init_id_slot(mut heap, links.id_num_get_w, 12u64)?,
+        init_id_slot(mut heap, links.id_num_get_g, 11u64)?,
+        init_id_slot(mut heap, links.id_num_put_d, 13u64)?,
+        init_id_slot(mut heap, links.id_num_put_w, 15u64)?,
+        init_id_slot(mut heap, links.id_num_put_g, 14u64)?,
+    ]
+    let aux_id_vas: [u64; 12] = [
+        links.id_numpunct_d,
+        links.id_numpunct_w,
+        links.id_numpunct_g,
+        links.id_ctype_d,
+        links.id_ctype_w,
+        links.id_ctype_g,
+        links.id_moneypunct_d,
+        links.id_moneypunct_w,
+        links.id_moneypunct_g,
+        links.id_moneypunct_intl_d,
+        links.id_moneypunct_intl_w,
+        links.id_moneypunct_intl_g,
+    ]
+
+    let noop_tok = vthunk_base + VTHUNK_NOOP_DTOR_ID.to_u64() * vthunk_stride
+    let incref_tok = find_vthunk_token(OP_VT_FACET_INCREF, vthunk_base, vthunk_stride)
+    let decref_tok = find_vthunk_token(OP_VT_FACET_DECREF, vthunk_base, vthunk_stride)
+    let vt_facet = alloc_parent_vtable(mut heap, links.vt_facet, 3u64, noop_tok, incref_tok, decref_tok)?
+    let vt_facet100 = alloc_parent_vtable(mut heap, links.vt_facet100, 1u64, noop_tok, 0u64, 0u64)?
+    let vt_facet110 = alloc_parent_vtable(mut heap, links.vt_facet110, 3u64, noop_tok, incref_tok, decref_tok)?
+    let vt_facet140 = alloc_parent_vtable(mut heap, links.vt_facet140, 3u64, noop_tok, incref_tok, decref_tok)?
+
+    // Allocate one contiguous slab for all 107 vtables (each with 8-byte null COL prefix).
+    let total_vt_qwords = VTABLE_SLOTS_FLAT.len() + VTABLE_COUNT
+    let vt_slab = slab_alloc(mut heap, total_vt_qwords * 8u64)?
+    let vtable_vas: Vec<u64> = Vec.with_capacity(VTABLE_COUNT)
+    let cursor = vt_slab
+    for vi in 0u64..VTABLE_COUNT {
+        let meta = VTABLE_META[vi]
+        let off = (meta >> 8u32).to_u64()
+        let count = (meta & 0xFFu32).to_u64()
+        wr_u64(cursor, 0u64) // null COL
+        let slots_va = cursor + 8u64
+        for si in 0u64..count {
+            let tok = resolve_slot_entry(
+                VTABLE_SLOTS_FLAT[off + si],
+                dispatch_base,
+                dispatch_stride,
+                vthunk_base,
+                vthunk_stride,
+            )
+            wr_u64(slots_va + si * 8u64, tok)
+        }
+        vtable_vas.push(slots_va)
+        cursor += (count + 1u64) * 8u64
+    }
+
+    let c_empty_a = slab_str_a(mut heap, "")?
+    let c_empty_w = slab_str_w(mut heap, "")?
+    let c_minus_a = slab_str_a(mut heap, "-")?
+    let c_minus_w = slab_str_w(mut heap, "-")?
+    let c_dot_a = slab_str_a(mut heap, ".")?
+    let c_dot_w = slab_str_w(mut heap, ".")?
+    let c_days_a = slab_str_a(mut heap, C_DAYS_TEXT)?
+    let c_days_w = slab_str_w(mut heap, C_DAYS_TEXT)?
+    let c_months_a = slab_str_a(mut heap, C_MONTHS_TEXT)?
+    let c_months_w = slab_str_w(mut heap, C_MONTHS_TEXT)?
+    let c_ampm_a = slab_str_a(mut heap, C_AMPM_TEXT)?
+    let c_ampm_w = slab_str_w(mut heap, C_AMPM_TEXT)?
+    let c_name_a = slab_str_a(mut heap, "C")?
+
+    // Standard Win64 UCRT C-locale `lconv` (152 bytes).
+    let c_lconv_va = slab_alloc(mut heap, 160u64)?
+    wr_u64(c_lconv_va + 0x00u64, c_dot_a)   // decimal_point
+    wr_u64(c_lconv_va + 0x08u64, c_empty_a) // thousands_sep
+    wr_u64(c_lconv_va + 0x10u64, c_empty_a) // grouping
+    wr_u64(c_lconv_va + 0x18u64, c_empty_a) // int_curr_symbol
+    wr_u64(c_lconv_va + 0x20u64, c_empty_a) // currency_symbol
+    wr_u64(c_lconv_va + 0x28u64, c_empty_a) // mon_decimal_point
+    wr_u64(c_lconv_va + 0x30u64, c_empty_a) // mon_thousands_sep
+    wr_u64(c_lconv_va + 0x38u64, c_empty_a) // mon_grouping
+    wr_u64(c_lconv_va + 0x40u64, c_empty_a) // positive_sign
+    wr_u64(c_lconv_va + 0x48u64, c_empty_a) // negative_sign
+    for bi in 0u64..8u64 {
+        wr_u8(c_lconv_va + 0x50u64 + bi, 0x7Fu8) // CHAR_MAX
+    }
+    wr_u64(c_lconv_va + 0x58u64, c_dot_w)   // w_decimal_point
+    wr_u64(c_lconv_va + 0x60u64, c_empty_w) // w_thousands_sep
+    wr_u64(c_lconv_va + 0x68u64, c_empty_w) // w_int_curr_symbol
+    wr_u64(c_lconv_va + 0x70u64, c_empty_w) // w_currency_symbol
+    wr_u64(c_lconv_va + 0x78u64, c_empty_w) // w_mon_decimal_point
+    wr_u64(c_lconv_va + 0x80u64, c_empty_w) // w_mon_thousands_sep
+    wr_u64(c_lconv_va + 0x88u64, c_empty_w) // w_positive_sign
+    wr_u64(c_lconv_va + 0x90u64, c_empty_w) // w_negative_sign
+
+    let c_ctype_table_va = slab_alloc(mut heap, 256u64 * 2u64)?
+    for ci in 0u64..256u64 {
+        wr_u16(c_ctype_table_va + ci * 2u64, c_ctype_mask(ci.to_u8()))
+    }
+
+    let scratch_va = slab_alloc(mut heap, SCRATCH_BYTES)?
+
+    FacetsSlab {
+        limits_base
+        money_flags_base
+        hex_source_va
+        int_source_va
+        dec_source_va
+        facet_id_vas
+        aux_id_vas
+        vtable_vas: move vtable_vas
+        vt_facet
+        vt_facet100
+        vt_facet110
+        vt_facet140
+        c_lconv_va
+        c_ctype_table_va
+        c_empty_a
+        c_empty_w
+        c_minus_a
+        c_minus_w
+        c_dot_a
+        c_dot_w
+        c_days_a
+        c_days_w
+        c_months_a
+        c_months_w
+        c_ampm_a
+        c_ampm_w
+        c_name_a
+        scratch_va
+    }
+}
+
+/// Resolve a dense `data_id` (`0..DATA_TARGET_COUNT`) to `(guest_va, byte_size)`.
+pub fn data_target_va_size(state: MsvcpFacetsState, data_id: u32) -> Option<(u64, u64)> {
+    let idx = data_id.to_u64()
+    if state.destroyed || idx >= DATA_TARGET_COUNT {
+        return .None
+    }
+    let desc = DATA_TARGET_DESCS[idx]
+    let tag = (desc >> 16u32) & 0xFFu32
+    let a = ((desc >> 8u32) & 0xFFu32).to_u64()
+    let b = (desc & 0xFFu32).to_u64()
+    match tag {
+        0u32 => {
+            let rec = state.slab.limits_base + a * LIMITS_RECORD_STRIDE
+            if b < 9u64 {
+                .Some((rec + b * 4u64, 4u64))
+            } else {
+                .Some((rec + 36u64 + (b - 9u64), 1u64))
+            }
+        }
+        1u32 => .Some((state.slab.money_flags_base + a, 1u64))
+        2u32 => match a {
+            0u64 => .Some((state.slab.hex_source_va, 29u64))
+            1u64 => .Some((state.slab.int_source_va, 27u64))
+            _ => .Some((state.slab.dec_source_va, 15u64))
+        }
+        3u32 => .Some((state.slab.facet_id_vas[a], 8u64))
+        4u32 => {
+            if a >= state.slab.vtable_vas.len() { return .None }
+            let count = (VTABLE_META[a] & 0xFFu32).to_u64()
+            .Some((state.slab.vtable_vas[a], count * 8u64))
+        }
+        _ => .None
+    }
+}
+
+/// Return the synthetic vtable slot-array pointer for `vt_idx` (`VT_*`).
+pub fn vtable_va(state: MsvcpFacetsState, vt_idx: u64) -> u64 {
+    if state.destroyed || vt_idx >= state.slab.vtable_vas.len() {
+        return 0u64
+    }
+    state.slab.vtable_vas[vt_idx]
+}
+
+/// Return the byte size of one `num_get` vtable slot array or `VT_*` lookup.
+pub fn vtable_ng(state: MsvcpFacetsState, ver: u8, kind: u8) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let idx = if ver == 60u8 {
+        if k == KIND_CHAR { VT_NG_60_0 } else { VT_NG_60_2 }
+    } else if ver == 80u8 {
+        VT_NG_80_0 + k.to_u64()
+    } else if ver == 90u8 {
+        VT_NG_90_0 + k.to_u64()
+    } else if ver == 100u8 {
+        VT_NG_100_0 + k.to_u64()
+    } else if ver < 140u8 {
+        VT_NG_110_0 + k.to_u64()
+    } else {
+        VT_NG_140_0 + k.to_u64()
+    }
+    vtable_va(state, idx)
+}
+
+pub fn vtable_np(state: MsvcpFacetsState, ver: u8, kind: u8) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let idx = if ver == 60u8 {
+        if k == KIND_CHAR { VT_NP_60_0 } else { VT_NP_60_2 }
+    } else if ver == 80u8 {
+        VT_NP_80_0 + k.to_u64()
+    } else if ver == 90u8 {
+        VT_NP_90_0 + k.to_u64()
+    } else if ver == 100u8 {
+        VT_NP_100_0 + k.to_u64()
+    } else if ver < 140u8 {
+        VT_NP_110_0 + k.to_u64()
+    } else {
+        VT_NP_140_0 + k.to_u64()
+    }
+    vtable_va(state, idx)
+}
+
+pub fn vtable_tg(state: MsvcpFacetsState, ver: u8, kind: u8) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let idx = if ver == 60u8 {
+        if k == KIND_CHAR { VT_TG_60_0 } else { VT_TG_60_2 }
+    } else if ver == 80u8 {
+        VT_TG_80_0 + k.to_u64()
+    } else if ver == 90u8 {
+        VT_TG_90_0 + k.to_u64()
+    } else if ver == 100u8 {
+        VT_TG_100_0 + k.to_u64()
+    } else if ver < 140u8 {
+        VT_TG_110_0 + k.to_u64()
+    } else {
+        VT_TG_140_0 + k.to_u64()
+    }
+    vtable_va(state, idx)
+}
+
+pub fn vtable_tb(state: MsvcpFacetsState, ver: u8) -> u64 {
+    if ver < 110u8 {
+        vtable_va(state, VT_TB_100)
+    } else if ver < 140u8 {
+        vtable_va(state, VT_TB_110)
+    } else {
+        vtable_va(state, VT_TB_140)
+    }
+}
+
+priv fn vtable_mon_p(state: MsvcpFacetsState, ver: u8, kind: u8, derived: bool, intl: bool) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    if ver >= 140u8 {
+        let base = if k == KIND_CHAR { VT_MON_P_140_0_LOCAL } else if k == KIND_WIDE { VT_MON_P_140_1_LOCAL } else { VT_MON_P_140_2_LOCAL }
+        return vtable_va(state, base + (if intl { 1u64 } else { 0u64 }))
+    }
+    let sub: u64 = if !derived { 0u64 } else if intl { 2u64 } else { 1u64 }
+    let base = if ver == 60u8 {
+        if k == KIND_CHAR { VT_MON_P_60_0_BASE } else { VT_MON_P_60_2_BASE }
+    } else if ver == 80u8 {
+        VT_MON_P_80_0_BASE + k.to_u64() * 3u64
+    } else {
+        VT_MON_P_90_0_BASE + k.to_u64() * 3u64
+    }
+    vtable_va(state, base + sub)
+}
+
+pub fn vtable_mon_f(state: MsvcpFacetsState, ver: u8, kind: u8, output: bool) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let off: u64 = if output { 1u64 } else { 0u64 }
+    if ver >= 140u8 {
+        let base = if k == KIND_CHAR { VT_MON_GET_140_0 } else if k == KIND_WIDE { VT_MON_GET_140_1 } else { VT_MON_GET_140_2 }
+        return vtable_va(state, base + off)
+    }
+    let base = if ver == 60u8 {
+        if k == KIND_CHAR { VT_MON_GET_60_0 } else { VT_MON_GET_60_2 }
+    } else if ver == 80u8 {
+        VT_MON_GET_80_0 + k.to_u64() * 2u64
+    } else {
+        VT_MON_GET_90_0 + k.to_u64() * 2u64
+    }
+    vtable_va(state, base + off)
+}
+
+/// Return all `DataPtr` export records (`TOTAL_DATA_BINDINGS`) for synthetic PE EAT emission.
+pub fn data_exports(state: MsvcpFacetsState) -> Vec<win32_msvcp.MsvcpDataExport> {
+    let out: Vec<win32_msvcp.MsvcpDataExport> = Vec.with_capacity(TOTAL_DATA_BINDINGS)
+    if state.destroyed { return move out }
+    for i in 0u64..TOTAL_REGISTRY_ENTRIES {
+        let packed = EXPORT_BINDINGS[i]
+        if ((packed >> 28u32) & 1u32) == 0u32 { continue }
+        let did = ((packed >> 29u32) & 7u32).to_u8()
+        let ni = ((packed >> 16u32) & 0xFFFu32).to_u64()
+        let tid = packed & 0xFFFFu32
+        if data_target_va_size(state, tid) is .Some((va, size)) {
+            out.push(win32_msvcp.MsvcpDataExport {
+                dll: facets_dll_name(did)
+                name: symbol_name_at(ni)
+                va
+                size
+            })
+        }
+    }
+    move out
+}
+
+/// Construct a `FacetsDataLinks` from `win32_msvcp.msvcp_data_exports(msvcp)`.
+pub fn links_from_msvcp_data(exports: [win32_msvcp.MsvcpDataExport]) -> FacetsDataLinks {
+    let l = FacetsDataLinks.default()
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        if e.dll != win32_msvcp.MSVCP140_DLL && e.dll != win32_msvcp.MSVCP_WIN_DLL {
+            continue
+        }
+        let n = e.name
+        if n == r#"?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_get_d = e.va }
+        else if n == r#"?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_get_w = e.va }
+        else if n == r#"?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_get_g = e.va }
+        else if n == r#"?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_put_d = e.va }
+        else if n == r#"?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_put_w = e.va }
+        else if n == r#"?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"# { l.id_num_put_g = e.va }
+        else if n == r#"?id@?$numpunct@D@std@@2V0locale@2@A"# { l.id_numpunct_d = e.va }
+        else if n == r#"?id@?$numpunct@_W@std@@2V0locale@2@A"# { l.id_numpunct_w = e.va }
+        else if n == r#"?id@?$numpunct@G@std@@2V0locale@2@A"# { l.id_numpunct_g = e.va }
+        else if n == r#"?id@?$ctype@D@std@@2V0locale@2@A"# { l.id_ctype_d = e.va }
+        else if n == r#"?id@?$ctype@_W@std@@2V0locale@2@A"# { l.id_ctype_w = e.va }
+        else if n == r#"?id@?$ctype@G@std@@2V0locale@2@A"# { l.id_ctype_g = e.va }
+        else if n == "??_7facet@locale@std@@6B@" { l.vt_facet = e.va }
+    }
+    l
+}

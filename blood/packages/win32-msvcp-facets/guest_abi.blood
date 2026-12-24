@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h,ios.c,string.c}
+// and dlls/msvcp60/{ios.c,msvcp.h,string.c}.
+// Copyright 2010-2012 Piotr Caban for CodeWeavers.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{input_iterator,numeric,locale,ios/legacy,streambuf/legacy}.rs.
+
+/// Version-aware Win64 MSVC guest ABI helpers across VC6/8/9/10/11/12/14:
+/// `Facet`, `BasicIos`, `BasicStreambuf`, `InputIterator`, `OutputIterator` /
+/// `EarlyIterator`, `BasicString`, `Locimp` / `HeldLocale`, `numpunct`, `ctype`,
+/// `Cvtvec`, and `grouping_width`.
+namespace win32_msvcp_facets
+
+// ---------------------------------------------------------------------------
+// `Facet` & vtable slot helpers
+// ---------------------------------------------------------------------------
+
+pub fn vtable_slot(this_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let vt = rd_u64(this_va)
+    if vt == 0u64 { return 0u64 }
+    rd_u64(vt + slot * 8u64)
+}
+
+pub fn facet_ctor_modern(state: MsvcpFacetsState, this_va: u64, refs: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    wr_u64(this_va, state.slab.vt_facet)
+    // High 32 bits are padding in VC11+; preserve them.
+    wr_u32(this_va + 8u64, low_u32(refs))
+}
+
+pub fn facet_dtor_modern(state: MsvcpFacetsState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_u64(this_va, state.slab.vt_facet) }
+}
+
+pub fn facet_ctor_early(state: MsvcpFacetsState, this_va: u64, refs: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    wr_u64(this_va, state.slab.vt_facet100)
+    wr_u64(this_va + 8u64, refs)
+}
+
+pub fn facet_dtor_early(state: MsvcpFacetsState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_u64(this_va, state.slab.vt_facet100) }
+}
+
+pub fn facet_incref_modern(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let prev = rd_u32(this_va + 8u64)
+    wr_u32(this_va + 8u64, wrap_add32(prev, 1u32))
+}
+
+pub fn facet_decref_modern(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let prev = rd_u32(this_va + 8u64)
+    let next = if prev == 0u32 { 0u32 } else { prev - 1u32 }
+    wr_u32(this_va + 8u64, next)
+    if prev <= 1u32 { this_va } else { 0u64 }
+}
+
+pub fn facet_incref_early(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let prev = rd_u64(this_va + 8u64)
+    wr_u64(this_va + 8u64, wrap_add64(prev, 1u64))
+}
+
+pub fn facet_decref_early(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let prev = rd_u64(this_va + 8u64)
+    let next = if prev == 0u64 { 0u64 } else { prev - 1u64 }
+    wr_u64(this_va + 8u64, next)
+    if prev <= 1u64 { this_va } else { 0u64 }
+}
+
+pub fn release_facet(
+    mut state: MsvcpFacetsState,
+    facet_va: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if facet_va == 0u64 { return }
+    if ver <= 100u8 {
+        let victim = facet_decref_early(facet_va)
+        if victim != 0u64 {
+            let dtor = vtable_slot(victim, 0u64)
+            if dtor != 0u64 {
+                let _ = invoke_virtual(mut state, dtor, [victim, 1u64, 0, 0, 0, 0, 0, 0, 0])
+            }
+        }
+    } else {
+        let dec = vtable_slot(facet_va, 2u64)
+        let victim = if dec != 0u64 {
+            invoke_virtual(mut state, dec, [facet_va, 0, 0, 0, 0, 0, 0, 0, 0]) ?? 0u64
+        } else {
+            facet_decref_modern(facet_va)
+        }
+        if victim != 0u64 {
+            let dtor = vtable_slot(victim, 0u64)
+            if dtor != 0u64 {
+                let _ = invoke_virtual(mut state, dtor, [victim, 1u64, 0, 0, 0, 0, 0, 0, 0])
+            }
+        }
+    }
+}
+
+pub fn retain_facet(
+    mut state: MsvcpFacetsState,
+    facet_va: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if facet_va == 0u64 { return }
+    if ver <= 100u8 {
+        facet_incref_early(facet_va)
+    } else {
+        let inc = vtable_slot(facet_va, 1u64)
+        if inc != 0u64 {
+            let _ = invoke_virtual(mut state, inc, [facet_va, 0, 0, 0, 0, 0, 0, 0, 0])
+        } else {
+            facet_incref_modern(facet_va)
+        }
+    }
+}
+
+/// Write a VC11+ 44-byte `_Cvtvec` at `out_va`.
+pub fn write_cvtvec14(out_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if out_va == 0u64 { return }
+    let cp = MsvcpFacetsHost.lc_codepage()
+    wr_zero(out_va, 44u64)
+    wr_u32(out_va + 0u64, cp)
+    wr_u32(out_va + 4u64, if cp == 65001u32 { 4u32 } else { 1u32 })
+    wr_i32(out_va + 8u64, if cp == 0u32 { 1 } else { 0 })
+}
+
+/// Return a VC8-10 8-byte `_Cvtvec` (`lcid | (codepage << 32)`).
+pub fn read_cvtvec10() -> u64 needs { MsvcpFacetsHost } {
+    let cp = MsvcpFacetsHost.lc_codepage()
+    cp.to_u64() << 32u64
+}
+
+// ---------------------------------------------------------------------------
+// `BasicIos` layout helpers (VC6 `Base60` vs VC8..14 `BasicIos`)
+// ---------------------------------------------------------------------------
+
+pub fn ios_flags(ver: u8, ios_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0 }
+    let off = if ver == 60u8 { 0x10u64 } else { 0x18u64 }
+    rd_i32(ios_va + off)
+}
+
+pub fn ios_precision(ver: u8, ios_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0 }
+    let off = if ver == 60u8 { 0x18u64 } else { 0x20u64 }
+    rd_i64(ios_va + off)
+}
+
+pub fn ios_width(ver: u8, ios_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0 }
+    let off = if ver == 60u8 { 0x20u64 } else { 0x28u64 }
+    rd_i64(ios_va + off)
+}
+
+pub fn ios_set_width(ver: u8, ios_va: u64, val: i64) needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return }
+    let off = if ver == 60u8 { 0x20u64 } else { 0x28u64 }
+    wr_i64(ios_va + off, val)
+}
+
+pub fn ios_rdbuf(ios_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0u64 }
+    rd_u64(ios_va + 0x48u64)
+}
+
+pub fn ios_fill(ios_va: u64, kind: u8) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0u16 }
+    if kind == KIND_CHAR { rd_u8(ios_va + 0x58u64).to_u16() } else { rd_u16(ios_va + 0x58u64) }
+}
+
+/// Read the `std::locale*` pointer (or address of embedded VC6 `locale`) on `ios`.
+pub fn ios_loc_ptr(ver: u8, ios_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ios_va == 0u64 { return 0u64 }
+    if ver == 60u8 { ios_va + 0x38u64 } else { rd_u64(ios_va + 0x40u64) }
+}
+
+/// Extract the `_Locimp*` from a `std::locale*` (`loc_va`) for `ver`.
+/// VC14 `std::locale` stores `_Ptr` at offset 8; VC6..12 store `_Ptr` at offset 0.
+pub fn loc_read_imp(ver: u8, loc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0u64 { return 0u64 }
+    if ver >= 140u8 { rd_u64(loc_va + 8u64) } else { rd_u64(loc_va) }
+}
+
+pub fn ios_hold_locimp(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    ios_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let imp = loc_read_imp(ver, ios_loc_ptr(ver, ios_va))
+    if imp != 0u64 { retain_facet(mut state, imp, ver) }
+    imp
+}
+
+pub fn release_locimp(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if imp != 0u64 { release_facet(mut state, imp, ver) }
+}
+
+/// Read the `Locimp` locale name C-string VA (`0` if unavailable).
+pub fn locimp_name_va(ver: u8, loc_va: u64, fallback_c: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let imp = loc_read_imp(ver, loc_va)
+    if imp == 0u64 { return fallback_c }
+    let ptr = rd_u64(imp + 0x28u64)
+    if ptr != 0u64 {
+        ptr
+    } else if ver >= 140u8 {
+        imp + 0x30u64
+    } else {
+        fallback_c
+    }
+}
+
+pub fn id_cell_value(cell_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cell_va == 0u64 { 0u64 } else { rd_u64(cell_va) }
+}
+
+priv fn lookup_imp_facet(imp: u64, id: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if imp == 0u64 || id == 0u64 { return 0u64 }
+    let count = rd_u64(imp + 0x18u64)
+    if id >= count { return 0u64 }
+    let vec_va = rd_u64(imp + 0x10u64)
+    if vec_va == 0u64 { return 0u64 }
+    rd_u64(vec_va + id * 8u64)
+}
+
+pub fn locimp_getfacet(imp: u64, id: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if imp == 0u64 || id == 0u64 { return 0u64 }
+    let own = lookup_imp_facet(imp, id)
+    if own != 0u64 { return own }
+    let transparent = rd_u8(imp + 0x24u64)
+    if transparent != 0u8 {
+        let glob = MsvcpFacetsHost.global_locimp()
+        if glob != 0u64 && glob != imp {
+            return lookup_imp_facet(glob, id)
+        }
+    }
+    0u64
+}
+
+pub fn validate_locale_cstr(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if name_va == 0u64 { return false }
+    let raw = read_cstr(name_va, 256u64)
+    MsvcpFacetsHost.is_valid_locale_name(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `BasicStreambuf` & `InputIterator` / `OutputIterator` / `EarlyIterator`
+// ---------------------------------------------------------------------------
+
+priv fn sb_cells(ver: u8, buf: u64) -> u64 {
+    if buf != 0u64 && (ver == 80u8 || ver == 90u8 || ver == 100u8) {
+        buf + 8u64
+    } else {
+        buf
+    }
+}
+
+priv fn sb_vslot(ver: u8, std_slot: u64) -> u64 {
+    if ver >= 100u8 {
+        std_slot
+    } else if ver >= 80u8 && std_slot >= 9u64 {
+        std_slot - 1u64
+    } else {
+        std_slot - 2u64
+    }
+}
+
+/// Read (`consume = false`) or bump (`consume = true`) one code unit from `BasicStreambuf`.
+priv fn sb_input(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    buf: u64,
+    wide: bool,
+    consume: bool,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if buf == 0u64 { return .None }
+    let cells = sb_cells(ver, buf)
+    let igcount_ptr = rd_u64(cells + 0x50u64)
+    let ignext_ptr = rd_u64(cells + 0x38u64)
+    if igcount_ptr != 0u64 && ignext_ptr != 0u64 {
+        let count = rd_i32(igcount_ptr)
+        let gnext = rd_u64(ignext_ptr)
+        if count > 0 && gnext != 0u64 {
+            let unit = if wide { rd_u16(gnext) } else { rd_u8(gnext).to_u16() }
+            if consume {
+                let step = if wide { 2u64 } else { 1u64 }
+                wr_u64(ignext_ptr, gnext + step)
+                wr_i32(igcount_ptr, count - 1)
+            }
+            return .Some(unit)
+        }
+    }
+    let std_slot = if consume { 7u64 } else { 6u64 }
+    let fn_va = vtable_slot(buf, sb_vslot(ver, std_slot))
+    if fn_va == 0u64 { return .None }
+    let .Some(raw) = invoke_virtual(mut state, fn_va, [buf, 0, 0, 0, 0, 0, 0, 0, 0]) else {
+        return .None
+    }
+    if wide {
+        let w = low_u16(raw)
+        if w == WEOF_U16 { .None } else { .Some(w) }
+    } else {
+        if low_i32(raw) == -1 { .None } else { .Some(low_u8(raw).to_u16()) }
+    }
+}
+
+/// Write one code unit to `BasicStreambuf` via `pnext` fast path or `overflow` virtual.
+pub fn sb_write_unit(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    buf: u64,
+    wide: bool,
+    unit: u16,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if buf == 0u64 { return false }
+    let cells = sb_cells(ver, buf)
+    let ipcount_ptr = rd_u64(cells + 0x58u64)
+    let ipnext_ptr = rd_u64(cells + 0x40u64)
+    if ipcount_ptr != 0u64 && ipnext_ptr != 0u64 {
+        let count = rd_i32(ipcount_ptr)
+        let pnext = rd_u64(ipnext_ptr)
+        if count > 0 && pnext != 0u64 {
+            if wide {
+                wr_u16(pnext, unit)
+                wr_u64(ipnext_ptr, pnext + 2u64)
+            } else {
+                wr_u8(pnext, (unit & 0xFFu16).to_u8())
+                wr_u64(ipnext_ptr, pnext + 1u64)
+            }
+            wr_i32(ipcount_ptr, count - 1)
+            return true
+        }
+    }
+    let fn_va = vtable_slot(buf, sb_vslot(ver, 3u64)) // overflow
+    if fn_va == 0u64 { return false }
+    let arg = if wide { unit.to_u64() } else { (unit & 0xFFu16).to_u64() }
+    let .Some(raw) = invoke_virtual(mut state, fn_va, [buf, arg, 0, 0, 0, 0, 0, 0, 0]) else {
+        return false
+    }
+    if wide { low_u16(raw) != WEOF_U16 } else { low_i32(raw) != -1 }
+}
+
+/// MSVC x64 `istreambuf_iterator` (16 bytes; 24 bytes in VC8 with leading `container`).
+@derive(Copy, Default, Eq, Show)
+pub struct InputIter {
+    pub container: u64 = 0
+    pub buffer: u64 = 0
+    pub got: u8 = 0u8
+    pub val: u8 = 0u8
+    pub wide_val: u16 = 0u16
+}
+
+pub fn input_iter_load(src_va: u64, kind: u8, with_vc8_prefix: bool) -> InputIter needs { port_guest_mem.GuestMemSys } {
+    let it = InputIter.default()
+    if src_va == 0u64 { return it }
+    let body = if with_vc8_prefix {
+        it.container = rd_u64(src_va)
+        src_va + 8u64
+    } else {
+        src_va
+    }
+    it.buffer = rd_u64(body)
+    it.got = rd_u8(body + 8u64)
+    if it.got != 0u8 && it.buffer != 0u64 {
+        if kind == KIND_CHAR {
+            it.val = rd_u8(body + 9u64)
+        } else {
+            it.wide_val = rd_u16(body + 10u64)
+        }
+    }
+    it
+}
+
+pub fn input_iter_store(dst_va: u64, it: InputIter, with_vc8_prefix: bool) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 { return }
+    let body = if with_vc8_prefix {
+        wr_u64(dst_va, it.container)
+        dst_va + 8u64
+    } else {
+        dst_va
+    }
+    wr_u64(body, it.buffer)
+    wr_u8(body + 8u64, it.got)
+    wr_u8(body + 9u64, it.val)
+    wr_u16(body + 10u64, it.wide_val)
+    wr_u32(body + 12u64, 0u32)
+}
+
+pub fn input_iter_peek(
+    mut state: MsvcpFacetsState,
+    mut it: InputIter,
+    ver: u8,
+    kind: u8,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if it.buffer == 0u64 {
+        it.got = 1u8
+        return .None
+    }
+    if it.got == 0u8 {
+        it.got = 1u8
+        let .Some(ch) = sb_input(mut state, ver, it.buffer, kind != KIND_CHAR, false) else {
+            it.buffer = 0u64
+            return .None
+        }
+        if kind == KIND_CHAR { it.val = (ch & 0xFFu16).to_u8() } else { it.wide_val = ch }
+    }
+    .Some(if kind == KIND_CHAR { it.val.to_u16() } else { it.wide_val })
+}
+
+pub fn input_iter_advance(
+    mut state: MsvcpFacetsState,
+    mut it: InputIter,
+    ver: u8,
+    kind: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if sb_input(mut state, ver, it.buffer, kind != KIND_CHAR, true).is_none() {
+        it.buffer = 0u64
+        it.got = 1u8
+    } else {
+        it.got = 0u8
+        let _ = input_iter_peek(mut state, mut it, ver, kind)
+    }
+}
+
+/// MSVC x64 `ostreambuf_iterator` (16 bytes; 24 bytes in VC8 with leading `container`).
+@derive(Copy, Default, Eq, Show)
+pub struct OutputIter {
+    pub container: u64 = 0
+    pub failed: u8 = 0u8
+    pub buffer: u64 = 0
+}
+
+pub fn output_iter_load(src_va: u64, ver: u8) -> OutputIter needs { port_guest_mem.GuestMemSys } {
+    let it = OutputIter.default()
+    if src_va == 0u64 { return it }
+    let body = if ver == 80u8 {
+        it.container = rd_u64(src_va)
+        src_va + 8u64
+    } else {
+        src_va
+    }
+    it.failed = rd_u8(body)
+    it.buffer = rd_u64(body + 8u64)
+    it
+}
+
+pub fn output_iter_store(dst_va: u64, it: OutputIter, ver: u8) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 { return }
+    let body = if ver == 80u8 {
+        wr_u64(dst_va, it.container)
+        dst_va + 8u64
+    } else {
+        dst_va
+    }
+    wr_u8(body, it.failed)
+    wr_zero(body + 1u64, 7u64)
+    wr_u64(body + 8u64, it.buffer)
+}
+
+pub fn output_iter_put(
+    mut state: MsvcpFacetsState,
+    mut it: OutputIter,
+    ver: u8,
+    kind: u8,
+    unit: u16,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if it.failed != 0u8 { return }
+    if it.buffer == 0u64 || !sb_write_unit(mut state, ver, it.buffer, kind != KIND_CHAR, unit) {
+        it.failed = 1u8
+    }
+}
+
+pub fn output_iter_repeat(
+    mut state: MsvcpFacetsState,
+    mut it: OutputIter,
+    ver: u8,
+    kind: u8,
+    unit: u16,
+    count: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    for _ in 0u64..count {
+        if it.failed != 0u8 { break }
+        output_iter_put(mut state, mut it, ver, kind, unit)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Version-aware `std::basic_string<T>` helpers (VC6 COW, VC8/9, VC10, VC14)
+// ---------------------------------------------------------------------------
+
+pub fn bstr_size(ver: u8) -> u64 {
+    if ver == 60u8 || ver >= 110u8 { 32u64 } else { 40u64 }
+}
+
+priv fn bstr_storage_off(ver: u8) -> u64 {
+    if ver == 80u8 || ver == 90u8 { 8u64 } else { 0u64 }
+}
+
+/// Construct a new `basic_string<u8/u16>` at `dst_va` from `units` (`width` = 1 or 2).
+pub fn bstr_construct_units(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    dst_va: u64,
+    width: u64,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if dst_va == 0u64 || (width != 1u64 && width != 2u64) { return 0u64 }
+    let len = units.len()
+    let sz = bstr_size(ver)
+    wr_zero(dst_va, sz)
+    if ver == 60u8 {
+        if len != 0u64 {
+            let .Some(total) = checked_mul64(len + 2u64, width) else { return 0u64 }
+            let raw = alloc_guest(mut state, total, false)
+            if raw == 0u64 { return 0u64 }
+            wr_zero(raw, width)
+            let data = raw + width
+            for i in 0u64..len {
+                if width == 1u64 { wr_u8(data + i, (units[i] & 0xFFu16).to_u8()) }
+                else { wr_u16(data + i * 2u64, units[i]) }
+            }
+            wr_zero(data + len * width, width)
+            wr_u64(dst_va + 8u64, data)
+            wr_u64(dst_va + 16u64, len)
+            wr_u64(dst_va + 24u64, len)
+        }
+        return dst_va
+    }
+    let data = dst_va + bstr_storage_off(ver)
+    let inline_cap = (16u64 / width) - 1u64
+    let cap = inline_cap
+    let target = data
+    if len > inline_cap {
+        cap = len | 15u64
+        let .Some(nbytes) = checked_mul64(cap + 1u64, width) else { return 0u64 }
+        let p = alloc_guest(mut state, nbytes, false)
+        if p == 0u64 { return 0u64 }
+        wr_u64(data, p)
+        target = p
+    }
+    for i in 0u64..len {
+        if width == 1u64 { wr_u8(target + i, (units[i] & 0xFFu16).to_u8()) }
+        else { wr_u16(target + i * 2u64, units[i]) }
+    }
+    wr_zero(target + len * width, width)
+    wr_u64(data + 16u64, len)
+    wr_u64(data + 24u64, cap)
+    dst_va
+}
+
+pub fn bstr_destroy_units(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    dst_va: u64,
+    width: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if dst_va == 0u64 { return }
+    if ver == 60u8 {
+        let data = rd_u64(dst_va + 8u64)
+        wr_zero(dst_va, 32u64)
+        if data != 0u64 && data >= width {
+            let owner = data - width
+            let refs = if width == 1u64 { rd_u8(owner).to_u16() } else { rd_u16(owner) }
+            if refs == 0u16 || refs == 0xFFu16 {
+                free_guest(mut state, owner)
+            } else if width == 1u64 {
+                wr_u8(owner, (refs - 1u16).to_u8())
+            } else {
+                wr_u16(owner, refs - 1u16)
+            }
+        }
+        return
+    }
+    let data = dst_va + bstr_storage_off(ver)
+    let cap = rd_u64(data + 24u64)
+    let inline_cap = (16u64 / width) - 1u64
+    if cap >= 16u64 / width {
+        let p = rd_u64(data)
+        if p != 0u64 { free_guest(mut state, p) }
+    }
+    wr_zero(data, 24u64)
+    wr_u64(data + 24u64, inline_cap)
+}
+
+pub fn bstr_read_units(ver: u8, src_va: u64, width: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return .None }
+    let ptr: u64 = 0u64
+    let len: u64 = 0u64
+    if ver == 60u8 {
+        ptr = rd_u64(src_va + 8u64)
+        len = rd_u64(src_va + 16u64)
+    } else {
+        let data = src_va + bstr_storage_off(ver)
+        len = rd_u64(data + 16u64)
+        let cap = rd_u64(data + 24u64)
+        ptr = if cap < 16u64 / width { data } else { rd_u64(data) }
+    }
+    if len > DEFAULT_MAX_STR_LEN || (len != 0u64 && ptr == 0u64) { return .None }
+    let out: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let u = if width == 1u64 { rd_u8(ptr + i).to_u16() } else { rd_u16(ptr + i * 2u64) }
+        out.push(u)
+    }
+    .Some(move out)
+}
+
+pub fn bstr_overwrite_units(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    dst_va: u64,
+    width: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if dst_va == 0u64 { return false }
+    bstr_destroy_units(mut state, ver, dst_va, width)
+    bstr_construct_units(mut state, ver, dst_va, width, units) != 0u64
+}
+
+/// Read an owned `basic_string<T>` returned by a virtual method, freeing it.
+pub fn bstr_take_units(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    va: u64,
+    width: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let res = bstr_read_units(ver, va, width)
+    bstr_destroy_units(mut state, ver, va, width)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// `grouping_width`, `ctype`, and `numpunct` queries (C default + guest virtuals)
+// ---------------------------------------------------------------------------
+
+pub fn grouping_width(grouping: [u8], index: u64) -> Option<u64> {
+    if grouping.len() == 0u64 { return .None }
+    let n = if index < grouping.len() { grouping[index] } else { grouping[grouping.len() - 1u64] }
+    if n >= 1u8 && n < 127u8 { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn ctype_id_va(state: MsvcpFacetsState, ver: u8, kind: u8) -> u64 {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    match k {
+        KIND_CHAR => state.slab.aux_id_vas[AUX_ID_CTYPE_D]
+        KIND_WIDE => state.slab.aux_id_vas[AUX_ID_CTYPE_W]
+        _ => state.slab.aux_id_vas[AUX_ID_CTYPE_G]
+    }
+}
+
+pub fn loc_ctype_facet(
+    state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    locimp_getfacet(imp, id_cell_value(ctype_id_va(state, ver, kind)))
+}
+
+pub fn ctype_is_ch(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    facet_va: u64,
+    mask: u16,
+    ch: u16,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if facet_va == 0u64 {
+        if ch < 256u16 {
+            return (c_ctype_mask(ch.to_u8()) & mask) != 0u16
+        }
+        return false
+    }
+    if kind == KIND_CHAR {
+        let tbl = rd_u64(facet_va + 0x18u64)
+        if tbl == 0u64 { return false }
+        let idx = (ch & 0xFFu16).to_u64()
+        return (rd_u16(tbl + idx * 2u64) & mask) != 0u16
+    }
+    let slot = if ver <= 100u8 { 2u64 } else { 4u64 }
+    let fn_va = vtable_slot(facet_va, slot)
+    if fn_va == 0u64 { return false }
+    let .Some(r) = invoke_virtual(mut state, fn_va, [facet_va, mask.to_u64(), ch.to_u64(), 0, 0, 0, 0, 0, 0]) else {
+        return false
+    }
+    low_u8(r) != 0u8
+}
+
+pub fn ctype_tolower_ch(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    facet_va: u64,
+    ch: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if facet_va == 0u64 {
+        return if ch < 128u16 { ascii_lower(ch.to_u8()).to_u16() } else { ch }
+    }
+    let slot = if kind == KIND_CHAR {
+        if ver <= 100u8 { 2u64 } else { 4u64 }
+    } else {
+        if ver <= 100u8 { 6u64 } else { 8u64 }
+    }
+    let fn_va = vtable_slot(facet_va, slot)
+    if fn_va == 0u64 { return ch }
+    let arg = if kind == KIND_CHAR { (ch & 0xFFu16).to_u64() } else { ch.to_u64() }
+    let .Some(r) = invoke_virtual(mut state, fn_va, [facet_va, arg, 0, 0, 0, 0, 0, 0, 0]) else {
+        return ch
+    }
+    if kind == KIND_CHAR { low_u8(r).to_u16() } else { low_u16(r) }
+}
+
+pub fn ctype_narrow_ch(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    facet_va: u64,
+    ch: u16,
+    dflt: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if facet_va == 0u64 {
+        if kind == KIND_CHAR { return (ch & 0xFFu16).to_u8() }
+        return if ch <= 0xFFu16 { ch.to_u8() } else { dflt }
+    }
+    let checked = ver == 80u8 || ver == 90u8
+    let slot = if kind == KIND_CHAR {
+        if ver <= 100u8 { if checked { 9u64 } else { 8u64 } } else { 10u64 }
+    } else {
+        if ver <= 100u8 { if checked { 13u64 } else { 12u64 } } else { 14u64 }
+    }
+    let fn_va = vtable_slot(facet_va, slot)
+    if fn_va == 0u64 { return dflt }
+    let arg = if kind == KIND_CHAR { (ch & 0xFFu16).to_u64() } else { ch.to_u64() }
+    let .Some(r) = invoke_virtual(mut state, fn_va, [facet_va, arg, dflt.to_u64(), 0, 0, 0, 0, 0, 0]) else {
+        return dflt
+    }
+    low_u8(r)
+}
+
+pub fn ctype_widen_bytes(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+    bytes: [u8],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let facet_va = loc_ctype_facet(state, ver, imp, kind)
+    let n = bytes.len()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    if facet_va == 0u64 {
+        for i in 0u64..n { out.push(bytes[i].to_u16()) }
+        return .Some(move out)
+    }
+    let unit_w = if kind == KIND_CHAR { 1u64 } else { 2u64 }
+    let src_va = alloc_guest(mut state, n + 1u64, false)
+    let dst_va = alloc_guest(mut state, (n + 1u64) * unit_w, false)
+    if src_va == 0u64 || dst_va == 0u64 {
+        free_guest(mut state, src_va)
+        free_guest(mut state, dst_va)
+        return .None
+    }
+    wr_bytes(src_va, bytes)
+    let slot = if kind == KIND_CHAR {
+        if ver <= 100u8 { 5u64 } else { 7u64 }
+    } else {
+        if ver <= 100u8 { 9u64 } else { 11u64 }
+    }
+    let fn_va = vtable_slot(facet_va, slot)
+    let ret: Option<u64> = if fn_va != 0u64 {
+        invoke_virtual(mut state, fn_va, [facet_va, src_va, src_va + n, dst_va, 0, 0, 0, 0, 0])
+    } else {
+        .None
+    }
+    let ok = ret == .Some(src_va + n)
+    if ok {
+        for i in 0u64..n {
+            if kind == KIND_CHAR { out.push(rd_u8(dst_va + i).to_u16()) }
+            else { out.push(rd_u16(dst_va + i * 2u64)) }
+        }
+    }
+    free_guest(mut state, src_va)
+    free_guest(mut state, dst_va)
+    if ok { .Some(move out) } else { .None }
+}
+
+pub fn ctype_widen_ch(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+    ch: u8,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let facet_va = loc_ctype_facet(state, ver, imp, kind)
+    if facet_va == 0u64 { return .Some(ch.to_u16()) }
+    let slot = if kind == KIND_CHAR {
+        if ver <= 100u8 { 6u64 } else { 8u64 }
+    } else {
+        if ver <= 100u8 { 10u64 } else { 12u64 }
+    }
+    let fn_va = vtable_slot(facet_va, slot)
+    if fn_va == 0u64 { return .None }
+    let r = invoke_virtual(mut state, fn_va, [facet_va, ch.to_u64(), 0, 0, 0, 0, 0, 0, 0])?
+    .Some(if kind == KIND_CHAR { low_u8(r).to_u16() } else { low_u16(r) })
+}
+
+/// Snapshot of `std::numpunct<T>` fields.
+pub struct NumPunct {
+    pub decimal: u16
+    pub thousands: u16
+    pub grouping: Vec<u8>
+    pub falsename: Vec<u16>
+    pub truename: Vec<u16>
+}
+
+pub fn numpunct_default() -> NumPunct {
+    let fn_v: Vec<u16> = Vec.with_capacity(5u64)
+    fn_v.push(c16('f'))
+    fn_v.push(c16('a'))
+    fn_v.push(c16('l'))
+    fn_v.push(c16('s'))
+    fn_v.push(c16('e'))
+    let tn_v: Vec<u16> = Vec.with_capacity(4u64)
+    tn_v.push(c16('t'))
+    tn_v.push(c16('r'))
+    tn_v.push(c16('u'))
+    tn_v.push(c16('e'))
+    NumPunct {
+        decimal: c16('.')
+        thousands: c16(',')
+        grouping: Vec.new()
+        falsename: move fn_v
+        truename: move tn_v
+    }
+}
+
+priv fn numpunct_call_str(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    facet_va: u64,
+    slot: u64,
+    width: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let fn_va = vtable_slot(facet_va, slot)
+    if fn_va == 0u64 { return .None }
+    let (buf_va, saved) = scratch_push(mut state, bstr_size(ver))?
+    wr_zero(buf_va, bstr_size(ver))
+    let ret = invoke_virtual(mut state, fn_va, [facet_va, buf_va, 0, 0, 0, 0, 0, 0, 0])
+    let res = if ret == .Some(buf_va) {
+        bstr_take_units(mut state, ver, buf_va, width)
+    } else {
+        .None
+    }
+    scratch_pop(mut state, saved)
+    res
+}
+
+pub fn read_numpunct(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    imp: u64,
+    kind: u8,
+) -> Option<NumPunct> needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let k = if ver == 60u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    let id_va = match k {
+        KIND_CHAR => state.slab.aux_id_vas[AUX_ID_NUMPUNCT_D]
+        KIND_WIDE => state.slab.aux_id_vas[AUX_ID_NUMPUNCT_W]
+        _ => state.slab.aux_id_vas[AUX_ID_NUMPUNCT_G]
+    }
+    let p = locimp_getfacet(imp, id_cell_value(id_va))
+    if p == 0u64 { return .Some(numpunct_default()) }
+    let shift: u64 = if ver <= 100u8 { 2u64 } else { 0u64 }
+    let w: u64 = if kind == KIND_CHAR { 1u64 } else { 2u64 }
+    let f_dec = vtable_slot(p, 3u64 - shift)
+    let f_tho = vtable_slot(p, 4u64 - shift)
+    if f_dec == 0u64 || f_tho == 0u64 { return .None }
+    let r_dec = invoke_virtual(mut state, f_dec, [p, 0, 0, 0, 0, 0, 0, 0, 0])?
+    let r_tho = invoke_virtual(mut state, f_tho, [p, 0, 0, 0, 0, 0, 0, 0, 0])?
+    let grp_u = numpunct_call_str(mut state, ver, p, 5u64 - shift, 1u64)?
+    let grouping: Vec<u8> = Vec.with_capacity(grp_u.len())
+    for i in 0u64..grp_u.len() { grouping.push((grp_u[i] & 0xFFu16).to_u8()) }
+    let falsename = numpunct_call_str(mut state, ver, p, 6u64 - shift, w)?
+    let truename = numpunct_call_str(mut state, ver, p, 7u64 - shift, w)?
+    .Some(NumPunct {
+        decimal: if kind == KIND_CHAR { low_u8(r_dec).to_u16() } else { low_u16(r_dec) }
+        thousands: if kind == KIND_CHAR { low_u8(r_tho).to_u16() } else { low_u16(r_tho) }
+        grouping: move grouping
+        falsename: move falsename
+        truename: move truename
+    })
+}

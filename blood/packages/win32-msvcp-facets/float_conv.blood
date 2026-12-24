@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Microsoft STL stl/src/{xwstod,xwstof}.cpp and
+// Wine 12.0-rc2 dlls/msvcp90/locale.c (Copyright 2010 Piotr Caban for CodeWeavers).
+// Upstream: crates/win32-rt/src/misc/msvcp140/{wide_parse,num_get,num_put}.rs.
+
+/// Exact integer/floating-point parsing & formatting helpers for `num_get`,
+/// `num_put`, `money_put`, and `wide_parse` (`_WStod{,x}`, `_WStof{,x}`, `_WStold{,x}`).
+namespace win32_msvcp_facets
+
+pub fn digit_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+/// Parse an unsigned 64-bit integer prefix with MSVC `strtoull` / `_Stoullx` semantics.
+/// Returns `(value, consumed_bytes, err)`.
+pub fn parse_u64_msvc(bytes: [u8], base_in: i32) -> (u64, u64, i32) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && (c_ctype_mask(bytes[i]) & CT_SPACE) != 0u16 { i += 1u64 }
+    let neg = false
+    if i < n && (bytes[i] == '-' || bytes[i] == '+') {
+        neg = bytes[i] == '-'
+        i += 1u64
+    }
+    if base_in != 0 && (base_in < 2 || base_in > 36) {
+        return (0u64, 0u64, ERRNO_EINVAL)
+    }
+    let base = base_in
+    if base == 0 || base == 16 {
+        if i + 2u64 <= n && bytes[i] == '0' && (bytes[i + 1u64] == 'x' || bytes[i + 1u64] == 'X') {
+            if i + 2u64 < n && digit_val(bytes[i + 2u64]) >= 0 && digit_val(bytes[i + 2u64]) < 16 {
+                base = 16
+                i += 2u64
+            } else if base == 0 {
+                base = 8
+            }
+        }
+    }
+    if base == 0 {
+        base = if i < n && bytes[i] == '0' { 8 } else { 10 }
+    }
+    let start = i
+    let bu = base.cast_unsigned().to_u64()
+    let acc: u64 = 0u64
+    let overflow = false
+    while i < n {
+        let dv = digit_val(bytes[i])
+        if dv < 0 || dv >= base { break }
+        let du = dv.cast_unsigned().to_u64()
+        if !overflow {
+            let max_mul = (std.u64.MAX - du) / bu
+            if acc > max_mul {
+                overflow = true
+            } else {
+                acc = acc * bu + du
+            }
+        }
+        i += 1u64
+    }
+    if i == start { return (0u64, 0u64, 0) }
+    if overflow { return (std.u64.MAX, i, ERRNO_ERANGE) }
+    let res = if neg { wrap_sub64(0u64, acc) } else { acc }
+    (res, i, 0)
+}
+
+/// Parse a signed 64-bit integer prefix with MSVC `strtoll` / `_Stollx` semantics.
+pub fn parse_i64_msvc(bytes: [u8], base_in: i32) -> (i64, u64, i32) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && (c_ctype_mask(bytes[i]) & CT_SPACE) != 0u16 { i += 1u64 }
+    let neg = false
+    if i < n && (bytes[i] == '-' || bytes[i] == '+') {
+        neg = bytes[i] == '-'
+        i += 1u64
+    }
+    let sub = bytes[i..n]
+    if sub.len() > 0u64 && (sub[0] == '+' || sub[0] == '-') {
+        return (0, 0u64, 0)
+    }
+    let (mag, used, err) = parse_u64_msvc(sub, base_in)
+    if used == 0u64 { return (0, 0u64, err) }
+    let end = i + used
+    if neg {
+        let limit: u64 = 0x8000_0000_0000_0000u64
+        if err != 0 || mag >= limit {
+            let rerr = if err != 0 || mag > limit { ERRNO_ERANGE } else { 0 }
+            return (std.i64.MIN, end, rerr)
+        }
+        (wrap_sub64(0u64, mag).cast_signed(), end, 0)
+    } else {
+        let limit: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+        if err != 0 || mag > limit {
+            return (std.i64.MAX, end, ERRNO_ERANGE)
+        }
+        (mag.cast_signed(), end, 0)
+    }
+}
+
+pub fn parse_u32_msvc(bytes: [u8], base_in: i32) -> (u32, u64, i32) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && (c_ctype_mask(bytes[i]) & CT_SPACE) != 0u16 { i += 1u64 }
+    let neg = false
+    if i < n && (bytes[i] == '-' || bytes[i] == '+') {
+        neg = bytes[i] == '-'
+        i += 1u64
+    }
+    let (mag, used, err) = parse_u64_msvc(bytes[i..n], base_in)
+    if used == 0u64 { return (0u32, 0u64, err) }
+    let end = i + used
+    if err != 0 || mag > 0xFFFF_FFFFu64 {
+        return (0xFFFF_FFFFu32, end, ERRNO_ERANGE)
+    }
+    let v = mag.to_u32()
+    let res = if neg { (wrap_sub64(0u64, v.to_u64()) & 0xFFFF_FFFFu64).to_u32() } else { v }
+    (res, end, 0)
+}
+
+pub fn parse_i32_msvc(bytes: [u8], base_in: i32) -> (i32, u64, i32) {
+    let (v, used, err) = parse_i64_msvc(bytes, base_in)
+    if used == 0u64 { return (0, 0u64, err) }
+    if err != 0 || v > std.i32.MAX.to_i64() {
+        return (std.i32.MAX, used, ERRNO_ERANGE)
+    }
+    if v < std.i32.MIN.to_i64() {
+        return (std.i32.MIN, used, ERRNO_ERANGE)
+    }
+    (v.to_i32(), used, 0)
+}
+
+/// Format an integer `num_get`/`num_put` spelling in binary/octal/dec/hex.
+pub fn format_uint_base(val_in: u64, radix: u64, upper: bool) -> Vec<u8> {
+    if val_in == 0u64 {
+        let z: Vec<u8> = Vec.with_capacity(1u64)
+        z.push('0')
+        return move z
+    }
+    let rev: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    let v = val_in
+    while v > 0u64 {
+        let d = (v % radix).to_u8()
+        rev[n] = if d < 10u8 { '0' + d } else if upper { 'A' + (d - 10u8) } else { 'a' + (d - 10u8) }
+        v = v / radix
+        n += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(rev[n - 1u64 - i])
+    }
+    move out
+}
+
+pub fn format_i64_dec(val: i64, show_pos: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(24u64)
+    let mag: u64 = if val < 0 {
+        out.push('-')
+        wrap_sub64(0u64, val.cast_unsigned())
+    } else {
+        if show_pos { out.push('+') }
+        val.cast_unsigned()
+    }
+    let digs = format_uint_base(mag, 10u64, false)
+    for i in 0u64..digs.len() { out.push(digs[i]) }
+    move out
+}
+
+pub fn push_i64_bytes(mut out: Vec<u8>, val: i64) {
+    let s = format_i64_dec(val, false)
+    for i in 0u64..s.len() { out.push(s[i]) }
+}
+
+// ---------------------------------------------------------------------------
+// Exact hexadecimal float (`0x...p...`) & decimal float scanner
+// ---------------------------------------------------------------------------
+
+priv fn eq_ascii_ci(bytes: [u8], pos: u64, lit: str) -> bool {
+    let raw = std.bytes.of_str(lit)
+    if pos + raw.len() > bytes.len() { return false }
+    for i in 0u64..raw.len() {
+        if ascii_lower(bytes[pos + i]) != raw[i] { return false }
+    }
+    true
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+priv fn sat_mul10_add_i64(a: i64, d: i64) -> i64 {
+    if a > (std.i64.MAX - d) / 10 { return std.i64.MAX }
+    a * 10 + d
+}
+
+/// Round `(sig, exp2, sticky)` (value = `sig * 2^exp2`, `sig` normalized with
+/// bit 55 as MSB when nonzero, plus `sticky` low bits) to IEEE-754 binary64
+/// round-to-nearest-even. Returns `(f64, range_err)`.
+priv fn pack_f64_from_hex(neg: bool, sig_in: u64, exp2_in: i64, sticky_in: bool) -> (f64, bool) {
+    let sign_bit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0u64 }
+    if sig_in == 0u64 {
+        return (std.f64.from_bits(sign_bit), false)
+    }
+    let lz = std.u64.leading_zeros(sig_in)
+    let msb: i64 = (63u64 - lz).cast_signed()
+    // True exponent e such that value = 1.xxxx * 2^e
+    let e = sat_add_i64(exp2_in, msb)
+    // Shift `sig_in` so MSB is at bit 52 (plus guard/round/sticky at bits below).
+    let mant: u64 = 0u64
+    let guard = false
+    let sticky = sticky_in
+    let biased: i64 = e + 1023
+    let shift: i64 = msb - 52
+    if biased <= 0 {
+        shift = shift + (1 - biased)
+        biased = 0
+    }
+    if shift < 0 {
+        let lsh = (0 - shift).cast_unsigned()
+        if lsh < 64u64 { mant = sig_in << lsh }
+    } else if shift == 0 {
+        mant = sig_in
+    } else if shift <= 64 {
+        let rsh = shift.cast_unsigned()
+        guard = ((sig_in >> (rsh - 1u64)) & 1u64) != 0u64
+        if rsh > 1u64 {
+            let mask = (1u64 << (rsh - 1u64)) - 1u64
+            sticky = sticky || (sig_in & mask) != 0u64
+        }
+        mant = if rsh == 64u64 { 0u64 } else { sig_in >> rsh }
+    } else {
+        sticky = true
+        mant = 0u64
+    }
+    // Round to nearest, ties to even.
+    let round_up = guard && (sticky || (mant & 1u64) != 0u64)
+    if round_up {
+        mant += 1u64
+        if biased == 0 && mant == (1u64 << 52u64) {
+            biased = 1
+        } else if biased > 0 && mant == (1u64 << 53u64) {
+            mant = mant >> 1u64
+            biased += 1
+        }
+    }
+    if biased >= 2047 {
+        return (std.f64.from_bits(sign_bit | 0x7FF0_0000_0000_0000u64), true)
+    }
+    let frac = mant & 0x000F_FFFF_FFFF_FFFFu64
+    let bits = sign_bit | (biased.cast_unsigned() << 52u64) | frac
+    let underflow = biased == 0 && frac == 0u64
+    (std.f64.from_bits(bits), underflow)
+}
+
+priv fn scan_hex_float(bytes: [u8], start_after_0x: u64, neg: bool) -> (f64, u64, bool, bool) {
+    let n = bytes.len()
+    let i = start_after_0x
+    let sig: u64 = 0u64
+    let sig_nibbles: u32 = 0u32
+    let sticky = false
+    let exp2: i64 = 0
+    let any = false
+    while i < n {
+        let dv = digit_val(bytes[i])
+        if dv < 0 || dv >= 16 { break }
+        any = true
+        let d = dv.cast_unsigned().to_u64()
+        if sig != 0u64 || d != 0u64 {
+            if sig_nibbles < 15u32 {
+                sig = (sig << 4u64) | d
+                sig_nibbles += 1u32
+            } else {
+                exp2 = sat_add_i64(exp2, 4)
+                if d != 0u64 { sticky = true }
+            }
+        }
+        i += 1u64
+    }
+    if i < n && bytes[i] == '.' {
+        i += 1u64
+        while i < n {
+            let dv = digit_val(bytes[i])
+            if dv < 0 || dv >= 16 { break }
+            any = true
+            let d = dv.cast_unsigned().to_u64()
+            if sig != 0u64 || d != 0u64 {
+                if sig_nibbles < 15u32 {
+                    sig = (sig << 4u64) | d
+                    sig_nibbles += 1u32
+                    exp2 = sat_add_i64(exp2, -4)
+                } else {
+                    if d != 0u64 { sticky = true }
+                }
+            }
+            i += 1u64
+        }
+    }
+    if !any { return (0.0, 0u64, false, false) }
+    if i < n && (bytes[i] == 'p' || bytes[i] == 'P') {
+        let save = i
+        i += 1u64
+        let eneg = false
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+            eneg = bytes[i] == '-'
+            i += 1u64
+        }
+        let estart = i
+        let ev: i64 = 0
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            ev = sat_mul10_add_i64(ev, (bytes[i] - '0').to_i64())
+            i += 1u64
+        }
+        if i == estart {
+            i = save
+        } else {
+            exp2 = sat_add_i64(exp2, if eneg { -ev } else { ev })
+        }
+    }
+    let (v, rng) = pack_f64_from_hex(neg, sig, exp2, sticky)
+    (v, i, rng, true)
+}
+
+/// Scan a C-locale floating-point prefix (decimal, hexfloat, `inf`, `nan`).
+/// Returns `(value, consumed_bytes, range_error)`.
+pub fn scan_float_bytes(bytes: [u8]) -> (f64, u64, bool) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && (c_ctype_mask(bytes[i]) & CT_SPACE) != 0u16 { i += 1u64 }
+    let tok_start = i
+    let neg = false
+    if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+        neg = bytes[i] == '-'
+        i += 1u64
+    }
+    if eq_ascii_ci(bytes, i, "infinity") {
+        let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        return (v, i + 8u64, false)
+    }
+    if eq_ascii_ci(bytes, i, "inf") {
+        let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        return (v, i + 3u64, false)
+    }
+    if eq_ascii_ci(bytes, i, "nan") {
+        let v = std.f64.from_bits(if neg { 0xFFF8_0000_0000_0000u64 } else { 0x7FF8_0000_0000_0000u64 })
+        return (v, i + 3u64, false)
+    }
+    if i + 2u64 <= n && bytes[i] == '0' && (bytes[i + 1u64] == 'x' || bytes[i + 1u64] == 'X') {
+        let (hv, hend, hrng, hok) = scan_hex_float(bytes, i + 2u64, neg)
+        if hok { return (hv, hend, hrng) }
+    }
+    let any = false
+    let nonzero = false
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+        any = true
+        if bytes[i] != '0' { nonzero = true }
+        i += 1u64
+    }
+    if i < n && bytes[i] == '.' {
+        i += 1u64
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            any = true
+            if bytes[i] != '0' { nonzero = true }
+            i += 1u64
+        }
+    }
+    if !any { return (0.0, 0u64, false) }
+    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        let save = i
+        i += 1u64
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1u64 }
+        let estart = i
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1u64 }
+        if i == estart { i = save }
+    }
+    let slice = bytes[tok_start..i]
+    let v = (try std.num.parse_f64_bytes(slice)).ok() ?? 0.0
+    if std.f64.is_infinite(v) {
+        return (v, i, true)
+    }
+    if nonzero && v == 0.0 {
+        let z: f64 = if neg { -0.0 } else { 0.0 }
+        return (z, i, true)
+    }
+    (v, i, false)
+}
+
+// ---------------------------------------------------------------------------
+// Exact float formatting (`%a`/`%A` hexfloat + `%f`/`%e`/`%g` via exact / CRT)
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit_char(d: u8, upper: bool) -> u8 {
+    if d < 10u8 { '0' + d } else if upper { 'A' + (d - 10u8) } else { 'a' + (d - 10u8) }
+}
+
+priv fn format_hex_float(bits: u64, show_pos: bool, show_point: bool, upper: bool, prec: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let neg = (bits >> 63u64) != 0u64
+    let raw_exp = ((bits >> 52u64) & 0x7FFu64).to_i64()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if neg { out.push('-') } else if show_pos { out.push('+') }
+    out.push('0')
+    out.push(if upper { 'X' } else { 'x' })
+    if raw_exp == 0 && frac == 0u64 {
+        out.push('0')
+        if prec > 0 {
+            out.push('.')
+            let n = if prec > 1100 { 1100u64 } else { prec.cast_unsigned() }
+            for _ in 0u64..n { out.push('0') }
+        } else if show_point {
+            out.push('.')
+        }
+        out.push(if upper { 'P' } else { 'p' })
+        out.push('+')
+        out.push('0')
+        return move out
+    }
+    let exp2: i64 = 0
+    let mant: u64 = 0u64
+    if raw_exp == 0 {
+        // Subnormal: normalize to 1.xxxx * 2^exp2 (MSVC UCRT emits normalized `1.`).
+        let lz = std.u64.leading_zeros(frac)
+        let sh = lz - 11u64
+        mant = (frac << sh) & 0x000F_FFFF_FFFF_FFFFu64
+        exp2 = -1022 - sh.cast_signed()
+    } else {
+        mant = frac
+        exp2 = raw_exp - 1023
+    }
+    let lead: u8 = 1u8
+    let nibs: [u8; 13] = [0u8; 13]
+    for ni in 0u64..13u64 {
+        nibs[ni] = ((mant >> ((12u64 - ni) * 4u64)) & 0xFu64).to_u8()
+    }
+    let keep: u64 = 13u64
+    let extra_z: u64 = 0u64
+    if prec < 0 {
+        while keep > 0u64 && nibs[keep - 1u64] == 0u8 { keep -= 1u64 }
+    } else if prec < 13 {
+        keep = prec.cast_unsigned()
+        let first_drop = nibs[keep]
+        let rest_nz = false
+        for j in (keep + 1u64)..13u64 {
+            if nibs[j] != 0u8 { rest_nz = true }
+        }
+        let prev_odd = if keep == 0u64 { (lead & 1u8) != 0u8 } else { (nibs[keep - 1u64] & 1u8) != 0u8 }
+        let up = first_drop > 8u8 || (first_drop == 8u8 && (rest_nz || prev_odd))
+        if up {
+            let carry: u8 = 1u8
+            let k = keep
+            while k > 0u64 && carry != 0u8 {
+                k -= 1u64
+                let s = nibs[k] + carry
+                if s >= 16u8 {
+                    nibs[k] = 0u8
+                } else {
+                    nibs[k] = s
+                    carry = 0u8
+                }
+            }
+            if carry != 0u8 {
+                lead += 1u8
+                if lead == 2u8 {
+                    lead = 1u8
+                    exp2 += 1
+                }
+            }
+        }
+    } else {
+        let p_u = if prec > 1100 { 1100u64 } else { prec.cast_unsigned() }
+        extra_z = p_u - 13u64
+    }
+    out.push('0' + lead)
+    if keep > 0u64 || extra_z > 0u64 || show_point {
+        out.push('.')
+        for ni in 0u64..keep { out.push(hex_digit_char(nibs[ni], upper)) }
+        for _ in 0u64..extra_z { out.push('0') }
+    }
+    out.push(if upper { 'P' } else { 'p' })
+    if exp2 >= 0 {
+        out.push('+')
+        push_i64_bytes(mut out, exp2)
+    } else {
+        push_i64_bytes(mut out, exp2)
+    }
+    move out
+}
+
+pub fn build_float_fmt(flags: i32, spec: u8, legacy: bool) -> Vec<u8> {
+    let fmt: Vec<u8> = Vec.with_capacity(8u64)
+    fmt.push('%')
+    if (flags & FMT_SHOWPOS) != 0 { fmt.push('+') }
+    if (flags & FMT_SHOWPOINT) != 0 { fmt.push('#') }
+    fmt.push('.')
+    fmt.push('*')
+    if spec != 0u8 { fmt.push(spec) }
+    let ff_bits = flags & FMT_FLOATFIELD
+    let conv: u8 = if ff_bits == FMT_SCIENTIFIC {
+        'e'
+    } else if ff_bits == FMT_FIXED {
+        'f'
+    } else if ff_bits == FMT_FLOATFIELD {
+        'a'
+    } else {
+        'g'
+    }
+    if (flags & FMT_UPPER) != 0 && !(legacy && conv == 'f') {
+        fmt.push(ascii_upper(conv))
+    } else {
+        fmt.push(conv)
+    }
+    fmt.push(0u8)
+    move fmt
+}
+
+/// Format a binary64 value per `num_put` `Spelling::float`.
+/// Returns `Option<(bytes, extra_zeroes)>`.
+pub fn format_float_msvc(
+    value: f64,
+    flags: i32,
+    precision: i64,
+    legacy: bool,
+) -> Option<(Vec<u8>, u64)> needs { port_guest_mem.GuestMemSys } {
+    let bits = std.f64.to_bits(value)
+    let finite = std.f64.is_finite(value)
+    let ff = flags & FMT_FLOATFIELD
+    let requested = if ff == FMT_FLOATFIELD {
+        -1
+    } else if precision < 0 {
+        6
+    } else {
+        precision
+    }
+    if finite && ff == FMT_FLOATFIELD {
+        let out = format_hex_float(
+            bits,
+            (flags & FMT_SHOWPOS) != 0,
+            (flags & FMT_SHOWPOINT) != 0,
+            (flags & FMT_UPPER) != 0,
+            requested,
+        )
+        return .Some((move out, 0u64))
+    }
+    let effective = if requested > 1100 { 1100 } else { requested }
+    let opts = win32_crt.CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
+    if legacy {
+        opts = opts | win32_crt.CRT_PRINTF_LEGACY_MSVCRT_COMPATIBILITY | win32_crt.CRT_PRINTF_LEGACY_THREE_DIGIT_EXPONENTS
+    } else {
+        opts = opts | win32_crt.CRT_PRINTF_STANDARD_ROUNDING
+    }
+    let eff_flags = if finite || (flags & FMT_SHOWPOINT) == 0 { flags } else { flags - FMT_SHOWPOINT }
+    let fmt_z = build_float_fmt(eff_flags, 0u8, legacy)
+    let fmt = fmt_z[0u64..(fmt_z.len() - 1u64)]
+    let wargs = win32_crt.Win64Args {
+        rcx: effective.cast_unsigned()
+        rdx: bits
+        r8: 0u64
+        r9: 0u64
+        stack_args_va: 0u64
+    }
+    let pargs = win32_crt.PrintfArgs.from_win64(wargs, 0u64)
+    let bytes = match win32_crt.format_printf(fmt, mut pargs, opts) {
+        .Ok(b) => move b
+        .Err(_) => return .None
+    }
+    let extra: u64 = if finite && (flags & (FMT_FLOATFIELD | FMT_SHOWPOINT)) != 0 && requested > effective {
+        (requested - effective).cast_unsigned()
+    } else {
+        0u64
+    }
+    .Some((move bytes, extra))
+}
+
+/// Format a non-negative or negative `f64` for `money_put` (`%.0Lf` with `1e35` reduction).
+pub fn format_money_number(val_in: f64) -> Option<(Vec<u8>, u64, bool)> needs { port_guest_mem.GuestMemSys } {
+    if !std.f64.is_finite(val_in) { return .None }
+    let neg = val_in < 0.0
+    let v = if neg { -val_in } else { val_in }
+    let extra: u64 = 0u64
+    while v >= 1.0e35 && extra < 5000u64 {
+        v = v / 1.0e10
+        extra += 10u64
+    }
+    let fmt = std.bytes.of_str("%.0f")
+    let wargs = win32_crt.Win64Args {
+        rcx: std.f64.to_bits(v)
+        rdx: 0u64
+        r8: 0u64
+        r9: 0u64
+        stack_args_va: 0u64
+    }
+    let pargs = win32_crt.PrintfArgs.from_win64(wargs, 0u64)
+    let bytes = match win32_crt.format_printf(fmt.view_of(), mut pargs, win32_crt.CRT_PRINTF_STANDARD_ROUNDING) {
+        .Ok(b) => move b
+        .Err(_) => return .None
+    }
+    .Some((move bytes, extra, neg))
+}
+
+// ---------------------------------------------------------------------------
+// `wide_parse`: `_WStod`, `_WStodx`, `_WStof`, `_WStofx`, `_WStold`, `_WStoldx`
+// ---------------------------------------------------------------------------
+
+priv fn pow10_f64(pten: i32) -> f64 {
+    if pten > 308 { return std.f64.INFINITY }
+    if pten < -324 { return 0.0 }
+    std.f64.pow(10.0, pten.to_f64())
+}
+
+priv fn pow10_f32(pten: i32) -> f32 {
+    if pten > 38 { return std.f32.INFINITY }
+    if pten < -45 { return 0.0f32 }
+    std.f32.pow(10.0f32, pten.to_f32())
+}
+
+priv fn read_ascii_wide_prefix(text_va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    if text_va == 0u64 { return move out }
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let w = rd_u16(text_va + i * 2u64)
+        if w == 0u16 || w > 0x7Fu16 { break }
+        if out.len() == out.cap() { out.reserve(64u64) }
+        out.push(w.to_u8())
+        i += 1u64
+    }
+    move out
+}
+
+pub fn wp_wstodx(
+    mut state: MsvcpFacetsState,
+    text_va: u64,
+    end_va: u64,
+    pten: i32,
+    perr_va: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let saved = host_get_errno(state)
+    host_set_errno(mut state, 0)
+    let raw = read_ascii_wide_prefix(text_va)
+    let (value, used, range) = scan_float_bytes(raw.view_of())
+    if end_va != 0u64 {
+        wr_u64(end_va, if text_va == 0u64 { 0u64 } else { text_va + used * 2u64 })
+    }
+    let parse_err = if range { ERRNO_ERANGE } else { host_get_errno(state) }
+    if perr_va != 0u64 { wr_i32(perr_va, parse_err) }
+    host_set_errno(mut state, saved)
+    if pten == 0 { return value }
+    let factor = pow10_f64(pten)
+    if std.f64.is_infinite(factor) || factor == 0.0 {
+        host_set_errno(mut state, ERRNO_ERANGE)
+    }
+    value * factor
+}
+
+pub fn wp_wstofx(
+    mut state: MsvcpFacetsState,
+    text_va: u64,
+    end_va: u64,
+    pten: i32,
+    perr_va: u64,
+) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let saved = host_get_errno(state)
+    host_set_errno(mut state, 0)
+    let raw = read_ascii_wide_prefix(text_va)
+    let (dval, used, drange) = scan_float_bytes(raw.view_of())
+    if end_va != 0u64 {
+        wr_u64(end_va, if text_va == 0u64 { 0u64 } else { text_va + used * 2u64 })
+    }
+    let value = dval.to_f32()
+    let frange = drange || (std.f64.is_finite(dval) && dval != 0.0 && (std.f32.is_infinite(value) || value == 0.0f32))
+    let parse_err = if frange { ERRNO_ERANGE } else { host_get_errno(state) }
+    if perr_va != 0u64 { wr_i32(perr_va, parse_err) }
+    host_set_errno(mut state, saved)
+    if pten == 0 { return value }
+    let factor = pow10_f32(pten)
+    if std.f32.is_infinite(factor) || factor == 0.0f32 {
+        host_set_errno(mut state, ERRNO_ERANGE)
+    }
+    value * factor
+}

@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{msvcp90.h,string.c,locale.c}
+// and dlls/msvcp{60,80,90}/*.spec.
+// Copyright 2010 Piotr Caban for CodeWeavers.
+// ABI references: Microsoft STL vs-2019-16.5 stl/inc/{xlocmon,xlocale,xlocinfo.h}.
+// Upstream: crates/win32-rt/src/misc/msvcp140/{money.rs,money/legacy.rs,money/legacy/punct.rs}.
+
+/// MSVC monetary punctuation (`money_base`, `_Mpunct<T>`, `moneypunct<T, Intl>`)
+/// and static `money_put` `_Put` / `_Rep` helpers across VC6, VC8, VC9, and VC14.
+namespace win32_msvcp_facets
+
+// `money_base::pattern` field bytes: '$' = symbol, '+' = sign, 'v' = value, ' ' = space, 'x' = none.
+pub const PAT_SYMBOL: u8 = 0x24u8
+pub const PAT_SIGN: u8 = 0x2Bu8
+pub const PAT_VALUE: u8 = 0x76u8
+pub const PAT_SPACE: u8 = 0x20u8
+pub const PAT_NONE: u8 = 0x78u8
+
+pub const DEFAULT_MONEY_PAT: [u8; 4] = [PAT_SYMBOL, PAT_SIGN, PAT_NONE, PAT_VALUE]
+pub const VC6_DEFAULT_MONEY_PAT: [u8; 4] = [PAT_SYMBOL, PAT_SIGN, PAT_VALUE, PAT_NONE]
+
+// Offsets inside `Punct<T>` (`0x78` bytes in VC14, `0x50` in VC8/9, `0x48` in VC6).
+pub const PUNCT_OFF_GROUPING: u64 = 0x10u64
+pub const PUNCT_OFF_DECIMAL: u64 = 0x18u64
+pub const PUNCT_OFF_THOUSANDS_1: u64 = 0x19u64
+pub const PUNCT_OFF_THOUSANDS_2: u64 = 0x1Au64
+pub const PUNCT_OFF_CURRENCY: u64 = 0x20u64
+pub const PUNCT_OFF_PLUS: u64 = 0x28u64
+pub const PUNCT_OFF_MINUS: u64 = 0x30u64
+pub const PUNCT_OFF_DIGITS: u64 = 0x38u64
+pub const PUNCT_OFF_POSITIVE: u64 = 0x3Cu64
+pub const PUNCT_OFF_NEGATIVE: u64 = 0x40u64
+pub const PUNCT_OFF_INTL: u64 = 0x44u64
+pub const PUNCT_OFF_CVT: u64 = 0x48u64
+
+pub const PUNCT_SIZE_60: u64 = 72u64
+pub const PUNCT_SIZE_80: u64 = 80u64
+pub const PUNCT_SIZE_140: u64 = 120u64
+
+/// Build the VC8..VC14 four-byte `money_base::pattern` from CRT `lconv` flags.
+pub fn money_pattern(intl: bool, space: u8, precedes: u8, position: u8) -> [u8; 4] {
+    if intl || space > 2u8 || precedes > 1u8 || position > 4u8 {
+        return DEFAULT_MONEY_PAT
+    }
+    let first = if precedes == 1u8 { PAT_SYMBOL } else { PAT_VALUE }
+    let second = if precedes == 1u8 { PAT_VALUE } else { PAT_SYMBOL }
+    let prec0: u64 = if precedes == 0u8 { 1u64 } else { 0u64 }
+    let sign: u64 = match position {
+        0u8 => 0u64
+        1u8 => 0u64
+        2u8 => 2u64
+        3u8 => prec0
+        _ => 1u64 + prec0
+    }
+    let fields: [u8; 3] = if sign == 0u64 {
+        [PAT_SIGN, first, second]
+    } else if sign == 1u64 {
+        [first, PAT_SIGN, second]
+    } else {
+        [first, second, PAT_SIGN]
+    }
+    let at: u64 = 3u64
+    let sep: u8 = PAT_NONE
+    if space == 0u8 {
+        at = 3u64
+        sep = PAT_NONE
+    } else if space == 1u8 {
+        let val_pos: u64 = if precedes == 1u8 {
+            if sign == 2u64 { 1u64 } else { 2u64 }
+        } else {
+            if sign == 0u64 { 1u64 } else { 0u64 }
+        }
+        at = val_pos + prec0
+        sep = PAT_SPACE
+    } else if position == 0u8 {
+        at = 1u64
+        sep = PAT_NONE
+    } else {
+        let bump: u64 = if position == 1u8 || position == 3u8 { 1u64 } else { 0u64 }
+        at = sign + bump
+        sep = PAT_SPACE
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < at {
+        out[i] = fields[i]
+        i += 1u64
+    }
+    out[at] = sep
+    let j: u64 = at
+    while j < 3u64 {
+        out[j + 1u64] = fields[j]
+        j += 1u64
+    }
+    out
+}
+
+/// Build the VC6 rotated four-byte `money_base::pattern`.
+pub fn money_pattern60(intl: bool, space: u8, precedes: u8, pos: u8) -> [u8; 4] {
+    if intl || space > 1u8 || precedes > 1u8 || pos > 4u8 {
+        return VC6_DEFAULT_MONEY_PAT
+    }
+    let base = money_pattern(false, space, precedes, 0u8)
+    let rot = (pos.to_u64()) % 4u64
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        out[i] = base[(i + rot) % 4u64]
+    }
+    out
+}
+
+priv fn wr_pattern(dst_va: u64, pat: [u8; 4]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..4u64 {
+        wr_u8(dst_va + i, pat[i])
+    }
+}
+
+priv fn rd_pattern(src_va: u64) -> [u8; 4] needs { port_guest_mem.GuestMemSys } {
+    [
+        rd_u8(src_va + 0u64),
+        rd_u8(src_va + 1u64),
+        rd_u8(src_va + 2u64),
+        rd_u8(src_va + 3u64),
+    ]
+}
+
+priv fn active_lconv_va(state: MsvcpFacetsState) -> u64 needs { MsvcpFacetsHost } {
+    let lc = MsvcpFacetsHost.localeconv_va()
+    if lc != 0u64 { lc } else { state.slab.c_lconv_va }
+}
+
+priv fn rd_first_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { 0u8 } else { rd_u8(va) }
+}
+
+priv fn rd_first_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { 0u16 } else { rd_u16(va) }
+}
+
+priv fn decode_short_text(
+    mut state: MsvcpFacetsState,
+    text_va: u64,
+    cp: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if text_va == 0u64 { return 0u64 }
+    let bytes = read_cstr(text_va, DEFAULT_MAX_STR_LEN)
+    let len = bytes.len()
+    if MsvcpFacetsHost.decode_cp(cp, bytes.view_of()) is .Some(units) {
+        return wcsdup_slice(mut state, units.view_of())
+    }
+    // Stop at the first incomplete or invalid multibyte byte prefix (matching `mbrtowc`).
+    let out: Vec<u16> = Vec.with_capacity(len)
+    let at: u64 = 0u64
+    while at < len {
+        let b = bytes[at]
+        if cp == 0u32 || b < 0x80u8 {
+            out.push(b.to_u16())
+            at += 1u64
+        } else if cp == 65001u32 {
+            let need: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                0u64
+            }
+            if need == 0u64 || at + need > len { break }
+            let .Some(chunk) = decode_utf8_strict_to_utf16(bytes[at..(at + need)]) else { break }
+            if chunk.len() != 1u64 { break }
+            out.push(chunk[0])
+            at += need
+        } else {
+            break
+        }
+    }
+    wcsdup_slice(mut state, out.view_of())
+}
+
+priv fn decode_short_char(
+    text_va: u64,
+    cp: u32,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if text_va == 0u64 { return 0u16 }
+    let b = rd_u8(text_va)
+    if b == 0u8 { return 0u16 }
+    let one: [u8; 1] = [b]
+    if MsvcpFacetsHost.decode_cp(cp, one) is .Some(units) {
+        if units.len() > 0u64 { return units[0] }
+    }
+    if cp == 0u32 || b < 0x80u8 { b.to_u16() } else { 0u16 }
+}
+
+priv fn money_punct_free_fields(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return }
+    let offs: [u64; 4] = [PUNCT_OFF_GROUPING, PUNCT_OFF_CURRENCY, PUNCT_OFF_PLUS, PUNCT_OFF_MINUS]
+    for i in 0u64..4u64 {
+        let p = rd_u64(this_va + offs[i])
+        wr_u64(this_va + offs[i], 0u64)
+        free_guest(mut state, p)
+    }
+}
+
+/// Populate `Punct<T>` fields at `this_va` from CRT `lconv` at `lc_va`.
+/// `ver == 60` writes 72 bytes (no `cvt`, rotated VC6 patterns);
+/// `ver <= 90` writes 80 bytes (8-byte `cvtvec`);
+/// `ver >= 140` writes 120 bytes (44-byte `Cvtvec`).
+priv fn money_punct_snapshot(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    ver: u8,
+    kind: u8,
+    intl: bool,
+    defaults: bool,
+    lc_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 || lc_va == 0u64 { return false }
+    let cp = MsvcpFacetsHost.lc_codepage()
+    let int_curr = rd_u64(lc_va + 0x18u64)
+    let curr = rd_u64(lc_va + 0x20u64)
+    let mon_dec = rd_u64(lc_va + 0x28u64)
+    let mon_tho = rd_u64(lc_va + 0x30u64)
+    let mon_grp = rd_u64(lc_va + 0x38u64)
+    let pos_sign = rd_u64(lc_va + 0x40u64)
+    let neg_sign = rd_u64(lc_va + 0x48u64)
+    let int_frac = rd_u8(lc_va + 0x50u64)
+    let frac = rd_u8(lc_va + 0x51u64)
+    let p_cs_prec = rd_u8(lc_va + 0x52u64)
+    let p_sep = rd_u8(lc_va + 0x53u64)
+    let n_cs_prec = rd_u8(lc_va + 0x54u64)
+    let n_sep = rd_u8(lc_va + 0x55u64)
+    let p_posn = rd_u8(lc_va + 0x56u64)
+    let n_posn = rd_u8(lc_va + 0x57u64)
+
+    let sym_a = if intl { int_curr } else { curr }
+    let pos_a = if p_posn > 4u8 { state.slab.c_empty_a } else { pos_sign }
+    let neg_a = if n_posn > 4u8 { state.slab.c_minus_a } else { neg_sign }
+
+    let group_p = strdup_guest(mut state, mon_grp)
+    let curr_p: u64 = 0u64
+    let plus_p: u64 = 0u64
+    let minus_p: u64 = 0u64
+    let dec_v: u16 = 0u16
+    let tho_v: u16 = 0u16
+    // Pre-VC10 runtimes predate the wide CRT `lconv` fields; decode narrow via `cp`.
+    let eff_kind = if ver <= 90u8 && kind == KIND_WIDE { KIND_SHORT } else { kind }
+    if eff_kind == KIND_CHAR {
+        dec_v = rd_first_u8(mon_dec).to_u16()
+        tho_v = rd_first_u8(mon_tho).to_u16()
+        curr_p = strdup_guest(mut state, sym_a)
+        plus_p = strdup_guest(mut state, pos_a)
+        minus_p = strdup_guest(mut state, neg_a)
+    } else if eff_kind == KIND_WIDE {
+        let w_int_curr = rd_u64(lc_va + 0x68u64)
+        let w_curr = rd_u64(lc_va + 0x70u64)
+        let w_dec = rd_u64(lc_va + 0x78u64)
+        let w_tho = rd_u64(lc_va + 0x80u64)
+        let w_pos = rd_u64(lc_va + 0x88u64)
+        let w_neg = rd_u64(lc_va + 0x90u64)
+        dec_v = rd_first_u16(w_dec)
+        tho_v = rd_first_u16(w_tho)
+        let sym_w = if intl { w_int_curr } else { w_curr }
+        let pos_w = if p_posn > 4u8 { state.slab.c_empty_w } else { w_pos }
+        let neg_w = if n_posn > 4u8 { state.slab.c_minus_w } else { w_neg }
+        curr_p = wcsdup_guest(mut state, sym_w)
+        plus_p = wcsdup_guest(mut state, pos_w)
+        minus_p = wcsdup_guest(mut state, neg_w)
+    } else {
+        dec_v = decode_short_char(mon_dec, cp)
+        tho_v = decode_short_char(mon_tho, cp)
+        curr_p = decode_short_text(mut state, sym_a, cp)
+        plus_p = decode_short_text(mut state, pos_a, cp)
+        minus_p = decode_short_text(mut state, neg_a, cp)
+    }
+
+    if group_p == 0u64 || curr_p == 0u64 || plus_p == 0u64 || minus_p == 0u64 {
+        free_guest(mut state, group_p)
+        free_guest(mut state, curr_p)
+        free_guest(mut state, plus_p)
+        free_guest(mut state, minus_p)
+        return false
+    }
+
+    wr_u64(this_va + PUNCT_OFF_GROUPING, group_p)
+    if kind == KIND_CHAR {
+        wr_u8(this_va + PUNCT_OFF_DECIMAL, (dec_v & 0xFFu16).to_u8())
+        wr_u8(this_va + PUNCT_OFF_THOUSANDS_1, (tho_v & 0xFFu16).to_u8())
+    } else {
+        wr_u16(this_va + PUNCT_OFF_DECIMAL, dec_v)
+        wr_u16(this_va + PUNCT_OFF_THOUSANDS_2, tho_v)
+    }
+    wr_u64(this_va + PUNCT_OFF_CURRENCY, curr_p)
+    wr_u64(this_va + PUNCT_OFF_PLUS, plus_p)
+    wr_u64(this_va + PUNCT_OFF_MINUS, minus_p)
+    let raw_d = if intl { int_frac } else { frac }
+    wr_i32(this_va + PUNCT_OFF_DIGITS, if raw_d < 127u8 { raw_d.to_i32() } else { 0 })
+    let pos_pat = if ver == 60u8 {
+        money_pattern60(intl, p_sep, p_cs_prec, p_posn)
+    } else {
+        money_pattern(intl || defaults, p_sep, p_cs_prec, p_posn)
+    }
+    let neg_pat = if ver == 60u8 {
+        money_pattern60(intl, n_sep, n_cs_prec, n_posn)
+    } else {
+        money_pattern(intl || defaults, n_sep, n_cs_prec, n_posn)
+    }
+    wr_pattern(this_va + PUNCT_OFF_POSITIVE, pos_pat)
+    wr_pattern(this_va + PUNCT_OFF_NEGATIVE, neg_pat)
+    if ver >= 140u8 {
+        wr_u8(this_va + PUNCT_OFF_INTL, if intl { 1u8 } else { 0u8 })
+        write_cvtvec14(this_va + PUNCT_OFF_CVT)
+    } else if ver > 60u8 {
+        wr_u64(this_va + PUNCT_OFF_CVT, read_cvtvec10())
+    }
+    true
+}
+
+priv fn money_punct_create14(
+    mut state: MsvcpFacetsState,
+    kind: u8,
+    intl: bool,
+    defaults: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let obj = alloc_guest(mut state, PUNCT_SIZE_140, true)
+    if obj == 0u64 { return 0u64 }
+    facet_ctor_modern(state, obj, 0u64)
+    wr_u64(obj, vtable_mon_p(state, 140u8, kind, true, intl))
+    let lc = active_lconv_va(state)
+    if !money_punct_snapshot(mut state, obj, 140u8, kind, intl, defaults, lc) {
+        money_punct_delete14(mut state, obj, 1u32)
+        return 0u64
+    }
+    obj
+}
+
+pub fn money_punct_delete14(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    money_punct_free_fields(mut state, this_va)
+    facet_dtor_modern(state, this_va)
+    if (flags & 1u32) != 0u32 {
+        free_guest(mut state, this_va)
+    }
+    this_va
+}
+
+pub fn money_punct_destroy_legacy(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return }
+    money_punct_free_fields(mut state, this_va)
+    facet_dtor_early(state, this_va)
+}
+
+pub fn money_punct_delete_legacy(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    money_punct_destroy_legacy(mut state, this_va)
+    if (flags & 1u32) != 0u32 {
+        free_guest(mut state, this_va)
+    }
+    this_va
+}
+
+priv fn money_punct_fill_legacy(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    ver: u8,
+    kind: u8,
+    defaults: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return false }
+    let intl = rd_u8(this_va + PUNCT_OFF_INTL) != 0u8
+    let lc = active_lconv_va(state)
+    money_punct_snapshot(mut state, this_va, ver, kind, intl, defaults, lc)
+}
+
+priv fn money_punct_construct_legacy(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    ver: u8,
+    kind: u8,
+    refs: u64,
+    intl: bool,
+    derived: bool,
+    defaults: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 { return 0u64 }
+    facet_ctor_early(state, this_va, refs)
+    wr_u8(this_va + PUNCT_OFF_INTL, if intl { 1u8 } else { 0u8 })
+    wr_u64(this_va, vtable_mon_p(state, ver, kind, derived, intl))
+    if money_punct_fill_legacy(mut state, this_va, ver, kind, defaults) {
+        this_va
+    } else {
+        facet_dtor_early(state, this_va)
+        0u64
+    }
+}
+
+priv fn money_punct_named_legacy(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    ver: u8,
+    kind: u8,
+    name_va: u64,
+    refs: u64,
+    intl: bool,
+    derived: bool,
+    defaults: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if !validate_locale_cstr(name_va) {
+        record_bad_locale_name(mut state, ver)
+        return 0u64
+    }
+    money_punct_construct_legacy(mut state, this_va, ver, kind, refs, intl, derived, defaults)
+}
+
+pub fn money_punct_capture_current(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    intl: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let sz = if ver == 60u8 { PUNCT_SIZE_60 } else { PUNCT_SIZE_80 }
+    let p = alloc_guest(mut state, sz, false)
+    if p == 0u64 { return 0u64 }
+    let r = money_punct_construct_legacy(mut state, p, ver, kind, 0u64, intl, true, false)
+    if r == 0u64 { free_guest(mut state, p) }
+    r
+}
+
+pub fn money_punct_create_legacy(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    intl: bool,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let sz = if ver == 60u8 { PUNCT_SIZE_60 } else { PUNCT_SIZE_80 }
+    let p = alloc_guest(mut state, sz, false)
+    if p == 0u64 { return 0u64 }
+    let name_va = locimp_name_va(ver, src_va, state.slab.c_name_a)
+    let defs = ver == 90u8 && src_va != 0u64
+    let r = money_punct_named_legacy(mut state, p, ver, kind, name_va, 0u64, intl, true, defs)
+    if r == 0u64 { free_guest(mut state, p) }
+    r
+}
+
+/// Public `_Getcat` helper for `moneypunct<T, Intl>` across VC6..VC9 and VC14.
+pub fn money_getcat(
+    mut state: MsvcpFacetsState,
+    ver: u8,
+    kind: u8,
+    intl: bool,
+    out_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if ver <= 90u8 {
+        if out_va != 0u64 && rd_u64(out_va) == 0u64 {
+            let p = if src_va == 0u64 {
+                money_punct_capture_current(mut state, ver, kind, intl)
+            } else {
+                money_punct_create_legacy(mut state, ver, kind, intl, src_va)
+            }
+            wr_u64(out_va, p)
+        }
+        return CAT_MONETARY
+    }
+    if ver < 140u8 { return std.u64.MAX }
+    if out_va != 0u64 && rd_u64(out_va) == 0u64 {
+        let obj = if src_va == 0u64 {
+            money_punct_create14(mut state, kind, intl, false)
+        } else {
+            let name_va = locimp_name_va(140u8, src_va, state.slab.c_name_a)
+            if validate_locale_cstr(name_va) {
+                money_punct_create14(mut state, kind, intl, true)
+            } else {
+                record_bad_locale_name(mut state, 140u8)
+                0u64
+            }
+        }
+        if obj != 0u64 {
+            wr_u64(out_va, obj)
+        }
+    }
+    CAT_MONETARY
+}
+
+// ---------------------------------------------------------------------------
+// Virtual / public `_Mpunct` field getters (shared by VC6..VC9 and VC14)
+// ---------------------------------------------------------------------------
+
+pub fn money_punct_do_decimal(this_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    if wide { rd_u16(this_va + PUNCT_OFF_DECIMAL).to_u64() } else { rd_u8(this_va + PUNCT_OFF_DECIMAL).to_u64() }
+}
+
+pub fn money_punct_do_thousands(this_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    if wide { rd_u16(this_va + PUNCT_OFF_THOUSANDS_2).to_u64() } else { rd_u8(this_va + PUNCT_OFF_THOUSANDS_1).to_u64() }
+}
+
+pub fn money_punct_do_digits(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0 }
+    rd_i32(this_va + PUNCT_OFF_DIGITS)
+}
+
+pub fn money_punct_do_pattern(this_va: u64, out_va: u64, neg: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || out_va == 0u64 { return 0u64 }
+    let off = if neg { PUNCT_OFF_NEGATIVE } else { PUNCT_OFF_POSITIVE }
+    wr_pattern(out_va, rd_pattern(this_va + off))
+    out_va
+}
+
+pub fn money_punct_do_string(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    out_va: u64,
+    ver: u8,
+    wide: bool,
+    slot: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    if this_va == 0u64 || out_va == 0u64 { return 0u64 }
+    let off = match slot {
+        3u8 => PUNCT_OFF_GROUPING
+        4u8 => PUNCT_OFF_CURRENCY
+        5u8 => PUNCT_OFF_PLUS
+        _ => PUNCT_OFF_MINUS
+    }
+    let text_va = rd_u64(this_va + off)
+    if text_va == 0u64 { return 0u64 }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let units: Vec<u16> = if wide {
+        read_wstr(text_va, DEFAULT_MAX_STR_LEN)
+    } else {
+        let bs = read_cstr(text_va, DEFAULT_MAX_STR_LEN)
+        let u: Vec<u16> = Vec.with_capacity(bs.len())
+        for i in 0u64..bs.len() {
+            u.push(bs[i].to_u16())
+        }
+        move u
+    }
+    bstr_construct_units(mut state, ver, out_va, width, units.view_of())
+}
+
+priv fn money_punct_query(
+    mut state: MsvcpFacetsState,
+    this_va: u64,
+    slot: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let fn_va = vtable_slot(this_va, slot)
+    if fn_va == 0u64 { return 0u64 }
+    invoke_virtual(mut state, fn_va, [this_va, out_va, 0, 0, 0, 0, 0, 0, 0]) ?? 0u64
+}
+
+priv fn money_base_refs(state: MsvcpFacetsState, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        facet_ctor_early(state, this_va, refs)
+        wr_u64(this_va, vtable_va(state, VT_MON_BASE))
+    }
+    this_va
+}
+
+/// Dispatch `money_base`, static `_Put`/`_Rep`, and `_Mpunct`/`moneypunct` opcodes (`130..=162`).
+pub fn dispatch_money_punct(
+    mut state: MsvcpFacetsState,
+    op: u8,
+    ver: u8,
+    kind: u8,
+    aux: u8,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
+    let intl = aux != 0u8
+    let wide = kind != 0u8
+    match op {
+        OP_MON_BASE_REFS => res_rax(money_base_refs(state, a.rcx, a.rdx))
+        OP_MON_BASE_DEFAULT => {
+            let _ = money_base_refs(state, a.rcx, 0u64)
+            res_rax(0u64)
+        }
+        OP_MON_BASE_DTOR => {
+            facet_dtor_early(state, a.rcx)
+            res_rax(0u64)
+        }
+        OP_MON_CAT60 => res_rax(CAT_MONETARY)
+        OP_MON_PUT_STATIC => {
+            let out_va = a.rcx
+            let first_va = a.rdx
+            let src_va = a.r8
+            let count = a.r9
+            if out_va == 0u64 || first_va == 0u64 || (src_va == 0u64 && count != 0u64) {
+                return res_rax(0u64)
+            }
+            let data_va = if ver == 60u8 || count == 0u64 { src_va } else { rd_u64(src_va + 8u64) }
+            res_rax(np_put_text_early(mut state, ver, kind, out_va, first_va, data_va, count))
+        }
+        OP_MON_REP_STATIC => {
+            let unit = if kind == KIND_CHAR { low_u8(a.r8).to_u16() } else { low_u16(a.r8) }
+            res_rax(np_rep_early(mut state, ver, kind, a.rcx, a.rdx, unit, a.r9))
+        }
+        OP_MON_P_TIDY => {
+            money_punct_free_fields(mut state, a.rcx)
+            res_rax(0u64)
+        }
+        OP_MON_P_DESTROY => {
+            money_punct_destroy_legacy(mut state, a.rcx)
+            res_rax(0u64)
+        }
+        OP_MON_P_DO_DECIMAL => res_rax(money_punct_do_decimal(a.rcx, wide))
+        OP_MON_P_DO_THOUSANDS => res_rax(money_punct_do_thousands(a.rcx, wide))
+        OP_MON_P_DO_DIGITS => res_i32(money_punct_do_digits(a.rcx))
+        OP_MON_P_DO_PATTERN => res_rax(money_punct_do_pattern(a.rcx, a.rdx, intl))
+        OP_MON_P_DO_STRING => res_rax(money_punct_do_string(mut state, a.rcx, a.rdx, ver, wide, aux))
+        OP_MON_P_NARROW => res_u8(low_u8(money_punct_query(mut state, a.rcx, aux.to_u64(), 0u64)))
+        OP_MON_P_WIDE => res_u16(low_u16(money_punct_query(mut state, a.rcx, aux.to_u64(), 0u64)))
+        OP_MON_P_DIGITS => res_i32(low_i32(money_punct_query(mut state, a.rcx, 7u64, 0u64)))
+        OP_MON_P_AGGREGATE => {
+            if a.rdx == 0u64 { return res_rax(0u64) }
+            res_rax(money_punct_query(mut state, a.rcx, aux.to_u64(), a.rdx))
+        }
+        OP_MON_P_MAKE60 => {
+            if a.rcx != 0u64 && a.rdx != 0u64 {
+                let p = money_pattern60(
+                    rd_u8(a.rcx + PUNCT_OFF_INTL) != 0u8,
+                    low_u8(a.r8),
+                    low_u8(a.r9),
+                    low_u8(a.arg(4u64)),
+                )
+                wr_pattern(a.rdx, p)
+            }
+            res_rax(0u64)
+        }
+        OP_MON_P_MAKE => {
+            if a.rcx != 0u64 && a.rdx != 0u64 {
+                let sp = low_u32(a.r8)
+                let pr = low_u32(a.r9)
+                let po = low_u32(a.arg(4u64))
+                let p = if sp > 2u32 || pr > 1u32 || po > 4u32 {
+                    DEFAULT_MONEY_PAT
+                } else {
+                    money_pattern(
+                        rd_u8(a.rcx + PUNCT_OFF_INTL) != 0u8,
+                        sp.to_u8(),
+                        pr.to_u8(),
+                        po.to_u8(),
+                    )
+                }
+                wr_pattern(a.rdx, p)
+            }
+            res_rax(0u64)
+        }
+        OP_MON_P_INIT => {
+            let _ = money_punct_fill_legacy(mut state, a.rcx, ver, kind, false)
+            res_rax(0u64)
+        }
+        OP_MON_P_INIT90 => {
+            let _ = money_punct_fill_legacy(mut state, a.rcx, 90u8, kind, low_u8(a.r8) != 0u8)
+            res_rax(0u64)
+        }
+        OP_MON_P_BASE_REFS => {
+            res_rax(money_punct_named_legacy(mut state, a.rcx, ver, kind, state.slab.c_name_a, a.rdx, low_u8(a.r8) != 0u8, false, false))
+        }
+        OP_MON_P_BASE_INFO => {
+            res_rax(money_punct_construct_legacy(mut state, a.rcx, ver, kind, a.r8, low_u8(a.r9) != 0u8, false, false))
+        }
+        OP_MON_P_BASE_INFO90 => {
+            res_rax(money_punct_construct_legacy(mut state, a.rcx, 90u8, kind, a.r8, low_u8(a.r9) != 0u8, false, low_u8(a.arg(4u64)) != 0u8))
+        }
+        OP_MON_P_BASE_NAMED80 => {
+            res_rax(money_punct_named_legacy(mut state, a.rcx, 80u8, kind, a.rdx, a.r8, low_u8(a.r9) != 0u8, false, false))
+        }
+        OP_MON_P_BASE_NAMED90 => {
+            res_rax(money_punct_named_legacy(mut state, a.rcx, 90u8, kind, a.rdx, a.r8, low_u8(a.r9) != 0u8, false, low_u8(a.arg(4u64)) != 0u8))
+        }
+        OP_MON_P_REFS => {
+            res_rax(money_punct_named_legacy(mut state, a.rcx, ver, kind, state.slab.c_name_a, a.rdx, intl, true, false))
+        }
+        OP_MON_P_DEFAULT_CTOR => {
+            let _ = money_punct_named_legacy(mut state, a.rcx, ver, kind, state.slab.c_name_a, 0u64, intl, true, false)
+            res_rax(0u64)
+        }
+        OP_MON_P_INFO => {
+            res_rax(money_punct_construct_legacy(mut state, a.rcx, ver, kind, a.r8, intl, true, false))
+        }
+        OP_MON_P_INFO90 => {
+            res_rax(money_punct_construct_legacy(mut state, a.rcx, 90u8, kind, a.r8, intl, true, low_u8(a.r9) != 0u8))
+        }
+        OP_MON_P_BY_NAME => {
+            res_rax(money_punct_named_legacy(mut state, a.rcx, ver, kind, a.rdx, a.r8, intl, true, false))
+        }
+        OP_MON_P_GETCAT80 => {
+            if a.rcx != 0u64 && rd_u64(a.rcx) == 0u64 {
+                wr_u64(a.rcx, money_punct_create_legacy(mut state, 80u8, kind, intl, 0u64))
+            }
+            res_rax(CAT_MONETARY)
+        }
+        _ => {
+            // OP_MON_P_GETCAT90
+            if a.rcx != 0u64 && rd_u64(a.rcx) == 0u64 {
+                wr_u64(a.rcx, money_punct_create_legacy(mut state, 90u8, kind, intl, a.rdx))
+            }
+            res_rax(CAT_MONETARY)
+        }
+    }
+}
