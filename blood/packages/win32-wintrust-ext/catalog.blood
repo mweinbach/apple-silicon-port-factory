@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/catalog.rs.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{crypt.c,wintrust_main.c,wintrust.spec,
+// tests/crypt.c}, dlls/crypt32/{decode.c,sip.c}, and include/{mscat,wintrust}.h.
+// Copyright 2000-2002 Stuart Caie, 2001 Rein Klazes, 2002 Mike McCormack for
+// CodeWeavers, 2002 Patrik Stridvall, 2003 Greg Turner, 2004 Francois Gouget,
+// 2005-2009 Juan Lang, 2006 James Hawkins, 2006-2007 Paul Vriens,
+// 2008 Hans Leidekker for CodeWeavers. LGPL-2.1-or-later.
+
+/// Catalog metadata CTL parsing, path validation, `IsCatalogFile`, and
+/// `CryptCAT{Open,Close,EnumerateMember,GetMemberInfo,EnumerateAttr,
+/// EnumerateCatAttr,GetAttrInfo,GetCatAttrInfo}`.
+namespace win32_wintrust_ext
+
+priv const CRYPTCAT_OPEN_CREATENEW: u32 = 1u32
+priv const CRYPTCAT_OPEN_ALWAYS: u32 = 2u32
+priv const CRYPTCAT_OPEN_EXISTING: u32 = 4u32
+priv const CRYPTCAT_ATTR_REPLACE: u32 = 0x0004_0000u32
+
+priv struct CatAttribute {
+    pub name: str
+    pub encoded: Vec<u8>
+    pub public_va: u64
+    pub allocs: Vec<u64>
+}
+
+priv struct CatMember {
+    pub name: str
+    pub identifier: Vec<u8>
+    pub wire_attributes: Vec<Vec<u8>>
+    pub public_va: u64
+    pub indirect_der: Vec<u8>
+    pub digest_start: u64
+    pub digest_end: u64
+    pub attributes: Vec<CatAttribute>
+    pub allocs: Vec<u64>
+}
+
+priv struct CatBacking {
+    pub store_va: u64
+    pub retired: Vec<CatAttribute>
+    pub footprint: u64
+    pub allocs: Vec<u64>
+}
+
+priv struct Catalog {
+    pub header: Vec<u8>
+    pub version: u32
+    pub unsigned: bool
+    pub extra_extensions: Vec<u8>
+    pub backing: Option<CatBacking>
+    pub members: Vec<Option<CatMember>>
+    pub attributes: Vec<CatAttribute>
+}
+
+priv fn free_cat_attr(mut state: WintrustExtState, a: CatAttribute) needs { port_guest_mem.GuestMemSys } {
+    heap_free_list(mut state, a.allocs.view_of())
+}
+
+priv fn free_catalog(mut state: WintrustExtState, cat: Catalog) needs { port_guest_mem.GuestMemSys } {
+    if cat.backing is .Some(b) {
+        for i in 0u64..b.retired.len() { free_cat_attr(mut state, b.retired[i]) }
+        heap_free_list(mut state, b.allocs.view_of())
+    }
+    for i in 0u64..cat.members.len() {
+        if cat.members[i] is .Some(m) {
+            for j in 0u64..m.attributes.len() { free_cat_attr(mut state, m.attributes[j]) }
+            heap_free_list(mut state, m.allocs.view_of())
+        }
+    }
+    for i in 0u64..cat.attributes.len() { free_cat_attr(mut state, cat.attributes[i]) }
+}
+
+priv fn der_children_corrupt(buf: [u8], start: u64, end: u64, limit: u64) -> Vec<DerItem> fails { WtErr } {
+    let .Some(kids) = der_children_bounded(buf, start, end, limit) else { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    move kids
+}
+
+/// Parse outer PKCS#7/CMS `ContentInfo(SignedData)` wrapping `OID_CTL`.
+/// Returns `(ctl_seq_cursor, unsigned)`.
+priv fn parse_catalog_list(bytes: [u8]) -> (DerCursor, bool) fails { WtErr } {
+    if bytes.len() > MAX_CATALOG_BYTES { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    let outer = der_exact_seq(bytes, 0u64, bytes.len())?
+    let ctype = dc_tagged(mut outer, bytes, 0x06u8)?
+    if !slice_eq(bytes[ctype.val_start..ctype.val_end], OID_SIGNED_DATA) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let a0 = dc_tagged(mut outer, bytes, 0xA0u8)?
+    let signed = der_exact_seq(bytes, a0.val_start, a0.val_end)?
+    dc_finish(outer)?
+    let ver = dc_der_integer(mut signed, bytes)?
+    if ver < 1u32 || ver > 5u32 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let da = dc_tagged(mut signed, bytes, 0x31u8)?
+    let unsigned = der_children_corrupt(bytes, da.val_start, da.val_end, MAX_CMS_SIGNERS)?.is_empty()
+    let ci = dc_tagged(mut signed, bytes, 0x30u8)?
+    let content = dc_new(ci.val_start, ci.val_end)
+    if dc_optional(mut signed, bytes, 0xA0u8)? is .Some(certs) {
+        unsigned = false
+        let _ = der_children_corrupt(bytes, certs.val_start, certs.val_end, MAX_CMS_CERTS)?
+    }
+    if dc_optional(mut signed, bytes, 0xA1u8)? is .Some(crls) {
+        unsigned = false
+        let _ = der_children_corrupt(bytes, crls.val_start, crls.val_end, MAX_CMS_CERTS)?
+    }
+    let sis = dc_tagged(mut signed, bytes, 0x31u8)?
+    unsigned = unsigned && der_children_corrupt(bytes, sis.val_start, sis.val_end, MAX_CMS_SIGNERS)?.is_empty()
+    dc_finish(signed)?
+    let eoid = dc_tagged(mut content, bytes, 0x06u8)?
+    if !slice_eq(bytes[eoid.val_start..eoid.val_end], OID_CTL) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let ea0 = dc_tagged(mut content, bytes, 0xA0u8)?
+    let explicit = dc_new(ea0.val_start, ea0.val_end)
+    dc_finish(content)?
+    if dc_optional(mut explicit, bytes, 0x04u8)? is .Some(oct) {
+        dc_finish(explicit)?
+        (der_exact_seq(bytes, oct.val_start, oct.val_end)?, unsigned)
+    } else {
+        (der_exact_seq(bytes, explicit.pos, explicit.end)?, unsigned)
+    }
+}
+
+priv fn read_cat_time(buf: [u8], mut f: DerCursor) fails { WtErr } {
+    let t = dc_take(mut f, buf)?
+    if parse_strict_asn1_utc_filetime(t.tag_byte, buf[t.val_start..t.val_end]).is_none() {
+        fail wt_err(CRYPT_E_ASN1_CORRUPT)
+    }
+}
+
+priv fn decode_bmp_string(be: [u8]) -> str fails { WtErr } {
+    if be.is_empty() || (be.len() % 2u64) != 0u64 || (be.len() / 2u64) > DEFAULT_MAX_STR_LEN {
+        fail wt_err(CRYPT_E_ASN1_CORRUPT)
+    }
+    let le = Vec.zeroed_u8(be.len())
+    let i = 0u64
+    while i < be.len() {
+        le[i] = be[i + 1u64]
+        le[i + 1u64] = be[i]
+        i += 2u64
+    }
+    let text = match try win32_rt_base.utf16le_to_utf8(le.view_of()) {
+        .Ok(s) => move s
+        .Err(_) => fail wt_err(CRYPT_E_ASN1_CORRUPT)
+    }
+    if str_contains_nul(text) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    move text
+}
+
+priv fn cat_reference_tag(id: [u8], digest: [u8]) -> str fails { WtErr } {
+    if id.is_empty() || id.len() > DEFAULT_MAX_STR_LEN { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    if slice_eq(id, digest) { return encode_hex_upper(id) }
+    if (try std.text.from_utf8_slice(id)) is .Ok(s) {
+        let trimmed = if s.len() > 0u64 && s.byte(s.len() - 1u64) == 0u8 {
+            s[0u64..(s.len() - 1u64)].clone()
+        } else {
+            s.clone()
+        }
+        if !trimmed.is_empty() && !str_has_control_char(trimmed) { return move trimmed }
+    }
+    let end = id.len()
+    if end >= 2u64 && id[end - 2u64] == 0u8 && id[end - 1u64] == 0u8 { end -= 2u64 }
+    if end == 0u64 || (end % 2u64) != 0u64 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let text = match try win32_rt_base.utf16le_to_utf8(id[0u64..end]) {
+        .Ok(s) => move s
+        .Err(_) => fail wt_err(CRYPT_E_ASN1_CORRUPT)
+    }
+    if str_has_control_char(text) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    move text
+}
+
+priv fn parse_cat_attribute_only(buf: [u8], start: u64, end: u64) -> (str, u32, Vec<u8>) fails { WtErr } {
+    let f = der_exact_seq(buf, start, end)?
+    let nm = dc_tagged(mut f, buf, 0x1Eu8)?
+    let name = decode_bmp_string(buf[nm.val_start..nm.val_end])?
+    let flags = dc_integer(mut f, buf)?
+    let val = dc_tagged(mut f, buf, 0x04u8)?
+    dc_finish(f)?
+    (move name, flags, clone_bytes(buf[val.val_start..val.val_end]))
+}
+
+priv fn build_cat_attribute(
+    mut state: WintrustExtState,
+    buf: [u8],
+    start: u64,
+    end: u64,
+) -> CatAttribute needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+    let (name, flags, value) = parse_cat_attribute_only(buf, start, end)?
+    let allocs: Vec<u64> = []
+    let tag_va = heap_alloc_wide_z(mut state, name)
+    let val_va = if value.is_empty() { 0u64 } else { heap_alloc_bytes(mut state, value.view_of()) }
+    let rec_va = heap_alloc_zero(mut state, ATTR_INFO_SIZE)
+    if tag_va == 0u64 || rec_va == 0u64 || (!value.is_empty() && val_va == 0u64) {
+        heap_free_ptr(mut state, tag_va)
+        heap_free_ptr(mut state, val_va)
+        heap_free_ptr(mut state, rec_va)
+        fail wt_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    allocs.push(tag_va)
+    if val_va != 0u64 { allocs.push(val_va) }
+    allocs.push(rec_va)
+    wr_u32(rec_va + 0u64, ATTR_INFO_SIZE.to_u32())
+    wr_u64(rec_va + 8u64, tag_va)
+    wr_u32(rec_va + 16u64, flags)
+    wr_u32(rec_va + 20u64, value.len().to_u32())
+    wr_u64(rec_va + 24u64, val_va)
+    CatAttribute {
+        name: move name
+        encoded: clone_bytes(buf[start..end])
+        public_va: rec_va
+        allocs: move allocs
+    }
+}
+
+priv fn build_cat_member(
+    mut state: WintrustExtState,
+    buf: [u8],
+    start: u64,
+    end: u64,
+    index: u64,
+    allocate: bool,
+) -> Option<CatMember> needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+    let f = der_exact_seq(buf, start, end)?
+    let id_it = dc_tagged(mut f, buf, 0x04u8)?
+    if id_it.val_end <= id_it.val_start { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let raw_attrs = dc_tagged(mut f, buf, 0x31u8)?
+    dc_finish(f)?
+    let attributes: Vec<CatAttribute> = []
+    let wire_attributes: Vec<Vec<u8>> = []
+    let member_vals: Option<(u64, u64)> = .None
+    let indirect_vals: Option<(u64, u64)> = .None
+    let aitems = der_children_corrupt(buf, raw_attrs.val_start, raw_attrs.val_end, MAX_CMS_AUTH_ATTRS)?
+    for i in 0u64..aitems.len() {
+        let attr = der_exact_seq(buf, aitems[i].raw_start, aitems[i].raw_end)?
+        let oid_it = dc_tagged(mut attr, buf, 0x06u8)?
+        let vals_it = dc_tagged(mut attr, buf, 0x31u8)?
+        dc_finish(attr)?
+        let oid = buf[oid_it.val_start..oid_it.val_end]
+        if !slice_eq(oid, OID_NAME_VALUE) {
+            wire_attributes.push(clone_bytes(buf[aitems[i].raw_start..aitems[i].raw_end]))
+        }
+        if slice_eq(oid, OID_MEMBER_INFO) {
+            if member_vals.is_some() { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+            member_vals = .Some((vals_it.val_start, vals_it.val_end))
+        } else if slice_eq(oid, OID_SPC_INDIRECT_DATA) {
+            if indirect_vals.is_some() { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+            indirect_vals = .Some((vals_it.val_start, vals_it.val_end))
+        } else if slice_eq(oid, OID_NAME_VALUE) {
+            let nvs = der_children_corrupt(buf, vals_it.val_start, vals_it.val_end, MAX_CMS_AUTH_ATTRS)?
+            for j in 0u64..nvs.len() {
+                if attributes.len() == MAX_CMS_AUTH_ATTRS {
+                    for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+                    fail wt_err(CRYPT_E_ASN1_LARGE)
+                }
+                if allocate {
+                    let ares = try build_cat_attribute(mut state, buf, nvs[j].raw_start, nvs[j].raw_end)
+                    match ares {
+                        .Ok(a) => attributes.push(move a)
+                        .Err(e) => {
+                            for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+                            fail e
+                        }
+                    }
+                } else {
+                    let _ = parse_cat_attribute_only(buf, nvs[j].raw_start, nvs[j].raw_end)?
+                }
+            }
+        } else {
+            if !valid_oid(oid) {
+                for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+                fail wt_err(CRYPT_E_ASN1_CORRUPT)
+            }
+            let _ = der_children_corrupt(buf, vals_it.val_start, vals_it.val_end, MAX_CMS_AUTH_ATTRS)?
+        }
+    }
+    let .Some((ms, me)) = member_vals else {
+        for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+        return .None
+    }
+    let .Some((ins, ine)) = indirect_vals else {
+        for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+        return .None
+    }
+    let mi_res = try {
+        let mi = der_exact_seq(buf, ms, me)?
+        let eg = dc_tagged(mut mi, buf, 0x1Eu8)?
+        if (eg.val_end - eg.val_start) != 76u64 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+        let gstr = decode_bmp_string(buf[eg.val_start..eg.val_end])?
+        if gstr.len() != 38u64 || gstr.byte(0u64) != 123u8 || gstr.byte(37u64) != 125u8 {
+            fail wt_err(CRYPT_E_ASN1_CORRUPT)
+        }
+        for i in 1u64..37u64 {
+            let b = gstr.byte(i)
+            if !is_ascii_hexdigit(b) && b != 45u8 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+        }
+        let .Some(subject) = parse_guid_str(gstr) else { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+        let version = dc_integer(mut mi, buf)?
+        dc_finish(mi)?
+        let ind_seq = der_exact_seq(buf, ins, ine)?
+        let (ind_req, ds_rel, de_rel) = catalog_indirect_probe(buf, ind_seq.pos, ind_seq.end)?
+        let ds_abs = (ind_seq.pos - ins) + ds_rel
+        let de_abs = (ind_seq.pos - ins) + de_rel
+        let name = cat_reference_tag(buf[id_it.val_start..id_it.val_end], buf[(ins + ds_abs)..(ins + de_abs)])?
+        (subject, version, ind_seq.pos, ind_seq.end, ind_req, ds_abs, de_abs, move name)
+    }
+    let (subject, version, is_pos, is_end, ind_req, ds_abs, de_abs, name) = match mi_res {
+        .Ok(v) => v
+        .Err(e) => {
+            for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+            fail e
+        }
+    }
+    let allocs: Vec<u64> = []
+    let rec_va = 0u64
+    if allocate {
+        let ind_va = heap_alloc_zero(mut state, ind_req)
+        let ind_der_va = heap_alloc_bytes(mut state, buf[ins..ine])
+        let mem_der_va = heap_alloc_bytes(mut state, buf[ms..me])
+        let tag_va = heap_alloc_wide_z(mut state, name)
+        rec_va = heap_alloc_zero(mut state, MEMBER_INFO_SIZE)
+        if ind_va == 0u64 || ind_der_va == 0u64 || mem_der_va == 0u64 || tag_va == 0u64 || rec_va == 0u64 {
+            let ps: [u64; 5] = [ind_va, ind_der_va, mem_der_va, tag_va, rec_va]
+            heap_free_list(mut state, ps)
+            for k in 0u64..attributes.len() { free_cat_attr(mut state, attributes[k]) }
+            fail wt_err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let ibytes = catalog_indirect_build(buf, is_pos, is_end, ind_va, ind_req)?
+        write_bytes_slice(ind_va, ibytes.view_of())
+        allocs.push(ind_va)
+        allocs.push(ind_der_va)
+        allocs.push(mem_der_va)
+        allocs.push(tag_va)
+        allocs.push(rec_va)
+        wr_u32(rec_va + 0u64, MEMBER_INFO_SIZE.to_u32())
+        wr_u64(rec_va + 8u64, tag_va)
+        write_bytes_slice(rec_va + 24u64, subject)
+        wr_u64(rec_va + 48u64, ind_va)
+        wr_u32(rec_va + 56u64, version)
+        wr_u32(rec_va + 60u64, index.to_u32())
+        wr_u32(rec_va + 72u64, (ine - ins).to_u32())
+        wr_u64(rec_va + 80u64, ind_der_va)
+        wr_u32(rec_va + 88u64, (me - ms).to_u32())
+        wr_u64(rec_va + 96u64, mem_der_va)
+    }
+    .Some(CatMember {
+        name: move name
+        identifier: clone_bytes(buf[id_it.val_start..id_it.val_end])
+        wire_attributes: move wire_attributes
+        public_va: rec_va
+        indirect_der: clone_bytes(buf[ins..ine])
+        digest_start: ds_abs
+        digest_end: de_abs
+        attributes: move attributes
+        allocs: move allocs
+    })
+}
+
+priv fn parse_catalog_inner(
+    mut state: WintrustExtState,
+    bytes: [u8],
+    allocate: bool,
+) -> Catalog needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+    let (ctl, unsigned) = parse_catalog_list(bytes)?
+    let orig_start = ctl.pos
+    if dc_peek_tag(ctl, bytes) is .Some(0x02u8) { let _ = dc_der_integer(mut ctl, bytes)? }
+    let u_it = dc_tagged(mut ctl, bytes, 0x30u8)?
+    let usage = der_children_corrupt(bytes, u_it.val_start, u_it.val_end, MAX_CMS_AUTH_ATTRS)?
+    let has_cat_oid = false
+    for i in 0u64..usage.len() {
+        if usage[i].tag_byte != 0x06u8 || !valid_oid(bytes[usage[i].val_start..usage[i].val_end]) {
+            fail wt_err(CRYPT_E_ASN1_CORRUPT)
+        }
+        if slice_eq(bytes[usage[i].val_start..usage[i].val_end], OID_CATALOG_LIST) {
+            has_cat_oid = true
+        }
+    }
+    if !has_cat_oid { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let _ = dc_optional(mut ctl, bytes, 0x04u8)?
+    if dc_optional(mut ctl, bytes, 0x02u8)? is .Some(sn) {
+        if sn.val_end <= sn.val_start { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    }
+    read_cat_time(bytes, mut ctl)?
+    if dc_peek_tag(ctl, bytes) is .Some(tb) && (tb == 0x17u8 || tb == 0x18u8) {
+        read_cat_time(bytes, mut ctl)?
+    }
+    let alg_it = dc_tagged(mut ctl, bytes, 0x30u8)?
+    let af = dc_new(alg_it.val_start, alg_it.val_end)
+    let aoid = dc_tagged(mut af, bytes, 0x06u8)?
+    if !valid_oid(bytes[aoid.val_start..aoid.val_end]) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    if !dc_is_empty(af) { let _ = dc_take(mut af, bytes)? }
+    dc_finish(af)?
+    let version = cat_encode_version(bytes[aoid.val_start..aoid.val_end])
+    let header = clone_bytes(bytes[orig_start..ctl.pos])
+    let members: Vec<Option<CatMember>> = []
+    if dc_optional(mut ctl, bytes, 0x30u8)? is .Some(ts) {
+        let rows = der_children_corrupt(bytes, ts.val_start, ts.val_end, MAX_CTL_SUBJECTS)?
+        let rlen = rows.len()
+        for i in 0u64..rlen {
+            let row = rows[rlen - 1u64 - i]
+            let m = build_cat_member(mut state, bytes, row.raw_start, row.raw_end, i, allocate)?
+            members.push(move m)
+        }
+    }
+    let attributes: Vec<CatAttribute> = []
+    let extra_ext: Vec<u8> = []
+    if dc_optional(mut ctl, bytes, 0xA0u8)? is .Some(exts) {
+        let es = der_exact_seq(bytes, exts.val_start, exts.val_end)?
+        let el = der_children_corrupt(bytes, es.pos, es.end, MAX_CMS_AUTH_ATTRS)?
+        for i in 0u64..el.len() {
+            let ef = der_exact_seq(bytes, el[i].raw_start, el[i].raw_end)?
+            let eo = dc_tagged(mut ef, bytes, 0x06u8)?
+            if !valid_oid(bytes[eo.val_start..eo.val_end]) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+            if dc_optional(mut ef, bytes, 0x01u8)? is .Some(fl) {
+                if (fl.val_end - fl.val_start) != 1u64 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+            }
+            let enc = dc_tagged(mut ef, bytes, 0x04u8)?
+            dc_finish(ef)?
+            if slice_eq(bytes[eo.val_start..eo.val_end], OID_NAME_VALUE) {
+                if allocate {
+                    attributes.push(build_cat_attribute(mut state, bytes, enc.val_start, enc.val_end)?)
+                } else {
+                    let _ = parse_cat_attribute_only(bytes, enc.val_start, enc.val_end)?
+                }
+            } else {
+                push_all(mut extra_ext, bytes[el[i].raw_start..el[i].raw_end])
+            }
+        }
+    }
+    dc_finish(ctl)?
+    Catalog {
+        header: move header
+        version
+        unsigned
+        extra_extensions: move extra_ext
+        backing: .None
+        members: move members
+        attributes: move attributes
+    }
+}
+
+priv fn catalog_format_is_cat(
+    mut state: WintrustExtState,
+    bytes: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+    if bytes.len() < 4u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if bytes[0] == 77u8 && bytes[1] == 90u8 { return false }
+    if bytes[0] == 77u8 && bytes[1] == 83u8 && bytes[2] == 67u8 && bytes[3] == 70u8 { return false }
+    if (try parse_catalog_inner(mut state, bytes, false)).is_err() {
+        fail wt_err(TRUST_E_SUBJECT_FORM_UNKNOWN_U32)
+    }
+    true
+}
+
+priv fn catalog_validate_full(mut state: WintrustExtState, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try parse_catalog_inner(mut state, bytes, false)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Guest catalog path and file helpers
+// ---------------------------------------------------------------------------
+
+priv fn catalog_guest_path(name: str) -> str needs { WintrustExtHost } fails { WtErr } {
+    if win32_rt_base.utf16_code_unit_len(name) >= 32768u64 { fail wt_err(ERROR_INVALID_NAME) }
+    let norm = name.replace("/", "\\")
+    if norm.is_empty() { fail wt_err(ERROR_INVALID_NAME) }
+    let b0 = norm.byte(0u64)
+    if b0 == 92u8 || b0 == 126u8 { fail wt_err(ERROR_INVALID_NAME) }
+    let bad: [u8; 7] = [37u8, 42u8, 63u8, 60u8, 62u8, 34u8, 124u8] // % * ? < > " |
+    if str_contains_any_byte(norm, bad) || str_has_control_char(norm) { fail wt_err(ERROR_INVALID_NAME) }
+    let rest = if norm.len() >= 3u64 && str_starts_with_ci(norm, "C:\\") {
+        norm[3u64..norm.len()].clone()
+    } else {
+        norm.clone()
+    }
+    if rest.is_empty() || rest.contains(":") { fail wt_err(ERROR_INVALID_NAME) }
+    let parts = rest.split("\\")
+    for i in 0u64..parts.len() {
+        if trim_end_spaces(parts[i]) == ".." { fail wt_err(ERROR_INVALID_NAME) }
+    }
+    let full = WintrustExtHost.path_absolute(norm) ?? norm.clone()
+    if full.len() < 3u64 || !str_starts_with_ci(full, "C:\\") { fail wt_err(ERROR_INVALID_NAME) }
+    let tail = full[3u64..full.len()].clone()
+    if tail.contains(":") || tail.contains("%")
+        || win32_rt_base.utf16_code_unit_len(full) + 1u64 > 32768u64
+        || WintrustExtHost.is_dos_device_name(full)
+    {
+        fail wt_err(ERROR_INVALID_NAME)
+    }
+    move full
+}
+
+priv fn rsplit_backslash(path: str) -> Option<(str, str)> {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 92u8 {
+            return .Some((path[0u64..i].clone(), path[(i + 1u64)..path.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn catalog_file_attributes(handle: u64) needs { WintrustExtHost } fails { WtErr } {
+    let info = WintrustExtHost.file_info(handle)
+    if !info.ok { fail wt_err(if info.err != 0u32 { info.err } else { ERROR_INVALID_HANDLE }) }
+    if info.is_dir_or_reparse || (info.attributes & (0x10u32 | 0x400u32)) != 0u32 {
+        fail wt_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn read_catalog_contents(handle: u64) -> Vec<u8> needs { WintrustExtHost } fails { WtErr } {
+    catalog_file_attributes(handle)?
+    let info = WintrustExtHost.file_info(handle)
+    if !info.ok { fail wt_err(info.err) }
+    if info.len > MAX_CATALOG_BYTES { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    if info.len == 0u64 { return [] }
+    host_read_exact_at(handle, 0u64, info.len)?
+}
+
+priv fn read_catalog_file(name: str) -> Vec<u8> needs { WintrustExtHost } fails { WtErr } {
+    let path = catalog_guest_path(name)?
+    let r = WintrustExtHost.file_open(path, GENERIC_READ, 3u32, 0u32)
+    if !r.ok { fail wt_err(r.err) }
+    let res = try read_catalog_contents(r.val)
+    WintrustExtHost.file_close(r.val)
+    res?
+}
+
+priv fn catalog_contains_digest(
+    mut state: WintrustExtState,
+    name: str,
+    hash: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let bytes = read_catalog_file(name)?
+    let cat = parse_catalog_inner(mut state, bytes.view_of(), false)?
+    for i in 0u64..cat.members.len() {
+        if cat.members[i] is .Some(m) {
+            if slice_eq(m.indirect_der.view_of()[m.digest_start..m.digest_end], hash) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Catalog query / enumeration exports (9 functions)
+// ---------------------------------------------------------------------------
+
+priv fn op_is_catalog_file(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match try sip_is_catalog(mut state, a.rcx, a.rdx) {
+        .Ok(b) => {
+            set_last_error(ERROR_SUCCESS)
+            if b { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_crypt_cat_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let name_va = a.rcx
+    let flags = low_u32(a.rdx)
+    let prov = a.r8
+    let version = low_u32(a.r9)
+    let encoding = low_u32(a.stack(0u64))
+    match try cat_store_open(mut state, name_va, flags, prov, version, encoding) {
+        .Ok(cat) => {
+            let h = state.next_catalog_id
+            state.next_catalog_id += 4u64
+            state.catalogs.insert(h, move cat)
+            set_last_error(ERROR_SUCCESS)
+            h
+        }
+        .Err(e) => {
+            set_last_error(e.code)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+priv fn op_crypt_cat_close(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.catalogs.remove(a.rcx) is .Some(cat) {
+        free_catalog(mut state, cat)
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn op_crypt_cat_enumerate_member(state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let prev = a.rdx
+    let .Some(cat) = state.catalogs.get_view(a.rcx) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let idx = 0u64
+    if prev != 0u64 {
+        let found = for i in 0u64..cat.members.len() {
+            if cat.members[i] is .Some(m) && m.public_va == prev {
+                idx = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    if idx >= cat.members.len() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match cat.members[idx] {
+        .Some(m) => m.public_va
+        .None => {
+            set_last_error(CRYPT_E_ATTRIBUTES_MISSING)
+            0u64
+        }
+    }
+}
+
+priv fn op_crypt_cat_get_member_info(state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let h = a.rcx
+    let tag_va = a.rdx
+    if tag_va == 0u64 || !state.catalogs.contains(h) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name = match try guest_wide_string(tag_va) {
+        .Ok(s) => move s
+        .Err(e) => {
+            set_last_error(e.code)
+            return 0u64
+        }
+    }
+    let .Some(cat) = state.catalogs.get_view(h) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    for i in 0u64..cat.members.len() {
+        if cat.members[i] is .Some(m) && str_eq_ascii_ci(m.name, name) {
+            return m.public_va
+        }
+    }
+    set_last_error(CRYPT_E_NOT_FOUND)
+    0u64
+}
+
+priv fn cat_find_attr_list_index(cat: Catalog, member_va: u64) -> Option<u64> {
+    for i in 0u64..cat.members.len() {
+        if cat.members[i] is .Some(m) && m.public_va == member_va { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cat_next_attr_in_list(attrs: [CatAttribute], prev: u64) -> u64 fails { WtErr } {
+    let idx = 0u64
+    if prev != 0u64 {
+        let found = for i in 0u64..attrs.len() {
+            if attrs[i].public_va == prev {
+                idx = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { fail wt_err(ERROR_INVALID_PARAMETER) }
+    }
+    if idx >= attrs.len() { fail wt_err(CRYPT_E_NOT_FOUND) }
+    attrs[idx].public_va
+}
+
+priv fn cat_find_attr_by_name(attrs: [CatAttribute], name: str) -> u64 fails { WtErr } {
+    for i in 0u64..attrs.len() {
+        if str_eq_ascii_ci(attrs[i].name, name) { return attrs[i].public_va }
+    }
+    fail wt_err(CRYPT_E_NOT_FOUND)
+}
+
+priv fn cat_enum_attr_common(
+    state: WintrustExtState,
+    h: u64,
+    has_member: bool,
+    member_va: u64,
+    prev: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cat) = state.catalogs.get_view(h) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let res = if !has_member {
+        try cat_next_attr_in_list(cat.attributes.view_of(), prev)
+    } else {
+        match cat_find_attr_list_index(cat, member_va) {
+            .Some(mi) => match cat.members[mi] {
+                .Some(m) => try cat_next_attr_in_list(m.attributes.view_of(), prev)
+                .None => Result<u64, WtErr>.Err(wt_err(ERROR_INVALID_PARAMETER))
+            }
+            .None => Result<u64, WtErr>.Err(wt_err(ERROR_INVALID_PARAMETER))
+        }
+    }
+    match res {
+        .Ok(va) => va
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+priv fn cat_get_attr_common(
+    state: WintrustExtState,
+    h: u64,
+    has_member: bool,
+    member_va: u64,
+    tag_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if tag_va == 0u64 || !state.catalogs.contains(h) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name = match try guest_wide_string(tag_va) {
+        .Ok(s) => move s
+        .Err(e) => {
+            set_last_error(e.code)
+            return 0u64
+        }
+    }
+    let .Some(cat) = state.catalogs.get_view(h) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let res = if !has_member {
+        try cat_find_attr_by_name(cat.attributes.view_of(), name)
+    } else {
+        match cat_find_attr_list_index(cat, member_va) {
+            .Some(mi) => match cat.members[mi] {
+                .Some(m) => try cat_find_attr_by_name(m.attributes.view_of(), name)
+                .None => Result<u64, WtErr>.Err(wt_err(ERROR_INVALID_PARAMETER))
+            }
+            .None => Result<u64, WtErr>.Err(wt_err(ERROR_INVALID_PARAMETER))
+        }
+    }
+    match res {
+        .Ok(va) => va
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}

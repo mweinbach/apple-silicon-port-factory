@@ -1,0 +1,1022 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust.rs, guest.rs, and submodules.
+// Derived from Wine 12.0-rc2 dlls/wintrust/ and include/{wintrust,mscat,mssip,softpub,wincrypt}.h.
+// Copyright 1996 Alexandre Julliard, 2000-2002 Stuart Caie, 2001 Rein Klazes,
+// 2002 Mike McCormack for CodeWeavers, 2004-2010 Juan Lang, 2006 James Hawkins,
+// 2008 Hans Leidekker for CodeWeavers, 2016 Mark Jansen, and the Wine project authors.
+
+/// Shared constants, GUIDs, OIDs, `Win64Args`, caller-owned `WintrustExtState`
+/// (with lazy `GuestHeap` and idempotent `.destroy()` / `.destroy_with_host()`),
+/// and overflow-checked unaligned-safe (`align 1`) `port_guest_mem` helpers.
+namespace win32_wintrust_ext
+
+/// Package ABI contract version for `win32_wintrust_ext`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name owned by this package.
+pub const DLL_WINTRUST: str = "wintrust.dll"
+
+/// Default synthetic dispatch base (16 MiB reserved Wave W4 slot `0x61`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6100_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_6200_0000u64
+/// Exact number of `wintrust.dll` `.FnPtr` exports registered by this package.
+pub const EXPORT_COUNT: u64 = 118u64
+/// Exclusive upper bound of the public exported dispatch slots (`0..118`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Starting slot index for the 6 internal `CRYPT_PROVIDER_FUNCTIONS` utility callbacks.
+pub const UTIL_CALLBACK_BASE_INDEX: u64 = 128u64
+/// Number of internal `CRYPT_PROVIDER_FUNCTIONS` utility callbacks
+/// (`pfnAlloc`, `pfnFree`, `pfnAddStore2Chain`, `pfnAddSgnr2Chain`,
+/// `pfnAddCert2Chain`, `pfnAddPrivData2Chain`).
+pub const UTIL_CALLBACK_COUNT: u64 = 6u64
+/// Exclusive upper bound of all default-band synthetic dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + ((UTIL_CALLBACK_BASE_INDEX + UTIL_CALLBACK_COUNT) * DISPATCH_STRIDE)
+/// Number of `.DataPtr` exports registered by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports registered by this package (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports registered by this package (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// Dense `0x00`-top-byte handle seeds (below 4 GiB, never collide with `GuestHeap`
+// `mmap` VAs or any top-byte handle tag across `blood/packages/win32-*/`).
+priv const ADMIN_HANDLE_SEED: u64 = 0x4341_4400u64
+priv const CATINFO_HANDLE_SEED: u64 = 0x4341_4900u64
+priv const CATALOG_HANDLE_SEED: u64 = 0x4341_5400u64
+priv const WVT_STATE_SEED: u64 = 0x5754_5300u64
+
+// Booleans, handles, and HRESULTs.
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL_U32: u32 = 0x8000_4001u32
+pub const E_FAIL_U32: u32 = 0x8000_4005u32
+pub const E_OUTOFMEMORY_U32: u32 = 0x8007_000Eu32
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+pub const STATUS_ACCESS_VIOLATION_U32: u32 = 0xC000_0005u32
+
+// Win32 / CryptoAPI / WinTrust error codes.
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_BAD_FORMAT: u32 = 11u32
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_HANDLE_EOF: u32 = win32_abi_core.ERROR_HANDLE_EOF
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_BAD_EXE_FORMAT: u32 = win32_abi_core.ERROR_BAD_EXE_FORMAT
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+
+pub const NTE_BAD_ALGID: u32 = 0x8009_0008u32
+pub const CRYPT_E_ATTRIBUTES_MISSING: u32 = 0x8009_100Fu32
+pub const CRYPT_E_BAD_ENCODE: u32 = 0x8009_2002u32
+pub const CRYPT_E_FILE_ERROR_U32: u32 = 0x8009_2003u32
+pub const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004u32
+pub const CRYPT_E_EXISTS: u32 = 0x8009_2005u32
+pub const CRYPT_E_NO_MATCH: u32 = 0x8009_2009u32
+pub const CRYPT_E_INVALID_IA5_STRING: u32 = 0x8009_2022u32
+pub const CRYPT_E_NO_VERIFY_USAGE_CHECK: u32 = 0x8009_2028u32
+pub const CRYPT_E_VERIFY_USAGE_OFFLINE: u32 = 0x8009_2029u32
+pub const CRYPT_E_NOT_IN_CTL: u32 = 0x8009_202Au32
+pub const CRYPT_E_NO_CTL_SIGNER: u32 = 0x8009_202Bu32
+pub const CRYPT_E_ASN1_ERROR: u32 = 0x8009_3100u32
+pub const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102u32
+pub const CRYPT_E_ASN1_CORRUPT: u32 = 0x8009_3103u32
+pub const CRYPT_E_ASN1_LARGE: u32 = 0x8009_3104u32
+pub const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310Bu32
+
+pub const TRUST_E_SYSTEM_ERROR_U32: u32 = 0x8009_6001u32
+pub const TRUST_E_CERT_SIGNATURE_U32: u32 = 0x8009_6004u32
+pub const TRUST_E_BAD_DIGEST_U32: u32 = 0x8009_6010u32
+pub const TRUST_E_BASIC_CONSTRAINTS_U32: u32 = 0x8009_6019u32
+pub const TRUST_E_PROVIDER_UNKNOWN_U32: u32 = 0x800B_0001u32
+pub const TRUST_E_ACTION_UNKNOWN_U32: u32 = 0x800B_0002u32
+pub const TRUST_E_SUBJECT_FORM_UNKNOWN_U32: u32 = 0x800B_0003u32
+pub const TRUST_E_NOSIGNATURE_U32: u32 = 0x800B_0100u32
+pub const CERT_E_EXPIRED_U32: u32 = 0x800B_0101u32
+pub const CERT_E_VALIDITYPERIODNESTING_U32: u32 = 0x800B_0102u32
+pub const CERT_E_CRITICAL_U32: u32 = 0x800B_0105u32
+pub const CERT_E_UNTRUSTEDROOT_U32: u32 = 0x800B_0109u32
+pub const CERT_E_CHAINING_U32: u32 = 0x800B_010Au32
+pub const CERT_E_REVOKED_U32: u32 = 0x800B_010Cu32
+pub const CERT_E_REVOCATION_FAILURE_U32: u32 = 0x800B_010Eu32
+pub const CERT_E_CN_NO_MATCH_U32: u32 = 0x800B_010Fu32
+pub const CERT_E_WRONG_USAGE_U32: u32 = 0x800B_0110u32
+pub const TRUST_E_EXPLICIT_DISTRUST_U32: u32 = 0x800B_0111u32
+pub const CERT_E_INVALID_POLICY_U32: u32 = 0x800B_0113u32
+pub const CERT_E_INVALID_NAME_U32: u32 = 0x800B_0114u32
+
+// Encoding / WinTrust / WTD constants.
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001u32
+pub const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000u32
+pub const ENCODING_BOTH: u32 = 0x0001_0001u32
+pub const CRYPT_DECODE_NOCOPY_FLAG: u32 = 1u32
+
+pub const WTD_CHOICE_FILE: u32 = 1u32
+pub const WTD_CHOICE_CATALOG: u32 = 2u32
+pub const WTD_CHOICE_BLOB: u32 = 3u32
+pub const WTD_CHOICE_SIGNER: u32 = 4u32
+pub const WTD_CHOICE_CERT: u32 = 5u32
+pub const WTD_STATEACTION_VERIFY: u32 = 1u32
+pub const WTD_STATEACTION_CLOSE: u32 = 2u32
+
+priv const WTD_REVOKE_NONE: u32 = 0x0000_0000u32
+priv const WTD_REVOKE_WHOLECHAIN: u32 = 0x0000_0001u32
+priv const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010u32
+priv const WTD_REVOCATION_CHECK_END_CERT: u32 = 0x0000_0020u32
+priv const WTD_REVOCATION_CHECK_CHAIN: u32 = 0x0000_0040u32
+priv const WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x0000_0080u32
+priv const WTD_LIFETIME_SIGNING_FLAG: u32 = 0x0000_0800u32
+priv const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000u32
+
+priv const WSS_VERIFY_SPECIFIC: u32 = 0x0000_0001u32
+priv const WSS_GET_SECONDARY_SIG_COUNT: u32 = 0x0000_0002u32
+priv const CERT_STRONG_SIGN_OID_INFO_CHOICE: u32 = 2u32
+
+priv const CERT_CHAIN_POLICY_BASE: u64 = 1u64
+priv const CERT_CHAIN_POLICY_AUTHENTICODE: u64 = 2u64
+priv const CERT_CHAIN_POLICY_AUTHENTICODE_TS: u64 = 3u64
+priv const CERT_CHAIN_POLICY_SSL: u64 = 4u64
+
+priv const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004u32
+priv const CERT_CHAIN_REVOCATION_CHECK_END_CERT: u32 = 0x1000_0000u32
+priv const CERT_CHAIN_REVOCATION_CHECK_CHAIN: u32 = 0x2000_0000u32
+priv const CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x4000_0000u32
+priv const CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY: u32 = 0x8000_0000u32
+
+priv const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 2u16
+priv const GENERIC_READ: u32 = 0x8000_0000u32
+priv const GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const GENERIC_RW: u32 = 0xC000_0000u32
+priv const GENERIC_ALL: u32 = 0x1000_0000u32
+priv const FILE_READ_DATA: u32 = 1u32
+priv const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+
+priv const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+priv const MAX_CMS_CERTS: u64 = 128u64
+priv const MAX_CMS_SIGNERS: u64 = 32u64
+priv const MAX_CMS_AUTH_ATTRS: u64 = 64u64
+priv const MAX_NESTED_SIGS: u64 = 16u64
+priv const MAX_CTL_SUBJECTS: u64 = 4096u64
+priv const MAX_CATALOG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_IMAGE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const MAX_CERT_DER_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_PATH_UNITS: u64 = 260u64
+
+// Win64 ABI struct sizes and offsets.
+priv const CERT_CONTEXT_SIZE: u64 = 40u64
+priv const CERT_INFO_SIZE: u64 = 208u64
+priv const CMSG_SIGNER_INFO_SIZE: u64 = 136u64
+priv const PROVIDER_SIZE: u64 = 224u64
+priv const SIGNER_SIZE: u64 = 64u64
+priv const CERT_PROV_SIZE: u64 = 88u64
+priv const PRIV_DATA_SIZE: u64 = 32u64
+priv const SIP_SUBJECT_INFO_SIZE: u64 = 128u64
+priv const SIP_INDIRECT_DATA_SIZE: u64 = 64u64
+priv const MEMBER_INFO_SIZE: u64 = 104u64
+priv const ATTR_INFO_SIZE: u64 = 40u64
+priv const STORE_INFO_SIZE: u64 = 64u64
+priv const CDF_INFO_SIZE: u64 = 48u64
+
+priv const PD_OFF_WTD: u64 = 8u64
+priv const PD_OFF_OPENED_FILE: u64 = 16u64
+priv const PD_OFF_HWND: u64 = 24u64
+priv const PD_OFF_ACTION_ID: u64 = 32u64
+priv const PD_OFF_HPROV: u64 = 40u64
+priv const PD_OFF_DW_ERROR: u64 = 48u64
+priv const PD_OFF_REG_POLICY: u64 = 56u64
+priv const PD_OFF_PFNS: u64 = 64u64
+priv const PD_OFF_CDW_ERRORS: u64 = 72u64
+priv const PD_OFF_ERRORS: u64 = 80u64
+priv const PD_OFF_CH_STORES: u64 = 88u64
+priv const PD_OFF_STORES: u64 = 96u64
+priv const PD_OFF_ENCODING: u64 = 104u64
+priv const PD_OFF_MSG: u64 = 112u64
+priv const PD_OFF_CS_SIGNERS: u64 = 120u64
+priv const PD_OFF_SIGNERS: u64 = 128u64
+priv const PD_OFF_CS_PRIVATE: u64 = 136u64
+priv const PD_OFF_PRIVATE: u64 = 144u64
+priv const PD_OFF_SUBJECT_CHOICE: u64 = 152u64
+priv const PD_OFF_USAGE_OID: u64 = 168u64
+priv const PD_OFF_SYS_TIME: u64 = 180u64
+priv const PD_OFF_CTL_USAGE_OID: u64 = 192u64
+priv const PD_OFF_PROV_FLAGS: u64 = 200u64
+priv const PD_OFF_FINAL_ERROR: u64 = 204u64
+priv const PD_OFF_REQ_USAGE: u64 = 208u64
+
+priv const SG_OFF_VERIFY_TIME: u64 = 4u64
+priv const SG_OFF_CS_CERTS: u64 = 12u64
+priv const SG_OFF_CERTS: u64 = 16u64
+priv const SG_OFF_SIGNER_TYPE: u64 = 24u64
+priv const SG_OFF_PS_SIGNER: u64 = 32u64
+priv const SG_OFF_DW_ERROR: u64 = 40u64
+priv const SG_OFF_CS_COUNTERS: u64 = 44u64
+priv const SG_OFF_COUNTERS: u64 = 48u64
+priv const SG_OFF_CHAIN: u64 = 56u64
+
+// Well-known GUIDs (16-byte Windows mixed-endian).
+priv const GUID_GENERIC_VERIFY_V2: [u8; 16] = [
+    0x6Bu8, 0xC5u8, 0xAAu8, 0x00u8, 0x44u8, 0xCDu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0xC2u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_PUBLISHED: [u8; 16] = [
+    0x80u8, 0xD1u8, 0xB9u8, 0x64u8, 0xA2u8, 0x8Du8, 0xCFu8, 0x11u8,
+    0x87u8, 0x36u8, 0x00u8, 0xAAu8, 0x00u8, 0xA4u8, 0x85u8, 0xEBu8,
+]
+priv const GUID_PUBLISHED_NO_BAD_UI: [u8; 16] = [
+    0xD0u8, 0xE8u8, 0xB2u8, 0xC6u8, 0x05u8, 0xE0u8, 0xCFu8, 0x11u8,
+    0xA1u8, 0x34u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xBFu8, 0x43u8,
+]
+priv const GUID_GENERIC_CERT_VERIFY: [u8; 16] = [
+    0x42u8, 0x38u8, 0x9Au8, 0x18u8, 0x41u8, 0x30u8, 0xD1u8, 0x11u8,
+    0x85u8, 0xE1u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_TRUSTPROVIDER_TEST: [u8; 16] = [
+    0xF8u8, 0x31u8, 0x3Eu8, 0x57u8, 0xBAu8, 0xDDu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0xCBu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_HTTPSPROV_ACTION: [u8; 16] = [
+    0xF8u8, 0x31u8, 0x3Eu8, 0x57u8, 0xBAu8, 0xAAu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0xCBu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_OFFICESIGN_ACTION: [u8; 16] = [
+    0xCDu8, 0xC2u8, 0x55u8, 0x55u8, 0xFBu8, 0x17u8, 0xD1u8, 0x11u8,
+    0x85u8, 0xC4u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_DRIVER_ACTION_VERIFY: [u8; 16] = [
+    0xC3u8, 0xE6u8, 0x50u8, 0xF7u8, 0xEEu8, 0x38u8, 0xD1u8, 0x11u8,
+    0x85u8, 0xE5u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_GENERIC_CHAIN_VERIFY: [u8; 16] = [
+    0x16u8, 0x1Cu8, 0x45u8, 0xFCu8, 0x75u8, 0xACu8, 0xD1u8, 0x11u8,
+    0xB4u8, 0xB8u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0x6Eu8, 0xA0u8,
+]
+priv const GUID_SUBJ_PE_IMAGE: [u8; 16] = [
+    0xB8u8, 0xAAu8, 0x89u8, 0xC6u8, 0x78u8, 0x8Eu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_SUBJ_CABINET: [u8; 16] = [
+    0xBAu8, 0xAAu8, 0x89u8, 0xC6u8, 0x78u8, 0x8Eu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_SUBJ_FLAT: [u8; 16] = [
+    0x42u8, 0x1Au8, 0x35u8, 0xDEu8, 0x59u8, 0x8Eu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_SUBJ_CATALOG: [u8; 16] = [
+    0x43u8, 0x1Au8, 0x35u8, 0xDEu8, 0x59u8, 0x8Eu8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_SUBJ_SSPKG: [u8; 16] = [
+    0x3Fu8, 0x1Du8, 0xA6u8, 0x9Bu8, 0x3Au8, 0xE7u8, 0xD0u8, 0x11u8,
+    0x8Cu8, 0xD2u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+priv const GUID_SUBJ_BUILTIN6: [u8; 16] = [
+    0x41u8, 0xC1u8, 0xB3u8, 0x18u8, 0x0Du8, 0xAEu8, 0xF9u8, 0x40u8,
+    0x94u8, 0x65u8, 0xE5u8, 0x42u8, 0xAFu8, 0xC1u8, 0xABu8, 0xC7u8,
+]
+priv const GUID_DRIVER_SUBSYSTEM: [u8; 16] = [
+    0x1Du8, 0x0Au8, 0x7Du8, 0x12u8, 0xF2u8, 0x4Eu8, 0xD1u8, 0x11u8,
+    0x86u8, 0x08u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+]
+
+// DER OID value bytes.
+priv const OID_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x01u8]
+priv const OID_SIGNED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x02u8]
+priv const OID_SPC_INDIRECT_DATA: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x02u8, 0x01u8, 0x04u8]
+priv const OID_PE_IMAGE_DATA: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x02u8, 0x01u8, 0x0Fu8]
+priv const OID_SPC_LINK: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x02u8, 0x01u8, 0x19u8]
+priv const OID_NESTED_SIGNATURE: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x02u8, 0x04u8, 0x01u8]
+priv const OID_RFC3161_COUNTER_SIGN: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x03u8, 0x03u8, 0x01u8]
+priv const OID_CTL: [u8; 9] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Au8, 0x01u8]
+priv const OID_KP_LIFETIME_SIGNING: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Au8, 0x03u8, 0x0Du8]
+priv const OID_CATALOG_LIST: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Cu8, 0x01u8, 0x01u8]
+priv const OID_CATALOG_V1: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Cu8, 0x01u8, 0x02u8]
+priv const OID_CATALOG_V2: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Cu8, 0x01u8, 0x03u8]
+priv const OID_NAME_VALUE: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Cu8, 0x02u8, 0x01u8]
+priv const OID_MEMBER_INFO: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Cu8, 0x02u8, 0x02u8]
+priv const OID_CONTENT_TYPE: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x03u8]
+priv const OID_MESSAGE_DIGEST: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x04u8]
+priv const OID_SIGNING_TIME: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x05u8]
+priv const OID_COUNTER_SIGN: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x06u8]
+priv const OID_TST_INFO: [u8; 11] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x10u8, 0x01u8, 0x04u8]
+priv const OID_TIME_STAMPING: [u8; 8] = [0x2Bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x08u8]
+priv const OID_EXT_KEY_USAGE: [u8; 3] = [0x55u8, 0x1Du8, 0x25u8]
+priv const OID_RSA_ENCRYPTION: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8]
+priv const OID_MD5: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x02u8, 0x05u8]
+priv const OID_SHA1: [u8; 5] = [0x2Bu8, 0x0Eu8, 0x03u8, 0x02u8, 0x1Au8]
+priv const OID_SHA256: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8]
+priv const OID_SHA384: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8]
+priv const OID_SHA512: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8]
+priv const OID_MD5_WITH_RSA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x04u8]
+priv const OID_SHA1_WITH_RSA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x05u8]
+priv const OID_SHA256_WITH_RSA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x0Bu8]
+priv const OID_SHA384_WITH_RSA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x0Cu8]
+priv const OID_SHA512_WITH_RSA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x0Du8]
+priv const PE_IMAGE_DATA_BYTES: [u8; 11] = [0x30u8, 9u8, 3u8, 1u8, 0u8, 0xA0u8, 4u8, 0xA2u8, 2u8, 0x80u8, 0u8]
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (always empty for `win32_wintrust_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn Win64Args.stack(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    read_stack_arg(a.rsp, k) ?? 0u64
+}
+
+/// Internal Win32 error-code wrapper for `fails { WtErr }`.
+@derive(Copy, Eq, Show)
+priv struct WtErr {
+    pub code: u32
+}
+
+priv fn wt_err(code: u32) -> WtErr { WtErr { code } }
+
+/// Caller-owned state for `win32_wintrust_ext`. Holds zero globals and allocates
+/// zero new `port_guest_mem` TLS slots. Call `.destroy()` or `.destroy_with_host()`
+/// when done (both idempotent).
+pub struct WintrustExtState {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv sip_guids_va: u64
+    priv next_admin_id: u64
+    priv next_catinfo_id: u64
+    priv next_catalog_id: u64
+    priv next_wvt_state_id: u64
+    priv next_temp_id: u64
+    priv admins: Map<u64, AdminCtx>
+    priv catinfos: Map<u64, CatalogInfoCtx>
+    priv catalogs: Map<u64, Catalog>
+    priv cdfs: Map<u64, CdfState>
+    priv wvt_states: Map<u64, WvtStateEntry>
+    priv known_usage_arrays: Map<u64, bool>
+    priv usage_policies: Map<u64, UsageData>
+    priv decode_allocs: Map<u64, bool>
+    priv local_hash_tags: Map<u64, bool>
+    priv removed_actions: [bool; 9]
+    priv usage_defaults: bool
+    priv prov_memory: Map<u64, ProvBlock>
+    priv prov_messages: Map<u64, LoadedMsg>
+    priv next_binding_id: u64
+    priv destroyed: bool
+}
+
+pub fn WintrustExtState.new() -> WintrustExtState {
+    WintrustExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn WintrustExtState.with_dispatch_base(base: u64, stride: u64) -> WintrustExtState {
+    WintrustExtState {
+        dispatch_base: base
+        dispatch_stride: stride
+        heaps: []
+        sip_guids_va: 0u64
+        next_admin_id: ADMIN_HANDLE_SEED
+        next_catinfo_id: CATINFO_HANDLE_SEED
+        next_catalog_id: CATALOG_HANDLE_SEED
+        next_wvt_state_id: WVT_STATE_SEED
+        next_temp_id: 1u64
+        admins: Map.new()
+        catinfos: Map.new()
+        catalogs: Map.new()
+        cdfs: Map.new()
+        wvt_states: Map.new()
+        known_usage_arrays: Map.new()
+        usage_policies: Map.new()
+        decode_allocs: Map.new()
+        local_hash_tags: Map.new()
+        removed_actions: [false; 9]
+        usage_defaults: true
+        prov_memory: Map.new()
+        prov_messages: Map.new()
+        next_binding_id: 1u64
+        destroyed: false
+    }
+}
+
+pub fn WintrustExtState.is_destroyed(state: WintrustExtState) -> bool {
+    state.destroyed
+}
+
+/// Release all owned allocations and close all retained host handles
+/// (certificates, chains, stores, PKCS#7 messages, open CDF files, and
+/// host-allocated `LocalAlloc` buffers). Idempotent.
+pub fn WintrustExtState.destroy_with_host(
+    mut state: WintrustExtState,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.destroyed { return }
+    state.destroyed = true
+    let wvt_keys = copy_u64_keys(state.wvt_states.keys_view())
+    for i in 0u64..wvt_keys.len() {
+        if state.wvt_states.remove(wvt_keys[i]) is .Some(entry) {
+            if entry.source.chain != 0u64 {
+                WintrustExtHost.cert_free_chain(entry.source.chain)
+            }
+        }
+    }
+    let cdf_keys = copy_u64_keys(state.cdfs.keys_view())
+    for i in 0u64..cdf_keys.len() {
+        if state.cdfs.remove(cdf_keys[i]) is .Some(cdf) {
+            if cdf.source_handle != 0u64 && cdf.source_handle != INVALID_HANDLE_VALUE {
+                WintrustExtHost.file_close(cdf.source_handle)
+            }
+        }
+    }
+    let msg_keys = copy_u64_keys(state.prov_messages.keys_view())
+    for i in 0u64..msg_keys.len() {
+        if state.prov_messages.remove(msg_keys[i]) is .Some(m) {
+            if m.message != 0u64 {
+                WintrustExtHost.crypt_msg_close(m.message)
+            }
+        }
+    }
+    let blk_keys = copy_u64_keys(state.prov_memory.keys_view())
+    for i in 0u64..blk_keys.len() {
+        if state.prov_memory.remove(blk_keys[i]) is .Some(blk) {
+            release_prov_refs(move blk.retained)
+        }
+    }
+    let dec_keys = copy_u64_keys(state.decode_allocs.keys_view())
+    for i in 0u64..dec_keys.len() {
+        let va = dec_keys[i]
+        if state.decode_allocs.remove(va) is .Some(from_host) {
+            if from_host {
+                let _ = WintrustExtHost.local_free(va)
+            }
+        }
+    }
+    state.admins.clear()
+    state.catinfos.clear()
+    state.catalogs.clear()
+    state.known_usage_arrays.clear()
+    state.usage_policies.clear()
+    state.local_hash_tags.clear()
+    state.sip_guids_va = 0u64
+    if state.heaps.try_pop() is .Some(heap) {
+        let _ = (try heap.destroy()).is_ok()
+    }
+}
+
+/// Release all owned resources using `WintrustExtHost.Unavailable`. Idempotent.
+pub fn WintrustExtState.destroy(mut state: WintrustExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { WintrustExtHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, TLS error, GuestHeap, and unaligned-safe guest memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn copy_u64_keys(ks: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() { out.push(ks[i]) }
+    move out
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    match checked_add64(a, b) {
+        .Some(v) => v
+        .None => std.u64.MAX
+    }
+}
+
+priv fn abs_diff64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+priv fn bool_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn u32_to_i32(v: u32) -> i32 { v.cast_signed() }
+
+priv fn status_to_rax(v: i32) -> u64 { v.to_i64().cast_unsigned() }
+
+priv fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    checked_add64(base, len - 1u64).is_some()
+}
+
+priv fn default_va_accessible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_read(addr: u64, len: u64) -> bool needs { WintrustExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    WintrustExtHost.is_readable(addr, len)
+}
+
+priv fn can_write(addr: u64, len: u64) -> bool needs { WintrustExtHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    WintrustExtHost.is_writable(addr, len)
+}
+
+priv fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    a < sat_add64(b, blen) && b < sat_add64(a, alen)
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+priv fn read_stack_arg(rsp: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Some(off_k) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, off_k) else { return .None }
+    let .Some(va) = checked_add64(rsp, off) else { return .None }
+    if !checked_va_span(va, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(va))
+}
+
+priv fn heap_alloc_zero(mut state: WintrustExtState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.heaps.is_empty() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            return 0u64
+        }
+        state.heaps.push(move h)
+    }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let .Ok(ptr) = try state.heaps[0].alloc(win32_rt_base.HEAP_ZERO_MEMORY, req) else {
+        return 0u64
+    }
+    ptr
+}
+
+priv fn heap_free_ptr(mut state: WintrustExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.is_empty() { return }
+    let _ = (try state.heaps[0].free(ptr)).is_ok()
+}
+
+priv fn heap_free_list(mut state: WintrustExtState, ptrs: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..ptrs.len() {
+        heap_free_ptr(mut state, ptrs[i])
+    }
+}
+
+priv fn heap_alloc_bytes(mut state: WintrustExtState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    let va = heap_alloc_zero(mut state, n)
+    if va != 0u64 && n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, n)
+    }
+    va
+}
+
+priv fn heap_alloc_wide_z(mut state: WintrustExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+    heap_alloc_bytes(mut state, bytes.view_of())
+}
+
+priv fn heap_alloc_cstr_z(mut state: WintrustExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    b.push_str(text)
+    b.push_byte(0u8)
+    heap_alloc_bytes(mut state, b.view_of())
+}
+
+priv fn rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.rd_u8(va) }
+priv fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.rd_u16(va) }
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.rd_u32(va) }
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.rd_u64(va) }
+priv fn wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.wr_u8(va, v) }
+priv fn wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.wr_u32(va, v) }
+priv fn wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } { port_guest_mem.GuestMemSys.wr_u64(va, v) }
+
+priv fn read_bytes_vec(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(va, mut out.view_of_mut(), len)
+    }
+    move out
+}
+
+priv fn write_bytes_slice(va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, src, n)
+    }
+}
+
+// Checked `Guest` pointer helpers matching `crates/win32-rt/src/misc/wintrust/guest.rs`.
+priv fn g_add(base: u64, offset: u64) -> u64 fails { WtErr } {
+    if base == 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let .Some(va) = checked_add64(base, offset) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    va
+}
+
+priv fn g_span(base: u64, len: u64, writable: bool) needs { WintrustExtHost } fails { WtErr } {
+    let ok = if writable { can_write(base, len) } else { can_read(base, len) }
+    if !ok { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if len != 0u64 {
+        if WintrustExtHost.heap_alloc_size(base) is .Some(sz) {
+            if sz < len { fail wt_err(ERROR_INVALID_PARAMETER) }
+        }
+    }
+}
+
+priv fn g_read_u32(base: u64, offset: u64) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, 4u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, false)?
+    let va = g_add(base, offset)?
+    rd_u32(va)
+}
+
+priv fn g_read_u64(base: u64, offset: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, 8u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, false)?
+    let va = g_add(base, offset)?
+    rd_u64(va)
+}
+
+priv fn g_read_guid(base: u64, offset: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, 16u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, false)?
+    let va = g_add(base, offset)?
+    let v = read_bytes_vec(va, 16u64)
+    vec_to_guid(v.view_of())
+}
+
+priv fn g_read_bytes(base: u64, len: u64, max_len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if len > max_len { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, len, false)?
+    read_bytes_vec(base, len)
+}
+
+priv fn g_write_bytes(base: u64, offset: u64, src: [u8]) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, src.len()) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, true)?
+    let va = g_add(base, offset)?
+    write_bytes_slice(va, src)
+}
+
+priv fn g_put_u32(base: u64, offset: u64, v: u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, 4u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, true)?
+    let va = g_add(base, offset)?
+    wr_u32(va, v)
+}
+
+priv fn g_put_u64(base: u64, offset: u64, v: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let .Some(end) = checked_add64(offset, 8u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(base, end, true)?
+    let va = g_add(base, offset)?
+    wr_u64(va, v)
+}
+
+/// Read a NUL-terminated UTF-16LE string from guest memory, checking readable
+/// spans in page-aligned chunks (matching `asn1::guest_wide_string`).
+priv fn guest_wide_string(ptr: u64) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let be = asn1_read_string_units(ptr, true)?
+    let le = Vec.zeroed_u8(be.len())
+    let i = 0u64
+    while i < be.len() {
+        le[i] = be[i + 1u64]
+        le[i + 1u64] = be[i]
+        i += 2u64
+    }
+    match try win32_rt_base.utf16le_to_utf8(le.view_of()) {
+        .Ok(s) => move s
+        .Err(_) => fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn g_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if ptr == 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    try { guest_wide_string(ptr)? } catch { _ => fail wt_err(ERROR_INVALID_PARAMETER) }
+}
+
+priv fn g_ascii(ptr: u64, limit: u64) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..limit {
+        let .Some(end) = checked_add64(i, 1u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+        g_span(ptr, end, false)?
+        let va = g_add(ptr, i)?
+        let b = rd_u8(va)
+        if b == 0u8 {
+            return try { out.to_str()? } catch { _ => fail wt_err(ERROR_INVALID_PARAMETER) }
+        }
+        if b < 0x20u8 || b > 0x7Eu8 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        out.push_byte(b)
+    }
+    fail wt_err(ERROR_INVALID_PARAMETER)
+}
+
+/// Read NUL-terminated 1-byte or 2-byte units in page-sized readable chunks.
+/// When `wide == true`, converts UTF-16LE pairs to big-endian BMPString bytes.
+priv fn asn1_read_string_units(
+    ptr: u64,
+    wide: bool,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if ptr == 0u64 { return [] }
+    let unit = if wide { 2u64 } else { 1u64 }
+    let out = std.bytes.Bytes.new()
+    let addr = ptr
+    let end = 0u64
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(next) = checked_add64(addr, unit) else { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+        if next > end {
+            let rem = 4096u64 - (addr % 4096u64)
+            let span = if rem < unit { unit } else { rem }
+            while !can_read(addr, span) {
+                if span == unit { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+                let half = span / 2u64
+                span = if half < unit { unit } else { half }
+            }
+            let .Some(ne) = checked_add64(addr, span) else { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+            end = ne
+        }
+        if wide {
+            let b0 = rd_u8(addr)
+            let b1 = rd_u8(addr + 1u64)
+            if b0 == 0u8 && b1 == 0u8 { return std.bytes.Bytes.into_vec(move out) }
+            out.push_byte(b1)
+            out.push_byte(b0)
+        } else {
+            let b = rd_u8(addr)
+            if b == 0u8 { return std.bytes.Bytes.into_vec(move out) }
+            out.push_byte(b)
+        }
+        addr = next
+    }
+    fail wt_err(CRYPT_E_ASN1_LARGE)
+}
+
+priv fn check_callback(va: u64) needs { WintrustExtHost } fails { WtErr } {
+    if va != 0u64 && !WintrustExtHost.is_valid_callback(va) {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn util_callback_va(state: WintrustExtState, slot: u64) -> u64 {
+    state.dispatch_base + ((UTIL_CALLBACK_BASE_INDEX + slot) * state.dispatch_stride)
+}
+
+// Byte / slice / string / GUID helpers.
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_all(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn slice_cmp(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    0i32
+}
+
+priv fn slice_starts_with(a: [u8], prefix: [u8]) -> bool {
+    if a.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if a[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn is_all_ascii(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        if b[i] > 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn reverse_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.zeroed_u8(n)
+    for i in 0u64..n { out[i] = src[n - 1u64 - i] }
+    move out
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn str_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains_any_byte(s: str, chars: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        for j in 0u64..chars.len() {
+            if b == chars[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn str_has_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+priv fn str_contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 32u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_end_nuls(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn vec_to_guid(b: [u8]) -> [u8; 16] {
+    [
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]
+}
+
+priv fn load_u16_le(b: [u8], off: u64) -> u16 { std.bytes.load_u16_le(b, off) }
+priv fn load_u32_le(b: [u8], off: u64) -> u32 { std.bytes.load_u32_le(b, off) }
+priv fn load_u64_le(b: [u8], off: u64) -> u64 { std.bytes.load_u64_le(b, off) }
+
+priv fn store_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn store_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn store_slice(mut buf: Vec<u8>, off: u64, src: [u8]) {
+    for i in 0u64..src.len() {
+        buf[off + i] = src[i]
+    }
+}
+
+priv fn u32_le_vec(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sort_byte_vecs(mut items: Vec<Vec<u8>>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && slice_cmp(items[j - 1u64].view_of(), items[j].view_of()) > 0i32 {
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}

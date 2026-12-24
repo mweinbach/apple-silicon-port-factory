@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/state.rs, usages.rs, and
+// wintrust.rs (`WinVerifyTrust`, `WinVerifyTrustEx`, `WTHelperProvDataFromStateData`,
+// `WTHelperGetProvSignerFromChain`, `WTHelperGetProvCertFromChain`,
+// `WTHelperGetProvPrivateDataFromChain`, `WTHelperGetFileName`, `WTHelperGetFileHandle`).
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{wintrust_main.c,tests/softpub.c,wintrust.spec}
+// and include/{wintrust,wincrypt}.h.
+// Copyright 2001 Rein Klazes, 2002 Travis Michielsen, 2004-2005, 2007, 2010 Juan Lang,
+// 2007 Vijay Kiran Kamuju, 2010 Andrey Turkin, 2016 Mark Jansen. LGPL-2.1-or-later.
+
+/// `WTD_STATEACTION_VERIFY` state lifetime, `WTHelper*` provider accessors,
+/// `WTHelperGetKnownUsages`, and unregistered `win_verify_trust` /
+/// `win_verify_trust_ex` parity hooks (not registered in `register_exports`
+/// because `win32_crypt32` already registers `WinVerifyTrust`/`WinVerifyTrustEx`).
+namespace win32_wintrust_ext
+
+@derive(Copy, Default, Eq, Show)
+priv struct WvtCapture {
+    pub data: u64 = 0u64
+    pub object: u64 = 0u64
+    pub action: [u8; 16] = [0u8; 16]
+    pub choice: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub chain: u64 = 0u64
+    pub when_ft: u64 = 0u64
+    pub custom: bool = false
+}
+
+priv struct WvtStateEntry {
+    pub source: WvtCapture
+    pub result: u32
+    pub action_va: u64
+    pub certs_va: u64
+    pub certs_len: u32
+    pub signer_info_va: u64
+    pub encrypted_va: u64
+    pub encrypted_len: u32
+    pub signer_va: u64
+    pub provider_va: u64
+    pub leaf_digest: Vec<u8>
+    pub sig_digest: Vec<u8>
+    pub allocs: Vec<u64>
+}
+
+priv struct WvtProof {
+    pub leaf: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+priv fn wvt_state_publish(
+    mut state: WintrustExtState,
+    source: WvtCapture,
+    verified: VerifiedAuthenticode,
+    status: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if verified.certs.is_empty() {
+        if source.chain != 0u64 { WintrustExtHost.cert_free_chain(source.chain) }
+        return 0u64
+    }
+    let leaf = verified.certs[0]
+    let .Some(leaf_digest) = host_hash(HASH_ALG_SHA256, leaf.raw_der.view_of()) else {
+        if source.chain != 0u64 { WintrustExtHost.cert_free_chain(source.chain) }
+        return 0u64
+    }
+    let .Some(sig_digest) = host_hash(HASH_ALG_SHA256, verified.signer.encrypted_hash.view_of()) else {
+        if source.chain != 0u64 { WintrustExtHost.cert_free_chain(source.chain) }
+        return 0u64
+    }
+    let allocs: Vec<u64> = []
+    let cert_bytes: Vec<u8> = []
+    let cert_count = 0u32
+    if source.chain != 0u64 {
+        match try prov_saved_chain_bytes(source.chain, leaf.raw_der.view_of(), status, source.custom) {
+            .Ok((cb, cnt)) => {
+                cert_bytes = move cb
+                cert_count = cnt
+            }
+            .Err(_) => {
+                WintrustExtHost.cert_free_chain(source.chain)
+                return 0u64
+            }
+        }
+    } else {
+        if status == 0u32 { return 0u64 }
+        let .Some((ctx_va, self_signed)) = build_guest_cert_context(mut state, leaf.raw_der.view_of(), 0u64, mut allocs) else {
+            heap_free_list(mut state, allocs.view_of())
+            return 0u64
+        }
+        cert_bytes = Vec.zeroed_u8(CERT_PROV_SIZE)
+        store_u32_le(mut cert_bytes, 0u64, CERT_PROV_SIZE.to_u32())
+        store_u64_le(mut cert_bytes, 8u64, ctx_va)
+        store_u32_le(mut cert_bytes, 24u64, if self_signed { 1u32 } else { 0u32 })
+        store_u32_le(mut cert_bytes, 40u64, status)
+        cert_count = 1u32
+    }
+    let certs_va = heap_alloc_bytes(mut state, cert_bytes.view_of())
+    let iss_va = heap_alloc_bytes(mut state, leaf.issuer_raw.view_of())
+    let ser_le = reverse_bytes(leaf.serial_val.view_of())
+    let ser_va = heap_alloc_bytes(mut state, ser_le.view_of())
+    let hoid_va = heap_alloc_cstr_z(mut state, verified.signer.hash_alg_oid_str)
+    let eoid_va = heap_alloc_cstr_z(mut state, verified.signer.enc_alg_oid_str)
+    let enc_va = heap_alloc_bytes(mut state, verified.signer.encrypted_hash.view_of())
+    let sinfo_va = heap_alloc_zero(mut state, CMSG_SIGNER_INFO_SIZE)
+    let signer_va = heap_alloc_zero(mut state, SIGNER_SIZE)
+    let action_va = heap_alloc_bytes(mut state, source.action)
+    let provider_va = heap_alloc_zero(mut state, PROVIDER_SIZE)
+    let ptrs: [u64; 10] = [certs_va, iss_va, ser_va, hoid_va, eoid_va, enc_va, sinfo_va, signer_va, action_va, provider_va]
+    for i in 0u64..10u64 {
+        if ptrs[i] == 0u64 {
+            heap_free_list(mut state, ptrs)
+            heap_free_list(mut state, allocs.view_of())
+            if source.chain != 0u64 { WintrustExtHost.cert_free_chain(source.chain) }
+            return 0u64
+        }
+        allocs.push(ptrs[i])
+    }
+    wr_u32(sinfo_va + 0u64, 1u32)
+    wr_u32(sinfo_va + 8u64, leaf.issuer_raw.len().to_u32())
+    wr_u64(sinfo_va + 16u64, iss_va)
+    wr_u32(sinfo_va + 24u64, ser_le.len().to_u32())
+    wr_u64(sinfo_va + 32u64, ser_va)
+    wr_u64(sinfo_va + 40u64, hoid_va)
+    wr_u64(sinfo_va + 64u64, eoid_va)
+    let enc_len = verified.signer.encrypted_hash.len().to_u32()
+    wr_u32(sinfo_va + 88u64, enc_len)
+    wr_u64(sinfo_va + 96u64, enc_va)
+
+    wr_u32(signer_va, SIGNER_SIZE.to_u32())
+    wr_u64(signer_va + SG_OFF_VERIFY_TIME, source.when_ft)
+    wr_u32(signer_va + SG_OFF_CS_CERTS, cert_count)
+    wr_u64(signer_va + SG_OFF_CERTS, certs_va)
+    wr_u64(signer_va + SG_OFF_PS_SIGNER, sinfo_va)
+    wr_u32(signer_va + SG_OFF_DW_ERROR, status)
+    wr_u64(signer_va + SG_OFF_CHAIN, source.chain)
+
+    wr_u32(provider_va, PROVIDER_SIZE.to_u32())
+    wr_u64(provider_va + PD_OFF_WTD, source.data)
+    wr_u64(provider_va + PD_OFF_ACTION_ID, action_va)
+    wr_u32(provider_va + PD_OFF_DW_ERROR, status)
+    wr_u32(provider_va + PD_OFF_ENCODING, ENCODING_BOTH)
+    wr_u32(provider_va + PD_OFF_CS_SIGNERS, 1u32)
+    wr_u64(provider_va + PD_OFF_SIGNERS, signer_va)
+    wr_u32(provider_va + PD_OFF_SUBJECT_CHOICE, source.choice)
+    wr_u64(provider_va + PD_OFF_SYS_TIME, WintrustExtHost.now_filetime())
+    wr_u32(provider_va + PD_OFF_PROV_FLAGS, source.flags)
+    wr_u32(provider_va + PD_OFF_FINAL_ERROR, status)
+
+    let handle = state.next_wvt_state_id
+    state.next_wvt_state_id += 4u64
+    state.wvt_states.insert(handle, WvtStateEntry {
+        source
+        result: status
+        action_va
+        certs_va
+        certs_len: cert_count
+        signer_info_va: sinfo_va
+        encrypted_va: enc_va
+        encrypted_len: enc_len
+        signer_va
+        provider_va
+        leaf_digest: move leaf_digest
+        sig_digest: move sig_digest
+        allocs: move allocs
+    })
+    handle
+}
+
+priv fn wvt_state_close(mut state: WintrustExtState, handle: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.wvt_states.remove(handle) is .Some(entry) {
+        if entry.source.chain != 0u64 { WintrustExtHost.cert_free_chain(entry.source.chain) }
+        heap_free_list(mut state, entry.allocs.view_of())
+    }
+}
+
+priv fn wvt_state_proof(
+    state: WintrustExtState,
+    data_va: u64,
+    wtd_va: u64,
+) -> Option<(bool, u32, Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Ok(id) = try g_read_u64(wtd_va, 56u64) else { return .None }
+    let .Some(entry) = state.wvt_states.get_view(id) else { return .None }
+    let res = try {
+        let src = entry.source
+        let act = g_read_guid(entry.action_va, 0u64)?
+        let enc_bytes = read_bytes_vec(entry.encrypted_va, entry.encrypted_len.to_u64())
+        if entry.provider_va != data_va
+            || src.data != wtd_va
+            || src.object != g_read_u64(wtd_va, 40u64)?
+            || src.choice != g_read_u32(wtd_va, 32u64)?
+            || entry.action_va != g_read_u64(data_va, PD_OFF_ACTION_ID)?
+            || !guid_eq(src.action, act)
+            || g_read_u32(data_va, PD_OFF_SUBJECT_CHOICE)? != src.choice
+            || g_read_u64(data_va, PD_OFF_SIGNERS)? != entry.signer_va
+            || g_read_u64(entry.signer_va, SG_OFF_CERTS)? != entry.certs_va
+            || g_read_u32(entry.signer_va, SG_OFF_CS_CERTS)? != entry.certs_len
+            || g_read_u64(entry.signer_va, SG_OFF_CHAIN)? != src.chain
+            || g_read_u64(entry.signer_va, SG_OFF_PS_SIGNER)? != entry.signer_info_va
+            || g_read_u64(entry.signer_info_va, 96u64)? != entry.encrypted_va
+            || g_read_u32(entry.signer_info_va, 88u64)? != entry.encrypted_len
+            || !host_hash_eq(HASH_ALG_SHA256, enc_bytes.view_of(), entry.sig_digest.view_of())
+        {
+            fail wt_err(TRUST_E_BAD_DIGEST_U32)
+        }
+        if entry.result != 0u32 { fail wt_err(entry.result) }
+    }
+    match res {
+        .Ok(_) => .Some((true, 0u32, clone_bytes(entry.leaf_digest.view_of()), clone_bytes(entry.sig_digest.view_of())))
+        .Err(e) => .Some((false, e.code, [], []))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unregistered `WinVerifyTrust` / `WinVerifyTrustEx` parity hooks
+// ---------------------------------------------------------------------------
+
+priv fn wvt_read_host_file_by_path(win_path: str) -> Option<Vec<u8>> needs { WintrustExtHost } {
+    let abs = WintrustExtHost.path_absolute(win_path) ?? win_path.clone()
+    let r = WintrustExtHost.file_open(abs, GENERIC_READ, 3u32, 0u32)
+    if !r.ok { return .None }
+    let h = r.val
+    let info = WintrustExtHost.file_info(h)
+    if !info.ok || !info.is_file || info.len > MAX_IMAGE_BYTES {
+        WintrustExtHost.file_close(h)
+        return .None
+    }
+    let data = try host_read_exact_at(h, 0u64, info.len)
+    WintrustExtHost.file_close(h)
+    data.ok()
+}
+
+priv fn wvt_verify_and_publish(
+    mut state: WintrustExtState,
+    data_va: u64,
+    p_union: u64,
+    guid: [u8; 16],
+    union_choice: u32,
+    dw_prov_flags: u32,
+    want_state: bool,
+    verified: VerifiedAuthenticode,
+    all_certs: [Vec<u8>],
+    policy_oid: u64,
+    policy_extra: u64,
+    chain_flags: u32,
+    generic: Option<GenericChainPolicy>,
+    p_crypto_policy: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let (rc, dup_chain, ts_ft, is_custom) = verify_pkcs7_signer_chain(
+        mut state, verified, all_certs, policy_oid, policy_extra, chain_flags,
+        dw_prov_flags, generic, p_crypto_policy, want_state,
+    )
+    if want_state {
+        let cap = WvtCapture {
+            data: data_va
+            object: p_union
+            action: guid
+            choice: union_choice
+            flags: dw_prov_flags
+            chain: dup_chain
+            when_ft: ts_ft ?? WintrustExtHost.now_filetime()
+            custom: is_custom
+        }
+        let h = wvt_state_publish(mut state, cap, clone_verified_auth(verified), rc)
+        if can_write(data_va + 0x38u64, 8u64) { wr_u64(data_va + 0x38u64, h) }
+    } else if dup_chain != 0u64 {
+        WintrustExtHost.cert_free_chain(dup_chain)
+    }
+    rc
+}
+
+/// Unregistered parity hook for `wintrust.dll!WinVerifyTrust` (skipped in
+/// `register_exports` because `win32_crypt32` owns its registry slot).
+pub fn win_verify_trust(
+    mut state: WintrustExtState,
+    _hwnd: u64,
+    action_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    u32_to_i32(win_verify_trust_u32(mut state, action_va, data_va))
+}
+
+/// Unregistered parity hook for `wintrust.dll!WinVerifyTrustEx`.
+pub fn win_verify_trust_ex(
+    mut state: WintrustExtState,
+    hwnd: u64,
+    action_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    win_verify_trust(mut state, hwnd, action_va, data_va)
+}
+
+priv fn win_verify_trust_u32(
+    mut state: WintrustExtState,
+    action_va: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.destroyed || !can_read(action_va, 16u64) || !can_read(data_va, 0x40u64) {
+        return TRUST_E_PROVIDER_UNKNOWN_U32
+    }
+    let guid = vec_to_guid(read_bytes_vec(action_va, 16u64).view_of())
+    let is_v2 = guid_eq(guid, GUID_GENERIC_VERIFY_V2)
+    let is_test = guid_eq(guid, GUID_TRUSTPROVIDER_TEST)
+    let is_cert = guid_eq(guid, GUID_GENERIC_CERT_VERIFY)
+    let is_chain = guid_eq(guid, GUID_GENERIC_CHAIN_VERIFY)
+    let is_drv = guid_eq(guid, GUID_DRIVER_ACTION_VERIFY)
+    let is_https = guid_eq(guid, GUID_HTTPSPROV_ACTION)
+    if !is_v2 && !is_test && !is_cert && !is_chain && !is_drv && !is_https {
+        return TRUST_E_ACTION_UNKNOWN_U32
+    }
+    if is_drv { return TRUST_E_PROVIDER_UNKNOWN_U32 }
+    let cb_struct = rd_u32(data_va)
+    if cb_struct < 0x40u32 { return TRUST_E_PROVIDER_UNKNOWN_U32 }
+    let fdw_rev = rd_u32(data_va + 0x1Cu64)
+    let union_choice = rd_u32(data_va + 0x20u64)
+    let p_union = rd_u64(data_va + 0x28u64)
+    let state_action = rd_u32(data_va + 0x30u64)
+    let cur_state = rd_u64(data_va + 0x38u64)
+    let dw_prov = if cb_struct >= 0x4Cu32 && can_read(data_va, 0x4Cu64) { rd_u32(data_va + 0x48u64) } else { 0u32 }
+    let chain_flags = map_wintrust_revocation_flags(fdw_rev, dw_prov)
+    if state_action == WTD_STATEACTION_CLOSE {
+        if cur_state != 0u64 {
+            wvt_state_close(mut state, cur_state)
+            if can_write(data_va + 0x38u64, 8u64) { wr_u64(data_va + 0x38u64, 0u64) }
+        }
+        return ERROR_SUCCESS
+    }
+    if p_union == 0u64 { return TRUST_E_NOSIGNATURE_U32 }
+    let want_state = state_action == WTD_STATEACTION_VERIFY
+    let p_pol_cb = rd_u64(data_va + 0x08u64)
+    let policy_oid = if is_https {
+        CERT_CHAIN_POLICY_SSL
+    } else if is_cert || is_chain {
+        CERT_CHAIN_POLICY_BASE
+    } else {
+        CERT_CHAIN_POLICY_AUTHENTICODE
+    }
+    let generic: Option<GenericChainPolicy> = .None
+    if is_chain && p_pol_cb != 0u64 {
+        if !can_read(p_pol_cb, 0x28u64) || rd_u32(p_pol_cb) < 0x28u32 { return E_INVALIDARG_U32 }
+        let p_sci = rd_u64(p_pol_cb + 0x08u64)
+        let h_eng = 0u64
+        let p_cp = 0u64
+        let g_fl = 0u32
+        if p_sci != 0u64 {
+            if !can_read(p_sci, 0x28u64) || rd_u32(p_sci) < 0x28u32 { return E_INVALIDARG_U32 }
+            h_eng = rd_u64(p_sci + 0x08u64)
+            p_cp = rd_u64(p_sci + 0x10u64)
+            g_fl = rd_u32(p_sci + 0x18u64)
+        }
+        generic = .Some(GenericChainPolicy {
+            h_chain_engine: h_eng
+            p_chain_para: p_cp
+            dw_flags: g_fl
+            pfn_policy_callback: rd_u64(p_pol_cb + 0x18u64)
+            pv_policy_arg: rd_u64(p_pol_cb + 0x20u64)
+            wintrust_data: data_va
+            action_guid_va: action_va
+            prov_flags: dw_prov
+            subject_choice: union_choice
+        })
+    }
+    let policy_extra = 0u64
+    if is_https && p_pol_cb != 0u64 {
+        if !can_read(p_pol_cb, 0x18u64) || rd_u32(p_pol_cb) < 0x18u32 { return E_INVALIDARG_U32 }
+        let auth_t = rd_u32(p_pol_cb + 0x04u64)
+        if auth_t != 1u32 && auth_t != 2u32 { return E_INVALIDARG_U32 }
+        let fdw_c = rd_u32(p_pol_cb + 0x08u64)
+        let srv_va = rd_u64(p_pol_cb + 0x10u64)
+        if auth_t == 2u32 && (fdw_c & 0x1000u32) == 0u32 {
+            let empty = srv_va == 0u64 || (match try win32_rt_base.read_wstr_u16(srv_va, DEFAULT_MAX_STR_LEN) {
+                .Ok(s) => s.is_empty()
+                .Err(_) => true
+            })
+            if empty { return CERT_E_CN_NO_MATCH_U32 }
+        }
+        policy_extra = p_pol_cb
+    }
+    let p_sig_set = if cb_struct >= 0x58u32 && can_read(data_va, 0x58u64) { rd_u64(data_va + 0x50u64) } else { 0u64 }
+    let sig_index = 0u32
+    let sig_flags = 0u32
+    let p_crypto_policy = 0u64
+    if p_sig_set != 0u64 {
+        if !can_read(p_sig_set, 0x18u64) || rd_u32(p_sig_set) < 0x18u32 { return E_INVALIDARG_U32 }
+        let cb_sig = rd_u32(p_sig_set)
+        sig_index = rd_u32(p_sig_set + 0x04u64)
+        sig_flags = rd_u32(p_sig_set + 0x08u64)
+        if cb_sig >= 0x20u32 && can_read(p_sig_set, 0x20u64) {
+            p_crypto_policy = rd_u64(p_sig_set + 0x18u64)
+        }
+        if p_crypto_policy != 0u64 {
+            if !can_read(p_crypto_policy, 0x10u64) || rd_u32(p_crypto_policy) < 0x10u32 { return E_INVALIDARG_U32 }
+            if rd_u32(p_crypto_policy + 0x04u64) != CERT_STRONG_SIGN_OID_INFO_CHOICE { return E_NOTIMPL_U32 }
+            let psz = rd_u64(p_crypto_policy + 0x08u64)
+            if psz == 0u64 { return E_INVALIDARG_U32 }
+            let oid = match try win32_rt_base.read_cstr_u8(psz, 256u64) {
+                .Ok(s) => move s
+                .Err(_) => ""
+            }
+            if oid != "1.3.6.1.4.1.311.72.1.1"
+                && oid != "1.3.6.1.4.1.311.72.1.2"
+                && oid != "1.3.6.1.4.1.311.72.1.3"
+            {
+                return E_NOTIMPL_U32
+            }
+        }
+    }
+    if union_choice == WTD_CHOICE_FILE {
+        if !can_read(p_union, 0x18u64) { return CRYPT_E_FILE_ERROR_U32 }
+        let path_va = rd_u64(p_union + 0x08u64)
+        let h_file = rd_u64(p_union + 0x10u64)
+        let bytes_opt: Option<Vec<u8>> = if path_va != 0u64 {
+            match try win32_rt_base.read_wstr_u16(path_va, DEFAULT_MAX_STR_LEN) {
+                .Ok(w) => wvt_read_host_file_by_path(w)
+                .Err(_) => .None
+            }
+        } else if h_file != 0u64 && h_file != INVALID_HANDLE_VALUE {
+            let fi = WintrustExtHost.file_info(h_file)
+            if fi.ok && !fi.win_path.is_empty() { wvt_read_host_file_by_path(fi.win_path) } else { .None }
+        } else {
+            .None
+        }
+        let .Some(bytes) = bytes_opt else { return CRYPT_E_FILE_ERROR_U32 }
+        let layout = match try extract_pe_auth_layout(bytes.view_of()) {
+            .Ok(l) => l
+            .Err(e) => return e.code
+        }
+        let primary = bytes.view_of()[layout.pkcs7_start..layout.pkcs7_end]
+        let nested = extract_pe_nested_signatures(primary)
+        if p_sig_set != 0u64 && (sig_flags & WSS_GET_SECONDARY_SIG_COUNT) != 0u32 && can_write(p_sig_set + 0x0Cu64, 4u64) {
+            wr_u32(p_sig_set + 0x0Cu64, nested.len().to_u32())
+        }
+        if p_sig_set != 0u64 && (sig_flags & WSS_VERIFY_SPECIFIC) != 0u32 {
+            let blob: Vec<u8> = if sig_index == 0u32 {
+                clone_bytes(primary)
+            } else if (sig_index - 1u32).to_u64() < nested.len() {
+                clone_bytes(nested[(sig_index - 1u32).to_u64()].view_of())
+            } else {
+                return TRUST_E_NOSIGNATURE_U32
+            }
+            let v = match try verify_pe_pkcs7(bytes.view_of(), layout, blob.view_of()) {
+                .Ok(x) => x
+                .Err(e) => return e.code
+            }
+            let all_c = clone_vec_bytes_list(v.all_certs_der.view_of())
+            let rc = wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, v, all_c.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+            if rc == 0u32 && can_write(p_sig_set + 0x10u64, 4u64) { wr_u32(p_sig_set + 0x10u64, sig_index) }
+            return rc
+        }
+        let best_idx = 0u32
+        let best_rc = TRUST_E_BAD_DIGEST_U32
+        let best_v: Option<VerifiedAuthenticode> = .None
+        let total_sigs = 1u64 + nested.len()
+        for si in 0u64..total_sigs {
+            let blob = if si == 0u64 { primary } else { nested[si - 1u64].view_of() }
+            match try verify_pe_pkcs7(bytes.view_of(), layout, blob) {
+                .Err(e) => {
+                    if si == 0u64 { best_rc = e.code }
+                }
+                .Ok(v) => {
+                    let all_c = clone_vec_bytes_list(v.all_certs_der.view_of())
+                    let (rc, dup_chain, _, _) = verify_pkcs7_signer_chain(
+                        mut state, v, all_c.view_of(), policy_oid, policy_extra, chain_flags,
+                        dw_prov, generic, p_crypto_policy, false,
+                    )
+                    if dup_chain != 0u64 { WintrustExtHost.cert_free_chain(dup_chain) }
+                    if si == 0u64 || rc == 0u32 {
+                        best_idx = si.to_u32()
+                        best_rc = rc
+                        best_v = .Some(move v)
+                        if rc == 0u32 { break }
+                    }
+                }
+            }
+        }
+        if p_sig_set != 0u64 && best_rc == 0u32 && can_write(p_sig_set + 0x10u64, 4u64) {
+            wr_u32(p_sig_set + 0x10u64, best_idx)
+        }
+        if best_v is .Some(bv) {
+            let all_c = clone_vec_bytes_list(bv.all_certs_der.view_of())
+            return wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, bv, all_c.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+        }
+        return best_rc
+    }
+    if union_choice == WTD_CHOICE_CATALOG {
+        if !can_read(p_union, 0x20u64) || rd_u32(p_union) < 0x20u32 { return TRUST_E_SUBJECT_FORM_UNKNOWN_U32 }
+        let cb_cat = rd_u32(p_union)
+        let cat_w = rd_u64(p_union + 0x08u64)
+        if cat_w == 0u64 { return TRUST_E_NOSIGNATURE_U32 }
+        let .Ok(cwin) = try guest_wide_string(cat_w) else { return CRYPT_E_FILE_ERROR_U32 }
+        let .Some(cat_bytes) = wvt_read_host_file_by_path(cwin) else { return CRYPT_E_FILE_ERROR_U32 }
+        let p7 = match try verify_standalone_pkcs7(cat_bytes.view_of(), false, []) {
+            .Ok(v) => v
+            .Err(e) => return e.code
+        }
+        if !slice_eq(p7.encap_content_type_oid.view_of(), OID_CTL) { return TRUST_E_SUBJECT_FORM_UNKNOWN_U32 }
+        let tag_w = rd_u64(p_union + 0x10u64)
+        let mpath_w = rd_u64(p_union + 0x18u64)
+        let mhandle = if cb_cat >= 0x28u32 && can_read(p_union, 0x28u64) { rd_u64(p_union + 0x20u64) } else { 0u64 }
+        let ch_ptr = if cb_cat >= 0x34u32 && can_read(p_union, 0x34u64) { rd_u64(p_union + 0x28u64) } else { 0u64 }
+        let ch_len = if cb_cat >= 0x34u32 && can_read(p_union, 0x34u64) { rd_u32(p_union + 0x30u64).to_u64() } else { 0u64 }
+        let mtag: Option<str> = if tag_w == 0u64 {
+            .None
+        } else {
+            let .Ok(t) = try guest_wide_string(tag_w) else { return TRUST_E_SUBJECT_FORM_UNKNOWN_U32 }
+            .Some(move t)
+        }
+        let has_calc = ch_len != 0u64
+        let calc_bytes: Vec<u8> = if has_calc {
+            let .Ok(b) = try g_read_bytes(ch_ptr, ch_len, 64u64) else { return TRUST_E_BAD_DIGEST_U32 }
+            move b
+        } else {
+            []
+        }
+        let has_mem = false
+        let mem_bytes: Vec<u8> = []
+        if mhandle != 0u64 && mhandle != INVALID_HANDLE_VALUE {
+            let .Ok(b) = try prov_read_file_bytes(mhandle, 0u64, MAX_IMAGE_BYTES, false) else { return CRYPT_E_FILE_ERROR_U32 }
+            has_mem = true
+            mem_bytes = move b
+        } else if mpath_w != 0u64 {
+            let .Ok(mw) = try guest_wide_string(mpath_w) else { return CRYPT_E_FILE_ERROR_U32 }
+            let .Some(b) = wvt_read_host_file_by_path(mw) else { return CRYPT_E_FILE_ERROR_U32 }
+            has_mem = true
+            mem_bytes = move b
+        }
+        if (try verify_ctl_membership(p7.encap_content_der.view_of(), mtag, has_calc, calc_bytes.view_of(), has_mem, mem_bytes.view_of(), p_crypto_policy != 0u64)) is .Err(e) {
+            return e.code
+        }
+        return wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, p7.verified, p7.all_certs_der.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+    }
+    if union_choice == WTD_CHOICE_BLOB {
+        if !can_read(p_union, 0x30u64) || rd_u32(p_union) < 0x30u32 { return TRUST_E_SUBJECT_FORM_UNKNOWN_U32 }
+        let cb_b = rd_u32(p_union)
+        let cb_obj = rd_u32(p_union + 0x20u64).to_u64()
+        let pb_obj = rd_u64(p_union + 0x28u64)
+        let cb_sig = if cb_b >= 0x40u32 && can_read(p_union, 0x40u64) { rd_u32(p_union + 0x30u64).to_u64() } else { 0u64 }
+        let pb_sig = if cb_b >= 0x40u32 && can_read(p_union, 0x40u64) { rd_u64(p_union + 0x38u64) } else { 0u64 }
+        if cb_sig > 0u64 && pb_sig != 0u64 {
+            if cb_sig > MAX_CATALOG_BYTES || !can_read(pb_sig, cb_sig) { return TRUST_E_BAD_DIGEST_U32 }
+            let sig = read_bytes_vec(pb_sig, cb_sig)
+            let has_obj = cb_obj > 0u64 && pb_obj != 0u64 && cb_obj <= MAX_IMAGE_BYTES && can_read(pb_obj, cb_obj)
+            let obj: Vec<u8> = if has_obj { read_bytes_vec(pb_obj, cb_obj) } else { [] }
+            let p7 = match try verify_standalone_pkcs7(sig.view_of(), has_obj, obj.view_of()) {
+                .Ok(v) => v
+                .Err(e) => return e.code
+            }
+            return wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, p7.verified, p7.all_certs_der.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+        }
+        if cb_obj > 0u64 && pb_obj != 0u64 {
+            if cb_obj > MAX_IMAGE_BYTES || !can_read(pb_obj, cb_obj) { return TRUST_E_BAD_DIGEST_U32 }
+            let obj = read_bytes_vec(pb_obj, cb_obj)
+            if obj.len() >= 2u64 && obj[0] == 77u8 && obj[1] == 90u8 {
+                let v = match try verify_pe_authenticode(obj.view_of()) {
+                    .Ok(x) => x
+                    .Err(e) => return e.code
+                }
+                let all_c = clone_vec_bytes_list(v.all_certs_der.view_of())
+                return wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, v, all_c.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+            }
+            let p7 = match try verify_standalone_pkcs7(obj.view_of(), false, []) {
+                .Ok(v) => v
+                .Err(e) => return e.code
+            }
+            return wvt_verify_and_publish(mut state, data_va, p_union, guid, union_choice, dw_prov, want_state, p7.verified, p7.all_certs_der.view_of(), policy_oid, policy_extra, chain_flags, generic, p_crypto_policy)
+        }
+        return TRUST_E_NOSIGNATURE_U32
+    }
+    if union_choice == WTD_CHOICE_SIGNER {
+        if !can_read(p_union, 0x28u64) { return TRUST_E_NOSIGNATURE_U32 }
+        let ps_signer = rd_u64(p_union + 0x10u64)
+        let ch_stores = rd_u32(p_union + 0x18u64).to_u64()
+        let pah_stores = rd_u64(p_union + 0x20u64)
+        if ps_signer == 0u64 || ch_stores == 0u64 || ch_stores > MAX_CMS_CERTS || pah_stores == 0u64
+            || !can_read(ps_signer, CMSG_SIGNER_INFO_SIZE) || !can_read(pah_stores, ch_stores * 8u64)
+        {
+            return TRUST_E_NOSIGNATURE_U32
+        }
+        let iss_cb = rd_u32(ps_signer + 8u64).to_u64()
+        let iss_pb = rd_u64(ps_signer + 16u64)
+        let ser_cb = rd_u32(ps_signer + 24u64).to_u64()
+        let ser_pb = rd_u64(ps_signer + 32u64)
+        if iss_cb > MAX_CERT_DER_BYTES || ser_cb > 1024u64 || !can_read(iss_pb, iss_cb) || !can_read(ser_pb, ser_cb) {
+            return TRUST_E_NOSIGNATURE_U32
+        }
+        let iss = read_bytes_vec(iss_pb, iss_cb)
+        let ser = read_bytes_vec(ser_pb, ser_cb)
+        let stores: Vec<u64> = Vec.with_capacity(ch_stores)
+        let found = 0u64
+        for i in 0u64..ch_stores {
+            let st = rd_u64(pah_stores + i * 8u64)
+            stores.push(st)
+            if found == 0u64 {
+                found = WintrustExtHost.cert_get_subject_from_store(st, X509_ASN_ENCODING, iss.view_of(), ser.view_of())
+            }
+        }
+        if found == 0u64 { return TRUST_E_NOSIGNATURE_U32 }
+        let sig_ok = if can_read(found, CERT_CONTEXT_SIZE) {
+            let pb = rd_u64(found + 8u64)
+            let cb = rd_u32(found + 16u64).to_u64()
+            if pb != 0u64 && cb > 0u64 && cb <= MAX_CERT_DER_BYTES && can_read(pb, cb) {
+                let der = read_bytes_vec(pb, cb)
+                WintrustExtHost.verify_cmsg_signer_info_signature(ps_signer, der.view_of()) ?? false
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !sig_ok {
+            WintrustExtHost.cert_free_context(found)
+            return TRUST_E_BAD_DIGEST_U32
+        }
+        let (rc, _) = verify_cert_via_chain_policy(mut state, found, stores.view_of(), false, 0u64, policy_oid, policy_extra, chain_flags, generic, p_crypto_policy, false)
+        WintrustExtHost.cert_free_context(found)
+        return rc
+    }
+    if union_choice == WTD_CHOICE_CERT {
+        if !can_read(p_union, 0x18u64) || rd_u32(p_union) < 0x18u32 { return TRUST_E_SUBJECT_FORM_UNKNOWN_U32 }
+        let cb_ci = rd_u32(p_union)
+        let cert_ctx = rd_u64(p_union + 0x10u64)
+        let ch_stores = if cb_ci >= 0x20u32 && can_read(p_union, 0x20u64) { rd_u32(p_union + 0x18u64).to_u64() } else { 0u64 }
+        let pah_stores = if cb_ci >= 0x28u32 && can_read(p_union, 0x28u64) { rd_u64(p_union + 0x20u64) } else { 0u64 }
+        let p_time = if cb_ci >= 0x38u32 && can_read(p_union, 0x38u64) { rd_u64(p_union + 0x30u64) } else { 0u64 }
+        let stores: Vec<u64> = []
+        if ch_stores > 0u64 && ch_stores <= MAX_CMS_CERTS && pah_stores != 0u64 && can_read(pah_stores, ch_stores * 8u64) {
+            for i in 0u64..ch_stores { stores.push(rd_u64(pah_stores + i * 8u64)) }
+        }
+        let has_t = p_time != 0u64 && can_read(p_time, 8u64)
+        let t_ft = if has_t { rd_u64(p_time) } else { 0u64 }
+        let (rc, _) = verify_cert_via_chain_policy(mut state, cert_ctx, stores.view_of(), has_t, t_ft, policy_oid, policy_extra, chain_flags, generic, p_crypto_policy, false)
+        return rc
+    }
+    TRUST_E_SUBJECT_FORM_UNKNOWN_U32
+}
+
+// ---------------------------------------------------------------------------
+// `WTHelper*` provider accessors & `WTHelperGetKnownUsages`
+// ---------------------------------------------------------------------------
+
+priv fn op_wt_helper_prov_data_from_state_data(state: WintrustExtState, a: Win64Args) -> u64 {
+    match state.wvt_states.get_view(a.rcx) {
+        .Some(e) => e.provider_va
+        .None => 0u64
+    }
+}
+
+priv fn op_wt_helper_get_prov_signer_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let pd = a.rcx
+    let idx = low_u32(a.rdx)
+    let is_counter = low_u32(a.r8).cast_signed()
+    let cidx = low_u32(a.r9)
+    if pd == 0u64 || !checked_va_span(pd, PD_OFF_SIGNERS + 8u64) { return 0u64 }
+    if idx >= rd_u32(pd + PD_OFF_CS_SIGNERS) { return 0u64 }
+    let signers = rd_u64(pd + PD_OFF_SIGNERS)
+    if signers == 0u64 { return 0u64 }
+    let .Some(soff) = checked_mul64(idx.to_u64(), SIGNER_SIZE) else { return 0u64 }
+    let .Some(signer) = checked_add64(signers, soff) else { return 0u64 }
+    if is_counter == 0i32 { return signer }
+    if !checked_va_span(signer, SIGNER_SIZE) { return 0u64 }
+    if cidx >= rd_u32(signer + SG_OFF_CS_COUNTERS) { return 0u64 }
+    let counters = rd_u64(signer + SG_OFF_COUNTERS)
+    if counters == 0u64 { return 0u64 }
+    let .Some(coff) = checked_mul64(cidx.to_u64(), SIGNER_SIZE) else { return 0u64 }
+    checked_add64(counters, coff) ?? 0u64
+}
+
+priv fn op_wt_helper_get_prov_cert_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let signer = a.rcx
+    let idx = low_u32(a.rdx)
+    if signer == 0u64 || !checked_va_span(signer, SG_OFF_CERTS + 8u64) { return 0u64 }
+    if idx >= rd_u32(signer + SG_OFF_CS_CERTS) { return 0u64 }
+    let certs = rd_u64(signer + SG_OFF_CERTS)
+    if certs == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(idx.to_u64(), CERT_PROV_SIZE) else { return 0u64 }
+    checked_add64(certs, off) ?? 0u64
+}
+
+priv fn op_wt_helper_get_prov_private_data_from_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let pd = a.rcx
+    let pid_va = a.rdx
+    if pd == 0u64 || pid_va == 0u64
+        || !checked_va_span(pd, PD_OFF_PRIVATE + 8u64)
+        || !checked_va_span(pid_va, 16u64)
+    {
+        return 0u64
+    }
+    let entries = rd_u64(pd + PD_OFF_PRIVATE)
+    if entries == 0u64 { return 0u64 }
+    let count = rd_u32(pd + PD_OFF_CS_PRIVATE).to_u64()
+    let want = read_bytes_vec(pid_va, 16u64)
+    for i in 0u64..count {
+        let .Some(off) = checked_mul64(i, PRIV_DATA_SIZE) else { return 0u64 }
+        let .Some(entry) = checked_add64(entries, off) else { return 0u64 }
+        if !checked_va_span(entry, PRIV_DATA_SIZE) { return 0u64 }
+        let got = read_bytes_vec(entry + 4u64, 16u64)
+        if slice_eq(got.view_of(), want.view_of()) { return entry }
+    }
+    0u64
+}
+
+priv fn wintrust_file_info_va(data: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if data == 0u64 || !checked_va_span(data, 0x30u64) { return .None }
+    if rd_u32(data + 0x20u64) != WTD_CHOICE_FILE { return .None }
+    let file = rd_u64(data + 0x28u64)
+    if file == 0u64 { .None } else { .Some(file) }
+}
+
+priv fn op_wt_helper_get_file_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(f) = wintrust_file_info_va(a.rcx) else { return 0u64 }
+    if !checked_va_span(f, 0x10u64) { return 0u64 }
+    rd_u64(f + 0x08u64)
+}
+
+priv fn op_wt_helper_get_file_handle(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(f) = wintrust_file_info_va(a.rcx) else { return INVALID_HANDLE_VALUE }
+    if !checked_va_span(f, 0x18u64) { return INVALID_HANDLE_VALUE }
+    rd_u64(f + 0x10u64)
+}
+
+priv fn op_wt_helper_get_known_usages(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let action = low_u32(a.rcx)
+    let slot = a.rdx
+    if (action != 1u32 && action != 2u32) || !can_write(slot, 8u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if action == 1u32 {
+        wr_u64(slot, 0u64)
+        let list = WintrustExtHost.crypt_known_usage_oids()
+        if list.is_empty() { return WIN32_TRUE }
+        let va = heap_alloc_zero(mut state, (list.len() + 1u64) * 8u64)
+        if va == 0u64 { return fail_bool(ERROR_OUTOFMEMORY) }
+        for i in 0u64..list.len() { wr_u64(va + i * 8u64, list[i]) }
+        wr_u64(va + list.len() * 8u64, 0u64)
+        state.known_usage_arrays.insert(va, true)
+        wr_u64(slot, va)
+        return WIN32_TRUE
+    }
+    if !can_read(slot, 8u64) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let addr = rd_u64(slot)
+    if addr != 0u64 {
+        if !state.known_usage_arrays.contains(addr) { return fail_bool(ERROR_INVALID_PARAMETER) }
+        wr_u64(slot, 0u64)
+        let _ = state.known_usage_arrays.remove(addr)
+        heap_free_ptr(mut state, addr)
+    }
+    WIN32_TRUE
+}

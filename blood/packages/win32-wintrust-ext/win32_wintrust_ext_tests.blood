@@ -1,0 +1,1479 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_wintrust_ext` covering the uniform slot `0x61`
+// dispatch contract, fail-closed `WintrustExtHost.Unavailable` behavior,
+// all 11 `WVTAsn1*` codecs, 12 retail exports, registration/usage APIs,
+// provider/issuer helpers, catalog/CDF/admin/SIP flows, and parity hooks.
+// Derived from Wine 12.0-rc2 dlls/wintrust/tests/ and crates/win32-rt/src/misc/wintrust/.
+// Copyright 2001 Rein Klazes, 2004-2010 Juan Lang, and the Wine project authors.
+
+/// Comprehensive unit tests for `win32_wintrust_ext`.
+namespace win32_wintrust_ext
+
+priv const MOCK_CB_CDF: u64 = 0x7200_0001u64
+priv const MOCK_STORE_ROOT: u64 = 0x0000_0000_000D_0001u64
+priv const MOCK_STORE_TRUST: u64 = 0x0000_0000_000D_0002u64
+priv const MOCK_STORE_CA: u64 = 0x0000_0000_000D_0003u64
+priv const MOCK_STORE_MY: u64 = 0x0000_0000_000D_0004u64
+priv const MOCK_STORE_LM_MY: u64 = 0x0000_0000_000D_0005u64
+priv const MOCK_STORE_MEM_BASE: u64 = 0x0000_0000_000D_1000u64
+
+// Synthetic minimal X.509 v3 DER certificate (P-256 with AKI v2 keyId+issuer+serial).
+// Valid 2026-12-13 16:09:09Z to 2026-12-21 16:09:09Z; never enters any trust store.
+priv fn test_aki_cert_der() -> Vec<u8> {
+    let raw: [u8; 425] = [
+        0x30u8, 0x82u8, 0x01u8, 0xA5u8, 0x30u8, 0x82u8, 0x01u8, 0x4Bu8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x04u8, 0x01u8,
+        0x00u8, 0x20u8, 0x03u8, 0x30u8, 0x0Au8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8, 0x30u8,
+        0x1Cu8, 0x31u8, 0x1Au8, 0x30u8, 0x18u8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0Cu8, 0x11u8, 0x4Cu8, 0x6Fu8, 0x63u8, 0x61u8,
+        0x6Cu8, 0x20u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8, 0x20u8, 0x69u8, 0x73u8, 0x73u8, 0x75u8, 0x65u8, 0x72u8, 0x30u8, 0x1Eu8, 0x17u8,
+        0x0Du8, 0x32u8, 0x36u8, 0x31u8, 0x32u8, 0x31u8, 0x33u8, 0x31u8, 0x36u8, 0x30u8, 0x39u8, 0x30u8, 0x39u8, 0x5Au8, 0x17u8, 0x0Du8,
+        0x32u8, 0x36u8, 0x31u8, 0x32u8, 0x32u8, 0x31u8, 0x31u8, 0x36u8, 0x30u8, 0x39u8, 0x30u8, 0x39u8, 0x5Au8, 0x30u8, 0x1Cu8, 0x31u8,
+        0x1Au8, 0x30u8, 0x18u8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0Cu8, 0x11u8, 0x4Cu8, 0x6Fu8, 0x63u8, 0x61u8, 0x6Cu8, 0x20u8,
+        0x74u8, 0x65u8, 0x73u8, 0x74u8, 0x20u8, 0x69u8, 0x73u8, 0x73u8, 0x75u8, 0x65u8, 0x72u8, 0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8,
+        0x07u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x03u8,
+        0x01u8, 0x07u8, 0x03u8, 0x42u8, 0x00u8, 0x04u8, 0x7Bu8, 0x2Eu8, 0x22u8, 0xB4u8, 0x5Du8, 0x88u8, 0x31u8, 0xF4u8, 0x27u8, 0x9Fu8,
+        0xB0u8, 0x39u8, 0x57u8, 0x0Bu8, 0x17u8, 0xCFu8, 0xA7u8, 0x0Eu8, 0x7Cu8, 0xB4u8, 0x7Cu8, 0x3Cu8, 0x1Du8, 0xF1u8, 0x78u8, 0xC5u8,
+        0x2Bu8, 0xE5u8, 0x9Au8, 0x61u8, 0xAAu8, 0xA2u8, 0x8Eu8, 0x47u8, 0x77u8, 0xE9u8, 0xDDu8, 0x6Fu8, 0xB1u8, 0xD1u8, 0xEAu8, 0x78u8,
+        0x2Eu8, 0x46u8, 0x46u8, 0xB4u8, 0xCCu8, 0x4Eu8, 0x1Du8, 0xFEu8, 0x98u8, 0x77u8, 0x42u8, 0x48u8, 0x73u8, 0x3Cu8, 0xE4u8, 0xC2u8,
+        0xA6u8, 0x53u8, 0x53u8, 0xE2u8, 0xB6u8, 0xA3u8, 0xA3u8, 0x7Bu8, 0x30u8, 0x79u8, 0x30u8, 0x1Du8, 0x06u8, 0x03u8, 0x55u8, 0x1Du8,
+        0x0Eu8, 0x04u8, 0x16u8, 0x04u8, 0x14u8, 0x86u8, 0x8Cu8, 0xC2u8, 0x96u8, 0x62u8, 0xEAu8, 0x0Au8, 0xCCu8, 0xC3u8, 0xC3u8, 0xC8u8,
+        0xD3u8, 0x01u8, 0xF9u8, 0x15u8, 0x35u8, 0x94u8, 0x08u8, 0x5Cu8, 0x34u8, 0x30u8, 0x47u8, 0x06u8, 0x03u8, 0x55u8, 0x1Du8, 0x23u8,
+        0x04u8, 0x40u8, 0x30u8, 0x3Eu8, 0x80u8, 0x14u8, 0x86u8, 0x8Cu8, 0xC2u8, 0x96u8, 0x62u8, 0xEAu8, 0x0Au8, 0xCCu8, 0xC3u8, 0xC3u8,
+        0xC8u8, 0xD3u8, 0x01u8, 0xF9u8, 0x15u8, 0x35u8, 0x94u8, 0x08u8, 0x5Cu8, 0x34u8, 0xA1u8, 0x20u8, 0xA4u8, 0x1Eu8, 0x30u8, 0x1Cu8,
+        0x31u8, 0x1Au8, 0x30u8, 0x18u8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0Cu8, 0x11u8, 0x4Cu8, 0x6Fu8, 0x63u8, 0x61u8, 0x6Cu8,
+        0x20u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8, 0x20u8, 0x69u8, 0x73u8, 0x73u8, 0x75u8, 0x65u8, 0x72u8, 0x82u8, 0x04u8, 0x01u8, 0x00u8,
+        0x20u8, 0x03u8, 0x30u8, 0x0Fu8, 0x06u8, 0x03u8, 0x55u8, 0x1Du8, 0x13u8, 0x01u8, 0x01u8, 0xFFu8, 0x04u8, 0x05u8, 0x30u8, 0x03u8,
+        0x01u8, 0x01u8, 0xFFu8, 0x30u8, 0x0Au8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8, 0x03u8,
+        0x48u8, 0x00u8, 0x30u8, 0x45u8, 0x02u8, 0x20u8, 0x5Fu8, 0xE8u8, 0x58u8, 0x42u8, 0xB0u8, 0x7Au8, 0x33u8, 0x06u8, 0x48u8, 0xADu8,
+        0x78u8, 0x27u8, 0xB7u8, 0xD7u8, 0xBCu8, 0x3Eu8, 0xEEu8, 0x1Bu8, 0xB3u8, 0x1Au8, 0x47u8, 0x66u8, 0xAEu8, 0x78u8, 0x25u8, 0x62u8,
+        0x44u8, 0x73u8, 0xACu8, 0x72u8, 0x56u8, 0x91u8, 0x02u8, 0x21u8, 0x00u8, 0xF4u8, 0xA5u8, 0xEFu8, 0x03u8, 0x8Bu8, 0xFDu8, 0x8Au8,
+        0x9Eu8, 0xA9u8, 0xC5u8, 0xD3u8, 0xBFu8, 0x1Fu8, 0x14u8, 0xF3u8, 0x57u8, 0x5Eu8, 0x01u8, 0xD2u8, 0x3Bu8, 0x79u8, 0x3Cu8, 0x08u8,
+        0xACu8, 0xB3u8, 0xB6u8, 0xBCu8, 0x1Fu8, 0x5Fu8, 0x6Du8, 0x04u8, 0x3Du8,
+    ]
+    clone_bytes(raw)
+}
+
+priv struct MockRegEntry {
+    pub val_type: u32
+    pub data: Vec<u8>
+}
+
+priv struct MockOpenFile {
+    pub win_path: str
+    pub access: u32
+    pub pos: u64
+}
+
+priv struct MockHostState {
+    pub reg_keys: Set<str>
+    pub reg_vals: Map<str, MockRegEntry>
+    pub reg_handles: Map<u64, str>
+    pub next_hkey: u64 = 0x1000u64
+    pub files: Map<str, Vec<u8>>
+    pub open_files: Map<u64, MockOpenFile>
+    pub next_fh: u64 = 0x2000u64
+    pub pe_certs: Map<u64, Vec<Vec<u8>>>
+    pub next_mem_store: u64 = MOCK_STORE_MEM_BASE
+    pub valid_stores: Set<u64>
+    pub store_certs: Map<u64, Vec<u64>>
+    pub closed_stores: u32 = 0u32
+    pub freed_certs: u32 = 0u32
+    pub freed_locals: u32 = 0u32
+    pub closed_files: u32 = 0u32
+    pub local_alloc_enabled: bool = false
+    pub next_local_id: u64 = 1u64
+    pub local_bufs: Vec<u64>
+    pub sig_ok: bool = true
+    pub eku_ext_kind: i32 = 0i32
+    pub eku_ext_oids: Vec<str>
+    pub eku_prop_kind: i32 = 0i32
+    pub eku_prop_oids: Vec<str>
+    pub sha1_prop: Vec<u8>
+    pub sha1_match_ctx: u64 = 0u64
+    pub known_usage_oid_vas: Vec<u64>
+    pub issuer_candidates: Vec<(u64, u32)>
+    pub cert_mgr_calls: u32 = 0u32
+    pub cdf_cb_calls: u32 = 0u32
+    pub key_prov_info_key_spec: u32 = 0u32
+}
+
+priv fn MockHostState.new() -> MockHostState {
+    let vs: Set<u64> = Set.new()
+    let _ = vs.insert(MOCK_STORE_ROOT)
+    let _ = vs.insert(MOCK_STORE_TRUST)
+    let _ = vs.insert(MOCK_STORE_CA)
+    let _ = vs.insert(MOCK_STORE_MY)
+    let _ = vs.insert(MOCK_STORE_LM_MY)
+    MockHostState {
+        reg_keys: Set.new()
+        reg_vals: Map.new()
+        reg_handles: Map.new()
+        files: Map.new()
+        open_files: Map.new()
+        pe_certs: Map.new()
+        valid_stores: move vs
+        store_certs: Map.new()
+        local_bufs: []
+        eku_ext_oids: []
+        eku_prop_oids: []
+        sha1_prop: []
+        known_usage_oid_vas: []
+        issuer_candidates: []
+    }
+}
+
+priv fn release_mock_wt(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+@overflow(wrap)
+priv fn test_fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x0000_0100_0000_01B3u64
+}
+
+/// Deterministic non-cryptographic test digest for exercising `WintrustExtHost.hash_bytes`.
+priv fn test_deterministic_hash(alg: u32, data: [u8]) -> Option<Vec<u8>> {
+    let want = digest_len(alg)
+    if want == 0u64 { return .None }
+    let out = Vec.zeroed_u8(want)
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64 ^ alg.to_u64()
+    for i in 0u64..data.len() { h = test_fnv_step(h, data[i]) }
+    for i in 0u64..want {
+        h = test_fnv_step(h, i.to_u8())
+        out[i] = (h & 0xFFu64).to_u8()
+    }
+    .Some(move out)
+}
+
+priv fn mock_reg_key_id(root: u64, subkey: str) -> str {
+    let lo = ascii_lower_str(subkey)
+    "${root}|$lo"
+}
+
+priv fn mock_reg_val_id(key_id: str, name: str) -> str {
+    let lo = ascii_lower_str(name)
+    "$key_id::$lo"
+}
+
+priv fn mock_norm_path(p: str) -> str {
+    ascii_lower_str(p)
+}
+
+priv fn clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    move out
+}
+
+priv fn mock_clone_open_file(f: MockOpenFile) -> MockOpenFile {
+    MockOpenFile { win_path: f.win_path.clone(), access: f.access, pos: f.pos }
+}
+
+priv layer MockWtHost(
+    move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): WintrustExtHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock_wt(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(va: u64) -> bool { va == MOCK_CB_CDF }
+    fn call_guest8(
+        fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MOCK_CB_CDF {
+            std.sync.Shared.with_mutex(sh) { mut m => m.cdf_cb_calls += 1u32 }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn resolve_builtin_va(_dll: str, _name: str) -> Option<u64> { .None }
+    fn local_alloc(_flags: u32, _size: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.local_alloc_enabled {
+                .None
+            } else if m.local_bufs.try_pop() is .Some(va) {
+                .Some(va)
+            } else {
+                .Some(0u64)
+            }
+        }
+    }
+    fn local_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        std.sync.Shared.with_mutex(sh) { mut m => m.freed_locals += 1u32 }
+        true
+    }
+    fn now_filetime() -> u64 { 134_150_000_000_000_000u64 }
+    fn random_bytes(len: u32) -> Option<Vec<u8>> {
+        let out = Vec.zeroed_u8(len.to_u64())
+        let seed = std.sync.Shared.with_mutex(sh) { mut m =>
+            let s = m.next_local_id
+            m.next_local_id += 1u64
+            s
+        }
+        for i in 0u64..len.to_u64() { out[i] = ((seed + i * 37u64) & 0xFFu64).to_u8() }
+        .Some(move out)
+    }
+    fn process_id() -> u32 { 4242u32 }
+
+    fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>> { test_deterministic_hash(alg, data) }
+    fn rsa_verify_pkcs1(
+        _alg: u32, _m: [u8], _e: [u8], _d: [u8], _sig: [u8],
+    ) -> Option<bool> {
+        .Some(std.sync.Shared.with_mutex(sh) { m => m.sig_ok })
+    }
+    fn verify_cert_signed_by_der(_sub: [u8], _iss: [u8]) -> Option<bool> {
+        .Some(std.sync.Shared.with_mutex(sh) { m => m.sig_ok })
+    }
+    fn verify_cmsg_signer_info_signature(_si: u64, _cert: [u8]) -> Option<bool> {
+        .Some(std.sync.Shared.with_mutex(sh) { m => m.sig_ok })
+    }
+
+    fn reg_open_or_create(root: u64, subkey: str, create: bool) -> HostU64 {
+        let kid = mock_reg_key_id(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.reg_keys.contains(kid) {
+                if !create { return HostU64.fail(ERROR_FILE_NOT_FOUND) }
+                let _ = m.reg_keys.insert(kid.clone())
+            }
+            let h = m.next_hkey
+            m.next_hkey += 4u64
+            m.reg_handles.insert(h, move kid)
+            HostU64.success(h)
+        }
+    }
+    fn reg_close(hkey: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => let _ = m.reg_handles.remove(hkey) }
+    }
+    fn reg_set_value(hkey: u64, name: str, val_type: u32, data: [u8]) -> HostStatus {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(kid) = m.reg_handles.get_view(hkey) else {
+                return HostStatus.fail(ERROR_INVALID_HANDLE)
+            }
+            let vid = mock_reg_val_id(kid.clone(), name)
+            m.reg_vals.insert(move vid, MockRegEntry { val_type, data: clone_bytes(data) })
+            HostStatus.success()
+        }
+    }
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(kid) = m.reg_handles.get_view(hkey) else {
+                return HostRegValue.fail(ERROR_INVALID_HANDLE)
+            }
+            let vid = mock_reg_val_id(kid.clone(), name)
+            match m.reg_vals.get_view(vid) {
+                .Some(e) => HostRegValue.success(e.val_type, clone_bytes(e.data.view_of()))
+                .None => HostRegValue.fail(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn reg_delete_key(root: u64, subkey: str) -> HostStatus {
+        let kid = mock_reg_key_id(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.reg_keys.remove(kid) { return HostStatus.fail(ERROR_FILE_NOT_FOUND) }
+            let pfx = "$kid::"
+            let drop_keys: Vec<str> = []
+            let ks = m.reg_vals.keys_view()
+            for i in 0u64..ks.len() {
+                if ks[i].starts_with(pfx) { drop_keys.push(ks[i].clone()) }
+            }
+            for i in 0u64..drop_keys.len() { let _ = m.reg_vals.remove(drop_keys[i]) }
+            HostStatus.success()
+        }
+    }
+
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn path_absolute(win_path: str) -> Option<str> { .Some(win_path.clone()) }
+    fn is_dos_device_name(_win_path: str) -> bool { false }
+    fn dir_ensure_no_symlink(_win_path: str, _create: bool) -> HostStatus { HostStatus.success() }
+    fn file_open(win_path: str, access: u32, disposition: u32, _flags: u32) -> HostU64 {
+        let norm = mock_norm_path(win_path)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let exists = m.files.contains(norm)
+            if disposition == 1u32 && exists { return HostU64.fail(ERROR_FILE_EXISTS) }
+            if disposition == 3u32 && !exists { return HostU64.fail(ERROR_FILE_NOT_FOUND) }
+            if !exists { m.files.insert(norm.clone(), []) }
+            else if disposition == 2u32 { m.files.insert(norm.clone(), []) }
+            let h = m.next_fh
+            m.next_fh += 4u64
+            m.open_files.insert(h, MockOpenFile { win_path: win_path.clone(), access, pos: 0u64 })
+            HostU64.success(h)
+        }
+    }
+    fn file_close(handle: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.open_files.remove(handle)
+            m.closed_files += 1u32
+        }
+    }
+    fn file_info(handle: u64) -> HostFileInfo {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(f) = m.open_files.get_view(handle) else {
+                return HostFileInfo.fail(ERROR_INVALID_HANDLE)
+            }
+            let norm = mock_norm_path(f.win_path.clone())
+            let flen = match m.files.get_view(norm) {
+                .Some(b) => b.len()
+                .None => 0u64
+            }
+            HostFileInfo {
+                ok: true
+                err: 0u32
+                is_disk: true
+                is_file: true
+                is_overlapped: false
+                is_dir_or_reparse: false
+                access: f.access
+                flags: 0u32
+                attributes: 0x20u32
+                len: flen
+                mtime_ns: 100u64
+                win_path: f.win_path.clone()
+            }
+        }
+    }
+    fn file_read_at(handle: u64, offset: u64, len: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(f) = m.open_files.get_view(handle) else {
+                return HostBytes.fail(ERROR_INVALID_HANDLE)
+            }
+            let .Some(b) = m.files.get_view(mock_norm_path(f.win_path.clone())) else {
+                return HostBytes.fail(ERROR_FILE_NOT_FOUND)
+            }
+            if offset >= b.len() { return HostBytes.success([]) }
+            let avail = b.len() - offset
+            let take = if len < avail { len } else { avail }
+            HostBytes.success(clone_bytes(b.view_of()[offset..(offset + take)]))
+        }
+    }
+    fn file_read_seq(handle: u64, max_len: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(f) = m.open_files.remove(handle) else {
+                return HostBytes.fail(ERROR_INVALID_HANDLE)
+            }
+            let norm = mock_norm_path(f.win_path)
+            let out = match m.files.get_view(norm) {
+                .Some(b) => {
+                    if f.pos >= b.len() {
+                        HostBytes.success([])
+                    } else {
+                        let avail = b.len() - f.pos
+                        let take = if max_len < avail { max_len } else { avail }
+                        let slice = clone_bytes(b.view_of()[f.pos..(f.pos + take)])
+                        f.pos += take
+                        HostBytes.success(move slice)
+                    }
+                }
+                .None => HostBytes.fail(ERROR_FILE_NOT_FOUND)
+            }
+            m.open_files.insert(handle, move f)
+            move out
+        }
+    }
+    fn file_write(handle: u64, data: [u8]) -> HostU32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(f) = m.open_files.remove(handle) else {
+                return HostU32.fail(ERROR_INVALID_HANDLE)
+            }
+            let norm = mock_norm_path(f.win_path)
+            let cur = match m.files.remove(norm) {
+                .Some(b) => move b
+                .None => []
+            }
+            push_all(mut cur, data)
+            f.pos = cur.len()
+            m.files.insert(move norm, move cur)
+            m.open_files.insert(handle, move f)
+            HostU32.success(data.len().to_u32())
+        }
+    }
+    fn file_flush(_handle: u64) -> HostStatus { HostStatus.success() }
+    fn file_seek(handle: u64, offset: i64, method: u32) -> HostStatus {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(f) = m.open_files.remove(handle) else {
+                return HostStatus.fail(ERROR_INVALID_HANDLE)
+            }
+            let np = if method == 0u32 && offset >= 0i64 { offset.cast_unsigned() } else { f.pos }
+            f.pos = np
+            m.open_files.insert(handle, mock_clone_open_file(f))
+            HostStatus.success()
+        }
+    }
+    fn file_get_attributes(win_path: str) -> Option<u32> {
+        let norm = mock_norm_path(win_path)
+        std.sync.Shared.with_mutex(sh) { m =>
+            if m.files.contains(norm) { .Some(0x20u32) } else { .None }
+        }
+    }
+    fn file_set_attributes(_win_path: str, _attrs: u32) -> HostStatus { HostStatus.success() }
+    fn file_delete(win_path: str) -> HostStatus {
+        let norm = mock_norm_path(win_path)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.remove(norm).is_some() {
+                HostStatus.success()
+            } else {
+                HostStatus.fail(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn file_move(src: str, dst: str, replace: bool) -> HostStatus {
+        let sn = mock_norm_path(src)
+        let dn = mock_norm_path(dst)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !replace && m.files.contains(dn) { return HostStatus.fail(ERROR_ALREADY_EXISTS) }
+            let .Some(b) = m.files.remove(sn) else { return HostStatus.fail(ERROR_FILE_NOT_FOUND) }
+            m.files.insert(move dn, move b)
+            HostStatus.success()
+        }
+    }
+    fn file_list_cat_files(dir: str) -> HostStrings {
+        let pfx = mock_norm_path(dir)
+        let with_sep = if pfx.ends_with("\\") { move pfx } else { "$pfx\\" }
+        std.sync.Shared.with_mutex(sh) { m =>
+            let out: Vec<str> = []
+            let ks = m.files.keys_view()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if k.starts_with(with_sep) {
+                    let tail = k[with_sep.len()..k.len()].clone()
+                    if !tail.contains("\\") && tail.ends_with(".cat") {
+                        out.push(move tail)
+                    }
+                }
+            }
+            HostStrings.success(move out)
+        }
+    }
+    fn image_get_cert_header(handle: u64, index: u32) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(list) = m.pe_certs.get_view(handle) else {
+                return HostBytes.fail(CRYPT_E_NO_MATCH)
+            }
+            if index.to_u64() >= list.len() { return HostBytes.fail(CRYPT_E_NO_MATCH) }
+            let c = list[index.to_u64()].view_of()
+            if c.len() < 8u64 { return HostBytes.fail(ERROR_INVALID_DATA) }
+            HostBytes.success(clone_bytes(c[0u64..8u64]))
+        }
+    }
+    fn image_get_cert_data(handle: u64, index: u32) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(list) = m.pe_certs.get_view(handle) else {
+                return HostBytes.fail(CRYPT_E_NO_MATCH)
+            }
+            if index.to_u64() >= list.len() { return HostBytes.fail(CRYPT_E_NO_MATCH) }
+            HostBytes.success(clone_bytes(list[index.to_u64()].view_of()))
+        }
+    }
+    fn image_add_cert(handle: u64, cert: [u8]) -> HostU32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let list = match m.pe_certs.remove(handle) {
+                .Some(l) => move l
+                .None => []
+            }
+            let idx = list.len().to_u32()
+            list.push(clone_bytes(cert))
+            m.pe_certs.insert(handle, move list)
+            HostU32.success(idx)
+        }
+    }
+    fn image_remove_cert(handle: u64, index: u32) -> HostStatus {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(list) = m.pe_certs.remove(handle) else {
+                return HostStatus.fail(CRYPT_E_NO_MATCH)
+            }
+            let ok = index.to_u64() < list.len()
+            if ok { let _ = (try list.remove(index.to_u64())).is_ok() }
+            m.pe_certs.insert(handle, move list)
+            if ok { HostStatus.success() } else { HostStatus.fail(CRYPT_E_NO_MATCH) }
+        }
+    }
+
+    fn cert_create_context(_enc: u32, _der: [u8]) -> u64 { 0u64 }
+    fn cert_duplicate_context(ctx: u64) -> u64 { ctx }
+    fn cert_free_context(ctx: u64) {
+        if ctx != 0u64 { std.sync.Shared.with_mutex(sh) { mut m => m.freed_certs += 1u32 } }
+    }
+    fn cert_open_store_mem() -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_mem_store
+            m.next_mem_store += 4u64
+            let _ = m.valid_stores.insert(h)
+            h
+        }
+    }
+    fn cert_open_store_system(_h_prov: u64, flags: u32, name: str) -> u64 {
+        let is_lm = (flags & CERT_SYS_LOCAL_MACHINE) != 0u32
+        if name == "ROOT" && !is_lm { return MOCK_STORE_ROOT }
+        if name == "TRUST" && !is_lm { return MOCK_STORE_TRUST }
+        if name == "CA" && !is_lm { return MOCK_STORE_CA }
+        if name == "MY" && !is_lm { return MOCK_STORE_MY }
+        if name == "MY" && is_lm { return MOCK_STORE_LM_MY }
+        0u64
+    }
+    fn cert_duplicate_store(store: u64) -> u64 { store }
+    fn cert_close_store(store: u64) {
+        if store != 0u64 { std.sync.Shared.with_mutex(sh) { mut m => m.closed_stores += 1u32 } }
+    }
+    fn cert_store_is_valid(store: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { m => m.valid_stores.contains(store) }
+    }
+    fn cert_add_encoded_to_store(_s: u64, _e: u32, _d: [u8], _disp: u32) -> bool { true }
+    fn cert_copy_store_certs_with_props(_src: u64, _dst: u64) {}
+    fn cert_enum_in_store(store: u64, prev: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(list) = m.store_certs.get_view(store) else { return 0u64 }
+            if prev == 0u64 {
+                if list.is_empty() { 0u64 } else { list[0] }
+            } else {
+                for i in 0u64..list.len() {
+                    if list[i] == prev && (i + 1u64) < list.len() { return list[i + 1u64] }
+                }
+                0u64
+            }
+        }
+    }
+    fn cert_find_by_sha1(store: u64, _enc: u32, sha1: [u8]) -> u64 {
+        if store != MOCK_STORE_ROOT { return 0u64 }
+        std.sync.Shared.with_mutex(sh) { m =>
+            if !m.sha1_prop.is_empty() && slice_eq(m.sha1_prop.view_of(), sha1) {
+                m.sha1_match_ctx
+            } else {
+                0u64
+            }
+        }
+    }
+    fn cert_get_subject_from_store(_s: u64, _e: u32, _i: [u8], _ser: [u8]) -> u64 { 0u64 }
+    fn cert_get_issuer_from_store(
+        _store: u64, _child: u64, prev: u64, flags: u32,
+    ) -> HostIssuerResult {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let list = m.issuer_candidates.view_of()
+            if prev == 0u64 {
+                if list.is_empty() {
+                    HostIssuerResult { ctx: 0u64, out_flags: flags }
+                } else {
+                    HostIssuerResult { ctx: list[0].0, out_flags: list[0].1 }
+                }
+            } else {
+                for i in 0u64..list.len() {
+                    if list[i].0 == prev && (i + 1u64) < list.len() {
+                        return HostIssuerResult { ctx: list[i + 1u64].0, out_flags: list[i + 1u64].1 }
+                    }
+                }
+                HostIssuerResult { ctx: 0u64, out_flags: flags }
+            }
+        }
+    }
+    fn cert_get_property(_ctx: u64, prop_id: u32, out_va: u64, cap: u32) -> HostU32 {
+        if prop_id == CERT_SHA1_HASH_PROP_ID {
+            let bytes = std.sync.Shared.with_mutex(sh) { m => clone_bytes(m.sha1_prop.view_of()) }
+            if bytes.is_empty() { return HostU32.fail(CRYPT_E_NOT_FOUND) }
+            let n = bytes.len().to_u32()
+            if out_va == 0u64 { return HostU32.success(n) }
+            if cap < n { return HostU32.fail_val(ERROR_MORE_DATA, n) }
+            write_bytes_slice(out_va, bytes.view_of())
+            return HostU32.success(n)
+        }
+        if prop_id == CERT_KEY_PROV_INFO_PROP_ID {
+            let ks = std.sync.Shared.with_mutex(sh) { m => m.key_prov_info_key_spec }
+            if ks == 0u32 { return HostU32.fail(CRYPT_E_NOT_FOUND) }
+            let name = win32_rt_base.utf8_to_utf16le_z("TestProv")
+            let total = (48u64 + name.len()).to_u32()
+            if out_va == 0u64 { return HostU32.success(total) }
+            if cap < total { return HostU32.fail_val(ERROR_MORE_DATA, total) }
+            let buf = Vec.zeroed_u8(total.to_u64())
+            store_u64_le(mut buf, 0u64, out_va + 48u64)
+            store_u64_le(mut buf, 8u64, out_va + 48u64)
+            store_u32_le(mut buf, 16u64, 24u32)
+            store_u32_le(mut buf, 40u64, ks)
+            store_slice(mut buf, 48u64, name.view_of())
+            write_bytes_slice(out_va, buf.view_of())
+            return HostU32.success(total)
+        }
+        HostU32.fail(CRYPT_E_NOT_FOUND)
+    }
+    fn cert_get_eku_oids(_ctx: u64, flags: u32) -> HostEkuResult {
+        std.sync.Shared.with_mutex(sh) { m =>
+            if flags == CERT_FIND_EXT_ONLY_EKU {
+                HostEkuResult { kind: m.eku_ext_kind, err: 0u32, oids: clone_strs(m.eku_ext_oids.view_of()) }
+            } else {
+                HostEkuResult { kind: m.eku_prop_kind, err: 0u32, oids: clone_strs(m.eku_prop_oids.view_of()) }
+            }
+        }
+    }
+    fn cert_get_chain(
+        _e: u64, _c: u64, _ht: bool, _t: u64, _xs: u64, _cp: u64, _f: u32,
+    ) -> u64 {
+        0u64
+    }
+    fn cert_duplicate_chain(chain: u64) -> u64 { chain }
+    fn cert_free_chain(_chain: u64) {}
+    fn cert_verify_chain_policy(_p: u64, _c: u64, _f: u32, _x: u64) -> HostU32 {
+        HostU32.fail_val(ERROR_NOT_SUPPORTED, CERT_E_CHAINING_U32)
+    }
+    fn crypt_msg_open_decode_signed(_enc: u32) -> u64 { 0u64 }
+    fn crypt_msg_update_final(_h: u64, _d: [u8]) -> bool { false }
+    fn crypt_msg_get_signer_count(_h: u64) -> Option<u32> { .None }
+    fn crypt_msg_get_signer_info(_h: u64, _out: u64, _cap: u32) -> HostU32 {
+        HostU32.fail(ERROR_NOT_SUPPORTED)
+    }
+    fn crypt_msg_duplicate(_h: u64) -> u64 { 0u64 }
+    fn crypt_msg_close(_h: u64) {}
+    fn crypt_decode_object(
+        _e: u32, _st: u64, _enc: [u8], _f: u32, _out: u64, _cap: u32,
+    ) -> HostU32 {
+        HostU32.unavail()
+    }
+    fn crypt_known_usage_oids() -> Vec<u64> {
+        std.sync.Shared.with_mutex(sh) { m => copy_u64_keys(m.known_usage_oid_vas.view_of()) }
+    }
+    fn cryptui_dlg_cert_mgr(_dialog_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.cert_mgr_calls += 1u32 }
+        WIN32_TRUE
+    }
+}
+
+
+
+priv fn th_alloc(mut h: win32_rt_base.GuestHeap, sz: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, if sz == 0u64 { 1u64 } else { sz }) else {
+        assert(false)
+        return 0u64
+    }
+    va
+}
+
+priv fn th_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = th_alloc(mut h, data.len())
+    write_bytes_slice(va, data)
+    va
+}
+
+priv fn th_wide(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    th_bytes(mut h, b.view_of())
+}
+
+priv fn th_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    th_bytes(mut h, b.view_of())
+}
+
+priv fn th_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rsp = th_alloc(mut h, WIN64_STACK_ARG_OFFSET + (extra.len() + 2u64) * 8u64)
+    for i in 0u64..extra.len() {
+        wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    rsp
+}
+
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 4096u64 {
+        let ch = rd_u8(va + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn read_wide_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 4096u64 {
+        let u = rd_u16(va + i)
+        if u == 0u16 { break }
+        b.push_u16_le(u)
+        i += 2u64
+    }
+    (try win32_rt_base.utf16le_to_utf8(b.view_of())).ok() ?? ""
+}
+
+priv fn call_unavail(
+    mut state: WintrustExtState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = dispatch_by_name(mut state, name, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) else {
+        assert(false)
+        return 0u64
+    }
+    v
+}
+
+priv fn call_hosted(
+    mut state: WintrustExtState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Some(v) = dispatch_by_name_with_host(mut state, name, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) else {
+        assert(false)
+        return 0u64
+    }
+    v
+}
+
+priv fn make_minimal_pe() -> Vec<u8> {
+    let pe = Vec.zeroed_u8(512u64)
+    pe[0] = 77u8 // 'M'
+    pe[1] = 90u8 // 'Z'
+    store_u32_le(mut pe, 0x3Cu64, 0x80u32)
+    pe[0x80] = 80u8 // 'P'
+    pe[0x81] = 69u8 // 'E'
+    // COFF: Machine=AMD64, NumberOfSections=1, SizeOfOptionalHeader=0xF0
+    store_u32_le(mut pe, 0x84u64, 0x0001_8664u32)
+    store_u32_le(mut pe, 0x94u64, 0x0022_00F0u32)
+    // Optional header PE32+ (0x20B) at 0x98
+    store_u32_le(mut pe, 0x98u64, 0x0000_020Bu32)
+    // SectionAlignment=0x1000, FileAlignment=0x200
+    store_u32_le(mut pe, 0xB8u64, 0x1000u32)
+    store_u32_le(mut pe, 0xBCu64, 0x200u32)
+    // SizeOfImage=0x2000, SizeOfHeaders=0x200
+    store_u32_le(mut pe, 0xD0u64, 0x2000u32)
+    store_u32_le(mut pe, 0xD4u64, 0x200u32)
+    // NumberOfRvaAndSizes=16 at 0x104
+    store_u32_le(mut pe, 0x104u64, 16u32)
+    // Section header at 0x188 (40 bytes): RawSize=0, RawPtr=0
+    pe[0x188] = 46u8
+    pe[0x189] = 116u8
+    move pe
+}
+
+priv fn make_minimal_indirect_der(digest: [u8]) -> Vec<u8> {
+    let spc_data = der_seq2(der_tag(0x06u8, OID_PE_IMAGE_DATA).view_of(), PE_IMAGE_DATA_BYTES)
+    let null_p: [u8; 2] = [5u8, 0u8]
+    let alg = der_seq2(der_tag(0x06u8, OID_SHA1).view_of(), null_p)
+    let di = der_seq2(alg.view_of(), der_tag(0x04u8, digest).view_of())
+    der_seq2(spc_data.view_of(), di.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, registration, VA bounds, and lifecycle tests
+// ---------------------------------------------------------------------------
+
+test "registration contract and slot 0x61 bounds" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_6100_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 118u64)
+    assert(EXPORT_DISPATCH_END == DISPATCH_BASE + 118u64 * 16u64)
+    assert(UTIL_CALLBACK_BASE_INDEX == 128u64)
+    assert(UTIL_CALLBACK_COUNT == 6u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 134u64 * 16u64)
+    assert(DISPATCH_END < DISPATCH_BAND_LIMIT)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(FORWARD_COUNT == 0u64)
+    assert(ORDINAL_COUNT == 0u64)
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert(false); return }
+        if i > 0u64 {
+            assert(EXPORT_NAMES[i - 1u64] < EXPORT_NAMES[i])
+        }
+        assert(export_id_by_name(name) == .Some(id))
+        assert(ordinal_for_id(id).is_none())
+        let .Some(va) = export_va_by_id(id) else { assert(false); return }
+        assert(export_token(id) == .Some(va))
+        assert(va == DISPATCH_BASE + i * 16u64)
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id))
+        assert(is_export_va(va))
+        assert(is_dispatch_va(va))
+        assert(!is_export_va(va + 1u64))
+        assert(!is_dispatch_va(va + 8u64))
+    }
+    assert(export_name_by_id(118u32).is_none())
+    assert(export_va_by_id(118u32).is_none())
+    assert(export_id_by_name("WinVerifyTrust").is_none())
+    assert(export_id_by_name("WinVerifyTrustEx").is_none())
+    assert(export_id_by_name("DriverFinalPolicy").is_none())
+    assert(export_id_by_name("AddPersonalTrustDBPages").is_none())
+    assert(export_id_by_name("DllRegisterServer").is_none())
+    assert(!is_export_va(DISPATCH_BASE + 128u64 * 16u64))
+    assert(is_dispatch_va(DISPATCH_BASE + 128u64 * 16u64))
+    assert(is_dispatch_va(DISPATCH_BASE + 133u64 * 16u64))
+    assert(!is_dispatch_va(DISPATCH_BASE + 127u64 * 16u64))
+    assert(!is_dispatch_va(DISPATCH_BASE + 134u64 * 16u64))
+
+    let state = WintrustExtState.new()
+    assert(data_exports(state).is_empty())
+    assert(!state.is_destroyed())
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase))
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow))
+
+    // Pre-seed a WineStub (must upgrade) and a concrete FnPtr (must preserve).
+    reg.register_export(DLL_WINTRUST, .Name("IsCatalogFile"), .WineStub { module: DLL_WINTRUST, key: .Name("IsCatalogFile"), syscall: false })
+    reg.register_export(DLL_WINTRUST, .Name("CryptCATClose"), .FnPtr(0x1234_5678u64))
+    let st = register_exports(mut reg)
+    assert(st.fn_added == 117u64)
+    assert(st.fwd_added == 0u64)
+    assert(st.skipped_existing == 1u64)
+    let .Ok(rc) = try reg.resolve_detailed(DLL_WINTRUST, .Name("CryptCATClose")) else { assert(false); return }
+    assert(rc.target == .FnPtr(0x1234_5678u64))
+    let .Ok(ri) = try reg.resolve_detailed(DLL_WINTRUST, .Name("IsCatalogFile")) else { assert(false); return }
+    assert(ri.target == .FnPtr(DISPATCH_BASE + 47u64 * 16u64))
+    let st2 = register_exports(mut reg)
+    assert(st2.fn_added == 0u64 && st2.skipped_existing == 118u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        state.destroy()
+        assert(state.is_destroyed())
+        state.destroy()
+        assert(dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none())
+    }
+}
+
+test "fail-closed unavailable host layer and destroy_with_host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+        let cnt = th_alloc(mut h, 4u64)
+        assert(call_unavail(mut state, "TrustOpenStores", 0u64, cnt, 0u64, 0u64, 0u64) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == TRUST_E_SYSTEM_ERROR_U32)
+        wr_u32(cnt, 0xDEADu32)
+        assert(call_unavail(mut state, "WintrustGetRegPolicyFlags", cnt, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(rd_u32(cnt) == 0u32)
+        assert(call_unavail(mut state, "WintrustSetRegPolicyFlags", 1u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "SoftpubDllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        assert(call_unavail(mut state, "mscat32DllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        assert(call_unavail(mut state, "mssip32DllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        assert(call_unavail(mut state, "IsCatalogFile", 0x99u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "WTHelperProvDataFromStateData", 0x5555u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+        // verify strict UTC time rejects impossible calendar dates.
+        let bad1 = std.bytes.of_str("230229123456Z")
+        let bad2 = std.bytes.of_str("241131123456Z")
+        assert(parse_strict_asn1_utc_filetime(0x17u8, bad1.view_of()).is_none())
+        assert(parse_strict_asn1_utc_filetime(0x17u8, bad2.view_of()).is_none())
+        state.destroy()
+
+        // destroy_with_host frees host-allocated TrustDecode buffer.
+        let ms = std.sync.Shared.new_mutex(MockHostState.new())
+        let dec_buf = th_alloc(mut h, 64u64)
+        std.sync.Shared.with_mutex(ms) { mut m =>
+            m.local_alloc_enabled = true
+            m.local_bufs.push(dec_buf)
+        }
+        let s2 = WintrustExtState.new()
+        let ms_layer = ms.share()
+        provide { MockWtHost(move ms_layer) } {
+            let enc: [u8; 3] = [0x01u8, 0x01u8, 0xFFu8]
+            let enc_va = th_bytes(mut h, enc)
+            let ppv = th_alloc(mut h, 8u64)
+            let pcb = th_alloc(mut h, 4u64)
+            let rsp = th_stack(mut h, [1u64, 2001u64, enc_va, 3u64, 0u64])
+            assert(call_hosted(mut s2, "TrustDecode", 0u64, ppv, pcb, 0u64, rsp) == 1u64)
+            assert(rd_u64(ppv) == dec_buf)
+            s2.destroy_with_host()
+            s2.destroy_with_host()
+        }
+        let freed = std.sync.Shared.with_mutex(ms) { m => m.freed_locals }
+        assert(freed == 1u32)
+        release_mock_wt(move ms)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. WVTAsn1* codec tests (sizing, roundtrip, unaligned, NOCOPY, IA5 error)
+// ---------------------------------------------------------------------------
+
+priv fn test_encode_decode(
+    mut state: WintrustExtState,
+    mut h: win32_rt_base.GuestHeap,
+    enc_name: str,
+    dec_name: str,
+    src_va: u64,
+    flags: u32,
+) -> (Vec<u8>, u64) needs { port_guest_mem.GuestMemSys } {
+    let sz_va = th_alloc(mut h, 4u64)
+    let rsp_e = th_stack(mut h, [sz_va])
+    assert(call_unavail(mut state, enc_name, 1u64, 0u64, src_va, 0u64, rsp_e) == 1u64)
+    let elen = rd_u32(sz_va).to_u64()
+    assert(elen > 0u64)
+    let raw = th_alloc(mut h, elen + 4u64) + 1u64
+    assert(call_unavail(mut state, enc_name, 1u64, 0u64, src_va, raw, rsp_e) == 1u64)
+    let encoded = read_bytes_vec(raw, elen)
+
+    let dsz_va = th_alloc(mut h, 4u64)
+    let rsp_dq = th_stack(mut h, [flags.to_u64(), 0u64, dsz_va])
+    assert(call_unavail(mut state, dec_name, 1u64, 0u64, raw, elen, rsp_dq) == 1u64)
+    let dlen = rd_u32(dsz_va).to_u64()
+    assert(dlen > 0u64)
+    let dst = th_alloc(mut h, dlen + 8u64) + 1u64
+    wr_u32(dsz_va, dlen.to_u32() - 1u32)
+    let rsp_d = th_stack(mut h, [flags.to_u64(), dst, dsz_va])
+    assert(call_unavail(mut state, dec_name, 1u64, 0u64, raw, elen, rsp_d) == 0u64)
+    assert(win32_rt_base.tls_get_last_error() == ERROR_MORE_DATA)
+    assert(rd_u32(dsz_va).to_u64() == dlen)
+    assert(call_unavail(mut state, dec_name, 1u64, 0u64, raw, elen, rsp_d) == 1u64)
+    (move encoded, dst)
+}
+
+test "all 11 WVTAsn1 codecs roundtrip and edge cases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+
+        // 1. MinimalCriteria (unaligned)
+        let mc = th_alloc(mut h, 8u64) + 1u64
+        wr_u32(mc, 1u32)
+        let (_, mc_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcMinimalCriteriaInfoEncode", "WVTAsn1SpcMinimalCriteriaInfoDecode", mc, 0u32)
+        assert(rd_u32(mc_out) == 1u32)
+
+        // 2. FinancialCriteria
+        let fc = th_alloc(mut h, 8u64)
+        wr_u32(fc, 1u32)
+        wr_u32(fc + 4u64, 0u32)
+        let (_, fc_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcFinancialCriteriaInfoEncode", "WVTAsn1SpcFinancialCriteriaInfoDecode", fc, 0u32)
+        assert(rd_u32(fc_out) == 1u32 && rd_u32(fc_out + 4u64) == 0u32)
+
+        // 3. CatMemberInfo
+        let cm = th_alloc(mut h, 16u64)
+        wr_u64(cm, th_wide(mut h, "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}"))
+        wr_u32(cm + 8u64, 0x200u32)
+        let (_, cm_out) = test_encode_decode(mut state, mut h, "WVTAsn1CatMemberInfoEncode", "WVTAsn1CatMemberInfoDecode", cm, 0u32)
+        assert(read_wide_test(rd_u64(cm_out)) == "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}")
+        assert(rd_u32(cm_out + 8u64) == 0x200u32)
+
+        // 4. CatNameValue (with NOCOPY)
+        let nv = th_alloc(mut h, 32u64)
+        wr_u64(nv, th_wide(mut h, "OSAttr"))
+        wr_u32(nv + 8u64, 0x10010001u32)
+        let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        wr_u32(nv + 16u64, 4u32)
+        wr_u64(nv + 24u64, th_bytes(mut h, payload))
+        let (_, nv_out) = test_encode_decode(mut state, mut h, "WVTAsn1CatNameValueEncode", "WVTAsn1CatNameValueDecode", nv, CRYPT_DECODE_NOCOPY_FLAG)
+        assert(read_wide_test(rd_u64(nv_out)) == "OSAttr")
+        assert(rd_u32(nv_out + 8u64) == 0x10010001u32)
+        assert(rd_u32(nv_out + 16u64) == 4u32)
+
+        // 5. SpcLink (URL) + invalid IA5 string zeroes *size
+        let lnk = th_alloc(mut h, 40u64)
+        wr_u32(lnk, 1u32)
+        wr_u64(lnk + 8u64, th_wide(mut h, "https://example.test"))
+        let (_, lnk_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcLinkEncode", "WVTAsn1SpcLinkDecode", lnk, 0u32)
+        assert(rd_u32(lnk_out) == 1u32 && read_wide_test(rd_u64(lnk_out + 8u64)) == "https://example.test")
+
+        let bad_url = th_alloc(mut h, 4u64)
+        wr_u8(bad_url, 0xE9u8)
+        wr_u8(bad_url + 1u64, 0u8)
+        wr_u64(lnk + 8u64, bad_url)
+        let sz_bad = th_alloc(mut h, 4u64)
+        wr_u32(sz_bad, 99u32)
+        assert(call_unavail(mut state, "WVTAsn1SpcLinkEncode", 1u64, 0u64, lnk, 0u64, th_stack(mut h, [sz_bad])) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == CRYPT_E_INVALID_IA5_STRING)
+        assert(rd_u32(sz_bad) == 0u32)
+        wr_u64(lnk + 8u64, th_wide(mut h, "https://example.test"))
+
+        // 6. SpcPeImageData
+        let pei = th_alloc(mut h, 32u64)
+        wr_u64(pei + 24u64, lnk)
+        let (_, pei_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcPeImageDataEncode", "WVTAsn1SpcPeImageDataDecode", pei, 0u32)
+        assert(rd_u64(pei_out + 24u64) != 0u64)
+
+        // 7. SpcSigInfo
+        let si = th_alloc(mut h, 48u64)
+        wr_u32(si, 0x10000u32)
+        write_bytes_slice(si + 4u64, GUID_SUBJ_PE_IMAGE)
+        let (_, si_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcSigInfoEncode", "WVTAsn1SpcSigInfoDecode", si, 0u32)
+        assert(rd_u32(si_out) == 0x10000u32)
+        assert(guid_eq(vec_to_guid(read_bytes_vec(si_out + 4u64, 16u64).view_of()), GUID_SUBJ_PE_IMAGE))
+
+        // 8. SpcSpAgencyInfo
+        let ag = th_alloc(mut h, 32u64)
+        wr_u64(ag, lnk)
+        wr_u64(ag + 8u64, th_wide(mut h, "Acme CA"))
+        let (_, ag_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcSpAgencyInfoEncode", "WVTAsn1SpcSpAgencyInfoDecode", ag, 0u32)
+        assert(read_wide_test(rd_u64(ag_out + 8u64)) == "Acme CA")
+
+        // 9. SpcSpOpusInfo
+        let op = th_alloc(mut h, 24u64)
+        wr_u64(op, th_wide(mut h, "Demo"))
+        wr_u64(op + 8u64, lnk)
+        let (_, op_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcSpOpusInfoEncode", "WVTAsn1SpcSpOpusInfoDecode", op, 0u32)
+        assert(read_wide_test(rd_u64(op_out)) == "Demo")
+
+        // 10. SpcStatementType (with large 128-bit OID arc)
+        let st = th_alloc(mut h, 16u64)
+        let arr = th_alloc(mut h, 16u64)
+        let big_oid = "2.25.329800735698586629295641978511506172918"
+        wr_u64(arr, th_cstr(mut h, "1.3.6.1.4.1.311.2.1.21"))
+        wr_u64(arr + 8u64, th_cstr(mut h, big_oid))
+        wr_u32(st, 2u32)
+        wr_u64(st + 8u64, arr)
+        let (_, st_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcStatementTypeEncode", "WVTAsn1SpcStatementTypeDecode", st, 0u32)
+        assert(rd_u32(st_out) == 2u32)
+        assert(read_cstr_test(rd_u64(rd_u64(st_out + 8u64) + 8u64)) == big_oid)
+
+        // 11. SpcIndirectDataContent
+        let ind = th_alloc(mut h, 64u64)
+        wr_u64(ind, th_cstr(mut h, "1.3.6.1.4.1.311.2.1.15"))
+        wr_u64(ind + 24u64, th_cstr(mut h, "1.3.14.3.2.26"))
+        let dig: [u8; 20] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8]
+        wr_u32(ind + 48u64, 20u32)
+        wr_u64(ind + 56u64, th_bytes(mut h, dig))
+        let (_, ind_out) = test_encode_decode(mut state, mut h, "WVTAsn1SpcIndirectDataContentEncode", "WVTAsn1SpcIndirectDataContentDecode", ind, 0u32)
+        assert(read_cstr_test(rd_u64(ind_out)) == "1.3.6.1.4.1.311.2.1.15")
+        assert(rd_u32(ind_out + 48u64) == 20u32)
+
+        state.destroy()
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Retail 12 exports
+// ---------------------------------------------------------------------------
+
+test "retail SIP info, hash tag, TrustDecode, agency info, stores, EKU, issuer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+
+        // CryptSIPGetInfo
+        let info = th_alloc(mut h, 16u64)
+        let _ = call_unavail(mut state, "CryptSIPGetInfo", info, 0u64, 0u64, 0u64, 0u64)
+        assert(rd_u32(info) == 16u32 && rd_u32(info + 4u64) == 6u32)
+        let tbl = rd_u64(info + 8u64)
+        assert(guid_eq(vec_to_guid(read_bytes_vec(tbl, 16u64).view_of()), GUID_SUBJ_PE_IMAGE))
+
+        // MsCatConstructHashTag / MsCatFreeHashTag
+        let dig: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let ptag = th_alloc(mut h, 8u64)
+        assert(call_unavail(mut state, "MsCatConstructHashTag", 4u64, th_bytes(mut h, dig), ptag, 0u64, 0u64) == 1u64)
+        let tag_va = rd_u64(ptag)
+        assert(read_wide_test(tag_va) == "DEADBEEF")
+        let _ = call_unavail(mut state, "MsCatFreeHashTag", tag_va, 0u64, 0u64, 0u64, 0u64)
+
+        // TrustDecode / TrustFreeDecode (retry from cbHint=1, reject double free & foreign ptr)
+        let ag = th_alloc(mut h, 32u64)
+        wr_u64(ag + 8u64, th_wide(mut h, "AgencyX"))
+        let (ag_der, _) = test_encode_decode(mut state, mut h, "WVTAsn1SpcSpAgencyInfoEncode", "WVTAsn1SpcSpAgencyInfoDecode", ag, 0u32)
+        let ag_der_va = th_bytes(mut h, ag_der.view_of())
+        let ppv = th_alloc(mut h, 8u64)
+        let pcb = th_alloc(mut h, 4u64)
+        assert(call_unavail(mut state, "TrustDecode", 0u64, ppv, pcb, 1u64, th_stack(mut h, [1u64, 2000u64, ag_der_va, ag_der.len(), 0u64])) == 1u64)
+        let dec_va = rd_u64(ppv)
+        assert(read_wide_test(rd_u64(dec_va + 8u64)) == "AgencyX")
+        assert(call_unavail(mut state, "TrustFreeDecode", 0u64, ppv, 0u64, 0u64, 0u64) == 1u64)
+        assert(rd_u64(ppv) == 0u64)
+        // Re-freeing cleared NULL succeeds.
+        assert(call_unavail(mut state, "TrustFreeDecode", 0u64, ppv, 0u64, 0u64, 0u64) == 1u64)
+        // Double-free / foreign ptr rejected.
+        wr_u64(ppv, dec_va)
+        assert(call_unavail(mut state, "TrustFreeDecode", 0u64, ppv, 0u64, 0u64, 0u64) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER)
+        // Overlapping ppv/pcb rejected.
+        assert(call_unavail(mut state, "TrustDecode", 0u64, ppv, ppv + 4u64, 0u64, th_stack(mut h, [1u64, 2000u64, ag_der_va, ag_der.len(), 0u64])) == 0u64)
+
+        // WTHelperGetAgencyInfo from rgExtension
+        let cert_ctx = th_alloc(mut h, CERT_CONTEXT_SIZE)
+        let cert_info = th_alloc(mut h, CERT_INFO_SIZE)
+        let ext = th_alloc(mut h, 32u64)
+        wr_u64(ext, th_cstr(mut h, "1.3.6.1.4.1.311.2.1.10"))
+        wr_u32(ext + 16u64, ag_der.len().to_u32())
+        wr_u64(ext + 24u64, ag_der_va)
+        wr_u32(cert_info + 0xC0u64, 1u32)
+        wr_u64(cert_info + 0xC8u64, ext)
+        wr_u64(cert_ctx + 0x18u64, cert_info)
+        let acb = th_alloc(mut h, 4u64)
+        assert(call_unavail(mut state, "WTHelperGetAgencyInfo", cert_ctx, acb, 0u64, 0u64, 0u64) == 0u64)
+        assert(win32_rt_base.tls_get_last_error() == ERROR_INSUFFICIENT_BUFFER)
+        let abuf = th_alloc(mut h, rd_u32(acb).to_u64())
+        assert(call_unavail(mut state, "WTHelperGetAgencyInfo", cert_ctx, acb, abuf, 0u64, 0u64) == 1u64)
+        assert(read_wide_test(rd_u64(abuf + 8u64)) == "AgencyX")
+
+        // Hosted retail tests
+        let ms = std.sync.Shared.new_mutex(MockHostState.new())
+        let aki_der = test_aki_cert_der()
+        let allocs: Vec<u64> = []
+        let .Some((aki_ctx, _)) = build_guest_cert_context(mut state, aki_der.view_of(), 0u64, mut allocs) else { assert(false); return }
+        std.sync.Shared.with_mutex(ms) { mut m =>
+            m.eku_ext_kind = 1i32
+            m.eku_ext_oids.push("1.3.6.1.5.5.7.3.3")
+            m.sha1_prop = clone_bytes(dig)
+            m.sha1_match_ctx = aki_ctx
+            m.issuer_candidates.push((aki_ctx, 1u32)) // bad sig
+            m.issuer_candidates.push((aki_ctx, 0u32)) // good sig + time + nest + AKI
+        }
+        let msl = ms.share()
+        provide { MockWtHost(move msl) } {
+            let scnt = th_alloc(mut h, 4u64)
+            assert(call_hosted(mut state, "TrustOpenStores", 0u64, scnt, 0u64, 0u64, 0u64) == 1u64)
+            assert(win32_rt_base.tls_get_last_error() == ERROR_MORE_DATA)
+            assert(rd_u32(scnt) == 5u32)
+            let sarr = th_alloc(mut h, 40u64)
+            assert(call_hosted(mut state, "TrustOpenStores", 0u64, scnt, sarr, 0u64, 0u64) == 1u64)
+            assert(rd_u64(sarr) == MOCK_STORE_ROOT)
+
+            // WTHelperCheckCertUsage
+            assert(call_hosted(mut state, "WTHelperCheckCertUsage", aki_ctx, th_cstr(mut h, "1.3.6.1.5.5.7.3.3"), 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "WTHelperCheckCertUsage", aki_ctx, th_cstr(mut h, "1.3.6.1.5.5.7.3.1"), 0u64, 0u64, 0u64) == 0u64)
+            assert(win32_rt_base.tls_get_last_error() == CERT_E_WRONG_USAGE_U32)
+
+            // WTHelperOpenKnownStores (WTCI_OPEN_ONLY_ROOT) + WTHelperIsInRootStore
+            let prov = th_alloc(mut h, PROVIDER_SIZE)
+            wr_u32(prov, PROVIDER_SIZE.to_u32())
+            let wtd = th_alloc(mut h, 64u64)
+            wr_u32(wtd, 64u32)
+            wr_u32(wtd + 0x20u64, WTD_CHOICE_CERT)
+            let wci = th_alloc(mut h, 0x30u64)
+            wr_u32(wci, 0x30u32)
+            wr_u32(wci + 0x28u64, WTCI_OPEN_ONLY_ROOT)
+            wr_u64(wtd + 0x28u64, wci)
+            wr_u64(prov + PD_OFF_WTD, wtd)
+            assert(call_hosted(mut state, "WTHelperOpenKnownStores", prov, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(rd_u32(prov + PD_OFF_CH_STORES) == 1u32)
+            assert(call_hosted(mut state, "WTHelperIsInRootStore", prov, aki_ctx, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "SoftpubCleanup", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            // TrustFindIssuerCertificate
+            let .Some((elem, _)) = parse_der_item(aki_der.view_of()) else { assert(false); return }
+            let .Some(parsed) = parse_x509_cert(aki_der.view_of(), elem) else { assert(false); return }
+            let vt = th_alloc(mut h, 8u64)
+            wr_u64(vt, parsed.not_before + 10u64)
+            let conf = th_alloc(mut h, 4u64)
+            let errv = th_alloc(mut h, 4u64)
+            let st_va = th_alloc(mut h, 8u64)
+            wr_u64(st_va, MOCK_STORE_ROOT)
+            assert(call_hosted(mut state, "TrustFindIssuerCertificate", aki_ctx, 1u64, 1u64, st_va, th_stack(mut h, [vt, conf, errv, 1u64])) == 0u64)
+            let found = call_hosted(mut state, "TrustFindIssuerCertificate", aki_ctx, 1u64, 1u64, st_va, th_stack(mut h, [vt, conf, errv, 0u64]))
+            assert(found == aki_ctx)
+            assert(rd_u32(conf) == CONF_HIGHEST)
+            assert(rd_u32(errv) == 0u32)
+            state.destroy_with_host()
+        }
+        release_mock_wt(move ms)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Registration, policy flags, usages, function pointers & utility callbacks
+// ---------------------------------------------------------------------------
+
+test "registration, policy flags, usages, and utility callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+        let ms = std.sync.Shared.new_mutex(MockHostState.new())
+        let msl = ms.share()
+        provide { MockWtHost(move msl) } {
+            let fv = th_alloc(mut h, 4u64)
+            let _ = call_hosted(mut state, "WintrustGetRegPolicyFlags", fv, 0u64, 0u64, 0u64, 0u64)
+            assert(rd_u32(fv) == REG_DEFAULT_POLICY_FLAGS)
+            assert(call_hosted(mut state, "WintrustSetRegPolicyFlags", 0x1234u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            let _ = call_hosted(mut state, "CryptSIPGetRegWorkingFlags", fv, 0u64, 0u64, 0u64, 0u64)
+            assert(rd_u32(fv) == 0x1234u32)
+
+            assert(call_hosted(mut state, "SoftpubDllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_hosted(mut state, "mscat32DllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_hosted(mut state, "mssip32DllRegisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            // WintrustLoadFunctionPointers + call utility callbacks 0..6
+            let act = th_bytes(mut h, GUID_GENERIC_VERIFY_V2)
+            let fns = th_alloc(mut h, 128u64)
+            wr_u32(fns, 128u32)
+            assert(call_hosted(mut state, "WintrustLoadFunctionPointers", act, fns, 0u64, 0u64, 0u64) == 1u64)
+            let pfn_alloc = rd_u64(fns + 8u64)
+            let pfn_free = rd_u64(fns + 16u64)
+            let pfn_add_store = rd_u64(fns + 24u64)
+            let pfn_add_sgnr = rd_u64(fns + 32u64)
+            let pfn_add_cert = rd_u64(fns + 40u64)
+            let pfn_add_priv = rd_u64(fns + 48u64)
+            assert(pfn_alloc == DISPATCH_BASE + 128u64 * 16u64)
+            assert(rd_u64(fns + 56u64) != 0u64)
+
+            let .Some(buf) = dispatch_va_with_host(mut state, pfn_alloc, Win64Args.from_host_call(32u64, 0u64, 0u64, 0u64, 0u64)) else { assert(false); return }
+            assert(buf != 0u64)
+            assert(dispatch_va_with_host(mut state, pfn_free, Win64Args.from_host_call(buf, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+
+            let prov = th_alloc(mut h, PROVIDER_SIZE)
+            wr_u32(prov, PROVIDER_SIZE.to_u32())
+            assert(dispatch_va_with_host(mut state, pfn_add_store, Win64Args.from_host_call(prov, MOCK_STORE_ROOT, 0u64, 0u64, 0u64)) == .Some(1u64))
+            let sgnr = th_alloc(mut h, SIGNER_SIZE)
+            wr_u32(sgnr, SIGNER_SIZE.to_u32())
+            assert(dispatch_va_with_host(mut state, pfn_add_sgnr, Win64Args.from_host_call(prov, 0u64, 0u64, sgnr, 0u64)) == .Some(1u64))
+            let aki_der = test_aki_cert_der()
+            let allocs: Vec<u64> = []
+            let .Some((aki_ctx, _)) = build_guest_cert_context(mut state, aki_der.view_of(), 0u64, mut allocs) else { assert(false); return }
+            assert(dispatch_va_with_host(mut state, pfn_add_cert, Win64Args.from_host_call(prov, 0u64, 0u64, 0u64, th_stack(mut h, [aki_ctx])) ) == .Some(1u64))
+            let ppriv = th_alloc(mut h, PRIV_DATA_SIZE)
+            wr_u32(ppriv, PRIV_DATA_SIZE.to_u32())
+            write_bytes_slice(ppriv + 4u64, GUID_GENERIC_VERIFY_V2)
+            assert(dispatch_va_with_host(mut state, pfn_add_priv, Win64Args.from_host_call(prov, ppriv, 0u64, 0u64, 0u64)) == .Some(1u64))
+
+            let got_s = call_hosted(mut state, "WTHelperGetProvSignerFromChain", prov, 0u64, 0u64, 0u64, 0u64)
+            assert(got_s != 0u64)
+            let got_c = call_hosted(mut state, "WTHelperGetProvCertFromChain", got_s, 0u64, 0u64, 0u64, 0u64)
+            assert(got_c != 0u64)
+            let got_p = call_hosted(mut state, "WTHelperGetProvPrivateDataFromChain", prov, act, 0u64, 0u64, 0u64)
+            assert(got_p != 0u64)
+            assert(call_hosted(mut state, "SoftpubCleanup", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            // WintrustAddActionID + WintrustRemoveActionID
+            let add_info = th_alloc(mut h, 200u64)
+            wr_u32(add_info, 200u32)
+            let dll_w = th_wide(mut h, "WINTRUST.DLL")
+            let fn_w = th_wide(mut h, "SoftpubInitialize")
+            for p in 0u64..8u64 {
+                wr_u64(add_info + 8u64 + p * 24u64 + 8u64, dll_w)
+                wr_u64(add_info + 8u64 + p * 24u64 + 16u64, fn_w)
+            }
+            assert(call_hosted(mut state, "WintrustAddActionID", act, 1u64, add_info, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "WintrustRemoveActionID", act, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            // Usages
+            let du = th_alloc(mut h, 40u64)
+            wr_u32(du, 40u32)
+            let oid_srv = th_cstr(mut h, "1.3.6.1.5.5.7.3.1")
+            let oid_cli = th_cstr(mut h, "1.3.6.1.5.5.7.3.2")
+            assert(call_hosted(mut state, "WintrustGetDefaultForUsage", 1u64, oid_srv, du, 0u64, 0u64) == 1u64)
+            let pol_va = rd_u64(du + 24u64)
+            assert(pol_va != 0u64 && rd_u32(pol_va) == 24u32 && rd_u32(pol_va + 4u64) == 2u32)
+            assert(call_hosted(mut state, "WintrustGetDefaultForUsage", 2u64, oid_srv, du, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "SoftpubLoadDefUsageCallData", oid_cli, du, 0u64, 0u64, 0u64) == 1u64)
+            assert(rd_u32(rd_u64(du + 24u64) + 4u64) == 1u32)
+            assert(call_hosted(mut state, "SoftpubFreeDefUsageCallData", oid_cli, du, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "SoftpubFreeDefUsageCallData", oid_cli, du, 0u64, 0u64, 0u64) == 0u64)
+
+            let def_reg = th_alloc(mut h, 40u64)
+            wr_u32(def_reg, 40u32)
+            wr_u64(def_reg + 8u64, act)
+            assert(call_hosted(mut state, "WintrustAddDefaultForUsage", th_cstr(mut h, "1.2.3.4"), def_reg, 0u64, 0u64, 0u64) == 1u64)
+
+            assert(call_hosted(mut state, "SoftpubDllUnregisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_hosted(mut state, "mscat32DllUnregisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_hosted(mut state, "mssip32DllUnregisterServer", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            state.destroy_with_host()
+        }
+        release_mock_wt(move ms)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Provider init/stages, issuer lookup, and unregistered parity hooks
+// ---------------------------------------------------------------------------
+
+test "provider init, helpers, issuer lookup, and parity hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+        let prov = th_alloc(mut h, PROVIDER_SIZE + 4u64) + 1u64
+        let steps = th_alloc(mut h, 40u64 * 4u64 + 4u64) + 1u64
+        assert(call_unavail(mut state, "SoftpubInitialize", prov, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        wr_u64(prov + PD_OFF_ERRORS, steps)
+        assert(call_unavail(mut state, "SoftpubInitialize", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "SoftpubDefCertInit", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        wr_u32(steps + STEP_FINAL_WVTINIT * 4u64, 7u32)
+        assert(call_unavail(mut state, "SoftpubInitialize", prov, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        wr_u32(steps + STEP_FINAL_WVTINIT * 4u64, 0u32)
+        let wtd = th_alloc(mut h, 64u64)
+        wr_u32(wtd, 64u32)
+        wr_u32(wtd + 0x20u64, WTD_CHOICE_FILE)
+        let fi = th_alloc(mut h, 32u64)
+        wr_u64(fi + 8u64, 0x1111_2222u64)
+        wr_u64(fi + 16u64, 0x3333u64)
+        wr_u64(wtd + 0x28u64, fi)
+        wr_u64(prov + PD_OFF_WTD, wtd)
+        assert(call_unavail(mut state, "DriverInitializePolicy", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "OfficeInitializePolicy", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "SoftpubDumpStructure", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "WTHelperGetFileName", wtd, 0u64, 0u64, 0u64, 0u64) == 0x1111_2222u64)
+        assert(call_unavail(mut state, "WTHelperGetFileHandle", wtd, 0u64, 0u64, 0u64, 0u64) == 0x3333u64)
+        assert(call_unavail(mut state, "DriverCleanupPolicy", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+        assert(call_unavail(mut state, "OfficeCleanupPolicy", prov, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+        let ms = std.sync.Shared.new_mutex(MockHostState.new())
+        let aki_der = test_aki_cert_der()
+        let allocs: Vec<u64> = []
+        let .Some((aki_ctx, _)) = build_guest_cert_context(mut state, aki_der.view_of(), 0u64, mut allocs) else { assert(false); return }
+        let oid_va = th_cstr(mut h, "1.3.6.1.5.5.7.3.3")
+        std.sync.Shared.with_mutex(ms) { mut m =>
+            m.known_usage_oid_vas.push(oid_va)
+            let sc: Vec<u64> = []
+            sc.push(aki_ctx)
+            m.store_certs.insert(MOCK_STORE_MY, move sc)
+            m.key_prov_info_key_spec = 2u32
+        }
+        let msl = ms.share()
+        provide { MockWtHost(move msl) } {
+            assert(call_hosted(mut state, "OpenPersonalTrustDBDialog", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            let p_usages = th_alloc(mut h, 8u64)
+            assert(call_hosted(mut state, "WTHelperGetKnownUsages", 1u64, p_usages, 0u64, 0u64, 0u64) == 1u64)
+            assert(rd_u64(rd_u64(p_usages)) == oid_va)
+            assert(call_hosted(mut state, "WTHelperGetKnownUsages", 2u64, p_usages, 0u64, 0u64, 0u64) == 1u64)
+
+            let ci = rd_u64(aki_ctx + 0x18u64)
+            assert(call_hosted(mut state, "WTHelperCertIsSelfSigned", 1u64, ci, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "TrustIsCertificateSelfSigned", aki_ctx, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            let .Some((elem, _)) = parse_der_item(aki_der.view_of()) else { assert(false); return }
+            let .Some(parsed) = parse_x509_cert(aki_der.view_of(), elem) else { assert(false); return }
+            let st_arr = th_alloc(mut h, 8u64)
+            wr_u64(st_arr, MOCK_STORE_MY)
+            let vt = th_alloc(mut h, 8u64)
+            wr_u64(vt, parsed.not_before + 1u64)
+            let conf = th_alloc(mut h, 4u64)
+            let errv = th_alloc(mut h, 4u64)
+            assert(call_hosted(mut state, "WTHelperCertFindIssuerCertificate", aki_ctx, 1u64, st_arr, vt, th_stack(mut h, [1u64, conf, errv])) == aki_ctx)
+            assert(rd_u32(errv) == 0u32 && rd_u32(conf) == CONF_HIGHEST)
+
+            // FindCertsByIssuer sizing + fill
+            let cb_out = th_alloc(mut h, 4u64)
+            let cc_out = th_alloc(mut h, 4u64)
+            let iss_va = th_bytes(mut h, parsed.issuer_raw.view_of())
+            let purp_va = th_wide(mut h, "CodeSigning")
+            assert(call_hosted(mut state, "FindCertsByIssuer", 0u64, cb_out, cc_out, iss_va, th_stack(mut h, [parsed.issuer_raw.len(), purp_va, 2u64])) == 0u64)
+            assert(rd_u32(cc_out) == 1u32 && rd_u32(cb_out) > 64u32)
+            let ch_buf = th_alloc(mut h, rd_u32(cb_out).to_u64())
+            assert(call_hosted(mut state, "FindCertsByIssuer", ch_buf, cb_out, cc_out, iss_va, th_stack(mut h, [parsed.issuer_raw.len(), purp_va, 2u64])) == 0u64)
+
+            // Unregistered parity hooks
+            assert(driver_final_policy(prov) == S_FALSE)
+            let act_va = th_bytes(mut h, GUID_GENERIC_VERIFY_V2)
+            wr_u64(fi + 8u64, th_wide(mut h, "C:\\missing.exe"))
+            wr_u64(fi + 16u64, 0u64)
+            assert(win_verify_trust(mut state, 0u64, act_va, wtd) != S_OK)
+            assert(win_verify_trust_ex(mut state, 0u64, act_va, wtd) != S_OK)
+            let ctl_m = ctl_verify(mut state, [], [], [], "", [], 0u64, [], CtlVerifyOpts {})
+            assert(!ctl_m.ok)
+            state.destroy_with_host()
+        }
+        release_mock_wt(move ms)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Catalog store, admin, CDF, and SIP flows
+// ---------------------------------------------------------------------------
+
+test "catalog store, admin, CDF, and SIP roundtrip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else { assert(false); return }
+        let state = WintrustExtState.new()
+        let ms = std.sync.Shared.new_mutex(MockHostState.new())
+        let pe = make_minimal_pe()
+        let cdf_text = "[CatalogHeader]\r\nName=out.cat\r\nCatalogVersion=1\r\n[CatalogFiles]\r\n<hash>f1=C:\\work\\sample.bin\r\n<hash>f1ATTR1=0x10010001:OS:Win10\r\n"
+        std.sync.Shared.with_mutex(ms) { mut m =>
+            m.files.insert("c:\\work\\sample.bin", std.bytes.of_str("hello-catalog"))
+            m.files.insert("c:\\work\\sample.exe", clone_bytes(pe.view_of()))
+            m.files.insert("c:\\work\\test.cdf", std.bytes.of_str(cdf_text))
+        }
+        let msl = ms.share()
+        provide { MockWtHost(move msl) } {
+            let cat_path = th_wide(mut h, "C:\\work\\demo.cat")
+            let hcat = call_hosted(mut state, "CryptCATOpen", cat_path, 1u64, 0u64, 0x100u64, th_stack(mut h, [ENCODING_BOTH.to_u64()]))
+            assert(hcat != INVALID_HANDLE_VALUE)
+            let pstore = call_hosted(mut state, "CryptCATStoreFromHandle", hcat, 0u64, 0u64, 0u64, 0u64)
+            assert(pstore != 0u64)
+            assert(call_hosted(mut state, "CryptCATHandleFromStore", pstore, 0u64, 0u64, 0u64, 0u64) == hcat)
+
+            let .Some(dig) = test_deterministic_hash(HASH_ALG_SHA1, std.bytes.of_str("hello-catalog").view_of()) else { assert(false); return }
+            let ind_der = make_minimal_indirect_der(dig.view_of())
+            let tag_str = encode_hex_upper(dig.view_of())
+            let tag_w = th_wide(mut h, tag_str)
+            let mem = call_hosted(mut state, "CryptCATPutMemberInfo", hcat, 0u64, tag_w, th_bytes(mut h, GUID_SUBJ_FLAT), th_stack(mut h, [0x100u64, ind_der.len(), th_bytes(mut h, ind_der.view_of())]))
+            assert(mem != 0u64)
+            let aval = win32_rt_base.utf8_to_utf16le_z("10.0")
+            let ca = call_hosted(mut state, "CryptCATPutCatAttrInfo", hcat, th_wide(mut h, "HWID"), 0x10010001u64, aval.len(), th_stack(mut h, [th_bytes(mut h, aval.view_of())]))
+            assert(ca != 0u64)
+            let ma = call_hosted(mut state, "CryptCATPutAttrInfo", hcat, mem, th_wide(mut h, "File"), 0x10010001u64, th_stack(mut h, [aval.len(), th_bytes(mut h, aval.view_of())]))
+            assert(ma != 0u64)
+            assert(call_hosted(mut state, "CryptCATEnumerateMember", hcat, 0u64, 0u64, 0u64, 0u64) == mem)
+            assert(call_hosted(mut state, "CryptCATGetMemberInfo", hcat, tag_w, 0u64, 0u64, 0u64) == mem)
+            assert(call_hosted(mut state, "CryptCATEnumerateCatAttr", hcat, 0u64, 0u64, 0u64, 0u64) == ca)
+            assert(call_hosted(mut state, "CryptCATGetCatAttrInfo", hcat, th_wide(mut h, "HWID"), 0u64, 0u64, 0u64) == ca)
+            assert(call_hosted(mut state, "CryptCATEnumerateAttr", hcat, mem, 0u64, 0u64, 0u64) == ma)
+            assert(call_hosted(mut state, "CryptCATGetAttrInfo", hcat, mem, th_wide(mut h, "File"), 0u64, 0u64) == ma)
+            assert(call_hosted(mut state, "CryptCATPersistStore", hcat, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptCATClose", hcat, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "IsCatalogFile", 0u64, cat_path, 0u64, 0u64, 0u64) == 1u64)
+
+            // Re-open persisted catalog
+            let hcat2 = call_hosted(mut state, "CryptCATOpen", cat_path, 0u64, 0u64, 0u64, 0u64)
+            assert(hcat2 != INVALID_HANDLE_VALUE)
+            assert(call_hosted(mut state, "CryptCATGetMemberInfo", hcat2, tag_w, 0u64, 0u64, 0u64) != 0u64)
+            assert(call_hosted(mut state, "CryptCATClose", hcat2, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            // Admin context + hash + add + enum + info + remove
+            let hadm_slot = th_alloc(mut h, 8u64)
+            assert(call_hosted(mut state, "CryptCATAdminAcquireContext", hadm_slot, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            let hadm = rd_u64(hadm_slot)
+            let fh = WintrustExtHost.file_open("C:\\work\\sample.bin", GENERIC_READ, 3u32, 0u32).val
+            let hsz = th_alloc(mut h, 4u64)
+            wr_u32(hsz, 20u32)
+            let hbuf = th_alloc(mut h, 20u64)
+            assert(call_hosted(mut state, "CryptCATAdminCalcHashFromFileHandle", fh, hsz, hbuf, 0u64, 0u64) == 1u64)
+            assert(slice_eq(read_bytes_vec(hbuf, 20u64).view_of(), dig.view_of()))
+            WintrustExtHost.file_close(fh)
+
+            let ci_h = call_hosted(mut state, "CryptCATAdminAddCatalog", hadm, cat_path, th_wide(mut h, "demo.cat"), 0u64, 0u64)
+            assert(ci_h != 0u64)
+            let cinfo = th_alloc(mut h, 524u64)
+            wr_u32(cinfo, 524u32)
+            assert(call_hosted(mut state, "CryptCATCatalogInfoFromContext", ci_h, cinfo, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptCATAdminResolveCatalogPath", hadm, th_wide(mut h, "demo.cat"), cinfo, 0u64, 0u64) == 1u64)
+            let e_h = call_hosted(mut state, "CryptCATAdminEnumCatalogFromHash", hadm, hbuf, 20u64, 0u64, th_stack(mut h, [0u64]))
+            assert(e_h != 0u64)
+            assert(call_hosted(mut state, "CryptCATAdminReleaseCatalogContext", hadm, e_h, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptCATAdminReleaseCatalogContext", hadm, ci_h, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptCATAdminRemoveCatalog", hadm, th_wide(mut h, "demo.cat"), 0u64, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptCATAdminReleaseContext", hadm, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            // CDF open + enum members by tag + reserved rejection + close
+            let cdf = call_hosted(mut state, "CryptCATCDFOpen", th_wide(mut h, "C:\\work\\test.cdf"), MOCK_CB_CDF, 0u64, 0u64, 0u64)
+            assert(cdf != 0u64)
+            let out_mem = th_alloc(mut h, 8u64)
+            assert(call_hosted(mut state, "CryptCATCDFEnumMembersByCDFTagEx", cdf, 0u64, MOCK_CB_CDF, out_mem, th_stack(mut h, [0u64, 1u64])) == 0u64)
+            let tag_ptr = call_hosted(mut state, "CryptCATCDFEnumMembersByCDFTag", cdf, 0u64, MOCK_CB_CDF, out_mem, th_stack(mut h, [0u64]))
+            assert(tag_ptr != 0u64 && rd_u64(out_mem) != 0u64)
+            assert(call_hosted(mut state, "CryptCATCDFEnumAttributesWithCDFTag", cdf, tag_ptr, rd_u64(out_mem), 0u64, th_stack(mut h, [MOCK_CB_CDF])) != 0u64)
+            assert(call_hosted(mut state, "CryptCATCDFClose", cdf, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            // SIP create/verify/put/get/remove on minimal PE
+            let sinfo = th_alloc(mut h, SIP_SUBJECT_INFO_SIZE)
+            wr_u32(sinfo, SIP_SUBJECT_INFO_SIZE.to_u32())
+            wr_u64(sinfo + 8u64, th_bytes(mut h, GUID_SUBJ_PE_IMAGE))
+            let pe_fh = WintrustExtHost.file_open("C:\\work\\sample.exe", GENERIC_RW, 3u32, 0u32).val
+            wr_u64(sinfo + 16u64, pe_fh)
+            wr_u64(sinfo + 56u64, th_cstr(mut h, "1.3.14.3.2.26"))
+            let isz = th_alloc(mut h, 4u64)
+            assert(call_hosted(mut state, "CryptSIPCreateIndirectData", sinfo, isz, 0u64, 0u64, 0u64) == 1u64)
+            let ibuf = th_alloc(mut h, rd_u32(isz).to_u64())
+            assert(call_hosted(mut state, "CryptSIPCreateIndirectData", sinfo, isz, ibuf, 0u64, 0u64) == 1u64)
+            assert(call_hosted(mut state, "CryptSIPVerifyIndirectData", sinfo, ibuf, 0u64, 0u64, 0u64) == 1u64)
+            let idx_va = th_alloc(mut h, 4u64)
+            let fake_msg: [u8; 4] = [0x30u8, 0x02u8, 0x05u8, 0x00u8]
+            assert(call_hosted(mut state, "CryptSIPPutSignedDataMsg", sinfo, ENCODING_BOTH.to_u64(), idx_va, 4u64, th_stack(mut h, [th_bytes(mut h, fake_msg)])) == 1u64)
+            let enc_va = th_alloc(mut h, 4u64)
+            let msz = th_alloc(mut h, 4u64)
+            assert(call_hosted(mut state, "CryptSIPGetSignedDataMsg", sinfo, enc_va, 0u64, msz, th_stack(mut h, [0u64])) == 1u64)
+            assert(rd_u32(msz) >= 4u32)
+            assert(call_hosted(mut state, "CryptSIPRemoveSignedDataMsg", sinfo, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            WintrustExtHost.file_close(pe_fh)
+            state.destroy_with_host()
+        }
+        release_mock_wt(move ms)
+        let _ = (try h.destroy()).is_ok()
+    }
+}

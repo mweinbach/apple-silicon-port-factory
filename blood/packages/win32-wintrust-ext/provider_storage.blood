@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/{initialization.rs,provider.rs,
+// provider/storage.rs}.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{softpub.c,wintrust_main.c,register.c,
+// tests/softpub.c} and include/{wintrust,softpub}.h.
+// Copyright 2001 Rein Klazes, 2004 Francois Gouget, 2006 Mike McCormack,
+// 2006 Paul Vriens, 2007, 2010 Juan Lang, 2010 Andrey Turkin, 2016 Mark Jansen.
+// LGPL-2.1-or-later.
+
+/// `SoftpubInitialize`, `SoftpubDefCertInit`, `DriverInitializePolicy`,
+/// `OfficeInitializePolicy`, `SoftpubCleanup`, `DriverCleanupPolicy`,
+/// `OfficeCleanupPolicy`, `SoftpubDumpStructure`, `OpenPersonalTrustDBDialog`,
+/// shared `CRYPT_PROVIDER_DATA` validators, and `CRYPT_PROVIDER_FUNCTIONS`
+/// tracked allocation & utility callback dispatch (`slots 0..6`).
+namespace win32_wintrust_ext
+
+priv const STEP_FINAL_WVTINIT: u64 = 30u64
+priv const STEP_FINAL_INIT: u64 = 31u64
+priv const STEP_FINAL_OBJECT: u64 = 32u64
+priv const STEP_FINAL_SIGNATURE: u64 = 33u64
+priv const STEP_FINAL_CERTIFICATE: u64 = 34u64
+priv const STEP_FINAL_POLICY: u64 = 36u64
+
+@derive(Copy, Eq, Show)
+priv enum ProvAllocKind {
+    Buffer
+    Stores
+    Signers
+    Certificates
+    Private
+    SignerInfo
+    Signature
+}
+
+priv enum ProvRef {
+    Store(u64)
+    Certificate { ctx: u64, digest: Vec<u8> }
+    Chain { chain: u64, binding: ChainBinding }
+    Message(u64)
+}
+
+priv struct ProvBlock {
+    pub owner: u64
+    pub kind: ProvAllocKind
+    pub len: u64
+    pub retained: Vec<ProvRef>
+}
+
+priv fn release_prov_ref(item: ProvRef) needs { WintrustExtHost } {
+    match item {
+        .Store(h) => WintrustExtHost.cert_close_store(h)
+        .Certificate { ctx, .. } => WintrustExtHost.cert_free_context(ctx)
+        .Chain { chain, .. } => WintrustExtHost.cert_free_chain(chain)
+        .Message(h) => WintrustExtHost.crypt_msg_close(h)
+    }
+}
+
+priv fn release_prov_refs(move items: Vec<ProvRef>) needs { WintrustExtHost } {
+    for i in 0u64..items.len() {
+        release_prov_ref(items[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initialization callbacks (`initialization.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn init_read_u32_opt(base: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let size = checked_add64(offset, 4u64)?
+    if base == 0u64 || !can_read(base, size) { return .None }
+    if WintrustExtHost.heap_alloc_size(base) is .Some(n) && n < size { return .None }
+    let va = checked_add64(base, offset)?
+    .Some(rd_u32(va))
+}
+
+priv fn init_read_u64_opt(base: u64, offset: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let size = checked_add64(offset, 8u64)?
+    if base == 0u64 || !can_read(base, size) { return .None }
+    if WintrustExtHost.heap_alloc_size(base) is .Some(n) && n < size { return .None }
+    let va = checked_add64(base, offset)?
+    .Some(rd_u64(va))
+}
+
+priv fn op_softpub_initialize(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let data = a.rcx
+    let .Some(sz) = init_read_u32_opt(data, 0u64) else { return S_FALSE }
+    if sz != 0u32 && sz.to_u64() < PD_OFF_ERRORS + 8u64 { return S_FALSE }
+    let .Some(errs) = init_read_u64_opt(data, PD_OFF_ERRORS) else { return S_FALSE }
+    let .Some(code) = init_read_u32_opt(errs, STEP_FINAL_WVTINIT * 4u64) else { return S_FALSE }
+    if code == 0u32 { S_OK } else { S_FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// Provider validators & lifecycle exports (`provider.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn prov_check_data(data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let sz = g_read_u32(data, 0u64)?.to_u64()
+    if sz != 0u64 && sz < PROVIDER_SIZE { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(data, PROVIDER_SIZE, false)?
+}
+
+priv fn prov_errors_slot(data: u64, step: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    let count = g_read_u32(data, PD_OFF_CDW_ERRORS)?.to_u64()
+    if count != 0u64 && count <= step { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let slots = g_read_u64(data, PD_OFF_ERRORS)?
+    g_span(slots, (step + 1u64) * 4u64, true)?
+    slots
+}
+
+priv fn prov_record_stage_err(slots: u64, step: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let c = if code == 0u32 { ERROR_INVALID_PARAMETER } else { code }
+    let _ = (try g_put_u32(slots, step * 4u64, c)).is_ok()
+    S_FALSE
+}
+
+priv fn prov_previous_errors(data: u64, step: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let failure = g_read_u32(data, PD_OFF_DW_ERROR)?
+    if failure != 0u32 { fail wt_err(failure) }
+    let slots = prov_errors_slot(data, step)?
+    for i in 0u64..(step + 1u64) {
+        let code = g_read_u32(slots, i * 4u64)?
+        if code != 0u32 { fail wt_err(code) }
+    }
+}
+
+priv fn prov_wintrust(data: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let wtd = g_read_u64(data, PD_OFF_WTD)?
+    let cb = g_read_u32(wtd, 0u64)?
+    if cb != 0u32 && cb < 48u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(wtd, 48u64, false)?
+    wtd
+}
+
+priv fn prov_signer(data: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let count = g_read_u32(data, PD_OFF_CS_SIGNERS)?.to_u64()
+    if index >= count || count > MAX_CMS_SIGNERS { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let entries = g_read_u64(data, PD_OFF_SIGNERS)?
+    g_span(entries, count * SIGNER_SIZE, false)?
+    g_add(entries, index * SIGNER_SIZE)?
+}
+
+priv fn prov_cert_der(ctx: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if (g_read_u32(ctx, 0u64)? & 0xFFFFu32) != 1u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let sz = g_read_u32(ctx, 16u64)?.to_u64()
+    if sz == 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let enc = g_read_u64(ctx, 8u64)?
+    let der = g_read_bytes(enc, sz, MAX_CERT_DER_BYTES)?
+    let .Some((elem, rest)) = parse_der_item(der.view_of()) else { fail wt_err(ERROR_INVALID_DATA) }
+    if rest != der.len() || parse_x509_cert(der.view_of(), elem).is_none() {
+        fail wt_err(ERROR_INVALID_DATA)
+    }
+    move der
+}
+
+priv fn prov_init_special(data: u64, action: [u8; 16]) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_INIT) else { return S_FALSE }
+    let res = try {
+        prov_previous_errors(data, STEP_FINAL_INIT)?
+        let req = g_read_u64(data, PD_OFF_ACTION_ID)?
+        if req != 0u64 && !guid_eq(g_read_guid(req, 0u64)?, action) {
+            fail wt_err(TRUST_E_ACTION_UNKNOWN_U32)
+        }
+        let wtd = prov_wintrust(data)?
+        if g_read_u64(wtd, 8u64)? != 0u64 { fail wt_err(TRUST_E_PROVIDER_UNKNOWN_U32) }
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => prov_record_stage_err(slots, STEP_FINAL_INIT, e.code)
+    }
+}
+
+priv fn op_softpub_cleanup(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        prov_check_data(a.rcx)?
+        prov_storage_cleanup(mut state, a.rcx)?
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            set_last_error(e.code)
+            S_FALSE
+        }
+    }
+}
+
+priv fn op_softpub_dump_structure(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        prov_check_data(a.rcx)?
+        let _ = g_read_u32(a.rcx, PD_OFF_CS_SIGNERS)?
+        let _ = g_read_u32(a.rcx, PD_OFF_CH_STORES)?
+        let _ = g_read_u32(a.rcx, PD_OFF_FINAL_ERROR)?
+    }
+    if res.is_ok() { S_OK } else { S_FALSE }
+}
+
+priv fn op_open_personal_trust_db_dialog(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let dlg = heap_alloc_zero(mut state, 40u64)
+    if dlg == 0u64 { return WIN32_FALSE }
+    wr_u32(dlg + 0u64, 40u32)
+    wr_u64(dlg + 8u64, a.rcx)
+    wr_u32(dlg + 16u64, 4u32)
+    let rc = WintrustExtHost.cryptui_dlg_cert_mgr(dlg)
+    heap_free_ptr(mut state, dlg)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Tracked provider storage (`provider/storage.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn prov_allocate(
+    mut state: WintrustExtState,
+    owner: u64,
+    kind: ProvAllocKind,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { WtErr } {
+    if len > 64u64 * 1024u64 * 1024u64 { fail wt_err(ERROR_OUTOFMEMORY) }
+    let va = heap_alloc_zero(mut state, len)
+    if va == 0u64 { fail wt_err(ERROR_OUTOFMEMORY) }
+    state.prov_memory.insert(va, ProvBlock { owner, kind, len, retained: [] })
+    va
+}
+
+priv fn prov_owned(state: WintrustExtState, owner: u64, addr: u64, kind: ProvAllocKind, len: u64) -> bool {
+    match state.prov_memory.get_view(addr) {
+        .Some(b) => b.owner == owner && b.kind == kind && b.len >= len
+        .None => false
+    }
+}
+
+priv fn prov_attach(
+    mut state: WintrustExtState,
+    owner: u64,
+    addr: u64,
+    move item: ProvRef,
+) needs { WintrustExtHost } fails { WtErr } {
+    if state.prov_memory.remove(addr) is .Some(blk) {
+        if blk.owner == owner {
+            blk.retained.push(move item)
+            state.prov_memory.insert(addr, move blk)
+            return
+        }
+        state.prov_memory.insert(addr, move blk)
+    }
+    release_prov_ref(item)
+    fail wt_err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn prov_discard(mut state: WintrustExtState, addr: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.prov_memory.remove(addr) is .Some(blk) {
+        release_prov_refs(move blk.retained)
+        heap_free_ptr(mut state, addr)
+    }
+}
+
+priv fn prov_replace(
+    mut state: WintrustExtState,
+    owner: u64,
+    base: u64,
+    count_off: u64,
+    ptr_off: u64,
+    kind: ProvAllocKind,
+    stride: u64,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let count = g_read_u32(base, count_off)?.to_u64()
+    let old = g_read_u64(base, ptr_off)?
+    if (old == 0u64 && count != 0u64) || (old != 0u64 && !prov_owned(state, owner, old, kind, count * stride)) {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    g_span(base, ptr_off + 8u64, true)?
+    let new_va = prov_allocate(mut state, owner, kind, bytes.len())?
+    let wres = try {
+        g_write_bytes(new_va, 0u64, bytes)?
+        g_put_u64(base, ptr_off, new_va)?
+        g_put_u32(base, count_off, (bytes.len() / stride).to_u32())?
+    }
+    if wres is .Err(e) {
+        let _ = (try g_put_u64(base, ptr_off, old)).is_ok()
+        prov_discard(mut state, new_va)
+        fail e
+    }
+    if old != 0u64 {
+        if state.prov_memory.remove(old) is .Some(prior) {
+            if state.prov_memory.remove(new_va) is .Some(next) {
+                next.retained = move prior.retained
+                state.prov_memory.insert(new_va, move next)
+            }
+            heap_free_ptr(mut state, old)
+        }
+    }
+    new_va
+}
+
+priv fn prov_append(
+    mut state: WintrustExtState,
+    data: u64,
+    base: u64,
+    ptr_off: u64,
+    kind: ProvAllocKind,
+    limit: u64,
+    value: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let count_off = ptr_off - (if kind is .Certificates { 4u64 } else { 8u64 })
+    let count = g_read_u32(base, count_off)?.to_u64()
+    let prev = g_read_u64(base, ptr_off)?
+    let stride = value.len()
+    if count >= limit || (count > 0u64 && !prov_owned(state, data, prev, kind, count * stride)) {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let existing = g_read_bytes(prev, count * stride, limit * stride)?
+    let buf = std.bytes.Bytes.with_capacity(existing.len() + stride)
+    buf.push_bytes(existing.view_of())
+    buf.push_bytes(value)
+    prov_replace(mut state, data, base, count_off, ptr_off, kind, stride, buf.view_of())?
+}
+
+priv fn prov_add_store(
+    mut state: WintrustExtState,
+    data: u64,
+    store: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    if !WintrustExtHost.cert_store_is_valid(store) { fail wt_err(ERROR_INVALID_HANDLE) }
+    let hb = std.bytes.Bytes.with_capacity(8u64)
+    hb.push_u64_le(store)
+    let arr = prov_append(mut state, data, data, PD_OFF_STORES, .Stores, MAX_CMS_CERTS, hb.view_of())?
+    let dup = WintrustExtHost.cert_duplicate_store(store)
+    prov_attach(mut state, data, arr, .Store(dup))?
+}
+
+priv fn prov_add_signer(
+    mut state: WintrustExtState,
+    data: u64,
+    index: u32,
+    entry_va: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    let count = g_read_u32(data, PD_OFF_CS_SIGNERS)?
+    if index > count { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let cb = g_read_u32(entry_va, 0u64)?.to_u64()
+    if cb > SIGNER_SIZE || (cb != 0u64 && cb < 4u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let raw = g_read_bytes(entry_va, cb, SIGNER_SIZE)?
+    let rec = Vec.zeroed_u8(SIGNER_SIZE)
+    store_slice(mut rec, 0u64, raw.view_of())
+    for i in 12u64..24u64 { if rec[i] != 0u8 { fail wt_err(ERROR_NOT_SUPPORTED) } }
+    for i in 44u64..SIGNER_SIZE { if rec[i] != 0u8 { fail wt_err(ERROR_NOT_SUPPORTED) } }
+    let _ = prov_append(mut state, data, data, PD_OFF_SIGNERS, .Signers, MAX_CMS_SIGNERS, rec.view_of())?
+}
+
+priv fn prov_add_signer_bytes(
+    mut state: WintrustExtState,
+    data: u64,
+    rec: [u8],
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    let _ = prov_append(mut state, data, data, PD_OFF_SIGNERS, .Signers, MAX_CMS_SIGNERS, rec)?
+}
+
+priv fn prov_add_cert(
+    mut state: WintrustExtState,
+    data: u64,
+    index: u32,
+    ctx: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    let current = prov_signer(data, index.to_u64())?
+    let signers_va = g_read_u64(data, PD_OFF_SIGNERS)?
+    if !prov_owned(state, data, signers_va, .Signers, (index.to_u64() + 1u64) * SIGNER_SIZE)
+        || g_read_u64(current, SG_OFF_CHAIN)? != 0u64
+    {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let der = prov_cert_der(ctx)?
+    let digest = host_hash_or(HASH_ALG_SHA256, der.view_of(), ERROR_NOT_SUPPORTED)?
+    let rec = Vec.zeroed_u8(CERT_PROV_SIZE)
+    store_u32_le(mut rec, 0u64, CERT_PROV_SIZE.to_u32())
+    store_u64_le(mut rec, 8u64, ctx)
+    let arr = prov_append(mut state, data, current, SG_OFF_CERTS, .Certificates, MAX_CMS_CERTS, rec.view_of())?
+    let dup = WintrustExtHost.cert_duplicate_context(ctx)
+    prov_attach(mut state, data, arr, .Certificate { ctx: dup, digest: move digest })?
+}
+
+priv fn prov_add_private(
+    mut state: WintrustExtState,
+    data: u64,
+    input_va: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    if g_read_u32(input_va, 0u64)?.to_u64() != PRIV_DATA_SIZE { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let entry = g_read_bytes(input_va, PRIV_DATA_SIZE, PRIV_DATA_SIZE)?
+    let count = g_read_u32(data, PD_OFF_CS_PRIVATE)?.to_u64()
+    let entries = g_read_u64(data, PD_OFF_PRIVATE)?
+    if count > MAX_CMS_CERTS || (count != 0u64 && !prov_owned(state, data, entries, .Private, count * PRIV_DATA_SIZE)) {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..count {
+        let existing = g_read_bytes(g_add(entries, i * PRIV_DATA_SIZE + 4u64)?, 16u64, 16u64)?
+        if slice_eq(existing.view_of(), entry.view_of()[4u64..20u64]) {
+            g_write_bytes(entries, i * PRIV_DATA_SIZE, entry.view_of())?
+            return
+        }
+    }
+    let _ = prov_append(mut state, data, data, PD_OFF_PRIVATE, .Private, MAX_CMS_CERTS, entry.view_of())?
+}
+
+priv fn prov_storage_cleanup(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    g_span(data, PROVIDER_SIZE, true)?
+    let st_arr = g_read_u64(data, PD_OFF_STORES)?
+    let sg_arr = g_read_u64(data, PD_OFF_SIGNERS)?
+    let pr_arr = g_read_u64(data, PD_OFF_PRIVATE)?
+    if (st_arr != 0u64 && !prov_owned(state, data, st_arr, .Stores, 0u64))
+        || (st_arr == 0u64 && g_read_u32(data, PD_OFF_CH_STORES)? != 0u32)
+        || (sg_arr != 0u64 && !prov_owned(state, data, sg_arr, .Signers, 0u64))
+        || (sg_arr == 0u64 && g_read_u32(data, PD_OFF_CS_SIGNERS)? != 0u32)
+        || (pr_arr != 0u64 && !prov_owned(state, data, pr_arr, .Private, 0u64))
+        || (pr_arr == 0u64 && g_read_u32(data, PD_OFF_CS_PRIVATE)? != 0u32)
+        || g_read_u32(data, PD_OFF_OPENED_FILE)? != 0u32
+    {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let extended = g_read_u32(data, 0u64)?.to_u64() >= PROVIDER_SIZE + 8u64
+    if extended && g_read_u64(data, PROVIDER_SIZE)? != 0u64 {
+        let sstate = g_read_u64(data, PROVIDER_SIZE)?
+        if !prov_owned(state, data, sstate, .Signature, 0u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
+        g_span(data, PROVIDER_SIZE + 8u64, true)?
+    }
+    prov_msg_remove(mut state, data)?
+    g_put_u64(data, PD_OFF_STORES, 0u64)?
+    g_put_u32(data, PD_OFF_CH_STORES, 0u32)?
+    g_put_u64(data, PD_OFF_SIGNERS, 0u64)?
+    g_put_u32(data, PD_OFF_CS_SIGNERS, 0u32)?
+    g_put_u64(data, PD_OFF_PRIVATE, 0u64)?
+    g_put_u32(data, PD_OFF_CS_PRIVATE, 0u32)?
+    if extended { g_put_u64(data, PROVIDER_SIZE, 0u64)? }
+    let keys = copy_u64_keys(state.prov_memory.keys_view())
+    for i in 0u64..keys.len() {
+        let is_mine = match state.prov_memory.get_view(keys[i]) {
+            .Some(b) => b.owner == data
+            .None => false
+        }
+        if is_mine { prov_discard(mut state, keys[i]) }
+    }
+}
+
+priv fn prov_find_binding(state: WintrustExtState, owner: u64, certs: u64, chain: u64) -> Option<ChainBinding> {
+    let blk = state.prov_memory.get_view(certs)?
+    if blk.owner != owner || !(blk.kind is .Certificates) { return .None }
+    for i in 0u64..blk.retained.len() {
+        if blk.retained[i] is .Chain { chain: ch, binding: b } {
+            if ch == chain { return .Some(clone_chain_binding(b)) }
+        }
+    }
+    .None
+}
+
+priv fn prov_check_leaf(state: WintrustExtState, owner: u64, certs: u64, leaf: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let digest: Vec<u8> = match state.prov_memory.get_view(certs) {
+        .Some(blk) => {
+            if blk.owner != owner || !(blk.kind is .Certificates) { fail wt_err(ERROR_INVALID_PARAMETER) }
+            if blk.retained.is_empty() { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+            match blk.retained[0] {
+                .Certificate { ctx, digest: d } => {
+                    if ctx != leaf { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+                    clone_bytes(d.view_of())
+                }
+                _ => fail wt_err(TRUST_E_BAD_DIGEST_U32)
+            }
+        }
+        .None => fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let sz = g_read_u32(leaf, 16u64)?.to_u64()
+    let enc = g_read_u64(leaf, 8u64)?
+    if sz > MAX_CERT_DER_BYTES || !can_read(leaf, CERT_CONTEXT_SIZE) || !can_read(enc, sz) {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let der = prov_cert_der(leaf)?
+    if !host_hash_eq(HASH_ALG_SHA256, der.view_of(), digest.view_of()) {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+}
+
+priv fn prov_store_list(state: WintrustExtState, owner: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let count = g_read_u32(owner, PD_OFF_CH_STORES)?.to_u64()
+    let arr = g_read_u64(owner, PD_OFF_STORES)?
+    if count == 0u64 && arr == 0u64 { return [] }
+    if count > MAX_CMS_CERTS { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let handles: Vec<u64> = []
+    match state.prov_memory.get_view(arr) {
+        .Some(blk) => {
+            if blk.owner != owner || !(blk.kind is .Stores) || blk.len != count * 8u64 {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            for i in 0u64..blk.retained.len() {
+                match blk.retained[i] {
+                    .Store(h) => handles.push(h)
+                    _ => fail wt_err(ERROR_INVALID_PARAMETER)
+                }
+            }
+        }
+        .None => fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    if handles.len() != count { fail wt_err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..count {
+        if g_read_u64(arr, i * 8u64)? != handles[i] { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    }
+    move handles
+}
+
+priv fn dispatch_util_callback(
+    mut state: WintrustExtState,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match slot {
+        0u64 => {
+            match try prov_allocate(mut state, 0u64, .Buffer, low_u32(a.rcx).to_u64()) {
+                .Ok(va) => .Some(va)
+                .Err(e) => {
+                    set_last_error(e.code)
+                    .Some(0u64)
+                }
+            }
+        }
+        1u64 => {
+            if a.rcx != 0u64 {
+                if state.prov_memory.remove(a.rcx) is .Some(_) {
+                    heap_free_ptr(mut state, a.rcx)
+                } else {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                }
+            }
+            .Some(0u64)
+        }
+        2u64 => .Some(bool_to_rax(match try prov_add_store(mut state, a.rcx, a.rdx) {
+            .Ok(_) => WIN32_TRUE
+            .Err(e) => fail_bool(e.code)
+        }))
+        3u64 => {
+            if low_u32(a.rdx) != 0u32 { return .Some(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
+            .Some(bool_to_rax(match try prov_add_signer(mut state, a.rcx, low_u32(a.r8), a.r9) {
+                .Ok(_) => WIN32_TRUE
+                .Err(e) => fail_bool(e.code)
+            }))
+        }
+        4u64 => {
+            if low_u32(a.r8) != 0u32 { return .Some(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))) }
+            .Some(bool_to_rax(match try prov_add_cert(mut state, a.rcx, low_u32(a.rdx), a.stack(0u64)) {
+                .Ok(_) => WIN32_TRUE
+                .Err(e) => fail_bool(e.code)
+            }))
+        }
+        5u64 => .Some(bool_to_rax(match try prov_add_private(mut state, a.rcx, a.rdx) {
+            .Ok(_) => WIN32_TRUE
+            .Err(e) => fail_bool(e.code)
+        }))
+        _ => .None
+    }
+}

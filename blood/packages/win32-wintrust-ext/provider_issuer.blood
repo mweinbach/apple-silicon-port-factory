@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/provider/issuer.rs and issuer/lookup.rs.
+// Authority key ID handling and declarations derived from Wine 12.0-rc2
+// dlls/wintrust/wintrust_main.c and include/wincrypt.h.
+// Copyright 2001 Rein Klazes, 2007 Juan Lang, and the Wine project authors.
+
+/// Certificate self-issuer / self-signed checks, `FindCertsByIssuer`, and
+/// `WTHelperCertFindIssuerCertificate` (signed DER inspection, strict UTC
+/// validity bounds, issuer+serial AKI matching, and signature verification).
+namespace win32_wintrust_ext
+
+priv const ISSUER_MAX_NAME: u64 = 64u64 * 1024u64
+priv const ISSUER_CERT_CONFIDENCE_HIGHEST: u32 = 0x1111_1000u32
+priv const CERT_KEY_PROV_INFO_PROP_ID: u32 = 2u32
+priv const CERT_STORE_CU_RO_FLAGS: u32 = 0x0001_8000u32
+priv const OID_EKU_PREFIX_7: [u8; 7] = [0x2Bu8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8]
+priv const OID_AKI_V1_BYTES: [u8; 3] = [0x55u8, 0x1Du8, 1u8]
+priv const OID_SKI_BYTES: [u8; 3] = [0x55u8, 0x1Du8, 14u8]
+priv const OID_AKI_V2_BYTES: [u8; 3] = [0x55u8, 0x1Du8, 35u8]
+
+priv fn issuer_read_blob(
+    record: u64,
+    offset: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let cb = g_read_u32(record, offset)?.to_u64()
+    let pb = g_read_u64(record, offset + 8u64)?
+    g_read_bytes(pb, cb, ISSUER_MAX_NAME)?
+}
+
+priv fn issuer_sequence_bounds(buf: [u8]) -> (u64, u64) fails { WtErr } {
+    let .Some((seq, rest)) = parse_der_item(buf) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if seq.tag_byte != 0x30u8 || rest != buf.len() {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    (seq.val_start, seq.val_end)
+}
+
+/// Self-issuer metadata test on `CERT_INFO` (not a signature check).
+priv fn issuer_is_self_issuer(
+    info: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let issuer = issuer_read_blob(info, 0x30u64)?
+    let subject = issuer_read_blob(info, 0x50u64)?
+    if issuer.is_empty() || !slice_eq(issuer.view_of(), subject.view_of()) {
+        return false
+    }
+    let (iss_vs, iss_ve) = issuer_sequence_bounds(issuer.view_of())?
+    let count = g_read_u32(info, 0xC0u64)?.to_u64()
+    if count > 256u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let extensions = g_read_u64(info, 0xC8u64)?
+    let has_auth = false
+    let auth_v2 = false
+    let auth_val: Vec<u8> = []
+    let has_key = false
+    let key_val: Vec<u8> = []
+    for i in 0u64..count {
+        let ext = g_add(extensions, 32u64 * i)?
+        let oid_ptr = g_read_u64(ext, 0u64)?
+        let oid = g_ascii(oid_ptr, 128u64)?
+        if oid == "2.5.29.35" || oid == "2.5.29.1" {
+            if has_auth { fail wt_err(ERROR_INVALID_PARAMETER) }
+            has_auth = true
+            auth_v2 = oid == "2.5.29.35"
+            auth_val = issuer_read_blob(ext, 16u64)?
+        } else if oid == "2.5.29.14" {
+            let value = issuer_read_blob(ext, 16u64)?
+            let .Some((id_it, tail)) = parse_der_item(value.view_of()) else {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            if id_it.tag_byte != 4u8 || tail != value.len() || has_key {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            has_key = true
+            key_val = clone_bytes(value.view_of()[id_it.val_start..id_it.val_end])
+        }
+    }
+    if !has_auth { return true }
+    let ab = auth_val.view_of()
+    let (avs, ave) = issuer_sequence_bounds(ab)?
+    let .Some(fields) = der_children_bounded(ab, avs, ave, 3u64) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let has_id = false
+    let id_s = 0u64
+    let id_e = 0u64
+    let has_name = false
+    let name_s = 0u64
+    let name_e = 0u64
+    let has_serial = false
+    let ser_s = 0u64
+    let ser_e = 0u64
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f.tag_byte == 0x80u8 && !has_id {
+            has_id = true
+            id_s = f.val_start
+            id_e = f.val_end
+        } else if f.tag_byte == 0xA1u8 && !has_name && auth_v2 {
+            let .Some(names) = der_children_bounded(ab, f.val_start, f.val_end, 128u64) else {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            let found_dir = for j in 0u64..names.len() {
+                if names[j].tag_byte == 0xA4u8 {
+                    name_s = names[j].val_start
+                    name_e = names[j].val_end
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_dir { fail wt_err(ERROR_INVALID_PARAMETER) }
+            has_name = true
+        } else if f.tag_byte == 0xA1u8 && !has_name {
+            has_name = true
+            name_s = f.val_start
+            name_e = f.val_end
+        } else if f.tag_byte == 0x82u8 && !has_serial {
+            has_serial = true
+            ser_s = f.val_start
+            ser_e = f.val_end
+        } else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if has_name && has_serial {
+        let little_raw = issuer_read_blob(info, 0x08u64)?
+        let big = reverse_bytes(little_raw.view_of())
+        let der_serial = ab[ser_s..ser_e]
+        if big.is_empty() || der_serial.is_empty() { return false }
+        let t1 = strip_der_int_sign(big.view_of())
+        let t2 = strip_der_int_sign(der_serial)
+        if !slice_eq(t1.view_of(), t2.view_of()) { return false }
+        let sub_slice = ab[name_s..name_e]
+        if auth_v2 {
+            return slice_eq(issuer.view_of(), sub_slice)
+        }
+        return slice_eq(issuer.view_of()[iss_vs..iss_ve], sub_slice)
+    }
+    if has_name || has_serial { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if !has_id || id_e <= id_s { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let id_slice = ab[id_s..id_e]
+    if has_key {
+        return slice_eq(key_val.view_of(), id_slice)
+    }
+    let pub_key = issuer_read_blob(info, 0x78u64)?
+    if pub_key.is_empty() { return false }
+    host_hash_eq(HASH_ALG_SHA1, pub_key.view_of(), id_slice)
+}
+
+priv fn op_wt_helper_cert_is_self_signed(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let encoding = low_u32(a.rcx)
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    match try issuer_is_self_issuer(a.rdx) {
+        .Ok(v) => if v { WIN32_TRUE } else { WIN32_FALSE }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_trust_is_certificate_self_signed(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let ctx = a.rcx
+    let res = try {
+        let der = prov_cert_der(ctx)?
+        let .Some((elem, _)) = parse_der_item(der.view_of()) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(parsed) = parse_x509_cert(der.view_of(), elem) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let info = g_read_u64(ctx, 0x18u64)?
+        if !slice_eq(parsed.subject_raw.view_of(), parsed.issuer_raw.view_of()) {
+            false
+        } else if !issuer_is_self_issuer(info)? {
+            false
+        } else {
+            let info_issuer = issuer_read_blob(info, 0x30u64)?
+            if !slice_eq(info_issuer.view_of(), parsed.issuer_raw.view_of()) {
+                false
+            } else {
+                WintrustExtHost.verify_cert_signed_by_der(der.view_of(), der.view_of()) ?? false
+            }
+        }
+    }
+    match res {
+        .Ok(v) => if v { WIN32_TRUE } else { WIN32_FALSE }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FindCertsByIssuer (public certificates + CRYPT_KEY_PROV_INFO locators only)
+// ---------------------------------------------------------------------------
+
+priv struct IssuerMatch {
+    pub der: Vec<u8>
+    pub locator: Vec<u8>
+    pub locator_base: u64
+}
+
+priv fn issuer_direct_match(
+    mut state: WintrustExtState,
+    ctx: u64,
+    issuer: [u8],
+    purpose: [u8],
+    key_spec: u32,
+) -> Option<IssuerMatch> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let der = prov_cert_der(ctx)?
+    let .Some((elem, _)) = parse_der_item(der.view_of()) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cert) = parse_x509_cert(der.view_of(), elem) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    if !slice_eq(cert.issuer_raw.view_of(), issuer) {
+        return .None
+    }
+    if extract_cert_eku_oids(der.view_of()) is .Some(oids) {
+        let matched = for i in 0u64..oids.len() {
+            if slice_eq(oids[i].view_of(), purpose) { break true }
+        } else {
+            false
+        }
+        if !matched { return .None }
+    }
+    let probe = WintrustExtHost.cert_get_property(ctx, CERT_KEY_PROV_INFO_PROP_ID, 0u64, 0u32)
+    if !probe.ok { return .None }
+    let sz = probe.val.to_u64()
+    if sz < 48u64 || sz > 131_072u64 {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let tmp = heap_alloc_zero(mut state, sz)
+    if tmp == 0u64 { fail wt_err(ERROR_OUTOFMEMORY) }
+    let got = WintrustExtHost.cert_get_property(ctx, CERT_KEY_PROV_INFO_PROP_ID, tmp, probe.val)
+    if !got.ok {
+        heap_free_ptr(mut state, tmp)
+        fail wt_err(ERROR_INVALID_DATA)
+    }
+    let locator = read_bytes_vec(tmp, sz)
+    heap_free_ptr(mut state, tmp)
+    let lb = locator.view_of()
+    if load_u32_le(lb, 40u64) != key_spec {
+        return .None
+    }
+    if load_u32_le(lb, 24u64) != 0u32 || load_u64_le(lb, 32u64) != 0u64 {
+        fail wt_err(ERROR_NOT_SUPPORTED)
+    }
+    .Some(IssuerMatch { der: move der, locator: move locator, locator_base: tmp })
+}
+
+priv fn align_up_8(n: u64) -> u64 {
+    (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+}
+
+priv fn issuer_pack_matches(matches: [IssuerMatch], base: u64) -> Vec<u8> fails { WtErr } {
+    let hdr_len = matches.len() * 64u64
+    let bytes = Vec.zeroed_u8(hdr_len)
+    for i in 0u64..matches.len() {
+        let at = i * 64u64
+        store_u32_le(mut bytes, at, 1u32)
+        let blob_off = bytes.len()
+        let .Some(blob_va) = checked_add64(base, blob_off) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        store_u64_le(mut bytes, at + 8u64, blob_va)
+        let .Some(der_off) = checked_add64(blob_off, 16u64) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(der_va) = checked_add64(base, der_off) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let der_len = matches[i].der.len()
+        let blob_hdr = Vec.zeroed_u8(16u64)
+        store_u32_le(mut blob_hdr, 0u64, der_len.to_u32())
+        store_u64_le(mut blob_hdr, 8u64, der_va)
+        push_all(mut bytes, blob_hdr.view_of())
+        push_all(mut bytes, matches[i].der.view_of())
+        let pad1 = align_up_8(bytes.len()) - bytes.len()
+        for _ in 0u64..pad1 { bytes.push(0u8) }
+        let strings_off = bytes.len()
+        let loc = matches[i].locator.view_of()
+        let loc_base = matches[i].locator_base
+        store_slice(mut bytes, at + 32u64, loc[16u64..28u64])
+        store_slice(mut bytes, at + 56u64, loc[40u64..44u64])
+        for f_idx in 0u64..2u64 {
+            let field = f_idx * 8u64
+            let address = load_u64_le(loc, field)
+            if address == 0u64 { continue }
+            if address < loc_base { fail wt_err(ERROR_INVALID_PARAMETER) }
+            let delta = address - loc_base
+            if delta < 48u64 || delta >= loc.len() {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            let .Some(rel) = checked_add64(strings_off, delta - 48u64) else {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            let .Some(dst_va) = checked_add64(base, rel) else {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            store_u64_le(mut bytes, at + 16u64 + field, dst_va)
+        }
+        push_all(mut bytes, loc[48u64..loc.len()])
+        let pad2 = align_up_8(bytes.len()) - bytes.len()
+        for _ in 0u64..pad2 { bytes.push(0u8) }
+    }
+    move bytes
+}
+
+priv fn op_find_certs_by_issuer(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let chains = a.rcx
+    let bytes_va = a.rdx
+    let count_va = a.r8
+    let issuer_va = a.r9
+    let issuer_size = low_u32(Win64Args.stack(a, 0u64)).to_u64()
+    let purpose_va = Win64Args.stack(a, 1u64)
+    let key_spec = low_u32(Win64Args.stack(a, 2u64))
+    let res = try {
+        g_span(bytes_va, 4u64, true)?
+        g_span(count_va, 4u64, true)?
+        if abs_diff64(bytes_va, count_va) < 4u64 || (key_spec != 1u32 && key_spec != 2u32) {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let issuer = g_read_bytes(issuer_va, issuer_size, ISSUER_MAX_NAME)?
+        let _ = issuer_sequence_bounds(issuer.view_of())?
+        let purpose_str = g_wide(purpose_va)?
+        let usage_last: u8 = if purpose_str == "ClientAuth" {
+            2u8
+        } else if purpose_str == "CodeSigning" {
+            3u8
+        } else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let usage: [u8; 8] = [
+            OID_EKU_PREFIX_7[0], OID_EKU_PREFIX_7[1], OID_EKU_PREFIX_7[2],
+            OID_EKU_PREFIX_7[3], OID_EKU_PREFIX_7[4], OID_EKU_PREFIX_7[5],
+            OID_EKU_PREFIX_7[6], usage_last,
+        ]
+        let store = WintrustExtHost.cert_open_store_system(0u64, CERT_STORE_CU_RO_FLAGS, "MY")
+        if store == 0u64 { fail wt_err(ERROR_NOT_SUPPORTED) }
+        let matches: Vec<IssuerMatch> = []
+        let current = 0u64
+        let failure: Option<u32> = .None
+        while true {
+            current = WintrustExtHost.cert_enum_in_store(store, current)
+            if current == 0u64 { break }
+            match try issuer_direct_match(mut state, current, issuer.view_of(), usage, key_spec) {
+                .Ok(.Some(item)) => {
+                    if matches.len() < MAX_CMS_CERTS {
+                        matches.push(move item)
+                    } else {
+                        failure = .Some(ERROR_OUTOFMEMORY)
+                        break
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(e) => {
+                    failure = .Some(e.code)
+                    break
+                }
+            }
+        }
+        if current != 0u64 {
+            WintrustExtHost.cert_free_context(current)
+        }
+        WintrustExtHost.cert_close_store(store)
+        if failure is .Some(err_code) { fail wt_err(err_code) }
+        if matches.is_empty() { fail wt_err(CRYPT_E_NOT_FOUND) }
+        let packed = issuer_pack_matches(matches.view_of(), chains)?
+        if chains != 0u64 && g_read_u32(bytes_va, 0u64)?.to_u64() < packed.len() {
+            g_put_u32(bytes_va, 0u64, packed.len().to_u32())?
+            fail wt_err(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if chains != 0u64 {
+            g_write_bytes(chains, 0u64, packed.view_of())?
+        }
+        g_put_u32(bytes_va, 0u64, packed.len().to_u32())?
+        g_put_u32(count_va, 0u64, matches.len().to_u32())?
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            if e.code == ERROR_INVALID_PARAMETER { return u32_to_i32(E_INVALIDARG_U32) }
+            if e.code == ERROR_INSUFFICIENT_BUFFER { return u32_to_i32(0x8007_007Au32) }
+            u32_to_i32(E_FAIL_U32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WTHelperCertFindIssuerCertificate (`provider/issuer/lookup.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct LookupAuthority {
+    pub has_key: bool
+    pub key: Vec<u8>
+    pub issuer: Vec<u8>
+    pub serial: Vec<u8>
+}
+
+priv struct LookupIdentity {
+    pub raw_der: Vec<u8>
+    pub issuer_raw: Vec<u8>
+    pub subject_raw: Vec<u8>
+    pub serial_val: Vec<u8>
+    pub spki_key_bytes: Vec<u8>
+    pub not_before: u64
+    pub not_after: u64
+    pub has_authority: bool
+    pub authority: LookupAuthority
+    pub has_subject_key: bool
+    pub subject_key: Vec<u8>
+}
+
+priv fn empty_lookup_authority() -> LookupAuthority {
+    LookupAuthority { has_key: false, key: [], issuer: [], serial: [] }
+}
+
+priv fn lookup_parse_authority(bytes: [u8], v2: bool) -> Option<LookupAuthority> fails { WtErr } {
+    let (vs, ve) = issuer_sequence_bounds(bytes)?
+    let fields = dc_new(vs, ve)
+    let key_opt = dc_optional(mut fields, bytes, 0x80u8)?
+    let name_opt = dc_optional(mut fields, bytes, 0xA1u8)?
+    let serial_opt = dc_optional(mut fields, bytes, 0x82u8)?
+    dc_finish(fields)?
+    let has_key = false
+    let key_vec: Vec<u8> = []
+    if key_opt is .Some(k) {
+        if k.val_end <= k.val_start { fail wt_err(ERROR_INVALID_PARAMETER) }
+        has_key = true
+        key_vec = clone_bytes(bytes[k.val_start..k.val_end])
+    }
+    let name_it = match name_opt {
+        .Some(n) => {
+            if serial_opt.is_none() { fail wt_err(ERROR_INVALID_PARAMETER) }
+            n
+        }
+        .None => {
+            if serial_opt.is_some() || !has_key { fail wt_err(ERROR_INVALID_PARAMETER) }
+            return .None
+        }
+    }
+    let .Some(ser_it) = serial_opt else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let ser_slice = bytes[ser_it.val_start..ser_it.val_end]
+    if ser_slice.is_empty() || (ser_slice[0] & 0x80u8) != 0u8 {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let iss_s = name_it.val_start
+    let iss_e = name_it.val_end
+    if v2 {
+        let .Some(entries) = der_children_bounded(bytes, iss_s, iss_e, 128u64) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let dir_count = 0u64
+        for i in 0u64..entries.len() {
+            if entries[i].tag_byte == 0xA4u8 {
+                if dir_count == 0u64 {
+                    iss_s = entries[i].val_start
+                    iss_e = entries[i].val_end
+                }
+                dir_count += 1u64
+            }
+        }
+        if dir_count != 1u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    }
+    let _ = issuer_sequence_bounds(bytes[iss_s..iss_e])?
+    .Some(LookupAuthority {
+        has_key
+        key: move key_vec
+        issuer: clone_bytes(bytes[iss_s..iss_e])
+        serial: clone_bytes(ser_slice)
+    })
+}
+
+priv fn lookup_parse_identity(der: [u8]) -> LookupIdentity fails { WtErr } {
+    let .Some((outer, rest)) = parse_der_item(der) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if rest != der.len() { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let .Some(cert) = parse_x509_cert(der, outer) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let .Some(fields) = der_children_bounded(der, outer.val_start, outer.val_end, 3u64) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    if fields.len() < 2u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let tbs_buf = cert.tbs_raw.view_of()
+    let (tvs, tve) = issuer_sequence_bounds(tbs_buf)?
+    let .Some(tbs) = der_children_bounded(tbs_buf, tvs, tve, 16u64) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let start = if tbs.len() > 0u64 && tbs[0].tag_byte == 0xA0u8 { 1u64 } else { 0u64 }
+    if tbs.len() <= start + 3u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let tbs_sig = tbs_buf[tbs[start + 1u64].raw_start..tbs[start + 1u64].raw_end]
+    let outer_sig = der[fields[1].raw_start..fields[1].raw_end]
+    if !slice_eq(tbs_sig, outer_sig)
+        || cert.serial_val.is_empty()
+        || (cert.serial_val[0] & 0x80u8) != 0u8
+    {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let val_raw = tbs_buf[tbs[start + 3u64].raw_start..tbs[start + 3u64].raw_end]
+    let (vvs, vve) = issuer_sequence_bounds(val_raw)?
+    let .Some(times) = der_children_bounded(val_raw, vvs, vve, 2u64) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    if times.len() != 2u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let .Some(nb) = parse_strict_asn1_utc_filetime(times[0].tag_byte, val_raw[times[0].val_start..times[0].val_end]) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(na) = parse_strict_asn1_utc_filetime(times[1].tag_byte, val_raw[times[1].val_start..times[1].val_end]) else {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    if nb != cert.not_before || na != cert.not_after || nb > na {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let has_authority = false
+    let authority = empty_lookup_authority()
+    let has_subject_key = false
+    let subject_key: Vec<u8> = []
+    let exp_count = 0u64
+    let exp_vs = 0u64
+    let exp_ve = 0u64
+    let ti = start + 6u64
+    while ti < tbs.len() {
+        if tbs[ti].tag_byte == 0xA3u8 {
+            if exp_count == 0u64 {
+                exp_vs = tbs[ti].val_start
+                exp_ve = tbs[ti].val_end
+            }
+            exp_count += 1u64
+        }
+        ti += 1u64
+    }
+    if exp_count > 1u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if exp_count == 1u64 {
+        let exp_slice = tbs_buf[exp_vs..exp_ve]
+        let (evs, eve) = issuer_sequence_bounds(exp_slice)?
+        let .Some(exts) = der_children_bounded(exp_slice, evs, eve, 256u64) else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let seen_auth = false
+        for i in 0u64..exts.len() {
+            let ex_raw = exp_slice[exts[i].raw_start..exts[i].raw_end]
+            let (xs, xe) = issuer_sequence_bounds(ex_raw)?
+            let ef = dc_new(xs, xe)
+            let oid_it = dc_tagged(mut ef, ex_raw, 6u8)?
+            let _ = dc_optional(mut ef, ex_raw, 1u8)?
+            let val_it = dc_tagged(mut ef, ex_raw, 4u8)?
+            dc_finish(ef)?
+            let oid = ex_raw[oid_it.val_start..oid_it.val_end]
+            let val = ex_raw[val_it.val_start..val_it.val_end]
+            if slice_eq(oid, OID_AKI_V1_BYTES) || slice_eq(oid, OID_AKI_V2_BYTES) {
+                if seen_auth { fail wt_err(ERROR_INVALID_PARAMETER) }
+                seen_auth = true
+                if lookup_parse_authority(val, oid[2] == 35u8)? is .Some(a) {
+                    has_authority = true
+                    authority = move a
+                }
+            } else if slice_eq(oid, OID_SKI_BYTES) {
+                let .Some((sk_it, tail)) = parse_der_item(val) else {
+                    fail wt_err(ERROR_INVALID_PARAMETER)
+                }
+                if sk_it.tag_byte != 4u8
+                    || sk_it.val_end <= sk_it.val_start
+                    || tail != val.len()
+                    || has_subject_key
+                {
+                    fail wt_err(ERROR_INVALID_PARAMETER)
+                }
+                has_subject_key = true
+                subject_key = clone_bytes(val[sk_it.val_start..sk_it.val_end])
+            }
+        }
+    }
+    LookupIdentity {
+        raw_der: clone_bytes(cert.raw_der.view_of())
+        issuer_raw: clone_bytes(cert.issuer_raw.view_of())
+        subject_raw: clone_bytes(cert.subject_raw.view_of())
+        serial_val: clone_bytes(cert.serial_val.view_of())
+        spki_key_bytes: clone_bytes(cert.spki_key_bytes.view_of())
+        not_before: cert.not_before
+        not_after: cert.not_after
+        has_authority
+        authority: move authority
+        has_subject_key
+        subject_key: move subject_key
+    }
+}
+
+priv fn lookup_candidate_matches(
+    child: LookupIdentity,
+    candidate: [u8],
+) needs { WintrustExtHost } fails { WtErr } {
+    let parent = match try lookup_parse_identity(candidate) {
+        .Ok(p) => move p
+        .Err(_) => fail wt_err(CRYPT_E_NOT_FOUND)
+    }
+    let s1 = strip_der_int_sign(parent.serial_val.view_of())
+    let s2 = strip_der_int_sign(child.authority.serial.view_of())
+    if !slice_eq(parent.subject_raw.view_of(), child.issuer_raw.view_of())
+        || !slice_eq(parent.issuer_raw.view_of(), child.authority.issuer.view_of())
+        || !slice_eq(s1.view_of(), s2.view_of())
+    {
+        fail wt_err(CRYPT_E_NOT_FOUND)
+    }
+    if child.authority.has_key {
+        let good = if parent.has_subject_key {
+            slice_eq(parent.subject_key.view_of(), child.authority.key.view_of())
+        } else {
+            !parent.spki_key_bytes.is_empty()
+                && host_hash_eq(HASH_ALG_SHA1, parent.spki_key_bytes.view_of(), child.authority.key.view_of())
+        }
+        if !good { fail wt_err(CRYPT_E_NOT_FOUND) }
+    }
+    if parent.not_before > child.not_before || parent.not_after < child.not_after {
+        fail wt_err(CERT_E_VALIDITYPERIODNESTING_U32)
+    }
+    let sig_ok = WintrustExtHost.verify_cert_signed_by_der(child.raw_der.view_of(), candidate) ?? false
+    if !sig_ok { fail wt_err(TRUST_E_CERT_SIGNATURE_U32) }
+}
+
+priv fn lookup_search_issuer(
+    subject: u64,
+    stores: u64,
+    count: u64,
+    time_ft: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let der = prov_cert_der(subject)?
+    let child = lookup_parse_identity(der.view_of())?
+    if time_ft < child.not_before || time_ft > child.not_after {
+        fail wt_err(CERT_E_EXPIRED_U32)
+    }
+    if !child.has_authority { fail wt_err(CRYPT_E_NOT_FOUND) }
+    let last_err = CRYPT_E_NOT_FOUND
+    let remaining = 4096u64
+    for i in 0u64..count {
+        let store = g_read_u64(stores, 8u64 * i)?
+        let candidate = 0u64
+        while true {
+            candidate = WintrustExtHost.cert_enum_in_store(store, candidate)
+            if candidate == 0u64 { break }
+            if remaining == 0u64 {
+                WintrustExtHost.cert_free_context(candidate)
+                fail wt_err(ERROR_NOT_SUPPORTED)
+            }
+            remaining -= 1u64
+            let .Ok(value) = try prov_cert_der(candidate) else { continue }
+            match try lookup_candidate_matches(child, value.view_of()) {
+                .Ok(_) => return candidate
+                .Err(e) => {
+                    if e.code != CRYPT_E_NOT_FOUND {
+                        last_err = e.code
+                    }
+                }
+            }
+        }
+    }
+    fail wt_err(last_err)
+}
+
+priv fn op_wt_helper_cert_find_issuer_certificate(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let ctx = a.rcx
+    let count = low_u32(a.rdx).to_u64()
+    let stores = a.r8
+    let time_va = a.r9
+    let encoding = low_u32(Win64Args.stack(a, 0u64))
+    let conf_va = Win64Args.stack(a, 1u64)
+    let err_va = Win64Args.stack(a, 2u64)
+    let time_res = try g_read_u64(time_va, 0u64)
+    let ok_args = count >= 1u64
+        && count <= 64u64
+        && (encoding == X509_ASN_ENCODING || encoding == ENCODING_BOTH)
+        && ctx != 0u64
+        && (try g_span(stores, count * 8u64, false)).is_ok()
+        && (try g_span(err_va, 4u64, true)).is_ok()
+        && (conf_va == 0u64 || (try g_span(conf_va, 4u64, true)).is_ok())
+    let .Ok(time_ft) = time_res else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !ok_args {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let found = try lookup_search_issuer(ctx, stores, count, time_ft)
+    let code = match found {
+        .Ok(_) => 0u32
+        .Err(e) => e.code
+    }
+    let conf_val = if found.is_ok() { ISSUER_CERT_CONFIDENCE_HIGHEST } else { 0u32 }
+    let write_err = (try g_put_u32(err_va, 0u64, code)).is_err()
+        || (conf_va != 0u64 && (try g_put_u32(conf_va, 0u64, conf_val)).is_err())
+    if write_err {
+        if found is .Ok(found_ctx) {
+            WintrustExtHost.cert_free_context(found_ctx)
+        }
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    set_last_error(code)
+    match found {
+        .Ok(found_ctx) => found_ctx
+        .Err(_) => 0u64
+    }
+}

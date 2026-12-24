@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/catalog/cdf.rs and
+// catalog/cdf/{enumerate.rs,hash.rs,parse.rs}.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{crypt.c,tests/crypt.c} and include/mscat.h.
+// Copyright 2000-2002 Stuart Caie, 2002 Patrik Stridvall, 2003 Greg Turner,
+// 2004 Francois Gouget, 2006 James Hawkins, 2007 Paul Vriens,
+// 2008 Hans Leidekker for CodeWeavers, 2008 Juan Lang. LGPL-2.1-or-later.
+
+/// MakeCat `.cdf` definition-file parsing, member hashing, enumeration, and
+/// `CryptCATCDF{Open,Close,EnumCatAttributes,EnumMembers,EnumMembersByCDFTag,
+/// EnumMembersByCDFTagEx,EnumAttributes,EnumAttributesWithCDFTag}`.
+namespace win32_wintrust_ext
+
+priv const CDF_AREA_MEMBER: u32 = 0x10000u32
+priv const CDF_AREA_ATTR: u32 = 0x20000u32
+priv const MAX_CDF_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_CDF_LINE: u64 = 32768u64
+
+priv struct CdfFault {
+    pub area: u32
+    pub local: u32
+    pub line: str
+    pub status: u32
+}
+
+priv fn cdf_fault_status(status: u32) -> CdfFault {
+    CdfFault { area: 0u32, local: 0u32, line: "", status }
+}
+
+priv fn cdf_fault(area: u32, local: u32, line: str, status: u32) -> CdfFault {
+    CdfFault { area, local, line: line.clone(), status }
+}
+
+priv fn cdf_report_fault(
+    mut state: WintrustExtState,
+    f: CdfFault,
+    cb: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if f.local != 0u32 && cb != 0u64 && (try check_callback(cb)).is_ok() {
+        let line_va = heap_alloc_wide_z(mut state, f.line)
+        if line_va != 0u64 {
+            let _ = WintrustExtHost.call_guest8(
+                cb, f.area.to_u64(), f.local.to_u64(), line_va, 0u64, 0u64, 0u64, 0u64, 0u64,
+            )
+            heap_free_ptr(mut state, line_va)
+        }
+    }
+    set_last_error(f.status)
+}
+
+priv struct CdfEntry {
+    pub key: str
+    pub value: str
+    pub line: str
+    pub begin: u32
+    pub end: u32
+    pub result_va: u64
+}
+
+priv struct CdfItem {
+    pub entry: CdfEntry
+    pub tag_va: u64
+    pub attributes: Vec<CdfEntry>
+}
+
+priv struct CdfDefinition {
+    pub directory: str
+    pub destination: str
+    pub version: u32
+    pub algorithm: u32
+    pub attributes: Vec<CdfEntry>
+    pub members: Vec<CdfItem>
+}
+
+priv struct CdfState {
+    pub public_va: u64
+    pub source_handle: u64
+    pub store_handle: u64
+    pub parent: str
+    pub length: u32
+    pub definition: CdfDefinition
+    pub allocs: Vec<u64>
+}
+
+priv struct CdfRawLine {
+    pub begin: u32
+    pub end: u32
+    pub text: str
+}
+
+priv fn cdf_parse_u32(text: str) -> Option<u32> {
+    if text.len() > 2u64 && (text.starts_with("0x") || text.starts_with("0X")) {
+        let acc = 0u64
+        for i in 2u64..text.len() {
+            let d = hex_nibble(text.byte(i))?
+            acc = (acc << 4u64) | d.to_u64()
+            if acc > 0xFFFF_FFFFu64 { return .None }
+        }
+        return .Some(acc.to_u32())
+    }
+    if text.is_empty() { return .None }
+    let acc = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn cdf_relative(parent: str, p: str) -> str needs { WintrustExtHost } fails { WtErr } {
+    if p.is_empty() { fail wt_err(ERROR_INVALID_NAME) }
+    let b0 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 || b0 == 126u8 { fail wt_err(ERROR_INVALID_NAME) }
+    if p.contains(":") {
+        catalog_guest_path(p)?
+    } else {
+        let joined: str = parent.clone()
+        joined.push("\\")
+        joined.push(p)
+        catalog_guest_path(joined)?
+    }
+}
+
+priv fn cdf_split_lines(bytes: [u8]) -> Vec<CdfRawLine> fails { WtErr } {
+    if bytes.len() > MAX_CDF_BYTES { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    let utf16 = bytes.len() >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8
+    let width = if utf16 { 2u64 } else { 1u64 }
+    let start: u64 = if utf16 {
+        2u64
+    } else if bytes.len() >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    if (bytes.len() % width) != 0u64 { fail wt_err(ERROR_INVALID_DATA) }
+    let out: Vec<CdfRawLine> = []
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() {
+            let u: u16 = if utf16 { load_u16_le(bytes, end) } else { bytes[end].to_u16() }
+            if u == 10u16 || u == 13u16 { break }
+            end += width
+        }
+        if (end - start) > MAX_CDF_LINE * width || out.len() > MAX_CTL_SUBJECTS * 4u64 {
+            fail wt_err(CRYPT_E_ASN1_LARGE)
+        }
+        let line = if utf16 {
+            match try win32_rt_base.utf16le_to_utf8(bytes[start..end]) {
+                .Ok(s) => move s
+                .Err(_) => fail wt_err(ERROR_INVALID_DATA)
+            }
+        } else {
+            match try std.text.from_utf8_slice(bytes[start..end]) {
+                .Ok(s) => s.clone()
+                .Err(_) => fail wt_err(ERROR_INVALID_DATA)
+            }
+        }
+        if str_contains_nul(line) { fail wt_err(ERROR_INVALID_DATA) }
+        if end < bytes.len() {
+            let u: u16 = if utf16 { load_u16_le(bytes, end) } else { bytes[end].to_u16() }
+            if u == 13u16 { end += width }
+        }
+        if end < bytes.len() {
+            let u: u16 = if utf16 { load_u16_le(bytes, end) } else { bytes[end].to_u16() }
+            if u == 10u16 { end += width }
+        }
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && trimmed.byte(0u64) != 59u8 { // ';'
+            out.push(CdfRawLine { begin: start.to_u32(), end: end.to_u32(), text: move line })
+        }
+        start = end
+    }
+    move out
+}
+
+priv fn cdf_attr_prefix(lower_key: str) -> Option<str> {
+    if lower_key.len() < 5u64 { return .None }
+    let i = lower_key.len() - 4u64
+    while true {
+        if lower_key.byte(i) == 97u8 && lower_key.byte(i + 1u64) == 116u8
+            && lower_key.byte(i + 2u64) == 116u8 && lower_key.byte(i + 3u64) == 114u8
+        {
+            let rest_start = i + 4u64
+            if rest_start < lower_key.len() {
+                let all_dig = for j in rest_start..lower_key.len() {
+                    let b = lower_key.byte(j)
+                    if b < 48u8 || b > 57u8 { break false }
+                } else {
+                    true
+                }
+                if all_dig { return .Some(lower_key[0u64..i].clone()) }
+            }
+            return .None
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn cdf_parse_definition(bytes: [u8], parent: str) -> CdfDefinition needs { WintrustExtHost } fails { CdfFault } {
+    let lines = match try cdf_split_lines(bytes) {
+        .Ok(ls) => move ls
+        .Err(e) => fail cdf_fault_status(e.code)
+    }
+    let header = false
+    let files = false
+    let keys_hdr: Set<str> = Set.new()
+    let keys_files: Set<str> = Set.new()
+    let name: str = ""
+    let directory = parent.clone()
+    let version = 1u32
+    let alg_opt: Option<u32> = .None
+    let attributes: Vec<CdfEntry> = []
+    let entries: Vec<CdfEntry> = []
+    for i in 0u64..lines.len() {
+        let begin = lines[i].begin
+        let end = lines[i].end
+        let line = lines[i].text.clone()
+        let text = line.trim()
+        if str_eq_ascii_ci(text, "[CatalogHeader]") {
+            if header { fail cdf_fault(0u32, 2u32, line, ERROR_INVALID_DATA) }
+            header = true
+            continue
+        }
+        if !header { continue }
+        if str_eq_ascii_ci(text, "[CatalogFiles]") {
+            files = true
+            continue
+        }
+        let .Some((rk, rv)) = split_once_byte(text, 61u8) else { // '='
+            fail cdf_fault(0u32, 1u32, line, ERROR_INVALID_DATA)
+        }
+        let key = rk.trim()
+        let value = rv.trim()
+        let lower = ascii_lower_str(key)
+        if files {
+            if !keys_files.insert(lower.clone()) { continue }
+            entries.push(CdfEntry { key: move key, value: move value, line: move line, begin, end, result_va: 0u64 })
+            continue
+        }
+        if !keys_hdr.insert(lower.clone()) { continue }
+        if lower == "name" {
+            name = value.clone()
+        } else if value.is_empty() && (lower == "resultdir" || lower == "publicversion"
+            || lower == "encodingtype" || lower == "catalogversion"
+            || lower == "hashalgorithms" || lower == "pagehashes")
+        {
+            let _ = 0u32
+        } else if lower == "resultdir" {
+            directory = match try cdf_relative(parent, value) {
+                .Ok(d) => move d
+                .Err(e) => fail cdf_fault_status(e.code)
+            }
+        } else if lower == "publicversion" && cdf_parse_u32(value) is .Some(1u32) {
+            let _ = 0u32
+        } else if lower == "encodingtype" && cdf_parse_u32(value) is .Some(pv) && pv == ENCODING_BOTH {
+            let _ = 0u32
+        } else if lower == "catalogversion" && cdf_parse_u32(value) is .Some(cv) && (cv == 1u32 || cv == 2u32) {
+            version = cv
+        } else if lower == "hashalgorithms" && str_eq_ascii_ci(value, "SHA1") {
+            alg_opt = .Some(HASH_ALG_SHA1)
+        } else if lower == "hashalgorithms" && str_eq_ascii_ci(value, "SHA256") {
+            alg_opt = .Some(HASH_ALG_SHA256)
+        } else if lower == "pagehashes" && (value == "0" || str_eq_ascii_ci(value, "false")) {
+            let _ = 0u32
+        } else if cdf_attr_prefix(lower) is .Some(pfx) && pfx == "cat" {
+            attributes.push(CdfEntry { key: move key, value: move value, line: move line, begin, end, result_va: 0u64 })
+        } else {
+            fail cdf_fault(0u32, 1u32, line, ERROR_NOT_SUPPORTED)
+        }
+    }
+    if !header { fail cdf_fault(0u32, 4u32, "[CatalogHeader]", ERROR_SUCCESS) }
+    if name.is_empty() { fail cdf_fault_status(ERROR_SHARING_VIOLATION) }
+    let sep_bad: [u8; 3] = [47u8, 92u8, 58u8]
+    if str_contains_any_byte(name, sep_bad) || name.len() <= 4u64 || !str_ends_with_ci(name, ".cat") {
+        fail cdf_fault_status(ERROR_INVALID_NAME)
+    }
+    if attributes.len() > MAX_CMS_AUTH_ATTRS { fail cdf_fault_status(CRYPT_E_ASN1_LARGE) }
+    let destination = match try cdf_relative(directory, name) {
+        .Ok(d) => move d
+        .Err(e) => fail cdf_fault_status(e.code)
+    }
+    let members: Vec<CdfItem> = []
+    let indices: Map<str, u64> = Map.new()
+    let mattr_owners: Vec<str> = []
+    let mattr_entries: Vec<CdfEntry> = []
+    let rev_entries: Vec<CdfEntry> = Vec.with_capacity(entries.len())
+    while entries.try_pop() is .Some(entry) { rev_entries.push(move entry) }
+    while rev_entries.try_pop() is .Some(entry) {
+        let kl = ascii_lower_str(entry.key)
+        if cdf_attr_prefix(kl) is .Some(pfx) {
+            if keys_files.contains(pfx) {
+                mattr_owners.push(move pfx)
+                mattr_entries.push(move entry)
+                continue
+            }
+        }
+        if members.len() >= MAX_CTL_SUBJECTS { fail cdf_fault_status(CRYPT_E_ASN1_LARGE) }
+        indices.insert(move kl, members.len())
+        members.push(CdfItem { entry: move entry, tag_va: 0u64, attributes: [] })
+    }
+    let rev_mattrs: Vec<CdfEntry> = Vec.with_capacity(mattr_entries.len())
+    while mattr_entries.try_pop() is .Some(e) { rev_mattrs.push(move e) }
+    for i in 0u64..mattr_owners.len() {
+        let .Some(mi) = indices.lookup(mattr_owners[i]) else { fail cdf_fault_status(ERROR_INVALID_DATA) }
+        if members[mi].attributes.len() >= MAX_CMS_AUTH_ATTRS { fail cdf_fault_status(CRYPT_E_ASN1_LARGE) }
+        let .Some(e) = rev_mattrs.try_pop() else { break }
+        members[mi].attributes.push(move e)
+    }
+    let algorithm = alg_opt ?? (if version == 2u32 { HASH_ALG_SHA256 } else { HASH_ALG_SHA1 })
+    if version == 2u32 && algorithm != HASH_ALG_SHA256 { fail cdf_fault_status(ERROR_NOT_SUPPORTED) }
+    CdfDefinition {
+        directory: move directory
+        destination: move destination
+        version: version << 8u32
+        algorithm
+        attributes: move attributes
+        members: move members
+    }
+}
+
+priv fn cdf_parse_attribute(val: str, line: str) -> (u32, str, Vec<u8>) fails { CdfFault } {
+    let .Some((f_str, rest)) = split_once_byte(val, 58u8) else { // ':'
+        fail cdf_fault(CDF_AREA_ATTR, 0x20002u32, line, ERROR_INVALID_DATA)
+    }
+    let .Some((name, body)) = split_once_byte(rest, 58u8) else {
+        fail cdf_fault(CDF_AREA_ATTR, 0x20002u32, line, ERROR_INVALID_DATA)
+    }
+    let .Some(flags) = cdf_parse_u32(f_str.trim()) else {
+        fail cdf_fault(CDF_AREA_ATTR, 0x20004u32, line, ERROR_INVALID_DATA)
+    }
+    if (flags & 0x3000_0003u32) != 0x1000_0001u32 || name.is_empty() {
+        fail cdf_fault(CDF_AREA_ATTR, 0x20004u32, line, ERROR_NOT_SUPPORTED)
+    }
+    let kind = flags & 0x30000u32
+    let bytes: Vec<u8> = if kind == 0x10000u32 {
+        win32_rt_base.utf8_to_utf16le_z(body)
+    } else if kind == 0x20000u32 {
+        match try decode_base64_strict(body) {
+            .Ok(b) => move b
+            .Err(e) => fail cdf_fault(CDF_AREA_ATTR, 0x20004u32, line, e.code)
+        }
+    } else {
+        fail cdf_fault(CDF_AREA_ATTR, 0x20004u32, line, ERROR_NOT_SUPPORTED)
+    }
+    (flags, move name, move bytes)
+}
+
+priv fn cdf_hash_member(path: str, algorithm: u32) -> ([u8; 16], Vec<u8>, Vec<u8>) needs { WintrustExtHost } fails { WtErr } {
+    let .Some((dir, _)) = rsplit_backslash(path) else { fail wt_err(ERROR_INVALID_NAME) }
+    if dir.len() > 2u64 { cat_publish_dir(dir, false)? }
+    let or = WintrustExtHost.file_open(path, GENERIC_READ, 3u32, 0u32)
+    if !or.ok { fail wt_err(or.err) }
+    let h = or.val
+    let res = try {
+        catalog_file_attributes(h)?
+        let before = sip_readable_file_info(h)?
+        if !before.is_file { fail wt_err(ERROR_NOT_SUPPORTED) }
+        let mlen = if before.len < 8u64 { before.len } else { 8u64 }
+        let magic = host_read_exact_at(h, 0u64, mlen)?
+        let is_mscf = mlen >= 4u64 && magic[0] == 77u8 && magic[1] == 83u8 && magic[2] == 67u8 && magic[3] == 70u8
+        let ole_hdr: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+        if is_mscf || (mlen == 8u64 && slice_eq(magic.view_of(), ole_hdr)) {
+            fail wt_err(ERROR_NOT_SUPPORTED)
+        }
+        let digest = member_file_digest(h, before.len, algorithm, false)?
+        let after = WintrustExtHost.file_info(h)
+        if !after.ok || after.len != before.len || after.mtime_ns != before.mtime_ns {
+            fail wt_err(ERROR_SHARING_VIOLATION)
+        }
+        let is_mz = mlen >= 2u64 && magic[0] == 77u8 && magic[1] == 90u8
+        let subject = if is_mz { GUID_SUBJ_PE_IMAGE } else { GUID_SUBJ_FLAT }
+        let meta = if is_mz {
+            der_seq2(der_tag(0x06u8, OID_PE_IMAGE_DATA).view_of(), PE_IMAGE_DATA_BYTES)
+        } else {
+            let obs = utf8_to_utf16be("<<<Obsolete>>>")
+            der_seq2(der_tag(0x06u8, OID_SPC_LINK).view_of(), der_tag(0xA2u8, der_tag(0x80u8, obs.view_of()).view_of()).view_of())
+        }
+        let oid = if algorithm == HASH_ALG_SHA1 {
+            clone_bytes(OID_SHA1)
+        } else if algorithm == HASH_ALG_SHA256 {
+            clone_bytes(OID_SHA256)
+        } else {
+            fail wt_err(NTE_BAD_ALGID)
+        }
+        let alg_id = der_seq2(der_tag(0x06u8, oid.view_of()).view_of(), der_tag(0x05u8, []).view_of())
+        let indirect = der_seq2(meta.view_of(), der_seq2(alg_id.view_of(), der_tag(0x04u8, digest.view_of()).view_of()).view_of())
+        (subject, move digest, move indirect)
+    }
+    WintrustExtHost.file_close(h)
+    res?
+}
+
+priv fn cdf_set_position(
+    cdf: CdfState,
+    end: u32,
+    member: Option<u32>,
+    eof: bool,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { CdfFault } {
+    let sr = WintrustExtHost.file_seek(cdf.source_handle, end.to_i64(), 0u32)
+    if !sr.ok { fail cdf_fault_status(sr.err) }
+    wr_u32(cdf.public_va + 16u64, end)
+    if member is .Some(m) { wr_u32(cdf.public_va + 20u64, m) }
+    wr_u32(cdf.public_va + 24u64, if eof { 1u32 } else { 0u32 })
+}
+
+priv fn op_crypt_cat_cdf_open(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let filename_va = a.rcx
+    let cb = a.rdx
+    let res = try {
+        match try check_callback(cb) { .Ok(_) => (), .Err(e) => fail cdf_fault_status(e.code) }
+        let name = match try { catalog_guest_path(g_wide(filename_va)?)? } {
+            .Ok(s) => move s
+            .Err(e) => fail cdf_fault_status(e.code)
+        }
+        let .Some((parent, _)) = rsplit_backslash(name) else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+        if parent.len() > 2u64 {
+            if (try cat_publish_dir(parent, false)) is .Err(e) { fail cdf_fault_status(e.code) }
+        }
+        let or = WintrustExtHost.file_open(name, GENERIC_READ, 3u32, 0u32)
+        if !or.ok { fail cdf_fault_status(or.err) }
+        let fh = or.val
+        let inner = try {
+            let bytes = match try read_catalog_contents(fh) {
+                .Ok(b) => move b
+                .Err(e) => fail cdf_fault_status(e.code)
+            }
+            let def = cdf_parse_definition(bytes.view_of(), parent)?
+            if str_eq_ascii_ci(def.destination, name) { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+            if def.directory.len() > 3u64 {
+                if (try cat_publish_dir(def.directory, false)) is .Err(e) { fail cdf_fault_status(e.code) }
+            }
+            let sr = WintrustExtHost.file_seek(fh, 0i64, 0u32)
+            if !sr.ok { fail cdf_fault_status(sr.err) }
+            let allocs: Vec<u64> = []
+            let dir_va = heap_alloc_wide_z(mut state, def.directory)
+            let pub_va = heap_alloc_zero(mut state, CDF_INFO_SIZE)
+            if dir_va == 0u64 || pub_va == 0u64 {
+                heap_free_ptr(mut state, dir_va)
+                heap_free_ptr(mut state, pub_va)
+                fail cdf_fault_status(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            allocs.push(dir_va)
+            allocs.push(pub_va)
+            for i in 0u64..def.members.len() {
+                let tva = heap_alloc_wide_z(mut state, def.members[i].entry.key)
+                if tva == 0u64 {
+                    heap_free_list(mut state, allocs.view_of())
+                    fail cdf_fault_status(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                def.members[i].tag_va = tva
+                allocs.push(tva)
+            }
+            let empty = catalog_new_empty(mut state, def.version)
+            let bound = match try catalog_bind(mut state, move empty, def.destination, 1u32, 0u64) {
+                .Ok(c) => move c
+                .Err(e) => {
+                    heap_free_list(mut state, allocs.view_of())
+                    fail cdf_fault_status(e.code)
+                }
+            }
+            let store_h = state.next_catalog_id
+            state.next_catalog_id += 4u64
+            state.catalogs.insert(store_h, move bound)
+            wr_u32(pub_va + 0u64, CDF_INFO_SIZE.to_u32())
+            wr_u64(pub_va + 8u64, fh)
+            wr_u64(pub_va + 32u64, dir_va)
+            wr_u64(pub_va + 40u64, store_h)
+            state.cdfs.insert(pub_va, CdfState {
+                public_va: pub_va
+                source_handle: fh
+                store_handle: store_h
+                parent: parent.clone()
+                length: bytes.len().to_u32()
+                definition: move def
+                allocs: move allocs
+            })
+            pub_va
+        }
+        match inner {
+            .Ok(va) => va
+            .Err(f) => {
+                WintrustExtHost.file_close(fh)
+                fail move f
+            }
+        }
+    }
+    match res {
+        .Ok(va) => {
+            set_last_error(ERROR_SUCCESS)
+            va
+        }
+        .Err(f) => {
+            cdf_report_fault(mut state, f, cb)
+            0u64
+        }
+    }
+}
+
+priv fn op_crypt_cat_cdf_close(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Some(cdf) = state.cdfs.remove(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    WintrustExtHost.file_close(cdf.source_handle)
+    let dest = cdf.definition.destination.clone()
+    let store_h = cdf.store_handle
+    heap_free_list(mut state, cdf.allocs.view_of())
+    let .Some(cat) = state.catalogs.remove(store_h) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let res = try {
+        let bytes = cat_encode_unsigned(cat)?
+        let _ = parse_catalog_inner(mut state, bytes.view_of(), false)?
+        cat_publish_store(mut state, dest, bytes.view_of(), false, false)?
+    }
+    free_catalog(mut state, cat)
+    match res {
+        .Ok(_) => {
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn cdf_import_member_step(
+    mut state: WintrustExtState,
+    mut cdf: CdfState,
+    idx: u64,
+    has_out: bool,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { CdfFault } {
+    if idx >= cdf.definition.members.len() {
+        cdf_set_position(cdf, cdf.length, .None, true)?
+        return 0u64
+    }
+    let start = cdf.definition.members[idx].entry.begin
+    let end = cdf.definition.members[idx].entry.end
+    let tag_va = cdf.definition.members[idx].tag_va
+    let ptr = cdf.definition.members[idx].entry.result_va
+    if ptr == 0u64 {
+        let line = cdf.definition.members[idx].entry.line.clone()
+        let key = cdf.definition.members[idx].entry.key.clone()
+        let val = cdf.definition.members[idx].entry.value.clone()
+        let imp = try {
+            let path = match try cdf_relative(cdf.parent, val) {
+                .Ok(p) => move p
+                .Err(e) => fail cdf_fault(CDF_AREA_MEMBER, 0x10001u32, line, e.code)
+            }
+            let (subj, digest, ind) = match try cdf_hash_member(path, cdf.definition.algorithm) {
+                .Ok(v) => v
+                .Err(e) => {
+                    let loc = if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND { 0x10004u32 } else { 0x10002u32 }
+                    fail cdf_fault(CDF_AREA_MEMBER, loc, line, e.code)
+                }
+            }
+            let tag = if str_starts_with_ci(key, "<HASH>") {
+                match try cat_reference_tag(digest.view_of(), digest.view_of()) {
+                    .Ok(t) => move t
+                    .Err(e) => fail cdf_fault_status(e.code)
+                }
+            } else {
+                key.clone()
+            }
+            let .Some(cat) = state.catalogs.remove(cdf.store_handle) else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+            let ares = try cat_add_member_to(mut state, mut cat, .Some(path), tag, subj, 0x200u32, ind.view_of())
+            state.catalogs.insert(cdf.store_handle, move cat)
+            match ares {
+                .Ok(mva) => mva
+                .Err(e) => fail cdf_fault(CDF_AREA_MEMBER, 0x10002u32, line, e.code)
+            }
+        }
+        cdf_set_position(cdf, end, .Some(start), false)?
+        ptr = imp?
+        cdf.definition.members[idx].entry.result_va = ptr
+    } else {
+        cdf_set_position(cdf, end, .Some(start), false)?
+    }
+    if has_out {
+        if (try g_put_u64(out_va, 0u64, ptr)) is .Err(e) { fail cdf_fault_status(e.code) }
+        return tag_va
+    }
+    ptr
+}
+
+priv fn cdf_enum_members_impl(
+    mut state: WintrustExtState,
+    cdf_va: u64,
+    prev_is_tag: bool,
+    prev_va: u64,
+    cb: u64,
+    has_out: bool,
+    out_va: u64,
+    keep_going: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if !state.cdfs.contains(cdf_va) || (try check_callback(cb)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let next_idx: Option<u64> = .None
+    while true {
+        let .Some(cdf) = state.cdfs.remove(cdf_va) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let step = try {
+            if !state.catalogs.contains(cdf.store_handle) { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+            let idx = match next_idx {
+                .Some(n) => n
+                .None => {
+                    if prev_va == 0u64 {
+                        0u64
+                    } else if !prev_is_tag {
+                        let found: Option<u64> = .None
+                        for i in 0u64..cdf.definition.members.len() {
+                            if cdf.definition.members[i].entry.result_va == prev_va { found = .Some(i + 1u64); break }
+                        }
+                        let .Some(fi) = found else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+                        fi
+                    } else {
+                        let want = match try g_wide(prev_va) {
+                            .Ok(s) => move s
+                            .Err(e) => fail cdf_fault_status(e.code)
+                        }
+                        let found: Option<u64> = .None
+                        for i in 0u64..cdf.definition.members.len() {
+                            if cdf.definition.members[i].entry.result_va != 0u64
+                                && str_eq_ascii_ci(cdf.definition.members[i].entry.key, want)
+                            {
+                                found = .Some(i + 1u64)
+                                break
+                            }
+                        }
+                        let .Some(fi) = found else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+                        fi
+                    }
+                }
+            }
+            next_idx = .Some(idx + 1u64)
+            cdf_import_member_step(mut state, mut cdf, idx, has_out, out_va)?
+        }
+        state.cdfs.insert(cdf_va, move cdf)
+        match step {
+            .Ok(ptr) => {
+                set_last_error(ERROR_SUCCESS)
+                return ptr
+            }
+            .Err(f) => {
+                let area = f.area
+                let local = f.local
+                cdf_report_fault(mut state, f, cb)
+                if !keep_going || area != CDF_AREA_MEMBER || local == 0u32 { return 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn cdf_enum_attrs_impl(
+    mut state: WintrustExtState,
+    cdf_va: u64,
+    has_owner: bool,
+    owner_va: u64,
+    has_tag: bool,
+    tag_va: u64,
+    prev_va: u64,
+    cb: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if !state.cdfs.contains(cdf_va) || (try check_callback(cb)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(cdf) = state.cdfs.remove(cdf_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let step = try {
+        if !state.catalogs.contains(cdf.store_handle) { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+        let tag_opt: Option<str> = if has_tag {
+            match try g_wide(tag_va) { .Ok(s) => .Some(move s), .Err(e) => fail cdf_fault_status(e.code) }
+        } else {
+            .None
+        }
+        let owner_idx: Option<u64> = if has_owner {
+            if owner_va == 0u64 { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+            let found: Option<u64> = .None
+            for i in 0u64..cdf.definition.members.len() {
+                if cdf.definition.members[i].entry.result_va == owner_va {
+                    let ok_t = match tag_opt {
+                        .None => true
+                        .Some(t) => str_eq_ascii_ci(cdf.definition.members[i].entry.key, t)
+                    }
+                    if ok_t { found = .Some(i); break }
+                }
+            }
+            let .Some(fi) = found else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+            .Some(fi)
+        } else {
+            .None
+        }
+        let count = match owner_idx {
+            .None => cdf.definition.attributes.len()
+            .Some(mi) => cdf.definition.members[mi].attributes.len()
+        }
+        let idx = 0u64
+        if prev_va != 0u64 {
+            let found = for i in 0u64..count {
+                let rva = match owner_idx {
+                    .None => cdf.definition.attributes[i].result_va
+                    .Some(mi) => cdf.definition.members[mi].attributes[i].result_va
+                }
+                if rva == prev_va {
+                    idx = i + 1u64
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+        }
+        if idx >= count {
+            cdf_set_position(cdf, cdf.length, .None, true)?
+            0u64
+        } else {
+            let (val, line, end, existing_rva) = match owner_idx {
+                .None => (
+                    cdf.definition.attributes[idx].value.clone(),
+                    cdf.definition.attributes[idx].line.clone(),
+                    cdf.definition.attributes[idx].end,
+                    cdf.definition.attributes[idx].result_va,
+                )
+                .Some(mi) => (
+                    cdf.definition.members[mi].attributes[idx].value.clone(),
+                    cdf.definition.members[mi].attributes[idx].line.clone(),
+                    cdf.definition.members[mi].attributes[idx].end,
+                    cdf.definition.members[mi].attributes[idx].result_va,
+                )
+            }
+            let rva = existing_rva
+            if rva == 0u64 {
+                let (flags, akey, abytes) = cdf_parse_attribute(val, line)?
+                let .Some(cat) = state.catalogs.remove(cdf.store_handle) else { fail cdf_fault_status(ERROR_INVALID_PARAMETER) }
+                let ares = try cat_add_attr_to(mut state, mut cat, has_owner, owner_va, akey, flags, abytes.view_of())
+                state.catalogs.insert(cdf.store_handle, move cat)
+                match ares {
+                    .Ok(va) => {
+                        rva = va
+                        match owner_idx {
+                            .None => cdf.definition.attributes[idx].result_va = va
+                            .Some(mi) => cdf.definition.members[mi].attributes[idx].result_va = va
+                        }
+                    }
+                    .Err(e) => {
+                        cdf_set_position(cdf, end, .None, false)?
+                        fail cdf_fault(CDF_AREA_ATTR, 0x20004u32, line, e.code)
+                    }
+                }
+            }
+            cdf_set_position(cdf, end, .None, false)?
+            rva
+        }
+    }
+    state.cdfs.insert(cdf_va, move cdf)
+    match step {
+        .Ok(va) => {
+            set_last_error(ERROR_SUCCESS)
+            va
+        }
+        .Err(f) => {
+            cdf_report_fault(mut state, f, cb)
+            0u64
+        }
+    }
+}

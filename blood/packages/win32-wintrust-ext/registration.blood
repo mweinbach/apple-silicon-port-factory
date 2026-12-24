@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/registration.rs and registration/usages.rs.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{register.c,wintrust_main.c},
+// dlls/crypt32/sip.c and include/{softpub,wintrust}.h.
+// Copyright 2001 Rein Klazes, 2002 Mike McCormack for CodeWeavers,
+// 2004 Francois Gouget, 2005-2008 Juan Lang, 2006 Mike McCormack,
+// 2006 Paul Vriens, and the Wine project authors.
+
+/// Action ID, SIP, usage, and policy-flag registration, plus
+/// `WintrustLoadFunctionPointers` and `Softpub{Load,Free}DefUsageCallData`.
+/// All registry access routes through `WintrustExtHost`; default-suppression
+/// flags and allocated `SSL_EXTRA_CERT_CHAIN_POLICY_PARA` records live on
+/// caller-owned `WintrustExtState` (zero globals).
+namespace win32_wintrust_ext
+
+priv const REG_HKCU: u64 = 0x8000_0001u64
+priv const REG_HKLM: u64 = 0x8000_0002u64
+priv const REG_TRUST_ROOT: str = "Software\\Microsoft\\Cryptography\\Providers\\Trust"
+priv const REG_PUBLISHING: str = "Software\\Microsoft\\Windows\\CurrentVersion\\WinTrust\\Trust Providers\\Software Publishing"
+priv const REG_DEFAULT_POLICY_FLAGS: u32 = 0x0002_3C00u32
+priv const REG_TRUST_DLL: str = "WINTRUST.DLL"
+priv const REG_SIP_CATALOG: str = "{DE351A43-8E59-11D0-8C47-00C04FC295EE}"
+priv const REG_SIP_PE_IMAGE: str = "{C689AAB8-8E78-11D0-8C47-00C04FC295EE}"
+
+priv const REG_ACTIONS: [[u8; 16]; 9] = [
+    GUID_GENERIC_VERIFY_V2
+    GUID_PUBLISHED
+    GUID_PUBLISHED_NO_BAD_UI
+    GUID_GENERIC_CERT_VERIFY
+    GUID_TRUSTPROVIDER_TEST
+    GUID_HTTPSPROV_ACTION
+    GUID_OFFICESIGN_ACTION
+    GUID_DRIVER_ACTION_VERIFY
+    GUID_GENERIC_CHAIN_VERIFY
+]
+
+priv const REG_PROVIDER_NAMES: [str; 8] = [
+    "Initialization"
+    "Message"
+    "Signature"
+    "Certificate"
+    "CertCheck"
+    "FinalPolicy"
+    "DiagnosticPolicy"
+    "Cleanup"
+]
+
+priv const REG_PROVIDER_OFFSETS: [u64; 8] = [56u64, 64u64, 72u64, 80u64, 96u64, 88u64, 104u64, 120u64]
+
+priv const REG_SIP_SUFFIXES: [str; 5] = [
+    "GetSignedDataMsg"
+    "PutSignedDataMsg"
+    "RemoveSignedDataMsg"
+    "CreateIndirectData"
+    "VerifyIndirectData"
+]
+
+priv const REG_HTTPS_USAGES: [str; 4] = [
+    "1.3.6.1.5.5.7.3.1"
+    "1.3.6.1.5.5.7.3.2"
+    "1.3.6.1.4.1.311.10.3.3"
+    "2.16.840.1.113730.4.1"
+]
+priv const REG_CODE_SIGNING_OID: str = "1.3.6.1.5.5.7.3.3"
+priv const REG_ALLOC_FN: str = "SoftpubLoadDefUsageCallData"
+priv const REG_FREE_FN: str = "SoftpubFreeDefUsageCallData"
+priv const REG_LOAD_VALUE: str = "CallbackAllocFunction"
+priv const REG_FREE_VALUE: str = "CallbackFreeFunction"
+priv const HTTPS_POLICY_SIZE: u64 = 24u64
+
+/// Tracked `HTTPSPolicyCallbackData` allocation returned by `WintrustGetDefaultForUsage`
+/// or `SoftpubLoadDefUsageCallData`.
+priv struct UsageData {
+    pub owner: u64
+    pub oid: str
+    pub policy_va: u64
+}
+
+priv fn reg_open(root: u64, subkey: str, create: bool) -> u64 needs { WintrustExtHost } fails { WtErr } {
+    let r = WintrustExtHost.reg_open_or_create(root, subkey, create)
+    if !r.ok { fail wt_err(r.err) }
+    r.val
+}
+
+priv fn reg_set_raw(hkey: u64, name: str, val_type: u32, data: [u8]) needs { WintrustExtHost } fails { WtErr } {
+    let r = WintrustExtHost.reg_set_value(hkey, name, val_type, data)
+    if !r.ok { fail wt_err(r.err) }
+}
+
+priv fn reg_set_string(hkey: u64, name: str, value: str) needs { WintrustExtHost } fails { WtErr } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(value)
+    reg_set_raw(hkey, name, 1u32, bytes.view_of())?
+}
+
+priv fn reg_get_raw(hkey: u64, name: str, want_type: u32) -> Vec<u8> needs { WintrustExtHost } fails { WtErr } {
+    let r = WintrustExtHost.reg_query_value(hkey, name)
+    if !r.ok { fail wt_err(r.err) }
+    if r.val_type != want_type || r.data.is_empty() || r.data.len() > 65536u64 {
+        fail wt_err(ERROR_INVALID_DATA)
+    }
+    move r.data
+}
+
+priv fn reg_get_string(hkey: u64, name: str) -> str needs { WintrustExtHost } fails { WtErr } {
+    let bytes = reg_get_raw(hkey, name, 1u32)?
+    let n = bytes.len()
+    if n < 2u64 || (n % 2u64) != 0u64 { fail wt_err(ERROR_INVALID_DATA) }
+    let b = bytes.view_of()
+    if load_u16_le(b, n - 2u64) != 0u16 { fail wt_err(ERROR_INVALID_DATA) }
+    let i = 0u64
+    while i + 2u64 < n {
+        if load_u16_le(b, i) == 0u16 { fail wt_err(ERROR_INVALID_DATA) }
+        i += 2u64
+    }
+    match try win32_rt_base.utf16le_to_utf8(b[0u64..(n - 2u64)]) {
+        .Ok(s) => move s
+        .Err(_) => fail wt_err(ERROR_INVALID_DATA)
+    }
+}
+
+priv fn reg_delete_hklm(subkey: str) needs { WintrustExtHost } fails { WtErr } {
+    let r = WintrustExtHost.reg_delete_key(REG_HKLM, subkey)
+    if !r.ok && r.err != ERROR_FILE_NOT_FOUND {
+        fail wt_err(r.err)
+    }
+}
+
+priv fn reg_action_index(id: [u8; 16]) -> Option<u64> {
+    for i in 0u64..9u64 {
+        if guid_eq(REG_ACTIONS[i], id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reg_entries(id: [u8; 16]) -> [str; 8] {
+    let names: [str; 8] = [
+        "SoftpubInitialize"
+        "SoftpubLoadMessage"
+        "SoftpubLoadSignature"
+        "WintrustCertificateTrust"
+        "SoftpubCheckCert"
+        "SoftpubAuthenticode"
+        ""
+        "SoftpubCleanup"
+    ]
+    if guid_eq(id, GUID_GENERIC_CERT_VERIFY) {
+        names[0] = "SoftpubDefCertInit"
+    } else if guid_eq(id, GUID_TRUSTPROVIDER_TEST) {
+        names[6] = "SoftpubDumpStructure"
+    } else if guid_eq(id, GUID_HTTPSPROV_ACTION) {
+        names[3] = "HTTPSCertificateTrust"
+        names[5] = "HTTPSFinalProv"
+    } else if guid_eq(id, GUID_GENERIC_CHAIN_VERIFY) {
+        names[3] = "GenericChainCertificateTrust"
+        names[5] = "GenericChainFinalProv"
+    } else if guid_eq(id, GUID_DRIVER_ACTION_VERIFY) {
+        names[0] = "DriverInitializePolicy"
+        names[5] = "DriverFinalPolicy"
+        names[7] = "DriverCleanupPolicy"
+    } else if guid_eq(id, GUID_OFFICESIGN_ACTION) {
+        names[0] = "OfficeInitializePolicy"
+        names[7] = "OfficeCleanupPolicy"
+    } else if guid_eq(id, GUID_GENERIC_VERIFY_V2)
+        || guid_eq(id, GUID_PUBLISHED)
+        || guid_eq(id, GUID_PUBLISHED_NO_BAD_UI)
+    {
+        return names
+    } else {
+        return ["", "", "", "", "", "", "", ""]
+    }
+    names
+}
+
+/// True iff the built-in action `id` routes `FinalPolicy` to `name`.
+priv fn reg_action_uses_policy(id: [u8; 16], name: str) -> bool {
+    reg_entries(id)[5] == name
+}
+
+priv fn reg_action_path(id: [u8; 16], position: u64) -> str {
+    let g = format_guid_braced(id, true)
+    "${REG_TRUST_ROOT}\\${REG_PROVIDER_NAMES[position]}\\$g"
+}
+
+priv fn reg_set_entry(id: [u8; 16], position: u64, dll: str, name: str) needs { WintrustExtHost } fails { WtErr } {
+    let hkey = reg_open(REG_HKLM, reg_action_path(id, position), true)?
+    let res = try {
+        reg_set_string(hkey, "$$DLL", dll)?
+        reg_set_string(hkey, "$$Function", name)?
+    }
+    WintrustExtHost.reg_close(hkey)
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn op_wintrust_set_reg_policy_flags(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let flags = low_u32(a.rcx)
+    let res = try {
+        let hkey = reg_open(REG_HKCU, REG_PUBLISHING, true)?
+        let payload = u32_le_vec(flags)
+        let wr = try reg_set_raw(hkey, "State", 4u32, payload.view_of())
+        WintrustExtHost.reg_close(hkey)
+        match wr {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_wintrust_get_reg_policy_flags(
+    a: Win64Args,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let out = a.rcx
+    if (try g_span(out, 4u64, true)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let value = 0u32
+    if (try reg_open(REG_HKCU, REG_PUBLISHING, true)) is .Ok(hkey) {
+        let got = try reg_get_raw(hkey, "State", 4u32)
+        if got is .Ok(bytes) && bytes.len() == 4u64 {
+            value = load_u32_le(bytes.view_of(), 0u64)
+        } else {
+            let def_bytes = u32_le_vec(REG_DEFAULT_POLICY_FLAGS)
+            let _ = (try reg_set_raw(hkey, "State", 4u32, def_bytes.view_of())).is_ok()
+            value = REG_DEFAULT_POLICY_FLAGS
+        }
+        WintrustExtHost.reg_close(hkey)
+    }
+    if (try g_put_u32(out, 0u64, value)) is .Err(e) {
+        set_last_error(e.code)
+    }
+}
+
+priv fn op_wintrust_add_action_id(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let action_va = a.rcx
+    let flags = low_u32(a.rdx)
+    let info = a.r8
+    let .Ok(id) = try g_read_guid(action_va, 0u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cb = try g_read_u32(info, 0u64)
+    let cb_ok = cb is .Ok(v) && v == 200u32
+    if !cb_ok || (try g_span(info, 200u64, false)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let last_err: Option<u32> = .None
+    for pos in 0u64..8u64 {
+        let base = 8u64 + pos * 24u64
+        let written = try {
+            let dll_va = g_read_u64(info, base + 8u64)?
+            let fn_va = g_read_u64(info, base + 16u64)?
+            let dll = g_wide(dll_va)?
+            let name = g_wide(fn_va)?
+            reg_set_entry(id, pos, dll, name)?
+        }
+        if written is .Err(e) {
+            last_err = .Some(e.code)
+        }
+    }
+    if last_err is .Some(code) {
+        set_last_error(code)
+        return if flags != 1u32 { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+priv fn op_wintrust_remove_action_id(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match try g_read_guid(a.rcx, 0u64) {
+        .Ok(id) => {
+            if reg_action_index(id) is .Some(idx) {
+                state.removed_actions[idx] = true
+            }
+            for pos in 0u64..8u64 {
+                if (try reg_delete_hklm(reg_action_path(id, pos))) is .Err(e) {
+                    set_last_error(e.code)
+                }
+            }
+        }
+        .Err(e) => set_last_error(e.code)
+    }
+    WIN32_TRUE
+}
+
+priv fn reg_slot_allows_name(position: u64, name: str) -> bool {
+    for i in 0u64..9u64 {
+        if reg_entries(REG_ACTIONS[i])[position] == name { return true }
+    }
+    false
+}
+
+priv fn reg_resolve_callback(
+    state: WintrustExtState,
+    id: [u8; 16],
+    position: u64,
+) -> u64 needs { WintrustExtHost } {
+    let dll = ""
+    let name = ""
+    match try reg_open(REG_HKLM, reg_action_path(id, position), false) {
+        .Ok(hkey) => {
+            let d = try reg_get_string(hkey, "$$DLL")
+            let f = try reg_get_string(hkey, "$$Function")
+            WintrustExtHost.reg_close(hkey)
+            let .Ok(ds) = d else { return 0u64 }
+            let .Ok(fs) = f else { return 0u64 }
+            dll = move ds
+            name = move fs
+        }
+        .Err(e) => {
+            if e.code != ERROR_FILE_NOT_FOUND { return 0u64 }
+            let .Some(idx) = reg_action_index(id) else { return 0u64 }
+            if state.removed_actions[idx] { return 0u64 }
+            dll = REG_TRUST_DLL
+            name = reg_entries(id)[position].clone()
+        }
+    }
+    if name.is_empty() { return 0u64 }
+    let is_wt = str_eq_ascii_ci(dll, REG_TRUST_DLL) || str_eq_ascii_ci(dll, "softpub.dll")
+    if !is_wt || !reg_slot_allows_name(position, name) { return 0u64 }
+    if WintrustExtHost.resolve_builtin_va(ascii_lower_str(dll), name) is .Some(va) {
+        return va
+    }
+    if export_id_by_name(name) is .Some(eid) {
+        return state.dispatch_base + (eid.to_u64() * state.dispatch_stride)
+    }
+    0u64
+}
+
+priv fn op_wintrust_load_function_pointers(
+    state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let action_va = a.rcx
+    let funcs_va = a.rdx
+    if funcs_va == 0u64 { return WIN32_FALSE }
+    let .Ok(id) = try g_read_guid(action_va, 0u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cb = try g_read_u32(funcs_va, 0u64)
+    let cb_ok = cb is .Ok(v) && v == 128u32
+    if !cb_ok || (try g_span(funcs_va, 128u64, true)).is_err() {
+        return WIN32_FALSE
+    }
+    let bytes = Vec.zeroed_u8(120u64)
+    for slot in 0u64..UTIL_CALLBACK_COUNT {
+        let va = util_callback_va(state, slot)
+        store_u64_le(mut bytes, 8u64 * slot, va)
+    }
+    for i in 0u64..8u64 {
+        let off = REG_PROVIDER_OFFSETS[i] - 8u64
+        let va = reg_resolve_callback(state, id, i)
+        store_u64_le(mut bytes, off, va)
+    }
+    match try g_write_bytes(funcs_va, 8u64, bytes.view_of()) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv struct RegOwnedKey {
+    pub dll_val: str
+    pub fn_val: str
+    pub expected_fn: str
+}
+
+priv fn reg_remove_owned(
+    subkey: str,
+    spec: RegOwnedKey,
+) needs { WintrustExtHost } fails { WtErr } {
+    let hkey = match try reg_open(REG_HKLM, subkey, false) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { return }
+            fail e
+        }
+    }
+    let check = try {
+        let d = reg_get_string(hkey, spec.dll_val)?
+        let f = reg_get_string(hkey, spec.fn_val)?
+        str_eq_ascii_ci(d, REG_TRUST_DLL) && f == spec.expected_fn
+    }
+    WintrustExtHost.reg_close(hkey)
+    match check {
+        .Ok(owned) => {
+            if owned { reg_delete_hklm(subkey)? }
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn reg_usage_path(oid: str) -> str {
+    "${REG_TRUST_ROOT}\\Usages\\$oid"
+}
+
+priv fn reg_is_https_usage(oid: str) -> bool {
+    for i in 0u64..4u64 {
+        if REG_HTTPS_USAGES[i] == oid { return true }
+    }
+    false
+}
+
+priv fn reg_configure_one_usage(
+    oid: str,
+    install: bool,
+) needs { WintrustExtHost } fails { WtErr } {
+    let path = reg_usage_path(oid)
+    let is_code = oid == REG_CODE_SIGNING_OID
+    let action = if is_code { GUID_GENERIC_VERIFY_V2 } else { GUID_HTTPSPROV_ACTION }
+    let action_str = format_guid_braced(action, true)
+    if install {
+        let hkey = reg_open(REG_HKLM, path, true)?
+        let wr = try {
+            reg_set_string(hkey, "DefaultId", action_str)?
+            if !is_code {
+                reg_set_string(hkey, "$$DLL", REG_TRUST_DLL)?
+                reg_set_string(hkey, REG_LOAD_VALUE, REG_ALLOC_FN)?
+                reg_set_string(hkey, REG_FREE_VALUE, REG_FREE_FN)?
+            }
+        }
+        WintrustExtHost.reg_close(hkey)
+        match wr {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+        return
+    }
+    if (try reg_open(REG_HKLM, path, false)) is .Ok(hkey) {
+        let check = try {
+            let cur_id = reg_get_string(hkey, "DefaultId")?
+            if !str_eq_ascii_ci(cur_id, action_str) {
+                false
+            } else if is_code {
+                true
+            } else {
+                let d = reg_get_string(hkey, "$$DLL")?
+                let l = reg_get_string(hkey, REG_LOAD_VALUE)?
+                let f = reg_get_string(hkey, REG_FREE_VALUE)?
+                str_eq_ascii_ci(d, REG_TRUST_DLL) && l == REG_ALLOC_FN && f == REG_FREE_FN
+            }
+        }
+        WintrustExtHost.reg_close(hkey)
+        match check {
+            .Ok(matches) => {
+                if matches { reg_delete_hklm(path)? }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn reg_configure_usages(
+    mut state: WintrustExtState,
+    install: bool,
+) needs { WintrustExtHost } fails { WtErr } {
+    for i in 0u64..4u64 {
+        reg_configure_one_usage(REG_HTTPS_USAGES[i], install)?
+    }
+    reg_configure_one_usage(REG_CODE_SIGNING_OID, install)?
+    state.usage_defaults = install
+}
+
+priv fn op_softpub_dll_register_server(
+    mut state: WintrustExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        for idx in 0u64..9u64 {
+            let id = REG_ACTIONS[idx]
+            let names = reg_entries(id)
+            for i in 0u64..8u64 {
+                if !names[i].is_empty() {
+                    reg_set_entry(id, i, REG_TRUST_DLL, names[i])?
+                }
+            }
+            state.removed_actions[idx] = false
+        }
+        reg_configure_usages(mut state, true)?
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            set_last_error(e.code)
+            S_FALSE
+        }
+    }
+}
+
+priv fn op_softpub_dll_unregister_server(
+    mut state: WintrustExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        for idx in 0u64..9u64 {
+            let id = REG_ACTIONS[idx]
+            state.removed_actions[idx] = true
+            let names = reg_entries(id)
+            for i in 0u64..8u64 {
+                if !names[i].is_empty() {
+                    let spec = RegOwnedKey { dll_val: "$$DLL", fn_val: "$$Function", expected_fn: names[i].clone() }
+                    reg_remove_owned(reg_action_path(id, i), spec)?
+                }
+            }
+        }
+        reg_configure_usages(mut state, false)?
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            set_last_error(e.code)
+            S_FALSE
+        }
+    }
+}
+
+priv fn reg_sip_server(
+    subject: str,
+    install: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        for i in 0u64..5u64 {
+            let suf = REG_SIP_SUFFIXES[i]
+            let subkey = "Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptSIPDll$suf\\$subject"
+            let fn_name = "CryptSIP$suf"
+            if install {
+                let hkey = reg_open(REG_HKLM, subkey, true)?
+                let wr = try {
+                    reg_set_string(hkey, "Dll", REG_TRUST_DLL)?
+                    reg_set_string(hkey, "FuncName", fn_name)?
+                }
+                WintrustExtHost.reg_close(hkey)
+                match wr {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            } else {
+                let spec = RegOwnedKey { dll_val: "Dll", fn_val: "FuncName", expected_fn: fn_name.clone() }
+                reg_remove_owned(subkey, spec)?
+            }
+        }
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            set_last_error(e.code)
+            S_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Usage registration & HTTPS default-data callback pair
+// ---------------------------------------------------------------------------
+
+priv fn reg_read_usage_oid(
+    oid_va: u64,
+) -> str needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let text = g_ascii(oid_va, 256u64)?
+    let seps: [u8; 2] = [47u8, 92u8]
+    if text.is_empty()
+        || str_contains_any_byte(text, seps)
+        || text == "."
+        || text == ".."
+    {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    move text
+}
+
+priv fn op_wintrust_add_default_for_usage(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let oid = reg_read_usage_oid(a.rcx)?
+        let def = a.rdx
+        if g_read_u32(def, 0u64)? != 40u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let action_ptr = g_read_u64(def, 8u64)?
+        let action = g_read_guid(action_ptr, 0u64)?
+        let dll_ptr = g_read_u64(def, 16u64)?
+        let load_ptr = g_read_u64(def, 24u64)?
+        let free_ptr = g_read_u64(def, 32u64)?
+        let dll_val: Option<str> = if dll_ptr != 0u64 { .Some(g_wide(dll_ptr)?) } else { .None }
+        let load_val: Option<str> = if load_ptr != 0u64 { .Some(g_ascii(load_ptr, 1024u64)?) } else { .None }
+        let free_val: Option<str> = if free_ptr != 0u64 { .Some(g_ascii(free_ptr, 1024u64)?) } else { .None }
+        let def_id = format_guid_braced(action, true)
+        let hkey = reg_open(REG_HKLM, reg_usage_path(oid), true)?
+        let last_err: Option<u32> = .None
+        if dll_val is .Some(v) {
+            if (try reg_set_string(hkey, "$$DLL", v)) is .Err(e) { last_err = .Some(e.code) }
+        }
+        if load_val is .Some(v) {
+            if (try reg_set_string(hkey, REG_LOAD_VALUE, v)) is .Err(e) { last_err = .Some(e.code) }
+        }
+        if free_val is .Some(v) {
+            if (try reg_set_string(hkey, REG_FREE_VALUE, v)) is .Err(e) { last_err = .Some(e.code) }
+        }
+        if (try reg_set_string(hkey, "DefaultId", def_id)) is .Err(e) {
+            last_err = .Some(e.code)
+        }
+        WintrustExtHost.reg_close(hkey)
+        if last_err is .Some(code) { fail wt_err(code) }
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn reg_lookup_usage(
+    state: WintrustExtState,
+    oid: str,
+) -> ([u8; 16], bool) needs { WintrustExtHost } fails { WtErr } {
+    let hkey = match try reg_open(REG_HKLM, reg_usage_path(oid), false) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND {
+                if state.usage_defaults {
+                    if oid == REG_CODE_SIGNING_OID {
+                        return (GUID_GENERIC_VERIFY_V2, false)
+                    }
+                    if reg_is_https_usage(oid) {
+                        return (GUID_HTTPSPROV_ACTION, true)
+                    }
+                }
+                fail wt_err(CRYPT_E_NOT_FOUND)
+            }
+            fail e
+        }
+    }
+    let id_res = try reg_get_string(hkey, "DefaultId")
+    let load_res = try reg_get_string(hkey, REG_LOAD_VALUE)
+    let free_res = try reg_get_string(hkey, REG_FREE_VALUE)
+    let dll_res = try reg_get_string(hkey, "$$DLL")
+    WintrustExtHost.reg_close(hkey)
+    let .Ok(id_str) = id_res else { fail wt_err(ERROR_INVALID_DATA) }
+    let .Some(action) = parse_guid_str(id_str) else { fail wt_err(ERROR_INVALID_DATA) }
+    if load_res is .Err(le) && le.code == ERROR_FILE_NOT_FOUND
+        && free_res is .Err(fe) && fe.code == ERROR_FILE_NOT_FOUND
+    {
+        return (action, false)
+    }
+    if load_res is .Ok(l) && free_res is .Ok(f) && dll_res is .Ok(d) {
+        if l == REG_ALLOC_FN
+            && f == REG_FREE_FN
+            && guid_eq(action, GUID_HTTPSPROV_ACTION)
+            && str_eq_ascii_ci(d, REG_TRUST_DLL)
+        {
+            return (action, true)
+        }
+    }
+    fail wt_err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn reg_validate_defusage(
+    out: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if g_read_u32(out, 0u64)? != 40u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_span(out, 40u64, true)?
+}
+
+priv fn reg_owner_has_policy(state: WintrustExtState, owner: u64) -> bool {
+    let ks = state.usage_policies.keys_view()
+    for i in 0u64..ks.len() {
+        if state.usage_policies.get_view(ks[i]) is .Some(v) && v.owner == owner {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reg_fill_usage(
+    mut state: WintrustExtState,
+    out: u64,
+    oid: str,
+    action: [u8; 16],
+    https: bool,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if reg_owner_has_policy(state, out) { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let bytes = Vec.zeroed_u8(36u64)
+    store_slice(mut bytes, 0u64, action)
+    let policy_va = 0u64
+    if https {
+        if !reg_is_https_usage(oid) { fail wt_err(CRYPT_E_NOT_FOUND) }
+        policy_va = heap_alloc_zero(mut state, HTTPS_POLICY_SIZE)
+        if policy_va == 0u64 { fail wt_err(ERROR_OUTOFMEMORY) }
+        let auth_type = if oid == REG_HTTPS_USAGES[1] { 1u32 } else { 2u32 }
+        wr_u32(policy_va + 0u64, HTTPS_POLICY_SIZE.to_u32())
+        wr_u32(policy_va + 4u64, auth_type)
+        wr_u32(policy_va + 8u64, 0u32)
+        wr_u64(policy_va + 16u64, 0u64)
+        store_u64_le(mut bytes, 20u64, policy_va)
+    }
+    if (try g_write_bytes(out, 4u64, bytes.view_of())) is .Err(e) {
+        if policy_va != 0u64 { heap_free_ptr(mut state, policy_va) }
+        fail e
+    }
+    if policy_va != 0u64 {
+        state.usage_policies.insert(policy_va, UsageData { owner: out, oid: oid.clone(), policy_va })
+    }
+}
+
+priv fn reg_free_usage(
+    mut state: WintrustExtState,
+    out: u64,
+    oid: str,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let ptr = g_read_u64(out, 24u64)?
+    if g_read_u64(out, 32u64)? != 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if ptr == 0u64 {
+        let (_, needs_https) = reg_lookup_usage(state, oid)?
+        if needs_https { fail wt_err(ERROR_INVALID_PARAMETER) }
+        return
+    }
+    let ok = match state.usage_policies.get_view(ptr) {
+        .Some(data) => data.owner == out && data.oid == oid && data.policy_va == ptr
+        .None => false
+    }
+    if !ok { fail wt_err(ERROR_INVALID_PARAMETER) }
+    g_put_u64(out, 24u64, 0u64)?
+    let _ = state.usage_policies.remove(ptr)
+    heap_free_ptr(mut state, ptr)
+}
+
+priv fn op_wintrust_get_default_for_usage(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let action = low_u32(a.rcx)
+    let res = try {
+        let oid = reg_read_usage_oid(a.rdx)?
+        let out = a.r8
+        reg_validate_defusage(out)?
+        if action == 1u32 {
+            let (guid, https) = reg_lookup_usage(state, oid)?
+            reg_fill_usage(mut state, out, oid, guid, https)?
+        } else if action == 2u32 {
+            reg_free_usage(mut state, out, oid)?
+        } else {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_softpub_load_def_usage_call_data(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let oid = reg_read_usage_oid(a.rcx)?
+        let out = a.rdx
+        reg_validate_defusage(out)?
+        reg_fill_usage(mut state, out, oid, GUID_HTTPSPROV_ACTION, true)?
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_softpub_free_def_usage_call_data(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let oid = reg_read_usage_oid(a.rcx)?
+        let out = a.rdx
+        reg_validate_defusage(out)?
+        if !reg_is_https_usage(oid) || g_read_u64(out, 24u64)? == 0u64 {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        reg_free_usage(mut state, out, oid)?
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}

@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Export catalog and Win64 ABI dispatch for `win32_wintrust_ext`, cross-checked
+// against db/win32_apis.tsv and Wine 12.0-rc2 dlls/wintrust/wintrust.spec.
+// Copyright 2001 Rein Klazes, 2002 Mike McCormack for CodeWeavers,
+// 2004-2010 Juan Lang, 2008 Hans Leidekker for CodeWeavers, 2016 Mark Jansen,
+// and the Wine project authors.
+
+/// Export catalog (`118` `.FnPtr` exports: `106` `real` + `12` `partial`;
+/// `0` `.DataPtr`; `0` `.Forward`; `0` fixed ordinals), `DllRegistry`
+/// registration, VA/token helpers, and Win64 ABI dispatch for `wintrust.dll`
+/// (Wave W4 slot `0x61`, `0xFFFF_4000_6100_0000`).
+namespace win32_wintrust_ext
+
+/// Exact ASCII-sorted names of the `118` `wintrust.dll` exports registered by
+/// this package (all `db/win32_apis.tsv` `impl` rows minus `WinVerifyTrust` and
+/// `WinVerifyTrustEx`, which are concretely registered in `win32_crypt32`).
+pub const EXPORT_NAMES: [str; 118] = [
+    "CryptCATAdminAcquireContext"
+    "CryptCATAdminAcquireContext2"
+    "CryptCATAdminAddCatalog"
+    "CryptCATAdminCalcHashFromFileHandle"
+    "CryptCATAdminCalcHashFromFileHandle2"
+    "CryptCATAdminEnumCatalogFromHash"
+    "CryptCATAdminReleaseCatalogContext"
+    "CryptCATAdminReleaseContext"
+    "CryptCATAdminRemoveCatalog"
+    "CryptCATAdminResolveCatalogPath"
+    "CryptCATCDFClose"
+    "CryptCATCDFEnumAttributes"
+    "CryptCATCDFEnumAttributesWithCDFTag"
+    "CryptCATCDFEnumCatAttributes"
+    "CryptCATCDFEnumMembers"
+    "CryptCATCDFEnumMembersByCDFTag"
+    "CryptCATCDFEnumMembersByCDFTagEx"
+    "CryptCATCDFOpen"
+    "CryptCATCatalogInfoFromContext"
+    "CryptCATClose"
+    "CryptCATEnumerateAttr"
+    "CryptCATEnumerateCatAttr"
+    "CryptCATEnumerateMember"
+    "CryptCATGetAttrInfo"
+    "CryptCATGetCatAttrInfo"
+    "CryptCATGetMemberInfo"
+    "CryptCATHandleFromStore"
+    "CryptCATOpen"
+    "CryptCATPersistStore"
+    "CryptCATPutAttrInfo"
+    "CryptCATPutCatAttrInfo"
+    "CryptCATPutMemberInfo"
+    "CryptCATStoreFromHandle"
+    "CryptSIPCreateIndirectData"
+    "CryptSIPGetInfo"
+    "CryptSIPGetRegWorkingFlags"
+    "CryptSIPGetSignedDataMsg"
+    "CryptSIPPutSignedDataMsg"
+    "CryptSIPRemoveSignedDataMsg"
+    "CryptSIPVerifyIndirectData"
+    "DriverCleanupPolicy"
+    "DriverInitializePolicy"
+    "FindCertsByIssuer"
+    "GenericChainCertificateTrust"
+    "GenericChainFinalProv"
+    "HTTPSCertificateTrust"
+    "HTTPSFinalProv"
+    "IsCatalogFile"
+    "MsCatConstructHashTag"
+    "MsCatFreeHashTag"
+    "OfficeCleanupPolicy"
+    "OfficeInitializePolicy"
+    "OpenPersonalTrustDBDialog"
+    "SoftpubAuthenticode"
+    "SoftpubCheckCert"
+    "SoftpubCleanup"
+    "SoftpubDefCertInit"
+    "SoftpubDllRegisterServer"
+    "SoftpubDllUnregisterServer"
+    "SoftpubDumpStructure"
+    "SoftpubFreeDefUsageCallData"
+    "SoftpubInitialize"
+    "SoftpubLoadDefUsageCallData"
+    "SoftpubLoadMessage"
+    "SoftpubLoadSignature"
+    "TrustDecode"
+    "TrustFindIssuerCertificate"
+    "TrustFreeDecode"
+    "TrustIsCertificateSelfSigned"
+    "TrustOpenStores"
+    "WTHelperCertCheckValidSignature"
+    "WTHelperCertFindIssuerCertificate"
+    "WTHelperCertIsSelfSigned"
+    "WTHelperCheckCertUsage"
+    "WTHelperGetAgencyInfo"
+    "WTHelperGetFileHandle"
+    "WTHelperGetFileName"
+    "WTHelperGetKnownUsages"
+    "WTHelperGetProvCertFromChain"
+    "WTHelperGetProvPrivateDataFromChain"
+    "WTHelperGetProvSignerFromChain"
+    "WTHelperIsInRootStore"
+    "WTHelperOpenKnownStores"
+    "WTHelperProvDataFromStateData"
+    "WVTAsn1CatMemberInfoDecode"
+    "WVTAsn1CatMemberInfoEncode"
+    "WVTAsn1CatNameValueDecode"
+    "WVTAsn1CatNameValueEncode"
+    "WVTAsn1SpcFinancialCriteriaInfoDecode"
+    "WVTAsn1SpcFinancialCriteriaInfoEncode"
+    "WVTAsn1SpcIndirectDataContentDecode"
+    "WVTAsn1SpcIndirectDataContentEncode"
+    "WVTAsn1SpcLinkDecode"
+    "WVTAsn1SpcLinkEncode"
+    "WVTAsn1SpcMinimalCriteriaInfoDecode"
+    "WVTAsn1SpcMinimalCriteriaInfoEncode"
+    "WVTAsn1SpcPeImageDataDecode"
+    "WVTAsn1SpcPeImageDataEncode"
+    "WVTAsn1SpcSigInfoDecode"
+    "WVTAsn1SpcSigInfoEncode"
+    "WVTAsn1SpcSpAgencyInfoDecode"
+    "WVTAsn1SpcSpAgencyInfoEncode"
+    "WVTAsn1SpcSpOpusInfoDecode"
+    "WVTAsn1SpcSpOpusInfoEncode"
+    "WVTAsn1SpcStatementTypeDecode"
+    "WVTAsn1SpcStatementTypeEncode"
+    "WintrustAddActionID"
+    "WintrustAddDefaultForUsage"
+    "WintrustCertificateTrust"
+    "WintrustGetDefaultForUsage"
+    "WintrustGetRegPolicyFlags"
+    "WintrustLoadFunctionPointers"
+    "WintrustRemoveActionID"
+    "WintrustSetRegPolicyFlags"
+    "mscat32DllRegisterServer"
+    "mscat32DllUnregisterServer"
+    "mssip32DllRegisterServer"
+    "mssip32DllUnregisterServer"
+]
+
+/// Return the exact symbol name for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the slot `id` (`0..EXPORT_COUNT`) for `name` (exact match).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for slot `id` (`wintrust.spec` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Alias of `export_va_by_id` for uniform wiring contract parity.
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va_by_id(id)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` back into its export slot `id`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+priv fn util_callback_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < UTIL_CALLBACK_BASE_INDEX { return .None }
+    let slot = idx - UTIL_CALLBACK_BASE_INDEX
+    if slot >= UTIL_CALLBACK_COUNT { return .None }
+    .Some(slot)
+}
+
+/// True iff `va` is a default-band aligned public export token (`0..118`).
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff `va` is a default-band aligned public export or internal utility
+/// callback token (`128..134`) owned by this package.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || util_callback_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: WintrustExtState) -> Vec<DataExport> {
+    []
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(DLL_WINTRUST, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(DLL_WINTRUST, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Validate `(base, stride)` and register all `118` `.FnPtr` exports on
+/// `wintrust.dll`, preserving existing direct concrete entries and upgrading
+/// `.WineStub` placeholders.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let last_slot = UTIL_CALLBACK_BASE_INDEX + UTIL_CALLBACK_COUNT - 1u64
+    let .Some(span) = checked_mul64(last_slot, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(DLL_WINTRUST, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `118` `wintrust.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+priv fn dispatch_encode_codec(
+    codec: Asn1Codec,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let size_va = Win64Args.stack(a, 0u64)
+    bool_to_rax(wvt_asn1_encode(codec, a.r8, a.r9, size_va))
+}
+
+priv fn dispatch_decode_codec(
+    codec: Asn1Codec,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let flags = low_u32(Win64Args.stack(a, 0u64))
+    let info_va = Win64Args.stack(a, 1u64)
+    let size_va = Win64Args.stack(a, 2u64)
+    bool_to_rax(wvt_asn1_decode(codec, a.r8, low_u32(a.r9), flags, info_va, size_va))
+}
+
+priv fn dispatch_cdf_enum_by_tag(
+    mut state: WintrustExtState,
+    cdf_va: u64,
+    prev_va: u64,
+    cb: u64,
+    member_out: u64,
+    keep_going: bool,
+    reserved: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if reserved != 0u64 || (try g_span(member_out, 8u64, true)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    cdf_enum_members_impl(mut state, cdf_va, true, prev_va, cb, true, member_out, keep_going)
+}
+
+priv fn dispatch_lo(
+    mut state: WintrustExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match id {
+        0u32 => .Some(bool_to_rax(admin_acquire(mut state, a.rcx, a.rdx, 0u64, 0u64, low_u32(a.r8))))
+        1u32 => .Some(bool_to_rax(admin_acquire(
+            mut state,
+            a.rcx,
+            a.rdx,
+            a.r8,
+            a.r9,
+            low_u32(Win64Args.stack(a, 0u64)),
+        )))
+        2u32 => .Some(op_crypt_cat_admin_add_catalog(mut state, a))
+        3u32 => .Some(bool_to_rax(admin_calc_hash(HASH_ALG_SHA1, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        4u32 => .Some(bool_to_rax(op_crypt_cat_admin_calc_hash2(state, a)))
+        5u32 => .Some(op_crypt_cat_admin_enum_catalog_from_hash(mut state, a))
+        6u32 => .Some(bool_to_rax(op_crypt_cat_admin_release_catalog_context(mut state, a)))
+        7u32 => .Some(bool_to_rax(op_crypt_cat_admin_release_context(mut state, a)))
+        8u32 => .Some(bool_to_rax(op_crypt_cat_admin_remove_catalog(state, a)))
+        9u32 => .Some(bool_to_rax(op_crypt_cat_admin_resolve_catalog_path(state, a)))
+        10u32 => .Some(bool_to_rax(op_crypt_cat_cdf_close(mut state, a)))
+        11u32 => .Some(cdf_enum_attrs_impl(mut state, a.rcx, true, a.rdx, false, 0u64, a.r8, a.r9))
+        12u32 => .Some(cdf_enum_attrs_impl(
+            mut state,
+            a.rcx,
+            true,
+            a.r8,
+            true,
+            a.rdx,
+            a.r9,
+            Win64Args.stack(a, 0u64),
+        ))
+        13u32 => .Some(cdf_enum_attrs_impl(mut state, a.rcx, false, 0u64, false, 0u64, a.rdx, a.r8))
+        14u32 => .Some(cdf_enum_members_impl(mut state, a.rcx, false, a.rdx, a.r8, false, 0u64, false))
+        15u32 => .Some(dispatch_cdf_enum_by_tag(
+            mut state,
+            a.rcx,
+            a.rdx,
+            a.r8,
+            a.r9,
+            low_u32(Win64Args.stack(a, 0u64)) != 0u32,
+            0u64,
+        ))
+        16u32 => .Some(dispatch_cdf_enum_by_tag(
+            mut state,
+            a.rcx,
+            a.rdx,
+            a.r8,
+            a.r9,
+            low_u32(Win64Args.stack(a, 0u64)) != 0u32,
+            Win64Args.stack(a, 1u64),
+        ))
+        17u32 => .Some(op_crypt_cat_cdf_open(mut state, a))
+        18u32 => .Some(bool_to_rax(op_crypt_cat_catalog_info_from_context(state, a)))
+        19u32 => .Some(bool_to_rax(op_crypt_cat_close(mut state, a)))
+        20u32 => .Some(cat_enum_attr_common(state, a.rcx, true, a.rdx, a.r8))
+        21u32 => .Some(cat_enum_attr_common(state, a.rcx, false, 0u64, a.rdx))
+        22u32 => .Some(op_crypt_cat_enumerate_member(state, a))
+        23u32 => .Some(cat_get_attr_common(state, a.rcx, true, a.rdx, a.r8))
+        24u32 => .Some(cat_get_attr_common(state, a.rcx, false, 0u64, a.rdx))
+        25u32 => .Some(op_crypt_cat_get_member_info(state, a))
+        26u32 => .Some(op_crypt_cat_handle_from_store(state, a))
+        27u32 => .Some(op_crypt_cat_open(mut state, a))
+        28u32 => .Some(bool_to_rax(op_crypt_cat_persist_store(mut state, a)))
+        29u32 => .Some(cat_put_attr_common(
+            mut state,
+            a.rcx,
+            true,
+            a.rdx,
+            a.r8,
+            low_u32(a.r9),
+            low_u32(Win64Args.stack(a, 0u64)),
+            Win64Args.stack(a, 1u64),
+        ))
+        30u32 => .Some(cat_put_attr_common(
+            mut state,
+            a.rcx,
+            false,
+            0u64,
+            a.rdx,
+            low_u32(a.r8),
+            low_u32(a.r9),
+            Win64Args.stack(a, 0u64),
+        ))
+        31u32 => .Some(op_crypt_cat_put_member_info(mut state, a))
+        32u32 => .Some(op_crypt_cat_store_from_handle(state, a))
+        33u32 => .Some(bool_to_rax(op_crypt_sip_create_indirect_data(a)))
+        34u32 => {
+            op_crypt_sip_get_info(mut state, a)
+            .Some(0u64)
+        }
+        35u32 => {
+            op_wintrust_get_reg_policy_flags(a)
+            .Some(0u64)
+        }
+        36u32 => .Some(bool_to_rax(op_crypt_sip_get_signed_data_msg(mut state, a)))
+        37u32 => .Some(bool_to_rax(op_crypt_sip_put_signed_data_msg(a)))
+        38u32 => .Some(bool_to_rax(op_crypt_sip_remove_signed_data_msg(a)))
+        39u32 => .Some(bool_to_rax(op_crypt_sip_verify_indirect_data(a)))
+        40u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
+        41u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_DRIVER_ACTION_VERIFY)))
+        42u32 => .Some(status_to_rax(op_find_certs_by_issuer(mut state, a)))
+        43u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
+        44u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_BASE)))
+        45u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
+        46u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_SSL)))
+        47u32 => .Some(bool_to_rax(op_is_catalog_file(mut state, a)))
+        48u32 => .Some(bool_to_rax(op_mscat_construct_hash_tag(mut state, a)))
+        49u32 => {
+            op_mscat_free_hash_tag(mut state, a)
+            .Some(0u64)
+        }
+        50u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
+        51u32 => .Some(status_to_rax(prov_init_special(a.rcx, GUID_OFFICESIGN_ACTION)))
+        52u32 => .Some(bool_to_rax(op_open_personal_trust_db_dialog(mut state, a)))
+        53u32 => .Some(status_to_rax(prov_final_policy_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
+        54u32 => .Some(bool_to_rax(op_softpub_check_cert(state, a)))
+        55u32 => .Some(status_to_rax(op_softpub_cleanup(mut state, a)))
+        56u32 => .Some(status_to_rax(op_softpub_initialize(a)))
+        57u32 => .Some(status_to_rax(op_softpub_dll_register_server(mut state)))
+        58u32 => .Some(status_to_rax(op_softpub_dll_unregister_server(mut state)))
+        59u32 => .Some(status_to_rax(op_softpub_dump_structure(a)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_hi(
+    mut state: WintrustExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match id {
+        60u32 => .Some(bool_to_rax(op_softpub_free_def_usage_call_data(mut state, a)))
+        61u32 => .Some(status_to_rax(op_softpub_initialize(a)))
+        62u32 => .Some(bool_to_rax(op_softpub_load_def_usage_call_data(mut state, a)))
+        63u32 => .Some(status_to_rax(op_softpub_load_message(mut state, a)))
+        64u32 => .Some(status_to_rax(op_softpub_load_signature(mut state, a)))
+        65u32 => .Some(bool_to_rax(op_trust_decode(mut state, a)))
+        66u32 => .Some(op_trust_find_issuer_certificate(a))
+        67u32 => .Some(bool_to_rax(op_trust_free_decode(mut state, a)))
+        68u32 => .Some(bool_to_rax(op_trust_is_certificate_self_signed(a)))
+        69u32 => .Some(bool_to_rax(op_trust_open_stores(a)))
+        70u32 => .Some(status_to_rax(op_wt_helper_cert_check_valid_signature(state, a)))
+        71u32 => .Some(op_wt_helper_cert_find_issuer_certificate(a))
+        72u32 => .Some(bool_to_rax(op_wt_helper_cert_is_self_signed(a)))
+        73u32 => .Some(bool_to_rax(op_wt_helper_check_cert_usage(a)))
+        74u32 => .Some(bool_to_rax(op_wt_helper_get_agency_info(a)))
+        75u32 => .Some(op_wt_helper_get_file_handle(a))
+        76u32 => .Some(op_wt_helper_get_file_name(a))
+        77u32 => .Some(bool_to_rax(op_wt_helper_get_known_usages(mut state, a)))
+        78u32 => .Some(op_wt_helper_get_prov_cert_from_chain(a))
+        79u32 => .Some(op_wt_helper_get_prov_private_data_from_chain(a))
+        80u32 => .Some(op_wt_helper_get_prov_signer_from_chain(a))
+        81u32 => .Some(bool_to_rax(op_wt_helper_is_in_root_store(mut state, a)))
+        82u32 => .Some(bool_to_rax(op_wt_helper_open_known_stores(mut state, a)))
+        83u32 => .Some(op_wt_helper_prov_data_from_state_data(state, a))
+        84u32 => .Some(dispatch_decode_codec(.Member, a))
+        85u32 => .Some(dispatch_encode_codec(.Member, a))
+        86u32 => .Some(dispatch_decode_codec(.NameValue, a))
+        87u32 => .Some(dispatch_encode_codec(.NameValue, a))
+        88u32 => .Some(dispatch_decode_codec(.Financial, a))
+        89u32 => .Some(dispatch_encode_codec(.Financial, a))
+        90u32 => .Some(dispatch_decode_codec(.Indirect, a))
+        91u32 => .Some(dispatch_encode_codec(.Indirect, a))
+        92u32 => .Some(dispatch_decode_codec(.Link, a))
+        93u32 => .Some(dispatch_encode_codec(.Link, a))
+        94u32 => .Some(dispatch_decode_codec(.MinimalCriteria, a))
+        95u32 => .Some(dispatch_encode_codec(.MinimalCriteria, a))
+        96u32 => .Some(dispatch_decode_codec(.PeImage, a))
+        97u32 => .Some(dispatch_encode_codec(.PeImage, a))
+        98u32 => .Some(dispatch_decode_codec(.SigInfo, a))
+        99u32 => .Some(dispatch_encode_codec(.SigInfo, a))
+        100u32 => .Some(dispatch_decode_codec(.Agency, a))
+        101u32 => .Some(dispatch_encode_codec(.Agency, a))
+        102u32 => .Some(dispatch_decode_codec(.Opus, a))
+        103u32 => .Some(dispatch_encode_codec(.Opus, a))
+        104u32 => .Some(dispatch_decode_codec(.Statement, a))
+        105u32 => .Some(dispatch_encode_codec(.Statement, a))
+        106u32 => .Some(bool_to_rax(op_wintrust_add_action_id(a)))
+        107u32 => .Some(bool_to_rax(op_wintrust_add_default_for_usage(a)))
+        108u32 => .Some(status_to_rax(prov_cert_trust_stage(mut state, a.rcx, CERT_CHAIN_POLICY_AUTHENTICODE)))
+        109u32 => .Some(bool_to_rax(op_wintrust_get_default_for_usage(mut state, a)))
+        110u32 => {
+            op_wintrust_get_reg_policy_flags(a)
+            .Some(0u64)
+        }
+        111u32 => .Some(bool_to_rax(op_wintrust_load_function_pointers(state, a)))
+        112u32 => .Some(bool_to_rax(op_wintrust_remove_action_id(mut state, a)))
+        113u32 => .Some(bool_to_rax(op_wintrust_set_reg_policy_flags(a)))
+        114u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, true)))
+        115u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_CATALOG, false)))
+        116u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, true)))
+        117u32 => .Some(status_to_rax(reg_sip_server(REG_SIP_PE_IMAGE, false)))
+        _ => .None
+    }
+}
+
+/// Dispatch public export slot `id` (`0..EXPORT_COUNT`) using `WintrustExtHost`.
+/// Returns `.None` if `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: WintrustExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.destroyed { return .None }
+    if id < 60u32 {
+        dispatch_lo(mut state, id, a)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_hi(mut state, id, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch public export slot `id` using fail-closed `WintrustExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: WintrustExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WintrustExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `WintrustExtHost`,
+/// covering both public exports (`0..118`) and internal `CRYPT_PROVIDER_FUNCTIONS`
+/// utility callback tokens (`128..134`).
+pub fn dispatch_va_at_with_host(
+    mut state: WintrustExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if util_callback_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_util_callback(mut state, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a default-band synthetic VA using `WintrustExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: WintrustExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using fail-closed
+/// `WintrustExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: WintrustExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WintrustExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using fail-closed `WintrustExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: WintrustExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a public export by exact symbol name using `WintrustExtHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: WintrustExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a public export by exact symbol name using fail-closed
+/// `WintrustExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: WintrustExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WintrustExtHost.Unavailable } {
+        dispatch_by_name_with_host(mut state, name, a)
+    }
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with `WintrustExtHost`.
+pub fn dispatch_token_with_host(
+    mut state: WintrustExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with fail-closed `WintrustExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: WintrustExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

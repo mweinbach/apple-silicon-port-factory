@@ -1,0 +1,879 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/retail.rs.
+// Guest-local implementations of the 12 retail Windows 10 x64 `wintrust.dll`
+// `partial` exports (replacing Wine 12.0-rc2 dlls/wintrust/wintrust.spec stubs).
+// Copyright 2001 Rein Klazes, 2004-2010 Juan Lang, and the Wine project authors.
+
+/// The 12 `partial` retail `wintrust.dll` exports: `CryptSIPGetInfo`,
+/// `CryptSIPGetRegWorkingFlags`, `MsCatConstructHashTag`, `MsCatFreeHashTag`,
+/// `TrustDecode`, `TrustFreeDecode`, `TrustFindIssuerCertificate`,
+/// `TrustOpenStores`, `WTHelperCheckCertUsage`, `WTHelperGetAgencyInfo`,
+/// `WTHelperIsInRootStore`, and `WTHelperOpenKnownStores`.
+namespace win32_wintrust_ext
+
+priv const RETAIL_LPTR: u32 = 0x0040u32
+priv const RETAIL_MAX_HASH_TAG_BYTES: u32 = 1024u32 * 1024u32
+priv const RETAIL_MAX_DECODE_INPUT: u32 = 16u32 * 1024u32 * 1024u32
+priv const RETAIL_MAX_DECODE_ALLOC: u32 = 16u32 * 1024u32 * 1024u32
+priv const RETAIL_MAX_STORES: u32 = 64u32
+priv const RETAIL_MAX_CERTS_PER_STORE: u64 = 4096u64
+
+priv const CERT_STORE_NO_CRYPT_RELEASE: u32 = 0x0000_0001u32
+priv const CERT_STORE_OPEN_EXISTING: u32 = 0x0000_4000u32
+priv const CERT_STORE_READONLY: u32 = 0x0000_8000u32
+priv const CERT_SYS_CURRENT_USER: u32 = 0x0001_0000u32
+priv const CERT_SYS_LOCAL_MACHINE: u32 = 0x0002_0000u32
+
+priv const CERT_SHA1_HASH_PROP_ID: u32 = 3u32
+priv const CERT_STORE_SIGNATURE_FLAG: u32 = 0x0000_0001u32
+priv const CERT_FIND_EXT_ONLY_EKU: u32 = 0x0000_0002u32
+priv const CERT_FIND_PROP_ONLY_EKU: u32 = 0x0000_0004u32
+
+priv const CONF_SIG: u32 = 0x1000_0000u32
+priv const CONF_TIME: u32 = 0x0100_0000u32
+priv const CONF_TIMENEST: u32 = 0x0010_0000u32
+priv const CONF_AUTHIDEXT: u32 = 0x0001_0000u32
+priv const CONF_HYGIENE: u32 = 0x0000_1000u32
+priv const CONF_HIGHEST: u32 = 0x1111_1000u32
+
+priv const SPC_SP_AGENCY_INFO_STRUCT: u64 = 2000u64
+priv const WTCI_DONT_OPEN_STORES: u32 = 0x0000_0001u32
+priv const WTCI_OPEN_ONLY_ROOT: u32 = 0x0000_0002u32
+
+priv const OID_STR_AGENCY_INFO: str = "1.3.6.1.4.1.311.2.1.10"
+priv const OID_STR_YESNO_TRUST: str = "1.3.6.1.4.1.311.10.4.1"
+priv const OID_STR_AKI_V1: str = "2.5.29.1"
+priv const OID_STR_AKI_V2: str = "2.5.29.35"
+
+priv const RETAIL_KNOWN_STORE_LOCS: [u32; 5] = [
+    CERT_SYS_CURRENT_USER
+    CERT_SYS_CURRENT_USER
+    CERT_SYS_CURRENT_USER
+    CERT_SYS_CURRENT_USER
+    CERT_SYS_LOCAL_MACHINE
+]
+priv const RETAIL_KNOWN_STORE_NAMES: [str; 5] = ["ROOT", "TRUST", "CA", "MY", "MY"]
+priv const RETAIL_KNOWN_STORE_PROTECTED: [bool; 5] = [true, true, true, false, false]
+
+priv fn retail_open_known_store(h_prov: u64, index: u64) -> u64 needs { WintrustExtHost } {
+    if index >= 5u64 { return 0u64 }
+    let loc = RETAIL_KNOWN_STORE_LOCS[index]
+    let name = RETAIL_KNOWN_STORE_NAMES[index]
+    let ro_flags = loc | CERT_STORE_READONLY | CERT_STORE_NO_CRYPT_RELEASE
+    if RETAIL_KNOWN_STORE_PROTECTED[index] {
+        return WintrustExtHost.cert_open_store_system(h_prov, ro_flags, name)
+    }
+    let rw_flags = loc | CERT_STORE_OPEN_EXISTING | CERT_STORE_NO_CRYPT_RELEASE
+    let store = WintrustExtHost.cert_open_store_system(h_prov, rw_flags, name)
+    if store != 0u64 { return store }
+    WintrustExtHost.cert_open_store_system(h_prov, ro_flags, name)
+}
+
+priv fn retail_close_stores(handles: [u64]) needs { WintrustExtHost } {
+    for i in 0u64..handles.len() {
+        if handles[i] != 0u64 {
+            WintrustExtHost.cert_close_store(handles[i])
+        }
+    }
+}
+
+/// Extract an X.509 v3 extension's OCTET STRING payload from `pCertInfo.rgExtension`
+/// first, falling back to `pCertContext.pbCertEncoded` DER when absent.
+priv fn retail_find_cert_ext(
+    cert_ctx: u64,
+    cert_info: u64,
+    oid: str,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Ok(c_ext) = try g_read_u32(cert_info, 0xC0u64) else { return .None }
+    let .Ok(rg_ext) = try g_read_u64(cert_info, 0xC8u64) else { return .None }
+    if c_ext > 0u32 && c_ext <= 256u32 && rg_ext != 0u64 {
+        for i in 0u64..c_ext.to_u64() {
+            let .Ok(ext_g) = try g_add(rg_ext, i * 32u64) else { return .None }
+            let .Ok(oid_ptr) = try g_read_u64(ext_g, 0u64) else { return .None }
+            let .Ok(cur_oid) = try g_ascii(oid_ptr, 256u64) else { return .None }
+            if cur_oid != oid { continue }
+            let .Ok(cb) = try g_read_u32(ext_g, 16u64) else { return .None }
+            let .Ok(pb) = try g_read_u64(ext_g, 24u64) else { return .None }
+            return (try g_read_bytes(pb, cb.to_u64(), MAX_CERT_DER_BYTES)).ok()
+        }
+    }
+    let .Ok(cb_der_u32) = try g_read_u32(cert_ctx, 0x10u64) else { return .None }
+    let cb_der = cb_der_u32.to_u64()
+    if cb_der == 0u64 || cb_der > MAX_CERT_DER_BYTES { return .None }
+    let .Ok(pb_der) = try g_read_u64(cert_ctx, 0x08u64) else { return .None }
+    let .Ok(der) = try g_read_bytes(pb_der, cb_der, MAX_CERT_DER_BYTES) else { return .None }
+    let .Some((outer, rest)) = parse_der_item(der.view_of()) else { return .None }
+    if rest != der.len() { return .None }
+    let .Some(parsed) = parse_x509_cert(der.view_of(), outer) else { return .None }
+    let tbs = parsed.tbs_raw.view_of()
+    let .Some((tbs_e, _)) = parse_der_item(tbs) else { return .None }
+    if tbs_e.tag_byte != 0x30u8 { return .None }
+    let .Some(tbs_kids) = der_children_bounded(tbs, tbs_e.val_start, tbs_e.val_end, 16u64) else {
+        return .None
+    }
+    let start = if tbs_kids.len() > 0u64 && tbs_kids[0].tag_byte == 0xA0u8 { 1u64 } else { 0u64 }
+    let explicit: Option<DerItem> = .None
+    let ti = start + 6u64
+    while ti < tbs_kids.len() {
+        if tbs_kids[ti].tag_byte == 0xA3u8 {
+            explicit = .Some(tbs_kids[ti])
+            break
+        }
+        ti += 1u64
+    }
+    let .Some(exp) = explicit else { return .None }
+    let .Some((ext_seq, _)) = parse_der_at(tbs, exp.val_start, exp.val_end) else { return .None }
+    if ext_seq.tag_byte != 0x30u8 { return .None }
+    let .Some(exts) = der_children_bounded(tbs, ext_seq.val_start, ext_seq.val_end, 256u64) else {
+        return .None
+    }
+    for i in 0u64..exts.len() {
+        let ex = exts[i]
+        if ex.tag_byte != 0x30u8 { continue }
+        let .Some(kids) = der_children_bounded(tbs, ex.val_start, ex.val_end, 4u64) else {
+            return .None
+        }
+        if kids.len() < 2u64 || kids[0].tag_byte != 0x06u8 { continue }
+        if decode_oid_str(tbs[kids[0].val_start..kids[0].val_end]) != oid { continue }
+        let val_e = if kids.len() == 2u64 {
+            kids[1]
+        } else if kids[1].tag_byte == 0x01u8 {
+            kids[2]
+        } else {
+            continue
+        }
+        if val_e.tag_byte == 0x04u8 {
+            return .Some(clone_bytes(tbs[val_e.val_start..val_e.val_end]))
+        }
+    }
+    .None
+}
+
+priv fn retail_check_aki_match(
+    v2: bool,
+    child_ctx: u64,
+    child_info: u64,
+    issuer_info: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let oid = if v2 { OID_STR_AKI_V2 } else { OID_STR_AKI_V1 }
+    let .Some(ext) = retail_find_cert_ext(child_ctx, child_info, oid) else { return false }
+    let eb = ext.view_of()
+    let .Some((seq, rest)) = parse_der_item(eb) else { return false }
+    if seq.tag_byte != 0x30u8 || rest != eb.len() { return false }
+    let .Some(kids) = der_children_bounded(eb, seq.val_start, seq.val_end, 8u64) else {
+        return false
+    }
+    let has_name = false
+    let name_s = 0u64
+    let name_e = 0u64
+    let has_ser = false
+    let ser_s = 0u64
+    let ser_e = 0u64
+    for i in 0u64..kids.len() {
+        let f = kids[i]
+        if f.tag_byte == 0xA1u8 && !has_name {
+            if v2 {
+                let .Some(alts) = der_children_bounded(eb, f.val_start, f.val_end, 128u64) else {
+                    return false
+                }
+                for j in 0u64..alts.len() {
+                    if alts[j].tag_byte == 0xA4u8 {
+                        has_name = true
+                        name_s = alts[j].val_start
+                        name_e = alts[j].val_end
+                        break
+                    }
+                }
+            } else {
+                has_name = true
+                name_s = f.val_start
+                name_e = f.val_end
+            }
+        } else if f.tag_byte == 0x82u8 && !has_ser {
+            has_ser = true
+            ser_s = f.val_start
+            ser_e = f.val_end
+        }
+    }
+    if !has_name || !has_ser || name_e <= name_s || ser_e <= ser_s { return false }
+    let .Ok(iss_name_cb) = try g_read_u32(issuer_info, 0x30u64) else { return false }
+    let .Ok(iss_name_pb) = try g_read_u64(issuer_info, 0x38u64) else { return false }
+    let .Ok(iss_name) = try g_read_bytes(iss_name_pb, iss_name_cb.to_u64(), MAX_CERT_DER_BYTES) else {
+        return false
+    }
+    let .Ok(iss_ser_cb) = try g_read_u32(issuer_info, 0x08u64) else { return false }
+    let .Ok(iss_ser_pb) = try g_read_u64(issuer_info, 0x10u64) else { return false }
+    let .Ok(iss_ser_le) = try g_read_bytes(iss_ser_pb, iss_ser_cb.to_u64(), MAX_CERT_DER_BYTES) else {
+        return false
+    }
+    let aki_name = eb[name_s..name_e]
+    let name_ok = if v2 {
+        slice_eq(aki_name, iss_name.view_of())
+    } else {
+        let wrapped = der_tag(0x30u8, aki_name)
+        slice_eq(wrapped.view_of(), iss_name.view_of()) || slice_eq(aki_name, iss_name.view_of())
+    }
+    if !name_ok { return false }
+    let aki_ser_le = reverse_bytes(eb[ser_s..ser_e])
+    compare_integer_blob_le(aki_ser_le.view_of(), iss_ser_le.view_of())
+}
+
+priv fn retail_score_issuer(
+    child_ctx: u64,
+    child_info: u64,
+    issuer_ctx: u64,
+    verify_ft: u64,
+    sig_check_flags: u32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let conf = 0u32
+    if (sig_check_flags & CERT_STORE_SIGNATURE_FLAG) == 0u32 {
+        conf = conf | CONF_SIG
+    }
+    let .Ok(issuer_info) = try g_read_u64(issuer_ctx, 0x18u64) else {
+        return (conf, if (conf & CONF_SIG) == 0u32 { TRUST_E_CERT_SIGNATURE_U32 } else { 0u32 })
+    }
+    if (try g_span(issuer_info, CERT_INFO_SIZE, false)).is_err() {
+        return (conf, if (conf & CONF_SIG) == 0u32 { TRUST_E_CERT_SIGNATURE_U32 } else { 0u32 })
+    }
+    if (try g_read_u64(issuer_info, 0x40u64)) is .Ok(iss_nb)
+        && (try g_read_u64(issuer_info, 0x48u64)) is .Ok(iss_na)
+    {
+        if verify_ft >= iss_nb && verify_ft <= iss_na {
+            conf = conf | CONF_TIME
+        }
+        if (try g_read_u64(child_info, 0x40u64)) is .Ok(ch_nb)
+            && (try g_read_u64(child_info, 0x48u64)) is .Ok(ch_na)
+        {
+            if ch_nb >= iss_nb && ch_na <= iss_na {
+                conf = conf | CONF_TIMENEST
+            }
+        }
+    }
+    if retail_check_aki_match(false, child_ctx, child_info, issuer_info)
+        || retail_check_aki_match(true, child_ctx, child_info, issuer_info)
+    {
+        conf = conf | CONF_AUTHIDEXT
+    }
+    if (conf & CONF_SIG) == 0u32 {
+        (conf, TRUST_E_CERT_SIGNATURE_U32)
+    } else {
+        if (conf & CONF_AUTHIDEXT) != 0u32 {
+            conf = conf | CONF_HYGIENE
+        }
+        (conf, 0u32)
+    }
+}
+
+priv fn retail_valid_blob(
+    base: u64,
+    len_off: u64,
+    ptr_off: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Ok(n) = try g_read_u32(base, len_off) else { return false }
+    if n == 0u32 || n.to_u64() > MAX_CERT_DER_BYTES { return false }
+    let .Ok(p) = try g_read_u64(base, ptr_off) else { return false }
+    (try g_span(p, n.to_u64(), false)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 retail functions (12)
+// ---------------------------------------------------------------------------
+
+priv fn op_crypt_sip_get_info(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let out = a.rcx
+    if (try g_span(out, 16u64, true)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return
+    }
+    if state.sip_guids_va == 0u64 {
+        let va = heap_alloc_zero(mut state, 96u64)
+        if va == 0u64 {
+            set_last_error(ERROR_OUTOFMEMORY)
+            return
+        }
+        write_bytes_slice(va + 0u64, GUID_SUBJ_PE_IMAGE)
+        write_bytes_slice(va + 16u64, GUID_SUBJ_CABINET)
+        write_bytes_slice(va + 32u64, GUID_SUBJ_FLAT)
+        write_bytes_slice(va + 48u64, GUID_SUBJ_CATALOG)
+        write_bytes_slice(va + 64u64, GUID_SUBJ_SSPKG)
+        write_bytes_slice(va + 80u64, GUID_SUBJ_BUILTIN6)
+        state.sip_guids_va = va
+    }
+    let _ = (try g_put_u32(out, 0u64, 16u32)).is_ok()
+    let _ = (try g_put_u32(out, 4u64, 6u32)).is_ok()
+    let _ = (try g_put_u64(out, 8u64, state.sip_guids_va)).is_ok()
+}
+
+priv fn retail_alloc_local(
+    mut state: WintrustExtState,
+    flags: u32,
+    size: u64,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match WintrustExtHost.local_alloc(flags, size) {
+        .Some(va) => (va, true)
+        .None => (heap_alloc_zero(mut state, size), false)
+    }
+}
+
+priv fn retail_free_local(
+    mut state: WintrustExtState,
+    va: u64,
+    from_host: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if va == 0u64 { return true }
+    if from_host {
+        WintrustExtHost.local_free(va)
+    } else {
+        heap_free_ptr(mut state, va)
+        true
+    }
+}
+
+priv fn op_mscat_construct_hash_tag(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let cb_digest = low_u32(a.rcx)
+    let pb_digest = a.rdx
+    let out = a.r8
+    if (try g_span(out, 8u64, true)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if cb_digest > RETAIL_MAX_HASH_TAG_BYTES {
+        return fail_bool(E_OUTOFMEMORY_U32)
+    }
+    let digest: Vec<u8> = if cb_digest == 0u32 {
+        []
+    } else {
+        match try g_read_bytes(pb_digest, cb_digest.to_u64(), RETAIL_MAX_HASH_TAG_BYTES.to_u64()) {
+            .Ok(b) => move b
+            .Err(e) => return fail_bool(e.code)
+        }
+    }
+    let n = digest.len()
+    let byte_len = (n * 2u64 + 1u64) * 2u64
+    let (mem, from_host) = retail_alloc_local(mut state, 0u32, byte_len)
+    if mem == 0u64 { return fail_bool(E_OUTOFMEMORY_U32) }
+    let encoded = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..n {
+        let b = digest[i]
+        encoded.push_u16_le(HEX_UPPER[(b >> 4u8).to_u64()].to_u16())
+        encoded.push_u16_le(HEX_UPPER[(b & 0x0Fu8).to_u64()].to_u16())
+    }
+    encoded.push_u16_le(0u16)
+    let wr_ok = (try g_write_bytes(mem, 0u64, encoded.view_of())).is_ok()
+        && (try g_put_u64(out, 0u64, mem)).is_ok()
+    if !wr_ok {
+        let _ = retail_free_local(mut state, mem, from_host)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !from_host {
+        state.local_hash_tags.insert(mem, true)
+    }
+    WIN32_TRUE
+}
+
+priv fn op_mscat_free_hash_tag(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let ptr = a.rcx
+    if ptr == 0u64 { return }
+    if state.local_hash_tags.remove(ptr).is_some() {
+        heap_free_ptr(mut state, ptr)
+    } else {
+        let _ = WintrustExtHost.local_free(ptr)
+    }
+}
+
+priv fn op_trust_decode(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let out_ptr = a.rdx
+    let out_cb = a.r8
+    let cb_hint = low_u32(a.r9)
+    let encoding = low_u32(Win64Args.stack(a, 0u64))
+    let struct_type = Win64Args.stack(a, 1u64)
+    let pb_encoded = Win64Args.stack(a, 2u64)
+    let cb_encoded = low_u32(Win64Args.stack(a, 3u64))
+    let dw_flags = low_u32(Win64Args.stack(a, 4u64))
+    if (try g_span(out_ptr, 8u64, true)).is_err()
+        || (try g_span(out_cb, 4u64, true)).is_err()
+        || spans_overlap(out_ptr, 8u64, out_cb, 4u64)
+        || struct_type == 0u64
+        || cb_encoded > RETAIL_MAX_DECODE_INPUT
+        || (cb_encoded > 0u32 && (try g_span(pb_encoded, cb_encoded.to_u64(), false)).is_err())
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if struct_type > 0xFFFFu64 && (try g_ascii(struct_type, 256u64)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (try g_put_u64(out_ptr, 0u64, 0u64)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if cb_hint > RETAIL_MAX_DECODE_ALLOC {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let encoded: Vec<u8> = if cb_encoded > 0u32 {
+        read_bytes_vec(pb_encoded, cb_encoded.to_u64())
+    } else {
+        []
+    }
+    let cap = cb_hint
+    if cap == 0u32 {
+        let probe = decode_object_builtin_or_host(
+            encoding,
+            struct_type,
+            encoded.view_of(),
+            pb_encoded,
+            dw_flags,
+            0u64,
+            0u32,
+        )
+        if !probe.ok {
+            if probe.err != 0u32 { set_last_error(probe.err) }
+            return WIN32_FALSE
+        }
+        if probe.val == 0u32 { return fail_bool(ERROR_INVALID_DATA) }
+        if probe.val > RETAIL_MAX_DECODE_ALLOC { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        cap = probe.val
+    }
+    for attempt in 0u64..2u64 {
+        let (buf, from_host) = retail_alloc_local(mut state, RETAIL_LPTR, cap.to_u64())
+        if buf == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        set_last_error(0u32)
+        let r = decode_object_builtin_or_host(
+            encoding,
+            struct_type,
+            encoded.view_of(),
+            pb_encoded,
+            dw_flags,
+            buf,
+            cap,
+        )
+        if r.ok && r.val <= cap {
+            state.decode_allocs.insert(buf, from_host)
+            let wr_ok = (try g_put_u64(out_ptr, 0u64, buf)).is_ok()
+                && (try g_put_u32(out_cb, 0u64, r.val)).is_ok()
+            if !wr_ok {
+                let _ = state.decode_allocs.remove(buf)
+                let _ = retail_free_local(mut state, buf, from_host)
+                let _ = (try g_put_u64(out_ptr, 0u64, 0u64)).is_ok()
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            return WIN32_TRUE
+        }
+        let _ = retail_free_local(mut state, buf, from_host)
+        if (r.ok || r.err == ERROR_MORE_DATA)
+            && r.val > cap
+            && r.val <= RETAIL_MAX_DECODE_ALLOC
+            && attempt == 0u64
+        {
+            cap = r.val
+            continue
+        }
+        if r.val > RETAIL_MAX_DECODE_ALLOC {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        } else if r.err != 0u32 {
+            set_last_error(r.err)
+        }
+        return WIN32_FALSE
+    }
+    WIN32_FALSE
+}
+
+priv fn op_trust_free_decode(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let slot = a.rdx
+    let .Ok(ptr) = try g_read_u64(slot, 0u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (try g_span(slot, 8u64, true)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if ptr == 0u64 { return WIN32_TRUE }
+    let .Some(from_host) = state.decode_allocs.remove(ptr) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (try g_put_u64(slot, 0u64, 0u64)).is_err() {
+        state.decode_allocs.insert(ptr, from_host)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !retail_free_local(mut state, ptr, from_host) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn op_trust_find_issuer_certificate(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let child = a.rcx
+    let c_stores = low_u32(a.r8)
+    let stores = a.r9
+    let verify_va = Win64Args.stack(a, 0u64)
+    let conf_out = Win64Args.stack(a, 1u64)
+    let err_out = Win64Args.stack(a, 2u64)
+    let dw_reserved = low_u32(Win64Args.stack(a, 3u64))
+    if child == 0u64
+        || stores == 0u64
+        || verify_va == 0u64
+        || dw_reserved != 0u32
+        || c_stores > RETAIL_MAX_STORES
+        || (try g_span(child, CERT_CONTEXT_SIZE, false)).is_err()
+        || (try g_span(stores, c_stores.to_u64() * 8u64, false)).is_err()
+        || (conf_out != 0u64 && (try g_span(conf_out, 4u64, true)).is_err())
+        || (err_out != 0u64 && (try g_span(err_out, 4u64, true)).is_err())
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Ok(verify_ft) = try g_read_u64(verify_va, 0u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Ok(child_info) = try g_read_u64(child, 0x18u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if (try g_span(child_info, CERT_INFO_SIZE, false)).is_err()
+        || !retail_valid_blob(child, 0x10u64, 0x08u64)
+        || !retail_valid_blob(child_info, 0x30u64, 0x38u64)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if err_out != 0u64 && (try g_put_u32(err_out, 0u64, 0u32)).is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let best_cert = 0u64
+    let best_conf = 0u32
+    let best_err = 0u32
+    for i in 0u64..c_stores.to_u64() {
+        let .Ok(store) = try g_read_u64(stores, i * 8u64) else { break }
+        if store == 0u64 { continue }
+        let prev = 0u64
+        for _ in 0u64..RETAIL_MAX_CERTS_PER_STORE {
+            let r = WintrustExtHost.cert_get_issuer_from_store(store, child, prev, CERT_STORE_SIGNATURE_FLAG)
+            let cand = r.ctx
+            prev = cand
+            if cand == 0u64 { break }
+            let (cand_conf, cand_err) = retail_score_issuer(child, child_info, cand, verify_ft, r.out_flags)
+            if cand_conf > best_conf {
+                if best_cert != 0u64 {
+                    WintrustExtHost.cert_free_context(best_cert)
+                }
+                best_cert = WintrustExtHost.cert_duplicate_context(cand)
+                best_conf = cand_conf
+                best_err = cand_err
+            }
+            if cand_conf >= CONF_HIGHEST {
+                WintrustExtHost.cert_free_context(cand)
+                if err_out != 0u64 { let _ = (try g_put_u32(err_out, 0u64, best_err)).is_ok() }
+                if conf_out != 0u64 { let _ = (try g_put_u32(conf_out, 0u64, best_conf)).is_ok() }
+                return best_cert
+            }
+        }
+        if prev != 0u64 {
+            WintrustExtHost.cert_free_context(prev)
+        }
+    }
+    if err_out != 0u64 { let _ = (try g_put_u32(err_out, 0u64, best_err)).is_ok() }
+    if conf_out != 0u64 { let _ = (try g_put_u32(conf_out, 0u64, best_conf)).is_ok() }
+    best_cert
+}
+
+priv fn retail_open_all_known_stores(h_prov: u64) -> Option<Vec<u64>> needs { WintrustExtHost } {
+    let root = retail_open_known_store(h_prov, 0u64)
+    if root == 0u64 { return .None }
+    let opened: Vec<u64> = Vec.with_capacity(5u64)
+    opened.push(root)
+    for idx in 1u64..5u64 {
+        let h = retail_open_known_store(h_prov, idx)
+        if h != 0u64 { opened.push(h) }
+    }
+    .Some(move opened)
+}
+
+priv fn op_trust_open_stores(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let h_prov = a.rcx
+    let count_out = a.rdx
+    let stores_out = a.r8
+    let dw_flags = low_u32(a.r9)
+    if (try g_span(count_out, 4u64, true)).is_err() || dw_flags != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(opened) = retail_open_all_known_stores(h_prov) else {
+        return fail_bool(TRUST_E_SYSTEM_ERROR_U32)
+    }
+    let total = opened.len().to_u32()
+    if stores_out == 0u64 {
+        let _ = (try g_put_u32(count_out, 0u64, total)).is_ok()
+        retail_close_stores(opened.view_of())
+        set_last_error(ERROR_MORE_DATA)
+        return WIN32_TRUE
+    }
+    let .Ok(cap) = try g_read_u32(count_out, 0u64) else {
+        retail_close_stores(opened.view_of())
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if cap < total {
+        let _ = (try g_put_u32(count_out, 0u64, total)).is_ok()
+        retail_close_stores(opened.view_of())
+        return fail_bool(ERROR_MORE_DATA)
+    }
+    let span = opened.len() * 8u64
+    if (try g_span(stores_out, span, true)).is_err()
+        || spans_overlap(stores_out, span, count_out, 4u64)
+    {
+        retail_close_stores(opened.view_of())
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..opened.len() {
+        if (try g_put_u64(stores_out, i * 8u64, opened[i])).is_err() {
+            retail_close_stores(opened.view_of())
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let _ = (try g_put_u32(count_out, 0u64, total)).is_ok()
+    WIN32_TRUE
+}
+
+priv fn str_vec_contains(xs: [str], want: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == want { return true }
+    }
+    false
+}
+
+priv fn op_wt_helper_check_cert_usage(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let cert = a.rcx
+    let oid_va = a.rdx
+    if (try g_span(cert, CERT_CONTEXT_SIZE, false)).is_err() || oid_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(target_oid) = try g_ascii(oid_va, 128u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if target_oid.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let ext = WintrustExtHost.cert_get_eku_oids(cert, CERT_FIND_EXT_ONLY_EKU)
+    if ext.kind < 0i32 {
+        return fail_bool(if ext.err != 0u32 { ext.err } else { ERROR_INVALID_PARAMETER })
+    }
+    if ext.kind > 0i32 && !str_vec_contains(ext.oids.view_of(), target_oid) {
+        return fail_bool(CERT_E_WRONG_USAGE_U32)
+    }
+    let prop = WintrustExtHost.cert_get_eku_oids(cert, CERT_FIND_PROP_ONLY_EKU)
+    if prop.kind < 0i32 {
+        return fail_bool(if prop.err != 0u32 { prop.err } else { ERROR_INVALID_PARAMETER })
+    }
+    if prop.kind > 0i32 {
+        if str_vec_contains(prop.oids.view_of(), OID_STR_YESNO_TRUST)
+            || !str_vec_contains(prop.oids.view_of(), target_oid)
+        {
+            return fail_bool(CERT_E_WRONG_USAGE_U32)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn op_wt_helper_get_agency_info(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let cert = a.rcx
+    let cb_slot = a.rdx
+    let out_va = a.r8
+    if (try g_span(cert, CERT_CONTEXT_SIZE, false)).is_err()
+        || (try g_span(cb_slot, 4u64, true)).is_err()
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(caller_cap) = try g_read_u32(cb_slot, 0u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (try g_put_u32(cb_slot, 0u64, 0u32)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(cert_info) = try g_read_u64(cert, 0x18u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (try g_span(cert_info, CERT_INFO_SIZE, false)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(ext_bytes) = retail_find_cert_ext(cert, cert_info, OID_STR_AGENCY_INFO) else {
+        return WIN32_FALSE
+    }
+    let probe = decode_object_builtin_or_host(
+        X509_ASN_ENCODING,
+        SPC_SP_AGENCY_INFO_STRUCT,
+        ext_bytes.view_of(),
+        0u64,
+        0u32,
+        0u64,
+        0u32,
+    )
+    if !probe.ok || probe.val == 0u32 {
+        if !probe.ok && probe.err != 0u32 { set_last_error(probe.err) }
+        return WIN32_FALSE
+    }
+    let needed = probe.val
+    if (try g_put_u32(cb_slot, 0u64, needed)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if out_va == 0u64 || caller_cap < needed {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if (try g_span(out_va, needed.to_u64(), true)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let r = decode_object_builtin_or_host(
+        X509_ASN_ENCODING,
+        SPC_SP_AGENCY_INFO_STRUCT,
+        ext_bytes.view_of(),
+        0u64,
+        0u32,
+        out_va,
+        caller_cap,
+    )
+    if r.ok {
+        let _ = (try g_put_u32(cb_slot, 0u64, r.val)).is_ok()
+        WIN32_TRUE
+    } else {
+        if r.err != 0u32 { set_last_error(r.err) }
+        WIN32_FALSE
+    }
+}
+
+priv fn op_wt_helper_is_in_root_store(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let prov = a.rcx
+    let cert = a.rdx
+    if (try g_span(prov, PROVIDER_SIZE, false)).is_err()
+        || (try g_span(cert, CERT_CONTEXT_SIZE, false)).is_err()
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(ch_stores) = try g_read_u32(prov, PD_OFF_CH_STORES) else { return WIN32_FALSE }
+    if ch_stores < 1u32 { return WIN32_FALSE }
+    let .Ok(pah_stores) = try g_read_u64(prov, PD_OFF_STORES) else { return WIN32_FALSE }
+    let .Ok(h_root) = try g_read_u64(pah_stores, 0u64) else { return WIN32_FALSE }
+    if h_root == 0u64 { return WIN32_FALSE }
+    let .Ok(cert_store) = try g_read_u64(cert, 0x20u64) else { return WIN32_FALSE }
+    if cert_store == h_root { return WIN32_TRUE }
+    let probe = WintrustExtHost.cert_get_property(cert, CERT_SHA1_HASH_PROP_ID, 0u64, 0u32)
+    if !probe.ok || probe.val == 0u32 || probe.val > 1024u32 { return WIN32_FALSE }
+    let sz = probe.val.to_u64()
+    let tmp = heap_alloc_zero(mut state, sz)
+    if tmp == 0u64 { return WIN32_FALSE }
+    let got = WintrustExtHost.cert_get_property(cert, CERT_SHA1_HASH_PROP_ID, tmp, probe.val)
+    if !got.ok || got.val == 0u32 || got.val > probe.val {
+        heap_free_ptr(mut state, tmp)
+        return WIN32_FALSE
+    }
+    let sha1 = read_bytes_vec(tmp, got.val.to_u64())
+    heap_free_ptr(mut state, tmp)
+    let encoding = (try g_read_u32(prov, PD_OFF_ENCODING)).ok() ?? X509_ASN_ENCODING
+    let found = WintrustExtHost.cert_find_by_sha1(h_root, encoding, sha1.view_of())
+    if found == 0u64 {
+        WIN32_FALSE
+    } else {
+        WintrustExtHost.cert_free_context(found)
+        WIN32_TRUE
+    }
+}
+
+priv fn retail_append_owned_store(
+    mut state: WintrustExtState,
+    prov: u64,
+    store: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if store == 0u64 { return false }
+    let res = try prov_add_store(mut state, prov, store)
+    WintrustExtHost.cert_close_store(store)
+    match res {
+        .Ok(_) => true
+        .Err(e) => {
+            set_last_error(e.code)
+            false
+        }
+    }
+}
+
+priv fn op_wt_helper_open_known_stores(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let prov = a.rcx
+    if (try g_span(prov, PROVIDER_SIZE, true)).is_err() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(cb_struct) = try g_read_u32(prov, 0u64) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if cb_struct != 0u32 && cb_struct.to_u64() < PROVIDER_SIZE {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let h_prov = (try g_read_u64(prov, PD_OFF_HPROV)).ok() ?? 0u64
+    if (try g_read_u64(prov, PD_OFF_WTD)) is .Ok(wtd) && wtd != 0u64 {
+        if (try g_span(wtd, 48u64, false)).is_ok() {
+            let choice = try g_read_u32(wtd, 0x20u64)
+            if choice is .Ok(cv) && cv == WTD_CHOICE_CERT {
+                if (try g_read_u64(wtd, 0x28u64)) is .Ok(p_cert) && p_cert != 0u64 {
+                    if (try g_span(p_cert, 4u64, false)).is_ok() {
+                        let pcb = (try g_read_u32(p_cert, 0u64)).ok() ?? 0u32
+                        if pcb > 0x28u32 && (try g_span(p_cert, 0x2Cu64, false)).is_ok() {
+                            let cflags = (try g_read_u32(p_cert, 0x28u64)).ok() ?? 0u32
+                            if (cflags & WTCI_DONT_OPEN_STORES) != 0u32 {
+                                let mem = WintrustExtHost.cert_open_store_mem()
+                                return if retail_append_owned_store(mut state, prov, mem) {
+                                    WIN32_TRUE
+                                } else {
+                                    WIN32_FALSE
+                                }
+                            }
+                            if (cflags & WTCI_OPEN_ONLY_ROOT) != 0u32 {
+                                let root = retail_open_known_store(h_prov, 0u64)
+                                return if retail_append_owned_store(mut state, prov, root) {
+                                    WIN32_TRUE
+                                } else {
+                                    WIN32_FALSE
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(opened) = retail_open_all_known_stores(h_prov) else {
+        set_last_error(TRUST_E_SYSTEM_ERROR_U32)
+        return WIN32_FALSE
+    }
+    if opened.is_empty() { return WIN32_FALSE }
+    let all_ok = true
+    for i in 0u64..opened.len() {
+        let h = opened[i]
+        if all_ok {
+            if !retail_append_owned_store(mut state, prov, h) {
+                all_ok = false
+            }
+        } else if h != 0u64 {
+            WintrustExtHost.cert_close_store(h)
+        }
+    }
+    if all_ok { WIN32_TRUE } else { WIN32_FALSE }
+}

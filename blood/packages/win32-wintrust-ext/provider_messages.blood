@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/provider/messages.rs.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/softpub.c.
+// Copyright 2007 Juan Lang and 2016 Mark Jansen. LGPL-2.1-or-later.
+
+/// Object and signer provider stages: `SoftpubLoadMessage`,
+/// `SoftpubLoadSignature`, `WTHelperCertCheckValidSignature`, and internal
+/// loaded-message lifetime/verification helpers.
+namespace win32_wintrust_ext
+
+priv struct SignedSubject {
+    pub verified: VerifiedAuthenticode
+    pub encoded: Vec<u8>
+}
+
+priv struct LoadedMsg {
+    pub message: u64
+    pub signed: SignedSubject
+    pub has_signer: bool
+    pub signer_info_va: u64
+    pub signer_snapshot: Vec<u8>
+}
+
+priv fn prov_read_file_bytes(
+    handle: u64,
+    name_va: u64,
+    limit: u64,
+    pe: bool,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let opened = handle == 0u64 || handle == INVALID_HANDLE_VALUE
+    let h = handle
+    if opened {
+        let path = catalog_guest_path(g_wide(name_va)?)?
+        let r = WintrustExtHost.file_open(path, GENERIC_READ, 3u32, 0u32)
+        if !r.ok { fail wt_err(r.err) }
+        h = r.val
+    }
+    let res = try {
+        catalog_file_attributes(h)?
+        let info = sip_readable_file_info(h)?
+        if !info.is_file || info.len > limit { fail wt_err(ERROR_NOT_SUPPORTED) }
+        if pe {
+            if (try read_pe_digest(h, info.len, HASH_ALG_SHA256, false)).is_err() {
+                fail wt_err(TRUST_E_SUBJECT_FORM_UNKNOWN_U32)
+            }
+        }
+        host_read_exact_at(h, 0u64, info.len)?
+    }
+    if opened { WintrustExtHost.file_close(h) }
+    res?
+}
+
+priv fn prov_verify_image(bytes: [u8]) -> SignedSubject needs { WintrustExtHost } fails { WtErr } {
+    let layout = extract_pe_auth_layout(bytes)?
+    let p7 = bytes[layout.pkcs7_start..layout.pkcs7_end]
+    let .Some((content, rest_off)) = parse_der_item(p7) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let pad_len = p7.len() - rest_off
+    if (content.raw_end - content.raw_start) > MAX_CATALOG_BYTES || pad_len > 7u64 {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    for i in rest_off..p7.len() {
+        if p7[i] != 0u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    }
+    let verified = verify_pe_authenticode(bytes)?
+    SignedSubject {
+        verified: move verified
+        encoded: clone_bytes(p7[content.raw_start..content.raw_end])
+    }
+}
+
+priv fn prov_verify_subject(wtd: u64) -> SignedSubject needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let info = g_read_u64(wtd, 40u64)?
+    let size = g_read_u32(info, 0u64)?
+    let choice = g_read_u32(wtd, 32u64)?
+    if choice == WTD_CHOICE_FILE {
+        if size < 24u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        if size >= 32u32 {
+            let known = g_read_u64(info, 24u64)?
+            if known != 0u64 && !guid_eq(g_read_guid(known, 0u64)?, GUID_SUBJ_PE_IMAGE) {
+                fail wt_err(TRUST_E_PROVIDER_UNKNOWN_U32)
+            }
+        }
+        let bytes = prov_read_file_bytes(g_read_u64(info, 16u64)?, g_read_u64(info, 8u64)?, MAX_IMAGE_BYTES, true)?
+        return prov_verify_image(bytes.view_of())?
+    }
+    if choice == WTD_CHOICE_CATALOG {
+        if size < 32u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let encoded = prov_read_file_bytes(0u64, g_read_u64(info, 8u64)?, MAX_CATALOG_BYTES, false)?
+        let cat = verify_standalone_pkcs7(encoded.view_of(), false, [])?
+        if !slice_eq(cat.encap_content_type_oid.view_of(), OID_CTL) {
+            fail wt_err(TRUST_E_SUBJECT_FORM_UNKNOWN_U32)
+        }
+        let tag_va = g_read_u64(info, 16u64)?
+        let tag: Option<str> = if tag_va != 0u64 { .Some(g_wide(tag_va)?) } else { .None }
+        let handle = if size >= 40u32 { g_read_u64(info, 32u64)? } else { 0u64 }
+        let name_va = g_read_u64(info, 24u64)?
+        let has_hash = size >= 52u32 && g_read_u32(info, 48u64)? != 0u32
+        let hash_bytes: Vec<u8> = if has_hash {
+            g_read_bytes(g_read_u64(info, 40u64)?, g_read_u32(info, 48u64)?.to_u64(), 64u64)?
+        } else {
+            []
+        }
+        let has_mem = name_va != 0u64 || (handle != 0u64 && handle != INVALID_HANDLE_VALUE)
+        let mem_bytes: Vec<u8> = if has_mem {
+            prov_read_file_bytes(handle, name_va, MAX_IMAGE_BYTES, false)?
+        } else {
+            []
+        }
+        verify_ctl_membership(cat.encap_content_der.view_of(), tag, has_hash, hash_bytes.view_of(), has_mem, mem_bytes.view_of(), false)?
+        return SignedSubject { verified: move cat.verified, encoded: move encoded }
+    }
+    if choice == WTD_CHOICE_BLOB {
+        if size < 48u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let obj = g_read_bytes(g_read_u64(info, 40u64)?, g_read_u32(info, 32u64)?.to_u64(), MAX_IMAGE_BYTES)?
+        if size >= 64u32 && g_read_u32(info, 48u64)? > 0u32 {
+            let encoded = g_read_bytes(g_read_u64(info, 56u64)?, g_read_u32(info, 48u64)?.to_u64(), MAX_CATALOG_BYTES)?
+            let p7 = verify_standalone_pkcs7(encoded.view_of(), true, obj.view_of())?
+            return SignedSubject { verified: move p7.verified, encoded: move encoded }
+        }
+        if obj.len() >= 2u64 && obj[0] == 77u8 && obj[1] == 90u8 {
+            return prov_verify_image(obj.view_of())?
+        }
+        if obj.len() > MAX_CATALOG_BYTES { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let p7 = verify_standalone_pkcs7(obj.view_of(), false, [])?
+        return SignedSubject { verified: move p7.verified, encoded: move obj }
+    }
+    fail wt_err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn prov_insert_leaf(
+    mut state: WintrustExtState,
+    data: u64,
+    cert: u64,
+    when_ft: u64,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let _ = prov_cert_der(cert)?
+    let rec = Vec.zeroed_u8(SIGNER_SIZE)
+    store_u32_le(mut rec, 0u64, SIGNER_SIZE.to_u32())
+    store_u64_le(mut rec, 4u64, when_ft)
+    store_u64_le(mut rec, 32u64, info_va)
+    prov_add_signer_bytes(mut state, data, rec.view_of())?
+    prov_add_cert(mut state, data, 0u32, cert)?
+}
+
+priv fn prov_load_certificate(
+    mut state: WintrustExtState,
+    data: u64,
+    info: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let size = g_read_u32(info, 0u64)?
+    if size < 24u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let cert = g_read_u64(info, 16u64)?
+    if cert == 0u64 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let count = if size >= 32u32 { g_read_u32(info, 24u64)?.to_u64() } else { 0u64 }
+    if count > MAX_CMS_CERTS || (count > 0u64 && size < 40u32) { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let stores: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let st = g_read_u64(g_read_u64(info, 32u64)?, i * 8u64)?
+        if !WintrustExtHost.cert_store_is_valid(st) { fail wt_err(ERROR_INVALID_HANDLE) }
+        stores.push(st)
+    }
+    let time_ft = if size >= 56u32 && g_read_u64(info, 48u64)? != 0u64 {
+        g_read_u64(g_read_u64(info, 48u64)?, 0u64)?
+    } else {
+        WintrustExtHost.now_filetime()
+    }
+    prov_insert_leaf(mut state, data, cert, time_ft, 0u64)?
+    for i in 0u64..stores.len() { prov_add_store(mut state, data, stores[i])? }
+    g_put_u64(data, PD_OFF_SYS_TIME, time_ft)?
+}
+
+priv fn op_softpub_load_message(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let data = a.rcx
+    let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_OBJECT) else { return S_FALSE }
+    let res = try {
+        let wtd = prov_wintrust(data)?
+        if g_read_u32(data, PD_OFF_CS_SIGNERS)? != 0u32
+            || g_read_u64(data, PD_OFF_MSG)? != 0u64
+            || state.prov_messages.contains(data)
+        {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        if g_read_u32(wtd, 32u64)? == WTD_CHOICE_CERT {
+            prov_load_certificate(mut state, data, g_read_u64(wtd, 40u64)?)?
+            return S_OK
+        }
+        let signed = prov_verify_subject(wtd)?
+        let msg = WintrustExtHost.crypt_msg_open_decode_signed(ENCODING_BOTH)
+        if msg == 0u64 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+        let inner = try {
+            if !WintrustExtHost.crypt_msg_update_final(msg, signed.encoded.view_of()) {
+                fail wt_err(TRUST_E_BAD_DIGEST_U32)
+            }
+            let .Some(scnt) = WintrustExtHost.crypt_msg_get_signer_count(msg) else {
+                fail wt_err(TRUST_E_NOSIGNATURE_U32)
+            }
+            if scnt != 1u32 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+            let store = WintrustExtHost.cert_open_store_mem()
+            if store == 0u64 { fail wt_err(ERROR_OUTOFMEMORY) }
+            let sres = try {
+                for i in 0u64..signed.verified.all_certs_der.len() {
+                    if !WintrustExtHost.cert_add_encoded_to_store(store, 1u32, signed.verified.all_certs_der[i].view_of(), 4u32) {
+                        fail wt_err(CERT_E_CHAINING_U32)
+                    }
+                }
+                prov_add_store(mut state, data, store)?
+            }
+            WintrustExtHost.cert_close_store(store)
+            sres?
+            g_put_u32(data, PD_OFF_ENCODING, ENCODING_BOTH)?
+            g_put_u64(data, PD_OFF_MSG, msg)?
+            state.prov_messages.insert(data, LoadedMsg {
+                message: msg
+                signed: move signed
+                has_signer: false
+                signer_info_va: 0u64
+                signer_snapshot: []
+            })
+        }
+        if inner is .Err(e) {
+            WintrustExtHost.crypt_msg_close(msg)
+            fail e
+        }
+        S_OK
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => prov_record_stage_err(slots, STEP_FINAL_OBJECT, e.code)
+    }
+}
+
+priv fn prov_has_message(state: WintrustExtState, data: u64) -> bool {
+    state.prov_messages.contains(data)
+}
+
+priv fn prov_msg_remove(mut state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let handle = g_read_u64(data, PD_OFF_MSG)?
+    let expected = match state.prov_messages.get_view(data) {
+        .Some(m) => m.message
+        .None => 0u64
+    }
+    if expected != handle { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if state.prov_messages.remove(data) is .Some(m) {
+        WintrustExtHost.crypt_msg_close(m.message)
+        g_put_u64(data, PD_OFF_MSG, 0u64)?
+    }
+}
+
+priv fn prov_init_sig_state(
+    mut state: WintrustExtState,
+    data: u64,
+    message: u64,
+) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if g_read_u32(data, 0u64)?.to_u64() < PROVIDER_SIZE + 8u64 { return }
+    if g_read_u64(data, PROVIDER_SIZE)? != 0u64 { fail wt_err(ERROR_INVALID_PARAMETER) }
+    let ss = prov_allocate(mut state, data, .Signature, 64u64)?
+    g_put_u32(ss, 0u64, 64u32)?
+    if message != 0u64 {
+        let dup = WintrustExtHost.crypt_msg_duplicate(message)
+        if dup == 0u64 {
+            prov_discard(mut state, ss)
+            fail wt_err(TRUST_E_NOSIGNATURE_U32)
+        }
+        prov_attach(mut state, data, ss, .Message(dup))?
+        g_put_u64(ss, 16u64, dup)?
+    }
+    g_put_u64(data, PROVIDER_SIZE, ss)?
+}
+
+priv fn op_softpub_load_signature(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let data = a.rcx
+    let .Ok(slots) = try prov_errors_slot(data, STEP_FINAL_SIGNATURE) else { return S_FALSE }
+    let res = try {
+        let wtd = prov_wintrust(data)?
+        let msg = g_read_u64(data, PD_OFF_MSG)?
+        if msg == 0u64 {
+            if g_read_u32(wtd, 32u64)? != WTD_CHOICE_CERT || g_read_u32(data, PD_OFF_CS_SIGNERS)? != 1u32 {
+                fail wt_err(TRUST_E_NOSIGNATURE_U32)
+            }
+            let cert = g_read_u64(g_read_u64(prov_signer(data, 0u64)?, SG_OFF_CERTS)?, 8u64)?
+            if cert != g_read_u64(g_read_u64(wtd, 40u64)?, 16u64)? { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+            let _ = prov_cert_der(cert)?
+            prov_init_sig_state(mut state, data, 0u64)?
+            return S_OK
+        }
+        if g_read_u32(data, PD_OFF_CS_SIGNERS)? != 0u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let leaf_der = match state.prov_messages.get_view(data) {
+            .Some(m) => {
+                if m.message != msg || m.has_signer || m.signed.verified.certs.is_empty() {
+                    fail wt_err(TRUST_E_NOSIGNATURE_U32)
+                }
+                clone_bytes(m.signed.verified.certs[0].raw_der.view_of())
+            }
+            .None => fail wt_err(TRUST_E_NOSIGNATURE_U32)
+        }
+        let sz_r = WintrustExtHost.crypt_msg_get_signer_info(msg, 0u64, 0u32)
+        if (!sz_r.ok && sz_r.err != ERROR_MORE_DATA && sz_r.val == 0u32)
+            || sz_r.val.to_u64() < CMSG_SIGNER_INFO_SIZE
+            || sz_r.val.to_u64() > MAX_CATALOG_BYTES
+        {
+            fail wt_err(TRUST_E_NOSIGNATURE_U32)
+        }
+        let cb = sz_r.val
+        let info = prov_allocate(mut state, data, .SignerInfo, cb.to_u64())?
+        let fill_r = WintrustExtHost.crypt_msg_get_signer_info(msg, info, cb)
+        if !fill_r.ok {
+            prov_discard(mut state, info)
+            fail wt_err(TRUST_E_BAD_DIGEST_U32)
+        }
+        let actual = if fill_r.val != 0u32 && fill_r.val <= cb { fill_r.val.to_u64() } else { cb.to_u64() }
+        let snapshot = g_read_bytes(info, actual, MAX_CATALOG_BYTES)?
+        let ctx = WintrustExtHost.cert_create_context(1u32, leaf_der.view_of())
+        if ctx == 0u64 { fail wt_err(CERT_E_CHAINING_U32) }
+        let ires = try prov_insert_leaf(mut state, data, ctx, WintrustExtHost.now_filetime(), info)
+        WintrustExtHost.cert_free_context(ctx)
+        ires?
+        prov_init_sig_state(mut state, data, msg)?
+        if state.prov_messages.remove(data) is .Some(m) {
+            m.has_signer = true
+            m.signer_info_va = info
+            m.signer_snapshot = move snapshot
+            state.prov_messages.insert(data, move m)
+        } else {
+            fail wt_err(TRUST_E_NOSIGNATURE_U32)
+        }
+        S_OK
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => prov_record_stage_err(slots, STEP_FINAL_SIGNATURE, e.code)
+    }
+}
+
+priv fn prov_valid_signature(state: WintrustExtState, data: u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    prov_check_data(data)?
+    if g_read_u32(data, PD_OFF_CS_SIGNERS)? != 1u32 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let current = prov_signer(data, 0u64)?
+    if g_read_u32(current, SG_OFF_CS_COUNTERS)? != 0u32 { fail wt_err(ERROR_NOT_SUPPORTED) }
+    let serr = g_read_u32(current, SG_OFF_DW_ERROR)?
+    if serr != 0u32 { fail wt_err(serr) }
+    if g_read_u32(current, SG_OFF_CS_CERTS)? == 0u32 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let cert = g_read_u64(g_read_u64(current, SG_OFF_CERTS)?, 8u64)?
+    let info = g_read_u64(current, SG_OFF_PS_SIGNER)?
+    if info == 0u64 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let wtd = prov_wintrust(data)?
+    if wvt_state_proof(state, data, wtd) is .Some((ok, err_code, leaf_dig, sig_dig)) {
+        if !ok { fail wt_err(err_code) }
+        let cur_subj = prov_verify_subject(wtd)?
+        if cur_subj.verified.certs.is_empty() { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+        let leaf_raw = cur_subj.verified.certs[0].raw_der.view_of()
+        let cder = prov_cert_der(cert)?
+        if !host_hash_eq(HASH_ALG_SHA256, leaf_raw, leaf_dig.view_of())
+            || !host_hash_eq(HASH_ALG_SHA256, cur_subj.verified.signer.encrypted_hash.view_of(), sig_dig.view_of())
+            || !slice_eq(cder.view_of(), leaf_raw)
+        {
+            fail wt_err(TRUST_E_BAD_DIGEST_U32)
+        }
+        return
+    }
+    let msg = g_read_u64(data, PD_OFF_MSG)?
+    let (saved_enc, saved_sig, saved_leaf) = match state.prov_messages.get_view(data) {
+        .Some(m) => {
+            if m.message != msg || !m.has_signer { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+            if info != m.signer_info_va || !prov_owned(state, data, info, .SignerInfo, m.signer_snapshot.len()) {
+                fail wt_err(TRUST_E_BAD_DIGEST_U32)
+            }
+            let cur_snap = g_read_bytes(info, m.signer_snapshot.len(), MAX_CATALOG_BYTES)?
+            if !slice_eq(cur_snap.view_of(), m.signer_snapshot.view_of()) { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+            if m.signed.verified.certs.is_empty() { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+            (
+                clone_bytes(m.signed.encoded.view_of()),
+                clone_bytes(m.signed.verified.signer.encrypted_hash.view_of()),
+                clone_bytes(m.signed.verified.certs[0].raw_der.view_of()),
+            )
+        }
+        .None => fail wt_err(TRUST_E_NOSIGNATURE_U32)
+    }
+    let cder = prov_cert_der(cert)?
+    if !slice_eq(cder.view_of(), saved_leaf.view_of()) { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let now_subj = prov_verify_subject(wtd)?
+    if !slice_eq(saved_enc.view_of(), now_subj.encoded.view_of())
+        || !slice_eq(saved_sig.view_of(), now_subj.verified.signer.encrypted_hash.view_of())
+    {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+}
+
+priv fn op_wt_helper_cert_check_valid_signature(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    match try prov_valid_signature(state, a.rcx) {
+        .Ok(_) => S_OK
+        .Err(e) => {
+            if e.code == ERROR_INVALID_PARAMETER { return u32_to_i32(E_INVALIDARG_U32) }
+            if (e.code & 0x8000_0000u32) == 0u32 { return u32_to_i32(e.code | 0x8007_0000u32) }
+            u32_to_i32(e.code)
+        }
+    }
+}

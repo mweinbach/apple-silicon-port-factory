@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust.rs and submodules.
+// Derived from Wine 12.0-rc2 dlls/wintrust/ and include/{wintrust,mscat,mssip,softpub,wincrypt}.h.
+// Copyright 2001 Rein Klazes, 2002 Mike McCormack for CodeWeavers,
+// 2004-2010 Juan Lang, 2008 Hans Leidekker for CodeWeavers, 2016 Mark Jansen,
+// and the Wine project authors.
+
+/// Fail-closed host bridge service `WintrustExtHost` (default `.Unavailable`)
+/// and plain result structs decoupling `win32_wintrust_ext` from host memory
+/// probing, guest callbacks, Apple-backed crypto (`win32_bcrypt`), registry,
+/// VFS file I/O, `imagehlp`, `crypt32`, and `cryptui`.
+namespace win32_wintrust_ext
+
+/// Digest algorithm IDs passed to `WintrustExtHost.hash_bytes` / `rsa_verify_pkcs1`
+/// (matching Win32 `CALG_*` values).
+pub const HASH_ALG_MD5: u32 = 0x0000_8003u32
+pub const HASH_ALG_SHA1: u32 = 0x0000_8004u32
+pub const HASH_ALG_SHA256: u32 = 0x0000_800Cu32
+pub const HASH_ALG_SHA384: u32 = 0x0000_800Du32
+pub const HASH_ALG_SHA512: u32 = 0x0000_800Eu32
+
+/// Status-only host call result.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStatus {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+}
+
+pub fn HostStatus.success() -> HostStatus { HostStatus { ok: true, err: 0u32 } }
+pub fn HostStatus.fail(err: u32) -> HostStatus { HostStatus { ok: false, err } }
+
+/// 32-bit integer host call result.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU32 {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+    pub val: u32 = 0u32
+    /// True when the default `.Unavailable` layer answered instead of a wired host.
+    pub unavailable: bool = false
+}
+
+pub fn HostU32.success(val: u32) -> HostU32 {
+    HostU32 { ok: true, err: 0u32, val, unavailable: false }
+}
+
+pub fn HostU32.fail(err: u32) -> HostU32 {
+    HostU32 { ok: false, err, val: 0u32, unavailable: false }
+}
+
+pub fn HostU32.fail_val(err: u32, val: u32) -> HostU32 {
+    HostU32 { ok: false, err, val, unavailable: false }
+}
+
+pub fn HostU32.unavail() -> HostU32 {
+    HostU32 { ok: false, err: 50u32, val: 0u32, unavailable: true }
+}
+
+/// 64-bit integer/handle host call result.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64 {
+    pub ok: bool = false
+    pub err: u32 = 50u32
+    pub val: u64 = 0u64
+}
+
+pub fn HostU64.success(val: u64) -> HostU64 { HostU64 { ok: true, err: 0u32, val } }
+pub fn HostU64.fail(err: u32) -> HostU64 { HostU64 { ok: false, err, val: 0u64 } }
+
+/// Byte-buffer host call result.
+@derive(Eq, Show)
+pub struct HostBytes {
+    pub ok: bool
+    pub err: u32
+    pub data: Vec<u8>
+}
+
+pub fn HostBytes.success(move data: Vec<u8>) -> HostBytes {
+    HostBytes { ok: true, err: 0u32, data: move data }
+}
+
+pub fn HostBytes.fail(err: u32) -> HostBytes {
+    HostBytes { ok: false, err, data: [] }
+}
+
+/// String-list host call result (e.g. `.cat` directory listing).
+@derive(Eq, Show)
+pub struct HostStrings {
+    pub ok: bool
+    pub err: u32
+    pub items: Vec<str>
+}
+
+pub fn HostStrings.success(move items: Vec<str>) -> HostStrings {
+    HostStrings { ok: true, err: 0u32, items: move items }
+}
+
+pub fn HostStrings.fail(err: u32) -> HostStrings {
+    HostStrings { ok: false, err, items: [] }
+}
+
+/// Registry value query result.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub ok: bool
+    pub err: u32
+    pub val_type: u32
+    pub data: Vec<u8>
+}
+
+pub fn HostRegValue.success(val_type: u32, move data: Vec<u8>) -> HostRegValue {
+    HostRegValue { ok: true, err: 0u32, val_type, data: move data }
+}
+
+pub fn HostRegValue.fail(err: u32) -> HostRegValue {
+    HostRegValue { ok: false, err, val_type: 0u32, data: [] }
+}
+
+/// Metadata snapshot for an open Win32 file handle.
+@derive(Eq, Show)
+pub struct HostFileInfo {
+    pub ok: bool
+    pub err: u32
+    pub is_disk: bool
+    pub is_file: bool
+    pub is_overlapped: bool
+    pub is_dir_or_reparse: bool
+    pub access: u32
+    pub flags: u32
+    pub attributes: u32
+    pub len: u64
+    pub mtime_ns: u64
+    pub win_path: str
+}
+
+pub fn HostFileInfo.fail(err: u32) -> HostFileInfo {
+    HostFileInfo {
+        ok: false
+        err
+        is_disk: false
+        is_file: false
+        is_overlapped: false
+        is_dir_or_reparse: false
+        access: 0u32
+        flags: 0u32
+        attributes: 0u32
+        len: 0u64
+        mtime_ns: 0u64
+        win_path: ""
+    }
+}
+
+/// Result of `CertGetIssuerCertificateFromStore`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostIssuerResult {
+    pub ctx: u64 = 0u64
+    pub out_flags: u32 = 0u32
+}
+
+/// Result of `CertGetEnhancedKeyUsage` OID query.
+/// `kind`: `0` = not found / unconstrained, `1` = present (possibly empty), `-1` = error.
+@derive(Eq, Show)
+pub struct HostEkuResult {
+    pub kind: i32
+    pub err: u32
+    pub oids: Vec<str>
+}
+
+pub fn HostEkuResult.not_found() -> HostEkuResult {
+    HostEkuResult { kind: 0i32, err: 0u32, oids: [] }
+}
+
+pub fn HostEkuResult.present(move oids: Vec<str>) -> HostEkuResult {
+    HostEkuResult { kind: 1i32, err: 0u32, oids: move oids }
+}
+
+pub fn HostEkuResult.fail(err: u32) -> HostEkuResult {
+    HostEkuResult { kind: -1i32, err, oids: [] }
+}
+
+/// Host service bridging `win32_wintrust_ext` to runtime subsystems.
+/// Defaults to `WintrustExtHost.Unavailable` (strictly fail-closed).
+pub service WintrustExtHost default WintrustExtHost.Unavailable {
+    // Guest memory probing, callbacks, builtin export lookup, allocator, clock, RNG.
+    fn is_readable(addr: u64, len: u64) -> bool
+    fn is_writable(addr: u64, len: u64) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    fn is_valid_callback(va: u64) -> bool
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn resolve_builtin_va(dll: str, name: str) -> Option<u64>
+    /// `.None` = host unavailable; `.Some(0)` = OOM; `.Some(va)` = allocated.
+    fn local_alloc(flags: u32, size: u64) -> Option<u64>
+    fn local_free(ptr: u64) -> bool
+    fn now_filetime() -> u64
+    fn random_bytes(len: u32) -> Option<Vec<u8>>
+    fn process_id() -> u32
+
+    // Cryptographic primitives (wire to `win32_bcrypt` / Apple CommonCrypto & Security).
+    fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>>
+    fn rsa_verify_pkcs1(
+        alg: u32,
+        modulus: [u8],
+        exponent: [u8],
+        digest: [u8],
+        signature: [u8],
+    ) -> Option<bool>
+    fn verify_cert_signed_by_der(subject_der: [u8], issuer_der: [u8]) -> Option<bool>
+    fn verify_cmsg_signer_info_signature(signer_info_va: u64, cert_der: [u8]) -> Option<bool>
+
+    // Registry (`HKCU` / `HKLM`).
+    fn reg_open_or_create(root: u64, subkey: str, create: bool) -> HostU64
+    fn reg_close(hkey: u64)
+    fn reg_set_value(hkey: u64, name: str, val_type: u32, data: [u8]) -> HostStatus
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue
+    fn reg_delete_key(root: u64, subkey: str) -> HostStatus
+
+    // Guest VFS path, directory, file, and PE attribute-certificate (`imagehlp`) ops.
+    fn system_dir() -> str
+    fn path_absolute(win_path: str) -> Option<str>
+    fn is_dos_device_name(win_path: str) -> bool
+    fn dir_ensure_no_symlink(win_path: str, create: bool) -> HostStatus
+    fn file_open(win_path: str, access: u32, disposition: u32, flags: u32) -> HostU64
+    fn file_close(handle: u64)
+    fn file_info(handle: u64) -> HostFileInfo
+    fn file_read_at(handle: u64, offset: u64, len: u64) -> HostBytes
+    fn file_read_seq(handle: u64, max_len: u64) -> HostBytes
+    fn file_write(handle: u64, data: [u8]) -> HostU32
+    fn file_flush(handle: u64) -> HostStatus
+    fn file_seek(handle: u64, offset: i64, method: u32) -> HostStatus
+    fn file_get_attributes(win_path: str) -> Option<u32>
+    fn file_set_attributes(win_path: str, attrs: u32) -> HostStatus
+    fn file_delete(win_path: str) -> HostStatus
+    fn file_move(src: str, dst: str, replace: bool) -> HostStatus
+    fn file_list_cat_files(dir: str) -> HostStrings
+    fn image_get_cert_header(handle: u64, index: u32) -> HostBytes
+    fn image_get_cert_data(handle: u64, index: u32) -> HostBytes
+    fn image_add_cert(handle: u64, cert: [u8]) -> HostU32
+    fn image_remove_cert(handle: u64, index: u32) -> HostStatus
+
+    // `crypt32` / `cryptui` interop.
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64
+    fn cert_duplicate_context(ctx: u64) -> u64
+    fn cert_free_context(ctx: u64)
+    fn cert_open_store_mem() -> u64
+    fn cert_open_store_system(h_prov: u64, flags: u32, name: str) -> u64
+    fn cert_duplicate_store(store: u64) -> u64
+    fn cert_close_store(store: u64)
+    fn cert_store_is_valid(store: u64) -> bool
+    fn cert_add_encoded_to_store(store: u64, encoding: u32, der: [u8], disp: u32) -> bool
+    fn cert_copy_store_certs_with_props(src_store: u64, dst_store: u64)
+    fn cert_enum_in_store(store: u64, prev: u64) -> u64
+    fn cert_find_by_sha1(store: u64, encoding: u32, sha1: [u8]) -> u64
+    fn cert_get_subject_from_store(
+        store: u64,
+        encoding: u32,
+        issuer_der: [u8],
+        serial_le: [u8],
+    ) -> u64
+    fn cert_get_issuer_from_store(
+        store: u64,
+        child_ctx: u64,
+        prev_ctx: u64,
+        flags: u32,
+    ) -> HostIssuerResult
+    fn cert_get_property(ctx: u64, prop_id: u32, out_va: u64, cap: u32) -> HostU32
+    fn cert_get_eku_oids(ctx: u64, flags: u32) -> HostEkuResult
+    fn cert_get_chain(
+        engine: u64,
+        cert_ctx: u64,
+        has_time: bool,
+        time_ft: u64,
+        extra_store: u64,
+        chain_para_va: u64,
+        flags: u32,
+    ) -> u64
+    fn cert_duplicate_chain(chain: u64) -> u64
+    fn cert_free_chain(chain: u64)
+    fn cert_verify_chain_policy(
+        policy_oid: u64,
+        chain: u64,
+        flags: u32,
+        extra_para_va: u64,
+    ) -> HostU32
+    fn crypt_msg_open_decode_signed(encoding: u32) -> u64
+    fn crypt_msg_update_final(hmsg: u64, data: [u8]) -> bool
+    fn crypt_msg_get_signer_count(hmsg: u64) -> Option<u32>
+    fn crypt_msg_get_signer_info(hmsg: u64, out_va: u64, cap: u32) -> HostU32
+    fn crypt_msg_duplicate(hmsg: u64) -> u64
+    fn crypt_msg_close(hmsg: u64)
+    fn crypt_decode_object(
+        encoding: u32,
+        struct_type_va: u64,
+        encoded: [u8],
+        flags: u32,
+        out_va: u64,
+        cap: u32,
+    ) -> HostU32
+    fn crypt_known_usage_oids() -> Vec<u64>
+    fn cryptui_dlg_cert_mgr(dialog_va: u64) -> i32
+}
+
+/// Default fail-closed `WintrustExtHost` layer. Never fabricates digests,
+/// signatures, handles, registry entries, file contents, or trust verdicts.
+pub layer WintrustExtHost.Unavailable: WintrustExtHost {
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest8(
+        _fn_va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn resolve_builtin_va(_dll: str, _name: str) -> Option<u64> { .None }
+    fn local_alloc(_flags: u32, _size: u64) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn now_filetime() -> u64 { 0u64 }
+    fn random_bytes(_len: u32) -> Option<Vec<u8>> { .None }
+    fn process_id() -> u32 { 1u32 }
+
+    fn hash_bytes(_alg: u32, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rsa_verify_pkcs1(
+        _alg: u32,
+        _modulus: [u8],
+        _exponent: [u8],
+        _digest: [u8],
+        _signature: [u8],
+    ) -> Option<bool> {
+        .None
+    }
+    fn verify_cert_signed_by_der(_subject_der: [u8], _issuer_der: [u8]) -> Option<bool> { .None }
+    fn verify_cmsg_signer_info_signature(_signer_info_va: u64, _cert_der: [u8]) -> Option<bool> {
+        .None
+    }
+
+    fn reg_open_or_create(_root: u64, _subkey: str, _create: bool) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_close(_hkey: u64) {}
+    fn reg_set_value(_hkey: u64, _name: str, _val_type: u32, _data: [u8]) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValue {
+        HostRegValue.fail(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_delete_key(_root: u64, _subkey: str) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn path_absolute(win_path: str) -> Option<str> { .Some(win_path.clone()) }
+    fn is_dos_device_name(_win_path: str) -> bool { false }
+    fn dir_ensure_no_symlink(_win_path: str, _create: bool) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_PATH_NOT_FOUND)
+    }
+    fn file_open(_win_path: str, _access: u32, _disposition: u32, _flags: u32) -> HostU64 {
+        HostU64.fail(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn file_close(_handle: u64) {}
+    fn file_info(_handle: u64) -> HostFileInfo {
+        HostFileInfo.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_read_at(_handle: u64, _offset: u64, _len: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_read_seq(_handle: u64, _max_len: u64) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_write(_handle: u64, _data: [u8]) -> HostU32 {
+        HostU32.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_flush(_handle: u64) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_seek(_handle: u64, _offset: i64, _method: u32) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn file_get_attributes(_win_path: str) -> Option<u32> { .None }
+    fn file_set_attributes(_win_path: str, _attrs: u32) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn file_delete(_win_path: str) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn file_move(_src: str, _dst: str, _replace: bool) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn file_list_cat_files(_dir: str) -> HostStrings {
+        HostStrings.fail(win32_abi_core.ERROR_PATH_NOT_FOUND)
+    }
+    fn image_get_cert_header(_handle: u64, _index: u32) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn image_get_cert_data(_handle: u64, _index: u32) -> HostBytes {
+        HostBytes.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn image_add_cert(_handle: u64, _cert: [u8]) -> HostU32 {
+        HostU32.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn image_remove_cert(_handle: u64, _index: u32) -> HostStatus {
+        HostStatus.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+
+    fn cert_create_context(_encoding: u32, _der: [u8]) -> u64 { 0u64 }
+    fn cert_duplicate_context(_ctx: u64) -> u64 { 0u64 }
+    fn cert_free_context(_ctx: u64) {}
+    fn cert_open_store_mem() -> u64 { 0u64 }
+    fn cert_open_store_system(_h_prov: u64, _flags: u32, _name: str) -> u64 { 0u64 }
+    fn cert_duplicate_store(_store: u64) -> u64 { 0u64 }
+    fn cert_close_store(_store: u64) {}
+    fn cert_store_is_valid(_store: u64) -> bool { false }
+    fn cert_add_encoded_to_store(_store: u64, _encoding: u32, _der: [u8], _disp: u32) -> bool {
+        false
+    }
+    fn cert_copy_store_certs_with_props(_src_store: u64, _dst_store: u64) {}
+    fn cert_enum_in_store(_store: u64, _prev: u64) -> u64 { 0u64 }
+    fn cert_find_by_sha1(_store: u64, _encoding: u32, _sha1: [u8]) -> u64 { 0u64 }
+    fn cert_get_subject_from_store(
+        _store: u64,
+        _encoding: u32,
+        _issuer_der: [u8],
+        _serial_le: [u8],
+    ) -> u64 {
+        0u64
+    }
+    fn cert_get_issuer_from_store(
+        _store: u64,
+        _child_ctx: u64,
+        _prev_ctx: u64,
+        flags: u32,
+    ) -> HostIssuerResult {
+        HostIssuerResult { ctx: 0u64, out_flags: flags }
+    }
+    fn cert_get_property(_ctx: u64, _prop_id: u32, _out_va: u64, _cap: u32) -> HostU32 {
+        HostU32.fail(CRYPT_E_NOT_FOUND)
+    }
+    fn cert_get_eku_oids(_ctx: u64, _flags: u32) -> HostEkuResult {
+        HostEkuResult.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn cert_get_chain(
+        _engine: u64,
+        _cert_ctx: u64,
+        _has_time: bool,
+        _time_ft: u64,
+        _extra_store: u64,
+        _chain_para_va: u64,
+        _flags: u32,
+    ) -> u64 {
+        0u64
+    }
+    fn cert_duplicate_chain(_chain: u64) -> u64 { 0u64 }
+    fn cert_free_chain(_chain: u64) {}
+    fn cert_verify_chain_policy(
+        _policy_oid: u64,
+        _chain: u64,
+        _flags: u32,
+        _extra_para_va: u64,
+    ) -> HostU32 {
+        HostU32.fail_val(win32_abi_core.ERROR_NOT_SUPPORTED, CERT_E_CHAINING_U32)
+    }
+    fn crypt_msg_open_decode_signed(_encoding: u32) -> u64 { 0u64 }
+    fn crypt_msg_update_final(_hmsg: u64, _data: [u8]) -> bool { false }
+    fn crypt_msg_get_signer_count(_hmsg: u64) -> Option<u32> { .None }
+    fn crypt_msg_get_signer_info(_hmsg: u64, _out_va: u64, _cap: u32) -> HostU32 {
+        HostU32.fail(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn crypt_msg_duplicate(_hmsg: u64) -> u64 { 0u64 }
+    fn crypt_msg_close(_hmsg: u64) {}
+    fn crypt_decode_object(
+        _encoding: u32,
+        _struct_type_va: u64,
+        _encoded: [u8],
+        _flags: u32,
+        _out_va: u64,
+        _cap: u32,
+    ) -> HostU32 {
+        HostU32.unavail()
+    }
+    fn crypt_known_usage_oids() -> Vec<u64> { [] }
+    fn cryptui_dlg_cert_mgr(_dialog_va: u64) -> i32 { win32_abi_core.FALSE }
+}

@@ -1,0 +1,1417 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust.rs (PKCS#7, PE Authenticode,
+// RFC 3161 / PKCS#9 timestamp, CTL membership, chain policy verification) and
+// crates/win32-rt/src/misc/wintrust/catalog/verify.rs.
+// Derived from Wine 12.0-rc2 dlls/wintrust/ and include/{wintrust,softpub,wincrypt}.h.
+// Copyright 2001 Rein Klazes, 2004-2010 Juan Lang, 2016 Mark Jansen,
+// and the Wine project authors.
+
+/// Cryptographic PKCS#7 / PE Authenticode / CTL verification, timestamp
+/// extraction, chain-policy verification, and the unregistered `ctl_verify`
+/// parity hook for `cryptnet`.
+namespace win32_wintrust_ext
+
+priv struct VerifiedCert {
+    pub raw_der: Vec<u8>
+    pub serial_val: Vec<u8>
+    pub issuer_raw: Vec<u8>
+}
+
+priv struct VerifiedSigner {
+    pub hash_alg_oid_str: str
+    pub enc_alg_oid_str: str
+    pub encrypted_hash: Vec<u8>
+}
+
+priv struct VerifiedTimestamp {
+    pub signing_filetime: u64
+    pub tsa_cert_der: Vec<u8>
+    pub tsa_pool_der: Vec<Vec<u8>>
+}
+
+priv struct VerifiedAuthenticode {
+    pub certs: Vec<VerifiedCert>
+    pub all_certs_der: Vec<Vec<u8>>
+    pub signer: VerifiedSigner
+    pub object_digest_alg_oid: Option<str>
+    pub timestamp: Option<VerifiedTimestamp>
+}
+
+priv struct StandalonePkcs7Result {
+    pub verified: VerifiedAuthenticode
+    pub encap_content_type_oid: Vec<u8>
+    pub encap_content_der: Vec<u8>
+    pub all_certs_der: Vec<Vec<u8>>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct GenericChainPolicy {
+    pub h_chain_engine: u64 = 0u64
+    pub p_chain_para: u64 = 0u64
+    pub dw_flags: u32 = 0u32
+    pub pfn_policy_callback: u64 = 0u64
+    pub pv_policy_arg: u64 = 0u64
+    pub wintrust_data: u64 = 0u64
+    pub action_guid_va: u64 = 0u64
+    pub prov_flags: u32 = 0u32
+    pub subject_choice: u32 = 0u32
+}
+
+priv fn clone_vec_bytes_list(xs: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(clone_bytes(xs[i].view_of())) }
+    move out
+}
+
+priv fn clone_verified_cert(c: VerifiedCert) -> VerifiedCert {
+    VerifiedCert {
+        raw_der: clone_bytes(c.raw_der.view_of())
+        serial_val: clone_bytes(c.serial_val.view_of())
+        issuer_raw: clone_bytes(c.issuer_raw.view_of())
+    }
+}
+
+priv fn clone_verified_signer(s: VerifiedSigner) -> VerifiedSigner {
+    VerifiedSigner {
+        hash_alg_oid_str: s.hash_alg_oid_str.clone()
+        enc_alg_oid_str: s.enc_alg_oid_str.clone()
+        encrypted_hash: clone_bytes(s.encrypted_hash.view_of())
+    }
+}
+
+priv fn clone_verified_ts(ts: VerifiedTimestamp) -> VerifiedTimestamp {
+    VerifiedTimestamp {
+        signing_filetime: ts.signing_filetime
+        tsa_cert_der: clone_bytes(ts.tsa_cert_der.view_of())
+        tsa_pool_der: clone_vec_bytes_list(ts.tsa_pool_der.view_of())
+    }
+}
+
+priv fn clone_verified_auth(v: VerifiedAuthenticode) -> VerifiedAuthenticode {
+    let certs: Vec<VerifiedCert> = Vec.with_capacity(v.certs.len())
+    for i in 0u64..v.certs.len() { certs.push(clone_verified_cert(v.certs[i])) }
+    let obj_oid: Option<str> = match v.object_digest_alg_oid {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let ts: Option<VerifiedTimestamp> = match v.timestamp {
+        .Some(t) => .Some(clone_verified_ts(t))
+        .None => .None
+    }
+    VerifiedAuthenticode {
+        certs: move certs
+        all_certs_der: clone_vec_bytes_list(v.all_certs_der.view_of())
+        signer: clone_verified_signer(v.signer)
+        object_digest_alg_oid: move obj_oid
+        timestamp: move ts
+    }
+}
+
+priv fn verify_rsa_pkcs1_key(alg: u32, pub_key: RsaPubKey, digest: [u8], sig: [u8]) -> bool needs { WintrustExtHost } {
+    WintrustExtHost.rsa_verify_pkcs1(alg, pub_key.n.view_of(), pub_key.e.view_of(), digest, sig) ?? false
+}
+
+priv fn find_cert_by_ias(certs: [ParsedCert], issuer: [u8], serial_norm: [u8]) -> Option<u64> {
+    for i in 0u64..certs.len() {
+        if slice_eq(certs[i].issuer_raw.view_of(), issuer) {
+            let cs = strip_der_int_sign(certs[i].serial_val.view_of())
+            if slice_eq(cs.view_of(), serial_norm) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn hash_auth_attrs_set(alg: u32, buf: [u8], aa: DerItem) -> Option<Vec<u8>> needs { WintrustExtHost } {
+    let rlen = aa.raw_end - aa.raw_start
+    if rlen == 0u64 { return .None }
+    let set_der = Vec.zeroed_u8(rlen)
+    set_der[0] = 0x31u8
+    for i in 1u64..rlen { set_der[i] = buf[aa.raw_start + i] }
+    host_hash(alg, set_der.view_of())
+}
+
+priv fn vec_u64_contains(xs: [u64], v: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn parse_cms_certs_and_signers(
+    buf: [u8],
+    sd_kids: [DerItem],
+) -> (Vec<ParsedCert>, Vec<DerItem>) fails { WtErr } {
+    let certs: Vec<ParsedCert> = []
+    let raw_cert_count = 0u64
+    let si_elem: Option<DerItem> = .None
+    for i in 3u64..sd_kids.len() {
+        let elem = sd_kids[i]
+        if elem.tag_byte == 0xA0u8 {
+            let rem = if MAX_CMS_CERTS > raw_cert_count { MAX_CMS_CERTS - raw_cert_count } else { 0u64 }
+            let .Some(ces) = der_children_bounded(buf, elem.val_start, elem.val_end, rem) else {
+                fail wt_err(TRUST_E_BAD_DIGEST_U32)
+            }
+            raw_cert_count += ces.len()
+            for j in 0u64..ces.len() {
+                if parse_x509_cert(buf, ces[j]) is .Some(c) {
+                    certs.push(move c)
+                }
+            }
+        } else if elem.tag_byte == 0x31u8 {
+            si_elem = .Some(elem)
+        }
+    }
+    let .Some(si_set) = si_elem else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(si_list) = der_children_bounded(buf, si_set.val_start, si_set.val_end, MAX_CMS_SIGNERS) else {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    if si_list.is_empty() || certs.is_empty() { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    (move certs, move si_list)
+}
+
+priv fn extract_verified_timestamp(
+    buf: [u8],
+    unauth_opt: Option<DerItem>,
+    outer_enc_digest: [u8],
+    outer_certs: [ParsedCert],
+) -> Option<VerifiedTimestamp> needs { WintrustExtHost } {
+    let unauth = unauth_opt?
+    let attrs = der_children_bounded(buf, unauth.val_start, unauth.val_end, MAX_CMS_AUTH_ATTRS)?
+    for i in 0u64..attrs.len() {
+        let attr = attrs[i]
+        if attr.tag_byte != 0x30u8 { continue }
+        let .Some(ak) = der_children_bounded(buf, attr.val_start, attr.val_end, 8u64) else { continue }
+        if ak.len() < 2u64 || ak[0].tag_byte != 0x06u8 || ak[1].tag_byte != 0x31u8 { continue }
+        let aoid = buf[ak[0].val_start..ak[0].val_end]
+        if slice_eq(aoid, OID_RFC3161_COUNTER_SIGN) {
+            let .Some(vals) = der_children_bounded(buf, ak[1].val_start, ak[1].val_end, 4u64) else { continue }
+            if vals.is_empty() || vals[0].tag_byte != 0x30u8 { continue }
+            let .Ok(ts_p7) = try verify_standalone_pkcs7_inner(buf[vals[0].raw_start..vals[0].raw_end], false, [], false) else {
+                continue
+            }
+            if !slice_eq(ts_p7.encap_content_type_oid.view_of(), OID_TST_INFO) { continue }
+            let td = ts_p7.encap_content_der.view_of()
+            let .Some((tst_seq, tst_end)) = parse_der_item(td) else { continue }
+            if tst_end != td.len() || tst_seq.tag_byte != 0x30u8 { continue }
+            let .Some(tk) = der_children_bounded(td, tst_seq.val_start, tst_seq.val_end, 16u64) else { continue }
+            if tk.len() < 5u64 || tk[0].tag_byte != 0x02u8
+                || (tk[0].val_end - tk[0].val_start) != 1u64 || td[tk[0].val_start] != 1u8
+                || tk[1].tag_byte != 0x06u8 || tk[2].tag_byte != 0x30u8
+                || tk[3].tag_byte != 0x02u8 || tk[4].tag_byte != 0x18u8
+            {
+                continue
+            }
+            let .Some(mik) = der_children_bounded(td, tk[2].val_start, tk[2].val_end, 4u64) else { continue }
+            if mik.len() != 2u64 || mik[0].tag_byte != 0x30u8 || mik[1].tag_byte != 0x04u8 { continue }
+            let .Some((mos, moe)) = parse_alg_id_oid_range(td, mik[0]) else { continue }
+            let .Some(mi_alg) = digest_from_oid(td[mos..moe]) else { continue }
+            if !host_hash_eq(mi_alg, outer_enc_digest, td[mik[1].val_start..mik[1].val_end]) { continue }
+            let .Some(ft) = parse_strict_asn1_utc_filetime(tk[4].tag_byte, td[tk[4].val_start..tk[4].val_end]) else { continue }
+            if ts_p7.verified.certs.is_empty() { continue }
+            return .Some(VerifiedTimestamp {
+                signing_filetime: ft
+                tsa_cert_der: clone_bytes(ts_p7.verified.certs[0].raw_der.view_of())
+                tsa_pool_der: move ts_p7.all_certs_der
+            })
+        } else if slice_eq(aoid, OID_COUNTER_SIGN) {
+            let .Some(vals) = der_children_bounded(buf, ak[1].val_start, ak[1].val_end, 4u64) else { continue }
+            if vals.is_empty() || vals[0].tag_byte != 0x30u8 { continue }
+            let .Some(ck) = der_children_bounded(buf, vals[0].val_start, vals[0].val_end, 16u64) else { continue }
+            if ck.len() < 6u64 || ck[0].tag_byte != 0x02u8 || ck[1].tag_byte != 0x30u8 { continue }
+            let .Some(ias) = der_children_bounded(buf, ck[1].val_start, ck[1].val_end, 4u64) else { continue }
+            if ias.len() < 2u64 || ias[0].tag_byte != 0x30u8 || ias[1].tag_byte != 0x02u8 { continue }
+            let want_ser = strip_der_int_sign(buf[ias[1].val_start..ias[1].val_end])
+            let .Some(tsa_idx) = find_cert_by_ias(outer_certs, buf[ias[0].raw_start..ias[0].raw_end], want_ser.view_of()) else { continue }
+            let .Some(ref_pub) = outer_certs[tsa_idx].rsa_pub else { continue }
+            let .Some((dos, doe)) = parse_alg_id_oid_range(buf, ck[2]) else { continue }
+            let .Some(cs_alg) = digest_from_oid(buf[dos..doe]) else { continue }
+            if ck[3].tag_byte != 0xA0u8 || ck[5].tag_byte != 0x04u8 { continue }
+            let aa = ck[3]
+            let cs_enc = ck[5]
+            let .Some(aal) = der_children_bounded(buf, aa.val_start, aa.val_end, MAX_CMS_AUTH_ATTRS) else { continue }
+            let .Some(exp_md) = host_hash(cs_alg, outer_enc_digest) else { continue }
+            let md_cnt = 0u64
+            let tm_cnt = 0u64
+            let sft = 0u64
+            let bad = for j in 0u64..aal.len() {
+                let ca = aal[j]
+                if ca.tag_byte != 0x30u8 { continue }
+                let .Some(cak) = der_children_bounded(buf, ca.val_start, ca.val_end, 8u64) else { break true }
+                if cak.len() >= 2u64 && cak[0].tag_byte == 0x06u8 && cak[1].tag_byte == 0x31u8 {
+                    let coid = buf[cak[0].val_start..cak[0].val_end]
+                    if slice_eq(coid, OID_MESSAGE_DIGEST) {
+                        let .Some(cv) = der_children_bounded(buf, cak[1].val_start, cak[1].val_end, 8u64) else { break true }
+                        if cv.len() != 1u64 || cv[0].tag_byte != 0x04u8
+                            || !slice_eq(buf[cv[0].val_start..cv[0].val_end], exp_md.view_of())
+                        {
+                            break true
+                        }
+                        md_cnt += 1u64
+                    } else if slice_eq(coid, OID_SIGNING_TIME) {
+                        let .Some(cv) = der_children_bounded(buf, cak[1].val_start, cak[1].val_end, 8u64) else { break true }
+                        if cv.len() != 1u64 { break true }
+                        let .Some(ft) = parse_strict_asn1_utc_filetime(cv[0].tag_byte, buf[cv[0].val_start..cv[0].val_end]) else { break true }
+                        sft = ft
+                        tm_cnt += 1u64
+                    }
+                }
+            } else {
+                false
+            }
+            if bad || md_cnt != 1u64 || tm_cnt != 1u64 || sft == 0u64 { continue }
+            let .Some(ah) = hash_auth_attrs_set(cs_alg, buf, aa) else { continue }
+            if !verify_rsa_pkcs1_key(cs_alg, ref_pub, ah.view_of(), buf[cs_enc.val_start..cs_enc.val_end]) { continue }
+            let pool: Vec<Vec<u8>> = Vec.with_capacity(outer_certs.len())
+            for j in 0u64..outer_certs.len() { pool.push(clone_bytes(outer_certs[j].raw_der.view_of())) }
+            return .Some(VerifiedTimestamp {
+                signing_filetime: sft
+                tsa_cert_der: clone_bytes(outer_certs[tsa_idx].raw_der.view_of())
+                tsa_pool_der: move pool
+            })
+        }
+    }
+    .None
+}
+
+priv fn extract_pe_nested_signatures(pkcs7: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some((ci, _)) = parse_der_item(pkcs7) else { return move out }
+    if ci.tag_byte != 0x30u8 { return move out }
+    let .Some(cik) = der_children_bounded(pkcs7, ci.val_start, ci.val_end, 8u64) else { return move out }
+    if cik.len() < 2u64 || cik[0].tag_byte != 0x06u8
+        || !slice_eq(pkcs7[cik[0].val_start..cik[0].val_end], OID_SIGNED_DATA)
+        || cik[1].tag_byte != 0xA0u8
+    {
+        return move out
+    }
+    let .Some((sd, _)) = parse_der_at(pkcs7, cik[1].val_start, cik[1].val_end) else { return move out }
+    if sd.tag_byte != 0x30u8 { return move out }
+    let .Some(sdk) = der_children_bounded(pkcs7, sd.val_start, sd.val_end, 16u64) else { return move out }
+    for i in 3u64..sdk.len() {
+        if sdk[i].tag_byte != 0x31u8 { continue }
+        let .Some(sil) = der_children_bounded(pkcs7, sdk[i].val_start, sdk[i].val_end, MAX_CMS_SIGNERS) else { continue }
+        for j in 0u64..sil.len() {
+            let si = sil[j]
+            if si.tag_byte != 0x30u8 { continue }
+            let .Some(kids) = der_children_bounded(pkcs7, si.val_start, si.val_end, 16u64) else { continue }
+            let pos = 3u64
+            if pos < kids.len() && kids[pos].tag_byte == 0xA0u8 { pos += 1u64 }
+            if pos + 2u64 >= kids.len() || kids[pos + 2u64].tag_byte != 0xA1u8 { continue }
+            let ua = kids[pos + 2u64]
+            let .Some(attrs) = der_children_bounded(pkcs7, ua.val_start, ua.val_end, MAX_CMS_AUTH_ATTRS) else { continue }
+            for k in 0u64..attrs.len() {
+                if attrs[k].tag_byte != 0x30u8 { continue }
+                let .Some(ak) = der_children_bounded(pkcs7, attrs[k].val_start, attrs[k].val_end, 8u64) else { continue }
+                if ak.len() >= 2u64 && ak[0].tag_byte == 0x06u8
+                    && slice_eq(pkcs7[ak[0].val_start..ak[0].val_end], OID_NESTED_SIGNATURE)
+                    && ak[1].tag_byte == 0x31u8
+                {
+                    let .Some(vals) = der_children_bounded(pkcs7, ak[1].val_start, ak[1].val_end, MAX_NESTED_SIGS) else { continue }
+                    for m in 0u64..vals.len() {
+                        if vals[m].tag_byte == 0x30u8 && out.len() < MAX_NESTED_SIGS {
+                            out.push(clone_bytes(pkcs7[vals[m].raw_start..vals[m].raw_end]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn verify_signed_attrs(
+    alg: u32,
+    buf: [u8],
+    aa: DerItem,
+    content_bytes: [u8],
+    expected_ct_oid: [u8],
+) -> bool needs { WintrustExtHost } {
+    let .Some(alist) = der_children_bounded(buf, aa.val_start, aa.val_end, MAX_CMS_AUTH_ATTRS) else { return false }
+    let .Some(exp_md) = host_hash(alg, content_bytes) else { return false }
+    let md_cnt = 0u64
+    let ct_cnt = 0u64
+    for i in 0u64..alist.len() {
+        let a = alist[i]
+        if a.tag_byte != 0x30u8 { continue }
+        let .Some(ak) = der_children_bounded(buf, a.val_start, a.val_end, 8u64) else { return false }
+        if ak.len() >= 2u64 && ak[0].tag_byte == 0x06u8 && ak[1].tag_byte == 0x31u8 {
+            let oid = buf[ak[0].val_start..ak[0].val_end]
+            if slice_eq(oid, OID_MESSAGE_DIGEST) {
+                let .Some(vs) = der_children_bounded(buf, ak[1].val_start, ak[1].val_end, 8u64) else { return false }
+                if vs.len() != 1u64 || vs[0].tag_byte != 0x04u8
+                    || !slice_eq(buf[vs[0].val_start..vs[0].val_end], exp_md.view_of())
+                {
+                    return false
+                }
+                md_cnt += 1u64
+            } else if slice_eq(oid, OID_CONTENT_TYPE) {
+                let .Some(vs) = der_children_bounded(buf, ak[1].val_start, ak[1].val_end, 8u64) else { return false }
+                if vs.len() != 1u64 || vs[0].tag_byte != 0x06u8
+                    || !slice_eq(buf[vs[0].val_start..vs[0].val_end], expected_ct_oid)
+                {
+                    return false
+                }
+                ct_cnt += 1u64
+            }
+        }
+    }
+    md_cnt == 1u64 && ct_cnt == 1u64
+}
+
+priv fn verify_first_signer(
+    buf: [u8],
+    certs: [ParsedCert],
+    si_list: [DerItem],
+    content_bytes: [u8],
+    expected_ct_oid: [u8],
+    allow_unsigned_data: bool,
+    allow_timestamps: bool,
+) -> (u64, VerifiedSigner, Option<VerifiedTimestamp>) needs { WintrustExtHost } fails { WtErr } {
+    for i in 0u64..si_list.len() {
+        let si = si_list[i]
+        if si.tag_byte != 0x30u8 { continue }
+        let .Some(kids) = der_children_bounded(buf, si.val_start, si.val_end, 16u64) else {
+            fail wt_err(TRUST_E_BAD_DIGEST_U32)
+        }
+        if kids.len() < 5u64 || kids[1].tag_byte != 0x30u8 { continue }
+        let .Some(ias) = der_children_bounded(buf, kids[1].val_start, kids[1].val_end, 4u64) else {
+            fail wt_err(TRUST_E_BAD_DIGEST_U32)
+        }
+        if ias.len() < 2u64 || ias[0].tag_byte != 0x30u8 || ias[1].tag_byte != 0x02u8 { continue }
+        let ser_norm = strip_der_int_sign(buf[ias[1].val_start..ias[1].val_end])
+        let .Some(cidx) = find_cert_by_ias(certs, buf[ias[0].raw_start..ias[0].raw_end], ser_norm.view_of()) else { continue }
+        let .Some(rsa_pub) = certs[cidx].rsa_pub else { continue }
+        let .Some((hos, hoe)) = parse_alg_id_oid_range(buf, kids[2]) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+        let .Some(si_alg) = digest_from_oid(buf[hos..hoe]) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+        let pos = 3u64
+        let auth_attrs: Option<DerItem> = .None
+        if pos < kids.len() && kids[pos].tag_byte == 0xA0u8 {
+            auth_attrs = .Some(kids[pos])
+            pos += 1u64
+        }
+        if pos + 1u64 >= kids.len() { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+        let enc_alg = kids[pos]
+        let enc_oid_str = match parse_alg_id_oid_range(buf, enc_alg) {
+            .Some((es, ee)) => decode_oid_str(buf[es..ee])
+            .None => decode_oid_str(OID_RSA_ENCRYPTION)
+        }
+        let enc_dig = kids[pos + 1u64]
+        if enc_dig.tag_byte != 0x04u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+        let sig = buf[enc_dig.val_start..enc_dig.val_end]
+        match auth_attrs {
+            .Some(aa) => {
+                if !verify_signed_attrs(si_alg, buf, aa, content_bytes, expected_ct_oid) {
+                    fail wt_err(TRUST_E_BAD_DIGEST_U32)
+                }
+                let .Some(ah) = hash_auth_attrs_set(si_alg, buf, aa) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+                if !verify_rsa_pkcs1_key(si_alg, rsa_pub, ah.view_of(), sig) {
+                    fail wt_err(TRUST_E_BAD_DIGEST_U32)
+                }
+            }
+            .None => {
+                if !allow_unsigned_data || !slice_eq(expected_ct_oid, OID_DATA) {
+                    fail wt_err(TRUST_E_BAD_DIGEST_U32)
+                }
+                let .Some(ch) = host_hash(si_alg, content_bytes) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+                if !verify_rsa_pkcs1_key(si_alg, rsa_pub, ch.view_of(), sig) {
+                    fail wt_err(TRUST_E_BAD_DIGEST_U32)
+                }
+            }
+        }
+        let unauth: Option<DerItem> = if pos + 2u64 < kids.len() && kids[pos + 2u64].tag_byte == 0xA1u8 {
+            .Some(kids[pos + 2u64])
+        } else {
+            .None
+        }
+        let ts: Option<VerifiedTimestamp> = if allow_timestamps {
+            extract_verified_timestamp(buf, unauth, sig, certs)
+        } else {
+            .None
+        }
+        let signer = VerifiedSigner {
+            hash_alg_oid_str: decode_oid_str(buf[hos..hoe])
+            enc_alg_oid_str: move enc_oid_str
+            encrypted_hash: clone_bytes(sig)
+        }
+        return (cidx, move signer, move ts)
+    }
+    fail wt_err(TRUST_E_BAD_DIGEST_U32)
+}
+
+priv fn make_verified_cert(c: ParsedCert) -> VerifiedCert {
+    VerifiedCert {
+        raw_der: clone_bytes(c.raw_der.view_of())
+        serial_val: clone_bytes(c.serial_val.view_of())
+        issuer_raw: clone_bytes(c.issuer_raw.view_of())
+    }
+}
+
+priv fn order_all_certs(certs: [ParsedCert], signer_idx: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(certs.len())
+    out.push(clone_bytes(certs[signer_idx].raw_der.view_of()))
+    for i in 0u64..certs.len() {
+        if i != signer_idx { out.push(clone_bytes(certs[i].raw_der.view_of())) }
+    }
+    move out
+}
+
+priv fn verify_pe_pkcs7(bytes: [u8], layout: PeAuthLayout, pkcs7: [u8]) -> VerifiedAuthenticode needs { WintrustExtHost } fails { WtErr } {
+    let .Some((ci, _)) = parse_der_item(pkcs7) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if ci.tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(cik) = der_children_bounded(pkcs7, ci.val_start, ci.val_end, 8u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if cik.len() < 2u64 || cik[0].tag_byte != 0x06u8
+        || !slice_eq(pkcs7[cik[0].val_start..cik[0].val_end], OID_SIGNED_DATA)
+        || cik[1].tag_byte != 0xA0u8
+    {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    let .Some((sd, _)) = parse_der_at(pkcs7, cik[1].val_start, cik[1].val_end) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if sd.tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(sdk) = der_children_bounded(pkcs7, sd.val_start, sd.val_end, 16u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if sdk.len() < 4u64 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(ecik) = der_children_bounded(pkcs7, sdk[2].val_start, sdk[2].val_end, 8u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if ecik.len() < 2u64 || ecik[0].tag_byte != 0x06u8
+        || !slice_eq(pkcs7[ecik[0].val_start..ecik[0].val_end], OID_SPC_INDIRECT_DATA)
+        || ecik[1].tag_byte != 0xA0u8
+    {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    let .Some((spc, _)) = parse_der_at(pkcs7, ecik[1].val_start, ecik[1].val_end) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if spc.tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(spck) = der_children_bounded(pkcs7, spc.val_start, spc.val_end, 8u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if spck.len() < 2u64 || spck[1].tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(dik) = der_children_bounded(pkcs7, spck[1].val_start, spck[1].val_end, 8u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if dik.len() < 2u64 || dik[1].tag_byte != 0x04u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some((sos, soe)) = parse_alg_id_oid_range(pkcs7, dik[0]) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(spc_alg) = digest_from_oid(pkcs7[sos..soe]) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let pe_buf = std.bytes.Bytes.with_capacity(bytes.len())
+    pe_buf.push_bytes(bytes[0u64..layout.checksum_off])
+    pe_buf.push_bytes(bytes[(layout.checksum_off + 4u64)..layout.sec_dir_off])
+    pe_buf.push_bytes(bytes[(layout.sec_dir_off + 8u64)..layout.sec_off])
+    pe_buf.push_bytes(bytes[(layout.sec_off + layout.sec_sz)..bytes.len()])
+    if !host_hash_eq(spc_alg, pe_buf.view_of(), pkcs7[dik[1].val_start..dik[1].val_end]) {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    let (certs, si_list) = parse_cms_certs_and_signers(pkcs7, sdk.view_of())?
+    let (signer_idx, signer, ts) = verify_first_signer(
+        pkcs7,
+        certs.view_of(),
+        si_list.view_of(),
+        pkcs7[spc.val_start..spc.val_end],
+        OID_SPC_INDIRECT_DATA,
+        false,
+        true,
+    )?
+    let chain: Vec<VerifiedCert> = []
+    chain.push(make_verified_cert(certs[signer_idx]))
+    let visited: Vec<u64> = []
+    visited.push(signer_idx)
+    let cur = signer_idx
+    for _ in 0u64..16u64 {
+        if slice_eq(certs[cur].issuer_raw.view_of(), certs[cur].subject_raw.view_of()) { break }
+        let parent_opt: Option<u64> = .None
+        for i in 0u64..certs.len() {
+            if !vec_u64_contains(visited.view_of(), i)
+                && slice_eq(certs[i].subject_raw.view_of(), certs[cur].issuer_raw.view_of())
+                && slice_eq(certs[i].issuer_raw.view_of(), certs[i].subject_raw.view_of())
+                && !slice_eq(certs[i].raw_der.view_of(), certs[cur].raw_der.view_of())
+            {
+                parent_opt = .Some(i)
+                break
+            }
+        }
+        if parent_opt.is_none() {
+            for i in 0u64..certs.len() {
+                if !vec_u64_contains(visited.view_of(), i)
+                    && slice_eq(certs[i].subject_raw.view_of(), certs[cur].issuer_raw.view_of())
+                    && !slice_eq(certs[i].raw_der.view_of(), certs[cur].raw_der.view_of())
+                {
+                    parent_opt = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(pidx) = parent_opt else { break }
+        if certs[pidx].rsa_pub is .Some(pk) {
+            if rsa_sig_digest_from_oid(certs[cur].sig_alg_oid.view_of()) is .Some(sdig) {
+                let .Some(th) = host_hash(sdig, certs[cur].tbs_raw.view_of()) else { fail wt_err(CERT_E_CHAINING_U32) }
+                if !verify_rsa_pkcs1_key(sdig, pk, th.view_of(), certs[cur].sig_bytes.view_of()) {
+                    fail wt_err(CERT_E_CHAINING_U32)
+                }
+            }
+        }
+        visited.push(pidx)
+        chain.push(make_verified_cert(certs[pidx]))
+        cur = pidx
+    }
+    VerifiedAuthenticode {
+        certs: move chain
+        all_certs_der: order_all_certs(certs.view_of(), signer_idx)
+        signer: move signer
+        object_digest_alg_oid: .Some(decode_oid_str(pkcs7[sos..soe]))
+        timestamp: move ts
+    }
+}
+
+priv fn verify_pe_authenticode(bytes: [u8]) -> VerifiedAuthenticode needs { WintrustExtHost } fails { WtErr } {
+    let layout = extract_pe_auth_layout(bytes)?
+    verify_pe_pkcs7(bytes, layout, bytes[layout.pkcs7_start..layout.pkcs7_end])?
+}
+
+priv fn verify_standalone_pkcs7_inner(
+    pkcs7: [u8],
+    has_detached: bool,
+    detached: [u8],
+    allow_timestamps: bool,
+) -> StandalonePkcs7Result needs { WintrustExtHost } fails { WtErr } {
+    let .Some((ci, _)) = parse_der_item(pkcs7) else { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    if ci.tag_byte != 0x30u8 { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let .Some(cik) = der_children_bounded(pkcs7, ci.val_start, ci.val_end, 8u64) else { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    if cik.len() < 2u64 || cik[0].tag_byte != 0x06u8
+        || !slice_eq(pkcs7[cik[0].val_start..cik[0].val_end], OID_SIGNED_DATA)
+        || cik[1].tag_byte != 0xA0u8
+    {
+        fail wt_err(TRUST_E_NOSIGNATURE_U32)
+    }
+    let .Some((sd, _)) = parse_der_at(pkcs7, cik[1].val_start, cik[1].val_end) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if sd.tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(sdk) = der_children_bounded(pkcs7, sd.val_start, sd.val_end, 16u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    if sdk.len() < 4u64 || sdk[2].tag_byte != 0x30u8 { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let .Some(ecik) = der_children_bounded(pkcs7, sdk[2].val_start, sdk[2].val_end, 8u64) else { fail wt_err(TRUST_E_BAD_DIGEST_U32) }
+    let encap_oid: Vec<u8> = if ecik.len() > 0u64 && ecik[0].tag_byte == 0x06u8 {
+        clone_bytes(pkcs7[ecik[0].val_start..ecik[0].val_end])
+    } else {
+        []
+    }
+    let encap_der: Vec<u8> = []
+    let content_bytes: Vec<u8> = if has_detached {
+        clone_bytes(detached)
+    } else if ecik.len() >= 2u64 && ecik[1].tag_byte == 0xA0u8 {
+        let ec = ecik[1]
+        if parse_der_at(pkcs7, ec.val_start, ec.val_end) is .Some((inner, _)) {
+            if inner.tag_byte == 0x04u8 {
+                encap_der = clone_bytes(pkcs7[inner.val_start..inner.val_end])
+            } else {
+                encap_der = clone_bytes(pkcs7[inner.raw_start..inner.raw_end])
+            }
+            clone_bytes(pkcs7[inner.val_start..inner.val_end])
+        } else {
+            encap_der = clone_bytes(pkcs7[ec.val_start..ec.val_end])
+            clone_bytes(pkcs7[ec.val_start..ec.val_end])
+        }
+    } else {
+        []
+    }
+    let (certs, si_list) = parse_cms_certs_and_signers(pkcs7, sdk.view_of())?
+    let (signer_idx, signer, ts) = verify_first_signer(
+        pkcs7,
+        certs.view_of(),
+        si_list.view_of(),
+        content_bytes.view_of(),
+        encap_oid.view_of(),
+        true,
+        allow_timestamps,
+    )?
+    let chain_indices: Vec<u64> = []
+    chain_indices.push(signer_idx)
+    let cur = signer_idx
+    for _ in 0u64..8u64 {
+        if slice_eq(certs[cur].issuer_raw.view_of(), certs[cur].subject_raw.view_of())
+            && (WintrustExtHost.verify_cert_signed_by_der(certs[cur].raw_der.view_of(), certs[cur].raw_der.view_of()) ?? false)
+        {
+            break
+        }
+        let next_opt: Option<u64> = .None
+        for i in 0u64..certs.len() {
+            if !vec_u64_contains(chain_indices.view_of(), i)
+                && slice_eq(certs[i].subject_raw.view_of(), certs[cur].issuer_raw.view_of())
+                && slice_eq(certs[i].issuer_raw.view_of(), certs[i].subject_raw.view_of())
+                && (WintrustExtHost.verify_cert_signed_by_der(certs[cur].raw_der.view_of(), certs[i].raw_der.view_of()) ?? false)
+            {
+                next_opt = .Some(i)
+                break
+            }
+        }
+        if next_opt.is_none() {
+            for i in 0u64..certs.len() {
+                if !vec_u64_contains(chain_indices.view_of(), i)
+                    && slice_eq(certs[i].subject_raw.view_of(), certs[cur].issuer_raw.view_of())
+                    && (WintrustExtHost.verify_cert_signed_by_der(certs[cur].raw_der.view_of(), certs[i].raw_der.view_of()) ?? false)
+                {
+                    next_opt = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(ni) = next_opt else { break }
+        chain_indices.push(ni)
+        cur = ni
+    }
+    let chain: Vec<VerifiedCert> = Vec.with_capacity(chain_indices.len())
+    for i in 0u64..chain_indices.len() { chain.push(make_verified_cert(certs[chain_indices[i]])) }
+    let all1 = order_all_certs(certs.view_of(), signer_idx)
+    let all2 = clone_vec_bytes_list(all1.view_of())
+    StandalonePkcs7Result {
+        verified: VerifiedAuthenticode {
+            certs: move chain
+            all_certs_der: move all1
+            signer: move signer
+            object_digest_alg_oid: .None
+            timestamp: move ts
+        }
+        encap_content_type_oid: move encap_oid
+        encap_content_der: move encap_der
+        all_certs_der: move all2
+    }
+}
+
+priv fn verify_standalone_pkcs7(pkcs7: [u8], has_detached: bool, detached: [u8]) -> StandalonePkcs7Result needs { WintrustExtHost } fails { WtErr } {
+    verify_standalone_pkcs7_inner(pkcs7, has_detached, detached, true)?
+}
+
+// ---------------------------------------------------------------------------
+// CTL membership check (`wintrust.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct CtlDigestEntry {
+    pub alg: u32
+    pub digest: Vec<u8>
+}
+
+priv struct CtlMemberEntry {
+    pub subject_id: Vec<u8>
+    pub digests: Vec<CtlDigestEntry>
+}
+
+priv fn parse_ctl_entries(ctl_der: [u8]) -> Option<Vec<CtlMemberEntry>> {
+    let (seq, _) = parse_der_item(ctl_der)?
+    if seq.tag_byte != 0x30u8 { return .None }
+    let kids = der_children_bounded(ctl_der, seq.val_start, seq.val_end, 16u64)?
+    let after_time = false
+    let after_alg = false
+    let subj_opt: Option<DerItem> = .None
+    for i in 0u64..kids.len() {
+        let e = kids[i]
+        if e.tag_byte == 0x17u8 || e.tag_byte == 0x18u8 {
+            after_time = true
+            continue
+        }
+        if after_time && !after_alg && e.tag_byte == 0x30u8 {
+            after_alg = true
+            continue
+        }
+        if after_alg && e.tag_byte == 0x30u8 {
+            subj_opt = .Some(e)
+            break
+        }
+    }
+    let entries: Vec<CtlMemberEntry> = []
+    let .Some(subj_seq) = subj_opt else { return .Some(move entries) }
+    let pos = subj_seq.val_start
+    let seen = 0u64
+    while pos < subj_seq.val_end {
+        if seen >= MAX_CTL_SUBJECTS { return .None }
+        let (subj, next) = parse_der_at(ctl_der, pos, subj_seq.val_end)?
+        pos = next
+        seen += 1u64
+        if subj.tag_byte != 0x30u8 { continue }
+        let sk = der_children_bounded(ctl_der, subj.val_start, subj.val_end, 8u64)?
+        if sk.is_empty() || sk[0].tag_byte != 0x04u8 { continue }
+        let sid = clone_bytes(ctl_der[sk[0].val_start..sk[0].val_end])
+        let digests: Vec<CtlDigestEntry> = []
+        if sk.len() >= 2u64 && sk[1].tag_byte == 0x31u8 {
+            if der_children_bounded(ctl_der, sk[1].val_start, sk[1].val_end, 64u64) is .Some(al) {
+                for j in 0u64..al.len() {
+                    if al[j].tag_byte != 0x30u8 { continue }
+                    let .Some(ak) = der_children_bounded(ctl_der, al[j].val_start, al[j].val_end, 8u64) else { continue }
+                    if ak.len() < 2u64 || ak[0].tag_byte != 0x06u8
+                        || !slice_eq(ctl_der[ak[0].val_start..ak[0].val_end], OID_SPC_INDIRECT_DATA)
+                        || ak[1].tag_byte != 0x31u8
+                    {
+                        continue
+                    }
+                    let .Some(vs) = der_children_bounded(ctl_der, ak[1].val_start, ak[1].val_end, 16u64) else { continue }
+                    for k in 0u64..vs.len() {
+                        if vs[k].tag_byte != 0x30u8 { continue }
+                        let .Some(spck) = der_children_bounded(ctl_der, vs[k].val_start, vs[k].val_end, 8u64) else { continue }
+                        if spck.len() < 2u64 || spck[1].tag_byte != 0x30u8 { continue }
+                        let .Some(dik) = der_children_bounded(ctl_der, spck[1].val_start, spck[1].val_end, 8u64) else { continue }
+                        if dik.len() < 2u64 || dik[1].tag_byte != 0x04u8 { continue }
+                        if parse_alg_id_oid_range(ctl_der, dik[0]) is .Some((aos, aoe)) {
+                            if digest_from_oid(ctl_der[aos..aoe]) is .Some(alg) {
+                                let d = ctl_der[dik[1].val_start..dik[1].val_end]
+                                if d.len() != digest_len(alg) { return .None }
+                                digests.push(CtlDigestEntry { alg, digest: clone_bytes(d) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        entries.push(CtlMemberEntry { subject_id: move sid, digests: move digests })
+    }
+    .Some(move entries)
+}
+
+priv fn ctl_subject_matches_tag(sid: [u8], digests: [CtlDigestEntry], tag: str) -> bool {
+    if decode_hex_tag(tag) is .Some(hb) {
+        if slice_eq(sid, hb.view_of()) { return true }
+        for i in 0u64..digests.len() {
+            if slice_eq(digests[i].digest.view_of(), hb.view_of()) { return true }
+        }
+    }
+    if sid.len() >= 2u64 && (sid.len() % 2u64) == 0u64 {
+        let end = sid.len()
+        while end >= 2u64 && sid[end - 2u64] == 0u8 && sid[end - 1u64] == 0u8 { end -= 2u64 }
+        if (try win32_rt_base.utf16le_to_utf8(sid[0u64..end])) is .Ok(s) {
+            if str_eq_ascii_ci(s, tag) { return true }
+        }
+    }
+    if (try std.text.from_utf8_slice(sid)) is .Ok(s) {
+        if str_eq_ascii_ci(trim_end_nuls(s), tag) { return true }
+    }
+    false
+}
+
+priv fn verify_ctl_membership(
+    ctl_der: [u8],
+    member_tag: Option<str>,
+    has_calc: bool,
+    calc_hash: [u8],
+    has_member: bool,
+    member_bytes: [u8],
+    require_strong: bool,
+) needs { WintrustExtHost } fails { WtErr } {
+    if !has_calc && !has_member { fail wt_err(TRUST_E_NOSIGNATURE_U32) }
+    let .Some(entries) = parse_ctl_entries(ctl_der) else { fail wt_err(TRUST_E_SUBJECT_FORM_UNKNOWN_U32) }
+    let matched_tag = false
+    let matched_weak = false
+    for i in 0u64..entries.len() {
+        if member_tag is .Some(t) {
+            if !ctl_subject_matches_tag(entries[i].subject_id.view_of(), entries[i].digests.view_of(), t) {
+                continue
+            }
+            matched_tag = true
+        }
+        for j in 0u64..entries[i].digests.len() {
+            let alg = entries[i].digests[j].alg
+            let exp = entries[i].digests[j].digest.view_of()
+            let strong = is_strong_digest_alg(alg)
+            if has_calc {
+                if !slice_eq(calc_hash, exp) { continue }
+                if !has_member {
+                    if !require_strong || strong { return }
+                    matched_weak = true
+                }
+            }
+            if has_member {
+                if compute_pe_authenticode_digest(member_bytes, alg) is .Some(ph) {
+                    if slice_eq(ph.view_of(), exp) {
+                        if !require_strong || strong { return }
+                        matched_weak = true
+                    }
+                }
+                if host_hash_eq(alg, member_bytes, exp) {
+                    if !require_strong || strong { return }
+                    matched_weak = true
+                }
+            }
+        }
+        if entries[i].digests.is_empty() && !has_member && has_calc {
+            let cl = calc_hash.len()
+            if (cl == 16u64 || cl == 20u64 || cl == 32u64 || cl == 48u64 || cl == 64u64)
+                && slice_eq(calc_hash, entries[i].subject_id.view_of())
+            {
+                if !require_strong || cl >= 32u64 { return }
+                matched_weak = true
+            }
+        }
+    }
+    if matched_tag || matched_weak {
+        fail wt_err(TRUST_E_BAD_DIGEST_U32)
+    }
+    fail wt_err(TRUST_E_NOSIGNATURE_U32)
+}
+
+// ---------------------------------------------------------------------------
+// Revocation flag mapping & certificate chain policy verification
+// ---------------------------------------------------------------------------
+
+priv fn map_wintrust_revocation_flags(fdw_rev: u32, dw_prov: u32) -> u32 {
+    let flags = 0u32
+    if (dw_prov & WTD_REVOCATION_CHECK_END_CERT) != 0u32 { flags |= CERT_CHAIN_REVOCATION_CHECK_END_CERT }
+    if (dw_prov & WTD_REVOCATION_CHECK_CHAIN) != 0u32 { flags |= CERT_CHAIN_REVOCATION_CHECK_CHAIN }
+    if (dw_prov & WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT) != 0u32 {
+        flags |= CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+    }
+    if flags == 0u32 && (dw_prov & WTD_REVOCATION_CHECK_NONE) == 0u32
+        && (fdw_rev == WTD_REVOKE_WHOLECHAIN || fdw_rev != WTD_REVOKE_NONE)
+    {
+        flags |= CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+    }
+    if (dw_prov & WTD_CACHE_ONLY_URL_RETRIEVAL) != 0u32 {
+        flags |= CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY
+    }
+    flags
+}
+
+priv fn verify_tsa_timestamp_chain(
+    mut state: WintrustExtState,
+    ts: VerifiedTimestamp,
+    outer_certs: [Vec<u8>],
+    chain_flags: u32,
+    generic: Option<GenericChainPolicy>,
+    p_crypto_policy: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if !cert_has_eku_oid(ts.tsa_cert_der.view_of(), OID_TIME_STAMPING) { return false }
+    let tsa_ctx = WintrustExtHost.cert_create_context(X509_ASN_ENCODING, ts.tsa_cert_der.view_of())
+    if tsa_ctx == 0u64 { return false }
+    let tsa_store = WintrustExtHost.cert_open_store_mem()
+    if tsa_store != 0u64 {
+        for i in 0u64..ts.tsa_pool_der.len() {
+            let _ = WintrustExtHost.cert_add_encoded_to_store(tsa_store, X509_ASN_ENCODING, ts.tsa_pool_der[i].view_of(), 4u32)
+        }
+        for i in 0u64..outer_certs.len() {
+            let _ = WintrustExtHost.cert_add_encoded_to_store(tsa_store, X509_ASN_ENCODING, outer_certs[i].view_of(), 4u32)
+        }
+    }
+    let tsa_gen: Option<GenericChainPolicy> = match generic {
+        .Some(gc) => {
+            let g2 = gc
+            g2.pfn_policy_callback = 0u64
+            g2.p_chain_para = 0u64
+            .Some(g2)
+        }
+        .None => .None
+    }
+    let stores: Vec<u64> = []
+    if tsa_store != 0u64 { stores.push(tsa_store) }
+    let (rc, _) = verify_cert_via_chain_policy(
+        mut state,
+        tsa_ctx,
+        stores.view_of(),
+        true,
+        ts.signing_filetime,
+        CERT_CHAIN_POLICY_AUTHENTICODE_TS,
+        0u64,
+        chain_flags,
+        tsa_gen,
+        p_crypto_policy,
+        false,
+    )
+    if tsa_store != 0u64 { WintrustExtHost.cert_close_store(tsa_store) }
+    WintrustExtHost.cert_free_context(tsa_ctx)
+    rc == 0u32
+}
+
+priv fn verify_pkcs7_signer_chain(
+    mut state: WintrustExtState,
+    verified: VerifiedAuthenticode,
+    all_certs_der: [Vec<u8>],
+    policy_oid: u64,
+    policy_extra: u64,
+    chain_flags: u32,
+    dw_prov_flags: u32,
+    generic: Option<GenericChainPolicy>,
+    p_crypto_policy: u64,
+    retain_chain: bool,
+) -> (u32, u64, Option<u64>, bool) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if p_crypto_policy != 0u64 {
+        if !is_strong_digest_oid(verified.signer.hash_alg_oid_str) {
+            return (TRUST_E_BAD_DIGEST_U32, 0u64, .None, false)
+        }
+        if verified.object_digest_alg_oid is .Some(obj_oid) {
+            if !is_strong_digest_oid(obj_oid) {
+                return (TRUST_E_BAD_DIGEST_U32, 0u64, .None, false)
+            }
+        }
+    }
+    if verified.certs.is_empty() { return (TRUST_E_NOSIGNATURE_U32, 0u64, .None, false) }
+    let leaf_der = verified.certs[0].raw_der.view_of()
+    let leaf_ctx = WintrustExtHost.cert_create_context(X509_ASN_ENCODING, leaf_der)
+    if leaf_ctx == 0u64 { return (CERT_E_CHAINING_U32, 0u64, .None, false) }
+    let extra_store = WintrustExtHost.cert_open_store_mem()
+    if extra_store != 0u64 {
+        for i in 0u64..all_certs_der.len() {
+            let _ = WintrustExtHost.cert_add_encoded_to_store(extra_store, X509_ASN_ENCODING, all_certs_der[i].view_of(), 4u32)
+        }
+    }
+    let lifetime = (dw_prov_flags & WTD_LIFETIME_SIGNING_FLAG) != 0u32
+        || cert_has_eku_oid(leaf_der, OID_KP_LIFETIME_SIGNING)
+    let ts_ft: Option<u64> = if !lifetime {
+        match verified.timestamp {
+            .Some(ts) => {
+                if verify_tsa_timestamp_chain(mut state, ts, all_certs_der, chain_flags, generic, p_crypto_policy) {
+                    .Some(ts.signing_filetime)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let stores: Vec<u64> = []
+    if extra_store != 0u64 { stores.push(extra_store) }
+    let (rc, dup_chain) = verify_cert_via_chain_policy(
+        mut state,
+        leaf_ctx,
+        stores.view_of(),
+        ts_ft.is_some(),
+        ts_ft ?? 0u64,
+        policy_oid,
+        policy_extra,
+        chain_flags,
+        generic,
+        p_crypto_policy,
+        retain_chain,
+    )
+    if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+    WintrustExtHost.cert_free_context(leaf_ctx)
+    let is_custom = match generic {
+        .Some(gc) => gc.pfn_policy_callback != 0u64
+        .None => false
+    }
+    (rc, dup_chain, ts_ft, is_custom)
+}
+
+/// Returns `(status_u32, retained_dup_chain_or_0)`.
+priv fn verify_cert_via_chain_policy(
+    mut state: WintrustExtState,
+    cert_ctx: u64,
+    caller_stores: [u64],
+    has_time: bool,
+    time_ft: u64,
+    policy_oid: u64,
+    policy_extra: u64,
+    chain_flags: u32,
+    generic: Option<GenericChainPolicy>,
+    p_crypto_policy: u64,
+    retain_chain: bool,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if cert_ctx == 0u64 { return (TRUST_E_NOSIGNATURE_U32, 0u64) }
+    let extra_store = 0u64
+    if !caller_stores.is_empty() {
+        extra_store = WintrustExtHost.cert_open_store_mem()
+        if extra_store != 0u64 {
+            for i in 0u64..caller_stores.len() {
+                WintrustExtHost.cert_copy_store_certs_with_props(caller_stores[i], extra_store)
+            }
+        }
+    }
+    let h_engine = match generic { .Some(g) => g.h_chain_engine, .None => 0u64 }
+    let base_para = match generic { .Some(g) => g.p_chain_para, .None => 0u64 }
+    let eff_flags = chain_flags | (match generic { .Some(g) => g.dw_flags, .None => 0u32 })
+    let merged_va = 0u64
+    let strong_va = 0u64
+    let extra_strong = false
+    let p_para = base_para
+    if p_crypto_policy != 0u64 {
+        if base_para != 0u64 {
+            if !can_read(base_para, 4u64) {
+                if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+                return (CERT_E_CHAINING_U32, 0u64)
+            }
+            let orig_cb = rd_u32(base_para).to_u64()
+            if orig_cb < 0x20u64 {
+                if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+                return (CERT_E_CHAINING_U32, 0u64)
+            }
+            let copy_len = if orig_cb < 0x60u64 { orig_cb } else { 0x60u64 }
+            if !can_read(base_para, copy_len) {
+                if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+                return (CERT_E_CHAINING_U32, 0u64)
+            }
+            let existing_strong = if orig_cb >= 0x58u64 { rd_u64(base_para + 0x50u64) } else { 0u64 }
+            if existing_strong != 0u64 && existing_strong != p_crypto_policy {
+                extra_strong = true
+                p_para = base_para
+            } else {
+                merged_va = heap_alloc_zero(mut state, 0x60u64)
+                let orig = read_bytes_vec(base_para, copy_len)
+                if merged_va != 0u64 {
+                    write_bytes_slice(merged_va, orig.view_of())
+                    wr_u32(merged_va, 0x60u32)
+                    wr_u64(merged_va + 0x50u64, p_crypto_policy)
+                    wr_u32(merged_va + 0x58u64, 0u32)
+                }
+                p_para = merged_va
+            }
+        } else {
+            merged_va = heap_alloc_zero(mut state, 0x60u64)
+            if merged_va != 0u64 {
+                wr_u32(merged_va, 0x60u32)
+                wr_u64(merged_va + 0x50u64, p_crypto_policy)
+            }
+            p_para = merged_va
+        }
+    }
+    if extra_strong {
+        strong_va = heap_alloc_zero(mut state, 0x60u64)
+        if strong_va != 0u64 {
+            wr_u32(strong_va, 0x60u32)
+            wr_u64(strong_va + 0x50u64, p_crypto_policy)
+        }
+        let sc = WintrustExtHost.cert_get_chain(h_engine, cert_ctx, has_time, time_ft, extra_store, strong_va, eff_flags)
+        heap_free_ptr(mut state, strong_va)
+        if sc == 0u64 {
+            heap_free_ptr(mut state, merged_va)
+            if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+            return (CERT_E_CHAINING_U32, 0u64)
+        }
+        let sp = WintrustExtHost.cert_verify_chain_policy(policy_oid, sc, 0u32, 0u64)
+        WintrustExtHost.cert_free_chain(sc)
+        if !sp.ok || sp.val != 0u32 {
+            heap_free_ptr(mut state, merged_va)
+            if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+            return (if sp.val != 0u32 { sp.val } else { CERT_E_CHAINING_U32 }, 0u64)
+        }
+    }
+    let chain_ctx = WintrustExtHost.cert_get_chain(h_engine, cert_ctx, has_time, time_ft, extra_store, p_para, eff_flags)
+    heap_free_ptr(mut state, merged_va)
+    if extra_store != 0u64 { WintrustExtHost.cert_close_store(extra_store) }
+    if chain_ctx == 0u64 { return (CERT_E_CHAINING_U32, 0u64) }
+    let dup_chain = if retain_chain { WintrustExtHost.cert_duplicate_chain(chain_ctx) } else { 0u64 }
+    if generic is .Some(gc) {
+        if gc.pfn_policy_callback != 0u64 {
+            let errs_va = heap_alloc_zero(mut state, 32u64)
+            let pcert_va = heap_alloc_zero(mut state, CERT_PROV_SIZE)
+            let psgnr_va = heap_alloc_zero(mut state, SIGNER_SIZE)
+            let pdata_va = heap_alloc_zero(mut state, PROVIDER_SIZE)
+            let sinfo_va = heap_alloc_zero(mut state, 56u64)
+            let rgp_va = heap_alloc_zero(mut state, 8u64)
+            let stores_va = if caller_stores.is_empty() { 0u64 } else { heap_alloc_zero(mut state, caller_stores.len() * 8u64) }
+            if errs_va == 0u64 || pcert_va == 0u64 || psgnr_va == 0u64 || pdata_va == 0u64 || sinfo_va == 0u64 || rgp_va == 0u64 {
+                let tmp: [u64; 7] = [errs_va, pcert_va, psgnr_va, pdata_va, sinfo_va, rgp_va, stores_va]
+                heap_free_list(mut state, tmp)
+                WintrustExtHost.cert_free_chain(chain_ctx)
+                return (CERT_E_CHAINING_U32, dup_chain)
+            }
+            for i in 0u64..caller_stores.len() { wr_u64(stores_va + i * 8u64, caller_stores[i]) }
+            wr_u32(pcert_va, CERT_PROV_SIZE.to_u32())
+            wr_u64(pcert_va + 8u64, cert_ctx)
+            wr_u32(pcert_va + 16u64, 1u32)
+            wr_u32(pcert_va + 36u64, 0x1111_0000u32)
+            wr_u32(psgnr_va, SIGNER_SIZE.to_u32())
+            wr_u64(psgnr_va + SG_OFF_VERIFY_TIME, if has_time { time_ft } else { 0u64 })
+            wr_u32(psgnr_va + SG_OFF_CS_CERTS, 1u32)
+            wr_u64(psgnr_va + SG_OFF_CERTS, pcert_va)
+            wr_u64(psgnr_va + SG_OFF_CHAIN, chain_ctx)
+            wr_u32(pdata_va, PROVIDER_SIZE.to_u32())
+            wr_u64(pdata_va + PD_OFF_WTD, gc.wintrust_data)
+            wr_u64(pdata_va + PD_OFF_ACTION_ID, gc.action_guid_va)
+            wr_u32(pdata_va + PD_OFF_CDW_ERRORS, 8u32)
+            wr_u64(pdata_va + PD_OFF_ERRORS, errs_va)
+            wr_u32(pdata_va + PD_OFF_CH_STORES, caller_stores.len().to_u32())
+            wr_u64(pdata_va + PD_OFF_STORES, stores_va)
+            wr_u32(pdata_va + PD_OFF_ENCODING, ENCODING_BOTH)
+            wr_u32(pdata_va + PD_OFF_CS_SIGNERS, 1u32)
+            wr_u64(pdata_va + PD_OFF_SIGNERS, psgnr_va)
+            wr_u32(pdata_va + PD_OFF_SUBJECT_CHOICE, gc.subject_choice)
+            wr_u32(pdata_va + PD_OFF_PROV_FLAGS, gc.prov_flags)
+            wr_u32(sinfo_va, 56u32)
+            wr_u64(sinfo_va + 8u64, chain_ctx)
+            wr_u64(rgp_va, sinfo_va)
+            let cb_rc = match WintrustExtHost.call_guest8(
+                gc.pfn_policy_callback, pdata_va, 0u64, 0u64, 1u64, rgp_va, gc.pv_policy_arg, 0u64, 0u64,
+            ) {
+                .Some(v) => low_u32(v)
+                .None => TRUST_E_PROVIDER_UNKNOWN_U32
+            }
+            let tmp: [u64; 7] = [errs_va, pcert_va, psgnr_va, pdata_va, sinfo_va, rgp_va, stores_va]
+            heap_free_list(mut state, tmp)
+            WintrustExtHost.cert_free_chain(chain_ctx)
+            return (cb_rc, dup_chain)
+        }
+    }
+    let pok = WintrustExtHost.cert_verify_chain_policy(policy_oid, chain_ctx, 0u32, policy_extra)
+    WintrustExtHost.cert_free_chain(chain_ctx)
+    if !pok.ok { return (CERT_E_CHAINING_U32, dup_chain) }
+    (pok.val, dup_chain)
+}
+
+// ---------------------------------------------------------------------------
+// Signed CTL verification parity hook (`catalog/verify.rs`, for `cryptnet`)
+// ---------------------------------------------------------------------------
+
+/// Result of `ctl_verify` (`catalog/verify.rs`).
+@derive(Eq, Show)
+pub struct CtlVerifyMatch {
+    pub ok: bool
+    pub err: u32
+    pub signer_der: Vec<u8>
+    pub index: u32
+}
+
+priv fn ctl_alg_oid_no_params(buf: [u8], it: DerItem) -> (u64, u64) fails { WtErr } {
+    let f = dc_new(it.val_start, it.val_end)
+    let oid = dc_tagged(mut f, buf, 0x06u8)?
+    if dc_optional(mut f, buf, 0x05u8)? is .Some(n) {
+        if n.val_end != n.val_start { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    }
+    dc_finish(f)?
+    (oid.val_start, oid.val_end)
+}
+
+priv fn ctl_check_single_rsa(der: [u8]) fails { WtErr } {
+    let outer = der_exact_seq(der, 0u64, der.len())?
+    let _ = dc_tagged(mut outer, der, 0x06u8)?
+    let a0 = dc_tagged(mut outer, der, 0xA0u8)?
+    let signed = der_exact_seq(der, a0.val_start, a0.val_end)?
+    let _ = dc_der_integer(mut signed, der)?
+    let algs_it = dc_tagged(mut signed, der, 0x31u8)?
+    let .Some(algs) = der_children_bounded(der, algs_it.val_start, algs_it.val_end, 1u64) else {
+        fail wt_err(CRYPT_E_NO_CTL_SIGNER)
+    }
+    if algs.len() != 1u64 || algs[0].tag_byte != 0x30u8 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let (hs, he) = ctl_alg_oid_no_params(der, algs[0])?
+    let hash = der[hs..he]
+    let is_256 = slice_eq(hash, OID_SHA256)
+    let is_384 = slice_eq(hash, OID_SHA384)
+    let is_512 = slice_eq(hash, OID_SHA512)
+    if !is_256 && !is_384 && !is_512 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let _ = dc_tagged(mut signed, der, 0x30u8)?
+    let _ = dc_optional(mut signed, der, 0xA0u8)?
+    let _ = dc_optional(mut signed, der, 0xA1u8)?
+    let sis_it = dc_tagged(mut signed, der, 0x31u8)?
+    let .Some(sis) = der_children_bounded(der, sis_it.val_start, sis_it.val_end, 1u64) else {
+        fail wt_err(CRYPT_E_NO_CTL_SIGNER)
+    }
+    if sis.len() != 1u64 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let signer = der_exact_seq(der, sis[0].raw_start, sis[0].raw_end)?
+    if dc_der_integer(mut signer, der)? != 1u32 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let id_it = dc_tagged(mut signer, der, 0x30u8)?
+    let id = dc_new(id_it.val_start, id_it.val_end)
+    let _ = dc_tagged(mut id, der, 0x30u8)?
+    let ser = dc_tagged(mut id, der, 0x02u8)?
+    dc_finish(id)?
+    if ser.val_end <= ser.val_start || (der[ser.val_start] & 0x80u8) != 0u8 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let sh_it = dc_tagged(mut signer, der, 0x30u8)?
+    let (shs, she) = ctl_alg_oid_no_params(der, sh_it)?
+    if !slice_eq(der[shs..she], hash) { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let _ = dc_tagged(mut signer, der, 0xA0u8)?
+    let mech_it = dc_tagged(mut signer, der, 0x30u8)?
+    let (ms, me) = ctl_alg_oid_no_params(der, mech_it)?
+    let mech = der[ms..me]
+    let ok_mech = slice_eq(mech, OID_RSA_ENCRYPTION)
+        || (is_256 && slice_eq(mech, OID_SHA256_WITH_RSA))
+        || (is_384 && slice_eq(mech, OID_SHA384_WITH_RSA))
+        || (is_512 && slice_eq(mech, OID_SHA512_WITH_RSA))
+    if !ok_mech { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+    let _ = dc_tagged(mut signer, der, 0x04u8)?
+    let _ = dc_optional(mut signer, der, 0xA1u8)?
+    dc_finish(signer)?
+}
+
+priv fn ctl_listed_signer(stores: [u64], signer_der: [u8]) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let rem = 4096u64
+    for i in 0u64..stores.len() {
+        let cert = 0u64
+        while true {
+            cert = WintrustExtHost.cert_enum_in_store(stores[i], cert)
+            if cert == 0u64 { break }
+            if rem == 0u64 {
+                WintrustExtHost.cert_free_context(cert)
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            rem -= 1u64
+            let matched = match try {
+                let cb = g_read_u32(cert, 16u64)?.to_u64()
+                if cb != signer_der.len() {
+                    false
+                } else {
+                    let pb = g_read_u64(cert, 8u64)?
+                    let d = g_read_bytes(pb, cb, MAX_CERT_DER_BYTES)?
+                    slice_eq(d.view_of(), signer_der)
+                }
+            } {
+                .Ok(b) => b
+                .Err(_) => false
+            }
+            if matched {
+                WintrustExtHost.cert_free_context(cert)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Options controlling `ctl_verify` usage, list-identifier, and trust-store checks.
+@derive(Copy, Default, Eq, Show)
+pub struct CtlVerifyOpts {
+    pub allow_more_usages: bool = false
+    pub has_list_id: bool = false
+    pub has_trusted_stores: bool = false
+}
+
+/// Unregistered parity hook ported from `crates/win32-rt/src/misc/wintrust/catalog/verify.rs`
+/// for `cryptnet!CertDllVerifyCTLUsage`.
+pub fn ctl_verify(
+    mut state: WintrustExtState,
+    der: [u8],
+    query_usages: [str],
+    list_id: [u8],
+    subject_alg_oid: str,
+    subject_id: [u8],
+    now_ft: u64,
+    trusted_stores: [u64],
+    opts: CtlVerifyOpts,
+) -> CtlVerifyMatch needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let (ctl_cur, unsigned) = match try parse_catalog_list(der) {
+            .Ok(v) => v
+            .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+        }
+        let ctl_start = ctl_cur.pos
+        let ctl_end = ctl_cur.end
+        let c = ctl_cur
+        if dc_peek_tag(c, der) is .Some(0x02u8) {
+            let v = match try dc_der_integer(mut c, der) {
+                .Ok(n) => n
+                .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            if v > 1u32 { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        }
+        let us_it = match try dc_tagged(mut c, der, 0x30u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        let .Some(us_kids) = der_children_bounded(der, us_it.val_start, us_it.val_end, MAX_CMS_AUTH_ATTRS) else {
+            fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+        }
+        let seen_u: Set<str> = Set.new()
+        for i in 0u64..us_kids.len() {
+            let u = us_kids[i]
+            if u.tag_byte != 0x06u8 || !valid_oid(der[u.val_start..u.val_end]) {
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            let .Some(s) = try_decode_oid_str(der[u.val_start..u.val_end]) else { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+            if !seen_u.insert(move s) { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        }
+        for i in 0u64..query_usages.len() {
+            if !seen_u.contains(query_usages[i]) { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+        }
+        if !opts.allow_more_usages && query_usages.len() != seen_u.len() { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+        let lid_opt = match try dc_optional(mut c, der, 0x04u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        if opts.has_list_id {
+            if list_id.is_empty() && lid_opt.is_some() { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+            if !list_id.is_empty() {
+                let .Some(li) = lid_opt else { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+                if !slice_eq(der[li.val_start..li.val_end], list_id) { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+            }
+        }
+        if (match try dc_optional(mut c, der, 0x02u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }) is .Some(seqn) {
+            if seqn.val_end <= seqn.val_start || (der[seqn.val_start] & 0x80u8) != 0u8 {
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+        }
+        let t0 = match try dc_take(mut c, der) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        let .Some(issued) = parse_strict_asn1_utc_filetime(t0.tag_byte, der[t0.val_start..t0.val_end]) else {
+            fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+        }
+        let next_ft: Option<u64> = if dc_peek_tag(c, der) is .Some(tb) && (tb == 0x17u8 || tb == 0x18u8) {
+            let t1 = match try dc_take(mut c, der) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+            let .Some(nf) = parse_strict_asn1_utc_filetime(t1.tag_byte, der[t1.val_start..t1.val_end]) else {
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            .Some(nf)
+        } else {
+            .None
+        }
+        let alg_it = match try dc_tagged(mut c, der, 0x30u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        let (aos, aoe) = match try ctl_alg_oid_no_params(der, alg_it) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        let .Some(aoid) = try_decode_oid_str(der[aos..aoe]) else { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        if aoid != subject_alg_oid { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+        let sseq = match try dc_optional(mut c, der, 0x30u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        let found: Option<u32> = .None
+        if sseq is .Some(ss) {
+            let .Some(rows) = der_children_bounded(der, ss.val_start, ss.val_end, MAX_CTL_SUBJECTS) else {
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            for i in 0u64..rows.len() {
+                let r = match try der_exact_seq(der, rows[i].raw_start, rows[i].raw_end) {
+                    .Ok(x) => x
+                    .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+                }
+                let id_it = match try dc_tagged(mut r, der, 0x04u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                if (match try dc_optional(mut r, der, 0x31u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }) is .Some(at) {
+                    if der_children_bounded(der, at.val_start, at.val_end, MAX_CMS_AUTH_ATTRS).is_none() {
+                        fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+                    }
+                }
+                if (try dc_finish(r)).is_err() { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                if slice_eq(der[id_it.val_start..id_it.val_end], subject_id) {
+                    if found.is_some() { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                    found = .Some(i.to_u32())
+                }
+            }
+        }
+        let .Some(match_idx) = found else { fail wt_err(CRYPT_E_NOT_IN_CTL) }
+        if (match try dc_optional(mut c, der, 0xA0u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }) is .Some(exts) {
+            let eseq = match try der_exact_seq(der, exts.val_start, exts.val_end) {
+                .Ok(x) => x
+                .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            let .Some(el) = der_children_bounded(der, eseq.pos, eseq.end, MAX_CMS_AUTH_ATTRS) else {
+                fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+            }
+            for i in 0u64..el.len() {
+                let ef = match try der_exact_seq(der, el[i].raw_start, el[i].raw_end) {
+                    .Ok(x) => x
+                    .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+                }
+                let eo = match try dc_tagged(mut ef, der, 0x06u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                if !valid_oid(der[eo.val_start..eo.val_end]) { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                if (match try dc_optional(mut ef, der, 0x01u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }) is .Some(crit) {
+                    if (crit.val_end - crit.val_start) != 1u64 || der[crit.val_start] != 0u8 {
+                        fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK)
+                    }
+                }
+                let _ = match try dc_tagged(mut ef, der, 0x04u8) { .Ok(x) => x, .Err(_) => fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+                if (try dc_finish(ef)).is_err() { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+            }
+        }
+        if (try dc_finish(c)).is_err() { fail wt_err(CRYPT_E_NO_VERIFY_USAGE_CHECK) }
+        if now_ft < issued { fail wt_err(CRYPT_E_VERIFY_USAGE_OFFLINE) }
+        if next_ft is .Some(nf) && now_ft > nf { fail wt_err(CRYPT_E_VERIFY_USAGE_OFFLINE) }
+        if unsigned { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+        if (try ctl_check_single_rsa(der)).is_err() { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+        let signed = match try verify_standalone_pkcs7_inner(der, false, [], false) {
+            .Ok(v) => v
+            .Err(_) => fail wt_err(CRYPT_E_NO_CTL_SIGNER)
+        }
+        if !slice_eq(signed.encap_content_type_oid.view_of(), OID_CTL) { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+        let inner_seq = match try der_exact_seq(signed.encap_content_der.view_of(), 0u64, signed.encap_content_der.len()) {
+            .Ok(v) => v
+            .Err(_) => fail wt_err(CRYPT_E_NO_CTL_SIGNER)
+        }
+        if !slice_eq(signed.encap_content_der.view_of()[inner_seq.pos..inner_seq.end], der[ctl_start..ctl_end])
+            || !is_strong_digest_oid(signed.verified.signer.hash_alg_oid_str)
+            || signed.verified.certs.is_empty()
+        {
+            fail wt_err(CRYPT_E_NO_CTL_SIGNER)
+        }
+        let signer_der = clone_bytes(signed.verified.certs[0].raw_der.view_of())
+        if opts.has_trusted_stores {
+            if !ctl_listed_signer(trusted_stores, signer_der.view_of())? { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+        } else {
+            let (rc, _, _, _) = verify_pkcs7_signer_chain(
+                mut state,
+                signed.verified,
+                signed.all_certs_der.view_of(),
+                CERT_CHAIN_POLICY_BASE,
+                0u64,
+                CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+                WTD_LIFETIME_SIGNING_FLAG,
+                .None,
+                0u64,
+                false,
+            )
+            if rc != 0u32 { fail wt_err(CRYPT_E_NO_CTL_SIGNER) }
+        }
+        CtlVerifyMatch { ok: true, err: 0u32, signer_der: move signer_der, index: match_idx }
+    }
+    match res {
+        .Ok(m) => move m
+        .Err(e) => CtlVerifyMatch { ok: false, err: e.code, signer_der: [], index: 0u32 }
+    }
+}

@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/asn1.rs.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{asn.c,register.c,wintrust.spec,tests/asn.c,
+// tests/softpub.c}, dlls/crypt32/{encode.c,decode.c}, and include/wintrust.h.
+// Copyright 2004 Francois Gouget, 2005-2010 Juan Lang, 2006 Paul Vriens,
+// 2010 Andrey Turkin, 2016 Mark Jansen. LGPL-2.1-or-later.
+
+/// All 11 `WVTAsn1*` raw `Crypt{En,De}codeObject` providers (22 exports) plus
+/// the shared `Decoded` builder used by `catalog.blood` and `pe_hash_sip.blood`.
+namespace win32_wintrust_ext
+
+priv const SPC_URL_LINK_CHOICE: u32 = 1u32
+priv const SPC_MONIKER_LINK_CHOICE: u32 = 2u32
+priv const SPC_FILE_LINK_CHOICE: u32 = 3u32
+priv const SPC_LINK_SIZE: u64 = 40u64
+priv const SPC_IMAGE_SIZE: u64 = 72u64
+priv const MAX_KEY_PURPOSES: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+priv enum Asn1Codec {
+    Member
+    NameValue
+    Financial
+    MinimalCriteria
+    Indirect
+    Link
+    PeImage
+    SigInfo
+    Agency
+    Opus
+    Statement
+}
+
+// ---------------------------------------------------------------------------
+// Checked guest reader/writer returning STATUS_ACCESS_VIOLATION (`asn1::Guest`)
+// ---------------------------------------------------------------------------
+
+priv fn a_add(base: u64, off: u64) -> u64 fails { WtErr } {
+    let .Some(va) = checked_add64(base, off) else { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    va
+}
+
+priv fn a_read_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let va = a_add(base, off)?
+    if !can_read(va, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    rd_u32(va)
+}
+
+priv fn a_read_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let va = a_add(base, off)?
+    if !can_read(va, 8u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    rd_u64(va)
+}
+
+priv fn a_read_bytes(base: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let va = a_add(base, off)?
+    if !can_read(va, len) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    read_bytes_vec(va, len)
+}
+
+priv fn a_write_bytes(dst: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if !can_write(dst, bytes.len()) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    write_bytes_slice(dst, bytes)
+}
+
+priv fn a_write_u32(dst: u64, v: u32) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if !can_write(dst, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    wr_u32(dst, v)
+}
+
+@derive(Copy, Default)
+priv struct Asn1Output {
+    pub dst: u64 = 0u64
+    pub size_va: u64 = 0u64
+    pub capacity: u64 = 0u64
+}
+
+priv fn Asn1Output.open(dst: u64, size_va: u64) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if !can_write(size_va, 4u64) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    let cap = if dst == 0u64 { 0u64 } else { a_read_u32(size_va, 0u64)?.to_u64() }
+    Asn1Output { dst, size_va, capacity: cap }
+}
+
+priv fn Asn1Output.ready(out: Asn1Output, needed: u32) -> bool needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    a_write_u32(out.size_va, needed)?
+    if out.dst == 0u64 { return false }
+    if out.capacity < needed.to_u64() { fail wt_err(ERROR_MORE_DATA) }
+    if !can_write(out.dst, needed.to_u64()) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Lazy encoder (matches `asn1::Encoded` / `Piece`)
+// ---------------------------------------------------------------------------
+
+priv struct EncPiece {
+    pub is_blob: bool
+    pub bytes: Vec<u8>
+    pub src: u64
+    pub len: u32
+    pub mask: u8
+}
+
+priv struct Encoded {
+    pub size: u32
+    pub pieces: Vec<EncPiece>
+}
+
+priv fn Encoded.empty() -> Encoded { Encoded { size: 0u32, pieces: [] } }
+
+priv fn Encoded.from_bytes(move bytes: Vec<u8>) -> Encoded {
+    let sz = bytes.len().to_u32()
+    let ps: Vec<EncPiece> = []
+    if sz > 0u32 {
+        ps.push(EncPiece { is_blob: false, bytes: move bytes, src: 0u64, len: sz, mask: 0xFFu8 })
+    }
+    Encoded { size: sz, pieces: move ps }
+}
+
+priv fn Encoded.from_blob(src: u64, len: u32, mask: u8) -> Encoded {
+    let ps: Vec<EncPiece> = []
+    if len > 0u32 {
+        ps.push(EncPiece { is_blob: true, bytes: [], src, len, mask })
+    }
+    Encoded { size: len, pieces: move ps }
+}
+
+priv fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { .None } else { .Some(s.to_u32()) }
+}
+
+priv fn Encoded.append(mut dst: Encoded, move item: Encoded) fails { WtErr } {
+    let .Some(ns) = checked_add_u32(dst.size, item.size) else { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    dst.size = ns
+    let rev: Vec<EncPiece> = Vec.with_capacity(item.pieces.len())
+    while item.pieces.try_pop() is .Some(p) { rev.push(move p) }
+    while rev.try_pop() is .Some(p) { dst.pieces.push(move p) }
+}
+
+priv fn Encoded.wrap_tlv(tag_byte: u8, move body: Encoded) -> Encoded fails { WtErr } {
+    let hdr = der_tlv_header(tag_byte, body.size.to_u64())
+    let out = Encoded.from_bytes(move hdr)
+    out.append(move body)?
+    move out
+}
+
+priv fn Encoded.finish_to_vec(enc: Encoded) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let out = std.bytes.Bytes.with_capacity(enc.size.to_u64())
+    for i in 0u64..enc.pieces.len() {
+        if !enc.pieces[i].is_blob {
+            out.push_bytes(enc.pieces[i].bytes.view_of())
+        } else {
+            let src = enc.pieces[i].src
+            let len = enc.pieces[i].len.to_u64()
+            let mask = enc.pieces[i].mask
+            if !can_read(src, len) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+            let chunk = read_bytes_vec(src, len)
+            if len > 0u64 {
+                chunk[len - 1u64] = chunk[len - 1u64] & mask
+            }
+            out.push_bytes(chunk.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Encoded.finish(enc: Encoded, output: Asn1Output) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if !output.ready(enc.size)? { return }
+    let bytes = enc.finish_to_vec()?
+    if !can_write(output.dst, bytes.len()) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    write_bytes_slice(output.dst, bytes.view_of())
+}
+
+priv fn a_blob(base: u64, off: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let sz = a_read_u32(base, off)?
+    if sz == 0u32 { return Encoded.empty() }
+    Encoded.from_blob(a_read_u64(base, off + 8u64)?, sz, 0xFFu8)
+}
+
+priv fn a_oid(ptr: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let bytes: Vec<u8> = if ptr == 0u64 {
+        []
+    } else {
+        let raw = asn1_read_string_units(ptr, false)?
+        let text = try { std.text.from_utf8(raw)? } catch { _ => fail wt_err(CRYPT_E_ASN1_ERROR) }
+        let .Some(enc) = encode_oid_str(text) else { fail wt_err(CRYPT_E_ASN1_ERROR) }
+        move enc
+    }
+    Encoded.wrap_tlv(0x06u8, Encoded.from_bytes(move bytes))?
+}
+
+priv fn enc_link(link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let choice = a_read_u32(link, 0u64)?
+    if choice == SPC_URL_LINK_CHOICE {
+        let wide = asn1_read_string_units(a_read_u64(link, 8u64)?, true)?
+        let url = Vec.with_capacity<u8>(wide.len() / 2u64)
+        let i = 0u64
+        while i < wide.len() {
+            if wide[i] != 0u8 || wide[i + 1u64] > 0x7Fu8 { fail wt_err(CRYPT_E_INVALID_IA5_STRING) }
+            url.push(wide[i + 1u64])
+            i += 2u64
+        }
+        Encoded.wrap_tlv(0x80u8, Encoded.from_bytes(move url))?
+    } else if choice == SPC_MONIKER_LINK_CHOICE {
+        let cls = a_read_bytes(link, 8u64, 16u64)?
+        let body = Encoded.wrap_tlv(0x04u8, Encoded.from_bytes(move cls))?
+        body.append(Encoded.wrap_tlv(0x04u8, a_blob(link, 24u64)?)?)?
+        Encoded.wrap_tlv(0xA1u8, move body)?
+    } else if choice == SPC_FILE_LINK_CHOICE {
+        let file = asn1_read_string_units(a_read_u64(link, 8u64)?, true)?
+        Encoded.wrap_tlv(0xA2u8, Encoded.wrap_tlv(0x80u8, Encoded.from_bytes(move file))?)?
+    } else {
+        fail wt_err(E_INVALIDARG_U32)
+    }
+}
+
+priv fn enc_opt_link(tag_byte: u8, link: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if link == 0u64 { return Encoded.empty() }
+    Encoded.wrap_tlv(tag_byte, enc_link(link)?)?
+}
+
+priv fn enc_opt_text(tag_byte: u8, text: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if text == 0u64 { return Encoded.empty() }
+    let bmp = Encoded.wrap_tlv(0x80u8, Encoded.from_bytes(asn1_read_string_units(text, true)?))?
+    Encoded.wrap_tlv(tag_byte, move bmp)?
+}
+
+priv fn enc_agency_image(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if img == 0u64 { return Encoded.empty() }
+    let fields = enc_opt_link(0xA0u8, a_read_u64(img, 0u64)?)?
+    let offs: [u64; 4] = [8u64, 24u64, 40u64, 56u64]
+    let tags: [u8; 4] = [0x81u8, 0x82u8, 0x83u8, 0x84u8]
+    for i in 0u64..4u64 {
+        let data = a_blob(img, offs[i])?
+        if data.size != 0u32 || a_read_u64(img, offs[i] + 8u64)? != 0u64 {
+            fields.append(Encoded.wrap_tlv(tags[i], move data)?)?
+        }
+    }
+    Encoded.wrap_tlv(0xA2u8, move fields)?
+}
+
+priv fn enc_flags(img: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    let raw_len = a_read_u32(img, 0u64)?
+    if raw_len == 0u32 { return Encoded.empty() }
+    let raw_unused = a_read_u32(img, 16u64)?
+    let bits = raw_len.to_u64() * 8u64
+    let len = raw_len
+    let unused = raw_unused
+    if raw_unused == 0u32 {
+        unused = 0u32
+    } else if bits <= raw_unused.to_u64() {
+        len = 0u32
+        unused = 0u32
+    } else {
+        len = (((bits - raw_unused.to_u64()) / 8u64) + 1u64).to_u32()
+        unused = if raw_unused < 8u32 { raw_unused } else { raw_unused / 8u32 }
+    }
+    if unused > 7u32 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    let ub = Vec.zeroed_u8(1u64)
+    ub[0] = unused.to_u8()
+    let body = Encoded.from_bytes(move ub)
+    if len != 0u32 {
+        let mask = ((0xFFu32 << unused) & 0xFFu32).to_u8()
+        body.append(Encoded.from_blob(a_read_u64(img, 8u64)?, len, mask))?
+    }
+    Encoded.wrap_tlv(0x03u8, move body)?
+}
+
+priv fn enc_bool_tlv(v: u32) -> Encoded {
+    let b = Vec.zeroed_u8(3u64)
+    b[0] = 1u8
+    b[1] = 1u8
+    b[2] = if v != 0u32 { 0xFFu8 } else { 0u8 }
+    Encoded.from_bytes(move b)
+}
+
+priv fn asn1_encode(codec: Asn1Codec, src: u64) -> Encoded needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if src == 0u64 { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+    match codec {
+        .Member | .NameValue => {
+            let name = Encoded.wrap_tlv(0x1Eu8, Encoded.from_bytes(asn1_read_string_units(a_read_u64(src, 0u64)?, true)?))?
+            name.append(Encoded.from_bytes(der_int_signed_u32(a_read_u32(src, 8u64)?)))?
+            if codec is .NameValue {
+                name.append(Encoded.wrap_tlv(0x04u8, a_blob(src, 16u64)?)?)?
+            }
+            Encoded.wrap_tlv(0x30u8, move name)?
+        }
+        .Financial => {
+            let body = enc_bool_tlv(a_read_u32(src, 0u64)?)
+            body.append(enc_bool_tlv(a_read_u32(src, 4u64)?))?
+            Encoded.wrap_tlv(0x30u8, move body)?
+        }
+        .MinimalCriteria => enc_bool_tlv(a_read_u32(src, 0u64)?)
+        .Indirect => {
+            let d_body = a_oid(a_read_u64(src, 0u64)?)?
+            d_body.append(a_blob(src, 8u64)?)?
+            let data = Encoded.wrap_tlv(0x30u8, move d_body)?
+            let alg_ptr = a_read_u64(src, 24u64)?
+            let params = a_blob(src, 32u64)?
+            if params.size == 0u32 && alg_ptr != 0u64 {
+                let nb = Vec.zeroed_u8(2u64)
+                nb[0] = 5u8
+                params = Encoded.from_bytes(move nb)
+            }
+            let a_body = a_oid(alg_ptr)?
+            a_body.append(move params)?
+            let alg_id = Encoded.wrap_tlv(0x30u8, move a_body)?
+            alg_id.append(Encoded.wrap_tlv(0x04u8, a_blob(src, 48u64)?)?)?
+            data.append(Encoded.wrap_tlv(0x30u8, move alg_id)?)?
+            Encoded.wrap_tlv(0x30u8, move data)?
+        }
+        .SigInfo => {
+            let body = Encoded.from_bytes(der_int_signed_u32(a_read_u32(src, 0u64)?))
+            body.append(Encoded.wrap_tlv(0x04u8, Encoded.from_bytes(a_read_bytes(src, 4u64, 16u64)?))?)?
+            let off = 20u64
+            while off < 40u64 {
+                body.append(Encoded.from_bytes(der_int_signed_u32(a_read_u32(src, off)?)))?
+                off += 4u64
+            }
+            Encoded.wrap_tlv(0x30u8, move body)?
+        }
+        .Statement => {
+            let count = a_read_u32(src, 0u64)?.to_u64()
+            if count > MAX_KEY_PURPOSES { fail wt_err(CRYPT_E_ASN1_LARGE) }
+            let purposes = Encoded.empty()
+            if count != 0u64 {
+                let table = a_read_u64(src, 8u64)?
+                for i in 0u64..count {
+                    let purpose = a_read_u64(table, i * 8u64)?
+                    if purpose == 0u64 { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+                    purposes.append(a_oid(purpose)?)?
+                    if purposes.size.to_u64() > DEFAULT_MAX_STR_LEN { fail wt_err(CRYPT_E_ASN1_LARGE) }
+                }
+            }
+            Encoded.wrap_tlv(0x30u8, move purposes)?
+        }
+        .Link => enc_link(src)?
+        .PeImage => {
+            let body = enc_flags(src)?
+            body.append(enc_opt_link(0xA0u8, a_read_u64(src, 24u64)?)?)?
+            Encoded.wrap_tlv(0x30u8, move body)?
+        }
+        .Agency => {
+            let body = enc_opt_link(0xA0u8, a_read_u64(src, 0u64)?)?
+            body.append(enc_opt_text(0xA1u8, a_read_u64(src, 8u64)?)?)?
+            body.append(enc_agency_image(a_read_u64(src, 16u64)?)?)?
+            body.append(enc_opt_link(0xA3u8, a_read_u64(src, 24u64)?)?)?
+            Encoded.wrap_tlv(0x30u8, move body)?
+        }
+        .Opus => {
+            let body = enc_opt_text(0xA0u8, a_read_u64(src, 0u64)?)?
+            body.append(enc_opt_link(0xA1u8, a_read_u64(src, 8u64)?)?)?
+            body.append(enc_opt_link(0xA2u8, a_read_u64(src, 16u64)?)?)?
+            Encoded.wrap_tlv(0x30u8, move body)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed single-buffer Win64 decoder (`asn1::Decoded`)
+// ---------------------------------------------------------------------------
+
+priv struct Decoded {
+    pub base: u64
+    pub capacity: u64
+    pub required: u64
+    pub bytes: Vec<u8>
+    pub no_copy: bool
+    pub guest_src: u64
+}
+
+priv fn Decoded.new(base: u64, capacity: u64, no_copy: bool, guest_src: u64) -> Decoded {
+    Decoded { base, capacity, required: 0u64, bytes: [], no_copy, guest_src }
+}
+
+priv fn Decoded.grow(mut d: Decoded, count: u64) -> u64 fails { WtErr } {
+    let start = d.required
+    let .Some(end) = checked_add64(start, count) else { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    if end > 0xFFFF_FFFFu64 { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    d.required = end
+    if end <= d.capacity {
+        for _ in 0u64..count { d.bytes.push(0u8) }
+    }
+    start
+}
+
+priv fn Decoded.align(mut d: Decoded) fails { WtErr } {
+    let _ = d.grow((8u64 - (d.required % 8u64)) % 8u64)?
+}
+
+priv fn Decoded.put_u32(mut d: Decoded, field: u64, v: u32) {
+    if d.required <= d.capacity && field + 4u64 <= d.bytes.len() {
+        store_u32_le(mut d.bytes, field, v)
+    }
+}
+
+priv fn Decoded.put_u64(mut d: Decoded, field: u64, v: u64) {
+    if d.required <= d.capacity && field + 8u64 <= d.bytes.len() {
+        store_u64_le(mut d.bytes, field, v)
+    }
+}
+
+priv fn Decoded.put_bytes(mut d: Decoded, field: u64, src: [u8]) {
+    if d.required <= d.capacity && field + src.len() <= d.bytes.len() {
+        store_slice(mut d.bytes, field, src)
+    }
+}
+
+priv fn Decoded.tail(mut d: Decoded, field: u64, count: u64) -> Option<u64> fails { WtErr } {
+    let start = d.grow(count)?
+    if d.required > d.capacity { return .None }
+    let addr = a_add(d.base, start)?
+    d.put_u64(field, addr)
+    .Some(start)
+}
+
+priv fn Decoded.blob(mut d: Decoded, field: u64, buf: [u8], off: u64, len: u64, mask: u8) fails { WtErr } {
+    d.put_u32(field, len.to_u32())
+    if d.no_copy {
+        let addr = a_add(d.guest_src, off)?
+        d.put_u64(field + 8u64, addr)
+    } else {
+        if d.tail(field + 8u64, len)? is .Some(start) {
+            for i in 0u64..len { d.bytes[start + i] = buf[off + i] }
+            if len > 0u64 {
+                d.bytes[start + len - 1u64] = d.bytes[start + len - 1u64] & mask
+            }
+        }
+        d.align()?
+    }
+}
+
+priv fn Decoded.blob_slice(mut d: Decoded, field: u64, src: [u8]) fails { WtErr } {
+    d.put_u32(field, src.len().to_u32())
+    if d.tail(field + 8u64, src.len())? is .Some(start) {
+        store_slice(mut d.bytes, start, src)
+    }
+    d.align()?
+}
+
+priv fn Decoded.wide(mut d: Decoded, field: u64, be: [u8]) fails { WtErr } {
+    if (be.len() % 2u64) != 0u64 { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+    if d.tail(field, be.len() + 2u64)? is .Some(start) {
+        let i = 0u64
+        while i < be.len() {
+            d.bytes[start + i] = be[i + 1u64]
+            d.bytes[start + i + 1u64] = be[i]
+            i += 2u64
+        }
+    }
+}
+
+priv fn Decoded.ia5(mut d: Decoded, field: u64, bytes: [u8]) fails { WtErr } {
+    if d.tail(field, (bytes.len() + 1u64) * 2u64)? is .Some(start) {
+        for i in 0u64..bytes.len() {
+            d.bytes[start + i * 2u64] = bytes[i]
+        }
+    }
+}
+
+priv fn Decoded.oid(mut d: Decoded, field: u64, oid: [u8]) fails { WtErr } {
+    if oid.len() > DEFAULT_MAX_STR_LEN { fail wt_err(CRYPT_E_ASN1_LARGE) }
+    let name = if oid.is_empty() {
+        ""
+    } else {
+        let .Some(s) = try_decode_oid_str(oid) else { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+        move s
+    }
+    if d.tail(field, name.len() + 1u64)? is .Some(start) {
+        for i in 0u64..name.len() { d.bytes[start + i] = name.byte(i) }
+    }
+}
+
+priv fn Decoded.link(mut d: Decoded, at: u64, buf: [u8], item: DerItem) fails { WtErr } {
+    let fields = dc_new(item.val_start, item.val_end)
+    if item.tag_byte == 0x80u8 {
+        d.put_u32(at, SPC_URL_LINK_CHOICE)
+        d.ia5(at + 8u64, buf[item.val_start..item.val_end])?
+    } else if item.tag_byte == 0xA1u8 {
+        let cls = dc_tagged(mut fields, buf, 0x04u8)?
+        if (cls.val_end - cls.val_start) != 16u64 { fail wt_err(CRYPT_E_BAD_ENCODE) }
+        let ser = dc_tagged(mut fields, buf, 0x04u8)?
+        dc_finish(fields)?
+        d.put_u32(at, SPC_MONIKER_LINK_CHOICE)
+        d.put_bytes(at + 8u64, buf[cls.val_start..cls.val_end])
+        let slen = ser.val_end - ser.val_start
+        d.put_u32(at + 24u64, slen.to_u32())
+        if d.tail(at + 32u64, slen)? is .Some(start) {
+            store_slice(mut d.bytes, start, buf[ser.val_start..ser.val_end])
+        }
+    } else if item.tag_byte == 0xA2u8 {
+        d.put_u32(at, SPC_FILE_LINK_CHOICE)
+        let f = dc_tagged(mut fields, buf, 0x80u8)?
+        d.wide(at + 8u64, buf[f.val_start..f.val_end])?
+        dc_finish(fields)?
+    } else {
+        fail wt_err(CRYPT_E_ASN1_BADTAG)
+    }
+}
+
+priv fn Decoded.opt_link(mut d: Decoded, field: u64, buf: [u8], opt: Option<DerItem>) fails { WtErr } {
+    let .Some(it) = opt else { return }
+    let nested = dc_new(it.val_start, it.val_end)
+    let start = d.required
+    let _ = d.tail(field, SPC_LINK_SIZE)?
+    let child = dc_take(mut nested, buf)?
+    d.link(start, buf, child)?
+    dc_finish(nested)?
+    d.align()?
+}
+
+priv fn Decoded.agency_image(mut d: Decoded, buf: [u8], it: DerItem) fails { WtErr } {
+    let fields = dc_new(it.val_start, it.val_end)
+    let start = d.required
+    let _ = d.tail(16u64, SPC_IMAGE_SIZE)?
+    let lnk = dc_optional(mut fields, buf, 0xA0u8)?
+    d.opt_link(start, buf, lnk)?
+    let offs: [u64; 4] = [8u64, 24u64, 40u64, 56u64]
+    let tags: [u8; 4] = [0x81u8, 0x82u8, 0x83u8, 0x84u8]
+    for i in 0u64..4u64 {
+        if dc_optional(mut fields, buf, tags[i])? is .Some(b) {
+            d.blob(start + offs[i], buf, b.val_start, b.val_end - b.val_start, 0xFFu8)?
+        }
+    }
+    dc_finish(fields)?
+}
+
+priv fn Decoded.oid_and_value(mut d: Decoded, field: u64, buf: [u8], seq_it: DerItem) fails { WtErr } {
+    let fields = dc_new(seq_it.val_start, seq_it.val_end)
+    let oid_it = dc_tagged(mut fields, buf, 0x06u8)?
+    d.oid(field, buf[oid_it.val_start..oid_it.val_end])?
+    d.align()?
+    if !dc_is_empty(fields) {
+        let val_it = dc_take(mut fields, buf)?
+        d.blob(field + 8u64, buf, val_it.raw_start, val_it.raw_end - val_it.raw_start, 0xFFu8)?
+    }
+    dc_finish(fields)?
+}
+
+/// Returns `(digest_start, digest_end)` inside `buf`.
+priv fn Decoded.indirect(mut d: Decoded, buf: [u8], mut fields: DerCursor) -> (u64, u64) fails { WtErr } {
+    let data_it = dc_tagged(mut fields, buf, 0x30u8)?
+    d.oid_and_value(0u64, buf, data_it)?
+    let dig_seq = dc_tagged(mut fields, buf, 0x30u8)?
+    let dig = dc_new(dig_seq.val_start, dig_seq.val_end)
+    let alg_it = dc_tagged(mut dig, buf, 0x30u8)?
+    d.oid_and_value(24u64, buf, alg_it)?
+    let val_it = dc_tagged(mut dig, buf, 0x04u8)?
+    d.blob(48u64, buf, val_it.val_start, val_it.val_end - val_it.val_start, 0xFFu8)?
+    dc_finish(dig)?
+    (val_it.val_start, val_it.val_end)
+}
+
+priv fn Decoded.sequence(mut d: Decoded, codec: Asn1Codec, buf: [u8], seq_it: DerItem) fails { WtErr } {
+    let fields = dc_new(seq_it.val_start, seq_it.val_end)
+    match codec {
+        .Member | .NameValue => {
+            let nm = dc_tagged(mut fields, buf, 0x1Eu8)?
+            d.wide(0u64, buf[nm.val_start..nm.val_end])?
+            d.align()?
+            d.put_u32(8u64, dc_integer(mut fields, buf)?)
+            if codec is .NameValue {
+                let v = dc_tagged(mut fields, buf, 0x04u8)?
+                d.blob(16u64, buf, v.val_start, v.val_end - v.val_start, 0xFFu8)?
+            }
+        }
+        .Financial => {
+            d.put_u32(0u64, dc_boolean(mut fields, buf)?)
+            d.put_u32(4u64, dc_boolean(mut fields, buf)?)
+        }
+        .Indirect => {
+            let _ = d.indirect(buf, mut fields)?
+        }
+        .PeImage => {
+            if dc_optional(mut fields, buf, 0x03u8)? is .Some(c) {
+                if c.val_end <= c.val_start { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+                let unused = buf[c.val_start]
+                let blen = c.val_end - c.val_start - 1u64
+                if unused > 7u8 || (blen == 0u64 && unused != 0u8) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+                d.put_u32(16u64, unused.to_u32())
+                let mask = ((0xFFu32 << unused.to_u32()) & 0xFFu32).to_u8()
+                d.blob(0u64, buf, c.val_start + 1u64, blen, mask)?
+            }
+            let lnk = dc_optional(mut fields, buf, 0xA0u8)?
+            d.opt_link(24u64, buf, lnk)?
+        }
+        .Agency => {
+            let l0 = dc_optional(mut fields, buf, 0xA0u8)?
+            d.opt_link(0u64, buf, l0)?
+            if dc_optional(mut fields, buf, 0xA1u8)? is .Some(t) {
+                let ch = dc_new(t.val_start, t.val_end)
+                let s = dc_take(mut ch, buf)?
+                if s.tag_byte == 0x80u8 {
+                    d.wide(8u64, buf[s.val_start..s.val_end])?
+                } else if s.tag_byte == 0x81u8 {
+                    if !is_all_ascii(buf[s.val_start..s.val_end]) { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+                    d.ia5(8u64, buf[s.val_start..s.val_end])?
+                } else {
+                    fail wt_err(CRYPT_E_ASN1_BADTAG)
+                }
+                dc_finish(ch)?
+                d.align()?
+            }
+            if dc_optional(mut fields, buf, 0xA2u8)? is .Some(img) {
+                d.agency_image(buf, img)?
+            }
+            let l3 = dc_optional(mut fields, buf, 0xA3u8)?
+            d.opt_link(24u64, buf, l3)?
+        }
+        .Opus => {
+            if dc_optional(mut fields, buf, 0xA0u8)? is .Some(nm) {
+                let ch = dc_new(nm.val_start, nm.val_end)
+                let s = dc_tagged(mut ch, buf, 0x80u8)?
+                d.wide(0u64, buf[s.val_start..s.val_end])?
+                dc_finish(ch)?
+                d.align()?
+            }
+            let l1 = dc_optional(mut fields, buf, 0xA1u8)?
+            let l2 = dc_optional(mut fields, buf, 0xA2u8)?
+            d.opt_link(8u64, buf, l1)?
+            d.opt_link(16u64, buf, l2)?
+        }
+        .SigInfo => {
+            d.put_u32(0u64, dc_der_integer(mut fields, buf)?)
+            let g = dc_tagged(mut fields, buf, 0x04u8)?
+            if (g.val_end - g.val_start) != 16u64 { fail wt_err(CRYPT_E_BAD_ENCODE) }
+            d.put_bytes(4u64, buf[g.val_start..g.val_end])
+            let off = 20u64
+            while off < 40u64 {
+                d.put_u32(off, dc_der_integer(mut fields, buf)?)
+                off += 4u64
+            }
+        }
+        .Statement => {
+            if (seq_it.val_end - seq_it.val_start) > DEFAULT_MAX_STR_LEN {
+                fail wt_err(CRYPT_E_ASN1_LARGE)
+            }
+            let oids: Vec<DerItem> = []
+            while !dc_is_empty(fields) {
+                if oids.len() == MAX_KEY_PURPOSES { fail wt_err(CRYPT_E_ASN1_LARGE) }
+                let it = dc_tagged(mut fields, buf, 0x06u8)?
+                if it.val_end <= it.val_start { fail wt_err(CRYPT_E_ASN1_CORRUPT) }
+                oids.push(it)
+            }
+            d.put_u32(0u64, oids.len().to_u32())
+            let _ = d.tail(8u64, oids.len() * 8u64)?
+            for i in 0u64..oids.len() {
+                d.oid(16u64 + 8u64 * i, buf[oids[i].val_start..oids[i].val_end])?
+            }
+        }
+        .Link | .MinimalCriteria => fail wt_err(CRYPT_E_ASN1_BADTAG)
+    }
+    dc_finish(fields)?
+}
+
+priv fn codec_header_size(codec: Asn1Codec) -> u64 {
+    match codec {
+        .Member | .Statement => 16u64
+        .NameValue | .PeImage | .Agency => 32u64
+        .Financial => 8u64
+        .MinimalCriteria => 4u64
+        .Indirect => 64u64
+        .Link => SPC_LINK_SIZE
+        .SigInfo => 40u64
+        .Opus => 24u64
+    }
+}
+
+priv fn asn1_decode_buf(
+    codec: Asn1Codec,
+    input: [u8],
+    guest_src: u64,
+    flags: u32,
+    base: u64,
+    capacity: u64,
+) -> (u32, Vec<u8>) fails { WtErr } {
+    let no_copy = (flags & CRYPT_DECODE_NOCOPY_FLAG) != 0u32 && guest_src != 0u64
+    let d = Decoded.new(base, capacity, no_copy, guest_src)
+    let _ = d.grow(codec_header_size(codec))?
+    let root = dc_new(0u64, input.len())
+    if codec is .Link {
+        let it = dc_take(mut root, input)?
+        d.link(0u64, input, it)?
+    } else if codec is .MinimalCriteria {
+        d.put_u32(0u64, dc_boolean(mut root, input)?)
+        dc_finish(root)?
+    } else {
+        if input.len() > 0u64 && input[0] != 0x30u8 { fail wt_err(CRYPT_E_ASN1_BADTAG) }
+        let seq = dc_tagged(mut root, input, 0x30u8)?
+        d.sequence(codec, input, seq)?
+    }
+    (d.required.to_u32(), move d.bytes)
+}
+
+/// Validate and size an encoded `SPC_INDIRECT_DATA_CONTENT` sequence body.
+/// Returns `(required_bytes, digest_start_rel, digest_end_rel)` inside `buf[start..end]`.
+priv fn catalog_indirect_probe(buf: [u8], start: u64, end: u64) -> (u64, u64, u64) fails { WtErr } {
+    let fields = dc_new(start, end)
+    let probe = Decoded.new(0u64, 0u64, false, 0u64)
+    let _ = probe.grow(64u64)?
+    let (ds, de) = probe.indirect(buf, mut fields)?
+    dc_finish(fields)?
+    (probe.required, ds - start, de - start)
+}
+
+/// Decode an encoded `SPC_INDIRECT_DATA_CONTENT` body directly for `base` VA.
+priv fn catalog_indirect_build(buf: [u8], start: u64, end: u64, base: u64, cap: u64) -> Vec<u8> fails { WtErr } {
+    let fields = dc_new(start, end)
+    let d = Decoded.new(base, cap, false, 0u64)
+    let _ = d.grow(64u64)?
+    let _ = d.indirect(buf, mut fields)?
+    move d.bytes
+}
+
+priv fn wvt_asn1_encode(
+    codec: Asn1Codec,
+    info_va: u64,
+    encoded_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let out = Asn1Output.open(encoded_va, size_va)?
+        let enc = asn1_encode(codec, info_va)?
+        enc.finish(out)?
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            if e.code == CRYPT_E_INVALID_IA5_STRING {
+                let _ = (try a_write_u32(size_va, 0u32)).is_ok()
+            }
+            fail_bool(e.code)
+        }
+    }
+}
+
+priv fn wvt_asn1_decode(
+    codec: Asn1Codec,
+    src_va: u64,
+    count: u32,
+    flags: u32,
+    info_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        let out = Asn1Output.open(info_va, size_va)?
+        let n = count.to_u64()
+        if src_va == 0u64 || !can_read(src_va, n) { fail wt_err(STATUS_ACCESS_VIOLATION_U32) }
+        let input = read_bytes_vec(src_va, n)
+        let (req, bytes) = asn1_decode_buf(codec, input.view_of(), src_va, flags, out.dst, out.capacity)?
+        if out.ready(req)? {
+            write_bytes_slice(out.dst, bytes.view_of())
+        }
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// Map a numeric `MAKEINTRESOURCE` struct type or ASCII OID string to one of our
+/// 11 built-in `WVTAsn1*` codecs (used by `WTHelperGetAgencyInfo` / `TrustDecode`).
+priv fn lookup_builtin_wvt_codec(struct_type_va: u64) -> Option<Asn1Codec> needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if struct_type_va == 0u64 { return .None }
+    if struct_type_va <= 0xFFFFu64 {
+        return match struct_type_va {
+            2000u64 => .Some(.Agency)
+            2001u64 => .Some(.MinimalCriteria)
+            2002u64 => .Some(.Financial)
+            2003u64 => .Some(.Indirect)
+            2004u64 => .Some(.PeImage)
+            2005u64 => .Some(.Link)
+            2006u64 => .Some(.Statement)
+            2007u64 => .Some(.Opus)
+            2130u64 => .Some(.SigInfo)
+            2221u64 => .Some(.NameValue)
+            2222u64 => .Some(.Member)
+            _ => .None
+        }
+    }
+    let .Ok(oid) = try g_ascii(struct_type_va, 128u64) else { return .None }
+    if oid == "1.3.6.1.4.1.311.2.1.10" { return .Some(.Agency) }
+    if oid == "1.3.6.1.4.1.311.2.1.26" { return .Some(.MinimalCriteria) }
+    if oid == "1.3.6.1.4.1.311.2.1.27" { return .Some(.Financial) }
+    if oid == "1.3.6.1.4.1.311.2.1.4" { return .Some(.Indirect) }
+    if oid == "1.3.6.1.4.1.311.2.1.15" { return .Some(.PeImage) }
+    if oid == "1.3.6.1.4.1.311.2.1.25" { return .Some(.Link) }
+    if oid == "1.3.6.1.4.1.311.2.1.11" { return .Some(.Statement) }
+    if oid == "1.3.6.1.4.1.311.2.1.12" { return .Some(.Opus) }
+    if oid == "1.3.6.1.4.1.311.2.1.30" { return .Some(.SigInfo) }
+    if oid == "1.3.6.1.4.1.311.12.2.1" { return .Some(.NameValue) }
+    if oid == "1.3.6.1.4.1.311.12.2.2" { return .Some(.Member) }
+    .None
+}
+
+priv fn asn1_output_open(
+    dst: u64,
+    size_va: u64,
+) -> Asn1Output needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    Asn1Output.open(dst, size_va)?
+}
+
+priv fn enc_finish_to_vec(
+    enc: Encoded,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    enc.finish_to_vec()?
+}
+
+priv fn sip_prepare_indirect_record(
+    dst: u64,
+    alg_oid: [u8],
+    dlen: u64,
+) -> (u64, u64, Vec<u8>) fails { WtErr } {
+    let rec = Decoded.new(dst, 0xFFFF_FFFFu64, false, 0u64)
+    let _ = rec.grow(SIP_INDIRECT_DATA_SIZE)?
+    rec.oid(0u64, OID_PE_IMAGE_DATA)?
+    rec.align()?
+    rec.blob_slice(8u64, PE_IMAGE_DATA_BYTES)?
+    rec.oid(24u64, alg_oid)?
+    rec.align()?
+    let null_param: [u8; 2] = [5u8, 0u8]
+    rec.blob_slice(32u64, null_param)?
+    let start = rec.required
+    rec.put_u32(48u64, dlen.to_u32())
+    let .Some(_) = rec.tail(56u64, dlen)? else { fail wt_err(ERROR_NOT_ENOUGH_MEMORY) }
+    rec.align()?
+    (rec.required, start, move rec.bytes)
+}
+
+priv fn decode_object_builtin_or_host(
+    encoding: u32,
+    struct_type_va: u64,
+    encoded: [u8],
+    guest_src: u64,
+    flags: u32,
+    out_va: u64,
+    cap: u32,
+) -> HostU32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let h = WintrustExtHost.crypt_decode_object(encoding, struct_type_va, encoded, flags, out_va, cap)
+    if !h.unavailable { return h }
+    let .Some(codec) = lookup_builtin_wvt_codec(struct_type_va) else { return h }
+    let eff_cap = if out_va == 0u64 { 0u64 } else { cap.to_u64() }
+    match try asn1_decode_buf(codec, encoded, guest_src, flags, out_va, eff_cap) {
+        .Err(e) => HostU32.fail(e.code)
+        .Ok((req, bytes)) => {
+            if out_va == 0u64 { return HostU32.success(req) }
+            if cap < req { return HostU32.fail_val(ERROR_MORE_DATA, req) }
+            if !can_write(out_va, bytes.len()) { return HostU32.fail(ERROR_INVALID_PARAMETER) }
+            write_bytes_slice(out_va, bytes.view_of())
+            HostU32.success(req)
+        }
+    }
+}

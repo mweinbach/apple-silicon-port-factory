@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintrust/admin.rs and admin/install.rs.
+// Adapted from Wine 12.0-rc2 dlls/wintrust/{crypt.c,wintrust.spec,tests/crypt.c}
+// and include/mscat.h.
+// Copyright 2000-2002 Stuart Caie, 2002 Patrik Stridvall, 2003 Greg Turner,
+// 2004 Francois Gouget, 2006 James Hawkins, 2007 Paul Vriens,
+// 2008 Hans Leidekker for CodeWeavers, 2008 Juan Lang. LGPL-2.1-or-later.
+
+/// Guest catalog administration exports (`11` functions):
+/// `CryptCATAdmin{AcquireContext,AcquireContext2,ReleaseContext,
+/// CalcHashFromFileHandle,CalcHashFromFileHandle2,ResolveCatalogPath,
+/// ReleaseCatalogContext,EnumCatalogFromHash,AddCatalog,RemoveCatalog}`
+/// and `CryptCATCatalogInfoFromContext`.
+namespace win32_wintrust_ext
+
+priv const CATINFO_STRUCT_SIZE: u32 = 4u32 + (2u32 * 260u32)
+
+priv struct AdminCtx {
+    pub directory: str
+    pub algorithm: u32
+}
+
+priv struct CatalogInfoCtx {
+    pub owner: u64
+    pub hash: Vec<u8>
+    pub paths: Vec<str>
+    pub index: u64
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    move out
+}
+
+priv fn admin_directory_for(id: [u8; 16]) -> str needs { WintrustExtHost } {
+    let s = WintrustExtHost.system_dir()
+    s.push("\\catroot\\")
+    s.push(format_guid_braced(id, false))
+    move s
+}
+
+priv fn admin_catalog_path(dir: str, name: str) -> str needs { WintrustExtHost } fails { WtErr } {
+    let sep: [u8; 3] = [47u8, 92u8, 58u8]
+    if name.is_empty() || name == "." || name == ".." || str_contains_any_byte(name, sep) {
+        fail wt_err(ERROR_INVALID_NAME)
+    }
+    let joined: str = dir.clone()
+    joined.push("\\")
+    joined.push(name)
+    let full = catalog_guest_path(joined)?
+    if win32_rt_base.utf16_code_unit_len(full) >= MAX_PATH_UNITS {
+        fail wt_err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    move full
+}
+
+priv fn admin_basename(dir: str, name: str) -> str needs { WintrustExtHost } fails { WtErr } {
+    if !name.is_empty() {
+        let last = name.byte(name.len() - 1u64)
+        if last == 32u8 || last == 46u8 { fail wt_err(ERROR_INVALID_NAME) }
+    }
+    admin_catalog_path(dir, name)?
+}
+
+priv fn admin_write_info(out_va: u64, path: str) needs { port_guest_mem.GuestMemSys, WintrustExtHost } fails { WtErr } {
+    if !can_read(out_va, 4u64) || rd_u32(out_va) != CATINFO_STRUCT_SIZE {
+        fail wt_err(ERROR_INVALID_PARAMETER)
+    }
+    let bytes = win32_rt_base.utf8_to_utf16le_z(path)
+    if bytes.len() > 2u64 * MAX_PATH_UNITS { fail wt_err(ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(dst) = checked_add64(out_va, 4u64) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+    if !can_write(dst, bytes.len()) { fail wt_err(ERROR_INVALID_PARAMETER) }
+    write_bytes_slice(dst, bytes.view_of())
+}
+
+priv fn admin_acquire(
+    mut state: WintrustExtState,
+    out_va: u64,
+    subsys_va: u64,
+    alg_va: u64,
+    policy_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        if flags != 0u32 || !can_write(out_va, 8u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
+        if policy_va != 0u64 { fail wt_err(ERROR_NOT_SUPPORTED) }
+        let alg = if alg_va == 0u64 {
+            HASH_ALG_SHA1
+        } else {
+            let s = guest_wide_string(alg_va)?
+            if s == "SHA1" {
+                HASH_ALG_SHA1
+            } else if s == "SHA256" {
+                HASH_ALG_SHA256
+            } else {
+                fail wt_err(NTE_BAD_ALGID)
+            }
+        }
+        let id = if subsys_va == 0u64 {
+            GUID_DRIVER_SUBSYSTEM
+        } else {
+            if !can_read(subsys_va, 16u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
+            vec_to_guid(read_bytes_vec(subsys_va, 16u64).view_of())
+        }
+        let h = state.next_admin_id
+        state.next_admin_id += 4u64
+        state.admins.insert(h, AdminCtx { directory: admin_directory_for(id), algorithm: alg })
+        wr_u64(out_va, h)
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_crypt_cat_admin_release_context(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let owner = a.rcx
+    let flags = low_u32(a.rdx)
+    if flags != 0u32 || state.admins.remove(owner).is_none() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let keys = copy_u64_keys(state.catinfos.keys_view())
+    for i in 0u64..keys.len() {
+        let drop_it = match state.catinfos.get_view(keys[i]) {
+            .Some(ci) => ci.owner == owner
+            .None => false
+        }
+        if drop_it { let _ = state.catinfos.remove(keys[i]) }
+    }
+    WIN32_TRUE
+}
+
+priv fn admin_calc_hash(
+    alg: u32,
+    handle: u64,
+    size_va: u64,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let res = try {
+        if flags != 0u32 || handle == 0u64 || size_va == 0u64 || !can_read(size_va, 4u64) || !can_write(size_va, 4u64) {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        let info = sip_readable_file_info(handle)?
+        if !info.is_file { fail wt_err(ERROR_NOT_SUPPORTED) }
+        let cap = rd_u32(size_va)
+        let needed = digest_len(alg).to_u32()
+        wr_u32(size_va, needed)
+        if cap < needed {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return WIN32_TRUE
+        }
+        if out_va != 0u64 {
+            if !can_write(out_va, needed.to_u64()) { fail wt_err(ERROR_INVALID_PARAMETER) }
+            let val = member_file_digest(handle, info.len, alg, true)?
+            write_bytes_slice(out_va, val.view_of())
+        }
+        set_last_error(ERROR_SUCCESS)
+        WIN32_TRUE
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_crypt_cat_admin_calc_hash2(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let .Some(ctx) = state.admins.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    admin_calc_hash(ctx.algorithm, a.rdx, a.r8, a.r9, low_u32(a.stack(0u64)))
+}
+
+priv fn op_crypt_cat_admin_resolve_catalog_path(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let flags = low_u32(a.r9)
+    if flags != 0u32 || a.rdx == 0u64 || a.r8 == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(ctx) = state.admins.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let dir = ctx.directory.clone()
+    let res = try {
+        let nm = guest_wide_string(a.rdx)?
+        let full = admin_catalog_path(dir, nm)?
+        admin_write_info(a.r8, full)?
+    }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_crypt_cat_catalog_info_from_context(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    if low_u32(a.r8) != 0u32 || a.rdx == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(ci) = state.catinfos.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if ci.index >= ci.paths.len() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    match try admin_write_info(a.rdx, ci.paths[ci.index].clone()) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn op_crypt_cat_admin_release_catalog_context(mut state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let owner = a.rcx
+    let cat = a.rdx
+    if low_u32(a.r8) != 0u32 || !state.admins.contains(owner) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let owned_ok = match state.catinfos.get_view(cat) {
+        .Some(ci) => ci.owner == owner
+        .None => false
+    }
+    if !owned_ok || state.catinfos.remove(cat).is_none() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    WIN32_TRUE
+}
+
+priv fn op_crypt_cat_admin_enum_catalog_from_hash(
+    mut state: WintrustExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let owner = a.rcx
+    let hash_va = a.rdx
+    let length = low_u32(a.r8)
+    let flags = low_u32(a.r9)
+    let prev_va = a.stack(0u64)
+    let res = try {
+        let (dir, alg) = match state.admins.get_view(owner) {
+            .Some(c) => (c.directory.clone(), c.algorithm)
+            .None => fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        if flags != 0u32 || length.to_u64() != digest_len(alg) || (length != 20u32 && length != 32u32) {
+            fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        if !can_read(hash_va, length.to_u64()) { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let hash = read_bytes_vec(hash_va, length.to_u64())
+        let prev = if prev_va == 0u64 {
+            0u64
+        } else {
+            if !can_read(prev_va, 8u64) { fail wt_err(ERROR_INVALID_PARAMETER) }
+            rd_u64(prev_va)
+        }
+        let paths: Vec<str> = []
+        let start = 0u64
+        if prev == 0u64 {
+            let lr = WintrustExtHost.file_list_cat_files(dir)
+            if !lr.ok { fail wt_err(lr.err) }
+            for i in 0u64..lr.items.len() {
+                let nm = lr.items[i].clone()
+                if str_ends_with_ci(nm, ".cat") {
+                    if (try admin_catalog_path(dir, nm)) is .Ok(p) { paths.push(move p) }
+                }
+            }
+        } else {
+            let .Some(ci) = state.catinfos.get_view(prev) else { fail wt_err(ERROR_INVALID_PARAMETER) }
+            if ci.owner != owner || !slice_eq(ci.hash.view_of(), hash.view_of()) {
+                fail wt_err(ERROR_INVALID_PARAMETER)
+            }
+            paths = clone_str_vec(ci.paths.view_of())
+            start = ci.index + 1u64
+        }
+        let found_h = 0u64
+        for idx in start..paths.len() {
+            let matched = match try catalog_contains_digest(mut state, paths[idx].clone(), hash.view_of()) {
+                .Ok(b) => b
+                .Err(_) => false
+            }
+            if !matched { continue }
+            if !state.admins.contains(owner) { fail wt_err(ERROR_INVALID_PARAMETER) }
+            let h = state.next_catinfo_id
+            state.next_catinfo_id += 4u64
+            state.catinfos.insert(h, CatalogInfoCtx { owner, hash: move hash, paths: move paths, index: idx })
+            found_h = h
+            break
+        }
+        if found_h == 0u64 { fail wt_err(ERROR_NO_MORE_FILES) }
+        found_h
+    }
+    match res {
+        .Ok(h) => {
+            set_last_error(ERROR_SUCCESS)
+            h
+        }
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+priv fn op_crypt_cat_admin_add_catalog(mut state: WintrustExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let owner = a.rcx
+    let src_va = a.rdx
+    let sel_va = a.r8
+    let flags = low_u32(a.r9)
+    let res = try {
+        let dir = match state.admins.get_view(owner) {
+            .Some(c) => c.directory.clone()
+            .None => fail wt_err(ERROR_INVALID_PARAMETER)
+        }
+        if src_va == 0u64 || flags != 0u32 { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let selected: Option<str> = if sel_va == 0u64 {
+            .None
+        } else {
+            .Some(admin_basename(dir, guest_wide_string(sel_va)?)?)
+        }
+        let source = catalog_guest_path(guest_wide_string(src_va)?)?
+        if selected is .Some(s) && str_eq_ascii_ci(source, s) { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let bytes = read_catalog_file(source)?
+        if !catalog_validate_full(mut state, bytes.view_of()) { fail wt_err(ERROR_BAD_FORMAT) }
+        cat_publish_dir(dir, true)?
+        let final_path: str = ""
+        match selected {
+            .Some(target) => {
+                cat_publish_store(mut state, target, bytes.view_of(), true, true)?
+                final_path = move target
+            }
+            .None => {
+                let placed = for _ in 0u64..32u64 {
+                    let cand = admin_basename(dir, cat_fresh_name(mut state, "cat"))?
+                    match try cat_publish_store(mut state, cand, bytes.view_of(), false, true) {
+                        .Ok(_) => {
+                            final_path = move cand
+                            break true
+                        }
+                        .Err(e) => {
+                            if e.code == ERROR_FILE_EXISTS || e.code == ERROR_ALREADY_EXISTS { continue }
+                            fail e
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !placed { fail wt_err(ERROR_FILE_EXISTS) }
+            }
+        }
+        if !state.admins.contains(owner) { fail wt_err(ERROR_INVALID_PARAMETER) }
+        let paths: Vec<str> = []
+        paths.push(move final_path)
+        let h = state.next_catinfo_id
+        state.next_catinfo_id += 4u64
+        state.catinfos.insert(h, CatalogInfoCtx { owner, hash: [], paths: move paths, index: 0u64 })
+        h
+    }
+    match res {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+priv fn op_crypt_cat_admin_remove_catalog(state: WintrustExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let flags = low_u32(a.r8)
+    let dir = match state.admins.get_view(a.rcx) {
+        .Some(c) => c.directory.clone()
+        .None => return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if a.rdx == 0u64 { return WIN32_TRUE }
+    let res = try {
+        let name = guest_wide_string(a.rdx)?
+        let sep: [u8; 3] = [47u8, 92u8, 58u8]
+        if name.is_empty() || str_contains_any_byte(name, sep) { return WIN32_TRUE }
+        let target = admin_basename(dir, name)?
+        if (try cat_publish_dir(dir, false)) is .Err(e) {
+            if e.code == ERROR_PATH_NOT_FOUND || e.code == ERROR_FILE_NOT_FOUND { return WIN32_TRUE }
+            fail e
+        }
+        if WintrustExtHost.file_get_attributes(target) is .Some(attrs) {
+            if (attrs & (0x10u32 | 0x400u32)) != 0u32 { fail wt_err(ERROR_ACCESS_DENIED) }
+        }
+        let dr = WintrustExtHost.file_delete(target)
+        if !dr.ok && dr.err != ERROR_FILE_NOT_FOUND && dr.err != ERROR_PATH_NOT_FOUND {
+            fail wt_err(dr.err)
+        }
+        WIN32_TRUE
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail_bool(e.code)
+    }
+}
