@@ -101,7 +101,9 @@ test "constants struct sizes and dll registry registration" {
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_4F50_4700_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert OPENGL32_EXPORT_COUNT == 89u64
+    assert OPENGL32_EXPORT_COUNT == 205u64
+    assert GLU32_EXPORT_COUNT == 33u64
+    assert DISPATCH_END == DISPATCH_BASE + ((OPENGL32_EXPORT_COUNT + GLU32_EXPORT_COUNT) * DISPATCH_STRIDE)
     assert std.mem.size_of<PixelFormatDescriptor>() == 40u64
     assert PFD_SIZE == 40u64
     assert GL_TEXTURE0 == 0x84C0u32
@@ -112,10 +114,17 @@ test "constants struct sizes and dll registry registration" {
     // Every Copy struct stays <= 64 bytes.
     assert std.mem.size_of<VertexAttrib>() <= 64u64
     assert std.mem.size_of<CurrentBinding>() <= 64u64
+    assert std.mem.size_of<BufferRangeBinding>() <= 64u64
+    assert std.mem.size_of<ImmVertex>() <= 64u64
+    assert std.mem.size_of<GluQuadric>() <= 64u64
+    assert std.mem.size_of<GluTess>() <= 64u64
+    assert std.mem.size_of<GlSampler>() <= 64u64
+    assert std.mem.size_of<GlFramebuffer>() <= 64u64
     assert std.mem.size_of<Export>() <= 64u64
 
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
+    register_glu32_exports(mut reg)
 
     for i in 0u64..OPENGL32_EXPORT_COUNT {
         let .Some(exp) = Export.from_index(i) else { assert false; return }
@@ -134,6 +143,15 @@ test "constants struct sizes and dll registry registration" {
     assert proc_va("wglDoesNotExistARB") == 0u64
     assert !is_dispatch_va(DISPATCH_BASE - DISPATCH_STRIDE)
     assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert is_dispatch_va(GLU32_DISPATCH_BASE)
+    assert Export.from_va(GLU32_DISPATCH_BASE).is_none()
+    for i in 0u64..GLU32_EXPORT_COUNT {
+        let gname = GLU32_EXPORT_NAMES[i]
+        let gva = glu_export_va(i)
+        assert glu_proc_va(gname) == gva
+        assert is_dispatch_va(gva)
+        assert reg.resolve_name("GLU32.DLL", gname)? == .FnPtr(gva)
+    }
     assert !is_dispatch_va(DISPATCH_END)
 
     let bad = win32_abi_core.DllRegistry.new()
@@ -361,7 +379,7 @@ test "strings state queries clear scissor color mask read pixels and swap hook" 
         assert v_va != 0u64 && gl_get_string(mut st, GL_VENDOR) == v_va
         assert read_cstr(v_va) == VENDOR_STR
         assert read_cstr(r_va) == RENDERER_STR
-        assert read_cstr(ver_va) == "4.1 (ASPF opengl-metal)"
+        assert read_cstr(ver_va) == "4.1.0 (ASPF opengl-metal)"
         assert read_cstr(sl_va) == SHADING_LANG_STR
         assert read_cstr(ext_va) == GL_EXTENSIONS_STR
         assert read_cstr(wext_va) == WGL_EXTENSIONS_STR
@@ -519,7 +537,7 @@ test "buffers vaos textures and honest glsl compile failure" {
         assert dispatch_va(mut st, Export.GlTexParameterf.va(), tp_args) == .Some(0u64)
         assert gl_get_error(mut st) == GL_NO_ERROR
 
-        // Honest GLSL failure in glCompileShader & glLinkProgram.
+        // Valid GLSL compiles with GL_TRUE; unsupported GLSL fails honestly with GL_FALSE & non-empty log.
         let vs = gl_create_shader(mut st, GL_VERTEX_SHADER)
         assert vs != 0u32
         let src_va = mem + 0x201u64
@@ -530,17 +548,26 @@ test "buffers vaos textures and honest glsl compile failure" {
         gl_compile_shader(mut st, vs)
 
         gl_get_shaderiv(mut st, vs, GL_COMPILE_STATUS, q_va)
-        assert guest_rd_i32(q_va) == .Some(GL_FALSE.cast_signed())
+        assert guest_rd_i32(q_va) == .Some(GL_TRUE.cast_signed())
         gl_get_shaderiv(mut st, vs, GL_INFO_LOG_LENGTH, q_va)
-        let .Some(log_len) = guest_rd_i32(q_va) else { assert false; return }
-        assert log_len == (GLSL_UNSUPPORTED_LOG.len() + 1u64).to_i32()
+        assert guest_rd_i32(q_va) == .Some(0)
 
+        let bad_vs = gl_create_shader(mut st, GL_VERTEX_SHADER)
+        let _ = write_cstr(src_va, "#version 450 core\nvoid main() { double d = 1.0; gl_Position = vec4(0.0); }\n")
+        gl_shader_source(mut st, bad_vs, 1, ptrs_va, 0u64)
+        gl_compile_shader(mut st, bad_vs)
+        gl_get_shaderiv(mut st, bad_vs, GL_COMPILE_STATUS, q_va)
+        assert guest_rd_i32(q_va) == .Some(GL_FALSE.cast_signed())
+        gl_get_shaderiv(mut st, bad_vs, GL_INFO_LOG_LENGTH, q_va)
+        let .Some(log_len) = guest_rd_i32(q_va) else { assert false; return }
+        assert log_len > 1
         let log_va = mem + 0x301u64
         let written_va = mem + 0x2C1u64
-        gl_get_shader_info_log(mut st, vs, 256, written_va, log_va)
-        assert read_cstr(log_va) == "GLSL compilation requires Naga frontend (not linked); use register_msl_program"
-        assert guest_rd_i32(written_va) == .Some(GLSL_UNSUPPORTED_LOG.len().to_i32())
+        gl_get_shader_info_log(mut st, bad_vs, 256, written_va, log_va)
+        assert !read_cstr(log_va).is_empty()
+        gl_delete_shader(mut st, bad_vs)
 
+        // Linking a single vertex shader without a fragment shader fails honestly.
         let prog = gl_create_program(mut st)
         assert prog != 0u32 && prog != vs
         gl_attach_shader(mut st, prog, vs)
@@ -693,9 +720,11 @@ test "live gpu draw arrays draw elements uniform4f and pool cleanup" {
         gl_uniform1f(mut st, -1, 1.0f32)
         assert gl_get_error(mut st) == GL_NO_ERROR
 
-        // Unsupported primitive topology (GL_POINTS) sets GL_INVALID_OPERATION honestly.
+        // GL_POINTS is supported; invalid topology enum sets GL_INVALID_ENUM.
         gl_draw_arrays(mut st, GL_POINTS, 0, 1)
-        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_draw_arrays(mut st, 0xFFFFu32, 0, 1)
+        assert gl_get_error(mut st) == GL_INVALID_ENUM
 
         // Deleting context closes its ResourcePool and rejects stale handle.
         assert wgl_delete_context(mut st, ctx) == win32_abi_core.TRUE
@@ -947,5 +976,529 @@ test "draw bounds reject huge first count and u32 max index without oom" {
         gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out_va)
         let .Some(px) = guest_read_bytes(out_va, 4u64) else { assert false; return }
         assert px[0] == 0u8 && px[1] == 255u8 && px[2] == 0u8 && px[3] == 255u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. W18 parity: 55/55 programmable procs, GLSL->Metal 4, state, FBO, GL 1.1, GLU32
+// ---------------------------------------------------------------------------
+
+priv fn f32_bits(v: f32) -> u64 {
+    std.f32.to_bits(v).to_u64()
+}
+
+priv fn f64_bits(v: f64) -> u64 {
+    std.f64.to_bits(v)
+}
+
+priv fn compile_link_glsl(
+    mut st: OpenGl32State,
+    mem: u64,
+    vs_src: str,
+    fs_src: str,
+) -> (u32, u32, u32) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let vs = gl_create_shader(mut st, GL_VERTEX_SHADER)
+    let fs = gl_create_shader(mut st, GL_FRAGMENT_SHADER)
+    let s_va = mem + 0x1000u64
+    let p_va = mem + 0x2F00u64
+    let q_va = mem + 0x2F10u64
+    let _ = write_cstr(s_va, vs_src)
+    assert (try port_guest_mem.wr_u64(p_va, s_va)).is_ok()
+    gl_shader_source(mut st, vs, 1, p_va, 0u64)
+    gl_compile_shader(mut st, vs)
+    gl_get_shaderiv(mut st, vs, GL_COMPILE_STATUS, q_va)
+    assert guest_rd_i32(q_va) == .Some(1)
+
+    let _ = write_cstr(s_va, fs_src)
+    assert (try port_guest_mem.wr_u64(p_va, s_va)).is_ok()
+    gl_shader_source(mut st, fs, 1, p_va, 0u64)
+    gl_compile_shader(mut st, fs)
+    gl_get_shaderiv(mut st, fs, GL_COMPILE_STATUS, q_va)
+    assert guest_rd_i32(q_va) == .Some(1)
+
+    let prog = gl_create_program(mut st)
+    gl_attach_shader(mut st, prog, vs)
+    gl_attach_shader(mut st, prog, fs)
+    gl_link_program(mut st, prog)
+    gl_get_programiv(mut st, prog, GL_LINK_STATUS, q_va)
+    assert guest_rd_i32(q_va) == .Some(1)
+    (prog, vs, fs)
+}
+
+test "all 55 programmable gl procs and wgl arb ext aliases" {
+    let prog55: [str; 55] = [
+        "glAttachShader", "glBindBuffer", "glBindBufferBase", "glBindBufferRange",
+        "glBindVertexArray", "glBufferData", "glBufferSubData", "glCompileShader",
+        "glCreateProgram", "glCreateShader", "glDeleteBuffers", "glDeleteProgram",
+        "glDeleteShader", "glDeleteVertexArrays", "glDetachShader", "glDisableVertexAttribArray",
+        "glDispatchCompute", "glDrawArrays", "glDrawElements", "glEnableVertexAttribArray",
+        "glGenBuffers", "glGenVertexArrays", "glGetActiveAttrib", "glGetActiveUniform",
+        "glGetAttachedShaders", "glGetAttribLocation", "glGetBufferParameteriv", "glGetBufferSubData",
+        "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderSource",
+        "glGetShaderiv", "glGetUniformLocation", "glIsBuffer", "glIsProgram",
+        "glIsShader", "glIsVertexArray", "glLinkProgram", "glMemoryBarrier",
+        "glShaderSource", "glUniform1f", "glUniform1fv", "glUniform1i",
+        "glUniform1iv", "glUniform1ui", "glUniform1uiv", "glUniform2f",
+        "glUniform2fv", "glUniform3f", "glUniform3fv", "glUniform4f",
+        "glUniform4fv", "glUniformMatrix4fv", "glUseProgram",
+    ]
+    for i in 0u64..55u64 {
+        assert proc_va(prog55[i]) != 0u64
+    }
+    let wgl_ext: [str; 13] = [
+        "wglGetExtensionsStringEXT", "wglChoosePixelFormatEXT", "wglGetPixelFormatAttribivEXT",
+        "wglGetPixelFormatAttribfvARB", "wglGetPixelFormatAttribfvEXT", "wglMakeContextCurrentARB",
+        "wglMakeContextCurrentEXT", "wglGetCurrentReadDCARB", "wglGetCurrentReadDCEXT",
+        "wglCopyContext", "wglCreateLayerContext", "wglDescribeLayerPlane", "wglSwapLayerBuffers",
+    ]
+    for i in 0u64..13u64 {
+        assert proc_va(wgl_ext[i]) != 0u64
+    }
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(1u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        let c1 = wgl_create_context(mut st, TEST_HDC_1)
+        let c2 = wgl_create_context(mut st, TEST_HDC_2)
+        assert wgl_make_context_current_arb(mut st, TEST_HDC_1, TEST_HDC_2, c1) == win32_abi_core.TRUE
+        assert wgl_get_current_dc(st) == TEST_HDC_1
+        assert wgl_get_current_read_dc_arb(st) == TEST_HDC_2
+        assert read_cstr(wgl_get_extensions_string_ext(mut st)) == WGL_EXTENSIONS_STR
+        let _ = write_i32s(mem, [WGL_DOUBLE_BUFFER_ARB.cast_signed(), WGL_COLOR_BITS_ARB.cast_signed()])
+        assert wgl_get_pixel_format_attribfv_arb(TEST_HDC_1, 1, 0, 2u32, mem, mem + 16u64) == win32_abi_core.TRUE
+        assert guest_rd_f32(mem + 16u64) == .Some(1.0f32)
+        assert guest_rd_f32(mem + 20u64) == .Some(32.0f32)
+        gl_enable(mut st, GL_BLEND)
+        assert wgl_copy_context(mut st, c1, c2, 0x4000u32) == win32_abi_core.TRUE
+        assert wgl_create_layer_context(mut st, TEST_HDC_1, 1) == 0u64
+        assert wgl_describe_layer_plane(TEST_HDC_1, 1, 1, 0u32, 0u64) == win32_abi_core.FALSE
+        assert wgl_swap_layer_buffers(st, TEST_HDC_1, 1u32) == win32_abi_core.TRUE
+        assert wgl_swap_layer_buffers(st, TEST_HDC_1, 2u32) == win32_abi_core.FALSE
+    }
+}
+
+test "live metal 4 glsl compile link draw reflection and buffer range" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        let vs_src = "#version 330 core\nlayout(location = 0) in vec2 a_pos;\nuniform vec2 u_scale;\nuniform int u_mode;\nuniform uint u_flag;\nvoid main() { gl_Position = vec4(a_pos * u_scale, float(u_mode) * 0.0 + float(u_flag) * 0.0, 1.0); }\n"
+        let fs_src = "#version 330 core\nlayout(std140, binding = 0) uniform Tint { vec4 col; };\nuniform vec3 u_mul;\nout vec4 o_col;\nvoid main() { o_col = vec4(col.rgb * u_mul, 1.0); }\n"
+        let (prog, vs, fs) = compile_link_glsl(mut st, mem, vs_src, fs_src)
+        assert gl_is_program(st, prog) == 1u8
+        assert gl_is_shader(st, vs) == 1u8
+        assert gl_is_shader(st, 9999u32) == 0u8
+        gl_validate_program(mut st, prog)
+
+        // Reflection: glGetAttachedShaders, glGetShaderSource, glGetAttribLocation, glGetActiveAttrib/Uniform.
+        gl_get_attached_shaders(mut st, prog, 4, mem + 0x10u64, mem + 0x20u64)
+        assert guest_rd_i32(mem + 0x10u64) == .Some(2)
+        gl_get_shader_source(mut st, vs, 512, mem + 0x30u64, mem + 0x40u64)
+        assert read_cstr(mem + 0x40u64) == vs_src
+        let _ = write_cstr(mem + 0x300u64, "a_pos")
+        assert gl_get_attrib_location(mut st, prog, mem + 0x300u64) == 0
+        gl_get_active_attrib(mut st, prog, 0u32, 64, mem + 0x320u64, mem + 0x324u64, mem + 0x328u64, mem + 0x330u64)
+        assert read_cstr(mem + 0x330u64) == "a_pos"
+        assert guest_rd_u32(mem + 0x328u64) == .Some(GL_FLOAT_VEC2)
+        gl_get_programiv(mut st, prog, GL_ACTIVE_UNIFORMS, mem + 0x320u64)
+        assert guest_rd_i32(mem + 0x320u64) == .Some(4)
+        gl_get_programiv(mut st, prog, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, mem + 0x320u64)
+        assert guest_rd_i32(mem + 0x320u64) == .Some(6)
+        gl_get_active_uniform(mut st, prog, 0u32, 64, mem + 0x320u64, mem + 0x324u64, mem + 0x328u64, mem + 0x330u64)
+        assert !read_cstr(mem + 0x330u64).is_empty()
+        assert guest_rd_i32(mem + 0x324u64) == .Some(1)
+
+        // VAO + VBO + UBO with glBindBufferRange (second 16-byte slice holds tint).
+        gl_gen_vertex_arrays(mut st, 1, mem + 0x400u64)
+        let .Some(vao) = guest_rd_u32(mem + 0x400u64) else { assert false; return }
+        assert gl_is_vertex_array(st, vao) == 1u8
+        gl_bind_vertex_array(mut st, vao)
+        gl_gen_buffers(mut st, 2, mem + 0x404u64)
+        let .Some(vbo) = guest_rd_u32(mem + 0x404u64) else { assert false; return }
+        let .Some(ubo) = guest_rd_u32(mem + 0x408u64) else { assert false; return }
+        assert gl_is_buffer(st, vbo) == 1u8
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vbo)
+        write_f32s(mem + 0x500u64, [-2.0f32, -2.0f32, 6.0f32, -2.0f32, -2.0f32, 6.0f32])
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 24, mem + 0x500u64, GL_STATIC_DRAW)
+        gl_get_buffer_parameteriv(mut st, GL_ARRAY_BUFFER, GL_BUFFER_SIZE, mem + 0x410u64)
+        assert guest_rd_i32(mem + 0x410u64) == .Some(24)
+        gl_get_buffer_sub_data(mut st, GL_ARRAY_BUFFER, 8, 4, mem + 0x414u64)
+        assert guest_rd_f32(mem + 0x414u64) == .Some(6.0f32)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 0u32)
+
+        gl_bind_buffer(mut st, GL_UNIFORM_BUFFER, ubo)
+        write_f32s(mem + 0x540u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32, 1.0f32])
+        gl_buffer_data(mut st, GL_UNIFORM_BUFFER, 32, mem + 0x540u64, GL_STATIC_DRAW)
+        gl_bind_buffer_range(mut st, GL_UNIFORM_BUFFER, 0u32, ubo, 16, 16)
+
+        gl_use_program(mut st, prog)
+        let _ = write_cstr(mem + 0x600u64, "u_scale")
+        let loc_scale = gl_get_uniform_location(mut st, prog, mem + 0x600u64)
+        let _ = write_cstr(mem + 0x600u64, "u_mul")
+        let loc_mul = gl_get_uniform_location(mut st, prog, mem + 0x600u64)
+        let _ = write_cstr(mem + 0x600u64, "u_mode")
+        let loc_mode = gl_get_uniform_location(mut st, prog, mem + 0x600u64)
+        let _ = write_cstr(mem + 0x600u64, "u_flag")
+        let loc_flag = gl_get_uniform_location(mut st, prog, mem + 0x600u64)
+        write_f32s(mem + 0x620u64, [0.5f32, 0.5f32])
+        gl_uniform2fv(mut st, loc_scale, 1, mem + 0x620u64)
+        write_f32s(mem + 0x630u64, [1.0f32, 1.0f32, 0.0f32])
+        gl_uniform3fv(mut st, loc_mul, 1, mem + 0x630u64)
+        write_i32s(mem + 0x640u64, [1])
+        gl_uniform1iv(mut st, loc_mode, 1, mem + 0x640u64)
+        gl_uniform1ui(mut st, loc_flag, 2u32)
+        assert guest_wr_u32(mem + 0x644u64, 3u32)
+        gl_uniform1uiv(mut st, loc_flag, 1, mem + 0x644u64)
+
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_read_pixels(mut st, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x700u64)
+        let .Some(px) = guest_read_bytes(mem + 0x700u64, 4u64) else { assert false; return }
+        assert px[0] == 255u8 && px[1] >= 126u8 && px[1] <= 129u8 && px[2] == 0u8 && px[3] == 255u8
+
+        // glDetachShader + GLSL 120 implicit varying & glBindAttribLocation.
+        gl_detach_shader(mut st, prog, vs)
+        gl_get_programiv(mut st, prog, GL_ATTACHED_SHADERS, mem + 0x10u64)
+        assert guest_rd_i32(mem + 0x10u64) == .Some(1)
+        let vs120 = "#version 120\nattribute vec2 p;\nvarying vec4 v_a;\nvarying vec4 v_c;\nvoid main() { v_a = vec4(0.0); v_c = vec4(0.0, 0.0, 1.0, 1.0); gl_Position = vec4(p, 0.0, 1.0); }\n"
+        let fs120 = "#version 120\nvarying vec4 v_c;\nvoid main() { gl_FragColor = v_c; }\n"
+        let s1 = gl_create_shader(mut st, GL_VERTEX_SHADER)
+        let s2 = gl_create_shader(mut st, GL_FRAGMENT_SHADER)
+        let _ = write_cstr(mem + 0x1000u64, vs120)
+        assert (try port_guest_mem.wr_u64(mem + 0x2F00u64, mem + 0x1000u64)).is_ok()
+        gl_shader_source(mut st, s1, 1, mem + 0x2F00u64, 0u64)
+        gl_compile_shader(mut st, s1)
+        let _ = write_cstr(mem + 0x1000u64, fs120)
+        gl_shader_source(mut st, s2, 1, mem + 0x2F00u64, 0u64)
+        gl_compile_shader(mut st, s2)
+        let p2 = gl_create_program(mut st)
+        gl_attach_shader(mut st, p2, s1)
+        gl_attach_shader(mut st, p2, s2)
+        let _ = write_cstr(mem + 0x300u64, "p")
+        gl_bind_attrib_location(mut st, p2, 3u32, mem + 0x300u64)
+        gl_link_program(mut st, p2)
+        gl_get_programiv(mut st, p2, GL_LINK_STATUS, mem + 0x2F10u64)
+        assert guest_rd_i32(mem + 0x2F10u64) == .Some(1)
+        assert gl_get_attrib_location(mut st, p2, mem + 0x300u64) == 3
+        gl_vertex_attrib_pointer(mut st, 3u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 3u32)
+        gl_use_program(mut st, p2)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_read_pixels(mut st, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x700u64)
+        let .Some(px2) = guest_read_bytes(mem + 0x700u64, 4u64) else { assert false; return }
+        assert px2[0] == 0u8 && px2[1] == 0u8 && px2[2] == 255u8 && px2[3] == 255u8
+    }
+}
+
+test "live metal 4 blend depth stencil color mask and cull" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        let vs = "#version 330 core\nuniform float u_z;\nvoid main() { vec2 p[3] = vec2[3](vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0)); gl_Position = vec4(p[gl_VertexID], u_z, 1.0); }\n"
+        let fs = "#version 330 core\nuniform vec4 u_c;\nout vec4 o;\nvoid main() { o = u_c; }\n"
+        let (prog, _, _) = compile_link_glsl(mut st, mem, vs, fs)
+        gl_use_program(mut st, prog)
+        let _ = write_cstr(mem, "u_z")
+        let lz = gl_get_uniform_location(mut st, prog, mem)
+        let _ = write_cstr(mem, "u_c")
+        let lc = gl_get_uniform_location(mut st, prog, mem)
+
+        // Blend: clear blue (0,0,255), additive-blend red (255,0,0) with GL_ONE, GL_ONE.
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+        gl_clear_depth(mut st, 1.0)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        gl_enable(mut st, GL_BLEND)
+        gl_blend_func(mut st, GL_ONE, GL_ONE)
+        gl_blend_equation(mut st, GL_FUNC_ADD)
+        gl_uniform1f(mut st, lz, 0.0f32)
+        gl_uniform4f(mut st, lc, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        let .Some(bpx) = guest_read_bytes(mem + 0x100u64, 4u64) else { assert false; return }
+        assert bpx[0] == 255u8 && bpx[1] == 0u8 && bpx[2] == 255u8
+
+        // Depth: draw green at z=0.0, then red farther at z=0.5 -> rejected by GL_LESS.
+        gl_disable(mut st, GL_BLEND)
+        gl_enable(mut st, GL_DEPTH_TEST)
+        gl_depth_func(mut st, GL_LESS)
+        gl_depth_mask(mut st, 1u8)
+        gl_uniform1f(mut st, lz, 0.0f32)
+        gl_uniform4f(mut st, lc, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_uniform1f(mut st, lz, 0.5f32)
+        gl_uniform4f(mut st, lc, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        let .Some(dpx) = guest_read_bytes(mem + 0x100u64, 4u64) else { assert false; return }
+        assert dpx[0] == 0u8 && dpx[1] == 255u8 && dpx[2] == 0u8
+
+        // Cull: CCW triangle culled when GL_FRONT is culled.
+        gl_disable(mut st, GL_DEPTH_TEST)
+        gl_enable(mut st, GL_CULL_FACE)
+        gl_front_face(mut st, GL_CCW)
+        gl_cull_face(mut st, GL_FRONT)
+        gl_uniform4f(mut st, lc, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        let .Some(cpx) = guest_read_bytes(mem + 0x100u64, 4u64) else { assert false; return }
+        assert cpx[0] == 0u8 && cpx[1] == 255u8 && cpx[2] == 0u8
+
+        // Stencil mask: clear stencil=0, write 1 only on left half via scissor, then draw white only where stencil == 1.
+        gl_disable(mut st, GL_CULL_FACE)
+        gl_clear_stencil(mut st, 0)
+        gl_clear(mut st, GL_STENCIL_BUFFER_BIT)
+        gl_enable(mut st, GL_STENCIL_TEST)
+        gl_enable(mut st, GL_SCISSOR_TEST)
+        gl_scissor(mut st, 0, 0, 2, 4)
+        gl_stencil_func(mut st, GL_ALWAYS, 1, 0xFFu32)
+        gl_stencil_op(mut st, GL_REPLACE, GL_REPLACE, GL_REPLACE)
+        gl_stencil_mask(mut st, 0xFFu32)
+        gl_color_mask(mut st, 0u8, 0u8, 0u8, 0u8)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_disable(mut st, GL_SCISSOR_TEST)
+        gl_color_mask(mut st, 1u8, 0u8, 1u8, 1u8)
+        gl_stencil_func(mut st, GL_EQUAL, 1, 0xFFu32)
+        gl_stencil_mask(mut st, 0u32)
+        gl_uniform4f(mut st, lc, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        gl_read_pixels(mut st, 3, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x104u64)
+        let .Some(spx) = guest_read_bytes(mem + 0x100u64, 8u64) else { assert false; return }
+        // Left passes stencil & preserves green via color_mask -> (255,255,255); right stays (0,255,0).
+        assert spx[0] == 255u8 && spx[1] == 255u8 && spx[2] == 255u8
+        assert spx[4] == 0u8 && spx[5] == 255u8 && spx[6] == 0u8
+        gl_color_mask(mut st, 1u8, 1u8, 1u8, 1u8)
+        gl_disable(mut st, GL_STENCIL_TEST)
+        gl_blend_color(mut st, 0.5f32, 0.5f32, 0.5f32, 1.0f32)
+        gl_blend_equation_separate(mut st, GL_FUNC_SUBTRACT, GL_FUNC_ADD)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+    }
+}
+
+test "live metal 4 instancing fbo rbo sampler mipmap and gl 1.1 immediate mode" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        // Offscreen FBO + color texture + depth/stencil RBO + sampler + mipmap.
+        gl_gen_textures(mut st, 1, mem)
+        let .Some(tex) = guest_rd_u32(mem) else { assert false; return }
+        assert gl_is_texture(st, tex) == 1u8
+        gl_bind_texture(mut st, GL_TEXTURE_2D, tex)
+        gl_tex_image_2d(mut st, GL_TEXTURE_2D, 0, GL_RGBA8.cast_signed(), 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0u64)
+        gl_gen_renderbuffers(mut st, 1, mem + 4u64)
+        let .Some(rbo) = guest_rd_u32(mem + 4u64) else { assert false; return }
+        assert gl_is_renderbuffer(st, rbo) == 1u8
+        gl_bind_renderbuffer(mut st, GL_RENDERBUFFER, rbo)
+        gl_renderbuffer_storage(mut st, GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 4, 4)
+        gl_get_renderbuffer_parameteriv(mut st, GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, mem + 8u64)
+        assert guest_rd_i32(mem + 8u64) == .Some(4)
+        gl_gen_framebuffers(mut st, 1, mem + 12u64)
+        let .Some(fbo) = guest_rd_u32(mem + 12u64) else { assert false; return }
+        assert gl_is_framebuffer(st, fbo) == 1u8
+        gl_bind_framebuffer(mut st, GL_FRAMEBUFFER, fbo)
+        assert gl_check_framebuffer_status(mut st, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+        gl_framebuffer_texture_2d(mut st, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
+        gl_framebuffer_renderbuffer(mut st, GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rbo)
+        assert gl_check_framebuffer_status(mut st, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+
+        // GL 1.1 matrix stack + immediate mode GL_QUADS into FBO (draws yellow into [0,4)x[0,4)).
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT)
+        gl_matrix_mode(mut st, GL_PROJECTION)
+        gl_load_identity(mut st)
+        gl_ortho(mut st, 0.0, 4.0, 0.0, 4.0, -1.0, 1.0)
+        gl_matrix_mode(mut st, GL_MODELVIEW)
+        gl_push_matrix(mut st)
+        gl_translatef(mut st, 0.0f32, 0.0f32, 0.0f32)
+        gl_begin(mut st, GL_QUADS)
+        gl_color3f(mut st, 1.0f32, 1.0f32, 0.0f32)
+        gl_vertex2f(mut st, 0.0f32, 0.0f32)
+        gl_vertex2f(mut st, 4.0f32, 0.0f32)
+        gl_vertex2f(mut st, 4.0f32, 4.0f32)
+        gl_vertex2f(mut st, 0.0f32, 4.0f32)
+        gl_end(mut st)
+        gl_pop_matrix(mut st)
+        gl_read_pixels(mut st, 2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        let .Some(fpx) = guest_read_bytes(mem + 0x100u64, 4u64) else { assert false; return }
+        assert fpx[0] == 255u8 && fpx[1] == 255u8 && fpx[2] == 0u8 && fpx[3] == 255u8
+
+        // Generate mipmaps on the drawn FBO texture and query level 1 (2x2).
+        gl_generate_mipmap(mut st, GL_TEXTURE_2D)
+        gl_get_tex_level_parameteriv(mut st, GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, mem + 0x120u64)
+        assert guest_rd_i32(mem + 0x120u64) == .Some(2)
+        gl_gen_samplers(mut st, 1, mem + 0x124u64)
+        let .Some(smp) = guest_rd_u32(mem + 0x124u64) else { assert false; return }
+        assert gl_is_sampler(st, smp) == 1u8
+        gl_sampler_parameteri(mut st, smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST.cast_signed())
+        gl_bind_sampler(mut st, 0u32, smp)
+
+        // Blit FBO -> default framebuffer and read back.
+        gl_bind_framebuffer(mut st, GL_READ_FRAMEBUFFER, fbo)
+        gl_bind_framebuffer(mut st, GL_DRAW_FRAMEBUFFER, 0u32)
+        gl_blit_framebuffer(mut st, 0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+        gl_bind_framebuffer(mut st, GL_READ_FRAMEBUFFER, 0u32)
+        gl_read_pixels(mut st, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x100u64)
+        let .Some(dpx) = guest_read_bytes(mem + 0x100u64, 4u64) else { assert false; return }
+        assert dpx[0] == 255u8 && dpx[1] == 255u8 && dpx[2] == 0u8
+
+        // Instancing with glVertexAttribDivisor (2 instances: left=red, right=cyan).
+        let ivs = "#version 330 core\nlayout(location=0) in vec2 p;\nlayout(location=1) in vec2 off;\nlayout(location=2) in vec3 col;\nout vec3 vc;\nvoid main() { vc = col; gl_Position = vec4(p + off, 0.0, 1.0); }\n"
+        let ifs = "#version 330 core\nin vec3 vc;\nout vec4 o;\nvoid main() { o = vec4(vc, 1.0); }\n"
+        let (iprog, _, _) = compile_link_glsl(mut st, mem, ivs, ifs)
+        gl_gen_buffers(mut st, 3, mem + 0x200u64)
+        let .Some(vb_p) = guest_rd_u32(mem + 0x200u64) else { assert false; return }
+        let .Some(vb_o) = guest_rd_u32(mem + 0x204u64) else { assert false; return }
+        let .Some(vb_c) = guest_rd_u32(mem + 0x208u64) else { assert false; return }
+        write_f32s(mem + 0x300u64, [-1.0f32, -1.0f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, -1.0f32, 1.0f32])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vb_p)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 32, mem + 0x300u64, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 0u32)
+        write_f32s(mem + 0x340u64, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vb_o)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 16, mem + 0x340u64, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 1u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 1u32)
+        gl_vertex_attrib_divisor(mut st, 1u32, 1u32)
+        write_f32s(mem + 0x380u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vb_c)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 24, mem + 0x380u64, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 2u32, 3, GL_FLOAT, 0u8, 12, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 2u32)
+        gl_vertex_attrib_divisor(mut st, 2u32, 1u32)
+        gl_use_program(mut st, iprog)
+        gl_draw_arrays_instanced(mut st, GL_TRIANGLE_FAN, 0, 4, 2)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_read_pixels(mut st, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x400u64)
+        gl_read_pixels(mut st, 3, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x404u64)
+        let .Some(ipx) = guest_read_bytes(mem + 0x400u64, 8u64) else { assert false; return }
+        assert ipx[0] == 255u8 && ipx[1] == 0u8 && ipx[2] == 0u8
+        assert ipx[4] == 0u8 && ipx[5] == 255u8 && ipx[6] == 255u8
+        assert present_rgba_to_layer(0u64, ipx.view_of(), 2u32, 1u32, 1) == false
+        assert st.swap_interval_for_hdc(TEST_HDC_1) == 1
+        // Also exercise glDrawElementsInstanced with 2 instances.
+        gl_gen_buffers(mut st, 1, mem + 0x20Cu64)
+        let .Some(ebo) = guest_rd_u32(mem + 0x20Cu64) else { assert false; return }
+        write_u16s(mem + 0x3C0u64, [0u16, 1u16, 2u16, 0u16, 2u16, 3u16])
+        gl_bind_buffer(mut st, GL_ELEMENT_ARRAY_BUFFER, ebo)
+        gl_buffer_data(mut st, GL_ELEMENT_ARRAY_BUFFER, 12, mem + 0x3C0u64, GL_STATIC_DRAW)
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT)
+        gl_draw_elements_instanced(mut st, GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0u64, 2)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_read_pixels(mut st, 3, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mem + 0x404u64)
+        let .Some(epx) = guest_read_bytes(mem + 0x404u64, 4u64) else { assert false; return }
+        assert epx[0] == 0u8 && epx[1] == 255u8 && epx[2] == 255u8
+        // SingleLayer hook rejects non-empty swap on null layer honestly.
+        provide { WglPresentHook.SingleLayer(0u64) } {
+            assert wgl_swap_buffers(st, TEST_HDC_1) == win32_abi_core.FALSE
+        }
+    }
+}
+
+test "glu32 perspective lookat project unproject strings and scale image" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(16u32, 16u32)
+        defer st.destroy()
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        // gluPerspective via dispatch_va (xmm0..3 = f64).
+        gl_matrix_mode(mut st, GL_PROJECTION)
+        gl_load_identity(mut st)
+        let p_args = Win64Args.from_host_call_xmm(
+            0u64, 0u64, 0u64, 0u64, 0u64,
+            f64_bits(90.0), f64_bits(1.0), f64_bits(1.0), f64_bits(10.0),
+        )
+        assert dispatch_va(mut st, glu_proc_va("gluPerspective"), p_args) == .Some(0u64)
+        let proj_f = mem
+        gl_get_floatv(mut st, GL_PROJECTION_MATRIX, proj_f)
+        let .Some(m00) = guest_rd_f32(proj_f) else { assert false; return }
+        let .Some(m11) = guest_rd_f32(proj_f + 20u64) else { assert false; return }
+        assert std.f32.abs(m00 - 1.0f32) < 0.001f32 && std.f32.abs(m11 - 1.0f32) < 0.001f32
+
+        // gluLookAt via dispatch_va (xmm0..3 + stack_f64 0..4).
+        gl_matrix_mode(mut st, GL_MODELVIEW)
+        gl_load_identity(mut st)
+        let rsp = mem + 0x100u64
+        write_stack_args(rsp, [f64_bits(0.0), f64_bits(0.0), f64_bits(0.0), f64_bits(1.0), f64_bits(0.0)])
+        let l_args = Win64Args.from_host_call_xmm(
+            0u64, 0u64, 0u64, 0u64, rsp,
+            f64_bits(0.0), f64_bits(0.0), f64_bits(5.0), f64_bits(0.0),
+        )
+        assert dispatch_va(mut st, glu_proc_va("gluLookAt"), l_args) == .Some(0u64)
+
+        // Copy modelview & projection matrices to f64 buffers and round-trip gluProject / gluUnProject.
+        let mv_f = mem + 0x200u64
+        gl_get_floatv(mut st, GL_MODELVIEW_MATRIX, mv_f)
+        let mv_d = mem + 0x300u64
+        let pr_d = mem + 0x380u64
+        for i in 0u64..16u64 {
+            let .Some(a) = guest_rd_f32(mv_f + i * 4u64) else { assert false; return }
+            let .Some(b) = guest_rd_f32(proj_f + i * 4u64) else { assert false; return }
+            assert (try port_guest_mem.wr_u64(mv_d + i * 8u64, f64_bits(a.to_f64()))).is_ok()
+            assert (try port_guest_mem.wr_u64(pr_d + i * 8u64, f64_bits(b.to_f64()))).is_ok()
+        }
+        let vp_va = mem + 0x400u64
+        write_i32s(vp_va, [0, 0, 100, 100])
+        let wx = mem + 0x420u64
+        let wy = mem + 0x428u64
+        let wz = mem + 0x430u64
+        write_stack_args(rsp, [pr_d, vp_va, wx, wy, wz])
+        let prj_args = Win64Args.from_host_call_xmm(
+            0u64, 0u64, 0u64, mv_d, rsp,
+            f64_bits(0.0), f64_bits(0.0), f64_bits(0.0), 0u64,
+        )
+        assert dispatch_va(mut st, glu_proc_va("gluProject"), prj_args) == .Some(1u64)
+        let .Some(wxb) = guest_rd_u64(wx) else { assert false; return }
+        let .Some(wyb) = guest_rd_u64(wy) else { assert false; return }
+        let .Some(wzb) = guest_rd_u64(wz) else { assert false; return }
+        assert std.f64.abs(std.f64.from_bits(wxb) - 50.0) < 0.01
+        assert std.f64.abs(std.f64.from_bits(wyb) - 50.0) < 0.01
+        let ox = mem + 0x440u64
+        let oy = mem + 0x448u64
+        let oz = mem + 0x450u64
+        write_stack_args(rsp, [pr_d, vp_va, ox, oy, oz])
+        let unp_args = Win64Args.from_host_call_xmm(0u64, 0u64, 0u64, mv_d, rsp, wxb, wyb, wzb, 0u64)
+        assert dispatch_va(mut st, glu_proc_va("gluUnProject"), unp_args) == .Some(1u64)
+        let .Some(ozb) = guest_rd_u64(oz) else { assert false; return }
+        assert std.f64.abs(std.f64.from_bits(ozb)) < 0.01
+
+        // Strings, gluCheckExtension, gluScaleImage (2x2 -> 1x1), quadric lifecycle.
+        assert read_cstr(glu_get_string(mut st, GLU_VERSION)) == "1.3"
+        assert read_cstr(glu_error_string(mut st, GL_INVALID_ENUM)) == "invalid enumerant"
+        assert glu_error_string(mut st, 0xDEADu32) == 0u64
+        let _ = write_cstr(mem + 0x500u64, "GL_EXT_bgra")
+        let _ = write_cstr(mem + 0x520u64, "GL_ARB_foo GL_EXT_bgra GL_BAR")
+        assert glu_check_extension(mem + 0x500u64, mem + 0x520u64) == 1u8
+        assert guest_write_bytes(mem + 0x600u64, [100u8, 0u8, 0u8, 255u8, 200u8, 0u8, 0u8, 255u8, 100u8, 0u8, 0u8, 255u8, 200u8, 0u8, 0u8, 255u8])
+        assert glu_scale_image(GL_RGBA, 2, 2, GL_UNSIGNED_BYTE, mem + 0x600u64, 1, 1, GL_UNSIGNED_BYTE, mem + 0x640u64) == 0
+        let .Some(spx) = guest_read_bytes(mem + 0x640u64, 4u64) else { assert false; return }
+        assert spx[0] == 150u8 && spx[3] == 255u8
+        let qh = dispatch_va(mut st, glu_proc_va("gluNewQuadric"), Win64Args {}) ?? 0u64
+        assert qh != 0u64
+        glu_sphere(mut st, qh, 1.0, 4, 3)
+        let _ = dispatch_va(mut st, glu_proc_va("gluDeleteQuadric"), Win64Args.from_host_call(qh, 0u64, 0u64, 0u64, 0u64))
+        assert f32_bits(1.0f32) == 0x3F80_0000u64
     }
 }

@@ -402,6 +402,8 @@ pub struct ContextOwnership {
 priv struct RuntimeState {
     live_cache: Map<LiveCacheKey, LiveCacheEntry>
     pool: UploadPool
+    present: PresentBlitState
+    ffp: FfpState
     pairs: Option<PairsIndex>
     cache_only_tls_key: Option<u32>
     last_capture_error: Option<str>
@@ -411,6 +413,8 @@ priv fn runtime_state_new() -> RuntimeState {
     RuntimeState {
         live_cache: Map.new()
         pool: upload_pool_new()
+        present: present_blit_state_new()
+        ffp: ffp_state_new()
         pairs: .None
         cache_only_tls_key: .None
         last_capture_error: .None
@@ -442,6 +446,8 @@ priv fn runtime_state_clear_handles(
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     clear_live_cache(mut rt.live_cache)
     upload_pool_clear_handles(mut rt.pool, dev)
+    present_blit_state_clear(mut rt.present, dev)
+    ffp_state_clear(mut rt.ffp)
     rt.pairs = .None
     rt.last_capture_error = .None
 }
@@ -757,6 +763,84 @@ priv fn draw_with(
     }
 }
 
+priv fn draw_ext_with(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    state_box: u64,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    ext: DrawExt,
+    initial_pixels: [Vec<u8>],
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    validate_mrt_outputs(ps.translation, ext.targets.len())?
+    if initial_pixels.len() != ext.targets.len() {
+        fail .InvalidArgument { message: "target pixel buffer count must match MRT target count" }
+    }
+    let w0 = ext.targets[0].width
+    let h0 = ext.targets[0].height
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(ext.targets.len())
+    for i in 0u64..ext.targets.len() {
+        let t = ext.targets[i]
+        if t.width != w0 || t.height != h0 {
+            fail .InvalidArgument { message: "all MRT targets must share dimensions" }
+        }
+        let bpp = d3d_target_bpp(t.format)?
+        check_image_dimensions(t.width, t.height, bpp, initial_pixels[i].len())?
+        let mtl_fmt = d3d_target_pixel_format(t.format)?
+        if t.format == D3DFMT_A32B32G32R32F && raster.blend.is_some() && !dev.float32_blend {
+            fail .Unsupported { message: "float32 blending unsupported on this device" }
+        }
+        let eff_mask = if d3d_target_has_alpha(t.format) { t.write_mask } else { t.write_mask & 7u8 }
+        colors.push(apply_blend_state_raw(mtl_fmt, eff_mask, raster.blend)?)
+    }
+    let regions = raster.regions(w0, h0)?
+    let fetch = validate_geometry_instanced(geometry, vs.translation, ext.instance)?
+    validate_link(vs, ps)?
+    validate_stage_bindings(vs.translation, vs_stage)?
+    validate_stage_bindings(ps.translation, ps_stage)?
+
+    let parts = build_vertex_descriptors_v2(fetch.view_of(), ext.instance)?
+    let kh = shader_types.KeyHasher.new("port-factory/sm13-ext-render/v1")
+    kh.u128(vs.key)
+    kh.u128(ps.key)
+    hash_ext_pipeline_state(mut kh, fetch.view_of(), ext, raster.blend)
+    let opts = port_metal4.RenderPipelineOpts.defaults()
+    let (pso, _) = try {
+        cache.probe_or_compile_render_v2(
+            .Some(kh.finish()),
+            vs.library, vs.translation.entry_point,
+            ps.library, ps.translation.entry_point,
+            parts.attrs.view_of(), parts.layouts.view_of(), colors.view_of(), opts, "SM1-3-ext",
+        )?
+    } catch {
+        e => fail .Metal { message: "SM1-3 ext pipeline: ${err_from_core(e).message()}" }
+    }
+    defer port_metal4.release(pso.handle())
+
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else {
+        fail .Unavailable { message: "sm13_metal runtime state is closed" }
+    }
+    defer Shared.release_mutex(move cell)
+    let res: Result<Vec<Vec<u8>>, Sm13Error> = Shared.with_mutex(cell) { mut rt =>
+        try {
+            execute_sync_draw_ext_locked(
+                mut rt.pool, dev, pso,
+                vs.translation, vs_stage,
+                ps.translation, ps_stage,
+                geometry, fetch.view_of(), regions, ext, initial_pixels,
+            )?
+        }
+    }
+    res?
+}
+
 // ---------------------------------------------------------------------------
 // Explicit owned `Context` (isolated caches & deterministic `.close()`)
 // ---------------------------------------------------------------------------
@@ -921,6 +1005,38 @@ pub fn Context.draw(
         ctx.dev, ctx.cache, ctx.writer, ctx.state_box, sm13_requires_cache(),
         vs, vs_stage, ps, ps_stage, geometry, raster, target, mut pixels,
     )?
+}
+
+/// Execute a synchronous extended draw supporting MRT (1..=4 color targets),
+/// extended color formats (`R5G6B5`, `A8B8G8R8`, `A16B16G16R16F`, `A32B32G32R32F`),
+/// and hardware instancing (`InstanceSpec`).
+pub fn Context.draw_ext(
+    ctx: Context,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    ext: DrawExt,
+    initial_pixels: [Vec<u8>],
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    draw_ext_with(
+        ctx.dev, ctx.cache, ctx.state_box,
+        vs, vs_stage, ps, ps_stage, geometry, raster, ext, initial_pixels,
+    )?
+}
+
+/// Execute a synchronous fixed-function fallback draw (MVP transform + optional
+/// vertex diffuse color + optional stage-0 texture modulation, plus `XYZRHW`).
+pub fn Context.draw_ffp(
+    ctx: Context,
+    draw_desc: FfpDraw,
+    initial_pixels: [Vec<u8>],
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    draw_ffp_with(ctx.dev, ctx.cache, ctx.state_box, draw_desc, initial_pixels)?
 }
 
 /// Prepare a standalone draw targeting a caller-owned `port_metal4.Texture` (including

@@ -185,10 +185,22 @@ test "constants vertex formats sampler mapping and struct sizes" {
 }
 
 test "compile glsl reports honest unsupported" {
-    let glsl = "#version 450 core\nvoid main() {}\n"
-    assert (try compile_glsl(glsl, .Vertex, false)) is .Err(.Unsupported { .. })
-    assert (try compile_glsl(glsl, .Fragment, true)) is .Err(.Unsupported { .. })
-    assert (try compile_glsl(glsl, .Compute, false)) is .Err(.Unsupported { .. })
+    let glsl_450 = "#version 450 core\nvoid main() {}\n"
+    assert (try compile_glsl(glsl_450, .Vertex, false)) is .Err(.Unsupported { .. })
+    let glsl_dbl = "#version 410 core\nvoid main() { double d = 1.0; gl_Position = vec4(float(d)); }\n"
+    assert (try compile_glsl(glsl_dbl, .Vertex, false)) is .Err(.Unsupported { .. })
+    let glsl_img = "#version 430 core\nlayout(local_size_x = 1) in;\nuniform image2D u_img;\nvoid main() {}\n"
+    assert (try compile_glsl(glsl_img, .Compute, false)) is .Err(.Unsupported { .. })
+    let glsl_no_main = "#version 330 core\nfloat f(float x) { return x; }\n"
+    assert (try compile_glsl(glsl_no_main, .Vertex, false)) is .Err(.InvalidInput { .. })
+    let glsl_bad_syn = "#version 330 core\nvoid main() { gl_Position = ; }\n"
+    assert (try compile_glsl(glsl_bad_syn, .Vertex, false)) is .Err(.InvalidInput { .. })
+    let glsl_frag_no_out = "#version 330 core\nvoid main() {}\n"
+    assert (try compile_glsl(glsl_frag_no_out, .Fragment, false)) is .Err(.InvalidInput { .. })
+    let glsl_sub = "#version 410 core\nsubroutine float Fn();\nvoid main() { gl_Position = vec4(0.0); }\n"
+    assert (try compile_glsl(glsl_sub, .Vertex, false)) is .Err(.Unsupported { .. })
+    let glsl_atomic = "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(std430, binding = 0) buffer B { uint x[]; };\nvoid main() { atomicAdd(x[0], 1u); }\n"
+    assert (try compile_glsl(glsl_atomic, .Compute, false)) is .Err(.Unsupported { .. })
 }
 
 test "draw validate checks ranges viewport depth and clips scissor in i64" {
@@ -1088,5 +1100,228 @@ test "live gpu pool pins cached samplers on timeout and rejects cross-device pro
         wrong_c.device_handle = port_metal4.MtlHandle.null()
         assert (try wrong_c.dispatch([1u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
         assert (try wrong_c.dispatch_with_pool(mut pool2, [1u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GLSL -> MSL 4.0 live `xcrun -sdk macosx metal -std=metal4.0` tests
+// ---------------------------------------------------------------------------
+
+priv fn probe_xcrun_metal() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("PORT_SKIP_METAL_COMPILE").is_some() {
+        return false
+    }
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let trimmed = out.stdout.trim()
+            if trimmed.is_empty() { false } else { try { std.sys.Fs.exists(trimmed)? } catch { std.sys.IoError { .. } => false } }
+        }
+        _ => false
+    }
+}
+
+priv fn compile_metal4_stdin(msl: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let child = match (try std.sys.spawn_stdin(cmd)) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to spawn xcrun metal: ${std.text.show(e.kind)}")
+    }
+    let raw: [u8] = msl
+    if (try child.write_all(raw)) is .Err(e) {
+        child.abort()
+        return .Err("failed writing MSL: ${std.text.show(e.kind)}")
+    }
+    child.close_stdin()
+    let out = match (try child.close()) {
+        .Ok(o) => move o
+        .Err(e) => return .Err("failed waiting on xcrun metal: ${std.text.show(e.kind)}")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => .Ok(())
+        .Code { code } => .Err("exit $code: ${out.stderr.trim()}")
+        .Signal { number } => .Err("signal $number")
+        .Unknown => .Err("unknown status")
+    }
+}
+
+priv fn assert_glsl_metal4(
+    label: str,
+    src: str,
+    stage: shader_types.ShaderStage,
+) -> shader_types.CompiledShader needs { std.sys.Process, std.r#test.Asserts } fails { OpenGlError } {
+    let compiled = compile_glsl(src, stage, false)?
+    let (_, msl) = validate_msl_artifact(compiled)?
+    if compile_metal4_stdin(msl) is .Err(err) {
+        std.r#test.fail_msg("xcrun metal4.0 failed for $label: $err\n--- MSL ---\n$msl")
+    }
+    compiled
+}
+
+test "glsl to msl compiles live with xcrun metal 4.0 across vs fs cs and versions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !probe_xcrun_metal() {
+            std.r#test.fail_msg("xcrun metal toolchain unavailable for live GLSL->MSL check")
+        }
+        // 1. GLSL 330 core vertex shader with structs, helpers, mat3(mat4), truncating vec, built-ins.
+        let vs_330 = "#version 330 core\n#define SCALE 1.0\nstruct Xform { mat4 mvp; vec4 bias; };\nlayout(location = 0) in vec4 a_pos;\nlayout(location = 1) in vec3 a_nrm;\nuniform mat4 u_mvp;\nuniform bool u_flip;\nuniform int u_mode;\nout vec3 v_nrm;\nout vec2 v_uv;\nvec3 rotNormal(in vec3 n, mat4 m, out float len_out) {\n    mat3 nm = mat3(m);\n    vec3 r = nm * n;\n    len_out = length(r);\n    return normalize(r);\n}\nvoid main() {\n    float ln = 0.0;\n    v_nrm = rotNormal(a_nrm, u_mvp, ln);\n    v_uv = vec2(a_pos) * SCALE;\n    float y = u_flip ? -a_pos.y : a_pos.y;\n    int id = gl_VertexID + gl_InstanceID + u_mode;\n    gl_Position = u_mvp * vec4(a_pos.x, y, a_pos.z + float(id) * 0.0, 1.0);\n}\n"
+        let _ = assert_glsl_metal4("vs_330", vs_330, .Vertex)?
+
+        // 2. GLSL 410 core fragment shader with textures, derivatives, math builtins, control flow, discard, inout.
+        let fs_410 = "#version 410 core\nin vec3 v_nrm;\nin vec2 v_uv;\nuniform sampler2D u_tex;\nuniform samplerCube u_env;\nuniform vec4 u_tint;\nuniform float u_rough;\nlayout(location = 0) out vec4 o_color;\nvoid accum(inout vec3 c, vec3 add) {\n    c = clamp(c + add, 0.0, 1.0);\n}\nvoid main() {\n    vec4 t0 = texture(u_tex, v_uv);\n    vec4 t1 = textureLod(u_tex, v_uv, 0.0);\n    vec4 t2 = texelFetch(u_tex, ivec2(0, 0), 0);\n    ivec2 ts = textureSize(u_tex, 0);\n    vec3 ref = reflect(normalize(v_nrm), vec3(0.0, 1.0, 0.0));\n    vec3 env = texture(u_env, ref).rgb;\n    vec3 d = dFdx(v_nrm) + dFdy(v_nrm) + fwidth(v_nrm);\n    float m = mod(gl_FragCoord.x, 4.0) + atan(v_uv.y, v_uv.x) + inversesqrt(max(u_rough, 0.001));\n    float s = smoothstep(0.1, 0.9, step(0.0, m));\n    vec3 col = mix(t0.rgb, t1.rgb + t2.rgb * 0.0 + env * 0.1 + d * 0.0, s);\n    for (int i = 0; i < 3; i++) {\n        if (i == 1) continue;\n        accum(col, vec3(0.01 * float(i)));\n        if (i > 5) break;\n    }\n    int k = 0;\n    while (k < 2 && ts.x > 0) { k++; }\n    if (!gl_FrontFacing && col.r < -1.0) discard;\n    float extra = sin(s) + cos(s) + tan(0.1) + asin(0.1) + acos(0.1) + atan(0.1) + exp(0.1) + exp2(0.1) + log(1.5) + log2(1.5) + pow(1.5, 2.0) + sqrt(4.0) + abs(-1.0) + sign(-1.0) + floor(1.2) + ceil(1.2) + fract(1.2) + min(1.0, 2.0) + distance(vec2(0.0), v_uv) + dot(v_nrm, v_nrm) + cross(v_nrm, ref).x;\n    o_color = vec4(col + vec3(extra * 0.0), 1.0) * u_tint;\n}\n"
+        let fs_c = assert_glsl_metal4("fs_410", fs_410, .Fragment)?
+        assert is_cube_sampler_json(fs_c.reflection.json, "u_env")
+        assert !is_cube_sampler_json(fs_c.reflection.json, "u_tex")
+
+        // 3. GLSL 120 attribute/varying/gl_FragColor/texture2D + #ifdef.
+        let vs_120 = "#version 120\nattribute vec2 a_pos;\nvarying vec2 v_uv;\nvoid main() {\n    v_uv = a_pos * 0.5 + vec2(0.5);\n    gl_Position = vec4(a_pos, 0.0, 1.0);\n}\n"
+        let fs_120 = "#version 120\n#define USE_TINT 1\nuniform sampler2D u_tex;\nvarying vec2 v_uv;\nvoid main() {\n    vec4 c = texture2D(u_tex, v_uv);\n#ifdef USE_TINT\n    c.rgb *= vec3(0.5, 1.0, 0.5);\n#endif\n    gl_FragColor = c;\n}\n"
+        let _ = assert_glsl_metal4("vs_120", vs_120, .Vertex)?
+        let _ = assert_glsl_metal4("fs_120", fs_120, .Fragment)?
+
+        // 4. GLSL 300 es with precision qualifiers.
+        let fs_es = "#version 300 es\nprecision mediump float;\nin vec2 v_uv;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(v_uv, 0.0, 1.0); }\n"
+        let _ = assert_glsl_metal4("fs_300es", fs_es, .Fragment)?
+
+        // 5. GLSL 430 core compute shader with SSBO, .length(), shared memory, barrier, built-ins.
+        let cs_430 = "#version 430 core\nlayout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;\nlayout(std430, binding = 0) buffer Data { float vals[]; };\nshared float s_tmp[4];\nvoid main() {\n    uint g = gl_GlobalInvocationID.x;\n    uint l = gl_LocalInvocationID.x;\n    uint w = gl_WorkGroupID.x;\n    uint li = gl_LocalInvocationIndex;\n    s_tmp[l] = (int(g) < vals.length()) ? vals[g] : 0.0;\n    barrier();\n    if (int(g) < vals.length()) {\n        vals[g] = s_tmp[l ^ 1u] + float(w + li * 0u);\n    }\n}\n"
+        let cs_c = assert_glsl_metal4("cs_430", cs_430, .Compute)?
+        assert cs_c.reflection.threadgroup_size() == .Some([4u32, 1u32, 1u32])
+
+        // 6. Reserved MSL keyword escaping + bitwise + ternary + inverse.
+        let fs_kw = "#version 330 core\nin vec2 half;\nout vec4 o;\nvoid main() {\n    mat2 m = mat2(2.0, 0.0, 0.0, 4.0);\n    mat2 im = inverse(m);\n    uint u = (1u << 2u) | (3u & 1u) ^ 1u;\n    vec2 r = im * half;\n    o = vec4(r, float(u) * 0.1, 1.0);\n}\n"
+        let _ = assert_glsl_metal4("fs_kw", fs_kw, .Fragment)?
+    }
+}
+
+test "live gpu glsl link draw_with_state blend depth stencil instancing and present_to_layer" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        let pool = ResourcePool.new(dev)
+        defer pool.close()
+
+        // State mapping & validation sanity.
+        assert std.mem.size_of<StencilFaceState>() <= 64u64
+        assert std.mem.size_of<PsoVariantKey>() <= 64u64
+        assert map_gl_color_mask([true, false, true, false]) == (port_metal4.COLOR_WRITE_RED | port_metal4.COLOR_WRITE_BLUE)
+        assert (try present_to_layer(0u64, [], 0u32, 0u32)) is .Err(.InvalidInput { .. })
+        assert (try present_to_layer(3u64, [], 1u32, 1u32)) is .Err(.InvalidInput { .. })
+
+        // Unattached CAMetalLayer -> configure succeeds, nextDrawable returns nil (or drawable) cleanly without crash.
+        let layer = port_metal4.MetalLayer.new()?
+        defer port_metal4.release(layer.handle())
+        let p_px = make_filled_bytes(16u64, 0x80u8)
+        let _ = pool.present_to_layer(layer.handle().bits(), p_px, 2u32, 2u32, 0)?
+
+        // Compile GLSL VS + FS supporting z uniform and gl_InstanceID X offset.
+        let vs_src = "#version 330 core\nlayout(location = 0) in vec2 a_pos;\nuniform float u_z;\nvoid main() {\n    float ox = float(gl_InstanceID) * 1.0;\n    gl_Position = vec4(a_pos.x + ox, a_pos.y, u_z, 1.0);\n}\n"
+        let fs_src = "#version 330 core\nuniform vec4 u_col;\nlayout(location = 0) out vec4 o_col;\nvoid main() { o_col = u_col; }\n"
+        let vs = compile_glsl(vs_src, .Vertex, false)?
+        let fs = compile_glsl(fs_src, .Fragment, false)?
+        let prog = Program.link_msl_with_pool(mut pool, [vs, fs])?
+        defer prog.close()
+
+        let w: u32 = 8u32
+        let h: u32 = 8u32
+        let px = make_filled_bytes(256u64, 0u8)
+        for i in 0u64..64u64 {
+            px[i * 4u64 + 2u64] = 200u8
+            px[i * 4u64 + 3u64] = 255u8
+        }
+        let depth = Vec.zeroed_u8(256u64)
+        for i in 0u64..64u64 {
+            let _ = port_bytes.write_f32_le(mut depth, i * 4u64, 1.0f32)?
+        }
+        let stencil = Vec.zeroed_u8(64u64)
+
+        let verts: [[f32; 4]; 6] = [
+            [-1.0f32, -1.0f32, 0.0f32, 1.0f32]
+            [ 0.0f32, -1.0f32, 0.0f32, 1.0f32]
+            [-1.0f32,  1.0f32, 0.0f32, 1.0f32]
+            [ 0.0f32, -1.0f32, 0.0f32, 1.0f32]
+            [ 0.0f32,  1.0f32, 0.0f32, 1.0f32]
+            [-1.0f32,  1.0f32, 0.0f32, 1.0f32]
+        ]
+        // Instanced draw (2 instances cover left half x in [-1,0] and right half x in [0,1]) with 50% alpha blend over (0,0,200,255) at z=0.0 (Metal 0.5).
+        let r1 = Resources.empty()
+        r1.set_uniform_f32("u_z", 0.0f32)
+        r1.set_uniform_vec4("u_col", [200.0f32 / 255.0f32, 0.0f32, 0.0f32, 0.5f32])
+        let st1 = DrawState.default_state()
+        st1.blend_enable = true
+        st1.blend_src_rgb = 0x0302u32 // GL_SRC_ALPHA
+        st1.blend_dst_rgb = 0x0303u32 // GL_ONE_MINUS_SRC_ALPHA
+        st1.blend_src_alpha = 1u32
+        st1.blend_dst_alpha = 0u32
+        st1.depth_test = true
+        st1.depth_write = true
+        st1.depth_func = 0x0201u32 // GL_LESS
+        st1.use_depth_stencil_attachments = true
+        st1.instance_count = 2u32
+        prog.draw_with_state(mut pool, base_draw(w, h, 6u32), st1, mut px, mut depth, mut stencil, verts, .None, r1)?
+
+        // Both pixel (1, 1) (instance 0) and (6, 6) (instance 1) should be blended (~100, 0, 100).
+        let p_left = (1u64 * 8u64 + 1u64) * 4u64
+        let p_right = (6u64 * 8u64 + 6u64) * 4u64
+        assert px[p_left] >= 98u8 && px[p_left] <= 102u8 && px[p_left + 2u64] >= 98u8 && px[p_left + 2u64] <= 102u8
+        assert px[p_right] >= 98u8 && px[p_right] <= 102u8 && px[p_right + 2u64] >= 98u8 && px[p_right + 2u64] <= 102u8
+
+        // Farther draw at z=0.8 (Metal 0.9 > 0.5) must be rejected by GL_LESS depth test.
+        let r2 = Resources.empty()
+        r2.set_uniform_f32("u_z", 0.8f32)
+        r2.set_uniform_vec4("u_col", [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+        let st2 = DrawState.default_state()
+        st2.depth_test = true
+        st2.depth_write = true
+        st2.depth_func = 0x0201u32
+        st2.use_depth_stencil_attachments = true
+        prog.draw_with_state(mut pool, base_draw(w, h, 6u32), st2, mut px, mut depth, mut stencil, verts, .None, r2)?
+        assert px[p_left + 1u64] == 0u8
+
+        // Nearer draw at z=-0.5 (Metal 0.25 < 0.5) with green-only color mask passes depth & updates green only on left half.
+        let r3 = Resources.empty()
+        r3.set_uniform_f32("u_z", -0.5f32)
+        r3.set_uniform_vec4("u_col", [1.0f32, 1.0f32, 0.0f32, 1.0f32])
+        let st3 = DrawState.default_state()
+        st3.depth_test = true
+        st3.depth_write = true
+        st3.depth_func = 0x0201u32
+        st3.color_mask = [false, true, false, false]
+        st3.stencil_test = true
+        st3.stencil_front = StencilFaceState { func: 0x0207u32, ref_val: 7u32, read_mask: 0xFFu32, write_mask: 0xFFu32, fail_op: 0x1E00u32, depth_fail_op: 0x1E00u32, pass_op: 0x1E01u32 }
+        st3.stencil_back = st3.stencil_front
+        st3.use_depth_stencil_attachments = true
+        prog.draw_with_state(mut pool, base_draw(w, h, 6u32), st3, mut px, mut depth, mut stencil, verts, .None, r3)?
+        assert px[p_left] >= 98u8 && px[p_left] <= 102u8 && px[p_left + 1u64] == 255u8
+        assert stencil[1u64 * 8u64 + 1u64] == 7u8
+        assert stencil[6u64 * 8u64 + 6u64] == 0u8
+
+        // Stencil-masked draw (GL_EQUAL ref=7) over both instances modifies ONLY left half!
+        let r4 = Resources.empty()
+        r4.set_uniform_f32("u_z", -0.9f32)
+        r4.set_uniform_vec4("u_col", [0.0f32, 0.0f32, 1.0f32, 1.0f32])
+        let st4 = DrawState.default_state()
+        st4.stencil_test = true
+        st4.stencil_front = StencilFaceState { func: 0x0202u32, ref_val: 7u32, read_mask: 0xFFu32, write_mask: 0u32, fail_op: 0x1E00u32, depth_fail_op: 0x1E00u32, pass_op: 0x1E00u32 }
+        st4.stencil_back = st4.stencil_front
+        st4.use_depth_stencil_attachments = true
+        st4.instance_count = 2u32
+        prog.draw_with_state(mut pool, base_draw(w, h, 6u32), st4, mut px, mut depth, mut stencil, verts, .None, r4)?
+        assert px[p_left] == 0u8 && px[p_left + 2u64] == 255u8
+        assert px[p_right] >= 98u8 && px[p_right] <= 102u8
     }
 }

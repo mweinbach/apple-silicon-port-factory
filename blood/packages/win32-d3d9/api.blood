@@ -310,7 +310,7 @@ pub fn d3d9_check_device_type(
         return D3DERR_NOTAVAILABLE
     }
     if !is_adapter_format(adapter_fmt) { return D3DERR_NOTAVAILABLE }
-    if bb_fmt == D3DFMT_A8R8G8B8 || bb_fmt == D3DFMT_X8R8G8B8 {
+    if is_color_rt_format(bb_fmt) {
         if windowed == 0 && bb_fmt != adapter_fmt && !(adapter_fmt == D3DFMT_X8R8G8B8 && bb_fmt == D3DFMT_A8R8G8B8) {
             return D3DERR_NOTAVAILABLE
         }
@@ -333,7 +333,9 @@ pub fn d3d9_check_device_format(
     if dev_type != D3DDEVTYPE_HAL && dev_type != D3DDEVTYPE_REF { return D3DERR_NOTAVAILABLE }
     if !is_adapter_format(adapter_fmt) { return D3DERR_NOTAVAILABLE }
     if (usage & D3DUSAGE_RENDERTARGET) != 0 {
-        if (rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_TEXTURE) && (check_fmt == D3DFMT_A8R8G8B8 || check_fmt == D3DFMT_X8R8G8B8) {
+        if (rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_TEXTURE || rtype == D3DRTYPE_CUBETEXTURE)
+            && is_color_rt_format(check_fmt)
+        {
             return D3D_OK
         }
         return D3DERR_NOTAVAILABLE
@@ -342,15 +344,10 @@ pub fn d3d9_check_device_format(
         if rtype == D3DRTYPE_SURFACE && is_depth_format(check_fmt) { return D3D_OK }
         return D3DERR_NOTAVAILABLE
     }
-    if rtype == D3DRTYPE_TEXTURE || rtype == D3DRTYPE_SURFACE {
+    if rtype == D3DRTYPE_TEXTURE || rtype == D3DRTYPE_SURFACE || rtype == D3DRTYPE_CUBETEXTURE || rtype == D3DRTYPE_VOLUMETEXTURE || rtype == D3DRTYPE_VOLUME {
         if (usage & D3DUSAGE_QUERY_SRGBWRITE) != 0 { return D3DERR_NOTAVAILABLE }
         if (usage & D3DUSAGE_AUTOGENMIPMAP) != 0 { return D3DERR_NOTAVAILABLE }
-        if check_fmt == D3DFMT_A8R8G8B8
-            || check_fmt == D3DFMT_X8R8G8B8
-            || check_fmt == D3DFMT_A8B8G8R8
-            || check_fmt == D3DFMT_X8B8G8R8
-            || check_fmt == D3DFMT_L8
-        {
+        if is_color_rt_format(check_fmt) || check_fmt == D3DFMT_L8 {
             return D3D_OK
         }
         return D3DERR_NOTAVAILABLE
@@ -388,7 +385,7 @@ pub fn d3d9_check_depth_stencil_match(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if resolve_d3d9(st, this_va).is_none() || adapter != 0 { return D3DERR_INVALIDCALL }
     if dev_type != D3DDEVTYPE_HAL && dev_type != D3DDEVTYPE_REF { return D3DERR_NOTAVAILABLE }
-    if is_adapter_format(adapter_fmt) && (rt_fmt == D3DFMT_A8R8G8B8 || rt_fmt == D3DFMT_X8R8G8B8) && is_depth_format(ds_fmt) {
+    if is_adapter_format(adapter_fmt) && is_color_rt_format(rt_fmt) && is_depth_format(ds_fmt) {
         return D3D_OK
     }
     D3DERR_NOTAVAILABLE
@@ -505,6 +502,22 @@ pub fn d3d9_create_device_common(
         ps_const_f: make_zero_f4_bank()
         ps_const_i: make_zero_i4_bank()
         ps_const_b: make_zero_b_bank()
+        swap_chains: []
+        cursor_visible: false
+        dialog_box_mode: false
+        software_vp: (behavior_flags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) != 0
+        npatch_mode_bits: 0
+        transforms: Map.new()
+        material: D3dMaterial9 {}
+        lights: Map.new()
+        light_enables: Map.new()
+        clip_planes: default_clip_planes()
+        clip_status: D3dClipStatus9 {}
+        tss: Map.new()
+        palettes: Map.new()
+        current_palette: 0
+        gamma_ramp: default_gamma_ramp_vec()
+        recording_sb: .None
     }
     let _ = com_add_ref(mut st, this_va)
     let .Some((dev_h, dev_va)) = com_alloc_object(mut st, .Device9(move dev_data)) else {
@@ -570,14 +583,41 @@ pub fn d3d9_create_device_common(
         0u64
     }
 
-    // Device holds one ref on implicit back_buffer_va and one ref on bound render_targets[0].
+    // Device holds one ref on implicit back_buffer_va, one ref on bound render_targets[0],
+    // and one ref on implicit swap_chains[0] (which holds its own ref on back_buffer_va).
+    let sc0_data = SwapChainData {
+        device_handle: dev_h
+        is_ex: is_ex
+        is_implicit: true
+        pp: pp
+        back_buffer_va: bb_va
+        present_count: 0
+        last_present_accepted: false
+    }
+    let sc0_va: u64 = match com_alloc_object(mut st, .SwapChain9(move sc0_data)) {
+        .Some((_, va)) => {
+            let _ = com_add_ref(mut st, bb_va)
+            va
+        }
+        .None => {
+            let _ = com_release(mut st, bb_va)
+            if ds_va != 0 { let _ = com_release(mut st, ds_va) }
+            let _ = com_release(mut st, dev_va)
+            return E_OUTOFMEMORY
+        }
+    }
     let _ = com_add_ref(mut st, bb_va)
     if ds_va != 0 {
         let _ = com_add_ref(mut st, ds_va)
     }
     let .Some(entry) = com_take_entry(mut st, dev_h) else {
+        let _ = com_release(mut st, sc0_va)
         let _ = com_release(mut st, bb_va)
-        if ds_va != 0 { let _ = com_release(mut st, ds_va) }
+        let _ = com_release(mut st, bb_va)
+        if ds_va != 0 {
+            let _ = com_release(mut st, ds_va)
+            let _ = com_release(mut st, ds_va)
+        }
         let _ = com_release(mut st, dev_va)
         return D3DERR_DRIVERINTERNALERROR
     }
@@ -587,6 +627,7 @@ pub fn d3d9_create_device_common(
             d.render_targets[0] = bb_va
             d.auto_depth_stencil_va = ds_va
             d.depth_stencil_va = ds_va
+            d.swap_chains.push(sc0_va)
             ComPayload.Device9(move d)
         }
         other => move other
@@ -692,13 +733,14 @@ pub fn dev_get_device_caps(st: D3d9State, this_va: u64, p_caps: u64) -> u32 need
 }
 
 pub fn dev_get_display_mode(st: D3d9State, this_va: u64, swapchain: u32, p_mode: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if resolve_device(st, this_va).is_none() || swapchain != 0 || p_mode == 0 { return D3DERR_INVALIDCALL }
+    let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
+    if resolve_dev_swapchain_va(st, dev_h, swapchain).is_none() || p_mode == 0 { return D3DERR_INVALIDCALL }
     if primary_display_mode().write_guest(p_mode) { D3D_OK } else { D3DERR_INVALIDCALL }
 }
 
 pub fn dev_get_display_mode_ex(st: D3d9State, this_va: u64, swapchain: u32, p_mode: u64, p_rot: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
-    if st.handle_kind(h) != .Some(.Device9Ex) || swapchain != 0 || p_mode == 0 { return D3DERR_INVALIDCALL }
+    if st.handle_kind(h) != .Some(.Device9Ex) || resolve_dev_swapchain_va(st, h, swapchain).is_none() || p_mode == 0 { return D3DERR_INVALIDCALL }
     let m = primary_display_mode()
     let ex = D3dDisplayModeEx { size: 24, width: m.width, height: m.height, refresh_rate: m.refresh_rate, format: m.format, scanline_ordering: D3DSCANLINEORDERING_PROGRESSIVE }
     if !ex.write_guest(p_mode) { return D3DERR_INVALIDCALL }
@@ -798,12 +840,41 @@ pub fn dev_reset(mut st: D3d9State, this_va: u64, p_pp: u64) -> u32 needs { sm13
             d.scissor = D3dRect { left: 0, top: 0, right: pp.back_buffer_width.cast_signed(), bottom: pp.back_buffer_height.cast_signed() }
             d.render_states = Map.new()
             d.sampler_states = Map.new()
+            d.tss = Map.new()
+            d.transforms = Map.new()
+            d.material = D3dMaterial9 {}
+            d.lights = Map.new()
+            d.light_enables = Map.new()
+            d.clip_planes = default_clip_planes()
+            d.npatch_mode_bits = 0
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                state_block_push_refs(sb, mut to_release)
+            }
             ComPayload.Device9(move d)
         }
         other => move other
     }
     entry.payload = move updated
     com_put_entry(mut st, dev_h, move entry)
+    // Refresh implicit swap chain 0's back buffer and present parameters.
+    if resolve_dev_swapchain_va(st, dev_h, 0) is .Some(sc0_va) {
+        if resolve_swapchain(st, sc0_va) is .Some(sc0_h) {
+            let _ = com_add_ref(mut st, new_bb)
+            if com_take_entry(mut st, sc0_h) is .Some(sc_e) {
+                let sc_upd = match move sc_e.payload {
+                    .SwapChain9(sc) => {
+                        push_if_nonzero(mut to_release, sc.back_buffer_va)
+                        sc.back_buffer_va = new_bb
+                        sc.pp = pp
+                        ComPayload.SwapChain9(move sc)
+                    }
+                    other => move other
+                }
+                sc_e.payload = move sc_upd
+                com_put_entry(mut st, sc0_h, move sc_e)
+            }
+        }
+    }
     com_drain_release_queue(mut st, mut to_release)
     let _ = pp.write_guest(p_pp)
     D3D_OK
@@ -823,42 +894,41 @@ pub fn dev_present(
         .None => return D3DERR_INVALIDCALL
     }
     if in_scene { return D3DERR_INVALIDCALL }
-    let .Some(bb_h) = resolve_kind(st, bb_va, .Surface9) else { return D3DERR_INVALIDCALL }
-    let (w, h, fmt, ptr, byte_len, locked): (u32, u32, u32, u64, u64, bool) = match st.slots[bb_h.index().to_u64()].entry {
-        .Some(e) => match e.payload {
-            .Surface9(s) => (s.desc.width, s.desc.height, s.desc.format, s.guest_ptr, s.byte_len, s.locked)
-            _ => return D3DERR_INVALIDCALL
-        }
-        .None => return D3DERR_INVALIDCALL
-    }
-    if locked { return D3DERR_INVALIDCALL }
-    let pixels = Vec.zeroed_u8(byte_len)
-    if byte_len > 0 && (try port_guest_mem.read_into(ptr, mut pixels.view_of_mut())).is_err() {
-        return D3DERR_DRIVERINTERNALERROR
-    }
-    if fmt == D3DFMT_A8B8G8R8 || fmt == D3DFMT_X8B8G8R8 {
-        let px_count = byte_len / 4
-        for i in 0u64..px_count {
-            let off = i * 4
-            let r = pixels[off]
-            pixels[off] = pixels[off + 2]
-            pixels[off + 2] = r
-            if fmt == D3DFMT_X8B8G8R8 { pixels[off + 3] = 0xFFu8 }
-        }
-    }
     let hwnd = if hwnd_override != 0 { hwnd_override } else { default_hwnd }
-    let accepted = D3d9PresentHook.present(hwnd, pixels.view_of(), w, h)
-    let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3D_OK }
-    let updated = match move entry.payload {
-        .Device9(d) => {
-            d.present_count += 1
-            d.last_present_accepted = accepted
-            ComPayload.Device9(move d)
-        }
-        other => move other
+    let accepted = match present_surface_va(st, bb_va, hwnd) {
+        .Ok(v) => v
+        .Err(hr) => return hr
     }
-    entry.payload = move updated
-    com_put_entry(mut st, dev_h, move entry)
+    let sc0_va: u64 = 0
+    if com_take_entry(mut st, dev_h) is .Some(entry) {
+        let updated = match move entry.payload {
+            .Device9(d) => {
+                d.present_count += 1
+                d.last_present_accepted = accepted
+                if !d.swap_chains.is_empty() { sc0_va = d.swap_chains[0] }
+                ComPayload.Device9(move d)
+            }
+            other => move other
+        }
+        entry.payload = move updated
+        com_put_entry(mut st, dev_h, move entry)
+    }
+    if sc0_va != 0 {
+        if resolve_swapchain(st, sc0_va) is .Some(sc_h) {
+            if com_take_entry(mut st, sc_h) is .Some(se) {
+                let su = match move se.payload {
+                    .SwapChain9(sc) => {
+                        sc.present_count += 1
+                        sc.last_present_accepted = accepted
+                        ComPayload.SwapChain9(move sc)
+                    }
+                    other => move other
+                }
+                se.payload = move su
+                com_put_entry(mut st, sc_h, move se)
+            }
+        }
+    }
     D3D_OK
 }
 
@@ -872,20 +942,8 @@ pub fn dev_get_back_buffer(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if pp_surf == 0 || !write_guest_u64(pp_surf, 0) { return D3DERR_INVALIDCALL }
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
-    if swapchain != 0 || bb_idx != 0 || bb_type != D3DBACKBUFFER_TYPE_MONO {
-        return D3DERR_INVALIDCALL
-    }
-    let bb_va: u64 = match st.slots[dev_h.index().to_u64()].entry {
-        .Some(e) => match e.payload {
-            .Device9(d) => d.back_buffer_va
-            _ => 0
-        }
-        .None => 0
-    }
-    if bb_va == 0 { return D3DERR_INVALIDCALL }
-    let _ = com_add_ref(mut st, bb_va)
-    let _ = write_guest_u64(pp_surf, bb_va)
-    D3D_OK
+    let .Some(sc_va) = resolve_dev_swapchain_va(st, dev_h, swapchain) else { return D3DERR_INVALIDCALL }
+    sc_get_back_buffer(mut st, sc_va, bb_idx, bb_type, pp_surf)
 }
 
 pub fn dev_create_texture(
@@ -1396,9 +1454,9 @@ pub fn dev_clear(
         if !guest_range_ok(rects_va, total) { return D3DERR_INVALIDCALL }
     }
 
-    let (rt_va, ds_va, vp, scissor, scissor_en): (u64, u64, D3dViewport9, D3dRect, bool) = match st.slots[dev_h.index().to_u64()].entry {
+    let (rts, ds_va, vp, scissor, scissor_en): ([u64; 4], u64, D3dViewport9, D3dRect, bool) = match st.slots[dev_h.index().to_u64()].entry {
         .Some(e) => match e.payload {
-            .Device9(d) => (d.render_targets[0], d.depth_stencil_va, d.viewport, d.scissor, get_rs(d, D3DRS_SCISSORTESTENABLE) != 0)
+            .Device9(d) => (d.render_targets, d.depth_stencil_va, d.viewport, d.scissor, get_rs(d, D3DRS_SCISSORTESTENABLE) != 0)
             _ => return D3DERR_INVALIDCALL
         }
         .None => return D3DERR_INVALIDCALL
@@ -1473,39 +1531,45 @@ pub fn dev_clear(
     }
 
     if want_color {
-        let .Some(rt_h) = resolve_kind(st, rt_va, .Surface9) else { return D3DERR_INVALIDCALL }
-        let (rt_desc, rt_locked, rt_ptr, rt_pitch): (D3dSurfaceDesc, bool, u64, u32) = match st.slots[rt_h.index().to_u64()].entry {
-            .Some(e) => match e.payload {
-                .Surface9(s) => (s.desc, s.locked, s.guest_ptr, s.row_pitch)
-                _ => return D3DERR_INVALIDCALL
+        for rti in 0u64..D3D_MAX_SIMULTANEOUS_RENDERTARGETS {
+            let rt_va = rts[rti]
+            if rt_va == 0 {
+                if rti == 0 { return D3DERR_INVALIDCALL }
+                continue
             }
-            .None => return D3DERR_INVALIDCALL
-        }
-        if rt_locked || !is_color_rt_format(rt_desc.format) { return D3DERR_INVALIDCALL }
-        let vp_r = vp.x.to_u64() + vp.width.to_u64()
-        let vp_b = vp.y.to_u64() + vp.height.to_u64()
-        if vp.width == 0 || vp.height == 0 || vp_r > rt_desc.width.to_u64() || vp_b > rt_desc.height.to_u64() {
-            return D3DERR_INVALIDCALL
-        }
-        let vp_rect = D3dRect { left: vp.x.cast_signed(), top: vp.y.cast_signed(), right: vp_r.to_u32().cast_signed(), bottom: vp_b.to_u32().cast_signed() }
-        let clip_opt: Option<D3dRect> = if scissor_en {
-            if scissor.left < 0 || scissor.top < 0 || scissor.left > scissor.right || scissor.top > scissor.bottom
-                || scissor.right.cast_unsigned() > rt_desc.width || scissor.bottom.cast_unsigned() > rt_desc.height
-            {
+            let .Some(rt_h) = resolve_kind(st, rt_va, .Surface9) else { return D3DERR_INVALIDCALL }
+            let (rt_desc, rt_locked, rt_ptr, rt_pitch, rt_blk): (D3dSurfaceDesc, bool, u64, u32, u32) = match st.slots[rt_h.index().to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .Surface9(s) => (s.desc, s.locked, s.guest_ptr, s.row_pitch, s.block_bytes)
+                    _ => return D3DERR_INVALIDCALL
+                }
+                .None => return D3DERR_INVALIDCALL
+            }
+            if rt_locked || !is_color_rt_format(rt_desc.format) { return D3DERR_INVALIDCALL }
+            let vp_r = vp.x.to_u64() + vp.width.to_u64()
+            let vp_b = vp.y.to_u64() + vp.height.to_u64()
+            if vp.width == 0 || vp.height == 0 || vp_r > rt_desc.width.to_u64() || vp_b > rt_desc.height.to_u64() {
                 return D3DERR_INVALIDCALL
             }
-            D3dRect.intersect(vp_rect, scissor)
-        } else {
-            .Some(vp_rect)
-        }
-        let px = pack_clear_pixel(rt_desc.format, color)
-        if clip_opt is .Some(clip) {
-            if count == 0 {
-                fill_rect_rgba32(rt_ptr, rt_pitch, clip, px)
+            let vp_rect = D3dRect { left: vp.x.cast_signed(), top: vp.y.cast_signed(), right: vp_r.to_u32().cast_signed(), bottom: vp_b.to_u32().cast_signed() }
+            let clip_opt: Option<D3dRect> = if scissor_en {
+                if scissor.left < 0 || scissor.top < 0 || scissor.left > scissor.right || scissor.top > scissor.bottom
+                    || scissor.right.cast_unsigned() > rt_desc.width || scissor.bottom.cast_unsigned() > rt_desc.height
+                {
+                    return D3DERR_INVALIDCALL
+                }
+                D3dRect.intersect(vp_rect, scissor)
             } else {
-                for i in 0u64..rects.len() {
-                    if D3dRect.intersect(clip, rects[i]) is .Some(area) {
-                        fill_rect_rgba32(rt_ptr, rt_pitch, area, px)
+                .Some(vp_rect)
+            }
+            if clip_opt is .Some(clip) {
+                if count == 0 {
+                    let _ = fill_surface_rect_color(rt_ptr, rt_pitch, rt_blk, rt_desc.format, clip, color)
+                } else {
+                    for i in 0u64..rects.len() {
+                        if D3dRect.intersect(clip, rects[i]) is .Some(area) {
+                            let _ = fill_surface_rect_color(rt_ptr, rt_pitch, rt_blk, rt_desc.format, area, color)
+                        }
                     }
                 }
             }
@@ -1521,7 +1585,12 @@ pub fn dev_set_viewport(mut st: D3d9State, this_va: u64, p_vp: u64) -> u32 needs
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.viewport = vp
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.viewport = .Some(vp)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.viewport = vp
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1550,7 +1619,12 @@ pub fn dev_set_scissor_rect(mut st: D3d9State, this_va: u64, p_rect: u64) -> u32
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.scissor = r
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.scissor = .Some(r)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.scissor = r
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1577,7 +1651,12 @@ pub fn dev_set_render_state(mut st: D3d9State, this_va: u64, state: u32, value: 
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.render_states.insert(state, value)
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.render_states.insert(state, value)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.render_states.insert(state, value)
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1606,7 +1685,12 @@ pub fn dev_set_sampler_state(mut st: D3d9State, this_va: u64, sampler: u32, styp
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.sampler_states.insert(sampler_state_key(sampler, stype), value)
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.sampler_states.insert(sampler_state_key(sampler, stype), value)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.sampler_states.insert(sampler_state_key(sampler, stype), value)
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1635,10 +1719,12 @@ pub fn dev_set_texture(mut st: D3d9State, this_va: u64, stage: u32, tex_va: u64)
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(slot) = texture_slot_index(stage) else { return D3DERR_INVALIDCALL }
     if tex_va != 0 {
-        let .Some(tex_h) = resolve_kind(st, tex_va, .Texture9) else { return D3DERR_INVALIDCALL }
+        let .Some(tex_h) = resolve_base_texture(st, tex_va) else { return D3DERR_INVALIDCALL }
         let owner_ok = match st.slots[tex_h.index().to_u64()].entry {
             .Some(e) => match e.payload {
                 .Texture9(t) => t.device_handle == dev_h
+                .CubeTexture9(t) => t.device_handle == dev_h
+                .VolumeTexture9(t) => t.device_handle == dev_h
                 _ => false
             }
             .None => false
@@ -1653,8 +1739,14 @@ pub fn dev_set_texture(mut st: D3d9State, this_va: u64, stage: u32, tex_va: u64)
     let old_va: u64 = 0
     let updated = match move entry.payload {
         .Device9(d) => {
-            old_va = d.textures[slot]
-            d.textures[slot] = tex_va
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                if sb.textures.lookup(slot.to_u32()) is .Some(prev) { old_va = prev }
+                sb.textures.insert(slot.to_u32(), tex_va)
+                d.recording_sb = .Some(move sb)
+            } else {
+                old_va = d.textures[slot]
+                d.textures[slot] = tex_va
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1838,9 +1930,16 @@ pub fn dev_set_vertex_declaration(mut st: D3d9State, this_va: u64, decl_va: u64)
     let old_va: u64 = 0
     let updated = match move entry.payload {
         .Device9(d) => {
-            old_va = d.vertex_decl_va
-            d.vertex_decl_va = decl_va
-            d.use_fvf = false
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                if sb.vertex_decl_va is .Some(prev) { old_va = prev }
+                sb.vertex_decl_va = .Some(decl_va)
+                sb.use_fvf = .Some(false)
+                d.recording_sb = .Some(move sb)
+            } else {
+                old_va = d.vertex_decl_va
+                d.vertex_decl_va = decl_va
+                d.use_fvf = false
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -1871,8 +1970,14 @@ pub fn dev_set_fvf(mut st: D3d9State, this_va: u64, fvf: u32) -> u32 needs { por
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.fvf = fvf
-            d.use_fvf = fvf != 0
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.fvf = .Some(fvf)
+                sb.use_fvf = .Some(fvf != 0)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.fvf = fvf
+                d.use_fvf = fvf != 0
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -2050,7 +2155,16 @@ pub fn dev_set_shader(mut st: D3d9State, this_va: u64, is_pixel: bool, sh_va: u6
     let old_va: u64 = 0
     let updated = match move entry.payload {
         .Device9(d) => {
-            if is_pixel {
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                if is_pixel {
+                    if sb.ps_va is .Some(prev) { old_va = prev }
+                    sb.ps_va = .Some(sh_va)
+                } else {
+                    if sb.vs_va is .Some(prev) { old_va = prev }
+                    sb.vs_va = .Some(sh_va)
+                }
+                d.recording_sb = .Some(move sb)
+            } else if is_pixel {
                 old_va = d.ps_va
                 d.ps_va = sh_va
             } else {
@@ -2092,15 +2206,29 @@ pub fn dev_set_const_f(mut st: D3d9State, this_va: u64, is_pixel: bool, start: u
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            for i in 0u64..c {
-                let base = data_va + i * 16
-                let v: [f32; 4] = [
-                    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 0)),
-                    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 4)),
-                    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 8)),
-                    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 12)),
-                ]
-                if is_pixel { d.ps_const_f[s + i] = v } else { d.vs_const_f[s + i] = v }
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                for i in 0u64..c {
+                    let base = data_va + i * 16
+                    let v: [f32; 4] = [
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 0)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 4)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 8)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 12)),
+                    ]
+                    if is_pixel { sb.ps_const_f.insert((s + i).to_u32(), v) } else { sb.vs_const_f.insert((s + i).to_u32(), v) }
+                }
+                d.recording_sb = .Some(move sb)
+            } else {
+                for i in 0u64..c {
+                    let base = data_va + i * 16
+                    let v: [f32; 4] = [
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 0)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 4)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 8)),
+                        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 12)),
+                    ]
+                    if is_pixel { d.ps_const_f[s + i] = v } else { d.vs_const_f[s + i] = v }
+                }
             }
             ComPayload.Device9(move d)
         }
@@ -2147,15 +2275,29 @@ pub fn dev_set_const_i(mut st: D3d9State, this_va: u64, is_pixel: bool, start: u
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            for i in 0u64..c {
-                let base = data_va + i * 16
-                let v: [i32; 4] = [
-                    port_guest_mem.GuestMemSys.rd_u32(base + 0).cast_signed(),
-                    port_guest_mem.GuestMemSys.rd_u32(base + 4).cast_signed(),
-                    port_guest_mem.GuestMemSys.rd_u32(base + 8).cast_signed(),
-                    port_guest_mem.GuestMemSys.rd_u32(base + 12).cast_signed(),
-                ]
-                if is_pixel { d.ps_const_i[s + i] = v } else { d.vs_const_i[s + i] = v }
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                for i in 0u64..c {
+                    let base = data_va + i * 16
+                    let v: [i32; 4] = [
+                        port_guest_mem.GuestMemSys.rd_u32(base + 0).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 4).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 8).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 12).cast_signed(),
+                    ]
+                    if is_pixel { sb.ps_const_i.insert((s + i).to_u32(), v) } else { sb.vs_const_i.insert((s + i).to_u32(), v) }
+                }
+                d.recording_sb = .Some(move sb)
+            } else {
+                for i in 0u64..c {
+                    let base = data_va + i * 16
+                    let v: [i32; 4] = [
+                        port_guest_mem.GuestMemSys.rd_u32(base + 0).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 4).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 8).cast_signed(),
+                        port_guest_mem.GuestMemSys.rd_u32(base + 12).cast_signed(),
+                    ]
+                    if is_pixel { d.ps_const_i[s + i] = v } else { d.vs_const_i[s + i] = v }
+                }
             }
             ComPayload.Device9(move d)
         }
@@ -2202,10 +2344,19 @@ pub fn dev_set_const_b(mut st: D3d9State, this_va: u64, is_pixel: bool, start: u
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            for i in 0u64..c {
-                let raw = port_guest_mem.GuestMemSys.rd_u32(data_va + i * 4)
-                let v: i32 = if raw != 0 { 1 } else { 0 }
-                if is_pixel { d.ps_const_b[s + i] = v } else { d.vs_const_b[s + i] = v }
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                for i in 0u64..c {
+                    let raw = port_guest_mem.GuestMemSys.rd_u32(data_va + i * 4)
+                    let v: i32 = if raw != 0 { 1 } else { 0 }
+                    if is_pixel { sb.ps_const_b.insert((s + i).to_u32(), v) } else { sb.vs_const_b.insert((s + i).to_u32(), v) }
+                }
+                d.recording_sb = .Some(move sb)
+            } else {
+                for i in 0u64..c {
+                    let raw = port_guest_mem.GuestMemSys.rd_u32(data_va + i * 4)
+                    let v: i32 = if raw != 0 { 1 } else { 0 }
+                    if is_pixel { d.ps_const_b[s + i] = v } else { d.vs_const_b[s + i] = v }
+                }
             }
             ComPayload.Device9(move d)
         }
@@ -2261,10 +2412,21 @@ pub fn dev_set_stream_source(mut st: D3d9State, this_va: u64, stream_num: u32, v
     let old_va: u64 = 0
     let updated = match move entry.payload {
         .Device9(d) => {
-            old_va = d.streams[idx].vb_va
-            d.streams[idx].vb_va = vb_va
-            d.streams[idx].offset_bytes = if vb_va != 0 { offset } else { 0 }
-            d.streams[idx].stride = if vb_va != 0 { stride } else { 0 }
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                if sb.streams.lookup(stream_num) is .Some(prev) { old_va = prev.vb_va }
+                sb.streams.insert(stream_num, StreamBinding {
+                    vb_va: vb_va
+                    offset_bytes: if vb_va != 0 { offset } else { 0 }
+                    stride: if vb_va != 0 { stride } else { 0 }
+                    freq: d.streams[idx].freq
+                })
+                d.recording_sb = .Some(move sb)
+            } else {
+                old_va = d.streams[idx].vb_va
+                d.streams[idx].vb_va = vb_va
+                d.streams[idx].offset_bytes = if vb_va != 0 { offset } else { 0 }
+                d.streams[idx].stride = if vb_va != 0 { stride } else { 0 }
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -2301,7 +2463,12 @@ pub fn dev_set_stream_source_freq(mut st: D3d9State, this_va: u64, stream_num: u
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Device9(d) => {
-            d.streams[idx].freq = setting
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                sb.stream_freqs.insert(stream_num, setting)
+                d.recording_sb = .Some(move sb)
+            } else {
+                d.streams[idx].freq = setting
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -2347,8 +2514,14 @@ pub fn dev_set_indices(mut st: D3d9State, this_va: u64, ib_va: u64) -> u32 needs
     let old_va: u64 = 0
     let updated = match move entry.payload {
         .Device9(d) => {
-            old_va = d.indices_va
-            d.indices_va = ib_va
+            if std.mem.replace(mut d.recording_sb, .None) is .Some(sb) {
+                if sb.indices_va is .Some(prev) { old_va = prev }
+                sb.indices_va = .Some(ib_va)
+                d.recording_sb = .Some(move sb)
+            } else {
+                old_va = d.indices_va
+                d.indices_va = ib_va
+            }
             ComPayload.Device9(move d)
         }
         other => move other
@@ -2387,9 +2560,10 @@ priv enum DrawSource {
 }
 
 priv fn fvf_to_elements(fvf: u32) -> Option<Vec<D3dVertexElement9>> {
-    let pos_type: u8 = match fvf & D3DFVF_POSITION_MASK {
-        0x0002 => D3DDECLTYPE_FLOAT3
-        0x4002 => D3DDECLTYPE_FLOAT4
+    let (pos_type, pos_usage): (u8, u8) = match fvf & D3DFVF_POSITION_MASK {
+        0x0002 => (D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION)
+        0x0004 => (D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_POSITIONT)
+        0x4002 => (D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_POSITION)
         _ => return .None
     }
     let tex_count = (fvf >> 8) & 0xF
@@ -2397,7 +2571,7 @@ priv fn fvf_to_elements(fvf: u32) -> Option<Vec<D3dVertexElement9>> {
     if (fvf.to_u64() >> (16u64 + 2u64 * tex_count.to_u64())) != 0 { return .None }
     let out: Vec<D3dVertexElement9> = []
     let off: u16 = 0
-    out.push(D3dVertexElement9 { stream: 0, offset: off, elem_type: pos_type, method: 0, usage: D3DDECLUSAGE_POSITION, usage_index: 0 })
+    out.push(D3dVertexElement9 { stream: 0, offset: off, elem_type: pos_type, method: 0, usage: pos_usage, usage_index: 0 })
     off += if pos_type == D3DDECLTYPE_FLOAT3 { 12u16 } else { 16u16 }
     if (fvf & D3DFVF_NORMAL) != 0 {
         out.push(D3dVertexElement9 { stream: 0, offset: off, elem_type: D3DDECLTYPE_FLOAT3, method: 0, usage: D3DDECLUSAGE_NORMAL, usage_index: 0 })
@@ -2514,12 +2688,19 @@ priv fn build_raster(dev: DeviceData) -> Result<sm13_metal.Raster, u32> {
     })
 }
 
+priv fn is_bound_rt(rts: [BoundRtInfo], va: u64) -> bool {
+    for i in 0u64..rts.len() {
+        if rts[i].va == va { return true }
+    }
+    false
+}
+
 priv fn collect_stage_textures(
     st: D3d9State,
     dev_h: ComHandle,
     dev: DeviceData,
     trans: native_sm13.Translation,
-    rt0_va: u64,
+    rts: [BoundRtInfo],
 ) -> Result<Vec<sm13_metal.Texture>, u32> needs { port_guest_mem.GuestMemSys } {
     let out: Vec<sm13_metal.Texture> = Vec.with_capacity(trans.bindings.samplers.len())
     let is_vs = trans.version.stage == .Vertex
@@ -2556,7 +2737,7 @@ priv fn collect_stage_textures(
         let fmt0: u32 = 0
         for li in 0u64..take_levels {
             let sva = level_vas[li]
-            if sva == rt0_va { return .Err(D3DERR_INVALIDCALL) }
+            if is_bound_rt(rts, sva) { return .Err(D3DERR_INVALIDCALL) }
             let .Some(sh) = resolve_kind(st, sva, .Surface9) else { return .Err(D3DERR_INVALIDCALL) }
             let (sdesc, locked, ptr, len): (D3dSurfaceDesc, bool, u64, u64) = match st.slots[sh.index().to_u64()].entry {
                 .Some(e) => match e.payload {
@@ -2645,6 +2826,7 @@ priv fn build_geometry(
     prim_count: u32,
     src: DrawSource,
     attrs: [sm13_metal.Attribute],
+    inst: sm13_metal.InstanceSpec,
 ) -> Result<sm13_metal.Geometry, u32> needs { port_guest_mem.GuestMemSys } {
     if prim_count == 0 || prim_count.to_u64() > MAX_RESOURCE_BYTES / 12 {
         return .Err(D3DERR_INVALIDCALL)
@@ -2766,7 +2948,7 @@ priv fn build_geometry(
             }
             _ => {
                 let sb = dev.streams[si]
-                if sb.freq != 1 { return .Err(D3DERR_NOTAVAILABLE) }
+                let per_inst = si < 16u64 && inst.per_instance[si]
                 if sb.stride < width || sb.stride > 2048 || (sb.stride % 4) != 0 {
                     return .Err(D3DERR_INVALIDCALL)
                 }
@@ -2779,8 +2961,16 @@ priv fn build_geometry(
                     .None => return .Err(D3DERR_INVALIDCALL)
                 }
                 if owner != dev_h || is_idx || locked { return .Err(D3DERR_INVALIDCALL) }
-                let off = sb.offset_bytes.to_u64() + first.to_u64() * sb.stride.to_u64()
-                let len = (vcount.to_u64() - 1) * sb.stride.to_u64() + width.to_u64()
+                let (off, len): (u64, u64) = if per_inst {
+                    let rate = std.num.max(inst.step_rate[si], 1u32).to_u64()
+                    let last_inst = (std.num.max(inst.count, 1u32) - 1u32).to_u64() / rate
+                    (sb.offset_bytes.to_u64(), last_inst * sb.stride.to_u64() + width.to_u64())
+                } else {
+                    (
+                        sb.offset_bytes.to_u64() + first.to_u64() * sb.stride.to_u64(),
+                        (vcount.to_u64() - 1) * sb.stride.to_u64() + width.to_u64(),
+                    )
+                }
                 if off + len > blen { return .Err(D3DERR_INVALIDCALL) }
                 match read_guest_copy(ptr, off, len) {
                     .Ok(b) => (sb.stride, move b)
@@ -2828,6 +3018,233 @@ priv fn execute_draw_with_entries(
     }
 }
 
+priv fn execute_draw_ext_with_entries(
+    ctx: sm13_metal.Context,
+    vs_entry: ComEntry,
+    ps_entry: ComEntry,
+    vs_stage: sm13_metal.Stage,
+    ps_stage: sm13_metal.Stage,
+    geom: sm13_metal.Geometry,
+    raster: sm13_metal.Raster,
+    ext: sm13_metal.DrawExt,
+    initial_pixels: [Vec<u8>],
+) -> Result<Vec<Vec<u8>>, u32> needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    match vs_entry.payload {
+        .Shader9(vsd) => match vsd.compiled {
+            .Some(vs_sh) => match ps_entry.payload {
+                .Shader9(psd) => match psd.compiled {
+                    .Some(ps_sh) => match (try ctx.draw_ext(vs_sh, vs_stage, ps_sh, ps_stage, geom, raster, ext, initial_pixels)) {
+                        .Ok(out) => .Ok(move out)
+                        .Err(e) => .Err(map_sm13_err(e))
+                    }
+                    .None => .Err(D3DERR_NOTAVAILABLE)
+                }
+                _ => .Err(D3DERR_INVALIDCALL)
+            }
+            .None => .Err(D3DERR_NOTAVAILABLE)
+        }
+        _ => .Err(D3DERR_INVALIDCALL)
+    }
+}
+
+priv fn parse_instance_spec(dev: DeviceData, src: DrawSource) -> Result<(sm13_metal.InstanceSpec, bool), u32> {
+    let is_up = (src is .Up { .. }) || (src is .IndexedUp { .. })
+    if is_up {
+        return .Ok((sm13_metal.InstanceSpec.single(), false))
+    }
+    let f0 = dev.streams[0].freq
+    if f0 == 1 {
+        for i in 1u64..16u64 {
+            if dev.streams[i].freq != 1 && (dev.streams[i].freq & D3DSTREAMSOURCE_INSTANCEDATA) == 0 {
+                return .Err(D3DERR_NOTAVAILABLE)
+            }
+        }
+        return .Ok((sm13_metal.InstanceSpec.single(), false))
+    }
+    if (f0 & D3DSTREAMSOURCE_INDEXEDDATA) == 0 {
+        return .Err(D3DERR_NOTAVAILABLE)
+    }
+    let count = f0 & 0x0FFF_FFFFu32
+    if count == 0 { return .Err(D3DERR_INVALIDCALL) }
+    let per_inst: [bool; 16] = [false; 16]
+    let rates: [u32; 16] = [1; 16]
+    for i in 1u64..16u64 {
+        let fi = dev.streams[i].freq
+        if (fi & D3DSTREAMSOURCE_INSTANCEDATA) != 0 {
+            let div = fi & 0x0FFF_FFFFu32
+            if div == 0 { return .Err(D3DERR_INVALIDCALL) }
+            per_inst[i] = true
+            rates[i] = div
+        } else if fi != 1 {
+            return .Err(D3DERR_NOTAVAILABLE)
+        }
+    }
+    .Ok((sm13_metal.InstanceSpec { count, per_instance: per_inst, step_rate: rates }, true))
+}
+
+@derive(Copy, Eq)
+priv struct BoundRtInfo {
+    va: u64
+    ptr: u64
+    len: u64
+    target: sm13_metal.MrtTarget
+}
+
+priv fn collect_bound_rts(st: D3d9State, dev_h: ComHandle, dev: DeviceData) -> Result<Vec<BoundRtInfo>, u32> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<BoundRtInfo> = []
+    let mask_states: [u32; 4] = [D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3]
+    for i in 0u64..D3D_MAX_SIMULTANEOUS_RENDERTARGETS {
+        let va = dev.render_targets[i]
+        if va == 0 {
+            if i == 0 { return .Err(D3DERR_INVALIDCALL) }
+            continue
+        }
+        let .Some(h) = resolve_kind(st, va, .Surface9) else { return .Err(D3DERR_INVALIDCALL) }
+        let (owner, desc, locked, ptr, len): (ComHandle, D3dSurfaceDesc, bool, u64, u64) = match st.slots[h.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .Surface9(s) => (s.device_handle, s.desc, s.locked, s.guest_ptr, s.byte_len)
+                _ => return .Err(D3DERR_INVALIDCALL)
+            }
+            .None => return .Err(D3DERR_INVALIDCALL)
+        }
+        if owner != dev_h || locked || (desc.usage & D3DUSAGE_RENDERTARGET) == 0 {
+            return .Err(D3DERR_INVALIDCALL)
+        }
+        if !is_color_rt_format(desc.format) {
+            return .Err(D3DERR_NOTAVAILABLE)
+        }
+        let wm = get_rs(dev, mask_states[i])
+        if wm > 15u32 { return .Err(D3DERR_INVALIDCALL) }
+        out.push(BoundRtInfo {
+            va, ptr, len,
+            target: sm13_metal.MrtTarget { width: desc.width, height: desc.height, format: desc.format, write_mask: wm.to_u8() }
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn collect_ffp_texture0(
+    st: D3d9State,
+    dev_h: ComHandle,
+    dev: DeviceData,
+    rts: [BoundRtInfo],
+) -> Option<sm13_metal.Texture> needs { port_guest_mem.GuestMemSys } {
+    let tex_va = dev.textures[0]
+    if tex_va == 0 { return .None }
+    let .Some(tex_h) = resolve_kind(st, tex_va, .Texture9) else { return .None }
+    let (owner, level_vas): (ComHandle, Vec<u64>) = match st.slots[tex_h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .Texture9(t) => (t.device_handle, t.level_vas.clone()), _ => return .None }
+        .None => return .None
+    }
+    if owner != dev_h || level_vas.is_empty() || is_bound_rt(rts, level_vas[0]) { return .None }
+    let .Some(sh) = resolve_kind(st, level_vas[0], .Surface9) else { return .None }
+    let (sdesc, locked, ptr, len): (D3dSurfaceDesc, bool, u64, u64) = match st.slots[sh.index().to_u64()].entry {
+        .Some(e) => match e.payload { .Surface9(s) => (s.desc, s.locked, s.guest_ptr, s.byte_len), _ => return .None }
+        .None => return .None
+    }
+    if locked { return .None }
+    let bytes = Vec.zeroed_u8(len)
+    if len > 0 && (try port_guest_mem.read_into(ptr, mut bytes.view_of_mut())).is_err() { return .None }
+    let smp = sm13_metal.Sampler {
+        address: [get_ss(dev, 0, D3DSAMP_ADDRESSU), get_ss(dev, 0, D3DSAMP_ADDRESSV)]
+        min: get_ss(dev, 0, D3DSAMP_MINFILTER)
+        mag: get_ss(dev, 0, D3DSAMP_MAGFILTER)
+        mip: 0
+        srgb: get_ss(dev, 0, D3DSAMP_SRGBTEXTURE) != 0
+    }
+    .Some(sm13_metal.Texture { register: 0u16, width: sdesc.width, height: sdesc.height, format: sdesc.format, levels: [move bytes], sampler: smp })
+}
+
+priv fn run_device_draw_ffp(
+    st: D3d9State,
+    dev_h: ComHandle,
+    dev: DeviceData,
+    ctx: sm13_metal.Context,
+    prim_type: u32,
+    prim_count: u32,
+    src: DrawSource,
+    move inst: sm13_metal.InstanceSpec,
+    rts: [BoundRtInfo],
+    raster: sm13_metal.Raster,
+    elements: [D3dVertexElement9],
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    if elements.is_empty() || !elements[elements.len() - 1].is_end() {
+        return D3DERR_INVALIDCALL
+    }
+    let pos_attr: Option<sm13_metal.Attribute> = .None
+    let is_rhw = false
+    let is_pos4 = false
+    let col_attr: Option<sm13_metal.Attribute> = .None
+    let uv_attr: Option<sm13_metal.Attribute> = .None
+    for i in 0u64..(elements.len() - 1) {
+        let e = elements[i]
+        if e.usage == D3DDECLUSAGE_POSITION && e.usage_index == 0 {
+            pos_attr = .Some(sm13_metal.Attribute { register: 0, stream: e.stream, offset: e.offset.to_u32(), format: e.elem_type })
+            is_rhw = false
+            is_pos4 = e.elem_type == D3DDECLTYPE_FLOAT4
+        } else if e.usage == D3DDECLUSAGE_POSITIONT && e.usage_index == 0 {
+            pos_attr = .Some(sm13_metal.Attribute { register: 0, stream: e.stream, offset: e.offset.to_u32(), format: e.elem_type })
+            is_rhw = true
+            is_pos4 = true
+        } else if e.usage == D3DDECLUSAGE_COLOR && e.usage_index == 0 {
+            col_attr = .Some(sm13_metal.Attribute { register: 1, stream: e.stream, offset: e.offset.to_u32(), format: e.elem_type })
+        } else if e.usage == D3DDECLUSAGE_TEXCOORD && e.usage_index == 0 {
+            uv_attr = .Some(sm13_metal.Attribute { register: 2, stream: e.stream, offset: e.offset.to_u32(), format: e.elem_type })
+        }
+    }
+    let .Some(pa) = pos_attr else { return D3DERR_INVALIDCALL }
+    let tex0: Option<sm13_metal.Texture> = if uv_attr.is_some() { collect_ffp_texture0(st, dev_h, dev, rts) } else { .None }
+    let has_color = col_attr.is_some()
+    let has_tex0 = uv_attr.is_some() && tex0.is_some()
+    let attrs: Vec<sm13_metal.Attribute> = [pa]
+    if col_attr is .Some(ca) { attrs.push(ca) }
+    if has_tex0 {
+        if uv_attr is .Some(ua) { attrs.push(ua) }
+    }
+    let geom = match build_geometry(st, dev_h, dev, prim_type, prim_count, src, attrs.view_of(), inst) {
+        .Ok(g) => move g
+        .Err(hr) => return hr
+    }
+    let world = get_transform_mat(dev, D3DTS_WORLD)
+    let view = get_transform_mat(dev, D3DTS_VIEW)
+    let proj = get_transform_mat(dev, D3DTS_PROJECTION)
+    let mvp_mat = D3dMatrix.mul(D3dMatrix.mul(world, view), proj)
+    let mvp: Vec<f32> = Vec.with_capacity(16)
+    for i in 0u64..16u64 { mvp.push(mvp_mat.m[i]) }
+    let targets: Vec<sm13_metal.MrtTarget> = Vec.with_capacity(rts.len())
+    let initial: Vec<Vec<u8>> = Vec.with_capacity(rts.len())
+    for i in 0u64..rts.len() {
+        targets.push(rts[i].target)
+        let buf = Vec.zeroed_u8(rts[i].len)
+        if rts[i].len > 0 && (try port_guest_mem.read_into(rts[i].ptr, mut buf.view_of_mut())).is_err() {
+            return D3DERR_DRIVERINTERNALERROR
+        }
+        initial.push(move buf)
+    }
+    let ffp = sm13_metal.FfpDraw {
+        mvp: move mvp
+        is_rhw: is_rhw
+        is_pos4: is_pos4
+        has_color: has_color
+        has_tex0: has_tex0
+        default_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        texture0: move tex0
+        geometry: move geom
+        raster: raster.clone()
+        ext: sm13_metal.DrawExt { targets: move targets, instance: move inst }
+    }
+    let out_vecs = match (try ctx.draw_ffp(ffp, initial.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => return map_sm13_err(e)
+    }
+    for i in 0u64..rts.len() {
+        if rts[i].len > 0 && (try port_guest_mem.write_from(rts[i].ptr, out_vecs[i].view_of())).is_err() {
+            return D3DERR_DRIVERINTERNALERROR
+        }
+    }
+    D3D_OK
+}
+
 priv fn run_device_draw(
     mut st: D3d9State,
     dev_h: ComHandle,
@@ -2836,28 +3253,42 @@ priv fn run_device_draw(
     prim_count: u32,
     src: DrawSource,
 ) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
-    if dev.vs_va == 0 || dev.ps_va == 0 { return D3DERR_NOTAVAILABLE }
-    if dev.streams[0].freq != 1 { return D3DERR_NOTAVAILABLE }
-    for i in 1u64..D3D_MAX_SIMULTANEOUS_RENDERTARGETS {
-        if dev.render_targets[i] != 0 { return D3DERR_NOTAVAILABLE }
-    }
     let .Some(ctx) = dev.ctx else { return D3DERR_NOTAVAILABLE }
-    let rt0_va = dev.render_targets[0]
-    let .Some(rt_h) = resolve_kind(st, rt0_va, .Surface9) else { return D3DERR_INVALIDCALL }
-    let (rt_dev, rt_desc, rt_locked, rt_ptr, rt_len): (ComHandle, D3dSurfaceDesc, bool, u64, u64) = match st.slots[rt_h.index().to_u64()].entry {
-        .Some(e) => match e.payload {
-            .Surface9(s) => (s.device_handle, s.desc, s.locked, s.guest_ptr, s.byte_len)
-            _ => return D3DERR_INVALIDCALL
+    let (inst, is_instanced) = match parse_instance_spec(dev, src) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    let rts = match collect_bound_rts(st, dev_h, dev) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let raster = match build_raster(dev) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let elements: Vec<D3dVertexElement9> = if dev.use_fvf {
+        match fvf_to_elements(dev.fvf) {
+            .Some(el) => move el
+            .None => return D3DERR_NOTAVAILABLE
         }
-        .None => return D3DERR_INVALIDCALL
+    } else {
+        let .Some(dh) = resolve_kind(st, dev.vertex_decl_va, .VertexDecl9) else { return D3DERR_INVALIDCALL }
+        match st.slots[dh.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .VertexDecl9(vd) => {
+                    if vd.device_handle != dev_h { return D3DERR_INVALIDCALL }
+                    vd.elements.clone()
+                }
+                _ => return D3DERR_INVALIDCALL
+            }
+            .None => return D3DERR_INVALIDCALL
+        }
     }
-    if rt_dev != dev_h || rt_locked || (rt_desc.usage & D3DUSAGE_RENDERTARGET) == 0 {
-        return D3DERR_INVALIDCALL
-    }
-    if rt_desc.format != D3DFMT_A8R8G8B8 && rt_desc.format != D3DFMT_X8R8G8B8 {
-        return D3DERR_NOTAVAILABLE
+    if dev.vs_va == 0 || dev.ps_va == 0 {
+        return run_device_draw_ffp(st, dev_h, dev, ctx, prim_type, prim_count, src, move inst, rts.view_of(), raster, elements.view_of())
     }
 
+    let rt0 = rts[0]
     let .Some(vs_h) = resolve_kind(st, dev.vs_va, .VertexShader9) else { return D3DERR_INVALIDCALL }
     let .Some(ps_h) = resolve_kind(st, dev.ps_va, .PixelShader9) else { return D3DERR_INVALIDCALL }
     let vs_trans: native_sm13.Translation = match st.slots[vs_h.index().to_u64()].entry {
@@ -2886,34 +3317,11 @@ priv fn run_device_draw(
         }
         .None => return D3DERR_INVALIDCALL
     }
-
-    let raster = match build_raster(dev) {
-        .Ok(r) => move r
-        .Err(hr) => return hr
-    }
-    let elements: Vec<D3dVertexElement9> = if dev.use_fvf {
-        match fvf_to_elements(dev.fvf) {
-            .Some(el) => move el
-            .None => return D3DERR_NOTAVAILABLE
-        }
-    } else {
-        let .Some(dh) = resolve_kind(st, dev.vertex_decl_va, .VertexDecl9) else { return D3DERR_INVALIDCALL }
-        match st.slots[dh.index().to_u64()].entry {
-            .Some(e) => match e.payload {
-                .VertexDecl9(vd) => {
-                    if vd.device_handle != dev_h { return D3DERR_INVALIDCALL }
-                    vd.elements.clone()
-                }
-                _ => return D3DERR_INVALIDCALL
-            }
-            .None => return D3DERR_INVALIDCALL
-        }
-    }
     let attrs = match resolve_attributes(vs_trans, elements.view_of()) {
         .Ok(a) => move a
         .Err(hr) => return hr
     }
-    let geom = match build_geometry(st, dev_h, dev, prim_type, prim_count, src, attrs.view_of()) {
+    let geom = match build_geometry(st, dev_h, dev, prim_type, prim_count, src, attrs.view_of(), inst) {
         .Ok(g) => move g
         .Err(hr) => return hr
     }
@@ -2925,39 +3333,72 @@ priv fn run_device_draw(
         .Ok(b) => move b
         .Err(_) => return D3DERR_INVALIDCALL
     }
-    let vs_tex = match collect_stage_textures(st, dev_h, dev, vs_trans, rt0_va) {
+    let vs_tex = match collect_stage_textures(st, dev_h, dev, vs_trans, rts.view_of()) {
         .Ok(t) => move t
         .Err(hr) => return hr
     }
-    let ps_tex = match collect_stage_textures(st, dev_h, dev, ps_trans, rt0_va) {
+    let ps_tex = match collect_stage_textures(st, dev_h, dev, ps_trans, rts.view_of()) {
         .Ok(t) => move t
         .Err(hr) => return hr
     }
     let vs_stage = sm13_metal.Stage { constants: move vs_consts, textures: move vs_tex }
     let ps_stage = sm13_metal.Stage { constants: move ps_consts, textures: move ps_tex }
-    let target = sm13_metal.TargetDesc { width: rt_desc.width, height: rt_desc.height, format: rt_desc.format }
 
-    let pixels = Vec.zeroed_u8(rt_len)
-    if rt_len > 0 && (try port_guest_mem.read_into(rt_ptr, mut pixels.view_of_mut())).is_err() {
-        return D3DERR_DRIVERINTERNALERROR
+    let use_simple = rts.len() == 1u64
+        && !is_instanced
+        && (rt0.target.format == D3DFMT_A8R8G8B8 || rt0.target.format == D3DFMT_X8R8G8B8)
+    if use_simple {
+        let target = sm13_metal.TargetDesc { width: rt0.target.width, height: rt0.target.height, format: rt0.target.format }
+        let pixels = Vec.zeroed_u8(rt0.len)
+        if rt0.len > 0 && (try port_guest_mem.read_into(rt0.ptr, mut pixels.view_of_mut())).is_err() {
+            return D3DERR_DRIVERINTERNALERROR
+        }
+        let .Some(vs_entry) = com_take_entry(mut st, vs_h) else { return D3DERR_INVALIDCALL }
+        let .Some(ps_entry) = com_take_entry(mut st, ps_h) else {
+            com_put_entry(mut st, vs_h, move vs_entry)
+            return D3DERR_INVALIDCALL
+        }
+        let hr = execute_draw_with_entries(ctx, vs_entry, ps_entry, vs_stage, ps_stage, geom, raster, target, mut pixels.view_of_mut())
+        com_put_entry(mut st, ps_h, move ps_entry)
+        com_put_entry(mut st, vs_h, move vs_entry)
+        if hr == D3D_OK && rt0.len > 0 {
+            if (try port_guest_mem.write_from(rt0.ptr, pixels.view_of())).is_err() {
+                return D3DERR_DRIVERINTERNALERROR
+            }
+        }
+        return hr
     }
 
-    // Take distinct VS & PS entries, execute live draw, then unconditionally restore both.
+    let targets: Vec<sm13_metal.MrtTarget> = Vec.with_capacity(rts.len())
+    let initial: Vec<Vec<u8>> = Vec.with_capacity(rts.len())
+    for i in 0u64..rts.len() {
+        targets.push(rts[i].target)
+        let buf = Vec.zeroed_u8(rts[i].len)
+        if rts[i].len > 0 && (try port_guest_mem.read_into(rts[i].ptr, mut buf.view_of_mut())).is_err() {
+            return D3DERR_DRIVERINTERNALERROR
+        }
+        initial.push(move buf)
+    }
+    let ext = sm13_metal.DrawExt { targets: move targets, instance: inst }
     let .Some(vs_entry) = com_take_entry(mut st, vs_h) else { return D3DERR_INVALIDCALL }
     let .Some(ps_entry) = com_take_entry(mut st, ps_h) else {
         com_put_entry(mut st, vs_h, move vs_entry)
         return D3DERR_INVALIDCALL
     }
-    let hr = execute_draw_with_entries(ctx, vs_entry, ps_entry, vs_stage, ps_stage, geom, raster, target, mut pixels.view_of_mut())
+    let draw_res = execute_draw_ext_with_entries(ctx, vs_entry, ps_entry, vs_stage, ps_stage, geom, raster, ext, initial.view_of())
     com_put_entry(mut st, ps_h, move ps_entry)
     com_put_entry(mut st, vs_h, move vs_entry)
-
-    if hr == D3D_OK && rt_len > 0 {
-        if (try port_guest_mem.write_from(rt_ptr, pixels.view_of())).is_err() {
-            return D3DERR_DRIVERINTERNALERROR
+    match move draw_res {
+        .Ok(out_vecs) => {
+            for i in 0u64..rts.len() {
+                if rts[i].len > 0 && (try port_guest_mem.write_from(rts[i].ptr, out_vecs[i].view_of())).is_err() {
+                    return D3DERR_DRIVERINTERNALERROR
+                }
+            }
+            D3D_OK
         }
+        .Err(hr) => hr
     }
-    hr
 }
 
 priv fn dev_submit_draw(
@@ -3124,10 +3565,16 @@ pub fn child_get_device(mut st: D3d9State, this_va: u64, pp_dev: u64) -> u32 nee
     let dev_h: ComHandle = match st.slots[h.index().to_u64()].entry {
         .Some(e) => match e.payload {
             .Texture9(t) => t.device_handle
+            .CubeTexture9(t) => t.device_handle
+            .VolumeTexture9(t) => t.device_handle
             .Surface9(s) => s.device_handle
+            .Volume9(v) => v.device_handle
             .Buffer9(b) => b.device_handle
             .VertexDecl9(vd) => vd.device_handle
             .Shader9(sh) => sh.device_handle
+            .SwapChain9(sc) => sc.device_handle
+            .StateBlock9(sb) => sb.device_handle
+            .Query9(q) => q.device_handle
             _ => return D3DERR_INVALIDCALL
         }
         .None => return D3DERR_INVALIDCALL
@@ -3144,6 +3591,8 @@ pub fn resource_set_priority(mut st: D3d9State, this_va: u64, prio: u32) -> u32 
     let old: u32 = 0
     let updated = match move entry.payload {
         .Texture9(t) => { old = t.priority; t.priority = prio; ComPayload.Texture9(move t) }
+        .CubeTexture9(t) => { old = t.priority; t.priority = prio; ComPayload.CubeTexture9(move t) }
+        .VolumeTexture9(t) => { old = t.priority; t.priority = prio; ComPayload.VolumeTexture9(move t) }
         .Surface9(s) => { old = s.priority; s.priority = prio; ComPayload.Surface9(move s) }
         .Buffer9(b) => { old = b.priority; b.priority = prio; ComPayload.Buffer9(move b) }
         other => move other
@@ -3158,6 +3607,8 @@ pub fn resource_get_priority(st: D3d9State, this_va: u64) -> u32 needs { port_gu
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => match e.payload {
             .Texture9(t) => t.priority
+            .CubeTexture9(t) => t.priority
+            .VolumeTexture9(t) => t.priority
             .Surface9(s) => s.priority
             .Buffer9(b) => b.priority
             _ => 0
@@ -3171,6 +3622,8 @@ pub fn resource_get_type(st: D3d9State, this_va: u64) -> u32 needs { port_guest_
     match st.handle_kind(h) {
         .Some(.Surface9) => D3DRTYPE_SURFACE
         .Some(.Texture9) => D3DRTYPE_TEXTURE
+        .Some(.CubeTexture9) => D3DRTYPE_CUBETEXTURE
+        .Some(.VolumeTexture9) => D3DRTYPE_VOLUMETEXTURE
         .Some(.VertexBuffer9) => D3DRTYPE_VERTEXBUFFER
         .Some(.IndexBuffer9) => D3DRTYPE_INDEXBUFFER
         _ => 0
@@ -3363,7 +3816,7 @@ priv fn tex_level_va(st: D3d9State, this_va: u64, level: u32) -> Option<u64> nee
 }
 
 pub fn tex_set_lod(mut st: D3d9State, this_va: u64, lod: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = resolve_kind(st, this_va, .Texture9) else { return 0 }
+    let .Some(h) = resolve_base_texture(st, this_va) else { return 0 }
     let .Some(entry) = com_take_entry(mut st, h) else { return 0 }
     let old: u32 = 0
     let updated = match move entry.payload {
@@ -3373,6 +3826,18 @@ pub fn tex_set_lod(mut st: D3d9State, this_va: u64, lod: u32) -> u32 needs { por
             t.lod = if lod > max_lod { max_lod } else { lod }
             ComPayload.Texture9(move t)
         }
+        .CubeTexture9(t) => {
+            old = t.lod
+            let max_lod = if t.levels > 0 { t.levels - 1 } else { 0u32 }
+            t.lod = if lod > max_lod { max_lod } else { lod }
+            ComPayload.CubeTexture9(move t)
+        }
+        .VolumeTexture9(t) => {
+            old = t.lod
+            let max_lod = if t.level_vas.len() > 0 { (t.level_vas.len() - 1).to_u32() } else { 0u32 }
+            t.lod = if lod > max_lod { max_lod } else { lod }
+            ComPayload.VolumeTexture9(move t)
+        }
         other => move other
     }
     entry.payload = move updated
@@ -3381,10 +3846,12 @@ pub fn tex_set_lod(mut st: D3d9State, this_va: u64, lod: u32) -> u32 needs { por
 }
 
 pub fn tex_get_lod(st: D3d9State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = resolve_kind(st, this_va, .Texture9) else { return 0 }
+    let .Some(h) = resolve_base_texture(st, this_va) else { return 0 }
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => match e.payload {
             .Texture9(t) => t.lod
+            .CubeTexture9(t) => t.lod
+            .VolumeTexture9(t) => t.lod
             _ => 0
         }
         .None => 0
@@ -3392,10 +3859,12 @@ pub fn tex_get_lod(st: D3d9State, this_va: u64) -> u32 needs { port_guest_mem.Gu
 }
 
 pub fn tex_get_level_count(st: D3d9State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = resolve_kind(st, this_va, .Texture9) else { return 0 }
+    let .Some(h) = resolve_base_texture(st, this_va) else { return 0 }
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => match e.payload {
             .Texture9(t) => t.level_vas.len().to_u32()
+            .CubeTexture9(t) => t.levels
+            .VolumeTexture9(t) => t.level_vas.len().to_u32()
             _ => 0
         }
         .None => 0
@@ -3403,10 +3872,12 @@ pub fn tex_get_level_count(st: D3d9State, this_va: u64) -> u32 needs { port_gues
 }
 
 pub fn tex_set_autogen_filter_type(mut st: D3d9State, this_va: u64, filter: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = resolve_kind(st, this_va, .Texture9) else { return D3DERR_INVALIDCALL }
+    let .Some(h) = resolve_base_texture(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(entry) = com_take_entry(mut st, h) else { return D3DERR_INVALIDCALL }
     let updated = match move entry.payload {
         .Texture9(t) => { t.autogen_filter = filter; ComPayload.Texture9(move t) }
+        .CubeTexture9(t) => { t.autogen_filter = filter; ComPayload.CubeTexture9(move t) }
+        .VolumeTexture9(t) => { t.autogen_filter = filter; ComPayload.VolumeTexture9(move t) }
         other => move other
     }
     entry.payload = move updated
@@ -3415,10 +3886,12 @@ pub fn tex_set_autogen_filter_type(mut st: D3d9State, this_va: u64, filter: u32)
 }
 
 pub fn tex_get_autogen_filter_type(st: D3d9State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = resolve_kind(st, this_va, .Texture9) else { return 0 }
+    let .Some(h) = resolve_base_texture(st, this_va) else { return 0 }
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => match e.payload {
             .Texture9(t) => t.autogen_filter
+            .CubeTexture9(t) => t.autogen_filter
+            .VolumeTexture9(t) => t.autogen_filter
             _ => 0
         }
         .None => 0

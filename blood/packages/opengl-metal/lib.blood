@@ -407,19 +407,16 @@ pub fn source_compilation_disabled() -> bool needs { port_guest_mem.GuestMemSys,
     shader_types.source_compilation_disabled(state)
 }
 
-/// Honest stub for raw GLSL-to-MSL compilation: no Naga frontend is linked in
-/// the pure-Blood workspace, so raw GLSL strings always return `.Unsupported`.
-/// Supply precompiled `shader_types.CompiledShader` AIR (`MTLB`) artifacts via
-/// `Program.link*` or pre-translated MSL (`ShaderProducer.Msl`) artifacts via
-/// `Program.link_msl*`.
+/// Compile core GLSL (120/130/140/150/300 es/330/410/430 core) into an MSL 4.0
+/// `shader_types.CompiledShader` (`ShaderProducer.Msl`) with validated
+/// `OpenGlStageMetadata`. Genuinely unsupported constructs fail honestly with
+/// `OpenGlError.Unsupported` or `OpenGlError.InvalidInput`.
 pub fn compile_glsl(
-    _source: str,
+    source: str,
     stage: shader_types.ShaderStage,
-    _optimize: bool,
+    optimize: bool,
 ) -> shader_types.CompiledShader fails { OpenGlError } {
-    fail .Unsupported {
-        message: "runtime GLSL-to-MSL compilation is unavailable for ${stage.as_str()} (no Naga frontend); supply a precompiled OpenGL CompiledShader or MSL artifact"
-    }
+    compile_glsl_with_hints(source, stage, optimize, Map.new(), Map.new())?
 }
 
 /// Validate an OpenGL `CompiledShader` carrying UTF-8 MSL source in `metallib`
@@ -522,11 +519,19 @@ priv enum Executable {
         pso: port_metal4.RenderPipeline
         vertex: shader_types.OpenGlStageMetadata
         fragment: shader_types.OpenGlStageMetadata
+        vs_lib: port_metal4.Library
+        vs_name: str
+        fs_lib: port_metal4.Library
+        fs_name: str
+        vs_json: str
+        fs_json: str
+        program_key: shader_types.Hash128
     }
     Compute {
         pso: port_metal4.ComputePipeline
         stage: shader_types.OpenGlStageMetadata
         local_size: [u32; 3]
+        stage_json: str
     }
 }
 
@@ -550,10 +555,14 @@ priv fn Program.check_device(p: Program, dev: metal_core.device.Device) fails { 
     }
 }
 
-/// Release the retained Metal 4 pipeline handle owned by `p`.
+/// Release the retained Metal 4 pipeline and library handles owned by `p`.
 pub fn Program.close(move p: Program) needs { port_metal4.Metal4Ffi } {
     match p.executable {
-        .Graphics { pso, .. } => port_metal4.release(pso.handle())
+        .Graphics { pso, vs_lib, fs_lib, .. } => {
+            port_metal4.release(pso.handle())
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(fs_lib.handle())
+        }
         .Compute { pso, .. } => port_metal4.release(pso.handle())
     }
 }
@@ -562,15 +571,23 @@ pub fn Program.close(move p: Program) needs { port_metal4.Metal4Ffi } {
 /// The returned `Program` must be released independently with `Program.close`.
 pub fn Program.retain(p: Program) -> Program needs { port_metal4.Metal4Ffi } {
     let exe: Executable = match p.executable {
-        .Graphics { pso, vertex, fragment } => .Graphics {
+        .Graphics { pso, vertex, fragment, vs_lib, vs_name, fs_lib, fs_name, vs_json, fs_json, program_key } => .Graphics {
             pso: pso.retain()
             vertex: vertex.clone()
             fragment: fragment.clone()
+            vs_lib: vs_lib.retain()
+            vs_name: vs_name.clone()
+            fs_lib: fs_lib.retain()
+            fs_name: fs_name.clone()
+            vs_json: vs_json.clone()
+            fs_json: fs_json.clone()
+            program_key
         }
-        .Compute { pso, stage, local_size } => .Compute {
+        .Compute { pso, stage, local_size, stage_json } => .Compute {
             pso: pso.retain()
             stage: stage.clone()
             local_size: local_size
+            stage_json: stage_json.clone()
         }
     }
     Program {
@@ -757,6 +774,129 @@ pub fn Program.link_msl_on(
     link_msl_validated(dev, cache, stages, interfaces, msl_texts, layout)?
 }
 
+/// Like `Program.link_msl_on`, compiling directly through `pool`'s cached
+/// `MTL4Compiler` without requiring `std.sys.Env` or `std.sys.Fs` (suitable
+/// for synchronous `glLinkProgram` dispatch inside `win32_opengl32`).
+pub fn Program.link_msl_with_pool(
+    mut pool: ResourcePool,
+    stages: [shader_types.CompiledShader],
+) -> Program needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    let (interfaces, msl_texts, layout) = validate_and_link_msl(stages)?
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let dev = pool.dev
+    let libs: Vec<port_metal4.Library> = Vec.with_capacity(stages.len())
+    defer release_libraries(libs)
+    for i in 0u64..stages.len() {
+        let lib = match msl_texts[i] {
+            .Some(src) => msl_library_on(dev.dev, src)?
+            .None => exact_library_on(dev.dev, stages[i])?
+        }
+        libs.push(lib)
+    }
+    let comp = pool.state.ensure_compiler(dev)?
+    let key = pipeline_key(stages)
+    let exe: Executable = if stages.len() == 1 && stages[0].stage == .Compute {
+        let cs = stages[0]
+        let meta = interfaces[0].metadata
+        let .Some(tg) = cs.reflection.threadgroup_size() else {
+            fail .InvalidInput { message: "missing OpenGL local size" }
+        }
+        let tx = tg[0]
+        let ty = tg[1]
+        let tz = tg[2]
+        let total = tx.to_u64() * ty.to_u64() * tz.to_u64()
+        let limit = dev.dev.max_threads_per_threadgroup()
+        if total == 0u64 || tx > limit.x || ty > limit.y || tz > limit.z {
+            fail .Unsupported { message: "OpenGL local size exceeds device dimensions" }
+        }
+        let pso = try {
+            port_metal4.ComputePipeline.new_v2(
+                comp,
+                port_metal4.Archive.null(),
+                port_metal4.PipelineSerializer.null(),
+                libs[0], cs.function_name,
+                port_metal4.ComputePipelineOpts.defaults(),
+                "opengl-compute",
+            )?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+        .Compute { pso, stage: meta.clone(), local_size: [tx, ty, tz], stage_json: cs.reflection.json.clone() }
+    } else if stages.len() == 2 && stages[0].stage == .Vertex && stages[1].stage == .Fragment {
+        let (attrs, layouts) = build_vertex_desc_v2(layout)?
+        let ca = port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)
+        let pso = try {
+            port_metal4.RenderPipeline.new_v2(
+                comp,
+                port_metal4.Archive.null(),
+                port_metal4.PipelineSerializer.null(),
+                libs[0], stages[0].function_name,
+                libs[1], stages[1].function_name,
+                attrs.view_of(), layouts.view_of(), [ca],
+                port_metal4.RenderPipelineOpts.defaults(),
+                "opengl-render",
+            )?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+        .Graphics {
+            pso
+            vertex: interfaces[0].metadata.clone()
+            fragment: interfaces[1].metadata.clone()
+            vs_lib: libs[0].retain()
+            vs_name: stages[0].function_name.clone()
+            fs_lib: libs[1].retain()
+            fs_name: stages[1].function_name.clone()
+            vs_json: stages[0].reflection.json.clone()
+            fs_json: stages[1].reflection.json.clone()
+            program_key: key
+        }
+    } else {
+        fail .InvalidInput { message: "invalid OpenGL stage group" }
+    }
+    Program {
+        layout
+        executable: exe
+        device_registry_id: dev.registry_id
+        device_handle: dev.dev.handle()
+    }
+}
+
+priv fn build_vertex_desc_v2(
+    layout: shader_types.OpenGlProgramLayout,
+) -> (Vec<port_metal4.VertexAttrDesc>, Vec<port_metal4.VertexLayoutDescV2>) fails { OpenGlError } {
+    let attrs: Vec<port_metal4.VertexAttrDesc> = Vec.with_capacity(layout.attributes.len())
+    let layouts: Vec<port_metal4.VertexLayoutDescV2> = []
+    if !layout.attributes.is_empty() {
+        if layout.attributes.len() > shader_types.OPENGL_MAX_ATTRIBUTES.to_u64() {
+            fail .InvalidInput { message: "OpenGL attribute count exceeds maximum" }
+        }
+        let slot = VERTEX_BUFFER_SLOT.to_u32()
+        let stride = (layout.attributes.len() * 16u64).to_u32()
+        layouts.push(port_metal4.VertexLayoutDescV2 {
+            buffer_index: slot
+            stride
+            step_function: port_metal4.VERTEX_STEP_PER_VERTEX
+            step_rate: 1u32
+        })
+        for i in 0u64..layout.attributes.len() {
+            let v = layout.attributes[i]
+            attrs.push(port_metal4.VertexAttrDesc {
+                index: v.location
+                format: vertex_format_for_lanes(v.lanes)?
+                offset: (i * 16u64).to_u32()
+                buffer_index: slot
+            })
+        }
+    }
+    (attrs, layouts)
+}
+
 /// Like `Program.link_msl_on`, using the process-wide `Device` and `PipelineCache`.
 /// Stage validation runs before opening a device.
 pub fn Program.link_msl(
@@ -852,7 +992,7 @@ priv fn link_compute_with_library(
     {
         fail .Unsupported { message: "OpenGL local size or shared memory exceeds the compute pipeline limits" }
     }
-    .Compute { pso: pso, stage: meta.clone(), local_size: [tx, ty, tz] }
+    .Compute { pso: pso, stage: meta.clone(), local_size: [tx, ty, tz], stage_json: cs.reflection.json.clone() }
 }
 
 priv fn link_graphics_with_libraries(
@@ -900,7 +1040,18 @@ priv fn link_graphics_with_libraries(
     let pso = try { cache.render_pipeline(.Some(key), desc)? } catch {
         e => fail err_from_core(e)
     }
-    .Graphics { pso: pso, vertex: vertex.clone(), fragment: fragment.clone() }
+    .Graphics {
+        pso: pso
+        vertex: vertex.clone()
+        fragment: fragment.clone()
+        vs_lib: vs_lib.retain()
+        vs_name: vs.function_name.clone()
+        fs_lib: fs_lib.retain()
+        fs_name: fs.function_name.clone()
+        vs_json: vs.reflection.json.clone()
+        fs_json: fs.reflection.json.clone()
+        program_key: key
+    }
 }
 
 priv fn link_with_libraries(
@@ -1020,8 +1171,8 @@ priv fn dispatch_in_pool(
     groups: [u32; 3],
     resources: Resources,
 ) -> Vec<BlockOutput> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
-    let (pso, stage, local_size): (port_metal4.ComputePipeline, shader_types.OpenGlStageMetadata, [u32; 3]) = match p.executable {
-        .Compute { pso, stage, local_size } => (pso, stage.clone(), local_size)
+    let (pso, stage, local_size, stage_json): (port_metal4.ComputePipeline, shader_types.OpenGlStageMetadata, [u32; 3], str) = match p.executable {
+        .Compute { pso, stage, local_size, stage_json } => (pso, stage.clone(), local_size, stage_json.clone())
         .Graphics { .. } => fail .InvalidInput { message: "dispatch needs a compute program" }
     }
     if groups[0] > MAX_COMPUTE_GROUPS
@@ -1038,7 +1189,7 @@ priv fn dispatch_in_pool(
 
     let session = UploadSession.begin(dev, mut pool)?
     let res = try {
-        let table = session.bind_table(dev, mut pool, 0u64, stage, resources)?
+        let table = session.bind_table_checked(dev, mut pool, 0u64, stage, stage_json, resources)?
         try {
             dev.run_sync_resident("OpenGL") { cb =>
                 encode_compute_dispatch(cb, pso, stage, table, groups, local_size)?
@@ -1246,8 +1397,16 @@ priv fn draw_in_pool(
     indices: Option<[u32]>,
     resources: Resources,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
-    let (pso, vs, fs): (port_metal4.RenderPipeline, shader_types.OpenGlStageMetadata, shader_types.OpenGlStageMetadata) = match p.executable {
-        .Graphics { pso, vertex, fragment } => (pso, vertex.clone(), fragment.clone())
+    let (pso, vs, fs, vs_json, fs_json): (
+        port_metal4.RenderPipeline,
+        shader_types.OpenGlStageMetadata,
+        shader_types.OpenGlStageMetadata,
+        str,
+        str,
+    ) = match p.executable {
+        .Graphics { pso, vertex, fragment, vs_json, fs_json, .. } => {
+            (pso, vertex.clone(), fragment.clone(), vs_json.clone(), fs_json.clone())
+        }
         .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
     }
     let (val_opt, required_verts) = draw.validate_internal(p.layout.attributes.len(), vertices.len(), indices)?
@@ -1258,9 +1417,21 @@ priv fn draw_in_pool(
 
     let session = UploadSession.begin(dev, mut pool)?
     let res: Result<(), OpenGlError> = try {
-        let (rt, vertex_tbl, fragment_tbl, index_addr) = prepare_draw_session(
-            dev, mut pool, mut session, vs, fs, draw, pixels, vertices, required_verts, indices, resources,
-        )?
+        let rt = session.upload_image(dev, mut pool, draw.width, draw.height, pixels, port_metal4.TEXTURE_USAGE_RENDER_TARGET)?
+        let vertex_tbl = session.bind_table_checked(dev, mut pool, 0u64, vs, vs_json, resources)?
+        let fragment_tbl = session.bind_table_checked(dev, mut pool, 1u64, fs, fs_json, resources)?
+        if required_verts > 0u64 {
+            let vbytes = pack_float4s(vertices, required_verts)?
+            let vaddr = session.upload_buffer_addr(dev, mut pool, vbytes)?
+            vertex_tbl.set_address(vaddr, VERTEX_BUFFER_SLOT.to_u32())
+        }
+        let index_addr: Option<u64> = match indices {
+            .Some(ix) => {
+                let ibytes = pack_u32s(ix)?
+                .Some(session.upload_buffer_addr(dev, mut pool, ibytes)?)
+            }
+            .None => .None
+        }
         try {
             dev.run_sync_resident("OpenGL") { cb =>
                 encode_graphics_draw(cb, pso, rt, vertex_tbl, fragment_tbl, validated, draw, index_addr)?
@@ -1320,6 +1491,282 @@ pub fn Program.draw(
     try { port_bytes.write_bytes(mut pixels, 0u64, rendered)? } catch {
         _ => fail .InvalidInput { message: "rendered pixel buffer length mismatch" }
     }
+}
+
+/// Execute a synchronous graphics draw with full blend, color-mask,
+/// depth-stencil, primitive-topology, and instancing state on `pool`.
+///
+/// When `depth_bytes` (length `width * height * 4`, `f32` LE) or `stencil_bytes`
+/// (length `width * height`, `u8`) are non-empty and `state.use_depth_stencil_attachments`
+/// is true, they are uploaded into shared `Depth32Float` / `Stencil8` textures,
+/// bound to the `MTL4RenderCommandEncoder`, and read back after GPU completion.
+pub fn Program.draw_with_state(
+    p: Program,
+    mut pool: ResourcePool,
+    draw: Draw,
+    state: DrawState,
+    mut pixels: [u8],
+    mut depth_bytes: [u8],
+    mut stencil_bytes: [u8],
+    vertices: [[f32; 4]],
+    indices: Option<[u32]>,
+    resources: Resources,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    p.check_device(pool.dev)?
+    if state.instance_count == 0u32 {
+        return
+    }
+    let (prim_type, topo_class) = map_gl_primitive(state.primitive_mode)?
+    if state.is_default_pso(topo_class)
+        && !state.depth_test
+        && !state.stencil_test
+        && !state.use_depth_stencil_attachments
+        && state.instance_count == 1u32
+        && state.base_instance == 0u32
+        && !state.wireframe
+        && state.polygon_offset_factor == 0.0f32
+        && state.polygon_offset_units == 0.0f32
+    {
+        draw_in_pool(p, pool.dev, mut pool.state, draw, mut pixels, vertices, indices, resources)?
+        return
+    }
+    let (base_pso, vs, fs, vs_lib, vs_name, fs_lib, fs_name, vs_json, fs_json, program_key) = match p.executable {
+        .Graphics { pso, vertex, fragment, vs_lib, vs_name, fs_lib, fs_name, vs_json, fs_json, program_key } => {
+            (pso, vertex.clone(), fragment.clone(), vs_lib, vs_name.clone(), fs_lib, fs_name.clone(), vs_json.clone(), fs_json.clone(), program_key)
+        }
+        .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
+    }
+    let (val_opt, required_verts) = draw.validate_internal(p.layout.attributes.len(), vertices.len(), indices)?
+    let .Some(validated) = val_opt else { return }
+
+    let (ca, packed_ca) = state.to_color_attachment()?
+    let dev = pool.dev
+    let pso: port_metal4.RenderPipeline = if state.is_default_pso(topo_class) {
+        base_pso
+    } else {
+        let vkey = PsoVariantKey {
+            program_lo: program_key.lo
+            program_hi: program_key.hi
+            packed_state: packed_ca
+            topology_class: topo_class
+        }
+        match pool.state.specialized_psos.lookup(vkey) {
+            .Some(cached) => cached
+            .None => {
+                let comp = pool.state.ensure_compiler(dev)?
+                let (attrs, layouts) = build_vertex_desc_v2(p.layout)?
+                let opts = port_metal4.RenderPipelineOpts.defaults()
+                opts.topology_class = topo_class
+                let created = try {
+                    port_metal4.RenderPipeline.new_v2(
+                        comp,
+                        port_metal4.Archive.null(),
+                        port_metal4.PipelineSerializer.null(),
+                        vs_lib, vs_name,
+                        fs_lib, fs_name,
+                        attrs.view_of(), layouts.view_of(), [ca],
+                        opts,
+                        "opengl-render-state",
+                    )?
+                } catch {
+                    e => fail err_from_metal(e)
+                }
+                pool.state.specialized_psos.insert(vkey, created)
+                created
+            }
+        }
+    }
+
+    let want_depth = state.use_depth_stencil_attachments && !depth_bytes.is_empty()
+    let want_stencil = state.use_depth_stencil_attachments && !stencil_bytes.is_empty()
+    let dss_opt: Option<port_metal4.DepthStencilState> = if want_depth || want_stencil || state.depth_test || state.stencil_test {
+        let ds_desc = state.to_depth_stencil_desc()?
+        .Some(pool.state.get_depth_stencil(dev, ds_desc)?)
+    } else { .None }
+
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let session = UploadSession.begin(dev, mut pool.state)?
+    let res: Result<(), OpenGlError> = try {
+        let rt = session.upload_image(dev, mut pool.state, draw.width, draw.height, pixels, port_metal4.TEXTURE_USAGE_RENDER_TARGET)?
+        let depth_tex_opt: Option<port_metal4.Texture> = if want_depth {
+            .Some(session.upload_tex_fmt(
+                dev, mut pool.state,
+                port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT, 4u64,
+                draw.width, draw.height, depth_bytes,
+                port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+            )?)
+        } else { .None }
+        let stencil_tex_opt: Option<port_metal4.Texture> = if want_stencil {
+            .Some(session.upload_tex_fmt(
+                dev, mut pool.state,
+                port_metal4.PIXEL_FORMAT_STENCIL8, 1u64,
+                draw.width, draw.height, stencil_bytes,
+                port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+            )?)
+        } else { .None }
+
+        let vertex_tbl = session.bind_table_checked(dev, mut pool.state, 0u64, vs, vs_json, resources)?
+        let fragment_tbl = session.bind_table_checked(dev, mut pool.state, 1u64, fs, fs_json, resources)?
+        if required_verts > 0u64 {
+            let vbytes = pack_float4s(vertices, required_verts)?
+            let vaddr = session.upload_buffer_addr(dev, mut pool.state, vbytes)?
+            vertex_tbl.set_address(vaddr, VERTEX_BUFFER_SLOT.to_u32())
+        }
+        let index_addr: Option<u64> = match indices {
+            .Some(ix) => {
+                let ibytes = pack_u32s(ix)?
+                .Some(session.upload_buffer_addr(dev, mut pool.state, ibytes)?)
+            }
+            .None => .None
+        }
+        try {
+            dev.run_sync_resident("OpenGL") { cb =>
+                let color_desc = port_metal4.RenderPassColorDescV2 {
+                    texture: rt
+                    level: 0u32
+                    slice: 0u32
+                    depth_plane: 0u32
+                    load_action: port_metal4.LOAD_ACTION_LOAD
+                    store_action: port_metal4.STORE_ACTION_STORE
+                    _pad: 0u32
+                    resolve_texture: port_metal4.Texture.null()
+                    resolve_level: 0u32
+                    resolve_slice: 0u32
+                    resolve_depth_plane: 0u32
+                    _pad2: 0u32
+                    clear_r: 0.0
+                    clear_g: 0.0
+                    clear_b: 0.0
+                    clear_a: 0.0
+                }
+                let depth_desc_opt: Option<port_metal4.RenderPassDepthDesc> = match depth_tex_opt {
+                    .Some(dt) => .Some(port_metal4.RenderPassDepthDesc {
+                        texture: dt
+                        level: 0u32
+                        slice: 0u32
+                        depth_plane: 0u32
+                        load_action: port_metal4.LOAD_ACTION_LOAD
+                        store_action: port_metal4.STORE_ACTION_STORE
+                        resolve_filter: port_metal4.DEPTH_RESOLVE_SAMPLE0
+                        resolve_texture: port_metal4.Texture.null()
+                        resolve_level: 0u32
+                        resolve_slice: 0u32
+                        resolve_depth_plane: 0u32
+                        _pad: 0u32
+                        clear_depth: 1.0
+                    })
+                    .None => .None
+                }
+                let stencil_desc_opt: Option<port_metal4.RenderPassStencilDesc> = match stencil_tex_opt {
+                    .Some(st) => .Some(port_metal4.RenderPassStencilDesc {
+                        texture: st
+                        level: 0u32
+                        slice: 0u32
+                        depth_plane: 0u32
+                        load_action: port_metal4.LOAD_ACTION_LOAD
+                        store_action: port_metal4.STORE_ACTION_STORE
+                        resolve_filter: port_metal4.STENCIL_RESOLVE_SAMPLE0
+                        resolve_texture: port_metal4.Texture.null()
+                        resolve_level: 0u32
+                        resolve_slice: 0u32
+                        resolve_depth_plane: 0u32
+                        clear_stencil: 0u32
+                    })
+                    .None => .None
+                }
+                let enc = try {
+                    cb.render_encoder_v2([color_desc], depth_desc_opt, stencil_desc_opt, .None, [], "opengl-draw")?
+                } catch {
+                    e => fail metal_core.err_from_metal(e)
+                }
+                defer end_render_encoder(enc)
+                enc.set_pso(pso)
+                if dss_opt is .Some(dss) {
+                    enc.set_depth_stencil(dss)
+                }
+                if state.stencil_test {
+                    enc.set_stencil_ref_sep(state.stencil_front.ref_val & 0xFFu32, state.stencil_back.ref_val & 0xFFu32)
+                }
+                if state.blend_enable {
+                    enc.set_blend_color(state.blend_color[0], state.blend_color[1], state.blend_color[2], state.blend_color[3])
+                }
+                if state.wireframe {
+                    enc.set_triangle_fill_mode(port_metal4.TRIANGLE_FILL_LINES)
+                }
+                if state.polygon_offset_factor != 0.0f32 || state.polygon_offset_units != 0.0f32 {
+                    enc.set_depth_bias(state.polygon_offset_units, state.polygon_offset_factor, 0.0f32)
+                }
+                enc.set_viewport(
+                    validated.viewport.x,
+                    validated.viewport.y,
+                    validated.viewport.w,
+                    validated.viewport.h,
+                    validated.viewport.znear,
+                    validated.viewport.zfar,
+                )
+                enc.set_scissor(
+                    validated.scissor.x,
+                    validated.scissor.y,
+                    validated.scissor.w,
+                    validated.scissor.h,
+                )
+                let winding = if draw.clockwise {
+                    port_metal4.WINDING_COUNTER_CLOCKWISE
+                } else {
+                    port_metal4.WINDING_CLOCKWISE
+                }
+                let cull_mode = match draw.cull {
+                    .None => port_metal4.CULL_NONE
+                    .Front => port_metal4.CULL_FRONT
+                    .Back => port_metal4.CULL_BACK
+                }
+                enc.set_cull_winding(cull_mode, winding)
+                enc.set_arg_table(vertex_tbl, port_metal4.RENDER_STAGE_VERTEX)
+                enc.set_arg_table(fragment_tbl, port_metal4.RENDER_STAGE_FRAGMENT)
+                match index_addr {
+                    .Some(addr) => {
+                        enc.draw_indexed_instanced(
+                            prim_type,
+                            draw.count,
+                            port_metal4.INDEX_TYPE_UINT32,
+                            addr,
+                            draw.count.to_u64() * 4u64,
+                            state.instance_count,
+                            0,
+                            state.base_instance,
+                        )
+                    }
+                    .None => {
+                        enc.draw_instanced(prim_type, draw.first, draw.count, state.instance_count, state.base_instance)
+                    }
+                }
+            }?
+        } catch {
+            ce => fail err_from_core(ce)
+        }
+        let bpr = draw.width.to_u64() * 4u64
+        try { rt.get_bytes(mut pixels, bpr, 0u64, 0u32, 0u32, 0u32, draw.width, draw.height, 1u32, 0u32, 0u32)? } catch {
+            e => fail err_from_metal(e)
+        }
+        if depth_tex_opt is .Some(dt) {
+            try { dt.get_bytes(mut depth_bytes, bpr, 0u64, 0u32, 0u32, 0u32, draw.width, draw.height, 1u32, 0u32, 0u32)? } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+        if stencil_tex_opt is .Some(st) {
+            let sbpr = draw.width.to_u64()
+            try { st.get_bytes(mut stencil_bytes, sbpr, 0u64, 0u32, 0u32, 0u32, draw.width, draw.height, 1u32, 0u32, 0u32)? } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+    }
+    session.finish(dev, mut pool.state, false)
+    res?
 }
 
 /// Execute a synchronous graphics draw using an explicit `ResourcePool`
@@ -1396,7 +1843,7 @@ pub fn Program.draw_on_queue(
         fail .InvalidInput { message: "draw_on_queue requires non-null queue, allocator, command buffer, and event" }
     }
     let (pso, vs, fs): (port_metal4.RenderPipeline, shader_types.OpenGlStageMetadata, shader_types.OpenGlStageMetadata) = match p.executable {
-        .Graphics { pso, vertex, fragment } => (pso, vertex.clone(), fragment.clone())
+        .Graphics { pso, vertex, fragment, .. } => (pso, vertex.clone(), fragment.clone())
         .Compute { .. } => fail .InvalidInput { message: "draw needs a graphics program" }
     }
     let (val_opt, required_verts) = draw.validate_internal(p.layout.attributes.len(), vertices.len(), indices)?

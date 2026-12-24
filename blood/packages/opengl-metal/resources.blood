@@ -159,6 +159,7 @@ priv struct SamplerKey {
 
 @derive(Copy, Eq, Hash)
 priv struct TexKey {
+    pixel_format: u32
     width: u32
     height: u32
     usage: u32
@@ -311,6 +312,15 @@ struct PoolState {
     pinned_resident: Vec<port_metal4.MtlHandle>
     pinned_handles: Vec<port_metal4.MtlHandle>
     pinned_rings: Vec<metal_core.upload.PooledUploadRing>
+    compiler: Option<port_metal4.Compiler>
+    specialized_psos: Map<PsoVariantKey, port_metal4.RenderPipeline>
+    depth_stencil_states: Vec<(port_metal4.DepthStencilDesc, port_metal4.DepthStencilState)>
+    present_queue: Option<port_metal4.CommandQueue>
+    present_alloc: Option<port_metal4.CommandAllocator>
+    present_cb: Option<port_metal4.CommandBuffer>
+    present_arg_table: Option<port_metal4.ArgumentTable>
+    present_pso: Option<port_metal4.RenderPipeline>
+    present_pso_fmt: u32
 }
 
 priv fn PoolState.new(use_shared_ring: bool) -> PoolState {
@@ -324,6 +334,15 @@ priv fn PoolState.new(use_shared_ring: bool) -> PoolState {
         pinned_resident: []
         pinned_handles: []
         pinned_rings: []
+        compiler: .None
+        specialized_psos: Map.new()
+        depth_stencil_states: []
+        present_queue: .None
+        present_alloc: .None
+        present_cb: .None
+        present_arg_table: .None
+        present_pso: .None
+        present_pso_fmt: 0u32
     }
 }
 
@@ -428,6 +447,38 @@ priv fn PoolState.release_all(
 
     while (try p.pinned_rings.pop()) is .Ok(r) {
         r.close()
+    }
+    if std.mem.replace(mut p.present_pso, .None) is .Some(pso) {
+        port_metal4.release(pso.handle())
+    }
+    if std.mem.replace(mut p.present_arg_table, .None) is .Some(at) {
+        port_metal4.release(at.handle())
+    }
+    if std.mem.replace(mut p.present_cb, .None) is .Some(cb) {
+        port_metal4.release(cb.handle())
+    }
+    if std.mem.replace(mut p.present_alloc, .None) is .Some(al) {
+        port_metal4.release(al.handle())
+    }
+    if std.mem.replace(mut p.present_queue, .None) is .Some(q) {
+        port_metal4.release(q.handle())
+    }
+    p.present_pso_fmt = 0u32
+    let pk = p.specialized_psos.keys_view()
+    for i in 0u64..pk.len() {
+        if p.specialized_psos.lookup(pk[i]) is .Some(pso) {
+            port_metal4.release(pso.handle())
+        }
+    }
+    let empty_psos: Map<PsoVariantKey, port_metal4.RenderPipeline> = Map.new()
+    p.specialized_psos = empty_psos
+    for i in 0u64..p.depth_stencil_states.len() {
+        port_metal4.release(p.depth_stencil_states[i].1.handle())
+    }
+    let empty_dss: Vec<(port_metal4.DepthStencilDesc, port_metal4.DepthStencilState)> = []
+    p.depth_stencil_states = empty_dss
+    if std.mem.replace(mut p.compiler, .None) is .Some(comp) {
+        port_metal4.release(comp.handle())
     }
 }
 
@@ -590,17 +641,140 @@ fn validate_rgba8_image_len(width: u32, height: u32, bytes_len: u64) -> u64 fail
     row_bytes
 }
 
-fn UploadSession.upload_image(
+fn PoolState.ensure_compiler(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+) -> port_metal4.Compiler needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    if p.compiler is .Some(c) {
+        return c
+    }
+    let comp = try { port_metal4.Compiler.new(dev.dev)? } catch {
+        e => fail err_from_metal(e)
+    }
+    p.compiler = .Some(comp)
+    comp
+}
+
+fn PoolState.get_depth_stencil(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+    desc: port_metal4.DepthStencilDesc,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { OpenGlError } {
+    for i in 0u64..p.depth_stencil_states.len() {
+        if p.depth_stencil_states[i].0 == desc {
+            return p.depth_stencil_states[i].1
+        }
+    }
+    let dss = try { port_metal4.DepthStencilState.new(dev.dev, desc, "opengl-dss")? } catch {
+        e => fail err_from_metal(e)
+    }
+    p.depth_stencil_states.push((desc, dss))
+    dss
+}
+
+fn PoolState.ensure_present_resources(
+    mut p: PoolState,
+    dev: metal_core.device.Device,
+    pixel_format: u32,
+) -> (
+    port_metal4.CommandQueue,
+    port_metal4.CommandAllocator,
+    port_metal4.CommandBuffer,
+    port_metal4.ArgumentTable,
+    port_metal4.RenderPipeline,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let queue = match p.present_queue {
+        .Some(q) => q
+        .None => {
+            let q = try { port_metal4.CommandQueue.new(dev.dev)? } catch {
+                e => fail err_from_metal(e)
+            }
+            dev.attach_residency(q)
+            p.present_queue = .Some(q)
+            q
+        }
+    }
+    let alloc = match p.present_alloc {
+        .Some(a) => a
+        .None => {
+            let a = try { port_metal4.CommandAllocator.new(dev.dev)? } catch {
+                e => fail err_from_metal(e)
+            }
+            p.present_alloc = .Some(a)
+            a
+        }
+    }
+    let cb = match p.present_cb {
+        .Some(c) => c
+        .None => {
+            let c = try { port_metal4.CommandBuffer.new(dev.dev)? } catch {
+                e => fail err_from_metal(e)
+            }
+            p.present_cb = .Some(c)
+            c
+        }
+    }
+    let tbl = match p.present_arg_table {
+        .Some(t) => t
+        .None => {
+            let t = try { port_metal4.ArgumentTable.new(dev.dev, 0u32, 1u32, 0u32, true)? } catch {
+                e => fail err_from_metal(e)
+            }
+            p.present_arg_table = .Some(t)
+            t
+        }
+    }
+    let pso = match p.present_pso {
+        .Some(existing) if p.present_pso_fmt == pixel_format => existing
+        _ => {
+            let comp = p.ensure_compiler(dev)?
+            let lib = msl_library_on(dev.dev, PRESENT_BLIT_MSL)?
+            defer port_metal4.release(lib.handle())
+            let ca = port_metal4.ColorAttachmentDesc.opaque(pixel_format)
+            let created = try {
+                port_metal4.RenderPipeline.new_v2(
+                    comp,
+                    port_metal4.Archive.null(),
+                    port_metal4.PipelineSerializer.null(),
+                    lib, "_gl_present_vs",
+                    lib, "_gl_present_fs",
+                    [], [], [ca],
+                    port_metal4.RenderPipelineOpts.defaults(),
+                    "opengl-present-blit",
+                )?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+            if std.mem.replace(mut p.present_pso, .Some(created)) is .Some(old) {
+                port_metal4.release(old.handle())
+            }
+            p.present_pso_fmt = pixel_format
+            created
+        }
+    }
+    (queue, alloc, cb, tbl, pso)
+}
+
+fn UploadSession.upload_tex_fmt(
     mut s: UploadSession,
     dev: metal_core.device.Device,
     mut pool: PoolState,
+    pixel_format: u32,
+    bpp: u64,
     width: u32,
     height: u32,
     bytes: [u8],
     usage: u32,
 ) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
-    let row_bytes = validate_rgba8_image_len(width, height, bytes.len())?
-    let key = TexKey { width: width, height: height, usage: usage }
+    if width < 1u32 || width > MAX_TEXTURE_DIM || height < 1u32 || height > MAX_TEXTURE_DIM {
+        fail .InvalidInput { message: "invalid ${width}x${height} texture dimensions" }
+    }
+    let row_bytes = width.to_u64() * bpp
+    let expected = row_bytes * height.to_u64()
+    if bytes.len() != expected {
+        fail .InvalidInput { message: "invalid ${width}x${height} texture byte length (got ${bytes.len()}, expected $expected)" }
+    }
+    let key = TexKey { pixel_format, width, height, usage }
     let found_idx: Option<u64> = .None
     for i in 0u64..pool.free_textures.len() {
         if pool.free_textures[i].key == key {
@@ -615,12 +789,7 @@ fn UploadSession.upload_image(
             }
         }
         .None => {
-            let desc = port_metal4.TextureDesc.shared_2d(
-                port_metal4.PIXEL_FORMAT_RGBA8_UNORM,
-                width,
-                height,
-                usage,
-            )
+            let desc = port_metal4.TextureDesc.shared_2d(pixel_format, width, height, usage)
             let created = try { port_metal4.Texture.new(dev.dev, desc, "opengl-tex-2d")? } catch {
                 e => fail err_from_metal(e)
             }
@@ -628,14 +797,26 @@ fn UploadSession.upload_image(
             created
         }
     }
-    // Track before `replace_region` so `finish()` always returns or releases `tex`.
-    s.in_use_textures.push(CachedTex { key: key, tex: tex })
+    s.in_use_textures.push(CachedTex { key, tex })
     try {
         tex.replace_region(0u32, 0u32, 0u32, width, height, 1u32, 0u32, 0u32, bytes, row_bytes, 0u64)?
     } catch {
         e => fail err_from_metal(e)
     }
     tex
+}
+
+fn UploadSession.upload_image(
+    mut s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+    usage: u32,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let _ = validate_rgba8_image_len(width, height, bytes.len())?
+    s.upload_tex_fmt(dev, mut pool, port_metal4.PIXEL_FORMAT_RGBA8_UNORM, 4u64, width, height, bytes, usage)?
 }
 
 priv fn UploadSession.get_sampler(
@@ -683,6 +864,18 @@ fn UploadSession.bind_table(
     stage: shader_types.OpenGlStageMetadata,
     r: Resources,
 ) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    s.bind_table_checked(dev, mut pool, slot_idx, stage, "{}", r)?
+}
+
+fn UploadSession.bind_table_checked(
+    mut s: UploadSession,
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    slot_idx: u64,
+    stage: shader_types.OpenGlStageMetadata,
+    reflection_json: str,
+    r: Resources,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
     let .Some(tables) = pool.tables else {
         fail .Failed { message: "argument tables not initialized" }
     }
@@ -695,6 +888,9 @@ fn UploadSession.bind_table(
         }
         match u.sampler {
             .Some(smp_slot) => {
+                if is_cube_sampler_json(reflection_json, name) {
+                    fail .Unsupported { message: "runtime cubemap texture binding for samplerCube '$name' is not supported in 2D-only draw resources" }
+                }
                 let unit = value[0]
                 let .Some(t) = r.textures.lookup(unit) else {
                     fail .InvalidInput { message: "missing texture unit $unit for $name" }

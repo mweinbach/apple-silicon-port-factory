@@ -1,0 +1,860 @@
+/// Clean-room MIT/Apache-2.0 OpenGL Framebuffer Object (FBO), Renderbuffer
+/// Object (RBO), Sampler Object, mipmap generation, and blit implementation
+/// for `win32_opengl32`. Derived solely from the public Khronos OpenGL 4.1
+/// Core specification.
+namespace win32_opengl32
+
+@derive(Copy, Eq, Show)
+enum FboAttachKind {
+    None
+    Texture2D
+    Renderbuffer
+}
+
+@derive(Copy, Eq, Show)
+struct FboAttachment {
+    kind: FboAttachKind
+    id: u32
+    level: i32
+}
+
+fn FboAttachment.empty() -> FboAttachment {
+    FboAttachment { kind: .None, id: 0u32, level: 0 }
+}
+
+@derive(Copy, Eq, Show)
+struct GlFramebuffer {
+    color0: FboAttachment
+    depth: FboAttachment
+    stencil: FboAttachment
+}
+
+fn GlFramebuffer.new() -> GlFramebuffer {
+    GlFramebuffer {
+        color0: FboAttachment.empty()
+        depth: FboAttachment.empty()
+        stencil: FboAttachment.empty()
+    }
+}
+
+struct GlRenderbuffer {
+    width: u32
+    height: u32
+    internal_format: u32
+    rgba: Vec<u8>
+    depth: Vec<u8>
+    stencil: Vec<u8>
+}
+
+fn GlRenderbuffer.empty() -> GlRenderbuffer {
+    GlRenderbuffer {
+        width: 0u32
+        height: 0u32
+        internal_format: GL_RGBA8
+        rgba: []
+        depth: []
+        stencil: []
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct GlSampler {
+    min_filter: u32
+    mag_filter: u32
+    wrap_s: u32
+    wrap_t: u32
+    wrap_r: u32
+}
+
+fn GlSampler.new() -> GlSampler {
+    GlSampler {
+        min_filter: GL_NEAREST_MIPMAP_LINEAR
+        mag_filter: GL_LINEAR
+        wrap_s: GL_REPEAT
+        wrap_t: GL_REPEAT
+        wrap_r: GL_REPEAT
+    }
+}
+
+fn make_depth_buffer(width: u32, height: u32, clear_val: f32) -> Vec<u8> {
+    let n = width.to_u64() * height.to_u64()
+    let out = Vec.zeroed_u8(n * 4u64)
+    let bits = std.f32.to_bits(clear_val)
+    let b0 = (bits & 0xFFu32).to_u8()
+    let b1 = ((bits >> 8) & 0xFFu32).to_u8()
+    let b2 = ((bits >> 16) & 0xFFu32).to_u8()
+    let b3 = ((bits >> 24) & 0xFFu32).to_u8()
+    for i in 0u64..n {
+        let o = i * 4u64
+        out[o] = b0
+        out[o + 1u64] = b1
+        out[o + 2u64] = b2
+        out[o + 3u64] = b3
+    }
+    out
+}
+
+fn make_stencil_buffer(width: u32, height: u32, clear_val: u8) -> Vec<u8> {
+    let n = width.to_u64() * height.to_u64()
+    let out = Vec.zeroed_u8(n)
+    if clear_val != 0u8 {
+        for i in 0u64..n {
+            out[i] = clear_val
+        }
+    }
+    out
+}
+
+priv fn is_valid_fbo_target(t: u32) -> bool {
+    t == GL_FRAMEBUFFER || t == GL_DRAW_FRAMEBUFFER || t == GL_READ_FRAMEBUFFER
+}
+
+priv fn is_depth_rbo_format(fmt: u32) -> bool {
+    fmt == GL_DEPTH_COMPONENT || fmt == GL_DEPTH_COMPONENT16 || fmt == GL_DEPTH_COMPONENT24
+        || fmt == GL_DEPTH_COMPONENT32F || fmt == GL_DEPTH_STENCIL || fmt == GL_DEPTH24_STENCIL8
+        || fmt == GL_DEPTH32F_STENCIL8
+}
+
+priv fn is_stencil_rbo_format(fmt: u32) -> bool {
+    fmt == GL_STENCIL_INDEX8 || fmt == GL_DEPTH_STENCIL || fmt == GL_DEPTH24_STENCIL8
+        || fmt == GL_DEPTH32F_STENCIL8
+}
+
+priv fn is_color_rbo_format(fmt: u32) -> bool {
+    fmt == GL_RGBA || fmt == GL_RGBA8 || fmt == GL_RGB || fmt == GL_RGB8
+        || fmt == GL_SRGB8_ALPHA8 || fmt == GL_R8 || fmt == GL_RG8 || fmt == GL_RGBA16F || fmt == GL_RGBA32F
+}
+
+priv fn attachment_dims(sg: ShareGroup, att: FboAttachment) -> Option<(u32, u32)> {
+    match att.kind {
+        .None => .None
+        .Texture2D => {
+            let t = sg.textures.get_view(att.id)?
+            if t.width == 0u32 || t.height == 0u32 { return .None }
+            .Some((t.width, t.height))
+        }
+        .Renderbuffer => {
+            let r = sg.rbos.get_view(att.id)?
+            if r.width == 0u32 || r.height == 0u32 { return .None }
+            .Some((r.width, r.height))
+        }
+    }
+}
+
+fn check_fbo_status_internal(ctx: GlContext, sg: ShareGroup, fbo_id: u32) -> u32 {
+    if fbo_id == 0u32 {
+        return GL_FRAMEBUFFER_COMPLETE
+    }
+    let .Some(fbo) = ctx.fbos.get_view(fbo_id) else {
+        return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+    }
+    let any = false
+    let ref_w: u32 = 0u32
+    let ref_h: u32 = 0u32
+    if fbo.color0.kind != .None {
+        let .Some((w, h)) = attachment_dims(sg, fbo.color0) else {
+            return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        }
+        ref_w = w
+        ref_h = h
+        any = true
+    }
+    if fbo.depth.kind != .None {
+        let .Some((w, h)) = attachment_dims(sg, fbo.depth) else {
+            return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        }
+        if !any { ref_w = w; ref_h = h; any = true }
+        else if w != ref_w || h != ref_h { return GL_FRAMEBUFFER_UNSUPPORTED }
+    }
+    if fbo.stencil.kind != .None {
+        let .Some((w, h)) = attachment_dims(sg, fbo.stencil) else {
+            return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        }
+        if !any { ref_w = w; ref_h = h; any = true }
+        else if w != ref_w || h != ref_h { return GL_FRAMEBUFFER_UNSUPPORTED }
+    }
+    if !any || ref_w == 0u32 || ref_h == 0u32 {
+        return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+    }
+    GL_FRAMEBUFFER_COMPLETE
+}
+
+struct ActiveTargetBuffers {
+    fbo_id: u32
+    width: u32
+    height: u32
+    rgba: Vec<u8>
+    depth: Vec<u8>
+    stencil: Vec<u8>
+    has_color: bool
+    has_depth: bool
+    has_stencil: bool
+}
+
+fn load_fbo_buffers(ctx: GlContext, sg: ShareGroup, fbo_id: u32) -> Option<ActiveTargetBuffers> {
+    if check_fbo_status_internal(ctx, sg, fbo_id) != GL_FRAMEBUFFER_COMPLETE {
+        return .None
+    }
+    if fbo_id == 0u32 {
+        return .Some(ActiveTargetBuffers {
+            fbo_id: 0u32
+            width: ctx.fb_width
+            height: ctx.fb_height
+            rgba: ctx.fb_rgba.clone()
+            depth: ctx.fb_depth.clone()
+            stencil: ctx.fb_stencil.clone()
+            has_color: true
+            has_depth: true
+            has_stencil: true
+        })
+    }
+    let fbo = ctx.fbos.get_view(fbo_id)?
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let rgba: Vec<u8> = []
+    let depth: Vec<u8> = []
+    let stencil: Vec<u8> = []
+    let has_color = false
+    let has_depth = false
+    let has_stencil = false
+    match fbo.color0.kind {
+        .Texture2D => {
+            let t = sg.textures.get_view(fbo.color0.id)?
+            w = t.width; h = t.height
+            rgba = t.pixels.clone()
+            has_color = true
+        }
+        .Renderbuffer => {
+            let r = sg.rbos.get_view(fbo.color0.id)?
+            w = r.width; h = r.height
+            rgba = r.rgba.clone()
+            has_color = true
+        }
+        .None => {}
+    }
+    match fbo.depth.kind {
+        .Texture2D => {
+            let t = sg.textures.get_view(fbo.depth.id)?
+            if w == 0u32 { w = t.width; h = t.height }
+            depth = t.pixels.clone()
+            has_depth = true
+        }
+        .Renderbuffer => {
+            let r = sg.rbos.get_view(fbo.depth.id)?
+            if w == 0u32 { w = r.width; h = r.height }
+            depth = r.depth.clone()
+            has_depth = true
+        }
+        .None => {}
+    }
+    match fbo.stencil.kind {
+        .Renderbuffer => {
+            let r = sg.rbos.get_view(fbo.stencil.id)?
+            if w == 0u32 { w = r.width; h = r.height }
+            stencil = r.stencil.clone()
+            has_stencil = true
+        }
+        _ => {}
+    }
+    if !has_color {
+        rgba = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    }
+    .Some(ActiveTargetBuffers {
+        fbo_id, width: w, height: h, rgba, depth, stencil, has_color, has_depth, has_stencil,
+    })
+}
+
+fn store_fbo_buffers(mut ctx: GlContext, mut sg: ShareGroup, move buf: ActiveTargetBuffers) {
+    if buf.fbo_id == 0u32 {
+        ctx.fb_rgba = move buf.rgba
+        ctx.fb_depth = move buf.depth
+        ctx.fb_stencil = move buf.stencil
+        return
+    }
+    let .Some(fbo) = ctx.fbos.get_view(buf.fbo_id) else { return }
+    let c0 = fbo.color0
+    let da = fbo.depth
+    let sa = fbo.stencil
+    if buf.has_color {
+        if c0.kind == .Texture2D {
+            if sg.textures.remove(c0.id) is .Some(t) {
+                t.pixels = buf.rgba.clone()
+                sg.textures.insert(c0.id, move t)
+            }
+        } else if c0.kind == .Renderbuffer {
+            if sg.rbos.remove(c0.id) is .Some(r) {
+                r.rgba = buf.rgba.clone()
+                sg.rbos.insert(c0.id, move r)
+            }
+        }
+    }
+    if buf.has_depth {
+        if da.kind == .Texture2D {
+            if sg.textures.remove(da.id) is .Some(t) {
+                t.pixels = buf.depth.clone()
+                sg.textures.insert(da.id, move t)
+            }
+        } else if da.kind == .Renderbuffer {
+            if sg.rbos.remove(da.id) is .Some(r) {
+                r.depth = buf.depth.clone()
+                sg.rbos.insert(da.id, move r)
+            }
+        }
+    }
+    if buf.has_stencil && sa.kind == .Renderbuffer {
+        if sg.rbos.remove(sa.id) is .Some(r) {
+            r.stencil = buf.stencil.clone()
+            sg.rbos.insert(sa.id, move r)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FBO exports
+// ---------------------------------------------------------------------------
+
+pub fn gl_gen_framebuffers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if n > 0 {
+        if ids_va == 0u64 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else {
+            for i in 0u64..n.to_u64() {
+                let id = ctx.next_fbo_id
+                ctx.next_fbo_id += 1u32
+                ctx.fbos.insert(id, GlFramebuffer.new())
+                if checked_offset(ids_va, i, 4u64) is .Some(dst) {
+                    let _ = guest_wr_u32(dst, id)
+                }
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_delete_framebuffers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if n < 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if n > 0 && ids_va != 0u64 {
+        for i in 0u64..n.to_u64() {
+            let .Some(src) = checked_offset(ids_va, i, 4u64) else { break }
+            let .Some(id) = guest_rd_u32(src) else { break }
+            if id == 0u32 { continue }
+            let _ = ctx.fbos.remove(id)
+            if ctx.bound_draw_fbo == id { ctx.bound_draw_fbo = 0u32 }
+            if ctx.bound_read_fbo == id { ctx.bound_read_fbo = 0u32 }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_bind_framebuffer(mut st: OpenGl32State, target: u32, framebuffer: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !is_valid_fbo_target(target) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if framebuffer != 0u32 && !ctx.fbos.contains(framebuffer) {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else {
+        if target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER {
+            ctx.bound_draw_fbo = framebuffer
+        }
+        if target == GL_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER {
+            ctx.bound_read_fbo = framebuffer
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_is_framebuffer(st: OpenGl32State, framebuffer: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if framebuffer == 0u32 { return 0u8 }
+    let .Some(idx) = current_ctx_idx(st) else { return 0u8 }
+    match st.contexts[idx] {
+        .Some(ctx) => if ctx.fbos.contains(framebuffer) { 1u8 } else { 0u8 }
+        .None => 0u8
+    }
+}
+
+pub fn gl_framebuffer_texture_2d(
+    mut st: OpenGl32State,
+    target: u32,
+    attachment: u32,
+    textarget: u32,
+    texture: u32,
+    level: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if !is_valid_fbo_target(target) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if texture != 0u32 && textarget != GL_TEXTURE_2D {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if level != 0 {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        let fbo_id = if target == GL_READ_FRAMEBUFFER { ctx.bound_read_fbo } else { ctx.bound_draw_fbo }
+        if fbo_id == 0u32 {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else {
+            let tex_ok = if texture == 0u32 {
+                true
+            } else {
+                match st.share_groups[sg_idx] {
+                    .Some(sg) => sg.textures.contains(texture)
+                    .None => false
+                }
+            }
+            if !tex_ok {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else if ctx.fbos.remove(fbo_id) is .Some(fbo) {
+                let att = if texture == 0u32 {
+                    FboAttachment.empty()
+                } else {
+                    FboAttachment { kind: .Texture2D, id: texture, level }
+                }
+                match attachment {
+                    GL_COLOR_ATTACHMENT0 => fbo.color0 = att
+                    GL_DEPTH_ATTACHMENT => fbo.depth = att
+                    GL_STENCIL_ATTACHMENT => fbo.stencil = att
+                    GL_DEPTH_STENCIL_ATTACHMENT => { fbo.depth = att; fbo.stencil = att }
+                    _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+                }
+                ctx.fbos.insert(fbo_id, fbo)
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_framebuffer_renderbuffer(
+    mut st: OpenGl32State,
+    target: u32,
+    attachment: u32,
+    renderbuffertarget: u32,
+    renderbuffer: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if !is_valid_fbo_target(target) || (renderbuffer != 0u32 && renderbuffertarget != GL_RENDERBUFFER) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        let fbo_id = if target == GL_READ_FRAMEBUFFER { ctx.bound_read_fbo } else { ctx.bound_draw_fbo }
+        if fbo_id == 0u32 {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else {
+            let rbo_ok = if renderbuffer == 0u32 {
+                true
+            } else {
+                match st.share_groups[sg_idx] {
+                    .Some(sg) => sg.rbos.contains(renderbuffer)
+                    .None => false
+                }
+            }
+            if !rbo_ok {
+                ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+            } else if ctx.fbos.remove(fbo_id) is .Some(fbo) {
+                let att = if renderbuffer == 0u32 {
+                    FboAttachment.empty()
+                } else {
+                    FboAttachment { kind: .Renderbuffer, id: renderbuffer, level: 0 }
+                }
+                match attachment {
+                    GL_COLOR_ATTACHMENT0 => fbo.color0 = att
+                    GL_DEPTH_ATTACHMENT => fbo.depth = att
+                    GL_STENCIL_ATTACHMENT => fbo.stencil = att
+                    GL_DEPTH_STENCIL_ATTACHMENT => { fbo.depth = att; fbo.stencil = att }
+                    _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+                }
+                ctx.fbos.insert(fbo_id, fbo)
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_check_framebuffer_status(mut st: OpenGl32State, target: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return 0u32 }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return 0u32 }
+    let sg_idx = ctx.share_group_idx
+    let res: u32 = 0u32
+    if !is_valid_fbo_target(target) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if st.share_groups[sg_idx] is .Some(sg) {
+        let fbo_id = if target == GL_READ_FRAMEBUFFER { ctx.bound_read_fbo } else { ctx.bound_draw_fbo }
+        res = check_fbo_status_internal(ctx, sg, fbo_id)
+    }
+    st.contexts[idx] = .Some(move ctx)
+    res
+}
+
+pub fn gl_blit_framebuffer(
+    mut st: OpenGl32State,
+    src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
+    dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32,
+    mask: u32, filter: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if filter != GL_NEAREST && filter != GL_LINEAR {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        let src_opt = load_fbo_buffers(ctx, sg, ctx.bound_read_fbo)
+        let dst_opt = load_fbo_buffers(ctx, sg, ctx.bound_draw_fbo)
+        match (move src_opt, move dst_opt) {
+            (.Some(sb), .Some(db)) => {
+                let dw = dst_x1 - dst_x0
+                let dh = dst_y1 - dst_y0
+                let sw = src_x1 - src_x0
+                let sh = src_y1 - src_y0
+                if (mask & GL_COLOR_BUFFER_BIT) != 0u32 && dw != 0 && dh != 0 && sw != 0 && sh != 0 && sb.has_color && db.has_color {
+                    let dx_min = std.num.min(dst_x0, dst_x1)
+                    let dx_max = std.num.max(dst_x0, dst_x1)
+                    let dy_min = std.num.min(dst_y0, dst_y1)
+                    let dy_max = std.num.max(dst_y0, dst_y1)
+                    let adw = (dx_max - dx_min).to_f64()
+                    let adh = (dy_max - dy_min).to_f64()
+                    for dy in dy_min..dy_max {
+                        if dy < 0 || dy >= db.height.to_i32() { continue }
+                        let v = (dy - dst_y0).to_f64() / dh.to_f64()
+                        let sy = std.f64.floor(src_y0.to_f64() + v * sh.to_f64()).to_i32_sat()
+                        if sy < 0 || sy >= sb.height.to_i32() { continue }
+                        for dx in dx_min..dx_max {
+                            if dx < 0 || dx >= db.width.to_i32() { continue }
+                            let u = (dx - dst_x0).to_f64() / dw.to_f64()
+                            let sx = std.f64.floor(src_x0.to_f64() + u * sw.to_f64()).to_i32_sat()
+                            if sx < 0 || sx >= sb.width.to_i32() { continue }
+                            let so = (sy.to_u64() * sb.width.to_u64() + sx.to_u64()) * 4u64
+                            let doff = (dy.to_u64() * db.width.to_u64() + dx.to_u64()) * 4u64
+                            db.rgba[doff] = sb.rgba[so]
+                            db.rgba[doff + 1u64] = sb.rgba[so + 1u64]
+                            db.rgba[doff + 2u64] = sb.rgba[so + 2u64]
+                            db.rgba[doff + 3u64] = sb.rgba[so + 3u64]
+                        }
+                    }
+                    let _ = (adw, adh)
+                }
+                store_fbo_buffers(mut ctx, mut sg, move db)
+            }
+            _ => ctx_set_error(mut ctx, GL_INVALID_FRAMEBUFFER_OPERATION)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// RBO exports
+// ---------------------------------------------------------------------------
+
+pub fn gl_gen_renderbuffers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 && ids_va != 0u64 {
+            for i in 0u64..n.to_u64() {
+                let id = sg.next_rbo_id
+                sg.next_rbo_id += 1u32
+                sg.rbos.insert(id, GlRenderbuffer.empty())
+                if checked_offset(ids_va, i, 4u64) is .Some(dst) {
+                    let _ = guest_wr_u32(dst, id)
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_delete_renderbuffers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 && ids_va != 0u64 {
+            for i in 0u64..n.to_u64() {
+                let .Some(src) = checked_offset(ids_va, i, 4u64) else { break }
+                let .Some(id) = guest_rd_u32(src) else { break }
+                if id == 0u32 { continue }
+                let _ = sg.rbos.remove(id)
+                if ctx.bound_rbo == id { ctx.bound_rbo = 0u32 }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_bind_renderbuffer(mut st: OpenGl32State, target: u32, renderbuffer: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_RENDERBUFFER {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if renderbuffer == 0u32 {
+        ctx.bound_rbo = 0u32
+    } else {
+        let ok = match st.share_groups[sg_idx] {
+            .Some(sg) => sg.rbos.contains(renderbuffer)
+            .None => false
+        }
+        if ok { ctx.bound_rbo = renderbuffer } else { ctx_set_error(mut ctx, GL_INVALID_OPERATION) }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_is_renderbuffer(st: OpenGl32State, renderbuffer: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if renderbuffer == 0u32 { return 0u8 }
+    let .Some(idx) = current_ctx_idx(st) else { return 0u8 }
+    let sg_idx: u64 = match st.contexts[idx] {
+        .Some(c) => c.share_group_idx
+        .None => return 0u8
+    }
+    match st.share_groups[sg_idx] {
+        .Some(sg) => if sg.rbos.contains(renderbuffer) { 1u8 } else { 0u8 }
+        .None => 0u8
+    }
+}
+
+pub fn gl_renderbuffer_storage(
+    mut st: OpenGl32State,
+    target: u32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_RENDERBUFFER {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if width < 0 || height < 0 || width.to_u32() > MAX_SURFACE_DIM || height.to_u32() > MAX_SURFACE_DIM {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if !is_color_rbo_format(internal_format) && !is_depth_rbo_format(internal_format) && !is_stencil_rbo_format(internal_format) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if ctx.bound_rbo == 0u32 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        let w = width.to_u32()
+        let h = height.to_u32()
+        if sg.rbos.remove(ctx.bound_rbo) is .Some(rbo) {
+            rbo.width = w
+            rbo.height = h
+            rbo.internal_format = internal_format
+            rbo.rgba = if is_color_rbo_format(internal_format) { Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64) } else { [] }
+            rbo.depth = if is_depth_rbo_format(internal_format) { make_depth_buffer(w, h, 1.0f32) } else { [] }
+            rbo.stencil = if is_stencil_rbo_format(internal_format) { make_stencil_buffer(w, h, 0u8) } else { [] }
+            sg.rbos.insert(ctx.bound_rbo, move rbo)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_get_renderbuffer_parameteriv(
+    mut st: OpenGl32State,
+    target: u32,
+    pname: u32,
+    params_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_RENDERBUFFER {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if ctx.bound_rbo == 0u32 || params_va == 0u64 {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else if st.share_groups[sg_idx] is .Some(sg) {
+        if sg.rbos.get_view(ctx.bound_rbo) is .Some(rbo) {
+            match pname {
+                GL_RENDERBUFFER_WIDTH => { let _ = guest_wr_i32(params_va, rbo.width.cast_signed()) }
+                GL_RENDERBUFFER_HEIGHT => { let _ = guest_wr_i32(params_va, rbo.height.cast_signed()) }
+                GL_RENDERBUFFER_INTERNAL_FORMAT => { let _ = guest_wr_i32(params_va, rbo.internal_format.cast_signed()) }
+                _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            }
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Sampler objects & mipmap generation
+// ---------------------------------------------------------------------------
+
+pub fn gl_gen_samplers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 && ids_va != 0u64 {
+            for i in 0u64..n.to_u64() {
+                let id = sg.next_sampler_id
+                sg.next_sampler_id += 1u32
+                sg.samplers.insert(id, GlSampler.new())
+                if checked_offset(ids_va, i, 4u64) is .Some(dst) {
+                    let _ = guest_wr_u32(dst, id)
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_delete_samplers(mut st: OpenGl32State, n: i32, ids_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if n < 0 {
+            ctx_set_error(mut ctx, GL_INVALID_VALUE)
+        } else if n > 0 && ids_va != 0u64 {
+            for i in 0u64..n.to_u64() {
+                let .Some(src) = checked_offset(ids_va, i, 4u64) else { break }
+                let .Some(id) = guest_rd_u32(src) else { break }
+                if id == 0u32 { continue }
+                let _ = sg.samplers.remove(id)
+                for u in 0u64..GL_TEXTURE_UNIT_COUNT.to_u64() {
+                    if ctx.bound_samplers[u] == id { ctx.bound_samplers[u] = 0u32 }
+                }
+            }
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_bind_sampler(mut st: OpenGl32State, unit: u32, sampler: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if unit >= GL_TEXTURE_UNIT_COUNT {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else if sampler == 0u32 {
+        ctx.bound_samplers[unit.to_u64()] = 0u32
+    } else {
+        let ok = match st.share_groups[sg_idx] {
+            .Some(sg) => sg.samplers.contains(sampler)
+            .None => false
+        }
+        if ok { ctx.bound_samplers[unit.to_u64()] = sampler } else { ctx_set_error(mut ctx, GL_INVALID_OPERATION) }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_is_sampler(st: OpenGl32State, sampler: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if sampler == 0u32 { return 0u8 }
+    let .Some(idx) = current_ctx_idx(st) else { return 0u8 }
+    let sg_idx: u64 = match st.contexts[idx] {
+        .Some(c) => c.share_group_idx
+        .None => return 0u8
+    }
+    match st.share_groups[sg_idx] {
+        .Some(sg) => if sg.samplers.contains(sampler) { 1u8 } else { 0u8 }
+        .None => 0u8
+    }
+}
+
+pub fn gl_sampler_parameteri(
+    mut st: OpenGl32State,
+    sampler: u32,
+    pname: u32,
+    param: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        if sg.samplers.remove(sampler) is .Some(smp) {
+            let pv = param.cast_unsigned()
+            match pname {
+                GL_TEXTURE_MIN_FILTER => smp.min_filter = pv
+                GL_TEXTURE_MAG_FILTER => smp.mag_filter = pv
+                GL_TEXTURE_WRAP_S => smp.wrap_s = pv
+                GL_TEXTURE_WRAP_T => smp.wrap_t = pv
+                GL_TEXTURE_WRAP_R => smp.wrap_r = pv
+                _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
+            }
+            sg.samplers.insert(sampler, smp)
+        } else {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_sampler_parameterf(
+    mut st: OpenGl32State,
+    sampler: u32,
+    pname: u32,
+    param: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    gl_sampler_parameteri(mut st, sampler, pname, std.f32.round(param).to_i32_sat())
+}
+
+/// `glGenerateMipmap(target)` — generates a complete 2x2 box-filtered mip chain on CPU storage.
+pub fn gl_generate_mipmap(mut st: OpenGl32State, target: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let sg_idx = ctx.share_group_idx
+    if target != GL_TEXTURE_2D {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
+        let tid = ctx.bound_textures_2d[ctx.active_texture.to_u64()]
+        if tid == 0u32 {
+            ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        } else if sg.textures.remove(tid) is .Some(tex) {
+            if tex.width > 0u32 && tex.height > 0u32 {
+                let mips: Vec<(u32, u32, Vec<u8>)> = []
+                let cw = tex.width
+                let ch = tex.height
+                let cur = tex.pixels.clone()
+                while cw > 1u32 || ch > 1u32 {
+                    let nw = std.num.max(cw / 2u32, 1u32)
+                    let nh = std.num.max(ch / 2u32, 1u32)
+                    let next = Vec.zeroed_u8(nw.to_u64() * nh.to_u64() * 4u64)
+                    for y in 0u32..nh {
+                        let sy0 = y * 2u32
+                        let sy1 = std.num.min(sy0 + 1u32, ch - 1u32)
+                        for x in 0u32..nw {
+                            let sx0 = x * 2u32
+                            let sx1 = std.num.min(sx0 + 1u32, cw - 1u32)
+                            let o00 = (sy0.to_u64() * cw.to_u64() + sx0.to_u64()) * 4u64
+                            let o10 = (sy0.to_u64() * cw.to_u64() + sx1.to_u64()) * 4u64
+                            let o01 = (sy1.to_u64() * cw.to_u64() + sx0.to_u64()) * 4u64
+                            let o11 = (sy1.to_u64() * cw.to_u64() + sx1.to_u64()) * 4u64
+                            let doff = (y.to_u64() * nw.to_u64() + x.to_u64()) * 4u64
+                            for c in 0u64..4u64 {
+                                let sum = cur[o00 + c].to_u32() + cur[o10 + c].to_u32() + cur[o01 + c].to_u32() + cur[o11 + c].to_u32() + 2u32
+                                next[doff + c] = (sum / 4u32).to_u8()
+                            }
+                        }
+                    }
+                    cur = next.clone()
+                    mips.push((nw, nh, move next))
+                    cw = nw
+                    ch = nh
+                }
+                tex.mip_levels = move mips
+            }
+            sg.textures.insert(tid, move tex)
+        }
+        st.share_groups[sg_idx] = .Some(move sg)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}

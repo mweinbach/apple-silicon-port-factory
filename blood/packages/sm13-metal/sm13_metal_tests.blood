@@ -1288,3 +1288,332 @@ test "recipe writer recording pso hooks and directory store capture" {
         assert (try replay_stage_on(.None, compiled_ios, false)).is_err()
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. W18 parity: extended formats, CAMetalLayer present, MRT, instancing, FFP
+// ---------------------------------------------------------------------------
+
+test "extended color and depth formats and present_to_layer validation" {
+    // Extended color RT formats & bpp
+    assert d3d_target_pixel_format(D3DFMT_A8R8G8B8)? == port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_X8R8G8B8)? == port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_R5G6B5)? == MTL_PIXEL_FORMAT_B5G6R5_UNORM
+    assert d3d_target_pixel_format(D3DFMT_A8B8G8R8)? == port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_X8B8G8R8)? == port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_A16B16G16R16F)? == port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+    assert d3d_target_pixel_format(D3DFMT_A32B32G32R32F)? == port_metal4.PIXEL_FORMAT_RGBA32_FLOAT
+    assert d3d_target_bpp(D3DFMT_R5G6B5)? == 2u64
+    assert d3d_target_bpp(D3DFMT_A8R8G8B8)? == 4u64
+    assert d3d_target_bpp(D3DFMT_A16B16G16R16F)? == 8u64
+    assert d3d_target_bpp(D3DFMT_A32B32G32R32F)? == 16u64
+
+    let t565 = d3d_texture_format(0, D3DFMT_R5G6B5, false)?
+    assert t565.pixel_format == MTL_PIXEL_FORMAT_B5G6R5_UNORM && t565.bpp == 2u64 && !t565.has_swizzle
+    let t16f = d3d_texture_format(0, D3DFMT_A16B16G16R16F, false)?
+    assert t16f.pixel_format == port_metal4.PIXEL_FORMAT_RGBA16_FLOAT && t16f.bpp == 8u64
+    let t32f = d3d_texture_format(0, D3DFMT_A32B32G32R32F, false)?
+    assert t32f.pixel_format == port_metal4.PIXEL_FORMAT_RGBA32_FLOAT && t32f.bpp == 16u64
+
+    // Apple Silicon Metal 4 depth/stencil mappings
+    assert d3d_depth_pixel_format(D3DFMT_D24S8)? == port_metal4.PIXEL_FORMAT_DEPTH32_STENCIL8
+    assert d3d_depth_pixel_format(D3DFMT_D32F_LOCKABLE)? == port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT
+    assert d3d_depth_pixel_format(D3DFMT_D16)? == port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT
+    assert (try d3d_depth_pixel_format(D3DFMT_A8R8G8B8)).is_err()
+
+    // Non-Copy sizes for >64B types
+    assert std.mem.size_of<InstanceSpec>() > 64u64
+    assert std.mem.size_of<MrtTarget>() <= 64u64
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        let px16 = repeat_px([10u8, 20, 30, 255], 4)
+        // Null, misaligned, zero-dim, and wrong-length layer calls return false before retaining.
+        assert !present_to_layer(0u64, px16, 2, 2, 0)
+        assert !present_to_layer(3u64, px16, 2, 2, 0)
+        assert !present_to_layer(0x1000u64, px16, 0, 2, 0)
+        assert !present_to_layer(0x1000u64, px16, 2, 0, 0)
+        assert !present_to_layer(0x1000u64, [1u8, 2, 3], 2, 2, 0)
+
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        assert !ctx.present_to_layer(0u64, px16, 2, 2, 0)
+        assert !ctx.present_to_layer(5u64, px16, 2, 2, 0)
+        assert !ctx.present_to_layer(0x1000u64, [0u8], 2, 2, 0)
+
+        // Live CAMetalLayer presentation (succeeds when nextDrawable is available, else clean false).
+        let layer = port_metal4.MetalLayer.new()?
+        defer port_metal4.release(layer.handle())
+        let raw_layer = layer.handle().bits()
+        let _ = ctx.present_to_layer(raw_layer, px16, 2, 2, 0)
+        let _ = ctx.present_to_layer(raw_layer, px16, 2, 2, 1)
+        // Second call with mismatched buffer size still returns false cleanly.
+        assert !ctx.present_to_layer(raw_layer, [0u8, 0, 0, 0], 2, 2, 0)
+
+        let ctx_after = ctx.clone()
+        ctx.close()
+        assert !ctx_after.present_to_layer(raw_layer, px16, 2, 2, 0)
+    }
+}
+
+test "live gpu draw_ext extended formats mrt and hardware instancing" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        // vs_3_0 pass-through position (v0 -> o0)
+        let vs_p = ctx.compile_words([
+            0xfffe0300,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x80000000, 0xe00f0000,
+            0x02000001, 0xe00f0000, 0x90e40000,
+            0xffff,
+        ], .Vertex, true)?
+        defer vs_p.close()
+
+        // ps_3_0 outputting c0 to oC0
+        let ps_c0 = ctx.compile_words([
+            0xffff0300,
+            0x02000001, 0x800f0800, 0xa0e40000,
+            0xffff,
+        ], .Fragment, true)?
+        defer ps_c0.close()
+
+        let g = fullscreen_triangle_geom()
+        let raster = basic_raster(2, 2)
+
+        // 1. R5G6B5 exact bit order: red=0xF800, green=0x07E0, blue=0x001F
+        let rgb_cols: [[f32; 4]; 3] = [
+            [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+            [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+            [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+        ]
+        let rgb_want: [u16; 3] = [0xF800u16, 0x07E0u16, 0x001Fu16]
+        for ci in 0u64..3u64 {
+            let ps_st = Stage { constants: ps_c0.translation().bindings.pack_constants([rgb_cols[ci]], [], [])?, textures: [] }
+            let ext565 = DrawExt {
+                targets: [MrtTarget { width: 2, height: 2, format: D3DFMT_R5G6B5 }]
+                instance: InstanceSpec.single()
+            }
+            let out565 = ctx.draw_ext(vs_p, Stage.empty(), ps_c0, ps_st, g, raster, ext565, [repeat_u8(0, 8)])?
+            assert out565.len() == 1 && out565[0].len() == 8
+            let got = out565[0][0].to_u16() | (out565[0][1].to_u16() << 8)
+            assert got == rgb_want[ci]
+        }
+
+        // 2. A8B8G8R8 (RGBA byte order)
+        let ps_rgba = Stage {
+            constants: ps_c0.translation().bindings.pack_constants([[1.0f32, 0.0f32, 0.5f32, 1.0f32]], [], [])?
+            textures: []
+        }
+        let out_rgba = ctx.draw_ext(
+            vs_p, Stage.empty(), ps_c0, ps_rgba, g, raster,
+            DrawExt { targets: [MrtTarget { width: 2, height: 2, format: D3DFMT_A8B8G8R8 }], instance: InstanceSpec.single() },
+            [repeat_u8(0, 16)],
+        )?
+        assert out_rgba[0][0] == 255u8 && out_rgba[0][1] == 0u8 && out_rgba[0][2] == 128u8 && out_rgba[0][3] == 255u8
+
+        // 3. A16B16G16R16F (half-float HDR > 1.0 preserved)
+        let ps_hdr = Stage {
+            constants: ps_c0.translation().bindings.pack_constants([[2.0f32, 0.5f32, -1.0f32, 1.0f32]], [], [])?
+            textures: []
+        }
+        let out_16f = ctx.draw_ext(
+            vs_p, Stage.empty(), ps_c0, ps_hdr, g, raster,
+            DrawExt { targets: [MrtTarget { width: 2, height: 2, format: D3DFMT_A16B16G16R16F }], instance: InstanceSpec.single() },
+            [repeat_u8(0, 32)],
+        )?
+        let r16 = out_16f[0][0].to_u16() | (out_16f[0][1].to_u16() << 8)
+        let g16 = out_16f[0][2].to_u16() | (out_16f[0][3].to_u16() << 8)
+        let b16 = out_16f[0][4].to_u16() | (out_16f[0][5].to_u16() << 8)
+        let a16 = out_16f[0][6].to_u16() | (out_16f[0][7].to_u16() << 8)
+        assert r16 == 0x4000u16 && g16 == 0x3800u16 && b16 == 0xBC00u16 && a16 == 0x3C00u16
+
+        // 4. A32B32G32R32F (exact IEEE-754 float32)
+        let out_32f = ctx.draw_ext(
+            vs_p, Stage.empty(), ps_c0, ps_hdr, g, raster,
+            DrawExt { targets: [MrtTarget { width: 2, height: 2, format: D3DFMT_A32B32G32R32F }], instance: InstanceSpec.single() },
+            [repeat_u8(0, 64)],
+        )?
+        assert port_bytes.read_u32_le(out_32f[0], 0)? == std.f32.to_bits(2.0f32)
+        assert port_bytes.read_u32_le(out_32f[0], 4)? == std.f32.to_bits(0.5f32)
+        assert port_bytes.read_u32_le(out_32f[0], 8)? == std.f32.to_bits(-1.0f32)
+        assert port_bytes.read_u32_le(out_32f[0], 12)? == std.f32.to_bits(1.0f32)
+
+        // 5. MRT (2 targets: oC0 = c0 red, oC1 = c1 green)
+        let ps_mrt = ctx.compile_words([
+            0xffff0300,
+            0x02000001, 0x800f0800, 0xa0e40000,
+            0x02000001, 0x800f0801, 0xa0e40001,
+            0xffff,
+        ], .Fragment, true)?
+        defer ps_mrt.close()
+        let ps_mrt_st = Stage {
+            constants: ps_mrt.translation().bindings.pack_constants(
+                [[1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 1.0f32, 0.0f32, 1.0f32]],
+                [],
+                [],
+            )?
+            textures: []
+        }
+        let out_mrt = ctx.draw_ext(
+            vs_p, Stage.empty(), ps_mrt, ps_mrt_st, g, raster,
+            DrawExt {
+                targets: [
+                    MrtTarget { width: 2, height: 2, format: D3DFMT_A8R8G8B8 }
+                    MrtTarget { width: 2, height: 2, format: D3DFMT_A8B8G8R8 }
+                ]
+                instance: InstanceSpec.single()
+            },
+            [repeat_u8(0, 16), repeat_u8(0, 16)],
+        )?
+        assert out_mrt.len() == 2
+        assert bytes_eq(out_mrt[0], repeat_px([0u8, 0, 255, 255], 4))
+        assert bytes_eq(out_mrt[1], repeat_px([0u8, 255, 0, 255], 4))
+
+        // 6. Hardware instancing: 2 instances shifting a left/right half quad + per-instance color
+        let vs_inst = ctx.compile_words([
+            0xfffe0300,
+            0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+            0x0200001f, 0x80000005, 0x900f0001, // dcl_texcoord0 v1 (offset xy)
+            0x0200001f, 0x80010005, 0x900f0002, // dcl_texcoord1 v2 (color)
+            0x0200001f, 0x80000000, 0xe00f0000, // dcl_position o0
+            0x0200001f, 0x80000005, 0xe00f0001, // dcl_texcoord0 o1
+            0x03000002, 0xe00f0000, 0x90e40000, 0x90e40001, // add o0, v0, v1
+            0x02000001, 0xe00f0001, 0x90e40002, // mov o1, v2
+            0xffff,
+        ], .Vertex, true)?
+        defer vs_inst.close()
+        let ps_inst = ctx.compile_words([
+            0xffff0300,
+            0x0200001f, 0x80000005, 0x900f0000, // dcl_texcoord0 v0
+            0x02000001, 0x800f0800, 0x90e40000, // mov oC0, v0
+            0xffff,
+        ], .Fragment, true)?
+        defer ps_inst.close()
+
+        let quad_v = floats_le([
+            -1.0f32, 1.0f32, 0.0f32, 0.5f32
+            0.0f32, 1.0f32, 0.0f32, 0.5f32
+            -1.0f32, -1.0f32, 0.0f32, 0.5f32
+            0.0f32, -1.0f32, 0.0f32, 0.5f32
+        ])
+        // Instance 0: offset (0,0), red; Instance 1: offset (1,0), blue
+        let inst_v = floats_le([
+            0.0f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32
+            1.0f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32
+        ])
+        let g_inst = Geometry {
+            strip: false
+            vertex_count: 4
+            indices: .Some([0u32, 1, 2, 1, 3, 2])
+            attributes: [
+                Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT4 }
+                Attribute { register: 1, stream: 1, offset: 0, format: D3DDECLTYPE_FLOAT4 }
+                Attribute { register: 2, stream: 1, offset: 16, format: D3DDECLTYPE_FLOAT4 }
+            ]
+            streams: [
+                Stream { slot: 0, stride: 16, bytes: move quad_v }
+                Stream { slot: 1, stride: 32, bytes: move inst_v }
+            ]
+        }
+        let spec = InstanceSpec.single()
+        spec.count = 2
+        spec.per_instance[1] = true
+        spec.step_rate[1] = 1
+        let out_inst = ctx.draw_ext(
+            vs_inst, Stage.empty(), ps_inst, Stage.empty(),
+            g_inst, basic_raster(4, 2),
+            DrawExt { targets: [MrtTarget { width: 4, height: 2, format: D3DFMT_A8R8G8B8 }], instance: move spec },
+            [repeat_u8(0, 32)],
+        )?
+        assert pixel_eq(out_inst[0], 0, 0, 4, [0u8, 0, 255, 255])
+        assert pixel_eq(out_inst[0], 1, 0, 4, [0u8, 0, 255, 255])
+        assert pixel_eq(out_inst[0], 2, 0, 4, [255u8, 0, 0, 255])
+        assert pixel_eq(out_inst[0], 3, 0, 4, [255u8, 0, 0, 255])
+    }
+}
+
+test "live gpu draw_ffp mvp vertex color texture0 modulate and xyzrhw" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        // 1. MVP translation (+1 in X) + vertex diffuse color (green, D3DCOLOR BGRA = 0xFF00FF00)
+        //    + 1x1 stage-0 texture (0.5 alpha, R=1, G=0.5, B=0) -> modulate gives G=128
+        let v_buf = std.bytes.Bytes.new()
+        let verts: [[f32; 5]; 3] = [
+            [-2.0f32, 1.0f32, 0.0f32, 0.5f32, 0.5f32]
+            [2.0f32, 1.0f32, 0.0f32, 0.5f32, 0.5f32]
+            [-2.0f32, -3.0f32, 0.0f32, 0.5f32, 0.5f32]
+        ]
+        for i in 0u64..3u64 {
+            port_bytes.append_f32_le(mut v_buf, verts[i][0])
+            port_bytes.append_f32_le(mut v_buf, verts[i][1])
+            port_bytes.append_f32_le(mut v_buf, verts[i][2])
+            port_bytes.append_u32_le(mut v_buf, 0xFF00_FF00u32) // green BGRA
+            port_bytes.append_f32_le(mut v_buf, verts[i][3])
+            port_bytes.append_f32_le(mut v_buf, verts[i][4])
+        }
+        let smp = Sampler { address: [D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP], min: D3DTEXF_POINT, mag: D3DTEXF_POINT, mip: D3DTEXF_NONE, srgb: false }
+        let tex0 = Texture {
+            register: 0
+            width: 1
+            height: 1
+            format: D3DFMT_A8R8G8B8
+            levels: [[255u8, 128, 255, 255]]
+            sampler: smp
+        }
+        let ffp1 = FfpDraw {
+            mvp: [
+                1.0f32, 0.0, 0.0, 0.0
+                0.0, 1.0, 0.0, 0.0
+                0.0, 0.0, 1.0, 0.0
+                1.0, 0.0, 0.0, 1.0
+            ]
+            has_color: true
+            has_tex0: true
+            texture0: .Some(move tex0)
+            geometry: Geometry {
+                strip: false
+                vertex_count: 3
+                indices: .None
+                attributes: [
+                    Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT3 }
+                    Attribute { register: 1, stream: 0, offset: 12, format: D3DDECLTYPE_D3DCOLOR }
+                    Attribute { register: 2, stream: 0, offset: 16, format: D3DDECLTYPE_FLOAT2 }
+                ]
+                streams: [Stream { slot: 0, stride: 24, bytes: std.bytes.Bytes.into_vec(move v_buf) }]
+            }
+            raster: basic_raster(4, 4)
+            ext: DrawExt { targets: [MrtTarget { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }], instance: InstanceSpec.single() }
+        }
+        let out1 = ctx.draw_ffp(ffp1, [repeat_u8(0, 64)])?
+        assert pixel_eq(out1[0], 0, 0, 4, [0u8, 128, 0, 255])
+        assert pixel_eq(out1[0], 3, 3, 4, [0u8, 128, 0, 255])
+
+        // 2. XYZRHW screen-space pass-through with default_color (red)
+        let rhw_v = floats_le([
+            -0.5f32, -0.5f32, 0.0f32, 1.0f32
+            8.0f32, -0.5f32, 0.0f32, 1.0f32
+            -0.5f32, 8.0f32, 0.0f32, 1.0f32
+        ])
+        let ffp2 = FfpDraw {
+            mvp: []
+            is_rhw: true
+            is_pos4: true
+            default_color: [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+            geometry: Geometry {
+                strip: false
+                vertex_count: 3
+                indices: .None
+                attributes: [Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT4 }]
+                streams: [Stream { slot: 0, stride: 16, bytes: move rhw_v }]
+            }
+            raster: basic_raster(4, 4)
+            ext: DrawExt { targets: [MrtTarget { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }], instance: InstanceSpec.single() }
+        }
+        let out2 = ctx.draw_ffp(ffp2, [repeat_u8(0, 64)])?
+        assert bytes_eq(out2[0], repeat_px([0u8, 0, 255, 255], 16))
+    }
+}

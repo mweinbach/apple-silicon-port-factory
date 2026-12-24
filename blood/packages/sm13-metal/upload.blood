@@ -542,6 +542,197 @@ priv fn execute_sync_draw_locked(
     res?
 }
 
+priv fn hash_ext_pipeline_state(
+    mut kh: shader_types.KeyHasher,
+    fetch: [pso_manifest.Sm13VertexFetch],
+    ext: DrawExt,
+    blend: Option<pso_manifest.Sm13Blend>,
+) {
+    kh.u32(ext.targets.len().to_u32())
+    for i in 0u64..ext.targets.len() {
+        let t = ext.targets[i]
+        kh.u32(t.format)
+        let eff = if d3d_target_has_alpha(t.format) { t.write_mask } else { t.write_mask & 7u8 }
+        kh.u32(eff.to_u32())
+    }
+    kh.u32(fetch.len().to_u32())
+    for i in 0u64..fetch.len() {
+        let a = fetch[i]
+        kh.u32(a.register.to_u32())
+        kh.u32(a.stream.to_u32())
+        kh.u32(a.offset)
+        kh.u32(a.format.to_u32())
+        kh.u32(a.stride)
+        let ss = a.stream.to_u64()
+        let pi = ss < 16u64 && ext.instance.per_instance[ss]
+        kh.u32(if pi { 1u32 } else { 0u32 })
+        kh.u32(if pi { std.num.max(ext.instance.step_rate[ss], 1u32) } else { 1u32 })
+    }
+    match blend {
+        .Some(b) => {
+            kh.u32(1)
+            for i in 0u64..3 { kh.u32(b.rgb[i]) }
+            for i in 0u64..3 { kh.u32(b.alpha[i]) }
+        }
+        .None => kh.u32(0)
+    }
+}
+
+priv fn release_mrt_textures(
+    dev: metal_core.device.Device,
+    texs: [port_metal4.Texture],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..texs.len() {
+        dev.remove_resident(texs[i].handle())
+        port_metal4.release(texs[i].handle())
+    }
+}
+
+priv fn run_mrt_sync_pass(
+    dev: metal_core.device.Device,
+    pso: port_metal4.RenderPipeline,
+    vertex_table: port_metal4.ArgumentTable,
+    pixel_table: port_metal4.ArgumentTable,
+    regions: ValidatedRegions,
+    strip: bool,
+    vertex_count: u32,
+    idx_binding: Option<IndexBinding>,
+    instance_count: u32,
+    targets: [MrtTarget],
+    initial_pixels: [Vec<u8>],
+    label: str,
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let rt_texs: Vec<port_metal4.Texture> = Vec.with_capacity(targets.len())
+    let rt_bpps: Vec<u64> = Vec.with_capacity(targets.len())
+    let color_descs: Vec<port_metal4.RenderPassColorDescV2> = Vec.with_capacity(targets.len())
+    let setup_res: Result<(), Sm13Error> = try {
+        for i in 0u64..targets.len() {
+            let t = targets[i]
+            let mtl_fmt = d3d_target_pixel_format(t.format)?
+            let bpp = d3d_target_bpp(t.format)?
+            let td = port_metal4.TextureDesc.shared_2d(
+                mtl_fmt,
+                t.width,
+                t.height,
+                port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+            )
+            let created = try { port_metal4.Texture.new(dev.dev, td, "sm13-mrt")? } catch {
+                _ => fail .Metal { message: "Metal MRT target allocation failed" }
+            }
+            dev.add_resident(created.handle())
+            rt_texs.push(created)
+            rt_bpps.push(bpp)
+            if t.format == D3DFMT_X8R8G8B8 || t.format == D3DFMT_X8B8G8R8 {
+                let src = initial_pixels[i].view_of()
+                let opaque: Vec<u8> = Vec.with_capacity(src.len())
+                for bi in 0u64..src.len() {
+                    opaque.push(if (bi & 3u64) == 3u64 { 255u8 } else { src[bi] })
+                }
+                write_2d_level(created, 0, t.width, t.height, 4, opaque.view_of())?
+            } else {
+                write_2d_level(created, 0, t.width, t.height, bpp, initial_pixels[i].view_of())?
+            }
+            let pt = PassTarget.load_store(created, t.width, t.height, t.format)
+            color_descs.push(make_render_pass_color_v2(pt))
+        }
+    }
+    if setup_res is .Err(e) {
+        release_mrt_textures(dev, rt_texs.view_of())
+        fail e
+    }
+    let exec_res: Result<Vec<Vec<u8>>, Sm13Error> = try {
+        try {
+            dev.run_sync_resident(label) { cb =>
+                let enc = try { cb.render_encoder_v2(color_descs.view_of(), .None, .None, .None, [], label)? } catch {
+                    e => fail err_from_metal(e).to_core_error()
+                }
+                defer end_and_release_encoder(enc)
+                enc.set_pso(pso)
+                enc.set_viewport(
+                    regions.viewport.x,
+                    regions.viewport.y,
+                    regions.viewport.w,
+                    regions.viewport.h,
+                    regions.viewport.znear,
+                    regions.viewport.zfar,
+                )
+                enc.set_scissor(regions.scissor.x, regions.scissor.y, regions.scissor.w, regions.scissor.h)
+                enc.set_cull_winding(regions.cull, port_metal4.WINDING_CLOCKWISE)
+                enc.set_arg_table(vertex_table, port_metal4.RENDER_STAGE_VERTEX)
+                enc.set_arg_table(pixel_table, port_metal4.RENDER_STAGE_FRAGMENT)
+                let topology = if strip { port_metal4.PRIMITIVE_TRIANGLE_STRIP } else { port_metal4.PRIMITIVE_TRIANGLE }
+                match idx_binding {
+                    .Some(ix) => enc.draw_indexed_instanced(
+                        topology, ix.count, port_metal4.INDEX_TYPE_UINT32, ix.gpu_addr, ix.byte_len,
+                        instance_count, 0i32, 0u32,
+                    )
+                    .None => enc.draw_instanced(topology, 0u32, vertex_count, instance_count, 0u32)
+                }
+            }?
+        } catch {
+            e => fail err_from_core(e)
+        }
+        let outputs: Vec<Vec<u8>> = Vec.with_capacity(targets.len())
+        for i in 0u64..targets.len() {
+            let t = targets[i]
+            let bpp = rt_bpps[i]
+            let bpr = t.width.to_u64() * bpp
+            let len = initial_pixels[i].len()
+            let out_bytes = std.bytes.Bytes.with_capacity(len)
+            out_bytes.resize(len, 0u8)
+            let out = std.bytes.Bytes.into_vec(move out_bytes)
+            try { rt_texs[i].get_bytes(mut out, bpr, 0, 0, 0, 0, t.width, t.height, 1, 0, 0)? } catch {
+                e => fail err_from_metal(e)
+            }
+            outputs.push(move out)
+        }
+        outputs
+    }
+    release_mrt_textures(dev, rt_texs.view_of())
+    exec_res?
+}
+
+priv fn execute_sync_draw_ext_locked(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    pso: port_metal4.RenderPipeline,
+    vs_trans: native_sm13.Translation,
+    vs_stage: Stage,
+    ps_trans: native_sm13.Translation,
+    ps_stage: Stage,
+    geometry: Geometry,
+    fetch: [pso_manifest.Sm13VertexFetch],
+    regions: ValidatedRegions,
+    ext: DrawExt,
+    initial_pixels: [Vec<u8>],
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let tables = ensure_tables(mut p, dev.dev)?
+    p.ring.reset_sync()
+    let refs = TransientDrawRefs { textures: [], samplers: [] }
+    let res: Result<Vec<Vec<u8>>, Sm13Error> = try {
+        let used_streams = collect_used_streams(fetch)
+        let empty_streams: [Stream; 0] = []
+        let no_streams: [bool; 16] = [false; 16]
+        populate_stage_table(mut p, dev, tables.vertex, vs_trans, vs_stage, geometry.streams, used_streams, mut refs)?
+        populate_stage_table(mut p, dev, tables.pixel, ps_trans, ps_stage, empty_streams, no_streams, mut refs)?
+        let idx_binding: Option<IndexBinding> = match geometry.indices {
+            .Some(ix) => {
+                let raw = pack_u32_le(ix)
+                let addr = upload_buffer(mut p, dev, raw)?
+                .Some(IndexBinding { gpu_addr: addr, count: ix.len().to_u32(), byte_len: raw.len() })
+            }
+            .None => .None
+        }
+        run_mrt_sync_pass(
+            dev, pso, tables.vertex, tables.pixel,
+            regions, geometry.strip, geometry.vertex_count,
+            idx_binding, ext.instance.count, ext.targets.view_of(), initial_pixels, "SM1-3-ext",
+        )?
+    }
+    release_transient_refs(mut p, dev, mut refs)
+    res?
+}
+
 // ---------------------------------------------------------------------------
 // Standalone `PreparedDraw` for explicit command-queue / `SharedEvent` submission
 // ---------------------------------------------------------------------------

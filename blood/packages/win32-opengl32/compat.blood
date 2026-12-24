@@ -1,0 +1,828 @@
+/// Clean-room MIT/Apache-2.0 OpenGL 1.1 compatibility matrix stacks, immediate
+/// mode (`glBegin`/`glEnd` feeding a built-in Metal 4 FFP pipeline), and
+/// blend/stencil/raster extended state entry points for `win32_opengl32`.
+///
+/// Matrices use standard OpenGL column-major `f64[16]` layout (`m[col*4 + row]`)
+/// per the public Khronos OpenGL 2.1 / 4.1 Compatibility specifications.
+namespace win32_opengl32
+
+priv const MAX_MATRIX_STACK_DEPTH: u64 = 32
+
+/// Single immediate-mode vertex (`position`, `color`, `texcoord`; 48 bytes).
+@derive(Copy, Default)
+struct ImmVertex {
+    pos: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    col: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    uv: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+// Built-in fixed-function MSL shaders for immediate mode (MVP * pos, vertex color, optional texture0).
+priv const FFP_COLOR_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nstruct In {\n    float4 pos [[attribute(0)]];\n    float4 col [[attribute(1)]];\n    float2 uv [[attribute(2)]];\n};\nstruct Out {\n    float4 pos [[position]];\n    float4 col;\n    float2 uv;\n};\nvertex Out ffp_vs(In in [[stage_in]], constant float4x4 &u_mvp [[buffer(0)]]) {\n    float4 p = u_mvp * in.pos;\n    Out o;\n    o.pos = float4(p.x, -p.y, p.z * 0.5f + p.w * 0.5f, p.w);\n    o.col = in.col;\n    o.uv = in.uv;\n    return o;\n}\nfragment float4 ffp_fs(Out in [[stage_in]]) {\n    return in.col;\n}\n"
+
+priv const FFP_TEX_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nstruct In {\n    float4 pos [[attribute(0)]];\n    float4 col [[attribute(1)]];\n    float2 uv [[attribute(2)]];\n};\nstruct Out {\n    float4 pos [[position]];\n    float4 col;\n    float2 uv;\n};\nvertex Out ffp_vs(In in [[stage_in]], constant float4x4 &u_mvp [[buffer(0)]]) {\n    float4 p = u_mvp * in.pos;\n    Out o;\n    o.pos = float4(p.x, -p.y, p.z * 0.5f + p.w * 0.5f, p.w);\n    o.col = in.col;\n    o.uv = in.uv;\n    return o;\n}\nfragment float4 ffp_fs(Out in [[stage_in]], texture2d<float> u_tex [[texture(0)]], sampler s [[sampler(0)]]) {\n    return in.col * u_tex.sample(s, in.uv);\n}\n"
+
+// ---------------------------------------------------------------------------
+// Column-major 4x4 matrix math (f64)
+// ---------------------------------------------------------------------------
+
+fn mat4_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn mat4_mul(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out: [f64; 16] = [0.0; 16]
+    for c in 0u64..4u64 {
+        for r in 0u64..4u64 {
+            out[c * 4u64 + r] = a[0u64 * 4u64 + r] * b[c * 4u64 + 0u64]
+                + a[1u64 * 4u64 + r] * b[c * 4u64 + 1u64]
+                + a[2u64 * 4u64 + r] * b[c * 4u64 + 2u64]
+                + a[3u64 * 4u64 + r] * b[c * 4u64 + 3u64]
+        }
+    }
+    out
+}
+
+fn mat4_to_f32_words(m: [f64; 16]) -> [u32; 16] {
+    let w: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        w[i] = std.f32.to_bits(m[i].to_f32())
+    }
+    w
+}
+
+fn mat4_top(ctx: GlContext, mode: u32) -> [f64; 16] {
+    if mode == GL_PROJECTION {
+        ctx.projection_stack[ctx.projection_stack.len() - 1u64]
+    } else if mode == GL_TEXTURE {
+        ctx.texture_stack[ctx.texture_stack.len() - 1u64]
+    } else {
+        ctx.modelview_stack[ctx.modelview_stack.len() - 1u64]
+    }
+}
+
+fn ctx_set_current_matrix(mut ctx: GlContext, m: [f64; 16]) {
+    if ctx.matrix_mode == GL_PROJECTION {
+        let i = ctx.projection_stack.len() - 1u64
+        ctx.projection_stack[i] = m
+    } else if ctx.matrix_mode == GL_TEXTURE {
+        let i = ctx.texture_stack.len() - 1u64
+        ctx.texture_stack[i] = m
+    } else {
+        let i = ctx.modelview_stack.len() - 1u64
+        ctx.modelview_stack[i] = m
+    }
+}
+
+fn ctx_mult_current_matrix(mut ctx: GlContext, m: [f64; 16]) {
+    let cur = mat4_top(ctx, ctx.matrix_mode)
+    ctx_set_current_matrix(mut ctx, mat4_mul(cur, m))
+}
+
+// ---------------------------------------------------------------------------
+// Matrix stack exports
+// ---------------------------------------------------------------------------
+
+pub fn gl_matrix_mode(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if mode == GL_MODELVIEW || mode == GL_PROJECTION || mode == GL_TEXTURE {
+        ctx.matrix_mode = mode
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_load_identity(mut st: OpenGl32State) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx_set_current_matrix(mut ctx, mat4_identity())
+    st.contexts[idx] = .Some(move ctx)
+}
+
+priv fn read_guest_mat4_f32(va: u64) -> Option<[f64; 16]> needs { port_guest_mem.GuestMemSys } {
+    let m: [f64; 16] = [0.0; 16]
+    for i in 0u64..16u64 {
+        let a = checked_offset(va, i, 4u64)?
+        let f = guest_rd_f32(a)?
+        m[i] = f.to_f64()
+    }
+    .Some(m)
+}
+
+fn read_guest_mat4_f64(va: u64) -> Option<[f64; 16]> needs { port_guest_mem.GuestMemSys } {
+    let m: [f64; 16] = [0.0; 16]
+    for i in 0u64..16u64 {
+        let a = checked_offset(va, i, 8u64)?
+        let bits = guest_rd_u64(a)?
+        m[i] = std.f64.from_bits(bits)
+    }
+    .Some(m)
+}
+
+pub fn gl_load_matrixf(mut st: OpenGl32State, m_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if read_guest_mat4_f32(m_va) is .Some(m) {
+        ctx_set_current_matrix(mut ctx, m)
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_load_matrixd(mut st: OpenGl32State, m_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if read_guest_mat4_f64(m_va) is .Some(m) {
+        ctx_set_current_matrix(mut ctx, m)
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_mult_matrixf(mut st: OpenGl32State, m_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if read_guest_mat4_f32(m_va) is .Some(m) {
+        ctx_mult_current_matrix(mut ctx, m)
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_mult_matrixd(mut st: OpenGl32State, m_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if read_guest_mat4_f64(m_va) is .Some(m) {
+        ctx_mult_current_matrix(mut ctx, m)
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_push_matrix(mut st: OpenGl32State) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let top = mat4_top(ctx, ctx.matrix_mode)
+    if ctx.matrix_mode == GL_PROJECTION {
+        if ctx.projection_stack.len() >= MAX_MATRIX_STACK_DEPTH { ctx_set_error(mut ctx, GL_STACK_OVERFLOW) }
+        else { ctx.projection_stack.push(top) }
+    } else if ctx.matrix_mode == GL_TEXTURE {
+        if ctx.texture_stack.len() >= MAX_MATRIX_STACK_DEPTH { ctx_set_error(mut ctx, GL_STACK_OVERFLOW) }
+        else { ctx.texture_stack.push(top) }
+    } else {
+        if ctx.modelview_stack.len() >= MAX_MATRIX_STACK_DEPTH { ctx_set_error(mut ctx, GL_STACK_OVERFLOW) }
+        else { ctx.modelview_stack.push(top) }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_pop_matrix(mut st: OpenGl32State) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if ctx.matrix_mode == GL_PROJECTION {
+        if ctx.projection_stack.len() <= 1u64 { ctx_set_error(mut ctx, GL_STACK_UNDERFLOW) }
+        else { let _ = (try ctx.projection_stack.pop()).is_ok() }
+    } else if ctx.matrix_mode == GL_TEXTURE {
+        if ctx.texture_stack.len() <= 1u64 { ctx_set_error(mut ctx, GL_STACK_UNDERFLOW) }
+        else { let _ = (try ctx.texture_stack.pop()).is_ok() }
+    } else {
+        if ctx.modelview_stack.len() <= 1u64 { ctx_set_error(mut ctx, GL_STACK_UNDERFLOW) }
+        else { let _ = (try ctx.modelview_stack.pop()).is_ok() }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_ortho(
+    mut st: OpenGl32State,
+    left: f64, right: f64, bottom: f64, top: f64, znear: f64, zfar: f64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if left == right || bottom == top || znear == zfar {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        let rl = right - left
+        let tb = top - bottom
+        let fn_d = zfar - znear
+        let m: [f64; 16] = [
+            2.0 / rl, 0.0, 0.0, 0.0,
+            0.0, 2.0 / tb, 0.0, 0.0,
+            0.0, 0.0, -2.0 / fn_d, 0.0,
+            -(right + left) / rl, -(top + bottom) / tb, -(zfar + znear) / fn_d, 1.0,
+        ]
+        ctx_mult_current_matrix(mut ctx, m)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_frustum(
+    mut st: OpenGl32State,
+    left: f64, right: f64, bottom: f64, top: f64, znear: f64, zfar: f64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if znear <= 0.0 || zfar <= 0.0 || left == right || bottom == top || znear == zfar {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        let rl = right - left
+        let tb = top - bottom
+        let fn_d = zfar - znear
+        let m: [f64; 16] = [
+            (2.0 * znear) / rl, 0.0, 0.0, 0.0,
+            0.0, (2.0 * znear) / tb, 0.0, 0.0,
+            (right + left) / rl, (top + bottom) / tb, -(zfar + znear) / fn_d, -1.0,
+            0.0, 0.0, -(2.0 * zfar * znear) / fn_d, 0.0,
+        ]
+        ctx_mult_current_matrix(mut ctx, m)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_translated(mut st: OpenGl32State, x: f64, y: f64, z: f64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let m: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        x, y, z, 1.0,
+    ]
+    ctx_mult_current_matrix(mut ctx, m)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_translatef(mut st: OpenGl32State, x: f32, y: f32, z: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_translated(mut st, x.to_f64(), y.to_f64(), z.to_f64())
+}
+
+pub fn gl_rotated(mut st: OpenGl32State, angle_deg: f64, x: f64, y: f64, z: f64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let len = std.f64.sqrt(x * x + y * y + z * z)
+    if len > 0.0 {
+        let ax = x / len
+        let ay = y / len
+        let az = z / len
+        let rad = angle_deg * (std.f64.PI / 180.0)
+        let c = std.f64.cos(rad)
+        let s = std.f64.sin(rad)
+        let t = 1.0 - c
+        let m: [f64; 16] = [
+            ax * ax * t + c,      ay * ax * t + az * s, az * ax * t - ay * s, 0.0,
+            ax * ay * t - az * s, ay * ay * t + c,      az * ay * t + ax * s, 0.0,
+            ax * az * t + ay * s, ay * az * t - ax * s, az * az * t + c,      0.0,
+            0.0,                  0.0,                  0.0,                  1.0,
+        ]
+        ctx_mult_current_matrix(mut ctx, m)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_rotatef(mut st: OpenGl32State, angle_deg: f32, x: f32, y: f32, z: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_rotated(mut st, angle_deg.to_f64(), x.to_f64(), y.to_f64(), z.to_f64())
+}
+
+pub fn gl_scaled(mut st: OpenGl32State, x: f64, y: f64, z: f64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    let m: [f64; 16] = [
+        x, 0.0, 0.0, 0.0,
+        0.0, y, 0.0, 0.0,
+        0.0, 0.0, z, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    ctx_mult_current_matrix(mut ctx, m)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_scalef(mut st: OpenGl32State, x: f32, y: f32, z: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_scaled(mut st, x.to_f64(), y.to_f64(), z.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Immediate mode (`glBegin` / `glEnd`) + built-in FFP shader pipeline
+// ---------------------------------------------------------------------------
+
+priv fn build_ffp_program(
+    mut pool: opengl_metal.ResourcePool,
+    textured: bool,
+) -> Option<opengl_metal.Program> needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let msl = if textured { FFP_TEX_MSL } else { FFP_COLOR_MSL }
+    let raw: [u8] = msl
+    let h = shader_types.hash128(raw)
+    let attrs: Vec<shader_types.OpenGlVariable> = [
+        shader_types.OpenGlVariable { name: "a_pos", location: 0u32, explicit: true, lanes: 4u8, noperspective: false }
+        shader_types.OpenGlVariable { name: "a_col", location: 1u32, explicit: true, lanes: 4u8, noperspective: false }
+        shader_types.OpenGlVariable { name: "a_uv", location: 2u32, explicit: true, lanes: 2u8, noperspective: false }
+    ]
+    let varys: Vec<shader_types.OpenGlVariable> = [
+        shader_types.OpenGlVariable { name: "col", location: 0u32, explicit: true, lanes: 4u8, noperspective: false }
+        shader_types.OpenGlVariable { name: "uv", location: 1u32, explicit: true, lanes: 2u8, noperspective: false }
+    ]
+    let vs_u: Vec<shader_types.OpenGlUniformBinding> = [
+        shader_types.OpenGlUniformBinding {
+            uniform: shader_types.OpenGlUniform { name: "u_mvp", ty: .Mat4, location: .Some(0u32), unit: 0u32 }
+            slot: 0u8
+            sampler: .None
+        }
+    ]
+    let fs_u: Vec<shader_types.OpenGlUniformBinding> = if textured {
+        [
+            shader_types.OpenGlUniformBinding {
+                uniform: shader_types.OpenGlUniform { name: "u_tex", ty: .Sampler2D, location: .Some(1u32), unit: 0u32 }
+                slot: 0u8
+                sampler: .Some(0u8)
+            }
+        ]
+    } else { [] }
+    let fs_out: Vec<shader_types.OpenGlVariable> = [
+        shader_types.OpenGlVariable { name: "rgba", location: 0u32, explicit: true, lanes: 4u8, noperspective: false }
+    ]
+    let vs_meta = shader_types.OpenGlStageMetadata {
+        build: .None, original_hash: h, optimize: false,
+        inputs: attrs, outputs: varys.clone(), uniforms: vs_u, blocks: [], sizes_words: 0u32, threadgroup: [],
+    }
+    let fs_meta = shader_types.OpenGlStageMetadata {
+        build: .None, original_hash: h, optimize: false,
+        inputs: varys, outputs: fs_out, uniforms: fs_u, blocks: [], sizes_words: 0u32, threadgroup: [],
+    }
+    let vs_s = make_msl_compiled_stage(.Vertex, "ffp_vs", msl, vs_meta, .None)
+    let fs_s = make_msl_compiled_stage(.Fragment, "ffp_fs", msl, fs_meta, .None)
+    (try opengl_metal.Program.link_msl_with_pool(mut pool, [vs_s, fs_s])).ok()
+}
+
+priv fn triangulate_immediate(mode: u32, verts: [ImmVertex]) -> (u32, Vec<ImmVertex>) {
+    let n = verts.len()
+    if mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_POINTS {
+        let out: Vec<ImmVertex> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(verts[i]) }
+        return (mode, out)
+    }
+    if mode == GL_LINE_LOOP {
+        let out: Vec<ImmVertex> = Vec.with_capacity(if n > 1u64 { n + 1u64 } else { n })
+        for i in 0u64..n { out.push(verts[i]) }
+        if n > 1u64 { out.push(verts[0]) }
+        return (GL_LINE_STRIP, out)
+    }
+    if mode == GL_TRIANGLE_FAN || mode == GL_POLYGON {
+        if n < 3u64 { return (GL_TRIANGLES, []) }
+        let out: Vec<ImmVertex> = Vec.with_capacity((n - 2u64) * 3u64)
+        for i in 1u64..(n - 1u64) {
+            out.push(verts[0])
+            out.push(verts[i])
+            out.push(verts[i + 1u64])
+        }
+        return (GL_TRIANGLES, out)
+    }
+    if mode == GL_QUADS {
+        let qn = n / 4u64
+        let out: Vec<ImmVertex> = Vec.with_capacity(qn * 6u64)
+        for q in 0u64..qn {
+            let b = q * 4u64
+            out.push(verts[b]); out.push(verts[b + 1u64]); out.push(verts[b + 2u64])
+            out.push(verts[b]); out.push(verts[b + 2u64]); out.push(verts[b + 3u64])
+        }
+        return (GL_TRIANGLES, out)
+    }
+    if mode == GL_QUAD_STRIP {
+        if n < 4u64 { return (GL_TRIANGLES, []) }
+        let pairs = n / 2u64
+        let out: Vec<ImmVertex> = Vec.with_capacity((pairs - 1u64) * 6u64)
+        for p in 0u64..(pairs - 1u64) {
+            let b = p * 2u64
+            out.push(verts[b]); out.push(verts[b + 1u64]); out.push(verts[b + 3u64])
+            out.push(verts[b]); out.push(verts[b + 3u64]); out.push(verts[b + 2u64])
+        }
+        return (GL_TRIANGLES, out)
+    }
+    (GL_TRIANGLES, [])
+}
+
+pub fn gl_begin(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if ctx.in_begin {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+    } else if mode > GL_POLYGON {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        ctx.in_begin = true
+        ctx.begin_mode = mode
+        let empty: Vec<ImmVertex> = []
+        ctx.imm_verts = move empty
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_vertex4f(mut st: OpenGl32State, x: f32, y: f32, z: f32, w: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if ctx.in_begin {
+        ctx.imm_verts.push(ImmVertex { pos: [x, y, z, w], col: ctx.imm_color, uv: ctx.imm_texcoord })
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_vertex3f(mut st: OpenGl32State, x: f32, y: f32, z: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_vertex4f(mut st, x, y, z, 1.0f32)
+}
+
+pub fn gl_vertex2f(mut st: OpenGl32State, x: f32, y: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_vertex4f(mut st, x, y, 0.0f32, 1.0f32)
+}
+
+pub fn gl_color4f(mut st: OpenGl32State, r: f32, g: f32, b: f32, a: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.imm_color = [r, g, b, a]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_color3f(mut st: OpenGl32State, r: f32, g: f32, b: f32) needs { port_guest_mem.GuestMemSys } {
+    gl_color4f(mut st, r, g, b, 1.0f32)
+}
+
+pub fn gl_tex_coord2f(mut st: OpenGl32State, s: f32, t: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.imm_texcoord = [s, t, 0.0f32, 1.0f32]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_normal3f(mut st: OpenGl32State, nx: f32, ny: f32, nz: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.imm_normal = [nx, ny, nz]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_end(mut st: OpenGl32State) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !ctx.in_begin {
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    ctx.in_begin = false
+    let mode = ctx.begin_mode
+    let raw_verts = std.mem.replace(mut ctx.imm_verts, [])
+    let (prim_mode, tri_verts) = triangulate_immediate(mode, raw_verts.view_of())
+    if tri_verts.is_empty() || (ctx.cull_face && ctx.cull_face_mode == GL_FRONT_AND_BACK) {
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    let sg_idx = ctx.share_group_idx
+    let .Some(sg) = std.mem.replace(mut st.share_groups[sg_idx], .None) else {
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    let .Some(pool) = ensure_ctx_pool(mut ctx) else {
+        st.share_groups[sg_idx] = .Some(move sg)
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    // Check whether texture0 is bound and enabled.
+    let use_tex = ctx.texture_2d_enabled && ctx.bound_textures_2d[0] != 0u32 && match sg.textures.get_view(ctx.bound_textures_2d[0]) {
+        .Some(t) => t.width > 0u32 && t.height > 0u32
+        .None => false
+    }
+    let ffp_opt: Option<opengl_metal.Program> = if use_tex {
+        match std.mem.replace(mut ctx.ffp_tex_prog, .None) {
+            .Some(p) => .Some(move p)
+            .None => build_ffp_program(mut pool, true)
+        }
+    } else {
+        match std.mem.replace(mut ctx.ffp_prog, .None) {
+            .Some(p) => .Some(move p)
+            .None => build_ffp_program(mut pool, false)
+        }
+    }
+    let .Some(ffp) = move ffp_opt else {
+        ctx.pool = .Some(move pool)
+        st.share_groups[sg_idx] = .Some(move sg)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    let .Some(target) = load_fbo_buffers(ctx, sg, ctx.bound_draw_fbo) else {
+        if use_tex { ctx.ffp_tex_prog = .Some(move ffp) } else { ctx.ffp_prog = .Some(move ffp) }
+        ctx.pool = .Some(move pool)
+        st.share_groups[sg_idx] = .Some(move sg)
+        ctx_set_error(mut ctx, GL_INVALID_FRAMEBUFFER_OPERATION)
+        st.contexts[idx] = .Some(move ctx)
+        return
+    }
+    let packed: Vec<[f32; 4]> = Vec.with_capacity(tri_verts.len() * 3u64)
+    for i in 0u64..tri_verts.len() {
+        let v = tri_verts[i]
+        packed.push(v.pos)
+        packed.push(v.col)
+        packed.push(v.uv)
+    }
+    let mvp = mat4_mul(mat4_top(ctx, GL_PROJECTION), mat4_top(ctx, GL_MODELVIEW))
+    let res = opengl_metal.Resources.empty()
+    res.set_uniform("u_mvp", mat4_to_f32_words(mvp))
+    if use_tex {
+        let tid = ctx.bound_textures_2d[0]
+        if sg.textures.get_view(tid) is .Some(t) {
+            let (min_f, mag_f, ws, wt) = resolve_sampler_params(ctx, sg, 0u32, t)
+            res.set_uniform_u32("u_tex", 0u32)
+            res.set_texture(0u32, opengl_metal.Texture {
+                width: t.width, height: t.height, pixels: t.pixels.clone(),
+                wrap: [ws, wt], min_filter: min_f, mag_filter: mag_f,
+            })
+        }
+    }
+    let draw = make_draw_desc(ctx, target.width, target.height, prim_mode == GL_TRIANGLE_STRIP, 0u32, tri_verts.len().to_u32())
+    let dstate = build_draw_state(ctx, prim_mode, 1u32, 0u32, target)
+    let dr = try ffp.draw_with_state(
+        mut pool, draw, dstate,
+        mut target.rgba.view_of_mut(),
+        mut target.depth.view_of_mut(),
+        mut target.stencil.view_of_mut(),
+        packed.view_of(), .None, res,
+    )
+    if dr.is_ok() {
+        store_fbo_buffers(mut ctx, mut sg, move target)
+    } else if dr is .Err(e) {
+        ctx_set_error(mut ctx, map_opengl_error(e))
+    }
+    if use_tex { ctx.ffp_tex_prog = .Some(move ffp) } else { ctx.ffp_prog = .Some(move ffp) }
+    ctx.pool = .Some(move pool)
+    st.share_groups[sg_idx] = .Some(move sg)
+    st.contexts[idx] = .Some(move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Extended blend, stencil, depth-range & misc raster state exports
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_blend_eq(mode: u32) -> bool {
+    mode == GL_FUNC_ADD || mode == GL_FUNC_SUBTRACT || mode == GL_FUNC_REVERSE_SUBTRACT
+        || mode == GL_MIN || mode == GL_MAX
+}
+
+priv fn is_valid_stencil_op(op: u32) -> bool {
+    op == GL_KEEP || op == GL_ZERO || op == GL_REPLACE || op == GL_INCR
+        || op == GL_DECR || op == GL_INVERT || op == GL_INCR_WRAP || op == GL_DECR_WRAP
+}
+
+pub fn gl_blend_equation(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    gl_blend_equation_separate(mut st, mode, mode)
+}
+
+pub fn gl_blend_equation_separate(mut st: OpenGl32State, mode_rgb: u32, mode_alpha: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !is_valid_blend_eq(mode_rgb) || !is_valid_blend_eq(mode_alpha) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        ctx.blend_eq_rgb = mode_rgb
+        ctx.blend_eq_alpha = mode_alpha
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_blend_color(mut st: OpenGl32State, r: f32, g: f32, b: f32, a: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.blend_color = [r, g, b, a]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_stencil_func(mut st: OpenGl32State, func: u32, ref_val: i32, mask: u32) needs { port_guest_mem.GuestMemSys } {
+    gl_stencil_func_separate(mut st, GL_FRONT_AND_BACK, func, ref_val, mask)
+}
+
+pub fn gl_stencil_func_separate(mut st: OpenGl32State, face: u32, func: u32, ref_val: i32, mask: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !is_valid_depth_func(func) || (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        let clamped = std.num.clamp(ref_val, 0, 255).to_u32()
+        if face == GL_FRONT || face == GL_FRONT_AND_BACK {
+            ctx.stencil_front.func = func
+            ctx.stencil_front.ref_val = clamped
+            ctx.stencil_front.read_mask = mask
+        }
+        if face == GL_BACK || face == GL_FRONT_AND_BACK {
+            ctx.stencil_back.func = func
+            ctx.stencil_back.ref_val = clamped
+            ctx.stencil_back.read_mask = mask
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_stencil_op(mut st: OpenGl32State, sfail: u32, dpfail: u32, dppass: u32) needs { port_guest_mem.GuestMemSys } {
+    gl_stencil_op_separate(mut st, GL_FRONT_AND_BACK, sfail, dpfail, dppass)
+}
+
+pub fn gl_stencil_op_separate(mut st: OpenGl32State, face: u32, sfail: u32, dpfail: u32, dppass: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if !is_valid_stencil_op(sfail) || !is_valid_stencil_op(dpfail) || !is_valid_stencil_op(dppass)
+        || (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK)
+    {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        if face == GL_FRONT || face == GL_FRONT_AND_BACK {
+            ctx.stencil_front.fail_op = sfail
+            ctx.stencil_front.depth_fail_op = dpfail
+            ctx.stencil_front.pass_op = dppass
+        }
+        if face == GL_BACK || face == GL_FRONT_AND_BACK {
+            ctx.stencil_back.fail_op = sfail
+            ctx.stencil_back.depth_fail_op = dpfail
+            ctx.stencil_back.pass_op = dppass
+        }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_stencil_mask(mut st: OpenGl32State, mask: u32) needs { port_guest_mem.GuestMemSys } {
+    gl_stencil_mask_separate(mut st, GL_FRONT_AND_BACK, mask)
+}
+
+pub fn gl_stencil_mask_separate(mut st: OpenGl32State, face: u32, mask: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        if face == GL_FRONT || face == GL_FRONT_AND_BACK { ctx.stencil_front.write_mask = mask }
+        if face == GL_BACK || face == GL_FRONT_AND_BACK { ctx.stencil_back.write_mask = mask }
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_clear_stencil(mut st: OpenGl32State, s: i32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.clear_stencil = s
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_depth_range(mut st: OpenGl32State, near_val: f64, far_val: f64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.depth_range = [clamp_f64_01(near_val), clamp_f64_01(far_val)]
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_line_width(mut st: OpenGl32State, width: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if width <= 0.0f32 || std.f32.is_nan(width) {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        ctx.line_width = width
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_point_size(mut st: OpenGl32State, size: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if size <= 0.0f32 || std.f32.is_nan(size) {
+        ctx_set_error(mut ctx, GL_INVALID_VALUE)
+    } else {
+        ctx.point_size = size
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_polygon_mode(mut st: OpenGl32State, face: u32, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK)
+        || (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL)
+    {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    } else {
+        ctx.polygon_mode = mode
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_polygon_offset(mut st: OpenGl32State, factor: f32, units: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    ctx.polygon_offset_factor = factor
+    ctx.polygon_offset_units = units
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_shade_model(mut st: OpenGl32State, mode: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if mode == GL_FLAT || mode == GL_SMOOTH { ctx.shade_model = mode } else { ctx_set_error(mut ctx, GL_INVALID_ENUM) }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+pub fn gl_alpha_func(mut st: OpenGl32State, func: u32, ref_val: f32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    let .Some(ctx) = std.mem.replace(mut st.contexts[idx], .None) else { return }
+    if is_valid_depth_func(func) {
+        ctx.alpha_func = func
+        ctx.alpha_ref = clamp_f32_01(ref_val)
+    } else {
+        ctx_set_error(mut ctx, GL_INVALID_ENUM)
+    }
+    st.contexts[idx] = .Some(move ctx)
+}
+
+fn resolve_sampler_params(ctx: GlContext, sg: ShareGroup, unit: u32, tex: GlTexture) -> (u32, u32, u32, u32) {
+    let min_f = tex.min_filter
+    let mag_f = tex.mag_filter
+    let ws = tex.wrap_s
+    let wt = tex.wrap_t
+    if unit < GL_TEXTURE_UNIT_COUNT {
+        let sid = ctx.bound_samplers[unit.to_u64()]
+        if sid != 0u32 {
+            if sg.samplers.lookup(sid) is .Some(smp) {
+                min_f = smp.min_filter
+                mag_f = smp.mag_filter
+                ws = smp.wrap_s
+                wt = smp.wrap_t
+            }
+        }
+    }
+    // Single-level backend texture: map mipmapped min filters to base-level nearest/linear.
+    let eff_min: u32 = match min_f {
+        GL_NEAREST | GL_NEAREST_MIPMAP_NEAREST | GL_NEAREST_MIPMAP_LINEAR => GL_NEAREST
+        _ => GL_LINEAR
+    }
+    let eff_ws = if ws == GL_CLAMP_TO_BORDER { GL_CLAMP_TO_EDGE } else { ws }
+    let eff_wt = if wt == GL_CLAMP_TO_BORDER { GL_CLAMP_TO_EDGE } else { wt }
+    (eff_min, mag_f, eff_ws, eff_wt)
+}
+
+fn make_draw_desc(ctx: GlContext, w: u32, h: u32, strip: bool, first: u32, count: u32) -> opengl_metal.Draw {
+    let cull: opengl_metal.Cull = if !ctx.cull_face {
+        .None
+    } else if ctx.cull_face_mode == GL_FRONT {
+        .Front
+    } else {
+        .Back
+    }
+    let scissor: Option<[i32; 4]> = if ctx.scissor_test { .Some(ctx.scissor_box) } else { .None }
+    opengl_metal.Draw {
+        width: w
+        height: h
+        viewport: ctx.viewport
+        depth_range: ctx.depth_range
+        scissor
+        clockwise: ctx.front_face == GL_CW
+        cull
+        strip
+        first
+        count
+    }
+}
+
+fn build_draw_state(
+    ctx: GlContext,
+    prim_mode: u32,
+    instance_count: u32,
+    base_instance: u32,
+    target: ActiveTargetBuffers,
+) -> opengl_metal.DrawState {
+    let use_ds = (ctx.depth_test || ctx.stencil_test) && (target.has_depth || target.has_stencil)
+    opengl_metal.DrawState {
+        blend_enable: ctx.blend
+        blend_src_rgb: ctx.blend_src_rgb
+        blend_dst_rgb: ctx.blend_dst_rgb
+        blend_src_alpha: ctx.blend_src_alpha
+        blend_dst_alpha: ctx.blend_dst_alpha
+        blend_eq_rgb: ctx.blend_eq_rgb
+        blend_eq_alpha: ctx.blend_eq_alpha
+        blend_color: ctx.blend_color
+        color_mask: ctx.color_mask
+        depth_test: ctx.depth_test && target.has_depth
+        depth_write: ctx.depth_mask
+        depth_func: ctx.depth_func
+        stencil_test: ctx.stencil_test && target.has_stencil
+        stencil_front: ctx.stencil_front
+        stencil_back: ctx.stencil_back
+        primitive_mode: prim_mode
+        instance_count
+        base_instance
+        wireframe: ctx.polygon_mode == GL_LINE
+        polygon_offset_factor: if ctx.polygon_offset_fill { ctx.polygon_offset_factor } else { 0.0f32 }
+        polygon_offset_units: if ctx.polygon_offset_fill { ctx.polygon_offset_units } else { 0.0f32 }
+        use_depth_stencil_attachments: use_ds
+    }
+}

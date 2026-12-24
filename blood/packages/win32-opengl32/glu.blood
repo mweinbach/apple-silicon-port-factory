@@ -1,0 +1,730 @@
+/// Clean-room MIT/Apache-2.0 OpenGL Utility Library (`glu32.dll`, GLU 1.3)
+/// implementation inside `win32_opengl32`.
+///
+/// Derived solely from the public Khronos OpenGL Utility Library (GLU 1.3)
+/// specification and standard linear algebra (zero third-party/LGPL code).
+/// Exposes `register_glu32_exports` for `port-runner`; all synthetic thunk VAs
+/// live contiguously at `[GLU32_DISPATCH_BASE, DISPATCH_END)` inside
+/// `win32_opengl32`'s `0xFFFF_4F50_4700_0000` dispatch band.
+namespace win32_opengl32
+
+pub const GLU32_DLL: str = "glu32.dll"
+pub const GLU32_EXPORT_COUNT: u64 = 33
+pub const GLU32_DISPATCH_BASE: u64 = DISPATCH_BASE + (OPENGL32_EXPORT_COUNT * DISPATCH_STRIDE)
+
+pub const GLU_VERSION: u32 = 100800
+pub const GLU_EXTENSIONS: u32 = 100801
+pub const GLU_INVALID_ENUM: u32 = 100900
+pub const GLU_INVALID_VALUE: u32 = 100901
+pub const GLU_OUT_OF_MEMORY: u32 = 100902
+pub const GLU_INCOMPATIBLE_GL_VERSION: u32 = 100903
+pub const GLU_SMOOTH: u32 = 100000
+pub const GLU_FLAT: u32 = 100001
+pub const GLU_NONE: u32 = 100002
+pub const GLU_POINT: u32 = 100010
+pub const GLU_LINE: u32 = 100011
+pub const GLU_FILL: u32 = 100012
+pub const GLU_SILHOUETTE: u32 = 100013
+pub const GLU_OUTSIDE: u32 = 100020
+pub const GLU_INSIDE: u32 = 100021
+pub const GLU_TESS_WINDING_RULE: u32 = 100140
+pub const GLU_TESS_BOUNDARY_ONLY: u32 = 100141
+pub const GLU_TESS_TOLERANCE: u32 = 100142
+pub const GLU_TESS_WINDING_ODD: u32 = 100130
+
+pub const GLU32_EXPORT_NAMES: [str; 33] = [
+    "gluPerspective"
+    "gluOrtho2D"
+    "gluLookAt"
+    "gluPickMatrix"
+    "gluProject"
+    "gluUnProject"
+    "gluUnProject4"
+    "gluErrorString"
+    "gluGetString"
+    "gluCheckExtension"
+    "gluScaleImage"
+    "gluBuild1DMipmaps"
+    "gluBuild2DMipmaps"
+    "gluNewQuadric"
+    "gluDeleteQuadric"
+    "gluQuadricDrawStyle"
+    "gluQuadricNormals"
+    "gluQuadricOrientation"
+    "gluQuadricTexture"
+    "gluQuadricCallback"
+    "gluSphere"
+    "gluCylinder"
+    "gluDisk"
+    "gluPartialDisk"
+    "gluNewTess"
+    "gluDeleteTess"
+    "gluTessProperty"
+    "gluGetTessProperty"
+    "gluTessNormal"
+    "gluNewNurbsRenderer"
+    "gluDeleteNurbsRenderer"
+    "gluNurbsProperty"
+    "gluGetNurbsProperty"
+]
+
+/// Non-zero opaque base for GLU object handles (no top-byte `*_TAG` collision).
+priv const GLU_OBJ_HANDLE_BASE: u64 = 0x0000_0000_474C_0000
+
+@derive(Copy, Eq, Show)
+struct GluQuadric {
+    draw_style: u32
+    normals: u32
+    orientation: u32
+    texture_coords: bool
+    error_cb: u64
+}
+
+fn GluQuadric.new() -> GluQuadric {
+    GluQuadric {
+        draw_style: GLU_FILL
+        normals: GLU_SMOOTH
+        orientation: GLU_OUTSIDE
+        texture_coords: false
+        error_cb: 0u64
+    }
+}
+
+@derive(Copy)
+struct GluTess {
+    winding_rule: f64
+    boundary_only: f64
+    tolerance: f64
+    normal: [f64; 3]
+}
+
+fn GluTess.new() -> GluTess {
+    GluTess {
+        winding_rule: GLU_TESS_WINDING_ODD.to_f64()
+        boundary_only: 0.0
+        tolerance: 0.0
+        normal: [0.0, 0.0, 0.0]
+    }
+}
+
+struct GluNurbs {
+    props: Map<u32, f32>
+}
+
+fn GluNurbs.new() -> GluNurbs {
+    GluNurbs { props: Map.new() }
+}
+
+struct GluState {
+    next_id: u64
+    quadrics: Map<u64, GluQuadric>
+    tess: Map<u64, GluTess>
+    nurbs: Map<u64, GluNurbs>
+    str_page_va: u64
+    str_page_len: u64
+    str_map: Map<str, u64>
+}
+
+fn GluState.new() -> GluState {
+    GluState {
+        next_id: 1u64
+        quadrics: Map.new()
+        tess: Map.new()
+        nurbs: Map.new()
+        str_page_va: 0u64
+        str_page_len: 0u64
+        str_map: Map.new()
+    }
+}
+
+fn GluState.destroy(mut g: GluState) needs { port_guest_mem.GuestMemSys } {
+    free_vm_region(g.str_page_va, g.str_page_len)
+    g.str_page_va = 0u64
+    g.str_page_len = 0u64
+    g.str_map = Map.new()
+    g.quadrics = Map.new()
+    g.tess = Map.new()
+    g.nurbs = Map.new()
+}
+
+priv fn glu_intern_str(mut g: GluState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if g.str_page_va == 0u64 {
+        let texts: [str; 12] = [
+            "1.3"
+            ""
+            "no error"
+            "invalid enumerant"
+            "invalid value"
+            "invalid operation"
+            "stack overflow"
+            "stack underflow"
+            "out of memory"
+            "invalid framebuffer operation"
+            "incompatible GL version"
+            "unknown error"
+        ]
+        let buf = std.bytes.Bytes.with_capacity(512u64)
+        let offs: [u64; 12] = [0u64; 12]
+        for i in 0u64..12u64 {
+            offs[i] = buf.len()
+            let raw = std.bytes.of_str(texts[i])
+            buf.push_bytes(raw.view_of())
+            buf.push_byte(0u8)
+        }
+        let ps = port_guest_mem.page_size()
+        let page_len = (try port_bytes.align_up_u64(buf.len(), if ps == 0u64 { 4096u64 } else { ps })).ok() ?? 4096u64
+        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false) else { return 0u64 }
+        if !guest_write_bytes(va, buf.view_of()) {
+            free_vm_region(va, page_len)
+            return 0u64
+        }
+        let _ = (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_ok()
+        g.str_page_va = va
+        g.str_page_len = page_len
+        for i in 0u64..12u64 {
+            g.str_map.insert(texts[i].clone(), va + offs[i])
+        }
+    }
+    g.str_map.lookup(text) ?? 0u64
+}
+
+/// Return the synthetic dispatch VA for `glu32.dll` export `index` (`0..33`).
+pub fn glu_export_va(index: u64) -> u64 {
+    GLU32_DISPATCH_BASE + index * DISPATCH_STRIDE
+}
+
+/// Return the deterministic thunk VA for `glu*` symbol `name`, or `0`.
+pub fn glu_proc_va(name: str) -> u64 {
+    for i in 0u64..GLU32_EXPORT_COUNT {
+        if GLU32_EXPORT_NAMES[i] == name {
+            return glu_export_va(i)
+        }
+    }
+    0u64
+}
+
+/// Register all 33 `glu32.dll` exports in `reg` at `[GLU32_DISPATCH_BASE, DISPATCH_END)`.
+pub fn register_glu32_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..GLU32_EXPORT_COUNT {
+        let name = GLU32_EXPORT_NAMES[i]
+        reg.register_export(GLU32_DLL, .Name(name.clone()), .FnPtr(glu_export_va(i)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projection, camera, project & unproject math
+// ---------------------------------------------------------------------------
+
+pub fn glu_perspective(mut st: OpenGl32State, fovy: f64, aspect: f64, znear: f64, zfar: f64) needs { port_guest_mem.GuestMemSys } {
+    if fovy <= 0.0 || aspect == 0.0 || znear == zfar { return }
+    let rad = fovy * 0.5 * (std.f64.PI / 180.0)
+    let s = std.f64.sin(rad)
+    if s == 0.0 { return }
+    let f = std.f64.cos(rad) / s
+    let dz = znear - zfar
+    let m: [f64; 16] = [
+        f / aspect, 0.0, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
+        0.0, 0.0, (zfar + znear) / dz, -1.0,
+        0.0, 0.0, (2.0 * zfar * znear) / dz, 0.0,
+    ]
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+        ctx_mult_current_matrix(mut ctx, m)
+        st.contexts[idx] = .Some(move ctx)
+    }
+}
+
+pub fn glu_ortho2d(mut st: OpenGl32State, left: f64, right: f64, bottom: f64, top: f64) needs { port_guest_mem.GuestMemSys } {
+    gl_ortho(mut st, left, right, bottom, top, -1.0, 1.0)
+}
+
+pub fn glu_look_at(
+    mut st: OpenGl32State,
+    ex: f64, ey: f64, ez: f64,
+    cx: f64, cy: f64, cz: f64,
+    ux: f64, uy: f64, uz: f64,
+) needs { port_guest_mem.GuestMemSys } {
+    let fx = cx - ex
+    let fy = cy - ey
+    let fz = cz - ez
+    let fl = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if fl == 0.0 { return }
+    fx = fx / fl; fy = fy / fl; fz = fz / fl
+    let sx = fy * uz - fz * uy
+    let sy = fz * ux - fx * uz
+    let sz = fx * uy - fy * ux
+    let sl = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+    if sl == 0.0 { return }
+    sx = sx / sl; sy = sy / sl; sz = sz / sl
+    let rux = sy * fz - sz * fy
+    let ruy = sz * fx - sx * fz
+    let ruz = sx * fy - sy * fx
+    let m: [f64; 16] = [
+        sx,  rux, -fx, 0.0,
+        sy,  ruy, -fy, 0.0,
+        sz,  ruz, -fz, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let .Some(idx) = current_ctx_idx(st) else { return }
+    if std.mem.replace(mut st.contexts[idx], .None) is .Some(ctx) {
+        ctx_mult_current_matrix(mut ctx, m)
+        let tr: [f64; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            -ex, -ey, -ez, 1.0,
+        ]
+        ctx_mult_current_matrix(mut ctx, tr)
+        st.contexts[idx] = .Some(move ctx)
+    }
+}
+
+pub fn glu_pick_matrix(mut st: OpenGl32State, x: f64, y: f64, dx: f64, dy: f64, view_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if dx <= 0.0 || dy <= 0.0 || view_va == 0u64 { return }
+    let .Some(vx) = guest_rd_i32(view_va) else { return }
+    let .Some(vy) = guest_rd_i32(view_va + 4u64) else { return }
+    let .Some(vw) = guest_rd_i32(view_va + 8u64) else { return }
+    let .Some(vh) = guest_rd_i32(view_va + 12u64) else { return }
+    gl_translated(mut st, (vw.to_f64() - 2.0 * (x - vx.to_f64())) / dx, (vh.to_f64() - 2.0 * (y - vy.to_f64())) / dy, 0.0)
+    gl_scaled(mut st, vw.to_f64() / dx, vh.to_f64() / dy, 1.0)
+}
+
+priv fn mat4_mul_vec4(m: [f64; 16], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
+        m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
+        m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
+        m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
+    ]
+}
+
+priv fn mat4_invert_gauss(src: [f64; 16]) -> Option<[f64; 16]> {
+    // Gauss-Jordan elimination on 4x4 with partial pivoting (indexed by [col*4+row]).
+    let a = src
+    let inv = mat4_identity()
+    for col in 0u64..4u64 {
+        let piv = col
+        let best = std.f64.abs(a[col * 4u64 + col])
+        for r in (col + 1u64)..4u64 {
+            let v = std.f64.abs(a[col * 4u64 + r])
+            if v > best { best = v; piv = r }
+        }
+        if best < 1.0e-18 { return .None }
+        if piv != col {
+            for c in 0u64..4u64 {
+                let ta = a[c * 4u64 + col]; a[c * 4u64 + col] = a[c * 4u64 + piv]; a[c * 4u64 + piv] = ta
+                let ti = inv[c * 4u64 + col]; inv[c * 4u64 + col] = inv[c * 4u64 + piv]; inv[c * 4u64 + piv] = ti
+            }
+        }
+        let d = a[col * 4u64 + col]
+        for c in 0u64..4u64 {
+            a[c * 4u64 + col] = a[c * 4u64 + col] / d
+            inv[c * 4u64 + col] = inv[c * 4u64 + col] / d
+        }
+        for r in 0u64..4u64 {
+            if r == col { continue }
+            let f = a[col * 4u64 + r]
+            for c in 0u64..4u64 {
+                a[c * 4u64 + r] = a[c * 4u64 + r] - f * a[c * 4u64 + col]
+                inv[c * 4u64 + r] = inv[c * 4u64 + r] - f * inv[c * 4u64 + col]
+            }
+        }
+    }
+    .Some(inv)
+}
+
+priv fn guest_wr_f64(va: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_check_range(va, 8u64) { return false }
+    (try port_guest_mem.wr_u64(va, std.f64.to_bits(v))).is_ok()
+}
+
+pub fn glu_project(
+    obj_x: f64, obj_y: f64, obj_z: f64,
+    model_va: u64, proj_va: u64, view_va: u64,
+    win_x_va: u64, win_y_va: u64, win_z_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(model) = read_guest_mat4_f64(model_va) else { return 0 }
+    let .Some(proj) = read_guest_mat4_f64(proj_va) else { return 0 }
+    let .Some(vx) = guest_rd_i32(view_va) else { return 0 }
+    let .Some(vy) = guest_rd_i32(view_va + 4u64) else { return 0 }
+    let .Some(vw) = guest_rd_i32(view_va + 8u64) else { return 0 }
+    let .Some(vh) = guest_rd_i32(view_va + 12u64) else { return 0 }
+    let eye = mat4_mul_vec4(model, [obj_x, obj_y, obj_z, 1.0])
+    let clip = mat4_mul_vec4(proj, eye)
+    if clip[3] == 0.0 { return 0 }
+    let nx = clip[0] / clip[3]
+    let ny = clip[1] / clip[3]
+    let nz = clip[2] / clip[3]
+    let wx = vx.to_f64() + vw.to_f64() * (nx + 1.0) * 0.5
+    let wy = vy.to_f64() + vh.to_f64() * (ny + 1.0) * 0.5
+    let wz = (nz + 1.0) * 0.5
+    if !guest_wr_f64(win_x_va, wx) || !guest_wr_f64(win_y_va, wy) || !guest_wr_f64(win_z_va, wz) {
+        return 0
+    }
+    1
+}
+
+pub fn glu_unproject4(
+    win_x: f64, win_y: f64, win_z: f64, clip_w: f64,
+    model_va: u64, proj_va: u64, view_va: u64,
+    near_val: f64, far_val: f64,
+    obj_x_va: u64, obj_y_va: u64, obj_z_va: u64, obj_w_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(model) = read_guest_mat4_f64(model_va) else { return 0 }
+    let .Some(proj) = read_guest_mat4_f64(proj_va) else { return 0 }
+    let .Some(vx) = guest_rd_i32(view_va) else { return 0 }
+    let .Some(vy) = guest_rd_i32(view_va + 4u64) else { return 0 }
+    let .Some(vw) = guest_rd_i32(view_va + 8u64) else { return 0 }
+    let .Some(vh) = guest_rd_i32(view_va + 12u64) else { return 0 }
+    if vw == 0 || vh == 0 || near_val == far_val { return 0 }
+    let .Some(inv) = mat4_invert_gauss(mat4_mul(proj, model)) else { return 0 }
+    let v: [f64; 4] = [
+        (win_x - vx.to_f64()) * 2.0 / vw.to_f64() - 1.0,
+        (win_y - vy.to_f64()) * 2.0 / vh.to_f64() - 1.0,
+        (win_z - near_val) * 2.0 / (far_val - near_val) - 1.0,
+        clip_w,
+    ]
+    let out = mat4_mul_vec4(inv, v)
+    if out[3] == 0.0 { return 0 }
+    if !guest_wr_f64(obj_x_va, out[0]) || !guest_wr_f64(obj_y_va, out[1])
+        || !guest_wr_f64(obj_z_va, out[2]) || !guest_wr_f64(obj_w_va, out[3])
+    {
+        return 0
+    }
+    1
+}
+
+pub fn glu_unproject(
+    win_x: f64, win_y: f64, win_z: f64,
+    model_va: u64, proj_va: u64, view_va: u64,
+    obj_x_va: u64, obj_y_va: u64, obj_z_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(model) = read_guest_mat4_f64(model_va) else { return 0 }
+    let .Some(proj) = read_guest_mat4_f64(proj_va) else { return 0 }
+    let .Some(vx) = guest_rd_i32(view_va) else { return 0 }
+    let .Some(vy) = guest_rd_i32(view_va + 4u64) else { return 0 }
+    let .Some(vw) = guest_rd_i32(view_va + 8u64) else { return 0 }
+    let .Some(vh) = guest_rd_i32(view_va + 12u64) else { return 0 }
+    if vw == 0 || vh == 0 { return 0 }
+    let .Some(inv) = mat4_invert_gauss(mat4_mul(proj, model)) else { return 0 }
+    let v: [f64; 4] = [
+        (win_x - vx.to_f64()) * 2.0 / vw.to_f64() - 1.0,
+        (win_y - vy.to_f64()) * 2.0 / vh.to_f64() - 1.0,
+        win_z * 2.0 - 1.0,
+        1.0,
+    ]
+    let out = mat4_mul_vec4(inv, v)
+    if out[3] == 0.0 { return 0 }
+    let iw = 1.0 / out[3]
+    if !guest_wr_f64(obj_x_va, out[0] * iw) || !guest_wr_f64(obj_y_va, out[1] * iw)
+        || !guest_wr_f64(obj_z_va, out[2] * iw)
+    {
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Strings, image scaling & mipmaps
+// ---------------------------------------------------------------------------
+
+pub fn glu_error_string(mut st: OpenGl32State, code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let s = match code {
+        GL_NO_ERROR => "no error"
+        GL_INVALID_ENUM | GLU_INVALID_ENUM => "invalid enumerant"
+        GL_INVALID_VALUE | GLU_INVALID_VALUE => "invalid value"
+        GL_INVALID_OPERATION => "invalid operation"
+        GL_STACK_OVERFLOW => "stack overflow"
+        GL_STACK_UNDERFLOW => "stack underflow"
+        GL_OUT_OF_MEMORY | GLU_OUT_OF_MEMORY => "out of memory"
+        GL_INVALID_FRAMEBUFFER_OPERATION => "invalid framebuffer operation"
+        GLU_INCOMPATIBLE_GL_VERSION => "incompatible GL version"
+        _ => return 0u64
+    }
+    glu_intern_str(mut st.glu, s)
+}
+
+pub fn glu_get_string(mut st: OpenGl32State, name: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match name {
+        GLU_VERSION => glu_intern_str(mut st.glu, "1.3")
+        GLU_EXTENSIONS => glu_intern_str(mut st.glu, "")
+        _ => 0u64
+    }
+}
+
+pub fn glu_check_extension(ext_va: u64, list_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if ext_va == 0u64 || list_va == 0u64 { return 0u8 }
+    let .Ok(needle) = try win32_rt_base.read_cstr_u8(ext_va, 256u64) else { return 0u8 }
+    let .Ok(hay) = try win32_rt_base.read_cstr_u8(list_va, 16384u64) else { return 0u8 }
+    if needle.is_empty() || needle.contains(" ") { return 0u8 }
+    let parts = hay.split(" ")
+    for i in 0u64..parts.len() {
+        if parts[i] == needle { return 1u8 }
+    }
+    0u8
+}
+
+pub fn glu_scale_image(
+    format: u32,
+    w_in: i32, h_in: i32, type_in: u32, data_in_va: u64,
+    w_out: i32, h_out: i32, type_out: u32, data_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if type_in != GL_UNSIGNED_BYTE || type_out != GL_UNSIGNED_BYTE {
+        return GLU_INVALID_ENUM.cast_signed()
+    }
+    let .Some(ch) = pixel_format_channels(format) else { return GLU_INVALID_ENUM.cast_signed() }
+    if w_in <= 0 || h_in <= 0 || w_out <= 0 || h_out <= 0 {
+        return GLU_INVALID_VALUE.cast_signed()
+    }
+    let .Ok(in_len) = try port_bytes.checked_mul_u64(w_in.to_u64() * h_in.to_u64(), ch) else { return GLU_OUT_OF_MEMORY.cast_signed() }
+    let .Ok(out_len) = try port_bytes.checked_mul_u64(w_out.to_u64() * h_out.to_u64(), ch) else { return GLU_OUT_OF_MEMORY.cast_signed() }
+    let .Some(src) = guest_read_bytes(data_in_va, in_len) else { return GLU_INVALID_VALUE.cast_signed() }
+    let dst = Vec.zeroed_u8(out_len)
+    let wi = w_in.to_u64()
+    let hi = h_in.to_u64()
+    let wo = w_out.to_u64()
+    let ho = h_out.to_u64()
+    for y in 0u64..ho {
+        let fy = ((y.to_f64() + 0.5) * hi.to_f64() / ho.to_f64()) - 0.5
+        let y0 = std.f64.clamp(std.f64.floor(fy), 0.0, (hi - 1u64).to_f64()).to_u64()
+        let y1 = std.num.min(y0 + 1u64, hi - 1u64)
+        let wy = std.f64.clamp(fy - y0.to_f64(), 0.0, 1.0)
+        for x in 0u64..wo {
+            let fx = ((x.to_f64() + 0.5) * wi.to_f64() / wo.to_f64()) - 0.5
+            let x0 = std.f64.clamp(std.f64.floor(fx), 0.0, (wi - 1u64).to_f64()).to_u64()
+            let x1 = std.num.min(x0 + 1u64, wi - 1u64)
+            let wx = std.f64.clamp(fx - x0.to_f64(), 0.0, 1.0)
+            let doff = (y * wo + x) * ch
+            for c in 0u64..ch {
+                let p00 = src[(y0 * wi + x0) * ch + c].to_f64()
+                let p10 = src[(y0 * wi + x1) * ch + c].to_f64()
+                let p01 = src[(y1 * wi + x0) * ch + c].to_f64()
+                let p11 = src[(y1 * wi + x1) * ch + c].to_f64()
+                let v = (p00 * (1.0 - wx) + p10 * wx) * (1.0 - wy) + (p01 * (1.0 - wx) + p11 * wx) * wy
+                dst[doff + c] = std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    if !guest_write_bytes(data_out_va, dst.view_of()) { return GLU_INVALID_VALUE.cast_signed() }
+    0
+}
+
+pub fn glu_build_2d_mipmaps(
+    mut st: OpenGl32State,
+    target: u32, internal_fmt: i32, width: i32, height: i32, format: u32, ty: u32, data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if target != GL_TEXTURE_2D { return GLU_INVALID_ENUM.cast_signed() }
+    gl_tex_image_2d(mut st, target, 0, internal_fmt, width, height, 0, format, ty, data_va)
+    gl_generate_mipmap(mut st, target)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Quadrics, tessellator & NURBS state objects
+// ---------------------------------------------------------------------------
+
+priv fn emit_quadric_vertex(mut st: OpenGl32State, q: GluQuadric, x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, u: f64, v: f64) needs { port_guest_mem.GuestMemSys } {
+    let sign = if q.orientation == GLU_INSIDE { -1.0 } else { 1.0 }
+    if q.normals != GLU_NONE { gl_normal3f(mut st, (nx * sign).to_f32(), (ny * sign).to_f32(), (nz * sign).to_f32()) }
+    if q.texture_coords { gl_tex_coord2f(mut st, u.to_f32(), v.to_f32()) }
+    gl_vertex3f(mut st, x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+pub fn glu_sphere(mut st: OpenGl32State, qh: u64, radius: f64, slices: i32, stacks: i32) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(q) = st.glu.quadrics.lookup(qh) else { return }
+    if radius < 0.0 || slices < 3 || stacks < 2 { return }
+    let sl = slices.to_u64()
+    let sk = stacks.to_u64()
+    for i in 0u64..sk {
+        let rho0 = std.f64.PI * i.to_f64() / sk.to_f64()
+        let rho1 = std.f64.PI * (i + 1u64).to_f64() / sk.to_f64()
+        let s0 = std.f64.sin(rho0); let c0 = std.f64.cos(rho0)
+        let s1 = std.f64.sin(rho1); let c1 = std.f64.cos(rho1)
+        let v0 = 1.0 - i.to_f64() / sk.to_f64()
+        let v1 = 1.0 - (i + 1u64).to_f64() / sk.to_f64()
+        gl_begin(mut st, GL_QUAD_STRIP)
+        for j in 0u64..=sl {
+            let theta = 2.0 * std.f64.PI * j.to_f64() / sl.to_f64()
+            let ct = std.f64.cos(theta); let st_v = std.f64.sin(theta)
+            let u = j.to_f64() / sl.to_f64()
+            emit_quadric_vertex(mut st, q, radius * s0 * ct, radius * s0 * st_v, radius * c0, s0 * ct, s0 * st_v, c0, u, v0)
+            emit_quadric_vertex(mut st, q, radius * s1 * ct, radius * s1 * st_v, radius * c1, s1 * ct, s1 * st_v, c1, u, v1)
+        }
+        gl_end(mut st)
+    }
+}
+
+pub fn glu_cylinder(mut st: OpenGl32State, qh: u64, base_r: f64, top_r: f64, height: f64, slices: i32, stacks: i32) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(q) = st.glu.quadrics.lookup(qh) else { return }
+    if base_r < 0.0 || top_r < 0.0 || height < 0.0 || slices < 3 || stacks < 1 { return }
+    let sl = slices.to_u64()
+    let sk = stacks.to_u64()
+    let nz = if height > 0.0 { (base_r - top_r) / height } else { 0.0 }
+    for i in 0u64..sk {
+        let t0 = i.to_f64() / sk.to_f64()
+        let t1 = (i + 1u64).to_f64() / sk.to_f64()
+        let r0 = base_r + (top_r - base_r) * t0
+        let r1 = base_r + (top_r - base_r) * t1
+        let z0 = height * t0
+        let z1 = height * t1
+        gl_begin(mut st, GL_QUAD_STRIP)
+        for j in 0u64..=sl {
+            let theta = 2.0 * std.f64.PI * j.to_f64() / sl.to_f64()
+            let ct = std.f64.cos(theta); let st_v = std.f64.sin(theta)
+            let u = j.to_f64() / sl.to_f64()
+            emit_quadric_vertex(mut st, q, r0 * ct, r0 * st_v, z0, ct, st_v, nz, u, t0)
+            emit_quadric_vertex(mut st, q, r1 * ct, r1 * st_v, z1, ct, st_v, nz, u, t1)
+        }
+        gl_end(mut st)
+    }
+}
+
+pub fn glu_partial_disk(mut st: OpenGl32State, qh: u64, inner_r: f64, outer_r: f64, slices: i32, loops: i32, start_deg: f64, sweep_deg: f64) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(q) = st.glu.quadrics.lookup(qh) else { return }
+    if inner_r < 0.0 || outer_r < inner_r || slices < 1 || loops < 1 { return }
+    let sl = slices.to_u64()
+    let lp = loops.to_u64()
+    let s_rad = start_deg * (std.f64.PI / 180.0)
+    let sw_rad = sweep_deg * (std.f64.PI / 180.0)
+    for i in 0u64..lp {
+        let r0 = inner_r + (outer_r - inner_r) * i.to_f64() / lp.to_f64()
+        let r1 = inner_r + (outer_r - inner_r) * (i + 1u64).to_f64() / lp.to_f64()
+        gl_begin(mut st, GL_QUAD_STRIP)
+        for j in 0u64..=sl {
+            let a = s_rad + sw_rad * j.to_f64() / sl.to_f64()
+            let sa = std.f64.sin(a); let ca = std.f64.cos(a)
+            let inv_d = if outer_r > 0.0 { 0.5 / outer_r } else { 0.0 }
+            emit_quadric_vertex(mut st, q, r0 * sa, r0 * ca, 0.0, 0.0, 0.0, 1.0, 0.5 + r0 * sa * inv_d, 0.5 + r0 * ca * inv_d)
+            emit_quadric_vertex(mut st, q, r1 * sa, r1 * ca, 0.0, 0.0, 0.0, 1.0, 0.5 + r1 * sa * inv_d, 0.5 + r1 * ca * inv_d)
+        }
+        gl_end(mut st)
+    }
+}
+
+/// Dispatch `glu32.dll` export slot `idx` (`0..33`) under Win64 x64 ABI.
+fn dispatch_glu_slot(
+    mut st: OpenGl32State,
+    idx: u64,
+    a: Win64Args,
+) -> u64 needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    match idx {
+        0u64 => { glu_perspective(mut st, a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64)); 0u64 }
+        1u64 => { glu_ortho2d(mut st, a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64)); 0u64 }
+        2u64 => {
+            glu_look_at(
+                mut st,
+                a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64),
+                a.xmm_f64(3u64), a.stack_f64(0u64), a.stack_f64(1u64),
+                a.stack_f64(2u64), a.stack_f64(3u64), a.stack_f64(4u64),
+            )
+            0u64
+        }
+        3u64 => { glu_pick_matrix(mut st, a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64), a.arg(4u64)); 0u64 }
+        4u64 => i32_to_rax(glu_project(a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))
+        5u64 => i32_to_rax(glu_unproject(a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))
+        6u64 => i32_to_rax(glu_unproject4(
+            a.xmm_f64(0u64), a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64),
+            a.stack_f64(3u64), a.stack_f64(4u64),
+            a.arg(9u64), a.arg(10u64), a.arg(11u64), a.arg(12u64),
+        ))
+        7u64 => glu_error_string(mut st, low_u32(a.rcx))
+        8u64 => glu_get_string(mut st, low_u32(a.rcx))
+        9u64 => glu_check_extension(a.rcx, a.rdx).to_u64()
+        10u64 => i32_to_rax(glu_scale_image(low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_u32(a.r9), a.arg(4u64), low_i32(a.arg(5u64)), low_i32(a.arg(6u64)), low_u32(a.arg(7u64)), a.arg(8u64)))
+        11u64 => i32_to_rax(GLU_INVALID_ENUM.cast_signed()) // gluBuild1DMipmaps (2D-only texture storage)
+        12u64 => i32_to_rax(glu_build_2d_mipmaps(mut st, low_u32(a.rcx), low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9), low_u32(a.arg(4u64)), low_u32(a.arg(5u64)), a.arg(6u64)))
+        13u64 => {
+            let h = GLU_OBJ_HANDLE_BASE + st.glu.next_id
+            st.glu.next_id += 1u64
+            st.glu.quadrics.insert(h, GluQuadric.new())
+            h
+        }
+        14u64 => { let _ = st.glu.quadrics.remove(a.rcx); 0u64 }
+        15u64 => {
+            if st.glu.quadrics.remove(a.rcx) is .Some(q) { q.draw_style = low_u32(a.rdx); st.glu.quadrics.insert(a.rcx, q) }
+            0u64
+        }
+        16u64 => {
+            if st.glu.quadrics.remove(a.rcx) is .Some(q) { q.normals = low_u32(a.rdx); st.glu.quadrics.insert(a.rcx, q) }
+            0u64
+        }
+        17u64 => {
+            if st.glu.quadrics.remove(a.rcx) is .Some(q) { q.orientation = low_u32(a.rdx); st.glu.quadrics.insert(a.rcx, q) }
+            0u64
+        }
+        18u64 => {
+            if st.glu.quadrics.remove(a.rcx) is .Some(q) { q.texture_coords = low_u8(a.rdx) != 0u8; st.glu.quadrics.insert(a.rcx, q) }
+            0u64
+        }
+        19u64 => {
+            if st.glu.quadrics.remove(a.rcx) is .Some(q) { q.error_cb = a.r8; st.glu.quadrics.insert(a.rcx, q) }
+            0u64
+        }
+        20u64 => { glu_sphere(mut st, a.rcx, a.xmm_f64(1u64), low_i32(a.r8), low_i32(a.r9)); 0u64 }
+        21u64 => { glu_cylinder(mut st, a.rcx, a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64), low_i32(a.arg(4u64)), low_i32(a.arg(5u64))); 0u64 }
+        22u64 => { glu_partial_disk(mut st, a.rcx, a.xmm_f64(1u64), a.xmm_f64(2u64), low_i32(a.r9), low_i32(a.arg(4u64)), 0.0, 360.0); 0u64 }
+        23u64 => { glu_partial_disk(mut st, a.rcx, a.xmm_f64(1u64), a.xmm_f64(2u64), low_i32(a.r9), low_i32(a.arg(4u64)), a.stack_f64(1u64), a.stack_f64(2u64)); 0u64 }
+        24u64 => {
+            let h = GLU_OBJ_HANDLE_BASE + st.glu.next_id
+            st.glu.next_id += 1u64
+            st.glu.tess.insert(h, GluTess.new())
+            h
+        }
+        25u64 => { let _ = st.glu.tess.remove(a.rcx); 0u64 }
+        26u64 => {
+            if st.glu.tess.remove(a.rcx) is .Some(t) {
+                match low_u32(a.rdx) {
+                    GLU_TESS_WINDING_RULE => t.winding_rule = a.xmm_f64(2u64)
+                    GLU_TESS_BOUNDARY_ONLY => t.boundary_only = a.xmm_f64(2u64)
+                    GLU_TESS_TOLERANCE => t.tolerance = a.xmm_f64(2u64)
+                    _ => {}
+                }
+                st.glu.tess.insert(a.rcx, t)
+            }
+            0u64
+        }
+        27u64 => {
+            if st.glu.tess.lookup(a.rcx) is .Some(t) && a.r8 != 0u64 {
+                match low_u32(a.rdx) {
+                    GLU_TESS_WINDING_RULE => { let _ = guest_wr_f64(a.r8, t.winding_rule) }
+                    GLU_TESS_BOUNDARY_ONLY => { let _ = guest_wr_f64(a.r8, t.boundary_only) }
+                    GLU_TESS_TOLERANCE => { let _ = guest_wr_f64(a.r8, t.tolerance) }
+                    _ => {}
+                }
+            }
+            0u64
+        }
+        28u64 => {
+            if st.glu.tess.remove(a.rcx) is .Some(t) {
+                t.normal = [a.xmm_f64(1u64), a.xmm_f64(2u64), a.xmm_f64(3u64)]
+                st.glu.tess.insert(a.rcx, t)
+            }
+            0u64
+        }
+        29u64 => {
+            let h = GLU_OBJ_HANDLE_BASE + st.glu.next_id
+            st.glu.next_id += 1u64
+            st.glu.nurbs.insert(h, GluNurbs.new())
+            h
+        }
+        30u64 => { let _ = st.glu.nurbs.remove(a.rcx); 0u64 }
+        31u64 => {
+            if st.glu.nurbs.remove(a.rcx) is .Some(nb) {
+                nb.props.insert(low_u32(a.rdx), a.xmm_f32(2u64))
+                st.glu.nurbs.insert(a.rcx, move nb)
+            }
+            0u64
+        }
+        32u64 => {
+            if st.glu.nurbs.get_view(a.rcx) is .Some(nb) && a.r8 != 0u64 {
+                if nb.props.lookup(low_u32(a.rdx)) is .Some(v) {
+                    let _ = guest_wr_f32(a.r8, v)
+                }
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}

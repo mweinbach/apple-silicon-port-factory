@@ -1,0 +1,468 @@
+/// Pure OpenGL -> Metal 4 raster, blend, depth-stencil, primitive-topology,
+/// and windowed `CAMetalLayer` presentation state helpers for `opengl_metal`.
+///
+/// Derived solely from the public Khronos OpenGL 4.1 Core specification and
+/// Apple Metal 4 headers (`MTLRenderPipeline.h`, `MTLDepthStencil.h`).
+namespace opengl_metal
+
+// ---------------------------------------------------------------------------
+// Metal 4 blend constants not yet re-exported by `port_metal4.consts`
+// ---------------------------------------------------------------------------
+
+priv const MTL_BLEND_ZERO: u8 = 0
+priv const MTL_BLEND_ONE: u8 = 1
+priv const MTL_BLEND_SRC_COLOR: u8 = 2
+priv const MTL_BLEND_ONE_MINUS_SRC_COLOR: u8 = 3
+priv const MTL_BLEND_SRC_ALPHA: u8 = 4
+priv const MTL_BLEND_ONE_MINUS_SRC_ALPHA: u8 = 5
+priv const MTL_BLEND_DST_COLOR: u8 = 6
+priv const MTL_BLEND_ONE_MINUS_DST_COLOR: u8 = 7
+priv const MTL_BLEND_DST_ALPHA: u8 = 8
+priv const MTL_BLEND_ONE_MINUS_DST_ALPHA: u8 = 9
+priv const MTL_BLEND_SRC_ALPHA_SAT: u8 = 10
+priv const MTL_BLEND_CONST_COLOR: u8 = 11
+priv const MTL_BLEND_ONE_MINUS_CONST_COLOR: u8 = 12
+priv const MTL_BLEND_CONST_ALPHA: u8 = 13
+priv const MTL_BLEND_ONE_MINUS_CONST_ALPHA: u8 = 14
+
+priv const MTL_BLEND_OP_ADD: u8 = 0
+priv const MTL_BLEND_OP_SUBTRACT: u8 = 1
+priv const MTL_BLEND_OP_REV_SUBTRACT: u8 = 2
+priv const MTL_BLEND_OP_MIN: u8 = 3
+priv const MTL_BLEND_OP_MAX: u8 = 4
+
+// ---------------------------------------------------------------------------
+// Public OpenGL enum constants (shared defaults)
+// ---------------------------------------------------------------------------
+
+pub const GL_PRIM_POINTS: u32 = 0x0000
+pub const GL_PRIM_LINES: u32 = 0x0001
+pub const GL_PRIM_LINE_STRIP: u32 = 0x0003
+pub const GL_PRIM_TRIANGLES: u32 = 0x0004
+pub const GL_PRIM_TRIANGLE_STRIP: u32 = 0x0005
+
+pub const GL_BLEND_EQ_ADD: u32 = 0x8006
+pub const GL_BLEND_EQ_MIN: u32 = 0x8007
+pub const GL_BLEND_EQ_MAX: u32 = 0x8008
+pub const GL_BLEND_EQ_SUBTRACT: u32 = 0x800A
+pub const GL_BLEND_EQ_REV_SUBTRACT: u32 = 0x800B
+
+pub const GL_CMP_LESS: u32 = 0x0201
+pub const GL_CMP_ALWAYS: u32 = 0x0207
+
+pub const GL_STENCIL_KEEP: u32 = 0x1E00
+
+// ---------------------------------------------------------------------------
+// Per-face stencil & extended draw pipeline state
+// ---------------------------------------------------------------------------
+
+/// Per-face OpenGL stencil configuration (28 bytes; `Copy`).
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct StencilFaceState {
+    pub func: u32 = 0x0207
+    pub ref_val: u32 = 0
+    pub read_mask: u32 = 0xFFFF_FFFF
+    pub write_mask: u32 = 0xFFFF_FFFF
+    pub fail_op: u32 = 0x1E00
+    pub depth_fail_op: u32 = 0x1E00
+    pub pass_op: u32 = 0x1E00
+}
+
+/// Full blend, color-mask, depth-stencil, topology, and instancing state passed
+/// to `Program.draw_with_state`. Intentionally non-`Copy` (> 64 bytes).
+@derive(Show)
+pub struct DrawState {
+    pub blend_enable: bool = false
+    pub blend_src_rgb: u32 = 1
+    pub blend_dst_rgb: u32 = 0
+    pub blend_src_alpha: u32 = 1
+    pub blend_dst_alpha: u32 = 0
+    pub blend_eq_rgb: u32 = 0x8006
+    pub blend_eq_alpha: u32 = 0x8006
+    pub blend_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub color_mask: [bool; 4] = [true, true, true, true]
+    pub depth_test: bool = false
+    pub depth_write: bool = true
+    pub depth_func: u32 = 0x0201
+    pub stencil_test: bool = false
+    pub stencil_front: StencilFaceState = StencilFaceState {}
+    pub stencil_back: StencilFaceState = StencilFaceState {}
+    pub primitive_mode: u32 = 0x0004
+    pub instance_count: u32 = 1
+    pub base_instance: u32 = 0
+    pub wireframe: bool = false
+    pub polygon_offset_factor: f32 = 0.0f32
+    pub polygon_offset_units: f32 = 0.0f32
+    pub use_depth_stencil_attachments: bool = false
+}
+
+/// Default opaque, depth-off, stencil-off, single-instance triangle draw state.
+pub fn DrawState.default_state() -> DrawState {
+    DrawState {}
+}
+
+/// Packed PSO specialization key (`ColorAttachmentDesc` + topology class; 16 bytes).
+@derive(Copy, Eq, Hash, Show)
+struct PsoVariantKey {
+    program_lo: u64
+    program_hi: u64
+    packed_state: u64
+    topology_class: u32
+}
+
+/// Map a GL blend factor enum to `MTLBlendFactor`.
+pub fn map_gl_blend_factor(f: u32) -> u8 fails { OpenGlError } {
+    match f {
+        0u32 => MTL_BLEND_ZERO
+        1u32 => MTL_BLEND_ONE
+        0x0300u32 => MTL_BLEND_SRC_COLOR
+        0x0301u32 => MTL_BLEND_ONE_MINUS_SRC_COLOR
+        0x0302u32 => MTL_BLEND_SRC_ALPHA
+        0x0303u32 => MTL_BLEND_ONE_MINUS_SRC_ALPHA
+        0x0304u32 => MTL_BLEND_DST_ALPHA
+        0x0305u32 => MTL_BLEND_ONE_MINUS_DST_ALPHA
+        0x0306u32 => MTL_BLEND_DST_COLOR
+        0x0307u32 => MTL_BLEND_ONE_MINUS_DST_COLOR
+        0x0308u32 => MTL_BLEND_SRC_ALPHA_SAT
+        0x8001u32 => MTL_BLEND_CONST_COLOR
+        0x8002u32 => MTL_BLEND_ONE_MINUS_CONST_COLOR
+        0x8003u32 => MTL_BLEND_CONST_ALPHA
+        0x8004u32 => MTL_BLEND_ONE_MINUS_CONST_ALPHA
+        _ => fail .Unsupported { message: "unsupported GL blend factor $f" }
+    }
+}
+
+/// Map a GL blend equation enum to `MTLBlendOperation`.
+pub fn map_gl_blend_op(op: u32) -> u8 fails { OpenGlError } {
+    match op {
+        0x8006u32 => MTL_BLEND_OP_ADD
+        0x800Au32 => MTL_BLEND_OP_SUBTRACT
+        0x800Bu32 => MTL_BLEND_OP_REV_SUBTRACT
+        0x8007u32 => MTL_BLEND_OP_MIN
+        0x8008u32 => MTL_BLEND_OP_MAX
+        _ => fail .Unsupported { message: "unsupported GL blend equation $op" }
+    }
+}
+
+/// Map a GL depth/stencil comparison enum (`GL_NEVER..GL_ALWAYS`) to `MTLCompareFunction`.
+pub fn map_gl_compare_fn(func: u32) -> u32 fails { OpenGlError } {
+    match func {
+        0x0200u32 => port_metal4.COMPARE_NEVER
+        0x0201u32 => port_metal4.COMPARE_LESS
+        0x0202u32 => port_metal4.COMPARE_EQUAL
+        0x0203u32 => port_metal4.COMPARE_LESS_EQUAL
+        0x0204u32 => port_metal4.COMPARE_GREATER
+        0x0205u32 => port_metal4.COMPARE_NOT_EQUAL
+        0x0206u32 => port_metal4.COMPARE_GREATER_EQUAL
+        0x0207u32 => port_metal4.COMPARE_ALWAYS
+        _ => fail .Unsupported { message: "unsupported GL compare function $func" }
+    }
+}
+
+/// Map a GL stencil op enum to `MTLStencilOperation`.
+pub fn map_gl_stencil_op(op: u32) -> u32 fails { OpenGlError } {
+    match op {
+        0x1E00u32 => port_metal4.STENCIL_OP_KEEP
+        0u32 => port_metal4.STENCIL_OP_ZERO
+        0x1E01u32 => port_metal4.STENCIL_OP_REPLACE
+        0x1E02u32 => port_metal4.STENCIL_OP_INCREMENT_CLAMP
+        0x1E03u32 => port_metal4.STENCIL_OP_DECREMENT_CLAMP
+        0x150Au32 => port_metal4.STENCIL_OP_INVERT
+        0x8507u32 => port_metal4.STENCIL_OP_INCREMENT_WRAP
+        0x8508u32 => port_metal4.STENCIL_OP_DECREMENT_WRAP
+        _ => fail .Unsupported { message: "unsupported GL stencil operation $op" }
+    }
+}
+
+/// Pack `[r, g, b, a]` booleans into `MTLColorWriteMask` (`R=8, G=4, B=2, A=1`).
+pub fn map_gl_color_mask(mask: [bool; 4]) -> u8 {
+    let m: u8 = 0u8
+    if mask[0] { m = m | port_metal4.COLOR_WRITE_RED }
+    if mask[1] { m = m | port_metal4.COLOR_WRITE_GREEN }
+    if mask[2] { m = m | port_metal4.COLOR_WRITE_BLUE }
+    if mask[3] { m = m | port_metal4.COLOR_WRITE_ALPHA }
+    m
+}
+
+/// Map a GL primitive mode to `(MTLPrimitiveType, MTLPrimitiveTopologyClass)`.
+pub fn map_gl_primitive(mode: u32) -> (u32, u32) fails { OpenGlError } {
+    match mode {
+        0x0000u32 => (port_metal4.PRIMITIVE_POINT, port_metal4.TOPOLOGY_POINT)
+        0x0001u32 => (port_metal4.PRIMITIVE_LINE, port_metal4.TOPOLOGY_LINE)
+        0x0003u32 => (port_metal4.PRIMITIVE_LINE_STRIP, port_metal4.TOPOLOGY_LINE)
+        0x0004u32 => (port_metal4.PRIMITIVE_TRIANGLE, port_metal4.TOPOLOGY_TRIANGLE)
+        0x0005u32 => (port_metal4.PRIMITIVE_TRIANGLE_STRIP, port_metal4.TOPOLOGY_TRIANGLE)
+        _ => fail .Unsupported { message: "unsupported GL primitive mode $mode" }
+    }
+}
+
+/// Build `ColorAttachmentDesc` and its 64-bit packed variant key from `DrawState`.
+pub fn DrawState.to_color_attachment(s: DrawState) -> (port_metal4.ColorAttachmentDesc, u64) fails { OpenGlError } {
+    let wm = map_gl_color_mask(s.color_mask)
+    if !s.blend_enable {
+        let ca = port_metal4.ColorAttachmentDesc {
+            pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+            write_mask: wm
+            blend_enable: 0u8
+            rgb_op: 0u8
+            alpha_op: 0u8
+            src_rgb: 1u8
+            dst_rgb: 0u8
+            src_alpha: 1u8
+            dst_alpha: 0u8
+        }
+        let packed = wm.to_u64()
+        return (ca, packed)
+    }
+    let rgb_op = map_gl_blend_op(s.blend_eq_rgb)?
+    let alpha_op = map_gl_blend_op(s.blend_eq_alpha)?
+    let src_rgb = map_gl_blend_factor(s.blend_src_rgb)?
+    let dst_rgb = map_gl_blend_factor(s.blend_dst_rgb)?
+    let src_alpha = map_gl_blend_factor(s.blend_src_alpha)?
+    let dst_alpha = map_gl_blend_factor(s.blend_dst_alpha)?
+    let ca = port_metal4.ColorAttachmentDesc {
+        pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        write_mask: wm
+        blend_enable: 1u8
+        rgb_op
+        alpha_op
+        src_rgb
+        dst_rgb
+        src_alpha
+        dst_alpha
+    }
+    let packed = wm.to_u64()
+        | (1u64 << 8)
+        | (rgb_op.to_u64() << 16)
+        | (alpha_op.to_u64() << 24)
+        | (src_rgb.to_u64() << 32)
+        | (dst_rgb.to_u64() << 40)
+        | (src_alpha.to_u64() << 48)
+        | (dst_alpha.to_u64() << 56)
+    (ca, packed)
+}
+
+/// Build `port_metal4.DepthStencilDesc` from `DrawState`.
+pub fn DrawState.to_depth_stencil_desc(s: DrawState) -> port_metal4.DepthStencilDesc fails { OpenGlError } {
+    let depth_cmp = if s.depth_test { map_gl_compare_fn(s.depth_func)? } else { port_metal4.COMPARE_ALWAYS }
+    let depth_wr: u32 = if s.depth_test && s.depth_write { 1u32 } else { 0u32 }
+    if !s.stencil_test {
+        return port_metal4.DepthStencilDesc {
+            depth_compare_fn: depth_cmp
+            depth_write_enable: depth_wr
+            has_front_stencil: 0u32
+            has_back_stencil: 0u32
+            front: port_metal4.StencilDesc.default_keep()
+            back: port_metal4.StencilDesc.default_keep()
+        }
+    }
+    let front = port_metal4.StencilDesc {
+        compare_fn: map_gl_compare_fn(s.stencil_front.func)?
+        stencil_fail_op: map_gl_stencil_op(s.stencil_front.fail_op)?
+        depth_fail_op: map_gl_stencil_op(s.stencil_front.depth_fail_op)?
+        depth_stencil_pass_op: map_gl_stencil_op(s.stencil_front.pass_op)?
+        read_mask: s.stencil_front.read_mask & 0xFFu32
+        write_mask: s.stencil_front.write_mask & 0xFFu32
+    }
+    let back = port_metal4.StencilDesc {
+        compare_fn: map_gl_compare_fn(s.stencil_back.func)?
+        stencil_fail_op: map_gl_stencil_op(s.stencil_back.fail_op)?
+        depth_fail_op: map_gl_stencil_op(s.stencil_back.depth_fail_op)?
+        depth_stencil_pass_op: map_gl_stencil_op(s.stencil_back.pass_op)?
+        read_mask: s.stencil_back.read_mask & 0xFFu32
+        write_mask: s.stencil_back.write_mask & 0xFFu32
+    }
+    port_metal4.DepthStencilDesc {
+        depth_compare_fn: depth_cmp
+        depth_write_enable: depth_wr
+        has_front_stencil: 1u32
+        has_back_stencil: 1u32
+        front
+        back
+    }
+}
+
+/// True iff `s` matches the default opaque triangle PSO built at link time.
+pub fn DrawState.is_default_pso(s: DrawState, topology_class: u32) -> bool {
+    !s.blend_enable
+        && s.color_mask[0] && s.color_mask[1] && s.color_mask[2] && s.color_mask[3]
+        && topology_class == port_metal4.TOPOLOGY_TRIANGLE
+}
+
+// ---------------------------------------------------------------------------
+// Built-in fullscreen-triangle blit shader for `CAMetalLayer` presentation
+// ---------------------------------------------------------------------------
+
+/// Flips GL bottom-up row 0 to Metal top-down bottom edge and converts RGBA8 -> BGRA8.
+const PRESENT_BLIT_MSL: str = "#include <metal_stdlib>\nusing namespace metal;\nstruct BlitOut {\n    float4 pos [[position]];\n    float2 uv;\n};\nvertex BlitOut _gl_present_vs(uint vid [[vertex_id]]) {\n    float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);\n    BlitOut o;\n    o.pos = float4(p, 0.0f, 1.0f);\n    o.uv = (p + 1.0f) * 0.5f;\n    return o;\n}\nfragment float4 _gl_present_fs(BlitOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n    constexpr sampler s(filter::nearest, address::clamp_to_edge);\n    return tex.sample(s, in.uv);\n}\n"
+
+/// Present tightly packed GL bottom-up RGBA8 `rgba_pixels` (`width * height * 4`
+/// bytes) onto a raw unretained `CAMetalLayer *` bridge pointer obtained from the
+/// host windowing shim, flipping Y and converting RGBA8 -> BGRA8 via a Metal 4
+/// fullscreen-triangle blit. Returns `false` if `nextDrawable()` yields `nil` or
+/// `width == 0 || height == 0`.
+pub fn present_to_layer(
+    layer_ptr: u64,
+    rgba_pixels: [u8],
+    width: u32,
+    height: u32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    present_to_layer_sync(layer_ptr, rgba_pixels, width, height, 1)?
+}
+
+/// Like `present_to_layer`, accepting an explicit `sync_interval` (`0` = no vsync,
+/// `>= 1` = displaySyncEnabled).
+pub fn present_to_layer_sync(
+    layer_ptr: u64,
+    rgba_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: i32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if layer_ptr == 0u64 || (layer_ptr & 7u64) != 0u64 {
+        fail .InvalidInput { message: "present_to_layer requires a valid 8-byte-aligned CAMetalLayer pointer" }
+    }
+    if width == 0u32 || height == 0u32 {
+        return false
+    }
+    let _ = validate_rgba8_image_len(width, height, rgba_pixels.len())?
+    let dev = default_device()?
+    let g = global_pool(dev)?
+    defer Shared.release_mutex(move g)
+    let res: Result<bool, OpenGlError> = Shared.with_mutex(g) { mut pool =>
+        try { present_to_layer_in_pool(dev, mut pool, layer_ptr, rgba_pixels, width, height, sync_interval)? }
+    }
+    res?
+}
+
+/// Present tightly packed GL bottom-up RGBA8 `rgba_pixels` onto `layer_ptr`
+/// using an explicit `ResourcePool` (and its associated Metal 4 device).
+pub fn ResourcePool.present_to_layer(
+    mut pool: ResourcePool,
+    layer_ptr: u64,
+    rgba_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: i32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    if pool.closed {
+        fail .Unavailable { message: "ResourcePool is closed" }
+    }
+    if layer_ptr == 0u64 || (layer_ptr & 7u64) != 0u64 {
+        fail .InvalidInput { message: "present_to_layer requires a valid 8-byte-aligned CAMetalLayer pointer" }
+    }
+    if width == 0u32 || height == 0u32 {
+        return false
+    }
+    present_to_layer_in_pool(pool.dev, mut pool.state, layer_ptr, rgba_pixels, width, height, sync_interval)?
+}
+
+fn present_to_layer_in_pool(
+    dev: metal_core.device.Device,
+    mut pool: PoolState,
+    layer_ptr: u64,
+    rgba_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: i32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { OpenGlError } {
+    let _ = validate_rgba8_image_len(width, height, rgba_pixels.len())?
+    let ap = port_metal4.pool_push()
+    defer port_metal4.pool_pop(ap)
+
+    let .Some(layer) = port_metal4.MetalLayer.retain_raw(layer_ptr) else {
+        fail .InvalidInput { message: "present_to_layer: failed to retain CAMetalLayer" }
+    }
+    defer port_metal4.release(layer.handle())
+
+    let want_sync = if sync_interval > 0 { 1 } else { 0 }
+    try {
+        layer.configure(
+            dev.dev,
+            port_metal4.PIXEL_FORMAT_BGRA8_UNORM,
+            width.to_f64(),
+            height.to_f64(),
+            true,
+            3u32,
+            want_sync,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+
+    let .Some(drawable) = layer.next_drawable() else {
+        return false
+    }
+    defer port_metal4.release(drawable.handle())
+
+    let dst_tex = try { drawable.texture()? } catch {
+        e => fail err_from_metal(e)
+    }
+    defer port_metal4.release(dst_tex.handle())
+
+    let dst_info = try { dst_tex.info()? } catch {
+        e => fail err_from_metal(e)
+    }
+    let dst_w = std.num.max(dst_info.width, 1u32)
+    let dst_h = std.num.max(dst_info.height, 1u32)
+
+    let (queue, alloc, cb, arg_tbl, pso) = pool.ensure_present_resources(dev, dst_info.pixel_format)?
+    let session = UploadSession.begin(dev, mut pool)?
+    let res: Result<(), OpenGlError> = try {
+        let src_tex = session.upload_image(
+            dev,
+            mut pool,
+            width,
+            height,
+            rgba_pixels,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        )?
+        arg_tbl.set_texture(src_tex.gpu_resource_id(), 0u32)
+        dev.commit_residency()
+
+        let layer_res = layer.residency_set()
+        if layer_res is .Some(lr) {
+            queue.add_residency(lr)
+        }
+        alloc.reset()
+        cb.begin(alloc)
+        cb.use_residency(dev.residency)
+        let color = port_metal4.RenderPassColorDescV2.clear_store(dst_tex, 0.0, 0.0, 0.0, 1.0)
+        let enc_res = try cb.render_encoder_v2([color], .None, .None, .None, [], "opengl-present-blit")
+        match enc_res {
+            .Ok(enc) => {
+                enc.set_pso(pso)
+                enc.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+                enc.set_viewport(0.0, 0.0, dst_w.to_f64(), dst_h.to_f64(), 0.0, 1.0)
+                enc.set_scissor(0u32, 0u32, dst_w, dst_h)
+                enc.set_arg_table(arg_tbl, port_metal4.RENDER_STAGE_FRAGMENT)
+                enc.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+                enc.end()
+                port_metal4.release(enc.handle())
+            }
+            .Err(e) => {
+                cb.end()
+                if layer_res is .Some(lr) {
+                    port_metal4.release(lr.handle())
+                }
+                fail err_from_metal(e)
+            }
+        }
+        cb.end()
+
+        queue.wait_drawable(drawable)
+        let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+        let commit_res = try queue.commit_sync(cbs)
+        if layer_res is .Some(lr) {
+            port_metal4.release(lr.handle())
+        }
+        if commit_res is .Err(me) {
+            fail err_from_metal(me)
+        }
+        queue.signal_drawable(drawable)
+        drawable.present()
+    }
+    session.finish(dev, mut pool, false)
+    res?
+    true
+}

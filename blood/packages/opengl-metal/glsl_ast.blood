@@ -1,0 +1,1714 @@
+/// Clean-room MIT/Apache-2.0 GLSL (120/130/140/150/300 es/330/410/430 core)
+/// preprocessor, lexer, flat-arena AST, and recursive-descent parser for
+/// `opengl_metal`. Derived solely from the public Khronos GLSL specifications.
+///
+/// Pure Blood (`caps: []`, zero FFI). All AST nodes are stored in flat `Vec`
+/// arenas inside `GlslUnit` so no recursive `enum` or large `@derive(Copy)`
+/// structs are required.
+namespace opengl_metal
+
+priv const MAX_GLSL_TOKENS: u64 = 131_072
+priv const MAX_MACRO_ROUNDS: u64 = 8
+priv const MAX_MACRO_EXPANSIONS: u64 = 8192
+
+// ---------------------------------------------------------------------------
+// ASCII & string helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ascii_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8)
+        || (c >= 65u8 && c <= 70u8)
+        || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || is_ascii_digit(c)
+}
+
+priv fn slice_ascii(src: str, start: u64, end: u64) -> str {
+    let raw: [u8] = src
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    let v = (try std.num.parse_u64(s)).ok()?
+    if v > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor: comment stripping, directives, and object-like macros
+// ---------------------------------------------------------------------------
+
+priv struct PreprocessedGlsl {
+    source: str
+    version: u32
+    is_es: bool
+}
+
+priv fn strip_glsl_comments(src: str) -> str fails { OpenGlError } {
+    let raw: [u8] = src
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    while i < n {
+        let c = raw[i]
+        // Line continuation: `\` followed by `\n` (or `\r\n`).
+        if c == 92u8 && i + 1u64 < n && raw[i + 1u64] == 10u8 {
+            out.push_byte(32u8)
+            i += 2u64
+            line += 1u32
+            continue
+        }
+        if c == 92u8 && i + 2u64 < n && raw[i + 1u64] == 13u8 && raw[i + 2u64] == 10u8 {
+            out.push_byte(32u8)
+            i += 3u64
+            line += 1u32
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && raw[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && raw[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && raw[i + 1u64] == 42u8 {
+            let start_line = line
+            i += 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if raw[i] == 42u8 && raw[i + 1u64] == 47u8 {
+                    out.push_byte(32u8)
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                if raw[i] == 10u8 {
+                    out.push_byte(10u8)
+                    line += 1u32
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail .InvalidInput { message: "GLSL line $start_line: unterminated block comment" }
+            }
+            continue
+        }
+        if c == 10u8 {
+            line += 1u32
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "GLSL source is not valid UTF-8" }
+    }
+}
+
+priv fn is_supported_glsl_version(ver: u32, is_es: bool) -> bool {
+    if is_es {
+        return ver == 100u32 || ver == 300u32 || ver == 310u32
+    }
+    match ver {
+        110u32 | 120u32 | 130u32 | 140u32 | 150u32 | 330u32 | 400u32 | 410u32 | 420u32 | 430u32 => true
+        _ => false
+    }
+}
+
+priv fn is_known_glsl_extension(name: str) -> bool {
+    name == "all"
+        || name == "GL_ARB_explicit_attrib_location"
+        || name == "GL_ARB_explicit_uniform_location"
+        || name == "GL_ARB_separate_shader_objects"
+        || name == "GL_ARB_shading_language_420pack"
+        || name == "GL_ARB_compute_shader"
+        || name == "GL_ARB_shader_storage_buffer_object"
+        || name == "GL_ARB_uniform_buffer_object"
+        || name == "GL_ARB_draw_instanced"
+        || name == "GL_ARB_shading_language_include"
+        || name == "GL_OES_standard_derivatives"
+        || name == "GL_EXT_shader_texture_lod"
+        || name == "GL_EXT_gpu_shader4"
+}
+
+priv fn all_true(stack: Vec<bool>) -> bool {
+    for i in 0u64..stack.len() {
+        if !stack[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eval_pp_if_cond(expr_raw: str, defines: Map<str, str>, line: u32) -> bool fails { OpenGlError } {
+    let s = expr_raw.trim()
+    if s.is_empty() {
+        fail .InvalidInput { message: "GLSL line $line: empty #if expression" }
+    }
+    if s.starts_with("!") {
+        return !eval_pp_if_cond(slice_ascii(s, 1u64, s.len()), defines, line)?
+    }
+    if s.starts_with("defined(") && s.ends_with(")") && s.len() > 9u64 {
+        let nm = slice_ascii(s, 8u64, s.len() - 1u64).trim()
+        return defines.contains(nm)
+    }
+    if s.starts_with("defined ") {
+        let nm = slice_ascii(s, 8u64, s.len()).trim()
+        return defines.contains(nm)
+    }
+    // Check `||` then `&&` outside parens.
+    let raw: [u8] = s
+    let depth: i32 = 0
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 40u8 { depth += 1 } else if c == 41u8 { depth -= 1 }
+        if depth == 0 && i + 1u64 < raw.len() && c == 124u8 && raw[i + 1u64] == 124u8 {
+            let l = eval_pp_if_cond(slice_ascii(s, 0u64, i), defines, line)?
+            let r = eval_pp_if_cond(slice_ascii(s, i + 2u64, raw.len()), defines, line)?
+            return l || r
+        }
+    }
+    depth = 0
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 40u8 { depth += 1 } else if c == 41u8 { depth -= 1 }
+        if depth == 0 && i + 1u64 < raw.len() && c == 38u8 && raw[i + 1u64] == 38u8 {
+            let l = eval_pp_if_cond(slice_ascii(s, 0u64, i), defines, line)?
+            let r = eval_pp_if_cond(slice_ascii(s, i + 2u64, raw.len()), defines, line)?
+            return l && r
+        }
+    }
+    if s == "0" || s == "false" { return false }
+    if s == "1" || s == "true" { return true }
+    if (try std.num.parse_i64(s)).ok() is .Some(v) {
+        return v != 0
+    }
+    if defines.lookup(s) is .Some(val) {
+        let vt = val.trim()
+        if vt.is_empty() || vt == "0" { return false }
+        if (try std.num.parse_i64(vt)).ok() is .Some(v) {
+            return v != 0
+        }
+        return true
+    }
+    // Simple `A op B` integer comparisons.
+    let ops: [str; 6] = ["==", "!=", ">=", "<=", ">", "<"]
+    for oi in 0u64..6u64 {
+        let op = ops[oi]
+        if (try s.find(op)) is .Ok(pos) {
+            let ls = slice_ascii(s, 0u64, pos).trim()
+            let rs = slice_ascii(s, pos + op.len(), s.len()).trim()
+            let lv = eval_pp_int(ls, defines)
+            let rv = eval_pp_int(rs, defines)
+            return match oi {
+                0u64 => lv == rv
+                1u64 => lv != rv
+                2u64 => lv >= rv
+                3u64 => lv <= rv
+                4u64 => lv > rv
+                _ => lv < rv
+            }
+        }
+    }
+    // Undefined identifier evaluates to 0 per GLSL spec.
+    false
+}
+
+priv fn eval_pp_int(tok: str, defines: Map<str, str>) -> i64 {
+    let t = tok.trim()
+    if (try std.num.parse_i64(t)).ok() is .Some(v) {
+        return v
+    }
+    if defines.lookup(t) is .Some(val) {
+        if (try std.num.parse_i64(val.trim())).ok() is .Some(v) {
+            return v
+        }
+    }
+    0
+}
+
+priv fn expand_macros_line(text: str, defines: Map<str, str>, line: u32) -> str fails { OpenGlError } {
+    let cur = text.clone()
+    let expansions: u64 = 0u64
+    for _ in 0u64..MAX_MACRO_ROUNDS {
+        let raw: [u8] = cur
+        let n = raw.len()
+        let out = std.bytes.Bytes.with_capacity(n)
+        let changed = false
+        let i: u64 = 0u64
+        while i < n {
+            if is_ident_start(raw[i]) {
+                let st = i
+                i += 1u64
+                while i < n && is_ident_cont(raw[i]) {
+                    i += 1u64
+                }
+                let word = slice_ascii(cur, st, i)
+                if defines.lookup(word) is .Some(rep) {
+                    expansions += 1u64
+                    if expansions > MAX_MACRO_EXPANSIONS {
+                        fail .InvalidInput { message: "GLSL line $line: macro expansion limit exceeded" }
+                    }
+                    out.push_str(rep)
+                    changed = true
+                } else {
+                    out.push_str(word)
+                }
+            } else {
+                out.push_byte(raw[i])
+                i += 1u64
+            }
+        }
+        if !changed {
+            return cur
+        }
+        cur = (try out.to_str()).ok() ?? ""
+    }
+    cur
+}
+
+priv fn split_first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let raw: [u8] = t
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && !is_ascii_space(raw[i]) {
+        i += 1u64
+    }
+    let head = slice_ascii(t, 0u64, i)
+    let rest = if i < n { slice_ascii(t, i, n).trim() } else { "" }
+    (head, rest)
+}
+
+priv fn preprocess_glsl(src: str) -> PreprocessedGlsl fails { OpenGlError } {
+    let stripped = strip_glsl_comments(src)?
+    let lines = stripped.split("\n")
+    let out = std.bytes.Bytes.with_capacity(stripped.len() + 16u64)
+    let defines: Map<str, str> = Map.new()
+    let active_stack: Vec<bool> = []
+    let taken_stack: Vec<bool> = []
+    let saw_version = false
+    let version: u32 = 120u32
+    let is_es = false
+    let saw_code = false
+
+    for li in 0u64..lines.len() {
+        let line_no = (li + 1u64).to_u32()
+        let raw_line = lines[li]
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("#") {
+            let body = slice_ascii(trimmed, 1u64, trimmed.len()).trim()
+            let (dir, rest) = split_first_word(body)
+            let parent_active = all_true(active_stack)
+            if dir == "ifdef" {
+                let (nm, _) = split_first_word(rest)
+                let cond = parent_active && defines.contains(nm)
+                active_stack.push(cond)
+                taken_stack.push(cond)
+            } else if dir == "ifndef" {
+                let (nm, _) = split_first_word(rest)
+                let cond = parent_active && !defines.contains(nm)
+                active_stack.push(cond)
+                taken_stack.push(cond)
+            } else if dir == "if" {
+                let cond = if parent_active { eval_pp_if_cond(rest, defines, line_no)? } else { false }
+                active_stack.push(cond)
+                taken_stack.push(cond)
+            } else if dir == "elif" {
+                if active_stack.is_empty() {
+                    fail .InvalidInput { message: "GLSL line $line_no: unexpected #elif" }
+                }
+                let idx = active_stack.len() - 1u64
+                let prev_taken = taken_stack[idx]
+                active_stack[idx] = true
+                let outer_active = all_true(active_stack)
+                let cond = if outer_active && !prev_taken { eval_pp_if_cond(rest, defines, line_no)? } else { false }
+                active_stack[idx] = cond
+                taken_stack[idx] = prev_taken || cond
+            } else if dir == "else" {
+                if active_stack.is_empty() {
+                    fail .InvalidInput { message: "GLSL line $line_no: unexpected #else" }
+                }
+                let idx = active_stack.len() - 1u64
+                let prev_taken = taken_stack[idx]
+                active_stack[idx] = true
+                let outer_active = all_true(active_stack)
+                active_stack[idx] = outer_active && !prev_taken
+                taken_stack[idx] = true
+            } else if dir == "endif" {
+                if active_stack.is_empty() {
+                    fail .InvalidInput { message: "GLSL line $line_no: unexpected #endif" }
+                }
+                let _ = (try active_stack.pop()).is_ok()
+                let _ = (try taken_stack.pop()).is_ok()
+            } else if !parent_active {
+                // Skip directives inside inactive conditional blocks.
+            } else if dir == "version" {
+                if saw_version || saw_code {
+                    fail .InvalidInput { message: "GLSL line $line_no: #version must appear first and once" }
+                }
+                let (num_s, prof_rest) = split_first_word(rest)
+                let .Some(v) = parse_dec_u32(num_s) else {
+                    fail .InvalidInput { message: "GLSL line $line_no: invalid #version number '$num_s'" }
+                }
+                let (prof, _) = split_first_word(prof_rest)
+                let es = prof == "es"
+                if !prof.is_empty() && prof != "core" && prof != "compatibility" && prof != "es" {
+                    fail .Unsupported { message: "GLSL line $line_no: unsupported #version profile '$prof'" }
+                }
+                if !is_supported_glsl_version(v, es) {
+                    fail .Unsupported { message: "GLSL line $line_no: unsupported GLSL version $v $prof" }
+                }
+                saw_version = true
+                version = v
+                is_es = es
+            } else if dir == "define" {
+                let r_raw: [u8] = rest
+                let ni: u64 = 0u64
+                while ni < r_raw.len() && is_ident_cont(r_raw[ni]) {
+                    ni += 1u64
+                }
+                if ni == 0u64 {
+                    fail .InvalidInput { message: "GLSL line $line_no: invalid #define name" }
+                }
+                let nm = slice_ascii(rest, 0u64, ni)
+                if ni < r_raw.len() && r_raw[ni] == 40u8 {
+                    fail .Unsupported { message: "GLSL line $line_no: function-like macro '$nm(...)' is not supported" }
+                }
+                let val = if ni < r_raw.len() { slice_ascii(rest, ni, r_raw.len()).trim() } else { "1" }
+                defines.insert(nm, val)
+            } else if dir == "undef" {
+                let (nm, _) = split_first_word(rest)
+                let _ = defines.remove(nm)
+            } else if dir == "extension" {
+                if (try rest.find(":")) is .Ok(colon) {
+                    let ext_name = slice_ascii(rest, 0u64, colon).trim()
+                    let beh = slice_ascii(rest, colon + 1u64, rest.len()).trim()
+                    if beh == "require" && !is_known_glsl_extension(ext_name) {
+                        fail .Unsupported { message: "GLSL line $line_no: unsupported required extension '$ext_name'" }
+                    }
+                }
+            } else if dir == "line" || dir == "pragma" || dir.is_empty() {
+                // Ignored cleanly.
+            } else if dir == "error" {
+                fail .InvalidInput { message: "GLSL line $line_no: #error $rest" }
+            } else {
+                fail .Unsupported { message: "GLSL line $line_no: unsupported preprocessor directive '#$dir'" }
+            }
+            out.push_byte(10u8)
+        } else {
+            if all_true(active_stack) {
+                if !trimmed.is_empty() {
+                    saw_code = true
+                }
+                let expanded = expand_macros_line(raw_line, defines, line_no)?
+                out.push_str(expanded)
+            }
+            out.push_byte(10u8)
+        }
+    }
+    if !active_stack.is_empty() {
+        fail .InvalidInput { message: "GLSL: unterminated #if/#ifdef directive" }
+    }
+    let final_src = try { out.to_str()? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "GLSL preprocessed text is not valid UTF-8" }
+    }
+    PreprocessedGlsl { source: final_src, version, is_es }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+enum TokKind {
+    Ident
+    IntLit
+    FloatLit
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    Question
+    Colon
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Bang
+    Eq
+    Lt
+    Gt
+    PlusPlus
+    MinusMinus
+    EqEq
+    BangEq
+    LtEq
+    GtEq
+    AmpAmp
+    PipePipe
+    CaretCaret
+    Shl
+    Shr
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Eof
+}
+
+struct GlslTok {
+    kind: TokKind
+    text: str
+    line: u32
+}
+
+priv fn lex_glsl(src: str) -> Vec<GlslTok> fails { OpenGlError } {
+    let raw: [u8] = src
+    let n = raw.len()
+    let toks: Vec<GlslTok> = []
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+
+    while i < n {
+        if toks.len() >= MAX_GLSL_TOKENS {
+            fail .InvalidInput { message: "GLSL: shader exceeds token limit" }
+        }
+        let c = raw[i]
+        if c == 10u8 {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if is_ascii_space(c) {
+            i += 1u64
+            continue
+        }
+        if is_ident_start(c) {
+            let st = i
+            i += 1u64
+            while i < n && is_ident_cont(raw[i]) {
+                i += 1u64
+            }
+            toks.push(GlslTok { kind: .Ident, text: slice_ascii(src, st, i), line })
+            continue
+        }
+        if is_ascii_digit(c) || (c == 46u8 && i + 1u64 < n && is_ascii_digit(raw[i + 1u64])) {
+            let st = i
+            if c == 48u8 && i + 1u64 < n && (raw[i + 1u64] == 120u8 || raw[i + 1u64] == 88u8) {
+                i += 2u64
+                while i < n && is_ascii_hex(raw[i]) {
+                    i += 1u64
+                }
+                if i < n && (raw[i] == 117u8 || raw[i] == 85u8) {
+                    i += 1u64
+                }
+                toks.push(GlslTok { kind: .IntLit, text: slice_ascii(src, st, i), line })
+                continue
+            }
+            let is_flt = false
+            while i < n && is_ascii_digit(raw[i]) {
+                i += 1u64
+            }
+            if i < n && raw[i] == 46u8 {
+                is_flt = true
+                i += 1u64
+                while i < n && is_ascii_digit(raw[i]) {
+                    i += 1u64
+                }
+            }
+            if i < n && (raw[i] == 101u8 || raw[i] == 69u8) {
+                is_flt = true
+                i += 1u64
+                if i < n && (raw[i] == 43u8 || raw[i] == 45u8) {
+                    i += 1u64
+                }
+                while i < n && is_ascii_digit(raw[i]) {
+                    i += 1u64
+                }
+            }
+            if is_flt {
+                if i < n && (raw[i] == 102u8 || raw[i] == 70u8) {
+                    i += 1u64
+                } else if i + 1u64 < n && (raw[i] == 108u8 || raw[i] == 76u8) && (raw[i + 1u64] == 102u8 || raw[i + 1u64] == 70u8) {
+                    fail .Unsupported { message: "GLSL line $line: double-precision float literal is not supported" }
+                }
+                toks.push(GlslTok { kind: .FloatLit, text: slice_ascii(src, st, i), line })
+            } else {
+                if i < n && (raw[i] == 117u8 || raw[i] == 85u8) {
+                    i += 1u64
+                }
+                toks.push(GlslTok { kind: .IntLit, text: slice_ascii(src, st, i), line })
+            }
+            continue
+        }
+        let c2: u8 = if i + 1u64 < n { raw[i + 1u64] } else { 0u8 }
+        let c3: u8 = if i + 2u64 < n { raw[i + 2u64] } else { 0u8 }
+        // 3-char operators
+        if c == 60u8 && c2 == 60u8 && c3 == 61u8 {
+            toks.push(GlslTok { kind: .ShlEq, text: "<<=", line })
+            i += 3u64
+            continue
+        }
+        if c == 62u8 && c2 == 62u8 && c3 == 61u8 {
+            toks.push(GlslTok { kind: .ShrEq, text: ">>=", line })
+            i += 3u64
+            continue
+        }
+        // 2-char operators
+        let two_kind: Option<TokKind> = match c {
+            43u8 if c2 == 43u8 => .Some(.PlusPlus)
+            43u8 if c2 == 61u8 => .Some(.PlusEq)
+            45u8 if c2 == 45u8 => .Some(.MinusMinus)
+            45u8 if c2 == 61u8 => .Some(.MinusEq)
+            42u8 if c2 == 61u8 => .Some(.StarEq)
+            47u8 if c2 == 61u8 => .Some(.SlashEq)
+            37u8 if c2 == 61u8 => .Some(.PercentEq)
+            38u8 if c2 == 38u8 => .Some(.AmpAmp)
+            38u8 if c2 == 61u8 => .Some(.AmpEq)
+            124u8 if c2 == 124u8 => .Some(.PipePipe)
+            124u8 if c2 == 61u8 => .Some(.PipeEq)
+            94u8 if c2 == 94u8 => .Some(.CaretCaret)
+            94u8 if c2 == 61u8 => .Some(.CaretEq)
+            61u8 if c2 == 61u8 => .Some(.EqEq)
+            33u8 if c2 == 61u8 => .Some(.BangEq)
+            60u8 if c2 == 61u8 => .Some(.LtEq)
+            60u8 if c2 == 60u8 => .Some(.Shl)
+            62u8 if c2 == 61u8 => .Some(.GtEq)
+            62u8 if c2 == 62u8 => .Some(.Shr)
+            _ => .None
+        }
+        if two_kind is .Some(k) {
+            toks.push(GlslTok { kind: k, text: slice_ascii(src, i, i + 2u64), line })
+            i += 2u64
+            continue
+        }
+        let one_kind: Option<TokKind> = match c {
+            40u8 => .Some(.LParen)
+            41u8 => .Some(.RParen)
+            123u8 => .Some(.LBrace)
+            125u8 => .Some(.RBrace)
+            91u8 => .Some(.LBracket)
+            93u8 => .Some(.RBracket)
+            59u8 => .Some(.Semi)
+            44u8 => .Some(.Comma)
+            46u8 => .Some(.Dot)
+            63u8 => .Some(.Question)
+            58u8 => .Some(.Colon)
+            43u8 => .Some(.Plus)
+            45u8 => .Some(.Minus)
+            42u8 => .Some(.Star)
+            47u8 => .Some(.Slash)
+            37u8 => .Some(.Percent)
+            38u8 => .Some(.Amp)
+            124u8 => .Some(.Pipe)
+            94u8 => .Some(.Caret)
+            126u8 => .Some(.Tilde)
+            33u8 => .Some(.Bang)
+            61u8 => .Some(.Eq)
+            60u8 => .Some(.Lt)
+            62u8 => .Some(.Gt)
+            _ => .None
+        }
+        if one_kind is .Some(k) {
+            toks.push(GlslTok { kind: k, text: slice_ascii(src, i, i + 1u64), line })
+            i += 1u64
+            continue
+        }
+        fail .InvalidInput { message: "GLSL line $line: unexpected character byte $c" }
+    }
+    toks.push(GlslTok { kind: .Eof, text: "", line })
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// AST types (flat arena indexed by `u32`; `-1` in `i32` means absent)
+// ---------------------------------------------------------------------------
+
+struct GlslTypeRef {
+    name: str
+    /// `-1` = scalar/non-array, `0` = unsized `[]`, `> 0` = fixed `[N]`.
+    array_len: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum GlslStorage {
+    None
+    In
+    Out
+    InOut
+    Uniform
+    Buffer
+    Attribute
+    Varying
+    Const
+    Shared
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum GlslInterp {
+    Default
+    Flat
+    NoPerspective
+    Smooth
+}
+
+@derive(Copy, Eq, Show)
+struct GlslLayout {
+    location: i32
+    binding: i32
+    local_x: i32
+    local_y: i32
+    local_z: i32
+}
+
+priv fn GlslLayout.empty() -> GlslLayout {
+    GlslLayout { location: -1, binding: -1, local_x: -1, local_y: -1, local_z: -1 }
+}
+
+struct GlslField {
+    ty: GlslTypeRef
+    name: str
+}
+
+struct GlslStructDecl {
+    name: str
+    fields: Vec<GlslField>
+    line: u32
+}
+
+struct GlslBlockDecl {
+    is_buffer: bool
+    readonly: bool
+    block_name: str
+    instance_name: str
+    binding: i32
+    fields: Vec<GlslField>
+    line: u32
+}
+
+struct GlslGlobalVar {
+    storage: GlslStorage
+    interp: GlslInterp
+    ty: GlslTypeRef
+    name: str
+    layout: GlslLayout
+    init: i32
+    line: u32
+}
+
+struct GlslParam {
+    qual: GlslStorage
+    ty: GlslTypeRef
+    name: str
+}
+
+struct GlslFuncDecl {
+    ret_ty: GlslTypeRef
+    name: str
+    params: Vec<GlslParam>
+    body: Vec<u32>
+    is_proto: bool
+    line: u32
+}
+
+struct GlslVarInit {
+    name: str
+    array_len: i32
+    init: i32
+}
+
+enum GlslExpr {
+    IntLit(str)
+    FloatLit(str)
+    BoolLit(bool)
+    Ident(str)
+    Unary { op: TokKind, operand: u32, prefix: bool }
+    Binary { op: TokKind, lhs: u32, rhs: u32 }
+    Assign { op: TokKind, lhs: u32, rhs: u32 }
+    Ternary { cond: u32, then_e: u32, else_e: u32 }
+    Call { callee: str, args: Vec<u32> }
+    MethodCall { recv: u32, method: str, args: Vec<u32> }
+    Field { base: u32, name: str }
+    Index { base: u32, idx: u32 }
+    ArrayCtor { elem_ty: str, count: i32, args: Vec<u32> }
+    InitList { args: Vec<u32> }
+    Paren(u32)
+}
+
+enum GlslStmt {
+    Empty
+    Block(Vec<u32>)
+    VarDecl { is_const: bool, ty: GlslTypeRef, items: Vec<GlslVarInit> }
+    Expr(u32)
+    If { cond: u32, then_s: u32, else_s: i32 }
+    While { cond: u32, body: u32 }
+    DoWhile { body: u32, cond: u32 }
+    For { init_s: i32, cond_e: i32, step_e: i32, body: u32 }
+    Switch { expr: u32, body: Vec<u32> }
+    Case(u32)
+    Default
+    Break
+    Continue
+    Discard
+    Return(i32)
+}
+
+struct GlslUnit {
+    version: u32
+    is_es: bool
+    has_local_size: bool
+    local_size: [u32; 3]
+    structs: Vec<GlslStructDecl>
+    struct_names: Set<str>
+    blocks: Vec<GlslBlockDecl>
+    globals: Vec<GlslGlobalVar>
+    funcs: Vec<GlslFuncDecl>
+    exprs: Vec<GlslExpr>
+    expr_lines: Vec<u32>
+    stmts: Vec<GlslStmt>
+    stmt_lines: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+priv struct GlslParser {
+    toks: Vec<GlslTok>
+    pos: u64
+    unit: GlslUnit
+}
+
+priv fn is_builtin_type_name(s: str) -> bool {
+    s == "void" || s == "bool" || s == "int" || s == "uint" || s == "float"
+        || s == "vec2" || s == "vec3" || s == "vec4"
+        || s == "ivec2" || s == "ivec3" || s == "ivec4"
+        || s == "uvec2" || s == "uvec3" || s == "uvec4"
+        || s == "bvec2" || s == "bvec3" || s == "bvec4"
+        || s == "mat2" || s == "mat3" || s == "mat4"
+        || s == "mat2x2" || s == "mat3x3" || s == "mat4x4"
+        || s == "sampler2D" || s == "samplerCube"
+}
+
+priv fn is_unsupported_type_name(s: str) -> bool {
+    s == "double" || s == "dvec2" || s == "dvec3" || s == "dvec4"
+        || s == "dmat2" || s == "dmat3" || s == "dmat4"
+        || s == "mat2x3" || s == "mat2x4" || s == "mat3x2" || s == "mat3x4"
+        || s == "mat4x2" || s == "mat4x3"
+        || s == "sampler1D" || s == "sampler3D" || s == "sampler2DArray"
+        || s == "sampler2DMS" || s == "samplerBuffer" || s == "sampler2DShadow"
+        || s == "samplerCubeShadow" || s == "samplerCubeArray"
+        || s == "isampler2D" || s == "usampler2D" || s == "isampler3D" || s == "usampler3D"
+        || s == "image2D" || s == "iimage2D" || s == "uimage2D" || s == "image3D"
+        || s == "atomic_uint"
+}
+
+priv fn is_qualifier_word(s: str) -> bool {
+    s == "in" || s == "out" || s == "inout" || s == "uniform" || s == "buffer"
+        || s == "attribute" || s == "varying" || s == "const" || s == "shared"
+        || s == "layout" || s == "flat" || s == "noperspective" || s == "smooth"
+        || s == "centroid" || s == "sample" || s == "patch"
+        || s == "highp" || s == "mediump" || s == "lowp"
+        || s == "readonly" || s == "writeonly" || s == "coherent" || s == "volatile" || s == "restrict"
+        || s == "invariant" || s == "precise" || s == "subroutine"
+}
+
+priv fn GlslParser.peek_kind(p: GlslParser) -> TokKind {
+    p.toks[p.pos].kind
+}
+
+priv fn GlslParser.peek_kind_at(p: GlslParser, delta: u64) -> TokKind {
+    let idx = p.pos + delta
+    if idx >= p.toks.len() { return .Eof }
+    p.toks[idx].kind
+}
+
+priv fn GlslParser.peek_text(p: GlslParser) -> str {
+    p.toks[p.pos].text.clone()
+}
+
+priv fn GlslParser.peek_text_at(p: GlslParser, delta: u64) -> str {
+    let idx = p.pos + delta
+    if idx >= p.toks.len() { return "" }
+    p.toks[idx].text.clone()
+}
+
+priv fn GlslParser.peek_line(p: GlslParser) -> u32 {
+    p.toks[p.pos].line
+}
+
+priv fn GlslParser.advance(mut p: GlslParser) -> GlslTok {
+    let tok = p.toks[p.pos].clone()
+    if p.pos + 1u64 < p.toks.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+priv fn GlslParser.is_kw(p: GlslParser, kw: str) -> bool {
+    p.peek_kind() == .Ident && p.toks[p.pos].text == kw
+}
+
+priv fn GlslParser.expect(mut p: GlslParser, kind: TokKind, what: str) -> GlslTok fails { OpenGlError } {
+    if p.peek_kind() != kind {
+        let ln = p.peek_line()
+        let got = p.peek_text()
+        fail .InvalidInput { message: "GLSL line $ln: expected $what, got '$got'" }
+    }
+    p.advance()
+}
+
+priv fn GlslParser.expect_ident(mut p: GlslParser, what: str) -> str fails { OpenGlError } {
+    p.expect(.Ident, what)?.text
+}
+
+priv fn GlslParser.add_expr(mut p: GlslParser, move e: GlslExpr, line: u32) -> u32 {
+    let id = p.unit.exprs.len().to_u32()
+    p.unit.exprs.push(move e)
+    p.unit.expr_lines.push(line)
+    id
+}
+
+priv fn GlslParser.add_stmt(mut p: GlslParser, move s: GlslStmt, line: u32) -> u32 {
+    let id = p.unit.stmts.len().to_u32()
+    p.unit.stmts.push(move s)
+    p.unit.stmt_lines.push(line)
+    id
+}
+
+priv fn GlslParser.is_type_name(p: GlslParser, s: str) -> bool {
+    is_builtin_type_name(s) || is_unsupported_type_name(s) || p.unit.struct_names.contains(s)
+}
+
+priv fn GlslParser.check_supported_type(p: GlslParser, s: str, line: u32) fails { OpenGlError } {
+    if is_unsupported_type_name(s) {
+        fail .Unsupported { message: "GLSL line $line: unsupported type '$s'" }
+    }
+    if !is_builtin_type_name(s) && !p.unit.struct_names.contains(s) {
+        fail .InvalidInput { message: "GLSL line $line: unknown type '$s'" }
+    }
+}
+
+priv fn GlslParser.parse_array_suffix(mut p: GlslParser) -> i32 fails { OpenGlError } {
+    if p.peek_kind() != .LBracket {
+        return -1
+    }
+    let ln = p.peek_line()
+    let _ = p.advance()
+    if p.peek_kind() == .RBracket {
+        let _ = p.advance()
+        if p.peek_kind() == .LBracket {
+            fail .Unsupported { message: "GLSL line $ln: multi-dimensional arrays are not supported" }
+        }
+        return 0
+    }
+    let e = p.parse_expr()?
+    let _ = p.expect(.RBracket, "']'")?
+    if p.peek_kind() == .LBracket {
+        fail .Unsupported { message: "GLSL line $ln: multi-dimensional arrays are not supported" }
+    }
+    let .Some(len_v) = eval_const_int_expr(p.unit, e) else {
+        fail .Unsupported { message: "GLSL line $ln: array size must be a constant positive integer" }
+    }
+    if len_v <= 0 || len_v > 65536 {
+        fail .InvalidInput { message: "GLSL line $ln: invalid array length $len_v" }
+    }
+    len_v
+}
+
+priv fn eval_const_int_expr(unit: GlslUnit, eid: u32) -> Option<i32> {
+    match unit.exprs[eid.to_u64()] {
+        .IntLit(s) => {
+            let clean = if s.ends_with("u") || s.ends_with("U") { slice_ascii(s, 0u64, s.len() - 1u64) } else { s.clone() }
+            let v = (try std.num.parse_i64(clean)).ok()?
+            .Some(v.to_i32())
+        }
+        .Paren(inner) => eval_const_int_expr(unit, inner)
+        .Unary { op, operand, prefix } if prefix && op == .Minus => {
+            .Some(-eval_const_int_expr(unit, operand)?)
+        }
+        .Binary { op, lhs, rhs } => {
+            let a = eval_const_int_expr(unit, lhs)?
+            let b = eval_const_int_expr(unit, rhs)?
+            match op {
+                .Plus => .Some(a + b)
+                .Minus => .Some(a - b)
+                .Star => .Some(a * b)
+                .Slash if b != 0 => .Some(a / b)
+                _ => .None
+            }
+        }
+        .Ident(nm) => {
+            for i in 0u64..unit.globals.len() {
+                if unit.globals[i].storage == .Const && unit.globals[i].name == nm && unit.globals[i].init >= 0 {
+                    return eval_const_int_expr(unit, unit.globals[i].init.to_u32())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn GlslParser.parse_layout(mut p: GlslParser, mut lay: GlslLayout) fails { OpenGlError } {
+    let _ = p.expect(.LParen, "'(' after layout")?
+    while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+        let ln = p.peek_line()
+        let key = p.expect_ident("layout qualifier")?
+        if p.peek_kind() == .Eq {
+            let _ = p.advance()
+            let val_tok = p.expect(.IntLit, "integer layout value")?
+            let .Some(val) = parse_dec_u32(val_tok.text) else {
+                fail .InvalidInput { message: "GLSL line $ln: invalid layout integer '${val_tok.text}'" }
+            }
+            let vi = val.cast_signed()
+            if key == "location" {
+                lay.location = vi
+            } else if key == "binding" {
+                lay.binding = vi
+            } else if key == "local_size_x" {
+                lay.local_x = vi
+            } else if key == "local_size_y" {
+                lay.local_y = vi
+            } else if key == "local_size_z" {
+                lay.local_z = vi
+            } else if key == "set" || key == "offset" || key == "align" {
+                fail .Unsupported { message: "GLSL line $ln: unsupported layout qualifier '$key'" }
+            } else if key == "index" || key == "component" {
+                fail .Unsupported { message: "GLSL line $ln: unsupported layout qualifier '$key'" }
+            } else {
+                fail .Unsupported { message: "GLSL line $ln: unsupported layout qualifier '$key'" }
+            }
+        } else if key == "std140" || key == "std430" || key == "shared" || key == "packed"
+            || key == "origin_upper_left" || key == "pixel_center_integer"
+            || key == "early_fragment_tests" || key == "column_major"
+        {
+            // Accepted qualifiers.
+        } else {
+            fail .Unsupported { message: "GLSL line $ln: unsupported layout qualifier '$key'" }
+        }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RParen, "')' after layout")?
+}
+
+@derive(Copy, Eq)
+priv struct ParsedQuals {
+    storage: GlslStorage
+    interp: GlslInterp
+    layout: GlslLayout
+    has_layout: bool
+    readonly: bool
+    writeonly: bool
+}
+
+priv fn GlslParser.parse_quals(mut p: GlslParser) -> ParsedQuals fails { OpenGlError } {
+    let q = ParsedQuals {
+        storage: .None
+        interp: .Default
+        layout: GlslLayout.empty()
+        has_layout: false
+        readonly: false
+        writeonly: false
+    }
+    while p.peek_kind() == .Ident && is_qualifier_word(p.toks[p.pos].text) {
+        let ln = p.peek_line()
+        let w = p.advance().text
+        if w == "layout" {
+            p.parse_layout(mut q.layout)?
+            q.has_layout = true
+        } else if w == "in" { q.storage = .In }
+        else if w == "out" { q.storage = .Out }
+        else if w == "inout" { q.storage = .InOut }
+        else if w == "uniform" { q.storage = .Uniform }
+        else if w == "buffer" { q.storage = .Buffer }
+        else if w == "attribute" { q.storage = .Attribute }
+        else if w == "varying" { q.storage = .Varying }
+        else if w == "const" { q.storage = .Const }
+        else if w == "shared" { q.storage = .Shared }
+        else if w == "flat" { q.interp = .Flat }
+        else if w == "noperspective" { q.interp = .NoPerspective }
+        else if w == "smooth" { q.interp = .Smooth }
+        else if w == "readonly" { q.readonly = true }
+        else if w == "writeonly" { q.writeonly = true }
+        else if w == "subroutine" || w == "patch" {
+            fail .Unsupported { message: "GLSL line $ln: qualifier '$w' is not supported" }
+        }
+        // Precision & memory qualifiers (`highp`, `mediump`, `lowp`, `coherent`, `volatile`, `restrict`, `centroid`, `invariant`, `precise`, `sample`) ignored.
+    }
+    q
+}
+
+priv fn GlslParser.parse_struct_fields(mut p: GlslParser) -> Vec<GlslField> fails { OpenGlError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    let fields: Vec<GlslField> = []
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let _ = p.parse_quals()?
+        let ln = p.peek_line()
+        let ty_name = p.expect_ident("field type")?
+        p.check_supported_type(ty_name, ln)?
+        let pre_arr = p.parse_array_suffix()?
+        while true {
+            let fname = p.expect_ident("field name")?
+            let post_arr = p.parse_array_suffix()?
+            let arr = if post_arr >= 0 { post_arr } else { pre_arr }
+            fields.push(GlslField { ty: GlslTypeRef { name: ty_name.clone(), array_len: arr }, name: fname })
+            if p.peek_kind() == .Comma {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(.Semi, "';' after field")?
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    fields
+}
+
+priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { OpenGlError } {
+    while p.peek_kind() != .Eof {
+        if p.peek_kind() == .Semi {
+            let _ = p.advance()
+            continue
+        }
+        let start_line = p.peek_line()
+        if p.is_kw("precision") {
+            let _ = p.advance()
+            let _ = p.expect_ident("precision qualifier")?
+            let _ = p.expect_ident("type name")?
+            let _ = p.expect(.Semi, "';'")?
+            continue
+        }
+        let q = p.parse_quals()?
+        // `layout(local_size_x = ...) in;` or `layout(...) out;`
+        if p.peek_kind() == .Semi {
+            let _ = p.advance()
+            if q.has_layout && (q.layout.local_x > 0 || q.layout.local_y > 0 || q.layout.local_z > 0) {
+                p.unit.has_local_size = true
+                if q.layout.local_x > 0 { p.unit.local_size[0] = q.layout.local_x.to_u32() }
+                if q.layout.local_y > 0 { p.unit.local_size[1] = q.layout.local_y.to_u32() }
+                if q.layout.local_z > 0 { p.unit.local_size[2] = q.layout.local_z.to_u32() }
+            }
+            continue
+        }
+        if p.is_kw("struct") {
+            let _ = p.advance()
+            let sname = p.expect_ident("struct name")?
+            let fields = p.parse_struct_fields()?
+            let _ = p.unit.struct_names.insert(sname.clone())
+            p.unit.structs.push(GlslStructDecl { name: sname.clone(), fields: move fields, line: start_line })
+            // Optional inline variable declaration: `struct S { ... } s;`
+            if p.peek_kind() == .Ident {
+                let vname = p.expect_ident("variable name")?
+                let arr = p.parse_array_suffix()?
+                let init_e: i32 = -1
+                if p.peek_kind() == .Eq {
+                    let _ = p.advance()
+                    init_e = p.parse_assign_expr()?.cast_signed()
+                }
+                let _ = p.expect(.Semi, "';'")?
+                p.unit.globals.push(GlslGlobalVar {
+                    storage: q.storage
+                    interp: q.interp
+                    ty: GlslTypeRef { name: sname, array_len: arr }
+                    name: vname
+                    layout: q.layout
+                    init: init_e
+                    line: start_line
+                })
+            } else {
+                let _ = p.expect(.Semi, "';' after struct")?
+            }
+            continue
+        }
+        // Interface block: `(uniform|buffer) BlockName { ... } [inst];`
+        if (q.storage == .Uniform || q.storage == .Buffer)
+            && p.peek_kind() == .Ident
+            && p.peek_kind_at(1u64) == .LBrace
+        {
+            let bname = p.expect_ident("block name")?
+            let fields = p.parse_struct_fields()?
+            let inst = if p.peek_kind() == .Ident { p.expect_ident("block instance name")? } else { "" }
+            if p.peek_kind() == .LBracket {
+                fail .Unsupported { message: "GLSL line $start_line: interface block arrays are not supported" }
+            }
+            let _ = p.expect(.Semi, "';' after interface block")?
+            p.unit.blocks.push(GlslBlockDecl {
+                is_buffer: q.storage == .Buffer
+                readonly: q.readonly
+                block_name: bname
+                instance_name: inst
+                binding: q.layout.binding
+                fields: move fields
+                line: start_line
+            })
+            continue
+        }
+        if (q.storage == .In || q.storage == .Out)
+            && p.peek_kind() == .Ident
+            && p.peek_kind_at(1u64) == .LBrace
+        {
+            let bname = p.peek_text()
+            if bname == "gl_PerVertex" {
+                let _ = p.advance()
+                let _ = p.parse_struct_fields()?
+                let _ = p.expect(.Semi, "';'")?
+                continue
+            }
+            fail .Unsupported { message: "GLSL line $start_line: in/out interface block '$bname' is not supported" }
+        }
+        let ty_ln = p.peek_line()
+        let ty_name = p.expect_ident("type name")?
+        p.check_supported_type(ty_name, ty_ln)?
+        let pre_arr = p.parse_array_suffix()?
+        let name = p.expect_ident("declaration name")?
+        // Function declaration / definition
+        if p.peek_kind() == .LParen {
+            let _ = p.advance()
+            let params: Vec<GlslParam> = []
+            while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                let pq = p.parse_quals()?
+                let pln = p.peek_line()
+                let pty = p.expect_ident("parameter type")?
+                if pty == "void" && p.peek_kind() == .RParen {
+                    break
+                }
+                p.check_supported_type(pty, pln)?
+                let p_pre = p.parse_array_suffix()?
+                let pname = if p.peek_kind() == .Ident { p.advance().text } else { "_p_${params.len()}" }
+                let p_post = p.parse_array_suffix()?
+                let parr = if p_post >= 0 { p_post } else { p_pre }
+                let pqual: GlslStorage = if pq.storage == .None { .In } else { pq.storage }
+                params.push(GlslParam {
+                    qual: pqual
+                    ty: GlslTypeRef { name: pty, array_len: parr }
+                    name: pname
+                })
+                if p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(.RParen, "')'")?
+            if p.peek_kind() == .Semi {
+                let _ = p.advance()
+                p.unit.funcs.push(GlslFuncDecl {
+                    ret_ty: GlslTypeRef { name: ty_name, array_len: pre_arr }
+                    name
+                    params: move params
+                    body: []
+                    is_proto: true
+                    line: start_line
+                })
+            } else {
+                let body = p.parse_block_stmts()?
+                p.unit.funcs.push(GlslFuncDecl {
+                    ret_ty: GlslTypeRef { name: ty_name, array_len: pre_arr }
+                    name
+                    params: move params
+                    body: move body
+                    is_proto: false
+                    line: start_line
+                })
+            }
+            continue
+        }
+        // Global variable declarator list
+        let first_post = p.parse_array_suffix()?
+        let first_arr = if first_post >= 0 { first_post } else { pre_arr }
+        let first_init: i32 = if p.peek_kind() == .Eq {
+            let _ = p.advance()
+            p.parse_assign_expr()?.cast_signed()
+        } else { -1 }
+        p.unit.globals.push(GlslGlobalVar {
+            storage: q.storage
+            interp: q.interp
+            ty: GlslTypeRef { name: ty_name.clone(), array_len: first_arr }
+            name
+            layout: q.layout
+            init: first_init
+            line: start_line
+        })
+        while p.peek_kind() == .Comma {
+            let _ = p.advance()
+            let vn = p.expect_ident("variable name")?
+            let pa = p.parse_array_suffix()?
+            let arr = if pa >= 0 { pa } else { pre_arr }
+            let ini: i32 = if p.peek_kind() == .Eq {
+                let _ = p.advance()
+                p.parse_assign_expr()?.cast_signed()
+            } else { -1 }
+            p.unit.globals.push(GlslGlobalVar {
+                storage: q.storage
+                interp: q.interp
+                ty: GlslTypeRef { name: ty_name.clone(), array_len: arr }
+                name: vn
+                layout: q.layout
+                init: ini
+                line: start_line
+            })
+        }
+        let _ = p.expect(.Semi, "';'")?
+    }
+}
+
+priv fn GlslParser.parse_block_stmts(mut p: GlslParser) -> Vec<u32> fails { OpenGlError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    let stmts: Vec<u32> = []
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        stmts.push(p.parse_stmt()?)
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    stmts
+}
+
+priv fn GlslParser.looks_like_var_decl(p: GlslParser) -> bool {
+    let d: u64 = 0u64
+    while p.peek_kind_at(d) == .Ident {
+        let w = p.peek_text_at(d)
+        if w == "const" || w == "highp" || w == "mediump" || w == "lowp" || w == "precise" {
+            d += 1u64
+        } else {
+            break
+        }
+    }
+    if p.peek_kind_at(d) != .Ident {
+        return false
+    }
+    let tname = p.peek_text_at(d)
+    if !p.is_type_name(tname) || tname == "void" {
+        return false
+    }
+    d += 1u64
+    if p.peek_kind_at(d) == .LBracket {
+        // Skip `[...]` to distinguish `vec2[3] a` from `vec2[3](...)`.
+        let depth: i32 = 1
+        d += 1u64
+        while depth > 0 && p.peek_kind_at(d) != .Eof {
+            let k = p.peek_kind_at(d)
+            if k == .LBracket { depth += 1 } else if k == .RBracket { depth -= 1 }
+            d += 1u64
+        }
+    }
+    p.peek_kind_at(d) == .Ident
+}
+
+priv fn GlslParser.parse_var_decl_no_semi(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let ln = p.peek_line()
+    let is_const = false
+    while p.peek_kind() == .Ident {
+        let w = p.peek_text()
+        if w == "const" {
+            is_const = true
+            let _ = p.advance()
+        } else if w == "highp" || w == "mediump" || w == "lowp" || w == "precise" {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let ty_name = p.expect_ident("type name")?
+    p.check_supported_type(ty_name, ln)?
+    let pre_arr = p.parse_array_suffix()?
+    let items: Vec<GlslVarInit> = []
+    while true {
+        let vn = p.expect_ident("variable name")?
+        let post_arr = p.parse_array_suffix()?
+        let arr = if post_arr >= 0 { post_arr } else { pre_arr }
+        let ini: i32 = if p.peek_kind() == .Eq {
+            let _ = p.advance()
+            p.parse_assign_expr()?.cast_signed()
+        } else { -1 }
+        items.push(GlslVarInit { name: vn, array_len: arr, init: ini })
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    p.add_stmt(.VarDecl { is_const, ty: GlslTypeRef { name: ty_name, array_len: pre_arr }, items: move items }, ln)
+}
+
+priv fn GlslParser.parse_stmt(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let ln = p.peek_line()
+    if p.peek_kind() == .Semi {
+        let _ = p.advance()
+        return p.add_stmt(.Empty, ln)
+    }
+    if p.peek_kind() == .LBrace {
+        let stmts = p.parse_block_stmts()?
+        return p.add_stmt(.Block(move stmts), ln)
+    }
+    if p.is_kw("if") {
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let cond = p.parse_expr()?
+        let _ = p.expect(.RParen, "')'")?
+        let then_s = p.parse_stmt()?
+        let else_s: i32 = if p.is_kw("else") {
+            let _ = p.advance()
+            p.parse_stmt()?.cast_signed()
+        } else { -1 }
+        return p.add_stmt(.If { cond, then_s, else_s }, ln)
+    }
+    if p.is_kw("while") {
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let cond = p.parse_expr()?
+        let _ = p.expect(.RParen, "')'")?
+        let body = p.parse_stmt()?
+        return p.add_stmt(.While { cond, body }, ln)
+    }
+    if p.is_kw("do") {
+        let _ = p.advance()
+        let body = p.parse_stmt()?
+        if !p.is_kw("while") {
+            fail .InvalidInput { message: "GLSL line ${p.peek_line()}: expected 'while' after do body" }
+        }
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let cond = p.parse_expr()?
+        let _ = p.expect(.RParen, "')'")?
+        let _ = p.expect(.Semi, "';'")?
+        return p.add_stmt(.DoWhile { body, cond }, ln)
+    }
+    if p.is_kw("for") {
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let init_s: i32 = if p.peek_kind() == .Semi {
+            let _ = p.advance()
+            -1
+        } else if p.looks_like_var_decl() {
+            let vd = p.parse_var_decl_no_semi()?
+            let _ = p.expect(.Semi, "';'")?
+            vd.cast_signed()
+        } else {
+            let e = p.parse_expr()?
+            let _ = p.expect(.Semi, "';'")?
+            p.add_stmt(.Expr(e), ln).cast_signed()
+        }
+        let cond_e: i32 = if p.peek_kind() == .Semi {
+            -1
+        } else {
+            p.parse_expr()?.cast_signed()
+        }
+        let _ = p.expect(.Semi, "';'")?
+        let step_e: i32 = if p.peek_kind() == .RParen {
+            -1
+        } else {
+            p.parse_expr()?.cast_signed()
+        }
+        let _ = p.expect(.RParen, "')'")?
+        let body = p.parse_stmt()?
+        return p.add_stmt(.For { init_s, cond_e, step_e, body }, ln)
+    }
+    if p.is_kw("switch") {
+        let _ = p.advance()
+        let _ = p.expect(.LParen, "'('")?
+        let expr = p.parse_expr()?
+        let _ = p.expect(.RParen, "')'")?
+        let body = p.parse_block_stmts()?
+        return p.add_stmt(.Switch { expr, body: move body }, ln)
+    }
+    if p.is_kw("case") {
+        let _ = p.advance()
+        let expr = p.parse_expr()?
+        let _ = p.expect(.Colon, "':'")?
+        return p.add_stmt(.Case(expr), ln)
+    }
+    if p.is_kw("default") {
+        let _ = p.advance()
+        let _ = p.expect(.Colon, "':'")?
+        return p.add_stmt(.Default, ln)
+    }
+    if p.is_kw("break") {
+        let _ = p.advance()
+        let _ = p.expect(.Semi, "';'")?
+        return p.add_stmt(.Break, ln)
+    }
+    if p.is_kw("continue") {
+        let _ = p.advance()
+        let _ = p.expect(.Semi, "';'")?
+        return p.add_stmt(.Continue, ln)
+    }
+    if p.is_kw("discard") {
+        let _ = p.advance()
+        let _ = p.expect(.Semi, "';'")?
+        return p.add_stmt(.Discard, ln)
+    }
+    if p.is_kw("return") {
+        let _ = p.advance()
+        if p.peek_kind() == .Semi {
+            let _ = p.advance()
+            return p.add_stmt(.Return(-1), ln)
+        }
+        let e = p.parse_expr()?
+        let _ = p.expect(.Semi, "';'")?
+        return p.add_stmt(.Return(e.cast_signed()), ln)
+    }
+    if p.looks_like_var_decl() {
+        let vd = p.parse_var_decl_no_semi()?
+        let _ = p.expect(.Semi, "';'")?
+        return vd
+    }
+    let e = p.parse_expr()?
+    let _ = p.expect(.Semi, "';'")?
+    p.add_stmt(.Expr(e), ln)
+}
+
+priv fn is_assign_op(k: TokKind) -> bool {
+    match k {
+        .Eq | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq
+        | .AmpEq | .PipeEq | .CaretEq | .ShlEq | .ShrEq => true
+        _ => false
+    }
+}
+
+priv fn GlslParser.parse_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let lhs = p.parse_assign_expr()?
+    while p.peek_kind() == .Comma {
+        let ln = p.peek_line()
+        let _ = p.advance()
+        let rhs = p.parse_assign_expr()?
+        lhs = p.add_expr(.Binary { op: .Comma, lhs, rhs }, ln)
+    }
+    lhs
+}
+
+priv fn GlslParser.parse_assign_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let lhs = p.parse_ternary_expr()?
+    if is_assign_op(p.peek_kind()) {
+        let ln = p.peek_line()
+        let op = p.advance().kind
+        let rhs = p.parse_assign_expr()?
+        return p.add_expr(.Assign { op, lhs, rhs }, ln)
+    }
+    lhs
+}
+
+priv fn GlslParser.parse_ternary_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let cond = p.parse_binary_expr(1u32)?
+    if p.peek_kind() == .Question {
+        let ln = p.peek_line()
+        let _ = p.advance()
+        let then_e = p.parse_expr()?
+        let _ = p.expect(.Colon, "':' in ternary")?
+        let else_e = p.parse_assign_expr()?
+        return p.add_expr(.Ternary { cond, then_e, else_e }, ln)
+    }
+    cond
+}
+
+priv fn bin_prec(k: TokKind) -> u32 {
+    match k {
+        .PipePipe => 1u32
+        .CaretCaret => 2u32
+        .AmpAmp => 3u32
+        .Pipe => 4u32
+        .Caret => 5u32
+        .Amp => 6u32
+        .EqEq | .BangEq => 7u32
+        .Lt | .Gt | .LtEq | .GtEq => 8u32
+        .Shl | .Shr => 9u32
+        .Plus | .Minus => 10u32
+        .Star | .Slash | .Percent => 11u32
+        _ => 0u32
+    }
+}
+
+priv fn GlslParser.parse_binary_expr(mut p: GlslParser, min_prec: u32) -> u32 fails { OpenGlError } {
+    let lhs = p.parse_unary_expr()?
+    while true {
+        let op = p.peek_kind()
+        let prec = bin_prec(op)
+        if prec < min_prec {
+            break
+        }
+        let ln = p.peek_line()
+        let _ = p.advance()
+        let rhs = p.parse_binary_expr(prec + 1u32)?
+        lhs = p.add_expr(.Binary { op, lhs, rhs }, ln)
+    }
+    lhs
+}
+
+priv fn GlslParser.parse_unary_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let k = p.peek_kind()
+    if k == .Plus || k == .Minus || k == .Bang || k == .Tilde || k == .PlusPlus || k == .MinusMinus {
+        let ln = p.peek_line()
+        let _ = p.advance()
+        let operand = p.parse_unary_expr()?
+        return p.add_expr(.Unary { op: k, operand, prefix: true }, ln)
+    }
+    p.parse_postfix_expr()?
+}
+
+priv fn GlslParser.parse_arg_list(mut p: GlslParser) -> Vec<u32> fails { OpenGlError } {
+    let _ = p.expect(.LParen, "'('")?
+    let args: Vec<u32> = []
+    while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+        args.push(p.parse_assign_expr()?)
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RParen, "')'")?
+    args
+}
+
+priv fn GlslParser.parse_postfix_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let expr = p.parse_primary_expr()?
+    while true {
+        let k = p.peek_kind()
+        let ln = p.peek_line()
+        if k == .Dot {
+            let _ = p.advance()
+            let fname = p.expect_ident("field or swizzle name")?
+            if p.peek_kind() == .LParen {
+                let args = p.parse_arg_list()?
+                expr = p.add_expr(.MethodCall { recv: expr, method: fname, args: move args }, ln)
+            } else {
+                expr = p.add_expr(.Field { base: expr, name: fname }, ln)
+            }
+        } else if k == .LBracket {
+            let _ = p.advance()
+            let idx = p.parse_expr()?
+            let _ = p.expect(.RBracket, "']'")?
+            expr = p.add_expr(.Index { base: expr, idx }, ln)
+        } else if k == .PlusPlus || k == .MinusMinus {
+            let _ = p.advance()
+            expr = p.add_expr(.Unary { op: k, operand: expr, prefix: false }, ln)
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn GlslParser.parse_primary_expr(mut p: GlslParser) -> u32 fails { OpenGlError } {
+    let ln = p.peek_line()
+    let k = p.peek_kind()
+    if k == .IntLit {
+        let t = p.advance().text
+        return p.add_expr(.IntLit(t), ln)
+    }
+    if k == .FloatLit {
+        let t = p.advance().text
+        return p.add_expr(.FloatLit(t), ln)
+    }
+    if k == .LParen {
+        let _ = p.advance()
+        let inner = p.parse_expr()?
+        let _ = p.expect(.RParen, "')'")?
+        return p.add_expr(.Paren(inner), ln)
+    }
+    if k == .LBrace {
+        let _ = p.advance()
+        let args: Vec<u32> = []
+        while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+            args.push(p.parse_assign_expr()?)
+            if p.peek_kind() == .Comma {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(.RBrace, "'}'")?
+        return p.add_expr(.InitList { args: move args }, ln)
+    }
+    if k == .Ident {
+        let name = p.advance().text
+        if name == "true" { return p.add_expr(.BoolLit(true), ln) }
+        if name == "false" { return p.add_expr(.BoolLit(false), ln) }
+        // Array constructor `vec2[3](...)` or `vec2[](...)`.
+        if p.is_type_name(name) && p.peek_kind() == .LBracket {
+            let arr_len = p.parse_array_suffix()?
+            let args = p.parse_arg_list()?
+            let cnt = if arr_len == 0 { args.len().to_i32() } else { arr_len }
+            return p.add_expr(.ArrayCtor { elem_ty: name, count: cnt, args: move args }, ln)
+        }
+        if p.peek_kind() == .LParen {
+            let args = p.parse_arg_list()?
+            return p.add_expr(.Call { callee: name, args: move args }, ln)
+        }
+        return p.add_expr(.Ident(name), ln)
+    }
+    fail .InvalidInput { message: "GLSL line $ln: unexpected token '${p.peek_text()}' in expression" }
+}
+
+fn parse_glsl_source(src: str) -> GlslUnit fails { OpenGlError } {
+    let raw: [u8] = src
+    if raw.is_empty() {
+        fail .InvalidInput { message: "GLSL source is empty" }
+    }
+    if raw.len() > shader_types.OPENGL_MAX_SOURCE_BYTES {
+        fail .InvalidInput { message: "GLSL source exceeds maximum length" }
+    }
+    let pp = preprocess_glsl(src)?
+    let toks = lex_glsl(pp.source)?
+    let unit = GlslUnit {
+        version: pp.version
+        is_es: pp.is_es
+        has_local_size: false
+        local_size: [1u32, 1u32, 1u32]
+        structs: []
+        struct_names: Set.new()
+        blocks: []
+        globals: []
+        funcs: []
+        exprs: []
+        expr_lines: []
+        stmts: []
+        stmt_lines: []
+    }
+    let parser = GlslParser { toks: move toks, pos: 0u64, unit: move unit }
+    parser.parse_top_level()?
+    parser.unit
+}

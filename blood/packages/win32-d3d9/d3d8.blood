@@ -1,0 +1,1097 @@
+/// Clean-room MIT/Apache-2.0 `d3d8.dll` (5 exports) and `d3d8thk.dll` (56 core
+/// exports) plus `IDirect3D8` (16 slots), `IDirect3DDevice8` (97 slots),
+/// `IDirect3DSwapChain8` (4 slots), `IDirect3DTexture8` (19 slots),
+/// `IDirect3DSurface8` (11 slots), `IDirect3DVertexBuffer8` (14 slots), and
+/// `IDirect3DIndexBuffer8` (14 slots) layered directly over `D3d9State`.
+///
+/// Zero global or TLS slots are claimed; all `d3d8thk` handles are stored
+/// inside `D3d9State.thk` with zero top-byte tag constants.
+namespace win32_d3d9
+
+pub const D3D8_DLL: str = "d3d8.dll"
+pub const D3D8THK_DLL: str = "d3d8thk.dll"
+
+/// Public DDHAL return codes from the Windows DDK `ddrawint.h` contract.
+pub const DDHAL_DRIVER_NOTHANDLED: u32 = 0
+pub const DDHAL_DRIVER_HANDLED: u32 = 1
+
+/// Exact `d3d8.dll` export names (`0..5`).
+pub const D3D8_EXPORT_NAMES: [str; 5] = [
+    "Direct3DCreate8"
+    "ValidateVertexShader"
+    "ValidatePixelShader"
+    "DebugSetMute"
+    "Direct3D8EnableMaximizedWindowedModeShim"
+]
+
+/// Exact `d3d8thk.dll` export names (`0..56`).
+pub const D3D8THK_EXPORT_NAMES: [str; 56] = [
+    "OsThunkD3dContextCreate"
+    "OsThunkD3dContextDestroy"
+    "OsThunkD3dContextDestroyAll"
+    "OsThunkD3dDrawPrimitives2"
+    "OsThunkD3dValidateTextureStageState"
+    "OsThunkDdAddAttachedSurface"
+    "OsThunkDdAlphaBlt"
+    "OsThunkDdAttachSurface"
+    "OsThunkDdBeginMoCompFrame"
+    "OsThunkDdBlt"
+    "OsThunkDdCanCreateD3DBuffer"
+    "OsThunkDdCanCreateSurface"
+    "OsThunkDdColorControl"
+    "OsThunkDdCreateD3DBuffer"
+    "OsThunkDdCreateDirectDrawObject"
+    "OsThunkDdCreateMoComp"
+    "OsThunkDdCreateSurface"
+    "OsThunkDdCreateSurfaceEx"
+    "OsThunkDdCreateSurfaceObject"
+    "OsThunkDdDeleteDirectDrawObject"
+    "OsThunkDdDeleteSurfaceObject"
+    "OsThunkDdDestroyD3DBuffer"
+    "OsThunkDdDestroyMoComp"
+    "OsThunkDdDestroySurface"
+    "OsThunkDdEndMoCompFrame"
+    "OsThunkDdFlip"
+    "OsThunkDdFlipToGDISurface"
+    "OsThunkDdGetAvailDriverMemory"
+    "OsThunkDdGetBltStatus"
+    "OsThunkDdGetDC"
+    "OsThunkDdGetDriverInfo"
+    "OsThunkDdGetDriverState"
+    "OsThunkDdGetDxHandle"
+    "OsThunkDdGetFlipStatus"
+    "OsThunkDdGetInternalMoCompInfo"
+    "OsThunkDdGetMoCompBuffInfo"
+    "OsThunkDdGetMoCompFormats"
+    "OsThunkDdGetMoCompGuids"
+    "OsThunkDdGetScanLine"
+    "OsThunkDdLock"
+    "OsThunkDdLockD3D"
+    "OsThunkDdQueryDirectDrawObject"
+    "OsThunkDdQueryMoCompStatus"
+    "OsThunkDdReenableDirectDrawObject"
+    "OsThunkDdReleaseDC"
+    "OsThunkDdRenderMoComp"
+    "OsThunkDdResetVisrgn"
+    "OsThunkDdSetColorKey"
+    "OsThunkDdSetExclusiveMode"
+    "OsThunkDdSetGammaRamp"
+    "OsThunkDdSetOverlayPosition"
+    "OsThunkDdUnattachSurface"
+    "OsThunkDdUnlock"
+    "OsThunkDdUnlockD3D"
+    "OsThunkDdUpdateOverlay"
+    "OsThunkDdWaitForVerticalBlank"
+]
+
+pub fn d3d8_export_va(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_D3D8_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+pub fn d3d8thk_export_va(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_D3D8THK_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+/// Register all 5 `d3d8.dll` exports inside the contiguous `DISPATCH_BASE` band.
+pub fn register_d3d8_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..D3D8_EXPORT_COUNT {
+        let name = D3D8_EXPORT_NAMES[i]
+        reg.register_export(D3D8_DLL, .Name(name.clone()), .FnPtr(d3d8_export_va(i)))
+    }
+}
+
+/// Register all 56 `d3d8thk.dll` exports inside the contiguous `DISPATCH_BASE` band.
+pub fn register_d3d8thk_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..D3D8THK_EXPORT_COUNT {
+        let name = D3D8THK_EXPORT_NAMES[i]
+        reg.register_export(D3D8THK_DLL, .Name(name.clone()), .FnPtr(d3d8thk_export_va(i)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Instance-owned `d3d8thk` state
+// ---------------------------------------------------------------------------
+
+pub struct ThkSurface {
+    pub dd_handle: u64
+    pub surface_handle: u32
+    pub locked: bool
+    pub dx_handle: u64
+    pub attached: Set<u64>
+}
+
+pub struct ThkDdObject {
+    pub hdc: u64
+    pub exclusive: bool
+    pub gamma_ramp: Vec<u16>
+}
+
+pub struct D3d8ThkState {
+    pub next_handle: u64
+    pub dd_objects: Map<u64, ThkDdObject>
+    pub surfaces: Map<u64, ThkSurface>
+    pub contexts: Map<u64, u64>
+    pub mocomps: Map<u64, u64>
+    pub scanline: u32
+}
+
+pub fn d3d8thk_state_new() -> D3d8ThkState {
+    D3d8ThkState {
+        next_handle: 0x0000_0001_0000_0004u64
+        dd_objects: Map.new()
+        surfaces: Map.new()
+        contexts: Map.new()
+        mocomps: Map.new()
+        scanline: 0
+    }
+}
+
+priv fn thk_alloc_handle(mut t: D3d8ThkState) -> u64 {
+    let h = t.next_handle
+    t.next_handle += 4u64
+    h
+}
+
+priv fn thk_remove_by_dd_u64(mut m: Map<u64, u64>, dd: u64) {
+    let to_del: Vec<u64> = []
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() {
+        if m.lookup(ks[i]) == .Some(dd) { to_del.push(ks[i]) }
+    }
+    for i in 0u64..to_del.len() {
+        let _ = m.remove(to_del[i])
+    }
+}
+
+priv fn thk_create_surface(mut st: D3d9State, h_dd: u64, ph_surf: u64, p_data: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_dd == 0 || p_data == 0 || !st.thk.dd_objects.contains(h_dd) {
+        return DDHAL_DRIVER_NOTHANDLED.to_u64()
+    }
+    let h = thk_alloc_handle(mut st.thk)
+    st.thk.surfaces.insert(h, ThkSurface { dd_handle: h_dd, surface_handle: 0, locked: false, dx_handle: 0, attached: Set.new() })
+    if ph_surf != 0 { let _ = write_guest_u64(ph_surf, h) }
+    DDHAL_DRIVER_HANDLED.to_u64()
+}
+
+priv fn thk_delete_surface(mut st: D3d9State, h_surf: u64) -> u64 {
+    if h_surf == 0 { return 0 }
+    if st.thk.surfaces.remove(h_surf).is_some() { 1 } else { 0 }
+}
+
+priv fn thk_attach_surface(mut st: D3d9State, from_h: u64, to_h: u64) -> u64 {
+    if from_h == 0 || to_h == 0 || !st.thk.surfaces.contains(to_h) { return 0 }
+    let .Some(s) = st.thk.surfaces.remove(from_h) else { return 0 }
+    let _ = s.attached.insert(to_h)
+    st.thk.surfaces.insert(from_h, move s)
+    1
+}
+
+priv fn thk_set_locked(mut st: D3d9State, h_surf: u64, p_data: u64, locked: bool, handled_ok: u32) -> u64 {
+    if h_surf == 0 || p_data == 0 { return DDHAL_DRIVER_NOTHANDLED.to_u64() }
+    let .Some(s) = st.thk.surfaces.remove(h_surf) else { return DDHAL_DRIVER_NOTHANDLED.to_u64() }
+    s.locked = locked
+    st.thk.surfaces.insert(h_surf, move s)
+    handled_ok.to_u64()
+}
+
+pub fn dispatch_d3d8thk_export(
+    mut st: D3d9State,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        0 => { // OsThunkD3dContextCreate
+            if args.rcx == 0 || args.r9 == 0 || !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            let ch = thk_alloc_handle(mut st.thk)
+            st.thk.contexts.insert(ch, args.rcx)
+            1
+        }
+        1 => { // OsThunkD3dContextDestroy
+            let .Some(cid) = read_guest_u64(args.rcx) else { return 0 }
+            if st.thk.contexts.remove(cid).is_some() { 1 } else { 0 }
+        }
+        2 => { // OsThunkD3dContextDestroyAll
+            if args.rcx == 0 { return 0 }
+            let empty: Map<u64, u64> = Map.new()
+            st.thk.contexts = move empty
+            1
+        }
+        5 => if thk_attach_surface(mut st, args.rcx, args.rdx) != 0 { 1 } else { 0 } // OsThunkDdAddAttachedSurface
+        7 => thk_attach_surface(mut st, args.rcx, args.rdx) // OsThunkDdAttachSurface
+        13 | 16 => thk_create_surface(mut st, args.rcx, args.rdx, args.arg(6)) // CreateD3DBuffer / CreateSurface
+        14 => { // OsThunkDdCreateDirectDrawObject
+            if args.rcx == 0 { return 0 }
+            let h = thk_alloc_handle(mut st.thk)
+            st.thk.dd_objects.insert(h, ThkDdObject { hdc: args.rcx, exclusive: false, gamma_ramp: default_gamma_ramp_vec() })
+            h
+        }
+        15 => { // OsThunkDdCreateMoComp
+            if args.rcx == 0 || args.rdx == 0 || !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            let h = thk_alloc_handle(mut st.thk)
+            st.thk.mocomps.insert(h, args.rcx)
+            h
+        }
+        17 => { // OsThunkDdCreateSurfaceEx
+            if !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            let .Some(s) = st.thk.surfaces.remove(args.rdx) else { return 0 }
+            s.surface_handle = args.u32(2)
+            st.thk.surfaces.insert(args.rdx, move s)
+            1
+        }
+        18 => { // OsThunkDdCreateSurfaceObject
+            if args.rcx == 0 || !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            let h = if args.rdx != 0 { args.rdx } else { thk_alloc_handle(mut st.thk) }
+            st.thk.surfaces.insert(h, ThkSurface { dd_handle: args.rcx, surface_handle: 0, locked: false, dx_handle: 0, attached: Set.new() })
+            h
+        }
+        19 => { // OsThunkDdDeleteDirectDrawObject
+            if args.rcx == 0 || st.thk.dd_objects.remove(args.rcx).is_none() { return 0 }
+            thk_remove_by_dd_u64(mut st.thk.contexts, args.rcx)
+            thk_remove_by_dd_u64(mut st.thk.mocomps, args.rcx)
+            let to_del: Vec<u64> = []
+            let sk = st.thk.surfaces.keys_view()
+            for i in 0u64..sk.len() {
+                if st.thk.surfaces.get_view(sk[i]) is .Some(s) && s.dd_handle == args.rcx {
+                    to_del.push(sk[i])
+                }
+            }
+            for i in 0u64..to_del.len() {
+                let _ = st.thk.surfaces.remove(to_del[i])
+            }
+            1
+        }
+        20 => thk_delete_surface(mut st, args.rcx) // DeleteSurfaceObject
+        21 | 23 => if thk_delete_surface(mut st, args.rcx) != 0 { 1 } else { 0 } // DestroyD3DBuffer / DestroySurface
+        22 => if st.thk.mocomps.remove(args.rcx).is_some() { 1 } else { 0 } // DestroyMoComp
+        32 => { // OsThunkDdGetDxHandle
+            let .Some(s) = st.thk.surfaces.remove(args.rdx) else { return 0 }
+            let ret: u64 = if args.u32(2) != 0 {
+                s.dx_handle = 0
+                0
+            } else {
+                if s.dx_handle == 0 { s.dx_handle = thk_alloc_handle(mut st.thk) }
+                s.dx_handle
+            }
+            st.thk.surfaces.insert(args.rdx, move s)
+            ret
+        }
+        38 => { // OsThunkDdGetScanLine
+            if st.thk.dd_objects.contains(args.rcx) && args.rdx != 0 {
+                st.thk.scanline = (st.thk.scanline + 1) % 768
+            }
+            0
+        }
+        39 | 40 => thk_set_locked(mut st, args.rcx, args.rdx, true, DDHAL_DRIVER_NOTHANDLED) // Lock / LockD3D
+        41 => { // OsThunkDdQueryDirectDrawObject
+            if args.rcx == 0 || !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            let p_heaps = args.arg(7)
+            let p_fourcc = args.arg(9)
+            if p_heaps != 0 { let _ = write_guest_u32(p_heaps, 0) }
+            if p_fourcc != 0 { let _ = write_guest_u32(p_fourcc, 0) }
+            1
+        }
+        43 => { // OsThunkDdReenableDirectDrawObject
+            if args.rcx == 0 || !st.thk.dd_objects.contains(args.rcx) { return 0 }
+            if args.rdx != 0 { let _ = write_guest_u32(args.rdx, 0) }
+            1
+        }
+        46 => if st.thk.surfaces.contains(args.rcx) { 1 } else { 0 } // ResetVisrgn
+        48 => { // OsThunkDdSetExclusiveMode
+            if args.rdx != 0 {
+                if st.thk.dd_objects.remove(args.rcx) is .Some(dd) {
+                    dd.exclusive = true
+                    st.thk.dd_objects.insert(args.rcx, move dd)
+                }
+            }
+            0
+        }
+        49 => { // OsThunkDdSetGammaRamp
+            if args.rcx == 0 || args.r8 == 0 || !guest_range_ok(args.r8, D3DGAMMARAMP_SIZE) { return 0 }
+            let .Some(dd) = st.thk.dd_objects.remove(args.rcx) else { return 0 }
+            let ramp: Vec<u16> = Vec.with_capacity(768)
+            for i in 0u64..768u64 { ramp.push(port_guest_mem.GuestMemSys.rd_u16(args.r8 + i * 2)) }
+            dd.gamma_ramp = move ramp
+            st.thk.dd_objects.insert(args.rcx, move dd)
+            1
+        }
+        51 => { // OsThunkDdUnattachSurface
+            if st.thk.surfaces.remove(args.rcx) is .Some(s) {
+                let _ = s.attached.remove(args.rdx)
+                st.thk.surfaces.insert(args.rcx, move s)
+            }
+            0
+        }
+        52 | 53 => thk_set_locked(mut st, args.rcx, args.rdx, false, DDHAL_DRIVER_HANDLED) // Unlock / UnlockD3D
+        _ => DDHAL_DRIVER_NOTHANDLED.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `d3d8.dll` exports (5 exports)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_d3d8_sdk(v: u32) -> bool {
+    let base = v & (~D3D_SDK_VERSION_DEBUG_BIT)
+    base == D3D8_SDK_VERSION || base == D3D80_SDK_VERSION
+}
+
+/// `Direct3DCreate8(SDKVersion) -> IDirect3D8*`.
+pub fn direct3d_create8(mut st: D3d9State, sdk_version: u32) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.destroyed || !is_valid_d3d8_sdk(sdk_version) { return 0 }
+    let inner = direct3d_create9(mut st, D3D_SDK_VERSION)
+    if inner == 0 { return 0 }
+    match com_alloc_object(mut st, .Direct3D8(D3d8Data { inner_d3d9_va: inner })) {
+        .Some((_, va)) => va
+        .None => {
+            let _ = com_release(mut st, inner)
+            0
+        }
+    }
+}
+
+/// `ValidateVertexShader(pCode, pDeclaration, pCaps, ReturnError, ppErrors) -> HRESULT`.
+pub fn validate_vertex_shader(p_code: u64, p_caps: u64, pp_errors: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_errors != 0 { let _ = write_guest_u64(pp_errors, 0) }
+    let .Some(words) = read_guest_shader_words(p_code, false) else { return E_FAIL }
+    let ver = words[0]
+    if ver != 0xFFFE_0100 && ver != 0xFFFE_0101 { return E_FAIL }
+    if p_caps != 0 {
+        let .Some(cap_ver) = read_guest_u32(p_caps + 49 * 4) else { return E_FAIL }
+        if ver > cap_ver { return E_FAIL }
+    }
+    S_OK
+}
+
+/// `ValidatePixelShader(pCode, pCaps, ReturnError, ppErrors) -> HRESULT`.
+pub fn validate_pixel_shader(p_code: u64, p_caps: u64, pp_errors: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_errors != 0 { let _ = write_guest_u64(pp_errors, 0) }
+    let .Some(words) = read_guest_shader_words(p_code, true) else { return E_FAIL }
+    let ver = words[0]
+    if ver < 0xFFFF_0100 || ver > 0xFFFF_0104 { return E_FAIL }
+    if p_caps != 0 {
+        let .Some(cap_ver) = read_guest_u32(p_caps + 51 * 4) else { return E_FAIL }
+        if ver > cap_ver { return E_FAIL }
+    }
+    S_OK
+}
+
+/// `Direct3D8EnableMaximizedWindowedModeShim(enable) -> INT`.
+pub fn d3d8_enable_maximized_windowed_shim(mut st: D3d9State, enable: u32) -> u32 {
+    st.d3d8_maximized_windowed_shim = enable != 0
+    0
+}
+
+pub fn dispatch_d3d8_export(
+    mut st: D3d9State,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    match idx {
+        0 => direct3d_create8(mut st, args.u32(0))
+        1 => validate_vertex_shader(args.rcx, args.r8, args.arg(4)).to_u64()
+        2 => validate_pixel_shader(args.rcx, args.rdx, args.r9).to_u64()
+        3 => debug_set_mute(mut st, args.u32(0)).to_u64()
+        4 => d3d8_enable_maximized_windowed_shim(mut st, args.u32(0)).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. IDirect3D8 (16 slots) & IDirect3DDevice8 (97 slots) wrapping D3D9
+// ---------------------------------------------------------------------------
+
+priv fn d3d8_inner(st: D3d9State, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_kind(st, va, .Direct3D8) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .Direct3D8(d) => .Some(d.inner_d3d9_va), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn dev8_inner(st: D3d9State, va: u64) -> Option<(ComHandle, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_kind(st, va, .Device8) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .Device8(d) => .Some((h, d.inner_dev9_va)), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn wrap_d3d8_obj(
+    mut st: D3d9State,
+    kind: ComKind,
+    dev8_h: ComHandle,
+    inner_va: u64,
+    pp_out: u64,
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    if pp_out == 0 || !write_guest_u64(pp_out, 0) {
+        let _ = com_release(mut st, inner_va)
+        return D3DERR_INVALIDCALL
+    }
+    match com_alloc_object(mut st, .D3d8Wrap(D3d8WrapData { wrap_kind: kind, d3d8_dev_h: dev8_h, inner_va })) {
+        .Some((_, va)) => {
+            let _ = write_guest_u64(pp_out, va)
+            D3D_OK
+        }
+        .None => {
+            let _ = com_release(mut st, inner_va)
+            E_OUTOFMEMORY
+        }
+    }
+}
+
+priv fn unwrap_d3d8_va(st: D3d9State, va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return 0 }
+    let .Some(h) = st.resolve_handle(va) else { return va }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .D3d8Wrap(w) => w.inner_va, _ => va }
+        .None => va
+    }
+}
+
+priv fn alloc_scratch_u64(mut st: D3d9State, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, bytes)).ok()
+}
+
+pub fn dispatch_d3d8(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    let .Some(inner) = d3d8_inner(st, args.rcx) else { return D3DERR_INVALIDCALL.to_u64() }
+    match slot {
+        3 => E_NOTIMPL.to_u64() // RegisterSoftwareDevice
+        4 => 1u64               // GetAdapterCount
+        5 => { // GetAdapterIdentifier
+            if args.u32(1) != 0 || args.r9 == 0 { return D3DERR_INVALIDCALL.to_u64() }
+            if write_d3d8_adapter_id(st.adapter_id, args.r9) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        }
+        6 => { // GetAdapterModeCount (all modes across formats)
+            if args.u32(1) != 0 { return 0 }
+            st.display_modes.len()
+        }
+        7 => { // EnumAdapterModes
+            if args.u32(1) != 0 || args.r9 == 0 { return D3DERR_INVALIDCALL.to_u64() }
+            let m_idx = args.u32(2).to_u64()
+            if m_idx >= st.display_modes.len() { return D3DERR_INVALIDCALL.to_u64() }
+            if st.display_modes[m_idx].write_guest(args.r9) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        }
+        8 => d3d9_get_adapter_display_mode(st, inner, args.u32(1), args.r8).to_u64()
+        9 => d3d9_check_device_type(st, inner, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
+        10 => d3d9_check_device_format(st, inner, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6)).to_u64()
+        11 => d3d9_check_device_multisample_type(st, inner, args.u32(1), args.u32(2), args.u32(3), args.u32(5), 0).to_u64()
+        12 => d3d9_check_depth_stencil_match(st, inner, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
+        13 => { // GetDeviceCaps
+            let dt = args.u32(2)
+            if args.u32(1) != 0 || args.r9 == 0 { return D3DERR_INVALIDCALL.to_u64() }
+            if dt != D3DDEVTYPE_HAL && dt != D3DDEVTYPE_REF { return D3DERR_NOTAVAILABLE.to_u64() }
+            if write_d3d8_caps(0, dt, args.r9) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        }
+        14 => if args.u32(1) == 0 { PRIMARY_MONITOR_HANDLE } else { 0 }
+        15 => { // CreateDevice
+            let p_pp8 = args.arg(5)
+            let pp_dev8 = args.arg(6)
+            if pp_dev8 == 0 || !write_guest_u64(pp_dev8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(pp8) = D3dPresentParameters8.read_guest(p_pp8) else { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 80) else { return E_OUTOFMEMORY.to_u64() }
+            let _ = pp8.to_d3d9().write_guest(tmp)
+            let hr = d3d9_create_device_common(mut st, inner, false, args.u32(1), args.u32(2), args.r9, args.u32(4), tmp, tmp + 64)
+            let dev9_va = read_guest_u64(tmp + 64) ?? 0
+            if hr == D3D_OK {
+                if D3dPresentParameters.read_guest(tmp) is .Some(norm9) {
+                    let _ = D3dPresentParameters8.from_d3d9(norm9).write_guest(p_pp8)
+                }
+            }
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            let strides: Vec<u32> = Vec.with_capacity(16)
+            for _ in 0u64..16u64 { strides.push(0u32) }
+            let _ = com_add_ref(mut st, args.rcx)
+            let d8 = Device8Data {
+                d3d8_va: args.rcx
+                inner_dev9_va: dev9_va
+                base_vertex_index: 0
+                next_token: 1
+                current_vs_token: 0
+                current_ps_token: 0
+                state_blocks: Map.new()
+                vertex_shaders: Map.new()
+                pixel_shaders: Map.new()
+                stream_strides: move strides
+            }
+            match com_alloc_object(mut st, .Device8(move d8)) {
+                .Some((_, d8_va)) => {
+                    let _ = write_guest_u64(pp_dev8, d8_va)
+                    D3D_OK.to_u64()
+                }
+                .None => {
+                    let _ = com_release(mut st, dev9_va)
+                    let _ = com_release(mut st, args.rcx)
+                    E_OUTOFMEMORY.to_u64()
+                }
+            }
+        }
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn d3d8_tss_to_d3d9_samp(stype: u32) -> Option<u32> {
+    match stype {
+        13 => .Some(D3DSAMP_ADDRESSU)
+        14 => .Some(D3DSAMP_ADDRESSV)
+        15 => .Some(D3DSAMP_BORDERCOLOR)
+        16 => .Some(D3DSAMP_MAGFILTER)
+        17 => .Some(D3DSAMP_MINFILTER)
+        18 => .Some(D3DSAMP_MIPFILTER)
+        19 => .Some(D3DSAMP_MIPMAPLODBIAS)
+        20 => .Some(D3DSAMP_MAXMIPLEVEL)
+        21 => .Some(D3DSAMP_MAXANISOTROPY)
+        25 => .Some(D3DSAMP_ADDRESSW)
+        _ => .None
+    }
+}
+
+pub fn dispatch_device8(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    let .Some((d8_h, dev9)) = dev8_inner(st, args.rcx) else { return D3DERR_INVALIDCALL.to_u64() }
+    match slot {
+        3 => dev_test_cooperative_level(st, dev9).to_u64()
+        4 => dev_get_available_texture_mem(st, dev9).to_u64()
+        5 => D3D_OK.to_u64() // ResourceManagerDiscardBytes
+        6 => { // GetDirect3D
+            if args.rdx == 0 || !write_guest_u64(args.rdx, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let d3d8_va = match st.slots[d8_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .Device8(d) => d.d3d8_va, _ => 0 }
+                .None => 0
+            }
+            if d3d8_va == 0 { return D3DERR_INVALIDCALL.to_u64() }
+            let _ = com_add_ref(mut st, d3d8_va)
+            let _ = write_guest_u64(args.rdx, d3d8_va)
+            D3D_OK.to_u64()
+        }
+        7 => if write_d3d8_caps(0, D3DDEVTYPE_HAL, args.rdx) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        8 => dev_get_display_mode(st, dev9, 0, args.rdx).to_u64()
+        9 => dev_get_creation_parameters(st, dev9, args.rdx).to_u64()
+        10 => dev_set_cursor_properties(st, dev9, unwrap_d3d8_va(st, args.r9)).to_u64()
+        11 => 0
+        12 => dev_show_cursor(mut st, dev9, args.u32(1)).to_u64()
+        13 => { // CreateAdditionalSwapChain
+            let .Some(pp8) = D3dPresentParameters8.read_guest(args.rdx) else { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 80) else { return E_OUTOFMEMORY.to_u64() }
+            let _ = pp8.to_d3d9().write_guest(tmp)
+            let hr = dev_create_additional_swap_chain(mut st, dev9, tmp, tmp + 64)
+            let sc9 = read_guest_u64(tmp + 64) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .SwapChain8, d8_h, sc9, args.r8).to_u64()
+        }
+        14 => { // Reset
+            let .Some(pp8) = D3dPresentParameters8.read_guest(args.rdx) else { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 64) else { return E_OUTOFMEMORY.to_u64() }
+            let _ = pp8.to_d3d9().write_guest(tmp)
+            let hr = dev_reset(mut st, dev9, tmp)
+            heap_free_quiet(mut st.heap, tmp)
+            hr.to_u64()
+        }
+        15 => dev_present(mut st, dev9, args.r9).to_u64()
+        16 => { // GetBackBuffer(idx, type, ppSurf)
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_back_buffer(mut st, dev9, 0, args.u32(1), args.u32(2), tmp)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.r9).to_u64()
+        }
+        17 => dev_get_raster_status(st, dev9, 0, args.rdx).to_u64()
+        18 => { dev_set_gamma_ramp(mut st, dev9, args.r8); 0 }
+        19 => { dev_get_gamma_ramp(st, dev9, args.rdx); 0 }
+        20 => { // CreateTexture
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_texture(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6), tmp, 0)
+            let t9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK && hr != D3DOK_NOAUTOGEN { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Texture8, d8_h, t9, args.arg(7)).to_u64()
+        }
+        21 => dev_create_volume_texture(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.u32(6), args.u32(7), args.arg(8), 0).to_u64()
+        22 => dev_create_cube_texture(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5), args.arg(6), 0).to_u64()
+        23 => { // CreateVertexBuffer
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_vertex_buffer(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), tmp, 0)
+            let b9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .VertexBuffer8, d8_h, b9, args.arg(5)).to_u64()
+        }
+        24 => { // CreateIndexBuffer
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_index_buffer(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), tmp, 0)
+            let b9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .IndexBuffer8, d8_h, b9, args.arg(5)).to_u64()
+        }
+        25 => { // CreateRenderTarget
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_render_target(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), 0, args.u32(5), tmp, 0)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.arg(6)).to_u64()
+        }
+        26 => { // CreateDepthStencilSurface
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_depth_stencil_surface(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), 0, tmp, 0)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.arg(5)).to_u64()
+        }
+        27 => { // CreateImageSurface
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_offscreen_plain_surface(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), D3DPOOL_SYSTEMMEM, tmp, 0)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.arg(4)).to_u64()
+        }
+        28 => { // CopyRects
+            let src = unwrap_d3d8_va(st, args.rdx)
+            let p_rects = args.r8
+            let c_rects = args.u32(3)
+            let dst = unwrap_d3d8_va(st, args.arg(4))
+            let p_pts = args.arg(5)
+            if c_rects == 0 {
+                return dev_update_surface(st, dev9, src, 0, dst, 0).to_u64()
+            }
+            for i in 0u64..c_rects.to_u64() {
+                let pt = if p_pts != 0 { p_pts + i * 8 } else { 0 }
+                let hr = dev_update_surface(st, dev9, src, p_rects + i * 16, dst, pt)
+                if hr != D3D_OK { return hr.to_u64() }
+            }
+            D3D_OK.to_u64()
+        }
+        29 => dev_update_texture(st, dev9, unwrap_d3d8_va(st, args.rdx), unwrap_d3d8_va(st, args.r8)).to_u64()
+        30 => dev_get_front_buffer_data(st, dev9, 0, unwrap_d3d8_va(st, args.rdx)).to_u64()
+        31 => { // SetRenderTarget(pRT, pZStencil)
+            let hr1 = if args.rdx != 0 { dev_set_render_target(mut st, dev9, 0, unwrap_d3d8_va(st, args.rdx)) } else { D3D_OK }
+            if hr1 != D3D_OK { return hr1.to_u64() }
+            dev_set_depth_stencil_surface(mut st, dev9, unwrap_d3d8_va(st, args.r8)).to_u64()
+        }
+        32 => { // GetRenderTarget
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_render_target(mut st, dev9, 0, tmp)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.rdx).to_u64()
+        }
+        33 => { // GetDepthStencilSurface
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_depth_stencil_surface(mut st, dev9, tmp)
+            let s9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Surface8, d8_h, s9, args.rdx).to_u64()
+        }
+        34 => dev_begin_scene(mut st, dev9).to_u64()
+        35 => dev_end_scene(mut st, dev9).to_u64()
+        36 => dev_clear(st, dev9, args.u32(1), args.r8, args.u32(3), args.u32(4), args.u32(5), args.u32(6)).to_u64()
+        37 => dev_set_transform(mut st, dev9, args.u32(1), args.r8).to_u64()
+        38 => dev_get_transform(st, dev9, args.u32(1), args.r8).to_u64()
+        39 => dev_multiply_transform(mut st, dev9, args.u32(1), args.r8).to_u64()
+        40 => dev_set_viewport(mut st, dev9, args.rdx).to_u64()
+        41 => dev_get_viewport(st, dev9, args.rdx).to_u64()
+        42 => dev_set_material(mut st, dev9, args.rdx).to_u64()
+        43 => dev_get_material(st, dev9, args.rdx).to_u64()
+        44 => dev_set_light(mut st, dev9, args.u32(1), args.r8).to_u64()
+        45 => dev_get_light(st, dev9, args.u32(1), args.r8).to_u64()
+        46 => dev_light_enable(mut st, dev9, args.u32(1), args.u32(2)).to_u64()
+        47 => dev_get_light_enable(st, dev9, args.u32(1), args.r8).to_u64()
+        48 => dev_set_clip_plane(mut st, dev9, args.u32(1), args.r8).to_u64()
+        49 => dev_get_clip_plane(st, dev9, args.u32(1), args.r8).to_u64()
+        50 => dev_set_render_state(mut st, dev9, args.u32(1), args.u32(2)).to_u64()
+        51 => dev_get_render_state(st, dev9, args.u32(1), args.r8).to_u64()
+        52 => dev_begin_state_block(mut st, dev9).to_u64()
+        53 => { // EndStateBlock(pToken)
+            if args.rdx == 0 || !write_guest_u32(args.rdx, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_end_state_block(mut st, dev9, tmp)
+            let sb9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            dev8_insert_sb(mut st, d8_h, sb9, args.rdx).to_u64()
+        }
+        54 => { // ApplyStateBlock
+            let tok = args.u32(1)
+            let .Some(sb9) = dev8_lookup_sb(st, d8_h, tok) else { return D3DERR_INVALIDCALL.to_u64() }
+            sb_apply(mut st, sb9).to_u64()
+        }
+        55 => { // CaptureStateBlock
+            let tok = args.u32(1)
+            let .Some(sb9) = dev8_lookup_sb(st, d8_h, tok) else { return D3DERR_INVALIDCALL.to_u64() }
+            sb_capture(mut st, sb9).to_u64()
+        }
+        56 => { // DeleteStateBlock
+            let tok = args.u32(1)
+            let .Some(entry) = com_take_entry(mut st, d8_h) else { return D3DERR_INVALIDCALL.to_u64() }
+            let removed: Option<u64> = .None
+            let updated = match move entry.payload {
+                .Device8(d) => { removed = d.state_blocks.remove(tok); ComPayload.Device8(move d) }
+                other => move other
+            }
+            entry.payload = move updated
+            com_put_entry(mut st, d8_h, move entry)
+            let .Some(sb9) = removed else { return D3DERR_INVALIDCALL.to_u64() }
+            let _ = com_release(mut st, sb9)
+            D3D_OK.to_u64()
+        }
+        57 => { // CreateStateBlock(type, pToken)
+            if args.r8 == 0 || !write_guest_u32(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_state_block(mut st, dev9, args.u32(1), tmp)
+            let sb9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            dev8_insert_sb(mut st, d8_h, sb9, args.r8).to_u64()
+        }
+        58 => dev_set_clip_status(mut st, dev9, args.rdx).to_u64()
+        59 => dev_get_clip_status(st, dev9, args.rdx).to_u64()
+        60 => { // GetTexture
+            if args.r8 == 0 || !write_guest_u64(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_texture(mut st, dev9, args.u32(1), tmp)
+            let t9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK || t9 == 0 { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .Texture8, d8_h, t9, args.r8).to_u64()
+        }
+        61 => dev_set_texture(mut st, dev9, args.u32(1), unwrap_d3d8_va(st, args.r8)).to_u64()
+        62 => { // GetTextureStageState
+            let stype = args.u32(2)
+            if d3d8_tss_to_d3d9_samp(stype) is .Some(ss) {
+                dev_get_sampler_state(st, dev9, args.u32(1), ss, args.r9).to_u64()
+            } else {
+                dev_get_tss(st, dev9, args.u32(1), stype, args.r9).to_u64()
+            }
+        }
+        63 => { // SetTextureStageState
+            let stype = args.u32(2)
+            if d3d8_tss_to_d3d9_samp(stype) is .Some(ss) {
+                dev_set_sampler_state(mut st, dev9, args.u32(1), ss, args.u32(3)).to_u64()
+            } else {
+                dev_set_tss(mut st, dev9, args.u32(1), stype, args.u32(3)).to_u64()
+            }
+        }
+        64 => dev_validate_device(st, dev9, args.rdx).to_u64()
+        65 => S_FALSE.to_u64() // GetInfo
+        66 => dev_set_palette_entries(mut st, dev9, args.u32(1), args.r8).to_u64()
+        67 => dev_get_palette_entries(st, dev9, args.u32(1), args.r8).to_u64()
+        68 => dev_set_current_texture_palette(mut st, dev9, args.u32(1)).to_u64()
+        69 => dev_get_current_texture_palette(st, dev9, args.rdx).to_u64()
+        70 => dev_draw_primitive(mut st, dev9, args.u32(1), args.u32(2), args.u32(3)).to_u64()
+        71 => { // DrawIndexedPrimitive(type, minIdx, numVerts, startIdx, primCount)
+            let base = match st.slots[d8_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .Device8(d) => d.base_vertex_index, _ => 0 }
+                .None => 0
+            }
+            dev_draw_indexed_primitive(mut st, dev9, args.u32(1), base, args.u32(2), args.u32(3), args.u32(4), args.u32(5)).to_u64()
+        }
+        72 => dev_draw_primitive_up(mut st, dev9, args.u32(1), args.u32(2), args.r9, args.u32(4)).to_u64()
+        73 => dev_draw_indexed_primitive_up(mut st, dev9, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.u32(6), args.arg(7), args.u32(8)).to_u64()
+        76 => { // SetVertexShader (FVF when bit 0 == 0, else token handle)
+            let handle = args.u32(1)
+            let hr = if (handle & 1) == 0 {
+                let _ = dev_set_shader(mut st, dev9, false, 0)
+                dev_set_fvf(mut st, dev9, handle)
+            } else {
+                D3DERR_INVALIDCALL
+            }
+            if hr == D3D_OK {
+                if com_take_entry(mut st, d8_h) is .Some(entry) {
+                    let updated = match move entry.payload {
+                        .Device8(d) => { d.current_vs_token = handle; ComPayload.Device8(move d) }
+                        other => move other
+                    }
+                    entry.payload = move updated
+                    com_put_entry(mut st, d8_h, move entry)
+                }
+            }
+            hr.to_u64()
+        }
+        77 => { // GetVertexShader
+            let cur = match st.slots[d8_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .Device8(d) => d.current_vs_token, _ => 0 }
+                .None => 0
+            }
+            if write_guest_u32(args.rdx, cur) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        }
+        79 => dev_set_const_f(mut st, dev9, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        80 => dev_get_const_f(st, dev9, false, args.u32(1), args.r8, args.u32(3)).to_u64()
+        83 => dev_set_stream_source(mut st, dev9, args.u32(1), unwrap_d3d8_va(st, args.r8), 0, args.u32(3)).to_u64()
+        84 => { // GetStreamSource(stream, ppVB, pStride)
+            if args.r8 == 0 || !write_guest_u64(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_stream_source(mut st, dev9, args.u32(1), tmp, 0, args.r9)
+            let b9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK || b9 == 0 { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .VertexBuffer8, d8_h, b9, args.r8).to_u64()
+        }
+        85 => { // SetIndices(pIB, BaseVertexIndex)
+            let hr = dev_set_indices(mut st, dev9, unwrap_d3d8_va(st, args.rdx))
+            if hr == D3D_OK {
+                if com_take_entry(mut st, d8_h) is .Some(entry) {
+                    let updated = match move entry.payload {
+                        .Device8(d) => { d.base_vertex_index = args.i32(2); ComPayload.Device8(move d) }
+                        other => move other
+                    }
+                    entry.payload = move updated
+                    com_put_entry(mut st, d8_h, move entry)
+                }
+            }
+            hr.to_u64()
+        }
+        86 => { // GetIndices(ppIB, pBaseVertexIndex)
+            if args.rdx == 0 || !write_guest_u64(args.rdx, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let base = match st.slots[d8_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .Device8(d) => d.base_vertex_index, _ => 0 }
+                .None => 0
+            }
+            if args.r8 != 0 { let _ = write_guest_u32(args.r8, base.cast_unsigned()) }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_get_indices(mut st, dev9, tmp)
+            let b9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK || b9 == 0 { return hr.to_u64() }
+            wrap_d3d8_obj(mut st, .IndexBuffer8, d8_h, b9, args.rdx).to_u64()
+        }
+        87 => { // CreatePixelShader(pFunc, pHandle)
+            if args.r8 == 0 || !write_guest_u32(args.r8, 0) { return D3DERR_INVALIDCALL.to_u64() }
+            let .Some(tmp) = alloc_scratch_u64(mut st, 8) else { return E_OUTOFMEMORY.to_u64() }
+            let hr = dev_create_shader(mut st, dev9, true, args.rdx, tmp)
+            let ps9 = read_guest_u64(tmp) ?? 0
+            heap_free_quiet(mut st.heap, tmp)
+            if hr != D3D_OK { return hr.to_u64() }
+            let .Some(entry) = com_take_entry(mut st, d8_h) else {
+                let _ = com_release(mut st, ps9)
+                return D3DERR_INVALIDCALL.to_u64()
+            }
+            let tok: u32 = 0
+            let updated = match move entry.payload {
+                .Device8(d) => {
+                    tok = d.next_token
+                    d.next_token += 2
+                    d.pixel_shaders.insert(tok, ps9)
+                    ComPayload.Device8(move d)
+                }
+                other => move other
+            }
+            entry.payload = move updated
+            com_put_entry(mut st, d8_h, move entry)
+            let _ = write_guest_u32(args.r8, tok)
+            D3D_OK.to_u64()
+        }
+        88 => { // SetPixelShader
+            let tok = args.u32(1)
+            let ps9: u64 = if tok == 0 {
+                0
+            } else {
+                match st.slots[d8_h.index().to_u64()].entry {
+                    .Some(e) => match e.payload {
+                        .Device8(d) => match d.pixel_shaders.lookup(tok) {
+                            .Some(v) => v
+                            .None => return D3DERR_INVALIDCALL.to_u64()
+                        }
+                        _ => return D3DERR_INVALIDCALL.to_u64()
+                    }
+                    .None => return D3DERR_INVALIDCALL.to_u64()
+                }
+            }
+            let hr = dev_set_shader(mut st, dev9, true, ps9)
+            if hr == D3D_OK {
+                if com_take_entry(mut st, d8_h) is .Some(entry) {
+                    let updated = match move entry.payload {
+                        .Device8(d) => { d.current_ps_token = tok; ComPayload.Device8(move d) }
+                        other => move other
+                    }
+                    entry.payload = move updated
+                    com_put_entry(mut st, d8_h, move entry)
+                }
+            }
+            hr.to_u64()
+        }
+        89 => { // GetPixelShader
+            let cur = match st.slots[d8_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .Device8(d) => d.current_ps_token, _ => 0 }
+                .None => 0
+            }
+            if write_guest_u32(args.rdx, cur) { D3D_OK.to_u64() } else { D3DERR_INVALIDCALL.to_u64() }
+        }
+        90 => { // DeletePixelShader
+            let tok = args.u32(1)
+            let .Some(entry) = com_take_entry(mut st, d8_h) else { return D3DERR_INVALIDCALL.to_u64() }
+            let removed: Option<u64> = .None
+            let updated = match move entry.payload {
+                .Device8(d) => { removed = d.pixel_shaders.remove(tok); ComPayload.Device8(move d) }
+                other => move other
+            }
+            entry.payload = move updated
+            com_put_entry(mut st, d8_h, move entry)
+            let .Some(ps9) = removed else { return D3DERR_INVALIDCALL.to_u64() }
+            let _ = com_release(mut st, ps9)
+            D3D_OK.to_u64()
+        }
+        91 => dev_set_const_f(mut st, dev9, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        92 => dev_get_const_f(st, dev9, true, args.u32(1), args.r8, args.u32(3)).to_u64()
+        _ => D3DERR_NOTAVAILABLE.to_u64()
+    }
+}
+
+priv fn dev8_insert_sb(mut st: D3d9State, d8_h: ComHandle, sb9: u64, p_tok: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(entry) = com_take_entry(mut st, d8_h) else {
+        let _ = com_release(mut st, sb9)
+        return D3DERR_INVALIDCALL
+    }
+    let tok: u32 = 0
+    let updated = match move entry.payload {
+        .Device8(d) => {
+            tok = d.next_token
+            d.next_token += 2
+            d.state_blocks.insert(tok, sb9)
+            ComPayload.Device8(move d)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, d8_h, move entry)
+    let _ = write_guest_u32(p_tok, tok)
+    D3D_OK
+}
+
+priv fn dev8_lookup_sb(st: D3d9State, d8_h: ComHandle, tok: u32) -> Option<u64> {
+    match st.slots[d8_h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .Device8(d) => d.state_blocks.lookup(tok), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn wrap_get_dev8(mut st: D3d9State, dev8_h: ComHandle, pp_dev: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pp_dev == 0 || !write_guest_u64(pp_dev, 0) { return D3DERR_INVALIDCALL.to_u64() }
+    let .Some(va) = st.handle_to_va(dev8_h) else { return D3DERR_INVALIDCALL.to_u64() }
+    let _ = com_add_ref(mut st, va)
+    let _ = write_guest_u64(pp_dev, va)
+    D3D_OK.to_u64()
+}
+
+priv fn write_surf8_desc(st: D3d9State, surf9_va: u64, p_desc: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_desc == 0 || !guest_range_ok(p_desc, D3DSURFACE_DESC8_SIZE) { return D3DERR_INVALIDCALL.to_u64() }
+    let .Some(sh) = resolve_kind(st, surf9_va, .Surface9) else { return D3DERR_INVALIDCALL.to_u64() }
+    match st.slots[sh.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Surface9(s) => {
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x00, s.desc.format)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x04, s.desc.res_type)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x08, s.desc.usage)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x0C, s.desc.pool)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x10, (s.byte_len & 0xFFFF_FFFFu64).to_u32())
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x14, s.desc.multi_sample_type)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x18, s.desc.width)
+                port_guest_mem.GuestMemSys.wr_u32(p_desc + 0x1C, s.desc.height)
+                D3D_OK.to_u64()
+            }
+            _ => D3DERR_INVALIDCALL.to_u64()
+        }
+        .None => D3DERR_INVALIDCALL.to_u64()
+    }
+}
+
+pub fn dispatch_d3d8_wrap(
+    mut st: D3d9State,
+    kind: ComKind,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, D3d9PresentHook } {
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    let .Some(h) = resolve_kind(st, args.rcx, kind) else { return D3DERR_INVALIDCALL.to_u64() }
+    let w: D3d8WrapData = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload { .D3d8Wrap(wd) => wd, _ => return D3DERR_INVALIDCALL.to_u64() }
+        .None => return D3DERR_INVALIDCALL.to_u64()
+    }
+    match kind {
+        .SwapChain8 => match slot {
+            3 => sc_present(mut st, w.inner_va, args.r9, 0).to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        .Surface8 => match slot {
+            3 => wrap_get_dev8(mut st, w.d3d8_dev_h, args.rdx)
+            4 => resource_set_private_data(mut st, w.inner_va, args.rdx, args.r8, args.u32(3), args.u32(4)).to_u64()
+            5 => resource_get_private_data(mut st, w.inner_va, args.rdx, args.r8, args.r9).to_u64()
+            6 => resource_free_private_data(mut st, w.inner_va, args.rdx).to_u64()
+            7 => surf_get_container(mut st, w.inner_va, args.rdx, args.r8).to_u64()
+            8 => write_surf8_desc(st, w.inner_va, args.rdx)
+            9 => surf_lock_rect(mut st, w.inner_va, args.rdx, args.r8).to_u64()
+            10 => surf_unlock_rect(mut st, w.inner_va).to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        .Texture8 => match slot {
+            3 => wrap_get_dev8(mut st, w.d3d8_dev_h, args.rdx)
+            4 => resource_set_private_data(mut st, w.inner_va, args.rdx, args.r8, args.u32(3), args.u32(4)).to_u64()
+            5 => resource_get_private_data(mut st, w.inner_va, args.rdx, args.r8, args.r9).to_u64()
+            6 => resource_free_private_data(mut st, w.inner_va, args.rdx).to_u64()
+            7 => resource_set_priority(mut st, w.inner_va, args.u32(1)).to_u64()
+            8 => resource_get_priority(st, w.inner_va).to_u64()
+            9 => 0
+            10 => D3DRTYPE_TEXTURE.to_u64()
+            11 => tex_set_lod(mut st, w.inner_va, args.u32(1)).to_u64()
+            12 => tex_get_lod(st, w.inner_va).to_u64()
+            13 => tex_get_level_count(st, w.inner_va).to_u64()
+            14 => {
+                let .Some(sva) = tex_level_va(st, w.inner_va, args.u32(1)) else { return D3DERR_INVALIDCALL.to_u64() }
+                write_surf8_desc(st, sva, args.r8)
+            }
+            15 => {
+                let .Some(sva) = tex_level_va(st, w.inner_va, args.u32(1)) else { return D3DERR_INVALIDCALL.to_u64() }
+                let _ = com_add_ref(mut st, sva)
+                wrap_d3d8_obj(mut st, .Surface8, w.d3d8_dev_h, sva, args.r8).to_u64()
+            }
+            16 => tex_lock_rect(mut st, w.inner_va, args.u32(1), args.r8, args.r9).to_u64()
+            17 => tex_unlock_rect(mut st, w.inner_va, args.u32(1)).to_u64()
+            18 => tex_add_dirty_rect(st, w.inner_va, args.rdx).to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        .VertexBuffer8 => match slot {
+            3 => wrap_get_dev8(mut st, w.d3d8_dev_h, args.rdx)
+            4 => resource_set_private_data(mut st, w.inner_va, args.rdx, args.r8, args.u32(3), args.u32(4)).to_u64()
+            5 => resource_get_private_data(mut st, w.inner_va, args.rdx, args.r8, args.r9).to_u64()
+            6 => resource_free_private_data(mut st, w.inner_va, args.rdx).to_u64()
+            7 => resource_set_priority(mut st, w.inner_va, args.u32(1)).to_u64()
+            8 => resource_get_priority(st, w.inner_va).to_u64()
+            9 => 0
+            10 => D3DRTYPE_VERTEXBUFFER.to_u64()
+            11 => buf_lock(mut st, w.inner_va, false, args.u32(1), args.u32(2), args.r9).to_u64()
+            12 => buf_unlock(mut st, w.inner_va, false).to_u64()
+            13 => vb_get_desc(st, w.inner_va, args.rdx).to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        .IndexBuffer8 => match slot {
+            3 => wrap_get_dev8(mut st, w.d3d8_dev_h, args.rdx)
+            4 => resource_set_private_data(mut st, w.inner_va, args.rdx, args.r8, args.u32(3), args.u32(4)).to_u64()
+            5 => resource_get_private_data(mut st, w.inner_va, args.rdx, args.r8, args.r9).to_u64()
+            6 => resource_free_private_data(mut st, w.inner_va, args.rdx).to_u64()
+            7 => resource_set_priority(mut st, w.inner_va, args.u32(1)).to_u64()
+            8 => resource_get_priority(st, w.inner_va).to_u64()
+            9 => 0
+            10 => D3DRTYPE_INDEXBUFFER.to_u64()
+            11 => buf_lock(mut st, w.inner_va, true, args.u32(1), args.u32(2), args.r9).to_u64()
+            12 => buf_unlock(mut st, w.inner_va, true).to_u64()
+            13 => ib_get_desc(st, w.inner_va, args.rdx).to_u64()
+            _ => E_NOTIMPL.to_u64()
+        }
+        _ => E_NOTIMPL.to_u64()
+    }
+}

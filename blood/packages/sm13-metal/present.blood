@@ -1,0 +1,459 @@
+/// Windowed `CAMetalLayer` presentation for `sm13_metal`.
+///
+/// Mirrors `d3d12_cmdlist`'s Metal 4 present path: retains an unretained
+/// `CAMetalLayer *`, configures pixel format / drawable size / display sync,
+/// uploads tightly-packed BGRA8 pixels into a cached shared source texture,
+/// acquires `nextDrawable`, uses `copy_texture_whole` when format, extent, and
+/// `framebuffer_only == 0` match (or a fullscreen-triangle bilinear blit render
+/// pass otherwise), commits with `wait_drawable` / `signal_drawable`, calls
+/// `drawable.present()`, and awaits completion so transient staging stays idle.
+namespace sm13_metal
+
+priv const PRESENT_STAGE_ALL: u64 = port_metal4.STAGE_VERTEX
+    | port_metal4.STAGE_FRAGMENT
+    | port_metal4.STAGE_DISPATCH
+    | port_metal4.STAGE_BLIT
+
+priv const SM13_PRESENT_BLIT_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct BlitOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+vertex BlitOut sm13_present_vs(uint vid [[vertex_id]]) {
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    BlitOut o;
+    o.pos = float4(p[vid], 0.0, 1.0);
+    o.uv = float2(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
+    return o;
+}
+fragment float4 sm13_present_fs(
+    BlitOut in [[stage_in]],
+    texture2d<float> src [[texture(0)]]) {
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    return src.sample(smp, in.uv);
+}
+"""
+
+/// Cached Metal 4 queue, command buffer, upload texture, and blit pipeline used
+/// by `present_to_layer`. Intentionally non-`Copy`.
+priv struct PresentBlitState {
+    queue: port_metal4.CommandQueue
+    alloc: port_metal4.CommandAllocator
+    cb: port_metal4.CommandBuffer
+    src_tex: port_metal4.Texture
+    src_w: u32
+    src_h: u32
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    pso: port_metal4.RenderPipeline
+    pso_format: u32
+    arg_table: port_metal4.ArgumentTable
+    configured_layer: u64
+    configured_w: u32
+    configured_h: u32
+    configured_sync: i32
+}
+
+priv fn present_blit_state_new() -> PresentBlitState {
+    PresentBlitState {
+        queue: port_metal4.CommandQueue.null()
+        alloc: port_metal4.CommandAllocator.null()
+        cb: port_metal4.CommandBuffer.null()
+        src_tex: port_metal4.Texture.null()
+        src_w: 0
+        src_h: 0
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        pso: port_metal4.RenderPipeline.null()
+        pso_format: 0
+        arg_table: port_metal4.ArgumentTable.null()
+        configured_layer: 0
+        configured_w: 0
+        configured_h: 0
+        configured_sync: -1
+    }
+}
+
+priv fn present_blit_state_clear(
+    mut p: PresentBlitState,
+    dev: Option<metal_core.device.Device>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !p.pso.is_null() {
+        port_metal4.release(p.pso.handle())
+        p.pso = port_metal4.RenderPipeline.null()
+    }
+    if !p.library.is_null() {
+        port_metal4.release(p.library.handle())
+        p.library = port_metal4.Library.null()
+    }
+    if !p.compiler.is_null() {
+        port_metal4.release(p.compiler.handle())
+        p.compiler = port_metal4.Compiler.null()
+    }
+    if !p.arg_table.is_null() {
+        port_metal4.release(p.arg_table.handle())
+        p.arg_table = port_metal4.ArgumentTable.null()
+    }
+    if !p.src_tex.is_null() {
+        if dev is .Some(d) {
+            d.remove_resident(p.src_tex.handle())
+        }
+        port_metal4.release(p.src_tex.handle())
+        p.src_tex = port_metal4.Texture.null()
+    }
+    if !p.cb.is_null() {
+        port_metal4.release(p.cb.handle())
+        p.cb = port_metal4.CommandBuffer.null()
+    }
+    if !p.alloc.is_null() {
+        port_metal4.release(p.alloc.handle())
+        p.alloc = port_metal4.CommandAllocator.null()
+    }
+    if !p.queue.is_null() {
+        port_metal4.release(p.queue.handle())
+        p.queue = port_metal4.CommandQueue.null()
+    }
+    p.src_w = 0
+    p.src_h = 0
+    p.pso_format = 0
+    p.configured_layer = 0
+    p.configured_w = 0
+    p.configured_h = 0
+    p.configured_sync = -1
+}
+
+priv fn ensure_present_runner(
+    mut p: PresentBlitState,
+    dev: metal_core.device.Device,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !p.queue.is_null() && !p.alloc.is_null() && !p.cb.is_null() {
+        return true
+    }
+    let q = match (try port_metal4.CommandQueue.new(dev.dev)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    dev.attach_residency(q)
+    let a = match (try port_metal4.CommandAllocator.new(dev.dev)) {
+        .Ok(v) => v
+        .Err(_) => {
+            port_metal4.release(q.handle())
+            return false
+        }
+    }
+    let cb = match (try port_metal4.CommandBuffer.new(dev.dev)) {
+        .Ok(v) => v
+        .Err(_) => {
+            port_metal4.release(a.handle())
+            port_metal4.release(q.handle())
+            return false
+        }
+    }
+    p.queue = q
+    p.alloc = a
+    p.cb = cb
+    true
+}
+
+priv fn ensure_present_src(
+    mut p: PresentBlitState,
+    dev: metal_core.device.Device,
+    width: u32,
+    height: u32,
+    bgra_pixels: [u8],
+) -> Option<port_metal4.Texture> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if p.src_tex.is_null() || p.src_w != width || p.src_h != height {
+        let td = port_metal4.TextureDesc.shared_2d(
+            port_metal4.PIXEL_FORMAT_BGRA8_UNORM,
+            width,
+            height,
+            port_metal4.TEXTURE_USAGE_SHADER_READ,
+        )
+        let created = match (try port_metal4.Texture.new(dev.dev, td, "sm13-present-src")) {
+            .Ok(t) => t
+            .Err(_) => return .None
+        }
+        dev.add_resident(created.handle())
+        if !p.src_tex.is_null() {
+            dev.remove_resident(p.src_tex.handle())
+            port_metal4.release(p.src_tex.handle())
+        }
+        p.src_tex = created
+        p.src_w = width
+        p.src_h = height
+    }
+    let bpr = width.to_u64() * 4u64
+    if (try p.src_tex.replace_region(0, 0, 0, width, height, 1, 0, 0, bgra_pixels, bpr, 0)).is_err() {
+        return .None
+    }
+    .Some(p.src_tex)
+}
+
+priv fn ensure_present_pipeline(
+    mut p: PresentBlitState,
+    mtl: port_metal4.Device,
+    dst_format: u32,
+) -> Option<port_metal4.RenderPipeline> needs { port_metal4.Metal4Ffi } {
+    if p.compiler.is_null() || p.library.is_null() {
+        let comp = match (try port_metal4.Compiler.new(mtl)) {
+            .Ok(c) => c
+            .Err(_) => return .None
+        }
+        let lib = match (try comp.library_from_source(
+            "sm13-present-blit",
+            SM13_PRESENT_BLIT_MSL,
+            port_metal4.LANG_VERSION_DEFAULT,
+            port_metal4.MATH_MODE_SAFE,
+            false,
+        )) {
+            .Ok(l) => l
+            .Err(_) => {
+                port_metal4.release(comp.handle())
+                return .None
+            }
+        }
+        if !p.library.is_null() { port_metal4.release(p.library.handle()) }
+        if !p.compiler.is_null() { port_metal4.release(p.compiler.handle()) }
+        p.compiler = comp
+        p.library = lib
+    }
+    if p.arg_table.is_null() {
+        let tbl = match (try port_metal4.ArgumentTable.new(mtl, 0u32, 1u32, 0u32, false)) {
+            .Ok(t) => t
+            .Err(_) => return .None
+        }
+        p.arg_table = tbl
+    }
+    if !p.pso.is_null() && p.pso_format == dst_format {
+        return .Some(p.pso)
+    }
+    let next_pso = match (try port_metal4.RenderPipeline.new(
+        p.compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        p.library,
+        "sm13_present_vs",
+        p.library,
+        "sm13_present_fs",
+        [],
+        [],
+        [port_metal4.ColorAttachmentDesc.opaque(dst_format)],
+        0u32,
+        port_metal4.TOPOLOGY_TRIANGLE,
+        1u32,
+        "sm13-present-blit-pso",
+    )) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    if !p.pso.is_null() {
+        port_metal4.release(p.pso.handle())
+    }
+    p.pso = next_pso
+    p.pso_format = dst_format
+    .Some(next_pso)
+}
+
+priv fn release_opt_residency(lr: Option<port_metal4.ResidencySet>) needs { port_metal4.Metal4Ffi } {
+    if lr is .Some(r) {
+        port_metal4.release(r.handle())
+    }
+}
+
+priv fn present_to_layer_locked(
+    mut p: PresentBlitState,
+    dev: metal_core.device.Device,
+    layer: port_metal4.MetalLayer,
+    layer_ptr: u64,
+    bgra_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let want_sync: i32 = if sync_interval > 0u32 { 1 } else { 0 }
+    if p.configured_layer != layer_ptr
+        || p.configured_w != width
+        || p.configured_h != height
+        || p.configured_sync != want_sync
+    {
+        if (try layer.configure(
+            dev.dev,
+            port_metal4.PIXEL_FORMAT_BGRA8_UNORM,
+            width.to_f64(),
+            height.to_f64(),
+            false,
+            3u32,
+            want_sync,
+        )).is_err() {
+            return false
+        }
+        p.configured_layer = layer_ptr
+        p.configured_w = width
+        p.configured_h = height
+        p.configured_sync = want_sync
+    }
+    if !ensure_present_runner(mut p, dev) { return false }
+    let .Some(src_tex) = ensure_present_src(mut p, dev, width, height, bgra_pixels) else {
+        return false
+    }
+    let .Some(drawable) = layer.next_drawable() else { return false }
+    defer port_metal4.release(drawable.handle())
+    let dst_tex = match (try drawable.texture()) {
+        .Ok(t) => t
+        .Err(_) => return false
+    }
+    defer port_metal4.release(dst_tex.handle())
+    let dst_info = match (try dst_tex.info()) {
+        .Ok(info) => info
+        .Err(_) => return false
+    }
+    let layer_res = layer.residency_set()
+    defer release_opt_residency(layer_res)
+
+    p.alloc.reset()
+    let cb = p.cb
+    cb.begin(p.alloc)
+    if layer_res is .Some(lr) {
+        cb.use_residency(lr)
+    }
+    let can_copy = dst_info.framebuffer_only == 0u32
+        && dst_info.pixel_format == port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+        && dst_info.width == width
+        && dst_info.height == height
+    let encoded_ok = if can_copy {
+        match (try cb.compute_encoder()) {
+            .Ok(ce) => {
+                port_metal4.encoder_barrier_after_queue_stages(
+                    ce.handle(), PRESENT_STAGE_ALL, port_metal4.STAGE_BLIT, port_metal4.VISIBILITY_DEVICE,
+                )
+                let cp_ok = (try ce.copy_texture_whole(src_tex, dst_tex)).is_ok()
+                port_metal4.encoder_barrier_after_stages(
+                    ce.handle(), port_metal4.STAGE_BLIT, PRESENT_STAGE_ALL, port_metal4.VISIBILITY_DEVICE,
+                )
+                ce.end()
+                port_metal4.release(ce.handle())
+                cp_ok
+            }
+            .Err(_) => false
+        }
+    } else {
+        match ensure_present_pipeline(mut p, dev.dev, dst_info.pixel_format) {
+            .Some(pso) => {
+                p.arg_table.set_texture(src_tex.gpu_resource_id(), 0u32)
+                let color = port_metal4.RenderPassColorDescV2.clear_store(dst_tex, 0.0, 0.0, 0.0, 1.0)
+                match (try cb.render_encoder_v2([move color], .None, .None, .None, [], "sm13-present-blit")) {
+                    .Ok(re) => {
+                        port_metal4.encoder_barrier_after_queue_stages(
+                            re.handle(), PRESENT_STAGE_ALL, port_metal4.STAGE_FRAGMENT, port_metal4.VISIBILITY_DEVICE,
+                        )
+                        let dst_w = std.num.max(dst_info.width, 1u32)
+                        let dst_h = std.num.max(dst_info.height, 1u32)
+                        re.set_pso(pso)
+                        re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+                        re.set_viewport(0.0, 0.0, dst_w.to_f64(), dst_h.to_f64(), 0.0, 1.0)
+                        re.set_scissor(0u32, 0u32, dst_w, dst_h)
+                        re.set_arg_table(p.arg_table, port_metal4.RENDER_STAGE_FRAGMENT)
+                        re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+                        re.end()
+                        port_metal4.release(re.handle())
+                        true
+                    }
+                    .Err(_) => false
+                }
+            }
+            .None => false
+        }
+    }
+    cb.end()
+    if !encoded_ok { return false }
+
+    let done_sem = match (try port_metal4.Semaphore.create(0)) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    defer done_sem.release()
+    let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    p.queue.wait_drawable(drawable)
+    let commit_ok = dev.with_committed_residency() {
+        (try p.queue.commit(cbs, port_metal4.AtomicSlot.null(), done_sem)).is_ok()
+    }
+    if !commit_ok { return false }
+    p.queue.signal_drawable(drawable)
+    drawable.present()
+    let _ = (try done_sem.wait_ns(std.u64.MAX)).is_ok()
+    true
+}
+
+priv fn present_to_layer_with(
+    dev: metal_core.device.Device,
+    state_box: u64,
+    layer_ptr: u64,
+    bgra_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if layer_ptr == 0u64 || (layer_ptr & 7u64) != 0u64 {
+        return false
+    }
+    if (try check_image_dimensions(width, height, 4u64, bgra_pixels.len())).is_err() {
+        return false
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let .Some(layer) = port_metal4.MetalLayer.retain_raw(layer_ptr) else {
+        return false
+    }
+    defer port_metal4.release(layer.handle())
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else {
+        return false
+    }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        present_to_layer_locked(mut rt.present, dev, layer, layer_ptr, bgra_pixels, width, height, sync_interval)
+    }
+}
+
+/// Present tightly-packed `BGRA8` pixels (`width * height * 4` bytes) to an
+/// unretained `CAMetalLayer *` pointer using `ctx`'s isolated presentation cache.
+/// Returns `false` on null/misaligned layer, invalid dimensions/length, closed
+/// context, or `nextDrawable == nil`.
+pub fn Context.present_to_layer(
+    ctx: Context,
+    layer_ptr: u64,
+    bgra_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if ctx.closed { return false }
+    present_to_layer_with(ctx.dev, ctx.state_box, layer_ptr, bgra_pixels, width, height, sync_interval)
+}
+
+/// Present tightly-packed `BGRA8` pixels (`width * height * 4` bytes) to an
+/// unretained `CAMetalLayer *` pointer using the default Metal 4 device.
+pub fn present_to_layer(
+    layer_ptr: u64,
+    bgra_pixels: [u8],
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if layer_ptr == 0u64 || (layer_ptr & 7u64) != 0u64 {
+        return false
+    }
+    if (try check_image_dimensions(width, height, 4u64, bgra_pixels.len())).is_err() {
+        return false
+    }
+    let dev = match (try gpu()) {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    let box_id = match (try global_state_box()) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    present_to_layer_with(dev, box_id, layer_ptr, bgra_pixels, width, height, sync_interval)
+}

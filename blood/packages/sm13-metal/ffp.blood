@@ -1,0 +1,430 @@
+/// Minimal fixed-function pipeline (FFP) fallback for D3D8/9 draws without a
+/// bound programmable vertex or pixel shader.
+///
+/// Supports row-major `WORLD * VIEW * PROJECTION` MVP transform, pre-transformed
+/// `XYZRHW` (`POSITIONT`) pass-through, optional per-vertex diffuse color, and
+/// optional stage-0 texture modulation on live Metal 4 across all supported color
+/// render-target formats, MRTs, and hardware instancing.
+namespace sm13_metal
+
+priv const SM13_FFP_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct FfpConstants {
+    float4 mvp_row0;
+    float4 mvp_row1;
+    float4 mvp_row2;
+    float4 mvp_row3;
+    float4 viewport;      // x, y, 2.0/w, 2.0/h
+    uint4  flags;         // x: is_rhw, y: is_pos4, z: has_color, w: has_tex0
+    float4 default_color; // fallback diffuse when vertex color absent
+};
+
+struct FfpOut {
+    float4 pos [[position]];
+    float4 color;
+    float2 uv;
+};
+
+static inline float4 ffp_transform(float4 p, constant FfpConstants& c) {
+    if (c.flags.x != 0u) {
+        float nx = (p.x - c.viewport.x) * c.viewport.z - 1.0;
+        float ny = 1.0 - (p.y - c.viewport.y) * c.viewport.w;
+        return float4(nx, ny, p.z, 1.0);
+    }
+    float4 v = (c.flags.y != 0u) ? p : float4(p.xyz, 1.0);
+    return v.x * c.mvp_row0 + v.y * c.mvp_row1 + v.z * c.mvp_row2 + v.w * c.mvp_row3;
+}
+
+struct InC0T0 {
+    float4 pos [[attribute(0)]];
+};
+struct InC1T0 {
+    float4 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+struct InC0T1 {
+    float4 pos [[attribute(0)]];
+    float2 uv  [[attribute(2)]];
+};
+struct InC1T1 {
+    float4 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+    float2 uv  [[attribute(2)]];
+};
+
+vertex FfpOut ffp_vs_c0_t0(InC0T0 in [[stage_in]], constant FfpConstants& c [[buffer(0)]]) {
+    FfpOut o;
+    o.pos = ffp_transform(in.pos, c);
+    o.color = c.default_color;
+    o.uv = float2(0.0, 0.0);
+    return o;
+}
+
+vertex FfpOut ffp_vs_c1_t0(InC1T0 in [[stage_in]], constant FfpConstants& c [[buffer(0)]]) {
+    FfpOut o;
+    o.pos = ffp_transform(in.pos, c);
+    o.color = in.col;
+    o.uv = float2(0.0, 0.0);
+    return o;
+}
+
+vertex FfpOut ffp_vs_c0_t1(InC0T1 in [[stage_in]], constant FfpConstants& c [[buffer(0)]]) {
+    FfpOut o;
+    o.pos = ffp_transform(in.pos, c);
+    o.color = c.default_color;
+    o.uv = in.uv;
+    return o;
+}
+
+vertex FfpOut ffp_vs_c1_t1(InC1T1 in [[stage_in]], constant FfpConstants& c [[buffer(0)]]) {
+    FfpOut o;
+    o.pos = ffp_transform(in.pos, c);
+    o.color = in.col;
+    o.uv = in.uv;
+    return o;
+}
+
+fragment float4 ffp_fs_t0(FfpOut in [[stage_in]]) {
+    return in.color;
+}
+
+fragment float4 ffp_fs_t1(
+    FfpOut in [[stage_in]],
+    texture2d<float> tex0 [[texture(0)]],
+    sampler smp0 [[sampler(0)]]) {
+    return in.color * tex0.sample(smp0, in.uv);
+}
+"""
+
+/// Cached compiled FFP `MTLLibrary` (per `RuntimeState`).
+@derive(Copy, Eq)
+priv struct FfpState {
+    library: port_metal4.Library
+}
+
+priv fn ffp_state_new() -> FfpState {
+    FfpState { library: port_metal4.Library.null() }
+}
+
+priv fn ffp_state_clear(mut f: FfpState) needs { port_metal4.Metal4Ffi } {
+    if !f.library.is_null() {
+        port_metal4.release(f.library.handle())
+        f.library = port_metal4.Library.null()
+    }
+}
+
+/// Parameters for a fixed-function fallback draw. Intentionally non-`Copy`.
+pub struct FfpDraw {
+    /// Row-major 4x4 `WORLD * VIEW * PROJECTION` matrix (16 floats).
+    pub mvp: Vec<f32>
+    /// True when input position is pre-transformed `XYZRHW` (`POSITIONT`).
+    pub is_rhw: bool = false
+    /// True when input position has 4 components (`XYZW`).
+    pub is_pos4: bool = false
+    /// True when attribute register `1` supplies diffuse vertex color.
+    pub has_color: bool = false
+    /// True when attribute register `2` supplies UV0 and `texture0` is sampled.
+    pub has_tex0: bool = false
+    /// Fallback RGBA diffuse color used when `has_color == false`.
+    pub default_color: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    /// Optional stage-0 texture (required when `has_tex0 == true`).
+    pub texture0: Option<Texture> = .None
+    /// Geometry with canonical attribute registers: `0`=pos, `1`=color, `2`=uv0.
+    pub geometry: Geometry
+    pub raster: Raster
+    pub ext: DrawExt
+}
+
+priv fn pack_ffp_constants(d: FfpDraw) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(112)
+    let identity: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    for i in 0u64..16u64 {
+        let v = if d.mvp.len() == 16u64 { d.mvp[i] } else { identity[i] }
+        port_bytes.append_u32_le(mut b, std.f32.to_bits(v))
+    }
+    let vp_x = d.raster.viewport[0].to_f32()
+    let vp_y = d.raster.viewport[1].to_f32()
+    let vp_w = std.num.max(d.raster.viewport[2], 1u32).to_f32()
+    let vp_h = std.num.max(d.raster.viewport[3], 1u32).to_f32()
+    port_bytes.append_u32_le(mut b, std.f32.to_bits(vp_x))
+    port_bytes.append_u32_le(mut b, std.f32.to_bits(vp_y))
+    port_bytes.append_u32_le(mut b, std.f32.to_bits(2.0f32 / vp_w))
+    port_bytes.append_u32_le(mut b, std.f32.to_bits(2.0f32 / vp_h))
+    port_bytes.append_u32_le(mut b, if d.is_rhw { 1u32 } else { 0u32 })
+    port_bytes.append_u32_le(mut b, if d.is_pos4 { 1u32 } else { 0u32 })
+    port_bytes.append_u32_le(mut b, if d.has_color { 1u32 } else { 0u32 })
+    port_bytes.append_u32_le(mut b, if d.has_tex0 { 1u32 } else { 0u32 })
+    for i in 0u64..4u64 {
+        port_bytes.append_u32_le(mut b, std.f32.to_bits(d.default_color[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ffp_vs_entry(has_color: bool, has_tex0: bool) -> str {
+    if has_color && has_tex0 {
+        "ffp_vs_c1_t1"
+    } else if has_color {
+        "ffp_vs_c1_t0"
+    } else if has_tex0 {
+        "ffp_vs_c0_t1"
+    } else {
+        "ffp_vs_c0_t0"
+    }
+}
+
+priv fn validate_ffp_geometry(
+    d: FfpDraw,
+) -> Vec<pso_manifest.Sm13VertexFetch> fails { Sm13Error } {
+    let g = d.geometry
+    let inst = d.ext.instance
+    if g.vertex_count == 0u32 {
+        fail .InvalidArgument { message: "empty vertex window" }
+    }
+    if inst.count == 0u32 {
+        fail .InvalidArgument { message: "instance count must be non-zero" }
+    }
+    let n: u64 = match g.indices {
+        .Some(ix) => {
+            if ix.len() > std.u32.MAX.to_u64() {
+                fail .InvalidArgument { message: "index count exceeds u32::MAX" }
+            }
+            for i in 0u64..ix.len() {
+                if ix[i] >= g.vertex_count {
+                    fail .InvalidArgument { message: "index exceeds uploaded vertex window" }
+                }
+            }
+            ix.len()
+        }
+        .None => g.vertex_count.to_u64()
+    }
+    if n < 3u64 || (!g.strip && (n % 3u64) != 0u64) {
+        fail .InvalidArgument { message: "incomplete triangle draw" }
+    }
+    let slot_idx: [Option<u64>; 16] = [.None; 16]
+    for i in 0u64..g.streams.len() {
+        let s = g.streams[i]
+        if s.slot >= 16u16 { fail .InvalidArgument { message: "stream index exceeds 15" } }
+        let si = s.slot.to_u64()
+        if slot_idx[si].is_some() || s.stride < 4u32 || s.stride > 2048u32 || (s.stride % 4u32) != 0u32 {
+            fail .InvalidArgument { message: "duplicate stream or invalid DWORD stride" }
+        }
+        slot_idx[si] = .Some(i)
+    }
+    let required: Vec<u16> = [0u16]
+    if d.has_color { required.push(1u16) }
+    if d.has_tex0 { required.push(2u16) }
+    let fetch: Vec<pso_manifest.Sm13VertexFetch> = Vec.with_capacity(required.len())
+    let last_vertex = (g.vertex_count - 1u32).to_u64()
+    for ri in 0u64..required.len() {
+        let want = required[ri]
+        let found: Option<Attribute> = .None
+        for ai in 0u64..g.attributes.len() {
+            if g.attributes[ai].register == want {
+                found = .Some(g.attributes[ai])
+                break
+            }
+        }
+        let .Some(a) = found else {
+            fail .InvalidArgument { message: "missing FFP attribute v$want" }
+        }
+        if a.stream >= 16u16 { fail .InvalidArgument { message: "unbound FFP stream" } }
+        let ss = a.stream.to_u64()
+        let .Some(si) = slot_idx[ss] else {
+            fail .InvalidArgument { message: "unbound FFP stream" }
+        }
+        let stream = g.streams[si]
+        let width = a.size()?
+        let end = a.offset.to_u64() + width.to_u64()
+        let last_elem = if inst.per_instance[ss] {
+            let rate = std.num.max(inst.step_rate[ss], 1u32).to_u64()
+            (inst.count - 1u32).to_u64() / rate
+        } else {
+            last_vertex
+        }
+        let span = try { port_bytes.checked_mul_u64(last_elem, stream.stride.to_u64())? } catch {
+            _ => fail .InvalidArgument { message: "FFP attribute out of range" }
+        }
+        let max_byte = try { port_bytes.checked_add_u64(span, end)? } catch {
+            _ => fail .InvalidArgument { message: "FFP attribute out of range" }
+        }
+        if (a.offset % 4u32) != 0u32 || end > stream.stride.to_u64() || max_byte > stream.bytes.len() {
+            fail .InvalidArgument { message: "FFP attribute out of range or unaligned" }
+        }
+        fetch.push(pso_manifest.Sm13VertexFetch {
+            register: want
+            stream: a.stream
+            offset: a.offset
+            format: a.format
+            stride: stream.stride
+        })
+    }
+    fetch
+}
+
+priv fn ensure_ffp_library(
+    dev: port_metal4.Device,
+    state_box: u64,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else {
+        fail .Unavailable { message: "sm13_metal runtime state is closed" }
+    }
+    let cached: Option<port_metal4.Library> = Shared.with_mutex(cell) { mut rt =>
+        if !rt.ffp.library.is_null() { .Some(rt.ffp.library.retain()) } else { .None }
+    }
+    if cached is .Some(lib) {
+        Shared.release_mutex(move cell)
+        return lib
+    }
+    let comp = match (try port_metal4.Compiler.new(dev)) {
+        .Ok(c) => c
+        .Err(e) => {
+            Shared.release_mutex(move cell)
+            fail .Metal { message: "SM1-3 FFP Metal compiler: ${err_from_metal(e).message()}" }
+        }
+    }
+    let compiled = match (try comp.library_from_source(
+        "sm13-ffp",
+        SM13_FFP_MSL,
+        port_metal4.LANG_VERSION_DEFAULT,
+        port_metal4.MATH_MODE_SAFE,
+        false,
+    )) {
+        .Ok(l) => {
+            port_metal4.release(comp.handle())
+            l
+        }
+        .Err(e) => {
+            port_metal4.release(comp.handle())
+            Shared.release_mutex(move cell)
+            fail .Metal { message: "SM1-3 FFP MSL compilation: ${err_from_metal(e).message()}" }
+        }
+    }
+    let out = Shared.with_mutex(cell) { mut rt =>
+        if rt.ffp.library.is_null() {
+            rt.ffp.library = compiled.retain()
+        }
+        compiled
+    }
+    Shared.release_mutex(move cell)
+    out
+}
+
+priv fn draw_ffp_with(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    state_box: u64,
+    d: FfpDraw,
+    initial_pixels: [Vec<u8>],
+) -> Vec<Vec<u8>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    if d.ext.targets.is_empty() || d.ext.targets.len() > 4u64 || initial_pixels.len() != d.ext.targets.len() {
+        fail .InvalidArgument { message: "FFP draw requires 1..=4 render targets matching pixel buffers" }
+    }
+    let w0 = d.ext.targets[0].width
+    let h0 = d.ext.targets[0].height
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(d.ext.targets.len())
+    for i in 0u64..d.ext.targets.len() {
+        let t = d.ext.targets[i]
+        if t.width != w0 || t.height != h0 {
+            fail .InvalidArgument { message: "all MRT targets must share dimensions" }
+        }
+        let bpp = d3d_target_bpp(t.format)?
+        check_image_dimensions(t.width, t.height, bpp, initial_pixels[i].len())?
+        let mtl_fmt = d3d_target_pixel_format(t.format)?
+        if t.format == D3DFMT_A32B32G32R32F && d.raster.blend.is_some() && !dev.float32_blend {
+            fail .Unsupported { message: "float32 blending unsupported on this device" }
+        }
+        let eff_mask = if d3d_target_has_alpha(t.format) { t.write_mask } else { t.write_mask & 7u8 }
+        colors.push(apply_blend_state_raw(mtl_fmt, eff_mask, d.raster.blend)?)
+    }
+    let regions = d.raster.regions(w0, h0)?
+    let fetch = validate_ffp_geometry(d)?
+    let use_tex = d.has_tex0 && d.texture0.is_some()
+    if d.has_tex0 && !use_tex {
+        fail .InvalidArgument { message: "FFP draw has_tex0 set without texture0" }
+    }
+    if d.texture0 is .Some(t0) {
+        let fmt0 = d3d_texture_format(0u16, t0.format, t0.sampler.srgb)?
+        check_mip_chain(0u16, t0.width, t0.height, fmt0.bpp, t0.levels)?
+        let _ = t0.sampler.to_metal_desc()?
+    }
+
+    let lib = ensure_ffp_library(dev.dev, state_box)?
+    defer port_metal4.release(lib.handle())
+    let vs_entry = ffp_vs_entry(d.has_color, use_tex)
+    let fs_entry = if use_tex { "ffp_fs_t1" } else { "ffp_fs_t0" }
+    let parts = build_vertex_descriptors_v2(fetch.view_of(), d.ext.instance)?
+    let kh = shader_types.KeyHasher.new("port-factory/sm13-ffp-render/v1")
+    kh.u32(if d.has_color { 1 } else { 0 })
+    kh.u32(if use_tex { 1 } else { 0 })
+    hash_ext_pipeline_state(mut kh, fetch.view_of(), d.ext, d.raster.blend)
+    let opts = port_metal4.RenderPipelineOpts.defaults()
+    let (pso, _) = try {
+        cache.probe_or_compile_render_v2(
+            .Some(kh.finish()), lib, vs_entry, lib, fs_entry,
+            parts.attrs.view_of(), parts.layouts.view_of(), colors.view_of(), opts, "SM1-3-ffp",
+        )?
+    } catch {
+        e => fail .Metal { message: "SM1-3 FFP pipeline: ${err_from_core(e).message()}" }
+    }
+    defer port_metal4.release(pso.handle())
+
+    let const_bytes = pack_ffp_constants(d)
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else {
+        fail .Unavailable { message: "sm13_metal runtime state is closed" }
+    }
+    defer Shared.release_mutex(move cell)
+    let res: Result<Vec<Vec<u8>>, Sm13Error> = Shared.with_mutex(cell) { mut rt =>
+        try {
+            let tables = ensure_tables(mut rt.pool, dev.dev)?
+            rt.pool.ring.reset_sync()
+            let refs = TransientDrawRefs { textures: [], samplers: [] }
+            let inner: Result<Vec<Vec<u8>>, Sm13Error> = try {
+                let c_addr = upload_buffer(mut rt.pool, dev, const_bytes.view_of())?
+                tables.vertex.set_address(c_addr, native_sm13.CONSTANT_BUFFER.to_u32())
+                let used = collect_used_streams(fetch.view_of())
+                let base = native_sm13.FIRST_VERTEX_BUFFER.to_u32()
+                for i in 0u64..d.geometry.streams.len() {
+                    let s = d.geometry.streams[i]
+                    if s.slot < 16u16 && used[s.slot.to_u64()] {
+                        let addr = upload_buffer(mut rt.pool, dev, s.bytes.view_of())?
+                        tables.vertex.set_address(addr, base + s.slot.to_u32())
+                    }
+                }
+                if use_tex {
+                    if d.texture0 is .Some(t0) {
+                        let tid = acquire_sample_texture(mut rt.pool, dev, t0, mut refs)?
+                        let sid = acquire_sampler(mut rt.pool, dev.dev, t0.sampler, mut refs)?
+                        tables.pixel.set_texture(tid, 0u32)
+                        tables.pixel.set_sampler(sid, 0u32)
+                    }
+                }
+                let idx_binding: Option<IndexBinding> = match d.geometry.indices {
+                    .Some(ix) => {
+                        let raw = pack_u32_le(ix.view_of())
+                        let addr = upload_buffer(mut rt.pool, dev, raw.view_of())?
+                        .Some(IndexBinding { gpu_addr: addr, count: ix.len().to_u32(), byte_len: raw.len() })
+                    }
+                    .None => .None
+                }
+                run_mrt_sync_pass(
+                    dev, pso, tables.vertex, tables.pixel,
+                    regions, d.geometry.strip, d.geometry.vertex_count,
+                    idx_binding, d.ext.instance.count, d.ext.targets.view_of(), initial_pixels, "SM1-3-ffp",
+                )?
+            }
+            release_transient_refs(mut rt.pool, dev, mut refs)
+            inner?
+        }
+    }
+    res?
+}

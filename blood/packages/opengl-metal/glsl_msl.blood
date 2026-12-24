@@ -1,0 +1,2553 @@
+/// Clean-room MIT/Apache-2.0 core GLSL (120/130/140/150/300 es/330/410/430 core)
+/// to Metal Shading Language 4.0 translator for `opengl_metal`.
+///
+/// Produces both MSL 4.0 source (compiled via `port_metal4.Library.from_source`
+/// or `xcrun metal -std=metal4.0`) and exact `shader_types.OpenGlStageMetadata`
+/// matching `opengl_metal`'s vertex buffer (`30`), runtime-array sizes buffer
+/// (`29`), uniform/block buffer slots (`0..28`), and texture/sampler slots (`0..7`).
+///
+/// Derived strictly from public Khronos GLSL and Apple Metal Shading Language
+/// specifications. Genuinely unsupported constructs fail honestly with
+/// `OpenGlError.Unsupported` or `OpenGlError.InvalidInput` (never silent wrong MSL).
+namespace opengl_metal
+
+/// Canonical MSL entry-point name generated for GLSL vertex shaders.
+pub const GLSL_VS_ENTRY: str = "gl_vs_main"
+/// Canonical MSL entry-point name generated for GLSL fragment shaders.
+pub const GLSL_FS_ENTRY: str = "gl_fs_main"
+/// Canonical MSL entry-point name generated for GLSL compute shaders.
+pub const GLSL_CS_ENTRY: str = "gl_cs_main"
+
+/// Result of translating one GLSL stage into MSL 4.0 source plus metadata.
+pub struct GlslTranslation {
+    pub msl: str
+    pub entry_point: str
+    pub metadata: shader_types.OpenGlStageMetadata
+    pub local_size: Option<[u32; 3]>
+    pub cube_samplers: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Type & keyword helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_msl_reserved(name: str) -> bool {
+    name == "half" || name == "half2" || name == "half3" || name == "half4"
+        || name == "device" || name == "constant" || name == "thread" || name == "threadgroup"
+        || name == "kernel" || name == "vertex" || name == "fragment" || name == "pixel"
+        || name == "texture" || name == "sampler" || name == "short" || name == "long"
+        || name == "char" || name == "unsigned" || name == "signed" || name == "metal"
+        || name == "matrix" || name == "ray" || name == "mesh" || name == "object"
+        || name == "stage_in" || name == "buffer" || name == "class" || name == "namespace"
+        || name == "template" || name == "operator" || name == "using" || name == "private"
+        || name == "public" || name == "protected" || name == "inline" || name == "static"
+        || name == "virtual" || name == "new" || name == "delete" || name == "this"
+        || name == "auto" || name == "register" || name == "extern" || name == "union"
+        || name == "enum" || name == "typedef" || name == "sizeof" || name == "goto"
+        || name == "uchar" || name == "ushort" || name == "ulong" || name == "size_t"
+        || name == "ptrdiff_t" || name == "nullptr" || name == "friend" || name == "mutable"
+        || name == "try" || name == "catch" || name == "throw" || name == "final"
+}
+
+priv fn msl_ident(name: str) -> str {
+    if is_msl_reserved(name) {
+        "_u_$name"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn glsl_to_msl_type(ty: str) -> str {
+    if ty == "void" { return "void" }
+    if ty == "bool" { return "bool" }
+    if ty == "int" { return "int" }
+    if ty == "uint" { return "uint" }
+    if ty == "float" { return "float" }
+    if ty == "vec2" { return "float2" }
+    if ty == "vec3" { return "float3" }
+    if ty == "vec4" { return "float4" }
+    if ty == "ivec2" { return "int2" }
+    if ty == "ivec3" { return "int3" }
+    if ty == "ivec4" { return "int4" }
+    if ty == "uvec2" { return "uint2" }
+    if ty == "uvec3" { return "uint3" }
+    if ty == "uvec4" { return "uint4" }
+    if ty == "bvec2" { return "bool2" }
+    if ty == "bvec3" { return "bool3" }
+    if ty == "bvec4" { return "bool4" }
+    if ty == "mat2" || ty == "mat2x2" { return "float2x2" }
+    if ty == "mat3" || ty == "mat3x3" { return "float3x3" }
+    if ty == "mat4" || ty == "mat4x4" { return "float4x4" }
+    if ty == "sampler2D" { return "texture2d<float>" }
+    if ty == "samplerCube" { return "texturecube<float>" }
+    msl_ident(ty)
+}
+
+priv fn is_sampler_type(ty: str) -> bool {
+    ty == "sampler2D" || ty == "samplerCube"
+}
+
+priv fn is_mat_type(ty: str) -> bool {
+    ty == "mat2" || ty == "mat3" || ty == "mat4"
+        || ty == "mat2x2" || ty == "mat3x3" || ty == "mat4x4"
+}
+
+priv fn mat_dim(ty: str) -> u8 {
+    if ty == "mat2" || ty == "mat2x2" { return 2u8 }
+    if ty == "mat3" || ty == "mat3x3" { return 3u8 }
+    if ty == "mat4" || ty == "mat4x4" { return 4u8 }
+    0u8
+}
+
+priv fn vec_lanes(ty: str) -> u8 {
+    if ty == "float" || ty == "int" || ty == "uint" || ty == "bool" { return 1u8 }
+    if ty == "vec2" || ty == "ivec2" || ty == "uvec2" || ty == "bvec2" { return 2u8 }
+    if ty == "vec3" || ty == "ivec3" || ty == "uvec3" || ty == "bvec3" { return 3u8 }
+    if ty == "vec4" || ty == "ivec4" || ty == "uvec4" || ty == "bvec4" { return 4u8 }
+    0u8
+}
+
+priv fn vec_scalar_type(ty: str) -> str {
+    if ty == "float" || ty == "vec2" || ty == "vec3" || ty == "vec4" { return "float" }
+    if ty == "int" || ty == "ivec2" || ty == "ivec3" || ty == "ivec4" { return "int" }
+    if ty == "uint" || ty == "uvec2" || ty == "uvec3" || ty == "uvec4" { return "uint" }
+    if ty == "bool" || ty == "bvec2" || ty == "bvec3" || ty == "bvec4" { return "bool" }
+    if is_mat_type(ty) { return "float" }
+    ""
+}
+
+priv fn make_vec_type(scalar: str, lanes: u8) -> str {
+    if lanes <= 1u8 { return scalar.clone() }
+    if scalar == "float" {
+        if lanes == 2u8 { return "vec2" }
+        if lanes == 3u8 { return "vec3" }
+        return "vec4"
+    }
+    if scalar == "int" {
+        if lanes == 2u8 { return "ivec2" }
+        if lanes == 3u8 { return "ivec3" }
+        return "ivec4"
+    }
+    if scalar == "uint" {
+        if lanes == 2u8 { return "uvec2" }
+        if lanes == 3u8 { return "uvec3" }
+        return "uvec4"
+    }
+    if scalar == "bool" {
+        if lanes == 2u8 { return "bvec2" }
+        if lanes == 3u8 { return "bvec3" }
+        return "bvec4"
+    }
+    ""
+}
+
+priv fn glsl_float_vec_msl(lanes: u8) -> str {
+    match lanes {
+        1u8 => "float"
+        2u8 => "float2"
+        3u8 => "float3"
+        _ => "float4"
+    }
+}
+
+priv fn is_int_or_uint_vec(ty: str) -> bool {
+    let sc = vec_scalar_type(ty)
+    sc == "int" || sc == "uint"
+}
+
+priv fn map_uniform_meta_type(ty: str) -> Option<(shader_types.OpenGlUniformType, str)> {
+    if ty == "float" { return .Some((.Float, "float")) }
+    if ty == "vec2" { return .Some((.Vec2, "float2")) }
+    if ty == "vec3" { return .Some((.Vec3, "float3")) }
+    if ty == "vec4" { return .Some((.Vec4, "float4")) }
+    if ty == "int" { return .Some((.Int, "int")) }
+    if ty == "bool" { return .Some((.Int, "int")) }
+    if ty == "uint" { return .Some((.Uint, "uint")) }
+    if ty == "mat4" || ty == "mat4x4" { return .Some((.Mat4, "float4x4")) }
+    if ty == "mat2" || ty == "mat2x2" { return .Some((.Vec4, "float2x2")) }
+    if ty == "mat3" || ty == "mat3x3" { return .Some((.Mat4, "float3x3")) }
+    if ty == "ivec2" { return .Some((.Vec2, "int2")) }
+    if ty == "ivec3" { return .Some((.Vec3, "int3")) }
+    if ty == "ivec4" { return .Some((.Vec4, "int4")) }
+    if ty == "uvec2" { return .Some((.Vec2, "uint2")) }
+    if ty == "uvec3" { return .Some((.Vec3, "uint3")) }
+    if ty == "uvec4" { return .Some((.Vec4, "uint4")) }
+    if ty == "bvec2" { return .Some((.Vec2, "int2")) }
+    if ty == "bvec3" { return .Some((.Vec3, "int3")) }
+    if ty == "bvec4" { return .Some((.Vec4, "int4")) }
+    .None
+}
+
+priv fn std430_type_size(ty: str, array_len: i32, structs: Vec<GlslStructDecl>) -> u32 {
+    let base: u32 = if ty == "float" || ty == "int" || ty == "uint" || ty == "bool" {
+        4u32
+    } else if ty == "vec2" || ty == "ivec2" || ty == "uvec2" || ty == "bvec2" {
+        8u32
+    } else if ty == "vec3" || ty == "ivec3" || ty == "uvec3" || ty == "bvec3"
+        || ty == "vec4" || ty == "ivec4" || ty == "uvec4" || ty == "bvec4"
+        || ty == "mat2" || ty == "mat2x2"
+    {
+        16u32
+    } else if ty == "mat3" || ty == "mat3x3" {
+        48u32
+    } else if ty == "mat4" || ty == "mat4x4" {
+        64u32
+    } else {
+        let sum: u32 = 0u32
+        for i in 0u64..structs.len() {
+            if structs[i].name == ty {
+                for fi in 0u64..structs[i].fields.len() {
+                    let f = structs[i].fields[fi]
+                    sum += std430_type_size(f.ty.name, f.ty.array_len, structs)
+                }
+                break
+            }
+        }
+        if sum == 0u32 { 16u32 } else { ((sum + 3u32) / 4u32) * 4u32 }
+    }
+    if array_len > 0 {
+        base * array_len.to_u32()
+    } else {
+        base
+    }
+}
+
+priv fn tok_op_str(op: TokKind) -> str {
+    match op {
+        .Plus => "+"
+        .Minus => "-"
+        .Star => "*"
+        .Slash => "/"
+        .Percent => "%"
+        .Amp => "&"
+        .Pipe => "|"
+        .Caret => "^"
+        .Tilde => "~"
+        .Bang => "!"
+        .Eq => "="
+        .Lt => "<"
+        .Gt => ">"
+        .PlusPlus => "++"
+        .MinusMinus => "--"
+        .EqEq => "=="
+        .BangEq => "!="
+        .LtEq => "<="
+        .GtEq => ">="
+        .AmpAmp => "&&"
+        .PipePipe => "||"
+        .Shl => "<<"
+        .Shr => ">>"
+        .PlusEq => "+="
+        .MinusEq => "-="
+        .StarEq => "*="
+        .SlashEq => "/="
+        .PercentEq => "%="
+        .AmpEq => "&="
+        .PipeEq => "|="
+        .CaretEq => "^="
+        .ShlEq => "<<="
+        .ShrEq => ">>="
+        .Comma => ","
+        _ => ""
+    }
+}
+
+priv fn is_unsupported_builtin_ident(name: str) -> bool {
+    name == "gl_FragDepth" || name == "gl_ClipDistance" || name == "gl_CullDistance"
+        || name == "gl_TessCoord" || name == "gl_TessLevelOuter" || name == "gl_TessLevelInner"
+        || name == "gl_InvocationID" || name == "gl_PrimitiveID" || name == "gl_PrimitiveIDIn"
+        || name == "gl_Layer" || name == "gl_ViewportIndex" || name == "gl_SampleMask"
+        || name == "gl_SampleMaskIn" || name == "gl_SampleID" || name == "gl_SamplePosition"
+        || name == "gl_in" || name == "gl_out" || name == "gl_PatchVerticesIn"
+        || name == "gl_FragData" || name == "gl_Vertex" || name == "gl_Normal"
+        || name == "gl_Color" || name == "gl_MultiTexCoord0" || name == "gl_ModelViewProjectionMatrix"
+}
+
+priv fn is_unsupported_builtin_call(name: str) -> bool {
+    name == "EmitVertex" || name == "EndPrimitive" || name == "EmitStreamVertex" || name == "EndStreamPrimitive"
+        || name == "imageLoad" || name == "imageStore" || name == "imageSize" || name == "imageAtomicAdd"
+        || name == "atomicAdd" || name == "atomicMin" || name == "atomicMax" || name == "atomicAnd"
+        || name == "atomicOr" || name == "atomicXor" || name == "atomicExchange" || name == "atomicCompSwap"
+        || name == "atomicCounter" || name == "atomicCounterIncrement" || name == "atomicCounterDecrement"
+        || name == "interpolateAtCentroid" || name == "interpolateAtSample" || name == "interpolateAtOffset"
+        || name == "textureGather" || name == "textureGatherOffset" || name == "textureQueryLod"
+        || name == "textureProj" || name == "textureProjLod" || name == "textureOffset"
+        || name == "dFdxCoarse" || name == "dFdyCoarse" || name == "dFdxFine" || name == "dFdyFine"
+}
+
+// ---------------------------------------------------------------------------
+// Usage scan & resolved interface tables
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+priv struct UsageFlags {
+    uses_frag_coord: bool = false
+    uses_frag_color: bool = false
+    uses_front_facing: bool = false
+    uses_vertex_id: bool = false
+    uses_instance_id: bool = false
+    uses_point_size: bool = false
+    uses_point_coord: bool = false
+    uses_global_id: bool = false
+    uses_local_id: bool = false
+    uses_workgroup_id: bool = false
+    uses_local_index: bool = false
+    uses_num_workgroups: bool = false
+    uses_workgroup_size: bool = false
+    uses_mod: bool = false
+    uses_mat_conv: bool = false
+    uses_inv2: bool = false
+    uses_inv3: bool = false
+    uses_inv4: bool = false
+    uses_sizes: bool = false
+}
+
+priv struct ResolvedVar {
+    name: str
+    msl_name: str
+    glsl_ty: str
+    msl_ty: str
+    location: u32
+    explicit: bool
+    lanes: u8
+    interp: GlslInterp
+}
+
+priv struct ResolvedUniform {
+    name: str
+    msl_name: str
+    glsl_ty: str
+    /// Backing MSL buffer type (e.g. `int` for `bool` uniform).
+    buf_msl_ty: str
+    /// Effective MSL value type inside shader (e.g. `bool` for `bool` uniform).
+    val_msl_ty: str
+    meta_ty: shader_types.OpenGlUniformType
+    slot: u8
+    is_sampler: bool
+    is_cube: bool
+    unit: u32
+    location: Option<u32>
+}
+
+priv struct ResolvedBlock {
+    is_buffer: bool
+    readonly: bool
+    writable: bool
+    block_name: str
+    struct_msl_name: str
+    instance_name: str
+    param_name: str
+    binding: u32
+    slot: u8
+    min_bytes: u32
+    /// True if block has a single trailing unsized array field (emitted as `device T *`).
+    single_unsized: bool
+    unsized_field: str
+    unsized_elem_ty: str
+    size_index: Option<u32>
+    fields: Vec<GlslField>
+}
+
+priv struct ResolvedMutableGlobal {
+    name: str
+    msl_name: str
+    glsl_ty: str
+    msl_ty: str
+    array_len: i32
+    init: i32
+}
+
+priv struct ResolvedShared {
+    name: str
+    msl_name: str
+    glsl_ty: str
+    msl_ty: str
+    array_len: i32
+}
+
+priv struct EmitCtx {
+    unit: GlslUnit
+    stage: shader_types.ShaderStage
+    flags: UsageFlags
+    has_helpers: bool
+    inputs: Vec<ResolvedVar>
+    outputs: Vec<ResolvedVar>
+    uniforms: Vec<ResolvedUniform>
+    blocks: Vec<ResolvedBlock>
+    mut_globals: Vec<ResolvedMutableGlobal>
+    shareds: Vec<ResolvedShared>
+    const_globals: Set<str>
+    /// Map of every global-level symbol name to its GLSL type (for type inference).
+    global_types: Map<str, str>
+    /// Map of user function name -> return GLSL type.
+    func_ret_types: Map<str, str>
+    /// Map of unnamed block field name -> `(block_index, field_glsl_type)`.
+    unnamed_block_fields: Map<str, (u64, str)>
+    /// Map of `(struct_name + "." + field_name)` -> GLSL type.
+    struct_field_types: Map<str, str>
+    /// Set of helper function names that are user-defined.
+    user_funcs: Set<str>
+    /// Active lexical scopes (name -> GLSL type) while emitting a function body.
+    scopes: Vec<Map<str, str>>
+    /// Active lexical scopes of `array_len` (for `.length()`).
+    arr_lens: Map<str, i32>
+    /// Set of global symbols stored inside `struct _GlEnv` (when `has_helpers`).
+    env_names: Set<str>
+    /// Set of sampler names currently in scope (as parameters/uniforms).
+    sampler_names: Set<str>
+    /// True while emitting the body of `main`.
+    in_main: bool
+    /// True while emitting inside a helper function (access `_g` instead of locals).
+    in_helper: bool
+    out: std.bytes.Bytes
+    indent: u32
+}
+
+priv fn EmitCtx.push_indent(mut c: EmitCtx) {
+    for _ in 0u32..c.indent {
+        c.out.push_str("    ")
+    }
+}
+
+priv fn EmitCtx.push_scope(mut c: EmitCtx) {
+    c.scopes.push(Map.new())
+}
+
+priv fn EmitCtx.pop_scope(mut c: EmitCtx) {
+    let _ = (try c.scopes.pop()).is_ok()
+}
+
+priv fn EmitCtx.define_local(mut c: EmitCtx, name: str, glsl_ty: str) {
+    if c.scopes.is_empty() { return }
+    let idx = c.scopes.len() - 1u64
+    c.scopes[idx].insert(name.clone(), glsl_ty.clone())
+}
+
+priv fn EmitCtx.lookup_local(c: EmitCtx, name: str) -> Option<str> {
+    let i = c.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.scopes[i].lookup(name) is .Some(t) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn alloc_free_loc(mut used: Set<u32>, hint: Option<u32>, line: u32, name: str) -> (u32, bool) fails { OpenGlError } {
+    if hint is .Some(loc) {
+        if loc >= shader_types.OPENGL_MAX_ATTRIBUTES {
+            fail .InvalidInput { message: "GLSL line $line: location $loc for '$name' exceeds limit" }
+        }
+        if !used.insert(loc) {
+            fail .InvalidInput { message: "GLSL line $line: duplicate location $loc for '$name'" }
+        }
+        return (loc, true)
+    }
+    let cand: u32 = 0u32
+    while used.contains(cand) {
+        cand += 1u32
+    }
+    if cand >= shader_types.OPENGL_MAX_ATTRIBUTES {
+        fail .InvalidInput { message: "GLSL line $line: too many interface variables at '$name'" }
+    }
+    let _ = used.insert(cand)
+    (cand, false)
+}
+
+priv fn scan_ident_usage(mut f: UsageFlags, name: str, line: u32, stage: shader_types.ShaderStage) fails { OpenGlError } {
+    if is_unsupported_builtin_ident(name) {
+        fail .Unsupported { message: "GLSL line $line: built-in '$name' is not supported" }
+    }
+    if name == "gl_FragCoord" { f.uses_frag_coord = true }
+    else if name == "gl_FragColor" { f.uses_frag_color = true }
+    else if name == "gl_FrontFacing" { f.uses_front_facing = true }
+    else if name == "gl_VertexID" { f.uses_vertex_id = true }
+    else if name == "gl_InstanceID" { f.uses_instance_id = true }
+    else if name == "gl_PointSize" { f.uses_point_size = true }
+    else if name == "gl_PointCoord" { f.uses_point_coord = true }
+    else if name == "gl_GlobalInvocationID" { f.uses_global_id = true }
+    else if name == "gl_LocalInvocationID" { f.uses_local_id = true }
+    else if name == "gl_WorkGroupID" { f.uses_workgroup_id = true }
+    else if name == "gl_LocalInvocationIndex" { f.uses_local_index = true }
+    else if name == "gl_NumWorkGroups" { f.uses_num_workgroups = true }
+    else if name == "gl_WorkGroupSize" { f.uses_workgroup_size = true }
+    if stage != .Fragment && (name == "gl_FragCoord" || name == "gl_FragColor" || name == "gl_FrontFacing") {
+        fail .InvalidInput { message: "GLSL line $line: '$name' is only valid in fragment shaders" }
+    }
+    if stage != .Vertex && (name == "gl_Position" || name == "gl_VertexID" || name == "gl_InstanceID") {
+        fail .InvalidInput { message: "GLSL line $line: '$name' is only valid in vertex shaders" }
+    }
+    if stage != .Compute && (name == "gl_GlobalInvocationID" || name == "gl_LocalInvocationID" || name == "gl_WorkGroupID" || name == "gl_LocalInvocationIndex") {
+        fail .InvalidInput { message: "GLSL line $line: '$name' is only valid in compute shaders" }
+    }
+}
+
+priv fn scan_usage(unit: GlslUnit, stage: shader_types.ShaderStage) -> UsageFlags fails { OpenGlError } {
+    let f = UsageFlags {}
+    for i in 0u64..unit.exprs.len() {
+        let ln = unit.expr_lines[i]
+        match unit.exprs[i] {
+            .Ident(nm) => scan_ident_usage(mut f, nm, ln, stage)?
+            .Call { callee, args } => {
+                if is_unsupported_builtin_call(callee) {
+                    fail .Unsupported { message: "GLSL line $ln: built-in function '$callee' is not supported" }
+                }
+                if callee == "mod" { f.uses_mod = true }
+                if (callee == "mat2" || callee == "mat3" || callee == "mat4"
+                    || callee == "mat2x2" || callee == "mat3x3" || callee == "mat4x4") && args.len() == 1u64
+                {
+                    f.uses_mat_conv = true
+                }
+                if callee == "inverse" {
+                    f.uses_inv2 = true
+                    f.uses_inv3 = true
+                    f.uses_inv4 = true
+                }
+                if callee == "ftransform" {
+                    fail .Unsupported { message: "GLSL line $ln: legacy ftransform() is not supported" }
+                }
+            }
+            .MethodCall { method, .. } => {
+                if method == "length" {
+                    f.uses_sizes = true
+                } else {
+                    fail .Unsupported { message: "GLSL line $ln: unsupported method call '.$method()'" }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0u64..unit.stmts.len() {
+        let ln = unit.stmt_lines[i]
+        if unit.stmts[i] is .Discard && stage != .Fragment {
+            fail .InvalidInput { message: "GLSL line $ln: 'discard' is only valid in fragment shaders" }
+        }
+    }
+    f
+}
+
+// ---------------------------------------------------------------------------
+// Type inference
+// ---------------------------------------------------------------------------
+
+priv fn promote_num_type(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a == b { return a.clone() }
+    let ma = mat_dim(a)
+    let mb = mat_dim(b)
+    if ma > 0u8 && mb == 0u8 {
+        if vec_lanes(b) > 1u8 { return make_vec_type("float", ma) }
+        return a.clone()
+    }
+    if mb > 0u8 && ma == 0u8 {
+        if vec_lanes(a) > 1u8 { return make_vec_type("float", mb) }
+        return b.clone()
+    }
+    let la = vec_lanes(a)
+    let lb = vec_lanes(b)
+    if la > 1u8 && lb == 1u8 { return a.clone() }
+    if lb > 1u8 && la == 1u8 { return b.clone() }
+    if a == "float" || b == "float" { return "float" }
+    if a == "uint" || b == "uint" { return "uint" }
+    a.clone()
+}
+
+priv fn EmitCtx.infer_type(c: EmitCtx, eid: u32) -> str {
+    match c.unit.exprs[eid.to_u64()] {
+        .IntLit(s) => {
+            if s.ends_with("u") || s.ends_with("U") { "uint" } else { "int" }
+        }
+        .FloatLit(_) => "float"
+        .BoolLit(_) => "bool"
+        .Paren(inner) => c.infer_type(inner)
+        .Ident(nm) => {
+            if c.lookup_local(nm) is .Some(lt) { return lt }
+            if nm == "gl_Position" || nm == "gl_FragCoord" || nm == "gl_FragColor" { return "vec4" }
+            if nm == "gl_PointCoord" { return "vec2" }
+            if nm == "gl_PointSize" { return "float" }
+            if nm == "gl_FrontFacing" { return "bool" }
+            if nm == "gl_VertexID" || nm == "gl_InstanceID" { return "int" }
+            if nm == "gl_GlobalInvocationID" || nm == "gl_LocalInvocationID"
+                || nm == "gl_WorkGroupID" || nm == "gl_NumWorkGroups" || nm == "gl_WorkGroupSize"
+            {
+                return "uvec3"
+            }
+            if nm == "gl_LocalInvocationIndex" { return "uint" }
+            if c.global_types.lookup(nm) is .Some(gt) { return gt }
+            if c.unnamed_block_fields.lookup(nm) is .Some((_, ft)) { return ft }
+            ""
+        }
+        .Unary { op, operand, .. } => {
+            if op == .Bang { return "bool" }
+            c.infer_type(operand)
+        }
+        .Assign { lhs, .. } => c.infer_type(lhs)
+        .Ternary { then_e, else_e, .. } => {
+            let t = c.infer_type(then_e)
+            if !t.is_empty() { t } else { c.infer_type(else_e) }
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .EqEq | .BangEq | .Lt | .Gt | .LtEq | .GtEq | .AmpAmp | .PipePipe | .CaretCaret => "bool"
+                .Comma => c.infer_type(rhs)
+                _ => promote_num_type(c.infer_type(lhs), c.infer_type(rhs))
+            }
+        }
+        .Index { base, .. } => {
+            let bt = c.infer_type(base)
+            let md = mat_dim(bt)
+            if md > 0u8 { return make_vec_type("float", md) }
+            if bt.ends_with("[]") {
+                return slice_ascii(bt, 0u64, bt.len() - 2u64)
+            }
+            let sc = vec_scalar_type(bt)
+            if !sc.is_empty() && vec_lanes(bt) > 1u8 { return sc }
+            bt
+        }
+        .Field { base, name } => {
+            let bt = c.infer_type(base)
+            if !bt.is_empty() {
+                let key = "$bt.$name"
+                if c.struct_field_types.lookup(key) is .Some(ft) {
+                    return ft
+                }
+                let sc = vec_scalar_type(bt)
+                if !sc.is_empty() && name.len() >= 1u64 && name.len() <= 4u64 {
+                    return make_vec_type(sc, name.len().to_u8())
+                }
+            }
+            ""
+        }
+        .MethodCall { method, .. } => {
+            if method == "length" { "int" } else { "" }
+        }
+        .Call { callee, args } => {
+            if is_builtin_type_name(callee) || c.unit.struct_names.contains(callee) {
+                return callee.clone()
+            }
+            if c.func_ret_types.lookup(callee) is .Some(rt) {
+                return rt
+            }
+            if callee == "texture" || callee == "texture2D" || callee == "textureCube"
+                || callee == "textureLod" || callee == "texelFetch"
+            {
+                return "vec4"
+            }
+            if callee == "textureSize" { return "ivec2" }
+            if callee == "dot" || callee == "length" || callee == "distance" || callee == "determinant" {
+                return "float"
+            }
+            if callee == "cross" { return "vec3" }
+            if callee == "any" || callee == "all" { return "bool" }
+            if callee == "lessThan" || callee == "lessThanEqual" || callee == "greaterThan"
+                || callee == "greaterThanEqual" || callee == "equal" || callee == "notEqual" || callee == "not"
+            {
+                if !args.is_empty() {
+                    let l = vec_lanes(c.infer_type(args[0]))
+                    if l > 1u8 { return make_vec_type("bool", l) }
+                }
+                return "bool"
+            }
+            if callee == "floatBitsToInt" { return "int" }
+            if callee == "floatBitsToUint" { return "uint" }
+            if callee == "intBitsToFloat" || callee == "uintBitsToFloat" { return "float" }
+            if !args.is_empty() {
+                if callee == "step" && args.len() >= 2u64 { return c.infer_type(args[1]) }
+                if callee == "smoothstep" && args.len() >= 3u64 { return c.infer_type(args[2]) }
+                return c.infer_type(args[0])
+            }
+            ""
+        }
+        .ArrayCtor { elem_ty, .. } => "${elem_ty}[]"
+        .InitList { .. } => ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol resolution for codegen
+// ---------------------------------------------------------------------------
+
+priv fn EmitCtx.emit_ident(mut c: EmitCtx, name: str) {
+    if c.lookup_local(name).is_some() {
+        c.out.push_str(msl_ident(name))
+        return
+    }
+    if c.const_globals.contains(name) {
+        c.out.push_str(msl_ident(name))
+        return
+    }
+    if name == "gl_WorkGroupSize" {
+        let ls = c.unit.local_size
+        c.out.push_str("uint3(${ls[0]}u, ${ls[1]}u, ${ls[2]}u)")
+        return
+    }
+    if name == "gl_Position" {
+        if c.in_helper { c.out.push_str("(*_g.gl_Position)") } else { c.out.push_str("gl_Position") }
+        return
+    }
+    if name == "gl_FragColor" {
+        if c.in_helper { c.out.push_str("(*_g.gl_FragColor)") } else { c.out.push_str("gl_FragColor") }
+        return
+    }
+    if name == "gl_PointSize" {
+        if c.in_helper { c.out.push_str("(*_g.gl_PointSize)") } else { c.out.push_str("gl_PointSize") }
+        return
+    }
+    if name == "gl_FragCoord" {
+        if c.in_helper { c.out.push_str("(*_g._gl_fcoord)") } else { c.out.push_str("_gl_fcoord") }
+        return
+    }
+    if name == "gl_FrontFacing" {
+        if c.in_helper { c.out.push_str("(*_g._gl_ff)") } else { c.out.push_str("_gl_ff") }
+        return
+    }
+    if name == "gl_PointCoord" {
+        if c.in_helper { c.out.push_str("(*_g._gl_pc)") } else { c.out.push_str("_gl_pc") }
+        return
+    }
+    if name == "gl_VertexID" {
+        if c.in_helper { c.out.push_str("int(*_g._gl_vid)") } else { c.out.push_str("int(_gl_vid)") }
+        return
+    }
+    if name == "gl_InstanceID" {
+        if c.in_helper { c.out.push_str("int(*_g._gl_iid)") } else { c.out.push_str("int(_gl_iid)") }
+        return
+    }
+    if name == "gl_GlobalInvocationID" {
+        if c.in_helper { c.out.push_str("(*_g._gl_gid)") } else { c.out.push_str("_gl_gid") }
+        return
+    }
+    if name == "gl_LocalInvocationID" {
+        if c.in_helper { c.out.push_str("(*_g._gl_lid)") } else { c.out.push_str("_gl_lid") }
+        return
+    }
+    if name == "gl_WorkGroupID" {
+        if c.in_helper { c.out.push_str("(*_g._gl_wid)") } else { c.out.push_str("_gl_wid") }
+        return
+    }
+    if name == "gl_LocalInvocationIndex" {
+        if c.in_helper { c.out.push_str("(*_g._gl_lidx)") } else { c.out.push_str("_gl_lidx") }
+        return
+    }
+    if name == "gl_NumWorkGroups" {
+        if c.in_helper { c.out.push_str("(*_g._gl_nwg)") } else { c.out.push_str("_gl_nwg") }
+        return
+    }
+    // Check unnamed interface block field
+    if c.unnamed_block_fields.lookup(name) is .Some((bi, _)) {
+        let blk = c.blocks[bi]
+        if blk.single_unsized && blk.unsized_field == name {
+            if c.in_helper { c.out.push_str("_g.${blk.param_name}") } else { c.out.push_str(blk.param_name) }
+        } else if c.in_helper {
+            c.out.push_str("_g.${blk.param_name}->${msl_ident(name)}")
+        } else {
+            c.out.push_str("${blk.param_name}.${msl_ident(name)}")
+        }
+        return
+    }
+    // Check named interface block instance
+    for bi in 0u64..c.blocks.len() {
+        let blk = c.blocks[bi]
+        if !blk.instance_name.is_empty() && blk.instance_name == name {
+            if c.in_helper {
+                c.out.push_str("(*_g.${blk.param_name})")
+            } else {
+                c.out.push_str(blk.param_name)
+            }
+            return
+        }
+    }
+    // Samplers are passed directly by parameter (never inside _GlEnv).
+    if c.sampler_names.contains(name) {
+        c.out.push_str(msl_ident(name))
+        return
+    }
+    // Shared/mutable-global/input/output/uniform in helper via `_g`.
+    if c.in_helper {
+        if c.env_names.contains(name) {
+            let is_arr = false
+            for si in 0u64..c.shareds.len() {
+                if c.shareds[si].name == name && c.shareds[si].array_len > 0 {
+                    is_arr = true
+                }
+            }
+            for mi in 0u64..c.mut_globals.len() {
+                if c.mut_globals[mi].name == name && c.mut_globals[mi].array_len > 0 {
+                    is_arr = true
+                }
+            }
+            if is_arr {
+                c.out.push_str("_g.${msl_ident(name)}")
+            } else {
+                c.out.push_str("(*_g.${msl_ident(name)})")
+            }
+            return
+        }
+    }
+    c.out.push_str(msl_ident(name))
+}
+
+priv fn EmitCtx.emit_sampler_pair(mut c: EmitCtx, eid: u32, line: u32) fails { OpenGlError } {
+    match c.unit.exprs[eid.to_u64()] {
+        .Ident(nm) => {
+            let mn = msl_ident(nm)
+            c.out.push_str("$mn, _smp_$mn")
+        }
+        _ => fail .Unsupported { message: "GLSL line $line: sampler argument must be a sampler identifier" }
+    }
+}
+
+priv fn EmitCtx.emit_sampler_tex(mut c: EmitCtx, eid: u32, line: u32) fails { OpenGlError } {
+    match c.unit.exprs[eid.to_u64()] {
+        .Ident(nm) => c.out.push_str(msl_ident(nm))
+        _ => fail .Unsupported { message: "GLSL line $line: sampler argument must be a sampler identifier" }
+    }
+}
+
+priv fn EmitCtx.emit_sampler_smp(mut c: EmitCtx, eid: u32, line: u32) fails { OpenGlError } {
+    match c.unit.exprs[eid.to_u64()] {
+        .Ident(nm) => c.out.push_str("_smp_${msl_ident(nm)}")
+        _ => fail .Unsupported { message: "GLSL line $line: sampler argument must be a sampler identifier" }
+    }
+}
+
+priv fn EmitCtx.emit_expr_broadcast(mut c: EmitCtx, eid: u32, target_ty: str) fails { OpenGlError } {
+    let et = c.infer_type(eid)
+    let tl = vec_lanes(target_ty)
+    let el = vec_lanes(et)
+    if tl > 1u8 && el == 1u8 {
+        c.out.push_str("${glsl_to_msl_type(target_ty)}(")
+        c.emit_expr(eid)?
+        c.out.push_str(")")
+    } else {
+        c.emit_expr(eid)?
+    }
+}
+
+priv fn EmitCtx.emit_call(mut c: EmitCtx, callee: str, args: [u32], line: u32) fails { OpenGlError } {
+    // Texture sampling built-ins
+    if callee == "texture" || callee == "texture2D" || callee == "textureCube" {
+        if args.len() < 2u64 || args.len() > 3u64 {
+            fail .InvalidInput { message: "GLSL line $line: $callee expects 2 or 3 arguments" }
+        }
+        c.emit_sampler_tex(args[0], line)?
+        c.out.push_str(".sample(")
+        c.emit_sampler_smp(args[0], line)?
+        c.out.push_str(", ")
+        c.emit_expr(args[1])?
+        if args.len() == 3u64 {
+            c.out.push_str(", bias(")
+            c.emit_expr(args[2])?
+            c.out.push_str(")")
+        }
+        c.out.push_str(")")
+        return
+    }
+    if callee == "textureLod" {
+        if args.len() != 3u64 {
+            fail .InvalidInput { message: "GLSL line $line: textureLod expects 3 arguments" }
+        }
+        c.emit_sampler_tex(args[0], line)?
+        c.out.push_str(".sample(")
+        c.emit_sampler_smp(args[0], line)?
+        c.out.push_str(", ")
+        c.emit_expr(args[1])?
+        c.out.push_str(", level(")
+        c.emit_expr(args[2])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "texelFetch" {
+        if args.len() != 3u64 {
+            fail .InvalidInput { message: "GLSL line $line: texelFetch expects 3 arguments" }
+        }
+        c.emit_sampler_tex(args[0], line)?
+        c.out.push_str(".read(uint2(")
+        c.emit_expr(args[1])?
+        c.out.push_str("), uint(")
+        c.emit_expr(args[2])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "textureSize" {
+        if args.len() != 2u64 {
+            fail .InvalidInput { message: "GLSL line $line: textureSize expects 2 arguments" }
+        }
+        c.out.push_str("int2(")
+        c.emit_sampler_tex(args[0], line)?
+        c.out.push_str(".get_width(uint(")
+        c.emit_expr(args[1])?
+        c.out.push_str(")), ")
+        c.emit_sampler_tex(args[0], line)?
+        c.out.push_str(".get_height(uint(")
+        c.emit_expr(args[1])?
+        c.out.push_str(")))")
+        return
+    }
+    // Barriers
+    if callee == "barrier" || callee == "groupMemoryBarrier" || callee == "memoryBarrierShared" {
+        c.out.push_str("threadgroup_barrier(mem_flags::mem_threadgroup)")
+        return
+    }
+    if callee == "memoryBarrier" || callee == "memoryBarrierBuffer" || callee == "memoryBarrierImage" {
+        c.out.push_str("threadgroup_barrier(mem_flags::mem_device)")
+        return
+    }
+    // Truncating vector/scalar constructors (MSL forbids `float2(float4)`).
+    if args.len() == 1u64 {
+        let dl = vec_lanes(callee)
+        let src_ty = c.infer_type(args[0])
+        let sl = vec_lanes(src_ty)
+        if dl > 0u8 && sl > dl {
+            let swiz = match dl {
+                1u8 => "x"
+                2u8 => "xy"
+                _ => "xyz"
+            }
+            let dsc = vec_scalar_type(callee)
+            let ssc = vec_scalar_type(src_ty)
+            if dsc == ssc {
+                c.out.push_str("((")
+                c.emit_expr(args[0])?
+                c.out.push_str(").$swiz)")
+            } else {
+                c.out.push_str("${glsl_to_msl_type(callee)}((")
+                c.emit_expr(args[0])?
+                c.out.push_str(").$swiz)")
+            }
+            return
+        }
+        // Matrix conversion constructors
+        let dmd = mat_dim(callee)
+        let smd = mat_dim(src_ty)
+        if dmd > 0u8 && smd > 0u8 && dmd != smd {
+            if dmd == 2u8 && smd == 3u8 { c.out.push_str("_gl_mat2_from_3(") }
+            else if dmd == 2u8 && smd == 4u8 { c.out.push_str("_gl_mat2_from_4(") }
+            else if dmd == 3u8 && smd == 4u8 { c.out.push_str("_gl_mat3_from_4(") }
+            else if dmd == 3u8 && smd == 2u8 { c.out.push_str("_gl_mat3_from_2(") }
+            else if dmd == 4u8 && smd == 3u8 { c.out.push_str("_gl_mat4_from_3(") }
+            else { c.out.push_str("_gl_mat4_from_2(") }
+            c.emit_expr(args[0])?
+            c.out.push_str(")")
+            return
+        }
+    }
+    // Struct constructor -> aggregate `S{ a, b }`
+    if c.unit.struct_names.contains(callee) {
+        c.out.push_str("${msl_ident(callee)}{ ")
+        for i in 0u64..args.len() {
+            if i > 0u64 { c.out.push_str(", ") }
+            c.emit_expr(args[i])?
+        }
+        c.out.push_str(" }")
+        return
+    }
+    // Scalar/vector GLSL built-in remappings
+    if callee == "mod" && args.len() == 2u64 {
+        c.out.push_str("_gl_mod(")
+        c.emit_expr(args[0])?
+        c.out.push_str(", ")
+        c.emit_expr_broadcast(args[1], c.infer_type(args[0]))?
+        c.out.push_str(")")
+        return
+    }
+    if (callee == "min" || callee == "max") && args.len() == 2u64 {
+        let t0 = c.infer_type(args[0])
+        c.out.push_str("$callee(")
+        c.emit_expr(args[0])?
+        c.out.push_str(", ")
+        c.emit_expr_broadcast(args[1], t0)?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "clamp" && args.len() == 3u64 {
+        let t0 = c.infer_type(args[0])
+        c.out.push_str("clamp(")
+        c.emit_expr(args[0])?
+        c.out.push_str(", ")
+        c.emit_expr_broadcast(args[1], t0)?
+        c.out.push_str(", ")
+        c.emit_expr_broadcast(args[2], t0)?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "mix" && args.len() == 3u64 {
+        let t0 = c.infer_type(args[0])
+        let t2 = c.infer_type(args[2])
+        if vec_scalar_type(t2) == "bool" {
+            c.out.push_str("select(")
+            c.emit_expr(args[0])?
+            c.out.push_str(", ")
+            c.emit_expr(args[1])?
+            c.out.push_str(", ")
+            c.emit_expr(args[2])?
+            c.out.push_str(")")
+        } else {
+            c.out.push_str("mix(")
+            c.emit_expr(args[0])?
+            c.out.push_str(", ")
+            c.emit_expr(args[1])?
+            c.out.push_str(", ")
+            c.emit_expr_broadcast(args[2], t0)?
+            c.out.push_str(")")
+        }
+        return
+    }
+    if callee == "step" && args.len() == 2u64 {
+        let t1 = c.infer_type(args[1])
+        c.out.push_str("step(")
+        c.emit_expr_broadcast(args[0], t1)?
+        c.out.push_str(", ")
+        c.emit_expr(args[1])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "smoothstep" && args.len() == 3u64 {
+        let t2 = c.infer_type(args[2])
+        c.out.push_str("smoothstep(")
+        c.emit_expr_broadcast(args[0], t2)?
+        c.out.push_str(", ")
+        c.emit_expr_broadcast(args[1], t2)?
+        c.out.push_str(", ")
+        c.emit_expr(args[2])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "atan" && args.len() == 2u64 {
+        c.out.push_str("atan2(")
+        c.emit_expr(args[0])?
+        c.out.push_str(", ")
+        c.emit_expr(args[1])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "length" && args.len() == 1u64 && c.infer_type(args[0]) == "float" {
+        c.out.push_str("abs(")
+        c.emit_expr(args[0])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "distance" && args.len() == 2u64 && c.infer_type(args[0]) == "float" {
+        c.out.push_str("abs((")
+        c.emit_expr(args[0])?
+        c.out.push_str(") - (")
+        c.emit_expr(args[1])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "dot" && args.len() == 2u64 && c.infer_type(args[0]) == "float" {
+        c.out.push_str("((")
+        c.emit_expr(args[0])?
+        c.out.push_str(") * (")
+        c.emit_expr(args[1])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "normalize" && args.len() == 1u64 && c.infer_type(args[0]) == "float" {
+        c.out.push_str("sign(")
+        c.emit_expr(args[0])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "inverse" && args.len() == 1u64 {
+        let md = mat_dim(c.infer_type(args[0]))
+        if md == 2u8 { c.out.push_str("_gl_inv2(") }
+        else if md == 3u8 { c.out.push_str("_gl_inv3(") }
+        else { c.out.push_str("_gl_inv4(") }
+        c.emit_expr(args[0])?
+        c.out.push_str(")")
+        return
+    }
+    if callee == "lessThan" || callee == "lessThanEqual" || callee == "greaterThan"
+        || callee == "greaterThanEqual" || callee == "equal" || callee == "notEqual"
+    {
+        if args.len() != 2u64 {
+            fail .InvalidInput { message: "GLSL line $line: $callee expects 2 arguments" }
+        }
+        let op = if callee == "lessThan" { "<" }
+            else if callee == "lessThanEqual" { "<=" }
+            else if callee == "greaterThan" { ">" }
+            else if callee == "greaterThanEqual" { ">=" }
+            else if callee == "equal" { "==" }
+            else { "!=" }
+        c.out.push_str("((")
+        c.emit_expr(args[0])?
+        c.out.push_str(") $op (")
+        c.emit_expr(args[1])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "not" && args.len() == 1u64 {
+        c.out.push_str("(!(")
+        c.emit_expr(args[0])?
+        c.out.push_str("))")
+        return
+    }
+    if callee == "floatBitsToInt" { c.out.push_str("as_type<int>(") }
+    else if callee == "floatBitsToUint" { c.out.push_str("as_type<uint>(") }
+    else if callee == "intBitsToFloat" || callee == "uintBitsToFloat" { c.out.push_str("as_type<float>(") }
+    else if callee == "inversesqrt" { c.out.push_str("rsqrt(") }
+    else if callee == "dFdx" { c.out.push_str("dfdx(") }
+    else if callee == "dFdy" { c.out.push_str("dfdy(") }
+    else if is_builtin_type_name(callee) {
+        c.out.push_str("${glsl_to_msl_type(callee)}(")
+    } else if c.user_funcs.contains(callee) {
+        c.out.push_str("${msl_ident(callee)}(")
+        let first = true
+        for i in 0u64..args.len() {
+            if !first { c.out.push_str(", ") }
+            first = false
+            if is_sampler_type(c.infer_type(args[i])) {
+                c.emit_sampler_pair(args[i], line)?
+            } else {
+                c.emit_expr(args[i])?
+            }
+        }
+        if c.has_helpers {
+            if !first { c.out.push_str(", ") }
+            first = false
+            c.out.push_str("_g")
+            for ui in 0u64..c.uniforms.len() {
+                if c.uniforms[ui].is_sampler {
+                    let mn = c.uniforms[ui].msl_name
+                    c.out.push_str(", $mn, _smp_$mn")
+                }
+            }
+        }
+        c.out.push_str(")")
+        return
+    } else {
+        c.out.push_str("${msl_ident(callee)}(")
+    }
+    for i in 0u64..args.len() {
+        if i > 0u64 { c.out.push_str(", ") }
+        c.emit_expr(args[i])?
+    }
+    c.out.push_str(")")
+}
+
+priv fn EmitCtx.emit_expr(mut c: EmitCtx, eid: u32) fails { OpenGlError } {
+    let ln = c.unit.expr_lines[eid.to_u64()]
+    match c.unit.exprs[eid.to_u64()] {
+        .IntLit(s) => c.out.push_str(s)
+        .FloatLit(s) => {
+            if s.ends_with("f") || s.ends_with("F") {
+                c.out.push_str(s)
+            } else {
+                c.out.push_str("${s}f")
+            }
+        }
+        .BoolLit(b) => c.out.push_str(if b { "true" } else { "false" })
+        .Ident(nm) => c.emit_ident(nm)
+        .Paren(inner) => {
+            c.out.push_str("(")
+            c.emit_expr(inner)?
+            c.out.push_str(")")
+        }
+        .Unary { op, operand, prefix } => {
+            let os = tok_op_str(op)
+            if prefix {
+                c.out.push_str(os)
+                c.emit_expr(operand)?
+            } else {
+                c.emit_expr(operand)?
+                c.out.push_str(os)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == .CaretCaret {
+                c.out.push_str("(bool(")
+                c.emit_expr(lhs)?
+                c.out.push_str(") != bool(")
+                c.emit_expr(rhs)?
+                c.out.push_str("))")
+                return
+            }
+            c.out.push_str("(")
+            c.emit_expr(lhs)?
+            c.out.push_str(" ${tok_op_str(op)} ")
+            c.emit_expr(rhs)?
+            c.out.push_str(")")
+        }
+        .Assign { op, lhs, rhs } => {
+            c.emit_expr(lhs)?
+            c.out.push_str(" ${tok_op_str(op)} ")
+            c.emit_expr(rhs)?
+        }
+        .Ternary { cond, then_e, else_e } => {
+            c.out.push_str("(")
+            c.emit_expr(cond)?
+            c.out.push_str(" ? ")
+            c.emit_expr(then_e)?
+            c.out.push_str(" : ")
+            c.emit_expr(else_e)?
+            c.out.push_str(")")
+        }
+        .Call { callee, args } => {
+            let av = args.clone()
+            c.emit_call(callee, av.view_of(), ln)?
+        }
+        .MethodCall { recv, method, .. } => {
+            if method != "length" {
+                fail .Unsupported { message: "GLSL line $ln: unsupported method '.$method()'" }
+            }
+            // Check fixed-size array length first, then unsized SSBO runtime array via `_gl_sizes`.
+            let recv_name: Option<str> = match c.unit.exprs[recv.to_u64()] {
+                .Ident(nm) => .Some(nm.clone())
+                .Field { name, .. } => .Some(name.clone())
+                _ => .None
+            }
+            if recv_name is .Some(rn) {
+                if c.arr_lens.lookup(rn) is .Some(al) && al > 0 {
+                    c.out.push_str("$al")
+                    return
+                }
+                for bi in 0u64..c.blocks.len() {
+                    let blk = c.blocks[bi]
+                    if blk.unsized_field == rn {
+                        if blk.size_index is .Some(si) {
+                            let esz = std430_type_size(blk.unsized_elem_ty, -1, c.unit.structs)
+                            let sz_ref = if c.in_helper { "_g._gl_sizes" } else { "_gl_sizes" }
+                            c.out.push_str("int(${sz_ref}[$si] / ${esz}u)")
+                            return
+                        }
+                    }
+                }
+            }
+            let rt = c.infer_type(recv)
+            let vl = vec_lanes(rt)
+            if vl > 0u8 {
+                c.out.push_str("$vl")
+                return
+            }
+            fail .Unsupported { message: "GLSL line $ln: cannot determine .length() for expression" }
+        }
+        .Field { base, name } => {
+            // Check named single-unsized SSBO block `inst.field` -> `inst` pointer directly.
+            if c.unit.exprs[base.to_u64()] is .Ident(bn) {
+                for bi in 0u64..c.blocks.len() {
+                    let blk = c.blocks[bi]
+                    if blk.single_unsized && blk.instance_name == bn && blk.unsized_field == name {
+                        if c.in_helper { c.out.push_str("_g.${blk.param_name}") } else { c.out.push_str(blk.param_name) }
+                        return
+                    }
+                }
+            }
+            c.emit_expr(base)?
+            c.out.push_str(".${msl_ident(name)}")
+        }
+        .Index { base, idx } => {
+            c.emit_expr(base)?
+            c.out.push_str("[")
+            c.emit_expr(idx)?
+            c.out.push_str("]")
+        }
+        .ArrayCtor { args, .. } => {
+            c.out.push_str("{ ")
+            let av = args.clone()
+            for i in 0u64..av.len() {
+                if i > 0u64 { c.out.push_str(", ") }
+                c.emit_expr(av[i])?
+            }
+            c.out.push_str(" }")
+        }
+        .InitList { args } => {
+            c.out.push_str("{ ")
+            let av = args.clone()
+            for i in 0u64..av.len() {
+                if i > 0u64 { c.out.push_str(", ") }
+                c.emit_expr(av[i])?
+            }
+            c.out.push_str(" }")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement emission
+// ---------------------------------------------------------------------------
+
+priv fn EmitCtx.emit_main_return(mut c: EmitCtx) {
+    match c.stage {
+        .Vertex => {
+            c.out.push_str("_GlVsOut _ret;\n")
+            c.push_indent()
+            c.out.push_str("_ret._gl_Position = float4(gl_Position.x, -gl_Position.y, gl_Position.z * 0.5f + gl_Position.w * 0.5f, gl_Position.w);\n")
+            for i in 0u64..c.outputs.len() {
+                let o = c.outputs[i]
+                c.push_indent()
+                c.out.push_str("_ret.${o.msl_name} = ${o.msl_name};\n")
+            }
+            c.push_indent()
+            c.out.push_str("return _ret;")
+        }
+        .Fragment => {
+            if c.outputs.is_empty() {
+                c.out.push_str("return float4(0.0f, 0.0f, 0.0f, 1.0f);")
+            } else {
+                let o = c.outputs[0]
+                match o.lanes {
+                    4u8 => c.out.push_str("return ${o.msl_name};")
+                    3u8 => c.out.push_str("return float4(${o.msl_name}, 1.0f);")
+                    2u8 => c.out.push_str("return float4(${o.msl_name}, 0.0f, 1.0f);")
+                    _ => c.out.push_str("return float4(${o.msl_name}, 0.0f, 0.0f, 1.0f);")
+                }
+            }
+        }
+        .Compute => c.out.push_str("return;")
+        _ => c.out.push_str("return;")
+    }
+}
+
+priv fn EmitCtx.emit_var_decl_inline(
+    mut c: EmitCtx,
+    is_const: bool,
+    ty: GlslTypeRef,
+    items: [GlslVarInit],
+) fails { OpenGlError } {
+    if is_const { c.out.push_str("const ") }
+    c.out.push_str("${glsl_to_msl_type(ty.name)} ")
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if i > 0u64 { c.out.push_str(", ") }
+        let mn = msl_ident(it.name)
+        c.out.push_str(mn)
+        if it.array_len > 0 {
+            c.out.push_str("[${it.array_len}]")
+            c.arr_lens.insert(it.name.clone(), it.array_len)
+        }
+        if it.init >= 0 {
+            c.out.push_str(" = ")
+            c.emit_expr(it.init.to_u32())?
+        }
+        if it.array_len >= 0 {
+            c.define_local(it.name, "${ty.name}[]")
+        } else {
+            c.define_local(it.name, ty.name)
+        }
+    }
+}
+
+priv fn EmitCtx.emit_stmt(mut c: EmitCtx, sid: u32) fails { OpenGlError } {
+    let s = c.unit.stmts[sid.to_u64()].clone()
+    match s {
+        .Empty => {
+            c.push_indent()
+            c.out.push_str(";\n")
+        }
+        .Block(stmts) => {
+            c.push_indent()
+            c.out.push_str("{\n")
+            c.indent += 1u32
+            c.push_scope()
+            for i in 0u64..stmts.len() {
+                c.emit_stmt(stmts[i])?
+            }
+            c.pop_scope()
+            c.indent -= 1u32
+            c.push_indent()
+            c.out.push_str("}\n")
+        }
+        .VarDecl { is_const, ty, items } => {
+            c.push_indent()
+            c.emit_var_decl_inline(is_const, ty, items.view_of())?
+            c.out.push_str(";\n")
+        }
+        .Expr(e) => {
+            c.push_indent()
+            c.emit_expr(e)?
+            c.out.push_str(";\n")
+        }
+        .If { cond, then_s, else_s } => {
+            c.push_indent()
+            c.out.push_str("if (")
+            c.emit_expr(cond)?
+            c.out.push_str(")\n")
+            c.emit_stmt(then_s)?
+            if else_s >= 0 {
+                c.push_indent()
+                c.out.push_str("else\n")
+                c.emit_stmt(else_s.to_u32())?
+            }
+        }
+        .While { cond, body } => {
+            c.push_indent()
+            c.out.push_str("while (")
+            c.emit_expr(cond)?
+            c.out.push_str(")\n")
+            c.emit_stmt(body)?
+        }
+        .DoWhile { body, cond } => {
+            c.push_indent()
+            c.out.push_str("do\n")
+            c.emit_stmt(body)?
+            c.push_indent()
+            c.out.push_str("while (")
+            c.emit_expr(cond)?
+            c.out.push_str(");\n")
+        }
+        .For { init_s, cond_e, step_e, body } => {
+            c.push_scope()
+            c.push_indent()
+            c.out.push_str("for (")
+            if init_s >= 0 {
+                let is_stmt = c.unit.stmts[init_s.to_u64()].clone()
+                match is_stmt {
+                    .VarDecl { is_const, ty, items } => c.emit_var_decl_inline(is_const, ty, items.view_of())?
+                    .Expr(e) => c.emit_expr(e)?
+                    _ => {}
+                }
+            }
+            c.out.push_str("; ")
+            if cond_e >= 0 {
+                c.emit_expr(cond_e.to_u32())?
+            }
+            c.out.push_str("; ")
+            if step_e >= 0 {
+                c.emit_expr(step_e.to_u32())?
+            }
+            c.out.push_str(")\n")
+            c.emit_stmt(body)?
+            c.pop_scope()
+        }
+        .Switch { expr, body } => {
+            c.push_indent()
+            c.out.push_str("switch (")
+            c.emit_expr(expr)?
+            c.out.push_str(") {\n")
+            c.indent += 1u32
+            for i in 0u64..body.len() {
+                c.emit_stmt(body[i])?
+            }
+            c.indent -= 1u32
+            c.push_indent()
+            c.out.push_str("}\n")
+        }
+        .Case(e) => {
+            c.push_indent()
+            c.out.push_str("case ")
+            c.emit_expr(e)?
+            c.out.push_str(":\n")
+        }
+        .Default => {
+            c.push_indent()
+            c.out.push_str("default:\n")
+        }
+        .Break => {
+            c.push_indent()
+            c.out.push_str("break;\n")
+        }
+        .Continue => {
+            c.push_indent()
+            c.out.push_str("continue;\n")
+        }
+        .Discard => {
+            c.push_indent()
+            c.out.push_str("discard_fragment();\n")
+        }
+        .Return(e) => {
+            c.push_indent()
+            if c.in_main {
+                c.emit_main_return()
+                c.out.push_str("\n")
+            } else if e < 0 {
+                c.out.push_str("return;\n")
+            } else {
+                c.out.push_str("return ")
+                c.emit_expr(e.to_u32())?
+                c.out.push_str(";\n")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level translation & MSL 4.0 assembly
+// ---------------------------------------------------------------------------
+
+priv fn interp_attr(interp: GlslInterp, glsl_ty: str) -> str {
+    if interp == .Flat || is_int_or_uint_vec(glsl_ty) {
+        return " [[flat]]"
+    }
+    if interp == .NoPerspective {
+        return " [[center_no_perspective]]"
+    }
+    ""
+}
+
+priv fn emit_helper_preamble(mut out: std.bytes.Bytes, f: UsageFlags) {
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n")
+    if f.uses_mod {
+        out.push_str("template<typename T, typename U>\ninline T _gl_mod(T x, U y) { return x - y * floor(x / y); }\n")
+    }
+    if f.uses_mat_conv {
+        out.push_str("inline float2x2 _gl_mat2_from_3(float3x3 m) { return float2x2(m[0].xy, m[1].xy); }\n")
+        out.push_str("inline float2x2 _gl_mat2_from_4(float4x4 m) { return float2x2(m[0].xy, m[1].xy); }\n")
+        out.push_str("inline float3x3 _gl_mat3_from_4(float4x4 m) { return float3x3(m[0].xyz, m[1].xyz, m[2].xyz); }\n")
+        out.push_str("inline float3x3 _gl_mat3_from_2(float2x2 m) { return float3x3(float3(m[0], 0.0f), float3(m[1], 0.0f), float3(0.0f, 0.0f, 1.0f)); }\n")
+        out.push_str("inline float4x4 _gl_mat4_from_3(float3x3 m) { return float4x4(float4(m[0], 0.0f), float4(m[1], 0.0f), float4(m[2], 0.0f), float4(0.0f, 0.0f, 0.0f, 1.0f)); }\n")
+        out.push_str("inline float4x4 _gl_mat4_from_2(float2x2 m) { return float4x4(float4(m[0], 0.0f, 0.0f), float4(m[1], 0.0f, 0.0f), float4(0.0f, 0.0f, 1.0f, 0.0f), float4(0.0f, 0.0f, 0.0f, 1.0f)); }\n")
+    }
+    if f.uses_inv2 {
+        out.push_str("inline float2x2 _gl_inv2(float2x2 m) { float d = m[0][0]*m[1][1] - m[1][0]*m[0][1]; return float2x2(float2(m[1][1], -m[0][1]), float2(-m[1][0], m[0][0])) * (1.0f / d); }\n")
+    }
+    if f.uses_inv3 {
+        out.push_str("inline float3x3 _gl_inv3(float3x3 m) { float3 c0 = cross(m[1], m[2]); float3 c1 = cross(m[2], m[0]); float3 c2 = cross(m[0], m[1]); float d = dot(m[0], c0); return transpose(float3x3(c0, c1, c2)) * (1.0f / d); }\n")
+    }
+    if f.uses_inv4 {
+        out.push_str("inline float4x4 _gl_inv4(float4x4 m) {\n")
+        out.push_str("    float c00 = m[2][2]*m[3][3] - m[3][2]*m[2][3]; float c02 = m[1][2]*m[3][3] - m[3][2]*m[1][3]; float c03 = m[1][2]*m[2][3] - m[2][2]*m[1][3];\n")
+        out.push_str("    float c04 = m[2][1]*m[3][3] - m[3][1]*m[2][3]; float c06 = m[1][1]*m[3][3] - m[3][1]*m[1][3]; float c07 = m[1][1]*m[2][3] - m[2][1]*m[1][3];\n")
+        out.push_str("    float c08 = m[2][1]*m[3][2] - m[3][1]*m[2][2]; float c10 = m[1][1]*m[3][2] - m[3][1]*m[1][2]; float c11 = m[1][1]*m[2][2] - m[2][1]*m[1][2];\n")
+        out.push_str("    float c12 = m[2][0]*m[3][3] - m[3][0]*m[2][3]; float c14 = m[1][0]*m[3][3] - m[3][0]*m[1][3]; float c15 = m[1][0]*m[2][3] - m[2][0]*m[1][3];\n")
+        out.push_str("    float c16 = m[2][0]*m[3][2] - m[3][0]*m[2][2]; float c18 = m[1][0]*m[3][2] - m[3][0]*m[1][2]; float c19 = m[1][0]*m[2][2] - m[2][0]*m[1][2];\n")
+        out.push_str("    float c20 = m[2][0]*m[3][1] - m[3][0]*m[2][1]; float c22 = m[1][0]*m[3][1] - m[3][0]*m[1][1]; float c23 = m[1][0]*m[2][1] - m[2][0]*m[1][1];\n")
+        out.push_str("    float4 f0(c00, c00, c02, c03), f1(c04, c04, c06, c07), f2(c08, c08, c10, c11), f3(c12, c12, c14, c15), f4(c16, c16, c18, c19), f5(c20, c20, c22, c23);\n")
+        out.push_str("    float4 v0(m[1][0], m[0][0], m[0][0], m[0][0]), v1(m[1][1], m[0][1], m[0][1], m[0][1]), v2(m[1][2], m[0][2], m[0][2], m[0][2]), v3(m[1][3], m[0][3], m[0][3], m[0][3]);\n")
+        out.push_str("    float4 i0 = v1*f0 - v2*f1 + v3*f2; float4 i1 = v0*f0 - v2*f3 + v3*f4; float4 i2 = v0*f1 - v1*f3 + v3*f5; float4 i3 = v0*f2 - v1*f4 + v2*f5;\n")
+        out.push_str("    float4x4 inv(i0*float4(1,-1,1,-1), i1*float4(-1,1,-1,1), i2*float4(1,-1,1,-1), i3*float4(-1,1,-1,1));\n")
+        out.push_str("    float d = dot(m[0], float4(inv[0][0], inv[1][0], inv[2][0], inv[3][0])); return inv * (1.0f / d);\n}\n")
+    }
+}
+
+priv fn EmitCtx.emit_env_struct(mut c: EmitCtx, sizes_count: u32) {
+    c.out.push_str("struct _GlEnv {\n")
+    let any_field = false
+    for i in 0u64..c.inputs.len() {
+        let v = c.inputs[i]
+        c.out.push_str("    thread ${v.msl_ty} *${v.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.outputs.len() {
+        let v = c.outputs[i]
+        c.out.push_str("    thread ${v.msl_ty} *${v.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.uniforms.len() {
+        let u = c.uniforms[i]
+        if u.is_sampler { continue }
+        if u.buf_msl_ty == u.val_msl_ty {
+            c.out.push_str("    constant ${u.buf_msl_ty} *${u.msl_name};\n")
+        } else {
+            c.out.push_str("    thread ${u.val_msl_ty} *${u.msl_name};\n")
+        }
+        any_field = true
+    }
+    for i in 0u64..c.blocks.len() {
+        let b = c.blocks[i]
+        if b.single_unsized {
+            let em = glsl_to_msl_type(b.unsized_elem_ty)
+            let as_qual = if !b.is_buffer { "constant" } else if b.readonly { "const device" } else { "device" }
+            c.out.push_str("    $as_qual $em *${b.param_name};\n")
+        } else {
+            let as_qual = if !b.is_buffer { "constant" } else if b.readonly { "const device" } else { "device" }
+            c.out.push_str("    $as_qual ${b.struct_msl_name} *${b.param_name};\n")
+        }
+        any_field = true
+    }
+    for i in 0u64..c.mut_globals.len() {
+        let m = c.mut_globals[i]
+        c.out.push_str("    thread ${m.msl_ty} *${m.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.shareds.len() {
+        let s = c.shareds[i]
+        c.out.push_str("    threadgroup ${s.msl_ty} *${s.msl_name};\n")
+        any_field = true
+    }
+    if sizes_count > 0u32 {
+        c.out.push_str("    constant uint *_gl_sizes;\n")
+        any_field = true
+    }
+    if c.stage == .Vertex {
+        c.out.push_str("    thread float4 *gl_Position;\n")
+        any_field = true
+        if c.flags.uses_point_size { c.out.push_str("    thread float *gl_PointSize;\n") }
+        if c.flags.uses_vertex_id { c.out.push_str("    thread uint *_gl_vid;\n") }
+        if c.flags.uses_instance_id { c.out.push_str("    thread uint *_gl_iid;\n") }
+    } else if c.stage == .Fragment {
+        if c.flags.uses_frag_coord { c.out.push_str("    thread float4 *_gl_fcoord;\n"); any_field = true }
+        if c.flags.uses_front_facing { c.out.push_str("    thread bool *_gl_ff;\n"); any_field = true }
+        if c.flags.uses_point_coord { c.out.push_str("    thread float2 *_gl_pc;\n"); any_field = true }
+    } else if c.stage == .Compute {
+        if c.flags.uses_global_id { c.out.push_str("    thread uint3 *_gl_gid;\n"); any_field = true }
+        if c.flags.uses_local_id { c.out.push_str("    thread uint3 *_gl_lid;\n"); any_field = true }
+        if c.flags.uses_workgroup_id { c.out.push_str("    thread uint3 *_gl_wid;\n"); any_field = true }
+        if c.flags.uses_local_index { c.out.push_str("    thread uint *_gl_lidx;\n"); any_field = true }
+        if c.flags.uses_num_workgroups { c.out.push_str("    thread uint3 *_gl_nwg;\n"); any_field = true }
+    }
+    if !any_field {
+        c.out.push_str("    int _dummy;\n")
+    }
+    c.out.push_str("};\n\n")
+}
+
+priv fn EmitCtx.emit_env_init(mut c: EmitCtx, sizes_count: u32) {
+    c.push_indent()
+    c.out.push_str("_GlEnv _g;\n")
+    let any_field = false
+    for i in 0u64..c.inputs.len() {
+        let v = c.inputs[i]
+        c.push_indent()
+        c.out.push_str("_g.${v.msl_name} = &${v.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.outputs.len() {
+        let v = c.outputs[i]
+        c.push_indent()
+        c.out.push_str("_g.${v.msl_name} = &${v.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.uniforms.len() {
+        let u = c.uniforms[i]
+        if u.is_sampler { continue }
+        c.push_indent()
+        c.out.push_str("_g.${u.msl_name} = &${u.msl_name};\n")
+        any_field = true
+    }
+    for i in 0u64..c.blocks.len() {
+        let b = c.blocks[i]
+        c.push_indent()
+        if b.single_unsized {
+            c.out.push_str("_g.${b.param_name} = ${b.param_name};\n")
+        } else {
+            c.out.push_str("_g.${b.param_name} = &${b.param_name};\n")
+        }
+        any_field = true
+    }
+    for i in 0u64..c.mut_globals.len() {
+        let m = c.mut_globals[i]
+        c.push_indent()
+        if m.array_len > 0 {
+            c.out.push_str("_g.${m.msl_name} = ${m.msl_name};\n")
+        } else {
+            c.out.push_str("_g.${m.msl_name} = &${m.msl_name};\n")
+        }
+        any_field = true
+    }
+    for i in 0u64..c.shareds.len() {
+        let s = c.shareds[i]
+        c.push_indent()
+        if s.array_len > 0 {
+            c.out.push_str("_g.${s.msl_name} = ${s.msl_name};\n")
+        } else {
+            c.out.push_str("_g.${s.msl_name} = &${s.msl_name};\n")
+        }
+        any_field = true
+    }
+    if sizes_count > 0u32 {
+        c.push_indent()
+        c.out.push_str("_g._gl_sizes = _gl_sizes;\n")
+        any_field = true
+    }
+    if c.stage == .Vertex {
+        c.push_indent(); c.out.push_str("_g.gl_Position = &gl_Position;\n")
+        any_field = true
+        if c.flags.uses_point_size { c.push_indent(); c.out.push_str("_g.gl_PointSize = &gl_PointSize;\n") }
+        if c.flags.uses_vertex_id { c.push_indent(); c.out.push_str("_g._gl_vid = &_gl_vid;\n") }
+        if c.flags.uses_instance_id { c.push_indent(); c.out.push_str("_g._gl_iid = &_gl_iid;\n") }
+    } else if c.stage == .Fragment {
+        if c.flags.uses_frag_coord { c.push_indent(); c.out.push_str("_g._gl_fcoord = &_gl_fcoord;\n"); any_field = true }
+        if c.flags.uses_front_facing { c.push_indent(); c.out.push_str("_g._gl_ff = &_gl_ff;\n"); any_field = true }
+        if c.flags.uses_point_coord { c.push_indent(); c.out.push_str("_g._gl_pc = &_gl_pc;\n"); any_field = true }
+    } else if c.stage == .Compute {
+        if c.flags.uses_global_id { c.push_indent(); c.out.push_str("_g._gl_gid = &_gl_gid;\n"); any_field = true }
+        if c.flags.uses_local_id { c.push_indent(); c.out.push_str("_g._gl_lid = &_gl_lid;\n"); any_field = true }
+        if c.flags.uses_workgroup_id { c.push_indent(); c.out.push_str("_g._gl_wid = &_gl_wid;\n"); any_field = true }
+        if c.flags.uses_local_index { c.push_indent(); c.out.push_str("_g._gl_lidx = &_gl_lidx;\n"); any_field = true }
+        if c.flags.uses_num_workgroups { c.push_indent(); c.out.push_str("_g._gl_nwg = &_gl_nwg;\n"); any_field = true }
+    }
+    if !any_field {
+        c.push_indent()
+        c.out.push_str("_g._dummy = 0;\n")
+    }
+}
+
+priv fn EmitCtx.emit_helper_sig(mut c: EmitCtx, fn_decl: GlslFuncDecl) {
+    c.out.push_str("${glsl_to_msl_type(fn_decl.ret_ty.name)} ${msl_ident(fn_decl.name)}(")
+    let first = true
+    for i in 0u64..fn_decl.params.len() {
+        let pm = fn_decl.params[i]
+        if !first { c.out.push_str(", ") }
+        first = false
+        let mn = msl_ident(pm.name)
+        if is_sampler_type(pm.ty.name) {
+            c.out.push_str("${glsl_to_msl_type(pm.ty.name)} $mn, sampler _smp_$mn")
+        } else if pm.qual == .Out || pm.qual == .InOut {
+            c.out.push_str("thread ${glsl_to_msl_type(pm.ty.name)} &$mn")
+        } else if pm.ty.array_len > 0 {
+            c.out.push_str("thread ${glsl_to_msl_type(pm.ty.name)} $mn[${pm.ty.array_len}]")
+        } else {
+            c.out.push_str("${glsl_to_msl_type(pm.ty.name)} $mn")
+        }
+    }
+    if c.has_helpers {
+        if !first { c.out.push_str(", ") }
+        first = false
+        c.out.push_str("thread _GlEnv &_g")
+        for ui in 0u64..c.uniforms.len() {
+            if c.uniforms[ui].is_sampler {
+                let u = c.uniforms[ui]
+                c.out.push_str(", ${u.val_msl_ty} ${u.msl_name}, sampler _smp_${u.msl_name}")
+            }
+        }
+    }
+    c.out.push_str(")")
+}
+
+priv fn build_reflection_json(cube_samplers: [str]) -> str {
+    if cube_samplers.is_empty() {
+        return "{}"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"cube_samplers\":[")
+    for i in 0u64..cube_samplers.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(34u8)
+        b.push_str(cube_samplers[i])
+        b.push_byte(34u8)
+    }
+    b.push_str("]}")
+    (try b.to_str()).ok() ?? "{}"
+}
+
+/// Check whether `sampler_name` is marked as a `samplerCube` in `reflection_json`.
+pub fn is_cube_sampler_json(reflection_json: str, sampler_name: str) -> bool {
+    if reflection_json.len() <= 2u64 { return false }
+    let needle = "\"$sampler_name\""
+    reflection_json.contains("\"cube_samplers\"") && reflection_json.contains(needle)
+}
+
+/// Translate GLSL `source` for `stage` into MSL 4.0 and `OpenGlStageMetadata`.
+/// Optional `attrib_locs` (for vertex `in`/`attribute`) and `varying_in_locs`
+/// (for fragment `in`/`varying` without explicit `layout(location)`) guide
+/// deterministic cross-stage matching during `glLinkProgram`.
+pub fn translate_glsl_with_hints(
+    source: str,
+    stage: shader_types.ShaderStage,
+    optimize: bool,
+    attrib_locs: Map<str, u32>,
+    varying_in_locs: Map<str, u32>,
+) -> GlslTranslation fails { OpenGlError } {
+    if stage != .Vertex && stage != .Fragment && stage != .Compute {
+        fail .Unsupported { message: "GLSL translation supports only vertex, fragment, and compute stages" }
+    }
+    let unit = parse_glsl_source(source)?
+    let flags = scan_usage(unit, stage)?
+
+    let struct_field_types: Map<str, str> = Map.new()
+    for si in 0u64..unit.structs.len() {
+        let sd = unit.structs[si]
+        for fi in 0u64..sd.fields.len() {
+            let f = sd.fields[fi]
+            struct_field_types.insert("${sd.name}.${f.name}", f.ty.name.clone())
+        }
+    }
+
+    let used_in_locs: Set<u32> = Set.new()
+    let used_out_locs: Set<u32> = Set.new()
+    let used_names: Set<str> = Set.new()
+    let inputs: Vec<ResolvedVar> = []
+    let outputs: Vec<ResolvedVar> = []
+    let uniforms: Vec<ResolvedUniform> = []
+    let mut_globals: Vec<ResolvedMutableGlobal> = []
+    let shareds: Vec<ResolvedShared> = []
+    let const_globals: Set<str> = Set.new()
+    let global_types: Map<str, str> = Map.new()
+    let sampler_names: Set<str> = Set.new()
+    let env_names: Set<str> = Set.new()
+    let arr_lens: Map<str, i32> = Map.new()
+    let cube_samplers: Vec<str> = []
+
+    // Pre-reserve explicit locations so implicit ones never collide.
+    for i in 0u64..unit.globals.len() {
+        let g = unit.globals[i]
+        let is_in = g.storage == .Attribute || g.storage == .In || (g.storage == .Varying && stage == .Fragment)
+        let is_out = g.storage == .Out || (g.storage == .Varying && stage == .Vertex)
+        if is_in && g.layout.location >= 0 {
+            let _ = used_in_locs.insert(g.layout.location.to_u32())
+        }
+        if is_out && g.layout.location >= 0 {
+            let _ = used_out_locs.insert(g.layout.location.to_u32())
+        }
+    }
+
+    let used_in_assigned: Set<u32> = Set.new()
+    let used_out_assigned: Set<u32> = Set.new()
+    // Keep track of reserved explicit locations separately for implicit allocation.
+    let next_buf_slot: u8 = 0u8
+    let next_tex_slot: u8 = 0u8
+    let next_tex_unit: u32 = 0u32
+    let next_ubo_binding: u32 = 0u32
+    let next_ssbo_binding: u32 = 0u32
+
+    for i in 0u64..unit.globals.len() {
+        let g = unit.globals[i]
+        let ln = g.line
+        let is_in = g.storage == .Attribute || g.storage == .In || (g.storage == .Varying && stage == .Fragment)
+        let is_out = g.storage == .Out || (g.storage == .Varying && stage == .Vertex)
+        if g.ty.array_len > 0 {
+            arr_lens.insert(g.name.clone(), g.ty.array_len)
+        }
+        if g.storage == .Const {
+            let _ = const_globals.insert(g.name.clone())
+            let gt = if g.ty.array_len >= 0 { "${g.ty.name}[]" } else { g.ty.name.clone() }
+            global_types.insert(g.name.clone(), gt)
+            continue
+        }
+        if g.storage == .Shared {
+            if stage != .Compute {
+                fail .InvalidInput { message: "GLSL line $ln: 'shared' is only valid in compute shaders" }
+            }
+            shareds.push(ResolvedShared {
+                name: g.name.clone()
+                msl_name: msl_ident(g.name)
+                glsl_ty: g.ty.name.clone()
+                msl_ty: glsl_to_msl_type(g.ty.name)
+                array_len: g.ty.array_len
+            })
+            let gt = if g.ty.array_len >= 0 { "${g.ty.name}[]" } else { g.ty.name.clone() }
+            global_types.insert(g.name.clone(), gt)
+            let _ = env_names.insert(g.name.clone())
+            continue
+        }
+        if g.storage == .None {
+            mut_globals.push(ResolvedMutableGlobal {
+                name: g.name.clone()
+                msl_name: msl_ident(g.name)
+                glsl_ty: g.ty.name.clone()
+                msl_ty: glsl_to_msl_type(g.ty.name)
+                array_len: g.ty.array_len
+                init: g.init
+            })
+            let gt = if g.ty.array_len >= 0 { "${g.ty.name}[]" } else { g.ty.name.clone() }
+            global_types.insert(g.name.clone(), gt)
+            let _ = env_names.insert(g.name.clone())
+            continue
+        }
+        if g.storage == .Uniform {
+            if g.ty.array_len >= 0 {
+                fail .Unsupported { message: "GLSL line $ln: uniform array '${g.name}' is not supported (use a uniform buffer block)" }
+            }
+            if !used_names.insert(g.name.clone()) {
+                fail .InvalidInput { message: "GLSL line $ln: duplicate global '${g.name}'" }
+            }
+            let loc_opt: Option<u32> = if g.layout.location >= 0 { .Some(g.layout.location.to_u32()) } else { .None }
+            if is_sampler_type(g.ty.name) {
+                if next_tex_slot >= 8u8 {
+                    fail .Unsupported { message: "GLSL line $ln: exceeds maximum 8 sampler uniforms" }
+                }
+                let unit_id = if g.layout.binding >= 0 {
+                    g.layout.binding.to_u32()
+                } else {
+                    let u = next_tex_unit
+                    next_tex_unit += 1u32
+                    u
+                }
+                if unit_id >= shader_types.OPENGL_MAX_TEXTURE_UNITS {
+                    fail .InvalidInput { message: "GLSL line $ln: sampler unit $unit_id exceeds limit 8" }
+                }
+                let is_cube = g.ty.name == "samplerCube"
+                if is_cube { cube_samplers.push(g.name.clone()) }
+                uniforms.push(ResolvedUniform {
+                    name: g.name.clone()
+                    msl_name: msl_ident(g.name)
+                    glsl_ty: g.ty.name.clone()
+                    buf_msl_ty: glsl_to_msl_type(g.ty.name)
+                    val_msl_ty: glsl_to_msl_type(g.ty.name)
+                    meta_ty: .Sampler2D
+                    slot: next_tex_slot
+                    is_sampler: true
+                    is_cube
+                    unit: unit_id
+                    location: loc_opt
+                })
+                next_tex_slot += 1u8
+                let _ = sampler_names.insert(g.name.clone())
+                global_types.insert(g.name.clone(), g.ty.name.clone())
+            } else {
+                let .Some((meta_ty, buf_msl_ty)) = map_uniform_meta_type(g.ty.name) else {
+                    fail .Unsupported { message: "GLSL line $ln: unsupported uniform type '${g.ty.name}' for '${g.name}'" }
+                }
+                if next_buf_slot >= SIZES_BUFFER_SLOT {
+                    fail .Unsupported { message: "GLSL line $ln: exceeds maximum 29 buffer bindings" }
+                }
+                uniforms.push(ResolvedUniform {
+                    name: g.name.clone()
+                    msl_name: msl_ident(g.name)
+                    glsl_ty: g.ty.name.clone()
+                    buf_msl_ty
+                    val_msl_ty: glsl_to_msl_type(g.ty.name)
+                    meta_ty
+                    slot: next_buf_slot
+                    is_sampler: false
+                    is_cube: false
+                    unit: 0u32
+                    location: loc_opt
+                })
+                next_buf_slot += 1u8
+                global_types.insert(g.name.clone(), g.ty.name.clone())
+                let _ = env_names.insert(g.name.clone())
+            }
+            continue
+        }
+        if is_in {
+            if stage == .Compute {
+                fail .InvalidInput { message: "GLSL line $ln: compute shader cannot declare input '${g.name}'" }
+            }
+            if g.ty.array_len >= 0 {
+                fail .Unsupported { message: "GLSL line $ln: array input '${g.name}' is not supported" }
+            }
+            let lanes = vec_lanes(g.ty.name)
+            if lanes == 0u8 {
+                fail .Unsupported { message: "GLSL line $ln: unsupported input type '${g.ty.name}'" }
+            }
+            if !used_names.insert(g.name.clone()) {
+                fail .InvalidInput { message: "GLSL line $ln: duplicate input '${g.name}'" }
+            }
+            let (loc, explicit): (u32, bool) = if g.layout.location >= 0 {
+                alloc_free_loc(mut used_in_assigned, .Some(g.layout.location.to_u32()), ln, g.name)?
+            } else if stage == .Vertex && attrib_locs.lookup(g.name) is .Some(hloc) {
+                if !used_in_locs.contains(hloc) && !used_in_assigned.contains(hloc) && hloc < shader_types.OPENGL_MAX_ATTRIBUTES {
+                    let _ = used_in_assigned.insert(hloc)
+                    let _ = used_in_locs.insert(hloc)
+                    (hloc, false)
+                } else {
+                    alloc_free_loc(mut used_in_locs, .None, ln, g.name)?
+                }
+            } else if stage == .Fragment && varying_in_locs.lookup(g.name) is .Some(vloc) {
+                if !used_in_locs.contains(vloc) && !used_in_assigned.contains(vloc) && vloc < shader_types.OPENGL_MAX_ATTRIBUTES {
+                    let _ = used_in_assigned.insert(vloc)
+                    let _ = used_in_locs.insert(vloc)
+                    (vloc, false)
+                } else {
+                    alloc_free_loc(mut used_in_locs, .None, ln, g.name)?
+                }
+            } else {
+                let (c_loc, _) = alloc_free_loc(mut used_in_locs, .None, ln, g.name)?
+                let _ = used_in_assigned.insert(c_loc)
+                (c_loc, false)
+            }
+            inputs.push(ResolvedVar {
+                name: g.name.clone()
+                msl_name: msl_ident(g.name)
+                glsl_ty: g.ty.name.clone()
+                msl_ty: glsl_to_msl_type(g.ty.name)
+                location: loc
+                explicit
+                lanes
+                interp: g.interp
+            })
+            global_types.insert(g.name.clone(), g.ty.name.clone())
+            let _ = env_names.insert(g.name.clone())
+            continue
+        }
+        if is_out {
+            if stage == .Compute {
+                fail .InvalidInput { message: "GLSL line $ln: compute shader cannot declare output '${g.name}'" }
+            }
+            if g.ty.array_len >= 0 {
+                fail .Unsupported { message: "GLSL line $ln: array output '${g.name}' is not supported" }
+            }
+            let lanes = vec_lanes(g.ty.name)
+            if lanes == 0u8 {
+                fail .Unsupported { message: "GLSL line $ln: unsupported output type '${g.ty.name}'" }
+            }
+            if !used_names.insert(g.name.clone()) {
+                fail .InvalidInput { message: "GLSL line $ln: duplicate output '${g.name}'" }
+            }
+            let (loc, explicit): (u32, bool) = if g.layout.location >= 0 {
+                alloc_free_loc(mut used_out_assigned, .Some(g.layout.location.to_u32()), ln, g.name)?
+            } else {
+                let (c_loc, _) = alloc_free_loc(mut used_out_locs, .None, ln, g.name)?
+                let _ = used_out_assigned.insert(c_loc)
+                (c_loc, stage == .Fragment)
+            }
+            outputs.push(ResolvedVar {
+                name: g.name.clone()
+                msl_name: msl_ident(g.name)
+                glsl_ty: g.ty.name.clone()
+                msl_ty: glsl_to_msl_type(g.ty.name)
+                location: loc
+                explicit
+                lanes
+                interp: g.interp
+            })
+            global_types.insert(g.name.clone(), g.ty.name.clone())
+            let _ = env_names.insert(g.name.clone())
+            continue
+        }
+        fail .Unsupported { message: "GLSL line $ln: unsupported global declaration '${g.name}'" }
+    }
+
+    // Fragment output validation & GLSL 120 `gl_FragColor` synthesis.
+    if stage == .Fragment {
+        if outputs.is_empty() && flags.uses_frag_color {
+            outputs.push(ResolvedVar {
+                name: "gl_FragColor"
+                msl_name: "gl_FragColor"
+                glsl_ty: "vec4"
+                msl_ty: "float4"
+                location: 0u32
+                explicit: true
+                lanes: 4u8
+                interp: .Default
+            })
+            global_types.insert("gl_FragColor", "vec4")
+            let _ = env_names.insert("gl_FragColor")
+        } else if outputs.len() == 0u64 {
+            fail .InvalidInput { message: "GLSL: fragment shader declares no color output" }
+        } else if outputs.len() > 1u64 {
+            fail .Unsupported { message: "GLSL: multiple fragment outputs (${outputs.len()}) are not supported" }
+        } else if outputs[0].location != 0u32 {
+            fail .Unsupported { message: "GLSL: fragment output must be at location 0" }
+        }
+    }
+
+    // Sort vertex inputs by location so packed attribute order matches expectations.
+    inputs.sort_by { a, b =>
+        if a.location < b.location { .Less } else if a.location > b.location { .Greater } else { .Equal }
+    }
+
+    // Resolve UBO / SSBO interface blocks.
+    let blocks: Vec<ResolvedBlock> = []
+    let unnamed_block_fields: Map<str, (u64, str)> = Map.new()
+    let next_size_idx: u32 = 0u32
+    for bi in 0u64..unit.blocks.len() {
+        let b = unit.blocks[bi]
+        if next_buf_slot >= SIZES_BUFFER_SLOT {
+            fail .Unsupported { message: "GLSL line ${b.line}: exceeds maximum 29 buffer bindings" }
+        }
+        if b.fields.is_empty() {
+            fail .InvalidInput { message: "GLSL line ${b.line}: empty interface block '${b.block_name}'" }
+        }
+        let binding = if b.binding >= 0 {
+            b.binding.to_u32()
+        } else if b.is_buffer {
+            let x = next_ssbo_binding; next_ssbo_binding += 1u32; x
+        } else {
+            let x = next_ubo_binding; next_ubo_binding += 1u32; x
+        }
+        if binding >= shader_types.OPENGL_MAX_BLOCK_BINDINGS {
+            fail .InvalidInput { message: "GLSL line ${b.line}: block binding $binding exceeds limit 16" }
+        }
+        let min_bytes: u32 = 0u32
+        let has_unsized = false
+        let unsized_field = ""
+        let unsized_elem_ty = ""
+        for fi in 0u64..b.fields.len() {
+            let fd = b.fields[fi]
+            if fd.ty.array_len == 0 {
+                if !b.is_buffer || fi + 1u64 != b.fields.len() {
+                    fail .InvalidInput { message: "GLSL line ${b.line}: unsized array '${fd.name}' is only allowed as last SSBO member" }
+                }
+                has_unsized = true
+                unsized_field = fd.name.clone()
+                unsized_elem_ty = fd.ty.name.clone()
+            }
+            min_bytes += std430_type_size(fd.ty.name, fd.ty.array_len, unit.structs)
+            let fty = if fd.ty.array_len >= 0 { "${fd.ty.name}[]" } else { fd.ty.name.clone() }
+            struct_field_types.insert("${b.block_name}.${fd.name}", fty.clone())
+            if b.instance_name.is_empty() {
+                unnamed_block_fields.insert(fd.name.clone(), (bi, fty))
+            }
+        }
+        if min_bytes < 4u32 { min_bytes = 4u32 }
+        let single_unsized = has_unsized && b.fields.len() == 1u64
+        let size_idx: Option<u32> = if has_unsized && flags.uses_sizes {
+            let si = next_size_idx
+            next_size_idx += 1u32
+            .Some(si)
+        } else { .None }
+        let param_name = if b.instance_name.is_empty() { "_blk_${b.block_name}" } else { msl_ident(b.instance_name) }
+        if !b.instance_name.is_empty() {
+            global_types.insert(b.instance_name.clone(), b.block_name.clone())
+        }
+        let writable = b.is_buffer && !b.readonly && stage == .Compute
+        blocks.push(ResolvedBlock {
+            is_buffer: b.is_buffer
+            readonly: b.readonly
+            writable
+            block_name: b.block_name.clone()
+            struct_msl_name: "_GlBlk_${b.block_name}"
+            instance_name: b.instance_name.clone()
+            param_name
+            binding
+            slot: next_buf_slot
+            min_bytes
+            single_unsized
+            unsized_field
+            unsized_elem_ty
+            size_index: size_idx
+            fields: b.fields.clone()
+        })
+        next_buf_slot += 1u8
+    }
+
+    // Collect functions & verify `main` exists.
+    let func_ret_types: Map<str, str> = Map.new()
+    let user_funcs: Set<str> = Set.new()
+    let main_idx: i32 = -1
+    let has_helpers = false
+    for fi in 0u64..unit.funcs.len() {
+        let fd = unit.funcs[fi]
+        func_ret_types.insert(fd.name.clone(), fd.ret_ty.name.clone())
+        if fd.name == "main" {
+            if !fd.is_proto {
+                main_idx = fi.to_i32()
+            }
+        } else {
+            let _ = user_funcs.insert(fd.name.clone())
+            if !fd.is_proto {
+                has_helpers = true
+            }
+        }
+    }
+    if main_idx < 0 {
+        fail .InvalidInput { message: "GLSL: missing 'void main()' entry point" }
+    }
+    let main_fn = unit.funcs[main_idx.to_u64()]
+    if main_fn.ret_ty.name != "void" || !main_fn.params.is_empty() {
+        fail .InvalidInput { message: "GLSL line ${main_fn.line}: 'main' must take no parameters and return void" }
+    }
+
+    let local_size_opt: Option<[u32; 3]> = if stage == .Compute {
+        if unit.local_size[0] == 0u32 || unit.local_size[1] == 0u32 || unit.local_size[2] == 0u32 {
+            fail .InvalidInput { message: "GLSL: compute local_size dimensions must be positive" }
+        }
+        .Some(unit.local_size)
+    } else { .None }
+
+    let out = std.bytes.Bytes.with_capacity(source.len() * 2u64 + 256u64)
+    emit_helper_preamble(mut out, flags)
+
+    let ctx = EmitCtx {
+        unit: move unit
+        stage
+        flags
+        has_helpers
+        inputs: move inputs
+        outputs: move outputs
+        uniforms: move uniforms
+        blocks: move blocks
+        mut_globals: move mut_globals
+        shareds: move shareds
+        const_globals: move const_globals
+        global_types: move global_types
+        func_ret_types: move func_ret_types
+        unnamed_block_fields: move unnamed_block_fields
+        struct_field_types: move struct_field_types
+        user_funcs: move user_funcs
+        scopes: []
+        arr_lens: move arr_lens
+        env_names: move env_names
+        sampler_names: move sampler_names
+        in_main: false
+        in_helper: false
+        out: move out
+        indent: 0u32
+    }
+
+    // Emit user structs.
+    for si in 0u64..ctx.unit.structs.len() {
+        let sd = ctx.unit.structs[si]
+        ctx.out.push_str("struct ${msl_ident(sd.name)} {\n")
+        for fi in 0u64..sd.fields.len() {
+            let f = sd.fields[fi]
+            ctx.out.push_str("    ${glsl_to_msl_type(f.ty.name)} ${msl_ident(f.name)}")
+            if f.ty.array_len > 0 { ctx.out.push_str("[${f.ty.array_len}]") }
+            ctx.out.push_str(";\n")
+        }
+        ctx.out.push_str("};\n\n")
+    }
+
+    // Emit interface block structs (except single-unsized SSBOs).
+    for bi in 0u64..ctx.blocks.len() {
+        let b = ctx.blocks[bi]
+        if b.single_unsized { continue }
+        ctx.out.push_str("struct ${b.struct_msl_name} {\n")
+        for fi in 0u64..b.fields.len() {
+            let f = b.fields[fi]
+            ctx.out.push_str("    ${glsl_to_msl_type(f.ty.name)} ${msl_ident(f.name)}")
+            if f.ty.array_len > 0 {
+                ctx.out.push_str("[${f.ty.array_len}]")
+            } else if f.ty.array_len == 0 {
+                ctx.out.push_str("[1]")
+            }
+            ctx.out.push_str(";\n")
+        }
+        ctx.out.push_str("};\n\n")
+    }
+
+    // Emit file-scope `const` globals.
+    for gi in 0u64..ctx.unit.globals.len() {
+        let g = ctx.unit.globals[gi]
+        if g.storage != .Const { continue }
+        ctx.out.push_str("constant ${glsl_to_msl_type(g.ty.name)} ${msl_ident(g.name)}")
+        if g.ty.array_len > 0 { ctx.out.push_str("[${g.ty.array_len}]") }
+        if g.init >= 0 {
+            ctx.out.push_str(" = ")
+            ctx.emit_expr(g.init.to_u32())?
+        }
+        ctx.out.push_str(";\n")
+    }
+
+    // Emit stage-in / stage-out structs.
+    if stage == .Vertex {
+        if !ctx.inputs.is_empty() {
+            ctx.out.push_str("struct _GlVsIn {\n")
+            for i in 0u64..ctx.inputs.len() {
+                let v = ctx.inputs[i]
+                // `opengl_metal` packs vertex attributes as float1..4.
+                let attr_ty = glsl_float_vec_msl(v.lanes)
+                ctx.out.push_str("    $attr_ty ${v.msl_name} [[attribute(${v.location})]];\n")
+            }
+            ctx.out.push_str("};\n\n")
+        }
+        ctx.out.push_str("struct _GlVsOut {\n")
+        ctx.out.push_str("    float4 _gl_Position [[position]];\n")
+        for i in 0u64..ctx.outputs.len() {
+            let o = ctx.outputs[i]
+            let ia = interp_attr(o.interp, o.glsl_ty)
+            ctx.out.push_str("    ${o.msl_ty} ${o.msl_name} [[user(locn${o.location})]]$ia;\n")
+        }
+        ctx.out.push_str("};\n\n")
+    } else if stage == .Fragment {
+        if !ctx.inputs.is_empty() {
+            ctx.out.push_str("struct _GlFsIn {\n")
+            for i in 0u64..ctx.inputs.len() {
+                let v = ctx.inputs[i]
+                let ia = interp_attr(v.interp, v.glsl_ty)
+                ctx.out.push_str("    ${v.msl_ty} ${v.msl_name} [[user(locn${v.location})]]$ia;\n")
+            }
+            ctx.out.push_str("};\n\n")
+        }
+    }
+
+    // Emit `_GlEnv` and helper functions when present.
+    if ctx.has_helpers {
+        ctx.emit_env_struct(next_size_idx)
+        // Forward-declare all non-main functions so mutual ordering works.
+        for fi in 0u64..ctx.unit.funcs.len() {
+            let fd = ctx.unit.funcs[fi].clone()
+            if fd.name == "main" { continue }
+            ctx.emit_helper_sig(fd)
+            ctx.out.push_str(";\n")
+        }
+        ctx.out.push_str("\n")
+        ctx.in_helper = true
+        for fi in 0u64..ctx.unit.funcs.len() {
+            let fd = ctx.unit.funcs[fi].clone()
+            if fd.name == "main" || fd.is_proto { continue }
+            ctx.emit_helper_sig(fd)
+            ctx.out.push_str(" {\n")
+            ctx.indent = 1u32
+            ctx.push_scope()
+            for pi in 0u64..fd.params.len() {
+                let pm = fd.params[pi]
+                let pty = if pm.ty.array_len >= 0 { "${pm.ty.name}[]" } else { pm.ty.name.clone() }
+                ctx.define_local(pm.name, pty)
+            }
+            for si in 0u64..fd.body.len() {
+                ctx.emit_stmt(fd.body[si])?
+            }
+            ctx.pop_scope()
+            ctx.indent = 0u32
+            ctx.out.push_str("}\n\n")
+        }
+        ctx.in_helper = false
+    }
+
+    // Emit entry point signature.
+    let entry_point = match stage {
+        .Vertex => GLSL_VS_ENTRY
+        .Fragment => GLSL_FS_ENTRY
+        _ => GLSL_CS_ENTRY
+    }
+    match stage {
+        .Vertex => ctx.out.push_str("vertex _GlVsOut $entry_point(\n")
+        .Fragment => ctx.out.push_str("fragment float4 $entry_point(\n")
+        _ => ctx.out.push_str("kernel void $entry_point(\n")
+    }
+    let p_first = true
+    if stage == .Vertex && !ctx.inputs.is_empty() {
+        ctx.out.push_str("    _GlVsIn _in [[stage_in]]")
+        p_first = false
+    } else if stage == .Fragment && !ctx.inputs.is_empty() {
+        ctx.out.push_str("    _GlFsIn _in [[stage_in]]")
+        p_first = false
+    }
+    if stage == .Vertex {
+        if ctx.flags.uses_vertex_id {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint _gl_vid [[vertex_id]]")
+            p_first = false
+        }
+        if ctx.flags.uses_instance_id {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint _gl_iid [[instance_id]]")
+            p_first = false
+        }
+    } else if stage == .Fragment {
+        if ctx.flags.uses_frag_coord {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    float4 _gl_fcoord [[position]]")
+            p_first = false
+        }
+        if ctx.flags.uses_front_facing {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    bool _gl_ff [[front_facing]]")
+            p_first = false
+        }
+        if ctx.flags.uses_point_coord {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    float2 _gl_pc [[point_coord]]")
+            p_first = false
+        }
+    } else if stage == .Compute {
+        if ctx.flags.uses_global_id {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint3 _gl_gid [[thread_position_in_grid]]")
+            p_first = false
+        }
+        if ctx.flags.uses_local_id {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint3 _gl_lid [[thread_position_in_threadgroup]]")
+            p_first = false
+        }
+        if ctx.flags.uses_workgroup_id {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint3 _gl_wid [[threadgroup_position_in_grid]]")
+            p_first = false
+        }
+        if ctx.flags.uses_local_index {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint _gl_lidx [[thread_index_in_threadgroup]]")
+            p_first = false
+        }
+        if ctx.flags.uses_num_workgroups {
+            if !p_first { ctx.out.push_str(",\n") }
+            ctx.out.push_str("    uint3 _gl_nwg [[threadgroups_per_grid]]")
+            p_first = false
+        }
+    }
+    for i in 0u64..ctx.uniforms.len() {
+        let u = ctx.uniforms[i]
+        if !p_first { ctx.out.push_str(",\n") }
+        p_first = false
+        if u.is_sampler {
+            ctx.out.push_str("    ${u.val_msl_ty} ${u.msl_name} [[texture(${u.slot})]],\n")
+            ctx.out.push_str("    sampler _smp_${u.msl_name} [[sampler(${u.slot})]]")
+        } else if u.buf_msl_ty == u.val_msl_ty {
+            ctx.out.push_str("    constant ${u.buf_msl_ty} &${u.msl_name} [[buffer(${u.slot})]]")
+        } else {
+            ctx.out.push_str("    constant ${u.buf_msl_ty} &_raw_${u.msl_name} [[buffer(${u.slot})]]")
+        }
+    }
+    for i in 0u64..ctx.blocks.len() {
+        let b = ctx.blocks[i]
+        if !p_first { ctx.out.push_str(",\n") }
+        p_first = false
+        let as_qual = if !b.is_buffer { "constant" } else if b.readonly { "const device" } else { "device" }
+        if b.single_unsized {
+            let em = glsl_to_msl_type(b.unsized_elem_ty)
+            ctx.out.push_str("    $as_qual $em *${b.param_name} [[buffer(${b.slot})]]")
+        } else {
+            ctx.out.push_str("    $as_qual ${b.struct_msl_name} &${b.param_name} [[buffer(${b.slot})]]")
+        }
+    }
+    if next_size_idx > 0u32 {
+        if !p_first { ctx.out.push_str(",\n") }
+        ctx.out.push_str("    constant uint *_gl_sizes [[buffer(${SIZES_BUFFER_SLOT})]]")
+    }
+    ctx.out.push_str("\n) {\n")
+
+    ctx.indent = 1u32
+    ctx.in_main = true
+    // Local copies of inputs, outputs, bool uniforms, mutable globals, shareds, built-ins.
+    if stage == .Vertex {
+        ctx.out.push_str("    float4 gl_Position = float4(0.0f);\n")
+        if ctx.flags.uses_point_size {
+            ctx.out.push_str("    float gl_PointSize = 1.0f;\n")
+        }
+    }
+    for i in 0u64..ctx.inputs.len() {
+        let v = ctx.inputs[i]
+        if stage == .Vertex && is_int_or_uint_vec(v.glsl_ty) {
+            ctx.out.push_str("    ${v.msl_ty} ${v.msl_name} = ${v.msl_ty}(_in.${v.msl_name});\n")
+        } else {
+            ctx.out.push_str("    ${v.msl_ty} ${v.msl_name} = _in.${v.msl_name};\n")
+        }
+    }
+    for i in 0u64..ctx.outputs.len() {
+        let o = ctx.outputs[i]
+        ctx.out.push_str("    ${o.msl_ty} ${o.msl_name} = ${o.msl_ty}(0);\n")
+    }
+    for i in 0u64..ctx.uniforms.len() {
+        let u = ctx.uniforms[i]
+        if !u.is_sampler && u.buf_msl_ty != u.val_msl_ty {
+            ctx.out.push_str("    ${u.val_msl_ty} ${u.msl_name} = ${u.val_msl_ty}(_raw_${u.msl_name} != 0);\n")
+        }
+    }
+    for i in 0u64..ctx.shareds.len() {
+        let s = ctx.shareds[i]
+        ctx.out.push_str("    threadgroup ${s.msl_ty} ${s.msl_name}")
+        if s.array_len > 0 { ctx.out.push_str("[${s.array_len}]") }
+        ctx.out.push_str(";\n")
+    }
+    for i in 0u64..ctx.mut_globals.len() {
+        let m = ctx.mut_globals[i]
+        ctx.out.push_str("    ${m.msl_ty} ${m.msl_name}")
+        if m.array_len > 0 { ctx.out.push_str("[${m.array_len}]") }
+        if m.init >= 0 {
+            ctx.out.push_str(" = ")
+            ctx.emit_expr(m.init.to_u32())?
+        }
+        ctx.out.push_str(";\n")
+    }
+    if ctx.has_helpers {
+        ctx.emit_env_init(next_size_idx)
+    }
+
+    let main_body = ctx.unit.funcs[main_idx.to_u64()].body.clone()
+    ctx.push_scope()
+    for si in 0u64..main_body.len() {
+        ctx.emit_stmt(main_body[si])?
+    }
+    ctx.pop_scope()
+    if stage != .Compute {
+        ctx.push_indent()
+        ctx.emit_main_return()
+        ctx.out.push_str("\n")
+    }
+    ctx.out.push_str("}\n")
+    ctx.in_main = false
+
+    let msl = try { ctx.out.to_str()? } catch {
+        std.Malformed { .. } => fail .Failed { message: "generated MSL is not valid UTF-8" }
+    }
+
+    // Build `shader_types.OpenGlStageMetadata`.
+    let meta_in: Vec<shader_types.OpenGlVariable> = Vec.with_capacity(ctx.inputs.len())
+    for i in 0u64..ctx.inputs.len() {
+        let v = ctx.inputs[i]
+        meta_in.push(shader_types.OpenGlVariable {
+            name: v.name.clone()
+            location: v.location
+            explicit: v.explicit
+            lanes: v.lanes
+            noperspective: v.interp == .NoPerspective
+        })
+    }
+    let meta_out: Vec<shader_types.OpenGlVariable> = Vec.with_capacity(ctx.outputs.len())
+    for i in 0u64..ctx.outputs.len() {
+        let o = ctx.outputs[i]
+        meta_out.push(shader_types.OpenGlVariable {
+            name: o.name.clone()
+            location: o.location
+            explicit: o.explicit
+            lanes: if stage == .Fragment { 4u8 } else { o.lanes }
+            noperspective: o.interp == .NoPerspective
+        })
+    }
+    let meta_u: Vec<shader_types.OpenGlUniformBinding> = Vec.with_capacity(ctx.uniforms.len())
+    for i in 0u64..ctx.uniforms.len() {
+        let u = ctx.uniforms[i]
+        meta_u.push(shader_types.OpenGlUniformBinding {
+            uniform: shader_types.OpenGlUniform {
+                name: u.name.clone()
+                ty: u.meta_ty
+                location: u.location
+                unit: u.unit
+            }
+            slot: u.slot
+            sampler: if u.is_sampler { .Some(u.slot) } else { .None }
+        })
+    }
+    let meta_b: Vec<shader_types.OpenGlBlock> = Vec.with_capacity(ctx.blocks.len())
+    for i in 0u64..ctx.blocks.len() {
+        let b = ctx.blocks[i]
+        let kh = shader_types.KeyHasher.new("port-factory/opengl-block/v1")
+        kh.str(b.block_name)
+        kh.u32(b.min_bytes)
+        for fi in 0u64..b.fields.len() {
+            kh.str(b.fields[fi].name)
+            kh.str(b.fields[fi].ty.name)
+            kh.u32(b.fields[fi].ty.array_len.cast_unsigned())
+        }
+        meta_b.push(shader_types.OpenGlBlock {
+            name: b.block_name.clone()
+            layout_hash: kh.finish()
+            storage: b.is_buffer
+            binding: b.binding
+            slot: b.slot
+            min_bytes: b.min_bytes
+            writable: b.writable
+            size_index: b.size_index
+        })
+    }
+    let raw_src: [u8] = source
+    let metadata = shader_types.OpenGlStageMetadata {
+        build: .None
+        original_hash: shader_types.hash128(raw_src)
+        optimize
+        inputs: move meta_in
+        outputs: move meta_out
+        uniforms: move meta_u
+        blocks: move meta_b
+        sizes_words: next_size_idx
+        threadgroup: []
+    }
+    try { metadata.validate(stage)? } catch {
+        e => fail err_from_shader(e)
+    }
+    GlslTranslation {
+        msl
+        entry_point: entry_point.clone()
+        metadata
+        local_size: local_size_opt
+        cube_samplers
+    }
+}
+
+/// Compile GLSL `source` into an `opengl_metal`-linkable `ShaderProducer.Msl`
+/// `CompiledShader` with optional attribute/varying location hints.
+pub fn compile_glsl_with_hints(
+    source: str,
+    stage: shader_types.ShaderStage,
+    optimize: bool,
+    attrib_locs: Map<str, u32>,
+    varying_in_locs: Map<str, u32>,
+) -> shader_types.CompiledShader fails { OpenGlError } {
+    let tr = translate_glsl_with_hints(source, stage, optimize, attrib_locs, varying_in_locs)?
+    let msl_bytes = std.bytes.of_str(tr.msl)
+    let kh = shader_types.KeyHasher.new("port-factory/opengl-glsl-msl/v1")
+    kh.u32(stage.to_raw())
+    kh.u32(if optimize { 1u32 } else { 0u32 })
+    kh.str(tr.entry_point)
+    kh.u128(tr.metadata.original_hash)
+    kh.u128(shader_types.hash128(msl_bytes.view_of()))
+    let info: shader_types.StageInfo = match tr.local_size {
+        .Some(tg) => .Compute { threadgroup_size: tg }
+        .None => .None
+    }
+    shader_types.CompiledShader {
+        producer: .Msl
+        native_bindings: .Some(.OpenGl(Box.new(tr.metadata)))
+        metallib: msl_bytes
+        function_name: tr.entry_point.clone()
+        stage
+        reflection: shader_types.ShaderReflection {
+            stage
+            function_name: tr.entry_point
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info
+            json: build_reflection_json(tr.cube_samplers.view_of())
+        }
+        key: kh.finish()
+    }
+}

@@ -26,6 +26,8 @@ pub const MTL_VERTEX_FORMAT_FLOAT3: u32 = 30
 pub const MTL_VERTEX_FORMAT_FLOAT4: u32 = 31
 pub const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA: u32 = 42
 
+pub const MTL_PIXEL_FORMAT_B5G6R5_UNORM: u32 = 40
+
 pub const MTL_BLEND_FACTOR_ZERO: u8 = 0
 pub const MTL_BLEND_FACTOR_ONE: u8 = 1
 pub const MTL_BLEND_FACTOR_SRC_COLOR: u8 = 2
@@ -50,9 +52,18 @@ pub const MTL_BLEND_OP_MAX: u8 = 4
 
 pub const D3DFMT_A8R8G8B8: u32 = 21
 pub const D3DFMT_X8R8G8B8: u32 = 22
+pub const D3DFMT_R5G6B5: u32 = 23
 pub const D3DFMT_A8B8G8R8: u32 = 32
 pub const D3DFMT_X8B8G8R8: u32 = 33
 pub const D3DFMT_L8: u32 = 50
+pub const D3DFMT_D16_LOCKABLE: u32 = 70
+pub const D3DFMT_D32: u32 = 71
+pub const D3DFMT_D24S8: u32 = 75
+pub const D3DFMT_D24X8: u32 = 77
+pub const D3DFMT_D16: u32 = 80
+pub const D3DFMT_D32F_LOCKABLE: u32 = 82
+pub const D3DFMT_A16B16G16R16F: u32 = 113
+pub const D3DFMT_A32B32G32R32F: u32 = 116
 
 pub const D3DCULL_NONE: u32 = 1
 pub const D3DCULL_CW: u32 = 2
@@ -179,6 +190,41 @@ pub struct ValidatedRegions {
 pub struct VertexDescriptorParts {
     pub attrs: Vec<port_metal4.VertexAttrDesc>
     pub layouts: Vec<port_metal4.VertexLayoutDesc>
+}
+
+/// Result of `build_vertex_descriptors_v2` (with per-instance step function/rate).
+pub struct VertexDescriptorPartsV2 {
+    pub attrs: Vec<port_metal4.VertexAttrDesc>
+    pub layouts: Vec<port_metal4.VertexLayoutDescV2>
+}
+
+/// One render target descriptor in an extended MRT draw (`1..=4` targets).
+@derive(Copy, Eq, Show)
+pub struct MrtTarget {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub write_mask: u8 = D3DCOLORWRITEENABLE_ALL
+}
+
+/// Per-stream instancing configuration matching D3D9 `SetStreamSourceFreq`.
+/// Intentionally non-`Copy` (> 64 bytes).
+pub struct InstanceSpec {
+    pub count: u32 = 1
+    pub per_instance: [bool; 16] = [false; 16]
+    pub step_rate: [u32; 16] = [1; 16]
+}
+
+/// Default single-instance configuration with all streams stepping per-vertex.
+pub fn InstanceSpec.single() -> InstanceSpec {
+    InstanceSpec {}
+}
+
+/// Extended draw options supporting MRT (up to 4 color targets), extended color
+/// formats, and hardware instancing. Intentionally non-`Copy`.
+pub struct DrawExt {
+    pub targets: Vec<MrtTarget>
+    pub instance: InstanceSpec
 }
 
 // ---------------------------------------------------------------------------
@@ -345,17 +391,50 @@ pub fn Sampler.to_metal_desc(s: Sampler) -> port_metal4.SamplerDesc fails { Sm13
     }
 }
 
-/// Map a render-target `D3DFORMAT` to its Metal pixel format.
-/// `A8R8G8B8` (21) and `X8R8G8B8` (22) map to `BGRA8Unorm`; `A8B8G8R8` (32) maps to `RGBA8Unorm`.
+/// Map a render-target `D3DFORMAT` to its Metal 4 pixel format.
+/// Supports `A8R8G8B8`, `X8R8G8B8`, `R5G6B5`, `A8B8G8R8`, `X8B8G8R8`,
+/// `A16B16G16R16F`, and `A32B32G32R32F`.
 pub fn d3d_target_pixel_format(format: u32) -> u32 fails { Sm13Error } {
     match format {
         21 | 22 => port_metal4.PIXEL_FORMAT_BGRA8_UNORM
-        32 => port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        23 => MTL_PIXEL_FORMAT_B5G6R5_UNORM
+        32 | 33 => port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        113 => port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+        116 => port_metal4.PIXEL_FORMAT_RGBA32_FLOAT
         f => fail .Unsupported { message: "unsupported render target D3DFORMAT $f" }
     }
 }
 
-/// Map a sampled 2D texture `D3DFORMAT` (`21, 22, 32, 33, 50`) and sRGB flag to Metal state.
+/// Return the tightly-packed bytes per pixel for a supported render-target `D3DFORMAT`.
+pub fn d3d_target_bpp(format: u32) -> u64 fails { Sm13Error } {
+    match format {
+        23 => 2
+        21 | 22 | 32 | 33 => 4
+        113 => 8
+        116 => 16
+        f => fail .Unsupported { message: "unsupported render target D3DFORMAT $f" }
+    }
+}
+
+/// Return `true` iff `format` carries a writable alpha channel.
+pub fn d3d_target_has_alpha(format: u32) -> bool {
+    format == D3DFMT_A8R8G8B8
+        || format == D3DFMT_A8B8G8R8
+        || format == D3DFMT_A16B16G16R16F
+        || format == D3DFMT_A32B32G32R32F
+}
+
+/// Map a D3D8/9 depth-stencil `D3DFORMAT` to an Apple Silicon Metal 4 pixel format.
+/// `D24S8` promotes to `DEPTH32_STENCIL8`; depth-only formats promote to `DEPTH32_FLOAT`.
+pub fn d3d_depth_pixel_format(format: u32) -> u32 fails { Sm13Error } {
+    match format {
+        75 => port_metal4.PIXEL_FORMAT_DEPTH32_STENCIL8
+        70 | 71 | 77 | 80 | 82 => port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT
+        f => fail .Unsupported { message: "unsupported depth-stencil D3DFORMAT $f" }
+    }
+}
+
+/// Map a sampled 2D texture `D3DFORMAT` (`21, 22, 23, 32, 33, 50, 113, 116`) and sRGB flag to Metal state.
 pub fn d3d_texture_format(register: u16, format: u32, srgb: bool) -> TextureFormatInfo fails { Sm13Error } {
     let sw_alpha_one = port_metal4.pack_swizzle(
         port_metal4.SWIZZLE_RED,
@@ -374,12 +453,15 @@ pub fn d3d_texture_format(register: u16, format: u32, srgb: bool) -> TextureForm
         (21, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
         (22, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
         (22, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
+        (23, false) => TextureFormatInfo { pixel_format: MTL_PIXEL_FORMAT_B5G6R5_UNORM, bpp: 2, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
         (32, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
         (32, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
         (33, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
         (33, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
         (50, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_R8_UNORM, bpp: 1, swizzle_tag: 2, has_swizzle: true, swizzle: sw_luma }
         (50, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_R8_UNORM_SRGB, bpp: 1, swizzle_tag: 2, has_swizzle: true, swizzle: sw_luma }
+        (113, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, bpp: 8, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
+        (116, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA32_FLOAT, bpp: 16, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
         (f, _) => fail .Unsupported { message: "unsupported s$register texture D3DFORMAT $f" }
     }
 }
@@ -529,6 +611,34 @@ pub fn build_vertex_descriptors(
         }
     }
     VertexDescriptorParts { attrs, layouts }
+}
+
+/// Translate checked `Sm13VertexFetch` entries into deduplicated Metal v2 vertex
+/// attributes and layouts honoring `InstanceSpec`.
+pub fn build_vertex_descriptors_v2(
+    attributes: [pso_manifest.Sm13VertexFetch],
+    inst: InstanceSpec,
+) -> VertexDescriptorPartsV2 fails { Sm13Error } {
+    let parts = build_vertex_descriptors(attributes)?
+    let base = native_sm13.FIRST_VERTEX_BUFFER.to_u32()
+    let layouts: Vec<port_metal4.VertexLayoutDescV2> = Vec.with_capacity(parts.layouts.len())
+    for i in 0u64..parts.layouts.len() {
+        let l = parts.layouts[i]
+        let slot = (l.buffer_index - base).to_u64()
+        let per_inst = slot < 16u64 && inst.per_instance[slot]
+        let rate = if per_inst {
+            std.num.max(inst.step_rate[slot], 1u32)
+        } else {
+            1u32
+        }
+        layouts.push(port_metal4.VertexLayoutDescV2 {
+            buffer_index: l.buffer_index
+            stride: l.stride
+            step_function: if per_inst { port_metal4.VERTEX_STEP_PER_INSTANCE } else { port_metal4.VERTEX_STEP_PER_VERTEX }
+            step_rate: rate
+        })
+    }
+    VertexDescriptorPartsV2 { attrs: parts.attrs, layouts }
 }
 
 /// Construct a load-and-store `RenderPassColorDesc` for mip 0, slice 0 (preserving prior target bytes).
@@ -689,14 +799,19 @@ pub fn validate_stage_bindings(
     }
 }
 
-/// Validate `geometry` against vertex shader inputs and return canonical `Sm13VertexFetch` rows
-/// ordered identically to `vs.inputs`.
-pub fn Geometry.fetch(
+/// Validate `geometry` against vertex shader inputs and `InstanceSpec`, checking
+/// per-vertex streams against `vertex_count` and per-instance streams against
+/// `ceil(instance.count / step_rate)`.
+pub fn validate_geometry_instanced(
     g: Geometry,
     vs: native_sm13.Translation,
+    inst: InstanceSpec,
 ) -> Vec<pso_manifest.Sm13VertexFetch> fails { Sm13Error } {
     if g.vertex_count == 0u32 {
         fail .InvalidArgument { message: "empty vertex window" }
+    }
+    if inst.count == 0u32 {
+        fail .InvalidArgument { message: "instance count must be non-zero" }
     }
     let n: u64 = match g.indices {
         .Some(ix) => {
@@ -762,13 +877,20 @@ pub fn Geometry.fetch(
         if a.stream >= 16u16 {
             fail .InvalidArgument { message: "unbound stream ${a.stream} for v$n_reg" }
         }
-        let .Some(si) = slot_idx[a.stream.to_u64()] else {
+        let stream_slot = a.stream.to_u64()
+        let .Some(si) = slot_idx[stream_slot] else {
             fail .InvalidArgument { message: "unbound stream ${a.stream} for v$n_reg" }
         }
         let stream = g.streams[si]
         let width = a.size()?
         let end = a.offset.to_u64() + width.to_u64()
-        let span = try { port_bytes.checked_mul_u64(last_vertex, stream.stride.to_u64())? } catch {
+        let last_elem = if inst.per_instance[stream_slot] {
+            let rate = std.num.max(inst.step_rate[stream_slot], 1u32).to_u64()
+            (inst.count - 1u32).to_u64() / rate
+        } else {
+            last_vertex
+        }
+        let span = try { port_bytes.checked_mul_u64(last_elem, stream.stride.to_u64())? } catch {
             _ => fail .InvalidArgument { message: "v$n_reg out of range or unaligned in stream ${a.stream}" }
         }
         let max_byte = try { port_bytes.checked_add_u64(span, end)? } catch {
@@ -786,6 +908,42 @@ pub fn Geometry.fetch(
         })
     }
     fetch
+}
+
+/// Validate `geometry` against vertex shader inputs and return canonical `Sm13VertexFetch` rows
+/// ordered identically to `vs.inputs`.
+pub fn Geometry.fetch(
+    g: Geometry,
+    vs: native_sm13.Translation,
+) -> Vec<pso_manifest.Sm13VertexFetch> fails { Sm13Error } {
+    validate_geometry_instanced(g, vs, InstanceSpec.single())?
+}
+
+/// Validate pixel shader outputs for an MRT draw targeting `1..=4` color attachments.
+pub fn validate_mrt_outputs(ps: native_sm13.Translation, target_count: u64) fails { Sm13Error } {
+    if target_count == 0u64 || target_count > 4u64 {
+        fail .InvalidArgument { message: "MRT target count must be in 1..=4" }
+    }
+    if ps.outputs.is_empty() {
+        fail .Unsupported { message: "pixel shader must emit at least COLOR0" }
+    }
+    let has_c0 = false
+    for i in 0u64..ps.outputs.len() {
+        let .Some(sem) = ps.outputs[i].semantic else {
+            fail .Unsupported { message: "pixel shader output missing semantic" }
+        }
+        if sem == native_sm13.Semantic.color(0) {
+            has_c0 = true
+        } else if sem != native_sm13.Semantic.color(1)
+            && sem != native_sm13.Semantic.color(2)
+            && sem != native_sm13.Semantic.color(3)
+        {
+            fail .Unsupported { message: "native draw supports COLOR0..COLOR3 outputs only (no shader depth)" }
+        }
+    }
+    if !has_c0 {
+        fail .Unsupported { message: "pixel shader must emit COLOR0" }
+    }
 }
 
 /// Validate `raster` against target dimensions `(target_w, target_h)`.
@@ -867,8 +1025,8 @@ pub fn validate_pass_target(
         fail .InvalidArgument { message: "invalid D3DCOLORWRITEENABLE mask" }
     }
     // Check linkage, vertex layout, blend, and 2D sampler rules via `Sm13Recipe`
-    // (mapping `A8B8G8R8` (32) to `A8R8G8B8` (21) only for the 8-bit alpha rule).
-    let recipe_fmt = if pt.format == D3DFMT_A8B8G8R8 { D3DFMT_A8R8G8B8 } else { pt.format }
+    // (mapping extended formats to `A8R8G8B8`/`X8R8G8B8` for alpha-mask checking).
+    let recipe_fmt = if d3d_target_has_alpha(pt.format) { D3DFMT_A8R8G8B8 } else { D3DFMT_X8R8G8B8 }
     let attrs_copy: Vec<pso_manifest.Sm13VertexFetch> = Vec.with_capacity(fetch.len())
     for i in 0u64..fetch.len() {
         attrs_copy.push(fetch[i])
@@ -894,7 +1052,7 @@ pub fn validate_pass_target(
             fail .InvalidArgument { message: "vertex layout does not match the SM1-3 shader inputs" }
         }
     }
-    if pt.format == D3DFMT_X8R8G8B8 { write_mask & 7u8 } else { write_mask }
+    if d3d_target_has_alpha(pt.format) { write_mask } else { write_mask & 7u8 }
 }
 
 /// Build a `metal_core.pipeline.RenderPipelineDesc` from checked components.
