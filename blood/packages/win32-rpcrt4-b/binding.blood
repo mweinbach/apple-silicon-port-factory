@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/binding.rs and vector.rs helpers.
+// Component grammar and vector release adapted from Wine 12.0-rc2
+// dlls/rpcrt4/rpc_binding.c (Copyright 2001 Ove Kaven, TransGaming
+// Technologies, 2003 Mike Hearn, 2004 Filip Navara, 2006 CodeWeavers),
+// rpc_transport.c (Copyright 2001 Ove Kaven, 2003 Mike Hearn, 2004 Filip
+// Navara, 2006 Mike McCormack and Damjan Jovanovic), and include/rpcdce.h
+// (Copyright 2000 Francois Gouget).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// RPC string-binding grammar, owned `ncalrpc` binding descriptors, and
+/// `RpcBindingVectorFree`.
+namespace win32_rpcrt4_b
+
+priv const BINDING_DEFAULT_TIMEOUT: u32 = 5u32
+priv const BINDING_INFINITE_TIMEOUT: u32 = 10u32
+
+// ---------------------------------------------------------------------------
+// Bounded code-unit readers (never probe past the terminating NUL)
+// ---------------------------------------------------------------------------
+
+priv fn binding_bounded_u8(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let out: Vec<u8> = []
+    if input_va == 0u64 { return .Ok(move out) }
+    let limit = match known_heap_size(st, input_va) {
+        .Some(bytes) => if bytes < maximum { bytes } else { maximum }
+        .None => maximum
+    }
+    while out.len() < limit {
+        let .Some(addr) = checked_add64(input_va, out.len()) else { return .Err(RPC_INVALID_ARG) }
+        let page_rem = 4096u64 - (addr & 4095u64)
+        let rem = limit - out.len()
+        let count = if page_rem < rem { page_rem } else { rem }
+        if !mem_page_accessible(addr, count, false) { return .Err(RPC_INVALID_ARG) }
+        for i in 0u64..count {
+            let c = raw_rd_u8(addr + i)
+            if c == 0u8 { return .Ok(move out) }
+            out.push(c)
+        }
+    }
+    if limit < maximum { .Err(RPC_INVALID_ARG) } else { .Err(RPC_STRING_TOO_LONG) }
+}
+
+priv fn binding_bounded_u16(st: Rpcrt4BState, input_va: u64, maximum: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let out: Vec<u16> = []
+    if input_va == 0u64 { return .Ok(move out) }
+    let limit = match known_heap_size(st, input_va) {
+        .Some(bytes) => {
+            let units = bytes / 2u64
+            if units < maximum { units } else { maximum }
+        }
+        .None => maximum
+    }
+    while out.len() < limit {
+        let .Some(off) = checked_mul64(out.len(), 2u64) else { return .Err(RPC_INVALID_ARG) }
+        let .Some(addr) = checked_add64(input_va, off) else { return .Err(RPC_INVALID_ARG) }
+        let pr = (4096u64 - (addr & 4095u64)) / 2u64
+        let pr1 = if pr == 0u64 { 1u64 } else { pr }
+        let rem = limit - out.len()
+        let count = if pr1 < rem { pr1 } else { rem }
+        if !mem_page_accessible(addr, count * 2u64, false) { return .Err(RPC_INVALID_ARG) }
+        for i in 0u64..count {
+            let c = raw_rd_u16(addr + i * 2u64)
+            if c == 0u16 { return .Ok(move out) }
+            out.push(c)
+        }
+    }
+    if limit < maximum { .Err(RPC_INVALID_ARG) } else { .Err(RPC_STRING_TOO_LONG) }
+}
+
+priv fn binding_component_u8(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    binding_bounded_u8(st, input_va, MAX_STRING)
+}
+
+priv fn binding_component_u16(st: Rpcrt4BState, input_va: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    binding_bounded_u16(st, input_va, MAX_STRING)
+}
+
+// ---------------------------------------------------------------------------
+// Generic u16 code-unit grammar (shared by ANSI [0..255] and UTF-16)
+// ---------------------------------------------------------------------------
+
+priv fn is_quote_char(c: u16, endpoint: bool) -> bool {
+    if c == 92u16 || c == 64u16 || c == 58u16 || c == 91u16 || c == 93u16 { return true }
+    endpoint && (c == 44u16 || c == 61u16)
+}
+
+priv fn quote_units(mut out: Vec<u16>, field: [u16], endpoint: bool) {
+    for i in 0u64..field.len() {
+        let c = field[i]
+        if is_quote_char(c, endpoint) { out.push(92u16) }
+        out.push(c)
+    }
+}
+
+priv fn object_uuid_u16(obj: [u16]) -> Result<[u8; 16], i32> {
+    if obj.len() != 36u64 { return .Err(RPC_INVALID_STRING_UUID) }
+    let text: Vec<u8> = Vec.with_capacity(36u64)
+    for i in 0u64..36u64 {
+        if obj[i] > 127u16 { return .Err(RPC_INVALID_STRING_UUID) }
+        text.push(obj[i].to_u8())
+    }
+    uuid_parse_ascii(text.view_of())
+}
+
+priv fn compose_units_u16(obj: [u16], proto: [u16], addr: [u16], endpoint: [u16], options: [u16]) -> Result<Vec<u16>, i32> {
+    let out: Vec<u16> = []
+    if obj.len() > 0u64 {
+        let _ = object_uuid_u16(obj)?
+        for i in 0u64..obj.len() { out.push(obj[i]) }
+        out.push(64u16) // '@'
+    }
+    if proto.len() > 0u64 {
+        quote_units(mut out, proto, false)
+        out.push(58u16) // ':'
+    }
+    quote_units(mut out, addr, false)
+    if endpoint.len() > 0u64 || options.len() > 0u64 {
+        out.push(91u16) // '['
+        quote_units(mut out, endpoint, true)
+        if endpoint.len() > 0u64 && options.len() > 0u64 {
+            out.push(44u16) // ','
+        }
+        quote_units(mut out, options, false)
+        out.push(93u16) // ']'
+    }
+    if out.len() >= MAX_STRING { return .Err(RPC_STRING_TOO_LONG) }
+    .Ok(move out)
+}
+
+priv fn split_field_u16(s: [u16], mut pos: u64, delims: str) -> Result<(Vec<u16>, Option<u8>), i32> {
+    let out: Vec<u16> = []
+    while pos < s.len() {
+        let c = s[pos]
+        pos += 1u64
+        if c == 92u16 { // '\\'
+            if pos >= s.len() { return .Err(RPC_INVALID_STRING_BINDING) }
+            out.push(s[pos])
+            pos += 1u64
+        } else {
+            if c <= 127u16 {
+                let b = c.to_u8()
+                for d in 0u64..delims.len() {
+                    if delims.byte(d) == b { return .Ok((move out, .Some(b))) }
+                }
+            }
+            out.push(c)
+        }
+    }
+    .Ok((move out, .None))
+}
+
+priv fn eq_u16_ascii(a: [u16], lit: str) -> bool {
+    if a.len() != lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if a[i] != lit.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv struct BindingParts {
+    object: Vec<u16>
+    id: [u8; 16]
+    protocol: Vec<u16>
+    address: Vec<u16>
+    endpoint: Vec<u16>
+    options: Vec<u16>
+}
+
+priv fn split_binding_u16(s: [u16]) -> Result<BindingParts, i32> {
+    let pos: u64 = 0u64
+    let (first, sep0) = split_field_u16(s, mut pos, "@:[]")?
+    let obj: Vec<u16> = []
+    let id = NIL_UUID
+    let proto: Vec<u16> = []
+    match sep0 {
+        .Some(64u8) => {
+            id = object_uuid_u16(first.view_of())?
+            let (p, sep1) = split_field_u16(s, mut pos, "@:[]")?
+            if sep1 != .Some(58u8) { return .Err(RPC_INVALID_STRING_BINDING) }
+            obj = move first
+            proto = move p
+        }
+        .Some(58u8) => {
+            proto = move first
+        }
+        _ => return .Err(RPC_INVALID_STRING_BINDING)
+    }
+    let (addr, sep2) = split_field_u16(s, mut pos, "[]")?
+    if sep2 is .Some(93u8) { return .Err(RPC_INVALID_STRING_BINDING) }
+    let has_ep = false
+    let endpoint: Vec<u16> = []
+    let options: Vec<u16> = []
+    if sep2 is .Some(_) {
+        loop {
+            if pos < s.len() && s[pos] == 93u16 {
+                pos += 1u64
+                break
+            }
+            let (key, sep3) = split_field_u16(s, mut pos, "[]=,")?
+            let cur_sep = sep3
+            if cur_sep == .Some(61u8) {
+                let (val, next_sep) = split_field_u16(s, mut pos, "[],")?
+                cur_sep = next_sep
+                if eq_u16_ascii(key.view_of(), "endpoint") {
+                    if has_ep { return .Err(RPC_INVALID_STRING_BINDING) }
+                    has_ep = true
+                    endpoint = move val
+                } else {
+                    if options.len() > 0u64 { options.push(44u16) }
+                    for i in 0u64..key.len() { options.push(key[i]) }
+                    options.push(61u16)
+                    for i in 0u64..val.len() { options.push(val[i]) }
+                }
+            } else {
+                if has_ep { return .Err(RPC_INVALID_STRING_BINDING) }
+                has_ep = true
+                endpoint = move key
+            }
+            match cur_sep {
+                .Some(93u8) => break
+                .Some(44u8) => {}
+                _ => return .Err(RPC_INVALID_STRING_BINDING)
+            }
+        }
+        if pos != s.len() { return .Err(RPC_INVALID_STRING_BINDING) }
+    }
+    .Ok(BindingParts { object: move obj, id, protocol: move proto, address: move addr, endpoint: move endpoint, options: move options })
+}
+
+priv fn u8_to_u16_vec(v: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[i].to_u16()) }
+    out
+}
+
+priv fn u16_to_u8_vec(v: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[i].to_u8()) }
+    out
+}
+
+priv fn read_raw_units(st: Rpcrt4BState, va: u64, wide: bool) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if wide {
+        binding_component_u16(st, va)
+    } else {
+        let b = binding_component_u8(st, va)?
+        .Ok(u8_to_u16_vec(b.view_of()))
+    }
+}
+
+priv fn op_string_binding_compose(
+    st: Rpcrt4BState,
+    obj_va: u64,
+    proto_va: u64,
+    addr_va: u64,
+    ep_va: u64,
+    opt_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if out_va == 0u64 {
+        if obj_va == 0u64 && proto_va == 0u64 && addr_va == 0u64 && ep_va == 0u64 && opt_va == 0u64 {
+            return RPC_INVALID_ARG
+        }
+    } else {
+        if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+        raw_wr_u64(out_va, 0u64)
+    }
+    let f0 = match read_raw_units(st, obj_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let f1 = match read_raw_units(st, proto_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let f2 = match read_raw_units(st, addr_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let f3 = match read_raw_units(st, ep_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let f4 = match read_raw_units(st, opt_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let composed = match compose_units_u16(f0.view_of(), f1.view_of(), f2.view_of(), f3.view_of(), f4.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if out_va == 0u64 { return RPC_OK }
+    if wide {
+        put_rpc_wide(st, out_va, composed.view_of())
+    } else {
+        let bytes = u16_to_u8_vec(composed.view_of())
+        put_rpc_bytes(st, out_va, bytes.view_of())
+    }
+}
+
+priv fn alloc_binding_units(val: [u16], wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if wide {
+        let need = (val.len() + 1u64) * 2u64
+        let p = Rpcrt4BHost.heap_alloc(need, true)
+        if p != 0u64 {
+            let enc = std.bytes.Bytes.with_capacity(need)
+            for k in 0u64..val.len() { enc.push_u16_le(val[k]) }
+            enc.push_u16_le(0u16)
+            raw_write_bytes(p, enc.view_of())
+        }
+        p
+    } else {
+        let bytes = u16_to_u8_vec(val)
+        let p = Rpcrt4BHost.heap_alloc(bytes.len() + 1u64, true)
+        if p != 0u64 {
+            raw_write_bytes(p, bytes.view_of())
+            raw_wr_u8(p + bytes.len(), 0u8)
+        }
+        p
+    }
+}
+
+priv fn op_string_binding_parse(
+    st: Rpcrt4BState,
+    input_va: u64,
+    out0: u64,
+    out1: u64,
+    out2: u64,
+    out3: u64,
+    out4: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let outs: [u64; 5] = [out0, out1, out2, out3, out4]
+    for i in 0u64..5u64 {
+        if outs[i] != 0u64 && !accessible(st, outs[i], 8u64, true) { return RPC_INVALID_ARG }
+    }
+    for i in 0u64..5u64 {
+        if outs[i] != 0u64 { raw_wr_u64(outs[i], 0u64) }
+    }
+    if input_va == 0u64 { return RPC_INVALID_ARG }
+    for i in 0u64..5u64 {
+        if outs[i] == 0u64 { continue }
+        for j in 0u64..i {
+            if outs[j] != 0u64 && abs_diff64(outs[i], outs[j]) < 8u64 { return RPC_INVALID_ARG }
+        }
+    }
+    let raw = match read_raw_units(st, input_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let parts = match split_binding_u16(raw.view_of()) { .Ok(p) => move p, .Err(e) => return e }
+    let allocs: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..5u64 {
+        if outs[i] == 0u64 { continue }
+        let ptr: u64 = match i {
+            0u64 => alloc_binding_units(parts.object.view_of(), wide)
+            1u64 => alloc_binding_units(parts.protocol.view_of(), wide)
+            2u64 => alloc_binding_units(parts.address.view_of(), wide)
+            3u64 => alloc_binding_units(parts.endpoint.view_of(), wide)
+            _ => alloc_binding_units(parts.options.view_of(), wide)
+        }
+        if ptr == 0u64 {
+            for j in 0u64..5u64 {
+                if allocs[j] != 0u64 { let _ = Rpcrt4BHost.heap_free(allocs[j]) }
+            }
+            return RPC_OUT_OF_MEMORY
+        }
+        allocs[i] = ptr
+    }
+    for i in 0u64..5u64 {
+        if outs[i] != 0u64 { raw_wr_u64(outs[i], allocs[i]) }
+    }
+    RPC_OK
+}
+
+// ---------------------------------------------------------------------------
+// Owned binding descriptors & association refcounting
+// ---------------------------------------------------------------------------
+
+priv fn assoc_alloc(mut st: Rpcrt4BState) -> Result<u64, i32> {
+    let .Some(id) = checked_add64(st.assoc_last, 1u64) else { return .Err(RPC_OUT_OF_MEMORY) }
+    st.assoc_last = id
+    st.assoc_refs.insert(id, 1u64)
+    .Ok(id)
+}
+
+priv fn assoc_retain(mut st: Rpcrt4BState, id: u64) {
+    if id == 0u64 { return }
+    let cur = st.assoc_refs.lookup(id) ?? 0u64
+    if cur > 0u64 { st.assoc_refs.insert(id, cur + 1u64) }
+}
+
+priv fn assoc_release(mut st: Rpcrt4BState, id: u64) needs { Rpcrt4BHost } {
+    if id == 0u64 { return }
+    let .Some(cur) = st.assoc_refs.remove(id) else { return }
+    if cur > 1u64 {
+        st.assoc_refs.insert(id, cur - 1u64)
+    } else {
+        Rpcrt4BHost.context_association_drop(id)
+    }
+}
+
+priv fn binding_clone(desc: BindingDesc) -> BindingDesc {
+    let ent: Option<str> = match desc.entry {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    BindingDesc {
+        association: desc.association
+        object_text: desc.object_text.clone()
+        id: desc.id
+        protocol: desc.protocol.clone()
+        address: desc.address.clone()
+        endpoint: desc.endpoint.clone()
+        options: desc.options.clone()
+        com_timeout: desc.com_timeout
+        server: desc.server
+        dynamic: desc.dynamic
+        blocking_fn: desc.blocking_fn
+        auth_opaque: desc.auth_opaque
+        entry: move ent
+    }
+}
+
+priv fn binding_insert(mut st: Rpcrt4BState, move desc: BindingDesc) -> Result<u64, i32> {
+    let .Some(id) = checked_add64(st.binding_last, 1u64) else { return .Err(RPC_OUT_OF_MEMORY) }
+    st.binding_last = id
+    st.bindings.insert(id, move desc)
+    .Ok(id)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn parse_descriptor(mut st: Rpcrt4BState, input: str) -> Result<BindingDesc, i32> needs { Rpcrt4BHost } {
+    if input.len() >= MAX_STRING { return .Err(RPC_STRING_TOO_LONG) }
+    let in_b = str_to_bytes(input)
+    let in_u = u8_to_u16_vec(in_b.view_of())
+    let parts = split_binding_u16(in_u.view_of())?
+    let proto = u16_to_u8_vec(parts.protocol.view_of())
+    if !eq_u16_ascii(parts.protocol.view_of(), "ncalrpc") {
+        return .Err(protocol_classify_u8(proto.view_of()))
+    }
+    let addr = u16_to_u8_vec(parts.address.view_of())
+    let cname = str_to_bytes(Rpcrt4BHost.computer_name())
+    let dot: [u8; 1] = [46u8]
+    let lh = str_to_bytes("localhost")
+    if !addr.is_empty() && !eq_bytes(addr.view_of(), dot) && !eq_bytes_ci(addr.view_of(), lh.view_of()) && !eq_bytes_ci(addr.view_of(), cname.view_of()) {
+        return .Err(RPC_INVALID_NET_ADDR)
+    }
+    let ep_b = u16_to_u8_vec(parts.endpoint.view_of())
+    let ep_str = match (try std.text.from_utf8_slice(ep_b.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(RPC_INVALID_STRING_BINDING)
+    }
+    let opts = u16_to_u8_vec(parts.options.view_of())
+    if !opts.is_empty() || strip_prefix_ci(ep_str, "security=").is_some() {
+        return .Err(RPC_INVALID_NETWORK_OPTIONS)
+    }
+    if ep_str.contains("\\") { return .Err(RPC_INVALID_ENDPOINT_FORMAT) }
+    for i in 0u64..ep_b.len() {
+        if is_ascii_ws(ep_b[i]) { return .Err(RPC_INVALID_ENDPOINT_FORMAT) }
+    }
+    if (win32_rt_base.utf8_to_utf16le(ep_str).len() / 2u64) > 255u64 {
+        return .Err(RPC_INVALID_ENDPOINT_FORMAT)
+    }
+    let obj_b: Vec<u8> = if parts.id == NIL_UUID {
+        []
+    } else {
+        let raw_o = u16_to_u8_vec(parts.object.view_of())
+        let lo: Vec<u8> = Vec.with_capacity(raw_o.len())
+        for i in 0u64..raw_o.len() { lo.push(ascii_lower_byte(raw_o[i])) }
+        move lo
+    }
+    let assoc = assoc_alloc(mut st)?
+    .Ok(BindingDesc {
+        association: assoc
+        object_text: move obj_b
+        id: parts.id
+        protocol: move proto
+        address: move addr
+        endpoint: move ep_b
+        options: move opts
+        com_timeout: BINDING_DEFAULT_TIMEOUT
+        server: false
+        dynamic: false
+        blocking_fn: 0u64
+        auth_opaque: 0u64
+        entry: .None
+    })
+}
+
+priv fn publish_handle(out_va: u64, res: Result<u64, i32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(id) => {
+            raw_wr_u64(out_va, id)
+            RPC_OK
+        }
+        .Err(code) => {
+            raw_wr_u64(out_va, 0u64)
+            code
+        }
+    }
+}
+
+priv fn op_binding_from_string_a(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let res: Result<u64, i32> = match binding_component_u8(st, s_va) {
+        .Err(e) => .Err(e)
+        .Ok(bytes) => match (try std.text.from_utf8_slice(bytes.view_of())) {
+            .Err(_) => .Err(RPC_INVALID_STRING_BINDING)
+            .Ok(text) => match parse_descriptor(mut st, text) {
+                .Ok(desc) => binding_insert(mut st, move desc)
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    publish_handle(out_va, res)
+}
+
+priv fn op_binding_from_string_w(mut st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let res: Result<u64, i32> = match binding_component_u16(st, s_va) {
+        .Err(e) => .Err(e)
+        .Ok(units) => match u16_slice_to_str(units.view_of()) {
+            .Err(_) => .Err(RPC_INVALID_STRING_BINDING)
+            .Ok(text) => match parse_descriptor(mut st, text) {
+                .Ok(desc) => binding_insert(mut st, move desc)
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    publish_handle(out_va, res)
+}
+
+priv fn op_binding_copy(mut st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.remove(id) else {
+        raw_wr_u64(out_va, 0u64)
+        return RPC_INVALID_BINDING
+    }
+    let copy = binding_clone(desc)
+    let assoc = desc.association
+    st.bindings.insert(id, move desc)
+    match binding_insert(mut st, move copy) {
+        .Ok(new_id) => {
+            assoc_retain(mut st, assoc)
+            raw_wr_u64(out_va, new_id)
+            RPC_OK
+        }
+        .Err(code) => {
+            raw_wr_u64(out_va, 0u64)
+            code
+        }
+    }
+}
+
+/// Validate that `id` is a live `win32_rpcrt4_b` binding handle.
+pub fn binding_validate(st: Rpcrt4BState, id: u64) -> Result<(), i32> {
+    if st.bindings.contains(id) { .Ok(()) } else { .Err(RPC_INVALID_BINDING) }
+}
+
+/// Query whether binding handle `id` is a server-side call binding.
+pub fn binding_is_server(st: Rpcrt4BState, id: u64) -> Result<bool, i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    .Ok(desc.server)
+}
+
+/// Query the opaque association ID shared by copies of binding `id`.
+pub fn binding_association(st: Rpcrt4BState, id: u64) -> Result<u64, i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    .Ok(desc.association)
+}
+
+/// Query the opaque auth handle stored on client binding `id`.
+pub fn binding_get_auth_opaque(st: Rpcrt4BState, id: u64) -> Result<u64, i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    if desc.server { return .Err(RPC_WRONG_KIND) }
+    .Ok(desc.auth_opaque)
+}
+
+/// Store an opaque auth handle on client binding `id` (for `win32_rpcrt4_core`).
+pub fn binding_set_auth_opaque(mut st: Rpcrt4BState, id: u64, auth_id: u64) -> i32 {
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return RPC_WRONG_KIND
+    }
+    desc.auth_opaque = auth_id
+    st.bindings.insert(id, move desc)
+    RPC_OK
+}
+
+/// Discard binding handle `id` (releasing its association refcount).
+pub fn binding_discard(mut st: Rpcrt4BState, id: u64) -> bool needs { Rpcrt4BHost } {
+    let .Some(desc) = st.bindings.remove(id) else { return false }
+    assoc_release(mut st, desc.association)
+    true
+}
+
+priv fn op_binding_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, slot_va, 8u64, true) || !accessible(st, slot_va, 8u64, false) { return RPC_INVALID_ARG }
+    let id = raw_rd_u64(slot_va)
+    if Rpcrt4BHost.is_binding_borrowed(id) { return RPC_INVALID_BINDING }
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    raw_wr_u64(slot_va, 0u64)
+    assoc_release(mut st, desc.association)
+    RPC_OK
+}
+
+priv fn op_binding_reset(mut st: Rpcrt4BState, id: u64) -> i32 needs { Rpcrt4BHost } {
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return RPC_WRONG_KIND
+    }
+    if Rpcrt4BHost.is_binding_borrowed(id) {
+        st.bindings.insert(id, move desc)
+        return RPC_CALL_IN_PROGRESS
+    }
+    let old_assoc = desc.association
+    let new_assoc = match assoc_alloc(mut st) {
+        .Ok(a) => a
+        .Err(e) => {
+            st.bindings.insert(id, move desc)
+            return e
+        }
+    }
+    desc.endpoint = []
+    desc.dynamic = false
+    desc.association = new_assoc
+    st.bindings.insert(id, move desc)
+    assoc_release(mut st, old_assoc)
+    RPC_OK
+}
+
+priv fn binding_render_static(st: Rpcrt4BState, id: u64, exclude_dynamic: bool) -> Result<str, i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    let obj = u8_to_u16_vec(desc.object_text.view_of())
+    let proto = u8_to_u16_vec(desc.protocol.view_of())
+    let addr = u8_to_u16_vec(desc.address.view_of())
+    let ep: Vec<u16> = if exclude_dynamic && desc.dynamic { [] } else { u8_to_u16_vec(desc.endpoint.view_of()) }
+    let opt = u8_to_u16_vec(desc.options.view_of())
+    let composed = compose_units_u16(obj.view_of(), proto.view_of(), addr.view_of(), ep.view_of(), opt.view_of())?
+    let bytes = u16_to_u8_vec(composed.view_of())
+    match (try std.text.from_utf8_slice(bytes.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(RPC_INVALID_STRING_BINDING)
+    }
+}
+
+priv fn op_binding_to_string(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool, exclude_dynamic: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !exclude_dynamic && out_va == 0u64 {
+        return rpc_status_res(binding_validate(st, id))
+    }
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    if !exclude_dynamic { raw_wr_u64(out_va, 0u64) }
+    let text = match binding_render_static(st, id, exclude_dynamic) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        put_rpc_wide(st, out_va, units.view_of())
+    } else {
+        let bytes = str_to_bytes(text)
+        put_rpc_bytes(st, out_va, bytes.view_of())
+    }
+}
+
+priv fn op_mgmt_set_com_timeout(mut st: Rpcrt4BState, id: u64, value: u32) -> i32 {
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if value > BINDING_INFINITE_TIMEOUT {
+        st.bindings.insert(id, move desc)
+        return RPC_INVALID_TIMEOUT
+    }
+    desc.com_timeout = value
+    st.bindings.insert(id, move desc)
+    RPC_OK
+}
+
+priv fn op_mgmt_inq_com_timeout(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.get_view(id) else { return RPC_INVALID_BINDING }
+    raw_wr_u32(out_va, desc.com_timeout)
+    RPC_OK
+}
+
+priv fn op_binding_set_option(st: Rpcrt4BState, id: u64, option: u32) -> i32 {
+    if binding_validate(st, id) is .Err(e) { return e }
+    if option == 13u32 { RPC_WRONG_KIND } else { RPC_CANNOT_SUPPORT }
+}
+
+priv fn op_binding_inq_option(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    if binding_validate(st, id) is .Err(e) { return e }
+    RPC_CANNOT_SUPPORT
+}
+
+priv fn op_binding_vector_free(mut st: Rpcrt4BState, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, slot_va, 8u64, true) || !accessible(st, slot_va, 8u64, false) { return RPC_INVALID_ARG }
+    let vec_va = raw_rd_u64(slot_va)
+    if vec_va == 0u64 { return RPC_INVALID_ARG }
+    let .Some(size) = Rpcrt4BHost.heap_size(vec_va) else { return RPC_INVALID_ARG }
+    if !mem_page_accessible(vec_va, size, true) || ranges_overlap(vec_va, size, slot_va, 8u64) {
+        return RPC_INVALID_ARG
+    }
+    if size < 4u64 || !accessible(st, vec_va, 4u64, false) { return RPC_INVALID_ARG }
+    let count = raw_rd_u32(vec_va).to_u64()
+    let .Some(n1) = checked_add64(count, 1u64) else { return RPC_INVALID_ARG }
+    let .Some(bytes) = checked_mul64(n1, 8u64) else { return RPC_INVALID_ARG }
+    if size < bytes || bytes > NDR_LIMIT || !mem_page_accessible(vec_va, bytes, false) {
+        return RPC_INVALID_ARG
+    }
+    let live: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 1u64..=count {
+        let h = raw_rd_u64(vec_va + i * 8u64)
+        if h == 0u64 { continue }
+        if !seen.insert(h) { return RPC_INVALID_ARG }
+        if !st.bindings.contains(h) || Rpcrt4BHost.is_binding_borrowed(h) { return RPC_INVALID_BINDING }
+        live.push(h)
+    }
+    if !Rpcrt4BHost.heap_free(vec_va) { return RPC_INVALID_ARG }
+    raw_wr_u64(slot_va, 0u64)
+    let assocs: Vec<u64> = []
+    for i in 0u64..live.len() {
+        if st.bindings.remove(live[i]) is .Some(desc) {
+            assocs.push(desc.association)
+        }
+    }
+    for i in 0u64..assocs.len() {
+        assoc_release(mut st, assocs[i])
+    }
+    RPC_OK
+}
+
+priv fn binding_object_uuid(st: Rpcrt4BState, id: u64) -> Result<[u8; 16], i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    .Ok(desc.id)
+}
+
+priv fn op_binding_inq_object(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
+    match binding_object_uuid(st, id) {
+        .Ok(u) => {
+            raw_wr_uuid(out_va, u)
+            RPC_OK
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn op_binding_set_object(mut st: Rpcrt4BState, id: u64, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(val) = uuid_read_inputs1(st, obj_va, 0u64) else { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return RPC_WRONG_KIND
+    }
+    desc.id = val
+    desc.object_text = if val == NIL_UUID { [] } else { str_to_bytes(format_uuid_bare(val, false)) }
+    st.bindings.insert(id, move desc)
+    RPC_OK
+}
+
+priv fn op_i_rpc_binding_set_async(mut st: Rpcrt4BState, id: u64, blocking_fn: u64) -> i32 needs { Rpcrt4BHost } {
+    if blocking_fn != 0u64 && !Rpcrt4BHost.valid_callback(blocking_fn) { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return RPC_WRONG_KIND
+    }
+    desc.blocking_fn = blocking_fn
+    st.bindings.insert(id, move desc)
+    RPC_OK
+}
+
+priv fn op_binding_server_from_client(mut st: Rpcrt4BState, raw_id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let id = current_or_explicit(raw_id)
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.remove(id) else {
+        raw_wr_u64(out_va, 0u64)
+        return RPC_INVALID_BINDING
+    }
+    let is_srv = desc.server
+    let copy = binding_clone(desc)
+    st.bindings.insert(id, move desc)
+    if !is_srv {
+        raw_wr_u64(out_va, 0u64)
+        return RPC_INVALID_BINDING
+    }
+    let assoc = match assoc_alloc(mut st) {
+        .Ok(a) => a
+        .Err(e) => {
+            raw_wr_u64(out_va, 0u64)
+            return e
+        }
+    }
+    copy.server = false
+    copy.association = assoc
+    copy.dynamic = false
+    copy.endpoint = []
+    copy.object_text = []
+    copy.id = NIL_UUID
+    copy.auth_opaque = 0u64
+    copy.blocking_fn = 0u64
+    copy.entry = .None
+    publish_handle(out_va, binding_insert(mut st, move copy))
+}
+
+priv fn op_ns_binding_set_entry(mut st: Rpcrt4BState, id: u64, syntax: u32, name_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if syntax != 0u32 && syntax != 3u32 { return RPC_UNSUPPORTED_NAME_SYNTAX }
+    let text = if wide {
+        match binding_component_u16(st, name_va) {
+            .Ok(u) => match u16_slice_to_str(u.view_of()) { .Ok(s) => move s, .Err(e) => return e }
+            .Err(e) => return e
+        }
+    } else {
+        match binding_component_u8(st, name_va) {
+            .Ok(b) => match (try std.text.from_utf8_slice(b.view_of())) { .Ok(s) => move s, .Err(_) => return RPC_INVALID_ARG }
+            .Err(e) => return e
+        }
+    }
+    let .Some(desc) = st.bindings.remove(id) else { return RPC_INVALID_BINDING }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return RPC_WRONG_KIND
+    }
+    desc.entry = if text.is_empty() { .None } else { .Some(move text) }
+    st.bindings.insert(id, move desc)
+    RPC_OK
+}
+
+priv fn op_ns_binding_inq_entry(st: Rpcrt4BState, id: u64, syntax: u32, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if syntax != 0u32 && syntax != 3u32 { return RPC_UNSUPPORTED_NAME_SYNTAX }
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let .Some(desc) = st.bindings.get_view(id) else { return RPC_INVALID_BINDING }
+    let .Some(name) = desc.entry else { return RPC_NO_ENTRY_NAME }
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(name)
+        put_rpc_wide(st, out_va, units.view_of())
+    } else {
+        let bytes = str_to_bytes(name)
+        put_rpc_bytes(st, out_va, bytes.view_of())
+    }
+}
+
+/// Inspect client `ncalrpc` peer metadata for binding `id`.
+pub fn binding_peer(st: Rpcrt4BState, id: u64) -> Result<BindingPeer, i32> {
+    let .Some(desc) = st.bindings.get_view(id) else { return .Err(RPC_INVALID_BINDING) }
+    if desc.server { return .Err(RPC_WRONG_KIND) }
+    let addr = match (try std.text.from_utf8_slice(desc.address.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(RPC_INVALID_STRING_BINDING)
+    }
+    let ep = match (try std.text.from_utf8_slice(desc.endpoint.view_of())) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(RPC_INVALID_STRING_BINDING)
+    }
+    .Ok(BindingPeer { address: move addr, endpoint: move ep, dynamic: desc.dynamic })
+}
+
+/// Create a local `ncalrpc` binding handle (for `win32_rpcrt4_core` endpoint/server/names).
+pub fn binding_create_local(
+    mut st: Rpcrt4BState,
+    address: str,
+    endpoint: str,
+    spec: LocalBindingSpec,
+    entry: Option<str>,
+) -> Result<u64, i32> needs { Rpcrt4BHost } {
+    let desc = parse_descriptor(mut st, "ncalrpc:")?
+    desc.address = str_to_bytes(address)
+    desc.endpoint = str_to_bytes(endpoint)
+    desc.dynamic = spec.dynamic
+    desc.server = spec.server
+    desc.id = spec.object
+    desc.object_text = if spec.object == NIL_UUID { [] } else { str_to_bytes(format_uuid_bare(spec.object, false)) }
+    desc.entry = match entry {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    binding_insert(mut st, move desc)
+}
+
+/// Bind a dynamically resolved endpoint onto partial client binding `id`.
+pub fn binding_resolve_endpoint(mut st: Rpcrt4BState, id: u64, object: [u8; 16], endpoint: str) -> Result<(), i32> {
+    let .Some(desc) = st.bindings.remove(id) else { return .Err(RPC_INVALID_BINDING) }
+    if desc.server {
+        st.bindings.insert(id, move desc)
+        return .Err(RPC_WRONG_KIND)
+    }
+    if desc.id != object {
+        st.bindings.insert(id, move desc)
+        return .Err(RPC_INVALID_BINDING)
+    }
+    if desc.endpoint.is_empty() {
+        desc.endpoint = str_to_bytes(endpoint)
+        desc.dynamic = true
+    }
+    st.bindings.insert(id, move desc)
+    .Ok(())
+}
+
+priv fn op_i_rpc_binding_inq_dynamic_ep(st: Rpcrt4BState, id: u64, out_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    let peer = match binding_peer(st, id) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    if !peer.dynamic {
+        raw_wr_u64(out_va, 0u64)
+        return RPC_OK
+    }
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(peer.endpoint)
+        put_rpc_wide(st, out_va, units.view_of())
+    } else {
+        let bytes = str_to_bytes(peer.endpoint)
+        put_rpc_bytes(st, out_va, bytes.view_of())
+    }
+}
+
+priv fn op_i_rpc_binding_inq_security_context(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    if binding_validate(st, id) is .Err(e) { return e }
+    RPC_NO_CONTEXT_AVAILABLE
+}
+
+priv fn op_i_rpc_binding_inq_transport_type(st: Rpcrt4BState, id: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
+    if binding_validate(st, id) is .Err(e) { return e }
+    raw_wr_u32(out_va, 4u32) // TRANSPORT_TYPE_LPC
+    RPC_OK
+}

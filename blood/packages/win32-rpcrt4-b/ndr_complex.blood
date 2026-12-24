@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/stub/complex.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ndr_marshall.c (Copyright 2002 Greg
+// Turner, 2003-2006 CodeWeavers). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Checked complex NDR32 structures (`FC_BOGUS_STRUCT`) and arrays (`FC_BOGUS_ARRAY`).
+namespace win32_rpcrt4_b
+
+@derive(Copy, Eq, Show)
+priv struct NdrField {
+    memory: u64
+    wire: u64
+    native: u64
+    bytes: u64
+    fc: u8
+}
+
+priv struct NdrComplexPlan {
+    is_arr: bool
+    align: u64
+    native: u64
+    bytes: u64
+    fields: Vec<NdrField>
+    checks: CorrChecks
+    default_count: u64
+    maximum: Option<CorrBound>
+    actual: Option<CorrBound>
+}
+
+@derive(Copy, Eq, Show)
+priv struct NdrComplexSpan {
+    cursor: u64
+    header: u64
+    data: u64
+    end: u64
+    maximum: u64
+    offset: u64
+    actual: u64
+}
+
+priv fn ndr_field_encode(f: NdrField, src: u64, dst: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    let val = src + f.memory
+    if f.fc == 13u8 && raw_rd_u32(val) > 0x7FFFu32 {
+        return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+    }
+    raw_move(dst + f.wire, val, f.bytes)
+    .Ok(())
+}
+
+priv fn ndr_field_decode(f: NdrField, src: u64, dst: u64) needs { port_guest_mem.GuestMemSys } {
+    let val = src + f.wire
+    let tgt = dst + f.memory
+    raw_move(tgt, val, f.bytes)
+    if f.native > f.bytes {
+        let ext = if f.fc == 0xB8u8 && (raw_rd_u8(val + 3u64) & 0x80u8) != 0u8 {
+            0xFFu8
+        } else {
+            0u8
+        }
+        raw_fill(tgt + f.bytes, ext, f.native - f.bytes)
+    }
+}
+
+priv fn cplx_independent(st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_rd_u32(st, stub, 80u64)? != 0u32
+        || ndr_rd_u64(st, stub, 88u64)? != 0u64
+        || ndr_rd_u32(st, stub, 188u64)? != 0u32
+    {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok(())
+}
+
+priv fn cplx_pointer_table(st: Rpcrt4BState, stub: u64, relative: u16) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if relative == 0u16 {
+        return .Ok(.None)
+    }
+    let offset = 6u64 + relative.to_u64()
+    if offset <= 8u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    cplx_independent(st, stub)?
+    .Ok(.Some(offset))
+}
+
+priv fn cplx_parse_opt_bound(
+    st: Rpcrt4BState,
+    checks: CorrChecks,
+    stub: u64,
+    format: u64,
+    at: u64,
+    variance: bool
+) -> Result<(CorrChecks, Option<CorrBound>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_rd_u32(st, format, at)? == 0xFFFF_FFFFu32 {
+        return .Ok((checks, .None))
+    }
+    let (nc, nb) = corr_checks_parse(st, checks, stub, format, at, variance)?
+    .Ok((nc, .Some(nb)))
+}
+
+priv fn cplx_plan_parse(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<NdrComplexPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    cplx_plan_parse_body(st, is_arr, stub, format, .None)
+}
+
+priv fn cplx_plan_parse_body(
+    st: Rpcrt4BState,
+    is_arr: bool,
+    stub: u64,
+    format: u64,
+    pointers: Option<u64>
+) -> Result<NdrComplexPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc0 = ndr_rd_u8(st, format, 0u64)?
+    let flags = ndr_rd_u8(st, format, 1u64)?
+    let align = flags.to_u64() + 1u64
+    if align != 1u64 && align != 2u64 && align != 4u64 && align != 8u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let size = ndr_rd_u16(st, format, 2u64)?.to_u64()
+    let checks = corr_checks_empty()
+    let pos = 0u64
+    let maximum: Option<CorrBound> = .None
+    let actual: Option<CorrBound> = .None
+    if !is_arr && fc0 == 0x1Au8 {
+        if ndr_rd_u16(st, format, 4u64)? != 0u16 || (pointers.is_none() && ndr_rd_u16(st, format, 6u64)? != 0u16) {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        pos = 8u64
+    } else if is_arr && fc0 == 0x21u8 {
+        let stride = val_stride(st, stub)?
+        let (nc0, m0) = cplx_parse_opt_bound(st, checks, stub, format, 4u64, false)?
+        let (nc1, a0) = cplx_parse_opt_bound(st, nc0, stub, format, 4u64 + stride, true)?
+        checks = nc1
+        maximum = m0
+        actual = a0
+        pos = 4u64 + 2u64 * stride
+    } else {
+        return .Err(RPC_INTERNAL_ERROR)
+    }
+    let memory = 0u64
+    let wire = 0u64
+    let fields: Vec<NdrField> = []
+    let member_align = 1u64
+    let has_ptr_field = false
+    while true {
+        if pos > 65535u64 || memory > NDR_LIMIT || wire > NDR_LIMIT {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if pointers is .Some(table) {
+            if pos >= table {
+                return .Err(RPC_CANNOT_SUPPORT)
+            }
+        }
+        let fc = ndr_rd_u8(st, format, pos)?
+        pos = pos + 1u64
+        if fc == 0x5Bu8 {
+            break
+        }
+        if fc == 0x5Cu8 {
+            continue
+        }
+        if fc >= 0x37u8 && fc <= 0x39u8 {
+            memory = ndr_next_mult(memory, 2u64 << (fc - 0x37u8).to_u64())?
+            continue
+        }
+        if fc >= 0x3Du8 && fc <= 0x43u8 {
+            memory = memory + (fc - 0x3Cu8).to_u64()
+            continue
+        }
+        let f_bytes = 0u64
+        let f_native = 0u64
+        if fc == 0x36u8 && pointers.is_some() && align >= 4u64 {
+            wire = ndr_next_mult(wire, 4u64)?
+            f_bytes = 4u64
+            f_native = 8u64
+            has_ptr_field = true
+        } else if fc == 0x4Cu8 {
+            memory = memory + ndr_rd_u8(st, format, pos)?.to_u64()
+            let delta = ndr_rd_i16(st, format, pos + 1u64)?
+            let target = ndr_relative(format, pos + 1u64, delta)?
+            pos = pos + 3u64
+            let (a, s) = ndr_val_flat_arm(st, stub, target)?
+            if a > align {
+                return .Err(RPC_CANNOT_SUPPORT)
+            }
+            if a > member_align {
+                member_align = a
+            }
+            wire = ndr_next_mult(wire, a)?
+            f_bytes = s
+            f_native = s
+        } else {
+            let (bw, bn) = ndr_scalar_layout(fc)?
+            f_bytes = bw
+            f_native = bn
+        }
+        fields.push(NdrField { memory: memory, wire: wire, native: f_native, bytes: f_bytes, fc: fc })
+        memory = memory + f_native
+        wire = wire + f_bytes
+    }
+    if fields.len() == 0u64 || (!is_arr && memory > size) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if pointers.is_some() && !has_ptr_field {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if is_arr && (wire % member_align) != 0u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok(NdrComplexPlan {
+        is_arr: is_arr
+        align: align
+        native: if is_arr { memory } else { size }
+        bytes: wire
+        fields: move fields
+        checks: checks
+        default_count: if is_arr { size } else { 1u64 }
+        maximum: maximum
+        actual: actual
+    })
+}
+
+priv fn cplx_head(p: NdrComplexPlan, cursor: u64) -> Result<(u64, u64), i32> {
+    let n = (if p.maximum.is_some() { 4u64 } else { 0u64 })
+        + (if p.actual.is_some() { 8u64 } else { 0u64 })
+    let header = if n == 0u64 { cursor } else { ndr_next_mult(cursor, 4u64)? }
+    let data = ndr_next_mult(ndr_add64(header, n)?, p.align)?
+    .Ok((header, data))
+}
+
+priv fn cplx_span(p: NdrComplexPlan, cursor: u64, maximum: u64, offset: u64, actual: u64) -> Result<NdrComplexSpan, i32> {
+    if p.native == 0u64 || p.bytes == 0u64 {
+        if maximum > 0u64 && p.native == 0u64 { return .Err(RPC_INVALID_BOUND) }
+    }
+    let max_cap = if p.native == 0u64 { NDR_LIMIT } else { NDR_LIMIT / p.native }
+    let act_cap = if p.bytes == 0u64 { NDR_LIMIT } else { NDR_LIMIT / p.bytes }
+    if maximum > max_cap || actual > act_cap || offset > maximum || actual > maximum - offset {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if p.maximum is .Some(mb) {
+        if mb.kind == 0u8 && mb.fixed != maximum { return .Err(RPC_INVALID_BOUND) }
+    }
+    if p.actual is .Some(ab) {
+        if ab.kind == 0u8 && ab.fixed != actual { return .Err(RPC_INVALID_BOUND) }
+    }
+    let (header, data) = cplx_head(p, cursor)?
+    let end = ndr_add64(data, actual * p.bytes)?
+    .Ok(NdrComplexSpan {
+        cursor: cursor, header: header, data: data, end: end,
+        maximum: maximum, offset: offset, actual: actual
+    })
+}
+
+priv fn cplx_outgoing(st: Rpcrt4BState, p: NdrComplexPlan, stub: u64, memory: u64, cursor: u64) -> Result<NdrComplexSpan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let maximum = match p.maximum {
+        .Some(c) => ndr_bound_get(st, c, stub, memory, false)?
+        .None => p.default_count
+    }
+    let actual = match p.actual {
+        .Some(c) => ndr_bound_get(st, c, stub, memory, true)?
+        .None => maximum
+    }
+    cplx_span(p, cursor, maximum, 0u64, actual)
+}
+
+priv fn cplx_incoming(st: Rpcrt4BState, p: NdrComplexPlan, stub: u64) -> Result<NdrComplexSpan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let cursor = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    let (header, data) = cplx_head(p, cursor)?
+    if ndr_window(st, stub, 1u64, data - cursor, false)?.cursor != cursor {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let maximum = if p.maximum.is_some() { ndr_rd_u32(st, header, 0u64)?.to_u64() } else { p.default_count }
+    let offset = 0u64
+    let actual = maximum
+    if p.actual.is_some() {
+        let voff = if p.maximum.is_some() { 4u64 } else { 0u64 }
+        offset = ndr_rd_u32(st, header, voff)?.to_u64()
+        actual = ndr_rd_u32(st, header, voff + 4u64)?.to_u64()
+    }
+    let span = cplx_span(p, cursor, maximum, offset, actual)?
+    if ndr_window(st, stub, 1u64, span.end - cursor, false)?.cursor != cursor {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    corr_checks_validate(st, p.checks, stub, maximum, actual, false)?
+    .Ok(span)
+}
+
+priv fn cplx_save_counts(p: NdrComplexPlan, stub: u64, span: NdrComplexSpan) needs { port_guest_mem.GuestMemSys } {
+    if p.is_arr {
+        raw_wr_u64(stub + STUB_MAX_COUNT, span.maximum)
+        raw_wr_u32(stub + STUB_OFFSET, span.offset.to_u32())
+        raw_wr_u32(stub + STUB_OFFSET + 4u64, span.actual.to_u32())
+    }
+}
+
+priv fn ndr_complex_wire_end(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_wire_end(st, stub, format)
+    }
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    .Ok(cplx_incoming(st, plan, stub)?.end)
+}
+
+priv fn ndr_complex_output_size(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let capacity = match plan.maximum {
+        .Some(b) => ndr_bound_output_count(st, b, stub)?
+        .None => plan.default_count
+    }
+    if plan.native > 0u64 && capacity > NDR_LIMIT / plan.native {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if plan.actual is .Some(ab) {
+        if ab.kind == 0u8 && ab.fixed > capacity {
+            return .Err(RPC_INVALID_BOUND)
+        }
+    }
+    .Ok(plan.native * capacity)
+}
+
+priv fn ndr_complex_buffer_size(st: Rpcrt4BState, is_arr: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_buffer_size(st, stub, memory, format)
+    }
+    ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let span = cplx_outgoing(st, plan, stub, memory, ndr_rd_u32(st, stub, STUB_LENGTH)?.to_u64())?
+    let end = ndr_try_u32(span.end)?
+    cplx_save_counts(plan, stub, span)
+    raw_wr_u32(stub + STUB_LENGTH, end)
+    .Ok(())
+}
+
+priv fn ndr_complex_memory_size(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_memory_size(st, stub, format)
+    }
+    ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let span = cplx_incoming(st, plan, stub)?
+    let size = (plan.native * span.maximum).to_u32()
+    let total = ndr_add32(ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)?, size)?
+    cplx_save_counts(plan, stub, span)
+    raw_wr_u32(stub + STUB_MEMORY_SIZE, total)
+    raw_wr_u64(stub + STUB_BUFFER, span.end)
+    .Ok(if is_arr { total } else { size })
+}
+
+priv fn ndr_complex_marshal(mut st: Rpcrt4BState, is_arr: bool, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_marshal(mut st, stub, memory, format)
+    }
+    ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let span = cplx_outgoing(st, plan, stub, memory, ndr_rd_u64(st, stub, STUB_BUFFER)?)?
+    let total_len = span.end - span.cursor
+    if ndr_window(st, stub, 1u64, total_len, true)?.cursor != span.cursor {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if span.actual != 0u64 {
+        ndr_access(st, memory, span.actual * plan.native, false)?
+    }
+    if total_len > 0u64 {
+        let out = scratch_alloc(mut st, total_len)
+        if out == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        let header = out + (span.header - span.cursor)
+        if plan.maximum.is_some() {
+            raw_wr_u32(header, span.maximum.to_u32())
+        }
+        if plan.actual.is_some() {
+            let voff = if plan.maximum.is_some() { 4u64 } else { 0u64 }
+            raw_wr_u32(header + voff, 0u32)
+            raw_wr_u32(header + voff + 4u64, span.actual.to_u32())
+        }
+        let enc_err: Option<i32> = .None
+        for i in 0u64..span.actual {
+            let src = memory + i * plan.native
+            let dst = out + (span.data - span.cursor) + i * plan.bytes
+            for j in 0u64..plan.fields.len() {
+                if ndr_field_encode(plan.fields[j], src, dst) is .Err(e) {
+                    enc_err = .Some(e)
+                    break
+                }
+            }
+            if enc_err.is_some() {
+                break
+            }
+        }
+        if enc_err is .Some(e) {
+            scratch_free(mut st, out)
+            return .Err(e)
+        }
+        raw_move(span.cursor, out, total_len)
+        scratch_free(mut st, out)
+    }
+    cplx_save_counts(plan, stub, span)
+    raw_wr_u64(stub + STUB_BUFFER, span.end)
+    .Ok(0u64)
+}
+
+priv fn ndr_complex_unmarshal(mut st: Rpcrt4BState, is_arr: bool, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_unmarshal(mut st, stub, slot, format, force)
+    }
+    ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    ndr_access(st, slot, 8u64, true)?
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let span = cplx_incoming(st, plan, stub)?
+    let dst = ndr_rd_u64(st, slot, 0u64)?
+    let fresh = force || dst == 0u64
+    let capacity = plan.native * span.maximum
+    let packed_len = span.actual * plan.bytes
+    let packed = 0u64
+    if packed_len > 0u64 {
+        packed = scratch_alloc(mut st, packed_len)
+        if packed == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        raw_move(packed, span.data, packed_len)
+        for j in 0u64..plan.fields.len() {
+            let f = plan.fields[j]
+            if f.fc == 13u8 {
+                for i in 0u64..span.actual {
+                    if (raw_rd_u8(packed + i * plan.bytes + f.wire + 1u64) & 0x80u8) != 0u8 {
+                        scratch_free(mut st, packed)
+                        return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+                    }
+                }
+            }
+        }
+    }
+    if fresh {
+        dst = match ndr_allocate(mut st, stub, capacity) {
+            .Ok(p) => p
+            .Err(e) => {
+                scratch_free(mut st, packed)
+                return .Err(e)
+            }
+        }
+        let ok_res: Result<NdrComplexSpan, i32> = match ndr_access(st, stub, STUB_OFFSET + 8u64, true) {
+            .Err(e) => .Err(e)
+            .Ok(()) => match ndr_access(st, slot, 8u64, true) {
+                .Err(e) => .Err(e)
+                .Ok(()) => cplx_incoming(st, plan, stub)
+            }
+        }
+        match ok_res {
+            .Ok(s2) => {
+                if s2 != span {
+                    scratch_free(mut st, packed)
+                    return .Err(RPC_BAD_STUB_DATA)
+                }
+            }
+            .Err(e) => {
+                scratch_free(mut st, packed)
+                return .Err(e)
+            }
+        }
+    }
+    if ndr_access(st, dst, capacity, true) is .Err(e) {
+        scratch_free(mut st, packed)
+        return .Err(e)
+    }
+    let existing: Option<(u64, u64)> = if fresh { .None } else { .Some((dst, capacity)) }
+    if corr_checks_enqueue(mut st, plan.checks, stub, span.maximum, span.actual, existing) is .Err(e) {
+        scratch_free(mut st, packed)
+        return .Err(e)
+    }
+    if fresh {
+        raw_zero(dst, capacity)
+    }
+    for i in 0u64..span.actual {
+        let src = packed + i * plan.bytes
+        let base = dst + (i + span.offset) * plan.native
+        for j in 0u64..plan.fields.len() {
+            ndr_field_decode(plan.fields[j], src, base)
+        }
+    }
+    scratch_free(mut st, packed)
+    raw_wr_u64(slot, dst)
+    cplx_save_counts(plan, stub, span)
+    raw_wr_u64(stub + STUB_BUFFER, span.end)
+    .Ok(0u64)
+}
+
+priv fn ndr_complex_free(mut st: Rpcrt4BState, is_arr: bool, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_def_present(st, is_arr, stub, format)? {
+        return ndr_def_free(mut st, stub, memory, format)
+    }
+    ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    let plan = cplx_plan_parse(st, is_arr, stub, format)?
+    let span = cplx_outgoing(st, plan, stub, memory, 0u64)?
+    cplx_save_counts(plan, stub, span)
+    .Ok(())
+}

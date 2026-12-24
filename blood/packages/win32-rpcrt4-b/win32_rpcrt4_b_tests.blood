@@ -1,0 +1,959 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs and submodules.
+// Local API semantics adapted from Wine 12.0-rc2 dlls/rpcrt4/
+// (Copyright 2000 Huw D M Davies for CodeWeavers, 2001 Ove Kaven,
+// 2002 Greg Turner, 2007 Robert Shearman for CodeWeavers,
+// 2009 Alexandre Julliard). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_rpcrt4_b`: catalog integrity (302 `.FnPtr` +
+/// 7 `.DataPtr` = 309 exports), `DllRegistry` preservation & stub upgrade,
+/// idempotent `.destroy()`, fail-closed `.Unavailable`, unaligned (`+1`)
+/// guest memory access, and mock-host parity across all rpcrt4 submodules.
+namespace win32_rpcrt4_b
+
+priv const TEST_ARENA_LEN: u64 = 131072u64
+priv const MOCK_CB_ALLOC: u64 = 0x0000_0001_0001_0000u64
+priv const MOCK_CB_FREE: u64 = 0x0000_0001_0001_0010u64
+priv const MOCK_CB_IF: u64 = 0x0000_0001_0001_0020u64
+priv const MOCK_CB_CUSTOM_A: u64 = 0x0000_0001_0001_0040u64
+priv const MOCK_CB_CUSTOM_F: u64 = 0x0000_0001_0001_0050u64
+
+priv fn alloc_arena() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TEST_ARENA_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TEST_ARENA_LEN)
+    va
+}
+
+priv fn free_arena(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TEST_ARENA_LEN)).is_ok()
+}
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..data.len() {
+        raw_wr_u8(va + i, data[i])
+    }
+}
+
+priv fn t_write_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    t_write_bytes(va, b.view_of())
+    raw_wr_u8(va + b.len(), 0u8)
+}
+
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_read_ansi(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    for i in 0u64..1024u64 {
+        let c = raw_rd_u8(va + i)
+        if c == 0u8 { break }
+        out.push(c)
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn t_read_wide(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    for i in 0u64..1024u64 {
+        let lo = raw_rd_u8(va + i * 2u64)
+        let hi = raw_rd_u8(va + i * 2u64 + 1u64)
+        if lo == 0u8 && hi == 0u8 { break }
+        out.push(lo)
+        out.push(hi)
+    }
+    (try win32_rt_base.utf16le_to_utf8(out.view_of())).ok() ?? ""
+}
+
+priv fn a0() -> Win64Args { Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn a1(x0: u64) -> Win64Args { Win64Args.from_host_call(x0, 0u64, 0u64, 0u64, 0u64) }
+priv fn a2(x0: u64, x1: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, 0u64, 0u64, 0u64) }
+priv fn a3(x0: u64, x1: u64, x2: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, x2, 0u64, 0u64) }
+priv fn a4(x0: u64, x1: u64, x2: u64, x3: u64) -> Win64Args { Win64Args.from_host_call(x0, x1, x2, x3, 0u64) }
+
+priv fn a_stk(rsp: u64, x0: u64, x1: u64, x2: u64, x3: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        raw_wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(x0, x1, x2, x3, rsp)
+}
+
+priv fn call_u(mut st: Rpcrt4BState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut st, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_h(mut st: Rpcrt4BState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_token_with_host(mut st, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv struct MockRpcState {
+    bump_ptr: u64
+    bump_end: u64
+    live: Map<u64, u64>
+    frees: u32
+    pid: u32
+    tid: u64
+    computer: str
+    next_event: u64
+    events: Set<u64>
+    last_exc: Option<i32>
+    exc_count: u32
+    now_ft: u64
+    server_up: bool
+    cur_call_handle: u64
+    borrowed: Set<u64>
+}
+
+priv fn mock_state_new(heap_base: u64, heap_len: u64) -> MockRpcState {
+    MockRpcState {
+        bump_ptr: heap_base
+        bump_end: heap_base + heap_len
+        live: Map.new()
+        frees: 0u32
+        pid: 4242u32
+        tid: 1001u64
+        computer: "TESTHOST"
+        next_event: 0x200u64
+        events: Set.new()
+        last_exc: .None
+        exc_count: 0u32
+        now_ft: 133_500_000_000_000_000u64
+        server_up: false
+        cur_call_handle: 0u64
+        borrowed: Set.new()
+    }
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockRpcState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockRpcHost(move st: std.sync.Shared<std.sync.Mutex<MockRpcState>>): Rpcrt4BHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move st)
+
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        .Some(span_plausible(addr, len))
+    }
+    fn is_executable(addr: u64) -> bool {
+        addr >= MOCK_CB_ALLOC && addr <= MOCK_CB_CUSTOM_F + 16u64
+    }
+    fn valid_callback(addr: u64) -> bool {
+        addr == MOCK_CB_ALLOC
+            || addr == MOCK_CB_FREE
+            || addr == MOCK_CB_IF
+            || addr == MOCK_CB_CUSTOM_A
+            || addr == MOCK_CB_CUSTOM_F
+    }
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest8(fp: u64, a0_v: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        if fp == MOCK_CB_ALLOC || fp == MOCK_CB_CUSTOM_A {
+            let p = std.sync.Shared.with_mutex(st) { mut s =>
+                let sz = if a0_v == 0u64 { 1u64 } else { a0_v }
+                let aligned = (sz + 15u64) & (15u64 ^ std.u64.MAX)
+                if s.bump_ptr + aligned > s.bump_end { return 0u64 }
+                let out = s.bump_ptr
+                s.bump_ptr += aligned
+                s.live.insert(out, sz)
+                out
+            }
+            if p != 0u64 {
+                let sz = if a0_v == 0u64 { 1u64 } else { a0_v }
+                raw_zero(p, sz)
+            }
+            return p
+        }
+        if fp == MOCK_CB_FREE || fp == MOCK_CB_CUSTOM_F {
+            if a0_v != 0u64 {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    if s.live.remove(a0_v).is_some() { s.frees += 1u32 }
+                }
+            }
+            return 0u64
+        }
+        0u64
+    }
+    fn raise_exception(code: i32, _export_name: str) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_exc = .Some(code)
+            s.exc_count += 1u32
+        }
+    }
+    fn heap_alloc(size: u64, zero: bool) -> u64 {
+        let p = std.sync.Shared.with_mutex(st) { mut s =>
+            let sz = if size == 0u64 { 1u64 } else { size }
+            let aligned = (sz + 15u64) & (15u64 ^ std.u64.MAX)
+            if s.bump_ptr + aligned > s.bump_end { return 0u64 }
+            let out = s.bump_ptr
+            s.bump_ptr += aligned
+            s.live.insert(out, size)
+            out
+        }
+        if p != 0u64 && zero && size > 0u64 {
+            raw_zero(p, size)
+        }
+        p
+    }
+    fn heap_free(ptr: u64) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let ok = s.live.remove(ptr).is_some()
+            if ok { s.frees += 1u32 }
+            ok
+        }
+    }
+    fn heap_size(ptr: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(st) { mut s => s.live.lookup(ptr) }
+    }
+    fn ole_alloc(_size: u64) -> u64 { 0u64 }
+    fn ole_free(_ptr: u64) {}
+    fn crt_alloc(_size: u64) -> u64 { 0u64 }
+    fn crt_free(_ptr: u64) {}
+    fn builtin_thunk(_dll: str, _name: str) -> Option<u64> { .None }
+    fn module_path(_hmodule: u64) -> Option<str> { .None }
+    fn resolve_user_marshal_builtin(_addr: u64) -> Option<(str, str)> { .None }
+    fn current_pid() -> u32 { std.sync.Shared.with_mutex(st) { mut s => s.pid } }
+    fn current_thread_id() -> u64 { std.sync.Shared.with_mutex(st) { mut s => s.tid } }
+    fn is_thread_live(_tid: u64) -> bool { true }
+    fn computer_name() -> str { std.sync.Shared.with_mutex(st) { mut s => s.computer.clone() } }
+    fn system_message(_code: u32) -> Option<str> { .None }
+    fn now_filetime() -> u64 { std.sync.Shared.with_mutex(st) { mut s => s.now_ft } }
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_event
+            s.next_event += 4u64
+            let _ = s.events.insert(h)
+            h
+        }
+    }
+    fn set_event(handle: u64) -> bool { std.sync.Shared.with_mutex(st) { mut s => s.events.contains(handle) } }
+    fn is_valid_event(handle: u64) -> bool { std.sync.Shared.with_mutex(st) { mut s => s.events.contains(handle) } }
+    fn close_handle(handle: u64) -> bool { std.sync.Shared.with_mutex(st) { mut s => s.events.remove(handle) } }
+    fn is_valid_iocp(_handle: u64) -> bool { false }
+    fn post_iocp(_handle: u64, _bytes: u32, _key: u64, _overlapped: u64) -> bool { false }
+    fn is_valid_window(_hwnd: u64) -> bool { false }
+    fn post_message(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn resolve_thread_handle(_handle: u64) -> Option<u64> { .None }
+    fn queue_user_apc(_thread_token: u64, _func: u64, _a0: u64, _a1: u64, _a2: u64) -> bool { false }
+    fn uuid_create_sequential(_out_va: u64) -> Option<i32> { .None }
+    fn reg_open_key(_root: u64, _path: str, _access: u32) -> Result<u64, u32> { .Err(2u32) }
+    fn reg_create_key(_root: u64, _path: str, _access: u32) -> Result<(u64, u32), u32> { .Err(5u32) }
+    fn reg_close_key(_key: u64) {}
+    fn reg_query_value(_key: u64, _name: str, _max_bytes: u64) -> Result<Option<(u32, Vec<u8>)>, u32> { .Err(5u32) }
+    fn reg_set_value(_key: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { 5u32 }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { 5u32 }
+    fn reg_query_counts(_key: u64) -> Result<(u32, u32), u32> { .Err(5u32) }
+    fn reg_delete_key(_root: u64, _path: str) -> u32 { 5u32 }
+    fn current_call_handle() -> u64 { std.sync.Shared.with_mutex(st) { mut s => s.cur_call_handle } }
+    fn current_call_info() -> Option<CurrentCallInfo> { .None }
+    fn is_binding_borrowed(binding: u64) -> bool { std.sync.Shared.with_mutex(st) { mut s => s.borrowed.contains(binding) } }
+    fn object_inq_type(_object_uuid: [u8; 16]) -> Result<[u8; 16], i32> { .Err(RPC_OBJECT_NOT_FOUND) }
+    fn endpoint_resolve(_binding: u64, _spec: u64) -> i32 { RPC_NOT_REGISTERED }
+    fn server_available(_address: str, _endpoint: str) -> bool { std.sync.Shared.with_mutex(st) { mut s => s.server_up } }
+    fn server_enter(_address: str, _endpoint: str) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
+    fn server_leave(_permit: u64, _replied: bool) {}
+    fn call_push(_info: CallPushInfo) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
+    fn call_pop(_frame_id: u64) {}
+    fn signal_create() -> u64 { 0u64 }
+    fn signal_status(_signal_id: u64) -> i32 { RPC_OK }
+    fn signal_cancel(_signal_id: u64, _code: i32) -> i32 { RPC_OK }
+    fn context_unregister(_has_if: bool, _if_id: [u8; 20], _has_ty: bool, _ty_id: [u8; 16]) {}
+    fn context_association_drop(_assoc_id: u64) {}
+    fn context_size(_stub: u64, _memory: u64, _format: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn context_client_marshal(_stub: u64, _value: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn context_client_unmarshal(_stub: u64, _current: u64, _binding: u64) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn context_server_read(_stub: u64, _format: u64, _is_out: bool) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn context_server_write(_stub: u64, _handle: u64, _rundown: u64, _format: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn com_call_method(_obj: u64, _slot: u64, _a1: u64, _a2: u64) -> Option<Result<u32, i32>> { .None }
+    fn com_proxy_channel(_iface: u64) -> Result<u64, i32> { .Err(HR_CO_OBJNOTCONNECTED) }
+    fn com_proxy_iid(_iface: u64) -> Result<u64, i32> { .Err(RPC_BAD_STUB_DATA) }
+    fn com_stub_iid(_stub: u64) -> Result<u64, i32> { .Err(RPC_BAD_STUB_DATA) }
+    fn com_interface_op(_op: u32, _stub: u64, _mem: u64, _format: u64, _force: bool) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn local_server_dispatch(_msg_va: u64, _is_async: bool) -> i32 { RPC_CANNOT_SUPPORT }
+    fn local_serialized_fields(_desc: u64, _format: u64, _stack: u64, _has_bound: bool, _bound: u64, _handle: u64, _encode: bool, _result_va: u64) -> Result<(u32, Vec<(u64, u8)>), i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn local_variadic_limit(_slots: u64) -> Result<Option<u64>, i32> { .Ok(.None) }
+    fn complete_async_client_reply(_reply_id: u64, _reply_va: u64) -> i32 { RPC_INVALID_ASYNC_CALL }
+    fn co_get_ps_clsid(_iid: [u8; 16]) -> Result<[u8; 16], i32> { .Err(HR_REGDB_IIDNOTREG) }
+    fn co_get_class_object(_clsid: [u8; 16], _ctx: u32, _riid: [u8; 16]) -> Result<u64, i32> { .Err(HR_REGDB_CLASSNOTREG) }
+    fn call_user_marshal_builtin(_dll: str, _name: str, _flags_va: u64, _arg1: u64, _arg2: u64) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+}
+
+test "rpcrt4 b catalog counts sorting uniqueness tokens and zero overlap" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_1200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 302u64
+    assert DATA_EXPORT_COUNT == 7u64
+    assert TOTAL_REGISTRY_ENTRIES == 309u64
+    assert DISPATCH_END == DISPATCH_BASE + 302u64 * 16u64
+    assert DISPATCH_END < 0xFFFF_4000_1300_0000u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        assert !name.is_empty()
+        assert seen.insert(name.clone())
+        if i > 0u64 {
+            assert EXPORT_NAMES[i - 1u64] < name
+        }
+        let id = i.to_u32()
+        assert export_name_by_id(id) == .Some(name.clone())
+        assert export_id_by_name(name) == .Some(id)
+        let .Some(tok) = export_token(id) else {
+            assert false
+            continue
+        }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+    }
+    assert export_name_by_id(302u32).is_none()
+    assert export_token(302u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_id_from_va(0u64, 16u64, 0u64).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE).is_none()
+
+    // Owned by win32-com-shell (3) and sibling win32-rpcrt4-core 0x11 (202).
+    assert export_id_by_name("UuidCreate").is_none()
+    assert export_id_by_name("UuidCreateSequential").is_none()
+    assert export_id_by_name("UuidCreateNil").is_none()
+    assert export_id_by_name("NdrTypeFlags").is_none()
+    assert export_id_by_name("UuidToStringA").is_none()
+    assert export_id_by_name("RpcStringFreeA").is_none()
+    assert export_id_by_name("NdrInterfacePointerMarshall").is_none()
+    assert export_id_by_name("NdrContextHandleSize").is_none()
+    assert export_id_by_name("I_RpcWindowProc").is_none()
+}
+
+test "rpcrt4 b registration preserves concrete upgrades stubs initializes tables and destroys" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).err() == .Some(.AddressOverflow)
+
+        // Pre-seed win32-com-shell UUID exports, a sibling 0x11 concrete entry, and a WineStub.
+        reg.register_export("rpcrt4.dll", .Name("UuidCreate"), .FnPtr(0xFFFF_4000_0300_0010u64))
+        reg.register_export("rpcrt4.dll", .Name("NdrContextHandleSize"), .FnPtr(0xFFFF_4000_1100_0080u64))
+        reg.register_export("rpcrt4.dll", .Name("NdrInterfacePointerMarshall"), .FnPtr(0xFFFF_4000_1100_0090u64))
+        reg.register_export("rpcrt4.dll", .Name("UuidHash"), .WineStub { module: "rpcrt4.dll", key: .Name("UuidHash"), syscall: false })
+        reg.register_export("rpcrt4.dll", .Name("I_RpcMapWin32Status"), .FnPtr(0xFFFF_4000_0100_9990u64))
+
+        let st = Rpcrt4BState.new()
+        assert !st.is_destroyed()
+        let stats = register_all_exports(mut st, mut reg)
+        assert stats.fn_added == 301u64
+        assert stats.data_added == 7u64
+        assert stats.skipped_existing == 1u64
+
+        // Preserved concrete entry, upgraded WineStub, untouched UuidCreate.
+        let .Ok(kept) = (try reg.resolve_detailed("rpcrt4.dll", .Name("I_RpcMapWin32Status"))) else {
+            assert false
+            return
+        }
+        assert kept.target == .FnPtr(0xFFFF_4000_0100_9990u64)
+        let .Ok(upg) = (try reg.resolve_detailed("rpcrt4.dll", .Name("UuidHash"))) else {
+            assert false
+            return
+        }
+        let .Some(hash_tok) = export_token(export_id_by_name("UuidHash").unwrap_or(999u32)) else {
+            assert false
+            return
+        }
+        assert upg.target == .FnPtr(hash_tok)
+        let .Ok(uc) = (try reg.resolve_detailed("rpcrt4.dll", .Name("UuidCreate"))) else {
+            assert false
+            return
+        }
+        assert uc.target == .FnPtr(0xFFFF_4000_0300_0010u64)
+
+        // Idempotent re-registration.
+        let again = register_all_exports(mut st, mut reg)
+        assert again.fn_added == 0u64
+        assert again.data_added == 0u64
+        assert again.skipped_existing == 309u64
+
+        // Verify the 7 .DataPtr tables + extended FC mirror (0xB1 -> 0x31) + sibling hook.
+        let items = data_exports(mut st)
+        assert items.len() == 7u64
+        let align_va = items[0].va
+        let wire_va = items[1].va
+        let mem_va = items[2].va
+        let marshal_va = items[4].va
+        let size_va = items[5].va
+        assert raw_rd_u8(wire_va + 13u64) == 2u8 && raw_rd_u8(mem_va + 13u64) == 4u8
+        assert raw_rd_u8(wire_va + 0xB8u64) == 4u8 && raw_rd_u8(mem_va + 0xB8u64) == 8u8
+        assert raw_rd_u8(wire_va + 0x0Fu64) == 0u8 && raw_rd_u8(mem_va + 0x0Fu64) == 8u8
+        assert raw_rd_u8(align_va + 0x0Bu64) == 8u8
+        let .Some(hard_m) = export_token(export_id_by_name("NdrHardStructMarshall").unwrap_or(999u32)) else {
+            assert false
+            return
+        }
+        assert raw_rd_u64(marshal_va + 0xB1u64 * 8u64) == hard_m
+        assert raw_rd_u64(marshal_va + 0x31u64 * 8u64) == hard_m
+        assert raw_rd_u64(marshal_va + 0x2Fu64 * 8u64) == 0xFFFF_4000_1100_0090u64
+        assert raw_rd_u64(size_va + 0x30u64 * 8u64) == 0xFFFF_4000_1100_0080u64
+
+        // Destroy is idempotent and closes dispatch + data_exports.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_by_name(mut st, "I_RpcMapWin32Status", a1(0u64)).is_none()
+        assert data_exports(mut st).is_empty()
+    }
+}
+
+test "rpcrt4 b uuid status protocol and mutex" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+        let st = Rpcrt4BState.new()
+        defer st.destroy()
+
+        // Odd-aligned (+1) UUID parse A/W, compare, equal, nil, hash, braced format.
+        let s_a = arena + 1u64
+        let s_w = arena + 129u64
+        let u1 = arena + 257u64
+        let u2 = arena + 289u64
+        let stat = arena + 321u64
+        t_write_ansi(s_a, "12345678-9ABC-DEF0-1234-56789ABCDEF0")
+        t_write_wide(s_w, "12345678-9abc-def0-1234-56789abcdef0")
+        assert call_u(mut st, "UuidFromStringA", a2(s_a, u1)) == 0u64
+        assert call_u(mut st, "UuidFromStringW", a2(s_w, u2)) == 0u64
+        assert call_u(mut st, "UuidEqual", a3(u1, u2, stat)) == 1u64
+        assert raw_rd_u32(stat) == 0u32
+        assert call_u(mut st, "UuidCompare", a3(u1, u2, stat)) == 0u64
+        assert call_u(mut st, "UuidIsNil", a2(0u64, stat)) == 1u64
+        assert call_u(mut st, "UuidIsNil", a2(u1, stat)) == 0u64
+        let h1 = call_u(mut st, "UuidHash", a2(u1, stat))
+        let h2 = call_u(mut st, "UuidHash", a2(u2, stat))
+        assert h1 == h2 && raw_rd_u32(stat) == 0u32
+        assert format_uuid_braced(raw_rd_uuid(u1)) == "{12345678-9ABC-DEF0-1234-56789ABCDEF0}"
+
+        // I_UuidCreate monotonic v1 local-only fallback under Unavailable.
+        assert call_u(mut st, "I_UuidCreate", a1(u1)) == i32_to_rax(RPC_UUID_LOCAL_ONLY)
+        assert call_u(mut st, "I_UuidCreate", a1(u2)) == i32_to_rax(RPC_UUID_LOCAL_ONLY)
+        assert raw_rd_uuid(u1) != raw_rd_uuid(u2)
+
+        // Status mapping & DceErrorInqTextA/W.
+        assert call_u(mut st, "I_RpcMapWin32Status", a1(0u64)) == 0u64
+        let txt_a = arena + 512u64
+        let txt_w = arena + 1024u64
+        assert call_u(mut st, "DceErrorInqTextA", a2(0u64, txt_a)) == 0u64
+        assert !t_read_ansi(txt_a).is_empty()
+        assert call_u(mut st, "DceErrorInqTextW", a2(1702u64, txt_w)) == 0u64
+        assert !t_read_wide(txt_w).is_empty()
+
+        // Protocol validation & inquiry.
+        let p_ok = arena + 2048u64
+        let p_bad = arena + 2100u64
+        t_write_ansi(p_ok, "ncalrpc")
+        t_write_ansi(p_bad, "bogus")
+        assert call_u(mut st, "RpcNetworkIsProtseqValidA", a1(p_ok)) == i32_to_rax(RPC_PROTSEQ_NOT_SUPPORTED)
+        assert call_u(mut st, "RpcNetworkIsProtseqValidA", a1(p_bad)) == i32_to_rax(RPC_INVALID_PROTSEQ)
+        assert call_u(mut st, "RpcNetworkInqProtseqsA", a1(arena + 2200u64)) == i32_to_rax(RPC_NO_PROTSEQS)
+        assert call_u(mut st, "RpcNetworkInqProtseqsW", a1(arena + 2208u64)) == i32_to_rax(RPC_NO_PROTSEQS)
+
+        // Mutex lazy init, recursion, clear, delete, global.
+        let mslot = arena + 2300u64
+        assert call_u(mut st, "I_RpcRequestMutex", a1(mslot)) == 0u64
+        let mid = raw_rd_u64(mslot)
+        assert mid != 0u64 && (mid >> 56u64) == 0u64
+        assert call_u(mut st, "I_RpcRequestMutex", a1(mslot)) == 0u64
+        assert raw_rd_u64(mslot) == mid
+        assert call_u(mut st, "I_RpcClearMutex", a1(mid)) == 0u64
+        assert call_u(mut st, "I_RpcClearMutex", a1(mid)) == 0u64
+        assert call_u(mut st, "I_RpcDeleteMutex", a1(mid)) == 0u64
+        assert call_u(mut st, "GlobalMutexRequestExternal", a0()) == 0u64
+        assert call_u(mut st, "GlobalMutexClearExternal", a0()) == 0u64
+        assert st.last_exception().is_none()
+    }
+}
+
+test "rpcrt4 b tower binding ss managers async and stub buffer with mock host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
+        defer release_mock(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockRpcHost(move mref) } {
+            let st = Rpcrt4BState.new()
+            defer st.destroy()
+            let rsp = arena + 4096u64
+
+            // TowerConstruct / TowerExplode round-trip (ncalrpc).
+            let if_syn = arena + 16u64
+            let proto = arena + 64u64
+            let ep = arena + 96u64
+            let addr = arena + 128u64
+            let twr_out = arena + 160u64
+            let out_proto = arena + 168u64
+            let out_ep = arena + 176u64
+            let out_addr = arena + 184u64
+            raw_wr_syntax(if_syn, NDR32_SYNTAX)
+            t_write_ansi(proto, "ncalrpc")
+            t_write_ansi(ep, "my_ep")
+            t_write_ansi(addr, "")
+            assert call_h(mut st, "TowerConstruct", a_stk(rsp, if_syn, if_syn, proto, ep, [addr, twr_out])) == 0u64
+            let twr = raw_rd_u64(twr_out)
+            assert twr != 0u64
+            assert call_h(mut st, "TowerExplode", a_stk(rsp, twr, 0u64, 0u64, out_proto, [out_ep, out_addr])) == 0u64
+            assert t_read_ansi(raw_rd_u64(out_proto)) == "ncalrpc"
+            assert t_read_ansi(raw_rd_u64(out_ep)) == "my_ep"
+
+            // TowerConstruct / TowerExplode round-trip (ncacn_ip_tcp).
+            t_write_ansi(proto, "ncacn_ip_tcp")
+            t_write_ansi(ep, "135")
+            t_write_ansi(addr, "127.0.0.1")
+            assert call_h(mut st, "TowerConstruct", a_stk(rsp, if_syn, if_syn, proto, ep, [addr, twr_out])) == 0u64
+            assert call_h(mut st, "TowerExplode", a_stk(rsp, raw_rd_u64(twr_out), 0u64, 0u64, out_proto, [out_ep, out_addr])) == 0u64
+            assert t_read_ansi(raw_rd_u64(out_proto)) == "ncacn_ip_tcp"
+            assert t_read_ansi(raw_rd_u64(out_ep)) == "135"
+            assert t_read_ansi(raw_rd_u64(out_addr)) == "127.0.0.1"
+
+            // Binding compose, parse, from-string, copy, timeout, options, entry name, reset, free.
+            let sb_out = arena + 200u64
+            t_write_ansi(proto, "ncalrpc")
+            t_write_ansi(ep, "srv1")
+            t_write_ansi(addr, "localhost")
+            assert call_h(mut st, "RpcStringBindingComposeA", a_stk(rsp, 0u64, proto, addr, ep, [0u64, sb_out])) == 0u64
+            let sb = raw_rd_u64(sb_out)
+            assert t_read_ansi(sb) == "ncalrpc:localhost[srv1]"
+            assert call_h(mut st, "RpcStringBindingParseA", a_stk(rsp, sb, 0u64, out_proto, out_addr, [out_ep, 0u64])) == 0u64
+            assert t_read_ansi(raw_rd_u64(out_proto)) == "ncalrpc"
+            assert t_read_ansi(raw_rd_u64(out_addr)) == "localhost"
+            assert t_read_ansi(raw_rd_u64(out_ep)) == "srv1"
+
+            let h_slot = arena + 240u64
+            let h_copy = arena + 248u64
+            assert call_h(mut st, "RpcBindingFromStringBindingA", a2(sb, h_slot)) == 0u64
+            let bh = raw_rd_u64(h_slot)
+            assert bh != 0u64
+            assert call_h(mut st, "RpcBindingCopy", a2(bh, h_copy)) == 0u64
+            let t_out = arena + 256u64
+            assert call_h(mut st, "RpcMgmtSetComTimeout", a2(bh, 8u64)) == 0u64
+            assert call_h(mut st, "RpcMgmtInqComTimeout", a2(bh, t_out)) == 0u64
+            assert raw_rd_u32(t_out) == 8u32
+            assert call_h(mut st, "RpcBindingSetOption", a3(bh, 13u64, 0u64)) == i32_to_rax(RPC_WRONG_KIND)
+            assert call_h(mut st, "RpcBindingSetOption", a3(bh, 1u64, 0u64)) == i32_to_rax(RPC_CANNOT_SUPPORT)
+            assert call_h(mut st, "RpcBindingInqOption", a3(bh, 1u64, arena + 264u64)) == i32_to_rax(RPC_CANNOT_SUPPORT)
+            assert call_h(mut st, "I_RpcBindingInqTransportType", a2(bh, t_out)) == 0u64
+            assert raw_rd_u32(t_out) == 4u32
+
+            let ename = arena + 280u64
+            t_write_ansi(ename, "/.:/test_entry")
+            assert call_h(mut st, "I_RpcNsBindingSetEntryNameA", a3(bh, 3u64, ename)) == 0u64
+            assert call_h(mut st, "RpcNsBindingInqEntryNameA", a3(bh, 0u64, sb_out)) == 0u64
+            assert t_read_ansi(raw_rd_u64(sb_out)) == "/.:/test_entry"
+
+            assert call_h(mut st, "RpcBindingReset", a1(bh)) == 0u64
+            assert call_h(mut st, "RpcBindingToStringBindingA", a2(bh, sb_out)) == 0u64
+            assert t_read_ansi(raw_rd_u64(sb_out)) == "ncalrpc:localhost"
+            assert call_h(mut st, "RpcBindingFree", a1(h_slot)) == 0u64
+            assert raw_rd_u64(h_slot) == 0u64
+            assert call_h(mut st, "RpcBindingFree", a1(h_copy)) == 0u64
+
+            // binding_create_local helper with LocalBindingSpec + I_RpcBindingToStaticStringBindingW.
+            let spec = LocalBindingSpec { dynamic: true, server: false, object: NIL_UUID }
+            let .Ok(lh) = binding_create_local(mut st, "", "dyn_ep", spec, .None) else {
+                assert false
+                return
+            }
+            assert call_h(mut st, "I_RpcBindingToStaticStringBindingW", a2(lh, sb_out)) == 0u64
+            assert t_read_wide(raw_rd_u64(sb_out)) == "ncalrpc:"
+            raw_wr_u64(h_slot, lh)
+            assert call_h(mut st, "RpcBindingFree", a1(h_slot)) == 0u64
+
+            // RpcSm / RpcSs enable, allocate, thread handle, swap, free, disable.
+            assert call_h(mut st, "RpcSmEnableAllocate", a0()) == 0u64
+            let sm_st = arena + 320u64
+            let blk = call_h(mut st, "RpcSmAllocate", a2(64u64, sm_st))
+            assert blk != 0u64 && raw_rd_u32(sm_st) == 0u32
+            let th = call_h(mut st, "RpcSsGetThreadHandle", a0())
+            assert th != 0u64
+            assert call_h(mut st, "RpcSmFree", a1(blk)) == 0u64
+            assert call_h(mut st, "RpcSmDisableAllocate", a0()) == 0u64
+            assert call_h(mut st, "RpcSsGetThreadHandle", a0()) == 0u64
+            assert call_h(mut st, "RpcSmSetThreadHandle", a1(th)) != 0u64
+            ss_clear_thread_state(mut st, 1001u64)
+
+            // Managers: I_RpcIfInqTransferSyntaxes, RpcServerRegisterIf / InqIf / UnregisterIf.
+            let if_spec = arena + 512u64
+            let disp_tbl = arena + 608u64
+            let disp_fns = arena + 704u64
+            let epv_fns = arena + 720u64
+            raw_wr_u64(disp_fns, MOCK_CB_IF)
+            raw_wr_u64(epv_fns, MOCK_CB_IF)
+            raw_wr_u32(disp_tbl, 1u32)
+            raw_wr_u64(disp_tbl + 8u64, disp_fns)
+            raw_wr_u32(if_spec, 96u32)
+            raw_wr_syntax(if_spec + 4u64, NDR32_SYNTAX)
+            raw_wr_syntax(if_spec + 24u64, NDR32_SYNTAX)
+            raw_wr_u64(if_spec + 48u64, disp_tbl)
+            let cnt_out = arena + 640u64
+            let syn_out = arena + 656u64
+            assert call_h(mut st, "I_RpcIfInqTransferSyntaxes", a4(if_spec, syn_out, 1u64, cnt_out)) == 0u64
+            assert raw_rd_u32(cnt_out) == 1u32
+            assert raw_rd_syntax(syn_out) == NDR32_SYNTAX
+            assert call_h(mut st, "RpcServerRegisterIf", a3(if_spec, 0u64, epv_fns)) == 0u64
+            let epv_out = arena + 688u64
+            assert call_h(mut st, "RpcServerInqIf", a3(if_spec, 0u64, epv_out)) == 0u64
+            assert raw_rd_u64(epv_out) == epv_fns
+            assert call_h(mut st, "RpcServerUnregisterIf", a3(if_spec, 0u64, 0u64)) == 0u64
+            assert call_h(mut st, "RpcServerInqIf", a3(if_spec, 0u64, epv_out)) != 0u64
+
+            // Async handle initialize / status / RpcRegisterAsyncInfo.
+            let ah = arena + 800u64
+            assert call_h(mut st, "RpcAsyncInitializeHandle", a2(ah, 112u64)) == 0u64
+            assert call_h(mut st, "RpcAsyncGetCallStatus", a1(ah)) == i32_to_rax(RPC_INVALID_ASYNC_HANDLE)
+            assert call_h(mut st, "RpcRegisterAsyncInfo", a1(ah)) == i32_to_rax(RPC_INVALID_ASYNC_HANDLE)
+
+            // CStdStubBuffer refcount + IID check + NdrDllCanUnloadNow.
+            let psb = arena + 1024u64
+            let iid_buf = arena + 1088u64
+            let vtbl_hdr = arena + 1120u64
+            let vtbl_methods = vtbl_hdr + 32u64
+            raw_wr_u64(psb, vtbl_methods)
+            raw_wr_u32(psb + 8u64, 2u32)
+            raw_wr_u64(vtbl_hdr, iid_buf)
+            let sample_iid = raw_rd_uuid(if_syn)
+            raw_wr_uuid(iid_buf, sample_iid)
+            assert call_h(mut st, "CStdStubBuffer_CountRefs", a1(psb)) == 2u64
+            assert call_h(mut st, "CStdStubBuffer_AddRef", a1(psb)) == 3u64
+            assert raw_rd_u32(psb + 8u64) == 3u32
+            assert call_h(mut st, "CStdStubBuffer_IsIIDSupported", a2(psb, iid_buf)) == psb
+            let psf = arena + 1200u64
+            assert call_h(mut st, "NdrDllCanUnloadNow", a1(psf)) == 0u64
+            raw_wr_u32(psf + 8u64, 1u32)
+            assert call_h(mut st, "NdrDllCanUnloadNow", a1(psf)) == 1u64
+        }
+    }
+}
+
+test "rpcrt4 b rpc58 security packets typegen cookie vartype and proc format" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+
+        // TypeGen cookie & base format string work even under Unavailable (owned scratch heap).
+        let st_u = Rpcrt4BState.new()
+        defer st_u.destroy()
+        let p_cookie = arena + 16u64
+        let p_fmt = arena + 24u64
+        let p_len = arena + 32u64
+        assert call_u(mut st_u, "NdrpGetTypeGenCookie", a1(p_cookie)) == 0u64
+        let cookie_u = raw_rd_u64(p_cookie)
+        assert cookie_u != 0u64
+        assert call_u(mut st_u, "NdrpGetTypeFormatString", a3(cookie_u, p_fmt, p_len)) == 0u64
+        assert raw_rd_u64(p_fmt) != 0u64
+        assert raw_rd_u16(p_len) == 94u16
+        assert call_u(mut st_u, "NdrpReleaseTypeFormatString", a1(raw_rd_u64(p_fmt))) == 0u64
+        assert call_u(mut st_u, "NdrpReleaseTypeGenCookie", a1(cookie_u)) == 0u64
+
+        // I_RpcParseSecurity valid & invalid.
+        let sec_w = arena + 128u64
+        let qos = arena + 256u64
+        t_write_wide(sec_w, "security=Impersonation Dynamic True")
+        assert call_u(mut st_u, "I_RpcParseSecurity", a2(sec_w, qos)) == 0u64
+        assert raw_rd_u32(qos) == 12u32
+        assert raw_rd_u32(qos + 4u64) == 2u32
+        assert raw_rd_u8(qos + 8u64) == 1u8
+        assert raw_rd_u8(qos + 9u64) == 1u8
+        t_write_wide(sec_w, "security=bogus static false")
+        assert call_u(mut st_u, "I_RpcParseSecurity", a2(sec_w, qos)) == i32_to_rax(RPC_INVALID_NETWORK_OPTIONS)
+
+        // NdrpVarVtOfTypeDesc scalars & VT_VOID rejection.
+        let td = arena + 320u64
+        let p_vt = arena + 352u64
+        raw_wr_u16(td + 8u64, 3u16) // VT_I4
+        assert call_u(mut st_u, "NdrpVarVtOfTypeDesc", a3(0u64, td, p_vt)) == 0u64
+        assert raw_rd_u16(p_vt) == 3u16
+        raw_wr_u16(td + 8u64, 22u16) // VT_INT -> VT_I4
+        assert call_u(mut st_u, "NdrpVarVtOfTypeDesc", a3(0u64, td, p_vt)) == 0u64
+        assert raw_rd_u16(p_vt) == 3u16
+        raw_wr_u16(td + 8u64, 23u16) // VT_UINT -> VT_UI4
+        assert call_u(mut st_u, "NdrpVarVtOfTypeDesc", a3(0u64, td, p_vt)) == 0u64
+        assert raw_rd_u16(p_vt) == 19u16
+        raw_wr_u16(td + 8u64, 24u16) // VT_VOID -> DISP_E_BADVARTYPE
+        assert call_u(mut st_u, "NdrpVarVtOfTypeDesc", a3(0u64, td, p_vt)) == i32_to_rax(HR_DISP_BADVARTYPE)
+
+        // NdrpGetProcFormatString: 1 [in] long param + HRESULT return.
+        assert call_u(mut st_u, "NdrpGetTypeGenCookie", a1(p_cookie)) == 0u64
+        let ck = raw_rd_u64(p_cookie)
+        let fdesc = arena + 512u64
+        let edesc = arena + 640u64
+        let pbuf = arena + 768u64
+        let pcb = arena + 896u64
+        let rsp = arena + 1024u64
+        raw_wr_u64(fdesc + 0x10u64, edesc) // lprgelemdescParam
+        raw_wr_u16(fdesc + 0x24u64, 1u16) // cParams = 1
+        raw_wr_u16(fdesc + 0x38u64 + 8u64, 25u16) // elemdescFunc.tdesc.vt = VT_HRESULT
+        raw_wr_u16(edesc + 8u64, 3u16) // VT_I4
+        raw_wr_u16(edesc + 24u64, 1u16) // PARAMFLAG_FIN
+        assert call_u(mut st_u, "NdrpGetProcFormatString", a_stk(rsp, ck, 0u64, fdesc, 3u64, [pbuf, pcb])) == 0u64
+        assert raw_rd_u16(pcb) >= 18u16
+        assert raw_rd_u8(pbuf) == 0x33u8 // FC_AUTO_HANDLE
+        assert call_u(mut st_u, "NdrpReleaseTypeGenCookie", a1(ck)) == 0u64
+
+        // Packet alloc/realloc/free & thread event via mock host.
+        let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
+        defer release_mock(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockRpcHost(move mref) } {
+            let st = Rpcrt4BState.new()
+            defer st.destroy()
+            let pkt = call_h(mut st, "I_RpcTransConnectionAllocatePacket", a2(0u64, 32u64))
+            assert pkt != 0u64
+            raw_wr_u32(pkt, 0xCAFE_BABEu32)
+            let p_slot = arena + 1200u64
+            raw_wr_u64(p_slot, pkt)
+            assert call_h(mut st, "I_RpcTransConnectionReallocPacket", a4(0u64, p_slot, 32u64, 128u64)) == 0u64
+            let pkt2 = raw_rd_u64(p_slot)
+            assert pkt2 != 0u64 && raw_rd_u32(pkt2) == 0xCAFE_BABEu32
+            assert call_h(mut st, "I_RpcTransConnectionFreePacket", a2(0u64, pkt2)) == 0u64
+            let ev1 = call_h(mut st, "I_RpcTransGetThreadEvent", a0())
+            let ev2 = call_h(mut st, "I_RpcTransGetThreadEvent", a0())
+            assert ev1 != 0u64 && ev1 == ev2
+        }
+    }
+}
+
+test "rpcrt4 b ndr1 ndr core fullptr partial ignore and convert" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
+        defer release_mock(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockRpcHost(move mref) } {
+            let st = Rpcrt4BState.new()
+            defer st.destroy()
+
+            // NDR1 copy, wchar strcpy/strlen, big-endian long_from_ndr / short_from_ndr.
+            let wsrc = arena + 33u64
+            let wdst = arena + 97u64
+            t_write_wide(wsrc, "hello")
+            assert call_h(mut st, "MIDL_wchar_strlen", a1(wsrc)) == 5u64
+            assert call_h(mut st, "MIDL_wchar_strcpy", a2(wdst, wsrc)) == 0u64
+            assert t_read_wide(wdst) == "hello"
+            let cbuf = arena + 161u64
+            assert call_h(mut st, "NDRcopy", a3(cbuf, wsrc, 12u64)) == 0u64
+            assert t_read_wide(cbuf) == "hello"
+
+            let rpc_msg = arena + 256u64
+            let wire = arena + 384u64
+            let out_u32 = arena + 512u64
+            let out_u16 = arena + 520u64
+            t_write_bytes(wire, [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0xABu8, 0xCDu8])
+            raw_wr_u32(rpc_msg + 8u64, 0x00u32) // big-endian NDR
+            raw_wr_u64(rpc_msg + 16u64, wire)
+            raw_wr_u32(rpc_msg + 24u64, 6u32)
+            assert call_h(mut st, "long_from_ndr", a2(rpc_msg, out_u32)) == 0u64
+            assert raw_rd_u32(out_u32) == 0x1234_5678u32
+            assert call_h(mut st, "short_from_ndr", a2(rpc_msg, out_u16)) == 0u64
+            assert raw_rd_u16(out_u16) == 0xABCDu16
+            assert st.last_exception().is_none()
+
+            // NdrClientInitializeNew, NdrSimpleTypeMarshall, NdrServerInitializeNew, NdrSimpleTypeUnmarshall.
+            let msg = arena + 1024u64
+            let stub = arena + 1280u64
+            let desc = arena + 2048u64
+            let mbuf = arena + 2560u64
+            raw_wr_u64(desc + 8u64, MOCK_CB_ALLOC)
+            raw_wr_u64(desc + 16u64, MOCK_CB_FREE)
+            raw_wr_u32(desc + 76u64, 0x50002u32)
+            assert call_h(mut st, "NdrClientInitializeNew", a4(msg, stub, desc, 7u64)) == 0u64
+            assert raw_rd_u64(stub) == msg
+            assert raw_rd_u32(msg + 28u64) == (7u32 | 0x8000u32)
+            raw_wr_u64(stub + 8u64, mbuf) // Buffer
+            raw_wr_u64(stub + 16u64, mbuf) // BufferStart
+            raw_wr_u64(stub + 24u64, mbuf + 64u64) // BufferEnd
+            let val_in = arena + 3000u64
+            let val_out = arena + 3008u64
+            raw_wr_u32(val_in, 0xDEADBEEFu32)
+            assert call_h(mut st, "NdrSimpleTypeMarshall", a3(stub, val_in, 0x08u64)) == 0u64 // FC_LONG
+            assert raw_rd_u64(stub + 8u64) == mbuf + 4u64
+            assert raw_rd_u32(mbuf) == 0xDEADBEEFu32
+
+            raw_wr_u64(msg + 16u64, mbuf)
+            raw_wr_u32(msg + 24u64, 4u32)
+            assert call_h(mut st, "NdrServerInitializeNew", a3(msg, stub, desc)) == 0u64
+            assert call_h(mut st, "NdrSimpleTypeUnmarshall", a3(stub, val_out, 0x08u64)) == 0u64
+            assert raw_rd_u32(val_out) == 0xDEADBEEFu32
+
+            // NdrSimpleStructBufferSize / Marshall / Unmarshall (struct { u16 a; u32 b; } -> 8B native, 8B wire).
+            let fmt = arena + 3100u64
+            t_write_bytes(fmt, [0x15u8, 3u8, 8u8, 0u8, 0x06u8, 0x38u8, 0x08u8, 0x5Bu8]) // FC_STRUCT, align 3, sz 8, SHORT, ALIGNM4, LONG, END
+            let s_in = arena + 3200u64
+            let s_out = arena + 3216u64
+            let s_out_ptr = arena + 3232u64
+            raw_wr_u16(s_in, 0x1122u16)
+            raw_wr_u32(s_in + 4u64, 0x3344_5566u32)
+            raw_zero(mbuf, 64u64)
+            raw_wr_u32(stub + 40u64, 0u32) // BufferLength
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(stub + 16u64, mbuf)
+            raw_wr_u64(stub + 24u64, mbuf + 64u64)
+            assert call_h(mut st, "NdrSimpleStructBufferSize", a3(stub, s_in, fmt)) == 0u64
+            assert raw_rd_u32(stub + 40u64) == 8u32
+            assert call_h(mut st, "NdrSimpleStructMarshall", a3(stub, s_in, fmt)) == 0u64
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(s_out_ptr, s_out)
+            assert call_h(mut st, "NdrSimpleStructUnmarshall", a4(stub, s_out_ptr, fmt, 0u64)) == 0u64
+            assert raw_rd_u16(s_out) == 0x1122u16
+            assert raw_rd_u32(s_out + 4u64) == 0x3344_5566u32
+
+            // NdrRangeUnmarshall (FC_RANGE, FC_LONG=0x08, min=10, max=20).
+            let rfmt = arena + 3300u64
+            t_write_bytes(rfmt, [0xB7u8, 0x08u8, 10u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8])
+            raw_wr_u32(mbuf, 15u32)
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(s_out_ptr, s_out)
+            raw_wr_u32(s_out, 0u32)
+            assert call_h(mut st, "NdrRangeUnmarshall", a4(stub, s_out_ptr, rfmt, 0u64)) == 0u64
+            assert raw_rd_u32(s_out) == 15u32
+            assert st.last_exception().is_none()
+
+            // NdrConvert: big-endian long swap in place.
+            let pfmt = arena + 3400u64
+            t_write_bytes(pfmt, [0x4Eu8, 0x08u8, 0x5Bu8]) // FC_IN_PARAM_BASETYPE, FC_LONG, FC_END
+            t_write_bytes(mbuf, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+            raw_wr_u32(msg + 8u64, 0x00u32) // big-endian
+            raw_wr_u64(msg + 16u64, mbuf)
+            raw_wr_u32(msg + 24u64, 4u32)
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(stub + 16u64, mbuf)
+            raw_wr_u64(stub + 24u64, mbuf + 4u64)
+            assert call_h(mut st, "NdrConvert", a2(stub, pfmt)) == 0u64
+            assert st.last_exception().is_none()
+            assert raw_rd_u32(mbuf) == 0x0102_0304u32
+
+            // NdrFullPointerXlatInit / QueryPointer / QueryRefId / XlatFree.
+            let fpt = call_h(mut st, "NdrFullPointerXlatInit", a2(4u64, 1u64))
+            assert fpt != 0u64
+            let id_out = arena + 3500u64
+            let ptr_out = arena + 3508u64
+            assert call_h(mut st, "NdrFullPointerQueryPointer", a4(fpt, 0x5000u64, 1u64, id_out)) == 0u64
+            let rid = raw_rd_u32(id_out)
+            assert rid != 0u32
+            assert call_h(mut st, "NdrFullPointerQueryPointer", a4(fpt, 0x5000u64, 1u64, id_out)) == 1u64
+            assert raw_rd_u32(id_out) == rid
+            assert call_h(mut st, "NdrFullPointerQueryRefId", a4(fpt, rid.to_u64(), 1u64, ptr_out)) == 1u64
+            assert raw_rd_u64(ptr_out) == 0x5000u64
+            assert call_h(mut st, "NdrFullPointerXlatFree", a1(fpt)) == 0u64
+
+            // NdrPartialIgnore client buffer size + marshall + server unmarshall.
+            raw_wr_u32(stub + 40u64, 0u32)
+            assert call_h(mut st, "NdrPartialIgnoreClientBufferSize", a2(stub, 0x1234u64)) == 0u64
+            assert raw_rd_u32(stub + 40u64) == 4u32
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(stub + 16u64, mbuf)
+            raw_wr_u64(stub + 24u64, mbuf + 8u64)
+            assert call_h(mut st, "NdrPartialIgnoreClientMarshall", a2(stub, 0x1234u64)) == 0u64
+            raw_wr_u64(stub + 8u64, mbuf)
+            raw_wr_u64(ptr_out, 0u64)
+            assert call_h(mut st, "NdrPartialIgnoreServerUnmarshall", a2(stub, ptr_out)) == 0u64
+            assert raw_rd_u64(ptr_out) != 0u64
+
+            // NdrCorrelationInitialize / Pass / Free.
+            let cache = arena + 3600u64
+            assert call_h(mut st, "NdrCorrelationInitialize", a4(stub, cache, 256u64, 0u64)) == 0u64
+            assert call_h(mut st, "NdrCorrelationPass", a1(stub)) == 0u64
+            assert call_h(mut st, "NdrCorrelationFree", a1(stub)) == 0u64
+            assert st.last_exception().is_none()
+
+            // SimpleType query exports.
+            assert call_h(mut st, "NdrGetSimpleTypeBufferAlignment", a1(0x0Bu64)) == 8u64
+            assert call_h(mut st, "NdrGetSimpleTypeBufferSize", a1(13u64)) == 2u64
+            assert call_h(mut st, "NdrGetSimpleTypeMemorySize", a1(13u64)) == 4u64
+        }
+    }
+}
+
+test "rpcrt4 b mes fixed buffer encode decode round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(arena + 65536u64, 65536u64))
+        defer release_mock(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockRpcHost(move mref) } {
+            let st = Rpcrt4BState.new()
+            defer st.destroy()
+
+            let enc_buf = arena + 512u64 // 8-byte aligned
+            let enc_size = arena + 256u64
+            let h_slot = arena + 264u64
+            let desc = arena + 1024u64
+            raw_wr_u64(desc + 8u64, MOCK_CB_ALLOC)
+            raw_wr_u64(desc + 16u64, MOCK_CB_FREE)
+            raw_wr_u32(desc + 76u64, 0x50002u32)
+
+            assert call_h(mut st, "MesEncodeFixedBufferHandleCreate", a4(enc_buf, 256u64, enc_size, h_slot)) == 0u64
+            let eh = raw_rd_u64(h_slot)
+            assert eh != 0u64
+            assert call_h(mut st, "NdrMesSimpleTypeAlignSize", a1(eh)) == 16u64
+
+            let v_in = arena + 300u64
+            let v_out = arena + 308u64
+            raw_wr_u32(v_in, 0x4242_1337u32)
+            assert call_h(mut st, "NdrMesSimpleTypeEncode", a4(eh, desc, v_in, 4u64)) == 0u64
+            let written = raw_rd_u32(enc_size)
+            assert written >= 16u32
+            assert call_h(mut st, "MesHandleFree", a1(eh)) == 0u64
+
+            assert call_h(mut st, "MesDecodeBufferHandleCreate", a3(enc_buf, written.to_u64(), h_slot)) == 0u64
+            let dh = raw_rd_u64(h_slot)
+            assert dh != 0u64
+            assert call_h(mut st, "NdrMesSimpleTypeDecode", a3(dh, v_out, 4u64)) == 0u64
+            assert raw_rd_u32(v_out) == 0x4242_1337u32
+            assert call_h(mut st, "MesHandleFree", a1(dh)) == 0u64
+
+            // NdrMesTypeAlignSize / Encode / Decode for a simple struct.
+            let fmt = arena + 1536u64
+            t_write_bytes(fmt, [0x15u8, 3u8, 8u8, 0u8, 0x06u8, 0x38u8, 0x08u8, 0x5Bu8])
+            let s_in = arena + 1600u64
+            let s_out = arena + 1616u64
+            raw_wr_u16(s_in, 0x7788u16)
+            raw_wr_u32(s_in + 4u64, 0x99AA_BBCCu32)
+            raw_zero(enc_buf, 256u64)
+            raw_wr_u32(enc_size, 0u32)
+            assert call_h(mut st, "MesEncodeFixedBufferHandleCreate", a4(enc_buf, 256u64, enc_size, h_slot)) == 0u64
+            let eh2 = raw_rd_u64(h_slot)
+            let need = call_h(mut st, "NdrMesTypeAlignSize", a4(eh2, desc, fmt, s_in))
+            assert need >= 16u64
+            assert call_h(mut st, "NdrMesTypeEncode", a4(eh2, desc, fmt, s_in)) == 0u64
+            let w2 = raw_rd_u32(enc_size)
+            assert w2.to_u64() == need
+            assert call_h(mut st, "MesHandleFree", a1(eh2)) == 0u64
+
+            assert call_h(mut st, "MesDecodeBufferHandleCreate", a3(enc_buf, w2.to_u64(), h_slot)) == 0u64
+            let dh2 = raw_rd_u64(h_slot)
+            assert call_h(mut st, "NdrMesTypeDecode", a4(dh2, desc, fmt, s_out)) == 0u64
+            assert st.last_exception().is_none()
+            assert raw_rd_u16(s_out) == 0x7788u16
+            assert raw_rd_u32(s_out + 4u64) == 0x99AA_BBCCu32
+            assert call_h(mut st, "MesHandleFree", a1(dh2)) == 0u64
+            assert st.last_exception().is_none()
+        }
+    }
+}

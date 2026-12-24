@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/mes/codec.rs.
+// Adapted from Wine 12.0-rc2 include/midles.h and tools/widl/{client,typegen}.c
+// (Copyright 2005-2006 Eric Kohl, 2005-2007 Robert Shearman for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// NDR32 MES simple and constructed type serialization (`NdrMesSimpleType*`,
+/// `NdrMesType*`, `NdrMesType*2`).
+namespace win32_rpcrt4_b
+
+priv const MES_COMMON_HDR: u64 = 0xCCCC_CCCC_0008_1001u64
+priv const MES_PICKLING_VER: u32 = 0x3320_5054u32
+
+priv const MFORM_PRIM: u8 = 0u8
+priv const MFORM_PTR: u8 = 1u8
+priv const MFORM_VAL: u8 = 2u8
+priv const MFORM_CPLX: u8 = 3u8
+priv const MFORM_UNION: u8 = 4u8
+priv const MFORM_XMIT: u8 = 5u8
+priv const MFORM_UM: u8 = 6u8
+
+priv const MACT_SIZE: u8 = 0u8
+priv const MACT_ENCODE: u8 = 1u8
+priv const MACT_DECODE: u8 = 2u8
+priv const MACT_FREE: u8 = 3u8
+
+@derive(Copy, Eq, Show)
+priv struct MesForm {
+    kind: u8
+    arg: u8 // fc for prim, ValKind for val, is_arr for cplx, full(0/1) for ptr
+    root: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MesObj {
+    form: MesForm
+    format: u64
+    address: u64
+}
+
+priv fn mes_fixed_bound(st: Rpcrt4BState, f: NdrFmt, at: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let d = ndr_fmt_u32(st, f, at)?
+    .Ok(d == 0xFFFF_FFFFu32 || (d & 0xFFu32) == 0x40u32)
+}
+
+priv fn mes_form_parse(st: Rpcrt4BState, format: u64, robust: bool) -> Result<MesForm, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fields = ndr_fmt_new(st, format)?
+    let fc = ndr_fmt_u8(st, fields, 0u64)?
+    if fc >= 0x11u8 && fc <= 0x14u8 {
+        let _ = ndr_fmt_u32(st, fields, 0u64)?
+        let root = ndr_ptr_pickle_root_size(st, format)?
+        return .Ok(MesForm { kind: MFORM_PTR, arg: if fc == 0x14u8 { 1u8 } else { 0u8 }, root: root })
+    }
+    match fc {
+        0x15u8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_SIMPLE_STRUCT, root: .None })
+        0x17u8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_CONF_STRUCT, root: .None })
+        0x19u8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_CONF_VAR_STRUCT, root: .None })
+        0x1Au8 => {
+            if ndr_fmt_u16(st, fields, 4u64)? != 0u16 { return .Err(RPC_CANNOT_SUPPORT) }
+            .Ok(MesForm { kind: MFORM_CPLX, arg: 0u8, root: .None })
+        }
+        0x1Bu8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_CONF_ARRAY, root: .None })
+        0x1Cu8 => {
+            if !mes_fixed_bound(st, fields, if robust { 10u64 } else { 8u64 })? { return .Err(RPC_CANNOT_SUPPORT) }
+            .Ok(MesForm { kind: MFORM_VAL, arg: VAL_CONF_VAR_ARRAY, root: .None })
+        }
+        0x1Du8 | 0x1Eu8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_FIXED_ARRAY, root: .None })
+        0x1Fu8 => {
+            if !mes_fixed_bound(st, fields, 8u64)? { return .Err(RPC_CANNOT_SUPPORT) }
+            .Ok(MesForm { kind: MFORM_VAL, arg: VAL_VAR_ARRAY, root: .None })
+        }
+        0x20u8 => {
+            if !mes_fixed_bound(st, fields, 12u64)? { return .Err(RPC_CANNOT_SUPPORT) }
+            .Ok(MesForm { kind: MFORM_VAL, arg: VAL_VAR_ARRAY, root: .None })
+        }
+        0x21u8 => {
+            let voff = if robust { 10u64 } else { 8u64 }
+            if !mes_fixed_bound(st, fields, 4u64)? || !mes_fixed_bound(st, fields, voff)? {
+                return .Err(RPC_CANNOT_SUPPORT)
+            }
+            .Ok(MesForm { kind: MFORM_CPLX, arg: 1u8, root: .None })
+        }
+        0x22u8 | 0x25u8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_CONF_STRING, root: .None })
+        0x26u8 | 0x29u8 => .Ok(MesForm { kind: MFORM_VAL, arg: VAL_NONCONF_STRING, root: .None })
+        0x2Au8 => .Ok(MesForm { kind: MFORM_UNION, arg: 0u8, root: .None })
+        0x2Du8 | 0x2Eu8 => .Ok(MesForm { kind: MFORM_XMIT, arg: 0u8, root: .None })
+        0xB4u8 => .Ok(MesForm { kind: MFORM_UM, arg: 0u8, root: .None })
+        _ => .Err(RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn mes_obj_check_storage(st: Rpcrt4BState, o: MesObj, stub: u64, write: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let bytes = match o.form.kind {
+        MFORM_PRIM => {
+            let (_, n) = ndr_scalar_layout(o.form.arg)?
+            n
+        }
+        MFORM_PTR => 8u64
+        MFORM_VAL => ndr_val_output_size(st, stub, o.format, o.form.arg)?
+        MFORM_UM | MFORM_XMIT => ndr_rd_u16(st, o.format, 4u64)?.to_u64()
+        MFORM_CPLX => if o.form.arg == 0u8 { ndr_rd_u16(st, o.format, 2u64)?.to_u64() } else { 1u64 }
+        _ => 1u64
+    }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    mes_check_capacity(st, o.address, req)?
+    ndr_access(st, o.address, req, write)
+}
+
+priv fn mes_obj_memory(st: Rpcrt4BState, o: MesObj) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if o.form.kind == MFORM_PTR {
+        return ndr_rd_u64(st, o.address, 0u64)
+    }
+    .Ok(o.address)
+}
+
+priv fn mes_obj_wire_size(mut st: Rpcrt4BState, o: MesObj, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let mem = mes_obj_memory(st, o)?
+    match o.form.kind {
+        MFORM_PRIM => {
+            let (w, _) = ndr_scalar_layout(o.form.arg)?
+            return .Ok(w)
+        }
+        MFORM_PTR => ndr_ptr_buffer_size(mut st, stub, mem, o.format)?
+        MFORM_VAL => ndr_val_buffer_size(st, o.form.arg, stub, mem, o.format)?
+        MFORM_CPLX => ndr_complex_buffer_size(st, o.form.arg != 0u8, stub, mem, o.format)?
+        MFORM_UNION => ndr_union_buffer_size(st, true, stub, mem, o.format)?
+        MFORM_XMIT => ndr_xmit_buffer_size(st, stub, mem, o.format)?
+        _ => ndr_um_buffer_size(mut st, stub, mem, o.format)?
+    }
+    .Ok(ndr_rd_u32(st, stub, STUB_LENGTH)?.to_u64())
+}
+
+priv fn mes_obj_marshal(mut st: Rpcrt4BState, o: MesObj, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let mem = mes_obj_memory(st, o)?
+    let _ = match o.form.kind {
+        MFORM_PRIM => {
+            ndr_simple(st, stub, mem, o.form.arg, true)?
+            0u64
+        }
+        MFORM_PTR => ndr_ptr_marshal(mut st, stub, mem, o.format)?
+        MFORM_VAL => ndr_val_marshal(st, o.form.arg, stub, mem, o.format)?
+        MFORM_CPLX => ndr_complex_marshal(mut st, o.form.arg != 0u8, stub, mem, o.format)?
+        MFORM_UNION => ndr_union_marshal(st, true, stub, mem, o.format)?
+        MFORM_XMIT => ndr_xmit_marshal(st, stub, mem, o.format)?
+        _ => ndr_um_marshal(mut st, stub, mem, o.format)?
+    }
+    .Ok(())
+}
+
+priv fn mes_obj_check_dest(st: Rpcrt4BState, o: MesObj, native_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let native = native_in
+    let target = mes_obj_memory(st, o)?
+    if o.form.kind == MFORM_PTR && target != 0u64 && (ndr_rd_u8(st, o.format, 1u64)? & 0x10u8) != 0u8 {
+        mes_check_capacity(st, target, 8u64)?
+        native = ndr_sub64(native, 8u64)?
+        target = ndr_rd_u64(st, target, 0u64)?
+    }
+    if target != 0u64 && native != 0u64 {
+        mes_check_capacity(st, target, native)?
+    }
+    .Ok(())
+}
+
+priv fn mes_obj_validate_body(mut st: Rpcrt4BState, o: MesObj, stub: u64, start: u64, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let native = match o.form.kind {
+        MFORM_PRIM => {
+            let (w, _) = ndr_scalar_layout(o.form.arg)?
+            return .Ok(start + w)
+        }
+        MFORM_PTR => {
+            let total = ndr_ptr_memory_size(mut st, stub, o.format)?
+            if total == 0u32 {
+                0u64
+            } else {
+                match o.form.root {
+                    .Some(n) => n
+                    .None => total.to_u64()
+                }
+            }
+        }
+        MFORM_VAL => ndr_val_memory_size(st, o.form.arg, stub, o.format)?.to_u64()
+        MFORM_CPLX => ndr_complex_memory_size(st, o.form.arg != 0u8, stub, o.format)?.to_u64()
+        MFORM_UNION => ndr_union_memory_size(st, true, stub, o.format)?.to_u64()
+        MFORM_XMIT => ndr_xmit_memory_size(st, stub, o.format)?.to_u64()
+        _ => ndr_um_memory_size(st, stub, o.format)?.to_u64()
+    }
+    let end = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    let used = ndr_sub64(end, start)?
+    if checked_align64(used, 8u64) != .Some(size) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if o.form.kind == MFORM_CPLX || o.form.kind == MFORM_UNION || o.form.kind == MFORM_PTR {
+        mes_obj_check_dest(st, o, native)?
+    }
+    .Ok(end)
+}
+
+priv fn mes_obj_unmarshal(mut st: Rpcrt4BState, o: MesObj, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if o.form.kind == MFORM_PRIM {
+        return ndr_simple(st, stub, o.address, o.form.arg, false)
+    }
+    if o.form.kind == MFORM_PTR {
+        let _ = ndr_ptr_unmarshal(mut st, stub, o.address, o.format)?
+        return .Ok(())
+    }
+    let slot = scratch_alloc(mut st, 8u64)
+    if slot == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    raw_wr_u64(slot, o.address)
+    let res = match o.form.kind {
+        MFORM_VAL => ndr_val_unmarshal(mut st, o.form.arg, stub, slot, o.format, false)
+        MFORM_CPLX => ndr_complex_unmarshal(mut st, o.form.arg != 0u8, stub, slot, o.format, false)
+        MFORM_UNION => ndr_union_unmarshal(mut st, true, stub, slot, o.format, false)
+        MFORM_XMIT => ndr_xmit_unmarshal(mut st, stub, slot, o.format, false)
+        _ => ndr_um_unmarshal(mut st, stub, slot, o.format, false)
+    }
+    scratch_free(mut st, slot)
+    let _ = res?
+    .Ok(())
+}
+
+priv fn mes_obj_free(mut st: Rpcrt4BState, o: MesObj, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let mem = mes_obj_memory(st, o)?
+    match o.form.kind {
+        MFORM_PRIM => .Err(RPC_CANNOT_SUPPORT)
+        MFORM_PTR => {
+            if mem != 0u64 { ndr_access(st, mem, 1u64, false)? }
+            ndr_ptr_free(mut st, stub, mem, o.format)
+        }
+        MFORM_VAL => ndr_val_free(st, o.form.arg, stub, mem, o.format)
+        MFORM_CPLX => ndr_complex_free(mut st, o.form.arg != 0u8, stub, mem, o.format)
+        MFORM_UNION => ndr_union_free(st, true, stub, mem, o.format)
+        MFORM_XMIT => ndr_xmit_free(st, stub, mem, o.format)
+        _ => ndr_um_free(mut st, stub, mem, o.format)
+    }
+}
+
+priv fn mes_scratch_alloc(mut st: Rpcrt4BState, bytes: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if bytes == 0u64 || (bytes & 7u64) != 0u64 || bytes > NDR_LIMIT {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    let va = scratch_alloc(mut st, bytes)
+    if va == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    .Ok(va)
+}
+
+priv fn mes_point_at(stub: u64, rpc: u64, start: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    raw_wr_u64(rpc + 16u64, start)
+    raw_wr_u32(rpc + 24u64, bytes.to_u32())
+    raw_wr_u64(stub + STUB_BUFFER, start)
+    raw_wr_u64(stub + STUB_START, start)
+    raw_wr_u64(stub + STUB_END, start + bytes)
+    raw_wr_u32(stub + STUB_LENGTH, bytes.to_u32())
+}
+
+priv fn mes_next_body(mut st: Rpcrt4BState, mut s: MesStream, form: MesForm) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let hdr = scratch_alloc(mut st, 8u64)
+    if hdr == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    if s.msg.byte_count == 0u32 {
+        if mes_take_guest(mut st, mut s, hdr, 8u64) is .Err(e) {
+            scratch_free(mut st, hdr)
+            return .Err(e)
+        }
+        let b0 = raw_rd_u8(hdr)
+        let b1 = raw_rd_u8(hdr + 1u64)
+        let b2 = raw_rd_u8(hdr + 2u64)
+        let b3 = raw_rd_u8(hdr + 3u64)
+        if b0 != 1u8 {
+            scratch_free(mut st, hdr)
+            return .Err(RPC_WRONG_ES_VERSION)
+        }
+        if b2 != 8u8 || b3 != 0u8 {
+            scratch_free(mut st, hdr)
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        s.msg.alien_data_rep = if b1 == 0x10u8 { 0x10u32 } else { 0u32 }
+    }
+    let swap = s.msg.alien_data_rep == 0u32
+    let size = 8u64
+    if form.kind != MFORM_PRIM {
+        if mes_take_guest(mut st, mut s, hdr, 8u64) is .Err(e) {
+            scratch_free(mut st, hdr)
+            return .Err(e)
+        }
+        let raw_len = raw_rd_u32(hdr)
+        size = (if swap { swap32(raw_len) } else { raw_len }).to_u64()
+    }
+    scratch_free(mut st, hdr)
+    if s.msg.style != MES_STYLE_INCREMENTAL && size > s.msg.size.to_u64() {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let body = mes_scratch_alloc(mut st, size)?
+    if mes_take_guest(mut st, mut s, body, size) is .Err(e) {
+        scratch_free(mut st, body)
+        return .Err(e)
+    }
+    if form.kind == MFORM_PRIM && swap {
+        let (w, _) = match ndr_scalar_layout(form.arg) {
+            .Ok(v) => v
+            .Err(e) => {
+                scratch_free(mut st, body)
+                return .Err(e)
+            }
+        }
+        let half = w / 2u64
+        for i in 0u64..half {
+            let a = raw_rd_u8(body + i)
+            let b = raw_rd_u8(body + w - 1u64 - i)
+            raw_wr_u8(body + i, b)
+            raw_wr_u8(body + w - 1u64 - i, a)
+        }
+    }
+    .Ok((body, size))
+}
+
+priv fn mes_process_body(
+    mut st: Rpcrt4BState,
+    mut stream: MesStream,
+    action: u8,
+    obj: MesObj,
+    robust: bool,
+    rpc: u64,
+    stub: u64,
+    alloc_cb: u64,
+    free_cb: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let constructed = obj.form.kind != MFORM_PRIM
+    if action == MACT_SIZE || action == MACT_ENCODE {
+        let first = stream.msg.byte_count == 0u32
+        let hdr_words = (if first { 1u64 } else { 0u64 }) + (if constructed { 1u64 } else { 0u64 })
+        let sizing_frame = scratch_alloc(mut st, 480u64)
+        if sizing_frame == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        raw_move(sizing_frame, rpc, 480u64)
+        let sizing_stub = sizing_frame + 80u64
+        raw_wr_u64(sizing_stub, sizing_frame)
+        let sz_res = mes_obj_wire_size(mut st, obj, sizing_stub)
+        scratch_free(mut st, sizing_frame)
+        let size = sz_res?
+        let .Some(padded) = checked_align64(size, 8u64) else { return .Err(RPC_INVALID_BOUND) }
+        let .Some(total) = checked_add64(padded, 8u64 * hdr_words) else { return .Err(RPC_INVALID_BOUND) }
+        if size == 0u64 || total > NDR_LIMIT {
+            return .Err(RPC_INVALID_BOUND)
+        }
+        if action == MACT_SIZE {
+            return .Ok(total)
+        }
+        let words = mes_scratch_alloc(mut st, total)?
+        if first {
+            raw_wr_u64(words, MES_COMMON_HDR)
+        }
+        if constructed {
+            raw_wr_u64(words + (hdr_words - 1u64) * 8u64, padded)
+            if mes_form_parse(st, obj.format, robust) != .Ok(obj.form) {
+                scratch_free(mut st, words)
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        let start = words + hdr_words * 8u64
+        mes_point_at(stub, rpc, start, total - hdr_words * 8u64)
+        if mes_obj_marshal(mut st, obj, stub) is .Err(e) {
+            scratch_free(mut st, words)
+            return .Err(e)
+        }
+        let cur = match ndr_rd_u64(st, stub, STUB_BUFFER) {
+            .Ok(v) => v
+            .Err(e) => {
+                scratch_free(mut st, words)
+                return .Err(e)
+            }
+        }
+        if cur != start + size {
+            scratch_free(mut st, words)
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let pr = mes_put_guest(mut st, mut stream, alloc_cb, free_cb, words, total)
+        scratch_free(mut st, words)
+        pr?
+        return .Ok(0u64)
+    }
+    if action == MACT_DECODE {
+        let (body, size) = mes_next_body(mut st, mut stream, obj.form)?
+        if constructed && mes_form_parse(st, obj.format, robust) != .Ok(obj.form) {
+            scratch_free(mut st, body)
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if stream.input == MES_IN_REQUESTED {
+            if mes_obj_check_storage(st, obj, stub, true) is .Err(e) {
+                scratch_free(mut st, body)
+                return .Err(e)
+            }
+        }
+        mes_point_at(stub, rpc, body, size)
+        let converted: Option<u64> = if constructed && stream.msg.alien_data_rep == 0u32 {
+            match ndr_convert_type(st, stub, obj.format, body, body + size) {
+                .Ok(c) => .Some(c)
+                .Err(e) => {
+                    scratch_free(mut st, body)
+                    return .Err(e)
+                }
+            }
+        } else {
+            .None
+        }
+        let check_stub = scratch_alloc(mut st, 400u64)
+        if check_stub == 0u64 {
+            scratch_free(mut st, body)
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        raw_move(check_stub, stub, 400u64)
+        let end_res = mes_obj_validate_body(mut st, obj, check_stub, body, size)
+        scratch_free(mut st, check_stub)
+        let end = match end_res {
+            .Ok(v) => v
+            .Err(e) => {
+                scratch_free(mut st, body)
+                return .Err(e)
+            }
+        }
+        if converted is .Some(cv) {
+            if cv != end {
+                scratch_free(mut st, body)
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        let ures = mes_obj_unmarshal(mut st, obj, stub)
+        scratch_free(mut st, body)
+        ures?
+        if robust {
+            ndr_corr_pass(mut st, stub)?
+        }
+        if ndr_rd_u64(st, stub, STUB_BUFFER)? != end {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        return .Ok(0u64)
+    }
+    mes_obj_free(mut st, obj, stub)?
+    .Ok(0u64)
+}
+
+priv fn mes_process(
+    mut st: Rpcrt4BState,
+    handle: u64,
+    action: u8,
+    desc_mode: u8, // 0=Simple(simple_sz), 1=Legacy(format), 2=Interpreted(info, format)
+    simple_sz: i16,
+    info_va: u64,
+    desc_va: u64,
+    format_in: u64,
+    address: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let op = if action == MACT_SIZE || action == MACT_ENCODE { MES_OP_ENCODE } else { MES_OP_DECODE }
+    let stream = mes_acquire(mut st, handle, .Some(op))?
+    let res: Result<u64, i32> = mes_process_locked(mut st, mut stream, action, desc_mode, simple_sz, info_va, desc_va, format_in, address)
+    let rel = mes_release(mut st, handle, mut stream, res.is_ok())
+    rel?
+    res
+}
+
+priv fn mes_process_locked(
+    mut st: Rpcrt4BState,
+    mut stream: MesStream,
+    action: u8,
+    desc_mode: u8,
+    simple_sz: i16,
+    info_va: u64,
+    desc_va: u64,
+    format_in: u64,
+    address: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if stream.procedure != MES_PROC_NONE {
+        return .Err(RPC_INVALID_ES_ACTION)
+    }
+    let form = MesForm { kind: MFORM_PRIM, arg: 1u8, root: .None }
+    let format = 0u64
+    let robust = false
+    if desc_mode == 0u8 {
+        let fc = match simple_sz {
+            1i16 => 1u8
+            2i16 => 7u8
+            4i16 => 9u8
+            8i16 => 11u8
+            _ => return .Err(RPC_INVALID_ARG)
+        }
+        form = MesForm { kind: MFORM_PRIM, arg: fc, root: .None }
+    } else if desc_mode == 1u8 {
+        form = mes_form_parse(st, format_in, false)?
+        format = format_in
+    } else {
+        let info = ndr_fmt_new(st, info_va)?
+        let ver = ndr_fmt_u32(st, info, 0u64)?
+        let flags = ndr_fmt_u32(st, info, 4u64)?
+        if ver != MES_PICKLING_VER {
+            return .Err(RPC_WRONG_STUB_VERSION)
+        }
+        if flags != 3u32
+            || ndr_fmt_u64(st, info, 8u64)? != 0u64
+            || ndr_fmt_u64(st, info, 16u64)? != 0u64
+            || ndr_fmt_u64(st, info, 24u64)? != 0u64
+        {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        form = mes_form_parse(st, format_in, true)?
+        format = format_in
+        robust = true
+    }
+    let obj = MesObj { form: form, format: format, address: address }
+    let frame = scratch_alloc(mut st, 480u64)
+    if frame == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    let rpc = frame
+    let stub = frame + 80u64
+    let alloc_cb = 0u64
+    let free_cb = 0u64
+    let corr_init = false
+    let fp_table = 0u64
+    let setup_err: Option<i32> = .None
+    if !(form.kind == MFORM_PRIM && action == MACT_DECODE) {
+        let d_res = ndr_fmt_new(st, desc_va)
+        match d_res {
+            .Err(e) => setup_err = .Some(e)
+            .Ok(descriptor) => {
+                match ndr_fmt_u32(st, descriptor, 76u64) {
+                    .Err(e) => setup_err = .Some(e)
+                    .Ok(ver) => {
+                        if ver > 0x50002u32 {
+                            setup_err = .Some(RPC_WRONG_STUB_VERSION)
+                        } else if form.kind == MFORM_UM && ndr_fmt_u64(st, descriptor, 104u64).is_err() {
+                            setup_err = .Some(RPC_BAD_STUB_DATA)
+                        } else if ndr_initialize(mut st, rpc, stub, desc_va, .Some(0u32)) is .Err(e) {
+                            setup_err = .Some(e)
+                        } else {
+                            alloc_cb = raw_rd_u64(stub + 120u64)
+                            free_cb = raw_rd_u64(stub + 128u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if setup_err.is_none() && robust {
+        if ndr_corr_initialize(mut st, stub, 0u64, 0u32, 0u32) is .Err(e) {
+            setup_err = .Some(e)
+        } else {
+            corr_init = true
+        }
+    }
+    if setup_err.is_none() {
+        if mes_obj_check_storage(st, obj, stub, action == MACT_DECODE) is .Err(e) {
+            setup_err = .Some(e)
+        }
+    }
+    if setup_err.is_none() && form.kind == MFORM_PTR && form.arg == 1u8 {
+        match ndr_fp_init(mut st, 2u32, 2) {
+            .Err(e) => setup_err = .Some(e)
+            .Ok(t) => {
+                fp_table = t
+                raw_wr_u64(stub + 176u64, t)
+                if action == MACT_FREE {
+                    match mes_obj_memory(st, obj) {
+                        .Err(e) => setup_err = .Some(e)
+                        .Ok(mem) => {
+                            if ndr_fp_query_pointer_val(mut st, t, mem, 0u8) is .Err(e) {
+                                setup_err = .Some(e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let res = match setup_err {
+        .Some(e) => .Err(e)
+        .None => mes_process_body(mut st, mut stream, action, obj, robust, rpc, stub, alloc_cb, free_cb)
+    }
+    if fp_table != 0u64 {
+        ndr_fp_destroy(mut st, fp_table)
+    }
+    if corr_init {
+        let _ = ndr_corr_free(mut st, stub)
+    }
+    scratch_free(mut st, frame)
+    res
+}
+
+priv fn mes_simple_align_size(mut st: Rpcrt4BState, handle: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let stream = mes_acquire(mut st, handle, .Some(MES_OP_ENCODE))?
+    let res: Result<u64, i32> = if stream.procedure != MES_PROC_NONE {
+        .Err(RPC_INVALID_ES_ACTION)
+    } else {
+        .Ok(if stream.msg.byte_count == 0u32 { 16u64 } else { 8u64 })
+    }
+    let rel = mes_release(mut st, handle, mut stream, res.is_ok())
+    rel?
+    res
+}

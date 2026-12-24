@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/tower.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/rpc_epmap.c, rpc_transport.c,
+// epm_towers.h, tests/rpc.c and include/wine/epm.idl.
+// Copyright 2001 Ove Kaven, TransGaming Technologies, 2002 Greg Turner,
+// 2003 Mike Hearn, 2004 Filip Navara, 2006 Mike McCormack and Damjan Jovanovic,
+// 2006, 2008-2009 Robert Shearman (for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local endpoint-mapper tower encoding and decoding (`TowerConstruct`,
+/// `TowerExplode`). Encoding a transport never opens a connection or resolves
+/// hostnames.
+namespace win32_rpcrt4_b
+
+priv const TWR_TCP: u8 = 0x07u8
+priv const TWR_IP: u8 = 0x09u8
+priv const TWR_NCACN: u8 = 0x0Bu8
+priv const TWR_NCALRPC: u8 = 0x0Cu8
+priv const TWR_UUID: u8 = 0x0Du8
+priv const TWR_SMB: u8 = 0x0Fu8
+priv const TWR_PIPE: u8 = 0x10u8
+priv const TWR_NETBIOS: u8 = 0x11u8
+priv const TWR_HTTP: u8 = 0x1Fu8
+priv const MAX_TOWER: u64 = 2u64 + 50u64 + 3u64 * (5u64 + 65535u64)
+
+priv fn twr_push_floor(mut out: std.bytes.Bytes, protocol: u8, value: [u8]) -> Result<(), i32> {
+    if value.len() > 65535u64 { return .Err(RPC_STRING_TOO_LONG) }
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(protocol)
+    out.push_u16_le(value.len().to_u16())
+    out.push_bytes(value)
+    .Ok(())
+}
+
+priv fn twr_push_string_floor(st: Rpcrt4BState, mut out: std.bytes.Bytes, protocol: u8, input_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let text = binding_bounded_u8(st, input_va, 65535u64)?
+    text.push(0u8)
+    twr_push_floor(mut out, protocol, text.view_of())
+}
+
+// Strict numeric IPv4 parser (supports dotted-quad and legacy 1/2/3-part decimal,
+// octal `0*`, hex `0x*` forms matching `RtlIpv4StringToAddressA(..., strict=0)`).
+// Never resolves hostnames; invalid inputs map to 0.0.0.0.
+priv fn twr_parse_ipv4_part(s: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end { return .None }
+    let i = start
+    let base: u64 = 10u64
+    if s[i] == 48u8 && i + 1u64 < end {
+        if s[i + 1u64] == 120u8 || s[i + 1u64] == 88u8 {
+            base = 16u64
+            i += 2u64
+        } else {
+            base = 8u64
+            i += 1u64
+        }
+    }
+    if i >= end { return .None }
+    let acc: u64 = 0u64
+    while i < end {
+        let b = s[i]
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        if d >= base { return .None }
+        acc = acc * base + d
+        if acc > 0xFFFF_FFFFu64 { return .None }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn twr_parse_ipv4(text: [u8]) -> [u8; 4] {
+    let parts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || text[i] == 46u8 {
+            if count >= 4u64 { return [0u8, 0u8, 0u8, 0u8] }
+            let .Some(v) = twr_parse_ipv4_part(text, start, i) else { return [0u8, 0u8, 0u8, 0u8] }
+            parts[count] = v
+            count += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if count == 1u64 {
+        let v = parts[0]
+        return [low_u8((v >> 24u32).to_u64()), low_u8((v >> 16u32).to_u64()), low_u8((v >> 8u32).to_u64()), low_u8(v.to_u64())]
+    }
+    if count == 2u64 {
+        if parts[0] > 255u32 || parts[1] > 0xFF_FFFFu32 { return [0u8, 0u8, 0u8, 0u8] }
+        let v = parts[1]
+        return [parts[0].to_u8(), low_u8((v >> 16u32).to_u64()), low_u8((v >> 8u32).to_u64()), low_u8(v.to_u64())]
+    }
+    if count == 3u64 {
+        if parts[0] > 255u32 || parts[1] > 255u32 || parts[2] > 0xFFFFu32 { return [0u8, 0u8, 0u8, 0u8] }
+        let v = parts[2]
+        return [parts[0].to_u8(), parts[1].to_u8(), low_u8((v >> 8u32).to_u64()), low_u8(v.to_u64())]
+    }
+    if count == 4u64 {
+        if parts[0] > 255u32 || parts[1] > 255u32 || parts[2] > 255u32 || parts[3] > 255u32 {
+            return [0u8, 0u8, 0u8, 0u8]
+        }
+        return [parts[0].to_u8(), parts[1].to_u8(), parts[2].to_u8(), parts[3].to_u8()]
+    }
+    [0u8, 0u8, 0u8, 0u8]
+}
+
+priv fn twr_ipv4(st: Rpcrt4BState, addr_va: u64, has_service: bool) -> Result<[u8; 4], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if addr_va == 0u64 && has_service {
+        return .Ok([127u8, 0u8, 0u8, 1u8])
+    }
+    let text = binding_component_u8(st, addr_va)?
+    if text.is_empty() { return .Ok([0u8, 0u8, 0u8, 0u8]) }
+    .Ok(twr_parse_ipv4(text.view_of()))
+}
+
+priv fn twr_parse_port_u16(bytes: [u8]) -> Option<u16> {
+    if bytes.is_empty() { return .Some(0u16) }
+    let acc: u32 = 0u32
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 65535u32 { return .None }
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn twr_push_syntax(mut out: std.bytes.Bytes, id: [u8; 20]) {
+    out.push_byte(19u8)
+    out.push_byte(0u8)
+    out.push_byte(TWR_UUID)
+    for i in 0u64..18u64 { out.push_byte(id[i]) }
+    out.push_u16_le(2u16)
+    out.push_byte(id[18])
+    out.push_byte(id[19])
+}
+
+priv fn twr_encode(
+    st: Rpcrt4BState,
+    object: [u8; 20],
+    syntax: [u8; 20],
+    protseq_va: u64,
+    endpoint_va: u64,
+    address_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    out.push_u16_le(5u16)
+    twr_push_syntax(mut out, object)
+    twr_push_syntax(mut out, syntax)
+    let proto = binding_component_u8(st, protseq_va)?
+    let p_str = (try std.text.from_utf8_slice(proto.view_of())).ok() ?? ""
+    if p_str == "ncacn_np" {
+        twr_push_floor(mut out, TWR_NCACN, [])?
+        twr_push_string_floor(st, mut out, TWR_SMB, endpoint_va)?
+        twr_push_string_floor(st, mut out, TWR_NETBIOS, address_va)?
+    } else if p_str == "ncalrpc" {
+        if endpoint_va == 0u64 { return .Err(RPC_INVALID_ARG) }
+        twr_push_floor(mut out, TWR_NCALRPC, [])?
+        twr_push_string_floor(st, mut out, TWR_PIPE, endpoint_va)?
+    } else if p_str == "ncacn_ip_tcp" || p_str == "ncacn_http" {
+        let protocol = if p_str == "ncacn_ip_tcp" { TWR_TCP } else { TWR_HTTP }
+        let service = binding_component_u8(st, endpoint_va)?
+        let .Some(port) = twr_parse_port_u16(service.view_of()) else { return .Err(RPC_EPT_NOT_REGISTERED) }
+        let octs = twr_ipv4(st, address_va, endpoint_va != 0u64)?
+        twr_push_floor(mut out, TWR_NCACN, [])?
+        let pbytes: [u8; 2] = [(port >> 8u16).to_u8(), (port & 0xFFu16).to_u8()]
+        twr_push_floor(mut out, protocol, pbytes)?
+        twr_push_floor(mut out, TWR_IP, octs)?
+    } else {
+        return .Err(RPC_INVALID_PROTSEQ)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn op_tower_construct(
+    st: Rpcrt4BState,
+    object_va: u64,
+    syntax_va: u64,
+    protseq_va: u64,
+    endpoint_va: u64,
+    address_va: u64,
+    tower_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, tower_out, 8u64, true) { return RPC_INVALID_ARG }
+    raw_wr_u64(tower_out, 0u64)
+    if !accessible(st, object_va, 20u64, false) || !accessible(st, syntax_va, 20u64, false) || protseq_va == 0u64 {
+        return RPC_INVALID_ARG
+    }
+    let obj = raw_rd_syntax(object_va)
+    let syn = raw_rd_syntax(syntax_va)
+    let data = match twr_encode(st, obj, syn, protseq_va, endpoint_va, address_va) {
+        .Ok(d) => move d
+        .Err(code) => return code
+    }
+    let len = data.len().to_u32()
+    let block = Rpcrt4BHost.heap_alloc(4u64 + data.len(), false)
+    if block == 0u64 { return RPC_OUT_OF_RESOURCES }
+    raw_wr_u32(block, len)
+    raw_write_bytes(block + 4u64, data.view_of())
+    raw_wr_u64(tower_out, block)
+    RPC_OK
+}
+
+priv struct TwrDecoded {
+    object: [u8; 20]
+    syntax: [u8; 20]
+    protocol: str
+    endpoint: Vec<u8>
+    address: Option<Vec<u8>>
+}
+
+priv fn twr_read_field(bytes: [u8], mut pos: u64) -> Option<Vec<u8>> {
+    let .Some(len_end) = checked_add64(pos, 2u64) else { return .None }
+    if len_end > bytes.len() { return .None }
+    let count = std.bytes.load_u16_le(bytes, pos).to_u64()
+    let .Some(end) = checked_add64(len_end, count) else { return .None }
+    if end > bytes.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in len_end..end { out.push(bytes[i]) }
+    pos = end
+    .Some(move out)
+}
+
+priv fn twr_read_id(bytes: [u8], mut pos: u64) -> Option<[u8; 20]> {
+    let lhs = twr_read_field(bytes, mut pos)?
+    let rhs = twr_read_field(bytes, mut pos)?
+    if lhs.len() != 19u64 || lhs[0] != TWR_UUID || rhs.len() != 2u64 { return .None }
+    let id = NDR32_SYNTAX
+    for i in 0u64..18u64 { id[i] = lhs[i + 1u64] }
+    id[18] = rhs[0]
+    id[19] = rhs[1]
+    .Some(id)
+}
+
+priv fn twr_read_floor(bytes: [u8], mut pos: u64) -> Option<(u8, Vec<u8>)> {
+    let lhs = twr_read_field(bytes, mut pos)?
+    if lhs.len() != 1u64 { return .None }
+    let rhs = twr_read_field(bytes, mut pos)?
+    .Some((lhs[0], move rhs))
+}
+
+priv fn twr_strip_nul(v: Vec<u8>) -> Option<Vec<u8>> {
+    if v.is_empty() || v[v.len() - 1u64] != 0u8 { return .None }
+    .Some(v.slice(0u64, v.len() - 1u64))
+}
+
+priv fn twr_decode(bytes: [u8]) -> Option<TwrDecoded> {
+    if bytes.len() < 2u64 { return .None }
+    let pos: u64 = 2u64
+    let object = twr_read_id(bytes, mut pos)?
+    let syntax = twr_read_id(bytes, mut pos)?
+    let (family, _) = twr_read_floor(bytes, mut pos)?
+    let (transport, end) = twr_read_floor(bytes, mut pos)?
+    if family == TWR_NCALRPC && transport == TWR_PIPE {
+        let ep = twr_strip_nul(end)?
+        return .Some(TwrDecoded { object, syntax, protocol: "ncalrpc", endpoint: move ep, address: .None })
+    }
+    if family == TWR_NCACN && transport == TWR_SMB {
+        let (addr_p, addr_b) = twr_read_floor(bytes, mut pos)?
+        if addr_p != TWR_NETBIOS { return .None }
+        let ep = twr_strip_nul(end)?
+        let ad = twr_strip_nul(addr_b)?
+        return .Some(TwrDecoded { object, syntax, protocol: "ncacn_np", endpoint: move ep, address: .Some(move ad) })
+    }
+    if family == TWR_NCACN && (transport == TWR_TCP || transport == TWR_HTTP) {
+        let (addr_p, addr_b) = twr_read_floor(bytes, mut pos)?
+        if addr_p != TWR_IP || end.len() != 2u64 || addr_b.len() != 4u64 { return .None }
+        let port = ((end[0].to_u16() << 8u16) | end[1].to_u16()).to_u64()
+        let host = "${addr_b[0]}.${addr_b[1]}.${addr_b[2]}.${addr_b[3]}"
+        let pstr = "${port}"
+        let pname = if transport == TWR_TCP { "ncacn_ip_tcp" } else { "ncacn_http" }
+        return .Some(TwrDecoded { object, syntax, protocol: pname, endpoint: str_to_bytes(pstr), address: .Some(str_to_bytes(host)) })
+    }
+    .None
+}
+
+priv fn op_tower_explode(
+    st: Rpcrt4BState,
+    tower_va: u64,
+    object_va: u64,
+    syntax_va: u64,
+    protseq_out: u64,
+    endpoint_out: u64,
+    address_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let ranges: [(u64, u64); 5] = [
+        (object_va, 20u64)
+        (syntax_va, 20u64)
+        (protseq_out, 8u64)
+        (endpoint_out, 8u64)
+        (address_out, 8u64)
+    ]
+    if !check_outputs(st, ranges) { return RPC_INVALID_ARG }
+    if protseq_out != 0u64 { raw_wr_u64(protseq_out, 0u64) }
+    if endpoint_out != 0u64 { raw_wr_u64(endpoint_out, 0u64) }
+    if address_out != 0u64 { raw_wr_u64(address_out, 0u64) }
+    if !accessible(st, tower_va, 4u64, false) { return RPC_INVALID_ARG }
+    let heap_cap = Rpcrt4BHost.heap_size(tower_va) ?? std.u64.MAX
+    if heap_cap < 4u64 { return RPC_EPT_NOT_REGISTERED }
+    let len = raw_rd_u32(tower_va).to_u64()
+    if len > MAX_TOWER || len > heap_cap - 4u64 { return RPC_EPT_NOT_REGISTERED }
+    let .Some(start) = checked_add64(tower_va, 4u64) else { return RPC_INVALID_ARG }
+    if !mem_page_accessible(start, len, false) { return RPC_INVALID_ARG }
+    let raw = raw_read_bytes(start, len)
+    let .Some(decoded) = twr_decode(raw.view_of()) else { return RPC_EPT_NOT_REGISTERED }
+
+    let allocs: [u64; 3] = [0u64, 0u64, 0u64]
+    let slots: [u64; 3] = [protseq_out, endpoint_out, address_out]
+    let p_bytes = str_to_bytes(decoded.protocol)
+    for i in 0u64..3u64 {
+        if slots[i] == 0u64 { continue }
+        let slice_opt: Option<Vec<u8>> = match i {
+            0u64 => .Some(p_bytes.clone())
+            1u64 => .Some(decoded.endpoint.clone())
+            _ => match decoded.address {
+                .Some(a) => .Some(a.clone())
+                .None => .None
+            }
+        }
+        if slice_opt is .Some(val) {
+            let need = val.len() + 1u64
+            let ptr = Rpcrt4BHost.heap_alloc(need, true)
+            if ptr == 0u64 {
+                for j in 0u64..3u64 {
+                    if allocs[j] != 0u64 { let _ = Rpcrt4BHost.heap_free(allocs[j]) }
+                }
+                return RPC_OUT_OF_RESOURCES
+            }
+            raw_write_bytes(ptr, val.view_of())
+            raw_wr_u8(ptr + val.len(), 0u8)
+            allocs[i] = ptr
+        }
+    }
+    for i in 0u64..3u64 {
+        if slots[i] != 0u64 { raw_wr_u64(slots[i], allocs[i]) }
+    }
+    // TowerExplode in rpc_epmap.c only copies the identifiers as a pair.
+    if object_va != 0u64 && syntax_va != 0u64 {
+        raw_wr_syntax(object_va, decoded.object)
+        raw_wr_syntax(syntax_va, decoded.syntax)
+    }
+    RPC_OK
+}

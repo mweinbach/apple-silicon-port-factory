@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs and submodules.
+// Export catalog and Win64 entry shims follow Wine 12.0-rc2 dlls/rpcrt4/
+// (Copyright 2000 Huw D M Davies for CodeWeavers, 2001 Ove Kaven,
+// 2002 Greg Turner, 2003-2007 Robert Shearman for CodeWeavers,
+// 2009 Alexandre Julliard). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `DllRegistry` registration (302 `.FnPtr` + 7 `.DataPtr` = 309 missing
+/// `rpcrt4.dll` exports), VA/token helpers, and range-split Win64 ABI dispatch
+/// (`<= 64` arms per `match`).
+namespace win32_rpcrt4_b
+
+/// Return the exact symbol name for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local slot `id` (`0..EXPORT_COUNT`) for a symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its local slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid aligned default dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(RPCRT4_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(RPCRT4_DLL, win32_abi_core.ExportKey.Name(name.clone()))) else {
+        return false
+    }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Register all 302 local `.FnPtr` exports on `rpcrt4.dll` at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`, preserving any already-registered
+/// direct concrete `.FnPtr`/`.DataPtr` entry (and upgrading `.WineStub`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Validate `(base, stride)` and register all 302 local `.FnPtr` exports on
+/// `rpcrt4.dll`, preserving existing direct concrete entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(RPCRT4_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register the 7 `.DataPtr` NDR32 runtime tables backed by `st`, preserving
+/// any already-registered direct concrete entry.
+pub fn register_data_exports(
+    mut st: Rpcrt4BState,
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    let stats = RegisterStats {}
+    let items = data_exports(mut st)
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if has_direct_concrete(reg, item.name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(RPCRT4_DLL, .Name(item.name.clone()), .DataPtr(item.va))
+            stats.data_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all 302 `.FnPtr` exports and 7 `.DataPtr` tables, then populate
+/// the `pfn*Routines` pointer tables from `reg`.
+pub fn register_all_exports(
+    mut st: Rpcrt4BState,
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    let fn_s = register_exports(mut reg)
+    let data_s = register_data_exports(mut st, mut reg)
+    let _ = initialize_ndr_exports(mut st, reg)
+    RegisterStats {
+        fn_added: fn_s.fn_added
+        data_added: data_s.data_added
+        skipped_existing: fn_s.skipped_existing + data_s.skipped_existing
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small Win64 wrapper helpers
+// ---------------------------------------------------------------------------
+
+priv fn op_mes_buffer_handle_reset(
+    mut st: Rpcrt4BState,
+    handle: u64,
+    style: u32,
+    operation: i32,
+    buffer: u64,
+    size: u32,
+    encoded: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if handle == 0u64 || !accessible(st, buffer, 8u64, false) || (operation != MES_OP_DECODE && encoded == 0u64) {
+        return RPC_INVALID_ARG
+    }
+    let setup = if style == 1u32 {
+        mes_fixed(operation, raw_rd_u64(buffer), size, encoded)
+    } else if style == 2u32 {
+        mes_dynamic(operation, buffer, size, encoded)
+    } else {
+        return RPC_INVALID_ARG
+    }
+    mes_reset(mut st, handle, setup)
+}
+
+priv fn op_ndr_dll_can_unload_now(st: Rpcrt4BState, factory: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_refs(st, factory, false) {
+        .Ok(0u32) => 0
+        .Ok(_) => 1
+        .Err(_) => win32_abi_core.E_POINTER
+    }
+}
+
+priv fn op_rpc_send_receive(mut st: Rpcrt4BState, msg: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match transport_send(mut st, msg) {
+        .Ok(()) => rpc_status_res(transport_receive(mut st, msg))
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range-split dispatch (`<= 64` arms per `match`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_0_63(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match id {
+        0u32 => .Some((ndr_refs(st, a.rcx, true).ok() ?? 0u32).to_u64()) // CStdStubBuffer_AddRef
+        1u32 => .Some((ndr_refs(st, a.rcx, false).ok() ?? 0u32).to_u64()) // CStdStubBuffer_CountRefs
+        2u32 => .Some(if (ndr_supports_iid(st, a.rcx, a.rdx).ok() ?? false) { a.rcx } else { 0u64 }) // CStdStubBuffer_IsIIDSupported
+        3u32 => .Some(i32_to_rax(ndr_query_interface(st, a.rcx, a.rdx, a.r8).ok() ?? win32_abi_core.E_POINTER)) // CStdStubBuffer_QueryInterface
+        4u32 => .Some(i32_to_rax(op_dce_error_inq_text_a(low_i32(a.rcx), a.rdx))) // DceErrorInqTextA
+        5u32 => .Some(i32_to_rax(op_dce_error_inq_text_w(low_i32(a.rcx), a.rdx))) // DceErrorInqTextW
+        6u32 => .Some(rpc_checked_unit(mut st, "GlobalMutexClearExternal", mutex_clear_global(mut st)))
+        7u32 => .Some(rpc_checked_unit(mut st, "GlobalMutexRequestExternal", mutex_request_global(mut st)))
+        8u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, low_i32(a.rdx)))) // I_RpcAbortAsyncCall
+        9u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, low_i32(a.rdx)))) // I_RpcAsyncAbortCall
+        10u32 => .Some(i32_to_rax(rpc_status_res(transport_attach(mut st, a.rcx, a.rdx)))) // I_RpcAsyncSetHandle
+        11u32 => .Some(i32_to_rax(op_binding_copy(mut st, a.rcx, a.rdx))) // I_RpcBindingCopy
+        12u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_dynamic_ep(st, a.rcx, a.rdx, false))) // I_RpcBindingInqDynamicEndPoint
+        13u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_dynamic_ep(st, a.rcx, a.rdx, false))) // I_RpcBindingInqDynamicEndPointA
+        14u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_dynamic_ep(st, a.rcx, a.rdx, true))) // I_RpcBindingInqDynamicEndPointW
+        15u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_local_client_pid(st, a.rcx, a.rdx)))
+        16u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_security_context(st, a.rcx, a.rdx)))
+        17u32 => .Some(i32_to_rax(op_i_rpc_binding_inq_transport_type(st, a.rcx, a.rdx)))
+        18u32 => .Some(i32_to_rax(op_i_rpc_binding_set_async(mut st, a.rcx, a.rdx)))
+        19u32 => .Some(i32_to_rax(op_binding_to_string(st, a.rcx, a.rdx, true, true))) // I_RpcBindingToStaticStringBindingW
+        20u32 => .Some(rpc_checked_unit(mut st, "I_RpcClearMutex", mutex_clear(mut st, a.rcx)))
+        21u32 => .Some(rpc_checked_unit(mut st, "I_RpcDeleteMutex", mutex_delete(mut st, a.rcx)))
+        22u32 => .Some(i32_to_rax(rpc_status_res(transport_free(mut st, a.rcx)))) // I_RpcFreeBuffer
+        23u32 => .Some(i32_to_rax(rpc_status_res(transport_free(mut st, a.rcx)))) // I_RpcFreePipeBuffer
+        24u32 => .Some(i32_to_rax(rpc_status_res(transport_negotiate(mut st, a.rcx, true, 0u64)))) // I_RpcGetBuffer
+        25u32 => .Some(i32_to_rax(rpc_status_res(transport_negotiate(mut st, a.rcx, true, a.rdx)))) // I_RpcGetBufferWithObject
+        26u32 => .Some(i32_to_rax(op_i_rpc_if_inq_transfer_syntaxes(st, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        27u32 => .Some(op_i_rpc_map_win32_status(low_u32(a.rcx)).to_u64()) // I_RpcMapWin32Status
+        28u32 => .Some(i32_to_rax(rpc_status_res(transport_negotiate(mut st, a.rcx, false, 0u64)))) // I_RpcNegotiateTransferSyntax
+        29u32 => .Some(i32_to_rax(op_ns_binding_set_entry(mut st, a.rcx, low_u32(a.rdx), a.r8, false))) // I_RpcNsBindingSetEntryName
+        30u32 => .Some(i32_to_rax(op_ns_binding_set_entry(mut st, a.rcx, low_u32(a.rdx), a.r8, false))) // I_RpcNsBindingSetEntryNameA
+        31u32 => .Some(i32_to_rax(op_ns_binding_set_entry(mut st, a.rcx, low_u32(a.rdx), a.r8, true))) // I_RpcNsBindingSetEntryNameW
+        32u32 => .Some(i32_to_rax(op_i_rpc_parse_security(st, a.rcx, a.rdx)))
+        33u32 => .Some(i32_to_rax(rpc_status_res(transport_reallocate(mut st, a.rcx, low_u32(a.rdx))))) // I_RpcReallocPipeBuffer
+        34u32 => .Some(i32_to_rax(rpc_status_res(transport_receive(mut st, a.rcx)))) // I_RpcReceive
+        35u32 => .Some(rpc_checked_unit(mut st, "I_RpcRequestMutex", mutex_request(mut st, a.rcx)))
+        36u32 => .Some(i32_to_rax(rpc_status_res(transport_send(mut st, a.rcx)))) // I_RpcSend
+        37u32 => .Some(i32_to_rax(op_rpc_send_receive(mut st, a.rcx))) // I_RpcSendReceive
+        38u32 => .Some(i32_to_rax(rpc_status_res(transport_attach(mut st, a.rcx, a.rdx)))) // I_RpcSetAsyncHandle
+        39u32 => .Some(op_i_rpc_trans_conn_alloc_packet(low_u32(a.rdx))) // I_RpcTransConnectionAllocatePacket
+        40u32 => {
+            op_i_rpc_trans_conn_free_packet(a.rdx) // I_RpcTransConnectionFreePacket
+            .Some(0u64)
+        }
+        41u32 => .Some(i32_to_rax(op_i_rpc_trans_conn_realloc_packet(st, a.rdx, low_u32(a.r8), low_u32(a.r9))))
+        42u32 => .Some(op_i_rpc_trans_get_thread_event(mut st))
+        43u32 => .Some(i32_to_rax(op_i_uuid_create(mut st, a.rcx))) // I_UuidCreate
+        44u32 => .Some(rpc_checked_unit(mut st, "MIDL_wchar_strcpy", ndr1_wchar_strcpy(st, a.rcx, a.rdx)))
+        45u32 => .Some(rpc_checked_u64(mut st, "MIDL_wchar_strlen", ndr1_wchar_strlen(st, a.rcx)))
+        46u32 => .Some(i32_to_rax(op_mes_buffer_handle_reset(mut st, a.rcx, low_u32(a.rdx), low_i32(a.r8), a.r9, low_u32(win64_arg(st, a, 4u64)), win64_arg(st, a, 5u64))))
+        47u32 => .Some(i32_to_rax(mes_create(mut st, mes_fixed(MES_OP_DECODE, a.rcx, low_u32(a.rdx), 0u64), a.r8)))
+        48u32 => .Some(i32_to_rax(mes_create(mut st, mes_incremental(MES_OP_DECODE, a.rcx, 0u64, 0u64, a.rdx), a.r8)))
+        49u32 => .Some(i32_to_rax(mes_create(mut st, mes_dynamic(MES_OP_ENCODE, a.rcx, 0u32, a.rdx), a.r8)))
+        50u32 => .Some(i32_to_rax(mes_create(mut st, mes_fixed(MES_OP_ENCODE, a.rcx, low_u32(a.rdx), a.r8), a.r9)))
+        51u32 => .Some(i32_to_rax(mes_create(mut st, mes_incremental(MES_OP_ENCODE, a.rcx, a.rdx, a.r8, 0u64), a.r9)))
+        52u32 => .Some(i32_to_rax(mes_free(mut st, a.rcx))) // MesHandleFree
+        53u32 => .Some(i32_to_rax(mes_reset_incremental(mut st, a.rcx, low_i32(win64_arg(st, a, 5u64)), a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64))))
+        54u32 => .Some(i32_to_rax(mes_procedure_id(mut st, a.rcx, a.rdx, a.r8))) // MesInqProcEncodingId
+        55u32 => .Some(rpc_checked_unit(mut st, "NDRcopy", ndr1_copy(st, a.rcx, a.rdx, low_u32(a.r8))))
+        56u32 => .Some(rpc_checked_u64(mut st, "NdrAllocate", ndr_allocate(mut st, a.rcx, a.rdx)))
+        57u32 => .Some(rpc_checked_unit(mut st, "NdrByteCountPointerBufferSize", ndr_bc_buffer_size(st, a.rcx, a.rdx, a.r8)))
+        58u32 => .Some(rpc_checked_unit(mut st, "NdrByteCountPointerFree", ndr_bc_free(mut st, a.rcx, a.rdx, a.r8)))
+        59u32 => .Some(rpc_checked_u64(mut st, "NdrByteCountPointerMarshall", ndr_bc_marshal(st, a.rcx, a.rdx, a.r8)))
+        60u32 => .Some(rpc_checked_u64(mut st, "NdrByteCountPointerUnmarshall", ndr_bc_unmarshal(mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        61u32 => .Some(rpc_checked_unit(mut st, "NdrClearOutParameters", ndr_clear_out(mut st, a.rcx, a.rdx, a.r8)))
+        62u32 => .Some(rpc_checked_unit(mut st, "NdrClientInitialize", ndr_initialize(mut st, a.rcx, a.rdx, a.r8, .Some(low_u32(a.r9)))))
+        63u32 => .Some(rpc_checked_unit(mut st, "NdrClientInitializeNew", ndr_initialize(mut st, a.rcx, a.rdx, a.r8, .Some(low_u32(a.r9)))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_64_127(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match id {
+        64u32 => .Some(rpc_checked_unit(mut st, "NdrComplexArrayBufferSize", ndr_complex_buffer_size(st, true, a.rcx, a.rdx, a.r8)))
+        65u32 => .Some(rpc_checked_unit(mut st, "NdrComplexArrayFree", ndr_complex_free(mut st, true, a.rcx, a.rdx, a.r8)))
+        66u32 => .Some(rpc_checked_u64(mut st, "NdrComplexArrayMarshall", ndr_complex_marshal(mut st, true, a.rcx, a.rdx, a.r8)))
+        67u32 => .Some(rpc_checked_u32(mut st, "NdrComplexArrayMemorySize", ndr_complex_memory_size(st, true, a.rcx, a.rdx)))
+        68u32 => .Some(rpc_checked_u64(mut st, "NdrComplexArrayUnmarshall", ndr_complex_unmarshal(mut st, true, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        69u32 => .Some(rpc_checked_unit(mut st, "NdrComplexStructBufferSize", ndr_complex_buffer_size(st, false, a.rcx, a.rdx, a.r8)))
+        70u32 => .Some(rpc_checked_unit(mut st, "NdrComplexStructFree", ndr_complex_free(mut st, false, a.rcx, a.rdx, a.r8)))
+        71u32 => .Some(rpc_checked_u64(mut st, "NdrComplexStructMarshall", ndr_complex_marshal(mut st, false, a.rcx, a.rdx, a.r8)))
+        72u32 => .Some(rpc_checked_u32(mut st, "NdrComplexStructMemorySize", ndr_complex_memory_size(st, false, a.rcx, a.rdx)))
+        73u32 => .Some(rpc_checked_u64(mut st, "NdrComplexStructUnmarshall", ndr_complex_unmarshal(mut st, false, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        74u32 => .Some(rpc_checked_unit(mut st, "NdrConformantArrayBufferSize", ndr_val_buffer_size(st, VAL_CONF_ARRAY, a.rcx, a.rdx, a.r8)))
+        75u32 => .Some(rpc_checked_unit(mut st, "NdrConformantArrayFree", ndr_val_free(st, VAL_CONF_ARRAY, a.rcx, a.rdx, a.r8)))
+        76u32 => .Some(rpc_checked_u64(mut st, "NdrConformantArrayMarshall", ndr_val_marshal(st, VAL_CONF_ARRAY, a.rcx, a.rdx, a.r8)))
+        77u32 => .Some(rpc_checked_u32(mut st, "NdrConformantArrayMemorySize", ndr_val_memory_size(st, VAL_CONF_ARRAY, a.rcx, a.rdx)))
+        78u32 => .Some(rpc_checked_u64(mut st, "NdrConformantArrayUnmarshall", ndr_val_unmarshal(mut st, VAL_CONF_ARRAY, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        79u32 => .Some(rpc_checked_unit(mut st, "NdrConformantStringBufferSize", ndr_val_buffer_size(st, VAL_CONF_STRING, a.rcx, a.rdx, a.r8)))
+        80u32 => .Some(rpc_checked_u64(mut st, "NdrConformantStringMarshall", ndr_val_marshal(st, VAL_CONF_STRING, a.rcx, a.rdx, a.r8)))
+        81u32 => .Some(rpc_checked_u32(mut st, "NdrConformantStringMemorySize", ndr_val_memory_size(st, VAL_CONF_STRING, a.rcx, a.rdx)))
+        82u32 => .Some(rpc_checked_u64(mut st, "NdrConformantStringUnmarshall", ndr_val_unmarshal(mut st, VAL_CONF_STRING, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        83u32 => .Some(rpc_checked_unit(mut st, "NdrConformantStructBufferSize", ndr_val_buffer_size(st, VAL_CONF_STRUCT, a.rcx, a.rdx, a.r8)))
+        84u32 => .Some(rpc_checked_unit(mut st, "NdrConformantStructFree", ndr_val_free(st, VAL_CONF_STRUCT, a.rcx, a.rdx, a.r8)))
+        85u32 => .Some(rpc_checked_u64(mut st, "NdrConformantStructMarshall", ndr_val_marshal(st, VAL_CONF_STRUCT, a.rcx, a.rdx, a.r8)))
+        86u32 => .Some(rpc_checked_u32(mut st, "NdrConformantStructMemorySize", ndr_val_memory_size(st, VAL_CONF_STRUCT, a.rcx, a.rdx)))
+        87u32 => .Some(rpc_checked_u64(mut st, "NdrConformantStructUnmarshall", ndr_val_unmarshal(mut st, VAL_CONF_STRUCT, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        88u32 => .Some(rpc_checked_unit(mut st, "NdrConformantVaryingArrayBufferSize", ndr_val_buffer_size(st, VAL_CONF_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        89u32 => .Some(rpc_checked_unit(mut st, "NdrConformantVaryingArrayFree", ndr_val_free(st, VAL_CONF_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        90u32 => .Some(rpc_checked_u64(mut st, "NdrConformantVaryingArrayMarshall", ndr_val_marshal(st, VAL_CONF_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        91u32 => .Some(rpc_checked_u32(mut st, "NdrConformantVaryingArrayMemorySize", ndr_val_memory_size(st, VAL_CONF_VAR_ARRAY, a.rcx, a.rdx)))
+        92u32 => .Some(rpc_checked_u64(mut st, "NdrConformantVaryingArrayUnmarshall", ndr_val_unmarshal(mut st, VAL_CONF_VAR_ARRAY, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        93u32 => .Some(rpc_checked_unit(mut st, "NdrConformantVaryingStructBufferSize", ndr_val_buffer_size(st, VAL_CONF_VAR_STRUCT, a.rcx, a.rdx, a.r8)))
+        94u32 => .Some(rpc_checked_unit(mut st, "NdrConformantVaryingStructFree", ndr_val_free(st, VAL_CONF_VAR_STRUCT, a.rcx, a.rdx, a.r8)))
+        95u32 => .Some(rpc_checked_u64(mut st, "NdrConformantVaryingStructMarshall", ndr_val_marshal(st, VAL_CONF_VAR_STRUCT, a.rcx, a.rdx, a.r8)))
+        96u32 => .Some(rpc_checked_u32(mut st, "NdrConformantVaryingStructMemorySize", ndr_val_memory_size(st, VAL_CONF_VAR_STRUCT, a.rcx, a.rdx)))
+        97u32 => .Some(rpc_checked_u64(mut st, "NdrConformantVaryingStructUnmarshall", ndr_val_unmarshal(mut st, VAL_CONF_VAR_STRUCT, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        98u32 => .Some(rpc_checked_unit(mut st, "NdrConvert", ndr_convert(st, a.rcx, a.rdx, .None)))
+        99u32 => .Some(rpc_checked_unit(mut st, "NdrConvert2", ndr_convert(st, a.rcx, a.rdx, .Some(low_i32(a.r8)))))
+        100u32 => .Some(rpc_checked_unit(mut st, "NdrCorrelationFree", ndr_corr_free(mut st, a.rcx)))
+        101u32 => .Some(rpc_checked_unit(mut st, "NdrCorrelationInitialize", ndr_corr_initialize(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))))
+        102u32 => .Some(rpc_checked_unit(mut st, "NdrCorrelationPass", ndr_corr_pass(mut st, a.rcx)))
+        103u32 => .Some(i32_to_rax(op_ndr_dll_can_unload_now(st, a.rcx)))
+        104u32 => .Some(i32_to_rax(op_ndr_dll_register_proxy(st, a.rcx, a.rdx, a.r8, false)))
+        105u32 => .Some(i32_to_rax(op_ndr_dll_register_proxy(st, a.rcx, a.rdx, a.r8, true)))
+        106u32 => .Some(rpc_checked_unit(mut st, "NdrEncapsulatedUnionBufferSize", ndr_union_buffer_size(st, true, a.rcx, a.rdx, a.r8)))
+        107u32 => .Some(rpc_checked_unit(mut st, "NdrEncapsulatedUnionFree", ndr_union_free(st, true, a.rcx, a.rdx, a.r8)))
+        108u32 => .Some(rpc_checked_u64(mut st, "NdrEncapsulatedUnionMarshall", ndr_union_marshal(st, true, a.rcx, a.rdx, a.r8)))
+        109u32 => .Some(rpc_checked_u32(mut st, "NdrEncapsulatedUnionMemorySize", ndr_union_memory_size(st, true, a.rcx, a.rdx)))
+        110u32 => .Some(rpc_checked_u64(mut st, "NdrEncapsulatedUnionUnmarshall", ndr_union_unmarshal(mut st, true, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        111u32 => .Some(rpc_checked_unit(mut st, "NdrFixedArrayBufferSize", ndr_val_buffer_size(st, VAL_FIXED_ARRAY, a.rcx, a.rdx, a.r8)))
+        112u32 => .Some(rpc_checked_unit(mut st, "NdrFixedArrayFree", ndr_val_free(st, VAL_FIXED_ARRAY, a.rcx, a.rdx, a.r8)))
+        113u32 => .Some(rpc_checked_u64(mut st, "NdrFixedArrayMarshall", ndr_val_marshal(st, VAL_FIXED_ARRAY, a.rcx, a.rdx, a.r8)))
+        114u32 => .Some(rpc_checked_u32(mut st, "NdrFixedArrayMemorySize", ndr_val_memory_size(st, VAL_FIXED_ARRAY, a.rcx, a.rdx)))
+        115u32 => .Some(rpc_checked_u64(mut st, "NdrFixedArrayUnmarshall", ndr_val_unmarshal(mut st, VAL_FIXED_ARRAY, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        116u32 => .Some(rpc_checked_unit(mut st, "NdrFreeBuffer", ndr_free_buffer(mut st, a.rcx)))
+        117u32 => .Some(rpc_checked_i32(mut st, "NdrFullPointerFree", ndr_fp_free(mut st, a.rcx, a.rdx)))
+        118u32 => .Some(rpc_checked_unit(mut st, "NdrFullPointerInsertRefId", ndr_fp_insert(mut st, a.rcx, low_u32(a.rdx), a.r8)))
+        119u32 => .Some(rpc_checked_i32(mut st, "NdrFullPointerQueryPointer", ndr_fp_query_pointer(mut st, a.rcx, a.rdx, low_u8(a.r8), a.r9)))
+        120u32 => .Some(rpc_checked_i32(mut st, "NdrFullPointerQueryRefId", ndr_fp_query_id(mut st, a.rcx, low_u32(a.rdx), low_u8(a.r8), a.r9)))
+        121u32 => {
+            ndr_fp_destroy(mut st, a.rcx) // NdrFullPointerXlatFree
+            .Some(0u64)
+        }
+        122u32 => .Some(ndr_fp_init(mut st, low_u32(a.rcx), low_i32(a.rdx)).ok() ?? 0u64) // NdrFullPointerXlatInit
+        123u32 => .Some(rpc_checked_u64(mut st, "NdrGetBuffer", ndr_get_buffer(mut st, a.rcx, low_u32(a.rdx), a.r8)))
+        124u32 => .Some(i32_to_rax(ndr_legacy_dcom_version(st, a.rcx, a.rdx))) // NdrGetDcomProtocolVersion
+        125u32 => .Some(op_ndr_get_simple_type_align(low_u8(a.rcx)).to_u64()) // NdrGetSimpleTypeBufferAlignment
+        126u32 => .Some(op_ndr_get_simple_type_align(low_u8(a.rcx)).to_u64()) // NdrGetSimpleTypeBufferSize
+        127u32 => .Some(op_ndr_get_simple_type_mem(low_u8(a.rcx)).to_u64()) // NdrGetSimpleTypeMemorySize
+        _ => .None
+    }
+}
+
+priv fn dispatch_128_191(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match id {
+        128u32 => .Some(i32_to_rax(rpc_status_res(ndr_marshal_info(st, a.rcx, low_u32(a.rdx), a.r8))))
+        129u32 => .Some(rpc_checked_unit(mut st, "NdrHardStructBufferSize", ndr_hard_buffer_size(mut st, a.rcx, a.rdx, a.r8)))
+        130u32 => .Some(rpc_checked_unit(mut st, "NdrHardStructFree", ndr_hard_free(st, a.rcx, a.rdx, a.r8)))
+        131u32 => .Some(rpc_checked_u64(mut st, "NdrHardStructMarshall", ndr_hard_marshal(mut st, a.rcx, a.rdx, a.r8)))
+        132u32 => .Some(rpc_checked_u32(mut st, "NdrHardStructMemorySize", ndr_hard_memory_size(mut st, a.rcx, a.rdx)))
+        133u32 => .Some(rpc_checked_u64(mut st, "NdrHardStructUnmarshall", ndr_hard_unmarshal(mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        134u32 => .Some(rpc_checked_unit(mut st, "NdrMesProcEncodeDecode", mes_proc_invoke(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        135u32 => .Some(rpc_checked_u64(mut st, "NdrMesProcEncodeDecode2", mes_proc_invoke2(mut st, a)))
+        136u32 => .Some(rpc_checked_u64(mut st, "NdrMesSimpleTypeAlignSize", mes_simple_align_size(mut st, a.rcx)))
+        137u32 => .Some(rpc_checked_u64(mut st, "NdrMesSimpleTypeDecode", mes_process(mut st, a.rcx, MACT_DECODE, 0u8, low_i16(a.r8), 0u64, 0u64, 0u64, a.rdx)))
+        138u32 => .Some(rpc_checked_u64(mut st, "NdrMesSimpleTypeEncode", mes_process(mut st, a.rcx, MACT_ENCODE, 0u8, low_i16(a.r9), 0u64, a.rdx, 0u64, a.r8)))
+        139u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeAlignSize", mes_process(mut st, a.rcx, MACT_SIZE, 1u8, 0i16, 0u64, a.rdx, a.r8, a.r9)))
+        140u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeAlignSize2", mes_process(mut st, a.rcx, MACT_SIZE, 2u8, 0i16, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64))))
+        141u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeDecode", mes_process(mut st, a.rcx, MACT_DECODE, 1u8, 0i16, 0u64, a.rdx, a.r8, a.r9)))
+        142u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeDecode2", mes_process(mut st, a.rcx, MACT_DECODE, 2u8, 0i16, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64))))
+        143u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeEncode", mes_process(mut st, a.rcx, MACT_ENCODE, 1u8, 0i16, 0u64, a.rdx, a.r8, a.r9)))
+        144u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeEncode2", mes_process(mut st, a.rcx, MACT_ENCODE, 2u8, 0i16, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64))))
+        145u32 => .Some(rpc_checked_u64(mut st, "NdrMesTypeFree2", mes_process(mut st, a.rcx, MACT_FREE, 2u8, 0i16, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64))))
+        146u32 => .Some(rpc_checked_unit(mut st, "NdrNonConformantStringBufferSize", ndr_val_buffer_size(st, VAL_NONCONF_STRING, a.rcx, a.rdx, a.r8)))
+        147u32 => .Some(rpc_checked_u64(mut st, "NdrNonConformantStringMarshall", ndr_val_marshal(st, VAL_NONCONF_STRING, a.rcx, a.rdx, a.r8)))
+        148u32 => .Some(rpc_checked_u32(mut st, "NdrNonConformantStringMemorySize", ndr_val_memory_size(st, VAL_NONCONF_STRING, a.rcx, a.rdx)))
+        149u32 => .Some(rpc_checked_u64(mut st, "NdrNonConformantStringUnmarshall", ndr_val_unmarshal(mut st, VAL_NONCONF_STRING, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        150u32 => .Some(rpc_checked_unit(mut st, "NdrNonEncapsulatedUnionBufferSize", ndr_union_buffer_size(st, false, a.rcx, a.rdx, a.r8)))
+        151u32 => .Some(rpc_checked_unit(mut st, "NdrNonEncapsulatedUnionFree", ndr_union_free(st, false, a.rcx, a.rdx, a.r8)))
+        152u32 => .Some(rpc_checked_u64(mut st, "NdrNonEncapsulatedUnionMarshall", ndr_union_marshal(st, false, a.rcx, a.rdx, a.r8)))
+        153u32 => .Some(rpc_checked_u32(mut st, "NdrNonEncapsulatedUnionMemorySize", ndr_union_memory_size(st, false, a.rcx, a.rdx)))
+        154u32 => .Some(rpc_checked_u64(mut st, "NdrNonEncapsulatedUnionUnmarshall", ndr_union_unmarshal(mut st, false, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        155u32 => .Some(rpc_checked_unit(mut st, "NdrPartialIgnoreClientBufferSize", ndr_pi_client_buffer_size(st, a.rcx)))
+        156u32 => .Some(rpc_checked_unit(mut st, "NdrPartialIgnoreClientMarshall", ndr_pi_client_marshall(st, a.rcx, a.rdx)))
+        157u32 => .Some(rpc_checked_unit(mut st, "NdrPartialIgnoreServerInitialize", ndr_pi_server_initialize(mut st, a.rcx, a.rdx, a.r8)))
+        158u32 => .Some(rpc_checked_unit(mut st, "NdrPartialIgnoreServerUnmarshall", ndr_pi_server_unmarshall(st, a.rcx, a.rdx)))
+        159u32 => .Some(rpc_checked_unit(mut st, "NdrPointerBufferSize", ndr_ptr_buffer_size(mut st, a.rcx, a.rdx, a.r8)))
+        160u32 => .Some(rpc_checked_unit(mut st, "NdrPointerFree", ndr_ptr_free(mut st, a.rcx, a.rdx, a.r8)))
+        161u32 => .Some(rpc_checked_u64(mut st, "NdrPointerMarshall", ndr_ptr_marshal(mut st, a.rcx, a.rdx, a.r8)))
+        162u32 => .Some(rpc_checked_u32(mut st, "NdrPointerMemorySize", ndr_ptr_memory_size(mut st, a.rcx, a.rdx)))
+        163u32 => .Some(rpc_checked_u64(mut st, "NdrPointerUnmarshall", ndr_ptr_unmarshal(mut st, a.rcx, a.rdx, a.r8)))
+        164u32 => .Some(rpc_checked_unit(mut st, "NdrProxyFreeBuffer", ndr_proxy_free(mut st, a.rdx)))
+        165u32 => .Some(rpc_checked_unit(mut st, "NdrProxyGetBuffer", ndr_proxy_get(mut st, a.rcx, a.rdx)))
+        166u32 => .Some(rpc_checked_unit(mut st, "NdrProxyInitialize", ndr_proxy_initialize(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(st, a, 4u64)))))
+        167u32 => .Some(rpc_checked_unit(mut st, "NdrProxySendReceive", ndr_proxy_exchange(mut st, a.rdx)))
+        168u32 => .Some(rpc_checked_u64(mut st, "NdrRangeUnmarshall", ndr_val_range(mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        169u32 => .Some(rpc_checked_u64(mut st, "NdrRpcSmClientAllocate", ss_client_allocate(mut st, a.rcx)))
+        170u32 => .Some(rpc_checked_unit(mut st, "NdrRpcSmClientFree", ss_client_free(mut st, a.rcx)))
+        171u32 => .Some(rpc_checked_unit(mut st, "NdrRpcSmSetClientToOsf", ss_set_client_osf(st, a.rcx)))
+        172u32 => .Some(rpc_checked_unit(mut st, "NdrRpcSsDisableAllocate", ss_disable_stub(mut st, a.rcx)))
+        173u32 => .Some(rpc_checked_unit(mut st, "NdrRpcSsEnableAllocate", ss_enable_stub(mut st, a.rcx)))
+        174u32 => .Some(rpc_checked_u64(mut st, "NdrSendReceive", transport_exchange_stub(mut st, a.rcx, a.rdx)))
+        175u32 => .Some(rpc_checked_unit(mut st, "NdrServerInitialize", ndr_initialize(mut st, a.rcx, a.rdx, a.r8, .None)))
+        176u32 => .Some(rpc_checked_unit(mut st, "NdrServerInitializeMarshall", ndr_legacy_marshall(st, a.rcx, a.rdx)))
+        177u32 => .Some(rpc_checked_unit(mut st, "NdrServerInitializeNew", ndr_initialize(mut st, a.rcx, a.rdx, a.r8, .None)))
+        178u32 => .Some(rpc_checked_unit(mut st, "NdrServerInitializePartial", ndr_legacy_partial(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        179u32 => .Some(rpc_checked_unit(mut st, "NdrServerInitializeUnmarshall", ndr_initialize(mut st, a.r8, a.rcx, a.rdx, .None)))
+        180u32 => .Some(op_ndr_server_marshall(mut st, a))
+        181u32 => .Some(op_ndr_server_unmarshall(mut st, a))
+        182u32 => .Some(rpc_checked_unit(mut st, "NdrSimpleStructBufferSize", ndr_val_buffer_size(st, VAL_SIMPLE_STRUCT, a.rcx, a.rdx, a.r8)))
+        183u32 => .Some(rpc_checked_unit(mut st, "NdrSimpleStructFree", ndr_val_free(st, VAL_SIMPLE_STRUCT, a.rcx, a.rdx, a.r8)))
+        184u32 => .Some(rpc_checked_u64(mut st, "NdrSimpleStructMarshall", ndr_val_marshal(st, VAL_SIMPLE_STRUCT, a.rcx, a.rdx, a.r8)))
+        185u32 => .Some(rpc_checked_u32(mut st, "NdrSimpleStructMemorySize", ndr_val_memory_size(st, VAL_SIMPLE_STRUCT, a.rcx, a.rdx)))
+        186u32 => .Some(rpc_checked_u64(mut st, "NdrSimpleStructUnmarshall", ndr_val_unmarshal(mut st, VAL_SIMPLE_STRUCT, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        187u32 => .Some(rpc_checked_unit(mut st, "NdrSimpleTypeMarshall", ndr_simple(st, a.rcx, a.rdx, low_u8(a.r8), true)))
+        188u32 => .Some(rpc_checked_unit(mut st, "NdrSimpleTypeUnmarshall", ndr_simple(st, a.rcx, a.rdx, low_u8(a.r8), false)))
+        189u32 => .Some(rpc_checked_unit(mut st, "NdrStubGetBuffer", ndr_stub_get(st, a.rcx, a.rdx, a.r8)))
+        190u32 => .Some(rpc_checked_unit(mut st, "NdrStubInitialize", ndr_stub_initialize(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        191u32 => {
+            op_ndr_stub_initialize_marshall(mut st, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_192_255(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match id {
+        192u32 => .Some(rpc_checked_u64(mut st, "NdrTypeFree", ndr_type_dispatch(mut st, NDR_ACT_FREE, false, a.rcx, a.rdx, a.r8)))
+        193u32 => .Some(rpc_checked_u64(mut st, "NdrTypeMarshall", ndr_type_dispatch(mut st, NDR_ACT_MARSHAL, false, a.rcx, a.rdx, a.r8)))
+        194u32 => .Some(rpc_checked_u64(mut st, "NdrTypeSize", ndr_type_dispatch(mut st, NDR_ACT_SIZE, false, a.rcx, a.rdx, a.r8)))
+        195u32 => .Some(rpc_checked_u64(mut st, "NdrTypeUnmarshall", ndr_type_dispatch(mut st, NDR_ACT_UNMARSHAL, low_u8(a.r9) != 0u8, a.rcx, a.rdx, a.r8)))
+        196u32 => .Some(rpc_checked_unit(mut st, "NdrUserMarshalBufferSize", ndr_um_buffer_size(mut st, a.rcx, a.rdx, a.r8)))
+        197u32 => .Some(rpc_checked_unit(mut st, "NdrUserMarshalFree", ndr_um_free(mut st, a.rcx, a.rdx, a.r8)))
+        198u32 => .Some(rpc_checked_u64(mut st, "NdrUserMarshalMarshall", ndr_um_marshal(mut st, a.rcx, a.rdx, a.r8)))
+        199u32 => .Some(rpc_checked_u32(mut st, "NdrUserMarshalMemorySize", ndr_um_memory_size(st, a.rcx, a.rdx)))
+        200u32 => .Some(rpc_checked_u64(mut st, "NdrUserMarshalSimpleTypeConvert", ndr_legacy_convert(st, a.rcx, a.rdx, low_u8(a.r8))))
+        201u32 => .Some(rpc_checked_u64(mut st, "NdrUserMarshalUnmarshall", ndr_um_unmarshal(mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        202u32 => .Some(rpc_checked_unit(mut st, "NdrVaryingArrayBufferSize", ndr_val_buffer_size(st, VAL_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        203u32 => .Some(rpc_checked_unit(mut st, "NdrVaryingArrayFree", ndr_val_free(st, VAL_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        204u32 => .Some(rpc_checked_u64(mut st, "NdrVaryingArrayMarshall", ndr_val_marshal(st, VAL_VAR_ARRAY, a.rcx, a.rdx, a.r8)))
+        205u32 => .Some(rpc_checked_u32(mut st, "NdrVaryingArrayMemorySize", ndr_val_memory_size(st, VAL_VAR_ARRAY, a.rcx, a.rdx)))
+        206u32 => .Some(rpc_checked_u64(mut st, "NdrVaryingArrayUnmarshall", ndr_val_unmarshal(mut st, VAL_VAR_ARRAY, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        207u32 => .Some(rpc_checked_unit(mut st, "NdrXmitOrRepAsBufferSize", ndr_xmit_buffer_size(st, a.rcx, a.rdx, a.r8)))
+        208u32 => .Some(rpc_checked_unit(mut st, "NdrXmitOrRepAsFree", ndr_xmit_free(st, a.rcx, a.rdx, a.r8)))
+        209u32 => .Some(rpc_checked_u64(mut st, "NdrXmitOrRepAsMarshall", ndr_xmit_marshal(st, a.rcx, a.rdx, a.r8)))
+        210u32 => .Some(rpc_checked_u32(mut st, "NdrXmitOrRepAsMemorySize", ndr_xmit_memory_size(st, a.rcx, a.rdx)))
+        211u32 => .Some(rpc_checked_u64(mut st, "NdrXmitOrRepAsUnmarshall", ndr_xmit_unmarshal(mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9) != 0u8)))
+        212u32 => .Some(i32_to_rax(op_ndrp_create_proxy(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        213u32 => .Some(i32_to_rax(op_ndrp_create_stub(mut st, a.rcx, a.rdx, a.r8)))
+        214u32 => .Some(i32_to_rax(op_ndrp_get_proc_format_string(mut st, a.rcx, a.rdx, a.r8, low_u16(a.r9), win64_arg(st, a, 4u64), win64_arg(st, a, 5u64))))
+        215u32 => .Some(i32_to_rax(op_ndrp_get_type_format_string(mut st, a.rcx, a.rdx, a.r8)))
+        216u32 => .Some(i32_to_rax(op_ndrp_get_type_gen_cookie(mut st, a.rcx)))
+        217u32 => .Some(i32_to_rax(op_ndrp_release_type_format_string(mut st, a.rcx)))
+        218u32 => .Some(i32_to_rax(op_ndrp_release_type_gen_cookie(mut st, a.rcx)))
+        219u32 => .Some(i32_to_rax(op_ndrp_var_vt_of_type_desc(mut st, a.rcx, a.rdx, a.r8)))
+        220u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, low_i32(a.rdx)))) // RpcAbortAsyncCall
+        221u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, low_i32(a.rdx)))) // RpcAsyncAbortCall
+        222u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, RPC_CALL_CANCELLED))) // RpcAsyncCancelCall
+        223u32 => .Some(i32_to_rax(rpc_status_res(async_complete(mut st, a.rcx, a.rdx)))) // RpcAsyncCompleteCall
+        224u32 => .Some(i32_to_rax(op_async_status(mut st, a.rcx))) // RpcAsyncGetCallStatus
+        225u32 => .Some(i32_to_rax(op_async_initialize(st, a.rcx, low_u32(a.rdx)))) // RpcAsyncInitializeHandle
+        226u32 => .Some(i32_to_rax(rpc_status_res(async_update(mut st, a.rcx)))) // RpcAsyncRegisterInfo
+        227u32 => .Some(i32_to_rax(op_binding_copy(mut st, a.rcx, a.rdx))) // RpcBindingCopy
+        228u32 => .Some(i32_to_rax(op_binding_free(mut st, a.rcx))) // RpcBindingFree
+        229u32 => .Some(i32_to_rax(op_binding_from_string_a(mut st, a.rcx, a.rdx)))
+        230u32 => .Some(i32_to_rax(op_binding_from_string_w(mut st, a.rcx, a.rdx)))
+        231u32 => .Some(i32_to_rax(op_binding_inq_object(st, a.rcx, a.rdx)))
+        232u32 => .Some(i32_to_rax(op_binding_inq_option(st, a.rcx, a.r8))) // RpcBindingInqOption
+        233u32 => .Some(i32_to_rax(op_binding_reset(mut st, a.rcx)))
+        234u32 => .Some(i32_to_rax(op_binding_server_from_client(mut st, current_or_explicit(a.rcx), a.rdx)))
+        235u32 => .Some(i32_to_rax(op_binding_set_object(mut st, a.rcx, a.rdx)))
+        236u32 => .Some(i32_to_rax(op_binding_set_option(st, a.rcx, low_u32(a.rdx))))
+        237u32 => .Some(i32_to_rax(op_binding_to_string(st, a.rcx, a.rdx, false, false)))
+        238u32 => .Some(i32_to_rax(op_binding_to_string(st, a.rcx, a.rdx, true, false)))
+        239u32 => .Some(i32_to_rax(op_binding_vector_free(mut st, a.rcx)))
+        240u32 => .Some(i32_to_rax(op_async_cancel(mut st, a.rcx, RPC_CALL_CANCELLED))) // RpcCancelAsyncCall
+        241u32 => .Some(i32_to_rax(rpc_status_res(async_complete(mut st, a.rcx, a.rdx)))) // RpcCompleteAsyncCall
+        242u32 => .Some(i32_to_rax(op_async_status(mut st, a.rcx))) // RpcGetAsyncCallStatus
+        243u32 => .Some(i32_to_rax(op_async_initialize(st, a.rcx, low_u32(a.rdx)))) // RpcInitializeAsyncHandle
+        244u32 => .Some(i32_to_rax(op_mgmt_inq_com_timeout(st, a.rcx, a.rdx)))
+        245u32 => .Some(i32_to_rax(op_mgmt_set_com_timeout(mut st, a.rcx, low_u32(a.rdx))))
+        246u32 => .Some(i32_to_rax(op_rpc_network_inq_protseqs(st, a.rcx))) // RpcNetworkInqProtseqsA
+        247u32 => .Some(i32_to_rax(op_rpc_network_inq_protseqs(st, a.rcx))) // RpcNetworkInqProtseqsW
+        248u32 => .Some(i32_to_rax(op_rpc_network_is_protseq_valid_a(st, a.rcx)))
+        249u32 => .Some(i32_to_rax(op_rpc_network_is_protseq_valid_w(st, a.rcx)))
+        250u32 => .Some(i32_to_rax(op_ns_binding_inq_entry(st, a.rcx, low_u32(a.rdx), a.r8, false)))
+        251u32 => .Some(i32_to_rax(op_ns_binding_inq_entry(st, a.rcx, low_u32(a.rdx), a.r8, true)))
+        252u32 => .Some(op_rpc_register_async_info(mut st, a.rcx))
+        253u32 => .Some(i32_to_rax(op_server_inq_if(mut st, a.rcx, a.rdx, a.r8)))
+        254u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, 0u32, 0xFFFF_FFFFu32, 0u64, 0u64)))
+        255u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(st, a, 5u64)), win64_arg(st, a, 6u64), 0u64)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_256_301(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match id {
+        256u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(st, a, 5u64)), win64_arg(st, a, 6u64), win64_arg(st, a, 7u64))))
+        257u32 => .Some(i32_to_rax(op_server_register_if(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 0xFFFF_FFFFu32, win64_arg(st, a, 5u64), 0u64)))
+        258u32 => .Some(i32_to_rax(op_server_unregister_if(mut st, a.rcx, a.rdx, false)))
+        259u32 => .Some(i32_to_rax(op_server_unregister_if(mut st, a.rcx, a.rdx, low_i32(a.r8) != 0)))
+        260u32 => .Some(op_rpc_sm_allocate(mut st, a.rcx, a.rdx))
+        261u32 => .Some(i32_to_rax(rpc_status_res(ss_client_free(mut st, a.rcx))))
+        262u32 => .Some(i32_to_rax(rpc_status_res(ss_disable(mut st))))
+        263u32 => .Some(i32_to_rax(rpc_status_res(ss_enable(mut st))))
+        264u32 => .Some(i32_to_rax(rpc_status_res(ss_free(mut st, a.rcx))))
+        265u32 => .Some(op_rpc_sm_thread_handle(st, a.rcx))
+        266u32 => .Some(i32_to_rax(rpc_status_res(ss_set_client(mut st, a.rcx, a.rdx))))
+        267u32 => .Some(i32_to_rax(rpc_status_res(ss_set_thread(mut st, a.rcx))))
+        268u32 => .Some(i32_to_rax(rpc_status_res(ss_swap_client(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        269u32 => .Some(rpc_checked_u64(mut st, "RpcSsAllocate", ss_allocate(mut st, a.rcx)))
+        270u32 => .Some(rpc_checked_unit(mut st, "RpcSsDisableAllocate", ss_disable(mut st)))
+        271u32 => .Some(rpc_checked_unit(mut st, "RpcSsEnableAllocate", ss_enable(mut st)))
+        272u32 => .Some(rpc_checked_unit(mut st, "RpcSsFree", ss_free(mut st, a.rcx)))
+        273u32 => .Some(ss_thread_handle(st))
+        274u32 => .Some(rpc_checked_unit(mut st, "RpcSsSetClientAllocFree", ss_set_client(mut st, a.rcx, a.rdx)))
+        275u32 => .Some(rpc_checked_unit(mut st, "RpcSsSetThreadHandle", ss_set_thread(mut st, a.rcx)))
+        276u32 => .Some(rpc_checked_unit(mut st, "RpcSsSwapClientAllocFree", ss_swap_client(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        277u32 => .Some(i32_to_rax(op_string_binding_compose(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64), false)))
+        278u32 => .Some(i32_to_rax(op_string_binding_compose(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64), true)))
+        279u32 => .Some(i32_to_rax(op_string_binding_parse(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64), false)))
+        280u32 => .Some(i32_to_rax(op_string_binding_parse(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64), true)))
+        281u32 => .Some(i32_to_rax(op_tower_construct(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64))))
+        282u32 => .Some(i32_to_rax(op_tower_explode(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64))))
+        283u32 => .Some(i32_to_rax(op_uuid_compare(st, a.rcx, a.rdx, a.r8)))
+        284u32 => .Some(i32_to_rax(op_uuid_equal(st, a.rcx, a.rdx, a.r8)))
+        285u32 => .Some(i32_to_rax(uuid_from_string_a(st, a.rcx, a.rdx)))
+        286u32 => .Some(i32_to_rax(uuid_from_string_w(st, a.rcx, a.rdx)))
+        287u32 => .Some(op_uuid_hash(st, a.rcx, a.rdx).to_u64())
+        288u32 => .Some(i32_to_rax(op_uuid_is_nil(st, a.rcx, a.rdx)))
+        289u32 => .Some(rpc_checked_unit(mut st, "char_array_from_ndr", ndr1_char_array_from_ndr(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        290u32 => .Some(rpc_checked_unit(mut st, "char_from_ndr", ndr1_char_from_ndr(st, a.rcx, a.rdx)))
+        291u32 => .Some(rpc_checked_unit(mut st, "double_array_from_ndr", ndr1_double_array_from_ndr(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        292u32 => .Some(rpc_checked_unit(mut st, "double_from_ndr", ndr1_double_from_ndr(st, a.rcx, a.rdx)))
+        293u32 => .Some(rpc_checked_unit(mut st, "enum_from_ndr", ndr1_enum_from_ndr(st, a.rcx, a.rdx)))
+        294u32 => .Some(rpc_checked_unit(mut st, "float_array_from_ndr", ndr1_float_array_from_ndr(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        295u32 => .Some(rpc_checked_unit(mut st, "float_from_ndr", ndr1_float_from_ndr(st, a.rcx, a.rdx)))
+        296u32 => .Some(rpc_checked_unit(mut st, "long_array_from_ndr", ndr1_long_array_from_ndr(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        297u32 => .Some(rpc_checked_unit(mut st, "long_from_ndr", ndr1_long_from_ndr(st, a.rcx, a.rdx)))
+        298u32 => .Some(rpc_checked_unit(mut st, "long_from_ndr_temp", ndr1_long_from_ndr_temp(st, a.rcx, a.rdx, low_u32(a.r8))))
+        299u32 => .Some(rpc_checked_unit(mut st, "short_array_from_ndr", ndr1_short_array_from_ndr(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        300u32 => .Some(rpc_checked_unit(mut st, "short_from_ndr", ndr1_short_from_ndr(st, a.rcx, a.rdx)))
+        301u32 => .Some(rpc_checked_unit(mut st, "short_from_ndr_temp", ndr1_short_from_ndr_temp(st, a.rcx, a.rdx, low_u32(a.r8))))
+        _ => .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `Rpcrt4BHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: Rpcrt4BState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if st.destroyed { return .None }
+    if id < 64u32 {
+        dispatch_0_63(mut st, id, a)
+    } else if id < 128u32 {
+        dispatch_64_127(mut st, id, a)
+    } else if id < 192u32 {
+        dispatch_128_191(mut st, id, a)
+    } else if id < 256u32 {
+        dispatch_192_255(mut st, id, a)
+    } else if id < 302u32 {
+        dispatch_256_301(mut st, id, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active `Rpcrt4BHost`.
+pub fn dispatch_va_with_host(
+    mut st: Rpcrt4BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Rpcrt4BHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: Rpcrt4BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Rpcrt4BHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active `Rpcrt4BHost`.
+pub fn dispatch_token_with_host(
+    mut st: Rpcrt4BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `Rpcrt4BHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: Rpcrt4BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name using `Rpcrt4BHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Rpcrt4BState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    provide { Rpcrt4BHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}

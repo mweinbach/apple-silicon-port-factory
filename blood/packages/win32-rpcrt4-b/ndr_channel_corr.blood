@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/stub/{channel,clear,correlation}.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/:
+// cproxy.c, cstub.c, cpsf.h (Copyright 2001 Ove Kaven, TransGaming Technologies,
+// 2009 Alexandre Julliard), ndr_stubless.c (Copyright 2001 Ove Kaven,
+// 2003-2005 Robert Shearman for CodeWeavers), ndr_marshall.c (Copyright 2002
+// Greg Turner, 2003-2006 CodeWeavers), include/ndrtypes.h (Copyright 2006
+// Robert Shearman), include/rpcndr.h (Copyright 2000 Francois Gouget).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-process MIDL `IRpcChannelBuffer` call sequencing (`NdrProxy*`/`NdrStub*`),
+/// `NdrClearOutParameters`, and `/robust` correlation checks.
+namespace win32_rpcrt4_b
+
+// ---------------------------------------------------------------------------
+// In-process MIDL channel calls (ndr/stub/channel.rs)
+// ---------------------------------------------------------------------------
+
+priv const CH_RELEASE: u64 = 2u64
+priv const CH_GET_BUFFER: u64 = 3u64
+priv const CH_SEND_RECEIVE: u64 = 4u64
+priv const CH_FREE_BUFFER: u64 = 5u64
+priv const CH_GET_DEST_CTX: u64 = 6u64
+
+priv fn ch_buf_from_msg(st: Rpcrt4BState, stub: u64, msg: u64, requested: Option<u32>) -> Result<ChannelBuf, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let start = ndr_rd_u64(st, msg, MSG_BUFFER_OFF)?
+    let available = ndr_rd_u32(st, msg, MSG_LENGTH_OFF)?
+    let len = match requested {
+        .Some(r) => r
+        .None => available
+    }
+    if available < len {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let len64 = len.to_u64()
+    let end = ndr_add64(start, len64)?
+    if len != 0u32 {
+        let msg_end = ndr_add64(msg, 80u64)?
+        let stub_end = ndr_add64(stub, STUB_MEMORY_LIST + 8u64)?
+        if (start < msg_end && msg < end) || (start < stub_end && stub < end) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        ndr_access(st, start, len64, requested.is_some())?
+    }
+    .Ok(ChannelBuf { start: start, end: end, reported_len: available })
+}
+
+priv fn ch_buf_publish(b: ChannelBuf, stub: u64) needs { port_guest_mem.GuestMemSys } {
+    raw_wr_u64(stub + STUB_BUFFER, b.start)
+    raw_wr_u64(stub + STUB_START, b.start)
+    raw_wr_u64(stub + STUB_END, b.end)
+}
+
+priv fn ch_attached(st: Rpcrt4BState, stub: u64, msg: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_PHASE + 4u64, true)?
+    if ndr_rd_u64(st, stub, STUB_RPC_MSG)? != msg || ndr_rd_u64(st, stub, STUB_CHANNEL)? != channel {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(())
+}
+
+priv fn ch_lease_reserve(mut st: Rpcrt4BState, stub: u64) -> Result<(), i32> {
+    if st.channel_clients.contains(stub) {
+        return .Err(RPC_CALL_IN_PROGRESS)
+    }
+    st.channel_clients.insert(stub, .None)
+    .Ok(())
+}
+
+priv fn ch_lease_take(mut st: Rpcrt4BState, stub: u64) -> Result<ChannelClient, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(slot) = st.channel_clients.remove(stub) else {
+        return .Err(HR_DISCONNECTED)
+    }
+    let .Some(call) = slot else {
+        st.channel_clients.insert(stub, .None)
+        return .Err(RPC_CALL_IN_PROGRESS)
+    }
+    st.channel_clients.insert(stub, .None)
+    if ch_attached(st, stub, call.msg, call.channel) is .Err(e) {
+        st.channel_clients.insert(stub, .Some(call))
+        return .Err(e)
+    }
+    .Ok(call)
+}
+
+priv fn ch_lease_restore(mut st: Rpcrt4BState, stub: u64, next: Option<ChannelClient>) {
+    match next {
+        .Some(c) => st.channel_clients.insert(stub, .Some(c))
+        .None => {
+            let _ = st.channel_clients.remove(stub)
+        }
+    }
+}
+
+priv fn ndr_channel_bounds(st: Rpcrt4BState, stub: u64, msg: u64, channel: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(slot) = st.channel_clients.lookup(stub) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let .Some(call) = slot else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let .Some(buf) = call.buffer else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if call.msg != msg || call.channel != channel || ndr_rd_u64(st, msg, MSG_BUFFER_OFF)? != buf.start {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let cur = ndr_add64(buf.start, ndr_rd_u32(st, msg, MSG_LENGTH_OFF)?.to_u64())?
+    .Ok((buf.start, if cur < buf.end { cur } else { buf.end }))
+}
+
+priv fn ndr_channel_local_protocol(st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let ctx = ndr_rd_u32(st, stub, STUB_DEST_CONTEXT)?
+    if ctx != 0u32 && ctx != 3u32 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let msg = ndr_rd_u64(st, stub, STUB_RPC_MSG)?
+    ndr_access(st, msg, 80u64, false)?
+    let channel = ndr_rd_u64(st, stub, STUB_CHANNEL)?
+    let table = ndr_rd_u64(st, channel, 0u64)?
+    if !Rpcrt4BHost.valid_callback(ndr_rd_u64(st, table, CH_GET_DEST_CTX * 8u64)?) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let is_client = ndr_rd_u8(st, stub, STUB_IS_CLIENT)?
+    if is_client == 0u8 {
+        return .Ok(())
+    }
+    if is_client == 1u8 {
+        if st.channel_clients.lookup(stub) is .Some(.Some(c)) {
+            if c.msg == msg && c.channel == channel {
+                return .Ok(())
+            }
+        }
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn ch_destination(st: Rpcrt4BState, stub: u64, msg: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_PHASE + 4u64, true)?
+    if ndr_rd_u64(st, stub, STUB_RPC_MSG)? != msg {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    raw_wr_u64(stub + STUB_CHANNEL, channel)
+    let _ = com_call(st, channel, CH_GET_DEST_CTX, stub + STUB_DEST_CONTEXT, stub + STUB_DEST_DATA)?
+    ch_attached(st, stub, msg, channel)
+}
+
+priv fn ndr_proxy_initialize(mut st: Rpcrt4BState, iface: u64, msg: u64, stub: u64, desc: u64, op: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ch_lease_reserve(mut st, stub)?
+    if ndr_initialize(mut st, msg, stub, desc, .Some(op)) is .Err(e) {
+        ch_lease_restore(mut st, stub, .None)
+        return .Err(e)
+    }
+    let channel = match Rpcrt4BHost.com_proxy_channel(iface) {
+        .Ok(c) => c
+        .Err(e) => {
+            ch_lease_restore(mut st, stub, .None)
+            return .Err(e)
+        }
+    }
+    if channel == 0u64 {
+        ch_lease_restore(mut st, stub, .None)
+        return .Err(HR_CO_OBJNOTCONNECTED)
+    }
+    if ch_destination(st, stub, msg, channel) is .Err(code) {
+        if ndr_access(st, stub, STUB_CHANNEL + 8u64, true).is_ok() {
+            raw_wr_u64(stub + STUB_CHANNEL, 0u64)
+        }
+        let _ = com_call(st, channel, CH_RELEASE, 0u64, 0u64)
+        ch_lease_restore(mut st, stub, .None)
+        return .Err(code)
+    }
+    ch_lease_restore(mut st, stub, .Some(ChannelClient { msg: msg, channel: channel, buffer: .None, replied: false }))
+    .Ok(())
+}
+
+priv fn ndr_stub_initialize(mut st: Rpcrt4BState, msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_initialize(mut st, msg, stub, desc, .None)?
+    ch_destination(st, stub, msg, channel)
+}
+
+priv fn ch_obtain(st: Rpcrt4BState, stub: u64, msg: u64, channel: u64, iid: u64, client: bool) -> Result<ChannelBuf, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ch_attached(st, stub, msg, channel)?
+    ndr_access(st, msg, 80u64, true)?
+    let length = ndr_rd_u32(st, stub, STUB_LENGTH)?
+    raw_wr_u32(msg + MSG_LENGTH_OFF, length)
+    if client {
+        raw_wr_u32(stub + STUB_PHASE, 1u32) // PROXY_GETBUFFER
+    }
+    let hr = com_call(st, channel, CH_GET_BUFFER, msg, iid)?.cast_signed()
+    if hr < 0 {
+        return .Err(hr)
+    }
+    let res = match ch_attached(st, stub, msg, channel) {
+        .Ok(()) => ch_buf_from_msg(st, stub, msg, .Some(length))
+        .Err(e) => .Err(e)
+    }
+    if res.is_err() && ndr_access(st, msg, 80u64, true).is_ok() {
+        let _ = com_call(st, channel, CH_FREE_BUFFER, msg, 0u64)
+    }
+    res
+}
+
+priv fn ndr_proxy_get(mut st: Rpcrt4BState, iface: u64, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let call = ch_lease_take(mut st, stub)?
+    if call.replied {
+        ch_lease_restore(mut st, stub, .Some(call))
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if call.buffer.is_some() {
+        ch_lease_restore(mut st, stub, .Some(call))
+        return .Err(RPC_CALL_IN_PROGRESS)
+    }
+    let iid = match Rpcrt4BHost.com_proxy_iid(iface) {
+        .Ok(v) => v
+        .Err(e) => {
+            ch_lease_restore(mut st, stub, .Some(call))
+            return .Err(e)
+        }
+    }
+    let buf = match ch_obtain(st, stub, call.msg, call.channel, iid, true) {
+        .Ok(b) => b
+        .Err(e) => {
+            ch_lease_restore(mut st, stub, .Some(call))
+            return .Err(e)
+        }
+    }
+    let updated = ChannelClient { msg: call.msg, channel: call.channel, buffer: .Some(buf), replied: false }
+    let flags = match ndr_rd_u16(st, stub, STUB_FLAGS) {
+        .Ok(f) => f
+        .Err(e) => {
+            ch_lease_restore(mut st, stub, .Some(updated))
+            return .Err(e)
+        }
+    }
+    raw_wr_u16(stub + STUB_FLAGS, flags | STUB_BUFFER_VALID)
+    ch_buf_publish(buf, stub)
+    raw_wr_u32(stub + STUB_PHASE, 2u32) // PROXY_MARSHAL
+    ch_lease_restore(mut st, stub, .Some(updated))
+    .Ok(())
+}
+
+priv fn ndr_stub_get(st: Rpcrt4BState, iface: u64, channel: u64, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let msg = ndr_rd_u64(st, stub, STUB_RPC_MSG)?
+    let iid = Rpcrt4BHost.com_stub_iid(iface)?
+    let buf = ch_obtain(st, stub, msg, channel, iid, false)?
+    raw_wr_u64(stub + STUB_BUFFER, buf.start)
+    .Ok(())
+}
+
+priv fn ndr_proxy_exchange_inner(st: Rpcrt4BState, stub: u64, call: ChannelClient, status_va: u64) -> (ChannelClient, Result<(), i32>) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let cur_call = call
+    let msg = call.msg
+    let .Some(req) = call.buffer else {
+        return (cur_call, .Err(RPC_BAD_STUB_DATA))
+    }
+    let cursor = match ndr_rd_u64(st, stub, STUB_BUFFER) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    let flags = match ndr_rd_u16(st, stub, STUB_FLAGS) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    let msg_buf = match ndr_rd_u64(st, msg, MSG_BUFFER_OFF) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    let stub_start = match ndr_rd_u64(st, stub, STUB_START) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    let stub_end = match ndr_rd_u64(st, stub, STUB_END) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    if call.replied
+        || (flags & STUB_BUFFER_VALID) == 0u16
+        || msg_buf != req.start
+        || stub_start != req.start
+        || cursor < req.start
+        || cursor > req.end
+        || cursor > stub_end
+    {
+        return (cur_call, .Err(RPC_BAD_STUB_DATA))
+    }
+    let used = (cursor - req.start).to_u32()
+    let stub_len = match ndr_rd_u32(st, stub, STUB_LENGTH) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    let msg_len = match ndr_rd_u32(st, msg, MSG_LENGTH_OFF) {
+        .Ok(v) => v
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    if used > stub_len || used > msg_len {
+        return (cur_call, .Err(RPC_BAD_STUB_DATA))
+    }
+    if used != 0u32 {
+        if ndr_access(st, req.start, used.to_u64(), false) is .Err(e) {
+            return (cur_call, .Err(e))
+        }
+    }
+    if ndr_access(st, msg, 80u64, true) is .Err(e) {
+        return (cur_call, .Err(e))
+    }
+    raw_wr_u32(stub + STUB_PHASE, 3u32) // PROXY_SENDRECEIVE
+    raw_wr_u32(msg + MSG_LENGTH_OFF, used)
+    raw_wr_u32(status_va, 0u32)
+    let hr = match com_call(st, call.channel, CH_SEND_RECEIVE, msg, status_va) {
+        .Ok(v) => v.cast_signed()
+        .Err(e) => return (cur_call, .Err(e))
+    }
+    cur_call = ChannelClient { msg: msg, channel: call.channel, buffer: .None, replied: true }
+    let reply_res: Result<ChannelBuf, i32> = match ch_attached(st, stub, msg, call.channel) {
+        .Ok(()) => ch_buf_from_msg(st, stub, msg, .None)
+        .Err(e) => .Err(e)
+    }
+    let reply = match reply_res {
+        .Ok(r) => r
+        .Err(code) => {
+            if ndr_access(st, msg, 80u64, true).is_ok() {
+                let _ = com_call(st, call.channel, CH_FREE_BUFFER, msg, 0u64)
+            }
+            return (cur_call, .Err(if hr < 0 { hr } else { code }))
+        }
+    }
+    cur_call = ChannelClient { msg: msg, channel: call.channel, buffer: .Some(reply), replied: true }
+    raw_wr_u32(stub + STUB_PHASE, 4u32) // PROXY_UNMARSHAL
+    raw_wr_u32(stub + STUB_LENGTH, (reply.end - reply.start).to_u32())
+    ch_buf_publish(reply, stub)
+    if hr == RPC_CALL_FAILED {
+        if reply.end - reply.start < 4u64 {
+            return (cur_call, .Err(RPC_BAD_STUB_DATA))
+        }
+        return match ndr_rd_i32(st, reply.start, 0u64) {
+            .Ok(code) => (cur_call, .Err(code))
+            .Err(e) => (cur_call, .Err(e))
+        }
+    }
+    if hr < 0 {
+        return (cur_call, .Err(hr))
+    }
+    (cur_call, .Ok(()))
+}
+
+priv fn ndr_proxy_exchange(mut st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let call = ch_lease_take(mut st, stub)?
+    let status_va = scratch_alloc(mut st, 8u64)
+    if status_va == 0u64 {
+        ch_lease_restore(mut st, stub, .Some(call))
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    let (next_call, res) = ndr_proxy_exchange_inner(st, stub, call, status_va)
+    scratch_free(mut st, status_va)
+    ch_lease_restore(mut st, stub, .Some(next_call))
+    res
+}
+
+priv fn ndr_proxy_free(mut st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let call = match ch_lease_take(mut st, stub) {
+        .Ok(c) => c
+        .Err(e) => {
+            if e == HR_DISCONNECTED {
+                if ndr_rd_u64(st, stub, STUB_CHANNEL)? == 0u64 {
+                    return .Ok(())
+                }
+            }
+            return .Err(e)
+        }
+    }
+    if call.buffer is .Some(buf) {
+        if ndr_access(st, call.msg, 80u64, true) is .Err(e) {
+            ch_lease_restore(mut st, stub, .Some(call))
+            return .Err(e)
+        }
+        let mb = match ndr_rd_u64(st, call.msg, MSG_BUFFER_OFF) {
+            .Ok(v) => v
+            .Err(e) => {
+                ch_lease_restore(mut st, stub, .Some(call))
+                return .Err(e)
+            }
+        }
+        if mb != buf.start {
+            ch_lease_restore(mut st, stub, .Some(call))
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        raw_wr_u32(call.msg + MSG_LENGTH_OFF, buf.reported_len)
+    }
+    let flags = match ndr_rd_u16(st, stub, STUB_FLAGS) {
+        .Ok(v) => v
+        .Err(e) => {
+            ch_lease_restore(mut st, stub, .Some(call))
+            return .Err(e)
+        }
+    }
+    raw_wr_u16(stub + STUB_FLAGS, flags & (0xFFFFu16 ^ STUB_BUFFER_VALID))
+    if call.buffer.is_some() || call.replied {
+        raw_wr_u64(stub + STUB_BUFFER, 0u64)
+        raw_wr_u64(stub + STUB_START, 0u64)
+        raw_wr_u64(stub + STUB_END, 0u64)
+        raw_wr_u32(stub + STUB_LENGTH, 0u32)
+    }
+    raw_wr_u64(stub + STUB_CHANNEL, 0u64)
+    let free_res: Result<(), i32> = if call.buffer.is_some() {
+        match com_call(st, call.channel, CH_FREE_BUFFER, call.msg, 0u64) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Ok(())
+    }
+    let rel_res = com_call(st, call.channel, CH_RELEASE, 0u64, 0u64)
+    ch_lease_restore(mut st, stub, .None)
+    free_res?
+    let _ = rel_res?
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// NdrClearOutParameters (ndr/stub/clear.rs)
+// ---------------------------------------------------------------------------
+
+priv fn clr_target(st: Rpcrt4BState, format: u64) -> Result<(u64, u8), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    if fc != 0x11u8 {
+        if (fc >= 0x12u8 && fc <= 0x14u8) || fc == 0x2Fu8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        return .Ok((format, fc))
+    }
+    let flags = ndr_rd_u8(st, format, 1u64)?
+    if (flags & (0xFFu8 ^ 0x1Eu8)) != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let anchor = ndr_add64(format, 2u64)?
+    let inner = if (flags & 0x08u8) != 0u8 {
+        anchor
+    } else {
+        let off = ndr_rd_i16(st, anchor, 0u64)?
+        let .Some(t) = checked_add_signed64(anchor, off.to_i64()) else {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        t
+    }
+    let ifc = ndr_rd_u8(st, inner, 0u64)?
+    let is_ptr = (ifc >= 0x12u8 && ifc <= 0x14u8) || ifc == 0x2Fu8
+    if ((flags & 0x10u8) != 0u8) != is_ptr {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if (flags & 0x08u8) != 0u8 {
+        if !ndr_is_base_type(ifc) && ifc != 0x22u8 && ifc != 0x25u8 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    .Ok((inner, ifc))
+}
+
+priv fn clr_dest(st: Rpcrt4BState, arg: u64, bytes: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, arg, bytes, true)?
+    .Ok(known_heap_size(st, arg))
+}
+
+priv fn clr_pointer(mut st: Rpcrt4BState, stub: u64, format: u64, slot: u64, iface: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let owner = clr_dest(st, slot, 8u64)?
+    let pointee = ndr_rd_u64(st, slot, 0u64)?
+    if pointee == 0u64 {
+        return .Ok(())
+    }
+    let ext_raw = known_heap_size(st, pointee) ?? 1u64
+    let ext = if ext_raw == 0u64 { 1u64 } else { ext_raw }
+    let pend = ndr_add64(pointee, ext)?
+    if pointee < slot + 8u64 && slot < pend {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    raw_wr_u64(slot, 0u64)
+    let res: Result<(), i32> = if iface {
+        match Rpcrt4BHost.com_interface_op(NDR_ACT_FREE.to_u32(), stub, pointee, format, false) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+    } else {
+        ndr_ptr_free(mut st, stub, pointee, format)
+    }
+    if res.is_err() {
+        let cur_owner = clr_dest(st, slot, 8u64)?
+        if cur_owner == owner && ndr_rd_u64(st, slot, 0u64)? == 0u64 {
+            raw_wr_u64(slot, pointee)
+        }
+    }
+    res
+}
+
+priv fn ndr_clear_out(mut st: Rpcrt4BState, stub: u64, format_in: u64, arg: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if arg == 0u64 {
+        return .Ok(())
+    }
+    ndr_access(st, stub, 1u64, false)?
+    let (format, fc) = clr_target(st, format_in)?
+    let has_owner = false
+    let owner: Option<u64> = .None
+    let len = 0u64
+    if ndr_is_base_type(fc) {
+        let (_, n) = ndr_scalar_layout(fc)?
+        len = n
+    } else if (fc >= 0x12u8 && fc <= 0x14u8) || fc == 0x2Fu8 {
+        return clr_pointer(mut st, stub, format, arg, fc == 0x2Fu8)
+    } else if fc == 0x1Au8 {
+        if ndr_def_present(st, false, stub, format)? {
+            return ndr_def_clear(mut st, stub, arg, format)
+        }
+        len = ndr_complex_output_size(st, false, stub, format)?
+    } else if fc == 0x21u8 {
+        if ndr_def_present(st, true, stub, format)? {
+            return ndr_def_clear(mut st, stub, arg, format)
+        }
+        len = ndr_complex_output_size(st, true, stub, format)?
+    } else if fc == 0x2Au8 {
+        len = ndr_union_output_size(st, true, stub, format)?
+    } else if fc == 0x2Bu8 {
+        len = ndr_union_output_size(st, false, stub, format)?
+    } else if fc == 0xB1u8 {
+        len = ndr_hard_output_size(st, stub, format)?
+    } else if fc == 0x2Du8 || fc == 0x2Eu8 || fc == 0xB4u8 {
+        let bytes = ndr_rd_u16(st, format, 4u64)?.to_u64()
+        owner = clr_dest(st, arg, bytes)?
+        has_owner = true
+        if fc == 0xB4u8 {
+            ndr_um_free(mut st, stub, arg, format)?
+        } else {
+            ndr_xmit_free(st, stub, arg, format)?
+        }
+        len = bytes
+    } else if fc == 0xB7u8 {
+        let native = ndr_rd_u8(st, format, 1u64)? & 15u8
+        if !((native >= 1u8 && native <= 9u8) || native == 13u8 || native == 14u8) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let (_, n) = ndr_scalar_layout(native)?
+        len = n
+    } else {
+        let kind = match fc {
+            0x15u8 => VAL_SIMPLE_STRUCT
+            0x17u8 => VAL_CONF_STRUCT
+            0x19u8 => VAL_CONF_VAR_STRUCT
+            0x1Bu8 => VAL_CONF_ARRAY
+            0x1Cu8 => VAL_CONF_VAR_ARRAY
+            0x1Du8 | 0x1Eu8 => VAL_FIXED_ARRAY
+            0x1Fu8 | 0x20u8 => VAL_VAR_ARRAY
+            0x22u8 | 0x25u8 => VAL_CONF_STRING
+            0x26u8 | 0x29u8 => VAL_NONCONF_STRING
+            _ => return .Err(RPC_CANNOT_SUPPORT)
+        }
+        len = ndr_val_output_size(st, stub, format, kind)?
+    }
+    let current = clr_dest(st, arg, len)?
+    if has_owner && owner != current {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    raw_zero(arg, len)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// /robust correlation checks (ndr/stub/correlation.rs)
+// ---------------------------------------------------------------------------
+
+priv const CORR_EARLY: u16 = 1u16
+priv const CORR_DONT_CHECK: u16 = 8u16
+
+priv fn corr_bound_zero() -> CorrBound {
+    CorrBound { kind: 0u8, fixed: 0u64, ty: 0u8, op: 0u8, offset: 0i16 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CorrChecks {
+    has0: bool
+    b0: CorrBound
+    f0: u16
+    has1: bool
+    b1: CorrBound
+    f1: u16
+}
+
+priv fn corr_checks_empty() -> CorrChecks {
+    CorrChecks {
+        has0: false
+        b0: corr_bound_zero()
+        f0: 0u16
+        has1: false
+        b1: corr_bound_zero()
+        f1: 0u16
+    }
+}
+
+priv fn ndr_corr_reset(mut st: Rpcrt4BState, stub: u64) {
+    let _ = st.corr_pending.remove(stub)
+}
+
+priv fn ndr_corr_initialize(mut st: Rpcrt4BState, stub: u64, cache: u64, size: u32, reserved: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if reserved != 0u32 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    ndr_access(st, stub, STUB_CORR_CACHE + 8u64, true)?
+    if size != 0u32 {
+        ndr_access(st, cache, size.to_u64(), true)?
+    }
+    let flags = ndr_rd_u16(st, stub, STUB_FLAGS)?
+    let inc = ndr_rd_u8(st, stub, STUB_INCREMENT)?
+    ndr_corr_reset(mut st, stub)
+    if inc == 0u8 {
+        raw_wr_u8(stub + STUB_INCREMENT, 2u8)
+    }
+    raw_wr_u16(stub + STUB_FLAGS, flags | STUB_HAS_NEW_DESC)
+    raw_wr_u64(stub + STUB_CORR_CACHE, cache)
+    .Ok(())
+}
+
+priv fn corr_checks_parse(
+    st: Rpcrt4BState,
+    c_in: CorrChecks,
+    stub: u64,
+    format: u64,
+    at: u64,
+    variance: bool
+) -> Result<(CorrChecks, CorrBound), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let c = c_in
+    let bound = ndr_bound_parse(st, format, at)?
+    if bound.kind == 2u8
+        && ndr_rd_u8(st, stub, STUB_INCREMENT)? == 2u8
+        && (ndr_rd_u16(st, stub, STUB_FLAGS)? & STUB_HAS_NEW_DESC) != 0u16
+    {
+        let flags = ndr_rd_u16(st, format, at + 4u64)?
+        if (flags & (0xFFFFu16 ^ (CORR_EARLY | CORR_DONT_CHECK))) != 0u16 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if (flags & CORR_DONT_CHECK) == 0u16 {
+            if variance {
+                c.has1 = true
+                c.b1 = bound
+                c.f1 = flags
+            } else {
+                c.has0 = true
+                c.b0 = bound
+                c.f0 = flags
+            }
+        }
+    }
+    .Ok((c, bound))
+}
+
+priv fn corr_validate_one(
+    st: Rpcrt4BState,
+    stub: u64,
+    bound: CorrBound,
+    flags: u16,
+    expected: u64,
+    variance: bool,
+    fixed_checked: bool
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if bound.kind != 2u8 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let scope = bound.ty & 0xF0u8
+    if scope == 0u8 && fixed_checked {
+        return .Ok(())
+    }
+    if !(scope == 0x20u8 && (bound.ty & 15u8) != 11u8) {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if ndr_rd_u64(st, stub, STUB_STACK_TOP)? == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if (flags & CORR_EARLY) != 0u16 {
+        if ndr_bound_get(st, bound, stub, 0u64, variance)? != expected {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+priv fn corr_checks_validate(
+    st: Rpcrt4BState,
+    c: CorrChecks,
+    stub: u64,
+    maximum: u64,
+    actual: u64,
+    fixed_checked: bool
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if c.has0 {
+        corr_validate_one(st, stub, c.b0, c.f0, maximum, false, fixed_checked)?
+    }
+    if c.has1 {
+        corr_validate_one(st, stub, c.b1, c.f1, actual, true, fixed_checked)?
+    }
+    .Ok(())
+}
+
+priv fn corr_checks_enqueue(
+    mut st: Rpcrt4BState,
+    c: CorrChecks,
+    stub: u64,
+    maximum: u64,
+    actual: u64,
+    existing: Option<(u64, u64)>
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let late0 = c.has0 && (c.f0 & CORR_EARLY) == 0u16 && c.b0.kind == 2u8 && (c.b0.ty & 0xF0u8) == 0x20u8
+    let late1 = c.has1 && (c.f1 & CORR_EARLY) == 0u16 && c.b1.kind == 2u8 && (c.b1.ty & 0xF0u8) == 0x20u8
+    let count = (if late0 { 1u64 } else { 0u64 }) + (if late1 { 1u64 } else { 0u64 })
+    if count == 0u64 {
+        return .Ok(())
+    }
+    if late0 {
+        if existing is .Some((dst, capacity)) {
+            let ok = match known_heap_size(st, dst) {
+                .Some(sz) => sz >= capacity
+                .None => false
+            }
+            if !ok {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+    }
+    let stack = ndr_rd_u64(st, stub, STUB_STACK_TOP)?
+    let cache = ndr_rd_u64(st, stub, STUB_CORR_CACHE)?
+    let batch = match st.corr_pending.remove(stub) {
+        .Some(b) => move b
+        .None => CorrBatch { stack: stack, cache: cache, checks: [] }
+    }
+    if batch.stack != stack || batch.cache != cache {
+        st.corr_pending.insert(stub, move batch)
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if batch.checks.len() + count > NDR_LIMIT / 32u64 {
+        st.corr_pending.insert(stub, move batch)
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    if late0 {
+        batch.checks.push(CorrDeferred { bound: c.b0, count: maximum, variance: false })
+    }
+    if late1 {
+        batch.checks.push(CorrDeferred { bound: c.b1, count: actual, variance: true })
+    }
+    st.corr_pending.insert(stub, move batch)
+    .Ok(())
+}
+
+priv fn ndr_corr_pass(mut st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_CORR_CACHE + 8u64, false)?
+    let .Some(batch) = st.corr_pending.remove(stub) else {
+        return .Ok(())
+    }
+    if ndr_rd_u64(st, stub, STUB_STACK_TOP)? != batch.stack
+        || ndr_rd_u64(st, stub, STUB_CORR_CACHE)? != batch.cache
+        || (ndr_rd_u16(st, stub, STUB_FLAGS)? & STUB_HAS_NEW_DESC) == 0u16
+        || ndr_rd_u8(st, stub, STUB_INCREMENT)? != 2u8
+    {
+        st.corr_pending.insert(stub, move batch)
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    for i in 0u64..batch.checks.len() {
+        let chk = batch.checks[i]
+        let actual = match ndr_bound_get(st, chk.bound, stub, 0u64, chk.variance) {
+            .Ok(v) => v
+            .Err(e) => {
+                st.corr_pending.insert(stub, move batch)
+                return .Err(e)
+            }
+        }
+        if actual != chk.count {
+            st.corr_pending.insert(stub, move batch)
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ndr_corr_free(mut st: Rpcrt4BState, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_CORR_CACHE + 8u64, true)?
+    ndr_corr_reset(mut st, stub)
+    raw_wr_u64(stub + STUB_CORR_CACHE, 0u64)
+    .Ok(())
+}

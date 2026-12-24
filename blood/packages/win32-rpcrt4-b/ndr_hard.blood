@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/stub/hard.rs.
+// Adapted from Microsoft Learn Structures (RPC) and Wine 12.0-rc2
+// include/ndrtypes.h (Copyright 2006 Robert Shearman for CodeWeavers) and
+// dlls/rpcrt4/rpcrt4.spec. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Checked `FC_HARD_STRUCT` sizing, marshalling, unmarshalling, and free.
+namespace win32_rpcrt4_b
+
+@derive(Copy, Eq, Show)
+priv struct HardLayout {
+    align: u64
+    memory: u64
+    copy: u64
+    enumeration: Option<u64>
+    has_tail: bool
+    tail_off: u64
+    tail_desc: u64
+}
+
+@derive(Eq, Show)
+priv struct HardInput {
+    layout: HardLayout
+    start: u64
+    body: u64
+    end: u64
+}
+
+priv fn hard_check_members(st: Rpcrt4BState, l: HardLayout, stub: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let at = 16u64
+    let native = 0u64
+    let copied = 0u64
+    let enumeration: Option<u64> = .None
+    let saw_union = false
+    while at <= 65535u64 && native <= l.memory {
+        let fc = ndr_rd_u8(st, format, at)?
+        at = at + 1u64
+        if fc == 0x5Bu8 {
+            if enumeration != l.enumeration
+                || copied > l.copy
+                || l.copy > native
+                || (!saw_union && l.has_tail && native > l.tail_off)
+            {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            return .Ok(())
+        }
+        if fc == 0x5Cu8 {
+            continue
+        }
+        if fc >= 0x37u8 && fc <= 0x39u8 {
+            let a = 2u64 << (fc - 0x37u8).to_u64()
+            native = ndr_next_mult(native, a)?
+            continue
+        }
+        if fc >= 0x3Du8 && fc <= 0x43u8 {
+            native = native + (fc - 0x3Cu8).to_u64()
+            continue
+        }
+        if fc == 0x4Cu8 && !saw_union {
+            native = native + ndr_rd_u8(st, format, at)?.to_u64()
+            let off = ndr_rd_i16(st, format, at + 1u64)?
+            let reference = ndr_relative(format, at + 1u64, off)?
+            at = at + 3u64
+            if l.has_tail && l.tail_off == native && l.tail_desc == reference {
+                native = native + ndr_union_output_size(st, true, stub, reference)?
+                saw_union = true
+            } else {
+                let (_, bytes) = ndr_val_flat_arm(st, stub, reference)?
+                native = native + bytes
+                copied = native
+            }
+            continue
+        }
+        if ((fc >= 1u8 && fc <= 14u8) || fc == 16u8) && !saw_union {
+            let (width, size) = ndr_scalar_layout(fc)?
+            if fc == 13u8 {
+                if enumeration.is_some() {
+                    return .Err(RPC_CANNOT_SUPPORT)
+                }
+                enumeration = .Some(native)
+            }
+            copied = native + width
+            native = native + size
+            continue
+        }
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn hard_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<HardLayout, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    let mask = ndr_rd_u8(st, format, 1u64)?
+    if fc != 0xB1u8 || (mask != 0u8 && mask != 1u8 && mask != 3u8 && mask != 7u8) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let memory = ndr_rd_u16(st, format, 2u64)?.to_u64()
+    if memory == 0u64 || ndr_rd_u32(st, format, 4u64)? != 0u32 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let item = ndr_rd_u16(st, format, 8u64)?
+    let copy = ndr_rd_u16(st, format, 10u64)?.to_u64()
+    let inc = ndr_rd_u16(st, format, 12u64)?.to_u64()
+    let offset = ndr_rd_u16(st, format, 14u64)?
+    if copy > memory || inc > memory {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let enumeration: Option<u64> = if item != 0xFFFFu16 { .Some(item.to_u64()) } else { .None }
+    if enumeration is .Some(at) {
+        if at + 2u64 > copy || at + 4u64 > memory {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    let has_tail = false
+    let tail_off = 0u64
+    let tail_desc = 0u64
+    if offset == 0u16 {
+        if copy == 0u64 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    } else {
+        let desc = ndr_relative(format, 14u64, u16_to_i16(offset))?
+        if ndr_rd_u8(st, desc, 0u64)? != 0x2Au8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let bytes = ndr_union_output_size(st, true, stub, desc)?
+        if inc < copy || inc + bytes > memory {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if enumeration is .Some(at) {
+            if at + 4u64 > inc {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        has_tail = true
+        tail_off = inc
+        tail_desc = desc
+    }
+    let l = HardLayout {
+        align: mask.to_u64() + 1u64
+        memory: memory
+        copy: copy
+        enumeration: enumeration
+        has_tail: has_tail
+        tail_off: tail_off
+        tail_desc: tail_desc
+    }
+    hard_check_members(st, l, stub, format)?
+    .Ok(l)
+}
+
+priv fn hard_outgoing(st: Rpcrt4BState, l: HardLayout, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, memory, l.memory, false)?
+    if l.enumeration is .Some(at) {
+        if ndr_rd_u32(st, memory, at)? > 0x7FFFu32 {
+            return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+        }
+    }
+    .Ok(())
+}
+
+priv fn hard_incoming(mut st: Rpcrt4BState, l: HardLayout, stub: u64) -> Result<HardInput, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let range = ndr_window(st, stub, l.align, l.copy, false)?
+    if l.enumeration is .Some(at) {
+        if ndr_rd_u16(st, range.aligned, at)? > 0x7FFFu16 {
+            return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+        }
+    }
+    let end = range.next
+    if l.has_tail {
+        let sub = scratch_alloc(mut st, 400u64)
+        if sub == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        raw_wr_u64(sub + STUB_BUFFER, range.next)
+        raw_wr_u64(sub + STUB_START, range.next)
+        raw_wr_u64(sub + STUB_END, range.limit)
+        let res = ndr_union_wire_end(st, true, sub, l.tail_desc)
+        scratch_free(mut st, sub)
+        end = res?
+    }
+    .Ok(HardInput { layout: l, start: range.aligned, body: range.next, end: end })
+}
+
+priv fn ndr_hard_output_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    .Ok(hard_parse(st, stub, format)?.memory)
+}
+
+priv fn ndr_hard_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_LENGTH + 4u64, true)?
+    let l = hard_parse(st, stub, format)?
+    hard_outgoing(st, l, memory)?
+    let cur = ndr_rd_u32(st, stub, STUB_LENGTH)?
+    let length = ndr_add32(ndr_next_mult32(cur, l.align.to_u32())?, l.copy.to_u32())?
+    let total = length
+    if l.has_tail {
+        let sub = scratch_alloc(mut st, 400u64)
+        if sub == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        raw_wr_u32(sub + STUB_LENGTH, length)
+        let r = ndr_union_buffer_size(st, true, sub, memory + l.tail_off, l.tail_desc)
+        let out = if r.is_ok() { raw_rd_u32(sub + STUB_LENGTH) } else { 0u32 }
+        scratch_free(mut st, sub)
+        r?
+        total = out
+    }
+    raw_wr_u32(stub + STUB_LENGTH, total)
+    .Ok(())
+}
+
+priv fn ndr_hard_memory_size(mut st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
+    let l = hard_parse(st, stub, format)?
+    let input = hard_incoming(mut st, l, stub)?
+    let bytes = l.memory.to_u32()
+    let total = ndr_add32(ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)?, bytes)?
+    raw_wr_u64(stub + STUB_BUFFER, input.end)
+    raw_wr_u32(stub + STUB_MEMORY_SIZE, total)
+    .Ok(bytes)
+}
+
+priv fn ndr_hard_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
+    let l = hard_parse(st, stub, format)?
+    hard_outgoing(st, l, memory)?
+    let prefix = ndr_window(st, stub, l.align, l.copy, true)?
+    let end = prefix.next
+    if l.has_tail {
+        let cap = ((l.memory + 39u64) / 8u64) * 8u64
+        let base = scratch_alloc(mut st, cap)
+        let sub = scratch_alloc(mut st, 400u64)
+        if base == 0u64 || sub == 0u64 {
+            scratch_free(mut st, base)
+            scratch_free(mut st, sub)
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        let start = base + (prefix.next & 7u64)
+        raw_wr_u64(sub + STUB_BUFFER, start)
+        raw_wr_u64(sub + STUB_START, start)
+        raw_wr_u64(sub + STUB_END, base + cap)
+        let mr = ndr_union_marshal(st, true, sub, memory + l.tail_off, l.tail_desc)
+        if mr is .Err(e) {
+            scratch_free(mut st, base)
+            scratch_free(mut st, sub)
+            return .Err(e)
+        }
+        let sub_buf = raw_rd_u64(sub + STUB_BUFFER)
+        let bytes = match checked_sub64(sub_buf, start) {
+            .Some(n) => n
+            .None => {
+                scratch_free(mut st, base)
+                scratch_free(mut st, sub)
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        end = match checked_add64(prefix.next, bytes) {
+            .Some(n) => n
+            .None => {
+                scratch_free(mut st, base)
+                scratch_free(mut st, sub)
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        if ndr_window(st, stub, 1u64, end - prefix.cursor, true) is .Err(e) {
+            scratch_free(mut st, base)
+            scratch_free(mut st, sub)
+            return .Err(e)
+        }
+        raw_move(prefix.aligned, memory, l.copy)
+        raw_move(prefix.next, start, bytes)
+        scratch_free(mut st, base)
+        scratch_free(mut st, sub)
+    } else {
+        raw_move(prefix.aligned, memory, l.copy)
+    }
+    raw_zero(prefix.cursor, prefix.aligned - prefix.cursor)
+    raw_wr_u64(stub + STUB_BUFFER, end)
+    .Ok(0u64)
+}
+
+priv fn ndr_hard_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
+    ndr_access(st, slot, 8u64, true)?
+    let l = hard_parse(st, stub, format)?
+    let input = hard_incoming(mut st, l, stub)?
+    let memory = ndr_rd_u64(st, slot, 0u64)?
+    let fresh = force || memory == 0u64
+    let start = scratch_alloc(mut st, l.memory)
+    if start == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    if !fresh {
+        if ndr_access(st, memory, l.memory, true) is .Err(e) {
+            scratch_free(mut st, start)
+            return .Err(e)
+        }
+        raw_move(start, memory, l.memory)
+    }
+    raw_move(start, input.start, l.copy)
+    if l.enumeration is .Some(at) {
+        let ev = match ndr_rd_u16(st, input.start, at) {
+            .Ok(v) => v
+            .Err(e) => {
+                scratch_free(mut st, start)
+                return .Err(e)
+            }
+        }
+        raw_wr_u32(start + at, ev.to_u32())
+    }
+    if l.has_tail {
+        let sub = scratch_alloc(mut st, 408u64)
+        if sub == 0u64 {
+            scratch_free(mut st, start)
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        let dst_slot = sub + 400u64
+        raw_wr_u64(sub + STUB_BUFFER, input.body)
+        raw_wr_u64(sub + STUB_START, input.body)
+        raw_wr_u64(sub + STUB_END, input.end)
+        raw_wr_u64(dst_slot, start + l.tail_off)
+        let ur = ndr_union_unmarshal(mut st, true, sub, dst_slot, l.tail_desc, false)
+        scratch_free(mut st, sub)
+        if ur is .Err(e) {
+            scratch_free(mut st, start)
+            return .Err(e)
+        }
+    }
+    if fresh {
+        memory = match ndr_allocate(mut st, stub, l.memory) {
+            .Ok(p) => p
+            .Err(e) => {
+                scratch_free(mut st, start)
+                return .Err(e)
+            }
+        }
+        let recheck: Result<HardInput, i32> = match ndr_access(st, stub, STUB_BUFFER + 8u64, true) {
+            .Err(e) => .Err(e)
+            .Ok(()) => match ndr_access(st, slot, 8u64, true) {
+                .Err(e) => .Err(e)
+                .Ok(()) => match hard_parse(st, stub, format) {
+                    .Err(e) => .Err(e)
+                    .Ok(l2) => hard_incoming(mut st, l2, stub)
+                }
+            }
+        }
+        match recheck {
+            .Ok(i2) => {
+                if i2 != input {
+                    scratch_free(mut st, start)
+                    return .Err(RPC_BAD_STUB_DATA)
+                }
+            }
+            .Err(e) => {
+                scratch_free(mut st, start)
+                return .Err(e)
+            }
+        }
+    }
+    if ndr_access(st, memory, l.memory, true) is .Err(e) {
+        scratch_free(mut st, start)
+        return .Err(e)
+    }
+    raw_move(memory, start, l.memory)
+    scratch_free(mut st, start)
+    raw_wr_u64(slot, memory)
+    raw_wr_u64(stub + STUB_BUFFER, input.end)
+    .Ok(0u64)
+}
+
+priv fn ndr_hard_free(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let l = hard_parse(st, stub, format)?
+    if l.has_tail {
+        ndr_access(st, memory, l.memory, false)?
+        ndr_union_free(st, true, stub, memory + l.tail_off, l.tail_desc)?
+    }
+    .Ok(())
+}

@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/stub/values.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ndr_marshall.c (Copyright 2002 Greg
+// Turner, 2003-2006 CodeWeavers), include/rpcndr.h (Copyright 2000 Francois
+// Gouget), include/ndrtypes.h (Copyright 2006 Robert Shearman for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local NDR32 value, array, string, struct, and `FC_RANGE` sizing and
+/// marshalling routines.
+namespace win32_rpcrt4_b
+
+priv const VAL_SIMPLE_STRUCT: u8 = 0u8
+priv const VAL_CONF_STRUCT: u8 = 1u8
+priv const VAL_CONF_VAR_STRUCT: u8 = 2u8
+priv const VAL_FIXED_ARRAY: u8 = 3u8
+priv const VAL_CONF_ARRAY: u8 = 4u8
+priv const VAL_CONF_VAR_ARRAY: u8 = 5u8
+priv const VAL_VAR_ARRAY: u8 = 6u8
+priv const VAL_CONF_STRING: u8 = 7u8
+priv const VAL_NONCONF_STRING: u8 = 8u8
+
+priv fn val_is_string(kind: u8) -> bool {
+    kind == VAL_CONF_STRING || kind == VAL_NONCONF_STRING
+}
+
+priv fn val_is_conformant(kind: u8) -> bool {
+    kind == VAL_CONF_ARRAY
+        || kind == VAL_CONF_VAR_ARRAY
+        || kind == VAL_CONF_STRING
+        || kind == VAL_CONF_STRUCT
+        || kind == VAL_CONF_VAR_STRUCT
+}
+
+priv fn val_is_varying(kind: u8) -> bool {
+    val_is_string(kind)
+        || kind == VAL_CONF_VAR_ARRAY
+        || kind == VAL_VAR_ARRAY
+        || kind == VAL_CONF_VAR_STRUCT
+}
+
+priv fn val_header_bytes(kind: u8) -> u64 {
+    (if val_is_conformant(kind) { 4u64 } else { 0u64 })
+        + (if val_is_varying(kind) { 8u64 } else { 0u64 })
+}
+
+@derive(Copy, Eq, Show)
+priv struct ValRangeRes {
+    wire: NdrWindow
+    bytes: [u8; 4]
+    native: u64
+}
+
+priv fn range_cast(n: u32, native: u64, signed: bool) -> i64 {
+    let shift = ((4u64 - native) * 8u64).to_u32()
+    if signed {
+        ((n << shift).cast_signed() >> shift.to_i32()).to_i64()
+    } else {
+        ((n << shift) >> shift).to_u64().cast_signed()
+    }
+}
+
+priv fn ndr_range_value(st: Rpcrt4BState, stub: u64, format: u64) -> Result<ValRangeRes, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    let flags = ndr_rd_u8(st, format, 1u64)?
+    if fc != 0xB7u8 {
+        return .Err(RPC_INTERNAL_ERROR)
+    }
+    let base = flags & 15u8
+    let (width, native, signed) = match base {
+        1u8 | 4u8 => (1u64, 1u64, false)
+        2u8 | 3u8 => (1u64, 1u64, true)
+        5u8 | 7u8 => (2u64, 2u64, false)
+        6u8 => (2u64, 2u64, true)
+        8u8 | 14u8 => (4u64, 4u64, true)
+        9u8 => (4u64, 4u64, false)
+        13u8 => (2u64, 4u64, false)
+        _ => return .Err(RPC_INTERNAL_ERROR)
+    }
+    let low = ndr_rd_u32(st, format, 2u64)?
+    let high = ndr_rd_u32(st, format, 6u64)?
+    let wire = ndr_window(st, stub, width, width, false)?
+    let bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..width {
+        bytes[i] = raw_rd_u8(wire.aligned + i)
+    }
+    let v = range_cast(ndr_u32_from_le_bytes(bytes[0], bytes[1], bytes[2], bytes[3]), native, signed)
+    if v < range_cast(low, native, signed) || v > range_cast(high, native, signed) {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    .Ok(ValRangeRes { wire: wire, bytes: bytes, native: native })
+}
+
+priv fn ndr_val_range(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rr = ndr_range_value(st, stub, format)?
+    ndr_access(st, slot, 8u64, true)?
+    let dst = ndr_rd_u64(st, slot, 0u64)?
+    if force || dst == 0u64 {
+        dst = ndr_allocate(mut st, stub, rr.native)?
+        ndr_access(st, slot, 8u64, true)?
+        ndr_access(st, stub, STUB_BUFFER + 8u64, true)?
+        if ndr_rd_u64(st, stub, STUB_BUFFER)? != rr.wire.cursor {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    ndr_access(st, dst, rr.native, true)?
+    for i in 0u64..rr.native {
+        raw_wr_u8(dst + i, rr.bytes[i])
+    }
+    raw_wr_u64(slot, dst)
+    raw_wr_u64(stub + STUB_BUFFER, rr.wire.next)
+    .Ok(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Correlation bounds
+// ---------------------------------------------------------------------------
+
+priv fn ndr_bound_parse(st: Rpcrt4BState, format: u64, at: u64) -> Result<CorrBound, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let ty = ndr_rd_u8(st, format, at)?
+    let op = ndr_rd_u8(st, format, at + 1u64)?
+    let lo = ndr_rd_u8(st, format, at + 2u64)?
+    let hi = ndr_rd_u8(st, format, at + 3u64)?
+    if ty == 0x40u8 {
+        let val = ndr_u32_from_le_bytes(lo, hi, op, 0u8).to_u64()
+        return .Ok(CorrBound { kind: 0u8, fixed: val, ty: 0u8, op: 0u8, offset: 0i16 })
+    }
+    let scope = ty & 0xF0u8
+    let elem = ty & 0x0Fu8
+    let ok_scope = scope == 0x00u8 || scope == 0x10u8 || scope == 0x20u8 || scope == 0x80u8
+    let ok_elem = (elem >= 1u8 && elem <= 4u8) || (elem >= 6u8 && elem <= 9u8) || elem == 11u8
+    let ok_op = op == 0u8 || (op >= 0x54u8 && op <= 0x58u8)
+    if !ok_scope || !ok_elem || !ok_op {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let off = u16_to_i16(lo.to_u16() | (hi.to_u16() << 8u16))
+    .Ok(CorrBound { kind: 2u8, fixed: 0u64, ty: ty, op: op, offset: off })
+}
+
+priv fn ndr_bound_output_count(st: Rpcrt4BState, b: CorrBound, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if b.kind == 0u8 {
+        return .Ok(b.fixed)
+    }
+    if b.kind == 2u8 && (b.ty & 0xF0u8) == 0x20u8 && ndr_rd_u64(st, stub, STUB_STACK_TOP)? != 0u64 {
+        return ndr_bound_get(st, b, stub, 0u64, false)
+    }
+    .Err(RPC_CANNOT_SUPPORT)
+}
+
+priv fn ndr_bound_get(st: Rpcrt4BState, b: CorrBound, stub: u64, memory: u64, variance: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if b.kind == 0u8 {
+        return .Ok(b.fixed)
+    }
+    if b.kind == 1u8 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let scope = b.ty & 0xF0u8
+    let base = 0u64
+    if scope == 0x00u8 {
+        base = memory
+    } else if scope == 0x10u8 {
+        base = ndr_rd_u64(st, stub, 48u64)?
+    } else if scope == 0x20u8 || scope == 0x80u8 {
+        let stack = ndr_rd_u64(st, stub, STUB_STACK_TOP)?
+        if stack == 0u64 && scope == 0x20u8 {
+            if variance {
+                return .Ok(ndr_rd_u32(st, stub, STUB_ACTUAL_COUNT)?.to_u64())
+            }
+            return ndr_rd_u64(st, stub, STUB_MAX_COUNT)
+        }
+        base = stack
+    } else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if base == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let .Some(source_init) = checked_add_signed64(base, b.offset.to_i64()) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let source = if b.op == 0x54u8 { ndr_rd_u64(st, source_init, 0u64)? } else { source_init }
+    let elem = b.ty & 0x0Fu8
+    let n = 0u64
+    if elem == 1u8 || elem == 4u8 {
+        n = ndr_rd_u8(st, source, 0u64)?.to_u64()
+    } else if elem == 2u8 || elem == 3u8 {
+        let sv = ndr_rd_i8(st, source, 0u64)?
+        if sv < 0 { return .Err(RPC_INVALID_BOUND) }
+        n = sv.to_i64().cast_unsigned()
+    } else if elem == 6u8 {
+        let sv = ndr_rd_i16(st, source, 0u64)?
+        if sv < 0 { return .Err(RPC_INVALID_BOUND) }
+        n = sv.to_i64().cast_unsigned()
+    } else if elem == 7u8 {
+        n = ndr_rd_u16(st, source, 0u64)?.to_u64()
+    } else if elem == 8u8 || elem == 9u8 {
+        n = ndr_rd_u32(st, source, 0u64)?.to_u64()
+    } else if elem == 11u8 {
+        n = ndr_rd_u64(st, source, 0u64)?
+    } else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    match b.op {
+        0u8 | 0x54u8 => .Ok(n)
+        0x55u8 => .Ok(n / 2u64)
+        0x56u8 => match checked_mul64(n, 2u64) {
+            .Some(v) => .Ok(v)
+            .None => .Err(RPC_INVALID_BOUND)
+        }
+        0x57u8 => match checked_add64(n, 1u64) {
+            .Some(v) => .Ok(v)
+            .None => .Err(RPC_INVALID_BOUND)
+        }
+        0x58u8 => match checked_sub64(n, 1u64) {
+            .Some(v) => .Ok(v)
+            .None => .Err(RPC_INVALID_BOUND)
+        }
+        _ => .Err(RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn val_terminated_units(st: Rpcrt4BState, memory: u64, unit: u64, max_in: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let maximum = max_in
+    if known_heap_size(st, memory) is .Some(bytes) {
+        let cap = bytes / unit
+        if cap < maximum { maximum = cap }
+    }
+    let used = 0u64
+    while used < maximum {
+        let addr = ndr_add64(memory, used * unit)?
+        let page_rem = (4096u64 - (addr & 4095u64)) / unit
+        let step = if page_rem == 0u64 { 1u64 } else { page_rem }
+        let left = maximum - used
+        let count = if step < left { step } else { left }
+        ndr_access(st, addr, count * unit, false)?
+        for i in 0u64..count {
+            let p = addr + i * unit
+            if (unit == 1u64 && raw_rd_u8(p) == 0u8) || (unit == 2u64 && raw_rd_u16(p) == 0u16) {
+                return .Ok(used + i + 1u64)
+            }
+        }
+        used = used + count
+    }
+    .Err(RPC_INVALID_BOUND)
+}
+
+@derive(Eq, Show)
+priv struct ValLayout {
+    kind: u8
+    checks: CorrChecks
+    alignment: u64
+    fixed: u64
+    tail_alignment: u64
+    text: bool
+    unit: u64
+    embedded: Option<u64>
+    maximum: CorrBound
+    actual: Option<CorrBound>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ValCounts {
+    maximum: u64
+    offset: u64
+    actual: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ValSpan {
+    cursor: u64
+    header: u64
+    body: u64
+    variance: u64
+    data: u64
+    end: u64
+}
+
+priv fn val_scalar_width(fc: u8) -> Result<u64, i32> {
+    if fc >= 1u8 && fc <= 4u8 { return .Ok(1u64) }
+    if fc >= 5u8 && fc <= 7u8 { return .Ok(2u64) }
+    if (fc >= 8u8 && fc <= 10u8) || fc == 14u8 || fc == 16u8 { return .Ok(4u64) }
+    if fc == 11u8 || fc == 12u8 { return .Ok(8u64) }
+    .Err(RPC_CANNOT_SUPPORT)
+}
+
+priv fn val_stride(st: Rpcrt4BState, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let n = ndr_rd_u8(st, stub, STUB_INCREMENT)?
+    if n == 0u8 || n == 2u8 {
+        return .Ok(n.to_u64() + 4u64)
+    }
+    .Err(RPC_CANNOT_SUPPORT)
+}
+
+priv fn val_parse_element(
+    st: Rpcrt4BState,
+    stub: u64,
+    format: u64,
+    at: u64,
+    alignment: u64,
+    depth: u8
+) -> Result<(u64, Option<u64>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, at)?
+    if fc != 0x4Cu8 {
+        return .Ok((val_scalar_width(fc)?, .None))
+    }
+    if depth >= 16u8 || ndr_rd_u8(st, format, at + 1u64)? != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let field = ndr_add64(format, at + 2u64)?
+    let off = ndr_rd_i16(st, field, 0u64)?
+    let .Some(target) = checked_add_signed64(field, off.to_i64()) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let end = at + 4u64 + (if ndr_rd_u8(st, format, at + 4u64)? == 0x5Cu8 { 1u64 } else { 0u64 })
+    if ndr_rd_u8(st, format, end)? != 0x5Bu8 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let (align, size) = val_flat_nested(st, stub, target, depth + 1u8)?
+    if align > alignment || size == 0u64 || (size % align) != 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok((size, .Some(target)))
+}
+
+priv fn ndr_val_layout_parse(st: Rpcrt4BState, stub: u64, format: u64, kind: u8) -> Result<ValLayout, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    val_layout_parse_nested(st, stub, format, kind, 0u8)
+}
+
+priv fn val_layout_parse_nested(st: Rpcrt4BState, stub: u64, format: u64, kind: u8, depth: u8) -> Result<ValLayout, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    let flags = ndr_rd_u8(st, format, 1u64)?
+    let checks = corr_checks_empty()
+    if val_is_string(kind) {
+        let unit = if (kind == VAL_CONF_STRING && fc == 0x22u8) || (kind == VAL_NONCONF_STRING && fc == 0x26u8) {
+            1u64
+        } else if (kind == VAL_CONF_STRING && fc == 0x25u8) || (kind == VAL_NONCONF_STRING && fc == 0x29u8) {
+            2u64
+        } else {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let maximum = corr_bound_zero()
+        if kind == VAL_NONCONF_STRING {
+            maximum = CorrBound { kind: 0u8, fixed: ndr_rd_u16(st, format, 2u64)?.to_u64(), ty: 0u8, op: 0u8, offset: 0i16 }
+        } else if flags == 0x44u8 {
+            let (nc, nb) = corr_checks_parse(st, checks, stub, format, 2u64, false)?
+            checks = nc
+            maximum = nb
+        } else if flags == 0x5Cu8 || flags == 0u8 {
+            maximum = CorrBound { kind: 1u8, fixed: 0u64, ty: 0u8, op: 0u8, offset: 0i16 }
+        } else {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        return .Ok(ValLayout {
+            kind: kind, checks: checks, alignment: unit, fixed: 0u64, tail_alignment: unit,
+            text: true, unit: unit, embedded: .None, maximum: maximum, actual: .None
+        })
+    }
+    let alignment = flags.to_u64() + 1u64
+    if alignment != 1u64 && alignment != 2u64 && alignment != 4u64 && alignment != 8u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if kind == VAL_CONF_STRUCT || kind == VAL_CONF_VAR_STRUCT {
+        if fc == 0x18u8 || (fc == 0x19u8 && ndr_rd_u8(st, format, 6u64)? == 0x4Bu8) {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if !((kind == VAL_CONF_STRUCT && fc == 0x17u8) || (kind == VAL_CONF_VAR_STRUCT && fc == 0x19u8)) {
+            return .Err(RPC_INTERNAL_ERROR)
+        }
+        let fixed = ndr_rd_u16(st, format, 2u64)?.to_u64()
+        if fixed == 0u64 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let tail = ndr_relative(format, 4u64, ndr_rd_i16(st, format, 4u64)?)?
+        let tfc = ndr_rd_u8(st, tail, 0u64)?
+        let tail_kind = if kind == VAL_CONF_STRUCT && tfc == 0x1Bu8 {
+            VAL_CONF_ARRAY
+        } else if kind == VAL_CONF_VAR_STRUCT && tfc == 0x1Cu8 {
+            VAL_CONF_VAR_ARRAY
+        } else if kind == VAL_CONF_VAR_STRUCT && (tfc == 0x22u8 || tfc == 0x25u8) {
+            VAL_CONF_STRING
+        } else {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let arr = val_layout_parse_nested(st, stub, tail, tail_kind, depth)?
+        return .Ok(ValLayout {
+            kind: kind, checks: arr.checks, alignment: alignment, fixed: fixed,
+            tail_alignment: arr.tail_alignment, text: arr.text, unit: arr.unit,
+            embedded: arr.embedded, maximum: arr.maximum, actual: arr.actual
+        })
+    }
+    let embedded: Option<u64> = .None
+    let actual: Option<CorrBound> = .None
+    let unit = 1u64
+    let maximum = corr_bound_zero()
+    if kind == VAL_SIMPLE_STRUCT && fc == 0x15u8 {
+        unit = 1u64
+        maximum = CorrBound { kind: 0u8, fixed: ndr_rd_u16(st, format, 2u64)?.to_u64(), ty: 0u8, op: 0u8, offset: 0i16 }
+    } else if kind == VAL_SIMPLE_STRUCT && fc == 0x16u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    } else if kind == VAL_FIXED_ARRAY && (fc == 0x1Du8 || fc == 0x1Eu8) {
+        let size = if fc == 0x1Du8 { ndr_rd_u16(st, format, 2u64)?.to_u64() } else { ndr_rd_u32(st, format, 2u64)?.to_u64() }
+        let at = if fc == 0x1Du8 { 4u64 } else { 6u64 }
+        let (eu, emb) = val_parse_element(st, stub, format, at, alignment, depth)?
+        if (size % eu) != 0u64 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        unit = eu
+        embedded = emb
+        maximum = CorrBound { kind: 0u8, fixed: size / eu, ty: 0u8, op: 0u8, offset: 0i16 }
+    } else if (kind == VAL_CONF_ARRAY && fc == 0x1Bu8) || (kind == VAL_CONF_VAR_ARRAY && fc == 0x1Cu8) {
+        let (nc0, nb0) = corr_checks_parse(st, checks, stub, format, 4u64, false)?
+        checks = nc0
+        maximum = nb0
+        let stride = val_stride(st, stub)?
+        let at = 4u64 + stride
+        if val_is_varying(kind) {
+            let (nc1, nb1) = corr_checks_parse(st, checks, stub, format, at, true)?
+            checks = nc1
+            actual = .Some(nb1)
+            at = at + stride
+        }
+        let (eu, emb) = val_parse_element(st, stub, format, at, alignment, depth)?
+        if ndr_rd_u16(st, format, 2u64)?.to_u64() != eu {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        unit = eu
+        embedded = emb
+    } else if kind == VAL_VAR_ARRAY && (fc == 0x1Fu8 || fc == 0x20u8) {
+        let size = if fc == 0x1Fu8 { ndr_rd_u16(st, format, 2u64)?.to_u64() } else { ndr_rd_u32(st, format, 2u64)?.to_u64() }
+        let elems = if fc == 0x1Fu8 { ndr_rd_u16(st, format, 4u64)?.to_u64() } else { ndr_rd_u32(st, format, 6u64)?.to_u64() }
+        let at = if fc == 0x1Fu8 { 6u64 } else { 10u64 }
+        let (nc1, nb1) = corr_checks_parse(st, checks, stub, format, at + 2u64, true)?
+        checks = nc1
+        actual = .Some(nb1)
+        let stride = val_stride(st, stub)?
+        let (eu, emb) = val_parse_element(st, stub, format, at + 2u64 + stride, alignment, depth)?
+        if ndr_rd_u16(st, format, at)?.to_u64() != eu || checked_mul64(elems, eu) != .Some(size) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        unit = eu
+        embedded = emb
+        maximum = CorrBound { kind: 0u8, fixed: elems, ty: 0u8, op: 0u8, offset: 0i16 }
+    } else if kind == VAL_CONF_ARRAY {
+        return .Err(RPC_BAD_STUB_DATA)
+    } else {
+        return .Err(RPC_INTERNAL_ERROR)
+    }
+    if maximum.kind == 0u8 && maximum.fixed == 0u64 && !val_is_conformant(kind) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(ValLayout {
+        kind: kind, checks: checks, alignment: alignment, fixed: 0u64, tail_alignment: alignment,
+        text: false, unit: unit, embedded: embedded, maximum: maximum, actual: actual
+    })
+}
+
+priv fn val_layout_validate(l: ValLayout, c: ValCounts) -> Result<ValCounts, i32> {
+    if c.maximum > (NDR_LIMIT - l.fixed) / l.unit || c.offset > c.maximum || c.actual > c.maximum - c.offset {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if l.text && (c.offset != 0u64 || c.actual == 0u64) {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if l.maximum.kind == 1u8 && c.actual != c.maximum {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if l.maximum.kind == 0u8 && c.maximum != l.maximum.fixed {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if l.actual is .Some(ab) {
+        if ab.kind == 0u8 && c.actual != ab.fixed {
+            return .Err(RPC_INVALID_BOUND)
+        }
+    }
+    .Ok(c)
+}
+
+priv fn val_layout_input_counts(st: Rpcrt4BState, l: ValLayout, stub: u64, memory_in: u64) -> Result<ValCounts, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if l.fixed != 0u64 && memory_in == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let memory = ndr_add64(memory_in, l.fixed)?
+    let maximum = if l.maximum.kind == 1u8 {
+        val_terminated_units(st, memory, l.unit, NDR_LIMIT / l.unit)?
+    } else {
+        ndr_bound_get(st, l.maximum, stub, memory, false)?
+    }
+    if maximum > NDR_LIMIT / l.unit {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    let actual = match l.actual {
+        .Some(ab) => ndr_bound_get(st, ab, stub, memory, true)?
+        .None => if l.text && l.maximum.kind != 1u8 {
+            val_terminated_units(st, memory, l.unit, maximum)?
+        } else {
+            maximum
+        }
+    }
+    val_layout_validate(l, ValCounts { maximum: maximum, offset: 0u64, actual: actual })
+}
+
+priv fn val_layout_span(l: ValLayout, cursor: u64, c: ValCounts) -> Result<ValSpan, i32> {
+    let hdr_len = val_header_bytes(l.kind)
+    let header = if hdr_len == 0u64 { cursor } else { ndr_next_mult(cursor, 4u64)? }
+    let body = 0u64
+    let variance = 0u64
+    let data = 0u64
+    if l.fixed == 0u64 {
+        data = ndr_next_mult(ndr_add64(header, hdr_len)?, l.alignment)?
+        variance = ndr_add64(header, if val_is_conformant(l.kind) { 4u64 } else { 0u64 })?
+        body = data
+    } else {
+        body = ndr_next_mult(ndr_add64(header, 4u64)?, l.alignment)?
+        let bend = ndr_add64(body, l.fixed)?
+        if val_is_varying(l.kind) {
+            variance = ndr_next_mult(bend, 4u64)?
+            data = ndr_next_mult(ndr_add64(variance, 8u64)?, l.tail_alignment)?
+        } else {
+            variance = bend
+            data = bend
+        }
+    }
+    let end = ndr_add64(data, c.actual * l.unit)?
+    .Ok(ValSpan { cursor: cursor, header: header, body: body, variance: variance, data: data, end: end })
+}
+
+priv fn val_check_fixed_bound(st: Rpcrt4BState, stub: u64, fixed: u64, body: u64, b: CorrBound, expected: u64, variance: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if b.kind != 2u8 || (b.ty & 0xF0u8) != 0u8 {
+        return .Ok(())
+    }
+    let width = val_scalar_width(b.ty)?
+    let dist = if b.offset < 0 { wrap_neg_i64(b.offset.to_i64()).cast_unsigned() } else { b.offset.to_i64().cast_unsigned() }
+    if b.op == 0x54u8 || b.offset >= 0 || dist > fixed || dist < width {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if ndr_bound_get(st, b, stub, body + fixed, variance)? != expected {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    .Ok(())
+}
+
+priv fn val_layout_wire_at(st: Rpcrt4BState, l: ValLayout, stub: u64, cursor: u64, limit: u64) -> Result<(ValCounts, ValSpan), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let prefix = val_layout_span(l, cursor, ValCounts { maximum: 0u64, offset: 0u64, actual: 0u64 })?
+    if prefix.data > limit {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    ndr_access(st, cursor, prefix.data - cursor, false)?
+    let maximum = if val_is_conformant(l.kind) {
+        ndr_rd_u32(st, prefix.header, 0u64)?.to_u64()
+    } else if l.maximum.kind == 0u8 {
+        l.maximum.fixed
+    } else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let offset = 0u64
+    let actual = maximum
+    if val_is_varying(l.kind) {
+        offset = ndr_rd_u32(st, prefix.variance, 0u64)?.to_u64()
+        actual = ndr_rd_u32(st, prefix.variance, 4u64)?.to_u64()
+    }
+    let counts = val_layout_validate(l, ValCounts { maximum: maximum, offset: offset, actual: actual })?
+    let span = val_layout_span(l, prefix.cursor, counts)?
+    if span.end > limit {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    ndr_access(st, cursor, span.end - cursor, false)?
+    if l.fixed != 0u64 {
+        val_check_fixed_bound(st, stub, l.fixed, span.body, l.maximum, maximum, false)?
+        let ab = match l.actual {
+            .Some(b) => b
+            .None => CorrBound { kind: 0u8, fixed: actual, ty: 0u8, op: 0u8, offset: 0i16 }
+        }
+        val_check_fixed_bound(st, stub, l.fixed, span.body, ab, actual, true)?
+    }
+    if l.text {
+        let terminated = if l.unit == 1u64 {
+            ndr_rd_u8(st, span.end - 1u64, 0u64)? == 0u8
+        } else {
+            ndr_rd_u16(st, span.end - 2u64, 0u64)? == 0u16
+        }
+        if !terminated {
+            return .Err(RPC_INVALID_BOUND)
+        }
+    }
+    corr_checks_validate(st, l.checks, stub, maximum, actual, l.fixed != 0u64)?
+    .Ok((counts, span))
+}
+
+priv fn val_layout_wire(st: Rpcrt4BState, l: ValLayout, stub: u64) -> Result<(ValCounts, ValSpan), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let bounds = ndr_window(st, stub, 1u64, 0u64, false)?
+    val_layout_wire_at(st, l, stub, bounds.cursor, bounds.limit)
+}
+
+priv fn val_save_counts(l: ValLayout, stub: u64, c: ValCounts) needs { port_guest_mem.GuestMemSys } {
+    if val_is_conformant(l.kind) {
+        raw_wr_u64(stub + STUB_MAX_COUNT, c.maximum)
+    }
+    if val_is_varying(l.kind) {
+        raw_wr_u32(stub + STUB_OFFSET, c.offset.to_u32())
+        raw_wr_u32(stub + STUB_OFFSET + 4u64, c.actual.to_u32())
+    }
+}
+
+priv fn val_advance(l: ValLayout, stub: u64, c: ValCounts, s: ValSpan, mark: bool) needs { port_guest_mem.GuestMemSys } {
+    val_save_counts(l, stub, c)
+    if mark && !val_is_string(l.kind) {
+        raw_wr_u64(stub + STUB_MARK, s.body)
+    }
+    raw_wr_u64(stub + STUB_BUFFER, s.end)
+}
+
+priv fn ndr_val_output_size(st: Rpcrt4BState, stub: u64, format: u64, kind: u8) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let maximum = ndr_bound_output_count(st, l.maximum, stub)?
+    if maximum > (NDR_LIMIT - l.fixed) / l.unit {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    .Ok(l.fixed + maximum * l.unit)
+}
+
+priv fn ndr_val_wire_extent(st: Rpcrt4BState, kind: u8, stub: u64, format: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let (counts, span) = val_layout_wire(st, l, stub)?
+    .Ok((l.fixed + counts.maximum * l.unit, span.end))
+}
+
+priv fn ndr_val_flat_arm(st: Rpcrt4BState, stub: u64, format: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    val_flat_nested(st, stub, format, 0u8)
+}
+
+priv fn val_flat_nested(st: Rpcrt4BState, stub: u64, format: u64, depth: u8) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    let kind = if fc == 0x15u8 {
+        VAL_SIMPLE_STRUCT
+    } else if fc == 0x1Du8 || fc == 0x1Eu8 {
+        VAL_FIXED_ARRAY
+    } else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let l = val_layout_parse_nested(st, stub, format, kind, depth)?
+    let counts = val_layout_input_counts(st, l, stub, 0u64)?
+    .Ok((l.alignment, counts.maximum * l.unit))
+}
+
+priv fn ndr_val_buffer_size(st: Rpcrt4BState, kind: u8, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let counts = val_layout_input_counts(st, l, stub, memory)?
+    let cursor = ndr_rd_u32(st, stub, STUB_LENGTH)?.to_u64()
+    let end = ndr_try_u32(val_layout_span(l, cursor, counts)?.end)?
+    val_save_counts(l, stub, counts)
+    raw_wr_u32(stub + STUB_LENGTH, end)
+    .Ok(())
+}
+
+priv fn ndr_val_memory_size(st: Rpcrt4BState, kind: u8, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let (counts, span) = val_layout_wire(st, l, stub)?
+    let bytes = (l.fixed + counts.maximum * l.unit).to_u32()
+    let total = ndr_add32(ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)?, bytes)?
+    raw_wr_u32(stub + STUB_MEMORY_SIZE, total)
+    val_advance(l, stub, counts, span, kind != VAL_SIMPLE_STRUCT && kind != VAL_VAR_ARRAY)
+    .Ok(if kind == VAL_FIXED_ARRAY { bytes } else { total })
+}
+
+priv fn ndr_val_marshal(st: Rpcrt4BState, kind: u8, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let counts = val_layout_input_counts(st, l, stub, memory)?
+    let span = val_layout_span(l, ndr_rd_u64(st, stub, STUB_BUFFER)?, counts)?
+    if ndr_window(st, stub, 1u64, span.end - span.cursor, true)?.cursor != span.cursor {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let bytes = span.end - span.data
+    if l.fixed != 0u64 {
+        ndr_access(st, memory, ndr_add64(l.fixed, bytes)?, false)?
+    }
+    let fixed: Vec<u8> = if l.fixed != 0u64 {
+        ndr_access(st, memory, l.fixed, false)?
+        raw_read_bytes(memory, l.fixed)
+    } else {
+        []
+    }
+    if bytes != 0u64 {
+        let src = ndr_add64(memory, l.fixed)?
+        ndr_access(st, src, bytes, false)?
+        raw_move(span.data, src, bytes)
+    }
+    raw_zero(span.cursor, span.data - span.cursor)
+    if fixed.len() > 0u64 {
+        raw_write_bytes(span.body, fixed.view_of())
+    }
+    if val_is_conformant(kind) {
+        raw_wr_u32(span.header, counts.maximum.to_u32())
+    }
+    if val_is_varying(kind) {
+        raw_wr_u32(span.variance, 0u32)
+        raw_wr_u32(span.variance + 4u64, counts.actual.to_u32())
+    }
+    val_advance(l, stub, counts, span, true)
+    .Ok(0u64)
+}
+
+priv fn ndr_val_unmarshal(mut st: Rpcrt4BState, kind: u8, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+    ndr_access(st, slot, 8u64, true)?
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    let (counts, span) = val_layout_wire(st, l, stub)?
+    let dst = ndr_rd_u64(st, slot, 0u64)?
+    let borrow = !force
+        && dst == 0u64
+        && ndr_rd_u8(st, stub, STUB_IS_CLIENT)? == 0u8
+        && (!val_is_varying(kind) || (kind == VAL_CONF_STRING && counts.actual == counts.maximum))
+    if borrow {
+        corr_checks_enqueue(mut st, l.checks, stub, counts.maximum, counts.actual, .None)?
+        dst = span.body
+    } else {
+        let capacity = l.fixed + counts.maximum * l.unit
+        let fresh = force || dst == 0u64
+        if fresh {
+            dst = ndr_allocate(mut st, stub, capacity)?
+            ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+            ndr_access(st, slot, 8u64, true)?
+            let (c2, s2) = val_layout_wire(st, l, stub)?
+            if c2 != counts || s2 != span {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        let offset = l.fixed + counts.offset * l.unit
+        let bytes = span.end - span.data
+        ndr_access(st, dst, capacity, true)?
+        let fixed: Vec<u8> = if l.fixed != 0u64 {
+            ndr_access(st, span.body, l.fixed, false)?
+            raw_read_bytes(span.body, l.fixed)
+        } else {
+            []
+        }
+        let existing: Option<(u64, u64)> = if fresh { .None } else { .Some((dst, capacity)) }
+        corr_checks_enqueue(mut st, l.checks, stub, counts.maximum, counts.actual, existing)?
+        if bytes != 0u64 {
+            raw_move(dst + offset, span.data, bytes)
+        }
+        if fixed.len() > 0u64 {
+            raw_write_bytes(dst, fixed.view_of())
+        }
+        if fresh && !val_is_string(kind) {
+            raw_zero(dst + l.fixed, offset - l.fixed)
+            raw_zero(dst + offset + bytes, capacity - offset - bytes)
+        }
+    }
+    raw_wr_u64(slot, dst)
+    val_advance(l, stub, counts, span, true)
+    .Ok(0u64)
+}
+
+priv fn ndr_val_free(st: Rpcrt4BState, kind: u8, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let l = ndr_val_layout_parse(st, stub, format, kind)?
+    if val_is_conformant(kind) || val_is_varying(kind) {
+        ndr_access(st, stub, STUB_ACTUAL_COUNT + 4u64, true)?
+        val_save_counts(l, stub, val_layout_input_counts(st, l, stub, memory)?)
+        if kind == VAL_CONF_STRUCT {
+            raw_wr_u64(stub + STUB_MARK, ndr_rd_u64(st, stub, STUB_BUFFER)?)
+        }
+    }
+    .Ok(())
+}

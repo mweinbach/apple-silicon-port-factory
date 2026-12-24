@@ -1,0 +1,1294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs and submodules.
+// Local API semantics adapted from Wine 12.0-rc2, dlls/rpcrt4/:
+// rpcrt4_main.c (Copyright 2000 Huw D M Davies for CodeWeavers),
+// rpc_binding.c (Copyright 2001 Ove Kaven, TransGaming Technologies,
+// 2003 Mike Hearn, 2004 Filip Navara, 2006 CodeWeavers),
+// rpc_async.c (Copyright 2007 Robert Shearman for CodeWeavers),
+// ndr_ole.c and cproxy.c (Copyright 2001 Ove Kaven, TransGaming Technologies,
+// 2009 Alexandre Julliard), ndr_clientserver.c (Copyright 2002 Ove Kaven,
+// TransGaming Technologies). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core types, constants, owned `Rpcrt4BState`, fail-closed `Rpcrt4BHost`
+/// service, and unaligned-safe guest-memory / string / arithmetic helpers for
+/// `win32_rpcrt4_b`.
+namespace win32_rpcrt4_b
+
+/// Package ABI version for `win32_rpcrt4_b`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const RPCRT4_DLL: str = "rpcrt4.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_1200_0000, 0xFFFF_4000_1300_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1200_0000u64
+/// Byte stride between adjacent synthetic dispatch VAs.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of exported `.DataPtr` tables from `ndr::tables`.
+pub const DATA_EXPORT_COUNT: u64 = 7u64
+/// Offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+// Common RPC / Win32 status codes (`i32` matching Win64 `RPC_STATUS`).
+pub const RPC_OK: i32 = 0
+pub const RPC_OUT_OF_MEMORY: i32 = 14
+pub const RPC_INVALID_ARG: i32 = 87
+pub const RPC_INSUFFICIENT_BUFFER: i32 = 122
+pub const RPC_NOT_OWNER: i32 = 288
+pub const RPC_IO_PENDING: i32 = 997
+pub const RPC_INVALID_STRING_BINDING: i32 = 1700
+pub const RPC_WRONG_KIND: i32 = 1701
+pub const RPC_INVALID_BINDING: i32 = 1702
+pub const RPC_PROTSEQ_NOT_SUPPORTED: i32 = 1703
+pub const RPC_INVALID_PROTSEQ: i32 = 1704
+pub const RPC_INVALID_STRING_UUID: i32 = 1705
+pub const RPC_INVALID_ENDPOINT_FORMAT: i32 = 1706
+pub const RPC_INVALID_NET_ADDR: i32 = 1707
+pub const RPC_NOT_REGISTERED: i32 = 1708
+pub const RPC_INVALID_TIMEOUT: i32 = 1709
+pub const RPC_OBJECT_NOT_FOUND: i32 = 1710
+pub const RPC_TYPE_ALREADY_REGISTERED: i32 = 1712
+pub const RPC_UNKNOWN_MGR_TYPE: i32 = 1716
+pub const RPC_UNKNOWN_IF: i32 = 1717
+pub const RPC_NO_PROTSEQS: i32 = 1719
+pub const RPC_OUT_OF_RESOURCES: i32 = 1721
+pub const RPC_SERVER_UNAVAILABLE: i32 = 1722
+pub const RPC_INVALID_NETWORK_OPTIONS: i32 = 1724
+pub const RPC_NO_CALL_ACTIVE: i32 = 1725
+pub const RPC_CALL_FAILED: i32 = 1726
+pub const RPC_UNSUPPORTED_TRANS_SYN: i32 = 1730
+pub const RPC_INVALID_TAG: i32 = 1733
+pub const RPC_INVALID_BOUND: i32 = 1734
+pub const RPC_NO_ENTRY_NAME: i32 = 1735
+pub const RPC_UNSUPPORTED_NAME_SYNTAX: i32 = 1737
+pub const RPC_STRING_TOO_LONG: i32 = 1743
+pub const RPC_PROCNUM_OUT_OF_RANGE: i32 = 1745
+pub const RPC_EPT_NOT_REGISTERED: i32 = 1753
+pub const RPC_INTERFACE_NOT_FOUND: i32 = 1759
+pub const RPC_CANNOT_SUPPORT: i32 = 1764
+pub const RPC_NO_CONTEXT_AVAILABLE: i32 = 1765
+pub const RPC_INTERNAL_ERROR: i32 = 1766
+pub const RPC_NULL_REF_POINTER: i32 = 1780
+pub const RPC_ENUM_VALUE_OUT_OF_RANGE: i32 = 1781
+pub const RPC_BYTE_COUNT_TOO_SMALL: i32 = 1782
+pub const RPC_BAD_STUB_DATA: i32 = 1783
+pub const RPC_INVALID_BUFFER: i32 = 1784
+pub const RPC_CALL_IN_PROGRESS: i32 = 1791
+pub const RPC_CALL_CANCELLED: i32 = 1818
+pub const RPC_UUID_LOCAL_ONLY: i32 = 1824
+pub const RPC_INVALID_ASYNC_HANDLE: i32 = 1914
+pub const RPC_INVALID_ASYNC_CALL: i32 = 1915
+pub const RPC_INVALID_ES_ACTION: i32 = 1827
+pub const RPC_WRONG_ES_VERSION: i32 = 1828
+pub const RPC_WRONG_STUB_VERSION: i32 = 1829
+
+// Common HRESULT values (two's complement `i32`).
+pub const HR_DISCONNECTED: i32 = -0x7FFE_FEF8 // 0x8001_0108 RPC_E_DISCONNECTED
+pub const HR_DISP_BADVARTYPE: i32 = -0x7FFD_FFF8 // 0x8002_0008 DISP_E_BADVARTYPE
+pub const HR_REGDB_CLASSNOTREG: i32 = -0x7FFB_FEAC // 0x8004_0154 REGDB_E_CLASSNOTREG
+pub const HR_REGDB_IIDNOTREG: i32 = -0x7FFB_FEAB // 0x8004_0155 REGDB_E_IIDNOTREG
+pub const HR_CO_OBJNOTCONNECTED: i32 = -0x7FFB_FE03 // 0x8004_01FD CO_E_OBJNOTCONNECTED
+
+// Shared bounds and internal ID bases (strictly 0x00 top byte; zero `*_TAG`).
+priv const MAX_STRING: u64 = 65536u64
+priv const NDR_LIMIT: u64 = 16777216u64 // 16 MiB
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+priv const DATA_PAGE_BYTES: u64 = 16384u64
+priv const MUTEX_ID_BASE: u64 = 0x0000_0100_0000_0000u64
+priv const ASYNC_TOKEN_BASE: u64 = 0x0000_0200_0000_0000u64
+priv const CONN_TOKEN_BASE: u64 = 0x0000_0300_0000_0000u64
+priv const SS_ENV_ID_BASE: u64 = 0x0000_0400_0000_0000u64
+priv const QUEUE_TOKEN_BASE: u64 = 0x0000_0500_0000_0000u64
+
+// [MS-RPCE] 2.2.4.12, NDR transfer syntax version 2.0.
+pub const NDR32_SYNTAX: [u8; 20] = [
+    4u8, 0x5Du8, 0x88u8, 0x8Au8, 0xEBu8, 0x1Cu8, 0xC9u8, 0x11u8,
+    0x9Fu8, 0xE8u8, 8u8, 0u8, 0x2Bu8, 0x10u8, 0x48u8, 0x60u8,
+    2u8, 0u8, 0u8, 0u8
+]
+
+pub const NIL_UUID: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+]
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_all_exports`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor for NDR32 runtime tables.
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments passed from `x86_interp.InterpStop.HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Local `ncalrpc` endpoint peer metadata exposed for sibling `win32_rpcrt4_core`.
+@derive(Eq, Show)
+pub struct BindingPeer {
+    pub address: str
+    pub endpoint: str
+    pub dynamic: bool
+}
+
+/// Active server call frame metadata provided by `Rpcrt4BHost`.
+@derive(Copy, Default, Eq, Show)
+pub struct CurrentCallInfo {
+    pub server: u64 = 0u64
+    pub client: u64 = 0u64
+    pub message: u64 = 0u64
+    pub op: u64 = 0u64
+    pub signal_id: u64 = 0u64
+}
+
+/// Descriptor flags for `binding_create_local` (exposed for `win32_rpcrt4_core`).
+@derive(Copy, Eq, Show)
+pub struct LocalBindingSpec {
+    pub dynamic: bool
+    pub server: bool
+    pub object: [u8; 16]
+}
+
+/// Information passed when pushing a local in-process server call frame.
+@derive(Eq, Show)
+pub struct CallPushInfo {
+    pub association: u64
+    pub if_id: [u8; 20]
+    pub mgr_id: [u8; 16]
+    pub op: u64
+    pub server: u64
+    pub client: u64
+    pub message: u64
+    pub signal_id: u64
+}
+
+/// Decoupled host-integration service bridging OS, heap, VM, registry, COM,
+/// and sibling `win32_rpcrt4_core` (`0x11`) operations. Defaults to
+/// fail-closed `Rpcrt4BHost.Unavailable`.
+pub service Rpcrt4BHost default Rpcrt4BHost.Unavailable {
+    // Memory, heap, callbacks, exceptions, loader
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_executable(addr: u64) -> bool
+    fn valid_callback(addr: u64) -> bool
+    fn has_guest_dispatcher() -> bool
+    fn call_guest8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64
+    fn raise_exception(code: i32, export_name: str)
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn ole_alloc(size: u64) -> u64
+    fn ole_free(ptr: u64)
+    fn crt_alloc(size: u64) -> u64
+    fn crt_free(ptr: u64)
+    fn builtin_thunk(dll: str, name: str) -> Option<u64>
+    fn module_path(hmodule: u64) -> Option<str>
+    fn resolve_user_marshal_builtin(addr: u64) -> Option<(str, str)>
+
+    // OS, process, threads, sync, window, config, UUID
+    fn current_pid() -> u32
+    fn current_thread_id() -> u64
+    fn is_thread_live(tid: u64) -> bool
+    fn computer_name() -> str
+    fn system_message(code: u32) -> Option<str>
+    fn now_filetime() -> u64
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64
+    fn set_event(handle: u64) -> bool
+    fn is_valid_event(handle: u64) -> bool
+    fn close_handle(handle: u64) -> bool
+    fn is_valid_iocp(handle: u64) -> bool
+    fn post_iocp(handle: u64, bytes: u32, key: u64, overlapped: u64) -> bool
+    fn is_valid_window(hwnd: u64) -> bool
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool
+    fn resolve_thread_handle(handle: u64) -> Option<u64>
+    fn queue_user_apc(thread_token: u64, func: u64, a0: u64, a1: u64, a2: u64) -> bool
+    fn uuid_create_sequential(out_va: u64) -> Option<i32>
+
+    // Registry (HKCR for NdrDllRegisterProxy / NdrDllUnregisterProxy)
+    fn reg_open_key(root: u64, path: str, access: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, path: str, access: u32) -> Result<(u64, u32), u32>
+    fn reg_close_key(key: u64)
+    fn reg_query_value(key: u64, name: str, max_bytes: u64) -> Result<Option<(u32, Vec<u8>)>, u32>
+    fn reg_set_value(key: u64, name: str, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value(key: u64, name: str) -> u32
+    fn reg_query_counts(key: u64) -> Result<(u32, u32), u32>
+    fn reg_delete_key(root: u64, path: str) -> u32
+
+    // Sibling win32_rpcrt4_core (0x11) & COM/OLE hooks
+    fn current_call_handle() -> u64
+    fn current_call_info() -> Option<CurrentCallInfo>
+    fn is_binding_borrowed(binding: u64) -> bool
+    fn object_inq_type(object_uuid: [u8; 16]) -> Result<[u8; 16], i32>
+    fn endpoint_resolve(binding: u64, spec: u64) -> i32
+    fn server_available(address: str, endpoint: str) -> bool
+    fn server_enter(address: str, endpoint: str) -> Result<u64, i32>
+    fn server_leave(permit: u64, replied: bool)
+    fn call_push(info: CallPushInfo) -> Result<u64, i32>
+    fn call_pop(frame_id: u64)
+    fn signal_create() -> u64
+    fn signal_status(signal_id: u64) -> i32
+    fn signal_cancel(signal_id: u64, code: i32) -> i32
+    fn context_unregister(has_if: bool, if_id: [u8; 20], has_ty: bool, ty_id: [u8; 16])
+    fn context_association_drop(assoc_id: u64)
+    fn context_size(stub: u64, memory: u64, format: u64) -> i32
+    fn context_client_marshal(stub: u64, value: u64) -> i32
+    fn context_client_unmarshal(stub: u64, current: u64, binding: u64) -> Result<u64, i32>
+    fn context_server_read(stub: u64, format: u64, is_out: bool) -> Result<u64, i32>
+    fn context_server_write(stub: u64, handle: u64, rundown: u64, format: u64) -> i32
+    fn com_call_method(obj: u64, slot: u64, a1: u64, a2: u64) -> Option<Result<u32, i32>>
+    fn com_proxy_channel(iface: u64) -> Result<u64, i32>
+    fn com_proxy_iid(iface: u64) -> Result<u64, i32>
+    fn com_stub_iid(stub: u64) -> Result<u64, i32>
+    fn com_interface_op(op: u32, stub: u64, mem: u64, format: u64, force: bool) -> Result<u64, i32>
+    fn local_server_dispatch(msg_va: u64, is_async: bool) -> i32
+    fn local_serialized_fields(desc: u64, format: u64, stack: u64, has_bound: bool, bound: u64, handle: u64, encode: bool, result_va: u64) -> Result<(u32, Vec<(u64, u8)>), i32>
+    fn local_variadic_limit(slots: u64) -> Result<Option<u64>, i32>
+    fn complete_async_client_reply(reply_id: u64, reply_va: u64) -> i32
+    fn co_get_ps_clsid(iid: [u8; 16]) -> Result<[u8; 16], i32>
+    fn co_get_class_object(clsid: [u8; 16], ctx: u32, riid: [u8; 16]) -> Result<u64, i32>
+    fn call_user_marshal_builtin(dll: str, name: str, flags_va: u64, arg1: u64, arg2: u64) -> Result<u64, i32>
+}
+
+/// Fail-closed default `Rpcrt4BHost`.
+pub layer Rpcrt4BHost.Unavailable: Rpcrt4BHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_executable(_addr: u64) -> bool { false }
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest8(_fp: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 { 0u64 }
+    fn raise_exception(_code: i32, _export_name: str) {}
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn ole_alloc(_size: u64) -> u64 { 0u64 }
+    fn ole_free(_ptr: u64) {}
+    fn crt_alloc(_size: u64) -> u64 { 0u64 }
+    fn crt_free(_ptr: u64) {}
+    fn builtin_thunk(_dll: str, _name: str) -> Option<u64> { .None }
+    fn module_path(_hmodule: u64) -> Option<str> { .None }
+    fn resolve_user_marshal_builtin(_addr: u64) -> Option<(str, str)> { .None }
+    fn current_pid() -> u32 { 0u32 }
+    fn current_thread_id() -> u64 { 0u64 }
+    fn is_thread_live(_tid: u64) -> bool { true }
+    fn computer_name() -> str { "" }
+    fn system_message(_code: u32) -> Option<str> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn set_event(_handle: u64) -> bool { false }
+    fn is_valid_event(_handle: u64) -> bool { false }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn is_valid_iocp(_handle: u64) -> bool { false }
+    fn post_iocp(_handle: u64, _bytes: u32, _key: u64, _overlapped: u64) -> bool { false }
+    fn is_valid_window(_hwnd: u64) -> bool { false }
+    fn post_message(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn resolve_thread_handle(_handle: u64) -> Option<u64> { .None }
+    fn queue_user_apc(_thread_token: u64, _func: u64, _a0: u64, _a1: u64, _a2: u64) -> bool { false }
+    fn uuid_create_sequential(_out_va: u64) -> Option<i32> { .None }
+    fn reg_open_key(_root: u64, _path: str, _access: u32) -> Result<u64, u32> { .Err(2u32) }
+    fn reg_create_key(_root: u64, _path: str, _access: u32) -> Result<(u64, u32), u32> { .Err(5u32) }
+    fn reg_close_key(_key: u64) {}
+    fn reg_query_value(_key: u64, _name: str, _max_bytes: u64) -> Result<Option<(u32, Vec<u8>)>, u32> { .Err(5u32) }
+    fn reg_set_value(_key: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { 5u32 }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { 5u32 }
+    fn reg_query_counts(_key: u64) -> Result<(u32, u32), u32> { .Err(5u32) }
+    fn reg_delete_key(_root: u64, _path: str) -> u32 { 5u32 }
+    fn current_call_handle() -> u64 { 0u64 }
+    fn current_call_info() -> Option<CurrentCallInfo> { .None }
+    fn is_binding_borrowed(_binding: u64) -> bool { false }
+    fn object_inq_type(_object_uuid: [u8; 16]) -> Result<[u8; 16], i32> { .Err(RPC_OBJECT_NOT_FOUND) }
+    fn endpoint_resolve(_binding: u64, _spec: u64) -> i32 { RPC_NOT_REGISTERED }
+    fn server_available(_address: str, _endpoint: str) -> bool { false }
+    fn server_enter(_address: str, _endpoint: str) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
+    fn server_leave(_permit: u64, _replied: bool) {}
+    fn call_push(_info: CallPushInfo) -> Result<u64, i32> { .Err(RPC_SERVER_UNAVAILABLE) }
+    fn call_pop(_frame_id: u64) {}
+    fn signal_create() -> u64 { 0u64 }
+    fn signal_status(_signal_id: u64) -> i32 { RPC_OK }
+    fn signal_cancel(_signal_id: u64, _code: i32) -> i32 { RPC_OK }
+    fn context_unregister(_has_if: bool, _if_id: [u8; 20], _has_ty: bool, _ty_id: [u8; 16]) {}
+    fn context_association_drop(_assoc_id: u64) {}
+    fn context_size(_stub: u64, _memory: u64, _format: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn context_client_marshal(_stub: u64, _value: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn context_client_unmarshal(_stub: u64, _current: u64, _binding: u64) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn context_server_read(_stub: u64, _format: u64, _is_out: bool) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn context_server_write(_stub: u64, _handle: u64, _rundown: u64, _format: u64) -> i32 { RPC_CANNOT_SUPPORT }
+    fn com_call_method(_obj: u64, _slot: u64, _a1: u64, _a2: u64) -> Option<Result<u32, i32>> { .None }
+    fn com_proxy_channel(_iface: u64) -> Result<u64, i32> { .Err(HR_CO_OBJNOTCONNECTED) }
+    fn com_proxy_iid(_iface: u64) -> Result<u64, i32> { .Err(RPC_BAD_STUB_DATA) }
+    fn com_stub_iid(_stub: u64) -> Result<u64, i32> { .Err(RPC_BAD_STUB_DATA) }
+    fn com_interface_op(_op: u32, _stub: u64, _mem: u64, _format: u64, _force: bool) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn local_server_dispatch(_msg_va: u64, _is_async: bool) -> i32 { RPC_CANNOT_SUPPORT }
+    fn local_serialized_fields(_desc: u64, _format: u64, _stack: u64, _has_bound: bool, _bound: u64, _handle: u64, _encode: bool, _result_va: u64) -> Result<(u32, Vec<(u64, u8)>), i32> { .Err(RPC_CANNOT_SUPPORT) }
+    fn local_variadic_limit(_slots: u64) -> Result<Option<u64>, i32> { .Ok(.None) }
+    fn complete_async_client_reply(_reply_id: u64, _reply_va: u64) -> i32 { RPC_INVALID_ASYNC_CALL }
+    fn co_get_ps_clsid(_iid: [u8; 16]) -> Result<[u8; 16], i32> { .Err(HR_REGDB_IIDNOTREG) }
+    fn co_get_class_object(_clsid: [u8; 16], _ctx: u32, _riid: [u8; 16]) -> Result<u64, i32> { .Err(HR_REGDB_CLASSNOTREG) }
+    fn call_user_marshal_builtin(_dll: str, _name: str, _flags_va: u64, _arg1: u64, _arg2: u64) -> Result<u64, i32> { .Err(RPC_CANNOT_SUPPORT) }
+}
+
+// ---------------------------------------------------------------------------
+// Owned per-instance state records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct RpcMutexEntry {
+    owner_tid: u64 = 0u64
+    recursion: u32 = 0u32
+}
+
+priv struct BindingDesc {
+    association: u64
+    object_text: Vec<u8>
+    id: [u8; 16]
+    protocol: Vec<u8>
+    address: Vec<u8>
+    endpoint: Vec<u8>
+    options: Vec<u8>
+    com_timeout: u32
+    server: bool
+    dynamic: bool
+    blocking_fn: u64
+    auth_opaque: u64
+    entry: Option<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MgrKey {
+    if_id: [u8; 20]
+    mgr_id: [u8; 16]
+}
+
+priv struct MgrEntries {
+    base: u64
+    is_heap: bool
+    methods: Vec<u64>
+    is_dispatch: bool
+}
+
+priv struct MgrRegistration {
+    spec: u64
+    dispatch: MgrEntries
+    epv: MgrEntries
+}
+
+@derive(Copy, Eq, Show)
+priv struct MsgStorage {
+    owner: u64
+    data_va: u64
+    cap_bytes: u64
+    length: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChannelBuf {
+    start: u64
+    end: u64
+    reported_len: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChannelClient {
+    msg: u64
+    channel: u64
+    buffer: Option<ChannelBuf>
+    replied: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct CorrBound {
+    kind: u8 // 0=Fixed, 1=Terminator, 2=Correlation
+    fixed: u64
+    ty: u8
+    op: u8
+    offset: i16
+}
+
+@derive(Copy, Eq, Show)
+priv struct CorrDeferred {
+    bound: CorrBound
+    count: u64
+    variance: bool
+}
+
+priv struct CorrBatch {
+    stack: u64
+    cache: u64
+    checks: Vec<CorrDeferred>
+}
+
+@derive(Copy, Eq, Show)
+priv struct FullPtrEntry {
+    va: u64
+    pointer: u64
+    id: u32
+    state: u8
+}
+
+priv struct FullPtrTable {
+    header_va: u64
+    pointers_va: u64
+    states_va: u64
+    buckets_va: u64
+    pointers: Vec<u64>
+    states: Vec<u8>
+    bucket_heads: Vec<u64>
+    entries: Vec<FullPtrEntry>
+    lookup: Map<u64, u64>
+    next_id: u32
+    side: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct SsStubScope {
+    message: u64
+    alloc_cb: u64
+    free_cb: u64
+    list: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SsClientPair {
+    kind: u8 // 0=Crt, 1=Managed, 2=Supplied
+    alloc_cb: u64
+    free_cb: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SsBlock {
+    va: u64
+    live: bool
+    size: u64
+}
+
+priv struct SsEnv {
+    handle: u64
+    owner_tid: u64
+    stub: Option<SsStubScope>
+    previous: u64
+    client: SsClientPair
+    managed: bool
+    blocks: Map<u64, SsBlock>
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsyncNotify {
+    kind: u8 // 0=None, 1=Event, 2=Apc, 3=Io, 4=Window, 5=Callback
+    target: u64
+    a1: u64
+    a2: u64
+    a3: u64
+}
+
+@derive(Eq, Show)
+priv struct AsyncPending {
+    token: u64
+    role_kind: u8 // 0=Raw, 1=Client, 2=Server
+    raw_msg: u64
+    client_reply_id: u64
+    has_client_reply: bool
+    server_width: u64
+    server_value: u64
+    signal_id: u64
+    notify: AsyncNotify
+    status: Option<i32>
+}
+
+priv struct TransportRoute {
+    binding: u64
+    peer: BindingPeer
+    if_id: [u8; 20]
+    object: [u8; 16]
+}
+
+priv struct TransportConn {
+    route: TransportRoute
+    token: u64
+    busy: bool
+    allocated: bool
+    has_reply: bool
+    reply_status: i32
+    reply_bytes: Vec<u8>
+    signal_id: u64
+    async_state: u64
+}
+
+@derive(Eq, Show)
+priv struct MesMsg {
+    operation: i32
+    user: u64
+    version: u8
+    style: u8
+    alloc: u64
+    write: u64
+    read: u64
+    buffer: u64
+    size: u32
+    dynamic: u64
+    encoded: u64
+    iface: [u8; 20]
+    proc_number: u32
+    alien_data_rep: u32
+    byte_count: u32
+}
+
+@derive(Eq, Show)
+priv struct MesStream {
+    msg: MesMsg
+    release: u64
+    procedure: u8 // 0=None, 1=Pending, 2=Complete
+    input: u8 // 0=Ready, 1=Requested, 2=Failed
+}
+
+@derive(Eq, Show)
+priv struct MesHandle {
+    public_va: u64
+    stream: MesStream
+    busy: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct Ndr132Param {
+    type_format: u64
+    is_basetype: bool
+    basetype_code: u8
+    is_out: bool
+    is_return: bool
+    is_by_value: bool
+    needs_out_init: bool
+    arg_ptr: u64
+    arg_slot: u64
+    param_index: i32
+    context_handle: u64
+}
+
+priv struct Ndr132Queue {
+    token: u64
+    rpc_msg: u64
+    channel: u64
+    params: Vec<Ndr132Param>
+}
+
+/// Owned per-process state for `win32_rpcrt4_b`. Zero new TLS or global slots.
+/// Call `.destroy()` to release all guest allocations idempotently.
+pub struct Rpcrt4BState {
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv data_page_va: u64
+    priv base_type_fmt_va: u64
+    priv last_exc: Option<i32>
+    // UUID v1 sequential state
+    priv uuid_tail_init: bool
+    priv uuid_tail: [u8; 8]
+    priv uuid_last_ts: u64
+    // Mutex state
+    priv mutex_serial: u32
+    priv global_mutex: RpcMutexEntry
+    priv mutexes: Map<u64, RpcMutexEntry>
+    // Binding descriptors & association refcounts
+    priv binding_last: u64
+    priv assoc_last: u64
+    priv assoc_refs: Map<u64, u64>
+    priv bindings: Map<u64, BindingDesc>
+    // Interface managers
+    priv managers: Map<MgrKey, MgrRegistration>
+    // NDR message buffers
+    priv ndr_msgs: Map<u64, MsgStorage>
+    // NDR channel client leases
+    priv channel_clients: Map<u64, Option<ChannelClient>>
+    // NDR correlation pending checks
+    priv corr_pending: Map<u64, CorrBatch>
+    // NDR full pointer translation tables
+    priv full_ptrs: Map<u64, FullPtrTable>
+    // RpcSm / RpcSs environments
+    priv ss_serial: u32
+    priv ss_selected: Map<u64, u64> // tid -> env handle
+    priv ss_envs: Map<u64, SsEnv> // env handle -> env
+    // Async call state & local signal status fallback
+    priv async_serial: u32
+    priv async_calls: Map<u64, AsyncPending>
+    // Transport connections
+    priv conn_serial: u32
+    priv connections: Map<u64, TransportConn>
+    // MES handles
+    priv mes_handles: Map<u64, MesHandle>
+    // NDR132 server queues
+    priv queue_serial: u32
+    priv server_queues: Map<u64, Ndr132Queue>
+    // RPC58 CTypeGen cookies & transferred format buffers & thread events
+    priv typegen_cookies: Map<u64, Vec<u8>>
+    priv typegen_formats: Set<u64>
+    priv thread_events: Map<u64, u64>
+}
+
+/// Construct a fresh, lazily allocated `Rpcrt4BState` (zero pages mapped).
+pub fn Rpcrt4BState.new() -> Rpcrt4BState {
+    Rpcrt4BState {
+        destroyed: false
+        heap: .None
+        data_page_va: 0u64
+        base_type_fmt_va: 0u64
+        last_exc: .None
+        uuid_tail_init: false
+        uuid_tail: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        uuid_last_ts: 0u64
+        mutex_serial: 0u32
+        global_mutex: RpcMutexEntry {}
+        mutexes: Map.new()
+        binding_last: 0u64
+        assoc_last: 0u64
+        assoc_refs: Map.new()
+        bindings: Map.new()
+        managers: Map.new()
+        ndr_msgs: Map.new()
+        channel_clients: Map.new()
+        corr_pending: Map.new()
+        full_ptrs: Map.new()
+        ss_serial: 0u32
+        ss_selected: Map.new()
+        ss_envs: Map.new()
+        async_serial: 0u32
+        async_calls: Map.new()
+        conn_serial: 0u32
+        connections: Map.new()
+        mes_handles: Map.new()
+        queue_serial: 0u32
+        server_queues: Map.new()
+        typegen_cookies: Map.new()
+        typegen_formats: Set.new()
+        thread_events: Map.new()
+    }
+}
+
+/// Return `true` after `Rpcrt4BState.destroy()` has run.
+pub fn Rpcrt4BState.is_destroyed(st: Rpcrt4BState) -> bool {
+    st.destroyed
+}
+
+/// Return the most recently raised NDR/RPC exception code, if any.
+pub fn Rpcrt4BState.last_exception(st: Rpcrt4BState) -> Option<i32> {
+    st.last_exc
+}
+
+/// Clear the recorded last NDR/RPC exception code.
+pub fn Rpcrt4BState.clear_last_exception(mut st: Rpcrt4BState) {
+    st.last_exc = .None
+}
+
+/// Release all guest allocations and internal tables owned by `st`. Idempotent.
+pub fn Rpcrt4BState.destroy(mut st: Rpcrt4BState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    if st.data_page_va != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(st.data_page_va, DATA_PAGE_BYTES)
+        st.data_page_va = 0u64
+    }
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.base_type_fmt_va = 0u64
+    st.last_exc = .None
+    st.mutexes = Map.new()
+    st.assoc_refs = Map.new()
+    st.bindings = Map.new()
+    st.managers = Map.new()
+    st.ndr_msgs = Map.new()
+    st.channel_clients = Map.new()
+    st.corr_pending = Map.new()
+    st.full_ptrs = Map.new()
+    st.ss_selected = Map.new()
+    st.ss_envs = Map.new()
+    st.async_calls = Map.new()
+    st.connections = Map.new()
+    st.mes_handles = Map.new()
+    st.server_queues = Map.new()
+    st.typegen_cookies = Map.new()
+    st.typegen_formats = Set.new()
+    st.thread_events = Map.new()
+}
+
+// ---------------------------------------------------------------------------
+// Internal numeric, alignment, range, and unaligned guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+priv fn checked_add_signed64(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0 {
+        checked_add64(base, delta.cast_unsigned())
+    } else {
+        let mag = wrap_neg_i64(delta).cast_unsigned()
+        checked_sub64(base, mag)
+    }
+}
+
+priv fn checked_align64(v: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return .None }
+    let rem = v % align
+    if rem == 0u64 { .Some(v) } else { checked_add64(v, align - rem) }
+}
+
+priv fn checked_align32(v: u32, align: u32) -> Option<u32> {
+    if align == 0u32 { return .None }
+    let rem = v % align
+    if rem == 0u32 { .Some(v) } else { checked_add32(v, align - rem) }
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+@overflow(wrap)
+priv fn wrap_neg_i64(v: i64) -> i64 { 0 - v }
+
+@overflow(wrap)
+priv fn wrap_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_i16(a: i16, b: i16) -> i16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn u8_to_i8(v: u8) -> i8 {
+    if v >= 128u8 { (v.to_i32() - 256i32).to_i8() } else { v.to_i8() }
+}
+
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+priv fn low_i16(v: u64) -> i16 { u16_to_i16(low_u16(v)) }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn swap16(v: u16) -> u16 {
+    ((v & 0x00FFu16) << 8u16) | ((v >> 8u16) & 0x00FFu16)
+}
+
+priv fn swap32(v: u32) -> u32 {
+    ((v & 0x0000_00FFu32) << 24u32)
+        | ((v & 0x0000_FF00u32) << 8u32)
+        | ((v >> 8u32) & 0x0000_FF00u32)
+        | ((v >> 24u32) & 0x0000_00FFu32)
+}
+
+priv fn swap64(v: u64) -> u64 {
+    let lo = swap32(low_u32(v)).to_u64()
+    let hi = swap32(low_u32(v >> 32u64)).to_u64()
+    (lo << 32u64) | hi
+}
+
+priv fn abs_diff64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn ranges_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    a < sat_add64(b, blen) && b < sat_add64(a, alen)
+}
+
+priv fn span_plausible(addr: u64, len: u64) -> bool {
+    if addr < GUEST_ADDR_MIN || addr >= GUEST_ADDR_MAX { return false }
+    if len == 0u64 { return true }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    end <= GUEST_ADDR_MAX
+}
+
+priv fn cur_tid() -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let t = Rpcrt4BHost.current_thread_id()
+    if t != 0u64 { t } else { port_guest_mem.thr_self_id() }
+}
+
+priv fn raise_ndr(mut st: Rpcrt4BState, name: str, code: i32) needs { Rpcrt4BHost } {
+    st.last_exc = .Some(code)
+    Rpcrt4BHost.raise_exception(code, name)
+}
+
+priv fn rpc_checked_unit(mut st: Rpcrt4BState, name: str, res: Result<(), i32>) -> u64 needs { Rpcrt4BHost } {
+    if res is .Err(code) {
+        raise_ndr(mut st, name, code)
+    }
+    0u64
+}
+
+priv fn rpc_checked_u64(mut st: Rpcrt4BState, name: str, res: Result<u64, i32>) -> u64 needs { Rpcrt4BHost } {
+    match res {
+        .Ok(v) => v
+        .Err(code) => {
+            raise_ndr(mut st, name, code)
+            0u64
+        }
+    }
+}
+
+priv fn rpc_checked_u32(mut st: Rpcrt4BState, name: str, res: Result<u32, i32>) -> u64 needs { Rpcrt4BHost } {
+    match res {
+        .Ok(v) => v.to_u64()
+        .Err(code) => {
+            raise_ndr(mut st, name, code)
+            0u64
+        }
+    }
+}
+
+priv fn rpc_checked_i32(mut st: Rpcrt4BState, name: str, res: Result<i32, i32>) -> u64 needs { Rpcrt4BHost } {
+    match res {
+        .Ok(v) => i32_to_rax(v)
+        .Err(code) => {
+            raise_ndr(mut st, name, code)
+            0u64
+        }
+    }
+}
+
+priv fn rpc_status_res(res: Result<(), i32>) -> i32 {
+    match res {
+        .Ok(()) => RPC_OK
+        .Err(code) => code
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal owned guest heap & memory validation
+// ---------------------------------------------------------------------------
+
+priv fn scratch_alloc(mut st: Rpcrt4BState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let heap = match std.mem.take(mut st.heap) {
+        .Some(h) => move h
+        .None => match (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) {
+            .Ok(h) => move h
+            .Err(_) => return 0u64
+        }
+    }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let ptr = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)).ok() ?? 0u64
+    st.heap = .Some(move heap)
+    ptr
+}
+
+priv fn scratch_free(mut st: Rpcrt4BState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    if std.mem.take(mut st.heap) is .Some(heap) {
+        let _ = (try heap.free(ptr)).is_ok()
+        st.heap = .Some(move heap)
+    }
+}
+
+priv fn local_heap_size(st: Rpcrt4BState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return .None }
+    let .Some(h) = st.heap else { return .None }
+    (try h.size(ptr)).ok()
+}
+
+priv fn known_heap_size(st: Rpcrt4BState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ptr == 0u64 { return .None }
+    if Rpcrt4BHost.heap_size(ptr) is .Some(sz) {
+        return .Some(sz)
+    }
+    local_heap_size(st, ptr)
+}
+
+priv fn mem_page_accessible(addr: u64, len: u64, write: bool) -> bool needs { Rpcrt4BHost } {
+    if addr == 0u64 || !span_plausible(addr, len) { return false }
+    if Rpcrt4BHost.check_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn accessible(st: Rpcrt4BState, addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !mem_page_accessible(addr, len, write) { return false }
+    if known_heap_size(st, addr) is .Some(sz) {
+        if sz < len { return false }
+    }
+    true
+}
+
+priv fn is_exec_range(base: u64, len: u64) -> bool needs { Rpcrt4BHost } {
+    if len == 0u64 { return false }
+    let last = sat_add64(base, len - 1u64)
+    Rpcrt4BHost.is_executable(base) || Rpcrt4BHost.is_executable(last)
+}
+
+priv fn check_outputs(st: Rpcrt4BState, slots: [(u64, u64)]) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    for i in 0u64..slots.len() {
+        let (base, bytes) = slots[i]
+        if base == 0u64 { continue }
+        if !accessible(st, base, bytes, true) { return false }
+        for j in 0u64..i {
+            let (other, len) = slots[j]
+            if other != 0u64 && ranges_overlap(base, bytes, other, len) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn raw_rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+
+priv fn raw_rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+
+priv fn raw_rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+
+priv fn raw_rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+priv fn raw_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+
+priv fn raw_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+
+priv fn raw_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+
+priv fn raw_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+priv fn raw_rd_uuid(addr: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+    let out = NIL_UUID
+    for i in 0u64..16u64 {
+        out[i] = raw_rd_u8(addr + i)
+    }
+    out
+}
+
+priv fn raw_wr_uuid(addr: u64, id: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..16u64 {
+        raw_wr_u8(addr + i, id[i])
+    }
+}
+
+priv fn raw_rd_syntax(addr: u64) -> [u8; 20] needs { port_guest_mem.GuestMemSys } {
+    let out = NDR32_SYNTAX
+    for i in 0u64..20u64 {
+        out[i] = raw_rd_u8(addr + i)
+    }
+    out
+}
+
+priv fn raw_wr_syntax(addr: u64, id: [u8; 20]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..20u64 {
+        raw_wr_u8(addr + i, id[i])
+    }
+}
+
+priv fn raw_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return [] }
+    let buf = Vec.zeroed_u8(len)
+    let _ = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_ok()
+    buf
+}
+
+priv fn raw_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return }
+    let _ = (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn raw_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return }
+    let _ = (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+priv fn raw_fill(addr: u64, byte: u8, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return }
+    let _ = (try port_guest_mem.fill(addr, byte, len)).is_ok()
+}
+
+priv fn raw_move(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return }
+    let _ = (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+}
+
+priv fn win64_arg(st: Rpcrt4BState, a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(off) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, slot_off) else { return 0u64 }
+            let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
+            if !accessible(st, addr, 8u64, false) { return 0u64 }
+            raw_rd_u64(addr)
+        }
+    }
+}
+
+priv fn current_or_explicit(binding: u64) -> u64 needs { Rpcrt4BHost } {
+    if binding == 0u64 { Rpcrt4BHost.current_call_handle() } else { binding }
+}
+
+priv fn put_rpc_bytes(st: Rpcrt4BState, out_slot: u64, units: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_slot, 8u64, true) { return RPC_INVALID_ARG }
+    let .Some(bytes) = checked_add64(units.len(), 1u64) else {
+        raw_wr_u64(out_slot, 0u64)
+        return RPC_OUT_OF_MEMORY
+    }
+    let dst = Rpcrt4BHost.heap_alloc(bytes, true)
+    raw_wr_u64(out_slot, dst)
+    if dst == 0u64 { return RPC_OUT_OF_MEMORY }
+    raw_write_bytes(dst, units)
+    raw_wr_u8(dst + units.len(), 0u8)
+    RPC_OK
+}
+
+priv fn put_rpc_wide(st: Rpcrt4BState, out_slot: u64, units: [u16]) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_slot, 8u64, true) { return RPC_INVALID_ARG }
+    let .Some(raw_len) = checked_mul64(units.len(), 2u64) else {
+        raw_wr_u64(out_slot, 0u64)
+        return RPC_OUT_OF_MEMORY
+    }
+    let .Some(bytes) = checked_add64(raw_len, 2u64) else {
+        raw_wr_u64(out_slot, 0u64)
+        return RPC_OUT_OF_MEMORY
+    }
+    let dst = Rpcrt4BHost.heap_alloc(bytes, true)
+    raw_wr_u64(out_slot, dst)
+    if dst == 0u64 { return RPC_OUT_OF_MEMORY }
+    let enc = std.bytes.Bytes.with_capacity(bytes)
+    for i in 0u64..units.len() {
+        enc.push_u16_le(units[i])
+    }
+    enc.push_u16_le(0u16)
+    raw_write_bytes(dst, enc.view_of())
+    RPC_OK
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_bytes_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return .None }
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn u16_slice_to_str(units: [u16]) -> Result<str, i32> {
+    let buf = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        buf.push_u16_le(units[i])
+    }
+    match (try win32_rt_base.utf16le_to_utf8(buf.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(RPC_INVALID_ARG)
+    }
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    let v = n & 0x0Fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn hex_nibble_upper(n: u8) -> u8 {
+    let v = n & 0x0Fu8
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8, upper: bool) {
+    if upper {
+        out.push_byte(hex_nibble_upper(b >> 4u8))
+        out.push_byte(hex_nibble_upper(b))
+    } else {
+        out.push_byte(hex_nibble_lower(b >> 4u8))
+        out.push_byte(hex_nibble_lower(b))
+    }
+}
+
+priv fn format_uuid_bare(id: [u8; 16], upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    push_hex_byte(mut out, id[3], upper)
+    push_hex_byte(mut out, id[2], upper)
+    push_hex_byte(mut out, id[1], upper)
+    push_hex_byte(mut out, id[0], upper)
+    out.push_byte(45u8)
+    push_hex_byte(mut out, id[5], upper)
+    push_hex_byte(mut out, id[4], upper)
+    out.push_byte(45u8)
+    push_hex_byte(mut out, id[7], upper)
+    push_hex_byte(mut out, id[6], upper)
+    out.push_byte(45u8)
+    push_hex_byte(mut out, id[8], upper)
+    push_hex_byte(mut out, id[9], upper)
+    out.push_byte(45u8)
+    for i in 10u64..16u64 {
+        push_hex_byte(mut out, id[i], upper)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_uuid_braced(id: [u8; 16]) -> str {
+    let inner = format_uuid_bare(id, true)
+    "{${inner}}"
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn parse_hex_byte(s: [u8], at: u64) -> Option<u8> {
+    let hi = parse_hex_digit(s[at])?
+    let lo = parse_hex_digit(s[at + 1u64])?
+    .Some((hi << 4u8) | lo)
+}
+
+priv fn uuid_parse_ascii(s: [u8]) -> Result<[u8; 16], i32> {
+    if s.len() != 36u64 { return .Err(RPC_INVALID_STRING_UUID) }
+    if s[8] != 45u8 || s[13] != 45u8 || s[18] != 45u8 || s[23] != 45u8 {
+        return .Err(RPC_INVALID_STRING_UUID)
+    }
+    let out = NIL_UUID
+    let pos: [u64; 16] = [6u64, 4u64, 2u64, 0u64, 11u64, 9u64, 16u64, 14u64, 19u64, 21u64, 24u64, 26u64, 28u64, 30u64, 32u64, 34u64]
+    for i in 0u64..16u64 {
+        let .Some(b) = parse_hex_byte(s, pos[i]) else { return .Err(RPC_INVALID_STRING_UUID) }
+        out[i] = b
+    }
+    .Ok(out)
+}
+
+priv fn hresult_from_win32_code(err: u32) -> i32 {
+    if err == 0u32 { return 0 }
+    (0x8007_0000u32 | (err & 0xFFFFu32)).cast_signed()
+}
+
+priv fn is_self_export(va: u64, name: str) -> bool needs { Rpcrt4BHost } {
+    if va == 0u64 { return false }
+    if Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, name) is .Some(t) {
+        if t == va { return true }
+    }
+    if export_id_by_name(name) is .Some(id) {
+        if DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE == va { return true }
+    }
+    false
+}
+
+priv fn ndr_type_flags(fc: u8) -> u32 {
+    if fc >= 0x01u8 && fc <= 0x10u8 { return 0x0001u32 }
+    if fc >= 0x11u8 && fc <= 0x14u8 { return 0x0202u32 }
+    if fc >= 0x15u8 && fc <= 0x1Au8 { return 0x0084u32 }
+    if fc >= 0x1Bu8 && fc <= 0x21u8 { return 0x0008u32 }
+    if fc >= 0x22u8 && fc <= 0x29u8 { return 0x0010u32 }
+    match fc {
+        0x2Au8 | 0x2Bu8 => 0x00A0u32
+        0x2Du8 | 0x2Eu8 | 0xB2u8 | 0xB3u8 | 0xB4u8 => 0x00C0u32
+        0x2Fu8 => 0x0002u32
+        0x30u8 | 0x31u8 | 0x32u8 => 0x0100u32
+        0xB1u8 => 0x0084u32
+        0xB8u8 | 0xB9u8 => 0x0001u32
+        _ => 0u32
+    }
+}
+
+priv fn com_call(st: Rpcrt4BState, obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if Rpcrt4BHost.com_call_method(obj, slot, a1, a2) is .Some(res) {
+        return res
+    }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(RPC_BAD_STUB_DATA) }
+    let table = ndr_rd_u64(st, obj, 0u64)?
+    let target = ndr_rd_u64(st, table, off)?
+    if !Rpcrt4BHost.valid_callback(target) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(low_u32(Rpcrt4BHost.call_guest8(target, obj, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)))
+}

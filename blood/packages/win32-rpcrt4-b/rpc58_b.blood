@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/rpc58.rs (lines 1021-1477).
+// `NdrpGetProcFormatString`, `NdrpCreateProxy`, `NdrpCreateStub`,
+// `I_RpcParseSecurity`, `I_RpcTransConnection{Allocate,Free,Realloc}Packet`,
+// and `I_RpcTransGetThreadEvent`. Signatures follow Wine 12.0-rc2
+// include/{rpcndr.h,rpcdce.h,rpcproxy.h} (Copyright 2000 Francois Gouget).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NdrpGetProcFormatString`, `NdrpCreateProxy`, `NdrpCreateStub`,
+/// `I_RpcParseSecurity`, and transport connection packet/event helpers.
+namespace win32_rpcrt4_b
+
+priv const R58_MAX_PACKET_BYTES: u64 = 67108864u64 // 64 MiB
+priv const R58_MAX_PROC_PARAMS: u64 = 64u64
+
+priv fn r58_base_fc_for_vt(base_vt: u16) -> Option<(u8, u32)> {
+    match base_vt {
+        16u16 | 17u16 => .Some((0x03u8, 1u32))
+        2u16 | 18u16 | 11u16 => .Some((0x06u8, 2u32))
+        3u16 | 19u16 | 10u16 | 22u16 | 23u16 | 25u16 => .Some((0x08u8, 4u32))
+        4u16 => .Some((0x0Au8, 4u32))
+        20u16 | 21u16 | 6u16 => .Some((0x0Bu8, 8u32))
+        5u16 | 7u16 => .Some((0x0Cu8, 8u32))
+        _ => .None
+    }
+}
+
+priv fn r58_append_type(mut buf: Vec<u8>, extra: [u8]) -> Result<u16, i32> {
+    let off = buf.len()
+    if off + extra.len() > 65535u64 {
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    for i in 0u64..extra.len() {
+        buf.push(extra[i])
+    }
+    .Ok(off.to_u16())
+}
+
+priv fn r58_emit_complex_off(mut cookie: Vec<u8>, r: R58Resolved) -> Result<(u16, bool), i32> {
+    let byref = (r.vt & VT_BYREF) != 0u16
+    let is_arr = (r.vt & VT_ARRAY) != 0u16
+    let base_vt = r.vt & (0xFFFFu16 ^ (VT_BYREF | VT_ARRAY))
+    let target_off = if is_arr {
+        0x1Eu16
+    } else if base_vt == VT_BSTR {
+        0x0Au16
+    } else if base_vt == VT_VARIANT {
+        0x14u16
+    } else if base_vt == VT_LPSTR {
+        0x02u16
+    } else if base_vt == VT_LPWSTR {
+        0x06u16
+    } else if base_vt == VT_DECIMAL {
+        0x28u16
+    } else if base_vt == VT_FILETIME {
+        0x32u16
+    } else if base_vt == VT_UNKNOWN {
+        0x3Au16
+    } else if base_vt == VT_DISPATCH {
+        0x4Cu16
+    } else if base_vt == VT_INTERFACE {
+        let iid = if r.has_iid { r.iid } else { R58_IID_IUNKNOWN }
+        if iid == R58_IID_IUNKNOWN {
+            0x3Au16
+        } else if iid == R58_IID_IDISPATCH {
+            0x4Cu16
+        } else {
+            let desc: [u8; 18] = [
+                0x2Fu8, 0x5Au8,
+                iid[0], iid[1], iid[2], iid[3], iid[4], iid[5], iid[6], iid[7],
+                iid[8], iid[9], iid[10], iid[11], iid[12], iid[13], iid[14], iid[15]
+            ]
+            r58_append_type(mut cookie, desc)?
+        }
+    } else {
+        return .Err(win32_abi_core.E_NOTIMPL)
+    }
+    if !byref {
+        return .Ok((target_off, false))
+    }
+    let cur_off = cookie.len().cast_signed()
+    let rel_pos = cur_off + 2
+    let delta = target_off.to_u64().cast_signed() - rel_pos
+    if delta < -32768 || delta > 32767 {
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    let rel = low_u16(delta.cast_unsigned())
+    let pflags = if base_vt == VT_UNKNOWN || base_vt == VT_DISPATCH || base_vt == VT_INTERFACE {
+        0x10u8
+    } else {
+        0u8
+    }
+    let pdesc: [u8; 4] = [0x11u8, pflags, (rel & 0xFFu16).to_u8(), ((rel >> 8u16) & 0xFFu16).to_u8()]
+    let poff = r58_append_type(mut cookie, pdesc)?
+    .Ok((poff, true))
+}
+
+priv fn op_ndrp_get_proc_format_string(
+    mut st: Rpcrt4BState,
+    cookie: u64,
+    ti: u64,
+    func_desc: u64,
+    i_method: u16,
+    p_format: u64,
+    pcb_format: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if cookie == 0u64 { return win32_abi_core.E_INVALIDARG }
+    if func_desc == 0u64 || p_format == 0u64 || pcb_format == 0u64 { return win32_abi_core.E_POINTER }
+    if !accessible(st, func_desc, 88u64, false) || !accessible(st, pcb_format, 2u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    if !st.typegen_cookies.contains(cookie) || !accessible(st, cookie, 16u64, true) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let c_raw = u16_to_i16(raw_rd_u16(func_desc + 0x24u64))
+    if c_raw < 0 || c_raw.to_i64().cast_unsigned() > R58_MAX_PROC_PARAMS {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let c_params = c_raw.to_i64().cast_unsigned()
+    let params_ptr = raw_rd_u64(func_desc + 0x10u64)
+    if c_params > 0u64 && (params_ptr == 0u64 || !accessible(st, params_ptr, c_params * 32u64, false)) {
+        return win32_abi_core.E_POINTER
+    }
+    let total_bytes = 26u64 + (c_params + 1u64) * 6u64
+    if !accessible(st, p_format, total_bytes, true) { return win32_abi_core.E_POINTER }
+    if ranges_overlap(p_format, total_bytes, pcb_format, 2u64) { return win32_abi_core.E_INVALIDARG }
+    let params: Vec<(R58Resolved, u16)> = Vec.with_capacity(c_params)
+    for idx in 0u64..c_params {
+        let elem = params_ptr + idx * 32u64
+        if !accessible(st, elem, 32u64, false) { return win32_abi_core.E_POINTER }
+        let raw_flags = raw_rd_u16(elem + 0x18u64)
+        let resolved = match r58_resolve_typedesc(mut st, ti, elem, 0u64) {
+            .Ok(r) => r
+            .Err(hr) => return hr
+        }
+        let dir = raw_flags
+        if (dir & 0x08u16) != 0u16 { dir = dir | 0x02u16 }
+        if (dir & 0x03u16) == 0u16 {
+            dir = dir | (if (resolved.vt & (VT_BYREF | VT_ARRAY)) != 0u16 { 0x03u16 } else { 0x01u16 })
+        }
+        params.push((resolved, dir))
+    }
+    let cli_sz = 0u32
+    let srv_sz = 8u32
+    let cli_ms = false
+    let srv_ms = false
+    let cli_corr = false
+    let srv_corr = false
+    let fmask = 0u16
+    for idx in 0u64..c_params {
+        let (resolved, dir) = params[idx]
+        let is_in = (dir & 1u16) != 0u16
+        let is_out = (dir & 2u16) != 0u16
+        let byref = (resolved.vt & VT_BYREF) != 0u16
+        let base_vt = resolved.vt & (0xFFFFu16 ^ VT_BYREF)
+        if !byref && idx < 3u64 {
+            let sh = ((idx + 1u64) * 2u64).to_u16()
+            if base_vt == VT_R4 { fmask = fmask | (1u16 << sh) }
+            else if base_vt == VT_R8 || base_vt == VT_DATE { fmask = fmask | (2u16 << sh) }
+        }
+        match r58_base_fc_for_vt(base_vt) {
+            .Some((_, wsz)) => {
+                let al = if wsz < 8u32 { wsz } else { 8u32 }
+                if is_in {
+                    cli_sz = ((cli_sz + al - 1u32) & (0xFFFF_FFFFu32 ^ (al - 1u32))) + wsz
+                }
+                if is_out {
+                    srv_sz = ((srv_sz + al - 1u32) & (0xFFFF_FFFFu32 ^ (al - 1u32))) + wsz
+                }
+            }
+            .None => {
+                if is_in {
+                    cli_ms = true
+                    cli_corr = true
+                }
+                if is_out {
+                    srv_ms = true
+                    srv_corr = true
+                }
+            }
+        }
+    }
+    if cli_sz > 65535u32 || srv_sz > 65535u32 { return win32_abi_core.E_FAIL }
+    let stack_sz = ((c_params + 2u64) * 8u64).to_u16()
+    let oi2_flags = 0x44u8
+    if srv_ms { oi2_flags = oi2_flags | 0x01u8 }
+    if cli_ms { oi2_flags = oi2_flags | 0x02u8 }
+    let ext_flags = 0u8
+    if cli_corr || srv_corr { ext_flags = ext_flags | 0x01u8 }
+    if srv_corr { ext_flags = ext_flags | 0x02u8 }
+    if cli_corr { ext_flags = ext_flags | 0x04u8 }
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_byte(0x33u8)
+    out.push_byte(0x6Cu8)
+    out.push_u32_le(0u32)
+    out.push_u16_le(i_method)
+    out.push_u16_le(stack_sz)
+    out.push_u16_le(cli_sz.to_u16())
+    out.push_u16_le(srv_sz.to_u16())
+    out.push_byte(oi2_flags)
+    out.push_byte((c_params + 1u64).to_u8())
+    out.push_byte(0x0Au8)
+    out.push_byte(ext_flags)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(fmask)
+    if !accessible(st, p_format, total_bytes, true) || !accessible(st, pcb_format, 2u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(cur_bytes) = st.typegen_cookies.remove(cookie) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let next: Vec<u8> = Vec.with_capacity(cur_bytes.len() + c_params * 24u64)
+    for i in 0u64..cur_bytes.len() {
+        next.push(cur_bytes[i])
+    }
+    let stack_off = 8u16
+    for idx in 0u64..c_params {
+        let (resolved, dir) = params[idx]
+        let is_in = (dir & 1u16) != 0u16
+        let is_out = (dir & 2u16) != 0u16
+        let byref = (resolved.vt & VT_BYREF) != 0u16
+        let base_vt = resolved.vt & (0xFFFFu16 ^ VT_BYREF)
+        match r58_base_fc_for_vt(base_vt) {
+            .Some((fc, _)) => {
+                let attr = 0x0040u16
+                if is_in { attr = attr | 0x0008u16 }
+                if is_out { attr = attr | 0x0010u16 }
+                if byref {
+                    attr = attr | 0x0100u16
+                    if !is_in { attr = attr | 0x2000u16 }
+                }
+                out.push_u16_le(attr)
+                out.push_u16_le(stack_off)
+                out.push_byte(fc)
+                out.push_byte(0u8)
+            }
+            .None => {
+                let (toff, is_pw) = match r58_emit_complex_off(mut next, resolved) {
+                    .Ok(v) => v
+                    .Err(hr) => {
+                        st.typegen_cookies.insert(cookie, move cur_bytes)
+                        return hr
+                    }
+                }
+                let attr = 0x0003u16
+                if is_in { attr = attr | 0x0008u16 }
+                if is_out { attr = attr | 0x0010u16 }
+                if !is_pw && (base_vt == VT_BSTR || base_vt == VT_VARIANT || base_vt == VT_DECIMAL || base_vt == VT_FILETIME) {
+                    attr = attr | 0x0080u16
+                }
+                if is_pw && !is_in { attr = attr | 0x2000u16 }
+                out.push_u16_le(attr)
+                out.push_u16_le(stack_off)
+                out.push_u16_le(toff)
+            }
+        }
+        stack_off = wrap_add_u16(stack_off, 8u16)
+    }
+    out.push_u16_le(0x0070u16)
+    out.push_u16_le(stack_off)
+    out.push_byte(0x08u8)
+    out.push_byte(0u8)
+    st.typegen_cookies.insert(cookie, move next)
+    raw_write_bytes(p_format, out.view_of())
+    raw_wr_u16(pcb_format, out.len().to_u16())
+    0
+}
+
+// ---------------------------------------------------------------------------
+// NdrpCreateProxy / NdrpCreateStub
+// ---------------------------------------------------------------------------
+
+priv fn r58_resolve_factory(st: Rpcrt4BState, riid: u64) -> Result<(u64, [u8; 16]), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if riid == 0u64 || !accessible(st, riid, 16u64, false) {
+        return .Err(win32_abi_core.E_POINTER)
+    }
+    let iid = raw_rd_uuid(riid)
+    let clsid = Rpcrt4BHost.co_get_ps_clsid(iid)?
+    let factory = Rpcrt4BHost.co_get_class_object(clsid, 1u32, R58_IID_IPS_FACTORY)?
+    if factory == 0u64 {
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    .Ok((factory, iid))
+}
+
+priv fn op_ndrp_create_proxy(mut st: Rpcrt4BState, riid: u64, punk_outer: u64, pp_proxy: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if pp_proxy == 0u64 || ppv == 0u64 || !accessible(st, pp_proxy, 8u64, true) || !accessible(st, ppv, 8u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    if ranges_overlap(pp_proxy, 8u64, ppv, 8u64) { return win32_abi_core.E_INVALIDARG }
+    raw_wr_u64(pp_proxy, 0u64)
+    raw_wr_u64(ppv, 0u64)
+    let (factory, iid) = match r58_resolve_factory(st, riid) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let tmp = scratch_alloc(mut st, 32u64)
+    if tmp == 0u64 {
+        r58_release_obj(st, factory)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    raw_wr_uuid(tmp, iid)
+    let create_fn = r58_com_method(st, factory, 3u64)
+    let rel_fn = r58_com_method(st, factory, 2u64)
+    let hr = match create_fn {
+        .Ok(t) => low_i32(Rpcrt4BHost.call_guest8(t, factory, punk_outer, tmp, tmp + 16u64, tmp + 24u64, 0u64, 0u64, 0u64))
+        .Err(e) => e
+    }
+    let proxy = raw_rd_u64(tmp + 16u64)
+    let object = raw_rd_u64(tmp + 24u64)
+    scratch_free(mut st, tmp)
+    if hr >= 0 && object != 0u64 && punk_outer != 0u64 {
+        r58_release_obj(st, punk_outer)
+    }
+    if rel_fn is .Ok(rf) {
+        let _ = Rpcrt4BHost.call_guest8(rf, factory, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    if hr >= 0 {
+        if !accessible(st, pp_proxy, 8u64, true) || !accessible(st, ppv, 8u64, true) {
+            if object != 0u64 && punk_outer == 0u64 { r58_release_obj(st, object) }
+            if proxy != 0u64 { r58_release_obj(st, proxy) }
+            return win32_abi_core.E_POINTER
+        }
+        raw_wr_u64(pp_proxy, proxy)
+        raw_wr_u64(ppv, object)
+    }
+    hr
+}
+
+priv fn op_ndrp_create_stub(mut st: Rpcrt4BState, riid: u64, punk_server: u64, pp_stub: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if pp_stub == 0u64 || !accessible(st, pp_stub, 8u64, true) {
+        return win32_abi_core.E_POINTER
+    }
+    raw_wr_u64(pp_stub, 0u64)
+    let (factory, iid) = match r58_resolve_factory(st, riid) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let tmp = scratch_alloc(mut st, 24u64)
+    if tmp == 0u64 {
+        r58_release_obj(st, factory)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    raw_wr_uuid(tmp, iid)
+    let create_fn = r58_com_method(st, factory, 4u64)
+    let rel_fn = r58_com_method(st, factory, 2u64)
+    let hr = match create_fn {
+        .Ok(t) => low_i32(Rpcrt4BHost.call_guest8(t, factory, tmp, punk_server, tmp + 16u64, 0u64, 0u64, 0u64, 0u64))
+        .Err(e) => e
+    }
+    let stub = raw_rd_u64(tmp + 16u64)
+    scratch_free(mut st, tmp)
+    if rel_fn is .Ok(rf) {
+        let _ = Rpcrt4BHost.call_guest8(rf, factory, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    if hr >= 0 {
+        if !accessible(st, pp_stub, 8u64, true) {
+            if stub != 0u64 { r58_release_obj(st, stub) }
+            return win32_abi_core.E_POINTER
+        }
+        raw_wr_u64(pp_stub, stub)
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// I_RpcParseSecurity & I_RpcTransConnection* / I_RpcTransGetThreadEvent
+// ---------------------------------------------------------------------------
+
+priv fn r58_read_cstr_w(st: Rpcrt4BState, ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ptr == 0u64 { return .Ok("") }
+    let units: Vec<u16> = []
+    for i in 0u64..MAX_STRING {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(RPC_INVALID_ARG) }
+        let .Some(addr) = checked_add64(ptr, off) else { return .Err(RPC_INVALID_ARG) }
+        if !accessible(st, addr, 2u64, false) { return .Err(RPC_INVALID_ARG) }
+        let u = raw_rd_u16(addr)
+        if u == 0u16 {
+            return u16_slice_to_str(units.view_of())
+        }
+        units.push(u)
+    }
+    .Err(RPC_INVALID_ARG)
+}
+
+priv fn op_i_rpc_parse_security(st: Rpcrt4BState, net_opts: u64, qos: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if net_opts == 0u64 || qos == 0u64 || !accessible(st, qos, 12u64, true) {
+        return RPC_INVALID_ARG
+    }
+    let text = match r58_read_cstr_w(st, net_opts) {
+        .Ok(s) => move s
+        .Err(_) => return RPC_INVALID_NETWORK_OPTIONS
+    }
+    let .Some(r0) = strip_prefix_ci(text, "security=") else {
+        return RPC_INVALID_NETWORK_OPTIONS
+    }
+    let level = 0u32
+    let r1 = ""
+    if strip_prefix_ci(r0, "anonymous") is .Some(r) {
+        level = 0u32
+        r1 = move r
+    } else if strip_prefix_ci(r0, "identification") is .Some(r) {
+        level = 1u32
+        r1 = move r
+    } else if strip_prefix_ci(r0, "impersonation") is .Some(r) {
+        level = 2u32
+        r1 = move r
+    } else if strip_prefix_ci(r0, "delegation") is .Some(r) {
+        level = 3u32
+        r1 = move r
+    } else {
+        return RPC_INVALID_NETWORK_OPTIONS
+    }
+    if !r1.starts_with(" ") { return RPC_INVALID_NETWORK_OPTIONS }
+    let r1s = r1[1u64..r1.len()].clone()
+    let tracking = 0u8
+    let r2 = ""
+    if strip_prefix_ci(r1s, "dynamic") is .Some(r) {
+        tracking = 1u8
+        r2 = move r
+    } else if strip_prefix_ci(r1s, "static") is .Some(r) {
+        tracking = 0u8
+        r2 = move r
+    } else {
+        return RPC_INVALID_NETWORK_OPTIONS
+    }
+    if !r2.starts_with(" ") { return RPC_INVALID_NETWORK_OPTIONS }
+    let r2s = r2[1u64..r2.len()].clone()
+    let effective = 0u8
+    let r3 = ""
+    if strip_prefix_ci(r2s, "true") is .Some(r) {
+        effective = 1u8
+        r3 = move r
+    } else if strip_prefix_ci(r2s, "false") is .Some(r) {
+        effective = 0u8
+        r3 = move r
+    } else {
+        return RPC_INVALID_NETWORK_OPTIONS
+    }
+    if !r3.is_empty() { return RPC_INVALID_NETWORK_OPTIONS }
+    raw_wr_u32(qos, 12u32)
+    raw_wr_u32(qos + 4u64, level)
+    raw_wr_u8(qos + 8u64, tracking)
+    raw_wr_u8(qos + 9u64, effective)
+    RPC_OK
+}
+
+priv fn op_i_rpc_trans_conn_alloc_packet(size: u32) -> u64 needs { Rpcrt4BHost } {
+    if size.to_u64() > R58_MAX_PACKET_BYTES { return 0u64 }
+    let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+    Rpcrt4BHost.heap_alloc(req, false)
+}
+
+priv fn op_i_rpc_trans_conn_free_packet(buf: u64) needs { Rpcrt4BHost } {
+    if buf != 0u64 {
+        let _ = Rpcrt4BHost.heap_free(buf)
+    }
+}
+
+priv fn op_i_rpc_trans_conn_realloc_packet(st: Rpcrt4BState, p_buf: u64, old_size: u32, new_size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if p_buf == 0u64 || !accessible(st, p_buf, 8u64, true) || !accessible(st, p_buf, 8u64, false) {
+        return RPC_INVALID_ARG
+    }
+    if new_size.to_u64() > R58_MAX_PACKET_BYTES { return RPC_OUT_OF_MEMORY }
+    let old_ptr = raw_rd_u64(p_buf)
+    let copy_len = (if old_size < new_size { old_size } else { new_size }).to_u64()
+    if old_ptr == 0u64 && old_size != 0u32 { return RPC_INVALID_ARG }
+    if old_ptr != 0u64 {
+        let .Some(cap) = Rpcrt4BHost.heap_size(old_ptr) else { return RPC_INVALID_ARG }
+        if old_size.to_u64() > cap
+            || ranges_overlap(p_buf, 8u64, old_ptr, cap)
+            || !accessible(st, old_ptr, copy_len, false)
+        {
+            return RPC_INVALID_ARG
+        }
+    }
+    let next = op_i_rpc_trans_conn_alloc_packet(new_size)
+    if next == 0u64 { return RPC_OUT_OF_MEMORY }
+    if old_ptr != 0u64 {
+        if copy_len > 0u64 {
+            raw_move(next, old_ptr, copy_len)
+        }
+        let _ = Rpcrt4BHost.heap_free(old_ptr)
+    }
+    raw_wr_u64(p_buf, next)
+    RPC_OK
+}
+
+priv fn op_i_rpc_trans_get_thread_event(mut st: Rpcrt4BState) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    if st.thread_events.lookup(tid) is .Some(existing) {
+        if existing != 0u64 { return existing }
+    }
+    let created = Rpcrt4BHost.create_event(false, false)
+    if created != 0u64 {
+        st.thread_events.insert(tid, created)
+    }
+    created
+}

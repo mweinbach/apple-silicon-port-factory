@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/{ss.rs,ss/environments.rs}.
+// OSF client callback selection adapted from Wine 12.0-rc2
+// dlls/rpcrt4/ndr_stubless.c, Copyright 2001 Ove Kaven, TransGaming
+// Technologies, 2003-2005 Robert Shearman for CodeWeavers.
+// Contracts from Microsoft Learn RpcSs Memory Management Package and rpcndr.h.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local `RpcSm*` / `RpcSs*` / `NdrRpcSm*` / `NdrRpcSs*` stub memory
+/// management environments and callback resolution.
+namespace win32_rpcrt4_b
+
+priv const SS_ALLOC_OFF: u64 = 120u64 // MIDL_STUB_MESSAGE.pfnAllocate/pfnFree
+priv const SS_MEMORY_LIST_OFF: u64 = 312u64
+
+// Builtin allocator identity slots (0..5; distinct 0x00-top-byte sentinels).
+priv const SS_KIND_DEFAULT: u8 = 0u8 // NdrRpcSsDefaultAllocate/Free
+priv const SS_KIND_OLE: u8 = 1u8 // NdrOleAllocate/Free
+priv const SS_KIND_MANAGED: u8 = 2u8 // RpcSsAllocate/Free
+priv const SS_KIND_OSF: u8 = 3u8 // NdrRpcSmClientAllocate/Free
+priv const SS_KIND_CRT: u8 = 4u8 // ucrtbase!malloc/free
+
+priv fn ss_builtin_va(kind: u8, is_free: bool) -> u64 {
+    let base: u64 = 0x0000_0600_0000_0000u64
+    base + kind.to_u64() * 2u64 + (if is_free { 1u64 } else { 0u64 })
+}
+
+priv fn ss_builtin_dll(kind: u8) -> str {
+    if kind == SS_KIND_CRT { "ucrtbase.dll" } else { RPCRT4_DLL }
+}
+
+priv fn ss_builtin_name(kind: u8, is_free: bool) -> str {
+    match kind {
+        0u8 => if is_free { "NdrRpcSsDefaultFree" } else { "NdrRpcSsDefaultAllocate" }
+        1u8 => if is_free { "NdrOleFree" } else { "NdrOleAllocate" }
+        2u8 => if is_free { "RpcSsFree" } else { "RpcSsAllocate" }
+        3u8 => if is_free { "NdrRpcSmClientFree" } else { "NdrRpcSmClientAllocate" }
+        _ => if is_free { "free" } else { "malloc" }
+    }
+}
+
+priv fn ss_is_native(target: u64, is_free: bool) -> Option<u8> {
+    for k in 0u8..5u8 {
+        if target == ss_builtin_va(k, is_free) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { Rpcrt4BHost } {
+    if target == 0u64 { return .None }
+    if ss_is_native(target, is_free).is_some() { return .Some(target) }
+    for k in 0u8..5u8 {
+        let dll = ss_builtin_dll(k)
+        let name = ss_builtin_name(k, is_free)
+        if Rpcrt4BHost.builtin_thunk(dll, name) is .Some(t) {
+            if t == target { return .Some(ss_builtin_va(k, is_free)) }
+        }
+        if dll == RPCRT4_DLL {
+            if export_id_by_name(name) is .Some(id) {
+                if DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE == target {
+                    return .Some(ss_builtin_va(k, is_free))
+                }
+            }
+        }
+    }
+    if Rpcrt4BHost.valid_callback(target) { return .Some(target) }
+    .None
+}
+
+priv fn ss_publish_one(target: u64, is_free: bool, prefer_thunks: bool) -> u64 needs { Rpcrt4BHost } {
+    let .Some(k) = ss_is_native(target, is_free) else { return target }
+    if prefer_thunks {
+        let dll = ss_builtin_dll(k)
+        let name = ss_builtin_name(k, is_free)
+        if Rpcrt4BHost.builtin_thunk(dll, name) is .Some(t) { return t }
+        if dll == RPCRT4_DLL {
+            if export_id_by_name(name) is .Some(id) {
+                return DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+            }
+        }
+    }
+    target
+}
+
+priv fn ss_client_raw(pair: SsClientPair) -> (u64, u64) {
+    match pair.kind {
+        0u8 => (ss_builtin_va(SS_KIND_CRT, false), ss_builtin_va(SS_KIND_CRT, true))
+        1u8 => (ss_builtin_va(SS_KIND_MANAGED, false), ss_builtin_va(SS_KIND_MANAGED, true))
+        _ => (pair.alloc_cb, pair.free_cb)
+    }
+}
+
+priv fn ss_env_free_blocks(mut st: Rpcrt4BState, env: SsEnv) needs { port_guest_mem.GuestMemSys } {
+    let keys = env.blocks.keys_view()
+    let vas: Vec<u64> = []
+    for i in 0u64..keys.len() { vas.push(keys[i]) }
+    for i in 0u64..vas.len() {
+        scratch_free(mut st, vas[i])
+    }
+}
+
+priv fn ss_env_owner_live(st: Rpcrt4BState, handle: u64) -> Option<u64> needs { Rpcrt4BHost } {
+    let .Some(env) = st.ss_envs.get_view(handle) else { return .None }
+    if Rpcrt4BHost.is_thread_live(env.owner_tid) { .Some(env.owner_tid) } else { .None }
+}
+
+priv fn ss_current_handle(st: Rpcrt4BState, tid: u64) -> u64 needs { Rpcrt4BHost } {
+    let .Some(h) = st.ss_selected.lookup(tid) else { return 0u64 }
+    if h == 0u64 { return 0u64 }
+    if ss_env_owner_live(st, h).is_some() { h } else { 0u64 }
+}
+
+priv fn ss_reclaim_one_dead(mut st: Rpcrt4BState) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let dead_tid: u64 = 0u64
+    let keys = st.ss_selected.keys_view()
+    for i in 0u64..keys.len() {
+        if !Rpcrt4BHost.is_thread_live(keys[i]) {
+            dead_tid = keys[i]
+            break
+        }
+    }
+    if dead_tid != 0u64 {
+        ss_clear_thread_state(mut st, dead_tid)
+    }
+}
+
+/// Release all `RpcSm`/`RpcSs` environments owned by `tid` (thread exit hook).
+pub fn ss_clear_thread_state(mut st: Rpcrt4BState, tid: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.ss_selected.remove(tid)
+    let to_drop: Vec<u64> = []
+    let keys = st.ss_envs.keys_view()
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if st.ss_envs.get_view(h) is .Some(env) {
+            if env.owner_tid == tid { to_drop.push(h) }
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        if st.ss_envs.remove(to_drop[i]) is .Some(env) {
+            ss_env_free_blocks(mut st, env)
+        }
+    }
+}
+
+priv fn ss_push(mut st: Rpcrt4BState, client: SsClientPair, stub: Option<SsStubScope>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    let prev_threads = st.ss_selected.len()
+    let previous = ss_current_handle(st, tid)
+    let .Some(next) = checked_add32(st.ss_serial, 1u32) else { return .Err(RPC_OUT_OF_MEMORY) }
+    st.ss_serial = next
+    let handle = SS_ENV_ID_BASE | next.to_u64()
+    let env = SsEnv {
+        handle
+        owner_tid: tid
+        stub
+        previous
+        client
+        managed: client.kind == 1u8
+        blocks: Map.new()
+    }
+    st.ss_envs.insert(handle, move env)
+    st.ss_selected.insert(tid, handle)
+    if st.ss_selected.len() > prev_threads {
+        ss_reclaim_one_dead(mut st)
+    }
+    .Ok(())
+}
+
+priv fn ss_pop(mut st: Rpcrt4BState, expect_stub: Option<u64>) -> Result<Option<SsStubScope>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    let handle = ss_current_handle(st, tid)
+    if handle == 0u64 { return .Err(RPC_INVALID_ARG) }
+    let .Some(env) = st.ss_envs.remove(handle) else { return .Err(RPC_INVALID_ARG) }
+    let stub_msg: Option<u64> = match env.stub {
+        .Some(sc) => .Some(sc.message)
+        .None => .None
+    }
+    if env.owner_tid != tid || !env.managed || stub_msg != expect_stub {
+        st.ss_envs.insert(handle, move env)
+        return .Err(RPC_INVALID_ARG)
+    }
+    let prev = env.previous
+    let saved_stub = env.stub
+    if prev == 0u64 {
+        let _ = st.ss_selected.remove(tid)
+    } else {
+        st.ss_selected.insert(tid, prev)
+    }
+    ss_env_free_blocks(mut st, env)
+    .Ok(saved_stub)
+}
+
+priv fn ss_enable(mut st: Rpcrt4BState) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ss_push(mut st, SsClientPair { kind: 1u8, alloc_cb: 0u64, free_cb: 0u64 }, .None)
+}
+
+priv fn ss_disable(mut st: Rpcrt4BState) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let _ = ss_pop(mut st, .None)?
+    .Ok(())
+}
+
+priv fn ss_enable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, msg_va, SS_MEMORY_LIST_OFF + 8u64, true)?
+    let a_cb = Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, "RpcSsAllocate") ?? 0u64
+    let f_cb = Rpcrt4BHost.builtin_thunk(RPCRT4_DLL, "RpcSsFree") ?? 0u64
+    if a_cb == 0u64 || f_cb == 0u64 { return .Err(RPC_CANNOT_SUPPORT) }
+    let old_a = ndr_rd_u64(st, msg_va, SS_ALLOC_OFF)?
+    let old_f = ndr_rd_u64(st, msg_va, SS_ALLOC_OFF + 8u64)?
+    let old_l = ndr_rd_u64(st, msg_va, SS_MEMORY_LIST_OFF)?
+    let scope = SsStubScope { message: msg_va, alloc_cb: old_a, free_cb: old_f, list: old_l }
+    ss_push(mut st, SsClientPair { kind: 1u8, alloc_cb: 0u64, free_cb: 0u64 }, .Some(scope))?
+    raw_wr_u64(msg_va + SS_ALLOC_OFF, a_cb)
+    raw_wr_u64(msg_va + SS_ALLOC_OFF + 8u64, f_cb)
+    raw_wr_u64(msg_va + SS_MEMORY_LIST_OFF, 0u64)
+    .Ok(())
+}
+
+priv fn ss_disable_stub(mut st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, msg_va, SS_MEMORY_LIST_OFF + 8u64, true)?
+    let .Some(scope) = ss_pop(mut st, .Some(msg_va))? else { return .Err(RPC_INVALID_ARG) }
+    raw_wr_u64(msg_va + SS_ALLOC_OFF, scope.alloc_cb)
+    raw_wr_u64(msg_va + SS_ALLOC_OFF + 8u64, scope.free_cb)
+    raw_wr_u64(msg_va + SS_MEMORY_LIST_OFF, scope.list)
+    .Ok(())
+}
+
+priv fn ss_thread_handle(st: Rpcrt4BState) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ss_current_handle(st, cur_tid())
+}
+
+priv fn ss_set_thread(mut st: Rpcrt4BState, handle: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    if handle != 0u64 && ss_env_owner_live(st, handle).is_none() { return .Err(RPC_INVALID_ARG) }
+    if handle == 0u64 {
+        let _ = st.ss_selected.remove(tid)
+    } else {
+        st.ss_selected.insert(tid, handle)
+    }
+    .Ok(())
+}
+
+priv fn ss_active_client(st: Rpcrt4BState) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let h = ss_current_handle(st, cur_tid())
+    if h == 0u64 { return (ss_builtin_va(SS_KIND_CRT, false), ss_builtin_va(SS_KIND_CRT, true)) }
+    let .Some(env) = st.ss_envs.get_view(h) else {
+        return (ss_builtin_va(SS_KIND_CRT, false), ss_builtin_va(SS_KIND_CRT, true))
+    }
+    ss_client_raw(env.client)
+}
+
+priv fn ss_allocate(mut st: Rpcrt4BState, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let h = ss_current_handle(st, cur_tid())
+    if h == 0u64 { return .Err(RPC_INVALID_ARG) }
+    let .Some(env) = st.ss_envs.remove(h) else { return .Err(RPC_INVALID_ARG) }
+    if !env.managed {
+        st.ss_envs.insert(h, move env)
+        return .Err(RPC_INVALID_ARG)
+    }
+    let va = scratch_alloc(mut st, if size == 0u64 { 1u64 } else { size })
+    if va == 0u64 {
+        st.ss_envs.insert(h, move env)
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    env.blocks.insert(va, SsBlock { va, live: true, size })
+    st.ss_envs.insert(h, move env)
+    .Ok(va)
+}
+
+priv fn ss_check_or_mark(mut st: Rpcrt4BState, addr: u64, minimum: u64, retire: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let h = ss_current_handle(st, cur_tid())
+    if h == 0u64 { return .Err(RPC_INVALID_ARG) }
+    let .Some(env) = st.ss_envs.remove(h) else { return .Err(RPC_INVALID_ARG) }
+    if !env.managed {
+        st.ss_envs.insert(h, move env)
+        return .Err(RPC_INVALID_ARG)
+    }
+    let .Some(blk) = env.blocks.remove(addr) else {
+        st.ss_envs.insert(h, move env)
+        return .Err(RPC_INVALID_ARG)
+    }
+    if !blk.live || blk.size < minimum {
+        env.blocks.insert(addr, blk)
+        st.ss_envs.insert(h, move env)
+        return .Err(RPC_INVALID_ARG)
+    }
+    if retire { blk.live = false }
+    env.blocks.insert(addr, blk)
+    st.ss_envs.insert(h, move env)
+    .Ok(())
+}
+
+priv fn ss_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if node == 0u64 { return .Ok(()) }
+    ss_check_or_mark(mut st, node, 0u64, true)
+}
+
+priv fn ss_checked_pair(alloc: u64, free: u64) -> Result<(u64, u64), i32> needs { Rpcrt4BHost } {
+    let .Some(a) = ss_resolve(alloc, false) else { return .Err(RPC_INVALID_ARG) }
+    let .Some(f) = ss_resolve(free, true) else { return .Err(RPC_INVALID_ARG) }
+    if a == ss_builtin_va(SS_KIND_OSF, false) || f == ss_builtin_va(SS_KIND_OSF, true) {
+        return .Err(RPC_INVALID_ARG)
+    }
+    let a_nat = ss_is_native(a, false).is_some()
+    let f_nat = ss_is_native(f, true).is_some()
+    if a_nat && f_nat {
+        let a_mgr = a == ss_builtin_va(SS_KIND_MANAGED, false)
+        let f_mgr = f == ss_builtin_va(SS_KIND_MANAGED, true)
+        if a_mgr != f_mgr { return .Err(RPC_INVALID_ARG) }
+    }
+    .Ok((a, f))
+}
+
+priv fn ss_replace_client(mut st: Rpcrt4BState, alloc: u64, free: u64) -> Result<SsClientPair, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let supplied = SsClientPair { kind: 2u8, alloc_cb: alloc, free_cb: free }
+    let h = ss_current_handle(st, cur_tid())
+    if h != 0u64 {
+        if st.ss_envs.remove(h) is .Some(env) {
+            let prev = env.client
+            env.client = supplied
+            st.ss_envs.insert(h, move env)
+            return .Ok(prev)
+        }
+    }
+    ss_push(mut st, supplied, .None)?
+    .Ok(SsClientPair { kind: 0u8, alloc_cb: 0u64, free_cb: 0u64 })
+}
+
+priv fn ss_set_client(mut st: Rpcrt4BState, alloc: u64, free: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let _ = ss_checked_pair(alloc, free)?
+    let _ = ss_replace_client(mut st, alloc, free)?
+    .Ok(())
+}
+
+priv fn ss_swap_client(mut st: Rpcrt4BState, alloc: u64, free: u64, old_a: u64, old_f: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, old_a, 8u64, true) || !accessible(st, old_f, 8u64, true) || abs_diff64(old_a, old_f) < 8u64 {
+        return .Err(RPC_INVALID_ARG)
+    }
+    let _ = ss_checked_pair(alloc, free)?
+    let prev = ss_replace_client(mut st, alloc, free)?
+    let (pa, pf) = ss_client_raw(prev)
+    let prefer = prev.kind != 2u8
+    raw_wr_u64(old_a, ss_publish_one(pa, false, prefer))
+    raw_wr_u64(old_f, ss_publish_one(pf, true, prefer))
+    .Ok(())
+}
+
+priv fn ss_set_client_osf(st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, msg_va, SS_ALLOC_OFF + 16u64, true)?
+    if ss_thread_handle(st) == 0u64 {
+        let ua = ndr_rd_u64(st, msg_va, SS_ALLOC_OFF)?
+        let uf = ndr_rd_u64(st, msg_va, SS_ALLOC_OFF + 8u64)?
+        if ua != 0u64 || uf != 0u64 {
+            let _ = ss_storage_callbacks(st, ua, uf)?
+            return .Ok(())
+        }
+    }
+    raw_wr_u64(msg_va + SS_ALLOC_OFF, ss_publish_one(ss_builtin_va(SS_KIND_OSF, false), false, true))
+    raw_wr_u64(msg_va + SS_ALLOC_OFF + 8u64, ss_publish_one(ss_builtin_va(SS_KIND_OSF, true), true, true))
+    .Ok(())
+}
+
+priv fn ss_valid_free_callback(target: u64) -> bool needs { Rpcrt4BHost } {
+    ss_resolve(target, true).is_some()
+}
+
+priv fn ss_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(a0) = ss_resolve(alloc_in, false) else { return .Err(RPC_BAD_STUB_DATA) }
+    let .Some(f0) = ss_resolve(free_in, true) else { return .Err(RPC_BAD_STUB_DATA) }
+    let a = a0
+    let f = f0
+    if a == ss_builtin_va(SS_KIND_OSF, false) || f == ss_builtin_va(SS_KIND_OSF, true) {
+        let (ca, cf) = ss_active_client(st)
+        if a == ss_builtin_va(SS_KIND_OSF, false) { a = ca }
+        if f == ss_builtin_va(SS_KIND_OSF, true) { f = cf }
+    }
+    match ss_checked_pair(a, f) {
+        .Ok(p) => .Ok(p)
+        .Err(_) => .Err(RPC_BAD_STUB_DATA)
+    }
+}
+
+priv fn ss_active_callback(st: Rpcrt4BState, target: u64, is_free: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(t) = ss_resolve(target, is_free) else { return .Err(RPC_BAD_STUB_DATA) }
+    let osf = ss_builtin_va(SS_KIND_OSF, is_free)
+    if t != osf { return .Ok(t) }
+    let (ca, cf) = ss_active_client(st)
+    let cur = if is_free { cf } else { ca }
+    let .Some(r) = ss_resolve(cur, is_free) else { return .Err(RPC_BAD_STUB_DATA) }
+    if r == osf { return .Err(RPC_BAD_STUB_DATA) }
+    .Ok(r)
+}
+
+priv fn ss_local_storage_callbacks(st: Rpcrt4BState, alloc_in: u64, free_in: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let (a, f) = ss_storage_callbacks(st, alloc_in, free_in)?
+    if ss_is_native(a, false).is_none() || ss_is_native(f, true).is_none() {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok((a, f))
+}
+
+priv fn ss_local_deallocator(st: Rpcrt4BState, target: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let f = ss_active_callback(st, target, true)?
+    if ss_is_native(f, true).is_some() { .Ok(f) } else { .Err(RPC_CANNOT_SUPPORT) }
+}
+
+priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let t = ss_active_callback(st, target, false)?
+    if t == ss_builtin_va(SS_KIND_MANAGED, false) { return ss_allocate(mut st, size) }
+    if t == ss_builtin_va(SS_KIND_OLE, false) { return .Ok(Rpcrt4BHost.ole_alloc(size)) }
+    if t == ss_builtin_va(SS_KIND_DEFAULT, false) { return .Ok(Rpcrt4BHost.heap_alloc(size, false)) }
+    if t == ss_builtin_va(SS_KIND_CRT, false) { return .Ok(Rpcrt4BHost.crt_alloc(size)) }
+    if Rpcrt4BHost.valid_callback(t) {
+        return .Ok(Rpcrt4BHost.call_guest8(t, size, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let t = ss_active_callback(st, target, true)?
+    if t == ss_builtin_va(SS_KIND_MANAGED, true) {
+        return match ss_check_or_mark(mut st, block, minimum, false) {
+            .Ok(()) => .Ok(())
+            .Err(_) => .Err(RPC_INVALID_BUFFER)
+        }
+    }
+    if t == ss_builtin_va(SS_KIND_OLE, true) || t == ss_builtin_va(SS_KIND_DEFAULT, true) || t == ss_builtin_va(SS_KIND_CRT, true) {
+        let .Some(sz) = Rpcrt4BHost.heap_size(block) else { return .Err(RPC_INVALID_BUFFER) }
+        if sz >= minimum { return .Ok(()) } else { return .Err(RPC_INVALID_BUFFER) }
+    }
+    if Rpcrt4BHost.valid_callback(t) { return .Ok(()) }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let t = ss_active_callback(st, target, true)?
+    if t == ss_builtin_va(SS_KIND_MANAGED, true) { return ss_free(mut st, memory) }
+    if t == ss_builtin_va(SS_KIND_OLE, true) || t == ss_builtin_va(SS_KIND_DEFAULT, true) || t == ss_builtin_va(SS_KIND_CRT, true) {
+        if memory != 0u64 {
+            if ss_check_block(mut st, t, memory, 0u64).is_err() { return .Err(RPC_BAD_STUB_DATA) }
+        }
+        if t == ss_builtin_va(SS_KIND_OLE, true) {
+            Rpcrt4BHost.ole_free(memory)
+        } else if t == ss_builtin_va(SS_KIND_DEFAULT, true) {
+            let _ = Rpcrt4BHost.heap_free(memory)
+        } else {
+            Rpcrt4BHost.crt_free(memory)
+        }
+        return .Ok(())
+    }
+    if Rpcrt4BHost.valid_callback(t) {
+        let _ = Rpcrt4BHost.call_guest8(t, memory, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Ok(())
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn ss_client_allocate(mut st: Rpcrt4BState, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let addr = ss_alloc_callback(mut st, ss_builtin_va(SS_KIND_OSF, false), size)?
+    if addr != 0u64 {
+        let req = if size == 0u64 { 1u64 } else { size }
+        ndr_access(st, addr, req, true)?
+    }
+    .Ok(addr)
+}
+
+priv fn ss_client_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ss_free_callback(mut st, ss_builtin_va(SS_KIND_OSF, true), node)
+}
+
+priv fn op_rpc_sm_allocate(mut st: Rpcrt4BState, size: u64, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, status_va, 4u64, true) { return 0u64 }
+    match ss_allocate(mut st, size) {
+        .Ok(blk) => {
+            raw_wr_u32(status_va, 0u32)
+            blk
+        }
+        .Err(code) => {
+            raw_wr_u32(status_va, code.cast_unsigned())
+            0u64
+        }
+    }
+}
+
+priv fn op_rpc_sm_thread_handle(st: Rpcrt4BState, status_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, status_va, 4u64, true) { return 0u64 }
+    let h = ss_thread_handle(st)
+    raw_wr_u32(status_va, 0u32)
+    h
+}

@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr132.rs.
+// Guest-local NDR32 `-Oi` server marshaling/unmarshaling (`NdrServerUnmarshall`,
+// `NdrServerMarshall`) and `RpcRegisterAsyncInfo`. Layouts follow Wine 12.0-rc2
+// include/{rpcndr.h,ndrtypes.h} and dlls/rpcrt4/ndr_stubless.c (Copyright 2000
+// Francois Gouget, 2001 Ove Kaven, 2003-2007 Robert Shearman for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NdrServerUnmarshall`, `NdrServerMarshall`, and `RpcRegisterAsyncInfo`.
+namespace win32_rpcrt4_b
+
+priv const N132_MAX_PARAMS: u64 = 64u64
+priv const N132_MAX_STACK_BYTES: u64 = 4096u64
+priv const N132_MAX_LIVE_QUEUES: u64 = 4096u64
+priv const N132_MAX_OUT_DEPTH: u64 = 64u64
+priv const N132_MAX_OUT_ALLOC: u64 = 16777216u64
+priv const N132_MEML_SIG: u32 = 0x4D45_4D4Cu32
+
+priv const N132_STUB_MIN: u64 = 0x140u64
+priv const N132_STUB_MEMORY: u64 = 0x30u64
+priv const N132_STUB_ALLOC_ALL: u64 = 0x40u64
+priv const N132_STUB_SAVED_CTX: u64 = 0xD0u64
+priv const N132_STUB_PARAM_NUM: u64 = 0xD8u64
+priv const N132_STUB_ARG_QUEUE: u64 = 0x108u64
+
+priv fn n132_is_exec(base: u64, len: u64) -> bool needs { Rpcrt4BHost } {
+    if len == 0u64 { return false }
+    let last = sat_add64(base, len - 1u64)
+    is_exec_range(base, len) || Rpcrt4BHost.valid_callback(base) || Rpcrt4BHost.valid_callback(last)
+}
+
+priv fn n132_mem_bytes(fc: u8) -> u64 {
+    if fc == 0x0Fu8 { return 8u64 }
+    match ndr_scalar_layout(fc) {
+        .Ok((_, m)) => m
+        .Err(_) => 0u64
+    }
+}
+
+priv fn n132_rel_format(st: Rpcrt4BState, base: u64, offset_pos: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let field = ndr_add64(base, offset_pos)?
+    let rel = ndr_rd_i16(st, field, 0u64)?
+    let .Some(t) = checked_add_signed64(field, rel.to_i64()) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(t)
+}
+
+priv fn n132_unmarshal_base_slot(st: Rpcrt4BState, stub: u64, arg_slot: u64, fc: u8) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let align = 1u64
+    let wire = 0u64
+    let kind = 0u8 // 0=ZeroU8, 1=ZeroU16, 2=SignI32, 3=ZeroU32, 4=RawU64, 5=Ignore
+    if fc >= 0x01u8 && fc <= 0x04u8 {
+        align = 1u64
+        wire = 1u64
+        kind = 0u8
+    } else if (fc >= 0x05u8 && fc <= 0x07u8) || fc == 0x0Du8 {
+        align = 2u64
+        wire = 2u64
+        kind = 1u8
+    } else if (fc >= 0x08u8 && fc <= 0x0Au8) || fc == 0x0Eu8 || fc == 0x10u8 || fc == 0xB8u8 {
+        align = 4u64
+        wire = 4u64
+        kind = 2u8
+    } else if fc == 0xB9u8 {
+        align = 4u64
+        wire = 4u64
+        kind = 3u8
+    } else if fc == 0x0Bu8 || fc == 0x0Cu8 {
+        align = 8u64
+        wire = 8u64
+        kind = 4u8
+    } else if fc == 0x0Fu8 {
+        align = 1u64
+        wire = 0u64
+        kind = 5u8
+    } else {
+        return .Err(RPC_INTERNAL_ERROR)
+    }
+    ndr_access(st, arg_slot, 8u64, true)?
+    if n132_is_exec(arg_slot, 8u64) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if kind == 5u8 {
+        let cursor = ndr_rd_u64(st, stub, STUB_BUFFER)?
+        let start = ndr_rd_u64(st, stub, STUB_START)?
+        let end = ndr_rd_u64(st, stub, STUB_END)?
+        if cursor > end || (start != 0u64 && cursor < start) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        return .Ok(())
+    }
+    let range = ndr_window(st, stub, align, wire, false)?
+    let val = match kind {
+        0u8 => raw_rd_u8(range.aligned).to_u64()
+        1u8 => raw_rd_u16(range.aligned).to_u64()
+        2u8 => raw_rd_u32(range.aligned).cast_signed().to_i64().cast_unsigned()
+        3u8 => raw_rd_u32(range.aligned).to_u64()
+        _ => raw_rd_u64(range.aligned)
+    }
+    raw_wr_u64(arg_slot, val)
+    raw_wr_u64(stub + STUB_BUFFER, range.next)
+    .Ok(())
+}
+
+priv fn n132_out_type_mem_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    if (fc >= 0x01u8 && fc <= 0x10u8) || fc == 0xB8u8 || fc == 0xB9u8 {
+        return .Ok(n132_mem_bytes(fc))
+    }
+    if (fc >= 0x11u8 && fc <= 0x14u8) || fc == 0x2Fu8 {
+        return .Ok(8u64)
+    }
+    match fc {
+        0x15u8 | 0x16u8 | 0x1Au8 | 0xB1u8 | 0x1Du8 | 0x26u8 => .Ok(ndr_rd_u16(st, format, 2u64)?.to_u64())
+        0x1Eu8 => {
+            let sz = ndr_rd_u32(st, format, 2u64)?.to_u64()
+            if sz > N132_MAX_OUT_ALLOC { return .Err(RPC_INVALID_BOUND) }
+            .Ok(sz)
+        }
+        0x22u8 | 0x23u8 | 0x25u8 => .Err(RPC_INVALID_BOUND)
+        0x29u8 => match checked_mul64(ndr_rd_u16(st, format, 2u64)?.to_u64(), 2u64) {
+            .Some(v) => .Ok(v)
+            .None => .Err(RPC_INVALID_BOUND)
+        }
+        0x2Au8 => {
+            let hdr = (ndr_rd_u8(st, format, 1u64)? >> 4u8).to_u64()
+            let arms = n132_rel_format(st, format, 2u64)?
+            let body = ndr_rd_u16(st, arms, 0u64)?.to_u64()
+            match checked_add64(hdr, body) {
+                .Some(v) => .Ok(v)
+                .None => .Err(RPC_INVALID_BOUND)
+            }
+        }
+        0x2Bu8 => {
+            let ci = ndr_rd_u8(st, stub, STUB_INCREMENT)?.to_u64()
+            let arms = n132_rel_format(st, format, 6u64 + ci)?
+            .Ok(ndr_rd_u16(st, arms, 0u64)?.to_u64())
+        }
+        0xB4u8 => .Ok(ndr_rd_u16(st, format, 4u64)?.to_u64())
+        0xB7u8 => {
+            let base = ndr_rd_u8(st, format, 1u64)? & 0x0Fu8
+            let sz = n132_mem_bytes(base)
+            if sz == 0u64 { return .Err(RPC_INTERNAL_ERROR) }
+            .Ok(sz)
+        }
+        _ => .Err(RPC_INTERNAL_ERROR)
+    }
+}
+
+priv fn n132_out_init_param(mut st: Rpcrt4BState, stub: u64, fmt_in: u64, pp_in: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if stub == 0u64 || fmt_in == 0u64 || pp_in == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let format = fmt_in
+    let pp_arg = pp_in
+    for _depth in 0u64..N132_MAX_OUT_DEPTH {
+        ndr_access(st, pp_arg, 8u64, true)?
+        if n132_is_exec(pp_arg, 8u64) { return .Err(RPC_BAD_STUB_DATA) }
+        let orig_fmt = format
+        let fmt = format
+        let fc = ndr_rd_u8(st, fmt, 0u64)?
+        let comp: Option<u64> = .None
+        if (ndr_type_flags(fc) & 0x0200u32) != 0u32 {
+            let flags = ndr_rd_u8(st, fmt, 1u64)?
+            if (flags & 0x08u8) != 0u8 {
+                let base_fc = ndr_rd_u8(st, fmt, 2u64)?
+                if (ndr_type_flags(base_fc) & 0x01u32) == 0u32 { return .Err(RPC_BAD_STUB_DATA) }
+                comp = .Some(n132_mem_bytes(base_fc))
+            } else if (flags & 0x10u8) != 0u8 {
+                comp = .Some(8u64)
+            } else {
+                fmt = n132_rel_format(st, fmt, 2u64)?
+                fc = ndr_rd_u8(st, fmt, 0u64)?
+            }
+        }
+        let size = match comp {
+            .Some(s) => s
+            .None => {
+                if fc == 0xB6u8 {
+                    fmt = n132_rel_format(st, fmt, 2u64)?
+                    fc = ndr_rd_u8(st, fmt, 0u64)?
+                }
+                if fc == 0x30u8 {
+                    let attr = ndr_rd_u8(st, fmt, 1u64)?
+                    let desc = Rpcrt4BHost.context_server_read(stub, fmt, true)?
+                    let val = if (attr & 0x80u8) != 0u8 { ndr_add64(desc, 16u64)? } else { ndr_rd_u64(st, desc, 16u64)? }
+                    ndr_access(st, pp_arg, 8u64, true)?
+                    raw_wr_u64(pp_arg, val)
+                    return .Ok(())
+                }
+                n132_out_type_mem_size(st, stub, fmt)?
+            }
+        }
+        let alloc_ctx = ndr_rd_u64(st, stub, N132_STUB_ALLOC_ALL)?
+        let ptr_addr = if alloc_ctx != 0u64 {
+            ndr_access(st, alloc_ctx, 0x1Cu64, true)?
+            if n132_is_exec(alloc_ctx, 0x1Cu64) { return .Err(RPC_BAD_STUB_DATA) }
+            let cur = ndr_rd_u64(st, alloc_ctx, 0u64)?
+            let begin = ndr_rd_u64(st, alloc_ctx, 8u64)?
+            let end = ndr_rd_u64(st, alloc_ctx, 16u64)?
+            let fixed_patch = ndr_rd_u32(st, alloc_ctx, 24u64)?
+            let ov_err = if fixed_patch != 0u32 { RPC_BAD_STUB_DATA } else { RPC_INTERNAL_ERROR }
+            let .Some(aligned) = checked_align64(cur, 8u64) else { return .Err(ov_err) }
+            let .Some(next) = checked_add64(aligned, size) else { return .Err(ov_err) }
+            if aligned < begin || next < begin || next > end { return .Err(ov_err) }
+            if size > 0u64 {
+                ndr_access(st, aligned, size, true)?
+                if n132_is_exec(aligned, size)
+                    || ranges_overlap(aligned, size, pp_arg, 8u64)
+                    || ranges_overlap(aligned, size, stub, N132_STUB_MIN)
+                    || ranges_overlap(aligned, size, alloc_ctx, 0x1Cu64)
+                {
+                    return .Err(RPC_BAD_STUB_DATA)
+                }
+            }
+            if aligned == begin && fixed_patch == 0u32 {
+                let ml = ndr_rd_u64(st, stub, STUB_MEMORY_LIST)?
+                if ml == 0u64 { return .Err(RPC_INTERNAL_ERROR) }
+                ndr_access(st, ml, 24u64, true)?
+                if n132_is_exec(ml, 24u64) || ndr_rd_u32(st, ml, 0u64)? != N132_MEML_SIG {
+                    return .Err(RPC_INTERNAL_ERROR)
+                }
+                let stored = ndr_rd_u32(st, ml, 4u64)?.to_u64()
+                if checked_sub64(ml, stored) != .Some(aligned) { return .Err(RPC_INTERNAL_ERROR) }
+                raw_wr_u64(ml + 8u64, pp_arg)
+            }
+            raw_wr_u64(alloc_ctx, next)
+            aligned
+        } else {
+            if size > N132_MAX_OUT_ALLOC { return .Err(RPC_OUT_OF_MEMORY) }
+            let allocated = ndr_allocate(mut st, stub, size)?
+            ndr_access(st, pp_arg, 8u64, true)?
+            if n132_is_exec(pp_arg, 8u64)
+                || (size > 0u64
+                    && (n132_is_exec(allocated, size)
+                        || ranges_overlap(allocated, size, pp_arg, 8u64)
+                        || ranges_overlap(allocated, size, stub, N132_STUB_MIN)))
+            {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            let ml = ndr_rd_u64(st, stub, STUB_MEMORY_LIST)?
+            if ml != 0u64 && ndr_access(st, ml, 24u64, true).is_ok() && ndr_rd_u32(st, ml, 0u64) == .Ok(N132_MEML_SIG) {
+                raw_wr_u64(ml + 8u64, pp_arg)
+            }
+            allocated
+        }
+        raw_wr_u64(pp_arg, ptr_addr)
+        if size > 0u64 {
+            raw_zero(ptr_addr, size)
+        }
+        if ndr_rd_u8(st, orig_fmt, 0u64)? == 0x11u8 && (ndr_rd_u8(st, orig_fmt, 1u64)? & 0x10u8) != 0u8 {
+            let next_fmt = n132_rel_format(st, orig_fmt, 2u64)?
+            if ndr_rd_u8(st, next_fmt, 0u64)? == 0x11u8 {
+                pp_arg = ptr_addr
+                format = next_fmt
+                continue
+            }
+        }
+        return .Ok(())
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn n132_rollback(mut st: Rpcrt4BState, stub: u64, xlat: u64, rpcss: bool) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if rpcss {
+        let _ = ss_disable_stub(mut st, stub)
+    }
+    if xlat != 0u64 {
+        ndr_fp_destroy(mut st, xlat)
+        if ndr_access(st, stub, STUB_FULL_PTR + 8u64, true).is_ok() {
+            raw_wr_u64(stub + STUB_FULL_PTR, 0u64)
+        }
+    }
+}
+
+priv fn n132_unmarshal_body(
+    mut st: Rpcrt4BState,
+    p_channel: u64,
+    p_rpc_msg: u64,
+    p_stub_msg: u64,
+    p_stub_desc: u64,
+    fmt_in: u64,
+    p_param_list: u64,
+    f_object: bool
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fmt = fmt_in
+    let data_rep = ndr_rd_u32(st, p_rpc_msg, 8u64)?
+    if (data_rep & 0xFFFFu32) != 0x10u32 {
+        ndr_convert(st, p_stub_msg, fmt, .None)?
+    }
+    let format_types = ndr_rd_u64(st, p_stub_desc, 0x40u64)?
+    let arg_cursor = p_param_list
+    if f_object {
+        arg_cursor = ndr_add64(arg_cursor, 8u64)?
+    }
+    raw_wr_u32(p_stub_msg + N132_STUB_PARAM_NUM, 0u32)
+    let params: Vec<Ndr132Param> = []
+    let has_return = false
+    let param_index = 0
+    while true {
+        let dir = ndr_rd_u8(st, fmt, 0u64)?
+        if dir < 0x4Du8 || dir > 0x53u8 {
+            break
+        }
+        if params.len() >= N132_MAX_PARAMS {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if dir == 0x4Eu8 {
+            let base_fc = ndr_rd_u8(st, fmt, 1u64)?
+            if ranges_overlap(arg_cursor, 8u64, p_stub_msg, N132_STUB_MIN) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            n132_unmarshal_base_slot(st, p_stub_msg, arg_cursor, base_fc)?
+            params.push(Ndr132Param {
+                type_format: ndr_add64(fmt, 1u64)?, is_basetype: true, basetype_code: base_fc,
+                is_out: false, is_return: false, is_by_value: false, needs_out_init: false,
+                arg_ptr: arg_cursor, arg_slot: arg_cursor, param_index: param_index, context_handle: 0u64
+            })
+            arg_cursor = ndr_add64(arg_cursor, 8u64)?
+            fmt = ndr_add64(fmt, 2u64)?
+        } else if dir == 0x4Du8 || dir == 0x4Fu8 || dir == 0x50u8 {
+            let slots_raw = ndr_rd_u8(st, fmt, 1u64)?.to_u64()
+            let slots = if slots_raw == 0u64 { 1u64 } else { slots_raw }
+            let type_off = ndr_rd_u16(st, fmt, 2u64)?.to_u64()
+            if format_types == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+            let type_fmt = ndr_add64(format_types, type_off)?
+            let type_fc = ndr_rd_u8(st, type_fmt, 0u64)?
+            let is_by_val = (ndr_type_flags(type_fc) & 0x80u32) != 0u32
+            let slot_bytes = ndr_mul64(slots, 8u64)?
+            if slot_bytes > N132_MAX_STACK_BYTES { return .Err(RPC_BAD_STUB_DATA) }
+            ndr_access(st, arg_cursor, slot_bytes, true)?
+            if n132_is_exec(arg_cursor, slot_bytes) || ranges_overlap(arg_cursor, slot_bytes, p_stub_msg, N132_STUB_MIN) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            let resolved = if is_by_val {
+                let mslot = scratch_alloc(mut st, 8u64)
+                if mslot == 0u64 { return .Err(RPC_OUT_OF_MEMORY) }
+                raw_wr_u64(mslot, arg_cursor)
+                let ur = ndr_type_dispatch(mut st, NDR_ACT_UNMARSHAL, false, p_stub_msg, mslot, type_fmt)
+                let out = raw_rd_u64(mslot)
+                scratch_free(mut st, mslot)
+                let _ = ur?
+                out
+            } else {
+                raw_wr_u64(arg_cursor, 0u64)
+                let _ = ndr_type_dispatch(mut st, NDR_ACT_UNMARSHAL, false, p_stub_msg, arg_cursor, type_fmt)?
+                ndr_rd_u64(st, arg_cursor, 0u64)?
+            }
+            params.push(Ndr132Param {
+                type_format: type_fmt, is_basetype: false, basetype_code: 0u8,
+                is_out: dir == 0x50u8, is_return: false, is_by_value: is_by_val, needs_out_init: false,
+                arg_ptr: resolved, arg_slot: arg_cursor, param_index: param_index, context_handle: 0u64
+            })
+            arg_cursor = ndr_add64(arg_cursor, slot_bytes)?
+            fmt = ndr_add64(fmt, 4u64)?
+        } else if dir == 0x51u8 {
+            let slots_raw = ndr_rd_u8(st, fmt, 1u64)?.to_u64()
+            let slots = if slots_raw == 0u64 { 1u64 } else { slots_raw }
+            let type_off = ndr_rd_u16(st, fmt, 2u64)?.to_u64()
+            if format_types == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+            let type_fmt = ndr_add64(format_types, type_off)?
+            let type_fc = ndr_rd_u8(st, type_fmt, 0u64)?
+            let is_by_val = (ndr_type_flags(type_fc) & 0x80u32) != 0u32
+            let slot_bytes = ndr_mul64(slots, 8u64)?
+            if slot_bytes > N132_MAX_STACK_BYTES { return .Err(RPC_BAD_STUB_DATA) }
+            ndr_access(st, arg_cursor, slot_bytes, true)?
+            if n132_is_exec(arg_cursor, slot_bytes) || ranges_overlap(arg_cursor, slot_bytes, p_stub_msg, N132_STUB_MIN) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            raw_wr_u64(arg_cursor, 0u64)
+            params.push(Ndr132Param {
+                type_format: type_fmt, is_basetype: false, basetype_code: 0u8,
+                is_out: true, is_return: false, is_by_value: is_by_val, needs_out_init: true,
+                arg_ptr: 0u64, arg_slot: arg_cursor, param_index: param_index, context_handle: 0u64
+            })
+            arg_cursor = ndr_add64(arg_cursor, slot_bytes)?
+            fmt = ndr_add64(fmt, 4u64)?
+        } else if dir == 0x52u8 {
+            let type_off = ndr_rd_u16(st, fmt, 2u64)?.to_u64()
+            if format_types == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+            let type_fmt = ndr_add64(format_types, type_off)?
+            let type_fc = ndr_rd_u8(st, type_fmt, 0u64)?
+            let is_by_val = (ndr_type_flags(type_fc) & 0x80u32) != 0u32
+            ndr_access(st, arg_cursor, 8u64, true)?
+            if n132_is_exec(arg_cursor, 8u64) || ranges_overlap(arg_cursor, 8u64, p_stub_msg, N132_STUB_MIN) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            let ctx_handle = 0u64
+            if type_fc == 0x30u8 {
+                ctx_handle = Rpcrt4BHost.context_server_read(p_stub_msg, type_fmt, true)?
+                let saved = ndr_rd_u64(st, p_stub_msg, N132_STUB_SAVED_CTX)?
+                if saved != 0u64 {
+                    let off = ndr_mul64(param_index.to_i64().cast_unsigned(), 8u64)?
+                    let dst = ndr_add64(saved, off)?
+                    ndr_access(st, dst, 8u64, true)?
+                    raw_wr_u64(dst, ctx_handle)
+                }
+            }
+            params.push(Ndr132Param {
+                type_format: type_fmt, is_basetype: false, basetype_code: 0u8,
+                is_out: true, is_return: true, is_by_value: is_by_val, needs_out_init: false,
+                arg_ptr: if is_by_val { arg_cursor } else { 0u64 }, arg_slot: arg_cursor,
+                param_index: param_index, context_handle: ctx_handle
+            })
+            has_return = true
+            let bf = ndr_rd_u32(st, p_stub_msg, STUB_FLAGS)?
+            raw_wr_u32(p_stub_msg + STUB_FLAGS, bf | 8u32)
+            break
+        } else {
+            let base_fc = ndr_rd_u8(st, fmt, 1u64)?
+            if base_fc != 0x0Fu8 {
+                let _ = ndr_scalar_layout(base_fc)?
+            }
+            ndr_access(st, arg_cursor, 8u64, true)?
+            if n132_is_exec(arg_cursor, 8u64) || ranges_overlap(arg_cursor, 8u64, p_stub_msg, N132_STUB_MIN) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            params.push(Ndr132Param {
+                type_format: ndr_add64(fmt, 1u64)?, is_basetype: true, basetype_code: base_fc,
+                is_out: true, is_return: true, is_by_value: false, needs_out_init: false,
+                arg_ptr: arg_cursor, arg_slot: arg_cursor, param_index: param_index, context_handle: 0u64
+            })
+            has_return = true
+            let bf = ndr_rd_u32(st, p_stub_msg, STUB_FLAGS)?
+            raw_wr_u32(p_stub_msg + STUB_FLAGS, bf | 8u32)
+            break
+        }
+        param_index = param_index + 1
+        raw_wr_u32(p_stub_msg + N132_STUB_PARAM_NUM, param_index.cast_unsigned())
+    }
+    for i in 0u64..params.len() {
+        let e = params[i]
+        if !e.needs_out_init { continue }
+        raw_wr_u32(p_stub_msg + N132_STUB_PARAM_NUM, e.param_index.cast_unsigned())
+        n132_out_init_param(mut st, p_stub_msg, e.type_format, e.arg_slot)?
+        e.arg_ptr = ndr_rd_u64(st, e.arg_slot, 0u64)?
+        params[i] = e
+    }
+    let buf_cur = ndr_rd_u64(st, p_stub_msg, STUB_BUFFER)?
+    let msg_buf = ndr_rd_u64(st, p_rpc_msg, 0x10u64)?
+    let msg_len = ndr_rd_u32(st, p_rpc_msg, 0x18u64)?.to_u64()
+    if ndr_sub64(buf_cur, msg_buf)? > msg_len {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if st.server_queues.len() >= N132_MAX_LIVE_QUEUES && !st.server_queues.contains(p_stub_msg) {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    if st.queue_serial == 0xFFFF_FFFFu32 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    st.queue_serial = st.queue_serial + 1u32
+    let token = QUEUE_TOKEN_BASE | st.queue_serial.to_u64()
+    st.server_queues.insert(p_stub_msg, Ndr132Queue {
+        token: token, rpc_msg: p_rpc_msg, channel: p_channel, params: move params
+    })
+    raw_wr_u64(p_stub_msg + N132_STUB_ARG_QUEUE, token)
+    .Ok(if has_return { 1 } else { 0 })
+}
+
+priv fn n132_server_unmarshall(
+    mut st: Rpcrt4BState,
+    p_channel: u64,
+    p_rpc_msg: u64,
+    p_stub_msg: u64,
+    p_stub_desc: u64,
+    p_format: u64,
+    p_param_list: u64
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if p_rpc_msg == 0u64 || p_stub_msg == 0u64 || p_stub_desc == 0u64 || p_format == 0u64 || p_param_list == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    ndr_access(st, p_stub_msg, N132_STUB_MIN, true)?
+    if n132_is_exec(p_stub_msg, N132_STUB_MIN) { return .Err(RPC_BAD_STUB_DATA) }
+    ndr_access(st, p_rpc_msg, 0x50u64, false)?
+    ndr_access(st, p_stub_desc, 0x50u64, false)?
+    if ranges_overlap(p_stub_msg, N132_STUB_MIN, p_rpc_msg, 0x50u64)
+        || ranges_overlap(p_stub_msg, N132_STUB_MIN, p_param_list, 8u64)
+        || ranges_overlap(p_rpc_msg, 0x50u64, p_param_list, 8u64)
+    {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let _ = st.server_queues.remove(p_stub_msg)
+    raw_wr_u64(p_stub_msg + N132_STUB_ARG_QUEUE, 0u64)
+    let oi_flags = ndr_rd_u8(st, p_format, 1u64)?
+    let f_full_ptr = (oi_flags & 1u8) != 0u8
+    let f_rpcss = (oi_flags & 2u8) != 0u8
+    let f_object = (oi_flags & 4u8) != 0u8
+    let f_rpc_flags = (oi_flags & 8u8) != 0u8
+    let hdr_len = if f_rpc_flags { 10u64 } else { 6u64 }
+    let proc_stack = ndr_rd_u16(st, p_format, hdr_len - 2u64)?.to_u64()
+    if proc_stack > N132_MAX_STACK_BYTES { return .Err(RPC_BAD_STUB_DATA) }
+    let fmt = ndr_add64(p_format, hdr_len)?
+    let handle_fc = ndr_rd_u8(st, fmt, 0u64)?
+    if handle_fc == 0x32u8 {
+        let h_flags = ndr_rd_u8(st, fmt, 1u64)?
+        let h_off = ndr_rd_u16(st, fmt, 2u64)?.to_u64()
+        if h_off > N132_MAX_STACK_BYTES { return .Err(RPC_BAD_STUB_DATA) }
+        let tgt = ndr_add64(p_param_list, h_off)?
+        if (h_flags & 0x80u8) != 0u8 { tgt = ndr_rd_u64(st, tgt, 0u64)? }
+        ndr_access(st, tgt, 8u64, true)?
+        if n132_is_exec(tgt, 8u64) || ranges_overlap(tgt, 8u64, p_stub_msg, N132_STUB_MIN) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        raw_wr_u64(tgt, ndr_rd_u64(st, p_rpc_msg, 0u64)?)
+    }
+    if (ndr_type_flags(handle_fc) & 0x0100u32) != 0u32 {
+        fmt = ndr_add64(fmt, if handle_fc == 0x32u8 { 4u64 } else { 6u64 })?
+    }
+    if p_channel == 0u64 {
+        ndr_initialize(mut st, p_rpc_msg, p_stub_msg, p_stub_desc, .None)?
+    } else {
+        ndr_stub_initialize(mut st, p_rpc_msg, p_stub_msg, p_stub_desc, p_channel)?
+    }
+    ndr_access(st, p_stub_msg, N132_STUB_MIN, true)?
+    raw_wr_u64(p_stub_msg + N132_STUB_ARG_QUEUE, 0u64)
+    let xlat = 0u64
+    let rpcss_on = false
+    if f_full_ptr {
+        xlat = ndr_fp_init(mut st, 0u32, 1)?
+        raw_wr_u64(p_stub_msg + STUB_FULL_PTR, xlat)
+    }
+    raw_wr_u64(p_stub_msg + STUB_STACK_TOP, p_param_list)
+    if f_rpcss {
+        if ss_enable_stub(mut st, p_stub_msg) is .Err(e) {
+            n132_rollback(mut st, p_stub_msg, xlat, false)
+            return .Err(e)
+        }
+        rpcss_on = true
+    }
+    let res = n132_unmarshal_body(mut st, p_channel, p_rpc_msg, p_stub_msg, p_stub_desc, fmt, p_param_list, f_object)
+    if res.is_err() {
+        n132_rollback(mut st, p_stub_msg, xlat, rpcss_on)
+    }
+    res
+}
+
+priv fn n132_server_marshall(
+    mut st: Rpcrt4BState,
+    p_this: u64,
+    p_channel: u64,
+    p_stub_msg: u64,
+    p_format: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if p_stub_msg == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+    ndr_access(st, p_stub_msg, N132_STUB_MIN, true)?
+    if n132_is_exec(p_stub_msg, N132_STUB_MIN) { return .Err(RPC_BAD_STUB_DATA) }
+    if p_format != 0u64 { ndr_access(st, p_format, 2u64, false)? }
+    let token = ndr_rd_u64(st, p_stub_msg, N132_STUB_ARG_QUEUE)?
+    if token == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+    let rpc_msg = ndr_rd_u64(st, p_stub_msg, STUB_RPC_MSG)?
+    let .Some(q) = st.server_queues.remove(p_stub_msg) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if q.token != token || q.rpc_msg != rpc_msg || q.channel != p_channel {
+        st.server_queues.insert(p_stub_msg, move q)
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    raw_wr_u64(p_stub_msg + N132_STUB_ARG_QUEUE, 0u64)
+    raw_wr_u64(p_stub_msg + N132_STUB_MEMORY, 0u64)
+    raw_wr_u32(p_stub_msg + STUB_LENGTH, 0u32)
+    for i in 0u64..q.params.len() {
+        let e = q.params[i]
+        if !e.is_out { continue }
+        if e.is_return && e.is_basetype {
+            if e.basetype_code != 0x0Fu8 {
+                let next = ndr_add32(ndr_rd_u32(st, p_stub_msg, STUB_LENGTH)?, 16u32)?
+                raw_wr_u32(p_stub_msg + STUB_LENGTH, next)
+            }
+            continue
+        }
+        if !e.is_basetype {
+            let resolved = if e.is_by_value { e.arg_slot } else { ndr_rd_u64(st, e.arg_slot, 0u64)? }
+            e.arg_ptr = resolved
+            if e.is_return && ndr_rd_u8(st, e.type_format, 0u64)? == 0x30u8 && e.context_handle != 0u64 {
+                let uslot = ndr_add64(e.context_handle, 16u64)?
+                ndr_access(st, uslot, 8u64, true)?
+                raw_wr_u64(uslot, resolved)
+                e.arg_ptr = uslot
+            }
+            q.params[i] = e
+            let _ = ndr_type_dispatch(mut st, NDR_ACT_SIZE, false, p_stub_msg, e.arg_ptr, e.type_format)?
+        }
+    }
+    let requested = ndr_rd_u32(st, p_stub_msg, STUB_LENGTH)?
+    if p_channel == 0u64 {
+        ndr_access(st, rpc_msg, 0x50u64, true)?
+        let handle = ndr_rd_u64(st, rpc_msg, 0u64)?
+        let _ = ndr_get_buffer(mut st, p_stub_msg, requested, handle)?
+    } else {
+        if p_this == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+        ndr_stub_get(st, p_this, p_channel, p_stub_msg)?
+    }
+    for i in 0u64..q.params.len() {
+        let e = q.params[i]
+        if !e.is_out { continue }
+        raw_wr_u32(p_stub_msg + N132_STUB_PARAM_NUM, e.param_index.cast_unsigned())
+        if e.is_basetype {
+            ndr_simple(st, p_stub_msg, e.arg_ptr, e.basetype_code, true)?
+        } else {
+            let _ = ndr_type_dispatch(mut st, NDR_ACT_MARSHAL, false, p_stub_msg, e.arg_ptr, e.type_format)?
+        }
+    }
+    let final_msg = ndr_rd_u64(st, p_stub_msg, STUB_RPC_MSG)?
+    ndr_access(st, final_msg, 0x50u64, true)?
+    let buf_cur = ndr_rd_u64(st, p_stub_msg, STUB_BUFFER)?
+    let msg_buf = ndr_rd_u64(st, final_msg, 0x10u64)?
+    let cap = ndr_rd_u32(st, final_msg, 0x18u64)?.to_u64()
+    let used = ndr_sub64(buf_cur, msg_buf)?
+    if used > cap { return .Err(RPC_BAD_STUB_DATA) }
+    raw_wr_u32(final_msg + 0x18u64, used.to_u32())
+    .Ok(())
+}
+
+priv fn op_ndr_server_unmarshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    rpc_checked_i32(mut st, "NdrServerUnmarshall", n132_server_unmarshall(
+        mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(st, a, 4u64), win64_arg(st, a, 5u64)
+    ))
+}
+
+priv fn op_ndr_server_marshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    rpc_checked_unit(mut st, "NdrServerMarshall", n132_server_marshall(mut st, a.rcx, a.rdx, a.r8, a.r9))
+}
+
+priv fn op_rpc_register_async_info(mut st: Rpcrt4BState, state: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    i32_to_rax(rpc_status_res(async_update(mut st, state)))
+}

@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/usermarshal.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ndr_marshall.c (Copyright 2002 Greg
+// Turner, 2003-2006 CodeWeavers), include/rpcndr.h (Copyright 2000 Francois
+// Gouget), include/ndrtypes.h (Copyright 2006 Robert Shearman for CodeWeavers),
+// dlls/combase/usrmarshal.c, dlls/ole32/usrmarshal.c, and include/wtypes.idl
+// (Copyright 2005 Robert Shearman, 2009 Huw Davies).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local NDR32 `FC_USER_MARSHAL` dispatch with validated host builtin and
+/// guest callback routing.
+namespace win32_rpcrt4_b
+
+priv const UM_IGNORE_PTRS: u64 = 80u64
+priv const UM_PTR_MARK: u64 = 88u64
+priv const UM_PTR_LEN: u64 = 188u64
+priv const UM_QUADRUPLES: u64 = 104u64
+priv const UM_DIFF_MACHINE: u16 = 2u16
+priv const UM_IN_PROCESS: u16 = 3u16
+priv const WDT_INPROC_CALL: u32 = 0x4874_6457u32
+priv const WDT_REMOTE_CALL: u32 = 0x5274_6457u32
+
+priv const UM_OP_SIZE: u32 = 0u32
+priv const UM_OP_MARSHAL: u32 = 1u32
+priv const UM_OP_UNMARSHAL: u32 = 2u32
+priv const UM_OP_FREE: u32 = 3u32
+
+priv const UM_TGT_GUEST: u8 = 0u8
+priv const UM_TGT_BSTR: u8 = 1u8
+priv const UM_TGT_CLIPFORMAT: u8 = 2u8
+priv const UM_TGT_RESOURCE: u8 = 3u8
+priv const UM_TGT_STORAGE: u8 = 4u8
+priv const UM_TGT_AUTOMATION: u8 = 5u8
+priv const UM_TGT_HANDLE: u8 = 6u8
+
+@derive(Copy, Eq, Show)
+priv struct UmFormat {
+    address: u64
+    is_pointer: bool
+    align: u64
+    index: u64
+    native: u64
+    fixed: u64
+}
+
+priv struct UmCallback {
+    address: u64
+    kind: u8
+    dll: str
+    name: str
+    op: u32
+    flags: u32
+    stub: u64
+    format: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct UmWire {
+    cursor: u64
+    prefix_end: u64
+    mark: u64
+    body: u64
+    limit: u64
+}
+
+priv fn um_format_parse(st: Rpcrt4BState, address: u64) -> Result<UmFormat, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, address, 8u64, false)?
+    let fc = ndr_rd_u8(st, address, 0u64)?
+    let flags = ndr_rd_u8(st, address, 1u64)?
+    if fc != 0xB4u8 {
+        return .Err(RPC_INTERNAL_ERROR)
+    }
+    let align = (flags & 15u8).to_u64() + 1u64
+    let index = ndr_rd_u16(st, address, 2u64)?.to_u64()
+    let native = ndr_rd_u16(st, address, 4u64)?.to_u64()
+    let fixed = ndr_rd_u16(st, address, 6u64)?.to_u64()
+    if (align != 1u64 && align != 2u64 && align != 4u64 && align != 8u64)
+        || (flags & 0xC0u8) == 0xC0u8
+        || native == 0u64
+    {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if (flags & 0x30u8) != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let is_ptr = (flags & 0xC0u8) != 0u8
+    .Ok(UmFormat {
+        address: address
+        is_pointer: is_ptr
+        align: if is_ptr { 8u64 } else { align }
+        index: index
+        native: native
+        fixed: fixed
+    })
+}
+
+priv fn um_format_entry(st: Rpcrt4BState, f: UmFormat, stub: u64, op: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let desc = ndr_rd_u64(st, stub, STUB_DESC)?
+    let table = ndr_rd_u64(st, desc, UM_QUADRUPLES)?
+    ndr_rd_u64(st, table, (4u64 * f.index + op.to_u64()) * 8u64)
+}
+
+priv fn um_op_suffix(op: u32) -> str {
+    match op {
+        0u32 => "_UserSize"
+        1u32 => "_UserMarshal"
+        2u32 => "_UserUnmarshal"
+        _ => "_UserFree"
+    }
+}
+
+priv fn um_classify_builtin(native: u64, op: u32, dll: str, name: str) -> Option<u8> {
+    let suf = um_op_suffix(op)
+    if !name.ends_with(suf) {
+        return .None
+    }
+    let stem = name[0u64..(name.len() - suf.len())].clone()
+    let is_oleaut = dll == "oleaut32.dll"
+    let is_com = dll == "combase.dll" || dll == "ole32.dll"
+    let is_ole32 = dll == "ole32.dll"
+    if native == 2u64 && is_com && stem == "CLIPFORMAT" {
+        return .Some(UM_TGT_CLIPFORMAT)
+    }
+    if native == 24u64 {
+        if is_oleaut && stem == "VARIANT" { return .Some(UM_TGT_AUTOMATION) }
+        if is_ole32 && stem == "STGMEDIUM" { return .Some(UM_TGT_STORAGE) }
+        return .None
+    }
+    if native != 8u64 {
+        return .None
+    }
+    if is_oleaut && stem == "BSTR" { return .Some(UM_TGT_BSTR) }
+    if is_oleaut && stem == "LPSAFEARRAY" { return .Some(UM_TGT_AUTOMATION) }
+    if is_ole32 && stem == "SNB" { return .Some(UM_TGT_STORAGE) }
+    if is_com && (stem == "HGLOBAL" || stem == "HBITMAP" || stem == "HPALETTE") {
+        return .Some(UM_TGT_RESOURCE)
+    }
+    if is_ole32 && (stem == "HENHMETAFILE" || stem == "HMETAFILE" || stem == "HMETAFILEPICT") {
+        return .Some(UM_TGT_RESOURCE)
+    }
+    if is_com && (stem == "HACCEL" || stem == "HBRUSH" || stem == "HDC"
+        || stem == "HICON" || stem == "HMENU" || stem == "HWND")
+    {
+        return .Some(UM_TGT_HANDLE)
+    }
+    .None
+}
+
+priv fn um_probe_thunk(address: u64, dll: str, stem: str, suf: str) -> Option<str> needs { Rpcrt4BHost } {
+    let full = "${stem}${suf}"
+    if Rpcrt4BHost.builtin_thunk(dll, full) == .Some(address) {
+        return .Some(move full)
+    }
+    .None
+}
+
+priv fn um_resolve_target(address: u64, native: u64, op: u32) -> Result<(u8, str, str), i32> needs { Rpcrt4BHost } {
+    if address == 0u64 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if Rpcrt4BHost.resolve_user_marshal_builtin(address) is .Some((dll, name)) {
+        if um_classify_builtin(native, op, dll, name) is .Some(kind) {
+            return .Ok((kind, move dll, move name))
+        }
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let suf = um_op_suffix(op)
+    let dlls: [str; 3] = ["oleaut32.dll", "combase.dll", "ole32.dll"]
+    let stems: [str; 18] = [
+        "BSTR", "VARIANT", "LPSAFEARRAY", "CLIPFORMAT", "STGMEDIUM", "SNB",
+        "HGLOBAL", "HBITMAP", "HPALETTE", "HENHMETAFILE", "HMETAFILE", "HMETAFILEPICT",
+        "HACCEL", "HBRUSH", "HDC", "HICON", "HMENU", "HWND"
+    ]
+    for di in 0u64..3u64 {
+        let dll = dlls[di]
+        for si in 0u64..18u64 {
+            if um_probe_thunk(address, dll, stems[si], suf) is .Some(full) {
+                if um_classify_builtin(native, op, dll, full) is .Some(kind) {
+                    return .Ok((kind, dll.clone(), move full))
+                }
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+    }
+    if Rpcrt4BHost.valid_callback(address) {
+        return .Ok((UM_TGT_GUEST, "", ""))
+    }
+    .Err(RPC_BAD_STUB_DATA)
+}
+
+priv fn um_cb_resolve(st: Rpcrt4BState, stub: u64, fmt: UmFormat, op: u32) -> Result<UmCallback, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let address = um_format_entry(st, fmt, stub, op)?
+    let (kind, dll, name) = um_resolve_target(address, fmt.native, op)?
+    let message = ndr_rd_u64(st, stub, 0u64)?
+    let rep = ndr_rd_u32(st, message, 8u64)?
+    let ctx = ndr_rd_u32(st, stub, STUB_DEST_CONTEXT)?
+    if kind == UM_TGT_RESOURCE && (ctx & 0xFFFFu32) > 4u32 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok(UmCallback {
+        address: address
+        kind: kind
+        dll: move dll
+        name: move name
+        op: op
+        flags: (rep << 16u32) | (ctx & 0xFFFFu32)
+        stub: stub
+        format: fmt.address
+    })
+}
+
+priv fn um_cb_object(st: Rpcrt4BState, cb: UmCallback, fmt: UmFormat, memory: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let replacing = cb.op == UM_OP_FREE || cb.op == UM_OP_UNMARSHAL
+    ndr_access(st, memory, fmt.native, replacing)?
+    let low_flags = low_u16(cb.flags.to_u64())
+    if cb.kind == UM_TGT_CLIPFORMAT && !replacing && low_flags == UM_DIFF_MACHINE {
+        if ndr_rd_u16(st, memory, 0u64)? >= 0xC000u16 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+    }
+    if cb.kind == UM_TGT_RESOURCE {
+        if cb.op == UM_OP_FREE {
+            return .Ok(0u64)
+        }
+        let val = ndr_rd_u64(st, memory, 0u64)?
+        if cb.op == UM_OP_UNMARSHAL && val != 0u64 && low_flags != UM_IN_PROCESS {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        return .Ok(0u64)
+    }
+    if cb.kind != UM_TGT_BSTR {
+        return .Ok(0u64)
+    }
+    let string_va = ndr_rd_u64(st, memory, 0u64)?
+    if string_va == 0u64 {
+        return .Ok(0u64)
+    }
+    let prefix = ndr_sub64(string_va, 4u64)?
+    let bytes = ndr_rd_u32(st, prefix, 0u64)?.to_u64()
+    let padded = bytes + (bytes & 1u64)
+    if replacing {
+        let .Some(size) = known_heap_size(st, prefix) else {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let end = ndr_add64(prefix, size)?
+        let mem_end = ndr_add64(memory, 8u64)?
+        if size < 6u64 + padded || (memory < end && prefix < mem_end) {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    } else if padded > NDR_LIMIT {
+        return .Err(RPC_BAD_STUB_DATA)
+    } else if cb.op == UM_OP_MARSHAL {
+        ndr_access(st, string_va, padded, false)?
+    }
+    .Ok(padded)
+}
+
+priv fn um_cb_expected_end(st: Rpcrt4BState, cb: UmCallback, start: u64, limit: u64, payload: u64) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let wire = ndr_next_mult(start, 4u64)?
+    if cb.kind == UM_TGT_GUEST || cb.kind == UM_TGT_AUTOMATION || cb.kind == UM_TGT_STORAGE || cb.kind == UM_TGT_RESOURCE {
+        return .Ok(.None)
+    }
+    let low_flags = low_u16(cb.flags.to_u64())
+    let size = 0u64
+    if cb.kind == UM_TGT_HANDLE || cb.kind == UM_TGT_CLIPFORMAT {
+        let e8 = ndr_add64(wire, 8u64)?
+        if e8 > limit { return .Err(RPC_BAD_STUB_DATA) }
+        if cb.op == UM_OP_UNMARSHAL {
+            let tag = ndr_rd_u32(st, wire, 0u64)?
+            if tag == WDT_INPROC_CALL {
+                let _ = tag
+            } else if tag == WDT_REMOTE_CALL && cb.kind == UM_TGT_CLIPFORMAT {
+                return .Err(RPC_CANNOT_SUPPORT)
+            } else {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        } else if cb.kind == UM_TGT_HANDLE && low_flags == UM_DIFF_MACHINE {
+            return .Err(RPC_INVALID_TAG)
+        }
+        size = 8u64
+    } else if cb.kind == UM_TGT_BSTR {
+        if cb.op == UM_OP_UNMARSHAL {
+            let e12 = ndr_add64(wire, 12u64)?
+            if e12 > limit { return .Err(RPC_BAD_STUB_DATA) }
+            let units = ndr_rd_u32(st, wire, 0u64)?
+            let bytes = ndr_rd_u32(st, wire, 4u64)?
+            let actual = ndr_rd_u32(st, wire, 8u64)?
+            let expected = if bytes == 0xFFFF_FFFFu32 { 0u32 } else { ((bytes.to_u64() + 1u64) / 2u64).to_u32() }
+            if units != actual || units != expected || units.to_u64() > NDR_LIMIT / 2u64 {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            size = 12u64 + units.to_u64() * 2u64
+        } else {
+            size = 12u64 + payload
+        }
+    }
+    let next = ndr_add64(wire, size)?
+    if next > limit {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if cb.op != UM_OP_SIZE {
+        ndr_access(st, start, next - start, cb.op == UM_OP_MARSHAL)?
+    }
+    .Ok(.Some(next))
+}
+
+priv fn um_cb_call(
+    mut st: Rpcrt4BState,
+    cb: UmCallback,
+    fmt: UmFormat,
+    start: u64,
+    memory: u64,
+    expected: Option<u64>
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if expected is .Some(end) {
+        if cb.kind == UM_TGT_BSTR || cb.kind == UM_TGT_CLIPFORMAT || cb.kind == UM_TGT_HANDLE {
+            let padded = um_cb_object(st, cb, fmt, memory)?
+            if um_cb_expected_end(st, cb, start, end, padded)? != .Some(end) {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+    }
+    let cb_va = scratch_alloc(mut st, 48u64)
+    if cb_va == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    raw_wr_u32(cb_va, cb.flags)
+    raw_wr_u32(cb_va + 4u64, 0u32)
+    raw_wr_u64(cb_va + 8u64, cb.stub)
+    raw_wr_u64(cb_va + 16u64, 0u64)
+    raw_wr_u32(cb_va + 24u64, 0x5553_5243u32) // USER_MARSHAL_CB_SIGNATURE
+    raw_wr_u32(cb_va + 28u64, cb.op)
+    raw_wr_u64(cb_va + 32u64, cb.format)
+    raw_wr_u64(cb_va + 40u64, 0u64)
+    let a1 = if cb.op == UM_OP_FREE { memory } else { start }
+    let a2 = if cb.op == UM_OP_FREE { 0u64 } else { memory }
+    let res: Result<u64, i32> = if cb.kind == UM_TGT_GUEST {
+        if !Rpcrt4BHost.valid_callback(cb.address) {
+            .Err(RPC_BAD_STUB_DATA)
+        } else {
+            let r = Rpcrt4BHost.call_guest8(cb.address, cb_va, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)
+            .Ok(if cb.op == UM_OP_SIZE { low_u32(r).to_u64() } else { r })
+        }
+    } else {
+        Rpcrt4BHost.call_user_marshal_builtin(cb.dll, cb.name, cb_va, a1, a2)
+    }
+    scratch_free(mut st, cb_va)
+    res
+}
+
+priv fn um_wire_plan(st: Rpcrt4BState, stub: u64, fmt: UmFormat, op_opt: Option<u32>) -> Result<UmWire, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let writing = op_opt == .Some(UM_OP_MARSHAL)
+    let head = if fmt.is_pointer {
+        ndr_window(st, stub, 4u64, 4u64, writing)?
+    } else {
+        ndr_window(st, stub, 1u64, 0u64, writing)?
+    }
+    let mark = if fmt.is_pointer && op_opt.is_some() {
+        ndr_access(st, stub, UM_PTR_MARK + 8u64, true)?
+        ndr_rd_u64(st, stub, UM_PTR_MARK)?
+    } else {
+        0u64
+    }
+    let origin = if mark == 0u64 { head.next } else { mark }
+    if origin < head.next {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let body = ndr_next_mult(origin, fmt.align)?
+    let limit = head.limit
+    if op_opt.is_some() {
+        let rpc = ndr_rd_u64(st, stub, 0u64)?
+        let base = ndr_rd_u64(st, rpc, 16u64)?
+        if base != 0u64 {
+            let size = ndr_rd_u32(st, rpc, 24u64)?.to_u64()
+            if head.cursor < base {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            let rpc_end = ndr_add64(base, size)?
+            if rpc_end < limit {
+                limit = rpc_end
+            }
+        }
+    }
+    let min_bytes = if fmt.fixed == 0u64 { 1u64 } else { fmt.fixed }
+    let minimum = ndr_add64(body, min_bytes)?
+    if minimum > limit {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    ndr_access(st, origin, minimum - origin, writing)?
+    .Ok(UmWire { cursor: head.cursor, prefix_end: head.next, mark: mark, body: body, limit: limit })
+}
+
+priv fn um_wire_enter(w: UmWire, stub: u64, writing: bool) needs { port_guest_mem.GuestMemSys } {
+    if writing {
+        if w.prefix_end != w.cursor {
+            let prefix = w.prefix_end - 4u64
+            raw_zero(w.cursor, prefix - w.cursor)
+            raw_wr_u32(prefix, 0x7265_7355u32) // "User"
+        }
+        let pad = if w.mark == 0u64 { w.prefix_end } else { w.mark }
+        raw_zero(pad, w.body - pad)
+    }
+    if w.mark != 0u64 {
+        raw_wr_u64(stub + UM_PTR_MARK, 0u64)
+    }
+    raw_wr_u64(stub + STUB_BUFFER, w.body)
+}
+
+priv fn um_wire_finish(st: Rpcrt4BState, w: UmWire, stub: u64, writing: bool, res: Result<u64, i32>, expected: Option<u64>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, if w.mark != 0u64 { UM_PTR_MARK + 8u64 } else { STUB_BUFFER + 8u64 }, true)?
+    let checked: Result<u64, i32> = match res {
+        .Err(e) => .Err(e)
+        .Ok(end) => {
+            let bad_exp = match expected {
+                .Some(n) => n != end
+                .None => false
+            }
+            if end < w.body || end > w.limit || bad_exp {
+                .Err(RPC_BAD_STUB_DATA)
+            } else {
+                match ndr_window(st, stub, 1u64, 0u64, writing) {
+                    .Err(e) => .Err(e)
+                    .Ok(cur) => if cur.cursor < w.body || cur.cursor > end || end > cur.limit {
+                        .Err(RPC_BAD_STUB_DATA)
+                    } else {
+                        match ndr_access(st, w.body, end - w.body, writing) {
+                            .Err(e) => .Err(e)
+                            .Ok(()) => .Ok(end)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match checked {
+        .Ok(end) => {
+            if w.mark != 0u64 {
+                raw_wr_u64(stub + UM_PTR_MARK, end)
+                raw_wr_u64(stub + STUB_BUFFER, w.prefix_end)
+            } else {
+                raw_wr_u64(stub + STUB_BUFFER, end)
+            }
+            .Ok(0u64)
+        }
+        .Err(code) => {
+            raw_wr_u64(stub + STUB_BUFFER, w.cursor)
+            if w.mark != 0u64 {
+                raw_wr_u64(stub + UM_PTR_MARK, w.mark)
+            }
+            .Err(code)
+        }
+    }
+}
+
+priv fn ndr_um_buffer_size(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fmt = um_format_parse(st, format)?
+    ndr_access(st, stub, UM_PTR_LEN + 4u64, true)?
+    let prev = ndr_rd_u32(st, stub, STUB_LENGTH)?
+    let flat = prev
+    let deferred = 0u32
+    if fmt.is_pointer {
+        flat = ndr_add32(ndr_next_mult32(flat, 4u32)?, 4u32)?
+        if ndr_rd_u32(st, stub, UM_IGNORE_PTRS)? != 0u32 {
+            raw_wr_u32(stub + STUB_LENGTH, flat)
+            return .Ok(())
+        }
+        deferred = ndr_rd_u32(st, stub, UM_PTR_LEN)?
+    }
+    let start0 = if deferred != 0u32 { deferred } else { flat }
+    let start = ndr_next_mult32(start0, fmt.align.to_u32())?
+    let next = if fmt.fixed != 0u64 {
+        ndr_add32(start, fmt.fixed.to_u32())?
+    } else {
+        let cb = um_cb_resolve(st, stub, fmt, UM_OP_SIZE)?
+        let padded = um_cb_object(st, cb, fmt, memory)?
+        let expected = um_cb_expected_end(st, cb, start.to_u64(), 0xFFFF_FFFFu64, padded)?
+        raw_wr_u32(stub + STUB_LENGTH, start)
+        if deferred != 0u32 {
+            raw_wr_u32(stub + UM_PTR_LEN, 0u32)
+        }
+        let res = um_cb_call(mut st, cb, fmt, start.to_u64(), memory, expected)
+        ndr_access(st, stub, UM_PTR_LEN + 4u64, true)?
+        raw_wr_u32(stub + STUB_LENGTH, prev)
+        if deferred != 0u32 {
+            raw_wr_u32(stub + UM_PTR_LEN, deferred)
+        }
+        let n = res?
+        let bad_exp = match expected {
+            .Some(e) => e != n
+            .None => false
+        }
+        if n < start.to_u64() || bad_exp {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        ndr_try_u32(n)?
+    }
+    if deferred != 0u32 {
+        raw_wr_u32(stub + UM_PTR_LEN, next)
+        raw_wr_u32(stub + STUB_LENGTH, flat)
+    } else {
+        raw_wr_u32(stub + STUB_LENGTH, next)
+    }
+    .Ok(())
+}
+
+priv fn ndr_um_memory_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fmt = um_format_parse(st, format)?
+    ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
+    let total = ndr_add32(ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)?, fmt.native.to_u32())?
+    let end = if fmt.is_pointer && ndr_rd_u32(st, stub, UM_IGNORE_PTRS)? != 0u32 {
+        ndr_window(st, stub, 4u64, 4u64, false)?.next
+    } else if fmt.fixed != 0u64 {
+        ndr_add64(um_wire_plan(st, stub, fmt, .None)?.body, fmt.fixed)?
+    } else {
+        let cb = um_cb_resolve(st, stub, fmt, UM_OP_UNMARSHAL)?
+        let wire = um_wire_plan(st, stub, fmt, .Some(UM_OP_UNMARSHAL))?
+        if wire.mark != 0u64 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let .Some(e) = um_cb_expected_end(st, cb, wire.body, wire.limit, 0u64)? else {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        e
+    }
+    raw_wr_u32(stub + STUB_MEMORY_SIZE, total)
+    raw_wr_u64(stub + STUB_BUFFER, end)
+    .Ok(total)
+}
+
+priv fn um_transfer(mut st: Rpcrt4BState, stub: u64, value: u64, format: u64, must_alloc: Option<bool>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fmt = um_format_parse(st, format)?
+    let writing = must_alloc.is_none()
+    let op = if writing { UM_OP_MARSHAL } else { UM_OP_UNMARSHAL }
+    let cb = um_cb_resolve(st, stub, fmt, op)?
+    let wire = um_wire_plan(st, stub, fmt, .Some(op))?
+    let memory = match must_alloc {
+        .None => value
+        .Some(force) => {
+            ndr_access(st, value, 8u64, true)?
+            if force { 0u64 } else { ndr_rd_u64(st, value, 0u64)? }
+        }
+    }
+    let fresh = !writing && memory == 0u64
+    let padded = if fresh { 0u64 } else { um_cb_object(st, cb, fmt, memory)? }
+    let predicted = um_cb_expected_end(st, cb, wire.body, wire.limit, padded)?
+    let expected = if fmt.fixed == 0u64 {
+        predicted
+    } else {
+        let fixed_end = ndr_add64(wire.body, fmt.fixed)?
+        if predicted is .Some(n) {
+            if n != fixed_end { return .Err(RPC_BAD_STUB_DATA) }
+        }
+        Option.Some(fixed_end)
+    }
+    if fresh {
+        memory = ndr_allocate(mut st, stub, fmt.native)?
+        ndr_access(st, value, 8u64, true)?
+        if um_format_parse(st, format)? != fmt
+            || um_format_entry(st, fmt, stub, op)? != cb.address
+            || um_wire_plan(st, stub, fmt, .Some(op))? != wire
+        {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        raw_zero(memory, fmt.native)
+        raw_wr_u64(value, memory)
+    }
+    um_wire_enter(wire, stub, writing)
+    let res = um_cb_call(mut st, cb, fmt, wire.body, memory, expected)
+    um_wire_finish(st, wire, stub, writing, res, expected)
+}
+
+priv fn ndr_um_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    um_transfer(mut st, stub, memory, format, .None)
+}
+
+priv fn ndr_um_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    um_transfer(mut st, stub, slot, format, .Some(force))
+}
+
+priv fn ndr_um_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fmt = um_format_parse(st, format)?
+    let cb = um_cb_resolve(st, stub, fmt, UM_OP_FREE)?
+    let _ = um_cb_object(st, cb, fmt, memory)?
+    let _ = um_cb_call(mut st, cb, fmt, 0u64, memory, .None)?
+    .Ok(())
+}

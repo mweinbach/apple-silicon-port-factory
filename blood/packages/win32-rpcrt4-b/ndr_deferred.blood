@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/stub/complex/{deferred.rs,deferred/array.rs}.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ndr_marshall.c (Copyright 2002 Greg
+// Turner, 2003-2006 CodeWeavers) and tools/widl/typegen.c (Copyright 2005-2006
+// Eric Kohl and Robert Shearman). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 pointer-bearing complex records and arrays with deferred bodies.
+namespace win32_rpcrt4_b
+
+priv const FC_POINTER_BYTE: u8 = 0x36u8
+
+@derive(Copy, Eq, Show)
+priv struct DefArrayBounds {
+    count: u64
+    conformant: bool
+    slot: Option<u64>
+}
+
+@derive(Eq, Show)
+priv struct DefPointer {
+    offset: u64
+    id: u64
+    is_object: bool
+    align: u64
+    value: NdrField
+    text: Option<ValLayout>
+    address: u64
+    payload: Option<u64>
+}
+
+priv struct DefRecord {
+    plan: NdrComplexPlan
+    pointers: Vec<DefPointer>
+    array: Option<DefArrayBounds>
+    cursor: u64
+    body: u64
+    end: u64
+}
+
+priv fn def_arr_bounds_parse(st: Rpcrt4BState, stub: u64, format: u64, stride: u64) -> Result<DefArrayBounds, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let variance = 4u64 + stride
+    if ndr_rd_u32(st, format, variance)? != 0xFFFF_FFFFu32
+        || (stride == 6u64 && ndr_rd_u16(st, format, variance + 4u64)? != 0u16)
+    {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let default_c = ndr_rd_u16(st, format, 2u64)?.to_u64()
+    let flags = if stride == 6u64 { ndr_rd_u16(st, format, 8u64)? } else { 0u16 }
+    if ndr_rd_u32(st, format, 4u64)? == 0xFFFF_FFFFu32 {
+        if default_c == 0u64 {
+            return .Err(RPC_INVALID_BOUND)
+        }
+        if flags != 0u16 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        return .Ok(DefArrayBounds { count: default_c, conformant: false, slot: .None })
+    }
+    if default_c != 0u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let b = ndr_bound_parse(st, format, 4u64)?
+    if b.kind == 0u8 && flags == 0u16 {
+        return .Ok(DefArrayBounds { count: b.fixed, conformant: true, slot: .None })
+    }
+    if b.kind == 2u8
+        && (b.ty == 0x28u8 || b.ty == 0x29u8)
+        && b.op == 0u8
+        && b.offset >= 0
+        && (b.offset % 8i16) == 0
+        && (stride == 4u64 || flags == 1u16)
+    {
+        let stack = ndr_rd_u64(st, stub, STUB_STACK_TOP)?
+        if stack == 0u64 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let off = b.offset.to_i64().cast_unsigned()
+        let count = ndr_rd_u32(st, stack, off)?.to_u64()
+        let slot = ndr_add64(stack, off)?
+        return .Ok(DefArrayBounds { count: count, conformant: true, slot: .Some(slot) })
+    }
+    .Err(RPC_CANNOT_SUPPORT)
+}
+
+priv fn def_arr_element_off(st: Rpcrt4BState, stub: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_rd_u8(st, stub, STUB_INCREMENT)? {
+        0u8 => .Ok(12u64)
+        2u8 => .Ok(16u64)
+        _ => .Err(RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn def_arr_embedded(st: Rpcrt4BState, format: u64, at: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_relative(format, at + 2u64, ndr_rd_i16(st, format, at + 2u64)?)
+}
+
+priv fn ndr_def_present(st: Rpcrt4BState, is_arr: bool, stub: u64, format: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    if !is_arr && fc == 0x1Au8 {
+        return .Ok(ndr_rd_u16(st, format, 6u64)? != 0u16)
+    }
+    if is_arr && fc == 0x21u8 {
+        let at = def_arr_element_off(st, stub)?
+        let efc = ndr_rd_u8(st, format, at)?
+        if efc == 0x12u8 || efc == 0x13u8 {
+            return .Ok(true)
+        }
+        if efc == 0x4Cu8 {
+            let target = def_arr_embedded(st, format, at)?
+            return .Ok(ndr_rd_u8(st, target, 0u64)? == 0x1Au8 && ndr_rd_u16(st, target, 6u64)? != 0u16)
+        }
+    }
+    .Ok(false)
+}
+
+priv fn def_ptr_parse(st: Rpcrt4BState, stub: u64, field: NdrField, description: u64) -> Result<DefPointer, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let kind = ndr_rd_u8(st, description, 0u64)?
+    let flags = ndr_rd_u8(st, description, 1u64)?
+    if (kind != 0x12u8 && kind != 0x13u8) || (flags != 0u8 && flags != 8u8) {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let anchor = ndr_add64(description, 2u64)?
+    let format = if flags == 8u8 {
+        anchor
+    } else {
+        ndr_relative(anchor, 0u64, ndr_rd_i16(st, anchor, 0u64)?)?
+    }
+    let fc = ndr_rd_u8(st, format, 0u64)?
+    let text: Option<ValLayout> = .None
+    let align = 1u64
+    let bytes = 0u64
+    let native = 0u64
+    if fc == 0x22u8 || fc == 0x25u8 {
+        let f1 = ndr_rd_u8(st, format, 1u64)?
+        if f1 != 0u8 && f1 != 0x5Cu8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let layout = ndr_val_layout_parse(st, stub, format, VAL_CONF_STRING)?
+        if layout.maximum.kind != 1u8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        align = 4u64
+        bytes = 0u64
+        native = layout.unit
+        text = .Some(layout)
+    } else if (fc == 0x15u8 || fc == 0x1Du8 || fc == 0x1Eu8) && flags == 0u8 {
+        let (a, b) = ndr_val_flat_arm(st, stub, format)?
+        align = a
+        bytes = b
+        native = b
+    } else {
+        let (w, n) = ndr_scalar_layout(fc)?
+        align = w
+        bytes = w
+        native = n
+    }
+    .Ok(DefPointer {
+        offset: field.memory
+        id: field.wire
+        is_object: kind == 0x13u8
+        align: align
+        value: NdrField { memory: 0u64, wire: 0u64, native: native, bytes: bytes, fc: fc }
+        text: text
+        address: 0u64
+        payload: .None
+    })
+}
+
+priv fn def_parse_struct(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(offset) = cplx_pointer_table(st, stub, ndr_rd_u16(st, format, 6u64)?)? else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    ndr_access(st, format, offset, false)?
+    let plan = cplx_plan_parse_body(st, false, stub, format, .Some(offset))?
+    let count = 0u64
+    for i in 0u64..plan.fields.len() {
+        if plan.fields[i].fc == FC_POINTER_BYTE {
+            count = count + 1u64
+        }
+    }
+    ndr_access(st, format, offset + count * 4u64, false)?
+    let pointers: Vec<DefPointer> = Vec.with_capacity(count)
+    for i in 0u64..plan.fields.len() {
+        let f = plan.fields[i]
+        if f.fc == FC_POINTER_BYTE {
+            let desc_va = format + offset + pointers.len() * 4u64
+            pointers.push(def_ptr_parse(st, stub, f, desc_va)?)
+        }
+    }
+    .Ok(DefRecord {
+        plan: move plan
+        pointers: move pointers
+        array: .None
+        cursor: 0u64
+        body: 0u64
+        end: 0u64
+    })
+}
+
+priv fn def_parse_arr_elem_ptr(st: Rpcrt4BState, stub: u64, description: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    cplx_independent(st, stub)?
+    let field = NdrField { memory: 0u64, wire: 0u64, native: 8u64, bytes: 4u64, fc: FC_POINTER_BYTE }
+    let value = def_ptr_parse(st, stub, field, description)?
+    let fields: Vec<NdrField> = [field]
+    let pointers: Vec<DefPointer> = [value]
+    .Ok(DefRecord {
+        plan: NdrComplexPlan {
+            is_arr: false, align: 4u64, native: 8u64, bytes: 4u64,
+            fields: move fields, checks: corr_checks_empty(),
+            default_count: 1u64, maximum: .None, actual: .None
+        }
+        pointers: move pointers
+        array: .None
+        cursor: 0u64
+        body: 0u64
+        end: 0u64
+    })
+}
+
+priv fn def_parse_array(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let at = def_arr_element_off(st, stub)?
+    let bounds = def_arr_bounds_parse(st, stub, format, (at - 4u64) / 2u64)?
+    let count = bounds.count
+    let align = ndr_rd_u8(st, format, 1u64)?.to_u64() + 1u64
+    ndr_access(st, format, at + 5u64, false)?
+    let efc = ndr_rd_u8(st, format, at)?
+    let rec = if efc == 0x12u8 || efc == 0x13u8 {
+        def_parse_arr_elem_ptr(st, stub, ndr_add64(format, at)?)?
+    } else if efc == 0x4Cu8 && ndr_rd_u8(st, format, at + 1u64)? == 0u8 {
+        let target = def_arr_embedded(st, format, at)?
+        if ndr_rd_u8(st, target, 0u64)? != 0x1Au8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        def_parse_struct(st, stub, target)?
+    } else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let stop = at + 4u64 + (if ndr_rd_u8(st, format, at + 4u64)? == 0x5Cu8 { 1u64 } else { 0u64 })
+    if ndr_rd_u8(st, format, stop)? != 0x5Bu8
+        || rec.plan.align != align
+        || (rec.plan.bytes % align) != 0u64
+    {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    rec.array = .Some(bounds)
+    if count == 0u64 {
+        rec.plan.fields.clear()
+        rec.pointers.clear()
+        rec.plan.native = 0u64
+        rec.plan.bytes = 0u64
+        return .Ok(move rec)
+    }
+    let width = rec.plan.bytes
+    let native = rec.plan.native
+    let nf = rec.plan.fields.len()
+    let np = rec.pointers.len()
+    let .Some(sf) = checked_mul64(nf, 40u64) else { return .Err(RPC_INVALID_BOUND) }
+    let .Some(sp) = checked_mul64(np, 128u64) else { return .Err(RPC_INVALID_BOUND) }
+    let .Some(scratch_sz) = checked_add64(sf, sp) else { return .Err(RPC_INVALID_BOUND) }
+    if scratch_sz == 0u64 || native == 0u64 || width == 0u64 {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    if count > NDR_LIMIT / scratch_sz || count > NDR_LIMIT / native || count > NDR_LIMIT / width {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    for i in 1u64..count {
+        for j in 0u64..nf {
+            let f = rec.plan.fields[j]
+            rec.plan.fields.push(NdrField {
+                memory: f.memory + i * native
+                wire: f.wire + i * width
+                native: f.native
+                bytes: f.bytes
+                fc: f.fc
+            })
+        }
+        for j in 0u64..np {
+            let p = rec.pointers[j]
+            rec.pointers.push(DefPointer {
+                offset: p.offset + i * native
+                id: p.id + i * width
+                is_object: p.is_object
+                align: p.align
+                value: p.value
+                text: p.text
+                address: 0u64
+                payload: .None
+            })
+        }
+    }
+    rec.plan.native = native * count
+    rec.plan.bytes = width * count
+    .Ok(move rec)
+}
+
+priv fn def_parse(st: Rpcrt4BState, stub: u64, format: u64) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_rd_u8(st, format, 0u64)? == 0x21u8 {
+        return def_parse_array(st, stub, format)
+    }
+    def_parse_struct(st, stub, format)
+}
+
+priv fn ndr_def_array_plan(st: Rpcrt4BState, stub: u64, format: u64) -> Result<(NdrComplexPlan, u64, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rec = def_parse_array(st, stub, format)?
+    let .Some(arr) = rec.array else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok((move rec.plan, arr.count, arr.conformant))
+}
+
+priv fn def_locate(st: Rpcrt4BState, move rec: DefRecord, stub: u64, cursor: u64, source: Option<u64>) -> Result<DefRecord, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if rec.array.is_some() {
+        ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+    }
+    rec.cursor = cursor
+    let values = cursor
+    if rec.array is .Some(arr) {
+        if arr.conformant {
+            let cnt_va = ndr_next_mult(cursor, 4u64)?
+            values = ndr_add64(cnt_va, 4u64)?
+            if source.is_none() {
+                let _ = ndr_window(st, stub, 1u64, values - cursor, false)?
+                if ndr_rd_u32(st, cnt_va, 0u64)?.to_u64() != arr.count {
+                    return .Err(RPC_INVALID_BOUND)
+                }
+            }
+        }
+    }
+    let (_, body) = cplx_head(rec.plan, values)?
+    rec.body = body
+    rec.end = ndr_add64(body, rec.plan.bytes)?
+    let limit = match source {
+        .Some(memory) => {
+            if rec.plan.native != 0u64 {
+                ndr_access(st, memory, rec.plan.native, false)?
+            }
+            std.u64.MAX
+        }
+        .None => ndr_window(st, stub, 1u64, rec.end - cursor, false)?.limit
+    }
+    let native_sum = rec.plan.native
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        let present = match source {
+            .Some(memory) => {
+                p.address = ndr_rd_u64(st, memory, p.offset)?
+                p.address != 0u64
+            }
+            .None => ndr_rd_u32(st, rec.body, p.id)? != 0u32
+        }
+        if present {
+            if p.text is .Some(tl) {
+                ndr_access(st, stub, STUB_OFFSET + 8u64, true)?
+                let span = if source.is_some() {
+                    let cnts = val_layout_input_counts(st, tl, stub, p.address)?
+                    val_layout_span(tl, rec.end, cnts)?
+                } else {
+                    let (_, sp) = val_layout_wire_at(st, tl, stub, rec.end, limit)?
+                    sp
+                }
+                rec.end = span.end
+                p.payload = .Some(span.data)
+                let nb = span.end - span.data
+                p.value = NdrField { memory: 0u64, wire: 0u64, native: nb, bytes: nb, fc: p.value.fc }
+            } else {
+                let payload = ndr_next_mult(rec.end, p.align)?
+                rec.end = ndr_add64(payload, p.value.bytes)?
+                p.payload = .Some(payload)
+            }
+            native_sum = ndr_add64(native_sum, p.value.native)?
+            if native_sum > NDR_LIMIT || rec.end - cursor > NDR_LIMIT {
+                return .Err(RPC_INVALID_BOUND)
+            }
+        }
+        rec.pointers[i] = p
+    }
+    if source.is_none() {
+        let _ = ndr_window(st, stub, 1u64, rec.end - cursor, false)?
+        for i in 0u64..rec.plan.fields.len() {
+            let f = rec.plan.fields[i]
+            if f.fc == 13u8 && ndr_rd_u16(st, rec.body, f.wire)? > 0x7FFFu16 {
+                return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+            }
+        }
+    }
+    .Ok(move rec)
+}
+
+priv fn def_native_size(rec: DefRecord, old: u32) -> Result<u32, i32> {
+    let total = ndr_add32(old, rec.plan.native.to_u32())?
+    if rec.array.is_some() {
+        return .Ok(total)
+    }
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        if p.payload.is_some() {
+            let native = p.value.native.to_u32()
+            let fc = p.value.fc
+            let alignment = if p.text.is_some() {
+                1u32
+            } else if fc == 0x15u8 || fc == 0x1Du8 || fc == 0x1Eu8 {
+                p.align.to_u32()
+            } else {
+                native
+            }
+            total = ndr_add32(ndr_next_mult32(total, alignment)?, native)?
+        }
+    }
+    .Ok(total)
+}
+
+priv fn def_save_counts(rec: DefRecord, stub: u64) needs { port_guest_mem.GuestMemSys } {
+    if rec.array is .Some(arr) {
+        raw_wr_u64(stub + STUB_MAX_COUNT, arr.count)
+        raw_wr_u32(stub + STUB_OFFSET, 0u32)
+        raw_wr_u32(stub + STUB_OFFSET + 4u64, arr.count.to_u32())
+        return
+    }
+    let idx = rec.pointers.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let p = rec.pointers[idx]
+        if p.text is .Some(tl) {
+            if p.payload.is_some() {
+                let units = p.value.bytes / tl.unit
+                raw_wr_u64(stub + STUB_MAX_COUNT, units)
+                raw_wr_u32(stub + STUB_OFFSET, 0u32)
+                raw_wr_u32(stub + STUB_OFFSET + 4u64, units.to_u32())
+                break
+            }
+        }
+    }
+}
+
+priv fn def_ranges_add(mut rs: Vec<(u64, u64)>, addr: u64, size: u64) -> Result<(), i32> {
+    rs.push((addr, ndr_add64(addr, size)?))
+    .Ok(())
+}
+
+priv fn def_ranges_validate(mut rs: Vec<(u64, u64)>) -> Result<(), i32> {
+    if rs.len() < 2u64 {
+        return .Ok(())
+    }
+    rs.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 1u64..rs.len() {
+        if rs[i - 1u64].1 > rs[i].0 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+priv fn def_alloc_rollback(mut st: Rpcrt4BState, free_cb: u64, blocks: [(u64, u32)]) needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let i = blocks.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let (addr, _) = blocks[i]
+        let _ = ss_free_callback(mut st, free_cb, addr)
+    }
+}
+
+priv fn def_release(mut st: Rpcrt4BState, move rec_in: DefRecord, stub: u64, memory: u64, clear: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rec = move rec_in
+    if rec.plan.native == 0u64 {
+        return .Ok(())
+    }
+    ndr_access(st, memory, rec.plan.native, false)?
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        p.address = ndr_rd_u64(st, memory, p.offset)?
+        rec.pointers[i] = p
+    }
+    let (bs, be) = ndr_borrowed_bounds(st, stub)?
+    if clear {
+        ndr_access(st, memory, rec.plan.native, true)?
+    }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(rec.pointers.len() + 3u64)
+    if rec.array is .Some(arr) {
+        if arr.slot is .Some(sl) {
+            def_ranges_add(mut ranges, sl, 4u64)?
+        }
+    }
+    def_ranges_add(mut ranges, memory, rec.plan.native)?
+    def_ranges_add(mut ranges, stub, STUB_MEMORY_LIST + 8u64)?
+    let dealloc_opt: Option<u64> = .None
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        if p.address == 0u64 {
+            continue
+        }
+        if p.address >= bs && p.address < be {
+            if be - p.address < p.value.native {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            continue
+        }
+        let dealloc = match dealloc_opt {
+            .None => ss_local_deallocator(st, ndr_rd_u64(st, stub, STUB_ALLOC + 8u64)?)?
+            .Some(f) => f
+        }
+        ss_check_block(mut st, dealloc, p.address, p.value.native)?
+        let bytes = known_heap_size(st, p.address) ?? p.value.native
+        ndr_access(st, p.address, bytes, true)?
+        def_ranges_add(mut ranges, p.address, bytes)?
+        dealloc_opt = .Some(dealloc)
+    }
+    def_ranges_validate(mut ranges)?
+    if dealloc_opt is .Some(dealloc) {
+        for i in 0u64..rec.pointers.len() {
+            let p = rec.pointers[i]
+            if p.address != 0u64 && !(p.address >= bs && p.address < be) {
+                ss_free_callback(mut st, dealloc, p.address)?
+            }
+        }
+    }
+    if clear {
+        raw_zero(memory, rec.plan.native)
+    }
+    .Ok(())
+}
+
+priv fn ndr_def_wire_end(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rec = def_parse(st, stub, format)?
+    let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    .Ok(def_locate(st, move rec, stub, cur, .None)?.end)
+}
+
+priv fn ndr_def_buffer_size(st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_LENGTH + 4u64, true)?
+    let rec0 = def_parse(st, stub, format)?
+    let cur = ndr_rd_u32(st, stub, STUB_LENGTH)?.to_u64()
+    let rec = def_locate(st, move rec0, stub, cur, .Some(memory))?
+    let end32 = ndr_try_u32(rec.end)?
+    raw_wr_u32(stub + STUB_LENGTH, end32)
+    def_save_counts(rec, stub)
+    .Ok(())
+}
+
+priv fn ndr_def_memory_size(st: Rpcrt4BState, stub: u64, format: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_MEMORY_SIZE + 4u64, true)?
+    let rec0 = def_parse(st, stub, format)?
+    let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    let rec = def_locate(st, move rec0, stub, cur, .None)?
+    let total = def_native_size(rec, ndr_rd_u32(st, stub, STUB_MEMORY_SIZE)?)?
+    raw_wr_u32(stub + STUB_MEMORY_SIZE, total)
+    def_save_counts(rec, stub)
+    raw_wr_u64(stub + STUB_BUFFER, rec.end)
+    .Ok(if rec.array.is_some() { total } else { rec.plan.native.to_u32() })
+}
+
+priv fn ndr_def_marshal(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, stub, STUB_UNIQUE_COUNT + 2u64, true)?
+    let rec0 = def_parse(st, stub, format)?
+    let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    let rec = def_locate(st, move rec0, stub, cur, .Some(memory))?
+    let length = rec.end - rec.cursor
+    let _ = ndr_window(st, stub, 1u64, length, true)?
+    let stub_end = ndr_add64(stub, STUB_MEMORY_LIST + 8u64)?
+    if rec.cursor < stub_end && stub < rec.end {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if rec.array is .Some(arr) {
+        if arr.conformant {
+            if arr.slot is .Some(p) {
+                if p < rec.end && rec.cursor < sat_add64(p, 4u64) {
+                    return .Err(RPC_BAD_STUB_DATA)
+                }
+            }
+        }
+    }
+    let count = ndr_rd_u16(st, stub, STUB_UNIQUE_COUNT)?
+    if length > 0u64 {
+        let out = scratch_alloc(mut st, length)
+        if out == 0u64 {
+            return .Err(RPC_OUT_OF_MEMORY)
+        }
+        if rec.array is .Some(arr) {
+            if arr.conformant {
+                let c_off = ndr_next_mult(rec.cursor, 4u64)? - rec.cursor
+                raw_wr_u32(out + c_off, arr.count.to_u32())
+            }
+        }
+        let body = out + (rec.body - rec.cursor)
+        for i in 0u64..rec.plan.fields.len() {
+            let f = rec.plan.fields[i]
+            if f.fc != FC_POINTER_BYTE {
+                if ndr_field_encode(f, memory, body) is .Err(e) {
+                    scratch_free(mut st, out)
+                    return .Err(e)
+                }
+            }
+        }
+        for i in 0u64..rec.pointers.len() {
+            let p = rec.pointers[i]
+            if p.payload is .Some(payload) {
+                if ndr_access(st, p.address, p.value.native, false) is .Err(e) {
+                    scratch_free(mut st, out)
+                    return .Err(e)
+                }
+                let data = out + (payload - rec.cursor)
+                if p.text is .Some(tl) {
+                    let units = (p.value.bytes / tl.unit).to_u32()
+                    raw_wr_u32(data - 12u64, units)
+                    raw_wr_u32(data - 8u64, 0u32)
+                    raw_wr_u32(data - 4u64, units)
+                }
+                if ndr_field_encode(p.value, p.address, data) is .Err(e) {
+                    scratch_free(mut st, out)
+                    return .Err(e)
+                }
+                raw_wr_u32(body + p.id, 0x20000u32 + count.to_u32() * 4u32)
+                count = wrap_add_u16(count, 1u16)
+            }
+        }
+        raw_move(rec.cursor, out, length)
+        scratch_free(mut st, out)
+    }
+    def_save_counts(rec, stub)
+    raw_wr_u16(stub + STUB_UNIQUE_COUNT, count)
+    raw_wr_u64(stub + STUB_BUFFER, rec.end)
+    .Ok(0u64)
+}
+
+priv fn def_reserve_block(
+    mut st: Rpcrt4BState,
+    alloc_cb: u64,
+    mut blocks: Vec<(u64, u32)>,
+    bytes: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let (sz, total) = ndr_allocation_layout(bytes)?
+    let addr = ss_alloc_callback(mut st, alloc_cb, total)?
+    if addr == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    blocks.push((addr, sz))
+    ndr_access(st, addr, total, true)?
+    .Ok(addr)
+}
+
+priv fn ndr_def_unmarshal(mut st: Rpcrt4BState, stub: u64, slot: u64, format: u64, force: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    ndr_access(st, slot, 8u64, true)?
+    let rec0 = def_parse(st, stub, format)?
+    let cur = ndr_rd_u64(st, stub, STUB_BUFFER)?
+    let rec = def_locate(st, move rec0, stub, cur, .None)?
+    let client = ndr_rd_u8(st, stub, STUB_IS_CLIENT)? != 0u8
+    let dst = ndr_rd_u64(st, slot, 0u64)?
+    let fresh = force || dst == 0u64
+    let needed = if fresh { 1u64 } else { 0u64 }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(rec.pointers.len() + 5u64)
+    if rec.array is .Some(arr) {
+        if arr.slot is .Some(cnt_va) {
+            def_ranges_add(mut ranges, cnt_va, 4u64)?
+        }
+    }
+    def_ranges_add(mut ranges, stub, STUB_MEMORY_LIST + 8u64)?
+    def_ranges_add(mut ranges, slot, 8u64)?
+    def_ranges_add(mut ranges, rec.cursor, rec.end - rec.cursor)?
+    if !fresh {
+        ndr_access(st, dst, rec.plan.native, true)?
+        def_ranges_add(mut ranges, dst, rec.plan.native)?
+    }
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        if client && !fresh {
+            p.address = ndr_rd_u64(st, dst, p.offset)?
+            if p.address != 0u64 {
+                if p.is_object || p.payload.is_none() || p.text.is_some() {
+                    return .Err(RPC_CANNOT_SUPPORT)
+                }
+                ndr_access(st, p.address, p.value.native, true)?
+                def_ranges_add(mut ranges, p.address, p.value.native)?
+                rec.pointers[i] = p
+                continue
+            }
+        }
+        if p.payload is .Some(payload) {
+            if !client && !p.is_object && p.value.bytes == p.value.native {
+                p.address = payload
+            } else {
+                needed = needed + 1u64
+            }
+        }
+        rec.pointers[i] = p
+    }
+    def_ranges_validate(mut ranges)?
+    let alloc_cb = 0u64
+    let free_cb = 0u64
+    if needed > 0u64 {
+        ndr_access(st, stub, STUB_MEMORY_LIST + 8u64, true)?
+        let a_in = ndr_rd_u64(st, stub, STUB_ALLOC)?
+        let f_in = ndr_rd_u64(st, stub, STUB_ALLOC + 8u64)?
+        let (ac, fc) = ss_local_storage_callbacks(st, a_in, f_in)?
+        alloc_cb = ac
+        free_cb = fc
+    }
+    let blocks: Vec<(u64, u32)> = Vec.with_capacity(needed)
+    if fresh {
+        dst = match def_reserve_block(mut st, alloc_cb, mut blocks, rec.plan.native) {
+            .Ok(a) => a
+            .Err(e) => {
+                def_alloc_rollback(mut st, free_cb, blocks.view_of())
+                return .Err(e)
+            }
+        }
+    }
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        if p.payload.is_some() && p.address == 0u64 {
+            p.address = match def_reserve_block(mut st, alloc_cb, mut blocks, p.value.native) {
+                .Ok(a) => a
+                .Err(e) => {
+                    def_alloc_rollback(mut st, free_cb, blocks.view_of())
+                    return .Err(e)
+                }
+            }
+            rec.pointers[i] = p
+        }
+    }
+    if blocks.len() > 0u64 {
+        let head = match ndr_rd_u64(st, stub, STUB_MEMORY_LIST) {
+            .Ok(h) => h
+            .Err(e) => {
+                def_alloc_rollback(mut st, free_cb, blocks.view_of())
+                return .Err(e)
+            }
+        }
+        for i in 0u64..blocks.len() {
+            let (addr, sz) = blocks[i]
+            head = ndr_allocation_node(addr, sz, head)
+        }
+        raw_wr_u64(stub + STUB_MEMORY_LIST, head)
+    }
+    raw_zero(dst, rec.plan.native)
+    for i in 0u64..rec.plan.fields.len() {
+        let f = rec.plan.fields[i]
+        if f.fc != FC_POINTER_BYTE {
+            ndr_field_decode(f, rec.body, dst)
+        }
+    }
+    for i in 0u64..rec.pointers.len() {
+        let p = rec.pointers[i]
+        if p.payload is .Some(payload) {
+            if payload != p.address {
+                ndr_field_decode(p.value, payload, p.address)
+            }
+        }
+        raw_wr_u64(dst + p.offset, p.address)
+    }
+    raw_wr_u64(slot, dst)
+    def_save_counts(rec, stub)
+    raw_wr_u64(stub + STUB_BUFFER, rec.end)
+    .Ok(0u64)
+}
+
+priv fn ndr_def_free(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rec = def_parse(st, stub, format)?
+    def_release(mut st, move rec, stub, memory, false)
+}
+
+priv fn ndr_def_clear(mut st: Rpcrt4BState, stub: u64, memory: u64, format: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let rec = def_parse(st, stub, format)?
+    def_release(mut st, move rec, stub, memory, true)
+}

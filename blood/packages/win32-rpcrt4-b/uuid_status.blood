@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/{uuid,status,protocol,mutex}.rs.
+// Wine 12.0-rc2 dlls/rpcrt4/rpcrt4_main.c (Copyright 2000 Huw D M Davies for
+// CodeWeavers), dlls/kernelbase/winerror.mc (Copyright 2000 Dave Pickles),
+// dlls/rpcrt4/rpc_transport.c (Copyright 2001 Ove Kaven, TransGaming
+// Technologies, 2003 Mike Hearn, 2004 Filip Navara, 2006 Mike McCormack and
+// Damjan Jovanovic), dlls/rpcrt4/rpc_binding.c (Copyright 2001 Ove Kaven,
+// 2006 CodeWeavers), dlls/rpcrt4/rpc_server.c (Copyright 2001 Ove Kaven,
+// 2004 Filip Navara, 2006-2008 Robert Shearman for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UUID operations, Win32/NTSTATUS translation and RPC error text, protocol
+/// sequence checks, and `I_RPC_MUTEX` recursive mutex management.
+namespace win32_rpcrt4_b
+
+// ---------------------------------------------------------------------------
+// UUID operations (`uuid.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn uuid_read_inputs1(st: Rpcrt4BState, id0: u64, status_va: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if status_va != 0u64 && !accessible(st, status_va, 4u64, true) { return .None }
+    let v0 = NIL_UUID
+    if id0 != 0u64 {
+        if !accessible(st, id0, 16u64, false) {
+            if status_va != 0u64 { raw_wr_u32(status_va, RPC_INVALID_ARG.cast_unsigned()) }
+            return .None
+        }
+        v0 = raw_rd_uuid(id0)
+    }
+    if status_va != 0u64 { raw_wr_u32(status_va, 0u32) }
+    .Some(v0)
+}
+
+priv fn uuid_read_inputs2(st: Rpcrt4BState, id0: u64, id1: u64, status_va: u64) -> Option<([u8; 16], [u8; 16])> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if status_va != 0u64 && !accessible(st, status_va, 4u64, true) { return .None }
+    let v0 = NIL_UUID
+    let v1 = NIL_UUID
+    if id0 != 0u64 {
+        if !accessible(st, id0, 16u64, false) {
+            if status_va != 0u64 { raw_wr_u32(status_va, RPC_INVALID_ARG.cast_unsigned()) }
+            return .None
+        }
+        v0 = raw_rd_uuid(id0)
+    }
+    if id1 != 0u64 {
+        if !accessible(st, id1, 16u64, false) {
+            if status_va != 0u64 { raw_wr_u32(status_va, RPC_INVALID_ARG.cast_unsigned()) }
+            return .None
+        }
+        v1 = raw_rd_uuid(id1)
+    }
+    if status_va != 0u64 { raw_wr_u32(status_va, 0u32) }
+    .Some((v0, v1))
+}
+
+priv fn uuid_from_string_a(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
+    if s_va == 0u64 {
+        raw_wr_uuid(out_va, NIL_UUID)
+        return RPC_OK
+    }
+    let .Ok(input) = binding_bounded_u8(st, s_va, 37u64) else { return RPC_INVALID_STRING_UUID }
+    if input.len() != 36u64 { return RPC_INVALID_STRING_UUID }
+    for i in 0u64..36u64 {
+        if input[i] == 0u8 || input[i] > 127u8 { return RPC_INVALID_STRING_UUID }
+    }
+    match uuid_parse_ascii(input.view_of()) {
+        .Ok(bytes) => {
+            raw_wr_uuid(out_va, bytes)
+            RPC_OK
+        }
+        .Err(code) => code
+    }
+}
+
+priv fn uuid_from_string_w(st: Rpcrt4BState, s_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
+    if s_va == 0u64 {
+        raw_wr_uuid(out_va, NIL_UUID)
+        return RPC_OK
+    }
+    let .Ok(input) = binding_bounded_u16(st, s_va, 37u64) else { return RPC_INVALID_STRING_UUID }
+    if input.len() != 36u64 { return RPC_INVALID_STRING_UUID }
+    let text: Vec<u8> = Vec.with_capacity(36u64)
+    for i in 0u64..36u64 {
+        let c = input[i]
+        if c == 0u16 || c > 127u16 { return RPC_INVALID_STRING_UUID }
+        text.push(c.to_u8())
+    }
+    match uuid_parse_ascii(text.view_of()) {
+        .Ok(bytes) => {
+            raw_wr_uuid(out_va, bytes)
+            RPC_OK
+        }
+        .Err(code) => code
+    }
+}
+
+priv fn uuid_compare_vals(a: [u8; 16], b: [u8; 16]) -> i32 {
+    let order: [u64; 16] = [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    for i in 0u64..16u64 {
+        let k = order[i]
+        if a[k] < b[k] { return -1 }
+        if a[k] > b[k] { return 1 }
+    }
+    0
+}
+
+priv fn op_uuid_compare(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some((left, right)) = uuid_read_inputs2(st, a, b, status_va) else { return 0 }
+    uuid_compare_vals(left, right)
+}
+
+priv fn op_uuid_equal(st: Rpcrt4BState, a: u64, b: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some((left, right)) = uuid_read_inputs2(st, a, b, status_va) else { return 0 }
+    if left == right { 1 } else { 0 }
+}
+
+priv fn op_uuid_is_nil(st: Rpcrt4BState, id: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    // Wine returns TRUE for a null UUID without touching Status.
+    if id == 0u64 { return 1 }
+    op_uuid_equal(st, id, 0u64, status_va)
+}
+
+priv fn rem_euclid_255(v: i32) -> i32 {
+    let r = v % 255
+    if r < 0 { r + 255 } else { r }
+}
+
+priv fn op_uuid_hash(st: Rpcrt4BState, id_va: u64, status_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let .Some(id) = uuid_read_inputs1(st, id_va, status_va) else { return 0u16 }
+    // FreeDCE checksum uses signed 16-bit accumulators with wrapping c1.
+    let c0: i16 = 0
+    let c1: i16 = 0
+    for i in 0u64..16u64 {
+        c0 = wrap_add_i16(c0, u16_to_i16(id[i].to_u16()))
+        c1 = wrap_add_i16(c1, c0)
+    }
+    let x = rem_euclid_255(0 - c1.to_i32())
+    let y = rem_euclid_255(c1.to_i32() - c0.to_i32())
+    ((y * 256) + x).cast_unsigned().to_u16()
+}
+
+priv fn op_i_uuid_create(mut st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 16u64, true) { return RPC_INVALID_ARG }
+    if Rpcrt4BHost.uuid_create_sequential(out_va) is .Some(rc) {
+        return rc
+    }
+    if !st.uuid_tail_init {
+        let r = port_guest_mem.random_u64()
+        for i in 0u64..8u64 {
+            st.uuid_tail[i] = low_u8(r >> (i * 8u64))
+        }
+        st.uuid_tail[0] = (st.uuid_tail[0] & 0x3Fu8) | 0x80u8
+        st.uuid_tail[2] = st.uuid_tail[2] | 1u8
+        st.uuid_tail_init = true
+    }
+    let epoch: u64 = 5_748_192_000_000_000u64
+    let now = wrap_add_u64(Rpcrt4BHost.now_filetime(), epoch) & 0x0FFF_FFFF_FFFF_FFFFu64
+    let ts = if now > st.uuid_last_ts { now } else { st.uuid_last_ts + 1u64 }
+    st.uuid_last_ts = ts
+    let head = ts | (1u64 << 60u64)
+    raw_wr_u64(out_va, head)
+    for i in 0u64..8u64 {
+        raw_wr_u8(out_va + 8u64 + i, st.uuid_tail[i])
+    }
+    RPC_UUID_LOCAL_ONLY
+}
+
+// ---------------------------------------------------------------------------
+// Status translation & error messages (`status.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn op_i_rpc_map_win32_status(code: u32) -> u32 {
+    if (code >= 1700u32 && code <= 1728u32) || code == 1730u32
+        || (code >= 1732u32 && code <= 1737u32) || (code >= 1739u32 && code <= 1771u32) {
+        return 0xC002_0001u32 + (code - 1700u32)
+    }
+    if (code >= 1772u32 && code <= 1775u32) || (code >= 1777u32 && code <= 1783u32) {
+        return 0xC003_0001u32 + (code - 1772u32)
+    }
+    if code >= 1898u32 && code <= 1900u32 { return 0xC002_004Bu32 + (code - 1898u32) }
+    if code == 1914u32 || code == 1915u32 { return 0xC002_0062u32 + (code - 1914u32) }
+    if code >= 1916u32 && code <= 1918u32 { return 0xC003_005Fu32 + (code - 1916u32) }
+    match code {
+        5u32 => 0xC000_0022u32
+        6u32 => 0xC003_0005u32
+        14u32 | 164u32 => 0xC000_0017u32
+        87u32 => 0xC000_000Du32
+        122u32 => 0xC000_0023u32
+        998u32 => 0xC000_0005u32
+        1130u32 => 0xC000_0205u32
+        1323u32 => 0xC000_006Au32
+        1328u32 => 0xC000_006Fu32
+        1330u32 => 0xC000_0071u32
+        1331u32 => 0xC000_0072u32
+        1338u32 => 0xC000_0079u32
+        1791u32 => 0xC002_0049u32
+        1806u32 => 0xC002_004Au32
+        1818u32 => 0xC002_0050u32
+        1907u32 => 0xC000_0224u32
+        1909u32 => 0xC000_0234u32
+        _ => code
+    }
+}
+
+priv fn status_msg_lo(code: u32) -> Option<str> {
+    match code {
+        1700u32 => .Some("Invalid string binding.")
+        1701u32 => .Some("Wrong kind of binding.")
+        1702u32 => .Some("Invalid binding.")
+        1703u32 => .Some("RPC protocol sequence not supported.")
+        1704u32 => .Some("Invalid RPC protocol sequence.")
+        1705u32 => .Some("Invalid string UUID.")
+        1706u32 => .Some("Invalid endpoint format.")
+        1707u32 => .Some("Invalid network address.")
+        1708u32 => .Some("No endpoint found.")
+        1709u32 => .Some("Invalid timeout value.")
+        1710u32 => .Some("Object UUID not found.")
+        1711u32 => .Some("UUID already registered.")
+        1712u32 => .Some("UUID type already registered.")
+        1713u32 => .Some("Server already listening.")
+        1714u32 => .Some("No protocol sequences registered.")
+        1715u32 => .Some("RPC server not listening.")
+        1716u32 => .Some("Unknown manager type.")
+        1717u32 => .Some("Unknown interface.")
+        1718u32 => .Some("No bindings.")
+        1719u32 => .Some("No protocol sequences.")
+        1720u32 => .Some("Can't create endpoint.")
+        1721u32 => .Some("Out of resources.")
+        1722u32 => .Some("RPC server unavailable.")
+        1723u32 => .Some("RPC server too busy.")
+        1724u32 => .Some("Invalid network options.")
+        1725u32 => .Some("No RPC call active.")
+        1726u32 => .Some("RPC call failed.")
+        1727u32 => .Some("RPC call failed and didn't execute.")
+        1728u32 => .Some("RPC protocol error.")
+        1730u32 => .Some("Unsupported transfer syntax.")
+        1732u32 => .Some("Unsupported type.")
+        1733u32 => .Some("Invalid tag.")
+        1734u32 => .Some("Invalid array bounds.")
+        1735u32 => .Some("No entry name.")
+        1736u32 => .Some("Invalid name syntax.")
+        1737u32 => .Some("Unsupported name syntax.")
+        1739u32 => .Some("No network address.")
+        1740u32 => .Some("Duplicate endpoint.")
+        1741u32 => .Some("Unknown authentication type.")
+        1742u32 => .Some("Maximum calls too low.")
+        1743u32 => .Some("String too long.")
+        1744u32 => .Some("Protocol sequence not found.")
+        1745u32 => .Some("Procedure number out of range.")
+        1746u32 => .Some("Binding has no authentication data.")
+        1747u32 => .Some("Unknown authentication service.")
+        1748u32 => .Some("Unknown authentication level.")
+        1749u32 => .Some("Invalid authentication identity.")
+        1750u32 => .Some("Unknown authorization service.")
+        1751u32 => .Some("Invalid entry.")
+        1752u32 => .Some("Can't perform operation.")
+        1753u32 => .Some("Endpoints not registered.")
+        1754u32 => .Some("Nothing to export.")
+        1755u32 => .Some("Incomplete name.")
+        1756u32 => .Some("Invalid version option.")
+        1757u32 => .Some("No more members.")
+        1758u32 => .Some("Not all objects unexported.")
+        1759u32 => .Some("Interface not found.")
+        1760u32 => .Some("Entry already exists.")
+        1761u32 => .Some("Entry not found.")
+        1762u32 => .Some("Name service unavailable.")
+        _ => .None
+    }
+}
+
+priv fn status_msg_hi(code: u32) -> Option<str> {
+    match code {
+        1763u32 => .Some("Invalid network address family.")
+        1764u32 => .Some("Operation not supported.")
+        1765u32 => .Some("No security context available.")
+        1766u32 => .Some("RPCInternal error.")
+        1767u32 => .Some("RPC divide-by-zero.")
+        1768u32 => .Some("Address error.")
+        1769u32 => .Some("Floating-point divide-by-zero.")
+        1770u32 => .Some("Floating-point underflow.")
+        1771u32 => .Some("Floating-point overflow.")
+        1772u32 => .Some("No more entries.")
+        1773u32 => .Some("Character translation table open failed.")
+        1774u32 => .Some("Character translation table file too small.")
+        1775u32 => .Some("Null context handle.")
+        1777u32 => .Some("Context handle damaged.")
+        1778u32 => .Some("Binding handle mismatch.")
+        1779u32 => .Some("Cannot get call handle.")
+        1780u32 => .Some("Null reference pointer.")
+        1781u32 => .Some("Enumeration value out of range.")
+        1782u32 => .Some("Byte count too small.")
+        1783u32 => .Some("Bad stub data.")
+        1791u32 => .Some("RPC call already in progress.")
+        1806u32 => .Some("No more bindings.")
+        1817u32 => .Some("No interfaces.")
+        1818u32 => .Some("RPC call canceled.")
+        1819u32 => .Some("Binding incomplete.")
+        1820u32 => .Some("RPC comm failure.")
+        1821u32 => .Some("Unsupported authorization level.")
+        1822u32 => .Some("No principal name registered.")
+        1824u32 => .Some("UUID is local only.")
+        1825u32 => .Some("Security package error.")
+        1826u32 => .Some("Thread not canceled.")
+        1827u32 => .Some("Invalid handle operation.")
+        1828u32 => .Some("Wrong serializing package version.")
+        1829u32 => .Some("Wrong stub version.")
+        1830u32 => .Some("Invalid pipe object.")
+        1831u32 => .Some("Wrong pipe order.")
+        1832u32 => .Some("Wrong pipe version.")
+        1898u32 => .Some("Group member not found.")
+        1899u32 => .Some("Can't create endpoint mapper DB.")
+        1900u32 => .Some("Invalid object.")
+        1913u32 => .Some("Incomplete RPC send.")
+        1914u32 => .Some("Invalid asynchronous RPC handle.")
+        1915u32 => .Some("Invalid asynchronous RPC call.")
+        1916u32 => .Some("RPC pipe closed.")
+        1917u32 => .Some("Discipline error on RPC pipe.")
+        1918u32 => .Some("No data on RPC pipe.")
+        1922u32 => .Some("RPC entry type mismatch.")
+        1923u32 => .Some("Not all objects could be exported.")
+        1924u32 => .Some("The interface could not be exported.")
+        1925u32 => .Some("The profile could not be added.")
+        1926u32 => .Some("The profile element could not be added.")
+        1927u32 => .Some("The profile element could not be removed.")
+        1928u32 => .Some("The group element could not be added.")
+        1929u32 => .Some("The group element could not be removed.")
+        _ => .None
+    }
+}
+
+priv fn status_text(raw_code: u32) -> str needs { Rpcrt4BHost } {
+    let code = if (raw_code >> 16u32) == 0x8007u32 { raw_code & 0xFFFFu32 } else { raw_code }
+    let msg = match Rpcrt4BHost.system_message(code) {
+        .Some(m) => move m
+        .None => match status_msg_lo(code) {
+            .Some(m) => move m
+            .None => status_msg_hi(code) ?? "Not an RPC error."
+        }
+    }
+    "${msg}\r\n"
+}
+
+priv fn op_dce_error_inq_text_a(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if out_va == 0u64 { return RPC_INVALID_ARG }
+    let text = status_text(code.cast_unsigned())
+    let need = text.len() + 1u64
+    if need > 256u64 || !mem_page_accessible(out_va, need, true) { return RPC_INVALID_ARG }
+    let bytes = str_to_bytes(text)
+    raw_write_bytes(out_va, bytes.view_of())
+    raw_wr_u8(out_va + text.len(), 0u8)
+    RPC_OK
+}
+
+priv fn op_dce_error_inq_text_w(code: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if out_va == 0u64 { return RPC_INVALID_ARG }
+    let text = status_text(code.cast_unsigned())
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    if (raw.len() / 2u64) > 256u64 || !mem_page_accessible(out_va, raw.len(), true) { return RPC_INVALID_ARG }
+    raw_write_bytes(out_va, raw.view_of())
+    RPC_OK
+}
+
+// ---------------------------------------------------------------------------
+// Protocol sequences (`protocol.rs`)
+// ---------------------------------------------------------------------------
+
+priv const KNOWN_PROTSEQS: [str; 14] = [
+    "ncacn_nb_tcp"
+    "ncacn_nb_ipx"
+    "ncacn_nb_nb"
+    "ncacn_ip_tcp"
+    "ncacn_np"
+    "ncacn_spx"
+    "ncacn_dnet_nsp"
+    "ncacn_at_dsp"
+    "ncacn_vns_spp"
+    "ncadg_mq"
+    "ncacn_http"
+    "ncadg_ip_udp"
+    "ncadg_ipx"
+    "ncalrpc"
+]
+
+priv fn protocol_classify_u8(units: [u8]) -> i32 {
+    for i in 0u64..14u64 {
+        let p = KNOWN_PROTSEQS[i]
+        if units.len() == p.len() {
+            let eq = for j in 0u64..p.len() {
+                if units[j] != p.byte(j) { break false }
+            } else { true }
+            if eq { return RPC_PROTSEQ_NOT_SUPPORTED }
+        }
+    }
+    RPC_INVALID_PROTSEQ
+}
+
+priv fn protocol_classify_u16(units: [u16]) -> i32 {
+    for i in 0u64..14u64 {
+        let p = KNOWN_PROTSEQS[i]
+        if units.len() == p.len() {
+            let eq = for j in 0u64..p.len() {
+                if units[j] != p.byte(j).to_u16() { break false }
+            } else { true }
+            if eq { return RPC_PROTSEQ_NOT_SUPPORTED }
+        }
+    }
+    RPC_INVALID_PROTSEQ
+}
+
+priv fn op_rpc_network_is_protseq_valid_a(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match binding_bounded_u8(st, name_va, 16u64) {
+        .Ok(units) => protocol_classify_u8(units.view_of())
+        .Err(code) => if code == RPC_STRING_TOO_LONG { RPC_INVALID_PROTSEQ } else { code }
+    }
+}
+
+priv fn op_rpc_network_is_protseq_valid_w(st: Rpcrt4BState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match binding_bounded_u16(st, name_va, 16u64) {
+        .Ok(units) => protocol_classify_u16(units.view_of())
+        .Err(code) => if code == RPC_STRING_TOO_LONG { RPC_INVALID_PROTSEQ } else { code }
+    }
+}
+
+priv fn op_rpc_network_inq_protseqs(st: Rpcrt4BState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
+    raw_wr_u64(out_va, 0u64)
+    RPC_NO_PROTSEQS
+}
+
+priv fn op_i_rpc_binding_inq_local_client_pid(st: Rpcrt4BState, h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if h == 0u64 && Rpcrt4BHost.current_call_handle() == 0u64 { return RPC_NO_CALL_ACTIVE }
+    if !accessible(st, out_va, 4u64, true) { return RPC_INVALID_ARG }
+    match binding_is_server(st, current_or_explicit(h)) {
+        .Ok(true) => {
+            raw_wr_u32(out_va, Rpcrt4BHost.current_pid())
+            RPC_OK
+        }
+        _ => RPC_INVALID_BINDING
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I_RPC_MUTEX (`mutex.rs`) — cooperative single-owner recursive tracking
+// ---------------------------------------------------------------------------
+
+priv fn mutex_acquire_entry(entry_in: RpcMutexEntry, tid: u64) -> Result<RpcMutexEntry, i32> needs { Rpcrt4BHost } {
+    let entry = entry_in
+    if entry.recursion == 0u32 || !Rpcrt4BHost.is_thread_live(entry.owner_tid) {
+        entry.owner_tid = tid
+        entry.recursion = 1u32
+        return .Ok(entry)
+    }
+    if entry.owner_tid == tid {
+        let .Some(next) = checked_add32(entry.recursion, 1u32) else { return .Err(RPC_OUT_OF_MEMORY) }
+        entry.recursion = next
+        return .Ok(entry)
+    }
+    .Err(RPC_CALL_IN_PROGRESS)
+}
+
+priv fn mutex_release_entry(entry_in: RpcMutexEntry, tid: u64) -> Result<RpcMutexEntry, i32> {
+    let entry = entry_in
+    if entry.recursion == 0u32 || entry.owner_tid != tid { return .Err(RPC_NOT_OWNER) }
+    entry.recursion -= 1u32
+    if entry.recursion == 0u32 { entry.owner_tid = 0u64 }
+    .Ok(entry)
+}
+
+priv fn mutex_request_global(mut st: Rpcrt4BState) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    let updated = mutex_acquire_entry(st.global_mutex, tid)?
+    st.global_mutex = updated
+    .Ok(())
+}
+
+priv fn mutex_clear_global(mut st: Rpcrt4BState) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    let updated = mutex_release_entry(st.global_mutex, tid)?
+    st.global_mutex = updated
+    .Ok(())
+}
+
+priv fn mutex_request(mut st: Rpcrt4BState, slot_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if !accessible(st, slot_va, 8u64, false) || !accessible(st, slot_va, 8u64, true) {
+        return .Err(RPC_INVALID_ARG)
+    }
+    let tid = cur_tid()
+    let val = raw_rd_u64(slot_va)
+    if val != 0u64 {
+        let .Some(entry) = st.mutexes.remove(val) else { return .Err(RPC_INVALID_ARG) }
+        match mutex_acquire_entry(entry, tid) {
+            .Ok(updated) => {
+                st.mutexes.insert(val, updated)
+                return .Ok(())
+            }
+            .Err(code) => {
+                st.mutexes.insert(val, entry)
+                return .Err(code)
+            }
+        }
+    }
+    let .Some(serial) = checked_add32(st.mutex_serial, 1u32) else { return .Err(RPC_OUT_OF_MEMORY) }
+    st.mutex_serial = serial
+    let id = MUTEX_ID_BASE | serial.to_u64()
+    st.mutexes.insert(id, RpcMutexEntry { owner_tid: tid, recursion: 1u32 })
+    raw_wr_u64(slot_va, id)
+    .Ok(())
+}
+
+priv fn mutex_clear(mut st: Rpcrt4BState, id: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let tid = cur_tid()
+    let .Some(entry) = st.mutexes.remove(id) else { return .Err(RPC_INVALID_ARG) }
+    match mutex_release_entry(entry, tid) {
+        .Ok(updated) => {
+            st.mutexes.insert(id, updated)
+            .Ok(())
+        }
+        .Err(code) => {
+            st.mutexes.insert(id, entry)
+            .Err(code)
+        }
+    }
+}
+
+priv fn mutex_delete(mut st: Rpcrt4BState, id: u64) -> Result<(), i32> {
+    let .Some(entry) = st.mutexes.remove(id) else { return .Err(RPC_INVALID_ARG) }
+    if entry.recursion != 0u32 {
+        st.mutexes.insert(id, entry)
+        return .Err(RPC_CALL_IN_PROGRESS)
+    }
+    .Ok(())
+}

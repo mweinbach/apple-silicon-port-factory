@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/mes/procedure.rs.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ndr_es.c (Copyright 2007 Robert
+// Shearman for CodeWeavers), ndr_stubless.c and ndr_stubless.h (Copyright
+// 2001 Ove Kaven, TransGaming Technologies, 2003-2007 Robert Shearman for
+// CodeWeavers). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MIDL procedure serialization (`NdrMesProcEncodeDecode` and
+/// `NdrMesProcEncodeDecode2`).
+namespace win32_rpcrt4_b
+
+priv const MES_PROC_HDR: u64 = 56u64
+
+@derive(Copy, Eq, Show)
+priv struct MesProcArg {
+    address: u64
+    field: NdrField
+}
+
+@derive(Eq, Show)
+priv struct MesProcPlan {
+    iface: [u8; 20]
+    number: u32
+    alloc_cb: u64
+    free_cb: u64
+    fields: Vec<MesProcArg>
+    bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct MesProcCall {
+    is_oi2: bool
+    has_bound: bool
+    bound: u64
+    result_va: u64
+    handle: u64
+    desc: u64
+    format: u64
+    stack: u64
+}
+
+priv fn mes_proc_param(st: Rpcrt4BState, types_va: u64, index: u64, stub: u64) -> Result<(u8, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let types = ndr_fmt_new(st, types_va)?
+    let kind = ndr_fmt_u8(st, types, index)?
+    let flags = ndr_fmt_u8(st, types, index + 1u64)?
+    let a = ndr_fmt_u8(st, types, index + 2u64)?
+    let b = ndr_fmt_u8(st, types, index + 3u64)?
+    if kind == 0x11u8 && (flags == 8u8 || flags == 12u8) && b == 0x5Cu8 {
+        let (bytes, native) = ndr_scalar_layout(a)?
+        return .Ok((a, bytes, bytes, native))
+    }
+    let at = if kind == 0x11u8 && (flags == 0u8 || flags == 4u8) {
+        let delta = u16_to_i16(a.to_u16() | (b.to_u16() << 8u16))
+        let .Some(t) = checked_add_signed64(index + 2u64, delta.to_i64()) else { return .Err(RPC_BAD_STUB_DATA) }
+        t
+    } else if kind == 0x1Du8 || kind == 0x1Eu8 {
+        index
+    } else {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let fc = ndr_fmt_u8(st, types, at)?
+    if fc != 0x15u8 && fc != 0x1Du8 && fc != 0x1Eu8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let (align, bytes) = ndr_fmt_flat_param(st, types, stub, at)?
+    .Ok((fc, align, bytes, bytes))
+}
+
+priv fn mes_proc_overlaps_fields(fields: [MesProcArg], addr: u64, native: u64) -> bool {
+    for i in 0u64..fields.len() {
+        let a = fields[i]
+        if ranges_overlap(addr, native, a.address, a.field.native) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mes_proc_plan_oi2(
+    st: Rpcrt4BState,
+    call: MesProcCall,
+    client: NdrFmt,
+    desc: NdrFmt,
+    encode: bool
+) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let (number, values) = Rpcrt4BHost.local_serialized_fields(
+        call.desc, call.format, call.stack, call.has_bound, call.bound, call.handle, encode, call.result_va
+    )?
+    let fields: Vec<MesProcArg> = Vec.with_capacity(values.len())
+    let bytes = 0u64
+    for i in 0u64..values.len() {
+        let (addr, fc) = values[i]
+        let (width, native) = ndr_scalar_layout(fc)?
+        mes_check_capacity(st, addr, native)?
+        ndr_access(st, addr, native, !encode)?
+        if !encode && (ranges_overlap(addr, native, call.handle, MES_MSG_SIZE) || mes_proc_overlaps_fields(fields.view_of(), addr, native)) {
+            return .Err(RPC_INVALID_BUFFER)
+        }
+        let .Some(wire) = checked_align64(bytes, width) else { return .Err(RPC_INVALID_BOUND) }
+        let .Some(next) = checked_add64(wire, width) else { return .Err(RPC_INVALID_BOUND) }
+        bytes = next
+        fields.push(MesProcArg { address: addr, field: NdrField { memory: 0u64, wire: wire, native: native, bytes: width, fc: fc } })
+    }
+    if bytes == 0u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let .Some(padded) = checked_align64(bytes, 8u64) else { return .Err(RPC_INVALID_BOUND) }
+    .Ok(MesProcPlan {
+        iface: ndr_fmt_syntax(st, client, 4u64)?
+        number: number
+        alloc_cb: ndr_fmt_u64(st, desc, 8u64)?
+        free_cb: ndr_fmt_u64(st, desc, 16u64)?
+        fields: move fields
+        bytes: padded
+    })
+}
+
+priv fn mes_proc_plan(mut st: Rpcrt4BState, call: MesProcCall, encode: bool) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let desc = ndr_fmt_new(st, call.desc)?
+    if ndr_fmt_u32(st, desc, 76u64)? > 0x50002u32 {
+        return .Err(RPC_WRONG_STUB_VERSION)
+    }
+    let client = ndr_fmt_new(st, ndr_fmt_u64(st, desc, 0u64)?)?
+    if ndr_fmt_u32(st, client, 0u64)? != 96u32 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    ndr_fmt_check(client, 0u64, 96u64)?
+    ndr_access(st, client.base, 96u64, false)?
+    if ndr_fmt_syntax(st, client, 24u64)? != NDR32_SYNTAX {
+        return .Err(RPC_UNSUPPORTED_TRANS_SYN)
+    }
+    if call.is_oi2 {
+        return mes_proc_plan_oi2(st, call, client, desc, encode)
+    }
+    let format = ndr_fmt_new(st, call.format)?
+    let htype = ndr_fmt_u8(st, format, 0u64)?
+    let flags = ndr_fmt_u8(st, format, 1u64)?
+    if (htype != 0u8 && htype != 0x32u8 && htype != 0x33u8) || (flags & (0xFFu8 ^ 0x48u8)) != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let pos = 2u64
+    if (flags & 8u8) != 0u8 {
+        if ndr_fmt_u32(st, format, pos)? != 0u32 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        pos = pos + 4u64
+    }
+    let number = ndr_fmt_u16(st, format, pos)?.to_u32()
+    let stack = ndr_fmt_u16(st, format, pos + 2u64)?.to_u64()
+    pos = pos + 4u64
+    if stack == 0u64 || (stack & 7u64) != 0u64 || stack > 256u64 * 8u64 {
+        return .Err(RPC_INVALID_BOUND)
+    }
+    ndr_access(st, call.stack, stack, false)?
+    let explicit: Option<u64> = if htype == 0u8 {
+        let kind = ndr_fmt_u8(st, format, pos)?
+        let hf = ndr_fmt_u8(st, format, pos + 1u64)?
+        let off = ndr_fmt_u16(st, format, pos + 2u64)?.to_u64()
+        pos = pos + 4u64
+        if kind != 0x32u8 || hf != 0u8 || (off & 7u64) != 0u64 || off >= stack {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        .Some(off)
+    } else {
+        .None
+    }
+    let types = ndr_fmt_u64(st, desc, 64u64)?
+    let stub = scratch_alloc(mut st, 400u64)
+    if stub == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    let res = mes_proc_plan_loop(st, call, client, desc, format, pos, number, stack, explicit, types, stub, encode)
+    scratch_free(mut st, stub)
+    res
+}
+
+priv fn mes_proc_plan_loop(
+    st: Rpcrt4BState,
+    call: MesProcCall,
+    client: NdrFmt,
+    desc: NdrFmt,
+    format: NdrFmt,
+    pos_in: u64,
+    number: u32,
+    stack: u64,
+    explicit: Option<u64>,
+    types: u64,
+    stub: u64,
+    encode: bool
+) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let pos = pos_in
+    let fields: Vec<MesProcArg> = Vec.with_capacity(stack / 8u64)
+    let bytes = 0u64
+    let offset = 0u64
+    while offset < stack {
+        let dir = ndr_fmt_u8(st, format, pos)?
+        let val = ndr_fmt_u8(st, format, pos + 1u64)?
+        pos = pos + 2u64
+        if explicit == .Some(offset) {
+            if dir != 0x4Eu8 || val != 0x0Fu8 || ndr_rd_u64(st, call.stack, offset)? != call.handle {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            offset = offset + 8u64
+            continue
+        }
+        let fc = 0u8
+        let align = 0u64
+        let wire = 0u64
+        let native = 0u64
+        if dir == 0x4Eu8 && val != 0x0Au8 {
+            let (w, n) = ndr_scalar_layout(val)?
+            fc = val
+            align = w
+            wire = w
+            native = n
+        } else if (dir == 0x4Du8 || dir == 0x4Fu8 || dir == 0x50u8 || dir == 0x51u8) && val == 1u8 {
+            let at = ndr_fmt_u16(st, format, pos)?.to_u64()
+            pos = pos + 2u64
+            let (pfc, pa, pw, pn) = mes_proc_param(st, types, at, stub)?
+            fc = pfc
+            align = pa
+            wire = pw
+            native = pn
+        } else {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if (encode && dir == 0x51u8) || (!encode && dir < 0x50u8) {
+            offset = offset + 8u64
+            continue
+        }
+        let addr = if dir == 0x4Eu8 { call.stack + offset } else { ndr_rd_u64(st, call.stack, offset)? }
+        if addr == 0u64 {
+            return .Err(RPC_NULL_REF_POINTER)
+        }
+        mes_check_capacity(st, addr, native)?
+        ndr_access(st, addr, native, !encode)?
+        if !encode {
+            if ranges_overlap(addr, native, call.handle, MES_MSG_SIZE)
+                || ranges_overlap(addr, native, call.stack, stack)
+                || mes_proc_overlaps_fields(fields.view_of(), addr, native)
+            {
+                return .Err(RPC_INVALID_BUFFER)
+            }
+        }
+        let .Some(start) = checked_align64(bytes, align) else { return .Err(RPC_INVALID_BOUND) }
+        let .Some(next) = checked_add64(start, wire) else { return .Err(RPC_INVALID_BOUND) }
+        if next > NDR_LIMIT - MES_PROC_HDR {
+            return .Err(RPC_INVALID_BOUND)
+        }
+        bytes = next
+        fields.push(MesProcArg { address: addr, field: NdrField { memory: 0u64, wire: start, native: native, bytes: wire, fc: fc } })
+        offset = offset + 8u64
+    }
+    if bytes == 0u64 || (bytes & 7u64) != 0u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    .Ok(MesProcPlan {
+        iface: ndr_fmt_syntax(st, client, 4u64)?
+        number: number
+        alloc_cb: ndr_fmt_u64(st, desc, 8u64)?
+        free_cb: ndr_fmt_u64(st, desc, 16u64)?
+        fields: move fields
+        bytes: bytes
+    })
+}
+
+priv fn mes_proc_run(mut st: Rpcrt4BState, call: MesProcCall, mut stream: MesStream) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if stream.procedure == MES_PROC_NONE && stream.msg.byte_count != 0u32 {
+        return .Err(RPC_INVALID_ES_ACTION)
+    }
+    let encode = stream.msg.operation == MES_OP_ENCODE
+    let plan = mes_proc_plan(mut st, call, encode)?
+    if encode {
+        let total = MES_PROC_HDR + plan.bytes
+        let out = mes_scratch_alloc(mut st, total)?
+        raw_wr_u32(out, 0xCCCC_0101u32)
+        raw_wr_syntax(out + 4u64, NDR32_SYNTAX)
+        raw_wr_syntax(out + 24u64, plan.iface)
+        raw_wr_u32(out + 44u64, plan.number)
+        raw_wr_u32(out + 48u64, 1u32)
+        raw_wr_u32(out + 52u64, plan.bytes.to_u32())
+        for i in 0u64..plan.fields.len() {
+            let arg = plan.fields[i]
+            if ndr_field_encode(arg.field, arg.address, out + MES_PROC_HDR) is .Err(e) {
+                scratch_free(mut st, out)
+                return .Err(e)
+            }
+        }
+        let pr = mes_put_guest(mut st, mut stream, plan.alloc_cb, plan.free_cb, out, total)
+        scratch_free(mut st, out)
+        pr?
+        stream.msg.iface = plan.iface
+        stream.msg.proc_number = plan.number
+    } else {
+        let code = mes_peek_procedure(mut st, mut stream)?
+        if code != RPC_OK {
+            return .Err(code)
+        }
+        if stream.msg.iface != plan.iface || stream.msg.proc_number != plan.number {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if stream.msg.alien_data_rep != 1u32 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if stream.msg.byte_count.to_u64() != plan.bytes {
+            return .Err(RPC_INVALID_BOUND)
+        }
+        let data = mes_scratch_alloc(mut st, plan.bytes)?
+        if mes_take_guest(mut st, mut stream, data, plan.bytes) is .Err(e) {
+            scratch_free(mut st, data)
+            return .Err(e)
+        }
+        stream.msg.byte_count = plan.bytes.to_u32()
+        if stream.input == MES_IN_REQUESTED {
+            match mes_proc_plan(mut st, call, false) {
+                .Ok(p2) => if p2 != plan {
+                    scratch_free(mut st, data)
+                    return .Err(RPC_BAD_STUB_DATA)
+                }
+                .Err(e) => {
+                    scratch_free(mut st, data)
+                    return .Err(e)
+                }
+            }
+        }
+        let cursor = stream.msg.buffer
+        let end = match checked_add64(cursor, stream.msg.size.to_u64()) {
+            .Some(v) => v
+            .None => {
+                scratch_free(mut st, data)
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+        }
+        for i in 0u64..plan.fields.len() {
+            let arg = plan.fields[i]
+            if end > cursor && ranges_overlap(arg.address, arg.field.native, cursor, end - cursor) {
+                scratch_free(mut st, data)
+                return .Err(RPC_INVALID_BUFFER)
+            }
+            if arg.field.fc == 13u8 && raw_rd_u16(data + arg.field.wire) > 0x7FFFu16 {
+                scratch_free(mut st, data)
+                return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+            }
+        }
+        for i in 0u64..plan.fields.len() {
+            let arg = plan.fields[i]
+            ndr_field_decode(arg.field, data, arg.address)
+        }
+        scratch_free(mut st, data)
+    }
+    stream.procedure = MES_PROC_COMPLETE
+    .Ok(())
+}
+
+priv fn mes_proc_invoke(mut st: Rpcrt4BState, handle: u64, desc: u64, format: u64, stack: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let call = MesProcCall {
+        is_oi2: false, has_bound: false, bound: 0u64, result_va: 0u64,
+        handle: handle, desc: desc, format: format, stack: stack
+    }
+    let stream = mes_acquire(mut st, handle, .None)?
+    let res = mes_proc_run(mut st, call, mut stream)
+    let rel = mes_release(mut st, handle, mut stream, res.is_ok())
+    rel?
+    res
+}
+
+priv fn mes_proc_invoke2(mut st: Rpcrt4BState, a: Win64Args) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let slots = a.rsp
+    if accessible(st, slots, 32u64, true) {
+        raw_wr_u64(slots, a.rcx)
+        raw_wr_u64(slots + 8u64, a.rdx)
+        raw_wr_u64(slots + 16u64, a.r8)
+        raw_wr_u64(slots + 24u64, a.r9)
+    }
+    let handle = ndr_rd_u64(st, slots, 0u64)?
+    let desc = ndr_rd_u64(st, slots, 8u64)?
+    let format = ndr_rd_u64(st, slots, 16u64)?
+    let bound_opt = Rpcrt4BHost.local_variadic_limit(slots)?
+    let (has_bound, bound) = match bound_opt {
+        .Some(b) => (true, b)
+        .None => (false, 0u64)
+    }
+    let stack = ndr_add64(slots, 24u64)?
+    let result_va = scratch_alloc(mut st, 8u64)
+    if result_va == 0u64 {
+        return .Err(RPC_OUT_OF_MEMORY)
+    }
+    let call = MesProcCall {
+        is_oi2: true, has_bound: has_bound, bound: bound, result_va: result_va,
+        handle: handle, desc: desc, format: format, stack: stack
+    }
+    let stream = match mes_acquire(mut st, handle, .None) {
+        .Ok(s) => s
+        .Err(e) => {
+            scratch_free(mut st, result_va)
+            return .Err(e)
+        }
+    }
+    let res = mes_proc_run(mut st, call, mut stream)
+    let out_val = raw_rd_u64(result_va)
+    scratch_free(mut st, result_va)
+    let rel = mes_release(mut st, handle, mut stream, res.is_ok())
+    rel?
+    res?
+    .Ok(out_val)
+}

@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/{registration.rs,registration/registry.rs}.
+// Key names and ProxyFileInfo layout adapted from Wine 12.0-rc2
+// dlls/rpcrt4/cpsf.c and include/rpcproxy.h, Copyright 2001 Ove Kaven,
+// TransGaming Technologies.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// COM proxy DLL self-registration (`NdrDllRegisterProxy`,
+/// `NdrDllUnregisterProxy`) with transactional rollback over `HKCR`.
+namespace win32_rpcrt4_b
+
+priv const REG_HKCR: u64 = 0x8000_0000u64
+priv const REG_KEY_ACCESS: u32 = 0x0002_001Fu32
+priv const REG_SZ_TYPE: u32 = 1u32
+priv const REG_FILE_NOT_FOUND: u32 = 2u32
+
+priv struct RegInterface {
+    iid: [u8; 16]
+    name: Option<str>
+    methods: u32
+}
+
+@derive(Eq, Show)
+priv struct RegVal {
+    ty: u32
+    bytes: Vec<u8>
+}
+
+priv struct RegChange {
+    name: str
+    before: Option<RegVal>
+    after: Option<RegVal>
+}
+
+priv struct RegNode {
+    path: str
+    created: bool
+    changes: Vec<RegChange>
+}
+
+priv struct RegBatch {
+    root: u64
+    remove: bool
+    nodes: Vec<RegNode>
+    remaining: u64
+}
+
+priv fn reg_val_clone(v: RegVal) -> RegVal {
+    RegVal { ty: v.ty, bytes: v.bytes.clone() }
+}
+
+priv fn reg_val_opt_clone(v: Option<RegVal>) -> Option<RegVal> {
+    match v {
+        .Some(x) => .Some(reg_val_clone(x))
+        .None => .None
+    }
+}
+
+priv fn reg_val_str(text: str) -> RegVal {
+    RegVal { ty: REG_SZ_TYPE, bytes: win32_rt_base.utf8_to_utf16le_z(text) }
+}
+
+priv fn reg_hr(err: u32) -> Result<(), i32> {
+    if err == 0u32 { .Ok(()) } else { .Err(hresult_from_win32_code(err)) }
+}
+
+priv fn reg_open_opt(root: u64, path: str) -> Result<Option<u64>, i32> needs { Rpcrt4BHost } {
+    match Rpcrt4BHost.reg_open_key(root, path, REG_KEY_ACCESS) {
+        .Ok(k) => .Ok(.Some(k))
+        .Err(code) => if code == REG_FILE_NOT_FOUND { .Ok(.None) } else { .Err(hresult_from_win32_code(code)) }
+    }
+}
+
+priv fn reg_create(root: u64, path: str) -> Result<(u64, bool), i32> needs { Rpcrt4BHost } {
+    match Rpcrt4BHost.reg_create_key(root, path, REG_KEY_ACCESS) {
+        .Ok((k, disp)) => .Ok((k, disp == 1u32))
+        .Err(code) => .Err(hresult_from_win32_code(code))
+    }
+}
+
+priv fn reg_read(key: u64, name: str, budget: u64) -> Result<Option<RegVal>, i32> needs { Rpcrt4BHost } {
+    match Rpcrt4BHost.reg_query_value(key, name, budget) {
+        .Ok(.None) => .Ok(.None)
+        .Ok(.Some((ty, bytes))) => {
+            if bytes.len() > budget { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+            .Ok(.Some(RegVal { ty, bytes: move bytes }))
+        }
+        .Err(code) => {
+            if code == REG_FILE_NOT_FOUND { return .Ok(.None) }
+            if code == 234u32 { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+            .Err(hresult_from_win32_code(code))
+        }
+    }
+}
+
+priv fn reg_set(key: u64, name: str, val: Option<RegVal>) -> Result<(), i32> needs { Rpcrt4BHost } {
+    match val {
+        .Some(v) => reg_hr(Rpcrt4BHost.reg_set_value(key, name, v.ty, v.bytes.view_of()))
+        .None => {
+            let code = Rpcrt4BHost.reg_delete_value(key, name)
+            if code == REG_FILE_NOT_FOUND { .Ok(()) } else { reg_hr(code) }
+        }
+    }
+}
+
+priv fn reg_delete_empty(root: u64, path: str) -> Result<(), i32> needs { Rpcrt4BHost } {
+    let .Some(key) = reg_open_opt(root, path)? else { return .Ok(()) }
+    let counts = Rpcrt4BHost.reg_query_counts(key)
+    Rpcrt4BHost.reg_close_key(key)
+    let (children, values) = match counts {
+        .Ok(c) => c
+        .Err(code) => return .Err(hresult_from_win32_code(code))
+    }
+    if children == 0u32 && values == 0u32 {
+        let code = Rpcrt4BHost.reg_delete_key(root, path)
+        if code != REG_FILE_NOT_FOUND { reg_hr(code)? }
+    }
+    .Ok(())
+}
+
+priv fn batch_owns(b: RegBatch, path: str, identity: str) -> Result<bool, i32> needs { Rpcrt4BHost } {
+    let .Some(key) = reg_open_opt(b.root, path)? else { return .Ok(false) }
+    let cur = reg_read(key, "", b.remaining)
+    Rpcrt4BHost.reg_close_key(key)
+    let v = cur?
+    .Ok(v == .Some(reg_val_str(identity)))
+}
+
+priv fn batch_edit(mut b: RegBatch, path: str, pairs: Vec<(str, str)>) -> Result<(), i32> needs { Rpcrt4BHost } {
+    let key: u64 = 0u64
+    let created = false
+    if b.remove {
+        let .Some(k) = reg_open_opt(b.root, path)? else { return .Ok(()) }
+        key = k
+    } else {
+        let (k, c) = reg_create(b.root, path)?
+        key = k
+        created = c
+    }
+    let changes: Vec<RegChange> = []
+    let failed: i32 = 0
+    for i in 0u64..pairs.len() {
+        let (name, text) = pairs[i]
+        let before = match reg_read(key, name, b.remaining) {
+            .Ok(v) => move v
+            .Err(e) => {
+                failed = e
+                break
+            }
+        }
+        let target = reg_val_str(text)
+        let matches = before == .Some(reg_val_clone(target))
+        let after: Option<RegVal> = if b.remove {
+            if !matches { continue }
+            .None
+        } else {
+            if matches { continue }
+            .Some(reg_val_clone(target))
+        }
+        let old_len: u64 = match before {
+            .Some(ov) => ov.bytes.len()
+            .None => 0u64
+        }
+        b.remaining = sat_sub64(b.remaining, old_len)
+        if reg_set(key, name, reg_val_opt_clone(after)) is .Err(e) {
+            failed = e
+            break
+        }
+        changes.push(RegChange { name: name.clone(), before: move before, after: move after })
+    }
+    Rpcrt4BHost.reg_close_key(key)
+    b.nodes.push(RegNode { path: path.clone(), created, changes: move changes })
+    if failed != 0 { .Err(failed) } else { .Ok(()) }
+}
+
+priv fn batch_rollback(b: RegBatch) needs { Rpcrt4BHost } {
+    let i = b.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let node = b.nodes[i]
+        if node.changes.len() > 0u64 {
+            if reg_create(b.root, node.path) is .Ok((key, _)) {
+                let j = node.changes.len()
+                while j > 0u64 {
+                    j -= 1u64
+                    let ch = node.changes[j]
+                    if reg_read(key, ch.name, NDR_LIMIT) is .Ok(cur) {
+                        if cur == ch.after {
+                            let _ = reg_set(key, ch.name, reg_val_opt_clone(ch.before)).is_ok()
+                        }
+                    }
+                }
+                Rpcrt4BHost.reg_close_key(key)
+            }
+        }
+        if node.created {
+            let _ = reg_delete_empty(b.root, node.path).is_ok()
+        }
+    }
+    Rpcrt4BHost.reg_close_key(b.root)
+}
+
+priv fn batch_finish(b: RegBatch) -> Result<(), i32> needs { Rpcrt4BHost } {
+    if b.remove {
+        let i = b.nodes.len()
+        while i > 0u64 {
+            i -= 1u64
+            if reg_delete_empty(b.root, b.nodes[i].path) is .Err(e) {
+                batch_rollback(b)
+                return .Err(e)
+            }
+        }
+    }
+    Rpcrt4BHost.reg_close_key(b.root)
+    .Ok(())
+}
+
+priv fn reg_rd_u64(st: Rpcrt4BState, base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_rd_u64(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
+}
+
+priv fn reg_rd_u32(st: Rpcrt4BState, base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_rd_u32(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
+}
+
+priv fn reg_rd_u16(st: Rpcrt4BState, base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_rd_u16(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
+}
+
+priv fn reg_rd_uuid(st: Rpcrt4BState, base: u64, off: u64) -> Result<[u8; 16], i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    match ndr_rd_uuid(st, base, off) { .Ok(v) => .Ok(v), .Err(_) => .Err(win32_abi_core.E_POINTER) }
+}
+
+priv fn reg_read_metadata(st: Rpcrt4BState, files_va: u64, clsid_va: u64) -> Result<([u8; 16], Vec<RegInterface>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let has_class = clsid_va != 0u64
+    let class_id = if has_class { reg_rd_uuid(st, clsid_va, 0u64)? } else { NIL_UUID }
+    let ifaces: Vec<RegInterface> = []
+    let remaining = NDR_LIMIT
+    let index: u64 = 0u64
+    loop {
+        let .Some(off) = checked_mul64(index, 8u64) else { return .Err(win32_abi_core.E_POINTER) }
+        let file = reg_rd_u64(st, files_va, off)?
+        if file == 0u64 { break }
+        if remaining < 80u64 { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+        remaining -= 80u64
+        let stubs = reg_rd_u64(st, file, 8u64)?
+        let names = reg_rd_u64(st, file, 16u64)?
+        let count = reg_rd_u16(st, file, 40u64)?.to_u64()
+        let version = reg_rd_u16(st, file, 42u64)?
+        if version != 1u16 && version != 2u16 { return .Err(win32_abi_core.E_NOTIMPL) }
+        if index == 0u64 && count == 0u64 && !has_class { return .Err(win32_abi_core.E_NOINTERFACE) }
+        if count != 0u64 {
+            let .Some(tb) = checked_mul64(count, 8u64) else { return .Err(win32_abi_core.E_POINTER) }
+            if !accessible(st, stubs, tb, false) || (names != 0u64 && !accessible(st, names, tb, false)) {
+                return .Err(win32_abi_core.E_POINTER)
+            }
+        }
+        for i in 0u64..count {
+            if remaining < 512u64 { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+            remaining -= 512u64
+            let stub = reg_rd_u64(st, stubs, i * 8u64)?
+            let iid_ptr = reg_rd_u64(st, stub, 0u64)?
+            let iid = reg_rd_uuid(st, iid_ptr, 0u64)?
+            let methods = reg_rd_u32(st, stub, 16u64)?
+            if iid == NIL_UUID || methods < 3u32 || methods > 0xFFFFu32 {
+                return .Err(win32_abi_core.E_INVALIDARG)
+            }
+            if !has_class {
+                has_class = true
+                class_id = iid
+            }
+            let name_ptr = if names != 0u64 { reg_rd_u64(st, names, i * 8u64)? } else { 0u64 }
+            let name_opt: Option<str> = if name_ptr == 0u64 {
+                .None
+            } else {
+                let bytes = match binding_bounded_u8(st, name_ptr, MAX_STRING) {
+                    .Ok(b) => move b
+                    .Err(_) => return .Err(win32_abi_core.E_INVALIDARG)
+                }
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                let cost = sat_add64(sat_add64(text.len(), text.len()), text.len())
+                if remaining < cost { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+                remaining -= cost
+                .Some(move text)
+            }
+            let dup = for j in 0u64..ifaces.len() {
+                if ifaces[j].iid == iid {
+                    if ifaces[j].methods != methods || ifaces[j].name != name_opt {
+                        return .Err(win32_abi_core.E_INVALIDARG)
+                    }
+                    break true
+                }
+            } else { false }
+            if !dup {
+                ifaces.push(RegInterface { iid, name: move name_opt, methods })
+            }
+        }
+        index += 1u64
+    }
+    if ifaces.is_empty() || !has_class { return .Err(win32_abi_core.E_NOINTERFACE) }
+    if class_id == NIL_UUID { return .Err(win32_abi_core.E_INVALIDARG) }
+    .Ok((class_id, move ifaces))
+}
+
+priv fn op_ndr_dll_register_proxy(st: Rpcrt4BState, module: u64, files_va: u64, clsid_va: u64, remove: bool) -> i32 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if module == 0u64 { return win32_abi_core.E_HANDLE }
+    let .Some(path) = Rpcrt4BHost.module_path(module) else { return win32_abi_core.E_HANDLE }
+    if path.is_empty() || path.len() > MAX_STRING { return win32_abi_core.E_HANDLE }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 { return win32_abi_core.E_HANDLE }
+    }
+    let (clsid, ifaces) = match reg_read_metadata(st, files_va, clsid_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let (root_key, _) = match reg_create(REG_HKCR, "") {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let batch = RegBatch { root: root_key, remove, nodes: [], remaining: NDR_LIMIT }
+    let clsid_str = format_uuid_braced(clsid)
+    let class_key = "CLSID\\${clsid_str}"
+    let server_key = "${class_key}\\InprocServer32"
+    if remove {
+        match batch_owns(batch, server_key, path) {
+            .Ok(false) => {
+                Rpcrt4BHost.reg_close_key(batch.root)
+                return win32_abi_core.S_OK
+            }
+            .Err(hr) => {
+                batch_rollback(batch)
+                return hr
+            }
+            .Ok(true) => {}
+        }
+    }
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        let iid_str = format_uuid_braced(iface.iid)
+        let key = "Interface\\${iid_str}"
+        let proxy = "${key}\\ProxyStubClsid32"
+        if remove {
+            match batch_owns(batch, proxy, clsid_str) {
+                .Ok(false) => continue
+                .Err(hr) => {
+                    batch_rollback(batch)
+                    return hr
+                }
+                .Ok(true) => {}
+            }
+        }
+        let p_key: Vec<(str, str)> = match iface.name {
+            .Some(nm) => [("", nm.clone())]
+            .None => []
+        }
+        if batch_edit(mut batch, key, p_key) is .Err(hr) {
+            batch_rollback(batch)
+            return hr
+        }
+        let p_proxy: Vec<(str, str)> = [("", clsid_str.clone())]
+        if batch_edit(mut batch, proxy, p_proxy) is .Err(hr) {
+            batch_rollback(batch)
+            return hr
+        }
+        let p_num: Vec<(str, str)> = [("", "${iface.methods}")]
+        if batch_edit(mut batch, "${key}\\NumMethods", p_num) is .Err(hr) {
+            batch_rollback(batch)
+            return hr
+        }
+    }
+    let p_cls: Vec<(str, str)> = [("", "PSFactoryBuffer")]
+    if batch_edit(mut batch, class_key, p_cls) is .Err(hr) {
+        batch_rollback(batch)
+        return hr
+    }
+    let p_srv: Vec<(str, str)> = [("", path.clone()), ("ThreadingModel", "Both")]
+    if batch_edit(mut batch, server_key, p_srv) is .Err(hr) {
+        batch_rollback(batch)
+        return hr
+    }
+    match batch_finish(batch) {
+        .Ok(()) => win32_abi_core.S_OK
+        .Err(hr) => hr
+    }
+}
