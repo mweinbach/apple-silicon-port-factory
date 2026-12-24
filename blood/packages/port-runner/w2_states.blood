@@ -1,0 +1,490 @@
+/// Boxed `LazyCell` containers, eager-init handoff bundle, and reverse-order
+/// teardown for all 43 Wave W2, slot `0x70`, and slot `0x71` Win32 packages.
+///
+/// The 42 Wave W2 / `0x71` states live outside `RunnerInner` / `ExtStates` in
+/// four compact reference-counted groups (`W2Group0..3`) behind the opaque
+/// `W2Dispatch` service, keeping `RunnerInner` and `RunnerBaseLayers` link-plan
+/// metadata bounded. Slot `0x70` (`win32_crt_residual_ext`), which shares
+/// `SLOT_CRT` and guest-callback dispatch, sits as a single `LazyCell` on
+/// `ExtStates.w2_crt`. Only the 5 `DataPtr`-exporting packages are initialized
+/// eagerly; the remaining 38 start `.Uninit` and initialize lazily on first call.
+namespace port_runner
+
+/// Flat `DataPtr` record gathered across Wave W2 / `0x70` / `0x71` packages for
+/// synthetic PE export-table synthesis.
+priv struct W2DataEntry {
+    dll: str
+    name: str
+    va: u64
+    size: u64
+}
+
+/// Eagerly constructed states for the 5 `DataPtr`-exporting packages held
+/// during registry/mapper setup prior to moving into `W2Handle` and `ExtStates`.
+/// Destroyed in reverse dependency order on any early exit.
+priv struct W2InitBundle {
+    gdi32_a: Option<win32_gdi32_a.Gdi32AState>
+    rpcrt4_core: Option<win32_rpcrt4_core.Rpcrt4CoreState>
+    rpcrt4_b: Option<win32_rpcrt4_b.Rpcrt4BState>
+    ntdll_core: Option<win32_ntdll_core.NtdllCoreState>
+    crt_residual: Option<win32_crt_residual_ext.CrtResidualState>
+    data_entries: Vec<W2DataEntry>
+}
+
+priv fn empty_w2_init_bundle() -> W2InitBundle {
+    W2InitBundle {
+        gdi32_a: .None
+        rpcrt4_core: .None
+        rpcrt4_b: .None
+        ntdll_core: .None
+        crt_residual: .None
+        data_entries: []
+    }
+}
+
+priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.GuestMemSys } {
+    if std.mem.take(mut b.crt_residual) is .Some(st) { st.destroy() }
+    if std.mem.take(mut b.ntdll_core) is .Some(st) { st.destroy() }
+    if std.mem.take(mut b.rpcrt4_b) is .Some(st) { st.destroy() }
+    if std.mem.take(mut b.rpcrt4_core) is .Some(st) { st.destroy() }
+    if std.mem.take(mut b.gdi32_a) is .Some(st) { st.destroy() }
+    b.data_entries.clear()
+}
+
+/// Slots `0x01..0x0B` (11 packages).
+priv struct W2Group0 {
+    winmm_ext: LazyCell<win32_winmm_ext.WinmmExtState>
+    comctl32_ext: LazyCell<win32_comctl32_ext.Comctl32ExtState>
+    kernelbase_ext: LazyCell<win32_kernelbase_ext.KernelbaseExtState>
+    gdi32_a: LazyCell<win32_gdi32_a.Gdi32AState>
+    gdi32_b: LazyCell<win32_gdi32_b.Gdi32BState>
+    advapi32_a: LazyCell<win32_advapi32_a.Advapi32AState>
+    advapi32_b: LazyCell<win32_advapi32_b.Advapi32BState>
+    shlwapi_a: LazyCell<win32_shlwapi_a.ShlwapiAState>
+    shlwapi_b: LazyCell<win32_shlwapi_b.ShlwapiBState>
+    oleaut32_a: LazyCell<win32_oleaut32_a.Oleaut32AState>
+    oleaut32_b: LazyCell<win32_oleaut32_b.Oleaut32BState>
+}
+
+/// Slots `0x0D..0x18` (12 packages).
+priv struct W2Group1 {
+    ole32_core: LazyCell<win32_ole32_core.Ole32CoreState>
+    ole32_b: LazyCell<win32_ole32_b.Ole32BState>
+    setupapi_core: LazyCell<win32_setupapi_core.SetupApiCoreState>
+    setupapi_b: LazyCell<win32_setupapi_b.SetupApiBState>
+    rpcrt4_core: LazyCell<win32_rpcrt4_core.Rpcrt4CoreState>
+    rpcrt4_b: LazyCell<win32_rpcrt4_b.Rpcrt4BState>
+    crypt32_core: LazyCell<win32_crypt32_core.Crypt32CoreState>
+    crypt32_b: LazyCell<win32_crypt32_b.Crypt32BState>
+    crypt32_c: LazyCell<win32_crypt32_c.Crypt32CState>
+    combase_core: LazyCell<win32_combase_core.CombaseCoreState>
+    combase_b: LazyCell<win32_combase_b.CombaseBState>
+    combase_c: LazyCell<win32_combase_c.CombaseCState>
+}
+
+/// Slots `0x19..0x22` (10 packages).
+priv struct W2Group2 {
+    shell32_core: LazyCell<win32_shell32_core.Shell32CoreState>
+    shell32_b: LazyCell<win32_shell32_b.Shell32BState>
+    shell32_c: LazyCell<win32_shell32_c.Shell32CState>
+    ntdll_core: LazyCell<win32_ntdll_core.NtdllCoreState>
+    ntdll_b: LazyCell<win32_ntdll_b.NtdllBState>
+    ntdll_c: LazyCell<win32_ntdll_c.NtdllCState>
+    ntdll_d: LazyCell<win32_ntdll_d.NtdllDState>
+    kernel32_core: LazyCell<win32_kernel32_core.Kernel32CoreState>
+    kernel32_b: LazyCell<win32_kernel32_b.Kernel32BState>
+    kernel32_c: LazyCell<win32_kernel32_c.Kernel32CState>
+}
+
+/// Slots `0x23..0x2A` and `0x71` (9 packages).
+priv struct W2Group3 {
+    kernel32_d: LazyCell<win32_kernel32_d.Kernel32DState>
+    kernel32_e: LazyCell<win32_kernel32_e.Kernel32EState>
+    kernel32_f: LazyCell<win32_kernel32_f.Kernel32FState>
+    user32_core: LazyCell<win32_user32_core.User32CoreState>
+    user32_b: LazyCell<win32_user32_b.User32BState>
+    user32_c: LazyCell<win32_user32_c.User32CState>
+    user32_d: LazyCell<win32_user32_d.User32DState>
+    user32_e: LazyCell<win32_user32_e.User32EState>
+    vulkan_compute: LazyCell<win32_vulkan_compute_ext.VulkanComputeExtState>
+}
+
+priv linear struct W2Handle {
+    g0: std.sync.Shared<W2Group0>
+    g1: std.sync.Shared<W2Group1>
+    g2: std.sync.Shared<W2Group2>
+    g3: std.sync.Shared<W2Group3>
+}
+
+priv fn new_w2_handle(move b: W2InitBundle) -> W2Handle {
+    let W2InitBundle {
+        gdi32_a, rpcrt4_core, rpcrt4_b, ntdll_core, crt_residual: _, data_entries: _,
+    } = b
+    let g0 = std.sync.Shared.new(W2Group0 {
+        winmm_ext: new_lazy_cell(.Uninit)
+        comctl32_ext: new_lazy_cell(.Uninit)
+        kernelbase_ext: new_lazy_cell(.Uninit)
+        gdi32_a: new_lazy_cell(opt_to_lazy_slot(move gdi32_a))
+        gdi32_b: new_lazy_cell(.Uninit)
+        advapi32_a: new_lazy_cell(.Uninit)
+        advapi32_b: new_lazy_cell(.Uninit)
+        shlwapi_a: new_lazy_cell(.Uninit)
+        shlwapi_b: new_lazy_cell(.Uninit)
+        oleaut32_a: new_lazy_cell(.Uninit)
+        oleaut32_b: new_lazy_cell(.Uninit)
+    })
+    let g1 = std.sync.Shared.new(W2Group1 {
+        ole32_core: new_lazy_cell(.Uninit)
+        ole32_b: new_lazy_cell(.Uninit)
+        setupapi_core: new_lazy_cell(.Uninit)
+        setupapi_b: new_lazy_cell(.Uninit)
+        rpcrt4_core: new_lazy_cell(opt_to_lazy_slot(move rpcrt4_core))
+        rpcrt4_b: new_lazy_cell(opt_to_lazy_slot(move rpcrt4_b))
+        crypt32_core: new_lazy_cell(.Uninit)
+        crypt32_b: new_lazy_cell(.Uninit)
+        crypt32_c: new_lazy_cell(.Uninit)
+        combase_core: new_lazy_cell(.Uninit)
+        combase_b: new_lazy_cell(.Uninit)
+        combase_c: new_lazy_cell(.Uninit)
+    })
+    let g2 = std.sync.Shared.new(W2Group2 {
+        shell32_core: new_lazy_cell(.Uninit)
+        shell32_b: new_lazy_cell(.Uninit)
+        shell32_c: new_lazy_cell(.Uninit)
+        ntdll_core: new_lazy_cell(opt_to_lazy_slot(move ntdll_core))
+        ntdll_b: new_lazy_cell(.Uninit)
+        ntdll_c: new_lazy_cell(.Uninit)
+        ntdll_d: new_lazy_cell(.Uninit)
+        kernel32_core: new_lazy_cell(.Uninit)
+        kernel32_b: new_lazy_cell(.Uninit)
+        kernel32_c: new_lazy_cell(.Uninit)
+    })
+    let g3 = std.sync.Shared.new(W2Group3 {
+        kernel32_d: new_lazy_cell(.Uninit)
+        kernel32_e: new_lazy_cell(.Uninit)
+        kernel32_f: new_lazy_cell(.Uninit)
+        user32_core: new_lazy_cell(.Uninit)
+        user32_b: new_lazy_cell(.Uninit)
+        user32_c: new_lazy_cell(.Uninit)
+        user32_d: new_lazy_cell(.Uninit)
+        user32_e: new_lazy_cell(.Uninit)
+        vulkan_compute: new_lazy_cell(.Uninit)
+    })
+    W2Handle { g0: move g0, g1: move g1, g2: move g2, g3: move g3 }
+}
+
+priv fn share_w2_handle(w: W2Handle) -> W2Handle {
+    W2Handle {
+        g0: w.g0.share()
+        g1: w.g1.share()
+        g2: w.g2.share()
+        g3: w.g3.share()
+    }
+}
+
+priv fn destroy_w2_group3(g: W2Group3) needs { port_guest_mem.GuestMemSys } {
+    if take_lazy_opt(g.vulkan_compute) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.user32_e) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.user32_d) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.user32_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.user32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.user32_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_f) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_e) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_d) is .Some(st) { st.destroy() }
+}
+
+priv fn destroy_w2_group2(g: W2Group2) needs { port_guest_mem.GuestMemSys } {
+    if take_lazy_opt(g.shell32_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.shell32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.shell32_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernel32_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.ntdll_d) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.ntdll_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.ntdll_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.ntdll_core) is .Some(st) { st.destroy() }
+}
+
+priv fn destroy_w2_group1(g: W2Group1) needs { port_guest_mem.GuestMemSys } {
+    if take_lazy_opt(g.ole32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.ole32_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.combase_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.combase_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.combase_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.rpcrt4_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.rpcrt4_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.setupapi_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.setupapi_core) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.crypt32_c) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.crypt32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.crypt32_core) is .Some(st) { st.destroy() }
+}
+
+priv fn destroy_w2_group0(g: W2Group0) needs { port_guest_mem.GuestMemSys } {
+    if take_lazy_opt(g.comctl32_ext) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.shlwapi_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.shlwapi_a) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.oleaut32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.oleaut32_a) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.advapi32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.advapi32_a) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.gdi32_b) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.gdi32_a) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.winmm_ext) is .Some(st) { st.destroy() }
+    if take_lazy_opt(g.kernelbase_ext) is .Some(st) { st.destroy() }
+}
+
+priv fn destroy_w2_handle(w: W2Handle) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with(w.g3) { g => destroy_w2_group3(g) }
+    std.sync.Shared.with(w.g1) { g => destroy_w2_group1(g) }
+    std.sync.Shared.with(w.g0) { g => destroy_w2_group0(g) }
+    std.sync.Shared.with(w.g2) { g => destroy_w2_group2(g) }
+}
+
+priv fn close_w2_handle(move w: W2Handle) {
+    let W2Handle { g0, g1, g2, g3 } = w
+    std.sync.Shared.release_with(move g3) { move g =>
+        let W2Group3 { kernel32_d, kernel32_e, kernel32_f, user32_core, user32_b, user32_c, user32_d, user32_e, vulkan_compute } = g
+        close_lazy_cell(move vulkan_compute)
+        close_lazy_cell(move user32_e)
+        close_lazy_cell(move user32_d)
+        close_lazy_cell(move user32_c)
+        close_lazy_cell(move user32_b)
+        close_lazy_cell(move user32_core)
+        close_lazy_cell(move kernel32_f)
+        close_lazy_cell(move kernel32_e)
+        close_lazy_cell(move kernel32_d)
+    }
+    std.sync.Shared.release_with(move g2) { move g =>
+        let W2Group2 { shell32_core, shell32_b, shell32_c, ntdll_core, ntdll_b, ntdll_c, ntdll_d, kernel32_core, kernel32_b, kernel32_c } = g
+        close_lazy_cell(move shell32_c)
+        close_lazy_cell(move shell32_b)
+        close_lazy_cell(move shell32_core)
+        close_lazy_cell(move kernel32_c)
+        close_lazy_cell(move kernel32_b)
+        close_lazy_cell(move kernel32_core)
+        close_lazy_cell(move ntdll_d)
+        close_lazy_cell(move ntdll_c)
+        close_lazy_cell(move ntdll_b)
+        close_lazy_cell(move ntdll_core)
+    }
+    std.sync.Shared.release_with(move g1) { move g =>
+        let W2Group1 { ole32_core, ole32_b, setupapi_core, setupapi_b, rpcrt4_core, rpcrt4_b, crypt32_core, crypt32_b, crypt32_c, combase_core, combase_b, combase_c } = g
+        close_lazy_cell(move ole32_b)
+        close_lazy_cell(move ole32_core)
+        close_lazy_cell(move combase_c)
+        close_lazy_cell(move combase_b)
+        close_lazy_cell(move combase_core)
+        close_lazy_cell(move rpcrt4_b)
+        close_lazy_cell(move rpcrt4_core)
+        close_lazy_cell(move setupapi_b)
+        close_lazy_cell(move setupapi_core)
+        close_lazy_cell(move crypt32_c)
+        close_lazy_cell(move crypt32_b)
+        close_lazy_cell(move crypt32_core)
+    }
+    std.sync.Shared.release_with(move g0) { move g =>
+        let W2Group0 { winmm_ext, comctl32_ext, kernelbase_ext, gdi32_a, gdi32_b, advapi32_a, advapi32_b, shlwapi_a, shlwapi_b, oleaut32_a, oleaut32_b } = g
+        close_lazy_cell(move comctl32_ext)
+        close_lazy_cell(move shlwapi_b)
+        close_lazy_cell(move shlwapi_a)
+        close_lazy_cell(move oleaut32_b)
+        close_lazy_cell(move oleaut32_a)
+        close_lazy_cell(move advapi32_b)
+        close_lazy_cell(move advapi32_a)
+        close_lazy_cell(move gdi32_b)
+        close_lazy_cell(move gdi32_a)
+        close_lazy_cell(move winmm_ext)
+        close_lazy_cell(move kernelbase_ext)
+    }
+}
+
+priv fn close_w2_handle_mutex(move m: std.sync.Mutex<W2Handle>) {
+    let w = std.sync.Mutex.into_inner(move m)
+    close_w2_handle(move w)
+}
+
+priv fn put_w2_g0_lazy<T: std.Portable + std.Storable>(
+    g: std.sync.Shared<W2Group0>, move val: T,
+    apply: |W2Group0, view std.sync.Mutex<LazySlot<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with(g) { grp => apply(grp, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn put_w2_g1_lazy<T: std.Portable + std.Storable>(
+    g: std.sync.Shared<W2Group1>, move val: T,
+    apply: |W2Group1, view std.sync.Mutex<LazySlot<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with(g) { grp => apply(grp, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn put_w2_g2_lazy<T: std.Portable + std.Storable>(
+    g: std.sync.Shared<W2Group2>, move val: T,
+    apply: |W2Group2, view std.sync.Mutex<LazySlot<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with(g) { grp => apply(grp, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn put_w2_g3_lazy<T: std.Portable + std.Storable>(
+    g: std.sync.Shared<W2Group3>, move val: T,
+    apply: |W2Group3, view std.sync.Mutex<LazySlot<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with(g) { grp => apply(grp, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+/// Flat, type-erased dispatch outcome returned by `W2Dispatch.call_w2` so
+/// `RunnerBaseLayers` never references `W2Group*`, `W2Handle`, or `RunnerHandle`.
+priv enum W2CallOutcome {
+    Continue(u64)
+    ContinueXmm { rax: u64, xmm0: u64 }
+    Raise { code: u32, flags: u32, nargs: u32, a0: u64, a1: u64 }
+    ExitProcess { code: u32, label: str }
+    ExitThread(u32)
+    FailFast { code: u32, label: str }
+    InitFail(str)
+    Busy(str)
+    NotFound
+}
+
+priv fn w2_opt_outcome(res: Option<u64>) -> W2CallOutcome {
+    match res {
+        .Some(v) => .Continue(v)
+        .None => .NotFound
+    }
+}
+
+priv struct W2CallReply {
+    outcome: W2CallOutcome
+    last_err: u32
+}
+
+/// Self-contained dispatch request sent from guest threads to `run_w2_server`
+/// so `W2DispatchLive` captures only a `Sink<W2CallReq>` and never expands
+/// `W2Handle` / `W2Group0..3` into `provide`d guest-execution link plans.
+priv linear struct W2CallReq {
+    slot: u64
+    va: u64
+    rcx: u64
+    rdx: u64
+    r8: u64
+    r9: u64
+    rsp: u64
+    x0: u64
+    x1: u64
+    x2: u64
+    x3: u64
+    rax_in: u64
+    stack_limit: u64
+    teb: u64
+    cur_cpu: u64
+    call_ctx: u64
+    last_err: u32
+    reply: std.sync.Sink<W2CallReply>
+}
+
+priv fn drop_w2_call_req(move r: W2CallReq) {
+    let W2CallReq {
+        slot: _, va: _, rcx: _, rdx: _, r8: _, r9: _, rsp: _,
+        x0: _, x1: _, x2: _, x3: _, rax_in: _, stack_limit: _,
+        teb: _, cur_cpu: _, call_ctx: _, last_err: _, reply,
+    } = r
+    std.sync.Sink.close(reply)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn close_and_drop_w2_ch(move ch: std.sync.Channel<W2CallReq>) {
+    std.sync.Channel.close_drain(move ch) { move r => drop_w2_call_req(move r) }
+}
+
+priv fn close_w2_sink_mutex(move m: std.sync.Mutex<std.sync.Sink<W2CallReq>>) {
+    let s = std.sync.Mutex.into_inner(move m)
+    std.sync.Sink.release(move s)
+}
+
+priv service W2Dispatch default W2Dispatch.Empty {
+    fn call_w2(
+        slot: u64, va: u64,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0: u64, x1: u64, x2: u64, x3: u64,
+        rax_in: u64, stack_limit: u64,
+    ) -> W2CallOutcome
+}
+
+priv layer W2Dispatch.Empty: W2Dispatch {
+    fn call_w2(
+        _slot: u64, _va: u64,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0: u64, _x1: u64, _x2: u64, _x3: u64,
+        _rax_in: u64, _stack_limit: u64,
+    ) -> W2CallOutcome {
+        .InitFail("w2-dispatch-uninitialized")
+    }
+}
+
+priv fn release_w2_sink(move s: std.sync.Sink<W2CallReq>) {
+    std.sync.Sink.release(move s)
+}
+
+priv fn w2_dispatch_send_recv(
+    tx: std.sync.Sink<W2CallReq>,
+    slot: u64, va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    rax_in: u64, stack_limit: u64,
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
+    let rch: std.sync.Channel<W2CallReply> = std.sync.Channel.new(1u64)
+    let rtx = rch.sink()
+    let req = W2CallReq {
+        slot, va, rcx, rdx, r8, r9, rsp,
+        x0, x1, x2, x3, rax_in, stack_limit,
+        teb: win32_rt_base.tls_get_teb()
+        cur_cpu: win32_rt_base.tls_get_cur_cpu()
+        call_ctx: win32_rt_base.tls_get_call_ctx()
+        last_err: win32_rt_base.tls_get_last_error()
+        reply: move rtx
+    }
+    match tx.send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_w2_call_req(move item)
+            std.sync.Channel.close(rch)
+            std.sync.Channel.release(move rch)
+            return .InitFail("w2-dispatch-closed")
+        }
+    }
+    let res: W2CallOutcome = match (try rch.recv()) {
+        .Ok(rep) => {
+            win32_rt_base.tls_set_last_error(rep.last_err)
+            move rep.outcome
+        }
+        .Err(_) => .InitFail("w2-dispatch-closed")
+    }
+    std.sync.Channel.close(rch)
+    std.sync.Channel.release(move rch)
+    move res
+}
+
+priv layer W2DispatchLive(
+    move tx: std.sync.Sink<W2CallReq>,
+): W2Dispatch needs { port_guest_mem.GuestMemSys } {
+    defer release_w2_sink(move tx)
+
+    fn call_w2(
+        slot: u64, va: u64,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0: u64, x1: u64, x2: u64, x3: u64,
+        rax_in: u64, stack_limit: u64,
+    ) -> W2CallOutcome {
+        w2_dispatch_send_recv(tx, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
+    }
+}

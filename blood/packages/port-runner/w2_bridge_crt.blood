@@ -1,0 +1,94 @@
+/// Thin `CrtResidualHost` layer for slot `0x70` (`win32_crt_residual_ext`).
+/// Bridges shared runner services (`call_guest6`, `yield_thread`,
+/// `get_module_file_name_w`, `console_write_line`) while keeping unbridged
+/// optional WinRT/COM/legacy-fd hooks fail-closed matching `.Unavailable`.
+namespace port_runner
+
+priv const W2_E_NOTIMPL: i32 = -0x7FFF_BFFFi32
+
+priv layer RunnerCrtResidualHost(
+    move h: RunnerHandle,
+): win32_crt_residual_ext.CrtResidualHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_guest6(target_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, s0: u64, s1: u64) -> Option<u64> {
+        if target_va == 0u64 { return .None }
+        let a: [u64; 6] = [rcx, rdx, r8, r9, s0, s1]
+        invoke_guest_callback_args(h, target_va, a).ok()
+    }
+
+    fn yield_thread() {
+        let _ = win32_ntdll.nt_yield_execution()
+    }
+
+    fn get_module_file_name_w(hmodule: u64, buf_va: u64, size: u32) -> u32 {
+        if buf_va == 0u64 || size == 0u32 { return 0u32 }
+        let .Some(path) = win32_kernel32.ModuleInfoHooks.get_module_file_name(hmodule) else {
+            return 0u32
+        }
+        let encoded = std.bytes.Bytes.new()
+        port_bytes.encode_utf16_le_into(path, mut encoded)
+        let raw = encoded.view_of()
+        let total = raw.len() / 2u64
+        let cap = (size - 1u32).to_u64()
+        let n = std.num.min(total, cap)
+        for i in 0u64..n {
+            let unit = (raw[i * 2u64].to_u32() | (raw[i * 2u64 + 1u64].to_u32() << 8u32)).to_u16()
+            if (try port_guest_mem.wr_u16(buf_va + i * 2u64, unit)).is_err() {
+                return 0u32
+            }
+        }
+        let _ = (try port_guest_mem.wr_u16(buf_va + n * 2u64, 0u16)).is_ok()
+        if total > cap {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+            return size
+        }
+        n.to_u32()
+    }
+
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 { 0u64 }
+    fn crt_open(_path_va: u64, _oflag: i32, _pmode: i32) -> i32 { -1i32 }
+    fn crt_close(_fd: i32) -> i32 { -1i32 }
+    fn crt_read(_fd: i32, _buf_va: u64, _count: u32) -> i32 { -1i32 }
+    fn crt_write(_fd: i32, _buf_va: u64, _count: u32) -> i32 { -1i32 }
+    fn crt_lseek(_fd: i32, _offset: i32, _origin: i32) -> i32 { -1i32 }
+    fn crt_setmode(_fd: i32, _mode: i32) -> i32 { -1i32 }
+    fn crt_fflush(_file_va: u64) -> i32 { -1i32 }
+    fn crt_fgetc(_file_va: u64) -> i32 { -1i32 }
+    fn crt_fputc(_ch: i32, _file_va: u64) -> i32 { -1i32 }
+    fn crt_fseek(_file_va: u64, _offset: i32, _origin: i32) -> i32 { -1i32 }
+    fn crt_ftell(_file_va: u64) -> i32 { -1i32 }
+    fn crt_ungetc(_ch: i32, _file_va: u64) -> i32 { -1i32 }
+    fn ro_initialize(_init_type: u32) -> i32 { W2_E_NOTIMPL }
+    fn ro_uninitialize() {}
+    fn ro_get_activation_factory(_hstr: u64, _iid_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn ro_get_agile_reference(_opts: u32, _iid_va: u64, _unk_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn ro_originate_error(_hr: i32, _msg_hstr: u64) {}
+    fn ro_register_activation_factories(_names_va: u64, _cbs_va: u64, _count: u32, _cookie_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn ro_revoke_activation_factories(_cookie: u64) {}
+    fn co_create_free_threaded_marshaler(_outer_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_task_mem_alloc(_size: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn co_get_object_context(_iid_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_marshal_inter_thread_interface_in_stream(_iid_va: u64, _unk_va: u64, _stream_out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_get_interface_and_release_stream(_stream_va: u64, _iid_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_release_marshal_data(_stream_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_add_ref_server_process() -> u32 { 0u32 }
+    fn co_release_server_process() -> u32 { 0u32 }
+    fn co_register_class_object(_clsid_va: u64, _unk_va: u64, _ctx: u32, _flags: u32, _cookie_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn co_revoke_class_object(_cookie: u32) -> i32 { W2_E_NOTIMPL }
+    fn win_create_string(_src_va: u64, _len: u32, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn win_create_string_ref(_src_va: u64, _len: u32, _hdr_va: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn win_duplicate_string(_hstr: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn win_delete_string(_hstr: u64) -> i32 { W2_E_NOTIMPL }
+    fn win_get_string_raw_buffer(_hstr: u64, _len_out_va: u64) -> u64 { 0u64 }
+    fn win_is_string_empty(hstr: u64) -> i32 { if hstr == 0u64 { 1i32 } else { 0i32 } }
+    fn win_string_has_embedded_null(_hstr: u64, _out_va: u64) -> i32 { W2_E_NOTIMPL }
+    fn sys_alloc_string(_src_va: u64) -> u64 { 0u64 }
+    fn sys_alloc_string_len(_src_va: u64, _len: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+    fn decode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn console_write_line(text: str) {
+        emit_stdout("$text\n")
+    }
+}

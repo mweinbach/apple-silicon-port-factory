@@ -4336,13 +4336,13 @@ test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXC
     }
 }
 
-test "wave G3 wiring: 162 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32/d3dxof, extra CLI" {
+test "wave G3 wiring: 170 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32/d3dxof, extra CLI" {
     provide {
         std.sys.Host,
         port_guest_mem.GuestMemSys,
         OutputSink.Discard,
     } {
-        assert BUILTIN_DLL_NAMES.len() == 162u64
+        assert BUILTIN_DLL_NAMES.len() == 170u64
         let reg = win32_abi_core.DllRegistry.new()
         let (_sum, _) = populate_dll_registry_with_tsv(mut reg, 0u64, 0u64, .None, false)?
         assert reg.resolve_name("xapofx1_5.dll", "CreateFX")? == .FnPtr(win32_xaudio2.Export.CreateFX.va())
@@ -5187,5 +5187,99 @@ test "wave W0/W1 wiring: 12 new packages, wsock32 forwards, shlwapi mirrors, and
         assert resolve_dispatch_va(win32_msvcp_locale.HELPER_CB_BASE) is .Some(.MsvcpLocale(_))
         assert resolve_dispatch_va(win32_msvcp_facets.VTHUNK_BASE) is .Some(.MsvcpFacets(_))
         assert resolve_dispatch_va(win32_msvcp_streams.THUNK_BASE) is .Some(.MsvcpStreams(_))
+    }
+}
+
+test "wave W2, 0x70, and 0x71 wiring: 43 packages, ordering, DataPtrs, sub-bands, and EAT" {
+    provide {
+        std.sys.Host,
+        port_guest_mem.GuestMemSys,
+        OutputSink.Discard,
+    } {
+        for req in [
+            "comctl32_v6.dll", "mfc140u.dll", "msvcm80.dll", "msvcm90.dll",
+            "msvcirt.dll", "vccorlib140.dll", "opencl.dll", "nvcuda.dll",
+            "vcruntime140_1.dll",
+        ] {
+            assert is_wired_builtin_dll(req)
+        }
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        mcfg.strict_builtin_data_rva = true
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa_range = mapper.placement_arena_range()
+        let crt_init = create_crt_state_above_arena(pa_range, ["t.exe"], [])?
+        let fmode_va = crt_init.fmode_va()
+        let crt_data = win32_crt.crt_data_exports(crt_init)
+        let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_init)
+        defer {
+            if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() }
+        }
+        let msvcp = win32_msvcp.MsvcpState.default_new()?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let _ = register_builtin_bands_full(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), 0u64)?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
+        let w1 = create_and_register_w1(pa_range, mut mapper.registry, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+        defer destroy_w1_init_bundle(mut w1)
+        let w2 = create_and_register_w2(pa_range, mut mapper.registry)
+        defer destroy_w2_init_bundle(mut w2)
+        let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
+
+        // 69 DataPtrs across 0x04 (2), 0x11 (1), 0x12 (7), 0x1C (5), 0x70 (54).
+        assert w2.data_entries.len() == 69u64
+        assert mapper.registry.resolve_name("rpcrt4.dll", "NdrTypeFlags")? is .DataPtr(_)
+        assert mapper.registry.resolve_name("ntdll.dll", "NlsMbCodePageTag")? is .DataPtr(_)
+
+        // winmm ordinal #2 -> PlaySoundA
+        assert mapper.registry.resolve_ordinal("winmm.dll", 2u16)? == mapper.registry.resolve_name("winmm.dll", "PlaySoundA")?
+
+        // 0x70 FORWARD_DATA forwards + 0x71 vulkan-1/opencl/nvcuda
+        assert mapper.registry.resolve_name("vcruntime140.dll", "_CreateFrameInfo")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("opencl.dll", "clGetPlatformIDs")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("nvcuda.dll", "cuInit")? is .FnPtr(_)
+
+        // 0x71 unblocks all 262 winevulkan.dll forwards (zero dangling).
+        for i in 0u64..win32_winevulkan.EXPORT_COUNT {
+            let nm = win32_winevulkan.WINEVULKAN_EXPORT_NAMES[i]
+            assert mapper.registry.resolve_name("winevulkan.dll", nm)? is .FnPtr(_)
+        }
+
+        // Internal sub-band dispatch VA coverage across W2 + 0x70; slot 0x3C stays unclaimed.
+        assert resolve_dispatch_va(win32_winmm_ext.THUNK_BASE) is .Some(.W2(_))
+        for iv in win32_comctl32_ext.all_internal_dispatch_vas() {
+            assert resolve_dispatch_va(iv) is .Some(.W2(_))
+        }
+        assert resolve_dispatch_va(win32_ole32_core.VTHUNK_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_ole32_b.VTABLE_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_setupapi_b.PROP_PAGE_CB_VA) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_rpcrt4_core.INTERNAL_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_combase_core.NDR_TABLE_TOKEN_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_shell32_c.COM_VTABLE_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_ntdll_c.NTUSER_THUNK_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_kernel32_e.CONSOLE_WNDPROC_VA) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_user32_b.THUNK_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_user32_c.DISPATCH_INTERNAL_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(win32_crt_residual_ext.THUNK_BASE) is .Some(.W2(_))
+        assert resolve_dispatch_va(0xFFFF_4000_3C00_0000u64).is_none()
+
+        // Synthetic PE EAT synthesis succeeds without DuplicateOrdinal / DataOutOfRvaRange.
+        let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), 0u64, true)
+        append_w1_mapper_exports(mut lists, mapper.registry, w1.data_entries.view_of(), pa_range)
+        append_w2_mapper_exports(mut lists, mapper.registry, w2.data_entries.view_of(), pa_range)
+        flush_builtin_export_lists(mut mapper, mut lists)
+        for dll in [
+            "winmm.dll", "comctl32.dll", "comctl32_v6.dll", "kernelbase.dll",
+            "gdi32.dll", "advapi32.dll", "shlwapi.dll", "oleaut32.dll",
+            "ole32.dll", "setupapi.dll", "rpcrt4.dll", "crypt32.dll",
+            "combase.dll", "shell32.dll", "ntdll.dll", "kernel32.dll",
+            "user32.dll", "mfc140u.dll", "msvcirt.dll", "msvcm80.dll",
+            "msvcm90.dll", "vccorlib140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+            "vulkan-1.dll", "opencl.dll", "nvcuda.dll", "winevulkan.dll",
+        ] {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
     }
 }

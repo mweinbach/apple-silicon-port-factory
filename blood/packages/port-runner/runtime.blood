@@ -350,6 +350,7 @@ priv bundle RunnerBaseLayers = {
     x86_exec.JitRunner,
     RunnerJitObs,
     RunnerThreadLocal,
+    W2Dispatch,
 }
 
 // ---------------------------------------------------------------------------
@@ -5216,6 +5217,47 @@ priv fn dispatch_crt_call(
     dispatch_crt_call_body(h, id, args, return_rip, mut cpu)
 }
 
+priv fn dispatch_crt_exec_onexit_table(
+    h: RunnerHandle,
+    table_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, win32_crt.CrtCallbackRunner } {
+    if table_va == 0u64 || (try port_bytes.checked_add_u64(table_va, 24u64)).is_err() {
+        return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+    }
+    // Snapshot and stamp the onexit table under `SLOT_CRT`, then invoke callbacks
+    // outside `SLOT_CRT` so DLL detach destructors (e.g. `mfc140u` / CRT) cannot
+    // self-re-enter `SLOT_CRT` or AB-BA deadlock against `w2_crt`.
+    let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+        emit_stderr_line("error: re-entrant ucrtbase.dll!_execute_onexit_table while CrtState unavailable")
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!_execute_onexit_table" })
+    }
+    let first = port_guest_mem.GuestMemSys.rd_u64(table_va)
+    let last = port_guest_mem.GuestMemSys.rd_u64(table_va + 8u64)
+    let rc = provide { win32_crt.CrtCallbackRunner.Unavailable } {
+        win32_crt.crt_execute_onexit_table(mut crt, table_va)
+    }
+    let snapshot: Vec<u64> = []
+    if rc == 0i32 && first != 0u64 && first != std.u64.MAX && last > first {
+        let count = std.num.min((last - first) / 8u64, 65_536u64)
+        snapshot = Vec.with_capacity(count)
+        for i in 0u64..count {
+            snapshot.push(port_guest_mem.GuestMemSys.rd_u64(first + i * 8u64))
+        }
+    }
+    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    let idx = snapshot.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let fn_va = snapshot[idx]
+        if fn_va != 0u64 {
+            let _ = (try win32_crt.CrtCallbackRunner.call_ret_i32(fn_va)).is_ok()
+            let ps = meta_get_pending(h)
+            if !(ps is .None) { return .Stop(ps) }
+        }
+    }
+    .Continue { rax: rc.cast_unsigned().to_u64() }
+}
+
 priv fn dispatch_crt_call_body(
     h: RunnerHandle,
     id: u32,
@@ -5254,6 +5296,9 @@ priv fn dispatch_crt_call_body(
         let ps = meta_get_pending(h)
         if !(ps is .None) { return .Stop(ps) }
         return .Continue { rax: rc.cast_unsigned().to_u64() }
+    }
+    if id == win32_crt.EXP_EXEC_ONEXIT_TABLE {
+        return dispatch_crt_exec_onexit_table(h, args.rcx)
     }
     if id == win32_crt.EXP_ATEXIT || id == win32_crt.EXP_CRT_ATEXIT {
         if args.rcx != 0u64 {
@@ -5299,7 +5344,7 @@ priv fn dispatch_crt_call_body(
             flags: args.u32(4u64)
             thread_id_out_va: args.arg(5u64)
         }
-        return .Continue { rax: spawn_guest_thread(h, req) }
+        return .Continue { rax: spawn_guest_thread_opt_pin(h, req, true) }
     }
     if id == win32_crt.EXP_BEGINTHREAD {
         let req = win32_kernel32.SpawnThreadRequest {
@@ -5310,7 +5355,7 @@ priv fn dispatch_crt_call_body(
             flags: 0u32
             thread_id_out_va: 0u64
         }
-        let th = spawn_guest_thread(h, req)
+        let th = spawn_guest_thread_opt_pin(h, req, true)
         return .Continue { rax: if th == 0u64 { std.u64.MAX } else { th } }
     }
     if id == win32_crt.EXP_RAND_S {
@@ -9656,6 +9701,7 @@ priv fn make_empty_meta(
 priv fn run_main_guest_body(
     handle: RunnerHandle,
     crt_heap: win32_crt.CrtHeap,
+    w2_tx: std.sync.Sink<W2CallReq>,
     jit_enabled: bool,
     aot_only: bool,
     aot_enabled: bool,
@@ -9676,6 +9722,7 @@ priv fn run_main_guest_body(
         RunnerComRegistry(handle.share()),
         RunnerChainHooks(handle.share()),
         RunnerThreadLocalLive(new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))),
+        W2DispatchLive(std.sync.Sink.share(w2_tx)),
     } {
         if jit_enabled || aot_only {
             let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }
@@ -10448,11 +10495,14 @@ priv fn run_config_inner(
         }
     }
 
-    // Populate `DllRegistry` (versioned forwards + optional wine exports + builtin bands).
-    let (reg_summary, tsv_builtin_dlls) = match (try populate_dll_registry_full(
-        mut mapper.registry, fmode_va, byte_reverse_va, crt_data.view_of(), sdk_version_va, env.repo_root, verbose,
+    // Populate `DllRegistry`: concrete builtin bands + MSVCP + Wave W1 + Wave W2
+    // first, then `versioned_forwards.tsv` and `wine12_exports.tsv` stubs so
+    // `contains_direct` guards in W2 packages preserve concrete exports without
+    // being shadowed by fallback `.WineStub` rows.
+    let reg_summary = match (try register_builtin_bands_full(
+        mut mapper.registry, fmode_va, byte_reverse_va, crt_data.view_of(), sdk_version_va,
     )) {
-        .Ok(pair) => move pair
+        .Ok(s) => move s
         .Err(e) => {
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("error: failed to populate DllRegistry: ${e.message}")
@@ -10473,6 +10523,11 @@ priv fn run_config_inner(
         eff_cpus,
     )
     defer destroy_w1_init_bundle(mut w1_bundle)
+    let w2_bundle = create_and_register_w2(pa_range, mut mapper.registry)
+    defer destroy_w2_init_bundle(mut w2_bundle)
+    let (forwards_rows, wine_rows, tsv_builtin_dlls) = load_registry_tsv_tables(mut mapper.registry, env.repo_root, verbose)
+    reg_summary.forwards_rows = forwards_rows
+    reg_summary.wine_rows = wine_rows
     reg_summary.total_dlls = mapper.registry.dll_count()
     reg_summary.total_builtins = mapper.registry.builtin_count()
     log_verbose(
@@ -10508,6 +10563,7 @@ priv fn run_config_inner(
         fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
     )
     append_w1_mapper_exports(mut builtin_lists, mapper.registry, w1_bundle.data_entries.view_of(), pa_range)
+    append_w2_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.data_entries.view_of(), pa_range)
     flush_builtin_export_lists(mut mapper, mut builtin_lists)
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
@@ -10841,7 +10897,11 @@ priv fn run_config_inner(
         .Some(move ws2_state),
         .Some(move registry_state),
         .Some(move com_state),
-        new_ext_states_with_w1(std.mem.take(mut msvcp_opt), std.mem.replace(mut w1_bundle, empty_w1_init_bundle())),
+        new_ext_states_with_w1_w2crt(
+            std.mem.take(mut msvcp_opt),
+            std.mem.replace(mut w1_bundle, empty_w1_init_bundle()),
+            std.mem.take(mut w2_bundle.crt_residual),
+        ),
         move aot_rt_init,
         .Some(move mapper),
         move meta,
@@ -10854,6 +10914,11 @@ priv fn run_config_inner(
         emit_gpu_and_call_summary(handle)
         destroy_runner_state(handle)
         handle.close()
+    }
+    let w2_handle = new_w2_handle(std.mem.replace(mut w2_bundle, empty_w2_init_bundle()))
+    defer {
+        destroy_w2_handle(w2_handle)
+        close_w2_handle(move w2_handle)
     }
     sync_mapper_artifacts(handle)
     let diag_st = make_diag_state(
@@ -10962,6 +11027,16 @@ priv fn run_config_inner(
     defer close_runner_handle_mutex(move spawner_h_mu)
     let spawner_ch_mu = std.sync.Mutex.new(shared_crt_heap.share())
     defer close_crt_heap_mutex(move spawner_ch_mu)
+    let w2_ch: std.sync.Channel<W2CallReq> = std.sync.Channel.new(0u64)
+    let w2_tx = w2_ch.sink()
+    defer {
+        std.sync.Sink.close(w2_tx)
+        std.sync.Sink.release(move w2_tx)
+    }
+    let spawner_w2_mu = std.sync.Mutex.new(std.sync.Sink.share(w2_tx))
+    defer close_w2_sink_mutex(move spawner_w2_mu)
+    let w2_srv_mu = std.sync.Mutex.new(share_w2_handle(w2_handle))
+    defer close_w2_handle_mutex(move w2_srv_mu)
     let use_win_pump = windowed && win32_window.is_main_thread() && win32_window.has_gui_session()
     if use_win_pump {
         with_meta(handle) { mut m => m.win_pump_active = true }
@@ -10969,10 +11044,15 @@ priv fn run_config_inner(
     let guest_done = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move guest_done)
     let run_res = scope {
+            let w2_task = fork {
+                let srv_w2 = w2_srv_mu.with { inner => share_w2_handle(inner) }
+                run_w2_server(move srv_w2, w2_ch)
+            }
             let spawner_task = fork {
                 let sh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let sch = spawner_ch_mu.with { inner => inner.share() }
-                run_thread_spawner(move sh, move sch, spawn_ch)
+                let sw2 = spawner_w2_mu.with { inner => std.sync.Sink.share(inner) }
+                run_thread_spawner(move sh, move sch, move sw2, spawn_ch)
             }
             let main_res = if use_win_pump {
                 let guest_task = fork {
@@ -10981,6 +11061,8 @@ priv fn run_config_inner(
                     defer close_runner_handle(move gh)
                     let gch = spawner_ch_mu.with { inner => inner.share() }
                     defer gch.destroy()
+                    let gw2 = spawner_w2_mu.with { inner => std.sync.Sink.share(inner) }
+                    defer std.sync.Sink.release(move gw2)
                     let _ = (try port_signals.install_altstack(0u64)).is_ok()
                     let g_prev_teb = win32_rt_base.tls_get_teb()
                     let g_prev_err = win32_rt_base.tls_get_last_error()
@@ -10990,7 +11072,7 @@ priv fn run_config_inner(
                         win32_rt_base.tls_set_teb(g_prev_teb)
                         win32_rt_base.tls_set_last_error(g_prev_err)
                     }
-                    run_main_guest_body(gh, gch, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
+                    run_main_guest_body(gh, gch, gw2, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
                 }
                 let in_rc = win32_input.macos_input_start()
                 if in_rc == 0i32 {
@@ -11019,7 +11101,7 @@ priv fn run_config_inner(
                 with_meta(handle) { mut m => m.win_pump_active = false }
                 std.tasks.Task.join_ok(move guest_task)
             } else {
-                run_main_guest_body(handle, shared_crt_heap, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
+                run_main_guest_body(handle, shared_crt_heap, w2_tx, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
             }
             mark_process_exiting(handle)
             wake_fence_watcher(handle)
@@ -11037,9 +11119,12 @@ priv fn run_config_inner(
                 }
             }
             std.tasks.Task.join_ok(move spawner_task)
+            std.sync.Sink.close(w2_tx)
+            std.tasks.Task.join_ok(move w2_task)
             main_res
     }
     close_and_drop_spawn_ch(move spawn_ch)
+    close_and_drop_w2_ch(move w2_ch)
     final_code = run_res.0
     final_reason = run_res.1
     if final_code == EXIT_TIMEOUT {

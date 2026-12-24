@@ -105,6 +105,7 @@ pub enum DispatchTarget {
     MsvcpFacets(u64)
     MsvcpLegacy(u64)
     MsvcpTables(u64)
+    W2(u64)
     RunnerSynth(u32)
     TrapHandler
 }
@@ -377,15 +378,11 @@ priv fn populate_dll_registry_with_tsv(
     populate_dll_registry_full(mut reg, fmode_va, byte_reverse_table_va, [], 0u64, repo_root_opt, verbose)?
 }
 
-priv fn populate_dll_registry_full(
+priv fn load_registry_tsv_tables(
     mut reg: win32_abi_core.DllRegistry,
-    fmode_va: u64,
-    byte_reverse_table_va: u64,
-    crt_data: [win32_crt.CrtDataExport],
-    sdk_version_va: u64,
     repo_root_opt: Option<str>,
     verbose: bool,
-) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+) -> (u64, u64, Set<str>) needs { std.sys.Fs, OutputSink } {
     let fwd_override: Option<str> = .None
     let wine_override: Option<str> = .None
     if repo_root_opt is .Some(root) {
@@ -460,7 +457,19 @@ priv fn populate_dll_registry_full(
             }
         }
     }
+    (forwards_rows, wine_rows, move tsv_dlls)
+}
 
+priv fn populate_dll_registry_full(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    sdk_version_va: u64,
+    repo_root_opt: Option<str>,
+    verbose: bool,
+) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+    let (forwards_rows, wine_rows, tsv_dlls) = load_registry_tsv_tables(mut reg, repo_root_opt, verbose)
     let summary = register_builtin_bands_full(mut reg, fmode_va, byte_reverse_table_va, crt_data, sdk_version_va)?
     let full_summary = RegistryInitSummary {
         ntdll_count: summary.ntdll_count
@@ -531,6 +540,9 @@ priv fn register_builtin_bands_full(
     } catch {
         e => fail BandRegisterError { message: "failed to register win32-winmm: $e" }
     }
+    if (try reg.resolve_name("winmm.dll", "PlaySoundA")) is .Ok(ps_sym) {
+        reg.register_export("winmm.dll", .Ordinal(2u16), move ps_sym)
+    }
     let uga_count = try {
         win32_user_gdi_advapi.register_exports_at(mut reg, BAND_UGA_BASE, BAND_STRIDE)?
     } catch {
@@ -573,7 +585,7 @@ priv fn register_builtin_bands_full(
 }
 
 /// Canonical list of builtin DLL names synthesized across all Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 162] = [
+pub const BUILTIN_DLL_NAMES: [str; 170] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -767,6 +779,15 @@ pub const BUILTIN_DLL_NAMES: [str; 162] = [
     // Wave W1 thin wrappers
     "unicows.dll"
     "crtdll.dll"
+    // Wave W2, 0x70, and 0x71 additions
+    "comctl32_v6.dll"
+    "mfc140u.dll"
+    "msvcm80.dll"
+    "msvcm90.dll"
+    "msvcirt.dll"
+    "vccorlib140.dll"
+    "opencl.dll"
+    "nvcuda.dll"
 ]
 
 priv fn append_builtin_export(
@@ -914,7 +935,12 @@ priv fn build_builtin_export_lists(
     // 4. winmm.dll
     for i in 0u64..win32_winmm.WINMM_EXPORT_COUNT {
         let name = win32_winmm.WINMM_EXPORT_NAMES[i]
-        append_builtin_export(mut lists, "winmm.dll", port_builtin_pe.ImageExport.code(name, BAND_WINMM_BASE + i * BAND_STRIDE))
+        let va = BAND_WINMM_BASE + i * BAND_STRIDE
+        if name == "PlaySoundA" {
+            append_builtin_export(mut lists, "winmm.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [2u16], va))
+        } else {
+            append_builtin_export(mut lists, "winmm.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
     }
 
     // 5. user32.dll / gdi32.dll / advapi32.dll (token exports)
@@ -1034,7 +1060,7 @@ priv fn register_mapper_builtin_exports_full(
 
 /// Return all distinct dispatch slots across all 33 packages plus `TRAP_HANDLER_VA`.
 priv fn all_dispatch_vas() -> Vec<u64> {
-    let out: Vec<u64> = Vec.with_capacity(4500u64)
+    let out: Vec<u64> = Vec.with_capacity(20000u64)
     for i in 0u64..win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
         out.push(BAND_NTDLL_BASE + i * BAND_STRIDE)
     }

@@ -1,0 +1,420 @@
+/// Wave W2 (`0x01..0x0B`, `0x0D..0x2A`), `0x70`, and `0x71` dispatch band
+/// resolution, labeling, full sub-band VA enumeration, eager `DataPtr` state
+/// initialization above `PlacementArena`, and ordered `DllRegistry` population.
+namespace port_runner
+
+priv const W2_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const W2_PREFIX_VAL: u64 = 0xFFFF_4000_0000_0000u64
+
+priv fn w2_slot_of(va: u64) -> u64 {
+    (va >> 24u32) & 0xFFu64
+}
+
+priv fn w2_ole32_b_is_va(va: u64) -> bool {
+    let s = BAND_STRIDE
+    in_aligned_range(va, win32_ole32_b.DISPATCH_BASE, win32_ole32_b.EXPORT_DISPATCH_END, s)
+        || in_aligned_range(va, win32_ole32_b.VTABLE_BASE, win32_ole32_b.VTABLE_END, s)
+}
+
+/// Resolve a synthetic dispatch VA inside `0xFFFF_4000_XX00_0000` across all 43
+/// wired Wave W2 / `0x70` / `0x71` packages (including internal callback, COM
+/// vtable, NDR table, and thunk sub-bands). Slot `0x3C` is intentionally left
+/// unclaimed for Wave W3.
+priv fn resolve_w2_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    if (va & W2_PREFIX_MASK) != W2_PREFIX_VAL {
+        return .None
+    }
+    let ok = match (va & EXT_BAND_MASK) {
+        0xFFFF_4000_0100_0000u64 => win32_winmm_ext.is_dispatch_va(va)
+        0xFFFF_4000_0200_0000u64 => win32_comctl32_ext.is_dispatch_va(va)
+        0xFFFF_4000_0300_0000u64 => win32_kernelbase_ext.is_dispatch_va(va)
+        0xFFFF_4000_0400_0000u64 => win32_gdi32_a.is_dispatch_va(va)
+        0xFFFF_4000_0500_0000u64 => win32_gdi32_b.is_dispatch_va(va)
+        0xFFFF_4000_0600_0000u64 => win32_advapi32_a.is_dispatch_va(va)
+        0xFFFF_4000_0700_0000u64 => win32_advapi32_b.is_dispatch_va(va)
+        0xFFFF_4000_0800_0000u64 => win32_shlwapi_a.is_dispatch_va(va)
+        0xFFFF_4000_0900_0000u64 => win32_shlwapi_b.is_dispatch_va(va)
+        0xFFFF_4000_0A00_0000u64 => win32_oleaut32_a.is_dispatch_va(va)
+        0xFFFF_4000_0B00_0000u64 => win32_oleaut32_b.is_dispatch_va(va)
+        0xFFFF_4000_0D00_0000u64 => win32_ole32_core.is_any_token(va)
+        0xFFFF_4000_0E00_0000u64 => w2_ole32_b_is_va(va)
+        0xFFFF_4000_0F00_0000u64 => win32_setupapi_core.is_dispatch_va(va)
+        0xFFFF_4000_1000_0000u64 => win32_setupapi_b.is_dispatch_va(va)
+        0xFFFF_4000_1100_0000u64 => win32_rpcrt4_core.is_dispatch_va(va)
+        0xFFFF_4000_1200_0000u64 => win32_rpcrt4_b.is_dispatch_va(va)
+        0xFFFF_4000_1300_0000u64 => win32_crypt32_core.is_dispatch_va(va)
+        0xFFFF_4000_1400_0000u64 => win32_crypt32_b.is_dispatch_va(va)
+        0xFFFF_4000_1500_0000u64 => win32_crypt32_c.is_dispatch_va(va)
+        0xFFFF_4000_1600_0000u64 => win32_combase_core.is_dispatch_va(va)
+        0xFFFF_4000_1700_0000u64 => win32_combase_b.is_dispatch_va(va)
+        0xFFFF_4000_1800_0000u64 => win32_combase_c.is_dispatch_va(va)
+        0xFFFF_4000_1900_0000u64 => win32_shell32_core.is_dispatch_va(va)
+        0xFFFF_4000_1A00_0000u64 => win32_shell32_b.is_dispatch_va(va)
+        0xFFFF_4000_1B00_0000u64 => win32_shell32_c.is_dispatch_va(va) || win32_shell32_c.is_com_vtable_va(va)
+        0xFFFF_4000_1C00_0000u64 => win32_ntdll_core.is_dispatch_va(va)
+        0xFFFF_4000_1D00_0000u64 => win32_ntdll_b.is_dispatch_va(va)
+        0xFFFF_4000_1E00_0000u64 => win32_ntdll_c.is_dispatch_va(va)
+        0xFFFF_4000_1F00_0000u64 => win32_ntdll_d.is_dispatch_va(va)
+        0xFFFF_4000_2000_0000u64 => win32_kernel32_core.is_dispatch_va(va)
+        0xFFFF_4000_2100_0000u64 => win32_kernel32_b.is_dispatch_va(va)
+        0xFFFF_4000_2200_0000u64 => win32_kernel32_c.is_dispatch_va(va)
+        0xFFFF_4000_2300_0000u64 => win32_kernel32_d.is_dispatch_va(va)
+        0xFFFF_4000_2400_0000u64 => win32_kernel32_e.is_dispatch_va(va)
+        0xFFFF_4000_2500_0000u64 => win32_kernel32_f.is_dispatch_va(va)
+        0xFFFF_4000_2600_0000u64 => win32_user32_core.is_dispatch_va(va)
+        0xFFFF_4000_2700_0000u64 => win32_user32_b.is_dispatch_va(va)
+        0xFFFF_4000_2800_0000u64 => win32_user32_c.is_dispatch_va(va)
+        0xFFFF_4000_2900_0000u64 => win32_user32_d.is_dispatch_va(va)
+        0xFFFF_4000_2A00_0000u64 => win32_user32_e.is_dispatch_va(va)
+        0xFFFF_4000_7000_0000u64 => win32_crt_residual_ext.is_dispatch_va(va)
+        0xFFFF_4000_7100_0000u64 => win32_vulkan_compute_ext.is_dispatch_va(va)
+        _ => false
+    }
+    if ok { .Some(.W2(va)) } else { .None }
+}
+
+priv fn fmt_w2_opt(dll: str, va: u64, name: Option<str>) -> str {
+    match name {
+        .Some(n) => "$dll!$n"
+        .None => fmt_pkg_va(dll, va)
+    }
+}
+
+priv fn w2_dispatch_target_label_lo(slot: u64, va: u64) -> str {
+    let s = BAND_STRIDE
+    match slot {
+        0x01u64 => fmt_w2_opt("winmm.dll", va, if win32_winmm_ext.export_id_from_va(va) is .Some(id) { win32_winmm_ext.export_name_by_id(id) } else { .None })
+        0x02u64 => fmt_w2_opt("comctl32.dll", va, if win32_comctl32_ext.export_id_from_va(win32_comctl32_ext.DISPATCH_BASE, s, va) is .Some(id) { win32_comctl32_ext.export_name_by_id(id) } else { .None })
+        0x03u64 => fmt_w2_opt("kernelbase.dll", va, if win32_kernelbase_ext.export_id_from_va(win32_kernelbase_ext.DISPATCH_BASE, s, va) is .Some(id) { win32_kernelbase_ext.export_name_by_id(id) } else { .None })
+        0x04u64 => fmt_w2_opt("gdi32.dll", va, if win32_gdi32_a.export_id_from_va(win32_gdi32_a.DISPATCH_BASE, s, va) is .Some(id) { win32_gdi32_a.export_name_by_id(id) } else { .None })
+        0x05u64 => fmt_w2_opt("gdi32.dll", va, if win32_gdi32_b.export_id_from_va(va) is .Some(id) { win32_gdi32_b.export_name_by_id(id) } else { .None })
+        0x06u64 => fmt_w2_opt("advapi32.dll", va, if win32_advapi32_a.export_id_from_va(win32_advapi32_a.DISPATCH_BASE, s, va) is .Some(id) { win32_advapi32_a.export_name_by_id(id) } else { .None })
+        0x07u64 => fmt_w2_opt("advapi32.dll", va, if win32_advapi32_b.export_id_from_va(win32_advapi32_b.DISPATCH_BASE, s, va) is .Some(id) { win32_advapi32_b.export_name_by_id(id) } else { .None })
+        0x08u64 => fmt_w2_opt("shlwapi.dll", va, if win32_shlwapi_a.export_id_from_va(win32_shlwapi_a.DISPATCH_BASE, s, va) is .Some(id) { win32_shlwapi_a.export_name_by_id(id) } else { .None })
+        0x09u64 => fmt_w2_opt("shlwapi.dll", va, if win32_shlwapi_b.export_id_from_va(win32_shlwapi_b.DISPATCH_BASE, s, va) is .Some(id) { win32_shlwapi_b.export_name_by_id(id) } else { .None })
+        0x0Au64 => fmt_w2_opt("oleaut32.dll", va, if win32_oleaut32_a.export_id_from_va(win32_oleaut32_a.DISPATCH_BASE, s, va) is .Some(id) { win32_oleaut32_a.export_name_by_id(id) } else { .None })
+        0x0Bu64 => fmt_w2_opt("oleaut32.dll", va, if win32_oleaut32_b.export_id_from_va(win32_oleaut32_b.DISPATCH_BASE, s, va) is .Some(id) { win32_oleaut32_b.export_name_by_id(id) } else { .None })
+        0x0Du64 => fmt_w2_opt("ole32.dll", va, if win32_ole32_core.export_id_from_va(win32_ole32_core.DISPATCH_BASE, s, va) is .Some(id) { win32_ole32_core.export_name_by_id(id) } else { .None })
+        0x0Eu64 => fmt_w2_opt("ole32.dll", va, if win32_ole32_b.export_id_from_va(va) is .Some(id) { win32_ole32_b.export_name_by_id(id) } else { .None })
+        0x0Fu64 => fmt_w2_opt("setupapi.dll", va, if win32_setupapi_core.export_id_from_va(va) is .Some(id) { win32_setupapi_core.export_name_by_id(id) } else { .None })
+        0x10u64 => fmt_w2_opt("setupapi.dll", va, if win32_setupapi_b.export_id_from_va(win32_setupapi_b.DISPATCH_BASE, s, va) is .Some(id) { win32_setupapi_b.export_name_by_id(id) } else { .None })
+        0x11u64 => fmt_w2_opt("rpcrt4.dll", va, if win32_rpcrt4_core.export_id_from_va(win32_rpcrt4_core.DISPATCH_BASE, s, va) is .Some(id) { win32_rpcrt4_core.export_name_by_id(id) } else { .None })
+        0x12u64 => fmt_w2_opt("rpcrt4.dll", va, if win32_rpcrt4_b.export_id_from_va(win32_rpcrt4_b.DISPATCH_BASE, s, va) is .Some(id) { win32_rpcrt4_b.export_name_by_id(id) } else { .None })
+        0x13u64 => fmt_w2_opt("crypt32.dll", va, if win32_crypt32_core.export_id_from_va(win32_crypt32_core.DISPATCH_BASE, s, va) is .Some(id) { win32_crypt32_core.export_name_by_id(id) } else { .None })
+        0x14u64 => fmt_w2_opt("crypt32.dll", va, if win32_crypt32_b.export_id_from_va(win32_crypt32_b.DISPATCH_BASE, s, va) is .Some(id) { win32_crypt32_b.export_name_by_id(id) } else { .None })
+        0x15u64 => fmt_w2_opt("crypt32.dll", va, if win32_crypt32_c.export_id_from_va(win32_crypt32_c.DISPATCH_BASE, s, va) is .Some(id) { win32_crypt32_c.export_name_by_id(id) } else { .None })
+        0x16u64 => fmt_w2_opt("combase.dll", va, if win32_combase_core.export_id_from_va(win32_combase_core.DISPATCH_BASE, s, va) is .Some(id) { win32_combase_core.export_name_by_id(id) } else { .None })
+        0x17u64 => fmt_w2_opt("combase.dll", va, if win32_combase_b.export_id_from_va(win32_combase_b.DISPATCH_BASE, s, va) is .Some(id) { win32_combase_b.export_name_by_id(id) } else { .None })
+        0x18u64 => fmt_w2_opt("combase.dll", va, if win32_combase_c.export_id_from_va(win32_combase_c.DISPATCH_BASE, s, va) is .Some(id) { win32_combase_c.export_name_by_id(id) } else { .None })
+        _ => fmt_pkg_va("w2", va)
+    }
+}
+
+priv fn w2_dispatch_target_label(va: u64) -> str {
+    let slot = w2_slot_of(va)
+    if slot <= 0x18u64 {
+        return w2_dispatch_target_label_lo(slot, va)
+    }
+    let s = BAND_STRIDE
+    match slot {
+        0x19u64 => fmt_w2_opt("shell32.dll", va, if win32_shell32_core.export_id_from_va(win32_shell32_core.DISPATCH_BASE, s, va) is .Some(id) { win32_shell32_core.export_name_by_id(id) } else { .None })
+        0x1Au64 => fmt_w2_opt("shell32.dll", va, if win32_shell32_b.export_id_from_va(win32_shell32_b.DISPATCH_BASE, s, va) is .Some(id) { win32_shell32_b.export_name_by_id(id) } else { .None })
+        0x1Bu64 => fmt_w2_opt("shell32.dll", va, if win32_shell32_c.export_id_from_va(win32_shell32_c.DISPATCH_BASE, s, va) is .Some(id) { win32_shell32_c.export_name_by_id(id) } else { .None })
+        0x1Cu64 => fmt_w2_opt("ntdll.dll", va, if win32_ntdll_core.export_id_from_va(win32_ntdll_core.DISPATCH_BASE, s, va) is .Some(id) { win32_ntdll_core.export_name_by_id(id) } else { .None })
+        0x1Du64 => fmt_w2_opt("ntdll.dll", va, if win32_ntdll_b.export_id_from_va(va) is .Some(id) { win32_ntdll_b.export_name_by_id(id) } else { .None })
+        0x1Eu64 => fmt_w2_opt("ntdll.dll", va, if win32_ntdll_c.export_id_from_va(va) is .Some(id) { win32_ntdll_c.export_name_by_id(id) } else { .None })
+        0x1Fu64 => fmt_w2_opt("ntdll.dll", va, if win32_ntdll_d.export_id_from_va(win32_ntdll_d.DISPATCH_BASE, s, va) is .Some(id) { win32_ntdll_d.export_name_by_id(id) } else { .None })
+        0x20u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_core.export_id_from_va(win32_kernel32_core.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_core.export_name_by_id(id) } else { .None })
+        0x21u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_b.export_id_from_va(win32_kernel32_b.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_b.export_name_by_id(id) } else { .None })
+        0x22u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_c.export_id_from_va(win32_kernel32_c.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_c.export_name_by_id(id) } else { .None })
+        0x23u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_d.export_id_from_va(win32_kernel32_d.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_d.export_name_by_id(id) } else { .None })
+        0x24u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_e.export_id_from_va(win32_kernel32_e.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_e.export_name_by_id(id) } else { .None })
+        0x25u64 => fmt_w2_opt("kernel32.dll", va, if win32_kernel32_f.export_id_from_va(win32_kernel32_f.DISPATCH_BASE, s, va) is .Some(id) { win32_kernel32_f.export_name_by_id(id) } else { .None })
+        0x26u64 => fmt_w2_opt("user32.dll", va, if win32_user32_core.export_id_from_va(win32_user32_core.DISPATCH_BASE, s, va) is .Some(id) { win32_user32_core.export_name_by_id(id) } else { .None })
+        0x27u64 => fmt_w2_opt("user32.dll", va, if win32_user32_b.export_id_from_va(va) is .Some(id) { win32_user32_b.export_name_by_id(id) } else { .None })
+        0x28u64 => fmt_w2_opt("user32.dll", va, if win32_user32_c.export_id_from_va(va) is .Some(id) { win32_user32_c.export_name_by_id(id) } else { .None })
+        0x29u64 => fmt_w2_opt("user32.dll", va, if win32_user32_d.export_id_from_va(va) is .Some(id) { win32_user32_d.export_name_by_id(id) } else { .None })
+        0x2Au64 => fmt_w2_opt("user32.dll", va, if win32_user32_e.export_id_from_va(win32_user32_e.DISPATCH_BASE, s, va) is .Some(id) { win32_user32_e.export_name_by_id(id) } else { .None })
+        0x70u64 => fmt_w2_opt("crt_residual", va, if win32_crt_residual_ext.export_id_from_va(va) is .Some(id) { win32_crt_residual_ext.export_name_by_id(id) } else { .None })
+        0x71u64 => {
+            if win32_vulkan_compute_ext.export_id_from_va(win32_vulkan_compute_ext.DISPATCH_BASE, s, va) is .Some(id) {
+                let dll = win32_vulkan_compute_ext.export_dll_by_id(id) ?? "vulkan_compute"
+                let nm = win32_vulkan_compute_ext.export_name_by_id(id) ?? "#$id"
+                return "$dll!$nm"
+            }
+            fmt_pkg_va("vulkan_compute", va)
+        }
+        _ => fmt_pkg_va("w2", va)
+    }
+}
+
+priv fn push_w2_dispatch_vas(mut out: Vec<u64>) {
+    let s = BAND_STRIDE
+    push_band_slots(mut out, win32_winmm_ext.DISPATCH_BASE, win32_winmm_ext.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_winmm_ext.THUNK_BASE, win32_winmm_ext.THUNK_END, s)
+    push_band_slots(mut out, win32_comctl32_ext.DISPATCH_BASE, win32_comctl32_ext.EXPORT_COUNT, s)
+    for iv in win32_comctl32_ext.all_internal_dispatch_vas() { out.push(iv) }
+    push_band_slots(mut out, win32_kernelbase_ext.DISPATCH_BASE, win32_kernelbase_ext.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_gdi32_a.DISPATCH_BASE, win32_gdi32_a.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_gdi32_b.DISPATCH_BASE, win32_gdi32_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_advapi32_a.DISPATCH_BASE, win32_advapi32_a.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_advapi32_b.DISPATCH_BASE, win32_advapi32_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_shlwapi_a.DISPATCH_BASE, win32_shlwapi_a.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_shlwapi_a.COM_DISPATCH_BASE, win32_shlwapi_a.DISPATCH_END, s)
+    push_band_slots(mut out, win32_shlwapi_b.DISPATCH_BASE, win32_shlwapi_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_shlwapi_b.VTABLE_BASE, win32_shlwapi_b.VTABLE_COUNT, s)
+    push_band_slots(mut out, win32_oleaut32_a.DISPATCH_BASE, win32_oleaut32_a.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_oleaut32_a.DISPATCH_COM_BASE, win32_oleaut32_a.DISPATCH_COM_END, s)
+    push_band_slots(mut out, win32_oleaut32_b.DISPATCH_BASE, win32_oleaut32_b.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_oleaut32_b.COM_VTABLE_BASE, win32_oleaut32_b.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_ole32_core.DISPATCH_BASE, win32_ole32_core.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_ole32_core.VTHUNK_BASE, win32_ole32_core.VTHUNK_END, s)
+    push_band_slots(mut out, win32_ole32_b.DISPATCH_BASE, win32_ole32_b.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_ole32_b.VTABLE_BASE, win32_ole32_b.VTABLE_END, s)
+    push_band_slots(mut out, win32_setupapi_core.DISPATCH_BASE, win32_setupapi_core.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_setupapi_b.DISPATCH_BASE, win32_setupapi_b.EXPORT_COUNT, s)
+    out.push(win32_setupapi_b.PROP_PAGE_CB_VA)
+    push_band_slots(mut out, win32_rpcrt4_core.DISPATCH_BASE, win32_rpcrt4_core.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_rpcrt4_core.INTERNAL_BASE, win32_rpcrt4_core.INTERNAL_END, s)
+    push_band_slots(mut out, win32_rpcrt4_b.DISPATCH_BASE, win32_rpcrt4_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_crypt32_core.DISPATCH_BASE, win32_crypt32_core.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_crypt32_b.DISPATCH_BASE, win32_crypt32_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_crypt32_c.DISPATCH_BASE, win32_crypt32_c.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_combase_core.DISPATCH_BASE, win32_combase_core.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_combase_core.COM_VTABLE_BASE, win32_combase_core.COM_VTABLE_END, s)
+    push_aligned_range(mut out, win32_combase_core.NDR_TABLE_TOKEN_BASE, win32_combase_core.NDR_TABLE_TOKEN_END, s)
+    push_band_slots(mut out, win32_combase_b.DISPATCH_BASE, win32_combase_b.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_combase_b.COM_VTABLE_BASE, win32_combase_b.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_combase_c.DISPATCH_BASE, win32_combase_c.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_combase_c.COM_VTABLE_BASE, win32_combase_c.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_shell32_core.DISPATCH_BASE, win32_shell32_core.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_shell32_core.COM_VTABLE_BASE, win32_shell32_core.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_shell32_b.DISPATCH_BASE, win32_shell32_b.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_shell32_b.COM_VTABLE_BASE, win32_shell32_b.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_shell32_c.DISPATCH_BASE, win32_shell32_c.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_shell32_c.COM_VTABLE_BASE, win32_shell32_c.COM_VTABLE_END, s)
+    push_band_slots(mut out, win32_ntdll_core.DISPATCH_BASE, win32_ntdll_core.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_ntdll_b.DISPATCH_BASE, win32_ntdll_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_ntdll_c.DISPATCH_BASE, win32_ntdll_c.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_ntdll_c.NTUSER_THUNK_BASE, win32_ntdll_c.NTUSER_THUNK_END, s)
+    push_band_slots(mut out, win32_ntdll_d.DISPATCH_BASE, win32_ntdll_d.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_kernel32_core.DISPATCH_BASE, win32_kernel32_core.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_kernel32_b.DISPATCH_BASE, win32_kernel32_b.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_kernel32_c.DISPATCH_BASE, win32_kernel32_c.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_kernel32_d.DISPATCH_BASE, win32_kernel32_d.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_kernel32_e.DISPATCH_BASE, win32_kernel32_e.EXPORT_COUNT, s)
+    out.push(win32_kernel32_e.CONSOLE_WNDPROC_VA)
+    push_band_slots(mut out, win32_kernel32_f.DISPATCH_BASE, win32_kernel32_f.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_user32_core.DISPATCH_BASE, win32_user32_core.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_user32_b.DISPATCH_BASE, win32_user32_b.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_user32_b.THUNK_BASE, win32_user32_b.THUNK_END, s)
+    push_band_slots(mut out, win32_user32_c.DISPATCH_BASE, win32_user32_c.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_user32_c.DISPATCH_INTERNAL_BASE, win32_user32_c.DISPATCH_INTERNAL_END, s)
+    push_band_slots(mut out, win32_user32_d.DISPATCH_BASE, win32_user32_d.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_user32_e.DISPATCH_BASE, win32_user32_e.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_crt_residual_ext.DISPATCH_BASE, win32_crt_residual_ext.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_crt_residual_ext.THUNK_BASE, win32_crt_residual_ext.THUNK_END, s)
+    push_band_slots(mut out, win32_vulkan_compute_ext.DISPATCH_BASE, win32_vulkan_compute_ext.EXPORT_COUNT, s)
+}
+
+priv fn push_w2_data(mut out: Vec<W2DataEntry>, dll: str, name: str, va: u64, size: u64) {
+    if va != 0u64 {
+        out.push(W2DataEntry { dll: dll.clone(), name: name.clone(), va, size })
+    }
+}
+
+priv fn init_w2_eager_states(
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+    mut b: W2InitBundle,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    // 0x04 win32_gdi32_a (2 RW palette DataPtrs)
+    if (try win32_gdi32_a.Gdi32AState.new()) is .Ok(st) {
+        let ok = true
+        for d in win32_gdi32_a.data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.gdi32_a = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.gdi32_a = (try win32_gdi32_a.Gdi32AState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize Gdi32AState")
+    }
+    // 0x11 win32_rpcrt4_core (NdrTypeFlags DataPtr, lazily mapped via init_data)
+    let rc = win32_rpcrt4_core.Rpcrt4CoreState.new()
+    let _ = rc.init_data()
+    let rc_ok = true
+    for d in win32_rpcrt4_core.data_exports(rc) {
+        if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { rc_ok = false }
+    }
+    if rc_ok {
+        b.rpcrt4_core = .Some(move rc)
+    } else {
+        rc.destroy()
+        ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+        let rc2 = win32_rpcrt4_core.Rpcrt4CoreState.new()
+        let _ = rc2.init_data()
+        b.rpcrt4_core = .Some(move rc2)
+    }
+    // 0x12 win32_rpcrt4_b (7 RW NDR table DataPtrs, lazily mapped)
+    let rb = win32_rpcrt4_b.Rpcrt4BState.new()
+    let rb_ok = true
+    for d in win32_rpcrt4_b.data_exports(mut rb) {
+        if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { rb_ok = false }
+    }
+    if rb_ok {
+        b.rpcrt4_b = .Some(move rb)
+    } else {
+        rb.destroy()
+        ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+        let rb2 = win32_rpcrt4_b.Rpcrt4BState.new()
+        let _ = win32_rpcrt4_b.data_exports(mut rb2)
+        b.rpcrt4_b = .Some(move rb2)
+    }
+    // 0x1C win32_ntdll_core (5 RW DataPtrs)
+    if (try win32_ntdll_core.NtdllCoreState.new()) is .Ok(st) {
+        let ok = true
+        for d in win32_ntdll_core.data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.ntdll_core = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.ntdll_core = (try win32_ntdll_core.NtdllCoreState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize NtdllCoreState")
+    }
+    // 0x70 win32_crt_residual_ext (54 RW msvcirt DataPtrs in 16 KiB slab)
+    if (try win32_crt_residual_ext.CrtResidualState.new()) is .Ok(st) {
+        let (sb, ss) = st.data_slab_span()
+        let ok = sb == 0u64 || data_va_fits_placement_arena(pa_range, sb, ss)
+        if ok {
+            b.crt_residual = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.crt_residual = (try win32_crt_residual_ext.CrtResidualState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize CrtResidualState")
+    }
+}
+
+/// Initialize the 5 `DataPtr`-exporting Wave W2 / `0x70` states above `pa_range`,
+/// register all 43 packages into `reg` in dependency order (strictly after core
+/// + extended + Wave W1 packages and strictly before `wine12_exports.tsv` stub
+/// population), and return the eager-state bundle and `DataPtr` catalog.
+priv fn create_and_register_w2(
+    pa_range: Option<(u64, u64)>,
+    mut reg: win32_abi_core.DllRegistry,
+) -> W2InitBundle needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let b = empty_w2_init_bundle()
+    let plugged = false
+    let plugs: Vec<(u64, u64)> = []
+    defer release_vm_plugs(mut plugs)
+
+    init_w2_eager_states(pa_range, mut plugged, mut plugs, mut b)
+
+    // Lower-level OS layers first (ntdll -> kernel32 -> kernelbase).
+    if std.mem.take(mut b.ntdll_core) is .Some(st) {
+        let _ = (try win32_ntdll_core.register_exports_with_state(mut reg, st)).is_ok()
+        for d in win32_ntdll_core.data_exports(st) {
+            push_w2_data(mut b.data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.ntdll_core = .Some(move st)
+    } else {
+        let _ = win32_ntdll_core.register_exports(mut reg)
+    }
+    let _ = win32_ntdll_b.register_exports(mut reg)
+    let _ = win32_ntdll_c.register_exports(mut reg)
+    let _ = win32_ntdll_d.register_exports(mut reg)
+
+    let _ = win32_kernel32_core.register_exports(mut reg)
+    let _ = win32_kernel32_b.register_exports(mut reg)
+    let _ = win32_kernel32_c.register_exports(mut reg)
+    let _ = win32_kernel32_d.register_exports(mut reg)
+    let _ = win32_kernel32_e.register_exports(mut reg)
+    let _ = win32_kernel32_f.register_exports(mut reg)
+    let _ = win32_kernelbase_ext.register_exports(mut reg)
+
+    // Audio, GDI, security, setup, crypto, and RPC (`0x11` strictly before `0x12`).
+    win32_winmm_ext.register_exports(mut reg)
+    if std.mem.take(mut b.gdi32_a) is .Some(st) {
+        let _ = (try win32_gdi32_a.register_exports_with_state(st, mut reg)).is_ok()
+        for d in win32_gdi32_a.data_exports(st) {
+            push_w2_data(mut b.data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.gdi32_a = .Some(move st)
+    } else {
+        let _ = (try win32_gdi32_a.register_exports(mut reg)).is_ok()
+    }
+    let _ = win32_gdi32_b.register_exports(mut reg)
+    let _ = win32_advapi32_a.register_exports(mut reg)
+    let _ = win32_advapi32_b.register_exports(mut reg)
+    win32_setupapi_core.register_exports(mut reg)
+    let _ = win32_setupapi_b.register_exports(mut reg)
+    let _ = win32_crypt32_core.register_exports(mut reg)
+    win32_crypt32_b.register_exports(mut reg)
+    win32_crypt32_c.register_exports(mut reg)
+    if std.mem.take(mut b.rpcrt4_core) is .Some(st) {
+        let _ = win32_rpcrt4_core.register_all(mut st, mut reg)
+        for d in win32_rpcrt4_core.data_exports(st) {
+            push_w2_data(mut b.data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.rpcrt4_core = .Some(move st)
+    } else {
+        let _ = win32_rpcrt4_core.register_exports(mut reg)
+    }
+    if std.mem.take(mut b.rpcrt4_b) is .Some(st) {
+        let _ = win32_rpcrt4_b.register_all_exports(mut st, mut reg)
+        let _ = win32_rpcrt4_b.initialize_ndr_exports(mut st, reg)
+        for d in win32_rpcrt4_b.data_exports(mut st) {
+            push_w2_data(mut b.data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.rpcrt4_b = .Some(move st)
+    } else {
+        let _ = win32_rpcrt4_b.register_exports(mut reg)
+    }
+
+    // COM, OLE, shell, common controls, and user32.
+    let _ = win32_combase_core.register_exports(mut reg)
+    let _ = win32_combase_b.register_exports(mut reg)
+    let _ = win32_combase_c.register_exports(mut reg)
+    let _ = win32_ole32_core.register_exports(mut reg)
+    let _ = win32_ole32_b.register_exports(mut reg)
+    win32_oleaut32_a.register_exports(mut reg)
+    let _ = win32_oleaut32_b.register_exports(mut reg)
+    win32_shlwapi_a.register_exports(mut reg)
+    win32_shlwapi_b.register_exports(mut reg)
+    let _ = (try win32_shell32_core.register_exports(mut reg)).is_ok()
+    let _ = (try win32_shell32_b.register_exports(mut reg)).is_ok()
+    let _ = (try win32_shell32_c.register_exports(mut reg)).is_ok()
+    win32_comctl32_ext.register_exports(mut reg)
+    let _ = (try win32_user32_core.register_exports(mut reg)).is_ok()
+    let _ = win32_user32_b.register_exports(mut reg)
+    let _ = win32_user32_c.register_exports(mut reg)
+    let _ = win32_user32_d.register_exports(mut reg)
+    win32_user32_e.register_exports(mut reg)
+
+    // Slots 0x70 (CRT residual) and 0x71 (Vulkan/OpenCL/CUDA compute).
+    if std.mem.take(mut b.crt_residual) is .Some(st) {
+        let _ = win32_crt_residual_ext.register_all_exports(mut reg, st)
+        for d in win32_crt_residual_ext.data_exports(st) {
+            push_w2_data(mut b.data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.crt_residual = .Some(move st)
+    } else {
+        let _ = win32_crt_residual_ext.register_exports(mut reg)
+    }
+    win32_vulkan_compute_ext.register_exports(mut reg)
+
+    b
+}
