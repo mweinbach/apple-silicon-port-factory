@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Column types and validation codes adapted from Wine 12.0-rc2
+// dlls/msi/{table,msiquery}.c and include/msiquery.h.
+// Copyright 2002-2005 Mike McCormack for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/view/validation.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+/// Normalize and structurally validate one `FieldVal` against `column`.
+pub fn validate_field(column: MsiColumn, mut value: FieldVal) -> Result<(), i32> {
+    if column.col_type.is_empty() { return .Err(MSIDBERROR_BADCATEGORY) }
+    let kind = column.col_type.byte(0u64)
+    let .Some(width_u) = parse_u32_ascii(column.col_type[1u64..column.col_type.len()].clone()) else {
+        return .Err(MSIDBERROR_BADCATEGORY)
+    }
+    let width = width_u.to_u64()
+    let is_empty_str = if value is .Str(s) { s.is_empty() } else { false }
+    let is_null_int = if value is .Int(n) { n == MSI_NULL_INTEGER } else { false }
+    if is_empty_str || is_null_int {
+        value = .Null
+    }
+    if value is .Null {
+        return if is_ascii_lower(kind) { .Err(MSIDBERROR_REQUIRED) } else { .Ok(()) }
+    }
+    let lk = ascii_lower_byte(kind)
+    if lk == 'i' || lk == 'j' {
+        let n: i32 = match value {
+            .Int(v) => v
+            .Str(s) => match parse_i32_ascii(s) {
+                .Some(v) => v
+                .None => return .Err(MSIDBERROR_BADCATEGORY)
+            }
+            _ => return .Err(MSIDBERROR_BADCATEGORY)
+        }
+        if n == MSI_NULL_INTEGER || (width == 2u64 && n < -32767i32) {
+            return .Err(MSIDBERROR_UNDERFLOW)
+        }
+        if width == 2u64 && n > 32767i32 {
+            return .Err(MSIDBERROR_OVERFLOW)
+        }
+        value = .Int(n)
+    } else if lk == 's' || lk == 'l' || lk == 'g' {
+        if value is .Int(n) {
+            value = .Str(i32_to_str(n))
+        }
+        let .Str(s) = value else { return .Err(MSIDBERROR_BADCATEGORY) }
+        if width != 0u64 && utf16_len(s) > width {
+            return .Err(MSIDBERROR_STRINGOVERFLOW)
+        }
+    } else if lk == 'v' {
+        if !(value is .Stream { .. }) { return .Err(MSIDBERROR_BADCATEGORY) }
+        let prev = std.mem.replace(mut value, .Null)
+        let .Stream { data, .. } = move prev else { return .Err(MSIDBERROR_BADCATEGORY) }
+        value = .Stream { data: move data, pos: 0u64 }
+    } else {
+        return .Err(MSIDBERROR_BADCATEGORY)
+    }
+    .Ok(())
+}
+
+/// Normalize every field of `row` to match `table.columns`.
+pub fn normalize_row(table: MsiTable, mut row: Vec<FieldVal>) -> Result<(), u32> {
+    if table.columns.len() != row.len() {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    for i in 0u64..table.columns.len() {
+        let v = field_clone(row[i])
+        if validate_field(table.columns[i], mut v).is_err() {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        row[i] = move v
+    }
+    .Ok(())
+}
+
+priv fn rule_get(schema: MsiTable, row: [FieldVal], name: str) -> Option<FieldVal> {
+    let .Some(ci) = schema.col_index(name) else { return .None }
+    if ci >= row.len() { return .None }
+    .Some(field_clone(row[ci]))
+}
+
+priv fn rule_text(schema: MsiTable, row: [FieldVal], name: str) -> Option<str> {
+    if rule_get(schema, row, name) is .Some(v) {
+        if v is .Str(s) { return .Some(move s) }
+    }
+    .None
+}
+
+priv fn rule_number(schema: MsiTable, row: [FieldVal], name: str) -> Option<i32> {
+    if rule_get(schema, row, name) is .Some(v) {
+        return match v {
+            .Int(n) => .Some(n)
+            .Str(s) => parse_i32_ascii(s)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn str_is_all_upper(s: str) -> bool {
+    let units = str_to_utf16(s)
+    for i in 0u64..units.len() {
+        if wupper(units[i]) != units[i] { return false }
+    }
+    true
+}
+
+priv fn str_is_all_lower(s: str) -> bool {
+    let units = str_to_utf16(s)
+    for i in 0u64..units.len() {
+        if wlower(units[i]) != units[i] { return false }
+    }
+    true
+}
+
+priv fn rule_check(db: MsiDatabase, schema: MsiTable, rrow: [FieldVal], value: FieldVal) -> Result<Option<i32>, u32> {
+    if value is .Null {
+        if rule_text(schema, rrow, "Nullable") is .Some(nl) && nl == "N" {
+            return .Ok(.Some(MSIDBERROR_REQUIRED))
+        }
+        return .Ok(.None)
+    }
+    if value is .Int(n) {
+        let low = rule_number(schema, rrow, "MinValue")
+        let high = rule_number(schema, rrow, "MaxValue")
+        if low is .Some(a) && high is .Some(b) && a > b {
+            return .Ok(.Some(MSIDBERROR_BADMAXMINVALUES))
+        }
+        if low is .Some(v) && n < v {
+            return .Ok(.Some(MSIDBERROR_UNDERFLOW))
+        }
+        if high is .Some(v) && n > v {
+            return .Ok(.Some(MSIDBERROR_OVERFLOW))
+        }
+    }
+    if rule_text(schema, rrow, "Set") is .Some(set_str) {
+        let members = set_str.split(";")
+        let allowed = for i in 0u64..members.len() {
+            let m = members[i]
+            match value {
+                .Int(n) => if parse_i32_ascii(m) is .Some(mv) && mv == n { break true }
+                .Str(s) => if m == s { break true }
+                _ => {}
+            }
+        } else { false }
+        if !allowed { return .Ok(.Some(MSIDBERROR_NOTINSET)) }
+    }
+    if rule_text(schema, rrow, "KeyTable") is .Some(names) {
+        let .Some(kcol_i) = rule_number(schema, rrow, "KeyColumn") else {
+            return .Ok(.Some(MSIDBERROR_BADKEYTABLE))
+        }
+        if kcol_i < 1i32 || kcol_i > 32i32 {
+            return .Ok(.Some(MSIDBERROR_BADKEYTABLE))
+        }
+        let col = (kcol_i - 1i32).to_u64()
+        let has_target = false
+        let linked = false
+        let parts = names.split(";")
+        for i in 0u64..parts.len() {
+            let .Some(tk) = db.find_table_key(parts[i]) else { continue }
+            let .Some(tbl) = db.tables.get_view(tk) else { continue }
+            if col >= tbl.columns.len() { continue }
+            has_target = true
+            for ri in 0u64..tbl.rows.len() {
+                if col < tbl.rows[ri].len() && tbl.rows[ri][col] == value {
+                    linked = true
+                    break
+                }
+            }
+            if linked { break }
+        }
+        if !has_target { return .Ok(.Some(MSIDBERROR_BADKEYTABLE)) }
+        if !linked { return .Ok(.Some(MSIDBERROR_BADLINK)) }
+    }
+    let .Some(category) = rule_text(schema, rrow, "Category") else {
+        return .Ok(.None)
+    }
+    let .Str(text) = value else {
+        if value is .Stream { .. } && category != "Binary" {
+            return .Ok(.Some(MSIDBERROR_BADCATEGORY))
+        }
+        return .Ok(.None)
+    }
+    if category == "Text" {
+        return .Ok(.None)
+    }
+    if category == "UpperCase" {
+        return .Ok(if str_is_all_upper(text) { .None } else { .Some(MSIDBERROR_BADCASE) })
+    }
+    if category == "LowerCase" {
+        return .Ok(if str_is_all_lower(text) { .None } else { .Some(MSIDBERROR_BADCASE) })
+    }
+    if category == "Guid" {
+        let has_lower = for i in 0u64..text.len() {
+            if is_ascii_lower(text.byte(i)) { break true }
+        } else { false }
+        return .Ok(if is_valid_guid_braced(text) && !has_lower { .None } else { .Some(MSIDBERROR_BADGUID) })
+    }
+    if category == "Version" {
+        let parts = text.split(".")
+        let valid = parts.len() <= 4u64
+        if valid {
+            for i in 0u64..parts.len() {
+                if parse_u16_ascii(parts[i]).is_none() { valid = false; break }
+            }
+        }
+        return .Ok(if valid { .None } else { .Some(MSIDBERROR_BADVERSION) })
+    }
+    if category == "Identifier" {
+        let valid = !text.is_empty() && (is_ascii_alpha(text.byte(0u64)) || text.byte(0u64) == '_')
+        if valid {
+            for i in 0u64..text.len() {
+                let c = text.byte(i)
+                if !is_ascii_alnum(c) && c != '_' && c != '.' { valid = false; break }
+            }
+        }
+        return .Ok(if valid { .None } else { .Some(MSIDBERROR_BADIDENTIFIER) })
+    }
+    if category == "Language" {
+        let parts = text.split(",")
+        let valid = for i in 0u64..parts.len() {
+            if parse_u16_ascii(parts[i]).is_none() { break false }
+        } else { true }
+        return .Ok(if valid { .None } else { .Some(MSIDBERROR_BADLANGUAGE) })
+    }
+    // Unsupported _Validation category fails closed.
+    .Err(ERROR_FUNCTION_FAILED)
+}
+
+/// Validate `row` against `table` schema and `_Validation` metadata.
+pub fn validate_row(
+    db: MsiDatabase,
+    table: MsiTable,
+    mut row: Vec<FieldVal>,
+    selected: Set<u64>,
+    mode: i32,
+    mut issues: Vec<ValidationIssue>,
+) -> Result<(), u32> {
+    let has_val = db.tables.contains("_Validation")
+    for i in 0u64..table.columns.len() {
+        if mode == MSIMODIFY_VALIDATE_FIELD && !selected.contains(i) {
+            continue
+        }
+        let col = table.columns[i]
+        let v = field_clone(row[i])
+        let issue: Option<i32> = match validate_field(col, mut v) {
+            .Ok(()) => .None
+            .Err(code) => .Some(code)
+        }
+        row[i] = field_clone(v)
+        if issue.is_none() && has_val {
+            if db.tables.get_view("_Validation") is .Some(schema) {
+                let found_rule = false
+                for ri in 0u64..schema.rows.len() {
+                    let rrow = schema.rows[ri]
+                    let rt = rule_text(schema, rrow.view_of(), "Table")
+                    let rc = rule_text(schema, rrow.view_of(), "Column")
+                    if rt is .Some(tn) && tn == table.name && rc is .Some(cn) && cn == col.name {
+                        found_rule = true
+                        issue = rule_check(db, schema, rrow.view_of(), v)?
+                        break
+                    }
+                }
+                if !found_rule {
+                    issue = .Some(MSIDBERROR_MISSINGDATA)
+                }
+            }
+        }
+        if issue is .Some(code) {
+            issues.push(ValidationIssue { column: col.name.clone(), code })
+        }
+    }
+    if mode == MSIMODIFY_VALIDATE_NEW {
+        let k = view_row_key(table, row.view_of())
+        if view_find_row(table, k.view_of()).is_some() {
+            for i in 0u64..table.columns.len() {
+                if table.columns[i].is_key {
+                    let shifted: Vec<ValidationIssue> = [ValidationIssue { column: table.columns[i].name.clone(), code: MSIDBERROR_DUPLICATEKEY }]
+                    for j in 0u64..issues.len() {
+                        shifted.push(ValidationIssue { column: issues[j].column.clone(), code: issues[j].code })
+                    }
+                    issues = move shifted
+                    break
+                }
+            }
+        }
+    }
+    if !issues.is_empty() { return .Err(ERROR_INVALID_DATA) }
+    if !has_val { return .Err(ERROR_FUNCTION_FAILED) }
+    .Ok(())
+}
+
+/// Validate that deleting `table.rows[index_to_remove]` does not break a foreign key.
+pub fn validate_delete_row(
+    db: MsiDatabase,
+    table: MsiTable,
+    index_to_remove: u64,
+    mut issues: Vec<ValidationIssue>,
+) -> Result<(), u32> {
+    let .Some(schema) = db.tables.get_view("_Validation") else {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let existing = table.rows[index_to_remove]
+    for ri in 0u64..schema.rows.len() {
+        let rrow = schema.rows[ri]
+        let .Some(kt) = rule_text(schema, rrow.view_of(), "KeyTable") else { continue }
+        if kt != table.name { continue }
+        let .Some(kci) = rule_number(schema, rrow.view_of(), "KeyColumn") else {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        if kci < 1i32 || kci > 32i32 { return .Err(ERROR_FUNCTION_FAILED) }
+        let idx = (kci - 1i32).to_u64()
+        if idx >= existing.len() { return .Err(ERROR_FUNCTION_FAILED) }
+        let target = existing[idx]
+        if target is .Null { continue }
+        let .Some(ot_name) = rule_text(schema, rrow.view_of(), "Table") else { continue }
+        let .Some(other) = db.tables.get_view(ot_name) else { continue }
+        let .Some(oc_name) = rule_text(schema, rrow.view_of(), "Column") else { continue }
+        let .Some(ocol) = other.col_index(oc_name) else { continue }
+        let referenced = for at in 0u64..other.rows.len() {
+            if (other.name != table.name || at != index_to_remove) && ocol < other.rows[at].len() && other.rows[at][ocol] == target {
+                break true
+            }
+        } else { false }
+        if referenced {
+            let cname = table.columns[idx].name
+            let already = for j in 0u64..issues.len() {
+                if issues[j].column == cname { break true }
+            } else { false }
+            if !already {
+                issues.push(ValidationIssue { column: cname.clone(), code: MSIDBERROR_REQUIRED })
+            }
+        }
+    }
+    if issues.is_empty() { .Ok(()) } else { .Err(ERROR_INVALID_DATA) }
+}

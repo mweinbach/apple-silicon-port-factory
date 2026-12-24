@@ -1,0 +1,995 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Retail Windows x64 `msi.dll` guest-local user-data teardown and read-only
+// offline servicing context providers (`MsiDeleteUserDataA`,
+// `MsiDeleteUserDataW`, `MsiSetOfflineContextW`).
+// Derived from crates/win32-rt/src/misc/msi/install137.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const HKCR_LO: u64 = 0x8000_0000u64
+priv const HKCU_LO: u64 = 0x8000_0001u64
+priv const HKLM_LO: u64 = 0x8000_0002u64
+priv const HKU_LO: u64 = 0x8000_0003u64
+priv const HKCC_LO: u64 = 0x8000_0005u64
+priv const HKLM_KEY: u64 = 0x8000_0002u64
+
+priv const LOCAL_SYSTEM_SID: str = "S-1-5-18"
+priv const INSTALLER_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Installer"
+priv const SHARED_DLLS_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs"
+
+priv const KEY_QUERY_VALUE: u32 = 0x0001u32
+priv const KEY_SET_VALUE: u32 = 0x0002u32
+priv const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008u32
+priv const KEY_READ: u32 = 0x0002_0019u32
+priv const DELETE_ACCESS: u32 = 0x0001_0000u32
+priv const READ_CONTROL: u32 = 0x0002_0000u32
+/// Maximum SAM bits allowed on `offline_open_key` while offline mode is active.
+priv const OFFLINE_READ_ONLY_SAM: u32 = 0x0012_0319u32
+
+priv const MAX_OFFLINE_PATH_CHARS: u64 = 260u64
+priv const INSTALLER_SUFFIX: str = "\\Installer\\"
+priv const INSTALLER_SUFFIX_LEN: u64 = 11u64
+priv const MAX_TREE_DEPTH: u64 = 64u64
+priv const MAX_TREE_KEYS: u64 = 8192u64
+priv const MAX_SID_CHARS: u64 = 256u64
+
+priv fn predefined_hive_lo(root: u64) -> Option<u64> {
+    let lo = root & 0xFFFF_FFFFu64
+    let hi = root >> 32u64
+    if (hi == 0u64 || hi == 0xFFFF_FFFFu64) && lo >= HKCR_LO && lo <= HKCC_LO {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+priv fn remap_key_parts(ctx: OfflineContext, root: u64, path: str) -> Option<(u64, str)> {
+    if !ctx.active { return .None }
+    let .Some(lo) = predefined_hive_lo(root) else { return .None }
+    if lo == HKCR_LO {
+        if path.is_empty() { return .None }
+        if ctx.classes_key is .Some(h) { .Some((h, path.clone())) } else { .None }
+    } else if lo == HKCU_LO {
+        if path.is_empty() { return .None }
+        if ctx.user_key is .Some(h) { .Some((h, path.clone())) } else { .None }
+    } else if lo == HKLM_LO {
+        let .Some(sw) = ctx.software_key else { return .None }
+        if !ascii_starts_with_ci(path, "Software") { return .None }
+        if path.len() == 8u64 {
+            .Some((sw, ""))
+        } else if path.byte(8u64) == '\\' {
+            .Some((sw, path[9u64..path.len()].clone()))
+        } else {
+            .None
+        }
+    } else if lo == HKU_LO {
+        if path.is_empty() || path.byte(0u64) == '\\' { return .None }
+        let .Some(user) = ctx.user_key else { return .None }
+        match split_once_byte(path, '\\') {
+            .Some((_, rest)) => .Some((user, move rest))
+            .None => .Some((user, ""))
+        }
+    } else {
+        .None
+    }
+}
+
+/// True when read-only offline servicing mode is currently active.
+pub fn is_offline_active(s: MsiCState) -> bool {
+    s.offline.active
+}
+
+/// Acquire a compound-operation context pin (blocks concurrent context toggles).
+pub fn context_pin_acquire(mut s: MsiCState, write: bool) -> Result<(), u32> {
+    if s.offline.configuring || s.offline.active_teardowns != 0u64 {
+        return .Err(ERROR_INSTALL_ALREADY_RUNNING)
+    }
+    if write && s.offline.active {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    s.offline.consumers += 1u64
+    .Ok(())
+}
+
+/// Release a previously acquired context pin.
+pub fn context_pin_release(mut s: MsiCState) {
+    if s.offline.consumers > 0u64 {
+        s.offline.consumers -= 1u64
+    }
+}
+
+/// Check whether an installation may begin (rejects offline mode or active teardown).
+pub fn allow_install(s: MsiCState) -> Result<(), u32> {
+    if s.offline.active {
+        .Err(ERROR_FUNCTION_NOT_CALLED)
+    } else if s.offline.configuring || s.offline.active_teardowns != 0u64 {
+        .Err(ERROR_INSTALL_ALREADY_RUNNING)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Fail closed for shared MSI registration writes while offline mode is active.
+pub fn reject_offline_write(s: MsiCState) -> Result<(), u32> {
+    if s.offline.active { .Err(ERROR_ACCESS_DENIED) } else { .Ok(()) }
+}
+
+/// Open a guest registry key, honoring read-only offline hive redirection.
+pub fn offline_open_key(s: MsiCState, root: u64, path: str, sam: u32) -> Result<u64, u32> needs { MsiCHost } {
+    if s.offline.active {
+        if (sam & (0xFFFF_FFFFu32 ^ OFFLINE_READ_ONLY_SAM)) != 0u32 {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+        if predefined_hive_lo(root).is_some() {
+            let .Some((target_root, target_path)) = remap_key_parts(s.offline, root, path) else {
+                return .Err(ERROR_FILE_NOT_FOUND)
+            }
+            return MsiCHost.reg_open_key(target_root, target_path, sam)
+        }
+    }
+    MsiCHost.reg_open_key(root, path, sam)
+}
+
+/// Create/open a registry key; fails closed with `ERROR_ACCESS_DENIED` while offline.
+pub fn offline_create_key_inheriting(s: MsiCState, root: u64, path: str, sam: u32) -> Result<RegCreateResult, u32> needs { MsiCHost } {
+    if s.offline.active { return .Err(ERROR_ACCESS_DENIED) }
+    MsiCHost.reg_create_key_inheriting(root, path, sam)
+}
+
+/// Rewrite `<OnlineSystemRoot>\Installer\...` to `<OfflineWinDir>\Installer\...`.
+pub fn remap_installer_path(s: MsiCState, path: str) -> Option<str> needs { MsiCHost } {
+    if path.is_empty() || path.contains("%") || path.contains("\x00") || !valid_cache_path(path) {
+        return .None
+    }
+    if !s.offline.active || s.offline.online_installer_prefix.is_empty() || s.offline.offline_installer_prefix.is_empty() {
+        return .None
+    }
+    let prefix = s.offline.online_installer_prefix
+    let normalized = path.replace("/", "\\")
+    if normalized.len() <= prefix.len() || !ascii_starts_with_ci(normalized, prefix) {
+        return .None
+    }
+    let tail = normalized[prefix.len()..normalized.len()].clone()
+    if tail.is_empty() || tail.byte(0u64) == '\\' || tail.byte(tail.len() - 1u64) == '\\' {
+        return .None
+    }
+    let segs = tail.split("\\")
+    for seg in segs {
+        if !valid_leaf(seg) { return .None }
+    }
+    let candidate = s.offline.offline_installer_prefix.clone()
+    candidate.push(tail)
+    if utf16_len(candidate) >= MAX_OFFLINE_PATH_CHARS || candidate.contains("%") || candidate.contains("\x00") || !valid_cache_path(candidate) {
+        return .None
+    }
+    .Some(move candidate)
+}
+
+/// Validate absolute guest-drive directory syntax (`X:` or `X:\a\b`).
+pub fn parse_guest_dir_syntax(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.contains("%") || raw.contains("\x00") { return .None }
+    if raw.len() < 2u64 || !is_ascii_alpha(raw.byte(0u64)) || raw.byte(1u64) != ':' { return .None }
+    let db = std.bytes.Bytes.with_capacity(2u64)
+    db.push_byte(ascii_upper_byte(raw.byte(0u64)))
+    db.push_byte(':')
+    let .Ok(drive) = (try db.to_str()) else { return .None }
+    if raw.len() == 2u64 { return .Some(move drive) }
+    let sep = raw.byte(2u64)
+    if sep != '\\' && sep != '/' { return .None }
+    if raw.len() == 3u64 { return .Some(move drive) }
+    let out = drive.clone()
+    let start: u64 = 3u64
+    let i: u64 = 3u64
+    let n = raw.len()
+    while i <= n {
+        if i == n || raw.byte(i) == '\\' || raw.byte(i) == '/' {
+            let seg = raw[start..i].clone()
+            if !valid_leaf(seg) { return .None }
+            out.push("\\")
+            out.push(seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Validate absolute guest-drive file syntax (`X:\...\file`), returning `(normalized, leaf)`.
+pub fn parse_guest_file_syntax(raw: str) -> Option<(str, str)> needs { MsiCHost } {
+    if raw.is_empty() || raw.contains("%") || raw.contains("\x00") { return .None }
+    let last = raw.byte(raw.len() - 1u64)
+    if last == '\\' || last == '/' || !valid_cache_path(raw) { return .None }
+    if raw.len() < 4u64 || !is_ascii_alpha(raw.byte(0u64)) || raw.byte(1u64) != ':' { return .None }
+    let sep = raw.byte(2u64)
+    if sep != '\\' && sep != '/' { return .None }
+    let db = std.bytes.Bytes.with_capacity(2u64)
+    db.push_byte(ascii_upper_byte(raw.byte(0u64)))
+    db.push_byte(':')
+    let .Ok(out) = (try db.to_str()) else { return .None }
+    let leaf: str = ""
+    let start: u64 = 3u64
+    let i: u64 = 3u64
+    let n = raw.len()
+    while i <= n {
+        if i == n || raw.byte(i) == '\\' || raw.byte(i) == '/' {
+            let seg = raw[start..i].clone()
+            if !valid_leaf(seg) { return .None }
+            out.push("\\")
+            out.push(seg)
+            leaf = move seg
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if leaf.is_empty() { return .None }
+    .Some((move out, move leaf))
+}
+
+priv fn is_valid_reg_subkey_path(subkey: str) -> bool {
+    !subkey.is_empty()
+        && subkey.byte(0u64) != '\\'
+        && subkey.byte(subkey.len() - 1u64) != '\\'
+        && !subkey.contains("\x00")
+        && !subkey.contains("\\\\")
+}
+
+priv fn read_offline_system_root(software_hive: u64) -> Result<str, u32> needs { MsiCHost } {
+    let .Ok(cv_key) = MsiCHost.reg_open_key(software_hive, "Microsoft\\Windows NT\\CurrentVersion", KEY_READ) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let qres = MsiCHost.reg_query_string(cv_key, "SystemRoot")
+    MsiCHost.reg_close_key(cv_key)
+    let sys_root = match qres {
+        .Ok(.Some(v)) => move v
+        .Ok(.None) => return .Err(ERROR_INVALID_PARAMETER)
+        .Err(e) => return .Err(e)
+    }
+    let char_len = utf16_len(sys_root)
+    if char_len == 0u64 || char_len > 0xF7u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let trimmed = if sys_root.byte(sys_root.len() - 1u64) == '\\' {
+        char_len -= 1u64
+        sys_root[0u64..(sys_root.len() - 1u64)].clone()
+    } else {
+        sys_root.clone()
+    }
+    let .Some(normalized) = parse_guest_dir_syntax(trimmed) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let norm_len = utf16_len(normalized)
+    if char_len == 0u64 || norm_len == 0u64 || norm_len + INSTALLER_SUFFIX_LEN >= MAX_OFFLINE_PATH_CHARS {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    normalized.push(INSTALLER_SUFFIX)
+    .Ok(move normalized)
+}
+
+priv fn close_opt_key(h: Option<u64>) needs { MsiCHost } {
+    if h is .Some(v) && v != 0u64 {
+        MsiCHost.reg_close_key(v)
+    }
+}
+
+priv fn set_offline_context_inner(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if MsiCHost.install_running_or_tx_open() || s.offline.active_teardowns > 0u64 || s.offline.configuring || s.offline.consumers != 0u64 {
+        return ERROR_FUNCTION_NOT_CALLED
+    }
+    s.offline.configuring = true
+    let rc: u32 = match dw_context {
+        0u32 => {
+            s.offline.active = false
+            MsiCHost.note_msi_config_change()
+            s.offline.online_installer_prefix = ""
+            s.offline.offline_installer_prefix = ""
+            let old_sw = s.offline.software_key
+            let old_cls = s.offline.classes_key
+            let old_usr = s.offline.user_key
+            s.offline.software_key = .None
+            s.offline.classes_key = .None
+            s.offline.user_key = .None
+            close_opt_key(old_sw)
+            close_opt_key(old_cls)
+            close_opt_key(old_usr)
+            ERROR_SUCCESS
+        }
+        1u32 => {
+            if s.offline.software_key.is_none()
+                || s.offline.classes_key.is_none()
+                || s.offline.user_key.is_none()
+                || s.offline.online_installer_prefix.is_empty()
+                || s.offline.offline_installer_prefix.is_empty()
+            {
+                ERROR_FUNCTION_FAILED
+            } else {
+                s.offline.active = true
+                MsiCHost.note_msi_config_change()
+                ERROR_SUCCESS
+            }
+        }
+        2u32 => {
+            match input_text_strict(sz_path, true, MSI_MAX_STR) {
+                .Err(_) => ERROR_INVALID_PARAMETER
+                .Ok(subkey) => {
+                    if !is_valid_reg_subkey_path(subkey) {
+                        ERROR_INVALID_PARAMETER
+                    } else {
+                        match MsiCHost.reg_open_key(HKLM_KEY, subkey, KEY_READ) {
+                            .Err(_) => ERROR_INVALID_PARAMETER
+                            .Ok(sw_key) => {
+                                match read_offline_system_root(sw_key) {
+                                    .Err(e) => {
+                                        MsiCHost.reg_close_key(sw_key)
+                                        e
+                                    }
+                                    .Ok(online_prefix) => {
+                                        match MsiCHost.reg_open_key(sw_key, "Classes", KEY_READ) {
+                                            .Err(_) => {
+                                                MsiCHost.reg_close_key(sw_key)
+                                                ERROR_INVALID_PARAMETER
+                                            }
+                                            .Ok(cls_key) => {
+                                                let old_sw = s.offline.software_key
+                                                let old_cls = s.offline.classes_key
+                                                s.offline.software_key = .Some(sw_key)
+                                                s.offline.classes_key = .Some(cls_key)
+                                                s.offline.online_installer_prefix = move online_prefix
+                                                MsiCHost.note_msi_config_change()
+                                                close_opt_key(old_sw)
+                                                close_opt_key(old_cls)
+                                                ERROR_SUCCESS
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        3u32 => {
+            match input_text_strict(sz_path, true, MSI_MAX_STR) {
+                .Err(_) => ERROR_INVALID_PARAMETER
+                .Ok(subkey) => {
+                    if !is_valid_reg_subkey_path(subkey) {
+                        ERROR_INVALID_PARAMETER
+                    } else {
+                        match MsiCHost.reg_open_key(HKLM_KEY, subkey, KEY_READ) {
+                            .Err(_) => ERROR_INVALID_PARAMETER
+                            .Ok(usr_key) => {
+                                let old_usr = s.offline.user_key
+                                s.offline.user_key = .Some(usr_key)
+                                MsiCHost.note_msi_config_change()
+                                close_opt_key(old_usr)
+                                ERROR_SUCCESS
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        4u32 => {
+            match input_text_strict(sz_path, true, MSI_MAX_STR) {
+                .Err(_) => ERROR_INVALID_PARAMETER
+                .Ok(raw_dir) => {
+                    let raw_len = utf16_len(raw_dir)
+                    if raw_len == 0u64 || raw_len >= MAX_OFFLINE_PATH_CHARS {
+                        ERROR_INVALID_PARAMETER
+                    } else {
+                        let trimmed = if raw_dir.byte(raw_dir.len() - 1u64) == '\\' {
+                            raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
+                        } else {
+                            raw_dir.clone()
+                        }
+                        let trimmed_len = utf16_len(trimmed)
+                        if trimmed_len == 0u64 || trimmed_len > 0x103u64 {
+                            ERROR_INVALID_PARAMETER
+                        } else {
+                            match parse_guest_dir_syntax(trimmed) {
+                                .None => ERROR_INVALID_PARAMETER
+                                .Some(normalized) => {
+                                    let vrc = MsiCHost.fs_validate_confined_dir(normalized)
+                                    if vrc != ERROR_SUCCESS {
+                                        vrc
+                                    } else if utf16_len(normalized) + INSTALLER_SUFFIX_LEN >= MAX_OFFLINE_PATH_CHARS {
+                                        ERROR_FUNCTION_FAILED
+                                    } else {
+                                        normalized.push(INSTALLER_SUFFIX)
+                                        s.offline.offline_installer_prefix = move normalized
+                                        ERROR_SUCCESS
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => ERROR_INVALID_PARAMETER
+    }
+    s.offline.configuring = false
+    rc
+}
+
+pub fn api_msi_set_offline_context_w(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let saved = get_last_error()
+    let rc = set_offline_context_inner(mut s, dw_context, sz_path)
+    set_last_error(saved)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// `MsiDeleteUserDataA/W`
+// ---------------------------------------------------------------------------
+
+priv fn canonicalize_s1_sid_pure(text: str) -> Option<str> {
+    let parts = text.split("-")
+    if parts.len() < 3u64 || parts.len() > 18u64 { return .None }
+    if !ascii_eq_ignore_case(parts[0u64], "S") || parts[1u64] != "1" { return .None }
+    let auth_s = parts[2u64]
+    let auth: u64 = if ascii_starts_with_ci(auth_s, "0x") {
+        let hex = auth_s[2u64..auth_s.len()].clone()
+        if hex.is_empty() || hex.len() > 12u64 { return .None }
+        let acc: u64 = 0u64
+        for i in 0u64..hex.len() {
+            let .Some(nib) = std.enc.hex_nibble(hex.byte(i)) else { return .None }
+            acc = (acc << 4u64) | nib.to_u64()
+        }
+        acc
+    } else {
+        if auth_s.is_empty() { return .None }
+        for i in 0u64..auth_s.len() {
+            if !is_ascii_digit(auth_s.byte(i)) { return .None }
+        }
+        let parsed_auth: Option<u64> = try std.num.parse_u64(auth_s)
+        let .Some(v) = parsed_auth else { return .None }
+        if v > 0xFFFF_FFFF_FFFFu64 { return .None }
+        v
+    }
+    let out: str = "S-1-"
+    if auth <= 0xFFFF_FFFFu64 {
+        std.text.push_u64(mut out, auth)
+    } else {
+        out.push("0x")
+        std.text.push_hex_u64(mut out, auth, 1u64)
+    }
+    for i in 3u64..parts.len() {
+        let .Some(sub) = parse_u32_ascii(parts[i]) else { return .None }
+        out.push("-")
+        std.text.push_u64(mut out, sub.to_u64())
+    }
+    .Some(move out)
+}
+
+pub fn canonical_user_sid_str(text: str) -> Result<str, u32> needs { MsiCHost } {
+    let ulen = utf16_len(text)
+    if ulen == 0u64 || ulen > MAX_SID_CHARS || !ascii_starts_with_ci(text, "S-1-") || text.contains("\\") || text.contains("/") || text.contains("\x00") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let canonical = match MsiCHost.sid_canonicalize(text) {
+        .Some(c) => move c
+        .None => match canonicalize_s1_sid_pure(text) {
+            .Some(c) => move c
+            .None => return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if ascii_eq_ignore_case(canonical, LOCAL_SYSTEM_SID) || canonical.contains("\\") || canonical.contains("/") || canonical.contains("\x00") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(move canonical)
+}
+
+priv fn is_valid_shared_dll_path(path: str) -> bool needs { MsiCHost } {
+    if path.is_empty() || path.contains("%") || path.contains("\x00") { return false }
+    let last = path.byte(path.len() - 1u64)
+    if last == '\\' || last == '/' { return false }
+    if path.starts_with("\\\\") {
+        let rest_s = path[2u64..path.len()].clone()
+        let parts = rest_s.split("\\")
+        if parts.len() < 3u64 { return false }
+        for i in 0u64..parts.len() {
+            if !valid_leaf(parts[i]) { return false }
+        }
+        return true
+    }
+    parse_guest_file_syntax(path).is_some()
+}
+
+/// Detect and unmark an MSI SharedDLL component keypath (`C?\path`, `\?\srv\sh`, `C:\?path`).
+pub fn unmark_shared_dll_keypath(raw: str) -> Result<Option<str>, u32> needs { MsiCHost } {
+    let units = str_to_utf16(raw)
+    if units.len() < 3u64 { return .Ok(.None) }
+    let unmarked: str = if units[1u64] == 63u16 {
+        if units[0u64] == 92u16 {
+            units[1u64] = 92u16
+            let .Some(s) = utf16_units_to_utf8_strict(units.view_of()) else { return .Err(ERROR_ACCESS_DENIED) }
+            move s
+        } else if units[0u64] < 128u16 && is_ascii_alpha(units[0u64].to_u8()) && units[2u64] == 92u16 {
+            units[1u64] = 58u16
+            let .Some(s) = utf16_units_to_utf8_strict(units.view_of()) else { return .Err(ERROR_ACCESS_DENIED) }
+            move s
+        } else {
+            return .Ok(.None)
+        }
+    } else if units.len() >= 5u64
+        && units[0u64] < 128u16
+        && is_ascii_alpha(units[0u64].to_u8())
+        && units[1u64] == 58u16
+        && units[2u64] == 92u16
+        && units[3u64] == 63u16
+    {
+        let next: Vec<u16> = Vec.with_capacity(units.len() - 1u64)
+        for i in 0u64..units.len() {
+            if i != 3u64 { next.push(units[i]) }
+        }
+        let .Some(s) = utf16_units_to_utf8_strict(next.view_of()) else { return .Err(ERROR_ACCESS_DENIED) }
+        move s
+    } else {
+        return .Ok(.None)
+    }
+    if !is_valid_shared_dll_path(unmarked) {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    .Ok(.Some(move unmarked))
+}
+
+priv struct PendingKeyDelete {
+    parent_subpath: str
+    child: str
+    needs_repair: bool
+}
+
+priv fn preflight_reg_tree(
+    parent: u64,
+    parent_subpath: str,
+    child: str,
+    depth: u64,
+    mut visited: u64,
+    mut out: Vec<PendingKeyDelete>,
+) -> Result<(), u32> needs { MsiCHost } {
+    if depth >= MAX_TREE_DEPTH || visited >= MAX_TREE_KEYS {
+        return .Err(ERROR_OUTOFMEMORY)
+    }
+    visited += 1u64
+    let child_key = match MsiCHost.reg_open_key(parent, child, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok(()) } else { .Err(e) }
+    }
+    let repair_res = MsiCHost.reg_preflight_access(child_key, KEY_READ | KEY_ENUMERATE_SUB_KEYS | DELETE_ACCESS, true)
+    let needs_repair = match repair_res {
+        .Ok(b) => b
+        .Err(e) => {
+            MsiCHost.reg_close_key(child_key)
+            return .Err(e)
+        }
+    }
+    let subs = match MsiCHost.reg_enum_subkeys(child_key) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiCHost.reg_close_key(child_key)
+            return .Err(e)
+        }
+    }
+    let child_subpath = parent_subpath.clone()
+    child_subpath.push("\\")
+    child_subpath.push(child)
+    for sub in subs {
+        if preflight_reg_tree(child_key, child_subpath, sub, depth + 1u64, mut visited, mut out) is .Err(e) {
+            MsiCHost.reg_close_key(child_key)
+            return .Err(e)
+        }
+    }
+    MsiCHost.reg_close_key(child_key)
+    out.push(PendingKeyDelete { parent_subpath: parent_subpath.clone(), child: child.clone(), needs_repair })
+    .Ok(())
+}
+
+priv fn strip_prefix_dir_ci(text: str, prefix: str) -> Option<str> {
+    if !ascii_starts_with_ci(text, prefix) { return .None }
+    let rest = text[prefix.len()..text.len()].clone()
+    if rest.is_empty() || rest.byte(0u64) == '\\' || rest.byte(0u64) == '/' {
+        .Some(move rest)
+    } else {
+        .None
+    }
+}
+
+priv fn preflight_shared_dll_decrements(user_root: str, folders: [StrPair]) -> Result<Vec<(str, u32)>, u32> needs { MsiCHost } {
+    let comps_path = user_root.clone()
+    comps_path.push("\\Components")
+    let comps_key = match MsiCHost.reg_open_key(HKLM_KEY, comps_path, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok([]) } else { .Err(e) }
+    }
+    let subkeys = match MsiCHost.reg_enum_subkeys(comps_key) {
+        .Ok(v) => move v
+        .Err(e) => { MsiCHost.reg_close_key(comps_key); return .Err(e) }
+    }
+    let requested: Vec<str> = []
+    for comp in subkeys {
+        let comp_key = match MsiCHost.reg_open_key(comps_key, comp, KEY_READ) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { continue }
+                MsiCHost.reg_close_key(comps_key)
+                return .Err(e)
+            }
+        }
+        let vals = MsiCHost.reg_enum_string_values(comp_key)
+        MsiCHost.reg_close_key(comp_key)
+        let items = match vals {
+            .Ok(v) => move v
+            .Err(e) => { MsiCHost.reg_close_key(comps_key); return .Err(e) }
+        }
+        for item in items {
+            match unmark_shared_dll_keypath(item.value) {
+                .Ok(.Some(p)) => requested.push(move p)
+                .Ok(.None) => {}
+                .Err(e) => { MsiCHost.reg_close_key(comps_key); return .Err(e) }
+            }
+        }
+    }
+    MsiCHost.reg_close_key(comps_key)
+    if requested.is_empty() { return .Ok([]) }
+    let shared_key = match MsiCHost.reg_open_key(HKLM_KEY, SHARED_DLLS_KEY, READ_CONTROL | KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok([]) } else { .Err(e) }
+    }
+    if MsiCHost.reg_preflight_access(shared_key, KEY_QUERY_VALUE | KEY_SET_VALUE, false) is .Err(e) {
+        MsiCHost.reg_close_key(shared_key)
+        return .Err(e)
+    }
+    let decs: Map<str, u32> = Map.new()
+    for dll_path in requested {
+        let matched: Option<str> = .None
+        match MsiCHost.reg_query_dword(shared_key, dll_path) {
+            .Ok(.Some(_)) => matched = .Some(dll_path.clone())
+            .Ok(.None) => {
+                for i in 0u64..folders.len() {
+                    let p86 = folders[i].first
+                    let p64 = folders[i].second
+                    let alt: Option<str> = if strip_prefix_dir_ci(dll_path, p86) is .Some(t) {
+                        let a = p64.clone(); a.push(t); .Some(move a)
+                    } else if strip_prefix_dir_ci(dll_path, p64) is .Some(t) {
+                        let a = p86.clone(); a.push(t); .Some(move a)
+                    } else {
+                        .None
+                    }
+                    if alt is .Some(ap) {
+                        match MsiCHost.reg_query_dword(shared_key, ap) {
+                            .Ok(.Some(_)) => { matched = .Some(move ap); break }
+                            .Ok(.None) => {}
+                            .Err(e) => { MsiCHost.reg_close_key(shared_key); return .Err(e) }
+                        }
+                    }
+                }
+            }
+            .Err(e) => { MsiCHost.reg_close_key(shared_key); return .Err(e) }
+        }
+        if matched is .Some(k) {
+            let prev = decs.lookup(k) ?? 0u32
+            decs.insert(move k, prev + 1u32)
+        }
+    }
+    MsiCHost.reg_close_key(shared_key)
+    let out: Vec<(str, u32)> = []
+    for k in decs.keys_view() {
+        if decs.lookup(k) is .Some(v) { out.push((k.clone(), v)) }
+    }
+    .Ok(move out)
+}
+
+priv fn collect_branch_package_paths(user_root: str, branch: str, child_sub: Option<str>) -> Result<Vec<str>, u32> needs { MsiCHost } {
+    let bpath = user_root.clone()
+    bpath.push("\\")
+    bpath.push(branch)
+    let bkey = match MsiCHost.reg_open_key(HKLM_KEY, bpath, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok([]) } else { .Err(e) }
+    }
+    let items = match MsiCHost.reg_enum_subkeys(bkey) {
+        .Ok(v) => move v
+        .Err(e) => { MsiCHost.reg_close_key(bkey); return .Err(e) }
+    }
+    let paths: Vec<str> = []
+    for item in items {
+        let target = match child_sub {
+            .Some(sub) => { let t = item.clone(); t.push("\\"); t.push(sub); move t }
+            .None => item.clone()
+        }
+        let ikey = match MsiCHost.reg_open_key(bkey, target, KEY_READ) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { continue }
+                MsiCHost.reg_close_key(bkey)
+                return .Err(e)
+            }
+        }
+        let v1 = MsiCHost.reg_query_string(ikey, "LocalPackage")
+        let v2 = MsiCHost.reg_query_string(ikey, "ManagedLocalPackage")
+        MsiCHost.reg_close_key(ikey)
+        match v1 {
+            .Ok(.Some(p)) => if !p.is_empty() { paths.push(move p) }
+            .Ok(.None) => {}
+            .Err(e) => { MsiCHost.reg_close_key(bkey); return .Err(e) }
+        }
+        match v2 {
+            .Ok(.Some(p)) => if !p.is_empty() { paths.push(move p) }
+            .Ok(.None) => {}
+            .Err(e) => { MsiCHost.reg_close_key(bkey); return .Err(e) }
+        }
+    }
+    MsiCHost.reg_close_key(bkey)
+    .Ok(move paths)
+}
+
+priv fn collect_transform_paths(user_root: str) -> Result<Vec<str>, u32> needs { MsiCHost } {
+    let ppath = user_root.clone()
+    ppath.push("\\Products")
+    let pkey = match MsiCHost.reg_open_key(HKLM_KEY, ppath, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok([]) } else { .Err(e) }
+    }
+    let prods = match MsiCHost.reg_enum_subkeys(pkey) {
+        .Ok(v) => move v
+        .Err(e) => { MsiCHost.reg_close_key(pkey); return .Err(e) }
+    }
+    let paths: Vec<str> = []
+    for prod in prods {
+        let target = prod.clone()
+        target.push("\\Transforms")
+        let tkey = match MsiCHost.reg_open_key(pkey, target, KEY_READ) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { continue }
+                MsiCHost.reg_close_key(pkey)
+                return .Err(e)
+            }
+        }
+        let vals = MsiCHost.reg_enum_string_values(tkey)
+        MsiCHost.reg_close_key(tkey)
+        match vals {
+            .Ok(vs) => {
+                for v in vs {
+                    if !v.value.is_empty() { paths.push(v.value.clone()) }
+                }
+            }
+            .Err(e) => { MsiCHost.reg_close_key(pkey); return .Err(e) }
+        }
+    }
+    MsiCHost.reg_close_key(pkey)
+    .Ok(move paths)
+}
+
+priv fn collect_shared_package_inodes(user_data_key: u64, target_sid: str) -> Result<Set<FileInode>, u32> needs { MsiCHost } {
+    let shared: Set<FileInode> = Set.new()
+    let remaining = MAX_TREE_KEYS
+    let sids = MsiCHost.reg_enum_subkeys(user_data_key)?
+    for other_sid in sids {
+        if ascii_eq_ignore_case(other_sid, target_sid) { continue }
+        let other_root = INSTALLER_KEY.clone()
+        other_root.push("\\UserData\\")
+        other_root.push(other_sid)
+        let p_list = collect_branch_package_paths(other_root, "Patches", .None)?
+        let m_list = collect_branch_package_paths(other_root, "Products", .Some("InstallProperties"))?
+        let t_list = collect_transform_paths(other_root)?
+        let all: Vec<str> = []
+        for x in p_list { all.push(x.clone()) }
+        for x in m_list { all.push(x.clone()) }
+        for x in t_list { all.push(x.clone()) }
+        let .Some(next_rem) = checked_sub64(remaining, all.len()) else { return .Err(ERROR_OUTOFMEMORY) }
+        remaining = next_rem
+        for p in all {
+            let .Some((norm, _)) = parse_guest_file_syntax(p) else { return .Err(ERROR_INVALID_DATA) }
+            if MsiCHost.fs_resolve_existing_inode_ro(norm)? is .Some(ino) {
+                let _ = shared.insert(ino)
+            }
+        }
+    }
+    .Ok(move shared)
+}
+
+priv fn release_all_pinned(files: [PinnedFile]) needs { MsiCHost } {
+    for i in 0u64..files.len() {
+        MsiCHost.fs_release_pinned_file(files[i].token)
+    }
+}
+
+priv fn preflight_cached_phase(
+    paths: [str],
+    ext: str,
+    shared: Set<FileInode>,
+    mut seen: Set<FileInode>,
+    mut out: Vec<PinnedFile>,
+) -> Result<(), u32> needs { MsiCHost } {
+    for i in 0u64..paths.len() {
+        let raw = paths[i]
+        if raw.is_empty() { continue }
+        let .Some((norm, leaf)) = parse_guest_file_syntax(raw) else { return .Err(ERROR_ACCESS_DENIED) }
+        if leaf.len() <= ext.len() || !ascii_ends_with_ci(leaf, ext) {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+        if MsiCHost.fs_pin_file_for_delete(norm)? is .Some(pinned) {
+            if shared.contains(pinned.inode) || seen.contains(pinned.inode) {
+                MsiCHost.fs_release_pinned_file(pinned.token)
+            } else {
+                let _ = seen.insert(pinned.inode)
+                out.push(pinned)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn delete_user_data_inner(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if pv_reserved != 0u64 { return ERROR_INVALID_PARAMETER }
+    if sz_product != 0u64 {
+        if input_text_strict(sz_product, wide, MSI_MAX_STR).is_err() { return ERROR_INVALID_PARAMETER }
+        if sz_sid != 0u64 && input_text_strict(sz_sid, wide, MSI_MAX_STR).is_err() { return ERROR_INVALID_PARAMETER }
+        return ERROR_SUCCESS
+    }
+    let sid_raw = match input_text_strict(sz_sid, wide, MSI_MAX_STR) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let sid = match canonical_user_sid_str(sid_raw) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if s.offline.active { return ERROR_FUNCTION_NOT_CALLED }
+    if s.offline.configuring || s.offline.consumers != 0u64 || s.offline.active_teardowns > 0u64 || MsiCHost.install_running_or_tx_open() {
+        return ERROR_INSTALL_ALREADY_RUNNING
+    }
+    s.offline.active_teardowns += 1u64
+    let rc = run_delete_user_data_guarded(sid)
+    if s.offline.active_teardowns > 0u64 { s.offline.active_teardowns -= 1u64 }
+    rc
+}
+
+priv fn run_delete_user_data_guarded(sid: str) -> u32 needs { MsiCHost } {
+    if !MsiCHost.token_is_elevated() { return ERROR_ACCESS_DENIED }
+    let parent_path = INSTALLER_KEY.clone()
+    parent_path.push("\\UserData")
+    let parent_key = match MsiCHost.reg_open_key(HKLM_KEY, parent_path, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return if e == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { e }
+    }
+    if MsiCHost.reg_preflight_access(parent_key, KEY_READ, false) is .Err(e) {
+        MsiCHost.reg_close_key(parent_key)
+        return e
+    }
+    let keys_to_delete: Vec<PendingKeyDelete> = []
+    let visited: u64 = 0u64
+    if preflight_reg_tree(parent_key, parent_path, sid, 0u64, mut visited, mut keys_to_delete) is .Err(e) {
+        MsiCHost.reg_close_key(parent_key)
+        return e
+    }
+    if keys_to_delete.is_empty() {
+        MsiCHost.reg_close_key(parent_key)
+        return ERROR_SUCCESS
+    }
+    let user_root = parent_path.clone()
+    user_root.push("\\")
+    user_root.push(sid)
+    let folders = MsiCHost.special_folder_pairs()
+    let decs = match preflight_shared_dll_decrements(user_root, folders.view_of()) {
+        .Ok(d) => move d
+        .Err(e) => { MsiCHost.reg_close_key(parent_key); return e }
+    }
+    let shared_inodes = match collect_shared_package_inodes(parent_key, sid) {
+        .Ok(si) => move si
+        .Err(e) => { MsiCHost.reg_close_key(parent_key); return e }
+    }
+    MsiCHost.reg_close_key(parent_key)
+
+    let msp_paths = match collect_branch_package_paths(user_root, "Patches", .None) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let msi_paths = match collect_branch_package_paths(user_root, "Products", .Some("InstallProperties")) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let mst_paths = match collect_transform_paths(user_root) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let pinned: Vec<PinnedFile> = []
+    let seen: Set<FileInode> = Set.new()
+    if preflight_cached_phase(msp_paths.view_of(), ".msp", shared_inodes, mut seen, mut pinned) is .Err(e) {
+        release_all_pinned(pinned.view_of())
+        return e
+    }
+    if preflight_cached_phase(msi_paths.view_of(), ".msi", shared_inodes, mut seen, mut pinned) is .Err(e) {
+        release_all_pinned(pinned.view_of())
+        return e
+    }
+    if preflight_cached_phase(mst_paths.view_of(), ".mst", shared_inodes, mut seen, mut pinned) is .Err(e) {
+        release_all_pinned(pinned.view_of())
+        return e
+    }
+
+    // Stage 2: commit (only after all preflight checks passed).
+    let first_err: u32 = ERROR_SUCCESS
+    if !decs.is_empty() {
+        match MsiCHost.reg_open_key(HKLM_KEY, SHARED_DLLS_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE) {
+            .Ok(sk) => {
+                for (dll_path, delta) in decs {
+                    match MsiCHost.reg_query_dword(sk, dll_path) {
+                        .Ok(.Some(cur)) => {
+                            if cur > 0u32 {
+                                let next = if cur > delta { cur - delta } else { 0u32 }
+                                let wrc = MsiCHost.reg_set_dword(sk, dll_path, next)
+                                if first_err == ERROR_SUCCESS && wrc != ERROR_SUCCESS { first_err = wrc }
+                            }
+                        }
+                        .Ok(.None) => {}
+                        .Err(e) => if first_err == ERROR_SUCCESS { first_err = e }
+                    }
+                }
+                MsiCHost.reg_close_key(sk)
+            }
+            .Err(e) => {
+                if e != ERROR_FILE_NOT_FOUND && first_err == ERROR_SUCCESS { first_err = e }
+            }
+        }
+    }
+    for i in 0u64..pinned.len() {
+        let frc = MsiCHost.fs_commit_pinned_delete(pinned[i].token)
+        if first_err == ERROR_SUCCESS && frc != ERROR_SUCCESS { first_err = frc }
+        MsiCHost.fs_release_pinned_file(pinned[i].token)
+    }
+    let tree_rc: u32 = ERROR_SUCCESS
+    for entry in keys_to_delete {
+        let pk = match MsiCHost.reg_open_key(HKLM_KEY, entry.parent_subpath, KEY_READ) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { continue }
+                tree_rc = e
+                break
+            }
+        }
+        let arc: u32 = if entry.needs_repair {
+            MsiCHost.reg_ensure_access_with_repair(pk, entry.child, DELETE_ACCESS)
+        } else {
+            match MsiCHost.reg_open_key(pk, entry.child, READ_CONTROL) {
+                .Ok(ck) => {
+                    let pr = MsiCHost.reg_preflight_access(ck, DELETE_ACCESS, false)
+                    MsiCHost.reg_close_key(ck)
+                    match pr { .Ok(_) => ERROR_SUCCESS, .Err(e) => e }
+                }
+                .Err(e) => e
+            }
+        }
+        if arc != ERROR_SUCCESS {
+            MsiCHost.reg_close_key(pk)
+            if arc == ERROR_FILE_NOT_FOUND { continue }
+            tree_rc = arc
+            break
+        }
+        let drc = MsiCHost.reg_delete_key(pk, entry.child)
+        MsiCHost.reg_close_key(pk)
+        if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+            tree_rc = drc
+            break
+        }
+    }
+    if first_err == ERROR_SUCCESS && tree_rc != ERROR_SUCCESS { first_err = tree_rc }
+    if tree_rc == ERROR_SUCCESS {
+        MsiCHost.reg_purge_user_sid(sid)
+        MsiCHost.note_msi_config_change()
+    }
+    first_err
+}
+
+pub fn api_msi_delete_user_data_a(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let saved = get_last_error()
+    let rc = delete_user_data_inner(mut s, sz_sid, sz_product, pv_reserved, false)
+    set_last_error(saved)
+    rc
+}
+
+pub fn api_msi_delete_user_data_w(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let saved = get_last_error()
+    let rc = delete_user_data_inner(mut s, sz_sid, sz_product, pv_reserved, true)
+    set_last_error(saved)
+    rc
+}

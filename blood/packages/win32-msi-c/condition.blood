@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Windows Installer conditions and session-local action sequences.
+// Adapted from Wine 12.0-rc2 dlls/msi/{cond.y,action.c,install.c,custom.c}.
+// Copyright 2003 Mike McCormack and 2004-2005 Aric Stewart for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/condition.rs and msi.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+// Unlike SQL, MSI distinguishes an integer literal from the quoted string
+// containing its digits. Only symbols can be coerced against an integer.
+priv enum CondVal {
+    Integer(i32)
+    Literal(str)
+    Symbol(str)
+}
+
+priv fn cond_truth(v: CondVal) -> bool {
+    match v {
+        .Integer(n) => n != 0i32
+        .Literal(s) => !s.is_empty()
+        .Symbol(s) => !s.is_empty()
+    }
+}
+
+priv fn apply_cmp(op: str, ord: i32) -> bool {
+    if op == "=" { ord == 0i32 }
+    else if op == "<>" { ord != 0i32 }
+    else if op == "<" { ord < 0i32 }
+    else if op == ">" { ord > 0i32 }
+    else if op == "<=" { ord <= 0i32 }
+    else if op == ">=" { ord >= 0i32 }
+    else { false }
+}
+
+priv fn cmp_ints(op: str, insensitive: bool, a: i32, b: i32) -> bool {
+    if op == "><" {
+        (a & b) != 0i32
+    } else if op == "<<" {
+        !insensitive && ((a >> 16i32) & 0xFFFFi32) == b
+    } else if op == ">>" {
+        !insensitive && (a & 0xFFFFi32) == b
+    } else {
+        let ord = if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+        apply_cmp(op, ord)
+    }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fold_u16(s: str, insensitive: bool) -> Vec<u16> {
+    let units = str_to_utf16(s)
+    if !insensitive { return move units }
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        out.push(wupper(units[i]))
+    }
+    move out
+}
+
+priv fn u16_contains(hay: [u16], needle: [u16]) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn u16_starts_with(hay: [u16], needle: [u16]) -> bool {
+    if needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if hay[i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn u16_ends_with(hay: [u16], needle: [u16]) -> bool {
+    if needle.len() > hay.len() { return false }
+    let off = hay.len() - needle.len()
+    for i in 0u64..needle.len() {
+        if hay[off + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn u16_cmp(a: [u16], b: [u16]) -> i32 {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn cond_compare(lhs: CondVal, raw_op: str, rhs: CondVal) -> bool {
+    let insensitive = !raw_op.is_empty() && raw_op.byte(0u64) == '~'
+    let op = if insensitive { raw_op[1u64..raw_op.len()].clone() } else { raw_op.clone() }
+    match lhs {
+        .Integer(a) => match rhs {
+            .Integer(b) => cmp_ints(op, insensitive, a, b)
+            .Symbol(s) => match decimal_integer(s) {
+                .Some(b) => cmp_ints(op, insensitive, a, b)
+                .None => op == "<>"
+            }
+            .Literal(_) => op == "<>"
+        }
+        .Symbol(a) => match rhs {
+            .Integer(b) => match decimal_integer(a) {
+                .Some(av) => cmp_ints(op, insensitive, av, b)
+                .None => op == "<>"
+            }
+            .Literal(b) => cond_compare_strs(a, b, op, insensitive, true)
+            .Symbol(b) => cond_compare_strs(a, b, op, insensitive, true)
+        }
+        .Literal(a) => match rhs {
+            .Integer(_) => op == "<>"
+            .Symbol(b) => cond_compare_strs(a, b, op, insensitive, true)
+            .Literal(b) => cond_compare_strs(a, b, op, insensitive, false)
+        }
+    }
+}
+
+priv fn cond_compare_strs(a: str, b: str, op: str, insensitive: bool, convert: bool) -> bool {
+    let substring = op == "><" || op == "<<" || op == ">>"
+    if substring && (a.is_empty() || b.is_empty()) {
+        return !a.is_empty()
+    }
+    if (substring || convert) && all_ascii_digits(a) && all_ascii_digits(b) {
+        let av = parse_i32_ascii(a) ?? std.i32.MAX
+        let bv = parse_i32_ascii(b) ?? std.i32.MAX
+        return cmp_ints(op, insensitive, av, bv)
+    }
+    let left = fold_u16(a, insensitive)
+    let right = fold_u16(b, insensitive)
+    if op == "><" { u16_contains(left.view_of(), right.view_of()) }
+    else if op == "<<" { u16_starts_with(left.view_of(), right.view_of()) }
+    else if op == ">>" { u16_ends_with(left.view_of(), right.view_of()) }
+    else { apply_cmp(op, u16_cmp(left.view_of(), right.view_of())) }
+}
+
+priv fn is_cond_keyword(name: str) -> bool {
+    ascii_eq_ignore_case(name, "NOT")
+        || ascii_eq_ignore_case(name, "AND")
+        || ascii_eq_ignore_case(name, "OR")
+        || ascii_eq_ignore_case(name, "IMP")
+        || ascii_eq_ignore_case(name, "XOR")
+        || ascii_eq_ignore_case(name, "EQV")
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '_' || c == '#' || c == '-' || c == '.'
+}
+
+priv const COND_OPS: [str; 18] = [
+    "~<=", "~><", "~>>", "~<>", "~>=", "~<<", "~=", "~<", "~>",
+    ">=", "><", "<<", "<>", "<=", ">>", ">", "<", "=",
+]
+
+priv struct CondParser {
+    src: str
+    pos: u64
+    session_h: Option<u32>
+}
+
+priv fn cp_skip(mut p: CondParser) {
+    while p.pos < p.src.len() && p.src.byte(p.pos) == ' ' {
+        p.pos += 1u64
+    }
+}
+
+priv fn cp_rest(p: CondParser) -> str {
+    p.src[p.pos..p.src.len()].clone()
+}
+
+priv fn cp_keyword(mut p: CondParser, word: str) -> bool {
+    cp_skip(mut p)
+    let rem = p.src.len() - p.pos
+    if rem < word.len() { return false }
+    for i in 0u64..word.len() {
+        if ascii_lower_byte(p.src.byte(p.pos + i)) != ascii_lower_byte(word.byte(i)) {
+            return false
+        }
+    }
+    if rem > word.len() && is_ident_char(p.src.byte(p.pos + word.len())) {
+        return false
+    }
+    p.pos += word.len()
+    true
+}
+
+priv fn cp_ident(mut p: CondParser) -> Option<str> {
+    cp_skip(mut p)
+    if p.pos >= p.src.len() { return .None }
+    let first = p.src.byte(p.pos)
+    if !is_ascii_alpha(first) && first != '_' { return .None }
+    let end = p.pos
+    while end < p.src.len() && is_ident_char(p.src.byte(end)) {
+        end += 1u64
+    }
+    let name = p.src[p.pos..end].clone()
+    if is_cond_keyword(name) { return .None }
+    p.pos = end
+    .Some(move name)
+}
+
+priv fn cp_value(mut p: CondParser, props: Map<str, str>) -> Option<CondVal> needs { MsiCHost } {
+    cp_skip(mut p)
+    if p.pos >= p.src.len() { return .None }
+    let first = p.src.byte(p.pos)
+    if first == '"' {
+        let start = p.pos + 1u64
+        let i = start
+        while i < p.src.len() && p.src.byte(i) != '"' {
+            i += 1u64
+        }
+        if i >= p.src.len() { return .None }
+        let lit = p.src[start..i].clone()
+        p.pos = i + 1u64
+        return .Some(.Literal(move lit))
+    }
+    if first == '-' || first == '.' || is_ascii_digit(first) {
+        let end = p.pos
+        while end < p.src.len() {
+            let b = p.src.byte(end)
+            if is_ascii_digit(b) || b == '.' || b == '-' {
+                end += 1u64
+            } else {
+                break
+            }
+        }
+        let token = p.src[p.pos..end].clone()
+        p.pos = end
+        let sign: u64 = if first == '-' { 1u64 } else { 0u64 }
+        let dlen: u64 = 0u64
+        while sign + dlen < token.len() && is_ascii_digit(token.byte(sign + dlen)) {
+            dlen += 1u64
+        }
+        let num = if dlen == 0u64 {
+            0i32
+        } else {
+            let sub = token[0u64..(sign + dlen)].clone()
+            parse_i32_ascii(sub) ?? (if sign == 0u64 { std.i32.MAX } else { std.i32.MIN })
+        }
+        return .Some(.Integer(num))
+    }
+    if first == '%' || first == '$' || first == '?' || first == '&' || first == '!' {
+        p.pos += 1u64
+        let .Some(name) = cp_ident(mut p) else { return .None }
+        if first == '%' {
+            return .Some(.Symbol(MsiCHost.get_env(name) ?? ""))
+        }
+        let .Some(sh) = p.session_h else { return .None }
+        return match MsiCHost.install_condition_state(sh, first, name) {
+            .Some(v) => .Some(.Integer(v))
+            .None => .Some(.Literal(""))
+        }
+    }
+    let .Some(name) = cp_ident(mut p) else { return .None }
+    let val = if props.get_view(name) is .Some(v) { v.to_owned() } else { "" }
+    .Some(.Symbol(move val))
+}
+
+priv fn cp_factor(mut p: CondParser, props: Map<str, str>, depth: u64) -> Option<bool> needs { MsiCHost } {
+    let invert = false
+    while cp_keyword(mut p, "NOT") {
+        invert = !invert
+    }
+    cp_skip(mut p)
+    let value: bool = if p.pos < p.src.len() && p.src.byte(p.pos) == '(' {
+        if depth >= 96u64 { return .None }
+        p.pos += 1u64
+        let .Some(r) = cp_expr(mut p, props, depth + 1u64) else { return .None }
+        cp_skip(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+        p.pos += 1u64
+        r
+    } else {
+        let .Some(lhs) = cp_value(mut p, props) else { return .None }
+        cp_skip(mut p)
+        let rest = cp_rest(p)
+        let matched: Option<str> = .None
+        for i in 0u64..18u64 {
+            if rest.starts_with(COND_OPS[i]) {
+                matched = .Some(COND_OPS[i].clone())
+                break
+            }
+        }
+        match matched {
+            .Some(op) => {
+                p.pos += op.len()
+                let .Some(rhs) = cp_value(mut p, props) else { return .None }
+                cond_compare(lhs, op, rhs)
+            }
+            .None => cond_truth(lhs)
+        }
+    }
+    .Some(if invert { !value } else { value })
+}
+
+priv fn cp_term(mut p: CondParser, props: Map<str, str>, depth: u64) -> Option<bool> needs { MsiCHost } {
+    let .Some(result) = cp_factor(mut p, props, depth) else { return .None }
+    while cp_keyword(mut p, "AND") {
+        // Always parse RHS so syntax errors are caught even when LHS is false.
+        let .Some(rhs) = cp_factor(mut p, props, depth) else { return .None }
+        result = result && rhs
+    }
+    .Some(result)
+}
+
+priv fn cp_expr(mut p: CondParser, props: Map<str, str>, depth: u64) -> Option<bool> needs { MsiCHost } {
+    let .Some(result) = cp_term(mut p, props, depth) else { return .None }
+    loop {
+        if cp_keyword(mut p, "OR") {
+            let .Some(rhs) = cp_term(mut p, props, depth) else { return .None }
+            result = result || rhs
+        } else if cp_keyword(mut p, "XOR") {
+            let .Some(rhs) = cp_term(mut p, props, depth) else { return .None }
+            result = result != rhs
+        } else if cp_keyword(mut p, "EQV") {
+            let .Some(rhs) = cp_term(mut p, props, depth) else { return .None }
+            result = result == rhs
+        } else if cp_keyword(mut p, "IMP") {
+            let .Some(rhs) = cp_term(mut p, props, depth) else { return .None }
+            result = (!result) || rhs
+        } else {
+            return .Some(result)
+        }
+    }
+}
+
+/// Evaluate an MSI condition against `properties` and optional session handle.
+pub fn evaluate_condition_with(session_h: Option<u32>, properties: Map<str, str>, condition: str) -> i32 needs { MsiCHost } {
+    let p = CondParser { src: condition.clone(), pos: 0u64, session_h }
+    cp_skip(mut p)
+    if p.pos >= p.src.len() { return MSICONDITION_NONE }
+    match cp_expr(mut p, properties, 0u64) {
+        .Some(v) => {
+            cp_skip(mut p)
+            if p.pos >= p.src.len() {
+                if v { MSICONDITION_TRUE } else { MSICONDITION_FALSE }
+            } else {
+                MSICONDITION_ERROR
+            }
+        }
+        .None => MSICONDITION_ERROR
+    }
+}
+
+/// Metadata-only condition evaluation (state operands `$?&!` return `MSICONDITION_ERROR`).
+pub fn evaluate_properties(properties: Map<str, str>, condition: str) -> i32 needs { MsiCHost } {
+    evaluate_condition_with(.None, properties, condition)
+}
+
+/// Evaluate `condition` against host install session handle `h`.
+pub fn evaluate_condition_handle(h: u32, condition: str) -> i32 needs { MsiCHost } {
+    let .Some(inst) = MsiCHost.install_get(h) else { return MSICONDITION_ERROR }
+    evaluate_condition_with(.Some(h), inst.properties, condition)
+}
+
+pub fn api_msi_evaluate_condition_w(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    evaluate_condition_handle(h, read_wide_z(cond, MSI_MAX_STR))
+}
+
+pub fn api_msi_evaluate_condition_a(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    evaluate_condition_handle(h, read_ansi_z(cond, MSI_MAX_STR))
+}
+
+priv fn cell_text_at(row: [FieldVal], col: u64) -> Option<str> {
+    if col >= row.len() { return .None }
+    match row[col] {
+        .Str(s) => .Some(s.clone())
+        .Null => .Some("")
+        _ => .None
+    }
+}
+
+/// Execute supported immediate custom actions (type 19 error, 35 set directory, 51 set property).
+pub fn custom_action(mut s: MsiCState, h: u32, action: str) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let .Some(inst) = MsiCHost.install_get(h) else { return ERROR_INVALID_HANDLE }
+    let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(tbl) = hdb.db.tables.get_view("CustomAction") else { return ERROR_FUNCTION_NOT_CALLED }
+    let .Some(c_name) = tbl.col_index("Action") else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_kind) = tbl.col_index("Type") else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_src) = tbl.col_index("Source") else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_tgt) = tbl.col_index("Target") else { return ERROR_BAD_QUERY_SYNTAX }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..tbl.rows.len() {
+        if cell_text_at(tbl.rows[i].view_of(), c_name) is .Some(n) && n == action {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ri) = found_idx else { return ERROR_FUNCTION_NOT_CALLED }
+    let row = tbl.rows[ri]
+    if c_kind >= row.len() { return ERROR_FUNCTION_FAILED }
+    let .Int(raw_kind) = row[c_kind] else { return ERROR_FUNCTION_FAILED }
+    let .Some(source) = cell_text_at(row.view_of(), c_src) else { return ERROR_FUNCTION_FAILED }
+    let .Some(target) = cell_text_at(row.view_of(), c_tgt) else { return ERROR_FUNCTION_FAILED }
+    let kind = raw_kind & (-0x2001i32) // strip msidbCustomActionTypeHideTarget (0x2000)
+    if kind != 19i32 && kind != 35i32 && kind != 51i32 {
+        return ERROR_FUNCTION_NOT_CALLED
+    }
+    if (kind == 19i32) != source.is_empty() {
+        return ERROR_INVALID_PARAMETER
+    }
+    let rec = MsiRecord { fields: [.Str(move target)] }
+    let formatted = match MsiCHost.install_format_record(.Some(h), rec) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    if kind == 19i32 {
+        let (code, text) = ui_error_text(h, formatted)
+        ui_show_error(mut s, inst.ui_level, code, text)
+        return ERROR_INSTALL_FAILURE
+    }
+    if kind == 35i32 {
+        return MsiCHost.install_set_target_path(h, source, formatted)
+    }
+    if formatted.is_empty() {
+        MsiCHost.install_set_property(h, source, .None)
+    } else {
+        MsiCHost.install_set_property(h, source, .Some(move formatted))
+    }
+}
+
+priv struct SeqAction {
+    seq: i32
+    order: u64
+    name: str
+    cond: str
+}
+
+priv fn run_sequence(h: u32, table_opt: Option<str>) -> u32 needs { MsiCHost } {
+    let .Some(table_name) = table_opt else { return ERROR_INVALID_PARAMETER }
+    let .Some(inst) = MsiCHost.install_get(h) else { return ERROR_INVALID_HANDLE }
+    let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(key) = hdb.db.find_table_key(table_name) else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(tbl) = hdb.db.tables.get_view(key) else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_act) = tbl.col_index("Action") else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_cond) = tbl.col_index("Condition") else { return ERROR_BAD_QUERY_SYNTAX }
+    let .Some(c_seq) = tbl.col_index("Sequence") else { return ERROR_BAD_QUERY_SYNTAX }
+    let actions: Vec<SeqAction> = []
+    for i in 0u64..tbl.rows.len() {
+        let row = tbl.rows[i]
+        if c_seq >= row.len() { continue }
+        let .Int(seq) = row[c_seq] else { continue }
+        if seq <= 0i32 { continue }
+        let .Some(name) = cell_text_at(row.view_of(), c_act) else { return ERROR_FUNCTION_FAILED }
+        let .Some(cond) = cell_text_at(row.view_of(), c_cond) else { return ERROR_FUNCTION_FAILED }
+        if name.is_empty() { return ERROR_FUNCTION_FAILED }
+        actions.push(SeqAction { seq, order: i, name: move name, cond: move cond })
+    }
+    actions.sort_by { a, b =>
+        if a.seq < b.seq { .Less }
+        else if a.seq > b.seq { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    }
+    for act in actions {
+        let ev = evaluate_condition_handle(h, act.cond)
+        if ev == MSICONDITION_FALSE { continue }
+        if ev == MSICONDITION_ERROR { return ERROR_FUNCTION_FAILED }
+        let rc = MsiCHost.install_do_action(h, act.name)
+        if rc != ERROR_SUCCESS { return rc }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn api_msi_sequence_a(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let opt: Option<str> = if table == 0u64 { .None } else { .Some(read_ansi_z(table, MSI_MAX_STR)) }
+    run_sequence(h, opt)
+}
+
+pub fn api_msi_sequence_w(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let opt: Option<str> = if table == 0u64 { .None } else { .Some(read_wide_z(table, MSI_MAX_STR)) }
+    run_sequence(h, opt)
+}

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// English installer strings adapted from Wine 12.0-rc2 dlls/msi/msi.rc,
+// copyright 2005 Mike McCormack. Resource indexing follows dlls/msi/msi.c,
+// copyright 2002-2005 Mike McCormack for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/resources.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv fn help_text() -> str {
+    let s: str = "Windows Installer %s\n\nUsage:\nmsiexec command {required parameter} [optional parameter]\n\n"
+    s.push("Install a product:\n\t/i {package|product_code} [property]\n")
+    s.push("\t/package {package|product_code} [property]\n\t/a package [property]\n")
+    s.push("Repair an installation:\n\t/f[p|o|e|d|c|a|u|m|s|v] {package|product_code}\n")
+    s.push("Uninstall a product:\n\t/uninstall {package|product_code} [property]\n\t/x {package|product_code} [property]\n")
+    s.push("Advertise a product:\n\t/j[u|m] package [/t transform] [/g languageid]\n")
+    s.push("Apply a patch:\n\t/p patch_package [property]\n\t/p patch_package /a package [property]\n")
+    s.push("Log and user interface modifiers for the above commands:\n")
+    s.push("\t/l[*][i|w|e|a|r|u|c|m|o|p|v|][+|!] log_file\n\t/q{|n|b|r|f|n+|b+|b-}\n")
+    s.push("Register the MSI Service:\n\t/y\nUnregister the MSI Service:\n\t/z\n")
+    s.push("Display this help:\n\t/help\n\t/?\n")
+    move s
+}
+
+priv fn resource_string(id: u32) -> str {
+    // MsiLoadString resolves RT_STRING block 1, indexed by the low nibble.
+    match id & 15u32 {
+        4u32 => "The specified installation package could not be opened. Please check the file path and try again."
+        5u32 => "path %s not found"
+        9u32 => "insert disk %s"
+        10u32 => help_text()
+        11u32 => "enter which folder contains %s"
+        12u32 => "install source for feature missing"
+        13u32 => "network drive for feature missing"
+        14u32 => "feature from:"
+        15u32 => "choose which folder contains %s"
+        _ => ""
+    }
+}
+
+/// Built-in English Windows Installer error/message templates (used when the
+/// package's `Error` table does not override `id`).
+pub fn error_message(id: i32) -> Option<str> {
+    match id {
+        0i32 => .Some("{{Fatal error: }}")
+        1i32 => .Some("{{Error [1]. }}")
+        2i32 => .Some("Warning [1].")
+        4i32 => .Some("Info [1].")
+        5i32 => .Some("The installer has encountered an unexpected error installing this package. This may indicate a problem with this package. The error code is [1]. {{The arguments are: [2], [3], [4]}}")
+        7i32 => .Some("{{Disk full: }}")
+        8i32 => .Some("Action [Time]: [1]. [2]")
+        11i32 => .Some("Message type: [1], Argument: [2]{, [3]}")
+        12i32 => .Some("=== Logging started: [Date]  [Time] ===")
+        14i32 => .Some("Action start [Time]: [1].")
+        15i32 => .Some("Action ended [Time]: [1]. Return value [2].")
+        1302i32 => .Some("Please insert the disk: [2]")
+        1311i32 => .Some("Source file not found{{(cabinet)}}: [2]. Verify that the file exists and that you can access it.")
+        _ => .None
+    }
+}
+
+priv fn load_string_impl(id: u32, buffer: u64, capacity: i32, language: u16, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let lang = if language == 0u16 {
+        MsiCHost.get_user_default_lang_id()
+    } else {
+        language
+    }
+    let text = resource_string(id)
+    let unit_size: u64 = if wide { 2u64 } else { 1u64 }
+    let needed = text.len() + 1u64
+    let .Some(span) = checked_mul64(needed, unit_size) else { return 0u16 }
+    if (lang != 0x0409u16 && lang != 9u16)
+        || capacity <= text.len().to_i32()
+        || buffer == 0u64
+        || MsiCHost.guest_inaccessible(buffer, span, true)
+    {
+        return 0u16
+    }
+    let cap = capacity.cast_unsigned().to_u64()
+    if wide {
+        write_wide_z(buffer, cap, text)
+    } else {
+        write_ansi_z(buffer, cap, text)
+    }
+    lang
+}
+
+pub fn api_msi_load_string_a(_installer: u32, id: u32, buffer: u64, capacity: i32, language: u16) -> u16 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    load_string_impl(id, buffer, capacity, language, false)
+}
+
+pub fn api_msi_load_string_w(_installer: u32, id: u32, buffer: u64, capacity: i32, language: u16) -> u16 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    load_string_impl(id, buffer, capacity, language, true)
+}

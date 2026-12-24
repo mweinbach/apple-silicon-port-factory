@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Windows Installer external UI state, immediate installer error actions, and
+// `MsiProcessMessage` dispatch. Adapted from Wine 12.0-rc2
+// dlls/msi/{msi,package,custom}.c and tests/{package,format}.c, copyright
+// Mike McCormack, Aric Stewart, and CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/{ui.rs,ui/message.rs} and msi.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const MSG_ACTION_START: u32 = 8u32
+priv const MSG_ACTION_DATA: u32 = 9u32
+priv const MSG_PROGRESS: u32 = 10u32
+priv const MSG_COMMON_DATA: u32 = 11u32
+
+priv fn handler_wants(h: UiHandler, kind: u32) -> bool {
+    if h.address == 0u64 { return false }
+    let shift = kind >> 24u32
+    if shift >= 32u32 { return false }
+    (h.filter & (1u32 << shift)) != 0u32
+}
+
+priv fn register_ui_handler(mut s: MsiCState, address: u64, filter: u32, context: u64, wide: bool, record: bool) -> u64 {
+    let next = UiHandler { address, context, filter, wide }
+    let prev = if record {
+        let p = s.ui_record
+        s.ui_record = next
+        p
+    } else {
+        let p = s.ui_text
+        s.ui_text = next
+        p
+    }
+    // A and W share one active text handler. A pointer of the other encoding
+    // cannot be returned as a callable replacement.
+    if record || prev.wide == wide { prev.address } else { 0u64 }
+}
+
+pub fn api_msi_set_external_ui_a(mut s: MsiCState, handler: u64, filter: u32, context: u64) -> u64 {
+    register_ui_handler(mut s, handler, filter, context, false, false)
+}
+
+pub fn api_msi_set_external_ui_w(mut s: MsiCState, handler: u64, filter: u32, context: u64) -> u64 {
+    register_ui_handler(mut s, handler, filter, context, true, false)
+}
+
+pub fn api_msi_set_external_ui_record(mut s: MsiCState, handler: u64, filter: u32, context: u64, prev_out: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let prev = register_ui_handler(mut s, handler, filter, context, false, true)
+    if prev_out != 0u64 && !MsiCHost.guest_inaccessible(prev_out, 8u64, true) {
+        let _ = wr_u64(prev_out, prev)
+    }
+    ERROR_SUCCESS
+}
+
+/// Resolve a numeric type-19 custom-action target against the `Error` table.
+pub fn ui_error_text(install_h: u32, text: str) -> (Option<i32>, str) needs { MsiCHost } {
+    let .Some(id) = decimal_integer(text) else { return (.None, text.clone()) }
+    match MsiCHost.install_error_lookup(install_h, id) {
+        .Some(msg) => (.Some(id), move msg)
+        .None => (.Some(id), text.clone())
+    }
+}
+
+priv fn dispatch_external_ui(mut s: MsiCState, kind: u32, message: str, move record: MsiRecord) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let rec_h = s.ui_record
+    if handler_wants(rec_h, kind) {
+        if MsiCHost.record_alloc(move record) is .Some(handle) {
+            let res = MsiCHost.call_guest3(rec_h.address, rec_h.context, kind.to_u64(), handle.to_u64()) ?? 0u64
+            let _ = MsiCHost.handle_close(handle)
+            let code = low_u32(res).cast_signed()
+            if code != 0i32 { return code }
+        }
+    }
+    // Re-read text handler in case the record handler replaced or cleared it.
+    let txt_h = s.ui_text
+    if !handler_wants(txt_h, kind) { return 0i32 }
+    if txt_h.wide {
+        let bytes = win32_rt_base.utf8_to_utf16le_z(message)
+        let page = guest_vm_alloc_zero(mut s, bytes.len())
+        if page == 0u64 { return 0i32 }
+        let _ = wr_bytes(page, bytes.view_of())
+        let res = MsiCHost.call_guest3(txt_h.address, txt_h.context, kind.to_u64(), page) ?? 0u64
+        guest_vm_free(mut s, page)
+        low_u32(res).cast_signed()
+    } else {
+        let raw = std.bytes.of_str(message)
+        raw.push(0u8)
+        let page = guest_vm_alloc_zero(mut s, raw.len())
+        if page == 0u64 { return 0i32 }
+        let _ = wr_bytes(page, raw.view_of())
+        let res = MsiCHost.call_guest3(txt_h.address, txt_h.context, kind.to_u64(), page) ?? 0u64
+        guest_vm_free(mut s, page)
+        low_u32(res).cast_signed()
+    }
+}
+
+/// Present a type-19 custom-action error via external UI or `MsiMessageBoxW`.
+pub fn ui_show_error(mut s: MsiCState, level: u32, code: Option<i32>, message: str) needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let f1: FieldVal = match code {
+        .Some(c) => .Int(c)
+        .None => .Null
+    }
+    let rec = MsiRecord { fields: [.Str(message.clone()), move f1] }
+    if dispatch_external_ui(mut s, INSTALLMESSAGE_ERROR, message, move rec) != 0i32 {
+        return
+    }
+    if (level & 7u32) == INSTALLUILEVEL_NONE { return }
+    let owner = MsiCHost.ui_owner_hwnd()
+    let _ = MsiCHost.ui_message_box_w(owner, message, .None, 0u32)
+}
+
+priv fn msg_increment(mut m: SessionMessages, n: i64) {
+    let delta = if m.backwards { 0i64 - n } else { n }
+    let next = sat_add_i64(m.ticks, delta)
+    m.ticks = if next < 0i64 {
+        0i64
+    } else if next > m.total {
+        m.total
+    } else {
+        next
+    }
+}
+
+priv fn msg_progress(mut m: SessionMessages, rec: MsiRecord) {
+    let raw_amt = rec.as_int(2u64).to_i64()
+    let amount = if raw_amt < 0i64 { 0i64 } else { raw_amt }
+    match rec.as_int(1u64) {
+        0i32 => {
+            m.total = amount
+            m.backwards = rec.as_int(3u64) == 1i32
+            m.ticks = if m.backwards { amount } else { 0i64 }
+            m.per_record = 0i64
+        }
+        1i32 => {
+            m.per_record = if rec.as_int(3u64) == 1i32 { amount } else { 0i64 }
+        }
+        2i32 => msg_increment(mut m, amount)
+        3i32 => {
+            m.total = sat_add_i64(m.total, amount)
+            if m.backwards {
+                m.ticks = sat_add_i64(m.ticks, amount)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn msg_resource(install_h: u32, id: i32) -> Option<str> needs { MsiCHost } {
+    if MsiCHost.install_error_lookup(install_h, id) is .Some(s) {
+        return .Some(move s)
+    }
+    error_message(id)
+}
+
+priv struct PreparedMessage {
+    kind: u32
+    record: MsiRecord
+    text: str
+}
+
+priv fn send_message(mut s: MsiCState, msg: PreparedMessage, level: u32, install_h: u32, has_log: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let cls = msg.kind >> 24u32
+    let ext = dispatch_external_ui(mut s, msg.kind, msg.text, msg.record.clone_rec())
+    if ext != 0i32 { return ext }
+    let result: i32 = 0i32
+    if (level & 7u32) != INSTALLUILEVEL_NONE {
+        if cls == MSG_ACTION_START || cls == MSG_ACTION_DATA || cls == MSG_PROGRESS || cls == MSG_COMMON_DATA {
+            result = 1i32 // IDOK
+        } else if (cls <= 3u32 || cls == 7u32) && (level & INSTALLUILEVEL_PROGRESSONLY) == 0u32 {
+            let owner = MsiCHost.ui_owner_hwnd()
+            let style = msg.kind & 0x00FF_FFFFu32
+            if (style & 0xF0u32) == 0u32 {
+                let icon: u32 = if cls == 2u32 {
+                    0x40u32 // MB_ICONASTERISK
+                } else if cls == 3u32 {
+                    0x80u32 // MB_USERICON
+                } else {
+                    0x30u32 // MB_ICONEXCLAMATION
+                }
+                style = style | icon
+            }
+            result = MsiCHost.ui_message_box_w(owner, msg.text, .Some("Windows Installer"), style)
+        }
+    }
+    if result == 0i32 && has_log {
+        MsiCHost.install_log_message(install_h, msg.kind)
+    }
+    result
+}
+
+pub fn api_msi_process_message(mut s: MsiCState, h: u32, kind: u32, rec_h: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let cls = kind >> 24u32
+    if cls == 12u32 || cls == 13u32 {
+        return -1i32 // INITIALIZE and TERMINATE are reserved to MSI.
+    }
+    let record = match MsiCHost.record_get(rec_h) {
+        .Some(r) => move r
+        .None => return if cls == MSG_COMMON_DATA { -1i32 } else { ERROR_INVALID_HANDLE.cast_signed() }
+    }
+    if record.fields.is_empty() {
+        return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    let code = record.as_int(1u64)
+    if cls == MSG_COMMON_DATA && code != 2i32 {
+        return -1i32
+    }
+    let .Some(inst) = MsiCHost.install_get(h) else {
+        return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    let sm = match s.session_messages.remove(h) {
+        .Some(existing) => move existing
+        .None => SessionMessages.new()
+    }
+    let ignore_result = false
+    let debug_msg: Option<PreparedMessage> = .None
+    let template: Option<str> = .None
+
+    if (cls <= 4u32 || cls == 7u32) && code != MSI_NULL_INTEGER {
+        let explicit = !record.is_null(0u64)
+        let text: Option<str> = if explicit {
+            .Some(record.as_string(0u64))
+        } else if code >= 32i32 {
+            msg_resource(h, code)
+        } else {
+            .None
+        }
+        if text.is_none() && code >= 2000i32 {
+            if code == 2726i32 {
+                let diag = record.clone_rec()
+                diag.fields[0u64] = .Str("DEBUG: Error [1]:  Action not found: [2]")
+                let diag_txt = match MsiCHost.install_format_record(.Some(h), diag.clone_rec()) {
+                    .Ok(t) => move t
+                    .Err(e) => {
+                        s.session_messages.insert(h, move sm)
+                        return e.cast_signed()
+                    }
+                }
+                debug_msg = .Some(PreparedMessage { kind: INSTALLMESSAGE_INFO, record: move diag, text: move diag_txt })
+            }
+            ignore_result = true
+            template = msg_resource(h, 5i32)
+        } else {
+            ignore_result = text.is_none()
+            let prefix = msg_resource(h, cls.cast_signed()) ?? ""
+            if text is .Some(v) { prefix.push(v) }
+            template = .Some(move prefix)
+        }
+    } else if cls == MSG_ACTION_START {
+        if record.fields.len() > 3u64 {
+            if record.fields[3u64] is .Str(tmpl) {
+                sm.action_name = .Some(record.as_string(1u64))
+                sm.action_template = tmpl.clone()
+            } else {
+                sm.action_name = .None
+                sm.action_template = ""
+            }
+        } else {
+            sm.action_name = .None
+            sm.action_template = ""
+        }
+        sm.per_record = 0i64
+        template = msg_resource(h, 8i32)
+    } else if cls == MSG_ACTION_DATA {
+        msg_increment(mut sm, sm.per_record)
+        if sm.action_name is .Some(aname) {
+            let built: str = "{{"
+            built.push(aname)
+            built.push(": }}")
+            built.push(sm.action_template)
+            template = .Some(move built)
+        }
+    } else if cls == MSG_PROGRESS {
+        msg_progress(mut sm, record)
+    } else if cls == MSG_COMMON_DATA {
+        sm.cancel_enabled = record.as_int(2u64) == 1i32
+        template = msg_resource(h, 11i32)
+    }
+    s.session_messages.insert(h, move sm)
+
+    if template is .Some(tmpl) {
+        record.fields[0u64] = if tmpl.is_empty() { .Null } else { .Str(move tmpl) }
+    }
+    let formatted = match MsiCHost.install_format_record(.Some(h), record.clone_rec()) {
+        .Ok(t) => move t
+        .Err(e) => return e.cast_signed()
+    }
+    // Write generated format field 0 back to caller's record.
+    if MsiCHost.record_get(rec_h) is .Some(orig) {
+        if !orig.fields.is_empty() {
+            orig.fields[0u64] = field_clone(record.fields[0u64])
+            let _ = MsiCHost.record_set(rec_h, move orig)
+        }
+    }
+    if debug_msg is .Some(dbg_m) {
+        let _ = send_message(mut s, dbg_m, inst.ui_level, h, inst.has_log)
+    }
+    let main_msg = PreparedMessage { kind, record: move record, text: move formatted }
+    let res = send_message(mut s, main_msg, inst.ui_level, h, inst.has_log)
+    if ignore_result { 0i32 } else { res }
+}

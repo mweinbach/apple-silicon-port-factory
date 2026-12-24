@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Read-only Windows Installer advertised shortcut and descriptor support.
+// Adapted from Wine 12.0-rc2 dlls/msi/registry.c, dlls/msi/msi.c and
+// dlls/shell32/shelllink.c. Copyright 2002-2005 Mike McCormack for CodeWeavers,
+// 2005 Aric Stewart for CodeWeavers, 1997 Marcus Meissner, 1998 Juergen
+// Schmied. Derived from crates/win32-rt/src/misc/msi/descriptor.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+pub const DESC_GUID_CHARS: u64 = 20u64
+pub const DESC_MAX_FEATURE: u64 = 38u64
+priv const DESC_MAX_LEN: u64 = 20u64 * 2u64 + 38u64 + 1u64
+priv const DESC_ALPHABET: str = "!$%&'()*+,-.0123456789=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_\x60abcdefghijklmnopqrstuvwxyz{}~"
+
+priv const CLSID_SHELL_LINK: [u8; 16] = [
+    0x01u8, 0x14u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+priv fn b85_digit(ch: u8) -> Option<u32> {
+    for i in 0u64..85u64 {
+        if DESC_ALPHABET.byte(i) == ch {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Decode a 20-char MSI base-85 GUID prefix starting at `offset` in `text`.
+/// Four little-endian DWORDs, least-significant base-85 digit first (wrapping u32).
+pub fn decode_guid_b85_at(text: [u16], offset: u64) -> Option<str> {
+    let .Some(end) = checked_add64(offset, DESC_GUID_CHARS) else { return .None }
+    if end > text.len() { return .None }
+    let bytes: [u8; 16] = [0u8; 16]
+    for grp in 0u64..4u64 {
+        let base = offset + (grp * 5u64)
+        let value: u32 = 0u32
+        let k: u64 = 5u64
+        while k > 0u64 {
+            k -= 1u64
+            let unit = text[base + k]
+            if unit > 255u16 { return .None }
+            let .Some(digit) = b85_digit(unit.to_u8()) else { return .None }
+            value = std.u32.wrapping_add(std.u32.wrapping_mul(value, 85u32), digit)
+        }
+        let d = grp * 4u64
+        bytes[d] = (value & 0xFFu32).to_u8()
+        bytes[d + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+        bytes[d + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+        bytes[d + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+    }
+    .Some(format_guid_braced(bytes))
+}
+
+pub fn decode_guid_b85(text: [u16]) -> Option<str> {
+    decode_guid_b85_at(text, 0u64)
+}
+
+/// Encode a braced GUID string into 20 MSI base-85 ASCII characters.
+pub fn encode_guid_b85(code: str) -> Option<str> {
+    if !is_valid_guid_braced(code) { return .None }
+    let .Some(bytes) = parse_guid_le(code[1u64..37u64].clone()) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(DESC_GUID_CHARS)
+    for grp in 0u64..4u64 {
+        let d = grp * 4u64
+        let n = bytes[d].to_u32()
+            | (bytes[d + 1u64].to_u32() << 8u32)
+            | (bytes[d + 2u64].to_u32() << 16u32)
+            | (bytes[d + 3u64].to_u32() << 24u32)
+        for _ in 0u64..5u64 {
+            out.push_byte(DESC_ALPHABET.byte((n % 85u32).to_u64()))
+            n /= 85u32
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+pub struct ParsedDescriptor {
+    pub product: str
+    pub feature: Vec<u16>
+    pub component: str
+    pub used: u32
+}
+
+pub fn parse_descriptor(input: [u16], need_feature: bool) -> Result<ParsedDescriptor, u32> needs { MsiCHost } {
+    let .Some(product) = decode_guid_b85_at(input, 0u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let split_opt: Option<u64> = .None
+    let tail_len = input.len() - DESC_GUID_CHARS
+    for i in 0u64..tail_len {
+        let c = input[DESC_GUID_CHARS + i]
+        if c == 62u16 || c == 60u16 {
+            if i <= DESC_MAX_FEATURE {
+                split_opt = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(split) = split_opt else { return .Err(ERROR_INVALID_PARAMETER) }
+    let used = DESC_GUID_CHARS + split + 1u64
+    let component: str = if input[DESC_GUID_CHARS + split] == 62u16 {
+        let .Some(code) = decode_guid_b85_at(input, used) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        used += DESC_GUID_CHARS
+        move code
+    } else {
+        ""
+    }
+    let feature: Vec<u16> = if split == 0u64 && need_feature {
+        let feat_str = match MsiCHost.reg_first_feature(product) {
+            .Ok(f) => move f
+            .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let units = str_to_utf16(feat_str)
+        if units.len() > DESC_MAX_FEATURE { return .Err(ERROR_INVALID_PARAMETER) }
+        move units
+    } else {
+        let units: Vec<u16> = Vec.with_capacity(split)
+        for i in 0u64..split {
+            units.push(input[DESC_GUID_CHARS + i])
+        }
+        move units
+    }
+    .Ok(ParsedDescriptor { product: move product, feature: move feature, component: move component, used: used.to_u32() })
+}
+
+/// Decomposed advertised shortcut/descriptor target for sibling slices.
+@derive(Eq, Show)
+pub struct AdvertisedTarget {
+    pub product: str
+    pub feature: str
+    pub component: str
+    pub used: u32
+}
+
+pub fn advertised_target(input: [u16]) -> Result<AdvertisedTarget, u32> needs { MsiCHost } {
+    let target = parse_descriptor(input, true)?
+    let .Some(feature) = utf16_units_to_utf8_strict(target.feature.view_of()) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(AdvertisedTarget {
+        product: move target.product
+        feature: move feature
+        component: move target.component
+        used: target.used
+    })
+}
+
+priv fn write_descriptor_w(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    write_wide_z(product, 39u64, d.product)
+    write_wide_z(component, 39u64, d.component)
+    if feature != 0u64 {
+        let .Some(span) = checked_mul64(d.feature.len() + 1u64, 2u64) else { return ERROR_INVALID_PARAMETER }
+        if !MsiCHost.guest_inaccessible(feature, span, true) {
+            for i in 0u64..d.feature.len() {
+                let _ = wr_u16(feature + (i * 2u64), d.feature[i])
+            }
+            let _ = wr_u16(feature + (d.feature.len() * 2u64), 0u16)
+        }
+    }
+    if used != 0u64 && !MsiCHost.guest_inaccessible(used, 4u64, true) {
+        let _ = wr_u32(used, d.used)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn write_descriptor_a(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let name = utf16_units_to_utf8_lossy(d.feature.view_of())
+    if feature != 0u64 && name.len() > DESC_MAX_FEATURE {
+        return ERROR_MORE_DATA
+    }
+    write_ansi_z(product, 39u64, d.product)
+    write_ansi_z(feature, 39u64, name)
+    write_ansi_z(component, 39u64, d.component)
+    if used != 0u64 && !MsiCHost.guest_inaccessible(used, 4u64, true) {
+        let _ = wr_u32(used, d.used)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn api_msi_decompose_descriptor_w(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let text = read_wide_units_z(input, DESC_MAX_LEN)
+    match parse_descriptor(text.view_of(), feature != 0u64) {
+        .Ok(d) => write_descriptor_w(d, product, feature, component, used)
+        .Err(e) => e
+    }
+}
+
+pub fn api_msi_decompose_descriptor_a(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let s = read_ansi_z(input, (2u64 * DESC_GUID_CHARS) + (DESC_MAX_FEATURE * 3u64) + 1u64)
+    let all = str_to_utf16(s)
+    let take_n = min_u64(all.len(), DESC_MAX_LEN)
+    let text: Vec<u16> = Vec.with_capacity(take_n)
+    for i in 0u64..take_n { text.push(all[i]) }
+    match parse_descriptor(text.view_of(), feature != 0u64) {
+        .Ok(d) => write_descriptor_a(d, product, feature, component, used)
+        .Err(e) => e
+    }
+}
+
+/// Walk a Windows Shell Link (`.lnk`) binary stream and extract its DarwinDataBlock
+/// (`0xA0000006`) descriptor without allocating based on untrusted sizes.
+pub fn parse_shortcut_descriptor(data: [u8]) -> Option<Vec<u16>> {
+    if data.len() < 76u64 { return .None }
+    let .Some(hdr_size) = rd_u32_le(data, 0u64) else { return .None }
+    if hdr_size != 76u32 { return .None }
+    for i in 0u64..16u64 {
+        if data[4u64 + i] != CLSID_SHELL_LINK[i] { return .None }
+    }
+    let .Some(flags) = rd_u32_le(data, 20u64) else { return .None }
+    if (flags & 0x1000u32) == 0u32 { return .None }
+    let pos: u64 = 76u64
+    if (flags & 1u32) != 0u32 {
+        let .Some(sz) = rd_u16_le(data, pos) else { return .None }
+        let .Some(next) = checked_add64(pos + 2u64, sz.to_u64()) else { return .None }
+        if next > data.len() { return .None }
+        pos = next
+    }
+    if (flags & 2u32) != 0u32 {
+        let .Some(sz) = rd_u32_le(data, pos) else { return .None }
+        if sz < 0x1Cu32 { return .None }
+        let .Some(next) = checked_add64(pos, sz.to_u64()) else { return .None }
+        if next > data.len() { return .None }
+        pos = next
+    }
+    let unit_size: u64 = if (flags & 0x80u32) != 0u32 { 2u64 } else { 1u64 }
+    let str_bits: [u32; 5] = [4u32, 8u32, 16u32, 32u32, 64u32]
+    for i in 0u64..5u64 {
+        if (flags & str_bits[i]) != 0u32 {
+            let .Some(cnt) = rd_u16_le(data, pos) else { return .None }
+            let .Some(skip_len) = checked_mul64(cnt.to_u64(), unit_size) else { return .None }
+            let .Some(next) = checked_add64(pos + 2u64, skip_len) else { return .None }
+            if next > data.len() { return .None }
+            pos = next
+        }
+    }
+    while pos < data.len() {
+        let .Some(sz) = rd_u32_le(data, pos) else { return .None }
+        if sz < 8u32 { return .None }
+        let .Some(sig) = rd_u32_le(data, pos + 4u64) else { return .None }
+        if sig != 0xA000_0006u32 {
+            let .Some(next) = checked_add64(pos, sz.to_u64()) else { return .None }
+            if next > data.len() { return .None }
+            pos = next
+            continue
+        }
+        if sz != 788u32 { return .None }
+        let .Some(block_end) = checked_add64(pos, 788u64) else { return .None }
+        if block_end > data.len() { return .None }
+        let ansi_off = pos + 8u64
+        let wide_off = pos + 268u64
+        let units: Vec<u16> = []
+        for i in 0u64..260u64 {
+            let .Some(u) = rd_u16_le(data, wide_off + (i * 2u64)) else { return .None }
+            if u == 0u16 {
+                if units.is_empty() {
+                    let ansi_bytes: Vec<u8> = []
+                    let found_nul = for j in 0u64..260u64 {
+                        let b = data[ansi_off + j]
+                        if b == 0u8 { break true }
+                        ansi_bytes.push(b)
+                    } else { false }
+                    if !found_nul { return .None }
+                    let .Ok(s) = (try std.text.from_utf8_slice(ansi_bytes.view_of())) else { return .None }
+                    return .Some(str_to_utf16(s))
+                }
+                return .Some(move units)
+            }
+            units.push(u)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn read_shortcut(path: str, need_feature: bool) -> Result<ParsedDescriptor, u32> needs { MsiCHost } {
+    if path.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+    let data = match MsiCHost.fs_read_shortcut(path, 16u64 * 1024u64 * 1024u64) {
+        .Ok(b) => move b
+        .Err(_) => return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let .Some(text) = parse_shortcut_descriptor(data.view_of()) else {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    parse_descriptor(text.view_of(), need_feature)
+}
+
+pub fn api_msi_get_shortcut_target_w(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    match read_shortcut(read_wide_z(path, MSI_MAX_STR), feature != 0u64) {
+        .Ok(d) => write_descriptor_w(d, product, feature, component, 0u64)
+        .Err(e) => e
+    }
+}
+
+pub fn api_msi_get_shortcut_target_a(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    match read_shortcut(read_ansi_z(path, MSI_MAX_STR), feature != 0u64) {
+        .Ok(d) => write_descriptor_a(d, product, feature, component, 0u64)
+        .Err(e) => e
+    }
+}

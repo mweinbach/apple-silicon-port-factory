@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Windows Installer MSIPatchApplicability.xsd version 1.0.0.0 strict local
+// XML parser and serializer (no DTD, no entity expansion, max depth 3).
+// Derived from crates/win32-rt/src/misc/msi/interchange/sequencing/xml.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const PATCH_XML_NS: str = "http://www.microsoft.com/msi/patch_applicability.xsd"
+priv const PATCH_XML_SECURE_NS: str = "https://www.microsoft.com/msi/patch_applicability.xsd"
+
+priv fn relation_flag(s: str) -> Option<i32> {
+    if s == "LessThan" { .Some(VAL_LESS) }
+    else if s == "LessThanOrEqual" { .Some(VAL_LESS_EQUAL) }
+    else if s == "Equal" { .Some(VAL_EQUAL) }
+    else if s == "GreaterThanOrEqual" { .Some(VAL_GREATER_EQUAL) }
+    else if s == "GreaterThan" { .Some(VAL_GREATER) }
+    else if s == "None" { .Some(0i32) }
+    else { .None }
+}
+
+priv fn relation_label(mask: i32) -> str {
+    if (mask & VAL_LESS) != 0i32 { "LessThan" }
+    else if (mask & VAL_LESS_EQUAL) != 0i32 { "LessThanOrEqual" }
+    else if (mask & VAL_EQUAL) != 0i32 { "Equal" }
+    else if (mask & VAL_GREATER_EQUAL) != 0i32 { "GreaterThanOrEqual" }
+    else if (mask & VAL_GREATER) != 0i32 { "GreaterThan" }
+    else { "None" }
+}
+
+priv fn level_flag(s: str) -> Option<i32> {
+    if s == "Major" { .Some(VAL_MAJOR) }
+    else if s == "MajorMinor" { .Some(VAL_MINOR) }
+    else if s == "MajorMinorUpdate" { .Some(VAL_UPDATE) }
+    else if s == "None" { .Some(0i32) }
+    else { .None }
+}
+
+priv fn level_label(mask: i32) -> str {
+    if (mask & VAL_MAJOR) != 0i32 { "Major" }
+    else if (mask & VAL_MINOR) != 0i32 { "MajorMinor" }
+    else if (mask & VAL_UPDATE) != 0i32 { "MajorMinorUpdate" }
+    else { "None" }
+}
+
+priv struct XmlNode {
+    name: str
+    text: str
+    attrs: Map<str, str>
+    children: Vec<u64>
+    raw_qname: str
+    ns_scope: Map<str, str>
+    default_ns: str
+}
+
+priv fn xml_node_new(name: str, raw_qname: str, default_ns: str, move ns_scope: Map<str, str>) -> XmlNode {
+    XmlNode {
+        name: name.clone()
+        text: ""
+        attrs: Map.new()
+        children: []
+        raw_qname: raw_qname.clone()
+        ns_scope: move ns_scope
+        default_ns: default_ns.clone()
+    }
+}
+
+priv fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    move out
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_xml_name_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == ':'
+}
+
+priv fn split_qname(q: str) -> Option<(str, str)> {
+    match split_once_byte(q, ':') {
+        .Some((p, l)) => {
+            if p.is_empty() || l.is_empty() || l.contains(":") { .None } else { .Some((move p, move l)) }
+        }
+        .None => if q.is_empty() { .None } else { .Some(("", q.clone())) }
+    }
+}
+
+priv fn parse_xml_arena(input: str) -> Option<(Vec<XmlNode>, u64)> {
+    if input.len() > MSI_MAX_XML || input.contains("&") || input.contains("\x00") {
+        return .None
+    }
+    let nodes: Vec<XmlNode> = [xml_node_new("", "", "", Map.new())]
+    let stack: Vec<u64> = [0u64]
+    let expected_ns: Option<str> = .None
+    let tag_count: u64 = 0u64
+    let xmlns_count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = input.len()
+    let seen_decl = false
+    while pos < n {
+        let lt = pos
+        while lt < n && input.byte(lt) != '<' { lt += 1u64 }
+        if lt > pos {
+            let txt = input[pos..lt].clone()
+            let top = stack[stack.len() - 1u64]
+            nodes[top].text.push(txt)
+        }
+        if lt >= n { break }
+        tag_count += 1u64
+        if tag_count > 65536u64 { return .None }
+        let rem = n - lt
+        // Comment <!-- ... -->
+        if rem >= 4u64 && input[lt..(lt + 4u64)] == "<!--" {
+            let close_opt: Option<u64> = .None
+            let i = lt + 4u64
+            while i + 2u64 < n {
+                if input[i..(i + 3u64)] == "-->" { close_opt = .Some(i); break }
+                i += 1u64
+            }
+            let .Some(ci) = close_opt else { return .None }
+            pos = ci + 3u64
+            continue
+        }
+        // CDATA <![CDATA[ ... ]]>
+        if rem >= 9u64 && input[lt..(lt + 9u64)] == "<![CDATA[" {
+            let close_opt: Option<u64> = .None
+            let i = lt + 9u64
+            while i + 2u64 < n {
+                if input[i..(i + 3u64)] == "]]>" { close_opt = .Some(i); break }
+                i += 1u64
+            }
+            let .Some(ci) = close_opt else { return .None }
+            let top = stack[stack.len() - 1u64]
+            nodes[top].text.push(input[(lt + 9u64)..ci])
+            pos = ci + 3u64
+            continue
+        }
+        // XML declaration <?xml ... ?>
+        if rem >= 6u64 && input[lt..(lt + 6u64)] == "<?xml " {
+            if seen_decl || stack.len() != 1u64 { return .None }
+            seen_decl = true
+            let close_opt: Option<u64> = .None
+            let i = lt + 6u64
+            while i + 1u64 < n {
+                if input[i..(i + 2u64)] == "?>" { close_opt = .Some(i); break }
+                i += 1u64
+            }
+            let .Some(ci) = close_opt else { return .None }
+            pos = ci + 2u64
+            continue
+        }
+        // Reject any other PI / DOCTYPE / declaration.
+        if rem >= 2u64 && (input.byte(lt + 1u64) == '!' || input.byte(lt + 1u64) == '?') {
+            return .None
+        }
+        // Find '>' bounding the tag (accounting for quoted attributes).
+        let gt: Option<u64> = .None
+        let quote: u8 = 0u8
+        let scan = lt + 1u64
+        while scan < n && (scan - lt) <= 1025u64 {
+            let b = input.byte(scan)
+            if quote != 0u8 {
+                if b == quote { quote = 0u8 }
+            } else if b == '"' || b == '\'' {
+                quote = b
+            } else if b == '>' {
+                gt = .Some(scan); break
+            }
+            scan += 1u64
+        }
+        let .Some(gt_pos) = gt else { return .None }
+        if (gt_pos - lt - 1u64) > 1024u64 { return .None }
+        let inner = input[(lt + 1u64)..gt_pos].clone()
+        if inner.is_empty() { return .None }
+        pos = gt_pos + 1u64
+        if inner.byte(0u64) == '/' {
+            let close_name = inner[1u64..inner.len()].trim()
+            if stack.len() <= 1u64 { return .None }
+            let .Some(top_id) = stack.try_pop() else { return .None }
+            if nodes[top_id].raw_qname != close_name { return .None }
+            let parent_id = stack[stack.len() - 1u64]
+            nodes[parent_id].children.push(top_id)
+            continue
+        }
+        if stack.len() > 3u64 { return .None }
+        let trimmed = inner.trim()
+        let self_closing = !trimmed.is_empty() && trimmed.byte(trimmed.len() - 1u64) == '/'
+        let body = if self_closing { trimmed[0u64..(trimmed.len() - 1u64)].trim() } else { move trimmed }
+        let bi: u64 = 0u64
+        while bi < body.len() && is_xml_name_byte(body.byte(bi)) { bi += 1u64 }
+        let raw_qname = body[0u64..bi].clone()
+        let .Some((prefix, local)) = split_qname(raw_qname) else { return .None }
+        let parent_id = stack[stack.len() - 1u64]
+        let default_ns = nodes[parent_id].default_ns.clone()
+        let ns_scope = clone_str_map(nodes[parent_id].ns_scope)
+        let attrs: Map<str, str> = Map.new()
+        let seen_xmlns: Set<str> = Set.new()
+        while bi < body.len() {
+            if !is_xml_ws(body.byte(bi)) { return .None }
+            while bi < body.len() && is_xml_ws(body.byte(bi)) { bi += 1u64 }
+            if bi >= body.len() { break }
+            let ns_start = bi
+            while bi < body.len() && is_xml_name_byte(body.byte(bi)) { bi += 1u64 }
+            let aq = body[ns_start..bi].clone()
+            let .Some((ap, al)) = split_qname(aq) else { return .None }
+            while bi < body.len() && is_xml_ws(body.byte(bi)) { bi += 1u64 }
+            if bi >= body.len() || body.byte(bi) != '=' { return .None }
+            bi += 1u64
+            while bi < body.len() && is_xml_ws(body.byte(bi)) { bi += 1u64 }
+            if bi >= body.len() { return .None }
+            let qch = body.byte(bi)
+            if qch != '"' && qch != '\'' { return .None }
+            bi += 1u64
+            let vs = bi
+            while bi < body.len() && body.byte(bi) != qch { bi += 1u64 }
+            if bi >= body.len() { return .None }
+            let aval = body[vs..bi].clone()
+            bi += 1u64
+            if aq == "xmlns" {
+                xmlns_count += 1u64
+                if xmlns_count > 16u64 || seen_xmlns.contains("") { return .None }
+                let _ = seen_xmlns.insert("")
+                default_ns = move aval
+            } else if ap == "xmlns" {
+                xmlns_count += 1u64
+                if xmlns_count > 16u64 || seen_xmlns.contains(al) { return .None }
+                let _ = seen_xmlns.insert(al.clone())
+                ns_scope.insert(move al, move aval)
+            } else {
+                if !ap.is_empty() || attrs.contains(al) { return .None }
+                attrs.insert(move al, move aval)
+            }
+        }
+        let resolved_ns: str = if prefix.is_empty() {
+            default_ns.clone()
+        } else {
+            let .Some(u) = ns_scope.get_view(prefix) else { return .None }
+            if u.is_empty() { return .None }
+            u.to_owned()
+        }
+        if resolved_ns != "" && resolved_ns != PATCH_XML_NS && resolved_ns != PATCH_XML_SECURE_NS {
+            return .None
+        }
+        match expected_ns {
+            .None => expected_ns = .Some(resolved_ns.clone())
+            .Some(exp) => if exp != resolved_ns { return .None }
+        }
+        let node = xml_node_new(local, raw_qname, default_ns, move ns_scope)
+        node.attrs = move attrs
+        let new_id = nodes.len()
+        nodes.push(move node)
+        if self_closing {
+            nodes[parent_id].children.push(new_id)
+        } else {
+            stack.push(new_id)
+        }
+    }
+    if stack.len() != 1u64 { return .None }
+    if !nodes[0u64].text.trim().is_empty() || nodes[0u64].children.len() != 1u64 { return .None }
+    let root_id = nodes[0u64].children[0u64]
+    .Some((move nodes, root_id))
+}
+
+priv fn node_attr(node: XmlNode, name: str, default: str) -> str {
+    if node.attrs.get_view(name) is .Some(v) { v.to_owned() } else { default.clone() }
+}
+
+priv fn node_bool(node: XmlNode, name: str) -> Option<bool> {
+    let v = node_attr(node, name, "false")
+    if v == "true" || v == "1" { .Some(true) }
+    else if v == "false" || v == "0" { .Some(false) }
+    else { .None }
+}
+
+priv fn node_simple(node: XmlNode) -> Option<str> {
+    if node.attrs.len() == 0u64 && node.children.is_empty() {
+        .Some(node.text.trim())
+    } else {
+        .None
+    }
+}
+
+priv fn node_allowed_attrs(node: XmlNode, allowed: [str]) -> bool {
+    for k in node.attrs.keys_view() {
+        let ok = for i in 0u64..allowed.len() {
+            if allowed[i] == k { break true }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn node_ordered_fields(nodes: [XmlNode], id: u64, order: [str]) -> Option<Map<str, u64>> {
+    if !nodes[id].text.trim().is_empty() { return .None }
+    let next: u64 = 0u64
+    let fields: Map<str, u64> = Map.new()
+    for ci in 0u64..nodes[id].children.len() {
+        let cid = nodes[id].children[ci]
+        let cname = nodes[cid].name
+        let found: Option<u64> = .None
+        for oi in next..order.len() {
+            if order[oi] == cname { found = .Some(oi); break }
+        }
+        let .Some(pos) = found else { return .None }
+        next = pos + 1u64
+        if !nodes[cid].children.is_empty() { return .None }
+        fields.insert(cname.clone(), cid)
+    }
+    .Some(move fields)
+}
+
+priv fn parse_xml_target(nodes: [XmlNode], id: u64) -> Option<PatchTarget> {
+    let allowed_root: [str; 1] = ["MinMsiVersion"]
+    if !node_allowed_attrs(nodes[id], allowed_root) { return .None }
+    let order: [str; 8] = [
+        "TargetProductCode", "UpdatedProductCode", "TargetVersion", "UpdatedVersion",
+        "TargetLanguage", "UpdatedLanguages", "UpgradeCode", "UpdatedUpgradeCode",
+    ]
+    let .Some(fields) = node_ordered_fields(nodes, id, order) else { return .None }
+    let .Some(p_id) = fields.lookup("TargetProductCode") else { return .None }
+    let .Some(v_id) = fields.lookup("TargetVersion") else { return .None }
+    let .Some(l_id) = fields.lookup("TargetLanguage") else { return .None }
+    let .Some(u_id) = fields.lookup("UpgradeCode") else { return .None }
+    let allowed_val: [str; 1] = ["Validate"]
+    let validation: i32 = 0i32
+    if !node_allowed_attrs(nodes[p_id], allowed_val) { return .None }
+    let .Some(vp) = node_bool(nodes[p_id], "Validate") else { return .None }
+    if vp { validation = validation | VAL_PRODUCT }
+    if !node_allowed_attrs(nodes[l_id], allowed_val) { return .None }
+    let .Some(vl) = node_bool(nodes[l_id], "Validate") else { return .None }
+    if vl { validation = validation | VAL_LANGUAGE }
+    if !node_allowed_attrs(nodes[u_id], allowed_val) { return .None }
+    let .Some(vu) = node_bool(nodes[u_id], "Validate") else { return .None }
+    if vu { validation = validation | VAL_UPGRADE }
+    let allowed_ver: [str; 3] = ["Validate", "ComparisonType", "ComparisonFilter"]
+    if !node_allowed_attrs(nodes[v_id], allowed_ver) { return .None }
+    let .Some(rel) = relation_flag(node_attr(nodes[v_id], "ComparisonType", "None")) else { return .None }
+    let .Some(lvl) = level_flag(node_attr(nodes[v_id], "ComparisonFilter", "None")) else { return .None }
+    let .Some(vv) = node_bool(nodes[v_id], "Validate") else { return .None }
+    if vv {
+        validation = validation | (if rel == 0i32 && lvl == 0i32 { VAL_EQUAL | VAL_UPDATE } else { rel | lvl })
+    }
+    let updated_langs: Vec<u16> = []
+    if fields.lookup("UpdatedLanguages") is .Some(ul_id) {
+        let .Some(txt) = node_simple(nodes[ul_id]) else { return .None }
+        let parts = split_ascii_ws(txt)
+        for i in 0u64..parts.len() {
+            let .Some(lv) = parse_u16_ascii(parts[i]) else { return .None }
+            updated_langs.push(lv)
+        }
+    }
+    let .Some(code) = normalized_guid_code(nodes[p_id].text.trim()) else { return .None }
+    let .Some(version) = patch_version_parse(nodes[v_id].text.trim()) else { return .None }
+    let .Some(language) = parse_u16_ascii(nodes[l_id].text.trim()) else { return .None }
+    let .Some(upgrade) = normalized_guid_code(nodes[u_id].text.trim()) else { return .None }
+    let updated_code: Option<str> = match fields.lookup("UpdatedProductCode") {
+        .None => .None
+        .Some(cid) => {
+            let .Some(s) = node_simple(nodes[cid]) else { return .None }
+            let .Some(g) = normalized_guid_code(s) else { return .None }
+            .Some(move g)
+        }
+    }
+    let updated_version: Option<PatchVersion> = match fields.lookup("UpdatedVersion") {
+        .None => .None
+        .Some(cid) => {
+            let .Some(s) = node_simple(nodes[cid]) else { return .None }
+            let .Some(pv) = patch_version_parse(s) else { return .None }
+            .Some(move pv)
+        }
+    }
+    let updated_upgrade: Option<str> = match fields.lookup("UpdatedUpgradeCode") {
+        .None => .None
+        .Some(cid) => {
+            let .Some(s) = node_simple(nodes[cid]) else { return .None }
+            let .Some(g) = normalized_guid_code(s) else { return .None }
+            .Some(move g)
+        }
+    }
+    let .Some(engine) = parse_u32_ascii(node_attr(nodes[id], "MinMsiVersion", "0")) else { return .None }
+    .Some(PatchTarget {
+        code: move code
+        version: move version
+        language
+        upgrade: move upgrade
+        updated_code: move updated_code
+        updated_version: move updated_version
+        updated_languages: move updated_langs
+        updated_upgrade: move updated_upgrade
+        validation
+        engine
+    })
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && is_xml_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_xml_ws(s.byte(i)) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    move out
+}
+
+priv fn parse_xml_family(nodes: [XmlNode], id: u64) -> Option<PatchFamily> {
+    if nodes[id].attrs.len() != 0u64 { return .None }
+    let order: [str; 4] = ["PatchFamily", "ProductCode", "Sequence", "Attributes"]
+    let .Some(fields) = node_ordered_fields(nodes, id, order) else { return .None }
+    let product: Option<str> = match fields.lookup("ProductCode") {
+        .None => .None
+        .Some(cid) => {
+            let .Some(s) = node_simple(nodes[cid]) else { return .None }
+            .Some(move s)
+        }
+    }
+    let attrs: u32 = match fields.lookup("Attributes") {
+        .None => 0u32
+        .Some(cid) => {
+            let .Some(s) = node_simple(nodes[cid]) else { return .None }
+            let .Some(v) = parse_u32_ascii(s) else { return .None }
+            v
+        }
+    }
+    let .Some(f_id) = fields.lookup("PatchFamily") else { return .None }
+    let .Some(s_id) = fields.lookup("Sequence") else { return .None }
+    let .Some(fname) = node_simple(nodes[f_id]) else { return .None }
+    let .Some(seq) = node_simple(nodes[s_id]) else { return .None }
+    patch_family_new(fname, product, seq, attrs)
+}
+
+/// Parse an `MSIPatchApplicability.xsd` 1.0.0.0 UTF-8 XML document.
+pub fn patch_xml_parse(input: str) -> Result<PatchDesc, u32> {
+    let cleaned = strip_utf8_bom(input)
+    let .Some((nodes, root_id)) = parse_xml_arena(cleaned) else { return .Err(ERROR_INVALID_PATCH_XML) }
+    let root = nodes[root_id]
+    let allowed: [str; 4] = ["SchemaVersion", "PatchGUID", "MinMsiVersion", "TargetsRTM"]
+    if root.name != "MsiPatch" || !root.text.trim().is_empty() || !node_allowed_attrs(root, allowed) || node_attr(root, "SchemaVersion", "1.0.0.0") != "1.0.0.0" {
+        return .Err(ERROR_INVALID_PATCH_XML)
+    }
+    let .Some(raw_guid) = root.attrs.get_view("PatchGUID") else { return .Err(ERROR_INVALID_PATCH_XML) }
+    let .Some(id) = normalized_guid_code(raw_guid.to_owned()) else { return .Err(ERROR_INVALID_PATCH_XML) }
+    let .Some(engine) = parse_u32_ascii(node_attr(root, "MinMsiVersion", "0")) else { return .Err(ERROR_INVALID_PATCH_XML) }
+    let .Some(targets_rtm) = node_bool(root, "TargetsRTM") else { return .Err(ERROR_INVALID_PATCH_XML) }
+    let patch = PatchDesc { id: move id, engine, targets_rtm, products: [], targets: [], obsolete: [], families: [] }
+    let section: u32 = 0u32
+    for ci in 0u64..root.children.len() {
+        let cid = root.children[ci]
+        let cn = nodes[cid].name
+        if cn == "TargetProduct" && section == 0u32 {
+            let .Some(t) = parse_xml_target(nodes.view_of(), cid) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            patch.targets.push(move t)
+        } else if cn == "TargetProductCode" && section <= 1u32 {
+            section = 1u32
+            let .Some(s) = node_simple(nodes[cid]) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            let .Some(g) = normalized_guid_code(s) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            patch.products.push(move g)
+        } else if cn == "ObsoletedPatch" && section <= 2u32 {
+            section = 2u32
+            let .Some(s) = node_simple(nodes[cid]) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            let .Some(g) = normalized_guid_code(s) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            patch.obsolete.push(move g)
+        } else if cn == "SequenceData" {
+            section = 3u32
+            let .Some(f) = parse_xml_family(nodes.view_of(), cid) else { return .Err(ERROR_INVALID_PATCH_XML) }
+            patch.families.push(move f)
+        } else {
+            return .Err(ERROR_INVALID_PATCH_XML)
+        }
+    }
+    match patch_desc_checked(move patch) {
+        .Some(p) => .Ok(move p)
+        .None => .Err(ERROR_INVALID_PATCH_XML)
+    }
+}
+
+/// Decode UTF-8 / UTF-16LE / UTF-16BE (with optional BOM) XML file bytes.
+pub fn decode_xml_bytes(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+        if (bytes.len() % 2u64) != 0u64 { return .None }
+        let rest = clone_u8_vec(bytes).slice(2u64, bytes.len())
+        return (try win32_rt_base.utf16le_to_utf8(rest.view_of())).ok()
+    }
+    if bytes.len() >= 2u64 && bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8 {
+        if (bytes.len() % 2u64) != 0u64 { return .None }
+        let swapped: Vec<u8> = Vec.with_capacity(bytes.len() - 2u64)
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            swapped.push(bytes[i + 1u64])
+            swapped.push(bytes[i])
+            i += 2u64
+        }
+        return (try win32_rt_base.utf16le_to_utf8(swapped.view_of())).ok()
+    }
+    (try std.text.from_utf8_slice(bytes)).ok()
+}
+
+priv fn bool_str(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// Serialize a validated `PatchDesc` to `MSIPatchApplicability.xsd` 1.0.0.0 XML.
+pub fn patch_xml_render(patch: PatchDesc) -> str {
+    let out: str = "<MsiPatch xmlns=\""
+    out.push(PATCH_XML_NS)
+    out.push("\" SchemaVersion=\"1.0.0.0\" PatchGUID=\"")
+    out.push(patch.id)
+    out.push("\" MinMsiVersion=\"")
+    out.push(u32_to_str(patch.engine))
+    out.push("\" TargetsRTM=\"")
+    out.push(bool_str(patch.targets_rtm))
+    out.push("\">")
+    for i in 0u64..patch.targets.len() {
+        let t = patch.targets[i]
+        let v = t.validation
+        out.push("<TargetProduct MinMsiVersion=\"")
+        out.push(u32_to_str(t.engine))
+        out.push("\"><TargetProductCode Validate=\"")
+        out.push(bool_str((v & VAL_PRODUCT) != 0i32))
+        out.push("\">")
+        out.push(t.code)
+        out.push("</TargetProductCode>")
+        if t.updated_code is .Some(uc) {
+            out.push("<UpdatedProductCode>"); out.push(uc); out.push("</UpdatedProductCode>")
+        }
+        out.push("<TargetVersion Validate=\"")
+        out.push(bool_str((v & (VAL_VERSION | VAL_RELATIONS)) != 0i32))
+        out.push("\" ComparisonType=\"")
+        out.push(relation_label(v))
+        out.push("\" ComparisonFilter=\"")
+        out.push(level_label(v))
+        out.push("\">")
+        out.push(t.version.text)
+        out.push("</TargetVersion>")
+        if t.updated_version is .Some(uv) {
+            out.push("<UpdatedVersion>"); out.push(uv.text); out.push("</UpdatedVersion>")
+        }
+        out.push("<TargetLanguage Validate=\"")
+        out.push(bool_str((v & VAL_LANGUAGE) != 0i32))
+        out.push("\">")
+        out.push(u32_to_str(t.language.to_u32()))
+        out.push("</TargetLanguage>")
+        if !t.updated_languages.is_empty() {
+            out.push("<UpdatedLanguages>")
+            for li in 0u64..t.updated_languages.len() {
+                if li > 0u64 { out.push(" ") }
+                out.push(u32_to_str(t.updated_languages[li].to_u32()))
+            }
+            out.push("</UpdatedLanguages>")
+        }
+        out.push("<UpgradeCode Validate=\"")
+        out.push(bool_str((v & VAL_UPGRADE) != 0i32))
+        out.push("\">")
+        out.push(t.upgrade)
+        out.push("</UpgradeCode>")
+        if t.updated_upgrade is .Some(uu) {
+            out.push("<UpdatedUpgradeCode>"); out.push(uu); out.push("</UpdatedUpgradeCode>")
+        }
+        out.push("</TargetProduct>")
+    }
+    for i in 0u64..patch.products.len() {
+        out.push("<TargetProductCode>"); out.push(patch.products[i]); out.push("</TargetProductCode>")
+    }
+    for i in 0u64..patch.obsolete.len() {
+        out.push("<ObsoletedPatch>"); out.push(patch.obsolete[i]); out.push("</ObsoletedPatch>")
+    }
+    for i in 0u64..patch.families.len() {
+        let row = patch.families[i]
+        out.push("<SequenceData><PatchFamily>"); out.push(row.name); out.push("</PatchFamily>")
+        if row.product is .Some(p) {
+            out.push("<ProductCode>"); out.push(p); out.push("</ProductCode>")
+        }
+        out.push("<Sequence>"); out.push(row.sequence.text)
+        out.push("</Sequence><Attributes>")
+        out.push(if row.supersede { "1" } else { "0" })
+        out.push("</Attributes></SequenceData>")
+    }
+    out.push("</MsiPatch>")
+    move out
+}

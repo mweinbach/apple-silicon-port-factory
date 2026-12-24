@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// MSI views and row identity adapted from Wine 12.0-rc2
+// dlls/msi/{msiquery,table,select}.c, copyright Mike McCormack and
+// CodeWeavers. Derived from crates/win32-rt/src/misc/msi/view.rs and msi.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+// ---------------------------------------------------------------------------
+// Per-database SQL row-identity & hold state (`SqlState`)
+// ---------------------------------------------------------------------------
+
+pub fn sql_state_reset(mut sql: SqlState, name: str) {
+    sql.serial = std.u64.wrapping_add(sql.serial, 1u64)
+    sql.tables.insert(name.clone(), TableSqlState.new(sql.serial))
+}
+
+/// Replace an entire table without promoting temporary rows or losing holds.
+pub fn sql_state_replace(mut sql: SqlState, table: MsiTable) {
+    sql.serial = std.u64.wrapping_add(sql.serial, 1u64)
+    let ts = match sql.tables.remove(table.name) {
+        .Some(v) => move v
+        .None => TableSqlState.new(0u64)
+    }
+    ts.born = sql.serial
+    let has_temp = for k in ts.inserted.keys_view() {
+        if ts.inserted.get_view(k) is .Some(info) && info.temporary {
+            break true
+        }
+    } else { false }
+    let next_ins: Map<str, InsertedRow> = Map.new()
+    if has_temp {
+        for ri in 0u64..table.rows.len() {
+            let sig = encode_field_key(view_row_key(table, table.rows[ri].view_of()).view_of())
+            if ts.inserted.get_view(sig) is .Some(info) && info.temporary {
+                next_ins.insert(move sig, InsertedRow { serial: sql.serial, temporary: true })
+            }
+        }
+    }
+    ts.inserted = move next_ins
+    sql.tables.insert(table.name.clone(), move ts)
+}
+
+pub fn sql_state_insert(mut sql: SqlState, name: str, key_sig: str, temporary: bool) {
+    sql.serial = std.u64.wrapping_add(sql.serial, 1u64)
+    let ts = match sql.tables.remove(name) {
+        .Some(v) => move v
+        .None => TableSqlState.new(0u64)
+    }
+    ts.inserted.insert(key_sig.clone(), InsertedRow { serial: sql.serial, temporary })
+    sql.tables.insert(name.clone(), move ts)
+}
+
+pub fn sql_state_forget(mut sql: SqlState, name: str, key_sig: str) {
+    if sql.tables.remove(name) is .Some(ts) {
+        let _ = ts.inserted.remove(key_sig)
+        sql.tables.insert(name.clone(), move ts)
+    }
+}
+
+pub fn sql_state_row(sql: SqlState, name: str, key_sig: str) -> InsertedRow {
+    let .Some(ts) = sql.tables.get_view(name) else {
+        return InsertedRow { serial: 0u64, temporary: false }
+    }
+    match ts.inserted.get_view(key_sig) {
+        .Some(info) => InsertedRow { serial: info.serial, temporary: info.temporary }
+        .None => InsertedRow { serial: ts.born, temporary: false }
+    }
+}
+
+/// Strip transient columns and rows before encoding a table or diffing databases.
+pub fn sql_state_persistent(sql: SqlState, table: MsiTable) -> MsiTable {
+    let count = persistent_width(table)
+    let has_temp = false
+    if sql.tables.get_view(table.name) is .Some(ts) {
+        for k in ts.inserted.keys_view() {
+            if ts.inserted.get_view(k) is .Some(info) && info.temporary {
+                has_temp = true; break
+            }
+        }
+    }
+    if count == table.columns.len() && !has_temp {
+        return table.clone_table()
+    }
+    let cols: Vec<MsiColumn> = Vec.with_capacity(count)
+    for i in 0u64..count { cols.push(table.columns[i].clone_col()) }
+    let rows: Vec<Vec<FieldVal>> = []
+    for ri in 0u64..table.rows.len() {
+        let r = table.rows[ri]
+        if has_temp {
+            let sig = encode_field_key(view_row_key(table, r.view_of()).view_of())
+            if sql_state_row(sql, table.name, sig).temporary { continue }
+        }
+        let nr: Vec<FieldVal> = Vec.with_capacity(count)
+        let n = min_u64(count, r.len())
+        for ci in 0u64..n { nr.push(field_clone(r[ci])) }
+        rows.push(move nr)
+    }
+    MsiTable { name: table.name.clone(), columns: move cols, rows: move rows, persistent: table.persistent }
+}
+
+pub fn take_sql_state(mut s: MsiCState, db_id: u64) -> SqlState {
+    match s.sql_states.remove(db_id) {
+        .Some(st) => move st
+        .None => SqlState.new()
+    }
+}
+
+pub fn put_sql_state(mut s: MsiCState, db_id: u64, move st: SqlState) {
+    s.sql_states.insert(db_id, move st)
+}
+
+// ---------------------------------------------------------------------------
+// Key/row lookup, catalog synthesis, and projection helpers
+// ---------------------------------------------------------------------------
+
+pub fn view_row_key(table: MsiTable, row: [FieldVal]) -> Vec<FieldVal> {
+    let out: Vec<FieldVal> = []
+    let n = min_u64(table.columns.len(), row.len())
+    for i in 0u64..n {
+        if table.columns[i].is_key {
+            out.push(field_clone(row[i]))
+        }
+    }
+    move out
+}
+
+pub fn view_match_key(table: MsiTable, row: [FieldVal], target: [FieldVal]) -> bool {
+    let ti: u64 = 0u64
+    let n = min_u64(table.columns.len(), row.len())
+    for i in 0u64..n {
+        if !table.columns[i].is_key { continue }
+        if ti >= target.len() || row[i] != target[ti] { return false }
+        ti += 1u64
+    }
+    ti == target.len()
+}
+
+pub fn view_find_row(table: MsiTable, target: [FieldVal]) -> Option<u64> {
+    for i in 0u64..table.rows.len() {
+        if view_match_key(table, table.rows[i].view_of(), target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Database-handle property edit sharing SQL row identity.
+pub fn view_set_property(mut table: MsiTable, mut sql: SqlState, name: str, value: Option<str>) -> Result<(), u32> {
+    let ok_cols = table.columns.len() >= 2u64
+        && (table.col_index("Property") is .Some(0u64))
+        && (table.col_index("Value") is .Some(1u64))
+        && table.columns[0u64].is_key
+    if !ok_cols { return .Err(ERROR_INVALID_TABLE) }
+    for i in 1u64..table.columns.len() {
+        if table.columns[i].is_key { return .Err(ERROR_INVALID_TABLE) }
+    }
+    for i in 0u64..2u64 {
+        let ct = table.columns[i].col_type
+        if ct.is_empty() { return .Err(ERROR_INVALID_TABLE) }
+        let b = ascii_lower_byte(ct.byte(0u64))
+        if b != 's' && b != 'l' { return .Err(ERROR_INVALID_TABLE) }
+    }
+    let id: Vec<FieldVal> = [.Str(name.clone())]
+    let sig = encode_field_key(id.view_of())
+    let index = view_find_row(table, id.view_of())
+    match value {
+        .Some(text) => {
+            let row: Vec<FieldVal> = match index {
+                .Some(i) => row_clone(table.rows[i].view_of())
+                .None => {
+                    let r: Vec<FieldVal> = []
+                    for _ in 0u64..table.columns.len() { r.push(.Null) }
+                    move r
+                }
+            }
+            if row.len() != table.columns.len() { return .Err(ERROR_INVALID_DATA) }
+            row[0u64] = .Str(name.clone())
+            row[1u64] = .Str(text.clone())
+            normalize_row(table, mut row)?
+            match index {
+                .Some(i) => table.rows[i] = move row
+                .None => {
+                    sql_state_insert(mut sql, table.name, sig, false)
+                    table.rows.push(move row)
+                }
+            }
+        }
+        .None => {
+            if index is .Some(i) {
+                sql_state_forget(mut sql, table.name, sig)
+                let kept: Vec<Vec<FieldVal>> = []
+                for ri in 0u64..table.rows.len() {
+                    if ri != i { kept.push(row_clone(table.rows[ri].view_of())) }
+                }
+                table.rows = move kept
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn view_is_catalog(name: str) -> bool {
+    ascii_eq_ignore_case(name, "_Tables") || ascii_eq_ignore_case(name, "_Columns")
+}
+
+pub fn view_is_storage_catalog(name: str) -> bool {
+    ascii_eq_ignore_case(name, "_Streams") || ascii_eq_ignore_case(name, "_Storages")
+}
+
+pub fn view_virtual_table(name: str) -> bool {
+    view_is_catalog(name) || view_is_storage_catalog(name)
+}
+
+pub fn view_reserved(name: str) -> bool {
+    view_is_catalog(name)
+        || ascii_eq_ignore_case(name, "_Streams")
+        || ascii_eq_ignore_case(name, "_Storages")
+        || ascii_eq_ignore_case(name, "_StringData")
+        || ascii_eq_ignore_case(name, "_StringPool")
+        || ascii_eq_ignore_case(name, "_TransformView")
+}
+
+/// Resolve a live or synthesized virtual table from `db`.
+pub fn view_table(db: MsiDatabase, name: str) -> Result<MsiTable, u32> {
+    if view_is_storage_catalog(name) {
+        return .Ok(storage_schema(name))
+    }
+    if view_is_catalog(name) {
+        let .Some((tables, columns)) = compound_catalogs(db) else {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        return if ascii_eq_ignore_case(name, "_Tables") { .Ok(move tables) } else { .Ok(move columns) }
+    }
+    let .Some(key) = db.find_table_key(name) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    match db.tables.get_view(key) {
+        .Some(t) => .Ok(t.clone_table())
+        .None => .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+}
+
+pub fn view_source(db: MsiDatabase, snapshots: Map<str, MsiTable>, name: str) -> Result<MsiTable, u32> {
+    if snapshots.get_view(name) is .Some(copy) {
+        .Ok(copy.clone_table())
+    } else {
+        view_table(db, name)
+    }
+}
+
+pub fn row_id_new(sql: SqlState, table: MsiTable, index: u64) -> RowId {
+    let k = view_row_key(table, table.rows[index].view_of())
+    let sig = encode_field_key(k.view_of())
+    let serial = sql_state_row(sql, table.name, sig).serial
+    RowId { key: move k, key_sig: move sig, serial, index }
+}
+
+pub fn row_id_locate(id: RowId, sql: SqlState, table: MsiTable) -> Option<u64> {
+    if sql_state_row(sql, table.name, id.key_sig).serial != id.serial {
+        return .None
+    }
+    if id.index < table.rows.len() && view_match_key(table, table.rows[id.index].view_of(), id.key.view_of()) {
+        return .Some(id.index)
+    }
+    view_find_row(table, id.key.view_of())
+}
+
+pub fn view_charge_field(mut budget: u64, v: FieldVal) -> Result<(), u32> {
+    let bytes: u64 = match v {
+        .Str(s) => s.len()
+        .Stream { data, .. } => data.len()
+        _ => 0u64
+    }
+    let .Some(cost) = checked_add64(bytes, 32u64) else { return .Err(ERROR_OUTOFMEMORY) }
+    charge_budget(mut budget, cost)
+}
+
+pub fn view_project(
+    db: MsiDatabase,
+    sql: SqlState,
+    snapshots: Map<str, MsiTable>,
+    tables: [str],
+    ids: [RowId],
+    columns: [ColRef],
+    mut record: MsiRecord,
+) -> Result<(), u32> {
+    let budget = MSI_MEM_BUDGET
+    let n = min_u64(tables.len(), ids.len())
+    for src in 0u64..n {
+        let tbl = view_source(db, snapshots, tables[src])?
+        let .Some(index) = row_id_locate(ids[src], sql, tbl) else {
+            return .Err(ERROR_NO_MORE_ITEMS)
+        }
+        for slot in 0u64..columns.len() {
+            if columns[slot].table != src { continue }
+            let ci = columns[slot].col
+            if ci >= tbl.rows[index].len() { return .Err(ERROR_FUNCTION_FAILED) }
+            let val = tbl.rows[index][ci]
+            view_charge_field(mut budget, val)?
+            if slot + 1u64 >= record.fields.len() { return .Err(ERROR_INVALID_DATA) }
+            record.fields[slot + 1u64] = field_clone(val)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// View lifecycle hooks (used by exports & sibling MSI slices)
+// ---------------------------------------------------------------------------
+
+priv fn set_query_error(db: MsiDatabase, sql_text: str, query_opt: Option<SqlQuery>) needs { MsiCHost } {
+    let path_val: FieldVal = match db.win_path {
+        .Some(p) => .Str(p.clone())
+        .None => .Null
+    }
+    let unknown: Option<str> = .None
+    if query_opt is .Some(q) {
+        match q.command {
+            .Select { tables, .. } => {
+                for i in 0u64..tables.len() {
+                    if !view_virtual_table(tables[i]) && db.find_table_key(tables[i]).is_none() {
+                        unknown = .Some(tables[i].clone()); break
+                    }
+                }
+            }
+            .Drop(n) => if !view_virtual_table(n) && db.find_table_key(n).is_none() { unknown = .Some(n.clone()) }
+            .Alter { table, .. } => if !view_virtual_table(table) && db.find_table_key(table).is_none() { unknown = .Some(table.clone()) }
+            .Insert { table, .. } => if !view_virtual_table(table) && db.find_table_key(table).is_none() { unknown = .Some(table.clone()) }
+            .Update { table, .. } => if !view_virtual_table(table) && db.find_table_key(table).is_none() { unknown = .Some(table.clone()) }
+            .Delete { table, .. } => if !view_virtual_table(table) && db.find_table_key(table).is_none() { unknown = .Some(table.clone()) }
+            _ => {}
+        }
+    }
+    let code: i32 = if unknown.is_some() { 2228i32 } else { 2237i32 }
+    let fields: Vec<FieldVal> = [.Null, .Int(code), move path_val]
+    if unknown is .Some(u) { fields.push(.Str(move u)) }
+    fields.push(.Str(sql_text.clone()))
+    MsiCHost.set_error_record(.Some(MsiRecord { fields: move fields }))
+}
+
+priv fn reset_view_runtime(mut v: MsiView) {
+    v.executed = false
+    v.results = []
+    v.cursor = 0u64
+    v.snapshots = Map.new()
+    v.issues = []
+    v.issue_index = 0u64
+}
+
+priv fn clear_view_origins(mut s: MsiCState, view_h: u32) {
+    let drop_keys: Vec<u32> = []
+    for k in s.origins.keys_view() {
+        if s.origins.get_view(k) is .Some(o) && o.view == view_h {
+            drop_keys.push(k)
+        }
+    }
+    for k in drop_keys {
+        let _ = s.origins.remove(k)
+    }
+}
+
+/// Open a new SQL view and store it under caller-allocated `view_handle`.
+pub fn view_open(mut s: MsiCState, db_handle: u32, view_handle: u32, sql_text: str) -> Result<(), u32> needs { MsiCHost } {
+    let .Some(hdb) = MsiCHost.db_get(db_handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    let query = match parse_sql(sql_text) {
+        .Ok(q) => move q
+        .Err(e) => {
+            set_query_error(hdb.db, sql_text, .None)
+            return .Err(e)
+        }
+    }
+    let (result_cols, columns) = match exec_schema(hdb.db, query.command) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_query_error(hdb.db, sql_text, .Some(query))
+            return .Err(e)
+        }
+    }
+    s.views.insert(view_handle, MsiView {
+        db_handle
+        db_id: hdb.id
+        query: move query
+        executed: false
+        result_cols: move result_cols
+        columns: move columns
+        results: []
+        cursor: 0u64
+        snapshots: Map.new()
+        issues: []
+        issue_index: 0u64
+    })
+    .Ok(())
+}
+
+/// Close an open view's active cursor and invalidate fetched-row origins.
+pub fn view_close(mut s: MsiCState, view_h: u32) -> u32 {
+    let .Some(v) = s.views.remove(view_h) else { return ERROR_INVALID_HANDLE }
+    reset_view_runtime(mut v)
+    s.views.insert(view_h, move v)
+    clear_view_origins(mut s, view_h)
+    ERROR_SUCCESS
+}
+
+/// Execute `view_h` with optional parameter record `params_h` (`0` = none).
+pub fn view_execute(mut s: MsiCState, view_h: u32, params_h: u32) -> u32 needs { MsiCHost } {
+    let args: Vec<FieldVal> = if params_h == 0u32 {
+        []
+    } else {
+        let .Some(rec) = MsiCHost.record_get(params_h) else { return ERROR_INVALID_HANDLE }
+        move rec.fields
+    }
+    let param_count = if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 }
+    let .Some(v) = s.views.remove(view_h) else { return ERROR_INVALID_HANDLE }
+    clear_view_origins(mut s, view_h)
+    reset_view_runtime(mut v)
+    if param_count < v.query.parameters {
+        s.views.insert(view_h, move v)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(hdb) = MsiCHost.db_get(v.db_handle) else {
+        s.views.insert(view_h, move v)
+        return ERROR_INVALID_HANDLE
+    }
+    let (schema, columns) = match exec_schema(hdb.db, v.query.command) {
+        .Ok(pair) => move pair
+        .Err(e) => { s.views.insert(view_h, move v); return e }
+    }
+    let sql = take_sql_state(mut s, hdb.id)
+    let rc: u32 = ERROR_SUCCESS
+    let dirty = false
+    let is_select = v.query.command is .Select { .. }
+    if is_select {
+        let .Select { tables, filter, order, distinct, .. } = v.query.command else {
+            put_sql_state(mut s, hdb.id, move sql)
+            s.views.insert(view_h, move v)
+            return ERROR_BAD_QUERY_SYNTAX
+        }
+        let snaps: Map<str, MsiTable> = Map.new()
+        let snap_ok = for i in 0u64..tables.len() {
+            let tn = tables[i]
+            if view_virtual_table(tn) {
+                let copy_res = if view_is_catalog(tn) {
+                    view_table(hdb.db, tn)
+                } else {
+                    storage_table(hdb.db, tn)
+                }
+                match copy_res {
+                    .Ok(copy) => snaps.insert(tn.clone(), move copy)
+                    .Err(e) => { rc = e; break false }
+                }
+            }
+        } else { true }
+        if snap_ok {
+            match select_run(hdb.db, sql, snaps, tables.view_of(), columns.view_of(), filter, order.view_of(), distinct, args.view_of()) {
+                .Ok(rows) => {
+                    v.results = move rows
+                    v.snapshots = move snaps
+                }
+                .Err(e) => rc = e
+            }
+        }
+    } else {
+        match exec_change(mut hdb.db, mut sql, v.query.command, args.view_of()) {
+            .Ok(()) => dirty = true
+            .Err(e) => rc = e
+        }
+    }
+    put_sql_state(mut s, hdb.id, move sql)
+    if rc == ERROR_SUCCESS && dirty {
+        rc = MsiCHost.db_commit(v.db_handle, move hdb.db)
+    }
+    if rc == ERROR_SUCCESS {
+        v.result_cols = move schema
+        v.columns = move columns
+        v.executed = true
+    }
+    s.views.insert(view_h, move v)
+    rc
+}
+
+/// Fetch the next row from an executed `SELECT` view into a host-allocated record.
+pub fn view_fetch(mut s: MsiCState, view_h: u32) -> Result<u32, u32> needs { MsiCHost } {
+    let .Some(v) = s.views.remove(view_h) else { return .Err(ERROR_INVALID_HANDLE) }
+    if !v.executed {
+        s.views.insert(view_h, move v)
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let tables: Vec<str> = match v.query.command {
+        .Select { tables: ts, .. } => clone_str_vec(ts.view_of())
+        _ => {
+            s.views.insert(view_h, move v)
+            return .Err(ERROR_NO_MORE_ITEMS)
+        }
+    }
+    let .Some(hdb) = MsiCHost.db_get(v.db_handle) else {
+        s.views.insert(view_h, move v)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let sql = take_sql_state(mut s, hdb.id)
+    let fetched: Result<(MsiRecord, Vec<RowId>), u32> = .Err(ERROR_NO_MORE_ITEMS)
+    while v.cursor < v.results.len() {
+        let ids = row_ids_clone(v.results[v.cursor].view_of())
+        v.cursor += 1u64
+        let rec = MsiRecord.new(v.columns.len().to_u32())
+        rec.fields[0u64] = .Int(1i32)
+        match view_project(hdb.db, sql, v.snapshots, tables.view_of(), ids.view_of(), v.columns.view_of(), mut rec) {
+            .Ok(()) => { fetched = .Ok((move rec, move ids)); break }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { continue }
+                fetched = .Err(e); break
+            }
+        }
+    }
+    if fetched is .Err(e) && e == ERROR_NO_MORE_ITEMS {
+        v.cursor = 0u64
+    }
+    put_sql_state(mut s, hdb.id, move sql)
+    s.views.insert(view_h, move v)
+    let (rec, rows) = fetched?
+    let .Some(rec_h) = MsiCHost.record_alloc(move rec) else { return .Err(ERROR_OUTOFMEMORY) }
+    s.origins.insert(rec_h, RowOrigin { view: view_h, rows: move rows })
+    .Ok(rec_h)
+}
+
+/// Return the next validation issue for automation `View.GetError` (cycles after `"00"`).
+pub fn view_automation_error(mut s: MsiCState, view_h: u32) -> Option<str> {
+    let .Some(v) = s.views.remove(view_h) else { return .None }
+    let status: i32 = 0i32
+    let col: str = ""
+    if v.issue_index < v.issues.len() {
+        status = v.issues[v.issue_index].code
+        col = v.issues[v.issue_index].column.clone()
+        v.issue_index += 1u64
+    } else {
+        v.issue_index = 0u64
+    }
+    s.views.insert(view_h, move v)
+    let out: str = ""
+    if status >= 0i32 {
+        push_zero_pad(mut out, status.cast_unsigned().to_u64(), 2u64)
+    } else {
+        out.push(i32_to_str(status))
+    }
+    out.push(col)
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 APIs (`MsiViewModify`, `MsiViewGetError{A,W}`)
+// ---------------------------------------------------------------------------
+
+pub fn api_msi_view_modify(mut s: MsiCState, view_h: u32, mode: i32, rec_h: u32) -> u32 needs { MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Some(rec) = MsiCHost.record_get(rec_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(v) = s.views.remove(view_h) else { return ERROR_INVALID_HANDLE }
+    v.issues = []
+    v.issue_index = 0u64
+    let origin: Option<Vec<RowId>> = if s.origins.get_view(rec_h) is .Some(o) && o.view == view_h {
+        .Some(row_ids_clone(o.rows.view_of()))
+    } else {
+        .None
+    }
+    let .Some(hdb) = MsiCHost.db_get(v.db_handle) else {
+        s.views.insert(view_h, move v)
+        return ERROR_INVALID_HANDLE
+    }
+    let sql = take_sql_state(mut s, hdb.id)
+    let res = modify_apply(mut v, mut hdb.db, mut sql, mode, mut rec, origin)
+    put_sql_state(mut s, hdb.id, move sql)
+    let db_h = v.db_handle
+    s.views.insert(view_h, move v)
+    match res {
+        .Err(e) => e
+        .Ok(outcome) => {
+            if outcome.db_dirty {
+                let crc = MsiCHost.db_commit(db_h, move hdb.db)
+                if crc != ERROR_SUCCESS { return crc }
+            }
+            if outcome.next_origin is .Some(rows) {
+                s.origins.insert(rec_h, RowOrigin { view: view_h, rows: move rows })
+            } else if mode == MSIMODIFY_DELETE {
+                let _ = s.origins.remove(rec_h)
+            }
+            if mode == MSIMODIFY_SEEK || mode == MSIMODIFY_REFRESH {
+                let _ = MsiCHost.record_set(rec_h, move rec)
+            }
+            ERROR_SUCCESS
+        }
+    }
+}
+
+priv fn view_get_error_impl(mut s: MsiCState, view_h: u32, buf: u64, pcch: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if buf == 0u64 || pcch == 0u64 { return MSIDBERROR_INVALIDARG }
+    let .Some(v) = s.views.remove(view_h) else { return MSIDBERROR_INVALIDARG }
+    let has_issue = v.issue_index < v.issues.len()
+    let col = if has_issue { v.issues[v.issue_index].column.clone() } else { "" }
+    let code = if has_issue { v.issues[v.issue_index].code } else { 0i32 }
+    let rc = if wide {
+        write_msi_string_w(col, buf, pcch)
+    } else {
+        write_msi_string_a(col, buf, pcch)
+    }
+    let ret: i32 = if rc == ERROR_MORE_DATA {
+        MSIDBERROR_MOREDATA
+    } else if rc == ERROR_SUCCESS {
+        if has_issue { v.issue_index += 1u64; code } else { 0i32 }
+    } else {
+        MSIDBERROR_INVALIDARG
+    }
+    s.views.insert(view_h, move v)
+    ret
+}
+
+pub fn api_msi_view_get_error_w(mut s: MsiCState, view_h: u32, buf: u64, pcch: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    view_get_error_impl(mut s, view_h, buf, pcch, true)
+}
+
+pub fn api_msi_view_get_error_a(mut s: MsiCState, view_h: u32, buf: u64, pcch: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    view_get_error_impl(mut s, view_h, buf, pcch, false)
+}

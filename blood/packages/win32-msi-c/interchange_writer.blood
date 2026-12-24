@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// MSI string-pool/summary encoders, transform/patch validation bits, and
+// temporary `_Streams`/`_Storages` catalog views. Adapted from Wine 12.0-rc2
+// dlls/msi/{string.c,suminfo.c,msipriv.h,patch.c,streams.c,storages.c,tests/db.c}
+// and include/msiquery.h. Copyright 2002-2005 Mike McCormack, 2004-2005 Aric
+// Stewart, 2007 Robert Shearman, 2007-2008 James Hawkins, and 2010-2015 Hans
+// Leidekker for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/interchange/{writer,validation,catalog}.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+// ---------------------------------------------------------------------------
+// `StringPool`, `column_flags`, and `encode_summary` (`writer.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct StringPoolEntry {
+    pub text: str
+    pub refs: u16
+}
+
+/// Assigns stable 1-based string IDs (2-byte or 3-byte references when `>= 65535`).
+pub struct StringPool {
+    pub codepage: u32
+    pub ids: Map<str, u32>
+    pub values: Vec<StringPoolEntry>
+}
+
+pub fn StringPool.new(codepage: u32) -> StringPool {
+    StringPool { codepage, ids: Map.new(), values: [] }
+}
+
+pub fn StringPool.id(p: StringPool, value: str) -> Option<u32> {
+    if value.is_empty() { return .Some(0u32) }
+    p.ids.lookup(value)
+}
+
+pub fn StringPool.intern(mut p: StringPool, value: str) -> Option<u32> {
+    if p.id(value) is .Some(existing) {
+        if existing != 0u32 {
+            let idx = existing.to_u64() - 1u64
+            let cur = p.values[idx].refs
+            if cur < 0xFFFFu16 {
+                p.values[idx].refs = cur + 1u16
+            }
+        }
+        return .Some(existing)
+    }
+    if p.values.len() >= 0x00FF_FFFFu64 { return .None }
+    let id = (p.values.len() + 1u64).to_u32()
+    p.ids.insert(value.clone(), id)
+    p.values.push(StringPoolEntry { text: value.clone(), refs: 1u16 })
+    .Some(id)
+}
+
+pub fn StringPool.width(p: StringPool) -> u64 {
+    if p.values.len() >= 0xFFFFu64 { 3u64 } else { 2u64 }
+}
+
+pub fn StringPool.into_streams(move p: StringPool) -> Option<(Vec<u8>, Vec<u8>)> needs { MsiCHost } {
+    if p.codepage != 1200u32 && !valid_codepage(p.codepage) { return .None }
+    let header = p.codepage | (if p.width() == 3u64 { 0x8000_0000u32 } else { 0u32 })
+    let pool = std.bytes.Bytes.new()
+    pool.push_u32_le(header)
+    let data = std.bytes.Bytes.new()
+    for i in 0u64..p.values.len() {
+        let entry = p.values[i]
+        let .Some(bytes) = encode_codepage_str(entry.text, p.codepage) else { return .None }
+        if bytes.is_empty() || bytes.len() > 0xFFFF_FFFFu64 { return .None }
+        let blen = bytes.len().to_u32()
+        let short: u16 = if blen <= 0xFFFFu32 { blen.to_u16() } else { 0u16 }
+        pool.push_u16_le(short)
+        pool.push_u16_le(entry.refs)
+        if short == 0u16 {
+            pool.push_u32_le(blen)
+        }
+        data.push_bytes(bytes.view_of())
+    }
+    .Some((std.bytes.Bytes.into_vec(move pool), std.bytes.Bytes.into_vec(move data)))
+}
+
+/// Encode an `MsiColumn` into its 16-bit `_Columns` type flag word.
+pub fn column_flags(column: MsiColumn) -> Option<u16> {
+    if column.col_type.is_empty() { return .None }
+    let kind = column.col_type.byte(0u64)
+    let .Some(width) = parse_u8_ascii(column.col_type[1u64..column.col_type.len()].clone()) else {
+        return .None
+    }
+    let lk = ascii_lower_byte(kind)
+    let ty: u16 = if lk == 'i' && width == 2u8 {
+        0x0400u16
+    } else if lk == 'i' && width == 4u8 {
+        0u16
+    } else if lk == 's' {
+        0x0C00u16
+    } else if lk == 'l' {
+        0x0E00u16
+    } else if lk == 'v' && width == 0u8 && !column.is_key {
+        0x0800u16
+    } else {
+        return .None
+    }
+    let nullable: u16 = if is_ascii_upper(kind) { 0x1000u16 } else { 0u16 }
+    let key: u16 = if column.is_key { 0x2000u16 } else { 0u16 }
+    .Some(ty | 0x0100u16 | key | nullable | width.to_u16())
+}
+
+priv fn wr_u32_le_vec(mut out: Vec<u8>, pos: u64, v: u32) {
+    out[pos] = (v & 0xFFu32).to_u8()
+    out[pos + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[pos + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[pos + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encode `props` into an MS-OLEPS `\x05SummaryInformation` binary stream.
+pub fn encode_summary(props: Map<u32, SummaryProp>) -> Option<Vec<u8>> needs { MsiCHost } {
+    let codepage: u32 = match props.get_view(1u32) {
+        .None => 0u32
+        .Some(.Int(cp)) => {
+            if cp < -32768i32 || cp > 65535i32 { return .None }
+            cp.cast_unsigned() & 0xFFFFu32
+        }
+        _ => return .None
+    }
+    if codepage != 1200u32 && !valid_codepage(codepage) { return .None }
+    let ids = summary_sorted_ids(props)
+    let out: Vec<u8> = []
+    for _ in 0u64..48u64 { out.push(0u8) }
+    out[0u64] = 0xFEu8
+    out[1u64] = 0xFFu8
+    wr_u32_le_vec(mut out, 4u64, 0x0002_0005u32)
+    wr_u32_le_vec(mut out, 24u64, 1u32)
+    for i in 0u64..16u64 { out[28u64 + i] = FMTID_SUMMARY[i] }
+    wr_u32_le_vec(mut out, 44u64, 48u32)
+    let start = out.len()
+    push_u32_le_vec(mut out, 0u32) // section size placeholder
+    push_u32_le_vec(mut out, ids.len().to_u32())
+    for _ in 0u64..(ids.len() * 8u64) { out.push(0u8) }
+    for idx in 0u64..ids.len() {
+        let id = ids[idx]
+        let pos = start + 8u64 + (idx * 8u64)
+        let off = out.len() - start
+        if off > 0xFFFF_FFFFu64 { return .None }
+        wr_u32_le_vec(mut out, pos, id)
+        wr_u32_le_vec(mut out, pos + 4u64, off.to_u32())
+        let .Some(prop) = props.get_view(id) else { return .None }
+        if id == 1u32 && (prop is .Int(_)) {
+            push_u32_le_vec(mut out, 2u32)
+            push_u32_le_vec(mut out, codepage)
+        } else if (id == 14u32 || id == 15u32 || id == 16u32 || id == 19u32) && (prop is .Int(n)) {
+            push_u32_le_vec(mut out, 3u32)
+            push_u32_le_vec(mut out, n.cast_unsigned())
+        } else if (id >= 10u32 && id <= 13u32) && (prop is .FileTime(ft)) {
+            push_u32_le_vec(mut out, 64u32)
+            push_u32_le_vec(mut out, (ft & 0xFFFF_FFFFu64).to_u32())
+            push_u32_le_vec(mut out, (ft >> 32u64).to_u32())
+        } else if ((id >= 2u32 && id <= 9u32) || id == 18u32) && (prop is .Str(s)) {
+            let .Some(bytes) = encode_codepage_str(s, codepage) else { return .None }
+            let unit: u64 = if codepage == 1200u32 { 2u64 } else { 1u64 }
+            let .Some(total) = checked_add64(bytes.len(), unit) else { return .None }
+            if total > 0xFFFF_FFFFu64 { return .None }
+            push_u32_le_vec(mut out, 30u32)
+            push_u32_le_vec(mut out, total.to_u32())
+            for bi in 0u64..bytes.len() { out.push(bytes[bi]) }
+            for _ in 0u64..unit { out.push(0u8) }
+            while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+        } else {
+            return .None
+        }
+    }
+    let size = out.len() - start
+    if size > 0xFFFF_FFFFu64 { return .None }
+    wr_u32_le_vec(mut out, start, size.to_u32())
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Version parsing & comparison (`interchange/validation.rs`)
+// ---------------------------------------------------------------------------
+
+/// Parse a 1-to-4-part MSI product version (`major <= 255, minor <= 255, build <= 65535`;
+/// 4th part ignored after digit check).
+pub fn parse_msi_version(value: str) -> Option<[u16; 3]> {
+    let parts: [u16; 3] = [0u16, 0u16, 0u16]
+    let segs = value.split(".")
+    if segs.len() > 4u64 { return .None }
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || !all_digits_str(s) { return .None }
+        if i < 3u64 {
+            let .Some(v) = parse_u16_ascii(s) else { return .None }
+            if i < 2u64 && v > 255u16 { return .None }
+            parts[i] = v
+        }
+    }
+    .Some(parts)
+}
+
+priv fn all_digits_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn cmp_ver3(a: [u16; 3], b: [u16; 3], n: u64) -> i32 {
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+/// Compare `installed` against `base` under `flags`; returns `.Some(msg_id)` on mismatch.
+pub fn check_msi_version(installed: [u16; 3], base: [u16; 3], flags: i32) -> Option<i32> {
+    let n: u64 = if (flags & VAL_UPDATE) != 0i32 {
+        3u64
+    } else if (flags & VAL_MINOR) != 0i32 {
+        2u64
+    } else if (flags & VAL_MAJOR) != 0i32 {
+        1u64
+    } else {
+        3u64
+    }
+    let selected = flags & VAL_RELATIONS
+    if selected == 0i32 { selected = VAL_EQUAL }
+    let ord = cmp_ver3(installed, base, n)
+    let mismatch: Option<i32> = .None
+    if (selected & VAL_LESS) != 0i32 {
+        if ord < 0i32 { return .None }
+        if mismatch.is_none() { mismatch = .Some(2747i32) }
+    }
+    if (selected & VAL_LESS_EQUAL) != 0i32 {
+        if ord <= 0i32 { return .None }
+        if mismatch.is_none() { mismatch = .Some(2748i32) }
+    }
+    if (selected & VAL_EQUAL) != 0i32 {
+        if ord == 0i32 { return .None }
+        if mismatch.is_none() { mismatch = .Some(2749i32) }
+    }
+    if (selected & VAL_GREATER_EQUAL) != 0i32 {
+        if ord >= 0i32 { return .None }
+        if mismatch.is_none() { mismatch = .Some(2750i32) }
+    }
+    if (selected & VAL_GREATER) != 0i32 {
+        if ord > 0i32 { return .None }
+        if mismatch.is_none() { mismatch = .Some(2751i32) }
+    }
+    mismatch
+}
+
+// ---------------------------------------------------------------------------
+// Object stream uniqueness & `_Streams`/`_Storages` views (`catalog.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn table_has_objects(table: MsiTable) -> bool {
+    for i in 0u64..table.columns.len() {
+        let ct = table.columns[i].col_type
+        if !ct.is_empty() && ascii_lower_byte(ct.byte(0u64)) == 'v' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_has_cfb_bad_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' || b == ':' || b == '!' { return true }
+    }
+    false
+}
+
+priv fn u16_upper_sig(s: str) -> str {
+    let units = str_to_utf16(s)
+    let out: str = ""
+    std.text.push_u64(mut out, units.len())
+    out.push(":")
+    for i in 0u64..units.len() {
+        std.text.push_hex_u64(mut out, wupper(units[i]).to_u64(), 4u64)
+    }
+    move out
+}
+
+/// Canonical `(utf16_len, upper_encoded)` object-stream identifier, rejecting collisions.
+pub fn catalog_object_id(table: MsiTable, row: [FieldVal]) -> Option<str> {
+    let .Some(name) = compound_stream_name(table.name, table.columns.view_of(), row) else { return .None }
+    if str_has_cfb_bad_char(name) { return .None }
+    let .Some(encoded) = compound_encode(name, false) else { return .None }
+    .Some(u16_upper_sig(encoded))
+}
+
+/// Check that no two non-null object streams (nor a null aliasing a live stream) collide.
+pub fn unique_objects_tables(tables: [MsiTable]) -> bool {
+    let names: Set<str> = Set.new()
+    let null_tables: Vec<(u64, u64)> = []
+    for ti in 0u64..tables.len() {
+        let tbl = tables[ti]
+        let obj_col: Option<u64> = .None
+        for ci in 0u64..tbl.columns.len() {
+            let ct = tbl.columns[ci].col_type
+            if !ct.is_empty() && ascii_lower_byte(ct.byte(0u64)) == 'v' {
+                if obj_col.is_some() || tbl.columns[ci].is_key { return false }
+                obj_col = .Some(ci)
+            }
+        }
+        let .Some(oc) = obj_col else { continue }
+        let has_null = false
+        for ri in 0u64..tbl.rows.len() {
+            let r = tbl.rows[ri]
+            if oc >= r.len() { return false }
+            match r[oc] {
+                .Null => has_null = true
+                .Stream { .. } => {
+                    let .Some(id) = catalog_object_id(tbl, r.view_of()) else { return false }
+                    if names.contains(id) { return false }
+                    let _ = names.insert(move id)
+                }
+                _ => return false
+            }
+        }
+        if has_null { null_tables.push((ti, oc)) }
+    }
+    if names.len() == 0u64 { return true }
+    for ni in 0u64..null_tables.len() {
+        let (ti, oc) = null_tables[ni]
+        let tbl = tables[ti]
+        for ri in 0u64..tbl.rows.len() {
+            if tbl.rows[ri][oc] is .Null {
+                if catalog_object_id(tbl, tbl.rows[ri].view_of()) is .Some(id) && names.contains(id) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Schema for virtual `_Streams` / `_Storages` tables (`Name s62 KEY, Data V0`).
+pub fn storage_schema(name: str) -> MsiTable {
+    let canonical = if ascii_eq_ignore_case(name, "_Storages") { "_Storages" } else { "_Streams" }
+    MsiTable {
+        name: canonical
+        columns: [
+            MsiColumn { name: "Name", col_type: "s62", is_key: true },
+            MsiColumn { name: "Data", col_type: "V0", is_key: false },
+        ]
+        rows: []
+        persistent: false
+    }
+}
+
+priv fn insert_storage_entry(mut data: Map<str, FieldVal>, mut rem: u64, name: str, length: u64, move val: FieldVal) -> Result<(), u32> {
+    if name.is_empty() || utf16_len(name) > 62u64 || data.contains(name) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let overhead = 144u64 + name.len()
+    charge_budget(mut rem, overhead)?
+    charge_budget(mut rem, length)?
+    data.insert(name.clone(), move val)
+    .Ok(())
+}
+
+priv fn same_summary_props(a: Map<u32, SummaryProp>, b: Map<u32, SummaryProp>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(av) = a.get_view(k) else { return false }
+        let .Some(bv) = b.get_view(k) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+/// Materialize `_Streams` or `_Storages` snapshot rows for `db`.
+pub fn storage_table(db: MsiDatabase, name: str) -> Result<MsiTable, u32> needs { MsiCHost } {
+    let data: Map<str, FieldVal> = Map.new()
+    let rem = MSI_MEM_BUDGET
+    if ascii_eq_ignore_case(name, "_Storages") {
+        if db.image_bytes is .Some(bytes) {
+            let .Some(st) = CfbStorage.open(bytes.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+            if !bytes_eq_16(st.clsid, CLSID_DATABASE) && !bytes_eq_16(st.clsid, CLSID_PATCH) {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let entries = st.file.read_root_storage()
+            for i in 0u64..entries.len() {
+                if entries[i].is_storage() {
+                    insert_storage_entry(mut data, mut rem, entries[i].name().to_owned(), 0u64, .Null)?
+                }
+            }
+        }
+    } else if ascii_eq_ignore_case(name, "_Streams") {
+        let physical_summary = false
+        let new_summary = !db.output_copy && db.summary.len() > 0u64
+        if db.image_bytes is .Some(bytes) {
+            let .Some(st) = CfbStorage.open(bytes.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+            if !bytes_eq_16(st.clsid, CLSID_DATABASE) && !bytes_eq_16(st.clsid, CLSID_PATCH) {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let replaced: Set<str> = Set.new()
+            for i in 0u64..db.managed_streams.len() { let _ = replaced.insert(db.managed_streams[i].clone()) }
+            let snames = st.stream_names()
+            for sn in snames {
+                if sn == SUMMARY_STREAM_NAME {
+                    if db.output_copy { continue }
+                    physical_summary = true
+                    new_summary = false
+                } else if replaced.contains(sn) {
+                    continue
+                }
+                let .Some(slen) = st.object_size(sn) else { return .Err(ERROR_INVALID_DATA) }
+                let .Some(sdata) = st.read_stream(sn, false) else { return .Err(ERROR_INVALID_DATA) }
+                insert_storage_entry(mut data, mut rem, sn, slen, .Stream { data: move sdata, pos: 0u64 })?
+            }
+            if db.read_only {
+                return .Ok(finalize_storage_table(name, move data))
+            }
+        }
+        if physical_summary {
+            let orig_bytes: Vec<u8> = match data.get_view(SUMMARY_STREAM_NAME) {
+                .Some(.Stream { data: sd, .. }) => clone_u8_vec(sd.view_of())
+                _ => return .Err(ERROR_INVALID_DATA)
+            }
+            let .Some(original) = compound_summary(orig_bytes.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+            if !same_summary_props(original, db.summary) {
+                rem += orig_bytes.len()
+                let _ = data.remove(SUMMARY_STREAM_NAME)
+                new_summary = true
+            }
+        }
+        if new_summary {
+            let .Some(enc) = encode_summary(db.summary) else { return .Err(ERROR_INVALID_DATA) }
+            let elen = enc.len()
+            insert_storage_entry(mut data, mut rem, SUMMARY_STREAM_NAME, elen, .Stream { data: move enc, pos: 0u64 })?
+        }
+        let tkeys = db.sorted_table_keys()
+        for tk in tkeys {
+            let .Some(tbl) = db.tables.get_view(tk) else { continue }
+            if !tbl.persistent || !is_data_table(tbl.name) { continue }
+            let obj_col: Option<u64> = .None
+            for ci in 0u64..tbl.columns.len() {
+                if !tbl.columns[ci].col_type.is_empty() && ascii_lower_byte(tbl.columns[ci].col_type.byte(0u64)) == 'v' {
+                    obj_col = .Some(ci); break
+                }
+            }
+            let .Some(oc) = obj_col else { continue }
+            for ri in 0u64..tbl.rows.len() {
+                let r = tbl.rows[ri]
+                if oc >= r.len() { return .Err(ERROR_INVALID_DATA) }
+                match r[oc] {
+                    .Null => continue
+                    .Stream { data: sd, .. } => {
+                        let .Some(sname) = compound_stream_name(tbl.name, tbl.columns.view_of(), r.view_of()) else {
+                            return .Err(ERROR_INVALID_DATA)
+                        }
+                        let copy = clone_u8_vec(sd.view_of())
+                        let clen = copy.len()
+                        insert_storage_entry(mut data, mut rem, sname, clen, .Stream { data: move copy, pos: 0u64 })?
+                    }
+                    _ => return .Err(ERROR_INVALID_DATA)
+                }
+            }
+        }
+    } else {
+        return .Err(ERROR_INVALID_TABLE)
+    }
+    .Ok(finalize_storage_table(name, move data))
+}
+
+priv fn finalize_storage_table(name: str, move data: Map<str, FieldVal>) -> MsiTable {
+    let tbl = storage_schema(name)
+    let keys: Vec<str> = []
+    for k in data.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if data.remove(k) is .Some(v) {
+            tbl.rows.push([.Str(k.clone()), move v])
+        }
+    }
+    move tbl
+}

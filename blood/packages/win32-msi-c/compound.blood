@@ -1,0 +1,688 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Compound storage reader/writer helpers for Windows Installer databases,
+// patches, and transforms over `ms_cfb`.
+// Derived from crates/win32-rt/src/misc/msi/{compound.rs,compound/write.rs,
+// registration/filelist.rs}. Adapted from Wine 12.0-rc2
+// dlls/msi/{table.c,string.c,suminfo.c,patch.c,msipriv.h}.
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, 2007 Robert
+// Shearman, 2010-2011 Hans Leidekker for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_msi_c
+
+priv const MSI_TABLE_PREFIX: u16 = 0x4840u16
+priv const MSI_B64_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+
+/// `000c1084-0000-0000-c000-000000000046` (MSI database).
+pub const CLSID_DATABASE: [u8; 16] = [
+    0x84u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+/// `000c1086-0000-0000-c000-000000000046` (MSP patch).
+pub const CLSID_PATCH: [u8; 16] = [
+    0x86u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+/// `000c1082-0000-0000-c000-000000000046` (MST transform).
+pub const CLSID_TRANSFORM: [u8; 16] = [
+    0x82u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+/// `f29f85e0-4ff9-1068-ab91-08002b27b3d9` (`FMTID_SummaryInformation`).
+pub const FMTID_SUMMARY: [u8; 16] = [
+    0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8, 0xF9u8, 0x4Fu8, 0x68u8, 0x10u8,
+    0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+]
+
+priv fn b64_rank(c: u16) -> Option<u16> {
+    if c >= 128u16 { return .None }
+    let b = c.to_u8()
+    for i in 0u64..64u64 {
+        if MSI_B64_ALPHABET.byte(i) == b {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+/// Decode an MSI 6-bit compressed stream name.
+pub fn compound_decode_name(name: str) -> Option<(bool, str)> {
+    let in_units = str_to_utf16(name)
+    if in_units.is_empty() { return .None }
+    let is_table = in_units[0u64] == MSI_TABLE_PREFIX
+    let start: u64 = if is_table { 1u64 } else { 0u64 }
+    let out: Vec<u16> = []
+    for i in start..in_units.len() {
+        let ch = in_units[i]
+        if ch == 0u16 { return .None }
+        if ch >= 0x3800u16 && ch <= 0x47FFu16 {
+            let pair = (ch - 0x3800u16).to_u64()
+            out.push(MSI_B64_ALPHABET.byte(pair & 63u64).to_u16())
+            out.push(MSI_B64_ALPHABET.byte(pair >> 6u64).to_u16())
+        } else if ch >= 0x4800u16 && ch <= 0x483Fu16 {
+            out.push(MSI_B64_ALPHABET.byte((ch - 0x4800u16).to_u64()).to_u16())
+        } else {
+            out.push(ch)
+        }
+    }
+    let .Some(decoded) = utf16_units_to_utf8_strict(out.view_of()) else { return .None }
+    if decoded.is_empty() { .None } else { .Some((is_table, move decoded)) }
+}
+
+/// Encode an MSI table or stream name, rejecting lossy/aliased names and `> 31` UTF-16 units.
+pub fn compound_encode(name: str, is_table: bool) -> Option<str> {
+    let in_units = str_to_utf16(name)
+    let out: Vec<u16> = []
+    if is_table {
+        out.push(MSI_TABLE_PREFIX)
+    }
+    let i: u64 = 0u64
+    let n = in_units.len()
+    while i < n {
+        let ch = in_units[i]
+        i += 1u64
+        let val = match b64_rank(ch) {
+            .None => ch
+            .Some(lo) => {
+                if i < n {
+                    match b64_rank(in_units[i]) {
+                        .Some(hi) => {
+                            i += 1u64
+                            0x3800u16 + lo + (hi << 6u16)
+                        }
+                        .None => 0x4800u16 + lo
+                    }
+                } else {
+                    0x4800u16 + lo
+                }
+            }
+        }
+        out.push(val)
+        if out.len() > 31u64 { return .None }
+    }
+    let .Some(encoded) = utf16_units_to_utf8_strict(out.view_of()) else { return .None }
+    let .Some((kind, decoded)) = compound_decode_name(encoded) else { return .None }
+    if kind == is_table && decoded == name { .Some(move encoded) } else { .None }
+}
+
+priv fn cfb_root_path(name: str) -> str {
+    let p: str = "/"
+    p.push(name)
+    move p
+}
+
+/// Metadata entry for a single root-level stream in `CfbStorage`.
+pub struct CfbStreamMeta {
+    pub raw_name: str
+    pub length: u64
+}
+
+/// Validated index of root-level streams in a CFB container.
+pub struct CfbStorage {
+    pub file: ms_cfb.CompoundFile<ms_cfb.Buffer>
+    pub clsid: [u8; 16]
+    pub tables: Map<str, CfbStreamMeta>
+    pub streams: Map<str, CfbStreamMeta>
+}
+
+pub fn CfbStorage.open(bytes: [u8]) -> Option<CfbStorage> {
+    let .Some(ver) = rd_u16_le(bytes, 26u64) else { return .None }
+    let .Some(shift) = rd_u16_le(bytes, 30u64) else { return .None }
+    let stride: u64 = if ver == 3u16 && shift == 9u16 {
+        512u64
+    } else if ver == 4u16 && shift == 12u16 {
+        4096u64
+    } else {
+        return .None
+    }
+    if (bytes.len() % stride) != 0u64 { return .None }
+    let .Some(fat_count) = rd_u32_le(bytes, 44u64) else { return .None }
+    if fat_count.to_u64() > bytes.len() / stride { return .None }
+    let buf = ms_cfb.Buffer.from_vec(clone_u8_vec(bytes))
+    let .Ok(file) = (try ms_cfb.CompoundFile.open(move buf)) else { return .None }
+    let clsid = file.root_entry().clsid().to_bytes_le()
+    let tables: Map<str, CfbStreamMeta> = Map.new()
+    let streams: Map<str, CfbStreamMeta> = Map.new()
+    let remaining = bytes.len()
+    let root_entries = file.read_root_storage()
+    for i in 0u64..root_entries.len() {
+        let entry = root_entries[i]
+        if !entry.is_stream() { continue }
+        let raw_name = entry.name().to_owned()
+        let .Some((is_table, key)) = compound_decode_name(raw_name) else { return .None }
+        let length = entry.len()
+        let .Some(next_rem) = checked_sub64(remaining, length) else { return .None }
+        remaining = next_rem
+        let meta = CfbStreamMeta { raw_name: move raw_name, length }
+        if is_table {
+            if tables.contains(key) { return .None }
+            tables.insert(move key, move meta)
+        } else {
+            if streams.contains(key) { return .None }
+            streams.insert(move key, move meta)
+        }
+    }
+    .Some(CfbStorage { file: move file, clsid, tables: move tables, streams: move streams })
+}
+
+pub fn CfbStorage.table_names(s: CfbStorage) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.tables.keys_view() {
+        out.push(k.clone())
+    }
+    out.sort()
+    move out
+}
+
+pub fn CfbStorage.stream_names(s: CfbStorage) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.streams.keys_view() {
+        out.push(k.clone())
+    }
+    out.sort()
+    move out
+}
+
+pub fn CfbStorage.object_size(s: CfbStorage, name: str) -> Option<u64> {
+    if s.streams.get_view(name) is .Some(m) { .Some(m.length) } else { .None }
+}
+
+pub fn CfbStorage.has_stream(s: CfbStorage, name: str, is_table: bool) -> bool {
+    if is_table { s.tables.contains(name) } else { s.streams.contains(name) }
+}
+
+pub fn CfbStorage.read_stream(s: CfbStorage, name: str, is_table: bool) -> Option<Vec<u8>> {
+    let raw_name = if is_table {
+        let .Some(m) = s.tables.get_view(name) else { return .None }
+        m.raw_name.clone()
+    } else {
+        let .Some(m) = s.streams.get_view(name) else { return .None }
+        m.raw_name.clone()
+    }
+    let expected = if is_table {
+        let .Some(m) = s.tables.get_view(name) else { return .None }
+        m.length
+    } else {
+        let .Some(m) = s.streams.get_view(name) else { return .None }
+        m.length
+    }
+    let path = cfb_root_path(raw_name)
+    let .Ok(stream) = (try s.file.open_stream(path)) else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(expected)
+    let .Ok(_) = (try stream.read_to_end(mut out)) else { return .None }
+    if out.len() != expected { return .None }
+    .Some(move out)
+}
+
+/// Create a new empty V3 `CompoundFile` with root CLSID set to `clsid`.
+pub fn compound_create(clsid: [u8; 16]) -> Option<ms_cfb.CompoundFile<ms_cfb.Buffer>> {
+    let .Ok(cf) = (try ms_cfb.CompoundFile.create_with_version(.V3, ms_cfb.Buffer.new())) else { return .None }
+    let uuid = ms_cfb.Uuid.from_bytes_le(clsid)
+    let .Ok(_) = (try cf.set_storage_clsid("/", uuid)) else { return .None }
+    .Some(move cf)
+}
+
+/// Decoded `_StringPool` + `_StringData` string table.
+pub struct StringTable {
+    pub width: u64
+    pub codepage: u32
+    pub entries: Vec<Option<str>>
+}
+
+pub fn StringTable.load(storage: CfbStorage) -> Option<StringTable> needs { MsiCHost } {
+    let .Some(pool) = storage.read_stream("_StringPool", true) else { return .None }
+    let .Some(data) = storage.read_stream("_StringData", true) else { return .None }
+    StringTable.from_streams(pool.view_of(), data.view_of())
+}
+
+pub fn StringTable.from_streams(pool: [u8], data: [u8]) -> Option<StringTable> needs { MsiCHost } {
+    if pool.len() < 4u64 || (pool.len() % 4u64) != 0u64 { return .None }
+    let .Some(header) = rd_u32_le(pool, 0u64) else { return .None }
+    let width: u64 = if (header & 0x8000_0000u32) != 0u32 { 3u64 } else { 2u64 }
+    let codepage = header & 0x7FFF_FFFFu32
+    if !valid_string_pool_codepage(codepage) { return .None }
+    let limit: u64 = 1u64 << (8u64 * width)
+    let entries: Vec<Option<str>> = [.None]
+    let pos: u64 = 4u64
+    let offset: u64 = 0u64
+    while pos < pool.len() {
+        let .Some(item) = rd_u32_le(pool, pos) else { return .None }
+        pos += 4u64
+        if entries.len() >= limit { return .None }
+        if item == 0u32 {
+            entries.push(.None)
+            continue
+        }
+        let low = item & 0xFFFFu32
+        let slen: u64 = if low == 0u32 {
+            let .Some(ext) = rd_u32_le(pool, pos) else { return .None }
+            pos += 4u64
+            ext.to_u64()
+        } else {
+            low.to_u64()
+        }
+        let .Some(end) = checked_add64(offset, slen) else { return .None }
+        if end > data.len() { return .None }
+        let slice_bytes: Vec<u8> = Vec.with_capacity(slen)
+        for k in offset..end {
+            slice_bytes.push(data[k])
+        }
+        let .Some(text) = decode_codepage_str(slice_bytes.view_of(), codepage) else { return .None }
+        entries.push(.Some(move text))
+        offset = end
+    }
+    if offset != data.len() { return .None }
+    .Some(StringTable { width, codepage, entries: move entries })
+}
+
+pub fn StringTable.get(st: StringTable, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= st.entries.len() { return .None }
+    match st.entries[idx] {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+/// Decode an MSI `_Columns` 16-bit type flag word into an `MsiColumn`.
+pub fn compound_column(name: str, flags: u16) -> Option<MsiColumn> {
+    if (flags & 0x0100u16) == 0u16 || name.is_empty() || name.contains("\x00") {
+        return .None
+    }
+    let width = (flags & 0x00FFu16).to_u64()
+    let kind: u8 = if (flags & (0xFFFFu16 ^ 0x1000u16)) == 0x0900u16 {
+        'v'
+    } else if (flags & 0x0200u16) != 0u16 {
+        'l'
+    } else if (flags & 0x8000u16) != 0u16 {
+        'f'
+    } else if (flags & 0x0800u16) != 0u16 {
+        if (flags & 0x4000u16) != 0u16 { 'g' } else { 's' }
+    } else {
+        if width != 2u64 && width != 4u64 { return .None }
+        if (flags & 0x4000u16) != 0u16 { 'j' } else { 'i' }
+    }
+    let final_kind = if (flags & 0x1000u16) != 0u16 { ascii_upper_byte(kind) } else { kind }
+    let tb = std.bytes.Bytes.new()
+    tb.push_byte(final_kind)
+    tb.push_u64(width)
+    let .Ok(col_type) = (try tb.to_str()) else { return .None }
+    .Some(MsiColumn {
+        name: name.clone()
+        col_type: move col_type
+        is_key: (flags & 0x2000u16) != 0u16
+    })
+}
+
+/// Decode an MS-OLEPS `\x05SummaryInformation` stream strictly matching `compound.rs`.
+pub fn compound_summary(bytes: [u8]) -> Option<Map<u32, SummaryProp>> needs { MsiCHost } {
+    if bytes.len() < 48u64 { return .None }
+    let .Some(bom) = rd_u16_le(bytes, 0u64) else { return .None }
+    let .Some(sec_count) = rd_u32_le(bytes, 24u64) else { return .None }
+    if bom != 0xFFFEu16 || sec_count != 1u32 { return .None }
+    for i in 0u64..16u64 {
+        if bytes[28u64 + i] != FMTID_SUMMARY[i] { return .None }
+    }
+    let .Some(start_u) = rd_u32_le(bytes, 44u64) else { return .None }
+    let start = start_u.to_u64()
+    if start < 48u64 { return .None }
+    let .Some(size_u) = rd_u32_le(bytes, start) else { return .None }
+    let size = size_u.to_u64()
+    let .Some(sec_end) = checked_add64(start, size) else { return .None }
+    if sec_end > bytes.len() || size < 8u64 { return .None }
+    let .Some(count_u) = rd_u32_le(bytes, start + 4u64) else { return .None }
+    let count = count_u.to_u64()
+    let .Some(rec_bytes) = checked_mul64(count, 8u64) else { return .None }
+    let .Some(begin) = checked_add64(8u64, rec_bytes) else { return .None }
+    if begin > size { return .None }
+    let offs: Vec<u64> = []
+    let off_to_id: Map<u64, u32> = Map.new()
+    let seen_ids: Set<u32> = Set.new()
+    let codepage: u32 = 0u32
+    for i in 0u64..count {
+        let rpos = start + 8u64 + (i * 8u64)
+        let .Some(id) = rd_u32_le(bytes, rpos) else { return .None }
+        let .Some(off_u) = rd_u32_le(bytes, rpos + 4u64) else { return .None }
+        let off = off_u.to_u64()
+        if off < begin || off >= size || seen_ids.contains(id) || off_to_id.contains(off) {
+            return .None
+        }
+        let _ = seen_ids.insert(id)
+        off_to_id.insert(off, id)
+        offs.push(off)
+        if id == 1u32 {
+            let .Some(vt) = rd_u32_le(bytes, start + off) else { return .None }
+            let .Some(cp_u16) = rd_u16_le(bytes, start + off + 4u64) else { return .None }
+            if vt != 2u32 { return .None }
+            codepage = cp_u16.to_u32()
+        }
+    }
+    offs.sort()
+    let result: Map<u32, SummaryProp> = Map.new()
+    let end = size
+    let idx = offs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let item_start = offs[idx]
+        if item_start > end { return .None }
+        let item_len = end - item_start
+        end = item_start
+        let abs_start = start + item_start
+        if item_len < 4u64 { return .None }
+        let .Some(id) = off_to_id.lookup(item_start) else { return .None }
+        let .Some(vt) = rd_u32_le(bytes, abs_start) else { return .None }
+        if vt == 2u32 {
+            if item_len < 6u64 { return .None }
+            let .Some(raw_i) = rd_u16_le(bytes, abs_start + 4u64) else { return .None }
+            let signed = if raw_i >= 32768u16 { raw_i.to_i32() - 65536i32 } else { raw_i.to_i32() }
+            result.insert(id, .Int(signed))
+        } else if vt == 3u32 {
+            if item_len < 8u64 { return .None }
+            let .Some(raw_i) = rd_u32_le(bytes, abs_start + 4u64) else { return .None }
+            result.insert(id, .Int(raw_i.cast_signed()))
+        } else if vt == 30u32 || vt == 31u32 {
+            if item_len < 8u64 { return .None }
+            let unicode_str = vt == 31u32
+            let wide = unicode_str || codepage == 1200u32
+            let unit: u64 = if unicode_str { 2u64 } else { 1u64 }
+            let .Some(raw_len) = rd_u32_le(bytes, abs_start + 4u64) else { return .None }
+            let .Some(blen) = checked_mul64(raw_len.to_u64(), unit) else { return .None }
+            let .Some(needed) = checked_add64(8u64, blen) else { return .None }
+            if needed > item_len { return .None }
+            let content: Vec<u8> = Vec.with_capacity(blen)
+            for k in 0u64..blen {
+                content.push(bytes[abs_start + 8u64 + k])
+            }
+            let .Some(text) = decode_codepage_str(content.view_of(), if wide { 1200u32 } else { codepage }) else { return .None }
+            if blen == 0u64 {
+                result.insert(id, .Str(""))
+            } else {
+                if text.is_empty() || text.byte(text.len() - 1u64) != 0u8 { return .None }
+                result.insert(id, .Str(text[0u64..(text.len() - 1u64)].clone()))
+            }
+        } else if vt == 64u32 {
+            if item_len < 12u64 { return .None }
+            let .Some(ft) = rd_u64_le(bytes, abs_start + 4u64) else { return .None }
+            result.insert(id, .FileTime(ft))
+        }
+    }
+    .Some(move result)
+}
+
+/// Build physical `Table.Key1.Key2` object stream name (max `31 * 4` UTF-8 bytes).
+pub fn compound_stream_name(table: str, columns: [MsiColumn], row: [FieldVal]) -> Option<str> {
+    let stream = table.clone()
+    let n = min_u64(columns.len(), row.len())
+    for i in 0u64..n {
+        if !columns[i].is_key { continue }
+        stream.push(".")
+        match row[i] {
+            .Str(s) => stream.push(s)
+            .Int(v) => std.text.push_i64(mut stream, v.to_i64())
+            _ => return .None
+        }
+        if stream.len() > 124u64 { return .None }
+    }
+    .Some(move stream)
+}
+
+priv fn col_wire_width(col: MsiColumn, string_width: u64) -> u64 {
+    if col.col_type.is_empty() { return string_width }
+    let kind = ascii_lower_byte(col.col_type.byte(0u64))
+    if kind == 'i' || kind == 'j' {
+        if col.col_type.ends_with("4") { 4u64 } else { 2u64 }
+    } else if kind == 'v' {
+        2u64
+    } else {
+        string_width
+    }
+}
+
+priv fn load_cfb_table(
+    storage: CfbStorage,
+    strings: StringTable,
+    name: str,
+    move columns: Vec<MsiColumn>,
+    mut budget: u64,
+) -> Option<MsiTable> {
+    if !storage.has_stream(name, true) {
+        return .Some(MsiTable { name: name.clone(), columns: move columns, rows: [], persistent: true })
+    }
+    let .Some(bytes) = storage.read_stream(name, true) else { return .None }
+    let string_width = strings.width
+    let stride: u64 = 0u64
+    let stride2: u64 = 0u64
+    for i in 0u64..columns.len() {
+        stride += col_wire_width(columns[i], string_width)
+        stride2 += col_wire_width(columns[i], 2u64)
+    }
+    if stride == 0u64 { return .None }
+    if (bytes.len() % stride) != 0u64 && string_width == 3u64 && stride2 != 0u64 && (bytes.len() % stride2) == 0u64 {
+        string_width = 2u64
+        stride = stride2
+    }
+    if (bytes.len() % stride) != 0u64 { return .None }
+    let count = bytes.len() / stride
+    let .Some(per_row0) = checked_mul64(columns.len(), 32u64) else { return .None }
+    let .Some(per_row) = checked_add64(per_row0, 24u64) else { return .None }
+    let .Some(rows_cost) = checked_mul64(count, per_row) else { return .None }
+    let .Some(next_b) = checked_sub64(budget, rows_cost) else { return .None }
+    budget = next_b
+    let rows: Vec<Vec<FieldVal>> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let row: Vec<FieldVal> = Vec.with_capacity(columns.len())
+        let offset: u64 = 0u64
+        let bin_idx: Option<u64> = .None
+        let bin_id: u32 = 0u32
+        for c_idx in 0u64..columns.len() {
+            let col = columns[c_idx]
+            let n = col_wire_width(col, string_width)
+            let start = (offset * count) + (i * n)
+            if start + n > bytes.len() { return .None }
+            offset += n
+            let id: u32 = 0u32
+            for b_i in 0u64..n {
+                id = id | (bytes[start + b_i].to_u32() << (b_i * 8u64).to_u32())
+            }
+            let kind = ascii_lower_byte(col.col_type.byte(0u64))
+            if kind == 'v' {
+                if bin_idx.is_some() { return .None }
+                bin_idx = .Some(c_idx)
+                bin_id = id
+                row.push(.Null)
+            } else if id == 0u32 {
+                row.push(.Null)
+            } else if kind == 'i' || kind == 'j' {
+                if n == 2u64 {
+                    row.push(.Int(id.cast_signed() - 0x8000i32))
+                } else {
+                    row.push(.Int((id ^ 0x8000_0000u32).cast_signed()))
+                }
+            } else {
+                let .Some(s) = strings.get(id) else { return .None }
+                let .Some(nb) = checked_sub64(budget, s.len()) else { return .None }
+                budget = nb
+                row.push(.Str(move s))
+            }
+        }
+        if bin_idx is .Some(bi) {
+            let stream_key = compound_stream_name(name, columns.view_of(), row.view_of())
+            let found = false
+            if stream_key is .Some(sk) {
+                if storage.object_size(sk) is .Some(slen) {
+                    let .Some(nb) = checked_sub64(budget, slen) else { return .None }
+                    budget = nb
+                    let .Some(sdata) = storage.read_stream(sk, false) else { return .None }
+                    row[bi] = .Stream { data: move sdata, pos: 0u64 }
+                    found = true
+                }
+            }
+            if !found && bin_id != 0u32 { return .None }
+        }
+        rows.push(move row)
+    }
+    .Some(MsiTable { name: name.clone(), columns: move columns, rows: move rows, persistent: true })
+}
+
+priv fn read_cfb_database(bytes: [u8], win_path: Option<str>, expected_clsid: [u8; 16]) -> Option<MsiDatabase> needs { MsiCHost } {
+    let .Some(storage) = CfbStorage.open(bytes) else { return .None }
+    if !bytes_eq_16(storage.clsid, expected_clsid) || !storage.has_stream("_Tables", true) {
+        return .None
+    }
+    let .Some(strings) = StringTable.load(storage) else { return .None }
+    let raw_budget = match checked_mul64(bytes.len(), 64u64) {
+        .Some(v) => v
+        .None => MSI_MAX_SOURCES
+    }
+    let budget = if raw_budget < 1_048_576u64 {
+        1_048_576u64
+    } else if raw_budget > MSI_MAX_SOURCES {
+        MSI_MAX_SOURCES
+    } else {
+        raw_budget
+    }
+    let .Some(c_name) = compound_column("Name", 0x2940u16) else { return .None }
+    let .Some(names_tbl) = load_cfb_table(storage, strings, "_Tables", [move c_name], mut budget) else { return .None }
+    let .Some(c0) = compound_column("Table", 0x2940u16) else { return .None }
+    let .Some(c1) = compound_column("Number", 0x2102u16) else { return .None }
+    let .Some(c2) = compound_column("Name", 0x0940u16) else { return .None }
+    let .Some(c3) = compound_column("Type", 0x0102u16) else { return .None }
+    let .Some(schema_tbl) = load_cfb_table(storage, strings, "_Columns", [move c0, move c1, move c2, move c3], mut budget) else { return .None }
+    let defs: Map<str, Map<i32, MsiColumn>> = Map.new()
+    for i in 0u64..names_tbl.rows.len() {
+        let r = names_tbl.rows[i]
+        if r.len() != 1u64 { return .None }
+        let .Str(tname) = r[0u64] else { return .None }
+        if tname.is_empty() || tname == "_Tables" || tname == "_Columns" || tname == "_StringPool" || tname == "_StringData" || defs.contains(tname) {
+            return .None
+        }
+        defs.insert(tname.clone(), Map.new())
+    }
+    for i in 0u64..schema_tbl.rows.len() {
+        let r = schema_tbl.rows[i]
+        if r.len() != 4u64 { return .None }
+        let .Str(tname) = r[0u64] else { return .None }
+        let .Int(index) = r[1u64] else { return .None }
+        let .Str(field) = r[2u64] else { return .None }
+        let .Int(flags) = r[3u64] else { return .None }
+        if index < 1i32 || index > 255i32 { return .None }
+        let .Some(def_map) = defs.remove(tname) else { return .None }
+        if def_map.contains(index) { return .None }
+        let .Some(col) = compound_column(field, (flags.cast_unsigned() & 0xFFFFu32).to_u16()) else { return .None }
+        def_map.insert(index, move col)
+        defs.insert(tname.clone(), move def_map)
+    }
+    let tables: Map<str, MsiTable> = Map.new()
+    let def_keys: Vec<str> = []
+    for k in defs.keys_view() { def_keys.push(k.clone()) }
+    def_keys.sort()
+    for tname in def_keys {
+        let .Some(def_map) = defs.remove(tname) else { return .None }
+        if def_map.len() == 0u64 { return .None }
+        let cols: Vec<MsiColumn> = Vec.with_capacity(def_map.len())
+        for ci in 1u64..(def_map.len() + 1u64) {
+            let .Some(col) = def_map.remove(ci.to_i32()) else { return .None }
+            cols.push(move col)
+        }
+        let .Some(tbl) = load_cfb_table(storage, strings, tname, move cols, mut budget) else { return .None }
+        tables.insert(tname.clone(), move tbl)
+    }
+    tables.insert("_Tables", move names_tbl)
+    tables.insert("_Columns", move schema_tbl)
+    let summary: Map<u32, SummaryProp> = if storage.has_stream(SUMMARY_STREAM_NAME, false) {
+        let .Some(sb) = storage.read_stream(SUMMARY_STREAM_NAME, false) else { return .None }
+        let .Some(sp) = compound_summary(sb.view_of()) else { return .None }
+        move sp
+    } else {
+        Map.new()
+    }
+    .Some(MsiDatabase {
+        win_path: match win_path { .Some(p) => .Some(p.clone()), .None => .None }
+        read_only: true
+        has_image: true
+        image_bytes: .None
+        managed_streams: []
+        output_copy: false
+        codepage: strings.codepage
+        tables: move tables
+        summary: move summary
+    })
+}
+
+pub fn compound_open_database(bytes: [u8], win_path: Option<str>) -> Option<MsiDatabase> needs { MsiCHost } {
+    read_cfb_database(bytes, win_path, CLSID_DATABASE)
+}
+
+pub fn compound_open_patch_database(bytes: [u8]) -> Option<MsiDatabase> needs { MsiCHost } {
+    read_cfb_database(bytes, .None, CLSID_PATCH)
+}
+
+/// Synthesize `_Tables` and `_Columns` from `db`'s live persistent schema.
+pub fn compound_catalogs(db: MsiDatabase) -> Option<(MsiTable, MsiTable)> {
+    let .Some(c_name) = compound_column("Name", 0x2940u16) else { return .None }
+    let names = MsiTable { name: "_Tables", columns: [move c_name], rows: [], persistent: true }
+    let .Some(c0) = compound_column("Table", 0x2940u16) else { return .None }
+    let .Some(c1) = compound_column("Number", 0x2102u16) else { return .None }
+    let .Some(c2) = compound_column("Name", 0x0940u16) else { return .None }
+    let .Some(c3) = compound_column("Type", 0x0102u16) else { return .None }
+    let schema = MsiTable { name: "_Columns", columns: [move c0, move c1, move c2, move c3], rows: [], persistent: true }
+    let keys = db.sorted_table_keys()
+    for k in keys {
+        let .Some(tbl) = db.tables.get_view(k) else { continue }
+        if !tbl.persistent || tbl.name == "_Tables" || tbl.name == "_Columns" || tbl.name == "_TransformView" {
+            continue
+        }
+        if tbl.name.is_empty() || tbl.columns.is_empty() || tbl.columns.len() > 255u64 {
+            return .None
+        }
+        names.rows.push([.Str(tbl.name.clone())])
+        for i in 0u64..tbl.columns.len() {
+            let col = tbl.columns[i]
+            if is_temp_column(col) { break }
+            if col.name.is_empty() { return .None }
+            let .Some(bits) = column_flags(col) else { return .None }
+            schema.rows.push([
+                .Str(tbl.name.clone()),
+                .Int((i + 1u64).to_i32()),
+                .Str(col.name.clone()),
+                .Int(bits.to_i32()),
+            ])
+        }
+    }
+    .Some((move names, move schema))
+}
+
+/// Materialize a direct child MST substorage from an MSI/MSP CFB image.
+pub fn compound_stored_transform(bytes: [u8], name: str, expected_root: [u8; 16]) -> Result<Vec<u8>, u32> {
+    if !storage_name_valid(name) { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let .Some(st) = CfbStorage.open(bytes) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if !bytes_eq_16(st.clsid, expected_root) { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let sub_path = cfb_root_path(name)
+    let .Ok(entry) = (try st.file.entry(sub_path)) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if !entry.is_storage() || !bytes_eq_16(entry.clsid().to_bytes_le(), CLSID_TRANSFORM) {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let .Ok(children) = (try st.file.read_storage(sub_path)) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if children.is_empty() || children.len() > 4096u64 { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let .Some(image) = compound_create(CLSID_TRANSFORM) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let budget = min_u64(MSI_MAX_TRANSFORM, bytes.len())
+    for i in 0u64..children.len() {
+        let ch = children[i]
+        if ch.is_storage() || !ch.is_stream() || !storage_name_valid(ch.name().to_owned()) {
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+        let .Some(nb) = checked_sub64(budget, ch.len()) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        budget = nb
+    }
+    for i in 0u64..children.len() {
+        let ch = children[i]
+        let .Ok(stream) = (try st.file.open_stream(ch.path().to_owned())) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        let data: Vec<u8> = Vec.with_capacity(ch.len())
+        let .Ok(_) = (try stream.read_to_end(mut data)) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        if data.len() != ch.len() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        let dst = cfb_root_path(ch.name().to_owned())
+        let .Ok(_) = (try image.write_new_stream(dst, data.view_of())) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    }
+    let .Ok(_) = (try image.flush()) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    .Ok(image.into_inner().into_vec())
+}

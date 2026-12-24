@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Windows Installer patch sequencing (legacy order, minor upgrades, small-
+// update family topological sort, and supersedence elimination).
+// Derived from crates/win32-rt/src/misc/msi/interchange/sequencing/order.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+@derive(Copy)
+priv struct FamilyEntry {
+    parts: [u16; 4]
+    supersede: bool
+}
+
+priv fn build_membership(patch: PatchDesc, product: str) -> Map<str, FamilyEntry> {
+    let selected: Map<str, FamilyEntry> = Map.new()
+    for i in 0u64..patch.families.len() {
+        let row = patch.families[i]
+        match row.product {
+            .Some(code) => if code == product {
+                selected.insert(row.name.clone(), FamilyEntry { parts: row.sequence.parts, supersede: row.supersede })
+            }
+            .None => if !selected.contains(row.name) {
+                selected.insert(row.name.clone(), FamilyEntry { parts: row.sequence.parts, supersede: row.supersede })
+            }
+        }
+    }
+    move selected
+}
+
+priv fn pack_ver4(p: [u16; 4]) -> u64 {
+    (p[0u64].to_u64() << 48u64)
+        | (p[1u64].to_u64() << 32u64)
+        | (p[2u64].to_u64() << 16u64)
+        | p[3u64].to_u64()
+}
+
+priv fn pack_ver3(p: [u16; 3]) -> u64 {
+    (p[0u64].to_u64() << 32u64)
+        | (p[1u64].to_u64() << 16u64)
+        | p[2u64].to_u64()
+}
+
+priv struct PendingNode {
+    earlier_levels: u64
+    levels: Vec<u64>
+    alive: bool
+}
+
+priv struct DepLevel {
+    remaining: u64
+    successors: Vec<u64>
+}
+
+priv fn sort_small_updates(indices: [u64], families: [Map<str, FamilyEntry>], patch_count: u64) -> Result<Vec<u64>, u32> {
+    // Map family_name -> packed_ver4 -> Vec<patch_idx>
+    let sequences: Map<str, Map<u64, Vec<u64>>> = Map.new()
+    let nodes: Vec<PendingNode> = Vec.with_capacity(patch_count)
+    for _ in 0u64..patch_count {
+        nodes.push(PendingNode { earlier_levels: 0u64, levels: [], alive: false })
+    }
+    for ii in 0u64..indices.len() {
+        let idx = indices[ii]
+        nodes[idx].alive = true
+        for fname in families[idx].keys_view() {
+            let .Some(entry) = families[idx].get_view(fname) else { continue }
+            let vp = pack_ver4(entry.parts)
+            let fmap = match sequences.remove(fname) {
+                .Some(m) => move m
+                .None => Map.new()
+            }
+            let grp = match fmap.remove(vp) {
+                .Some(g) => move g
+                .None => []
+            }
+            grp.push(idx)
+            fmap.insert(vp, move grp)
+            sequences.insert(fname.clone(), move fmap)
+        }
+    }
+    let budget = MSI_MEM_BUDGET
+    let levels: Vec<DepLevel> = []
+    let fnames: Vec<str> = []
+    for k in sequences.keys_view() { fnames.push(k.clone()) }
+    for fname in fnames {
+        let .Some(fmap) = sequences.remove(fname) else { continue }
+        let vers: Vec<u64> = []
+        for v in fmap.keys_view() { vers.push(v) }
+        vers.sort()
+        if vers.len() < 2u64 { continue }
+        let vi = vers.len() - 1u64
+        while vi > 0u64 {
+            vi -= 1u64
+            let .Some(group) = fmap.get_view(vers[vi]) else { continue }
+            let .Some(succ_v) = fmap.get_view(vers[vi + 1u64]) else { continue }
+            let cost = 32u64 + ((group.len() + succ_v.len()) * 8u64)
+            charge_budget(mut budget, cost)?
+            let lid = levels.len()
+            let succs: Vec<u64> = Vec.with_capacity(succ_v.len())
+            for gi in 0u64..group.len() {
+                nodes[group[gi]].levels.push(lid)
+            }
+            for si in 0u64..succ_v.len() {
+                let sidx = succ_v[si]
+                nodes[sidx].earlier_levels += 1u64
+                succs.push(sidx)
+            }
+            levels.push(DepLevel { remaining: group.len(), successors: move succs })
+        }
+    }
+    // Stable Kahn's topological sort picking the smallest available patch index.
+    let result: Vec<u64> = []
+    let alive_count = indices.len()
+    let ready: Vec<u64> = []
+    for i in 0u64..patch_count {
+        if nodes[i].alive && nodes[i].earlier_levels == 0u64 {
+            ready.push(i)
+        }
+    }
+    while !ready.is_empty() {
+        let best_pos: u64 = 0u64
+        for ri in 1u64..ready.len() {
+            if ready[ri] < ready[best_pos] { best_pos = ri }
+        }
+        let cur = ready[best_pos]
+        let last = ready.len() - 1u64
+        if best_pos != last { ready[best_pos] = ready[last] }
+        let _ = ready.try_pop()
+        if !nodes[cur].alive { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+        nodes[cur].alive = false
+        result.push(cur)
+        let n_levels = nodes[cur].levels.len()
+        for li in 0u64..n_levels {
+            let lid = nodes[cur].levels[li]
+            levels[lid].remaining -= 1u64
+            if levels[lid].remaining != 0u64 { continue }
+            for si in 0u64..levels[lid].successors.len() {
+                let child = levels[lid].successors[si]
+                if !nodes[child].alive { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+                nodes[child].earlier_levels -= 1u64
+                if nodes[child].earlier_levels == 0u64 {
+                    ready.push(child)
+                }
+            }
+        }
+    }
+    if result.len() != alive_count { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+    .Ok(move result)
+}
+
+priv struct SeqStage {
+    product: ProductIdent
+    upgrade: Option<u64>
+    updates: Vec<u64>
+}
+
+priv fn collect_supersedence(members: Map<str, FamilyEntry>, mut newer: Map<str, u64>) {
+    for name in members.keys_view() {
+        let .Some(entry) = members.get_view(name) else { continue }
+        if !entry.supersede { continue }
+        let vp = pack_ver4(entry.parts)
+        match newer.lookup(name) {
+            .Some(cur) => if vp > cur { newer.insert(name.clone(), vp) }
+            .None => newer.insert(name.clone(), vp)
+        }
+    }
+}
+
+priv fn is_superseded(members: Map<str, FamilyEntry>, newer: Map<str, u64>) -> bool {
+    if members.len() == 0u64 { return false }
+    for name in members.keys_view() {
+        let .Some(entry) = members.get_view(name) else { return false }
+        let .Some(nv) = newer.lookup(name) else { return false }
+        if nv <= pack_ver4(entry.parts) { return false }
+    }
+    true
+}
+
+priv fn eliminate_superseded(mut stages: Vec<SeqStage>, families: [Map<str, FamilyEntry>]) {
+    let newer: Map<str, u64> = Map.new()
+    let upgrades: Map<str, u64> = Map.new()
+    let si = stages.len()
+    while si > 0u64 {
+        si -= 1u64
+        for ui in 0u64..stages[si].updates.len() {
+            collect_supersedence(families[stages[si].updates[ui]], mut newer)
+        }
+        let kept: Vec<u64> = []
+        for ui in 0u64..stages[si].updates.len() {
+            let pidx = stages[si].updates[ui]
+            if !is_superseded(families[pidx], newer) { kept.push(pidx) }
+        }
+        stages[si].updates = move kept
+        if stages[si].upgrade is .Some(uidx) {
+            if is_superseded(families[uidx], upgrades) {
+                stages[si].upgrade = .None
+            } else {
+                collect_supersedence(families[uidx], mut newer)
+                collect_supersedence(families[uidx], mut upgrades)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UpgradeCand {
+    ver: u64
+    idx: u64
+}
+
+/// Sequence `patches` (`0..installed` already applied, `installed..` candidate)
+/// against `base`, populating `output[0..(patches.len() - installed)]`.
+pub fn sequence_patches(base: ProductIdent, patches: [PatchDesc], installed: u64, mut output: Vec<PatchPosition>) -> Result<(), u32> {
+    let .Some(total) = checked_add64(installed, output.len()) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if total != patches.len() { return .Err(ERROR_INVALID_PARAMETER) }
+    let seen: Map<str, u64> = Map.new()
+    let legacy: Vec<u64> = []
+    let sequenced: Vec<u64> = []
+    let obsolete: Set<str> = Set.new()
+    for i in 0u64..patches.len() {
+        let p = patches[i]
+        if seen.lookup(p.id) is .Some(earlier) {
+            if patches[earlier] != p { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+            continue
+        }
+        seen.insert(p.id.clone(), i)
+        let all_major = for ti in 0u64..p.targets.len() {
+            if p.targets[ti].updated_code.is_none() { break false }
+        } else { true }
+        if p.families.is_empty() || all_major {
+            if p.families.is_empty() && str_vec_contains(p.products.view_of(), base.code) {
+                for oi in 0u64..p.obsolete.len() { let _ = obsolete.insert(p.obsolete[oi].clone()) }
+            }
+            legacy.push(i)
+        } else {
+            sequenced.push(i)
+        }
+    }
+    let current = base.clone_ident()
+    let rtm = base.clone_ident()
+    let legacy_order: Vec<u64> = []
+    let major_prefix: u64 = 0u64
+    let positions: Vec<PatchPosition> = Vec.with_capacity(patches.len())
+    for _ in 0u64..patches.len() { positions.push(PatchPosition { order: PATCH_NO_ORDER, status: ERROR_SUCCESS }) }
+    let next_order: u32 = 0u32
+
+    for li in 0u64..legacy.len() {
+        let idx = legacy[li]
+        let p = patches[idx]
+        if p.families.is_empty() && obsolete.contains(p.id) { continue }
+        match patch_effect(p, current)? {
+            .Some(prod) => {
+                legacy_order.push(idx)
+                if current.code != prod.code {
+                    major_prefix = legacy_order.len()
+                    rtm = prod.clone_ident()
+                }
+                current = move prod
+            }
+            .None => positions[idx].status = ERROR_PATCH_TARGET_NOT_FOUND
+        }
+    }
+
+    let families: Vec<Map<str, FamilyEntry>> = Vec.with_capacity(patches.len())
+    for i in 0u64..patches.len() { families.push(build_membership(patches[i], current.code)) }
+
+    let upgrades: Vec<UpgradeCand> = []
+    let small: Vec<u64> = []
+    for si in 0u64..sequenced.len() {
+        let idx = sequenced[si]
+        let p = patches[idx]
+        if !str_vec_contains(p.products.view_of(), current.code) {
+            positions[idx].status = ERROR_PATCH_TARGET_NOT_FOUND
+            continue
+        }
+        let has_first = false
+        let first_code: Option<str> = .None
+        let first_ver: Option<[u16; 3]> = .None
+        for ti in 0u64..p.targets.len() {
+            let t = p.targets[ti]
+            if t.code != current.code && (t.validation & VAL_PRODUCT) != 0i32 { continue }
+            let uv: Option<[u16; 3]> = match t.updated_version {
+                .Some(v) => .Some([v.parts[0u64], v.parts[1u64], v.parts[2u64]])
+                .None => .None
+            }
+            if !has_first {
+                has_first = true
+                first_code = match t.updated_code { .Some(c) => .Some(c.clone()), .None => .None }
+                first_ver = uv
+                if first_code.is_some() { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+            } else {
+                if t.updated_code != first_code || uv != first_ver {
+                    return .Err(ERROR_PATCH_NO_SEQUENCE)
+                }
+            }
+        }
+        if !has_first {
+            positions[idx].status = ERROR_PATCH_TARGET_NOT_FOUND
+            continue
+        }
+        match first_ver {
+            .Some(v3) => upgrades.push(UpgradeCand { ver: pack_ver3(v3), idx })
+            .None => small.push(idx)
+        }
+    }
+    upgrades.sort_by { a, b =>
+        if a.ver < b.ver { .Less }
+        else if a.ver > b.ver { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+    let stages: Vec<SeqStage> = [SeqStage { product: current.clone_ident(), upgrade: .None, updates: [] }]
+    for ui in 0u64..upgrades.len() {
+        let idx = upgrades[ui].idx
+        let p = patches[idx]
+        let target: ProductIdent = if p.targets_rtm {
+            rtm.clone_ident()
+        } else {
+            if stages.is_empty() { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+            stages[stages.len() - 1u64].product.clone_ident()
+        }
+        match patch_effect(p, target)? {
+            .Some(prod) => {
+                if p.targets_rtm {
+                    let kept_leg: Vec<u64> = []
+                    for k in 0u64..major_prefix { kept_leg.push(legacy_order[k]) }
+                    legacy_order = move kept_leg
+                    current = rtm.clone_ident()
+                    stages = []
+                }
+                stages.push(SeqStage { product: move prod, upgrade: .Some(idx), updates: [] })
+            }
+            .None => positions[idx].status = ERROR_PATCH_TARGET_NOT_FOUND
+        }
+    }
+    for smi in 0u64..small.len() {
+        let idx = small[smi]
+        let assigned = false
+        let si = stages.len()
+        while si > 0u64 {
+            si -= 1u64
+            if patch_effect(patches[idx], stages[si].product)? is .Some(res) {
+                if res != stages[si].product { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+                stages[si].updates.push(idx)
+                assigned = true
+                break
+            }
+        }
+        if !assigned { positions[idx].status = ERROR_PATCH_TARGET_NOT_FOUND }
+    }
+    for li in 0u64..legacy_order.len() {
+        let idx = legacy_order[li]
+        if idx >= installed {
+            positions[idx].order = next_order
+            next_order += 1u32
+        }
+    }
+    eliminate_superseded(mut stages, families.view_of())
+    let ordered: Vec<u64> = []
+    for si in 0u64..stages.len() {
+        if stages[si].upgrade is .Some(uidx) { ordered.push(uidx) }
+        let sorted_sm = sort_small_updates(stages[si].updates.view_of(), families.view_of(), patches.len())?
+        for k in 0u64..sorted_sm.len() { ordered.push(sorted_sm[k]) }
+    }
+    for oi in 0u64..ordered.len() {
+        let idx = ordered[oi]
+        let .Some(next_prod) = patch_effect(patches[idx], current)? else {
+            return .Err(ERROR_PATCH_NO_SEQUENCE)
+        }
+        current = move next_prod
+        if idx >= installed {
+            positions[idx].order = next_order
+            next_order += 1u32
+        }
+    }
+    for i in 0u64..output.len() {
+        output[i] = positions[installed + i]
+    }
+    .Ok(())
+}

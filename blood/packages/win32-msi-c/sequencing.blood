@@ -1,0 +1,803 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Read-only patch applicability, MSP decoding, and XML extraction
+// (`MsiDetermineApplicablePatches{A,W}`, `MsiDeterminePatchSequence{A,W}`,
+// `MsiExtractPatchXMLData{A,W}`). Adapted from Wine 12.0-rc2
+// dlls/msi/{msi.c,patch.c,tests/patch.c} and include/msi.h.
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, and 2010-2011
+// Hans Leidekker for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/interchange/{sequencing.rs,sequencing/msp.rs}.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+pub const PATCH_NO_ORDER: u32 = 0xFFFF_FFFFu32
+priv const PATCH_MAX_ENTRIES: u64 = 4096u64
+/// `sizeof(MSIPATCHSEQUENCEINFO{A,W})` on Win64 (`szPatchData` + 3 `u32` + 4B pad).
+priv const PATCH_INFO_SIZE: u64 = 24u64
+
+@derive(Eq, Show)
+pub struct PatchVersion {
+    pub text: str
+    pub parts: [u16; 4]
+}
+
+pub fn PatchVersion.clone_v(v: PatchVersion) -> PatchVersion {
+    PatchVersion { text: v.text.clone(), parts: v.parts }
+}
+
+pub fn patch_version_parse(value: str) -> Option<PatchVersion> {
+    let parts: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let segs = value.split(".")
+    if segs.is_empty() || segs.len() > 4u64 { return .None }
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s.len() > 5u64 { return .None }
+        let .Some(v) = parse_u16_ascii(s) else { return .None }
+        parts[i] = v
+    }
+    .Some(PatchVersion { text: value.clone(), parts })
+}
+
+@derive(Eq, Show)
+pub struct ProductIdent {
+    pub code: str
+    pub version: [u16; 3]
+    pub language: Option<u16>
+    pub upgrade: Option<str>
+}
+
+pub fn ProductIdent.clone_ident(p: ProductIdent) -> ProductIdent {
+    ProductIdent {
+        code: p.code.clone()
+        version: p.version
+        language: p.language
+        upgrade: match p.upgrade { .Some(u) => .Some(u.clone()), .None => .None }
+    }
+}
+
+@derive(Eq, Show)
+pub struct PatchTarget {
+    pub code: str
+    pub version: PatchVersion
+    pub language: u16
+    pub upgrade: str
+    pub updated_code: Option<str>
+    pub updated_version: Option<PatchVersion>
+    pub updated_languages: Vec<u16>
+    pub updated_upgrade: Option<str>
+    pub validation: i32
+    pub engine: u32
+}
+
+@derive(Eq, Show)
+pub struct PatchFamily {
+    pub name: str
+    pub product: Option<str>
+    pub sequence: PatchVersion
+    pub supersede: bool
+}
+
+@derive(Eq, Show)
+pub struct PatchDesc {
+    pub id: str
+    pub engine: u32
+    pub targets_rtm: bool
+    pub products: Vec<str>
+    pub targets: Vec<PatchTarget>
+    pub obsolete: Vec<str>
+    pub families: Vec<PatchFamily>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PatchPosition {
+    pub order: u32 = 0xFFFF_FFFFu32
+    pub status: u32 = 0u32
+}
+
+pub fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn u16_vec_contains(xs: [u16], needle: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn patch_target_matches(t: PatchTarget, product: ProductIdent) -> bool {
+    let f = t.validation
+    if (f & VAL_PRODUCT) != 0i32 && product.code != t.code { return false }
+    if (f & VAL_LANGUAGE) != 0i32 && t.language != 0u16 {
+        if !(product.language is .Some(pl) && pl == t.language) { return false }
+    }
+    if (f & VAL_UPGRADE) != 0i32 {
+        if !(product.upgrade is .Some(pu) && pu == t.upgrade) { return false }
+    }
+    if (f & (VAL_VERSION | VAL_RELATIONS)) != 0i32 {
+        let base3: [u16; 3] = [t.version.parts[0u64], t.version.parts[1u64], t.version.parts[2u64]]
+        if check_msi_version(product.version, base3, f).is_some() { return false }
+    }
+    true
+}
+
+pub fn patch_target_result(t: PatchTarget, product: ProductIdent) -> Result<ProductIdent, u32> {
+    let next = product.clone_ident()
+    if t.updated_code is .Some(uc) { next.code = uc.clone() }
+    if t.updated_version is .Some(uv) {
+        next.version = [uv.parts[0u64], uv.parts[1u64], uv.parts[2u64]]
+    }
+    if t.updated_upgrade is .Some(uu) { next.upgrade = .Some(uu.clone()) }
+    if t.updated_languages.is_empty() || (t.updated_languages.len() == 1u64 && t.updated_languages[0u64] == 0u16) {
+        // unchanged
+    } else if t.updated_languages.len() == 1u64 {
+        next.language = .Some(t.updated_languages[0u64])
+    } else if product.language is .Some(pl) && u16_vec_contains(t.updated_languages.view_of(), pl) {
+        // preserved
+    } else {
+        return .Err(ERROR_PATCH_NO_SEQUENCE)
+    }
+    .Ok(move next)
+}
+
+pub fn patch_effect(p: PatchDesc, product: ProductIdent) -> Result<Option<ProductIdent>, u32> {
+    if !str_vec_contains(p.products.view_of(), product.code) { return .Ok(.None) }
+    let result: Option<ProductIdent> = .None
+    for i in 0u64..p.targets.len() {
+        if !patch_target_matches(p.targets[i], product) { continue }
+        let next = patch_target_result(p.targets[i], product)?
+        if result is .Some(other) && other != next {
+            return .Err(ERROR_PATCH_NO_SEQUENCE)
+        }
+        result = .Some(move next)
+    }
+    .Ok(move result)
+}
+
+pub fn patch_family_new(name: str, product: Option<str>, value: str, attributes: u32) -> Option<PatchFamily> {
+    let compact_guid = name.len() == 32u64
+    if compact_guid {
+        for i in 0u64..32u64 {
+            if !is_ascii_hex(name.byte(i)) { compact_guid = false; break }
+        }
+    }
+    if !compact_guid {
+        if name.is_empty() || (!is_ascii_alpha(name.byte(0u64)) && name.byte(0u64) != '_') {
+            return .None
+        }
+    }
+    if name.len() > 72u64 || attributes > 1u32 { return .None }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if !is_ascii_alnum(c) && c != '.' && c != '_' { return .None }
+    }
+    let prod_norm: Option<str> = match product {
+        .None => .None
+        .Some(s) => {
+            let .Some(g) = normalized_guid_code(s) else { return .None }
+            .Some(move g)
+        }
+    }
+    let .Some(seq) = patch_version_parse(value) else { return .None }
+    .Some(PatchFamily { name: name.clone(), product: move prod_norm, sequence: move seq, supersede: attributes == 1u32 })
+}
+
+pub fn patch_desc_checked(move p: PatchDesc) -> Option<PatchDesc> {
+    if p.products.is_empty() || p.targets.is_empty() { return .None }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..p.families.len() {
+        let f = p.families[i]
+        let sig = f.name.clone()
+        sig.push("|")
+        if f.product is .Some(pc) { sig.push(pc) }
+        if seen.contains(sig) { return .None }
+        let _ = seen.insert(move sig)
+    }
+    if str_vec_contains(p.obsolete.view_of(), p.id) { return .None }
+    .Some(move p)
+}
+
+// ---------------------------------------------------------------------------
+// MSP CFB decoder (`sequencing/msp.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn prop_u32_opt(props: Map<u32, SummaryProp>, id: u32) -> Option<u32> {
+    match props.get_view(id) {
+        .Some(.Int(n)) => if n < 0i32 { .None } else { .Some(n.cast_unsigned()) }
+        .None => .Some(0u32)
+        _ => .None
+    }
+}
+
+priv fn parse_rev_ident(s: str) -> Option<(str, PatchVersion)> {
+    let t = s.trim()
+    if t.len() < 38u64 || !t.is_char_boundary(38u64) { return .None }
+    let .Some(id) = normalized_guid_code(t[0u64..38u64].clone()) else { return .None }
+    let .Some(ver) = patch_version_parse(t[38u64..t.len()].trim()) else { return .None }
+    .Some((move id, move ver))
+}
+
+priv fn popcount_i32(x: i32) -> u32 {
+    let v = x.cast_unsigned()
+    let c: u32 = 0u32
+    while v != 0u32 {
+        c += v & 1u32
+        v = v >> 1u32
+    }
+    c
+}
+
+priv fn msp_decode_target(props: Map<u32, SummaryProp>) -> Option<PatchTarget> {
+    let .Some(rev) = summary_get_str(props, 9u32) else { return .None }
+    let parts = rev.split(";")
+    if parts.len() != 3u64 { return .None }
+    let .Some((original, ver)) = parse_rev_ident(parts[0u64]) else { return .None }
+    let .Some((updated, new_ver)) = parse_rev_ident(parts[1u64]) else { return .None }
+    let .Some(upgrade) = normalized_guid_code(parts[2u64].trim()) else { return .None }
+    let .Some(wc) = prop_u32_opt(props, 16u32) else { return .None }
+    let validation = (wc >> 16u32).cast_signed() & (-1i32 ^ VAL_PLATFORM)
+    if (validation & (-1i32 ^ VAL_ALL)) != 0i32
+        || popcount_i32(validation & VAL_RELATIONS) > 1u32
+        || popcount_i32(validation & VAL_VERSION) > 1u32
+    {
+        return .None
+    }
+    let .Some(tmpl) = summary_get_str(props, 7u32) else { return .None }
+    let lang_s = match split_once_byte(tmpl, ';') { .Some((_, l)) => move l, .None => "" }
+    let language: u16 = if lang_s.is_empty() { 0u16 } else {
+        let .Some(lv) = parse_u16_ascii(lang_s) else { return .None }
+        lv
+    }
+    let updated_langs: Vec<u16> = []
+    if summary_get_str(props, 8u32) is .Some(la) {
+        if split_once_byte(la, ';') is .Some((_, langs)) && !langs.is_empty() {
+            let lparts = langs.split(",")
+            for i in 0u64..lparts.len() {
+                let .Some(lv) = parse_u16_ascii(lparts[i].trim()) else { return .None }
+                updated_langs.push(lv)
+            }
+        }
+    }
+    let .Some(engine) = prop_u32_opt(props, 14u32) else { return .None }
+    let orig3: [u16; 3] = [ver.parts[0u64], ver.parts[1u64], ver.parts[2u64]]
+    let new3: [u16; 3] = [new_ver.parts[0u64], new_ver.parts[1u64], new_ver.parts[2u64]]
+    let same_ver = orig3[0u64] == new3[0u64] && orig3[1u64] == new3[1u64] && orig3[2u64] == new3[2u64]
+    .Some(PatchTarget {
+        updated_code: if original != updated { .Some(move updated) } else { .None }
+        updated_version: if !same_ver { .Some(move new_ver) } else { .None }
+        code: move original
+        version: move ver
+        language
+        upgrade: move upgrade
+        updated_languages: move updated_langs
+        updated_upgrade: .None
+        validation
+        engine
+    })
+}
+
+priv fn cfb_read_child(cf: ms_cfb.CompoundFile<ms_cfb.Buffer>, path: str, mut budget: u64) -> Option<Vec<u8>> {
+    let .Ok(stream) = (try cf.open_stream(path)) else { return .None }
+    let len = stream.len()
+    let .Some(nb) = checked_sub64(budget, len) else { return .None }
+    budget = nb
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let .Ok(_) = (try stream.read_to_end(mut out)) else { return .None }
+    if out.len() != len { return .None }
+    .Some(move out)
+}
+
+priv fn cfb_sub_table_path(sub: str, table: str) -> Option<str> {
+    let .Some(enc) = compound_encode(table, true) else { return .None }
+    let p: str = "/"
+    p.push(sub)
+    p.push("/")
+    p.push(enc)
+    .Some(move p)
+}
+
+priv fn msp_update_identity(cf: ms_cfb.CompoundFile<ms_cfb.Buffer>, name: str, mut target: PatchTarget, mut budget: u64) -> Option<()> needs { MsiCHost } {
+    let .Some(prop_path) = cfb_sub_table_path(name, "Property") else { return .None }
+    match (try cf.entry(prop_path)) {
+        .Err(.NotFound) => return .Some(())
+        .Ok(entry) => if !entry.is_stream() { return .None }
+        _ => return .None
+    }
+    let .Some(pool_path) = cfb_sub_table_path(name, "_StringPool") else { return .None }
+    let .Some(data_path) = cfb_sub_table_path(name, "_StringData") else { return .None }
+    let .Some(rows) = cfb_read_child(cf, prop_path, mut budget) else { return .None }
+    let .Some(pool) = cfb_read_child(cf, pool_path, mut budget) else { return .None }
+    let .Some(data) = cfb_read_child(cf, data_path, mut budget) else { return .None }
+    let .Some(strings) = StringTable.from_streams(pool.view_of(), data.view_of()) else { return .None }
+    let .Ok(edits) = transform_identity_edits(strings, rows.view_of()) else { return .None }
+    if edits.get_view("ProductCode") is .Some(vopt) {
+        let .Some(val) = vopt else { return .None }
+        let expected = match target.updated_code { .Some(uc) => uc.clone(), .None => target.code.clone() }
+        if !ascii_eq_ignore_case(expected, val) { return .None }
+    }
+    if edits.remove("ProductVersion") is .Some(vopt) {
+        let .Some(val) = vopt else { return .None }
+        let .Some(pv) = patch_version_parse(val) else { return .None }
+        let exp = match target.updated_version { .Some(uv) => uv.parts, .None => target.version.parts }
+        if pv.parts[0u64] != exp[0u64] || pv.parts[1u64] != exp[1u64] || pv.parts[2u64] != exp[2u64] {
+            return .None
+        }
+    }
+    if edits.remove("UpgradeCode") is .Some(vopt) {
+        let .Some(val) = vopt else { return .None }
+        let .Some(upd) = normalized_guid_code(val) else { return .None }
+        target.updated_upgrade = if upd != target.upgrade { .Some(move upd) } else { .None }
+    }
+    if edits.get_view("ProductLanguage") is .Some(vopt) {
+        let .Some(val) = vopt else { return .None }
+        let .Some(lang) = parse_u16_ascii(val) else { return .None }
+        if !target.updated_languages.is_empty()
+            && !u16_vec_contains(target.updated_languages.view_of(), 0u16)
+            && !u16_vec_contains(target.updated_languages.view_of(), lang)
+        {
+            return .None
+        }
+        target.updated_languages = [lang]
+    }
+    .Some(())
+}
+
+priv fn msp_decode_transforms(bytes: [u8], list: str) -> Option<(Vec<PatchTarget>, Vec<str>)> needs { MsiCHost } {
+    let .Ok(cf) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(clone_u8_vec(bytes)))) else { return .None }
+    let targets: Vec<PatchTarget> = []
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let budget = MSI_MAX_XML
+    let ident_budget = min_u64(32u64 * 1024u64 * 1024u64, bytes.len())
+    let items = list.split(";")
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if item.is_empty() || item.byte(0u64) != ':' { return .None }
+        let name = item[1u64..item.len()].clone()
+        let up = str_to_ascii_upper(name)
+        if !storage_name_valid(name) || seen.contains(up) { return .None }
+        let _ = seen.insert(move up)
+        let ep: str = "/"
+        ep.push(name)
+        let .Ok(child) = (try cf.entry(ep)) else { return .None }
+        if !child.is_storage() || !bytes_eq_16(child.clsid().to_bytes_le(), CLSID_TRANSFORM) {
+            return .None
+        }
+        if name.byte(0u64) == '#' {
+            let orig = name[1u64..name.len()].clone()
+            if !seen.contains(str_to_ascii_upper(orig)) { return .None }
+            continue
+        }
+        let sp: str = "/"
+        sp.push(name); sp.push("/"); sp.push(SUMMARY_STREAM_NAME)
+        let .Some(sdata) = cfb_read_child(cf, sp, mut budget) else { return .None }
+        let .Some(sprops) = compound_summary(sdata.view_of()) else { return .None }
+        let .Some(info) = msp_decode_target(sprops) else { return .None }
+        if msp_update_identity(cf, name, mut info, mut ident_budget).is_none() { return .None }
+        targets.push(move info)
+        names.push(move name)
+    }
+    for i in 0u64..names.len() {
+        let comp: str = "#"
+        comp.push(names[i])
+        if !seen.contains(str_to_ascii_upper(comp)) { return .None }
+    }
+    .Some((move targets, move names))
+}
+
+priv fn msp_sequence_rows(db: MsiDatabase) -> Option<Vec<PatchFamily>> {
+    let .Some(tbl) = db.tables.get_view("MsiPatchSequence") else { return .Some([]) }
+    if tbl.rows.len() > PATCH_MAX_ENTRIES { return .None }
+    let .Some(c_fam) = tbl.col_index("PatchFamily") else { return .None }
+    let .Some(c_prod) = tbl.col_index("ProductCode") else { return .None }
+    let .Some(c_seq) = tbl.col_index("Sequence") else { return .None }
+    let .Some(c_attr) = tbl.col_index("Attributes") else { return .None }
+    let out: Vec<PatchFamily> = []
+    for ri in 0u64..tbl.rows.len() {
+        let r = tbl.rows[ri]
+        if c_fam >= r.len() || c_prod >= r.len() || c_seq >= r.len() || c_attr >= r.len() { return .None }
+        let .Str(fname) = r[c_fam] else { return .None }
+        let .Str(seq) = r[c_seq] else { return .None }
+        let product: Option<str> = match r[c_prod] {
+            .Str(s) => .Some(s.clone())
+            .Null => .None
+            _ => return .None
+        }
+        let attrs: u32 = match r[c_attr] {
+            .Null => 0u32
+            .Int(n) => if n < 0i32 { return .None } else { n.cast_unsigned() }
+            _ => return .None
+        }
+        let .Some(fam) = patch_family_new(fname.clone(), product, seq.clone(), attrs) else { return .None }
+        out.push(move fam)
+    }
+    .Some(move out)
+}
+
+priv fn msp_targets_rtm(db: MsiDatabase) -> Option<bool> {
+    let .Some(tbl) = db.tables.get_view("MsiPatchMetadata") else { return .Some(false) }
+    let .Some(c_co) = tbl.col_index("Company") else { return .None }
+    let .Some(c_pr) = tbl.col_index("Property") else { return .None }
+    let .Some(c_va) = tbl.col_index("Value") else { return .None }
+    for ri in 0u64..tbl.rows.len() {
+        let r = tbl.rows[ri]
+        if c_co >= r.len() || c_pr >= r.len() || c_va >= r.len() { return .None }
+        if r[c_co] is .Null {
+            let .Str(prop) = r[c_pr] else { return .None }
+            if prop == "MinorUpdateTargetRTM" {
+                let .Str(val) = r[c_va] else { return .None }
+                if val == "1" { return .Some(true) }
+                if val == "0" { return .Some(false) }
+                return .None
+            }
+        }
+    }
+    .Some(false)
+}
+
+/// Decode an MSP patch CFB image into `(PatchDesc, primary_substorage_names)`.
+pub fn msp_decode(bytes: [u8]) -> Option<(PatchDesc, Vec<str>)> needs { MsiCHost } {
+    let .Some(st) = CfbStorage.open(bytes) else { return .None }
+    if !bytes_eq_16(st.clsid, CLSID_PATCH) { return .None }
+    let .Some(summary) = st.read_stream(SUMMARY_STREAM_NAME, false) else { return .None }
+    if summary.len() > MSI_MAX_XML { return .None }
+    let .Some(props) = compound_summary(summary.view_of()) else { return .None }
+    let .Some(rev) = summary_get_str(props, 9u32) else { return .None }
+    if !str_is_ascii(rev) || rev.is_empty() || (rev.len() % 38u64) != 0u64 { return .None }
+    let .Some(id) = normalized_guid_code(rev[0u64..38u64].clone()) else { return .None }
+    let obsolete: Vec<str> = []
+    let off: u64 = 38u64
+    while off < rev.len() {
+        let .Some(oid) = normalized_guid_code(rev[off..(off + 38u64)].clone()) else { return .None }
+        obsolete.push(move oid)
+        off += 38u64
+    }
+    let .Some(prod_str) = summary_get_str(props, 7u32) else { return .None }
+    let prod_parts = prod_str.split(";")
+    let products: Vec<str> = Vec.with_capacity(prod_parts.len())
+    for i in 0u64..prod_parts.len() {
+        let .Some(g) = normalized_guid_code(prod_parts[i]) else { return .None }
+        products.push(move g)
+    }
+    let .Some(tx_list) = summary_get_str(props, 8u32) else { return .None }
+    let .Some((targets, names)) = msp_decode_transforms(bytes, tx_list) else { return .None }
+    let families: Vec<PatchFamily> = []
+    let targets_rtm = false
+    if st.has_stream("_Tables", true) {
+        let .Some(db) = compound_open_patch_database(bytes) else { return .None }
+        let .Some(fams) = msp_sequence_rows(db) else { return .None }
+        let .Some(rtm) = msp_targets_rtm(db) else { return .None }
+        families = move fams
+        targets_rtm = rtm
+    } else {
+        let tnames = st.table_names()
+        for tn in tnames {
+            if tn != "_StringPool" && tn != "_StringData" { return .None }
+        }
+    }
+    let .Some(engine) = prop_u32_opt(props, 15u32) else { return .None }
+    let .Some(checked) = patch_desc_checked(PatchDesc {
+        id: move id
+        engine
+        targets_rtm
+        products: move products
+        targets: move targets
+        obsolete: move obsolete
+        families: move families
+    }) else { return .None }
+    .Some((move checked, move names))
+}
+
+// ---------------------------------------------------------------------------
+// Source loading, cross-slice helpers, and exported Win64 APIs
+// ---------------------------------------------------------------------------
+
+priv fn read_patch_source(filename: str, mut budget: u64, limit: u64) -> Result<Vec<u8>, u32> needs { MsiCHost } {
+    if filename.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let last = filename.byte(filename.len() - 1u64)
+    if last == '\\' || last == '/' { return .Err(ERROR_INVALID_PARAMETER) }
+    let abs = match MsiCHost.path_to_absolute(filename) {
+        .Some(a) => move a
+        .None => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let .Some((folder, leaf)) = rsplit_once_byte(abs, '\\') else { return .Err(ERROR_PATH_NOT_FOUND) }
+    if !valid_leaf(leaf) { return .Err(ERROR_FILE_NOT_FOUND) }
+    let fdir = folder.clone()
+    fdir.push("\\")
+    let cap = min_u64(budget, limit)
+    let data = match MsiCHost.fs_archive_read_file(fdir, .None, .None, leaf, cap) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(if e == ERROR_OUTOFMEMORY { e } else { ERROR_FILE_NOT_FOUND })
+    }
+    charge_budget(mut budget, data.len())?
+    .Ok(move data)
+}
+
+priv fn msp_read_file(filename: str, mut budget: u64) -> Result<PatchDesc, u32> needs { MsiCHost } {
+    let bytes = match read_patch_source(filename, mut budget, MSI_MAX_SOURCES) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND { ERROR_PATCH_PACKAGE_OPEN_FAILED } else { e })
+    }
+    match msp_decode(bytes.view_of()) {
+        .Some((p, _)) => .Ok(move p)
+        .None => .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+}
+
+priv fn product_from_db(db: MsiDatabase) -> Result<ProductIdent, u32> {
+    let .Some(raw_code) = db.get_property("ProductCode") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let .Some(code) = normalized_guid_code(raw_code) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let .Some(raw_ver) = db.get_property("ProductVersion") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let .Some(version) = parse_msi_version(raw_ver) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let language: Option<u16> = match db.get_property("ProductLanguage") {
+        .Some(s) => match parse_u16_ascii(s) { .Some(v) => .Some(v), .None => return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        .None => .None
+    }
+    let upgrade: Option<str> = match db.get_property("UpgradeCode") {
+        .Some(s) => match normalized_guid_code(s) { .Some(g) => .Some(move g), .None => return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        .None => .None
+    }
+    .Ok(ProductIdent { code: move code, version, language, upgrade: move upgrade })
+}
+
+priv fn product_load_file(filename: str) -> Result<ProductIdent, u32> needs { MsiCHost } {
+    if filename.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let bytes = match MsiCHost.fs_read_location_bytes(filename, MSI_MAX_SOURCES) {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e != ERROR_OPEN_FAILED { return .Err(e) }
+            return match MsiCHost.fs_location_exists(filename) {
+                .None => .Err(ERROR_PATH_NOT_FOUND)
+                .Some(false) => .Err(ERROR_FILE_NOT_FOUND)
+                .Some(true) => .Err(ERROR_INSTALL_PACKAGE_OPEN_FAILED)
+            }
+        }
+    }
+    let .Some(db) = compound_open_database(bytes.view_of(), .Some(filename.clone())) else {
+        return .Err(ERROR_INSTALL_PACKAGE_OPEN_FAILED)
+    }
+    product_from_db(db)
+}
+
+priv fn resolve_installed(product: str, user: Option<str>, context: u32, mut budget: u64) -> Result<(ProductIdent, Vec<PatchDesc>), u32> needs { MsiCHost } {
+    let bad_user = if user is .Some(u) {
+        u.is_empty() || ascii_eq_ignore_case(u, "S-1-1-0") || ascii_eq_ignore_case(u, "S-1-5-18")
+    } else {
+        false
+    }
+    if !is_valid_guid_braced(product) || (context != 1u32 && context != 2u32 && context != 4u32) || (context == 4u32 && user.is_some()) || bad_user {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let path = match MsiCHost.reg_product_property(product, user, .Some(context), "LocalPackage") {
+        .Ok(p) => move p
+        .Err(e) => return .Err(if e == ERROR_UNKNOWN_PROPERTY { ERROR_BAD_CONFIGURATION } else { e })
+    }
+    if !valid_cache_path(path) { return .Err(ERROR_BAD_CONFIGURATION) }
+    let base = product_load_file(path)?
+    if !ascii_eq_ignore_case(base.code, product) { return .Err(ERROR_BAD_CONFIGURATION) }
+    let applied_rows = MsiCHost.reg_applied_patches(product, user, context)?
+    let applied: Vec<PatchDesc> = []
+    for row in applied_rows {
+        if applied.len() == PATCH_MAX_ENTRIES { return .Err(ERROR_OUTOFMEMORY) }
+        if !valid_cache_path(row.local_package) { return .Err(ERROR_BAD_CONFIGURATION) }
+        let patch = match msp_read_file(row.local_package, mut budget) {
+            .Ok(p) => move p
+            .Err(e) => return .Err(if e == ERROR_PATCH_PACKAGE_OPEN_FAILED { ERROR_UNKNOWN_PATCH } else { ERROR_BAD_CONFIGURATION })
+        }
+        if !ascii_eq_ignore_case(row.id, patch.id) { return .Err(ERROR_BAD_CONFIGURATION) }
+        applied.push(move patch)
+    }
+    .Ok((move base, move applied))
+}
+
+priv fn determine_inner(count: u32, info: u64, wide: bool, by_installed: bool, first_ptr: u64, user_ptr: u64, context: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let n = count.to_u64()
+    if n == 0u64 || n > PATCH_MAX_ENTRIES || info == 0u64 { return ERROR_INVALID_PARAMETER }
+    let len = n * PATCH_INFO_SIZE
+    if MsiCHost.guest_inaccessible(info, len, false) || MsiCHost.guest_inaccessible(info, len, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let positions: Vec<PatchPosition> = Vec.with_capacity(n)
+    for _ in 0u64..n { positions.push(PatchPosition { order: PATCH_NO_ORDER, status: ERROR_SUCCESS }) }
+    let budget = MSI_MAX_SOURCES
+    let resolved: Result<(ProductIdent, Vec<PatchDesc>), u32> = if !by_installed {
+        match read_input_text(first_ptr, wide, MSI_MAX_STR) {
+            .Ok(name) => match product_load_file(name) { .Ok(p) => .Ok((move p, [])), .Err(e) => .Err(e) }
+            .Err(e) => .Err(e)
+        }
+    } else {
+        match read_input_text(first_ptr, wide, 39u64) {
+            .Err(e) => .Err(e)
+            .Ok(code) => {
+                let ures: Result<Option<str>, u32> = if user_ptr == 0u64 {
+                    .Ok(.None)
+                } else {
+                    match read_input_text(user_ptr, wide, 256u64) { .Ok(u) => .Ok(.Some(move u)), .Err(e) => .Err(e) }
+                }
+                match ures {
+                    .Ok(uopt) => resolve_installed(code, uopt, context, mut budget)
+                    .Err(e) => .Err(e)
+                }
+            }
+        }
+    }
+    let err: u32 = match resolved {
+        .Err(e) => e
+        .Ok((base, patches)) => {
+            let installed = patches.len()
+            let first_err: Option<u32> = .None
+            for i in 0u64..n {
+                let p_va = info + (i * PATCH_INFO_SIZE)
+                let input_ptr = rd_u64(p_va) ?? 0u64
+                let kind = rd_u32(p_va + 8u64) ?? 0xFFFF_FFFFu32
+                let pres: Result<PatchDesc, u32> = if kind == 0u32 {
+                    match read_input_text(input_ptr, wide, MSI_MAX_STR) {
+                        .Ok(s) => msp_read_file(s, mut budget)
+                        .Err(e) => .Err(e)
+                    }
+                } else if kind == 1u32 {
+                    match read_input_text(input_ptr, wide, MSI_MAX_STR) {
+                        .Err(e) => .Err(e)
+                        .Ok(s) => match read_patch_source(s, mut budget, MSI_MAX_XML) {
+                            .Err(e) => .Err(if e == ERROR_OUTOFMEMORY && budget >= MSI_MAX_XML { ERROR_INVALID_PATCH_XML } else { e })
+                            .Ok(bytes) => match decode_xml_bytes(bytes.view_of()) {
+                                .Some(txt) => patch_xml_parse(txt)
+                                .None => .Err(ERROR_INVALID_PATCH_XML)
+                            }
+                        }
+                    }
+                } else if kind == 2u32 {
+                    match read_input_text(input_ptr, wide, MSI_MAX_XML + 1u64) {
+                        .Err(e) => .Err(e)
+                        .Ok(s) => match charge_budget(mut budget, s.len()) {
+                            .Ok(()) => patch_xml_parse(s)
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                } else {
+                    .Err(ERROR_INVALID_PARAMETER)
+                }
+                match pres {
+                    .Ok(patch) => patches.push(move patch)
+                    .Err(e) => {
+                        positions[i].status = e
+                        if first_err.is_none() { first_err = .Some(e) }
+                    }
+                }
+            }
+            match first_err {
+                .Some(e) => e
+                .None => match sequence_patches(base, patches.view_of(), installed, mut positions) {
+                    .Ok(()) => ERROR_SUCCESS
+                    .Err(e) => e
+                }
+            }
+        }
+    }
+    let specific = for i in 0u64..n { if positions[i].status != ERROR_SUCCESS { break true } } else { false }
+    for i in 0u64..n {
+        let ord = positions[i].order
+        let st = positions[i].status
+        if err != ERROR_SUCCESS {
+            ord = PATCH_NO_ORDER
+            if !specific { st = err }
+        }
+        let p_va = info + (i * PATCH_INFO_SIZE)
+        let _ = wr_u32(p_va + 12u64, ord)
+        let _ = wr_u32(p_va + 16u64, st)
+    }
+    err
+}
+
+pub fn api_msi_determine_applicable_patches_a(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    determine_inner(count, info, false, false, pkg, 0u64, 0u32)
+}
+
+pub fn api_msi_determine_applicable_patches_w(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    determine_inner(count, info, true, false, pkg, 0u64, 0u32)
+}
+
+pub fn api_msi_determine_patch_sequence_a(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    determine_inner(count, info, false, true, prod, user, ctx)
+}
+
+pub fn api_msi_determine_patch_sequence_w(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    determine_inner(count, info, true, true, prod, user, ctx)
+}
+
+priv fn extract_xml_impl(path: u64, reserved: u32, buffer: u64, size: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if reserved != 0u32
+        || size == 0u64
+        || MsiCHost.guest_inaccessible(size, 4u64, true)
+        || (buffer != 0u64 && MsiCHost.guest_inaccessible(size, 4u64, false))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let budget = MSI_MAX_SOURCES
+    let path_str = match read_input_text(path, wide, MSI_MAX_STR) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let info = match msp_read_file(path_str, mut budget) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let content = patch_xml_render(info)
+    if content.len() > MSI_MAX_XML { return ERROR_OUTOFMEMORY }
+    if buffer != 0u64 {
+        let cap = (rd_u32(size) ?? 0u32).to_u64()
+        let count = min_u64(cap, content.len() + 1u64)
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        let .Some(span) = checked_mul64(count, unit) else { return ERROR_INVALID_PARAMETER }
+        if MsiCHost.guest_inaccessible(buffer, span, true) { return ERROR_INVALID_PARAMETER }
+    }
+    if wide { write_msi_string_w(content, buffer, size) } else { write_msi_string_a(content, buffer, size) }
+}
+
+pub fn api_msi_extract_patch_xml_data_a(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    extract_xml_impl(path, reserved, buffer, size, false)
+}
+
+pub fn api_msi_extract_patch_xml_data_w(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    extract_xml_impl(path, reserved, buffer, size, true)
+}
+
+/// Validate an MSP image and return `(patch_guid, target_product_codes)`.
+pub fn patch_identity(bytes: [u8]) -> Result<(str, Vec<str>), u32> needs { MsiCHost } {
+    let .Some((patch, _)) = msp_decode(bytes) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if patch.engine == 0u32 { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if patch.engine > 5u32 { return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED) }
+    for i in 0u64..patch.targets.len() {
+        if patch.targets[i].engine > 500u32 { return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED) }
+    }
+    .Ok((move patch.id, move patch.products))
+}
+
+@derive(Eq, Show)
+pub struct PatchPlanStep {
+    pub patch_index: u64
+    pub substorage: str
+}
+
+/// Shared with `MsiGetPatchFileList`: return primary substorage names in application order.
+pub fn patch_plan(db: MsiDatabase, inputs: [Vec<u8>]) -> Result<Vec<PatchPlanStep>, u32> needs { MsiCHost } {
+    if inputs.len() > PATCH_MAX_ENTRIES { return .Err(ERROR_INVALID_PARAMETER) }
+    let current = product_from_db(db)?
+    let patches: Vec<PatchDesc> = []
+    let names: Vec<Vec<str>> = []
+    for i in 0u64..inputs.len() {
+        let .Some((p, sn)) = msp_decode(inputs[i].view_of()) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        patches.push(move p)
+        names.push(move sn)
+    }
+    let positions: Vec<PatchPosition> = Vec.with_capacity(inputs.len())
+    for _ in 0u64..inputs.len() { positions.push(PatchPosition { order: PATCH_NO_ORDER, status: ERROR_SUCCESS }) }
+    sequence_patches(current, patches.view_of(), 0u64, mut positions)?
+    let ordered: Vec<(u32, u64)> = []
+    for i in 0u64..positions.len() {
+        if positions[i].order != PATCH_NO_ORDER { ordered.push((positions[i].order, i)) }
+    }
+    ordered.sort_by { a, b =>
+        let (ao, _) = a
+        let (bo, _) = b
+        if ao < bo { .Less } else if ao > bo { .Greater } else { .Equal }
+    }
+    let plan: Vec<PatchPlanStep> = []
+    for oi in 0u64..ordered.len() {
+        let (_, pi) = ordered[oi]
+        let found: Option<u64> = .None
+        for ti in 0u64..patches[pi].targets.len() {
+            if patch_target_matches(patches[pi].targets[ti], current) {
+                if found.is_some() { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+                found = .Some(ti)
+            }
+        }
+        let .Some(tj) = found else { return .Err(ERROR_PATCH_TARGET_NOT_FOUND) }
+        current = patch_target_result(patches[pi].targets[tj], current)?
+        plan.push(PatchPlanStep { patch_index: pi, substorage: names[pi][tj].clone() })
+    }
+    .Ok(move plan)
+}

@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Table updates and row modification (`MsiViewModify`) adapted from Wine
+// 12.0-rc2 dlls/msi/{create,alter,insert,update,delete,msiquery,select,table,
+// where}.c and tests/db.c. Copyright Mike McCormack and CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/view/{execute,modify}.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv fn resolve_unique_cols(tbl: MsiTable, names: [str]) -> Result<Vec<u64>, u32> {
+    let cols: Vec<u64> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        let .Some(ci) = tbl.col_index(names[i]) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        for j in 0u64..cols.len() {
+            if cols[j] == ci { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        }
+        cols.push(ci)
+    }
+    .Ok(move cols)
+}
+
+/// Validate command syntax against `db` schema and return projection info.
+pub fn exec_schema(db: MsiDatabase, cmd: SqlCommand) -> Result<(Vec<MsiColumn>, Vec<ColRef>), u32> {
+    match cmd {
+        .Create { table, .. } => {
+            if view_reserved(table.name) || db.find_table_key(table.name).is_some() {
+                return .Err(ERROR_BAD_QUERY_SYNTAX)
+            }
+        }
+        .Drop(name) => {
+            let _ = view_table(db, name)?
+        }
+        .Alter { table, op } => {
+            let t = view_table(db, table)?
+            if op is .Add { column, .. } {
+                let has_temp = for i in 0u64..t.columns.len() {
+                    if is_temp_column(t.columns[i]) { break true }
+                } else { false }
+                if t.columns.len() >= 255u64 || t.col_index(column.name).is_some() || (!is_temp_column(column) && has_temp) {
+                    return .Err(ERROR_BAD_QUERY_SYNTAX)
+                }
+            }
+        }
+        .Insert { table, columns, values, .. } => {
+            let t = view_table(db, table)?
+            if columns.is_empty() {
+                if values.len() != t.columns.len() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            } else {
+                let _ = resolve_unique_cols(t, columns.view_of())?
+            }
+        }
+        .Select { tables, columns, filter, order, .. } => {
+            return select_schema(db, tables.view_of(), columns.view_of(), filter, order.view_of())
+        }
+        .Update { table, set, filter } => {
+            let t = view_table(db, table)?
+            let cnames: Vec<str> = Vec.with_capacity(set.len())
+            for i in 0u64..set.len() { cnames.push(set[i].column.clone()) }
+            let ids = resolve_unique_cols(t, cnames.view_of())?
+            for i in 0u64..ids.len() {
+                if t.columns[ids[i]].is_key { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            }
+            let empty: Vec<FieldVal> = []
+            let _ = bind_where_single(t, filter, empty.view_of())?
+        }
+        .Delete { table, filter } => {
+            let t = view_table(db, table)?
+            let empty: Vec<FieldVal> = []
+            let _ = bind_where_single(t, filter, empty.view_of())?
+        }
+    }
+    .Ok(([], []))
+}
+
+priv fn eval_sql_value(input: SqlValue, args: [FieldVal]) -> Result<FieldVal, u32> {
+    match input {
+        .Constant(v) => .Ok(field_clone(v))
+        .Parameter(i) => {
+            if i < args.len() { .Ok(field_clone(args[i])) } else { .Err(ERROR_INVALID_PARAMETER) }
+        }
+        .Field(_) => .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+}
+
+priv fn exec_alter(mut db: MsiDatabase, mut sql: SqlState, name: str, op: AlterOp) -> Result<(), u32> {
+    let .Some(key) = db.find_table_key(name) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let .Some(tbl) = db.tables.remove(key) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    if ascii_eq_ignore_case(key, "_TransformView") && !tbl.persistent && (op is .Free) {
+        sql_state_reset(mut sql, key)
+        return .Ok(())
+    }
+    if db.read_only || view_reserved(name) {
+        db.tables.insert(move key, move tbl)
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let ts = match sql.tables.remove(key) {
+        .Some(v) => move v
+        .None => TableSqlState.new(0u64)
+    }
+    let keep = true
+    let do_replace = false
+    let err: Option<u32> = .None
+    match op {
+        .Hold => {
+            if ts.holds == 0xFFFF_FFFFu32 {
+                err = .Some(ERROR_FUNCTION_FAILED)
+            } else {
+                ts.holds += 1u32
+            }
+        }
+        .Free => {
+            if ts.holds == 0u32 {
+                err = .Some(ERROR_FUNCTION_FAILED)
+            } else {
+                ts.holds -= 1u32
+                if ts.holds == 0u32 {
+                    let count: u64 = 0u64
+                    while count < tbl.columns.len() && !is_temp_column(tbl.columns[count]) {
+                        count += 1u64
+                    }
+                    if count == 0u64 {
+                        keep = false
+                    } else if count < tbl.columns.len() {
+                        let kept_cols: Vec<MsiColumn> = Vec.with_capacity(count)
+                        for i in 0u64..count { kept_cols.push(tbl.columns[i].clone_col()) }
+                        tbl.columns = move kept_cols
+                        for row in mut tbl.rows {
+                            let nr: Vec<FieldVal> = Vec.with_capacity(count)
+                            for ci in 0u64..count { nr.push(field_clone(row[ci])) }
+                            row = move nr
+                        }
+                        do_replace = true
+                    }
+                }
+            }
+        }
+        .Add { column, hold } => {
+            if !tbl.rows.is_empty() && !column.col_type.is_empty() && is_ascii_lower(column.col_type.byte(0u64)) {
+                err = .Some(ERROR_FUNCTION_FAILED)
+            } else if hold && ts.holds == 0xFFFF_FFFFu32 {
+                err = .Some(ERROR_FUNCTION_FAILED)
+            } else {
+                if hold { ts.holds += 1u32 }
+                if !(is_temp_column(column) && ts.holds == 0u32) {
+                    tbl.columns.push(column.clone_col())
+                    for row in mut tbl.rows {
+                        row.push(.Null)
+                    }
+                }
+            }
+        }
+    }
+    sql.tables.insert(key.clone(), move ts)
+    if err is .Some(e) {
+        db.tables.insert(move key, move tbl)
+        return .Err(e)
+    }
+    if keep {
+        if do_replace {
+            sql_state_replace(mut sql, tbl)
+        }
+        db.tables.insert(move key, move tbl)
+    } else {
+        sql_state_reset(mut sql, key)
+    }
+    .Ok(())
+}
+
+/// Insert one row into `table`, updating `sql` serial identity.
+pub fn exec_insert_row(mut tbl: MsiTable, mut sql: SqlState, move row: Vec<FieldVal>, temporary: bool) -> Result<RowId, u32> {
+    normalize_row(tbl, mut row)?
+    let target = view_row_key(tbl, row.view_of())
+    if target.is_empty() || view_find_row(tbl, target.view_of()).is_some() {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let idx = tbl.rows.len()
+    let sig = encode_field_key(target.view_of())
+    tbl.rows.push(move row)
+    sql_state_insert(mut sql, tbl.name, sig, temporary)
+    .Ok(row_id_new(sql, tbl, idx))
+}
+
+/// Apply a DDL or DML SQL command (`CREATE`/`DROP`/`ALTER`/`INSERT`/`UPDATE`/`DELETE`).
+pub fn exec_change(mut db: MsiDatabase, mut sql: SqlState, cmd: SqlCommand, args: [FieldVal]) -> Result<(), u32> {
+    match cmd {
+        .Create { table, hold } => {
+            if db.read_only { return .Err(ERROR_ACCESS_DENIED) }
+            let tname = table.name.clone()
+            sql_state_reset(mut sql, tname)
+            if hold {
+                if sql.tables.remove(tname) is .Some(ts) {
+                    ts.holds = 1u32
+                    sql.tables.insert(tname.clone(), move ts)
+                }
+            }
+            let created = table.clone_table()
+            if !hold {
+                let kept: Vec<MsiColumn> = []
+                for i in 0u64..created.columns.len() {
+                    if !is_temp_column(created.columns[i]) {
+                        kept.push(created.columns[i].clone_col())
+                    }
+                }
+                created.columns = move kept
+            }
+            if !created.columns.is_empty() {
+                db.tables.insert(move tname, move created)
+            }
+        }
+        .Drop(name) => {
+            if db.read_only || view_reserved(name) { return .Err(ERROR_ACCESS_DENIED) }
+            let .Some(key) = db.find_table_key(name) else { return .Err(ERROR_INVALID_TABLE) }
+            let _ = db.tables.remove(key)
+            sql_state_reset(mut sql, key)
+        }
+        .Alter { table, op } => return exec_alter(mut db, mut sql, table, op)
+        .Insert { table, columns, values, temporary } => {
+            if db.read_only || view_reserved(table) { return .Err(ERROR_ACCESS_DENIED) }
+            let .Some(key) = db.find_table_key(table) else { return .Err(ERROR_INVALID_TABLE) }
+            let .Some(tbl) = db.tables.remove(key) else { return .Err(ERROR_INVALID_TABLE) }
+            let ids_res: Result<Vec<u64>, u32> = if columns.is_empty() {
+                let all: Vec<u64> = []
+                for i in 0u64..tbl.columns.len() { all.push(i) }
+                .Ok(move all)
+            } else {
+                resolve_unique_cols(tbl, columns.view_of())
+            }
+            let ids = match ids_res {
+                .Ok(v) => move v
+                .Err(e) => { db.tables.insert(move key, move tbl); return .Err(e) }
+            }
+            let row: Vec<FieldVal> = Vec.with_capacity(tbl.columns.len())
+            for _ in 0u64..tbl.columns.len() { row.push(.Null) }
+            let budget = MSI_MEM_BUDGET
+            let res: Result<(), u32> = .Ok(())
+            for i in 0u64..ids.len() {
+                match eval_sql_value(values[i], args) {
+                    .Err(e) => { res = .Err(e); break }
+                    .Ok(fv) => {
+                        if view_charge_field(mut budget, fv) is .Err(e) { res = .Err(e); break }
+                        row[ids[i]] = move fv
+                    }
+                }
+            }
+            if res is .Ok(()) {
+                if exec_insert_row(mut tbl, mut sql, move row, temporary) is .Err(e) {
+                    res = .Err(e)
+                }
+            }
+            db.tables.insert(move key, move tbl)
+            return res
+        }
+        .Update { table, set, filter } => {
+            if db.read_only || view_reserved(table) { return .Err(ERROR_ACCESS_DENIED) }
+            let .Some(key) = db.find_table_key(table) else { return .Err(ERROR_INVALID_TABLE) }
+            let .Some(tbl) = db.tables.remove(key) else { return .Err(ERROR_INVALID_TABLE) }
+            let res = exec_update_table(mut tbl, set.view_of(), filter, args)
+            db.tables.insert(move key, move tbl)
+            return res
+        }
+        .Delete { table, filter } => {
+            if db.read_only || view_reserved(table) { return .Err(ERROR_ACCESS_DENIED) }
+            let .Some(key) = db.find_table_key(table) else { return .Err(ERROR_INVALID_TABLE) }
+            let .Some(tbl) = db.tables.remove(key) else { return .Err(ERROR_INVALID_TABLE) }
+            let res = exec_delete_table(mut tbl, mut sql, filter, args)
+            db.tables.insert(move key, move tbl)
+            return res
+        }
+        .Select { .. } => return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    .Ok(())
+}
+
+priv struct ColUpdate {
+    col: u64
+    val: FieldVal
+}
+
+priv fn exec_update_table(mut tbl: MsiTable, set: [SetClause], filter: FilterTree, args: [FieldVal]) -> Result<(), u32> {
+    let pred = bind_where_single(tbl, filter, args)?
+    let cnames: Vec<str> = Vec.with_capacity(set.len())
+    for i in 0u64..set.len() { cnames.push(set[i].column.clone()) }
+    let ids = resolve_unique_cols(tbl, cnames.view_of())?
+    let updates: Vec<ColUpdate> = Vec.with_capacity(set.len())
+    for i in 0u64..set.len() {
+        let ci = ids[i]
+        let v = eval_sql_value(set[i].value, args)?
+        if validate_field(tbl.columns[ci], mut v).is_err() {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        updates.push(ColUpdate { col: ci, val: move v })
+    }
+    let budget = MSI_MEM_BUDGET
+    let matched: Vec<u64> = []
+    for ri in 0u64..tbl.rows.len() {
+        if condition_includes(pred, tbl.rows[ri].view_of()) {
+            if tbl.rows[ri].len() != tbl.columns.len() { return .Err(ERROR_FUNCTION_FAILED) }
+            for ui in 0u64..updates.len() {
+                view_charge_field(mut budget, updates[ui].val)?
+            }
+            matched.push(ri)
+        }
+    }
+    for mi in 0u64..matched.len() {
+        let ri = matched[mi]
+        for ui in 0u64..updates.len() {
+            tbl.rows[ri][updates[ui].col] = field_clone(updates[ui].val)
+        }
+    }
+    .Ok(())
+}
+
+priv fn exec_delete_table(mut tbl: MsiTable, mut sql: SqlState, filter: FilterTree, args: [FieldVal]) -> Result<(), u32> {
+    let pred = bind_where_single(tbl, filter, args)?
+    let kept: Vec<Vec<FieldVal>> = []
+    for ri in 0u64..tbl.rows.len() {
+        if condition_includes(pred, tbl.rows[ri].view_of()) {
+            let k = view_row_key(tbl, tbl.rows[ri].view_of())
+            sql_state_forget(mut sql, tbl.name, encode_field_key(k.view_of()))
+        } else {
+            kept.push(row_clone(tbl.rows[ri].view_of()))
+        }
+    }
+    tbl.rows = move kept
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `MsiViewModify` implementation (`view/modify.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct TablePatch {
+    key: str
+    index: u64
+    fields: Vec<ColUpdate>
+}
+
+priv fn modify_update(
+    mut db: MsiDatabase,
+    sql: SqlState,
+    tables: [str],
+    columns: [ColRef],
+    record: MsiRecord,
+    ids: [RowId],
+) -> Result<(), u32> {
+    if tables.len() != ids.len() { return .Err(ERROR_FUNCTION_FAILED) }
+    let changes: Vec<TablePatch> = []
+    for src in 0u64..tables.len() {
+        let .Some(tkey) = db.find_table_key(tables[src]) else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(tbl) = db.tables.get_view(tkey) else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(index) = row_id_locate(ids[src], sql, tbl) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if tbl.rows[index].len() != tbl.columns.len() { return .Err(ERROR_FUNCTION_FAILED) }
+        let fields: Vec<ColUpdate> = []
+        for slot in 0u64..columns.len() {
+            if columns[slot].table != src { continue }
+            let ci = columns[slot].col
+            if ci >= tbl.columns.len() { return .Err(ERROR_FUNCTION_FAILED) }
+            let v = field_clone(record.fields[slot + 1u64])
+            if validate_field(tbl.columns[ci], mut v).is_err() { return .Err(ERROR_FUNCTION_FAILED) }
+            if tbl.columns[ci].is_key {
+                if tbl.rows[index][ci] != v { return .Err(ERROR_FUNCTION_FAILED) }
+            } else {
+                fields.push(ColUpdate { col: ci, val: move v })
+            }
+        }
+        changes.push(TablePatch { key: move tkey, index, fields: move fields })
+    }
+    for i in 0u64..changes.len() {
+        let ch = changes[i]
+        let .Some(tbl) = db.tables.remove(ch.key) else { return .Err(ERROR_FUNCTION_FAILED) }
+        for j in 0u64..ch.fields.len() {
+            tbl.rows[ch.index][ch.fields[j].col] = field_clone(ch.fields[j].val)
+        }
+        db.tables.insert(ch.key.clone(), move tbl)
+    }
+    .Ok(())
+}
+
+/// Apply `MsiViewModify` to `view`, returning updated row origin (if any) and
+/// whether `db` was mutated.
+pub struct ModifyOutcome {
+    pub next_origin: Option<Vec<RowId>>
+    pub db_dirty: bool
+}
+
+pub fn modify_apply(
+    mut view: MsiView,
+    mut db: MsiDatabase,
+    mut sql: SqlState,
+    mode: i32,
+    mut record: MsiRecord,
+    origin: Option<Vec<RowId>>,
+) -> Result<ModifyOutcome, u32> {
+    let tables: Vec<str> = match view.query.command {
+        .Select { tables: ts, .. } => clone_str_vec(ts.view_of())
+        _ => return .Err(ERROR_FUNCTION_FAILED)
+    }
+    if !view.executed { return .Err(ERROR_FUNCTION_FAILED) }
+    if mode < MSIMODIFY_SEEK || mode > MSIMODIFY_VALIDATE_DELETE {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if tables.len() != 1u64 && mode != MSIMODIFY_UPDATE && mode != MSIMODIFY_REFRESH {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    if record.field_count().to_u64() < view.columns.len() && mode != MSIMODIFY_VALIDATE_FIELD {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let has_reserved = for i in 0u64..tables.len() {
+        if view_reserved(tables[i]) { break true }
+    } else { false }
+    let read_only_mode = mode == MSIMODIFY_SEEK || mode == MSIMODIFY_REFRESH || (mode >= MSIMODIFY_VALIDATE && mode <= MSIMODIFY_VALIDATE_DELETE)
+    if (db.read_only || has_reserved) && !read_only_mode {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    // Reject stale projection before interpreting fields.
+    for i in 0u64..view.columns.len() {
+        let cr = view.columns[i]
+        let src_tbl = view_source(db, view.snapshots, tables[cr.table])?
+        if cr.col >= src_tbl.columns.len() || src_tbl.columns[cr.col] != view.result_cols[i] {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+    }
+    if mode == MSIMODIFY_REFRESH {
+        let .Some(ids) = origin else { return .Err(ERROR_FUNCTION_FAILED) }
+        if view_project(db, sql, view.snapshots, tables.view_of(), ids.view_of(), view.columns.view_of(), mut record).is_err() {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        return .Ok(ModifyOutcome { next_origin: .None, db_dirty: false })
+    }
+    // Reject duplicate columns in projection.
+    for i in 0u64..view.columns.len() {
+        for j in (i + 1u64)..view.columns.len() {
+            if view.columns[i] == view.columns[j] { return .Err(ERROR_FUNCTION_FAILED) }
+        }
+    }
+    if mode == MSIMODIFY_UPDATE {
+        let .Some(ids) = origin else { return .Err(ERROR_FUNCTION_FAILED) }
+        modify_update(mut db, sql, tables.view_of(), view.columns.view_of(), record, ids.view_of())?
+        return .Ok(ModifyOutcome { next_origin: .None, db_dirty: true })
+    }
+    if view.snapshots.get_view(tables[0u64]) is .Some(snap) {
+        if mode != MSIMODIFY_SEEK { return .Err(ERROR_FUNCTION_FAILED) }
+        let k: Vec<FieldVal> = []
+        for ci in 0u64..snap.columns.len() {
+            if !snap.columns[ci].is_key { continue }
+            let slot_opt: Option<u64> = .None
+            for s in 0u64..view.columns.len() {
+                if view.columns[s].table == 0u64 && view.columns[s].col == ci {
+                    slot_opt = .Some(s); break
+                }
+            }
+            let .Some(slot) = slot_opt else { return .Err(ERROR_FUNCTION_FAILED) }
+            let v = field_clone(record.fields[slot + 1u64])
+            if validate_field(snap.columns[ci], mut v).is_err() { return .Err(ERROR_FUNCTION_FAILED) }
+            k.push(move v)
+        }
+        let .Some(ri) = view_find_row(snap, k.view_of()) else { return .Err(ERROR_FUNCTION_FAILED) }
+        let ids: Vec<RowId> = [row_id_new(sql, snap, ri)]
+        view_project(db, sql, view.snapshots, tables.view_of(), ids.view_of(), view.columns.view_of(), mut record)?
+        return .Ok(ModifyOutcome { next_origin: .Some(move ids), db_dirty: false })
+    }
+    let .Some(tname) = db.find_table_key(tables[0u64]) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let .Some(t_snap) = db.tables.get_view(tname) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let t = t_snap.clone_table()
+    let selected: Set<u64> = Set.new()
+    let row: Vec<FieldVal> = Vec.with_capacity(t.columns.len())
+    for _ in 0u64..t.columns.len() { row.push(.Null) }
+    let pair_n = min_u64(view.columns.len(), if record.fields.len() > 0u64 { record.fields.len() - 1u64 } else { 0u64 })
+    for s in 0u64..pair_n {
+        let ci = view.columns[s].col
+        if ci >= row.len() { return .Err(ERROR_FUNCTION_FAILED) }
+        row[ci] = field_clone(record.fields[s + 1u64])
+        let _ = selected.insert(ci)
+    }
+    let from_orig = mode == MSIMODIFY_VALIDATE || mode == MSIMODIFY_VALIDATE_DELETE || mode == MSIMODIFY_REPLACE || mode == MSIMODIFY_DELETE
+    let orig_idx: Option<u64> = .None
+    let orig_key_sig: str = ""
+    if from_orig {
+        let .Some(ids) = origin else { return .Err(ERROR_FUNCTION_FAILED) }
+        if ids.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(index) = row_id_locate(ids[0u64], sql, t) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if mode == MSIMODIFY_VALIDATE_DELETE {
+            let issues = view.issues
+            view.issues = []
+            let vres = validate_delete_row(db, t, index, mut issues)
+            view.issues = move issues
+            vres?
+            return .Ok(ModifyOutcome { next_origin: .None, db_dirty: false })
+        }
+        if mode == MSIMODIFY_DELETE {
+            sql_state_forget(mut sql, tname, ids[0u64].key_sig)
+            let .Some(tbl_mut) = db.tables.remove(tname) else { return .Err(ERROR_FUNCTION_FAILED) }
+            let next_rows: Vec<Vec<FieldVal>> = []
+            for ri in 0u64..tbl_mut.rows.len() {
+                if ri != index { next_rows.push(row_clone(tbl_mut.rows[ri].view_of())) }
+            }
+            tbl_mut.rows = move next_rows
+            db.tables.insert(move tname, move tbl_mut)
+            return .Ok(ModifyOutcome { next_origin: .None, db_dirty: true })
+        }
+        for ci in 0u64..row.len() {
+            if !selected.contains(ci) {
+                if ci >= t.rows[index].len() { return .Err(ERROR_FUNCTION_FAILED) }
+                row[ci] = field_clone(t.rows[index][ci])
+            }
+        }
+        orig_idx = .Some(index)
+        orig_key_sig = ids[0u64].key_sig.clone()
+    }
+    if mode >= MSIMODIFY_VALIDATE && mode <= MSIMODIFY_VALIDATE_FIELD {
+        let issues = view.issues
+        view.issues = []
+        let vres = validate_row(db, t, mut row, selected, mode, mut issues)
+        view.issues = move issues
+        vres?
+        return .Ok(ModifyOutcome { next_origin: .None, db_dirty: false })
+    }
+    for i in 0u64..t.columns.len() {
+        if !t.columns[i].is_key { continue }
+        if orig_idx.is_none() && !selected.contains(i) { return .Err(ERROR_FUNCTION_FAILED) }
+        let v = field_clone(row[i])
+        if validate_field(t.columns[i], mut v).is_err() { return .Err(ERROR_FUNCTION_FAILED) }
+        row[i] = move v
+    }
+    let target = view_row_key(t, row.view_of())
+    if target.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+    let existing = view_find_row(t, target.view_of())
+    if mode == MSIMODIFY_SEEK {
+        let .Some(ri) = existing else { return .Err(ERROR_FUNCTION_FAILED) }
+        let ids: Vec<RowId> = [row_id_new(sql, t, ri)]
+        view_project(db, sql, view.snapshots, tables.view_of(), ids.view_of(), view.columns.view_of(), mut record)?
+        return .Ok(ModifyOutcome { next_origin: .Some(move ids), db_dirty: false })
+    }
+    if orig_idx is .Some(index) {
+        if existing is .Some(ei) && ei != index { return .Err(ERROR_FUNCTION_FAILED) }
+        normalize_row(t, mut row)?
+        let new_sig = encode_field_key(target.view_of())
+        if new_sig != orig_key_sig {
+            let was_temp = sql_state_row(sql, tname, orig_key_sig).temporary
+            sql_state_forget(mut sql, tname, orig_key_sig)
+            sql_state_insert(mut sql, tname, new_sig, was_temp)
+        }
+        let .Some(tbl_mut) = db.tables.remove(tname) else { return .Err(ERROR_FUNCTION_FAILED) }
+        tbl_mut.rows[index] = move row
+        let next_id = row_id_new(sql, tbl_mut, index)
+        db.tables.insert(move tname, move tbl_mut)
+        return .Ok(ModifyOutcome { next_origin: .Some([move next_id]), db_dirty: true })
+    }
+    if existing is .Some(index) {
+        if mode != MSIMODIFY_ASSIGN && mode != MSIMODIFY_MERGE { return .Err(ERROR_FUNCTION_FAILED) }
+        for ci in 0u64..row.len() {
+            if !selected.contains(ci) {
+                if ci >= t.rows[index].len() { return .Err(ERROR_FUNCTION_FAILED) }
+                row[ci] = field_clone(t.rows[index][ci])
+            }
+        }
+        normalize_row(t, mut row)?
+        if mode == MSIMODIFY_MERGE {
+            if !row_eq(row.view_of(), t.rows[index].view_of()) { return .Err(ERROR_FUNCTION_FAILED) }
+            return .Ok(ModifyOutcome { next_origin: .None, db_dirty: false })
+        }
+        let .Some(tbl_mut) = db.tables.remove(tname) else { return .Err(ERROR_FUNCTION_FAILED) }
+        tbl_mut.rows[index] = move row
+        db.tables.insert(move tname, move tbl_mut)
+        return .Ok(ModifyOutcome { next_origin: .None, db_dirty: true })
+    }
+    let .Some(tbl_mut) = db.tables.remove(tname) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let ins_res = exec_insert_row(mut tbl_mut, mut sql, move row, mode == MSIMODIFY_INSERT_TEMPORARY)
+    db.tables.insert(move tname, move tbl_mut)
+    let id = ins_res?
+    if mode == MSIMODIFY_INSERT || mode == MSIMODIFY_INSERT_TEMPORARY {
+        .Ok(ModifyOutcome { next_origin: .Some([move id]), db_dirty: true })
+    } else {
+        .Ok(ModifyOutcome { next_origin: .None, db_dirty: true })
+    }
+}

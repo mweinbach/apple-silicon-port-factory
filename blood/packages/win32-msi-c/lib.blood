@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Core state (`MsiCState`), dispatch-band constants (slot `0x5A`), Win64 ABI
+// argument envelope, Win32/MSI constants, and shared MSI database/view/UI/
+// offline-context data types for `win32_msi_c`.
+// Derived from crates/win32-rt/src/misc/msi.rs and subdirectories, adapted
+// from Wine 12.0-rc2 include/{msi,msiquery,winerror}.h and dlls/msi/*.c.
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, and the Wine
+// project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_msi_c
+
+/// Package ABI contract version for `win32_msi_c`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const MSI_DLL: str = "msi.dll"
+
+// ---------------------------------------------------------------------------
+// Synthetic dispatch VA band (slot 0x5A: 16 MiB band, stride 16)
+// ---------------------------------------------------------------------------
+
+/// Default synthetic `FnPtr` dispatch base (`0xFFFF_4000_5A00_0000..+0x100_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper limit of the 16 MiB slot-`0x5A` dispatch band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_5B00_0000u64
+/// Number of named `msi.dll` function exports registered by `win32_msi_c`.
+pub const NAMED_EXPORT_COUNT: u64 = 47u64
+/// Number of ordinal-only exports (`0` for `win32_msi_c`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 0u64
+/// Number of `named@ord` fixed ordinals registered by `win32_msi_c`.
+pub const FIXED_ORDINAL_COUNT: u64 = 47u64
+/// Total number of `msi.dll` function exports registered by `win32_msi_c`.
+pub const EXPORT_COUNT: u64 = 47u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of global data exports (`0` for `win32_msi_c`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of forwarded exports (`0` for `win32_msi_c`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+
+/// Byte offset from `RSP` to the 5th Win64 argument in `HostCall` (`[rsp + 0x20]`).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Byte offset from `RSP` to the 5th Win64 argument on raw callee entry (`[rsp + 0x28]`).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Default active code page in `win32-rt` (`UTF-8`).
+pub const ACP_UTF8: u32 = 65001u32
+
+// ---------------------------------------------------------------------------
+// Win32 / Windows Installer status & enum constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_OPEN_FAILED: u32 = 110u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_NO_DATA: u32 = 232u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_INSTALL_FAILURE: u32 = 1603u32
+pub const ERROR_UNKNOWN_PRODUCT: u32 = 1605u32
+pub const ERROR_UNKNOWN_PROPERTY: u32 = 1608u32
+pub const ERROR_BAD_CONFIGURATION: u32 = 1610u32
+pub const ERROR_BAD_QUERY_SYNTAX: u32 = 1615u32
+pub const ERROR_INSTALL_ALREADY_RUNNING: u32 = 1618u32
+pub const ERROR_INSTALL_PACKAGE_OPEN_FAILED: u32 = 1619u32
+pub const ERROR_INSTALL_PACKAGE_INVALID: u32 = 1620u32
+pub const ERROR_INSTALL_TRANSFORM_FAILURE: u32 = 1624u32
+pub const ERROR_FUNCTION_NOT_CALLED: u32 = 1626u32
+pub const ERROR_FUNCTION_FAILED: u32 = 1627u32
+pub const ERROR_INVALID_TABLE: u32 = 1628u32
+pub const ERROR_DATATYPE_MISMATCH: u32 = 1629u32
+pub const ERROR_PATCH_PACKAGE_OPEN_FAILED: u32 = 1635u32
+pub const ERROR_PATCH_PACKAGE_INVALID: u32 = 1636u32
+pub const ERROR_PATCH_PACKAGE_UNSUPPORTED: u32 = 1637u32
+pub const ERROR_PATCH_TARGET_NOT_FOUND: u32 = 1642u32
+pub const ERROR_UNKNOWN_PATCH: u32 = 1647u32
+pub const ERROR_PATCH_NO_SEQUENCE: u32 = 1648u32
+pub const ERROR_INVALID_PATCH_XML: u32 = 1650u32
+
+pub const MSI_NULL_INTEGER: i32 = std.i32.MIN
+pub const MSIRECORD_MAXFIELDS: u32 = 65535u32
+
+pub const MSICONDITION_FALSE: i32 = 0i32
+pub const MSICONDITION_TRUE: i32 = 1i32
+pub const MSICONDITION_NONE: i32 = 2i32
+pub const MSICONDITION_ERROR: i32 = 3i32
+
+pub const MSIMODIFY_SEEK: i32 = -1i32
+pub const MSIMODIFY_REFRESH: i32 = 0i32
+pub const MSIMODIFY_INSERT: i32 = 1i32
+pub const MSIMODIFY_UPDATE: i32 = 2i32
+pub const MSIMODIFY_ASSIGN: i32 = 3i32
+pub const MSIMODIFY_REPLACE: i32 = 4i32
+pub const MSIMODIFY_MERGE: i32 = 5i32
+pub const MSIMODIFY_DELETE: i32 = 6i32
+pub const MSIMODIFY_INSERT_TEMPORARY: i32 = 7i32
+pub const MSIMODIFY_VALIDATE: i32 = 8i32
+pub const MSIMODIFY_VALIDATE_NEW: i32 = 9i32
+pub const MSIMODIFY_VALIDATE_FIELD: i32 = 10i32
+pub const MSIMODIFY_VALIDATE_DELETE: i32 = 11i32
+
+pub const MSIDBERROR_NOERROR: i32 = 0i32
+pub const MSIDBERROR_DUPLICATEKEY: i32 = 1i32
+pub const MSIDBERROR_REQUIRED: i32 = 2i32
+pub const MSIDBERROR_BADLINK: i32 = 3i32
+pub const MSIDBERROR_OVERFLOW: i32 = 4i32
+pub const MSIDBERROR_UNDERFLOW: i32 = 5i32
+pub const MSIDBERROR_NOTINSET: i32 = 6i32
+pub const MSIDBERROR_BADVERSION: i32 = 7i32
+pub const MSIDBERROR_BADCASE: i32 = 8i32
+pub const MSIDBERROR_BADGUID: i32 = 9i32
+pub const MSIDBERROR_BADIDENTIFIER: i32 = 11i32
+pub const MSIDBERROR_BADLANGUAGE: i32 = 12i32
+pub const MSIDBERROR_MISSINGDATA: i32 = 22i32
+pub const MSIDBERROR_BADCATEGORY: i32 = 23i32
+pub const MSIDBERROR_BADKEYTABLE: i32 = 24i32
+pub const MSIDBERROR_BADMAXMINVALUES: i32 = 25i32
+pub const MSIDBERROR_STRINGOVERFLOW: i32 = 28i32
+pub const MSIDBERROR_MOREDATA: i32 = -2i32
+pub const MSIDBERROR_INVALIDARG: i32 = -3i32
+
+pub const MSICOLINFO_NAMES: u32 = 0u32
+pub const MSICOLINFO_TYPES: u32 = 1u32
+
+pub const INSTALLSTATE_INVALIDARG: i32 = -2i32
+pub const INSTALLSTATE_UNKNOWN: i32 = -1i32
+
+pub const INSTALLUILEVEL_NONE: u32 = 2u32
+pub const INSTALLUILEVEL_PROGRESSONLY: u32 = 0x40u32
+
+pub const INSTALLMESSAGE_ERROR: u32 = 0x0100_0000u32
+pub const INSTALLMESSAGE_INFO: u32 = 0x0400_0000u32
+
+/// Shared 256 MiB defensive memory cap for projections, imports, and transforms.
+pub const MSI_MEM_BUDGET: u64 = 256u64 * 1024u64 * 1024u64
+/// Aggregate source budget for patch sequencing (`512 MiB`).
+pub const MSI_MAX_SOURCES: u64 = 512u64 * 1024u64 * 1024u64
+/// Maximum XML input/output size (`4 MiB`).
+pub const MSI_MAX_XML: u64 = 4u64 * 1024u64 * 1024u64
+/// Maximum embedded transform size (`64 MiB`).
+pub const MSI_MAX_TRANSFORM: u64 = 64u64 * 1024u64 * 1024u64
+/// Maximum columns in an MSI table.
+pub const MSI_MAX_COLUMNS: u64 = 255u64
+/// Default bounded scan ceiling for guest strings.
+pub const MSI_MAX_STR: u64 = 32768u64
+
+/// Canonical `\x05SummaryInformation` stream name (without leading `/`).
+pub const SUMMARY_STREAM_NAME: str = "\x05SummaryInformation"
+
+// Transform error-suppression and preview flags (`MSITRANSFORM_ERROR_*`).
+pub const TRANS_ERR_ADD_EXISTING_ROW: i32 = 1i32
+pub const TRANS_ERR_DELETE_MISSING_ROW: i32 = 2i32
+pub const TRANS_ERR_ADD_EXISTING_TABLE: i32 = 4i32
+pub const TRANS_ERR_DELETE_MISSING_TABLE: i32 = 8i32
+pub const TRANS_ERR_UPDATE_MISSING_ROW: i32 = 16i32
+pub const TRANS_ERR_CHANGE_CODEPAGE: i32 = 32i32
+pub const TRANS_ERR_VIEW: i32 = 0x100i32
+pub const TRANS_ERR_SUPPRESS: i32 = 63i32
+
+// Transform and patch validation flags (`MSITRANSFORM_VALIDATE_*`).
+pub const VAL_LANGUAGE: i32 = 1i32
+pub const VAL_PRODUCT: i32 = 2i32
+pub const VAL_PLATFORM: i32 = 4i32
+pub const VAL_MAJOR: i32 = 8i32
+pub const VAL_MINOR: i32 = 16i32
+pub const VAL_UPDATE: i32 = 32i32
+pub const VAL_LESS: i32 = 0x40i32
+pub const VAL_LESS_EQUAL: i32 = 0x80i32
+pub const VAL_EQUAL: i32 = 0x100i32
+pub const VAL_GREATER_EQUAL: i32 = 0x200i32
+pub const VAL_GREATER: i32 = 0x400i32
+pub const VAL_UPGRADE: i32 = 0x800i32
+pub const VAL_RELATIONS: i32 = 0x40i32 | 0x80i32 | 0x100i32 | 0x200i32 | 0x400i32
+pub const VAL_VERSION: i32 = 8i32 | 16i32 | 32i32
+pub const VAL_ALL: i32 = 1i32 | 2i32 | 4i32 | 8i32 | 16i32 | 32i32 | 0x40i32 | 0x80i32 | 0x100i32 | 0x200i32 | 0x400i32 | 0x800i32
+
+// ---------------------------------------------------------------------------
+// Data export & registration contract types
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a global data export (`win32_msi_c` has zero data exports).
+@derive(Eq, Show)
+pub struct MsiCDataExport {
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+}
+
+/// Errors returned by `register_exports_at` on invalid base/stride.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope
+// ---------------------------------------------------------------------------
+
+/// Snapshot of Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and the
+/// guest VA of the 5th stack argument (`index == 4`, right past shadow space).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Read 0-based Win64 argument `index` (unaligned-safe for stack args `>= 4`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Core MSI relational data model
+// ---------------------------------------------------------------------------
+
+/// Single MSI record or table cell value.
+@derive(Eq, Show)
+pub enum FieldVal {
+    Null
+    Int(i32)
+    Str(str)
+    Stream { data: Vec<u8>, pos: u64 }
+}
+
+/// Deep-clone a `FieldVal`.
+pub fn field_clone(v: FieldVal) -> FieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream { data, pos } => .Stream { data: clone_u8_vec(data), pos }
+    }
+}
+
+/// Clone a `Vec<FieldVal>`.
+pub fn row_clone(row: [FieldVal]) -> Vec<FieldVal> {
+    let out: Vec<FieldVal> = Vec.with_capacity(row.len())
+    for i in 0u64..row.len() {
+        out.push(field_clone(row[i]))
+    }
+    move out
+}
+
+/// Compare two rows for exact structural equality (including stream cursors).
+pub fn row_eq(a: [FieldVal], b: [FieldVal]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// MSI record (`fields[0]` is format/key, `fields[1..=n]` are parameters).
+@derive(Eq, Show)
+pub struct MsiRecord {
+    pub fields: Vec<FieldVal>
+}
+
+pub fn MsiRecord.new(param_count: u32) -> MsiRecord {
+    let n = if param_count > MSIRECORD_MAXFIELDS { MSIRECORD_MAXFIELDS.to_u64() } else { param_count.to_u64() }
+    let fields: Vec<FieldVal> = Vec.with_capacity(n + 1u64)
+    for _ in 0u64..(n + 1u64) {
+        fields.push(.Null)
+    }
+    MsiRecord { fields: move fields }
+}
+
+pub fn MsiRecord.clone_rec(r: MsiRecord) -> MsiRecord {
+    MsiRecord { fields: row_clone(r.fields.view_of()) }
+}
+
+pub fn MsiRecord.field_count(r: MsiRecord) -> u32 {
+    if r.fields.len() == 0u64 { 0u32 } else { (r.fields.len() - 1u64).to_u32() }
+}
+
+pub fn MsiRecord.is_null(r: MsiRecord, idx: u64) -> bool {
+    if idx >= r.fields.len() { return true }
+    r.fields[idx] is .Null
+}
+
+pub fn MsiRecord.as_string(r: MsiRecord, idx: u64) -> str {
+    if idx >= r.fields.len() { return "" }
+    match r.fields[idx] {
+        .Str(s) => s.clone()
+        .Int(n) => i32_to_str(n)
+        _ => ""
+    }
+}
+
+pub fn MsiRecord.as_int(r: MsiRecord, idx: u64) -> i32 {
+    if idx >= r.fields.len() { return MSI_NULL_INTEGER }
+    match r.fields[idx] {
+        .Int(n) => n
+        .Str(s) => decimal_integer(s) ?? MSI_NULL_INTEGER
+        _ => MSI_NULL_INTEGER
+    }
+}
+
+/// Column definition inside an `MsiTable`.
+@derive(Eq, Show)
+pub struct MsiColumn {
+    pub name: str
+    pub col_type: str
+    pub is_key: bool
+}
+
+pub fn MsiColumn.clone_col(c: MsiColumn) -> MsiColumn {
+    MsiColumn { name: c.name.clone(), col_type: c.col_type.clone(), is_key: c.is_key }
+}
+
+pub fn cols_clone(cols: [MsiColumn]) -> Vec<MsiColumn> {
+    let out: Vec<MsiColumn> = Vec.with_capacity(cols.len())
+    for i in 0u64..cols.len() {
+        out.push(cols[i].clone_col())
+    }
+    move out
+}
+
+/// In-memory MSI table.
+@derive(Eq, Show)
+pub struct MsiTable {
+    pub name: str
+    pub columns: Vec<MsiColumn>
+    pub rows: Vec<Vec<FieldVal>>
+    pub persistent: bool
+}
+
+pub fn MsiTable.clone_table(t: MsiTable) -> MsiTable {
+    let rows: Vec<Vec<FieldVal>> = Vec.with_capacity(t.rows.len())
+    for i in 0u64..t.rows.len() {
+        rows.push(row_clone(t.rows[i].view_of()))
+    }
+    MsiTable {
+        name: t.name.clone()
+        columns: cols_clone(t.columns.view_of())
+        rows: move rows
+        persistent: t.persistent
+    }
+}
+
+pub fn MsiTable.col_index(t: MsiTable, name: str) -> Option<u64> {
+    for i in 0u64..t.columns.len() {
+        if ascii_eq_ignore_case(t.columns[i].name, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Single `\x05SummaryInformation` property value.
+@derive(Eq, Show)
+pub enum SummaryProp {
+    Int(i32)
+    Str(str)
+    FileTime(u64)
+}
+
+pub fn summary_prop_clone(p: SummaryProp) -> SummaryProp {
+    match p {
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .FileTime(ft) => .FileTime(ft)
+    }
+}
+
+/// Ordered entry for a summary property map.
+@derive(Eq, Show)
+pub struct SummaryEntry {
+    pub id: u32
+    pub prop: SummaryProp
+}
+
+/// Full mutable MSI database snapshot exchanged with `MsiCHost`.
+pub struct MsiDatabase {
+    pub win_path: Option<str>
+    pub read_only: bool
+    pub has_image: bool
+    pub image_bytes: Option<Vec<u8>>
+    pub managed_streams: Vec<str>
+    pub output_copy: bool
+    pub codepage: u32
+    pub tables: Map<str, MsiTable>
+    pub summary: Map<u32, SummaryProp>
+}
+
+pub fn MsiDatabase.new_empty(win_path: Option<str>, read_only: bool) -> MsiDatabase {
+    MsiDatabase {
+        win_path: match win_path { .Some(p) => .Some(p.clone()), .None => .None }
+        read_only
+        has_image: true
+        image_bytes: .None
+        managed_streams: []
+        output_copy: false
+        codepage: 0u32
+        tables: Map.new()
+        summary: Map.new()
+    }
+}
+
+pub fn MsiDatabase.find_table_key(db: MsiDatabase, name: str) -> Option<str> {
+    if db.tables.contains(name) {
+        return .Some(name.clone())
+    }
+    for k in db.tables.keys_view() {
+        if ascii_eq_ignore_case(k, name) {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+pub fn MsiDatabase.get_property(db: MsiDatabase, key: str) -> Option<str> {
+    let .Some(tbl) = db.tables.get_view("Property") else { return .None }
+    for i in 0u64..tbl.rows.len() {
+        if tbl.rows[i].len() > 0u64 {
+            if tbl.rows[i][0u64] is .Str(k) && k == key {
+                if tbl.rows[i].len() <= 1u64 { return .Some("") }
+                return match tbl.rows[i][1u64] {
+                    .Str(v) => .Some(v.clone())
+                    .Int(n) => .Some(i32_to_str(n))
+                    _ => .Some("")
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn MsiDatabase.sorted_table_keys(db: MsiDatabase) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in db.tables.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    move keys
+}
+
+pub fn MsiDatabase.sorted_summary_ids(db: MsiDatabase) -> Vec<u32> {
+    summary_sorted_ids(db.summary)
+}
+
+pub fn summary_sorted_ids(m: Map<u32, SummaryProp>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for k in m.keys_view() {
+        ids.push(k)
+    }
+    ids.sort()
+    move ids
+}
+
+pub fn summary_clone(m: Map<u32, SummaryProp>) -> Map<u32, SummaryProp> {
+    let out: Map<u32, SummaryProp> = Map.new()
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) {
+            out.insert(k, summary_prop_clone(v))
+        }
+    }
+    move out
+}
+
+pub fn summary_get_str(m: Map<u32, SummaryProp>, id: u32) -> Option<str> {
+    if m.get_view(id) is .Some(v) {
+        if v is .Str(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn summary_get_int(m: Map<u32, SummaryProp>, id: u32) -> Option<i32> {
+    if m.get_view(id) is .Some(v) {
+        if v is .Int(n) { return .Some(n) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SQL row identity, view AST, and view state (`view*.blood`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct InsertedRow {
+    pub serial: u64 = 0u64
+    pub temporary: bool = false
+}
+
+pub struct TableSqlState {
+    pub born: u64
+    pub holds: u32
+    /// Maps canonical encoded primary-key string -> `(serial, temporary)`.
+    pub inserted: Map<str, InsertedRow>
+}
+
+pub fn TableSqlState.new(born: u64) -> TableSqlState {
+    TableSqlState { born, holds: 0u32, inserted: Map.new() }
+}
+
+pub struct SqlState {
+    pub serial: u64
+    pub tables: Map<str, TableSqlState>
+}
+
+pub fn SqlState.new() -> SqlState {
+    SqlState { serial: 0u64, tables: Map.new() }
+}
+
+@derive(Eq, Show)
+pub struct RowId {
+    pub key: Vec<FieldVal>
+    pub key_sig: str
+    pub serial: u64
+    pub index: u64
+}
+
+pub fn RowId.clone_id(id: RowId) -> RowId {
+    RowId {
+        key: row_clone(id.key.view_of())
+        key_sig: id.key_sig.clone()
+        serial: id.serial
+        index: id.index
+    }
+}
+
+pub fn row_ids_clone(ids: [RowId]) -> Vec<RowId> {
+    let out: Vec<RowId> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        out.push(ids[i].clone_id())
+    }
+    move out
+}
+
+pub struct RowOrigin {
+    pub view: u32
+    pub rows: Vec<RowId>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ColRef {
+    pub table: u64 = 0u64
+    pub col: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub column: str
+    pub code: i32
+}
+
+@derive(Eq, Show)
+pub struct SqlName {
+    pub table: Option<str>
+    pub field: str
+}
+
+@derive(Eq, Show)
+pub enum SqlValue {
+    Field(SqlName)
+    Constant(FieldVal)
+    Parameter(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SqlOp {
+    Eq
+    Ne
+    Gt
+    Ge
+    Lt
+    Le
+}
+
+/// Arena node for `WHERE` filter AST (avoids heap recursion).
+@derive(Eq, Show)
+pub enum FilterNode {
+    Compare { left: SqlValue, op: SqlOp, right: SqlValue }
+    IsNull { value: SqlValue, negate: bool }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+}
+
+@derive(Eq, Show)
+pub struct FilterTree {
+    pub nodes: Vec<FilterNode>
+    pub root: Option<u64>
+}
+
+pub fn FilterTree.empty() -> FilterTree {
+    FilterTree { nodes: [], root: .None }
+}
+
+@derive(Eq, Show)
+pub struct SetClause {
+    pub column: str
+    pub value: SqlValue
+}
+
+@derive(Eq, Show)
+pub enum AlterOp {
+    Hold
+    Free
+    Add { column: MsiColumn, hold: bool }
+}
+
+@derive(Eq, Show)
+pub enum SqlCommand {
+    Create { table: MsiTable, hold: bool }
+    Drop(str)
+    Alter { table: str, op: AlterOp }
+    Insert { table: str, columns: Vec<str>, values: Vec<SqlValue>, temporary: bool }
+    Select { tables: Vec<str>, columns: Vec<SqlName>, filter: FilterTree, order: Vec<SqlName>, distinct: bool }
+    Update { table: str, set: Vec<SetClause>, filter: FilterTree }
+    Delete { table: str, filter: FilterTree }
+}
+
+@derive(Eq, Show)
+pub struct SqlQuery {
+    pub parameters: u64
+    pub command: SqlCommand
+}
+
+pub struct MsiView {
+    pub db_handle: u32
+    pub db_id: u64
+    pub query: SqlQuery
+    pub executed: bool
+    pub result_cols: Vec<MsiColumn>
+    pub columns: Vec<ColRef>
+    pub results: Vec<Vec<RowId>>
+    pub cursor: u64
+    pub snapshots: Map<str, MsiTable>
+    pub issues: Vec<ValidationIssue>
+    pub issue_index: u64
+}
+
+// ---------------------------------------------------------------------------
+// External UI handlers, per-session message progress, and offline context
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct UiHandler {
+    pub address: u64 = 0u64
+    pub context: u64 = 0u64
+    pub filter: u32 = 0u32
+    pub wide: bool = false
+}
+
+pub struct SessionMessages {
+    pub action_name: Option<str>
+    pub action_template: str
+    pub total: i64
+    pub ticks: i64
+    pub backwards: bool
+    pub per_record: i64
+    pub cancel_enabled: bool
+}
+
+pub fn SessionMessages.new() -> SessionMessages {
+    SessionMessages {
+        action_name: .None
+        action_template: ""
+        total: 0i64
+        ticks: 0i64
+        backwards: false
+        per_record: 0i64
+        cancel_enabled: false
+    }
+}
+
+pub struct OfflineContext {
+    pub active: bool
+    pub consumers: u64
+    pub active_teardowns: u64
+    pub configuring: bool
+    pub software_key: Option<u64>
+    pub classes_key: Option<u64>
+    pub user_key: Option<u64>
+    pub online_installer_prefix: str
+    pub offline_installer_prefix: str
+}
+
+pub fn OfflineContext.new() -> OfflineContext {
+    OfflineContext {
+        active: false
+        consumers: 0u64
+        active_teardowns: 0u64
+        configuring: false
+        software_key: .None
+        classes_key: .None
+        user_key: .None
+        online_installer_prefix: ""
+        offline_installer_prefix: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned package state (`MsiCState`)
+// ---------------------------------------------------------------------------
+
+/// All mutable state owned by `win32_msi_c`. Zero new TLS or global slots.
+pub struct MsiCState {
+    pub destroyed: bool
+    pub tracked_vm: Map<u64, u64>
+    pub ui_text: UiHandler
+    pub ui_record: UiHandler
+    pub session_messages: Map<u32, SessionMessages>
+    pub offline: OfflineContext
+    pub views: Map<u32, MsiView>
+    pub origins: Map<u32, RowOrigin>
+    pub sql_states: Map<u64, SqlState>
+}
+
+/// Construct a fresh, empty `MsiCState`.
+pub fn MsiCState.new() -> MsiCState {
+    MsiCState {
+        destroyed: false
+        tracked_vm: Map.new()
+        ui_text: UiHandler {}
+        ui_record: UiHandler {}
+        session_messages: Map.new()
+        offline: OfflineContext.new()
+        views: Map.new()
+        origins: Map.new()
+        sql_states: Map.new()
+    }
+}
+
+/// True iff `.destroy()` has already been called.
+pub fn MsiCState.is_destroyed(s: MsiCState) -> bool {
+    s.destroyed
+}
+
+/// Return the number of tracked guest VM allocations still held by `s`.
+pub fn MsiCState.tracked_vm_count(s: MsiCState) -> u64 {
+    s.tracked_vm.len()
+}
+
+/// Release all tracked guest VM mappings and clear all tables (idempotent).
+pub fn MsiCState.destroy(mut s: MsiCState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    let keys: Vec<u64> = []
+    for k in s.tracked_vm.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if s.tracked_vm.remove(k) is .Some(len) {
+            if k != 0u64 && len != 0u64 {
+                let _ = port_guest_mem.GuestMemSys.vm_free(k, len)
+            }
+        }
+    }
+    s.tracked_vm = Map.new()
+    s.ui_text = UiHandler {}
+    s.ui_record = UiHandler {}
+    s.session_messages = Map.new()
+    s.offline = OfflineContext.new()
+    s.views = Map.new()
+    s.origins = Map.new()
+    s.sql_states = Map.new()
+}
+
+/// Close held offline registry hive handles via `MsiCHost`, then destroy `s` (idempotent).
+pub fn MsiCState.destroy_with_host(mut s: MsiCState) needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if s.destroyed { return }
+    if s.offline.software_key is .Some(h) && h != 0u64 {
+        MsiCHost.reg_close_key(h)
+    }
+    if s.offline.classes_key is .Some(h) && h != 0u64 {
+        MsiCHost.reg_close_key(h)
+    }
+    if s.offline.user_key is .Some(h) && h != 0u64 {
+        MsiCHost.reg_close_key(h)
+    }
+    s.offline.software_key = .None
+    s.offline.classes_key = .None
+    s.offline.user_key = .None
+    s.destroy()
+}
+
+/// Drop per-handle view/origin/session-message entries when an `MSIHANDLE` closes.
+pub fn MsiCState.on_handle_closed(mut s: MsiCState, handle: u32) {
+    if s.destroyed || handle == 0u32 { return }
+    let _ = s.session_messages.remove(handle)
+    let _ = s.origins.remove(handle)
+    if s.views.remove(handle) is .Some(_) {
+        let drop_origins: Vec<u32> = []
+        for k in s.origins.keys_view() {
+            if s.origins.get_view(k) is .Some(o) && o.view == handle {
+                drop_origins.push(k)
+            }
+        }
+        for k in drop_origins {
+            let _ = s.origins.remove(k)
+        }
+    }
+}
+
+/// Drop SQL row-identity state when the last handle to `db_id` closes.
+pub fn MsiCState.on_db_closed(mut s: MsiCState, db_id: u64) {
+    if s.destroyed || db_id == 0u64 { return }
+    let _ = s.sql_states.remove(db_id)
+}
+
+/// Return global data exports (`win32_msi_c` exports zero data symbols).
+pub fn data_exports(_s: MsiCState) -> Vec<MsiCDataExport> {
+    []
+}

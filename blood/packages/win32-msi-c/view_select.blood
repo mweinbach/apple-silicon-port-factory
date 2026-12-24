@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// SELECT, WHERE and ORDER BY behavior adapted from Wine 12.0-rc2
+// dlls/msi/{select,where,distinct}.c, copyright Mike McCormack and
+// CodeWeavers. Derived from crates/win32-rt/src/misc/msi/view/select.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv fn collect_sources(db: MsiDatabase, names: [str]) -> Result<Vec<MsiTable>, u32> {
+    let result: Vec<MsiTable> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        for j in 0u64..i {
+            if ascii_eq_ignore_case(names[j], names[i]) {
+                return .Err(ERROR_BAD_QUERY_SYNTAX)
+            }
+        }
+        result.push(view_table(db, names[i])?)
+    }
+    .Ok(move result)
+}
+
+priv fn resolve_col(tables: [MsiTable], name: SqlName) -> Result<ColRef, u32> {
+    let found: Option<ColRef> = .None
+    for i in 0u64..tables.len() {
+        if name.table is .Some(tn) && !ascii_eq_ignore_case(tn, tables[i].name) {
+            continue
+        }
+        if tables[i].col_index(name.field) is .Some(j) {
+            if found.is_some() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            found = .Some(ColRef { table: i, col: j })
+        }
+    }
+    match found {
+        .Some(c) => .Ok(c)
+        .None => .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+}
+
+priv fn is_numeric_col(col: MsiColumn) -> bool {
+    if col.col_type.is_empty() { return false }
+    let c = ascii_lower_byte(col.col_type.byte(0u64))
+    c == 'i' || c == 'j'
+}
+
+pub enum BoundOperand {
+    Field(ColRef)
+    Constant(FieldVal)
+}
+
+pub enum BoundPredNode {
+    Compare { left: BoundOperand, op: SqlOp, right: BoundOperand }
+    Null { value: BoundOperand, negate: bool }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+}
+
+pub struct BoundCondition {
+    pub nodes: Vec<BoundPredNode>
+    pub root: Option<u64>
+}
+
+priv fn bind_operand(tables: [MsiTable], src: SqlValue, args: [FieldVal]) -> Result<BoundOperand, u32> {
+    match src {
+        .Field(name) => .Ok(.Field(resolve_col(tables, name)?))
+        .Constant(v) => .Ok(.Constant(field_clone(v)))
+        .Parameter(idx) => {
+            if idx < args.len() {
+                .Ok(.Constant(field_clone(args[idx])))
+            } else {
+                .Ok(.Constant(.Null))
+            }
+        }
+    }
+}
+
+priv fn cmp_u8_slices(a: [u8], b: [u8]) -> i32 {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_i32(a: i32, b: i32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+pub fn compare_fields(a: FieldVal, b: FieldVal) -> i32 {
+    match a {
+        .Null => if b is .Null { 0i32 } else { -1i32 }
+        .Int(l) => match b {
+            .Null => 1i32
+            .Int(r) => cmp_i32(l, r)
+            .Str(r) => match decimal_integer(r) {
+                .Some(v) => cmp_i32(l, v)
+                .None => -1i32
+            }
+            .Stream { .. } => -1i32
+        }
+        .Str(l) => match b {
+            .Null => 1i32
+            .Str(r) => if l < r { -1i32 } else if l > r { 1i32 } else { 0i32 }
+            .Int(r) => match decimal_integer(l) {
+                .Some(v) => cmp_i32(v, r)
+                .None => 1i32
+            }
+            .Stream { .. } => -1i32
+        }
+        .Stream { data: ld, .. } => match b {
+            .Stream { data: rd, .. } => cmp_u8_slices(ld.view_of(), rd.view_of())
+            _ => 1i32
+        }
+    }
+}
+
+priv fn bind_filter_node(tables: [MsiTable], tree: FilterTree, idx: u64, args: [FieldVal], mut out: Vec<BoundPredNode>) -> Result<u64, u32> {
+    let node: BoundPredNode = match tree.nodes[idx] {
+        .Compare { left, op, right } => {
+            let a = bind_operand(tables, left, args)?
+            let b = bind_operand(tables, right, args)?
+            if a is .Field(c1) && b is .Field(c2) {
+                if is_numeric_col(tables[c1.table].columns[c1.col]) != is_numeric_col(tables[c2.table].columns[c2.col]) {
+                    return .Err(ERROR_BAD_QUERY_SYNTAX)
+                }
+            }
+            .Compare { left: move a, op, right: move b }
+        }
+        .IsNull { value, negate } => {
+            .Null { value: bind_operand(tables, value, args)?, negate }
+        }
+        .And { left, right } => {
+            let bl = bind_filter_node(tables, tree, left, args, mut out)?
+            let br = bind_filter_node(tables, tree, right, args, mut out)?
+            .And { left: bl, right: br }
+        }
+        .Or { left, right } => {
+            let bl = bind_filter_node(tables, tree, left, args, mut out)?
+            let br = bind_filter_node(tables, tree, right, args, mut out)?
+            .Or { left: bl, right: br }
+        }
+    }
+    let id = out.len()
+    out.push(move node)
+    .Ok(id)
+}
+
+pub fn bind_condition(tables: [MsiTable], filter: FilterTree, args: [FieldVal]) -> Result<BoundCondition, u32> {
+    let .Some(r) = filter.root else {
+        return .Ok(BoundCondition { nodes: [], root: .None })
+    }
+    let nodes: Vec<BoundPredNode> = []
+    let root = bind_filter_node(tables, filter, r, args, mut nodes)?
+    .Ok(BoundCondition { nodes: move nodes, root: .Some(root) })
+}
+
+pub fn bind_where_single(tbl: MsiTable, filter: FilterTree, args: [FieldVal]) -> Result<BoundCondition, u32> {
+    let list: Vec<MsiTable> = [tbl.clone_table()]
+    bind_condition(list.view_of(), filter, args)
+}
+
+priv fn read_operand_multi(op: BoundOperand, tables: [MsiTable], indices: [u64]) -> Option<FieldVal> {
+    match op {
+        .Field(c) => {
+            if c.table >= indices.len() { return .None }
+            let ri = indices[c.table]
+            if c.col >= tables[c.table].rows[ri].len() { return .None }
+            .Some(field_clone(tables[c.table].rows[ri][c.col]))
+        }
+        .Constant(v) => .Some(field_clone(v))
+    }
+}
+
+priv fn eval_pred_multi(cond: BoundCondition, idx: u64, tables: [MsiTable], indices: [u64]) -> bool {
+    match cond.nodes[idx] {
+        .Null { value, negate } => match read_operand_multi(value, tables, indices) {
+            .Some(v) => (v is .Null) != negate
+            .None => false
+        }
+        .And { left, right } => eval_pred_multi(cond, left, tables, indices) && eval_pred_multi(cond, right, tables, indices)
+        .Or { left, right } => eval_pred_multi(cond, left, tables, indices) || eval_pred_multi(cond, right, tables, indices)
+        .Compare { left, op, right } => {
+            let .Some(a) = read_operand_multi(left, tables, indices) else { return false }
+            let .Some(b) = read_operand_multi(right, tables, indices) else { return false }
+            if a is .Null || b is .Null { return false }
+            let ord = compare_fields(a, b)
+            match op {
+                .Eq => ord == 0i32
+                .Ne => ord != 0i32
+                .Lt => ord < 0i32
+                .Gt => ord > 0i32
+                .Le => ord <= 0i32
+                .Ge => ord >= 0i32
+            }
+        }
+    }
+}
+
+priv fn read_operand_single(op: BoundOperand, row: [FieldVal]) -> Option<FieldVal> {
+    match op {
+        .Field(c) => {
+            if c.table != 0u64 || c.col >= row.len() { return .None }
+            .Some(field_clone(row[c.col]))
+        }
+        .Constant(v) => .Some(field_clone(v))
+    }
+}
+
+priv fn eval_pred_single(cond: BoundCondition, idx: u64, row: [FieldVal]) -> bool {
+    match cond.nodes[idx] {
+        .Null { value, negate } => match read_operand_single(value, row) {
+            .Some(v) => (v is .Null) != negate
+            .None => false
+        }
+        .And { left, right } => eval_pred_single(cond, left, row) && eval_pred_single(cond, right, row)
+        .Or { left, right } => eval_pred_single(cond, left, row) || eval_pred_single(cond, right, row)
+        .Compare { left, op, right } => {
+            let .Some(a) = read_operand_single(left, row) else { return false }
+            let .Some(b) = read_operand_single(right, row) else { return false }
+            if a is .Null || b is .Null { return false }
+            let ord = compare_fields(a, b)
+            match op {
+                .Eq => ord == 0i32
+                .Ne => ord != 0i32
+                .Lt => ord < 0i32
+                .Gt => ord > 0i32
+                .Le => ord <= 0i32
+                .Ge => ord >= 0i32
+            }
+        }
+    }
+}
+
+pub fn condition_includes(cond: BoundCondition, row: [FieldVal]) -> bool {
+    match cond.root {
+        .Some(r) => eval_pred_single(cond, r, row)
+        .None => true
+    }
+}
+
+priv fn find_join_edge(cond: BoundCondition, idx: u64, target_table: u64) -> Option<(ColRef, u64)> {
+    match cond.nodes[idx] {
+        .And { left, right } => {
+            if find_join_edge(cond, left, target_table) is .Some(hit) {
+                .Some(hit)
+            } else {
+                find_join_edge(cond, right, target_table)
+            }
+        }
+        .Compare { left, op, right } => {
+            if !(op is .Eq) { return .None }
+            if left is .Field(a) && right is .Field(b) {
+                if a.table == target_table && b.table < target_table {
+                    return .Some((b, a.col))
+                }
+                if b.table == target_table && a.table < target_table {
+                    return .Some((a, b.col))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Compute output column schema and `ColRef` projection for `SELECT`.
+pub fn select_schema(
+    db: MsiDatabase,
+    names: [str],
+    fields: [SqlName],
+    filter: FilterTree,
+    order: [SqlName],
+) -> Result<(Vec<MsiColumn>, Vec<ColRef>), u32> {
+    let tables = collect_sources(db, names)?
+    let columns: Vec<ColRef> = []
+    if fields.is_empty() {
+        for t in 0u64..tables.len() {
+            for c in 0u64..tables[t].columns.len() {
+                columns.push(ColRef { table: t, col: c })
+            }
+        }
+    } else {
+        for i in 0u64..fields.len() {
+            columns.push(resolve_col(tables.view_of(), fields[i])?)
+        }
+    }
+    if columns.is_empty() || columns.len() > 255u64 {
+        return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    for i in 0u64..order.len() {
+        let _ = resolve_col(tables.view_of(), order[i])?
+    }
+    let empty_args: Vec<FieldVal> = []
+    let _ = bind_condition(tables.view_of(), filter, empty_args.view_of())?
+    let schema: Vec<MsiColumn> = Vec.with_capacity(columns.len())
+    for i in 0u64..columns.len() {
+        let cr = columns[i]
+        schema.push(tables[cr.table].columns[cr.col].clone_col())
+    }
+    .Ok((move schema, move columns))
+}
+
+priv struct JoinIndex {
+    parent: ColRef
+    entries: Map<str, Vec<u64>>
+}
+
+priv struct ScanState {
+    distinct: bool
+    seen: Set<str>
+    found: Vec<Vec<u64>>
+    steps: u64
+    budget: u64
+}
+
+priv fn field_exact_sig(v: FieldVal) -> str {
+    let out: str = ""
+    match v {
+        .Null => out.push("N")
+        .Int(n) => { out.push("I"); std.text.push_i64(mut out, n.to_i64()) }
+        .Str(s) => { out.push("S"); std.text.push_u64(mut out, s.len()); out.push(":"); out.push(s) }
+        .Stream { data, pos } => {
+            out.push("B"); std.text.push_u64(mut out, pos); out.push(":"); std.text.push_u64(mut out, data.len()); out.push(":")
+            for i in 0u64..data.len() { std.text.push_hex_u64(mut out, data[i].to_u64(), 2u64) }
+        }
+    }
+    move out
+}
+
+priv fn scan_search(
+    tables: [MsiTable],
+    cond: BoundCondition,
+    indexes: [Option<JoinIndex>],
+    columns: [ColRef],
+    mut indices: Vec<u64>,
+    mut scan: ScanState,
+) -> Result<(), u32> {
+    let depth = indices.len()
+    if depth == tables.len() {
+        if cond.root is .Some(r) && !eval_pred_multi(cond, r, tables, indices.view_of()) {
+            return .Ok(())
+        }
+        if scan.distinct {
+            let sig: str = ""
+            for i in 0u64..columns.len() {
+                let cr = columns[i]
+                let fs = field_exact_sig(tables[cr.table].rows[indices[cr.table]][cr.col])
+                sig.push(fs)
+                sig.push("|")
+            }
+            if scan.seen.contains(sig) { return .Ok(()) }
+            let _ = scan.seen.insert(move sig)
+            charge_budget(mut scan.budget, 8u64 * columns.len())?
+        }
+        for t in 0u64..tables.len() {
+            let row = tables[t].rows[indices[t]]
+            for c in 0u64..tables[t].columns.len() {
+                if tables[t].columns[c].is_key {
+                    view_charge_field(mut scan.budget, row[c])?
+                }
+            }
+            charge_budget(mut scan.budget, 96u64)?
+        }
+        let copy: Vec<u64> = Vec.with_capacity(indices.len())
+        for i in 0u64..indices.len() { copy.push(indices[i]) }
+        scan.found.push(move copy)
+        return .Ok(())
+    }
+    match indexes[depth] {
+        .Some(idx) => {
+            let pkey = field_exact_sig(tables[idx.parent.table].rows[indices[idx.parent.table]][idx.parent.col])
+            let .Some(bucket) = idx.entries.get_view(pkey) else { return .Ok(()) }
+            let cands: Vec<u64> = Vec.with_capacity(bucket.len())
+            for i in 0u64..bucket.len() { cands.push(bucket[i]) }
+            for ci in 0u64..cands.len() {
+                if scan.steps == 0u64 { return .Err(ERROR_OUTOFMEMORY) }
+                scan.steps -= 1u64
+                indices.push(cands[ci])
+                scan_search(tables, cond, indexes, columns, mut indices, mut scan)?
+                let _ = indices.try_pop()
+            }
+        }
+        .None => {
+            for ri in 0u64..tables[depth].rows.len() {
+                if scan.steps == 0u64 { return .Err(ERROR_OUTOFMEMORY) }
+                scan.steps -= 1u64
+                indices.push(ri)
+                scan_search(tables, cond, indexes, columns, mut indices, mut scan)?
+                let _ = indices.try_pop()
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Execute `SELECT` and return selected `RowId` tuples.
+pub fn select_run(
+    db: MsiDatabase,
+    sql: SqlState,
+    snapshots: Map<str, MsiTable>,
+    names: [str],
+    columns: [ColRef],
+    filter: FilterTree,
+    order: [SqlName],
+    distinct: bool,
+    args: [FieldVal],
+) -> Result<Vec<Vec<RowId>>, u32> {
+    let tables: Vec<MsiTable> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        tables.push(view_source(db, snapshots, names[i])?)
+    }
+    let cond = bind_condition(tables.view_of(), filter, args)?
+    let indexes: Vec<Option<JoinIndex>> = []
+    let budget = MSI_MEM_BUDGET
+    for t in 0u64..tables.len() {
+        let tbl = tables[t]
+        for ri in 0u64..tbl.rows.len() {
+            if tbl.rows[ri].len() != tbl.columns.len() {
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+        }
+        let edge: Option<(ColRef, u64)> = match cond.root {
+            .Some(r) => find_join_edge(cond, r, t)
+            .None => .None
+        }
+        match edge {
+            .Some((parent, col)) => {
+                let .Some(est) = checked_mul64(tbl.rows.len(), 64u64) else { return .Err(ERROR_OUTOFMEMORY) }
+                charge_budget(mut budget, est)?
+                let entries: Map<str, Vec<u64>> = Map.new()
+                for ri in 0u64..tbl.rows.len() {
+                    let v = tbl.rows[ri][col]
+                    if v is .Null { continue }
+                    let sig = field_exact_sig(v)
+                    let bucket = match entries.remove(sig) {
+                        .Some(b) => move b
+                        .None => []
+                    }
+                    bucket.push(ri)
+                    entries.insert(move sig, move bucket)
+                }
+                indexes.push(.Some(JoinIndex { parent, entries: move entries }))
+            }
+            .None => indexes.push(.None)
+        }
+    }
+    let scan = ScanState { distinct, seen: Set.new(), found: [], steps: 2_000_000u64, budget }
+    let scratch: Vec<u64> = []
+    scan_search(tables.view_of(), cond, indexes.view_of(), columns, mut scratch, mut scan)?
+    let found = move scan.found
+    if !order.is_empty() {
+        let keys: Vec<ColRef> = Vec.with_capacity(order.len())
+        for i in 0u64..order.len() {
+            keys.push(resolve_col(tables.view_of(), order[i])?)
+        }
+        found.sort_by { a, b =>
+            let res: Ordering = .Equal
+            for i in 0u64..keys.len() {
+                let cr = keys[i]
+                let c = compare_fields(tables[cr.table].rows[a[cr.table]][cr.col], tables[cr.table].rows[b[cr.table]][cr.col])
+                if c < 0i32 { res = .Less; break }
+                if c > 0i32 { res = .Greater; break }
+            }
+            res
+        }
+    }
+    let out: Vec<Vec<RowId>> = Vec.with_capacity(found.len())
+    for i in 0u64..found.len() {
+        let tuple = found[i]
+        let ids: Vec<RowId> = Vec.with_capacity(tuple.len())
+        for t in 0u64..tuple.len() {
+            ids.push(row_id_new(sql, tables[t], tuple[t]))
+        }
+        out.push(move ids)
+    }
+    .Ok(move out)
+}

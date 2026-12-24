@@ -1,0 +1,1106 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Installer text archives (IDT) and database merges. Adapted from Wine
+// 12.0-rc2 dlls/msi/{database.c,suminfo.c,tests/db.c}.
+// Copyright 2002, 2003, 2004, 2005 Mike McCormack for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/interchange.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const IDT_SUMMARY: str = "_SummaryInformation"
+priv const IDT_CODEPAGE: str = "_ForceCodepage"
+priv const IDT_SUMMARY_HEADER: str = "PropertyId\tValue\r\ni2\tl255\r\n_SummaryInformation\tPropertyId\r\n"
+
+/// Structured MSI error carrying both Win32 status and `MsiGetLastErrorRecord` payload.
+pub struct InstallerError {
+    pub result: u32
+    pub record: MsiRecord
+}
+
+pub fn err_code(result: u32) -> InstallerError {
+    let rec = MsiRecord.new(1u32)
+    rec.fields[1u64] = .Int(result.cast_signed())
+    InstallerError { result, record: move rec }
+}
+
+pub fn err_msg(result: u32, number: i32, move details: Vec<FieldVal>) -> InstallerError {
+    let rec = MsiRecord.new(1u32)
+    rec.fields[1u64] = .Int(number)
+    for i in 0u64..details.len() {
+        rec.fields.push(field_clone(details[i]))
+    }
+    InstallerError { result, record: move rec }
+}
+
+pub fn err_table(result: u32, number: i32, name: str) -> InstallerError {
+    err_msg(result, number, [.Null, .Str(name.clone())])
+}
+
+pub fn db_name_field(db: MsiDatabase) -> FieldVal {
+    match db.win_path {
+        .Some(p) => .Str(p.clone())
+        .None => .Null
+    }
+}
+
+pub fn finish_api_result(res: Result<(), InstallerError>) -> u32 needs { MsiCHost } {
+    match res {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(e) => {
+            MsiCHost.set_error_record(.Some(e.record.clone_rec()))
+            e.result
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared schema/table/cell helpers used by interchange, merge, and transform
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_msi_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("`") && !str_contains_control(name)
+}
+
+pub fn is_data_table(name: str) -> bool {
+    is_valid_msi_name(name)
+        && !ascii_eq_ignore_case(name, "_Tables")
+        && !ascii_eq_ignore_case(name, "_Columns")
+        && !ascii_eq_ignore_case(name, "_Streams")
+        && !ascii_eq_ignore_case(name, "_Storages")
+        && !ascii_eq_ignore_case(name, "_TransformView")
+        && !ascii_eq_ignore_case(name, "_StringPool")
+        && !ascii_eq_ignore_case(name, "_StringData")
+        && !ascii_eq_ignore_case(name, IDT_CODEPAGE)
+        && !ascii_eq_ignore_case(name, IDT_SUMMARY)
+}
+
+pub fn is_physical_table(name: str) -> bool {
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' || b == ':' || b == '!' { return false }
+    }
+    compound_encode(name, true).is_some()
+}
+
+pub fn persistent_width(table: MsiTable) -> u64 {
+    let n: u64 = 0u64
+    while n < table.columns.len() && !is_temp_column(table.columns[n]) {
+        n += 1u64
+    }
+    n
+}
+
+pub fn collect_persistent_tables(db: MsiDatabase, sql: SqlState) -> Vec<MsiTable> {
+    let out: Vec<MsiTable> = []
+    let keys = db.sorted_table_keys()
+    for k in keys {
+        let .Some(tbl) = db.tables.get_view(k) else { continue }
+        if tbl.persistent && is_data_table(tbl.name) {
+            out.push(sql_state_persistent(sql, tbl))
+        }
+    }
+    move out
+}
+
+pub fn parse_msi_int(value: str, col_type: str) -> Result<i32, u32> {
+    let .Some(n) = parse_i32_ascii(value.trim()) else { return .Err(ERROR_FUNCTION_FAILED) }
+    if n == MSI_NULL_INTEGER || (col_type.ends_with("2") && (n < -32767i32 || n > 32767i32)) {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    .Ok(n)
+}
+
+/// Normalized typed cell for primary-key indexing and equality comparisons.
+@derive(Eq, Show)
+pub enum NormCell {
+    Null
+    Number(i32)
+    Text(str)
+    Stream(Vec<u8>)
+}
+
+pub fn norm_cell(col: MsiColumn, value: FieldVal) -> Result<NormCell, u32> {
+    if col.col_type.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+    let lk = ascii_lower_byte(col.col_type.byte(0u64))
+    match value {
+        .Null => .Ok(.Null)
+        .Int(v) => {
+            if lk == 's' || lk == 'l' {
+                .Ok(.Text(i32_to_str(v)))
+            } else {
+                .Ok(.Number(v))
+            }
+        }
+        .Str(v) => {
+            if lk == 'i' {
+                .Ok(.Number(parse_msi_int(v, col.col_type)?))
+            } else {
+                .Ok(.Text(v.clone()))
+            }
+        }
+        .Stream { data, .. } => {
+            if !col.is_key { .Ok(.Stream(clone_u8_vec(data.view_of()))) } else { .Err(ERROR_FUNCTION_FAILED) }
+        }
+    }
+}
+
+pub fn encode_norm_key(columns: [MsiColumn], row: [FieldVal]) -> Result<str, u32> {
+    if columns.len() != row.len() { return .Err(ERROR_FUNCTION_FAILED) }
+    let out: str = ""
+    for i in 0u64..columns.len() {
+        if !columns[i].is_key { continue }
+        match norm_cell(columns[i], row[i])? {
+            .Null => out.push("N;")
+            .Number(n) => { out.push("I"); std.text.push_i64(mut out, n.to_i64()); out.push(";") }
+            .Text(s) => { out.push("S"); std.text.push_u64(mut out, s.len()); out.push(":"); out.push(s); out.push(";") }
+            .Stream(_) => return .Err(ERROR_FUNCTION_FAILED)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Build primary-key map `encoded_key -> row_index`, rejecting duplicate or keyless tables.
+pub fn index_table_rows(table: MsiTable) -> Result<Map<str, u64>, u32> {
+    let has_key = for i in 0u64..table.columns.len() {
+        if table.columns[i].is_key { break true }
+    } else { false }
+    if !has_key { return .Err(ERROR_FUNCTION_FAILED) }
+    let index: Map<str, u64> = Map.new()
+    for ri in 0u64..table.rows.len() {
+        let k = encode_norm_key(table.columns.view_of(), table.rows[ri].view_of())?
+        if index.contains(k) { return .Err(ERROR_FUNCTION_FAILED) }
+        index.insert(move k, ri)
+    }
+    .Ok(move index)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchemaCheckMode {
+    Import
+    Merge
+    Transform
+}
+
+priv fn issue_col(result: u32, number: i32, tname: str, col: Option<u64>) -> InstallerError {
+    let e = err_table(result, number, tname)
+    if col is .Some(i) { e.record.fields.push(.Int((i + 1u64).to_i32())) }
+    move e
+}
+
+pub fn check_table_schema(base: MsiTable, incoming: MsiTable, mode: SchemaCheckMode) -> Result<(), InstallerError> {
+    let result: u32 = match mode {
+        .Merge => ERROR_DATATYPE_MISMATCH
+        .Import => ERROR_FUNCTION_FAILED
+        .Transform => ERROR_INSTALL_TRANSFORM_FAILURE
+    }
+    let width = if mode is .Merge { persistent_width(base) } else { base.columns.len() }
+    match mode {
+        .Import => if base.columns.len() != incoming.columns.len() {
+            return .Err(issue_col(result, 2269i32, base.name, .None))
+        }
+        .Merge => if !incoming.rows.is_empty() {
+            let start = min_u64(width, incoming.columns.len())
+            for i in start..base.columns.len() {
+                if base.columns[i].col_type.is_empty() || !is_ascii_upper(base.columns[i].col_type.byte(0u64)) {
+                    return .Err(issue_col(result, 2269i32, base.name, .None))
+                }
+            }
+        }
+        .Transform => if base.columns.len() > incoming.columns.len() {
+            return .Err(issue_col(result, 2249i32, base.name, .None))
+        }
+    }
+    let base_keys: u64 = 0u64
+    for i in 0u64..width { if base.columns[i].is_key { base_keys += 1u64 } }
+    let inc_keys: u64 = 0u64
+    for i in 0u64..incoming.columns.len() { if incoming.columns[i].is_key { inc_keys += 1u64 } }
+    if base.persistent != incoming.persistent || base_keys != inc_keys {
+        return .Err(issue_col(result, 2256i32, base.name, .None))
+    }
+    let shared = min_u64(width, incoming.columns.len())
+    for i in 0u64..shared {
+        let a = base.columns[i]
+        let b = incoming.columns[i]
+        if a.name != b.name { return .Err(issue_col(result, 2270i32, base.name, .Some(i))) }
+        if a.is_key != b.is_key { return .Err(issue_col(result, 2256i32, base.name, .None)) }
+        if a.col_type != b.col_type {
+            let compat = if mode is .Transform {
+                false
+            } else if !a.col_type.is_empty() && !b.col_type.is_empty() {
+                let ab = a.col_type.byte(0u64)
+                let bb = b.col_type.byte(0u64)
+                ((ab == 'l' || ab == 's') && (bb == 'l' || bb == 's'))
+                    || ((ab == 'L' || ab == 'S') && (bb == 'L' || bb == 'S'))
+            } else {
+                false
+            }
+            if !compat { return .Err(issue_col(result, 2248i32, base.name, .Some(i))) }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// IDT escape codec, codepage header, and timestamp helpers
+// ---------------------------------------------------------------------------
+
+priv fn idt_decode_field(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 0x15u8 { out.push_byte(0u8) }
+        else if b == 0x1Bu8 { out.push_byte(0x08u8) }
+        else if b == 0x10u8 { out.push_byte('\t') }
+        else if b == 0x19u8 || b == 0u8 { out.push_byte('\n') }
+        else if b == 0x18u8 { out.push_byte(0x0Cu8) }
+        else if b == 0x11u8 { out.push_byte('\r') }
+        else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn idt_encode_field(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == 0u8 { out.push_byte(0x15u8) }
+        else if b == 0x08u8 { out.push_byte(0x1Bu8) }
+        else if b == '\t' { out.push_byte(0x10u8) }
+        else if b == '\n' { out.push_byte(0x19u8) }
+        else if b == 0x0Cu8 { out.push_byte(0x18u8) }
+        else if b == '\r' { out.push_byte(0x11u8) }
+        else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn decode_archive_bytes(bytes: [u8]) -> Result<(str, u32), u32> needs { MsiCHost } {
+    // Inspect first tab-field of line 3 (0-based line 2) for ASCII code page marker.
+    let line_idx: u64 = 0u64
+    let line_start: u64 = 0u64
+    let line2_start: Option<u64> = .None
+    let line2_end: u64 = bytes.len()
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' {
+            if line_idx == 2u64 { line2_end = i; break }
+            line_idx += 1u64
+            line_start = i + 1u64
+            if line_idx == 2u64 { line2_start = .Some(line_start) }
+        }
+    }
+    let cp: u32 = 0u32
+    if line2_start is .Some(ls) {
+        let fend = ls
+        while fend < line2_end && bytes[fend] != '\t' { fend += 1u64 }
+        if fend > ls {
+            let digits = true
+            let tmp = std.bytes.Bytes.with_capacity(fend - ls)
+            for k in ls..fend {
+                if !is_ascii_digit(bytes[k]) { digits = false; break }
+                tmp.push_byte(bytes[k])
+            }
+            if digits {
+                let .Ok(ms) = (try tmp.to_str()) else { return .Err(ERROR_FUNCTION_FAILED) }
+                let .Some(parsed) = parse_u32_ascii(ms) else { return .Err(ERROR_FUNCTION_FAILED) }
+                cp = parsed
+            }
+        }
+    }
+    if !valid_codepage(cp) { return .Err(ERROR_FUNCTION_FAILED) }
+    let ascii = bytes_is_ascii(bytes)
+    if cp == 0u32 && !ascii { cp = ACP_UTF8 }
+    if ascii || cp == ACP_UTF8 {
+        let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else { return .Err(ERROR_FUNCTION_FAILED) }
+        return .Ok((move text, cp))
+    }
+    let .Some(text) = decode_codepage_str(bytes, cp) else { return .Err(ERROR_FUNCTION_FAILED) }
+    .Ok((move text, cp))
+}
+
+priv fn encode_archive_text(text: str, raw_cp: u32) -> Result<Vec<u8>, u32> needs { MsiCHost } {
+    if str_is_ascii(text) { return .Ok(std.bytes.of_str(text)) }
+    let cp = if raw_cp == 0u32 { ACP_UTF8 } else { raw_cp }
+    if !valid_codepage(cp) { return .Err(ERROR_FUNCTION_FAILED) }
+    let nl_count: u64 = 0u64
+    let insert_at: Option<u64> = .None
+    for i in 0u64..text.len() {
+        if text.byte(i) == '\n' {
+            nl_count += 1u64
+            if nl_count == 2u64 { insert_at = .Some(i + 1u64); break }
+        }
+    }
+    let .Some(off) = insert_at else { return .Err(ERROR_FUNCTION_FAILED) }
+    let stamped = text[0u64..off].clone()
+    stamped.push(u32_to_str(cp))
+    stamped.push("\t")
+    stamped.push(text[off..text.len()])
+    if cp == ACP_UTF8 { return .Ok(std.bytes.of_str(stamped)) }
+    let .Some(bytes) = encode_codepage_str(stamped, cp) else { return .Err(ERROR_FUNCTION_FAILED) }
+    .Ok(move bytes)
+}
+
+priv fn parse_triple_u16(s: str, sep: u8) -> Option<[u16; 3]> {
+    let .Some((a, rest)) = split_once_byte(s, sep) else { return .None }
+    let .Some((b, c)) = split_once_byte(rest, sep) else { return .None }
+    let .Some(va) = parse_u16_ascii(a) else { return .None }
+    let .Some(vb) = parse_u16_ascii(b) else { return .None }
+    let .Some(vc) = parse_u16_ascii(c) else { return .None }
+    .Some([va, vb, vc])
+}
+
+priv fn parse_idt_summary_prop(id: u32, value: str) -> Result<SummaryProp, u32> needs { MsiCHost } {
+    if id == 1u32 {
+        let .Some(cp) = parse_i32_ascii(value) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if cp < -32768i32 || cp > 65535i32 { return .Err(ERROR_FUNCTION_FAILED) }
+        let cp_u = cp.cast_unsigned() & 0xFFFFu32
+        if cp_u != 1200u32 && !valid_codepage(cp_u) { return .Err(ERROR_FUNCTION_FAILED) }
+        .Ok(.Int(cp_u.cast_signed()))
+    } else if (id >= 2u32 && id <= 9u32) || id == 18u32 {
+        .Ok(.Str(idt_decode_field(value)))
+    } else if id >= 11u32 && id <= 13u32 {
+        let trimmed = value.trim()
+        let (date_s, clock_s) = match split_once_byte(trimmed, ' ') {
+            .Some((d, c)) => (move d, c.trim())
+            .None => (move trimmed, "00:00:00")
+        }
+        let .Some(d) = parse_triple_u16(date_s, '/') else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(t) = parse_triple_u16(clock_s, ':') else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(ft) = MsiCHost.local_to_utc_filetime(d[0u64], d[1u64], d[2u64], t[0u64], t[1u64], t[2u64]) else {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        .Ok(.FileTime(ft))
+    } else if (id >= 14u32 && id <= 16u32) || id == 19u32 {
+        let .Some(n) = parse_i32_ascii(value) else { return .Err(ERROR_FUNCTION_FAILED) }
+        .Ok(.Int(n))
+    } else {
+        .Err(ERROR_FUNCTION_FAILED)
+    }
+}
+
+priv fn export_summary_idt(summary: Map<u32, SummaryProp>) -> Result<str, u32> {
+    if summary.len() == 0u64 { return .Err(ERROR_FUNCTION_FAILED) }
+    let out = IDT_SUMMARY_HEADER.clone()
+    let ids = summary_sorted_ids(summary)
+    for id in ids {
+        let .Some(prop) = summary.get_view(id) else { continue }
+        let text: str = match prop {
+            .Int(n) => if id == 1u32 { u32_to_str(n.cast_unsigned() & 0xFFFFu32) } else { i32_to_str(n) }
+            .Str(s) => idt_encode_field(s)
+            .FileTime(ft) => {
+                if ft > std.i64.MAX.cast_unsigned() { return .Err(ERROR_FUNCTION_FAILED) }
+                let st = filetime_to_systemtime(ft)
+                let ts: str = ""
+                push_zero_pad(mut ts, st.year.to_u64(), 4u64); ts.push("/")
+                push_zero_pad(mut ts, st.month.to_u64(), 2u64); ts.push("/")
+                push_zero_pad(mut ts, st.day.to_u64(), 2u64); ts.push(" ")
+                push_zero_pad(mut ts, st.hour.to_u64(), 2u64); ts.push(":")
+                push_zero_pad(mut ts, st.minute.to_u64(), 2u64); ts.push(":")
+                push_zero_pad(mut ts, st.second.to_u64(), 2u64)
+                move ts
+            }
+        }
+        out.push(u32_to_str(id))
+        out.push("\t")
+        out.push(text)
+        out.push("\r\n")
+    }
+    .Ok(move out)
+}
+
+priv fn parse_idt_col_type(token: str) -> Result<str, u32> {
+    if token.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+    let kind = token.byte(0u64)
+    if kind >= 128u8 { return .Err(ERROR_FUNCTION_FAILED) }
+    let .Some(width) = parse_u8_ascii(token[1u64..token.len()].clone()) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let lk = ascii_lower_byte(kind)
+    let tb = std.bytes.Bytes.new()
+    tb.push_byte(kind)
+    if lk == 'i' && width <= 2u8 {
+        tb.push_u64(2u64)
+    } else if (lk == 'i' && width == 4u8) || (lk == 'v' && width == 0u8) || lk == 'l' || lk == 's' {
+        tb.push_u64(width.to_u64())
+    } else {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let .Ok(s) = (try tb.to_str()) else { return .Err(ERROR_FUNCTION_FAILED) }
+    .Ok(move s)
+}
+
+priv fn parse_idt_columns(names_line: str, types_line: str, keys: [str]) -> Result<Vec<MsiColumn>, u32> {
+    let names = names_line.split("\t")
+    let types = types_line.split("\t")
+    if names.len() != types.len() || names.len() > MSI_MAX_COLUMNS || keys.is_empty() || keys.len() > names.len() {
+        return .Err(ERROR_FUNCTION_FAILED)
+    }
+    let columns: Vec<MsiColumn> = Vec.with_capacity(names.len())
+    let seen: Map<str, u64> = Map.new()
+    for i in 0u64..names.len() {
+        let nm = names[i]
+        let up = str_to_ascii_upper(nm)
+        if !is_valid_msi_name(nm) || seen.contains(up) { return .Err(ERROR_FUNCTION_FAILED) }
+        seen.insert(move up, i)
+        let ct = parse_idt_col_type(types[i])?
+        columns.push(MsiColumn { name: nm.clone(), col_type: move ct, is_key: false })
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(idx) = seen.lookup(str_to_ascii_upper(k)) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if columns[idx].name != k || columns[idx].is_key || ascii_lower_byte(columns[idx].col_type.byte(0u64)) == 'v' {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        columns[idx].is_key = true
+    }
+    .Ok(move columns)
+}
+
+priv enum ParsedArchive {
+    Table(MsiTable)
+    Summary(Map<u32, SummaryProp>)
+    Codepage(u32)
+}
+
+priv fn split_idt_lines(text: str) -> Vec<str> {
+    let cleaned = strip_utf8_bom(text)
+    let end = cleaned.len()
+    while end > 0u64 && cleaned.byte(end - 1u64) == 0u8 { end -= 1u64 }
+    let s = cleaned[0u64..end].clone()
+    let raw_lines = s.split("\n")
+    let out: Vec<str> = Vec.with_capacity(raw_lines.len())
+    for i in 0u64..raw_lines.len() {
+        let l = raw_lines[i]
+        if i + 1u64 == raw_lines.len() && l.is_empty() { break }
+        if !l.is_empty() && l.byte(l.len() - 1u64) == '\r' {
+            out.push(l[0u64..(l.len() - 1u64)].clone())
+        } else {
+            out.push(l.clone())
+        }
+    }
+    move out
+}
+
+priv fn parse_archive_text(
+    text: str,
+    folder: str,
+    file_name: str,
+    mut budget: u64,
+    mut line_number: u64,
+) -> Result<ParsedArchive, u32> needs { MsiCHost } {
+    let lines = split_idt_lines(text)
+    line_number = 1u64
+    if lines.len() < 1u64 { return .Err(ERROR_FUNCTION_FAILED) }
+    let names = lines[0u64]
+    line_number = 2u64
+    if lines.len() < 2u64 { return .Err(ERROR_FUNCTION_FAILED) }
+    let types = lines[1u64]
+    line_number = 3u64
+    if lines.len() < 3u64 { return .Err(ERROR_FUNCTION_FAILED) }
+    let labels = lines[2u64]
+    if names.is_empty() && types.is_empty() {
+        let .Some((cp_s, tag)) = split_once_byte(labels, '\t') else { return .Err(ERROR_FUNCTION_FAILED) }
+        let .Some(cp) = parse_u32_ascii(cp_s) else { return .Err(ERROR_FUNCTION_FAILED) }
+        if tag != IDT_CODEPAGE || !valid_codepage(cp) { return .Err(ERROR_FUNCTION_FAILED) }
+        for i in 3u64..lines.len() {
+            if !lines[i].is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+        }
+        return .Ok(.Codepage(cp))
+    }
+    let lf = labels.split("\t")
+    if lf.is_empty() { return .Err(ERROR_FUNCTION_FAILED) }
+    let li: u64 = 0u64
+    let tname = lf[0u64]
+    if !tname.is_empty() && parse_u32_ascii(tname).is_some() {
+        li = 1u64
+        if li >= lf.len() { return .Err(ERROR_FUNCTION_FAILED) }
+        tname = lf[1u64]
+    }
+    if tname != IDT_SUMMARY && !is_data_table(tname) { return .Err(ERROR_FUNCTION_FAILED) }
+    let keys: Vec<str> = []
+    for k_i in (li + 1u64)..lf.len() {
+        if keys.len() >= MSI_MAX_COLUMNS + 1u64 { return .Err(ERROR_FUNCTION_FAILED) }
+        keys.push(lf[k_i].clone())
+    }
+    let columns = parse_idt_columns(names, types, keys.view_of())?
+    if tname == IDT_SUMMARY {
+        if columns.len() != 2u64 || columns[0u64].name != "PropertyId" || columns[1u64].name != "Value" || !columns[0u64].is_key || columns[1u64].is_key {
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+        let props: Map<u32, SummaryProp> = Map.new()
+        for i in 3u64..lines.len() {
+            if lines[i].is_empty() { continue }
+            line_number = i + 1u64
+            let .Some((id_s, val_s)) = split_once_byte(lines[i], '\t') else { return .Err(ERROR_FUNCTION_FAILED) }
+            if val_s.contains("\t") || val_s.contains("\r") { return .Err(ERROR_FUNCTION_FAILED) }
+            let .Some(id) = parse_u32_ascii(id_s) else { return .Err(ERROR_FUNCTION_FAILED) }
+            if props.contains(id) { return .Err(ERROR_FUNCTION_FAILED) }
+            props.insert(id, parse_idt_summary_prop(id, val_s)?)
+        }
+        return .Ok(.Summary(move props))
+    }
+    let obj_count: u64 = 0u64
+    for i in 0u64..columns.len() {
+        if ascii_lower_byte(columns[i].col_type.byte(0u64)) == 'v' { obj_count += 1u64 }
+    }
+    if !is_physical_table(tname) || obj_count > 1u64 { return .Err(ERROR_FUNCTION_FAILED) }
+    let alt_stem: Option<str> = match rsplit_once_byte(file_name, '.') {
+        .Some((stem, _)) => if valid_leaf(stem) { .Some(move stem) } else { .None }
+        .None => .None
+    }
+    let table = MsiTable { name: tname.clone(), columns: move columns, rows: [], persistent: true }
+    let object_names: Set<str> = Set.new()
+    let row_cost = (table.columns.len() * 32u64) + 24u64
+    for i in 3u64..lines.len() {
+        if lines[i].is_empty() { continue }
+        line_number = i + 1u64
+        charge_budget(mut budget, row_cost)?
+        let fields = lines[i].split("\t")
+        if fields.len() != table.columns.len() { return .Err(ERROR_FUNCTION_FAILED) }
+        let row: Vec<FieldVal> = Vec.with_capacity(table.columns.len())
+        let has_stream = false
+        for ci in 0u64..table.columns.len() {
+            let raw_v = fields[ci]
+            let vs: u64 = 0u64
+            while vs < raw_v.len() && raw_v.byte(vs) == '\r' { vs += 1u64 }
+            let val = raw_v[vs..raw_v.len()].clone()
+            let col = table.columns[ci]
+            let kind = col.col_type.byte(0u64)
+            if val.contains("\r") || (val.is_empty() && is_ascii_lower(kind)) {
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+            if val.is_empty() {
+                row.push(.Null)
+            } else {
+                let lk = ascii_lower_byte(kind)
+                if lk == 'i' {
+                    row.push(.Int(parse_msi_int(val, col.col_type)?))
+                } else if lk == 'v' {
+                    if !valid_leaf(table.name) || !valid_leaf(val) { return .Err(ERROR_FUNCTION_FAILED) }
+                    let sdata = MsiCHost.fs_archive_read_file(folder, .Some(table.name.clone()), alt_stem, val, budget)?
+                    charge_budget(mut budget, sdata.len())?
+                    row.push(.Stream { data: move sdata, pos: 0u64 })
+                    has_stream = true
+                } else {
+                    row.push(.Str(idt_decode_field(val)))
+                }
+            }
+        }
+        if has_stream {
+            let .Some(oid) = catalog_object_id(table, row.view_of()) else { return .Err(ERROR_FUNCTION_FAILED) }
+            if object_names.contains(oid) { return .Err(ERROR_FUNCTION_FAILED) }
+            let _ = object_names.insert(move oid)
+        }
+        table.rows.push(move row)
+    }
+    let _ = index_table_rows(table)?
+    .Ok(.Table(move table))
+}
+
+priv fn apply_archive_to_db(mut db: MsiDatabase, mut sql: SqlState, move data: ParsedArchive, cp: u32) -> Result<(), u32> {
+    if db.read_only { return .Err(ERROR_ACCESS_DENIED) }
+    match move data {
+        .Table(tbl) => {
+            if table_has_objects(tbl) {
+                let check_list: Vec<MsiTable> = []
+                for k in db.tables.keys_view() {
+                    if db.tables.get_view(k) is .Some(t) && t.persistent && !ascii_eq_ignore_case(t.name, tbl.name) {
+                        check_list.push(t.clone_table())
+                    }
+                }
+                check_list.push(tbl.clone_table())
+                if !unique_objects_tables(check_list.view_of()) { return .Err(ERROR_FUNCTION_FAILED) }
+            }
+            if db.find_table_key(tbl.name) is .Some(k) {
+                let .Some(existing) = db.tables.remove(k) else { return .Err(ERROR_INVALID_TABLE) }
+                if check_table_schema(existing, tbl, .Import) is .Err(e) {
+                    db.tables.insert(move k, move existing)
+                    return .Err(e.result)
+                }
+                sql_state_reset(mut sql, k)
+                existing.columns = move tbl.columns
+                existing.rows = move tbl.rows
+                db.tables.insert(move k, move existing)
+            } else {
+                let tn = tbl.name.clone()
+                sql_state_reset(mut sql, tn)
+                db.tables.insert(move tn, move tbl)
+            }
+        }
+        .Summary(props) => {
+            for k in props.keys_view() {
+                if props.get_view(k) is .Some(v) {
+                    db.summary.insert(k, summary_prop_clone(v))
+                }
+            }
+        }
+        .Codepage(forced) => {
+            db.codepage = forced
+            return .Ok(())
+        }
+    }
+    if db.codepage == 0u32 { db.codepage = cp }
+    .Ok(())
+}
+
+priv fn do_import(mut s: MsiCState, handle: u32, folder_opt: Option<str>, file_opt: Option<str>) -> Result<(), InstallerError> needs { MsiCHost } {
+    let .Some(hdb) = MsiCHost.db_get(handle) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(folder) = folder_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    let .Some(file) = file_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    if hdb.db.read_only { return .Err(err_code(ERROR_ACCESS_DENIED)) }
+    let package = db_name_field(hdb.db)
+    let input_str = trim_trailing_slashes(folder)
+    input_str.push("\\")
+    input_str.push(file)
+    let input_fv = FieldVal.Str(input_str.clone())
+    if !valid_leaf(file) {
+        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2215i32, [field_clone(package), field_clone(input_fv)]))
+    }
+    let budget = MSI_MEM_BUDGET
+    let bytes = match MsiCHost.fs_archive_read_file(folder, .None, .None, file, budget) {
+        .Ok(b) => move b
+        .Err(c) => return .Err(err_msg(c, 2215i32, [field_clone(package), field_clone(input_fv)]))
+    }
+    if charge_budget(mut budget, bytes.len()) is .Err(c) {
+        return .Err(err_msg(c, 2215i32, [field_clone(package), field_clone(input_fv)]))
+    }
+    let (text, cp) = match decode_archive_bytes(bytes.view_of()) {
+        .Ok(pair) => move pair
+        .Err(c) => return .Err(err_msg(c, 2216i32, [field_clone(package), field_clone(input_fv), .Int(3i32)]))
+    }
+    let line: u64 = 1u64
+    let data = match parse_archive_text(text, folder, file, mut budget, mut line) {
+        .Ok(d) => move d
+        .Err(c) => return .Err(err_msg(c, 2216i32, [field_clone(package), field_clone(input_fv), .Int(line.to_i32())]))
+    }
+    let is_cp = data is .Codepage(_)
+    if !is_cp && cp != 0u32 && hdb.db.codepage != 0u32 && cp != hdb.db.codepage {
+        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2221i32, [field_clone(package), field_clone(input_fv)]))
+    }
+    let sql = take_sql_state(mut s, hdb.id)
+    let ares = apply_archive_to_db(mut hdb.db, mut sql, move data, cp)
+    put_sql_state(mut s, hdb.id, move sql)
+    match ares {
+        .Ok(()) => {
+            let crc = MsiCHost.db_commit(handle, move hdb.db)
+            if crc != ERROR_SUCCESS {
+                return .Err(err_msg(crc, 2220i32, [move package]))
+            }
+            .Ok(())
+        }
+        .Err(c) => .Err(err_msg(c, 2220i32, [move package]))
+    }
+}
+
+priv fn idt_scalar(f: FieldVal) -> Result<str, u32> {
+    match f {
+        .Null => .Ok("")
+        .Int(n) => .Ok(i32_to_str(n))
+        .Str(s) => .Ok(idt_encode_field(s))
+        .Stream { .. } => .Err(ERROR_FUNCTION_FAILED)
+    }
+}
+
+priv struct RenderedArchive {
+    text: str
+    streams: Vec<NamedBytes>
+}
+
+priv fn render_archive(data: ParsedArchive) -> Result<RenderedArchive, u32> {
+    let streams: Vec<NamedBytes> = []
+    let text: str = match data {
+        .Codepage(cp) => {
+            let s: str = "\r\n\r\n"
+            s.push(u32_to_str(cp))
+            s.push("\t_ForceCodepage\r\n")
+            move s
+        }
+        .Summary(sm) => export_summary_idt(sm)?
+        .Table(tbl) => {
+            let primary_opt: Option<u64> = .None
+            for i in 0u64..tbl.columns.len() {
+                if tbl.columns[i].is_key { primary_opt = .Some(i); break }
+            }
+            let .Some(primary) = primary_opt else { return .Err(ERROR_FUNCTION_FAILED) }
+            if !is_valid_msi_name(tbl.name) { return .Err(ERROR_FUNCTION_FAILED) }
+            for i in 0u64..tbl.columns.len() {
+                if !is_valid_msi_name(tbl.columns[i].name) || parse_idt_col_type(tbl.columns[i].col_type).is_err() {
+                    return .Err(ERROR_FUNCTION_FAILED)
+                }
+            }
+            let out: str = ""
+            for i in 0u64..tbl.columns.len() {
+                if i > 0u64 { out.push("\t") }
+                out.push(tbl.columns[i].name)
+            }
+            out.push("\r\n")
+            for i in 0u64..tbl.columns.len() {
+                if i > 0u64 { out.push("\t") }
+                out.push(tbl.columns[i].col_type)
+            }
+            out.push("\r\n")
+            out.push(tbl.name)
+            for i in 0u64..tbl.columns.len() {
+                if tbl.columns[i].is_key { out.push("\t"); out.push(tbl.columns[i].name) }
+            }
+            out.push("\r\n")
+            let used: Set<str> = Set.new()
+            for ri in 0u64..tbl.rows.len() {
+                let row = tbl.rows[ri]
+                if row.len() != tbl.columns.len() { return .Err(ERROR_FUNCTION_FAILED) }
+                let first_key = idt_scalar(row[primary])?
+                for ci in 0u64..row.len() {
+                    if ci > 0u64 { out.push("\t") }
+                    match row[ci] {
+                        .Stream { data: sd, .. } => {
+                            if !valid_leaf(first_key) { return .Err(ERROR_FUNCTION_FAILED) }
+                            let sname = first_key.clone()
+                            sname.push(".ibd")
+                            let up = str_to_ascii_upper(sname)
+                            if used.contains(up) { return .Err(ERROR_FUNCTION_FAILED) }
+                            let _ = used.insert(move up)
+                            out.push(sname)
+                            streams.push(NamedBytes { name: move sname, data: clone_u8_vec(sd.view_of()) })
+                        }
+                        other => out.push(idt_scalar(other)?)
+                    }
+                }
+                out.push("\r\n")
+            }
+            move out
+        }
+    }
+    .Ok(RenderedArchive { text: move text, streams: move streams })
+}
+
+priv fn do_export(handle: u32, table_opt: Option<str>, folder_opt: Option<str>, file_opt: Option<str>) -> Result<(), InstallerError> needs { MsiCHost } {
+    let .Some(hdb) = MsiCHost.db_get(handle) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(table_name) = table_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    let .Some(folder) = folder_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    let .Some(file) = file_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    let data: ParsedArchive = if table_name == IDT_CODEPAGE {
+        .Codepage(hdb.db.codepage)
+    } else if table_name == IDT_SUMMARY {
+        .Summary(summary_clone(hdb.db.summary))
+    } else if view_is_catalog(table_name) {
+        match view_table(hdb.db, table_name) {
+            .Ok(t) => .Table(move t)
+            .Err(c) => return .Err(err_code(c))
+        }
+    } else {
+        let .Some(k) = hdb.db.find_table_key(table_name) else { return .Err(err_code(ERROR_BAD_QUERY_SYNTAX)) }
+        let .Some(t) = hdb.db.tables.get_view(k) else { return .Err(err_code(ERROR_BAD_QUERY_SYNTAX)) }
+        .Table(t.clone_table())
+    }
+    let package = db_name_field(hdb.db)
+    let out_str = trim_trailing_slashes(folder)
+    out_str.push("\\")
+    out_str.push(file)
+    let out_fv = FieldVal.Str(out_str)
+    if !valid_leaf(file) {
+        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2214i32, [field_clone(package), field_clone(out_fv)]))
+    }
+    let rendered = match render_archive(data) {
+        .Ok(r) => move r
+        .Err(c) => return .Err(err_msg(c, 2214i32, [field_clone(package), field_clone(out_fv)]))
+    }
+    let bytes = match encode_archive_text(rendered.text, hdb.db.codepage) {
+        .Ok(b) => move b
+        .Err(c) => return .Err(err_msg(c, 2214i32, [field_clone(package), field_clone(out_fv)]))
+    }
+    let sidecar_dir: Option<str> = if !rendered.streams.is_empty() {
+        if ascii_eq_ignore_case(file, table_name) || !valid_leaf(table_name) {
+            return .Err(err_msg(ERROR_FUNCTION_FAILED, 2214i32, [field_clone(package), field_clone(out_fv)]))
+        }
+        .Some(table_name.clone())
+    } else {
+        .None
+    }
+    let wrc = MsiCHost.fs_archive_write_export(folder, file, bytes.view_of(), sidecar_dir, rendered.streams.view_of(), hdb.db.win_path)
+    if wrc != ERROR_SUCCESS {
+        return .Err(err_msg(wrc, 2214i32, [move package, move out_fv]))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `MsiDatabaseMergeA/W`
+// ---------------------------------------------------------------------------
+
+priv fn wider_col_type(dst: str, src: str) -> Option<str> {
+    if dst.is_empty() || src.is_empty() { return .None }
+    let kind = dst.byte(0u64)
+    if kind != 's' && kind != 'S' && kind != 'l' && kind != 'L' { return .None }
+    let .Some(old_w) = parse_u8_ascii(dst[1u64..dst.len()].clone()) else { return .None }
+    let .Some(new_w) = parse_u8_ascii(src[1u64..src.len()].clone()) else { return .None }
+    if old_w != 0u8 && (new_w == 0u8 || new_w > old_w) {
+        let tb = std.bytes.Bytes.new()
+        tb.push_byte(kind)
+        tb.push_u64(new_w.to_u64())
+        (try tb.to_str()).ok()
+    } else {
+        .None
+    }
+}
+
+priv fn merge_report_table(name: str, move rows: Vec<Vec<FieldVal>>) -> MsiTable {
+    MsiTable {
+        name: name.clone()
+        columns: [
+            MsiColumn { name: "Table", col_type: "s255", is_key: true },
+            MsiColumn { name: "NumRowMergeConflicts", col_type: "i2", is_key: false },
+        ]
+        rows: move rows
+        persistent: true
+    }
+}
+
+priv fn merge_tables_into(mut db: MsiDatabase, mut sql: SqlState, move sources: Vec<MsiTable>, errors_opt: Option<str>) -> Result<(), InstallerError> {
+    if db.read_only {
+        return .Err(err_msg(ERROR_ACCESS_DENIED, 2272i32, [db_name_field(db)]))
+    }
+    for i in 0u64..sources.len() {
+        let src = sources[i]
+        if db.find_table_key(src.name) is .Some(k) {
+            if db.tables.get_view(k) is .Some(dst) {
+                if check_table_schema(dst, src, .Merge) is .Err(failure) {
+                    if failure.record.fields.len() > 2u64 {
+                        failure.record.fields[2u64] = db_name_field(db)
+                    }
+                    return .Err(move failure)
+                }
+            }
+        }
+    }
+    let changes: Vec<MsiTable> = []
+    let conflicts: Vec<Vec<FieldVal>> = []
+    for si in 0u64..sources.len() {
+        let src = sources[si].clone_table()
+        for ri in 0u64..src.rows.len() {
+            for ci in 0u64..src.rows[ri].len() {
+                if src.rows[ri][ci] is .Stream { data: sd, .. } {
+                    src.rows[ri][ci] = .Stream { data: clone_u8_vec(sd.view_of()), pos: 0u64 }
+                }
+            }
+        }
+        if index_table_rows(src) is .Err(c) { return .Err(err_code(c)) }
+        let .Some(k) = db.find_table_key(src.name) else {
+            changes.push(move src)
+            continue
+        }
+        let .Some(dst) = db.tables.get_view(k) else { continue }
+        let index = match index_table_rows(dst) {
+            .Ok(m) => move m
+            .Err(c) => return .Err(err_code(c))
+        }
+        let width = persistent_width(dst)
+        let kept_cols: Vec<MsiColumn> = []
+        let cn = min_u64(width, src.columns.len())
+        for ci in 0u64..cn { kept_cols.push(src.columns[ci].clone_col()) }
+        let new_rows: Vec<Vec<FieldVal>> = []
+        let count: i32 = 0i32
+        for ri in 0u64..src.rows.len() {
+            let row: Vec<FieldVal> = Vec.with_capacity(dst.columns.len())
+            let take_n = min_u64(width, src.rows[ri].len())
+            for ci in 0u64..take_n { row.push(field_clone(src.rows[ri][ci])) }
+            while row.len() < dst.columns.len() { row.push(.Null) }
+            let rk = match encode_norm_key(dst.columns.view_of(), row.view_of()) {
+                .Ok(v) => move v
+                .Err(c) => return .Err(err_code(c))
+            }
+            if index.lookup(rk) is .Some(prev_idx) {
+                let prev = dst.rows[prev_idx]
+                let diff = for ci in 0u64..width {
+                    let ca = match norm_cell(dst.columns[ci], prev[ci]) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+                    let cb = match norm_cell(dst.columns[ci], row[ci]) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+                    if ca != cb { break true }
+                } else { false }
+                if diff {
+                    if count == std.i32.MAX { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+                    count += 1i32
+                }
+            } else {
+                new_rows.push(move row)
+            }
+        }
+        if count > 0i32 {
+            conflicts.push([.Str(dst.name.clone()), .Int(count)])
+        } else {
+            let widened = false
+            for ci in 0u64..kept_cols.len() {
+                match wider_col_type(dst.columns[ci].col_type, kept_cols[ci].col_type) {
+                    .Some(kind) => { kept_cols[ci].col_type = move kind; widened = true }
+                    .None => kept_cols[ci].col_type = dst.columns[ci].col_type.clone()
+                }
+            }
+            if widened || !new_rows.is_empty() {
+                changes.push(MsiTable { name: move k, columns: move kept_cols, rows: move new_rows, persistent: true })
+            }
+        }
+    }
+    let conflict_count = conflicts.len().to_i32()
+    if conflict_count > 0i32 {
+        if errors_opt is .Some(name) {
+            for ci in 0u64..conflicts.len() {
+                if conflicts[ci][1u64] is .Int(n) && n > 32767i32 {
+                    return .Err(err_msg(ERROR_FUNCTION_FAILED, 2274i32, [db_name_field(db)]))
+                }
+            }
+            let report = merge_report_table(name, move conflicts)
+            for i in 0u64..changes.len() {
+                if ascii_eq_ignore_case(changes[i].name, name) {
+                    return .Err(err_msg(ERROR_FUNCTION_FAILED, 2274i32, [db_name_field(db)]))
+                }
+            }
+            if db.find_table_key(name) is .Some(k) {
+                let .Some(existing) = db.tables.get_view(k) else {
+                    return .Err(err_msg(ERROR_FUNCTION_FAILED, 2274i32, [db_name_field(db)]))
+                }
+                if check_table_schema(existing, report, .Import).is_err() {
+                    return .Err(err_msg(ERROR_FUNCTION_FAILED, 2274i32, [db_name_field(db)]))
+                }
+                let ekeys = match index_table_rows(existing) { .Ok(m) => move m, .Err(c) => return .Err(err_code(c)) }
+                for ri in 0u64..report.rows.len() {
+                    let rk = match encode_norm_key(report.columns.view_of(), report.rows[ri].view_of()) {
+                        .Ok(v) => move v
+                        .Err(c) => return .Err(err_code(c))
+                    }
+                    if ekeys.contains(rk) {
+                        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2274i32, [db_name_field(db)]))
+                    }
+                }
+                report.name = move k
+            }
+            changes.push(move report)
+        }
+    }
+    // Check combined OBJECT stream uniqueness before mutating destination.
+    let any_obj = for i in 0u64..changes.len() {
+        let has = match db.tables.get_view(changes[i].name) {
+            .Some(t) => table_has_objects(t)
+            .None => table_has_objects(changes[i])
+        }
+        if has { break true }
+    } else { false }
+    if any_obj {
+        let check_list: Vec<MsiTable> = []
+        for k in db.tables.keys_view() {
+            if db.tables.get_view(k) is .Some(t) && t.persistent { check_list.push(t.clone_table()) }
+        }
+        for i in 0u64..changes.len() {
+            let ch = changes[i]
+            match db.tables.get_view(ch.name) {
+                .Some(t) => {
+                    let tmp = MsiTable { name: t.name.clone(), columns: cols_clone(t.columns.view_of()), rows: [], persistent: true }
+                    for ri in 0u64..ch.rows.len() { tmp.rows.push(row_clone(ch.rows[ri].view_of())) }
+                    check_list.push(move tmp)
+                }
+                .None => check_list.push(ch.clone_table())
+            }
+        }
+        if !unique_objects_tables(check_list.view_of()) { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    }
+    for i in 0u64..changes.len() {
+        let ch = changes[i]
+        let tn = ch.name.clone()
+        if db.tables.remove(tn) is .Some(dst) {
+            let cn = min_u64(dst.columns.len(), ch.columns.len())
+            for ci in 0u64..cn { dst.columns[ci].col_type = ch.columns[ci].col_type.clone() }
+            for ri in 0u64..ch.rows.len() { dst.rows.push(row_clone(ch.rows[ri].view_of())) }
+            db.tables.insert(move tn, move dst)
+        } else {
+            sql_state_reset(mut sql, tn)
+            db.tables.insert(move tn, ch.clone_table())
+        }
+    }
+    if conflict_count > 0i32 {
+        .Err(err_msg(ERROR_FUNCTION_FAILED, 2268i32, [db_name_field(db), .Int(conflict_count)]))
+    } else {
+        .Ok(())
+    }
+}
+
+priv fn do_merge(mut s: MsiCState, target: u32, source: u32, report_opt: Option<str>) -> Result<(), InstallerError> needs { MsiCHost } {
+    if report_opt is .Some(rep) {
+        if !is_data_table(rep) || !is_physical_table(rep) {
+            return .Err(err_code(ERROR_INVALID_TABLE))
+        }
+    }
+    let .Some(dst_h) = MsiCHost.db_get(target) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(src_h) = MsiCHost.db_get(source) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    if dst_h.id == src_h.id {
+        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2273i32, [db_name_field(dst_h.db)]))
+    }
+    let src_sql = take_sql_state(mut s, src_h.id)
+    let tables = collect_persistent_tables(src_h.db, src_sql)
+    put_sql_state(mut s, src_h.id, move src_sql)
+    if dst_h.db.codepage != 0u32 && src_h.db.codepage != 0u32 && dst_h.db.codepage != src_h.db.codepage {
+        return .Err(err_msg(ERROR_FUNCTION_FAILED, 2222i32, [
+            db_name_field(dst_h.db),
+            .Int(src_h.db.codepage.cast_signed()),
+            .Int(dst_h.db.codepage.cast_signed()),
+        ]))
+    }
+    let dst_sql = take_sql_state(mut s, dst_h.id)
+    let mres = merge_tables_into(mut dst_h.db, mut dst_sql, move tables, report_opt)
+    put_sql_state(mut s, dst_h.id, move dst_sql)
+    match mres {
+        .Ok(()) => {
+            let crc = MsiCHost.db_commit(target, move dst_h.db)
+            if crc != ERROR_SUCCESS { return .Err(err_code(crc)) }
+            .Ok(())
+        }
+        .Err(e) => {
+            // Note: on 2268 (row conflict with report table), non-conflicting tables & report were committed.
+            if e.record.fields.len() > 1u64 {
+                if e.record.fields[1u64] is .Int(2268i32) {
+                    let _ = MsiCHost.db_commit(target, move dst_h.db)
+                }
+            }
+            .Err(move e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 APIs
+// ---------------------------------------------------------------------------
+
+pub fn api_msi_database_export_a(db: u32, table: u64, folder: u64, file: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(t) = read_input_opt(table, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(f) = read_input_opt(folder, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(fl) = read_input_opt(file, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_export(db, t, f, fl))
+}
+
+pub fn api_msi_database_export_w(db: u32, table: u64, folder: u64, file: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(t) = read_input_opt(table, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(f) = read_input_opt(folder, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(fl) = read_input_opt(file, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_export(db, t, f, fl))
+}
+
+pub fn api_msi_database_import_a(mut s: MsiCState, db: u32, folder: u64, file: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(folder, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(fl) = read_input_opt(file, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_import(mut s, db, f, fl))
+}
+
+pub fn api_msi_database_import_w(mut s: MsiCState, db: u32, folder: u64, file: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(folder, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    let .Ok(fl) = read_input_opt(file, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_import(mut s, db, f, fl))
+}
+
+pub fn api_msi_database_merge_a(mut s: MsiCState, db: u32, source: u32, report: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(r) = read_input_opt(report, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_merge(mut s, db, source, r))
+}
+
+pub fn api_msi_database_merge_w(mut s: MsiCState, db: u32, source: u32, report: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(r) = read_input_opt(report, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_merge(mut s, db, source, r))
+}

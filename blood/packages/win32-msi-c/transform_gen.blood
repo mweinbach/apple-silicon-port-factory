@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// MST transform generation (`MsiDatabaseGenerateTransform{A,W}`) and summary
+// information (`MsiCreateTransformSummaryInfo{A,W}`) adapted from Wine
+// 12.0-rc2 dlls/msi/{table.c,suminfo.c,patch.c,tests/db.c} and
+// include/msiquery.h. Copyright 2002-2005 Mike McCormack, 2004-2005 Aric
+// Stewart, and 2011 Hans Leidekker for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/interchange/transform/{generate,summary}.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+// ---------------------------------------------------------------------------
+// MST generation (`transform/generate.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum DeltaItem {
+    Word(u16)
+    Long(u32)
+    Str(u32)
+}
+
+priv fn write_delta_items(items: [DeltaItem], width: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Word(n) => out.push_u16_le(n)
+            .Long(n) => out.push_u32_le(n)
+            .Str(id) => {
+                out.push_byte((id & 0xFFu32).to_u8())
+                out.push_byte(((id >> 8u32) & 0xFFu32).to_u8())
+                if width == 3u64 {
+                    out.push_byte(((id >> 16u32) & 0xFFu32).to_u8())
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct DeltaBuilder {
+    strings: StringPool
+    tables: Vec<DeltaItem>
+    columns: Vec<DeltaItem>
+    rows: Map<str, Vec<DeltaItem>>
+    objects: Map<str, Vec<u8>>
+    budget: u64
+}
+
+priv fn db_intern(mut d: DeltaBuilder, value: str) -> Result<DeltaItem, u32> {
+    match d.strings.intern(value) {
+        .Some(id) => .Ok(.Str(id))
+        .None => .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+    }
+}
+
+priv fn db_add_table(mut d: DeltaBuilder, name: str, add: bool) -> Result<(), u32> {
+    let id = db_intern(mut d, name)?
+    d.tables.push(.Word(if add { 0x0101u16 } else { 0u16 }))
+    d.tables.push(id)
+    .Ok(())
+}
+
+priv fn db_add_column(mut d: DeltaBuilder, tname: str, number: Option<u16>, col: MsiColumn) -> Result<(), u32> {
+    let name = db_intern(mut d, tname)?
+    let index: u16 = match number { .Some(n) => n ^ 0x8000u16, .None => 0u16 }
+    let id = db_intern(mut d, col.name)?
+    let .Some(bits) = column_flags(col) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    d.columns.push(.Word(0x0401u16))
+    d.columns.push(name)
+    d.columns.push(.Word(index))
+    d.columns.push(id)
+    d.columns.push(.Word(bits ^ 0x8000u16))
+    .Ok(())
+}
+
+priv fn db_add_row(mut d: DeltaBuilder, table: MsiTable, row: [FieldVal], mask: u16) -> Result<(), u32> {
+    charge_budget(mut d.budget, (row.len() + 1u64) * 8u64)?
+    let fields: Vec<DeltaItem> = [.Word(mask)]
+    for i in 0u64..table.columns.len() {
+        let col = table.columns[i]
+        if !mst_col_present(mask, i, col) { continue }
+        let ty = col.col_type.byte(0u64)
+        let val = norm_cell(col, row[i])?
+        if (val is .Null) && is_ascii_lower(ty) { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        let lk = ascii_lower_byte(ty)
+        let item: DeltaItem = match val {
+            .Null => {
+                if lk == 'i' && col.col_type.ends_with("4") { .Long(0u32) }
+                else if lk == 'i' || lk == 'v' { .Word(0u16) }
+                else if lk == 's' || lk == 'l' { .Str(0u32) }
+                else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            }
+            .Text(text) => {
+                if lk == 's' || lk == 'l' { db_intern(mut d, text)? }
+                else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            }
+            .Number(n) => {
+                if lk == 'i' && col.col_type.ends_with("4") && n != MSI_NULL_INTEGER {
+                    .Long(n.cast_unsigned() ^ 0x8000_0000u32)
+                } else if lk == 'i' && col.col_type.ends_with("2") && n >= -32767i32 && n <= 32767i32 {
+                    .Word((n.cast_unsigned() & 0xFFFFu32).to_u16() ^ 0x8000u16)
+                } else {
+                    return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+                }
+            }
+            .Stream(bytes) => {
+                if lk != 'v' { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                let pk = mst_primary(table.columns.view_of(), row)?
+                let oname = mst_object_name(table.name, pk.view_of())?
+                if d.objects.contains(oname) { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                charge_budget(mut d.budget, bytes.len())?
+                d.objects.insert(move oname, move bytes)
+                .Word(1u16)
+            }
+        }
+        fields.push(item)
+    }
+    let existing = match d.rows.remove(table.name) { .Some(v) => move v, .None => [] }
+    for i in 0u64..fields.len() { existing.push(fields[i]) }
+    d.rows.insert(table.name.clone(), move existing)
+    .Ok(())
+}
+
+priv fn db_compare_table(mut d: DeltaBuilder, table: MsiTable, prev_opt: Option<MsiTable>) -> Result<(), InstallerError> {
+    if !is_physical_table(table.name) || table.columns.is_empty() || table.columns.len() > 255u64 {
+        return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+    }
+    for i in 0u64..table.columns.len() {
+        if !is_valid_msi_name(table.columns[i].name) || column_flags(table.columns[i]).is_none() {
+            return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+    }
+    let new_rows = match index_table_rows(table) { .Ok(m) => move m, .Err(c) => return .Err(err_code(c)) }
+    let old_rows: Map<str, u64> = Map.new()
+    let full: u16 = (table.columns.len().to_u16() << 8u16) | 1u16
+    match prev_opt {
+        .Some(old) => {
+            check_table_schema(old, table, .Transform)?
+            for i in old.columns.len()..table.columns.len() {
+                if db_add_column(mut d, table.name, .Some((i + 1u64).to_u16()), table.columns[i]) is .Err(c) {
+                    return .Err(err_code(c))
+                }
+            }
+            old_rows = match index_table_rows(old) { .Ok(m) => move m, .Err(c) => return .Err(err_code(c)) }
+            for ri in 0u64..old.rows.len() {
+                let k = match encode_norm_key(old.columns.view_of(), old.rows[ri].view_of()) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+                if !new_rows.contains(k) {
+                    if db_add_row(mut d, old, old.rows[ri].view_of(), 0u16) is .Err(c) { return .Err(err_code(c)) }
+                }
+            }
+        }
+        .None => {
+            if db_add_table(mut d, table.name, true) is .Err(c) { return .Err(err_code(c)) }
+            for i in 0u64..table.columns.len() {
+                if db_add_column(mut d, table.name, .None, table.columns[i]) is .Err(c) { return .Err(err_code(c)) }
+            }
+        }
+    }
+    for ri in 0u64..table.rows.len() {
+        let row = table.rows[ri]
+        let k = match encode_norm_key(table.columns.view_of(), row.view_of()) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+        let .Some(old_idx) = old_rows.lookup(k) else {
+            if db_add_row(mut d, table, row.view_of(), full) is .Err(c) { return .Err(err_code(c)) }
+            continue
+        }
+        let .Some(old_tbl) = prev_opt else { continue }
+        let old_row = old_tbl.rows[old_idx]
+        let mask: u16 = 0u16
+        for i in 0u64..table.columns.len() {
+            if table.columns[i].is_key { continue }
+            let prev_fv: FieldVal = if i < old_row.len() { field_clone(old_row[i]) } else { .Null }
+            let ca = match norm_cell(table.columns[i], prev_fv) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+            let cb = match norm_cell(table.columns[i], row[i]) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+            if ca == cb { continue }
+            if i == 0u64 || i >= 16u64 {
+                if db_add_row(mut d, table, row.view_of(), 0u16) is .Err(c) { return .Err(err_code(c)) }
+                mask = full
+                break
+            }
+            mask = mask | (1u16 << i.to_u16())
+        }
+        if mask != 0u16 {
+            if db_add_row(mut d, table, row.view_of(), mask) is .Err(c) { return .Err(err_code(c)) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cfb_stream_path(name: str, is_table: bool) -> Result<str, u32> {
+    if !is_table {
+        for i in 0u64..name.len() {
+            let b = name.byte(i)
+            if b == 0u8 || b == '/' || b == '\\' || b == ':' || b == '!' { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        }
+    }
+    let .Some(enc) = compound_encode(name, is_table) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    let p: str = "/"
+    p.push(enc)
+    .Ok(move p)
+}
+
+/// Build an unsigned MST CFB image representing `changed` relative to `reference`.
+/// Returns `Ok(.None)` when `emit == false` and databases differ; fails with `ERROR_NO_DATA` (2223) if identical.
+pub fn generate_transform_bytes(
+    changed_db: MsiDatabase,
+    changed_sql: SqlState,
+    ref_db: MsiDatabase,
+    ref_sql: SqlState,
+    emit: bool,
+) -> Result<Option<Vec<u8>>, InstallerError> needs { MsiCHost } {
+    let cur_list = collect_persistent_tables(changed_db, changed_sql)
+    let ref_list = collect_persistent_tables(ref_db, ref_sql)
+    if !unique_objects_tables(cur_list.view_of()) {
+        return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+    }
+    let cur_map: Map<str, MsiTable> = Map.new()
+    for i in 0u64..cur_list.len() { cur_map.insert(cur_list[i].name.clone(), cur_list[i].clone_table()) }
+    let ref_map: Map<str, MsiTable> = Map.new()
+    for i in 0u64..ref_list.len() { ref_map.insert(ref_list[i].name.clone(), ref_list[i].clone_table()) }
+    let d = DeltaBuilder {
+        strings: StringPool.new(changed_db.codepage)
+        tables: []
+        columns: []
+        rows: Map.new()
+        objects: Map.new()
+        budget: MSI_MEM_BUDGET
+    }
+    let ref_keys: Vec<str> = []
+    for k in ref_map.keys_view() { ref_keys.push(k.clone()) }
+    ref_keys.sort()
+    for k in ref_keys {
+        if !cur_map.contains(k) {
+            if changed_db.find_table_key(k).is_some() {
+                return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+            }
+            if db_add_table(mut d, k, false) is .Err(c) { return .Err(err_code(c)) }
+        }
+    }
+    let cur_keys: Vec<str> = []
+    for k in cur_map.keys_view() { cur_keys.push(k.clone()) }
+    cur_keys.sort()
+    for k in cur_keys {
+        let .Some(tbl) = cur_map.get_view(k) else { continue }
+        let prev_opt: Option<MsiTable> = if ref_map.get_view(k) is .Some(o) { .Some(o.clone_table()) } else { .None }
+        if db_compare_table(mut d, tbl, prev_opt) is .Err(failure) {
+            if failure.record.fields.len() > 2u64 && (failure.record.fields[2u64] is .Null) {
+                failure.record.fields[2u64] = db_name_field(ref_db)
+            }
+            return .Err(move failure)
+        }
+    }
+    if d.tables.is_empty() && d.columns.is_empty() && d.rows.len() == 0u64 {
+        return .Err(err_msg(ERROR_NO_DATA, 2223i32, [db_name_field(ref_db)]))
+    }
+    if !emit { return .Ok(.None) }
+    let .Some(file) = compound_create(CLSID_TRANSFORM) else { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    let width = d.strings.width()
+    let .Some((pool, data)) = d.strings.into_streams() else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    let p_pool = match cfb_stream_path("_StringPool", true) { .Ok(p) => move p, .Err(c) => return .Err(err_code(c)) }
+    let p_data = match cfb_stream_path("_StringData", true) { .Ok(p) => move p, .Err(c) => return .Err(err_code(c)) }
+    if (try file.write_new_stream(p_pool, pool.view_of())).is_err() { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    if (try file.write_new_stream(p_data, data.view_of())).is_err() { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    if !d.tables.is_empty() { d.rows.insert("_Tables", move d.tables) }
+    if !d.columns.is_empty() { d.rows.insert("_Columns", move d.columns) }
+    let rkeys: Vec<str> = []
+    for k in d.rows.keys_view() { rkeys.push(k.clone()) }
+    rkeys.sort()
+    for k in rkeys {
+        if d.rows.get_view(k) is .Some(items) {
+            let sp = match cfb_stream_path(k, true) { .Ok(p) => move p, .Err(c) => return .Err(err_code(c)) }
+            let raw = write_delta_items(items.view_of(), width)
+            if (try file.write_new_stream(sp, raw.view_of())).is_err() { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+        }
+    }
+    let okeys: Vec<str> = []
+    for k in d.objects.keys_view() { okeys.push(k.clone()) }
+    okeys.sort()
+    for k in okeys {
+        if d.objects.get_view(k) is .Some(raw) {
+            let sp = match cfb_stream_path(k, false) { .Ok(p) => move p, .Err(c) => return .Err(err_code(c)) }
+            if (try file.write_new_stream(sp, raw.view_of())).is_err() { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+        }
+    }
+    if (try file.flush()).is_err() { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    .Ok(.Some(file.into_inner().into_vec()))
+}
+
+priv fn do_generate_transform(mut s: MsiCState, changed: u32, reference: u32, file_opt: Option<str>, r1: i32, r2: i32) -> Result<(), InstallerError> needs { MsiCHost } {
+    let .Some(ch) = MsiCHost.db_get(changed) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(rf) = MsiCHost.db_get(reference) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let empty_name = if file_opt is .Some(fnm) { fnm.is_empty() || fnm.byte(0u64) == ':' } else { false }
+    if r1 != 0i32 || r2 != 0i32 || empty_name { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    if ch.id == rf.id { return .Err(err_msg(ERROR_NO_DATA, 2223i32, [])) }
+    let ch_sql = take_sql_state(mut s, ch.id)
+    let rf_sql = take_sql_state(mut s, rf.id)
+    let res = generate_transform_bytes(ch.db, ch_sql, rf.db, rf_sql, file_opt.is_some())
+    put_sql_state(mut s, rf.id, move rf_sql)
+    put_sql_state(mut s, ch.id, move ch_sql)
+    let maybe_bytes = res?
+    let .Some(filename) = file_opt else { return .Ok(()) }
+    let .Some(bytes) = maybe_bytes else { return .Ok(()) }
+    let prot: Vec<str> = []
+    if ch.db.win_path is .Some(p) { prot.push(p.clone()) }
+    if rf.db.win_path is .Some(p) { prot.push(p.clone()) }
+    let prc = MsiCHost.fs_publish_location(filename, bytes.view_of(), prot.view_of())
+    if prc != ERROR_SUCCESS { return .Err(err_code(prc)) }
+    .Ok(())
+}
+
+pub fn api_msi_database_generate_transform_a(mut s: MsiCState, db: u32, reference: u32, file: u64, r1: i32, r2: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(file, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_generate_transform(mut s, db, reference, f, r1, r2))
+}
+
+pub fn api_msi_database_generate_transform_w(mut s: MsiCState, db: u32, reference: u32, file: u64, r1: i32, r2: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(file, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_generate_transform(mut s, db, reference, f, r1, r2))
+}
+
+// ---------------------------------------------------------------------------
+// Transform Summary Information (`transform/summary.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct DbIdentity {
+    code: str
+    version: str
+    upgrade: Option<str>
+    template: str
+    language: str
+    summary: Map<u32, SummaryProp>
+    win_path: Option<str>
+}
+
+priv fn read_db_identity(db: MsiDatabase, validation: i32) -> Result<DbIdentity, u32> {
+    let .Some(code) = db.get_property("ProductCode") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    if !is_valid_guid_braced(code) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let .Some(version) = db.get_property("ProductVersion") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    if parse_msi_version(version).is_none() { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let upgrade: Option<str> = match db.get_property("UpgradeCode") {
+        .Some(u) => if is_valid_guid_braced(u) { .Some(move u) } else { .None }
+        .None => .None
+    }
+    if (validation & VAL_UPGRADE) != 0i32 && upgrade.is_none() { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let language = db.get_property("ProductLanguage") ?? ""
+    let template = match summary_get_str(db.summary, 7u32) {
+        .Some(t) => move t
+        .None => { let s: str = ";"; s.push(language); move s }
+    }
+    .Ok(DbIdentity {
+        code: move code
+        version: move version
+        upgrade: move upgrade
+        template: move template
+        language: move language
+        summary: summary_clone(db.summary)
+        win_path: match db.win_path { .Some(p) => .Some(p.clone()), .None => .None }
+    })
+}
+
+priv fn base_template(id: DbIdentity) -> str {
+    let (platform, langs) = match split_once_byte(id.template, ';') {
+        .Some((p, l)) => (move p, move l)
+        .None => (id.template.clone(), "")
+    }
+    let has_lang = langs.is_empty()
+    if !has_lang && !id.language.is_empty() {
+        let parts = langs.split(",")
+        for i in 0u64..parts.len() {
+            if parts[i] == id.language { has_lang = true; break }
+        }
+    }
+    let lang = if !id.language.is_empty() && has_lang {
+        id.language.clone()
+    } else {
+        match split_once_byte(langs, ',') { .Some((first, _)) => move first, .None => langs.clone() }
+    }
+    let out = platform.clone()
+    out.push(";")
+    out.push(lang)
+    move out
+}
+
+priv fn build_transform_summary_props(base: DbIdentity, changed: DbIdentity, errors: i32, validation: i32) -> Map<u32, SummaryProp> needs { MsiCHost } {
+    let cp = summary_get_int(changed.summary, 1u32) ?? (summary_get_int(base.summary, 1u32) ?? ACP_UTF8.cast_signed())
+    let eb = summary_get_int(base.summary, 14u32) ?? 0i32
+    let ec = summary_get_int(changed.summary, 14u32) ?? 0i32
+    let engine = if eb > ec { eb } else { ec }
+    let rev = base.code.clone()
+    rev.push(base.version); rev.push(";")
+    rev.push(changed.code); rev.push(changed.version); rev.push(";")
+    if base.upgrade is .Some(u) { rev.push(u) }
+    let props: Map<u32, SummaryProp> = Map.new()
+    props.insert(1u32, .Int(cp))
+    props.insert(2u32, .Str("Transform"))
+    props.insert(7u32, .Str(base_template(base)))
+    props.insert(8u32, .Str(changed.template.clone()))
+    props.insert(9u32, .Str(move rev))
+    props.insert(12u32, .FileTime(MsiCHost.now_filetime()))
+    props.insert(14u32, .Int(engine))
+    props.insert(16u32, .Int((validation << 16i32) | errors))
+    props.insert(19u32, .Int(4i32))
+    if summary_get_str(base.summary, 3u32) is .Some(subj) { props.insert(3u32, .Str(move subj)) }
+    if summary_get_str(changed.summary, 4u32) is .Some(auth) { props.insert(4u32, .Str(move auth)) }
+    move props
+}
+
+priv fn add_summary_to_mst(move bytes: Vec<u8>, props: Map<u32, SummaryProp>) -> Result<Vec<u8>, u32> needs { MsiCHost } {
+    let .Some(storage) = CfbStorage.open(bytes.view_of()) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    if !bytes_eq_16(storage.clsid, CLSID_TRANSFORM) || StringTable.load(storage).is_none() {
+        return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+    }
+    let .Some(data) = encode_summary(props) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let .Ok(file) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move bytes))) else {
+        return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+    }
+    let root = file.read_root_storage()
+    for i in 0u64..root.len() {
+        let nm = root[i].name().to_owned()
+        if ascii_eq_ignore_case(nm, "\x05DigitalSignature") || ascii_eq_ignore_case(nm, "\x05MsiDigitalSignatureEx") {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+    }
+    let sp: str = "/"
+    sp.push(SUMMARY_STREAM_NAME)
+    if (try file.write_stream(sp, data.view_of())).is_err() { return .Err(ERROR_FUNCTION_FAILED) }
+    if (try file.flush()).is_err() { return .Err(ERROR_FUNCTION_FAILED) }
+    .Ok(file.into_inner().into_vec())
+}
+
+priv fn do_create_transform_summary(changed: u32, reference: u32, file_opt: Option<str>, errors: i32, validation: i32) -> Result<(), InstallerError> needs { MsiCHost } {
+    let .Some(ch) = MsiCHost.db_get(changed) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(rf) = MsiCHost.db_get(reference) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    let .Some(filename) = file_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    if (errors & (-1i32 ^ TRANS_ERR_SUPPRESS)) != 0i32
+        || (validation & (-1i32 ^ VAL_ALL)) != 0i32
+        || filename.is_empty()
+        || filename.byte(0u64) == ':'
+    {
+        return .Err(err_code(ERROR_INVALID_PARAMETER))
+    }
+    let ch_id = match read_db_identity(ch.db, validation) { .Ok(v) => move v, .Err(c) => return .Err(err_msg(c, 2757i32, [.Str(filename.clone())])) }
+    let bs_id = match read_db_identity(rf.db, validation) { .Ok(v) => move v, .Err(c) => return .Err(err_msg(c, 2757i32, [.Str(filename.clone())])) }
+    let input = match MsiCHost.fs_read_location_bytes(filename, MSI_MEM_BUDGET) {
+        .Ok(b) => move b
+        .Err(c) => return .Err(err_msg(c, 2757i32, [.Str(filename.clone())]))
+    }
+    let prot: Vec<str> = []
+    if ch_id.win_path is .Some(p) { prot.push(p.clone()) }
+    if bs_id.win_path is .Some(p) { prot.push(p.clone()) }
+    let props = build_transform_summary_props(bs_id, ch_id, errors, validation)
+    let out_bytes = match add_summary_to_mst(move input, props) {
+        .Ok(b) => move b
+        .Err(c) => return .Err(err_msg(c, 2757i32, [.Str(filename.clone())]))
+    }
+    let prc = MsiCHost.fs_publish_location(filename, out_bytes.view_of(), prot.view_of())
+    if prc != ERROR_SUCCESS { return .Err(err_msg(prc, 2271i32, [])) }
+    .Ok(())
+}
+
+/// Validate a transform's `\x05SummaryInformation` against `db` before applying.
+pub fn validate_transform_summary(db: MsiDatabase, storage: CfbStorage, filename: Option<str>) -> Result<(), InstallerError> needs { MsiCHost } {
+    if !storage.has_stream(SUMMARY_STREAM_NAME, false) { return .Ok(()) }
+    let .Some(sbytes) = storage.read_stream(SUMMARY_STREAM_NAME, false) else {
+        return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+    }
+    let .Some(props) = compound_summary(sbytes.view_of()) else {
+        return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+    }
+    let flags = (summary_get_int(props, 16u32) ?? 0i32) >> 16i32
+    if filename.is_none() { flags = flags & (-1i32 ^ VAL_PLATFORM) }
+    if flags == 0i32 { return .Ok(()) }
+    if (flags & (-1i32 ^ VAL_ALL)) != 0i32 { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    if (flags & (VAL_LANGUAGE | VAL_PLATFORM)) != 0i32 {
+        let .Some(desired) = summary_get_str(props, 7u32) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        let (platform, language) = match split_once_byte(desired, ';') { .Some((p, l)) => (move p, move l), .None => (move desired, "") }
+        let template = summary_get_str(db.summary, 7u32) ?? ""
+        let (current, available) = match split_once_byte(template, ';') { .Some((c, a)) => (move c, move a), .None => (move template, "") }
+        if (flags & VAL_PLATFORM) != 0i32 && !platform.is_empty() && !ascii_eq_ignore_case(platform, current) {
+            return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+        if (flags & VAL_LANGUAGE) != 0i32 && !language.is_empty() && language != "0" {
+            let actual = db.get_property("ProductLanguage") ?? move available
+            let parts = actual.split(",")
+            let found = for i in 0u64..parts.len() { if parts[i] == language { break true } } else { false }
+            if !found { return .Err(mismatch_err(db, filename, 2745i32, language, actual)) }
+        }
+    }
+    if (flags & (VAL_PRODUCT | VAL_VERSION | VAL_RELATIONS | VAL_UPGRADE)) == 0i32 { return .Ok(()) }
+    let .Some(revision) = summary_get_str(props, 9u32) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    let parts = revision.split(";")
+    if parts.len() < 2u64 { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    let base = parts[0u64]
+    if base.len() < 38u64 || !base.is_char_boundary(38u64) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    let code = base[0u64..38u64].clone()
+    let base_ver = base[38u64..base.len()].clone()
+    if !is_valid_guid_braced(code) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    if (flags & VAL_PRODUCT) != 0i32 {
+        let actual = db.get_property("ProductCode") ?? ""
+        if !ascii_eq_ignore_case(actual, code) {
+            return .Err(mismatch_err(db, filename, 2746i32, code, actual))
+        }
+    }
+    if (flags & (VAL_VERSION | VAL_RELATIONS)) != 0i32 {
+        let .Some(actual) = db.get_property("ProductVersion") else { return .Err(err_code(ERROR_INSTALL_PACKAGE_INVALID)) }
+        let .Some(installed) = parse_msi_version(actual) else { return .Err(err_code(ERROR_INSTALL_PACKAGE_INVALID)) }
+        let .Some(expected) = parse_msi_version(base_ver.trim()) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        if check_msi_version(installed, expected, flags) is .Some(num) {
+            return .Err(mismatch_err(db, filename, num, base_ver, actual))
+        }
+    }
+    if (flags & VAL_UPGRADE) != 0i32 {
+        if parts.len() < 3u64 || !is_valid_guid_braced(parts[2u64]) {
+            return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+        let upgrade = parts[2u64]
+        let actual = db.get_property("UpgradeCode") ?? ""
+        if !ascii_eq_ignore_case(actual, upgrade) {
+            return .Err(mismatch_err(db, filename, 2760i32, upgrade, actual))
+        }
+    }
+    .Ok(())
+}
+
+priv fn mismatch_err(db: MsiDatabase, filename: Option<str>, number: i32, wanted: str, actual: str) -> InstallerError {
+    let fn_fv: FieldVal = match filename { .Some(n) => .Str(n.clone()), .None => .Null }
+    err_msg(ERROR_INSTALL_TRANSFORM_FAILURE, number, [move fn_fv, db_name_field(db), .Str(wanted.clone()), .Str(actual.clone())])
+}
+
+pub fn api_msi_create_transform_summary_info_a(db: u32, reference: u32, file: u64, errors: i32, validation: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(file, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_create_transform_summary(db, reference, f, errors, validation))
+}
+
+pub fn api_msi_create_transform_summary_info_w(db: u32, reference: u32, file: u64, errors: i32, validation: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(file, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_create_transform_summary(db, reference, f, errors, validation))
+}

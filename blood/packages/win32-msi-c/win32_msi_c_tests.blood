@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_msi_c` (slot `0x5A`, 47 `msi.dll` exports).
+
+namespace win32_msi_c
+
+priv const T_PROD: str = "{11111111-2222-3333-4444-555555555555}"
+priv const T_PROD2: str = "{22222222-2222-3333-4444-555555555555}"
+priv const T_PKG: str = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+priv const T_UPG: str = "{99999999-8888-7777-6666-555555555555}"
+priv const T_COMP: str = "{12345678-9ABC-DEF0-1234-56789ABCDEF0}"
+priv const T_PATCH1: str = "{33333333-1111-2222-3333-444444444444}"
+priv const T_PATCH2: str = "{44444444-1111-2222-3333-444444444444}"
+priv const T_PATCH3: str = "{55555555-1111-2222-3333-444444444444}"
+priv const T_SID: str = "S-1-5-21-3623811015-3361044348-30300820-1013"
+
+priv fn make_prop_table(prod: str, ver: str, lang: str, upg: str) -> MsiTable {
+    MsiTable {
+        name: "Property"
+        columns: [
+            MsiColumn { name: "Property", col_type: "s72", is_key: true }
+            MsiColumn { name: "Value", col_type: "l0", is_key: false }
+        ]
+        rows: [
+            [.Str("ProductCode"), .Str(prod.clone())]
+            [.Str("ProductVersion"), .Str(ver.clone())]
+            [.Str("ProductLanguage"), .Str(lang.clone())]
+            [.Str("UpgradeCode"), .Str(upg.clone())]
+        ]
+        persistent: true
+    }
+}
+
+priv fn make_base_db(prod: str, ver: str, lang: str, upg: str, platform: str, rev_pkg: str) -> MsiDatabase {
+    let db = MsiDatabase.new_empty(.Some("C:\\Work\\base.msi"), false)
+    db.codepage = 1252u32
+    let prop = make_prop_table(prod, ver, lang, upg)
+    db.tables.insert("Property", move prop)
+    let tmpl = platform.clone()
+    tmpl.push(";")
+    tmpl.push(lang)
+    db.summary.insert(1u32, .Int(1252i32))
+    db.summary.insert(7u32, .Str(move tmpl))
+    db.summary.insert(9u32, .Str(rev_pkg.clone()))
+    db.summary.insert(14u32, .Int(200i32))
+    db.summary.insert(15u32, .Int(0i32))
+    move db
+}
+
+priv fn make_patch_ver(text: str) -> PatchVersion {
+    let .Some(v) = patch_version_parse(text) else { assert(false); PatchVersion { text: "0.0.0.0", parts: [0u16, 0u16, 0u16, 0u16] } }
+    move v
+}
+
+priv fn make_shortcut_bytes(desc: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(864u64)
+    for _ in 0u64..864u64 { buf.push(0u8) }
+    // ShellLinkHeader: 76 bytes, CLSID_SHELL_LINK, HasDarwinID (0x1000)
+    buf[0u64] = 76u8
+    let clsid: [u8; 16] = [
+        0x01u8, 0x14u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+    ]
+    for i in 0u64..16u64 { buf[4u64 + i] = clsid[i] }
+    buf[21u64] = 0x10u8
+    // DarwinDataBlock: size = 788 (0x0314), sig = 0xA0000006
+    buf[76u64] = 0x14u8
+    buf[77u64] = 0x03u8
+    buf[80u64] = 0x06u8
+    buf[83u64] = 0xA0u8
+    for i in 0u64..desc.len() { buf[84u64 + i] = desc.byte(i) }
+    let units = str_to_utf16(desc)
+    for i in 0u64..units.len() {
+        buf[344u64 + (i * 2u64)] = (units[i] & 0xFFu16).to_u8()
+        buf[344u64 + (i * 2u64) + 1u64] = (units[i] >> 8u16).to_u8()
+    }
+    move buf
+}
+
+priv fn make_test_mst_bytes(with_summary: bool, signed: bool, base_ver: str, new_ver: str, val_flags: i32) -> Vec<u8> needs { MsiCHost } {
+    let base_db = make_base_db(T_PROD, base_ver, "1033", T_UPG, "Intel", T_PKG)
+    let base_bin = MsiTable {
+        name: "Binary"
+        columns: [
+            MsiColumn { name: "Name", col_type: "s72", is_key: true }
+            MsiColumn { name: "Data", col_type: "v0", is_key: false }
+        ]
+        rows: [[.Str("Logo"), .Stream { data: [1u8, 2u8, 3u8], pos: 0u64 }]]
+        persistent: true
+    }
+    base_db.tables.insert("Binary", move base_bin)
+
+    let chg_db = make_base_db(T_PROD, new_ver, "1033", T_UPG, "Intel", T_PKG)
+    let chg_bin = MsiTable {
+        name: "Binary"
+        columns: [
+            MsiColumn { name: "Name", col_type: "s72", is_key: true }
+            MsiColumn { name: "Data", col_type: "v0", is_key: false }
+        ]
+        rows: [[.Str("Logo"), .Stream { data: [9u8, 8u8, 7u8, 6u8], pos: 0u64 }]]
+        persistent: true
+    }
+    chg_db.tables.insert("Binary", move chg_bin)
+    let extra = MsiTable {
+        name: "Extra"
+        columns: [
+            MsiColumn { name: "Id", col_type: "i2", is_key: true }
+            MsiColumn { name: "Label", col_type: "S64", is_key: false }
+        ]
+        rows: [[.Int(7i32), .Str("added")]]
+        persistent: true
+    }
+    chg_db.tables.insert("Extra", move extra)
+
+    let .Ok(.Some(mst)) = generate_transform_bytes(chg_db, SqlState.new(), base_db, SqlState.new(), true) else {
+        assert(false)
+        return []
+    }
+    if signed {
+        let .Ok(cf) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move mst))) else { assert(false); return [] }
+        let .Ok(_) = (try cf.write_stream("/\x05DigitalSignature", [0x30u8, 0x00u8])) else { assert(false); return [] }
+        let .Ok(_) = (try cf.flush()) else { assert(false); return [] }
+        mst = cf.into_inner().into_vec()
+    }
+    if with_summary {
+        let .Ok(bid) = read_db_identity(base_db, val_flags) else { assert(false); return [] }
+        let .Ok(cid) = read_db_identity(chg_db, val_flags) else { assert(false); return [] }
+        let props = build_transform_summary_props(bid, cid, 0i32, val_flags)
+        let .Ok(with_s) = add_summary_to_mst(move mst, props) else { assert(false); return [] }
+        return move with_s
+    }
+    move mst
+}
+
+priv fn make_test_msp_bytes(patch_id: str, prod: str, old_ver: str, new_ver: str) -> Vec<u8> needs { MsiCHost } {
+    let mst_bytes = make_test_mst_bytes(true, false, old_ver, new_ver, VAL_PRODUCT | VAL_UPGRADE | VAL_LANGUAGE | VAL_MINOR | VAL_EQUAL)
+    let .Ok(mst_cf) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move mst_bytes))) else { assert(false); return [] }
+    let .Some(msp) = compound_create(CLSID_PATCH) else { assert(false); return [] }
+    let .Ok(_) = (try msp.create_storage("/Tx1")) else { assert(false); return [] }
+    let .Ok(_) = (try msp.set_storage_clsid("/Tx1", ms_cfb.Uuid.from_bytes_le(CLSID_TRANSFORM))) else { assert(false); return [] }
+    let .Ok(_) = (try msp.create_storage("/#Tx1")) else { assert(false); return [] }
+    let .Ok(_) = (try msp.set_storage_clsid("/#Tx1", ms_cfb.Uuid.from_bytes_le(CLSID_TRANSFORM))) else { assert(false); return [] }
+    let entries = mst_cf.read_root_storage()
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !e.is_stream() { continue }
+        let .Ok(st) = (try mst_cf.open_stream(e.path().to_owned())) else { assert(false); return [] }
+        let data: Vec<u8> = Vec.with_capacity(e.len())
+        let .Ok(_) = (try st.read_to_end(mut data)) else { assert(false); return [] }
+        let dp: str = "/Tx1/"
+        dp.push(e.name().to_owned())
+        let .Ok(_) = (try msp.write_new_stream(dp, data.view_of())) else { assert(false); return [] }
+    }
+    let props: Map<u32, SummaryProp> = Map.new()
+    props.insert(1u32, .Int(1252i32))
+    props.insert(7u32, .Str(prod.clone()))
+    props.insert(8u32, .Str(":Tx1;:#Tx1"))
+    props.insert(9u32, .Str(patch_id.clone()))
+    props.insert(15u32, .Int(300i32))
+    let .Some(sb) = encode_summary(props) else { assert(false); return [] }
+    let sp: str = "/"
+    sp.push(SUMMARY_STREAM_NAME)
+    let .Ok(_) = (try msp.write_new_stream(sp, sb.view_of())) else { assert(false); return [] }
+    let .Ok(_) = (try msp.flush()) else { assert(false); return [] }
+    msp.into_inner().into_vec()
+}
+
+priv fn make_test_msi_pkg_bytes(prod: str, ver: str, lang: str, upg: str) -> Vec<u8> needs { MsiCHost } {
+    let .Some(cf) = compound_create(CLSID_DATABASE) else { assert(false); return [] }
+    let pool = StringPool.new(1252u32)
+    let s_prop = pool.intern("Property") ?? 0u32
+    let s_val = pool.intern("Value") ?? 0u32
+    let s_pc = pool.intern("ProductCode") ?? 0u32
+    let s_pcv = pool.intern(prod) ?? 0u32
+    let s_pv = pool.intern("ProductVersion") ?? 0u32
+    let s_pvv = pool.intern(ver) ?? 0u32
+    let s_pl = pool.intern("ProductLanguage") ?? 0u32
+    let s_plv = pool.intern(lang) ?? 0u32
+    let s_uc = pool.intern("UpgradeCode") ?? 0u32
+    let s_ucv = pool.intern(upg) ?? 0u32
+    let .Some((sp_bytes, sd_bytes)) = pool.into_streams() else { assert(false); return [] }
+
+    let .Ok(p_sp) = cfb_stream_path("_StringPool", true) else { assert(false); return [] }
+    let .Ok(p_sd) = cfb_stream_path("_StringData", true) else { assert(false); return [] }
+    let .Ok(p_tb) = cfb_stream_path("_Tables", true) else { assert(false); return [] }
+    let .Ok(p_cl) = cfb_stream_path("_Columns", true) else { assert(false); return [] }
+    let .Ok(p_pr) = cfb_stream_path("Property", true) else { assert(false); return [] }
+    let _ = try cf.write_new_stream(p_sp, sp_bytes.view_of())
+    let _ = try cf.write_new_stream(p_sd, sd_bytes.view_of())
+
+    let tb_b = std.bytes.Bytes.new()
+    tb_b.push_u16_le(s_prop.to_u16())
+    let _ = try cf.write_new_stream(p_tb, tb_b.view_of())
+
+    // _Columns column-major (2 rows: Property=key s72, Value=l0)
+    let cl_b = std.bytes.Bytes.new()
+    cl_b.push_u16_le(s_prop.to_u16())
+    cl_b.push_u16_le(s_prop.to_u16())
+    cl_b.push_u16_le(0x8001u16)
+    cl_b.push_u16_le(0x8002u16)
+    cl_b.push_u16_le(s_prop.to_u16())
+    cl_b.push_u16_le(s_val.to_u16())
+    let f1 = column_flags(MsiColumn { name: "Property", col_type: "s72", is_key: true }) ?? 0u16
+    let f2 = column_flags(MsiColumn { name: "Value", col_type: "l0", is_key: false }) ?? 0u16
+    cl_b.push_u16_le(f1 ^ 0x8000u16)
+    cl_b.push_u16_le(f2 ^ 0x8000u16)
+    let _ = try cf.write_new_stream(p_cl, cl_b.view_of())
+
+    // Property column-major (4 rows)
+    let pr_b = std.bytes.Bytes.new()
+    pr_b.push_u16_le(s_pc.to_u16())
+    pr_b.push_u16_le(s_pv.to_u16())
+    pr_b.push_u16_le(s_pl.to_u16())
+    pr_b.push_u16_le(s_uc.to_u16())
+    pr_b.push_u16_le(s_pcv.to_u16())
+    pr_b.push_u16_le(s_pvv.to_u16())
+    pr_b.push_u16_le(s_plv.to_u16())
+    pr_b.push_u16_le(s_ucv.to_u16())
+    let _ = try cf.write_new_stream(p_pr, pr_b.view_of())
+
+    let .Ok(_) = (try cf.flush()) else { assert(false); return [] }
+    cf.into_inner().into_vec()
+}
+
+priv fn make_test_desc() -> str {
+    let p = encode_guid_b85(T_PROD) ?? ""
+    let c = encode_guid_b85(T_COMP) ?? ""
+    let out = p.clone()
+    out.push("MainFeat>")
+    out.push(c)
+    move out
+}
+
+priv fn make_test_desc_no_feat() -> str {
+    let p = encode_guid_b85(T_PROD) ?? ""
+    let out = p.clone()
+    out.push("<")
+    move out
+}
+
+priv layer TestMsiHost: MsiCHost {
+    fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return true }
+        if len != 0u64 && checked_add64(addr, len).is_none() { return true }
+        false
+    }
+    fn call_guest3(addr: u64, a0: u64, a1: u64, _a2: u64) -> Option<u64> {
+        if addr == 0x2000_0000u64 && a0 == 0xCAFEu64 && a1 == INSTALLMESSAGE_INFO { return .Some(1u64) }
+        .Some(0u64)
+    }
+
+    fn db_get(handle: u32) -> Option<HostDatabase> {
+        if handle == 1u32 {
+            let db = make_base_db(T_PROD, "1.0.0", "1033", T_UPG, "Intel", T_PKG)
+            let seq = MsiTable {
+                name: "TestSeq"
+                columns: [
+                    MsiColumn { name: "Action", col_type: "s72", is_key: true }
+                    MsiColumn { name: "Condition", col_type: "S255", is_key: false }
+                    MsiColumn { name: "Sequence", col_type: "I2", is_key: false }
+                ]
+                rows: [
+                    [.Str("Second"), .Str("FLAG = \"yes\""), .Int(20i32)]
+                    [.Str("First"), .Null, .Int(10i32)]
+                    [.Str("Skipped"), .Str("0"), .Int(15i32)]
+                ]
+                persistent: true
+            }
+            db.tables.insert("TestSeq", move seq)
+            let bad = MsiTable {
+                name: "BadSeq"
+                columns: [
+                    MsiColumn { name: "Action", col_type: "s72", is_key: true }
+                    MsiColumn { name: "Condition", col_type: "S255", is_key: false }
+                    MsiColumn { name: "Sequence", col_type: "I2", is_key: false }
+                ]
+                rows: [[.Str("Oops"), .Str("0 AND ("), .Int(10i32)]]
+                persistent: true
+            }
+            db.tables.insert("BadSeq", move bad)
+            return .Some(HostDatabase { id: 100u64, db: move db })
+        }
+        if handle == 2u32 {
+            return .Some(HostDatabase { id: 100u64, db: make_base_db(T_PROD, "1.0.0", "1033", T_UPG, "Intel", T_PKG) })
+        }
+        .None
+    }
+    fn db_commit(_handle: u32, move _db: MsiDatabase) -> u32 { ERROR_SUCCESS }
+    fn record_get(handle: u32) -> Option<MsiRecord> {
+        if handle == 20u32 { return .Some(MsiRecord { fields: [.Null, .Int(0i32), .Int(100i32), .Int(0i32), .Int(0i32)] }) }
+        if handle == 21u32 { return .Some(MsiRecord { fields: [.Null, .Int(2i32), .Int(25i32)] }) }
+        if handle == 22u32 { return .Some(MsiRecord { fields: [.Null, .Int(1i32), .Int(10i32), .Int(1i32)] }) }
+        if handle == 23u32 { return .Some(MsiRecord { fields: [.Null, .Int(1i32)] }) }
+        if handle == 24u32 { return .Some(MsiRecord { fields: [.Null, .Str("CopyFiles"), .Str("Copying"), .Str("[1]")] }) }
+        if handle == 25u32 { return .Some(MsiRecord { fields: [.Null, .Str("a.dll")] }) }
+        if handle == 26u32 { return .Some(MsiRecord { fields: [.Null, .Int(2726i32), .Str("MissingAct")] }) }
+        if handle == 27u32 { return .Some(MsiRecord { fields: [.Str("plain info"), .Int(1i32)] }) }
+        .None
+    }
+    fn record_alloc(move _rec: MsiRecord) -> Option<u32> { .Some(99u32) }
+    fn record_set(_handle: u32, move _rec: MsiRecord) -> bool { true }
+    fn handle_close(_handle: u32) -> u32 { ERROR_SUCCESS }
+    fn set_error_record(move _rec: Option<MsiRecord>) {}
+
+    fn install_get(handle: u32) -> Option<HostInstall> {
+        if handle == 10u32 {
+            let props: Map<str, str> = Map.new()
+            props.insert("FLAG", "yes")
+            props.insert("NUM", "42")
+            return .Some(HostInstall { db_handle: 1u32, db_id: 100u64, ui_level: INSTALLUILEVEL_NONE, has_log: false, properties: move props })
+        }
+        .None
+    }
+    fn install_set_property(_h: u32, _n: str, _v: Option<str>) -> u32 { ERROR_SUCCESS }
+    fn install_log_message(_h: u32, _k: u32) {}
+    fn install_format_record(_h: Option<u32>, rec: MsiRecord) -> Result<str, u32> { .Ok(rec.as_string(0u64)) }
+    fn install_error_lookup(_h: u32, id: i32) -> Option<str> {
+        if id == 1311i32 { .Some("Custom missing source") } else { .None }
+    }
+    fn install_condition_state(_h: u32, sigil: u8, name: str) -> Option<i32> {
+        if sigil == '&' && name == "MainFeat" { return .Some(3i32) }
+        if sigil == '$' && name == "CompA" { return .Some(2i32) }
+        if sigil == '!' && name == "MainFeat" { return .Some(3i32) }
+        if sigil == '?' && name == "CompA" { return .Some(-1i32) }
+        .None
+    }
+    fn install_do_action(_h: u32, action: str) -> u32 {
+        if action == "First" || action == "Second" { ERROR_SUCCESS } else { ERROR_FUNCTION_FAILED }
+    }
+    fn install_set_target_path(_h: u32, _f: str, _p: str) -> u32 { ERROR_SUCCESS }
+    fn install_running_or_tx_open() -> bool { false }
+    fn ui_owner_hwnd() -> u64 { 0u64 }
+    fn ui_message_box_w(_o: u64, _t: str, _c: Option<str>, _s: u32) -> i32 { 1i32 }
+
+    fn get_user_default_lang_id() -> u16 { 0x0409u16 }
+    fn get_env(name: str) -> Option<str> {
+        if ascii_eq_ignore_case(name, "TESTENV") { .Some("HelloWorld") } else { .None }
+    }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn now_filetime() -> u64 { 116444736000000000u64 }
+    fn local_to_utc_filetime(_y: u16, _mo: u16, _d: u16, _h: u16, _mi: u16, _s: u16) -> Option<u64> { .None }
+    fn cp_is_supported(_cp: u32) -> bool { false }
+    fn cp_decode_to_utf16(_cp: u32, _b: [u8]) -> Option<Vec<u16>> { .None }
+    fn cp_encode_from_utf16(_cp: u32, _u: [u16]) -> Option<CpEncodeResult> { .None }
+
+    fn reg_first_feature(product: str) -> Result<str, u32> {
+        if product == T_PROD { .Ok("FirstFeat") } else { .Err(ERROR_UNKNOWN_PRODUCT) }
+    }
+    fn reg_sole_feature(product: str) -> Result<str, u32> {
+        if product == T_PROD { .Ok("SoleFeat") } else { .Err(ERROR_UNKNOWN_PRODUCT) }
+    }
+    fn reg_enum_products_all() -> Result<Vec<str>, u32> { .Ok([T_PROD2.clone(), T_PROD.clone()]) }
+    fn reg_product_property(product: str, _u: Option<str>, _c: Option<u32>, name: str) -> Result<str, u32> {
+        if name == "PackageCode" {
+            if product == T_PROD2 || product == T_PROD { return .Ok(T_PKG.clone()) }
+        }
+        if name == "InstanceType" {
+            if product == T_PROD2 { return .Ok("1") }
+            if product == T_PROD { return .Ok("0") }
+        }
+        .Err(ERROR_UNKNOWN_PROPERTY)
+    }
+    fn reg_applied_patches(_p: str, _u: Option<str>, _c: u32) -> Result<Vec<AppliedPatch>, u32> { .Ok([]) }
+    fn reg_purge_user_sid(_sid: str) {}
+    fn note_msi_config_change() {}
+    fn msi_configure_feature_w(product: str, feature: str, state: i32) -> u32 {
+        if product == T_PROD && (feature == "MainFeat" || feature == "FirstFeat") && state == 3i32 { ERROR_SUCCESS } else { ERROR_UNKNOWN_PRODUCT }
+    }
+    fn msi_reinstall_feature_w(product: str, feature: str, mode: u32) -> u32 {
+        if product == T_PROD && feature == "MainFeat" && mode == 0x20u32 { ERROR_SUCCESS } else { ERROR_UNKNOWN_PRODUCT }
+    }
+    fn msi_query_feature_state_w(product: str, feature: str) -> i32 {
+        if product == T_PROD && feature == "SoleFeat" { return 3i32 }
+        if product == T_PROD && feature == "MainFeat" { return 1i32 }
+        INSTALLSTATE_UNKNOWN
+    }
+    fn msi_com_is_busy() -> bool { true }
+
+    fn path_to_absolute(raw: str) -> Option<str> { .Some(raw.replace("/", "\\")) }
+    fn fs_read_shortcut(path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
+        if ascii_eq_ignore_case(path, "C:\\app.lnk") { .Ok(make_shortcut_bytes(make_test_desc())) } else { .Err(ERROR_FILE_NOT_FOUND) }
+    }
+    fn fs_archive_read_file(_f: str, _sd: Option<str>, _asd: Option<str>, leaf: str, _mb: u64) -> Result<Vec<u8>, u32> {
+        provide { MsiCHost.Unavailable } {
+            if ascii_eq_ignore_case(leaf, "p1.msp") {
+                return .Ok(make_test_msp_bytes(T_PATCH1, T_PROD, "1.0.0", "1.0.1"))
+            }
+            if ascii_eq_ignore_case(leaf, "base.msi") {
+                return .Ok(make_test_msi_pkg_bytes(T_PROD, "1.0.0", "1033", T_UPG))
+            }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn fs_archive_write_export(_f: str, _al: str, _ab: [u8], _sd: Option<str>, _sc: [NamedBytes], _sp: Option<str>) -> u32 { ERROR_SUCCESS }
+    fn fs_read_location_bytes(p: str, _mb: u64) -> Result<Vec<u8>, u32> {
+        if ascii_eq_ignore_case(p, "C:\\base.msi") {
+            provide { MsiCHost.Unavailable } {
+                return .Ok(make_test_msi_pkg_bytes(T_PROD, "1.0.0", "1033", T_UPG))
+            }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn fs_location_exists(_p: str) -> Option<bool> { .Some(false) }
+    fn fs_publish_location(_p: str, _b: [u8], _ps: [str]) -> u32 { ERROR_SUCCESS }
+    fn fs_validate_confined_dir(normalized: str) -> u32 {
+        if ascii_eq_ignore_case(normalized, "D:\\OffWin") { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+    }
+    fn fs_resolve_existing_inode_ro(_n: str) -> Result<Option<FileInode>, u32> { .Ok(.None) }
+    fn fs_pin_file_for_delete(_n: str) -> Result<Option<PinnedFile>, u32> { .Ok(.None) }
+    fn fs_commit_pinned_delete(_t: u64) -> u32 { ERROR_SUCCESS }
+    fn fs_release_pinned_file(_t: u64) {}
+
+    fn reg_open_key(root: u64, subkey: str, _sam: u32) -> Result<u64, u32> {
+        if root == HKLM_KEY && subkey == "OFF_SW" { return .Ok(0x501u64) }
+        if root == 0x501u64 && subkey == "Microsoft\\Windows NT\\CurrentVersion" { return .Ok(0x502u64) }
+        if root == 0x501u64 && subkey == "Classes" { return .Ok(0x503u64) }
+        if root == HKLM_KEY && subkey == "OFF_USR" { return .Ok(0x504u64) }
+        if root == 0x501u64 && subkey == "Vendor\\App" { return .Ok(0x601u64) }
+        if root == 0x503u64 && subkey == ".msi" { return .Ok(0x602u64) }
+        if root == 0x504u64 && subkey == "Software\\Me" { return .Ok(0x603u64) }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_create_key_inheriting(_r: u64, _s: str, _sam: u32) -> Result<RegCreateResult, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_delete_key(_p: u64, _c: str) -> u32 { ERROR_SUCCESS }
+    fn reg_enum_subkeys(_h: u64) -> Result<Vec<str>, u32> { .Ok([]) }
+    fn reg_query_string(hkey: u64, name: str) -> Result<Option<str>, u32> {
+        if hkey == 0x502u64 && name == "SystemRoot" { return .Ok(.Some("C:\\Windows\\")) }
+        .Ok(.None)
+    }
+    fn reg_enum_string_values(_h: u64) -> Result<Vec<RegStringValue>, u32> { .Ok([]) }
+    fn reg_query_dword(_h: u64, _n: str) -> Result<Option<u32>, u32> { .Ok(.None) }
+    fn reg_set_dword(_h: u64, _n: str, _v: u32) -> u32 { ERROR_SUCCESS }
+    fn reg_preflight_access(_h: u64, _d: u32, _ar: bool) -> Result<bool, u32> { .Ok(false) }
+    fn reg_ensure_access_with_repair(_p: u64, _c: str, _d: u32) -> u32 { ERROR_SUCCESS }
+    fn token_is_elevated() -> bool { true }
+    fn sid_canonicalize(_text: str) -> Option<str> { .None }
+    fn special_folder_pairs() -> Vec<StrPair> { [] }
+}
+
+test "export table registration ordinals and band contract" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_5A00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 47u64)
+    assert(NAMED_EXPORT_COUNT == 47u64)
+    assert(ORDINAL_ONLY_EXPORT_COUNT == 0u64)
+    assert(FIXED_ORDINAL_COUNT == 47u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(FORWARD_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_END == 0xFFFF_4000_5A00_02F0u64)
+    assert(DISPATCH_END <= DISPATCH_BAND_LIMIT)
+
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let nm = NAMED_EXPORT_NAMES[i]
+        let ord = EXPORT_ORDINALS[i]
+        assert(!nm.is_empty())
+        assert(nm.byte(0u64) != 0x23u8)
+        assert(ord > 0u16)
+        assert(seen_ords.insert(ord))
+        assert(export_name_by_id(i) == .Some(nm.clone()))
+        assert(export_id_by_name(nm) == .Some(i))
+        assert(ordinal_for_id(i) == .Some(ord))
+        assert(export_id_by_ordinal(ord) == .Some(i))
+        let va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert(export_token(i) == .Some(va))
+        assert(export_id_from_va(va) == .Some(i))
+        assert(is_dispatch_va(va))
+        if i > 0u64 {
+            assert(NAMED_EXPORT_NAMES[i - 1u64] < nm)
+        }
+    }
+    assert(export_name_by_id(47u64) == .None)
+    assert(ordinal_for_id(47u64) == .None)
+    assert(export_token(47u64) == .None)
+    assert(export_id_from_va(DISPATCH_BASE + 1u64) == .None)
+    assert(export_id_from_va(DISPATCH_END) == .None)
+    assert(!is_dispatch_va(DISPATCH_BASE - 16u64))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert(register_exports_at(mut reg, 0u64, 16u64) == .Err(.NullBase))
+    assert(register_exports_at(mut reg, DISPATCH_BASE, 0u64) == .Err(.ZeroStride))
+    assert(register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64) == .Err(.AddressOverflow))
+    assert(register_exports(mut reg) == .Ok(47u64))
+    assert(reg.builtin_count() == 94u64)
+
+    for i in 0u64..EXPORT_COUNT {
+        let va = DISPATCH_BASE + (i * 16u64)
+        assert((try reg.resolve_name(MSI_DLL, NAMED_EXPORT_NAMES[i])).ok() == .Some(.FnPtr(va)))
+        assert((try reg.resolve_ordinal(MSI_DLL, EXPORT_ORDINALS[i])).ok() == .Some(.FnPtr(va)))
+    }
+}
+
+test "state lifecycle win64 stack args and fail-closed defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = MsiCState.new()
+        assert(!s.is_destroyed())
+        assert(data_exports(s).len() == 0u64)
+
+        let page = guest_vm_alloc_zero(mut s, 4096u64)
+        assert(page > 0xFFFFu64)
+        assert(s.tracked_vm_count() == 1u64)
+
+        // Win64 5th stack arg at host-call [rsp + 0x20] and callee-entry [rsp + 0x28].
+        let rsp = page + 256u64
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, 0x1122_3344_5566_7788u64))
+        assert(wr_u64(rsp + WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET, 0x8877_6655_4433_2211u64))
+        let ah = Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, rsp)
+        assert(ah.arg(0u64) == 1u64)
+        assert(ah.arg(4u64) == 0x1122_3344_5566_7788u64)
+        let ac = Win64Args.from_callee_entry(1u64, 2u64, 3u64, 4u64, rsp)
+        assert(ac.arg(4u64) == 0x8877_6655_4433_2211u64)
+
+        // Fail-closed defaults under MsiCHost.Unavailable.
+        let id_qic = export_id_by_name("QueryInstanceCount") ?? 99u64
+        assert(dispatch_va(mut s, DISPATCH_BASE + (id_qic * 16u64), Win64Args {}) == .Some(0u64))
+        assert(dispatch_by_name(mut s, "MsiSetOfflineContextW", Win64Args { rcx: 2u64, rdx: 0u64 }) == .Some(ERROR_INVALID_PARAMETER.to_u64()))
+        assert(dispatch_by_name(mut s, "MsiSetOfflineContextW", Win64Args { rcx: 3u64, rdx: 0u64 }) == .Some(ERROR_INVALID_PARAMETER.to_u64()))
+        assert(dispatch_by_name(mut s, "MsiSetOfflineContextW", Win64Args { rcx: 4u64, rdx: 0u64 }) == .Some(ERROR_INVALID_PARAMETER.to_u64()))
+        assert(dispatch_by_name(mut s, "MsiEvaluateConditionA", Win64Args { rcx: 10u64, rdx: page }) == .Some(i32_to_rax(MSICONDITION_ERROR)))
+        assert(dispatch_by_name(mut s, "MsiViewModify", Win64Args { rcx: 1u64, rdx: 1u64, r8: 1u64 }) == .Some(ERROR_INVALID_HANDLE.to_u64()))
+        assert(dispatch_by_name(mut s, "MsiDatabaseMergeW", Win64Args { rcx: 1u64, rdx: 2u64, r8: 0u64 }) == .Some(ERROR_INVALID_HANDLE.to_u64()))
+
+        provide { MsiCHost.Unavailable } {
+            let sid_p = page + 16u64
+            write_wide_z(sid_p, 64u64, T_SID)
+            assert(api_msi_delete_user_data_w(mut s, sid_p, 0u64, 0u64) == ERROR_ACCESS_DENIED)
+            let bad_d = page + 600u64
+            write_ansi_z(bad_d, 32u64, "bad")
+            assert(api_msi_query_feature_state_from_descriptor_a(bad_d) == INSTALLSTATE_INVALIDARG)
+            let good_d = page + 700u64
+            write_ansi_z(good_d, 128u64, make_test_desc())
+            assert(api_msi_query_feature_state_from_descriptor_a(good_d) == INSTALLSTATE_UNKNOWN)
+        }
+
+        // Idempotent destroy frees tracked VM and disables dispatch.
+        s.destroy()
+        assert(s.is_destroyed())
+        assert(s.tracked_vm_count() == 0u64)
+        s.destroy()
+        assert(dispatch_va(mut s, DISPATCH_BASE, Win64Args {}) == .None)
+    }
+}
+
+test "resources MsiLoadStringA and W over 5-arg stack dispatch and unaligned buffer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 8192u64)
+        let rsp = page + 64u64
+        let out_odd = page + 257u64
+        let id_w = export_id_by_name("MsiLoadStringW") ?? 99u64
+        let id_a = export_id_by_name("MsiLoadStringA") ?? 99u64
+        let va_w = DISPATCH_BASE + (id_w * 16u64)
+        let va_a = DISPATCH_BASE + (id_a * 16u64)
+
+        // lang = 0 (default 0x0409), id = 4 (97 chars) into odd-aligned UTF-16 buffer; returns LANGID.
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, 0u64))
+        let r1 = dispatch_va(mut s, va_w, Win64Args.from_host_call(0u64, 4u64, out_odd, 128u64, rsp))
+        assert(r1 == .Some(0x0409u64))
+        provide { MsiCHost.Unavailable } {
+            let txt = read_wide_z(out_odd, 128u64)
+            assert(txt.len() == 97u64)
+            assert(txt.starts_with("The specified installation package"))
+        }
+
+        // Primary English lang 9 succeeds (returns 9); German 0x0407 fails with 0; short cap fails with 0.
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, 0x0009u64))
+        assert(dispatch_va(mut s, va_a, Win64Args.from_host_call(0u64, 4u64, out_odd, 128u64, rsp)) == .Some(0x0009u64))
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, 0x0407u64))
+        assert(dispatch_va(mut s, va_w, Win64Args.from_host_call(0u64, 4u64, out_odd, 128u64, rsp)) == .Some(0u64))
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, 0x0409u64))
+        assert(dispatch_va(mut s, va_a, Win64Args.from_host_call(0u64, 4u64, out_odd, 97u64, rsp)) == .Some(0u64))
+
+        // Help text id = 10 fits in 2048.
+        assert(dispatch_va(mut s, va_a, Win64Args.from_host_call(0u64, 10u64, page + 1025u64, 2048u64, rsp)) == .Some(0x0409u64))
+        provide { MsiCHost.Unavailable } {
+            assert(read_ansi_z(page + 1025u64, 2048u64).len() > 200u64)
+        }
+        assert(error_message(1311i32).is_some())
+        s.destroy()
+    }
+}
+
+test "descriptor retail and shortcut target" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 4096u64)
+
+        let enc = encode_guid_b85(T_PROD) ?? ""
+        assert(enc.len() == 20u64)
+        let eu = str_to_utf16(enc)
+        assert(decode_guid_b85(eu.view_of()) == .Some(T_PROD.clone()))
+
+        // MsiDecomposeDescriptorW (5 args, `>` component).
+        let in_p = page + 128u64
+        let prod_p = page + 300u64
+        let feat_p = page + 420u64
+        let comp_p = page + 540u64
+        let used_p = page + 660u64
+        let desc = make_test_desc()
+        write_wide_z(in_p, 100u64, desc)
+        let rsp = page + 16u64
+        assert(wr_u64(rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET, used_p))
+        let id_dec = export_id_by_name("MsiDecomposeDescriptorW") ?? 99u64
+        assert(dispatch_va_with_host(mut s, DISPATCH_BASE + (id_dec * 16u64), Win64Args.from_host_call(in_p, prod_p, feat_p, comp_p, rsp)) == .Some(0u64))
+        assert(read_wide_z(prod_p, 48u64) == T_PROD)
+        assert(read_wide_z(feat_p, 48u64) == "MainFeat")
+        assert(read_wide_z(comp_p, 48u64) == T_COMP)
+        assert(rd_u32(used_p) == .Some(desc.len().to_u32()))
+
+        // Elided feature with `<` resolves via reg_first_feature ("FirstFeat").
+        write_ansi_z(in_p, 100u64, make_test_desc_no_feat())
+        assert(api_msi_decompose_descriptor_a(in_p, prod_p, feat_p, comp_p, used_p) == ERROR_SUCCESS)
+        assert(read_ansi_z(feat_p, 48u64) == "FirstFeat")
+        assert(read_ansi_z(comp_p, 48u64) == "")
+
+        // Malformed descriptor -> ERROR_INVALID_PARAMETER.
+        write_ansi_z(in_p, 16u64, "short")
+        assert(api_msi_decompose_descriptor_a(in_p, prod_p, feat_p, comp_p, 0u64) == ERROR_INVALID_PARAMETER)
+
+        // ShellLink shortcut with 788-byte DarwinDataBlock.
+        let lnk = make_shortcut_bytes(desc)
+        assert(parse_shortcut_descriptor(lnk.view_of()).is_some())
+        let path_p = page + 800u64
+        write_wide_z(path_p, 32u64, "C:\\app.lnk")
+        assert(api_msi_get_shortcut_target_w(path_p, prod_p, feat_p, comp_p) == ERROR_SUCCESS)
+        assert(read_wide_z(feat_p, 48u64) == "MainFeat")
+
+        // Retail: leading `|` marker, elided sole feature, package code lookup skipping InstanceType "1", QueryInstanceCount.
+        let pipe_d: str = "|"
+        pipe_d.push(make_test_desc_no_feat())
+        write_wide_z(in_p, 100u64, pipe_d)
+        assert(api_msi_query_feature_state_from_descriptor_w(in_p) == 3i32)
+        write_ansi_z(in_p, 100u64, desc)
+        assert(api_msi_configure_feature_from_descriptor_a(in_p, 3i32) == ERROR_SUCCESS)
+        assert(api_msi_reinstall_feature_from_descriptor_a(in_p, 0x20u32) == ERROR_SUCCESS)
+
+        write_ansi_z(in_p, 48u64, "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}")
+        assert(api_msi_get_product_code_from_package_code_a(in_p, prod_p) == ERROR_SUCCESS)
+        assert(read_ansi_z(prod_p, 48u64) == T_PROD)
+        write_ansi_z(in_p, 16u64, "{bad}")
+        assert(api_msi_get_product_code_from_package_code_a(in_p, prod_p) == ERROR_INVALID_PARAMETER)
+        assert(api_query_instance_count() == 1i32)
+        s.destroy()
+    }
+}
+
+test "ui external handlers and MsiProcessMessage" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 4096u64)
+
+        // Same encoding returns previous; cross-encoding returns 0; record handler is independent.
+        assert(api_msi_set_external_ui_a(mut s, 0x1000u64, 0xFFFFu32, 1u64) == 0u64)
+        assert(api_msi_set_external_ui_a(mut s, 0x2000u64, 0xFFFFu32, 2u64) == 0x1000u64)
+        assert(api_msi_set_external_ui_w(mut s, 0x2000_0000u64, 1u32 << 4u32, 0xCAFEu64) == 0u64)
+        let prev_p = page + 17u64
+        assert(api_msi_set_external_ui_record(mut s, 0x3000u64, 0u32, 3u64, prev_p) == ERROR_SUCCESS)
+        assert(rd_u64(prev_p) == .Some(0u64))
+        assert(api_msi_set_external_ui_record(mut s, 0x4000u64, 0u32, 4u64, prev_p) == ERROR_SUCCESS)
+        assert(rd_u64(prev_p) == .Some(0x3000u64))
+
+        // Reserved message classes 12/13 -> -1; invalid handle -> ERROR_INVALID_HANDLE; COMMON_DATA != 2 -> -1.
+        assert(api_msi_process_message(mut s, 10u32, 12u32 << 24u32, 20u32) == -1i32)
+        assert(api_msi_process_message(mut s, 10u32, 13u32 << 24u32, 20u32) == -1i32)
+        assert(api_msi_process_message(mut s, 999u32, INSTALLMESSAGE_INFO, 20u32) == ERROR_INVALID_HANDLE.cast_signed())
+        assert(api_msi_process_message(mut s, 10u32, 11u32 << 24u32, 23u32) == -1i32)
+
+        // PROGRESS reset/increment, ACTION_START (clears per_record), then per-record=10, then ACTION_DATA.
+        assert(api_msi_process_message(mut s, 10u32, 10u32 << 24u32, 20u32) == 0i32)
+        assert(api_msi_process_message(mut s, 10u32, 10u32 << 24u32, 21u32) == 0i32)
+        assert(api_msi_process_message(mut s, 10u32, 8u32 << 24u32, 24u32) == 0i32)
+        assert(api_msi_process_message(mut s, 10u32, 10u32 << 24u32, 22u32) == 0i32)
+        assert(api_msi_process_message(mut s, 10u32, 9u32 << 24u32, 25u32) == 0i32)
+        if s.session_messages.get_view(10u32) is .Some(sm) {
+            assert(sm.total == 100i64)
+            assert(sm.ticks == 35i64)
+            assert(sm.per_record == 10i64)
+            assert(sm.action_template == "[1]")
+        } else {
+            assert(false)
+        }
+        // Missing-table error 2726 emits DEBUG info and ignores callback result; explicit template returns callback result 1.
+        assert(api_msi_process_message(mut s, 10u32, INSTALLMESSAGE_INFO, 26u32) == 0i32)
+        assert(api_msi_process_message(mut s, 10u32, INSTALLMESSAGE_INFO, 27u32) == 1i32)
+        assert(ui_error_text(10u32, "1311") == (.Some(1311i32), "Custom missing source"))
+        s.destroy()
+    }
+}
+
+test "condition evaluator and MsiSequence" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 1024u64)
+        let props: Map<str, str> = Map.new()
+        props.insert("NUM", "42")
+        props.insert("NAME", "HelloWorld")
+
+        assert(evaluate_properties(props, "") == MSICONDITION_NONE)
+        assert(evaluate_properties(props, "\"1\" = 1") == MSICONDITION_FALSE)
+        assert(evaluate_properties(props, "NUM = 42 AND NOT (NUM < 10)") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "1 XOR 0") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "1 XOR 1") == MSICONDITION_FALSE)
+        assert(evaluate_properties(props, "0 EQV 0") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "0 IMP 1") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "1 IMP 0") == MSICONDITION_FALSE)
+        assert(evaluate_properties(props, "NAME >< \"loWo\"") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "NAME << \"Hello\"") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "NAME >> \"World\"") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "NAME ~= \"helloworld\"") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "%TESTENV = \"HelloWorld\"") == MSICONDITION_TRUE)
+        assert(evaluate_properties(props, "&MainFeat = 3") == MSICONDITION_ERROR)
+        assert(evaluate_properties(props, "0 AND (") == MSICONDITION_ERROR)
+
+        assert(evaluate_condition_with(.Some(10u32), props, "&MainFeat = 3 AND $$CompA = 2 AND !MainFeat = 3 AND ?CompA = -1") == MSICONDITION_TRUE)
+
+        write_ansi_z(page + 16u64, 32u64, "TestSeq")
+        assert(api_msi_sequence_a(10u32, page + 16u64, 0i32) == ERROR_SUCCESS)
+        write_wide_z(page + 64u64, 32u64, "BadSeq")
+        assert(api_msi_sequence_w(10u32, page + 64u64, 0i32) == ERROR_FUNCTION_FAILED)
+        s.destroy()
+    }
+}
+
+test "view SQL select join modify validation and stale row invalidation" {
+    provide { port_guest_mem.GuestMemSys, MsiCHost.Unavailable } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 2048u64)
+        let db = MsiDatabase.new_empty(.None, false)
+        let sql = SqlState.new()
+
+        let q1 = match parse_sql("CREATE TABLE `Items` (`Id` SHORT NOT NULL, `Grp` CHAR(16), `Val` SHORT PRIMARY KEY `Id`)") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        assert(exec_change(mut db, mut sql, q1.command, []).is_ok())
+
+        let q2 = match parse_sql("CREATE TABLE `Groups` (`Grp` CHAR(16) NOT NULL, `Title` CHAR(32) PRIMARY KEY `Grp`)") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        assert(exec_change(mut db, mut sql, q2.command, []).is_ok())
+
+        let qi = match parse_sql("INSERT INTO `Items` (`Id`, `Grp`, `Val`) VALUES (?, ?, ?)") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        assert(exec_change(mut db, mut sql, qi.command, [.Null, .Int(2i32), .Str("A"), .Int(20i32)]).is_ok())
+        assert(exec_change(mut db, mut sql, qi.command, [.Null, .Int(1i32), .Str("A"), .Int(10i32)]).is_ok())
+        assert(exec_change(mut db, mut sql, qi.command, [.Null, .Int(3i32), .Str("B"), .Int(30i32)]).is_ok())
+
+        let qg = match parse_sql("INSERT INTO `Groups` (`Grp`, `Title`) VALUES ('A', 'Alpha')") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        assert(exec_change(mut db, mut sql, qg.command, []).is_ok())
+
+        // 2-table equality join + ORDER BY.
+        let qj = match parse_sql("SELECT `Items`.`Id`, `Groups`.`Title` FROM `Items`, `Groups` WHERE `Items`.`Grp` = `Groups`.`Grp` ORDER BY `Items`.`Id`") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        let .Select { tables, columns, filter, order, distinct } = qj.command else { assert(false); return }
+        let .Ok((_, refs)) = select_schema(db, tables.view_of(), columns.view_of(), filter, order.view_of()) else { assert(false); return }
+        let .Ok(joined) = select_run(db, sql, Map.new(), tables.view_of(), refs.view_of(), filter, order.view_of(), distinct, []) else { assert(false); return }
+        assert(joined.len() == 2u64)
+
+        // _Validation + MsiViewModify + MsiViewGetErrorW + automation error.
+        let val_tbl = MsiTable {
+            name: "_Validation"
+            columns: [
+                MsiColumn { name: "Table", col_type: "s32", is_key: true }
+                MsiColumn { name: "Column", col_type: "s32", is_key: true }
+                MsiColumn { name: "Nullable", col_type: "s4", is_key: false }
+                MsiColumn { name: "MinValue", col_type: "I4", is_key: false }
+                MsiColumn { name: "MaxValue", col_type: "I4", is_key: false }
+                MsiColumn { name: "Category", col_type: "S32", is_key: false }
+                MsiColumn { name: "Set", col_type: "S255", is_key: false }
+            ]
+            rows: [
+                [.Str("Items"), .Str("Id"), .Str("N"), .Null, .Null, .Null, .Null]
+                [.Str("Items"), .Str("Val"), .Str("Y"), .Int(0i32), .Int(100i32), .Null, .Null]
+                [.Str("Items"), .Str("Grp"), .Str("Y"), .Null, .Null, .Null, .Str("A;B")]
+            ]
+            persistent: true
+        }
+        db.tables.insert("_Validation", move val_tbl)
+
+        let qs = match parse_sql("SELECT `Id`, `Grp`, `Val` FROM `Items`") {
+            .Ok(q) => move q, .Err(_) => { assert(false); return }
+        }
+        let .Select { tables: st, columns: sc, filter: sf, order: so_ord, .. } = qs.command else { assert(false); return }
+        let .Ok((rcols, rrefs)) = select_schema(db, st.view_of(), sc.view_of(), sf, so_ord.view_of()) else { assert(false); return }
+        let view = MsiView {
+            db_handle: 1u32, db_id: 1u64, query: move qs, executed: true,
+            result_cols: move rcols, columns: move rrefs, results: [], cursor: 0u64,
+            snapshots: Map.new(), issues: [], issue_index: 0u64,
+        }
+
+        // SEEK row Id=1, then verify stale RowId after DELETE + re-INSERT.
+        let seek_rec = MsiRecord { fields: [.Null, .Int(1i32), .Null, .Null] }
+        let .Ok(so) = modify_apply(mut view, mut db, mut sql, MSIMODIFY_SEEK, mut seek_rec, .None) else { assert(false); return }
+        assert(seek_rec.as_int(3u64) == 10i32)
+        let .Some(orig1) = so.next_origin else { assert(false); return }
+        let del_rec = MsiRecord { fields: [.Null, .Int(1i32), .Str("A"), .Int(10i32)] }
+        assert(modify_apply(mut view, mut db, mut sql, MSIMODIFY_DELETE, mut del_rec, .Some(row_ids_clone(orig1.view_of()))).is_ok())
+        let ins_rec = MsiRecord { fields: [.Null, .Int(1i32), .Str("B"), .Int(99i32)] }
+        assert(modify_apply(mut view, mut db, mut sql, MSIMODIFY_INSERT, mut ins_rec, .None).is_ok())
+        let ref_rec = MsiRecord { fields: [.Null, .Int(1i32), .Null, .Null] }
+        assert(modify_apply(mut view, mut db, mut sql, MSIMODIFY_REFRESH, mut ref_rec, .Some(move orig1)).is_err())
+
+        // VALIDATE_NEW overflow reports Val -> MSIDBERROR_OVERFLOW.
+        let bad_rec = MsiRecord { fields: [.Null, .Int(9i32), .Str("A"), .Int(500i32)] }
+        assert(modify_apply(mut view, mut db, mut sql, MSIMODIFY_VALIDATE_NEW, mut bad_rec, .None).err() == .Some(ERROR_INVALID_DATA))
+        assert(view.issues.len() == 1u64)
+        s.views.insert(50u32, move view)
+        let buf_p = page + 33u64
+        let cch_p = page + 200u64
+        assert(wr_u32(cch_p, 32u32))
+        assert(api_msi_view_get_error_w(mut s, 50u32, buf_p, cch_p) == MSIDBERROR_OVERFLOW)
+        assert(read_wide_z(buf_p, 32u64) == "Val")
+        assert(api_msi_view_get_error_w(mut s, 50u32, buf_p, cch_p) == MSIDBERROR_NOERROR)
+        assert(view_automation_error(mut s, 50u32) == .Some("00"))
+        assert(view_automation_error(mut s, 50u32) == .Some("04Val"))
+        assert(view_automation_error(mut s, 999u32) == .None)
+
+        // ALTER ADD HOLD + FREE + virtual _Tables/_Columns.
+        let qa = match parse_sql("ALTER TABLE `Items` ADD `Tmp` CHAR(8) TEMPORARY HOLD") { .Ok(q) => move q, .Err(_) => { assert(false); return } }
+        assert(exec_change(mut db, mut sql, qa.command, []).is_ok())
+        let qf = match parse_sql("ALTER TABLE `Items` FREE") { .Ok(q) => move q, .Err(_) => { assert(false); return } }
+        assert(exec_change(mut db, mut sql, qf.command, []).is_ok())
+        let .Ok(vt) = view_table(db, "_Tables") else { assert(false); return }
+        assert(vt.rows.len() >= 2u64)
+        assert(view_table(db, "_Columns").is_ok())
+        s.destroy()
+    }
+}
+
+test "interchange StringPool summary IDT merge and transform round-trip" {
+    provide { MsiCHost.Unavailable } {
+        // StringPool CP1252 + embedded NUL round-trip.
+        let pool = StringPool.new(1252u32)
+        let id1 = pool.intern("café") ?? 0u32
+        let id2 = pool.intern("a\x00b") ?? 0u32
+        assert(pool.intern("café") == .Some(id1))
+        let .Some((sp, sd)) = pool.into_streams() else { assert(false); return }
+        let .Some(st) = StringTable.from_streams(sp.view_of(), sd.view_of()) else { assert(false); return }
+        assert(st.get(id1) == .Some("café"))
+        assert(st.get(id2) == .Some("a\x00b"))
+
+        // Summary + column flags + valid_leaf + filetime_to_systemtime.
+        let sprops: Map<u32, SummaryProp> = Map.new()
+        sprops.insert(1u32, .Int(1252i32))
+        sprops.insert(2u32, .Str("Title"))
+        sprops.insert(12u32, .FileTime(116444736000000000u64))
+        let .Some(sbytes) = encode_summary(sprops) else { assert(false); return }
+        let .Some(dec_sp) = compound_summary(sbytes.view_of()) else { assert(false); return }
+        assert(summary_get_str(dec_sp, 2u32) == .Some("Title"))
+        let tm = filetime_to_systemtime(116444736000000000u64)
+        assert(tm.year == 1970u16)
+        assert(tm.month == 1u16)
+        assert(tm.day == 1u16)
+        let cf = column_flags(MsiColumn { name: "K", col_type: "s72", is_key: true }) ?? 0u16
+        let .Some(cc) = compound_column("K", cf) else { assert(false); return }
+        assert(cc.is_key && cc.col_type == "s72")
+        assert(!valid_leaf("CON") && !valid_leaf("NUL") && !valid_leaf("COM1") && !valid_leaf("a.") && !valid_leaf("a ") && !valid_leaf(".."))
+        assert(valid_leaf("Property.idt"))
+
+        // IDT escape round-trip & merge widening + conflict report table.
+        let raw_idt = "a\tb\rc\nd\x08e\x0cf\x00g"
+        assert(idt_decode_field(idt_encode_field(raw_idt)) == raw_idt)
+        let dst = MsiDatabase.new_empty(.None, false)
+        let dsql = SqlState.new()
+        dst.tables.insert("T", MsiTable {
+            name: "T"
+            columns: [MsiColumn { name: "K", col_type: "s10", is_key: true }, MsiColumn { name: "V", col_type: "S20", is_key: false }]
+            rows: [[.Str("k1"), .Str("old")]]
+            persistent: true
+        })
+        let src_tbl = MsiTable {
+            name: "T"
+            columns: [MsiColumn { name: "K", col_type: "s20", is_key: true }, MsiColumn { name: "V", col_type: "S20", is_key: false }]
+            rows: [[.Str("k1"), .Str("new")], [.Str("k2"), .Str("ok")]]
+            persistent: true
+        }
+        let mres = merge_tables_into(mut dst, mut dsql, [move src_tbl], .Some("_MergeErrors"))
+        assert(mres is .Err(_))
+        assert(dst.tables.contains("_MergeErrors"))
+
+        // Real ms_cfb transform round-trip: generate -> summary -> validate -> apply (+ preview + mismatch + signed).
+        let mst = make_test_mst_bytes(true, false, "1.0.0", "1.0.1", VAL_PRODUCT | VAL_LANGUAGE | VAL_UPGRADE)
+        let .Some(tstore) = CfbStorage.open(mst.view_of()) else { assert(false); return }
+        let target_db = make_base_db(T_PROD, "1.0.0", "1033", T_UPG, "Intel", T_PKG)
+        target_db.tables.insert("Binary", MsiTable {
+            name: "Binary"
+            columns: [MsiColumn { name: "Name", col_type: "s72", is_key: true }, MsiColumn { name: "Data", col_type: "v0", is_key: false }]
+            rows: [[.Str("Logo"), .Stream { data: [1u8, 2u8, 3u8], pos: 0u64 }]]
+            persistent: true
+        })
+        assert(validate_transform_summary(target_db, tstore, .Some("t.mst")).is_ok())
+
+        // Preview mode populates _TransformView without modifying Extra.
+        let prev_db = make_base_db(T_PROD, "1.0.0", "1033", T_UPG, "Intel", T_PKG)
+        prev_db.tables.insert("Binary", MsiTable {
+            name: "Binary"
+            columns: [MsiColumn { name: "Name", col_type: "s72", is_key: true }, MsiColumn { name: "Data", col_type: "v0", is_key: false }]
+            rows: [[.Str("Logo"), .Stream { data: [1u8, 2u8, 3u8], pos: 0u64 }]]
+            persistent: true
+        })
+        let .Some(tstore_p) = CfbStorage.open(mst.view_of()) else { assert(false); return }
+        assert(apply_transform_storage(mut prev_db, mut SqlState.new(), tstore_p, TRANS_ERR_VIEW).is_ok())
+        assert(prev_db.tables.contains("_TransformView"))
+        assert(!prev_db.tables.contains("Extra"))
+
+        // Real apply updates Property, Binary V0 stream, and creates Extra.
+        let .Some(tstore_a) = CfbStorage.open(mst.view_of()) else { assert(false); return }
+        assert(apply_transform_storage(mut target_db, mut SqlState.new(), tstore_a, 0i32).is_ok())
+        assert(target_db.get_property("ProductVersion") == .Some("1.0.1"))
+        assert(target_db.tables.contains("Extra"))
+        if target_db.tables.get_view("Binary") is .Some(bt) {
+            assert(bt.rows[0u64][1u64] == .Stream { data: [9u8, 8u8, 7u8, 6u8], pos: 0u64 })
+        } else {
+            assert(false)
+        }
+
+        // Summary mismatch (wrong product code -> 2746).
+        let wrong_db = make_base_db(T_PROD2, "1.0.0", "1033", T_UPG, "Intel", T_PKG)
+        let .Some(tstore_w) = CfbStorage.open(mst.view_of()) else { assert(false); return }
+        match validate_transform_summary(wrong_db, tstore_w, .Some("t.mst")) {
+            .Err(ie) => assert(ie.record.as_int(1u64) == 2746i32)
+            .Ok(()) => assert(false)
+        }
+
+        // Signed transform refused by add_summary_to_mst.
+        let signed_mst = make_test_mst_bytes(false, true, "1.0.0", "1.0.1", 0i32)
+        assert(add_summary_to_mst(move signed_mst, Map.new()).err() == .Some(ERROR_ACCESS_DENIED))
+
+        // 17-column table delete+insert replacement pair (> 16-bit bitmask).
+        let w_cols: Vec<MsiColumn> = [MsiColumn { name: "K", col_type: "i2", is_key: true }]
+        let r_old: Vec<FieldVal> = [.Int(1i32)]
+        let r_new: Vec<FieldVal> = [.Int(1i32)]
+        for i in 1u64..17u64 {
+            let cn: str = "C"
+            std.text.push_u64(mut cn, i)
+            w_cols.push(MsiColumn { name: move cn, col_type: "I2", is_key: false })
+            r_old.push(.Int(i.to_i32()))
+            r_new.push(.Int(if i == 16u64 { 99i32 } else { i.to_i32() }))
+        }
+        let wb = MsiDatabase.new_empty(.None, false)
+        wb.tables.insert("Wide", MsiTable { name: "Wide", columns: cols_clone(w_cols.view_of()), rows: [row_clone(r_old.view_of())], persistent: true })
+        let wc = MsiDatabase.new_empty(.None, false)
+        wc.tables.insert("Wide", MsiTable { name: "Wide", columns: move w_cols, rows: [move r_new], persistent: true })
+        let .Ok(.Some(wmst)) = generate_transform_bytes(wc, SqlState.new(), wb, SqlState.new(), true) else { assert(false); return }
+        let .Some(wst) = CfbStorage.open(wmst.view_of()) else { assert(false); return }
+        assert(apply_transform_storage(mut wb, mut SqlState.new(), wst, 0i32).is_ok())
+        if wb.tables.get_view("Wide") is .Some(wt) {
+            assert(wt.rows[0u64][16u64] == .Int(99i32))
+        } else {
+            assert(false)
+        }
+    }
+}
+
+test "sequencing MSP decode XML round-trip ordering and cycle detection" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 8192u64)
+
+        assert(parse_msi_version("1.2.3.4") == .Some([1u16, 2u16, 3u16]))
+        let msp = make_test_msp_bytes(T_PATCH1, T_PROD, "1.0.0", "1.0.1")
+        let .Some((pd, subs)) = msp_decode(msp.view_of()) else { assert(false); return }
+        assert(pd.id == T_PATCH1)
+        assert(subs.len() == 1u64)
+        assert(subs[0u64] == "Tx1")
+
+        let xml = patch_xml_render(pd)
+        let .Ok(pd2) = patch_xml_parse(xml) else { assert(false); return }
+        assert(pd2.id == T_PATCH1)
+        assert(patch_xml_parse("<!DOCTYPE x><MsiPatch/>").err() == .Some(ERROR_INVALID_PATCH_XML))
+        assert(patch_xml_parse("<MsiPatch>&foo;</MsiPatch>").err() == .Some(ERROR_INVALID_PATCH_XML))
+
+        // Sequence ordering: supersedence + cycle -> ERROR_PATCH_NO_SEQUENCE.
+        let base = ProductIdent { code: T_PROD.clone(), version: [1u16, 0u16, 0u16], language: .Some(1033u16), upgrade: .Some(T_UPG.clone()) }
+        let tgt = PatchTarget {
+            code: T_PROD.clone(), version: make_patch_ver("1.0.0"), language: 1033u16, upgrade: T_UPG.clone(),
+            updated_code: .None, updated_version: .Some(make_patch_ver("1.0.1")), updated_languages: [1033u16],
+            updated_upgrade: .None, validation: VAL_PRODUCT, engine: 200u32,
+        }
+        let f1 = patch_family_new("FamA", .None, "1.0.0.1", 0u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let f2 = patch_family_new("FamA", .None, "1.0.0.2", 1u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let p_old = PatchDesc { id: T_PATCH1.clone(), engine: 300u32, targets_rtm: false, products: [T_PROD.clone()], targets: [PatchTarget { code: tgt.code.clone(), version: tgt.version.clone_v(), language: tgt.language, upgrade: tgt.upgrade.clone(), updated_code: .None, updated_version: .Some(make_patch_ver("1.0.1")), updated_languages: [1033u16], updated_upgrade: .None, validation: VAL_PRODUCT, engine: 200u32 }], obsolete: [], families: [move f1] }
+        let p_new = PatchDesc { id: T_PATCH2.clone(), engine: 300u32, targets_rtm: false, products: [T_PROD.clone()], targets: [move tgt], obsolete: [], families: [move f2] }
+        let pos: Vec<PatchPosition> = [PatchPosition {}, PatchPosition {}]
+        assert(sequence_patches(base.clone_ident(), [move p_old, move p_new], 0u64, mut pos).is_ok())
+        assert(pos[0u64].order == PATCH_NO_ORDER)
+        assert(pos[1u64].order == 0u32)
+
+        // Cycle between FamA and FamB -> ERROR_PATCH_NO_SEQUENCE.
+        let ca1 = patch_family_new("FamA", .None, "1.0", 0u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let cb2 = patch_family_new("FamB", .None, "2.0", 0u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let ca2 = patch_family_new("FamA", .None, "2.0", 0u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let cb1 = patch_family_new("FamB", .None, "1.0", 0u32) ?? PatchFamily { name: "", product: .None, sequence: make_patch_ver("0"), supersede: false }
+        let ct1 = PatchTarget { code: T_PROD.clone(), version: make_patch_ver("1.0.0"), language: 1033u16, upgrade: T_UPG.clone(), updated_code: .None, updated_version: .None, updated_languages: [1033u16], updated_upgrade: .None, validation: VAL_PRODUCT, engine: 200u32 }
+        let ct2 = PatchTarget { code: T_PROD.clone(), version: make_patch_ver("1.0.0"), language: 1033u16, upgrade: T_UPG.clone(), updated_code: .None, updated_version: .None, updated_languages: [1033u16], updated_upgrade: .None, validation: VAL_PRODUCT, engine: 200u32 }
+        let pc1 = PatchDesc { id: T_PATCH1.clone(), engine: 300u32, targets_rtm: false, products: [T_PROD.clone()], targets: [move ct1], obsolete: [], families: [move ca1, move cb2] }
+        let pc2 = PatchDesc { id: T_PATCH3.clone(), engine: 300u32, targets_rtm: false, products: [T_PROD.clone()], targets: [move ct2], obsolete: [], families: [move ca2, move cb1] }
+        let cpos: Vec<PatchPosition> = [PatchPosition {}, PatchPosition {}]
+        assert(sequence_patches(base, [move pc1, move pc2], 0u64, mut cpos).err() == .Some(ERROR_PATCH_NO_SEQUENCE))
+
+        // MsiExtractPatchXMLDataW size query + unaligned output write.
+        let p_path = page + 16u64
+        let p_sz = page + 128u64
+        let p_xml = page + 257u64
+        write_wide_z(p_path, 32u64, "C:\\p1.msp")
+        assert(wr_u32(p_sz, 0u32))
+        assert(api_msi_extract_patch_xml_data_w(p_path, 0u32, 0u64, p_sz) == ERROR_SUCCESS)
+        let need = rd_u32(p_sz) ?? 0u32
+        assert(need > 50u32)
+        assert(wr_u32(p_sz, need + 1u32))
+        assert(api_msi_extract_patch_xml_data_w(p_path, 0u32, p_xml, p_sz) == ERROR_SUCCESS)
+        let got_xml = read_wide_z(p_xml, 4096u64)
+        assert(got_xml.contains(T_PATCH1))
+
+        // MsiDetermineApplicablePatchesA against base.msi + p1.msp.
+        let pkg_p = page + 5000u64
+        let info_p = page + 5100u64
+        let msp_p = page + 5200u64
+        write_ansi_z(pkg_p, 32u64, "C:\\base.msi")
+        write_ansi_z(msp_p, 32u64, "C:\\p1.msp")
+        assert(wr_u64(info_p, msp_p))
+        assert(wr_u32(info_p + 8u64, 0u32))
+        assert(api_msi_determine_applicable_patches_a(pkg_p, 1u32, info_p) == ERROR_SUCCESS)
+        assert(rd_u32(info_p + 12u64) == .Some(0u32))
+        assert(rd_u32(info_p + 16u64) == .Some(ERROR_SUCCESS))
+        s.destroy()
+    }
+}
+
+test "install137 offline context remapping SIDs SharedDLL and MsiDeleteUserData" {
+    provide { port_guest_mem.GuestMemSys, TestMsiHost } {
+        let s = MsiCState.new()
+        let page = guest_vm_alloc_zero(mut s, 4096u64)
+        let p_sw = page + 16u64
+        let p_usr = page + 128u64
+        let p_dir = page + 256u64
+        write_wide_z(p_sw, 32u64, "OFF_SW")
+        write_wide_z(p_usr, 32u64, "OFF_USR")
+        write_wide_z(p_dir, 32u64, "D:\\OffWin")
+
+        // Incomplete enable fails with ERROR_FUNCTION_FAILED; invalid context -> 87.
+        assert(api_msi_set_offline_context_w(mut s, 1u32, 0u64) == ERROR_FUNCTION_FAILED)
+        assert(api_msi_set_offline_context_w(mut s, 9u32, 0u64) == ERROR_INVALID_PARAMETER)
+        assert(api_msi_set_offline_context_w(mut s, 2u32, p_sw) == ERROR_SUCCESS)
+        assert(api_msi_set_offline_context_w(mut s, 3u32, p_usr) == ERROR_SUCCESS)
+        assert(api_msi_set_offline_context_w(mut s, 4u32, p_dir) == ERROR_SUCCESS)
+        assert(api_msi_set_offline_context_w(mut s, 1u32, 0u64) == ERROR_SUCCESS)
+        assert(is_offline_active(s))
+
+        // Registry redirection & write SAM rejection.
+        assert(offline_open_key(s, HKLM_KEY, "Software\\Vendor\\App", KEY_READ) == .Ok(0x601u64))
+        assert(offline_open_key(s, HKCR_LO, ".msi", KEY_READ) == .Ok(0x602u64))
+        assert(offline_open_key(s, HKCU_LO, "Software\\Me", KEY_READ) == .Ok(0x603u64))
+        assert(offline_open_key(s, HKLM_KEY, "Software\\Vendor\\App", KEY_SET_VALUE) == .Err(ERROR_ACCESS_DENIED))
+        assert(offline_create_key_inheriting(s, HKLM_KEY, "Software\\X", KEY_READ).is_err())
+        assert(remap_installer_path(s, "C:\\Windows\\Installer\\abc.msi") == .Some("D:\\OffWin\\Installer\\abc.msi"))
+        assert(remap_installer_path(s, "C:\\Windows\\Installer\\..\\x.msi") == .None)
+
+        // SID canonicalization & SharedDLL keypath unmarking.
+        assert(canonical_user_sid_str(T_SID) == .Ok(T_SID.clone()))
+        assert(canonical_user_sid_str("S-1-5-18") == .Err(ERROR_INVALID_PARAMETER))
+        assert(unmark_shared_dll_keypath("C?\\a.dll") == .Ok(.Some("C:\\a.dll")))
+        assert(unmark_shared_dll_keypath("\\?srv\\sh\\a.dll") == .Ok(.Some("\\\\srv\\sh\\a.dll")))
+        assert(unmark_shared_dll_keypath("C:\\?a.dll") == .Ok(.Some("C:\\a.dll")))
+        assert(unmark_shared_dll_keypath("C?\\..\\a.dll").is_err())
+        assert(unmark_shared_dll_keypath("C?\\%TEMP%\\a.dll").is_err())
+
+        // MsiDeleteUserData guards & LastError preservation.
+        set_last_error(0x1234u32)
+        let p_sid = page + 400u64
+        let p_prod = page + 520u64
+        write_ansi_z(p_sid, 64u64, T_SID)
+        write_ansi_z(p_prod, 48u64, T_PROD)
+        assert(api_msi_delete_user_data_a(mut s, p_sid, 0u64, 1u64) == ERROR_INVALID_PARAMETER)
+        assert(api_msi_delete_user_data_a(mut s, p_sid, p_prod, 0u64) == ERROR_SUCCESS)
+        assert(api_msi_delete_user_data_a(mut s, p_sid, 0u64, 0u64) == ERROR_FUNCTION_NOT_CALLED)
+        assert(get_last_error() == 0x1234u32)
+
+        assert(api_msi_set_offline_context_w(mut s, 0u32, 0u64) == ERROR_SUCCESS)
+        assert(!is_offline_active(s))
+        s.destroy_with_host()
+        assert(s.is_destroyed())
+    }
+}

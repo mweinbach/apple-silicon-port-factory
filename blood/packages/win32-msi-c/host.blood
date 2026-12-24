@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `MsiCHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_msi_c`. All cross-slice MSI handle/database/
+// registration/session operations, confined VFS access, guest registry,
+// token/ACL checks, codepage/timezone conversions, and guest callbacks
+// route through this service so `win32_msi_c` stays strictly `caps: []`
+// with `ffi: Ffi { symbols: [] }`.
+
+namespace win32_msi_c
+
+// ---------------------------------------------------------------------------
+// Host exchange structs
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a host-owned MSI database paired with its stable object identity.
+pub struct HostDatabase {
+    /// Non-zero identity shared across handles pointing at the same database.
+    pub id: u64
+    pub db: MsiDatabase
+}
+
+/// Snapshot of a host-owned MSI install session handle.
+pub struct HostInstall {
+    pub db_handle: u32
+    pub db_id: u64
+    pub ui_level: u32
+    pub has_log: bool
+    pub properties: Map<str, str>
+}
+
+/// Named binary payload (used for IDT `.ibd` sidecar export).
+@derive(Eq, Show)
+pub struct NamedBytes {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Generic pair of strings (used for x86/x64 special-folder mappings).
+@derive(Eq, Show)
+pub struct StrPair {
+    pub first: str
+    pub second: str
+}
+
+/// Installed patch record returned by `MsiCHost.reg_applied_patches`.
+@derive(Eq, Show)
+pub struct AppliedPatch {
+    pub id: str
+    pub local_package: str
+}
+
+/// Result of encoding UTF-16 code units into a target code page.
+@derive(Eq, Show)
+pub struct CpEncodeResult {
+    pub bytes: Vec<u8>
+    pub lossy: bool
+}
+
+/// Gregorian date/time decoded from a `FILETIME`.
+@derive(Copy, Default, Eq, Show)
+pub struct MsiSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+}
+
+/// Device/inode pair for cross-SID cached package sharing checks.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FileInode {
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+}
+
+/// Pinned confined regular file ready for commit-time unlink.
+@derive(Copy, Default, Eq, Show)
+pub struct PinnedFile {
+    pub token: u64 = 0u64
+    pub inode: FileInode = FileInode {}
+}
+
+/// Result of creating or opening a registry key with inherited security.
+@derive(Copy, Default, Eq, Show)
+pub struct RegCreateResult {
+    pub hkey: u64 = 0u64
+    pub disposition: u32 = 0u32
+}
+
+/// Enumerated string registry value (`REG_SZ` or `REG_EXPAND_SZ`).
+@derive(Eq, Show)
+pub struct RegStringValue {
+    pub name: str
+    pub value: str
+}
+
+// ---------------------------------------------------------------------------
+// `MsiCHost` service contract
+// ---------------------------------------------------------------------------
+
+/// Decoupled host interface for `win32_msi_c`. Defaults to `.Unavailable`
+/// (fail-closed; never fabricates success).
+pub service MsiCHost default MsiCHost.Unavailable {
+    // --- Guest memory validation & callbacks ---
+    /// Return true iff `[addr, addr + len)` is inaccessible for `write`.
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool
+    /// Invoke a 3-arg Win64 guest callback (`ctx, kind, value`).
+    fn call_guest3(addr: u64, a0: u64, a1: u64, a2: u64) -> Option<u64>
+
+    // --- Shared MSI handle table (owned by `win32-msi` / `win32-msi-core`) ---
+    fn db_get(handle: u32) -> Option<HostDatabase>
+    fn db_commit(handle: u32, move db: MsiDatabase) -> u32
+    fn record_get(handle: u32) -> Option<MsiRecord>
+    fn record_alloc(move rec: MsiRecord) -> Option<u32>
+    fn record_set(handle: u32, move rec: MsiRecord) -> bool
+    fn handle_close(handle: u32) -> u32
+    fn set_error_record(move rec: Option<MsiRecord>)
+
+    // --- Install session & UI ---
+    fn install_get(handle: u32) -> Option<HostInstall>
+    fn install_set_property(handle: u32, name: str, value: Option<str>) -> u32
+    fn install_log_message(handle: u32, kind: u32)
+    fn install_format_record(handle: Option<u32>, rec: MsiRecord) -> Result<str, u32>
+    fn install_error_lookup(handle: u32, id: i32) -> Option<str>
+    fn install_condition_state(handle: u32, sigil: u8, name: str) -> Option<i32>
+    fn install_do_action(handle: u32, action: str) -> u32
+    fn install_set_target_path(handle: u32, folder: str, path: str) -> u32
+    fn install_running_or_tx_open() -> bool
+    fn ui_owner_hwnd() -> u64
+    fn ui_message_box_w(owner: u64, text: str, caption: Option<str>, style: u32) -> i32
+
+    // --- Locale, environment, clock, codepages ---
+    fn get_user_default_lang_id() -> u16
+    fn get_env(name: str) -> Option<str>
+    fn expand_env(text: str) -> Option<str>
+    fn now_filetime() -> u64
+    fn local_to_utc_filetime(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16) -> Option<u64>
+    fn cp_is_supported(cp: u32) -> bool
+    fn cp_decode_to_utf16(cp: u32, bytes: [u8]) -> Option<Vec<u16>>
+    fn cp_encode_from_utf16(cp: u32, units: [u16]) -> Option<CpEncodeResult>
+
+    // --- Registration, feature delegation, and COM lock counters ---
+    fn reg_first_feature(product: str) -> Result<str, u32>
+    fn reg_sole_feature(product: str) -> Result<str, u32>
+    fn reg_enum_products_all() -> Result<Vec<str>, u32>
+    fn reg_product_property(product: str, user: Option<str>, context: Option<u32>, name: str) -> Result<str, u32>
+    fn reg_applied_patches(product: str, user: Option<str>, context: u32) -> Result<Vec<AppliedPatch>, u32>
+    fn reg_purge_user_sid(sid: str)
+    fn note_msi_config_change()
+    fn msi_configure_feature_w(product: str, feature: str, state: i32) -> u32
+    fn msi_reinstall_feature_w(product: str, feature: str, mode: u32) -> u32
+    fn msi_query_feature_state_w(product: str, feature: str) -> i32
+    fn msi_com_is_busy() -> bool
+
+    // --- Confined guest filesystem / VFS ---
+    fn path_to_absolute(raw: str) -> Option<str>
+    fn fs_read_shortcut(path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    /// Open `folder` (must be a bounded mount, `O_DIRECTORY | O_NOFOLLOW_ANY`)
+    /// and read `leaf` (or `subdir/leaf`, falling back to `alt_subdir/leaf` when
+    /// `subdir` does not exist) capped at `max_bytes`.
+    fn fs_archive_read_file(folder: str, subdir: Option<str>, alt_subdir: Option<str>, leaf: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    /// Atomically export IDT `archive_leaf` and optional `sidecar_dir/*.ibd`
+    /// inside confined `folder`, preflighting all outputs and refusing to
+    /// overwrite `source_win_path`.
+    fn fs_archive_write_export(folder: str, archive_leaf: str, archive_bytes: [u8], sidecar_dir: Option<str>, sidecars: [NamedBytes], source_win_path: Option<str>) -> u32
+    fn fs_read_location_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    /// Returns `.Some(true)` if confined location exists, `.Some(false)` if
+    /// missing (ENOENT), `.None` if path cannot be opened/resolved.
+    fn fs_location_exists(path: str) -> Option<bool>
+    fn fs_publish_location(path: str, bytes: [u8], protected_sources: [str]) -> u32
+    fn fs_validate_confined_dir(normalized: str) -> u32
+    fn fs_resolve_existing_inode_ro(normalized: str) -> Result<Option<FileInode>, u32>
+    fn fs_pin_file_for_delete(normalized: str) -> Result<Option<PinnedFile>, u32>
+    fn fs_commit_pinned_delete(token: u64) -> u32
+    fn fs_release_pinned_file(token: u64)
+
+    // --- Guest registry, token elevation, ACL preflight, special folders ---
+    fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_create_key_inheriting(root: u64, subkey: str, sam: u32) -> Result<RegCreateResult, u32>
+    fn reg_delete_key(parent: u64, child: str) -> u32
+    fn reg_enum_subkeys(hkey: u64) -> Result<Vec<str>, u32>
+    fn reg_query_string(hkey: u64, name: str) -> Result<Option<str>, u32>
+    fn reg_enum_string_values(hkey: u64) -> Result<Vec<RegStringValue>, u32>
+    fn reg_query_dword(hkey: u64, name: str) -> Result<Option<u32>, u32>
+    fn reg_set_dword(hkey: u64, name: str, value: u32) -> u32
+    /// Zero-mutation ACL preflight; returns `Ok(true)` iff repair is required and allowed.
+    fn reg_preflight_access(hkey: u64, desired: u32, allow_repair: bool) -> Result<bool, u32>
+    /// Commit-time ACL repair (`SeTakeOwnershipPrivilege` + `SetEntriesInAclW`).
+    fn reg_ensure_access_with_repair(parent: u64, child: str, desired: u32) -> u32
+    fn token_is_elevated() -> bool
+    fn sid_canonicalize(text: str) -> Option<str>
+    fn special_folder_pairs() -> Vec<StrPair>
+}
+
+/// Fail-closed default `MsiCHost` layer used when no host is wired.
+pub layer MsiCHost.Unavailable: MsiCHost {
+    fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return true }
+        if len != 0u64 && checked_add64(addr, len).is_none() { return true }
+        false
+    }
+    fn call_guest3(_addr: u64, _a0: u64, _a1: u64, _a2: u64) -> Option<u64> { .None }
+
+    fn db_get(_handle: u32) -> Option<HostDatabase> { .None }
+    fn db_commit(_handle: u32, move _db: MsiDatabase) -> u32 { ERROR_INVALID_HANDLE }
+    fn record_get(_handle: u32) -> Option<MsiRecord> { .None }
+    fn record_alloc(move _rec: MsiRecord) -> Option<u32> { .None }
+    fn record_set(_handle: u32, move _rec: MsiRecord) -> bool { false }
+    fn handle_close(_handle: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn set_error_record(move _rec: Option<MsiRecord>) {}
+
+    fn install_get(_handle: u32) -> Option<HostInstall> { .None }
+    fn install_set_property(_handle: u32, _name: str, _value: Option<str>) -> u32 { ERROR_INVALID_HANDLE }
+    fn install_log_message(_handle: u32, _kind: u32) {}
+    fn install_format_record(_handle: Option<u32>, _rec: MsiRecord) -> Result<str, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn install_error_lookup(_handle: u32, _id: i32) -> Option<str> { .None }
+    fn install_condition_state(_handle: u32, _sigil: u8, _name: str) -> Option<i32> { .None }
+    fn install_do_action(_handle: u32, _action: str) -> u32 { ERROR_FUNCTION_NOT_CALLED }
+    fn install_set_target_path(_handle: u32, _folder: str, _path: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn install_running_or_tx_open() -> bool { false }
+    fn ui_owner_hwnd() -> u64 { 0u64 }
+    fn ui_message_box_w(_owner: u64, _text: str, _caption: Option<str>, _style: u32) -> i32 { 0i32 }
+
+    fn get_user_default_lang_id() -> u16 { 0x0409u16 }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn local_to_utc_filetime(_y: u16, _mo: u16, _d: u16, _h: u16, _mi: u16, _s: u16) -> Option<u64> { .None }
+    fn cp_is_supported(_cp: u32) -> bool { false }
+    fn cp_decode_to_utf16(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn cp_encode_from_utf16(_cp: u32, _units: [u16]) -> Option<CpEncodeResult> { .None }
+
+    fn reg_first_feature(_product: str) -> Result<str, u32> { .Err(ERROR_UNKNOWN_PRODUCT) }
+    fn reg_sole_feature(_product: str) -> Result<str, u32> { .Err(ERROR_UNKNOWN_PRODUCT) }
+    fn reg_enum_products_all() -> Result<Vec<str>, u32> { .Err(ERROR_UNKNOWN_PRODUCT) }
+    fn reg_product_property(_p: str, _u: Option<str>, _c: Option<u32>, _n: str) -> Result<str, u32> { .Err(ERROR_UNKNOWN_PRODUCT) }
+    fn reg_applied_patches(_p: str, _u: Option<str>, _c: u32) -> Result<Vec<AppliedPatch>, u32> { .Err(ERROR_UNKNOWN_PRODUCT) }
+    fn reg_purge_user_sid(_sid: str) {}
+    fn note_msi_config_change() {}
+    fn msi_configure_feature_w(_p: str, _f: str, _s: i32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_reinstall_feature_w(_p: str, _f: str, _m: u32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_query_feature_state_w(_p: str, _f: str) -> i32 { INSTALLSTATE_UNKNOWN }
+    fn msi_com_is_busy() -> bool { false }
+
+    fn path_to_absolute(_raw: str) -> Option<str> { .None }
+    fn fs_read_shortcut(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FUNCTION_FAILED) }
+    fn fs_archive_read_file(_f: str, _sd: Option<str>, _asd: Option<str>, _l: str, _mb: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FUNCTION_FAILED) }
+    fn fs_archive_write_export(_f: str, _al: str, _ab: [u8], _sd: Option<str>, _sc: [NamedBytes], _sp: Option<str>) -> u32 { ERROR_FUNCTION_FAILED }
+    fn fs_read_location_bytes(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_OPEN_FAILED) }
+    fn fs_location_exists(_path: str) -> Option<bool> { .None }
+    fn fs_publish_location(_path: str, _bytes: [u8], _ps: [str]) -> u32 { ERROR_FUNCTION_FAILED }
+    fn fs_validate_confined_dir(_normalized: str) -> u32 { ERROR_INVALID_PARAMETER }
+    fn fs_resolve_existing_inode_ro(_normalized: str) -> Result<Option<FileInode>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_pin_file_for_delete(_normalized: str) -> Result<Option<PinnedFile>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_commit_pinned_delete(_token: u64) -> u32 { ERROR_ACCESS_DENIED }
+    fn fs_release_pinned_file(_token: u64) {}
+
+    fn reg_open_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_create_key_inheriting(_root: u64, _subkey: str, _sam: u32) -> Result<RegCreateResult, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_delete_key(_parent: u64, _child: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_subkeys(_hkey: u64) -> Result<Vec<str>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_query_string(_hkey: u64, _name: str) -> Result<Option<str>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_enum_string_values(_hkey: u64) -> Result<Vec<RegStringValue>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_query_dword(_hkey: u64, _name: str) -> Result<Option<u32>, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_set_dword(_hkey: u64, _name: str, _value: u32) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_preflight_access(_hkey: u64, _desired: u32, _allow_repair: bool) -> Result<bool, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_ensure_access_with_repair(_parent: u64, _child: str, _desired: u32) -> u32 { ERROR_ACCESS_DENIED }
+    fn token_is_elevated() -> bool { false }
+    fn sid_canonicalize(_text: str) -> Option<str> { .None }
+    fn special_folder_pairs() -> Vec<StrPair> { [] }
+}

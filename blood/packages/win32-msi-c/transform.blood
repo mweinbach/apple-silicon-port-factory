@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// MST record interpretation and `MsiDatabaseApplyTransform{A,W}` adapted from
+// Wine 12.0-rc2 dlls/msi/{msiquery.c,table.c,tests/db.c}.
+// Copyright 2002-2005 Mike McCormack for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/interchange/transform.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const VIEW_TABLE_NAME: str = "_TransformView"
+
+priv struct MstReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn mr_read(mut r: MstReader, width: u64) -> Result<u32, u32> {
+    let .Some(end) = checked_add64(r.pos, width) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    if end > r.data.len() { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    let val: u32 = 0u32
+    for i in 0u64..width {
+        val = val | (r.data[r.pos + i].to_u32() << (i * 8u64).to_u32())
+    }
+    r.pos = end
+    .Ok(val)
+}
+
+priv fn mr_word(mut r: MstReader) -> Result<u16, u32> {
+    .Ok(mr_read(mut r, 2u64)?.to_u16())
+}
+
+priv fn mr_ident(mut r: MstReader, strings: StringTable) -> Result<str, u32> {
+    let id = mr_read(mut r, strings.width)?
+    let .Some(s) = strings.get(id) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    if !is_valid_msi_name(s) { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    .Ok(move s)
+}
+
+/// Read only `ProductCode`/`ProductVersion`/`ProductLanguage`/`UpgradeCode` edits
+/// from a patch transform's `Property` delta stream.
+pub fn transform_identity_edits(strings: StringTable, data: [u8]) -> Result<Map<str, Option<str>>, u32> {
+    let r = MstReader { data: clone_u8_vec(data), pos: 0u64 }
+    let result: Map<str, Option<str>> = Map.new()
+    while r.pos < r.data.len() {
+        let mask = mr_word(mut r)?
+        let key = mr_ident(mut r, strings)?
+        let value: Option<str> = if mask == 0u16 {
+            .None
+        } else if mask == 2u16 || mask == 0x0201u16 {
+            let id = mr_read(mut r, strings.width)?
+            if id == 0u32 {
+                .None
+            } else {
+                let .Some(s) = strings.get(id) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                .Some(move s)
+            }
+        } else {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+        if key == "ProductCode" || key == "ProductVersion" || key == "ProductLanguage" || key == "UpgradeCode" {
+            result.insert(move key, move value)
+        }
+    }
+    .Ok(move result)
+}
+
+/// True iff column `index` is present in an MST row encoded with `mask`.
+pub fn mst_col_present(mask: u16, index: u64, col: MsiColumn) -> bool {
+    if (mask & 1u16) != 0u16 {
+        index < (mask >> 8u16).to_u64()
+    } else {
+        col.is_key || (index < 16u64 && (mask & (1u16 << index.to_u16())) != 0u16)
+    }
+}
+
+pub fn mst_primary(columns: [MsiColumn], row: [FieldVal]) -> Result<Vec<Option<str>>, u32> {
+    if columns.len() != row.len() { return .Err(ERROR_FUNCTION_FAILED) }
+    let out: Vec<Option<str>> = []
+    for i in 0u64..columns.len() {
+        if !columns[i].is_key { continue }
+        match norm_cell(columns[i], row[i])? {
+            .Null => out.push(.None)
+            .Number(n) => out.push(.Some(i32_to_str(n)))
+            .Text(s) => out.push(.Some(move s))
+            .Stream(_) => return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn mst_primary_sig(key: [Option<str>]) -> str {
+    let out: str = ""
+    for i in 0u64..key.len() {
+        match key[i] {
+            .None => out.push("N;")
+            .Some(s) => { out.push("S"); std.text.push_u64(mut out, s.len()); out.push(":"); out.push(s); out.push(";") }
+        }
+    }
+    move out
+}
+
+pub fn mst_object_name(table: str, key: [Option<str>]) -> Result<str, u32> {
+    let name = table.clone()
+    for i in 0u64..key.len() {
+        name.push(".")
+        let .Some(part) = key[i] else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        name.push(part)
+        if name.len() > 124u64 { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    }
+    .Ok(move name)
+}
+
+priv struct Preview {
+    table: MsiTable
+    keys: Map<str, u64>
+}
+
+priv fn preview_key_sig(t: str, c: str, r: Option<str>) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, t.len()); out.push(":"); out.push(t); out.push("|")
+    std.text.push_u64(mut out, c.len()); out.push(":"); out.push(c); out.push("|")
+    match r {
+        .None => out.push("N")
+        .Some(s) => { out.push("S"); std.text.push_u64(mut out, s.len()); out.push(":"); out.push(s) }
+    }
+    move out
+}
+
+priv fn preview_new(db: MsiDatabase) -> Result<Preview, u32> {
+    let tbl = MsiTable {
+        name: VIEW_TABLE_NAME
+        persistent: false
+        columns: [
+            MsiColumn { name: "Table", col_type: "g0", is_key: true },
+            MsiColumn { name: "Column", col_type: "g0", is_key: true },
+            MsiColumn { name: "Row", col_type: "G0", is_key: true },
+            MsiColumn { name: "Data", col_type: "G0", is_key: false },
+            MsiColumn { name: "Current", col_type: "G0", is_key: false },
+        ]
+        rows: []
+    }
+    let keys: Map<str, u64> = Map.new()
+    if db.find_table_key(VIEW_TABLE_NAME) is .Some(name) {
+        let .Some(prior) = db.tables.get_view(name) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        if prior.persistent || name != VIEW_TABLE_NAME { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        for i in 0u64..prior.rows.len() {
+            let r = prior.rows[i]
+            if r.len() != 5u64 { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            let .Str(rt) = r[0u64] else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            let .Str(rc) = r[1u64] else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            let rk: Option<str> = match r[2u64] {
+                .Null => .None
+                .Str(s) => .Some(s.clone())
+                _ => return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+            }
+            keys.insert(preview_key_sig(rt, rc, rk), i)
+            tbl.rows.push(row_clone(r.view_of()))
+        }
+    }
+    .Ok(Preview { table: move tbl, keys: move keys })
+}
+
+priv fn preview_record(mut pv: Preview, table: str, column: str, row: Option<str>, data: Option<str>, current: Option<str>, mut budget: u64) -> Result<(), u32> {
+    let rlen = match row { .Some(s) => s.len(), .None => 0u64 }
+    let dlen = match data { .Some(s) => s.len(), .None => 0u64 }
+    let clen = match current { .Some(s) => s.len(), .None => 0u64 }
+    charge_budget(mut budget, 384u64 + ((table.len() + column.len() + rlen) * 2u64) + dlen + clen)?
+    let sig = preview_key_sig(table, column, row)
+    let dfv: FieldVal = match data { .Some(s) => .Str(s.clone()), .None => .Null }
+    if pv.keys.lookup(sig) is .Some(existing) {
+        pv.table.rows[existing][3u64] = move dfv
+    } else {
+        pv.keys.insert(move sig, pv.table.rows.len())
+        let rfv: FieldVal = match row { .Some(s) => .Str(s.clone()), .None => .Null }
+        let cfv: FieldVal = match current { .Some(s) => .Str(s.clone()), .None => .Null }
+        pv.table.rows.push([.Str(table.clone()), .Str(column.clone()), move rfv, move dfv, move cfv])
+    }
+    .Ok(())
+}
+
+priv fn check_suppress(flags: i32, flag: i32, table: str) -> Result<(), InstallerError> {
+    if (flags & flag) == 0i32 {
+        let tz: i32 = match flag {
+            1i32 => 0i32
+            2i32 => 1i32
+            4i32 => 2i32
+            8i32 => 3i32
+            16i32 => 4i32
+            _ => 5i32
+        }
+        return .Err(err_table(ERROR_INSTALL_TRANSFORM_FAILURE, 2250i32 + tz, table))
+    }
+    .Ok(())
+}
+
+priv fn preview_row_change(
+    mut pv: Preview,
+    table: MsiTable,
+    key: [Option<str>],
+    mask: u16,
+    row: [FieldVal],
+    current: Option<Vec<FieldVal>>,
+    mut budget: u64,
+) -> Result<(), u32> {
+    let id: str = ""
+    for i in 0u64..key.len() {
+        if i > 0u64 { id.push("\t") }
+        match key[i] { .Some(s) => id.push(s), .None => id.push(" ") }
+    }
+    if mask == 0u16 || (mask & 1u16) != 0u16 {
+        let action = if mask == 0u16 { "DELETE" } else { "INSERT" }
+        preview_record(mut pv, table.name, action, .Some(id.clone()), .None, .None, mut budget)?
+    }
+    for i in 0u64..table.columns.len() {
+        let col = table.columns[i]
+        if col.is_key || !mst_col_present(mask, i, col) { continue }
+        let new_txt: Option<str> = match row[i] {
+            .Null => .None
+            .Stream { .. } => .Some(mst_object_name(table.name, key)?)
+            .Str(s) => .Some(s.clone())
+            .Int(n) => .Some(i32_to_str(n))
+        }
+        let old_txt: Option<str> = match current {
+            .None => .None
+            .Some(prev) => match prev[i] {
+                .Null => .None
+                .Stream { .. } => .Some(mst_object_name(table.name, key)?)
+                .Str(s) => .Some(s.clone())
+                .Int(n) => .Some(i32_to_str(n))
+            }
+        }
+        preview_record(mut pv, table.name, col.name, .Some(id.clone()), new_txt, old_txt, mut budget)?
+    }
+    .Ok(())
+}
+
+priv struct ApplyCtx {
+    flags: i32
+    budget: u64
+    preview: Option<Preview>
+}
+
+priv fn apply_schema(
+    storage: CfbStorage,
+    strings: StringTable,
+    mut ctx: ApplyCtx,
+    mut tables: Map<str, MsiTable>,
+    mut touched: Set<str>,
+) -> Result<(), InstallerError> {
+    let added: Map<str, u64> = Map.new()
+    let dropped: Set<str> = Set.new()
+    if storage.has_stream("_Tables", true) {
+        let .Some(bytes) = storage.read_stream("_Tables", true) else {
+            return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+        let r = MstReader { data: move bytes, pos: 0u64 }
+        while r.pos < r.data.len() {
+            let mask = match mr_word(mut r) { .Ok(v) => v, .Err(c) => return .Err(err_code(c)) }
+            let name = match mr_ident(mut r, strings) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+            if !is_data_table(name) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            if charge_budget(mut ctx.budget, 256u64 + (3u64 * name.len())) is .Err(c) { return .Err(err_code(c)) }
+            let key = str_to_ascii_upper(name)
+            let action: str = if mask == 0u16 {
+                if tables.get_view(key) is .Some(t) && !t.persistent {
+                    return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+                }
+                if tables.remove(key).is_none() {
+                    check_suppress(ctx.flags, TRANS_ERR_DELETE_MISSING_TABLE, name)?
+                }
+                let _ = dropped.insert(key.clone())
+                "DROP"
+            } else if mask == 0x0101u16 {
+                if !is_physical_table(name) || dropped.contains(key) || added.contains(key) {
+                    return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+                }
+                added.insert(key.clone(), 0u64)
+                if tables.get_view(key) is .Some(existing) {
+                    check_suppress(ctx.flags, TRANS_ERR_ADD_EXISTING_TABLE, name)?
+                    if !existing.persistent { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+                } else {
+                    tables.insert(key.clone(), MsiTable { name: name.clone(), columns: [], rows: [], persistent: true })
+                    let _ = touched.insert(key.clone())
+                }
+                "CREATE"
+            } else {
+                return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+            }
+            if std.mem.replace(mut ctx.preview, .None) is .Some(pv) {
+                let pr = preview_record(mut pv, name, action, .None, .None, .None, mut ctx.budget)
+                ctx.preview = .Some(move pv)
+                if pr is .Err(c) { return .Err(err_code(c)) }
+            }
+        }
+    }
+    if storage.has_stream("_Columns", true) {
+        let .Some(bytes) = storage.read_stream("_Columns", true) else {
+            return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+        let r = MstReader { data: move bytes, pos: 0u64 }
+        while r.pos < r.data.len() {
+            let tag = match mr_word(mut r) { .Ok(v) => v, .Err(c) => return .Err(err_code(c)) }
+            if tag != 0x0401u16 { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            let name = match mr_ident(mut r, strings) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+            let raw = match mr_word(mut r) { .Ok(v) => v, .Err(c) => return .Err(err_code(c)) }
+            let field = match mr_ident(mut r, strings) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+            let raw_bits = match mr_word(mut r) { .Ok(v) => v, .Err(c) => return .Err(err_code(c)) }
+            let bits = raw_bits ^ 0x8000u16
+            if !is_data_table(name) || (bits & 0xC000u16) != 0u16 {
+                return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+            }
+            if charge_budget(mut ctx.budget, 128u64 + name.len() + field.len()) is .Err(c) { return .Err(err_code(c)) }
+            let key = str_to_ascii_upper(name)
+            let .Some(tbl) = tables.remove(key) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            if !tbl.persistent { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            let .Some(column) = compound_column(field, bits) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            let index: u64 = if raw == 0u16 { 0u64 } else { (raw ^ 0x8000u16).to_u64() }
+            let width = persistent_width(tbl)
+            let position: u64 = if added.lookup(key) is .Some(prev_n) {
+                let next = prev_n + 1u64
+                added.insert(key.clone(), next)
+                if index != 0u64 && index != next { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+                next
+            } else {
+                if index != width + 1u64 || column.is_key { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+                index
+            }
+            if position > 255u64 || (column.is_key && ascii_lower_byte(column.col_type.byte(0u64)) == 'v') {
+                return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+            }
+            if position - 1u64 < width {
+                let existing = tbl.columns[position - 1u64]
+                if existing != column { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+            } else {
+                if position != width + 1u64 || tbl.columns.len() == 255u64 || tbl.col_index(field).is_some() {
+                    return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+                }
+                if charge_budget(mut ctx.budget, tbl.rows.len() * 32u64) is .Err(c) { return .Err(err_code(c)) }
+                let new_cols: Vec<MsiColumn> = Vec.with_capacity(tbl.columns.len() + 1u64)
+                for ci in 0u64..width { new_cols.push(tbl.columns[ci].clone_col()) }
+                new_cols.push(move column)
+                for ci in width..tbl.columns.len() { new_cols.push(tbl.columns[ci].clone_col()) }
+                tbl.columns = move new_cols
+                for row in mut tbl.rows {
+                    let nr: Vec<FieldVal> = Vec.with_capacity(row.len() + 1u64)
+                    for ci in 0u64..width { nr.push(field_clone(row[ci])) }
+                    nr.push(.Null)
+                    for ci in width..row.len() { nr.push(field_clone(row[ci])) }
+                    row = move nr
+                }
+                let _ = touched.insert(key.clone())
+            }
+            tables.insert(move key, move tbl)
+            if std.mem.replace(mut ctx.preview, .None) is .Some(pv) {
+                let pr = preview_record(mut pv, name, field, .None, .Some(u32_to_str(bits.to_u32())), .Some(u64_to_str(position)), mut ctx.budget)
+                ctx.preview = .Some(move pv)
+                if pr is .Err(c) { return .Err(err_code(c)) }
+            }
+        }
+    }
+    for ak in added.keys_view() {
+        let has_key = false
+        if tables.get_view(ak) is .Some(t) {
+            for ci in 0u64..t.columns.len() {
+                if t.columns[ci].is_key { has_key = true; break }
+            }
+        }
+        if !has_key { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    }
+    .Ok(())
+}
+
+priv fn decode_mst_row(storage: CfbStorage, strings: StringTable, table: MsiTable, mut r: MstReader, mask: u16, mut budget: u64) -> Result<Vec<FieldVal>, u32> {
+    let count = persistent_width(table)
+    let continuous = (mask & 1u16) != 0u16
+    let prefix = (mask >> 8u16).to_u64()
+    if (continuous && ((mask & 0xFFu16) != 1u16 || prefix == 0u64 || prefix > count))
+        || (!continuous && count < 16u64 && (mask >> count.to_u16()) != 0u16)
+    {
+        return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+    }
+    charge_budget(mut budget, 96u64 + (table.columns.len() * 32u64))?
+    let row: Vec<FieldVal> = Vec.with_capacity(table.columns.len())
+    for _ in 0u64..table.columns.len() { row.push(.Null) }
+    let obj_idx: Option<u64> = .None
+    let obj_id: u16 = 0u16
+    let obj_nullable = false
+    for i in 0u64..count {
+        let col = table.columns[i]
+        if !mst_col_present(mask, i, col) {
+            if col.is_key { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            continue
+        }
+        if col.col_type.is_empty() { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        let kind = col.col_type.byte(0u64)
+        let lk = ascii_lower_byte(kind)
+        if lk == 'i' && col.col_type.ends_with("2") {
+            let n = mr_word(mut r)?
+            row[i] = if n == 0u16 { .Null } else { .Int(n.to_i32() - 0x8000i32) }
+        } else if lk == 'i' && col.col_type.ends_with("4") {
+            let n = mr_read(mut r, 4u64)?
+            row[i] = if n == 0u32 { .Null } else { .Int((n ^ 0x8000_0000u32).cast_signed()) }
+        } else if lk == 's' || lk == 'l' {
+            let id = mr_read(mut r, strings.width)?
+            if id == 0u32 {
+                row[i] = .Null
+            } else {
+                let .Some(s) = strings.get(id) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                charge_budget(mut budget, s.len())?
+                row[i] = .Str(move s)
+            }
+        } else if lk == 'v' && !col.is_key {
+            if obj_idx.is_some() { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+            obj_idx = .Some(i)
+            obj_id = mr_word(mut r)?
+            obj_nullable = is_ascii_upper(kind)
+            continue
+        } else {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+        if (row[i] is .Null) && is_ascii_lower(kind) {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+    }
+    if obj_idx is .Some(oi) {
+        let sname_opt = compound_stream_name(table.name, table.columns.view_of(), row.view_of())
+        let found = false
+        if sname_opt is .Some(sn) {
+            if storage.object_size(sn) is .Some(sz) {
+                charge_budget(mut budget, sz)?
+                let .Some(sdata) = storage.read_stream(sn, false) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                row[oi] = .Stream { data: move sdata, pos: 0u64 }
+                found = true
+            }
+        }
+        if !found && (obj_id != 0u16 || !obj_nullable) {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+    }
+    .Ok(move row)
+}
+
+priv fn apply_table_rows(storage: CfbStorage, strings: StringTable, mut ctx: ApplyCtx, mut table: MsiTable, move bytes: Vec<u8>) -> Result<(), InstallerError> {
+    let has_key = for ci in 0u64..table.columns.len() { if table.columns[ci].is_key { break true } } else { false }
+    if !table.persistent || table.columns.is_empty() || table.columns.len() > 255u64 || !has_key {
+        return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0u64..table.rows.len() {
+        let pk = match mst_primary(table.columns.view_of(), table.rows[i].view_of()) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+        let sig = mst_primary_sig(pk.view_of())
+        if index.contains(sig) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        index.insert(move sig, i)
+    }
+    let r = MstReader { data: move bytes, pos: 0u64 }
+    while r.pos < r.data.len() {
+        let mask = match mr_word(mut r) { .Ok(v) => v, .Err(c) => return .Err(err_code(c)) }
+        let row = match decode_mst_row(storage, strings, table, mut r, mask, mut ctx.budget) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+        let pk = match mst_primary(table.columns.view_of(), row.view_of()) { .Ok(v) => move v, .Err(c) => return .Err(err_code(c)) }
+        let sig = mst_primary_sig(pk.view_of())
+        let existing = index.lookup(sig)
+        if mask == 0u16 && existing.is_none() {
+            check_suppress(ctx.flags, TRANS_ERR_DELETE_MISSING_ROW, table.name)?
+        } else if (mask & 1u16) != 0u16 && existing.is_some() {
+            check_suppress(ctx.flags, TRANS_ERR_ADD_EXISTING_ROW, table.name)?
+        } else if mask != 0u16 && (mask & 1u16) == 0u16 && existing.is_none() {
+            check_suppress(ctx.flags, TRANS_ERR_UPDATE_MISSING_ROW, table.name)?
+        }
+        if std.mem.replace(mut ctx.preview, .None) is .Some(pv) {
+            let cur: Option<Vec<FieldVal>> = match existing {
+                .Some(ei) => .Some(row_clone(table.rows[ei].view_of()))
+                .None => .None
+            }
+            let pr = preview_row_change(mut pv, table, pk.view_of(), mask, row.view_of(), cur, mut ctx.budget)
+            ctx.preview = .Some(move pv)
+            if pr is .Err(c) { return .Err(err_code(c)) }
+        }
+        if mask == 0u16 {
+            if existing is .Some(ei) {
+                table.rows[ei] = []
+                let _ = index.remove(sig)
+            }
+        } else if existing is .Some(ei) {
+            for j in 0u64..row.len() {
+                if !table.columns[j].is_key && mst_col_present(mask, j, table.columns[j]) {
+                    table.rows[ei][j] = field_clone(row[j])
+                }
+            }
+        } else {
+            for j in 0u64..table.columns.len() {
+                if (row[j] is .Null) && !table.columns[j].col_type.is_empty() && is_ascii_lower(table.columns[j].col_type.byte(0u64)) {
+                    return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+                }
+            }
+            index.insert(move sig, table.rows.len())
+            table.rows.push(move row)
+        }
+    }
+    let kept: Vec<Vec<FieldVal>> = []
+    for i in 0u64..table.rows.len() {
+        if !table.rows[i].is_empty() { kept.push(row_clone(table.rows[i].view_of())) }
+    }
+    table.rows = move kept
+    .Ok(())
+}
+
+pub fn apply_transform_storage(mut db: MsiDatabase, mut sql: SqlState, storage: CfbStorage, flags: i32) -> Result<(), InstallerError> needs { MsiCHost } {
+    if !bytes_eq_16(storage.clsid, CLSID_TRANSFORM) { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    if db.read_only && (flags & TRANS_ERR_VIEW) == 0i32 { return .Err(err_code(ERROR_ACCESS_DENIED)) }
+    let .Some(strings) = StringTable.load(storage) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    let preview: Option<Preview> = if (flags & TRANS_ERR_VIEW) == 0i32 {
+        .None
+    } else {
+        match preview_new(db) { .Ok(pv) => .Some(move pv), .Err(c) => return .Err(err_code(c)) }
+    }
+    let cp = strings.codepage
+    if cp != 0u32 && db.codepage != 0u32 && cp != db.codepage && (flags & TRANS_ERR_CHANGE_CODEPAGE) == 0i32 {
+        return .Err(err_msg(ERROR_INSTALL_TRANSFORM_FAILURE, 2222i32, [
+            .Null,
+            .Int(cp.cast_signed()),
+            .Int(db.codepage.cast_signed()),
+        ]))
+    }
+    let tables: Map<str, MsiTable> = Map.new()
+    for k in db.tables.keys_view() {
+        let up = str_to_ascii_upper(k)
+        if tables.contains(up) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        if db.tables.get_view(k) is .Some(t) { tables.insert(move up, t.clone_table()) }
+    }
+    let touched: Set<str> = Set.new()
+    let ctx = ApplyCtx { flags, budget: MSI_MEM_BUDGET, preview: move preview }
+    apply_schema(storage, strings, mut ctx, mut tables, mut touched)?
+    let st_tables = storage.table_names()
+    for name in st_tables {
+        if name == "_Tables" || name == "_Columns" || name == "_StringPool" || name == "_StringData" { continue }
+        if !is_data_table(name) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        let up = str_to_ascii_upper(name)
+        let .Some(tbl) = tables.remove(up) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        let .Some(bytes) = storage.read_stream(name, true) else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        apply_table_rows(storage, strings, mut ctx, mut tbl, move bytes)?
+        tables.insert(up.clone(), move tbl)
+        let _ = touched.insert(move up)
+    }
+    let check_obj = for tk in touched.items_view() {
+        if tables.get_view(tk) is .Some(t) && table_has_objects(t) { break true }
+    } else { false }
+    if check_obj {
+        let all: Vec<MsiTable> = []
+        for k in tables.keys_view() {
+            if tables.get_view(k) is .Some(t) && t.persistent { all.push(t.clone_table()) }
+        }
+        if !unique_objects_tables(all.view_of()) { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+    }
+    if std.mem.replace(mut ctx.preview, .None) is .Some(pv) {
+        sql_state_reset(mut sql, VIEW_TABLE_NAME)
+        db.tables.insert(VIEW_TABLE_NAME.clone(), move pv.table)
+    } else {
+        let existing_keys: Vec<str> = []
+        for k in db.tables.keys_view() { existing_keys.push(k.clone()) }
+        for k in existing_keys {
+            if !tables.contains(str_to_ascii_upper(k)) {
+                let _ = db.tables.remove(k)
+                sql_state_reset(mut sql, k)
+            }
+        }
+        for tk in touched.items_view() {
+            if tables.remove(tk) is .Some(t) {
+                let tn = t.name.clone()
+                if db.tables.contains(tn) {
+                    sql_state_replace(mut sql, t)
+                } else {
+                    sql_state_reset(mut sql, tn)
+                }
+                db.tables.insert(move tn, move t)
+            }
+        }
+        if cp != 0u32 { db.codepage = cp }
+    }
+    .Ok(())
+}
+
+/// Apply an embedded MST transform directly to an isolated writable database.
+pub fn transform_apply_embedded(mut db: MsiDatabase, mut sql: SqlState, bytes: [u8], errors: i32) -> Result<(), u32> needs { MsiCHost } {
+    if (errors & (-1i32 ^ (TRANS_ERR_SUPPRESS | TRANS_ERR_VIEW))) != 0i32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(storage) = CfbStorage.open(bytes) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    if validate_transform_summary(db, storage, .None) is .Err(e) { return .Err(e.result) }
+    match apply_transform_storage(mut db, mut sql, storage, errors) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(e.result)
+    }
+}
+
+priv fn do_apply_transform(mut s: MsiCState, handle: u32, filename_opt: Option<str>, flags: i32) -> Result<(), InstallerError> needs { MsiCHost } {
+    let .Some(hdb) = MsiCHost.db_get(handle) else { return .Err(err_code(ERROR_INVALID_HANDLE)) }
+    if (flags & (-1i32 ^ (TRANS_ERR_SUPPRESS | TRANS_ERR_VIEW))) != 0i32 {
+        return .Err(err_code(ERROR_INVALID_PARAMETER))
+    }
+    let .Some(filename) = filename_opt else { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+    let data: Vec<u8> = if !filename.is_empty() && filename.byte(0u64) == ':' {
+        let sub = filename[1u64..filename.len()].clone()
+        let .Some(img) = hdb.db.image_bytes else { return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE)) }
+        match compound_stored_transform(img.view_of(), sub, CLSID_DATABASE) {
+            .Ok(b) => move b
+            .Err(_) => return .Err(err_code(ERROR_INSTALL_TRANSFORM_FAILURE))
+        }
+    } else {
+        if filename.is_empty() { return .Err(err_code(ERROR_INVALID_PARAMETER)) }
+        match MsiCHost.fs_read_location_bytes(filename, MSI_MEM_BUDGET) {
+            .Ok(b) => move b
+            .Err(c) => return .Err(err_code(if c == ERROR_OPEN_FAILED { ERROR_FUNCTION_FAILED } else { c }))
+        }
+    }
+    let .Some(storage) = CfbStorage.open(data.view_of()) else { return .Err(err_code(ERROR_FUNCTION_FAILED)) }
+    validate_transform_summary(hdb.db, storage, .Some(filename.clone()))?
+    let sql = take_sql_state(mut s, hdb.id)
+    let ares = apply_transform_storage(mut hdb.db, mut sql, storage, flags)
+    put_sql_state(mut s, hdb.id, move sql)
+    ares?
+    let crc = MsiCHost.db_commit(handle, move hdb.db)
+    if crc != ERROR_SUCCESS { return .Err(err_code(crc)) }
+    .Ok(())
+}
+
+pub fn api_msi_database_apply_transform_a(mut s: MsiCState, db: u32, transform: u64, errors: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(transform, false, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_apply_transform(mut s, db, f, errors))
+}
+
+pub fn api_msi_database_apply_transform_w(mut s: MsiCState, db: u32, transform: u64, errors: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    MsiCHost.set_error_record(.None)
+    let .Ok(f) = read_input_opt(transform, true, MSI_MAX_STR) else { return finish_api_result(.Err(err_code(ERROR_INVALID_PARAMETER))) }
+    finish_api_result(do_apply_transform(mut s, db, f, errors))
+}

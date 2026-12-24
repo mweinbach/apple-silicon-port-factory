@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// MSI query grammar adapted from Wine 12.0-rc2 dlls/msi/{sql.y,tokenize.c},
+// copyright 2002-2005 Mike McCormack for CodeWeavers.
+// Derived from crates/win32-rt/src/misc/msi/view/query.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+/// True iff `col` is a temporary SQL column (`g`/`G`/`j`/`J`).
+pub fn is_temp_column(col: MsiColumn) -> bool {
+    if col.col_type.is_empty() { return false }
+    let c = ascii_lower_byte(col.col_type.byte(0u64))
+    c == 'g' || c == 'j'
+}
+
+priv fn tokenize_sql(input: str) -> Result<Vec<str>, u32> {
+    let n = input.len()
+    let pos: u64 = 0u64
+    let tokens: Vec<str> = []
+    while pos < n {
+        let start = pos
+        let b = input.byte(pos)
+        pos += 1u64
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if b == '\'' || b == 96u8 || b == '"' || b == '[' {
+            let end_b: u8 = if b == '[' { ']' } else { b }
+            while pos < n && input.byte(pos) != end_b {
+                pos += 1u64
+            }
+            if pos >= n { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            pos += 1u64
+        } else if b == '<' || b == '>' || b == '!' {
+            if pos < n {
+                let nb = input.byte(pos)
+                if nb == '=' || (b == '<' && nb == '>') {
+                    pos += 1u64
+                }
+            }
+        } else if b == ';' {
+            let tail = input[pos..n].trim()
+            if !tail.is_empty() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            break
+        } else if b == '(' || b == ')' || b == ',' || b == '*' || b == '.' || b == '?' || b == '=' || b == '-' {
+            // single-byte operator/punctuation
+        } else if is_ascii_alnum(b) || b == '_' || b >= 128u8 {
+            while pos < n {
+                let ch = input.byte(pos)
+                if is_ascii_alnum(ch) || ch == '_' || ch >= 128u8 {
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+        } else {
+            return .Err(ERROR_BAD_QUERY_SYNTAX)
+        }
+        if tokens.len() >= 8192u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        tokens.push(input[start..pos].clone())
+    }
+    .Ok(move tokens)
+}
+
+priv struct SqlParser {
+    tokens: Vec<str>
+    cursor: u64
+    parameters: u64
+    comparisons: u64
+}
+
+priv fn sp_peek(p: SqlParser, word: str) -> bool {
+    if p.cursor >= p.tokens.len() { return false }
+    ascii_eq_ignore_case(p.tokens[p.cursor], word)
+}
+
+priv fn sp_eat(mut p: SqlParser, word: str) -> bool {
+    if sp_peek(p, word) {
+        p.cursor += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn sp_require(mut p: SqlParser, word: str) -> Result<(), u32> {
+    if sp_eat(mut p, word) { .Ok(()) } else { .Err(ERROR_BAD_QUERY_SYNTAX) }
+}
+
+priv fn sp_next(mut p: SqlParser) -> Result<str, u32> {
+    if p.cursor >= p.tokens.len() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let tok = p.tokens[p.cursor].clone()
+    p.cursor += 1u64
+    .Ok(move tok)
+}
+
+priv fn sp_ident(mut p: SqlParser) -> Result<str, u32> {
+    let tok = sp_next(mut p)?
+    if tok.is_empty() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let b0 = tok.byte(0u64)
+    let name: str = if b0 == 96u8 || b0 == '"' || b0 == '[' {
+        tok[1u64..(tok.len() - 1u64)].clone()
+    } else if is_ascii_alpha(b0) || b0 == '_' || b0 >= 128u8 {
+        move tok
+    } else {
+        return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    if name.is_empty() || utf16_len(name) > 64u64 {
+        return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    .Ok(move name)
+}
+
+priv fn sp_field(mut p: SqlParser) -> Result<SqlName, u32> {
+    let name = sp_ident(mut p)?
+    if sp_eat(mut p, ".") {
+        let field = sp_ident(mut p)?
+        .Ok(SqlName { table: .Some(move name), field: move field })
+    } else {
+        .Ok(SqlName { table: .None, field: move name })
+    }
+}
+
+priv fn sp_ident_list(mut p: SqlParser) -> Result<Vec<str>, u32> {
+    let items: Vec<str> = [sp_ident(mut p)?]
+    while sp_eat(mut p, ",") {
+        if items.len() >= 255u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        items.push(sp_ident(mut p)?)
+    }
+    .Ok(move items)
+}
+
+priv fn sp_field_list(mut p: SqlParser) -> Result<Vec<SqlName>, u32> {
+    let items: Vec<SqlName> = [sp_field(mut p)?]
+    while sp_eat(mut p, ",") {
+        if items.len() >= 255u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        items.push(sp_field(mut p)?)
+    }
+    .Ok(move items)
+}
+
+priv fn sp_value(mut p: SqlParser, allow_field: bool) -> Result<SqlValue, u32> {
+    if sp_eat(mut p, "?") {
+        p.parameters += 1u64
+        return .Ok(.Parameter(p.parameters))
+    }
+    if sp_eat(mut p, "NULL") {
+        return .Ok(.Constant(.Null))
+    }
+    let negative = sp_eat(mut p, "-")
+    if p.cursor >= p.tokens.len() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let tok = p.tokens[p.cursor].clone()
+    if negative || is_ascii_digit(tok.byte(0u64)) {
+        p.cursor += 1u64
+        let .Some(num) = parse_i32_ascii(tok) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        let final_num = if negative {
+            if num == std.i32.MIN { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            0i32 - num
+        } else {
+            num
+        }
+        return .Ok(.Constant(.Int(final_num)))
+    }
+    if tok.byte(0u64) == '\'' {
+        p.cursor += 1u64
+        let text = tok[1u64..(tok.len() - 1u64)].clone()
+        return if text.is_empty() {
+            .Ok(.Constant(.Null))
+        } else {
+            .Ok(.Constant(.Str(move text)))
+        }
+    }
+    if allow_field {
+        let f = sp_field(mut p)?
+        return .Ok(.Field(move f))
+    }
+    .Err(ERROR_BAD_QUERY_SYNTAX)
+}
+
+priv fn sp_const_list(mut p: SqlParser) -> Result<Vec<SqlValue>, u32> {
+    let items: Vec<SqlValue> = [sp_value(mut p, false)?]
+    while sp_eat(mut p, ",") {
+        if items.len() >= 255u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        items.push(sp_value(mut p, false)?)
+    }
+    .Ok(move items)
+}
+
+priv fn sp_push_node(mut nodes: Vec<FilterNode>, move node: FilterNode) -> u64 {
+    let id = nodes.len()
+    nodes.push(move node)
+    id
+}
+
+priv fn sp_comparison(mut p: SqlParser, mut nodes: Vec<FilterNode>, depth: u64) -> Result<u64, u32> {
+    if depth > 32u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    if sp_eat(mut p, "(") {
+        let inner = sp_disjunction(mut p, mut nodes, depth + 1u64)?
+        sp_require(mut p, ")")?
+        return .Ok(inner)
+    }
+    p.comparisons += 1u64
+    if p.comparisons > 32u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    let left = sp_value(mut p, true)?
+    if sp_eat(mut p, "IS") {
+        let negate = sp_eat(mut p, "NOT")
+        sp_require(mut p, "NULL")?
+        return .Ok(sp_push_node(mut nodes, .IsNull { value: move left, negate }))
+    }
+    let op_tok = sp_next(mut p)?
+    let op: SqlOp = if op_tok == "=" {
+        .Eq
+    } else if op_tok == "<>" || op_tok == "!=" {
+        .Ne
+    } else if op_tok == ">" {
+        .Gt
+    } else if op_tok == "<" {
+        .Lt
+    } else if op_tok == ">=" {
+        .Ge
+    } else if op_tok == "<=" {
+        .Le
+    } else {
+        return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    let right = sp_value(mut p, true)?
+    .Ok(sp_push_node(mut nodes, .Compare { left: move left, op, right: move right }))
+}
+
+priv fn sp_conjunction(mut p: SqlParser, mut nodes: Vec<FilterNode>, depth: u64) -> Result<u64, u32> {
+    let val = sp_comparison(mut p, mut nodes, depth)?
+    while sp_eat(mut p, "AND") {
+        let rhs = sp_comparison(mut p, mut nodes, depth)?
+        val = sp_push_node(mut nodes, .And { left: val, right: rhs })
+    }
+    .Ok(val)
+}
+
+priv fn sp_disjunction(mut p: SqlParser, mut nodes: Vec<FilterNode>, depth: u64) -> Result<u64, u32> {
+    let val = sp_conjunction(mut p, mut nodes, depth)?
+    while sp_eat(mut p, "OR") {
+        let rhs = sp_conjunction(mut p, mut nodes, depth)?
+        val = sp_push_node(mut nodes, .Or { left: val, right: rhs })
+    }
+    .Ok(val)
+}
+
+priv fn sp_filter(mut p: SqlParser) -> Result<FilterTree, u32> {
+    if !sp_eat(mut p, "WHERE") {
+        return .Ok(FilterTree.empty())
+    }
+    let nodes: Vec<FilterNode> = []
+    let root = sp_disjunction(mut p, mut nodes, 0u64)?
+    .Ok(FilterTree { nodes: move nodes, root: .Some(root) })
+}
+
+priv fn sp_definition(mut p: SqlParser) -> Result<MsiColumn, u32> {
+    let name = sp_ident(mut p)?
+    let ty_tok = str_to_ascii_upper(sp_next(mut p)?)
+    let kind: u8 = 'i'
+    let width: u8 = 0u8
+    if ty_tok == "SHORT" || ty_tok == "INT" || ty_tok == "INTEGER" {
+        kind = 'i'; width = 2u8
+    } else if ty_tok == "LONG" {
+        kind = 'i'; width = 4u8
+    } else if ty_tok == "OBJECT" {
+        kind = 'v'; width = 0u8
+    } else if (ty_tok == "CHAR" || ty_tok == "CHARACTER") && sp_eat(mut p, "(") {
+        let wtok = sp_next(mut p)?
+        let .Some(w) = parse_u8_ascii(wtok) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        sp_require(mut p, ")")?
+        kind = 's'; width = w
+    } else if ty_tok == "CHAR" || ty_tok == "CHARACTER" || ty_tok == "LONGCHAR" {
+        kind = 's'; width = 0u8
+    } else {
+        return .Err(ERROR_BAD_QUERY_SYNTAX)
+    }
+    let required = sp_eat(mut p, "NOT")
+    if required {
+        sp_require(mut p, "NULL")?
+    }
+    if sp_eat(mut p, "TEMPORARY") {
+        if kind == 's' { kind = 'g' }
+        else if kind == 'i' { kind = 'j' }
+        else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    }
+    if sp_eat(mut p, "LOCALIZABLE") {
+        if kind != 's' { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        kind = 'l'
+    }
+    if !required {
+        kind = ascii_upper_byte(kind)
+    }
+    let tb = std.bytes.Bytes.new()
+    tb.push_byte(kind)
+    tb.push_u64(width.to_u64())
+    let .Ok(col_type) = (try tb.to_str()) else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    .Ok(MsiColumn { name: move name, col_type: move col_type, is_key: false })
+}
+
+priv fn sp_create(mut p: SqlParser) -> Result<SqlCommand, u32> {
+    sp_require(mut p, "TABLE")?
+    let name = sp_ident(mut p)?
+    sp_require(mut p, "(")?
+    let columns: Vec<MsiColumn> = []
+    loop {
+        let col = sp_definition(mut p)?
+        if columns.len() >= 255u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        for i in 0u64..columns.len() {
+            if ascii_eq_ignore_case(columns[i].name, col.name) {
+                return .Err(ERROR_BAD_QUERY_SYNTAX)
+            }
+        }
+        columns.push(move col)
+        if !sp_eat(mut p, ",") || sp_peek(p, "PRIMARY") { break }
+    }
+    sp_require(mut p, "PRIMARY")?
+    sp_require(mut p, "KEY")?
+    let parens = sp_eat(mut p, "(")
+    let names: Vec<str> = if !parens && sp_peek(p, ")") {
+        if columns.is_empty() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        [columns[columns.len() - 1u64].name.clone()]
+    } else {
+        sp_ident_list(mut p)?
+    }
+    if parens { sp_require(mut p, ")")? }
+    sp_require(mut p, ")")?
+    let hold = sp_eat(mut p, "HOLD")
+    let persistent = for i in 0u64..columns.len() {
+        if !is_temp_column(columns[i]) { break true }
+    } else { false }
+    let used: Vec<bool> = []
+    for _ in 0u64..columns.len() { used.push(false) }
+    let ordered: Vec<MsiColumn> = Vec.with_capacity(columns.len())
+    for ki in 0u64..names.len() {
+        let key_name = names[ki]
+        let found: Option<u64> = .None
+        for ci in 0u64..columns.len() {
+            if !used[ci] && ascii_eq_ignore_case(columns[ci].name, key_name) {
+                found = .Some(ci)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        used[idx] = true
+        let col = columns[idx].clone_col()
+        if !col.col_type.is_empty() && ascii_lower_byte(col.col_type.byte(0u64)) == 'v' {
+            return .Err(ERROR_BAD_QUERY_SYNTAX)
+        }
+        col.is_key = true
+        ordered.push(move col)
+    }
+    for ci in 0u64..columns.len() {
+        if !used[ci] {
+            ordered.push(columns[ci].clone_col())
+        }
+    }
+    if ordered.len() >= 2u64 {
+        for i in 0u64..(ordered.len() - 1u64) {
+            if is_temp_column(ordered[i]) && !is_temp_column(ordered[i + 1u64]) {
+                return .Err(ERROR_BAD_QUERY_SYNTAX)
+            }
+        }
+    }
+    .Ok(.Create {
+        table: MsiTable { name: move name, columns: move ordered, rows: [], persistent }
+        hold
+    })
+}
+
+priv fn sp_command(mut p: SqlParser) -> Result<SqlCommand, u32> {
+    let head = str_to_ascii_upper(sp_next(mut p)?)
+    if head == "CREATE" {
+        return sp_create(mut p)
+    }
+    if head == "DROP" {
+        sp_require(mut p, "TABLE")?
+        let name = sp_ident(mut p)?
+        return .Ok(.Drop(move name))
+    }
+    if head == "ALTER" {
+        sp_require(mut p, "TABLE")?
+        let name = sp_ident(mut p)?
+        let op: AlterOp = if sp_eat(mut p, "HOLD") {
+            .Hold
+        } else if sp_eat(mut p, "FREE") {
+            .Free
+        } else {
+            sp_require(mut p, "ADD")?
+            let col = sp_definition(mut p)?
+            let hold = sp_eat(mut p, "HOLD")
+            .Add { column: move col, hold }
+        }
+        return .Ok(.Alter { table: move name, op: move op })
+    }
+    if head == "INSERT" {
+        sp_require(mut p, "INTO")?
+        let table = sp_ident(mut p)?
+        let columns: Vec<str> = if sp_eat(mut p, "(") {
+            let names = sp_ident_list(mut p)?
+            sp_require(mut p, ")")?
+            move names
+        } else {
+            []
+        }
+        sp_require(mut p, "VALUES")?
+        sp_require(mut p, "(")?
+        let values = sp_const_list(mut p)?
+        sp_require(mut p, ")")?
+        if !columns.is_empty() && columns.len() != values.len() {
+            return .Err(ERROR_BAD_QUERY_SYNTAX)
+        }
+        let temporary = sp_eat(mut p, "TEMPORARY")
+        return .Ok(.Insert { table: move table, columns: move columns, values: move values, temporary })
+    }
+    if head == "SELECT" {
+        let distinct = sp_eat(mut p, "DISTINCT")
+        let columns: Vec<SqlName> = if sp_eat(mut p, "*") {
+            []
+        } else {
+            sp_field_list(mut p)?
+        }
+        sp_require(mut p, "FROM")?
+        let tables = sp_ident_list(mut p)?
+        if tables.len() > 8u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+        let filter = sp_filter(mut p)?
+        let order: Vec<SqlName> = if sp_eat(mut p, "ORDER") {
+            sp_require(mut p, "BY")?
+            sp_field_list(mut p)?
+        } else {
+            []
+        }
+        return .Ok(.Select { tables: move tables, columns: move columns, filter: move filter, order: move order, distinct })
+    }
+    if head == "UPDATE" {
+        let table = sp_ident(mut p)?
+        sp_require(mut p, "SET")?
+        let set: Vec<SetClause> = []
+        loop {
+            if set.len() >= 255u64 { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+            let cname = sp_ident(mut p)?
+            sp_require(mut p, "=")?
+            let val = sp_value(mut p, false)?
+            set.push(SetClause { column: move cname, value: move val })
+            if !sp_eat(mut p, ",") { break }
+        }
+        let filter = sp_filter(mut p)?
+        return .Ok(.Update { table: move table, set: move set, filter: move filter })
+    }
+    if head == "DELETE" {
+        sp_require(mut p, "FROM")?
+        let table = sp_ident(mut p)?
+        let filter = sp_filter(mut p)?
+        return .Ok(.Delete { table: move table, filter: move filter })
+    }
+    .Err(ERROR_BAD_QUERY_SYNTAX)
+}
+
+/// Parse one complete MSI SQL command.
+pub fn parse_sql(sql: str) -> Result<SqlQuery, u32> {
+    let tokens = tokenize_sql(sql)?
+    let p = SqlParser { tokens: move tokens, cursor: 0u64, parameters: 0u64, comparisons: 0u64 }
+    let command = sp_command(mut p)?
+    if p.cursor != p.tokens.len() { return .Err(ERROR_BAD_QUERY_SYNTAX) }
+    .Ok(SqlQuery { parameters: p.parameters, command: move command })
+}

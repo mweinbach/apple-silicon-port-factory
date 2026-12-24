@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Retail Windows x64 `msi.dll` guest-local descriptor, package-code lookup,
+// and COM instance-count providers (`MsiConfigureFeatureFromDescriptor{A,W}`,
+// `MsiReinstallFeatureFromDescriptor{A,W}`, `MsiQueryFeatureStateFromDescriptor{A,W}`,
+// `MsiGetProductCodeFromPackageCode{A,W}`, `QueryInstanceCount`).
+// Derived from crates/win32-rt/src/misc/msi/retail.rs.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_msi_c
+
+priv const GUID_STR_LEN: u64 = 38u64
+priv const GUID_BUF_CHARS: u64 = 39u64
+
+priv fn decompose_feature_descriptor(raw: u64, wide: bool) -> Result<(str, str), u32> needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let text = input_text_strict(raw, wide, MSI_MAX_STR)?
+    let all_units = str_to_utf16(text)
+    // Optional single leading '|' patch/alternate descriptor marker.
+    let offset: u64 = if all_units.len() > 0u64 && all_units[0u64] == 124u16 { 1u64 } else { 0u64 }
+    let .Some(product) = decode_guid_b85_at(all_units.view_of(), offset) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let tail_start = offset + DESC_GUID_CHARS
+    let tail_len = all_units.len() - tail_start
+    let split_opt: Option<u64> = .None
+    for i in 0u64..tail_len {
+        let c = all_units[tail_start + i]
+        if c == 60u16 || c == 62u16 {
+            if i <= DESC_MAX_FEATURE {
+                split_opt = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(split) = split_opt else { return .Err(ERROR_INVALID_PARAMETER) }
+    if all_units[tail_start + split] == 62u16 {
+        let comp_start = tail_start + split + 1u64
+        if decode_guid_b85_at(all_units.view_of(), comp_start).is_none() {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let feature: str = if split == 0u64 {
+        let feat = match MsiCHost.reg_sole_feature(product) {
+            .Ok(f) => move f
+            .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if feat.is_empty() || utf16_len(feat) > DESC_MAX_FEATURE {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        move feat
+    } else {
+        let slice_u: Vec<u16> = Vec.with_capacity(split)
+        for i in 0u64..split { slice_u.push(all_units[tail_start + i]) }
+        let .Some(f) = utf16_units_to_utf8_strict(slice_u.view_of()) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        move f
+    }
+    .Ok((move product, move feature))
+}
+
+priv fn find_product_by_package_code(target_pkg: str) -> Result<str, u32> needs { MsiCHost } {
+    let products = match MsiCHost.reg_enum_products_all() {
+        .Ok(p) => move p
+        .Err(_) => return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    for product in products {
+        let .Ok(pkg) = MsiCHost.reg_product_property(product, .None, .None, "PackageCode") else {
+            continue
+        }
+        // Skip multi-instance products whose InstanceType begins with '1'.
+        if MsiCHost.reg_product_property(product, .None, .None, "InstanceType") is .Ok(itype) {
+            if !itype.is_empty() && itype.byte(0u64) == '1' {
+                continue
+            }
+        }
+        if ascii_eq_ignore_case(pkg, target_pkg) {
+            return .Ok(product.clone())
+        }
+    }
+    .Err(ERROR_UNKNOWN_PRODUCT)
+}
+
+pub fn api_msi_configure_feature_from_descriptor_a(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, false) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    MsiCHost.msi_configure_feature_w(product, feature, state)
+}
+
+pub fn api_msi_configure_feature_from_descriptor_w(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, true) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    MsiCHost.msi_configure_feature_w(product, feature, state)
+}
+
+pub fn api_msi_reinstall_feature_from_descriptor_a(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, false) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    MsiCHost.msi_reinstall_feature_w(product, feature, mode)
+}
+
+pub fn api_msi_reinstall_feature_from_descriptor_w(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, true) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    MsiCHost.msi_reinstall_feature_w(product, feature, mode)
+}
+
+pub fn api_msi_query_feature_state_from_descriptor_a(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, false) {
+        .Ok(t) => move t
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    MsiCHost.msi_query_feature_state_w(product, feature)
+}
+
+pub fn api_msi_query_feature_state_from_descriptor_w(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    let (product, feature) = match decompose_feature_descriptor(desc, true) {
+        .Ok(t) => move t
+        .Err(_) => return INSTALLSTATE_INVALIDARG
+    }
+    MsiCHost.msi_query_feature_state_w(product, feature)
+}
+
+pub fn api_msi_get_product_code_from_package_code_a(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if pkg_ptr == 0u64 || prod_ptr == 0u64 || MsiCHost.guest_inaccessible(prod_ptr, GUID_BUF_CHARS, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(bytes) = read_terminated_bytes(pkg_ptr, GUID_BUF_CHARS) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if bytes.len() != GUID_STR_LEN { return ERROR_INVALID_PARAMETER }
+    let target = bytes_to_utf8_lossy(bytes.view_of())
+    match find_product_by_package_code(target) {
+        .Ok(product) => {
+            write_ansi_z(prod_ptr, GUID_BUF_CHARS, product)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn api_msi_get_product_code_from_package_code_w(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+    if pkg_ptr == 0u64 || prod_ptr == 0u64 || MsiCHost.guest_inaccessible(prod_ptr, GUID_BUF_CHARS * 2u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(units) = read_terminated_wide(pkg_ptr, GUID_BUF_CHARS) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if units.len() != GUID_STR_LEN { return ERROR_INVALID_PARAMETER }
+    let target = utf16_units_to_utf8_lossy(units.view_of())
+    match find_product_by_package_code(target) {
+        .Ok(product) => {
+            write_wide_z(prod_ptr, GUID_BUF_CHARS, product)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn api_query_instance_count() -> i32 needs { MsiCHost } {
+    if MsiCHost.msi_com_is_busy() { WIN32_TRUE } else { WIN32_FALSE }
+}
