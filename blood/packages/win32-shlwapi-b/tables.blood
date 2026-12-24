@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/shlwapi/shlwapi.spec and crates/win32-rt/src/misc/shlwapi.rs
+// (cross-checked with db/win32_apis.tsv).
+// Copyright 1997 Marcus Meissner, 1998 Juergen Schmied, 2001-2004 Jon Griffiths,
+// 2016 Sebastian Lackner, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact `shlwapi.dll` part-B export catalog (245 TSV `real`+`partial` entries:
+/// 45 named [20 with fixed ordinals, 25 unnumbered] and 200 ordinal-only `-noname`
+/// entries), ordinal lookup tables, VA decoding, and `DllRegistry` registration.
+///
+/// Ordinal-only slots (`45..245`) are registered solely by `.Ordinal(ord)` so
+/// internal names never leak through `GetProcAddress` name lookup, and
+/// `export_name_by_id` returns `.None` for them (use `export_label_by_id` for
+/// diagnostic labels such as `"#179"`).
+namespace win32_shlwapi_b
+
+/// Canonical sorted named `shlwapi.dll` exports owned by `win32_shlwapi_b` (`0..45`).
+pub const SHLWAPI_B_NAMED_NAMES: [str; 45] = [
+    "ColorHLSToRGB" // 0: unnumbered (display::ColorHLSToRGB)
+    "ColorRGBToHLS" // 1: unnumbered (display::ColorRGBToHLS)
+    "ConnectToConnectionPoint" // 2: #168 (wine_com::ConnectToConnectionPoint)
+    "DllGetVersion" // 3: unnumbered (system::DllGetVersion)
+    "GetMenuPosFromID" // 4: unnumbered (menu::GetMenuPosFromID)
+    "IStream_ReadPidl" // 5: #512 (wine_com::IStream_ReadPidl)
+    "IStream_WritePidl" // 6: #513 (wine_com::IStream_WritePidl)
+    "IUnknown_GetWindow" // 7: #172 (wine_com::IUnknown_GetWindow)
+    "MLFreeLibrary" // 8: #418 (system::MLFreeLibrary)
+    "MLLoadLibraryA" // 9: #377 (system::MLLoadLibraryA)
+    "MLLoadLibraryW" // 10: #378 (system::MLLoadLibraryW)
+    "PathCompactPathA" // 11: unnumbered (layout::PathCompactPathA)
+    "PathCompactPathW" // 12: unnumbered (layout::PathCompactPathW)
+    "PathSetDlgItemPathA" // 13: unnumbered (layout::PathSetDlgItemPathA)
+    "PathSetDlgItemPathW" // 14: unnumbered (layout::PathSetDlgItemPathW)
+    "QISearch" // 15: #219 (wine_com::QISearch)
+    "SHAllocShared" // 16: #7 (wine_com::SHAllocShared)
+    "SHAutoComplete" // 17: unnumbered (wine_complete::SHAutoComplete)
+    "SHCreateShellPalette" // 18: unnumbered (wine_palette::SHCreateShellPalette)
+    "SHCreateStreamWrapper" // 19: unnumbered (wine_com::SHCreateStreamWrapper)
+    "SHDeleteOrphanKeyA" // 20: unnumbered (system::SHDeleteOrphanKeyA)
+    "SHDeleteOrphanKeyW" // 21: unnumbered (system::SHDeleteOrphanKeyW)
+    "SHFreeShared" // 22: #10 (wine_com::SHFreeShared)
+    "SHGetInverseCMAP" // 23: unnumbered (wine_palette::SHGetInverseCMAP)
+    "SHIsChildOrSelf" // 24: #204 (ui::SHIsChildOrSelf)
+    "SHIsLowMemoryMachine" // 25: unnumbered (system::SHIsLowMemoryMachine)
+    "SHLockShared" // 26: #8 (wine_com::SHLockShared)
+    "SHMessageBoxCheckA" // 27: #185 (wine_msgbox::SHMessageBoxCheckA)
+    "SHMessageBoxCheckW" // 28: #191 (wine_msgbox::SHMessageBoxCheckW)
+    "SHRunIndirectRegClientCommand" // 29: #467 (client::SHRunIndirectRegClientCommand)
+    "SHSendMessageBroadcastA" // 30: #432 (ui::SHSendMessageBroadcastA)
+    "SHSendMessageBroadcastW" // 31: #433 (ui::SHSendMessageBroadcastW)
+    "SHSkipJunction" // 32: unnumbered (wine_com::SHSkipJunction)
+    "SHUnlockShared" // 33: #9 (wine_com::SHUnlockShared)
+    "ShellMessageBoxA" // 34: unnumbered (wine_msgbox::ShellMessageBoxA)
+    "ShellMessageBoxW" // 35: #388 (wine_msgbox::ShellMessageBoxW)
+    "StrFormatByteSize64A" // 36: unnumbered (display::StrFormatByteSize64A)
+    "StrFormatByteSizeA" // 37: unnumbered (display::StrFormatByteSizeA)
+    "StrFormatByteSizeEx" // 38: unnumbered (display::StrFormatByteSizeEx)
+    "StrFormatByteSizeW" // 39: unnumbered (display::StrFormatByteSizeW)
+    "StrFormatKBSizeA" // 40: unnumbered (display::StrFormatKBSizeA)
+    "StrFormatKBSizeW" // 41: unnumbered (display::StrFormatKBSizeW)
+    "StrFromTimeIntervalA" // 42: unnumbered (display::StrFromTimeIntervalA)
+    "StrFromTimeIntervalW" // 43: unnumbered (display::StrFromTimeIntervalW)
+    "WhichPlatform" // 44: #276 (system::WhichPlatform)
+]
+
+/// Fixed PE32+ ordinals for all 245 dense export slots (`0u16` = no fixed ordinal).
+/// Slots `0..45` correspond to `SHLWAPI_B_NAMED_NAMES`; slots `45..245` are
+/// ordinal-only `-noname` exports sorted ascending by ordinal (`#11..#550`).
+pub const SHLWAPI_B_ORDINALS: [u16; 245] = [
+    0u16 // 0: ColorHLSToRGB
+    0u16 // 1: ColorRGBToHLS
+    168u16 // 2: ConnectToConnectionPoint
+    0u16 // 3: DllGetVersion
+    0u16 // 4: GetMenuPosFromID
+    512u16 // 5: IStream_ReadPidl
+    513u16 // 6: IStream_WritePidl
+    172u16 // 7: IUnknown_GetWindow
+    418u16 // 8: MLFreeLibrary
+    377u16 // 9: MLLoadLibraryA
+    378u16 // 10: MLLoadLibraryW
+    0u16 // 11: PathCompactPathA
+    0u16 // 12: PathCompactPathW
+    0u16 // 13: PathSetDlgItemPathA
+    0u16 // 14: PathSetDlgItemPathW
+    219u16 // 15: QISearch
+    7u16 // 16: SHAllocShared
+    0u16 // 17: SHAutoComplete
+    0u16 // 18: SHCreateShellPalette
+    0u16 // 19: SHCreateStreamWrapper
+    0u16 // 20: SHDeleteOrphanKeyA
+    0u16 // 21: SHDeleteOrphanKeyW
+    10u16 // 22: SHFreeShared
+    0u16 // 23: SHGetInverseCMAP
+    204u16 // 24: SHIsChildOrSelf
+    0u16 // 25: SHIsLowMemoryMachine
+    8u16 // 26: SHLockShared
+    185u16 // 27: SHMessageBoxCheckA
+    191u16 // 28: SHMessageBoxCheckW
+    467u16 // 29: SHRunIndirectRegClientCommand
+    432u16 // 30: SHSendMessageBroadcastA
+    433u16 // 31: SHSendMessageBroadcastW
+    0u16 // 32: SHSkipJunction
+    9u16 // 33: SHUnlockShared
+    0u16 // 34: ShellMessageBoxA
+    388u16 // 35: ShellMessageBoxW
+    0u16 // 36: StrFormatByteSize64A
+    0u16 // 37: StrFormatByteSizeA
+    0u16 // 38: StrFormatByteSizeEx
+    0u16 // 39: StrFormatByteSizeW
+    0u16 // 40: StrFormatKBSizeA
+    0u16 // 41: StrFormatKBSizeW
+    0u16 // 42: StrFromTimeIntervalA
+    0u16 // 43: StrFromTimeIntervalW
+    276u16 // 44: WhichPlatform
+    11u16 // 45: #11 (wine_com::SHMapHandle)
+    13u16 // 46: #13 (wine_com::RegisterDefaultAcceptHeaders)
+    17u16 // 47: #17 (wine_blocks::SHWriteDataBlockList)
+    18u16 // 48: #18 (wine_blocks::SHReadDataBlockList)
+    19u16 // 49: #19 (wine_blocks::SHFreeDataBlockList)
+    20u16 // 50: #20 (wine_blocks::SHAddDataBlock)
+    21u16 // 51: #21 (wine_blocks::SHRemoveDataBlock)
+    22u16 // 52: #22 (wine_blocks::SHFindDataBlock)
+    163u16 // 53: #163 (wine_com::IUnknown_QueryStatus)
+    164u16 // 54: #164 (wine_com::IUnknown_Exec)
+    165u16 // 55: #165 (ui::SHSetWindowBits)
+    166u16 // 56: #166 (wine_com::SHIsEmptyStream)
+    167u16 // 57: #167 (ui::SHSetParentHwnd)
+    171u16 // 58: #171 (wine_com::SHIsSameObject)
+    173u16 // 59: #173 (wine_com::IUnknown_SetOwner)
+    175u16 // 60: #175 (wine_com::IUnknown_GetClassID)
+    177u16 // 61: #177 (ui::SHLoadMenuPopup)
+    178u16 // 62: #178 (ui::SHPropagateMessage)
+    179u16 // 63: #179 (menu::GetMenuPosFromID)
+    180u16 // 64: #180 (menu::SHRemoveAllSubMenus)
+    181u16 // 65: #181 (menu::SHEnableMenuItem)
+    182u16 // 66: #182 (menu::SHCheckMenuItem)
+    183u16 // 67: #183 (ui::SHRegisterClassA)
+    186u16 // 68: #186 (wine_com::SHSimulateDrop)
+    187u16 // 69: #187 (wine_com::SHLoadFromPropertyBag)
+    188u16 // 70: #188 (wine_com::IUnknown_TranslateAcceleratorOCS)
+    189u16 // 71: #189 (wine_com::IUnknown_OnFocusOCS)
+    190u16 // 72: #190 (wine_com::IUnknown_HandleIRestrict)
+    192u16 // 73: #192 (menu::SHGetMenuFromID)
+    193u16 // 74: #193 (ui::SHGetCurColorRes)
+    194u16 // 75: #194 (ui::SHWaitForSendMessageThread)
+    197u16 // 76: #197 (ui::SHFillRectClr)
+    198u16 // 77: #198 (ui::SHSearchMapInt)
+    200u16 // 78: #200 (wine_com::MayQSForward)
+    201u16 // 79: #201 (wine_com::MayExecForward)
+    202u16 // 80: #202 (wine_com::IsQSForward)
+    205u16 // 81: #205 (system::SHGetValueGoodBootA)
+    206u16 // 82: #206 (system::SHGetValueGoodBootW)
+    207u16 // 83: #207 (context::IContextMenu_Invoke)
+    208u16 // 84: #208 (wine_alloc::FDSA_Initialize)
+    209u16 // 85: #209 (wine_alloc::FDSA_Destroy)
+    210u16 // 86: #210 (wine_alloc::FDSA_InsertItem)
+    211u16 // 87: #211 (wine_alloc::FDSA_DeleteItem)
+    220u16 // 88: #220 (ui::SHSetDefaultDialogFont)
+    221u16 // 89: #221 (ui::SHRemoveDefaultDialogFont)
+    222u16 // 90: #222 (wine_alloc::SHGlobalCounterCreate)
+    223u16 // 91: #223 (wine_alloc::SHGlobalCounterGetValue)
+    224u16 // 92: #224 (wine_alloc::SHGlobalCounterIncrement)
+    237u16 // 93: #237 (ui::SHRegisterClassW)
+    238u16 // 94: #238 (ui::SHUnregisterClassesA)
+    239u16 // 95: #239 (ui::SHUnregisterClassesW)
+    240u16 // 96: #240 (ui::SHDefWindowProc)
+    241u16 // 97: #241 (stopwatch::StopWatchMode)
+    242u16 // 98: #242 (stopwatch::StopWatchFlush)
+    243u16 // 99: #243 (stopwatch::StopWatchA)
+    244u16 // 100: #244 (stopwatch::StopWatchW)
+    245u16 // 101: #245 (stopwatch::StopWatch_TimerHandler)
+    246u16 // 102: #246 (ord102::StopWatch_CheckMsg)
+    247u16 // 103: #247 (stopwatch::StopWatch_MarkFrameStart)
+    248u16 // 104: #248 (ord102::StopWatch_MarkSameFrameStart)
+    249u16 // 105: #249 (stopwatch::StopWatch_MarkJavaStop)
+    250u16 // 106: #250 (wine_alloc::GetPerfTime)
+    251u16 // 107: #251 (ord102::StopWatch_DispatchTime)
+    252u16 // 108: #252 (stopwatch::StopWatch_SetMsgLastLocation)
+    253u16 // 109: #253 (ord102::StopWatchExA)
+    254u16 // 110: #254 (ord102::StopWatchExW)
+    255u16 // 111: #255 (ord102::EventTraceHandler)
+    257u16 // 112: #257 (ui::SHCreateWorkerWindowA)
+    258u16 // 113: #258 (pool75::SHRegisterWaitForSingleObject)
+    259u16 // 114: #259 (pool75::SHUnregisterWait)
+    260u16 // 115: #260 (wine_alloc::SHQueueUserWorkItem)
+    261u16 // 116: #261 (wine_alloc::SHCreateTimerQueue)
+    262u16 // 117: #262 (wine_alloc::SHDeleteTimerQueue)
+    263u16 // 118: #263 (wine_alloc::SHSetTimerQueueTimer)
+    264u16 // 119: #264 (wine_alloc::SHChangeTimerQueueTimer)
+    265u16 // 120: #265 (wine_alloc::SHCancelTimerQueueTimer)
+    267u16 // 121: #267 (wine_com::SHWeakQueryInterface)
+    268u16 // 122: #268 (wine_com::SHWeakReleaseInterface)
+    273u16 // 123: #273 (pool75::SHTerminateThreadPool)
+    274u16 // 124: #274 (hot71::RegisterGlobalHotkeyW)
+    275u16 // 125: #275 (hot71::RegisterGlobalHotkeyA)
+    277u16 // 126: #277 (wine_msgbox::SHDialogBox)
+    278u16 // 127: #278 (ui::SHCreateWorkerWindowW)
+    279u16 // 128: #279 (wine_com::SHInvokeDefaultCommand)
+    281u16 // 129: #281 (wine_com::SHPackDispParamsV)
+    282u16 // 130: #282 (wine_com::SHPackDispParams)
+    283u16 // 131: #283 (wine_com::IConnectionPoint_InvokeWithCancel)
+    284u16 // 132: #284 (wine_com::IConnectionPoint_SimpleInvoke)
+    285u16 // 133: #285 (wine_com::IConnectionPoint_OnChanged)
+    286u16 // 134: #286 (wine_com::IUnknown_CPContainerInvokeParam)
+    287u16 // 135: #287 (wine_com::IUnknown_CPContainerOnChanged)
+    288u16 // 136: #288 (retail::IUnknown_CPContainerInvokeIndirect)
+    290u16 // 137: #290 (hot71::SHMirrorIcon)
+    291u16 // 138: #291 (wine_msgbox::SHMessageBoxCheckExA)
+    292u16 // 139: #292 (wine_msgbox::SHMessageBoxCheckExW)
+    294u16 // 140: #294 (system::SHGetIniStringW)
+    296u16 // 141: #296 (links75::CreateURLFileContentsW)
+    297u16 // 142: #297 (links75::CreateURLFileContentsA)
+    342u16 // 143: #342 (wine_alloc::SHInterlockedCompareExchange)
+    355u16 // 144: #355 (wine_com::IUnknown_EnableModeless)
+    356u16 // 145: #356 (wine_alloc::CreateAllAccessSecurityAttributes)
+    363u16 // 146: #363 (wine_com::SHInvokeCommand)
+    374u16 // 147: #374 (links75::SHCheckDiskForMediaA)
+    375u16 // 148: #375 (links75::SHCheckDiskForMediaW)
+    382u16 // 149: #382 (ui::ZoneComputePaneSize)
+    383u16 // 150: #383 (ord285::ZoneConfigureW)
+    384u16 // 151: #384 (wine_msgbox::SHRestrictedMessageBox)
+    385u16 // 152: #385 (hot71::SHLoadRawAccelerators)
+    386u16 // 153: #386 (hot71::SHQueryRawAccelerator)
+    387u16 // 154: #387 (hot71::SHQueryRawAcceleratorMsg)
+    395u16 // 155: #395 (shell_raw::MLWinHelpA)
+    396u16 // 156: #396 (ord102::MLHtmlHelpA)
+    397u16 // 157: #397 (shell_raw::MLWinHelpW)
+    398u16 // 158: #398 (ord102::MLHtmlHelpW)
+    404u16 // 159: #404 (wine_com::IShellFolder_EnumObjects)
+    407u16 // 160: #407 (retail::AssocMakeProgid)
+    409u16 // 161: #409 (retail::AssocMakeApplicationByKeyW)
+    410u16 // 162: #410 (retail::AssocMakeApplicationByKeyA)
+    411u16 // 163: #411 (links75::AssocMakeFileExtsToApplicationW)
+    412u16 // 164: #412 (links75::AssocMakeFileExtsToApplicationA)
+    414u16 // 165: #414 (ord102::SHHtmlHelpOnDemandW)
+    415u16 // 166: #415 (ord102::SHHtmlHelpOnDemandA)
+    416u16 // 167: #416 (ui::SHWinHelpOnDemandW)
+    417u16 // 168: #417 (ui::SHWinHelpOnDemandA)
+    419u16 // 169: #419 (ui::SHFlushSFCacheWrap)
+    421u16 // 170: #421 (links75::SHLoadPersistedDataObject)
+    422u16 // 171: #422 (wine_alloc::SHGlobalCounterCreateNamedA)
+    423u16 // 172: #423 (wine_alloc::SHGlobalCounterCreateNamedW)
+    424u16 // 173: #424 (wine_alloc::SHGlobalCounterDecrement)
+    429u16 // 174: #429 (system::MLIsMLHInstance)
+    430u16 // 175: #430 (system::MLSetMLHInstance)
+    431u16 // 176: #431 (system::MLClearMLHInstance)
+    438u16 // 177: #438 (legacy::SHLoadRegUIStringA)
+    447u16 // 178: #447 (legacy::FixSlashesAndColonA)
+    449u16 // 179: #449 (legacy::NextPathA)
+    450u16 // 180: #450 (legacy::NextPathW)
+    451u16 // 181: #451 (legacy::CharUpperNoDBCSA)
+    452u16 // 182: #452 (legacy::CharUpperNoDBCSW)
+    453u16 // 183: #453 (legacy::CharLowerNoDBCSA)
+    454u16 // 184: #454 (legacy::CharLowerNoDBCSW)
+    465u16 // 185: #465 (legacy::PathUnExpandEnvStringsForUserA)
+    466u16 // 186: #466 (legacy::PathUnExpandEnvStringsForUserW)
+    468u16 // 187: #468 (client::RunIndirectRegCommand)
+    469u16 // 188: #469 (client::RunRegCommand)
+    470u16 // 189: #470 (links75::IUnknown_ProfferServiceOld)
+    472u16 // 190: #472 (property::SHCreatePropertyBagOnProfileSection)
+    473u16 // 191: #473 (property::SHGetIniStringUTF7W)
+    474u16 // 192: #474 (property::SHSetIniStringUTF7W)
+    475u16 // 193: #475 (descriptor::GetShellSecurityDescriptor)
+    476u16 // 194: #476 (wine_com::SHGetObjectCompatFlags)
+    477u16 // 195: #477 (property::SHCreatePropertyBagOnMemory)
+    478u16 // 196: #478 (wine_com::IUnknown_TranslateAcceleratorIO)
+    479u16 // 197: #479 (wine_com::IUnknown_UIActivateIO)
+    481u16 // 198: #481 (wine_com::IUnknown_HasFocusIO)
+    482u16 // 199: #482 (ord102::SHMessageBoxHelpA)
+    483u16 // 200: #483 (ord102::SHMessageBoxHelpW)
+    484u16 // 201: #484 (wine_com::IUnknown_QueryServiceExec)
+    485u16 // 202: #485 (legacy::MapWin32ErrorToSTG)
+    488u16 // 203: #488 (ord102::SHConvertGraphicsFile)
+    493u16 // 204: #493 (property::SHPropertyBag_ReadType)
+    494u16 // 205: #494 (property::SHPropertyBag_ReadStr)
+    495u16 // 206: #495 (property::SHPropertyBag_WriteStr)
+    496u16 // 207: #496 (wine_com::SHPropertyBag_ReadLONG)
+    497u16 // 208: #497 (property::SHPropertyBag_WriteLONG)
+    498u16 // 209: #498 (property::SHPropertyBag_ReadBOOLOld)
+    499u16 // 210: #499 (property::SHPropertyBag_WriteBOOL)
+    505u16 // 211: #505 (property::SHPropertyBag_ReadGUID)
+    506u16 // 212: #506 (property::SHPropertyBag_WriteGUID)
+    507u16 // 213: #507 (property::SHPropertyBag_ReadDWORD)
+    508u16 // 214: #508 (property::SHPropertyBag_WriteDWORD)
+    509u16 // 215: #509 (wine_com::IUnknown_OnFocusChangeIS)
+    510u16 // 216: #510 (wine_com::SHLockSharedEx)
+    511u16 // 217: #511 (legacy::PathFileExistsDefExtAndAttributesW)
+    514u16 // 218: #514 (wine_com::IUnknown_ProfferService)
+    520u16 // 219: #520 (property::SHPropertyBag_ReadBSTR)
+    521u16 // 220: #521 (property::SHPropertyBag_ReadPOINTL)
+    522u16 // 221: #522 (property::SHPropertyBag_WritePOINTL)
+    523u16 // 222: #523 (property::SHPropertyBag_ReadRECTL)
+    524u16 // 223: #524 (property::SHPropertyBag_WriteRECTL)
+    525u16 // 224: #525 (property::SHPropertyBag_ReadPOINTS)
+    526u16 // 225: #526 (property::SHPropertyBag_WritePOINTS)
+    527u16 // 226: #527 (property::SHPropertyBag_ReadSHORT)
+    528u16 // 227: #528 (property::SHPropertyBag_WriteSHORT)
+    529u16 // 228: #529 (wine_com::SHPropertyBag_ReadLONG)
+    530u16 // 229: #530 (property::SHPropertyBag_WriteLONG)
+    531u16 // 230: #531 (property::SHPropertyBag_ReadStream)
+    532u16 // 231: #532 (property::SHPropertyBag_WriteStream)
+    533u16 // 232: #533 (property::SHGetPerScreenResName)
+    534u16 // 233: #534 (property::SHPropertyBag_ReadBOOL)
+    535u16 // 234: #535 (property::SHPropertyBag_Delete)
+    536u16 // 235: #536 (property::IUnknown_QueryServicePropertyBag)
+    537u16 // 236: #537 (legacy::SHBoolSystemParametersInfo)
+    538u16 // 237: #538 (wine_com::IUnknown_QueryServiceForWebBrowserApp)
+    539u16 // 238: #539 (property::IUnknown_ShowBrowserBar)
+    540u16 // 239: #540 (context::SHInvokeCommandOnContextMenu)
+    541u16 // 240: #541 (context::SHInvokeCommandsOnContextMenu)
+    545u16 // 241: #545 (context::SHForwardContextMenuMsg)
+    546u16 // 242: #546 (retail::IUnknown_DoContextMenuPopup)
+    548u16 // 243: #548 (wine_palette::SHAreIconsEqual)
+    550u16 // 244: #550 (links75::GetTemplateInfoFromHandle)
+]
+
+/// Return `true` iff dense slot `id` (`0..245`) is an ordinal-only (`-noname`) export.
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Return the public export symbol name for dense slot `id` (`0..45`), or `.None`
+/// for ordinal-only (`45..245`) and out-of-range slots.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(SHLWAPI_B_NAMED_NAMES[idx])
+}
+
+/// Return a human-readable diagnostic label (`"Name"` or `"#N"`) for slot `id`.
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < NAMED_EXPORT_COUNT {
+        return .Some(SHLWAPI_B_NAMED_NAMES[idx].clone())
+    }
+    let ord = SHLWAPI_B_ORDINALS[idx]
+    let s: str = "#"
+    std.text.push_u64(mut s, ord.to_u64())
+    .Some(move s)
+}
+
+/// Return the exact fixed PE32+ ordinal for dense slot `id`, when bound.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = SHLWAPI_B_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Look up the dense slot `id` (`0..45`) for an exact case-sensitive public name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = NAMED_EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = SHLWAPI_B_NAMED_NAMES[mid]
+        if cur == name {
+            return .Some(mid.to_u32())
+        }
+        if cur < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Look up the dense slot `id` (`0..245`) for an exact fixed PE32+ ordinal.
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    if ord == 0u16 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if SHLWAPI_B_ORDINALS[i] == ord {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..245`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Decode a public export VA relative to `(base, stride)` back into its dense ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode an internal COM vtable / callback thunk VA relative to `(base, stride)`.
+pub fn vtable_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= VTABLE_BASE_INDEX && idx < (VTABLE_BASE_INDEX + VTABLE_COUNT) {
+        return .Some((idx - VTABLE_BASE_INDEX).to_u32())
+    }
+    .None
+}
+
+/// True iff `va` belongs to `win32_shlwapi_b`'s default export or vtable/callback band.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || vtable_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all 245 `shlwapi.dll` part-B exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 245 `shlwapi.dll` part-B exports at `(base, stride)`, validating bounds.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(max_off) = checked_mul64((VTABLE_BASE_INDEX + VTABLE_COUNT) - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, max_off).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + (i * stride)
+        let ord = SHLWAPI_B_ORDINALS[i]
+        if i < NAMED_EXPORT_COUNT {
+            let name = SHLWAPI_B_NAMED_NAMES[i]
+            reg.register_export(SHLWAPI_DLL, .Name(name.clone()), .FnPtr(va))
+            if ord != 0u16 {
+                reg.register_export(SHLWAPI_DLL, .Ordinal(ord), .FnPtr(va))
+            }
+        } else {
+            reg.register_export(SHLWAPI_DLL, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+}

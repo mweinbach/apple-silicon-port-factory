@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{hot71,pool75,wine_complete}.rs and
+// Wine 12.0-rc2 dlls/shell32/autocomplete.c (Copyright 2004 Maxime Bellenge,
+// 2018 Gabriel Ivancescu).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Global hotkey & raw accelerator exports (`#274, #275, #290, #385, #386, #387`),
+/// threadpool wait registration (`#258, #259, #273`), and filesystem AutoAppend
+/// (`SHAutoComplete`).
+namespace win32_shlwapi_b
+
+// ---------------------------------------------------------------------------
+// hot71 (#274, #275, #290, #385, #386, #387)
+// ---------------------------------------------------------------------------
+
+priv const WMTRAY_REGISTERHOTKEY: u32 = 0x04E9u32
+priv const WMTRAY_UNREGISTERHOTKEY: u32 = 0x04EAu32
+priv const MAX_ATOM_WIDE: u64 = 256u64
+priv const MAX_ATOM_ANSI: u64 = 766u64
+priv const MAX_RES_NAME_ANSI: u64 = 4096u64
+priv const RAW_ACCEL_HEADER: u64 = 4u64
+priv const ACCEL_STRIDE: u64 = 6u64
+priv const FVIRTKEY: u8 = 0x01u8
+priv const FSHIFT: u8 = 0x04u8
+priv const FCONTROL: u8 = 0x08u8
+priv const FALT: u8 = 0x10u8
+priv const WM_KEYDOWN_MSG: u32 = 0x0100u32
+priv const WM_KEYUP_MSG: u32 = 0x0101u32
+priv const MSG_SIZE: u64 = 48u64
+
+priv fn do_register_global_hotkey(
+    mut state: ShlwapiBState,
+    old_hk: u16,
+    new_hk: u16,
+    path_a: u64,
+    path_w: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let cls_va = alloc_scratch_a_str(mut state, "Shell_TrayWnd")
+    if cls_va == 0u64 { return WIN_FALSE }
+    let tray = ShlwapiBHost.call_user(.FindWindowA, cls_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    free_scratch(mut state, cls_va)
+    if tray == 0u64 { return WIN_FALSE }
+    let snap_a: u64 = 0u64
+    let snap_w: u64 = 0u64
+    if new_hk != 0u16 {
+        if path_a > 0xFFFFu64 {
+            let .Some(bytes) = checked_ansi_bytes(path_a, MAX_ATOM_ANSI) else {
+                set_last_error(ERR_NOACCESS)
+                return WIN_FALSE
+            }
+            snap_a = alloc_scratch_a(mut state, bytes.view_of())
+        } else if path_w > 0xFFFFu64 {
+            let .Some(units) = checked_wide_units(path_w, MAX_ATOM_WIDE) else {
+                set_last_error(ERR_NOACCESS)
+                return WIN_FALSE
+            }
+            snap_w = alloc_scratch_w(mut state, units.view_of())
+        }
+    }
+    if old_hk != 0u16 {
+        let _ = ShlwapiBHost.call_user(.SendMessageW, tray, WMTRAY_UNREGISTERHOTKEY.to_u64(), old_hk.to_u64(), 0u64, 0u64, 0u64)
+    }
+    if new_hk != 0u16 {
+        let atom = if path_a != 0u64 {
+            let p = if snap_a != 0u64 { snap_a } else { path_a }
+            to_u32(ShlwapiBHost.call_kernel(.GlobalAddAtomA, p, 0u64, 0u64, 0u64, 0u64, 0u64))
+        } else {
+            let p = if snap_w != 0u64 { snap_w } else { path_w }
+            to_u32(ShlwapiBHost.call_kernel(.GlobalAddAtomW, p, 0u64, 0u64, 0u64, 0u64, 0u64))
+        }
+        if atom != 0u32 {
+            let _ = ShlwapiBHost.call_user(.SendMessageW, tray, WMTRAY_REGISTERHOTKEY.to_u64(), new_hk.to_u64(), atom.to_u64(), 0u64, 0u64)
+            let _ = ShlwapiBHost.call_kernel(.GlobalDeleteAtom, atom.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    free_scratch(mut state, snap_a)
+    free_scratch(mut state, snap_w)
+    WIN_TRUE
+}
+
+priv fn fn_sh_mirror_icon(p1: u64, p2: u64) -> i32 needs { ShlwapiBHost } {
+    to_i32(ShlwapiBHost.call_comctl(.MirrorIcon, p1, p2, 0u64, 0u64))
+}
+
+priv fn fn_sh_load_raw_accelerators(mut state: ShlwapiBState, hinst: u64, table_name: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if table_name > 0xFFFFu64 {
+        if checked_ansi_bytes(table_name, MAX_RES_NAME_ANSI).is_none() {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+    }
+    let haccel = ShlwapiBHost.call_user(.LoadAcceleratorsA, hinst, table_name, 0u64, 0u64, 0u64, 0u64)
+    if haccel == 0u64 { return 0u64 }
+    let raw: u64 = 0u64
+    let count = to_i32(ShlwapiBHost.call_user(.CopyAcceleratorTableA, haccel, 0u64, 0u64, 0u64, 0u64, 0u64))
+    if count >= 1i32 && count <= 65535i32 {
+        let cnt = count.to_u64()
+        let total = RAW_ACCEL_HEADER + (cnt * ACCEL_STRIDE)
+        let ptr = alloc_domain(mut state, .Local, LPTR, total, true)
+        if ptr != 0u64 {
+            let _ = wr_u32(ptr, count.cast_unsigned())
+            let copied = to_i32(ShlwapiBHost.call_user(.CopyAcceleratorTableA, haccel, ptr + RAW_ACCEL_HEADER, cnt, 0u64, 0u64, 0u64))
+            if copied == count {
+                raw = ptr
+            } else {
+                let _ = free_domain(mut state, .Local, ptr)
+            }
+        }
+    }
+    let _ = ShlwapiBHost.call_user(.DestroyAcceleratorTable, haccel, 0u64, 0u64, 0u64, 0u64, 0u64)
+    raw
+}
+
+priv fn fn_sh_query_raw_accelerator(
+    table_va: u64,
+    virt_mask: u8,
+    virt_match: u8,
+    w_key: u64,
+    pu_cmd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if pu_cmd != 0u64 {
+        if !valid_buffer(pu_cmd, 4u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return WIN_FALSE
+        }
+        let _ = wr_u32(pu_cmd, 0u32)
+    }
+    if table_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if !valid_buffer(table_va, RAW_ACCEL_HEADER, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let count = (rd_u32(table_va) ?? 0u32).cast_signed()
+    if count < 1i32 || count > 65535i32 { return WIN_FALSE }
+    let cnt = count.to_u64()
+    let .Some(total) = checked_add64(RAW_ACCEL_HEADER, cnt * ACCEL_STRIDE) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if !valid_buffer(table_va, total, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    for i in 0u64..cnt {
+        let entry = table_va + RAW_ACCEL_HEADER + (i * ACCEL_STRIDE)
+        let fv = rd_u8(entry) ?? 0u8
+        if (fv & virt_mask) == virt_match {
+            let key = (rd_u16(entry + 2u64) ?? 0u16).to_u64()
+            if key == w_key {
+                if pu_cmd != 0u64 {
+                    let cmd = (rd_u16(entry + 4u64) ?? 0u16).to_u32()
+                    let _ = wr_u32(pu_cmd, cmd)
+                }
+                return WIN_TRUE
+            }
+        }
+    }
+    WIN_FALSE
+}
+
+priv fn fn_sh_query_raw_accelerator_msg(table_va: u64, pmsg_va: u64, pu_cmd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if pmsg_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if !valid_buffer(pmsg_va, MSG_SIZE, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let message = rd_u32(pmsg_va + 8u64) ?? 0u32
+    let wparam = rd_u64(pmsg_va + 16u64) ?? 0u64
+    if message != WM_KEYDOWN_MSG && message != WM_KEYUP_MSG {
+        return WIN_FALSE
+    }
+    let fv: u8 = FVIRTKEY
+    let ctrl = ShlwapiBHost.call_user(.GetKeyState, 0x11u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0x8000u64
+    let shift = ShlwapiBHost.call_user(.GetKeyState, 0x10u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0x8000u64
+    let menu = ShlwapiBHost.call_user(.GetKeyState, 0x12u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0x8000u64
+    if ctrl != 0u64 {
+        fv = fv | FCONTROL
+    } else if shift != 0u64 {
+        fv = fv | FSHIFT
+    } else if menu != 0u64 {
+        fv = fv | FALT
+    }
+    fn_sh_query_raw_accelerator(table_va, fv, fv, wparam, pu_cmd)
+}
+
+// ---------------------------------------------------------------------------
+// pool75 (#258, #259, #273)
+// ---------------------------------------------------------------------------
+
+priv const TPS_KEEPALIVE: u32 = 0x0000_0100u32
+
+priv fn fn_sh_register_wait_for_single_object(
+    mut state: ShlwapiBState,
+    object: u64,
+    callback: u64,
+    context: u64,
+    milliseconds: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if state.wait_terminating {
+        set_last_error(ERR_SHUTDOWN_IN_PROGRESS)
+        return 0u64
+    }
+    if (flags & (TPS_KEEPALIVE ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if callback == 0u64 || !ShlwapiBHost.is_valid_callback(callback) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if object == 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    let keep_alive = (flags & TPS_KEEPALIVE) != 0u32
+    let host_id = match ShlwapiBHost.register_wait(object, callback, context, milliseconds, keep_alive) {
+        .Ok { host_id: hid } => hid
+        .Err { win32_code } => {
+            set_last_error(win32_code)
+            return 0u64
+        }
+    }
+    let seq = state.next_wait_seq
+    state.next_wait_seq += 1u64
+    let handle = WAIT_HANDLE_BASE | (seq & 0x0000_0000_FFFF_FFFFu64)
+    state.waits.insert(handle, WaitEntry { host_id, callback, context, milliseconds, keep_alive })
+    handle
+}
+
+priv fn fn_sh_unregister_wait(mut state: ShlwapiBState, wait_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if wait_handle == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if state.wait_terminating {
+        set_last_error(ERR_SHUTDOWN_IN_PROGRESS)
+        return WIN_FALSE
+    }
+    let .Some(entry) = state.waits.remove(wait_handle) else {
+        set_last_error(ERR_OBJECT_NOT_FOUND)
+        return WIN_FALSE
+    }
+    let _ = ShlwapiBHost.unregister_wait(entry.host_id)
+    WIN_TRUE
+}
+
+priv fn fn_sh_terminate_thread_pool(mut state: ShlwapiBState) -> i32 needs { ShlwapiBHost } {
+    if state.wait_terminating { return WIN_TRUE }
+    state.wait_terminating = true
+    let keys: Vec<u64> = []
+    for k in state.waits.keys_view() { keys.push(k) }
+    for k in keys {
+        if state.waits.remove(k) is .Some(entry) {
+            let _ = ShlwapiBHost.unregister_wait(entry.host_id)
+        }
+    }
+    state.wait_terminating = false
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// wine_complete (SHAutoComplete + pure AutoAppend suffix helper)
+// ---------------------------------------------------------------------------
+
+priv const SHACF_FILESYSTEM: u32 = 0x1u32
+priv const SHACF_URLALL: u32 = 0x6u32
+priv const SHACF_USETAB: u32 = 0x8u32
+priv const SHACF_FILESYS_ONLY: u32 = 0x10u32
+priv const SHACF_FILESYS_DIRS: u32 = 0x20u32
+priv const SHACF_VIRTUAL_NAMESPACE: u32 = 0x40u32
+priv const SHACF_AUTOSUGGEST_FORCE_ON: u32 = 0x1000_0000u32
+priv const SHACF_AUTOSUGGEST_FORCE_OFF: u32 = 0x2000_0000u32
+priv const SHACF_AUTOAPPEND_FORCE_ON: u32 = 0x4000_0000u32
+priv const SHACF_AUTOAPPEND_FORCE_OFF: u32 = 0x8000_0000u32
+
+priv fn autocomplete_mode(flags: u32) -> (i32, bool) {
+    let source = SHACF_FILESYSTEM | SHACF_URLALL | SHACF_FILESYS_ONLY | SHACF_FILESYS_DIRS
+    let suggest = SHACF_AUTOSUGGEST_FORCE_OFF | SHACF_AUTOSUGGEST_FORCE_ON
+    let append = SHACF_AUTOAPPEND_FORCE_OFF | SHACF_AUTOAPPEND_FORCE_ON
+    let known = source | SHACF_USETAB | SHACF_VIRTUAL_NAMESPACE | suggest | append
+    if (flags & (known ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags & append) == append
+        || (flags & suggest) == suggest
+        || ((flags & source) == 0u32 && (flags & (append | suggest | SHACF_USETAB)) != 0u32)
+    {
+        return (E_INVALIDARG, false)
+    }
+    if (flags & (SHACF_FILESYS_ONLY | SHACF_FILESYS_DIRS)) == 0u32
+        || (flags & (SHACF_FILESYSTEM | SHACF_URLALL | SHACF_USETAB | SHACF_VIRTUAL_NAMESPACE)) != 0u32
+        || (flags & SHACF_AUTOSUGGEST_FORCE_OFF) == 0u32
+        || (flags & append) == 0u32
+    {
+        return (E_NOTIMPL, false)
+    }
+    (S_OK, (flags & SHACF_AUTOAPPEND_FORCE_ON) != 0u32)
+}
+
+priv fn ac_is_local_drive(s: str) -> bool {
+    if s.len() < 3u64 { return false }
+    let d = s.byte(0u64)
+    let is_alpha = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+    is_alpha && d != 'Z' && d != 'z' && s.byte(1u64) == ':' && s.byte(2u64) == '\\'
+}
+
+priv fn ac_is_valid_component(name: str) -> bool {
+    if name.is_empty() || name.byte(0u64) == '.' { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '<' || b == '>' || b == ':' || b == '"'
+            || b == '/' || b == '\\' || b == '|' || b == '?' || b == '*' || b == '%'
+        {
+            return false
+        }
+    }
+    let dot = name.len()
+    for i in 0u64..name.len() {
+        if name.byte(i) == '.' { dot = i; break }
+    }
+    let end = dot
+    while end > 0u64 && name.byte(end - 1u64) == ' ' { end -= 1u64 }
+    let stem = str_to_ascii_upper(name[0u64..end].clone())
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" { return false }
+    if stem.len() == 4u64 {
+        let last = stem.byte(3u64)
+        if last >= '1' && last <= '9' {
+            let pfx = stem[0u64..3u64]
+            if pfx == "COM" || pfx == "LPT" { return false }
+        }
+    }
+    true
+}
+
+priv fn ac_units_lt(a: [u16], b: [u16]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+priv fn ac_compute_suffix(input: [u16], dirs_only: bool) -> Option<Vec<u16>> needs { ShlwapiBHost } {
+    if input.len() == 0u64 || input.len() >= 32767u64 { return .None }
+    let .Some(raw_s) = units_to_str_strict(input) else { return .None }
+    let text = raw_s.replace("/", "\\")
+    if text.is_empty() || text.byte(0u64) == '\\' || text.byte(text.len() - 1u64) == '\\' {
+        return .None
+    }
+    let full = if ac_is_local_drive(text) {
+        move text
+    } else {
+        let .Some(cwd) = ShlwapiBHost.get_cwd() else { return .None }
+        if !ac_is_local_drive(cwd) || text.contains(":") { return .None }
+        let cend = cwd.len()
+        while cend > 0u64 && cwd.byte(cend - 1u64) == '\\' { cend -= 1u64 }
+        let trimmed = cwd[0u64..cend].clone()
+        "${trimmed}\\${text}"
+    }
+    let tail = full[3u64..full.len()].clone()
+    let parts = tail.split("\\")
+    for p in parts.view_of() {
+        if p != "." && !ac_is_valid_component(p) { return .None }
+    }
+    let last_sep: u64 = 0u64
+    for i in 0u64..full.len() {
+        if full.byte(i) == '\\' { last_sep = i }
+    }
+    let partial = full[(last_sep + 1u64)..full.len()].clone()
+    if partial == "." { return .None }
+    let dir_prefix = full[0u64..last_sep].clone()
+    let .Ok(dir_str) = try win32_rt_base.normalize_win_path("${dir_prefix}\\", "C:\\") else { return .None }
+    let pfx_raw = str_to_units(partial)
+    let pfx_low: Vec<u16> = []
+    for u in pfx_raw.view_of() { pfx_low.push(wlower(u)) }
+    let children = ShlwapiBHost.list_visible_children(dir_str)
+    let best_key: Option<Vec<u16>> = .None
+    let best_units: Option<Vec<u16>> = .None
+    for entry in children {
+        if dirs_only && !entry.1 { continue }
+        let u = str_to_units(entry.0)
+        if u.len() < pfx_low.len() { continue }
+        let k: Vec<u16> = []
+        let ok = for i in 0u64..u.len() {
+            let lu = wlower(u[i])
+            if i < pfx_low.len() && lu != pfx_low[i] { break false }
+            k.push(lu)
+        } else { true }
+        if !ok { continue }
+        let take = match best_key {
+            .None => true
+            .Some(bk) => {
+                if ac_units_lt(k.view_of(), bk.view_of()) {
+                    true
+                } else if units_eq(k.view_of(), bk.view_of()) {
+                    match best_units {
+                        .Some(bu) => ac_units_lt(u.view_of(), bu.view_of())
+                        .None => true
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        if take {
+            best_key = .Some(move k)
+            best_units = .Some(move u)
+        }
+    }
+    let .Some(chosen) = best_units else { return .None }
+    if chosen.len() <= pfx_low.len() { return .None }
+    let extra: Vec<u16> = []
+    for i in pfx_low.len()..chosen.len() { extra.push(chosen[i]) }
+    .Some(move extra)
+}
+
+priv fn fn_sh_auto_complete(state: ShlwapiBState, edit: u64, flags: u32) -> i32 needs { ShlwapiBHost } {
+    if ShlwapiBHost.call_user(.IsEditableControl, edit, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return E_INVALIDARG
+    }
+    if ShlwapiBHost.call_ole(.CoIsInitialized, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return CO_E_NOTINITIALIZED
+    }
+    let (hr, enable) = autocomplete_mode(flags)
+    if hr < 0i32 { return hr }
+    let cb_va = if enable { vtable_token(state, VT_AUTOCOMPLETE_COMMIT) } else { 0u64 }
+    if !ShlwapiBHost.set_edit_autocomplete(edit, cb_va, enable, flags) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn vt_autocomplete_commit(mut state: ShlwapiBState, edit: u64, flags: u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ShlwapiBHost.call_user(.IsEditableControl, edit, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 { return }
+    if ShlwapiBHost.call_ole(.CoIsInitialized, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 { return }
+    let .Some(text) = ShlwapiBHost.edit_get_text(edit) else { return }
+    let start = text.len()
+    if start == 0u64 || start >= 32767u64 { return }
+    let sel = to_u32(ShlwapiBHost.call_user(.EditGetSel, edit, 0u64, 0u64, 0u64, 0u64, 0u64))
+    if sel != (start.to_u32() * 0x0001_0001u32) { return }
+    let .Some(extra) = ac_compute_suffix(text.view_of(), (flags & SHACF_FILESYS_DIRS) != 0u32) else { return }
+    let end = start + extra.len()
+    if end >= 32767u64 { return }
+    let limit = ShlwapiBHost.call_user(.EditGetLimit, edit, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if limit < end { return }
+    let case_mode = to_u32(ShlwapiBHost.call_user(.EditCaseStyle, edit, 0u64, 0u64, 0u64, 0u64, 0u64))
+    let adj: Vec<u16> = []
+    for u in extra.view_of() {
+        if case_mode == 1u32 {
+            adj.push(wupper(u))
+        } else if case_mode == 2u32 {
+            adj.push(wlower(u))
+        } else {
+            adj.push(u)
+        }
+    }
+    if !ShlwapiBHost.edit_accepts_insert(edit, adj.view_of()) { return }
+    let full = clone_units(text.view_of())
+    for u in adj.view_of() { full.push(u) }
+    let va = alloc_scratch_w(mut state, full.view_of())
+    if va == 0u64 { return }
+    let ok = ShlwapiBHost.call_user(.EditSendSetTextW, edit, va, 0u64, 0u64, 0u64, 0u64) != 0u64
+    free_scratch(mut state, va)
+    if ok {
+        let _ = ShlwapiBHost.call_user(.EditSendSetSel, edit, start, end, 0u64, 0u64, 0u64)
+    }
+}

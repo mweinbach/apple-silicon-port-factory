@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/ (Wine 12.0-rc2 dlls/shlwapi/).
+// Copyright 1997 Marcus Meissner, 1998-2002 Juergen Schmied, 2001-2004 Jon Griffiths,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`ShlwapiBHost`) routing COM/heap/user32/
+/// gdi32/FS/registry/threadpool/GDI+/callback operations out of the pure-Blood
+/// `win32_shlwapi_b` package. The default `.Unavailable` layer fails closed
+/// without faking success.
+namespace win32_shlwapi_b
+
+/// Heap allocator domain selector.
+@derive(Copy, Eq, Show)
+pub enum AllocKind {
+    Process
+    Local
+    Global
+}
+
+/// Result of registering a single-object threadpool wait on the host.
+@derive(Copy, Eq, Show)
+pub enum WaitRegResult {
+    Ok { pub host_id: u64 }
+    Err { pub win32_code: u32 }
+}
+
+/// One snapshotted registry value returned by `ShlwapiBHost.reg_values_snapshot`.
+@derive(Eq, Show)
+pub struct RegSnapshotEntry {
+    pub name: str
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Result of snapshotting all values under an open registry key.
+@derive(Eq, Show)
+pub enum RegSnapshotResult {
+    Ok { pub entries: Vec<RegSnapshotEntry> }
+    Err { pub win32_code: u32 }
+}
+
+/// Result of beginning an atomic same-directory staged save (`SHConvertGraphicsFile`).
+@derive(Eq, Show)
+pub enum StageResult {
+    Ok { pub token: u64, pub stage_path: str }
+    Err { pub hresult: i32 }
+}
+
+/// `user32.dll` host operation selectors (all arguments match Win64 ABI).
+@derive(Copy, Eq, Show)
+pub enum UserOp {
+    IsWindow
+    IsChild
+    IsWindowUnicode
+    IsWindowEnabled
+    EnableWindow
+    GetParent
+    SetParent
+    GetWindowLongW
+    SetWindowLongW
+    SetWindowLongPtrA
+    SetWindowLongPtrW
+    GetClassNameA
+    GetClassLongPtrA
+    GetClassInfoA
+    GetClassInfoW
+    RegisterClassA
+    RegisterClassW
+    UnregisterClassA
+    UnregisterClassW
+    FindWindowA
+    GetDC
+    ReleaseDC
+    GetDpiForWindow
+    GetClientRect
+    GetDlgItem
+    IsDlgButtonChecked
+    EndDialog
+    GetWindowTextLenW
+    GetWindowTextA
+    GetWindowTextW
+    SetWindowTextW
+    GetPropA
+    SetPropA
+    RemovePropA
+    SendMessageA
+    SendMessageW
+    PostMessageA
+    PostMessageW
+    DefWindowProcA
+    DefWindowProcW
+    SetTimer
+    KillTimer
+    SetFocus
+    GetKeyState
+    LoadCursorW
+    SetCursor
+    LoadIconW
+    LoadStringW
+    LoadMenuW
+    CreatePopupMenu
+    DestroyMenu
+    GetMenuItemCount
+    GetMenuItemInfoW
+    GetSubMenu
+    GetMenuDefaultItem
+    RemoveMenu
+    EnableMenuItem
+    CheckMenuItem
+    LoadAcceleratorsA
+    CopyAcceleratorTableA
+    DestroyAcceleratorTable
+    RegisterClipboardFormatW
+    SystemParametersInfoW
+    MsgWaitForMultipleObjectsEx
+    PeekMessageW
+    WinHelpA
+    WinHelpW
+    MessageBoxA
+    MessageBoxW
+    MessageBoxExW
+    DialogBoxParamA
+    DialogBoxParamW
+    DialogBoxIndirectParamA
+    DialogBoxIndirectParamW
+    GetSystemMetrics
+    CharNextA
+    CanInvokeGuestHooks
+    HasModalDriver
+    IsInteractiveGui
+    IsNativeControl
+    MarkMsgbox
+    WindowThreadId
+    SameIconData
+    DefaultWndProcA
+    DefaultWndProcW
+    IsEditableControl
+    EditGetSel
+    EditGetLimit
+    EditCaseStyle
+    EditSetSel
+    EditSendSetTextW
+    EditSendSetSel
+    EditGetPasswordChar
+    GetWindowStyle
+}
+
+/// `gdi32.dll` host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum GdiOp {
+    GetObjectType
+    GetObjectW
+    GetDeviceCaps
+    GetStockObject
+    GetPaletteEntries
+    CreatePalette
+    CreateHalftonePalette
+    GetNearestPaletteIndex
+    CreateFontIndirectW
+    SelectObject
+    DeleteObject
+    SetBkColor
+    ExtTextOutOpaqueA
+    GetTextExtentPointW
+}
+
+/// `comctl32.dll` host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum ComctlOp {
+    TaskDialogIndirect
+    MirrorIcon
+    PropertySheetW
+    DestroyPropertySheetPage
+}
+
+/// `ole32.dll` / `oleaut32.dll` / `urlmon.dll` host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum OleOp {
+    CoIsInitialized
+    CoInitializeEx
+    CoUninitialize
+    CoCreateInstance
+    VariantInit
+    VariantClear
+    VariantCopy
+    VariantCopyInd
+    VariantChangeType
+    SysAllocStringLen
+    SysFreeString
+    SafeArrayGetDim
+    SafeArrayGetElemsize
+    SafeArrayGetLBound
+    SafeArrayGetUBound
+    SafeArrayAccessData
+    SafeArrayUnaccessData
+    CreateFormatEnumerator
+    RegisterFormatEnumerator
+}
+
+/// `advapi32.dll` / `shcore.dll` registry host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum RegOp {
+    RegOpenKeyExW
+    RegCloseKey
+    RegQueryValueExW
+    RegGetValueSzW
+    RegSetValueExW
+    RegDeleteValueW
+    RegDeleteKeyW
+    RegEnumKeyExW
+    RegEnumValueW
+    SHQueryInfoKeyW
+    SHGetValueA
+    SHGetValueW
+    SHSetValueA
+    SHSetValueW
+    SHDeleteValueA
+    SHDeleteValueW
+    SHCopyKeyW
+    SHDeleteKeyW
+    SHRegGetBoolUSValueW
+}
+
+/// `kernel32.dll` / `userenv.dll` / `advapi32.dll` ETW host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum KernelOp {
+    GetVersion
+    GetTotalPhysMemory
+    GetCurrentProcess
+    GetCurrentProcessId
+    GetCurrentThreadId
+    OpenProcess
+    CloseHandle
+    IsProtectedFromClose
+    GetTickCount
+    GetSystemDefaultUILanguage
+    GetEnvironmentVariableW
+    ExpandEnvironmentStringsW
+    ExpandEnvironmentStringsForUserW
+    ExpandEnvironmentStringsA
+    GlobalAddAtomA
+    GlobalAddAtomW
+    GlobalDeleteAtom
+    CreateFileMappingAnon
+    MarkShellSharedMapping
+    MapViewOfFile
+    UnmapViewOfFile
+    MappingSize
+    GetPrivateProfileStringW
+    WritePrivateProfileStringW
+    CreateFileNewHiddenSys
+    GetFileAttributesW
+    GetFileSize
+    ReadFile
+    CreateSemaphoreW
+    OpenSemaphoreW
+    SemGetValue
+    ReleaseSemaphoreOne
+    SemTryTake
+    CreateAndSetEventA
+    HasLoader
+    GetModuleHandleW
+    GetModuleFileNameA
+    GetModuleFileNameW
+    LoadLibraryA
+    LoadLibraryW
+    FreeLibrary
+    HasDialogResource
+    LCMapStringA
+    LCMapStringW
+    FormatMessageA
+    FormatMessageW
+    PrintfVaA
+    PrintfVaW
+    GetTraceLoggerHandle
+    TraceEvent
+}
+
+/// `shell32.dll` / `shlwapi-a` helper operation selectors.
+@derive(Copy, Eq, Show)
+pub enum ShellOp {
+    PathFileExistsW
+    PathIsLFNFileSpecW
+    PathFileExistsDefExtW
+    PathFileExistsAndAttributesW
+    PathMakeSystemFolderW
+    PathProcessCommand
+    DriveType
+    RealDriveType
+    IsNetDrive
+    SHChangeNotify
+    SHFlushSFCache
+    SHLoadRegUIStringW
+    SHGetShellKey
+    ILLoadFromStream
+    ILSaveToStream
+    ShellExecuteExW
+    AssocCreate
+    AssocQueryStringW
+}
+
+/// Threadpool and timer-queue host operation selectors.
+@derive(Copy, Eq, Show)
+pub enum PoolOp {
+    QueueUserWorkItem
+    QueueUserWorkWithModule
+    CreateTimerQueue
+    DeleteTimerQueue
+    CreateTimerQueueTimer
+    ChangeTimerQueueTimer
+    DeleteTimerQueueTimer
+}
+
+/// Host capability boundary for `win32_shlwapi_b`.
+pub service ShlwapiBHost default ShlwapiBHost.Unavailable {
+    /// Return `true` iff `[addr, addr + len)` is accessible guest memory (`write` = writable).
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return the allocated byte size of `ptr` if it is a known heap allocation base.
+    fn heap_size(ptr: u64, process_only: bool) -> Option<u64>
+    /// Allocate `bytes` from the host heap (`0` = fallback to owned `ShlwapiBState.heap` / fail).
+    fn heap_alloc(kind: AllocKind, flags: u32, bytes: u64) -> u64
+    /// Reallocate `ptr` on the host heap (`0` = not handled / OOM).
+    fn heap_realloc(kind: AllocKind, ptr: u64, bytes: u64, flags: u32) -> u64
+    /// Free `ptr` on the host heap (`true` iff owned and freed by host).
+    fn heap_free(kind: AllocKind, ptr: u64) -> bool
+    /// Invoke a Win64 guest function pointer with up to 9 integer/pointer arguments.
+    fn call_guest(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
+    ) -> Option<u64>
+    /// Return `true` iff `va` is a valid callable guest threadpool/wait/invoke callback.
+    fn is_valid_callback(va: u64) -> bool
+    /// Return `true` iff a live guest code dispatcher is available on this runtime.
+    fn has_guest_dispatcher() -> bool
+    /// Return `true` iff `va` is a validated guest `WNDPROC` target.
+    fn is_validated_wndproc(va: u64) -> bool
+    /// Return `true` iff `va` is a valid dialog procedure target.
+    fn valid_dialog_proc(va: u64) -> bool
+    /// Dispatch a `DLGPROC`/`WNDPROC` call via `user32`.
+    fn dispatch_wndproc(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    /// Invoke a `user32.dll` operation.
+    fn call_user(op: UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    /// Invoke `CreateWindowEx{A,W}` for `SHCreateWorkerWindow{A,W}`.
+    fn create_window_ex(
+        wide: bool, ex_style: u32, cls_va: u64, style: u32, parent: u64, menu: u64, hinst: u64,
+    ) -> u64
+    /// Invoke `SendMessageTimeout{A,W}`.
+    fn send_message_timeout(
+        wide: bool, hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout: u32,
+    ) -> u64
+    /// Snapshot all child window handles for `SHPropagateMessage`.
+    fn enum_child_windows(parent: u64) -> Vec<u64>
+    /// Snapshot top-level non-message-only window handles belonging to thread `tid`.
+    fn top_level_thread_windows(tid: u32) -> Vec<u64>
+    /// Register or remove an EDIT insert observer callback for `SHAutoComplete`.
+    fn set_edit_autocomplete(edit: u64, cb_va: u64, enable: bool, flags: u32) -> bool
+    /// Read the internal UTF-16 text of an EDIT control (without trailing NUL).
+    fn edit_get_text(edit: u64) -> Option<Vec<u16>>
+    /// Check whether an EDIT control accepts inserting `extra` UTF-16 code units.
+    fn edit_accepts_insert(edit: u64, extra: [u16]) -> bool
+    /// Invoke a `gdi32.dll` operation.
+    fn call_gdi(op: GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+    /// Invoke a `comctl32.dll` operation.
+    fn call_comctl(op: ComctlOp, a0: u64, a1: u64, a2: u64, a3: u64) -> u64
+    /// Invoke an `ole32`/`oleaut32`/`urlmon` operation.
+    fn call_ole(op: OleOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+    /// Invoke an `advapi32`/`shcore` registry operation.
+    fn call_reg(op: RegOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    /// Invoke `RegCreateKeyExW` and return the Win32 status code.
+    fn reg_create_key_w(parent: u64, subkey_va: u64, sam: u32, out_hkey_va: u64, out_disp_va: u64) -> u32
+    /// Snapshot all values under `hkey` (bounded by `max_count` and `max_bytes`).
+    fn reg_values_snapshot(hkey: u64, max_count: u64, max_bytes: u64) -> RegSnapshotResult
+    /// Invoke a `kernel32`/`userenv`/`advapi32` ETW operation.
+    fn call_kernel(op: KernelOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    /// Invoke `DuplicateHandle`.
+    fn duplicate_handle(
+        src_proc: u64, handle: u64, dst_proc: u64, out_va: u64, access: u32, options: u32,
+    ) -> bool
+    /// Resolve a guest PE export inside `hmod` (by `name` if non-empty, else `ordinal`).
+    /// Returns `0` unless the resolved address is guest PE code belonging to `hmod`.
+    fn get_proc_address_guest(hmod: u64, name: str, ordinal: u16) -> u64
+    /// Return `true` iff `dll!name` is exported by the runtime registry (for `WhichPlatform`).
+    fn lookup_export_exists(dll: str, name: str) -> bool
+    /// Load a localized UTF-16 string from a guest satellite MUI module (for `ZoneConfigureW`).
+    fn load_mui_string(dll: str, mui: str, id: u32) -> Option<Vec<u16>>
+    /// Query `(ticks, frequency)` from the guest performance counter.
+    fn qpc() -> Option<(i64, i64)>
+    /// Return the current process token user SID bytes (for `GetShellSecurityDescriptor`).
+    fn token_user_sid() -> Option<Vec<u8>>
+    /// Compute the 16-byte RFC 1321 MD5 digest for legacy `GetTemplateInfoFromHandle` (`#550`).
+    fn md5_digest(data: [u8]) -> Option<[u8; 16]>
+    /// Invoke a `shell32` / `shlwapi-a` helper operation.
+    fn call_shell(op: ShellOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    /// Invoke a threadpool / timer-queue operation.
+    fn call_pool(op: PoolOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    /// Register a single-object wait (`SHRegisterWaitForSingleObject`).
+    fn register_wait(object: u64, cb_va: u64, ctx: u64, ms: u32, keep_alive: bool) -> WaitRegResult
+    /// Cancel and drain a host-registered wait (`SHUnregisterWait` / `SHTerminateThreadPool`).
+    fn unregister_wait(host_id: u64) -> bool
+    /// Register a classic ETW provider control callback; returns Win32 status code.
+    fn etw_register_classic(ctrl_cb_va: u64, control_guid_va: u64, trace_guid_reg_va: u64, out_reg_va: u64) -> u32
+    /// Return active stopwatch trace mode mask (`0` = disabled).
+    fn stopwatch_mode() -> u32
+    /// Emit a stopwatch trace message when tracing is active.
+    fn stopwatch_trace(msg: str)
+    /// Flush any buffered stopwatch trace sink.
+    fn stopwatch_flush()
+    /// Return the guest current working directory (for `SHAutoComplete`).
+    fn get_cwd() -> Option<str>
+    /// List visible non-hidden, non-system `(name, is_dir)` children of a local guest directory.
+    fn list_visible_children(guest_dir: str) -> Vec<(str, bool)>
+    /// Validate a Windows INI path for `SHCreatePropertyBagOnProfileSection` (`0` = ok, else Win32 error).
+    fn check_ini_file_path(path: str, writable: bool) -> u32
+    /// Reserve an exclusive same-directory staging path for `SHConvertGraphicsFile`.
+    fn stage_save_begin(dest_path: str) -> StageResult
+    /// Atomically publish a staged file (`0` = ok, else Win32 error).
+    fn stage_save_commit(token: u64, replace: bool) -> u32
+    /// Abort and remove an uncommitted staged file.
+    fn stage_save_abort(token: u64)
+    /// Transcode an image file via GDI+ (returns `HRESULT`).
+    fn gdip_convert_file(from_z_va: u64, to_z_va: u64, encoder_clsid: [u8; 16]) -> i32
+}
+
+priv fn u32_bits(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+/// Fail-closed default `ShlwapiBHost` layer when no runtime host is wired.
+pub layer ShlwapiBHost.Unavailable: ShlwapiBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64, _process_only: bool) -> Option<u64> { .None }
+    fn heap_alloc(_kind: AllocKind, _flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn heap_realloc(_kind: AllocKind, _ptr: u64, _bytes: u64, _flags: u32) -> u64 { 0u64 }
+    fn heap_free(_kind: AllocKind, _ptr: u64) -> bool { false }
+    fn call_guest(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> Option<u64> { .None }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn is_validated_wndproc(_va: u64) -> bool { false }
+    fn valid_dialog_proc(_va: u64) -> bool { false }
+    fn dispatch_wndproc(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn call_user(op: UserOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .GetMenuItemCount | .GetMenuDefaultItem | .EnableMenuItem | .CheckMenuItem
+            | .MsgWaitForMultipleObjectsEx => 0xFFFF_FFFFu64
+            .DialogBoxParamA | .DialogBoxParamW | .DialogBoxIndirectParamA
+            | .DialogBoxIndirectParamW => 0xFFFF_FFFF_FFFF_FFFFu64
+            _ => 0u64
+        }
+    }
+    fn create_window_ex(
+        _wide: bool, _ex_style: u32, _cls_va: u64, _style: u32, _parent: u64, _menu: u64, _hinst: u64,
+    ) -> u64 { 0u64 }
+    fn send_message_timeout(
+        _wide: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout: u32,
+    ) -> u64 { 0u64 }
+    fn enum_child_windows(_parent: u64) -> Vec<u64> { [] }
+    fn top_level_thread_windows(_tid: u32) -> Vec<u64> { [] }
+    fn set_edit_autocomplete(_edit: u64, _cb_va: u64, _enable: bool, _flags: u32) -> bool { false }
+    fn edit_get_text(_edit: u64) -> Option<Vec<u16>> { .None }
+    fn edit_accepts_insert(_edit: u64, _extra: [u16]) -> bool { false }
+    fn call_gdi(op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+        match op {
+            .SetBkColor | .GetNearestPaletteIndex => 0xFFFF_FFFFu64
+            _ => 0u64
+        }
+    }
+    fn call_comctl(op: ComctlOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> u64 {
+        match op {
+            .TaskDialogIndirect => u32_bits(E_NOTIMPL)
+            .PropertySheetW => 0xFFFF_FFFF_FFFF_FFFFu64
+            _ => 0u64
+        }
+    }
+    fn call_ole(op: OleOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+        match op {
+            .CoIsInitialized | .SysAllocStringLen | .SysFreeString
+            | .SafeArrayGetDim | .SafeArrayGetElemsize | .VariantInit => 0u64
+            .CoCreateInstance => u32_bits(REGDB_E_CLASSNOTREG)
+            _ => u32_bits(E_NOTIMPL)
+        }
+    }
+    fn call_reg(op: RegOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .SHRegGetBoolUSValueW => _a3
+            _ => ERR_CALL_NOT_IMPLEMENTED.to_u64()
+        }
+    }
+    fn reg_create_key_w(_parent: u64, _subkey_va: u64, _sam: u32, _out_hkey_va: u64, _out_disp_va: u64) -> u32 {
+        ERR_CALL_NOT_IMPLEMENTED
+    }
+    fn reg_values_snapshot(_hkey: u64, _max_count: u64, _max_bytes: u64) -> RegSnapshotResult {
+        .Err { win32_code: ERR_CALL_NOT_IMPLEMENTED }
+    }
+    fn call_kernel(op: KernelOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .GetFileAttributesW | .GetFileSize => 0xFFFF_FFFFu64
+            .MappingSize => 0xFFFF_FFFF_FFFF_FFFFu64
+            .GetTraceLoggerHandle => 0xFFFF_FFFF_FFFF_FFFFu64
+            .SemGetValue => 0x8000_0000_0000_0000u64
+            .SemTryTake => 0xFFFF_FFFF_FFFF_FFFFu64
+            .CreateFileNewHiddenSys => INVALID_HANDLE_VAL
+            _ => 0u64
+        }
+    }
+    fn duplicate_handle(
+        _src_proc: u64, _handle: u64, _dst_proc: u64, _out_va: u64, _access: u32, _options: u32,
+    ) -> bool { false }
+    fn get_proc_address_guest(_hmod: u64, _name: str, _ordinal: u16) -> u64 { 0u64 }
+    fn lookup_export_exists(_dll: str, _name: str) -> bool { false }
+    fn load_mui_string(_dll: str, _mui: str, _id: u32) -> Option<Vec<u16>> { .None }
+    fn qpc() -> Option<(i64, i64)> { .None }
+    fn token_user_sid() -> Option<Vec<u8>> { .None }
+    fn md5_digest(_data: [u8]) -> Option<[u8; 16]> { .None }
+    fn call_shell(op: ShellOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .SHLoadRegUIStringW | .ILLoadFromStream | .ILSaveToStream
+            | .AssocCreate | .AssocQueryStringW => u32_bits(E_NOTIMPL)
+            _ => 0u64
+        }
+    }
+    fn call_pool(_op: PoolOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 { 0u64 }
+    fn register_wait(_object: u64, _cb_va: u64, _ctx: u64, _ms: u32, _keep_alive: bool) -> WaitRegResult {
+        .Err { win32_code: ERR_NOT_SUPPORTED }
+    }
+    fn unregister_wait(_host_id: u64) -> bool { false }
+    fn etw_register_classic(_ctrl_cb_va: u64, _control_guid_va: u64, _trace_guid_reg_va: u64, _out_reg_va: u64) -> u32 {
+        ERR_CALL_NOT_IMPLEMENTED
+    }
+    fn stopwatch_mode() -> u32 { 0u32 }
+    fn stopwatch_trace(_msg: str) {}
+    fn stopwatch_flush() {}
+    fn get_cwd() -> Option<str> { .None }
+    fn list_visible_children(_guest_dir: str) -> Vec<(str, bool)> { [] }
+    fn check_ini_file_path(_path: str, _writable: bool) -> u32 { ERR_CALL_NOT_IMPLEMENTED }
+    fn stage_save_begin(_dest_path: str) -> StageResult { .Err { hresult: E_NOTIMPL } }
+    fn stage_save_commit(_token: u64, _replace: bool) -> u32 { ERR_CALL_NOT_IMPLEMENTED }
+    fn stage_save_abort(_token: u64) {}
+    fn gdip_convert_file(_from_z_va: u64, _to_z_va: u64, _encoder_clsid: [u8; 16]) -> i32 { E_NOTIMPL }
+}

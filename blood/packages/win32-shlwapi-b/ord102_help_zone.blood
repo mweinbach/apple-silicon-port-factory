@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/{ord102/help434.rs,ord285.rs}
+// (verified retail shlwapi.dll ordinal-only exports #383 ZoneConfigureW,
+// #482 SHMessageBoxHelpA, #483 SHMessageBoxHelpW; Wine 12.0-rc2 shlwapi.spec).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail ordinal-only `SHMessageBoxHelp{A,W}` (`#482, #483`) and
+/// `ZoneConfigureW` (`#383`), plus internal `VT_HELP_WRAPPER_PROC`,
+/// `VT_HELP_UNMATCHED_PROC`, and `VT_ZONE_ADD_PAGE` callbacks.
+namespace win32_shlwapi_b
+
+// ---------------------------------------------------------------------------
+// #482 SHMessageBoxHelpA / #483 SHMessageBoxHelpW (ord102/help434.rs)
+// ---------------------------------------------------------------------------
+
+priv const HELP_ANSI_TEXT_CAP: u64 = 1024u64
+priv const HELP_ANSI_CAP_CAP: u64 = 256u64
+priv const HELP_MAX_WIDE_SCAN: u64 = 65536u64
+priv const HELP_MAX_MAP_ENTRIES: u64 = 4096u64
+priv const HELP_MAP_STRIDE: u64 = 24u64
+priv const IDD_MSGBOXHELP: u64 = 0x131u64
+priv const WM_CLOSE_MSG: u32 = 0x0010u32
+priv const WM_HELP_MSG: u32 = 0x0053u32
+priv const STM_SETICON_MSG: u32 = 0x0170u32
+priv const MB_TYPEMASK: u32 = 0x000Fu32
+priv const MB_ICONMASK: u32 = 0x00F0u32
+priv const MB_USERICON: u32 = 0x0080u32
+priv const MB_TASKMODAL: u32 = 0x2000u32
+priv const MB_HELP: u32 = 0x4000u32
+priv const MB_DEFAULT_DESKTOP_ONLY: u32 = 0x0002_0000u32
+priv const MB_SERVICE_NOTIFICATION: u32 = 0x0020_0000u32
+priv const MAX_DIALOG_STR_CCH: u64 = 4095u64
+priv const IDICON: u64 = 20u64
+priv const IDTEXT: u64 = 0xFFFFu64
+
+priv const EMPTY_WRAPPER_TEMPLATE: [u8; 24] = [
+    0x00, 0x00, 0x00, 0x80,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+priv fn help_box_buttons(style: u32) -> Vec<(str, i32)> {
+    match style & MB_TYPEMASK {
+        1u32 => [("OK", 1i32), ("Cancel", 2i32)]
+        2u32 => [("Abort", 3i32), ("Retry", 4i32), ("Ignore", 5i32)]
+        3u32 => [("Yes", 6i32), ("No", 7i32), ("Cancel", 2i32)]
+        4u32 => [("Yes", 6i32), ("No", 7i32)]
+        5u32 => [("Retry", 4i32), ("Cancel", 2i32)]
+        6u32 => [("Cancel", 2i32), ("Try Again", 10i32), ("Continue", 11i32)]
+        _ => [("OK", 1i32)]
+    }
+}
+
+priv fn push_units_z_capped(mut out: std.bytes.Bytes, units: [u16], max_units: u64) {
+    let written: u64 = 0u64
+    for u in units {
+        if u == 0u16 || written >= max_units { break }
+        out.push_u16_le(u)
+        written += 1u64
+    }
+    out.push_u16_le(0u16)
+}
+
+priv fn push_dlg_item(
+    mut out: std.bytes.Bytes,
+    kind: u16,
+    id: u16,
+    style: u32,
+    x: u16, y: u16, cx: u16, cy: u16,
+    title: [u16],
+) {
+    while (out.len() % 4u64) != 0u64 { out.push_byte(0u8) }
+    out.push_u32_le(style)
+    out.push_u32_le(0u32)
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+    out.push_u16_le(cx)
+    out.push_u16_le(cy)
+    out.push_u16_le(id)
+    out.push_u16_le(0xFFFFu16)
+    out.push_u16_le(kind)
+    if title.len() > 0u64 && title[0] == 0xFFFFu16 {
+        out.push_u16_le(0u16)
+    } else {
+        push_units_z_capped(mut out, title, MAX_DIALOG_STR_CCH)
+    }
+    out.push_u16_le(0u16)
+}
+
+priv fn build_unmatched_template(text_u: [u16], cap_u: [u16], style: u32) -> (Vec<u8>, i32, u32) {
+    let buttons = help_box_buttons(style)
+    let def_idx = ((style >> 8u32) & 0xFu32).to_u64()
+    let (_, def_btn) = if def_idx < buttons.len() { buttons[def_idx] } else { buttons[0] }
+    let icon: u32 = match style & MB_ICONMASK {
+        0x10u32 => 32513u32
+        0x20u32 => 32514u32
+        0x30u32 => 32515u32
+        0x40u32 => 32516u32
+        _ => 0u32
+    }
+    let cols: u16 = 0u16
+    let rows: u64 = 0u64
+    let line_len: u64 = 0u64
+    for u in text_u {
+        if u == 0x0Au16 {
+            let c = (if line_len < 72u64 { line_len } else { 72u64 }).to_u16()
+            if c > cols { cols = c }
+            let eff = if line_len == 0u64 { 1u64 } else { line_len }
+            rows += (eff + 71u64) / 72u64
+            line_len = 0u64
+        } else {
+            line_len += 1u64
+        }
+    }
+    if line_len > 0u64 || rows == 0u64 {
+        let c = (if line_len < 72u64 { line_len } else { 72u64 }).to_u16()
+        if c > cols { cols = c }
+        let eff = if line_len == 0u64 { 1u64 } else { line_len }
+        rows += (eff + 71u64) / 72u64
+    }
+    let inset: u16 = if icon != 0u32 { 32u16 } else { 8u16 }
+    let w1 = (cols * 4u16) + inset + 10u16
+    let w2 = (64u16 * buttons.len().to_u16()) + 12u16
+    let width = if w1 > w2 { w1 } else { w2 }
+    if width < 140u16 { width = 140u16 }
+    let rc = if rows < 2u64 { 2u64 } else if rows > 24u64 { 24u64 } else { rows }
+    let h1 = (rc.to_u16() * 10u16) + 42u16
+    let height = if h1 < 68u16 { 68u16 } else { h1 }
+
+    // WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+    let dlg_style: u32 = 0x80C8_0880u32
+    let ex_style: u32 = 0x0001u32
+    if (style & 0x0004_1000u32) != 0u32 { ex_style = ex_style | 0x0008u32 }
+    if (style & 0x0010_0000u32) != 0u32 { ex_style = ex_style | 0x2000u32 }
+    let cdit = buttons.len().to_u16() + 1u16 + (if icon != 0u32 { 1u16 } else { 0u16 })
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(dlg_style)
+    out.push_u32_le(ex_style)
+    out.push_u16_le(cdit)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    push_units_z_capped(mut out, cap_u, MAX_DIALOG_STR_CCH)
+    let empty_u: Vec<u16> = []
+    if icon != 0u32 {
+        // WS_VISIBLE | WS_CHILD | SS_ICON
+        push_dlg_item(mut out, 0x0082u16, 20u16, 0x5000_0003u32, 8u16, 10u16, 20u16, 20u16, empty_u.view_of())
+    }
+    let align_bit: u32 = if (style & 0x0008_0000u32) != 0u32 { 0x0002u32 } else { 0u32 }
+    // WS_VISIBLE | WS_CHILD | SS_NOPREFIX | align
+    push_dlg_item(mut out, 0x0082u16, 0xFFFFu16, 0x5000_0080u32 | align_bit, inset, 10u16, width - inset - 8u16, height - 38u16, text_u)
+    let left = (width - (buttons.len().to_u16() * 64u16)) / 2u16
+    for i in 0u64..buttons.len() {
+        let (label, id) = buttons[i]
+        let def_bit: u32 = if id == def_btn { 0x0001u32 } else { 0u32 }
+        let lu = str_to_units(label)
+        // WS_VISIBLE | WS_CHILD | WS_TABSTOP | def_bit
+        push_dlg_item(mut out, 0x0080u16, id.cast_unsigned().to_u16(), 0x5001_0000u32 | def_bit, left + 2u16, height - 22u16, 60u16, 15u16, lu.view_of())
+        left += 64u16
+    }
+    (std.bytes.Bytes.into_vec(move out), def_btn, icon)
+}
+
+priv fn help_find_unmatched(state: ShlwapiBState, hwnd: u64, msg: u32, lp: u64) -> Option<u64> {
+    let i = state.help_unmatched.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.help_unmatched[i].token == lp && state.help_unmatched[i].hwnd == 0u64 { return .Some(i) }
+        } else if state.help_unmatched[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn vt_help_unmatched_proc(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(idx) = help_find_unmatched(state, hwnd, msg, lp) else { return 0u64 }
+    let def_btn = state.help_unmatched[idx].default_button
+    let icon = state.help_unmatched[idx].icon
+    let is_ok = state.help_unmatched[idx].is_mb_ok
+    if msg == WM_INITDIALOG {
+        state.help_unmatched[idx].hwnd = hwnd
+        let _ = ShlwapiBHost.call_user(.MarkMsgbox, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if ShlwapiBHost.call_user(.IsInteractiveGui, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            let btn = ShlwapiBHost.call_user(.GetDlgItem, hwnd, def_btn.to_u64(), 0u64, 0u64, 0u64, 0u64)
+            if ShlwapiBHost.call_user(.IsNativeControl, btn, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+                set_last_error(ERR_NOT_SUPPORTED)
+                let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+                return 1u64
+            }
+        }
+        let full_cap = state.help_unmatched[idx].full_caption.clone()
+        let full_txt = state.help_unmatched[idx].full_text.clone()
+        if full_cap is .Some(fc) {
+            let va = alloc_scratch_w(mut state, fc.view_of())
+            let _ = ShlwapiBHost.call_user(.SetWindowTextW, hwnd, va, 0u64, 0u64, 0u64, 0u64)
+            free_scratch(mut state, va)
+        }
+        if full_txt is .Some(ft) {
+            let ctrl = ShlwapiBHost.call_user(.GetDlgItem, hwnd, IDTEXT, 0u64, 0u64, 0u64, 0u64)
+            if ctrl != 0u64 {
+                let va = alloc_scratch_w(mut state, ft.view_of())
+                let _ = ShlwapiBHost.call_user(.SetWindowTextW, ctrl, va, 0u64, 0u64, 0u64, 0u64)
+                free_scratch(mut state, va)
+            }
+        }
+        if icon != 0u32 {
+            let img = ShlwapiBHost.call_user(.LoadIconW, 0u64, icon.to_u64(), 0u64, 0u64, 0u64, 0u64)
+            let tgt = ShlwapiBHost.call_user(.GetDlgItem, hwnd, IDICON, 0u64, 0u64, 0u64, 0u64)
+            if img != 0u64 && tgt != 0u64 {
+                let _ = ShlwapiBHost.call_user(.SendMessageW, tgt, STM_SETICON_MSG.to_u64(), img, 0u64, 0u64, 0u64)
+            }
+        }
+        let b = ShlwapiBHost.call_user(.GetDlgItem, hwnd, def_btn.to_u64(), 0u64, 0u64, 0u64, 0u64)
+        if b != 0u64 {
+            let _ = ShlwapiBHost.call_user(.SetFocus, b, 0u64, 0u64, 0u64, 0u64, 0u64)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_i32()
+        let notify = (wp >> 16u64) & 0xFFFFu64
+        if notify != 0u64 { return 1u64 }
+        if !((id >= 1i32 && id <= 7i32) || id == 10i32 || id == 11i32) { return 1u64 }
+        let tgt = ShlwapiBHost.call_user(.GetDlgItem, hwnd, id.to_u64(), 0u64, 0u64, 0u64, 0u64)
+        if tgt == 0u64 {
+            if id == 2i32 && is_ok && ShlwapiBHost.call_user(.GetDlgItem, hwnd, 1u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+                let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, 1u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            return 1u64
+        }
+        if lp != 0u64 && lp != tgt { return 1u64 }
+        let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, id.to_u64(), 0u64, 0u64, 0u64, 0u64)
+        return 1u64
+    }
+    if msg == WM_CLOSE_MSG {
+        if ShlwapiBHost.call_user(.GetDlgItem, hwnd, 2u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, 2u64, 0u64, 0u64, 0u64, 0u64)
+        } else if is_ok && ShlwapiBHost.call_user(.GetDlgItem, hwnd, 1u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, 1u64, 0u64, 0u64, 0u64, 0u64)
+        }
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        state.help_unmatched[idx].hwnd = 0u64
+    }
+    0u64
+}
+
+priv fn help_find_wrapper(state: ShlwapiBState, hdlg: u64, msg: u32, lp: u64) -> Option<u64> {
+    let i = state.help_wrappers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.help_wrappers[i].token == lp && state.help_wrappers[i].hwnd == 0u64 { return .Some(i) }
+        } else if state.help_wrappers[i].hwnd == hdlg {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn vt_help_wrapper_proc(
+    mut state: ShlwapiBState,
+    hdlg: u64,
+    msg: u32,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(idx) = help_find_wrapper(state, hdlg, msg, lp) else { return 0u64 }
+    let tok = state.help_wrappers[idx].token
+    let show_help = state.help_wrappers[idx].show_help
+    let eff_type = state.help_wrappers[idx].effective_type
+    if msg == WM_INITDIALOG {
+        state.help_wrappers[idx].hwnd = hdlg
+        let text_w = clone_units(state.help_wrappers[idx].text_w.view_of())
+        let cap_opt = state.help_wrappers[idx].caption_w.clone()
+        let ret = if show_help {
+            let t_va = alloc_scratch_w(mut state, text_w.view_of())
+            let c_va = match cap_opt {
+                .Some(c) => alloc_scratch_w(mut state, c.view_of())
+                .None => 0u64
+            }
+            let r = to_i32(ShlwapiBHost.call_user(.MessageBoxExW, hdlg, t_va, c_va, eff_type.to_u64(), 0u64, 0u64))
+            free_scratch(mut state, t_va)
+            free_scratch(mut state, c_va)
+            r
+        } else if ShlwapiBHost.call_user(.IsInteractiveGui, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            && ShlwapiBHost.call_user(.HasModalDriver, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        {
+            set_last_error(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            0i32
+        } else {
+            let t_no_nul = if text_w.len() > 0u64 && text_w[text_w.len() - 1u64] == 0u16 {
+                text_w.slice(0u64, text_w.len() - 1u64)
+            } else {
+                clone_units(text_w.view_of())
+            }
+            let c_no_nul = match cap_opt {
+                .Some(c) => if c.len() > 0u64 && c[c.len() - 1u64] == 0u16 { c.slice(0u64, c.len() - 1u64) } else { c }
+                .None => str_to_units("Error")
+            }
+            let (tmpl, def_btn, icon) = build_unmatched_template(t_no_nul.view_of(), c_no_nul.view_of(), eff_type)
+            let full_txt: Option<Vec<u16>> = if t_no_nul.len() > MAX_DIALOG_STR_CCH || (t_no_nul.len() > 0u64 && t_no_nul[0] == 0xFFFFu16) {
+                .Some(clone_units(t_no_nul.view_of()))
+            } else { .None }
+            let full_cap: Option<Vec<u16>> = if c_no_nul.len() > MAX_DIALOG_STR_CCH {
+                .Some(clone_units(c_no_nul.view_of()))
+            } else { .None }
+            let utok = state.next_help_token
+            state.next_help_token += 1u64
+            state.help_unmatched.push(UnmatchedDialogSession {
+                token: utok, hwnd: 0u64, default_button: def_btn, icon,
+                is_mb_ok: (eff_type & MB_TYPEMASK) == 0u32,
+                full_caption: move full_cap, full_text: move full_txt,
+            })
+            let tmpl_va = internal_heap_alloc(mut state, tmpl.len(), false)
+            let _ = wr_bytes(tmpl_va, tmpl.view_of())
+            let proc_va = vtable_token(state, VT_HELP_UNMATCHED_PROC)
+            let raw = ShlwapiBHost.call_user(.DialogBoxIndirectParamW, 0u64, tmpl_va, hdlg, proc_va, utok, 0u64).cast_signed()
+            free_scratch(mut state, tmpl_va)
+            let old_u = std.mem.take(mut state.help_unmatched)
+            let rev_u: Vec<UnmatchedDialogSession> = []
+            while (try old_u.pop()) is .Ok(s) {
+                if s.token != utok { rev_u.push(move s) }
+            }
+            while (try rev_u.pop()) is .Ok(s) {
+                state.help_unmatched.push(move s)
+            }
+            if raw > 0i64 { raw.to_i32() } else { 0i32 }
+        }
+        let err_after = if ret == 0i32 { get_last_error() } else { 0u32 }
+        let k = state.help_wrappers.len()
+        while k > 0u64 {
+            k -= 1u64
+            if state.help_wrappers[k].token == tok {
+                state.help_wrappers[k].ran_msgbox = true
+                state.help_wrappers[k].msgbox_result = ret
+                state.help_wrappers[k].msgbox_error = err_after
+                break
+            }
+        }
+        if ShlwapiBHost.call_user(.IsWindow, hdlg, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            let _ = ShlwapiBHost.call_user(.EndDialog, hdlg, ret.to_i64().cast_unsigned(), 0u64, 0u64, 0u64, 0u64)
+        }
+        return 0u64
+    }
+    if msg == WM_HELP_MSG {
+        if !show_help { return 0u64 }
+        if ShlwapiBHost.call_user(.IsWindow, hdlg, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 { return 1u64 }
+        let fa = state.help_wrappers[idx].help_file_a.clone()
+        let ta = state.help_wrappers[idx].help_topic_a.clone()
+        let f_va = match fa {
+            .Some(b) => alloc_scratch_a(mut state, b.view_of())
+            .None => 0u64
+        }
+        let t_va = match ta {
+            .Some(b) => alloc_scratch_a(mut state, b.view_of())
+            .None => 0u64
+        }
+        let _ = dispatch_html_help(mut state, hdlg, f_va, 0u32, t_va, false)
+        free_scratch(mut state, f_va)
+        free_scratch(mut state, t_va)
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        state.help_wrappers[idx].hwnd = 0u64
+    }
+    0u64
+}
+
+priv fn help_lookup_mapping(
+    hr: i32,
+    p_map: u64,
+    c_map: u32,
+) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if c_map > 0u32 {
+        if p_map == 0u64 { return (false, .None, .None, ERR_INVALID_PARAMETER) }
+        let limit = if c_map.to_u64() < HELP_MAX_MAP_ENTRIES { c_map.to_u64() } else { HELP_MAX_MAP_ENTRIES }
+        for i in 0u64..limit {
+            let .Some(addr) = checked_add64(p_map, i * HELP_MAP_STRIDE) else {
+                return (false, .None, .None, ERR_NOACCESS)
+            }
+            if !accessible(addr, HELP_MAP_STRIDE, false) { return (false, .None, .None, ERR_NOACCESS) }
+            let .Some(raw) = rd_u32(addr) else { return (false, .None, .None, ERR_NOACCESS) }
+            if raw.cast_signed() == hr {
+                let fp = rd_u64(addr + 8u64) ?? 0u64
+                let tp = rd_u64(addr + 16u64) ?? 0u64
+                let fa: Option<Vec<u8>> = if fp == 0u64 {
+                    .None
+                } else {
+                    let .Some(b) = read_ansi_z_strict(fp, ORD102_MAX_STR) else {
+                        return (false, .None, .None, ERR_NOACCESS)
+                    }
+                    .Some(move b)
+                }
+                let ta: Option<Vec<u8>> = if tp == 0u64 {
+                    .None
+                } else {
+                    let .Some(b) = read_ansi_z_strict(tp, ORD102_MAX_STR) else {
+                        return (false, .None, .None, ERR_NOACCESS)
+                    }
+                    .Some(move b)
+                }
+                return (true, move fa, move ta, ERR_SUCCESS)
+            }
+        }
+        if c_map.to_u64() > HELP_MAX_MAP_ENTRIES {
+            return (false, .None, .None, ERR_INVALID_PARAMETER)
+        }
+    }
+    if hr == HR_ERROR_NO_NETWORK {
+        return (true, .Some(std.bytes.of_str("tshoot00.chm>windefault")), .Some(std.bytes.of_str("w0networking.htm")), ERR_SUCCESS)
+    }
+    (false, .None, .None, ERR_SUCCESS)
+}
+
+priv fn fn_sh_message_box_help_w(
+    mut state: ShlwapiBState,
+    hwnd_owner: u64,
+    text_va: u64,
+    cap_va: u64,
+    u_type: u32,
+    hr: i32,
+    p_map: u64,
+    c_map: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if (u_type & MB_TYPEMASK) > 6u32 || (u_type & 0x3000u32) == 0x3000u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return 0i32
+    }
+    if (u_type & (MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION)) != 0u32 || (u_type & MB_ICONMASK) == MB_USERICON {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    if hwnd_owner != 0u64 {
+        if ShlwapiBHost.call_user(.IsWindow, hwnd_owner, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return 0i32
+        }
+        let wtid = to_u32(ShlwapiBHost.call_user(.WindowThreadId, hwnd_owner, 0u64, 0u64, 0u64, 0u64, 0u64))
+        if wtid != 0u32 && wtid != current_tid() {
+            set_last_error(ERR_WINDOW_OF_OTHER_THREAD)
+            return 0i32
+        }
+    }
+    if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let text_w: Vec<u16> = if text_va == 0u64 {
+        []
+    } else {
+        let .Some(u) = read_wide_z_strict(text_va, HELP_MAX_WIDE_SCAN) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i32
+        }
+        move u
+    }
+    let cap_w: Option<Vec<u16>> = if cap_va == 0u64 {
+        .None
+    } else {
+        let .Some(u) = read_wide_z_strict(cap_va, HELP_MAX_WIDE_SCAN) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i32
+        }
+        .Some(move u)
+    }
+    let (show_help, help_file, help_topic, merr) = help_lookup_mapping(hr, p_map, c_map)
+    if merr != ERR_SUCCESS {
+        set_last_error(merr)
+        return 0i32
+    }
+    let eff_type = if show_help { u_type | MB_HELP } else { u_type & (MB_HELP ^ 0xFFFF_FFFFu32) }
+    if show_help {
+        for u in str_to_units("\n\nFor more information, click Help.") { text_w.push(u) }
+    }
+    if ShlwapiBHost.call_user(.IsInteractiveGui, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        && ShlwapiBHost.call_user(.HasModalDriver, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+    {
+        set_last_error(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return 0i32
+    }
+    let disabled: Vec<u64> = []
+    if hwnd_owner == 0u64 && (eff_type & MB_TASKMODAL) != 0u32 {
+        let tid = current_tid()
+        for h in ShlwapiBHost.top_level_thread_windows(tid) {
+            if ShlwapiBHost.call_user(.IsWindowEnabled, h, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+                if ShlwapiBHost.call_user(.EnableWindow, h, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+                    disabled.push(h)
+                }
+            }
+        }
+    }
+    let tok = state.next_help_token
+    state.next_help_token += 1u64
+    state.help_wrappers.push(HelpWrapperSession {
+        token: tok, hwnd: 0u64, text_w: move text_w, caption_w: move cap_w,
+        effective_type: eff_type, show_help,
+        help_file_a: move help_file, help_topic_a: move help_topic,
+        ran_msgbox: false, msgbox_result: 0i32, msgbox_error: 0u32,
+    })
+    let prior = get_last_error()
+    let dll_va = alloc_scratch_w_str(mut state, SHLWAPI_DLL)
+    let hinst = if dll_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.GetModuleHandleW, dll_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    free_scratch(mut state, dll_va)
+    let has_res = hinst != 0u64 && ShlwapiBHost.call_kernel(.HasDialogResource, hinst, IDD_MSGBOXHELP, 0u64, 0u64, 0u64, 0u64) != 0u64
+    set_last_error(prior)
+    let proc_va = vtable_token(state, VT_HELP_WRAPPER_PROC)
+    let dlg_ret = if has_res {
+        ShlwapiBHost.call_user(.DialogBoxParamA, hinst, IDD_MSGBOXHELP, hwnd_owner, proc_va, tok, 0u64).cast_signed()
+    } else {
+        let tmpl_va = internal_heap_alloc(mut state, 24u64, false)
+        let _ = wr_bytes(tmpl_va, EMPTY_WRAPPER_TEMPLATE)
+        let r = ShlwapiBHost.call_user(.DialogBoxIndirectParamA, hinst, tmpl_va, hwnd_owner, proc_va, tok, 0u64).cast_signed()
+        free_scratch(mut state, tmpl_va)
+        r
+    }
+    let ran = false
+    let mres: i32 = 0i32
+    let merr_after: u32 = 0u32
+    let old_w = std.mem.take(mut state.help_wrappers)
+    let rev_w: Vec<HelpWrapperSession> = []
+    while (try old_w.pop()) is .Ok(s) {
+        if s.token == tok {
+            ran = s.ran_msgbox
+            mres = s.msgbox_result
+            merr_after = s.msgbox_error
+        } else {
+            rev_w.push(move s)
+        }
+    }
+    while (try rev_w.pop()) is .Ok(s) {
+        state.help_wrappers.push(move s)
+    }
+    let result = if ran {
+        let r = if dlg_ret > 0i64 { dlg_ret.to_i32() } else if mres > 0i32 { mres } else { 0i32 }
+        if r == 0i32 && merr_after != 0u32 { set_last_error(merr_after) }
+        r
+    } else if dlg_ret > 0i64 {
+        dlg_ret.to_i32()
+    } else {
+        0i32
+    }
+    let saved = get_last_error()
+    let di = disabled.len()
+    while di > 0u64 {
+        di -= 1u64
+        let h = disabled[di]
+        if ShlwapiBHost.call_user(.IsWindow, h, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            let _ = ShlwapiBHost.call_user(.EnableWindow, h, 1u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    set_last_error(saved)
+    result
+}
+
+priv fn help_convert_ansi(ptr: u64, cap: u64) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return (.Some([]), ERR_SUCCESS) }
+    let .Some(bytes) = checked_ansi_bytes(ptr, cap * 4u64) else { return (.None, ERR_NOACCESS) }
+    if bytes.len() >= (cap * 4u64) { return (.Some([]), ERR_SUCCESS) }
+    let units = cp1252_or_utf8_to_units(bytes.view_of())
+    if units.len() < cap { (.Some(move units), ERR_SUCCESS) } else { (.Some([]), ERR_SUCCESS) }
+}
+
+priv fn fn_sh_message_box_help_a(
+    mut state: ShlwapiBState,
+    hwnd_owner: u64,
+    text_va: u64,
+    cap_va: u64,
+    u_type: u32,
+    hr: i32,
+    p_map: u64,
+    c_map: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (tu_opt, terr) = help_convert_ansi(text_va, HELP_ANSI_TEXT_CAP)
+    let .Some(tu) = tu_opt else {
+        set_last_error(terr)
+        return 0i32
+    }
+    let (cu_opt, cerr) = help_convert_ansi(cap_va, HELP_ANSI_CAP_CAP)
+    let .Some(cu) = cu_opt else {
+        set_last_error(cerr)
+        return 0i32
+    }
+    let tw = alloc_scratch_w(mut state, tu.view_of())
+    let cw = alloc_scratch_w(mut state, cu.view_of())
+    let r = fn_sh_message_box_help_w(mut state, hwnd_owner, tw, cw, u_type, hr, p_map, c_map)
+    free_scratch(mut state, tw)
+    free_scratch(mut state, cw)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// #383 ZoneConfigureW (ord285.rs)
+// ---------------------------------------------------------------------------
+
+priv const INTERNET_MAX_URL_LENGTH: u64 = 0x824u64
+priv const MAX_ZONE_PAGES: u64 = 16u64
+priv const IEPSF_CONFIGURE_ZONES: u32 = 0x100u32
+priv const PSH_PROPTITLE: u32 = 0x1u32
+priv const IDS_ZONE_CAPTION: u64 = 0x11Au64
+priv const IDS_ZONE_NO_PAGES_TEXT: u32 = 0x11Bu32
+priv const IDS_ZONE_NO_PAGES_TITLE: u32 = 0x11Cu32
+
+priv fn vt_zone_add_page(
+    mut state: ShlwapiBState,
+    hpage: u64,
+    lparam: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(col) = std.mem.take(mut state.zone_collecting) else { return 0u64 }
+    if col.header_va != lparam || col.accepted.len() >= MAX_ZONE_PAGES || hpage == 0u64 {
+        state.zone_collecting = .Some(move col)
+        return 0u64
+    }
+    for existing in col.accepted {
+        if existing == hpage {
+            state.zone_collecting = .Some(move col)
+            return 0u64
+        }
+    }
+    let idx = col.accepted.len()
+    col.accepted.push(hpage)
+    let _ = wr_u64(col.view_va + (idx * 8u64), hpage)
+    let _ = wr_u32(col.header_va + 40u64, col.accepted.len().to_u32())
+    state.zone_collecting = .Some(move col)
+    1u64
+}
+
+priv fn fn_zone_configure_w(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    url_va: u64,
+) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if state.in_zone {
+        set_last_error(ERR_BUSY)
+        return
+    }
+    state.in_zone = true
+    if url_va == 0u64 {
+        state.in_zone = false
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let .Some(url_u) = checked_wide_units(url_va, INTERNET_MAX_URL_LENGTH - 1u64) else {
+        state.in_zone = false
+        set_last_error(ERR_NOACCESS)
+        return
+    }
+    if ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        state.in_zone = false
+        return
+    }
+    let cpl_va = alloc_scratch_w_str(mut state, "inetcpl.cpl")
+    let hmod = if cpl_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.LoadLibraryW, cpl_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    free_scratch(mut state, cpl_va)
+    if hmod == 0u64 {
+        state.in_zone = false
+        return
+    }
+    let entry = ShlwapiBHost.get_proc_address_guest(hmod, "AddInternetPropertySheetsEx", 0u16)
+    if entry == 0u64 {
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        state.in_zone = false
+        return
+    }
+    let prior = get_last_error()
+    let sh_va = alloc_scratch_w_str(mut state, SHLWAPI_DLL)
+    let sh_hinst = if sh_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.GetModuleHandleW, sh_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    free_scratch(mut state, sh_va)
+    set_last_error(prior)
+
+    // Scratch layout: iepsi (64) + exposed psh (96) + clean psh (96) + view pages (128) + accepted pages (128) = 512.
+    let buf = internal_heap_alloc(mut state, 512u64, true)
+    let sz_url_va = alloc_scratch_w(mut state, url_u.view_of())
+    if buf == 0u64 || sz_url_va == 0u64 {
+        free_scratch(mut state, buf)
+        free_scratch(mut state, sz_url_va)
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        state.in_zone = false
+        return
+    }
+    let iepsi = buf
+    let exposed = buf + 64u64
+    let clean = buf + 160u64
+    let view_pages = buf + 256u64
+    let acc_pages = buf + 384u64
+    let _ = wr_u32(iepsi, 0x40u32)
+    let _ = wr_u32(iepsi + 4u64, IEPSF_CONFIGURE_ZONES)
+    let _ = wr_u64(iepsi + 8u64, sz_url_va)
+    let _ = wr_u32(exposed, 0x60u32)
+    let _ = wr_u32(exposed + 4u64, PSH_PROPTITLE)
+    let _ = wr_u64(exposed + 8u64, hwnd)
+    let _ = wr_u64(exposed + 16u64, sh_hinst)
+    let _ = wr_u64(exposed + 32u64, IDS_ZONE_CAPTION)
+    let _ = wr_u64(exposed + 56u64, view_pages)
+    let _ = move_guest(clean, exposed, 0x60u64)
+
+    state.zone_collecting = .Some(ZonePageCollection { header_va: exposed, view_va: view_pages, accepted: [] })
+    let cb = vtable_token(state, VT_ZONE_ADD_PAGE)
+    let _ = ShlwapiBHost.call_guest(entry, cb, exposed, 0u64, 0u64, iepsi, 0u64, 0u64, 0u64, 0u64)
+    let prop_hinst = rd_u64(exposed + 16u64) ?? sh_hinst
+    let final_hinst = if prop_hinst == hmod || prop_hinst == sh_hinst { prop_hinst } else { sh_hinst }
+    let final_cap = rd_u64(exposed + 32u64) ?? IDS_ZONE_CAPTION
+    if std.mem.take(mut state.zone_collecting) is .Some(col) {
+        let count = col.accepted.len()
+        for i in 0u64..count {
+            let _ = wr_u64(acc_pages + (i * 8u64), col.accepted[i])
+        }
+        if count > 0u64 {
+            let _ = wr_u64(clean + 16u64, final_hinst)
+            let _ = wr_u64(clean + 32u64, final_cap)
+            let _ = wr_u32(clean + 40u64, count.to_u32())
+            let _ = wr_u64(clean + 56u64, acc_pages)
+            let cap_va: u64 = 0u64
+            if final_hinst == sh_hinst && final_cap == IDS_ZONE_CAPTION {
+                if ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_CAPTION.to_u32()) is .Some(cu) {
+                    cap_va = alloc_scratch_w(mut state, cu.view_of())
+                    if cap_va != 0u64 { let _ = wr_u64(clean + 32u64, cap_va) }
+                }
+            }
+            let ps = ShlwapiBHost.call_comctl(.PropertySheetW, clean, 0u64, 0u64, 0u64)
+            if ps == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                let err = get_last_error()
+                for i in 0u64..count {
+                    let _ = ShlwapiBHost.call_comctl(.DestroyPropertySheetPage, col.accepted[i], 0u64, 0u64, 0u64)
+                }
+                set_last_error(err)
+            }
+            free_scratch(mut state, cap_va)
+        } else if sh_hinst == 0u64 {
+            set_last_error(ERR_RESOURCE_NAME_NOT_FOUND)
+        } else {
+            match ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_NO_PAGES_TEXT) {
+                .None => set_last_error(ERR_RESOURCE_NAME_NOT_FOUND)
+                .Some(tu) => {
+                    let t_va = alloc_scratch_w(mut state, tu.view_of())
+                    let c_va = match ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_NO_PAGES_TITLE) {
+                        .Some(cu) => alloc_scratch_w(mut state, cu.view_of())
+                        .None => 0u64
+                    }
+                    let _ = ShlwapiBHost.call_user(.MessageBoxW, hwnd, t_va, c_va, 0x10u64, 0u64, 0u64)
+                    free_scratch(mut state, t_va)
+                    free_scratch(mut state, c_va)
+                }
+            }
+        }
+    }
+    free_scratch(mut state, buf)
+    free_scratch(mut state, sz_url_va)
+    let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+    state.in_zone = false
+}

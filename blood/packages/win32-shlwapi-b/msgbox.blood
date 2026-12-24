@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/wine_msgbox.rs, Wine 12.0-rc2:
+// dlls/shlwapi/ordinal.c (Copyright 1997 Marcus Meissner, 1998 Juergen Schmied,
+// 2001-2003 Jon Griffiths), dlls/shlwapi/msgbox.c (Copyright 2004 Jon Griffiths),
+// dlls/ntdll/rtlstr.c (Copyright 1996-1998 Marcus Meissner, 2000 Alexandre Julliard,
+// 2003 Thomas Mertes), and ReactOS dll/win32/shlwapi/utils.cpp (Copyright
+// 2023-2024 Katayama Hirofumi MZ).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shell message-box and modal-dialog exports (`ShellMessageBox{A,W}`,
+/// `SHMessageBoxCheck{A,W}`, `#277 SHDialogBox`, `#291/#292 SHMessageBoxCheckEx{A,W}`,
+/// `#384 SHRestrictedMessageBox`, and internal `VT_MODAL_DLG_PROC`).
+namespace win32_shlwapi_b
+
+priv const MB_FIXED_ARGS: u64 = 5u64
+priv const MB_MAX_INSERTS: u64 = 99u64
+priv const MB_MAX_BYTES: u64 = 65536u64
+priv const MB_MAX_REG_VAL: u64 = 256u64
+priv const IDC_ERR_DONT_SHOW: i32 = 0x1202i32
+priv const WM_INITDIALOG: u32 = 0x0110u32
+priv const WM_COMMAND: u32 = 0x0111u32
+priv const WM_NCDESTROY: u32 = 0x0082u32
+priv const SUPPRESS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\LowRegistry\\DontShowMeThisDialogAgain"
+priv const LEGACY_SUPPRESS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DontShowMeThisDialogAgain"
+priv const TASK_CFG_SIZE: u64 = 160u64
+
+priv fn mb_read_text(ptr: u64, wide: bool, limit: u64) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr <= 0xFFFFu64 { return (.None, ERR_INVALID_PARAMETER) }
+    if wide {
+        let .Some(units) = checked_wide_units(ptr, limit) else { return (.None, ERR_NOACCESS) }
+        if units.len() >= limit { return (.None, ERR_INSUFFICIENT_BUFFER) }
+        (.Some(units_to_str_lossy(units.view_of())), ERR_SUCCESS)
+    } else {
+        let .Some(bytes) = checked_ansi_bytes(ptr, limit) else { return (.None, ERR_NOACCESS) }
+        if bytes.len() >= limit { return (.None, ERR_INSUFFICIENT_BUFFER) }
+        (.Some(bytes_to_str_lossy(bytes.view_of())), ERR_SUCCESS)
+    }
+}
+
+priv fn mb_load_resource(
+    mut state: ShlwapiBState,
+    inst: u64,
+    id: u32,
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let slot = internal_heap_alloc(mut state, 8u64, true)
+    if slot == 0u64 { return (.None, ERR_NOT_ENOUGH_MEMORY) }
+    let len = to_i32(ShlwapiBHost.call_user(.LoadStringW, inst, id.to_u64(), slot, 0u64, 0u64, 0u64))
+    let ptr = rd_u64(slot) ?? 0u64
+    free_scratch(mut state, slot)
+    if len <= 0i32 || ptr == 0u64 { return (.None, ERR_RESOURCE_NAME_NOT_FOUND) }
+    let units = checked_wide_units(ptr, len.to_u64()) ?? []
+    (.Some(units_to_str_lossy(units.view_of())), ERR_SUCCESS)
+}
+
+priv fn mb_read_caption(
+    mut state: ShlwapiBState,
+    inst: u64,
+    owner: u64,
+    ptr: u64,
+    wide: bool,
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr >= 1u64 && ptr <= 0xFFFFu64 {
+        return mb_load_resource(mut state, inst, ptr.to_u32())
+    }
+    if owner != 0u64 {
+        let len = to_i32(ShlwapiBHost.call_user(.GetWindowTextLenW, owner, 0u64, 0u64, 0u64, 0u64, 0u64))
+        if len > 0i32 {
+            if len.to_u64() >= MB_MAX_BYTES { return (.None, ERR_INSUFFICIENT_BUFFER) }
+            let buf = internal_heap_alloc(mut state, (len.to_u64() + 1u64) * 2u64, true)
+            if buf != 0u64 {
+                let copied = to_i32(ShlwapiBHost.call_user(.GetWindowTextW, owner, buf, (len + 1i32).to_u64(), 0u64, 0u64, 0u64))
+                if copied > 0i32 {
+                    let units = checked_wide_units(buf, copied.to_u64()) ?? []
+                    free_scratch(mut state, buf)
+                    return (.Some(units_to_str_lossy(units.view_of())), ERR_SUCCESS)
+                }
+                free_scratch(mut state, buf)
+            }
+        }
+    }
+    if ptr == 0u64 {
+        (.Some(""), ERR_SUCCESS)
+    } else {
+        mb_read_text(ptr, wide, MB_MAX_BYTES)
+    }
+}
+
+@derive(Copy)
+priv struct ParsedSpec {
+    pub left: bool
+    pub plus: bool
+    pub space: bool
+    pub alt: bool
+    pub zero: bool
+    pub width: u64
+    pub width_star: bool
+    pub has_prec: bool
+    pub prec: u64
+    pub prec_star: bool
+    pub size_bits: u32
+    pub verb: u8
+    pub is_wide_str: bool
+}
+
+priv fn mb_parse_spec(spec: str, wide: bool) -> Option<(ParsedSpec, u64)> {
+    let n = spec.len()
+    if n == 0u64 || n > 30u64 { return .None }
+    for i in 0u64..n {
+        if spec.byte(i) > 0x7Fu8 { return .None }
+    }
+    let verb = spec.byte(n - 1u64)
+    let i: u64 = 0u64
+    let body_end = n - 1u64
+    let left = false
+    let plus = false
+    let space = false
+    let alt = false
+    let zero = false
+    while i < body_end {
+        let b = spec.byte(i)
+        if b == '-' { left = true }
+        else if b == '+' { plus = true }
+        else if b == ' ' { space = true }
+        else if b == '#' { alt = true }
+        else if b == '0' { zero = true }
+        else { break }
+        i += 1u64
+    }
+    let stars: u64 = 0u64
+    let width: u64 = 0u64
+    let width_star = false
+    if i < body_end && spec.byte(i) == '*' {
+        width_star = true
+        stars += 1u64
+        i += 1u64
+    } else {
+        while i < body_end && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+            width = (width * 10u64) + (spec.byte(i) - '0').to_u64()
+            if width > 65535u64 { return .None }
+            i += 1u64
+        }
+    }
+    let has_prec = false
+    let prec: u64 = 0u64
+    let prec_star = false
+    if i < body_end && spec.byte(i) == '.' {
+        has_prec = true
+        i += 1u64
+        if i < body_end && spec.byte(i) == '*' {
+            prec_star = true
+            stars += 1u64
+            i += 1u64
+        } else {
+            while i < body_end && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+                prec = (prec * 10u64) + (spec.byte(i) - '0').to_u64()
+                if prec > 65535u64 { return .None }
+                i += 1u64
+            }
+        }
+    }
+    let len_str = spec[i..body_end].clone()
+    if verb == 's' || verb == 'S' || verb == 'c' || verb == 'C' {
+        let lower = if len_str == "" {
+            verb == 's' || verb == 'c'
+        } else if len_str == "h" {
+            !wide
+        } else if len_str == "w" || len_str == "l" {
+            wide
+        } else {
+            return .None
+        }
+        let norm_v = if verb == 's' || verb == 'S' { 's' } else { 'c' }
+        let is_wide_str = if wide { lower } else { !lower }
+        return .Some((ParsedSpec {
+            left, plus, space, alt, zero, width, width_star, has_prec, prec, prec_star,
+            size_bits: 0u32, verb: norm_v, is_wide_str,
+        }, stars))
+    }
+    if verb == 'u' || verb == 'i' || verb == 'd' || verb == 'x' || verb == 'X' || verb == 'o' || verb == 'p' {
+        let bits: u32 = match len_str {
+            "hh" => 8u32
+            "h" => 16u32
+            "" | "l" | "I32" => 32u32
+            "ll" | "I" | "I64" | "z" => 64u32
+            _ => { return .None }
+        }
+        if verb == 'p' { bits = 64u32 }
+        return .Some((ParsedSpec {
+            left, plus, space, alt, zero, width, width_star, has_prec, prec, prec_star,
+            size_bits: bits, verb, is_wide_str: false,
+        }, stars))
+    }
+    .None
+}
+
+priv fn fmt_uint_base(val: u64, base: u64, upper: bool) -> str {
+    if val == 0u64 { return "0" }
+    let digits: Vec<u8> = []
+    let v = val
+    while v > 0u64 {
+        let d = (v % base).to_u8()
+        let ch = if d < 10u8 { '0' + d } else if upper { 'A' + (d - 10u8) } else { 'a' + (d - 10u8) }
+        digits.push(ch)
+        v = v / base
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+priv fn mb_pad(prefix: str, body: str, left: bool, zero: bool, width: u64, char_len: u64) -> str {
+    let total = prefix.len() + char_len
+    if total >= width { return "${prefix}${body}" }
+    let pad = width - total
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + body.len() + pad)
+    if left {
+        out.push_str(prefix)
+        out.push_str(body)
+        for _ in 0u64..pad { out.push_byte(' ') }
+    } else if zero {
+        out.push_str(prefix)
+        for _ in 0u64..pad { out.push_byte('0') }
+        out.push_str(body)
+    } else {
+        for _ in 0u64..pad { out.push_byte(' ') }
+        out.push_str(prefix)
+        out.push_str(body)
+    }
+    (try out.to_str()).ok() ?? "${prefix}${body}"
+}
+
+priv fn mb_render_spec(
+    sp: ParsedSpec,
+    width_val: u64,
+    left_flag: bool,
+    prec_val: u64,
+    has_prec: bool,
+    val: u64,
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if sp.verb == 's' {
+        let text = if val == 0u64 {
+            "(null)"
+        } else {
+            let (opt, err) = mb_read_text(val, sp.is_wide_str, MB_MAX_BYTES)
+            let .Some(s) = opt else { return (.None, err) }
+            s
+        }
+        let clipped = if has_prec {
+            let units = str_to_units(text)
+            if units.len() > prec_val {
+                units_to_str_lossy(units.slice(0u64, prec_val).view_of())
+            } else {
+                text
+            }
+        } else {
+            text
+        }
+        let clen = str_to_units(clipped).len()
+        return (.Some(mb_pad("", clipped, left_flag, false, width_val, clen)), ERR_SUCCESS)
+    }
+    if sp.verb == 'c' {
+        let ch_str = if sp.is_wide_str {
+            let u = (val & 0xFFFFu64).to_u16()
+            if u == 0u16 { "" } else { units_to_str_lossy([u]) }
+        } else {
+            let b = (val & 0xFFu64).to_u8()
+            if b == 0u8 { "" } else { bytes_to_str_lossy([b]) }
+        }
+        let clen = if ch_str.is_empty() { 0u64 } else { 1u64 }
+        return (.Some(mb_pad("", ch_str, left_flag, false, width_val, clen)), ERR_SUCCESS)
+    }
+    if sp.verb == 'p' {
+        let digits = fmt_uint_base(val, 16u64, true)
+        let pad_z = if digits.len() < 16u64 { 16u64 - digits.len() } else { 0u64 }
+        let b = std.bytes.Bytes.with_capacity(16u64)
+        for _ in 0u64..pad_z { b.push_byte('0') }
+        b.push_str(digits)
+        let body = (try b.to_str()).ok() ?? digits
+        return (.Some(mb_pad("", body, left_flag, false, width_val, body.len())), ERR_SUCCESS)
+    }
+    let prefix = ""
+    let mag: u64 = 0u64
+    if sp.verb == 'd' || sp.verb == 'i' {
+        let sv: i64 = match sp.size_bits {
+            8u32 => u8_to_i64((val & 0xFFu64).to_u8())
+            16u32 => u16_to_i64((val & 0xFFFFu64).to_u16())
+            32u32 => to_i32(val).to_i64()
+            _ => val.cast_signed()
+        }
+        if sv < 0i64 {
+            prefix = "-"
+            mag = wrap_sub_u64(0u64, sv.cast_unsigned())
+        } else {
+            if sp.plus { prefix = "+" } else if sp.space { prefix = " " }
+            mag = sv.cast_unsigned()
+        }
+    } else {
+        mag = match sp.size_bits {
+            8u32 => val & 0xFFu64
+            16u32 => val & 0xFFFFu64
+            32u32 => val & 0xFFFF_FFFFu64
+            _ => val
+        }
+    }
+    let base: u64 = if sp.verb == 'o' { 8u64 } else if sp.verb == 'x' || sp.verb == 'X' { 16u64 } else { 10u64 }
+    let upper = sp.verb == 'X'
+    if sp.alt && mag != 0u64 {
+        if sp.verb == 'x' { prefix = "0x" }
+        else if sp.verb == 'X' { prefix = "0X" }
+    }
+    let raw_digits = if has_prec && prec_val == 0u64 && mag == 0u64 {
+        if sp.alt && sp.verb == 'o' { "0" } else { "" }
+    } else {
+        fmt_uint_base(mag, base, upper)
+    }
+    if sp.alt && sp.verb == 'o' && mag != 0u64 && (!has_prec || prec_val <= raw_digits.len()) {
+        raw_digits = "0${raw_digits}"
+    }
+    let body = if has_prec && raw_digits.len() < prec_val {
+        let pz = prec_val - raw_digits.len()
+        let b = std.bytes.Bytes.with_capacity(prec_val)
+        for _ in 0u64..pz { b.push_byte('0') }
+        b.push_str(raw_digits)
+        (try b.to_str()).ok() ?? raw_digits
+    } else {
+        raw_digits
+    }
+    let use_zero = sp.zero && !left_flag && !has_prec
+    (.Some(mb_pad(prefix, body, left_flag, use_zero, width_val, body.len())), ERR_SUCCESS)
+}
+
+priv fn mb_normalize_newlines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            if i + 1u64 < n && s.byte(i + 1u64) == '\n' { i += 2u64 } else { i += 1u64 }
+        } else if b == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn mb_format_text(
+    fmt_in: str,
+    wide: bool,
+    a: Win64Args,
+    base_slot: u64,
+    available: u64,
+) -> (Option<str>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let logical: Vec<u64> = []
+    for _ in 0u64..(MB_MAX_INSERTS + 2u64) { logical.push(0u64) }
+    let last: u64 = 0u64
+    let next: u64 = 0u64
+    let fmt = mb_normalize_newlines(fmt_in)
+    let out = std.bytes.Bytes.with_capacity(fmt.len())
+    let n = fmt.len()
+    let i: u64 = 0u64
+    let str_bytes: u64 = 0u64
+    while i < n {
+        let b = fmt.byte(i)
+        if b != '%' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { return (.None, ERR_INVALID_PARAMETER) }
+        let ch = fmt.byte(i)
+        i += 1u64
+        if ch == '0' {
+            break
+        } else if ch == 'n' {
+            out.push_str("\r\n")
+        } else if ch == 'r' {
+            out.push_byte('\r')
+        } else if ch == 't' {
+            out.push_byte('\t')
+        } else if ch == 'b' {
+            out.push_byte(' ')
+        } else if ch >= '1' && ch <= '9' {
+            let idx = (ch - '0').to_u64()
+            if i < n && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' {
+                idx = (idx * 10u64) + (fmt.byte(i) - '0').to_u64()
+                i += 1u64
+            }
+            let spec = "s"
+            if i < n && fmt.byte(i) == '!' {
+                i += 1u64
+                let start = i
+                while i < n && fmt.byte(i) != '!' { i += 1u64 }
+                if i >= n { return (.None, ERR_INVALID_PARAMETER) }
+                spec = fmt[start..i].clone()
+                i += 1u64
+            }
+            let .Some((sp, stars)) = mb_parse_spec(spec, wide) else {
+                return (.None, ERR_INVALID_PARAMETER)
+            }
+            // Fetch logical slot + optional star slots (Wine ntdll/rtlstr.c va_list semantics).
+            let vals: [u64; 3] = [0u64, 0u64, 0u64]
+            if idx == 0u64 || idx > (MB_MAX_INSERTS + 2u64) { return (.None, ERR_INVALID_PARAMETER) }
+            while last < idx {
+                if next >= available { return (.None, ERR_INVALID_PARAMETER) }
+                logical[last] = next
+                last += 1u64
+                next += 1u64
+            }
+            let .Some(v0) = a.arg_checked(base_slot + logical[idx - 1u64]) else { return (.None, ERR_NOACCESS) }
+            vals[0] = v0
+            if stars != 0u64 {
+                if stars == 2u64 {
+                    if last >= (MB_MAX_INSERTS + 2u64) || next >= available { return (.None, ERR_INVALID_PARAMETER) }
+                    logical[last] = next
+                    let p1 = next
+                    last += 1u64
+                    next += 1u64
+                    let .Some(v1) = a.arg_checked(base_slot + p1) else { return (.None, ERR_NOACCESS) }
+                    vals[1] = v1
+                }
+                last -= 1u64
+                if next >= available { return (.None, ERR_INVALID_PARAMETER) }
+                logical[last] = next
+                let pv = next
+                last += 1u64
+                next += 1u64
+                let .Some(v_end) = a.arg_checked(base_slot + pv) else { return (.None, ERR_NOACCESS) }
+                vals[stars] = v_end
+                for k in 0u64..stars {
+                    let sv = to_i32(vals[k])
+                    let mag = if sv < 0i32 { wrap_sub_u64(0u64, sv.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64 } else { sv.to_u64() }
+                    if mag > 65535u64 { return (.None, ERR_INVALID_PARAMETER) }
+                }
+            }
+            let eff_width = sp.width
+            let eff_left = sp.left
+            let eff_prec = sp.prec
+            let eff_has_prec = sp.has_prec
+            let si: u64 = 0u64
+            if sp.width_star {
+                let sv = to_i32(vals[si])
+                si += 1u64
+                if sv < 0i32 {
+                    eff_left = true
+                    eff_width = wrap_sub_u64(0u64, sv.cast_unsigned().to_u64()) & 0xFFFF_FFFFu64
+                } else {
+                    eff_width = sv.to_u64()
+                }
+            }
+            if sp.prec_star {
+                let sv = to_i32(vals[si])
+                if sv < 0i32 {
+                    eff_has_prec = false
+                    eff_prec = 0u64
+                } else {
+                    eff_has_prec = true
+                    eff_prec = sv.to_u64()
+                }
+            }
+            let payload = vals[stars]
+            let (rendered_opt, rerr) = mb_render_spec(sp, eff_width, eff_left, eff_prec, eff_has_prec, payload)
+            let .Some(rendered) = rendered_opt else { return (.None, rerr) }
+            if sp.verb == 's' && payload != 0u64 && spec.len() == 1u64 {
+                str_bytes += if wide { str_to_units(rendered).len() * 2u64 } else { rendered.len() }
+                if str_bytes >= MB_MAX_BYTES { return (.None, ERR_INSUFFICIENT_BUFFER) }
+            }
+            out.push_str(rendered)
+        } else {
+            out.push_byte(ch)
+        }
+        if out.len() >= MB_MAX_BYTES {
+            return (.None, ERR_INSUFFICIENT_BUFFER)
+        }
+    }
+    (.Some((try out.to_str()).ok() ?? ""), ERR_SUCCESS)
+}
+
+priv fn fn_shell_message_box(
+    mut state: ShlwapiBState,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let inst = a.rcx
+    let owner = a.rdx
+    let text_ptr = a.r8
+    let title_ptr = a.r9
+    let .Some(style_raw) = a.arg_checked(4u64) else {
+        set_last_error(ERR_NOACCESS)
+        return 0i32
+    }
+    let style = to_u32(style_raw)
+    let avail = MB_MAX_INSERTS + 2u64
+    if a.stack_args_va != 0u64 {
+        if ShlwapiBHost.heap_size(a.stack_args_va, false) is .Some(bytes) {
+            let extra = if bytes >= 8u64 { (bytes / 8u64) - 1u64 } else { 0u64 }
+            if extra < avail { avail = extra }
+        }
+    } else {
+        avail = 0u64
+    }
+    let (fmt_opt, ferr) = if text_ptr <= 0xFFFFu64 {
+        mb_load_resource(mut state, inst, text_ptr.to_u32())
+    } else {
+        mb_read_text(text_ptr, wide, MB_MAX_BYTES)
+    }
+    let .Some(fmt) = fmt_opt else {
+        set_last_error(ferr)
+        return 0i32
+    }
+    let (body_opt, berr) = mb_format_text(fmt, wide, a, MB_FIXED_ARGS, avail)
+    let .Some(body) = body_opt else {
+        set_last_error(berr)
+        return 0i32
+    }
+    let (title_opt, terr) = mb_read_caption(mut state, inst, owner, title_ptr, wide)
+    let .Some(title) = title_opt else {
+        set_last_error(terr)
+        return 0i32
+    }
+    if wide {
+        let t_va = alloc_scratch_w_str(mut state, body)
+        let c_va = alloc_scratch_w_str(mut state, title)
+        let r = to_i32(ShlwapiBHost.call_user(.MessageBoxW, owner, t_va, c_va, style.to_u64(), 0u64, 0u64))
+        free_scratch(mut state, t_va)
+        free_scratch(mut state, c_va)
+        r
+    } else {
+        let t_va = alloc_scratch_a_str(mut state, body)
+        let c_va = alloc_scratch_a_str(mut state, title)
+        let r = to_i32(ShlwapiBHost.call_user(.MessageBoxA, owner, t_va, c_va, style.to_u64(), 0u64, 0u64))
+        free_scratch(mut state, t_va)
+        free_scratch(mut state, c_va)
+        r
+    }
+}
+
+priv fn mb_suppression_id(ptr: u64, wide: bool) -> (Option<Vec<u16>>, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let lim = if wide { MB_MAX_REG_VAL } else { MB_MAX_REG_VAL * 3u64 }
+    let (opt, err) = mb_read_text(ptr, wide, lim)
+    let .Some(s) = opt else { return (.None, err) }
+    let units = str_to_units_z(s)
+    if units.len() <= 1u64 || units.len() > MB_MAX_REG_VAL {
+        return (.None, ERR_INVALID_PARAMETER)
+    }
+    (.Some(move units), ERR_SUCCESS)
+}
+
+priv fn mb_is_suppressed(mut state: ShlwapiBState, id_z: [u16]) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let leg_va = alloc_scratch_w_str(mut state, LEGACY_SUPPRESS_KEY)
+    let mod_va = alloc_scratch_w_str(mut state, SUPPRESS_KEY)
+    let id_va = alloc_scratch_w(mut state, id_z)
+    let fallback = ShlwapiBHost.call_reg(.SHRegGetBoolUSValueW, leg_va, id_va, 0u64, 1u64, 0u64, 0u64)
+    let cur = ShlwapiBHost.call_reg(.SHRegGetBoolUSValueW, mod_va, id_va, 0u64, fallback, 0u64, 0u64)
+    free_scratch(mut state, leg_va)
+    free_scratch(mut state, mod_va)
+    free_scratch(mut state, id_va)
+    to_i32(cur) == WIN_FALSE
+}
+
+priv fn mb_set_suppressed(mut state: ShlwapiBState, id_z: [u16]) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let mod_va = alloc_scratch_w_str(mut state, SUPPRESS_KEY)
+    let id_va = alloc_scratch_w(mut state, id_z)
+    let zero_va = internal_heap_alloc(mut state, 4u64, true)
+    if mod_va != 0u64 && id_va != 0u64 && zero_va != 0u64 {
+        let _ = ShlwapiBHost.call_reg(.SHSetValueW, HKEY_CURRENT_USER, mod_va, id_va, REG_DWORD.to_u64(), zero_va, 4u64)
+    }
+    free_scratch(mut state, mod_va)
+    free_scratch(mut state, id_va)
+    free_scratch(mut state, zero_va)
+}
+
+priv fn fn_sh_message_box_check(
+    mut state: ShlwapiBState,
+    owner: u64,
+    body_ptr: u64,
+    title_ptr: u64,
+    style: u32,
+    fallback: i32,
+    name_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
+    let .Some(id_z) = id_opt else {
+        set_last_error(ierr)
+        return -1i32
+    }
+    if mb_is_suppressed(mut state, id_z.view_of()) { return fallback }
+    let (body_opt, berr) = mb_read_text(body_ptr, wide, MB_MAX_BYTES)
+    let .Some(body) = body_opt else {
+        set_last_error(berr)
+        return -1i32
+    }
+    let title = if title_ptr == 0u64 {
+        "Error!"
+    } else {
+        let (topt, terr) = mb_read_text(title_ptr, wide, MB_MAX_BYTES)
+        let .Some(ts) = topt else {
+            set_last_error(terr)
+            return -1i32
+        }
+        ts
+    }
+    if (style & 0xFFFF_FF00u32) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let buttons: u32 = match style & 0xFu32 {
+        0u32 => 1u32
+        1u32 => 9u32
+        4u32 => 6u32
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return -1i32
+        }
+    }
+    let icon: u64 = match style & 0xF0u32 {
+        0u32 => 0u64
+        0x10u32 => 0xFFFEu64
+        0x20u32 | 0x40u32 => 0xFFFDu64
+        0x30u32 => 0xFFFFu64
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return -1i32
+        }
+    }
+    let cfg_va = internal_heap_alloc(mut state, TASK_CFG_SIZE + 8u64, true)
+    let t_va = alloc_scratch_w_str(mut state, title)
+    let b_va = alloc_scratch_w_str(mut state, body)
+    let chk_va = alloc_scratch_w_str(mut state, "Don't show me this message again")
+    if cfg_va == 0u64 || t_va == 0u64 || b_va == 0u64 || chk_va == 0u64 {
+        free_scratch(mut state, cfg_va)
+        free_scratch(mut state, t_va)
+        free_scratch(mut state, b_va)
+        free_scratch(mut state, chk_va)
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return -1i32
+    }
+    let _ = wr_u32(cfg_va, TASK_CFG_SIZE.to_u32())
+    let _ = wr_u64(cfg_va + 4u64, owner)
+    let _ = wr_u32(cfg_va + 20u64, 8u32)
+    let _ = wr_u32(cfg_va + 24u64, buttons)
+    let _ = wr_u64(cfg_va + 28u64, t_va)
+    let _ = wr_u64(cfg_va + 36u64, icon)
+    let _ = wr_u64(cfg_va + 52u64, b_va)
+    let _ = wr_u64(cfg_va + 92u64, chk_va)
+    let btn_out = cfg_va + TASK_CFG_SIZE
+    let chk_out = cfg_va + TASK_CFG_SIZE + 4u64
+    let hr = to_i32(ShlwapiBHost.call_comctl(.TaskDialogIndirect, cfg_va, btn_out, 0u64, chk_out))
+    let btn = (rd_u32(btn_out) ?? 0u32).cast_signed()
+    let checked = (rd_u32(chk_out) ?? 0u32).cast_signed()
+    free_scratch(mut state, cfg_va)
+    free_scratch(mut state, t_va)
+    free_scratch(mut state, b_va)
+    free_scratch(mut state, chk_va)
+    if hr < 0i32 {
+        let code = if (hr.cast_unsigned() >> 16u32) == 0x8007u32 {
+            hr.cast_unsigned() & 0xFFFFu32
+        } else {
+            ERR_INVALID_DATA
+        }
+        set_last_error(code)
+        return -1i32
+    }
+    if btn != 1i32 && btn != 2i32 && btn != 6i32 && btn != 7i32 {
+        set_last_error(ERR_INVALID_DATA)
+        return -1i32
+    }
+    if checked != WIN_FALSE {
+        mb_set_suppressed(mut state, id_z.view_of())
+    }
+    btn
+}
+
+priv fn fn_sh_restricted_message_box(
+    mut state: ShlwapiBState,
+    owner: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let prior = get_last_error()
+    let dll_va = alloc_scratch_w_str(mut state, SHLWAPI_DLL)
+    let inst = if dll_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.GetModuleHandleW, dll_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    free_scratch(mut state, dll_va)
+    let body = "This operation has been cancelled due to restrictions in effect on this computer. Please contact your system administrator."
+    if inst != 0u64 {
+        let (opt, _) = mb_load_resource(mut state, inst, 283u32)
+        if opt is .Some(s) { body = s }
+    }
+    let title = if owner == 0u64 {
+        let def_t = "Restrictions"
+        if inst != 0u64 {
+            let (opt, _) = mb_load_resource(mut state, inst, 284u32)
+            if opt is .Some(s) { def_t = s }
+        }
+        def_t
+    } else {
+        let (opt, _) = mb_read_caption(mut state, inst, owner, 0u64, true)
+        opt ?? ""
+    }
+    set_last_error(prior)
+    let b_va = alloc_scratch_w_str(mut state, body)
+    let t_va = alloc_scratch_w_str(mut state, title)
+    let r = to_i32(ShlwapiBHost.call_user(.MessageBoxW, owner, b_va, t_va, 0x10u64, 0u64, 0u64))
+    free_scratch(mut state, b_va)
+    free_scratch(mut state, t_va)
+    r
+}
+
+priv fn modal_find_idx(state: ShlwapiBState, hwnd: u64, msg: u32, lp: u64) -> Option<u64> {
+    let i = state.modals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.modals[i].hwnd == 0u64 && state.modals[i].token == lp { return .Some(i) }
+        } else if state.modals[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn vt_modal_dlg_proc(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if hwnd == 0u64 || ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return 0u64
+    }
+    let .Some(idx) = modal_find_idx(state, hwnd, msg, lp) else { return 0u64 }
+    let is_check = state.modals[idx].is_check
+    let cb = state.modals[idx].callback
+    let init = state.modals[idx].init
+    let check_name = clone_units(state.modals[idx].check_name_z.view_of())
+    if !is_check {
+        let lp_eff = lp
+        if msg == WM_INITDIALOG {
+            state.modals[idx].hwnd = hwnd
+            lp_eff = init
+        } else if msg == WM_NCDESTROY {
+            state.modals[idx].hwnd = 0u64
+        }
+        if cb != 0u64 && ShlwapiBHost.has_guest_dispatcher() && ShlwapiBHost.is_validated_wndproc(cb) {
+            let r = ShlwapiBHost.call_guest(cb, init, hwnd, msg.to_u64(), wp, lp_eff, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            if r != 0u64 { return r }
+        }
+        if msg == WM_INITDIALOG { return 1u64 }
+        if msg == WM_COMMAND && (wp & 0xFFFFu64) != 9u64 {
+            let id = wp & 0xFFFFu64
+            let btn = ShlwapiBHost.call_user(.GetDlgItem, hwnd, id, 0u64, 0u64, 0u64, 0u64)
+            if btn != 0u64 {
+                let code = ShlwapiBHost.call_user(.SendMessageA, btn, 0x87u64, 0u64, 0u64, 0u64, 0u64)
+                if (code & 0x30u64) != 0u64 {
+                    let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, id, 0u64, 0u64, 0u64, 0u64)
+                    return 1u64
+                }
+            }
+        }
+        return 0u64
+    }
+    if msg == WM_INITDIALOG {
+        state.modals[idx].hwnd = hwnd
+        return if cb == 0u64 { 1u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, init) }
+    }
+    if msg == WM_COMMAND {
+        let low = (wp & 0xFFFFu64).to_u16()
+        let norm_id: u64 = if low == 1u16 || low == 6u16 {
+            1u64
+        } else if low == 2u16 || low == 7u16 {
+            2u64
+        } else {
+            return if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, lp) }
+        }
+        let normalized = (wp & 0xFFFF_0000u64) | norm_id
+        if ShlwapiBHost.call_user(.IsDlgButtonChecked, hwnd, IDC_ERR_DONT_SHOW.to_u64(), 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            mb_set_suppressed(mut state, check_name.view_of())
+        }
+        let handled = if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, normalized, lp) }
+        if handled == 0u64 {
+            let _ = ShlwapiBHost.call_user(.EndDialog, hwnd, normalized, 0u64, 0u64, 0u64, 0u64)
+        }
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        state.modals[idx].hwnd = 0u64
+    }
+    if cb == 0u64 { 0u64 } else { ShlwapiBHost.dispatch_wndproc(cb, hwnd, msg, wp, lp) }
+}
+
+priv fn fn_sh_dialog_box(
+    mut state: ShlwapiBState,
+    inst: u64,
+    tmpl: u64,
+    owner: u64,
+    callback: u64,
+    ctx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return neg1
+    }
+    if callback != 0u64 && (!ShlwapiBHost.has_guest_dispatcher() || !ShlwapiBHost.is_validated_wndproc(callback)) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return neg1
+    }
+    if tmpl > 0xFFFFu64 {
+        let (opt, _) = mb_read_text(tmpl, false, 260u64)
+        if opt.is_none() {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return neg1
+        }
+    }
+    let token = state.modals.len() + 1u64
+    state.modals.push(ModalEntry {
+        token, is_check: false, check_name_z: [], callback, init: ctx, hwnd: 0u64,
+    })
+    let thunk = vtable_token(state, VT_MODAL_DLG_PROC)
+    let ret = ShlwapiBHost.call_user(.DialogBoxParamA, inst, tmpl, owner, thunk, token, 0u64)
+    let _ = (try state.modals.pop()).ok()
+    ret
+}
+
+priv fn fn_sh_message_box_check_ex(
+    mut state: ShlwapiBState,
+    owner: u64,
+    inst: u64,
+    tmpl: u64,
+    callback: u64,
+    param: u64,
+    fallback: u64,
+    name_ptr: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let neg1 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let (id_opt, ierr) = mb_suppression_id(name_ptr, wide)
+    let .Some(id_z) = id_opt else {
+        set_last_error(ierr)
+        return neg1
+    }
+    if mb_is_suppressed(mut state, id_z.view_of()) { return fallback }
+    let thunk = vtable_token(state, VT_MODAL_DLG_PROC)
+    if ShlwapiBHost.call_user(.CanInvokeGuestHooks, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        || (callback != 0u64 && (callback == thunk || !ShlwapiBHost.valid_dialog_proc(callback)))
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return neg1
+    }
+    let tmpl_scratch: u64 = 0u64
+    let res_va = tmpl
+    if tmpl > 0xFFFFu64 {
+        let (topt, terr) = mb_read_text(tmpl, wide, 260u64)
+        let .Some(ts) = topt else {
+            set_last_error(terr)
+            return neg1
+        }
+        tmpl_scratch = alloc_scratch_w_str(mut state, ts)
+        if tmpl_scratch == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return neg1
+        }
+        res_va = tmpl_scratch
+    }
+    let token = state.modals.len() + 1u64
+    state.modals.push(ModalEntry {
+        token, is_check: true, check_name_z: move id_z, callback, init: param, hwnd: 0u64,
+    })
+    let ret = ShlwapiBHost.call_user(.DialogBoxParamW, inst, res_va, owner, thunk, token, 0u64)
+    let _ = (try state.modals.pop()).ok()
+    free_scratch(mut state, tmpl_scratch)
+    ret
+}

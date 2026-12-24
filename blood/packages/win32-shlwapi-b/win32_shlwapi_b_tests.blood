@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/ unit tests, Wine 12.0-rc2
+// dlls/shlwapi/tests/, and ReactOS modules/rostests/apitests/shlwapi/
+// (Copyright 1997-2024 Wine & ReactOS authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Comprehensive unit tests for `win32_shlwapi_b` (`shlwapi.dll` part B).
+namespace win32_shlwapi_b
+
+priv fn call_name(
+    mut state: ShlwapiBState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_ord(
+    mut state: ShlwapiBState,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_ord_args(
+    mut state: ShlwapiBState,
+    ord: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn read_str_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { ShlwapiBHost.Unavailable } {
+        let b = checked_ansi_bytes(va, max_len) ?? []
+        bytes_to_str_lossy(b.view_of())
+    }
+}
+
+priv fn read_str_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { ShlwapiBHost.Unavailable } {
+        let u = checked_wide_units(va, max_len) ?? []
+        units_to_str_lossy(u.view_of())
+    }
+}
+
+priv fn com_invoke(
+    mut state: ShlwapiBState,
+    obj: u64,
+    slot: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = rd_u64(obj) ?? 0u64
+    let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
+    let .Some(r) = dispatch_va(mut state, fn_va, Win64Args.from_regs(obj, a0, a1, a2, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    let _ = a3
+    r
+}
+
+priv fn com_invoke5(
+    mut state: ShlwapiBState,
+    obj: u64,
+    slot: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = rd_u64(obj) ?? 0u64
+    let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
+    let stk = state.alloc_guest(8u64, false)
+    let _ = wr_u64(stk, a3)
+    let .Some(r) = dispatch_va(mut state, fn_va, Win64Args.from_regs(obj, a0, a1, a2, stk)) else {
+        assert false
+        return 0u64
+    }
+    let _ = state.free_guest(stk)
+    r
+}
+
+test "registration counts, ordinal hiding, aliases, overlap, and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_0900_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 245u64
+        assert NAMED_EXPORT_COUNT == 45u64
+        assert ORDINAL_ONLY_EXPORT_COUNT == 200u64
+        assert FIXED_ORDINAL_COUNT == 220u64
+        assert DISPATCH_END == DISPATCH_BASE + (245u64 * 16u64)
+        assert (WAIT_HANDLE_BASE >> 56u64) == 0u64
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+        assert !reg.contains_direct(SHLWAPI_DLL, .Name("QISearch"))
+
+        register_exports(mut reg)
+        let named_cnt: u64 = 0u64
+        let ord_cnt: u64 = 0u64
+        let dual_cnt: u64 = 0u64
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(tok) = export_token(id) else {
+                assert false
+                return
+            }
+            assert is_dispatch_va(tok)
+            if export_name_by_id(id) is .Some(nm) {
+                named_cnt += 1u64
+                assert export_id_by_name(nm) == .Some(id)
+                assert reg.contains_direct(SHLWAPI_DLL, .Name(nm))
+                if ordinal_for_id(id) is .Some(o) {
+                    dual_cnt += 1u64
+                    ord_cnt += 1u64
+                    assert export_id_by_ordinal(o) == .Some(id)
+                    assert reg.contains_direct(SHLWAPI_DLL, .Ordinal(o))
+                }
+            } else {
+                let .Some(o) = ordinal_for_id(id) else {
+                assert false
+                return
+            }
+                ord_cnt += 1u64
+                assert export_id_by_ordinal(o) == .Some(id)
+                assert reg.contains_direct(SHLWAPI_DLL, .Ordinal(o))
+                assert export_label_by_id(id) == .Some("#${o}")
+            }
+        }
+        assert named_cnt == 45u64
+        assert dual_cnt == 20u64
+        assert ord_cnt == 220u64
+
+        // Ordinal-only names and "#N" strings must never be exposed by name.
+        let hidden: [str; 8] = [
+            "#179", "SHMenuIndexFromID", "#13", "RegisterDefaultAcceptHeaders",
+            "ZoneConfigureW", "SHMessageBoxHelpW", "SHConvertGraphicsFile", "SHRegisterValidateTemplate",
+        ]
+        for h in hidden {
+            assert !reg.contains_direct(SHLWAPI_DLL, .Name(h.clone()))
+            assert export_id_by_name(h).is_none()
+        }
+
+        // Zero overlap with the 8 shcore mirrors and win32-com-shell shlwapi exports.
+        let forbidden_names: [str; 12] = [
+            "SHCreateMemStream", "IUnknown_AtomicRelease", "IUnknown_QueryService", "IStream_Read",
+            "IUnknown_Set", "IStream_Write", "IStream_Reset", "IStream_Size",
+            "PathCombineW", "PathFindFileNameW", "StrCmpIW", "StrStrIW",
+        ]
+        for fnm in forbidden_names {
+            assert !reg.contains_direct(SHLWAPI_DLL, .Name(fnm.clone()))
+        }
+        let forbidden_ords: [u16; 11] = [12u16, 169u16, 176u16, 184u16, 199u16, 212u16, 213u16, 214u16, 272u16, 293u16, 420u16]
+        for fo in forbidden_ords {
+            assert !reg.contains_direct(SHLWAPI_DLL, .Ordinal(fo))
+        }
+
+        // Alias pairs share targets across distinct dense slots.
+        assert export_id_by_name("GetMenuPosFromID") != export_id_by_ordinal(179u16)
+        assert export_id_by_ordinal(496u16) != export_id_by_ordinal(529u16)
+        assert export_id_by_ordinal(497u16) != export_id_by_ordinal(530u16)
+
+        // Dispatch VA bounds.
+        assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+        assert !is_dispatch_va(DISPATCH_END)
+        assert is_dispatch_va(VTABLE_BASE)
+        assert is_dispatch_va(VTABLE_BASE + (31u64 * 16u64))
+        assert !is_dispatch_va(VTABLE_BASE + (32u64 * 16u64))
+
+        // Idempotent destroy and post-destroy dispatch returning .None.
+        let state = ShlwapiBState.new()
+        assert !state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_va(mut state, VTABLE_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "fail-closed defaults under ShlwapiBHost.Unavailable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        assert call_ord(mut state, 258u16, 1u64, 0x1000u64, 0u64, 0u64) == 0u64
+        assert get_last_error() == ERR_INVALID_PARAMETER
+        assert call_name(mut state, "SHCreateShellPalette", 0u64, 0u64, 0u64, 0u64) == 0u64
+        let out_va = state.alloc_guest(32u64, true)
+        assert to_i32(call_name(mut state, "SHGetInverseCMAP", out_va, 8u64, 0u64, 0u64)) < 0i32
+        assert call_ord(mut state, 395u16, 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert call_ord(mut state, 397u16, 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert call_ord(mut state, 483u16, 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert to_i32(call_ord(mut state, 550u16, 1u64, out_va, out_va + 16u64, 0u64)) < 0i32
+        let p_from = alloc_scratch_w_str(mut state, "C:\\a.bmp")
+        let p_to = alloc_scratch_w_str(mut state, "C:\\b.png")
+        assert to_i32(call_ord(mut state, 488u16, p_from, p_to, 0u64, 0u64)) == E_NOTIMPL
+        set_last_error(0u32)
+        let _ = call_ord(mut state, 383u16, 0u64, 0u64, 0u64, 0u64)
+        assert get_last_error() == ERR_INVALID_PARAMETER
+    }
+}
+
+test "display formatting and HLS/RGB conversions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        let hls = state.alloc_guest(10u64, true)
+        let _ = call_name(mut state, "ColorRGBToHLS", 0x0000_00FFu64, hls + 1u64, hls + 3u64, hls + 5u64)
+        assert (rd_u16(hls + 1u64) ?? 999u16) == 0u16
+        assert (rd_u16(hls + 3u64) ?? 999u16) == 120u16
+        assert (rd_u16(hls + 5u64) ?? 999u16) == 240u16
+        assert call_name(mut state, "ColorHLSToRGB", 0u64, 120u64, 240u64, 0u64) == 0x0000_00FFu64
+        assert call_name(mut state, "ColorHLSToRGB", 160u64, 120u64, 0u64, 0u64) == 0x007F_7F7Fu64
+
+        let buf = state.alloc_guest(128u64, true)
+        assert call_name(mut state, "StrFormatKBSizeA", 0u64, buf, 64u64, 0u64) == buf
+        assert read_str_a(buf, 64u64) == "0 KB"
+        assert call_name(mut state, "StrFormatKBSizeA", 1u64, buf, 64u64, 0u64) == buf
+        assert read_str_a(buf, 64u64) == "1 KB"
+        assert call_name(mut state, "StrFormatKBSizeW", std.i64.MAX.cast_unsigned(), buf, 64u64, 0u64) == buf
+        assert read_str_w(buf, 64u64) == "9,007,199,254,740,992 KB"
+        let neg2048 = (-2048i64).cast_unsigned()
+        assert call_name(mut state, "StrFormatKBSizeA", neg2048, buf, 64u64, 0u64) == buf
+        assert read_str_a(buf, 64u64) == "-2 KB"
+
+        assert to_i32(call_name(mut state, "StrFormatByteSizeEx", 1536u64, 1u64, buf, 64u64)) == S_OK
+        assert read_str_w(buf, 64u64) == "1.50 KB"
+        assert to_i32(call_name(mut state, "StrFormatByteSizeEx", 1536u64, 3u64, buf, 64u64)) == E_INVALIDARG
+        assert call_name(mut state, "StrFormatByteSizeA", 512u64, buf, 64u64, 0u64) == buf
+        assert read_str_a(buf, 64u64) == "512 bytes"
+
+        let probe = call_name(mut state, "StrFromTimeIntervalA", 0u64, 0u64, 3661000u64, 2u64)
+        let wrote = call_name(mut state, "StrFromTimeIntervalA", buf, 64u64, 3661000u64, 2u64)
+        assert probe == wrote + 1u64
+        assert read_str_a(buf, 64u64) == " 1 hr 1 min"
+    }
+}
+
+test "system, legacy, descriptor, URL contents, and pure UI helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        let dvi = state.alloc_guest(32u64, true)
+        let _ = wr_u32(dvi, 19u32)
+        assert to_i32(call_name(mut state, "DllGetVersion", dvi, 0u64, 0u64, 0u64)) == E_INVALIDARG
+        let _ = wr_u32(dvi, 20u32)
+        assert to_i32(call_name(mut state, "DllGetVersion", dvi, 0u64, 0u64, 0u64)) == S_OK
+        assert (rd_u32(dvi + 4u64) ?? 0u32) >= 6u32
+
+        assert call_ord(mut state, 429u16, 0x1000u64, 0u64, 0u64, 0u64) == 0u64
+        assert to_i32(call_ord(mut state, 430u16, 0x1000u64, 0x0409u64, 0u64, 0u64)) == S_OK
+        assert call_ord(mut state, 429u16, 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+        assert to_i32(call_ord(mut state, 431u16, 0x1000u64, 0u64, 0u64, 0u64)) == S_OK
+        assert call_ord(mut state, 429u16, 0x1000u64, 0u64, 0u64, 0u64) == 0u64
+
+        assert call_ord(mut state, 252u16, 42u64, 0u64, 0u64, 0u64) == 42u64
+        assert call_ord(mut state, 252u16, 99u64, 0u64, 0u64, 0u64) == 99u64
+        let _ = call_ord(mut state, 250u16, 0u64, 0u64, 0u64, 0u64)
+
+        assert to_i32(call_ord(mut state, 485u16, HR_FILE_NOT_FOUND.cast_unsigned().to_u64(), 0u64, 0u64, 0u64)) == STG_E_FILENOTFOUND
+        assert to_i32(call_ord(mut state, 485u16, S_OK.cast_unsigned().to_u64(), 0u64, 0u64, 0u64)) == S_OK
+
+        let sa = state.alloc_guest(64u64, true)
+        assert call_ord(mut state, 356u16, sa, sa + 24u64, 0u64, 0u64) == sa
+        assert (rd_u32(sa) ?? 0u32) == 24u32
+
+        let s_a = alloc_scratch_a_str(mut state, "AbCd")
+        assert call_ord(mut state, 451u16, s_a, 0u64, 0u64, 0u64) == s_a
+        assert read_str_a(s_a, 16u64) == "ABCD"
+        assert call_ord(mut state, 453u16, s_a, 0u64, 0u64, 0u64) == s_a
+        assert read_str_a(s_a, 16u64) == "abcd"
+
+        let keys = state.alloc_guest(12u64, false)
+        let vals = state.alloc_guest(12u64, false)
+        let _ = wr_u32(keys, 10u32)
+        let _ = wr_u32(keys + 4u64, 20u32)
+        let _ = wr_u32(vals, 100u32)
+        let _ = wr_u32(vals + 4u64, 200u32)
+        assert to_i32(call_ord(mut state, 198u16, keys, vals, 2u64, 20u64)) == 200i32
+        assert to_i32(call_ord(mut state, 198u16, keys, vals, 2u64, 30u64)) == -1i32
+
+        // SHIsChildOrSelf returns S_OK (0) for self/child and S_FALSE (1) for NULL/unrelated.
+        assert call_name(mut state, "SHIsChildOrSelf", 0x100u64, 0x100u64, 0u64, 0u64) == 0u64
+        assert call_name(mut state, "SHIsChildOrSelf", 0u64, 0x100u64, 0u64, 0u64) == 1u64
+
+        // CreateURLFileContentsW ASCII probe + UTF-7 non-ASCII + unaligned output.
+        let url_w = alloc_scratch_w_str(mut state, "https://example.test/")
+        let exp = "[InternetShortcut]\r\nURL=https://example.test/\r\n"
+        assert call_ord(mut state, 296u16, url_w, 0u64, 0u64, 0u64) == exp.len()
+        let out_slot = state.alloc_guest(12u64, true)
+        assert call_ord(mut state, 296u16, url_w, out_slot + 1u64, 0u64, 0u64) == exp.len()
+        let body_va = rd_u64(out_slot + 1u64) ?? 0u64
+        assert read_str_a(body_va, 128u64) == exp
+
+        let uni_w = alloc_scratch_w_str(mut state, "https://example.test/caf\u{00E9}")
+        let uni_len = to_i32(call_ord(mut state, 296u16, uni_w, out_slot, 0u64, 0u64))
+        assert uni_len > 0i32
+        let uni_s = read_str_a(rd_u64(out_slot) ?? 0u64, 256u64)
+        assert uni_s.contains("[InternetShortcut.A]\r\nURL=")
+        assert uni_s.contains("[InternetShortcut.W]\r\nURL=")
+
+        // SHInterlockedCompareExchange unaligned.
+        let cell = state.alloc_guest(16u64, true)
+        let _ = wr_u64(cell + 1u64, 0x1122u64)
+        assert call_ord(mut state, 342u16, cell + 1u64, 0x3344u64, 0x9999u64, 0u64) == 0x1122u64
+        assert (rd_u64(cell + 1u64) ?? 0u64) == 0x1122u64
+        assert call_ord(mut state, 342u16, cell + 1u64, 0x3344u64, 0x1122u64, 0u64) == 0x1122u64
+        assert (rd_u64(cell + 1u64) ?? 0u64) == 0x3344u64
+
+        // GetShellSecurityDescriptor with explicit Everyone SID (S-1-1-0).
+        let sid = state.alloc_guest(16u64, true)
+        let _ = wr_bytes(sid, [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8])
+        let ace_spec = state.alloc_guest(24u64, true)
+        let _ = wr_u32(ace_spec, 0x001F_01FFu32)
+        let _ = wr_u32(ace_spec + 4u64, 3u32)
+        let _ = wr_u64(ace_spec + 8u64, sid)
+        let arr = state.alloc_guest(8u64, true)
+        let _ = wr_u64(arr, ace_spec)
+        assert call_ord(mut state, 475u16, arr, 0u64, 0u64, 0u64) == 0u64
+        let sd = call_ord(mut state, 475u16, arr, 1u64, 0u64, 0u64)
+        assert sd != 0u64
+        assert (rd_u8(sd) ?? 0u8) == 1u8
+    }
+}
+
+test "FDSA, SHDataBlockList, and SHCreateStreamWrapper round-trip" {
+    provide { port_guest_mem.GuestMemSys, ShlwapiBHost.Unavailable } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        // FDSA inline + grow + delete + destroy.
+        let info = state.alloc_guest(32u64, true)
+        let inline_buf = state.alloc_guest(16u64, true)
+        let stk = state.alloc_guest(8u64, false)
+        let _ = wr_u64(stk, 2u64)
+        let .Some(id_init) = export_id_by_ordinal(208u16) else {
+                assert false
+                return
+            }
+        let .Some(tok_init) = export_token(id_init) else {
+                assert false
+                return
+            }
+        assert dispatch_va(mut state, tok_init, Win64Args.from_regs(4u64, 2u64, info, inline_buf, stk)) == .Some(1u64)
+        let item = state.alloc_guest(4u64, false)
+        let _ = wr_u32(item, 11u32)
+        assert call_ord(mut state, 210u16, info, 0u64, item, 0u64) == 0u64
+        let _ = wr_u32(item, 22u32)
+        assert call_ord(mut state, 210u16, info, 1u64, item, 0u64) == 1u64
+        let _ = wr_u32(item, 33u32)
+        assert call_ord(mut state, 210u16, info, 1u64, item, 0u64) == 1u64
+        assert (rd_u32(info) ?? 0u32) == 3u32
+        assert call_ord(mut state, 211u16, info, 0u64, 0u64, 0u64) == 1u64
+        assert (rd_u32(info) ?? 0u32) == 2u32
+        // Grown FDSA returns FALSE even after successful free; un-grown inline returns TRUE.
+        assert call_ord(mut state, 209u16, info, 0u64, 0u64, 0u64) == 0u64
+        assert dispatch_va(mut state, tok_init, Win64Args.from_regs(4u64, 2u64, info, inline_buf, stk)) == .Some(1u64)
+        assert call_ord(mut state, 209u16, info, 0u64, 0u64, 0u64) == 1u64
+        assert call_ord(mut state, 209u16, 0u64, 0u64, 0u64, 0u64) == 0u64
+
+        // SHCreateStreamWrapper IStream methods + overlapping write + Stat + CopyTo.
+        let blk = state.alloc_process_guest(4u64, true)
+        let _ = wr_bytes(blk, [1u8, 2u8, 3u8, 4u8])
+        let stm_out = state.alloc_guest(8u64, true)
+        assert to_i32(call_name(mut state, "SHCreateStreamWrapper", blk, 4u64, 0u64, stm_out)) == S_OK
+        let stm = rd_u64(stm_out) ?? 0u64
+        assert stm != 0u64
+        let rbuf = state.alloc_guest(16u64, true)
+        let cnt = state.alloc_guest(8u64, true)
+        assert to_i32(com_invoke(mut state, stm, 3u64, rbuf, 2u64, cnt, 0u64)) == S_OK
+        assert (rd_u32(cnt) ?? 0u32) == 2u32
+        assert (rd_u8(rbuf) ?? 0u8) == 1u8 && (rd_u8(rbuf + 1u64) ?? 0u8) == 2u8
+        let _ = wr_bytes(rbuf, [9u8, 8u8, 7u8, 6u8])
+        assert to_i32(com_invoke(mut state, stm, 4u64, rbuf, 4u64, cnt, 0u64)) == S_OK
+        let stat = state.alloc_guest(80u64, true)
+        assert to_i32(com_invoke(mut state, stm, 12u64, stat, 1u64, 0u64, 0u64)) == S_OK
+        assert (rd_u64(stat + 16u64) ?? 0u64) == 6u64
+        let c1 = state.alloc_guest(16u64, false)
+        let _ = wr_u64(c1, 55u64)
+        let _ = wr_u64(c1 + 8u64, 66u64)
+        assert to_i32(com_invoke5(mut state, stm, 7u64, 0u64, 10u64, c1, c1 + 8u64)) == E_NOTIMPL
+        assert (rd_u64(c1) ?? 1u64) == 0u64 && (rd_u64(c1 + 8u64) ?? 1u64) == 0u64
+        assert to_i32(com_invoke(mut state, stm, 5u64, (-1i64).cast_unsigned(), 0u64, 0u64, 0u64)) == STG_E_INVALIDFUNCTION
+        assert to_i32(com_invoke(mut state, stm, 6u64, 0u64, 0u64, 0u64, 0u64)) == S_OK
+        assert to_i32(com_invoke(mut state, stm, 5u64, 0u64, 0u64, 0u64, 0u64)) == S_OK
+        assert call_ord(mut state, 166u16, stm, 0u64, 0u64, 0u64) == 1u64
+
+        // DataBlockList add / find / write / read round-trip through stream.
+        let list_slot = state.alloc_guest(8u64, true)
+        let db = state.alloc_guest(12u64, true)
+        let _ = wr_u32(db, 12u32)
+        let _ = wr_u32(db + 4u64, 0xCAFE_BABEu32)
+        let _ = wr_u32(db + 8u64, 0x1234_5678u32)
+        assert to_i32(call_ord(mut state, 20u16, list_slot, db, 0u64, 0u64)) == 1i32
+        let found = call_ord(mut state, 22u16, rd_u64(list_slot) ?? 0u64, 0xCAFE_BABEu64, 0u64, 0u64)
+        assert found != 0u64 && (rd_u32(found + 8u64) ?? 0u32) == 0x1234_5678u32
+        assert to_i32(call_ord(mut state, 17u16, stm, rd_u64(list_slot) ?? 0u64, 0u64, 0u64)) == S_OK
+        assert call_ord(mut state, 166u16, stm, 0u64, 0u64, 0u64) == 0u64
+        let _ = com_invoke(mut state, stm, 5u64, 0u64, 0u64, 0u64, 0u64)
+        let read_slot = state.alloc_guest(8u64, true)
+        assert to_i32(call_ord(mut state, 18u16, stm, read_slot, 0u64, 0u64)) == S_OK
+        let found2 = call_ord(mut state, 22u16, rd_u64(read_slot) ?? 0u64, 0xCAFE_BABEu64, 0u64, 0u64)
+        assert found2 != 0u64 && (rd_u32(found2 + 8u64) ?? 0u32) == 0x1234_5678u32
+        assert call_ord(mut state, 21u16, read_slot, 0xCAFE_BABEu64, 0u64, 0u64) == 1u64
+        let _ = call_ord(mut state, 19u16, rd_u64(list_slot) ?? 0u64, 0u64, 0u64, 0u64)
+        let _ = call_ord(mut state, 19u16, rd_u64(read_slot) ?? 0u64, 0u64, 0u64, 0u64)
+        assert com_invoke(mut state, stm, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+    }
+}
+
+test "SHCreatePropertyBagOnMemory and typed SHPropertyBag_* helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        let iid_va = alloc_scratch_guid(mut state, IID_PROPERTY_BAG)
+        let zero_va = alloc_scratch_guid(mut state, GUID_ZERO)
+        let bag_out = state.alloc_guest(8u64, true)
+        assert to_i32(call_ord(mut state, 477u16, 2u64, zero_va, bag_out, 0u64)) == E_NOINTERFACE
+        assert to_i32(call_ord(mut state, 477u16, 2u64, iid_va, bag_out, 0u64)) == S_OK
+        let bag = rd_u64(bag_out) ?? 0u64
+        assert bag != 0u64
+
+        let k_w = alloc_scratch_w_str(mut state, "Width")
+        let k_wl = alloc_scratch_w_str(mut state, "width")
+        let out = state.alloc_guest(32u64, true)
+        assert to_i32(call_ord(mut state, 507u16, bag, k_w, out, 0u64)) == E_FAIL
+        assert to_i32(call_ord(mut state, 528u16, bag, k_w, (-2i32).cast_unsigned().to_u64(), 0u64)) == S_OK
+        assert to_i32(call_ord(mut state, 493u16, bag, k_wl, out + 1u64, 0u64)) == S_OK
+        assert (rd_u16(out + 1u64) ?? 0u16) == VT_UI2
+        assert (rd_u16(out + 9u64) ?? 0u16) == 0xFFFEu16
+        assert to_i32(call_ord(mut state, 527u16, bag, k_w, out, 0u64)) == S_OK
+        assert (rd_u16(out) ?? 0u16) == 0xFFFEu16
+
+        assert to_i32(call_ord(mut state, 499u16, bag, k_w, 77u64, 0u64)) == S_OK
+        assert call_ord(mut state, 498u16, bag, k_w, 0u64, 0u64) == 1u64
+        assert to_i32(call_ord(mut state, 535u16, bag, k_w, 0u64, 0u64)) == S_OK
+        assert call_ord(mut state, 498u16, bag, k_w, 21u64, 0u64) == 21u64
+
+        // Strings, hex coercion via #496 and #529, BSTR independence.
+        let k_lbl = alloc_scratch_w_str(mut state, "Label")
+        let hex_v = alloc_scratch_w_str(mut state, "0x7fffffff")
+        assert to_i32(call_ord(mut state, 495u16, bag, k_lbl, hex_v, 0u64)) == S_OK
+        let _ = zero_guest(hex_v, 20u64)
+        assert to_i32(call_ord(mut state, 496u16, bag, k_lbl, out, 0u64)) == S_OK
+        assert (rd_u32(out) ?? 0u32) == 0x7FFF_FFFFu32
+        assert to_i32(call_ord(mut state, 529u16, bag, k_lbl, out + 4u64, 0u64)) == S_OK
+        assert (rd_u32(out + 4u64) ?? 0u32) == 0x7FFF_FFFFu32
+        assert to_i32(call_ord(mut state, 494u16, bag, k_lbl, out + 1u64, 4u64)) == S_OK
+        assert read_str_w(out + 1u64, 16u64) == "0x7"
+        let bstr_out = state.alloc_guest(8u64, true)
+        assert to_i32(call_ord(mut state, 520u16, bag, k_lbl, bstr_out, 0u64)) == S_OK
+        let bstr = rd_u64(bstr_out) ?? 0u64
+        assert bstr != 0u64
+
+        // GUID, RECTL, POINTS, and #530 WriteInt alias.
+        let k_id = alloc_scratch_w_str(mut state, "Id")
+        assert to_i32(call_ord(mut state, 506u16, bag, k_id, iid_va, 0u64)) == S_OK
+        let g_out = state.alloc_guest(20u64, true)
+        assert to_i32(call_ord(mut state, 505u16, bag, k_id, g_out + 1u64, 0u64)) == S_OK
+        let .Some(g_got) = rd_guid(g_out + 1u64) else {
+                assert false
+                return
+            }
+        assert guid_eq(g_got, IID_PROPERTY_BAG)
+
+        let k_rc = alloc_scratch_w_str(mut state, "Bounds")
+        let rc_in = state.alloc_guest(16u64, false)
+        let _ = wr_u32(rc_in, 1u32)
+        let _ = wr_u32(rc_in + 4u64, 2u32)
+        let _ = wr_u32(rc_in + 8u64, 3u32)
+        let _ = wr_u32(rc_in + 12u64, 4u32)
+        assert to_i32(call_ord(mut state, 524u16, bag, k_rc, rc_in, 0u64)) == S_OK
+        assert to_i32(call_ord(mut state, 523u16, bag, k_rc, out + 1u64, 0u64)) == S_OK
+        assert (rd_u32(out + 13u64) ?? 0u32) == 4u32
+
+        let pts_in = state.alloc_guest(4u64, false)
+        let _ = wr_u16(pts_in, i16_to_u16(-317i16))
+        let _ = wr_u16(pts_in + 2u64, 770u16)
+        assert to_i32(call_ord(mut state, 526u16, bag, k_rc, pts_in, 0u64)) == S_OK
+        assert to_i32(call_ord(mut state, 521u16, bag, k_rc, out, 0u64)) == S_OK
+        assert (rd_u32(out) ?? 0u32).cast_signed() == -317i32
+        assert (rd_u32(out + 4u64) ?? 0u32).cast_signed() == 770i32
+
+        assert to_i32(call_ord(mut state, 530u16, bag, k_w, 12345u64, 0u64)) == S_OK
+        assert to_i32(call_ord(mut state, 496u16, bag, k_w, out, 0u64)) == S_OK
+        assert (rd_u32(out) ?? 0u32) == 12345u32
+
+        // Stream property round-trip.
+        let stm_out = state.alloc_guest(8u64, true)
+        assert to_i32(call_name(mut state, "SHCreateStreamWrapper", 0u64, 0u64, 0u64, stm_out)) == S_OK
+        let stm = rd_u64(stm_out) ?? 0u64
+        let k_st = alloc_scratch_w_str(mut state, "Stream")
+        assert to_i32(call_ord(mut state, 532u16, bag, k_st, stm, 0u64)) == S_OK
+        assert com_invoke(mut state, stm, 2u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+        let stm2_out = state.alloc_guest(8u64, true)
+        assert to_i32(call_ord(mut state, 531u16, bag, k_st, stm2_out, 0u64)) == S_OK
+        assert (rd_u64(stm2_out) ?? 0u64) == stm
+        assert com_invoke(mut state, bag, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert read_str_w(bstr, 32u64) == "0x7fffffff"
+        assert com_invoke(mut state, stm, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+    }
+}
+
+test "IsQSForward and SHPackDispParams / SHPackDispParamsV" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+
+        let cmds = state.alloc_guest(16u64, true)
+        let _ = wr_u32(cmds, 11u32)
+        let _ = wr_u32(cmds + 8u64, 22u32)
+        assert to_i32(call_ord(mut state, 202u16, 0u64, 2u64, cmds, 0u64)) == 3i32
+        let cg = alloc_scratch_guid(mut state, CGID_EXPLORER)
+        let _ = wr_u32(cmds, 17u32)
+        assert to_i32(call_ord(mut state, 202u16, cg, 1u64, cmds, 0u64)) == 1i32
+        let unk = alloc_scratch_guid(mut state, IID_IDISPATCH)
+        assert to_i32(call_ord(mut state, 202u16, unk, 1u64, cmds, 0u64)) == OLECMDERR_E_UNKNOWNGROUP
+        state.default_os_version = 0x0106u32
+        assert to_i32(call_ord(mut state, 202u16, unk, 1u64, cmds, 0u64)) == OLECMDERR_E_NOTSUPPORTED
+
+        // SHPackDispParams (varargs across r9 + stack) stores args in reverse order.
+        let dp = state.alloc_guest(24u64, true)
+        let vars = state.alloc_guest(48u64, true)
+        let stk = state.alloc_guest(24u64, false)
+        // pair 0: (VT_BOOL, 0xFFFF), pair 1: (VT_I4, 0x1234)
+        let _ = wr_u64(stk, 0xFFFFu64)
+        let _ = wr_u64(stk + 8u64, 99u64) // unsupported tag -> VT_I4
+        let _ = wr_u64(stk + 16u64, 0x1234u64)
+        let .Some(id) = export_id_by_ordinal(282u16) else {
+                assert false
+                return
+            }
+        let .Some(tok) = export_token(id) else {
+                assert false
+                return
+            }
+        assert to_i32(dispatch_va(mut state, tok, Win64Args.from_regs(dp, vars, 2u64, VT_BOOL.to_u64(), stk)) ?? 1u64) == S_OK
+        assert (rd_u32(dp + 16u64) ?? 0u32) == 2u32
+        // index 0 is pair 1 (VT_I4, 0x1234); index 1 is pair 0 (VT_BOOL, 0xFFFF).
+        assert (rd_u16(vars) ?? 0u16) == VT_I4 && (rd_u32(vars + 8u64) ?? 0u32) == 0x1234u32
+        assert (rd_u16(vars + 24u64) ?? 0u16) == VT_BOOL && (rd_u16(vars + 32u64) ?? 0u16) == 0xFFFFu16
+    }
+}
+
+// Scratchpad offsets for `MockHost`:
+// +0: next wait id, +8: unregistered count, +16: md5 enabled, +24: suppress flag,
+// +32: suppress writes, +40: last msgbox text len, +48: last msgbox flags,
+// +56: stage commit count, +64: prop sheet count, +72: reg write count,
+// +80: last msgbox body copy VA (128B), +208: bad bag BSTR VA, +216: zone cb VA
+priv const MOCK_ADDREF_FN: u64 = 0x1000_0010u64
+priv const MOCK_WAIT_CB: u64 = 0x1000_0020u64
+priv const MOCK_BADBAG_READ: u64 = 0x1000_0030u64
+
+priv layer MockHost(sc: u64): ShlwapiBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _w: bool) -> bool { len == 0u64 || addr != 0u64 }
+    fn heap_size(_p: u64, _po: bool) -> Option<u64> { .None }
+    fn heap_alloc(_k: AllocKind, _f: u32, _b: u64) -> u64 { 0u64 }
+    fn heap_realloc(_k: AllocKind, _p: u64, _b: u64, _f: u32) -> u64 { 0u64 }
+    fn heap_free(_k: AllocKind, _p: u64) -> bool { false }
+    fn call_guest(fn_va: u64, a0: u64, _a1: u64, a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64) -> Option<u64> {
+        if fn_va == MOCK_ADDREF_FN {
+            let cur = (rd_u32(a0 + 8u64) ?? 0u32) + 1u32
+            let _ = wr_u32(a0 + 8u64, cur)
+            return .Some(cur.to_u64())
+        }
+        if fn_va == MOCK_BADBAG_READ {
+            let _ = wr_u16(a2, VT_BSTR)
+            let _ = wr_u64(a2 + 8u64, rd_u64(sc + 208u64) ?? 0u64)
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn is_valid_callback(va: u64) -> bool { va == MOCK_WAIT_CB }
+    fn has_guest_dispatcher() -> bool { true }
+    fn is_validated_wndproc(_va: u64) -> bool { false }
+    fn valid_dialog_proc(_va: u64) -> bool { false }
+    fn dispatch_wndproc(_p: u64, _h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn call_user(op: UserOp, _a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .MessageBoxW => {
+                let dst = rd_u64(sc + 80u64) ?? 0u64
+                if dst != 0u64 && a1 != 0u64 {
+                    let i: u64 = 0u64
+                    while i < 63u64 {
+                        let u = rd_u16(a1 + (i * 2u64)) ?? 0u16
+                        let _ = wr_u16(dst + (i * 2u64), u)
+                        if u == 0u16 { break }
+                        i += 1u64
+                    }
+                    let _ = wr_u64(sc + 40u64, i)
+                }
+                let _ = wr_u64(sc + 48u64, a3)
+                1u64
+            }
+            .GetMenuItemCount => 2u64
+            .GetMenuItemInfoW => {
+                // a1 = index (by_pos) or command ID, a3 = MENUITEMINFOW* (wID @16, hSubMenu @24)
+                let _ = wr_u32(a3 + 16u64, if a1 == 0u64 { 10u32 } else { 20u32 })
+                let _ = wr_u64(a3 + 24u64, if a1 == 1u64 || a1 == 20u64 { 0x5555u64 } else { 0u64 })
+                1u64
+            }
+            .CanInvokeGuestHooks | .HasModalDriver => 1u64
+            .DialogBoxIndirectParamA => {
+                let _ = wr_u64(sc + 40u64, 7u64)
+                1u64
+            }
+            _ => 0u64
+        }
+    }
+    fn create_window_ex(_w: bool, _e: u32, _c: u64, _s: u32, _p: u64, _m: u64, _i: u64) -> u64 { 0u64 }
+    fn send_message_timeout(_w: bool, _h: u64, _m: u32, _wp: u64, _lp: u64, _f: u32, _t: u32) -> u64 { 0u64 }
+    fn enum_child_windows(_p: u64) -> Vec<u64> { [] }
+    fn top_level_thread_windows(_t: u32) -> Vec<u64> { [] }
+    fn set_edit_autocomplete(_e: u64, _c: u64, _en: bool, _f: u32) -> bool { false }
+    fn edit_get_text(_e: u64) -> Option<Vec<u16>> { .None }
+    fn edit_accepts_insert(_e: u64, _ex: [u16]) -> bool { false }
+    fn call_gdi(_op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 { 0u64 }
+    fn call_comctl(op: ComctlOp, _a0: u64, a1: u64, _a2: u64, a3: u64) -> u64 {
+        match op {
+            .TaskDialogIndirect => {
+                let _ = wr_u32(a1, 6u32)
+                let _ = wr_u32(a3, 1u32)
+                0u64
+            }
+            .PropertySheetW => {
+                let _ = wr_u64(sc + 64u64, (rd_u64(sc + 64u64) ?? 0u64) + 1u64)
+                0u64
+            }
+            _ => 0u64
+        }
+    }
+    fn call_ole(op: OleOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+        match op {
+            .CoInitializeEx | .CoUninitialize => 0u64
+            .CoCreateInstance => REGDB_E_CLASSNOTREG.cast_unsigned().to_u64()
+            _ => E_NOTIMPL.cast_unsigned().to_u64()
+        }
+    }
+    fn call_reg(op: RegOp, _a0: u64, _a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .SHRegGetBoolUSValueW => if (rd_u64(sc + 24u64) ?? 0u64) != 0u64 { 0u64 } else { a3 }
+            .SHSetValueW => {
+                let _ = wr_u64(sc + 32u64, (rd_u64(sc + 32u64) ?? 0u64) + 1u64)
+                let _ = wr_u64(sc + 72u64, (rd_u64(sc + 72u64) ?? 0u64) + 1u64)
+                0u64
+            }
+            .RegCloseKey => 0u64
+            _ => ERR_CALL_NOT_IMPLEMENTED.to_u64()
+        }
+    }
+    fn reg_create_key_w(_p: u64, _s: u64, _sam: u32, out: u64, disp: u64) -> u32 {
+        let _ = wr_u64(out, 0x7777u64)
+        if disp != 0u64 { let _ = wr_u32(disp, 1u32) }
+        0u32
+    }
+    fn reg_values_snapshot(_h: u64, _mc: u64, _mb: u64) -> RegSnapshotResult { .Err { win32_code: ERR_CALL_NOT_IMPLEMENTED } }
+    fn call_kernel(op: KernelOp, _a0: u64, a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .GetFileSize => 3u64
+            .ReadFile => {
+                let _ = wr_bytes(a1, ['a', 'b', 'c'])
+                let _ = wr_u32(a3, 3u32)
+                1u64
+            }
+            _ => 0u64
+        }
+    }
+    fn duplicate_handle(_s: u64, _h: u64, _d: u64, _o: u64, _a: u32, _op: u32) -> bool { false }
+    fn get_proc_address_guest(_h: u64, _n: str, _o: u16) -> u64 { 0u64 }
+    fn lookup_export_exists(_d: str, _n: str) -> bool { false }
+    fn load_mui_string(_d: str, _m: str, _i: u32) -> Option<Vec<u16>> { .None }
+    fn qpc() -> Option<(i64, i64)> { .None }
+    fn token_user_sid() -> Option<Vec<u8>> { .None }
+    fn md5_digest(_data: [u8]) -> Option<[u8; 16]> {
+        if (rd_u64(sc + 16u64) ?? 0u64) == 0u64 { return .None }
+        .Some([0x90, 0x01, 0x50, 0x98, 0x3C, 0xD2, 0x4F, 0xB0, 0xD6, 0x96, 0x3F, 0x7D, 0x28, 0xE1, 0x7F, 0x72])
+    }
+    fn call_shell(_op: ShellOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 { 0u64 }
+    fn call_pool(_op: PoolOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 { 0u64 }
+    fn register_wait(_o: u64, _c: u64, _ctx: u64, _ms: u32, _ka: bool) -> WaitRegResult {
+        let id = (rd_u64(sc) ?? 0u64) + 1u64
+        let _ = wr_u64(sc, id)
+        .Ok { host_id: id }
+    }
+    fn unregister_wait(_id: u64) -> bool {
+        let _ = wr_u64(sc + 8u64, (rd_u64(sc + 8u64) ?? 0u64) + 1u64)
+        true
+    }
+    fn etw_register_classic(_c: u64, _g: u64, _r: u64, _o: u64) -> u32 { ERR_CALL_NOT_IMPLEMENTED }
+    fn stopwatch_mode() -> u32 { 0u32 }
+    fn stopwatch_trace(_m: str) {}
+    fn stopwatch_flush() {}
+    fn get_cwd() -> Option<str> { .None }
+    fn list_visible_children(_d: str) -> Vec<(str, bool)> { [] }
+    fn check_ini_file_path(_p: str, _w: bool) -> u32 { ERR_CALL_NOT_IMPLEMENTED }
+    fn stage_save_begin(_d: str) -> StageResult { .Ok { token: 1u64, stage_path: "C:\\~tmp.png" } }
+    fn stage_save_commit(_t: u64, _r: bool) -> u32 {
+        let _ = wr_u64(sc + 56u64, (rd_u64(sc + 56u64) ?? 0u64) + 1u64)
+        0u32
+    }
+    fn stage_save_abort(_t: u64) {}
+    fn gdip_convert_file(_f: u64, _t: u64, _enc: [u8; 16]) -> i32 { S_OK }
+}
+
+test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, graphics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+        let sc = state.alloc_guest(256u64, true)
+        let body_copy = state.alloc_guest(128u64, true)
+        let _ = wr_u64(sc + 80u64, body_copy)
+
+        provide { MockHost(sc) } {
+            // QISearch with unaligned table + AddRef via MockHost.
+            let vt = state.alloc_guest(32u64, true)
+            let _ = wr_u64(vt + 8u64, MOCK_ADDREF_FN)
+            let _ = wr_u64(vt + 24u64, MOCK_BADBAG_READ)
+            let obj = state.alloc_guest(48u64, true)
+            let _ = wr_u64(obj + 3u64, vt)
+            let _ = wr_u64(obj + 23u64, vt)
+            let iid1 = alloc_scratch_guid(mut state, IID_OLE_WINDOW)
+            let iid2 = alloc_scratch_guid(mut state, IID_SHELL_VIEW)
+            let iunk = alloc_scratch_guid(mut state, IID_IUNKNOWN)
+            let tab = state.alloc_guest(64u64, true)
+            let _ = wr_u64(tab + 1u64, iid1)
+            let _ = wr_u32(tab + 9u64, 3u32)
+            let _ = wr_u64(tab + 17u64, iid2)
+            let _ = wr_u32(tab + 25u64, 23u32)
+            let out = state.alloc_guest(16u64, true)
+            assert to_i32(call_ord_args(mut state, 219u16, Win64Args.from_regs(obj, tab + 1u64, iid2, out + 1u64, 0u64))) == S_OK
+            assert (rd_u64(out + 1u64) ?? 0u64) == obj + 23u64
+            assert to_i32(call_ord_args(mut state, 219u16, Win64Args.from_regs(obj, tab + 1u64, iunk, out + 1u64, 0u64))) == S_OK
+            assert (rd_u64(out + 1u64) ?? 0u64) == obj + 3u64
+            assert (rd_u32(obj + 11u64) ?? 0u32) == 1u32
+            assert (rd_u32(obj + 31u64) ?? 0u32) == 1u32
+
+            // Strict SHPropertyBag_ReadLONG rejects VT_BSTR from custom bag.
+            let kn = alloc_scratch_w_str(mut state, "K")
+            assert to_i32(call_ord_args(mut state, 496u16, Win64Args.from_regs(obj + 3u64, kn, out, 0u64, 0u64))) == DISP_E_BADVARTYPE
+
+            // Wait pool register / unregister / terminate.
+            let stk = state.alloc_guest(32u64, true)
+            let wh1 = call_ord_args(mut state, 258u16, Win64Args.from_regs(1u64, MOCK_WAIT_CB, 0u64, 100u64, stk))
+            let wh2 = call_ord_args(mut state, 258u16, Win64Args.from_regs(2u64, MOCK_WAIT_CB, 0u64, 100u64, stk))
+            assert wh1 != 0u64 && wh2 != 0u64 && wh1 != wh2
+            assert call_ord_args(mut state, 259u16, Win64Args.from_regs(wh1, 0u64, 0u64, 0u64, 0u64)) == 1u64
+            assert call_ord_args(mut state, 259u16, Win64Args.from_regs(wh1, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert get_last_error() == ERR_OBJECT_NOT_FOUND
+            assert call_ord_args(mut state, 273u16, Win64Args {}) == 1u64
+            assert (rd_u64(sc + 8u64) ?? 0u64) == 2u64
+
+            // GetTemplateInfoFromHandle: E_NOTIMPL without MD5, S_OK with MD5, E_POINTER on overlap.
+            let h_out = state.alloc_guest(32u64, true)
+            assert to_i32(call_ord_args(mut state, 550u16, Win64Args.from_regs(1u64, h_out, h_out + 8u64, 0u64, 0u64))) == E_POINTER
+            assert to_i32(call_ord_args(mut state, 550u16, Win64Args.from_regs(1u64, h_out, h_out + 16u64, 0u64, 0u64))) == E_NOTIMPL
+            let _ = wr_u64(sc + 16u64, 1u64)
+            assert to_i32(call_ord_args(mut state, 550u16, Win64Args.from_regs(1u64, h_out, h_out + 16u64, 0u64, 0u64))) == S_OK
+            assert (rd_u32(h_out + 16u64) ?? 0u32) == 3u32
+            assert (rd_u8(h_out) ?? 0u8) == 0x90u8
+
+            // ShellMessageBoxW numbered inserts + escaping + unaligned stack args.
+            let fmt = alloc_scratch_w_str(mut state, "%2!d!:%1 %% %3!04X!%n%4!hs!%0%99")
+            let s1 = alloc_scratch_w_str(mut state, "hi")
+            let s4 = alloc_scratch_a_str(mut state, "ok")
+            let va_stk = state.alloc_guest(64u64, true)
+            let _ = wr_u64(va_stk + 1u64, 0x34u64)
+            let _ = wr_u64(va_stk + 9u64, s1)
+            let _ = wr_u64(va_stk + 17u64, 0xFFFF_FFFDu64)
+            let _ = wr_u64(va_stk + 25u64, 0xAFu64)
+            let _ = wr_u64(va_stk + 33u64, s4)
+            assert call_ord_args(mut state, 388u16, Win64Args.from_regs(0u64, 0u64, fmt, 0u64, va_stk + 1u64)) == 1u64
+            assert (rd_u64(sc + 48u64) ?? 0u64) == 0x34u64
+            assert units_to_str_lossy((checked_wide_units(body_copy, 64u64) ?? []).view_of()) == "-3:hi % 00AF\r\nok"
+
+            // SHMessageBoxCheckW unsuppressed -> saves suppression; suppressed -> returns fallback.
+            let b_txt = alloc_scratch_w_str(mut state, "Proceed?")
+            let b_id = alloc_scratch_w_str(mut state, "MyDlg")
+            let _ = wr_u64(stk, 42u64)
+            let _ = wr_u64(stk + 8u64, b_id)
+            assert call_ord_args(mut state, 191u16, Win64Args.from_regs(0u64, b_txt, 0u64, 4u64, stk)) == 6u64
+            assert (rd_u64(sc + 32u64) ?? 0u64) == 1u64
+            let _ = wr_u64(sc + 24u64, 1u64)
+            assert call_ord_args(mut state, 191u16, Win64Args.from_regs(0u64, b_txt, 0u64, 4u64, stk)) == 42u64
+
+            // GetMenuPosFromID (named) == #179 (ordinal-only) & SHGetMenuFromID (#192).
+            let .Some(mid) = export_id_by_name("GetMenuPosFromID") else {
+                assert false
+                return
+            }
+            let .Some(mtok) = export_token(mid) else {
+                assert false
+                return
+            }
+            let p_named = dispatch_va_with_host(mut state, mtok, Win64Args.from_regs(1u64, 20u64, 0u64, 0u64, 0u64)) ?? 99u64
+            let p_ord = call_ord_args(mut state, 179u16, Win64Args.from_regs(1u64, 20u64, 0u64, 0u64, 0u64))
+            assert p_named == 1u64 && p_ord == 1u64
+            assert call_ord_args(mut state, 192u16, Win64Args.from_regs(1u64, 20u64, 0u64, 0u64, 0u64)) == 0x5555u64
+
+            // AssocMakeProgid writes ProgID & extension.
+            let app_w = alloc_scratch_w_str(mut state, "C:\\app.exe")
+            let pid_w = alloc_scratch_w_str(mut state, "MyApp.Doc")
+            let ext_w = state.alloc_guest(16u64, true)
+            let _ = wr_bytes(ext_w, ['.', 0u8, 'f', 0u8, 'o', 0u8, 'o', 0u8, 0u8, 0u8, 0u8, 0u8])
+            let ap = state.alloc_guest(48u64, true)
+            let _ = wr_u32(ap, 48u32)
+            let _ = wr_u64(ap + 8u64, pid_w)
+            let _ = wr_u64(ap + 40u64, ext_w)
+            assert to_i32(call_ord_args(mut state, 407u16, Win64Args.from_regs(0u64, app_w, ap, 0u64, 0u64))) == S_OK
+            assert (rd_u64(sc + 72u64) ?? 0u64) >= 1u64
+
+            // SHConvertGraphicsFile staged GDI+ commit & unknown extension failure.
+            let pf = alloc_scratch_w_str(mut state, "C:\\in.bmp")
+            let pt_ok = alloc_scratch_w_str(mut state, "C:\\out.png")
+            let pt_bad = alloc_scratch_w_str(mut state, "C:\\out.xyz")
+            assert to_i32(call_ord_args(mut state, 488u16, Win64Args.from_regs(pf, pt_bad, 0u64, 0u64, 0u64))) == E_FAIL
+            assert to_i32(call_ord_args(mut state, 488u16, Win64Args.from_regs(pf, pt_ok, 0u64, 0u64, 0u64))) == S_OK
+            assert (rd_u64(sc + 56u64) ?? 0u64) == 1u64
+
+            // SHMessageBoxHelpW matched HR invokes wrapper dialog.
+            let _ = wr_u64(sc + 40u64, 0u64)
+            let _ = wr_u64(stk, HR_ERROR_NO_NETWORK.cast_unsigned().to_u64())
+            let _ = wr_u64(stk + 8u64, 0u64)
+            let _ = wr_u64(stk + 16u64, 0u64)
+            assert call_ord_args(mut state, 483u16, Win64Args.from_regs(0u64, b_txt, 0u64, 0u64, stk)) == 1u64
+            assert (rd_u64(sc + 40u64) ?? 0u64) == 7u64
+
+            // ZoneConfigureW add-page callback caps at 16 pages and rejects bad lParam / duplicate / 0.
+            let hdr = state.alloc_guest(96u64, true)
+            let view = state.alloc_guest(128u64, true)
+            state.zone_collecting = .Some(ZonePageCollection { header_va: hdr, view_va: view, accepted: [] })
+            let ztok = vtable_token(state, VT_ZONE_ADD_PAGE)
+            assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x2000u64, hdr + 1u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0u64, hdr, 0u64, 0u64, 0u64)) == .Some(0u64)
+            for i in 0u64..16u64 {
+                assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x2000u64 + i, hdr, 0u64, 0u64, 0u64)) == .Some(1u64)
+            }
+            assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x2000u64, hdr, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x3000u64, hdr, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert (rd_u32(hdr + 40u64) ?? 0u32) == 16u32
+        }
+    }
+}

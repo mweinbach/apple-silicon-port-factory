@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/wine_com.rs and Wine 12.0-rc2:
+// dlls/kernelbase/main.c, Copyright 2016 Michael Mueller, 2017 Andrey Gusev.
+// dlls/shlwapi/ordinal.c, Copyright 1997 Marcus Meissner, 1998 Juergen Schmied,
+// 2001-2003 Jon Griffiths.
+// dlls/shell32/pidl.c, Copyright 1998 Juergen Schmied.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// COM query, command-target, connection-point, dispatch-parameter, and
+/// PIDL-stream exports from `wine_com.rs` (42 unique targets, 43 TSV rows
+/// including `#529` alias to `SHPropertyBag_ReadLONG`).
+namespace win32_shlwapi_b
+
+priv const QITAB_SIZE: u64 = 16u64
+priv const DISPPARAMS_SIZE: u64 = 24u64
+priv const STATSTG_SIZE: u64 = 80u64
+priv const CMINVOKE_SIZE: u64 = 56u64
+priv const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000u32
+priv const FIRST_CMD_ID: u32 = 1u32
+priv const LAST_CMD_ID: u32 = 0x7FFFu32
+priv const OBJECT_COMPAT_PATH: str = "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects"
+
+priv fn fn_qi_search(
+    mut state: ShlwapiBState,
+    base: u64,
+    table: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if base == 0u64 || !valid_buffer(iid_va, 16u64, false) { return E_POINTER }
+    let .Some(requested) = rd_guid(iid_va) else { return E_POINTER }
+    let remaining: u64 = match ShlwapiBHost.heap_size(table, false) {
+        .Some(n) => n / QITAB_SIZE
+        .None => std.u64.MAX
+    }
+    let entry = table
+    let offset: u32 = 0u32
+    let found = false
+    while !found {
+        if remaining == 0u64 || !valid_buffer(entry, QITAB_SIZE, false) { return E_POINTER }
+        remaining -= 1u64
+        let .Some(row_iid) = rd_u64(entry) else { return E_POINTER }
+        let .Some(row_off) = rd_u32(entry + 8u64) else { return E_POINTER }
+        if row_iid == 0u64 {
+            if guid_eq(requested, IID_IUNKNOWN) {
+                offset = rd_u32(table + 8u64) ?? 0u32
+                found = true
+            } else {
+                return E_NOINTERFACE
+            }
+        } else {
+            if !valid_buffer(row_iid, 16u64, false) { return E_POINTER }
+            let .Some(cand) = rd_guid(row_iid) else { return E_POINTER }
+            if guid_eq(requested, cand) {
+                offset = row_off
+                found = true
+            } else {
+                let .Some(next) = checked_add64(entry, QITAB_SIZE) else { return E_POINTER }
+                entry = next
+            }
+        }
+    }
+    let .Some(iface) = checked_add64(base, offset.to_u64()) else { return E_POINTER }
+    if ShlwapiBHost.heap_size(base, false) is .Some(n) {
+        let .Some(need) = checked_add64(offset.to_u64(), 8u64) else { return E_POINTER }
+        if n < need { return E_POINTER }
+    }
+    if !valid_table(iface, 1u64) { return E_POINTER }
+    let _ = wr_u64(out_va, iface)
+    if com_call_raw(mut state, iface, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+        let _ = wr_u64(out_va, 0u64)
+        return E_NOINTERFACE
+    }
+    S_OK
+}
+
+priv fn fn_iunknown_get_window(
+    mut state: ShlwapiBState,
+    obj: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 8u64, true) {
+        return if obj == 0u64 { E_FAIL } else { E_POINTER }
+    }
+    let _ = wr_u64(out_va, 0u64)
+    if obj == 0u64 { return E_FAIL }
+    let (hr1, p1) = com_query(mut state, obj, IID_OLE_WINDOW, false)
+    let iface = p1
+    if hr1 < 0i32 {
+        let (hr2, p2) = com_query(mut state, obj, IID_SHELL_VIEW, false)
+        if hr2 >= 0i32 {
+            iface = p2
+        } else {
+            let (hr3, p3) = com_query(mut state, obj, IID_INTERNET_SECURITY_MGR_SITE, false)
+            if hr3 < 0i32 { return hr3 }
+            iface = p3
+        }
+    }
+    let hr = com_call_slot(mut state, iface, 3u64, out_va, 0u64, 0u64)
+    com_call_release(mut state, iface)
+    if hr < 0i32 {
+        let _ = wr_u64(out_va, 0u64)
+    }
+    hr
+}
+
+priv fn cp_find_point(
+    mut state: ShlwapiBState,
+    container: u64,
+    iid_va: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let slot_va = internal_heap_alloc(mut state, 8u64, true)
+    if slot_va == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let hr = com_call_slot(mut state, container, 4u64, iid_va, slot_va, 0u64)
+    let found = rd_u64(slot_va) ?? 0u64
+    free_scratch(mut state, slot_va)
+    com_returned_interface(mut state, hr, found, false)
+}
+
+priv fn cp_connection_point(
+    mut state: ShlwapiBState,
+    obj: u64,
+    iid_va: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return (E_NOINTERFACE, 0u64) }
+    let (chr, container) = com_query(mut state, obj, IID_ICONNECTION_POINT_CONTAINER, false)
+    if chr < 0i32 { return (chr, 0u64) }
+    let res = cp_find_point(mut state, container, iid_va)
+    com_call_release(mut state, container)
+    res
+}
+
+priv fn fn_connect_to_connection_point(
+    mut state: ShlwapiBState,
+    sink: u64,
+    iid_va: u64,
+    connect: i32,
+    target: u64,
+    cookie_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if out_va != 0u64 {
+        if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+        let _ = wr_u64(out_va, 0u64)
+    }
+    if target == 0u64 || (connect != WIN_FALSE && sink == 0u64)
+        || !valid_buffer(iid_va, 16u64, false) || !valid_buffer(cookie_va, 4u64, true)
+    {
+        return E_FAIL
+    }
+    let (chr, container) = com_query(mut state, target, IID_ICONNECTION_POINT_CONTAINER, false)
+    if chr < 0i32 { return chr }
+    let (phr, point) = cp_find_point(mut state, container, iid_va)
+    com_call_release(mut state, container)
+    if phr < 0i32 { return phr }
+    let hr = if connect != WIN_FALSE {
+        com_call_slot(mut state, point, 5u64, sink, cookie_va, 0u64)
+    } else {
+        let cookie = rd_u32(cookie_va) ?? 0u32
+        com_call_slot(mut state, point, 6u64, cookie.to_u64(), 0u64, 0u64)
+    }
+    if hr < 0i32 {
+        let _ = wr_u32(cookie_va, 0u32)
+        com_call_release(mut state, point)
+    } else if out_va != 0u64 {
+        let _ = wr_u64(out_va, point)
+    } else {
+        com_call_release(mut state, point)
+    }
+    hr
+}
+
+priv fn invoke_iface4(
+    mut state: ShlwapiBState,
+    obj: u64,
+    null_err: i32,
+    iid: [u8; 16],
+    slot: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return null_err }
+    let (qhr, iface) = com_query(mut state, obj, iid, false)
+    if qhr < 0i32 { return qhr }
+    if !valid_table(iface, slot) {
+        com_call_release(mut state, iface)
+        return E_POINTER
+    }
+    let res = match com_call_raw(mut state, iface, slot, a0, a1, a2, a3, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => to_i32(r)
+        .None => E_NOTIMPL
+    }
+    com_call_release(mut state, iface)
+    res
+}
+
+priv fn fn_iunknown_query_status(
+    mut state: ShlwapiBState,
+    obj: u64,
+    group: u64,
+    count: u32,
+    commands: u64,
+    text: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_FAIL, IID_OLE_COMMAND_TARGET, 3u64, group, count.to_u64(), commands, text)
+}
+
+priv fn run_ole_command(
+    mut state: ShlwapiBState,
+    target: u64,
+    group: u64,
+    id: u32,
+    options: u32,
+    input: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_table(target, 4u64) { return E_POINTER }
+    match com_call_raw(mut state, target, 4u64, group, id.to_u64(), options.to_u64(), input, output, 0u64, 0u64, 0u64) {
+        .Some(r) => to_i32(r)
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn fn_iunknown_exec(
+    mut state: ShlwapiBState,
+    obj: u64,
+    group: u64,
+    id: u32,
+    options: u32,
+    input: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return E_FAIL }
+    let (qhr, target) = com_query(mut state, obj, IID_OLE_COMMAND_TARGET, false)
+    if qhr < 0i32 { return qhr }
+    let hr = run_ole_command(mut state, target, group, id, options, input, output)
+    com_call_release(mut state, target)
+    hr
+}
+
+priv fn is_qs_forward_single(state: ShlwapiBState, group: u64, id: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if group != 0u64 {
+        if !valid_buffer(group, 16u64, false) { return E_POINTER }
+        let .Some(g) = rd_guid(group) else { return E_POINTER }
+        if !guid_eq(g, CGID_EXPLORER) {
+            let ver = get_os_version(state)
+            let maj = ver & 255u32
+            let min = (ver >> 8u32) & 255u32
+            return if maj > 6u32 || (maj == 6u32 && min >= 2u32) {
+                OLECMDERR_E_UNKNOWNGROUP
+            } else {
+                OLECMDERR_E_NOTSUPPORTED
+            }
+        }
+        if id == 17u32 || (id >= 42u32 && id <= 44u32) { return 1i32 }
+        return OLECMDERR_E_NOTSUPPORTED
+    }
+    if (id >= 11u32 && id <= 13u32) || id == 17u32 { return 1i32 }
+    if id == 22u32 || id == 23u32 || id == 36u32 { return 2i32 }
+    OLECMDERR_E_NOTSUPPORTED
+}
+
+priv fn fn_is_qs_forward(
+    state: ShlwapiBState,
+    group: u64,
+    count: u32,
+    commands: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if count.cast_signed() <= 0i32 { return OLECMDERR_E_NOTSUPPORTED }
+    if group != 0u64 {
+        if !valid_buffer(group, 16u64, false) { return E_POINTER }
+        let .Some(g) = rd_guid(group) else { return E_POINTER }
+        if !guid_eq(g, CGID_EXPLORER) {
+            let ver = get_os_version(state)
+            let maj = ver & 255u32
+            let min = (ver >> 8u32) & 255u32
+            return if maj > 6u32 || (maj == 6u32 && min >= 2u32) {
+                OLECMDERR_E_UNKNOWNGROUP
+            } else {
+                OLECMDERR_E_NOTSUPPORTED
+            }
+        }
+    }
+    let .Some(total) = checked_mul64(count.to_u64(), 8u64) else { return E_POINTER }
+    if !valid_buffer(commands, total, false) { return E_POINTER }
+    if group != 0u64 {
+        for i in 0u64..count.to_u64() {
+            let id = rd_u32(commands + (i * 8u64)) ?? 0u32
+            if id == 17u32 || (id >= 42u32 && id <= 44u32) { return 1i32 }
+        }
+        return OLECMDERR_E_NOTSUPPORTED
+    }
+    let classes: i32 = 0i32
+    for i in 0u64..count.to_u64() {
+        let id = rd_u32(commands + (i * 8u64)) ?? 0u32
+        if (id >= 11u32 && id <= 13u32) || id == 17u32 {
+            classes = classes | 1i32
+        } else if id == 22u32 || id == 23u32 || id == 36u32 {
+            classes = classes | 2i32
+        } else {
+            return OLECMDERR_E_NOTSUPPORTED
+        }
+    }
+    classes
+}
+
+priv fn fn_may_qs_forward(
+    mut state: ShlwapiBState,
+    target: u64,
+    enabled: i32,
+    group: u64,
+    count: u32,
+    commands: u64,
+    text: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if enabled <= 0i32 || fn_is_qs_forward(state, group, count, commands) <= 0i32 {
+        return OLECMDERR_E_NOTSUPPORTED
+    }
+    let .Some(total) = checked_mul64(count.to_u64(), 8u64) else { return E_POINTER }
+    if !valid_buffer(commands, total, true) { return E_POINTER }
+    fn_iunknown_query_status(mut state, target, group, count, commands, text)
+}
+
+priv fn fn_may_exec_forward(
+    mut state: ShlwapiBState,
+    target: u64,
+    enabled: i32,
+    group: u64,
+    id: u32,
+    options: u32,
+    input: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if enabled <= 0i32 || is_qs_forward_single(state, group, id) <= 0i32 {
+        return OLECMDERR_E_NOTSUPPORTED
+    }
+    fn_iunknown_exec(mut state, target, group, id, options, input, output)
+}
+
+priv fn fn_icp_invoke_with_cancel(
+    mut state: ShlwapiBState,
+    point: u64,
+    dispid: i32,
+    params: u64,
+    _first: u32,
+    _second: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if params != 0u64 && !valid_buffer(params, DISPPARAMS_SIZE, false) {
+        return E_POINTER
+    }
+    fn_icp_simple_invoke(mut state, point, dispid, params)
+}
+
+priv fn fn_istream_read_pidl(
+    mut state: ShlwapiBState,
+    stream: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if !valid_table(stream, 3u64) { return E_INVALIDARG }
+    let tmp = internal_heap_alloc(mut state, 8u64, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let hr = to_i32(ShlwapiBHost.call_shell(.ILLoadFromStream, stream, tmp, 0u64, 0u64, 0u64, 0u64))
+    let val = rd_u64(tmp) ?? 0u64
+    free_scratch(mut state, tmp)
+    if hr >= 0i32 {
+        let _ = wr_u64(out_va, val)
+    }
+    hr
+}
+
+priv fn fn_istream_write_pidl(stream: u64, pidl: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_table(stream, 4u64) { return E_INVALIDARG }
+    to_i32(ShlwapiBHost.call_shell(.ILSaveToStream, stream, pidl, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_sh_is_empty_stream(
+    mut state: ShlwapiBState,
+    stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let scratch = internal_heap_alloc(mut state, STATSTG_SIZE + 8u64, true)
+    if scratch == 0u64 { return WIN_TRUE }
+    if com_call_slot(mut state, stream, 12u64, scratch, 1u64, 0u64) >= 0i32 {
+        let sz = rd_u64(scratch + 16u64) ?? 0u64
+        free_scratch(mut state, scratch)
+        return if sz == 0u64 { WIN_TRUE } else { WIN_FALSE }
+    }
+    let val_va = scratch + STATSTG_SIZE
+    let cnt_va = scratch + STATSTG_SIZE + 4u64
+    let hr = com_call_slot(mut state, stream, 3u64, val_va, 4u64, cnt_va)
+    let cnt = rd_u32(cnt_va) ?? 0u32
+    free_scratch(mut state, scratch)
+    if hr >= 0i32 && cnt == 4u32 {
+        let _ = com_call_slot(mut state, stream, 5u64, 0u64, 0u64, 0u64)
+        WIN_FALSE
+    } else {
+        WIN_TRUE
+    }
+}
+
+priv fn fn_sh_invoke_default_command(
+    mut state: ShlwapiBState,
+    owner: u64,
+    folder: u64,
+    child: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    fn_sh_invoke_command(mut state, owner, folder, child, 0u32)
+}
+
+priv fn fn_sh_invoke_command(
+    mut state: ShlwapiBState,
+    owner: u64,
+    folder: u64,
+    child: u64,
+    command: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if folder == 0u64 { return E_FAIL }
+    if !valid_table(folder, 10u64) { return E_POINTER }
+    let scratch = internal_heap_alloc(mut state, 32u64 + CMINVOKE_SIZE, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let child_arr = scratch
+    let out_va = scratch + 8u64
+    let iid_va = scratch + 16u64
+    let info_va = scratch + 32u64
+    let _ = wr_u64(child_arr, child)
+    let _ = wr_guid(iid_va, IID_CONTEXT_MENU)
+    let ui_hr = match com_call_raw(mut state, folder, 10u64, owner, 1u64, child_arr, iid_va, 0u64, out_va, 0u64, 0u64) {
+        .Some(r) => to_i32(r)
+        .None => E_NOINTERFACE
+    }
+    let raw = rd_u64(out_va) ?? 0u64
+    let (chr, ctx) = com_returned_interface(mut state, ui_hr, raw, false)
+    if chr < 0i32 {
+        free_scratch(mut state, scratch)
+        return chr
+    }
+    if !valid_table(ctx, 4u64) {
+        com_call_release(mut state, ctx)
+        free_scratch(mut state, scratch)
+        return E_POINTER
+    }
+    let popup = ShlwapiBHost.call_user(.CreatePopupMenu, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if popup == 0u64 {
+        com_call_release(mut state, ctx)
+        free_scratch(mut state, scratch)
+        return E_OUTOFMEMORY
+    }
+    let flags = if command == 0u32 { 1u64 } else { 0u64 }
+    let qhr = match com_call_raw(mut state, ctx, 3u64, popup, 0u64, FIRST_CMD_ID.to_u64(), LAST_CMD_ID.to_u64(), flags, 0u64, 0u64, 0u64) {
+        .Some(r) => to_i32(r)
+        .None => E_NOINTERFACE
+    }
+    let hr = qhr
+    if hr >= 0i32 {
+        let id = if command == 0u32 {
+            to_u32(ShlwapiBHost.call_user(.GetMenuDefaultItem, popup, 0u64, 0u64, 0u64, 0u64, 0u64))
+        } else {
+            command
+        }
+        if id == 0xFFFF_FFFFu32 {
+            hr = E_FAIL
+        } else if id < FIRST_CMD_ID || id > LAST_CMD_ID {
+            hr = E_INVALIDARG
+        } else {
+            let _ = wr_u32(info_va, CMINVOKE_SIZE.to_u32())
+            let _ = wr_u32(info_va + 4u64, CMIC_MASK_ASYNCOK)
+            let _ = wr_u64(info_va + 8u64, owner)
+            let _ = wr_u64(info_va + 16u64, (id - FIRST_CMD_ID).to_u64())
+            let _ = wr_u32(info_va + 40u64, 1u32)
+            hr = com_call_slot(mut state, ctx, 4u64, info_va, 0u64, 0u64)
+        }
+    }
+    let _ = ShlwapiBHost.call_user(.DestroyMenu, popup, 0u64, 0u64, 0u64, 0u64, 0u64)
+    com_call_release(mut state, ctx)
+    free_scratch(mut state, scratch)
+    hr
+}
+
+priv fn fn_sh_is_same_object(
+    mut state: ShlwapiBState,
+    a: u64,
+    b: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if a == 0u64 || b == 0u64 { return WIN_FALSE }
+    if a == b { return WIN_TRUE }
+    let (h1, p1) = com_query(mut state, a, IID_IUNKNOWN, true)
+    if h1 < 0i32 { return WIN_FALSE }
+    let (h2, p2) = com_query(mut state, b, IID_IUNKNOWN, true)
+    let same = h2 >= 0i32 && p1 == p2
+    if h2 >= 0i32 { com_call_release(mut state, p2) }
+    com_call_release(mut state, p1)
+    if same { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_iunknown_set_owner(
+    mut state: ShlwapiBState,
+    obj: u64,
+    owner: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return E_FAIL }
+    let (qhr, svc) = com_query(mut state, obj, IID_SHELL_SERVICE, true)
+    if qhr < 0i32 { return qhr }
+    let hr = com_call_slot(mut state, svc, 3u64, owner, 0u64, 0u64)
+    com_call_release(mut state, svc)
+    hr
+}
+
+priv fn fn_iunknown_get_class_id(
+    mut state: ShlwapiBState,
+    obj: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 16u64, true) { return E_POINTER }
+    if obj == 0u64 {
+        let _ = wr_guid(out_va, GUID_ZERO)
+        return E_FAIL
+    }
+    let (h1, p1) = com_query(mut state, obj, IID_IPERSIST, true)
+    let persist = p1
+    if h1 < 0i32 {
+        let (h2, p2) = com_query(mut state, obj, IID_PERSIST_FOLDER, true)
+        if h2 < 0i32 { return h2 }
+        persist = p2
+    }
+    let hr = com_call_slot(mut state, persist, 3u64, out_va, 0u64, 0u64)
+    com_call_release(mut state, persist)
+    hr
+}
+
+priv fn fn_sh_skip_junction(
+    mut state: ShlwapiBState,
+    context: u64,
+    clsid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if context == 0u64 || !valid_buffer(clsid_va, 16u64, false) { return WIN_FALSE }
+    let .Some(expected) = rd_guid(clsid_va) else { return WIN_FALSE }
+    let key_va = alloc_scratch_w_str(mut state, "Skip Binding CLSID")
+    let out_va = internal_heap_alloc(mut state, 24u64, true)
+    if key_va == 0u64 || out_va == 0u64 {
+        free_scratch(mut state, key_va)
+        free_scratch(mut state, out_va)
+        return WIN_FALSE
+    }
+    let hr = com_call_slot(mut state, context, 10u64, key_va, out_va, 0u64)
+    let raw = rd_u64(out_va) ?? 0u64
+    free_scratch(mut state, key_va)
+    if hr < 0i32 {
+        free_scratch(mut state, out_va)
+        return WIN_FALSE
+    }
+    let (rhr, bound) = com_returned_interface(mut state, S_OK, raw, false)
+    if rhr < 0i32 {
+        free_scratch(mut state, out_va)
+        return WIN_FALSE
+    }
+    let guid_va = out_va + 8u64
+    let ghr = fn_iunknown_get_class_id(mut state, bound, guid_va)
+    com_call_release(mut state, bound)
+    let matched = if ghr >= 0i32 {
+        if rd_guid(guid_va) is .Some(actual) { guid_eq(actual, expected) } else { false }
+    } else {
+        false
+    }
+    free_scratch(mut state, out_va)
+    if matched { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_sh_simulate_drop(
+    mut state: ShlwapiBState,
+    target: u64,
+    data: u64,
+    keys: u32,
+    point_va: u64,
+    effect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_table(target, 6u64) || (point_va != 0u64 && !valid_buffer(point_va, 8u64, false)) {
+        return WIN_FALSE
+    }
+    let scratch: u64 = 0u64
+    let eff = effect_va
+    if eff == 0u64 {
+        scratch = internal_heap_alloc(mut state, 4u64, false)
+        if scratch == 0u64 { return WIN_FALSE }
+        let _ = wr_u32(scratch, 7u32)
+        eff = scratch
+    } else if !valid_buffer(eff, 4u64, true) {
+        return WIN_FALSE
+    }
+    let coords = if point_va == 0u64 { 0u64 } else { rd_u64(point_va) ?? 0u64 }
+    let res = if com_call_raw(mut state, target, 3u64, data, keys.to_u64(), coords, eff, 0u64, 0u64, 0u64, 0u64).is_none() {
+        WIN_FALSE
+    } else if (rd_u32(eff) ?? 0u32) != 0u32 {
+        match com_call_raw(mut state, target, 6u64, data, keys.to_u64(), coords, eff, 0u64, 0u64, 0u64, 0u64) {
+            .Some(r) => to_i32(r)
+            .None => WIN_FALSE
+        }
+    } else {
+        if com_call_raw(mut state, target, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some() {
+            WIN_TRUE
+        } else {
+            WIN_FALSE
+        }
+    }
+    free_scratch(mut state, scratch)
+    res
+}
+
+priv fn fn_sh_load_from_property_bag(
+    mut state: ShlwapiBState,
+    obj: u64,
+    bag: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_FAIL, IID_PERSIST_PROPERTY_BAG, 5u64, bag, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_iunknown_translate_accel_ocs(
+    mut state: ShlwapiBState,
+    obj: u64,
+    msg: u64,
+    modifiers: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_INVALIDARG, IID_OLE_CONTROL_SITE, 7u64, msg, modifiers.to_u64(), 0u64, 0u64)
+}
+
+priv fn fn_iunknown_on_focus_ocs(
+    mut state: ShlwapiBState,
+    obj: u64,
+    focus: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_FAIL, IID_OLE_CONTROL_SITE, 8u64, focus.cast_unsigned().to_u64(), 0u64, 0u64, 0u64)
+}
+
+priv fn fn_sh_weak_qi(
+    mut state: ShlwapiBState,
+    outer: u64,
+    inner: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if outer == 0u64 || inner == 0u64 { return E_NOINTERFACE }
+    if !valid_buffer(iid_va, 16u64, false) || !valid_table(outer, 2u64) || !valid_table(inner, 0u64) {
+        return E_POINTER
+    }
+    let hr = com_call_slot(mut state, inner, 0u64, iid_va, out_va, 0u64)
+    if hr >= 0i32 {
+        com_call_release(mut state, outer)
+    }
+    hr
+}
+
+priv fn fn_sh_weak_release(
+    mut state: ShlwapiBState,
+    outer: u64,
+    inner_va: u64,
+) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if outer == 0u64 || !valid_buffer(inner_va, 8u64, true) { return }
+    let obj = rd_u64(inner_va) ?? 0u64
+    if valid_table(obj, 2u64) && valid_table(outer, 1u64) {
+        com_call_add_ref(mut state, outer)
+        com_call_release(mut state, obj)
+        let _ = wr_u64(inner_va, 0u64)
+    }
+}
+
+priv fn fn_iunknown_enable_modeless(
+    mut state: ShlwapiBState,
+    obj: u64,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return E_FAIL }
+    let targets: [([u8; 16], u64); 5] = [
+        (IID_OLE_INPLACE_ACTIVE, 9u64),
+        (IID_OLE_INPLACE_FRAME, 13u64),
+        (IID_SHELL_BROWSER, 9u64),
+        (IID_INTERNET_SECURITY_MGR_SITE, 4u64),
+        (IID_DOC_HOST_UI_HANDLER, 8u64),
+    ]
+    let last = E_NOINTERFACE
+    for i in 0u64..5u64 {
+        let (iid, slot) = targets[i]
+        let (qhr, iface) = com_query(mut state, obj, iid, false)
+        if qhr >= 0i32 {
+            if !valid_table(iface, slot) {
+                com_call_release(mut state, iface)
+                return E_POINTER
+            }
+            let ok = com_call_raw(mut state, iface, slot, enable.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+            com_call_release(mut state, iface)
+            return if ok { S_OK } else { E_NOTIMPL }
+        }
+        last = qhr
+    }
+    last
+}
+
+priv fn fn_ishell_folder_enum_objects(
+    mut state: ShlwapiBState,
+    folder: u64,
+    owner: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    com_call_slot(mut state, folder, 4u64, owner, flags.to_u64(), out_va)
+}
+
+priv fn fn_iunknown_translate_accel_io(
+    mut state: ShlwapiBState,
+    obj: u64,
+    msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_INVALIDARG, IID_INPUT_OBJECT, 5u64, msg, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_iunknown_ui_activate_io(
+    mut state: ShlwapiBState,
+    obj: u64,
+    activate: i32,
+    msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 { return E_FAIL }
+    let (qhr, iface) = com_query(mut state, obj, IID_INPUT_OBJECT, true)
+    if qhr < 0i32 { return qhr }
+    let hr = com_call_slot(mut state, iface, 3u64, activate.cast_unsigned().to_u64(), msg, 0u64)
+    com_call_release(mut state, iface)
+    hr
+}
+
+priv fn fn_iunknown_has_focus_io(
+    mut state: ShlwapiBState,
+    obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_INVALIDARG, IID_INPUT_OBJECT, 4u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_iunknown_on_focus_change_is(
+    mut state: ShlwapiBState,
+    obj: u64,
+    focus: u64,
+    active: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    invoke_iface4(mut state, obj, E_INVALIDARG, IID_INPUT_OBJECT_SITE, 3u64, focus, active.cast_unsigned().to_u64(), 0u64, 0u64)
+}
+
+priv fn query_service_raw_sid(
+    mut state: ShlwapiBState,
+    obj: u64,
+    sid_va: u64,
+    iid: [u8; 16],
+    exact: bool,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let scratch = internal_heap_alloc(mut state, 24u64, true)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let hr = com_query_service(mut state, obj, sid_va, scratch, out_va)
+    let raw = rd_u64(out_va) ?? 0u64
+    free_scratch(mut state, scratch)
+    com_returned_interface(mut state, hr, raw, exact)
+}
+
+priv fn fn_iunknown_qs_exec(
+    mut state: ShlwapiBState,
+    obj: u64,
+    sid_va: u64,
+    group: u64,
+    id: u32,
+    options: u32,
+    input: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (shr, target) = query_service_raw_sid(mut state, obj, sid_va, IID_OLE_COMMAND_TARGET, true)
+    if shr < 0i32 { return shr }
+    let hr = run_ole_command(mut state, target, group, id, options, input, output)
+    com_call_release(mut state, target)
+    hr
+}
+
+priv fn fn_iunknown_proffer_service(
+    mut state: ShlwapiBState,
+    obj: u64,
+    sid_va: u64,
+    provider: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (shr, proffer) = com_query_service_guid(mut state, obj, IID_PROFFER_SERVICE, IID_PROFFER_SERVICE, true)
+    if shr < 0i32 { return shr }
+    if !valid_buffer(cookie_va, 4u64, true) {
+        com_call_release(mut state, proffer)
+        return E_POINTER
+    }
+    let hr = if provider == 0u64 {
+        let cookie = rd_u32(cookie_va) ?? 0u32
+        let r = com_call_slot(mut state, proffer, 4u64, cookie.to_u64(), 0u64, 0u64)
+        let _ = wr_u32(cookie_va, 0u32)
+        r
+    } else {
+        com_call_slot(mut state, proffer, 3u64, sid_va, provider, cookie_va)
+    }
+    com_call_release(mut state, proffer)
+    hr
+}
+
+priv fn fn_iunknown_qs_web_browser_app(
+    mut state: ShlwapiBState,
+    obj: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let sid_va = alloc_scratch_guid(mut state, IID_WEB_BROWSER_APP)
+    if sid_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_query_service(mut state, obj, sid_va, iid_va, out_va)
+    free_scratch(mut state, sid_va)
+    hr
+}
+
+priv fn fn_iunknown_handle_irestrict(
+    mut state: ShlwapiBState,
+    obj: u64,
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if obj == 0u64 || fourth == 0u64 { return E_INVALIDARG }
+    let (shr, restrict) = com_query_service_guid(mut state, obj, SID_RESTRICT, IID_RESTRICT, false)
+    if shr < 0i32 { return shr }
+    if !valid_table(restrict, 3u64) {
+        com_call_release(mut state, restrict)
+        return E_POINTER
+    }
+    let hr = match com_call_raw(mut state, restrict, 3u64, first, second, third, fourth, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => to_i32(r)
+        .None => E_NOTIMPL
+    }
+    com_call_release(mut state, restrict)
+    hr
+}
+
+priv fn compat_flag_bit(name: str) -> u32 {
+    match name {
+        "OTNEEDSSFCACHE" => 0x0001u32
+        "NO_WEBVIEW" => 0x0002u32
+        "UNBINDABLE" => 0x0004u32
+        "PINDLL" => 0x0008u32
+        "NEEDSFILESYSANCESTOR" => 0x0010u32
+        "NOTAFILESYSTEM" => 0x0020u32
+        "CTXMENU_NOVERBS" => 0x0040u32
+        "CTXMENU_LIMITEDQI" => 0x0080u32
+        "COCREATESHELLFOLDERONLY" => 0x0100u32
+        "NEEDSSTORAGEANCESTOR" => 0x0200u32
+        "NOLEGACYWEBVIEW" => 0x0400u32
+        "CTXMENU_XPQCMFLAGS" => 0x1000u32
+        "NOIPROPERTYSTORE" => 0x2000u32
+        _ => 0u32
+    }
+}
+
+priv fn fn_sh_get_object_compat_flags(
+    mut state: ShlwapiBState,
+    obj: u64,
+    clsid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let id = GUID_ZERO
+    if clsid_va == 0u64 {
+        let g_va = internal_heap_alloc(mut state, 16u64, true)
+        if g_va == 0u64 { return 0u32 }
+        let hr = fn_iunknown_get_class_id(mut state, obj, g_va)
+        if hr < 0i32 {
+            free_scratch(mut state, g_va)
+            return 0u32
+        }
+        id = rd_guid(g_va) ?? GUID_ZERO
+        free_scratch(mut state, g_va)
+    } else if valid_buffer(clsid_va, 16u64, false) {
+        let .Some(g) = rd_guid(clsid_va) else { return 0u32 }
+        id = g
+    } else {
+        return 0u32
+    }
+    let text = guid_to_braced_upper(id)
+    let sub_va = alloc_scratch_w_str(mut state, "${OBJECT_COMPAT_PATH}\\${text}")
+    let key_out = internal_heap_alloc(mut state, 72u64, true)
+    if sub_va == 0u64 || key_out == 0u64 {
+        free_scratch(mut state, sub_va)
+        free_scratch(mut state, key_out)
+        return 0u32
+    }
+    let rc = to_u32(ShlwapiBHost.call_reg(.RegOpenKeyExW, HKEY_LOCAL_MACHINE, sub_va, 0u64, KEY_READ.to_u64(), key_out, 0u64))
+    free_scratch(mut state, sub_va)
+    if rc != ERR_SUCCESS {
+        free_scratch(mut state, key_out)
+        return 0u32
+    }
+    let hkey = rd_u64(key_out) ?? 0u64
+    let name_va = key_out + 8u64
+    let len_va = key_out + 68u64
+    let flags: u32 = 0u32
+    let idx: u32 = 0u32
+    while idx < 0xFFFF_FFFFu32 {
+        let _ = wr_u32(len_va, 30u32)
+        let st = to_u32(ShlwapiBHost.call_reg(.RegEnumValueW, hkey, idx.to_u64(), name_va, len_va, 0u64, 0u64))
+        idx += 1u32
+        if st == ERR_MORE_DATA { continue }
+        if st != ERR_SUCCESS { break }
+        let nlen = (rd_u32(len_va) ?? 0u32).to_u64()
+        if nlen > 0u64 && nlen < 30u64 {
+            let units: Vec<u16> = Vec.with_capacity(nlen)
+            for k in 0u64..nlen {
+                units.push(rd_u16(name_va + (k * 2u64)) ?? 0u16)
+            }
+            if units_to_str_strict(units.view_of()) is .Some(s) {
+                flags = flags | compat_flag_bit(s)
+            }
+        }
+    }
+    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hkey, 0u64, 0u64, 0u64, 0u64, 0u64)
+    free_scratch(mut state, key_out)
+    flags
+}
+
+priv fn fn_sh_propbag_read_long(
+    mut state: ShlwapiBState,
+    bag: u64,
+    name: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if bag == 0u64 || name == 0u64 || !valid_buffer(value_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let var_va = internal_heap_alloc(mut state, VARIANT_SIZE, true)
+    if var_va == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u16(var_va, VT_I4)
+    let hr = com_call_slot(mut state, bag, 3u64, name, var_va, 0u64)
+    if hr >= 0i32 {
+        let vt = rd_u16(var_va) ?? 0u16
+        if vt != VT_I4 {
+            let _ = ShlwapiBHost.call_ole(.VariantClear, var_va, 0u64, 0u64, 0u64, 0u64)
+            free_scratch(mut state, var_va)
+            return DISP_E_BADVARTYPE
+        }
+        let v = rd_u32(var_va + 8u64) ?? 0u32
+        let _ = wr_u32(value_va, v)
+    }
+    free_scratch(mut state, var_va)
+    hr
+}
+
+priv fn pack_disp_entry(item: u64, vt: u16, value: u64) needs { port_guest_mem.GuestMemSys } {
+    let payload = item + 8u64
+    if (vt & VT_BYREF) != 0u16 || vt == VT_BSTR || vt == VT_DISPATCH || vt == VT_UNKNOWN {
+        let _ = wr_u16(item, vt)
+        let _ = wr_u64(payload, value)
+    } else if vt == VT_BOOL {
+        let _ = wr_u16(item, vt)
+        let _ = wr_u16(payload, (value & 0xFFFFu64).to_u16())
+    } else {
+        let _ = wr_u16(item, VT_I4)
+        let _ = wr_u32(payload, to_u32(value))
+    }
+}
+
+priv fn fn_sh_pack_disp_params_v(
+    params_va: u64,
+    values_va: u64,
+    count: u32,
+    list_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(bytes) = checked_mul64(count.to_u64(), VARIANT_SIZE) else { return E_POINTER }
+    let .Some(slots) = checked_mul64(count.to_u64(), 16u64) else { return E_POINTER }
+    if !valid_buffer(params_va, DISPPARAMS_SIZE, true)
+        || !valid_buffer(values_va, bytes, true)
+        || !valid_buffer(list_va, slots, false)
+    {
+        return E_POINTER
+    }
+    let _ = wr_u64(params_va, values_va)
+    let _ = wr_u64(params_va + 8u64, 0u64)
+    let _ = wr_u32(params_va + 16u64, count)
+    let _ = wr_u32(params_va + 20u64, 0u32)
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let vt_raw = rd_u64(list_va + (i * 16u64)) ?? 0u64
+        let val = rd_u64(list_va + (i * 16u64) + 8u64) ?? 0u64
+        let dst_idx = count.to_u64() - 1u64 - i
+        pack_disp_entry(values_va + (dst_idx * VARIANT_SIZE), (vt_raw & 0xFFFFu64).to_u16(), val)
+        i += 1u64
+    }
+    S_OK
+}
+
+priv fn pack_disp_from_args(
+    params_va: u64,
+    values_va: u64,
+    count: u32,
+    a: Win64Args,
+    first_va_slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(bytes) = checked_mul64(count.to_u64(), VARIANT_SIZE) else { return E_POINTER }
+    let .Some(pair_slots) = checked_mul64(count.to_u64(), 2u64) else { return E_POINTER }
+    let .Some(end_slot) = checked_add64(first_va_slot, pair_slots) else { return E_POINTER }
+    if !valid_buffer(params_va, DISPPARAMS_SIZE, true) || !valid_buffer(values_va, bytes, true) {
+        return E_POINTER
+    }
+    let pairs: Vec<(u16, u64)> = Vec.with_capacity(count.to_u64())
+    let s = first_va_slot
+    while s < end_slot {
+        let .Some(vt_raw) = a.arg_checked(s) else { return E_POINTER }
+        let .Some(val) = a.arg_checked(s + 1u64) else { return E_POINTER }
+        pairs.push(((vt_raw & 0xFFFFu64).to_u16(), val))
+        s += 2u64
+    }
+    let _ = wr_u64(params_va, values_va)
+    let _ = wr_u64(params_va + 8u64, 0u64)
+    let _ = wr_u32(params_va + 16u64, count)
+    let _ = wr_u32(params_va + 20u64, 0u32)
+    for i in 0u64..count.to_u64() {
+        let (vt, val) = pairs[i]
+        let dst_idx = count.to_u64() - 1u64 - i
+        pack_disp_entry(values_va + (dst_idx * VARIANT_SIZE), vt, val)
+    }
+    S_OK
+}
+
+priv fn fn_sh_pack_disp_params(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let params_va = a.rcx
+    let values_va = a.rdx
+    let count = to_u32(a.r8)
+    pack_disp_from_args(params_va, values_va, count, a, 3u64)
+}
+
+priv fn fn_icp_on_changed(
+    mut state: ShlwapiBState,
+    point: u64,
+    dispid: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if point == 0u64 { return E_NOINTERFACE }
+    let scratch = internal_heap_alloc(mut state, 32u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let enum_out = scratch
+    let cd_va = scratch + 8u64
+    let fetched_va = scratch + 24u64
+    let result = com_call_slot(mut state, point, 7u64, enum_out, 0u64, 0u64)
+    let raw_enum = rd_u64(enum_out) ?? 0u64
+    let (ehr, enumerator) = com_returned_interface(mut state, result, raw_enum, false)
+    if ehr < 0i32 {
+        free_scratch(mut state, scratch)
+        return ehr
+    }
+    let out_hr = result
+    let done = false
+    while !done {
+        let _ = wr_u64(cd_va, 0u64)
+        let _ = wr_u64(cd_va + 8u64, 0u64)
+        let _ = wr_u32(fetched_va, 0u32)
+        let next = com_call_slot(mut state, enumerator, 3u64, 1u64, cd_va, fetched_va)
+        if next != S_OK {
+            out_hr = if next < 0i32 { next } else { result }
+            done = true
+        } else {
+            let punk = rd_u64(cd_va) ?? 0u64
+            let (shr, sink) = com_returned_interface(mut state, next, punk, true)
+            if shr < 0i32 {
+                out_hr = shr
+                done = true
+            } else {
+                let (nhr, notify) = com_query(mut state, sink, IID_PROPERTY_NOTIFY_SINK, false)
+                com_call_release(mut state, sink)
+                if nhr >= 0i32 {
+                    if !valid_table(notify, 3u64) {
+                        com_call_release(mut state, notify)
+                        out_hr = E_POINTER
+                        done = true
+                    } else if com_call_raw(mut state, notify, 3u64, dispid.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+                        com_call_release(mut state, notify)
+                        out_hr = E_NOTIMPL
+                        done = true
+                    } else {
+                        com_call_release(mut state, notify)
+                    }
+                }
+            }
+        }
+    }
+    com_call_release(mut state, enumerator)
+    free_scratch(mut state, scratch)
+    out_hr
+}
+
+priv fn fn_iunknown_cp_on_changed(
+    mut state: ShlwapiBState,
+    obj: u64,
+    dispid: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let iid_va = alloc_scratch_guid(mut state, IID_PROPERTY_NOTIFY_SINK)
+    if iid_va == 0u64 { return E_OUTOFMEMORY }
+    let (phr, point) = cp_connection_point(mut state, obj, iid_va)
+    free_scratch(mut state, iid_va)
+    if phr < 0i32 { return phr }
+    let hr = fn_icp_on_changed(mut state, point, dispid)
+    com_call_release(mut state, point)
+    hr
+}
+
+priv fn cp_invoke_by_iid(
+    mut state: ShlwapiBState,
+    point: u64,
+    has_iid: bool,
+    iid: [u8; 16],
+    dispid: i32,
+    params_in: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if point == 0u64 { return E_NOINTERFACE }
+    let scratch = internal_heap_alloc(mut state, 64u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let enum_out = scratch
+    let cd_va = scratch + 8u64
+    let empty_va = scratch + 24u64
+    let null_guid_va = scratch + 48u64
+    let params = if params_in == 0u64 { empty_va } else { params_in }
+    let result = com_call_slot(mut state, point, 7u64, enum_out, 0u64, 0u64)
+    let raw_enum = rd_u64(enum_out) ?? 0u64
+    let (ehr, enumerator) = com_returned_interface(mut state, result, raw_enum, false)
+    if ehr < 0i32 {
+        free_scratch(mut state, scratch)
+        return ehr
+    }
+    let out_hr = S_OK
+    let done = false
+    while !done {
+        let _ = wr_u64(cd_va, 0u64)
+        let _ = wr_u64(cd_va + 8u64, 0u64)
+        let next = com_call_slot(mut state, enumerator, 3u64, 1u64, cd_va, 0u64)
+        if next != S_OK {
+            out_hr = if next < 0i32 { next } else { S_OK }
+            done = true
+        } else {
+            let punk = rd_u64(cd_va) ?? 0u64
+            let (shr, sink) = com_returned_interface(mut state, next, punk, true)
+            if shr < 0i32 {
+                out_hr = shr
+                done = true
+            } else {
+                let disp: u64 = 0u64
+                if has_iid {
+                    let (dhr, dp) = com_query(mut state, sink, iid, false)
+                    if dhr >= 0i32 { disp = dp }
+                }
+                if disp == 0u64 {
+                    let (dhr, dp) = com_query(mut state, sink, IID_IDISPATCH, false)
+                    if dhr >= 0i32 { disp = dp }
+                }
+                com_call_release(mut state, sink)
+                if disp != 0u64 {
+                    if !valid_table(disp, 6u64) {
+                        com_call_release(mut state, disp)
+                        out_hr = E_POINTER
+                        done = true
+                    } else if com_call_raw(
+                        mut state, disp, 6u64,
+                        dispid.cast_unsigned().to_u64(), null_guid_va, 0u64, 1u64, params, 0u64, 0u64, 0u64,
+                    ).is_none() {
+                        com_call_release(mut state, disp)
+                        out_hr = E_NOTIMPL
+                        done = true
+                    } else {
+                        com_call_release(mut state, disp)
+                    }
+                }
+            }
+        }
+    }
+    com_call_release(mut state, enumerator)
+    free_scratch(mut state, scratch)
+    out_hr
+}
+
+priv fn fn_icp_simple_invoke(
+    mut state: ShlwapiBState,
+    point: u64,
+    dispid: i32,
+    params: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let iid_va = internal_heap_alloc(mut state, 16u64, true)
+    if iid_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_slot(mut state, point, 3u64, iid_va, 0u64, 0u64)
+    let iid = rd_guid(iid_va) ?? GUID_ZERO
+    free_scratch(mut state, iid_va)
+    cp_invoke_by_iid(mut state, point, hr >= 0i32, iid, dispid, params)
+}
+
+priv fn fn_iunknown_cp_invoke_param(
+    mut state: ShlwapiBState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let obj = a.rcx
+    let iid_va = a.rdx
+    let dispid = to_i32(a.r8)
+    let values_va = a.r9
+    let .Some(count_raw) = a.arg_checked(4u64) else { return E_POINTER }
+    let count = to_u32(count_raw)
+    if obj == 0u64 { return E_NOINTERFACE }
+    if !valid_buffer(iid_va, 16u64, false) { return E_POINTER }
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    let (phr, point) = cp_connection_point(mut state, obj, iid_va)
+    if phr < 0i32 { return phr }
+    let dp_va = internal_heap_alloc(mut state, DISPPARAMS_SIZE, true)
+    if dp_va == 0u64 {
+        com_call_release(mut state, point)
+        return E_OUTOFMEMORY
+    }
+    let pk_hr = pack_disp_from_args(dp_va, values_va, count, a, 5u64)
+    if pk_hr < 0i32 {
+        free_scratch(mut state, dp_va)
+        com_call_release(mut state, point)
+        return pk_hr
+    }
+    let hr = cp_invoke_by_iid(mut state, point, true, iid, dispid, dp_va)
+    free_scratch(mut state, dp_va)
+    com_call_release(mut state, point)
+    hr
+}

@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/{wine_com,property,ord102,ord285,retail,wine_msgbox,links75,pool75,hot71,ui,menu,display,layout,client,descriptor,context,system,legacy,stopwatch,shell_raw,wine_alloc,wine_complete,wine_blocks,wine_palette}.rs
+// and Wine 12.0-rc2 dlls/shlwapi/ (LGPL-2.1-or-later).
+// Copyright 1997 Marcus Meissner, 1998-2002 Juergen Schmied, 2001-2004 Jon Griffiths,
+// 2023-2024 Katayama Hirofumi MZ (ReactOS), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`ShlwapiBState`), synthetic dispatch band constants, Win32/COM/
+/// GUID constants, and `Win64Args` ABI argument reader for `win32_shlwapi_b`.
+namespace win32_shlwapi_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const SHLWAPI_DLL: str = "shlwapi.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_0900_0000..0xFFFF_4000_0A00_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `shlwapi.dll` part-B `FnPtr` export slots (`0..245`).
+pub const EXPORT_COUNT: u64 = 245u64
+/// Number of named public exports (`0..45`; 20 also have fixed ordinals).
+pub const NAMED_EXPORT_COUNT: u64 = 45u64
+/// Number of ordinal-only `-noname` exports (`45..245`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 200u64
+/// Total fixed PE32+ ordinals bound (`20` dual + `200` ordinal-only).
+pub const FIXED_ORDINAL_COUNT: u64 = 220u64
+/// Exclusive upper bound of the public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved band span (16 MiB).
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Starting slot index for internal COM vtable and callback thunks (`DISPATCH_BASE + 0x10000`).
+pub const VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Total internal COM vtable and callback thunk slots (`0..32`).
+pub const VTABLE_COUNT: u64 = 32u64
+/// Default base VA of internal COM vtable and callback thunks.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Unique opaque prefix for `SHRegisterWaitForSingleObject` handles (top byte `0x00`,
+/// reserving zero `[9/10]` handle-tag slots while scoped to band `0x09`).
+pub const WAIT_HANDLE_BASE: u64 = 0x0009_5748_0000_0000u64
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Internal COM vtable and callback thunk slot indices (`0..32`).
+pub const VT_MEMBAG_QI: u32 = 0u32
+pub const VT_MEMBAG_ADDREF: u32 = 1u32
+pub const VT_MEMBAG_RELEASE: u32 = 2u32
+pub const VT_MEMBAG_READ: u32 = 3u32
+pub const VT_MEMBAG_WRITE: u32 = 4u32
+
+pub const VT_INIBAG_QI: u32 = 5u32
+pub const VT_INIBAG_ADDREF: u32 = 6u32
+pub const VT_INIBAG_RELEASE: u32 = 7u32
+pub const VT_INIBAG_READ: u32 = 8u32
+pub const VT_INIBAG_WRITE: u32 = 9u32
+
+pub const VT_STREAM_QI: u32 = 10u32
+pub const VT_STREAM_ADDREF: u32 = 11u32
+pub const VT_STREAM_RELEASE: u32 = 12u32
+pub const VT_STREAM_READ: u32 = 13u32
+pub const VT_STREAM_WRITE: u32 = 14u32
+pub const VT_STREAM_SEEK: u32 = 15u32
+pub const VT_STREAM_SET_SIZE: u32 = 16u32
+pub const VT_STREAM_COPY_TO: u32 = 17u32
+pub const VT_STREAM_COMMIT: u32 = 18u32
+pub const VT_STREAM_REVERT: u32 = 19u32
+pub const VT_STREAM_LOCK_REGION: u32 = 20u32
+pub const VT_STREAM_UNLOCK_REGION: u32 = 21u32
+pub const VT_STREAM_STAT: u32 = 22u32
+pub const VT_STREAM_CLONE: u32 = 23u32
+
+pub const VT_MODAL_DLG_PROC: u32 = 24u32
+pub const VT_ZONE_ADD_PAGE: u32 = 25u32
+pub const VT_SW_TIMER_PROC: u32 = 26u32
+pub const VT_ETW_CTRL_CB: u32 = 27u32
+pub const VT_HELP_WRAPPER_PROC: u32 = 28u32
+pub const VT_HELP_UNMATCHED_PROC: u32 = 29u32
+pub const VT_PROPAGATE_CHILD: u32 = 30u32
+pub const VT_AUTOCOMPLETE_COMMIT: u32 = 31u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / Registry / VARIANT constants
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VAL: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const WIN_INFINITE: u32 = win32_abi_core.INFINITE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFFi32
+pub const STG_E_FILENOTFOUND: i32 = -0x7FFC_FFFEi32
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFBi32
+pub const STG_E_INSUFFICIENTMEMORY: i32 = -0x7FFC_FFF8i32
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7i32
+pub const STG_E_FILEALREADYEXISTS: i32 = -0x7FFC_FFB0i32
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9i32
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90i32
+pub const STG_E_INVALIDFLAG: i32 = -0x7FFC_FF01i32
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8i32
+pub const OLECMDERR_E_NOTSUPPORTED: i32 = -0x7FFB_FF00i32
+pub const OLECMDERR_E_UNKNOWNGROUP: i32 = -0x7FFB_FEFBi32 - 1i32
+pub const HR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFEi32
+pub const HR_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86i32
+pub const HR_ALREADY_EXISTS: i32 = -0x7FF8_FF49i32
+pub const HR_NO_ASSOCIATION: i32 = -0x7FF8_FB7Di32
+pub const HR_ERROR_NO_NETWORK: i32 = -0x7FF8_FB3Ai32
+pub const HR_CANCELED: i32 = -0x7FF8_FB39i32
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERR_SHUTDOWN_IN_PROGRESS: u32 = 0x045Bu32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+pub const ERR_RESOURCE_NAME_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND
+pub const ERR_OBJECT_NOT_FOUND: u32 = 0x10D8u32
+pub const ERR_WAIT_TIMEOUT: u32 = win32_abi_core.WAIT_TIMEOUT
+pub const ERR_WAIT_FAILED: u32 = win32_abi_core.WAIT_FAILED
+
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+pub const KEY_ALL_ACCESS_DELETE: u32 = 0x0003_001Fu32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_CREATED_NEW_KEY: u32 = 1u32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_ARRAY_UI1: u16 = 0x2011u16
+pub const VT_BYREF: u16 = 0x4000u16
+pub const VARIANT_SIZE: u64 = 24u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 32768u64
+
+pub const LMEM_FIXED: u32 = 0x0000u32
+pub const LMEM_MOVEABLE: u32 = 0x0002u32
+pub const LMEM_ZEROINIT: u32 = 0x0040u32
+pub const LPTR: u32 = 0x0040u32
+pub const GMEM_FIXED: u32 = 0x0000u32
+
+pub const CMAP_SIZE: u64 = 32768u64
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Standard COM GUIDs (Windows mixed-endian 16-byte layout)
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: [u8; 16] = [0u8; 16]
+pub const IID_IUNKNOWN: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_ISTREAM: [u8; 16] = [0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_IDATAOBJECT: [u8; 16] = [0x0E, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_IPERSIST: [u8; 16] = [0x0C, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_IPERSIST_FILE: [u8; 16] = [0x0B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_ENUM_FORMATETC: [u8; 16] = [0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_OLE_WINDOW: [u8; 16] = [0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_OLE_INPLACE_FRAME: [u8; 16] = [0x16, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_OLE_INPLACE_ACTIVE: [u8; 16] = [0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_IDISPATCH: [u8; 16] = [0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const CGID_EXPLORER: [u8; 16] = [0xD0, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_SHELL_BROWSER: [u8; 16] = [0xE2, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_SHELL_VIEW: [u8; 16] = [0xE3, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_CONTEXT_MENU: [u8; 16] = [0xE4, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_PERSIST_FOLDER: [u8; 16] = [0xEA, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_CONTEXT_MENU2: [u8; 16] = [0xF4, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_WEB_BROWSER_APP: [u8; 16] = [0x05, 0xDF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+pub const IID_CONTEXT_MENU3: [u8; 16] = [0xA0, 0xE0, 0xFC, 0xBC, 0x17, 0xEC, 0xD0, 0x11, 0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19]
+pub const IID_INTERNET_SECURITY_MGR_SITE: [u8; 16] = [0xED, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B]
+pub const IID_DOC_HOST_UI_HANDLER: [u8; 16] = [0xC0, 0x23, 0x3F, 0xBD, 0x3E, 0xD4, 0xCF, 0x11, 0x89, 0x3B, 0x00, 0xAA, 0x00, 0xBD, 0xCE, 0x1A]
+pub const IID_ICONNECTION_POINT_CONTAINER: [u8; 16] = [0x84, 0xB2, 0x96, 0xB1, 0xB4, 0xBA, 0x1A, 0x10, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07]
+pub const IID_OLE_CONTROL_SITE: [u8; 16] = [0x89, 0xB2, 0x96, 0xB1, 0xB4, 0xBA, 0x1A, 0x10, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07]
+pub const IID_OLE_COMMAND_TARGET: [u8; 16] = [0xCB, 0xBC, 0x22, 0xB7, 0x68, 0x4E, 0x1B, 0x10, 0xA2, 0xBC, 0x00, 0xAA, 0x00, 0x40, 0x47, 0x70]
+pub const IID_INPUT_OBJECT: [u8; 16] = [0xAA, 0x4F, 0x28, 0x68, 0x48, 0x6A, 0xD0, 0x11, 0x8C, 0x78, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xB4]
+pub const IID_INPUT_OBJECT_SITE: [u8; 16] = [0x92, 0x83, 0xDB, 0xF1, 0x31, 0x73, 0xD0, 0x11, 0x8C, 0x99, 0x00, 0xA0, 0xC9, 0x2D, 0xBF, 0xE8]
+pub const IID_SHELL_SERVICE: [u8; 16] = [0x00, 0xFB, 0x36, 0x58, 0x87, 0x81, 0xCF, 0x11, 0xA1, 0x2B, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37]
+pub const IID_PERSIST_PROPERTY_BAG: [u8; 16] = [0x60, 0x4F, 0xD8, 0x37, 0xCB, 0x42, 0xCE, 0x11, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51]
+pub const IID_PROPERTY_BAG: [u8; 16] = [0x00, 0x2A, 0x27, 0x55, 0xCB, 0x42, 0xCE, 0x11, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51]
+pub const IID_PROFFER_SERVICE: [u8; 16] = [0x20, 0x8B, 0x72, 0xCB, 0x86, 0xF7, 0xCE, 0x11, 0x92, 0xAD, 0x00, 0xAA, 0x00, 0xA7, 0x4C, 0xD0]
+pub const IID_SERVICE_PROVIDER: [u8; 16] = [0xC1, 0x40, 0x51, 0x6D, 0x36, 0x74, 0xCE, 0x11, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA]
+pub const IID_PROPERTY_NOTIFY_SINK: [u8; 16] = [0x02, 0xBC, 0xFB, 0x9B, 0xF1, 0xEF, 0x1A, 0x10, 0x84, 0xED, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07]
+pub const SID_RESTRICT: [u8; 16] = [0xB2, 0x26, 0x2F, 0xD1, 0x0A, 0xD9, 0xD0, 0x11, 0x83, 0x0D, 0x00, 0xAA, 0x00, 0x5B, 0x43, 0x83]
+pub const IID_RESTRICT: [u8; 16] = [0xB1, 0x26, 0x2F, 0xD1, 0x0A, 0xD9, 0xD0, 0x11, 0x83, 0x0D, 0x00, 0xAA, 0x00, 0x5B, 0x43, 0x83]
+pub const SID_TOP_LEVEL_BROWSER: [u8; 16] = [0x40, 0xBE, 0x96, 0x4C, 0x5C, 0x91, 0xCF, 0x11, 0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37]
+pub const IID_WEB_BROWSER2: [u8; 16] = [0x61, 0x16, 0x0C, 0xD3, 0xAF, 0xCD, 0xD0, 0x11, 0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E]
+pub const IID_SHELL_BROWSER_SVC_XP: [u8; 16] = [0x17, 0xEE, 0x07, 0x13, 0x83, 0xEA, 0xEB, 0x49, 0x96, 0xB2, 0x3A, 0x28, 0xE2, 0xD7, 0x04, 0x8A]
+pub const IID_SHELL_BROWSER_SVC_VISTA: [u8; 16] = [0x14, 0x43, 0xA2, 0xF5, 0x8B, 0x5B, 0xFA, 0x44, 0xBC, 0x2E, 0x31, 0x28, 0x55, 0x44, 0xB5, 0x20]
+pub const IID_SHELL_BROWSER_SVC_WIN7: [u8; 16] = [0x30, 0x7E, 0xBC, 0xDF, 0xE5, 0xF9, 0x5F, 0x45, 0x88, 0xF8, 0xFA, 0x98, 0xC1, 0xE4, 0x94, 0xCA]
+pub const CLSID_QUERY_ASSOCIATIONS: [u8; 16] = [0xFD, 0x34, 0x70, 0xA0, 0xAA, 0x6C, 0x54, 0x49, 0xAC, 0x3F, 0x97, 0xA2, 0x72, 0x16, 0xF9, 0x8A]
+pub const IID_IQUERY_ASSOCIATIONS: [u8; 16] = [0x90, 0xA5, 0x6C, 0xC4, 0x3F, 0x3C, 0xD2, 0x11, 0xBE, 0xE6, 0x00, 0x00, 0xF8, 0x05, 0xCA, 0x57]
+pub const IID_ICONTEXT_MENU_SITE: [u8; 16] = [0xBE, 0xAE, 0x11, 0x08, 0x87, 0x0B, 0x54, 0x4C, 0x9E, 0x72, 0x54, 0x8C, 0xF6, 0x49, 0x01, 0x6B]
+pub const CLSID_SHELL_IMAGE_DATA_FACTORY: [u8; 16] = [0xFB, 0xE4, 0xE4, 0x66, 0x85, 0xF3, 0xD0, 0x4D, 0x8D, 0x74, 0xA2, 0xEF, 0xD1, 0xBC, 0x61, 0x78]
+pub const IID_ISHELL_IMAGE_DATA_FACTORY: [u8; 16] = [0x5C, 0xED, 0xE8, 0x9B, 0xAB, 0xED, 0x75, 0x4D, 0x90, 0xF3, 0xBD, 0x5B, 0xDB, 0xB2, 0x1C, 0x82]
+
+pub const C_BROWSER_CONTROL_GUID: [u8; 16] = [0x2E, 0xF6, 0x76, 0x55, 0x42, 0x41, 0xA8, 0x45, 0x95, 0x16, 0x26, 0x2A, 0x51, 0x0C, 0x13, 0xF0]
+pub const C_BROWSER_TRACE_GUID: [u8; 16] = [0x63, 0x21, 0x99, 0x2B, 0x6F, 0x73, 0x68, 0x4A, 0x91, 0x53, 0x95, 0xBC, 0x5F, 0x34, 0xD8, 0x84]
+
+pub const CLSID_BMP_CODEC: [u8; 16] = [0x00, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11, 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+pub const CLSID_JPEG_CODEC: [u8; 16] = [0x01, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11, 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+pub const CLSID_GIF_CODEC: [u8; 16] = [0x02, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11, 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+pub const CLSID_TIFF_CODEC: [u8; 16] = [0x05, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11, 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+pub const CLSID_PNG_CODEC: [u8; 16] = [0x06, 0xF4, 0x7C, 0x55, 0x04, 0x1A, 0xD3, 0x11, 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader and registration errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` on invalid dispatch-band parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow space).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+/// Read the raw 64-bit Win64 argument at `index`, validating stack accessibility via `ShlwapiBHost`.
+pub fn Win64Args.arg_checked(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.stack_args_va == 0u64 { return .None }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return .None }
+            if !valid_buffer(va, 8u64, false) { return .None }
+            (try port_guest_mem.rd_u64(va)).ok()
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(a.u16(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records (all owned by `ShlwapiBState`, zero globals/TLS)
+// ---------------------------------------------------------------------------
+
+/// Owned stored VARIANT inside `MemPropertyBag` (24-byte Win64 raw words).
+@derive(Copy, Default, Eq, Show)
+pub struct StoredVariant {
+    pub w0: u64 = 0u64
+    pub w1: u64 = 0u64
+    pub w2: u64 = 0u64
+    pub is_owned_str: bool = false
+}
+
+/// Internal backing entry for a `MemPropertyBag` property.
+pub struct MemBagProp {
+    pub vt: u16
+    pub w1: u64
+    pub w2: u64
+    /// When `vt == VT_BSTR` and host OLEAUT32 is unavailable, holds raw UTF-16 code units.
+    pub inline_wstr: Vec<u16>
+    /// `true` when `w1` is managed by host `VariantCopyInd` / `VariantClear`.
+    pub host_managed: bool
+}
+
+/// Volatile in-memory `IPropertyBag` instance (`SHCreatePropertyBagOnMemory`).
+pub struct MemBagObj {
+    pub obj_va: u64
+    pub refs: u32
+    pub mode: u32
+    pub values: Map<str, MemBagProp>
+}
+
+/// INI-section-backed `IPropertyBag` instance (`SHCreatePropertyBagOnProfileSection`).
+pub struct IniBagObj {
+    pub obj_va: u64
+    pub refs: u32
+    pub file_z: Vec<u16>
+    pub section: Option<Vec<u16>>
+    pub mode: u32
+}
+
+/// Heap-backed `IStream` wrapper (`SHCreateStreamWrapper`).
+@derive(Copy)
+pub struct StreamObj {
+    pub obj_va: u64
+    pub refs: u32
+    pub block_va: u64
+    pub capacity: u64
+    pub length: u32
+    pub position: u32
+}
+
+/// One recorded stopwatch timing node (`ord102`).
+pub struct StopwatchNode {
+    pub id: u32
+    pub tid: u32
+    pub kind: u32
+    pub time: u32
+    pub flags: u32
+    pub desc: str
+}
+
+/// Owned `ord102` stopwatch state.
+pub struct StopwatchState {
+    pub sig_mode: u32 = 0u32
+    pub sig_nodes: u64 = 0u64
+    pub nodes: Vec<StopwatchNode>
+    pub timer_id: u64 = 0u64
+    pub timer_ticks: u32 = 0u32
+    pub timer_last_time: u32 = 0u32
+    pub msg_buckets: Vec<u32>
+    pub msg_overflow: u32 = 0u32
+    pub trace_msg_count: u32 = 0u32
+}
+
+/// Active modal dialog context for `SHDialogBox` and `SHMessageBoxCheckEx{A,W}`.
+pub struct ModalEntry {
+    pub token: u64
+    pub is_check: bool
+    pub check_name_z: Vec<u16>
+    pub callback: u64
+    pub init: u64
+    pub hwnd: u64
+}
+
+/// Active wrapper session for `SHMessageBoxHelp{A,W}`.
+pub struct HelpWrapperSession {
+    pub token: u64
+    pub hwnd: u64
+    pub text_w: Vec<u16>
+    pub caption_w: Option<Vec<u16>>
+    pub effective_type: u32
+    pub show_help: bool
+    pub help_file_a: Option<Vec<u8>>
+    pub help_topic_a: Option<Vec<u8>>
+    pub ran_msgbox: bool
+    pub msgbox_result: i32
+    pub msgbox_error: u32
+}
+
+/// Active unmatched modal dialog session for `SHMessageBoxHelp{A,W}`.
+pub struct UnmatchedDialogSession {
+    pub token: u64
+    pub hwnd: u64
+    pub default_button: i32
+    pub icon: u32
+    pub is_mb_ok: bool
+    pub full_caption: Option<Vec<u16>>
+    pub full_text: Option<Vec<u16>>
+}
+
+/// Active page collector for `ZoneConfigureW` (`#383`).
+pub struct ZonePageCollection {
+    pub header_va: u64
+    pub view_va: u64
+    pub accepted: Vec<u64>
+}
+
+/// Tracked wait registration for `pool75` (`#258`, `#259`, `#273`).
+@derive(Copy, Eq, Show)
+pub struct WaitEntry {
+    pub host_id: u64
+    pub callback: u64
+    pub context: u64
+    pub milliseconds: u32
+    pub keep_alive: bool
+}
+
+/// Active child-propagation parameters for `SHPropagateMessage` (`#178`).
+@derive(Copy, Eq, Show)
+pub struct PropagateCtx {
+    pub msg: u32
+    pub wp: u64
+    pub lp: u64
+    pub send: bool
+    pub wide: bool
+}
+
+/// Instance-scoped owned state for `win32_shlwapi_b` (zero globals, zero TLS slots).
+pub struct ShlwapiBState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    /// Default Win32 `GetVersion()` value used when `ShlwapiBHost` returns `0` (Windows 10.0).
+    pub default_os_version: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_allocs: Set<u64>
+    priv global_allocs: Set<u64>
+    priv process_allocs: Set<u64>
+    priv vtable_membag_va: u64
+    priv vtable_inibag_va: u64
+    priv vtable_stream_va: u64
+    priv null_guid_va: u64
+    priv inline_bstrs: Set<u64>
+    priv next_obj_id: u64
+    priv mem_bags: Map<u64, MemBagObj>
+    priv ini_bags: Map<u64, IniBagObj>
+    priv streams: Map<u64, StreamObj>
+    priv satellites: Vec<(u64, u16)>
+    priv platform_cache: Option<u32>
+    priv inverse_cmap_va: u64
+    priv last_location: Map<u64, u32>
+    priv sw: StopwatchState
+    priv etw_logger_handle: u64
+    priv etw_reg_handle: u64
+    priv modals: Vec<ModalEntry>
+    priv next_help_token: u64
+    priv help_wrappers: Vec<HelpWrapperSession>
+    priv help_unmatched: Vec<UnmatchedDialogSession>
+    priv zone_collecting: Option<ZonePageCollection>
+    priv in_zone: bool
+    priv next_wait_seq: u64
+    priv wait_terminating: bool
+    priv waits: Map<u64, WaitEntry>
+    priv propagate_ctx: Option<PropagateCtx>
+}
+
+/// Construct a fresh, empty `ShlwapiBState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// The backing `GuestHeap` is created lazily on first allocation.
+pub fn ShlwapiBState.new() -> ShlwapiBState {
+    ShlwapiBState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `ShlwapiBState` bound to an explicit `(base, stride)`.
+pub fn ShlwapiBState.with_dispatch(base: u64, stride: u64) -> ShlwapiBState {
+    ShlwapiBState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        default_os_version: 0x23F0_000Au32
+        heap: .None
+        local_allocs: Set.new()
+        global_allocs: Set.new()
+        process_allocs: Set.new()
+        vtable_membag_va: 0u64
+        vtable_inibag_va: 0u64
+        vtable_stream_va: 0u64
+        null_guid_va: 0u64
+        inline_bstrs: Set.new()
+        next_obj_id: 1u64
+        mem_bags: Map.new()
+        ini_bags: Map.new()
+        streams: Map.new()
+        satellites: []
+        platform_cache: .None
+        inverse_cmap_va: 0u64
+        last_location: Map.new()
+        sw: StopwatchState { nodes: [], msg_buckets: [] }
+        etw_logger_handle: 0u64
+        etw_reg_handle: 0u64
+        modals: []
+        next_help_token: 1u64
+        help_wrappers: []
+        help_unmatched: []
+        zone_collecting: .None
+        in_zone: false
+        next_wait_seq: 1u64
+        wait_terminating: false
+        waits: Map.new()
+        propagate_ctx: .None
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn ShlwapiBState.is_destroyed(state: ShlwapiBState) -> bool {
+    state.destroyed
+}
+
+/// Release all guest VM mappings and internal tables owned by `state` (idempotent).
+pub fn ShlwapiBState.destroy(mut state: ShlwapiBState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if state.inverse_cmap_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.inverse_cmap_va, CMAP_SIZE)).is_ok()
+        state.inverse_cmap_va = 0u64
+    }
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.local_allocs = Set.new()
+    state.global_allocs = Set.new()
+    state.process_allocs = Set.new()
+    state.vtable_membag_va = 0u64
+    state.vtable_inibag_va = 0u64
+    state.vtable_stream_va = 0u64
+    state.null_guid_va = 0u64
+    state.inline_bstrs = Set.new()
+    state.mem_bags = Map.new()
+    state.ini_bags = Map.new()
+    state.streams = Map.new()
+    state.satellites = []
+    state.platform_cache = .None
+    state.last_location = Map.new()
+    state.sw = StopwatchState { nodes: [], msg_buckets: [] }
+    state.etw_logger_handle = 0u64
+    state.etw_reg_handle = 0u64
+    state.modals = []
+    state.help_wrappers = []
+    state.help_unmatched = []
+    state.zone_collecting = .None
+    state.in_zone = false
+    state.wait_terminating = false
+    state.waits = Map.new()
+    state.propagate_ctx = .None
+}

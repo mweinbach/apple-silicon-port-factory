@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{stopwatch,menu,shell_raw,wine_palette,descriptor,layout,client}.rs,
+// Wine 12.0-rc2 dlls/shlwapi/{stopwatch,ordinal,path}.c and dlls/shell32/shlmenu.c,
+// and ReactOS dll/win32/shlwapi/utils.cpp.
+// Copyright 1997 Marcus Meissner, 1998-2000 Juergen Schmied, 2001-2004 Jon Griffiths,
+// 2011 Jay Yang, 2023-2024 Katayama Hirofumi MZ.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Stopwatch (`#241..#245, #247, #249, #252`), menu (`GetMenuPosFromID`, `#179..#182, #192`),
+/// `MLWinHelp{A,W}` (`#395, #397`), palette (`SHCreateShellPalette`, `SHGetInverseCMAP`, `#548`),
+/// `GetShellSecurityDescriptor` (`#475`), layout (`PathCompactPath{A,W}`, `PathSetDlgItemPath{A,W}`),
+/// and client (`SHRunIndirectRegClientCommand`, `#468, #469`).
+namespace win32_shlwapi_b
+
+// ---------------------------------------------------------------------------
+// Stopwatch (#241, #242, #243, #244, #245, #247, #249, #252)
+// ---------------------------------------------------------------------------
+
+priv const SW_SPMODE_FLUSH: u32 = 0x10u32
+
+priv fn sw_last_loc(state: ShlwapiBState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    state.last_location.lookup(tid) ?? 0u32
+}
+
+priv fn sw_label_w(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return .Some("") }
+    let .Some(u) = read_wide_z_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+    .Some(units_to_str_lossy(u.view_of()))
+}
+
+priv fn sw_label_a(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return .Some("") }
+    let .Some(b) = read_ansi_z_strict(ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+    .Some(bytes_to_str_lossy(b.view_of()))
+}
+
+priv fn fn_stopwatch_mode() -> u32 needs { ShlwapiBHost } {
+    ShlwapiBHost.stopwatch_mode()
+}
+
+priv fn fn_stopwatch_flush() -> u32 needs { ShlwapiBHost } {
+    ShlwapiBHost.stopwatch_flush()
+    ERR_SUCCESS
+}
+
+priv fn sw_record(
+    state: ShlwapiBState,
+    class_id: u32,
+    label_opt: Option<str>,
+    data: u32,
+    mode: u32,
+    timestamp: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(label) = label_opt else { return ERR_INVALID_PARAMETER }
+    if ShlwapiBHost.stopwatch_mode() != 0u32 {
+        let loc = sw_last_loc(state)
+        ShlwapiBHost.stopwatch_trace("time=$timestamp class=$class_id data=$data mode=$mode location=$loc text=$label")
+        if (mode & SW_SPMODE_FLUSH) != 0u32 {
+            return fn_stopwatch_flush()
+        }
+    }
+    ERR_SUCCESS
+}
+
+priv fn fn_stopwatch_a(state: ShlwapiBState, cls: u32, label: u64, data: u32, mode: u32, ts: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    sw_record(state, cls, sw_label_a(label), data, mode, ts)
+}
+
+priv fn fn_stopwatch_w(state: ShlwapiBState, cls: u32, label: u64, data: u32, mode: u32, ts: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    sw_record(state, cls, sw_label_w(label), data, mode, ts)
+}
+
+priv fn fn_stopwatch_timer_handler(state: ShlwapiBState, hwnd: u64, data: u64, flag: i32, class_win: u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ShlwapiBHost.stopwatch_mode() == 0u32 { return }
+    let cw = if valid_buffer(class_win, 8u64, false) { rd_u64(class_win) ?? 0u64 } else { 0u64 }
+    let t = get_perf_time_ms()
+    let loc = sw_last_loc(state)
+    ShlwapiBHost.stopwatch_trace("timer time=$t hwnd=$hwnd data=$data flag=$flag class=$cw location=$loc")
+}
+
+priv fn fn_stopwatch_mark_frame_start(state: ShlwapiBState, name: u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ShlwapiBHost.stopwatch_mode() == 0u32 { return }
+    let lbl = sw_label_a(name) ?? ""
+    let t = get_perf_time_ms()
+    let loc = sw_last_loc(state)
+    ShlwapiBHost.stopwatch_trace("frame start time=$t location=$loc name=$lbl")
+}
+
+priv fn fn_stopwatch_mark_java_stop(state: ShlwapiBState, name: u64, hwnd: u64, reserved: u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ShlwapiBHost.stopwatch_mode() == 0u32 { return }
+    let lbl = sw_label_w(name) ?? ""
+    let t = get_perf_time_ms()
+    let loc = sw_last_loc(state)
+    ShlwapiBHost.stopwatch_trace("java stop time=$t location=$loc hwnd=$hwnd reserved=$reserved name=$lbl")
+}
+
+priv fn fn_stopwatch_set_msg_last_location(mut state: ShlwapiBState, location: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    state.last_location.insert(tid, location)
+    location
+}
+
+// ---------------------------------------------------------------------------
+// Menu helpers (GetMenuPosFromID, #179, #180, #181, #182, #192)
+// ---------------------------------------------------------------------------
+
+priv const MF_BYPOSITION: u32 = 0x400u32
+priv const MIIM_ID: u32 = 2u32
+priv const MIIM_SUBMENU: u32 = 4u32
+
+priv fn fn_get_menu_pos_from_id(mut state: ShlwapiBState, menu: u64, id: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let count = to_i32(ShlwapiBHost.call_user(.GetMenuItemCount, menu, 0u64, 0u64, 0u64, 0u64, 0u64))
+    if count <= 0i32 { return -1i32 }
+    let mii = internal_heap_alloc(mut state, 80u64, true)
+    if mii == 0u64 { return -1i32 }
+    let found: i32 = -1i32
+    let i: i32 = 0i32
+    while i < count {
+        let _ = zero_guest(mii, 80u64)
+        let _ = wr_u32(mii, 80u32)
+        let _ = wr_u32(mii + 4u64, MIIM_ID)
+        let ok = to_i32(ShlwapiBHost.call_user(.GetMenuItemInfoW, menu, i.cast_unsigned().to_u64(), 1u64, mii, 0u64, 0u64))
+        if ok != 0i32 {
+            let wid = rd_u32(mii + 16u64) ?? 0u32
+            if wid == id {
+                found = i
+                break
+            }
+        }
+        i += 1i32
+    }
+    free_scratch(mut state, mii)
+    found
+}
+
+priv fn fn_sh_get_menu_from_id(mut state: ShlwapiBState, menu: u64, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let mii = internal_heap_alloc(mut state, 80u64, true)
+    if mii == 0u64 { return 0u64 }
+    let _ = wr_u32(mii, 80u32)
+    let _ = wr_u32(mii + 4u64, MIIM_SUBMENU)
+    let ok = to_i32(ShlwapiBHost.call_user(.GetMenuItemInfoW, menu, id.to_u64(), 0u64, mii, 0u64, 0u64))
+    let sub = if ok != 0i32 { rd_u64(mii + 24u64) ?? 0u64 } else { 0u64 }
+    free_scratch(mut state, mii)
+    sub
+}
+
+priv fn fn_sh_enable_menu_item(menu: u64, id: u32, enable: i32) -> u32 needs { ShlwapiBHost } {
+    let flags: u64 = if enable == 0i32 { 1u64 } else { 0u64 }
+    to_u32(ShlwapiBHost.call_user(.EnableMenuItem, menu, id.to_u64(), flags, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_sh_check_menu_item(menu: u64, id: u32, check: i32) -> u32 needs { ShlwapiBHost } {
+    let flags: u64 = if check == 0i32 { 0u64 } else { 8u64 }
+    to_u32(ShlwapiBHost.call_user(.CheckMenuItem, menu, id.to_u64(), flags, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_sh_remove_all_sub_menus(menu: u64) -> u32 needs { ShlwapiBHost } {
+    let i = to_i32(ShlwapiBHost.call_user(.GetMenuItemCount, menu, 0u64, 0u64, 0u64, 0u64, 0u64)) - 1i32
+    while i >= 0i32 {
+        let sub = ShlwapiBHost.call_user(.GetSubMenu, menu, i.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
+        if sub != 0u64 {
+            let _ = ShlwapiBHost.call_user(.RemoveMenu, menu, i.cast_unsigned().to_u64(), MF_BYPOSITION.to_u64(), 0u64, 0u64, 0u64)
+        }
+        i -= 1i32
+    }
+    i.cast_unsigned()
+}
+
+// ---------------------------------------------------------------------------
+// MLWinHelpA / MLWinHelpW (#395, #397)
+// ---------------------------------------------------------------------------
+
+priv fn fn_ml_win_help_a(hwnd: u64, file: u64, cmd: u32, data: u64) -> i32 needs { ShlwapiBHost } {
+    to_i32(ShlwapiBHost.call_user(.WinHelpA, hwnd, file, cmd.to_u64(), data, 0u64, 0u64))
+}
+
+priv fn fn_ml_win_help_w(hwnd: u64, file: u64, cmd: u32, data: u64) -> i32 needs { ShlwapiBHost } {
+    to_i32(ShlwapiBHost.call_user(.WinHelpW, hwnd, file, cmd.to_u64(), data, 0u64, 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// Palette helpers (SHCreateShellPalette, SHGetInverseCMAP, #548 SHAreIconsEqual)
+// ---------------------------------------------------------------------------
+
+priv const OBJ_DC: u32 = 3u32
+priv const OBJ_MEMDC: u32 = 10u32
+priv const RASTERCAPS: i32 = 38i32
+priv const RC_PALETTE: i32 = 0x0100i32
+priv const DEFAULT_PALETTE: i32 = 15i32
+
+priv fn fn_sh_create_shell_palette(mut state: ShlwapiBState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if hdc != 0u64 {
+        let ty = to_u32(ShlwapiBHost.call_gdi(.GetObjectType, hdc, 0u64, 0u64, 0u64, 0u64))
+        if ty != OBJ_DC && ty != OBJ_MEMDC {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    let caps = if hdc == 0u64 {
+        RC_PALETTE
+    } else {
+        to_i32(ShlwapiBHost.call_gdi(.GetDeviceCaps, hdc, RASTERCAPS.cast_unsigned().to_u64(), 0u64, 0u64, 0u64))
+    }
+    if hdc == 0u64 || (caps & RC_PALETTE) != 0i32 {
+        return ShlwapiBHost.call_gdi(.CreateHalftonePalette, hdc, 0u64, 0u64, 0u64, 0u64)
+    }
+    let logpal = internal_heap_alloc(mut state, 4u64 + (256u64 * 4u64), true)
+    if logpal == 0u64 { return 0u64 }
+    let _ = wr_u16(logpal, 0x0300u16)
+    let stock = ShlwapiBHost.call_gdi(.GetStockObject, DEFAULT_PALETTE.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
+    let count = to_u32(ShlwapiBHost.call_gdi(.GetPaletteEntries, stock, 0u64, 256u64, logpal + 4u64, 0u64))
+    if count == 0u32 {
+        free_scratch(mut state, logpal)
+        return 0u64
+    }
+    let _ = wr_u16(logpal + 2u64, (count & 0xFFFFu32).to_u16())
+    let hpal = ShlwapiBHost.call_gdi(.CreatePalette, logpal, 0u64, 0u64, 0u64, 0u64)
+    free_scratch(mut state, logpal)
+    hpal
+}
+
+priv fn rgb555_to_colorref(index: u64) -> u32 {
+    let r = (((index >> 10u64) & 31u64) * 255u64 / 31u64).to_u32()
+    let g = (((index >> 5u64) & 31u64) * 255u64 / 31u64).to_u32()
+    let b = ((index & 31u64) * 255u64 / 31u64).to_u32()
+    r | (g << 8u32) | (b << 16u32)
+}
+
+priv fn ensure_inverse_cmap(mut state: ShlwapiBState) -> (i32, u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if state.inverse_cmap_va != 0u64 {
+        return (S_OK, state.inverse_cmap_va)
+    }
+    let palette = fn_sh_create_shell_palette(mut state, 0u64)
+    if palette == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let cnt = to_u32(ShlwapiBHost.call_gdi(.GetPaletteEntries, palette, 0u64, 0u64, 0u64, 0u64))
+    if cnt != 256u32 {
+        let _ = ShlwapiBHost.call_gdi(.DeleteObject, palette, 0u64, 0u64, 0u64, 0u64)
+        return (E_FAIL, 0u64)
+    }
+    let .Ok(buf) = try port_guest_mem.vm_alloc(0u64, CMAP_SIZE, port_guest_mem.PROT_RW, false) else {
+        let _ = ShlwapiBHost.call_gdi(.DeleteObject, palette, 0u64, 0u64, 0u64, 0u64)
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    let table = Vec.zeroed_u8(CMAP_SIZE)
+    for i in 0u64..CMAP_SIZE {
+        let cref = rgb555_to_colorref(i)
+        let idx = to_u32(ShlwapiBHost.call_gdi(.GetNearestPaletteIndex, palette, cref.to_u64(), 0u64, 0u64, 0u64))
+        table[i] = (idx & 0xFFu32).to_u8()
+    }
+    let _ = wr_bytes(buf, table.view_of())
+    let _ = ShlwapiBHost.call_gdi(.DeleteObject, palette, 0u64, 0u64, 0u64, 0u64)
+    if (try port_guest_mem.vm_protect(buf, CMAP_SIZE, port_guest_mem.PROT_READ)).is_err() {
+        let _ = (try port_guest_mem.vm_free(buf, CMAP_SIZE)).is_ok()
+        return (E_FAIL, 0u64)
+    }
+    state.inverse_cmap_va = buf
+    (S_OK, buf)
+}
+
+priv fn fn_sh_get_inverse_cmap(mut state: ShlwapiBState, map_va: u64, cb_map: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if map_va == 0u64 { return E_POINTER }
+    let size = cb_map.to_u64()
+    if size != 8u64 && size != CMAP_SIZE { return E_INVALIDARG }
+    if map_va <= 0xFFFFu64 || !valid_buffer(map_va, size, true) { return E_POINTER }
+    let (hr, data_va) = ensure_inverse_cmap(mut state)
+    if hr < 0i32 { return hr }
+    if size == 8u64 {
+        let _ = wr_u64(map_va, data_va)
+    } else {
+        let _ = move_guest(map_va, data_va, CMAP_SIZE)
+    }
+    S_OK
+}
+
+priv fn fn_sh_are_icons_equal(icon1: u64, icon2: u64) -> i32 needs { ShlwapiBHost } {
+    if ShlwapiBHost.call_user(.SameIconData, icon1, icon2, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+        WIN_TRUE
+    } else {
+        WIN_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GetShellSecurityDescriptor (#475)
+// ---------------------------------------------------------------------------
+
+priv const SD_ABSOLUTE_SIZE: u64 = 40u64
+priv const ACL_HEADER_SIZE: u64 = 8u64
+priv const SD_MIN_ACE_SIZE: u64 = 20u64
+priv const SD_MAX_PAYLOAD: u64 = 65535u64 - ACL_HEADER_SIZE
+priv const SE_DACL_PRESENT: u16 = 0x0004u16
+
+priv fn fn_get_shell_security_descriptor(
+    mut state: ShlwapiBState,
+    input_va: u64,
+    count: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if count <= 0i32 || count.to_u64() > (SD_MAX_PAYLOAD / SD_MIN_ACE_SIZE) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cnt = count.to_u64()
+    if !accessible(input_va, cnt * 8u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let entries = std.bytes.Bytes.new()
+    let ace_count: u16 = 0u16
+    for i in 0u64..cnt {
+        let .Some(ptr) = rd_u64(input_va + (i * 8u64)) else {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        if !accessible(ptr, 36u64, false) {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        let .Some(raw) = rd_bytes(ptr, 36u64) else {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        let all_zero_auth = raw[0] == 0u8 && raw[1] == 0u8 && raw[2] == 0u8
+            && raw[3] == 0u8 && raw[4] == 0u8 && raw[5] == 0u8
+        let group = std.bytes.load_u32_le(raw.view_of(), 8u64)
+        let user = std.bytes.load_u32_le(raw.view_of(), 12u64)
+        let kind = std.bytes.load_u32_le(raw.view_of(), 16u64)
+        let inherit = std.bytes.load_u32_le(raw.view_of(), 20u64)
+        let access = std.bytes.load_u32_le(raw.view_of(), 24u64)
+        let inherit_flags = std.bytes.load_u32_le(raw.view_of(), 28u64)
+        let inherit_access = std.bytes.load_u32_le(raw.view_of(), 32u64)
+        if kind > 1u32 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let sid: Vec<u8> = if all_zero_auth && group == 0u32 && user == 0u32 {
+            let .Some(tsid) = ShlwapiBHost.token_user_sid() else {
+                set_last_error(ERR_NOT_SUPPORTED)
+                return 0u64
+            }
+            move tsid
+        } else {
+            let sb = std.bytes.Bytes.with_capacity(16u64)
+            sb.push_byte(1u8)
+            sb.push_byte(if user == 0u32 { 1u8 } else { 2u8 })
+            for k in 0u64..6u64 { sb.push_byte(raw[k]) }
+            sb.push_u32_le(group)
+            if user != 0u32 { sb.push_u32_le(user) }
+            std.bytes.Bytes.into_vec(move sb)
+        }
+        let ace_len = 8u64 + sid.len()
+        let needed = if inherit == 0u32 { ace_len } else { ace_len * 2u64 }
+        if needed > (SD_MAX_PAYLOAD - entries.len()) {
+            set_last_error(ERR_BAD_LENGTH)
+            return 0u64
+        }
+        entries.push_byte(kind.to_u8())
+        entries.push_byte(0u8)
+        entries.push_u16_le(ace_len.to_u16())
+        entries.push_u32_le(access)
+        entries.push_bytes(sid.view_of())
+        ace_count += 1u16
+        if inherit != 0u32 {
+            entries.push_byte(kind.to_u8())
+            entries.push_byte((inherit_flags & 0xFFu32).to_u8())
+            entries.push_u16_le(ace_len.to_u16())
+            entries.push_u32_le(inherit_access)
+            entries.push_bytes(sid.view_of())
+            ace_count += 1u16
+        }
+    }
+    let acl_bytes = ACL_HEADER_SIZE + entries.len()
+    let sd = alloc_domain(mut state, .Local, LMEM_FIXED, SD_ABSOLUTE_SIZE + acl_bytes, true)
+    if sd == 0u64 { return 0u64 }
+    let acl = sd + SD_ABSOLUTE_SIZE
+    // Win64 absolute SECURITY_DESCRIPTOR (40 B): rev=1, sbz1=0, control=SE_DACL_PRESENT, dacl@32.
+    let _ = wr_u8(sd, 1u8)
+    let _ = wr_u8(sd + 1u64, 0u8)
+    let _ = wr_u16(sd + 2u64, SE_DACL_PRESENT)
+    let _ = wr_u64(sd + 32u64, acl)
+    // ACL header (8 B): rev=2, sbz1=0, size=acl_bytes, ace_count, sbz2=0.
+    let _ = wr_u8(acl, 2u8)
+    let _ = wr_u8(acl + 1u64, 0u8)
+    let _ = wr_u16(acl + 2u64, acl_bytes.to_u16())
+    let _ = wr_u16(acl + 4u64, ace_count)
+    let _ = wr_u16(acl + 6u64, 0u16)
+    let _ = wr_bytes(acl + ACL_HEADER_SIZE, entries.view_of())
+    sd
+}
+
+// ---------------------------------------------------------------------------
+// Layout helpers (PathCompactPath{A,W}, PathSetDlgItemPath{A,W})
+// ---------------------------------------------------------------------------
+
+priv const MAX_PATH_LEN: u64 = 260u64
+
+priv fn measure_text_width(
+    mut state: ShlwapiBState,
+    dc: u64,
+    text: [u16],
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if text.len() == 0u64 { return .Some(0u32) }
+    let buf = alloc_scratch_w(mut state, text)
+    if buf == 0u64 { return .None }
+    let sz_va = internal_heap_alloc(mut state, 8u64, true)
+    if sz_va == 0u64 {
+        free_scratch(mut state, buf)
+        return .None
+    }
+    let ok = to_i32(ShlwapiBHost.call_gdi(.GetTextExtentPointW, dc, buf, text.len(), sz_va, 0u64))
+    let cx = if ok != 0i32 { (rd_u32(sz_va) ?? 0u32).cast_signed() } else { -1i32 }
+    free_scratch(mut state, sz_va)
+    free_scratch(mut state, buf)
+    if ok == 0i32 { return .None }
+    .Some(if cx < 0i32 { 0u32 } else { cx.cast_unsigned() })
+}
+
+priv fn sat_add32(a: u32, b: u32) -> u32 {
+    checked_add32(a, b) ?? 0xFFFF_FFFFu32
+}
+
+priv fn measured_compaction(
+    mut state: ShlwapiBState,
+    dc: u64,
+    text: [u16],
+    pixels: u32,
+) -> Option<(Vec<u16>, i32)> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(w_all) = measure_text_width(mut state, dc, text) else { return .None }
+    if w_all <= pixels {
+        return .Some((clone_units(text), WIN_TRUE))
+    }
+    let file = path_find_filename_idx_units(text)
+    let start = if file > 0u64 { file - 1u64 } else { 0u64 }
+    let dots_arr: [u16; 3] = [46u16, 46u16, 46u16]
+    let .Some(dots) = measure_text_width(mut state, dc, dots_arr) else { return .None }
+    if start != 0u64 {
+        let .Some(sw) = measure_text_width(mut state, dc, text[start..text.len()]) else { return .None }
+        let .Some(pw) = measure_text_width(mut state, dc, text[0u64..start]) else { return .None }
+        if sat_add32(pw, sw) <= pixels {
+            return .Some((clone_units(text), WIN_TRUE))
+        }
+        let fixed = sat_add32(sw, dots)
+        let keep = if start >= 3u64 { start - 3u64 } else { 0u64 }
+        while keep != 0u64 {
+            let prev = text[keep - 1u64]
+            if prev < 0xD800u16 || prev > 0xDBFFu16 {
+                let .Some(kw) = measure_text_width(mut state, dc, text[0u64..keep]) else { return .None }
+                if sat_add32(kw, fixed) <= pixels { break }
+            }
+            keep -= 1u64
+        }
+        let res: Vec<u16> = []
+        for i in 0u64..keep { res.push(text[i]) }
+        res.push(46u16)
+        res.push(46u16)
+        res.push(46u16)
+        for i in start..text.len() { res.push(text[i]) }
+        if res.len() >= MAX_PATH_LEN { return .None }
+        return .Some((move res, if keep != 0u64 { WIN_TRUE } else { WIN_FALSE }))
+    }
+    let lim = if text.len() < (MAX_PATH_LEN - 3u64) { text.len() } else { MAX_PATH_LEN - 3u64 }
+    let keep = if lim > 0u64 { lim - 1u64 } else { 0u64 }
+    while keep != 0u64 {
+        let prev = text[keep - 1u64]
+        if prev < 0xD800u16 || prev > 0xDBFFu16 {
+            let .Some(kw) = measure_text_width(mut state, dc, text[0u64..keep]) else { return .None }
+            if sat_add32(kw, dots) <= pixels {
+                let res: Vec<u16> = []
+                for i in 0u64..keep { res.push(text[i]) }
+                res.push(46u16)
+                res.push(46u16)
+                res.push(46u16)
+                return .Some((move res, WIN_TRUE))
+            }
+        }
+        keep -= 1u64
+    }
+    let period = dots / 3u32
+    let n: u32 = 0u32
+    while n < 3u32 && ((n + 1u32) * period) < pixels {
+        n += 1u32
+    }
+    let res: Vec<u16> = []
+    for _ in 0u32..n { res.push(46u16) }
+    .Some((move res, WIN_FALSE))
+}
+
+priv fn compact_path_units(
+    mut state: ShlwapiBState,
+    dc: u64,
+    text: [u16],
+    pixels: u32,
+) -> Option<(Vec<u16>, i32)> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if text.len() >= MAX_PATH_LEN { return .None }
+    if dc != 0u64 {
+        return measured_compaction(mut state, dc, text, pixels)
+    }
+    let screen = ShlwapiBHost.call_user(.GetDC, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if screen == 0u64 { return .None }
+    let res = measured_compaction(mut state, screen, text, pixels)
+    let _ = ShlwapiBHost.call_user(.ReleaseDC, 0u64, screen, 0u64, 0u64, 0u64, 0u64)
+    res
+}
+
+priv fn fn_path_compact_path_w(mut state: ShlwapiBState, dc: u64, path_va: u64, pixels: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if path_va == 0u64 { return WIN_FALSE }
+    let .Some(input) = checked_wide_units(path_va, MAX_PATH_LEN) else { return WIN_FALSE }
+    let .Some((res, fits)) = compact_path_units(mut state, dc, input.view_of(), pixels) else { return WIN_FALSE }
+    if !write_wide_z(path_va, res.view_of(), MAX_PATH_LEN) { return WIN_FALSE }
+    fits
+}
+
+priv fn fn_path_compact_path_a(mut state: ShlwapiBState, dc: u64, path_va: u64, pixels: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if path_va == 0u64 { return WIN_FALSE }
+    let .Some(raw) = checked_ansi_bytes(path_va, MAX_PATH_LEN) else { return WIN_FALSE }
+    if raw.len() >= MAX_PATH_LEN { return WIN_FALSE }
+    let input = str_to_units(bytes_to_str_lossy(raw.view_of()))
+    let .Some((res, fits)) = compact_path_units(mut state, dc, input.view_of(), pixels) else { return WIN_FALSE }
+    let .Some(out_s) = units_to_str_strict(res.view_of()) else { return WIN_FALSE }
+    let out_b = std.bytes.of_str(out_s)
+    if out_b.len() >= MAX_PATH_LEN { return WIN_FALSE }
+    if !write_ansi_z(path_va, out_b.view_of(), MAX_PATH_LEN) { return WIN_FALSE }
+    fits
+}
+
+priv fn fn_path_set_dlg_item_path_w(mut state: ShlwapiBState, dialog: u64, id: i32, path_va: u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let ctrl = ShlwapiBHost.call_user(.GetDlgItem, dialog, id.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
+    if ctrl == 0u64 { return }
+    let input = checked_wide_units(path_va, MAX_PATH_LEN) ?? []
+    let buf = internal_heap_alloc(mut state, (MAX_PATH_LEN + 1u64) * 2u64, true)
+    if buf == 0u64 { return }
+    let copy_n = if input.len() < MAX_PATH_LEN { input.len() } else { MAX_PATH_LEN }
+    for i in 0u64..copy_n {
+        let _ = wr_u16(buf + (i * 2u64), input[i])
+    }
+    let rect_va = internal_heap_alloc(mut state, 16u64, true)
+    if rect_va != 0u64 {
+        let ok = to_i32(ShlwapiBHost.call_user(.GetClientRect, ctrl, rect_va, 0u64, 0u64, 0u64, 0u64))
+        if ok != 0i32 {
+            let right = (rd_u32(rect_va + 8u64) ?? 0u32).cast_signed()
+            let dc = ShlwapiBHost.call_user(.GetDC, dialog, 0u64, 0u64, 0u64, 0u64, 0u64)
+            if dc != 0u64 {
+                let font = ShlwapiBHost.call_user(.SendMessageW, ctrl, 0x31u64, 0u64, 0u64, 0u64, 0u64)
+                let old = if font == 0u64 { 0u64 } else { ShlwapiBHost.call_gdi(.SelectObject, dc, font, 0u64, 0u64, 0u64) }
+                if old != 0u64 {
+                    let px: u32 = if right < 0i32 { 0u32 } else { right.cast_unsigned() }
+                    let _ = fn_path_compact_path_w(mut state, dc, buf, px)
+                    let _ = ShlwapiBHost.call_gdi(.SelectObject, dc, old, 0u64, 0u64, 0u64)
+                }
+                let _ = ShlwapiBHost.call_user(.ReleaseDC, dialog, dc, 0u64, 0u64, 0u64, 0u64)
+            }
+        }
+        free_scratch(mut state, rect_va)
+    }
+    let _ = ShlwapiBHost.call_user(.SetWindowTextW, ctrl, buf, 0u64, 0u64, 0u64, 0u64)
+    free_scratch(mut state, buf)
+}
+
+priv fn fn_path_set_dlg_item_path_a(mut state: ShlwapiBState, dialog: u64, id: i32, path_va: u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let raw = checked_ansi_bytes(path_va, MAX_PATH_LEN) ?? []
+    let w = str_to_units(bytes_to_str_lossy(raw.view_of()))
+    let buf = alloc_scratch_w(mut state, w.view_of())
+    if buf == 0u64 { return }
+    fn_path_set_dlg_item_path_w(mut state, dialog, id, buf)
+    free_scratch(mut state, buf)
+}
+
+// ---------------------------------------------------------------------------
+// Client command helpers (#467, #468, #469)
+// ---------------------------------------------------------------------------
+
+priv fn client_read_text(ptr: u64) -> (i32, Option<str>) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return (hr_from_win32(ERR_INVALID_PARAMETER), .None) }
+    let .Some(u) = checked_wide_units(ptr, MAX_PATH_LEN) else { return (hr_from_win32(ERR_NOACCESS), .None) }
+    if u.len() == MAX_PATH_LEN { return (HR_INSUFFICIENT_BUFFER, .None) }
+    let .Some(s) = units_to_str_strict(u.view_of()) else { return (E_INVALIDARG, .None) }
+    (S_OK, .Some(move s))
+}
+
+priv fn client_default_value(
+    mut state: ShlwapiBState,
+    root: u64,
+    key_va: u64,
+    cap_units: u64,
+) -> (u32, Option<Vec<u16>>) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let max_bytes = cap_units * 2u64
+    let buf = internal_heap_alloc(mut state, max_bytes + 8u64, true)
+    if buf == 0u64 { return (ERR_NOT_ENOUGH_MEMORY, .None) }
+    let len_va = buf + max_bytes
+    let _ = wr_u32(len_va, max_bytes.to_u32())
+    // RegGetValueSzW(root, subkey, value_name=0, flags=2 [RRF_RT_REG_SZ], data_va, pcb_va)
+    let st = to_u32(ShlwapiBHost.call_reg(.RegGetValueSzW, root, key_va, 0u64, 2u64, buf, len_va))
+    let bytes = (rd_u32(len_va) ?? 0u32).to_u64()
+    if st != 0u32 {
+        free_scratch(mut state, buf)
+        return (st, .None)
+    }
+    if bytes < 2u64 || (bytes % 2u64) != 0u64 || bytes > max_bytes {
+        free_scratch(mut state, buf)
+        return (ERR_INVALID_DATA, .None)
+    }
+    let cnt = bytes / 2u64
+    let out: Vec<u16> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        out.push(rd_u16(buf + (i * 2u64)) ?? 0u16)
+    }
+    free_scratch(mut state, buf)
+    if out[cnt - 1u64] != 0u16 {
+        return (ERR_INVALID_DATA, .None)
+    }
+    let _ = (try out.pop()).ok()
+    (ERR_SUCCESS, .Some(move out))
+}
+
+priv fn client_execute(mut state: ShlwapiBState, owner: u64, cmd: [u16]) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let cmd_va = alloc_scratch_w(mut state, cmd)
+    let out_va = internal_heap_alloc(mut state, 520u64 * 2u64, true)
+    if cmd_va == 0u64 || out_va == 0u64 {
+        free_scratch(mut state, cmd_va)
+        free_scratch(mut state, out_va)
+        return E_OUTOFMEMORY
+    }
+    let pr = to_i32(ShlwapiBHost.call_shell(.PathProcessCommand, cmd_va, out_va, 520u64, 0x43u64, 0u64, 0u64))
+    let effective = if pr > 0i32 {
+        checked_wide_units(out_va, 520u64) ?? clone_units(cmd)
+    } else {
+        clone_units(cmd)
+    }
+    free_scratch(mut state, cmd_va)
+    free_scratch(mut state, out_va)
+    let (exe, args) = split_command_exe_and_args(effective.view_of())
+    if exe.is_empty() { return E_INVALIDARG }
+    let exe_va = alloc_scratch_w(mut state, exe.view_of())
+    let args_va = alloc_scratch_w(mut state, args.view_of())
+    let info_va = internal_heap_alloc(mut state, 112u64, true)
+    if exe_va == 0u64 || args_va == 0u64 || info_va == 0u64 {
+        free_scratch(mut state, exe_va)
+        free_scratch(mut state, args_va)
+        free_scratch(mut state, info_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = wr_u32(info_va, 112u32)
+    let _ = wr_u32(info_va + 4u64, 0x0400_0000u32) // SEE_MASK_FLAG_LOG_USAGE
+    let _ = wr_u64(info_va + 8u64, owner)
+    let _ = wr_u64(info_va + 24u64, exe_va)
+    let _ = wr_u64(info_va + 32u64, args_va)
+    let _ = wr_u32(info_va + 48u64, 5u32) // SW_SHOW
+    let ok = to_i32(ShlwapiBHost.call_shell(.ShellExecuteExW, info_va, 0u64, 0u64, 0u64, 0u64, 0u64))
+    free_scratch(mut state, info_va)
+    free_scratch(mut state, exe_va)
+    free_scratch(mut state, args_va)
+    if ok != WIN_FALSE { return S_OK }
+    let e = get_last_error()
+    if e == 0u32 { E_FAIL } else { hr_from_win32(e) }
+}
+
+priv fn fn_run_reg_command(mut state: ShlwapiBState, owner: u64, root: u64, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if path_va != 0u64 {
+        if read_wide_z_strict(path_va, DEFAULT_MAX_STR_LEN).is_none() {
+            return E_INVALIDARG
+        }
+    }
+    let (st, cmd_opt) = client_default_value(mut state, root, path_va, 520u64)
+    if st != ERR_SUCCESS { return hr_from_win32(st) }
+    let .Some(cmd) = cmd_opt else { return E_FAIL }
+    client_execute(mut state, owner, cmd.view_of())
+}
+
+priv fn fn_run_indirect_reg_command(mut state: ShlwapiBState, owner: u64, root: u64, path_va: u64, verb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (vhr, verb_opt) = client_read_text(verb_va)
+    if vhr < 0i32 { return vhr }
+    let .Some(verb) = verb_opt else { return E_INVALIDARG }
+    let prefix: str = if path_va == 0u64 {
+        ""
+    } else {
+        let (phr, p_opt) = client_read_text(path_va)
+        if phr < 0i32 { return phr }
+        let .Some(s) = p_opt else { return E_INVALIDARG }
+        let p = s.clone()
+        p.push("\\")
+        move p
+    }
+    let key_s = "${prefix}shell\\${verb}\\command"
+    let key_u = str_to_units(key_s)
+    if key_u.len() + 1u64 > MAX_PATH_LEN { return HR_INSUFFICIENT_BUFFER }
+    let key_va = alloc_scratch_w(mut state, key_u.view_of())
+    if key_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = fn_run_reg_command(mut state, owner, root, key_va)
+    free_scratch(mut state, key_va)
+    hr
+}
+
+priv fn fn_sh_run_indirect_reg_client_command(mut state: ShlwapiBState, owner: u64, client_type_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (khr, kind_opt) = client_read_text(client_type_va)
+    if khr < 0i32 { return khr }
+    let .Some(kind) = kind_opt else { return E_INVALIDARG }
+    let branch = "Software\\Clients\\$kind"
+    let key_u = str_to_units(branch)
+    if key_u.len() + 1u64 > MAX_PATH_LEN { return HR_INSUFFICIENT_BUFFER }
+    let key_va = alloc_scratch_w(mut state, key_u.view_of())
+    if key_va == 0u64 { return E_OUTOFMEMORY }
+    let (st1, v1_opt) = client_default_value(mut state, HKEY_CURRENT_USER, key_va, MAX_PATH_LEN)
+    let selected: Vec<u16> = if st1 == ERR_SUCCESS {
+        let .Some(v) = v1_opt else {
+            free_scratch(mut state, key_va)
+            return E_FAIL
+        }
+        move v
+    } else if st1 == ERR_BUFFER_OVERFLOW || st1 == ERR_MORE_DATA {
+        free_scratch(mut state, key_va)
+        return hr_from_win32(st1)
+    } else {
+        let (st2, v2_opt) = client_default_value(mut state, HKEY_LOCAL_MACHINE, key_va, MAX_PATH_LEN)
+        if st2 != ERR_SUCCESS {
+            free_scratch(mut state, key_va)
+            return hr_from_win32(st2)
+        }
+        let .Some(v2) = v2_opt else {
+            free_scratch(mut state, key_va)
+            return E_FAIL
+        }
+        move v2
+    }
+    free_scratch(mut state, key_va)
+    let end: u64 = 0u64
+    while end < selected.len() && selected[end] != 0u16 { end += 1u64 }
+    let .Some(name) = units_to_str_strict(selected.slice(0u64, end).view_of()) else { return E_INVALIDARG }
+    let sub = "${branch}\\${name}"
+    let sub_u = str_to_units(sub)
+    if sub_u.len() + 1u64 > MAX_PATH_LEN { return HR_INSUFFICIENT_BUFFER }
+    let sub_va = alloc_scratch_w(mut state, sub_u.view_of())
+    let open_va = alloc_scratch_w_str(mut state, "open")
+    if sub_va == 0u64 || open_va == 0u64 {
+        free_scratch(mut state, sub_va)
+        free_scratch(mut state, open_va)
+        return E_OUTOFMEMORY
+    }
+    let hr = fn_run_indirect_reg_command(mut state, owner, HKEY_LOCAL_MACHINE, sub_va, open_va)
+    free_scratch(mut state, sub_va)
+    free_scratch(mut state, open_va)
+    hr
+}

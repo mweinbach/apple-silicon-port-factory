@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{wine_alloc,wine_blocks}.rs and
+// Wine 12.0-rc2 dlls/shlwapi/{ordinal,thread,stopwatch,clist}.c.
+// Copyright 1997 Marcus Meissner, 1998, 2002 Juergen Schmied, 2001-2004 Jon Griffiths.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Fixed-size dynamic arrays (`FDSA_*`), global counters (`SHGlobalCounter*`),
+/// `CreateAllAccessSecurityAttributes`, `GetPerfTime`, `SHInterlockedCompareExchange`,
+/// `SHQueueUserWorkItem`, `SH*TimerQueue*`, and compact data block lists
+/// (`SH{Write,Read,Free,Add,Remove,Find}DataBlock*`).
+namespace win32_shlwapi_b
+
+// ---------------------------------------------------------------------------
+// FDSA (#208, #209, #210, #211)
+// ---------------------------------------------------------------------------
+
+priv const FDSA_OWNED: u8 = 1u8
+priv const FDSA_HEADER_SIZE: u64 = 24u64
+
+@derive(Copy, Eq, Show)
+priv struct FdsaInfo {
+    count: u32
+    data: u64
+    capacity: u32
+    increment: u8
+    width: u8
+    flags: u8
+}
+
+priv fn fdsa_read(info_va: u64) -> Option<FdsaInfo> needs { port_guest_mem.GuestMemSys } {
+    let count = rd_u32(info_va)?
+    let data = rd_u64(info_va + 8u64)?
+    let capacity = rd_u32(info_va + 16u64)?
+    let increment = rd_u8(info_va + 20u64)?
+    let width = rd_u8(info_va + 21u64)?
+    let flags = rd_u8(info_va + 22u64)?
+    .Some(FdsaInfo { count, data, capacity, increment, width, flags })
+}
+
+priv fn fdsa_valid_storage(
+    mut state: ShlwapiBState,
+    info_va: u64,
+    data_va: u64,
+    bytes: u64,
+    owned: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let extent = if owned {
+        let .Some(n) = query_heap_size(mut state, data_va, true) else { return false }
+        n
+    } else {
+        query_heap_size(mut state, data_va, false) ?? bytes
+    }
+    let len = if owned { extent } else { bytes }
+    if bytes > extent { return false }
+    if len != 0u64 && ranges_overlap(info_va, FDSA_HEADER_SIZE, data_va, len) { return false }
+    if bytes != 0u64 && !accessible(data_va, bytes, true) { return false }
+    true
+}
+
+priv fn fdsa_load(mut state: ShlwapiBState, info_va: u64) -> Option<FdsaInfo> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(info_va, FDSA_HEADER_SIZE, true) { return .None }
+    let a = fdsa_read(info_va)?
+    let .Some(bytes32) = checked_mul32(a.capacity, a.width.to_u32()) else { return .None }
+    if a.count > a.capacity || a.width == 0u8 || a.increment == 0u8 { return .None }
+    let owned = (a.flags & FDSA_OWNED) != 0u8
+    if !fdsa_valid_storage(mut state, info_va, a.data, bytes32.to_u64(), owned) { return .None }
+    .Some(a)
+}
+
+priv fn fn_fdsa_initialize(
+    mut state: ShlwapiBState,
+    width: u32,
+    increment: u32,
+    info_va: u64,
+    data_va: u64,
+    capacity: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(size32) = checked_mul32(width, capacity) else { return WIN_FALSE }
+    let inc_u8: u8 = if increment == 0u32 { 1u8 } else { (increment & 0xFFu32).to_u8() }
+    if !valid_buffer(info_va, FDSA_HEADER_SIZE, true) { return WIN_FALSE }
+    if data_va != 0u64 {
+        if !fdsa_valid_storage(mut state, info_va, data_va, size32.to_u64(), false) {
+            return WIN_FALSE
+        }
+        let _ = zero_guest(data_va, size32.to_u64())
+    }
+    let _ = wr_u32(info_va, 0u32)
+    let _ = wr_u64(info_va + 8u64, data_va)
+    let _ = wr_u32(info_va + 16u64, capacity)
+    let _ = wr_u8(info_va + 20u64, inc_u8)
+    let _ = wr_u8(info_va + 21u64, (width & 0xFFu32).to_u8())
+    let _ = wr_u8(info_va + 22u64, 0u8)
+    WIN_TRUE
+}
+
+priv fn fn_fdsa_destroy(mut state: ShlwapiBState, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(info_va, FDSA_HEADER_SIZE, false) { return WIN_FALSE }
+    let .Some(a) = fdsa_read(info_va) else { return WIN_FALSE }
+    if (a.flags & FDSA_OWNED) == 0u8 { return WIN_TRUE }
+    if a.data != 0u64 {
+        let _ = free_domain(mut state, .Process, a.data)
+    }
+    WIN_FALSE
+}
+
+priv fn fn_fdsa_insert_item(
+    mut state: ShlwapiBState,
+    info_va: u64,
+    index: u32,
+    block_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(a) = fdsa_load(mut state, info_va) else { return 0xFFFF_FFFFu32 }
+    let width = a.width.to_u64()
+    if !valid_buffer(block_va, width, false) { return 0xFFFF_FFFFu32 }
+    let .Some(saved) = rd_bytes(block_va, width) else { return 0xFFFF_FFFFu32 }
+    let cur_data = a.data
+    let cur_flags = a.flags
+    if a.count == a.capacity {
+        let .Some(new_cap) = checked_add32(a.capacity, a.increment.to_u32()) else { return 0xFFFF_FFFFu32 }
+        let .Some(new_sz) = checked_mul32(new_cap, a.width.to_u32()) else { return 0xFFFF_FFFFu32 }
+        let new_data = if (cur_flags & FDSA_OWNED) != 0u8 {
+            realloc_domain(mut state, .Process, cur_data, new_sz.to_u64(), 8u32, true)
+        } else {
+            let p = alloc_domain(mut state, .Process, 8u32, new_sz.to_u64(), true)
+            if p != 0u64 && a.count != 0u32 {
+                let _ = move_guest(p, cur_data, a.count.to_u64() * width)
+            }
+            p
+        }
+        if new_data == 0u64 { return 0xFFFF_FFFFu32 }
+        cur_data = new_data
+        cur_flags = cur_flags | FDSA_OWNED
+        let _ = wr_u64(info_va + 8u64, cur_data)
+        let _ = wr_u32(info_va + 16u64, new_cap)
+        let _ = wr_u8(info_va + 22u64, cur_flags)
+    }
+    let at = if index < a.count { index } else { a.count }
+    let dest = cur_data + (at.to_u64() * width)
+    if at < a.count {
+        let _ = move_guest(dest + width, dest, (a.count - at).to_u64() * width)
+    }
+    let _ = wr_bytes(dest, saved.view_of())
+    let _ = wr_u32(info_va, a.count + 1u32)
+    at
+}
+
+priv fn fn_fdsa_delete_item(mut state: ShlwapiBState, info_va: u64, index: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(a) = fdsa_load(mut state, info_va) else { return WIN_FALSE }
+    if index >= a.count { return WIN_FALSE }
+    let last = a.count - 1u32
+    let width = a.width.to_u64()
+    if index < last {
+        let dest = a.data + (index.to_u64() * width)
+        let _ = move_guest(dest, dest + width, (last - index).to_u64() * width)
+    }
+    let _ = zero_guest(a.data + (last.to_u64() * width), width)
+    let _ = wr_u32(info_va, last)
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// CreateAllAccessSecurityAttributes (#356)
+// ---------------------------------------------------------------------------
+
+priv fn fn_create_all_access_sa(attrs_va: u64, desc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(attrs_va, 24u64, true) || !valid_buffer(desc_va, 40u64, true) {
+        return 0u64
+    }
+    let _ = zero_guest(desc_va, 40u64)
+    let _ = wr_u8(desc_va, 1u8) // SECURITY_DESCRIPTOR_REVISION
+    let _ = wr_u16(desc_va + 2u64, 0x0004u16) // SE_DACL_PRESENT (NULL DACL = all access)
+    let _ = wr_u32(attrs_va, 24u32)
+    let _ = wr_u64(attrs_va + 8u64, desc_va)
+    let _ = wr_u32(attrs_va + 16u64, 0u32)
+    attrs_va
+}
+
+// ---------------------------------------------------------------------------
+// SHGlobalCounter* (#222, #223, #224, #422, #423, #424)
+// ---------------------------------------------------------------------------
+
+priv const SEMAPHORE_MODIFY_SYNC: u32 = 0x0010_0002u32
+
+priv fn fn_sh_global_counter_create_named_w(
+    mut state: ShlwapiBState,
+    name_va: u64,
+    initial: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let key: Vec<u16> = str_to_units("shell.")
+    if name_va != 0u64 {
+        let max_suf = 259u64 - key.len()
+        for i in 0u64..max_suf {
+            let cur = name_va + (i * 2u64)
+            if !accessible(cur, 2u64, false) {
+                set_last_error(ERR_NOACCESS)
+                return 0u64
+            }
+            let u = rd_u16(cur) ?? 0u16
+            if u == 0u16 { break }
+            key.push(u)
+        }
+    }
+    let key_va = alloc_scratch_w(mut state, key.view_of())
+    let sec_va = internal_heap_alloc(mut state, 64u64, true)
+    if key_va == 0u64 || sec_va == 0u64 {
+        free_scratch(mut state, key_va)
+        free_scratch(mut state, sec_va)
+        return 0u64
+    }
+    let sa_va = fn_create_all_access_sa(sec_va, sec_va + 24u64)
+    let h = ShlwapiBHost.call_kernel(.CreateSemaphoreW, sa_va, initial.to_u64(), 0x7FFF_FFFFu64, key_va, 0u64, 0u64)
+    let res = if h == 0u64 {
+        ShlwapiBHost.call_kernel(.OpenSemaphoreW, SEMAPHORE_MODIFY_SYNC.to_u64(), 0u64, key_va, 0u64, 0u64, 0u64)
+    } else {
+        h
+    }
+    free_scratch(mut state, sec_va)
+    free_scratch(mut state, key_va)
+    res
+}
+
+priv fn fn_sh_global_counter_create_named_a(
+    mut state: ShlwapiBState,
+    name_va: u64,
+    initial: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if name_va == 0u64 {
+        return fn_sh_global_counter_create_named_w(mut state, 0u64, initial)
+    }
+    let .Some(raw) = checked_ansi_bytes(name_va, 260u64 * 4u64) else {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let s = bytes_to_str_lossy(raw.view_of())
+    let units = str_to_units(s)
+    let take = if units.len() < 259u64 { units.len() } else { 259u64 }
+    let trimmed: Vec<u16> = []
+    for i in 0u64..take { trimmed.push(units[i]) }
+    let w_va = alloc_scratch_w(mut state, trimmed.view_of())
+    if w_va == 0u64 { return 0u64 }
+    let res = fn_sh_global_counter_create_named_w(mut state, w_va, initial)
+    free_scratch(mut state, w_va)
+    res
+}
+
+priv fn fn_sh_global_counter_create(mut state: ShlwapiBState, id_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(id_va, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(g) = rd_guid(id_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name_s = guid_to_braced_upper(g)
+    let a_va = alloc_scratch_a_str(mut state, name_s)
+    if a_va == 0u64 { return 0u64 }
+    let res = fn_sh_global_counter_create_named_a(mut state, a_va, 0u32)
+    free_scratch(mut state, a_va)
+    res
+}
+
+priv fn fn_sh_global_counter_get_value(handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let raw = ShlwapiBHost.call_kernel(.SemGetValue, handle, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if (raw & 0x8000_0000_0000_0000u64) != 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    to_i32(raw)
+}
+
+priv fn fn_sh_global_counter_increment(mut state: ShlwapiBState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let prev_va = internal_heap_alloc(mut state, 4u64, true)
+    if prev_va == 0u64 { return 0i32 }
+    let ok = to_i32(ShlwapiBHost.call_kernel(.ReleaseSemaphoreOne, handle, prev_va, 0u64, 0u64, 0u64, 0u64))
+    let prev = (rd_u32(prev_va) ?? 0u32).cast_signed()
+    free_scratch(mut state, prev_va)
+    if ok == WIN_FALSE { 0i32 } else { prev + 1i32 }
+}
+
+priv fn fn_sh_global_counter_decrement(handle: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let raw = ShlwapiBHost.call_kernel(.SemTryTake, handle, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if raw == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0xFFFF_FFFFu32
+    }
+    if raw == 0xFFFF_FFFF_FFFF_FFFEu64 {
+        return 0xFFFF_FFFFu32
+    }
+    to_u32(raw)
+}
+
+// ---------------------------------------------------------------------------
+// SHInterlockedCompareExchange (#342)
+// ---------------------------------------------------------------------------
+
+priv fn fn_sh_interlocked_compare_exchange(
+    dest_va: u64,
+    exchange: u64,
+    compare: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(dest_va, 8u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    if (dest_va & 7u64) == 0u64 {
+        let .Ok(res) = try port_guest_mem.atomic_cas_u64(dest_va, compare, exchange, .SeqCst, .SeqCst) else {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        return res.previous
+    }
+    port_guest_mem.fence(.SeqCst)
+    let prev = rd_u64(dest_va) ?? 0u64
+    if prev == compare {
+        let _ = wr_u64(dest_va, exchange)
+    }
+    port_guest_mem.fence(.SeqCst)
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// SHQueueUserWorkItem & SH*TimerQueue* (#260..#265)
+// ---------------------------------------------------------------------------
+
+priv fn map_pool_flags(flags: u32) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if (flags & ((1u32 | 8u32) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    let out = flags & 1u32
+    if (flags & 8u32) != 0u32 { out = out | 0x10u32 }
+    .Some(out)
+}
+
+priv fn fn_sh_queue_user_work_item(
+    callback: u64,
+    context: u64,
+    priority: i32,
+    tag: u64,
+    id_va: u64,
+    module_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if callback == 0u64 || tag != 0u64 || id_va != 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if priority != 0i32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    let .Some(wf) = map_pool_flags(flags) else { return WIN_FALSE }
+    if module_va == 0u64 {
+        return to_i32(ShlwapiBHost.call_pool(.QueueUserWorkItem, callback, context, wf.to_u64(), 0u64, 0u64, 0u64))
+    }
+    if !ShlwapiBHost.is_valid_callback(callback) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        set_last_error(ERR_MOD_NOT_FOUND)
+        return WIN_FALSE
+    }
+    to_i32(ShlwapiBHost.call_pool(.QueueUserWorkWithModule, callback, context, module_va, wf.to_u64(), 0u64, 0u64))
+}
+
+priv fn fn_sh_create_timer_queue() -> u64 needs { ShlwapiBHost } {
+    ShlwapiBHost.call_pool(.CreateTimerQueue, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_sh_delete_timer_queue(queue: u64) -> i32 needs { ShlwapiBHost } {
+    to_i32(ShlwapiBHost.call_pool(.DeleteTimerQueue, queue, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_sh_set_timer_queue_timer(
+    queue: u64,
+    callback: u64,
+    context: u64,
+    due: u32,
+    period: u32,
+    library: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if queue != 0u64 || library != 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(wf) = map_pool_flags(flags) else { return 0u64 }
+    ShlwapiBHost.call_pool(.CreateTimerQueueTimer, queue, callback, context, due.to_u64(), period.to_u64(), wf.to_u64())
+}
+
+priv fn fn_sh_change_timer_queue_timer(queue: u64, timer: u64, due: u32, period: u32) -> i32 needs { ShlwapiBHost } {
+    to_i32(ShlwapiBHost.call_pool(.ChangeTimerQueueTimer, queue, timer, due.to_u64(), period.to_u64(), 0u64, 0u64))
+}
+
+priv fn fn_sh_cancel_timer_queue_timer(queue: u64, timer: u64, completion: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if queue != 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    to_i32(ShlwapiBHost.call_pool(.DeleteTimerQueueTimer, queue, timer, completion, 0u64, 0u64, 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// Compact Data Block Lists (#17..#22)
+// ---------------------------------------------------------------------------
+
+priv const DB_CONTAINER: u32 = 0xFFFF_FFFFu32
+priv const DB_HEADER: u64 = 8u64
+priv const DB_TERM: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+priv struct DbItem {
+    offset: u64
+    span: u64
+    data_va: u64
+    size: u32
+    sig: u32
+}
+
+@derive(Copy)
+priv struct DbList {
+    base: u64
+    offset: u64
+    capacity: u64
+    raw: bool
+}
+
+priv fn db_list_open(mut state: ShlwapiBState, base: u64, mutable: bool) -> Option<DbList> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if base == 0u64 { return .None }
+    let extent: Option<u64> = if mutable {
+        let .Some(n) = query_heap_size(mut state, base, true) else { return .None }
+        .Some(n)
+    } else {
+        query_heap_size(mut state, base, false)
+    }
+    if extent is .Some(len) {
+        if !accessible(base, len, mutable) { return .None }
+        return .Some(DbList { base, offset: 0u64, capacity: len, raw: false })
+    }
+    .Some(DbList { base, offset: 0u64, capacity: 0xFFFF_FFFFu64, raw: true })
+}
+
+priv fn db_list_fits(list: DbList, count: u64) -> bool needs { ShlwapiBHost } {
+    if count > (list.capacity - list.offset) { return false }
+    if !list.raw { return true }
+    let .Some(addr) = checked_add64(list.base, list.offset) else { return false }
+    accessible(addr, count, false)
+}
+
+/// Returns `(hr, Option<DbItem>)`. `hr == S_OK && .None` is normal terminator.
+priv fn db_list_next(mut list: DbList) -> (i32, Option<DbItem>) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !db_list_fits(list, DB_TERM) { return (E_INVALIDARG, .None) }
+    let off = list.offset
+    let outer = list.base + off
+    let span = (rd_u32(outer) ?? 0u32).to_u64()
+    if span == 0u64 { return (S_OK, .None) }
+    if span < DB_HEADER || !db_list_fits(list, span) { return (E_INVALIDARG, .None) }
+    let data_va = outer
+    let h_size = rd_u32(outer) ?? 0u32
+    let h_sig = rd_u32(outer + 4u64) ?? 0u32
+    if h_sig == DB_CONTAINER {
+        if span < (DB_HEADER * 2u64) { return (E_INVALIDARG, .None) }
+        data_va = outer + DB_HEADER
+        h_size = rd_u32(data_va) ?? 0u32
+        h_sig = rd_u32(data_va + 4u64) ?? 0u32
+        let hs = h_size.to_u64()
+        if hs < DB_HEADER || hs > (span - DB_HEADER) { return (E_INVALIDARG, .None) }
+    }
+    list.offset += span
+    (S_OK, .Some(DbItem { offset: off, span, data_va, size: h_size, sig: h_sig }))
+}
+
+priv fn db_item_matches(item: DbItem, sig: u32) -> bool {
+    item.sig == sig || (sig == DB_CONTAINER && item.span != item.size.to_u64())
+}
+
+priv fn fn_sh_add_data_block(mut state: ShlwapiBState, slot_va: u64, item_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(slot_va, 8u64, true) || item_va == 0u64 || !accessible(item_va, DB_HEADER, false) {
+        return WIN_FALSE
+    }
+    let extent = query_heap_size(mut state, item_va, false)
+    if extent is .Some(n) {
+        if n < DB_HEADER { return WIN_FALSE }
+    }
+    let h_size = (rd_u32(item_va) ?? 0u32).to_u64()
+    let h_sig = rd_u32(item_va + 4u64) ?? 0u32
+    if h_size < DB_HEADER || h_sig == DB_CONTAINER || !accessible(item_va, h_size, false) {
+        return WIN_FALSE
+    }
+    if extent is .Some(n) {
+        if n < h_size { return WIN_FALSE }
+    }
+    let span = if (h_size & 3u64) == 0u64 {
+        h_size
+    } else {
+        ((h_size + 3u64) & (3u64 ^ std.u64.MAX)) + DB_HEADER
+    }
+    let old = rd_u64(slot_va) ?? 0u64
+    let used: u64 = 0u64
+    let alias: Option<u64> = .None
+    if old != 0u64 {
+        let .Some(list) = db_list_open(mut state, old, true) else { return WIN_FALSE }
+        loop {
+            let (hr, it) = db_list_next(mut list)
+            if hr < 0i32 { return WIN_FALSE }
+            if it.is_none() { break }
+        }
+        used = list.offset
+        if ranges_overlap(old, list.capacity, item_va, h_size) {
+            if item_va < old { return WIN_FALSE }
+            let off = item_va - old
+            if (off + h_size) > used { return WIN_FALSE }
+            alias = .Some(off)
+        }
+        if ranges_overlap(old, list.capacity, slot_va, 8u64) { return WIN_FALSE }
+    }
+    let .Some(total) = checked_add64(used, span + DB_TERM) else { return WIN_FALSE }
+    if total > 0xFFFF_FFFFu64 { return WIN_FALSE }
+    let base = if old == 0u64 {
+        alloc_domain(mut state, .Local, LMEM_ZEROINIT, total, true)
+    } else {
+        realloc_domain(mut state, .Local, old, total, LMEM_MOVEABLE | LMEM_ZEROINIT, true)
+    }
+    if base == 0u64 { return WIN_FALSE }
+    let source = match alias {
+        .Some(off) => base + off
+        .None => item_va
+    }
+    let start = base + used
+    let data = start
+    if span != h_size {
+        let _ = wr_u32(start, span.to_u32())
+        let _ = wr_u32(start + 4u64, DB_CONTAINER)
+        data = start + DB_HEADER
+        let _ = zero_guest(data + h_size, span - DB_HEADER - h_size)
+    }
+    let _ = move_guest(data, source, h_size)
+    let _ = wr_u32(start + span, 0u32)
+    let _ = wr_u64(slot_va, base)
+    WIN_TRUE
+}
+
+priv fn fn_sh_find_data_block(mut state: ShlwapiBState, base: u64, sig: u32) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(list) = db_list_open(mut state, base, false) else { return 0u64 }
+    loop {
+        let (hr, it) = db_list_next(mut list)
+        if hr < 0i32 { return 0u64 }
+        let .Some(item) = it else { return 0u64 }
+        if db_item_matches(item, sig) {
+            return if sig == DB_CONTAINER { base + item.offset } else { item.data_va }
+        }
+    }
+}
+
+priv fn fn_sh_remove_data_block(mut state: ShlwapiBState, slot_va: u64, sig: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(slot_va, 8u64, true) { return WIN_FALSE }
+    let base = rd_u64(slot_va) ?? 0u64
+    let .Some(list) = db_list_open(mut state, base, true) else { return WIN_FALSE }
+    if ranges_overlap(base, list.capacity, slot_va, 8u64) { return WIN_FALSE }
+    let found: Option<DbItem> = .None
+    loop {
+        let (hr, it) = db_list_next(mut list)
+        if hr < 0i32 { return WIN_FALSE }
+        let .Some(item) = it else { break }
+        if found.is_none() && db_item_matches(item, sig) {
+            found = .Some(item)
+        }
+    }
+    let .Some(item) = found else { return WIN_FALSE }
+    if list.offset == item.span {
+        if !free_domain(mut state, .Local, base) { return WIN_FALSE }
+        let _ = wr_u64(slot_va, 0u64)
+    } else {
+        let next = item.offset + item.span
+        let end = list.offset + DB_TERM
+        let _ = move_guest(base + item.offset, base + next, end - next)
+        let smaller = realloc_domain(mut state, .Local, base, end - item.span, LMEM_MOVEABLE | LMEM_ZEROINIT, true)
+        if smaller != 0u64 {
+            let _ = wr_u64(slot_va, smaller)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_sh_free_data_block_list(mut state: ShlwapiBState, base: u64) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if base != 0u64 {
+        let _ = free_domain(mut state, .Local, base)
+    }
+}
+
+priv fn fn_sh_write_data_block_list(mut state: ShlwapiBState, stream: u64, base: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_table(stream, 4u64) { return E_POINTER }
+    let records: Vec<Vec<u8>> = []
+    if base != 0u64 {
+        let .Some(list) = db_list_open(mut state, base, false) else { return E_INVALIDARG }
+        loop {
+            let (hr, it) = db_list_next(mut list)
+            if hr < 0i32 { return hr }
+            let .Some(item) = it else { break }
+            let .Some(bytes) = rd_bytes(item.data_va, item.size.to_u64()) else { return E_OUTOFMEMORY }
+            records.push(move bytes)
+        }
+    }
+    let scratch = internal_heap_alloc(mut state, 8u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let written_va = scratch
+    for rec in records {
+        let sz = rec.len()
+        let buf = internal_heap_alloc(mut state, sz, false)
+        if buf == 0u64 {
+            free_scratch(mut state, scratch)
+            return E_OUTOFMEMORY
+        }
+        let _ = wr_bytes(buf, rec.view_of())
+        let _ = wr_u32(written_va, 0u32)
+        let hr = com_call_slot(mut state, stream, 4u64, buf, sz, written_va)
+        free_scratch(mut state, buf)
+        if hr < 0i32 {
+            free_scratch(mut state, scratch)
+            return hr
+        }
+        let w = (rd_u32(written_va) ?? 0u32).to_u64()
+        if w != sz {
+            free_scratch(mut state, scratch)
+            return STG_E_MEDIUMFULL
+        }
+    }
+    let zero_va = scratch + 4u64
+    let _ = wr_u32(zero_va, 0u32)
+    let _ = wr_u32(written_va, 0u32)
+    let hr = com_call_slot(mut state, stream, 4u64, zero_va, DB_TERM, written_va)
+    free_scratch(mut state, scratch)
+    hr
+}
+
+priv fn fn_sh_read_data_block_list(mut state: ShlwapiBState, stream: u64, slot_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if stream == 0u64 || !valid_buffer(slot_va, 8u64, true) { return E_POINTER }
+    let old = rd_u64(slot_va) ?? 0u64
+    if old != 0u64 {
+        let .Some(list) = db_list_open(mut state, old, true) else { return E_INVALIDARG }
+        if ranges_overlap(old, list.capacity, slot_va, 8u64) || ranges_overlap(old, list.capacity, stream, 8u64) {
+            return E_INVALIDARG
+        }
+    }
+    if !valid_table(stream, 3u64) { return E_POINTER }
+    if old != 0u64 {
+        if !free_domain(mut state, .Local, old) { return E_INVALIDARG }
+        let _ = wr_u64(slot_va, 0u64)
+    }
+    let scratch = internal_heap_alloc(mut state, 16u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let sz_va = scratch
+    let rd_va = scratch + 4u64
+    let pos_va = scratch + 8u64
+    loop {
+        let _ = wr_u32(sz_va, 0u32)
+        let _ = wr_u32(rd_va, 0u32)
+        let hr = com_call_slot(mut state, stream, 3u64, sz_va, DB_TERM, rd_va)
+        let got = (rd_u32(rd_va) ?? 0u32).to_u64()
+        let size = rd_u32(sz_va) ?? 0u32
+        if hr < 0i32 || got != DB_TERM || size == 0u32 {
+            free_scratch(mut state, scratch)
+            return hr
+        }
+        if size > 0xFFFFu32 {
+            if valid_table(stream, 5u64) {
+                let _ = wr_u64(pos_va, 0u64)
+                if com_call_slot(mut state, stream, 5u64, 0u64, 1u64, pos_va) >= 0i32 {
+                    let pos = rd_u64(pos_va) ?? 0u64
+                    let _ = com_call_slot(mut state, stream, 5u64, wrap_sub_u64(pos, DB_TERM), 0u64, 0u64)
+                }
+            }
+            free_scratch(mut state, scratch)
+            return hr
+        }
+        let len = size.to_u64()
+        if len < DB_HEADER { continue }
+        let buf = internal_heap_alloc(mut state, len, true)
+        if buf == 0u64 {
+            free_scratch(mut state, scratch)
+            return E_OUTOFMEMORY
+        }
+        let _ = wr_u32(buf, size)
+        let _ = wr_u32(rd_va, 0u32)
+        let hr2 = com_call_slot(mut state, stream, 3u64, buf + DB_TERM, len - DB_TERM, rd_va)
+        let got2 = (rd_u32(rd_va) ?? 0u32).to_u64()
+        if hr2 < 0i32 || got2 != (len - DB_TERM) {
+            free_scratch(mut state, buf)
+            free_scratch(mut state, scratch)
+            return hr2
+        }
+        let sig = rd_u32(buf + 4u64) ?? 0u32
+        if sig != DB_CONTAINER && fn_sh_add_data_block(mut state, slot_va, buf) == WIN_FALSE {
+            free_scratch(mut state, buf)
+            free_scratch(mut state, scratch)
+            return E_OUTOFMEMORY
+        }
+        free_scratch(mut state, buf)
+    }
+}

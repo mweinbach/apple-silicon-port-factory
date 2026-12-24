@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/links75.rs (retail shlwapi.dll
+// ordinal-only exports #296, #297, #374, #375, #411, #412, #421, #470, #550;
+// Wine 12.0-rc2 dlls/shlwapi/shlwapi.spec).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail ordinal-only URL shortcut, media check, file-ext association,
+/// persisted data-object, legacy proffer-service, and template-hash exports
+/// (`#296, #297, #374, #375, #411, #412, #421, #470, #550`).
+namespace win32_shlwapi_b
+
+priv const MAX_URL_INPUT: u64 = 32768u64
+priv const MAX_URL_FILE_BYTES: u64 = 0x7FFFu64
+priv const MAX_ASSOC_APP_CHARS: u64 = 4096u64
+priv const DRIVE_FIXED: i32 = 3i32
+priv const DRIVE_CDROM: i32 = 5i32
+priv const SHSK_ASSOC_USER: u32 = 0x6001u32
+priv const MAX_TEMPLATE_FILE_BYTES: u64 = 67108864u64
+priv const MD5_DIGEST_LEN: u64 = 16u64
+
+priv fn cp1252_or_utf8_to_units(bytes: [u8]) -> Vec<u16> {
+    if (try std.text.from_utf8_slice(bytes)).ok() is .Some(s) {
+        return str_to_units(s)
+    }
+    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        let u: u16 = match b {
+            0x80u8 => 0x20ACu16
+            0x82u8 => 0x201Au16
+            0x83u8 => 0x0192u16
+            0x84u8 => 0x201Eu16
+            0x85u8 => 0x2026u16
+            0x86u8 => 0x2020u16
+            0x87u8 => 0x2021u16
+            0x88u8 => 0x02C6u16
+            0x89u8 => 0x2030u16
+            0x8Au8 => 0x0160u16
+            0x8Bu8 => 0x2039u16
+            0x8Cu8 => 0x0152u16
+            0x8Eu8 => 0x017Du16
+            0x91u8 => 0x2018u16
+            0x92u8 => 0x2019u16
+            0x93u8 => 0x201Cu16
+            0x94u8 => 0x201Du16
+            0x95u8 => 0x2022u16
+            0x96u8 => 0x2013u16
+            0x97u8 => 0x2014u16
+            0x98u8 => 0x02DCu16
+            0x99u8 => 0x2122u16
+            0x9Au8 => 0x0161u16
+            0x9Bu8 => 0x203Au16
+            0x9Cu8 => 0x0153u16
+            0x9Eu8 => 0x017Eu16
+            0x9Fu8 => 0x0178u16
+            _ => b.to_u16()
+        }
+        out.push(u)
+    }
+    out
+}
+
+priv fn append_url_section(mut out: std.bytes.Bytes, suffix: str, url: [u8]) {
+    out.push_str("[InternetShortcut")
+    out.push_str(suffix)
+    out.push_str("]\r\nURL=")
+    out.push_bytes(url)
+    out.push_str("\r\n")
+}
+
+priv fn generate_url_file_contents(
+    mut state: ShlwapiBState,
+    wide_url: [u16],
+    ansi_url: [u8],
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let clean = for u in wide_url {
+        if u > 0x7Fu16 { break false }
+    } else { true }
+    let content = std.bytes.Bytes.with_capacity(64u64 + (ansi_url.len() * 3u64))
+    append_url_section(mut content, "", ansi_url)
+    if !clean {
+        let utf7 = utf7_encode(wide_url)
+        append_url_section(mut content, ".A", ansi_url)
+        append_url_section(mut content, ".W", utf7.view_of())
+    }
+    if content.len() >= MAX_URL_FILE_BYTES { return E_UNEXPECTED }
+    if out_va == 0u64 { return content.len().to_i32() }
+    let alloc = alloc_domain(mut state, .Global, GMEM_FIXED, content.len() + 1u64, false)
+    if alloc == 0u64 { return E_OUTOFMEMORY }
+    if content.len() > 0u64 {
+        let _ = wr_bytes(alloc, content.view_of())
+    }
+    let _ = wr_u8(alloc + content.len(), 0u8)
+    let _ = wr_u64(out_va, alloc)
+    content.len().to_i32()
+}
+
+priv fn fn_create_url_file_contents_w(
+    mut state: ShlwapiBState,
+    url_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if url_va == 0u64 { return E_INVALIDARG }
+    if out_va != 0u64 {
+        if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+        let _ = wr_u64(out_va, 0u64)
+    }
+    let .Some(wide) = checked_wide_units(url_va, MAX_URL_INPUT) else { return E_POINTER }
+    if wide.len() >= MAX_URL_INPUT { return E_INVALIDARG }
+    let ansi = std.bytes.of_str(units_to_str_lossy(wide.view_of()))
+    generate_url_file_contents(mut state, wide.view_of(), ansi.view_of(), out_va)
+}
+
+priv fn fn_create_url_file_contents_a(
+    mut state: ShlwapiBState,
+    url_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if url_va == 0u64 { return E_INVALIDARG }
+    if out_va != 0u64 {
+        if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+        let _ = wr_u64(out_va, 0u64)
+    }
+    let .Some(ansi) = checked_ansi_bytes(url_va, MAX_URL_INPUT) else { return E_POINTER }
+    if ansi.len() >= MAX_URL_INPUT { return E_INVALIDARG }
+    let wide = cp1252_or_utf8_to_units(ansi.view_of())
+    generate_url_file_contents(mut state, wide.view_of(), ansi.view_of(), out_va)
+}
+
+priv fn check_disk_for_media_drive(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    site: u64,
+    drive: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let .Some(root) = path_build_root_units(drive) else { return WIN_FALSE }
+    let root_va = alloc_scratch_w(mut state, root.view_of())
+    if root_va == 0u64 { return WIN_FALSE }
+    let real_type = to_i32(ShlwapiBHost.call_shell(.RealDriveType, drive.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))
+    if real_type == DRIVE_CDROM {
+        let exists = to_i32(ShlwapiBHost.call_shell(.PathFileExistsW, root_va, 0u64, 0u64, 0u64, 0u64, 0u64))
+        free_scratch(mut state, root_va)
+        if exists != WIN_FALSE || hwnd == 0u64 { return WIN_TRUE }
+        if site != 0u64 {
+            let _ = fn_iunknown_enable_modeless(mut state, site, WIN_FALSE)
+            let _ = fn_iunknown_enable_modeless(mut state, site, WIN_TRUE)
+        }
+        return WIN_FALSE
+    }
+    let dt = to_i32(ShlwapiBHost.call_shell(.DriveType, drive.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))
+    if dt != DRIVE_FIXED && to_i32(ShlwapiBHost.call_shell(.IsNetDrive, drive.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)) == 1i32 {
+        free_scratch(mut state, root_va)
+        return WIN_TRUE
+    }
+    let exists = to_i32(ShlwapiBHost.call_shell(.PathFileExistsW, root_va, 0u64, 0u64, 0u64, 0u64, 0u64))
+    free_scratch(mut state, root_va)
+    if exists != WIN_FALSE { return WIN_TRUE }
+    if hwnd != 0u64 && site != 0u64 {
+        let _ = fn_iunknown_enable_modeless(mut state, site, WIN_FALSE)
+        let _ = fn_iunknown_enable_modeless(mut state, site, WIN_TRUE)
+    }
+    WIN_FALSE
+}
+
+priv fn fn_sh_check_disk_for_media_w(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    site: u64,
+    path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if path_va == 0u64 { return WIN_FALSE }
+    let .Some(wide) = checked_wide_units(path_va, MAX_URL_INPUT) else {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let drive = path_get_drive_number_units(wide.view_of())
+    if drive < 0i32 { return WIN_FALSE }
+    check_disk_for_media_drive(mut state, hwnd, site, drive)
+}
+
+priv fn fn_sh_check_disk_for_media_a(
+    mut state: ShlwapiBState,
+    hwnd: u64,
+    site: u64,
+    path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if path_va == 0u64 { return WIN_FALSE }
+    let .Some(ansi) = checked_ansi_bytes(path_va, MAX_URL_INPUT) else {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let wide = cp1252_or_utf8_to_units(ansi.view_of())
+    let drive = path_get_drive_number_units(wide.view_of())
+    if drive < 0i32 { return WIN_FALSE }
+    check_disk_for_media_drive(mut state, hwnd, site, drive)
+}
+
+priv fn valid_ext_component(units: [u16]) -> bool {
+    if units.is_empty() || units.len() >= 260u64 { return false }
+    if units.len() == 1u64 && units[0] == 0x2Eu16 { return false }
+    if units.len() == 2u64 && units[0] == 0x2Eu16 && units[1] == 0x2Eu16 { return false }
+    for u in units {
+        if u == 0u16 || u == 0x5Cu16 || u == 0x2Fu16 { return false }
+    }
+    true
+}
+
+priv fn fn_assoc_make_file_exts_to_app_w(
+    mut state: ShlwapiBState,
+    ext_va: u64,
+    app_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ext_va == 0u64 { return E_INVALIDARG }
+    let .Some(ext_u) = checked_wide_units(ext_va, 260u64) else { return E_POINTER }
+    if !valid_ext_component(ext_u.view_of()) { return E_INVALIDARG }
+    let app_u_opt: Option<Vec<u16>> = if app_va == 0u64 {
+        .None
+    } else {
+        let .Some(au) = checked_wide_units(app_va, MAX_ASSOC_APP_CHARS) else { return E_POINTER }
+        if au.len() >= MAX_ASSOC_APP_CHARS { return E_INVALIDARG }
+        .Some(move au)
+    }
+    let ext_s = alloc_scratch_w(mut state, ext_u.view_of())
+    let hkey = ShlwapiBHost.call_shell(.SHGetShellKey, SHSK_ASSOC_USER.to_u64(), ext_s, if app_u_opt.is_some() { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64)
+    free_scratch(mut state, ext_s)
+    if hkey == 0u64 { return hr_from_win32(ERR_FILE_NOT_FOUND) }
+    let val_name = alloc_scratch_w_str(mut state, "Application")
+    let status = if move app_u_opt is .Some(au) {
+        let nbytes = (au.len() + 1u64) * 2u64
+        let app_s = alloc_scratch_w(mut state, au.view_of())
+        let st = to_u32(ShlwapiBHost.call_reg(.SHSetValueW, hkey, 0u64, val_name, REG_SZ.to_u64(), app_s, nbytes))
+        free_scratch(mut state, app_s)
+        st
+    } else {
+        to_u32(ShlwapiBHost.call_reg(.SHDeleteValueW, hkey, 0u64, val_name, 0u64, 0u64, 0u64))
+    }
+    free_scratch(mut state, val_name)
+    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hkey, 0u64, 0u64, 0u64, 0u64, 0u64)
+    hr_from_win32(status)
+}
+
+priv fn fn_assoc_make_file_exts_to_app_a(
+    mut state: ShlwapiBState,
+    ext_va: u64,
+    app_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ext_va == 0u64 { return E_INVALIDARG }
+    let .Some(ext_a) = checked_ansi_bytes(ext_va, 260u64) else { return E_POINTER }
+    let ext_w = cp1252_or_utf8_to_units(ext_a.view_of())
+    if !valid_ext_component(ext_w.view_of()) { return E_INVALIDARG }
+    let app_a_opt: Option<Vec<u8>> = if app_va == 0u64 {
+        .None
+    } else {
+        let .Some(aa) = checked_ansi_bytes(app_va, MAX_ASSOC_APP_CHARS) else { return E_POINTER }
+        if aa.len() >= MAX_ASSOC_APP_CHARS { return E_INVALIDARG }
+        .Some(move aa)
+    }
+    let ext_s = alloc_scratch_w(mut state, ext_w.view_of())
+    let hkey = ShlwapiBHost.call_shell(.SHGetShellKey, SHSK_ASSOC_USER.to_u64(), ext_s, if app_a_opt.is_some() { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64)
+    free_scratch(mut state, ext_s)
+    if hkey == 0u64 { return hr_from_win32(ERR_FILE_NOT_FOUND) }
+    let val_name = alloc_scratch_a_str(mut state, "Application")
+    let status = if move app_a_opt is .Some(aa) {
+        let nbytes = aa.len() + 1u64
+        let app_s = alloc_scratch_a(mut state, aa.view_of())
+        let st = to_u32(ShlwapiBHost.call_reg(.SHSetValueA, hkey, 0u64, val_name, REG_SZ.to_u64(), app_s, nbytes))
+        free_scratch(mut state, app_s)
+        st
+    } else {
+        to_u32(ShlwapiBHost.call_reg(.SHDeleteValueA, hkey, 0u64, val_name, 0u64, 0u64, 0u64))
+    }
+    free_scratch(mut state, val_name)
+    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hkey, 0u64, 0u64, 0u64, 0u64, 0u64)
+    hr_from_win32(status)
+}
+
+priv fn fn_sh_load_persisted_data_object(
+    mut state: ShlwapiBState,
+    punk: u64,
+    ppdo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ppdo == 0u64 || !valid_buffer(ppdo, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(ppdo, 0u64)
+    if punk == 0u64 { return E_INVALIDARG }
+    if !valid_table(punk, 0u64) { return E_POINTER }
+    let (hr, raw) = com_call_qi(mut state, punk, IID_IDATAOBJECT)
+    if hr >= 0i32 {
+        if raw == 0u64 || !valid_table(raw, 2u64) { return E_NOINTERFACE }
+        if !valid_buffer(ppdo, 8u64, true) {
+            com_call_release(mut state, raw)
+            return E_POINTER
+        }
+        let _ = wr_u64(ppdo, raw)
+    }
+    hr
+}
+
+priv fn fn_iunknown_proffer_service_old(
+    mut state: ShlwapiBState,
+    site: u64,
+    sid_proffer_va: u64,
+    sid_service_va: u64,
+    provider: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if sid_proffer_va == 0u64 || !valid_buffer(sid_proffer_va, 16u64, false) { return E_POINTER }
+    if site == 0u64 { return E_FAIL }
+    if !valid_table(site, 0u64) { return E_POINTER }
+    let .Some(proffer_sid) = rd_guid(sid_proffer_va) else { return E_POINTER }
+    let (qhr, proffer) = com_query_service_guid(mut state, site, proffer_sid, IID_PROFFER_SERVICE, false)
+    if qhr < 0i32 { return qhr }
+    if provider == 0u64 {
+        if cookie_va == 0u64 || !valid_buffer(cookie_va, 4u64, false) || !valid_table(proffer, 4u64) {
+            com_call_release(mut state, proffer)
+            return E_POINTER
+        }
+        let token = rd_u32(cookie_va) ?? 0u32
+        let hr = com_call_slot(mut state, proffer, 4u64, token.to_u64(), 0u64, 0u64)
+        com_call_release(mut state, proffer)
+        return hr
+    }
+    if sid_service_va == 0u64 || !valid_buffer(sid_service_va, 16u64, false)
+        || cookie_va == 0u64 || !valid_buffer(cookie_va, 4u64, true)
+        || !valid_table(proffer, 3u64)
+    {
+        com_call_release(mut state, proffer)
+        return E_POINTER
+    }
+    let .Some(service_sid) = rd_guid(sid_service_va) else {
+        com_call_release(mut state, proffer)
+        return E_POINTER
+    }
+    let scratch = internal_heap_alloc(mut state, 20u64, false)
+    if scratch == 0u64 {
+        com_call_release(mut state, proffer)
+        return E_OUTOFMEMORY
+    }
+    let _ = wr_guid(scratch, service_sid)
+    let _ = wr_u32(scratch + 16u64, rd_u32(cookie_va) ?? 0u32)
+    let hr = com_call_slot(mut state, proffer, 3u64, scratch, provider, scratch + 16u64)
+    let updated = rd_u32(scratch + 16u64) ?? 0u32
+    free_scratch(mut state, scratch)
+    com_call_release(mut state, proffer)
+    if !valid_buffer(cookie_va, 4u64, true) { return E_POINTER }
+    let _ = wr_u32(cookie_va, updated)
+    hr
+}
+
+priv fn fn_get_template_info_from_handle(
+    mut state: ShlwapiBState,
+    file_handle: u64,
+    hash_out: u64,
+    size_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if hash_out == 0u64 || !valid_buffer(hash_out, MD5_DIGEST_LEN, true)
+        || size_out == 0u64 || !valid_buffer(size_out, 4u64, true)
+        || ranges_overlap(hash_out, MD5_DIGEST_LEN, size_out, 4u64)
+    {
+        return E_POINTER
+    }
+    if file_handle == 0u64 || file_handle == INVALID_HANDLE_VAL { return E_FAIL }
+    set_last_error(ERR_SUCCESS)
+    let meta = internal_heap_alloc(mut state, 16u64, true)
+    if meta == 0u64 { return E_OUTOFMEMORY }
+    let high_va = meta
+    let read_va = meta + 4u64
+    let file_size = to_u32(ShlwapiBHost.call_kernel(.GetFileSize, file_handle, high_va, 0u64, 0u64, 0u64, 0u64))
+    let high = rd_u32(high_va) ?? 0u32
+    if file_size == 0xFFFF_FFFFu32 && get_last_error() != ERR_SUCCESS {
+        free_scratch(mut state, meta)
+        return E_FAIL
+    }
+    if file_size == 0xFFFF_FFFFu32 && high == 0u32 {
+        free_scratch(mut state, meta)
+        return E_FAIL
+    }
+    let byte_len = file_size.to_u64()
+    if high != 0u32 || byte_len > MAX_TEMPLATE_FILE_BYTES {
+        free_scratch(mut state, meta)
+        return E_OUTOFMEMORY
+    }
+    let buf_va = if byte_len == 0u64 { meta + 8u64 } else { internal_heap_alloc(mut state, byte_len, false) }
+    if buf_va == 0u64 {
+        free_scratch(mut state, meta)
+        return E_OUTOFMEMORY
+    }
+    let ok = to_i32(ShlwapiBHost.call_kernel(.ReadFile, file_handle, buf_va, byte_len, read_va, 0u64, 0u64))
+    let bytes_read = rd_u32(read_va) ?? 0u32
+    if ok == WIN_FALSE {
+        if byte_len > 0u64 { free_scratch(mut state, buf_va) }
+        free_scratch(mut state, meta)
+        return E_FAIL
+    }
+    let n = if bytes_read.to_u64() <= byte_len { bytes_read.to_u64() } else { byte_len }
+    let data = if n == 0u64 { [] } else { rd_bytes(buf_va, n) ?? [] }
+    if byte_len > 0u64 { free_scratch(mut state, buf_va) }
+    free_scratch(mut state, meta)
+    let .Some(digest) = ShlwapiBHost.md5_digest(data.view_of()) else { return E_NOTIMPL }
+    let _ = wr_bytes(hash_out, digest)
+    let _ = wr_u32(size_out, file_size)
+    S_OK
+}

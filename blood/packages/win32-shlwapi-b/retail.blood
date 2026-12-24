@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shlwapi/retail.rs (verified retail x64
+// shlwapi.dll ordinal-only exports #288, #407, #409, #410, #546; Wine 12.0-rc2
+// dlls/shlwapi/shlwapi.spec).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail x64 ordinal-only exports: `#288 IUnknown_CPContainerInvokeIndirect`,
+/// `#407 AssocMakeProgid`, `#409 AssocMakeApplicationByKeyW`,
+/// `#410 AssocMakeApplicationByKeyA`, and `#546 IUnknown_DoContextMenuPopup`.
+namespace win32_shlwapi_b
+
+priv const IPFL_USECALLBACK: u32 = 0x0000_0001u32
+priv const IPFL_USEDEFAULTS: u32 = 0x0000_0002u32
+priv const DISPATCH_METHOD: u16 = 1u16
+priv const SHINVOKEPARAMS_SIZE: u64 = 0x3Eu64
+
+priv const ASSOCPROGID_SIZE: u64 = 0x30u64
+priv const ASSOCSHELL_SIZE: u64 = 0x10u64
+priv const ASSOCVERB_SIZE: u64 = 0x30u64
+priv const ASSOCMAKEF_VERIFY: u32 = 0x0000_0040u32
+priv const ASSOCMAKEF_EXPAND: u32 = 0x0000_0200u32
+priv const ASSOCMAKEF_SUBST: u32 = 0x0000_0400u32
+priv const ASSOCF_OPEN_BYEXENAME: u32 = 0x0000_0002u32
+priv const ASSOCSTR_COMMAND: u32 = 1u32
+priv const ASSOCSTR_EXECUTABLE: u32 = 2u32
+priv const ASSOCSTR_FRIENDLYAPPNAME: u32 = 4u32
+priv const MAX_ASSOC_STR: u64 = 4096u64
+priv const MAX_MULTI_UNITS: u64 = 32768u64
+
+priv const SUBST_ENV_VARS: [str; 5] = [
+    "USERPROFILE", "ProgramFiles", "SystemRoot", "SystemDrive", "windir",
+]
+
+priv struct ParsedAssocVerb {
+    pub name: Option<str>
+    pub friendly_name: Option<str>
+    pub application: Option<str>
+    pub params: Option<str>
+}
+
+priv fn retail_read_wide(ptr: u64, max_units: u64) -> (Option<str>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return (.None, E_INVALIDARG) }
+    let units: Vec<u16> = []
+    for i in 0u64..=max_units {
+        let .Some(cell) = checked_add64(ptr, i * 2u64) else { return (.None, E_POINTER) }
+        if !valid_buffer(cell, 2u64, false) { return (.None, E_POINTER) }
+        let .Some(u) = rd_u16(cell) else { return (.None, E_POINTER) }
+        if u == 0u16 { return (.Some(units_to_str_lossy(units.view_of())), S_OK) }
+        if i == max_units { return (.None, E_INVALIDARG) }
+        units.push(u)
+    }
+    (.None, E_INVALIDARG)
+}
+
+priv fn retail_read_wide_opt(ptr: u64, max_units: u64) -> (Option<Option<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if ptr == 0u64 { return (.Some(.None), S_OK) }
+    let (opt, hr) = retail_read_wide(ptr, max_units)
+    if hr < 0i32 { return (.None, hr) }
+    (.Some(opt), S_OK)
+}
+
+priv fn retail_read_multi_wide(ptr: u64) -> (Option<Vec<str>>, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let list: Vec<str> = []
+    let off: u64 = 0u64
+    while true {
+        if off >= MAX_MULTI_UNITS { return (.None, E_INVALIDARG) }
+        let .Some(first) = checked_add64(ptr, off * 2u64) else { return (.None, E_POINTER) }
+        if !valid_buffer(first, 2u64, false) { return (.None, E_POINTER) }
+        if (rd_u16(first) ?? 0u16) == 0u16 { break }
+        let units: Vec<u16> = []
+        while true {
+            if off >= MAX_MULTI_UNITS { return (.None, E_INVALIDARG) }
+            let .Some(cell) = checked_add64(ptr, off * 2u64) else { return (.None, E_POINTER) }
+            if !valid_buffer(cell, 2u64, false) { return (.None, E_POINTER) }
+            let .Some(u) = rd_u16(cell) else { return (.None, E_POINTER) }
+            off += 1u64
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        list.push(units_to_str_lossy(units.view_of()))
+    }
+    (.Some(move list), S_OK)
+}
+
+priv fn retail_valid_subkey(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' || b == 0u8 { return false }
+    }
+    str_to_units(name).len() <= 255u64
+}
+
+priv fn retail_has_ext(file_name: str) -> bool {
+    for i in 0u64..file_name.len() {
+        if file_name.byte(i) == '.' { return true }
+    }
+    false
+}
+
+priv fn retail_trim_cmd_exe(input: str) -> str {
+    let units = str_to_units(input)
+    let n = units.len()
+    let first = if n > 0u64 { units[0] } else { 0u16 }
+    let start: u64 = 0u64
+    while start < n && units[start] <= 0x20u16 { start += 1u64 }
+    let end = n
+    while end > start && units[end - 1u64] <= 0x20u16 { end -= 1u64 }
+    if start == end && first == 0x20u16 { return " " }
+    units_to_str_lossy(units.slice(start, end).view_of())
+}
+
+priv fn retail_format_assoc_cmd(
+    mut state: ShlwapiBState,
+    flags: u32,
+    app: str,
+    params_opt: Option<str>,
+) -> (str, u32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let params_str = match params_opt {
+        .Some(p) => if p.is_empty() { "\"%1\"" } else { p }
+        .None => "\"%1\""
+    }
+    let eff = flags
+    let exe = app.clone()
+    let already_quoted = exe.len() >= 2u64 && exe.starts_with("\"") && exe.ends_with("\"")
+    let need_quote = if already_quoted {
+        false
+    } else {
+        let w_va = alloc_scratch_w_str(mut state, exe)
+        let r = if w_va == 0u64 { 0i32 } else { to_i32(ShlwapiBHost.call_shell(.PathIsLFNFileSpecW, w_va, 0u64, 0u64, 0u64, 0u64, 0u64)) }
+        free_scratch(mut state, w_va)
+        r != WIN_FALSE
+    }
+    if (eff & ASSOCMAKEF_SUBST) != 0u32 {
+        let exe_u = str_to_units(exe)
+        let env_buf = internal_heap_alloc(mut state, 520u64, true)
+        if env_buf != 0u64 {
+            for i in 0u64..5u64 {
+                let var_name = SUBST_ENV_VARS[i]
+                let v_va = alloc_scratch_w_str(mut state, var_name)
+                let len = if v_va == 0u64 { 0u64 } else { to_u32(ShlwapiBHost.call_kernel(.GetEnvironmentVariableW, v_va, env_buf, 260u64, 0u64, 0u64, 0u64)).to_u64() }
+                free_scratch(mut state, v_va)
+                if len == 0u64 || len >= 260u64 || exe_u.len() < len { continue }
+                let matches = for k in 0u64..len {
+                    if wlower(exe_u[k]) != wlower(rd_u16(env_buf + (k * 2u64)) ?? 0u16) { break false }
+                } else { true }
+                if matches {
+                    let tail = units_to_str_lossy(exe_u.slice(len, exe_u.len()).view_of())
+                    exe = "%${var_name}%${tail}"
+                    eff = eff | ASSOCMAKEF_EXPAND
+                    break
+                }
+            }
+            free_scratch(mut state, env_buf)
+        }
+    }
+    exe = retail_trim_cmd_exe(exe)
+    if need_quote && exe.contains(" ") && !(exe.starts_with("\"") && exe.ends_with("\"")) {
+        exe = "\"${exe}\""
+    }
+    let reg_type = if (eff & ASSOCMAKEF_EXPAND) != 0u32 { REG_EXPAND_SZ } else { REG_SZ }
+    ("${exe} ${params_str}", reg_type)
+}
+
+priv fn retail_open_subkey(
+    mut state: ShlwapiBState,
+    parent: u64,
+    subkey: str,
+    sam: u32,
+    create: bool,
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if parent == 0u64 { return (0u64, HR_NO_ASSOCIATION) }
+    let sub_va = alloc_scratch_w_str(mut state, subkey)
+    let out_va = internal_heap_alloc(mut state, 8u64, true)
+    if sub_va == 0u64 || out_va == 0u64 {
+        free_scratch(mut state, sub_va)
+        free_scratch(mut state, out_va)
+        return (0u64, E_OUTOFMEMORY)
+    }
+    let st = if create {
+        ShlwapiBHost.reg_create_key_w(parent, sub_va, sam, out_va, 0u64)
+    } else {
+        to_u32(ShlwapiBHost.call_reg(.RegOpenKeyExW, parent, sub_va, 0u64, sam.to_u64(), out_va, 0u64))
+    }
+    let hk = rd_u64(out_va) ?? 0u64
+    free_scratch(mut state, sub_va)
+    free_scratch(mut state, out_va)
+    if st != ERR_SUCCESS { (0u64, hr_from_win32(st)) } else { (hk, S_OK) }
+}
+
+priv fn retail_set_reg_str(
+    mut state: ShlwapiBState,
+    key: u64,
+    sub: Option<str>,
+    value: str,
+    reg_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let sub_va = match sub {
+        .Some(s) => alloc_scratch_w_str(mut state, s)
+        .None => 0u64
+    }
+    let units = str_to_units(value)
+    let data_va = alloc_scratch_w(mut state, units.view_of())
+    let nbytes = (units.len() + 1u64) * 2u64
+    let st = to_u32(ShlwapiBHost.call_reg(.SHSetValueW, key, sub_va, 0u64, reg_type.to_u64(), data_va, nbytes))
+    free_scratch(mut state, sub_va)
+    free_scratch(mut state, data_va)
+    st
+}
+
+priv fn restore_pinv_dp(pinv: u64, empty_ptr: u64, installed: bool) needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if installed && valid_buffer(pinv, SHINVOKEPARAMS_SIZE, true) {
+        if (rd_u64(pinv + 22u64) ?? 0u64) == empty_ptr {
+            let _ = wr_u64(pinv + 22u64, 0u64)
+        }
+    }
+}
+
+priv fn fn_iunknown_cp_invoke_indirect(
+    mut state: ShlwapiBState,
+    punk: u64,
+    riid_cp: u64,
+    pinv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if punk == 0u64 { return E_NOINTERFACE }
+    if !valid_table(punk, 0u64)
+        || !valid_buffer(riid_cp, 16u64, false)
+        || !valid_buffer(pinv, SHINVOKEPARAMS_SIZE, false)
+    {
+        return E_POINTER
+    }
+    let initial_flags = rd_u32(pinv) ?? 0u32
+    let initial_dp = rd_u64(pinv + 22u64) ?? 0u64
+    let needs_write = initial_dp == 0u64
+        || (initial_flags & IPFL_USECALLBACK) == 0u32
+        || (initial_flags & IPFL_USEDEFAULTS) != 0u32
+    if needs_write && !valid_buffer(pinv, SHINVOKEPARAMS_SIZE, true) { return E_POINTER }
+
+    let (chr, container) = com_query(mut state, punk, IID_ICONNECTION_POINT_CONTAINER, false)
+    if chr < 0i32 { return chr }
+    if !valid_table(container, 4u64) {
+        com_call_release(mut state, container)
+        return E_POINTER
+    }
+    let scratch = internal_heap_alloc(mut state, 80u64, true)
+    if scratch == 0u64 {
+        com_call_release(mut state, container)
+        return E_OUTOFMEMORY
+    }
+    let out_va = scratch
+    let empty_dp = scratch + 8u64
+    let cp_iid_va = scratch + 32u64
+    let cd_va = scratch + 48u64
+    let fetched_va = scratch + 64u64
+    let cp_hr = com_call_slot(mut state, container, 4u64, riid_cp, out_va, 0u64)
+    com_call_release(mut state, container)
+    if cp_hr < 0i32 {
+        free_scratch(mut state, scratch)
+        return cp_hr
+    }
+    let raw_cp = rd_u64(out_va) ?? 0u64
+    if raw_cp == 0u64 {
+        free_scratch(mut state, scratch)
+        return E_NOINTERFACE
+    }
+    if !valid_table(raw_cp, 2u64) {
+        free_scratch(mut state, scratch)
+        return E_POINTER
+    }
+    if !valid_table(raw_cp, 7u64) {
+        com_call_release(mut state, raw_cp)
+        free_scratch(mut state, scratch)
+        return E_POINTER
+    }
+    let installed_empty = false
+    if needs_write {
+        if !valid_buffer(pinv, SHINVOKEPARAMS_SIZE, true) {
+            com_call_release(mut state, raw_cp)
+            free_scratch(mut state, scratch)
+            return E_POINTER
+        }
+        if initial_dp == 0u64 {
+            let _ = wr_u64(pinv + 22u64, empty_dp)
+            installed_empty = true
+        }
+        if (initial_flags & IPFL_USECALLBACK) == 0u32 {
+            let _ = wr_u64(pinv + 54u64, 0u64)
+        }
+        if (initial_flags & IPFL_USEDEFAULTS) != 0u32 {
+            let null_iid = get_null_guid_va(mut state)
+            let _ = wr_u64(pinv + 8u64, null_iid)
+            let _ = wr_u32(pinv + 16u64, 0u32)
+            let _ = wr_u16(pinv + 20u64, DISPATCH_METHOD)
+            let _ = wr_u64(pinv + 30u64, 0u64)
+            let _ = wr_u64(pinv + 38u64, 0u64)
+            let _ = wr_u64(pinv + 46u64, 0u64)
+        }
+    }
+    let iid_hr = com_call_slot(mut state, raw_cp, 3u64, cp_iid_va, 0u64, 0u64)
+    let has_pref = iid_hr == S_OK
+    let pref_iid = if has_pref { rd_guid(cp_iid_va) ?? GUID_ZERO } else { GUID_ZERO }
+    let _ = wr_u64(out_va, 0u64)
+    let enum_hr = com_call_slot(mut state, raw_cp, 7u64, out_va, 0u64, 0u64)
+    let raw_enum = rd_u64(out_va) ?? 0u64
+    if enum_hr < 0i32 || raw_enum == 0u64 || !valid_table(raw_enum, 2u64) || !valid_table(raw_enum, 3u64) {
+        if enum_hr >= 0i32 && raw_enum != 0u64 && valid_table(raw_enum, 2u64) {
+            com_call_release(mut state, raw_enum)
+        }
+        restore_pinv_dp(pinv, empty_dp, installed_empty)
+        com_call_release(mut state, raw_cp)
+        free_scratch(mut state, scratch)
+        return if enum_hr < 0i32 { enum_hr } else { E_POINTER }
+    }
+    let out_hr = S_OK
+    while true {
+        let _ = wr_u64(cd_va, 0u64)
+        let _ = wr_u64(cd_va + 8u64, 0u64)
+        let _ = wr_u32(fetched_va, 0u32)
+        if com_call_slot(mut state, raw_enum, 3u64, 1u64, cd_va, fetched_va) != S_OK { break }
+        let sink = rd_u64(cd_va) ?? 0u64
+        if sink == 0u64 || !valid_table(sink, 2u64) { break }
+        let disp: u64 = 0u64
+        if has_pref {
+            let (dhr, dp) = com_query(mut state, sink, pref_iid, false)
+            if dhr >= 0i32 { disp = dp }
+        }
+        if disp == 0u64 {
+            let (dhr, dp) = com_query(mut state, sink, IID_IDISPATCH, false)
+            if dhr >= 0i32 { disp = dp }
+        }
+        com_call_release(mut state, sink)
+        if disp == 0u64 { continue }
+        if !valid_buffer(pinv, SHINVOKEPARAMS_SIZE, false) {
+            com_call_release(mut state, disp)
+            out_hr = E_POINTER
+            break
+        }
+        let cb = rd_u64(pinv + 54u64) ?? 0u64
+        if cb != 0u64 {
+            if !ShlwapiBHost.is_valid_callback(cb) {
+                com_call_release(mut state, disp)
+                out_hr = E_POINTER
+                break
+            }
+            let cb_hr = to_i32(ShlwapiBHost.call_guest(cb, disp, pinv, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+            if cb_hr < 0i32 {
+                com_call_release(mut state, disp)
+                break
+            }
+            if cb_hr != S_OK {
+                com_call_release(mut state, disp)
+                continue
+            }
+        }
+        if !valid_buffer(pinv, SHINVOKEPARAMS_SIZE, false) {
+            com_call_release(mut state, disp)
+            out_hr = E_POINTER
+            break
+        }
+        let c_dispid = (rd_u32(pinv + 4u64) ?? 0u32).to_u64()
+        let c_piid = rd_u64(pinv + 8u64) ?? 0u64
+        let c_lcid = (rd_u32(pinv + 16u64) ?? 0u32).to_u64()
+        let c_wflags = (rd_u16(pinv + 20u64) ?? 0u16).to_u64()
+        let c_pdp = rd_u64(pinv + 22u64) ?? 0u64
+        let c_pvar = rd_u64(pinv + 30u64) ?? 0u64
+        let c_pexcep = rd_u64(pinv + 38u64) ?? 0u64
+        let c_parg = rd_u64(pinv + 46u64) ?? 0u64
+        if valid_table(disp, 6u64) {
+            let _ = com_call_raw(mut state, disp, 6u64, c_dispid, c_piid, c_lcid, c_wflags, c_pdp, c_pvar, c_pexcep, c_parg)
+        }
+        com_call_release(mut state, disp)
+    }
+    com_call_release(mut state, raw_enum)
+    restore_pinv_dp(pinv, empty_dp, installed_empty)
+    com_call_release(mut state, raw_cp)
+    free_scratch(mut state, scratch)
+    out_hr
+}
+
+priv fn fn_iunknown_do_ctx_menu_popup(
+    mut state: ShlwapiBState,
+    punk_site: u64,
+    punk_cm: u64,
+    flags: u32,
+    pt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if punk_site == 0u64 { return E_FAIL }
+    if !valid_table(punk_site, 0u64) { return E_POINTER }
+    let (hr, site) = com_query_service_guid(mut state, punk_site, IID_ICONTEXT_MENU_SITE, IID_ICONTEXT_MENU_SITE, false)
+    if hr < 0i32 { return hr }
+    let r = com_call_slot(mut state, site, 3u64, punk_cm, flags.to_u64(), pt)
+    com_call_release(mut state, site)
+    r
+}
+
+priv fn fn_assoc_make_progid(
+    mut state: ShlwapiBState,
+    flags: u32,
+    app_va: u64,
+    progid_va: u64,
+    out_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if app_va == 0u64 || progid_va == 0u64 { return E_INVALIDARG }
+    if !valid_buffer(progid_va, ASSOCPROGID_SIZE, false) { return E_POINTER }
+    if out_key_va != 0u64 && !valid_buffer(out_key_va, 8u64, true) { return E_POINTER }
+    let cb_size = rd_u32(progid_va) ?? 0u32
+    if cb_size.to_u64() < ASSOCPROGID_SIZE { return E_INVALIDARG }
+    let (app_opt, ahr) = retail_read_wide(app_va, MAX_ASSOC_STR)
+    let .Some(app_str) = app_opt else { return ahr }
+    let pid_ptr = rd_u64(progid_va + 8u64) ?? 0u64
+    if pid_ptr == 0u64 { return E_INVALIDARG }
+    let (pid_opt, phr) = retail_read_wide(pid_ptr, 255u64)
+    let .Some(pid_str) = pid_opt else { return phr }
+    if !retail_valid_subkey(pid_str) { return E_INVALIDARG }
+    let (doc_opt, dhr) = retail_read_wide_opt(rd_u64(progid_va + 16u64) ?? 0u64, MAX_ASSOC_STR)
+    let .Some(friendly_doc) = doc_opt else { return dhr }
+    let (ico_opt, ihr) = retail_read_wide_opt(rd_u64(progid_va + 24u64) ?? 0u64, MAX_ASSOC_STR)
+    let .Some(default_icon) = ico_opt else { return ihr }
+    let verbs_ptr = rd_u64(progid_va + 32u64) ?? 0u64
+    let parsed_verbs: Vec<ParsedAssocVerb> = []
+    let has_shell = false
+    let i_default: u32 = 0u32
+    if verbs_ptr != 0u64 {
+        if !valid_buffer(verbs_ptr, ASSOCSHELL_SIZE, false) { return E_POINTER }
+        let rg_verbs = rd_u64(verbs_ptr) ?? 0u64
+        let c_verbs = rd_u32(verbs_ptr + 8u64) ?? 0u32
+        i_default = rd_u32(verbs_ptr + 12u64) ?? 0u32
+        if c_verbs == 0u32 || rg_verbs == 0u64 { return E_INVALIDARG }
+        let .Some(vbytes) = checked_mul64(c_verbs.to_u64(), ASSOCVERB_SIZE) else { return E_INVALIDARG }
+        if !valid_buffer(rg_verbs, vbytes, false) { return E_POINTER }
+        let non_null: u64 = 0u64
+        for i in 0u64..c_verbs.to_u64() {
+            let entry = rg_verbs + (i * ASSOCVERB_SIZE)
+            let p_verb = rd_u64(entry) ?? 0u64
+            if p_verb == 0u64 {
+                parsed_verbs.push(ParsedAssocVerb { name: .None, friendly_name: .None, application: .None, params: .None })
+                continue
+            }
+            let (vn_opt, vnhr) = retail_read_wide(p_verb, 255u64)
+            let .Some(vname) = vn_opt else { return vnhr }
+            if !retail_valid_subkey(vname) { return E_INVALIDARG }
+            let (fn_opt, fnhr) = retail_read_wide_opt(rd_u64(entry + 8u64) ?? 0u64, MAX_ASSOC_STR)
+            let .Some(fname) = fn_opt else { return fnhr }
+            let (va_opt, vahr) = retail_read_wide_opt(rd_u64(entry + 24u64) ?? 0u64, MAX_ASSOC_STR)
+            let .Some(vapp) = va_opt else { return vahr }
+            let (vp_opt, vphr) = retail_read_wide_opt(rd_u64(entry + 32u64) ?? 0u64, MAX_ASSOC_STR)
+            let .Some(vpar) = vp_opt else { return vphr }
+            non_null += 1u64
+            parsed_verbs.push(ParsedAssocVerb { name: .Some(vname), friendly_name: fname, application: vapp, params: vpar })
+        }
+        if non_null == 0u64 { return E_INVALIDARG }
+        has_shell = true
+    }
+    let exts_ptr = rd_u64(progid_va + 40u64) ?? 0u64
+    let exts: Vec<str> = []
+    if exts_ptr != 0u64 {
+        let (eopt, ehr) = retail_read_multi_wide(exts_ptr)
+        let .Some(elist) = eopt else { return ehr }
+        for e in elist {
+            if !retail_valid_subkey(e) { return E_INVALIDARG }
+        }
+        exts = move elist
+    }
+    if (flags & ASSOCMAKEF_VERIFY) != 0u32 {
+        let aw = alloc_scratch_w_str(mut state, app_str)
+        let ok = if aw == 0u64 { 0i32 } else { to_i32(ShlwapiBHost.call_shell(.PathFileExistsW, aw, 0u64, 0u64, 0u64, 0u64, 0u64)) }
+        free_scratch(mut state, aw)
+        if ok == WIN_FALSE { return E_INVALIDARG }
+    }
+    let (hk_classes, chr) = retail_open_subkey(mut state, HKEY_CURRENT_USER, "Software\\classes", KEY_READ_WRITE, true)
+    if chr < 0i32 { return chr }
+    let (hk_progid, kphr) = retail_open_subkey(mut state, hk_classes, pid_str, KEY_WRITE, true)
+    if kphr < 0i32 {
+        let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_classes, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return kphr
+    }
+    if friendly_doc is .Some(doc) {
+        let _ = retail_set_reg_str(mut state, hk_progid, .None, doc, REG_SZ)
+    }
+    if default_icon is .Some(ico) {
+        let _ = retail_set_reg_str(mut state, hk_progid, .Some("DefaultIcon"), ico, REG_SZ)
+    }
+    let hr = S_OK
+    if has_shell {
+        hr = E_INVALIDARG
+        let idx: u32 = 0u32
+        for v in parsed_verbs {
+            if v.name is .Some(vname) {
+                let sub = "shell\\${vname}"
+                if idx == i_default {
+                    let _ = retail_set_reg_str(mut state, hk_progid, .Some("shell"), vname, REG_SZ)
+                }
+                let (existing, ehr) = retail_open_subkey(mut state, hk_progid, sub, KEY_ALL_ACCESS_DELETE, false)
+                if ehr >= 0i32 {
+                    let _ = ShlwapiBHost.call_reg(.SHDeleteKeyW, existing, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    let _ = ShlwapiBHost.call_reg(.RegCloseKey, existing, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+                let (hk_verb, vhr) = retail_open_subkey(mut state, hk_progid, sub, KEY_WRITE, true)
+                if vhr >= 0i32 {
+                    if v.friendly_name is .Some(fr) {
+                        let _ = retail_set_reg_str(mut state, hk_verb, .None, fr, REG_SZ)
+                    }
+                    let (cmd, rtype) = if v.application is .Some(a) {
+                        retail_format_assoc_cmd(mut state, flags, a, v.params)
+                    } else {
+                        retail_format_assoc_cmd(mut state, flags, app_str, v.params)
+                    }
+                    let st = retail_set_reg_str(mut state, hk_verb, .Some("command"), cmd, rtype)
+                    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_verb, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    hr = hr_from_win32(st)
+                }
+            }
+            idx += 1u32
+        }
+        if hr < 0i32 {
+            let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_progid, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_classes, 0u64, 0u64, 0u64, 0u64, 0u64)
+            return hr
+        }
+    }
+    for ext in exts {
+        let st = retail_set_reg_str(mut state, hk_classes, .Some(ext.clone()), pid_str, REG_SZ)
+        if st != ERR_SUCCESS { break }
+    }
+    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_classes, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if out_key_va != 0u64 {
+        let _ = wr_u64(out_key_va, hk_progid)
+    } else {
+        let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_progid, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    hr
+}
+
+priv fn query_assoc_exe(
+    mut state: ShlwapiBState,
+    pqa: u64,
+    assoc_flags: u32,
+    verb_opt: Option<str>,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let verb_va = match verb_opt {
+        .Some(v) => alloc_scratch_w_str(mut state, v)
+        .None => 0u64
+    }
+    let buf_va = internal_heap_alloc(mut state, 524u64, true)
+    if buf_va == 0u64 {
+        free_scratch(mut state, verb_va)
+        return .None
+    }
+    let cch_va = buf_va + 520u64
+    let _ = wr_u32(cch_va, 260u32)
+    let raw = com_call_raw(mut state, pqa, 4u64, assoc_flags.to_u64(), ASSOCSTR_EXECUTABLE.to_u64(), verb_va, buf_va, cch_va, 0u64, 0u64, 0u64)
+    free_scratch(mut state, verb_va)
+    let .Some(rv) = raw else {
+        free_scratch(mut state, buf_va)
+        return .None
+    }
+    if to_i32(rv) < 0i32 {
+        free_scratch(mut state, buf_va)
+        return .None
+    }
+    let units = checked_wide_units(buf_va, 260u64) ?? []
+    free_scratch(mut state, buf_va)
+    .Some(units_to_str_lossy(units.view_of()))
+}
+
+priv fn copy_verb_if_new(
+    mut state: ShlwapiBState,
+    hk_shell_src: u64,
+    hk_app_dst: u64,
+    verb_name: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let sub_va = alloc_scratch_w_str(mut state, "shell\\${verb_name}")
+    let meta = internal_heap_alloc(mut state, 12u64, true)
+    if sub_va == 0u64 || meta == 0u64 {
+        free_scratch(mut state, sub_va)
+        free_scratch(mut state, meta)
+        return E_OUTOFMEMORY
+    }
+    let st = ShlwapiBHost.reg_create_key_w(hk_app_dst, sub_va, KEY_WRITE, meta, meta + 8u64)
+    let hk_dst = rd_u64(meta) ?? 0u64
+    let disp = rd_u32(meta + 8u64) ?? 0u32
+    free_scratch(mut state, sub_va)
+    free_scratch(mut state, meta)
+    if st != ERR_SUCCESS || hk_dst == 0u64 { return hr_from_win32(st) }
+    let hr = S_OK
+    if disp == REG_CREATED_NEW_KEY {
+        let vw = alloc_scratch_w_str(mut state, verb_name)
+        let cst = to_u32(ShlwapiBHost.call_reg(.SHCopyKeyW, hk_shell_src, vw, hk_dst, 0u64, 0u64, 0u64))
+        free_scratch(mut state, vw)
+        if cst != ERR_SUCCESS { hr = E_UNEXPECTED }
+    }
+    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_dst, 0u64, 0u64, 0u64, 0u64, 0u64)
+    hr
+}
+
+priv fn fn_assoc_make_app_by_key_w(
+    mut state: ShlwapiBState,
+    flags: u32,
+    key: u64,
+    verb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let (vopt, vhr) = retail_read_wide_opt(verb_va, 255u64)
+    let .Some(verb_str) = vopt else { return vhr }
+    if verb_str is .Some(v) {
+        if !retail_valid_subkey(v) { return E_INVALIDARG }
+    }
+    let verify_flag = flags & ASSOCMAKEF_VERIFY
+    let assoc_flags = verify_flag
+    let scratch = internal_heap_alloc(mut state, 48u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_guid(scratch, CLSID_QUERY_ASSOCIATIONS)
+    let _ = wr_guid(scratch + 16u64, IID_IQUERY_ASSOCIATIONS)
+    let pqa_out = scratch + 32u64
+    let probe_va = scratch + 40u64
+    let chr = to_i32(ShlwapiBHost.call_shell(.AssocCreate, scratch, scratch + 16u64, pqa_out, 0u64, 0u64, 0u64))
+    let pqa = rd_u64(pqa_out) ?? 0u64
+    if chr < 0i32 || pqa == 0u64 {
+        free_scratch(mut state, scratch)
+        return E_OUTOFMEMORY
+    }
+    let init_res = com_call_raw(mut state, pqa, 3u64, 0u64, 0u64, key, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let .Some(iraw) = init_res else {
+        com_call_release(mut state, pqa)
+        free_scratch(mut state, scratch)
+        return E_NOTIMPL
+    }
+    if to_i32(iraw) < 0i32 {
+        com_call_release(mut state, pqa)
+        free_scratch(mut state, scratch)
+        return HR_NO_ASSOCIATION
+    }
+    let .Some(exe_path) = query_assoc_exe(mut state, pqa, assoc_flags, verb_str) else {
+        com_call_release(mut state, pqa)
+        free_scratch(mut state, scratch)
+        return HR_NO_ASSOCIATION
+    }
+    let exe_name = path_leaf_str(exe_path)
+    if exe_path == "%1" || !retail_valid_subkey(exe_name) {
+        com_call_release(mut state, pqa)
+        free_scratch(mut state, scratch)
+        return HR_NO_ASSOCIATION
+    }
+    let qflags = assoc_flags | ASSOCF_OPEN_BYEXENAME
+    let exe_w = alloc_scratch_w_str(mut state, exe_name)
+    let verb_w = match verb_str.clone() {
+        .Some(v) => alloc_scratch_w_str(mut state, v)
+        .None => 0u64
+    }
+    let hr = to_i32(ShlwapiBHost.call_shell(.AssocQueryStringW, qflags.to_u64(), ASSOCSTR_COMMAND.to_u64(), exe_w, verb_w, 0u64, probe_va))
+    if hr < 0i32 {
+        let app_sub = if retail_has_ext(exe_name) {
+            "Software\\Classes\\Applications\\${exe_name}"
+        } else {
+            "Software\\Classes\\Applications\\${exe_name}.exe"
+        }
+        let (hk_app, ahr) = retail_open_subkey(mut state, HKEY_LOCAL_MACHINE, app_sub, KEY_WRITE, true)
+        if ahr >= 0i32 {
+            if verb_str is .Some(v) {
+                if query_assoc_exe(mut state, pqa, assoc_flags, .Some(v.clone())) is .Some(res_exe) {
+                    if ascii_eq_icase(path_leaf_str(res_exe), exe_name) {
+                        let (hk_shell, shr) = retail_open_subkey(mut state, key, "shell", KEY_READ, false)
+                        if shr >= 0i32 {
+                            hr = copy_verb_if_new(mut state, hk_shell, hk_app, v)
+                            let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_shell, 0u64, 0u64, 0u64, 0u64, 0u64)
+                        } else {
+                            hr = E_UNEXPECTED
+                        }
+                    }
+                }
+            } else {
+                let (hk_shell, shr) = retail_open_subkey(mut state, key, "shell", KEY_READ, false)
+                if shr < 0i32 {
+                    hr = E_INVALIDARG
+                } else {
+                    hr = E_INVALIDARG
+                    let ebuf = internal_heap_alloc(mut state, 524u64, true)
+                    if ebuf != 0u64 {
+                        let cch_va = ebuf + 520u64
+                        let idx: u32 = 0u32
+                        while true {
+                            let _ = wr_u32(cch_va, 260u32)
+                            let est = to_u32(ShlwapiBHost.call_reg(.RegEnumKeyExW, hk_shell, idx.to_u64(), ebuf, cch_va, 0u64, 0u64))
+                            if est != ERR_SUCCESS { break }
+                            let cch = (rd_u32(cch_va) ?? 0u32).to_u64()
+                            let units = checked_wide_units(ebuf, if cch <= 260u64 { cch } else { 260u64 }) ?? []
+                            let sname = units_to_str_lossy(units.view_of())
+                            if query_assoc_exe(mut state, pqa, assoc_flags, .Some(sname.clone())) is .Some(res_exe) {
+                                if ascii_eq_icase(path_leaf_str(res_exe), exe_name) {
+                                    hr = copy_verb_if_new(mut state, hk_shell, hk_app, sname)
+                                }
+                            }
+                            idx += 1u32
+                        }
+                        let _ = wr_u32(cch_va, 520u32)
+                        let dst_st = to_u32(ShlwapiBHost.call_reg(.SHGetValueW, hk_shell, 0u64, 0u64, 0u64, ebuf, cch_va))
+                        let cb = rd_u32(cch_va) ?? 0u32
+                        if dst_st == ERR_SUCCESS && cb > 0u32 {
+                            let sh_w = alloc_scratch_w_str(mut state, "shell")
+                            let _ = ShlwapiBHost.call_reg(.SHSetValueW, hk_app, sh_w, 0u64, REG_SZ.to_u64(), ebuf, cb.to_u64())
+                            free_scratch(mut state, sh_w)
+                        }
+                        free_scratch(mut state, ebuf)
+                    }
+                    let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_shell, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+            let _ = ShlwapiBHost.call_reg(.RegCloseKey, hk_app, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    if verify_flag != 0u32 && hr >= 0i32 {
+        let _ = wr_u32(probe_va, 0u32)
+        let _ = ShlwapiBHost.call_shell(.AssocQueryStringW, qflags.to_u64(), ASSOCSTR_FRIENDLYAPPNAME.to_u64(), exe_w, 0u64, 0u64, probe_va)
+    }
+    free_scratch(mut state, exe_w)
+    free_scratch(mut state, verb_w)
+    com_call_release(mut state, pqa)
+    free_scratch(mut state, scratch)
+    hr
+}
+
+priv fn fn_assoc_make_app_by_key_a(
+    mut state: ShlwapiBState,
+    flags: u32,
+    key: u64,
+    verb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if verb_va == 0u64 { return fn_assoc_make_app_by_key_w(mut state, flags, key, 0u64) }
+    let bytes: Vec<u8> = []
+    for i in 0u64..=255u64 {
+        let .Some(cell) = checked_add64(verb_va, i) else { return E_POINTER }
+        if !valid_buffer(cell, 1u64, false) { return E_POINTER }
+        let .Some(b) = rd_u8(cell) else { return E_POINTER }
+        if b == 0u8 { break }
+        if i == 255u64 { return E_INVALIDARG }
+        bytes.push(b)
+    }
+    let units = cp1252_or_utf8_to_units(bytes.view_of())
+    let w_va = alloc_scratch_w(mut state, units.view_of())
+    let hr = fn_assoc_make_app_by_key_w(mut state, flags, key, w_va)
+    free_scratch(mut state, w_va)
+    hr
+}
