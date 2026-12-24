@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/asf_index.rs and
+// crates/win32-rt/src/misc/mfplat/byte_stream/index.rs.
+// Interface contracts follow Windows SDK wmcontainer.h (MFCreateASFIndexerByteStream)
+// and Wine 12.0-rc2 dlls/mf/mf.spec.
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateASFIndexerByteStream` and 18-slot `IMFByteStream` suffix window.
+/// The index is a suffix starting at `base_offset` of its content stream;
+/// `Close` closes only the window view without closing the parent stream, and
+/// positional reads/writes save and restore the parent stream cursor.
+namespace win32_mf_core
+
+priv const MAX_SIGNED_POS: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy)
+pub struct IndexStreamObj {
+    pub base_va: u64
+    pub refs: u32
+    pub parent_va: u64
+    pub base_offset: u64
+    pub limit: u64
+    pub pos: u64
+    pub closed: bool
+}
+
+priv fn idx_parent_transfer(
+    mut st: MfCoreState,
+    parent: u64,
+    absolute: u64,
+    is_write: bool,
+    data_va: u64,
+    size: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let saved = match com_get_u64(mut st, parent, 6u32) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let shr = com_call_hr(mut st, parent, 7u32, [absolute])
+    if shr < 0 { return .Err(shr) }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+        let _ = com_call_hr(mut st, parent, 7u32, [saved])
+        return .Err(E_OUTOFMEMORY)
+    }
+    let slot = if is_write { 12u32 } else { 9u32 }
+    let hr = com_call_hr(mut st, parent, slot, [data_va, size.to_u64(), sc])
+    let done = guest_rd_u32(sc) ?? 0u32
+    scratch_free(mut st, sc)
+    let rhr = com_call_hr(mut st, parent, 7u32, [saved])
+    if hr < 0 { return .Err(hr) }
+    if rhr < 0 { return .Err(rhr) }
+    if done > size { return .Err(E_FAIL) }
+    .Ok(done)
+}
+
+priv fn dispatch_index_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(entry) = lookup_com(st, a.rcx, KIND_INDEX_STREAM) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAM { return hr_to_rax(E_NOINTERFACE) }
+        if st.index_streams.remove(entry.id) is .Some(obj_c) { let obj = obj_c;
+            obj.refs += 1u32
+            st.index_streams.insert(entry.id, obj)
+        }
+        let _ = guest_wr_u64(a.r8, entry.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.index_streams.remove(entry.id) is .Some(obj_c) { let obj = obj_c;
+            obj.refs += 1u32
+            let r = obj.refs
+            st.index_streams.insert(entry.id, obj)
+            return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.index_streams.remove(entry.id) else { return 0u64 }
+        if obj.refs > 1u32 {
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.index_streams.insert(entry.id, obj)
+            return r.to_u64()
+        }
+        free_com_header(mut st, obj.base_va, 1u32)
+        com_release(mut st, obj.parent_va)
+        return 0u64
+    }
+    let .Some(obj) = st.index_streams.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+    if slot == 17u32 { // Close (only closes this suffix view)
+        obj.closed = true
+        st.index_streams.insert(entry.id, obj)
+        return hr_to_rax(S_OK)
+    }
+    if obj.closed {
+        st.index_streams.insert(entry.id, obj)
+        return hr_to_rax(MF_E_SHUTDOWN)
+    }
+    let parent = obj.parent_va
+    let base_off = obj.base_offset
+    let limit = obj.limit
+    let cur_pos = obj.pos
+    st.index_streams.insert(entry.id, obj)
+    let hr = match slot {
+        3u32 => { // GetCapabilities
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else {
+                match com_get_u32(mut st, parent, 3u32) {
+                    .Ok(caps) => { let _ = guest_wr_u32(a.rdx, caps); S_OK }
+                    .Err(e) => e
+                }
+            }
+        }
+        4u32 => { // GetLength
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                match com_get_u64(mut st, parent, 4u32) {
+                    .Ok(plen) => {
+                        if plen < base_off { MF_E_UNEXPECTED }
+                        else { let _ = guest_wr_u64(a.rdx, plen - base_off); S_OK }
+                    }
+                    .Err(e) => e
+                }
+            }
+        }
+        5u32 => { // SetLength
+            let new_len = a.rdx
+            if new_len > limit { E_INVALIDARG }
+            else { com_call_hr(mut st, parent, 5u32, [base_off + new_len]) }
+        }
+        6u32 => { // GetCurrentPosition
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else { let _ = guest_wr_u64(a.rdx, cur_pos); S_OK }
+        }
+        7u32 => { // SetCurrentPosition
+            let new_pos = a.rdx
+            if new_pos > limit { E_INVALIDARG }
+            else {
+                if st.index_streams.remove(entry.id) is .Some(o2_c) { let o2 = o2_c;
+                    o2.pos = new_pos
+                    st.index_streams.insert(entry.id, o2)
+                }
+                S_OK
+            }
+        }
+        8u32 => { // IsEndOfStream
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else {
+                match com_get_u64(mut st, parent, 4u32) {
+                    .Ok(plen) => {
+                        if plen < base_off { MF_E_UNEXPECTED }
+                        else {
+                            let eos = cur_pos >= (plen - base_off)
+                            let _ = guest_wr_u32(a.rdx, if eos { 1u32 } else { 0u32 })
+                            S_OK
+                        }
+                    }
+                    .Err(e) => e
+                }
+            }
+        }
+        9u32 => { // Read
+            let pb = a.rdx
+            let cb = a.u32(2u64)
+            let pcb = a.r9
+            if pcb == 0u64 || !writable_guest(st, pcb, 4u64) { E_POINTER }
+            else if cb > 0u32 && (pb == 0u64 || !writable_guest(st, pb, cb.to_u64())) { E_POINTER }
+            else {
+                let _ = guest_wr_u32(pcb, 0u32)
+                if cb == 0u32 || cur_pos >= limit { S_OK }
+                else {
+                    let want = if cb.to_u64() > (limit - cur_pos) { (limit - cur_pos).to_u32() } else { cb }
+                    match idx_parent_transfer(mut st, parent, base_off + cur_pos, false, pb, want) {
+                        .Ok(done) => {
+                            let _ = guest_wr_u32(pcb, done)
+                            if st.index_streams.remove(entry.id) is .Some(o2_c) { let o2 = o2_c;
+                                o2.pos = cur_pos + done.to_u64()
+                                st.index_streams.insert(entry.id, o2)
+                            }
+                            S_OK
+                        }
+                        .Err(e) => e
+                    }
+                }
+            }
+        }
+        12u32 => { // Write
+            let pb = a.rdx
+            let cb = a.u32(2u64)
+            let pcb = a.r9
+            if pcb == 0u64 || !writable_guest(st, pcb, 4u64) { E_POINTER }
+            else if cb > 0u32 && (pb == 0u64 || !readable(pb, cb.to_u64())) { E_POINTER }
+            else {
+                let _ = guest_wr_u32(pcb, 0u32)
+                if cb == 0u32 { S_OK }
+                else if cur_pos >= limit || cb.to_u64() > (limit - cur_pos) { E_INVALIDARG }
+                else {
+                    match idx_parent_transfer(mut st, parent, base_off + cur_pos, true, pb, cb) {
+                        .Ok(done) => {
+                            let _ = guest_wr_u32(pcb, done)
+                            if st.index_streams.remove(entry.id) is .Some(o2_c) { let o2 = o2_c;
+                                o2.pos = cur_pos + done.to_u64()
+                                st.index_streams.insert(entry.id, o2)
+                            }
+                            S_OK
+                        }
+                        .Err(e) => e
+                    }
+                }
+            }
+        }
+        15u32 => { // Seek(SeekOrigin, llSeekOffset, dwSeekFlags, pqwCurrentPosition)
+            let origin = a.u32(1u64)
+            let move_i = a.r8.cast_signed()
+            let out_pos = a.arg(4u64)
+            let base_pos: u64 = if origin == 0u32 { 0u64 } else if origin == 1u32 { cur_pos } else {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let next_ok = if move_i >= 0i64 {
+                match checked_add64(base_pos, move_i.cast_unsigned()) {
+                    .Some(v) => v <= limit
+                    .None => false
+                }
+            } else {
+                let mag = wrapping_sub64(0u64, move_i.cast_unsigned())
+                mag <= base_pos
+            }
+            if !next_ok { E_INVALIDARG }
+            else {
+                let next_pos = if move_i >= 0i64 {
+                    base_pos + move_i.cast_unsigned()
+                } else {
+                    base_pos - wrapping_sub64(0u64, move_i.cast_unsigned())
+                }
+                if st.index_streams.remove(entry.id) is .Some(o2_c) { let o2 = o2_c;
+                    o2.pos = next_pos
+                    st.index_streams.insert(entry.id, o2)
+                }
+                if out_pos != 0u64 {
+                    if !writable_guest(st, out_pos, 8u64) { return hr_to_rax(E_POINTER) }
+                    let _ = guest_wr_u64(out_pos, next_pos)
+                }
+                S_OK
+            }
+        }
+        16u32 => com_call_hr(mut st, parent, 16u32, []) // Flush
+        10u32 | 11u32 | 13u32 | 14u32 => E_NOTIMPL
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+/// `STDAPI MFCreateASFIndexerByteStream(IMFByteStream *pIContentByteStream, QWORD cbIndexStartOffset, IMFByteStream **pIIndexByteStream);`
+pub fn mf_create_asf_indexer_byte_stream(
+    mut st: MfCoreState,
+    content_va: u64,
+    offset: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if content_va == 0u64 { return E_POINTER }
+    match MfCoreHost.create_index_byte_stream(content_va, offset) {
+        .Handled { hr, ptr } => {
+            if hr >= 0 { let _ = guest_wr_u64(out_va, ptr) }
+            return hr
+        }
+        .Unavailable => {}
+    }
+    if offset > MAX_SIGNED_POS { return MF_E_UNEXPECTED }
+    let limit = MAX_SIGNED_POS - offset
+    com_add_ref(mut st, content_va)
+    let caps = match com_get_u32(mut st, content_va, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => { com_release(mut st, content_va); return hr }
+    }
+    if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 {
+        com_release(mut st, content_va)
+        return MF_E_BYTESTREAM_NOT_SEEKABLE
+    }
+    let plen = match com_get_u64(mut st, content_va, 4u32) {
+        .Ok(l) => l
+        .Err(hr) => { com_release(mut st, content_va); return hr }
+    }
+    if plen < offset {
+        com_release(mut st, content_va)
+        return MF_E_UNEXPECTED
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, content_va)
+        return E_OUTOFMEMORY
+    }
+    let .Some(base_va) = alloc_com_header(mut st, KIND_INDEX_STREAM, id, [VT_INDEX_BYTE_STREAM]) else {
+        com_release(mut st, content_va)
+        return E_OUTOFMEMORY
+    }
+    st.index_streams.insert(id, IndexStreamObj {
+        base_va
+        refs: 1u32
+        parent_va: content_va
+        base_offset: offset
+        limit
+        pos: 0u64
+        closed: false
+    })
+    let _ = guest_wr_u64(out_va, base_va)
+    S_OK
+}

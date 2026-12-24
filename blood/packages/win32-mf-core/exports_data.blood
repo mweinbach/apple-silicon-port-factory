@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/mf.rs
+// (EXTRA_EXPORTS and pub use re-exports; Wine 12.0-rc2 dlls/mf/mf.spec).
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact `18` local `.FnPtr` + `11` `.Forward` = `29` `mf.dll` exports owned
+/// by `win32_mf_core` (slot `0x33`), disjoint from `win32_mf` (`5`),
+/// `win32_mf_b` (`12`), `win32_mf_c` (`11`), and `win32_mf_d` (`22`).
+/// `third_party/wine-12/dlls/mf/mf.spec` defines `0` fixed ordinals (`@` only).
+namespace win32_mf_core
+
+/// Exact sorted names of the `18` locally dispatched `mf.dll` exports.
+pub const EXPORT_NAMES: [str; 18] = [
+    "CreateNamedPropertyStore" // 0 (real)
+    "MFCreateAC3MediaSink" // 1 (real)
+    "MFCreateADTSMediaSink" // 2 (real)
+    "MFCreateASFByteStreamPlugin" // 3 (partial)
+    "MFCreateASFIndexerByteStream" // 4 (real)
+    "MFCreateASFStreamSelector" // 5 (real)
+    "MFCreateASFStreamingMediaSink" // 6 (real; pub(super) in mfasfsrcsnk.rs, delegated via host)
+    "MFCreateCredentialCache" // 7 (partial)
+    "MFCreateDeviceSource" // 8 (real)
+    "MFCreateDeviceSourceActivate" // 9 (real)
+    "MFCreateHttpSchemePlugin" // 10 (partial)
+    "MFCreateMP3ByteStreamPlugin" // 11 (real)
+    "MFCreatePresentationDescriptorFromASFProfile" // 12 (real)
+    "MFCreateSecureHttpSchemePlugin" // 13 (partial)
+    "MFCreateSequencerSource" // 14 (real)
+    "MFCreateWMAEncoderActivate" // 15 (real)
+    "MFCreateWMVEncoderActivate" // 16 (real)
+    "MFEnumDeviceSources" // 17 (real)
+]
+
+/// Forwarder specification (`mf.dll!name` -> `target_dll!target_name`).
+@derive(Eq, Show)
+pub struct ForwardSpec {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Exact `11` verbatim `mf.dll` `EXTRA_EXPORTS` forwarders (`4` `mfmp4srcsnk.dll`
+/// + `7` `mfasfsrcsnk.dll`, every target `real` in `db/win32_apis.tsv`).
+pub const FORWARD_EXPORTS: [ForwardSpec; 11] = [
+    ForwardSpec { name: "MFCreate3GPMediaSink", target_dll: "mfmp4srcsnk.dll", target_name: "MFCreate3GPMediaSink" }
+    ForwardSpec { name: "MFCreateASFContentInfo", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFContentInfo" }
+    ForwardSpec { name: "MFCreateASFIndexer", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFIndexer" }
+    ForwardSpec { name: "MFCreateASFMediaSink", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFMediaSink" }
+    ForwardSpec { name: "MFCreateASFMultiplexer", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFMultiplexer" }
+    ForwardSpec { name: "MFCreateASFProfile", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFProfile" }
+    ForwardSpec { name: "MFCreateASFProfileFromPresentationDescriptor", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFProfileFromPresentationDescriptor" }
+    ForwardSpec { name: "MFCreateASFSplitter", target_dll: "mfasfsrcsnk.dll", target_name: "MFCreateASFSplitter" }
+    ForwardSpec { name: "MFCreateFMPEG4MediaSink", target_dll: "mfmp4srcsnk.dll", target_name: "MFCreateFMPEG4MediaSink" }
+    ForwardSpec { name: "MFCreateMP3MediaSink", target_dll: "mfmp4srcsnk.dll", target_name: "MFCreateMP3MediaSink" }
+    ForwardSpec { name: "MFCreateMPEG4MediaSink", target_dll: "mfmp4srcsnk.dll", target_name: "MFCreateMPEG4MediaSink" }
+]
+
+/// Return the exact symbol name for dense local slot `id` (`0..18`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense local slot `id` (`0..18`) for an exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Fixed PE32+ ordinal for `id` (`mf.spec` defines `0` fixed ordinals).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..18`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into dense ID `0..18`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` lies on a primary export or COM vtable token in this band.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() {
+        return true
+    }
+    decode_vtable_va(va).is_some()
+}
+
+/// Return `true` iff `name` already has a direct (0-hop) concrete `.FnPtr`/`.DataPtr`.
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(MF_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(MF_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Return `true` iff `name` already has a direct (0-hop) non-`.WineStub` entry.
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(MF_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(MF_DLL, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Register the `11` `.Forward` aliases on `mf.dll`, preserving existing non-stub entries.
+pub fn register_forwards(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let added: u64 = 0u64
+    for i in 0u64..FORWARD_COUNT {
+        let spec = FORWARD_EXPORTS[i]
+        if !has_direct_non_stub(reg, spec.name) {
+            reg.register_forward(MF_DLL, .Name(spec.name.clone()), spec.target_dll, .Name(spec.target_name.clone()))
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Validate `(base, stride)` and register all `18` `.FnPtr` + `11` `.Forward` exports.
+/// Upgrades `.WineStub` entries and preserves existing direct concrete entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(MF_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let spec = FORWARD_EXPORTS[i]
+        if has_direct_non_stub(reg, spec.name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(MF_DLL, .Name(spec.name.clone()), spec.target_dll, .Name(spec.target_name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `18` `.FnPtr` and `11` `.Forward` exports on `mf.dll` at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Return data exports owned by this package (`mf.dll` has none).
+pub fn data_exports(_state: MfCoreState) -> Vec<MfCoreDataExport> {
+    []
+}

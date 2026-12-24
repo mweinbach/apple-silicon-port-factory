@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf.rs and core submodules (asf207,
+// asf_index, asf_selector, credential_cache, device_source, http269, sequencer,
+// wave_source/elementary, wm_encoder).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/mf/ and include/{mfidl,mfobjects}.idl:
+// Copyright 2014-2015 Austin English, 2017-2022 Nikolay Sivov, 2020 Derek
+// Lesho, 2020 Zebediah Figura, 2024 Paul Gofman, 2024 Remi Bernon, 2026 Reyka
+// Matthies for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`MfCoreState`), dispatch band constants (`0x33`), `Win64Args`,
+/// `PROT_RW` COM vtable page & header slab allocation (with retired-VA
+/// quarantine), and idempotent `.destroy()`.
+namespace win32_mf_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const MF_DLL: str = "mf.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_3300_0000, 0xFFFF_4000_3400_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_3400_0000u64
+/// Number of primary `mf.dll` local `.FnPtr` exports (`0..18`).
+pub const EXPORT_COUNT: u64 = 18u64
+/// Number of `mf.dll` `.Forward` exports (`4` `mfmp4srcsnk.dll` + `7` `mfasfsrcsnk.dll`).
+pub const FORWARD_COUNT: u64 = 11u64
+/// Total `mf.dll` entries registered (`18 + 11 = 29`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports (`mf.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Per-interface VA spacing (`256 * 16 = 0x1000` bytes).
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+/// Total COM vtable interfaces exposed by this package.
+pub const COM_VTABLE_IFACE_COUNT: u32 = 34u32
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+// COM vtable interface indices (`0..34`)
+pub const VT_NAMED_PROP_STORE: u32 = 0u32
+pub const VT_PROP_STORE: u32 = 1u32
+pub const VT_PROP_STORE_CAPS: u32 = 2u32
+pub const VT_CRED_CACHE: u32 = 3u32
+pub const VT_CREDENTIAL: u32 = 4u32
+pub const VT_ASF_SELECTOR: u32 = 5u32
+pub const VT_INDEX_BYTE_STREAM: u32 = 6u32
+pub const VT_ASF_PLUGIN: u32 = 7u32
+pub const VT_CANCEL_COOKIE: u32 = 8u32
+pub const VT_BRIDGE_CALLBACK: u32 = 9u32
+pub const VT_DELIVERY_CALLBACK: u32 = 10u32
+pub const VT_GUARDED_STREAM: u32 = 11u32
+pub const VT_HTTP_SCHEME: u32 = 12u32
+pub const VT_HTTP_WORK_JOB: u32 = 13u32
+pub const VT_RO_MEM_STREAM: u32 = 14u32
+pub const VT_ACTIVATE: u32 = 15u32
+pub const VT_ENCODER_MFT: u32 = 16u32
+pub const VT_SHUTDOWN: u32 = 17u32
+pub const VT_DEVICE_SOURCE: u32 = 18u32
+pub const VT_DEVICE_STREAM: u32 = 19u32
+pub const VT_DEVICE_WORK: u32 = 20u32
+pub const VT_SEQ_PRIMARY: u32 = 21u32
+pub const VT_SEQ_SOURCE: u32 = 22u32
+pub const VT_SEQ_TOPO: u32 = 23u32
+pub const VT_SEQ_PRES: u32 = 24u32
+pub const VT_SEQ_SERVICE: u32 = 25u32
+pub const VT_SEQ_STREAM: u32 = 26u32
+pub const VT_SEQ_LISTENER: u32 = 27u32
+pub const VT_EXPOSED_SD: u32 = 28u32
+pub const VT_MP3_PLUGIN: u32 = 29u32
+pub const VT_MP3_SOURCE: u32 = 30u32
+pub const VT_MP3_STREAM: u32 = 31u32
+pub const VT_MP3_WORK: u32 = 32u32
+pub const VT_OWNED_ASYNC_RESULT: u32 = 33u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 34] = [
+    7u32,  // 0: INamedPropertyStore
+    8u32,  // 1: IPropertyStore
+    4u32,  // 2: IPropertyStoreCapabilities
+    6u32,  // 3: IMFNetCredentialCache
+    8u32,  // 4: IMFNetCredential
+    17u32, // 5: IMFASFStreamSelector
+    18u32, // 6: IMFByteStream (ASF indexer suffix window)
+    7u32,  // 7: IMFByteStreamHandler (ASF plugin)
+    3u32,  // 8: IUnknown (cancel cookie)
+    5u32,  // 9: IMFAsyncCallback (ASF bridge)
+    5u32,  // 10: IMFAsyncCallback (checked delivery)
+    18u32, // 11: IMFByteStream (guarded stream proxy)
+    6u32,  // 12: IMFSchemeHandler (HTTP/HTTPS)
+    5u32,  // 13: IMFAsyncCallback (HTTP work job)
+    14u32, // 14: IStream (read-only memory stream)
+    36u32, // 15: IMFActivate (33 IMFAttributes + 3)
+    26u32, // 16: IMFTransform (configured encoder)
+    5u32,  // 17: IMFShutdown (device source / configured encoder)
+    13u32, // 18: IMFMediaSource (device source)
+    10u32, // 19: IMFMediaStream (device stream)
+    5u32,  // 20: IMFAsyncCallback (device capture work)
+    8u32,  // 21: IMFSequencerSource
+    13u32, // 22: IMFMediaSource (sequencer)
+    4u32,  // 23: IMFMediaSourceTopologyProvider
+    4u32,  // 24: IMFMediaSourcePresentationProvider
+    5u32,  // 25: IMFGetService + IMFGetMultipleServiceProviders
+    10u32, // 26: IMFMediaStream (sequencer stream)
+    5u32,  // 27: IMFAsyncCallback (sequencer listener)
+    35u32, // 28: IMFStreamDescriptor (exposed, 33 IMFAttributes + 2)
+    7u32,  // 29: IMFByteStreamHandler (MP3 plugin)
+    13u32, // 30: IMFMediaSource (MP3 source)
+    10u32, // 31: IMFMediaStream (MP3 stream)
+    5u32,  // 32: IMFAsyncCallback (MP3 work)
+    8u32,  // 33: IMFAsyncResult (owned async result)
+]
+
+// Concrete COM object owner kinds (dense `u32`, zero top-byte tag constants).
+pub const KIND_PROP_STORE: u32 = 1u32
+pub const KIND_CRED_CACHE: u32 = 2u32
+pub const KIND_CREDENTIAL: u32 = 3u32
+pub const KIND_ASF_SELECTOR: u32 = 4u32
+pub const KIND_INDEX_STREAM: u32 = 5u32
+pub const KIND_ASF_PLUGIN: u32 = 6u32
+pub const KIND_CANCEL_COOKIE: u32 = 7u32
+pub const KIND_BRIDGE_CB: u32 = 8u32
+pub const KIND_DELIVERY_CB: u32 = 9u32
+pub const KIND_GUARDED_STREAM: u32 = 10u32
+pub const KIND_HTTP_SCHEME: u32 = 11u32
+pub const KIND_HTTP_WORK: u32 = 12u32
+pub const KIND_RO_STREAM: u32 = 13u32
+pub const KIND_ACTIVATE: u32 = 14u32
+pub const KIND_ENCODER: u32 = 15u32
+pub const KIND_DEVICE_SOURCE: u32 = 16u32
+pub const KIND_DEVICE_WORK: u32 = 17u32
+pub const KIND_SEQUENCER: u32 = 18u32
+pub const KIND_SEQ_STREAM: u32 = 19u32
+pub const KIND_SEQ_LISTENER: u32 = 20u32
+pub const KIND_EXPOSED_SD: u32 = 21u32
+pub const KIND_MP3_PLUGIN: u32 = 22u32
+pub const KIND_MP3_SOURCE: u32 = 23u32
+pub const KIND_MP3_WORK: u32 = 24u32
+pub const KIND_ASYNC_RESULT: u32 = 25u32
+pub const KIND_MP3_STREAM: u32 = 26u32
+
+// ---------------------------------------------------------------------------
+// Public errors, stats, data-export descriptor, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MfCoreError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct MfCoreDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg on `HostCall`),
+/// plus the low 64 IEEE-754 bits of `xmm0..xmm3` for forwarding `IMFAttributes::SetDouble`.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Return the synthetic thunk VA for interface `iface` vtable `slot`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic COM vtable thunk VA into `(iface, slot)`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+/// Map entry connecting any guest-visible view pointer VA to its owning COM object.
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub view: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub num_views: u32
+}
+
+/// Span of a live guest-visible COM object header (`[base, base + size)`).
+@derive(Copy, Eq, Show)
+pub struct ComSpan {
+    pub base: u64
+    pub size: u64
+}
+
+/// Caller-owned runtime state for `win32_mf_core` (slot `0x33`).
+/// Zero process globals, zero new TLS slots; call `.destroy()` on teardown.
+pub struct MfCoreState {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page_va: u64
+    pub vtbl_page_len: u64
+    pub vtbl_addrs: Vec<u64>
+    pub next_id: u32
+    pub next_owner_id: u64
+    pub next_progress_id: u64
+    pub pending_asf_ops: u64
+    pub pending_http_ops: u64
+    pub com_map: Map<u64, ComEntry>
+    pub com_spans: Map<u64, u64>
+    pub retired_headers: Vec<u64>
+    pub prop_stores: Map<u32, PropStoreObj>
+    pub cred_caches: Map<u32, CredCacheObj>
+    pub credentials: Map<u32, CredentialObj>
+    pub asf_selectors: Map<u32, AsfSelectorObj>
+    pub index_streams: Map<u32, IndexStreamObj>
+    pub asf_plugins: Map<u32, AsfPluginObj>
+    pub progresses: Map<u64, AsyncProgressObj>
+    pub cancel_cookies: Map<u32, CancelCookieObj>
+    pub bridge_cbs: Map<u32, BridgeCbObj>
+    pub delivery_cbs: Map<u32, DeliveryCbObj>
+    pub guarded_streams: Map<u32, GuardedStreamObj>
+    pub http_schemes: Map<u32, HttpSchemeObj>
+    pub http_jobs: Map<u32, HttpWorkJobObj>
+    pub ro_streams: Map<u32, RoMemStreamObj>
+    pub activates: Map<u32, ActivateObj>
+    pub encoders: Map<u32, ConfiguredEncoderObj>
+    pub device_sources: Map<u32, DeviceSourceObj>
+    pub device_works: Map<u32, DeviceWorkObj>
+    pub sequencers: Map<u32, SequencerObj>
+    pub seq_streams: Map<u32, SeqStreamObj>
+    pub seq_listeners: Map<u32, SeqListenerObj>
+    pub exposed_sds: Map<u32, ExposedSdObj>
+    pub mp3_plugins: Map<u32, Mp3PluginObj>
+    pub mp3_sources: Map<u32, Mp3SourceObj>
+    pub mp3_streams: Map<u32, Mp3StreamObj>
+    pub mp3_works: Map<u32, Mp3WorkObj>
+    pub async_results: Map<u32, OwnedAsyncResultObj>
+    pub completions: Map<u64, AsyncCompletionObj>
+}
+
+/// Allocate and initialize a fresh `MfCoreState`.
+pub fn MfCoreState.new() -> MfCoreState needs { port_guest_mem.GuestMemSys } fails { MfCoreError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    MfCoreState {
+        destroyed: false
+        heap: move heap
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        next_id: 1u32
+        next_owner_id: 1u64
+        next_progress_id: 1u64
+        pending_asf_ops: 0u64
+        pending_http_ops: 0u64
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        prop_stores: Map.new()
+        cred_caches: Map.new()
+        credentials: Map.new()
+        asf_selectors: Map.new()
+        index_streams: Map.new()
+        asf_plugins: Map.new()
+        progresses: Map.new()
+        cancel_cookies: Map.new()
+        bridge_cbs: Map.new()
+        delivery_cbs: Map.new()
+        guarded_streams: Map.new()
+        http_schemes: Map.new()
+        http_jobs: Map.new()
+        ro_streams: Map.new()
+        activates: Map.new()
+        encoders: Map.new()
+        device_sources: Map.new()
+        device_works: Map.new()
+        sequencers: Map.new()
+        seq_streams: Map.new()
+        seq_listeners: Map.new()
+        exposed_sds: Map.new()
+        mp3_plugins: Map.new()
+        mp3_sources: Map.new()
+        mp3_streams: Map.new()
+        mp3_works: Map.new()
+        async_results: Map.new()
+        completions: Map.new()
+    }
+}
+
+/// Free-standing constructor matching the uniform Wave W2/W3 leaf contract.
+pub fn new() -> MfCoreState needs { port_guest_mem.GuestMemSys } fails { MfCoreError } {
+    MfCoreState.new()?
+}
+
+/// Return `true` iff `.destroy()` has already been called.
+pub fn MfCoreState.is_destroyed(st: MfCoreState) -> bool {
+    st.destroyed
+}
+
+/// Unmap owned `PROT_RW` vtable pages and `GuestHeap`, zeroize credential
+/// secrets, and clear all tables. Safe to call repeatedly.
+pub fn MfCoreState.destroy(mut st: MfCoreState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    zeroize_all_credentials(mut st)
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.prop_stores.clear()
+    st.cred_caches.clear()
+    st.credentials.clear()
+    st.asf_selectors.clear()
+    st.index_streams.clear()
+    st.asf_plugins.clear()
+    st.progresses.clear()
+    st.cancel_cookies.clear()
+    st.bridge_cbs.clear()
+    st.delivery_cbs.clear()
+    st.guarded_streams.clear()
+    st.http_schemes.clear()
+    st.http_jobs.clear()
+    st.ro_streams.clear()
+    st.activates.clear()
+    st.encoders.clear()
+    st.device_sources.clear()
+    st.device_works.clear()
+    st.sequencers.clear()
+    st.seq_streams.clear()
+    st.seq_listeners.clear()
+    st.exposed_sds.clear()
+    st.mp3_plugins.clear()
+    st.mp3_sources.clear()
+    st.mp3_streams.clear()
+    st.mp3_works.clear()
+    st.async_results.clear()
+    st.completions.clear()
+    st.pending_asf_ops = 0u64
+    st.pending_http_ops = 0u64
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Host-aware teardown alias (releases owned local state identically).
+pub fn MfCoreState.destroy_with_host(mut st: MfCoreState) needs { port_guest_mem.GuestMemSys } {
+    st.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable page & object header lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_id(mut st: MfCoreState) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+priv fn alloc_owner_id(mut st: MfCoreState) -> Option<u64> {
+    if st.next_owner_id == std.u64.MAX { return .None }
+    let id = st.next_owner_id
+    st.next_owner_id += 1u64
+    .Some(id)
+}
+
+priv fn alloc_progress_id(mut st: MfCoreState) -> Option<u64> {
+    if st.next_progress_id == std.u64.MAX { return .None }
+    let id = st.next_progress_id
+    st.next_progress_id += 1u64
+    .Some(id)
+}
+
+/// Lazily allocate and populate the single `PROT_RW` vtable page for all 34 interfaces.
+priv fn ensure_vtables(mut st: MfCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+/// Allocate a `PROT_RW` COM object header with `views.len()` vtable pointers at
+/// offsets `0, 8, 16, ...` (minimum 16 bytes for single-view objects).
+priv fn alloc_com_header(
+    mut st: MfCoreState,
+    kind: u32,
+    id: u32,
+    views: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || views.len() == 0u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let n = views.len()
+    let raw_size = n * 8u64
+    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
+    for i in 0u64..n {
+        let iface = views[i].to_u64()
+        let vptr = st.vtbl_addrs[iface]
+        if (try port_guest_mem.wr_u64(base + i * 8u64, vptr)).is_err() {
+            let _ = (try st.heap.free(base)).is_ok()
+            return .None
+        }
+    }
+    for i in 0u64..n {
+        st.com_map.insert(
+            base + i * 8u64,
+            ComEntry { kind, view: i.to_u32(), id, base, size, num_views: n.to_u32() },
+        )
+    }
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+/// Remove a COM object header from the live map and poison/quarantine its VA.
+priv fn free_com_header(mut st: MfCoreState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..num_views.to_u64() {
+        let _ = st.com_map.remove(base + i * 8u64)
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+    }
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        let _ = (try st.heap.free(base)).is_ok()
+    }
+}
+
+/// Look up a live own COM object by any of its view pointers, verifying the kind.
+priv fn lookup_com(st: MfCoreState, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+/// Return `true` iff `obj_va` is a live own COM view or carries one of our vtable pointers.
+priv fn is_own_com_va(st: MfCoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if obj_va == 0u64 { return false }
+    if st.com_map.contains(obj_va) { return true }
+    if st.vtbl_page_va != 0u64 && readable(obj_va, 8u64) {
+        if guest_rd_u64(obj_va) is .Some(vt) {
+            if vt >= st.vtbl_page_va && vt < st.vtbl_page_va + st.vtbl_page_len {
+                return true
+            }
+        }
+    }
+    MfCoreHost.is_external_own_com_object(obj_va)
+}
+
+/// Return `true` iff `[addr, addr + len)` overlaps the vtable page or any live own COM header.
+priv fn overlaps_own_com_header(st: MfCoreState, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if st.vtbl_page_va != 0u64 && spans_overlap(addr, len, st.vtbl_page_va, st.vtbl_page_len) {
+        return true
+    }
+    let keys = st.com_spans.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        if st.com_spans.lookup(base) is .Some(sz) {
+            if spans_overlap(addr, len, base, sz) {
+                return true
+            }
+        }
+    }
+    false
+}

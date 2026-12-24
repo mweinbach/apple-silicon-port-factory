@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/http269.rs.
+// Upstream Wine 12.0-rc2 dlls/mf/{mf.spec,main.c,scheme_handler.c,network.c}
+// and include/{mfidl.idl,mfobjects.idl,nserror.h}:
+// Copyright 2022 Nikolay Sivov, 2026 Reyka Matthies for CodeWeavers, and the
+// Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateHttpSchemePlugin` and `MFCreateSecureHttpSchemePlugin`
+/// (`IMFSchemeHandler`, 6 slots), strict loopback URL parser, HTTP header /
+/// chunked-body parser & `nserror.h` status mapper, read-only 14-slot
+/// `IStream` (`RoMemStream`), and `HttpWorkJob` delegating transport to
+/// `MfCoreHost.http_fetch_loopback` (never using unaudited crypto or TLS packages).
+namespace win32_mf_core
+
+priv const MAX_HEADER_BYTES: u64 = 64u64 * 1024u64
+priv const MAX_LIVE_HTTP_JOBS: u64 = 1024u64
+
+@derive(Eq, Show)
+pub struct ParsedLoopbackUrl {
+    pub secure: bool
+    pub host: str
+    pub authority: str
+    pub connect_ip: str
+    pub port: u16
+    pub request_target: str
+    pub effective_url: str
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct ParsedHttpHeaders {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+}
+
+pub struct RoMemStreamObj {
+    pub base: u64
+    pub refs: u32
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+@derive(Copy)
+pub struct HttpSchemeObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub secure: bool
+}
+
+pub struct HttpWorkJobObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub secure: bool
+    pub progress_id: u64
+    pub url: ParsedLoopbackUrl
+    pub flags: u32
+    pub props_va: u64
+    pub callback_va: u64
+    pub state_va: u64
+    pub holds_permit: bool
+}
+
+/// Map an HTTP status code to its `nserror.h` / Win32 `HRESULT` (Wine 12 `network.c`).
+pub fn map_http_status(status: u16) -> i32 {
+    match status {
+        200u16 | 206u16 => S_OK
+        401u16 | 403u16 | 407u16 => E_ACCESSDENIED
+        404u16 => NS_E_FILE_NOT_FOUND
+        410u16 => NS_E_RESOURCE_GONE
+        500u16 => NS_E_INTERNAL_SERVER_ERROR
+        502u16 => NS_E_ERROR_FROM_PROXY
+        503u16 => NS_E_SERVER_UNAVAILABLE
+        504u16 => NS_E_PROXY_TIMEOUT
+        501u16 => NS_E_BAD_REQUEST
+        _ => {
+            if status >= 400u16 && status <= 499u16 { NS_E_BAD_REQUEST }
+            else if status >= 506u16 && status <= 599u16 { NS_E_BAD_REQUEST }
+            else { NS_E_CONNECTION_FAILURE }
+        }
+    }
+}
+
+/// Validate that `host` is a strict loopback target (`localhost`, `::1`, or `127.0.0.0/8`).
+pub fn loopback_connect_ip(host: str) -> Option<str> {
+    if ascii_eq_ci(host, "localhost") { return .Some("127.0.0.1") }
+    if host == "::1" || host == "0:0:0:0:0:0:0:1" { return .Some("::1") }
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let o0 = parse_u16_decimal(parts[0u64])
+    let o1 = parse_u16_decimal(parts[1u64])
+    let o2 = parse_u16_decimal(parts[2u64])
+    let o3 = parse_u16_decimal(parts[3u64])
+    if o0 is .Some(a) && o1 is .Some(b) && o2 is .Some(c) && o3 is .Some(d) {
+        if a == 127u16 && b <= 255u16 && c <= 255u16 && d <= 255u16 {
+            return .Some(host.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> i64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target { return i.cast_signed() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn rfind_byte(s: str, target: u8) -> i64 {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return i.cast_signed() }
+    }
+    -1i64
+}
+
+/// Parse and strictly validate a loopback-only `http:`/`httpd:` or `https:`/`httpsd:` URL.
+pub fn parse_loopback_http_url(raw: str, expect_secure: bool) -> Result<ParsedLoopbackUrl, i32> {
+    if raw.is_empty() { return .Err(E_INVALIDARG) }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_graphic(b) || b == 92u8 { return .Err(E_INVALIDARG) }
+    }
+    if ascii_lower(raw).contains("%00") { return .Err(E_INVALIDARG) }
+    let sep = (try raw.find("://")).ok()
+    let .Some(sep_i) = sep else {
+        let has_colon = false
+        for i in 0u64..raw.len() {
+            let b = raw.byte(i)
+            if b == 47u8 || b == 92u8 { break }
+            if b == 58u8 { has_colon = true; break }
+        }
+        return .Err(if has_colon { MF_E_UNSUPPORTED_SCHEME } else { E_INVALIDARG })
+    }
+    let scheme_raw = raw[0u64..sep_i]
+    let after_scheme = raw[sep_i + 3u64..raw.len()]
+    let (secure, default_port, canon) = if ascii_eq_ci(scheme_raw, "http") || ascii_eq_ci(scheme_raw, "httpd") {
+        if expect_secure { return .Err(MF_E_UNSUPPORTED_SCHEME) }
+        (false, 80u16, "http")
+    } else if ascii_eq_ci(scheme_raw, "https") || ascii_eq_ci(scheme_raw, "httpsd") {
+        if !expect_secure { return .Err(MF_E_UNSUPPORTED_SCHEME) }
+        (true, 443u16, "https")
+    } else {
+        return .Err(MF_E_UNSUPPORTED_SCHEME)
+    }
+    let hash_i = find_byte_from(after_scheme, 35u8, 0u64)
+    let no_frag = if hash_i >= 0i64 { after_scheme[0u64..hash_i.cast_unsigned()] } else { after_scheme }
+    let split_i = no_frag.len()
+    for i in 0u64..no_frag.len() {
+        let b = no_frag.byte(i)
+        if b == 47u8 || b == 63u8 { split_i = i; break }
+    }
+    let authority_raw = no_frag[0u64..split_i]
+    let tail_raw = no_frag[split_i..no_frag.len()]
+    if authority_raw.is_empty() || find_byte_from(authority_raw, 64u8, 0u64) >= 0i64 {
+        return .Err(E_INVALIDARG)
+    }
+    let host_str: str = ""
+    let port: u16 = default_port
+    let explicit_port = false
+    if authority_raw.byte(0u64) == 91u8 {
+        let close_i = find_byte_from(authority_raw, 93u8, 1u64)
+        if close_i < 0i64 { return .Err(E_INVALIDARG) }
+        let ci = close_i.cast_unsigned()
+        host_str = authority_raw[1u64..ci].clone()
+        let rest = authority_raw[ci + 1u64..authority_raw.len()]
+        if !rest.is_empty() {
+            if rest.byte(0u64) != 58u8 { return .Err(E_INVALIDARG) }
+            let .Some(p) = parse_u16_decimal(rest[1u64..rest.len()]) else { return .Err(E_INVALIDARG) }
+            if p == 0u16 { return .Err(E_INVALIDARG) }
+            port = p
+            explicit_port = true
+        }
+    } else {
+        let rc = rfind_byte(authority_raw, 58u8)
+        if rc >= 0i64 {
+            let rci = rc.cast_unsigned()
+            let h = authority_raw[0u64..rci]
+            if h.is_empty() || find_byte_from(h, 58u8, 0u64) >= 0i64 { return .Err(E_INVALIDARG) }
+            let .Some(p) = parse_u16_decimal(authority_raw[rci + 1u64..authority_raw.len()]) else { return .Err(E_INVALIDARG) }
+            if p == 0u16 { return .Err(E_INVALIDARG) }
+            host_str = h.clone()
+            port = p
+            explicit_port = true
+        } else {
+            host_str = authority_raw.clone()
+        }
+    }
+    if host_str.is_empty() { return .Err(E_INVALIDARG) }
+    let .Some(connect_ip) = loopback_connect_ip(host_str) else { return .Err(MF_E_UNSUPPORTED_SCHEME) }
+    let request_target: str = if tail_raw.is_empty() {
+        "/"
+    } else if tail_raw.byte(0u64) == 63u8 {
+        "/$tail_raw"
+    } else {
+        tail_raw.clone()
+    }
+    let fmt_host = if find_byte_from(host_str, 58u8, 0u64) >= 0i64 { "[$host_str]" } else { host_str.clone() }
+    let authority = if explicit_port || port != default_port { "$fmt_host:$port" } else { fmt_host }
+    let effective_url = "$canon://$authority$request_target"
+    .Ok(ParsedLoopbackUrl { secure, host: host_str, authority, connect_ip, port, request_target, effective_url })
+}
+
+/// Look up an HTTP response header value case-insensitively.
+pub fn http_header_value(headers: [HttpHeader], name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if ascii_eq_ci(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Parse an HTTP/1.0 or HTTP/1.1 response header block, rejecting dual
+/// `Content-Length`/`Transfer-Encoding`, malformed lengths, and non-chunked TE.
+pub fn parse_http_headers(block: [u8]) -> Result<ParsedHttpHeaders, i32> {
+    if block.is_empty() || block.len() > MAX_HEADER_BYTES { return .Err(NS_E_CONNECTION_FAILURE) }
+    let text = bytes_to_utf8_lossy(block, 0u64, block.len())
+    let lines = text.split("\n")
+    if lines.is_empty() { return .Err(NS_E_CONNECTION_FAILURE) }
+    let status_line = lines[0u64].clone()
+    if !status_line.is_empty() && status_line.byte(status_line.len() - 1u64) == 13u8 {
+        status_line = status_line[0u64..status_line.len() - 1u64].clone()
+    }
+    let sp1 = find_byte_from(status_line, 32u8, 0u64)
+    if sp1 <= 0i64 { return .Err(NS_E_CONNECTION_FAILURE) }
+    let ver = status_line[0u64..sp1.cast_unsigned()]
+    if ver != "HTTP/1.0" && ver != "HTTP/1.1" { return .Err(NS_E_CONNECTION_FAILURE) }
+    let rest = status_line[sp1.cast_unsigned() + 1u64..status_line.len()]
+    let sp2 = find_byte_from(rest, 32u8, 0u64)
+    let code_str = if sp2 >= 0i64 { rest[0u64..sp2.cast_unsigned()] } else { rest }
+    if code_str.len() != 3u64 { return .Err(NS_E_CONNECTION_FAILURE) }
+    let .Some(status) = parse_u16_decimal(code_str) else { return .Err(NS_E_CONNECTION_FAILURE) }
+    if status < 100u16 || status > 599u16 { return .Err(NS_E_CONNECTION_FAILURE) }
+    let headers: Vec<HttpHeader> = []
+    let has_framing = false
+    for i in 1u64..lines.len() {
+        let ln = lines[i].clone()
+        if !ln.is_empty() && ln.byte(ln.len() - 1u64) == 13u8 {
+            ln = ln[0u64..ln.len() - 1u64].clone()
+        }
+        if ln.is_empty() { continue }
+        let ci = find_byte_from(ln, 58u8, 0u64)
+        if ci <= 0i64 { return .Err(NS_E_CONNECTION_FAILURE) }
+        let name = ln[0u64..ci.cast_unsigned()]
+        for j in 0u64..name.len() {
+            if !is_ascii_graphic(name.byte(j)) { return .Err(NS_E_CONNECTION_FAILURE) }
+        }
+        let val = ln[ci.cast_unsigned() + 1u64..ln.len()].trim()
+        let is_cl = ascii_eq_ci(name, "Content-Length")
+        let is_te = ascii_eq_ci(name, "Transfer-Encoding")
+        if is_cl || is_te {
+            if has_framing { return .Err(NS_E_CONNECTION_FAILURE) }
+            has_framing = true
+            if is_cl {
+                if parse_u64_decimal(val).is_none() { return .Err(NS_E_CONNECTION_FAILURE) }
+            } else if !ascii_eq_ci(val, "chunked") {
+                return .Err(NS_E_CONNECTION_FAILURE)
+            }
+        }
+        headers.push(HttpHeader { name: name.clone(), value: val })
+    }
+    .Ok(ParsedHttpHeaders { status, headers: move headers })
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32().cast_signed() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32().cast_signed() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32().cast_signed() }
+    else { -1i32 }
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body up to `max_bytes`.
+pub fn parse_chunked_body(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, i32> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    let n = raw.len()
+    loop {
+        if pos >= n { return .Err(NS_E_CONNECTION_FAILURE) }
+        let line_end = pos
+        while line_end < n && raw[line_end] != 10u8 { line_end += 1u64 }
+        if line_end >= n { return .Err(NS_E_CONNECTION_FAILURE) }
+        let trim_end = if line_end > pos && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        let size: u64 = 0u64
+        let digits: u64 = 0u64
+        let p = pos
+        while p < trim_end {
+            let b = raw[p]
+            if b == 59u8 || b == 32u8 || b == 9u8 { break }
+            let d = hex_val(b)
+            if d < 0i32 { return .Err(NS_E_CONNECTION_FAILURE) }
+            let .Some(s1) = checked_mul64(size, 16u64) else { return .Err(E_OUTOFMEMORY) }
+            let .Some(s2) = checked_add64(s1, d.cast_unsigned().to_u64()) else { return .Err(E_OUTOFMEMORY) }
+            size = s2
+            digits += 1u64
+            p += 1u64
+        }
+        if digits == 0u64 { return .Err(NS_E_CONNECTION_FAILURE) }
+        pos = line_end + 1u64
+        if size == 0u64 {
+            // Require terminating blank line (after optional trailer headers).
+            while pos < n {
+                let te = pos
+                while te < n && raw[te] != 10u8 { te += 1u64 }
+                if te >= n { return .Err(NS_E_CONNECTION_FAILURE) }
+                let empty = te == pos || (te == pos + 1u64 && raw[pos] == 13u8)
+                pos = te + 1u64
+                if empty { return .Ok(move out) }
+            }
+            return .Err(NS_E_CONNECTION_FAILURE)
+        }
+        if size > max_bytes || out.len() > max_bytes - size { return .Err(E_OUTOFMEMORY) }
+        if pos + size + 2u64 > n || raw[pos + size] != 13u8 || raw[pos + size + 1u64] != 10u8 {
+            return .Err(NS_E_CONNECTION_FAILURE)
+        }
+        for i in 0u64..size { out.push(raw[pos + i]) }
+        pos += size + 2u64
+    }
+}
+
+/// Resolve a `Location` redirect relative to `base` (RFC 3986 subset matching `net_tls`).
+pub fn resolve_redirect_local(base: ParsedLoopbackUrl, location: str) -> Option<str> {
+    let loc = location.trim()
+    if loc.is_empty() { return .None }
+    let scheme = if base.secure { "https" } else { "http" }
+    if (try loc.find("://")).is_ok() { return .Some(loc) }
+    if loc.len() >= 2u64 && loc.byte(0u64) == 47u8 && loc.byte(1u64) == 47u8 {
+        return .Some("$scheme:$loc")
+    }
+    if loc.byte(0u64) == 47u8 {
+        return .Some("$scheme://${base.authority}$loc")
+    }
+    let qi = find_byte_from(base.request_target, 63u8, 0u64)
+    let path_only = if qi >= 0i64 { base.request_target[0u64..qi.cast_unsigned()] } else { base.request_target }
+    let slash = rfind_byte(path_only, 47u8)
+    let dir = if slash >= 0i64 { path_only[0u64..slash.cast_unsigned() + 1u64] } else { "/" }
+    .Some("$scheme://${base.authority}$dir$loc")
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only In-Memory `IStream` (14 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_ro_stream(mut st: MfCoreState, move data: Vec<u8>, pos: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.ro_streams.len() >= MAX_LIVE_STREAMS { return .None }
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_RO_STREAM, id, [VT_RO_MEM_STREAM]) else { return .None }
+    st.ro_streams.insert(id, RoMemStreamObj { base, refs: 1u32, data: move data, pos })
+    .Some(base)
+}
+
+priv fn dispatch_ro_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_RO_STREAM) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_ISEQUENTIALSTREAM && iid != IID_ISTREAM { return hr_to_rax(E_NOINTERFACE) }
+        if st.ro_streams.remove(e.id) is .Some(s) { s.refs += 1u32; st.ro_streams.insert(e.id, move s) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.ro_streams.remove(e.id) is .Some(s) {
+            s.refs += 1u32; let r = s.refs; st.ro_streams.insert(e.id, move s); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(s) = st.ro_streams.remove(e.id) else { return 0u64 }
+        if s.refs > 1u32 { s.refs -= 1u32; let r = s.refs; st.ro_streams.insert(e.id, move s); return r.to_u64() }
+        free_com_header(mut st, s.base, 1u32)
+        return 0u64
+    }
+    let hr = match slot {
+        3u32 => { // Read
+            let pv = a.rdx; let cb = a.u32(2u64).to_u64(); let pcb = a.r9
+            if pcb != 0u64 && !write_checked_u32(st, pcb, 0u32) { STG_E_INVALIDPOINTER }
+            else if cb > 0u64 && !writable_guest(st, pv, cb) { STG_E_INVALIDPOINTER }
+            else {
+                let .Some(s) = st.ro_streams.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                let len = s.data.len()
+                let rem = if s.pos >= len { 0u64 } else { len - s.pos }
+                let avail = if cb < rem { cb } else { rem }
+                if avail > 0u64 {
+                    let _ = guest_write_slice(pv, s.data.view_of()[s.pos..s.pos + avail])
+                    s.pos += avail
+                }
+                st.ro_streams.insert(e.id, move s)
+                if pcb != 0u64 && !write_checked_u32(st, pcb, avail.to_u32()) { STG_E_INVALIDPOINTER }
+                else if avail == cb { S_OK } else { S_FALSE }
+            }
+        }
+        4u32 => { // Write
+            if a.r9 != 0u64 && !write_checked_u32(st, a.r9, 0u32) { STG_E_INVALIDPOINTER }
+            else { STG_E_ACCESSDENIED }
+        }
+        5u32 => { // Seek
+            let mv = a.rdx.cast_signed(); let origin = a.u32(2u64); let out_p = a.r9
+            if out_p != 0u64 && !writable_guest(st, out_p, 8u64) { STG_E_INVALIDPOINTER }
+            else {
+                let .Some(s) = st.ro_streams.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                let base_p: u64 = match origin {
+                    STREAM_SEEK_SET => 0u64
+                    STREAM_SEEK_CUR => s.pos
+                    STREAM_SEEK_END => s.data.len()
+                    _ => { st.ro_streams.insert(e.id, move s); return hr_to_rax(STG_E_INVALIDFUNCTION) }
+                }
+                let ok = if mv >= 0i64 {
+                    match checked_add64(base_p, mv.cast_unsigned()) {
+                        .Some(v) => v <= 0x7FFF_FFFF_FFFF_FFFFu64
+                        .None => false
+                    }
+                } else {
+                    wrapping_sub64(0u64, mv.cast_unsigned()) <= base_p
+                }
+                if !ok { st.ro_streams.insert(e.id, move s); STG_E_INVALIDFUNCTION }
+                else {
+                    let next_p = if mv >= 0i64 { base_p + mv.cast_unsigned() } else { base_p - wrapping_sub64(0u64, mv.cast_unsigned()) }
+                    s.pos = next_p
+                    st.ro_streams.insert(e.id, move s)
+                    if out_p != 0u64 && !write_checked_u64(st, out_p, next_p) { STG_E_INVALIDPOINTER } else { S_OK }
+                }
+            }
+        }
+        6u32 => STG_E_ACCESSDENIED
+        7u32 => {
+            if a.r9 != 0u64 && !write_checked_u64(st, a.r9, 0u64) { STG_E_INVALIDPOINTER }
+            else if a.arg(4u64) != 0u64 && !write_checked_u64(st, a.arg(4u64), 0u64) { STG_E_INVALIDPOINTER }
+            else { E_NOTIMPL }
+        }
+        8u32 => S_OK
+        9u32 => E_NOTIMPL
+        10u32 | 11u32 => STG_E_INVALIDFUNCTION
+        12u32 => { // Stat (80-byte Win64 STATSTG)
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, STATSTG_SIZE) { STG_E_INVALIDPOINTER }
+            else if st.ro_streams.get_view(e.id) is .Some(s) {
+                let sz = s.data.len()
+                let _ = (try port_guest_mem.zero(a.rdx, STATSTG_SIZE)).is_ok()
+                let _ = guest_wr_u32(a.rdx + 8u64, STGTY_STREAM)
+                let _ = guest_wr_u64(a.rdx + 16u64, sz)
+                let _ = guest_wr_u32(a.rdx + 48u64, STGM_READ)
+                S_OK
+            } else { E_INVALIDARG }
+        }
+        13u32 => { // Clone
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { STG_E_INVALIDPOINTER }
+            else {
+                write_null_out(a.rdx)
+                let (copy_data, cur_pos) = if st.ro_streams.get_view(e.id) is .Some(s) {
+                    let v: Vec<u8> = Vec.with_capacity<u8>(s.data.len())
+                    for i in 0u64..s.data.len() { v.push(s.data[i]) }
+                    (move v, s.pos)
+                } else { return hr_to_rax(E_INVALIDARG) }
+                let .Some(cloned) = create_ro_stream(mut st, move copy_data, cur_pos) else { return hr_to_rax(E_OUTOFMEMORY) }
+                if !write_checked_u64(st, a.rdx, cloned) {
+                    com_release(mut st, cloned)
+                    STG_E_INVALIDPOINTER
+                } else { S_OK }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// SSL cert manager extraction & HTTP work execution
+// ---------------------------------------------------------------------------
+
+priv fn extract_ssl_cert_manager(mut st: MfCoreState, props_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if props_va == 0u64 { return 0u64 }
+    let ps = match com_qi(mut st, props_va, IID_IPROPERTYSTORE) {
+        .Ok(p) => p
+        .Err(_) => return 0u64
+    }
+    if validated_com_method(ps, 5u32).is_err() {
+        com_release(mut st, ps)
+        return 0u64
+    }
+    let .Some(sc) = scratch_alloc(mut st, PROPERTYKEY_SIZE + PROPVARIANT_SIZE) else {
+        com_release(mut st, ps)
+        return 0u64
+    }
+    let _ = write_guid(sc, MFNETSOURCE_SSLCERTIFICATE_MANAGER)
+    let _ = guest_wr_u32(sc + 16u64, 0u32)
+    let pv_va = sc + PROPERTYKEY_SIZE
+    let hr = com_call_hr(mut st, ps, 5u32, [sc, pv_va])
+    let mgr: u64 = 0u64
+    if hr >= 0 {
+        let vt = guest_rd_u16(pv_va) ?? VT_EMPTY
+        if vt == VT_UNKNOWN {
+            let punk = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            if punk != 0u64 {
+                if com_qi(mut st, punk, IID_IMFSSLCERTIFICATEMANAGER) is .Ok(m) {
+                    if validated_com_method(m, 6u32).is_ok() && validated_com_method(m, 7u32).is_ok() {
+                        mgr = m
+                    } else {
+                        com_release(mut st, m)
+                    }
+                }
+            }
+        }
+    }
+    let _ = pv_clear(mut st, pv_va)
+    scratch_free(mut st, sc)
+    com_release(mut st, ps)
+    mgr
+}
+
+priv fn open_http_target(
+    mut st: MfCoreState,
+    initial: ParsedLoopbackUrl,
+    secure: bool,
+    flags: u32,
+    props_va: u64,
+    progress_id: u64,
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let ssl_mgr = if secure { extract_ssl_cert_manager(mut st, props_va) } else { 0u64 }
+    let current = ParsedLoopbackUrl {
+        secure: initial.secure, host: initial.host.clone(), authority: initial.authority.clone(),
+        connect_ip: initial.connect_ip.clone(), port: initial.port,
+        request_target: initial.request_target.clone(), effective_url: initial.effective_url.clone(),
+    }
+    let fetched_url: str = ""
+    let fetched_ct: str = ""
+    let fetched_lm: str = ""
+    let fetched_body: Vec<u8> = []
+    let got_ok = false
+    let err_hr = NS_E_CONNECTION_FAILURE
+    for hop in 0u64..=MAX_REDIRECTS {
+        if st.progresses.get_view(progress_id) is .Some(p) {
+            if p.phase == PHASE_CANCELLED { err_hr = MF_E_OPERATION_CANCELLED; break }
+        }
+        if MfCoreHost.is_offline() { err_hr = NS_E_CONNECTION_FAILURE; break }
+        let req = HostHttpRequest {
+            secure: current.secure
+            host: current.host.clone()
+            connect_ip: current.connect_ip.clone()
+            port: current.port
+            authority: current.authority.clone()
+            request_target: current.request_target.clone()
+            effective_url: current.effective_url.clone()
+            user_agent: MF_HTTP_USER_AGENT
+            ssl_cert_manager_va: ssl_mgr
+            cancel_id: progress_id
+            max_body_bytes: MAX_BODY_BYTES
+        }
+        match MfCoreHost.http_fetch_loopback(req) {
+            .Unavailable => { err_hr = E_NOTIMPL; break }
+            .Err(hr) => { err_hr = hr; break }
+            .Ok(resp) => {
+                if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16
+                    || resp.status == 307u16 || resp.status == 308u16 {
+                    if resp.location.is_empty() || hop >= MAX_REDIRECTS { err_hr = NS_E_CONNECTION_FAILURE; break }
+                    let scheme = if current.secure { "https" } else { "http" }
+                    let resolved = MfCoreHost.resolve_redirect_url(scheme, current.host, current.port, current.request_target, resp.location)
+                        ?? (resolve_redirect_local(current, resp.location) ?? "")
+                    match parse_loopback_http_url(resolved, secure) {
+                        .Ok(next_u) => { current = move next_u; continue }
+                        .Err(_) => { err_hr = NS_E_CONNECTION_FAILURE; break }
+                    }
+                }
+                let shr = map_http_status(resp.status)
+                if shr < 0 { err_hr = shr; break }
+                if resp.body.len() > MAX_BODY_BYTES { err_hr = E_OUTOFMEMORY; break }
+                fetched_url = if resp.effective_url.is_empty() { current.effective_url.clone() } else { resp.effective_url }
+                fetched_ct = if resp.content_type.is_empty() { "application/octet-stream" } else { resp.content_type }
+                fetched_lm = resp.last_modified
+                fetched_body = move resp.body
+                got_ok = true
+                break
+            }
+        }
+    }
+    if ssl_mgr != 0u64 { com_release(mut st, ssl_mgr) }
+    if !got_ok { return .Err(err_hr) }
+    let .Some(ro_va) = create_ro_stream(mut st, move fetched_body, 0u64) else { return .Err(E_OUTOFMEMORY) }
+    let bs_res = unwrap_host_ptr(MfCoreHost.mf_create_byte_stream_on_stream(ro_va))
+    let bs_va = match bs_res {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, ro_va); return .Err(hr) }
+    }
+    if com_qi(mut st, bs_va, IID_IMFATTRIBUTES) is .Ok(attrs_va) {
+        let _ = com_attr_delete_item(mut st, attrs_va, MF_BYTESTREAM_ORIGIN_NAME)
+        let _ = com_attr_set_string(mut st, attrs_va, MF_BYTESTREAM_EFFECTIVE_URL, fetched_url)
+        let _ = com_attr_set_string(mut st, attrs_va, MF_BYTESTREAM_CONTENT_TYPE, fetched_ct)
+        if !fetched_lm.is_empty() {
+            if MfCoreHost.parse_http_date_filetime(fetched_lm) is .Some(ft) {
+                let ft_bytes: [u8; 8] = [
+                    (ft & 0xFFu64).to_u8(), ((ft >> 8u64) & 0xFFu64).to_u8(),
+                    ((ft >> 16u64) & 0xFFu64).to_u8(), ((ft >> 24u64) & 0xFFu64).to_u8(),
+                    ((ft >> 32u64) & 0xFFu64).to_u8(), ((ft >> 40u64) & 0xFFu64).to_u8(),
+                    ((ft >> 48u64) & 0xFFu64).to_u8(), ((ft >> 56u64) & 0xFFu64).to_u8(),
+                ]
+                let _ = com_attr_set_blob(mut st, attrs_va, MF_BYTESTREAM_LAST_MODIFIED_TIME, ft_bytes)
+            }
+        }
+        com_release(mut st, attrs_va)
+    }
+    if (flags & MF_RESOLUTION_MEDIASOURCE) != 0u32 {
+        let resolver = match unwrap_host_ptr(MfCoreHost.mf_create_source_resolver()) {
+            .Ok(r) => r
+            .Err(hr) => { com_release(mut st, bs_va); return .Err(hr) }
+        }
+        if props_va != 0u64 {
+            if validate_unknown_slots(props_va) is .Err(hr) {
+                com_release(mut st, resolver); com_release(mut st, bs_va); return .Err(hr)
+            }
+        }
+        let .Some(url_w) = scratch_wide_z(mut st, fetched_url) else {
+            com_release(mut st, resolver); com_release(mut st, bs_va); return .Err(E_OUTOFMEMORY)
+        }
+        let .Some(sc) = scratch_alloc(mut st, 16u64) else {
+            scratch_free(mut st, url_w); com_release(mut st, resolver); com_release(mut st, bs_va); return .Err(E_OUTOFMEMORY)
+        }
+        let _ = guest_wr_u32(sc, MF_OBJECT_INVALID)
+        let rhr = com_call_hr(mut st, resolver, 4u32, [bs_va, url_w, flags.to_u64(), props_va, sc, sc + 8u64])
+        let ot = guest_rd_u32(sc) ?? MF_OBJECT_INVALID
+        let ov = guest_rd_u64(sc + 8u64) ?? 0u64
+        scratch_free(mut st, sc)
+        scratch_free(mut st, url_w)
+        com_release(mut st, resolver)
+        com_release(mut st, bs_va)
+        if rhr < 0 { return .Err(rhr) }
+        if ov == 0u64 { return .Err(E_UNEXPECTED) }
+        return .Ok((if ot == MF_OBJECT_INVALID { MF_OBJECT_MEDIASOURCE } else { ot }, ov))
+    }
+    .Ok((MF_OBJECT_BYTESTREAM, bs_va))
+}
+
+priv fn dispatch_http_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_HTTP_WORK) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.http_jobs.remove(e.id) is .Some(j) { j.refs += 1u32; st.http_jobs.insert(e.id, move j) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.http_jobs.remove(e.id) is .Some(j) {
+                j.refs += 1u32; let r = j.refs; st.http_jobs.insert(e.id, move j); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(j) = st.http_jobs.remove(e.id) else { return 0u64 }
+            if j.refs > 1u32 { j.refs -= 1u32; let r = j.refs; st.http_jobs.insert(e.id, move j); return r.to_u64() }
+            free_com_header(mut st, j.base, 1u32)
+            if j.holds_permit && st.pending_http_ops > 0u64 { st.pending_http_ops -= 1u64 }
+            if j.props_va != 0u64 { com_release(mut st, j.props_va) }
+            com_release(mut st, j.callback_va)
+            if j.state_va != 0u64 { com_release(mut st, j.state_va) }
+            0u64
+        }
+        3u32 => hr_to_rax(E_NOTIMPL)
+        4u32 => { // Invoke
+            let .Some(j) = st.http_jobs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let owner_id = j.owner_id; let secure = j.secure; let prog_id = j.progress_id
+            let url = ParsedLoopbackUrl {
+                secure: j.url.secure, host: j.url.host.clone(), authority: j.url.authority.clone(),
+                connect_ip: j.url.connect_ip.clone(), port: j.url.port,
+                request_target: j.url.request_target.clone(), effective_url: j.url.effective_url.clone(),
+            }
+            let flags = j.flags; let props = j.props_va; let cb = j.callback_va; let sv = j.state_va
+            st.http_jobs.insert(e.id, move j)
+
+            let cancelled = if st.progresses.get_view(prog_id) is .Some(p) { p.phase == PHASE_CANCELLED } else { false }
+            let ok = false
+            let out_kind = MF_OBJECT_INVALID
+            let out_obj: u64 = 0u64
+            let out_hr = MF_E_OPERATION_CANCELLED
+            if !cancelled {
+                match open_http_target(mut st, url, secure, flags, props, prog_id) {
+                    .Ok((k, ov)) => { ok = true; out_kind = k; out_obj = ov; out_hr = S_OK }
+                    .Err(hr) => { out_hr = hr }
+                }
+            }
+            let prev = PHASE_REQUESTED
+            if st.progresses.remove(prog_id) is .Some(p_c) { let p = p_c;
+                prev = p.phase
+                p.phase = PHASE_COMPLETED
+                st.progresses.insert(prog_id, p)
+            }
+            if prev == PHASE_COMPLETED {
+                if out_obj != 0u64 { com_release(mut st, out_obj) }
+                return hr_to_rax(E_UNEXPECTED)
+            }
+            if prev == PHASE_CANCELLED {
+                if out_obj != 0u64 { com_release(mut st, out_obj); out_obj = 0u64 }
+                ok = false
+                out_hr = MF_E_OPERATION_CANCELLED
+            }
+            if validate_async_callback(st, cb, E_POINTER).is_err()
+                || (sv != 0u64 && validate_unknown_slots(sv).is_err()) {
+                if out_obj != 0u64 { com_release(mut st, out_obj) }
+                return hr_to_rax(E_POINTER)
+            }
+            let res_opt = create_owned_async_result(mut st, out_obj, cb, sv, out_hr, owner_id, ok, out_kind, false, true)
+            if out_obj != 0u64 { com_release(mut st, out_obj) }
+            let .Some(res_va) = res_opt else { return hr_to_rax(E_OUTOFMEMORY) }
+            let ihr = unwrap_host_hr(MfCoreHost.mf_invoke_callback(res_va))
+            if ihr < 0 { com_release(mut st, res_va) }
+            hr_to_rax(ihr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IMFSchemeHandler` (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_http_scheme_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 3u32 {
+        let pp_cookie = a.arg(4u64)
+        if pp_cookie != 0u64 && !write_checked_u64(st, pp_cookie, 0u64) { return hr_to_rax(E_POINTER) }
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_HTTP_SCHEME) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFSCHEMEHANDLER { return hr_to_rax(E_NOINTERFACE) }
+            if st.http_schemes.remove(e.id) is .Some(h_c) { let h = h_c; h.refs += 1u32; st.http_schemes.insert(e.id, h) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.http_schemes.remove(e.id) is .Some(h_c) { let h = h_c;
+                h.refs += 1u32; let r = h.refs; st.http_schemes.insert(e.id, h); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(h) = st.http_schemes.remove(e.id) else { return 0u64 }
+            if h.refs > 1u32 { h.refs -= 1u32; let r = h.refs; st.http_schemes.insert(e.id, h); return r.to_u64() }
+            free_com_header(mut st, h.base, 1u32)
+            0u64
+        }
+        3u32 => { // BeginCreateObject(url, flags, props, ppCancelCookie, callback, punkState)
+            let p_url = a.rdx; let flags = a.u32(2u64); let p_props = a.r9
+            let pp_cookie = a.arg(4u64); let p_cb = a.arg(5u64); let p_state = a.arg(6u64)
+            if p_url == 0u64 || p_cb == 0u64 { return hr_to_rax(E_POINTER) }
+            let both_t = MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM
+            let both_o = MF_RESOLUTION_IGNORE_EXTENSION | MF_RESOLUTION_KEEP_ALIVE
+            if (flags & both_t) == both_t || (flags & both_o) == both_o {
+                return hr_to_rax(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS)
+            }
+            if (flags & MF_RESOLUTION_WRITE) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            if validate_async_callback(st, p_cb, E_POINTER) is .Err(hr) { return hr_to_rax(hr) }
+            if p_state != 0u64 { if validate_unknown_slots(p_state) is .Err(hr) { return hr_to_rax(hr) } }
+            if p_props != 0u64 { if validate_unknown_slots(p_props) is .Err(hr) { return hr_to_rax(hr) } }
+            let (owner_id, secure) = if st.http_schemes.get_view(e.id) is .Some(h) { (h.owner_id, h.secure) } else { return hr_to_rax(E_INVALIDARG) }
+            let ustr = match read_guest_wide_checked(p_url, MAX_URL_CHARS) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let parsed = match parse_loopback_http_url(ustr, secure) {
+                .Ok(u) => move u
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if st.pending_http_ops >= MAX_PENDING_ASYNC_OPS || st.http_jobs.len() >= MAX_LIVE_HTTP_JOBS {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let cb_ref = match retain_guest_callback(mut st, p_cb, E_POINTER) {
+                .Ok(c) => c
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let state_ref: u64 = 0u64
+            if p_state != 0u64 {
+                match retain_guest_unknown(mut st, p_state) {
+                    .Ok(s) => state_ref = s
+                    .Err(hr) => { com_release(mut st, cb_ref); return hr_to_rax(hr) }
+                }
+                if validate_async_callback(st, cb_ref, E_POINTER).is_err() {
+                    com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_POINTER)
+                }
+            }
+            let props_ref: u64 = 0u64
+            if p_props != 0u64 {
+                match retain_guest_unknown(mut st, p_props) {
+                    .Ok(p) => props_ref = p
+                    .Err(hr) => { com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(hr) }
+                }
+                if validate_async_callback(st, cb_ref, E_POINTER).is_err() {
+                    com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_POINTER)
+                }
+            }
+            if pp_cookie != 0u64 && !writable_guest(st, pp_cookie, 8u64) {
+                com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_POINTER)
+            }
+            let .Some(prog_id) = alloc_progress_id(mut st) else {
+                com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            st.progresses.insert(prog_id, AsyncProgressObj { phase: PHASE_REQUESTED, inner_cookie_va: 0u64, kind_code: 1u8 })
+            let cookie_va: u64 = 0u64
+            if pp_cookie != 0u64 {
+                let .Some(cv) = alloc_cancel_cookie(mut st, owner_id, prog_id, 1u8) else {
+                    let _ = st.progresses.remove(prog_id)
+                    com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_OUTOFMEMORY)
+                }
+                cookie_va = cv
+            }
+            let .Some(jid) = alloc_obj_id(mut st) else {
+                release_cancel_cookie_va(mut st, cookie_va)
+                com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let .Some(jva) = alloc_com_header(mut st, KIND_HTTP_WORK, jid, [VT_HTTP_WORK_JOB]) else {
+                release_cancel_cookie_va(mut st, cookie_va)
+                com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            st.pending_http_ops += 1u64
+            st.http_jobs.insert(jid, HttpWorkJobObj {
+                base: jva, refs: 1u32, owner_id, secure, progress_id: prog_id, url: move parsed,
+                flags, props_va: props_ref, callback_va: cb_ref, state_va: state_ref, holds_permit: true,
+            })
+            let hr = unwrap_host_hr(MfCoreHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, jva, 0u64))
+            if hr < 0 {
+                com_release(mut st, jva)
+                release_cancel_cookie_va(mut st, cookie_va)
+                return hr_to_rax(hr)
+            }
+            if cookie_va != 0u64 && !write_checked_u64(st, pp_cookie, cookie_va) {
+                if st.progresses.remove(prog_id) is .Some(p_c) { let p = p_c; p.phase = PHASE_CANCELLED; st.progresses.insert(prog_id, p) }
+                release_cancel_cookie_va(mut st, cookie_va)
+                return hr_to_rax(E_POINTER)
+            }
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // EndCreateObject
+            let p_res = a.rdx; let p_type = a.r8; let pp_obj = a.r9
+            if p_type == 0u64 || pp_obj == 0u64 || !writable_guest(st, p_type, 4u64) || !writable_guest(st, pp_obj, 8u64) {
+                return hr_to_rax(E_POINTER)
+            }
+            if spans_overlap(p_type, 4u64, pp_obj, 8u64) { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(p_type, MF_OBJECT_INVALID)
+            write_null_out(pp_obj)
+            let owner_id = if st.http_schemes.get_view(e.id) is .Some(h) { h.owner_id } else { return hr_to_rax(E_INVALIDARG) }
+            match claim_owned_async_result(mut st, p_res, owner_id, MF_E_UNEXPECTED) {
+                .Ok((k, ov)) => {
+                    let _ = guest_wr_u32(p_type, k)
+                    let _ = guest_wr_u64(pp_obj, ov)
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        5u32 => { // CancelObjectCreation
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rdx, KIND_CANCEL_COOKIE) else { return hr_to_rax(MF_E_UNEXPECTED) }
+            let owner_id = if st.http_schemes.get_view(e.id) is .Some(h) { h.owner_id } else { return hr_to_rax(E_INVALIDARG) }
+            let (co, pid, ck) = if st.cancel_cookies.get_view(ce.id) is .Some(c) { (c.owner_id, c.progress_id, c.expected_kind) } else { return hr_to_rax(MF_E_UNEXPECTED) }
+            if ck != 1u8 || co != owner_id { return hr_to_rax(MF_E_UNEXPECTED) }
+            let .Some(p) = st.progresses.remove(pid) else { return hr_to_rax(MF_E_UNEXPECTED) }
+            let hr = if p.phase == PHASE_REQUESTED { p.phase = PHASE_CANCELLED; S_OK } else { MF_E_UNEXPECTED }
+            st.progresses.insert(pid, p)
+            hr_to_rax(hr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn create_http_scheme(mut st: MfCoreState, secure: bool, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    let .Some(iid) = read_guest_guid(riid_va) else {
+        write_null_out(ppv_va)
+        return E_POINTER
+    }
+    write_null_out(ppv_va)
+    if iid != IID_IUNKNOWN && iid != IID_IMFSCHEMEHANDLER { return E_NOINTERFACE }
+    if st.http_schemes.len() >= MAX_LIVE_PLUGINS { return E_OUTOFMEMORY }
+    let .Some(owner_id) = alloc_owner_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_HTTP_SCHEME, id, [VT_HTTP_SCHEME]) else { return E_OUTOFMEMORY }
+    st.http_schemes.insert(id, HttpSchemeObj { base, refs: 1u32, owner_id, secure })
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+/// `STDAPI MFCreateHttpSchemePlugin(REFIID riid, LPVOID *ppvHandler);`
+pub fn mf_create_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    create_http_scheme(mut st, false, riid_va, ppv_va)
+}
+
+/// `STDAPI MFCreateSecureHttpSchemePlugin(REFIID riid, LPVOID *ppvHandler);`
+pub fn mf_create_secure_http_scheme_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    create_http_scheme(mut st, true, riid_va, ppv_va)
+}

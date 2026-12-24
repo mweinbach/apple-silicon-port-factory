@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf.rs, crates/win32-rt/src/misc/mferror.rs,
+// crates/win32-rt/src/misc/mfplat.rs, and crates/win32-rt/src/misc/mf/ core modules.
+// Upstream Wine 12.0-rc2 include/{mfidl,mfobjects,mfplay}.idl and nserror.h:
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// COM interface IDs, attribute GUIDs, `HRESULT`s, Media Foundation flags,
+/// and the 128-bit stream-selection bitmask (`U128Mask`, for ASF streams `1..=127`).
+namespace win32_mf_core
+
+// ---------------------------------------------------------------------------
+// Standard HRESULT constants (`winerror.h`, `mferror.h`, `nserror.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFB // 0x8007_0005
+pub const HRESULT_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007_007A
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFF // 0x8003_0001
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x8003_0005
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7 // 0x8003_0009
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8 // 0x8002_0008
+
+pub const MF_E_INVALIDREQUEST: i32 = -0x3FF2_C94E // 0xC00D_36B2
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = -0x3FF2_C94D // 0xC00D_36B3
+pub const MF_E_INVALIDMEDIATYPE: i32 = -0x3FF2_C94C // 0xC00D_36B4
+pub const MF_E_NOTACCEPTING: i32 = -0x3FF2_C94B // 0xC00D_36B5
+pub const MF_E_NOT_INITIALIZED: i32 = -0x3FF2_C94A // 0xC00D_36B6
+pub const MF_E_UNSUPPORTED_REPRESENTATION: i32 = -0x3FF2_C949 // 0xC00D_36B7
+pub const MF_E_NO_MORE_TYPES: i32 = -0x3FF2_C947 // 0xC00D_36B9
+pub const MF_E_UNSUPPORTED_SERVICE: i32 = -0x3FF2_C946 // 0xC00D_36BA
+pub const MF_E_UNEXPECTED: i32 = -0x3FF2_C945 // 0xC00D_36BB
+pub const MF_E_INVALIDTYPE: i32 = -0x3FF2_C943 // 0xC00D_36BD
+pub const MF_E_INVALID_FILE_FORMAT: i32 = -0x3FF2_C942 // 0xC00D_36BE
+pub const MF_E_UNSUPPORTED_SCHEME: i32 = -0x3FF2_C93D // 0xC00D_36C3
+pub const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = -0x3FF2_C93C // 0xC00D_36C4
+pub const MF_E_UNSUPPORTED_TIME_FORMAT: i32 = -0x3FF2_C93B // 0xC00D_36C5
+pub const MF_E_NOT_FOUND: i32 = -0x3FF2_C92B // 0xC00D_36D5
+pub const MF_E_INVALID_POSITION: i32 = -0x3FF2_C91B // 0xC00D_36E5
+pub const MF_E_ATTRIBUTENOTFOUND: i32 = -0x3FF2_C91A // 0xC00D_36E6
+pub const MF_E_OPERATION_CANCELLED: i32 = -0x3FF2_C913 // 0xC00D_36ED
+pub const MF_E_BYTESTREAM_NOT_SEEKABLE: i32 = -0x3FF2_C912 // 0xC00D_36EE
+pub const MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS: i32 = -0x3FF2_C90F // 0xC00D_36F1
+pub const MF_E_INVALID_STATE_TRANSITION: i32 = -0x3FF2_C17E // 0xC00D_3E82
+pub const MF_E_END_OF_STREAM: i32 = -0x3FF2_C17C // 0xC00D_3E84
+pub const MF_E_SHUTDOWN: i32 = -0x3FF2_C17B // 0xC00D_3E85
+pub const MF_E_MEDIA_SOURCE_WRONGSTATE: i32 = -0x3FF2_C165 // 0xC00D_3E9B
+pub const MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED: i32 = -0x3FF2_C164 // 0xC00D_3E9C
+pub const MF_E_AUDIO_RECORDING_DEVICE_INVALIDATED: i32 = -0x3FF2_C15F // 0xC00D_3EA1
+pub const MF_E_TOPO_CODEC_NOT_FOUND: i32 = -0x3FF2_ADEE // 0xC00D_5212
+pub const MF_E_TOPO_UNSUPPORTED: i32 = -0x3FF2_ADEC // 0xC00D_5214
+pub const MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID: i32 = -0x3FF2_9E54 // 0xC00D_61AC
+pub const MF_S_SEQUENCER_CONTEXT_CANCELED: i32 = 0x000D_61AD
+pub const MF_E_TRANSFORM_TYPE_NOT_SET: i32 = -0x3FF2_92A0 // 0xC00D_6D60
+pub const MF_E_TRANSCODE_NO_MATCHING_ENCODER: i32 = -0x3FF2_5BEE // 0xC00D_A412
+pub const MF_E_NO_CAPTURE_DEVICES_AVAILABLE: i32 = -0x3FF2_5420 // 0xC00D_ABE0
+
+pub const NS_E_FILE_NOT_FOUND: i32 = -0x3FF2_FFE6 // 0xC00D_001A
+pub const NS_E_CONNECTION_FAILURE: i32 = -0x3FF2_FFD7 // 0xC00D_0029
+pub const NS_E_SERVER_NOT_FOUND: i32 = -0x3FF2_FFCB // 0xC00D_0035
+pub const NS_E_INTERNAL_SERVER_ERROR: i32 = -0x3FF2_D11E // 0xC00D_2EE2
+pub const NS_E_BAD_REQUEST: i32 = -0x3FF2_D11D // 0xC00D_2EE3
+pub const NS_E_ERROR_FROM_PROXY: i32 = -0x3FF2_D11C // 0xC00D_2EE4
+pub const NS_E_PROXY_TIMEOUT: i32 = -0x3FF2_D11B // 0xC00D_2EE5
+pub const NS_E_SERVER_UNAVAILABLE: i32 = -0x3FF2_D11A // 0xC00D_2EE6
+pub const NS_E_RESOURCE_GONE: i32 = -0x3FF2_D104 // 0xC00D_2EFC
+
+pub const AUDCLNT_E_DEVICE_INVALIDATED: i32 = -0x7776_FFFC // 0x8889_0004
+pub const AUDCLNT_S_BUFFER_EMPTY: i32 = 0x0889_0001
+pub const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x1u32
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2u32
+
+pub const ERROR_WINHTTP_SECURE_CERT_DATE_INVALID: u32 = 12037u32
+pub const ERROR_WINHTTP_SECURE_CERT_CN_INVALID: u32 = 12038u32
+pub const ERROR_WINHTTP_SECURE_INVALID_CA: u32 = 12045u32
+pub const ERROR_WINHTTP_SECURE_CHANNEL_ERROR: u32 = 12157u32
+
+// ---------------------------------------------------------------------------
+// Media Foundation & COM flags / event IDs
+// ---------------------------------------------------------------------------
+
+pub const MF_TICKS_PER_SECOND: u64 = 10_000_000u64
+pub const GUID_SIZE: u64 = 16u64
+pub const PROPVARIANT_SIZE: u64 = 24u64
+pub const PROPERTYKEY_SIZE: u64 = 20u64
+pub const STATSTG_SIZE: u64 = 80u64
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_BLOB: u16 = 65u16
+pub const VT_CLSID: u16 = 72u16
+
+pub const MF_RESOLUTION_MEDIASOURCE: u32 = 0x0000_0001u32
+pub const MF_RESOLUTION_BYTESTREAM: u32 = 0x0000_0002u32
+pub const MF_RESOLUTION_IGNORE_EXTENSION: u32 = 0x0000_0010u32
+pub const MF_RESOLUTION_KEEP_ALIVE: u32 = 0x0000_0020u32
+pub const MF_RESOLUTION_WRITE: u32 = 0x0002_0000u32
+
+pub const MF_OBJECT_MEDIASOURCE: u32 = 0u32
+pub const MF_OBJECT_BYTESTREAM: u32 = 1u32
+pub const MF_OBJECT_INVALID: u32 = 2u32
+
+pub const MFBYTESTREAM_IS_READABLE: u32 = 0x0000_0001u32
+pub const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002u32
+pub const MFBYTESTREAM_IS_SEEKABLE: u32 = 0x0000_0004u32
+
+pub const MFASYNC_CALLBACK_QUEUE_STANDARD: u32 = 1u32
+pub const MFASYNC_CALLBACK_QUEUE_IO: u32 = 3u32
+
+pub const MF_TOPOLOGY_SOURCESTREAM_NODE: u32 = 1u32
+pub const MF_ATTRIBUTES_MATCH_ALL_ITEMS: u32 = 2u32
+
+pub const MFT_ENUM_FLAG_SYNCMFT: u32 = 0x0000_0001u32
+pub const MFT_ENUM_FLAG_LOCALMFT: u32 = 0x0000_0010u32
+pub const MFT_ENUM_FLAG_TRANSCODE_ONLY: u32 = 0x0000_0020u32
+pub const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040u32
+
+pub const ME_ERROR: u32 = 1u32
+pub const ME_NEW_PRESENTATION: u32 = 113u32
+pub const ME_SOURCE_STARTED: u32 = 201u32
+pub const ME_STREAM_STARTED: u32 = 202u32
+pub const ME_SOURCE_SEEKED: u32 = 203u32
+pub const ME_STREAM_SEEKED: u32 = 204u32
+pub const ME_NEW_STREAM: u32 = 205u32
+pub const ME_UPDATED_STREAM: u32 = 206u32
+pub const ME_SOURCE_STOPPED: u32 = 207u32
+pub const ME_STREAM_STOPPED: u32 = 208u32
+pub const ME_SOURCE_PAUSED: u32 = 209u32
+pub const ME_STREAM_PAUSED: u32 = 210u32
+pub const ME_END_OF_PRESENTATION: u32 = 211u32
+pub const ME_END_OF_STREAM: u32 = 212u32
+pub const ME_MEDIA_SAMPLE: u32 = 213u32
+pub const ME_END_SEGMENT: u32 = 218u32
+pub const ME_TOPOLOGY_UPDATED: u32 = 222u32
+
+pub const STGTY_STREAM: u32 = 2u32
+pub const STGM_READ: u32 = 0u32
+pub const STREAM_SEEK_SET: u32 = 0u32
+pub const STREAM_SEEK_CUR: u32 = 1u32
+pub const STREAM_SEEK_END: u32 = 2u32
+
+pub const PHASE_REQUESTED: u8 = 0u8
+pub const PHASE_CANCELLED: u8 = 1u8
+pub const PHASE_COMPLETED: u8 = 2u8
+
+pub const MAX_URL_CHARS: u64 = 32_768u64
+pub const MAX_LIVE_PLUGINS: u64 = 1024u64
+pub const MAX_LIVE_COOKIES: u64 = 1024u64
+pub const MAX_LIVE_BRIDGES: u64 = 1024u64
+pub const MAX_LIVE_GUARDED_STREAMS: u64 = 1024u64
+pub const MAX_LIVE_STREAMS: u64 = 1024u64
+pub const MAX_PENDING_ASYNC_OPS: u64 = 256u64
+pub const MAX_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_REDIRECTS: u64 = 10u64
+
+pub const MF_HTTP_USER_AGENT: str = "NSPlayer/12.00.19041.4894 WMFSDK/12.00.19041.4894"
+
+// ---------------------------------------------------------------------------
+// GUID construction helper & constants
+// ---------------------------------------------------------------------------
+
+priv fn mk_guid(
+    d1: u32, d2: u16, d3: u16,
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8,
+) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+/// Construct a standard MF/DirectShow media-subtype GUID from a 32-bit FOURCC/format tag.
+pub fn mediatype_guid(code: u32) -> port_bytes.Guid {
+    mk_guid(code, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+}
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+
+// COM Interface IDs
+pub const IID_IUNKNOWN: port_bytes.Guid = mk_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IMFATTRIBUTES: port_bytes.Guid = mk_guid(0x2CD2_D921u32, 0xC447u16, 0x44A7u16, 0xA1u8, 0x3Cu8, 0x4Au8, 0xDAu8, 0xBFu8, 0xC2u8, 0x47u8, 0xE3u8)
+pub const IID_IMFMEDIATYPE: port_bytes.Guid = mk_guid(0x44AE_0FA8u32, 0xEA31u16, 0x4109u16, 0x8Du8, 0x2Eu8, 0x4Cu8, 0xAEu8, 0x49u8, 0x97u8, 0xC5u8, 0x55u8)
+pub const IID_IMFASYNCRESULT: port_bytes.Guid = mk_guid(0xAC6B_7889u32, 0x0740u16, 0x4D51u16, 0x86u8, 0x19u8, 0x90u8, 0x59u8, 0x94u8, 0xA5u8, 0x5Cu8, 0xC6u8)
+pub const IID_IMFASYNCCALLBACK: port_bytes.Guid = mk_guid(0xA270_03CFu32, 0x2354u16, 0x4F2Au16, 0x8Du8, 0x6Au8, 0xABu8, 0x7Cu8, 0xFFu8, 0x15u8, 0x43u8, 0x7Eu8)
+pub const IID_IMFMEDIAEVENTGENERATOR: port_bytes.Guid = mk_guid(0x2CD0_BD52u32, 0xBCD5u16, 0x4B89u16, 0xB6u8, 0x2Cu8, 0xEAu8, 0xDCu8, 0x0Cu8, 0x03u8, 0x1Eu8, 0x7Du8)
+pub const IID_IMFSTREAMDESCRIPTOR: port_bytes.Guid = mk_guid(0x56C0_3D9Cu32, 0x9DBBu16, 0x45F5u16, 0xABu8, 0x4Bu8, 0xD8u8, 0x0Fu8, 0x47u8, 0xC0u8, 0x59u8, 0x38u8)
+pub const IID_IMFPRESENTATIONDESCRIPTOR: port_bytes.Guid = mk_guid(0x03CB_2711u32, 0x24D7u16, 0x4DB6u16, 0xA1u8, 0x7Fu8, 0xF3u8, 0xA7u8, 0xA4u8, 0x79u8, 0xA5u8, 0x36u8)
+pub const IID_IMFACTIVATE: port_bytes.Guid = mk_guid(0x7FEE_9E9Au32, 0x4A89u16, 0x47A6u16, 0x89u8, 0x9Cu8, 0xB6u8, 0xA5u8, 0x3Au8, 0x70u8, 0xFBu8, 0x67u8)
+pub const IID_IMFGETSERVICE: port_bytes.Guid = mk_guid(0xFA99_3888u32, 0x4383u16, 0x415Au16, 0xA9u8, 0x30u8, 0xDDu8, 0x47u8, 0x2Au8, 0x8Cu8, 0xF6u8, 0xF7u8)
+pub const IID_IMFGETMULTIPLESERVICEPROVIDERS: port_bytes.Guid = mk_guid(0x6CA6_0D7Eu32, 0xE98Du16, 0x4C2Du16, 0xB2u8, 0x5Eu8, 0xD4u8, 0xB7u8, 0xCFu8, 0x39u8, 0x41u8, 0x85u8)
+pub const IID_IMFSHUTDOWN: port_bytes.Guid = mk_guid(0x97EC_2EA4u32, 0x0E42u16, 0x4937u16, 0x97u8, 0xACu8, 0x9Du8, 0x6Du8, 0x32u8, 0x88u8, 0x24u8, 0xE1u8)
+pub const IID_IMFTRANSFORM: port_bytes.Guid = mk_guid(0xBF94_C121u32, 0x5B05u16, 0x4E6Fu16, 0x80u8, 0x00u8, 0xBAu8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4Du8)
+pub const IID_IMFMEDIASOURCE: port_bytes.Guid = mk_guid(0x279A_808Du32, 0xAEC7u16, 0x40C8u16, 0x9Cu8, 0x6Bu8, 0xA6u8, 0xB4u8, 0x92u8, 0xC7u8, 0x8Au8, 0x66u8)
+pub const IID_IMFMEDIASTREAM: port_bytes.Guid = mk_guid(0xD182_108Fu32, 0x4EC6u16, 0x443Fu16, 0xAAu8, 0x42u8, 0xA7u8, 0x11u8, 0x06u8, 0xECu8, 0x82u8, 0x5Fu8)
+pub const IID_IMFBYTESTREAM: port_bytes.Guid = mk_guid(0xAD4C_1B00u32, 0x4BF7u16, 0x422Fu16, 0x91u8, 0x75u8, 0x75u8, 0x66u8, 0x93u8, 0xD9u8, 0x13u8, 0x0Du8)
+pub const IID_IMFBYTESTREAMHANDLER: port_bytes.Guid = mk_guid(0xBB42_0AA4u32, 0x765Bu16, 0x4A1Fu16, 0x91u8, 0xFEu8, 0xD6u8, 0xA8u8, 0xA1u8, 0x43u8, 0x92u8, 0x4Cu8)
+pub const IID_IMFSCHEMEHANDLER: port_bytes.Guid = mk_guid(0x6D4C_7B74u32, 0x52A0u16, 0x4BB7u16, 0xB0u8, 0xDBu8, 0x55u8, 0xF2u8, 0x9Fu8, 0x47u8, 0xA6u8, 0x68u8)
+pub const IID_IMFSSLCERTIFICATEMANAGER: port_bytes.Guid = mk_guid(0x61F7_D887u32, 0x1230u16, 0x4A8Bu16, 0xAEu8, 0xBAu8, 0x8Au8, 0xD4u8, 0x34u8, 0xD1u8, 0xA6u8, 0x4Du8)
+pub const IID_IMFASFSTREAMSELECTOR: port_bytes.Guid = mk_guid(0xD01B_AD4Au32, 0x4FA0u16, 0x4A60u16, 0x93u8, 0x49u8, 0xC2u8, 0x7Eu8, 0x62u8, 0xDAu8, 0x9Du8, 0x41u8)
+pub const IID_IMFNETCREDENTIAL: port_bytes.Guid = mk_guid(0x5B87_EF6Au32, 0x7ED8u16, 0x434Fu16, 0xBAu8, 0x0Eu8, 0x18u8, 0x4Fu8, 0xACu8, 0x16u8, 0x28u8, 0xD1u8)
+pub const IID_IMFNETCREDENTIALCACHE: port_bytes.Guid = mk_guid(0x5B87_EF6Cu32, 0x7ED8u16, 0x434Fu16, 0xBAu8, 0x0Eu8, 0x18u8, 0x4Fu8, 0xACu8, 0x16u8, 0x28u8, 0xD1u8)
+pub const IID_IMFSEQUENCERSOURCE: port_bytes.Guid = mk_guid(0x197C_D219u32, 0x19CBu16, 0x4DE1u16, 0xA6u8, 0x4Cu8, 0xACu8, 0xF2u8, 0xEDu8, 0xCBu8, 0xE5u8, 0x9Eu8)
+pub const IID_IMFTOPOLOGYPROVIDER: port_bytes.Guid = mk_guid(0x0E1D_6009u32, 0xC9F3u16, 0x442Du16, 0x8Cu8, 0x51u8, 0xA4u8, 0x2Du8, 0x2Du8, 0x49u8, 0x45u8, 0x2Fu8)
+pub const IID_IMFPRESENTATIONPROVIDER: port_bytes.Guid = mk_guid(0x0E1D_600Au32, 0xC9F3u16, 0x442Du16, 0x8Cu8, 0x51u8, 0xA4u8, 0x2Du8, 0x2Du8, 0x49u8, 0x45u8, 0x2Fu8)
+pub const IID_ISTREAM: port_bytes.Guid = mk_guid(0x0000_000Cu32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = mk_guid(0x0C73_3A30u32, 0x2A1Cu16, 0x11CEu16, 0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8)
+pub const IID_IPROPERTYSTORE: port_bytes.Guid = mk_guid(0x886D_8EEBu32, 0x8CF2u16, 0x4446u16, 0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8)
+pub const IID_INAMEDPROPERTYSTORE: port_bytes.Guid = mk_guid(0x7160_4B0Fu32, 0x97B0u16, 0x4764u16, 0x85u8, 0x77u8, 0x2Fu8, 0x13u8, 0xE9u8, 0x8Au8, 0x14u8, 0x22u8)
+pub const IID_IPROPERTYSTORECAPABILITIES: port_bytes.Guid = mk_guid(0xC8E2_D566u32, 0x186Eu16, 0x4D49u16, 0xBFu8, 0x41u8, 0x69u8, 0x09u8, 0xEAu8, 0xD5u8, 0x6Au8, 0xCCu8)
+pub const IID_IAUDIOCAPTURECLIENT: port_bytes.Guid = mk_guid(0xC8AD_BD64u32, 0xE71Eu16, 0x48A0u16, 0xA4u8, 0xDEu8, 0x18u8, 0x5Cu8, 0x39u8, 0x5Cu8, 0xD3u8, 0x17u8)
+
+// Attribute & category GUIDs
+pub const MFASFMUTEX_BITRATE: port_bytes.Guid = mk_guid(0x7217_8C2Cu32, 0xE45Bu16, 0x11D5u16, 0xBCu8, 0x2Au8, 0x00u8, 0xB0u8, 0xD0u8, 0xF3u8, 0xF4u8, 0xABu8)
+pub const MF_ASF_EXT_AVERAGE: port_bytes.Guid = mk_guid(0x48F8_A523u32, 0x305Du16, 0x422Du16, 0x85u8, 0x24u8, 0x25u8, 0x02u8, 0xDDu8, 0xA3u8, 0x36u8, 0x80u8)
+pub const MF_ASF_EXT_MAXIMUM: port_bytes.Guid = mk_guid(0x48F8_A525u32, 0x305Du16, 0x422Du16, 0x85u8, 0x24u8, 0x25u8, 0x02u8, 0xDDu8, 0xA3u8, 0x36u8, 0x80u8)
+pub const MF_ASF_STREAM_BITRATE: port_bytes.Guid = mk_guid(0xA8E1_82EDu32, 0xAFC8u16, 0x43D0u16, 0xB0u8, 0xD1u8, 0xF6u8, 0x5Bu8, 0xADu8, 0x9Du8, 0xA5u8, 0x58u8)
+pub const MF_MT_AVG_BITRATE: port_bytes.Guid = mk_guid(0x2033_2624u32, 0xFB0Du16, 0x4D9Eu16, 0xBDu8, 0x0Du8, 0xCBu8, 0xF6u8, 0x78u8, 0x6Cu8, 0x10u8, 0x2Eu8)
+pub const MF_MT_MAJOR_TYPE: port_bytes.Guid = mk_guid(0x48EB_A18Eu32, 0xF8C9u16, 0x4687u16, 0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8)
+pub const MF_MT_SUBTYPE: port_bytes.Guid = mk_guid(0xF7E3_4C9Au32, 0x42E8u16, 0x4714u16, 0xB7u8, 0x4Bu8, 0xCBu8, 0x29u8, 0xD7u8, 0x2Cu8, 0x35u8, 0xE5u8)
+pub const MF_MEDIA_TYPE_AUDIO: port_bytes.Guid = mk_guid(0x7364_7561u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+pub const MF_MEDIA_TYPE_VIDEO: port_bytes.Guid = mk_guid(0x7364_6976u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+pub const MF_MT_FRAME_RATE: port_bytes.Guid = mk_guid(0xC459_A2E8u32, 0x3D2Cu16, 0x4E44u16, 0xB1u8, 0x32u8, 0xFEu8, 0xE5u8, 0x15u8, 0x6Cu8, 0x7Bu8, 0xB0u8)
+pub const MF_MT_FRAME_SIZE: port_bytes.Guid = mk_guid(0x1652_C33Du32, 0xD6B2u16, 0x4012u16, 0xB8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xA3u8, 0x7Du8)
+pub const MF_MT_INTERLACE_MODE: port_bytes.Guid = mk_guid(0xE272_4BB8u32, 0xE676u16, 0x4806u16, 0xB4u8, 0xB2u8, 0xA8u8, 0xD6u8, 0xEFu8, 0xB4u8, 0x4Cu8, 0xCDu8)
+pub const MF_MT_PIXEL_ASPECT_RATIO: port_bytes.Guid = mk_guid(0xC637_6A1Eu32, 0x8D0Au16, 0x4027u16, 0xBEu8, 0x45u8, 0x6Du8, 0x9Au8, 0x0Au8, 0xD3u8, 0x9Bu8, 0xB6u8)
+pub const MF_MT_AUDIO_NUM_CHANNELS: port_bytes.Guid = mk_guid(0x37E4_8BF5u32, 0x645Eu16, 0x4C5Bu16, 0x89u8, 0xDEu8, 0xADu8, 0xA9u8, 0xE2u8, 0x9Bu8, 0x69u8, 0x6Au8)
+pub const MF_MT_AUDIO_SAMPLES_PER_SECOND: port_bytes.Guid = mk_guid(0x5FAE_EAE7u32, 0x0290u16, 0x4C31u16, 0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8)
+pub const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: port_bytes.Guid = mk_guid(0x1AAB_75C8u32, 0xCFEFu16, 0x451Cu16, 0xABu8, 0x95u8, 0xACu8, 0x03u8, 0x4Bu8, 0x8Eu8, 0x17u8, 0x31u8)
+pub const MF_MT_AUDIO_CHANNEL_MASK: port_bytes.Guid = mk_guid(0x55FB_5765u32, 0x644Au16, 0x4CAFu16, 0x84u8, 0x79u8, 0x93u8, 0x89u8, 0x83u8, 0xBBu8, 0x15u8, 0x88u8)
+pub const CATEGORY_AUDIO_ENCODER: port_bytes.Guid = mk_guid(0x91C6_4BD0u32, 0xF91Eu16, 0x4D8Cu16, 0x92u8, 0x76u8, 0xDBu8, 0x24u8, 0x82u8, 0x79u8, 0xD9u8, 0x75u8)
+pub const CATEGORY_VIDEO_ENCODER: port_bytes.Guid = mk_guid(0xF79E_AC7Du32, 0xE545u16, 0x4387u16, 0xBDu8, 0xEEu8, 0xD6u8, 0x47u8, 0xD7u8, 0xBDu8, 0xE4u8, 0x2Au8)
+pub const MF_DEVSOURCE_SOURCE_TYPE: port_bytes.Guid = mk_guid(0xC60A_C5FEu32, 0x252Au16, 0x478Fu16, 0xA0u8, 0xEFu8, 0xBCu8, 0x8Fu8, 0xA5u8, 0xF7u8, 0xCAu8, 0xD3u8)
+pub const MF_DEVSOURCE_AUDIO: port_bytes.Guid = mk_guid(0x14DD_9A1Cu32, 0x7CFFu16, 0x41BEu16, 0xB1u8, 0xB9u8, 0xBAu8, 0x1Au8, 0xC6u8, 0xECu8, 0xB5u8, 0x71u8)
+pub const MF_DEVSOURCE_VIDEO: port_bytes.Guid = mk_guid(0x8AC3_587Au32, 0x4AE7u16, 0x42D8u16, 0x99u8, 0xE0u8, 0x0Au8, 0x60u8, 0x13u8, 0xEEu8, 0xF9u8, 0x0Fu8)
+pub const MF_DEVSOURCE_ROLE: port_bytes.Guid = mk_guid(0xBC9D_118Eu32, 0x8C67u16, 0x4A18u16, 0x85u8, 0xD4u8, 0x12u8, 0xD3u8, 0x00u8, 0x40u8, 0x05u8, 0x52u8)
+pub const MF_DEVSOURCE_ENDPOINT_ID: port_bytes.Guid = mk_guid(0x30DA_9258u32, 0xFEB9u16, 0x47A7u16, 0xA4u8, 0x53u8, 0x76u8, 0x3Au8, 0x7Au8, 0x8Eu8, 0x1Cu8, 0x5Fu8)
+pub const MF_DEVSOURCE_FRIENDLY_NAME: port_bytes.Guid = mk_guid(0x60D0_E559u32, 0x52F8u16, 0x4FA2u16, 0xBBu8, 0xCEu8, 0xACu8, 0xDBu8, 0x34u8, 0xA8u8, 0xECu8, 0x01u8)
+pub const MF_DEVSOURCE_AUDIO_LINK: port_bytes.Guid = mk_guid(0x98D2_4B5Eu32, 0x5930u16, 0x4614u16, 0xB5u8, 0xA1u8, 0xF6u8, 0x00u8, 0xF9u8, 0x35u8, 0x5Au8, 0x78u8)
+pub const MF_DEVSOURCE_VIDEO_LINK: port_bytes.Guid = mk_guid(0x58F0_AAD8u32, 0x22BFu16, 0x4F8Au16, 0xBBu8, 0x3Du8, 0xD2u8, 0xC4u8, 0x97u8, 0x8Cu8, 0x6Eu8, 0x2Fu8)
+pub const MF_BYTESTREAM_ORIGIN_NAME: port_bytes.Guid = mk_guid(0xFC35_8288u32, 0x3CB6u16, 0x460Cu16, 0xA4u8, 0x24u8, 0xB6u8, 0x68u8, 0x12u8, 0x60u8, 0x37u8, 0x5Au8)
+pub const MF_BYTESTREAM_CONTENT_TYPE: port_bytes.Guid = mk_guid(0xFC35_8289u32, 0x3CB6u16, 0x460Cu16, 0xA4u8, 0x24u8, 0xB6u8, 0x68u8, 0x12u8, 0x60u8, 0x37u8, 0x5Au8)
+pub const MF_BYTESTREAM_LAST_MODIFIED_TIME: port_bytes.Guid = mk_guid(0xFC35_828Bu32, 0x3CB6u16, 0x460Cu16, 0xA4u8, 0x24u8, 0xB6u8, 0x68u8, 0x12u8, 0x60u8, 0x37u8, 0x5Au8)
+pub const MF_BYTESTREAM_EFFECTIVE_URL: port_bytes.Guid = mk_guid(0x9AFA_0209u32, 0x89D1u16, 0x42AFu16, 0x84u8, 0x56u8, 0x1Du8, 0xE6u8, 0xB5u8, 0x62u8, 0xD6u8, 0x91u8)
+pub const MFNETSOURCE_SSLCERTIFICATE_MANAGER: port_bytes.Guid = mk_guid(0x55E6_CB27u32, 0xE69Bu16, 0x4267u16, 0x94u8, 0x0Cu8, 0x2Du8, 0x7Eu8, 0xC5u8, 0xBBu8, 0x8Au8, 0x0Fu8)
+pub const MF_TOPONODE_SOURCE: port_bytes.Guid = mk_guid(0x835C_58ECu32, 0xE075u16, 0x4BC7u16, 0xBCu8, 0xBAu8, 0x4Du8, 0xE0u8, 0x00u8, 0xDFu8, 0x9Au8, 0xE6u8)
+pub const MF_TOPONODE_PRESENTATION_DESCRIPTOR: port_bytes.Guid = mk_guid(0x835C_58EDu32, 0xE075u16, 0x4BC7u16, 0xBCu8, 0xBAu8, 0x4Du8, 0xE0u8, 0x00u8, 0xDFu8, 0x9Au8, 0xE6u8)
+pub const MF_TOPONODE_STREAM_DESCRIPTOR: port_bytes.Guid = mk_guid(0x835C_58EEu32, 0xE075u16, 0x4BC7u16, 0xBCu8, 0xBAu8, 0x4Du8, 0xE0u8, 0x00u8, 0xDFu8, 0x9Au8, 0xE6u8)
+pub const MF_TOPONODE_SEQUENCE_ELEMENTID: port_bytes.Guid = mk_guid(0x835C_58EFu32, 0xE075u16, 0x4BC7u16, 0xBCu8, 0xBAu8, 0x4Du8, 0xE0u8, 0x00u8, 0xDFu8, 0x9Au8, 0xE6u8)
+pub const MF_EVENT_TOPOLOGY_CANCELED: port_bytes.Guid = mk_guid(0xDB62_F650u32, 0x9A5Eu16, 0x4704u16, 0xACu8, 0xF3u8, 0x56u8, 0x3Bu8, 0xC6u8, 0xA7u8, 0x33u8, 0x64u8)
+pub const MF_TIME_FORMAT_SEGMENT_OFFSET: port_bytes.Guid = mk_guid(0xC8B8_BE77u32, 0x869Cu16, 0x431Du16, 0x81u8, 0x2Eu8, 0x16u8, 0x96u8, 0x93u8, 0xF6u8, 0x5Au8, 0x39u8)
+pub const MF_SAMPLE_EXT_TOKEN: port_bytes.Guid = mk_guid(0x8294_DA66u32, 0xF328u16, 0x4805u16, 0xB5u8, 0x51u8, 0x00u8, 0xDEu8, 0xB4u8, 0xC5u8, 0x7Au8, 0x61u8)
+pub const MF_SAMPLE_EXT_DISCONTINUITY: port_bytes.Guid = mk_guid(0x9CDF_01D9u32, 0xA0F0u16, 0x43BAu16, 0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8)
+pub const MF_SAMPLE_EXT_CLEAN_POINT: port_bytes.Guid = mk_guid(0x9CDF_01D8u32, 0xA0F0u16, 0x43BAu16, 0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8)
+pub const MF_PD_DURATION: port_bytes.Guid = mk_guid(0x6C99_0D33u32, 0xBB8Eu16, 0x477Au16, 0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8)
+pub const MF_PD_TOTAL_FILE_SIZE: port_bytes.Guid = mk_guid(0x6C99_0D34u32, 0xBB8Eu16, 0x477Au16, 0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8)
+pub const MF_PD_MIME_TYPE: port_bytes.Guid = mk_guid(0x6C99_0D37u32, 0xBB8Eu16, 0x477Au16, 0x85u8, 0x98u8, 0x0Du8, 0x5Du8, 0x96u8, 0xFCu8, 0xD8u8, 0x8Au8)
+
+// ---------------------------------------------------------------------------
+// 128-bit bitmask helper (`U128Mask`, for ASF streams `1..=127`)
+// ---------------------------------------------------------------------------
+
+/// Two-word 128-bit bitmask (Blood `0.0.21` has no primitive `u128`).
+@derive(Copy, Default, Eq)
+pub struct U128Mask {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub fn U128Mask.zero() -> U128Mask { U128Mask { lo: 0u64, hi: 0u64 } }
+
+pub fn U128Mask.bit(n: u32) -> Option<U128Mask> {
+    if n >= 128u32 { return .None }
+    if n < 64u32 {
+        .Some(U128Mask { lo: 1u64 << n.to_u64(), hi: 0u64 })
+    } else {
+        .Some(U128Mask { lo: 0u64, hi: 1u64 << (n - 64u32).to_u64() })
+    }
+}
+
+pub fn U128Mask.is_zero(m: U128Mask) -> bool { m.lo == 0u64 && m.hi == 0u64 }
+pub fn U128Mask.or(a: U128Mask, b: U128Mask) -> U128Mask { U128Mask { lo: a.lo | b.lo, hi: a.hi | b.hi } }
+pub fn U128Mask.and(a: U128Mask, b: U128Mask) -> U128Mask { U128Mask { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+pub fn U128Mask.not(a: U128Mask) -> U128Mask { U128Mask { lo: a.lo ^ std.u64.MAX, hi: a.hi ^ std.u64.MAX } }
+pub fn U128Mask.intersects(a: U128Mask, b: U128Mask) -> bool { ((a.lo & b.lo) | (a.hi & b.hi)) != 0u64 }
+pub fn U128Mask.contains_all(a: U128Mask, b: U128Mask) -> bool { (a.lo & b.lo) == b.lo && (a.hi & b.hi) == b.hi }
+
+priv fn popcount64(v: u64) -> u32 {
+    let x = v
+    let c: u32 = 0u32
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c += 1u32
+    }
+    c
+}
+
+pub fn U128Mask.count_ones(m: U128Mask) -> u32 { popcount64(m.lo) + popcount64(m.hi) }
+
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask = 0xFFFF_FFFFu64
+    let a_lo = a & mask
+    let a_hi = a >> 32u64
+    let b_lo = b & mask
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid1 = (p0 >> 32u64) + (p1 & mask) + (p2 & mask)
+    let lo = (p0 & mask) | ((mid1 & mask) << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid1 >> 32u64)
+    (hi, lo)
+}
+
+/// Compute `floor(a * b / denom)` without `u128` overflow when `denom > 0`, clamping to `u64::MAX`.
+pub fn mul_div_u64(a: u64, b: u64, denom: u64) -> u64 {
+    if denom == 0u64 { return std.u64.MAX }
+    let (rem_init, lo_init) = mul_u64_wide(a, b)
+    if rem_init >= denom { return std.u64.MAX }
+    let rem = rem_init
+    let lo = lo_init
+    let q: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let top = (rem >> 63u64) != 0u64
+        rem = (rem << 1u64) | (lo >> 63u64)
+        lo = lo << 1u64
+        q = q << 1u64
+        if top || rem >= denom {
+            rem = wrapping_sub64(rem, denom)
+            q = q | 1u64
+        }
+        i += 1u64
+    }
+    q
+}
+
+@overflow(wrap)
+pub fn wrapping_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+pub fn wrapping_add64(a: u64, b: u64) -> u64 { a + b }
+
+/// Zero-extend a signed 32-bit `HRESULT` into its canonical Win64 `rax` bit pattern.
+pub fn hr_to_rax(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+/// Convert a Win32 error code into an `HRESULT` (`HRESULT_FROM_WIN32`).
+pub fn hresult_from_win32(code: u32) -> i32 { win32_abi_core.hresult_from_win32(code) }

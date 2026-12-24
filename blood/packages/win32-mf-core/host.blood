@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf.rs and core submodules (asf207,
+// asf_index, device_source, http269, sequencer, wm_encoder).
+// Upstream Wine 12.0-rc2 dlls/mf/ and include/mfidl.idl:
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service (`MfCoreHost`, default `.Unavailable`)
+/// bridging `win32_mf_core` to guest memory/callback execution, `CoTaskMemAlloc`,
+/// `BSTR`, `PropVariant`, `win32_mf` / `mfplat` factories, sibling `mf.dll`
+/// slices, `propsys`, `mfasfsrcsnk`, `mfmp4srcsnk`, WASAPI capture endpoints,
+/// HTTP date parsing, and loopback-only HTTP/HTTPS transport (TLS via Apple
+/// `Security.framework`, never unaudited crypto or TLS packages).
+namespace win32_mf_core
+
+@derive(Copy, Eq, Show)
+pub enum AudioSinkKind { Ac3, Adts }
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult { Handled(u64), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result { Handled(i32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult { Handled { pub hr: i32, pub ptr: u64 }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32U64Result { Handled { pub hr: i32, pub value: u64 }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostSegOffsetResult {
+    Found { pub id: u32, pub ticks: i64 }
+    Invalid
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult { Handled(bool), Unavailable }
+
+/// Read-only capture audio endpoint descriptor returned by `enumerate_capture_endpoints`.
+@derive(Eq, Show)
+pub struct HostCaptureEndpoint {
+    pub id: str
+    pub friendly_name: str
+    /// Packed `WAVEFORMATEXTENSIBLE` bytes matching `endpoint.mix_format().extensible_bytes()`.
+    pub mix_format_bytes: Vec<u8>
+    pub sample_rate: u32
+    pub block_align: u16
+}
+
+/// Loopback HTTP/HTTPS GET request routed through `MfCoreHost.http_fetch_loopback`.
+/// Already validated to be `127.0.0.0/8`, `localhost`, or `[::1]` with matching
+/// scheme and no embedded credentials, backslashes, or `%00`.
+pub struct HostHttpRequest {
+    pub secure: bool
+    pub host: str
+    pub connect_ip: str
+    pub port: u16
+    pub authority: str
+    pub request_target: str
+    pub effective_url: str
+    pub user_agent: str
+    /// Optional `IMFSSLCertificateManager` COM pointer (`0` when strict WebPKI).
+    pub ssl_cert_manager_va: u64
+    /// Opaque cancel progress ID (`0` if uncancelable).
+    pub cancel_id: u64
+    pub max_body_bytes: u64
+}
+
+/// Response returned by `MfCoreHost.http_fetch_loopback`.
+pub struct HostHttpResponse {
+    pub status: u16
+    pub effective_url: str
+    pub content_type: str
+    pub last_modified: str
+    pub location: str
+    pub body: Vec<u8>
+}
+
+pub enum HostHttpResult {
+    Ok(HostHttpResponse)
+    Err(i32)
+    Unavailable
+}
+
+/// Decoupled host hook for `win32_mf_core`. Default layer `.Unavailable` fails closed.
+pub service MfCoreHost default MfCoreHost.Unavailable {
+    // Guest memory, COM dispatch, and allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn bstr_alloc_units(units: [u16]) -> HostPtrResult
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> HostI32Result
+    fn prop_variant_clear(pv_va: u64) -> HostI32Result
+
+    // Cross-DLL factories (`propsys`, `mfmp4srcsnk`, `mfasfsrcsnk`)
+    fn create_memory_property_store(riid: port_bytes.Guid) -> HostI32PtrResult
+    fn create_compressed_audio_sink(kind: AudioSinkKind, stream_va: u64, audio_type_va: u64) -> HostI32PtrResult
+    fn create_asf_streaming_media_sink(stream_va: u64) -> HostI32PtrResult
+    fn create_asf_byte_stream_handler() -> HostI32PtrResult
+    fn create_index_byte_stream(parent_va: u64, offset: u64) -> HostI32PtrResult
+
+    // `mfplat` / `win32_mf` COM & work-queue helpers
+    fn mf_create_attributes(initial_size: u32) -> HostI32PtrResult
+    fn mf_create_media_type() -> HostI32PtrResult
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> HostI32Result
+    fn mf_create_event_queue() -> HostI32PtrResult
+    fn mf_create_media_event(met: u32, ext_type: port_bytes.Guid, status: i32, pv_va: u64) -> HostI32PtrResult
+    fn mf_create_memory_buffer(max_len: u32) -> HostI32PtrResult
+    fn mf_create_sample() -> HostI32PtrResult
+    fn mf_create_collection() -> HostI32PtrResult
+    fn mf_create_stream_descriptor(stream_id: u32, media_type_va: u64) -> HostI32PtrResult
+    fn mf_create_presentation_descriptor(stream_descs: [u64]) -> HostI32PtrResult
+    /// Note: on success (`hr >= 0`), the four methods below transfer ownership of
+    /// 1 COM reference on the `win32_mf_core`-owned pointer (`istream_va`,
+    /// `callback_va`, `async_result_va`) to the host so the host never needs to
+    /// re-enter `dispatch_va_with_host` for `AddRef` while `mut MfCoreState` is
+    /// borrowed; the host must invoke `Release` once finished. On failure or
+    /// `.Unavailable`, `win32_mf_core` releases the reference itself.
+    fn mf_create_byte_stream_on_stream(istream_va: u64) -> HostI32PtrResult
+    fn mf_put_work_item(queue_id: u32, callback_va: u64, state_va: u64) -> HostI32Result
+    fn mf_schedule_work_item(callback_va: u64, state_va: u64, timeout_ms: i64) -> HostI32U64Result
+    fn mf_cancel_work_item(key: u64) -> HostI32Result
+    fn mf_invoke_callback(async_result_va: u64) -> HostI32Result
+    fn mft_enum_ex(
+        category: port_bytes.Guid,
+        flags: u32,
+        out_major: port_bytes.Guid,
+        out_subtype: port_bytes.Guid,
+        out_array_va: u64,
+        out_count_va: u64,
+    ) -> HostI32Result
+
+    // Sibling `mf.dll` slice coordination (`win32_mf`, `0x34`, `0x35`, `0x36`)
+    fn mf_create_topology() -> HostI32PtrResult
+    fn mf_create_aggregate_source(collection_va: u64) -> HostI32PtrResult
+    fn mf_create_source_resolver() -> HostI32PtrResult
+    fn mf_get_service(obj_va: u64, service_guid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn mf_shutdown_object(obj_va: u64) -> HostI32Result
+    fn read_segment_offset(pv_va: u64) -> HostSegOffsetResult
+    fn is_external_own_com_object(obj_va: u64) -> bool
+
+    // WASAPI capture endpoints (`device_source`)
+    fn enumerate_capture_endpoints() -> Vec<HostCaptureEndpoint>
+    fn open_capture_client(endpoint_id: str) -> HostI32PtrResult
+
+    // Loopback HTTP/HTTPS transport & offline/time helpers (`http269`)
+    fn is_offline() -> bool
+    fn http_fetch_loopback(req: HostHttpRequest) -> HostHttpResult
+    fn parse_http_date_filetime(text: str) -> Option<u64>
+    fn resolve_redirect_url(
+        base_scheme: str,
+        base_host: str,
+        base_port: u16,
+        base_target: str,
+        location: str,
+    ) -> Option<str>
+}
+
+pub layer MfCoreHost.Unavailable: MfCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc_units(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> HostI32Result { .Unavailable }
+    fn prop_variant_clear(_pv_va: u64) -> HostI32Result { .Unavailable }
+
+    fn create_memory_property_store(_riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_compressed_audio_sink(_kind: AudioSinkKind, _stream_va: u64, _audio_type_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn create_asf_streaming_media_sink(_stream_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn create_asf_byte_stream_handler() -> HostI32PtrResult { .Unavailable }
+    fn create_index_byte_stream(_parent_va: u64, _offset: u64) -> HostI32PtrResult { .Unavailable }
+
+    fn mf_create_attributes(_initial_size: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_media_type() -> HostI32PtrResult { .Unavailable }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx: [u8]) -> HostI32Result { .Unavailable }
+    fn mf_create_event_queue() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_media_event(_met: u32, _ext_type: port_bytes.Guid, _status: i32, _pv_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_memory_buffer(_max_len: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_sample() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_collection() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_stream_descriptor(_stream_id: u32, _media_type_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_presentation_descriptor(_stream_descs: [u64]) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_byte_stream_on_stream(_istream_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_put_work_item(_queue_id: u32, _callback_va: u64, _state_va: u64) -> HostI32Result { .Unavailable }
+    fn mf_schedule_work_item(_callback_va: u64, _state_va: u64, _timeout_ms: i64) -> HostI32U64Result { .Unavailable }
+    fn mf_cancel_work_item(_key: u64) -> HostI32Result { .Unavailable }
+    fn mf_invoke_callback(_async_result_va: u64) -> HostI32Result { .Unavailable }
+    fn mft_enum_ex(
+        _category: port_bytes.Guid,
+        _flags: u32,
+        _out_major: port_bytes.Guid,
+        _out_subtype: port_bytes.Guid,
+        _out_array_va: u64,
+        _out_count_va: u64,
+    ) -> HostI32Result { .Unavailable }
+
+    fn mf_create_topology() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_aggregate_source(_collection_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_source_resolver() -> HostI32PtrResult { .Unavailable }
+    fn mf_get_service(_obj_va: u64, _service_guid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn mf_shutdown_object(_obj_va: u64) -> HostI32Result { .Unavailable }
+    fn read_segment_offset(_pv_va: u64) -> HostSegOffsetResult { .Unavailable }
+    fn is_external_own_com_object(_obj_va: u64) -> bool { false }
+
+    fn enumerate_capture_endpoints() -> Vec<HostCaptureEndpoint> { [] }
+    fn open_capture_client(_endpoint_id: str) -> HostI32PtrResult { .Unavailable }
+
+    fn is_offline() -> bool { false }
+    fn http_fetch_loopback(_req: HostHttpRequest) -> HostHttpResult { .Unavailable }
+    fn parse_http_date_filetime(_text: str) -> Option<u64> { .None }
+    fn resolve_redirect_url(
+        _base_scheme: str,
+        _base_host: str,
+        _base_port: u16,
+        _base_target: str,
+        _location: str,
+    ) -> Option<str> { .None }
+}

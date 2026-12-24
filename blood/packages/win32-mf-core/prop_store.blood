@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf.rs, propsys.rs
+// (`create_memory_property_store` / `INamedPropertyStore`), mfmp4srcsnk.rs
+// (`create_audio_sink`), and mfasfsrcsnk.rs (`presentation_descriptor_from_profile`).
+// Upstream Wine 12.0-rc2 dlls/mf/, dlls/propsys/propstore.c, and include/propsys.idl:
+// Copyright 2008 James Hawkins, 2009-2010 Andrew Eikum for CodeWeavers, and the
+// Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CreateNamedPropertyStore` (3-view `IPropertyStore` / `INamedPropertyStore` /
+/// `IPropertyStoreCapabilities`), `MFCreateAC3MediaSink`, `MFCreateADTSMediaSink`,
+/// and `MFCreatePresentationDescriptorFromASFProfile`.
+namespace win32_mf_core
+
+/// Stored 24-byte Win64 `PROPVARIANT` value with optional owned string/blob/CLSID copy.
+pub struct StoredPropValue {
+    pub vt: u16
+    pub raw_lo: u64
+    pub raw_hi: u64
+    pub text_units: Vec<u16>
+    pub blob: Vec<u8>
+    pub guid_val: port_bytes.Guid
+}
+
+pub struct NamedPropEntry {
+    pub name: str
+    pub val: StoredPropValue
+}
+
+pub struct KeyedPropEntry {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+    pub val: StoredPropValue
+}
+
+/// Multi-view in-memory property store (view 0: `IPropertyStore`, view 1:
+/// `INamedPropertyStore`, view 2: `IPropertyStoreCapabilities`).
+pub struct PropStoreObj {
+    pub base: u64
+    pub refs: u32
+    pub readonly: bool
+    pub named: Vec<NamedPropEntry>
+    pub keyed: Vec<KeyedPropEntry>
+}
+
+priv fn pv_empty() -> StoredPropValue {
+    StoredPropValue { vt: VT_EMPTY, raw_lo: 0u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO }
+}
+
+priv fn pv_capture(mut st: MfCoreState, pv_va: u64) -> Result<StoredPropValue, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if pv_va == 0u64 || !readable(pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
+    let vt = guest_rd_u16(pv_va) ?? VT_EMPTY
+    let lo = guest_rd_u64(pv_va + 8u64) ?? 0u64
+    let hi = guest_rd_u64(pv_va + 16u64) ?? 0u64
+    match vt {
+        VT_EMPTY | VT_NULL => .Ok(StoredPropValue { vt, raw_lo: 0u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(StoredPropValue { vt, raw_lo: lo & 0xFFFFu64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        VT_UI1 => .Ok(StoredPropValue { vt, raw_lo: lo & 0xFFu64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        VT_I4 | VT_UI4 | VT_R4 => .Ok(StoredPropValue { vt, raw_lo: lo & 0xFFFF_FFFFu64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        VT_I8 | VT_UI8 | VT_R8 => .Ok(StoredPropValue { vt, raw_lo: lo, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        VT_UNKNOWN => {
+            if lo != 0u64 { com_add_ref(mut st, lo) }
+            .Ok(StoredPropValue { vt, raw_lo: lo, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+        }
+        VT_LPWSTR => {
+            if lo == 0u64 {
+                return .Ok(StoredPropValue { vt, raw_lo: 0u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+            }
+            let units: Vec<u16> = []
+            let i: u64 = 0u64
+            while i < 65_536u64 {
+                let .Some(ptr) = checked_add64(lo, i * 2u64) else { return .Err(E_POINTER) }
+                if !readable(ptr, 2u64) { return .Err(E_POINTER) }
+                let u = guest_rd_u16(ptr) ?? 0u16
+                units.push(u)
+                if u == 0u16 { break }
+                i += 1u64
+            }
+            if units.is_empty() || units[units.len() - 1u64] != 0u16 { return .Err(E_INVALIDARG) }
+            .Ok(StoredPropValue { vt, raw_lo: 1u64, raw_hi: 0u64, text_units: move units, blob: [], guid_val: GUID_ZERO })
+        }
+        VT_CLSID => {
+            let .Some(g) = read_guest_guid(lo) else { return .Err(E_POINTER) }
+            .Ok(StoredPropValue { vt, raw_lo: 1u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: g })
+        }
+        VT_BLOB => {
+            let cb = (lo & 0xFFFF_FFFFu64)
+            if cb > MAX_BODY_BYTES { return .Err(E_OUTOFMEMORY) }
+            if cb == 0u64 {
+                return .Ok(StoredPropValue { vt, raw_lo: 0u64, raw_hi: 0u64, text_units: [], blob: [], guid_val: GUID_ZERO })
+            }
+            if !readable(hi, cb) { return .Err(E_POINTER) }
+            let .Some(bytes) = guest_read_vec(hi, cb) else { return .Err(E_POINTER) }
+            .Ok(StoredPropValue { vt, raw_lo: cb, raw_hi: 0u64, text_units: [], blob: move bytes, guid_val: GUID_ZERO })
+        }
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+}
+
+priv fn pv_release_val(mut st: MfCoreState, val: StoredPropValue) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if val.vt == VT_UNKNOWN && val.raw_lo != 0u64 {
+        com_release(mut st, val.raw_lo)
+    }
+}
+
+priv fn pv_write_out(mut st: MfCoreState, dst_va: u64, val: StoredPropValue) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if dst_va == 0u64 || !writable_guest(st, dst_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let _ = (try port_guest_mem.zero(dst_va, PROPVARIANT_SIZE)).is_ok()
+    let _ = guest_wr_u16(dst_va, val.vt)
+    match val.vt {
+        VT_EMPTY | VT_NULL => S_OK
+        VT_I2 | VT_UI2 | VT_BOOL | VT_UI1 | VT_I4 | VT_UI4 | VT_R4 | VT_I8 | VT_UI8 | VT_R8 => {
+            let _ = guest_wr_u64(dst_va + 8u64, val.raw_lo)
+            S_OK
+        }
+        VT_UNKNOWN => {
+            if val.raw_lo != 0u64 { com_add_ref(mut st, val.raw_lo) }
+            let _ = guest_wr_u64(dst_va + 8u64, val.raw_lo)
+            S_OK
+        }
+        VT_LPWSTR => {
+            if val.raw_lo == 0u64 { return S_OK }
+            let bytes = val.text_units.len() * 2u64
+            let ptr = match MfCoreHost.co_task_mem_alloc(bytes) {
+                .Handled(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
+                .Unavailable => return E_NOTIMPL
+            }
+            for i in 0u64..val.text_units.len() {
+                let _ = guest_wr_u16(ptr + i * 2u64, val.text_units[i])
+            }
+            let _ = guest_wr_u64(dst_va + 8u64, ptr)
+            S_OK
+        }
+        VT_CLSID => {
+            let ptr = match MfCoreHost.co_task_mem_alloc(GUID_SIZE) {
+                .Handled(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
+                .Unavailable => return E_NOTIMPL
+            }
+            let _ = write_guid(ptr, val.guid_val)
+            let _ = guest_wr_u64(dst_va + 8u64, ptr)
+            S_OK
+        }
+        VT_BLOB => {
+            let cb = val.blob.len()
+            let _ = guest_wr_u32(dst_va + 8u64, cb.to_u32())
+            if cb == 0u64 { return S_OK }
+            let ptr = match MfCoreHost.co_task_mem_alloc(cb) {
+                .Handled(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
+                .Unavailable => return E_NOTIMPL
+            }
+            let _ = guest_write_slice(ptr, val.blob.view_of())
+            let _ = guest_wr_u64(dst_va + 16u64, ptr)
+            S_OK
+        }
+        _ => DISP_E_BADVARTYPE
+    }
+}
+
+priv fn propstore_create_local(mut st: MfCoreState, want_named: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(base) = alloc_com_header(mut st, KIND_PROP_STORE, id, [VT_PROP_STORE, VT_NAMED_PROP_STORE, VT_PROP_STORE_CAPS]) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.prop_stores.insert(id, PropStoreObj { base, refs: 1u32, readonly: false, named: [], keyed: [] })
+    .Ok(if want_named { base + 8u64 } else { base })
+}
+
+priv fn propstore_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Some(entry) = lookup_com(st, this_va, KIND_PROP_STORE) else { return E_INVALIDARG }
+    let view_off: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTYSTORE {
+        0u64
+    } else if iid == IID_INAMEDPROPERTYSTORE {
+        8u64
+    } else if iid == IID_IPROPERTYSTORECAPABILITIES {
+        16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(obj) = st.prop_stores.remove(entry.id) else { return E_INVALIDARG }
+    obj.refs += 1u32
+    let base = obj.base
+    st.prop_stores.insert(entry.id, move obj)
+    let _ = guest_wr_u64(ppv_va, base + view_off)
+    S_OK
+}
+
+priv fn propstore_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
+    let .Some(entry) = lookup_com(st, this_va, KIND_PROP_STORE) else { return 0u32 }
+    let .Some(obj) = st.prop_stores.remove(entry.id) else { return 0u32 }
+    obj.refs += 1u32
+    let r = obj.refs
+    st.prop_stores.insert(entry.id, move obj)
+    r
+}
+
+priv fn propstore_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_PROP_STORE) else { return 0u32 }
+    let .Some(obj) = st.prop_stores.remove(entry.id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        st.prop_stores.insert(entry.id, move obj)
+        return r
+    }
+    let base = obj.base
+    free_com_header(mut st, base, 3u32)
+    while !obj.named.is_empty() {
+        if (try obj.named.pop()).ok() is .Some(it) { pv_release_val(mut st, it.val) }
+    }
+    while !obj.keyed.is_empty() {
+        if (try obj.keyed.pop()).ok() is .Some(it) { pv_release_val(mut st, it.val) }
+    }
+    0u32
+}
+
+priv fn dispatch_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
+    let .Some(entry) = lookup_com(st, a.rcx, KIND_PROP_STORE) else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => { // GetCount
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else if st.prop_stores.get_view(entry.id) is .Some(v) {
+                let _ = guest_wr_u32(a.rdx, v.keyed.len().to_u32())
+                S_OK
+            } else { E_INVALIDARG }
+        }
+        4u32 => { // GetAt
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, PROPERTYKEY_SIZE) { E_POINTER }
+            else if st.prop_stores.get_view(entry.id) is .Some(v) {
+                let idx = a.u32(1u64).to_u64()
+                if idx >= v.keyed.len() { E_INVALIDARG }
+                else {
+                    let _ = write_guid(a.r8, v.keyed[idx].fmtid)
+                    let _ = guest_wr_u32(a.r8 + 16u64, v.keyed[idx].pid)
+                    S_OK
+                }
+            } else { E_INVALIDARG }
+        }
+        5u32 => { // GetValue
+            if a.rdx == 0u64 || a.r8 == 0u64 { E_POINTER }
+            else if !readable(a.rdx, PROPERTYKEY_SIZE) { E_POINTER }
+            else {
+                let fmtid = read_guid(a.rdx) ?? GUID_ZERO
+                let pid = guest_rd_u32(a.rdx + 16u64) ?? 0u32
+                let found_idx: i64 = -1i64
+                if st.prop_stores.get_view(entry.id) is .Some(v) {
+                    for i in 0u64..v.keyed.len() {
+                        if v.keyed[i].fmtid == fmtid && v.keyed[i].pid == pid {
+                            found_idx = i.cast_signed()
+                            break
+                        }
+                    }
+                }
+                if found_idx < 0i64 {
+                    pv_write_out(mut st, a.r8, pv_empty())
+                } else {
+                    let .Some(obj) = st.prop_stores.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                    let r = pv_write_out(mut st, a.r8, obj.keyed[found_idx.cast_unsigned()].val)
+                    st.prop_stores.insert(entry.id, move obj)
+                    r
+                }
+            }
+        }
+        6u32 => { // SetValue
+            if a.rdx == 0u64 || a.r8 == 0u64 { E_POINTER }
+            else if !readable(a.rdx, PROPERTYKEY_SIZE) { E_POINTER }
+            else {
+                let fmtid = read_guid(a.rdx) ?? GUID_ZERO
+                let pid = guest_rd_u32(a.rdx + 16u64) ?? 0u32
+                match pv_capture(mut st, a.r8) {
+                    .Err(e) => e
+                    .Ok(val) => {
+                        let .Some(obj) = st.prop_stores.remove(entry.id) else {
+                            pv_release_val(mut st, val)
+                            return hr_to_rax(E_INVALIDARG)
+                        }
+                        if obj.readonly {
+                            st.prop_stores.insert(entry.id, move obj)
+                            pv_release_val(mut st, val)
+                            return hr_to_rax(STG_E_ACCESSDENIED)
+                        }
+                        let pos: i64 = -1i64
+                        for i in 0u64..obj.keyed.len() {
+                            if obj.keyed[i].fmtid == fmtid && obj.keyed[i].pid == pid {
+                                pos = i.cast_signed()
+                                break
+                            }
+                        }
+                        let old_unk: u64 = 0u64
+                        if pos >= 0i64 {
+                            let idx = pos.cast_unsigned()
+                            if obj.keyed[idx].val.vt == VT_UNKNOWN { old_unk = obj.keyed[idx].val.raw_lo }
+                            obj.keyed[idx].val = move val
+                        } else {
+                            obj.keyed.push(KeyedPropEntry { fmtid, pid, val: move val })
+                        }
+                        st.prop_stores.insert(entry.id, move obj)
+                        if old_unk != 0u64 { com_release(mut st, old_unk) }
+                        S_OK
+                    }
+                }
+            }
+        }
+        7u32 => { // Commit
+            if st.prop_stores.get_view(entry.id) is .Some(v) {
+                if v.readonly { STG_E_ACCESSDENIED } else { S_OK }
+            } else { E_INVALIDARG }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_named_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
+    let .Some(entry) = lookup_com(st, a.rcx, KIND_PROP_STORE) else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => { // GetNamedValue
+            if a.rdx == 0u64 || a.r8 == 0u64 { E_POINTER }
+            else {
+                let key = match read_guest_wide_checked(a.rdx, 65_536u64) {
+                    .Ok(s) => move s
+                    .Err(e) => return hr_to_rax(e)
+                }
+                let found_idx: i64 = -1i64
+                if st.prop_stores.get_view(entry.id) is .Some(v) {
+                    for i in 0u64..v.named.len() {
+                        if ascii_eq_ci(v.named[i].name, key) {
+                            found_idx = i.cast_signed()
+                            break
+                        }
+                    }
+                }
+                if found_idx < 0i64 {
+                    pv_write_out(mut st, a.r8, pv_empty())
+                } else {
+                    let .Some(obj) = st.prop_stores.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+                    let r = pv_write_out(mut st, a.r8, obj.named[found_idx.cast_unsigned()].val)
+                    st.prop_stores.insert(entry.id, move obj)
+                    r
+                }
+            }
+        }
+        4u32 => { // SetNamedValue
+            if a.rdx == 0u64 || a.r8 == 0u64 { E_POINTER }
+            else {
+                let key = match read_guest_wide_checked(a.rdx, 65_536u64) {
+                    .Ok(s) => move s
+                    .Err(e) => return hr_to_rax(e)
+                }
+                let val = match pv_capture(mut st, a.r8) {
+                    .Ok(v) => move v
+                    .Err(e) => return hr_to_rax(e)
+                }
+                let .Some(obj) = st.prop_stores.remove(entry.id) else {
+                    pv_release_val(mut st, val)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                if obj.readonly {
+                    st.prop_stores.insert(entry.id, move obj)
+                    pv_release_val(mut st, val)
+                    return hr_to_rax(STG_E_ACCESSDENIED)
+                }
+                let pos: i64 = -1i64
+                for i in 0u64..obj.named.len() {
+                    if ascii_eq_ci(obj.named[i].name, key) {
+                        pos = i.cast_signed()
+                        break
+                    }
+                }
+                let old_unk: u64 = 0u64
+                if pos >= 0i64 {
+                    let idx = pos.cast_unsigned()
+                    if obj.named[idx].val.vt == VT_UNKNOWN { old_unk = obj.named[idx].val.raw_lo }
+                    obj.named[idx].val = move val
+                } else {
+                    obj.named.push(NamedPropEntry { name: move key, val: move val })
+                }
+                st.prop_stores.insert(entry.id, move obj)
+                if old_unk != 0u64 { com_release(mut st, old_unk) }
+                S_OK
+            }
+        }
+        5u32 => { // GetNameCount
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else if st.prop_stores.get_view(entry.id) is .Some(v) {
+                let _ = guest_wr_u32(a.rdx, v.named.len().to_u32())
+                S_OK
+            } else { E_INVALIDARG }
+        }
+        6u32 => { // GetNameAt
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { E_POINTER }
+            else {
+                let idx = a.u32(1u64).to_u64()
+                let name_opt: Option<str> = if st.prop_stores.get_view(entry.id) is .Some(v) {
+                    if idx < v.named.len() { .Some(v.named[idx].name.clone()) } else { .None }
+                } else { return hr_to_rax(E_INVALIDARG) }
+                let .Some(nm) = name_opt else {
+                    write_null_out(a.r8)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                let units = win32_rt_base.utf8_to_utf16_units(nm)
+                match MfCoreHost.bstr_alloc_units(units.view_of()) {
+                    .Handled(bstr) => {
+                        let _ = guest_wr_u64(a.r8, bstr)
+                        if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+                    }
+                    .Unavailable => {
+                        write_null_out(a.r8)
+                        E_NOTIMPL
+                    }
+                }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_prop_store_caps_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(propstore_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return propstore_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return propstore_release(mut st, a.rcx).to_u64() }
+    if slot == 3u32 { // IsPropertyWritable
+        let .Some(entry) = lookup_com(st, a.rcx, KIND_PROP_STORE) else { return hr_to_rax(E_INVALIDARG) }
+        if st.prop_stores.get_view(entry.id) is .Some(v) {
+            return hr_to_rax(if v.readonly { S_FALSE } else { S_OK })
+        }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `mf.dll` factories
+// ---------------------------------------------------------------------------
+
+/// `STDAPI CreateNamedPropertyStore(INamedPropertyStore **ppStore);`
+pub fn mf_create_named_property_store(mut st: MfCoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    match MfCoreHost.create_memory_property_store(IID_INAMEDPROPERTYSTORE) {
+        .Handled { hr, ptr } => {
+            if hr >= 0 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => {
+            match propstore_create_local(mut st, true) {
+                .Ok(ptr) => { let _ = guest_wr_u64(out_va, ptr); S_OK }
+                .Err(hr) => hr
+            }
+        }
+    }
+}
+
+/// `MFCreateAC3MediaSink` / `MFCreateADTSMediaSink` (delegates to `mfmp4srcsnk` via host).
+pub fn mf_create_compressed_audio_sink(
+    st: MfCoreState,
+    kind: AudioSinkKind,
+    stream_va: u64,
+    audio_type_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va != 0u64 && writable_guest(st, out_va, 8u64) {
+        write_null_out(out_va)
+    }
+    if out_va == 0u64 || audio_type_va == 0u64 || !writable_guest(st, out_va, 8u64) {
+        return E_POINTER
+    }
+    match MfCoreHost.create_compressed_audio_sink(kind, stream_va, audio_type_va) {
+        .Handled { hr, ptr } => {
+            if hr >= 0 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+/// `STDAPI MFCreateASFStreamingMediaSink(IMFByteStream *pIByteStream, IMFMediaSink **ppIMediaSink);`
+/// Validates pointer & writable byte-stream capability, then delegates to `mfasfsrcsnk` via host
+/// (because `mfasfsrcsnk.dll` does not directly export `MFCreateASFStreamingMediaSink`).
+pub fn mf_create_asf_streaming_media_sink(
+    mut st: MfCoreState,
+    stream_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if stream_va == 0u64 { return E_POINTER }
+    let caps = match com_get_u32(mut st, stream_va, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    if (caps & MFBYTESTREAM_IS_WRITABLE) == 0u32 { return E_INVALIDARG }
+    match MfCoreHost.create_asf_streaming_media_sink(stream_va) {
+        .Handled { hr, ptr } => {
+            if hr >= 0 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+/// `STDAPI MFCreatePresentationDescriptorFromASFProfile(IMFASFProfile *pIProfile, IMFPresentationDescriptor **ppIPD);`
+pub fn mf_create_pd_from_asf_profile(
+    mut st: MfCoreState,
+    profile_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if profile_va == 0u64 || out_va == 0u64 || !writable_guest(st, out_va, 8u64) {
+        return E_POINTER
+    }
+    write_null_out(out_va)
+    let count = match com_get_u32(mut st, profile_va, 33u32) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    if count > 127u32 { return MF_E_INVALIDSTREAMNUMBER }
+    let seen = U128Mask.zero()
+    let descs: Vec<u64> = []
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return E_OUTOFMEMORY }
+    let err_hr: i32 = S_OK
+    for i in 0u32..count {
+        let _ = guest_wr_u16(sc, 0u16)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let hr = com_call_hr(mut st, profile_va, 34u32, [i.to_u64(), sc, sc + 8u64])
+        let num = guest_rd_u16(sc) ?? 0u16
+        let cfg = guest_rd_u64(sc + 8u64) ?? 0u64
+        if hr < 0 {
+            if cfg != 0u64 { com_release(mut st, cfg) }
+            err_hr = hr
+            break
+        }
+        if cfg == 0u64 {
+            err_hr = E_UNEXPECTED
+            break
+        }
+        if num < 1u16 || num > 127u16 {
+            com_release(mut st, cfg)
+            err_hr = MF_E_INVALIDSTREAMNUMBER
+            break
+        }
+        let bit = U128Mask.bit(num.to_u32()) ?? U128Mask.zero()
+        if seen.intersects(bit) {
+            com_release(mut st, cfg)
+            err_hr = MF_E_INVALIDSTREAMNUMBER
+            break
+        }
+        seen = seen.or(bit)
+        let mt = match com_get_ptr_0(mut st, cfg, 36u32) {
+            .Ok(m) => m
+            .Err(e) => {
+                com_release(mut st, cfg)
+                err_hr = e
+                break
+            }
+        }
+        com_release(mut st, cfg)
+        let sd = match unwrap_host_ptr(MfCoreHost.mf_create_stream_descriptor(num.to_u32(), mt)) {
+            .Ok(s) => s
+            .Err(e) => {
+                com_release(mut st, mt)
+                err_hr = e
+                break
+            }
+        }
+        let handler = match com_get_ptr_0(mut st, sd, 34u32) {
+            .Ok(h) => h
+            .Err(e) => {
+                com_release(mut st, sd)
+                com_release(mut st, mt)
+                err_hr = e
+                break
+            }
+        }
+        let shr = com_call_hr(mut st, handler, 6u32, [mt])
+        com_release(mut st, handler)
+        com_release(mut st, mt)
+        if shr < 0 {
+            com_release(mut st, sd)
+            err_hr = shr
+            break
+        }
+        descs.push(sd)
+    }
+    scratch_free(mut st, sc)
+    if err_hr < 0 {
+        for j in 0u64..descs.len() { com_release(mut st, descs[j]) }
+        return err_hr
+    }
+    let res = MfCoreHost.mf_create_presentation_descriptor(descs.view_of())
+    for j in 0u64..descs.len() { com_release(mut st, descs[j]) }
+    match res {
+        .Handled { hr, ptr } => {
+            if hr >= 0 { let _ = guest_wr_u64(out_va, ptr) }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}

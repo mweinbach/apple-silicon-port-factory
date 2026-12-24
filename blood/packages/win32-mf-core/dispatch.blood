@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/mf.rs
+// (Wine 12.0-rc2 dlls/mf/mf.spec).
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 ABI dispatcher for all `18` local `mf.dll` `.FnPtr` exports and all
+/// `34` internal COM vtable interfaces (`[0xFFFF_4000_3300_0000, 0xFFFF_4000_3400_0000)`).
+namespace win32_mf_core
+
+priv fn dispatch_export_id(
+    mut st: MfCoreState,
+    id: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    match id {
+        0u32 => mf_create_named_property_store(mut st, a.rcx) // CreateNamedPropertyStore
+        1u32 => mf_create_compressed_audio_sink(st, .Ac3, a.rcx, a.rdx, a.r8) // MFCreateAC3MediaSink
+        2u32 => mf_create_compressed_audio_sink(st, .Adts, a.rcx, a.rdx, a.r8) // MFCreateADTSMediaSink
+        3u32 => mf_create_asf_byte_stream_plugin(mut st, a.rcx, a.rdx) // MFCreateASFByteStreamPlugin
+        4u32 => mf_create_asf_indexer_byte_stream(mut st, a.rcx, a.rdx, a.r8) // MFCreateASFIndexerByteStream
+        5u32 => mf_create_asf_stream_selector(mut st, a.rcx, a.rdx) // MFCreateASFStreamSelector
+        6u32 => mf_create_asf_streaming_media_sink(mut st, a.rcx, a.rdx) // MFCreateASFStreamingMediaSink
+        7u32 => mf_create_credential_cache(mut st, a.rcx) // MFCreateCredentialCache
+        8u32 => mf_create_device_source(mut st, a.rcx, a.rdx) // MFCreateDeviceSource
+        9u32 => mf_create_device_source_activate(mut st, a.rcx, a.rdx) // MFCreateDeviceSourceActivate
+        10u32 => mf_create_http_scheme_plugin(mut st, a.rcx, a.rdx) // MFCreateHttpSchemePlugin
+        11u32 => mf_create_mp3_byte_stream_plugin(mut st, a.rcx, a.rdx) // MFCreateMP3ByteStreamPlugin
+        12u32 => mf_create_pd_from_asf_profile(mut st, a.rcx, a.rdx) // MFCreatePresentationDescriptorFromASFProfile
+        13u32 => mf_create_secure_http_scheme_plugin(mut st, a.rcx, a.rdx) // MFCreateSecureHttpSchemePlugin
+        14u32 => mf_create_sequencer_source(mut st, a.rcx, a.rdx) // MFCreateSequencerSource
+        15u32 => mf_create_wma_encoder_activate(mut st, a.rcx, a.rdx, a.r8) // MFCreateWMAEncoderActivate
+        16u32 => mf_create_wmv_encoder_activate(mut st, a.rcx, a.rdx, a.r8) // MFCreateWMVEncoderActivate
+        17u32 => mf_enum_device_sources(mut st, a.rcx, a.rdx, a.r8) // MFEnumDeviceSources
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dispatch_shared_prop_store(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.com_map.lookup(a.rcx) is .Some(e) {
+        if e.kind == KIND_ENCODER { return encoder_prop_store_slot(mut st, slot, a) }
+    }
+    dispatch_prop_store_slot(mut st, slot, a)
+}
+
+priv fn dispatch_shared_shutdown(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.com_map.lookup(a.rcx) is .Some(e) {
+        if e.kind == KIND_ENCODER { return encoder_shutdown_slot(mut st, slot, a) }
+    }
+    device_shutdown_slot(mut st, slot, a)
+}
+
+pub fn dispatch_com_vtable(
+    mut st: MfCoreState,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.destroyed { return hr_to_rax(E_INVALIDARG) }
+    match iface {
+        0u32 => dispatch_named_prop_store_slot(mut st, slot, a)
+        1u32 => dispatch_shared_prop_store(mut st, slot, a)
+        2u32 => dispatch_prop_store_caps_slot(mut st, slot, a)
+        3u32 => dispatch_cred_cache_slot(mut st, slot, a)
+        4u32 => dispatch_credential_slot(mut st, slot, a)
+        5u32 => dispatch_asf_selector_slot(mut st, slot, a)
+        6u32 => dispatch_index_stream_slot(mut st, slot, a)
+        7u32 => dispatch_asf_plugin_slot(mut st, slot, a)
+        8u32 => dispatch_cancel_cookie_slot(mut st, slot, a)
+        9u32 => dispatch_bridge_cb_slot(mut st, slot, a)
+        10u32 => dispatch_delivery_cb_slot(mut st, slot, a)
+        11u32 => dispatch_guarded_stream_slot(mut st, slot, a)
+        12u32 => dispatch_http_scheme_slot(mut st, slot, a)
+        13u32 => dispatch_http_work_slot(mut st, slot, a)
+        14u32 => dispatch_ro_stream_slot(mut st, slot, a)
+        15u32 => dispatch_activate_slot(mut st, slot, a)
+        16u32 => dispatch_encoder_mft_slot(mut st, slot, a)
+        17u32 => dispatch_shared_shutdown(mut st, slot, a)
+        18u32 => dispatch_device_source_slot(mut st, slot, a)
+        19u32 => dispatch_device_stream_slot(mut st, slot, a)
+        20u32 => dispatch_device_work_slot(mut st, slot, a)
+        21u32 => dispatch_seq_primary_slot(mut st, slot, a)
+        22u32 => dispatch_seq_source_slot(mut st, slot, a)
+        23u32 => dispatch_seq_topo_slot(mut st, slot, a)
+        24u32 => dispatch_seq_pres_slot(mut st, slot, a)
+        25u32 => dispatch_seq_service_slot(mut st, slot, a)
+        26u32 => dispatch_seq_stream_slot(mut st, slot, a)
+        27u32 => dispatch_seq_listener_slot(mut st, slot, a)
+        28u32 => dispatch_exposed_sd_slot(mut st, slot, a)
+        29u32 => dispatch_mp3_plugin_slot(mut st, slot, a)
+        30u32 => dispatch_mp3_source_slot(mut st, slot, a)
+        31u32 => dispatch_mp3_stream_slot(mut st, slot, a)
+        32u32 => dispatch_mp3_work_slot(mut st, slot, a)
+        33u32 => dispatch_owned_async_result_slot(mut st, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch a primary local export by dense ID (`0..18`) with active `MfCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: MfCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(hr_to_rax(dispatch_export_id(mut st, id, a)))
+}
+
+/// Dispatch a primary local export by dense ID (`0..18`) with `MfCoreHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: MfCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export VA (relative to `base`/`stride`) or COM vtable token
+/// with active `MfCoreHost`. Returns `.None` when `st.destroyed` or out of band.
+pub fn dispatch_va_at_with_host(
+    mut st: MfCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return .Some(hr_to_rax(dispatch_export_id(mut st, id, a)))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch relative to `(base, stride)` with `MfCoreHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: MfCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
+/// DISPATCH_STRIDE)` with active `MfCoreHost`. Returns `.None` when destroyed or
+/// outside this package's band.
+pub fn dispatch_va_with_host(
+    mut st: MfCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic export VA or COM vtable token with `MfCoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: MfCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCoreHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias matching `dispatch_token` in sibling Wave W2/W3 packages.
+pub fn dispatch_token(
+    mut st: MfCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Alias matching `dispatch_token_with_host` in sibling Wave W2/W3 packages.
+pub fn dispatch_token_with_host(
+    mut st: MfCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name with `MfCoreHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: MfCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch directly from a `win32_abi_core.Context` snapshot (including `xmm0..xmm3`).
+pub fn dispatch_context_with_host(
+    mut st: MfCoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with `MfCoreHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: MfCoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_context(ctx))
+}

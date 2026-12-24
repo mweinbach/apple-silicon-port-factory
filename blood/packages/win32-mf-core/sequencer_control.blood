@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/sequencer.rs, sequencer/control.rs,
+// sequencer/events.rs, sequencer/segments.rs, and sequencer/stream.rs.
+// Upstream Wine 12.0-rc2 include/mfidl.idl and dlls/mf/topology.c:
+// Copyright 2017 Nikolay Sivov, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Sequencer source COM interface dispatchers (`SeqStream`, `SeqListener`,
+/// `IMFSequencerSource`, `IMFMediaSource`, topology/presentation providers,
+/// `IMFGetService`/`IMFGetMultipleServiceProviders`) and `MFCreateSequencerSource`.
+namespace win32_mf_core
+
+priv fn dispatch_seq_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQ_STREAM) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFMEDIASTREAM && iid != IID_IMFMEDIAEVENTGENERATOR { return hr_to_rax(E_NOINTERFACE) }
+        if st.seq_streams.remove(e.id) is .Some(s_c) { let s = s_c; s.refs += 1u32; st.seq_streams.insert(e.id, s) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.seq_streams.remove(e.id) is .Some(s_c) { let s = s_c;
+            s.refs += 1u32; let r = s.refs; st.seq_streams.insert(e.id, s); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(s) = st.seq_streams.remove(e.id) else { return 0u64 }
+        if s.refs > 1u32 { s.refs -= 1u32; let r = s.refs; st.seq_streams.insert(e.id, s); return r.to_u64() }
+        free_com_header(mut st, s.base, 1u32)
+        if st.sequencers.remove(s.seq_id) is .Some(sq) {
+            if sq.stream_map.lookup(s.descriptor_va) is .Some(cur_sid) {
+                if cur_sid == e.id { let _ = sq.stream_map.remove(s.descriptor_va) }
+            }
+            st.sequencers.insert(s.seq_id, move sq)
+        }
+        com_release(mut st, s.child_va)
+        com_release(mut st, s.descriptor_va)
+        return 0u64
+    }
+    let (seq_id, seg_id, child, sd) = if st.seq_streams.get_view(e.id) is .Some(s) {
+        (s.seq_id, s.seg_id, s.child_va, s.descriptor_va)
+    } else { return hr_to_rax(MF_E_SHUTDOWN) }
+    let (is_sd, sq_base, cur_ok) = if st.sequencers.get_view(seq_id) is .Some(sq) {
+        (sq.shutdown, sq.base, sq.has_current && sq.current_seg_id == seg_id)
+    } else { (true, 0u64, false) }
+    let hr = match slot {
+        3u32 => if is_sd { MF_E_SHUTDOWN } else { com_call_hr(mut st, child, 3u32, [a.u32(1u64).to_u64(), a.r8]) }
+        4u32 => if is_sd { MF_E_SHUTDOWN } else { com_call_hr(mut st, child, 4u32, [a.rdx, a.r8]) }
+        5u32 => if is_sd { MF_E_SHUTDOWN } else { com_call_hr(mut st, child, 5u32, [a.rdx, a.r8]) }
+        6u32 => if is_sd { MF_E_SHUTDOWN } else { com_call_hr(mut st, child, 6u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)]) }
+        7u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if is_sd { MF_E_SHUTDOWN }
+                else {
+                    if st.sequencers.remove(seq_id) is .Some(sq) { sq.refs += 1u32; st.sequencers.insert(seq_id, move sq) }
+                    let _ = guest_wr_u64(a.rdx, sq_base + 8u64)
+                    S_OK
+                }
+            }
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if is_sd { MF_E_SHUTDOWN }
+                else { com_add_ref(mut st, sd); let _ = guest_wr_u64(a.rdx, sd); S_OK }
+            }
+        }
+        9u32 => if is_sd { MF_E_SHUTDOWN } else if !cur_ok { MF_E_INVALIDREQUEST } else { com_call_hr(mut st, child, 9u32, [a.rdx]) }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_seq_listener_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQ_LISTENER) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.seq_listeners.remove(e.id) is .Some(l_c) { let l = l_c; l.refs += 1u32; st.seq_listeners.insert(e.id, l) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.seq_listeners.remove(e.id) is .Some(l_c) { let l = l_c;
+                l.refs += 1u32; let r = l.refs; st.seq_listeners.insert(e.id, l); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(l) = st.seq_listeners.remove(e.id) else { return 0u64 }
+            if l.refs > 1u32 { l.refs -= 1u32; let r = l.refs; st.seq_listeners.insert(e.id, l); return r.to_u64() }
+            free_com_header(mut st, l.base, 1u32)
+            if l.topology_va != 0u64 { com_release(mut st, l.topology_va) }
+            0u64
+        }
+        3u32 => hr_to_rax(E_NOTIMPL)
+        4u32 => {
+            let (seq_id, is_upd, bid, uid, topo) = if st.seq_listeners.get_view(e.id) is .Some(l) {
+                (l.seq_id, l.is_update, l.backend_id, l.update_id, l.topology_va)
+            } else { return hr_to_rax(MF_E_SHUTDOWN) }
+            if !st.sequencers.contains(seq_id) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if is_upd {
+                com_add_ref(mut st, topo)
+                let job = SeqJob { is_update: true, backend_id: 0u32, event_ok: false, event_va: 0u64, event_hr: S_OK, update_id: uid, topology_va: topo }
+                seq_push_job(mut st, seq_id, job)
+                return hr_to_rax(S_OK)
+            }
+            let bsrc = if st.sequencers.get_view(seq_id) is .Some(sq) {
+                let bi = seq_find_backend(sq.backends.view_of(), bid)
+                if bi < 0i64 { return hr_to_rax(MF_E_SHUTDOWN) }
+                sq.backends[bi.cast_unsigned()].source_va
+            } else { return hr_to_rax(MF_E_SHUTDOWN) }
+            let ev_res = com_get_ptr_1(mut st, bsrc, 5u32, a.rdx)
+            let (ok, eva, ehr) = match ev_res { .Ok(v) => (true, v, S_OK), .Err(hr) => (false, 0u64, hr) }
+            seq_push_job(mut st, seq_id, SeqJob { is_update: false, backend_id: bid, event_ok: ok, event_va: eva, event_hr: ehr, update_id: 0u32, topology_va: 0u64 })
+            let still_live = if st.sequencers.get_view(seq_id) is .Some(sq) { !sq.shutdown } else { false }
+            if ok && still_live {
+                let rhr = com_call_hr(mut st, bsrc, 4u32, [e.base, 0u64])
+                if rhr < 0 {
+                    if st.sequencers.remove(seq_id) is .Some(sq) {
+                        let bi = seq_find_backend(sq.backends.view_of(), bid)
+                        if bi >= 0i64 { sq.backends[bi.cast_unsigned()].subscribed = false }
+                        st.sequencers.insert(seq_id, move sq)
+                    }
+                    seq_push_job(mut st, seq_id, SeqJob { is_update: false, backend_id: bid, event_ok: false, event_va: 0u64, event_hr: rhr, update_id: 0u32, topology_va: 0u64 })
+                }
+            } else if st.sequencers.remove(seq_id) is .Some(sq) {
+                let bi = seq_find_backend(sq.backends.view_of(), bid)
+                if bi >= 0i64 { sq.backends[bi.cast_unsigned()].subscribed = false }
+                st.sequencers.insert(seq_id, move sq)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn seq_push_job(mut st: MfCoreState, seq_id: u32, job: SeqJob) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let run = false
+    if st.sequencers.remove(seq_id) is .Some(sq) {
+        if sq.shutdown {
+            st.sequencers.insert(seq_id, move sq)
+            if job.is_update && job.topology_va != 0u64 { com_release(mut st, job.topology_va) }
+            if !job.is_update && job.event_ok && job.event_va != 0u64 { com_release(mut st, job.event_va) }
+            return
+        }
+        sq.jobs.push(job)
+        if !sq.busy { sq.busy = true; run = true }
+        st.sequencers.insert(seq_id, move sq)
+    }
+    if run { seq_drain(mut st, seq_id) }
+}
+
+// ---------------------------------------------------------------------------
+// Sequencer `IUnknown` & 5 interface views
+// ---------------------------------------------------------------------------
+
+priv fn seq_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Some(e) = lookup_com(st, this_va, KIND_SEQUENCER) else { return E_INVALIDARG }
+    let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFSEQUENCERSOURCE { 0u64 }
+        else if iid == IID_IMFMEDIASOURCE || iid == IID_IMFMEDIAEVENTGENERATOR { 8u64 }
+        else if iid == IID_IMFTOPOLOGYPROVIDER { 16u64 }
+        else if iid == IID_IMFPRESENTATIONPROVIDER { 24u64 }
+        else if iid == IID_IMFGETSERVICE || iid == IID_IMFGETMULTIPLESERVICEPROVIDERS { 32u64 }
+        else { return E_NOINTERFACE }
+    if st.sequencers.remove(e.id) is .Some(sq) { sq.refs += 1u32; st.sequencers.insert(e.id, move sq) }
+    let _ = guest_wr_u64(ppv_va, e.base + off)
+    S_OK
+}
+
+priv fn seq_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_SEQUENCER) else { return 0u32 }
+    if st.sequencers.remove(e.id) is .Some(sq) {
+        sq.refs += 1u32; let r = sq.refs; st.sequencers.insert(e.id, move sq); r
+    } else { 0u32 }
+}
+
+priv fn seq_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_SEQUENCER) else { return 0u32 }
+    let .Some(sq) = st.sequencers.remove(e.id) else { return 0u32 }
+    if sq.refs > 1u32 { sq.refs -= 1u32; let r = sq.refs; st.sequencers.insert(e.id, move sq); return r }
+    free_com_header(mut st, sq.base, 5u32)
+    com_release(mut st, sq.events_va)
+    if sq.detached_current is .Some(dc) { seq_release_segment(mut st, dc) }
+    while !sq.entries.is_empty() {
+        if (try sq.entries.pop()).ok() is .Some(s) { seq_release_segment(mut st, s) }
+    }
+    while !sq.backends.is_empty() {
+        if (try sq.backends.pop()).ok() is .Some(b) {
+            com_release(mut st, b.source_va); com_release(mut st, b.master_va)
+            for i in 0u64..b.members.len() { com_release(mut st, b.members[i].source_va) }
+        }
+    }
+    for i in 0u64..sq.canceled.len() { com_release(mut st, sq.canceled[i].first_sd_va) }
+    0u32
+}
+
+priv fn dispatch_seq_primary_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQUENCER) else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => { // AppendTopology(topology, flags, out_id)
+            let topo = a.rdx; let fl = a.u32(2u64); let out_va = a.r9
+            if out_va == 0u64 || !writable_guest(st, out_va, 4u64) { E_POINTER }
+            else {
+                let _ = guest_wr_u32(out_va, SEQ_INVALID_ID)
+                if topo == 0u64 || (fl & (SEQ_FLAG_LAST ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+                else {
+                    let ehr = seq_enter_edit(mut st, e.id)
+                    if ehr < 0 { ehr }
+                    else {
+                        let new_id = if st.sequencers.get_view(e.id) is .Some(sq) {
+                            if sq.next_seg_id == SEQ_INVALID_ID { SEQ_INVALID_ID } else { sq.next_seg_id }
+                        } else { SEQ_INVALID_ID }
+                        let rhr = if new_id == SEQ_INVALID_ID { E_OUTOFMEMORY }
+                        else {
+                            match seq_build_segment(mut st, e.id, new_id, topo, (fl & SEQ_FLAG_LAST) != 0u32) {
+                                .Err(er) => er
+                                .Ok(seg) => {
+                                    if st.sequencers.remove(e.id) is .Some(sq) {
+                                        if sq.shutdown {
+                                            st.sequencers.insert(e.id, move sq)
+                                            seq_release_segment(mut st, seg)
+                                            MF_E_SHUTDOWN
+                                        } else {
+                                            sq.next_seg_id += 1u32
+                                            sq.entries.push(move seg)
+                                            st.sequencers.insert(e.id, move sq)
+                                            let _ = guest_wr_u32(out_va, new_id)
+                                            seq_refresh(mut st, e.id)
+                                        }
+                                    } else { seq_release_segment(mut st, seg); MF_E_SHUTDOWN }
+                                }
+                            }
+                        }
+                        seq_drain(mut st, e.id)
+                        rhr
+                    }
+                }
+            }
+        }
+        4u32 => { // DeleteTopology(id)
+            let target_id = a.u32(1u64)
+            let ehr = seq_enter_edit(mut st, e.id)
+            if ehr < 0 { ehr }
+            else {
+                let removed_opt: Option<SeqSegment> = .None
+                let was_running = false
+                let was_last = false
+                let ev_q: u64 = 0u64
+                let rhr = S_OK
+                if st.sequencers.remove(e.id) is .Some(sq) {
+                    ev_q = sq.events_va
+                    let ei = seq_find_entry(sq.entries.view_of(), target_id)
+                    if sq.shutdown { rhr = MF_E_SHUTDOWN }
+                    else if ei < 0i64 { rhr = MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID }
+                    else {
+                        let idx = ei.cast_unsigned()
+                        if sq.has_current && sq.current_seg_id == target_id {
+                            was_running = sq.phase != SEQ_PHASE_STOPPED
+                            sq.phase = SEQ_PHASE_STOPPED
+                            sq.has_current = false; sq.current_seg_id = 0u32
+                            sq.has_preroll = false; sq.preroll_seg_id = 0u32
+                        }
+                        // Remove entry at `idx` preserving order.
+                        let tail: Vec<SeqSegment> = []
+                        while sq.entries.len() > idx + 1u64 {
+                            if (try sq.entries.pop()).ok() is .Some(x) { tail.push(move x) }
+                        }
+                        if (try sq.entries.pop()).ok() is .Some(rem) {
+                            was_last = rem.last
+                            removed_opt = .Some(move rem)
+                        }
+                        while !tail.is_empty() {
+                            if (try tail.pop()).ok() is .Some(x) { sq.entries.push(move x) }
+                        }
+                    }
+                    st.sequencers.insert(e.id, move sq)
+                } else { rhr = MF_E_SHUTDOWN }
+                if removed_opt is .Some(rem) {
+                    let fsd = if !rem.streams.is_empty() { rem.streams[0u64].descriptor_va } else { 0u64 }
+                    let rbid = rem.backend_id
+                    seq_remember_canceled(mut st, e.id, fsd, rem.id)
+                    seq_release_segment(mut st, rem)
+                    if was_running {
+                        let bsrc = if st.sequencers.get_view(e.id) is .Some(sq2) {
+                            let bi = seq_find_backend(sq2.backends.view_of(), rbid)
+                            if bi >= 0i64 { sq2.backends[bi.cast_unsigned()].source_va } else { 0u64 }
+                        } else { 0u64 }
+                        if bsrc != 0u64 {
+                            let shr = com_call_hr(mut st, bsrc, 10u32, [])
+                            if shr < 0 && shr != MF_E_INVALID_STATE_TRANSITION { rhr = shr }
+                        }
+                        if rhr >= 0 {
+                            rhr = if was_last { host_queue_event_var(mut st, ev_q, ME_END_OF_PRESENTATION, S_OK, 0u64) }
+                                else { seq_end_segment_event(mut st, ev_q, false) }
+                        }
+                    }
+                    if rhr >= 0 { rhr = seq_refresh(mut st, e.id) }
+                }
+                seq_drain(mut st, e.id)
+                rhr
+            }
+        }
+        5u32 => { // GetPresentationContext(pd, pId, ppTopology)
+            let pd = a.rdx; let id_va = a.r8; let out_va = a.r9
+            if id_va != 0u64 && writable_guest(st, id_va, 4u64) { let _ = guest_wr_u32(id_va, SEQ_INVALID_ID) }
+            if out_va != 0u64 && writable_guest(st, out_va, 8u64) { write_null_out(out_va) }
+            match seq_context_lookup(mut st, e.id, pd) {
+                .Err(er) => er
+                .Ok((false, old_id)) => {
+                    if id_va != 0u64 { let _ = guest_wr_u32(id_va, old_id) }
+                    MF_S_SEQUENCER_CONTEXT_CANCELED
+                }
+                .Ok((true, seg_id)) => {
+                    if id_va != 0u64 { let _ = guest_wr_u32(id_va, seg_id) }
+                    if out_va != 0u64 {
+                        if seq_get_segment_info(st, e.id, seg_id) is .Some((_, orig, _, _, _)) {
+                            com_add_ref(mut st, orig)
+                            let _ = guest_wr_u64(out_va, orig)
+                        }
+                    }
+                    S_OK
+                }
+            }
+        }
+        6u32 => { // UpdateTopology(id, topology)
+            let target_id = a.u32(1u64); let topo = a.r8
+            if st.sequencers.get_view(e.id) is .Some(sq) {
+                if sq.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+                if seq_find_entry(sq.entries.view_of(), target_id) < 0i64 { return hr_to_rax(MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID) }
+            } else { return hr_to_rax(MF_E_SHUTDOWN) }
+            if topo == 0u64 { E_INVALIDARG }
+            else {
+                let .Some(lid) = alloc_obj_id(mut st) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let .Some(lva) = alloc_com_header(mut st, KIND_SEQ_LISTENER, lid, [VT_SEQ_LISTENER]) else { return hr_to_rax(E_OUTOFMEMORY) }
+                com_add_ref(mut st, topo)
+                st.seq_listeners.insert(lid, SeqListenerObj { base: lva, refs: 1u32, seq_id: e.id, is_update: true, backend_id: 0u32, update_id: target_id, topology_va: topo })
+                let whr = unwrap_host_hr(MfCoreHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_STANDARD, lva, 0u64))
+                com_release(mut st, lva)
+                whr
+            }
+        }
+        7u32 => { // UpdateTopologyFlags(id, flags)
+            let target_id = a.u32(1u64); let fl = a.u32(2u64)
+            if (fl & (SEQ_FLAG_LAST ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+            else {
+                let ehr = seq_enter_edit(mut st, e.id)
+                if ehr < 0 { ehr }
+                else {
+                    let rhr = S_OK
+                    if st.sequencers.remove(e.id) is .Some(sq) {
+                        let ei = seq_find_entry(sq.entries.view_of(), target_id)
+                        if sq.shutdown { rhr = MF_E_SHUTDOWN }
+                        else if ei < 0i64 { rhr = MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID }
+                        else { sq.entries[ei.cast_unsigned()].last = (fl & SEQ_FLAG_LAST) != 0u32 }
+                        st.sequencers.insert(e.id, move sq)
+                    } else { rhr = MF_E_SHUTDOWN }
+                    if rhr >= 0 { rhr = seq_refresh(mut st, e.id) }
+                    seq_drain(mut st, e.id)
+                    rhr
+                }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_seq_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQUENCER) else { return hr_to_rax(E_INVALIDARG) }
+    let (is_sd, ev_q) = if st.sequencers.get_view(e.id) is .Some(sq) { (sq.shutdown, sq.events_va) } else { return hr_to_rax(MF_E_SHUTDOWN) }
+    let hr = match slot {
+        3u32 => if is_sd { MF_E_SHUTDOWN } else { host_event_queue_get(mut st, ev_q, a.u32(1u64), a.r8) }
+        4u32 => if is_sd { MF_E_SHUTDOWN } else { host_event_queue_begin(mut st, ev_q, a.rdx, a.r8) }
+        5u32 => if is_sd { MF_E_SHUTDOWN } else { host_event_queue_end(mut st, ev_q, a.rdx, a.r8) }
+        6u32 => if is_sd { MF_E_SHUTDOWN } else { host_event_queue_queue(mut st, ev_q, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64)) }
+        7u32 => { // GetCharacteristics
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else if is_sd { MF_E_SHUTDOWN }
+            else {
+                let bsrcs: Vec<u64> = []
+                if st.sequencers.get_view(e.id) is .Some(sq) {
+                    for i in 0u64..sq.entries.len() {
+                        let bi = seq_find_backend(sq.backends.view_of(), sq.entries[i].backend_id)
+                        if bi >= 0i64 { bsrcs.push(sq.backends[bi.cast_unsigned()].source_va) }
+                    }
+                }
+                let supported = if bsrcs.is_empty() { 0u32 } else { 0xE6u32 }
+                let flags = 0x10u32 // MFMEDIASOURCE_HAS_MULTIPLE_PRESENTATIONS
+                let rhr = S_OK
+                for i in 0u64..bsrcs.len() {
+                    match com_get_u32(mut st, bsrcs[i], 7u32) {
+                        .Ok(m) => { supported = supported & m; flags = flags | (m & 9u32) }
+                        .Err(er) => { rhr = er; break }
+                    }
+                }
+                if rhr >= 0 { let _ = guest_wr_u32(a.rdx, flags | supported) }
+                rhr
+            }
+        }
+        8u32 => { // CreatePresentationDescriptor
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                let cid = if st.sequencers.get_view(e.id) is .Some(sq) {
+                    if sq.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+                    if sq.has_current { sq.current_seg_id }
+                    else if !sq.entries.is_empty() { sq.entries[0u64].id }
+                    else { return hr_to_rax(MF_E_NOT_INITIALIZED) }
+                } else { return hr_to_rax(MF_E_SHUTDOWN) }
+                let .Some((_, _, _, master, _)) = seq_get_segment_info(st, e.id, cid) else { return hr_to_rax(MF_E_NOT_INITIALIZED) }
+                match com_get_ptr_0(mut st, master, 37u32) {
+                    .Ok(pd) => { let _ = guest_wr_u64(a.rdx, pd); S_OK }
+                    .Err(er) => er
+                }
+            }
+        }
+        9u32 => { // Start(pd, format, position)
+            let ehr = seq_enter_edit(mut st, e.id)
+            if ehr < 0 { ehr }
+            else {
+                let rhr = seq_play(mut st, e.id, a.rdx, a.r8, a.r9)
+                seq_drain(mut st, e.id)
+                rhr
+            }
+        }
+        10u32 | 11u32 => { // Stop / Pause
+            let target_phase = if slot == 10u32 { SEQ_PHASE_STOPPED } else { SEQ_PHASE_PAUSED }
+            let ehr = seq_enter_edit(mut st, e.id)
+            if ehr < 0 { ehr }
+            else {
+                let rhr = seq_change_phase(mut st, e.id, target_phase)
+                seq_drain(mut st, e.id)
+                rhr
+            }
+        }
+        12u32 => { // Shutdown
+            let .Some(sq) = st.sequencers.remove(e.id) else { return hr_to_rax(MF_E_SHUTDOWN) }
+            if sq.shutdown { st.sequencers.insert(e.id, move sq); return hr_to_rax(MF_E_SHUTDOWN) }
+            let ev = sq.events_va
+            let old_entries = move sq.entries
+            let old_dc = move sq.detached_current
+            let old_backends = move sq.backends
+            let old_canceled = move sq.canceled
+            let old_jobs = move sq.jobs
+            sq.shutdown = true; sq.busy = false; sq.phase = SEQ_PHASE_STOPPED
+            sq.has_current = false; sq.has_preroll = false
+            sq.entries = []; sq.detached_current = .None; sq.backends = []; sq.canceled = []; sq.jobs = []
+            sq.stream_map.clear()
+            st.sequencers.insert(e.id, move sq)
+            let res = com_call_hr(mut st, ev, 9u32, [])
+            if old_dc is .Some(dc) { seq_release_segment(mut st, dc) }
+            while !old_entries.is_empty() { if (try old_entries.pop()).ok() is .Some(s) { seq_release_segment(mut st, s) } }
+            while !old_backends.is_empty() {
+                if (try old_backends.pop()).ok() is .Some(b) {
+                    let bhr = com_call_hr(mut st, b.source_va, 12u32, [])
+                    if res >= 0 && bhr < 0 && bhr != MF_E_SHUTDOWN { res = bhr }
+                    com_release(mut st, b.source_va); com_release(mut st, b.master_va)
+                    for i in 0u64..b.members.len() { com_release(mut st, b.members[i].source_va) }
+                }
+            }
+            for i in 0u64..old_canceled.len() { com_release(mut st, old_canceled[i].first_sd_va) }
+            while !old_jobs.is_empty() {
+                if (try old_jobs.pop()).ok() is .Some(j) {
+                    if j.is_update && j.topology_va != 0u64 { com_release(mut st, j.topology_va) }
+                    if !j.is_update && j.event_ok && j.event_va != 0u64 { com_release(mut st, j.event_va) }
+                }
+            }
+            res
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn seq_play(mut st: MfCoreState, seq_id: u32, pd: u64, fmt_va: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if pd == 0u64 || pos_va == 0u64 { return E_POINTER }
+    let (live, req_id) = match seq_context_lookup(mut st, seq_id, pd) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !live { return E_INVALIDARG }
+    let fmt = if fmt_va == 0u64 { GUID_ZERO } else { read_guest_guid(fmt_va) ?? GUID_ZERO }
+    let next_id = req_id
+    let has_off = false
+    let ticks: i64 = 0i64
+    if fmt == MF_TIME_FORMAT_SEGMENT_OFFSET {
+        match MfCoreHost.read_segment_offset(pos_va) {
+            .Found { id, ticks: t } => {
+                if st.sequencers.get_view(seq_id) is .Some(sq) {
+                    if seq_find_entry(sq.entries.view_of(), id) < 0i64 { return MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID }
+                } else { return MF_E_SHUTDOWN }
+                next_id = id; has_off = true; ticks = t
+            }
+            .Invalid => return MF_E_INVALID_POSITION
+            .Unavailable => return E_NOTIMPL
+        }
+    } else if fmt == GUID_ZERO {
+        let vt = guest_rd_u16(pos_va) ?? 0xFFFFu16
+        if vt == VT_EMPTY { has_off = false }
+        else if vt == VT_I8 { has_off = true; ticks = (guest_rd_u64(pos_va + 8u64) ?? 0u64).cast_signed() }
+        else { return MF_E_INVALID_POSITION }
+    } else { return MF_E_UNSUPPORTED_TIME_FORMAT }
+    if has_off && ticks < 0i64 { return MF_E_INVALID_POSITION }
+
+    let (has_act, act_id, has_pre, pre_id, phase, ev_q) = if st.sequencers.get_view(seq_id) is .Some(sq) {
+        (sq.has_current, sq.current_seg_id, sq.has_preroll, sq.preroll_seg_id, sq.phase, sq.events_va)
+    } else { return MF_E_SHUTDOWN }
+    let switching = has_act && act_id != next_id
+    let .Some((nbid, _, _, nmaster, nbindings)) = seq_get_segment_info(st, seq_id, next_id) else { return E_INVALIDARG }
+    let (nbsrc, nbmaster) = if st.sequencers.get_view(seq_id) is .Some(sq) {
+        let bi = seq_find_backend(sq.backends.view_of(), nbid)
+        if bi < 0i64 { return E_UNEXPECTED }
+        (sq.backends[bi.cast_unsigned()].source_va, sq.backends[bi.cast_unsigned()].master_va)
+    } else { return MF_E_SHUTDOWN }
+    let sel_pd = if next_id == req_id {
+        com_add_ref(mut st, pd); pd
+    } else {
+        match com_get_ptr_0(mut st, nmaster, 37u32) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    let plan = seq_build_selected_pd(mut st, nbindings.view_of(), nbmaster, sel_pd)
+    com_release(mut st, sel_pd)
+    let plan_va = match plan { .Ok(v) => v, .Err(hr) => return hr }
+    let shr = seq_subscribe_backend(mut st, seq_id, nbid)
+    if shr < 0 { com_release(mut st, plan_va); return shr }
+    if switching && (phase == SEQ_PHASE_PLAYING || phase == SEQ_PHASE_PAUSED) {
+        if seq_get_segment_info(st, seq_id, act_id) is .Some((obid, _, _, _, _)) {
+            if obid != nbid {
+                let obsrc = if st.sequencers.get_view(seq_id) is .Some(sq) {
+                    let bi = seq_find_backend(sq.backends.view_of(), obid)
+                    if bi >= 0i64 { sq.backends[bi.cast_unsigned()].source_va } else { 0u64 }
+                } else { 0u64 }
+                if obsrc != 0u64 {
+                    let sthr = com_call_hr(mut st, obsrc, 10u32, [])
+                    if sthr < 0 { com_release(mut st, plan_va); return sthr }
+                }
+                if st.sequencers.remove(seq_id) is .Some(sq) { sq.phase = SEQ_PHASE_STOPPED; st.sequencers.insert(seq_id, move sq) }
+            }
+        }
+        let ehr = seq_end_segment_event(mut st, ev_q, false)
+        if ehr < 0 { com_release(mut st, plan_va); return ehr }
+    }
+    if switching && has_pre && pre_id != next_id {
+        let ehr = seq_end_segment_event(mut st, ev_q, true)
+        if ehr < 0 { com_release(mut st, plan_va); return ehr }
+    }
+    if fmt == MF_TIME_FORMAT_SEGMENT_OFFSET && (switching || next_id != req_id) {
+        if com_get_ptr_0(mut st, nmaster, 37u32) is .Ok(apd) {
+            let ahr = host_queue_event_unk(mut st, ev_q, ME_NEW_PRESENTATION, S_OK, apd)
+            com_release(mut st, apd)
+            if ahr < 0 { com_release(mut st, plan_va); return ahr }
+        }
+    }
+    let .Some(pv) = scratch_alloc(mut st, PROPVARIANT_SIZE) else { com_release(mut st, plan_va); return E_OUTOFMEMORY }
+    if has_off || switching {
+        let _ = guest_wr_u16(pv, VT_I8)
+        let _ = guest_wr_u64(pv + 8u64, if has_off { ticks.cast_unsigned() } else { 0u64 })
+    }
+    let gohr = com_call_hr(mut st, nbsrc, 9u32, [plan_va, 0u64, pv])
+    scratch_free(mut st, pv)
+    com_release(mut st, plan_va)
+    if gohr < 0 { return gohr }
+    if st.sequencers.remove(seq_id) is .Some(sq) {
+        if sq.shutdown { st.sequencers.insert(seq_id, move sq); return MF_E_SHUTDOWN }
+        sq.phase = SEQ_PHASE_PLAYING
+        sq.has_current = true; sq.current_seg_id = next_id
+        if switching { sq.has_preroll = false; sq.preroll_seg_id = 0u32 }
+        st.sequencers.insert(seq_id, move sq)
+    }
+    S_OK
+}
+
+priv fn seq_change_phase(mut st: MfCoreState, seq_id: u32, target: u8) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let (old_phase, cur_id, ev_q) = if st.sequencers.get_view(seq_id) is .Some(sq) {
+        if sq.shutdown { return MF_E_SHUTDOWN }
+        if target == SEQ_PHASE_PAUSED && sq.phase != SEQ_PHASE_PLAYING { return MF_E_INVALID_STATE_TRANSITION }
+        let cid = if sq.has_current { sq.current_seg_id }
+            else if !sq.entries.is_empty() { sq.entries[0u64].id }
+            else { return MF_E_NOT_INITIALIZED }
+        (sq.phase, cid, sq.events_va)
+    } else { return MF_E_SHUTDOWN }
+    if old_phase == SEQ_PHASE_STOPPED && target == SEQ_PHASE_STOPPED {
+        return host_queue_event_var(mut st, ev_q, ME_SOURCE_STOPPED, S_OK, 0u64)
+    }
+    let .Some((cbid, _, _, _, _)) = seq_get_segment_info(st, seq_id, cur_id) else { return MF_E_NOT_INITIALIZED }
+    let bsrc = if st.sequencers.get_view(seq_id) is .Some(sq) {
+        let bi = seq_find_backend(sq.backends.view_of(), cbid)
+        if bi >= 0i64 { sq.backends[bi.cast_unsigned()].source_va } else { 0u64 }
+    } else { return MF_E_SHUTDOWN }
+    let slot = if target == SEQ_PHASE_STOPPED { 10u32 } else { 11u32 }
+    let hr = com_call_hr(mut st, bsrc, slot, [])
+    if hr < 0 { return hr }
+    if st.sequencers.remove(seq_id) is .Some(sq) {
+        sq.phase = target
+        if target == SEQ_PHASE_STOPPED { sq.has_preroll = false; sq.preroll_seg_id = 0u32 }
+        st.sequencers.insert(seq_id, move sq)
+    }
+    S_OK
+}
+
+priv fn dispatch_seq_topo_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQUENCER) else { return hr_to_rax(E_INVALIDARG) }
+    if slot != 3u32 { return hr_to_rax(E_NOTIMPL) }
+    let pd = a.rdx; let out_va = a.r8
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return hr_to_rax(E_POINTER) }
+    write_null_out(out_va)
+    let (live, seg_id) = match seq_context_lookup(mut st, e.id, pd) {
+        .Ok(p) => p
+        .Err(hr) => return hr_to_rax(hr)
+    }
+    if !live { return hr_to_rax(E_INVALIDARG) }
+    let .Some((_, _, snap, _, bindings)) = seq_get_segment_info(st, e.id, seg_id) else { return hr_to_rax(E_INVALIDARG) }
+    let cnt = (com_get_u32(mut st, pd, 33u32)).ok() ?? 0xFFFF_FFFFu32
+    if cnt.to_u64() != bindings.len() { return hr_to_rax(E_INVALIDARG) }
+    for i in 0u64..bindings.len() {
+        let (_, sd) = match seq_get_pd_desc(mut st, pd, i.to_u32()) { .Ok(p) => p, .Err(hr) => return hr_to_rax(hr) }
+        let u = com_qi(mut st, sd, IID_IUNKNOWN)
+        com_release(mut st, sd)
+        let uv = match u { .Ok(v) => { com_release(mut st, v); v }, .Err(hr) => return hr_to_rax(hr) }
+        if uv != bindings[i].descriptor_va { return hr_to_rax(E_INVALIDARG) }
+    }
+    let res = match seq_clone_topology(mut st, snap) { .Ok(g) => g, .Err(hr) => return hr_to_rax(hr) }
+    for i in 0u64..bindings.len() {
+        let target = match com_get_ptr_1(mut st, res, 37u32, bindings[i].node_index.to_u64()) {
+            .Ok(n) => n
+            .Err(hr) => { com_release(mut st, res); return hr_to_rax(hr) }
+        }
+        let h1 = com_attr_set_unknown(mut st, target, MF_TOPONODE_SOURCE, e.base + 8u64)
+        let h2 = if h1 >= 0 { com_attr_set_unknown(mut st, target, MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd) } else { h1 }
+        let h3 = if h2 >= 0 { com_attr_set_unknown(mut st, target, MF_TOPONODE_STREAM_DESCRIPTOR, bindings[i].descriptor_va) } else { h2 }
+        let h4 = if h3 >= 0 { com_attr_set_u32(mut st, target, MF_TOPONODE_SEQUENCE_ELEMENTID, seg_id) } else { h3 }
+        com_release(mut st, target)
+        if h4 < 0 { com_release(mut st, res); return hr_to_rax(h4) }
+    }
+    let _ = guest_wr_u64(out_va, res)
+    hr_to_rax(S_OK)
+}
+
+priv fn dispatch_seq_pres_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQUENCER) else { return hr_to_rax(E_INVALIDARG) }
+    if slot != 3u32 { return hr_to_rax(E_NOTIMPL) }
+    let ehr = seq_enter_edit(mut st, e.id)
+    if ehr < 0 { return hr_to_rax(ehr) }
+    let rhr = match seq_context_lookup(mut st, e.id, a.rdx) {
+        .Err(hr) => hr
+        .Ok((false, _)) => E_INVALIDARG
+        .Ok((true, seg_id)) => {
+            let is_cur = if st.sequencers.get_view(e.id) is .Some(sq) { sq.has_current && sq.current_seg_id == seg_id } else { false }
+            if !is_cur { MF_E_INVALIDREQUEST } else { seq_end_active(mut st, e.id, true) }
+        }
+    }
+    seq_drain(mut st, e.id)
+    hr_to_rax(rhr)
+}
+
+priv fn dispatch_seq_service_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(seq_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return seq_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return seq_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_SEQUENCER) else { return hr_to_rax(E_INVALIDARG) }
+    if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+    if !writable_guest(st, a.r9, 8u64) { return hr_to_rax(E_POINTER) }
+    write_null_out(a.r9)
+    let .Some(svc_g) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+    let .Some(iid_g) = read_guest_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+    let members: Vec<u64> = []
+    if st.sequencers.get_view(e.id) is .Some(sq) {
+        if sq.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+        let cid = if sq.has_current { sq.current_seg_id }
+            else if !sq.entries.is_empty() { sq.entries[0u64].id }
+            else { return hr_to_rax(MF_E_UNSUPPORTED_SERVICE) }
+        let ci = seq_find_entry(sq.entries.view_of(), cid)
+        if ci < 0i64 { return hr_to_rax(MF_E_UNSUPPORTED_SERVICE) }
+        let bi = seq_find_backend(sq.backends.view_of(), sq.entries[ci.cast_unsigned()].backend_id)
+        if bi < 0i64 { return hr_to_rax(MF_E_UNSUPPORTED_SERVICE) }
+        let b = sq.backends[bi.cast_unsigned()]
+        for i in 0u64..b.members.len() { members.push(b.members[i].source_va) }
+    } else { return hr_to_rax(MF_E_SHUTDOWN) }
+    if slot == 3u32 { // GetService
+        for i in 0u64..members.len() {
+            match MfCoreHost.mf_get_service(members[i], svc_g, iid_g) {
+                .Handled { hr, ptr } => {
+                    if hr != MF_E_UNSUPPORTED_SERVICE && hr != E_NOINTERFACE {
+                        if hr >= 0 { let _ = guest_wr_u64(a.r9, ptr) }
+                        return hr_to_rax(hr)
+                    }
+                }
+                .Unavailable => {}
+            }
+        }
+        return hr_to_rax(MF_E_UNSUPPORTED_SERVICE)
+    }
+    if slot == 4u32 { // GetServiceProviders (collect via IMFCollection)
+        let coll = match unwrap_host_ptr(MfCoreHost.mf_create_collection()) {
+            .Ok(c) => c
+            .Err(hr) => return hr_to_rax(hr)
+        }
+        let added: u64 = 0u64
+        for i in 0u64..members.len() {
+            if MfCoreHost.mf_get_service(members[i], svc_g, iid_g) is .Handled { hr, ptr } {
+                if hr >= 0 && ptr != 0u64 {
+                    let _ = com_call_hr(mut st, coll, 5u32, [ptr])
+                    com_release(mut st, ptr)
+                    added += 1u64
+                }
+            }
+        }
+        if added == 0u64 {
+            com_release(mut st, coll)
+            return hr_to_rax(MF_E_UNSUPPORTED_SERVICE)
+        }
+        let _ = guest_wr_u64(a.r9, coll)
+        return hr_to_rax(S_OK)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+/// `STDAPI MFCreateSequencerSource(IUnknown *pReserved, IMFSequencerSource **ppSequencerSource);`
+pub fn mf_create_sequencer_source(mut st: MfCoreState, reserved_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if reserved_va != 0u64 { return E_INVALIDARG }
+    let ev = match unwrap_host_ptr(MfCoreHost.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(id) = alloc_obj_id(mut st) else { com_release(mut st, ev); return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(
+        mut st, KIND_SEQUENCER, id,
+        [VT_SEQ_PRIMARY, VT_SEQ_SOURCE, VT_SEQ_TOPO, VT_SEQ_PRES, VT_SEQ_SERVICE],
+    ) else { com_release(mut st, ev); return E_OUTOFMEMORY }
+    st.sequencers.insert(id, SequencerObj {
+        base, refs: 1u32, events_va: ev, shutdown: false, busy: false,
+        next_seg_id: 1u32, next_backend_id: 1u32, phase: SEQ_PHASE_STOPPED,
+        has_current: false, current_seg_id: 0u32, has_preroll: false, preroll_seg_id: 0u32,
+        entries: [], detached_current: .None, backends: [], canceled: [],
+        stream_map: Map.new(), jobs: [],
+    })
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}

@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/asf207.rs.
+// Interface contracts follow Windows SDK mfidl.h and Wine 12.0-rc2
+// dlls/mfasfsrcsnk/mfasfsrcsnk.{idl,c}.
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateASFByteStreamPlugin` (`CLSID_AsfByteStreamPlugin` -> 7-slot
+/// `IMFByteStreamHandler`), `CancelCookie`, `GuardedStream`, `BridgeCallback`,
+/// `DeliveryCallback`, and shared `OwnedAsyncResult` / `AsyncProgressObj` /
+/// `AsyncCompletionObj` tables (reused by `http_plugin` and `mp3_plugin`).
+namespace win32_mf_core
+
+@derive(Copy)
+pub struct AsyncProgressObj {
+    pub phase: u8
+    pub inner_cookie_va: u64
+    pub kind_code: u8 // 0=asf, 1=http, 2=mp3
+}
+
+@derive(Copy)
+pub struct CancelCookieObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub progress_id: u64
+    pub expected_kind: u8
+}
+
+@derive(Copy)
+pub struct AsyncCompletionObj {
+    pub owner_id: u64
+    pub claimed: bool
+    pub ok: bool
+    pub object_type: u32
+    pub object_va: u64
+    pub status_hr: i32
+    pub shutdown_on_drop: bool
+}
+
+@derive(Copy)
+pub struct OwnedAsyncResultObj {
+    pub base: u64
+    pub refs: u32
+    pub object_va: u64
+    pub callback_va: u64
+    pub state_va: u64
+    pub status_hr: i32
+    pub completion_id: u64
+    pub validate_state: bool
+}
+
+@derive(Copy)
+pub struct AsfPluginObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub inner_handler_va: u64
+}
+
+@derive(Copy)
+pub struct GuardedStreamObj {
+    pub base: u64
+    pub refs: u32
+    pub inner_va: u64
+    pub has_initial_caps: bool
+    pub initial_caps: u32
+}
+
+@derive(Copy)
+pub struct DeliveryCbObj {
+    pub base: u64
+    pub refs: u32
+    pub in_params: bool
+    pub delivered: bool
+    pub callback_va: u64
+    pub state_va: u64
+    pub holds_asf_permit: bool
+}
+
+@derive(Copy)
+pub struct BridgeCbObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub inner_handler_va: u64
+    pub progress_id: u64
+    pub callback_va: u64
+    pub state_va: u64
+    pub props_va: u64
+    pub holds_asf_permit: bool
+}
+
+/// Reject remote URL schemes and UNC/remote `file://` authorities on optional `pwszURL` hints.
+pub fn reject_network_url_hint(url: str) -> i32 {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return S_OK }
+    if trimmed.len() >= 2u64 {
+        let b0 = trimmed.byte(0u64)
+        let b1 = trimmed.byte(1u64)
+        if (b0 == 92u8 && b1 == 92u8) || (b0 == 47u8 && b1 == 47u8) {
+            return MF_E_UNSUPPORTED_SCHEME
+        }
+        if is_ascii_alpha(b0) && b1 == 58u8 {
+            return S_OK
+        }
+    }
+    let colon_i: i64 = -1i64
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 58u8 { colon_i = i.cast_signed(); break }
+    }
+    if colon_i <= 0i64 { return S_OK }
+    let c = colon_i.cast_unsigned()
+    let valid_scheme = for i in 0u64..c {
+        let b = trimmed.byte(i)
+        if !(is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            break false
+        }
+    } else { true }
+    if !valid_scheme { return S_OK }
+    if !(c == 4u64 && ascii_starts_with_ci(trimmed, "file:")) {
+        return MF_E_UNSUPPORTED_SCHEME
+    }
+    let after_start = c + 1u64
+    if trimmed.len() >= after_start + 2u64 {
+        let a0 = trimmed.byte(after_start)
+        let a1 = trimmed.byte(after_start + 1u64)
+        if (a0 == 47u8 && a1 == 47u8) || (a0 == 92u8 && a1 == 92u8) {
+            let r = after_start + 2u64
+            let rlen = trimmed.len() - r
+            let triple = rlen >= 2u64
+                && (trimmed.byte(r) == 47u8 || trimmed.byte(r) == 92u8)
+                && trimmed.byte(r + 1u64) != 47u8 && trimmed.byte(r + 1u64) != 92u8
+            let localhost = rlen >= 11u64
+                && ascii_starts_with_ci(trimmed[r..trimmed.len()], "localhost")
+                && (trimmed.byte(r + 9u64) == 47u8 || trimmed.byte(r + 9u64) == 92u8)
+                && trimmed.byte(r + 10u64) != 47u8 && trimmed.byte(r + 10u64) != 92u8
+            let drive = rlen >= 2u64 && is_ascii_alpha(trimmed.byte(r)) && trimmed.byte(r + 1u64) == 58u8
+            if !triple && !localhost && !drive {
+                return MF_E_UNSUPPORTED_SCHEME
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn alloc_cancel_cookie(
+    mut st: MfCoreState,
+    owner_id: u64,
+    progress_id: u64,
+    expected_kind: u8,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.cancel_cookies.len() >= MAX_LIVE_COOKIES { return .None }
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_CANCEL_COOKIE, id, [VT_CANCEL_COOKIE]) else { return .None }
+    st.cancel_cookies.insert(id, CancelCookieObj { base, refs: 1u32, owner_id, progress_id, expected_kind })
+    .Some(base)
+}
+
+priv fn release_cancel_cookie_va(mut st: MfCoreState, cookie_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if cookie_va == 0u64 { return }
+    let .Some(e) = lookup_com(st, cookie_va, KIND_CANCEL_COOKIE) else { return }
+    if st.cancel_cookies.remove(e.id) is .Some(c_c) { let c = c_c;
+        if c.refs > 1u32 {
+            c.refs -= 1u32
+            st.cancel_cookies.insert(e.id, c)
+        } else {
+            free_com_header(mut st, c.base, 1u32)
+        }
+    }
+}
+
+priv fn dispatch_cancel_cookie_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_CANCEL_COOKIE) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN { return hr_to_rax(E_NOINTERFACE) }
+            if st.cancel_cookies.remove(e.id) is .Some(c_c) { let c = c_c; c.refs += 1u32; st.cancel_cookies.insert(e.id, c) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.cancel_cookies.remove(e.id) is .Some(c_c) { let c = c_c;
+                c.refs += 1u32; let r = c.refs; st.cancel_cookies.insert(e.id, c); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(c) = st.cancel_cookies.remove(e.id) else { return 0u64 }
+            if c.refs > 1u32 { c.refs -= 1u32; let r = c.refs; st.cancel_cookies.insert(e.id, c); r.to_u64() }
+            else { free_com_header(mut st, c.base, 1u32); 0u64 }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Allocate an owned `IMFAsyncResult` with an attached single-claim `AsyncCompletionObj`.
+priv fn create_owned_async_result(
+    mut st: MfCoreState,
+    object_va: u64,
+    callback_va: u64,
+    state_va: u64,
+    status_hr: i32,
+    owner_id: u64,
+    ok: bool,
+    object_type: u32,
+    shutdown_on_drop: bool,
+    validate_state: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(comp_id) = alloc_progress_id(mut st) else { return .None }
+    let .Some(base) = alloc_com_header(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT]) else { return .None }
+    if callback_va != 0u64 { com_add_ref(mut st, callback_va) }
+    if state_va != 0u64 { com_add_ref(mut st, state_va) }
+    if object_va != 0u64 { com_add_ref(mut st, object_va) }
+    st.completions.insert(comp_id, AsyncCompletionObj {
+        owner_id, claimed: false, ok, object_type, object_va, status_hr, shutdown_on_drop
+    })
+    st.async_results.insert(id, OwnedAsyncResultObj {
+        base, refs: 1u32, object_va, callback_va, state_va, status_hr, completion_id: comp_id, validate_state
+    })
+    .Some(base)
+}
+
+priv fn dispatch_owned_async_result_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_RESULT) else {
+        if slot == 1u32 || slot == 2u32 || slot == 7u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCRESULT { return hr_to_rax(E_NOINTERFACE) }
+            if st.async_results.remove(e.id) is .Some(r_c) { let r = r_c; r.refs += 1u32; st.async_results.insert(e.id, r) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.async_results.remove(e.id) is .Some(r_c) { let r = r_c;
+                r.refs += 1u32; let n = r.refs; st.async_results.insert(e.id, r); n.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(r) = st.async_results.remove(e.id) else { return 0u64 }
+            if r.refs > 1u32 { r.refs -= 1u32; let n = r.refs; st.async_results.insert(e.id, r); return n.to_u64() }
+            free_com_header(mut st, r.base, 1u32)
+            if st.completions.remove(r.completion_id) is .Some(comp_c) { let comp = comp_c;
+                if !comp.claimed && comp.ok && comp.shutdown_on_drop && comp.object_va != 0u64 {
+                    let _ = com_call_hr(mut st, comp.object_va, 12u32, [])
+                }
+            }
+            if r.object_va != 0u64 { com_release(mut st, r.object_va) }
+            if r.callback_va != 0u64 { com_release(mut st, r.callback_va) }
+            if r.state_va != 0u64 { com_release(mut st, r.state_va) }
+            0u64
+        }
+        3u32 => { // GetState
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let (sv, val_st) = if st.async_results.get_view(e.id) is .Some(r) { (r.state_va, r.validate_state) } else { return hr_to_rax(E_INVALIDARG) }
+            if sv == 0u64 { write_null_out(a.rdx); return hr_to_rax(E_POINTER) }
+            if val_st {
+                match retain_guest_unknown(mut st, sv) {
+                    .Ok(copy) => {
+                        if !write_checked_u64(st, a.rdx, copy) { com_release(mut st, copy); return hr_to_rax(E_POINTER) }
+                        hr_to_rax(S_OK)
+                    }
+                    .Err(hr) => hr_to_rax(hr)
+                }
+            } else {
+                com_add_ref(mut st, sv)
+                let _ = guest_wr_u64(a.rdx, sv)
+                hr_to_rax(S_OK)
+            }
+        }
+        4u32 => { // GetStatus
+            if st.async_results.get_view(e.id) is .Some(r) { hr_to_rax(r.status_hr) } else { hr_to_rax(E_INVALIDARG) }
+        }
+        5u32 => { // SetStatus
+            if st.async_results.remove(e.id) is .Some(r_c) { let r = r_c;
+                r.status_hr = a.i32(1u64)
+                st.async_results.insert(e.id, r)
+                hr_to_rax(S_OK)
+            } else { hr_to_rax(E_INVALIDARG) }
+        }
+        6u32 => { // GetObject
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let ov = if st.async_results.get_view(e.id) is .Some(r) { r.object_va } else { return hr_to_rax(E_INVALIDARG) }
+            if ov == 0u64 { return hr_to_rax(E_POINTER) }
+            com_add_ref(mut st, ov)
+            let _ = guest_wr_u64(a.rdx, ov)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetStateNoAddRef
+            if st.async_results.get_view(e.id) is .Some(r) { r.state_va } else { 0u64 }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Claim an owned async result's completion entry once, returning `(ok, object_type, object_va, hr)`.
+pub fn claim_owned_async_result(
+    mut st: MfCoreState,
+    result_va: u64,
+    expected_owner: u64,
+    mismatch_hr: i32,
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, result_va, KIND_ASYNC_RESULT) else { return .Err(mismatch_hr) }
+    let comp_id = if st.async_results.get_view(e.id) is .Some(r) { r.completion_id } else { return .Err(mismatch_hr) }
+    let .Some(comp) = st.completions.remove(comp_id) else { return .Err(mismatch_hr) }
+    if comp.owner_id != expected_owner {
+        st.completions.insert(comp_id, comp)
+        return .Err(mismatch_hr)
+    }
+    if comp.claimed {
+        st.completions.insert(comp_id, comp)
+        return .Err(mismatch_hr)
+    }
+    comp.claimed = true
+    let ok = comp.ok
+    let kind = comp.object_type
+    let ov = comp.object_va
+    let shr = comp.status_hr
+    st.completions.insert(comp_id, comp)
+    if !ok { return .Err(shr) }
+    if ov == 0u64 { return .Err(E_UNEXPECTED) }
+    com_add_ref(mut st, ov)
+    .Ok((kind, ov))
+}
+
+priv fn dispatch_guarded_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_GUARDED_STREAM) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAM { return hr_to_rax(E_NOINTERFACE) }
+        if st.guarded_streams.remove(e.id) is .Some(g_c) { let g = g_c; g.refs += 1u32; st.guarded_streams.insert(e.id, g) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.guarded_streams.remove(e.id) is .Some(g_c) { let g = g_c;
+            g.refs += 1u32; let r = g.refs; st.guarded_streams.insert(e.id, g); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(g) = st.guarded_streams.remove(e.id) else { return 0u64 }
+        if g.refs > 1u32 { g.refs -= 1u32; let r = g.refs; st.guarded_streams.insert(e.id, g); return r.to_u64() }
+        free_com_header(mut st, g.base, 1u32)
+        com_release(mut st, g.inner_va)
+        return 0u64
+    }
+    let inner = if st.guarded_streams.get_view(e.id) is .Some(g) { g.inner_va } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => { // GetCapabilities (one-shot cached initial caps)
+            if a.rdx == 0u64 { E_POINTER }
+            else {
+                let .Some(g) = st.guarded_streams.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                if g.has_initial_caps {
+                    let c = g.initial_caps
+                    g.has_initial_caps = false
+                    st.guarded_streams.insert(e.id, g)
+                    let _ = guest_wr_u32(a.rdx, c)
+                    S_OK
+                } else {
+                    st.guarded_streams.insert(e.id, g)
+                    match com_get_u32(mut st, inner, 3u32) {
+                        .Ok(c) => { let _ = guest_wr_u32(a.rdx, c); S_OK }
+                        .Err(er) => er
+                    }
+                }
+            }
+        }
+        4u32 => {
+            if a.rdx == 0u64 { E_POINTER }
+            else {
+                match com_get_u64(mut st, inner, 4u32) {
+                    .Ok(l) => { let _ = guest_wr_u64(a.rdx, l); S_OK }
+                    .Err(er) => er
+                }
+            }
+        }
+        5u32 | 12u32 => MF_E_INVALIDREQUEST
+        6u32 => {
+            if a.rdx == 0u64 { E_POINTER }
+            else {
+                match com_get_u64(mut st, inner, 6u32) {
+                    .Ok(p) => { let _ = guest_wr_u64(a.rdx, p); S_OK }
+                    .Err(er) => er
+                }
+            }
+        }
+        7u32 => com_call_hr(mut st, inner, 7u32, [a.rdx])
+        8u32 => {
+            if a.rdx == 0u64 { E_POINTER }
+            else {
+                match com_get_u32(mut st, inner, 8u32) {
+                    .Ok(v) => { let _ = guest_wr_u32(a.rdx, v); S_OK }
+                    .Err(er) => er
+                }
+            }
+        }
+        9u32 => {
+            let pb = a.rdx; let cb = a.u32(2u64); let pcb = a.r9
+            if pcb == 0u64 || (cb != 0u32 && pb == 0u64) { E_POINTER }
+            else {
+                let _ = guest_wr_u32(pcb, 0u32)
+                let .Some(sc) = scratch_alloc(mut st, 8u64) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let rhr = com_call_hr(mut st, inner, 9u32, [pb, cb.to_u64(), sc])
+                let got = guest_rd_u32(sc) ?? 0u32
+                scratch_free(mut st, sc)
+                if rhr < 0 { rhr } else if got > cb { E_FAIL } else { let _ = guest_wr_u32(pcb, got); S_OK }
+            }
+        }
+        17u32 => S_OK
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_delivery_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DELIVERY_CB) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.delivery_cbs.remove(e.id) is .Some(d_c) { let d = d_c; d.refs += 1u32; st.delivery_cbs.insert(e.id, d) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.delivery_cbs.remove(e.id) is .Some(d_c) { let d = d_c;
+                d.refs += 1u32; let r = d.refs; st.delivery_cbs.insert(e.id, d); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(d) = st.delivery_cbs.remove(e.id) else { return 0u64 }
+            if d.refs > 1u32 { d.refs -= 1u32; let r = d.refs; st.delivery_cbs.insert(e.id, d); return r.to_u64() }
+            free_com_header(mut st, d.base, 1u32)
+            if d.holds_asf_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+            com_release(mut st, d.callback_va)
+            if d.state_va != 0u64 { com_release(mut st, d.state_va) }
+            0u64
+        }
+        3u32 => { // GetParameters
+            let .Some(d) = st.delivery_cbs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if d.in_params { st.delivery_cbs.insert(e.id, d); return hr_to_rax(E_UNEXPECTED) }
+            d.in_params = true
+            let cb = d.callback_va
+            st.delivery_cbs.insert(e.id, d)
+            let hr = if !writable_guest(st, a.rdx, 4u64) || !writable_guest(st, a.r8, 4u64)
+                || spans_overlap(a.rdx, 4u64, a.r8, 4u64) {
+                E_POINTER
+            } else if validate_async_callback(st, cb, E_POINTER).is_err() {
+                E_POINTER
+            } else {
+                com_call_hr(mut st, cb, 3u32, [a.rdx, a.r8])
+            }
+            if st.delivery_cbs.remove(e.id) is .Some(d2_c) { let d2 = d2_c; d2.in_params = false; st.delivery_cbs.insert(e.id, d2) }
+            hr_to_rax(hr)
+        }
+        4u32 => { // Invoke
+            let .Some(re) = lookup_com(st, a.rdx, KIND_ASYNC_RESULT) else { return hr_to_rax(E_INVALIDARG) }
+            let target_cb = if st.async_results.get_view(re.id) is .Some(r) { r.callback_va } else { 0u64 }
+            if target_cb != e.base { return hr_to_rax(E_INVALIDARG) }
+            let .Some(d) = st.delivery_cbs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let cb = d.callback_va
+            let sv = d.state_va
+            if validate_async_callback(st, cb, E_POINTER).is_err()
+                || (sv != 0u64 && validate_unknown_slots(sv).is_err()) {
+                st.delivery_cbs.insert(e.id, d)
+                return hr_to_rax(E_POINTER)
+            }
+            if d.delivered {
+                st.delivery_cbs.insert(e.id, d)
+                return hr_to_rax(E_UNEXPECTED)
+            }
+            d.delivered = true
+            st.delivery_cbs.insert(e.id, d)
+            hr_to_rax(com_call_hr(mut st, cb, 4u32, [a.rdx]))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_bridge_cb_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_BRIDGE_CB) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.bridge_cbs.remove(e.id) is .Some(b_c) { let b = b_c; b.refs += 1u32; st.bridge_cbs.insert(e.id, b) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.bridge_cbs.remove(e.id) is .Some(b_c) { let b = b_c;
+                b.refs += 1u32; let r = b.refs; st.bridge_cbs.insert(e.id, b); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(b) = st.bridge_cbs.remove(e.id) else { return 0u64 }
+            if b.refs > 1u32 { b.refs -= 1u32; let r = b.refs; st.bridge_cbs.insert(e.id, b); return r.to_u64() }
+            free_com_header(mut st, b.base, 1u32)
+            if b.holds_asf_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+            com_release(mut st, b.inner_handler_va)
+            if b.callback_va != 0u64 { com_release(mut st, b.callback_va) }
+            if b.state_va != 0u64 { com_release(mut st, b.state_va) }
+            if b.props_va != 0u64 { com_release(mut st, b.props_va) }
+            0u64
+        }
+        3u32 => hr_to_rax(E_NOTIMPL)
+        4u32 => { // Invoke(inner_result)
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(b) = st.bridge_cbs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let inner = b.inner_handler_va
+            let prog_id = b.progress_id
+            let owner_id = b.owner_id
+            let cb = b.callback_va
+            let sv = b.state_va
+            let has_permit = b.holds_asf_permit
+            b.holds_asf_permit = false
+            st.bridge_cbs.insert(e.id, b)
+
+            let .Some(sc) = scratch_alloc(mut st, 16u64) else {
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u32(sc, MF_OBJECT_INVALID)
+            let _ = guest_wr_u64(sc + 8u64, 0u64)
+            let end_hr = com_call_hr(mut st, inner, 4u32, [a.rdx, sc, sc + 8u64])
+            let obj_type = guest_rd_u32(sc) ?? MF_OBJECT_INVALID
+            let obj_raw = guest_rd_u64(sc + 8u64) ?? 0u64
+            scratch_free(mut st, sc)
+
+            let ok = end_hr >= 0 && obj_raw != 0u64
+            let out_hr = if end_hr < 0 { end_hr } else if obj_raw == 0u64 { E_UNEXPECTED } else { S_OK }
+            if end_hr < 0 && obj_raw != 0u64 { com_release(mut st, obj_raw) }
+            let out_kind = if obj_type == MF_OBJECT_INVALID { MF_OBJECT_MEDIASOURCE } else { obj_type }
+
+            let prev_phase = PHASE_REQUESTED
+            let inner_cookie: u64 = 0u64
+            if st.progresses.remove(prog_id) is .Some(p_c) { let p = p_c;
+                prev_phase = p.phase
+                inner_cookie = p.inner_cookie_va
+                p.phase = PHASE_COMPLETED
+                p.inner_cookie_va = 0u64
+                st.progresses.insert(prog_id, p)
+            }
+            if inner_cookie != 0u64 { com_release(mut st, inner_cookie) }
+
+            if prev_phase == PHASE_COMPLETED {
+                if ok { let _ = com_call_hr(mut st, obj_raw, 12u32, []); com_release(mut st, obj_raw) }
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_UNEXPECTED)
+            }
+            if prev_phase == PHASE_CANCELLED {
+                if ok { let _ = com_call_hr(mut st, obj_raw, 12u32, []); com_release(mut st, obj_raw) }
+                ok = false
+                out_hr = MF_E_OPERATION_CANCELLED
+            }
+            let obj_final = if ok { obj_raw } else { 0u64 }
+            if validate_async_callback(st, cb, E_POINTER).is_err()
+                || (sv != 0u64 && validate_unknown_slots(sv).is_err()) {
+                if obj_final != 0u64 { let _ = com_call_hr(mut st, obj_final, 12u32, []); com_release(mut st, obj_final) }
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_POINTER)
+            }
+            if st.delivery_cbs.len() >= MAX_PENDING_ASYNC_OPS {
+                if obj_final != 0u64 { let _ = com_call_hr(mut st, obj_final, 12u32, []); com_release(mut st, obj_final) }
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let .Some(did) = alloc_obj_id(mut st) else {
+                if obj_final != 0u64 { let _ = com_call_hr(mut st, obj_final, 12u32, []); com_release(mut st, obj_final) }
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let .Some(proxy) = alloc_com_header(mut st, KIND_DELIVERY_CB, did, [VT_DELIVERY_CALLBACK]) else {
+                if obj_final != 0u64 { let _ = com_call_hr(mut st, obj_final, 12u32, []); com_release(mut st, obj_final) }
+                if has_permit && st.pending_asf_ops > 0u64 { st.pending_asf_ops -= 1u64 }
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            com_add_ref(mut st, cb)
+            if sv != 0u64 { com_add_ref(mut st, sv) }
+            st.delivery_cbs.insert(did, DeliveryCbObj {
+                base: proxy, refs: 1u32, in_params: false, delivered: false,
+                callback_va: cb, state_va: sv, holds_asf_permit: has_permit,
+            })
+            let res_opt = create_owned_async_result(mut st, obj_final, proxy, sv, out_hr, owner_id, ok, out_kind, true, true)
+            if obj_final != 0u64 { com_release(mut st, obj_final) }
+            com_release(mut st, proxy)
+            let .Some(res_va) = res_opt else { return hr_to_rax(E_OUTOFMEMORY) }
+            let ihr = unwrap_host_hr(MfCoreHost.mf_invoke_callback(res_va))
+            if ihr < 0 { com_release(mut st, res_va) }
+            hr_to_rax(ihr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn asf_plugin_begin(
+    mut st: MfCoreState,
+    this_va: u64,
+    p_bs: u64,
+    pwsz_url: u64,
+    flags: u32,
+    p_props: u64,
+    pp_cookie: u64,
+    p_cb: u64,
+    punk_state: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else { return E_INVALIDARG }
+    if pp_cookie != 0u64 && !write_checked_u64(st, pp_cookie, 0u64) { return E_POINTER }
+    if p_bs == 0u64 || p_cb == 0u64 { return E_POINTER }
+    let both_target = MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM
+    let both_opt = MF_RESOLUTION_IGNORE_EXTENSION | MF_RESOLUTION_KEEP_ALIVE
+    if (flags & both_target) == both_target || (flags & both_opt) == both_opt {
+        return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS
+    }
+    if (flags & both_target) != MF_RESOLUTION_MEDIASOURCE { return E_INVALIDARG }
+    if pwsz_url != 0u64 {
+        let ustr = match read_guest_wide_checked(pwsz_url, MAX_URL_CHARS) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        let uhr = reject_network_url_hint(ustr)
+        if uhr < 0 { return uhr }
+    }
+    if validate_async_callback(st, p_cb, E_POINTER) is .Err(hr) { return hr }
+    if punk_state != 0u64 {
+        if validate_unknown_slots(punk_state) is .Err(hr) { return hr }
+    }
+    if p_props != 0u64 {
+        if validate_unknown_slots(p_props) is .Err(hr) { return hr }
+    }
+    if st.pending_asf_ops >= MAX_PENDING_ASYNC_OPS { return E_OUTOFMEMORY }
+    if is_own_com_va(st, p_bs) { return E_INVALIDARG }
+    let bs_ref = match com_qi(mut st, p_bs, IID_IMFBYTESTREAM) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    if validate_byte_stream_slots(st, bs_ref) is .Err(hr) {
+        com_release(mut st, bs_ref)
+        return hr
+    }
+    let init_caps = match com_get_u32(mut st, bs_ref, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => { com_release(mut st, bs_ref); return hr }
+    }
+    if (init_caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 {
+        com_release(mut st, bs_ref)
+        return MF_E_BYTESTREAM_NOT_SEEKABLE
+    }
+    if validate_byte_stream_slots(st, bs_ref) is .Err(hr) {
+        com_release(mut st, bs_ref)
+        return hr
+    }
+    let cb_ref = match retain_guest_callback(mut st, p_cb, E_POINTER) {
+        .Ok(c) => c
+        .Err(hr) => { com_release(mut st, bs_ref); return hr }
+    }
+    if validate_byte_stream_slots(st, bs_ref) is .Err(hr) {
+        com_release(mut st, cb_ref); com_release(mut st, bs_ref); return hr
+    }
+    let state_ref: u64 = 0u64
+    if punk_state != 0u64 {
+        match retain_guest_unknown(mut st, punk_state) {
+            .Ok(s) => state_ref = s
+            .Err(hr) => { com_release(mut st, cb_ref); com_release(mut st, bs_ref); return hr }
+        }
+        if validate_async_callback(st, cb_ref, E_POINTER).is_err() || validate_byte_stream_slots(st, bs_ref).is_err() {
+            com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref); return E_POINTER
+        }
+    }
+    let props_ref: u64 = 0u64
+    if p_props != 0u64 {
+        match retain_guest_unknown(mut st, p_props) {
+            .Ok(p) => props_ref = p
+            .Err(hr) => {
+                com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref); return hr
+            }
+        }
+        if validate_async_callback(st, cb_ref, E_POINTER).is_err() || validate_byte_stream_slots(st, bs_ref).is_err() {
+            com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref); return E_POINTER
+        }
+    }
+    if (state_ref != 0u64 && validate_unknown_slots(state_ref).is_err())
+        || (pp_cookie != 0u64 && !writable_guest(st, pp_cookie, 8u64)) {
+        com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref)
+        return E_POINTER
+    }
+    if st.guarded_streams.len() >= MAX_LIVE_GUARDED_STREAMS || st.bridge_cbs.len() >= MAX_LIVE_BRIDGES
+        || st.pending_asf_ops >= MAX_PENDING_ASYNC_OPS {
+        com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref)
+        return E_OUTOFMEMORY
+    }
+    let (owner_id, inner_handler) = if st.asf_plugins.get_view(pe.id) is .Some(p) {
+        (p.owner_id, p.inner_handler_va)
+    } else {
+        com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref)
+        return E_INVALIDARG
+    }
+    let .Some(gs_id) = alloc_obj_id(mut st) else {
+        com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref)
+        return E_OUTOFMEMORY
+    }
+    let .Some(gs_va) = alloc_com_header(mut st, KIND_GUARDED_STREAM, gs_id, [VT_GUARDED_STREAM]) else {
+        com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref); com_release(mut st, bs_ref)
+        return E_OUTOFMEMORY
+    }
+    st.guarded_streams.insert(gs_id, GuardedStreamObj { base: gs_va, refs: 1u32, inner_va: bs_ref, has_initial_caps: true, initial_caps: init_caps })
+    let .Some(prog_id) = alloc_progress_id(mut st) else {
+        com_release(mut st, gs_va); com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref)
+        return E_OUTOFMEMORY
+    }
+    st.progresses.insert(prog_id, AsyncProgressObj { phase: PHASE_REQUESTED, inner_cookie_va: 0u64, kind_code: 0u8 })
+    let cookie_va: u64 = 0u64
+    if pp_cookie != 0u64 {
+        let .Some(cv) = alloc_cancel_cookie(mut st, owner_id, prog_id, 0u8) else {
+            let _ = st.progresses.remove(prog_id)
+            com_release(mut st, gs_va); com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref)
+            return E_OUTOFMEMORY
+        }
+        cookie_va = cv
+    }
+    let .Some(br_id) = alloc_obj_id(mut st) else {
+        release_cancel_cookie_va(mut st, cookie_va)
+        com_release(mut st, gs_va); com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref)
+        return E_OUTOFMEMORY
+    }
+    let .Some(br_va) = alloc_com_header(mut st, KIND_BRIDGE_CB, br_id, [VT_BRIDGE_CALLBACK]) else {
+        release_cancel_cookie_va(mut st, cookie_va)
+        com_release(mut st, gs_va); com_release(mut st, props_ref); com_release(mut st, state_ref); com_release(mut st, cb_ref)
+        return E_OUTOFMEMORY
+    }
+    com_add_ref(mut st, inner_handler)
+    st.pending_asf_ops += 1u64
+    st.bridge_cbs.insert(br_id, BridgeCbObj {
+        base: br_va, refs: 1u32, owner_id, inner_handler_va: inner_handler,
+        progress_id: prog_id, callback_va: cb_ref, state_va: state_ref, props_va: props_ref, holds_asf_permit: true,
+    })
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+        release_cancel_cookie_va(mut st, cookie_va)
+        com_release(mut st, br_va); com_release(mut st, gs_va)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_call_hr(mut st, inner_handler, 3u32, [gs_va, 0u64, MF_RESOLUTION_MEDIASOURCE.to_u64(), 0u64, sc, br_va, 0u64])
+    let inner_cookie = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    com_release(mut st, br_va)
+    com_release(mut st, gs_va)
+    if hr < 0 {
+        if inner_cookie != 0u64 { com_release(mut st, inner_cookie) }
+        release_cancel_cookie_va(mut st, cookie_va)
+        return hr
+    }
+    if inner_cookie != 0u64 {
+        let cancel_now = false
+        let drop_now = false
+        if st.progresses.remove(prog_id) is .Some(p_c) { let p = p_c;
+            if p.phase == PHASE_REQUESTED { p.inner_cookie_va = inner_cookie }
+            else if p.phase == PHASE_CANCELLED { cancel_now = true }
+            else { drop_now = true }
+            st.progresses.insert(prog_id, p)
+        } else { drop_now = true }
+        if cancel_now {
+            let _ = com_call_hr(mut st, inner_handler, 5u32, [inner_cookie])
+            com_release(mut st, inner_cookie)
+        } else if drop_now {
+            com_release(mut st, inner_cookie)
+        }
+    }
+    if cookie_va != 0u64 && !write_checked_u64(st, pp_cookie, cookie_va) {
+        let _ = asf_plugin_cancel(mut st, this_va, cookie_va)
+        release_cancel_cookie_va(mut st, cookie_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn asf_plugin_cancel(mut st: MfCoreState, this_va: u64, cookie_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else { return E_INVALIDARG }
+    if cookie_va == 0u64 { return E_POINTER }
+    let .Some(ce) = lookup_com(st, cookie_va, KIND_CANCEL_COOKIE) else { return E_UNEXPECTED }
+    let (owner_id, inner_handler) = if st.asf_plugins.get_view(pe.id) is .Some(p) { (p.owner_id, p.inner_handler_va) } else { return E_INVALIDARG }
+    let (c_owner, prog_id, c_kind) = if st.cancel_cookies.get_view(ce.id) is .Some(c) { (c.owner_id, c.progress_id, c.expected_kind) } else { return E_UNEXPECTED }
+    if c_kind != 0u8 || c_owner != owner_id { return E_UNEXPECTED }
+    let .Some(p) = st.progresses.remove(prog_id) else { return MF_E_UNEXPECTED }
+    if p.phase != PHASE_REQUESTED {
+        st.progresses.insert(prog_id, p)
+        return MF_E_UNEXPECTED
+    }
+    p.phase = PHASE_CANCELLED
+    let ic = p.inner_cookie_va
+    p.inner_cookie_va = 0u64
+    st.progresses.insert(prog_id, p)
+    if ic != 0u64 {
+        let _ = com_call_hr(mut st, inner_handler, 5u32, [ic])
+        com_release(mut st, ic)
+    }
+    S_OK
+}
+
+priv fn dispatch_asf_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(pe) = lookup_com(st, a.rcx, KIND_ASF_PLUGIN) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAMHANDLER { return hr_to_rax(E_NOINTERFACE) }
+            if st.asf_plugins.remove(pe.id) is .Some(p_c) { let p = p_c; p.refs += 1u32; st.asf_plugins.insert(pe.id, p) }
+            let _ = guest_wr_u64(a.r8, pe.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.asf_plugins.remove(pe.id) is .Some(p_c) { let p = p_c;
+                p.refs += 1u32; let r = p.refs; st.asf_plugins.insert(pe.id, p); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(p) = st.asf_plugins.remove(pe.id) else { return 0u64 }
+            if p.refs > 1u32 { p.refs -= 1u32; let r = p.refs; st.asf_plugins.insert(pe.id, p); return r.to_u64() }
+            free_com_header(mut st, p.base, 1u32)
+            com_release(mut st, p.inner_handler_va)
+            0u64
+        }
+        3u32 => hr_to_rax(asf_plugin_begin(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        4u32 => { // EndCreateObject
+            let p_res = a.rdx; let p_type = a.r8; let pp_obj = a.r9
+            if p_type == 0u64 || pp_obj == 0u64 || !writable_guest(st, p_type, 4u64) || !writable_guest(st, pp_obj, 8u64) {
+                return hr_to_rax(E_POINTER)
+            }
+            if spans_overlap(p_type, 4u64, pp_obj, 8u64)
+                || spans_overlap(p_res, 64u64, p_type, 4u64)
+                || spans_overlap(p_res, 64u64, pp_obj, 8u64) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let _ = guest_wr_u32(p_type, MF_OBJECT_INVALID)
+            write_null_out(pp_obj)
+            if p_res == 0u64 { return hr_to_rax(E_POINTER) }
+            let owner_id = if st.asf_plugins.get_view(pe.id) is .Some(p) { p.owner_id } else { return hr_to_rax(E_INVALIDARG) }
+            match claim_owned_async_result(mut st, p_res, owner_id, E_UNEXPECTED) {
+                .Ok((kind, ov)) => {
+                    let _ = guest_wr_u32(p_type, kind)
+                    let _ = guest_wr_u64(pp_obj, ov)
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        5u32 => hr_to_rax(asf_plugin_cancel(mut st, a.rcx, a.rdx))
+        6u32 => { // GetMaxNumberOfBytesRequiredForResolution
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+            let inner = if st.asf_plugins.get_view(pe.id) is .Some(p) { p.inner_handler_va } else { return hr_to_rax(E_INVALIDARG) }
+            match com_get_u64(mut st, inner, 6u32) {
+                .Ok(n) => hr_to_rax(if write_checked_u64(st, a.rdx, n) { S_OK } else { E_POINTER })
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `STDAPI MFCreateASFByteStreamPlugin(REFIID riid, LPVOID *ppvHandler);`
+pub fn mf_create_asf_byte_stream_plugin(
+    mut st: MfCoreState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    // Snapshot `riid` before zeroing `*ppvHandler` in case they alias.
+    let .Some(iid) = read_guest_guid(riid_va) else {
+        write_null_out(ppv_va)
+        return E_POINTER
+    }
+    write_null_out(ppv_va)
+    if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAMHANDLER { return E_NOINTERFACE }
+    let inner = match unwrap_host_ptr(MfCoreHost.create_asf_byte_stream_handler()) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    if st.asf_plugins.len() >= MAX_LIVE_PLUGINS {
+        com_release(mut st, inner)
+        return E_OUTOFMEMORY
+    }
+    let .Some(owner_id) = alloc_owner_id(mut st) else {
+        com_release(mut st, inner)
+        return E_OUTOFMEMORY
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, inner)
+        return E_OUTOFMEMORY
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_PLUGIN, id, [VT_ASF_PLUGIN]) else {
+        com_release(mut st, inner)
+        return E_OUTOFMEMORY
+    }
+    st.asf_plugins.insert(id, AsfPluginObj { base, refs: 1u32, owner_id, inner_handler_va: inner })
+    if !write_checked_u64(st, ppv_va, base) {
+        let _ = st.asf_plugins.remove(id)
+        free_com_header(mut st, base, 1u32)
+        com_release(mut st, inner)
+        return E_POINTER
+    }
+    S_OK
+}

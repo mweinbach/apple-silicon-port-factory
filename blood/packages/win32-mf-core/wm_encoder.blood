@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/wm_encoder.rs and
+// crates/win32-rt/src/misc/mf/transcode_topology.rs (`check_encoder_streams`,
+// `set_available_input`, `try_registered_encoder`).
+// Interface contracts follow Windows SDK wmcontainer.h and Wine 12.0-rc2
+// dlls/mf/mf.spec.
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateWMAEncoderActivate`, `MFCreateWMVEncoderActivate`, shared 36-slot
+/// `IMFActivate` (reused by `device_source.blood`), and the 3-view
+/// `ConfiguredEncoder` (`IMFTransform` 26 slots, `IMFShutdown` 5 slots,
+/// read-only `IPropertyStore` 8 slots).
+namespace win32_mf_core
+
+priv const ACT_KIND_ENCODER: u32 = 1u32
+priv const ACT_KIND_DEVICE: u32 = 2u32
+
+/// Shared `IMFActivate` COM object (inherits `IMFAttributes` slots `0..33`).
+pub struct ActivateObj {
+    pub base: u64
+    pub refs: u32
+    pub attrs_inner: u64
+    pub act_kind: u32
+    pub activated_va: u64
+    // Encoder configuration (`act_kind == ACT_KIND_ENCODER`)
+    pub enc_video: bool
+    pub enc_target_mt: u64
+    pub enc_props: u64
+    // Device selection (`act_kind == ACT_KIND_DEVICE`)
+    pub dev_has_id: bool
+    pub dev_id: str
+    pub dev_has_role: bool
+    pub dev_role: u32
+}
+
+/// 3-view `ConfiguredEncoder` (view 0: `IMFTransform`, view 1: `IMFShutdown`,
+/// view 2: read-only `IPropertyStore`).
+@derive(Copy)
+pub struct ConfiguredEncoderObj {
+    pub base: u64
+    pub refs: u32
+    pub transform_va: u64
+    pub input_mt_va: u64
+    pub output_mt_va: u64
+    pub props_va: u64
+    pub is_shutdown: bool
+    pub shutdown_complete: bool
+}
+
+priv fn copy_property_store_items(mut st: MfCoreState, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let count = match com_get_u32(mut st, src, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let .Some(sc) = scratch_alloc(mut st, PROPERTYKEY_SIZE + PROPVARIANT_SIZE) else { return E_OUTOFMEMORY }
+    let key_va = sc
+    let val_va = sc + PROPERTYKEY_SIZE
+    let err_hr = S_OK
+    for i in 0u32..count {
+        let _ = (try port_guest_mem.zero(sc, PROPERTYKEY_SIZE + PROPVARIANT_SIZE)).is_ok()
+        let hr1 = com_call_hr(mut st, src, 4u32, [i.to_u64(), key_va])
+        if hr1 < 0 { err_hr = hr1; break }
+        let hr2 = com_call_hr(mut st, src, 5u32, [key_va, val_va])
+        let hr3 = if hr2 >= 0 { com_call_hr(mut st, dst, 6u32, [key_va, val_va]) } else { hr2 }
+        let clr = pv_clear(mut st, val_va)
+        if hr3 < 0 { err_hr = hr3; break }
+        if clr < 0 { err_hr = clr; break }
+    }
+    scratch_free(mut st, sc)
+    err_hr
+}
+
+priv fn new_memory_prop_store(mut st: MfCoreState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    match MfCoreHost.create_memory_property_store(IID_IPROPERTYSTORE) {
+        .Handled { hr, ptr } => {
+            if hr < 0 { .Err(hr) } else if ptr == 0u64 { .Err(E_UNEXPECTED) } else { .Ok(ptr) }
+        }
+        .Unavailable => propstore_create_local(mut st, false)
+    }
+}
+
+priv fn check_encoder_streams(mut st: MfCoreState, raw: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut st, raw, 4u32, [sc, sc + 4u64])
+    let ins = guest_rd_u32(sc) ?? 0u32
+    let outs = guest_rd_u32(sc + 4u64) ?? 0u32
+    if hr < 0 { scratch_free(mut st, sc); return hr }
+    if ins != 1u32 || outs != 1u32 {
+        scratch_free(mut st, sc)
+        return MF_E_TRANSCODE_NO_MATCHING_ENCODER
+    }
+    let _ = guest_wr_u32(sc + 8u64, 0u32)
+    let _ = guest_wr_u32(sc + 12u64, 0u32)
+    let ihr = com_call_hr(mut st, raw, 5u32, [1u64, sc + 8u64, 1u64, sc + 12u64])
+    let in_id = guest_rd_u32(sc + 8u64) ?? 0u32
+    let out_id = guest_rd_u32(sc + 12u64) ?? 0u32
+    scratch_free(mut st, sc)
+    if ihr != E_NOTIMPL {
+        if ihr < 0 { return ihr }
+        if in_id != 0u32 || out_id != 0u32 { return MF_E_TRANSCODE_NO_MATCHING_ENCODER }
+    }
+    S_OK
+}
+
+priv fn set_available_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let major = match com_attr_get_guid(mut st, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let is_vid = major == MF_MEDIA_TYPE_VIDEO
+    let is_aud = major == MF_MEDIA_TYPE_AUDIO
+    if !is_vid && !is_aud { return MF_E_INVALIDMEDIATYPE }
+    let idx: u32 = 0u32
+    while idx < 1024u32 {
+        let .Some(sc) = scratch_alloc(mut st, 8u64) else { return E_OUTOFMEMORY }
+        let hr = com_call_hr(mut st, raw, 13u32, [0u64, idx.to_u64(), sc])
+        let offered = guest_rd_u64(sc) ?? 0u64
+        scratch_free(mut st, sc)
+        if hr == MF_E_NO_MORE_TYPES || hr == S_FALSE { break }
+        if hr < 0 { return hr }
+        if offered == 0u64 { return E_UNEXPECTED }
+        let omaj = match com_attr_get_guid(mut st, offered, MF_MT_MAJOR_TYPE) {
+            .Ok(g) => g
+            .Err(_) => GUID_ZERO
+        }
+        if omaj != major {
+            com_release(mut st, offered)
+            idx += 1u32
+            continue
+        }
+        let cand = match copy_media_type(mut st, offered) {
+            .Ok(c) => c
+            .Err(e) => { com_release(mut st, offered); return e }
+        }
+        com_release(mut st, offered)
+        if is_vid {
+            let vkeys: [port_bytes.Guid; 3] = [MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE, MF_MT_PIXEL_ASPECT_RATIO]
+            for ki in 0u64..3u64 {
+                if com_attr_get_u64(mut st, cand, vkeys[ki]) is .Ok(.None) {
+                    if com_attr_get_u64(mut st, target, vkeys[ki]) is .Ok(.Some(v)) {
+                        let _ = com_attr_set_u64(mut st, cand, vkeys[ki], v)
+                    }
+                }
+            }
+            if com_attr_get_u32(mut st, cand, MF_MT_INTERLACE_MODE) is .Ok(.None) {
+                if com_attr_get_u32(mut st, target, MF_MT_INTERLACE_MODE) is .Ok(.Some(v)) {
+                    let _ = com_attr_set_u32(mut st, cand, MF_MT_INTERLACE_MODE, v)
+                }
+            }
+        } else {
+            let akeys: [port_bytes.Guid; 3] = [MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AUDIO_CHANNEL_MASK]
+            for ki in 0u64..3u64 {
+                if com_attr_get_u32(mut st, cand, akeys[ki]) is .Ok(.None) {
+                    let skip = false
+                    if akeys[ki] == MF_MT_AUDIO_CHANNEL_MASK {
+                        let tc = (com_attr_get_u32(mut st, target, MF_MT_AUDIO_NUM_CHANNELS)).ok() ?? .None
+                        let cc = (com_attr_get_u32(mut st, cand, MF_MT_AUDIO_NUM_CHANNELS)).ok() ?? .None
+                        if tc != cc { skip = true }
+                    }
+                    if !skip {
+                        if com_attr_get_u32(mut st, target, akeys[ki]) is .Ok(.Some(v)) {
+                            let _ = com_attr_set_u32(mut st, cand, akeys[ki], v)
+                        }
+                    }
+                }
+            }
+        }
+        let shr = com_call_hr(mut st, raw, 15u32, [0u64, cand, 0u64])
+        com_release(mut st, cand)
+        if shr != MF_E_INVALIDMEDIATYPE && shr != MF_E_INVALIDTYPE { return shr }
+        idx += 1u32
+    }
+    MF_E_INVALIDMEDIATYPE
+}
+
+priv fn ensure_encoder_input(mut st: MfCoreState, raw: u64, target: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    match com_get_ptr_1(mut st, raw, 17u32, 0u64) {
+        .Ok(cur) => { com_release(mut st, cur); S_OK }
+        .Err(hr) => {
+            if hr == MF_E_TRANSFORM_TYPE_NOT_SET { set_available_encoder_input(mut st, raw, target) }
+            else { hr }
+        }
+    }
+}
+
+priv fn configure_encoder_mft(
+    mut st: MfCoreState,
+    raw: u64,
+    video: bool,
+    target: u64,
+    props: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let chr = check_encoder_streams(mut st, raw)
+    if chr < 0 { return .Err(chr) }
+    let pcnt = match com_get_u32(mut st, props, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    if pcnt != 0u32 {
+        let store = match com_qi(mut st, raw, IID_IPROPERTYSTORE) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        let cphr = copy_property_store_items(mut st, props, store)
+        com_release(mut st, store)
+        if cphr < 0 { return .Err(cphr) }
+    }
+    if video {
+        let ihr = ensure_encoder_input(mut st, raw, target)
+        if ihr < 0 { return .Err(ihr) }
+    }
+    let tcopy = match copy_media_type(mut st, target) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let ohr = com_call_hr(mut st, raw, 16u32, [0u64, tcopy, 0u64])
+    com_release(mut st, tcopy)
+    if ohr < 0 { return .Err(ohr) }
+    if !video {
+        let ihr = ensure_encoder_input(mut st, raw, target)
+        if ihr < 0 { return .Err(ihr) }
+    }
+    let cur_in = match com_get_ptr_1(mut st, raw, 17u32, 0u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let cur_out = match com_get_ptr_1(mut st, raw, 18u32, 0u64) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, cur_in); return .Err(hr) }
+    }
+    let major = match com_attr_get_guid(mut st, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => { com_release(mut st, cur_in); com_release(mut st, cur_out); return .Err(hr) }
+    }
+    let sub = match com_attr_get_guid(mut st, target, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(hr) => { com_release(mut st, cur_in); com_release(mut st, cur_out); return .Err(hr) }
+    }
+    let imaj = (com_attr_get_guid(mut st, cur_in, MF_MT_MAJOR_TYPE)).ok() ?? GUID_ZERO
+    let omaj = (com_attr_get_guid(mut st, cur_out, MF_MT_MAJOR_TYPE)).ok() ?? GUID_ZERO
+    let osub = (com_attr_get_guid(mut st, cur_out, MF_MT_SUBTYPE)).ok() ?? GUID_ZERO
+    let isub = (com_attr_get_guid(mut st, cur_in, MF_MT_SUBTYPE)).ok() ?? GUID_ZERO
+    if imaj != major || omaj != major || osub != sub || isub == GUID_ZERO || isub == sub {
+        com_release(mut st, cur_in); com_release(mut st, cur_out)
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let snap_in = copy_media_type(mut st, cur_in)
+    let snap_out = copy_media_type(mut st, cur_out)
+    com_release(mut st, cur_in)
+    com_release(mut st, cur_out)
+    match (snap_in, snap_out) {
+        (.Ok(si), .Ok(so)) => .Ok((si, so))
+        (.Ok(si), .Err(hr)) => { com_release(mut st, si); .Err(hr) }
+        (.Err(hr), .Ok(so)) => { com_release(mut st, so); .Err(hr) }
+        (.Err(hr), .Err(_)) => .Err(hr)
+    }
+}
+
+priv fn activate_wm_encoder(
+    mut st: MfCoreState,
+    video: bool,
+    target: u64,
+    props: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM && iid != IID_IMFSHUTDOWN && iid != IID_IPROPERTYSTORE {
+        return .Err(E_NOINTERFACE)
+    }
+    let major = match com_attr_get_guid(mut st, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let sub = match com_attr_get_guid(mut st, target, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let cat = if major == MF_MEDIA_TYPE_AUDIO { CATEGORY_AUDIO_ENCODER } else { CATEGORY_VIDEO_ENCODER }
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_TRANSCODE_ONLY | MFT_ENUM_FLAG_SORTANDFILTER
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    let ehr = unwrap_host_hr(MfCoreHost.mft_enum_ex(cat, flags, major, sub, sc, sc + 8u64))
+    let arr_va = guest_rd_u64(sc) ?? 0u64
+    let count = guest_rd_u32(sc + 8u64) ?? 0u32
+    scratch_free(mut st, sc)
+    if ehr < 0 { return .Err(ehr) }
+    if count != 0u32 && arr_va == 0u64 { return .Err(E_UNEXPECTED) }
+    let chosen_mft: u64 = 0u64
+    let chosen_in: u64 = 0u64
+    let chosen_out: u64 = 0u64
+    let res_hr = MF_E_TRANSCODE_NO_MATCHING_ENCODER
+    for i in 0u32..count {
+        let act_va = guest_rd_u64(arr_va + i.to_u64() * 8u64) ?? 0u64
+        if act_va == 0u64 { continue }
+        if chosen_mft == 0u64 && res_hr != E_OUTOFMEMORY {
+            let .Some(gbuf) = scratch_alloc(mut st, 24u64) else { res_hr = E_OUTOFMEMORY; com_release(mut st, act_va); continue }
+            let _ = write_guid(gbuf, IID_IMFTRANSFORM)
+            let ahr = com_call_hr(mut st, act_va, 33u32, [gbuf, gbuf + 16u64])
+            let mft = guest_rd_u64(gbuf + 16u64) ?? 0u64
+            scratch_free(mut st, gbuf)
+            if ahr < 0 || mft == 0u64 {
+                if ahr == E_OUTOFMEMORY { res_hr = E_OUTOFMEMORY }
+            } else {
+                match configure_encoder_mft(mut st, mft, video, target, props) {
+                    .Ok((si, so)) => { chosen_mft = mft; chosen_in = si; chosen_out = so; res_hr = S_OK }
+                    .Err(hr) => {
+                        let _ = unwrap_host_hr(MfCoreHost.mf_shutdown_object(mft))
+                        com_release(mut st, mft)
+                        if hr == E_OUTOFMEMORY { res_hr = E_OUTOFMEMORY }
+                    }
+                }
+            }
+        }
+        com_release(mut st, act_va)
+    }
+    if arr_va != 0u64 { let _ = MfCoreHost.co_task_mem_free(arr_va) }
+    if chosen_mft == 0u64 { return .Err(res_hr) }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, chosen_mft); com_release(mut st, chosen_in); com_release(mut st, chosen_out)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ENCODER, id, [VT_ENCODER_MFT, VT_SHUTDOWN, VT_PROP_STORE]) else {
+        com_release(mut st, chosen_mft); com_release(mut st, chosen_in); com_release(mut st, chosen_out)
+        return .Err(E_OUTOFMEMORY)
+    }
+    com_add_ref(mut st, props)
+    st.encoders.insert(id, ConfiguredEncoderObj {
+        base, refs: 1u32, transform_va: chosen_mft, input_mt_va: chosen_in,
+        output_mt_va: chosen_out, props_va: props, is_shutdown: false, shutdown_complete: false,
+    })
+    let off: u64 = if iid == IID_IMFSHUTDOWN { 8u64 } else if iid == IID_IPROPERTYSTORE { 16u64 } else { 0u64 }
+    .Ok(base + off)
+}
+
+// ---------------------------------------------------------------------------
+// Shared `IMFActivate` dispatch (36 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_activate_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ACTIVATE) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFATTRIBUTES && iid != IID_IMFACTIVATE { return hr_to_rax(E_NOINTERFACE) }
+        if st.activates.remove(e.id) is .Some(act) { act.refs += 1u32; st.activates.insert(e.id, move act) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.activates.remove(e.id) is .Some(act) {
+            act.refs += 1u32; let r = act.refs; st.activates.insert(e.id, move act); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(act) = st.activates.remove(e.id) else { return 0u64 }
+        if act.refs > 1u32 { act.refs -= 1u32; let r = act.refs; st.activates.insert(e.id, move act); return r.to_u64() }
+        free_com_header(mut st, act.base, 1u32)
+        if act.activated_va != 0u64 { com_release(mut st, act.activated_va) }
+        if act.enc_target_mt != 0u64 { com_release(mut st, act.enc_target_mt) }
+        if act.enc_props != 0u64 { com_release(mut st, act.enc_props) }
+        com_release(mut st, act.attrs_inner)
+        return 0u64
+    }
+    if slot < 33u32 {
+        let inner = if st.activates.get_view(e.id) is .Some(act) { act.attrs_inner } else { return hr_to_rax(E_INVALIDARG) }
+        return hr_to_rax(forward_attributes_slot(mut st, inner, slot, a))
+    }
+    let hr = match slot {
+        33u32 => { // ActivateObject(riid, ppv)
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.r8)
+                let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+                let .Some(act) = st.activates.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                if act.activated_va != 0u64 {
+                    let existing = act.activated_va
+                    st.activates.insert(e.id, move act)
+                    return hr_to_rax(match com_qi(mut st, existing, iid) {
+                        .Ok(p) => { let _ = guest_wr_u64(a.r8, p); S_OK }
+                        .Err(er) => er
+                    })
+                }
+                let kind = act.act_kind
+                let ev = act.enc_video; let emt = act.enc_target_mt; let epr = act.enc_props
+                let dh_id = act.dev_has_id; let d_id = act.dev_id.clone()
+                st.activates.insert(e.id, move act)
+                let created = if kind == ACT_KIND_ENCODER {
+                    activate_wm_encoder(mut st, ev, emt, epr, iid)
+                } else {
+                    activate_device_source_obj(mut st, dh_id, d_id, iid)
+                }
+                match created {
+                    .Ok(ptr) => {
+                        if st.activates.remove(e.id) is .Some(a2) {
+                            com_add_ref(mut st, ptr)
+                            a2.activated_va = ptr
+                            st.activates.insert(e.id, move a2)
+                        }
+                        let _ = guest_wr_u64(a.r8, ptr)
+                        S_OK
+                    }
+                    .Err(er) => er
+                }
+            }
+        }
+        34u32 => { // ShutdownObject
+            let .Some(act) = st.activates.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let av = act.activated_va
+            act.activated_va = 0u64
+            st.activates.insert(e.id, move act)
+            if av != 0u64 {
+                if com_qi(mut st, av, IID_IMFSHUTDOWN) is .Ok(sd) {
+                    let _ = com_call_hr(mut st, sd, 3u32, [])
+                    com_release(mut st, sd)
+                } else if com_qi(mut st, av, IID_IMFMEDIASOURCE) is .Ok(ms) {
+                    let _ = com_call_hr(mut st, ms, 12u32, [])
+                    com_release(mut st, ms)
+                }
+                com_release(mut st, av)
+            }
+            S_OK
+        }
+        35u32 => { // DetachObject
+            if st.activates.remove(e.id) is .Some(act) {
+                let av = act.activated_va
+                act.activated_va = 0u64
+                st.activates.insert(e.id, move act)
+                if av != 0u64 { com_release(mut st, av) }
+                S_OK
+            } else { E_INVALIDARG }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// `ConfiguredEncoder` dispatch (`IMFTransform` / `IMFShutdown` / `IPropertyStore`)
+// ---------------------------------------------------------------------------
+
+priv fn encoder_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Some(e) = lookup_com(st, this_va, KIND_ENCODER) else { return E_INVALIDARG }
+    let off: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFTRANSFORM { 0u64 }
+        else if iid == IID_IMFSHUTDOWN { 8u64 }
+        else if iid == IID_IPROPERTYSTORE { 16u64 }
+        else { return E_NOINTERFACE }
+    if st.encoders.remove(e.id) is .Some(enc_c) { let enc = enc_c; enc.refs += 1u32; st.encoders.insert(e.id, enc) }
+    let _ = guest_wr_u64(ppv_va, e.base + off)
+    S_OK
+}
+
+priv fn encoder_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_ENCODER) else { return 0u32 }
+    if st.encoders.remove(e.id) is .Some(enc_c) { let enc = enc_c;
+        enc.refs += 1u32; let r = enc.refs; st.encoders.insert(e.id, enc); r
+    } else { 0u32 }
+}
+
+priv fn encoder_release(mut st: MfCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_ENCODER) else { return 0u32 }
+    let .Some(enc) = st.encoders.remove(e.id) else { return 0u32 }
+    if enc.refs > 1u32 { enc.refs -= 1u32; let r = enc.refs; st.encoders.insert(e.id, enc); return r }
+    free_com_header(mut st, enc.base, 3u32)
+    if enc.transform_va != 0u64 { com_release(mut st, enc.transform_va) }
+    if enc.input_mt_va != 0u64 { com_release(mut st, enc.input_mt_va) }
+    if enc.output_mt_va != 0u64 { com_release(mut st, enc.output_mt_va) }
+    if enc.props_va != 0u64 { com_release(mut st, enc.props_va) }
+    0u32
+}
+
+priv fn encoder_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENCODER) else { return hr_to_rax(E_INVALIDARG) }
+    if slot == 3u32 {
+        let .Some(enc) = st.encoders.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        if enc.is_shutdown { st.encoders.insert(e.id, enc); return hr_to_rax(S_OK) }
+        let mft = enc.transform_va; let imt = enc.input_mt_va; let omt = enc.output_mt_va; let pr = enc.props_va
+        enc.transform_va = 0u64; enc.input_mt_va = 0u64; enc.output_mt_va = 0u64; enc.props_va = 0u64
+        enc.is_shutdown = true; enc.shutdown_complete = false
+        st.encoders.insert(e.id, enc)
+        if mft != 0u64 { let _ = unwrap_host_hr(MfCoreHost.mf_shutdown_object(mft)); com_release(mut st, mft) }
+        if imt != 0u64 { com_release(mut st, imt) }
+        if omt != 0u64 { com_release(mut st, omt) }
+        if pr != 0u64 { com_release(mut st, pr) }
+        if st.encoders.remove(e.id) is .Some(e2_c) { let e2 = e2_c; e2.shutdown_complete = true; st.encoders.insert(e.id, e2) }
+        return hr_to_rax(S_OK)
+    }
+    if slot == 4u32 {
+        if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_INVALIDARG) }
+        if st.encoders.get_view(e.id) is .Some(enc) {
+            if !enc.is_shutdown { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let _ = guest_wr_u32(a.rdx, if enc.shutdown_complete { 1u32 } else { 0u32 })
+            return hr_to_rax(S_OK)
+        }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+priv fn encoder_prop_store_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENCODER) else { return hr_to_rax(E_INVALIDARG) }
+    let pr = if st.encoders.get_view(e.id) is .Some(enc) {
+        if enc.is_shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+        enc.props_va
+    } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => com_call_hr(mut st, pr, 3u32, [a.rdx])
+        4u32 => com_call_hr(mut st, pr, 4u32, [a.u32(1u64).to_u64(), a.r8])
+        5u32 => com_call_hr(mut st, pr, 5u32, [a.rdx, a.r8])
+        6u32 | 7u32 => STG_E_ACCESSDENIED
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_encoder_mft_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(encoder_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return encoder_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 { return encoder_release(mut st, a.rcx).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENCODER) else { return hr_to_rax(E_INVALIDARG) }
+    let (mft, imt, omt) = if st.encoders.get_view(e.id) is .Some(enc) {
+        if enc.is_shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+        (enc.transform_va, enc.input_mt_va, enc.output_mt_va)
+    } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => com_call_hr(mut st, mft, 3u32, [a.rdx, a.r8, a.r9, a.arg(4u64)])
+        4u32 | 21u32 => com_call_hr(mut st, mft, slot, [a.rdx, a.r8])
+        5u32 => com_call_hr(mut st, mft, 5u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)])
+        6u32 | 7u32 | 19u32 | 22u32 | 23u32 => com_call_hr(mut st, mft, slot, [a.u32(1u64).to_u64(), a.r8])
+        20u32 => com_call_hr(mut st, mft, 20u32, [a.rdx])
+        24u32 => com_call_hr(mut st, mft, 24u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64()])
+        25u32 => com_call_hr(mut st, mft, 25u32, [a.u32(1u64).to_u64(), a.u32(2u64).to_u64(), a.r9, a.arg(4u64)])
+        11u32 | 12u32 => MF_E_INVALIDREQUEST
+        8u32 | 9u32 | 10u32 => {
+            let out_va = if slot == 8u32 { a.rdx } else { a.r8 }
+            if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { E_POINTER }
+            else {
+                write_null_out(out_va)
+                let orig = if slot == 8u32 { com_get_ptr_0(mut st, mft, 8u32) } else { com_get_ptr_1(mut st, mft, slot, a.u32(1u64).to_u64()) }
+                match orig {
+                    .Err(er) => er
+                    .Ok(ov) => {
+                        match unwrap_host_ptr(MfCoreHost.mf_create_attributes(0u32)) {
+                            .Err(er) => { com_release(mut st, ov); er }
+                            .Ok(cp) => {
+                                let chr = com_call_hr(mut st, ov, 32u32, [cp])
+                                com_release(mut st, ov)
+                                if chr < 0 { com_release(mut st, cp); chr } else { let _ = guest_wr_u64(out_va, cp); S_OK }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        13u32 | 14u32 | 17u32 | 18u32 => {
+            let is_avail = slot == 13u32 || slot == 14u32
+            let id = a.u32(1u64)
+            let idx = if is_avail { a.u32(2u64) } else { 0u32 }
+            let out_va = if is_avail { a.r9 } else { a.r8 }
+            let snap = if slot == 13u32 || slot == 17u32 { imt } else { omt }
+            if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { E_POINTER }
+            else {
+                write_null_out(out_va)
+                if id != 0u32 { MF_E_INVALIDSTREAMNUMBER }
+                else if idx != 0u32 { MF_E_NO_MORE_TYPES }
+                else {
+                    match copy_media_type(mut st, snap) {
+                        .Ok(cp) => { let _ = guest_wr_u64(out_va, cp); S_OK }
+                        .Err(er) => er
+                    }
+                }
+            }
+        }
+        15u32 | 16u32 => {
+            let id = a.u32(1u64); let ty = a.r8; let flags = a.u32(3u64)
+            let snap = if slot == 15u32 { imt } else { omt }
+            if id != 0u32 { MF_E_INVALIDSTREAMNUMBER }
+            else if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+            else if ty == 0u64 { MF_E_INVALIDREQUEST }
+            else {
+                let .Some(sc) = scratch_alloc(mut st, 8u64) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let chr = com_call_hr(mut st, snap, 6u32, [ty, MF_ATTRIBUTES_MATCH_ALL_ITEMS.to_u64(), sc])
+                let same = (guest_rd_u32(sc) ?? 0u32).cast_signed()
+                scratch_free(mut st, sc)
+                if chr < 0 { chr } else if same == WIN32_FALSE { MF_E_INVALIDMEDIATYPE } else { S_OK }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn create_wm_encoder_activate(
+    mut st: MfCoreState,
+    media_type_va: u64,
+    config_va: u64,
+    out_va: u64,
+    video: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if media_type_va == 0u64 || config_va == 0u64 { return E_POINTER }
+    let ty = match com_qi(mut st, media_type_va, IID_IMFMEDIATYPE) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let target = match copy_media_type(mut st, ty) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, ty); return hr }
+    }
+    com_release(mut st, ty)
+    let major = match com_attr_get_guid(mut st, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(_) => { com_release(mut st, target); return MF_E_INVALIDMEDIATYPE }
+    }
+    let sub = match com_attr_get_guid(mut st, target, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(_) => { com_release(mut st, target); return MF_E_INVALIDMEDIATYPE }
+    }
+    let d1 = sub.data1
+    let supported = if video {
+        // LE FOURCCs: "WMV1"=0x31564D57, "WMV2"=0x32564D57, "WMV3"=0x33564D57, "WVC1"=0x31435657
+        major == MF_MEDIA_TYPE_VIDEO
+            && (d1 == 0x3156_4D57u32 || d1 == 0x3256_4D57u32 || d1 == 0x3356_4D57u32 || d1 == 0x3143_5657u32)
+    } else {
+        major == MF_MEDIA_TYPE_AUDIO && d1 >= 0x161u32 && d1 <= 0x164u32
+    }
+    if !supported || mediatype_guid(d1) != sub {
+        com_release(mut st, target)
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let src_ps = match com_qi(mut st, config_va, IID_IPROPERTYSTORE) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, target); return hr }
+    }
+    let props = match new_memory_prop_store(mut st) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, src_ps); com_release(mut st, target); return hr }
+    }
+    let cphr = copy_property_store_items(mut st, src_ps, props)
+    com_release(mut st, src_ps)
+    if cphr < 0 {
+        com_release(mut st, props); com_release(mut st, target); return cphr
+    }
+    let attrs_inner = match unwrap_host_ptr(MfCoreHost.mf_create_attributes(0u32)) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, props); com_release(mut st, target); return hr }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, attrs_inner); com_release(mut st, props); com_release(mut st, target)
+        return E_OUTOFMEMORY
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ACTIVATE, id, [VT_ACTIVATE]) else {
+        com_release(mut st, attrs_inner); com_release(mut st, props); com_release(mut st, target)
+        return E_OUTOFMEMORY
+    }
+    st.activates.insert(id, ActivateObj {
+        base, refs: 1u32, attrs_inner, act_kind: ACT_KIND_ENCODER, activated_va: 0u64,
+        enc_video: video, enc_target_mt: target, enc_props: props,
+        dev_has_id: false, dev_id: "", dev_has_role: false, dev_role: 0u32,
+    })
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}
+
+/// `STDAPI MFCreateWMAEncoderActivate(IMFMediaType *pMediaType, IPropertyStore *pEncodingConfig, IMFActivate **ppActivate);`
+pub fn mf_create_wma_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    create_wm_encoder_activate(mut st, mt, cfg, out, false)
+}
+
+/// `STDAPI MFCreateWMVEncoderActivate(IMFMediaType *pMediaType, IPropertyStore *pEncodingConfig, IMFActivate **ppActivate);`
+pub fn mf_create_wmv_encoder_activate(mut st: MfCoreState, mt: u64, cfg: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    create_wm_encoder_activate(mut st, mt, cfg, out, true)
+}

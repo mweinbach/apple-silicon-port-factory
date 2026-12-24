@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/device_source.rs,
+// device_source/source.rs, and device_source/source/packets.rs.
+// Upstream Wine 12.0-rc2 dlls/mf/main.c (Copyright 2015 Austin English),
+// dlls/mf/sac.c (Copyright 2024 Paul Gofman for CodeWeavers), and
+// dlls/mf/tests/mf.c (Copyright 2017 Nikolay Sivov).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFEnumDeviceSources`, `MFCreateDeviceSource`, `MFCreateDeviceSourceActivate`,
+/// 3-view live audio capture `DeviceSource` (`IMFMediaSource` 13 slots,
+/// `IMFMediaStream` 10 slots, `IMFShutdown` 5 slots — sharing one refcount with
+/// distinct source and stream `IUnknown` identities), and `DeviceWork` 5-slot
+/// `IMFAsyncCallback` FIFO packet pump (cap 256 requests).
+namespace win32_mf_core
+
+priv const MAX_DEVICE_REQUESTS: u64 = 256u64
+
+@derive(Copy, Eq)
+priv struct DeviceSelection {
+    has_id: bool
+    has_role: bool
+    role: u32
+}
+
+pub struct DeviceSourceObj {
+    pub base: u64
+    pub refs: u32
+    pub events_va: u64
+    pub stream_events_va: u64
+    pub descriptor_va: u64
+    pub presentation_va: u64
+    pub endpoint_id: str
+    pub sample_rate: u32
+    pub block_align: u16
+    pub mix_format_bytes: Vec<u8>
+    pub closed: bool
+    pub announced: bool
+    pub capture_active: bool
+    pub client_va: u64
+    pub capture_service_va: u64
+    pub requests: Vec<u64> // FIFO queue of optional retained token `IUnknown` (`0` = none)
+    pub epoch: u64
+    pub has_work_key: bool
+    pub work_key: u64
+    pub processing: bool
+}
+
+@derive(Copy)
+pub struct DeviceWorkObj {
+    pub base: u64
+    pub refs: u32
+    pub source_id: u32
+    pub epoch: u64
+}
+
+priv fn parse_device_selection(mut st: MfCoreState, attrs_va: u64) -> Result<(DeviceSelection, str), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let kind = match com_attr_get_guid(mut st, attrs_va, MF_DEVSOURCE_SOURCE_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    if kind != MF_DEVSOURCE_AUDIO && kind != MF_DEVSOURCE_VIDEO { return .Err(E_INVALIDARG) }
+    if kind == MF_DEVSOURCE_VIDEO {
+        let link = match com_attr_get_nonempty_string(mut st, attrs_va, MF_DEVSOURCE_VIDEO_LINK) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        if link.is_none() { return .Err(MF_E_ATTRIBUTENOTFOUND) }
+        return .Err(MF_E_NO_CAPTURE_DEVICES_AVAILABLE)
+    }
+    let id_opt = match com_attr_get_nonempty_string(mut st, attrs_va, MF_DEVSOURCE_ENDPOINT_ID) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let role_opt = match com_attr_get_u32(mut st, attrs_va, MF_DEVSOURCE_ROLE) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if role_opt is .Some(rv) {
+        if rv > 2u32 { return .Err(E_INVALIDARG) }
+    }
+    if id_opt.is_some() && role_opt.is_some() { return .Err(E_INVALIDARG) }
+    let (has_id, id_str) = match id_opt { .Some(s) => (true, move s), .None => (false, "") }
+    let (has_role, role_v) = match role_opt { .Some(r) => (true, r), .None => (false, 0u32) }
+    .Ok((DeviceSelection { has_id, has_role, role: role_v }, move id_str))
+}
+
+priv fn resolve_capture_endpoint(has_id: bool, wanted_id: str) -> Result<HostCaptureEndpoint, i32> needs { MfCoreHost } {
+    let eps = MfCoreHost.enumerate_capture_endpoints()
+    if has_id {
+        for i in 0u64..eps.len() {
+            if ascii_eq_ci(eps[i].id, wanted_id) {
+                return .Ok(clone_endpoint(eps[i]))
+            }
+        }
+        return .Err(MF_E_NOT_FOUND)
+    }
+    if eps.is_empty() { return .Err(MF_E_NO_CAPTURE_DEVICES_AVAILABLE) }
+    .Ok(clone_endpoint(eps[0u64]))
+}
+
+priv fn clone_endpoint(ep: HostCaptureEndpoint) -> HostCaptureEndpoint {
+    let fmt: Vec<u8> = Vec.with_capacity<u8>(ep.mix_format_bytes.len())
+    for i in 0u64..ep.mix_format_bytes.len() { fmt.push(ep.mix_format_bytes[i]) }
+    HostCaptureEndpoint {
+        id: ep.id.clone(), friendly_name: ep.friendly_name.clone(),
+        mix_format_bytes: move fmt, sample_rate: ep.sample_rate, block_align: ep.block_align,
+    }
+}
+
+priv fn build_device_activation(
+    mut st: MfCoreState,
+    sel: DeviceSelection,
+    sel_id: str,
+    ep: HostCaptureEndpoint,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let attrs_inner = match unwrap_host_ptr(MfCoreHost.mf_create_attributes(0u32)) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let hr1 = com_attr_set_guid(mut st, attrs_inner, MF_DEVSOURCE_SOURCE_TYPE, MF_DEVSOURCE_AUDIO)
+    let hr2 = if hr1 >= 0 { com_attr_set_string(mut st, attrs_inner, MF_DEVSOURCE_ENDPOINT_ID, ep.id) } else { hr1 }
+    let hr3 = if hr2 >= 0 { com_attr_set_string(mut st, attrs_inner, MF_DEVSOURCE_FRIENDLY_NAME, ep.friendly_name) } else { hr2 }
+    let link = "\\\\?\\SWD#MMDEVAPI#${ep.id}#{2eef81be-33fa-4800-9670-1cd474972c3f}"
+    let hr4 = if hr3 >= 0 { com_attr_set_string(mut st, attrs_inner, MF_DEVSOURCE_AUDIO_LINK, link) } else { hr3 }
+    let hr5 = if hr4 >= 0 && sel.has_role { com_attr_set_u32(mut st, attrs_inner, MF_DEVSOURCE_ROLE, sel.role) } else { hr4 }
+    if hr5 < 0 { com_release(mut st, attrs_inner); return .Err(hr5) }
+    let .Some(id) = alloc_obj_id(mut st) else { com_release(mut st, attrs_inner); return .Err(E_OUTOFMEMORY) }
+    let .Some(base) = alloc_com_header(mut st, KIND_ACTIVATE, id, [VT_ACTIVATE]) else {
+        com_release(mut st, attrs_inner); return .Err(E_OUTOFMEMORY)
+    }
+    st.activates.insert(id, ActivateObj {
+        base, refs: 1u32, attrs_inner, act_kind: ACT_KIND_DEVICE, activated_va: 0u64,
+        enc_video: false, enc_target_mt: 0u64, enc_props: 0u64,
+        dev_has_id: sel.has_id, dev_id: sel_id.clone(), dev_has_role: sel.has_role, dev_role: sel.role,
+    })
+    .Ok(base)
+}
+
+priv fn create_device_source_from_ep(mut st: MfCoreState, ep: HostCaptureEndpoint) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let media = match unwrap_host_ptr(MfCoreHost.mf_create_media_type()) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let ihr = unwrap_host_hr(MfCoreHost.mf_init_media_type_from_wfx(media, ep.mix_format_bytes.view_of()))
+    if ihr < 0 { com_release(mut st, media); return .Err(ihr) }
+    let desc = match unwrap_host_ptr(MfCoreHost.mf_create_stream_descriptor(0u32, media)) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, media); return .Err(hr) }
+    }
+    let handler = match com_get_ptr_0(mut st, desc, 34u32) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, desc); com_release(mut st, media); return .Err(hr) }
+    }
+    let shr = com_call_hr(mut st, handler, 6u32, [media])
+    com_release(mut st, handler)
+    com_release(mut st, media)
+    if shr < 0 { com_release(mut st, desc); return .Err(shr) }
+    let pres = match unwrap_host_ptr(MfCoreHost.mf_create_presentation_descriptor([desc])) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, desc); return .Err(hr) }
+    }
+    let selhr = com_call_hr(mut st, pres, 35u32, [0u64])
+    if selhr < 0 { com_release(mut st, pres); com_release(mut st, desc); return .Err(selhr) }
+    let ev = match unwrap_host_ptr(MfCoreHost.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, pres); com_release(mut st, desc); return .Err(hr) }
+    }
+    let sev = match unwrap_host_ptr(MfCoreHost.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, ev); com_release(mut st, pres); com_release(mut st, desc); return .Err(hr) }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pres); com_release(mut st, desc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_DEVICE_SOURCE, id, [VT_DEVICE_SOURCE, VT_DEVICE_STREAM, VT_SHUTDOWN]) else {
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pres); com_release(mut st, desc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let fmt: Vec<u8> = Vec.with_capacity<u8>(ep.mix_format_bytes.len())
+    for i in 0u64..ep.mix_format_bytes.len() { fmt.push(ep.mix_format_bytes[i]) }
+    st.device_sources.insert(id, DeviceSourceObj {
+        base, refs: 1u32, events_va: ev, stream_events_va: sev, descriptor_va: desc, presentation_va: pres,
+        endpoint_id: ep.id.clone(), sample_rate: ep.sample_rate, block_align: ep.block_align, mix_format_bytes: move fmt,
+        closed: false, announced: false, capture_active: false, client_va: 0u64, capture_service_va: 0u64,
+        requests: [], epoch: 0u64, has_work_key: false, work_key: 0u64, processing: false,
+    })
+    .Ok(base)
+}
+
+/// Called from `dispatch_activate_slot` (`wm_encoder.blood`) for device activations.
+priv fn activate_device_source_obj(mut st: MfCoreState, has_id: bool, dev_id: str, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let ep = match resolve_capture_endpoint(has_id, dev_id) {
+        .Ok(e) => move e
+        .Err(hr) => return .Err(hr)
+    }
+    let src = match create_device_source_from_ep(mut st, ep) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let qi = com_qi(mut st, src, iid)
+    com_release(mut st, src)
+    qi
+}
+
+priv fn map_audio_hr(hr: i32) -> i32 {
+    if hr == AUDCLNT_E_DEVICE_INVALIDATED { MF_E_AUDIO_RECORDING_DEVICE_INVALIDATED } else { hr }
+}
+
+priv fn dev_release_capture(mut st: MfCoreState, client_va: u64, svc_va: u64) needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if svc_va != 0u64 { com_release(mut st, svc_va) }
+    if client_va != 0u64 {
+        let _ = com_call_hr(mut st, client_va, 11u32, []) // IAudioClient::Stop
+        com_release(mut st, client_va)
+    }
+}
+
+priv fn dev_open_capture(mut st: MfCoreState, endpoint_id: str, wfx: [u8]) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let client = match unwrap_host_ptr(MfCoreHost.open_capture_client(endpoint_id)) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(wbuf) = scratch_bytes(mut st, wfx) else { com_release(mut st, client); return .Err(E_OUTOFMEMORY) }
+    let ihr = map_audio_hr(com_call_hr(mut st, client, 3u32, [0u64, 0u64, 0u64, 0u64, wbuf, 0u64]))
+    scratch_free(mut st, wbuf)
+    if ihr < 0 { com_release(mut st, client); return .Err(ihr) }
+    let .Some(gbuf) = scratch_alloc(mut st, 24u64) else { com_release(mut st, client); return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(gbuf, IID_IAUDIOCAPTURECLIENT)
+    let ghr = map_audio_hr(com_call_hr(mut st, client, 14u32, [gbuf, gbuf + 16u64]))
+    let svc = guest_rd_u64(gbuf + 16u64) ?? 0u64
+    scratch_free(mut st, gbuf)
+    if ghr < 0 || svc == 0u64 {
+        com_release(mut st, client)
+        return .Err(if ghr < 0 { ghr } else { E_UNEXPECTED })
+    }
+    let shr = map_audio_hr(com_call_hr(mut st, client, 10u32, []))
+    if shr < 0 {
+        com_release(mut st, svc)
+        com_release(mut st, client)
+        return .Err(shr)
+    }
+    .Ok((client, svc))
+}
+
+priv fn dev_qi(mut st: MfCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let .Some(e) = lookup_com(st, this_va, KIND_DEVICE_SOURCE) else { return E_INVALIDARG }
+    let is_stream = e.view == 1u32
+    let target_view: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIAEVENTGENERATOR {
+        if is_stream { 1u64 } else { 0u64 }
+    } else if !is_stream && iid == IID_IMFMEDIASOURCE {
+        0u64
+    } else if !is_stream && iid == IID_IMFSHUTDOWN {
+        2u64
+    } else if is_stream && iid == IID_IMFMEDIASTREAM {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if st.device_sources.remove(e.id) is .Some(d) { d.refs += 1u32; st.device_sources.insert(e.id, move d) }
+    let _ = guest_wr_u64(ppv_va, e.base + target_view * 8u64)
+    S_OK
+}
+
+priv fn dev_add_ref(mut st: MfCoreState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_DEVICE_SOURCE) else { return 0u32 }
+    if st.device_sources.remove(e.id) is .Some(d) {
+        d.refs += 1u32; let r = d.refs; st.device_sources.insert(e.id, move d); r
+    } else { 0u32 }
+}
+
+priv fn dev_release_by_id(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(d) = st.device_sources.remove(id) else { return 0u32 }
+    if d.refs > 1u32 { d.refs -= 1u32; let r = d.refs; st.device_sources.insert(id, move d); return r }
+    free_com_header(mut st, d.base, 3u32)
+    if d.has_work_key { let _ = MfCoreHost.mf_cancel_work_item(d.work_key) }
+    dev_release_capture(mut st, d.client_va, d.capture_service_va)
+    for i in 0u64..d.requests.len() { if d.requests[i] != 0u64 { com_release(mut st, d.requests[i]) } }
+    com_release(mut st, d.events_va)
+    com_release(mut st, d.stream_events_va)
+    com_release(mut st, d.descriptor_va)
+    com_release(mut st, d.presentation_va)
+    0u32
+}
+
+priv fn dev_halt(mut st: MfCoreState, id: u32, close: bool) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(d) = st.device_sources.remove(id) else { return E_INVALIDARG }
+    if d.closed { st.device_sources.insert(id, move d); return MF_E_SHUTDOWN }
+    if !close && !d.capture_active { st.device_sources.insert(id, move d); return MF_E_INVALID_STATE_TRANSITION }
+    let ev = d.events_va; let sev = d.stream_events_va
+    let old_client = d.client_va; let old_svc = d.capture_service_va
+    let had_key = d.has_work_key; let old_key = d.work_key
+    let old_reqs = move d.requests
+    d.closed = close
+    d.capture_active = false
+    d.client_va = 0u64
+    d.capture_service_va = 0u64
+    d.requests = []
+    d.epoch = wrapping_add64(d.epoch, 1u64)
+    d.has_work_key = false
+    d.work_key = 0u64
+    d.processing = false
+    st.device_sources.insert(id, move d)
+    if had_key { let _ = MfCoreHost.mf_cancel_work_item(old_key) }
+    dev_release_capture(mut st, old_client, old_svc)
+    for i in 0u64..old_reqs.len() { if old_reqs[i] != 0u64 { com_release(mut st, old_reqs[i]) } }
+    if close {
+        let _ = com_call_hr(mut st, sev, 9u32, [])
+        let _ = com_call_hr(mut st, ev, 9u32, [])
+        return S_OK
+    }
+    let hr = host_queue_event_var(mut st, sev, ME_STREAM_STOPPED, S_OK, 0u64)
+    if hr < 0 { return hr }
+    host_queue_event_var(mut st, ev, ME_SOURCE_STOPPED, S_OK, 0u64)
+}
+
+priv fn dev_schedule_work(mut st: MfCoreState, id: u32, epoch: u64, delay_ms: i64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(wid) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(wva) = alloc_com_header(mut st, KIND_DEVICE_WORK, wid, [VT_DEVICE_WORK]) else { return E_OUTOFMEMORY }
+    if st.device_sources.remove(id) is .Some(d) { d.refs += 1u32; st.device_sources.insert(id, move d) }
+    else { free_com_header(mut st, wva, 1u32); return MF_E_SHUTDOWN }
+    st.device_works.insert(wid, DeviceWorkObj { base: wva, refs: 1u32, source_id: id, epoch })
+    let res = MfCoreHost.mf_schedule_work_item(wva, 0u64, 0i64 - delay_ms)
+    match res {
+        .Unavailable => { com_release(mut st, wva); E_NOTIMPL }
+        .Handled { hr, value } => {
+            if hr < 0 { com_release(mut st, wva); return hr }
+            if st.device_sources.remove(id) is .Some(d) {
+                if d.epoch == epoch && !d.closed {
+                    d.has_work_key = true
+                    d.work_key = value
+                } else {
+                    let _ = MfCoreHost.mf_cancel_work_item(value)
+                }
+                st.device_sources.insert(id, move d)
+            }
+            S_OK
+        }
+    }
+}
+
+priv fn dev_pump(mut st: MfCoreState, id: u32, epoch: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(d) = st.device_sources.remove(id) else { return S_OK }
+    if d.closed || d.epoch != epoch || !d.capture_active { st.device_sources.insert(id, move d); return S_OK }
+    d.has_work_key = false; d.work_key = 0u64
+    if d.requests.is_empty() { st.device_sources.insert(id, move d); return S_OK }
+    let svc = d.capture_service_va
+    let rate = d.sample_rate.to_u64()
+    let align = d.block_align.to_u64()
+    let sev = d.stream_events_va
+    st.device_sources.insert(id, move d)
+
+    let .Some(sc) = scratch_alloc(mut st, 32u64) else { return E_OUTOFMEMORY }
+    let ghr = com_call_hr(mut st, svc, 3u32, [sc, sc + 8u64, sc + 12u64, sc + 16u64, 0u64])
+    let bytes_ptr = guest_rd_u64(sc) ?? 0u64
+    let frames = guest_rd_u32(sc + 8u64) ?? 0u32
+    let flags = guest_rd_u32(sc + 12u64) ?? 0u32
+    let pos = guest_rd_u64(sc + 16u64) ?? 0u64
+    scratch_free(mut st, sc)
+    if ghr == AUDCLNT_S_BUFFER_EMPTY {
+        return dev_schedule_work(mut st, id, epoch, 2i64)
+    }
+    let mhr = map_audio_hr(ghr)
+    if mhr < 0 { return mhr }
+    let len = frames.to_u64() * align
+    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u32
+    let copy_ok = true
+    let copy_hr = S_OK
+    let data: Vec<u8> = []
+    if len == 0u64 || (bytes_ptr == 0u64 && !silent) {
+        copy_ok = false; copy_hr = E_UNEXPECTED
+    } else if len > MAX_BODY_BYTES {
+        copy_ok = false; copy_hr = E_OUTOFMEMORY
+    } else if silent {
+        for _ in 0u64..len { data.push(0u8) }
+    } else {
+        match guest_read_vec(bytes_ptr, len) {
+            .Some(v) => data = move v
+            .None => { copy_ok = false; copy_hr = E_POINTER }
+        }
+    }
+    let consumed = if copy_ok { frames } else { 0u32 }
+    let rhr = map_audio_hr(com_call_hr(mut st, svc, 4u32, [consumed.to_u64()]))
+    if rhr < 0 { return rhr }
+    if !copy_ok { return copy_hr }
+
+    let token: u64 = 0u64
+    if st.device_sources.remove(id) is .Some(d2) {
+        if d2.closed || d2.epoch != epoch || d2.requests.is_empty() {
+            st.device_sources.insert(id, move d2)
+            return S_OK
+        }
+        token = d2.requests[0u64]
+        let rest: Vec<u64> = []
+        for i in 1u64..d2.requests.len() { rest.push(d2.requests[i]) }
+        d2.requests = move rest
+        d2.processing = true
+        st.device_sources.insert(id, move d2)
+    } else { return S_OK }
+    let t0 = if rate == 0u64 { 0u64 } else { mul_div_u64(pos, MF_TICKS_PER_SECOND, rate) }
+    let end_pos = checked_add64(pos, frames.to_u64()) ?? std.u64.MAX
+    let t1 = if rate == 0u64 { 0u64 } else { mul_div_u64(end_pos, MF_TICKS_PER_SECOND, rate) }
+    let t0_c = if t0 > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { t0 }
+    let t1_c = if t1 > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { t1 }
+    let dur = if t1_c >= t0_c { t1_c - t0_c } else { 0u64 }
+    let samp_res = build_mf_sample(mut st, data.view_of(), true, t0_c.cast_signed(), true, dur.cast_signed())
+    let samp = match samp_res {
+        .Ok(v) => v
+        .Err(hr) => { if token != 0u64 { com_release(mut st, token) }; return hr }
+    }
+    if token != 0u64 {
+        let thr = com_attr_set_unknown(mut st, samp, MF_SAMPLE_EXT_TOKEN, token)
+        com_release(mut st, token)
+        if thr < 0 { com_release(mut st, samp); return thr }
+    }
+    if pos == 0u64 || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0u32 {
+        let dhr = com_attr_set_u32(mut st, samp, MF_SAMPLE_EXT_DISCONTINUITY, 1u32)
+        if dhr < 0 { com_release(mut st, samp); return dhr }
+    }
+    let still_cur = if st.device_sources.get_view(id) is .Some(d3) { d3.epoch == epoch } else { false }
+    if still_cur {
+        let qhr = host_queue_event_unk(mut st, sev, ME_MEDIA_SAMPLE, S_OK, samp)
+        com_release(mut st, samp)
+        if qhr < 0 { return qhr }
+    } else {
+        com_release(mut st, samp)
+    }
+    let need_more = false
+    if st.device_sources.remove(id) is .Some(d4) {
+        if d4.epoch == epoch {
+            d4.processing = false
+            need_more = !d4.requests.is_empty()
+        }
+        st.device_sources.insert(id, move d4)
+    }
+    if need_more { return dev_schedule_work(mut st, id, epoch, 0i64) }
+    S_OK
+}
+
+priv fn dispatch_device_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_WORK) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.device_works.remove(e.id) is .Some(w_c) { let w = w_c; w.refs += 1u32; st.device_works.insert(e.id, w) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.device_works.remove(e.id) is .Some(w_c) { let w = w_c;
+                w.refs += 1u32; let r = w.refs; st.device_works.insert(e.id, w); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(w) = st.device_works.remove(e.id) else { return 0u64 }
+            if w.refs > 1u32 { w.refs -= 1u32; let r = w.refs; st.device_works.insert(e.id, w); return r.to_u64() }
+            free_com_header(mut st, w.base, 1u32)
+            let _ = dev_release_by_id(mut st, w.source_id)
+            0u64
+        }
+        3u32 => hr_to_rax(E_NOTIMPL)
+        4u32 => {
+            let (sid, ep) = if st.device_works.get_view(e.id) is .Some(w) { (w.source_id, w.epoch) } else { return hr_to_rax(E_INVALIDARG) }
+            let hr = dev_pump(mut st, sid, ep)
+            if hr < 0 {
+                let emit_ev: u64 = 0u64
+                let old_c: u64 = 0u64
+                let old_s: u64 = 0u64
+                let old_reqs: Vec<u64> = []
+                if st.device_sources.remove(sid) is .Some(d) {
+                    if d.epoch == ep {
+                        emit_ev = d.events_va
+                        old_c = d.client_va; old_s = d.capture_service_va
+                        old_reqs = move d.requests
+                        d.capture_active = false; d.client_va = 0u64; d.capture_service_va = 0u64
+                        d.requests = []; d.epoch = wrapping_add64(d.epoch, 1u64)
+                        d.has_work_key = false; d.work_key = 0u64; d.processing = false
+                    }
+                    st.device_sources.insert(sid, move d)
+                }
+                dev_release_capture(mut st, old_c, old_s)
+                for i in 0u64..old_reqs.len() { if old_reqs[i] != 0u64 { com_release(mut st, old_reqs[i]) } }
+                if emit_ev != 0u64 { let _ = host_queue_event_var(mut st, emit_ev, ME_ERROR, hr, 0u64) }
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn device_shutdown_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 {
+        let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return 0u64 }
+        return dev_release_by_id(mut st, e.id).to_u64()
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return hr_to_rax(E_INVALIDARG) }
+    if slot == 3u32 { return hr_to_rax(dev_halt(mut st, e.id, true)) }
+    if slot == 4u32 {
+        if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+        if st.device_sources.get_view(e.id) is .Some(d) {
+            if !d.closed { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            return hr_to_rax(S_OK)
+        }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+priv fn dispatch_device_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 {
+        let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return 0u64 }
+        return dev_release_by_id(mut st, e.id).to_u64()
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return hr_to_rax(E_INVALIDARG) }
+    let (closed, ev, sev, pd, base) = if st.device_sources.get_view(e.id) is .Some(d) {
+        (d.closed, d.events_va, d.stream_events_va, d.presentation_va, d.base)
+    } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => host_event_queue_get(mut st, ev, a.u32(1u64), a.r8)
+        4u32 => host_event_queue_begin(mut st, ev, a.rdx, a.r8)
+        5u32 => host_event_queue_end(mut st, ev, a.rdx, a.r8)
+        6u32 => host_event_queue_queue(mut st, ev, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))
+        7u32 => { // IS_LIVE | DOES_NOT_USE_NETWORK = 0x81
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else if closed { MF_E_SHUTDOWN }
+            else { let _ = guest_wr_u32(a.rdx, 0x81u32); S_OK }
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else { write_null_out(a.rdx); if closed { MF_E_SHUTDOWN } else { com_call_hr(mut st, pd, 37u32, [a.rdx]) } }
+        }
+        9u32 => { // Start
+            if a.rdx == 0u64 || a.r9 == 0u64 { E_POINTER }
+            else if closed { MF_E_SHUTDOWN }
+            else if a.r8 != 0u64 && (read_guest_guid(a.r8) ?? GUID_ZERO) != GUID_ZERO { MF_E_UNSUPPORTED_TIME_FORMAT }
+            else {
+                let vt = guest_rd_u16(a.r9) ?? 0xFFFFu16
+                let pos_ok = vt == VT_EMPTY || (vt == VT_I8 && (guest_rd_u64(a.r9 + 8u64) ?? 1u64) == 0u64)
+                if !pos_ok { MF_E_INVALIDREQUEST }
+                else {
+                    let cnt = match com_get_u32(mut st, a.rdx, 33u32) {
+                        .Ok(c) => c
+                        .Err(er) => return hr_to_rax(er)
+                    }
+                    if cnt != 1u32 { return hr_to_rax(E_INVALIDARG) }
+                    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return hr_to_rax(E_OUTOFMEMORY) }
+                    let dhr = com_call_hr(mut st, a.rdx, 34u32, [0u64, sc, sc + 8u64])
+                    let sel = (guest_rd_u32(sc) ?? 0u32).cast_signed()
+                    let sd = guest_rd_u64(sc + 8u64) ?? 0u64
+                    scratch_free(mut st, sc)
+                    if dhr < 0 { if sd != 0u64 { com_release(mut st, sd) }; return hr_to_rax(dhr) }
+                    if sd == 0u64 { return hr_to_rax(E_UNEXPECTED) }
+                    if sel == 0i32 { com_release(mut st, sd); return hr_to_rax(MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED) }
+                    let sid = match com_get_u32(mut st, sd, 33u32) {
+                        .Ok(v) => v
+                        .Err(er) => { com_release(mut st, sd); return hr_to_rax(er) }
+                    }
+                    com_release(mut st, sd)
+                    if sid != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+                    let (ep_id, wfx) = if st.device_sources.get_view(e.id) is .Some(d) {
+                        let v: Vec<u8> = Vec.with_capacity<u8>(d.mix_format_bytes.len())
+                        for i in 0u64..d.mix_format_bytes.len() { v.push(d.mix_format_bytes[i]) }
+                        (d.endpoint_id.clone(), move v)
+                    } else { return hr_to_rax(E_INVALIDARG) }
+                    let (client, svc) = match dev_open_capture(mut st, ep_id, wfx.view_of()) {
+                        .Ok(p) => p
+                        .Err(er) => return hr_to_rax(er)
+                    }
+                    let .Some(d) = st.device_sources.remove(e.id) else {
+                        dev_release_capture(mut st, client, svc); return hr_to_rax(E_INVALIDARG)
+                    }
+                    if d.closed {
+                        st.device_sources.insert(e.id, move d)
+                        dev_release_capture(mut st, client, svc)
+                        return hr_to_rax(MF_E_SHUTDOWN)
+                    }
+                    if d.capture_active {
+                        st.device_sources.insert(e.id, move d)
+                        dev_release_capture(mut st, client, svc)
+                        return hr_to_rax(MF_E_INVALID_STATE_TRANSITION)
+                    }
+                    d.capture_active = true; d.client_va = client; d.capture_service_va = svc
+                    let was_ann = d.announced
+                    d.announced = true
+                    st.device_sources.insert(e.id, move d)
+                    let met = if was_ann { ME_UPDATED_STREAM } else { ME_NEW_STREAM }
+                    let h1 = host_queue_event_unk(mut st, ev, met, S_OK, base + 8u64)
+                    if h1 < 0 { h1 }
+                    else {
+                        let h2 = host_queue_event_var(mut st, sev, ME_STREAM_STARTED, S_OK, 0u64)
+                        if h2 < 0 { h2 } else { host_queue_event_var(mut st, ev, ME_SOURCE_STARTED, S_OK, 0u64) }
+                    }
+                }
+            }
+        }
+        10u32 => dev_halt(mut st, e.id, false)
+        11u32 => if closed { MF_E_SHUTDOWN } else { MF_E_INVALID_STATE_TRANSITION }
+        12u32 => dev_halt(mut st, e.id, true)
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_device_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if slot == 0u32 { return hr_to_rax(dev_qi(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u32 { return dev_add_ref(mut st, a.rcx).to_u64() }
+    if slot == 2u32 {
+        let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return 0u64 }
+        return dev_release_by_id(mut st, e.id).to_u64()
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DEVICE_SOURCE) else { return hr_to_rax(E_INVALIDARG) }
+    let (closed, sev, sd, base) = if st.device_sources.get_view(e.id) is .Some(d) {
+        (d.closed, d.stream_events_va, d.descriptor_va, d.base)
+    } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => host_event_queue_get(mut st, sev, a.u32(1u64), a.r8)
+        4u32 => host_event_queue_begin(mut st, sev, a.rdx, a.r8)
+        5u32 => host_event_queue_end(mut st, sev, a.rdx, a.r8)
+        6u32 => host_event_queue_queue(mut st, sev, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))
+        7u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if closed { MF_E_SHUTDOWN }
+                else { let _ = dev_add_ref(mut st, a.rcx); let _ = guest_wr_u64(a.rdx, base); S_OK }
+            }
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if closed { MF_E_SHUTDOWN }
+                else { com_add_ref(mut st, sd); let _ = guest_wr_u64(a.rdx, sd); S_OK }
+            }
+        }
+        9u32 => { // RequestSample
+            let token = a.rdx
+            if token != 0u64 { com_add_ref(mut st, token) }
+            let (need_sched, epoch, err) = if st.device_sources.get_view(e.id) is .Some(d) {
+                if d.closed { (false, 0u64, MF_E_SHUTDOWN) }
+                else if !d.capture_active { (false, 0u64, MF_E_MEDIA_SOURCE_WRONGSTATE) }
+                else if d.requests.len() >= MAX_DEVICE_REQUESTS { (false, 0u64, MF_E_NOTACCEPTING) }
+                else { (!d.has_work_key && !d.processing, d.epoch, S_OK) }
+            } else { (false, 0u64, E_INVALIDARG) }
+            if err < 0 { if token != 0u64 { com_release(mut st, token) }; err }
+            else {
+                if need_sched {
+                    let shr = dev_schedule_work(mut st, e.id, epoch, 0i64)
+                    if shr < 0 { if token != 0u64 { com_release(mut st, token) }; return hr_to_rax(shr) }
+                }
+                if st.device_sources.remove(e.id) is .Some(d) {
+                    if d.closed || d.epoch != epoch {
+                        st.device_sources.insert(e.id, move d)
+                        if token != 0u64 { com_release(mut st, token) }
+                        MF_E_SHUTDOWN
+                    } else {
+                        d.requests.push(token)
+                        st.device_sources.insert(e.id, move d)
+                        S_OK
+                    }
+                } else {
+                    if token != 0u64 { com_release(mut st, token) }
+                    E_INVALIDARG
+                }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `mf.dll` factories
+// ---------------------------------------------------------------------------
+
+/// `STDAPI MFEnumDeviceSources(IMFAttributes *pAttributes, IMFActivate ***pppSourceActivate, UINT32 *pcSourceActivate);`
+pub fn mf_enum_device_sources(mut st: MfCoreState, attrs_va: u64, out_va: u64, count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if attrs_va == 0u64 || out_va == 0u64 || count_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, out_va, 8u64) || !writable_guest(st, count_va, 4u64) { return E_POINTER }
+    let kind = match com_attr_get_guid(mut st, attrs_va, MF_DEVSOURCE_SOURCE_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if kind != MF_DEVSOURCE_AUDIO && kind != MF_DEVSOURCE_VIDEO { return E_INVALIDARG }
+    let items: Vec<u64> = []
+    if kind == MF_DEVSOURCE_AUDIO {
+        let role_opt = match com_attr_get_u32(mut st, attrs_va, MF_DEVSOURCE_ROLE) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        if role_opt is .Some(rv) {
+            if rv > 2u32 { return E_INVALIDARG }
+            match resolve_capture_endpoint(false, "") {
+                .Ok(ep) => {
+                    let sel = DeviceSelection { has_id: false, has_role: true, role: rv }
+                    match build_device_activation(mut st, sel, "", ep) {
+                        .Ok(a) => items.push(a)
+                        .Err(hr) => return hr
+                    }
+                }
+                .Err(hr) => { if hr != MF_E_NO_CAPTURE_DEVICES_AVAILABLE { return hr } }
+            }
+        } else {
+            let eps = MfCoreHost.enumerate_capture_endpoints()
+            for i in 0u64..eps.len() {
+                let ep = clone_endpoint(eps[i])
+                let sel = DeviceSelection { has_id: true, has_role: false, role: 0u32 }
+                let sid = ep.id.clone()
+                match build_device_activation(mut st, sel, sid, ep) {
+                    .Ok(a) => items.push(a)
+                    .Err(hr) => {
+                        for j in 0u64..items.len() { com_release(mut st, items[j]) }
+                        return hr
+                    }
+                }
+            }
+        }
+    }
+    let n = items.len().to_u32()
+    let arr_va: u64 = 0u64
+    if n != 0u32 {
+        match MfCoreHost.co_task_mem_alloc(items.len() * 8u64) {
+            .Handled(p) => {
+                if p == 0u64 {
+                    for j in 0u64..items.len() { com_release(mut st, items[j]) }
+                    return E_OUTOFMEMORY
+                }
+                arr_va = p
+            }
+            .Unavailable => {
+                for j in 0u64..items.len() { com_release(mut st, items[j]) }
+                return E_NOTIMPL
+            }
+        }
+        for i in 0u64..items.len() {
+            let _ = guest_wr_u64(arr_va + i * 8u64, items[i])
+        }
+    }
+    let _ = guest_wr_u64(out_va, arr_va)
+    let _ = guest_wr_u32(count_va, n)
+    S_OK
+}
+
+/// `STDAPI MFCreateDeviceSource(IMFAttributes *pAttributes, IMFMediaSource **ppSource);`
+pub fn mf_create_device_source(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if attrs_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let (sel, sid) = match parse_device_selection(mut st, attrs_va) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let ep = match resolve_capture_endpoint(sel.has_id, sid) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    match create_device_source_from_ep(mut st, ep) {
+        .Ok(src) => { let _ = guest_wr_u64(out_va, src); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+/// `STDAPI MFCreateDeviceSourceActivate(IMFAttributes *pAttributes, IMFActivate **ppActivate);`
+pub fn mf_create_device_source_activate(mut st: MfCoreState, attrs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if attrs_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let (sel, sid) = match parse_device_selection(mut st, attrs_va) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let ep = match resolve_capture_endpoint(sel.has_id, sid) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    match build_device_activation(mut st, sel, sid, ep) {
+        .Ok(act) => { let _ = guest_wr_u64(out_va, act); S_OK }
+        .Err(hr) => hr
+    }
+}

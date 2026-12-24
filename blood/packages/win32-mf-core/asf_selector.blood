@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/asf_selector.rs,
+// asf_selector/bandwidth.rs, and asf_selector/profile.rs.
+// Interface contracts follow Windows SDK wmcontainer.h (IMFASFStreamSelector)
+// and Wine 12.0-rc2 include/wmcontainer.idl / dlls/mf/mf.spec.
+// Copyright (C) 2014-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateASFStreamSelector` and 17-slot `IMFASFStreamSelector` COM object
+/// (profile snapshot, connected-component output grouping, mutual exclusion,
+/// priority/mandatory handling, and ascending bandwidth ladder).
+namespace win32_mf_core
+
+priv const ASF_SEL_DISABLE_THINNING: u32 = 1u32
+priv const ASF_SEL_USE_AVERAGE: u32 = 2u32
+priv const ASF_SEL_OFF: u32 = 0u32
+priv const ASF_SEL_CLEAN: u32 = 1u32
+priv const ASF_SEL_ALL: u32 = 2u32
+priv const NO_RECORD: i32 = -1i32
+
+@derive(Copy, Eq)
+pub struct AsfTrack {
+    pub number: u16
+    pub mask: U128Mask
+    pub has_average: bool
+    pub average: u32
+    pub has_maximum: bool
+    pub maximum: u32
+    pub priority: u64
+}
+
+pub struct AsfExclusion {
+    pub object_va: u64
+    pub members: U128Mask
+    pub records: Vec<U128Mask>
+    pub kind: port_bytes.Guid
+}
+
+pub struct AsfOutput {
+    pub members: U128Mask
+    pub exclusions: Vec<u64>
+}
+
+pub struct AsfSelectorObj {
+    pub base: u64
+    pub refs: u32
+    pub tracks: Vec<AsfTrack>
+    pub exclusions: Vec<AsfExclusion>
+    pub outputs: Vec<AsfOutput>
+    pub mandatory: U128Mask
+    pub flags: u32
+    pub selection: Vec<u32>
+    pub record: Vec<i32>
+}
+
+@derive(Copy, Eq)
+priv struct AsfStep {
+    members: U128Mask
+    clean: U128Mask
+    rate: u32
+}
+
+@derive(Copy, Eq)
+priv struct RateRecord {
+    rate: u32
+    members: U128Mask
+}
+
+priv struct AsfLadder {
+    priority: u64
+    records: Vec<RateRecord>
+    current: u64
+}
+
+priv fn asf_mask(num: u16) -> Result<U128Mask, i32> {
+    if num < 1u16 || num > 127u16 { return .Err(MF_E_INVALIDSTREAMNUMBER) }
+    .Ok(U128Mask.bit(num.to_u32()) ?? U128Mask.zero())
+}
+
+priv fn asf_attr_nonzero_u32(mut st: MfCoreState, obj: u64, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    match com_attr_get_u32(mut st, obj, key) {
+        .Ok(.Some(v)) => .Ok(if v != 0u32 { .Some(v) } else { .None })
+        .Ok(.None) => .Ok(.None)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn asf_read_track(mut st: MfCoreState, profile: u64, index: u32) -> Result<AsfTrack, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, profile, 34u32, [index.to_u64(), sc, sc + 8u64])
+    let number = guest_rd_u16(sc) ?? 0u16
+    let cfg = guest_rd_u64(sc + 8u64) ?? 0u64
+    scratch_free(mut st, sc)
+    if hr < 0 {
+        if cfg != 0u64 { com_release(mut st, cfg) }
+        return .Err(hr)
+    }
+    if cfg == 0u64 { return .Err(E_UNEXPECTED) }
+    let mask = match asf_mask(number) {
+        .Ok(m) => m
+        .Err(e) => { com_release(mut st, cfg); return .Err(e) }
+    }
+    let max_opt = match asf_attr_nonzero_u32(mut st, cfg, MF_ASF_EXT_MAXIMUM) {
+        .Ok(v) => v
+        .Err(e) => { com_release(mut st, cfg); return .Err(e) }
+    }
+    let avg_opt = match asf_attr_nonzero_u32(mut st, cfg, MF_ASF_EXT_AVERAGE) {
+        .Ok(v) => v
+        .Err(e) => { com_release(mut st, cfg); return .Err(e) }
+    }
+    if avg_opt.is_none() {
+        avg_opt = match asf_attr_nonzero_u32(mut st, cfg, MF_ASF_STREAM_BITRATE) {
+            .Ok(v) => v
+            .Err(e) => { com_release(mut st, cfg); return .Err(e) }
+        }
+    }
+    if avg_opt.is_none() {
+        let mt = match com_get_ptr_0(mut st, cfg, 36u32) {
+            .Ok(v) => v
+            .Err(e) => { com_release(mut st, cfg); return .Err(e) }
+        }
+        avg_opt = match asf_attr_nonzero_u32(mut st, mt, MF_MT_AVG_BITRATE) {
+            .Ok(v) => v
+            .Err(e) => { com_release(mut st, mt); com_release(mut st, cfg); return .Err(e) }
+        }
+        if avg_opt.is_none() {
+            let bps = match asf_attr_nonzero_u32(mut st, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) {
+                .Ok(v) => v
+                .Err(e) => { com_release(mut st, mt); com_release(mut st, cfg); return .Err(e) }
+            }
+            if bps is .Some(b) {
+                let prod = b.to_u64() * 8u64
+                if prod <= std.u32.MAX.to_u64() { avg_opt = .Some(prod.to_u32()) }
+            }
+        }
+        com_release(mut st, mt)
+    }
+    com_release(mut st, cfg)
+    let (has_avg, avg_v) = match avg_opt { .Some(v) => (true, v), .None => (false, 0u32) }
+    let (has_max, max_v) = match max_opt { .Some(v) => (true, v), .None => (false, 0u32) }
+    .Ok(AsfTrack { number, mask, has_average: has_avg, average: avg_v, has_maximum: has_max, maximum: max_v, priority: std.u64.MAX })
+}
+
+priv fn asf_read_exclusion(mut st: MfCoreState, profile: u64, index: u32, known: U128Mask) -> Result<AsfExclusion, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let obj = match com_get_ptr_1(mut st, profile, 40u32, index.to_u64()) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let .Some(sc) = scratch_alloc(mut st, 16u64 + 256u64 + 8u64) else {
+        com_release(mut st, obj)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let khr = com_call_hr(mut st, obj, 3u32, [sc])
+    let kind = read_guid(sc) ?? GUID_ZERO
+    if khr < 0 {
+        scratch_free(mut st, sc)
+        com_release(mut st, obj)
+        return .Err(khr)
+    }
+    let n = match com_get_u32(mut st, obj, 5u32) {
+        .Ok(v) => v
+        .Err(e) => { scratch_free(mut st, sc); com_release(mut st, obj); return .Err(e) }
+    }
+    if n == 0u32 || n > known.count_ones() {
+        scratch_free(mut st, sc)
+        com_release(mut st, obj)
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    let nums_va = sc + 16u64
+    let sz_va = sc + 16u64 + 256u64
+    let records: Vec<U128Mask> = []
+    let members = U128Mask.zero()
+    for i in 0u32..n {
+        let _ = guest_wr_u32(sz_va, 127u32)
+        let rhr = com_call_hr(mut st, obj, 6u32, [i.to_u64(), nums_va, sz_va])
+        let size = guest_rd_u32(sz_va) ?? 0u32
+        if rhr < 0 || size == 0u32 || size > 127u32 {
+            scratch_free(mut st, sc)
+            com_release(mut st, obj)
+            return .Err(if rhr < 0 { rhr } else { MF_E_INVALIDREQUEST })
+        }
+        let rec = U128Mask.zero()
+        for j in 0u32..size {
+            let num = guest_rd_u16(nums_va + j.to_u64() * 2u64) ?? 0u16
+            let sm = match asf_mask(num) {
+                .Ok(m) => m
+                .Err(e) => { scratch_free(mut st, sc); com_release(mut st, obj); return .Err(e) }
+            }
+            if !known.intersects(sm) {
+                scratch_free(mut st, sc)
+                com_release(mut st, obj)
+                return .Err(MF_E_INVALIDSTREAMNUMBER)
+            }
+            if members.intersects(sm) {
+                scratch_free(mut st, sc)
+                com_release(mut st, obj)
+                return .Err(MF_E_INVALIDREQUEST)
+            }
+            rec = rec.or(sm)
+            members = members.or(sm)
+        }
+        records.push(rec)
+    }
+    scratch_free(mut st, sc)
+    .Ok(AsfExclusion { object_va: obj, members, records: move records, kind })
+}
+
+priv fn asf_read_priorities(mut st: MfCoreState, profile: u64, mut tracks: Vec<AsfTrack>) -> Result<U128Mask, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let obj = match com_get_ptr_0(mut st, profile, 44u32) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == MF_E_NOT_FOUND || hr == E_NOTIMPL { return .Ok(U128Mask.zero()) }
+            return .Err(hr)
+        }
+    }
+    let n = match com_get_u32(mut st, obj, 3u32) {
+        .Ok(v) => v
+        .Err(e) => { com_release(mut st, obj); return .Err(e) }
+    }
+    if n.to_u64() > tracks.len() {
+        com_release(mut st, obj)
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else {
+        com_release(mut st, obj)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let mandatory = U128Mask.zero()
+    for i in 0u32..n {
+        let hr = com_call_hr(mut st, obj, 4u32, [i.to_u64(), sc, sc + 4u64])
+        if hr < 0 {
+            scratch_free(mut st, sc)
+            com_release(mut st, obj)
+            return .Err(hr)
+        }
+        let num = guest_rd_u16(sc) ?? 0u16
+        let fl = guest_rd_u16(sc + 4u64) ?? 0u16
+        let found: i64 = -1i64
+        for j in 0u64..tracks.len() {
+            if tracks[j].number == num {
+                found = j.cast_signed()
+                break
+            }
+        }
+        if found < 0i64 {
+            scratch_free(mut st, sc)
+            com_release(mut st, obj)
+            return .Err(MF_E_INVALIDSTREAMNUMBER)
+        }
+        let idx = found.cast_unsigned()
+        if tracks[idx].priority != std.u64.MAX {
+            scratch_free(mut st, sc)
+            com_release(mut st, obj)
+            return .Err(MF_E_INVALIDREQUEST)
+        }
+        tracks[idx].priority = i.to_u64()
+        if fl != 0u16 { mandatory = mandatory.or(tracks[idx].mask) }
+    }
+    scratch_free(mut st, sc)
+    com_release(mut st, obj)
+    .Ok(mandatory)
+}
+
+priv fn asf_cost(tracks: [AsfTrack], members: U128Mask, flags: u32) -> Result<u32, i32> {
+    let total: u64 = 0u64
+    for i in 0u64..tracks.len() {
+        let t = tracks[i]
+        if !t.mask.intersects(members) { continue }
+        let rate_ok = if (flags & ASF_SEL_USE_AVERAGE) != 0u32 {
+            t.has_average
+        } else {
+            t.has_maximum || t.has_average
+        }
+        if !rate_ok { return .Err(MF_E_ATTRIBUTENOTFOUND) }
+        let rate = if (flags & ASF_SEL_USE_AVERAGE) != 0u32 {
+            t.average
+        } else if t.has_maximum { t.maximum } else { t.average }
+        total += rate.to_u64()
+        if total > std.u32.MAX.to_u64() { return .Err(E_INVALIDARG) }
+    }
+    .Ok(total.to_u32())
+}
+
+priv fn asf_compute_steps(sel: AsfSelectorObj) -> Result<Vec<AsfStep>, i32> {
+    let chosen = U128Mask.zero()
+    let clean = U128Mask.zero()
+    let ladders: Vec<AsfLadder> = []
+    for o_idx in 0u64..sel.outputs.len() {
+        if sel.selection[o_idx] == ASF_SEL_OFF { continue }
+        let eligible = sel.outputs[o_idx].members
+        for k in 0u64..sel.outputs[o_idx].exclusions.len() {
+            let ei = sel.outputs[o_idx].exclusions[k]
+            let rec_i = sel.record[ei]
+            if rec_i >= 0i32 {
+                let keep = sel.exclusions[ei].members.not().or(sel.exclusions[ei].records[rec_i.cast_unsigned().to_u64()])
+                eligible = eligible.and(keep)
+            }
+        }
+        if eligible.is_zero() { return .Err(MF_E_INVALIDREQUEST) }
+        if sel.selection[o_idx] == ASF_SEL_CLEAN { clean = clean.or(eligible) }
+        let variable = U128Mask.zero()
+        for k in 0u64..sel.outputs[o_idx].exclusions.len() {
+            let ei = sel.outputs[o_idx].exclusions[k]
+            if sel.record[ei] >= 0i32 || !sel.exclusions[ei].members.intersects(eligible) { continue }
+            let active = sel.exclusions[ei].members.and(eligible)
+            if active.intersects(variable) { return .Err(MF_E_UNSUPPORTED_REPRESENTATION) }
+            variable = variable.or(active)
+            let recs: Vec<RateRecord> = []
+            for r in 0u64..sel.exclusions[ei].records.len() {
+                let m = sel.exclusions[ei].records[r].and(eligible)
+                if !m.is_zero() {
+                    let c = match asf_cost(sel.tracks.view_of(), m, sel.flags) {
+                        .Ok(v) => v
+                        .Err(hr) => return .Err(hr)
+                    }
+                    recs.push(RateRecord { rate: c, members: m })
+                }
+            }
+            if recs.is_empty() { return .Err(MF_E_INVALIDREQUEST) }
+            // Stable insertion sort by ascending bitrate.
+            for a in 1u64..recs.len() {
+                let key = recs[a]
+                let b = a
+                while b > 0u64 && recs[b - 1u64].rate > key.rate {
+                    recs[b] = recs[b - 1u64]
+                    b -= 1u64
+                }
+                recs[b] = key
+            }
+            // Deduplicate consecutive identical bitrates (keeping first).
+            let dedup: Vec<RateRecord> = []
+            for a in 0u64..recs.len() {
+                if dedup.is_empty() || dedup[dedup.len() - 1u64].rate != recs[a].rate {
+                    dedup.push(recs[a])
+                }
+            }
+            chosen = chosen.or(dedup[0u64].members)
+            let prio = std.u64.MAX
+            for ti in 0u64..sel.tracks.len() {
+                if sel.tracks[ti].mask.intersects(active) && sel.tracks[ti].priority < prio {
+                    prio = sel.tracks[ti].priority
+                }
+            }
+            ladders.push(AsfLadder { priority: prio, records: move dedup, current: 0u64 })
+        }
+        chosen = chosen.or(eligible.and(variable.not()))
+    }
+    if !chosen.contains_all(sel.mandatory) { return .Err(MF_E_INVALIDREQUEST) }
+    let steps: Vec<AsfStep> = []
+    loop {
+        let r = match asf_cost(sel.tracks.view_of(), chosen, sel.flags) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        steps.push(AsfStep { members: chosen, clean, rate: r })
+        let best_i: i64 = -1i64
+        let best_prio: u64 = std.u64.MAX
+        let best_delta: u32 = std.u32.MAX
+        for li in 0u64..ladders.len() {
+            let cur = ladders[li].current
+            if cur + 1u64 >= ladders[li].records.len() { continue }
+            let delta = ladders[li].records[cur + 1u64].rate - ladders[li].records[cur].rate
+            let pr = ladders[li].priority
+            if best_i < 0i64 || pr < best_prio || (pr == best_prio && delta < best_delta) {
+                best_i = li.cast_signed()
+                best_prio = pr
+                best_delta = delta
+            }
+        }
+        if best_i < 0i64 { break }
+        let bi = best_i.cast_unsigned()
+        let old_c = ladders[bi].current
+        chosen = chosen.and(ladders[bi].records[old_c].members.not())
+        ladders[bi].current = old_c + 1u64
+        chosen = chosen.or(ladders[bi].records[old_c + 1u64].members)
+    }
+    .Ok(move steps)
+}
+
+priv fn dispatch_asf_selector_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(entry) = lookup_com(st, a.rcx, KIND_ASF_SELECTOR) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFASFSTREAMSELECTOR { return hr_to_rax(E_NOINTERFACE) }
+        if st.asf_selectors.remove(entry.id) is .Some(obj) {
+            obj.refs += 1u32
+            st.asf_selectors.insert(entry.id, move obj)
+        }
+        let _ = guest_wr_u64(a.r8, entry.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.asf_selectors.remove(entry.id) is .Some(obj) {
+            obj.refs += 1u32
+            let r = obj.refs
+            st.asf_selectors.insert(entry.id, move obj)
+            return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.asf_selectors.remove(entry.id) else { return 0u64 }
+        if obj.refs > 1u32 {
+            obj.refs -= 1u32
+            let r = obj.refs
+            st.asf_selectors.insert(entry.id, move obj)
+            return r.to_u64()
+        }
+        free_com_header(mut st, obj.base, 1u32)
+        while !obj.exclusions.is_empty() {
+            if (try obj.exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+        }
+        return 0u64
+    }
+    let .Some(sel) = st.asf_selectors.remove(entry.id) else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => { // GetStreamCount
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else { let _ = guest_wr_u32(a.rdx, sel.tracks.len().to_u32()); S_OK }
+        }
+        4u32 => { // GetOutputCount
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else { let _ = guest_wr_u32(a.rdx, sel.outputs.len().to_u32()); S_OK }
+        }
+        5u32 => { // GetOutputStreamCount
+            let idx = a.u32(1u64).to_u64()
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { E_POINTER }
+            else if idx >= sel.outputs.len() { MF_E_INVALIDREQUEST }
+            else { let _ = guest_wr_u32(a.r8, sel.outputs[idx].members.count_ones()); S_OK }
+        }
+        6u32 => { // GetOutputStreamNumbers
+            let idx = a.u32(1u64).to_u64()
+            if a.r8 == 0u64 { E_POINTER }
+            else if idx >= sel.outputs.len() { MF_E_INVALIDREQUEST }
+            else {
+                let m = sel.outputs[idx].members
+                let cnt = m.count_ones().to_u64()
+                if !writable_guest(st, a.r8, cnt * 2u64) { E_POINTER }
+                else {
+                    let pos: u64 = 0u64
+                    for i in 0u64..sel.tracks.len() {
+                        if m.intersects(sel.tracks[i].mask) {
+                            let _ = guest_wr_u16(a.r8 + pos * 2u64, sel.tracks[i].number)
+                            pos += 1u64
+                        }
+                    }
+                    S_OK
+                }
+            }
+        }
+        7u32 => { // FindOutputIndexForStream (GetOutputFromStream)
+            let num = a.u16(1u64)
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { E_POINTER }
+            else if U128Mask.bit(num.to_u32()) is .Some(m) {
+                let found = MF_E_INVALIDREQUEST
+                for i in 0u64..sel.outputs.len() {
+                    if sel.outputs[i].members.intersects(m) {
+                        let _ = guest_wr_u32(a.r8, i.to_u32())
+                        found = S_OK
+                        break
+                    }
+                }
+                found
+            } else { MF_E_INVALIDREQUEST }
+        }
+        8u32 => { // GetOutputOverride
+            let idx = a.u32(1u64).to_u64()
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { E_POINTER }
+            else if idx >= sel.selection.len() { MF_E_INVALIDREQUEST }
+            else { let _ = guest_wr_u32(a.r8, sel.selection[idx]); S_OK }
+        }
+        9u32 => { // SetOutputOverride
+            let idx = a.u32(1u64).to_u64()
+            let choice = a.u32(2u64)
+            if choice > ASF_SEL_ALL { E_INVALIDARG }
+            else if idx >= sel.outputs.len() { MF_E_INVALIDREQUEST }
+            else if (choice == ASF_SEL_OFF && sel.outputs[idx].members.intersects(sel.mandatory))
+                || (choice == ASF_SEL_CLEAN && (sel.flags & ASF_SEL_DISABLE_THINNING) != 0u32) {
+                MF_E_INVALIDREQUEST
+            } else {
+                sel.selection[idx] = choice
+                S_OK
+            }
+        }
+        10u32 => { // GetOutputMutexCount
+            let idx = a.u32(1u64).to_u64()
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { E_POINTER }
+            else if idx >= sel.outputs.len() { MF_E_INVALIDREQUEST }
+            else { let _ = guest_wr_u32(a.r8, sel.outputs[idx].exclusions.len().to_u32()); S_OK }
+        }
+        11u32 => { // GetOutputMutex
+            let o_idx = a.u32(1u64).to_u64()
+            let m_idx = a.u32(2u64).to_u64()
+            if a.r9 == 0u64 || !writable_guest(st, a.r9, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.r9)
+                if o_idx >= sel.outputs.len() || m_idx >= sel.outputs[o_idx].exclusions.len() {
+                    MF_E_INVALIDREQUEST
+                } else {
+                    let ei = sel.outputs[o_idx].exclusions[m_idx]
+                    let target = sel.exclusions[ei].object_va
+                    st.asf_selectors.insert(entry.id, move sel)
+                    return hr_to_rax(match com_qi(mut st, target, IID_IUNKNOWN) {
+                        .Ok(p) => { let _ = guest_wr_u64(a.r9, p); S_OK }
+                        .Err(e) => e
+                    })
+                }
+            }
+        }
+        12u32 => { // SetOutputMutexSelection
+            let o_idx = a.u32(1u64).to_u64()
+            let m_idx = a.u32(2u64).to_u64()
+            let rec_num = a.u16(3u64).to_u64()
+            if o_idx >= sel.outputs.len() || m_idx >= sel.outputs[o_idx].exclusions.len() {
+                MF_E_INVALIDREQUEST
+            } else {
+                let ei = sel.outputs[o_idx].exclusions[m_idx]
+                if rec_num >= sel.exclusions[ei].records.len() {
+                    MF_E_INVALIDREQUEST
+                } else {
+                    let chosen = sel.exclusions[ei].records[rec_num]
+                    let dropped_mand = sel.exclusions[ei].members.and(sel.mandatory).and(chosen.not())
+                    if !dropped_mand.is_zero() { MF_E_INVALIDREQUEST }
+                    else { sel.record[ei] = rec_num.to_u32().cast_signed(); S_OK }
+                }
+            }
+        }
+        13u32 => { // GetBandwidthStepCount
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else {
+                match asf_compute_steps(sel) {
+                    .Ok(steps) => { let _ = guest_wr_u32(a.rdx, steps.len().to_u32()); S_OK }
+                    .Err(e) => e
+                }
+            }
+        }
+        14u32 => { // GetBandwidthStep
+            let step_i = a.u32(1u64).to_u64()
+            let br_va = a.r8
+            let nums_va = a.r9
+            let sels_va = a.arg(4u64)
+            let nt = sel.tracks.len()
+            if br_va == 0u64 || nums_va == 0u64 || sels_va == 0u64
+                || !writable_guest(st, br_va, 4u64)
+                || !writable_guest(st, nums_va, nt * 2u64)
+                || !writable_guest(st, sels_va, nt * 4u64) {
+                E_POINTER
+            } else {
+                match asf_compute_steps(sel) {
+                    .Err(e) => e
+                    .Ok(steps) => {
+                        if step_i >= steps.len() { MF_E_INVALIDREQUEST }
+                        else {
+                            let s = steps[step_i]
+                            let _ = guest_wr_u32(br_va, s.rate)
+                            for i in 0u64..nt {
+                                let t = sel.tracks[i]
+                                let sv = if !s.members.intersects(t.mask) {
+                                    ASF_SEL_OFF
+                                } else if s.clean.intersects(t.mask) {
+                                    ASF_SEL_CLEAN
+                                } else { ASF_SEL_ALL }
+                                let _ = guest_wr_u16(nums_va + i * 2u64, t.number)
+                                let _ = guest_wr_u32(sels_va + i * 4u64, sv)
+                            }
+                            S_OK
+                        }
+                    }
+                }
+            }
+        }
+        15u32 => { // BitrateToStepIndex
+            let rate = a.u32(1u64)
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 4u64) { E_POINTER }
+            else {
+                match asf_compute_steps(sel) {
+                    .Err(e) => e
+                    .Ok(steps) => {
+                        let pp: u64 = 0u64
+                        while pp < steps.len() && steps[pp].rate <= rate { pp += 1u64 }
+                        let idx = if pp == 0u64 { 0u32 } else { (pp - 1u64).to_u32() }
+                        let _ = guest_wr_u32(a.r8, idx)
+                        S_OK
+                    }
+                }
+            }
+        }
+        16u32 => { // SetFlags
+            let fl = a.u32(1u64)
+            if (fl & ((ASF_SEL_DISABLE_THINNING | ASF_SEL_USE_AVERAGE) ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+            else {
+                let has_clean = for i in 0u64..sel.selection.len() {
+                    if sel.selection[i] == ASF_SEL_CLEAN { break true }
+                } else { false }
+                if (fl & ASF_SEL_DISABLE_THINNING) != 0u32 && has_clean { MF_E_INVALIDREQUEST }
+                else { sel.flags = fl; S_OK }
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    st.asf_selectors.insert(entry.id, move sel)
+    hr_to_rax(hr)
+}
+
+/// `STDAPI MFCreateASFStreamSelector(IMFASFProfile *pIASFProfile, IMFASFStreamSelector **ppSelector);`
+pub fn mf_create_asf_stream_selector(
+    mut st: MfCoreState,
+    profile_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if profile_va == 0u64 { return E_POINTER }
+    let n = match com_get_u32(mut st, profile_va, 33u32) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if n == 0u32 || n > 127u32 { return E_INVALIDARG }
+    let known = U128Mask.zero()
+    let tracks: Vec<AsfTrack> = []
+    for i in 0u32..n {
+        let t = match asf_read_track(mut st, profile_va, i) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        if known.intersects(t.mask) { return MF_E_INVALIDSTREAMNUMBER }
+        known = known.or(t.mask)
+        tracks.push(t)
+    }
+    let ex_count = match com_get_u32(mut st, profile_va, 39u32) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let exclusions: Vec<AsfExclusion> = []
+    let ex_err: i32 = S_OK
+    for i in 0u32..ex_count {
+        match asf_read_exclusion(mut st, profile_va, i, known) {
+            .Ok(ex) => exclusions.push(move ex)
+            .Err(hr) => { ex_err = hr; break }
+        }
+    }
+    if ex_err < 0 {
+        while !exclusions.is_empty() {
+            if (try exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+        }
+        return ex_err
+    }
+    let mandatory = match asf_read_priorities(mut st, profile_va, mut tracks) {
+        .Ok(m) => m
+        .Err(hr) => {
+            while !exclusions.is_empty() {
+                if (try exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+            }
+            return hr
+        }
+    }
+    // Group tracks into connected components via mutual exclusions.
+    let seen = U128Mask.zero()
+    let outputs: Vec<AsfOutput> = []
+    for ti in 0u64..tracks.len() {
+        let tm = tracks[ti].mask
+        if seen.intersects(tm) { continue }
+        let members = tm
+        loop {
+            let before = members
+            for ei in 0u64..exclusions.len() {
+                if exclusions[ei].members.intersects(members) {
+                    members = members.or(exclusions[ei].members)
+                }
+            }
+            if members == before { break }
+        }
+        let indices: Vec<u64> = []
+        for ei in 0u64..exclusions.len() {
+            if exclusions[ei].members.intersects(members) { indices.push(ei) }
+        }
+        outputs.push(AsfOutput { members, exclusions: move indices })
+        seen = seen.or(members)
+    }
+    let record: Vec<i32> = []
+    for ei in 0u64..exclusions.len() {
+        let req = exclusions[ei].members.and(mandatory)
+        if !req.is_zero() {
+            let pick: i32 = NO_RECORD
+            for r in 0u64..exclusions[ei].records.len() {
+                if exclusions[ei].records[r].contains_all(req) {
+                    pick = r.to_u32().cast_signed()
+                    break
+                }
+            }
+            if pick == NO_RECORD {
+                while !exclusions.is_empty() {
+                    if (try exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+                }
+                return MF_E_INVALIDREQUEST
+            }
+            record.push(pick)
+        } else if exclusions[ei].kind == MFASFMUTEX_BITRATE {
+            record.push(NO_RECORD)
+        } else {
+            record.push(0i32)
+        }
+    }
+    let selection: Vec<u32> = []
+    for _ in 0u64..outputs.len() { selection.push(ASF_SEL_ALL) }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        while !exclusions.is_empty() {
+            if (try exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+        }
+        return E_OUTOFMEMORY
+    }
+    let .Some(base_va) = alloc_com_header(mut st, KIND_ASF_SELECTOR, id, [VT_ASF_SELECTOR]) else {
+        while !exclusions.is_empty() {
+            if (try exclusions.pop()).ok() is .Some(ex) { com_release(mut st, ex.object_va) }
+        }
+        return E_OUTOFMEMORY
+    }
+    st.asf_selectors.insert(id, AsfSelectorObj {
+        base: base_va
+        refs: 1u32
+        tracks: move tracks
+        exclusions: move exclusions
+        outputs: move outputs
+        mandatory
+        flags: 0u32
+        selection: move selection
+        record: move record
+    })
+    let _ = guest_wr_u64(out_va, base_va)
+    S_OK
+}

@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfsrcsnk.rs (`create_mp3_plugin`),
+// crates/win32-rt/src/misc/mf/wave_source.rs, wave_source/elementary.rs,
+// source_resolver/direct.rs, and mp3dmod.rs (`parse_mpeg_frame_header`).
+// Upstream Wine 12.0-rc2 dlls/mfsrcsnk/media_source.c (Copyright 2024 Remi
+// Bernon for CodeWeavers) and dlls/winegstreamer/media_source.c (Copyright
+// 2020 Derek Lesho, 2020 Zebediah Figura for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MFCreateMP3ByteStreamPlugin` (7-slot `IMFByteStreamHandler`), MPEG Layer III
+/// elementary frame-header parser & index (ID3v2 syncsafe + v2.4 footer, ID3v1,
+/// Xing/Info/VBRI seek header skip, bit-reservoir clean-point flag), and
+/// seekable `Mp3Source` (13-slot `IMFMediaSource`) / `Mp3Stream` (10-slot
+/// `IMFMediaStream`).
+namespace win32_mf_core
+
+@derive(Copy, Eq, Show)
+pub struct MpegFrameHeader {
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples_per_frame: u16
+    pub bitrate_kbps: u32
+    pub frame_bytes: u16
+    pub mpeg1: bool
+    pub has_crc: bool
+}
+
+@derive(Copy, Eq)
+pub struct Mp3PacketEntry {
+    pub offset: u64
+    pub length: u16
+    pub clean: bool
+}
+
+pub struct Mp3Index {
+    pub format_wfx: Vec<u8>
+    pub file_length: u64
+    pub sample_rate: u64
+    pub samples_per_packet: u64
+    pub frame_count: u64
+    pub packets: Vec<Mp3PacketEntry>
+}
+
+@derive(Copy)
+pub struct Mp3PluginObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+}
+
+@derive(Copy)
+pub struct Mp3WorkObj {
+    pub base: u64
+    pub refs: u32
+    pub owner_id: u64
+    pub progress_id: u64
+    pub stream_va: u64
+    pub callback_va: u64
+    pub state_va: u64
+}
+
+pub struct Mp3SourceObj {
+    pub base: u64
+    pub refs: u32
+    pub stream_va: u64
+    pub index: Mp3Index
+    pub events_va: u64
+    pub stream_events_va: u64
+    pub sd_va: u64
+    pub pd_va: u64
+    pub closed: bool
+    pub started: bool
+    pub paused: bool
+    pub announced: bool
+    pub next_frame: u64
+    pub eos_sent: bool
+    pub mp3_stream_id: u32
+}
+
+@derive(Copy)
+pub struct Mp3StreamObj {
+    pub base: u64
+    pub refs: u32
+    pub source_id: u32
+}
+
+/// Parse an MPEG-1/2/2.5 Layer III 4-byte frame header (ISO/IEC 11172-3 / 13818-3).
+pub fn parse_mpeg_frame_header(data: [u8]) -> Option<MpegFrameHeader> {
+    if data.len() < 4u64 { return .None }
+    let hdr = (data[0u64].to_u32() << 24u32) | (data[1u64].to_u32() << 16u32)
+        | (data[2u64].to_u32() << 8u32) | data[3u64].to_u32()
+    if (hdr & 0xFFE0_0000u32) != 0xFFE0_0000u32 { return .None }
+    let ver_bits = (hdr >> 19u32) & 3u32
+    let layer_bits = (hdr >> 17u32) & 3u32
+    let has_crc = ((hdr >> 16u32) & 1u32) == 0u32
+    let br_idx = ((hdr >> 12u32) & 0xFu32).to_u64()
+    let sr_idx = ((hdr >> 10u32) & 3u32).to_u64()
+    let padding = ((hdr >> 9u32) & 1u32).to_u64()
+    let ch_mode = (hdr >> 6u32) & 3u32
+    if ver_bits == 1u32 || layer_bits != 1u32 || br_idx == 0u64 || br_idx == 15u64 || sr_idx == 3u64 {
+        return .None
+    }
+    let sr_v1: [u32; 3] = [44100u32, 48000u32, 32000u32]
+    let sr_v2: [u32; 3] = [22050u32, 24000u32, 16000u32]
+    let sr_v25: [u32; 3] = [11025u32, 12000u32, 8000u32]
+    let mpeg1 = ver_bits == 3u32
+    let sample_rate = if mpeg1 { sr_v1[sr_idx] } else if ver_bits == 2u32 { sr_v2[sr_idx] } else { sr_v25[sr_idx] }
+    let br_v1_l3: [u32; 16] = [0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 0u32]
+    let br_v2_l3: [u32; 16] = [0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 0u32]
+    let bitrate_kbps = if mpeg1 { br_v1_l3[br_idx] } else { br_v2_l3[br_idx] }
+    if bitrate_kbps == 0u32 { return .None }
+    let samples: u16 = if mpeg1 { 1152u16 } else { 576u16 }
+    let coeff: u64 = if mpeg1 { 144u64 } else { 72u64 }
+    let frame_bytes = (coeff * bitrate_kbps.to_u64() * 1000u64) / sample_rate.to_u64() + padding
+    if frame_bytes > 65535u64 || frame_bytes < 6u64 { return .None }
+    let channels: u16 = if ch_mode == 3u32 { 1u16 } else { 2u16 }
+    .Some(MpegFrameHeader {
+        sample_rate, channels, samples_per_frame: samples, bitrate_kbps,
+        frame_bytes: frame_bytes.to_u16(), mpeg1, has_crc,
+    })
+}
+
+priv fn id3v2_size(h: [u8]) -> Result<u64, i32> {
+    if h.len() < 10u64 || h[3u64] < 2u8 || h[3u64] > 4u8 || h[4u64] == 0xFFu8 {
+        return .Err(MF_E_INVALID_FILE_FORMAT)
+    }
+    let size: u64 = 0u64
+    for i in 6u64..10u64 {
+        let b = h[i]
+        if (b & 0x80u8) != 0u8 { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        size = (size << 7u64) | b.to_u64()
+    }
+    let footer = h[3u64] == 4u8 && (h[5u64] & 0x10u8) != 0u8
+    .Ok(size + if footer { 20u64 } else { 10u64 })
+}
+
+priv fn match_bytes(h: [u8], off: u64, lit: [u8]) -> bool {
+    if off + lit.len() > h.len() { return false }
+    for i in 0u64..lit.len() {
+        if h[off + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn is_mp3_seek_header(h: [u8], samples: u16, channels: u16) -> bool {
+    let off: u64 = if samples == 1152u16 && channels != 1u16 {
+        36u64
+    } else if samples != 1152u16 && channels == 1u16 {
+        13u64
+    } else {
+        21u64
+    }
+    match_bytes(h, off, [88u8, 105u8, 110u8, 103u8]) // "Xing"
+        || match_bytes(h, off, [73u8, 110u8, 102u8, 111u8]) // "Info"
+        || match_bytes(h, 36u64, [86u8, 66u8, 82u8, 73u8, 0u8, 1u8]) // "VBRI\0\x01"
+}
+
+priv fn build_mp3_wfx(rate: u32, channels: u16, byte_rate: u32, block_size: u16) -> Vec<u8> {
+    let fmt: Vec<u8> = []
+    for _ in 0u64..30u64 { fmt.push(0u8) }
+    fmt[0u64] = 0x55u8 // WAVE_FORMAT_MPEGLAYER3
+    fmt[2u64] = (channels & 0xFFu16).to_u8()
+    fmt[3u64] = (channels >> 8u16).to_u8()
+    fmt[4u64] = (rate & 0xFFu32).to_u8()
+    fmt[5u64] = ((rate >> 8u32) & 0xFFu32).to_u8()
+    fmt[6u64] = ((rate >> 16u32) & 0xFFu32).to_u8()
+    fmt[7u64] = ((rate >> 24u32) & 0xFFu32).to_u8()
+    fmt[8u64] = (byte_rate & 0xFFu32).to_u8()
+    fmt[9u64] = ((byte_rate >> 8u32) & 0xFFu32).to_u8()
+    fmt[10u64] = ((byte_rate >> 16u32) & 0xFFu32).to_u8()
+    fmt[11u64] = ((byte_rate >> 24u32) & 0xFFu32).to_u8()
+    fmt[12u64] = 1u8
+    fmt[16u64] = 12u8
+    fmt[18u64] = 1u8 // MPEGLAYER3_ID_MPEG
+    fmt[24u64] = (block_size & 0xFFu16).to_u8()
+    fmt[25u64] = (block_size >> 8u16).to_u8()
+    fmt[26u64] = 1u8 // nFramesPerBlock
+    fmt
+}
+
+/// Parse an in-memory MP3 elementary stream slice into a seekable `Mp3Index`.
+pub fn parse_mp3_bytes(data: [u8]) -> Result<Mp3Index, i32> {
+    let length = data.len()
+    let packets: Vec<Mp3PacketEntry> = []
+    let has_fmt = false
+    let fmt_rate: u32 = 0u32
+    let fmt_ch: u16 = 0u16
+    let fmt_samples: u16 = 0u16
+    let offset: u64 = 0u64
+    let payload: u64 = 0u64
+    let peak: u16 = 0u16
+    let has_seek_hdr = false
+    let has_cbr = false
+    let cbr_rate: u32 = 0u32
+    while offset < length {
+        let rem = length - offset
+        let h_len = if rem < 44u64 { rem } else { 44u64 }
+        let h = data[offset..offset + h_len]
+        if packets.is_empty() && match_bytes(h, 0u64, [73u8, 68u8, 51u8]) {
+            let sz = match id3v2_size(h) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            if sz > rem { return .Err(MF_E_INVALID_FILE_FORMAT) }
+            offset += sz
+            continue
+        }
+        if !packets.is_empty() && rem == 128u64 && match_bytes(h, 0u64, [84u8, 65u8, 71u8]) {
+            break
+        }
+        if h_len < 4u64 || h[0u64] != 0xFFu8 || (h[1u64] & 0xE6u8) != 0xE2u8 {
+            return .Err(if packets.is_empty() { MF_E_UNSUPPORTED_BYTESTREAM_TYPE } else { MF_E_INVALID_FILE_FORMAT })
+        }
+        let .Some(parsed) = parse_mpeg_frame_header(h) else { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        let side: u64 = if parsed.has_crc { 6u64 } else { 4u64 }
+        if h_len < side + 2u64 { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        let clean = h[side] == 0u8 && (!parsed.mpeg1 || (h[side + 1u64] & 0x80u8) == 0u8)
+        let fbytes = parsed.frame_bytes.to_u64()
+        if fbytes > rem { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        if packets.is_empty() && !has_seek_hdr {
+            let check_len = if h_len < fbytes { h_len } else { fbytes }
+            if is_mp3_seek_header(h[0u64..check_len], parsed.samples_per_frame, parsed.channels) {
+                has_seek_hdr = true
+                offset += fbytes
+                continue
+            }
+        }
+        if has_fmt && (parsed.sample_rate != fmt_rate || parsed.channels != fmt_ch || parsed.samples_per_frame != fmt_samples) {
+            return .Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        }
+        has_fmt = true
+        fmt_rate = parsed.sample_rate
+        fmt_ch = parsed.channels
+        fmt_samples = parsed.samples_per_frame
+        if parsed.frame_bytes > peak { peak = parsed.frame_bytes }
+        let br = parsed.bitrate_kbps * 125u32
+        if !has_cbr { has_cbr = true; cbr_rate = br } else if cbr_rate != br { cbr_rate = 0u32 }
+        packets.push(Mp3PacketEntry { offset, length: parsed.frame_bytes, clean })
+        offset += fbytes
+        payload += fbytes
+    }
+    if !has_fmt { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let spp = fmt_samples.to_u64()
+    let .Some(frame_count) = checked_mul64(packets.len(), spp) else { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    if frame_count == 0u64 { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let byte_rate = if cbr_rate != 0u32 { cbr_rate } else { mul_div_u64(payload, fmt_rate.to_u64(), frame_count).to_u32() }
+    let wfx = build_mp3_wfx(fmt_rate, fmt_ch, byte_rate, peak)
+    .Ok(Mp3Index { format_wfx: move wfx, file_length: length, sample_rate: fmt_rate.to_u64(), samples_per_packet: spp, frame_count, packets: move packets })
+}
+
+priv fn mp3_read_at(mut st: MfCoreState, stream_va: u64, offset: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if len == 0u64 { return .Ok([]) }
+    if len > MAX_BODY_BYTES { return .Err(E_OUTOFMEMORY) }
+    let shr = com_call_hr(mut st, stream_va, 7u32, [offset])
+    if shr < 0 { return .Err(shr) }
+    let .Some(sc) = scratch_alloc(mut st, 8u64 + 65_536u64) else { return .Err(E_OUTOFMEMORY) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let rem = len
+    let err_hr = S_OK
+    while rem > 0u64 {
+        let want = if rem < 65_536u64 { rem } else { 65_536u64 }
+        let rhr = com_call_hr(mut st, stream_va, 9u32, [sc + 8u64, want, sc])
+        let got = (guest_rd_u32(sc) ?? 0u32).to_u64()
+        if rhr < 0 { err_hr = rhr; break }
+        if got == 0u64 || got > want { err_hr = MF_E_INVALID_FILE_FORMAT; break }
+        for i in 0u64..got { out.push(guest_rd_u8(sc + 8u64 + i) ?? 0u8) }
+        rem -= got
+    }
+    scratch_free(mut st, sc)
+    if err_hr < 0 { return .Err(err_hr) }
+    .Ok(move out)
+}
+
+priv fn mp3_time_for_frame(sample_rate: u64, frame: u64) -> u64 {
+    let t = mul_div_u64(frame, MF_TICKS_PER_SECOND, sample_rate)
+    if t > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { t }
+}
+
+priv fn mp3_open_source(mut st: MfCoreState, stream_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let caps = match com_get_u32(mut st, stream_va, 3u32) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    if (caps & MFBYTESTREAM_IS_READABLE) == 0u32 { return .Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE) }
+    if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 { return .Err(MF_E_BYTESTREAM_NOT_SEEKABLE) }
+    let saved = match com_get_u64(mut st, stream_va, 6u32) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let length = match com_get_u64(mut st, stream_va, 4u32) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if length > 64u64 * 1024u64 * 1024u64 { return .Err(E_OUTOFMEMORY) }
+    let raw_res = mp3_read_at(mut st, stream_va, 0u64, length)
+    let rhr = com_call_hr(mut st, stream_va, 7u32, [saved])
+    let raw = match raw_res {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    if rhr < 0 { return .Err(rhr) }
+    let idx = match parse_mp3_bytes(raw.view_of()) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let mt = match unwrap_host_ptr(MfCoreHost.mf_create_media_type()) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let ihr = unwrap_host_hr(MfCoreHost.mf_init_media_type_from_wfx(mt, idx.format_wfx.view_of()))
+    if ihr < 0 { com_release(mut st, mt); return .Err(ihr) }
+    let sd = match unwrap_host_ptr(MfCoreHost.mf_create_stream_descriptor(1u32, mt)) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, mt); return .Err(hr) }
+    }
+    let handler = match com_get_ptr_0(mut st, sd, 34u32) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, sd); com_release(mut st, mt); return .Err(hr) }
+    }
+    let shhr = com_call_hr(mut st, handler, 6u32, [mt])
+    com_release(mut st, handler)
+    com_release(mut st, mt)
+    if shhr < 0 { com_release(mut st, sd); return .Err(shhr) }
+    let pd = match unwrap_host_ptr(MfCoreHost.mf_create_presentation_descriptor([sd])) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, sd); return .Err(hr) }
+    }
+    let _ = com_call_hr(mut st, pd, 35u32, [0u64])
+    let dur = mp3_time_for_frame(idx.sample_rate, idx.frame_count)
+    let _ = com_attr_set_u64(mut st, pd, MF_PD_DURATION, dur)
+    let _ = com_attr_set_u64(mut st, pd, MF_PD_TOTAL_FILE_SIZE, idx.file_length)
+    let _ = com_attr_set_string(mut st, pd, MF_PD_MIME_TYPE, "audio/mpeg")
+    let ev = match unwrap_host_ptr(MfCoreHost.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, pd); com_release(mut st, sd); return .Err(hr) }
+    }
+    let sev = match unwrap_host_ptr(MfCoreHost.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, ev); com_release(mut st, pd); com_release(mut st, sd); return .Err(hr) }
+    }
+    let .Some(sid) = alloc_obj_id(mut st) else {
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pd); com_release(mut st, sd)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(sbase) = alloc_com_header(mut st, KIND_MP3_SOURCE, sid, [VT_MP3_SOURCE]) else {
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pd); com_release(mut st, sd)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(stid) = alloc_obj_id(mut st) else {
+        free_com_header(mut st, sbase, 1u32)
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pd); com_release(mut st, sd)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(stbase) = alloc_com_header(mut st, KIND_MP3_STREAM, stid, [VT_MP3_STREAM]) else {
+        free_com_header(mut st, sbase, 1u32)
+        com_release(mut st, sev); com_release(mut st, ev); com_release(mut st, pd); com_release(mut st, sd)
+        return .Err(E_OUTOFMEMORY)
+    }
+    com_add_ref(mut st, stream_va)
+    st.mp3_streams.insert(stid, Mp3StreamObj { base: stbase, refs: 1u32, source_id: sid })
+    st.mp3_sources.insert(sid, Mp3SourceObj {
+        base: sbase, refs: 1u32, stream_va, index: move idx,
+        events_va: ev, stream_events_va: sev, sd_va: sd, pd_va: pd,
+        closed: false, started: false, paused: false, announced: false,
+        next_frame: 0u64, eos_sent: false, mp3_stream_id: stid,
+    })
+    .Ok(sbase)
+}
+
+priv fn mp3_source_release(mut st: MfCoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(s) = st.mp3_sources.remove(id) else { return 0u32 }
+    if s.refs > 1u32 { s.refs -= 1u32; let r = s.refs; st.mp3_sources.insert(id, move s); return r }
+    free_com_header(mut st, s.base, 1u32)
+    com_release(mut st, s.stream_va)
+    com_release(mut st, s.events_va)
+    com_release(mut st, s.stream_events_va)
+    com_release(mut st, s.sd_va)
+    com_release(mut st, s.pd_va)
+    if st.mp3_streams.remove(s.mp3_stream_id) is .Some(ms_c) { let ms = ms_c;
+        free_com_header(mut st, ms.base, 1u32)
+    }
+    0u32
+}
+
+priv fn dispatch_mp3_source_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_SOURCE) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFMEDIAEVENTGENERATOR && iid != IID_IMFMEDIASOURCE { return hr_to_rax(E_NOINTERFACE) }
+        if st.mp3_sources.remove(e.id) is .Some(s) { s.refs += 1u32; st.mp3_sources.insert(e.id, move s) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.mp3_sources.remove(e.id) is .Some(s) {
+            s.refs += 1u32; let r = s.refs; st.mp3_sources.insert(e.id, move s); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 { return mp3_source_release(mut st, e.id).to_u64() }
+    let (closed, ev, sev, pd) = if st.mp3_sources.get_view(e.id) is .Some(s) {
+        (s.closed, s.events_va, s.stream_events_va, s.pd_va)
+    } else { return hr_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => host_event_queue_get(mut st, ev, a.u32(1u64), a.r8)
+        4u32 => host_event_queue_begin(mut st, ev, a.rdx, a.r8)
+        5u32 => host_event_queue_end(mut st, ev, a.rdx, a.r8)
+        6u32 => host_event_queue_queue(mut st, ev, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))
+        7u32 => { // GetCharacteristics: CAN_PAUSE(0x2) | CAN_SEEK(0x4) | DOES_NOT_USE_NETWORK(0x80)
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 4u64) { E_POINTER }
+            else if closed { MF_E_SHUTDOWN }
+            else { let _ = guest_wr_u32(a.rdx, 0x86u32); S_OK }
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else { write_null_out(a.rdx); if closed { MF_E_SHUTDOWN } else { com_call_hr(mut st, pd, 37u32, [a.rdx]) } }
+        }
+        9u32 => { // Start
+            if a.rdx == 0u64 || a.r9 == 0u64 { E_POINTER }
+            else if closed { MF_E_SHUTDOWN }
+            else if a.r8 != 0u64 && (read_guest_guid(a.r8) ?? GUID_ZERO) != GUID_ZERO { MF_E_UNSUPPORTED_TIME_FORMAT }
+            else {
+                let vt = guest_rd_u16(a.r9) ?? 0xFFFFu16
+                let has_seek = vt == VT_I8
+                if vt != VT_EMPTY && !has_seek { MF_E_INVALIDREQUEST }
+                else {
+                    let .Some(s) = st.mp3_sources.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+                    if has_seek {
+                        let ts = (guest_rd_u64(a.r9 + 8u64) ?? 0u64).cast_signed()
+                        let max_t = mp3_time_for_frame(s.index.sample_rate, s.index.frame_count)
+                        if ts < 0i64 || ts.cast_unsigned() > max_t {
+                            st.mp3_sources.insert(e.id, move s)
+                            return hr_to_rax(MF_E_INVALID_POSITION)
+                        }
+                        let f = mul_div_u64(ts.cast_unsigned(), s.index.sample_rate, MF_TICKS_PER_SECOND)
+                        let pi = if s.index.samples_per_packet == 0u64 { 0u64 } else { f / s.index.samples_per_packet }
+                        if pi >= s.index.packets.len() && !s.index.packets.is_empty() { pi = s.index.packets.len() - 1u64 }
+                        while pi > 0u64 && !s.index.packets[pi].clean { pi -= 1u64 }
+                        s.next_frame = pi * s.index.samples_per_packet
+                        s.eos_sent = false
+                    }
+                    let was_started = s.started
+                    let was_ann = s.announced
+                    s.started = true
+                    s.paused = false
+                    s.announced = true
+                    let stid = s.mp3_stream_id
+                    st.mp3_sources.insert(e.id, move s)
+                    let st_va = if st.mp3_streams.get_view(stid) is .Some(ms) { ms.base } else { 0u64 }
+                    if !was_ann { let _ = host_queue_event_unk(mut st, ev, ME_NEW_STREAM, S_OK, st_va) }
+                    else if !was_started { let _ = host_queue_event_unk(mut st, ev, ME_UPDATED_STREAM, S_OK, st_va) }
+                    let met_src = if was_started && has_seek { ME_SOURCE_SEEKED } else { ME_SOURCE_STARTED }
+                    let met_str = if was_started && has_seek { ME_STREAM_SEEKED } else { ME_STREAM_STARTED }
+                    let _ = host_queue_event_var(mut st, sev, met_str, S_OK, 0u64)
+                    host_queue_event_var(mut st, ev, met_src, S_OK, 0u64)
+                }
+            }
+        }
+        10u32 => { // Stop
+            if closed { MF_E_SHUTDOWN }
+            else {
+                if st.mp3_sources.remove(e.id) is .Some(s) {
+                    s.started = false; s.paused = false; s.next_frame = 0u64; s.eos_sent = false
+                    st.mp3_sources.insert(e.id, move s)
+                }
+                let _ = host_queue_event_var(mut st, sev, ME_STREAM_STOPPED, S_OK, 0u64)
+                host_queue_event_var(mut st, ev, ME_SOURCE_STOPPED, S_OK, 0u64)
+            }
+        }
+        11u32 => { // Pause
+            let .Some(s) = st.mp3_sources.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.closed { st.mp3_sources.insert(e.id, move s); MF_E_SHUTDOWN }
+            else if !s.started || s.paused { st.mp3_sources.insert(e.id, move s); MF_E_INVALID_STATE_TRANSITION }
+            else {
+                s.paused = true
+                st.mp3_sources.insert(e.id, move s)
+                let _ = host_queue_event_var(mut st, sev, ME_STREAM_PAUSED, S_OK, 0u64)
+                host_queue_event_var(mut st, ev, ME_SOURCE_PAUSED, S_OK, 0u64)
+            }
+        }
+        12u32 => { // Shutdown
+            if closed { MF_E_SHUTDOWN }
+            else {
+                if st.mp3_sources.remove(e.id) is .Some(s) {
+                    s.closed = true; s.started = false; s.paused = false
+                    st.mp3_sources.insert(e.id, move s)
+                }
+                let _ = com_call_hr(mut st, sev, 9u32, [])
+                let _ = com_call_hr(mut st, ev, 9u32, [])
+                S_OK
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_mp3_stream_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_STREAM) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    let src_id = if st.mp3_streams.get_view(e.id) is .Some(ms) { ms.source_id } else { return hr_to_rax(E_INVALIDARG) }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IMFMEDIAEVENTGENERATOR && iid != IID_IMFMEDIASTREAM { return hr_to_rax(E_NOINTERFACE) }
+        if st.mp3_sources.remove(src_id) is .Some(s) { s.refs += 1u32; st.mp3_sources.insert(src_id, move s) }
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 1u32 {
+        if st.mp3_sources.remove(src_id) is .Some(s) {
+            s.refs += 1u32; let r = s.refs; st.mp3_sources.insert(src_id, move s); return r.to_u64()
+        }
+        return 0u64
+    }
+    if slot == 2u32 { return mp3_source_release(mut st, src_id).to_u64() }
+    let (closed, ev, sev, sd, sbase) = if st.mp3_sources.get_view(src_id) is .Some(s) {
+        (s.closed, s.events_va, s.stream_events_va, s.sd_va, s.base)
+    } else { return hr_to_rax(MF_E_SHUTDOWN) }
+    let hr = match slot {
+        3u32 => host_event_queue_get(mut st, sev, a.u32(1u64), a.r8)
+        4u32 => host_event_queue_begin(mut st, sev, a.rdx, a.r8)
+        5u32 => host_event_queue_end(mut st, sev, a.rdx, a.r8)
+        6u32 => host_event_queue_queue(mut st, sev, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))
+        7u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if closed { MF_E_SHUTDOWN }
+                else {
+                    if st.mp3_sources.remove(src_id) is .Some(s) { s.refs += 1u32; st.mp3_sources.insert(src_id, move s) }
+                    let _ = guest_wr_u64(a.rdx, sbase)
+                    S_OK
+                }
+            }
+        }
+        8u32 => {
+            if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { E_POINTER }
+            else {
+                write_null_out(a.rdx)
+                if closed { MF_E_SHUTDOWN }
+                else { com_add_ref(mut st, sd); let _ = guest_wr_u64(a.rdx, sd); S_OK }
+            }
+        }
+        9u32 => { // RequestSample
+            let token = a.rdx
+            if closed { MF_E_SHUTDOWN }
+            else {
+                let .Some(s) = st.mp3_sources.remove(src_id) else { return hr_to_rax(MF_E_SHUTDOWN) }
+                if !s.started { st.mp3_sources.insert(src_id, move s); return hr_to_rax(MF_E_MEDIA_SOURCE_WRONGSTATE) }
+                if s.next_frame >= s.index.frame_count {
+                    let already = s.eos_sent
+                    s.eos_sent = true
+                    st.mp3_sources.insert(src_id, move s)
+                    if !already {
+                        let _ = host_queue_event_var(mut st, sev, ME_END_OF_STREAM, S_OK, 0u64)
+                        let _ = host_queue_event_var(mut st, ev, ME_END_OF_PRESENTATION, S_OK, 0u64)
+                    }
+                    return hr_to_rax(if already { MF_E_END_OF_STREAM } else { S_OK })
+                }
+                let pi = s.next_frame / s.index.samples_per_packet
+                let pkt = s.index.packets[pi]
+                let f_cur = s.next_frame
+                let f_next = f_cur + s.index.samples_per_packet
+                let sr = s.index.sample_rate
+                let bs = s.stream_va
+                s.next_frame = f_next
+                st.mp3_sources.insert(src_id, move s)
+                let saved = com_get_u64(mut st, bs, 6u32)
+                let bytes = mp3_read_at(mut st, bs, pkt.offset, pkt.length.to_u64())
+                if saved is .Ok(sv) { let _ = com_call_hr(mut st, bs, 7u32, [sv]) }
+                let payload = match bytes {
+                    .Ok(v) => move v
+                    .Err(er) => return hr_to_rax(er)
+                }
+                let t0 = mp3_time_for_frame(sr, f_cur)
+                let t1 = mp3_time_for_frame(sr, f_next)
+                let samp = match build_mf_sample(mut st, payload.view_of(), true, t0.cast_signed(), true, (t1 - t0).cast_signed()) {
+                    .Ok(v) => v
+                    .Err(er) => return hr_to_rax(er)
+                }
+                if token != 0u64 { let _ = com_attr_set_unknown(mut st, samp, MF_SAMPLE_EXT_TOKEN, token) }
+                if pkt.clean { let _ = com_attr_set_u32(mut st, samp, MF_SAMPLE_EXT_CLEAN_POINT, 1u32) }
+                let qhr = host_queue_event_unk(mut st, sev, ME_MEDIA_SAMPLE, S_OK, samp)
+                com_release(mut st, samp)
+                qhr
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
+
+priv fn dispatch_mp3_work_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_WORK) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASYNCCALLBACK { return hr_to_rax(E_NOINTERFACE) }
+            if st.mp3_works.remove(e.id) is .Some(w_c) { let w = w_c; w.refs += 1u32; st.mp3_works.insert(e.id, w) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.mp3_works.remove(e.id) is .Some(w_c) { let w = w_c;
+                w.refs += 1u32; let r = w.refs; st.mp3_works.insert(e.id, w); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(w) = st.mp3_works.remove(e.id) else { return 0u64 }
+            if w.refs > 1u32 { w.refs -= 1u32; let r = w.refs; st.mp3_works.insert(e.id, w); return r.to_u64() }
+            free_com_header(mut st, w.base, 1u32)
+            com_release(mut st, w.stream_va)
+            com_release(mut st, w.callback_va)
+            if w.state_va != 0u64 { com_release(mut st, w.state_va) }
+            0u64
+        }
+        3u32 => hr_to_rax(E_NOTIMPL)
+        4u32 => {
+            let .Some(w) = st.mp3_works.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let owner_id = w.owner_id; let prog_id = w.progress_id; let bs = w.stream_va; let cb = w.callback_va; let sv = w.state_va
+            st.mp3_works.insert(e.id, w)
+            let cancelled = if st.progresses.get_view(prog_id) is .Some(p) { p.phase == PHASE_CANCELLED } else { false }
+            let ok = false
+            let ov: u64 = 0u64
+            let shr = MF_E_OPERATION_CANCELLED
+            if !cancelled {
+                match mp3_open_source(mut st, bs) {
+                    .Ok(s) => { ok = true; ov = s; shr = S_OK }
+                    .Err(hr) => { shr = hr }
+                }
+            }
+            if st.progresses.remove(prog_id) is .Some(p_c) { let p = p_c;
+                if p.phase == PHASE_CANCELLED && ov != 0u64 {
+                    let _ = com_call_hr(mut st, ov, 12u32, []); com_release(mut st, ov); ov = 0u64; ok = false; shr = MF_E_OPERATION_CANCELLED
+                }
+                p.phase = PHASE_COMPLETED
+                st.progresses.insert(prog_id, p)
+            }
+            let res_opt = create_owned_async_result(mut st, ov, cb, sv, shr, owner_id, ok, MF_OBJECT_MEDIASOURCE, true, false)
+            if ov != 0u64 { com_release(mut st, ov) }
+            let .Some(res_va) = res_opt else { return hr_to_rax(E_OUTOFMEMORY) }
+            let ihr = unwrap_host_hr(MfCoreHost.mf_invoke_callback(res_va))
+            if ihr < 0 { com_release(mut st, res_va) }
+            hr_to_rax(ihr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_mp3_plugin_slot(mut st: MfCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_MP3_PLUGIN) else {
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAMHANDLER { return hr_to_rax(E_NOINTERFACE) }
+            if st.mp3_plugins.remove(e.id) is .Some(p_c) { let p = p_c; p.refs += 1u32; st.mp3_plugins.insert(e.id, p) }
+            let _ = guest_wr_u64(a.r8, e.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            if st.mp3_plugins.remove(e.id) is .Some(p_c) { let p = p_c;
+                p.refs += 1u32; let r = p.refs; st.mp3_plugins.insert(e.id, p); r.to_u64()
+            } else { 0u64 }
+        }
+        2u32 => {
+            let .Some(p) = st.mp3_plugins.remove(e.id) else { return 0u64 }
+            if p.refs > 1u32 { p.refs -= 1u32; let r = p.refs; st.mp3_plugins.insert(e.id, p); return r.to_u64() }
+            free_com_header(mut st, p.base, 1u32)
+            0u64
+        }
+        3u32 => { // BeginCreateObject
+            let p_bs = a.rdx; let flags = a.u32(3u64)
+            let pp_cookie = a.arg(5u64); let p_cb = a.arg(6u64); let p_state = a.arg(7u64)
+            if pp_cookie != 0u64 { write_null_out(pp_cookie) }
+            if p_cb == 0u64 { return hr_to_rax(E_POINTER) }
+            if p_bs == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let both_t = MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM
+            if (flags & both_t) == both_t { return hr_to_rax(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS) }
+            if (flags & both_t) != MF_RESOLUTION_MEDIASOURCE { return hr_to_rax(E_INVALIDARG) }
+            let bs = match com_qi(mut st, p_bs, IID_IMFBYTESTREAM) {
+                .Ok(b) => b
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let caps = match com_get_u32(mut st, bs, 3u32) {
+                .Ok(c) => c
+                .Err(hr) => { com_release(mut st, bs); return hr_to_rax(hr) }
+            }
+            if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 {
+                com_release(mut st, bs); return hr_to_rax(MF_E_BYTESTREAM_NOT_SEEKABLE)
+            }
+            let owner_id = if st.mp3_plugins.get_view(e.id) is .Some(p) { p.owner_id } else { com_release(mut st, bs); return hr_to_rax(E_INVALIDARG) }
+            let .Some(prog_id) = alloc_progress_id(mut st) else { com_release(mut st, bs); return hr_to_rax(E_OUTOFMEMORY) }
+            st.progresses.insert(prog_id, AsyncProgressObj { phase: PHASE_REQUESTED, inner_cookie_va: 0u64, kind_code: 2u8 })
+            let cookie_va: u64 = 0u64
+            if pp_cookie != 0u64 {
+                let .Some(cv) = alloc_cancel_cookie(mut st, owner_id, prog_id, 2u8) else {
+                    com_release(mut st, bs); return hr_to_rax(E_OUTOFMEMORY)
+                }
+                cookie_va = cv
+            }
+            let .Some(wid) = alloc_obj_id(mut st) else {
+                release_cancel_cookie_va(mut st, cookie_va); com_release(mut st, bs); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let .Some(wva) = alloc_com_header(mut st, KIND_MP3_WORK, wid, [VT_MP3_WORK]) else {
+                release_cancel_cookie_va(mut st, cookie_va); com_release(mut st, bs); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            com_add_ref(mut st, p_cb)
+            if p_state != 0u64 { com_add_ref(mut st, p_state) }
+            st.mp3_works.insert(wid, Mp3WorkObj { base: wva, refs: 1u32, owner_id, progress_id: prog_id, stream_va: bs, callback_va: p_cb, state_va: p_state })
+            let hr = unwrap_host_hr(MfCoreHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, wva, 0u64))
+            if hr < 0 { com_release(mut st, wva); release_cancel_cookie_va(mut st, cookie_va); return hr_to_rax(hr) }
+            if cookie_va != 0u64 { let _ = guest_wr_u64(pp_cookie, cookie_va) }
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // EndCreateObject
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let owner_id = if st.mp3_plugins.get_view(e.id) is .Some(p) { p.owner_id } else { return hr_to_rax(E_INVALIDARG) }
+            match claim_owned_async_result(mut st, a.rdx, owner_id, E_UNEXPECTED) {
+                .Ok((k, ov)) => {
+                    let _ = guest_wr_u32(a.r8, k)
+                    let _ = guest_wr_u64(a.r9, ov)
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        5u32 => { // CancelObjectCreation
+            let .Some(ce) = lookup_com(st, a.rdx, KIND_CANCEL_COOKIE) else { return hr_to_rax(E_UNEXPECTED) }
+            let owner_id = if st.mp3_plugins.get_view(e.id) is .Some(p) { p.owner_id } else { return hr_to_rax(E_INVALIDARG) }
+            let (co, pid, ck) = if st.cancel_cookies.get_view(ce.id) is .Some(c) { (c.owner_id, c.progress_id, c.expected_kind) } else { return hr_to_rax(E_UNEXPECTED) }
+            if ck != 2u8 || co != owner_id { return hr_to_rax(E_UNEXPECTED) }
+            let .Some(p) = st.progresses.remove(pid) else { return hr_to_rax(MF_E_UNEXPECTED) }
+            let hr = if p.phase == PHASE_REQUESTED { p.phase = PHASE_CANCELLED; S_OK } else { MF_E_UNEXPECTED }
+            st.progresses.insert(pid, p)
+            hr_to_rax(hr)
+        }
+        6u32 => { // GetMaxNumberOfBytesRequiredForResolution (full seekable stream needed -> E_NOTIMPL)
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) } else { hr_to_rax(E_NOTIMPL) }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `STDAPI MFCreateMP3ByteStreamPlugin(REFIID riid, LPVOID *ppvHandler);`
+pub fn mf_create_mp3_byte_stream_plugin(mut st: MfCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if ppv_va == 0u64 || !writable_guest(st, ppv_va, 8u64) { return E_POINTER }
+    let .Some(iid) = read_guest_guid(riid_va) else {
+        write_null_out(ppv_va)
+        return E_POINTER
+    }
+    write_null_out(ppv_va)
+    if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAMHANDLER { return E_NOINTERFACE }
+    let .Some(owner_id) = alloc_owner_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_MP3_PLUGIN, id, [VT_MP3_PLUGIN]) else { return E_OUTOFMEMORY }
+    st.mp3_plugins.insert(id, Mp3PluginObj { base, refs: 1u32, owner_id })
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
