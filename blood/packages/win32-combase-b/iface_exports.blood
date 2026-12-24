@@ -1,0 +1,1442 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/interface.rs and
+// crates/win32-rt/src/misc/combase/interface/{aggregate,buffer}.rs. Adapted
+// from Wine 12.0-rc2 dlls/combase/{marshal,combase,usrmarshal}.c and
+// dlls/ole32/pointermoniker.c (Copyright 1999 Noomen Hamza, 2008 Robert
+// Shearman for CodeWeavers).
+// Copyright 2002 Juergen Schmied and Marcus Meissner, 2004 Mike Hearn,
+// 2004-2006 Robert Shearman, 2005 Juan Lang, 2009 Huw Davies.
+
+/// Exported COM interface marshaling routines (`CoGetMarshalSizeMax`,
+/// `CoMarshalInterface`, `CoUnmarshalInterface`, `CoReleaseMarshalData`,
+/// `CoMarshalInterThreadInterfaceInStream`, `CoGetInterfaceAndReleaseStream`,
+/// `CoDisconnectObject`, `CoGetStandardMarshal`, `InternalCoStdMarshalObject`,
+/// `CoGetStdMarshalEx`, `WdtpInterfacePointer_User{Size,Marshal,Unmarshal,Free}{,64}`),
+/// `IMarshal` / aggregated `IMarshal` / `IBuffer` marshaler COM objects, and
+/// public hooks for FTM, display-name monikers, and batched WDTP transfers.
+namespace win32_combase_b
+
+priv const SMEXF_SERVER: u32 = 1u32
+priv const SMEXF_HANDLER: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Core Co*Marshal* / CoDisconnectObject exports
+// ---------------------------------------------------------------------------
+
+priv fn marshal_to_stream(
+    mut state: CombaseBState,
+    stream_va: u64,
+    iid_va: u64,
+    obj_va: u64,
+    context: u32,
+    data_va: u64,
+    flags: u32,
+    marshaler: MarshalerKind,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if stream_va == 0u64 || obj_va == 0u64 { return .Err(E_INVALIDARG) }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let (rec, pending) = match record_prepare(mut state, iid, obj_va, context, data_va, flags, marshaler) {
+        .Ok(pair) => pair
+        .Err(hr) => return .Err(hr)
+    }
+    if record_write_stream(mut state, stream_va, rec) is .Err(hr) {
+        packet_abort(mut state, pending.wire.ipid)
+        return .Err(hr)
+    }
+    pending_publish_one(mut state, pending)
+}
+
+priv fn unmarshal_from_stream(
+    mut state: CombaseBState, stream_va: u64, iid_va: u64, out_va: u64, standard_only: bool
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if stream_va == 0u64 || out_va == 0u64 { return .Err(E_INVALIDARG) }
+    if iface_out_slot(state, out_va) is .Err(hr) { return .Err(hr) }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let obj_va = if standard_only {
+        let head = match stream_read_exact(mut state, stream_va, 24u64) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        if bytes_rd_u32(head.view_of(), 0u64) != OBJREF_SIGNATURE
+            || bytes_rd_u32(head.view_of(), 4u64) != OBJREF_STANDARD
+        {
+            return .Err(RPC_E_INVALID_OBJREF)
+        }
+        let tail = match stream_read_exact(mut state, stream_va, OBJREF_BYTES - 24u64) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        let full: Vec<u8> = Vec.with_capacity(OBJREF_BYTES)
+        for i in 0u64..24u64 { full.push(head[i]) }
+        for i in 0u64..tail.len() { full.push(tail[i]) }
+        let w = decode_objref(full.view_of(), 0u64)
+        match objref_unmarshal(mut state, w, iid) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        let rec = match record_read_stream(mut state, stream_va) {
+            .Ok(r) => r
+            .Err(hr) => return .Err(hr)
+        }
+        match record_unmarshal(mut state, rec, iid) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if iface_validate(state, out_va, 8u64, true) is .Err(hr) {
+        com_release(mut state, obj_va)
+        return .Err(hr)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, obj_va)
+    .Ok(())
+}
+
+/// `HRESULT WINAPI CoGetMarshalSizeMax(...)`.
+pub fn co_get_marshal_size_max(
+    mut state: CombaseBState,
+    size_va: u64,
+    iid_va: u64,
+    obj_va: u64,
+    context: u32,
+    data_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_validate(state, size_va, 4u64, true) is .Err(hr) { return hr }
+    if obj_va == 0u64 { return E_POINTER }
+    if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let bytes: u64 = match custom_header_for_object(mut state, obj_va, iid) {
+        .Ok(.Some((_, target_va))) => {
+            match check_marshaler(mut state, target_va, IID_IUNKNOWN, context, flags, false) {
+                .Ok(c) => WIN64_OBJREF_SIZE + marshal_class_size_bound(c)
+                .Err(hr) => return hr
+            }
+        }
+        .Ok(.None) => {
+            match check_marshaler(mut state, obj_va, iid, context, flags, false) {
+                .Ok(c) => marshal_class_size_bound(c)
+                .Err(hr) => return hr
+            }
+        }
+        .Err(hr) => return hr
+    }
+    if iface_validate(state, size_va, 4u64, true) is .Err(hr) { return hr }
+    port_guest_mem.GuestMemSys.wr_u32(size_va, bytes.to_u32())
+    S_OK
+}
+
+/// `HRESULT WINAPI CoMarshalInterface(...)`.
+pub fn co_marshal_interface(
+    mut state: CombaseBState,
+    stream_va: u64, iid_va: u64, obj_va: u64, context: u32, data_va: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    hr_status(marshal_to_stream(mut state, stream_va, iid_va, obj_va, context, data_va, flags, .Automatic))
+}
+
+/// `HRESULT WINAPI CoUnmarshalInterface(...)`.
+pub fn co_unmarshal_interface(
+    mut state: CombaseBState, stream_va: u64, iid_va: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    hr_status(unmarshal_from_stream(mut state, stream_va, iid_va, out_va, false))
+}
+
+/// `HRESULT WINAPI CoReleaseMarshalData(LPSTREAM pStm)`.
+pub fn co_release_marshal_data(
+    mut state: CombaseBState, stream_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let rec = match record_read_stream(mut state, stream_va) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    match record_take(mut state, rec, true) {
+        .Ok((ident_va, should_rel)) => {
+            if should_rel { com_release(mut state, ident_va) }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `HRESULT WINAPI CoMarshalInterThreadInterfaceInStream(...)`.
+pub fn co_marshal_inter_thread_interface_in_stream(
+    mut state: CombaseBState, iid_va: u64, obj_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let (rec, pending) = match record_prepare(mut state, iid, obj_va, MSHCTX_INPROC, 0u64, 0u32, .Automatic) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    let bytes = record_encode(rec)
+    let stream_va = CombaseBHost.ole32_create_memory_stream(bytes.view_of())
+    if stream_va == 0u64 {
+        packet_abort(mut state, pending.wire.ipid)
+        return E_OUTOFMEMORY
+    }
+    if iface_validate(state, out_va, 8u64, true) is .Err(hr) {
+        packet_abort(mut state, pending.wire.ipid)
+        com_release(mut state, stream_va)
+        return hr
+    }
+    if pending_publish_one(mut state, pending) is .Err(hr) {
+        com_release(mut state, stream_va)
+        return hr
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, stream_va)
+    S_OK
+}
+
+/// `HRESULT WINAPI CoGetInterfaceAndReleaseStream(...)`.
+pub fn co_get_interface_and_release_stream(
+    mut state: CombaseBState, stream_va: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if stream_va == 0u64 { return E_INVALIDARG }
+    if validate_com_method(state, stream_va, 2u64) is .Err(hr) { return hr }
+    let res = unmarshal_from_stream(mut state, stream_va, iid_va, out_va, false)
+    com_release(mut state, stream_va)
+    hr_status(res)
+}
+
+/// `HRESULT WINAPI CoDisconnectObject(LPUNKNOWN pUnk, DWORD dwReserved)`.
+pub fn co_disconnect_object(
+    mut state: CombaseBState, obj_va: u64, reserved: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if obj_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
+    let owner = packet_owner_current()
+    let ident_va = match iface_query(mut state, obj_va, IID_IUNKNOWN) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    match iface_optional(mut state, obj_va, IID_IMARSHAL) {
+        .Ok(.Some(m_va)) => {
+            let args: [u64; 1] = [0u64]
+            let hr_res = com_call_hr(mut state, m_va, 8u64, args)
+            com_release(mut state, m_va)
+            match hr_res {
+                .Ok(hr) => if hr < 0i32 {
+                    com_release(mut state, ident_va)
+                    return hr
+                }
+                .Err(hr) => {
+                    com_release(mut state, ident_va)
+                    return hr
+                }
+            }
+        }
+        .Ok(.None) => {
+            if !owner.is_apartment {
+                com_release(mut state, ident_va)
+                return CO_E_NOTINITIALIZED
+            }
+        }
+        .Err(hr) => {
+            com_release(mut state, ident_va)
+            return hr
+        }
+    }
+    if packet_owner_ensure(owner) is .Err(hr) {
+        com_release(mut state, ident_va)
+        return hr
+    }
+    revoke_for_disconnect(mut state, owner, ident_va)
+    if owner.is_apartment {
+        cleanup_notify_disconnect(mut state, owner.apartment, ident_va)
+        CombaseBHost.objref124_notify_disconnect(owner.apartment, ident_va)
+    }
+    com_release(mut state, ident_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Standard IMarshal, BufferMarshaler, and CoGetStdMarshalEx (aggregate)
+// ---------------------------------------------------------------------------
+
+priv fn next_std_token(mut state: CombaseBState) -> u64 {
+    let t = state.next_std_marshal_tok
+    state.next_std_marshal_tok = wrap_inc64(t)
+    t
+}
+
+priv fn std_marshal_class_out(
+    state: CombaseBState, context: u32, data_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+    if iface_validate(state, out_va, 16u64, true) is .Err(hr) { return hr }
+    let _ = guest_write_guid(out_va, CLSID_STD_MARSHAL)
+    S_OK
+}
+
+priv fn std_marshal_size_out(
+    state: CombaseBState, context: u32, data_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+    if iface_validate(state, out_va, 4u64, true) is .Err(hr) { return hr }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, OBJREF_BYTES.to_u32())
+    S_OK
+}
+
+priv fn std_marshal_release_data(
+    mut state: CombaseBState, stream_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let head = match stream_read_exact(mut state, stream_va, 24u64) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if bytes_rd_u32(head.view_of(), 0u64) != OBJREF_SIGNATURE
+        || bytes_rd_u32(head.view_of(), 4u64) != OBJREF_STANDARD
+    {
+        return RPC_E_INVALID_OBJREF
+    }
+    let tail = match stream_read_exact(mut state, stream_va, OBJREF_BYTES - 24u64) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let full: Vec<u8> = Vec.with_capacity(OBJREF_BYTES)
+    for i in 0u64..24u64 { full.push(head[i]) }
+    for i in 0u64..tail.len() { full.push(tail[i]) }
+    match objref_take(mut state, decode_objref(full.view_of(), 0u64), true) {
+        .Ok((ident_va, should_rel)) => {
+            if should_rel { com_release(mut state, ident_va) }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn std_marshal_disconnect_tok(
+    mut state: CombaseBState, token: u64, reserved: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if reserved != 0u32 { return E_INVALIDARG }
+    let .Some(apt) = CombaseBHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    revoke_for_standard_token(mut state, apt, token)
+    S_OK
+}
+
+priv fn std_marshal_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args, is_buffer: bool
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if iface_validate(state, a.rdx, 16u64, false).is_err()
+                || iface_out_slot(state, a.r8).is_err()
+            {
+                return res_i32(E_POINTER)
+            }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            let .Some(e) = state.std_marshals.remove(this) else { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMARSHAL {
+                e.refs = sat_add32(e.refs, 1u32)
+                state.std_marshals.insert(this, e)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, this)
+                res_i32(S_OK)
+            } else {
+                state.std_marshals.insert(this, e)
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(e) = state.std_marshals.remove(this) else { return res_u32(0u32) }
+            let next = sat_add32(e.refs, 1u32)
+            e.refs = next
+            state.std_marshals.insert(this, e)
+            res_u32(next)
+        }
+        2u64 => {
+            let .Some(e) = state.std_marshals.remove(this) else { return res_u32(0u32) }
+            if e.refs == std.u32.MAX {
+                state.std_marshals.insert(this, e)
+                return res_u32(std.u32.MAX)
+            }
+            if e.refs <= 1u32 {
+                free_scratch(mut state, this)
+                return res_u32(0u32)
+            }
+            let left = e.refs - 1u32
+            e.refs = left
+            state.std_marshals.insert(this, e)
+            res_u32(left)
+        }
+        3u64 => res_i32(std_marshal_class_out(state, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        4u64 => res_i32(std_marshal_size_out(state, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        5u64 => {
+            let .Some(e) = state.std_marshals.lookup(this) else { return res_i32(E_INVALIDARG) }
+            let stream_va = a.rdx
+            let iid_va = a.r8
+            let obj_va = a.r9
+            let ctx = a.u32(4u64)
+            let data_va = a.arg(5u64)
+            let flags = a.u32(6u64)
+            if is_buffer {
+                return res_i32(buffer_copy_to_stream(mut state, e.token, stream_va, iid_va, obj_va, ctx, data_va, flags))
+            }
+            res_i32(hr_status(marshal_to_stream(mut state, stream_va, iid_va, obj_va, ctx, data_va, flags, .Standard(e.token))))
+        }
+        6u64 => res_i32(hr_status(unmarshal_from_stream(mut state, a.rdx, a.r8, a.r9, true)))
+        7u64 => res_i32(std_marshal_release_data(mut state, a.rdx))
+        8u64 => {
+            let .Some(e) = state.std_marshals.lookup(this) else { return res_i32(E_INVALIDARG) }
+            res_i32(std_marshal_disconnect_tok(mut state, e.token, a.u32(1u64)))
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn create_standard_marshal_obj(
+    mut state: CombaseBState, iid: Guid, context: u32, data_va: u64, out_va: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    if iface_options(context, data_va, 0u32) is .Err(hr) { return .Err(hr) }
+    if iid != IID_IUNKNOWN && iid != IID_IMARSHAL { return .Err(E_NOINTERFACE) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let shell = alloc_shell_1(mut state, state.vtables.std_marshal)
+    if shell == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let tok = next_std_token(mut state)
+    state.std_marshals.insert(shell, StdMarshalObj { refs: 1u32, token: tok, is_buffer: false })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, shell)
+    .Ok(())
+}
+
+/// `HRESULT WINAPI CoGetStandardMarshal(...)`.
+pub fn co_get_standard_marshal(
+    mut state: CombaseBState,
+    _iid_va: u64, obj_va: u64, context: u32, data_va: u64, flags: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    if obj_va == 0u64 { return E_NOTIMPL }
+    if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+    hr_status(create_standard_marshal_obj(mut state, IID_IMARSHAL, context, data_va, out_va))
+}
+
+/// `HRESULT WINAPI InternalCoStdMarshalObject(...)`.
+pub fn internal_co_std_marshal_object(
+    mut state: CombaseBState, iid_va: u64, context: u32, data_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    hr_status(create_standard_marshal_obj(mut state, iid, context, data_va, out_va))
+}
+
+// Aggregated standard marshaler (`interface/aggregate.rs`)
+priv fn agg_inner_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if iface_out_slot(state, a.r8).is_err() { return res_i32(E_POINTER) }
+            let iid = match iface_iid_at(state, a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return res_i32(hr)
+            }
+            let .Some(e) = state.agg_marshals.lookup(this) else { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN {
+                let .Some(em) = state.agg_marshals.remove(this) else { return res_i32(E_INVALIDARG) }
+                em.refs = sat_add32(em.refs, 1u32)
+                state.agg_marshals.insert(this, em)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, this)
+                res_i32(S_OK)
+            } else if iid == IID_IMARSHAL {
+                if validate_com_method(state, e.outer_va, 1u64) is .Err(hr) { return res_i32(hr) }
+                if com_add_ref(mut state, e.outer_va) is .Err(hr) { return res_i32(hr) }
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, this + 8u64)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(e) = state.agg_marshals.remove(this) else { return res_u32(0u32) }
+            let next = sat_add32(e.refs, 1u32)
+            e.refs = next
+            state.agg_marshals.insert(this, e)
+            res_u32(next)
+        }
+        2u64 => {
+            let .Some(e) = state.agg_marshals.remove(this) else { return res_u32(0u32) }
+            if e.refs == std.u32.MAX {
+                state.agg_marshals.insert(this, e)
+                return res_u32(std.u32.MAX)
+            }
+            if e.refs <= 1u32 {
+                free_scratch(mut state, this)
+                return res_u32(0u32)
+            }
+            let left = e.refs - 1u32
+            e.refs = left
+            state.agg_marshals.insert(this, e)
+            res_u32(left)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn agg_marshal_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
+    let base = a.rcx - 8u64
+    let .Some(e) = state.agg_marshals.lookup(base) else { return res_i32(E_INVALIDARG) }
+    match slot {
+        0u64 => {
+            if iface_validate(state, a.r8, 8u64, true).is_err()
+                || iface_validate(state, a.rdx, 16u64, false).is_err()
+                || validate_com_method(state, e.outer_va, 0u64).is_err()
+            {
+                return res_i32(E_POINTER)
+            }
+            let args: [u64; 2] = [a.rdx, a.r8]
+            match com_call_hr(mut state, e.outer_va, 0u64, args) {
+                .Ok(hr) => res_i32(hr)
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        1u64 => {
+            if validate_com_method(state, e.outer_va, 1u64).is_err() { return res_u32(0u32) }
+            res_u32((com_add_ref(mut state, e.outer_va)).ok() ?? 0u32)
+        }
+        2u64 => {
+            if validate_com_method(state, e.outer_va, 2u64).is_err() { return res_u32(0u32) }
+            let empty: [u64; 0] = []
+            let r = (com_call_raw(mut state, e.outer_va, 2u64, empty)).ok() ?? 0u64
+            res_u32((r & 0xFFFF_FFFFu64).to_u32())
+        }
+        3u64 => res_i32(std_marshal_class_out(state, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        4u64 => res_i32(std_marshal_size_out(state, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        5u64 => {
+            let obj_va = a.r9
+            let owner_va = match iface_query(mut state, obj_va, IID_IUNKNOWN) {
+                .Ok(p) => p
+                .Err(hr) => return res_i32(hr)
+            }
+            com_release(mut state, owner_va)
+            if owner_va != e.outer_va { return res_i32(E_INVALIDARG) }
+            res_i32(hr_status(marshal_to_stream(
+                mut state, a.rdx, a.r8, obj_va, a.u32(4u64), a.arg(5u64), a.u32(6u64), .Standard(e.token)
+            )))
+        }
+        6u64 => res_i32(hr_status(unmarshal_from_stream(mut state, a.rdx, a.r8, a.r9, true)))
+        7u64 => res_i32(std_marshal_release_data(mut state, a.rdx))
+        8u64 => res_i32(std_marshal_disconnect_tok(mut state, e.token, a.u32(1u64)))
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI CoGetStdMarshalEx(LPUNKNOWN pUnkOuter, DWORD smexflags, LPUNKNOWN *ppUnkInner)`.
+pub fn co_get_std_marshal_ex(
+    mut state: CombaseBState, outer_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    if outer_va == 0u64 || (flags != SMEXF_SERVER && flags != SMEXF_HANDLER) {
+        return E_INVALIDARG
+    }
+    if CombaseBHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let ident_va = match iface_query(mut state, outer_va, IID_IUNKNOWN) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    com_release(mut state, ident_va)
+    if ident_va != outer_va { return E_INVALIDARG }
+    if validate_com_method(state, outer_va, 1u64) is .Err(hr) { return hr }
+    if flags == SMEXF_HANDLER {
+        if CombaseBHost.rpc_registered_proxy_connected(outer_va).is_none() {
+            return E_INVALIDARG
+        }
+        return CO_E_NOT_SUPPORTED
+    }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let shell = alloc_shell_2(mut state, state.vtables.agg_inner, state.vtables.agg_marshal)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    let tok = next_std_token(mut state)
+    state.agg_marshals.insert(shell, AggMarshalObj { refs: 1u32, outer_va, token: tok })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, shell)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IBuffer marshaler (`interface/buffer.rs`; `RoGetBufferMarshaler` is wintypes.dll)
+// ---------------------------------------------------------------------------
+
+priv fn buf_marshal_recognized(state: CombaseBState, m_va: u64) -> bool {
+    match state.std_marshals.lookup(m_va) {
+        .Some(e) => e.is_buffer
+        .None => false
+    }
+}
+
+priv fn buf_prop_u32(
+    mut state: CombaseBState, obj_va: u64, slot: u64
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let sc = alloc_scratch(mut state, 4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let args: [u64; 1] = [sc]
+    let hr_res = com_call_hr(mut state, obj_va, slot, args)
+    let val = port_guest_mem.GuestMemSys.rd_u32(sc)
+    free_scratch(mut state, sc)
+    match hr_res {
+        .Ok(h) => if h == S_OK { .Ok(val) } else { .Err(if h < 0i32 { h } else { E_FAIL }) }
+        .Err(h) => .Err(h)
+    }
+}
+
+priv fn buf_prop_u64(
+    mut state: CombaseBState, obj_va: u64, slot: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let args: [u64; 1] = [sc]
+    let hr_res = com_call_hr(mut state, obj_va, slot, args)
+    let val = port_guest_mem.GuestMemSys.rd_u64(sc)
+    free_scratch(mut state, sc)
+    match hr_res {
+        .Ok(h) => if h == S_OK { .Ok(val) } else { .Err(if h < 0i32 { h } else { E_FAIL }) }
+        .Err(h) => .Err(h)
+    }
+}
+
+priv fn buf_data_ptr(
+    mut state: CombaseBState, access_va: u64, len: u64, write: bool
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = match buf_prop_u64(mut state, access_va, 3u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if wire_check(state, p, len, write).is_err() { return .Err(E_POINTER) }
+    .Ok(p)
+}
+
+priv fn buf_snapshot(
+    mut state: CombaseBState, obj_va: u64, access_va: u64
+) -> Result<(u32, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let cap = match buf_prop_u32(mut state, obj_va, 6u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let len = match buf_prop_u32(mut state, obj_va, 7u64) {
+        .Ok(v) => v.to_u64()
+        .Err(hr) => return .Err(hr)
+    }
+    if len > cap.to_u64() || cap.to_u64() > WIRE_LIMIT { return .Err(E_INVALIDARG) }
+    if len == 0u64 { return .Ok((cap, Vec.new())) }
+    let p = match buf_data_ptr(mut state, access_va, len, false) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    match guest_read_vec(p, len) {
+        .Some(bytes) => .Ok((cap, move bytes))
+        .None => .Err(E_POINTER)
+    }
+}
+
+/// Read snapshot bytes of a WinRT `IBuffer` COM object.
+pub fn buffer_read(
+    mut state: CombaseBState, source_va: u64
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let obj_va = match iface_query(mut state, source_va, IID_IBUFFER) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let access_va = match iface_query(mut state, obj_va, IID_IBUFFER_BYTE_ACCESS) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_release(mut state, obj_va)
+            return .Err(hr)
+        }
+    }
+    let res = buf_snapshot(mut state, obj_va, access_va)
+    com_release(mut state, access_va)
+    com_release(mut state, obj_va)
+    match res {
+        .Ok((_, bytes)) => .Ok(move bytes)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn buffer_replica(
+    mut state: CombaseBState, source_va: u64, iid: Guid
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iid != IID_IBUFFER && iid != IID_IBUFFER_BYTE_ACCESS
+        && iid != IID_IINSPECTABLE && iid != IID_IUNKNOWN
+    {
+        return .Err(E_NOINTERFACE)
+    }
+    let owner = packet_owner_current()
+    let obj_va = match iface_query(mut state, source_va, IID_IBUFFER) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let access_va = match iface_query(mut state, obj_va, IID_IBUFFER_BYTE_ACCESS) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_release(mut state, obj_va)
+            return .Err(hr)
+        }
+    }
+    let (cap, bytes) = match buf_snapshot(mut state, obj_va, access_va) {
+        .Ok(r) => r
+        .Err(hr) => {
+            com_release(mut state, access_va)
+            com_release(mut state, obj_va)
+            return .Err(hr)
+        }
+    }
+    let agile = match iface_optional(mut state, obj_va, IID_IAGILE_OBJECT) {
+        .Ok(.Some(ag)) => {
+            com_release(mut state, ag)
+            true
+        }
+        .Ok(.None) => false
+        .Err(hr) => {
+            com_release(mut state, access_va)
+            com_release(mut state, obj_va)
+            return .Err(hr)
+        }
+    }
+    if packet_owner_ensure(owner) is .Err(hr) {
+        com_release(mut state, access_va)
+        com_release(mut state, obj_va)
+        return .Err(hr)
+    }
+    let cb_id = state.next_copy_back_id
+    state.next_copy_back_id = wrap_inc64(cb_id)
+    state.buf_copy_backs.insert(cb_id, BufferCopyBackEntry {
+        object_va: obj_va, access_va, has_owner: !agile, owner, busy: false
+    })
+    let (hr, buf_va) = CombaseBHost.create_buffer_copy(cap, bytes.view_of(), cb_id)
+    if hr < 0i32 || buf_va == 0u64 {
+        let _ = state.buf_copy_backs.remove(cb_id)
+        com_release(mut state, access_va)
+        com_release(mut state, obj_va)
+        return .Err(if hr < 0i32 { hr } else { E_OUTOFMEMORY })
+    }
+    .Ok(buf_va)
+}
+
+/// Publish updated replica bytes back to the original `IBuffer` (`CopyBack::publish`).
+pub fn buffer_copy_back_publish(
+    mut state: CombaseBState, cb_id: u64, src_va: u64, len: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(e) = state.buf_copy_backs.lookup(cb_id) else { return E_INVALIDARG }
+    if e.has_owner {
+        if packet_owner_ensure(e.owner) is .Err(hr) { return hr }
+    }
+    if e.busy { return E_FAIL }
+    let e_busy = BufferCopyBackEntry {
+        object_va: e.object_va, access_va: e.access_va, has_owner: e.has_owner, owner: e.owner, busy: true
+    }
+    state.buf_copy_backs.insert(cb_id, e_busy)
+    let len64 = len.to_u64()
+    let hr: i32 = if len64 > WIRE_LIMIT {
+        E_INVALIDARG
+    } else {
+        match guest_read_vec(src_va, len64) {
+            .None => E_POINTER
+            .Some(bytes) => {
+                match buf_prop_u32(mut state, e.object_va, 6u64) {
+                    .Err(eh) => eh
+                    .Ok(cap) => if len64 > cap.to_u64() {
+                        E_INVALIDARG
+                    } else if validate_com_method(state, e.object_va, 8u64).is_err() {
+                        E_POINTER
+                    } else {
+                        let prev: Vec<u8> = Vec.new()
+                        let copied = true
+                        if len64 != 0u64 {
+                            match buf_data_ptr(mut state, e.access_va, len64, true) {
+                                .Ok(p) => {
+                                    prev = guest_read_vec(p, len64) ?? Vec.new()
+                                    let _ = guest_write_slice(p, bytes.view_of())
+                                }
+                                .Err(_) => { copied = false }
+                            }
+                        }
+                        if !copied {
+                            E_POINTER
+                        } else {
+                            let args: [u64; 1] = [len64]
+                            let phr = (com_call_hr(mut state, e.object_va, 8u64, args)).ok() ?? E_POINTER
+                            if phr != S_OK && len64 != 0u64 && prev.len() == len64 {
+                                if buf_data_ptr(mut state, e.access_va, len64, true) is .Ok(p2) {
+                                    let cur = guest_read_vec(p2, len64) ?? Vec.new()
+                                    if cur.len() == len64 {
+                                        let same = for i in 0u64..len64 {
+                                            if cur[i] != bytes[i] { break false }
+                                        } else {
+                                            true
+                                        }
+                                        if same { let _ = guest_write_slice(p2, prev.view_of()) }
+                                    }
+                                }
+                            }
+                            if phr == S_OK { S_OK } else if phr < 0i32 { phr } else { E_FAIL }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if state.buf_copy_backs.lookup(cb_id) is .Some(cur_e) {
+        let cleared = BufferCopyBackEntry {
+            object_va: cur_e.object_va, access_va: cur_e.access_va,
+            has_owner: cur_e.has_owner, owner: cur_e.owner, busy: false
+        }
+        state.buf_copy_backs.insert(cb_id, cleared)
+    }
+    hr
+}
+
+/// Release a `CopyBack` entry when the replica `IBuffer` is destroyed.
+pub fn buffer_copy_back_release(
+    mut state: CombaseBState, cb_id: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if state.buf_copy_backs.remove(cb_id) is .Some(e) {
+        com_release(mut state, e.access_va)
+        com_release(mut state, e.object_va)
+    }
+}
+
+priv fn buffer_copy_to_stream(
+    mut state: CombaseBState,
+    token: u64, stream_va: u64, iid_va: u64, obj_va: u64, ctx: u32, data_va: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_options(ctx, data_va, flags) is .Err(hr) { return hr }
+    if stream_va == 0u64 || obj_va == 0u64 { return E_INVALIDARG }
+    if CombaseBHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let req = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if validate_com_method(state, stream_va, 4u64) is .Err(hr) { return hr }
+    match iface_optional(mut state, obj_va, IID_INO_MARSHAL) {
+        .Ok(.Some(nm)) => {
+            com_release(mut state, nm)
+            return CO_E_NOT_SUPPORTED
+        }
+        .Ok(.None) => {}
+        .Err(hr) => return hr
+    }
+    let copy_va = match buffer_replica(mut state, obj_va, req) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let sc = alloc_scratch(mut state, 16u64)
+    if sc == 0u64 {
+        com_release(mut state, copy_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_guid(sc, req)
+    let res = marshal_to_stream(mut state, stream_va, sc, copy_va, ctx, data_va, flags, .Standard(token))
+    free_scratch(mut state, sc)
+    com_release(mut state, copy_va)
+    hr_status(res)
+}
+
+/// Public helper for `wintypes.dll!RoGetBufferMarshaler` (not registered on `combase.dll`).
+pub fn ro_get_buffer_marshaler(
+    mut state: CombaseBState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let shell = alloc_shell_1(mut state, state.vtables.buf_marshal)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    let tok = next_std_token(mut state)
+    state.std_marshals.insert(shell, StdMarshalObj { refs: 1u32, token: tok, is_buffer: true })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, shell)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Direct FTM & display-name moniker public hooks
+// ---------------------------------------------------------------------------
+
+/// `IMarshal::GetUnmarshalClass` helper for `CoCreateFreeThreadedMarshaler`.
+pub fn ftm_class(
+    state: CombaseBState, context: u32, data_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let cls = if context < MSHCTX_INPROC {
+        if iface_options(MSHCTX_INPROC, data_va, flags) is .Err(hr) { return hr }
+        CLSID_STD_MARSHAL
+    } else {
+        if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+        CLSID_INPROC_FREE_MARSHALER
+    }
+    if iface_validate(state, out_va, 16u64, true) is .Err(hr) { return hr }
+    let _ = guest_write_guid(out_va, cls)
+    S_OK
+}
+
+/// `IMarshal::GetMarshalSizeMax` helper for `CoCreateFreeThreadedMarshaler`.
+pub fn ftm_size(
+    state: CombaseBState, context: u32, data_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if iface_options(context, data_va, flags) is .Err(hr) { return hr }
+    if iface_validate(state, out_va, 4u64, true) is .Err(hr) { return hr }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, FTM_DATA_BYTES.to_u32())
+    S_OK
+}
+
+/// `IMarshal::MarshalInterface` helper for `CoCreateFreeThreadedMarshaler`.
+pub fn ftm_marshal(
+    mut state: CombaseBState, stream_va: u64, iid_va: u64, obj_va: u64,
+    context: u32, data_va: u64, flags: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if stream_va == 0u64 || obj_va == 0u64 || iid_va == 0u64 { return E_INVALIDARG }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let (pending, _) = match pending_create(mut state, iid, obj_va, context, data_va, flags, .DirectFtm) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    if ftm_data_write_stream(mut state, stream_va, ftm_data_from_objref(pending.wire)) is .Err(hr) {
+        packet_abort(mut state, pending.wire.ipid)
+        return hr
+    }
+    hr_status(pending_publish_one(mut state, pending))
+}
+
+/// `IMarshal::UnmarshalInterface` helper for `CoCreateFreeThreadedMarshaler`.
+pub fn ftm_unmarshal(
+    mut state: CombaseBState, stream_va: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if iface_out_slot(state, out_va) is .Err(hr) { return hr }
+    if stream_va == 0u64 || iid_va == 0u64 { return E_INVALIDARG }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let owner = packet_owner_current()
+    let data = match ftm_data_read_stream(mut state, stream_va) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let (ident_va, should_rel) = match packet_take(
+        mut state, data.token, false, owner, 4u8, ObjRefWire {},
+        false, CustomHeaderWire {}, CustomHeaderWire {}, data
+    ) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let q_res = iface_query(mut state, ident_va, iid)
+    if should_rel { com_release(mut state, ident_va) }
+    let obj_va = match q_res {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if packet_owner_ensure(owner) is .Err(hr) {
+        com_release(mut state, obj_va)
+        return hr
+    }
+    if iface_validate(state, out_va, 8u64, true) is .Err(hr) {
+        com_release(mut state, obj_va)
+        return hr
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, obj_va)
+    S_OK
+}
+
+/// `IMarshal::ReleaseMarshalData` helper for `CoCreateFreeThreadedMarshaler`.
+pub fn ftm_release(
+    mut state: CombaseBState, stream_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let data = match ftm_data_read_stream(mut state, stream_va) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    match packet_take(
+        mut state, data.token, true, packet_owner_current(), 4u8, ObjRefWire {},
+        false, CustomHeaderWire {}, CustomHeaderWire {}, data
+    ) {
+        .Ok((ident_va, should_rel)) => {
+            if should_rel { com_release(mut state, ident_va) }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// Issue a one-shot display-name OBJREF (68 bytes) for `CreateObjrefMoniker`.
+pub fn marshal_display_target(
+    mut state: CombaseBState, target_va: u64
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let (pending, _) = match pending_create(mut state, IID_IUNKNOWN, target_va, MSHCTX_INPROC, 0u64, 0u32, .Display) {
+        .Ok(pair) => pair
+        .Err(hr) => return .Err(hr)
+    }
+    let out: Vec<u8> = Vec.with_capacity(OBJREF_BYTES)
+    encode_objref(mut out, pending.wire)
+    if pending_publish_one(mut state, pending) is .Err(hr) { return .Err(hr) }
+    .Ok(move out)
+}
+
+/// Redeem a one-shot display-name OBJREF.
+pub fn unmarshal_display_target(
+    mut state: CombaseBState, bytes: [u8]
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if bytes.len() != OBJREF_BYTES { return .Err(RPC_E_INVALID_OBJREF) }
+    let w = decode_objref(bytes, 0u64)
+    let .Some(apt) = CombaseBHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
+    let owner = PacketOwner { is_apartment: true, apartment: apt, tid: 0u64 }
+    let (ident_va, should_rel) = match packet_take(
+        mut state, w.ipid, false, owner, 3u8, w,
+        false, CustomHeaderWire {}, CustomHeaderWire {}, FtmDataWire {}
+    ) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let q_res = iface_query(mut state, ident_va, IID_IUNKNOWN)
+    if should_rel { com_release(mut state, ident_va) }
+    let obj_va = match q_res {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if packet_owner_ensure(owner) is .Err(hr) {
+        com_release(mut state, obj_va)
+        return .Err(hr)
+    }
+    .Ok(obj_va)
+}
+
+/// Release a display-name OBJREF without unmarshaling it.
+pub fn release_display_target(
+    mut state: CombaseBState, bytes: [u8]
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if bytes.len() != OBJREF_BYTES { return .Err(RPC_E_INVALID_OBJREF) }
+    let w = decode_objref(bytes, 0u64)
+    let .Some(apt) = CombaseBHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
+    let owner = PacketOwner { is_apartment: true, apartment: apt, tid: 0u64 }
+    match packet_take(
+        mut state, w.ipid, true, owner, 3u8, w,
+        false, CustomHeaderWire {}, CustomHeaderWire {}, FtmDataWire {}
+    ) {
+        .Ok((ident_va, should_rel)) => {
+            if should_rel { com_release(mut state, ident_va) }
+            .Ok(())
+        }
+        .Err(hr) => .Err(hr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batched embedded WDTP helpers (for `win32_oleaut32_b` / `STGMEDIUM`)
+// ---------------------------------------------------------------------------
+
+priv fn wdtp_local_context(
+    state: CombaseBState, flags_va: u64
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    let ctx = port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32
+    if ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX {
+        return .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    .Ok(ctx)
+}
+
+priv fn wdtp_validate_src(
+    state: CombaseBState, req: WdtpOutRequest
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if req.source_va != 0u64 {
+        if wire_check(state, req.source_va, 8u64, false) is .Err(e) { return .Err(e) }
+        if port_guest_mem.GuestMemSys.rd_u64(req.source_va) != req.object_va {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+/// Prepare a batch of embedded `WdtpInterfacePointer` packets (unpublished until `wdtp_publish`).
+pub fn wdtp_prepare(
+    mut state: CombaseBState, flags_va: u64, requests: [WdtpOutRequest]
+) -> WdtpPrepareResult needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if requests.is_empty() { return .Ok { token: 0u64, packets: Vec.new() } }
+    let ctx = match wdtp_local_context(state, flags_va) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let owner = packet_owner_current()
+    let ipids: Vec<Guid> = Vec.new()
+    let out_bytes: Vec<u8> = Vec.new()
+    let fail_code: u32 = 0u32
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        if wdtp_validate_src(state, req) is .Err(e) { fail_code = e; break }
+        if validate_com_method(state, req.object_va, 1u64) is .Err(hr) { fail_code = hr.cast_unsigned(); break }
+        if validate_com_method(state, req.object_va, 2u64) is .Err(hr) { fail_code = hr.cast_unsigned(); break }
+        if com_add_ref(mut state, req.object_va).is_err() { fail_code = RPC_X_BAD_STUB_DATA; break }
+        let step_err: u32 = 0u32
+        if packet_owner_ensure(owner) is .Err(hr) {
+            step_err = hr.cast_unsigned()
+        } else if wdtp_validate_src(state, req).is_err() {
+            step_err = RPC_X_BAD_STUB_DATA
+        } else {
+            let cur_ctx = match wdtp_local_context(state, flags_va) {
+                .Ok(c) => c
+                .Err(e) => { step_err = e; 0u32 }
+            }
+            if step_err == 0u32 && cur_ctx != ctx {
+                step_err = RPC_X_BAD_STUB_DATA
+            } else if step_err == 0u32 {
+                if req.size_only {
+                    if check_marshaler(mut state, req.object_va, req.iid, ctx, 0u32, false) is .Err(hr) {
+                        step_err = hr.cast_unsigned()
+                    } else {
+                        match iface_query(mut state, req.object_va, req.iid) {
+                            .Ok(q) => com_release(mut state, q)
+                            .Err(hr) => { step_err = hr.cast_unsigned() }
+                        }
+                    }
+                } else {
+                    match pending_create(mut state, req.iid, req.object_va, ctx, 0u64, 0u32, .Embedded) {
+                        .Ok((pending, _)) => {
+                            push_u32_le(mut out_bytes, OBJREF_BYTES.to_u32())
+                            push_u32_le(mut out_bytes, OBJREF_BYTES.to_u32())
+                            encode_objref(mut out_bytes, pending.wire)
+                            ipids.push(pending.wire.ipid)
+                        }
+                        .Err(hr) => { step_err = hr.cast_unsigned() }
+                    }
+                }
+            }
+        }
+        com_release(mut state, req.object_va)
+        if step_err != 0u32 { fail_code = step_err; break }
+        if packet_owner_ensure(owner) is .Err(hr) { fail_code = hr.cast_unsigned(); break }
+        if wdtp_validate_src(state, req) is .Err(e) { fail_code = e; break }
+        match wdtp_local_context(state, flags_va) {
+            .Ok(c) => if c != ctx { fail_code = RPC_X_BAD_STUB_DATA; break }
+            .Err(e) => { fail_code = e; break }
+        }
+    }
+    if fail_code == 0u32 {
+        for i in 0u64..requests.len() {
+            if wdtp_validate_src(state, requests[i]) is .Err(e) { fail_code = e; break }
+        }
+    }
+    if fail_code != 0u32 {
+        revoke_packets(mut state, move ipids)
+        return .Err(fail_code)
+    }
+    let tok = state.next_wdtp_batch_id
+    state.next_wdtp_batch_id = wrap_inc64(tok)
+    state.wdtp_batches.insert(tok, move ipids)
+    .Ok { token: tok, packets: move out_bytes }
+}
+
+/// Publish all packets in a previously prepared WDTP batch.
+pub fn wdtp_publish(
+    mut state: CombaseBState, token: u64
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if token == 0u64 { return .None }
+    let .Some(ipids) = state.wdtp_batches.remove(token) else { return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned()) }
+    let cur = packet_owner_current()
+    for i in 0u64..ipids.len() {
+        match state.packets.lookup(ipids[i]) {
+            .Some(p) => if p.owner != cur {
+                revoke_packets(mut state, move ipids)
+                return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned())
+            }
+            .None => {
+                revoke_packets(mut state, move ipids)
+                return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned())
+            }
+        }
+    }
+    for i in 0u64..ipids.len() {
+        if state.packets.remove(ipids[i]) is .Some(p) {
+            let pm = p
+            pm.ready = true
+            state.packets.insert(ipids[i], pm)
+        }
+    }
+    .None
+}
+
+/// Discard an unpublished WDTP batch and release its held interfaces.
+pub fn wdtp_discard(
+    mut state: CombaseBState, token: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if state.wdtp_batches.remove(token) is .Some(ipids) {
+        revoke_packets(mut state, move ipids)
+    }
+}
+
+/// Claim and query one embedded `WdtpInterfacePointer` payload (76 bytes).
+pub fn wdtp_receive(
+    mut state: CombaseBState, flags_va: u64, payload_va: u64, iid: Guid
+) -> WdtpReceiveResult needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let ctx = match wdtp_local_context(state, flags_va) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if wire_check(state, payload_va, WDTP_BYTES, false) is .Err(e) { return .Err(e) }
+    let c0 = port_guest_mem.GuestMemSys.rd_u32(payload_va)
+    let c1 = port_guest_mem.GuestMemSys.rd_u32(payload_va + 4u64)
+    if c0 != OBJREF_BYTES.to_u32() || c1 != OBJREF_BYTES.to_u32() {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let .Some(raw) = guest_read_vec(payload_va + 8u64, OBJREF_BYTES) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let w = decode_objref(raw.view_of(), 0u64)
+    if w.iid != iid || w.public_refs != NORMAL_EXT_REFS || w.flags != 0u32 {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let .Some(apt) = CombaseBHost.current_apartment_id() else {
+        return .Err(CO_E_NOTINITIALIZED.cast_unsigned())
+    }
+    let .Some(p) = state.packets.lookup(w.ipid) else {
+        return .Err(CO_E_OBJNOTCONNECTED.cast_unsigned())
+    }
+    if !p.ready || !marshaler_is_standard(p.marshaler) || p.wire != w {
+        return .Err(RPC_E_INVALID_OBJREF.cast_unsigned())
+    }
+    let cur_owner = PacketOwner { is_apartment: true, apartment: apt, tid: 0u64 }
+    if p.owner != cur_owner && !p.agile {
+        return .Err(RPC_E_WRONG_THREAD.cast_unsigned())
+    }
+    let claimed_p = PacketEntry {
+        owner: p.owner, agile: p.agile, ready: false, marshaler: p.marshaler,
+        canonical: p.canonical, identity_va: p.identity_va, wire: p.wire
+    }
+    state.packets.insert(w.ipid, claimed_p)
+    let claim_id = state.next_wdtp_claim_id
+    state.next_wdtp_claim_id = wrap_inc64(claim_id)
+    state.wdtp_claims.insert(claim_id, IncomingClaim {
+        ipid: w.ipid, identity_va: p.identity_va, consumer: apt
+    })
+    let obj_va = match iface_query(mut state, p.identity_va, iid) {
+        .Ok(q) => q
+        .Err(hr) => {
+            let one: [u64; 1] = [claim_id]
+            wdtp_rollback_claims(mut state, one)
+            return .Err(hr.cast_unsigned())
+        }
+    }
+    match wdtp_local_context(state, flags_va) {
+        .Ok(c) => if c != ctx {
+            com_release(mut state, obj_va)
+            let one: [u64; 1] = [claim_id]
+            wdtp_rollback_claims(mut state, one)
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        .Err(e) => {
+            com_release(mut state, obj_va)
+            let one: [u64; 1] = [claim_id]
+            wdtp_rollback_claims(mut state, one)
+            return .Err(e)
+        }
+    }
+    .Ok { claim_id, object_va: obj_va }
+}
+
+/// Verify all previously claimed incoming WDTP packets remain valid in the same apartment.
+pub fn wdtp_validate_claims(state: CombaseBState, claims: [u64]) -> Option<u32> needs { CombaseBHost } {
+    if claims.is_empty() { return .None }
+    let cur = CombaseBHost.current_apartment_id()
+    for i in 0u64..claims.len() {
+        let .Some(c) = state.wdtp_claims.lookup(claims[i]) else {
+            return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned())
+        }
+        if cur != .Some(c.consumer) { return .Some(RPC_E_WRONG_THREAD.cast_unsigned()) }
+        match state.packets.lookup(c.ipid) {
+            .Some(p) => if p.ready || p.identity_va != c.identity_va {
+                return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned())
+            }
+            .None => return .Some(CO_E_OBJNOTCONNECTED.cast_unsigned())
+        }
+    }
+    .None
+}
+
+/// Commit claimed incoming WDTP packets (removes from packet table and releases table refs).
+pub fn wdtp_commit_claims(
+    mut state: CombaseBState, claims: [u64]
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let to_release: Vec<u64> = Vec.new()
+    for i in 0u64..claims.len() {
+        if state.wdtp_claims.remove(claims[i]) is .Some(c) {
+            if state.packets.lookup(c.ipid) is .Some(p) {
+                if p.identity_va == c.identity_va {
+                    let _ = packet_remove(mut state, c.ipid)
+                    to_release.push(p.identity_va)
+                }
+            }
+        }
+    }
+    for i in 0u64..to_release.len() { com_release(mut state, to_release[i]) }
+}
+
+/// Roll back claimed incoming WDTP packets (restores `ready = true` if still present).
+pub fn wdtp_rollback_claims(mut state: CombaseBState, claims: [u64]) {
+    for i in 0u64..claims.len() {
+        if state.wdtp_claims.remove(claims[i]) is .Some(c) {
+            if state.packets.lookup(c.ipid) is .Some(p) {
+                if p.identity_va == c.identity_va {
+                    let restored = PacketEntry {
+                        owner: p.owner, agile: p.agile, ready: true, marshaler: p.marshaler,
+                        canonical: p.canonical, identity_va: p.identity_va, wire: p.wire
+                    }
+                    state.packets.insert(c.ipid, restored)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WdtpInterfacePointer_User{Size,Marshal,Unmarshal,Free}{,64}
+// ---------------------------------------------------------------------------
+
+priv fn wdtp_window(
+    state: CombaseBState, flags_va: u64, buf_va: u64, write: bool, align: u64, size: u64
+) -> Result<u64, u32> needs { CombaseBHost } {
+    let avail = match wire_buffer_limit(state, flags_va, buf_va, write) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let pad = align_offset64(buf_va, align)
+    let .Some(need) = checked_add64(pad, size) else { return .Err(RPC_X_INVALID_BOUND) }
+    if need > avail { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(at) = checked_add64(buf_va, pad) else { return .Err(RPC_X_INVALID_BOUND) }
+    if wire_check(state, at, size, write) is .Err(e) { return .Err(e) }
+    .Ok(at)
+}
+
+pub fn wdtp_user_size(
+    mut state: CombaseBState, is64: bool, _flags_va: u64, real_flags: u32,
+    start: u32, obj_va: u64, iid_va: u64
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let sc = alloc_scratch(mut state, 4u64)
+    if sc == 0u64 { return .Ok(start) }
+    let hr = co_get_marshal_size_max(mut state, sc, iid_va, obj_va, real_flags & 0xFFFFu32, 0u64, 0u32)
+    let bytes = port_guest_mem.GuestMemSys.rd_u32(sc)
+    free_scratch(mut state, sc)
+    if hr != S_OK { return .Ok(start) }
+    let align: u32 = if is64 { 8u32 } else { 4u32 }
+    let hdr_len: u32 = if is64 { 12u32 } else { 8u32 }
+    let .Some(aligned) = checked_next_mult32(start, align) else { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(add_len) = checked_add32(hdr_len, bytes) else { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(total) = checked_add32(aligned, add_len) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(total)
+}
+
+pub fn wdtp_user_marshal(
+    mut state: CombaseBState, is64: bool, flags_va: u64, real_flags: u32,
+    buf_va: u64, obj_va: u64, iid_va: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if obj_va == 0u64 { return .Ok(buf_va) }
+    let .Ok(iid) = iface_iid_at(state, iid_va) else { return .Ok(buf_va) }
+    let .Ok((rec, pending)) = record_prepare(
+        mut state, iid, obj_va, real_flags & 0xFFFFu32, 0u64, 0u32, .Automatic
+    ) else {
+        return .Ok(buf_va)
+    }
+    let bytes = record_encode(rec)
+    let len = bytes.len()
+    let align: u64 = if is64 { 8u64 } else { 4u64 }
+    let hdr_len: u64 = if is64 { 12u64 } else { 8u64 }
+    let at = match wdtp_window(state, flags_va, buf_va, true, align, hdr_len + len) {
+        .Ok(p) => p
+        .Err(e) => {
+            packet_abort(mut state, pending.wire.ipid)
+            return .Err(e)
+        }
+    }
+    if pending_publish_one(mut state, pending) is .Err(hr) {
+        return .Err(hr.cast_unsigned())
+    }
+    if is64 {
+        port_guest_mem.GuestMemSys.wr_u64(at, len)
+        port_guest_mem.GuestMemSys.wr_u32(at + 8u64, len.to_u32())
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(at, len.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(at + 4u64, len.to_u32())
+    }
+    let _ = guest_write_slice(at + hdr_len, bytes.view_of())
+    .Ok(at + hdr_len + len)
+}
+
+pub fn wdtp_user_unmarshal(
+    mut state: CombaseBState, is64: bool, flags_va: u64, buf_va: u64, out_va: u64, iid_va: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let align: u64 = if is64 { 8u64 } else { 4u64 }
+    let hdr_len: u64 = if is64 { 12u64 } else { 8u64 }
+    let at = match wdtp_window(state, flags_va, buf_va, false, align, hdr_len) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let len: u64 = 0u64
+    let hdr_ok = false
+    if is64 {
+        let max_cnt = port_guest_mem.GuestMemSys.rd_u64(at)
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(at + 8u64).to_u64()
+        len = cnt
+        hdr_ok = max_cnt == cnt
+    } else {
+        let c0 = port_guest_mem.GuestMemSys.rd_u32(at)
+        let c1 = port_guest_mem.GuestMemSys.rd_u32(at + 4u64)
+        len = c0.to_u64()
+        hdr_ok = c0 == c1
+    }
+    let valid_len = len == OBJREF_BYTES || len == FTM_BYTES
+        || len == MONIKER_BYTES || len == MAX_RECORD_BYTES
+    if !hdr_ok || !valid_len { return .Err(RPC_X_BAD_STUB_DATA) }
+    if wdtp_window(state, flags_va, buf_va, false, align, hdr_len + len) is .Err(e) {
+        return .Err(e)
+    }
+    if iface_validate(state, out_va, 8u64, true) is .Err(hr) { return .Err(hr.cast_unsigned()) }
+    let prev = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    if prev != 0u64 {
+        if validate_com_method(state, prev, 2u64) is .Err(hr) { return .Err(hr.cast_unsigned()) }
+    }
+    let iid = match iface_iid_at(state, iid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr.cast_unsigned())
+    }
+    let .Some(payload) = guest_read_vec(at + hdr_len, len) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let rec = match record_decode(payload.view_of()) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr.cast_unsigned())
+    }
+    let obj_va = match record_unmarshal(mut state, rec, iid) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr.cast_unsigned())
+    }
+    if iface_validate(state, out_va, 8u64, true) is .Err(hr) {
+        com_release(mut state, obj_va)
+        return .Err(hr.cast_unsigned())
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(out_va) != prev {
+        com_release(mut state, obj_va)
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, obj_va)
+    if prev != 0u64 { com_release(mut state, prev) }
+    .Ok(at + hdr_len + len)
+}
+
+/// `void WdtpInterfacePointer_UserFree(IUnknown *object)` (and `..._UserFree64` alias).
+pub fn wdtp_user_free(
+    mut state: CombaseBState, obj_va: u64
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if obj_va == 0u64 { return .Ok(()) }
+    if validate_com_method(state, obj_va, 2u64) is .Err(hr) { return .Err(hr.cast_unsigned()) }
+    com_release(mut state, obj_va)
+    .Ok(())
+}

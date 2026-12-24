@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/bitmap.rs. Adapted from Wine
+// 12.0-rc2 dlls/combase/usrmarshal.c, dlls/ole32/tests/usrmarshal.c, and
+// include/wtypes.idl.
+// Copyright 2005 Robert Shearman and 2009 Huw Davies.
+
+/// GDI user marshaling (`HBITMAP_User{Size,Marshal,Unmarshal,Free}` and
+/// `HPALETTE_User{Size,Marshal,Unmarshal,Free}`) plus internal codec helpers
+/// for `STGMEDIUM` callers.
+namespace win32_combase_b
+
+priv const WDT_INPROC_CALL: u32 = 0x4874_6457u32
+priv const WDT_INPROC64_CALL: u32 = 0x5074_6457u32
+priv const WDT_REMOTE_CALL: u32 = 0x5274_6457u32
+priv const OBJ_PAL: u32 = 5u32
+priv const OBJ_BITMAP: u32 = 7u32
+priv const MSHCTX_INPROC_16: u16 = 3u16
+
+@derive(Copy, Eq, Show)
+priv enum GdiPayload {
+    Handle { pub bytes: u64, pub value: u64 }
+    Pixels { pub header: BitmapHeader, pub count: u64 }
+    Colors(u32)
+}
+
+priv fn gdi_payload_bytes(p: GdiPayload) -> u64 {
+    match p {
+        .Handle { bytes, value: _ } => bytes
+        .Pixels { header: _, count } => 32u64 + count
+        .Colors(count) => 16u64 + count.to_u64() * 4u64
+    }
+}
+
+priv fn bitmap_header_byte_len(h: BitmapHeader) -> Result<u64, u32> {
+    let valid_depth = h.depth == 1u16 || h.depth == 4u16 || h.depth == 8u16
+        || h.depth == 16u16 || h.depth == 24u16 || h.depth == 32u16
+    if h.kind != 0i32 || h.width <= 0i32 || h.height <= 0i32
+        || h.planes != 1u16 || !valid_depth || h.stride < 0i32
+    {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let w = h.width.to_u64()
+    let d = h.depth.to_u64()
+    let .Some(bits) = checked_mul64(w, d) else { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(row) = checked_mul64(div_ceil64(bits, 16u64), 2u64) else {
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    let stride = h.stride.to_u64()
+    let row4 = next_mult64(row, 4u64)
+    if stride != row && stride != row4 {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let .Some(total) = checked_mul64(row, h.height.to_u64()) else {
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    if total > WIRE_LIMIT - 32u64 { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(total)
+}
+
+priv fn gdi_bounded(
+    state: CombaseBState, buf_va: u64, len: u64, limit: u64, write: bool
+) -> Result<(), u32> needs { CombaseBHost } {
+    if len > limit { return .Err(RPC_X_INVALID_BOUND) }
+    wire_check(state, buf_va, len, write)
+}
+
+priv fn gdi_valid_handle(is_palette: bool, handle: u64) -> Result<(), u32> needs { CombaseBHost } {
+    if handle == 0u64 { return .Ok(()) }
+    let want = if is_palette { OBJ_PAL } else { OBJ_BITMAP }
+    if CombaseBHost.gdi_get_object_type(handle) != want {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    .Ok(())
+}
+
+priv fn gdi_read_bitmap_hdr(va: u64) -> BitmapHeader needs { port_guest_mem.GuestMemSys } {
+    BitmapHeader {
+        kind: port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+        width: port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+        height: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
+        stride: port_guest_mem.GuestMemSys.rd_u32(va + 12u64).cast_signed()
+        planes: port_guest_mem.GuestMemSys.rd_u16(va + 16u64)
+        depth: port_guest_mem.GuestMemSys.rd_u16(va + 18u64)
+    }
+}
+
+priv fn gdi_write_bitmap_hdr(va: u64, h: BitmapHeader) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, h.kind.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, h.width.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, h.height.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, h.stride.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u16(va + 16u64, h.planes)
+    port_guest_mem.GuestMemSys.wr_u16(va + 18u64, h.depth)
+}
+
+priv fn gdi_payload(
+    is_palette: bool, flags: u32, handle: u64
+) -> Result<GdiPayload, u32> needs { CombaseBHost } {
+    if gdi_valid_handle(is_palette, handle) is .Err(e) { return .Err(e) }
+    if handle > std.u32.MAX.to_u64() { return .Err(RPC_X_INVALID_BOUND) }
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    if ctx16 == MSHCTX_INPROC_16 || handle == 0u64 {
+        return .Ok(.Handle { bytes: 8u64, value: handle })
+    }
+    if !is_palette {
+        let .Some(hdr) = CombaseBHost.gdi_get_bitmap_header(handle) else {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        let count = match bitmap_header_byte_len(hdr) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if CombaseBHost.gdi_get_bitmap_bits(handle, 0i32, 0u64) != count.to_i32() {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        .Ok(.Pixels { header: hdr, count })
+    } else {
+        let count = CombaseBHost.gdi_get_palette_entries(handle, 0u32, 0u32, 0u64)
+        if count == 0u32 || count > std.u16.MAX.to_u32() {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        .Ok(.Colors(count))
+    }
+}
+
+priv fn gdi_marshal_inner(
+    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64, handle: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let payload = match gdi_payload(is_palette, flags, handle) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let bytes = gdi_payload_bytes(payload)
+    if gdi_bounded(state, buf_va, bytes, limit, true) is .Err(e) { return .Err(e) }
+    match payload {
+        .Handle { bytes: _, value: _ } => {}
+        .Pixels { header, count } => {
+            if CombaseBHost.gdi_get_bitmap_bits(handle, count.to_i32(), buf_va + 32u64) != count.to_i32() {
+                return .Err(RPC_X_BAD_STUB_DATA)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(buf_va + 8u64, count.to_u32())
+            gdi_write_bitmap_hdr(buf_va + 12u64, header)
+        }
+        .Colors(count) => {
+            if CombaseBHost.gdi_get_palette_entries(handle, 0u32, count, buf_va + 16u64) != count {
+                return .Err(RPC_X_BAD_STUB_DATA)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(buf_va + 8u64, count)
+            port_guest_mem.GuestMemSys.wr_u16(buf_va + 12u64, 0x0300u16)
+            port_guest_mem.GuestMemSys.wr_u16(buf_va + 14u64, count.to_u16())
+        }
+    }
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    let disc = if ctx16 == MSHCTX_INPROC_16 { WDT_INPROC_CALL } else { WDT_REMOTE_CALL }
+    port_guest_mem.GuestMemSys.wr_u32(buf_va, disc)
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 4u64, (handle & 0xFFFF_FFFFu64).to_u32())
+    .Ok(bytes)
+}
+
+priv fn gdi_decode_inner(
+    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64
+) -> Result<GdiPayload, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if gdi_bounded(state, buf_va, 8u64, limit, false) is .Err(e) { return .Err(e) }
+    let disc = port_guest_mem.GuestMemSys.rd_u32(buf_va)
+    let id = port_guest_mem.GuestMemSys.rd_u32(buf_va + 4u64)
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    if ctx16 == MSHCTX_INPROC_16 {
+        let bytes: u64 = 0u64
+        let handle: u64 = 0u64
+        if disc == WDT_INPROC_CALL {
+            bytes = 8u64
+            handle = id.to_u64()
+        } else if disc == WDT_INPROC64_CALL {
+            if gdi_bounded(state, buf_va, 12u64, limit, false) is .Err(e) { return .Err(e) }
+            bytes = 12u64
+            handle = port_guest_mem.GuestMemSys.rd_u64(buf_va + 4u64)
+        } else {
+            return .Err(RPC_S_INVALID_DISC)
+        }
+        if gdi_valid_handle(is_palette, handle) is .Err(e) { return .Err(e) }
+        return .Ok(.Handle { bytes, value: handle })
+    }
+    if disc != WDT_REMOTE_CALL { return .Err(RPC_S_INVALID_DISC) }
+    if id == 0u32 { return .Ok(.Handle { bytes: 8u64, value: 0u64 }) }
+    if !is_palette {
+        if gdi_bounded(state, buf_va, 32u64, limit, false) is .Err(e) { return .Err(e) }
+        let len = port_guest_mem.GuestMemSys.rd_u32(buf_va + 8u64).to_u64()
+        let hdr = gdi_read_bitmap_hdr(buf_va + 12u64)
+        let expect = match bitmap_header_byte_len(hdr) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if expect != len { return .Err(RPC_X_BAD_STUB_DATA) }
+        if gdi_bounded(state, buf_va, 32u64 + len, limit, false) is .Err(e) { return .Err(e) }
+        .Ok(.Pixels { header: hdr, count: len })
+    } else {
+        if gdi_bounded(state, buf_va, 16u64, limit, false) is .Err(e) { return .Err(e) }
+        let count = port_guest_mem.GuestMemSys.rd_u32(buf_va + 8u64)
+        let version = port_guest_mem.GuestMemSys.rd_u16(buf_va + 12u64)
+        let entries = port_guest_mem.GuestMemSys.rd_u16(buf_va + 14u64)
+        if version != 0x0300u16 || entries == 0u16 || entries.to_u32() != count {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        let bytes = 16u64 + count.to_u64() * 4u64
+        if gdi_bounded(state, buf_va, bytes, limit, false) is .Err(e) { return .Err(e) }
+        .Ok(.Colors(count))
+    }
+}
+
+priv fn gdi_unmarshal_inner(
+    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let payload = match gdi_decode_inner(state, is_palette, flags, buf_va, limit) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let handle: u64 = match payload {
+        .Handle { bytes, value } => return .Ok((bytes, value))
+        .Pixels { header, count: _ } => {
+            CombaseBHost.gdi_create_bitmap(
+                header.width, header.height, 1u32, header.depth.to_u32(), buf_va + 32u64
+            )
+        }
+        .Colors(count) => CombaseBHost.gdi_create_palette(buf_va + 12u64, count)
+    }
+    if handle == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    .Ok((gdi_payload_bytes(payload), handle))
+}
+
+priv fn gdi_free_inner(
+    is_palette: bool, flags: u32, handle: u64
+) -> Result<(), u32> needs { CombaseBHost } {
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    if ctx16 != MSHCTX_INPROC_16 && handle != 0u64 {
+        if gdi_valid_handle(is_palette, handle) is .Err(e) { return .Err(e) }
+        if CombaseBHost.gdi_delete_object(handle) == 0i32 {
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+    }
+    .Ok(())
+}
+
+priv fn gdi_window(
+    state: CombaseBState, flags_va: u64, buf_va: u64, write: bool
+) -> Result<(u64, u64), u32> needs { CombaseBHost } {
+    let limit = match wire_buffer_limit(state, flags_va, buf_va, write) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let pad = align_offset64(buf_va, 4u64)
+    let .Some(rem) = checked_sub64(limit, pad) else { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(aligned) = checked_add64(buf_va, pad) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok((aligned, rem))
+}
+
+pub fn gdi_user_size(
+    state: CombaseBState, is_palette: bool, flags_va: u64, start: u32, slot_va: u64
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    if wire_check(state, slot_va, 8u64, false) is .Err(e) { return .Err(e) }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    let payload = match gdi_payload(is_palette, flags, handle) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let len = gdi_payload_bytes(payload)
+    let .Some(aligned) = checked_next_mult32(start, 4u32) else { return .Err(RPC_X_INVALID_BOUND) }
+    let .Some(total) = checked_add32(aligned, len.to_u32()) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(total)
+}
+
+pub fn gdi_user_marshal(
+    state: CombaseBState, is_palette: bool, flags_va: u64, buf_va: u64, slot_va: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    if wire_check(state, slot_va, 8u64, false) is .Err(e) { return .Err(e) }
+    let (p, limit) = match gdi_window(state, flags_va, buf_va, true) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    let bytes = match gdi_marshal_inner(state, is_palette, flags, p, limit, handle) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let .Some(end) = checked_add64(p, bytes) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(end)
+}
+
+pub fn gdi_user_unmarshal(
+    state: CombaseBState, is_palette: bool, flags_va: u64, buf_va: u64, slot_va: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    if wire_check(state, slot_va, 8u64, true) is .Err(e) { return .Err(e) }
+    let (p, limit) = match gdi_window(state, flags_va, buf_va, false) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let (bytes, handle) = match gdi_unmarshal_inner(state, is_palette, flags, p, limit) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(slot_va, handle)
+    let .Some(end) = checked_add64(p, bytes) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(end)
+}
+
+pub fn gdi_user_free(
+    state: CombaseBState, is_palette: bool, flags_va: u64, slot_va: u64
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if slot_va == 0u64 { return .Ok(()) }
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    if wire_check(state, slot_va, 8u64, false) is .Err(e) { return .Err(e) }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    gdi_free_inner(is_palette, flags, handle)
+}
+
+/// Public codec hook for `STGMEDIUM` `HBITMAP` sizing (already 4-byte aligned).
+pub fn bitmap_size(flags: u32, value: u64) -> Result<u64, u32> needs { CombaseBHost } {
+    match gdi_payload(false, flags, value) {
+        .Ok(p) => .Ok(gdi_payload_bytes(p))
+        .Err(e) => .Err(e)
+    }
+}
+pub fn bitmap_marshal(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64, value: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    gdi_marshal_inner(state, false, flags, buf_va, limit, value)
+}
+pub fn bitmap_unmarshal(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    gdi_unmarshal_inner(state, false, flags, buf_va, limit)
+}
+pub fn bitmap_free(flags: u32, value: u64) -> Result<(), u32> needs { CombaseBHost } {
+    gdi_free_inner(false, flags, value)
+}
+pub fn bitmap_wire_size(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    match gdi_decode_inner(state, false, flags, buf_va, limit) {
+        .Ok(p) => .Ok(gdi_payload_bytes(p))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Public codec hook for `STGMEDIUM` `HPALETTE` sizing (already 4-byte aligned).
+pub fn palette_size(flags: u32, value: u64) -> Result<u64, u32> needs { CombaseBHost } {
+    match gdi_payload(true, flags, value) {
+        .Ok(p) => .Ok(gdi_payload_bytes(p))
+        .Err(e) => .Err(e)
+    }
+}
+pub fn palette_marshal(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64, value: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    gdi_marshal_inner(state, true, flags, buf_va, limit, value)
+}
+pub fn palette_unmarshal(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    gdi_unmarshal_inner(state, true, flags, buf_va, limit)
+}
+pub fn palette_free(flags: u32, value: u64) -> Result<(), u32> needs { CombaseBHost } {
+    gdi_free_inner(true, flags, value)
+}
+pub fn palette_wire_size(
+    state: CombaseBState, flags: u32, buf_va: u64, limit: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    match gdi_decode_inner(state, true, flags, buf_va, limit) {
+        .Ok(p) => .Ok(gdi_payload_bytes(p))
+        .Err(e) => .Err(e)
+    }
+}

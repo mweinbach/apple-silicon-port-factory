@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/cancel.rs (following
+// combaseapi.h, objidlbase.idl, and Wine 12.0-rc2 dlls/combase).
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// Synchronous COM call cancellation (`CoSetCancelObject`, `CoGetCancelObject`,
+/// `CoCancelCall`, `CoTestCancel`) and thread teardown helper
+/// (`cancel_clear_thread`).
+namespace win32_combase_b
+
+priv fn cancel_pop(mut state: CombaseBState, tid: u64) -> Option<PendingCancel> {
+    let n = state.cancel_calls.len()
+    let found: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if state.cancel_calls[i].tid == tid {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let removed = state.cancel_calls[idx]
+    let next: Vec<PendingCancel> = Vec.with_capacity(n - 1u64)
+    for j in 0u64..n {
+        if j != idx { next.push(state.cancel_calls[j]) }
+    }
+    state.cancel_calls = move next
+    .Some(removed)
+}
+
+priv fn cancel_epoch_get(state: CombaseBState, tid: u64) -> u64 {
+    state.cancel_epoch.lookup(tid) ?? 0u64
+}
+
+/// Clear all pending cancel objects and call-cancellation state on the current thread.
+pub fn cancel_clear_thread(
+    mut state: CombaseBState
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    let was_blocked = state.cancel_blocked.contains(tid)
+    let _ = state.cancel_blocked.insert(tid)
+    state.cancel_epoch.insert(tid, wrap_inc64(cancel_epoch_get(state, tid)))
+    while cancel_pop(mut state, tid) is .Some(entry) {
+        com_release(mut state, entry.target_va)
+    }
+    CombaseBHost.set_call_cancel_depth(0u32)
+    CombaseBHost.set_call_context(0u64)
+    ole_tls_refresh(state)
+    if !was_blocked {
+        let _ = state.cancel_blocked.remove(tid)
+    }
+}
+
+/// `HRESULT WINAPI CoSetCancelObject(IUnknown *pUnk)`.
+pub fn co_set_cancel_object(
+    mut state: CombaseBState, object_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if CombaseBHost.thread_state_closing() {
+        return CO_E_NOTINITIALIZED
+    }
+    let tid = current_tid()
+    if !state.cancel_blocked.insert(tid) {
+        return E_ACCESSDENIED
+    }
+    let result: i32 = if object_va == 0u64 {
+        match cancel_pop(mut state, tid) {
+            .Some(entry) => {
+                com_release(mut state, entry.target_va)
+                S_OK
+            }
+            .None => E_FAIL
+        }
+    } else {
+        let epoch = cancel_epoch_get(state, tid)
+        let enabled = CombaseBHost.current_call_cancel_depth() != 0u32
+        match com_observer(mut state, object_va, IID_ICANCEL_METHOD_CALLS, 4u64) {
+            .Err(hr) => hr
+            .Ok(target_va) => {
+                if cancel_epoch_get(state, tid) != epoch {
+                    com_release(mut state, target_va)
+                    CO_E_NOTINITIALIZED
+                } else {
+                    state.cancel_calls.push(PendingCancel { tid, enabled, target_va })
+                    S_OK
+                }
+            }
+        }
+    }
+    let _ = state.cancel_blocked.remove(tid)
+    result
+}
+
+priv fn cancel_query(
+    mut state: CombaseBState, raw_tid: u32, iid: Guid
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = if raw_tid == 0u32 { current_tid() } else { raw_tid.to_u64() }
+    let target_va: u64 = 0u64
+    let enabled = false
+    let found = false
+    let i = state.cancel_calls.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = state.cancel_calls[i]
+        if e.tid == tid {
+            target_va = e.target_va
+            enabled = e.enabled
+            found = true
+            break
+        }
+    }
+    if !found { return .Err(E_NOINTERFACE) }
+    if !enabled { return .Err(CO_E_CANCEL_DISABLED) }
+    let last: u64 = if iid == IID_ICANCEL_METHOD_CALLS { 4u64 } else { 2u64 }
+    com_observer(mut state, target_va, iid, last)
+}
+
+/// `HRESULT WINAPI CoGetCancelObject(DWORD dwThreadId, REFIID iid, void **ppv)`.
+pub fn co_get_cancel_object(
+    mut state: CombaseBState, tid: u32, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if iid_va == 0u64 || !is_accessible(iid_va, 16u64, false) {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    match cancel_query(mut state, tid, iid) {
+        .Ok(result_va) => {
+            if !is_accessible(out_va, 8u64, true) {
+                com_release(mut state, result_va)
+                return E_POINTER
+            }
+            port_guest_mem.GuestMemSys.wr_u64(out_va, result_va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `HRESULT WINAPI CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)`.
+pub fn co_cancel_call(
+    mut state: CombaseBState, tid: u32, timeout_seconds: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let target_va = match cancel_query(mut state, tid, IID_ICANCEL_METHOD_CALLS) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let args: [u64; 1] = [timeout_seconds.to_u64()]
+    let hr = match com_call_hr(mut state, target_va, 3u64, args) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    com_release(mut state, target_va)
+    hr
+}
+
+/// `HRESULT WINAPI CoTestCancel(void)`.
+pub fn co_test_cancel(
+    mut state: CombaseBState
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let ctx_va = CombaseBHost.current_call_context()
+    if ctx_va == 0u64 { return RPC_E_CALL_COMPLETE }
+    let obj_va = match com_qi_raw(mut state, ctx_va, IID_ICANCEL_METHOD_CALLS) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if obj_va == 0u64 { return E_NOINTERFACE }
+    if validate_com_method(state, obj_va, 2u64) is .Err(hr) { return hr }
+    let empty: [u64; 0] = []
+    let hr = match com_call_hr(mut state, obj_va, 4u64, empty) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    com_release(mut state, obj_va)
+    hr
+}

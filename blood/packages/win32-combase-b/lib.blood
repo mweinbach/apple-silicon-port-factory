@@ -1,0 +1,1156 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/{bitmap,cancel,cleanup58,
+// com52,ctx171,interface,light187,malloc,ole_tls,registration}.rs and
+// crates/win32-rt/src/misc/combase.rs (Wine 11.23 / 12.0-rc2 dlls/combase).
+// Copyright 1997 Marcus Meissner, 1999 Noomen Hamza, 2002 Juergen Schmied,
+// 2004 Mike Hearn, 2004-2008 Robert Shearman for CodeWeavers, 2005 Juan Lang,
+// 2009 Huw Davies, and the Wine project authors.
+
+/// Core state (`CombaseBState`), dispatch band constants (`0x17`), COM/RPC
+/// constants and IIDs, `CombaseBHost` fail-closed host contract, Win64 ABI
+/// argument framing, and public lifecycle helpers (`new`, `destroy`).
+namespace win32_combase_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const COMBASE_DLL: str = "combase.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_1700_0000, 0xFFFF_4000_1800_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_1800_0000u64
+/// Number of primary `combase.dll` `FnPtr` exports registered by this package.
+pub const EXPORT_COUNT: u64 = 46u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (inside slot `0x17` band).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable dispatch token slots.
+pub const COM_VTABLE_COUNT: u64 = 130u64
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Number of `DataPtr` exports (`combase.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token slot offsets (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_STD_MARSHAL_BASE: u64 = 0u64     // 9 slots: IMarshal
+priv const VT_AGG_INNER_BASE: u64 = 9u64       // 3 slots: IUnknown (non-delegating)
+priv const VT_AGG_MARSHAL_BASE: u64 = 12u64    // 9 slots: IMarshal (delegating)
+priv const VT_BUF_MARSHAL_BASE: u64 = 21u64    // 9 slots: IMarshal (buffer marshaler)
+priv const VT_REG_PRIMARY_BASE: u64 = 30u64    // 11 slots: IActivatableClassRegistration
+priv const VT_REG_DLL_BASE: u64 = 41u64        // 8 slots: IDllServerActivatableClassRegistration
+priv const VT_ID_OBJ_BASE: u64 = 49u64         // 6 slots: CIDObject
+priv const VT_CTX_OBJ_BASE: u64 = 55u64        // 16 slots: CObjectContext (IObjContext)
+priv const VT_CTX_CB_BASE: u64 = 71u64         // 4 slots: IContextCallback
+priv const VT_CTX_THD_BASE: u64 = 75u64        // 7 slots: IComThreadingInfo
+priv const VT_CTX_ID_BASE: u64 = 82u64         // 4 slots: IGetContextId
+priv const VT_ENUM_PROPS_BASE: u64 = 86u64     // 8 slots: IEnumContextProps
+priv const VT_POLICY_CALL_BASE: u64 = 94u64    // 6 slots: ICall (CRpcCall)
+priv const VT_POLICY_RPC_BASE: u64 = 100u64    // 4 slots: IRpcCall
+priv const VT_POLICY_INFO_BASE: u64 = 104u64   // 4 slots: ICallInfo
+priv const VT_POLICY_SET_BASE: u64 = 108u64    // 4 slots: IPolicySet
+priv const VT_CTX_CHNL_BASE: u64 = 112u64      // 9 slots: IRpcChannelBuffer2
+priv const VT_STD_WRAPPER_BASE: u64 = 121u64   // 9 slots: CStdWrapper (IMarshal2)
+
+// ---------------------------------------------------------------------------
+// HRESULT, Win32, RPC, and marshal constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+pub const CO_E_NOT_SUPPORTED: i32 = -0x7FFF_BFDFi32     // 0x8000_4021
+pub const REGDB_E_IIDNOTREG: i32 = -0x7FFB_FEABi32      // 0x8004_0155
+pub const CO_E_OBJNOTREG: i32 = -0x7FFB_FE05i32         // 0x8004_01FB
+pub const CO_E_OBJISREG: i32 = -0x7FFB_FE04i32          // 0x8004_01FC
+pub const CO_E_OBJNOTCONNECTED: i32 = -0x7FFB_FE03i32   // 0x8004_01FD
+pub const CONTEXT_E_NOCONTEXT: i32 = -0x7FFB_1FFCi32    // 0x8004_E004
+pub const RPC_E_DISCONNECTED: i32 = -0x7FFE_FEF8i32     // 0x8001_0108
+pub const RPC_E_WRONG_THREAD: i32 = -0x7FFE_FEF2i32     // 0x8001_010E
+pub const RPC_E_CALL_COMPLETE: i32 = -0x7FFE_FEE9i32    // 0x8001_0117
+pub const RPC_E_INVALID_OBJREF: i32 = -0x7FFE_FEE3i32   // 0x8001_011D
+pub const CO_E_CANCEL_DISABLED: i32 = -0x7FFE_FEC0i32   // 0x8001_0140
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2i32        // 0x8003_001E
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90i32       // 0x8003_0070
+
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_INVALID_SID: u32 = 1337u32
+
+pub const RPC_S_OUT_OF_MEMORY: u32 = 14u32
+pub const RPC_S_INVALID_DISC: u32 = 1733u32
+pub const RPC_X_INVALID_BOUND: u32 = 1734u32
+pub const RPC_S_CANNOT_SUPPORT: u32 = 1764u32
+pub const RPC_X_BAD_STUB_DATA: u32 = 1783u32
+pub const RPC_X_WRONG_STUB_VERSION: u32 = 1829u32
+
+pub const WIRE_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+pub const OBJREF_BYTES: u64 = 68u64
+pub const WDTP_BYTES: u64 = 8u64 + OBJREF_BYTES
+pub const CUSTOM_HEADER_BYTES: u64 = 48u64
+pub const MONIKER_BYTES: u64 = CUSTOM_HEADER_BYTES + OBJREF_BYTES
+pub const WIN64_OBJREF_SIZE: u64 = 88u64
+pub const FTM_DATA_BYTES: u64 = 28u64
+pub const FTM_BYTES: u64 = CUSTOM_HEADER_BYTES + FTM_DATA_BYTES
+pub const FTM_MAX: u64 = WIN64_OBJREF_SIZE + FTM_DATA_BYTES
+pub const MAX_RECORD_BYTES: u64 = CUSTOM_HEADER_BYTES + FTM_BYTES
+
+pub const MSHCTX_INPROC: u32 = 3u32
+pub const MSHCTX_CROSSCTX: u32 = 4u32
+pub const MSHLFLAGS_TABLESTRONG: u32 = 1u32
+pub const MSHLFLAGS_TABLEWEAK: u32 = 2u32
+pub const MSHLFLAGS_NOPING: u32 = 4u32
+
+pub const APTTYPE_CURRENT: i32 = -1i32
+pub const APTTYPE_STA: i32 = 0i32
+pub const APTTYPE_MTA: i32 = 1i32
+pub const APTTYPE_MAINSTA: i32 = 3i32
+
+pub const RO_ERROR_REPORTING_SUPPRESSSETERRORINFO: u32 = 0x8u32
+pub const HEAP_ZERO_MEMORY: u32 = 0x8u32
+
+/// Byte offset of `ReservedForOle` in the Win64 `TEB`.
+pub const TEB_RESERVED_FOR_OLE: u64 = 0x1758u64
+/// Byte size of the Win64 `TlsData` mirror allocated by `InternalTlsAllocData`.
+pub const OLE_TLS_DATA_SIZE: u64 = 0x150u64
+/// Byte offset of `error_info` inside `TlsData`.
+pub const OLE_TLS_ERROR_OFFSET: u64 = 0x08u64
+/// Byte offset of `call_ctrl` inside `TlsData`.
+pub const OLE_TLS_CALL_CTRL_OFFSET: u64 = 0xB0u64
+
+// ---------------------------------------------------------------------------
+// GUID / IID / CLSID
+// ---------------------------------------------------------------------------
+
+/// Standard Win32/COM 128-bit `GUID` (`Data1`/`Data2`/`Data3` LE, `Data4` raw).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+priv const C0_46: [u8; 8] = [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+
+pub const GUID_ZERO: Guid = Guid {}
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0x0000_0000u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IMARSHAL: Guid = Guid { d1: 0x0000_0003u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const CLSID_STD_MARSHAL: Guid = Guid { d1: 0x0000_0017u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ISTD_IDENTITY: Guid = Guid { d1: 0x0000_001Bu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IMALLOC_SPY: Guid = Guid { d1: 0x0000_001Du32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICANCEL_METHOD_CALLS: Guid = Guid { d1: 0x0000_0029u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICONTEXT: Guid = Guid { d1: 0x0000_01C0u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IENUM_CONTEXT_PROPS: Guid = Guid { d1: 0x0000_01C1u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IPOLICY: Guid = Guid { d1: 0x0000_01C2u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IPOLICY_SET: Guid = Guid { d1: 0x0000_01C3u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IPOLICY_MAKER: Guid = Guid { d1: 0x0000_01C4u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IRPC_CALL: Guid = Guid { d1: 0x0000_01C5u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IOBJ_CONTEXT: Guid = Guid { d1: 0x0000_01C6u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ISTD_OBJECT_CONTEXT: Guid = Guid { d1: 0x0000_01C9u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ISTD_WRAPPER: Guid = Guid { d1: 0x0000_01CAu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICOM_THREADING_INFO: Guid = Guid { d1: 0x0000_01CEu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IMARSHAL2: Guid = Guid { d1: 0x0000_01CFu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ISTD_ID_OBJECT: Guid = Guid { d1: 0x0000_01D1u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICALL: Guid = Guid { d1: 0x0000_01D6u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICOM_OBJ_IDENTITY: Guid = Guid { d1: 0x0000_01D7u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICONTEXT_CALLBACK: Guid = Guid { d1: 0x0000_01DAu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_ICALL_INFO: Guid = Guid { d1: 0x0000_01DCu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const IID_IGET_CONTEXT_ID: Guid = Guid { d1: 0x0000_01DDu32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const CLSID_POINTER_MONIKER: Guid = Guid { d1: 0x0000_0306u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const CLSID_OBJREF_MONIKER: Guid = Guid { d1: 0x0000_0327u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const CLSID_OBJECT_CONTEXT: Guid = Guid { d1: 0x0000_0335u32, d2: 0u16, d3: 0u16, d4: C0_46 }
+pub const CLSID_INPROC_FREE_MARSHALER: Guid = Guid { d1: 0x0000_033Au32, d2: 0u16, d3: 0u16, d4: C0_46 }
+
+pub const IID_IINSPECTABLE: Guid = Guid {
+    d1: 0xAF86_E2E0u32, d2: 0xB12Du16, d3: 0x4C6Au16,
+    d4: [0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8]
+}
+pub const IID_IAGILE_OBJECT: Guid = Guid {
+    d1: 0x94EA_2B94u32, d2: 0xE9CCu16, d3: 0x49E0u16,
+    d4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8]
+}
+pub const IID_INO_MARSHAL: Guid = Guid {
+    d1: 0xECC8_691Bu32, d2: 0xC1DBu16, d3: 0x4DC0u16,
+    d4: [0x85u8, 0x5Eu8, 0x65u8, 0xF6u8, 0xC5u8, 0x51u8, 0xAFu8, 0x49u8]
+}
+pub const IID_IACTIVATABLE_CLASS_REGISTRATION: Guid = Guid {
+    d1: 0x9BBC_AE23u32, d2: 0x3DD6u16, d3: 0x49C3u16,
+    d4: [0xB6u8, 0x3Cu8, 0x1Cu8, 0x58u8, 0x7Eu8, 0x7Au8, 0x6Au8, 0x67u8]
+}
+pub const IID_IDLL_SERVER_REGISTRATION: Guid = Guid {
+    d1: 0xC8AA_04F6u32, d2: 0x66C6u16, d3: 0x46A3u16,
+    d4: [0x8Fu8, 0xE6u8, 0xF5u8, 0x6Bu8, 0xE7u8, 0xDDu8, 0xC0u8, 0x91u8]
+}
+pub const IID_IPS_FACTORY_BUFFER: Guid = Guid {
+    d1: 0xD5F5_69D0u32, d2: 0x593Bu16, d3: 0x101Au16,
+    d4: [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8]
+}
+pub const IID_IRPC_CHANNEL_BUFFER: Guid = Guid {
+    d1: 0xD5F5_6B60u32, d2: 0x593Bu16, d3: 0x101Au16,
+    d4: [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8]
+}
+pub const IID_IRPC_CHANNEL_BUFFER2: Guid = Guid {
+    d1: 0x594F_31D0u32, d2: 0x7F19u16, d3: 0x11D0u16,
+    d4: [0xB1u8, 0x94u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Du8, 0xC8u8, 0xBFu8]
+}
+pub const IID_IBUFFER: Guid = Guid {
+    d1: 0x905A_0FE0u32, d2: 0xBC53u16, d3: 0x11DFu16,
+    d4: [0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8]
+}
+pub const IID_IBUFFER_BYTE_ACCESS: Guid = Guid {
+    d1: 0x905A_0FE1u32, d2: 0xBC53u16, d3: 0x11DFu16,
+    d4: [0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, identifiers, ABI args, and dispatch outcome
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `CombaseBState.new`.
+@derive(Copy, Eq, Show)
+pub enum CombaseBError {
+    OutOfMemory
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global data export descriptor (empty for `win32_combase_b`).
+@derive(Eq, Show)
+pub struct CombaseBDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// COM apartment kind (`Sta` vs `Mta`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ApartmentKind {
+    Sta
+    Mta
+}
+
+/// Unique generation-stamped COM apartment identifier.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ApartmentId {
+    pub kind: ApartmentKind = .Sta
+    pub id: u64 = 0u64
+}
+
+/// Result of reading `TEB->ReservedForOle + 0xB0` (`CAptCallCtrl*`).
+@derive(Copy, Eq, Show)
+pub enum CallCtrlSlot {
+    Uninstalled
+    Inaccessible
+    Value(u64)
+}
+
+/// Snapshot of `ole32` per-thread COM/OLE initialization counters.
+@derive(Copy, Default, Eq, Show)
+pub struct OleThreadSnapshot {
+    pub com_refs: u32 = 0u32
+    pub ole_refs: u32 = 0u32
+    pub model: u32 = 0u32
+    pub state: u64 = 0u64
+}
+
+/// Decoded 20-byte Win32 `BITMAP` header prefix (`bmType..bmBitsPixel`).
+@derive(Copy, Default, Eq, Show)
+pub struct BitmapHeader {
+    pub kind: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub stride: i32 = 0i32
+    pub planes: u16 = 0u16
+    pub depth: u16 = 0u16
+}
+
+/// Distinguishes a host-handled pointer allocation (`0` = OOM) from unwired.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` + out-pointer from unwired.
+@derive(Copy, Eq, Show)
+pub enum HostHrPtrResult {
+    Handled { pub hr: i32, pub ptr: u64 }
+    Unavailable
+}
+
+/// Result of `NdrGetUserMarshalInfo` probe for an RPC user-marshal callback.
+@derive(Copy, Eq, Show)
+pub enum NdrWindowResult {
+    Window { pub base: u64, pub len: u64 }
+    None
+    RpcError(u32)
+}
+
+/// Result of querying whether a local COM object is a pointer or OBJREF moniker.
+@derive(Copy, Eq, Show)
+pub enum MonikerTargetResult {
+    NotMoniker
+    NullTarget
+    Target(u64)
+}
+
+/// Request entry for batched `WdtpInterfacePointer` outgoing marshaling.
+@derive(Copy, Eq, Show)
+pub struct WdtpOutRequest {
+    pub object_va: u64
+    pub iid: Guid
+    pub source_va: u64
+    pub size_only: bool
+}
+
+/// Result of preparing a batch of outgoing `WdtpInterfacePointer` packets.
+@derive(Eq, Show)
+pub enum WdtpPrepareResult {
+    Ok { pub token: u64, pub packets: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of receiving one incoming `WdtpInterfacePointer` packet.
+@derive(Copy, Eq, Show)
+pub enum WdtpReceiveResult {
+    Ok { pub claim_id: u64, pub object_va: u64 }
+    Err(u32)
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Outcome returned by `dispatch_va` / `dispatch_va_with_host`.
+@derive(Copy, Eq, Show)
+pub enum CombaseBOutcome {
+    /// 32-bit return value (`HRESULT`, `BOOL`, `ULONG`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit return value (pointer).
+    Return64(u64)
+    /// RPC/MIDL user-marshal or stub-init routine raised an SEH exception.
+    RaiseException { pub code: u32, pub fallback_rax: u64 }
+    /// VA is not recognized or export is unimplemented.
+    Unimplemented
+}
+
+pub fn CombaseBOutcome.to_rax(outcome: CombaseBOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host service contract (`CombaseBHost`, default `CombaseBHost.Unavailable`)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host hook surface bridging `win32_combase_b` to guest VM checks,
+/// Win64 guest callbacks, process heap, `win32_com_shell`, `win32_combase_core`,
+/// `win32_combase_c`, `win32_rpcrt4_*`, `win32_ole32_*`, and `win32_gdi32_*`.
+/// Defaults to `CombaseBHost.Unavailable` (fail-closed).
+pub service CombaseBHost default CombaseBHost.Unavailable {
+    // Memory validation, guest callbacks, and last error
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn is_valid_callback_fn(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn set_last_error(code: u32)
+
+    // Process heap & CoTaskMem (return `.Unavailable` to use owned `GuestHeap`)
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_realloc(ptr: u64, bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn heap_owns(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn shadow_heap_on() -> bool
+
+    // Thread, TEB, apartment, and parent combase/ole32 state
+    fn current_thread_id() -> u64
+    fn thread_state_closing() -> bool
+    fn current_apartment_id() -> Option<ApartmentId>
+    fn default_apartment_context_token() -> Option<u64>
+    fn is_default_context_token(ptr: u64) -> bool
+    fn is_default_context_callback(ptr: u64) -> bool
+    fn default_context_add_ref(ptr: u64)
+    fn default_context_release(ptr: u64)
+    fn is_parent_internal_vtable_target(target: u64) -> bool
+    fn co_get_apartment_type() -> Option<(i32, i32)>
+    fn ole32_thread_snapshot() -> OleThreadSnapshot
+    fn current_error_system_object() -> u64
+    fn current_call_context() -> u64
+    fn set_call_context(ctx: u64)
+    fn current_call_cancel_depth() -> u32
+    fn set_call_cancel_depth(depth: u32)
+    fn current_call_ctrl_mirror() -> Option<u64>
+    fn teb_get_reserved_for_ole(create: bool) -> Option<u64>
+    fn teb_set_reserved_for_ole(val: u64)
+    fn surrogate500_clear()
+    fn wait_cleanup_tls()
+    fn objref124_notify_disconnect(apt: ApartmentId, canonical: u64)
+
+    // WinRT error reporting, HSTRING, and GUID generation
+    fn ro_error_flags() -> u32
+    fn install_restricted_error_info(hr: i32, desc: [u16], restricted: [u16], sid: [u16]) -> i32
+    fn alloc_hstring_utf16(units: [u16]) -> HostHrPtrResult
+    fn new_guid() -> Option<Guid>
+
+    // COM class/PS lookup, streams, monikers, and storage helpers
+    fn co_get_ps_clsid(iid: Guid) -> Result<Guid, i32>
+    fn co_get_class_object(clsid: Guid, clsctx: u32, riid: Guid) -> (i32, u64)
+    fn ole32_create_memory_stream(data: [u8]) -> u64
+    fn moniker_objref_target(obj: u64) -> MonikerTargetResult
+    fn moniker_pointer_target(obj: u64) -> MonikerTargetResult
+    fn moniker_create_objref(target: u64) -> u64
+    fn moniker_create_pointer(target: u64) -> u64
+    fn empty_attributes_view() -> u64
+    fn create_buffer_copy(capacity: u32, bytes: [u8], copy_back_id: u64) -> (i32, u64)
+
+    // RPC / NDR bridges (`rpcrt4` / `combase::retail`)
+    fn ndr_get_user_marshal_info(flags_va: u64) -> NdrWindowResult
+    fn ndr_dll_get_class_object(
+        rclsid: u64, riid: u64, ppv: u64, pfi_list: u64, pclsid: u64, psfb: u64
+    ) -> i32
+    fn ndr_find_interface(pfi_list: u64, riid: u64) -> bool
+    fn ndr_server_initialize(rpc_msg: u64, stub_msg: u64, stub_desc: u64) -> Result<(), u32>
+    fn rpc_registered_proxy_connected(outer: u64) -> Option<bool>
+
+    // GDI32 bitmap/palette bridges (`bitmap.blood`)
+    fn gdi_get_object_type(handle: u64) -> u32
+    fn gdi_get_bitmap_header(handle: u64) -> Option<BitmapHeader>
+    fn gdi_get_bitmap_bits(handle: u64, count: i32, dst_va: u64) -> i32
+    fn gdi_create_bitmap(width: i32, height: i32, planes: u32, bpp: u32, bits_va: u64) -> u64
+    fn gdi_get_palette_entries(handle: u64, start: u32, count: u32, dst_va: u64) -> u32
+    fn gdi_create_palette(logpal_va: u64, count: u32) -> u64
+    fn gdi_delete_object(handle: u64) -> i32
+}
+
+/// Fail-closed default `CombaseBHost` layer when no external host is wired.
+pub layer CombaseBHost.Unavailable: CombaseBHost {
+    fn is_accessible(_addr: u64, _len: u64, _write: bool) -> bool { false }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn is_valid_callback_fn(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn set_last_error(_code: u32) {}
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_realloc(_ptr: u64, _bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_owns(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn shadow_heap_on() -> bool { false }
+
+    fn current_thread_id() -> u64 { 1u64 }
+    fn thread_state_closing() -> bool { false }
+    fn current_apartment_id() -> Option<ApartmentId> { .None }
+    fn default_apartment_context_token() -> Option<u64> { .None }
+    fn is_default_context_token(_ptr: u64) -> bool { false }
+    fn is_default_context_callback(_ptr: u64) -> bool { false }
+    fn default_context_add_ref(_ptr: u64) {}
+    fn default_context_release(_ptr: u64) {}
+    fn is_parent_internal_vtable_target(_target: u64) -> bool { false }
+    fn co_get_apartment_type() -> Option<(i32, i32)> { .None }
+    fn ole32_thread_snapshot() -> OleThreadSnapshot { OleThreadSnapshot {} }
+    fn current_error_system_object() -> u64 { 0u64 }
+    fn current_call_context() -> u64 { 0u64 }
+    fn set_call_context(_ctx: u64) {}
+    fn current_call_cancel_depth() -> u32 { 0u32 }
+    fn set_call_cancel_depth(_depth: u32) {}
+    fn current_call_ctrl_mirror() -> Option<u64> { .None }
+    fn teb_get_reserved_for_ole(_create: bool) -> Option<u64> { .None }
+    fn teb_set_reserved_for_ole(_val: u64) {}
+    fn surrogate500_clear() {}
+    fn wait_cleanup_tls() {}
+    fn objref124_notify_disconnect(_apt: ApartmentId, _canonical: u64) {}
+
+    fn ro_error_flags() -> u32 { 0u32 }
+    fn install_restricted_error_info(_hr: i32, _desc: [u16], _restricted: [u16], _sid: [u16]) -> i32 {
+        E_NOTIMPL
+    }
+    fn alloc_hstring_utf16(_units: [u16]) -> HostHrPtrResult { .Unavailable }
+    fn new_guid() -> Option<Guid> { .None }
+
+    fn co_get_ps_clsid(_iid: Guid) -> Result<Guid, i32> { .Err(REGDB_E_IIDNOTREG) }
+    fn co_get_class_object(_clsid: Guid, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        (CLASS_E_CLASSNOTAVAILABLE, 0u64)
+    }
+    fn ole32_create_memory_stream(_data: [u8]) -> u64 { 0u64 }
+    fn moniker_objref_target(_obj: u64) -> MonikerTargetResult { .NotMoniker }
+    fn moniker_pointer_target(_obj: u64) -> MonikerTargetResult { .NotMoniker }
+    fn moniker_create_objref(_target: u64) -> u64 { 0u64 }
+    fn moniker_create_pointer(_target: u64) -> u64 { 0u64 }
+    fn empty_attributes_view() -> u64 { 0u64 }
+    fn create_buffer_copy(_capacity: u32, _bytes: [u8], _copy_back_id: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+
+    fn ndr_get_user_marshal_info(_flags_va: u64) -> NdrWindowResult { .None }
+    fn ndr_dll_get_class_object(
+        _rclsid: u64, _riid: u64, _ppv: u64, _pfi_list: u64, _pclsid: u64, _psfb: u64
+    ) -> i32 {
+        E_NOTIMPL
+    }
+    fn ndr_find_interface(_pfi_list: u64, _riid: u64) -> bool { false }
+    fn ndr_server_initialize(_rpc_msg: u64, _stub_msg: u64, _stub_desc: u64) -> Result<(), u32> {
+        .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    fn rpc_registered_proxy_connected(_outer: u64) -> Option<bool> { .None }
+
+    fn gdi_get_object_type(_handle: u64) -> u32 { 0u32 }
+    fn gdi_get_bitmap_header(_handle: u64) -> Option<BitmapHeader> { .None }
+    fn gdi_get_bitmap_bits(_handle: u64, _count: i32, _dst_va: u64) -> i32 { 0i32 }
+    fn gdi_create_bitmap(_w: i32, _h: i32, _planes: u32, _bpp: u32, _bits_va: u64) -> u64 { 0u64 }
+    fn gdi_get_palette_entries(_handle: u64, _start: u32, _count: u32, _dst_va: u64) -> u32 { 0u32 }
+    fn gdi_create_palette(_logpal_va: u64, _count: u32) -> u64 { 0u64 }
+    fn gdi_delete_object(_handle: u64) -> i32 { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structs (all owned inside `CombaseBState`)
+// ---------------------------------------------------------------------------
+
+@derive(Default)
+priv struct ComVtables {
+    initialized: bool = false
+    std_marshal: u64 = 0u64
+    agg_inner: u64 = 0u64
+    agg_marshal: u64 = 0u64
+    buf_marshal: u64 = 0u64
+    reg_primary: u64 = 0u64
+    reg_dll: u64 = 0u64
+    id_obj: u64 = 0u64
+    ctx_obj: u64 = 0u64
+    ctx_cb: u64 = 0u64
+    ctx_thd: u64 = 0u64
+    ctx_id: u64 = 0u64
+    enum_props: u64 = 0u64
+    policy_call: u64 = 0u64
+    policy_rpc: u64 = 0u64
+    policy_info: u64 = 0u64
+    policy_set: u64 = 0u64
+    ctx_chnl: u64 = 0u64
+    std_wrapper: u64 = 0u64
+}
+
+// cancel.blood
+@derive(Copy, Eq, Show)
+priv struct PendingCancel {
+    tid: u64
+    enabled: bool
+    target_va: u64
+}
+
+// cleanup58.blood
+@derive(Copy, Default, Eq, Hash, Show)
+priv struct AptObjKey {
+    apartment: ApartmentId = ApartmentId {}
+    canonical: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingDisconnect {
+    owner: ApartmentId
+    canonical: u64
+    agile: bool
+    callback_va: u64
+    context: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum DisconnectEntry {
+    Pending(PendingDisconnect)
+    Fired
+}
+
+// malloc.blood
+@derive(Copy, Eq, Show)
+priv struct SpyBlock {
+    raw: u64
+    requested: u64
+}
+
+priv struct MallocSpyState {
+    spy_va: u64
+    blocks: Map<u64, SpyBlock>
+    active: u64
+    revoke_pending: bool
+}
+
+// registration.blood
+priv struct ClassRegEntry {
+    refs: u32
+    name: str
+    server: str
+}
+
+// iface_core.blood / iface_exports.blood
+@derive(Copy, Default, Eq, Hash, Show)
+priv struct PacketOwner {
+    is_apartment: bool = false
+    apartment: ApartmentId = ApartmentId {}
+    tid: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Hash, Show)
+priv struct PacketObjKey {
+    owner: PacketOwner = PacketOwner {}
+    canonical: u64 = 0u64
+}
+
+@derive(Default, Eq, Show)
+priv struct ObjRefWire {
+    signature: u32 = 0u32
+    kind: u32 = 0u32
+    iid: Guid = GUID_ZERO
+    flags: u32 = 0u32
+    public_refs: u32 = 0u32
+    oxid: u64 = 0u64
+    oid: u64 = 0u64
+    ipid: Guid = GUID_ZERO
+    bindings0: u16 = 0u16
+    bindings1: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CustomHeaderWire {
+    signature: u32 = 0u32
+    kind: u32 = 0u32
+    iid: Guid = GUID_ZERO
+    class_id: Guid = GUID_ZERO
+    extension: u32 = 0u32
+    size: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct FtmDataWire {
+    flags: u32 = 0u32
+    object_oid: u64 = 0u64
+    token: Guid = GUID_ZERO
+}
+
+@derive(Copy, Eq, Show)
+priv enum MarshalerKind {
+    Automatic
+    Standard(u64)
+    DirectFtm
+    Display
+    Moniker(CustomHeaderWire)
+    CustomFtm { pub has_header: bool, pub header: CustomHeaderWire }
+    Embedded
+}
+
+@derive(Eq, Show)
+priv struct PacketEntry {
+    owner: PacketOwner
+    agile: bool
+    ready: bool
+    marshaler: MarshalerKind
+    canonical: u64
+    identity_va: u64
+    wire: ObjRefWire
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjectIdEntry {
+    oid: u64
+    packets: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StdMarshalObj {
+    refs: u32
+    token: u64
+    is_buffer: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct AggMarshalObj {
+    refs: u32
+    outer_va: u64
+    token: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct BufferCopyBackEntry {
+    object_va: u64
+    access_va: u64
+    has_owner: bool
+    owner: PacketOwner
+    busy: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct IncomingClaim {
+    ipid: Guid
+    identity_va: u64
+    consumer: ApartmentId
+}
+
+// ctx_core.blood / ctx_policy.blood / ctx_wrapper.blood
+@derive(Copy, Default, Eq, Hash, Show)
+priv struct WrapperKey {
+    canonical: u64 = 0u64
+    server_ctx: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum CtxTarget {
+    Guest(u64)
+    Default(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct StoredProp {
+    policy_id: Guid
+    flags: u32
+    unk_va: u64
+}
+
+priv struct GuestCtxEntry {
+    com_refs: u32
+    pins: u32
+    dead: bool
+    base_ptr: u64
+    context_id: Guid
+    flags: u32
+    apartment: Option<ApartmentId>
+    marshaler_va: u64
+    props: Vec<StoredProp>
+}
+
+priv struct EnumPropsEntry {
+    com_refs: u32
+    pins: u32
+    items: Vec<StoredProp>
+    index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PolicyItem {
+    ctx_event: u32
+    policy_id: Guid
+    policy_va: u64
+}
+
+priv struct PolicySetEntry {
+    com_refs: u32
+    pins: u32
+    dead: bool
+    frozen: bool
+    entries: Vec<PolicyItem>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PolicyCallMeta {
+    identity: u64 = 0u64
+    iid: Guid = GUID_ZERO
+    p_message: u64 = 0u64
+    i_method: u32 = 0u32
+    call_source: u32 = 1u32
+    server_hr: i32 = 0i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct PolicyCallEntry {
+    com_refs: u32
+    pins: u32
+    identity: u64
+    iid: Guid
+    p_message: u64
+    i_method: u32
+    call_source: u32
+    nullified_hr: i32
+    server_hr: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ServiceDomainFrame {
+    saved_ctx: Option<CtxTarget>
+    server_ctx: CtxTarget
+    policy_set_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CtxCallEntry {
+    token: u64
+    channel_id: u64
+    active: bool
+    server_hr: i32
+}
+
+priv struct ChannelData {
+    refs: u32
+    id: u64
+    wrapper_ptr: u64
+    iid: Guid
+    server_ctx: CtxTarget
+    disconnected: bool
+    stub_buf_va: u64
+    buffers: Map<u64, u64>
+    client_calls: Set<u64>
+    total_bytes: u64
+    pending_count: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CtxChannelEntry {
+    com_refs: u32
+    pins: u32
+    channel_id: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WrappedIface {
+    iid: Guid
+    proxy_iface_va: u64
+    proxy_buf_va: u64
+    channel_id: u64
+}
+
+priv struct StdWrapperEntry {
+    com_refs: u32
+    pins: u32
+    base_ptr: u64
+    apartment: ApartmentId
+    canonical_unk: u64
+    server_ctx_ptr: u64
+    server_ctx: CtxTarget
+    disconnected: bool
+    deactivated: bool
+    server_epoch: u64
+    server_unk_va: u64
+    client_contexts: Set<u64>
+    ifaces: Vec<WrappedIface>
+}
+
+@derive(Copy, Eq, Show)
+priv enum WrapperKeyBinding {
+    Active(u64)
+    Reactivating(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct AddRefWatch {
+    wrapper_ptr: u64
+    count: u32
+}
+
+// light187.blood
+@derive(Eq, Show)
+priv struct IdObjectEntry {
+    base_ptr: u64
+    apartment: ApartmentId
+    server_ctx: u64
+    wrapper_owned: bool
+    external_refs: u32
+    transition_pins: u32
+    flags: u32
+    transitioning: bool
+    server_unk_key: u64
+    pending_unk_key: u64
+    wrapper_ptr: u64
+}
+
+/// Owned, global-free state for `win32_combase_b`. Zero TLS or global slots.
+pub struct CombaseBState {
+    pub heap: win32_rt_base.GuestHeap
+    priv heap_ptrs: Map<u64, u64>
+    priv task_ptrs: Map<u64, u64>
+    priv hstring_ptrs: Set<u64>
+    priv vtables: ComVtables
+    priv rng_state: u64
+    priv destroyed: bool
+
+    // cancel
+    priv cancel_calls: Vec<PendingCancel>
+    priv cancel_blocked: Set<u64>
+    priv cancel_epoch: Map<u64, u64>
+
+    // cleanup58
+    priv disc_entries: Map<u64, DisconnectEntry>
+    priv disc_order: Vec<u64>
+    priv disc_fired_fifo: Vec<u64>
+    priv disc_fired_head: u64
+    priv disc_active: Map<AptObjKey, u64>
+    priv disc_active_agile: Map<u64, u64>
+    priv disc_in_flight: Map<AptObjKey, u64>
+    priv disc_in_flight_agile: Map<u64, u64>
+    priv disc_epoch: Map<AptObjKey, u64>
+    priv disc_epoch_agile: Map<u64, u64>
+    priv disc_next_cookie: u64
+
+    // malloc spy
+    priv malloc_spy: Option<MallocSpyState>
+
+    // ole_tls
+    priv tls_views: Map<u64, u64>
+    priv tls_host_owned: Set<u64>
+
+    // registration
+    priv class_regs: Map<u64, ClassRegEntry>
+
+    // interface / marshaling
+    priv packets: Map<Guid, PacketEntry>
+    priv packet_objs: Map<PacketObjKey, ObjectIdEntry>
+    priv next_oid: u64
+    priv next_std_marshal_tok: u64
+    priv std_marshals: Map<u64, StdMarshalObj>
+    priv agg_marshals: Map<u64, AggMarshalObj>
+    priv buf_copy_backs: Map<u64, BufferCopyBackEntry>
+    priv next_copy_back_id: u64
+    priv wdtp_batches: Map<u64, Vec<Guid>>
+    priv next_wdtp_batch_id: u64
+    priv wdtp_claims: Map<u64, IncomingClaim>
+    priv next_wdtp_claim_id: u64
+
+    // ctx171
+    priv ctx_objs: Map<u64, GuestCtxEntry>
+    priv enum_props: Map<u64, EnumPropsEntry>
+    priv policy_sets: Map<u64, PolicySetEntry>
+    priv policy_calls: Map<u64, PolicyCallEntry>
+    priv ctx_calls: Map<u64, CtxCallEntry>
+    priv next_ctx_call_seq: u64
+    priv channels: Map<u64, ChannelData>
+    priv next_channel_id: u64
+    priv ctx_channels: Map<u64, CtxChannelEntry>
+    priv wrappers: Map<u64, StdWrapperEntry>
+    priv wrapper_by_key: Map<WrapperKey, WrapperKeyBinding>
+    priv global_chnl_buf_bytes: u64
+
+    // ctx171 per-thread state (keyed by host thread id)
+    priv active_ctx: Map<u64, CtxTarget>
+    priv service_domains: Map<u64, Vec<ServiceDomainFrame>>
+    priv active_server_calls: Map<u64, Vec<u64>>
+    priv logical_tids: Map<u64, Guid>
+    priv thread_uninit_epoch: Map<u64, u64>
+    priv callback_depth: Map<u64, u64>
+    priv wrapper_addref_watch: Map<u64, Vec<AddRefWatch>>
+
+    // light187
+    priv id_objs: Map<u64, IdObjectEntry>
+    priv id_by_pid: Map<WrapperKey, u64>
+    priv id_by_wrapper: Map<u64, u64>
+}
+
+/// Allocate a fresh `CombaseBState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn CombaseBState.new() -> CombaseBState needs { port_guest_mem.GuestMemSys } fails { CombaseBError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    CombaseBState {
+        heap: move heap
+        heap_ptrs: Map.new()
+        task_ptrs: Map.new()
+        hstring_ptrs: Set.new()
+        vtables: ComVtables {}
+        rng_state: 0x9E37_79B9_7F4A_7C15u64
+        destroyed: false
+
+        cancel_calls: Vec.new()
+        cancel_blocked: Set.new()
+        cancel_epoch: Map.new()
+
+        disc_entries: Map.new()
+        disc_order: Vec.new()
+        disc_fired_fifo: Vec.new()
+        disc_fired_head: 0u64
+        disc_active: Map.new()
+        disc_active_agile: Map.new()
+        disc_in_flight: Map.new()
+        disc_in_flight_agile: Map.new()
+        disc_epoch: Map.new()
+        disc_epoch_agile: Map.new()
+        disc_next_cookie: 0u64
+
+        malloc_spy: .None
+
+        tls_views: Map.new()
+        tls_host_owned: Set.new()
+
+        class_regs: Map.new()
+
+        packets: Map.new()
+        packet_objs: Map.new()
+        next_oid: 1u64
+        next_std_marshal_tok: 1u64
+        std_marshals: Map.new()
+        agg_marshals: Map.new()
+        buf_copy_backs: Map.new()
+        next_copy_back_id: 1u64
+        wdtp_batches: Map.new()
+        next_wdtp_batch_id: 1u64
+        wdtp_claims: Map.new()
+        next_wdtp_claim_id: 1u64
+
+        ctx_objs: Map.new()
+        enum_props: Map.new()
+        policy_sets: Map.new()
+        policy_calls: Map.new()
+        ctx_calls: Map.new()
+        next_ctx_call_seq: 1u64
+        channels: Map.new()
+        next_channel_id: 1u64
+        ctx_channels: Map.new()
+        wrappers: Map.new()
+        wrapper_by_key: Map.new()
+        global_chnl_buf_bytes: 0u64
+
+        active_ctx: Map.new()
+        service_domains: Map.new()
+        active_server_calls: Map.new()
+        logical_tids: Map.new()
+        thread_uninit_epoch: Map.new()
+        callback_depth: Map.new()
+        wrapper_addref_watch: Map.new()
+
+        id_objs: Map.new()
+        id_by_pid: Map.new()
+        id_by_wrapper: Map.new()
+    }
+}
+
+/// Return `true` after `destroy()` has been called.
+pub fn CombaseBState.is_destroyed(state: CombaseBState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+pub fn CombaseBState.destroy(mut state: CombaseBState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.heap_ptrs.clear()
+    state.task_ptrs.clear()
+    state.hstring_ptrs.clear()
+    state.vtables = ComVtables {}
+    state.cancel_calls.clear()
+    state.cancel_blocked.clear()
+    state.cancel_epoch.clear()
+    state.disc_entries.clear()
+    state.disc_order.clear()
+    state.disc_fired_fifo.clear()
+    state.disc_fired_head = 0u64
+    state.disc_active.clear()
+    state.disc_active_agile.clear()
+    state.disc_in_flight.clear()
+    state.disc_in_flight_agile.clear()
+    state.disc_epoch.clear()
+    state.disc_epoch_agile.clear()
+    state.malloc_spy = .None
+    state.tls_views.clear()
+    state.tls_host_owned.clear()
+    state.class_regs.clear()
+    state.packets.clear()
+    state.packet_objs.clear()
+    state.std_marshals.clear()
+    state.agg_marshals.clear()
+    state.buf_copy_backs.clear()
+    state.wdtp_batches.clear()
+    state.wdtp_claims.clear()
+    state.ctx_objs.clear()
+    state.enum_props.clear()
+    state.policy_sets.clear()
+    state.policy_calls.clear()
+    state.ctx_calls.clear()
+    state.channels.clear()
+    state.ctx_channels.clear()
+    state.wrappers.clear()
+    state.wrapper_by_key.clear()
+    state.global_chnl_buf_bytes = 0u64
+    state.active_ctx.clear()
+    state.service_domains.clear()
+    state.active_server_calls.clear()
+    state.logical_tids.clear()
+    state.thread_uninit_epoch.clear()
+    state.callback_depth.clear()
+    state.wrapper_addref_watch.clear()
+    state.id_objs.clear()
+    state.id_by_pid.clear()
+    state.id_by_wrapper.clear()
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (`combase.dll` has none in this slice).
+pub fn data_exports(_state: CombaseBState) -> Vec<CombaseBDataExport> {
+    Vec.new()
+}

@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/registration.rs (following
+// Microsoft SDK roregistrationapi.h and activationregistration.h).
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// WinRT activatable class registration catalog
+/// (`RoGetActivatableClassRegistration`, `dll_server_for_class`) and its dual
+/// COM vtables (`IActivatableClassRegistration` and
+/// `IDllServerActivatableClassRegistration`).
+namespace win32_combase_b
+
+priv const SYSTEM_DIR: str = "C:\\Windows\\system32"
+
+/// Map a catalogued WinRT runtime class name to its guest server DLL filename.
+pub fn dll_server_for_class(class_name: str) -> Option<str> {
+    if class_name == "Windows.System.DispatcherQueueController"
+        || class_name == "Windows.System.DispatcherQueue"
+    {
+        return .Some("coremessaging.dll")
+    }
+    if class_name == "Windows.Security.Cryptography.CryptographicBuffer"
+        || class_name == "Windows.Security.Cryptography.Core.HashAlgorithmProvider"
+        || class_name == "Windows.Security.Cryptography.Core.HashAlgorithmNames"
+        || class_name == "Windows.Security.Credentials.KeyCredentialManager"
+    {
+        return .Some("cryptowinrt.dll")
+    }
+    if class_name == "Windows.Management.Deployment.PackageManager" {
+        return .Some("appxdeploymentclient.dll")
+    }
+    if class_name == "Windows.Security.Authorization.AppCapabilityAccess.AppCapability" {
+        return .Some("capabilityaccessmanagerclient.dll")
+    }
+    if class_name == "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager" {
+        return .Some("dataexchange.dll")
+    }
+    if class_name == "Windows.Devices.Geolocation.Geolocator" {
+        return .Some("geolocation.dll")
+    }
+    if class_name == "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost" {
+        return .Some("hvsimanagementapi.dll")
+    }
+    if class_name == "Windows.UI.Notifications.ToastNotificationManager"
+        || class_name == "Windows.UI.Notifications.ToastNotification"
+    {
+        return .Some("wpnapps.dll")
+    }
+    .None
+}
+
+priv fn reg_add_ref(mut state: CombaseBState, base: u64) -> u32 {
+    let .Some(e) = state.class_regs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.class_regs.insert(base, move e)
+    next
+}
+
+priv fn reg_release(mut state: CombaseBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.class_regs.remove(base) else { return 0u32 }
+    if e.refs == std.u32.MAX {
+        state.class_regs.insert(base, move e)
+        return std.u32.MAX
+    }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.class_regs.insert(base, move e)
+    left
+}
+
+priv fn reg_qi(
+    mut state: CombaseBState, base: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if wire_check(state, iid_va, 16u64, false).is_err() { return E_POINTER }
+    if !state.class_regs.contains(base) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+    let target: u64 = if iid == IID_IUNKNOWN
+        || iid == IID_IINSPECTABLE
+        || iid == IID_IAGILE_OBJECT
+        || iid == IID_IACTIVATABLE_CLASS_REGISTRATION
+    {
+        base
+    } else if iid == IID_IDLL_SERVER_REGISTRATION {
+        base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = reg_add_ref(mut state, base)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, target)
+    S_OK
+}
+
+priv fn reg_write_iids(
+    mut state: CombaseBState, count_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, count_va, 4u64, true).is_err()
+        || wire_check(state, out_va, 8u64, true).is_err()
+    {
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let mem = task_mem_alloc(mut state, 32u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(mem, IID_IACTIVATABLE_CLASS_REGISTRATION)
+    let _ = guest_write_guid(mem + 16u64, IID_IDLL_SERVER_REGISTRATION)
+    port_guest_mem.GuestMemSys.wr_u32(count_va, 2u32)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn reg_write_string(
+    mut state: CombaseBState, text: str, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    match alloc_hstring_from_str(mut state, text) {
+        .Ok(h) => {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn reg_write_prop_i32(
+    state: CombaseBState, val: i32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, out_va, 4u64, true).is_err() { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, val.cast_unsigned())
+    S_OK
+}
+
+priv fn reg_primary_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(reg_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(reg_add_ref(mut state, base))
+        2u64 => res_u32(reg_release(mut state, base))
+        3u64 => res_i32(reg_write_iids(mut state, a.rdx, a.r8))
+        4u64 => res_i32(reg_write_string(mut state, "Windows.Foundation.IActivatableClassRegistration", a.rdx))
+        5u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // BaseTrust
+        6u64 => {
+            let .Some(e) = state.class_regs.get_cloned(base) else { return res_i32(E_INVALIDARG) }
+            res_i32(reg_write_string(mut state, e.name, a.rdx))
+        }
+        7u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // ActivationType::InProcess
+        8u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // RegistrationScope::PerMachine
+        9u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // TrustLevel::BaseTrust
+        10u64 => {
+            if wire_check(state, a.rdx, 8u64, true).is_err() { return res_i32(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, CombaseBHost.empty_attributes_view())
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn reg_dll_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(reg_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(reg_add_ref(mut state, base))
+        2u64 => res_u32(reg_release(mut state, base))
+        3u64 => res_i32(reg_write_iids(mut state, a.rdx, a.r8))
+        4u64 => res_i32(reg_write_string(mut state, "Windows.Foundation.IActivatableClassRegistration", a.rdx))
+        5u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // BaseTrust
+        6u64 => {
+            let .Some(e) = state.class_regs.get_cloned(base) else { return res_i32(E_INVALIDARG) }
+            let full = SYSTEM_DIR.clone()
+            full.push("\\")
+            full.push(e.server)
+            res_i32(reg_write_string(mut state, full, a.rdx))
+        }
+        7u64 => res_i32(reg_write_prop_i32(state, 0i32, a.rdx)) // ThreadingType::Both
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI RoGetActivatableClassRegistration(HSTRING activatableClassId, IActivatableClassRegistration **out)`.
+pub fn ro_get_activatable_class_registration(
+    mut state: CombaseBState, class_hstr: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, out_va, 8u64, true).is_err() { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let name = match read_hstring_runtime_name(state, class_hstr) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    let server = if name == "Windows.Foundation.PropertyValue" || name == "Windows.Foundation.Uri" {
+        "combase.dll"
+    } else if name == "Windows.Foundation.Metadata.ApiInformation" {
+        "wintypes.dll"
+    } else {
+        let .Some(dll) = dll_server_for_class(name) else {
+            return REGDB_E_CLASSNOTREG
+        }
+        dll
+    }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let shell = alloc_shell_2(mut state, state.vtables.reg_primary, state.vtables.reg_dll)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    state.class_regs.insert(shell, ClassRegEntry { refs: 1u32, name: move name, server })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, shell)
+    S_OK
+}

@@ -1,0 +1,1009 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/ctx171.rs (guest-local retail
+// Windows 10/11 x64 combase.dll CLSID_ObjectContext / CObjectContext /
+// IEnumContextProps / context-stack infrastructure replacing Wine 12 stub
+// entries in db/wine12_exports.tsv).
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// `CObjectContext` (`CLSID_ObjectContext`), `IEnumContextProps`, thread
+/// active-context / service-domain helpers, and checked COM/callback validation.
+namespace win32_combase_b
+
+priv const CTXFLAG_FROZEN: u32 = 0x1u32
+priv const MAX_OBJECT_CONTEXTS: u64 = 4096u64
+priv const MAX_ENUM_PROPS: u64 = 4096u64
+priv const MAX_POLICY_SETS: u64 = 4096u64
+priv const MAX_CALL_OBJECTS: u64 = 4096u64
+priv const MAX_CTX_CALLS: u64 = 4096u64
+priv const MAX_CTX_CHANNELS: u64 = 4096u64
+priv const MAX_WRAPPERS: u64 = 4096u64
+
+priv const MAX_CONTEXT_PROPS: u64 = 256u64
+priv const MAX_SERVICE_DOMAIN_DEPTH: u64 = 128u64
+priv const MAX_CALLBACK_DEPTH: u64 = 64u64
+priv const MAX_ACTIVE_SERVER_CALLS: u64 = 64u64
+priv const MAX_POLICIES_PER_SET: u64 = 64u64
+priv const MAX_IFACES_PER_WRAPPER: u64 = 64u64
+priv const MAX_CTX_ENTRIES_PER_WRAPPER: u64 = 128u64
+
+priv const CONTEXT_PROP_SIZE: u64 = 32u64
+priv const RPC_OLE_MSG_SIZE: u64 = 80u64
+
+priv const CTX_FALLBACK_GUID: Guid = Guid {
+    d1: 0x0000_0335u32, d2: 0u16, d3: 0x4000u16,
+    d4: [0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+}
+priv const LTID_FALLBACK_GUID: Guid = Guid {
+    d1: 0x0000_0001u32, d2: 0u16, d3: 0x4000u16,
+    d4: [0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+}
+
+// ---------------------------------------------------------------------------
+// Checked unaligned memory & COM validation
+// ---------------------------------------------------------------------------
+
+priv fn ctx_read_guid_checked(
+    state: CombaseBState, p: u64
+) -> Option<Guid> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p == 0u64 || wire_check(state, p, 16u64, false).is_err() { return .None }
+    guest_read_guid(p)
+}
+
+priv fn ctx_clear_out_ptr(
+    state: CombaseBState, out_va: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 || wire_check(state, out_va, 8u64, true).is_err() {
+        return .Err(E_POINTER)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    .Ok(())
+}
+
+priv fn ctx_write_out_ptr(
+    state: CombaseBState, out_va: u64, value: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 || wire_check(state, out_va, 8u64, true).is_err() {
+        return .Err(E_POINTER)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, value)
+    .Ok(())
+}
+
+priv fn ctx_write_u32_checked(
+    state: CombaseBState, out_va: u64, value: u32
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 || wire_check(state, out_va, 4u64, true).is_err() {
+        return .Err(E_INVALIDARG)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, value)
+    .Ok(())
+}
+
+priv fn ctx_write_i32_checked(
+    state: CombaseBState, out_va: u64, value: i32
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    ctx_write_u32_checked(state, out_va, value.cast_unsigned())
+}
+
+priv fn ctx_write_guid_checked(
+    state: CombaseBState, out_va: u64, value: Guid
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if out_va == 0u64 || wire_check(state, out_va, 16u64, true).is_err() {
+        return .Err(E_POINTER)
+    }
+    let _ = guest_write_guid(out_va, value)
+    .Ok(())
+}
+
+priv fn ctx_is_valid_interface(
+    state: CombaseBState, ptr: u64
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    ptr != 0u64
+        && validate_com_method(state, ptr, 0u64).is_ok()
+        && validate_com_method(state, ptr, 1u64).is_ok()
+        && validate_com_method(state, ptr, 2u64).is_ok()
+}
+
+priv fn ctx_validate_callback_fn(target: u64) -> Result<u64, i32> needs { CombaseBHost } {
+    if target == 0u64 { return .Err(E_POINTER) }
+    if is_com_vtable_va(target) || CombaseBHost.is_parent_internal_vtable_target(target) {
+        return .Err(E_POINTER)
+    }
+    if CombaseBHost.is_valid_callback_fn(target) {
+        .Ok(target)
+    } else {
+        .Err(E_POINTER)
+    }
+}
+
+priv fn ctx_obj_is_live(state: CombaseBState, ptr: u64) -> bool {
+    match state.ctx_objs.get_view(ptr) {
+        .Some(e) => e.com_refs > 0u32
+        .None => false
+    }
+}
+
+priv fn enum_props_is_live(state: CombaseBState, ptr: u64) -> bool {
+    match state.enum_props.get_view(ptr) {
+        .Some(e) => e.com_refs > 0u32
+        .None => false
+    }
+}
+
+priv fn policy_set_is_live(state: CombaseBState, ptr: u64) -> bool {
+    match state.policy_sets.get_view(ptr) {
+        .Some(e) => e.com_refs > 0u32
+        .None => false
+    }
+}
+
+priv fn policy_call_is_live(state: CombaseBState, ptr: u64) -> bool {
+    match state.policy_calls.lookup(ptr) {
+        .Some(e) => e.com_refs > 0u32
+        .None => false
+    }
+}
+
+priv fn ctx_channel_is_live(state: CombaseBState, ptr: u64) -> bool {
+    match state.ctx_channels.lookup(ptr) {
+        .Some(e) => e.com_refs > 0u32
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ContextTarget & GuestCtxEntry refcount / pin lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn ctx_target_ptr(t: CtxTarget) -> u64 {
+    match t {
+        .Guest(p) => p
+        .Default(p) => p
+    }
+}
+
+priv fn ctx_obj_add_ref(mut state: CombaseBState, base: u64) -> u32 {
+    let .Some(e) = state.ctx_objs.remove(base) else { return 0u32 }
+    if e.com_refs == 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return 0u32
+    }
+    let next = sat_add32(e.com_refs, 1u32)
+    e.com_refs = next
+    state.ctx_objs.insert(base, move e)
+    next
+}
+
+priv fn ctx_obj_acquire(mut state: CombaseBState, base: u64) -> bool {
+    let .Some(e) = state.ctx_objs.remove(base) else { return false }
+    if e.com_refs == 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return false
+    }
+    let .Some(next) = checked_add32(e.com_refs, 1u32) else {
+        state.ctx_objs.insert(base, move e)
+        return false
+    }
+    e.com_refs = next
+    state.ctx_objs.insert(base, move e)
+    true
+}
+
+priv fn ctx_obj_pin(mut state: CombaseBState, base: u64) -> bool {
+    let .Some(e) = state.ctx_objs.remove(base) else { return false }
+    if e.com_refs == 0u32 && e.pins == 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return false
+    }
+    e.pins = sat_add32(e.pins, 1u32)
+    state.ctx_objs.insert(base, move e)
+    true
+}
+
+priv fn ctx_obj_unpin(mut state: CombaseBState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.ctx_objs.remove(base) else { return }
+    e.pins = sat_sub32(e.pins, 1u32)
+    if e.com_refs == 0u32 && e.pins == 0u32 {
+        free_scratch(mut state, base)
+    } else {
+        state.ctx_objs.insert(base, move e)
+    }
+}
+
+priv fn ctx_obj_release(
+    mut state: CombaseBState, base: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(e) = state.ctx_objs.remove(base) else { return 0u32 }
+    if e.com_refs == std.u32.MAX {
+        state.ctx_objs.insert(base, move e)
+        return std.u32.MAX
+    }
+    if e.com_refs <= 1u32 {
+        let was_live = e.com_refs == 1u32
+        e.com_refs = 0u32
+        e.dead = true
+        let props = e.props
+        e.props = Vec.new()
+        let marshaler = e.marshaler_va
+        e.marshaler_va = 0u64
+        if e.pins == 0u32 {
+            free_scratch(mut state, base)
+        } else {
+            state.ctx_objs.insert(base, move e)
+        }
+        if was_live {
+            for i in 0u64..props.len() { com_release(mut state, props[i].unk_va) }
+            com_release(mut state, marshaler)
+        }
+        return 0u32
+    }
+    let rem = e.com_refs - 1u32
+    e.com_refs = rem
+    state.ctx_objs.insert(base, move e)
+    rem
+}
+
+priv fn ctx_target_acquire(
+    mut state: CombaseBState, t: CtxTarget
+) -> Result<(), i32> needs { CombaseBHost } {
+    match t {
+        .Guest(base) => if ctx_obj_acquire(mut state, base) { .Ok(()) } else { .Err(E_INVALIDARG) }
+        .Default(p) => {
+            if !CombaseBHost.is_default_context_token(p) { return .Err(E_INVALIDARG) }
+            CombaseBHost.default_context_add_ref(p)
+            .Ok(())
+        }
+    }
+}
+
+priv fn ctx_target_release(
+    mut state: CombaseBState, t: CtxTarget
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    match t {
+        .Guest(base) => { let _ = ctx_obj_release(mut state, base) }
+        .Default(p) => CombaseBHost.default_context_release(p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active context / service-domain / thread lifecycle queries
+// ---------------------------------------------------------------------------
+
+/// Return the active service-domain context token when one is installed.
+pub fn current_service_context_token(state: CombaseBState) -> Option<u64> needs { CombaseBHost } {
+    if CombaseBHost.current_apartment_id().is_none() { return .None }
+    match state.active_ctx.lookup(current_tid()) {
+        .Some(t) => .Some(ctx_target_ptr(t))
+        .None => .None
+    }
+}
+
+/// Effective current context token (active service context else default apartment context).
+pub fn current_context_token_effective(state: CombaseBState) -> Option<u64> needs { CombaseBHost } {
+    if current_service_context_token(state) is .Some(tok) { return .Some(tok) }
+    CombaseBHost.default_apartment_context_token()
+}
+
+/// Snapshot `(base_ptr, context_id)` of the active `CObjectContext`, if any.
+pub fn ctx_service_context_identity(
+    state: CombaseBState
+) -> Option<(u64, Guid)> needs { CombaseBHost } {
+    if CombaseBHost.current_apartment_id().is_none() { return .None }
+    let .Some(.Guest(base)) = state.active_ctx.lookup(current_tid()) else { return .None }
+    match state.ctx_objs.get_view(base) {
+        .Some(e) => if e.com_refs > 0u32 { .Some((e.base_ptr, e.context_id)) } else { .None }
+        .None => .None
+    }
+}
+
+/// Query the active service-domain context for `iid_va` (returns `.None` if default).
+pub fn ctx_query_active_service_context(
+    mut state: CombaseBState, iid_va: u64, out_va: u64
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if CombaseBHost.current_apartment_id().is_none() { return .None }
+    let .Some(.Guest(base)) = state.active_ctx.lookup(current_tid()) else { return .None }
+    if ctx_obj_is_live(state, base) {
+        .Some(ctx_obj_qi_base(mut state, base, iid_va, out_va))
+    } else {
+        .None
+    }
+}
+
+priv fn current_active_context_target(state: CombaseBState) -> Option<CtxTarget> needs { CombaseBHost } {
+    let .Some(def_tok) = CombaseBHost.default_apartment_context_token() else { return .None }
+    match state.active_ctx.lookup(current_tid()) {
+        .Some(t) => .Some(t)
+        .None => .Some(.Default(def_tok))
+    }
+}
+
+priv fn current_logical_tid(mut state: CombaseBState) -> Guid needs { CombaseBHost } {
+    let tid = current_tid()
+    if state.logical_tids.lookup(tid) is .Some(g) {
+        if g != GUID_ZERO { return g }
+    }
+    let g = gen_guid(mut state)
+    let chosen = if g == GUID_ZERO { LTID_FALLBACK_GUID } else { g }
+    state.logical_tids.insert(tid, chosen)
+    chosen
+}
+
+priv fn thread_uninit_epoch_get(state: CombaseBState) -> u64 needs { CombaseBHost } {
+    state.thread_uninit_epoch.lookup(current_tid()) ?? 0u64
+}
+
+priv fn cb_depth_enter(mut state: CombaseBState) -> Result<(), i32> needs { CombaseBHost } {
+    let tid = current_tid()
+    let cur = state.callback_depth.lookup(tid) ?? 0u64
+    if cur >= MAX_CALLBACK_DEPTH { return .Err(E_OUTOFMEMORY) }
+    state.callback_depth.insert(tid, cur + 1u64)
+    .Ok(())
+}
+
+priv fn cb_depth_leave(mut state: CombaseBState) needs { CombaseBHost } {
+    let tid = current_tid()
+    let cur = state.callback_depth.lookup(tid) ?? 0u64
+    if cur <= 1u64 {
+        let _ = state.callback_depth.remove(tid)
+    } else {
+        state.callback_depth.insert(tid, cur - 1u64)
+    }
+}
+
+/// Drain per-thread context, service-domain, and active server-call state on `CoUninitialize`.
+pub fn ctx_uninitialize_thread(
+    mut state: CombaseBState
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    state.thread_uninit_epoch.insert(tid, wrap_inc64(state.thread_uninit_epoch.lookup(tid) ?? 0u64))
+    let server_calls = state.active_server_calls.remove(tid) ?? Vec.new()
+    let frames = state.service_domains.remove(tid) ?? Vec.new()
+    let active = state.active_ctx.remove(tid)
+    let _ = state.logical_tids.remove(tid)
+    ole_tls_refresh(state)
+    for i in 0u64..server_calls.len() {
+        ctx_call_retire(mut state, server_calls[i])
+    }
+    let fi = frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        let f = frames[fi]
+        let _ = policy_set_release(mut state, f.policy_set_va)
+        if f.saved_ctx is .Some(sc) { ctx_target_release(mut state, sc) }
+        ctx_target_release(mut state, f.server_ctx)
+    }
+    if active is .Some(ac) { ctx_target_release(mut state, ac) }
+}
+
+/// Disconnect all live cross-context wrappers owned by retiring apartment `apt`.
+pub fn ctx_uninitialize_apartment(
+    mut state: CombaseBState, apt: ApartmentId
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let keys = state.wrappers.keys_view()
+    let list: Vec<u64> = Vec.new()
+    for i in 0u64..keys.len() {
+        if state.wrappers.get_view(keys[i]) is .Some(e) {
+            if e.com_refs > 0u32 && e.apartment == apt { list.push(keys[i]) }
+        }
+    }
+    for i in 0u64..list.len() {
+        wrapper_disconnect_internal(mut state, list[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Producer: CLSID_ObjectContext ({00000335-0000-0000-c000-000000000046})
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `clsid` is `CLSID_ObjectContext`.
+pub fn ctx_known_class(clsid: Guid) -> bool {
+    clsid == CLSID_OBJECT_CONTEXT
+}
+
+/// Create a `CObjectContext` instance when `clsid == CLSID_OBJECT_CONTEXT`.
+pub fn ctx_create_instance(
+    mut state: CombaseBState, clsid: Guid, iid: Guid, outer_va: u64, out_va: u64
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if clsid != CLSID_OBJECT_CONTEXT { return .None }
+    if ctx_clear_out_ptr(state, out_va).is_err() { return .Some(E_POINTER) }
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    .Some(create_guest_object_context(mut state, iid, out_va))
+}
+
+/// Class-factory entry point for `CLSID_ObjectContext`.
+pub fn ctx_factory_create(
+    mut state: CombaseBState, clsid: Guid, iid_va: u64, outer_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, out_va).is_err() { return E_POINTER }
+    let .Some(iid) = ctx_read_guid_checked(state, iid_va) else { return E_INVALIDARG }
+    ctx_create_instance(mut state, clsid, iid, outer_va, out_va) ?? CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn create_guest_object_context(
+    mut state: CombaseBState, iid: Guid, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if state.ctx_objs.len() >= MAX_OBJECT_CONTEXTS { return E_OUTOFMEMORY }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let raw_id = gen_guid(mut state)
+    let ctx_id = if raw_id == GUID_ZERO { CTX_FALLBACK_GUID } else { raw_id }
+    let v = state.vtables
+    let base = alloc_shell_4(mut state, v.ctx_obj, v.ctx_cb, v.ctx_thd, v.ctx_id)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    if state.ctx_objs.contains(base) {
+        free_scratch(mut state, base)
+        return E_UNEXPECTED
+    }
+    state.ctx_objs.insert(base, GuestCtxEntry {
+        com_refs: 1u32, pins: 0u32, dead: false, base_ptr: base, context_id: ctx_id,
+        flags: 0u32, apartment: .None, marshaler_va: 0u64, props: Vec.new()
+    })
+    let sc = alloc_scratch(mut state, 16u64)
+    if sc == 0u64 {
+        let _ = ctx_obj_release(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_guid(sc, iid)
+    let hr = ctx_obj_qi_base(mut state, base, sc, out_va)
+    free_scratch(mut state, sc)
+    let _ = ctx_obj_release(mut state, base)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// GuestObjectContext (CObjectContext) 4 COM vtables
+// ---------------------------------------------------------------------------
+
+priv fn ctx_obj_qi_base(
+    mut state: CombaseBState, base: u64, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, ppv_va).is_err() { return E_POINTER }
+    if !ctx_obj_is_live(state, base) { return E_INVALIDARG }
+    let .Some(iid) = ctx_read_guid_checked(state, riid_va) else { return E_INVALIDARG }
+    let offset: u64 = if iid == IID_IUNKNOWN || iid == IID_ICONTEXT
+        || iid == IID_IOBJ_CONTEXT || iid == IID_ISTD_OBJECT_CONTEXT
+    {
+        0u64
+    } else if iid == IID_ICONTEXT_CALLBACK {
+        8u64
+    } else if iid == IID_ICOM_THREADING_INFO {
+        16u64
+    } else if iid == IID_IGET_CONTEXT_ID {
+        24u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if !ctx_obj_acquire(mut state, base) { return E_INVALIDARG }
+    if ctx_write_out_ptr(state, ppv_va, base + offset).is_err() {
+        let _ = ctx_obj_release(mut state, base)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn ctx_set_property(
+    mut state: CombaseBState, base: u64, rpolicy_id_va: u64, flags: u32, p_unk: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if !ctx_obj_is_live(state, base) { return E_INVALIDARG }
+    if p_unk == 0u64 || !ctx_is_valid_interface(state, p_unk) { return E_INVALIDARG }
+    let .Some(policy_id) = ctx_read_guid_checked(state, rpolicy_id_va) else { return E_INVALIDARG }
+    if state.ctx_objs.get_view(base) is .Some(e) {
+        if (e.flags & CTXFLAG_FROZEN) != 0u32 { return E_FAIL }
+        for i in 0u64..e.props.len() {
+            if e.props[i].policy_id == policy_id { return E_FAIL }
+        }
+        if e.props.len() >= MAX_CONTEXT_PROPS { return E_OUTOFMEMORY }
+    } else {
+        return E_INVALIDARG
+    }
+    let _ = ctx_obj_pin(mut state, base)
+    let ret = com_retain(mut state, p_unk)
+    ctx_obj_unpin(mut state, base)
+    let held_va = match ret {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let .Some(e) = state.ctx_objs.remove(base) else {
+        com_release(mut state, held_va)
+        return E_INVALIDARG
+    }
+    if e.dead {
+        state.ctx_objs.insert(base, move e)
+        com_release(mut state, held_va)
+        return E_INVALIDARG
+    }
+    if (e.flags & CTXFLAG_FROZEN) != 0u32 {
+        state.ctx_objs.insert(base, move e)
+        com_release(mut state, held_va)
+        return E_FAIL
+    }
+    for i in 0u64..e.props.len() {
+        if e.props[i].policy_id == policy_id {
+            state.ctx_objs.insert(base, move e)
+            com_release(mut state, held_va)
+            return E_FAIL
+        }
+    }
+    if e.props.len() >= MAX_CONTEXT_PROPS {
+        state.ctx_objs.insert(base, move e)
+        com_release(mut state, held_va)
+        return E_OUTOFMEMORY
+    }
+    e.props.push(StoredProp { policy_id, flags, unk_va: held_va })
+    state.ctx_objs.insert(base, move e)
+    S_OK
+}
+
+priv fn ctx_remove_property(
+    mut state: CombaseBState, base: u64, rpolicy_id_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if !ctx_obj_is_live(state, base) { return E_INVALIDARG }
+    let .Some(policy_id) = ctx_read_guid_checked(state, rpolicy_id_va) else { return E_INVALIDARG }
+    let .Some(e) = state.ctx_objs.remove(base) else { return E_INVALIDARG }
+    if (e.flags & CTXFLAG_FROZEN) != 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return E_FAIL
+    }
+    let removed_va: u64 = 0u64
+    let next: Vec<StoredProp> = Vec.with_capacity(e.props.len())
+    for i in 0u64..e.props.len() {
+        if removed_va == 0u64 && e.props[i].policy_id == policy_id {
+            removed_va = e.props[i].unk_va
+        } else {
+            next.push(e.props[i])
+        }
+    }
+    e.props = move next
+    state.ctx_objs.insert(base, move e)
+    com_release(mut state, removed_va)
+    S_OK
+}
+
+priv fn ctx_get_property(
+    mut state: CombaseBState, base: u64, rguid_va: u64, p_flags_va: u64, pp_unk_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, pp_unk_va).is_err() { return E_POINTER }
+    if !ctx_obj_is_live(state, base) { return E_INVALIDARG }
+    let .Some(policy_id) = ctx_read_guid_checked(state, rguid_va) else { return E_INVALIDARG }
+    if p_flags_va == 0u64 || wire_check(state, p_flags_va, 4u64, true).is_err() {
+        return E_INVALIDARG
+    }
+    let found_flags: u32 = 0u32
+    let found_va: u64 = 0u64
+    if state.ctx_objs.get_view(base) is .Some(e) {
+        for i in 0u64..e.props.len() {
+            if e.props[i].policy_id == policy_id {
+                found_flags = e.props[i].flags
+                found_va = e.props[i].unk_va
+                break
+            }
+        }
+    }
+    if found_va != 0u64 {
+        let caller_ref = match com_retain(mut state, found_va) {
+            .Ok(r) => r
+            .Err(hr) => return hr
+        }
+        if wire_check(state, p_flags_va, 4u64, true).is_err()
+            || wire_check(state, pp_unk_va, 8u64, true).is_err()
+        {
+            com_release(mut state, caller_ref)
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u32(p_flags_va, found_flags)
+        port_guest_mem.GuestMemSys.wr_u64(pp_unk_va, caller_ref)
+    }
+    S_OK
+}
+
+priv fn retain_prop_list(
+    mut state: CombaseBState, snap: [StoredProp]
+) -> Result<Vec<StoredProp>, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let owned: Vec<StoredProp> = Vec.with_capacity(snap.len())
+    for i in 0u64..snap.len() {
+        let p = snap[i]
+        match com_retain(mut state, p.unk_va) {
+            .Ok(r) => owned.push(StoredProp { policy_id: p.policy_id, flags: p.flags, unk_va: r })
+            .Err(hr) => {
+                for j in 0u64..owned.len() { com_release(mut state, owned[j].unk_va) }
+                return .Err(hr)
+            }
+        }
+    }
+    .Ok(move owned)
+}
+
+priv fn ctx_enum_props(
+    mut state: CombaseBState, base: u64, pp_enum_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, pp_enum_va).is_err() { return E_POINTER }
+    let .Some(e) = state.ctx_objs.get_cloned(base) else { return E_INVALIDARG }
+    if e.com_refs == 0u32 { return E_INVALIDARG }
+    let owned = match retain_prop_list(mut state, e.props.view_of()) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let enum_ptr = match create_enum_context_props(mut state, move owned, 0u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if ctx_write_out_ptr(state, pp_enum_va, enum_ptr).is_err() {
+        let _ = enum_props_release(mut state, enum_ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn ctx_freeze(
+    mut state: CombaseBState, base: u64
+) -> i32 needs { CombaseBHost } {
+    let .Some(e) = state.ctx_objs.remove(base) else { return E_INVALIDARG }
+    if e.com_refs == 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return E_INVALIDARG
+    }
+    if (e.flags & CTXFLAG_FROZEN) != 0u32 {
+        state.ctx_objs.insert(base, move e)
+        return S_OK
+    }
+    let .Some(apt) = CombaseBHost.current_apartment_id() else {
+        state.ctx_objs.insert(base, move e)
+        return CO_E_NOTINITIALIZED
+    }
+    e.apartment = .Some(apt)
+    e.flags = e.flags | CTXFLAG_FROZEN
+    state.ctx_objs.insert(base, move e)
+    S_OK
+}
+
+priv fn ctx_set_marshaler(
+    mut state: CombaseBState, base: u64, m_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if !ctx_obj_is_live(state, base) { return E_INVALIDARG }
+    if m_va != 0u64 && !ctx_is_valid_interface(state, m_va) { return E_INVALIDARG }
+    if state.ctx_objs.get_view(base) is .Some(e) {
+        if (e.flags & CTXFLAG_FROZEN) != 0u32 { return E_UNEXPECTED }
+    } else {
+        return E_INVALIDARG
+    }
+    let next_va: u64 = 0u64
+    if m_va != 0u64 {
+        let _ = ctx_obj_pin(mut state, base)
+        let r = com_retain(mut state, m_va)
+        ctx_obj_unpin(mut state, base)
+        next_va = match r {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    let .Some(e) = state.ctx_objs.remove(base) else {
+        com_release(mut state, next_va)
+        return E_INVALIDARG
+    }
+    if e.dead {
+        state.ctx_objs.insert(base, move e)
+        com_release(mut state, next_va)
+        return E_INVALIDARG
+    }
+    if (e.flags & CTXFLAG_FROZEN) != 0u32 {
+        state.ctx_objs.insert(base, move e)
+        com_release(mut state, next_va)
+        return E_UNEXPECTED
+    }
+    let prev = e.marshaler_va
+    e.marshaler_va = next_va
+    state.ctx_objs.insert(base, move e)
+    com_release(mut state, prev)
+    S_OK
+}
+
+priv fn ctx_get_marshaler(
+    mut state: CombaseBState, base: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, out_va).is_err() { return E_POINTER }
+    let .Some(e) = state.ctx_objs.get_view(base) else { return E_INVALIDARG }
+    if e.com_refs == 0u32 { return E_INVALIDARG }
+    let m_va = e.marshaler_va
+    if m_va != 0u64 {
+        let caller_ref = match com_retain(mut state, m_va) {
+            .Ok(r) => r
+            .Err(hr) => return hr
+        }
+        if ctx_write_out_ptr(state, out_va, caller_ref).is_err() {
+            com_release(mut state, caller_ref)
+            return E_POINTER
+        }
+    }
+    S_OK
+}
+
+priv fn ctx_obj_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(ctx_obj_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(ctx_obj_add_ref(mut state, base))
+        2u64 => res_u32(ctx_obj_release(mut state, base))
+        3u64 => res_i32(ctx_set_property(mut state, base, a.rdx, a.u32(2u64), a.r9))
+        4u64 => res_i32(ctx_remove_property(mut state, base, a.rdx))
+        5u64 => res_i32(ctx_get_property(mut state, base, a.rdx, a.r8, a.r9))
+        6u64 => res_i32(ctx_enum_props(mut state, base, a.rdx))
+        7u64 => res_i32(ctx_freeze(mut state, base))
+        8u64 => res_i32(guest_ctx_internal_callback(mut state, base, a.rdx, a.r8, a.r9, a.i32(4u64), 0u64))
+        9u64 => res_i32(ctx_set_marshaler(mut state, base, a.rdx))
+        10u64 => res_i32(ctx_get_marshaler(mut state, base, a.rdx))
+        11u64 => {
+            let .Some(e) = state.ctx_objs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { state.ctx_objs.insert(base, move e); return res_i32(E_INVALIDARG) }
+            if (e.flags & CTXFLAG_FROZEN) != 0u32 { state.ctx_objs.insert(base, move e); return res_i32(E_UNEXPECTED) }
+            e.flags = e.flags | a.u32(1u64)
+            state.ctx_objs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        12u64 => {
+            let .Some(e) = state.ctx_objs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { state.ctx_objs.insert(base, move e); return res_i32(E_INVALIDARG) }
+            if (e.flags & CTXFLAG_FROZEN) != 0u32 { state.ctx_objs.insert(base, move e); return res_i32(E_UNEXPECTED) }
+            e.flags = e.flags & (0xFFFF_FFFFu32 ^ a.u32(1u64))
+            state.ctx_objs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        13u64 => {
+            let .Some(e) = state.ctx_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            res_i32(hr_status(ctx_write_u32_checked(state, a.rdx, e.flags)))
+        }
+        14u64 => res_i32(ctx_freeze(mut state, base))
+        15u64 => res_i32(guest_ctx_internal_callback(mut state, base, a.rdx, a.r8, a.r9, a.i32(4u64), a.arg(5u64)))
+        _ => .Unimplemented
+    }
+}
+
+priv fn ctx_cb_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 8u64 {
+        if slot == 0u64 { let _ = ctx_clear_out_ptr(state, a.r8); return res_i32(E_INVALIDARG) }
+        return res_i32(0i32)
+    }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(ctx_obj_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(ctx_obj_add_ref(mut state, base))
+        2u64 => res_u32(ctx_obj_release(mut state, base))
+        3u64 => {
+            if !ctx_obj_is_live(state, base) || a.rdx == 0u64 { return res_i32(E_INVALIDARG) }
+            res_i32(guest_ctx_internal_callback(mut state, base, a.rdx, a.r8, a.r9, a.i32(4u64), a.arg(5u64)))
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn ctx_thd_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 16u64 {
+        if slot == 0u64 { let _ = ctx_clear_out_ptr(state, a.r8); return res_i32(E_INVALIDARG) }
+        return res_i32(0i32)
+    }
+    let base = a.rcx - 16u64
+    match slot {
+        0u64 => res_i32(ctx_obj_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(ctx_obj_add_ref(mut state, base))
+        2u64 => res_u32(ctx_obj_release(mut state, base))
+        3u64 => {
+            if !ctx_obj_is_live(state, base) || a.rdx == 0u64 { return res_i32(E_INVALIDARG) }
+            let .Some((apt, _)) = CombaseBHost.co_get_apartment_type() else { return res_i32(E_FAIL) }
+            res_i32(hr_status(ctx_write_i32_checked(state, a.rdx, apt)))
+        }
+        4u64 => {
+            if !ctx_obj_is_live(state, base) || a.rdx == 0u64 { return res_i32(E_INVALIDARG) }
+            let .Some((apt, _)) = CombaseBHost.co_get_apartment_type() else { return res_i32(E_FAIL) }
+            let thd_type: i32 = if apt == APTTYPE_STA || apt == APTTYPE_MAINSTA {
+                1i32
+            } else if apt == APTTYPE_MTA {
+                0i32
+            } else {
+                return res_i32(E_FAIL)
+            }
+            res_i32(hr_status(ctx_write_i32_checked(state, a.rdx, thd_type)))
+        }
+        5u64 => {
+            if !ctx_obj_is_live(state, base) { return res_i32(E_INVALIDARG) }
+            let g = current_logical_tid(mut state)
+            if ctx_write_guid_checked(state, a.rdx, g).is_err() { return res_i32(E_INVALIDARG) }
+            res_i32(S_OK)
+        }
+        6u64 => {
+            if !ctx_obj_is_live(state, base) { return res_i32(E_INVALIDARG) }
+            let .Some(g) = ctx_read_guid_checked(state, a.rdx) else { return res_i32(E_INVALIDARG) }
+            state.logical_tids.insert(current_tid(), g)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn ctx_id_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 24u64 {
+        if slot == 0u64 { let _ = ctx_clear_out_ptr(state, a.r8); return res_i32(E_INVALIDARG) }
+        return res_i32(0i32)
+    }
+    let base = a.rcx - 24u64
+    match slot {
+        0u64 => res_i32(ctx_obj_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(ctx_obj_add_ref(mut state, base))
+        2u64 => res_u32(ctx_obj_release(mut state, base))
+        3u64 => {
+            let .Some(e) = state.ctx_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            res_i32(hr_status(ctx_write_guid_checked(state, a.rdx, e.context_id)))
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumContextProps (CEnumContextProps)
+// ---------------------------------------------------------------------------
+
+priv fn create_enum_context_props(
+    mut state: CombaseBState, move items: Vec<StoredProp>, index: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if state.enum_props.len() >= MAX_ENUM_PROPS || !ensure_vtables(mut state) {
+        for i in 0u64..items.len() { com_release(mut state, items[i].unk_va) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let base = alloc_shell_1(mut state, state.vtables.enum_props)
+    if base == 0u64 {
+        for i in 0u64..items.len() { com_release(mut state, items[i].unk_va) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.enum_props.insert(base, EnumPropsEntry {
+        com_refs: 1u32, pins: 0u32, items: move items, index
+    })
+    .Ok(base)
+}
+
+priv fn enum_props_release(
+    mut state: CombaseBState, ptr: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(e) = state.enum_props.remove(ptr) else { return 0u32 }
+    if e.com_refs == std.u32.MAX {
+        state.enum_props.insert(ptr, move e)
+        return std.u32.MAX
+    }
+    if e.com_refs <= 1u32 {
+        let items = e.items
+        free_scratch(mut state, ptr)
+        for i in 0u64..items.len() { com_release(mut state, items[i].unk_va) }
+        return 0u32
+    }
+    let rem = e.com_refs - 1u32
+    e.com_refs = rem
+    state.enum_props.insert(ptr, move e)
+    rem
+}
+
+priv fn enum_props_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let ptr = a.rcx
+    match slot {
+        0u64 => {
+            if ctx_clear_out_ptr(state, a.r8).is_err() { return res_i32(E_POINTER) }
+            if !enum_props_is_live(state, ptr) { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = ctx_read_guid_checked(state, a.rdx) else { return res_i32(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_IENUM_CONTEXT_PROPS { return res_i32(E_NOINTERFACE) }
+            let .Some(e) = state.enum_props.remove(ptr) else { return res_i32(E_INVALIDARG) }
+            let .Some(next) = checked_add32(e.com_refs, 1u32) else {
+                state.enum_props.insert(ptr, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            e.com_refs = next
+            state.enum_props.insert(ptr, move e)
+            if ctx_write_out_ptr(state, a.r8, ptr).is_err() {
+                let _ = enum_props_release(mut state, ptr)
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        1u64 => {
+            let .Some(e) = state.enum_props.remove(ptr) else { return res_u32(0u32) }
+            let next = sat_add32(e.com_refs, 1u32)
+            e.com_refs = next
+            state.enum_props.insert(ptr, move e)
+            res_u32(next)
+        }
+        2u64 => res_u32(enum_props_release(mut state, ptr))
+        3u64 => {
+            let celt = a.u32(1u64)
+            let p_props = a.r8
+            let pcelt_fetched = a.r9
+            if !enum_props_is_live(state, ptr) { return res_i32(E_INVALIDARG) }
+            if pcelt_fetched != 0u64 && ctx_write_u32_checked(state, pcelt_fetched, 0u32).is_err() {
+                return res_i32(E_POINTER)
+            }
+            if celt > 1u32 && pcelt_fetched == 0u64 { return res_i32(E_INVALIDARG) }
+            if celt == 0u32 { return res_i32(S_OK) }
+            let want = if celt.to_u64() < MAX_CONTEXT_PROPS { celt.to_u64() } else { MAX_CONTEXT_PROPS }
+            let .Some(byte_len) = checked_mul64(want, CONTEXT_PROP_SIZE) else { return res_i32(E_INVALIDARG) }
+            if p_props == 0u64 || wire_check(state, p_props, byte_len, true).is_err() {
+                return res_i32(E_POINTER)
+            }
+            let .Some(e) = state.enum_props.remove(ptr) else { return res_i32(E_INVALIDARG) }
+            let avail = sat_sub64(e.items.len(), e.index)
+            let take = if want < avail { want } else { avail }
+            let batch: Vec<StoredProp> = Vec.with_capacity(take)
+            for i in 0u64..take { batch.push(e.items[e.index + i]) }
+            e.index += take
+            state.enum_props.insert(ptr, move e)
+            let retained = match retain_prop_list(mut state, batch.view_of()) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            let write_bytes = retained.len() * CONTEXT_PROP_SIZE
+            if (write_bytes > 0u64 && wire_check(state, p_props, write_bytes, true).is_err())
+                || (pcelt_fetched != 0u64 && wire_check(state, pcelt_fetched, 4u64, true).is_err())
+            {
+                for i in 0u64..retained.len() { com_release(mut state, retained[i].unk_va) }
+                return res_i32(E_POINTER)
+            }
+            let fetched = retained.len().to_u32()
+            for i in 0u64..retained.len() {
+                let dst = p_props + i * CONTEXT_PROP_SIZE
+                let p = retained[i]
+                let _ = guest_write_guid(dst, p.policy_id)
+                port_guest_mem.GuestMemSys.wr_u32(dst + 16u64, p.flags)
+                port_guest_mem.GuestMemSys.wr_u32(dst + 20u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u64(dst + 24u64, p.unk_va)
+            }
+            if pcelt_fetched != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcelt_fetched, fetched) }
+            res_i32(if fetched == celt { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let celt = a.u32(1u64).to_u64()
+            let .Some(e) = state.enum_props.remove(ptr) else { return res_i32(E_INVALIDARG) }
+            let avail = sat_sub64(e.items.len(), e.index)
+            let step = if celt < avail { celt } else { avail }
+            e.index += step
+            state.enum_props.insert(ptr, move e)
+            res_i32(if step == celt { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(e) = state.enum_props.remove(ptr) else { return res_i32(E_INVALIDARG) }
+            e.index = 0u64
+            state.enum_props.insert(ptr, move e)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            if ctx_clear_out_ptr(state, a.rdx).is_err() { return res_i32(E_POINTER) }
+            let .Some(e) = state.enum_props.get_cloned(ptr) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            let owned = match retain_prop_list(mut state, e.items.view_of()) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            let cloned = match create_enum_context_props(mut state, move owned, e.index) {
+                .Ok(p) => p
+                .Err(hr) => return res_i32(hr)
+            }
+            if ctx_write_out_ptr(state, a.rdx, cloned).is_err() {
+                let _ = enum_props_release(mut state, cloned)
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        7u64 => {
+            let .Some(e) = state.enum_props.get_view(ptr) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            if ctx_write_u32_checked(state, a.rdx, e.items.len().to_u32()).is_err() {
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}

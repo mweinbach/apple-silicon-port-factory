@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/ole_tls.rs. Layout from Wine
+// 12.0-rc2 dlls/combase/{combase_private.h,combase.c} and include/winternl.h.
+// Copyright 2005 Juan Lang and 2005-06 Robert Shearman for CodeWeavers.
+
+/// Win64 TEB view of COM's per-thread `TlsData` mirror (`InternalTlsAllocData`,
+/// `CleanupTlsOleState`) and synchronization helpers (`ole_tls_*`).
+namespace win32_combase_b
+
+// Exact Win64 TlsData field offsets (total size OLE_TLS_DATA_SIZE = 0x150 = 336).
+priv const TLS_OFF_ERROR_INFO: u64 = 0x008u64
+priv const TLS_OFF_SEQUENCE: u64 = 0x010u64
+priv const TLS_OFF_FLAGS: u64 = 0x014u64
+priv const TLS_OFF_COM_REFS: u64 = 0x020u64
+priv const TLS_OFF_OLE_REFS: u64 = 0x024u64
+priv const TLS_OFF_CONTEXT: u64 = 0x048u64      // 72
+priv const TLS_OFF_CALL_STATE: u64 = 0x050u64   // 80
+priv const TLS_OFF_CALL_CTRL: u64 = 0x0B0u64    // 176
+priv const TLS_OFF_STATE: u64 = 0x118u64        // 280
+priv const TLS_OFF_SPIES: u64 = 0x120u64        // 288
+priv const TLS_OFF_CANCEL_COUNT: u64 = 0x134u64 // 308
+priv const TLS_OFF_SURROGATES: u64 = 0x148u64   // 328
+
+priv fn tls_own_valid(state: CombaseBState, tid: u64, write: bool) -> u64 needs { CombaseBHost } {
+    let .Some(p) = state.tls_views.lookup(tid) else { return 0u64 }
+    if p == 0u64 { return 0u64 }
+    if raw_heap_size(state, p) != .Some(OLE_TLS_DATA_SIZE) { return 0u64 }
+    if wire_check(state, p, OLE_TLS_DATA_SIZE, write).is_err() { return 0u64 }
+    p
+}
+
+priv fn tls_matches_teb(p: u64) -> bool needs { CombaseBHost } {
+    if p == 0u64 { return false }
+    CombaseBHost.teb_get_reserved_for_ole(false) == .Some(p)
+}
+
+/// Write `surrogates` list head at `TlsData + 0x148` when installed in TEB.
+pub fn ole_tls_set_surrogates(
+    state: CombaseBState, head: u64
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = tls_own_valid(state, current_tid(), true)
+    if !tls_matches_teb(p) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_SURROGATES, head)
+    true
+}
+
+/// Read `CAptCallCtrl*` at `TlsData + 0xB0`.
+pub fn ole_tls_read_call_ctrl(
+    state: CombaseBState
+) -> CallCtrlSlot needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    let .Some(p) = state.tls_views.lookup(tid) else { return .Uninstalled }
+    if p == 0u64 || !tls_matches_teb(p) { return .Uninstalled }
+    if raw_heap_size(state, p) != .Some(OLE_TLS_DATA_SIZE)
+        || wire_check(state, p, OLE_TLS_DATA_SIZE, false).is_err()
+    {
+        return .Inaccessible
+    }
+    .Value(port_guest_mem.GuestMemSys.rd_u64(p + TLS_OFF_CALL_CTRL))
+}
+
+/// Write `CAptCallCtrl*` at `TlsData + 0xB0` when installed in TEB.
+pub fn ole_tls_set_call_ctrl(
+    state: CombaseBState, ctrl: u64
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = tls_own_valid(state, current_tid(), true)
+    if !tls_matches_teb(p) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_CALL_CTRL, ctrl)
+    true
+}
+
+/// Clear `CAptCallCtrl*` at `TlsData + 0xB0` if `expected == 0` or matches.
+pub fn ole_tls_clear_call_ctrl(
+    state: CombaseBState, expected: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = tls_own_valid(state, current_tid(), true)
+    if !tls_matches_teb(p) { return }
+    let cur = port_guest_mem.GuestMemSys.rd_u64(p + TLS_OFF_CALL_CTRL)
+    if expected == 0u64 || cur == expected {
+        port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_CALL_CTRL, 0u64)
+    }
+}
+
+/// Refresh all mirrored `TlsData` fields for the current thread.
+pub fn ole_tls_refresh(
+    state: CombaseBState
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = tls_own_valid(state, current_tid(), true)
+    if p == 0u64 { return }
+    let snap = CombaseBHost.ole32_thread_snapshot()
+    port_guest_mem.GuestMemSys.wr_u32(p + TLS_OFF_COM_REFS, snap.com_refs)
+    port_guest_mem.GuestMemSys.wr_u32(p + TLS_OFF_OLE_REFS, snap.ole_refs)
+    port_guest_mem.GuestMemSys.wr_u32(p + TLS_OFF_FLAGS, snap.model)
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_STATE, snap.state)
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_ERROR_INFO, CombaseBHost.current_error_system_object())
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_CALL_STATE, CombaseBHost.current_call_context())
+    port_guest_mem.GuestMemSys.wr_u32(p + TLS_OFF_CANCEL_COUNT, CombaseBHost.current_call_cancel_depth())
+    let tok = current_context_token_effective(state) ?? 0u64
+    port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_CONTEXT, tok)
+    if CombaseBHost.current_call_ctrl_mirror() is .Some(ctrl) {
+        if port_guest_mem.GuestMemSys.rd_u64(p + TLS_OFF_CALL_CTRL) == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(p + TLS_OFF_CALL_CTRL, ctrl)
+        }
+    }
+}
+
+/// Update `TlsData.sequence` (`+0x10`) for the current thread.
+pub fn ole_tls_record_sequence(
+    state: CombaseBState, seq: u32
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let p = tls_own_valid(state, current_tid(), true)
+    if p == 0u64 { return }
+    port_guest_mem.GuestMemSys.wr_u32(p + TLS_OFF_SEQUENCE, seq)
+}
+
+/// `HRESULT WINAPI InternalTlsAllocData(void **out)`.
+pub fn internal_tls_alloc_data(
+    mut state: CombaseBState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, out_va, 8u64, true).is_err() {
+        return E_POINTER
+    }
+    if CombaseBHost.thread_state_closing() {
+        return E_UNEXPECTED
+    }
+    let .Some(installed) = CombaseBHost.teb_get_reserved_for_ole(true) else {
+        return CO_E_NOT_SUPPORTED
+    }
+    let tid = current_tid()
+    let own = state.tls_views.lookup(tid) ?? 0u64
+    if installed != 0u64 && installed != own {
+        return CO_E_NOT_SUPPORTED
+    }
+    let block: u64 = if own == 0u64 {
+        let p = raw_heap_alloc(mut state, OLE_TLS_DATA_SIZE, true)
+        if p == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            return E_OUTOFMEMORY
+        }
+        let head = p + TLS_OFF_SPIES
+        port_guest_mem.GuestMemSys.wr_u64(head, head)
+        port_guest_mem.GuestMemSys.wr_u64(head + 8u64, head)
+        state.tls_views.insert(tid, p)
+        if !state.heap_ptrs.contains(p) {
+            let _ = state.tls_host_owned.insert(p)
+        }
+        p
+    } else {
+        if raw_heap_size(state, own) != .Some(OLE_TLS_DATA_SIZE)
+            || wire_check(state, own, OLE_TLS_DATA_SIZE, true).is_err()
+        {
+            return E_UNEXPECTED
+        }
+        own
+    }
+    CombaseBHost.teb_set_reserved_for_ole(block)
+    ole_tls_refresh(state)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, block)
+    S_OK
+}
+
+/// `void WINAPI CleanupTlsOleState(void *address)`.
+pub fn cleanup_tls_ole_state(
+    mut state: CombaseBState, addr_va: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    let p = state.tls_views.lookup(tid) ?? 0u64
+    if addr_va != 0u64 && (p == 0u64 || addr_va != p) {
+        return
+    }
+    if p != 0u64 {
+        if CombaseBHost.teb_get_reserved_for_ole(false) == .Some(p) {
+            CombaseBHost.teb_set_reserved_for_ole(0u64)
+        }
+        let _ = state.tls_views.remove(tid)
+        let _ = state.tls_host_owned.remove(p)
+        let _ = raw_heap_free(mut state, p)
+        CombaseBHost.surrogate500_clear()
+    }
+    CombaseBHost.wait_cleanup_tls()
+}

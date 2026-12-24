@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/ctx171.rs (guest-local retail
+// Windows 10/11 x64 combase.dll CRpcCall / IPolicySet / service-domain exports
+// and DcomChannelSetHResult replacing Wine 12 stub entries in
+// db/wine12_exports.tsv).
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// Policy engine (`CRpcCall`, `IPolicySet`, `determine_policy_set`,
+/// `deliver_policy_events`), context-switch scopes, `CoPushServiceDomain`,
+/// `CoPopServiceDomain`, and `DcomChannelSetHResult`.
+namespace win32_combase_b
+
+priv const CTXTYPE_CALL: u32 = 0x0001u32
+priv const CTXTYPE_ENTER: u32 = 0x0002u32
+priv const CTXTYPE_LEAVE: u32 = 0x0004u32
+priv const CTXTYPE_RETURN: u32 = 0x0008u32
+priv const CTXTYPE_VALID_MASK: u32 = 0x000Fu32
+
+priv const CALLTYPE_SYNCCALL: u32 = 1u32
+priv const CALLTYPE_SYNCENTER: u32 = 2u32
+priv const CALLTYPE_SYNCLEAVE: u32 = 3u32
+priv const CALLTYPE_SYNCRETURN: u32 = 4u32
+priv const CALLSOURCE_CROSSCTX: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// CRpcCall (ICall / IRpcCall / ICallInfo)
+// ---------------------------------------------------------------------------
+
+priv fn policy_call_create(
+    mut state: CombaseBState, meta: PolicyCallMeta
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.policy_calls.len() >= MAX_CALL_OBJECTS || !ensure_vtables(mut state) {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let v = state.vtables
+    let base = alloc_shell_3(mut state, v.policy_call, v.policy_rpc, v.policy_info)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    state.policy_calls.insert(base, PolicyCallEntry {
+        com_refs: 1u32, pins: 0u32, identity: meta.identity, iid: meta.iid,
+        p_message: meta.p_message, i_method: meta.i_method & 0x7FFFu32,
+        call_source: meta.call_source, nullified_hr: S_OK, server_hr: meta.server_hr
+    })
+    .Ok(base)
+}
+
+priv fn policy_call_add_ref(mut state: CombaseBState, base: u64) -> u32 {
+    let .Some(e) = state.policy_calls.lookup(base) else { return 0u32 }
+    if e.com_refs == 0u32 { return 0u32 }
+    let next = sat_add32(e.com_refs, 1u32)
+    e.com_refs = next
+    state.policy_calls.insert(base, e)
+    next
+}
+
+priv fn policy_call_release(
+    mut state: CombaseBState, base: u64
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.policy_calls.lookup(base) else { return 0u32 }
+    if e.com_refs == std.u32.MAX { return std.u32.MAX }
+    if e.com_refs <= 1u32 {
+        e.com_refs = 0u32
+        if e.pins == 0u32 {
+            let _ = state.policy_calls.remove(base)
+            free_scratch(mut state, base)
+        } else {
+            state.policy_calls.insert(base, e)
+        }
+        return 0u32
+    }
+    let rem = e.com_refs - 1u32
+    e.com_refs = rem
+    state.policy_calls.insert(base, e)
+    rem
+}
+
+priv fn policy_call_qi_base(
+    mut state: CombaseBState, base: u64, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, ppv_va).is_err() { return E_POINTER }
+    if !policy_call_is_live(state, base) { return E_INVALIDARG }
+    let .Some(iid) = ctx_read_guid_checked(state, riid_va) else { return E_INVALIDARG }
+    let offset: u64 = if iid == IID_IUNKNOWN || iid == IID_ICALL {
+        0u64
+    } else if iid == IID_IRPC_CALL {
+        8u64
+    } else if iid == IID_ICALL_INFO {
+        16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(e) = state.policy_calls.lookup(base) else { return E_INVALIDARG }
+    let .Some(next) = checked_add32(e.com_refs, 1u32) else { return E_INVALIDARG }
+    e.com_refs = next
+    state.policy_calls.insert(base, e)
+    if ctx_write_out_ptr(state, ppv_va, base + offset).is_err() {
+        let _ = policy_call_release(mut state, base)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn policy_call_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(policy_call_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(policy_call_add_ref(mut state, base))
+        2u64 => res_u32(policy_call_release(mut state, base))
+        3u64 => {
+            let .Some(e) = state.policy_calls.lookup(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            let pp_id = a.rdx
+            let p_iid = a.r8
+            let p_meth = a.r9
+            let p_hr = a.arg(4u64)
+            if (pp_id != 0u64 && wire_check(state, pp_id, 8u64, true).is_err())
+                || (p_iid != 0u64 && wire_check(state, p_iid, 16u64, true).is_err())
+                || (p_meth != 0u64 && wire_check(state, p_meth, 4u64, true).is_err())
+                || (p_hr != 0u64 && wire_check(state, p_hr, 4u64, true).is_err())
+            {
+                return res_i32(E_POINTER)
+            }
+            if pp_id != 0u64 { port_guest_mem.GuestMemSys.wr_u64(pp_id, e.identity) }
+            if p_iid != 0u64 { let _ = guest_write_guid(p_iid, e.iid) }
+            if p_meth != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_meth, e.i_method) }
+            if p_hr != 0u64 { port_guest_mem.GuestMemSys.wr_u32(p_hr, e.nullified_hr.cast_unsigned()) }
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(e) = state.policy_calls.lookup(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            if e.nullified_hr == S_OK {
+                e.nullified_hr = a.i32(1u64)
+                state.policy_calls.insert(base, e)
+            }
+            res_i32(S_OK)
+        }
+        5u64 => {
+            let .Some(e) = state.policy_calls.lookup(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            if a.rdx == 0u64 { return res_i32(S_OK) }
+            if wire_check(state, a.rdx, 4u64, true).is_err() { return res_i32(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, e.server_hr.cast_unsigned())
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn policy_rpc_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 8u64 {
+        if slot == 0u64 || slot == 3u64 { let _ = ctx_clear_out_ptr(state, if slot == 0u64 { a.r8 } else { a.rdx }) }
+        return res_i32(if slot == 1u64 || slot == 2u64 { 0i32 } else { E_INVALIDARG })
+    }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(policy_call_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(policy_call_add_ref(mut state, base))
+        2u64 => res_u32(policy_call_release(mut state, base))
+        3u64 => {
+            if ctx_clear_out_ptr(state, a.rdx).is_err() { return res_i32(E_POINTER) }
+            let .Some(e) = state.policy_calls.lookup(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, e.p_message)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn policy_info_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if a.rcx < 16u64 {
+        if slot == 0u64 { let _ = ctx_clear_out_ptr(state, a.r8) }
+        return res_i32(if slot == 1u64 || slot == 2u64 { 0i32 } else { E_INVALIDARG })
+    }
+    let base = a.rcx - 16u64
+    match slot {
+        0u64 => res_i32(policy_call_qi_base(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(policy_call_add_ref(mut state, base))
+        2u64 => res_u32(policy_call_release(mut state, base))
+        3u64 => {
+            if a.rdx == 0u64 || wire_check(state, a.rdx, 4u64, true).is_err() { return res_i32(E_POINTER) }
+            let .Some(e) = state.policy_calls.lookup(base) else { return res_i32(E_INVALIDARG) }
+            if e.com_refs == 0u32 { return res_i32(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, e.call_source)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPolicySet (CPolicySet)
+// ---------------------------------------------------------------------------
+
+priv fn policy_set_create(
+    mut state: CombaseBState
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.policy_sets.len() >= MAX_POLICY_SETS || !ensure_vtables(mut state) {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let base = alloc_shell_1(mut state, state.vtables.policy_set)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    state.policy_sets.insert(base, PolicySetEntry {
+        com_refs: 1u32, pins: 0u32, dead: false, frozen: false, entries: Vec.new()
+    })
+    .Ok(base)
+}
+
+priv fn policy_set_release(
+    mut state: CombaseBState, base: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if base == 0u64 { return 0u32 }
+    let .Some(e) = state.policy_sets.remove(base) else { return 0u32 }
+    if e.com_refs == std.u32.MAX {
+        state.policy_sets.insert(base, move e)
+        return std.u32.MAX
+    }
+    if e.com_refs <= 1u32 {
+        let was_live = e.com_refs == 1u32
+        e.com_refs = 0u32
+        e.dead = true
+        let entries = e.entries
+        e.entries = Vec.new()
+        if e.pins == 0u32 {
+            free_scratch(mut state, base)
+        } else {
+            state.policy_sets.insert(base, move e)
+        }
+        if was_live {
+            for i in 0u64..entries.len() { com_release(mut state, entries[i].policy_va) }
+        }
+        return 0u32
+    }
+    let rem = e.com_refs - 1u32
+    e.com_refs = rem
+    state.policy_sets.insert(base, move e)
+    rem
+}
+
+priv fn policy_set_add_policy(
+    mut state: CombaseBState, base: u64, ctx_event: u32, rguid_va: u64, p_unk: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if !policy_set_is_live(state, base) { return E_INVALIDARG }
+    let .Some(policy_id) = ctx_read_guid_checked(state, rguid_va) else { return E_INVALIDARG }
+    if p_unk == 0u64 || !ctx_is_valid_interface(state, p_unk) { return E_INVALIDARG }
+    if (ctx_event & CTXTYPE_VALID_MASK) == 0u32
+        || (ctx_event & (0xFFFF_FFFFu32 ^ CTXTYPE_VALID_MASK)) != 0u32
+    {
+        return E_INVALIDARG
+    }
+    if state.policy_sets.get_view(base) is .Some(e) {
+        if e.frozen { return E_FAIL }
+        for i in 0u64..e.entries.len() {
+            if e.entries[i].policy_id == policy_id && (e.entries[i].ctx_event & ctx_event) != 0u32 {
+                return E_FAIL
+            }
+        }
+        if e.entries.len() >= MAX_POLICIES_PER_SET { return E_OUTOFMEMORY }
+    } else {
+        return E_INVALIDARG
+    }
+    let policy_va = match com_qi_raw(mut state, p_unk, IID_IPOLICY) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let slots_ok = ((ctx_event & CTXTYPE_CALL) == 0u32 || validate_com_method(state, policy_va, 3u64).is_ok())
+        && ((ctx_event & CTXTYPE_ENTER) == 0u32 || validate_com_method(state, policy_va, 4u64).is_ok())
+        && ((ctx_event & CTXTYPE_LEAVE) == 0u32 || validate_com_method(state, policy_va, 5u64).is_ok())
+        && ((ctx_event & CTXTYPE_RETURN) == 0u32 || validate_com_method(state, policy_va, 6u64).is_ok())
+    if !slots_ok {
+        com_release(mut state, policy_va)
+        return E_POINTER
+    }
+    let .Some(e) = state.policy_sets.remove(base) else {
+        com_release(mut state, policy_va)
+        return E_INVALIDARG
+    }
+    if e.dead {
+        state.policy_sets.insert(base, move e)
+        com_release(mut state, policy_va)
+        return E_INVALIDARG
+    }
+    if e.frozen {
+        state.policy_sets.insert(base, move e)
+        com_release(mut state, policy_va)
+        return E_FAIL
+    }
+    for i in 0u64..e.entries.len() {
+        if e.entries[i].policy_id == policy_id && (e.entries[i].ctx_event & ctx_event) != 0u32 {
+            state.policy_sets.insert(base, move e)
+            com_release(mut state, policy_va)
+            return E_FAIL
+        }
+    }
+    if e.entries.len() >= MAX_POLICIES_PER_SET {
+        state.policy_sets.insert(base, move e)
+        com_release(mut state, policy_va)
+        return E_OUTOFMEMORY
+    }
+    e.entries.push(PolicyItem { ctx_event, policy_id, policy_va })
+    state.policy_sets.insert(base, move e)
+    S_OK
+}
+
+priv fn policy_set_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if ctx_clear_out_ptr(state, a.r8).is_err() { return res_i32(E_POINTER) }
+            if !policy_set_is_live(state, base) { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = ctx_read_guid_checked(state, a.rdx) else { return res_i32(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_IPOLICY_SET { return res_i32(E_NOINTERFACE) }
+            let .Some(e) = state.policy_sets.remove(base) else { return res_i32(E_INVALIDARG) }
+            let .Some(next) = checked_add32(e.com_refs, 1u32) else {
+                state.policy_sets.insert(base, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            e.com_refs = next
+            state.policy_sets.insert(base, move e)
+            if ctx_write_out_ptr(state, a.r8, base).is_err() {
+                let _ = policy_set_release(mut state, base)
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        1u64 => {
+            let .Some(e) = state.policy_sets.remove(base) else { return res_u32(0u32) }
+            let next = sat_add32(e.com_refs, 1u32)
+            e.com_refs = next
+            state.policy_sets.insert(base, move e)
+            res_u32(next)
+        }
+        2u64 => res_u32(policy_set_release(mut state, base))
+        3u64 => res_i32(policy_set_add_policy(mut state, base, a.u32(1u64), a.r8, a.r9))
+        _ => .Unimplemented
+    }
+}
+
+priv fn snapshot_ctx_prop_unks(state: CombaseBState, ctx: CtxTarget) -> Vec<u64> {
+    let .Guest(base) = ctx else { return Vec.new() }
+    let .Some(e) = state.ctx_objs.get_view(base) else { return Vec.new() }
+    let out: Vec<u64> = Vec.with_capacity(e.props.len())
+    for i in 0u64..e.props.len() { out.push(e.props[i].unk_va) }
+    out
+}
+
+priv fn determine_policy_set(
+    mut state: CombaseBState, client_ctx: CtxTarget, server_ctx: CtxTarget
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let ps_va = match policy_set_create(mut state) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = S_OK
+    let srv_props = snapshot_ctx_prop_unks(state, server_ctx)
+    for i in 0u64..srv_props.len() {
+        if hr >= 0i32 {
+            if com_qi_raw(mut state, srv_props[i], IID_IPOLICY_MAKER) is .Ok(maker_va) {
+                let args: [u64; 3] = [ps_va, ctx_target_ptr(client_ctx), ctx_target_ptr(server_ctx)]
+                hr = match com_call_hr(mut state, maker_va, 5u64, args) {
+                    .Ok(h) => h
+                    .Err(h) => h
+                }
+                com_release(mut state, maker_va)
+            }
+        }
+    }
+    let cli_props = snapshot_ctx_prop_unks(state, client_ctx)
+    for i in 0u64..cli_props.len() {
+        if hr >= 0i32 {
+            if com_qi_raw(mut state, cli_props[i], IID_IPOLICY_MAKER) is .Ok(maker_va) {
+                let args: [u64; 3] = [ps_va, ctx_target_ptr(client_ctx), ctx_target_ptr(server_ctx)]
+                hr = match com_call_hr(mut state, maker_va, 3u64, args) {
+                    .Ok(h) => h
+                    .Err(h) => h
+                }
+                com_release(mut state, maker_va)
+            }
+        }
+    }
+    if hr < 0i32 {
+        let _ = policy_set_release(mut state, ps_va)
+        return .Err(hr)
+    }
+    if state.policy_sets.remove(ps_va) is .Some(e) {
+        e.frozen = true
+        state.policy_sets.insert(ps_va, move e)
+    }
+    .Ok(ps_va)
+}
+
+priv fn deliver_policy_events(
+    mut state: CombaseBState, ps_va: u64, call_type: u32, meta: PolicyCallMeta
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ps_va == 0u64 { return S_OK }
+    let (mask, slot, reverse) = match call_type {
+        1u32 => (CTXTYPE_CALL, 3u64, false)
+        2u32 => (CTXTYPE_ENTER, 4u64, false)
+        3u32 => (CTXTYPE_LEAVE, 5u64, true)
+        4u32 => (CTXTYPE_RETURN, 6u64, true)
+        _ => return E_UNEXPECTED
+    }
+    let targets: Vec<u64> = Vec.new()
+    if state.policy_sets.get_view(ps_va) is .Some(e) {
+        for i in 0u64..e.entries.len() {
+            if (e.entries[i].ctx_event & mask) != 0u32 {
+                targets.push(e.entries[i].policy_va)
+            }
+        }
+    }
+    if targets.is_empty() { return S_OK }
+    if reverse {
+        let rev: Vec<u64> = Vec.with_capacity(targets.len())
+        let i = targets.len()
+        while i > 0u64 { i -= 1u64; rev.push(targets[i]) }
+        targets = move rev
+    }
+    let call_va = match policy_call_create(mut state, meta) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let final_hr = S_OK
+    for i in 0u64..targets.len() {
+        if final_hr >= 0i32 {
+            let args: [u64; 1] = [call_va]
+            let hr = match com_call_hr(mut state, targets[i], slot, args) {
+                .Ok(h) => h
+                .Err(h) => h
+            }
+            if hr < 0i32 {
+                final_hr = hr
+                if state.policy_calls.lookup(call_va) is .Some(ce) {
+                    if ce.nullified_hr == S_OK {
+                        let cm = ce
+                        cm.nullified_hr = hr
+                        state.policy_calls.insert(call_va, cm)
+                    }
+                }
+            }
+        }
+    }
+    if state.policy_calls.lookup(call_va) is .Some(ce) {
+        let cm = ce
+        if final_hr >= 0i32 && cm.nullified_hr < 0i32 { final_hr = cm.nullified_hr }
+        cm.p_message = 0u64
+        state.policy_calls.insert(call_va, cm)
+    }
+    let _ = policy_call_release(mut state, call_va)
+    final_hr
+}
+
+// ---------------------------------------------------------------------------
+// Context switching & service-domain enter/leave
+// ---------------------------------------------------------------------------
+
+priv fn switch_thread_context(
+    mut state: CombaseBState, next: Option<CtxTarget>
+) -> Option<CtxTarget> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let tid = current_tid()
+    let prev = state.active_ctx.remove(tid)
+    if next is .Some(n) { state.active_ctx.insert(tid, n) }
+    ole_tls_refresh(state)
+    prev
+}
+
+@derive(Copy, Eq, Show)
+priv struct CallbackScope {
+    same_ctx: bool
+    start_apt: ApartmentId
+    start_epoch: u64
+    ps_va: u64
+    saved_ctx: Option<CtxTarget>
+}
+
+priv fn perform_callback_begin(
+    mut state: CombaseBState, target: CtxTarget
+) -> Result<CallbackScope, i32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(start_apt) = CombaseBHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
+    let .Some(client) = current_active_context_target(state) else { return .Err(CO_E_NOTINITIALIZED) }
+    if cb_depth_enter(mut state) is .Err(hr) { return .Err(hr) }
+    if ctx_target_ptr(client) == ctx_target_ptr(target) {
+        return .Ok(CallbackScope {
+            same_ctx: true, start_apt, start_epoch: 0u64, ps_va: 0u64, saved_ctx: .None
+        })
+    }
+    let start_epoch = thread_uninit_epoch_get(state)
+    let ps_va = match determine_policy_set(mut state, client, target) {
+        .Ok(p) => p
+        .Err(hr) => { cb_depth_leave(mut state); return .Err(hr) }
+    }
+    if thread_uninit_epoch_get(state) != start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(start_apt)
+    {
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(CO_E_NOTINITIALIZED)
+    }
+    let meta = PolicyCallMeta {}
+    let call_hr = deliver_policy_events(mut state, ps_va, CALLTYPE_SYNCCALL, meta)
+    if call_hr < 0i32 {
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(call_hr)
+    }
+    if thread_uninit_epoch_get(state) != start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(start_apt)
+    {
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(CO_E_NOTINITIALIZED)
+    }
+    if ctx_target_acquire(mut state, target) is .Err(hr) {
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(hr)
+    }
+    let saved = switch_thread_context(mut state, .Some(target))
+    let enter_hr = deliver_policy_events(mut state, ps_va, CALLTYPE_SYNCENTER, meta)
+    if thread_uninit_epoch_get(state) != start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(start_apt)
+    {
+        if saved is .Some(sc) { ctx_target_release(mut state, sc) }
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(if enter_hr < 0i32 { enter_hr } else { CO_E_NOTINITIALIZED })
+    }
+    if enter_hr < 0i32 {
+        let _ = deliver_policy_events(mut state, ps_va, CALLTYPE_SYNCLEAVE, meta)
+        if thread_uninit_epoch_get(state) == start_epoch
+            && CombaseBHost.current_apartment_id() == .Some(start_apt)
+        {
+            if switch_thread_context(mut state, saved) is .Some(prev) {
+                ctx_target_release(mut state, prev)
+            }
+            let _ = deliver_policy_events(mut state, ps_va, CALLTYPE_SYNCRETURN, meta)
+        } else {
+            if saved is .Some(sc) { ctx_target_release(mut state, sc) }
+        }
+        let _ = policy_set_release(mut state, ps_va)
+        cb_depth_leave(mut state)
+        return .Err(enter_hr)
+    }
+    .Ok(CallbackScope { same_ctx: false, start_apt, start_epoch, ps_va, saved_ctx: saved })
+}
+
+priv fn perform_callback_end(
+    mut state: CombaseBState, scope: CallbackScope, body_hr: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if scope.same_ctx {
+        cb_depth_leave(mut state)
+        return body_hr
+    }
+    if thread_uninit_epoch_get(state) != scope.start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(scope.start_apt)
+    {
+        if scope.saved_ctx is .Some(sc) { ctx_target_release(mut state, sc) }
+        let _ = policy_set_release(mut state, scope.ps_va)
+        cb_depth_leave(mut state)
+        return body_hr
+    }
+    let meta = PolicyCallMeta {}
+    let leave_hr = deliver_policy_events(mut state, scope.ps_va, CALLTYPE_SYNCLEAVE, meta)
+    if thread_uninit_epoch_get(state) != scope.start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(scope.start_apt)
+    {
+        if scope.saved_ctx is .Some(sc) { ctx_target_release(mut state, sc) }
+        let _ = policy_set_release(mut state, scope.ps_va)
+        cb_depth_leave(mut state)
+        return if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }
+    }
+    if switch_thread_context(mut state, scope.saved_ctx) is .Some(prev) {
+        ctx_target_release(mut state, prev)
+    }
+    let ret_hr = deliver_policy_events(mut state, scope.ps_va, CALLTYPE_SYNCRETURN, meta)
+    let _ = policy_set_release(mut state, scope.ps_va)
+    cb_depth_leave(mut state)
+    if body_hr < 0i32 { body_hr } else if leave_hr < 0i32 { leave_hr } else { ret_hr }
+}
+
+priv fn enter_service_domain_target(
+    mut state: CombaseBState, target: CtxTarget
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if CombaseBHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let .Some(client) = current_active_context_target(state) else { return CO_E_NOTINITIALIZED }
+    if ctx_target_ptr(client) == ctx_target_ptr(target) { return E_INVALIDARG }
+    let tid = current_tid()
+    let depth = match state.service_domains.get_view(tid) {
+        .Some(s) => s.len()
+        .None => 0u64
+    }
+    if depth >= MAX_SERVICE_DOMAIN_DEPTH { return E_OUTOFMEMORY }
+    let scope = match perform_callback_begin(mut state, target) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    if ctx_target_acquire(mut state, target) is .Err(hr) {
+        let _ = perform_callback_end(mut state, scope, hr)
+        return hr
+    }
+    let stack = state.service_domains.remove(tid) ?? Vec.new()
+    if stack.len() >= MAX_SERVICE_DOMAIN_DEPTH {
+        state.service_domains.insert(tid, move stack)
+        ctx_target_release(mut state, target)
+        let _ = perform_callback_end(mut state, scope, E_OUTOFMEMORY)
+        return E_OUTOFMEMORY
+    }
+    stack.push(ServiceDomainFrame {
+        saved_ctx: scope.saved_ctx, server_ctx: target, policy_set_va: scope.ps_va
+    })
+    state.service_domains.insert(tid, move stack)
+    cb_depth_leave(mut state)
+    S_OK
+}
+
+priv fn guest_ctx_internal_callback(
+    mut state: CombaseBState,
+    base: u64, pfn_va: u64, p_param: u64, riid_va: u64, _i_method: i32, _p_unk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(e) = state.ctx_objs.get_view(base) else { return E_INVALIDARG }
+    if e.com_refs == 0u32 || (e.flags & CTXFLAG_FROZEN) == 0u32 { return E_INVALIDARG }
+    let .Some(target_apt) = e.apartment else { return E_INVALIDARG }
+    let .Some(cur_apt) = CombaseBHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    if target_apt != cur_apt { return RPC_E_WRONG_THREAD }
+    if riid_va != 0u64 && ctx_read_guid_checked(state, riid_va).is_none() { return E_INVALIDARG }
+    let _ = ctx_obj_pin(mut state, base)
+    let target = CtxTarget.Guest(base)
+    let hr: i32 = if pfn_va == 0u64 {
+        enter_service_domain_target(mut state, target)
+    } else {
+        match ctx_validate_callback_fn(pfn_va) {
+            .Err(eh) => eh
+            .Ok(cb) => match perform_callback_begin(mut state, target) {
+                .Err(eh) => eh
+                .Ok(scope) => {
+                    let args: [u64; 1] = [p_param]
+                    let body_hr = match CombaseBHost.call_guest(cb, args) {
+                        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                        .None => E_POINTER
+                    }
+                    perform_callback_end(mut state, scope, body_hr)
+                }
+            }
+        }
+    }
+    ctx_obj_unpin(mut state, base)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Exported Service Domain APIs & DcomChannelSetHResult
+// ---------------------------------------------------------------------------
+
+/// `HRESULT WINAPI CoPushServiceDomain(IObjContext *pObjCtx)`.
+pub fn co_push_service_domain(
+    mut state: CombaseBState, p_obj_ctx: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p_obj_ctx == 0u64 || !ctx_is_valid_interface(state, p_obj_ctx) { return E_INVALIDARG }
+    let .Some(def_tok) = CombaseBHost.default_apartment_context_token() else {
+        return CO_E_NOTINITIALIZED
+    }
+    if p_obj_ctx == def_tok {
+        return enter_service_domain_target(mut state, .Default(def_tok))
+    }
+    if ctx_obj_is_live(state, p_obj_ctx) {
+        let sc = alloc_scratch(mut state, 16u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_write_guid(sc, GUID_ZERO)
+        let hr = guest_ctx_internal_callback(mut state, p_obj_ctx, 0u64, 0u64, sc, -1i32, 0u64)
+        free_scratch(mut state, sc)
+        return hr
+    }
+    let sc = alloc_scratch(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(sc, GUID_ZERO)
+    let args: [u64; 4] = [0u64, 0u64, sc, std.u32.MAX.to_u64()]
+    let hr = match com_call_hr(mut state, p_obj_ctx, 8u64, args) {
+        .Ok(h) => h
+        .Err(h) => h
+    }
+    free_scratch(mut state, sc)
+    hr
+}
+
+/// `HRESULT WINAPI CoPopServiceDomain(IObjContext **ppObjCtx)`.
+pub fn co_pop_service_domain(
+    mut state: CombaseBState, pp_obj_ctx: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if pp_obj_ctx == 0u64 || wire_check(state, pp_obj_ctx, 8u64, true).is_err() {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj_ctx, 0u64)
+    let .Some(start_apt) = CombaseBHost.current_apartment_id() else { return CONTEXT_E_NOCONTEXT }
+    let .Some(current) = current_active_context_target(state) else { return CONTEXT_E_NOCONTEXT }
+    let start_epoch = thread_uninit_epoch_get(state)
+    let tid = current_tid()
+    let stack = state.service_domains.remove(tid) ?? Vec.new()
+    if stack.is_empty() {
+        state.service_domains.insert(tid, move stack)
+        return CONTEXT_E_NOCONTEXT
+    }
+    let top = stack[stack.len() - 1u64]
+    if ctx_target_ptr(top.server_ctx) != ctx_target_ptr(current) {
+        state.service_domains.insert(tid, move stack)
+        return CONTEXT_E_NOCONTEXT
+    }
+    let _ = (try stack.pop()).ok()
+    state.service_domains.insert(tid, move stack)
+
+    if ctx_target_acquire(mut state, top.server_ctx) is .Err(hr) {
+        let _ = policy_set_release(mut state, top.policy_set_va)
+        if top.saved_ctx is .Some(sc) { ctx_target_release(mut state, sc) }
+        ctx_target_release(mut state, top.server_ctx)
+        return hr
+    }
+    let meta = PolicyCallMeta {}
+    let leave_hr = deliver_policy_events(mut state, top.policy_set_va, CALLTYPE_SYNCLEAVE, meta)
+    if thread_uninit_epoch_get(state) != start_epoch
+        || CombaseBHost.current_apartment_id() != .Some(start_apt)
+    {
+        if top.saved_ctx is .Some(sc) { ctx_target_release(mut state, sc) }
+        ctx_target_release(mut state, top.server_ctx)
+        let _ = policy_set_release(mut state, top.policy_set_va)
+        ctx_target_release(mut state, top.server_ctx)
+        return if leave_hr < 0i32 { leave_hr } else { CO_E_NOTINITIALIZED }
+    }
+    if switch_thread_context(mut state, top.saved_ctx) is .Some(prev) {
+        ctx_target_release(mut state, prev)
+    }
+    ctx_target_release(mut state, top.server_ctx)
+    let ret_hr = deliver_policy_events(mut state, top.policy_set_va, CALLTYPE_SYNCRETURN, meta)
+    let _ = policy_set_release(mut state, top.policy_set_va)
+    let final_hr = if leave_hr < 0i32 { leave_hr } else { ret_hr }
+    if final_hr < 0i32 {
+        ctx_target_release(mut state, top.server_ctx)
+        return final_hr
+    }
+    if wire_check(state, pp_obj_ctx, 8u64, true).is_err() {
+        ctx_target_release(mut state, top.server_ctx)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj_ctx, ctx_target_ptr(top.server_ctx))
+    S_OK
+}
+
+/// `HRESULT WINAPI DcomChannelSetHResult(LPVOID pvReserved, ULONG *pulReserved, HRESULT appsHR)`.
+pub fn dcom_channel_set_hresult(
+    mut state: CombaseBState, pv_reserved: u64, pul_reserved: u64, apps_hr: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if pv_reserved == 0u64 {
+        if pul_reserved != 0u64 { return E_INVALIDARG }
+        if apps_hr == S_OK { return S_OK }
+        if CombaseBHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+        let tid = current_tid()
+        let tok: u64 = match state.active_server_calls.get_view(tid) {
+            .Some(s) => if s.is_empty() { 0u64 } else { s[s.len() - 1u64] }
+            .None => 0u64
+        }
+        if tok == 0u64 { return RPC_E_CALL_COMPLETE }
+        if !ctx_call_update_hr(mut state, tok, apps_hr) { return E_UNEXPECTED }
+        return S_OK
+    }
+    if wire_check(state, pv_reserved, 8u64, false).is_err() { return E_POINTER }
+    let call_handle = port_guest_mem.GuestMemSys.rd_u64(pv_reserved)
+    if call_handle == 0u64 || apps_hr == S_OK { return S_OK }
+    if !ctx_call_update_hr(mut state, call_handle, apps_hr) { return E_INVALIDARG }
+    S_OK
+}

@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/malloc.rs. Adapted from Wine
+// 12.0-rc2 dlls/combase/malloc.c, dlls/ole32/tests/compobj.c, and
+// include/objidl.idl.
+// Copyright 1997 Marcus Meissner.
+
+/// Task allocator and `IMallocSpy` registration (`CoRegisterMallocSpy`,
+/// `CoRevokeMallocSpy`) plus public spy-aware allocator hooks
+/// (`malloc_{owns,extent,alloc,free,realloc,get_size,did_alloc,heap_minimize}`).
+namespace win32_combase_b
+
+@derive(Copy, Eq, Show)
+priv struct SpyOp {
+    spy_va: u64
+    request: u64
+    has_raw: bool
+    raw: u64
+}
+
+priv fn spy_op_tracked(op: SpyOp) -> u64 { if op.has_raw { 1u64 } else { 0u64 } }
+priv fn spy_op_actual(op: SpyOp) -> u64 { if op.has_raw { op.raw } else { op.request } }
+
+priv fn spy_begin(mut state: CombaseBState, request: u64) -> Option<SpyOp> needs { CombaseBHost } {
+    if CombaseBHost.shadow_heap_on() { return .None }
+    let .Some(spy) = state.malloc_spy.clone() else { return .None }
+    let spy_va = spy.spy_va
+    let (has_raw, raw) = match spy.blocks.lookup(request) {
+        .Some(b) => (true, b.raw)
+        .None => (false, 0u64)
+    }
+    spy.active += 1u64
+    state.malloc_spy = .Some(move spy)
+    .Some(SpyOp { spy_va, request, has_raw, raw })
+}
+
+priv fn spy_end(mut state: CombaseBState) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(spy) = state.malloc_spy.clone() else { return }
+    spy.active = sat_sub64(spy.active, 1u64)
+    if spy.active == 0u64 && spy.revoke_pending && spy.blocks.len() == 0u64 {
+        let va = spy.spy_va
+        state.malloc_spy = .None
+        com_release(mut state, va)
+    } else {
+        state.malloc_spy = .Some(move spy)
+    }
+}
+
+priv fn spy_forget(mut state: CombaseBState, op: SpyOp) {
+    if !op.has_raw { return }
+    if state.malloc_spy.clone() is .Some(spy) {
+        let _ = spy.blocks.remove(op.request)
+        state.malloc_spy = .Some(move spy)
+    }
+}
+
+priv fn spy_invoke(
+    mut state: CombaseBState, op: SpyOp, slot: u64, args: [u64]
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    (com_call_raw(mut state, op.spy_va, slot, args)).ok() ?? 0u64
+}
+
+priv fn spy_pre_ptr(
+    mut state: CombaseBState, op: SpyOp, slot: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let args: [u64; 2] = [op.request, spy_op_tracked(op)]
+    spy_invoke(mut state, op, slot, args)
+}
+
+priv fn spy_publish(
+    mut state: CombaseBState, raw: u64, size: u64, visible: u64, requested: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if raw == 0u64 { return 0u64 }
+    let fits = if visible != 0u64 {
+        match checked_sub64(visible, raw) {
+            .Some(off) => match checked_add64(off, requested) {
+                .Some(end) => end <= size
+                .None => false
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    if fits {
+        if state.malloc_spy.clone() is .Some(spy) {
+            spy.blocks.insert(visible, SpyBlock { raw, requested })
+            state.malloc_spy = .Some(move spy)
+            return visible
+        }
+    }
+    let _ = raw_heap_free(mut state, raw)
+    0u64
+}
+
+/// `HRESULT WINAPI CoRegisterMallocSpy(LPMALLOCSPY pMallocSpy)`.
+pub fn co_register_malloc_spy(
+    mut state: CombaseBState, object_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if object_va == 0u64 { return E_INVALIDARG }
+    if state.malloc_spy.is_some() { return CO_E_OBJISREG }
+    let .Ok(spy_va) = com_observer(mut state, object_va, IID_IMALLOC_SPY, 14u64) else {
+        return E_INVALIDARG
+    }
+    if state.malloc_spy.is_some() {
+        com_release(mut state, spy_va)
+        return CO_E_OBJISREG
+    }
+    state.malloc_spy = .Some(MallocSpyState {
+        spy_va,
+        blocks: Map.new(),
+        active: 0u64,
+        revoke_pending: false,
+    })
+    S_OK
+}
+
+/// `HRESULT WINAPI CoRevokeMallocSpy(void)`.
+pub fn co_revoke_malloc_spy(
+    mut state: CombaseBState
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(spy) = state.malloc_spy.clone() else { return CO_E_OBJNOTREG }
+    if spy.active != 0u64 || spy.blocks.len() != 0u64 {
+        spy.revoke_pending = true
+        state.malloc_spy = .Some(move spy)
+        return E_ACCESSDENIED
+    }
+    let va = spy.spy_va
+    state.malloc_spy = .None
+    com_release(mut state, va)
+    S_OK
+}
+
+/// Return `true` iff `p` is tracked by the active `IMallocSpy` or process heap.
+pub fn malloc_owns(state: CombaseBState, p: u64) -> bool needs { CombaseBHost } {
+    malloc_extent(state, p).is_some()
+}
+
+/// Return requested extent of `p` without invoking untrusted `IMallocSpy::GetSize`.
+pub fn malloc_extent(state: CombaseBState, p: u64) -> Option<u64> needs { CombaseBHost } {
+    if !CombaseBHost.shadow_heap_on() {
+        if state.malloc_spy.clone() is .Some(spy) {
+            if spy.blocks.lookup(p) is .Some(b) {
+                return .Some(b.requested)
+            }
+        }
+    }
+    raw_heap_size(state, p)
+}
+
+/// Spy-aware `CoTaskMemAlloc` implementation.
+pub fn malloc_alloc(
+    mut state: CombaseBState, requested: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(op) = spy_begin(mut state, 0u64) else {
+        return raw_heap_alloc(mut state, requested, false)
+    }
+    let pre_args: [u64; 1] = [requested]
+    let size = spy_invoke(mut state, op, 3u64, pre_args)
+    if size < requested {
+        spy_end(mut state)
+        return 0u64
+    }
+    let raw = raw_heap_alloc(mut state, size, false)
+    let post_args: [u64; 1] = [raw]
+    let visible = spy_invoke(mut state, op, 4u64, post_args)
+    let out = spy_publish(mut state, raw, size, visible, requested)
+    spy_end(mut state)
+    out
+}
+
+/// Spy-aware `CoTaskMemFree` implementation.
+pub fn malloc_free(
+    mut state: CombaseBState, p: u64
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p == 0u64 { return }
+    let .Some(op) = spy_begin(mut state, p) else {
+        let _ = raw_heap_free(mut state, p)
+        return
+    }
+    let actual = spy_pre_ptr(mut state, op, 5u64)
+    if actual == spy_op_actual(op) && raw_heap_free(mut state, actual) {
+        spy_forget(mut state, op)
+    }
+    let post_args: [u64; 1] = [spy_op_tracked(op)]
+    let _ = spy_invoke(mut state, op, 6u64, post_args)
+    spy_end(mut state)
+}
+
+priv fn malloc_resize(
+    mut state: CombaseBState, p: u64, size: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p == 0u64 {
+        raw_heap_alloc(mut state, size, false)
+    } else if size == 0u64 {
+        let _ = raw_heap_free(mut state, p)
+        0u64
+    } else {
+        raw_heap_realloc(mut state, p, size, false)
+    }
+}
+
+/// Spy-aware `CoTaskMemRealloc` implementation.
+pub fn malloc_realloc(
+    mut state: CombaseBState, p: u64, requested: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(op) = spy_begin(mut state, p) else {
+        return malloc_resize(mut state, p, requested)
+    }
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 {
+        spy_end(mut state)
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc, p)
+    let pre_args: [u64; 4] = [p, requested, sc, spy_op_tracked(op)]
+    let size = spy_invoke(mut state, op, 7u64, pre_args)
+    let actual = port_guest_mem.GuestMemSys.rd_u64(sc)
+    free_scratch(mut state, sc)
+    if actual != spy_op_actual(op) || size < requested {
+        spy_end(mut state)
+        return 0u64
+    }
+    if requested == 0u64 && actual != 0u64 {
+        if raw_heap_free(mut state, actual) {
+            spy_forget(mut state, op)
+        }
+        let post0: [u64; 2] = [0u64, spy_op_tracked(op)]
+        let _ = spy_invoke(mut state, op, 8u64, post0)
+        spy_end(mut state)
+        return 0u64
+    }
+    let raw = malloc_resize(mut state, actual, size)
+    if raw != 0u64 {
+        spy_forget(mut state, op)
+    }
+    let post_args: [u64; 2] = [raw, spy_op_tracked(op)]
+    let visible = spy_invoke(mut state, op, 8u64, post_args)
+    let out = spy_publish(mut state, raw, size, visible, requested)
+    spy_end(mut state)
+    out
+}
+
+/// Spy-aware `IMalloc::GetSize`.
+pub fn malloc_get_size(
+    mut state: CombaseBState, p: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p == 0u64 { return std.u64.MAX }
+    let .Some(op) = spy_begin(mut state, p) else {
+        return raw_heap_size(state, p) ?? std.u64.MAX
+    }
+    let actual = spy_pre_ptr(mut state, op, 9u64)
+    let size = if actual == spy_op_actual(op) {
+        raw_heap_size(state, actual) ?? std.u64.MAX
+    } else {
+        std.u64.MAX
+    }
+    let post_args: [u64; 2] = [size, spy_op_tracked(op)]
+    let out = spy_invoke(mut state, op, 10u64, post_args)
+    spy_end(mut state)
+    out
+}
+
+/// Spy-aware `IMalloc::DidAlloc`.
+pub fn malloc_did_alloc(
+    mut state: CombaseBState, p: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p == 0u64 { return -1i32 }
+    let .Some(op) = spy_begin(mut state, p) else {
+        return if raw_heap_owns(state, p) { 1i32 } else { 0i32 }
+    }
+    let actual = spy_pre_ptr(mut state, op, 11u64)
+    let allocated = if actual == spy_op_actual(op) && raw_heap_owns(state, actual) { 1u64 } else { 0u64 }
+    let post_args: [u64; 3] = [actual, spy_op_tracked(op), allocated]
+    let out = (spy_invoke(mut state, op, 12u64, post_args) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    spy_end(mut state)
+    out
+}
+
+/// Spy-aware `IMalloc::HeapMinimize`.
+pub fn malloc_heap_minimize(
+    mut state: CombaseBState
+) needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let .Some(op) = spy_begin(mut state, 0u64) else { return }
+    let empty: [u64; 0] = []
+    let _ = spy_invoke(mut state, op, 13u64, empty)
+    let _ = spy_invoke(mut state, op, 14u64, empty)
+    spy_end(mut state)
+}

@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/{bitmap,cancel,cleanup58,
+// com52,ctx171,interface,light187,malloc,ole_tls,registration}.rs (Wine
+// 12.0-rc2 dlls/ole32/tests/{marshal,usrmarshal,compobj}.c).
+// Copyright 1997 Marcus Meissner, 2004-2008 Robert Shearman for CodeWeavers,
+// 2005 Juan Lang, 2009 Huw Davies, and the Wine project authors.
+
+/// Unit tests for `win32_combase_b` (slot `0x17`, 46 `combase.dll` exports).
+namespace win32_combase_b
+
+// Mock guest-memory control block offsets (128 bytes at `cfg_va`):
+// +0:  tid (u64)
+// +8:  apt_id (u64, 0 = uninitialized)
+// +16: teb_reserved_for_ole (u64)
+// +24: def_ctx_token (u64)
+// +32: call_ctx (u64)
+// +40: cancel_depth (u32), +44: ro_flags (u32)
+// +48: last_error (u32), +52: installed_rei_count (u32)
+// +56: last_rei_hr (u32), +60: stream_pos (u32)
+// +64: stream_buf_va (u64)
+// +72: stream_len (u32), +76: bmp_handle (u32)
+// +80: pal_handle (u32), +84: deleted_handle (u32)
+// +88: mock_obj_refs (u32), +92: mock_cb_count (u32)
+// +96: mock_cb_ctx (u64)
+// +104: mock_cancel_calls (u32), +108: mock_test_hr (u32)
+// +112: mock_spy_pre_alloc (u32), +116: ndr_init_calls (u32)
+// +120: mock_obj_va (u64)
+
+priv const FN_OBJ_QI: u64 = 0x1001_0000u64
+priv const FN_OBJ_ADDREF: u64 = 0x1001_0010u64
+priv const FN_OBJ_RELEASE: u64 = 0x1001_0020u64
+priv const FN_OBJ_ONDISC: u64 = 0x1001_0030u64
+priv const FN_OBJ_CANCEL: u64 = 0x1001_0040u64
+priv const FN_OBJ_TEST_CANCEL: u64 = 0x1001_0050u64
+priv const FN_STM_READ: u64 = 0x1002_0000u64
+priv const FN_STM_WRITE: u64 = 0x1002_0010u64
+priv const FN_STM_NOOP: u64 = 0x1002_0020u64
+priv const FN_SPY_PRE_ALLOC: u64 = 0x1003_0000u64
+priv const FN_SPY_POST_ALLOC: u64 = 0x1003_0010u64
+priv const FN_SPY_PRE_FREE: u64 = 0x1003_0020u64
+priv const FN_SPY_NOOP: u64 = 0x1003_0030u64
+priv const FN_CHAN_GETDEST: u64 = 0x1004_0000u64
+
+priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr != 0u64 && addr >= 0x1000u64 && is_valid_guest_span(addr, len)
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va == FN_OBJ_QI || fn_va == FN_OBJ_ADDREF || fn_va == FN_OBJ_RELEASE
+            || fn_va == FN_OBJ_ONDISC || fn_va == FN_OBJ_CANCEL || fn_va == FN_OBJ_TEST_CANCEL
+            || fn_va == FN_STM_READ || fn_va == FN_STM_WRITE || fn_va == FN_STM_NOOP
+            || fn_va == FN_SPY_PRE_ALLOC || fn_va == FN_SPY_POST_ALLOC
+            || fn_va == FN_SPY_PRE_FREE || fn_va == FN_SPY_NOOP || fn_va == FN_CHAN_GETDEST
+    }
+    fn is_valid_callback_fn(fn_va: u64) -> bool { fn_va == FN_STM_NOOP }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == FN_OBJ_QI {
+            let this = args[0u64]
+            let riid_va = args[1u64]
+            let ppv_va = args[2u64]
+            let .Some(iid) = guest_read_guid(riid_va) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if iid == IID_IUNKNOWN || iid == IID_ICANCEL_METHOD_CALLS || iid == IID_IMALLOC_SPY {
+                let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 88u64) + 1u32
+                port_guest_mem.GuestMemSys.wr_u32(cfg_va + 88u64, r)
+                port_guest_mem.GuestMemSys.wr_u64(ppv_va, this)
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+            return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_OBJ_ADDREF {
+            let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 88u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 88u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == FN_OBJ_RELEASE {
+            let r = sat_sub32(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 88u64), 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 88u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == FN_OBJ_ONDISC {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 92u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 92u64, c)
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 96u64, args[1u64])
+            return .Some(0u64)
+        }
+        if fn_va == FN_OBJ_CANCEL {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 104u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 104u64, c)
+            return .Some(0u64)
+        }
+        if fn_va == FN_OBJ_TEST_CANCEL {
+            return .Some(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 108u64).to_u64())
+        }
+        if fn_va == FN_STM_WRITE {
+            let src = args[1u64]
+            let cb = args[2u64]
+            let pcb = args[3u64]
+            let pos = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 60u64).to_u64()
+            let buf = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 64u64)
+            port_guest_mem.GuestMemSys.copy(buf + pos, src, cb)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 60u64, (pos + cb).to_u32())
+            if pos + cb > port_guest_mem.GuestMemSys.rd_u32(cfg_va + 72u64).to_u64() {
+                port_guest_mem.GuestMemSys.wr_u32(cfg_va + 72u64, (pos + cb).to_u32())
+            }
+            if pcb != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcb, cb.to_u32()) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_STM_READ {
+            let dst = args[1u64]
+            let cb = args[2u64]
+            let pcb = args[3u64]
+            let pos = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 60u64).to_u64()
+            let len = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 72u64).to_u64()
+            let avail = sat_sub64(len, pos)
+            let take = if cb < avail { cb } else { avail }
+            let buf = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 64u64)
+            if take > 0u64 { port_guest_mem.GuestMemSys.copy(dst, buf + pos, take) }
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 60u64, (pos + take).to_u32())
+            if pcb != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcb, take.to_u32()) }
+            return .Some(if take == cb { 0u64 } else { 1u64 })
+        }
+        if fn_va == FN_SPY_PRE_ALLOC {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 112u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 112u64, c)
+            return .Some(args[1u64] + 16u64) // prefix 16-byte header
+        }
+        if fn_va == FN_SPY_POST_ALLOC {
+            let raw = args[1u64]
+            return .Some(if raw == 0u64 { 0u64 } else { raw + 16u64 })
+        }
+        if fn_va == FN_SPY_PRE_FREE {
+            let req = args[1u64]
+            let tracked = args[2u64]
+            return .Some(if tracked != 0u64 { req - 16u64 } else { req })
+        }
+        if fn_va == FN_CHAN_GETDEST {
+            port_guest_mem.GuestMemSys.wr_u32(args[1u64], MSHCTX_CROSSCTX)
+            port_guest_mem.GuestMemSys.wr_u64(args[2u64], 0xCAFEu64)
+            return .Some(0u64)
+        }
+        if fn_va == FN_STM_NOOP || fn_va == FN_SPY_NOOP { return .Some(0u64) }
+        .None
+    }
+    fn set_last_error(code: u32) { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 48u64, code) }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_realloc(_ptr: u64, _bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_owns(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn shadow_heap_on() -> bool { false }
+
+    fn current_thread_id() -> u64 {
+        let t = port_guest_mem.GuestMemSys.rd_u64(cfg_va)
+        if t == 0u64 { 1u64 } else { t }
+    }
+    fn thread_state_closing() -> bool { false }
+    fn current_apartment_id() -> Option<ApartmentId> {
+        let id = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 8u64)
+        if id == 0u64 { .None } else { .Some(ApartmentId { kind: .Sta, id }) }
+    }
+    fn default_apartment_context_token() -> Option<u64> {
+        let tok = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 24u64)
+        if tok == 0u64 { .None } else { .Some(tok) }
+    }
+    fn is_default_context_token(ptr: u64) -> bool {
+        ptr != 0u64 && ptr == port_guest_mem.GuestMemSys.rd_u64(cfg_va + 24u64)
+    }
+    fn is_default_context_callback(_ptr: u64) -> bool { false }
+    fn default_context_add_ref(_ptr: u64) {}
+    fn default_context_release(_ptr: u64) {}
+    fn is_parent_internal_vtable_target(_target: u64) -> bool { false }
+    fn co_get_apartment_type() -> Option<(i32, i32)> {
+        if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 8u64) == 0u64 { .None } else { .Some((APTTYPE_STA, 0i32)) }
+    }
+    fn ole32_thread_snapshot() -> OleThreadSnapshot {
+        OleThreadSnapshot { com_refs: 2u32, ole_refs: 1u32, model: 2u32, state: 0x11u64 }
+    }
+    fn current_error_system_object() -> u64 { 0x2222u64 }
+    fn current_call_context() -> u64 { port_guest_mem.GuestMemSys.rd_u64(cfg_va + 32u64) }
+    fn set_call_context(ctx: u64) { port_guest_mem.GuestMemSys.wr_u64(cfg_va + 32u64, ctx) }
+    fn current_call_cancel_depth() -> u32 { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 40u64) }
+    fn set_call_cancel_depth(depth: u32) { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 40u64, depth) }
+    fn current_call_ctrl_mirror() -> Option<u64> { .None }
+    fn teb_get_reserved_for_ole(_create: bool) -> Option<u64> {
+        .Some(port_guest_mem.GuestMemSys.rd_u64(cfg_va + 16u64))
+    }
+    fn teb_set_reserved_for_ole(val: u64) { port_guest_mem.GuestMemSys.wr_u64(cfg_va + 16u64, val) }
+    fn surrogate500_clear() {}
+    fn wait_cleanup_tls() {}
+    fn objref124_notify_disconnect(_apt: ApartmentId, _canonical: u64) {}
+
+    fn ro_error_flags() -> u32 { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 44u64) }
+    fn install_restricted_error_info(hr: i32, _desc: [u16], _restricted: [u16], _sid: [u16]) -> i32 {
+        let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 52u64) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 52u64, c)
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 56u64, hr.cast_unsigned())
+        S_OK
+    }
+    fn alloc_hstring_utf16(_units: [u16]) -> HostHrPtrResult { .Unavailable }
+    fn new_guid() -> Option<Guid> { .None }
+
+    fn co_get_ps_clsid(_iid: Guid) -> Result<Guid, i32> { .Err(REGDB_E_IIDNOTREG) }
+    fn co_get_class_object(_clsid: Guid, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        (CLASS_E_CLASSNOTAVAILABLE, 0u64)
+    }
+    fn ole32_create_memory_stream(data: [u8]) -> u64 {
+        let buf = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 64u64)
+        let _ = guest_write_slice(buf, data)
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 60u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 72u64, data.len().to_u32())
+        port_guest_mem.GuestMemSys.rd_u64(cfg_va + 120u64)
+    }
+    fn moniker_objref_target(_obj: u64) -> MonikerTargetResult { .NotMoniker }
+    fn moniker_pointer_target(_obj: u64) -> MonikerTargetResult { .NotMoniker }
+    fn moniker_create_objref(_target: u64) -> u64 { 0u64 }
+    fn moniker_create_pointer(_target: u64) -> u64 { 0u64 }
+    fn empty_attributes_view() -> u64 { 0xABCDu64 }
+    fn create_buffer_copy(_cap: u32, _bytes: [u8], _cb_id: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn ndr_get_user_marshal_info(_flags_va: u64) -> NdrWindowResult { .None }
+    fn ndr_dll_get_class_object(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 { E_NOTIMPL }
+    fn ndr_find_interface(_pfi: u64, _riid: u64) -> bool { false }
+    fn ndr_server_initialize(_m: u64, _s: u64, _d: u64) -> Result<(), u32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 116u64) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 116u64, c)
+        .Ok(())
+    }
+    fn rpc_registered_proxy_connected(_outer: u64) -> Option<bool> { .None }
+
+    fn gdi_get_object_type(handle: u64) -> u32 {
+        let bh = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 76u64).to_u64()
+        let ph = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 80u64).to_u64()
+        if handle == bh && bh != 0u64 { return 7u32 }
+        if handle == ph && ph != 0u64 { return 5u32 }
+        0u32
+    }
+    fn gdi_get_bitmap_header(_handle: u64) -> Option<BitmapHeader> {
+        .Some(BitmapHeader { kind: 0i32, width: 2i32, height: 1i32, stride: 4i32, planes: 1u16, depth: 16u16 })
+    }
+    fn gdi_get_bitmap_bits(_handle: u64, count: i32, dst_va: u64) -> i32 {
+        if count == 0i32 { return 4i32 }
+        if count == 4i32 && dst_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(dst_va, 0x1122_3344u32)
+            return 4i32
+        }
+        0i32
+    }
+    fn gdi_create_bitmap(_w: i32, _h: i32, _p: u32, _b: u32, _bits: u64) -> u64 {
+        port_guest_mem.GuestMemSys.rd_u32(cfg_va + 76u64).to_u64()
+    }
+    fn gdi_get_palette_entries(_handle: u64, _start: u32, count: u32, dst_va: u64) -> u32 {
+        if count == 0u32 { return 2u32 }
+        if count == 2u32 && dst_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(dst_va, 0x0001_0203u32)
+            port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, 0x0004_0506u32)
+            return 2u32
+        }
+        0u32
+    }
+    fn gdi_create_palette(_logpal: u64, _count: u32) -> u64 {
+        port_guest_mem.GuestMemSys.rd_u32(cfg_va + 80u64).to_u64()
+    }
+    fn gdi_delete_object(handle: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 84u64, (handle & 0xFFFF_FFFFu64).to_u32())
+        1i32
+    }
+}
+
+priv fn make_mock_obj(mut st: CombaseBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = alloc_scratch(mut st, 15u64 * 8u64)
+    assert(vt != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 0u64, FN_OBJ_QI)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 8u64, FN_OBJ_ADDREF)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 16u64, FN_OBJ_RELEASE)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 24u64, FN_OBJ_ONDISC)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 32u64, FN_OBJ_TEST_CANCEL)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 48u64, FN_CHAN_GETDEST)
+    let obj = alloc_scratch(mut st, 8u64)
+    assert(obj != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn make_mock_stream(mut st: CombaseBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = alloc_scratch(mut st, 6u64 * 8u64)
+    assert(vt != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 0u64, FN_OBJ_QI)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 8u64, FN_STM_NOOP)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 16u64, FN_STM_NOOP)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 24u64, FN_STM_READ)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 32u64, FN_STM_WRITE)
+    let obj = alloc_scratch(mut st, 8u64)
+    assert(obj != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn make_mock_spy(mut st: CombaseBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = alloc_scratch(mut st, 15u64 * 8u64)
+    assert(vt != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 0u64, FN_OBJ_QI)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 8u64, FN_OBJ_ADDREF)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 16u64, FN_OBJ_RELEASE)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 24u64, FN_SPY_PRE_ALLOC)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 32u64, FN_SPY_POST_ALLOC)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 40u64, FN_SPY_PRE_FREE)
+    for s in 6u64..15u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vt + s * 8u64, FN_SPY_NOOP)
+    }
+    let obj = alloc_scratch(mut st, 8u64)
+    assert(obj != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+test "exports count band registration and idempotent destroy" {
+    assert(EXPORT_COUNT == 46u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_1700_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == 0xFFFF_4000_1700_02E0u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase))
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow))
+    // Preserve direct concrete FnPtr while upgrading WineStub
+    let custom_va = 0x1111_2222u64
+    reg.register_export(COMBASE_DLL, .Name("CoTestCancel"), .FnPtr(custom_va))
+    reg.register_export(COMBASE_DLL, .Name("CoCancelCall"), .WineStub {
+        module: COMBASE_DLL, key: .Name("CoCancelCall"), syscall: false
+    })
+    assert(register_exports(mut reg) == 45u64)
+    assert((try reg.resolve_name(COMBASE_DLL, "CoTestCancel")) == .Ok(.FnPtr(custom_va)))
+    assert((try reg.resolve_name(COMBASE_DLL, "CoCancelCall")) == .Ok(.FnPtr(DISPATCH_BASE + 16u64)))
+    assert(register_exports(mut reg) == 0u64)
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert(false); break }
+        assert(ordinal_for_id(id).is_none())
+        assert(export_id_by_name(name) == .Some(id))
+        let .Some(tok) = export_token(id) else { assert(false); break }
+        assert(is_dispatch_va(tok))
+        assert(reg.contains_direct(COMBASE_DLL, .Name(name)))
+    }
+    assert(export_name_by_id(46u32).is_none())
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    // Disjoint from win32-com-shell, 0x16, and 0x18
+    assert(export_id_by_name("CoInitializeEx").is_none())
+    assert(export_id_by_name("WindowsCreateString").is_none())
+    assert(export_id_by_name("CoGetObjectContext").is_none())
+    assert(export_id_by_name("CoRegisterMessageFilter").is_none())
+    assert(export_id_by_name("RoGetBufferMarshaler").is_none())
+    assert(export_id_by_name("WdtpInterfacePointer_UserFree64").is_some())
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
+        assert(data_exports(st).is_empty())
+        assert(!st.is_destroyed())
+        // Fail-closed defaults with CombaseBHost.Unavailable
+        let a = Win64Args {}
+        assert(dispatch_by_name(mut st, "CoPushServiceDomain", a) == .Some(.Return(E_INVALIDARG.cast_unsigned())))
+        assert(dispatch_by_name(mut st, "CoRevokeMallocSpy", a) == .Some(.Return(CO_E_OBJNOTREG.cast_unsigned())))
+        assert(dispatch_by_name(mut st, "CoTestCancel", a) == .Some(.Return(RPC_E_CALL_COMPLETE.cast_unsigned())))
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy() // idempotent
+        assert(dispatch_by_name(mut st, "CoRevokeMallocSpy", a).is_none())
+    }
+}
+
+test "bitmap and palette user marshal roundtrip and unaligned window" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
+        let cfg = alloc_scratch(mut st, 128u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 76u64, 0x101u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 80u64, 0x202u32)
+        let flags_va = alloc_scratch(mut st, 4u64)
+        let slot_va = alloc_scratch(mut st, 16u64)
+        let wire = alloc_scratch(mut st, 128u64)
+        let out_slot = alloc_scratch(mut st, 8u64)
+        provide { MockCombaseHost(cfg) } {
+            // Remote bitmap (MSHCTX_LOCAL = 0): 32 + 4 = 36 bytes
+            port_guest_mem.GuestMemSys.wr_u32(flags_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(slot_va + 1u64, 0x101u64) // unaligned!
+            assert(gdi_user_size(st, false, flags_va, 1u32, slot_va + 1u64) == .Ok(40u32))
+            let .Ok(end_m) = gdi_user_marshal(st, false, flags_va, wire + 1u64, slot_va + 1u64) else {
+                assert(false); return
+            }
+            assert(end_m == wire + 4u64 + 36u64)
+            let .Ok(end_u) = gdi_user_unmarshal(st, false, flags_va, wire + 1u64, out_slot) else {
+                assert(false); return
+            }
+            assert(end_u == end_m)
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_slot) == 0x101u64)
+            assert(gdi_user_free(st, false, flags_va, out_slot).is_ok())
+            assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 84u64) == 0x101u32)
+            // Palette remote: 16 + 2*4 = 24 bytes
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, 0x202u64)
+            assert(gdi_user_size(st, true, flags_va, 0u32, slot_va) == .Ok(24u32))
+            assert(gdi_user_marshal(st, true, flags_va, wire, slot_va) == .Ok(wire + 24u64))
+            assert(gdi_user_unmarshal(st, true, flags_va, wire, out_slot) == .Ok(wire + 24u64))
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_slot) == 0x202u64)
+        }
+        st.destroy()
+    }
+}
+
+test "ole_tls malloc_spy com52 and registration" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
+        let cfg = alloc_scratch(mut st, 128u64)
+        provide { MockCombaseHost(cfg) } {
+            // InternalTlsAllocData + CleanupTlsOleState
+            let out_tls = alloc_scratch(mut st, 8u64)
+            assert(internal_tls_alloc_data(mut st, out_tls) == S_OK)
+            let p = port_guest_mem.GuestMemSys.rd_u64(out_tls)
+            assert(p != 0u64)
+            assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 16u64) == p)
+            assert(port_guest_mem.GuestMemSys.rd_u64(p + 0x120u64) == p + 0x120u64) // circular spies head
+            assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x20u64) == 2u32) // com_refs
+            assert(ole_tls_set_call_ctrl(st, 0x9999u64))
+            assert(ole_tls_read_call_ctrl(st) == .Value(0x9999u64))
+            cleanup_tls_ole_state(mut st, p)
+            assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 16u64) == 0u64)
+
+            // IMallocSpy with 16-byte interior offset + deferred revoke
+            let spy = make_mock_spy(mut st)
+            assert(co_register_malloc_spy(mut st, spy) == S_OK)
+            let blk = malloc_alloc(mut st, 32u64)
+            assert(blk != 0u64)
+            assert(malloc_extent(st, blk) == .Some(32u64))
+            assert(co_revoke_malloc_spy(mut st) == E_ACCESSDENIED) // deferred while live block exists
+            malloc_free(mut st, blk)
+            assert(co_revoke_malloc_spy(mut st) == CO_E_OBJNOTREG) // auto-retired on last free
+
+            // com52: RoReportCapabilityCheckFailure + NdrExtStubInitialize
+            let sid = alloc_scratch(mut st, 16u64)
+            port_guest_mem.GuestMemSys.wr_u8(sid, 1u8)
+            port_guest_mem.GuestMemSys.wr_u8(sid + 1u64, 1u8)
+            port_guest_mem.GuestMemSys.wr_u8(sid + 7u64, 5u8)
+            port_guest_mem.GuestMemSys.wr_u32(sid + 8u64, 18u32)
+            assert(ro_report_capability_check_failure(st, E_ACCESSDENIED, 0u32, 0u64, sid) == 1i32)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 52u64) == 1u32)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 56u64) == E_ACCESSDENIED.cast_unsigned())
+            let rpc_msg = alloc_scratch(mut st, 80u64)
+            let stub_msg = alloc_scratch(mut st, 320u64)
+            let stub_desc = alloc_scratch(mut st, 0x50u64)
+            port_guest_mem.GuestMemSys.wr_u32(stub_desc + 0x4Cu64, 0x000A_000Cu32)
+            let ch = make_mock_obj(mut st)
+            assert(ndr_ext_stub_initialize(mut st, rpc_msg, stub_msg, stub_desc, ch).is_ok())
+            assert(port_guest_mem.GuestMemSys.rd_u64(stub_msg + 0xE0u64) == ch)
+            assert(port_guest_mem.GuestMemSys.rd_u32(stub_msg + 0xC4u64) == MSHCTX_CROSSCTX)
+            port_guest_mem.GuestMemSys.wr_u32(stub_desc + 0x4Cu64, 0x000A_000Du32)
+            match ndr_ext_stub_initialize(mut st, rpc_msg, stub_msg, stub_desc, ch) {
+                .Err(code) => assert(code == RPC_X_WRONG_STUB_VERSION)
+                .Ok(_) => assert(false)
+            }
+
+            // registration: RoGetActivatableClassRegistration
+            let .Ok(hstr) = alloc_hstring_from_str(mut st, "Windows.Devices.Geolocation.Geolocator") else {
+                assert(false); return
+            }
+            let out_reg = alloc_scratch(mut st, 8u64)
+            assert(ro_get_activatable_class_registration(mut st, hstr, out_reg) == S_OK)
+            let reg_va = port_guest_mem.GuestMemSys.rd_u64(out_reg)
+            assert(reg_va != 0u64)
+            let .Ok(dll_va) = com_qi_raw(mut st, reg_va, IID_IDLL_SERVER_REGISTRATION) else {
+                assert(false); return
+            }
+            let out_path = alloc_scratch(mut st, 8u64)
+            let pa: [u64; 1] = [out_path]
+            assert(com_call_hr(mut st, dll_va, 6u64, pa) == .Ok(S_OK))
+            let path_h = port_guest_mem.GuestMemSys.rd_u64(out_path)
+            assert(read_hstring_runtime_name(st, path_h) == .Ok("C:\\Windows\\system32\\geolocation.dll"))
+            com_release(mut st, dll_va)
+            com_release(mut st, reg_va)
+        }
+        st.destroy()
+    }
+}
+
+test "cancel cleanup58 interface marshaling and ctx171 light187" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
+        let cfg = alloc_scratch(mut st, 128u64)
+        let def_ctx = alloc_scratch(mut st, 8u64)
+        let stm_buf = alloc_scratch(mut st, 512u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 8u64, 7u64) // STA id=7
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 24u64, def_ctx)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 64u64, stm_buf)
+        let obj = make_mock_obj(mut st)
+        let stm = make_mock_stream(mut st)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 120u64, stm)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 88u64, 1u32)
+        provide { MockCombaseHost(cfg) } {
+            // Cancel object
+            port_guest_mem.GuestMemSys.wr_u32(cfg + 40u64, 1u32)
+            assert(co_set_cancel_object(mut st, obj) == S_OK)
+            let out_c = alloc_scratch(mut st, 8u64)
+            let iid_va = alloc_scratch(mut st, 16u64)
+            let _ = guest_write_guid(iid_va, IID_ICANCEL_METHOD_CALLS)
+            assert(co_get_cancel_object(mut st, 0u32, iid_va, out_c) == S_OK)
+            com_release(mut st, port_guest_mem.GuestMemSys.rd_u64(out_c))
+            assert(co_set_cancel_object(mut st, 0u64) == S_OK)
+
+            // Marshal + Unmarshal + Disconnect + cleanup58 callback
+            let _ = guest_write_guid(iid_va, IID_IUNKNOWN)
+            let sz_va = alloc_scratch(mut st, 4u64)
+            assert(co_get_marshal_size_max(mut st, sz_va, iid_va, obj, MSHCTX_INPROC, 0u64, 0u32) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(sz_va) == 68u32)
+            assert(co_marshal_interface(mut st, stm, iid_va, obj, MSHCTX_INPROC, 0u64, 0u32) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 72u64) == 68u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg + 60u64, 0u32)
+            let out_u = alloc_scratch(mut st, 8u64)
+            assert(co_unmarshal_interface(mut st, stm, iid_va, out_u) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_u) == obj)
+            com_release(mut st, obj)
+
+            // WDTP32 + WDTP64 roundtrip
+            let wbuf = alloc_scratch(mut st, 256u64)
+            let fl = alloc_scratch(mut st, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(fl, MSHCTX_INPROC)
+            let .Ok(we) = wdtp_user_marshal(mut st, false, fl, MSHCTX_INPROC, wbuf, obj, iid_va) else {
+                assert(false); return
+            }
+            assert(we == wbuf + 76u64)
+            port_guest_mem.GuestMemSys.wr_u64(out_u, 0u64)
+            assert(wdtp_user_unmarshal(mut st, false, fl, wbuf, out_u, iid_va) == .Ok(we))
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_u) == obj)
+            assert(wdtp_user_free(mut st, obj).is_ok())
+
+            let .Ok(we64) = wdtp_user_marshal(mut st, true, fl, MSHCTX_INPROC, wbuf, obj, iid_va) else {
+                assert(false); return
+            }
+            assert(we64 == wbuf + 80u64)
+            port_guest_mem.GuestMemSys.wr_u64(out_u, 0u64)
+            assert(wdtp_user_unmarshal(mut st, true, fl, wbuf, out_u, iid_va) == .Ok(we64))
+            assert(wdtp_user_free(mut st, obj).is_ok())
+
+            // Disconnect callback (cleanup58)
+            let out_ck = alloc_scratch(mut st, 8u64)
+            assert(internal_co_register_disconnect_callback(mut st, obj, 0u32, obj, 0x55AAu64, out_ck) == S_OK)
+            let ck = port_guest_mem.GuestMemSys.rd_u64(out_ck)
+            assert(ck != 0u64)
+            assert(co_disconnect_object(mut st, obj, 0u32) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 92u64) == 1u32)
+            assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 96u64) == 0x55AAu64)
+            assert(internal_co_unregister_disconnect_callback(mut st, ck) == S_OK)
+            assert(internal_co_unregister_disconnect_callback(mut st, ck) == E_INVALIDARG)
+
+            // ctx171 + light187: CObjectContext, Freeze, Push/PopServiceDomain, CoCreateObjectInContext, Deactivate/Reactivate
+            let out_ctx = alloc_scratch(mut st, 8u64)
+            assert(ctx_create_instance(mut st, CLSID_OBJECT_CONTEXT, IID_IOBJ_CONTEXT, 0u64, out_ctx) == .Some(S_OK))
+            let ctx_va = port_guest_mem.GuestMemSys.rd_u64(out_ctx)
+            assert(ctx_va != 0u64)
+            let empty: [u64; 0] = []
+            // Freeze (slot 7)
+            assert(com_call_hr(mut st, ctx_va, 7u64, empty) == .Ok(S_OK))
+            assert(co_push_service_domain(mut st, ctx_va) == S_OK)
+            assert(current_service_context_token(st) == .Some(ctx_va))
+            let popped = alloc_scratch(mut st, 8u64)
+            assert(co_pop_service_domain(mut st, popped) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(popped) == ctx_va)
+            com_release(mut st, ctx_va)
+            assert(current_service_context_token(st).is_none())
+
+            // CoCreateObjectInContext + CoDeactivateObject + CoReactivateObject
+            let out_w = alloc_scratch(mut st, 8u64)
+            assert(co_create_object_in_context(mut st, obj, ctx_va, iid_va, out_w) == S_OK)
+            let w_va = port_guest_mem.GuestMemSys.rd_u64(out_w)
+            assert(w_va != 0u64)
+            assert(co_push_service_domain(mut st, ctx_va) == S_OK)
+            let out_id = alloc_scratch(mut st, 8u64)
+            assert(co_deactivate_object(mut st, obj, out_id) == S_OK)
+            let id_va = port_guest_mem.GuestMemSys.rd_u64(out_id)
+            assert(id_va != 0u64)
+            assert(co_reactivate_object(mut st, obj, id_va) == S_OK)
+            com_release(mut st, id_va)
+            assert(co_pop_service_domain(mut st, popped) == S_OK)
+            com_release(mut st, ctx_va)
+            com_release(mut st, w_va)
+            com_release(mut st, ctx_va)
+
+            // DcomChannelSetHResult outside active server call
+            assert(dcom_channel_set_hresult(mut st, 0u64, 0u64, E_FAIL) == RPC_E_CALL_COMPLETE)
+        }
+        st.destroy()
+    }
+}

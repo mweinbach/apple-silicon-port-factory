@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/light187.rs (guest-local
+// retail Windows 10/11 x64 combase.dll CIDObject / CPIDTable JITA lifecycle
+// exports replacing Wine 12 stub entries in db/wine12_exports.tsv).
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// `CoDeactivateObject`, `CoReactivateObject`, `CIDObject` COM object
+/// (`IUnknown` / `IComObjIdentity` / `IStdIDObject`), and `CPIDTable`
+/// lifecycle hooks synchronized with `ctx_wrapper.blood`.
+namespace win32_combase_b
+
+priv const IDFLAG_SERVER: u32 = 0x0000_0002u32
+priv const IDFLAG_DEACTIVATED: u32 = 0x0000_0100u32
+priv const IDFLAG_ZOMBIE: u32 = 0x0001_0000u32
+priv const MAX_ID_OBJECTS: u64 = 4096u64
+
+priv fn id_is_guest_live(e: IdObjectEntry) -> bool { e.external_refs > 0u32 }
+priv fn id_is_unreferenced(e: IdObjectEntry) -> bool {
+    !e.wrapper_owned && e.external_refs == 0u32 && e.transition_pins == 0u32
+}
+
+priv fn id_remove_pid_if_matches(mut state: CombaseBState, unk_key: u64, ctx: u64, id_ptr: u64) {
+    if unk_key != 0u64 {
+        let key = WrapperKey { canonical: unk_key, server_ctx: ctx }
+        if state.id_by_pid.lookup(key) == .Some(id_ptr) {
+            let _ = state.id_by_pid.remove(key)
+        }
+    }
+}
+
+priv fn id_remove_wrapper_if_matches(mut state: CombaseBState, wrapper: u64, id_ptr: u64) {
+    if wrapper != 0u64 && state.id_by_wrapper.lookup(wrapper) == .Some(id_ptr) {
+        let _ = state.id_by_wrapper.remove(wrapper)
+    }
+}
+
+priv fn id_reclaim_if_unref(
+    mut state: CombaseBState, id_ptr: u64
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.id_objs.lookup(id_ptr) else { return }
+    if !id_is_unreferenced(e) { return }
+    let _ = state.id_objs.remove(id_ptr)
+    id_remove_pid_if_matches(mut state, e.server_unk_key, e.server_ctx, id_ptr)
+    id_remove_pid_if_matches(mut state, e.pending_unk_key, e.server_ctx, id_ptr)
+    id_remove_wrapper_if_matches(mut state, e.wrapper_ptr, id_ptr)
+    free_scratch(mut state, id_ptr)
+}
+
+priv fn id_unpin_transition(
+    mut state: CombaseBState, id_ptr: u64
+) needs { port_guest_mem.GuestMemSys } {
+    if state.id_objs.lookup(id_ptr) is .Some(e) {
+        let next = IdObjectEntry {
+            base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+            wrapper_owned: e.wrapper_owned, external_refs: e.external_refs,
+            transition_pins: sat_sub32(e.transition_pins, 1u32),
+            flags: e.flags, transitioning: e.transitioning,
+            server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+            wrapper_ptr: e.wrapper_ptr
+        }
+        state.id_objs.insert(id_ptr, next)
+        id_reclaim_if_unref(mut state, id_ptr)
+    }
+}
+
+priv fn id_obj_release_ptr(
+    mut state: CombaseBState, ptr: u64
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.id_objs.lookup(ptr) else { return 0u32 }
+    if e.external_refs == 0u32 { return 0u32 }
+    if e.external_refs == std.u32.MAX { return std.u32.MAX }
+    let rem = e.external_refs - 1u32
+    let next = IdObjectEntry {
+        base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+        wrapper_owned: e.wrapper_owned, external_refs: rem,
+        transition_pins: e.transition_pins, flags: e.flags, transitioning: e.transitioning,
+        server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+        wrapper_ptr: e.wrapper_ptr
+    }
+    state.id_objs.insert(ptr, next)
+    id_reclaim_if_unref(mut state, ptr)
+    rem
+}
+
+priv fn id_obj_dispatch(
+    mut state: CombaseBState, slot: u64, a: Win64Args
+) -> CombaseBOutcome needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let ptr = a.rcx
+    match slot {
+        0u64 => {
+            if ctx_clear_out_ptr(state, a.r8).is_err() { return res_i32(E_POINTER) }
+            let .Some(iid) = ctx_read_guid_checked(state, a.rdx) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.id_objs.lookup(ptr) else { return res_i32(E_INVALIDARG) }
+            if !id_is_guest_live(e) { return res_i32(E_INVALIDARG) }
+            let supported = iid == IID_IUNKNOWN
+                || iid == IID_ICOM_OBJ_IDENTITY
+                || iid == IID_ISTD_ID_OBJECT
+            if !supported { return res_i32(E_NOINTERFACE) }
+            let .Some(next_ext) = checked_add32(e.external_refs, 1u32) else {
+                return res_i32(E_OUTOFMEMORY)
+            }
+            let updated = IdObjectEntry {
+                base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+                wrapper_owned: e.wrapper_owned, external_refs: next_ext,
+                transition_pins: e.transition_pins, flags: e.flags, transitioning: e.transitioning,
+                server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+                wrapper_ptr: e.wrapper_ptr
+            }
+            state.id_objs.insert(ptr, updated)
+            if ctx_write_out_ptr(state, a.r8, e.base_ptr).is_err() {
+                let _ = id_obj_release_ptr(mut state, ptr)
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        1u64 => {
+            let .Some(e) = state.id_objs.lookup(ptr) else { return res_u32(0u32) }
+            if !id_is_guest_live(e) { return res_u32(0u32) }
+            let next_ext = sat_add32(e.external_refs, 1u32)
+            let updated = IdObjectEntry {
+                base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+                wrapper_owned: e.wrapper_owned, external_refs: next_ext,
+                transition_pins: e.transition_pins, flags: e.flags, transitioning: e.transitioning,
+                server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+                wrapper_ptr: e.wrapper_ptr
+            }
+            state.id_objs.insert(ptr, updated)
+            res_u32(next_ext)
+        }
+        2u64 => res_u32(id_obj_release_ptr(mut state, ptr))
+        3u64 => {
+            let .Some(e) = state.id_objs.lookup(ptr) else { return res_u32(0u32) }
+            if !id_is_guest_live(e) { return res_u32(0u32) }
+            res_u32(e.flags & IDFLAG_SERVER)
+        }
+        4u64 => {
+            let .Some(e) = state.id_objs.lookup(ptr) else { return res_u32(0u32) }
+            if !id_is_guest_live(e) { return res_u32(0u32) }
+            res_u32(e.flags & IDFLAG_DEACTIVATED)
+        }
+        5u64 => {
+            let pp_unk = a.rdx
+            if pp_unk == 0u64 || wire_check(state, pp_unk, 8u64, true).is_err() {
+                return res_i32(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(pp_unk, 0u64)
+            let .Some(e) = state.id_objs.lookup(ptr) else { return res_i32(E_INVALIDARG) }
+            if !id_is_guest_live(e) { return res_i32(E_INVALIDARG) }
+            if (e.flags & (IDFLAG_DEACTIVATED | IDFLAG_ZOMBIE)) != 0u32
+                || e.transitioning || e.wrapper_ptr == 0u64
+            {
+                return res_i32(CO_E_OBJNOTCONNECTED)
+            }
+            let .Some(srv_va) = wrapper_get_live_server_unk(state, e.wrapper_ptr) else {
+                return res_i32(CO_E_OBJNOTCONNECTED)
+            }
+            let .Ok(caller_ref) = com_retain(mut state, srv_va) else {
+                return res_i32(CO_E_OBJNOTCONNECTED)
+            }
+            if ctx_write_out_ptr(state, pp_unk, caller_ref).is_err() {
+                com_release(mut state, caller_ref)
+                return res_i32(E_POINTER)
+            }
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn light_register_wrapper(
+    mut state: CombaseBState, canonical_unk: u64, server_ctx: u64, apt: ApartmentId, wrapper: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    if canonical_unk == 0u64 || server_ctx == 0u64 || wrapper == 0u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let key = WrapperKey { canonical: canonical_unk, server_ctx }
+    if state.id_by_wrapper.contains(wrapper) || state.id_by_pid.contains(key) {
+        return .Err(E_UNEXPECTED)
+    }
+    if state.id_objs.len() >= MAX_ID_OBJECTS
+        || state.id_by_pid.len() >= MAX_ID_OBJECTS
+        || state.id_by_wrapper.len() >= MAX_ID_OBJECTS
+    {
+        return .Err(E_OUTOFMEMORY)
+    }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let id_ptr = alloc_shell_1(mut state, state.vtables.id_obj)
+    if id_ptr == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if state.id_objs.contains(id_ptr) {
+        free_scratch(mut state, id_ptr)
+        return .Err(E_UNEXPECTED)
+    }
+    state.id_objs.insert(id_ptr, IdObjectEntry {
+        base_ptr: id_ptr, apartment: apt, server_ctx,
+        wrapper_owned: true, external_refs: 0u32, transition_pins: 0u32,
+        flags: IDFLAG_SERVER, transitioning: false,
+        server_unk_key: canonical_unk, pending_unk_key: 0u64, wrapper_ptr: wrapper
+    })
+    state.id_by_pid.insert(key, id_ptr)
+    state.id_by_wrapper.insert(wrapper, id_ptr)
+    .Ok(())
+}
+
+priv fn light_detach_wrapper(
+    mut state: CombaseBState, wrapper: u64
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(id_ptr) = state.id_by_wrapper.remove(wrapper) else { return (0u64, 0u64) }
+    let .Some(e) = state.id_objs.lookup(id_ptr) else { return (0u64, 0u64) }
+    let srv_key = e.server_unk_key
+    let pend_key = e.pending_unk_key
+    let updated = IdObjectEntry {
+        base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+        wrapper_owned: false, external_refs: e.external_refs,
+        transition_pins: e.transition_pins, flags: e.flags | IDFLAG_ZOMBIE,
+        transitioning: e.transitioning, server_unk_key: 0u64, pending_unk_key: 0u64,
+        wrapper_ptr: 0u64
+    }
+    state.id_objs.insert(id_ptr, updated)
+    id_remove_pid_if_matches(mut state, srv_key, e.server_ctx, id_ptr)
+    id_remove_pid_if_matches(mut state, pend_key, e.server_ctx, id_ptr)
+    id_reclaim_if_unref(mut state, id_ptr)
+    (srv_key, pend_key)
+}
+
+priv fn light_zombie_stale(
+    mut state: CombaseBState, id_ptr: u64
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.id_objs.lookup(id_ptr) else { return }
+    let updated = IdObjectEntry {
+        base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+        wrapper_owned: false, external_refs: e.external_refs,
+        transition_pins: e.transition_pins, flags: e.flags | IDFLAG_ZOMBIE,
+        transitioning: e.transitioning, server_unk_key: 0u64, pending_unk_key: 0u64,
+        wrapper_ptr: 0u64
+    }
+    state.id_objs.insert(id_ptr, updated)
+    id_remove_pid_if_matches(mut state, e.server_unk_key, e.server_ctx, id_ptr)
+    id_remove_pid_if_matches(mut state, e.pending_unk_key, e.server_ctx, id_ptr)
+    id_remove_wrapper_if_matches(mut state, e.wrapper_ptr, id_ptr)
+    id_reclaim_if_unref(mut state, id_ptr)
+}
+
+/// Zombie and detach all remaining `CIDObject` identities owned by retiring `apt`.
+pub fn light187_uninitialize_apartment(
+    mut state: CombaseBState, apt: ApartmentId
+) needs { port_guest_mem.GuestMemSys } {
+    let keys = state.id_objs.keys_view()
+    let matched: Vec<u64> = Vec.new()
+    for i in 0u64..keys.len() {
+        if state.id_objs.lookup(keys[i]) is .Some(e) {
+            if e.apartment == apt { matched.push(keys[i]) }
+        }
+    }
+    for i in 0u64..matched.len() {
+        let id_ptr = matched[i]
+        let .Some(e) = state.id_objs.lookup(id_ptr) else { continue }
+        let updated = IdObjectEntry {
+            base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+            wrapper_owned: false, external_refs: e.external_refs,
+            transition_pins: e.transition_pins, flags: e.flags | IDFLAG_ZOMBIE,
+            transitioning: e.transitioning, server_unk_key: 0u64, pending_unk_key: 0u64,
+            wrapper_ptr: 0u64
+        }
+        state.id_objs.insert(id_ptr, updated)
+        id_remove_pid_if_matches(mut state, e.server_unk_key, e.server_ctx, id_ptr)
+        id_remove_pid_if_matches(mut state, e.pending_unk_key, e.server_ctx, id_ptr)
+        id_remove_wrapper_if_matches(mut state, e.wrapper_ptr, id_ptr)
+        if e.wrapper_ptr != 0u64 {
+            if e.server_unk_key != 0u64 {
+                wrapper_remove_key_if_matches(
+                    mut state, WrapperKey { canonical: e.server_unk_key, server_ctx: e.server_ctx }, e.wrapper_ptr
+                )
+            }
+            if e.pending_unk_key != 0u64 {
+                wrapper_remove_key_if_matches(
+                    mut state, WrapperKey { canonical: e.pending_unk_key, server_ctx: e.server_ctx }, e.wrapper_ptr
+                )
+            }
+        }
+        id_reclaim_if_unref(mut state, id_ptr)
+    }
+}
+
+/// `HRESULT WINAPI CoDeactivateObject(IUnknown *pUnk, IUnknown **ppCookie)`.
+pub fn co_deactivate_object(
+    mut state: CombaseBState, p_unk: u64, pp_cookie: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if ctx_clear_out_ptr(state, pp_cookie).is_err() { return E_POINTER }
+    if p_unk == 0u64 || !ctx_is_valid_interface(state, p_unk) { return E_INVALIDARG }
+    let .Ok(canon_va) = com_qi_raw(mut state, p_unk, IID_IUNKNOWN) else { return E_UNEXPECTED }
+    let .Some(cur_ctx) = current_context_token_effective(state) else {
+        com_release(mut state, canon_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    let key = WrapperKey { canonical: canon_va, server_ctx: cur_ctx }
+    let .Some(id_ptr) = state.id_by_pid.lookup(key) else {
+        com_release(mut state, canon_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    let .Some(e) = state.id_objs.lookup(id_ptr) else {
+        let _ = state.id_by_pid.remove(key)
+        com_release(mut state, canon_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    if (e.flags & (IDFLAG_DEACTIVATED | IDFLAG_ZOMBIE)) != 0u32 || e.transitioning {
+        com_release(mut state, canon_va)
+        return E_FAIL
+    }
+    let .Some(next_pins) = checked_add32(e.transition_pins, 1u32) else {
+        com_release(mut state, canon_va)
+        return E_OUTOFMEMORY
+    }
+    if e.wrapper_ptr == 0u64 {
+        let _ = state.id_by_pid.remove(key)
+        com_release(mut state, canon_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    let w_ptr = e.wrapper_ptr
+    if wrapper_pin_live(mut state, w_ptr) is .Err(hr) {
+        if hr == CO_E_OBJNOTCONNECTED {
+            light_zombie_stale(mut state, id_ptr)
+            wrapper_remove_key_if_matches(mut state, key, w_ptr)
+        }
+        com_release(mut state, canon_va)
+        return hr
+    }
+    let pinned_e = IdObjectEntry {
+        base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+        wrapper_owned: e.wrapper_owned, external_refs: e.external_refs,
+        transition_pins: next_pins, flags: e.flags, transitioning: true,
+        server_unk_key: e.server_unk_key, pending_unk_key: e.pending_unk_key,
+        wrapper_ptr: w_ptr
+    }
+    state.id_objs.insert(id_ptr, pinned_e)
+    let _ = state.id_by_pid.remove(key)
+    wrapper_remove_key_if_matches(mut state, key, w_ptr)
+    wrapper_clear_canonical_unk(mut state, w_ptr)
+
+    let backend_ok = wrapper_deactivate_pinned(mut state, w_ptr)
+    wrapper_unpin_live(mut state, w_ptr)
+    com_release(mut state, canon_va)
+
+    let commit_hr: i32 = match state.id_objs.lookup(id_ptr) {
+        .Some(cur_e) => {
+            if backend_ok {
+                match checked_add32(cur_e.external_refs, 1u32) {
+                    .Some(next_ext) => {
+                        state.id_objs.insert(id_ptr, IdObjectEntry {
+                            base_ptr: cur_e.base_ptr, apartment: cur_e.apartment,
+                            server_ctx: cur_e.server_ctx, wrapper_owned: cur_e.wrapper_owned,
+                            external_refs: next_ext, transition_pins: cur_e.transition_pins,
+                            flags: cur_e.flags | IDFLAG_DEACTIVATED, transitioning: false,
+                            server_unk_key: 0u64, pending_unk_key: cur_e.pending_unk_key,
+                            wrapper_ptr: cur_e.wrapper_ptr
+                        })
+                        S_OK
+                    }
+                    .None => {
+                        state.id_objs.insert(id_ptr, IdObjectEntry {
+                            base_ptr: cur_e.base_ptr, apartment: cur_e.apartment,
+                            server_ctx: cur_e.server_ctx, wrapper_owned: cur_e.wrapper_owned,
+                            external_refs: cur_e.external_refs, transition_pins: cur_e.transition_pins,
+                            flags: cur_e.flags | IDFLAG_DEACTIVATED, transitioning: false,
+                            server_unk_key: 0u64, pending_unk_key: cur_e.pending_unk_key,
+                            wrapper_ptr: cur_e.wrapper_ptr
+                        })
+                        E_OUTOFMEMORY
+                    }
+                }
+            } else {
+                let detached_w = cur_e.wrapper_ptr
+                state.id_objs.insert(id_ptr, IdObjectEntry {
+                    base_ptr: cur_e.base_ptr, apartment: cur_e.apartment,
+                    server_ctx: cur_e.server_ctx, wrapper_owned: false,
+                    external_refs: cur_e.external_refs, transition_pins: cur_e.transition_pins,
+                    flags: cur_e.flags | IDFLAG_ZOMBIE, transitioning: false,
+                    server_unk_key: 0u64, pending_unk_key: cur_e.pending_unk_key,
+                    wrapper_ptr: 0u64
+                })
+                id_remove_wrapper_if_matches(mut state, detached_w, id_ptr)
+                CO_E_OBJNOTCONNECTED
+            }
+        }
+        .None => CO_E_OBJNOTCONNECTED
+    }
+    id_unpin_transition(mut state, id_ptr)
+    if commit_hr < 0i32 { return commit_hr }
+    if ctx_write_out_ptr(state, pp_cookie, id_ptr).is_err() {
+        let _ = id_obj_release_ptr(mut state, id_ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `HRESULT WINAPI CoReactivateObject(IUnknown *pUnk, IUnknown *pCookie)`.
+pub fn co_reactivate_object(
+    mut state: CombaseBState, p_unk: u64, p_cookie: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if p_cookie == 0u64 || p_unk == 0u64
+        || !ctx_is_valid_interface(state, p_cookie)
+        || !ctx_is_valid_interface(state, p_unk)
+    {
+        return E_INVALIDARG
+    }
+    let .Ok(std_id_va) = com_qi_raw(mut state, p_cookie, IID_ISTD_ID_OBJECT) else {
+        return E_INVALIDARG
+    }
+    let authentic = match state.id_objs.lookup(std_id_va) {
+        .Some(e) => id_is_guest_live(e)
+        .None => false
+    }
+    if !authentic {
+        com_release(mut state, std_id_va)
+        return E_INVALIDARG
+    }
+    let .Ok(canon_va) = com_qi_raw(mut state, p_unk, IID_IUNKNOWN) else {
+        com_release(mut state, std_id_va)
+        return E_UNEXPECTED
+    }
+    let cur_ctx = current_context_token_effective(state)
+    let .Some(e) = state.id_objs.lookup(std_id_va) else {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    if !id_is_guest_live(e) {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return E_INVALIDARG
+    }
+    if (e.flags & IDFLAG_ZOMBIE) != 0u32 {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    if cur_ctx != .Some(e.server_ctx) || (e.flags & IDFLAG_DEACTIVATED) == 0u32 || e.transitioning {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return E_FAIL
+    }
+    let key = WrapperKey { canonical: canon_va, server_ctx: e.server_ctx }
+    if state.id_by_pid.contains(key) || wrapper_has_live_key(mut state, key) {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return E_INVALIDARG
+    }
+    if state.id_by_pid.len() >= MAX_ID_OBJECTS {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return E_OUTOFMEMORY
+    }
+    let .Some(next_pins) = checked_add32(e.transition_pins, 1u32) else {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return E_OUTOFMEMORY
+    }
+    if e.wrapper_ptr == 0u64 {
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    let w_ptr = e.wrapper_ptr
+    if wrapper_pin_live(mut state, w_ptr) is .Err(hr) {
+        if hr == CO_E_OBJNOTCONNECTED {
+            light_zombie_stale(mut state, std_id_va)
+        }
+        com_release(mut state, canon_va)
+        com_release(mut state, std_id_va)
+        return hr
+    }
+    state.id_objs.insert(std_id_va, IdObjectEntry {
+        base_ptr: e.base_ptr, apartment: e.apartment, server_ctx: e.server_ctx,
+        wrapper_owned: e.wrapper_owned, external_refs: e.external_refs,
+        transition_pins: next_pins, flags: e.flags, transitioning: true,
+        server_unk_key: e.server_unk_key, pending_unk_key: canon_va,
+        wrapper_ptr: w_ptr
+    })
+    state.id_by_pid.insert(key, std_id_va)
+    state.wrapper_by_key.insert(key, .Reactivating(w_ptr))
+
+    let final_hr: i32 = match wrapper_prepare_reactivate(mut state, w_ptr, canon_va) {
+        .Ok((held_unk, stubs)) => {
+            let can_commit = match state.id_objs.lookup(std_id_va) {
+                .Some(ce) => (ce.flags & IDFLAG_ZOMBIE) == 0u32 && ce.wrapper_ptr == w_ptr
+                .None => false
+            }
+            let committed = can_commit && wrapper_commit_reactivate(mut state, w_ptr, canon_va, held_unk)
+            if committed {
+                if state.id_objs.lookup(std_id_va) is .Some(ce) {
+                    state.id_objs.insert(std_id_va, IdObjectEntry {
+                        base_ptr: ce.base_ptr, apartment: ce.apartment, server_ctx: ce.server_ctx,
+                        wrapper_owned: ce.wrapper_owned, external_refs: ce.external_refs,
+                        transition_pins: ce.transition_pins,
+                        flags: ce.flags & (0xFFFF_FFFFu32 ^ IDFLAG_DEACTIVATED),
+                        transitioning: false, server_unk_key: canon_va,
+                        pending_unk_key: 0u64, wrapper_ptr: ce.wrapper_ptr
+                    })
+                }
+                for si in 0u64..stubs.len() { com_release(mut state, stubs[si]) }
+                S_OK
+            } else {
+                if state.id_objs.lookup(std_id_va) is .Some(ce) {
+                    state.id_objs.insert(std_id_va, IdObjectEntry {
+                        base_ptr: ce.base_ptr, apartment: ce.apartment, server_ctx: ce.server_ctx,
+                        wrapper_owned: ce.wrapper_owned, external_refs: ce.external_refs,
+                        transition_pins: ce.transition_pins, flags: ce.flags,
+                        transitioning: false, server_unk_key: ce.server_unk_key,
+                        pending_unk_key: 0u64, wrapper_ptr: ce.wrapper_ptr
+                    })
+                }
+                id_remove_pid_if_matches(mut state, canon_va, e.server_ctx, std_id_va)
+                wrapper_remove_key_if_matches(mut state, key, w_ptr)
+                wrapper_rollback_reactivate(mut state, held_unk, stubs.view_of())
+                CO_E_OBJNOTCONNECTED
+            }
+        }
+        .Err(err_hr) => {
+            id_remove_pid_if_matches(mut state, canon_va, e.server_ctx, std_id_va)
+            wrapper_remove_key_if_matches(mut state, key, w_ptr)
+            match state.id_objs.lookup(std_id_va) {
+                .Some(ce) => {
+                    state.id_objs.insert(std_id_va, IdObjectEntry {
+                        base_ptr: ce.base_ptr, apartment: ce.apartment, server_ctx: ce.server_ctx,
+                        wrapper_owned: ce.wrapper_owned, external_refs: ce.external_refs,
+                        transition_pins: ce.transition_pins, flags: ce.flags,
+                        transitioning: false, server_unk_key: ce.server_unk_key,
+                        pending_unk_key: 0u64, wrapper_ptr: ce.wrapper_ptr
+                    })
+                    if (ce.flags & IDFLAG_ZOMBIE) != 0u32 { CO_E_OBJNOTCONNECTED } else { err_hr }
+                }
+                .None => CO_E_OBJNOTCONNECTED
+            }
+        }
+    }
+    wrapper_unpin_live(mut state, w_ptr)
+    id_unpin_transition(mut state, std_id_va)
+    com_release(mut state, canon_va)
+    com_release(mut state, std_id_va)
+    final_hr
+}
